@@ -4,32 +4,23 @@ import {
   type Server,
   type Socket,
 } from "node:net";
-import { performance } from "node:perf_hooks";
 import {
-  encodeWyomingEvent,
   WYOMING_PROTOCOL_VERSION,
-  WyomingFrameParser,
   type WyomingAudioFormat,
   type WyomingBridgeOptions,
-  type WyomingEvent,
   type WyomingServiceInfo,
 } from "../../plugins/home-assistant-mqtt/wyoming.ts";
 import type {
   HouseholdIsolationManager,
-  HouseholdProfile,
   PyannoteDiarizationAdapter,
-  RoomSpeakerAttribution,
 } from "./household.ts";
 import {
-  extractBearerToken,
   isStrictLoopbackHost,
   ListenerTokenRegistry,
   normalizeClientIp,
   PerClientRateLimiter,
-  scrubSecretsRecursive,
   validateListenerBindHost,
   type ListenerTokenInput,
-  type VerifiedListenerToken,
 } from "./listenerSecurity.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
@@ -38,6 +29,65 @@ import {
   type AudioScrubReceipt,
 } from "./sentinelPlane.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
+import { handleWyomingBridgeConnection } from "./wyomingMultiRoom/bridgeConnection.ts";
+import { dispatchWyomingRoomTts } from "./wyomingMultiRoom/bridgeProtocol.ts";
+import {
+  clampFinite,
+  computeSatelliteScore,
+  DEFAULT_AUTH_TIMEOUT_MS,
+  DEFAULT_HANDOFF_COOLDOWN_MS,
+  DEFAULT_HANDOFF_HYSTERESIS_MARGIN,
+  DEFAULT_IDLE_TIMEOUT_MS,
+  DEFAULT_MAX_BACKPRESSURE_BYTES,
+  DEFAULT_MAX_CONNECTIONS,
+  DEFAULT_MAX_CONNECTIONS_PER_IP,
+  DEFAULT_MAX_RESPONSE_BYTES,
+  DEFAULT_MAX_TRANSCRIPT_BYTES,
+  DEFAULT_MAX_TTS_AUDIO_BYTES,
+  DEFAULT_RATE_LIMIT_PER_MIN,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  DEFAULT_RING_CAPACITY_BYTES,
+  MAX_HANDOFF_HISTORY,
+  MAX_UTTERANCE_AUDIO_BYTES,
+  normalizeDoa,
+  normalizeSafeId,
+  toPublicState,
+} from "./wyomingMultiRoom/constantsAndHelpers.ts";
+import type {
+  BoundSocketEntry,
+  InternalSatelliteRecord,
+  WyomingAudioChunkDecision,
+  WyomingHardwareMuteEvent,
+  WyomingMultiRoomRouterOptions,
+  WyomingMultiRoomSnapshot,
+  WyomingRoomHandoffDecision,
+  WyomingRoomTtsReceipt,
+  WyomingRoomTtsTarget,
+  WyomingRoomTtsTargetFailure,
+  WyomingSatelliteRegistration,
+  WyomingSatelliteState,
+  WyomingSatelliteTelemetryPatch,
+  WyomingSpeakerAttributionCallback,
+  WyomingWakeDetectedCallback,
+  WyomingWakeDispatchCheck,
+} from "./wyomingMultiRoom/types.ts";
+
+export type {
+  WyomingAudioChunkDecision,
+  WyomingAudioRejectReason,
+  WyomingHandoffReason,
+  WyomingHardwareMuteEvent,
+  WyomingMultiRoomRouterOptions,
+  WyomingMultiRoomSnapshot,
+  WyomingRoomHandoffDecision,
+  WyomingRoomTtsReceipt,
+  WyomingRoomTtsTarget,
+  WyomingRoomTtsTargetFailure,
+  WyomingSatelliteRegistration,
+  WyomingSatelliteState,
+  WyomingSatelliteTelemetryPatch,
+  WyomingWakeDispatchCheck,
+} from "./wyomingMultiRoom/types.ts";
 
 /**
  * Phase v5.2 Multi-Room Home Assistant Voice PE Manager & Electrical Hardware Mute Bridge.
@@ -60,201 +110,7 @@ import { isPrivateLanHost } from "./workerMesh.ts";
 export const HARDWARE_MUTE_STATES = ["muted", "unmuted", "unknown"] as const;
 export type HardwareMuteState = (typeof HARDWARE_MUTE_STATES)[number];
 
-const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
-const MAX_UTTERANCE_AUDIO_BYTES = 10 * 1024 * 1024;
-const DEFAULT_MAX_CONNECTIONS = 24;
-const DEFAULT_MAX_CONNECTIONS_PER_IP = 8;
-const DEFAULT_AUTH_TIMEOUT_MS = 5_000;
-const DEFAULT_IDLE_TIMEOUT_MS = 30_000;
-const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
-const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const DEFAULT_MAX_FRAMES_PER_MIN = 4_800;
-const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const DEFAULT_MAX_TTS_AUDIO_BYTES = 16 * 1024 * 1024;
-const DEFAULT_MAX_TRANSCRIPT_BYTES = 32 * 1024;
-const DEFAULT_MAX_BACKPRESSURE_BYTES = 1024 * 1024;
-const DEFAULT_MAX_PENDING_FRAMES = 64;
-const AUTHENTICATED_PAUSE_HIGH_WATER = 64;
-const AUTHENTICATED_RESUME_LOW_WATER = 32;
-const AUTHENTICATED_HARD_QUEUE_CAP = 4_096;
-const DEFAULT_HANDOFF_COOLDOWN_MS = 4_000;
-const DEFAULT_HANDOFF_HYSTERESIS_MARGIN = 6;
-const DEFAULT_RING_CAPACITY_BYTES = 64_000;
-const MAX_HANDOFF_HISTORY = 100;
-
-export interface WyomingSatelliteRegistration {
-  readonly satelliteId: string;
-  readonly roomId: string;
-  readonly deviceModel?: string;
-  readonly rssiDbm?: number;
-  readonly doaDegrees?: number | null;
-  readonly hardwareMuteState?: HardwareMuteState;
-  readonly speechEnergyDb?: number;
-  readonly wakeWordConfidence?: number;
-  readonly remoteAddress?: string;
-  readonly connected?: boolean;
-}
-
-export interface WyomingSatelliteTelemetryPatch {
-  readonly roomId?: string;
-  readonly deviceModel?: string;
-  readonly rssiDbm?: number;
-  readonly doaDegrees?: number | null;
-  readonly hardwareMuteState?: HardwareMuteState;
-  readonly speechEnergyDb?: number;
-  readonly wakeWordConfidence?: number;
-  readonly connected?: boolean;
-}
-
-export interface WyomingSatelliteState {
-  readonly satelliteId: string;
-  readonly roomId: string;
-  readonly deviceModel: string;
-  readonly rssiDbm: number;
-  readonly doaDegrees: number | null;
-  readonly hardwareMuteState: HardwareMuteState;
-  readonly unmuteConfirmed: boolean;
-  readonly speechEnergyDb: number;
-  readonly wakeWordConfidence: number;
-  readonly remoteAddress: string | null;
-  readonly connected: boolean;
-  readonly registeredAtMs: number;
-  readonly lastSeenAtMs: number;
-  readonly lastMuteChangeAtMs: number;
-  readonly bufferedBytes: number;
-  readonly droppedMutedChunks: number;
-  readonly scrubCount: number;
-  readonly lastScrubReceipt: AudioScrubReceipt | null;
-  readonly utteranceBlockedReason: string | null;
-}
-
-export type WyomingAudioRejectReason =
-  | "unknown_satellite"
-  | "hardware_mute_active"
-  | "hardware_mute_unconfirmed";
-
-export interface WyomingAudioChunkDecision {
-  readonly accepted: boolean;
-  readonly satelliteId: string;
-  readonly roomId?: string;
-  readonly reason?: WyomingAudioRejectReason;
-  readonly bufferedBytes: number;
-  readonly scrubReceipt?: AudioScrubReceipt;
-}
-
-export interface WyomingWakeDispatchCheck {
-  readonly allowed: boolean;
-  readonly satelliteId: string;
-  readonly roomId?: string;
-  readonly reason?: WyomingAudioRejectReason;
-}
-
-export type WyomingHandoffReason =
-  | "initial_lock"
-  | "same_satellite"
-  | "handoff_promoted"
-  | "failover_unmuted"
-  | "forced_handoff"
-  | "unknown_satellite"
-  | "target_hardware_muted"
-  | "target_disconnected"
-  | "cooldown_active"
-  | "hysteresis_hold";
-
-export interface WyomingRoomHandoffDecision {
-  readonly switched: boolean;
-  readonly reason: WyomingHandoffReason;
-  readonly previousRoomId: string | null;
-  readonly activeRoomId: string | null;
-  readonly previousSatelliteId: string | null;
-  readonly activeSatelliteId: string | null;
-  readonly candidateRoomId?: string;
-  readonly candidateSatelliteId?: string;
-  readonly scoreDelta?: number;
-  readonly requiredMargin?: number;
-  readonly cooldownRemainingMs?: number;
-  readonly timestampMs: number;
-}
-
-export interface WyomingHardwareMuteEvent {
-  readonly satelliteId: string;
-  readonly roomId: string;
-  readonly previousState: HardwareMuteState;
-  readonly hardwareMuteState: HardwareMuteState;
-  readonly unmuteConfirmed: boolean;
-  readonly scrubbed: boolean;
-  readonly scrubReceipt?: AudioScrubReceipt;
-  readonly failoverRoomId: string | null;
-  readonly timestampMs: number;
-}
-
-export interface WyomingRoomTtsTarget {
-  readonly ok: true;
-  readonly satelliteId: string;
-  readonly roomId: string;
-  readonly deviceModel: string;
-}
-
-export interface WyomingRoomTtsTargetFailure {
-  readonly ok: false;
-  readonly reason: string;
-}
-
-export interface WyomingRoomTtsReceipt {
-  readonly delivered: boolean;
-  readonly targetRoomId: string | null;
-  readonly targetSatelliteId: string | null;
-  readonly bytesSent: number;
-  readonly chunksSent: number;
-  readonly otherRoomsIsolated: boolean;
-  readonly reason?: string;
-}
-
-export interface WyomingMultiRoomSnapshot {
-  readonly activeRoomId: string | null;
-  readonly activeSatelliteId: string | null;
-  readonly lastHandoffAtMs: number | null;
-  readonly handoffCooldownMs: number;
-  readonly handoffHysteresisMargin: number;
-  readonly satelliteCount: number;
-  readonly totalMutedChunksDropped: number;
-  readonly totalAudioScrubs: number;
-  readonly satellites: readonly WyomingSatelliteState[];
-  readonly recentHandoffs: readonly WyomingRoomHandoffDecision[];
-}
-
-export interface WyomingMultiRoomRouterOptions {
-  readonly sentinelPlane?: Tier1SentinelPlane;
-  readonly handoffCooldownMs?: number;
-  readonly handoffHysteresisMargin?: number;
-  readonly ringCapacityBytes?: number;
-  readonly nowMs?: () => number;
-  readonly onRoomHandoff?: (decision: WyomingRoomHandoffDecision) => void;
-  readonly onHardwareMuteTransition?: (event: WyomingHardwareMuteEvent) => void;
-}
-
-function normalizeSafeId(raw: unknown, label: string): string {
-  if (typeof raw !== "string") {
-    throw new Error(`Invalid Wyoming ${label}: expected non-empty string.`);
-  }
-  const clean = raw.trim();
-  if (!SAFE_ID_RE.test(clean)) {
-    throw new Error(`Invalid Wyoming ${label} "${withoutSecrets(raw).slice(0, 48)}".`);
-  }
-  return clean;
-}
-
-function clampFinite(value: unknown, fallback: number, min: number, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, value));
-}
-
-function normalizeDoa(value: unknown): number | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value !== "number" || !Number.isFinite(value)) return null;
-  const wrapped = ((value % 360) + 360) % 360;
-  return Number(wrapped.toFixed(2));
-}
 
 export function normalizeHardwareMuteState(raw: unknown): HardwareMuteState | null {
   if (typeof raw === "boolean") {
@@ -273,57 +129,6 @@ export function normalizeHardwareMuteState(raw: unknown): HardwareMuteState | nu
     }
   }
   return null;
-}
-
-interface InternalSatelliteRecord {
-  satelliteId: string;
-  roomId: string;
-  deviceModel: string;
-  rssiDbm: number;
-  doaDegrees: number | null;
-  hardwareMuteState: HardwareMuteState;
-  unmuteConfirmed: boolean;
-  speechEnergyDb: number;
-  wakeWordConfidence: number;
-  remoteAddress: string | null;
-  connected: boolean;
-  registeredAtMs: number;
-  lastSeenAtMs: number;
-  lastMuteChangeAtMs: number;
-  droppedMutedChunks: number;
-  scrubCount: number;
-  lastScrubReceipt: AudioScrubReceipt | null;
-  utteranceBlockedReason: string | null;
-  ring: AudioRingBuffer;
-  externalScrubbers: Set<() => { bytesZeroized: number; residualNonZeroBytes: number }>;
-}
-
-function computeSatelliteScore(rec: InternalSatelliteRecord): number {
-  return rec.rssiDbm + rec.speechEnergyDb * 0.5 + rec.wakeWordConfidence * 15;
-}
-
-function toPublicState(rec: InternalSatelliteRecord): WyomingSatelliteState {
-  return {
-    satelliteId: rec.satelliteId,
-    roomId: rec.roomId,
-    deviceModel: rec.deviceModel,
-    rssiDbm: rec.rssiDbm,
-    doaDegrees: rec.doaDegrees,
-    hardwareMuteState: rec.hardwareMuteState,
-    unmuteConfirmed: rec.unmuteConfirmed,
-    speechEnergyDb: rec.speechEnergyDb,
-    wakeWordConfidence: rec.wakeWordConfidence,
-    remoteAddress: rec.remoteAddress,
-    connected: rec.connected,
-    registeredAtMs: rec.registeredAtMs,
-    lastSeenAtMs: rec.lastSeenAtMs,
-    lastMuteChangeAtMs: rec.lastMuteChangeAtMs,
-    bufferedBytes: rec.ring.bytesFilled,
-    droppedMutedChunks: rec.droppedMutedChunks,
-    scrubCount: rec.scrubCount,
-    lastScrubReceipt: rec.lastScrubReceipt,
-    utteranceBlockedReason: rec.utteranceBlockedReason,
-  };
 }
 
 /**
@@ -1062,66 +867,13 @@ export interface WyomingMultiRoomBridgeOptions extends WyomingBridgeOptions {
   readonly handoffHysteresisMargin?: number;
   readonly nowMs?: () => number;
   /** Optional wake-word callback invoked ONLY when satellite is electrically unmuted. */
-  readonly onWakeDetected?: (event: {
-    satelliteId: string;
-    roomId: string;
-    wakeWord: string;
-    handoff: WyomingRoomHandoffDecision;
-  }) => void;
+  readonly onWakeDetected?: WyomingWakeDetectedCallback;
   /** Optional household isolation manager for CPU-only CAM++/Fbank room speaker attribution. */
   readonly household?: HouseholdIsolationManager;
   /** Optional opt-in `CC-BY-4.0` pyannote multi-speaker diarizer. */
   readonly diarization?: PyannoteDiarizationAdapter;
   /** Optional structured attribution callback emitted per Wyoming room utterance. */
-  readonly onSpeakerAttribution?: (event: {
-    readonly satelliteId: string | null;
-    readonly roomId: string;
-    readonly attribution: RoomSpeakerAttribution;
-    readonly profile: HouseholdProfile | null;
-    readonly transcript: string;
-    readonly wakeToTranscriptMs?: number;
-  }) => void;
-}
-
-/** Converts interleaved signed PCM16LE bytes into mono `Float32Array` in `[-1, 1]`. */
-function pcm16LeToMonoFloat32(pcm: Buffer, channels = 1): Float32Array {
-  const ch = Math.max(1, Math.trunc(channels));
-  const frameStride = ch * 2;
-  const frameCount = Math.floor(pcm.length / frameStride);
-  const out = new Float32Array(frameCount);
-  for (let i = 0; i < frameCount; i += 1) {
-    let sum = 0;
-    const base = i * frameStride;
-    for (let c = 0; c < ch; c += 1) {
-      sum += pcm.readInt16LE(base + c * 2) / 32_768;
-    }
-    out[i] = sum / ch;
-  }
-  return out;
-}
-
-interface BoundSocketEntry {
-  readonly socket: Socket;
-  readonly writeEvent: (ev: WyomingEvent) => boolean;
-  readonly writeEventAsync: (ev: WyomingEvent) => Promise<boolean>;
-  readonly scrubPendingChunks: () => { bytesZeroized: number; residualNonZeroBytes: number };
-}
-
-function withDeadline<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-    timer.unref?.();
-    promise.then(
-      (val) => {
-        clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        clearTimeout(timer);
-        reject(err);
-      },
-    );
-  });
+  readonly onSpeakerAttribution?: WyomingSpeakerAttributionCallback;
 }
 
 /**
@@ -1348,7 +1100,7 @@ export class WyomingMultiRoomBridgeServer {
    * Routes a TTS reply strictly to the targeted (or currently active) room's TCP satellite socket.
    * Never broadcasts audio to other connected rooms.
    */
-  async dispatchRoomTts(request: {
+  dispatchRoomTts(request: {
     text: string;
     targetRoomId?: string;
     targetSatelliteId?: string;
@@ -1357,1226 +1109,54 @@ export class WyomingMultiRoomBridgeServer {
     audioPcm?: Buffer;
     format?: WyomingAudioFormat;
   }): Promise<WyomingRoomTtsReceipt> {
-    const text = request.text.trim();
-    if (!text && !request.audioPcm) {
-      return {
-        delivered: false,
-        targetRoomId: null,
-        targetSatelliteId: null,
-        bytesSent: 0,
-        chunksSent: 0,
-        otherRoomsIsolated: true,
-        reason: "TTS dispatch requires non-empty text or PCM audio.",
-      };
-    }
-
-    const target = this.router.resolveTtsTarget({
-      ...(request.targetRoomId ? { targetRoomId: request.targetRoomId } : {}),
-      ...(request.targetSatelliteId ? { targetSatelliteId: request.targetSatelliteId } : {}),
-    });
-    if (!target.ok) {
-      return {
-        delivered: false,
-        targetRoomId: null,
-        targetSatelliteId: null,
-        bytesSent: 0,
-        chunksSent: 0,
-        otherRoomsIsolated: true,
-        reason: target.reason,
-      };
-    }
-
-    const bound = this.satelliteSockets.get(target.satelliteId);
-    if (!bound || bound.socket.destroyed || !bound.socket.writable) {
-      return {
-        delivered: false,
-        targetRoomId: target.roomId,
-        targetSatelliteId: target.satelliteId,
-        bytesSent: 0,
-        chunksSent: 0,
-        otherRoomsIsolated: true,
-        reason: `No writable TCP connection for satellite "${target.satelliteId}".`,
-      };
-    }
-
-    let audioPcm: Buffer;
-    let format: WyomingAudioFormat;
-    if (request.audioPcm) {
-      audioPcm = request.audioPcm;
-      format = request.format ?? { rate: 24_000, width: 2, channels: 1 };
-    } else if (this.onSynthesize) {
-      const synth = await withDeadline(
-        this.onSynthesize(text, {
-          ...(request.voice ? { voice: request.voice } : {}),
-          ...(request.language ? { language: request.language } : {}),
-          remoteAddress: normalizeClientIp(bound.socket.remoteAddress),
-        }),
-        this.requestTimeoutMs,
-        "Wyoming room TTS synthesis timed out.",
-      );
-      audioPcm = synth.audioPcm;
-      format = synth.format;
-    } else {
-      audioPcm = Buffer.from(text, "utf8");
-      format = request.format ?? { rate: 24_000, width: 2, channels: 1 };
-    }
-
-    if (audioPcm.length > this.maxTtsAudioBytes) {
-      return {
-        delivered: false,
-        targetRoomId: target.roomId,
-        targetSatelliteId: target.satelliteId,
-        bytesSent: 0,
-        chunksSent: 0,
-        otherRoomsIsolated: true,
-        reason: "Synthesized room TTS audio exceeded maximum allowed bytes.",
-      };
-    }
-
-    const started = await bound.writeEventAsync({
-      type: "audio-start",
-      data: {
-        rate: format.rate,
-        width: format.width,
-        channels: format.channels,
-        roomId: target.roomId,
-        satelliteId: target.satelliteId,
-        text,
+    return dispatchWyomingRoomTts(
+      {
+        router: this.router,
+        satelliteSockets: this.satelliteSockets,
+        onSynthesize: this.onSynthesize,
+        requestTimeoutMs: this.requestTimeoutMs,
+        maxTtsAudioBytes: this.maxTtsAudioBytes,
       },
-    });
-    if (!started) {
-      return {
-        delivered: false,
-        targetRoomId: target.roomId,
-        targetSatelliteId: target.satelliteId,
-        bytesSent: 0,
-        chunksSent: 0,
-        otherRoomsIsolated: true,
-        reason: "Failed to write audio-start frame to target satellite.",
-      };
-    }
-
-    let chunksSent = 0;
-    const chunkSize = 16_384;
-    for (let off = 0; off < audioPcm.length; off += chunkSize) {
-      const slice = audioPcm.subarray(off, Math.min(audioPcm.length, off + chunkSize));
-      const ok = await bound.writeEventAsync({
-        type: "audio-chunk",
-        data: {
-          rate: format.rate,
-          width: format.width,
-          channels: format.channels,
-          roomId: target.roomId,
-          satelliteId: target.satelliteId,
-        },
-        payload: slice,
-      });
-      if (!ok) {
-        return {
-          delivered: false,
-          targetRoomId: target.roomId,
-          targetSatelliteId: target.satelliteId,
-          bytesSent: off,
-          chunksSent,
-          otherRoomsIsolated: true,
-          reason: "Socket backpressure or write failure while streaming room TTS.",
-        };
-      }
-      chunksSent += 1;
-    }
-
-    await bound.writeEventAsync({
-      type: "audio-stop",
-      data: { roomId: target.roomId, satelliteId: target.satelliteId },
-    });
-
-    return {
-      delivered: true,
-      targetRoomId: target.roomId,
-      targetSatelliteId: target.satelliteId,
-      bytesSent: audioPcm.length,
-      chunksSent,
-      otherRoomsIsolated: true,
-    };
-  }
-
-  private transcriberUsable(): boolean {
-    try {
-      return this.asrInstalled?.() ?? true;
-    } catch {
-      return false;
-    }
-  }
-
-  private buildInfoEvent(): WyomingEvent {
-    const attribution = {
-      name: "Astra Navi",
-      url: "https://github.com/bwiemz/astra-navi-desktop",
-    };
-    const canTranscribe = this.onTranscribe !== undefined && this.transcriberUsable();
-    const snap = this.router.snapshot();
-    return {
-      type: "info",
-      data: {
-        asr: [
-          {
-            name: "astra-asr",
-            description: this.info.description,
-            installed: canTranscribe,
-            version: this.info.version,
-            attribution,
-            models: [
-              {
-                name: this.info.asrModel?.name ?? "astra-multilingual-asr",
-                description: this.info.asrModel?.description ?? "",
-                installed: canTranscribe,
-                version: this.info.version,
-                attribution,
-                languages: [...this.info.languages],
-              },
-            ],
-          },
-        ],
-        tts: [
-          {
-            name: "astra-tts",
-            description: this.info.description,
-            installed: true,
-            version: this.info.version,
-            attribution,
-            voices: (this.info.voices ?? []).map((v) => ({
-              name: v.name,
-              description: v.description ?? v.name,
-              installed: true,
-              version: this.info.version,
-              attribution,
-              languages: [...v.languages],
-            })),
-          },
-        ],
-        satellite: {
-          name: this.info.name,
-          description: this.info.description,
-          installed: true,
-          version: this.info.version,
-          attribution,
-          area: snap.activeRoomId ?? "lan-home",
-          active_wake_words: [...(this.info.wakeWords ?? [])],
-          multi_room: true,
-          hardware_mute_fail_closed: true,
-          active_room_id: snap.activeRoomId,
-          active_satellite_id: snap.activeSatelliteId,
-          connected_satellites: snap.satelliteCount,
-        },
-      },
-    };
+      request,
+    );
   }
 
   private handleConnection(socket: Socket): void {
-    const remoteIp = normalizeClientIp(socket.remoteAddress);
-    if (!this.isRemoteAddressAllowed(socket.remoteAddress)) {
-      socket.destroy();
-      return;
-    }
-    if (this.sockets.size >= this.maxConnections) {
-      socket.destroy();
-      return;
-    }
-    let ipConnCount = 0;
-    for (const ip of this.socketIps.values()) {
-      if (ip === remoteIp) ipConnCount += 1;
-    }
-    if (ipConnCount >= this.maxConnectionsPerIp) {
-      socket.destroy();
-      return;
-    }
-
-    const connRate = this.preAuthLimiter.consume(`ip:${remoteIp}`);
-    if (!connRate.allowed) {
-      this.drainingSockets.add(socket);
-      let drainTimer: ReturnType<typeof setTimeout> | null = null;
-      const finishDrain = (): void => {
-        if (drainTimer) {
-          clearTimeout(drainTimer);
-          drainTimer = null;
-        }
-        this.drainingSockets.delete(socket);
-      };
-      socket.once("close", finishDrain);
-      socket.on("error", () => {
-        finishDrain();
-        if (!socket.destroyed) socket.destroy();
-      });
-      if (!socket.destroyed && socket.writable) {
-        drainTimer = setTimeout(() => {
-          drainTimer = null;
-          if (!socket.destroyed) socket.destroy();
-        }, 250);
-        drainTimer.unref?.();
-        try {
-          socket.end(
-            encodeWyomingEvent({
-              type: "error",
-              data: { code: "rate_limited", text: "Wyoming connection rate limit exceeded." },
-            }),
-          );
-        } catch {
-          finishDrain();
-          socket.destroy();
-        }
-      } else {
-        finishDrain();
-        socket.destroy();
-      }
-      return;
-    }
-
-    this.sockets.add(socket);
-    this.socketIps.set(socket, remoteIp);
-
-    const parser = new WyomingFrameParser();
-    let audioChunks: Buffer[] = [];
-    let audioBytes = 0;
-    let audioFormat: WyomingAudioFormat = { rate: 16_000, width: 2, channels: 1 };
-    let pendingLanguage: string | undefined;
-    let boundSatelliteId: string | null = null;
-    let detachScrubber: (() => void) | null = null;
-    let utteranceAbortedByMute = false;
-    let authenticated = false;
-    let verifiedToken: VerifiedListenerToken | null = null;
-    let closed = false;
-    const queuedEvents: WyomingEvent[] = [];
-    let drainingQueue = false;
-    let pausedForBackpressure = false;
-    let authTimer: ReturnType<typeof setTimeout> | null = null;
-    let forceDestroyTimer: ReturnType<typeof setTimeout> | null = null;
-
-    const scrubPendingChunks = (): { bytesZeroized: number; residualNonZeroBytes: number } => {
-      let bytesZeroized = 0;
-      let residualNonZeroBytes = 0;
-      for (const buf of audioChunks) {
-        buf.fill(0);
-        bytesZeroized += buf.byteLength;
-        for (let i = 0; i < buf.length; i += 1) {
-          if (buf[i] !== 0) residualNonZeroBytes += 1;
-        }
-      }
-      audioChunks = [];
-      audioBytes = 0;
-      return { bytesZeroized, residualNonZeroBytes };
-    };
-
-    const writeEvent = (ev: WyomingEvent): boolean => {
-      if (socket.destroyed || !socket.writable) return false;
-      if (socket.writableLength > this.maxSocketBackpressureBytes) {
-        closed = true;
-        socket.destroy();
-        return false;
-      }
-      const encoded = encodeWyomingEvent(ev);
-      if (encoded.length > this.maxResponseBytes) {
-        if (ev.type !== "error") {
-          const errBuf = encodeWyomingEvent({
-            type: "error",
-            data: { code: "response_too_large", text: "Wyoming response exceeded maximum size." },
-          });
-          if (errBuf.length <= this.maxResponseBytes) socket.write(errBuf);
-        }
-        return false;
-      }
-      socket.write(encoded);
-      return true;
-    };
-
-    const waitForDrain = (): Promise<boolean> =>
-      new Promise<boolean>((resolveDrain) => {
-        if (closed || socket.destroyed || !socket.writable) {
-          resolveDrain(false);
-          return;
-        }
-        let settled = false;
-        const finish = (ok: boolean): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          socket.off("drain", onDrain);
-          socket.off("close", onFail);
-          socket.off("error", onFail);
-          resolveDrain(ok);
-        };
-        const onDrain = (): void => finish(!closed && !socket.destroyed && socket.writable);
-        const onFail = (): void => finish(false);
-        const timer = setTimeout(() => finish(false), this.requestTimeoutMs);
-        timer.unref?.();
-        socket.once("drain", onDrain);
-        socket.once("close", onFail);
-        socket.once("error", onFail);
-      });
-
-    const writeEventAsync = async (ev: WyomingEvent): Promise<boolean> => {
-      if (closed || socket.destroyed || !socket.writable) return false;
-      const encoded = encodeWyomingEvent(ev);
-      if (encoded.length > this.maxResponseBytes) {
-        if (ev.type !== "error") {
-          const errBuf = encodeWyomingEvent({
-            type: "error",
-            data: { code: "response_too_large", text: "Wyoming response exceeded maximum size." },
-          });
-          if (errBuf.length <= this.maxResponseBytes) socket.write(errBuf);
-        }
-        return false;
-      }
-      if (socket.writableLength >= this.maxSocketBackpressureBytes) {
-        if (!(await waitForDrain())) return false;
-      }
-      if (closed || socket.destroyed || !socket.writable) return false;
-      const ok = socket.write(encoded);
-      if (!ok && socket.writableLength >= Math.floor(this.maxSocketBackpressureBytes / 2)) {
-        if (!(await waitForDrain())) return false;
-      }
-      return true;
-    };
-
-    const cleanup = (): void => {
-      closed = true;
-      scrubPendingChunks();
-      detachScrubber?.();
-      detachScrubber = null;
-      if (boundSatelliteId) {
-        const entry = this.satelliteSockets.get(boundSatelliteId);
-        if (entry?.socket === socket) {
-          this.satelliteSockets.delete(boundSatelliteId);
-          this.router.markDisconnected(boundSatelliteId);
-        }
-        boundSatelliteId = null;
-      }
-      if (authTimer) {
-        clearTimeout(authTimer);
-        authTimer = null;
-      }
-      if (forceDestroyTimer) {
-        clearTimeout(forceDestroyTimer);
-        forceDestroyTimer = null;
-      }
-      this.sockets.delete(socket);
-      this.socketIps.delete(socket);
-    };
-    socket.on("close", cleanup);
-    socket.on("error", cleanup);
-
-    const closeSocketWithFrame = (ev: WyomingEvent): void => {
-      if (closed) return;
-      closed = true;
-      if (authTimer) {
-        clearTimeout(authTimer);
-        authTimer = null;
-      }
-      if (!socket.destroyed && socket.writable) {
-        if (!forceDestroyTimer) {
-          forceDestroyTimer = setTimeout(() => {
-            forceDestroyTimer = null;
-            if (!socket.destroyed) socket.destroy();
-          }, 250);
-          forceDestroyTimer.unref?.();
-        }
-        try {
-          socket.end(encodeWyomingEvent(ev));
-        } catch {
-          if (forceDestroyTimer) {
-            clearTimeout(forceDestroyTimer);
-            forceDestroyTimer = null;
-          }
-          socket.destroy();
-        }
-      } else {
-        socket.destroy();
-      }
-    };
-
-    authTimer = setTimeout(() => {
-      if (!authenticated && !closed) {
-        closeSocketWithFrame({
-          type: "error",
-          data: { code: "auth_timeout", text: "Wyoming authentication timed out." },
-        });
-      }
-    }, this.authTimeoutMs);
-    authTimer.unref?.();
-
-    socket.setTimeout(this.idleTimeoutMs);
-    socket.on("timeout", () => {
-      closed = true;
-      socket.destroy();
-    });
-
-    const extractAuthCandidate = (data?: Record<string, unknown>): string | null => {
-      if (!data) return null;
-      for (const field of ["token", "authToken", "psk", "bearerToken"]) {
-        const val = data[field];
-        if (typeof val === "string" && val.trim().length > 0) return val.trim();
-      }
-      const authz = data["authorization"];
-      if (typeof authz === "string") return extractBearerToken(authz);
-      return null;
-    };
-
-    const bindSatelliteFromData = (data: Record<string, unknown>): WyomingSatelliteState | null => {
-      const satIdRaw =
-        typeof data["satelliteId"] === "string"
-          ? data["satelliteId"]
-          : typeof data["satellite_id"] === "string"
-            ? data["satellite_id"]
-            : boundSatelliteId;
-      const roomIdRaw =
-        typeof data["roomId"] === "string"
-          ? data["roomId"]
-          : typeof data["room_id"] === "string"
-            ? data["room_id"]
-            : typeof data["area"] === "string"
-              ? data["area"]
-              : undefined;
-      if (!satIdRaw || !roomIdRaw) return null;
-      const muteRaw =
-        data["hardwareMuteState"] ?? data["hardware_mute_state"] ?? data["hardwareMute"] ?? data["muted"];
-      // When omitted on re-registration, pass undefined so `registerSatellite` preserves existing mute state;
-      // fail closed to "unknown" if a supplied non-undefined mute field cannot be parsed.
-      const parsedMute: HardwareMuteState | undefined =
-        muteRaw === undefined ? undefined : (normalizeHardwareMuteState(muteRaw) ?? "unknown");
-      const existingOwner = this.satelliteSockets.get(satIdRaw.trim());
-      if (existingOwner && existingOwner.socket !== socket && !existingOwner.socket.destroyed) {
-        return null;
-      }
-      const state = this.router.registerSatellite({
-        satelliteId: satIdRaw,
-        roomId: roomIdRaw,
-        deviceModel:
-          typeof data["deviceModel"] === "string"
-            ? data["deviceModel"]
-            : typeof data["device_model"] === "string"
-              ? data["device_model"]
-              : "Home Assistant Voice PE",
-        rssiDbm: typeof data["rssiDbm"] === "number" ? data["rssiDbm"] : typeof data["rssi_dbm"] === "number" ? data["rssi_dbm"] : -60,
-        doaDegrees:
-          typeof data["doaDegrees"] === "number"
-            ? data["doaDegrees"]
-            : typeof data["doa_degrees"] === "number"
-              ? data["doa_degrees"]
-              : null,
-        ...(parsedMute !== undefined ? { hardwareMuteState: parsedMute } : {}),
-        speechEnergyDb:
-          typeof data["speechEnergyDb"] === "number" ? data["speechEnergyDb"] : undefined,
-        wakeWordConfidence:
-          typeof data["wakeWordConfidence"] === "number" ? data["wakeWordConfidence"] : undefined,
-        remoteAddress: remoteIp,
-        connected: true,
-      });
-      detachScrubber?.();
-      boundSatelliteId = state.satelliteId;
-      detachScrubber = this.router.attachExternalScrubber(state.satelliteId, scrubPendingChunks);
-      this.satelliteSockets.set(state.satelliteId, {
-        socket,
-        writeEvent,
-        writeEventAsync,
-        scrubPendingChunks,
-      });
-      return state;
-    };
-
-    const processEvent = async (ev: WyomingEvent): Promise<void> => {
-      if (closed) return;
-
-      if (!authenticated) {
-        const preAuthRate = this.preAuthLimiter.consume(`ip:${remoteIp}`);
-        if (!preAuthRate.allowed) {
-          closeSocketWithFrame({
-            type: "error",
-            data: { code: "rate_limited", text: "Wyoming authentication rate limit exceeded." },
-          });
-          return;
-        }
-        if (ev.type !== "auth" && ev.type !== "authenticate") {
-          closeSocketWithFrame({
-            type: "error",
-            data: { code: "unauthorized", text: "Wyoming authentication required." },
-          });
-          return;
-        }
-        const candidate = extractAuthCandidate(ev.data);
-        const verified = this.tokenRegistry.verify(candidate);
-        if (!verified) {
-          closeSocketWithFrame({
-            type: "error",
-            data: { code: "unauthorized", text: "Invalid Wyoming authentication credentials." },
-          });
-          return;
-        }
-        if (authTimer) {
-          clearTimeout(authTimer);
-          authTimer = null;
-        }
-        authenticated = true;
-        verifiedToken = verified;
-        writeEvent({
-          type: "auth-ok",
-          data: { authenticated: true, tokenId: verified.id },
-        });
-        return;
-      }
-
-      if (ev.type === "auth" || ev.type === "authenticate") {
-        writeEvent({
-          type: "auth-ok",
-          data: { authenticated: true, tokenId: verifiedToken?.id ?? "unknown" },
-        });
-        return;
-      }
-
-      const clientKey = `ip:${remoteIp}|tok:${verifiedToken?.id ?? "unknown"}`;
-      const limiter = ev.type === "audio-chunk" ? this.frameLimiter : this.controlLimiter;
-      const rate = limiter.consume(clientKey);
-      if (!rate.allowed) {
-        closeSocketWithFrame({
-          type: "error",
-          data: { code: "rate_limited", text: "Wyoming rate limit exceeded." },
-        });
-        return;
-      }
-
-      if (ev.type !== "describe" && ev.type !== "ping" && ev.type !== "hardware-mute" && ev.type !== "satellite-mute") {
-        const blockedReason = this.inputGate?.() ?? null;
-        if (blockedReason !== null) {
-          scrubPendingChunks();
-          writeEvent({
-            type: "error",
-            data: { code: "blocked", text: withoutSecrets(blockedReason) },
-          });
-          return;
-        }
-      }
-
-      this.onSatelliteEvent?.(ev, remoteIp);
-      if (this.bus) {
-        this.bus.emit({
-          source: "mqtt",
-          topic: `wyoming/${ev.type}`,
-          payload: {
-            type: ev.type,
-            remoteIp,
-            ...(boundSatelliteId ? { satelliteId: boundSatelliteId } : {}),
-            data: scrubSecretsRecursive(ev.data ?? {}, withoutSecrets),
-            payloadBytes: ev.payload?.length ?? 0,
-          },
-        });
-      }
-
-      switch (ev.type) {
-        case "describe": {
-          writeEvent(this.buildInfoEvent());
-          return;
-        }
-        case "ping": {
-          writeEvent({
-            type: "pong",
-            data: ev.data?.["text"] ? { text: String(ev.data["text"]) } : {},
-          });
-          return;
-        }
-        case "satellite-register":
-        case "satellite-info": {
-          const registered = bindSatelliteFromData(ev.data ?? {});
-          if (!registered) {
-            writeEvent({
-              type: "error",
-              data: {
-                code: "invalid_satellite",
-                text: "satellite-register requires valid satelliteId and roomId.",
-              },
-            });
-            return;
-          }
-          const active = this.router.getActiveRoom();
-          writeEvent({
-            type: "satellite-registered",
-            data: {
-              satelliteId: registered.satelliteId,
-              roomId: registered.roomId,
-              deviceModel: registered.deviceModel,
-              hardwareMuteState: registered.hardwareMuteState,
-              activeRoomId: active.roomId,
-              activeSatelliteId: active.satelliteId,
-            },
-          });
-          return;
-        }
-        case "hardware-mute":
-        case "satellite-mute":
-        case "satellite-telemetry": {
-          const data = ev.data ?? {};
-          const requestedSatId =
-            typeof data["satelliteId"] === "string"
-              ? data["satelliteId"]
-              : typeof data["satellite_id"] === "string"
-                ? data["satellite_id"]
-                : null;
-          if (boundSatelliteId && requestedSatId && requestedSatId !== boundSatelliteId) {
-            writeEvent({
-              type: "error",
-              data: {
-                code: "satellite_mismatch",
-                text: "Refused cross-satellite telemetry/mute spoofing from another socket.",
-              },
-            });
-            return;
-          }
-          const satId = requestedSatId ?? boundSatelliteId;
-          if (!satId) {
-            writeEvent({
-              type: "error",
-              data: { code: "unknown_satellite", text: "Register satellite before reporting telemetry." },
-            });
-            return;
-          }
-          const owner = this.satelliteSockets.get(satId);
-          if (owner && owner.socket !== socket && !owner.socket.destroyed) {
-            writeEvent({
-              type: "error",
-              data: {
-                code: "satellite_mismatch",
-                text: "Refused telemetry/mute update for a satellite owned by another active socket.",
-              },
-            });
-            return;
-          }
-          const muteRaw =
-            data["hardwareMuteState"] ?? data["hardware_mute_state"] ?? data["hardwareMute"] ?? data["muted"];
-          const isExplicitMuteFrame = ev.type === "hardware-mute" || ev.type === "satellite-mute";
-          // Fail closed to "unknown" (scrubbing audio & locking capture) whenever a hardware-mute /
-          // satellite-mute frame omits or sends an unparseable mute value!
-          const parsedMute =
-            muteRaw === undefined
-              ? isExplicitMuteFrame
-                ? "unknown"
-                : null
-              : (normalizeHardwareMuteState(muteRaw) ?? "unknown");
-          const t0 = performance.now();
-          const updated = this.router.updateTelemetry(
-            satId,
-            {
-              ...(typeof data["rssiDbm"] === "number"
-                ? { rssiDbm: data["rssiDbm"] }
-                : typeof data["rssi_dbm"] === "number"
-                  ? { rssiDbm: data["rssi_dbm"] }
-                  : {}),
-              ...(typeof data["doaDegrees"] === "number"
-                ? { doaDegrees: data["doaDegrees"] }
-                : typeof data["doa_degrees"] === "number"
-                  ? { doaDegrees: data["doa_degrees"] }
-                  : {}),
-              ...(typeof data["speechEnergyDb"] === "number"
-                ? { speechEnergyDb: data["speechEnergyDb"] }
-                : {}),
-              ...(typeof data["wakeWordConfidence"] === "number"
-                ? { wakeWordConfidence: data["wakeWordConfidence"] }
-                : {}),
-              ...(parsedMute ? { hardwareMuteState: parsedMute } : {}),
-            },
-            { evaluateHandoff: ev.type === "satellite-telemetry" && data["requestHandoff"] === true },
-          );
-          if (parsedMute === "muted" || parsedMute === "unknown") {
-            utteranceAbortedByMute = true;
-          } else if (parsedMute === "unmuted") {
-            utteranceAbortedByMute = false;
-          }
-          writeEvent({
-            type: "hardware-mute-ack",
-            data: {
-              satelliteId: updated.state.satelliteId,
-              roomId: updated.state.roomId,
-              hardwareMuteState: updated.state.hardwareMuteState,
-              unmuteConfirmed: updated.state.unmuteConfirmed,
-              scrubbed: updated.muteEvent?.scrubbed === true,
-              residualNonZeroBytes: updated.muteEvent?.scrubReceipt?.residualNonZeroBytes ?? 0,
-              totalBytesZeroized: updated.muteEvent?.scrubReceipt?.totalBytesZeroized ?? 0,
-              latencyMs: Number((performance.now() - t0).toFixed(4)),
-              activeRoomId: this.router.getActiveRoom().roomId,
-              ...(updated.handoff ? { handoff: updated.handoff } : {}),
-            },
-          });
-          return;
-        }
-        case "detect":
-        case "wake": {
-          const data = ev.data ?? {};
-          const requestedSatId =
-            typeof data["satelliteId"] === "string"
-              ? data["satelliteId"]
-              : typeof data["satellite_id"] === "string"
-                ? data["satellite_id"]
-                : null;
-          if (boundSatelliteId && requestedSatId && requestedSatId !== boundSatelliteId) {
-            writeEvent({
-              type: "error",
-              data: {
-                code: "satellite_mismatch",
-                text: "Refused cross-satellite wake event from another socket.",
-              },
-            });
-            return;
-          }
-          const satId = requestedSatId ?? boundSatelliteId;
-          if (!satId) {
-            writeEvent({
-              type: "error",
-              data: { code: "unknown_satellite", text: "Satellite must register before wake detection." },
-            });
-            return;
-          }
-          const wakeOwner = this.satelliteSockets.get(satId);
-          if (wakeOwner && wakeOwner.socket !== socket && !wakeOwner.socket.destroyed) {
-            writeEvent({
-              type: "error",
-              data: {
-                code: "satellite_mismatch",
-                text: "Refused wake event for a satellite owned by another active socket.",
-              },
-            });
-            return;
-          }
-          const gate = this.router.canDispatchWakeOrAsr(satId);
-          if (!gate.allowed) {
-            writeEvent({
-              type: "error",
-              data: {
-                code: gate.reason ?? "hardware_mute_active",
-                accepted: false,
-                reason: gate.reason ?? "hardware_mute_active",
-                satelliteId: satId,
-                roomId: gate.roomId ?? null,
-                text: "Wake/ASR refused: electrical hardware mute is active or unconfirmed.",
-              },
-            });
-            return;
-          }
-          const handoff = this.router.requestRoomHandoff(satId, {
-            ...(typeof data["rssiDbm"] === "number" ? { rssiDbm: data["rssiDbm"] } : {}),
-            ...(typeof data["speechEnergyDb"] === "number"
-              ? { speechEnergyDb: data["speechEnergyDb"] }
-              : {}),
-            ...(typeof data["doaDegrees"] === "number" ? { doaDegrees: data["doaDegrees"] } : {}),
-            ...(typeof data["wakeWordConfidence"] === "number"
-              ? { wakeWordConfidence: data["wakeWordConfidence"] }
-              : {}),
-            ...(data["force"] === true ? { force: true } : {}),
-          });
-          const wakeWord = typeof data["name"] === "string" ? data["name"] : "astra";
-          this.onWakeDetected?.({
-            satelliteId: satId,
-            roomId: gate.roomId ?? "",
-            wakeWord,
-            handoff,
-          });
-          writeEvent({
-            type: "detection",
-            data: {
-              accepted: true,
-              name: wakeWord,
-              satelliteId: satId,
-              roomId: gate.roomId,
-              activeRoomId: handoff.activeRoomId,
-              activeSatelliteId: handoff.activeSatelliteId,
-              handoffSwitched: handoff.switched,
-              handoffReason: handoff.reason,
-            },
-          });
-          return;
-        }
-        case "transcribe": {
-          scrubPendingChunks();
-          utteranceAbortedByMute = false;
-          if (boundSatelliteId) {
-            const gate = this.router.canDispatchWakeOrAsr(boundSatelliteId);
-            if (!gate.allowed) {
-              utteranceAbortedByMute = true;
-              writeEvent({
-                type: "error",
-                data: {
-                  code: gate.reason ?? "hardware_mute_active",
-                  accepted: false,
-                  reason: gate.reason ?? "hardware_mute_active",
-                  satelliteId: boundSatelliteId,
-                  roomId: gate.roomId ?? null,
-                  text: "Transcribe refused: electrical hardware mute is active.",
-                },
-              });
-              return;
-            }
-          }
-          pendingLanguage =
-            typeof ev.data?.["language"] === "string" ? ev.data["language"] : undefined;
-          return;
-        }
-        case "audio-start": {
-          scrubPendingChunks();
-          utteranceAbortedByMute = false;
-          if (boundSatelliteId) {
-            const gate = this.router.canDispatchWakeOrAsr(boundSatelliteId);
-            if (!gate.allowed) {
-              utteranceAbortedByMute = true;
-              writeEvent({
-                type: "error",
-                data: {
-                  code: gate.reason ?? "hardware_mute_active",
-                  accepted: false,
-                  reason: gate.reason ?? "hardware_mute_active",
-                  satelliteId: boundSatelliteId,
-                  roomId: gate.roomId ?? null,
-                  text: "Audio capture refused: electrical hardware mute is active.",
-                },
-              });
-              return;
-            }
-          }
-          audioFormat = {
-            rate: Number(ev.data?.["rate"] ?? 16_000) || 16_000,
-            width: Number(ev.data?.["width"] ?? 2) || 2,
-            channels: Number(ev.data?.["channels"] ?? 1) || 1,
-          };
-          return;
-        }
-        case "audio-chunk": {
-          if (boundSatelliteId) {
-            const decision = this.router.ingestAudioChunk(
-              boundSatelliteId,
-              ev.payload ?? Buffer.alloc(0),
-            );
-            if (!decision.accepted) {
-              utteranceAbortedByMute = true;
-              scrubPendingChunks();
-              writeEvent({
-                type: "error",
-                data: {
-                  code: decision.reason ?? "hardware_mute_active",
-                  accepted: false,
-                  reason: decision.reason ?? "hardware_mute_active",
-                  satelliteId: boundSatelliteId,
-                  roomId: decision.roomId ?? null,
-                  residualNonZeroBytes: decision.scrubReceipt?.residualNonZeroBytes ?? 0,
-                  text: "Dropped audio chunk: electrical hardware mute is active.",
-                },
-              });
-              return;
-            }
-          }
-          if (ev.payload && ev.payload.length > 0) {
-            if (audioBytes + ev.payload.length > MAX_UTTERANCE_AUDIO_BYTES) {
-              scrubPendingChunks();
-              writeEvent({
-                type: "error",
-                data: {
-                  code: "audio_too_large",
-                  text: "Satellite utterance audio exceeded maximum buffer size.",
-                },
-              });
-              return;
-            }
-            audioChunks.push(Buffer.from(ev.payload));
-            audioBytes += ev.payload.length;
-          }
-          return;
-        }
-        case "audio-stop": {
-          if (boundSatelliteId) {
-            const gate = this.router.canDispatchWakeOrAsr(boundSatelliteId);
-            if (utteranceAbortedByMute || !gate.allowed) {
-              const scrubRes = scrubPendingChunks();
-              utteranceAbortedByMute = false;
-              writeEvent({
-                type: "error",
-                data: {
-                  code: gate.reason ?? "hardware_mute_active",
-                  accepted: false,
-                  reason: gate.reason ?? "hardware_mute_active",
-                  satelliteId: boundSatelliteId,
-                  roomId: gate.roomId ?? null,
-                  residualNonZeroBytes: scrubRes.residualNonZeroBytes,
-                  text: "ASR dispatch refused: utterance interrupted or blocked by electrical hardware mute.",
-                },
-              });
-              return;
-            }
-          }
-          const combined = Buffer.concat(audioChunks);
-          scrubPendingChunks();
-          if (!this.onTranscribe) {
-            combined.fill(0);
-            writeEvent({
-              type: "error",
-              data: {
-                code: "not_available",
-                text: "This bridge has no speech recognition, so the audio was not transcribed.",
-              },
-            });
-            return;
-          }
-          const boundState = boundSatelliteId ? this.router.getSatellite(boundSatelliteId) : null;
-          const activeRoomId = boundState?.roomId ?? this.router.getActiveRoom().roomId ?? "wyoming-room";
-          const turnStartMs = performance.now();
-          let speakerAttribution: RoomSpeakerAttribution | undefined;
-          let attributedProfile: HouseholdProfile | null = null;
-          let result: { text: string; language?: string };
-          try {
-            if (this.household && audioFormat.width === 2 && combined.length >= 512) {
-              const floatPcm = pcm16LeToMonoFloat32(combined, audioFormat.channels);
-              try {
-                const attrRes = await this.household.attributeRoomAudio(
-                  activeRoomId,
-                  floatPcm,
-                  audioFormat.rate,
-                  this.diarization ? { diarization: this.diarization } : {},
-                );
-                speakerAttribution = attrRes.attribution;
-                attributedProfile = attrRes.profile;
-              } finally {
-                floatPcm.fill(0);
-              }
-            }
-            result = await withDeadline(
-              this.onTranscribe(combined, audioFormat, {
-                language: pendingLanguage,
-                remoteAddress: remoteIp,
-              }),
-              this.requestTimeoutMs,
-              "Wyoming transcribe request timed out.",
-            );
-          } catch (err) {
-            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
-            writeEvent({
-              type: "error",
-              data: {
-                code: msg.includes("timed out") ? "request_timeout" : "handler_error",
-                text: msg,
-              },
-            });
-            return;
-          } finally {
-            combined.fill(0);
-          }
-          if (Buffer.byteLength(result.text, "utf8") > this.maxTranscriptBytes) {
-            writeEvent({
-              type: "error",
-              data: {
-                code: "response_too_large",
-                text: "Transcript exceeded maximum response size.",
-              },
-            });
-            return;
-          }
-          const wakeToTranscriptMs = Number((performance.now() - turnStartMs).toFixed(3));
-          if (speakerAttribution) {
-            this.onSpeakerAttribution?.({
-              satelliteId: boundSatelliteId,
-              roomId: activeRoomId,
-              attribution: speakerAttribution,
-              profile: attributedProfile,
-              transcript: result.text,
-              wakeToTranscriptMs,
-            });
-          }
-          writeEvent({
-            type: "transcript",
-            data: {
-              text: result.text,
-              ...(result.language ? { language: result.language } : {}),
-              ...(boundSatelliteId ? { satelliteId: boundSatelliteId } : {}),
-              roomId: activeRoomId,
-              ...(speakerAttribution
-                ? {
-                    speakerAttribution: {
-                      roomId: speakerAttribution.roomId,
-                      probableSpeaker: speakerAttribution.probableSpeaker,
-                      probableDisplayName: speakerAttribution.probableDisplayName,
-                      confidence: speakerAttribution.confidence,
-                      authTier: speakerAttribution.authTier,
-                      ambiguous: speakerAttribution.ambiguous,
-                      guestFallback: speakerAttribution.guestFallback,
-                      spokenIdentity: speakerAttribution.spokenIdentity,
-                      ...(speakerAttribution.overlappingSpeakers
-                        ? { overlappingSpeakers: [...speakerAttribution.overlappingSpeakers] }
-                        : {}),
-                    },
-                  }
-                : {}),
-            },
-          });
-          return;
-        }
-        case "synthesize": {
-          const text = typeof ev.data?.["text"] === "string" ? ev.data["text"].trim() : "";
-          const voiceData = ev.data?.["voice"] as { name?: string; language?: string } | undefined;
-          if (!text) {
-            writeEvent({
-              type: "error",
-              data: { code: "empty_text", text: "synthesize requires non-empty text." },
-            });
-            return;
-          }
-          let synth: { audioPcm: Buffer; format: WyomingAudioFormat };
-          try {
-            synth = this.onSynthesize
-              ? await withDeadline(
-                  this.onSynthesize(text, {
-                    voice: typeof voiceData?.name === "string" ? voiceData.name : undefined,
-                    language: typeof voiceData?.language === "string" ? voiceData.language : undefined,
-                    remoteAddress: remoteIp,
-                  }),
-                  this.requestTimeoutMs,
-                  "Wyoming synthesize request timed out.",
-                )
-              : {
-                  audioPcm: Buffer.alloc(0),
-                  format: { rate: 24_000, width: 2, channels: 1 },
-                };
-          } catch (err) {
-            const msg = withoutSecrets(err instanceof Error ? err.message : String(err));
-            writeEvent({
-              type: "error",
-              data: {
-                code: msg.includes("timed out") ? "request_timeout" : "handler_error",
-                text: msg,
-              },
-            });
-            return;
-          }
-          if (synth.audioPcm.length > this.maxTtsAudioBytes) {
-            writeEvent({
-              type: "error",
-              data: {
-                code: "response_too_large",
-                text: "Synthesized audio exceeded maximum response size.",
-              },
-            });
-            return;
-          }
-          if (
-            !(await writeEventAsync({
-              type: "audio-start",
-              data: {
-                rate: synth.format.rate,
-                width: synth.format.width,
-                channels: synth.format.channels,
-              },
-            }))
-          ) {
-            return;
-          }
-          const chunkSize = 16_384;
-          for (let off = 0; off < synth.audioPcm.length; off += chunkSize) {
-            const slice = synth.audioPcm.subarray(
-              off,
-              Math.min(synth.audioPcm.length, off + chunkSize),
-            );
-            if (
-              !(await writeEventAsync({
-                type: "audio-chunk",
-                data: {
-                  rate: synth.format.rate,
-                  width: synth.format.width,
-                  channels: synth.format.channels,
-                },
-                payload: slice,
-              }))
-            ) {
-              return;
-            }
-          }
-          await writeEventAsync({ type: "audio-stop" });
-          return;
-        }
-        default:
-          return;
-      }
-    };
-
-    const drainQueue = async (): Promise<void> => {
-      if (drainingQueue) return;
-      drainingQueue = true;
-      try {
-        while (!closed && queuedEvents.length > 0) {
-          const ev = queuedEvents.shift();
-          if (
-            pausedForBackpressure &&
-            queuedEvents.length <= AUTHENTICATED_RESUME_LOW_WATER &&
-            !closed &&
-            !socket.destroyed
-          ) {
-            pausedForBackpressure = false;
-            socket.resume();
-          }
-          if (!ev) continue;
-          try {
-            await processEvent(ev);
-          } catch (err: unknown) {
-            writeEvent({
-              type: "error",
-              data: {
-                code: "handler_error",
-                text: withoutSecrets(err instanceof Error ? err.message : String(err)),
-              },
-            });
-          }
-        }
-      } finally {
-        drainingQueue = false;
-        if (
-          pausedForBackpressure &&
-          queuedEvents.length <= AUTHENTICATED_RESUME_LOW_WATER &&
-          !closed &&
-          !socket.destroyed
-        ) {
-          pausedForBackpressure = false;
-          socket.resume();
-        }
-      }
-    };
-
-    socket.on("data", (chunk: Buffer) => {
-      if (closed) return;
-      let events: WyomingEvent[];
-      try {
-        events = parser.push(chunk);
-      } catch (err) {
-        closeSocketWithFrame({
-          type: "error",
-          data: {
-            code: "protocol_error",
-            text: withoutSecrets(err instanceof Error ? err.message : "Invalid Wyoming frame."),
-          },
-        });
-        return;
-      }
-      for (const ev of events) {
-        if (closed) break;
-        const hardLimit = authenticated
-          ? AUTHENTICATED_HARD_QUEUE_CAP
-          : DEFAULT_MAX_PENDING_FRAMES;
-        if (queuedEvents.length >= hardLimit) {
-          closeSocketWithFrame({
-            type: "error",
-            data: { code: "rate_limited", text: "Too many queued Wyoming frames." },
-          });
-          return;
-        }
-        queuedEvents.push(ev);
-        if (
-          authenticated &&
-          queuedEvents.length >= AUTHENTICATED_PAUSE_HIGH_WATER &&
-          !pausedForBackpressure
-        ) {
-          pausedForBackpressure = true;
-          socket.pause();
-        }
-      }
-      void drainQueue();
-    });
+    handleWyomingBridgeConnection(
+      {
+        router: this.router,
+        bus: this.bus,
+        info: this.info,
+        tokenRegistry: this.tokenRegistry,
+        maxConnections: this.maxConnections,
+        maxConnectionsPerIp: this.maxConnectionsPerIp,
+        authTimeoutMs: this.authTimeoutMs,
+        idleTimeoutMs: this.idleTimeoutMs,
+        requestTimeoutMs: this.requestTimeoutMs,
+        maxResponseBytes: this.maxResponseBytes,
+        maxTtsAudioBytes: this.maxTtsAudioBytes,
+        maxTranscriptBytes: this.maxTranscriptBytes,
+        maxSocketBackpressureBytes: this.maxSocketBackpressureBytes,
+        preAuthLimiter: this.preAuthLimiter,
+        controlLimiter: this.controlLimiter,
+        frameLimiter: this.frameLimiter,
+        onTranscribe: this.onTranscribe,
+        asrInstalled: this.asrInstalled,
+        onSynthesize: this.onSynthesize,
+        onSatelliteEvent: this.onSatelliteEvent,
+        onWakeDetected: this.onWakeDetected,
+        household: this.household,
+        diarization: this.diarization,
+        onSpeakerAttribution: this.onSpeakerAttribution,
+        inputGate: this.inputGate,
+        sockets: this.sockets,
+        drainingSockets: this.drainingSockets,
+        socketIps: this.socketIps,
+        satelliteSockets: this.satelliteSockets,
+        isRemoteAddressAllowed: (addr) => this.isRemoteAddressAllowed(addr),
+        normalizeHardwareMuteState,
+      },
+      socket,
+    );
   }
 }

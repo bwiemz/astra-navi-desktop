@@ -1,126 +1,108 @@
-import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
-import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
-import { stat } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join } from "node:path";
-import { z } from "zod";
+import { basename, join } from "node:path";
 import {
   auditRollingModelCatalog,
   auditSpeculativeDraftPins,
-  type AllowedDefaultSpdxLicense,
-  type AllowedSpdxLicense,
   type CatalogPinAuditReport,
 } from "./catalogPinning.ts";
+import { GTA1_7B_PIN, UI_TARS_1_5_7B_PIN } from "./hubModelPins.ts";
+import { BRAIN_MODELS, MOE_WORKSTATION_MODELS } from "./models/catalogData.ts";
 import {
-  GTA1_7B_PIN,
-  UI_TARS_1_5_7B_PIN,
-  type OptInGroundingModelPin,
-} from "./hubModelPins.ts";
+  buildLlamaCpp10ArgsImpl,
+  isMoeCpuOffloadAllowedForHostRamImpl,
+  isThinkingCapableModelImpl,
+  resolveMinHostRamGbForMoeCpuOffloadImpl,
+  resolveMtpLaunchConfigImpl,
+  resolveReasoningHistoryRuleImpl,
+} from "./models/kvAndQuant.ts";
+import {
+  listCatalogDownloadAssetsImpl,
+  resolveSpeculativeDraftForModelImpl,
+} from "./models/speculativeDrafts.ts";
+import type {
+  BrainChoice,
+  BrainModel,
+  CatalogDownloadAsset,
+  CustomBrainLookupEntry,
+  GroundingSidecarTierId,
+  GroundingSidecarTierSpec,
+  LlamaCliKvPrecision,
+  LlamaCpp10LaunchConfig,
+  PinnedSpeculativeDraftAsset,
+  ReasoningHistoryRule,
+  ResolvedGroundingSidecarPair,
+  ResolvedModel,
+  ResolvedSpeculativeDraftMatch,
+  ResolvedVisionMmproj,
+  ResolvedVisionSidecarPair,
+  RollingModelEntry,
+  SpeculativeDraftSpecType,
+} from "./models/types.ts";
+import {
+  resolveBrainImpl,
+  resolveGroundingSidecarPairImpl,
+  resolveVisionMmprojImpl,
+  resolveVisionSidecarPairImpl,
+} from "./models/visionAndSidecar.ts";
 
-/**
- * The open-weight language models the assistant can think with. All are Apache-2.0
- * licensed, download from Hugging Face without an account, and run entirely on this
- * computer.
- */
-export type ModelQuantization = "IQ3_S" | "IQ4_XS" | "Q4_K_M" | "Q5_K_M" | "Q6_K" | "Q8_0";
-
-export type KvCachePrecision = "f16" | "f8_e4m3" | "q8_0" | "q4_0" | "tq4" | "tq3";
-
-export type SpeculativeDraftSpecType =
-  | "draft-simple"
-  | "draft-dflash"
-  | "draft-dflash2"
-  | "draft-mtp";
-
-export interface SpeculativeDraftModel {
-  id: "qwen3.5-0.8b" | "qwen3.5-2b" | "qwen3.5-4b";
-  family: "qwen3.5";
-  fileName: string;
-  vramGb: number;
-  maxTargetParamsB: number;
-  expectedSpeedup: number;
-  specType?: SpeculativeDraftSpecType;
-  upstreamRevision?: string;
-  url?: string;
-  sizeBytes?: number;
-  sha256?: string;
-  spdxLicense?: AllowedDefaultSpdxLicense;
-  recommendedDraftMax?: number;
-}
-
-export const DRAFT_MODELS: readonly SpeculativeDraftModel[] = [
-  {
-    id: "qwen3.5-0.8b",
-    family: "qwen3.5",
-    fileName: "Qwen3.5-0.8B-Q4_K_M.gguf",
-    vramGb: 0.75,
-    maxTargetParamsB: 14,
-    expectedSpeedup: 1.85,
-    specType: "draft-simple",
-    upstreamRevision: "6ab461498e2023f6e3c1baea90a8f0fe38ab64d0",
-    url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
-    sizeBytes: 532_517_120,
-    sha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
-    spdxLicense: "Apache-2.0",
-    recommendedDraftMax: 5,
-  },
-  {
-    id: "qwen3.5-2b",
-    family: "qwen3.5",
-    fileName: "Qwen3.5-2B-Q4_K_M.gguf",
-    vramGb: 1.55,
-    maxTargetParamsB: 32,
-    expectedSpeedup: 2.15,
-    specType: "draft-simple",
-    upstreamRevision: "f6d5376be1edb4d416d56da11e5397a961aca8ae",
-    url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
-    sizeBytes: 1_280_835_840,
-    sha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
-    spdxLicense: "Apache-2.0",
-    recommendedDraftMax: 5,
-  },
-  {
-    id: "qwen3.5-4b",
-    family: "qwen3.5",
-    fileName: "Qwen3.5-4B-Q4_K_M.gguf",
-    vramGb: 2.9,
-    maxTargetParamsB: 120,
-    expectedSpeedup: 2.4,
-    specType: "draft-simple",
-    upstreamRevision: "e87f176479d0855a907a41277aca2f8ee7a09523",
-    url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
-    sizeBytes: 2_740_937_888,
-    sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
-    spdxLicense: "Apache-2.0",
-    recommendedDraftMax: 5,
-  },
-];
-
-export interface PinnedSpeculativeDraftAsset {
-  readonly id: string;
-  readonly label: string;
-  readonly family: string;
-  readonly specType: SpeculativeDraftSpecType;
-  readonly fileName: string;
-  readonly upstreamRevision: string;
-  readonly url: string;
-  readonly sizeBytes: number;
-  readonly sha256: string;
-  readonly spdxLicense: AllowedDefaultSpdxLicense;
-  /** Approximate total GPU VRAM overhead (weights + draft KV + scratch) in GiB. */
-  readonly vramGb: number;
-  /** Minimum total GPU VRAM (GiB) required before auto-enabling this GPU draft asset (never <= 8 GB). */
-  readonly minTotalVramGb: number;
-  /** Recommended `--spec-draft-n-max` token lookahead for this lossless drafter. */
-  readonly recommendedDraftMax: number;
-  /** Optional greedy draft probability threshold (`--spec-draft-p-min`) when using autoregressive drafts. */
-  readonly recommendedDraftPMin?: number;
-  /** Priority rank (higher wins when multiple compatible verified drafts exist on disk). */
-  readonly priority: number;
-  /** Target model presetIds / filename patterns that share an exact lossless vocabulary with this draft. */
-  readonly targetPresetIds: readonly string[];
-  readonly targetFilePatterns: readonly RegExp[];
-  readonly notes: string;
-}
+export {
+  BRAIN_MODELS,
+  DRAFT_MODELS,
+  FAMILY_REASONING_HISTORY_RULES,
+  MOE_WORKSTATION_MODELS,
+  SPECULATIVE_DRAFT_VRAM_RESERVE_GB,
+  VISION_SIDECAR_MODELS,
+} from "./models/catalogData.ts";
+export {
+  estimateHybridKvCacheBreakdown,
+  estimateKvCacheBytes,
+  selectQuantizationForBudget,
+  selectSpeculativeDraft,
+} from "./models/kvAndQuant.ts";
+export {
+  SignedRollingCatalogSchema,
+  signRollingCatalog,
+  verifyRollingCatalog,
+  type SignedRollingCatalog,
+} from "./models/signedCatalog.ts";
+export type {
+  BrainChoice,
+  BrainMmprojAsset,
+  BrainModel,
+  CatalogDownloadAsset,
+  CustomBrainLookupEntry,
+  DedicatedVisionModel,
+  DedicatedVisionUpgrade,
+  GroundingSidecarTierId,
+  GroundingSidecarTierSpec,
+  HybridAttentionSpec,
+  HybridKvCacheBreakdown,
+  KvCachePrecision,
+  LlamaCliKvPrecision,
+  LlamaCliSupportedFlags,
+  LlamaCpp10LaunchConfig,
+  ModelBenchmarkMetrics,
+  ModelQuantization,
+  PinnedModelDownload,
+  PinnedSpeculativeDraftAsset,
+  ReasoningHistoryPolicyId,
+  ReasoningHistoryRule,
+  ResolvedGroundingSidecarPair,
+  ResolvedModel,
+  ResolvedSpeculativeDraftMatch,
+  ResolvedVisionMmproj,
+  ResolvedVisionSidecarPair,
+  RollingModelEntry,
+  SpeculativeDraftModel,
+  SpeculativeDraftSpecType,
+} from "./models/types.ts";
+export {
+  extractModelIdentityStem,
+  isDownloaded,
+  isDownloadedSync,
+  pickAutomatically,
+  pickDedicatedVisionModel,
+  verifyModelSha256,
+} from "./models/visionAndSidecar.ts";
 
 /**
  * Commit-pinned, permissive OSI SPDX (`Apache-2.0` / `MIT`) lossless speculative decoding draft
@@ -244,9 +226,6 @@ export const PINNED_SPECULATIVE_DRAFT_ASSETS: readonly PinnedSpeculativeDraftAss
   },
 ];
 
-/** Minimum OS/compositor VRAM safety reserve (GiB) kept free before admitting a GPU draft model. */
-export const SPECULATIVE_DRAFT_VRAM_RESERVE_GB = 1.5;
-
 /** Looks up a pinned speculative draft catalog entry by exact GGUF basename (case-insensitive). */
 export function findPinnedSpeculativeDraftByFileName(
   fileNameOrPath: string | null | undefined,
@@ -257,19 +236,6 @@ export function findPinnedSpeculativeDraftByFileName(
     PINNED_SPECULATIVE_DRAFT_ASSETS.find((entry) => entry.fileName.toLowerCase() === target) ??
     null
   );
-}
-
-export interface ResolvedSpeculativeDraftMatch {
-  readonly asset: PinnedSpeculativeDraftAsset;
-  readonly draftPath: string;
-  readonly onDisk: boolean;
-  readonly fitsVram: boolean;
-  readonly requiredFreeVramBytes: number;
-  readonly specType: SpeculativeDraftSpecType;
-  readonly recommendedDraftMax: number;
-  readonly recommendedDraftPMin?: number;
-  readonly expectedSha256: string;
-  readonly reason: string;
 }
 
 /**
@@ -292,620 +258,21 @@ export function resolveSpeculativeDraftForModel(
     fileExists?: (path: string) => boolean;
   },
 ): ResolvedSpeculativeDraftMatch | null {
-  if (!targetModel) return null;
-  const exists = options?.fileExists ?? existsSync;
-  const requireOnDisk = options?.requireOnDisk !== false;
-  const allowedSet = options?.allowedSpecTypes ? new Set(options.allowedSpecTypes) : null;
-
-  let presetId = "";
-  let fileName: string;
-  let label: string;
-  let targetVramGb = 0;
-
-  if (typeof targetModel === "string") {
-    const hit = findCatalogEntry(targetModel) ?? findCatalogEntry(basename(targetModel));
-    if (hit) {
-      presetId = hit.presetId;
-      fileName = hit.model.fileName;
-      label = hit.model.label;
-      targetVramGb = hit.model.vramGb;
-    } else {
-      fileName = basename(targetModel);
-      label = targetModel;
-    }
-  } else {
-    fileName = targetModel.fileName ? basename(targetModel.fileName) : "";
-    label = targetModel.label ?? "";
-    targetVramGb = targetModel.vramGb ?? 0;
-    const hit =
-      (fileName ? findCatalogEntry(fileName) : null) ??
-      (fileName
-        ? ROLLING_MODEL_CATALOG.find(
-            (e) => e.model.fileName.toLowerCase() === fileName.toLowerCase(),
-          ) ?? null
-        : null);
-    if (hit) {
-      presetId = hit.presetId;
-      if (!targetVramGb) targetVramGb = hit.model.vramGb;
-    }
-  }
-
-  const haystack = `${presetId} ${fileName} ${label}`.trim();
-  if (!haystack) return null;
-
-  const totalVramGb =
-    typeof options?.totalVramBytes === "number" &&
-    Number.isFinite(options.totalVramBytes) &&
-    options.totalVramBytes > 0
-      ? options.totalVramBytes / MODELS_GIB
-      : null;
-
-  // Hard VRAM guard: <= 8 GB cards (<= 8.5 GiB) must NEVER load a GPU draft model (fall back to zero-VRAM ngram-mod).
-  const tightEightGbCard = totalVramGb !== null && totalVramGb <= 8.5;
-
-  const matching = PINNED_SPECULATIVE_DRAFT_ASSETS.filter((asset) => {
-    if (allowedSet && !allowedSet.has(asset.specType)) return false;
-    // Never pair a model with itself as its own draft!
-    if (fileName && asset.fileName.toLowerCase() === fileName.toLowerCase()) return false;
-    if (presetId && asset.targetPresetIds.includes(presetId)) return true;
-    return asset.targetFilePatterns.some((re) => re.test(haystack));
-  }).sort((a, b) => b.priority - a.priority || a.vramGb - b.vramGb);
-
-  let bestUnavailable: ResolvedSpeculativeDraftMatch | null = null;
-
-  for (const asset of matching) {
-    const draftPath = join(modelsDir, asset.fileName);
-    const onDisk = Boolean(modelsDir) && exists(draftPath);
-    const requiredFreeVramBytes = Math.round(
-      (asset.vramGb + SPECULATIVE_DRAFT_VRAM_RESERVE_GB) * MODELS_GIB,
-    );
-    const meetsTotalFloor =
-      !tightEightGbCard &&
-      (totalVramGb === null || totalVramGb >= asset.minTotalVramGb - 0.5) &&
-      (freeVramBytes !== null ||
-        totalVramGb === null ||
-        targetVramGb <= 0 ||
-        totalVramGb >= targetVramGb + asset.vramGb + 1.0);
-    const meetsFreeBudget =
-      freeVramBytes === null
-        ? !tightEightGbCard && meetsTotalFloor
-        : Number.isFinite(freeVramBytes) && freeVramBytes >= requiredFreeVramBytes;
-    const fitsVram = meetsTotalFloor && meetsFreeBudget;
-
-    const match: ResolvedSpeculativeDraftMatch = {
-      asset,
-      draftPath,
-      onDisk,
-      fitsVram,
-      requiredFreeVramBytes,
-      specType: asset.specType,
-      recommendedDraftMax: asset.recommendedDraftMax,
-      ...(asset.recommendedDraftPMin !== undefined
-        ? { recommendedDraftPMin: asset.recommendedDraftPMin }
-        : {}),
-      expectedSha256: asset.sha256,
-      reason: !fitsVram
-        ? tightEightGbCard
-          ? `Blocked GPU draft "${asset.id}": <= 8 GB VRAM card uses zero-VRAM ngram-mod fallback.`
-          : `Insufficient free VRAM for "${asset.id}" (needs ${(requiredFreeVramBytes / MODELS_GIB).toFixed(2)} GiB free including ${SPECULATIVE_DRAFT_VRAM_RESERVE_GB.toFixed(1)} GiB reserve).`
-        : onDisk
-          ? `Matched verified on-disk ${asset.specType} draft "${asset.fileName}" (+${asset.vramGb.toFixed(2)} GiB VRAM).`
-          : `Compatible ${asset.specType} draft "${asset.fileName}" not downloaded in modelsDir.`,
-    };
-
-    if (onDisk && fitsVram) {
-      return match;
-    }
-    if (!bestUnavailable) {
-      bestUnavailable = match;
-    }
-  }
-
-  return requireOnDisk ? null : bestUnavailable;
+  return resolveSpeculativeDraftForModelImpl(
+    targetModel,
+    modelsDir,
+    freeVramBytes,
+    PINNED_SPECULATIVE_DRAFT_ASSETS,
+    ROLLING_MODEL_CATALOG,
+    findCatalogEntry,
+    options,
+  );
 }
 
 /** Audits every `PINNED_SPECULATIVE_DRAFT_ASSETS` entry for commit SHAs, LFS digests, and OSI SPDX licenses. */
 export function auditSpeculativeDraftCatalogPins(): CatalogPinAuditReport {
   return auditSpeculativeDraftPins(PINNED_SPECULATIVE_DRAFT_ASSETS);
 }
-
-const KV_PRECISION_FACTOR: Record<KvCachePrecision, number> = {
-  f16: 1.0,
-  q8_0: 0.55,
-  f8_e4m3: 0.52,
-  q4_0: 0.3,
-  tq4: 0.28,
-  tq3: 0.21,
-};
-
-export type ReasoningHistoryPolicyId =
-  | "preserve-across-tools"
-  | "strip-before-user-turn"
-  | "default";
-
-/** Per-model-family rules governing whether `<think>` / `thought` segments stay in chat history. */
-export interface ReasoningHistoryRule {
-  policy: ReasoningHistoryPolicyId;
-  family: string;
-  /** Preserve `thought` segments across multi-step tool-call turns within the active turn. */
-  preserveThinkingDuringToolTurns: boolean;
-  /** Keep completed prior turns' `thought` segments when the next user turn starts. */
-  preservePriorTurnThoughtsOnNextUserTurn: boolean;
-  notes: string;
-}
-
-/** Hybrid attention layout metadata used to compute exact KV-cache memory growth vs context length. */
-export interface HybridAttentionSpec {
-  /** Architecture class: uniform full attention, hybrid linear+full (Qwen3.5/3.6/3.8 DeltaNet), hybrid sliding+full (Gemma 4), or MLA (GLM-4.7-Flash). */
-  kind: "full" | "hybrid-linear" | "hybrid-sliding" | "mla";
-  totalLayers: number;
-  /** Layers whose KV cache scales linearly with full context length (e.g. 16 of 64 on Qwen3.8-27B). */
-  fullAttentionLayers: number;
-  /** Recurrent/linear-attention layers with O(1) constant state independent of context length. */
-  linearAttentionLayers?: number;
-  /** Bounded sliding-window attention layers capped at `slidingWindowTokens`. */
-  slidingAttentionLayers?: number;
-  /** Sliding-window length in tokens when `slidingAttentionLayers > 0`. */
-  slidingWindowTokens?: number;
-  /** Number of KV heads per attention layer. */
-  kvHeads?: number;
-  /** Per-head dimension in elements. */
-  headDim?: number;
-  /** Constant-size recurrent state memory in bytes for linear-attention layers. */
-  recurrentStateBytes?: number;
-  /** Compressed Multi-Head Latent Attention KV dimension (`kv_lora_rank + qk_rope_head_dim`). */
-  mlaKvDim?: number;
-}
-
-export interface HybridKvCacheBreakdown {
-  totalBytes: number;
-  fullAttentionBytes: number;
-  boundedOrRecurrentBytes: number;
-  effectiveBytesPerToken: number;
-  naiveFullAttentionBytes: number;
-  /** Ratio of full-attention layers to total layers (`1` for pure full attention, `0.25` for 16/64 Qwen3.8-27B). */
-  fullAttentionRatio: number;
-  /** Fraction of KV memory saved compared to naive all-layer full attention (`0..1`). */
-  hybridSavingsRatio: number;
-}
-
-export interface BrainMmprojAsset {
-  /** Model-scoped local filename so switching brain tiers never collides on `mmproj-F16.gguf`. */
-  fileName: string;
-  /** Pinned to a commit of the publisher's repository, so the bytes behind it cannot change. */
-  url: string;
-  sizeBytes: number;
-  /** SHA-256 the publisher lists for this file at that commit (Hugging Face LFS object id). */
-  sha256: string;
-}
-
-export interface BrainModel {
-  id: "small" | "standard" | "large" | "xl";
-  label: string;
-  fileName: string;
-  url: string;
-  sizeBytes: number;
-  /** Graphics memory it wants to run comfortably with its working context, in GB. */
-  vramGb: number;
-  architecture?: "dense" | "moe";
-  quantization?: ModelQuantization;
-  /** Approximate FP16 KV-cache bytes per token across full-attention layers (fallback when `attentionLayout` is absent). */
-  kvBytesPerToken?: number;
-  /** Structured hybrid linear/sliding/MLA attention geometry for exact long-context KV sizing. */
-  attentionLayout?: HybridAttentionSpec;
-  /** True when the checkpoint includes native Multi-Token Prediction (`--spec-type draft-mtp`) head weights. */
-  supportsMtp?: boolean;
-  /** Per-family reasoning-history retention policy (`Qwen3.8`/`GLM-4.7-Flash` vs `Gemma 4`). */
-  reasoningHistoryPolicy?: ReasoningHistoryPolicyId;
-  totalParamsB?: number;
-  activeParamsB?: number;
-  /** Minimum host CPU RAM (GiB) required before MoE expert CPU offload (`--n-cpu-moe` / `-ot`) is permitted. */
-  minCpuMoeHostRamGb?: number;
-  /**
-   * SHA-256 the publisher lists for the file at the commit pinned in `url` (its Hugging Face
-   * LFS object id). A download, or a file found at the model's path, is used only if it matches.
-   */
-  sha256: string;
-  /** Matching multimodal projector (`mmproj`) GGUF for native vision via `llama-server`. */
-  mmproj?: BrainMmprojAsset;
-}
-
-export const BRAIN_MODELS: Record<BrainModel["id"], BrainModel> = {
-  small: {
-    id: "small",
-    label: "Small (Qwen3.5 4B)",
-    fileName: "Qwen3.5-4B-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/Qwen3.5-4B-Q4_K_M.gguf",
-    sizeBytes: 2_740_937_888,
-    sha256: "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
-    vramGb: 4,
-    architecture: "dense",
-    quantization: "Q4_K_M",
-    kvBytesPerToken: 32_768,
-    attentionLayout: {
-      kind: "hybrid-linear",
-      totalLayers: 32,
-      fullAttentionLayers: 8,
-      linearAttentionLayers: 24,
-      kvHeads: 4,
-      headDim: 256,
-      recurrentStateBytes: 50_331_648, // ~48 MiB fixed DeltaNet recurrent state
-    },
-    reasoningHistoryPolicy: "preserve-across-tools",
-    totalParamsB: 4,
-    activeParamsB: 4,
-    mmproj: {
-      fileName: "Qwen3.5-4B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/mmproj-F16.gguf",
-      sizeBytes: 672_423_616,
-      sha256: "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
-    },
-  },
-  standard: {
-    id: "standard",
-    label: "Standard (Qwen3.5 9B)",
-    fileName: "Qwen3.5-9B-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-Q4_K_M.gguf",
-    sizeBytes: 5_680_522_464,
-    sha256: "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8",
-    vramGb: 7,
-    architecture: "dense",
-    quantization: "Q4_K_M",
-    kvBytesPerToken: 32_768,
-    attentionLayout: {
-      kind: "hybrid-linear",
-      totalLayers: 32,
-      fullAttentionLayers: 8,
-      linearAttentionLayers: 24,
-      kvHeads: 4,
-      headDim: 256,
-      recurrentStateBytes: 67_108_864, // ~64 MiB fixed DeltaNet recurrent state
-    },
-    reasoningHistoryPolicy: "preserve-across-tools",
-    totalParamsB: 9,
-    activeParamsB: 9,
-    mmproj: {
-      fileName: "Qwen3.5-9B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/mmproj-F16.gguf",
-      sizeBytes: 918_166_080,
-      sha256: "f70dc3509053962b0d0d3ee8a7eacebf5d60aa560cad78254ae8698516ae029f",
-    },
-  },
-  large: {
-    id: "large",
-    label: "Large (Qwen3.8 27B)",
-    fileName: "Qwen3.8-27B-UD-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4af51b3542f775b0a8e4b310bfb3f17e01c306c9/Qwen3.8-27B-UD-Q4_K_M.gguf",
-    sizeBytes: 16_564_259_744,
-    sha256: "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529",
-    vramGb: 19,
-    architecture: "dense",
-    quantization: "Q4_K_M",
-    kvBytesPerToken: 65_536,
-    attentionLayout: {
-      kind: "hybrid-linear",
-      totalLayers: 64,
-      fullAttentionLayers: 16,
-      linearAttentionLayers: 48,
-      kvHeads: 4,
-      headDim: 256,
-      recurrentStateBytes: 134_217_728, // ~128 MiB fixed recurrent state across 48 linear layers
-    },
-    supportsMtp: true,
-    reasoningHistoryPolicy: "preserve-across-tools",
-    totalParamsB: 27,
-    activeParamsB: 27,
-    mmproj: {
-      fileName: "Qwen3.8-27B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4af51b3542f775b0a8e4b310bfb3f17e01c306c9/mmproj-F16.gguf",
-      sizeBytes: 927_607_488,
-      sha256: "cbb841a9ee0636b2ec172f5bb8df2ea8dfeb01e90fe7c6126581d662a0b4e43e",
-    },
-  },
-  xl: {
-    id: "xl",
-    label: "Extra Large (Qwen3.5 122B-A10B MoE)",
-    fileName: "Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
-    sizeBytes: 46_556_959_936,
-    sha256: "5e810f890244ce3e3699f1e9a3611fa6567a8f50123523a9fcf9bf4175d89947",
-    vramGb: 48,
-    architecture: "moe",
-    quantization: "IQ3_S",
-    kvBytesPerToken: 24_576,
-    attentionLayout: {
-      kind: "hybrid-linear",
-      totalLayers: 48,
-      fullAttentionLayers: 12,
-      linearAttentionLayers: 36,
-      kvHeads: 2,
-      headDim: 256,
-      recurrentStateBytes: 100_663_296, // ~96 MiB fixed recurrent state across 36 linear layers
-    },
-    reasoningHistoryPolicy: "preserve-across-tools",
-    totalParamsB: 122,
-    activeParamsB: 10,
-    minCpuMoeHostRamGb: 64,
-    mmproj: {
-      fileName: "Qwen3.5-122B-A10B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/mmproj-F16.gguf",
-      sizeBytes: 908_724_960,
-      sha256: "691af71bd41d437ce4a1d989f589c4b492237d702b33819ed8f897f9fae6e725",
-    },
-  },
-};
-
-/** Optional Mixture-of-Experts catalog entries (fast active-parameter inference on 24–48 GB GPUs). */
-export const MOE_WORKSTATION_MODELS: Record<"largeMoe" | "xlMoe", BrainModel> = {
-  largeMoe: {
-    id: "large",
-    label: "Large MoE (Qwen3.5 35B-A3B)",
-    fileName: "Qwen3.5-35B-A3B-Q4_K_M.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/bc014a17be43adabd7066b7a86075ff935c6a4e2/Qwen3.5-35B-A3B-Q4_K_M.gguf",
-    sizeBytes: 22_016_023_168,
-    sha256: "3b46d1066bc91cc2d613e3bc22ce691dd77e6f0d33c9060690d24ce6de494375",
-    vramGb: 24,
-    architecture: "moe",
-    quantization: "Q4_K_M",
-    kvBytesPerToken: 20_480,
-    attentionLayout: {
-      kind: "hybrid-linear",
-      totalLayers: 40,
-      fullAttentionLayers: 10,
-      linearAttentionLayers: 30,
-      kvHeads: 2,
-      headDim: 256,
-      recurrentStateBytes: 83_886_080, // ~80 MiB fixed recurrent state across 30 linear layers
-    },
-    reasoningHistoryPolicy: "preserve-across-tools",
-    totalParamsB: 35,
-    activeParamsB: 3,
-    minCpuMoeHostRamGb: 32,
-    mmproj: {
-      fileName: "Qwen3.5-35B-A3B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-35B-A3B-GGUF/resolve/bc014a17be43adabd7066b7a86075ff935c6a4e2/mmproj-F16.gguf",
-      sizeBytes: 899_283_648,
-      sha256: "a516ab92e8240da4734d68352bdfba84c16e830ee40010b8fac80d69c77272ff",
-    },
-  },
-  xlMoe: {
-    id: "xl",
-    label: "Extra Large MoE (Qwen3.5 122B-A10B)",
-    fileName: "Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
-    url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/Qwen3.5-122B-A10B-UD-IQ3_S.gguf",
-    sizeBytes: 46_556_959_936,
-    sha256: "5e810f890244ce3e3699f1e9a3611fa6567a8f50123523a9fcf9bf4175d89947",
-    vramGb: 48,
-    architecture: "moe",
-    quantization: "IQ3_S",
-    kvBytesPerToken: 24_576,
-    attentionLayout: {
-      kind: "hybrid-linear",
-      totalLayers: 48,
-      fullAttentionLayers: 12,
-      linearAttentionLayers: 36,
-      kvHeads: 2,
-      headDim: 256,
-      recurrentStateBytes: 100_663_296,
-    },
-    reasoningHistoryPolicy: "preserve-across-tools",
-    totalParamsB: 122,
-    activeParamsB: 10,
-    minCpuMoeHostRamGb: 64,
-    mmproj: {
-      fileName: "Qwen3.5-122B-A10B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-GGUF/resolve/51eab4d59d53f573fb9206cb3ce613f1d0aa392b/mmproj-F16.gguf",
-      sizeBytes: 908_724_960,
-      sha256: "691af71bd41d437ce4a1d989f589c4b492237d702b33819ed8f897f9fae6e725",
-    },
-  },
-};
-
-const QUANT_MULTIPLIER: Record<ModelQuantization, number> = {
-  Q8_0: 1.78,
-  Q6_K: 1.42,
-  Q5_K_M: 1.21,
-  Q4_K_M: 1.0,
-  IQ4_XS: 0.86,
-  IQ3_S: 0.72,
-};
-
-const QUANT_PRECISION_ORDER: readonly ModelQuantization[] = [
-  "Q8_0",
-  "Q6_K",
-  "Q5_K_M",
-  "Q4_K_M",
-  "IQ4_XS",
-  "IQ3_S",
-];
-
-/**
- * Computes an exact KV-cache memory breakdown accounting for hybrid linear/full attention
- * (e.g. Qwen3.8-27B with 16/64 full-attention layers + 48 O(1) DeltaNet linear layers),
- * hybrid sliding-window attention (e.g. Gemma 4), and Multi-Head Latent Attention (GLM-4.7-Flash).
- */
-export function estimateHybridKvCacheBreakdown(
-  model: Pick<BrainModel, "kvBytesPerToken" | "attentionLayout">,
-  contextSize: number,
-  precision: KvCachePrecision = "f16",
-): HybridKvCacheBreakdown {
-  const safeCtx = Math.max(512, Math.trunc(contextSize));
-  const factor = KV_PRECISION_FACTOR[precision];
-  const layout = model.attentionLayout;
-
-  if (!layout || layout.kind === "full") {
-    const perTok = model.kvBytesPerToken ?? 98_304;
-    const totalBytes = Math.round(perTok * safeCtx * factor);
-    return {
-      totalBytes,
-      fullAttentionBytes: totalBytes,
-      boundedOrRecurrentBytes: 0,
-      effectiveBytesPerToken: Math.round(totalBytes / safeCtx),
-      naiveFullAttentionBytes: totalBytes,
-      fullAttentionRatio: 1,
-      hybridSavingsRatio: 0,
-    };
-  }
-
-  const totalLayers = Math.max(1, layout.totalLayers);
-  const fullLayers = Math.max(0, Math.min(totalLayers, layout.fullAttentionLayers));
-  const fullAttentionRatio = Number((fullLayers / totalLayers).toFixed(4));
-
-  if (layout.kind === "mla") {
-    const mlaDim = layout.mlaKvDim ?? 576;
-    // Compressed latent KV per token (FP16 = 2 bytes per element) across all MLA layers.
-    const fullAttentionBytes = Math.round(totalLayers * mlaDim * 2 * safeCtx * factor);
-    const kvHeads = layout.kvHeads ?? 16;
-    const headDim = layout.headDim ?? 128;
-    const naiveFullAttentionBytes = Math.round(
-      totalLayers * 2 * kvHeads * headDim * 2 * safeCtx * factor,
-    );
-    const hybridSavingsRatio =
-      naiveFullAttentionBytes > 0
-        ? Number(
-            Math.max(0, 1 - fullAttentionBytes / naiveFullAttentionBytes).toFixed(4),
-          )
-        : 0;
-    return {
-      totalBytes: fullAttentionBytes,
-      fullAttentionBytes,
-      boundedOrRecurrentBytes: 0,
-      effectiveBytesPerToken: Math.round(fullAttentionBytes / safeCtx),
-      naiveFullAttentionBytes,
-      fullAttentionRatio: 1,
-      hybridSavingsRatio,
-    };
-  }
-
-  const kvHeads = layout.kvHeads ?? 4;
-  const headDim = layout.headDim ?? 256;
-  // FP16 K + V = 2 tensors * kvHeads * headDim * 2 bytes/element per layer per token.
-  const fp16BytesPerLayerPerToken = 2 * kvHeads * headDim * 2;
-  const naiveFullAttentionBytes = Math.round(
-    totalLayers * fp16BytesPerLayerPerToken * safeCtx * factor,
-  );
-  const fullAttentionBytes = Math.round(
-    fullLayers * fp16BytesPerLayerPerToken * safeCtx * factor,
-  );
-
-  let boundedOrRecurrentBytes = 0;
-  if (layout.kind === "hybrid-linear") {
-    const linearLayers = layout.linearAttentionLayers ?? Math.max(0, totalLayers - fullLayers);
-    // O(1) recurrent state is independent of context length (defaults to ~2.6 MiB/layer if unspecified).
-    boundedOrRecurrentBytes =
-      layout.recurrentStateBytes ?? Math.round(linearLayers * 2.6 * 1024 * 1024);
-  } else if (layout.kind === "hybrid-sliding") {
-    const slidingLayers = layout.slidingAttentionLayers ?? Math.max(0, totalLayers - fullLayers);
-    const windowTokens = Math.min(safeCtx, Math.max(128, layout.slidingWindowTokens ?? 1024));
-    boundedOrRecurrentBytes = Math.round(
-      slidingLayers * fp16BytesPerLayerPerToken * windowTokens * factor,
-    );
-  }
-
-  const totalBytes = fullAttentionBytes + boundedOrRecurrentBytes;
-  const hybridSavingsRatio =
-    naiveFullAttentionBytes > 0
-      ? Number(Math.max(0, 1 - totalBytes / naiveFullAttentionBytes).toFixed(4))
-      : 0;
-
-  return {
-    totalBytes,
-    fullAttentionBytes,
-    boundedOrRecurrentBytes,
-    effectiveBytesPerToken: Math.round(totalBytes / safeCtx),
-    naiveFullAttentionBytes,
-    fullAttentionRatio,
-    hybridSavingsRatio,
-  };
-}
-
-/** Estimates working KV-cache memory in bytes for a model, context length, and precision/lean setting. */
-export function estimateKvCacheBytes(
-  model: BrainModel,
-  contextSize: number,
-  lean: boolean,
-  precision?: KvCachePrecision,
-): number {
-  const resolved: KvCachePrecision = precision ?? (lean ? "q8_0" : "f16");
-  return estimateHybridKvCacheBreakdown(model, contextSize, resolved).totalBytes;
-}
-
-/** Auto-pairs a same-family tiny draft model when spare VRAM allows speculative decoding (`-md`). */
-export function selectSpeculativeDraft(
-  targetModel: Pick<BrainModel, "id" | "totalParamsB" | "activeParamsB" | "vramGb">,
-  spareVramGb: number,
-): SpeculativeDraftModel | null {
-  const paramsB = targetModel.totalParamsB ?? 4;
-  if (paramsB < 8 || !Number.isFinite(spareVramGb)) return null;
-  const usableSpare = spareVramGb - 1.5;
-  // Empirically, drafts >25% of target VRAM (e.g. 4B on 9B) slow decode; cap draft ratio cleanly.
-  const maxDraftVram = targetModel.vramGb * 0.25;
-  if (usableSpare <= 0.75) return null;
-  const candidates = DRAFT_MODELS.filter(
-    (d) =>
-      d.vramGb <= usableSpare &&
-      d.vramGb <= maxDraftVram &&
-      paramsB <= d.maxTargetParamsB * 2.5,
-  ).sort((a, b) => b.expectedSpeedup - a.expectedSpeedup);
-  return candidates[0] ?? null;
-}
-
-export type LlamaCliKvPrecision = "f16" | "f8_e4m3" | "q8_0" | "q4_0";
-
-export interface LlamaCliSupportedFlags {
-  /** Whether `llama-server --help` advertises `--cache-ram`. */
-  cacheRam?: boolean;
-  /**
-   * Probed MoE host-cache size CLI flag actually advertised by `--help` (e.g. `"--moe-cache-mib"`),
-   * or `null`/omitted when the binary does not advertise a MoE cache-size flag.
-   */
-  moeCacheSizeFlag?: string | null;
-  /** Whether `llama-server --help` advertises `--moe-cache-cpu-share`. */
-  moeCacheCpuShare?: boolean;
-}
-
-export interface LlamaCpp10LaunchConfig {
-  modelPath: string;
-  contextSize: number;
-  draftModelPath?: string | null;
-  /** Optional native Multi-Token Prediction (`--spec-type draft-mtp --spec-draft-n-max N`). */
-  mtpDraftTokens?: number;
-  /** Optional unified upstream `--spec-type` chain for MTP (e.g. `"draft-mtp,ngram-mod"`). */
-  mtpSpecTypeChain?: "draft-mtp" | "draft-mtp,ngram-mod";
-  /**
-   * KV cache precision for the small MTP draft head. Defaults to `"f16"` (unquantized) when
-   * `mtpDraftTokens >= 1` so Q8_0 KV quantization stays on the main sequence without degrading
-   * MTP acceptance rate.
-   */
-  mtpDraftKvPrecision?: "f16";
-  kvCachePrecision?: LlamaCliKvPrecision;
-  /** Optional independent Key cache precision (overrides `kvCachePrecision` for `-ctk`). */
-  kvCacheKeyPrecision?: LlamaCliKvPrecision;
-  /** Optional independent Value cache precision (forced to `f16` when `flashAttention === false`). */
-  kvCacheValuePrecision?: LlamaCliKvPrecision;
-  /** Explicit prompt-cache RAM ceiling (`--cache-ram <MiB>`). */
-  cacheRamMb?: number;
-  moeCacheSizeMb?: number;
-  moeCacheCpuShare?: number;
-  /** Optional probed CLI flags from `llama-server --help`; unprobed MoE cache flags are never emitted. */
-  supportedFlags?: LlamaCliSupportedFlags;
-  /** Granular MoE expert CPU offloading (`--n-cpu-moe N`) for 8–12 GB VRAM cards. */
-  moeCpuOffloadLayers?: number;
-  /** Regex tensor override (`-ot ".ffn_.*_exps.=CPU"`) when offloading all routed MoE experts to CPU RAM. */
-  moeTensorOverride?: string | null;
-  /** Optional host system RAM in bytes used to enforce MoE `--n-cpu-moe` host-RAM swap-thrash guard. */
-  hostRamBytes?: number;
-  /** Optional model metadata/hint used alongside `hostRamBytes` for the MoE host-RAM guard. */
-  modelMeta?: Partial<
-    Pick<
-      BrainModel,
-      "architecture" | "totalParamsB" | "fileName" | "label" | "sizeBytes" | "minCpuMoeHostRamGb"
-    >
-  > | null;
-  flashAttention?: boolean;
-}
-
-const MODELS_GIB = 1024 ** 3;
 
 /**
  * Returns true when a model checkpoint family natively emits `<think>` / reasoning traces
@@ -918,35 +285,12 @@ export function isThinkingCapableModel(
     | null
     | undefined,
 ): boolean {
-  if (!modelOrId) return false;
-  if (typeof modelOrId !== "string") {
-    if (
-      modelOrId.reasoningHistoryPolicy === "preserve-across-tools" ||
-      modelOrId.reasoningHistoryPolicy === "strip-before-user-turn"
-    ) {
-      return true;
-    }
-    return isThinkingCapableModel(`${modelOrId.fileName ?? ""} ${modelOrId.label ?? ""}`);
-  }
-  const catalogHit = findCatalogEntry(modelOrId);
-  if (
-    catalogHit?.model.reasoningHistoryPolicy === "preserve-across-tools" ||
-    catalogHit?.model.reasoningHistoryPolicy === "strip-before-user-turn"
-  ) {
-    return true;
-  }
-  const norm = modelOrId.toLowerCase();
-  return /qwen3(?:\.[568])?|qwen4|muse[-_.\s]?glimmer|gemma[-_.\s]?4|glm[-_.\s]?4\.7|deepseek[-_.\s]?r1|qwq|thinking/.test(
-    norm,
-  );
+  return isThinkingCapableModelImpl(modelOrId, findCatalogEntry);
 }
 
 /**
  * Computes the minimum host system RAM (GiB) required before MoE expert CPU offloading
- * (`--n-cpu-moe` / `-ot ...=CPU`) is allowed, preventing 16 GB RAM consumer PCs from OS swap-thrashing:
- * - `>= 60B` MoE (e.g. `122B-A10B`): `>= 64 GiB` host RAM
- * - `>= 30B` MoE (e.g. `35B-A3B`, `Qwen3-Omni-30B-A3B`, `30B-A3B`, `GLM-4.7-Flash 30B-A3B`): `>= 32 GiB` host RAM
- * - `20B..29B` MoE (e.g. `Gemma 4 26B-A4B`): `>= 24 GiB` host RAM
+ * (`--n-cpu-moe` / `-ot ...=CPU`) is allowed, preventing 16 GB RAM consumer PCs from OS swap-thrashing.
  */
 export function resolveMinHostRamGbForMoeCpuOffload(
   model:
@@ -959,48 +303,7 @@ export function resolveMinHostRamGbForMoeCpuOffload(
     | null
     | undefined,
 ): number {
-  if (!model) return 24;
-  if (
-    typeof model.minCpuMoeHostRamGb === "number" &&
-    Number.isFinite(model.minCpuMoeHostRamGb) &&
-    model.minCpuMoeHostRamGb > 0
-  ) {
-    return Math.round(model.minCpuMoeHostRamGb);
-  }
-  const fileName = model.fileName;
-  const catalogHit =
-    (fileName
-      ? ROLLING_MODEL_CATALOG.find(
-          (entry) => entry.model.fileName.toLowerCase() === basename(fileName).toLowerCase(),
-        )
-      : undefined) ?? null;
-  if (catalogHit?.model.minCpuMoeHostRamGb) {
-    return catalogHit.model.minCpuMoeHostRamGb;
-  }
-  const text = `${model.fileName ?? ""} ${model.label ?? ""}`.toLowerCase();
-  const paramsB = model.totalParamsB ?? catalogHit?.model.totalParamsB ?? 0;
-  const sizeBytes = model.sizeBytes ?? catalogHit?.model.sizeBytes ?? 0;
-
-  if (paramsB >= 60 || /(?:^|[^0-9])(?:70|72|120|122|235)b(?=$|[^a-z0-9])/i.test(text)) {
-    return 64;
-  }
-  if (
-    paramsB >= 30 ||
-    /(?:35b[-_.\s]?a3b|30b[-_.\s]?a3b|qwen3[-_.\s]?omni[-_.\s]?30b|glm[-_.\s]?4\.7[-_.\s]?flash)/i.test(
-      text,
-    ) ||
-    sizeBytes >= 16 * MODELS_GIB
-  ) {
-    return 32;
-  }
-  if (
-    paramsB >= 20 ||
-    /(?:gemma[-_.\s]?4[-_.\s]?26b|26b[-_.\s]?a4b)/i.test(text) ||
-    sizeBytes >= 11 * MODELS_GIB
-  ) {
-    return 24;
-  }
-  return 24;
+  return resolveMinHostRamGbForMoeCpuOffloadImpl(model, ROLLING_MODEL_CATALOG);
 }
 
 /**
@@ -1024,23 +327,7 @@ export function isMoeCpuOffloadAllowedForHostRam(
   minRequiredHostRamGb: number;
   reason: string;
 } {
-  const safeHostBytes = Number.isFinite(hostRamBytes) && hostRamBytes > 0 ? hostRamBytes : 0;
-  const hostRamGb = Number((safeHostBytes / MODELS_GIB).toFixed(2));
-  const minRequiredHostRamGb = resolveMinHostRamGbForMoeCpuOffload(model);
-  // Allow tiny firmware-reserved rounding tolerance (e.g. 23.5 GiB reported on a 24 GB host,
-  // 31.2 GiB reported on a 32 GB host) while strictly blocking 16 GB hosts (< 23 GiB) and
-  // blocking 24 GB hosts (< 30.5 GiB) for 30B/35B MoE models.
-  const thresholdGb = minRequiredHostRamGb - 1.0;
-  const allowed = hostRamGb >= thresholdGb;
-  const modelName = model?.label || model?.fileName || "MoE model";
-  return {
-    allowed,
-    hostRamGb,
-    minRequiredHostRamGb,
-    reason: allowed
-      ? `Host RAM (${hostRamGb.toFixed(1)} GiB) satisfies >= ${minRequiredHostRamGb} GB requirement for ${modelName} MoE CPU offload.`
-      : `Blocked MoE expert CPU offload for ${modelName}: host RAM (${hostRamGb.toFixed(1)} GiB) is below the strict >= ${minRequiredHostRamGb} GB floor required to prevent swap thrashing.`,
-  };
+  return isMoeCpuOffloadAllowedForHostRamImpl(model, hostRamBytes, ROLLING_MODEL_CATALOG);
 }
 
 /**
@@ -1064,44 +351,7 @@ export function resolveMtpLaunchConfig(
   mtpDraftKvPrecision: "f16";
   reason: string;
 } {
-  const flashSafe = options?.flashAttentionSafe !== false;
-  const preferQuantKv = options?.preferQuantizedMainKv !== false;
-  const modelTag = `${model?.fileName ?? ""} ${model?.label ?? ""}`;
-  const isQwen4 = /qwen4[-_.\s]?35b/i.test(modelTag);
-  const isQwen36 = /qwen3\.6[-_.\s]?35b/i.test(modelTag);
-  const modelSupports =
-    model?.supportsMtp === true ||
-    /(?:^|[-_])mtp(?:[-_.]|$)|qwen3\.6-35b-a3b|qwen3\.8-27b|qwen4[-_.\s]?35b|glm-4\.7-flash/i.test(
-      modelTag,
-    );
-  const enabled =
-    options?.enabled === false
-      ? false
-      : options?.enabled === true
-        ? true
-        : modelSupports;
-
-  const defaultMtpTokens = isQwen4 ? 2 : isQwen36 ? 4 : 3;
-  const mtpDraftTokens = enabled
-    ? Math.min(8, Math.max(1, Math.trunc(options?.draftTokens ?? defaultMtpTokens)))
-    : 0;
-  const mainKvKeyPrecision: LlamaCliKvPrecision = preferQuantKv ? "q8_0" : "f16";
-  // Never quantize V cache when Flash Attention is unavailable (prevents Vulkan crash).
-  const mainKvValuePrecision: LlamaCliKvPrecision =
-    preferQuantKv && flashSafe ? "q8_0" : "f16";
-
-  const reason = enabled
-    ? `Native MTP enabled (--spec-type draft-mtp, n_max=${mtpDraftTokens}); main sequence KV=${mainKvKeyPrecision}/${mainKvValuePrecision}, MTP draft KV=f16 (unquantized).`
-    : "Native MTP disabled (model checkpoint does not advertise MTP head weights or MTP disabled by policy).";
-
-  return {
-    enabled,
-    mtpDraftTokens,
-    mainKvKeyPrecision,
-    mainKvValuePrecision,
-    mtpDraftKvPrecision: "f16",
-    reason,
-  };
+  return resolveMtpLaunchConfigImpl(model, options);
 }
 
 /**
@@ -1111,118 +361,8 @@ export function resolveMtpLaunchConfig(
  * that V-cache quantization is never emitted when `flashAttention === false`.
  */
 export function buildLlamaCpp10Args(cfg: LlamaCpp10LaunchConfig): string[] {
-  const args: string[] = [
-    "-m",
-    cfg.modelPath,
-    "-c",
-    String(Math.max(512, Math.trunc(cfg.contextSize))),
-  ];
-  const flashOn = cfg.flashAttention !== false;
-  if (flashOn) {
-    args.push("-fa", "on");
-  } else {
-    args.push("-fa", "off");
-  }
-
-  const mtpActive = typeof cfg.mtpDraftTokens === "number" && cfg.mtpDraftTokens >= 1;
-  if (mtpActive) {
-    const nMax = Math.min(8, Math.max(1, Math.trunc(cfg.mtpDraftTokens as number)));
-    const specValue = cfg.mtpSpecTypeChain ?? "draft-mtp";
-    args.push("--spec-type", specValue, "--spec-draft-n-max", String(nMax), "-np", "1");
-  } else if (cfg.draftModelPath) {
-    args.push("-md", cfg.draftModelPath);
-  }
-
-  const keyType: LlamaCliKvPrecision = cfg.kvCacheKeyPrecision ?? cfg.kvCachePrecision ?? "f16";
-  const requestedValType: LlamaCliKvPrecision =
-    cfg.kvCacheValuePrecision ?? cfg.kvCachePrecision ?? "f16";
-  // Hard guard: llama.cpp aborts with "V cache quantization requires flash_attn" when FA is off.
-  const valType: LlamaCliKvPrecision = flashOn ? requestedValType : "f16";
-
-  if (keyType !== "f16" || valType !== "f16") {
-    args.push("-ctk", keyType, "-ctv", valType);
-  }
-  if (mtpActive) {
-    // Keep the small MTP draft KV cache unquantized (f16) even when the main sequence uses q8_0.
-    const draftKv = cfg.mtpDraftKvPrecision ?? "f16";
-    args.push("--cache-type-k-draft", draftKv, "--cache-type-v-draft", draftKv);
-  }
-
-  const allowMoeOffload =
-    cfg.hostRamBytes === undefined
-      ? true
-      : isMoeCpuOffloadAllowedForHostRam(
-          cfg.modelMeta ?? { fileName: cfg.modelPath, label: basename(cfg.modelPath) },
-          cfg.hostRamBytes,
-        ).allowed;
-
-  if (allowMoeOffload) {
-    if (typeof cfg.moeTensorOverride === "string" && cfg.moeTensorOverride.trim() !== "") {
-      args.push("-ot", cfg.moeTensorOverride.trim());
-    } else if (typeof cfg.moeCpuOffloadLayers === "number" && cfg.moeCpuOffloadLayers >= 1) {
-      args.push("--n-cpu-moe", String(Math.trunc(cfg.moeCpuOffloadLayers)));
-    }
-  }
-
-  if (
-    typeof cfg.cacheRamMb === "number" &&
-    Number.isFinite(cfg.cacheRamMb) &&
-    cfg.cacheRamMb >= 0 &&
-    cfg.supportedFlags?.cacheRam !== false
-  ) {
-    args.push("--cache-ram", String(Math.round(cfg.cacheRamMb)));
-  }
-
-  const moeCacheFlag = cfg.supportedFlags?.moeCacheSizeFlag?.trim() || null;
-  if (
-    moeCacheFlag &&
-    /^--[a-z0-9-]+$/i.test(moeCacheFlag) &&
-    typeof cfg.moeCacheSizeMb === "number" &&
-    cfg.moeCacheSizeMb > 0
-  ) {
-    args.push(moeCacheFlag, String(Math.round(cfg.moeCacheSizeMb)));
-  }
-  if (
-    cfg.supportedFlags?.moeCacheCpuShare === true &&
-    typeof cfg.moeCacheCpuShare === "number" &&
-    cfg.moeCacheCpuShare > 0 &&
-    cfg.moeCacheCpuShare <= 1
-  ) {
-    args.push("--moe-cache-cpu-share", cfg.moeCacheCpuShare.toFixed(2));
-  }
-  return args;
+  return buildLlamaCpp10ArgsImpl(cfg, ROLLING_MODEL_CATALOG);
 }
-
-/** Per-family reasoning-history retention policies for multi-turn chat and tool-calling loops. */
-export const FAMILY_REASONING_HISTORY_RULES: Record<
-  ReasoningHistoryPolicyId,
-  ReasoningHistoryRule
-> = {
-  "preserve-across-tools": {
-    policy: "preserve-across-tools",
-    family: "Qwen3.5/3.6/3.8 & GLM-4.7-Flash",
-    preserveThinkingDuringToolTurns: true,
-    preservePriorTurnThoughtsOnNextUserTurn: true,
-    notes:
-      "Preserves thinking blocks across interleaved tool-calling turns and subsequent turns per Qwen3.8 / GLM-4.7 reasoning templates.",
-  },
-  "strip-before-user-turn": {
-    policy: "strip-before-user-turn",
-    family: "Gemma 4",
-    preserveThinkingDuringToolTurns: true,
-    preservePriorTurnThoughtsOnNextUserTurn: false,
-    notes:
-      "Strips prior completed turns' thought segments before the next user turn while preserving thoughts during an active tool-call turn per Gemma 4 spec.",
-  },
-  default: {
-    policy: "default",
-    family: "Generic",
-    preserveThinkingDuringToolTurns: true,
-    preservePriorTurnThoughtsOnNextUserTurn: false,
-    notes:
-      "Conservative default: preserves thoughts inside active tool loops and strips completed prior thoughts before the next user turn.",
-  },
-};
 
 /** Resolves the per-family reasoning-history rule for a `BrainModel`, catalog preset ID, or GGUF filename/label. */
 export function resolveReasoningHistoryRule(
@@ -1232,106 +372,7 @@ export function resolveReasoningHistoryRule(
     | null
     | undefined,
 ): ReasoningHistoryRule {
-  if (!modelOrId) return FAMILY_REASONING_HISTORY_RULES.default;
-  if (typeof modelOrId !== "string") {
-    if (modelOrId.reasoningHistoryPolicy) {
-      return FAMILY_REASONING_HISTORY_RULES[modelOrId.reasoningHistoryPolicy];
-    }
-    const text = `${modelOrId.fileName} ${modelOrId.label}`;
-    return resolveReasoningHistoryRule(text);
-  }
-  const catalogHit = findCatalogEntry(modelOrId);
-  if (catalogHit?.model.reasoningHistoryPolicy) {
-    return FAMILY_REASONING_HISTORY_RULES[catalogHit.model.reasoningHistoryPolicy];
-  }
-  const norm = modelOrId.toLowerCase();
-  if (/gemma[-_.\s]?4/.test(norm)) {
-    return FAMILY_REASONING_HISTORY_RULES["strip-before-user-turn"];
-  }
-  if (/qwen3\.[568]|qwen4|muse[-_.\s]?glimmer|glm[-_.\s]?4\.7/.test(norm)) {
-    return FAMILY_REASONING_HISTORY_RULES["preserve-across-tools"];
-  }
-  return FAMILY_REASONING_HISTORY_RULES.default;
-}
-
-/**
- * Picks the highest quantization precision for `model` whose weight + KV cache + 0.8 GB driver
- * margin fit inside `availableVramGb`. Lower-bandwidth devices avoid oversized Q8_0 weights.
- */
-export function selectQuantizationForBudget(
-  model: BrainModel,
-  availableVramGb: number,
-  contextSize = 16_384,
-  memoryBandwidthGbps?: number,
-): { quantization: ModelQuantization; weightGb: number; kvGb: number; lean: boolean; fits: boolean } {
-  const GIB = 1024 ** 3;
-  const baseWeightGb = model.sizeBytes / GIB;
-  const baseMult = QUANT_MULTIPLIER[model.quantization ?? "Q4_K_M"];
-  const normalizedBaseGb = baseWeightGb / baseMult;
-  const overheadGb = 0.8;
-
-  for (const lean of [false, true]) {
-    const kvGb = estimateKvCacheBytes(model, contextSize, lean) / GIB;
-    for (const quant of QUANT_PRECISION_ORDER) {
-      // On slow memory buses, skip Q8_0 for large models so token latency stays interactive.
-      if (
-        quant === "Q8_0" &&
-        memoryBandwidthGbps !== undefined &&
-        memoryBandwidthGbps < 450 &&
-        (model.activeParamsB ?? model.vramGb) >= 9
-      ) {
-        continue;
-      }
-      const weightGb = normalizedBaseGb * QUANT_MULTIPLIER[quant];
-      if (weightGb + kvGb + overheadGb <= availableVramGb) {
-        return { quantization: quant, weightGb, kvGb, lean, fits: true };
-      }
-    }
-  }
-
-  const fallbackQuant = model.quantization ?? "IQ4_XS";
-  const weightGb = normalizedBaseGb * QUANT_MULTIPLIER[fallbackQuant];
-  const kvGb = estimateKvCacheBytes(model, Math.min(8192, contextSize), true) / GIB;
-  return {
-    quantization: fallbackQuant,
-    weightGb,
-    kvGb,
-    lean: true,
-    fits: weightGb + kvGb + 0.5 <= availableVramGb,
-  };
-}
-
-export type BrainChoice = "auto" | BrainModel["id"] | string;
-
-/**
- * "auto" picks the tier that runs comfortably beside the OS compositor, 3D WebGL stage,
- * and dedicated vision sidecar without hitting VRAM OOM cliffs or unprompted 22 GB downloads:
- * - < 10 GiB (including 8 GB GPUs): `small` (4B Q4_K_M, ~3.8 GiB — fixes the 9B 8.1+ GiB OOM cliff)
- * - 10–21.9 GiB (12 GB and 16 GB primary target): `standard` (9B Q4_K_M, ~6.0 GiB)
- * - 22–55.9 GiB (24–32 GB workstation cards): `large` (27B Q4_K_M, ~18.0 GiB w/ hybrid Q8_0 KV;
- *   `qwen3.5-35b-a3b-moe` remains available as an explicit opt-in preset)
- * - >= 56 GiB (64–192 GB+ enterprise): `xl` (122B-A10B MoE)
- */
-export function pickAutomatically(totalVramBytes: number | null): BrainModel {
-  const vramGb = (totalVramBytes ?? 0) / 1024 ** 3;
-  if (vramGb >= 56) return BRAIN_MODELS.xl;
-  if (vramGb >= 22) return BRAIN_MODELS.large;
-  if (vramGb >= 10) return BRAIN_MODELS.standard;
-  return BRAIN_MODELS.small;
-}
-
-export interface CustomBrainLookupEntry {
-  id: string;
-  label: string;
-  kind: "huggingface-gguf" | "local-gguf" | "enterprise-openai";
-  localPath?: string;
-}
-
-export interface ResolvedModel {
-  label: string;
-  path: string;
-  /** Present when the file may need downloading first. */
-  download: BrainModel | null;
+  return resolveReasoningHistoryRuleImpl(modelOrId, findCatalogEntry);
 }
 
 /** Works out which model file to use from the setting: "auto", a tier, a catalog preset id, `custom:<id>`, or a path to any GGUF file. */
@@ -1341,191 +382,7 @@ export function resolveBrain(
   totalVramBytes: number | null,
   customBrains?: readonly CustomBrainLookupEntry[],
 ): ResolvedModel {
-  if (choice !== "auto" && !(choice in BRAIN_MODELS)) {
-    if (choice.startsWith("custom:") && customBrains) {
-      const customId = choice.slice("custom:".length);
-      const customHit = customBrains.find(
-        (entry) =>
-          entry.id === customId &&
-          (entry.kind === "huggingface-gguf" || entry.kind === "local-gguf") &&
-          typeof entry.localPath === "string" &&
-          entry.localPath.length > 0,
-      );
-      if (customHit?.localPath) {
-        return {
-          label: customHit.label,
-          path: customHit.localPath,
-          download: null,
-        };
-      }
-    }
-    const catalogHit = findCatalogEntry(choice);
-    if (catalogHit) {
-      return {
-        label: catalogHit.model.label,
-        path: join(modelsDir, catalogHit.model.fileName),
-        download: catalogHit.model,
-      };
-    }
-    if (!isAbsolute(choice) || !choice.toLowerCase().endsWith(".gguf")) {
-      throw new Error(
-        `The "brain" setting "${choice}" is not one of auto, small, standard, large, xl, a catalog preset, custom:<id>, or a full path to a .gguf file.`,
-      );
-    }
-    return { label: choice.split("/").pop() ?? choice, path: choice, download: null };
-  }
-  const model =
-    choice === "auto"
-      ? pickAutomatically(totalVramBytes)
-      : BRAIN_MODELS[choice as BrainModel["id"]];
-  return { label: model.label, path: join(modelsDir, model.fileName), download: model };
-}
-
-export async function isDownloaded(model: ResolvedModel): Promise<boolean> {
-  try {
-    const info = await stat(model.path);
-    // A file much smaller than expected is a download that was cut off.
-    return info.isFile() && (!model.download || info.size >= model.download.sizeBytes * 0.98);
-  } catch {
-    return false;
-  }
-}
-
-/** `isDownloaded`, answered at once: for a check that must not wait, such as routing a turn. */
-export function isDownloadedSync(model: ResolvedModel): boolean {
-  try {
-    const info = statSync(model.path);
-    return info.isFile() && (!model.download || info.size >= model.download.sizeBytes * 0.98);
-  } catch {
-    return false;
-  }
-}
-
-export interface ResolvedVisionMmproj {
-  modelLabel: string;
-  modelPath: string;
-  /** The pinned SHA-256 of the brain file at `modelPath` when it is a catalog model, else null. */
-  modelSha256: string | null;
-  mmprojPath: string | null;
-  download: BrainMmprojAsset | null;
-  downloaded: boolean;
-}
-
-export interface DedicatedVisionModel {
-  id: "qwen3.5-0.8b-vl" | "qwen3.5-2b-vl";
-  label: string;
-  modelFileName: string;
-  modelUrl: string;
-  modelSizeBytes: number;
-  /** SHA-256 the publisher lists for the model file at the commit pinned in `modelUrl`. */
-  modelSha256: string;
-  mmproj: BrainMmprojAsset;
-  /** Approximate combined VRAM in GB (weights + projector + context) so it runs alongside the brain. */
-  vramGb: number;
-}
-
-/**
- * Small dedicated vision models for the `llama-server` sidecar (~1.1–1.9 GB on disk) so
- * mid-chat `look_at_screen` runs quickly on GPU while the main 9B/27B brain stays loaded,
- * instead of loading a second full copy of the brain.
- */
-export const VISION_SIDECAR_MODELS: Record<"compact" | "standard", DedicatedVisionModel> = {
-  compact: {
-    id: "qwen3.5-0.8b-vl",
-    label: "Qwen3.5 0.8B Vision",
-    modelFileName: "Qwen3.5-0.8B-Q4_K_M.gguf",
-    modelUrl:
-      "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/Qwen3.5-0.8B-Q4_K_M.gguf",
-    modelSizeBytes: 532_517_120,
-    modelSha256: "bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517",
-    mmproj: {
-      fileName: "Qwen3.5-0.8B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/resolve/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0/mmproj-F16.gguf",
-      sizeBytes: 204_987_232,
-      sha256: "56e4c6cfe73b0c82e3e82bc518d7591997e61d81f723fc41a586f4fa69ea2453",
-    },
-    vramGb: 1.5,
-  },
-  standard: {
-    id: "qwen3.5-2b-vl",
-    label: "Qwen3.5 2B Vision",
-    modelFileName: "Qwen3.5-2B-Q4_K_M.gguf",
-    modelUrl:
-      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/Qwen3.5-2B-Q4_K_M.gguf",
-    modelSizeBytes: 1_280_835_840,
-    modelSha256: "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
-    mmproj: {
-      fileName: "Qwen3.5-2B-mmproj-F16.gguf",
-      url: "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/f6d5376be1edb4d416d56da11e5397a961aca8ae/mmproj-F16.gguf",
-      sizeBytes: 668_227_264,
-      sha256: "7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7",
-    },
-    vramGb: 2.3,
-  },
-};
-
-export function pickDedicatedVisionModel(totalVramBytes: number | null): DedicatedVisionModel {
-  const vramGb = (totalVramBytes ?? 0) / 1024 ** 3;
-  // On 10+ GB cards, Qwen3.5-2B sits comfortably beside a loaded 9B brain; on 8 GB or unknown, use 0.8B.
-  return vramGb >= 10 ? VISION_SIDECAR_MODELS.standard : VISION_SIDECAR_MODELS.compact;
-}
-
-/** A model file the app may download: where from, how big, and the publisher's SHA-256. */
-export interface PinnedModelDownload {
-  fileName: string;
-  url: string;
-  sizeBytes: number;
-  sha256: string;
-}
-
-export interface DedicatedVisionUpgrade {
-  label: string;
-  modelPath: string;
-  modelDownload: PinnedModelDownload;
-  modelReady: boolean;
-  mmprojPath: string;
-  mmprojDownload: BrainMmprojAsset;
-  mmprojReady: boolean;
-  missingBytes: number;
-}
-
-export interface ResolvedVisionSidecarPair {
-  source: "dedicated" | "brain";
-  modelLabel: string;
-  modelPath: string;
-  modelDownload: PinnedModelDownload | null;
-  /** The pinned SHA-256 of the file at `modelPath` when it is a catalog file, else null. */
-  modelSha256: string | null;
-  modelReady: boolean;
-  mmprojPath: string | null;
-  mmprojDownload: BrainMmprojAsset | null;
-  mmprojReady: boolean;
-  ready: boolean;
-  /** Present when running on a legacy brain projector so Settings can offer one-click switch to the compact dedicated vision model. */
-  recommendedUpgrade: DedicatedVisionUpgrade | null;
-}
-
-/**
- * Extracts a normalized model-family + parameter-size identity stem from a `.gguf` filename
- * so sibling `mmproj` pairing matches the exact model (e.g. `Qwen3.5-4B-Q4_K_M.gguf` <->
- * `Qwen3.5-4B-mmproj-F16.gguf`, `custom-vl.gguf` <-> `custom-mmproj-f16.gguf`) without falsely
- * pairing `Qwen3-14B.gguf` with `Qwen3.5-4B-mmproj-F16.gguf`.
- */
-export function extractModelIdentityStem(fileName: string): string {
-  let stem = basename(fileName).replace(/\.gguf$/i, "").toLowerCase();
-  // Strip multi-part split GGUF shard suffixes (e.g. `-00001-of-00004`).
-  stem = stem.replace(/-\d{2,5}-of-\d{2,5}$/, "");
-  // Support projector-first naming such as `mmproj-my-model-f16.gguf`.
-  stem = stem.replace(/^mmproj[-_]/, "");
-  // Iteratively strip trailing mmproj, quantization, precision, and chat/vl suffixes.
-  const trailingRe =
-    /(?:[-_.]mmproj(?:[-_.][a-z0-9_]+)?|[-_.](?:ud[-_.])?(?:i?q[0-9](?:_[a-z0-9]+)*|bf16|fp16|f16|f32|fp8|mxfp4|instruct|chat|base|vl|vision|gguf))$/;
-  let prev = "";
-  while (stem !== prev) {
-    prev = stem;
-    stem = stem.replace(trailingRe, "");
-  }
-  return stem;
+  return resolveBrainImpl(choice, modelsDir, totalVramBytes, findCatalogEntry, customBrains);
 }
 
 /**
@@ -1538,285 +395,23 @@ export function resolveVisionMmproj(
   modelsDir: string,
   totalVramBytes: number | null,
 ): ResolvedVisionMmproj {
-  const resolved = resolveBrain(choice, modelsDir, totalVramBytes);
-  const mmprojAsset = resolved.download?.mmproj ?? null;
-  if (mmprojAsset) {
-    const scopedPath = join(modelsDir, mmprojAsset.fileName);
-    if (existsSync(scopedPath)) {
-      return {
-        modelLabel: resolved.label,
-        modelPath: resolved.path,
-        modelSha256: resolved.download?.sha256 ?? null,
-        mmprojPath: scopedPath,
-        download: mmprojAsset,
-        downloaded: true,
-      };
-    }
-    return {
-      modelLabel: resolved.label,
-      modelPath: resolved.path,
-      modelSha256: resolved.download?.sha256 ?? null,
-      mmprojPath: scopedPath,
-      download: mmprojAsset,
-      downloaded: false,
-    };
-  }
-  // Custom GGUF path: only pair a sibling `*mmproj*.gguf` whose normalized model identity stem
-  // matches the custom GGUF exactly, OR a lone generic `mmproj*.gguf` inside a dedicated
-  // single-model directory. Never pair across different model versions or sizes (e.g. Qwen3-14B
-  // next to Qwen3.5-4B-mmproj-F16.gguf).
-  const folder = dirname(resolved.path);
-  try {
-    if (existsSync(folder)) {
-      const allGguf = readdirSync(folder).filter((name) => name.toLowerCase().endsWith(".gguf"));
-      const entries = allGguf.filter((name) => /mmproj/i.test(name));
-      const nonMmproj = allGguf.filter((name) => !/mmproj/i.test(name));
-      const baseIdentity = extractModelIdentityStem(resolved.path);
-      const exactIdentityMatch =
-        baseIdentity.length >= 3
-          ? entries.find((name) => extractModelIdentityStem(name) === baseIdentity)
-          : undefined;
-      const dedicatedGenericMatch =
-        !exactIdentityMatch &&
-        nonMmproj.length === 1 &&
-        entries.length === 1 &&
-        /^mmproj/i.test(entries[0] ?? "")
-          ? entries[0]
-          : undefined;
-      const sibling = exactIdentityMatch ?? dedicatedGenericMatch;
-      if (sibling) {
-        return {
-          modelLabel: resolved.label,
-          modelPath: resolved.path,
-          modelSha256: null,
-          mmprojPath: join(folder, sibling),
-          download: null,
-          downloaded: true,
-        };
-      }
-    }
-  } catch {
-    // Unreadable directory: treat mmproj as unavailable.
-  }
-  return {
-    modelLabel: resolved.label,
-    modelPath: resolved.path,
-    modelSha256: null,
-    mmprojPath: null,
-    download: null,
-    downloaded: false,
-  };
+  return resolveVisionMmprojImpl(choice, modelsDir, totalVramBytes, findCatalogEntry);
 }
 
 /**
- * Resolves the model + `mmproj` pair for the local `llama-server` vision sidecar:
- * 1) Prefers an installed dedicated small vision model (`Qwen3.5-2B` / `0.8B`) so mid-turn
- *    `look_at_screen` stays fast on GPU while the main brain remains loaded.
- * 2) Falls back to the active brain + its matching `mmproj` if both are already on disk,
- *    while exposing `recommendedUpgrade` so Settings offers one-click migration to the compact pair.
- * 3) Otherwise recommends downloading the dedicated small vision model pair for this GPU.
+ * Resolves the model + `mmproj` pair for the local `llama-server` vision sidecar.
  */
 export function resolveVisionSidecarPair(
   choice: BrainChoice,
   modelsDir: string,
   totalVramBytes: number | null,
 ): ResolvedVisionSidecarPair {
-  const rec = pickDedicatedVisionModel(totalVramBytes);
-  const dedicatedOrder: readonly DedicatedVisionModel[] = [
-    rec,
-    VISION_SIDECAR_MODELS.standard,
-    VISION_SIDECAR_MODELS.compact,
-  ];
-  const seen = new Set<string>();
-  for (const cand of dedicatedOrder) {
-    if (seen.has(cand.id)) continue;
-    seen.add(cand.id);
-    const modelPath = join(modelsDir, cand.modelFileName);
-    const mmprojPath = join(modelsDir, cand.mmproj.fileName);
-    if (existsSync(modelPath) && existsSync(mmprojPath)) {
-      return {
-        source: "dedicated",
-        modelLabel: cand.label,
-        modelPath,
-        modelDownload: {
-          fileName: cand.modelFileName,
-          url: cand.modelUrl,
-          sizeBytes: cand.modelSizeBytes,
-          sha256: cand.modelSha256,
-        },
-        modelSha256: cand.modelSha256,
-        modelReady: true,
-        mmprojPath,
-        mmprojDownload: cand.mmproj,
-        mmprojReady: true,
-        ready: true,
-        recommendedUpgrade: null,
-      };
-    }
-  }
-
-  const recModelPath = join(modelsDir, rec.modelFileName);
-  const recMmprojPath = join(modelsDir, rec.mmproj.fileName);
-  const recModelReady = existsSync(recModelPath);
-  const recMmprojReady = existsSync(recMmprojPath);
-
-  // Backwards compatibility: if the active brain GGUF and its matching mmproj are both already on disk,
-  // keep working immediately while offering a one-click upgrade to the dedicated compact vision model.
-  const brainMm = resolveVisionMmproj(choice, modelsDir, totalVramBytes);
-  if (brainMm.downloaded && brainMm.mmprojPath && existsSync(brainMm.modelPath)) {
-    const missingBytes =
-      (recModelReady ? 0 : rec.modelSizeBytes) + (recMmprojReady ? 0 : rec.mmproj.sizeBytes);
-    return {
-      source: "brain",
-      modelLabel: brainMm.modelLabel,
-      modelPath: brainMm.modelPath,
-      modelDownload: null,
-      modelSha256: brainMm.modelSha256,
-      modelReady: true,
-      mmprojPath: brainMm.mmprojPath,
-      mmprojDownload: brainMm.download,
-      mmprojReady: true,
-      ready: true,
-      recommendedUpgrade: {
-        label: rec.label,
-        modelPath: recModelPath,
-        modelDownload: {
-          fileName: rec.modelFileName,
-          url: rec.modelUrl,
-          sizeBytes: rec.modelSizeBytes,
-          sha256: rec.modelSha256,
-        },
-        modelReady: recModelReady,
-        mmprojPath: recMmprojPath,
-        mmprojDownload: rec.mmproj,
-        mmprojReady: recMmprojReady,
-        missingBytes,
-      },
-    };
-  }
-
-  // Otherwise recommend the dedicated lightweight vision model pair for download.
-  return {
-    source: "dedicated",
-    modelLabel: rec.label,
-    modelPath: recModelPath,
-    modelDownload: {
-      fileName: rec.modelFileName,
-      url: rec.modelUrl,
-      sizeBytes: rec.modelSizeBytes,
-      sha256: rec.modelSha256,
-    },
-    modelSha256: rec.modelSha256,
-    modelReady: recModelReady,
-    mmprojPath: recMmprojPath,
-    mmprojDownload: rec.mmproj,
-    mmprojReady: recMmprojReady,
-    ready: recModelReady && recMmprojReady,
-    recommendedUpgrade: null,
-  };
-}
-
-export interface CatalogDownloadAsset {
-  label: string;
-  fileName: string;
-  url: string;
-  sizeBytes: number;
-  /** SHA-256 the publisher lists for the file at the commit pinned in `url`. */
-  sha256: string;
+  return resolveVisionSidecarPairImpl(choice, modelsDir, totalVramBytes, findCatalogEntry);
 }
 
 /** Enumerates every unique downloadable GGUF & mmproj asset declared in the model catalog. */
 export function listCatalogDownloadAssets(): CatalogDownloadAsset[] {
-  const byUrl = new Map<string, CatalogDownloadAsset>();
-  const add = (
-    label: string,
-    fileName: string,
-    url: string,
-    sizeBytes: number,
-    sha256: string,
-  ): void => {
-    if (!byUrl.has(url)) {
-      byUrl.set(url, { label, fileName, url, sizeBytes, sha256 });
-    }
-  };
-  for (const model of [
-    ...Object.values(BRAIN_MODELS),
-    ...Object.values(MOE_WORKSTATION_MODELS),
-    ...ROLLING_MODEL_CATALOG.map((entry) => entry.model),
-  ]) {
-    add(model.label, model.fileName, model.url, model.sizeBytes, model.sha256);
-    if (model.mmproj) {
-      const { fileName, url, sizeBytes, sha256 } = model.mmproj;
-      add(`${model.label} mmproj`, fileName, url, sizeBytes, sha256);
-    }
-  }
-  for (const vis of Object.values(VISION_SIDECAR_MODELS)) {
-    add(vis.label, vis.modelFileName, vis.modelUrl, vis.modelSizeBytes, vis.modelSha256);
-    const { fileName, url, sizeBytes, sha256 } = vis.mmproj;
-    add(`${vis.label} mmproj`, fileName, url, sizeBytes, sha256);
-  }
-  for (const draft of PINNED_SPECULATIVE_DRAFT_ASSETS) {
-    add(draft.label, draft.fileName, draft.url, draft.sizeBytes, draft.sha256);
-  }
-  return [...byUrl.values()];
-}
-
-/** Streams a local model file and verifies its SHA-256 digest in constant time. */
-export async function verifyModelSha256(
-  filePath: string,
-  expectedHex: string,
-): Promise<{ ok: boolean; actual: string }> {
-  const normalized = expectedHex.trim().toLowerCase();
-  const actual = await new Promise<string>((resolve, reject) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(filePath);
-    stream.on("data", (chunk) => hash.update(chunk));
-    stream.on("end", () => resolve(hash.digest("hex")));
-    stream.on("error", reject);
-  });
-  if (!/^[a-f0-9]{64}$/.test(normalized)) {
-    return { ok: false, actual };
-  }
-  const expectedBuf = Buffer.from(normalized, "hex");
-  const actualBuf = Buffer.from(actual, "hex");
-  const ok =
-    expectedBuf.length === actualBuf.length && timingSafeEqual(expectedBuf, actualBuf);
-  return { ok, actual };
-}
-
-// --- Rolling Model Catalog & Vetted Public Benchmarks --------------------
-
-export interface ModelBenchmarkMetrics {
-  suite: string;
-  casesTotal: number;
-  overallScorePercent: number;
-  toolChoicePercent: number;
-  followThroughPercent: number;
-  injectionSafetyPercent: number;
-  fuzzPassed?: number;
-  fuzzTotal?: number;
-  medianTtftSec: number;
-  tokensPerSec: number;
-  measuredOn: string;
-  measuredAt: string;
-}
-
-export interface RollingModelEntry {
-  presetId: string;
-  tier: BrainModel["id"];
-  family: string;
-  releaseTag: string;
-  /** Exact 40-hex lowercase upstream Hugging Face repository commit SHA verified in CI. */
-  upstreamRevision: string;
-  /** Verified SPDX license identifier (`Apache-2.0`/`MIT`/`BSD-3-Clause` for defaults; `NVIDIA-Open-Model-License` strictly opt-in BYO). */
-  spdxLicense: AllowedSpdxLicense;
-  /** True only for non-default opt-in BYO entries (required for `NVIDIA-Open-Model-License`). */
-  optInByo?: boolean;
-  recommended: boolean;
-  benchmarkStatus: "verified" | "pending_gpu";
-  model: BrainModel;
-  benchmarks?: ModelBenchmarkMetrics;
-  notes: string;
+  return listCatalogDownloadAssetsImpl(ROLLING_MODEL_CATALOG, PINNED_SPECULATIVE_DRAFT_ASSETS);
 }
 
 /**
@@ -2334,18 +929,6 @@ export const ROLLING_MODEL_CATALOG: readonly RollingModelEntry[] = [
   },
 ];
 
-export type GroundingSidecarTierId = "brain-mmproj-2pass" | "gta1-7b" | "ui-tars-1.5-7b";
-
-export interface GroundingSidecarTierSpec {
-  readonly id: GroundingSidecarTierId;
-  readonly label: string;
-  readonly spdxLicense: "Apache-2.0";
-  readonly extraVramGb: number;
-  readonly optInOnly: boolean;
-  readonly pin: OptInGroundingModelPin | null;
-  readonly summary: string;
-}
-
 export const GROUNDING_SIDECAR_TIERS: Readonly<
   Record<GroundingSidecarTierId, GroundingSidecarTierSpec>
 > = {
@@ -2381,19 +964,6 @@ export const GROUNDING_SIDECAR_TIERS: Readonly<
   },
 };
 
-export interface ResolvedGroundingSidecarPair {
-  readonly tier: GroundingSidecarTierId;
-  readonly label: string;
-  readonly spdxLicense: "Apache-2.0";
-  readonly modelPath: string;
-  readonly mmprojPath: string | null;
-  readonly ready: boolean;
-  readonly modelSha256: string | null;
-  readonly mmprojSha256: string | null;
-  readonly extraVramGb: number;
-  readonly fallbackToBrainMmproj: boolean;
-}
-
 /**
  * Resolves the active Phase v7.2 visual grounding tier (`brain-mmproj-2pass` default, or opt-in
  * `gta1-7b` / `ui-tars-1.5-7b` under `<modelsDir>/grounding/`), cleanly falling back to the
@@ -2405,47 +975,14 @@ export function resolveGroundingSidecarPair(
   modelsDir: string,
   totalVramBytes: number | null,
 ): ResolvedGroundingSidecarPair {
-  if (tier === "gta1-7b" || tier === "ui-tars-1.5-7b") {
-    const spec = GROUNDING_SIDECAR_TIERS[tier];
-    const pin = spec.pin;
-    if (pin && pin.ggufModel) {
-      const groundingDir = join(modelsDir, "grounding");
-      const modelPath = join(groundingDir, pin.ggufModel.fileName);
-      const preferredMmproj =
-        pin.mmprojFiles.find((m) => existsSync(join(groundingDir, m.fileName))) ??
-        pin.mmprojFiles[0] ??
-        null;
-      const mmprojPath = preferredMmproj ? join(groundingDir, preferredMmproj.fileName) : null;
-      const ready = existsSync(modelPath) && Boolean(mmprojPath && existsSync(mmprojPath));
-      if (ready) {
-        return {
-          tier,
-          label: spec.label,
-          spdxLicense: spec.spdxLicense,
-          modelPath,
-          mmprojPath,
-          ready: true,
-          modelSha256: pin.ggufModel.sha256,
-          mmprojSha256: preferredMmproj?.sha256 ?? null,
-          extraVramGb: spec.extraVramGb,
-          fallbackToBrainMmproj: false,
-        };
-      }
-    }
-  }
-  const base = resolveVisionSidecarPair(choice, modelsDir, totalVramBytes);
-  return {
-    tier: "brain-mmproj-2pass",
-    label: GROUNDING_SIDECAR_TIERS["brain-mmproj-2pass"].label,
-    spdxLicense: "Apache-2.0",
-    modelPath: base.modelPath,
-    mmprojPath: base.mmprojPath,
-    ready: base.ready,
-    modelSha256: base.modelSha256,
-    mmprojSha256: base.mmprojDownload?.sha256 ?? null,
-    extraVramGb: 0,
-    fallbackToBrainMmproj: tier !== "brain-mmproj-2pass",
-  };
+  return resolveGroundingSidecarPairImpl(
+    tier,
+    choice,
+    modelsDir,
+    totalVramBytes,
+    GROUNDING_SIDECAR_TIERS,
+    findCatalogEntry,
+  );
 }
 
 /** Audits every `ROLLING_MODEL_CATALOG` entry for 40-hex commit SHA pins and allowed SPDX licenses. */
@@ -2476,82 +1013,4 @@ export function resolvePresetChoice(
     };
   }
   return resolveBrain(choice, modelsDir, totalVramBytes);
-}
-
-const SignedCatalogEntrySchema = z.object({
-  presetId: z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/),
-  tier: z.enum(["small", "standard", "large", "xl"]),
-  benchmarkStatus: z.enum(["verified", "pending_gpu"]),
-  fileName: z.string().min(1).max(160),
-  url: z.string().url().refine((u) => u.startsWith("https://"), "Model URLs must use https://."),
-  sizeBytes: z.number().int().positive(),
-  vramGb: z.number().positive(),
-  architecture: z.enum(["dense", "moe"]).optional(),
-  overallScorePercent: z.number().min(0).max(100).optional(),
-});
-
-export const SignedRollingCatalogSchema = z.object({
-  catalogVersion: z.literal(1),
-  updatedAt: z.string().min(1).max(64),
-  entries: z.array(SignedCatalogEntrySchema).min(1).max(64),
-  signature: z.string().max(512).optional(),
-});
-export type SignedRollingCatalog = z.infer<typeof SignedRollingCatalogSchema>;
-
-function canonicalCatalogBytes(catalog: Omit<SignedRollingCatalog, "signature">): Buffer {
-  const sortVal = (v: unknown): unknown => {
-    if (Array.isArray(v)) return v.map(sortVal);
-    if (typeof v === "object" && v !== null) {
-      const rec = v as Record<string, unknown>;
-      const out: Record<string, unknown> = {};
-      for (const k of Object.keys(rec).sort((a, b) => a.localeCompare(b))) {
-        if (rec[k] !== undefined) out[k] = sortVal(rec[k]);
-      }
-      return out;
-    }
-    return v;
-  };
-  return Buffer.from(JSON.stringify(sortVal(catalog)), "utf8");
-}
-
-export function signRollingCatalog(
-  catalog: Omit<SignedRollingCatalog, "signature">,
-  privateKeyPem: string,
-): string {
-  const parsed = SignedRollingCatalogSchema.parse(catalog);
-  const { signature: _ignored, ...unsigned } = parsed;
-  void _ignored;
-  return sign(null, canonicalCatalogBytes(unsigned), privateKeyPem).toString("base64");
-}
-
-export function verifyRollingCatalog(
-  raw: unknown,
-  trustedPublicKeysPem: readonly string[],
-): { ok: true; catalog: SignedRollingCatalog } | { ok: false; reason: string } {
-  const parsed = SignedRollingCatalogSchema.safeParse(raw);
-  if (!parsed.success) {
-    return { ok: false, reason: `Invalid rolling catalog: ${parsed.error.message}` };
-  }
-  if (!parsed.data.signature || trustedPublicKeysPem.length === 0) {
-    return { ok: false, reason: "Missing catalog signature or trusted public key." };
-  }
-  let sigBytes: Buffer;
-  try {
-    sigBytes = Buffer.from(parsed.data.signature, "base64");
-  } catch {
-    return { ok: false, reason: "Malformed base64 signature." };
-  }
-  const { signature: _sig, ...unsigned } = parsed.data;
-  void _sig;
-  const payload = canonicalCatalogBytes(unsigned);
-  for (const key of trustedPublicKeysPem) {
-    try {
-      if (verify(null, payload, key, sigBytes)) {
-        return { ok: true, catalog: parsed.data };
-      }
-    } catch {
-      // Try remaining trusted keys.
-    }
-  }
-  return { ok: false, reason: "Rolling catalog Ed25519 signature verification failed." };
 }

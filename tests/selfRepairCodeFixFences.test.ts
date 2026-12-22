@@ -1,4 +1,5 @@
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -1768,5 +1769,17 @@ describe("tsParser", () => {
     // Its header changed, so neither its start nor its header finds it: the whole change counts.
     const after = "function run(x = 1) {\n  try { return work(); } catch {}\n}\n";
     expect(newSwallowingCatches(ts, before, after, [2])).toBe(1);
+  });
+
+  it("fences every sibling submodule directory of any split fenced .ts facade", () => {
+    const missing: string[] = [];
+    for (const pattern of FENCES.paths) {
+      if (!pattern.endsWith(".ts") || pattern.includes("*")) continue;
+      const siblingDir = pattern.slice(0, -3);
+      if (existsSync(join(process.cwd(), siblingDir)) && !FENCES.paths.includes(`${siblingDir}/**`)) {
+        missing.push(`${siblingDir}/** (sibling of ${pattern})`);
+      }
+    }
+    expect(missing).toEqual([]);
   });
 });
