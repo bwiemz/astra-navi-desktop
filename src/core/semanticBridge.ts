@@ -10,7 +10,7 @@ import {
   detectNativeBrowserDomHost,
   discoverDomBridgeEndpoints,
   encodeNativeMessage,
-  NATIVE_HOST_NAME,
+  NATIVE_HOST_NAME as TRANSPORT_NATIVE_HOST_NAME,
   nativeBrowserDomManifestPaths,
   sendNativeBridgeSocketRequest,
   windowsDomBridgePipeRegistryDir,
@@ -617,13 +617,14 @@ export {
   detectNativeBrowserDomHost,
   discoverDomBridgeEndpoints,
   encodeNativeMessage,
-  NATIVE_HOST_NAME,
   nativeBrowserDomManifestPaths,
   sendNativeBridgeSocketRequest,
   windowsDomBridgePipeRegistryDir,
   type NativeBrowserBridgeRequest,
   type NativeBrowserBridgeResponse,
 };
+
+export const NATIVE_HOST_NAME = TRANSPORT_NATIVE_HOST_NAME;
 
 /** Strict origin allowlist enforcing Spec §4.1 before reading browser DOM state. */
 export function isBrowserOriginAllowed(rawUrl: string, allowlist: readonly string[]): boolean {
