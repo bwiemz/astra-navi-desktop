@@ -9,6 +9,7 @@ import {
   type EncryptedSemanticContextDelta,
 } from "../../core/llamaRpcTunnel.ts";
 import {
+  restorePersistedIsolatedWorkers,
   runIsolatedWriteWorker,
   runScoutBatch,
   verifyMultiStepPlanConsensus,
@@ -250,6 +251,9 @@ export function createOrchestrationRpcHandlers(
       const missionId =
         typeof params["missionId"] === "string" ? params["missionId"].trim() : "";
       if (!missionId) throw new Error('mission.isolatedWorker.diff requires "missionId".');
+      const agentQueue =
+        deps.getAgentQueue?.() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null;
+      await restorePersistedIsolatedWorkers(agentQueue, missions.getIsolatedWorkspace());
       const preview = await missions.inspectWorktreeDiff(missionId);
       return { ok: true, preview };
     },
@@ -259,6 +263,9 @@ export function createOrchestrationRpcHandlers(
       const missionId =
         typeof params["missionId"] === "string" ? params["missionId"].trim() : "";
       if (!missionId) throw new Error('mission.isolatedWorker.cleanup requires "missionId".');
+      const agentQueue =
+        deps.getAgentQueue?.() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null;
+      await restorePersistedIsolatedWorkers(agentQueue, missions.getIsolatedWorkspace());
       const reason =
         typeof params["reason"] === "string" && params["reason"].trim()
           ? params["reason"].trim().slice(0, 120)

@@ -127,10 +127,11 @@ export class LocalLlamaAdapter implements ProviderAdapter {
   async complete(req: ProviderCompletionRequest): Promise<ProviderResponse> {
     const modelId = req.modelId ?? this.defaultModelId;
     const { system, turns } = normalizeMessagesToSimple(req.messages, req.systemPrompt);
-    const lastUser = [...turns].reverse().find((t) => t.role === "user")?.content ?? "";
+    const lastTurn = turns.at(-1);
+    const trailingIsUser = lastTurn?.role === "user";
 
-    if (!req.tools && !req.onTextChunk && turns.length <= 1) {
-      const side = await this.bridge.sideQuestion(system, lastUser, req.signal);
+    if (!req.tools && !req.onTextChunk && turns.length <= 1 && trailingIsUser) {
+      const side = await this.bridge.sideQuestion(system, lastTurn.content, req.signal);
       if (side !== null) {
         return {
           text: side,
@@ -141,17 +142,39 @@ export class LocalLlamaAdapter implements ProviderAdapter {
       }
     }
 
+    const priorTurns = trailingIsUser ? turns.slice(0, -1) : turns;
+    const promptText = trailingIsUser
+      ? lastTurn.content
+      : "Continue directly from the completed tool calls and results above without repeating any already-executed tool call.";
+    const prior: ChatHistoryItem[] = [];
+    for (const t of priorTurns) {
+      if (t.role === "user") {
+        const prev = prior.at(-1);
+        if (prev && prev.type === "user") {
+          prev.text = prev.text ? `${prev.text}\n\n${t.content}` : t.content;
+        } else {
+          prior.push({ type: "user", text: t.content });
+        }
+      } else {
+        const part =
+          t.role === "tool"
+            ? `[Tool result${t.toolCallId ? ` (${t.toolCallId})` : ""}]: ${t.content}`
+            : t.content;
+        if (!part) continue;
+        const prev = prior.at(-1);
+        if (prev && prev.type === "model") {
+          prev.response.push(part);
+        } else {
+          prior.push({ type: "model", response: [part] });
+        }
+      }
+    }
+
     const session = await this.bridge.createNativeSession(system, { taskId: req.taskId });
-    const prior = turns.slice(0, -1).map(
-      (t): ChatHistoryItem =>
-        t.role === "user"
-          ? { type: "user", text: t.content }
-          : { type: "model", response: [t.content] },
-    );
     if (prior.length > 0) {
       session.setChatHistory([{ type: "system", text: system }, ...prior]);
     }
-    const text = await session.prompt(lastUser, {
+    const text = await session.prompt(promptText, {
       ...(req.tools ? { functions: req.tools } : {}),
       ...(req.maxTokens !== undefined ? { maxTokens: req.maxTokens } : {}),
       ...(req.temperature !== undefined ? { temperature: req.temperature } : {}),

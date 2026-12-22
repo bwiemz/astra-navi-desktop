@@ -1,0 +1,184 @@
+import type {
+  ChatHistoryItem,
+  ChatSessionModelFunctions,
+} from "node-llama-cpp";
+import type { OmniAudioTransportEnvelope } from "../llamaServerBackend.ts";
+import type { AudioTaintContext } from "../omniAudioInput.ts";
+import type { InferenceProvider, OpenAiServerPreset } from "../../shared/openaiPresets.ts";
+
+export type InferenceScope = "local-gguf" | "local-loopback" | "private-lan" | "remote-internet";
+
+export interface InferenceBackendConfig {
+  provider: InferenceProvider;
+  preset: OpenAiServerPreset;
+  baseUrl: string;
+  model: string;
+  apiKey: string;
+}
+
+export interface EndpointLocality {
+  ok: true;
+  /** Normalized API base ending in `/v1` (or the user's explicit versioned prefix). */
+  apiBaseUrl: string;
+  host: string;
+  scope: Exclude<InferenceScope, "local-gguf">;
+  leavesMachine: boolean;
+}
+
+export type EndpointCheckResult = EndpointLocality | { ok: false; reason: string };
+
+export interface OpenAiProbeResult {
+  ok: boolean;
+  models: string[];
+  scope: Exclude<InferenceScope, "local-gguf"> | null;
+  host: string | null;
+  leavesMachine: boolean;
+  error?: string;
+}
+
+export interface WireMessage {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string | null;
+  reasoning_content?: string;
+  tool_calls?: {
+    id: string;
+    type: "function";
+    function: { name: string; arguments: string };
+  }[];
+  tool_call_id?: string;
+}
+
+export interface OpenAiToolSpec {
+  type: "function";
+  function: {
+    name: string;
+    description: string;
+    parameters: Record<string, unknown>;
+  };
+}
+
+export interface EffectiveInferenceLocalityInput {
+  inference: InferenceBackendConfig;
+  /**
+   * The route the router resolved: its adapter's provider, and `baseUrl`, the address that
+   * adapter sends to (not the binding's), so the description is of the real destination.
+   */
+  activeRoute?: {
+    provider: "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
+    modelId: string;
+    locality: InferenceScope;
+    baseUrl?: string;
+  } | null;
+  binding?: {
+    provider: "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
+    modelId: string;
+    baseUrl?: string;
+  } | null;
+  providers?: {
+    openai?: { enabled?: boolean; baseUrl?: string; model?: string };
+    anthropic?: { enabled?: boolean; baseUrl?: string; model?: string };
+    gemini?: { enabled?: boolean; baseUrl?: string; model?: string };
+  };
+}
+
+export interface EffectiveInferenceLocality {
+  provider: "local" | "openai-compatible" | "local-llama" | "mlx" | "openai" | "anthropic" | "gemini";
+  scope: InferenceScope;
+  host: string | null;
+  leavesMachine: boolean;
+  label: string;
+}
+
+export interface OpenAiToolNameMap {
+  /** Maps internal tool name (e.g. `mcp:home-assistant.dim_light`) -> OpenAI wire name (`^[a-zA-Z0-9_-]{1,64}$`). */
+  realToWire: Map<string, string>;
+  /** Reverse map from OpenAI wire name -> internal tool name. */
+  wireToReal: Map<string, string>;
+}
+
+export interface BeforeModelStepContext {
+  step: number;
+  kind: "prompt" | "decide";
+  provider?: "openai" | "anthropic" | "gemini" | "mlx" | "local-llama";
+  locality?: InferenceScope;
+  host?: string | null;
+  systemPrompt: string;
+  messages: unknown[];
+}
+
+export interface BeforeModelStepResult {
+  systemPrompt?: string;
+  /** Optional step-level directive appended to the current user/turn tail without mutating `messages[0]`. */
+  userTurnTail?: string;
+  scrubText?: (text: string) => string;
+}
+
+export type BeforeModelStepHook = (
+  ctx: BeforeModelStepContext,
+) => Promise<BeforeModelStepResult | undefined> | Promise<void> | BeforeModelStepResult | undefined;
+
+export interface ChatSessionPromptOptions {
+  functions?: ChatSessionModelFunctions;
+  maxParallelFunctionCalls?: number;
+  /** Optional override for the shared tool-step ceiling (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
+  maxToolSteps?: number;
+  signal?: AbortSignal;
+  stopOnAbortSignal?: boolean;
+  maxTokens?: number;
+  temperature?: number;
+  seed?: number;
+  topP?: number;
+  topK?: number;
+  tokenBias?: unknown;
+  budgets?: unknown;
+  /** Optional `llama.cpp` GBNF grammar string (attached strictly when `tools.length === 0` and thinking is off). */
+  grammar?: string;
+  /**
+   * The turn's time budget (not `budgets`, the thought-token budget): once it says wrap up, the
+   * shared tool loop starts no further tool step and finishes with a tool-free wrap-up.
+   */
+  turnTimeBudget?: { shouldWrapUp(): boolean; wrapUpPrompt?(): string | undefined };
+  beforeModelStep?: BeforeModelStepHook;
+  onResponseChunk?: (chunk: { type: string; segmentType?: string; segmentEndTime?: number }) => void;
+  onFunctionCallParamsChunk?: (chunk: {
+    callIndex: number;
+    functionName: string;
+    paramsChunk: string;
+    done: boolean;
+  }) => void;
+  onTextChunk?: (chunk: string) => void;
+  /** Invoked when a tool step ends with declined/refused tool results so streaming buffers can discard unexecuted pre-tool narration. */
+  onDeclinedToolStep?: () => void;
+  /**
+   * Invoked when an escalated cascade reply fails or returns empty after streaming chunks.
+   * Returns `true` strictly when the caller discarded all buffered escalated output without
+   * emitting any text to downstream UI/TTS sinks, allowing the completed primary reply to replace it.
+   */
+  onEscalationRollback?: () => boolean;
+  /** Invoked when accepted step text is committed so verification-hold sinks preserve earlier answers. */
+  onStepTextCommitted?: (text: string) => void;
+  /** Optional RAM-only `libmtmd` audio clip (strictly local-only, never sent off-machine). */
+  omniAudio?: OmniAudioTransportEnvelope | null;
+  /** Explicit Hands-Off override blocking multimodal audio transport fail-closed. */
+  handsOff?: boolean;
+  /** Callback invoked with the frozen WhisperInject `AudioTaintContext` when audio input runs. */
+  onAudioTaint?: (taint: AudioTaintContext) => void;
+}
+
+/** Structural chat session interface shared between `LlamaChatSession` and `OpenAiCompatibleSession`. */
+export interface ChatSessionLike {
+  getChatHistory(): ChatHistoryItem[];
+  setChatHistory(items: ChatHistoryItem[]): void;
+  prompt(text: string, options?: ChatSessionPromptOptions): Promise<string>;
+  consumeDroppedExchanges?(): number;
+  meter?(): { input: number; output: number; held: number; size: number; kept: number } | null;
+  decide(
+    options: unknown,
+    extra?: {
+      functions?: ChatSessionModelFunctions;
+      signal?: AbortSignal;
+      beforeModelStep?: BeforeModelStepHook;
+    },
+  ): Promise<{ claimed: { value: number } }>;
+  dispose(): void;
+}

@@ -533,6 +533,11 @@ export class MoodStream {
     return this.bufferedText.length > 0 || this.sentenceBuf.length > 0;
   }
 
+  /** True once any reply text has been emitted downstream to `sink.text` in the current turn. */
+  hasEmittedText(): boolean {
+    return this.emittedAnything;
+  }
+
   /**
    * Drains all parser stages (mood tags, `</think>`, side marks, inline marks) into the
    * verification buffer WITHOUT invoking `sink.text` or `sink.mood`, returning the exact

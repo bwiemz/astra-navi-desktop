@@ -408,34 +408,141 @@ export function createDesktopTools(
                   }
                   return null;
                 };
+                type PixelRect = { x: number; y: number; width: number; height: number };
+                const subtractOneRect = (base: PixelRect, cover: PixelRect): PixelRect[] => {
+                  const ix1 = Math.max(base.x, cover.x);
+                  const iy1 = Math.max(base.y, cover.y);
+                  const ix2 = Math.min(base.x + base.width, cover.x + cover.width);
+                  const iy2 = Math.min(base.y + base.height, cover.y + cover.height);
+                  if (ix2 <= ix1 || iy2 <= iy1) return [base];
+                  const bx2 = base.x + base.width;
+                  const by2 = base.y + base.height;
+                  const rem: PixelRect[] = [];
+                  if (iy1 > base.y) {
+                    rem.push({ x: base.x, y: base.y, width: base.width, height: iy1 - base.y });
+                  }
+                  if (iy2 < by2) {
+                    rem.push({ x: base.x, y: iy2, width: base.width, height: by2 - iy2 });
+                  }
+                  if (ix1 > base.x) {
+                    rem.push({ x: base.x, y: iy1, width: ix1 - base.x, height: iy2 - iy1 });
+                  }
+                  if (ix2 < bx2) {
+                    rem.push({ x: ix2, y: iy1, width: bx2 - ix2, height: iy2 - iy1 });
+                  }
+                  return rem;
+                };
+                const subtractCoverRects = (
+                  base: PixelRect,
+                  covers: readonly PixelRect[],
+                ): PixelRect[] => {
+                  let remaining: PixelRect[] = [base];
+                  for (const cover of covers) {
+                    if (remaining.length === 0) break;
+                    const next: PixelRect[] = [];
+                    for (const part of remaining) {
+                      next.push(...subtractOneRect(part, cover));
+                    }
+                    remaining = next;
+                  }
+                  return remaining;
+                };
+                const rectFullyCovered = (viewport: PixelRect, masks: readonly PixelRect[]): boolean => {
+                  if (masks.length === 0 || viewport.width <= 0 || viewport.height <= 0) return false;
+                  const uncovered = subtractCoverRects(viewport, masks);
+                  const uncoveredArea = uncovered.reduce(
+                    (sum, r) => sum + Math.max(0, r.width) * Math.max(0, r.height),
+                    0,
+                  );
+                  const totalArea = viewport.width * viewport.height;
+                  return uncoveredArea <= totalArea * 0.02;
+                };
+                const occludersAbove = (
+                  allWindows: readonly WindowDetail[],
+                  subject: WindowDetail,
+                ): PixelRect[] => {
+                  if (typeof subject.order !== "number" || !Number.isFinite(subject.order)) {
+                    return [];
+                  }
+                  const out: PixelRect[] = [];
+                  for (const other of allWindows) {
+                    if (other.id === subject.id || other.minimized || isOwn(other)) continue;
+                    if (typeof other.order !== "number" || !Number.isFinite(other.order)) continue;
+                    if (other.order <= subject.order) continue;
+                    if (windowBlockedReason(other) !== null) continue;
+                    out.push({ x: other.x, y: other.y, width: other.width, height: other.height });
+                  }
+                  return out;
+                };
                 const privateWindowMaskRectsForTarget = (
                   allWindows: readonly WindowDetail[],
                   target: WindowDetail,
-                ): Array<{ x: number; y: number; width: number; height: number }> => {
-                  const out: Array<{ x: number; y: number; width: number; height: number }> = [];
+                ): PixelRect[] => {
+                  const out: PixelRect[] = [];
+                  const targetOrderKnown =
+                    typeof target.order === "number" && Number.isFinite(target.order);
                   for (const w of allWindows) {
                     if (w.id === target.id || w.minimized || isOwn(w)) continue;
                     if (windowBlockedReason(w) === null) continue;
+                    if (
+                      targetOrderKnown &&
+                      typeof w.order === "number" &&
+                      Number.isFinite(w.order) &&
+                      w.order <= (target.order as number)
+                    ) {
+                      continue;
+                    }
                     const x1 = Math.max(target.x, w.x);
                     const y1 = Math.max(target.y, w.y);
                     const x2 = Math.min(target.x + target.width, w.x + w.width);
                     const y2 = Math.min(target.y + target.height, w.y + w.height);
-                    if (x2 > x1 && y2 > y1) {
-                      out.push({ x: x1 - target.x, y: y1 - target.y, width: x2 - x1, height: y2 - y1 });
+                    if (x2 <= x1 || y2 <= y1) continue;
+                    const visible = subtractCoverRects(
+                      { x: x1, y: y1, width: x2 - x1, height: y2 - y1 },
+                      occludersAbove(allWindows, w),
+                    );
+                    for (const part of visible) {
+                      out.push({
+                        x: part.x - target.x,
+                        y: part.y - target.y,
+                        width: part.width,
+                        height: part.height,
+                      });
                     }
                   }
                   return out;
                 };
                 const privateWindowScreenRects = (
                   allWindows: readonly WindowDetail[],
-                ): Array<{ x: number; y: number; width: number; height: number }> =>
-                  allWindows
-                    .filter((w) => !w.minimized && !isOwn(w) && windowBlockedReason(w) !== null)
-                    .map((w) => ({ x: w.x, y: w.y, width: w.width, height: w.height }));
+                ): PixelRect[] => {
+                  const out: PixelRect[] = [];
+                  for (const w of allWindows) {
+                    if (w.minimized || isOwn(w) || windowBlockedReason(w) === null) continue;
+                    const visible = subtractCoverRects(
+                      { x: w.x, y: w.y, width: w.width, height: w.height },
+                      occludersAbove(allWindows, w),
+                    );
+                    out.push(...visible);
+                  }
+                  return out;
+                };
+                const windowListUnavailableReason = (): string =>
+                  replaceInternalCaptain(
+                    "I could not inspect the open window list to verify private-window masking, so I did not capture the screen.",
+                    host.userAddress?.(),
+                  );
+                const fullyMaskedReason = (): string =>
+                  replaceInternalCaptain(
+                    "A private or excluded window is visible across this view, so it was masked out for privacy.",
+                    host.userAddress?.(),
+                  );
 
                 const runScreenshotFallback = async (): Promise<string> => {
                   const layout = await getLayout().catch(() => null);
-                  if (layout && layout.windows.length > 0) {
+                  if (!layout) {
+                    return windowListUnavailableReason();
+                  }
+                  if (layout.windows.length > 0) {
                     const wanted = (input.window ?? "").trim();
                     const candidates = layout.windows.filter((win) => !isOwn(win));
                     const chosen: WindowDetail | undefined = wanted
@@ -466,11 +573,22 @@ export function createDesktopTools(
                         let somSeen;
                         const looked = await showAt("look", chosen);
                         if (stopped()) return "Nothing was looked at: stopped.";
-                        // She may have stepped aside: the mask is where she is now.
+                        // She may have stepped aside: the mask is where she is now (fail closed if list fails).
                         const herNow = mayHaveMoved(looked)
-                          ? await getLayout().catch(() => layout)
+                          ? await getLayout().catch(() => null)
                           : layout;
+                        if (!herNow) {
+                          return windowListUnavailableReason();
+                        }
                         const maskRects = privateWindowMaskRectsForTarget(herNow.windows, chosen);
+                        if (
+                          rectFullyCovered(
+                            { x: 0, y: 0, width: chosen.width, height: chosen.height },
+                            maskRects,
+                          )
+                        ) {
+                          return fullyMaskedReason();
+                        }
                         try {
                           somSeen = await sight.lookAtWindowWithSom({
                             window: chosen,
@@ -517,7 +635,11 @@ export function createDesktopTools(
                           targetsText
                             ? `Numbered targets (Set-of-Mark; use operate action click with which or name):\n${targetsText}`
                             : "",
-                          cleanText ? `Text on screen:\n${cleanText}` : "No readable text.",
+                          cleanText
+                            ? `Text on screen:\n${cleanText}`
+                            : maskRects.length > 0
+                              ? "No readable text (a visible private or excluded window region was masked out for privacy)."
+                              : "No readable text.",
                         ]
                           .filter(Boolean)
                           .join("\n");
@@ -525,7 +647,19 @@ export function createDesktopTools(
                     }
                   }
 
-                  const screenWindows = layout?.windows ?? (await getWindows().catch(() => []));
+                  const screenWindows = layout.windows;
+                  if (screenWindows.length === 0) {
+                    const fallbackWindows = await getWindows().catch(() => null);
+                    if (fallbackWindows === null) {
+                      return windowListUnavailableReason();
+                    }
+                    const blockedFallback = fallbackWindows.find(
+                      (win) => !win.minimized && !isOwn(win) && windowBlockedReason(win) !== null,
+                    );
+                    if (blockedFallback) {
+                      return windowBlockedReason(blockedFallback) ?? fullyMaskedReason();
+                    }
+                  }
                   const frontWindow = screenWindows.find((win) => win.active && !isOwn(win));
                   if (frontWindow) {
                     const frontBlocked = windowBlockedReason(frontWindow);
@@ -549,22 +683,31 @@ export function createDesktopTools(
                       }
                     }
                   }
-                  const screenMaskRects = privateWindowScreenRects(layout?.windows ?? []);
+                  const screenMaskRects = privateWindowScreenRects(screenWindows);
+                  if (
+                    rectFullyCovered(
+                      {
+                        x: layout.originX ?? 0,
+                        y: layout.originY ?? 0,
+                        width: layout.width,
+                        height: layout.height,
+                      },
+                      screenMaskRects,
+                    )
+                  ) {
+                    return fullyMaskedReason();
+                  }
 
                   let seen;
                   try {
                     seen = await sight.lookAtScreen(host.signal(), {
                       ...(input.question ? { question: input.question } : {}),
-                      ...(layout
-                        ? {
-                            desktop: {
-                              width: layout.width,
-                              height: layout.height,
-                              ...(layout.originX !== undefined ? { originX: layout.originX } : {}),
-                              ...(layout.originY !== undefined ? { originY: layout.originY } : {}),
-                            },
-                          }
-                        : {}),
+                      desktop: {
+                        width: layout.width,
+                        height: layout.height,
+                        ...(layout.originX !== undefined ? { originX: layout.originX } : {}),
+                        ...(layout.originY !== undefined ? { originY: layout.originY } : {}),
+                      },
                       ...(screenMaskRects.length > 0 ? { maskRects: screenMaskRects } : {}),
                     });
                   } finally {
@@ -590,7 +733,11 @@ export function createDesktopTools(
                       : seen.descriptionNeedsDownload
                         ? pictureModelNote()
                         : "",
-                    cleanText ? `Text on screen:\n${cleanText}` : "No readable text.",
+                    cleanText
+                      ? `Text on screen:\n${cleanText}`
+                      : screenMaskRects.length > 0
+                        ? "No readable text (a visible private or excluded window region was masked out for privacy)."
+                        : "No readable text.",
                   ]
                     .filter(Boolean)
                     .join("\n");

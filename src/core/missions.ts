@@ -1,14 +1,16 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   buildSnapshotCapturedEvent,
   type SnapshotCapturedEvent,
 } from "../shared/snapshotUndoEvents.ts";
+import { resolveNarrowCustomNodeMount } from "./buildFixCowSandbox.ts";
 import { withGitSafetySettings } from "./gitRepoSafety.ts";
+import type { VerifiedOutcome } from "./durableCheckpoints.ts";
 import type { IsolatedWorkspaceManager } from "./isolatedWorkspace.ts";
 import type { MissionExecutorLeaseManager } from "./missionLease.ts";
 import {
@@ -108,9 +110,27 @@ export interface MissionSafetyState {
   dreamingExcluded?: boolean;
 }
 
+/** Structural subset of `AgentQueueManager` used to restore and update persisted isolated worker worktrees. */
+export interface IsolatedWorkerOutcomeQueue {
+  listVerifiedOutcomes(missionId?: string): VerifiedOutcome[];
+  getDurableStore?(): {
+    recordJobVerifiedOutcome(
+      jobId: string,
+      input: Omit<VerifiedOutcome, "outcomeId" | "verifiedAt"> & {
+        outcomeId?: string;
+        verifiedAt?: string;
+      },
+    ): Promise<VerifiedOutcome>;
+  } | null;
+}
+
 export interface MissionControlOptions {
   /** Optional IsolatedWorkspaceManager for SA-7a git worktree isolation. */
   isolatedWorkspace?: IsolatedWorkspaceManager;
+  /** Optional AgentQueueManager (or lazy getter) whose sealed durable store persists isolated worker worktrees across restarts. */
+  isolatedWorkerQueue?: IsolatedWorkerOutcomeQueue | (() => IsolatedWorkerOutcomeQueue | null) | null;
+  /** When true, graceful `stopAll()` leaves unmerged isolated worktrees intact for restart recovery (`handsOff` still wipes all worktrees). */
+  preserveUnmergedWorktreesOnStop?: boolean;
   /** Optional SnapshotUndoManager for SA-7a pre-shell rollback capture. */
   snapshotUndo?: SnapshotUndoManager;
   /** Event sink receiving Phase 4's `snapshot-captured` event right after pre-shell capture. */
@@ -205,7 +225,17 @@ function buildMinimalBubblewrapEnv(execCwd: string): NodeJS.ProcessEnv {
   });
 }
 
-function buildWorktreeBwrapArgs(command: string, execCwd: string): string[] {
+function buildWorktreeBwrapArgs(
+  command: string,
+  execCwd: string,
+  mountRoot?: string,
+): string[] {
+  const resolvedExecCwd = resolve(execCwd);
+  let effectiveMountRoot = mountRoot ? resolve(mountRoot) : resolvedExecCwd;
+  const relSub = relative(effectiveMountRoot, resolvedExecCwd);
+  if (relSub.startsWith("..") || isAbsolute(relSub)) {
+    effectiveMountRoot = resolvedExecCwd;
+  }
   const bwrapArgs: string[] = [
     "--unshare-net",
     "--unshare-pid",
@@ -251,26 +281,13 @@ function buildWorktreeBwrapArgs(command: string, execCwd: string): string[] {
     }
   }
   const pathDirs = ["/usr/local/bin", "/usr/bin", "/bin"];
-  let customNodePrefix: string | null = null;
-  try {
-    const realNode = realpathSync(process.execPath);
-    const nodePrefix = dirname(dirname(realNode));
-    const home = resolve(homedir());
-    if (
-      !realNode.startsWith("/usr/") &&
-      !realNode.startsWith("/bin/") &&
-      nodePrefix !== "/" &&
-      nodePrefix !== home &&
-      existsSync(nodePrefix)
-    ) {
-      customNodePrefix = nodePrefix;
-      pathDirs.unshift("/opt/astra-node/bin");
+  const customNodeMount = resolveNarrowCustomNodeMount(process.execPath, homedir());
+  if (customNodeMount) {
+    pathDirs.unshift("/opt/astra-node/bin");
+    if (customNodeMount.isFile) {
+      bwrapArgs.push("--dir", "/opt/astra-node", "--dir", "/opt/astra-node/bin");
     }
-  } catch {
-    // Default /usr/bin PATH covers system node installations.
-  }
-  if (customNodePrefix) {
-    bwrapArgs.push("--ro-bind", customNodePrefix, "/opt/astra-node");
+    bwrapArgs.push("--ro-bind", customNodeMount.hostPath, customNodeMount.mountPath);
   }
   bwrapArgs.push(
     "--setenv",
@@ -299,22 +316,25 @@ function buildWorktreeBwrapArgs(command: string, execCwd: string): string[] {
     "/tmp",
     "--setenv",
     "PWD",
-    execCwd,
+    resolvedExecCwd,
     "--bind",
-    execCwd,
-    execCwd,
-    "--chdir",
-    execCwd,
-    "--",
-    "/bin/sh",
-    "-c",
-    command,
+    effectiveMountRoot,
+    effectiveMountRoot,
   );
+  const worktreeGitPath = join(effectiveMountRoot, ".git");
+  if (existsSync(worktreeGitPath)) {
+    bwrapArgs.push("--ro-bind", "/dev/null", worktreeGitPath);
+  }
+  bwrapArgs.push("--chdir", resolvedExecCwd, "--", "/bin/sh", "-c", command);
   return bwrapArgs;
 }
 
-export function buildWorktreeBubblewrapArgsForTest(command: string, execCwd: string): string[] {
-  return buildWorktreeBwrapArgs(command, execCwd);
+export function buildWorktreeBubblewrapArgsForTest(
+  command: string,
+  execCwd: string,
+  mountRoot?: string,
+): string[] {
+  return buildWorktreeBwrapArgs(command, execCwd, mountRoot);
 }
 
 function runCommandInWorktreeBubblewrap(
@@ -323,11 +343,12 @@ function runCommandInWorktreeBubblewrap(
   execCwd: string,
   timeoutMs: number,
   signal: AbortSignal,
+  mountRoot?: string,
 ): Promise<CommandResult> {
   if (!isAbsolute(bwrapBinary) || bwrapBinary.includes("\0")) {
     return Promise.reject(new Error("Invalid non-absolute bwrap binary path."));
   }
-  const bwrapArgs = buildWorktreeBwrapArgs(command, execCwd);
+  const bwrapArgs = buildWorktreeBwrapArgs(command, execCwd, mountRoot);
   return new Promise<CommandResult>((resolvePromise) => {
     execFile(
       bwrapBinary,
@@ -415,6 +436,7 @@ export class MissionControl {
   private readonly completions = new Map<string, Promise<Mission>>();
   private readonly subWorkerPool: MissionSubWorkerPool;
   private readonly missionSubWorkerTaints = new Map<string, SubWorkerTaintState>();
+  private readonly settledPersistedWorktreeIds = new Set<string>();
   private runSubWorkerTaint: SubWorkerTaintState = createCleanSubWorkerTaint();
 
   constructor(
@@ -447,6 +469,169 @@ export class MissionControl {
     } else {
       delete this.options.isolatedWorkspace;
     }
+  }
+
+  getIsolatedWorkspace(): IsolatedWorkspaceManager | null {
+    return this.options.isolatedWorkspace ?? null;
+  }
+
+  /** Attaches or clears the durable isolated-worker queue used for automatic restart recovery. */
+  setIsolatedWorkerQueue(
+    queue: IsolatedWorkerOutcomeQueue | (() => IsolatedWorkerOutcomeQueue | null) | null,
+  ): void {
+    this.options.isolatedWorkerQueue = queue;
+  }
+
+  private resolveIsolatedWorkerQueue(): IsolatedWorkerOutcomeQueue | null {
+    const src = this.options.isolatedWorkerQueue;
+    if (!src) return null;
+    return typeof src === "function" ? src() : src;
+  }
+
+  private readLatestPersistedWorktrees(missionId?: string): Array<{
+    missionId: string;
+    jobId: string | null;
+    title: string;
+    status: VerifiedOutcome["status"];
+    diffDigest: string | null;
+    bubblewrapUsed: boolean;
+    recordedAt: string;
+    worktree: {
+      missionId: string;
+      repoRoot: string;
+      worktreePath: string;
+      branch: string;
+      baseBranch: string;
+      baseCommit: string;
+      createdAt: string;
+      state: "active" | "merged" | "cleaned";
+    };
+  }> {
+    const queue = this.resolveIsolatedWorkerQueue();
+    if (!queue) return [];
+    const byMission = new Map<
+      string,
+      {
+        missionId: string;
+        jobId: string | null;
+        title: string;
+        status: VerifiedOutcome["status"];
+        diffDigest: string | null;
+        bubblewrapUsed: boolean;
+        recordedAt: string;
+        worktree: {
+          missionId: string;
+          repoRoot: string;
+          worktreePath: string;
+          branch: string;
+          baseBranch: string;
+          baseCommit: string;
+          createdAt: string;
+          state: "active" | "merged" | "cleaned";
+        };
+      }
+    >();
+    for (const outcome of queue.listVerifiedOutcomes(missionId)) {
+      if (outcome.kind !== "isolated_worktree_worker") continue;
+      const rec = outcome.receipt;
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+      const r = rec as Record<string, unknown>;
+      const wtRaw = r["worktree"];
+      if (!wtRaw || typeof wtRaw !== "object" || Array.isArray(wtRaw)) continue;
+      const wt = wtRaw as Record<string, unknown>;
+      const id = typeof wt["missionId"] === "string" ? wt["missionId"] : "";
+      if (missionId !== undefined && id !== missionId) continue;
+      const repoRoot = typeof wt["repoRoot"] === "string" ? wt["repoRoot"] : "";
+      const worktreePath = typeof wt["worktreePath"] === "string" ? wt["worktreePath"] : "";
+      const branch = typeof wt["branch"] === "string" ? wt["branch"] : "";
+      const baseBranch = typeof wt["baseBranch"] === "string" ? wt["baseBranch"] : "";
+      const createdAt = typeof wt["createdAt"] === "string" ? wt["createdAt"] : outcome.verifiedAt;
+      const state =
+        wt["state"] === "active" || wt["state"] === "merged" || wt["state"] === "cleaned"
+          ? wt["state"]
+          : "active";
+      if (!id || !repoRoot || !worktreePath || !branch || !baseBranch) continue;
+      byMission.set(id, {
+        missionId: id,
+        jobId: typeof r["jobId"] === "string" ? r["jobId"] : null,
+        title: typeof r["title"] === "string" ? r["title"] : outcome.summary,
+        status: outcome.status,
+        diffDigest:
+          typeof r["diffDigest"] === "string" && r["diffDigest"] !== "[hidden]"
+            ? r["diffDigest"]
+            : null,
+        bubblewrapUsed: r["bubblewrapUsed"] === true,
+        recordedAt: outcome.verifiedAt,
+        worktree: {
+          missionId: id,
+          repoRoot,
+          worktreePath,
+          branch,
+          baseBranch,
+          baseCommit:
+            typeof wt["baseCommit"] === "string" && /^[0-9a-f]{40}$/i.test(wt["baseCommit"])
+              ? wt["baseCommit"]
+              : "",
+          createdAt,
+          state,
+        },
+      });
+    }
+    return [...byMission.values()];
+  }
+
+  /** Restores active persisted isolated worker worktrees into `isolatedWorkspace` (idempotent). */
+  async restorePersistedWorktrees(missionId?: string): Promise<string[]> {
+    const ws = this.options.isolatedWorkspace;
+    if (!ws) return [];
+    const restored: string[] = [];
+    for (const record of this.readLatestPersistedWorktrees(missionId)) {
+      if (record.worktree.state !== "active") continue;
+      if (this.settledPersistedWorktreeIds.has(record.missionId)) continue;
+      const ok = await ws.restoreWorktree(record.worktree).catch(() => false);
+      if (ok) restored.push(record.missionId);
+    }
+    return restored;
+  }
+
+  private async persistWorktreeState(
+    missionId: string,
+    nextState: "merged" | "cleaned",
+    summary: string,
+  ): Promise<void> {
+    this.settledPersistedWorktreeIds.add(missionId);
+    const queue = this.resolveIsolatedWorkerQueue();
+    const store = queue?.getDurableStore?.() ?? null;
+    if (!store) return;
+    const prev = this.readLatestPersistedWorktrees(missionId)[0];
+    if (!prev || !prev.jobId) return;
+    if (nextState === "cleaned" && prev.worktree.state === "merged") return;
+    const prevMs = Date.parse(prev.recordedAt);
+    const verifiedAt = new Date(
+      Math.max(Date.now(), (Number.isFinite(prevMs) ? prevMs : 0) + 1),
+    ).toISOString();
+    await store
+      .recordJobVerifiedOutcome(prev.jobId, {
+        kind: "isolated_worktree_worker",
+        status: prev.status,
+        summary,
+        missionId,
+        verifiedAt,
+        receipt: {
+          missionId,
+          jobId: prev.jobId,
+          title: prev.title,
+          branch: prev.worktree.branch,
+          baseBranch: prev.worktree.baseBranch,
+          diffDigest: prev.diffDigest,
+          bubblewrapUsed: prev.bubblewrapUsed,
+          worktree: {
+            ...prev.worktree,
+            state: nextState,
+          },
+        },
+      })
+      .catch(() => undefined);
   }
 
   /** Exposes the bounded read-only sub-worker pool (`SA-7b`) owned by this `MissionControl`. */
@@ -919,6 +1104,7 @@ export class MissionControl {
           execCwd,
           startOptions.timeoutMs ?? MISSION_LIMIT_MS,
           stopper.signal,
+          mission.worktree?.worktreePath ?? execCwd,
         );
       } else {
         result = await runCommand(command, {
@@ -982,6 +1168,7 @@ export class MissionControl {
     if (!this.options.isolatedWorkspace) {
       throw new Error("IsolatedWorkspaceManager is not configured on MissionControl.");
     }
+    await this.restorePersistedWorktrees(missionId);
     return this.options.isolatedWorkspace.inspectWorktreeDiff(missionId);
   }
 
@@ -993,6 +1180,7 @@ export class MissionControl {
     if (!this.options.isolatedWorkspace) {
       throw new Error("IsolatedWorkspaceManager is not configured on MissionControl.");
     }
+    await this.restorePersistedWorktrees(missionId);
     const live = this.getEffectiveSafetyState(missionId);
     return this.options.isolatedWorkspace.issuePcOnlyMergeApproval(missionId, {
       ...options,
@@ -1024,6 +1212,7 @@ export class MissionControl {
         reason: "IsolatedWorkspaceManager is not configured on MissionControl.",
       };
     }
+    await this.restorePersistedWorktrees(missionId);
     const live = this.getEffectiveSafetyState(missionId);
     const leaseGuard = this.resolveLeaseGuard();
     const requireActiveLease = this.resolveMultiPcRequireLease();
@@ -1089,6 +1278,11 @@ export class MissionControl {
           mission.worktree.cleaned = true;
         }
       }
+      await this.persistWorktreeState(
+        missionId,
+        "merged",
+        `merged into ${result.baseBranch ?? mission?.worktree?.baseBranch ?? "base"}`,
+      );
     }
     return result;
   }
@@ -1107,10 +1301,14 @@ export class MissionControl {
         reason: "IsolatedWorkspaceManager is not configured.",
       };
     }
+    await this.restorePersistedWorktrees(missionId);
     const result = await this.options.isolatedWorkspace.cleanupWorktree(missionId, options);
     const mission = this.missions.get(missionId);
     if (mission?.worktree) {
       mission.worktree.cleaned = true;
+    }
+    if (result.ok) {
+      await this.persistWorktreeState(missionId, "cleaned", "cleaned up");
     }
     return result;
   }
@@ -1148,7 +1346,7 @@ export class MissionControl {
     while (this.running > 0 && Date.now() < deadline) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
     }
-    if (this.options.isolatedWorkspace) {
+    if (this.options.isolatedWorkspace && this.options.preserveUnmergedWorktreesOnStop !== true) {
       await this.options.isolatedWorkspace.cleanupAllWorktrees("stopAll").catch(() => undefined);
     }
   }

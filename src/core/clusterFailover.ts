@@ -26,6 +26,8 @@ export const CLUSTER_FAILOVER_SEALED_FILE = "cluster-failover.enc" as const;
 export const CIRCUIT_WINDOW_MS = 60 * 60 * 1_000;
 /** Kill criterion: MORE than this many failover/thermal events inside one hour opens the circuit. */
 export const CIRCUIT_MAX_EVENTS_PER_WINDOW = 2;
+/** Request-sizing errors are NOT peer health failures and must never strike the circuit breaker. */
+const NON_STRIKE_FAILURE_CODES = new Set<string>(["CONTEXT_LENGTH_EXCEEDED"]);
 export const DEFAULT_CIRCUIT_COOLDOWN_MS = 15 * 60 * 1_000;
 export const FAILOVER_TARGET_MS = 2_000;
 const MAX_RETAINED_TURNS = 200;
@@ -950,7 +952,7 @@ export class ClusterFailoverController {
       () => buildInMemoryRecovery("failed_over", "local_fallback", code.slice(0, 64)),
     );
     const recoveredFromSealed = dbUsable() && this.enc !== null;
-    if (dbUsable()) {
+    if (dbUsable() && !NON_STRIKE_FAILURE_CODES.has(code)) {
       await this.recordNodeEvent(input.nodeId, thermalTripped ? "thermal_throttle" : "failover", code).catch(() => undefined);
     }
     return this.buildResult(

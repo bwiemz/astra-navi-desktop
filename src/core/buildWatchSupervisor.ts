@@ -1,8 +1,6 @@
-import { createHash } from "node:crypto";
-import { open, readdir, stat } from "node:fs/promises";
-import { dirname, join, win32 } from "node:path";
-import type { DetailItem } from "../shared/ipc.ts";
-import type { AttentionItem, BuildLineage } from "./attention.ts";
+import { readdir, stat } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import type { AttentionItem } from "./attention.ts";
 import {
   cancelled,
   GRACE_MS,
@@ -17,12 +15,69 @@ import {
   unresolvedSameBranchFailures,
   type BuildResult,
   type PendingTell,
-  type PolicyEffect,
   type PolicyStep,
   type PolicyWatch,
   type TellMoment,
   type WatchPolicyState,
 } from "./buildWatchPolicy.ts";
+import {
+  findGitWorkTreeRoot,
+  resolveBuildBranchImpl,
+} from "./buildWatchSupervisor/branchProvenance.ts";
+import {
+  clockTime,
+  DEFAULT_POLL_INTERVAL_MS,
+  DEFAULT_TICK_MS,
+  detailOf,
+  EDITOR_OPEN_MS,
+  extractBuildRevision,
+  firstErrorOf,
+  HEADER_TIMESTAMP,
+  isDirectory,
+  isFile,
+  isMissing,
+  lineageId,
+  mtimeOf,
+  outcomeOf,
+  readLogMetadataSample,
+  readTail,
+  restoreToldAfterUndelivered,
+  resultSummary,
+  shortHash,
+  SOURCE_WORDS,
+  STOP_OPTION,
+  suppressionReasonFor,
+  TASK_PREFIX,
+  toDigest,
+  toRecord,
+  ubtRecord,
+  watchIdOf,
+} from "./buildWatchSupervisor/helpers.ts";
+import {
+  clearInboxDecisionImpl,
+  deliverPhoneImpl,
+  deliverTellImpl,
+  invokeNotifyHookImpl,
+  recordPendingSuppressionImpl,
+  safelyAnswerable,
+  syncInboxImpl,
+} from "./buildWatchSupervisor/notificationsAndInbox.ts";
+import { buildStoryCard, settleStoryCardImpl } from "./buildWatchSupervisor/storyCards.ts";
+import type {
+  BuildWatchNotificationHost,
+  BuildWatchSupervisorDeps,
+  EditorLogWatch,
+  InboxChange,
+  ResolvedBuildBranch,
+  ResultInput,
+  StoryCard,
+  TimedRecord,
+  UbtRunOnDisk,
+  WatchCancelOutcome,
+  WatchRuntime,
+  WatchStartOutcome,
+  WatchSummary,
+} from "./buildWatchSupervisor/types.ts";
 import {
   DEFAULT_WATCH_LIFETIME_MS,
   MAX_ACTIVE_WATCHES,
@@ -31,28 +86,9 @@ import {
   type CommitmentLedger,
   type CommitmentSubject,
   type EndReason,
-  type UnresolvedTargetFailure,
-  type WatchBranchAttribution,
   type WatchNotificationDeliveryRecord,
-  type WatchNotificationDeliveryStatus,
-  type WatchResultRecord,
 } from "./commitments.ts";
 import { branchLabel, readGitBranch } from "./gitBranch.ts";
-import { gitDirOfWorkTree } from "./gitRepoSafety.ts";
-import type { ShipEvent } from "./initiative.ts";
-import { detailFromUnrealError } from "./detailItems.ts";
-import type { SetNextDecisionInput, UpsertInboxTaskInput } from "./missionInbox.ts";
-import {
-  extractBuildLogBranchMetadata,
-  normalizeBuildNotificationOutcome,
-  readGitHeadContextSync,
-  resolveBuildLogBranchProvenance,
-  type BuildNotificationDispatchOutcome,
-  type BuildNotificationDispatcher,
-} from "./projectWatchLedger.ts";
-import { buildName, errorSignature } from "./stories.ts";
-import type { StoriesStore, StoryDraft, StoryErrorItem } from "./storiesStore.ts";
-import type { Stories, StoryOffers } from "./storyOffers.ts";
 import { readUbtLogFile, sameProjectPath, type UbtRun } from "./ubtLog.ts";
 import { deadlineWords, parseWatchUntil } from "./watchDeadline.ts";
 import {
@@ -60,10 +96,17 @@ import {
   MAX_UNREAL_LOG_TAIL_BYTES,
   parseUnrealBuildLog,
   watchNextBuild,
-  type UnrealBuildError,
-  type UnrealBuildStatus,
   type UnrealWatchedBuildEvent,
 } from "./unrealBuildWatch.ts";
+
+export type {
+  BuildWatchShowNotice,
+  BuildWatchSupervisorDeps,
+  EditorLogWatch,
+  WatchCancelOutcome,
+  WatchStartOutcome,
+  WatchSummary,
+} from "./buildWatchSupervisor/types.ts";
 
 /**
  * Runs the build watches she promised: each watch's editor log watcher plus one shared poller of
@@ -71,229 +114,6 @@ import {
  * carried out here: the record, a quiet digest line, a timely interruption, the status, the end.
  * Every change of state goes through one queue, so no two steps ever start from the same state.
  */
-
-export type BuildWatchShowNotice =
-  | ((text: string) => void)
-  | ((
-      text: string,
-    ) =>
-      | boolean
-      | BuildNotificationDispatchOutcome
-      | Promise<boolean | BuildNotificationDispatchOutcome>);
-
-export interface BuildWatchSupervisorDeps {
-  ledger: CommitmentLedger;
-  raise?(
-    event: ShipEvent,
-  ):
-    | boolean
-    | BuildNotificationDispatchOutcome
-    | Promise<boolean | BuildNotificationDispatchOutcome>;
-  holdInDigest(item: AttentionItem): void;
-  noteBuildResult(lineage: BuildLineage, id: string): void;
-  /**
-   * What the person is doing now: "free" (idle at the desk or talking to her), "busy" (on
-   * do-not-disturb or in deep focus), "game" or "away". Fails closed to "busy".
-   */
-  moment(): TellMoment;
-  /** Shows a line on screen without speaking. A deadline break-through in a game uses it. */
-  showNotice?: BuildWatchShowNotice;
-  /** The paired phone on the Station: a standing failure goes there while Captain is away. */
-  phone?: {
-    reachable(): boolean;
-    /** True / confirmed outcome only when the alert was actually delivered/recorded. */
-    alert(alert: {
-      title: string;
-      body: string;
-    }):
-      | boolean
-      | BuildNotificationDispatchOutcome
-      | Promise<boolean | BuildNotificationDispatchOutcome>;
-  };
-  /** Optional external notification hook whose confirmed/rejected result is recorded honestly. */
-  notify?: BuildNotificationDispatcher;
-  /** True when Hands-Off kill-switch is active (suppresses all live notifications). */
-  handsOff?(): boolean;
-  /** True when Do-Not-Disturb is active (suppresses non-breakthrough and phone alerts). */
-  doNotDisturb?(): boolean;
-  /** Optional observer invoked with every honest notification delivery record. */
-  onNotificationDelivery?(watchId: string, record: WatchNotificationDeliveryRecord): void;
-  /**
-   * C1 shared stories, asked afresh at each raised tell and never kept: a green-again card for a
-   * told chain offers to save what fixed it, and a failure card that matches a saved story names
-   * it. Absent, null or failing, every tell goes out as it would without stories.
-   */
-  stories?: () => Stories | null;
-  /**
-   * Whether the paired phone may answer a card with this prompt. The Station refuses a decision
-   * whose prompt looks PC-only, so a failure's own words (a "signing key" error) could leave the
-   * card unanswerable there. Absent means every prompt is fine.
-   */
-  phoneCanAnswer?(prompt: string): boolean;
-  inbox?: {
-    upsertTask(input: UpsertInboxTaskInput): Promise<unknown>;
-    setNextDecision(input: SetNextDecisionInput): Promise<unknown>;
-    /** Takes down the decision card on this task's item, if it has one. By task id. */
-    clearTaskDecision?(taskId: string): Promise<unknown>;
-  } | null;
-  publishInbox?(): void;
-  ubtLogPaths(): readonly string[];
-  /** Default: `branchLabel(await readGitBranch(projectDir))`. */
-  readBranch?(projectDir: string): Promise<string>;
-  /** Default: `watchNextBuild({ projectPath, pollIntervalMs, onBuildDetected })`. */
-  watchEditorLogs?(
-    projectPath: string,
-    onBuild: (event: UnrealWatchedBuildEvent) => void,
-  ): Promise<EditorLogWatch>;
-  now?(): number;
-  platform?: NodeJS.Platform;
-  /** Default `GRACE_MS`. */
-  graceMs?: number;
-  /** Default 20 s. */
-  tickMs?: number;
-  /** Default 1 s. */
-  pollIntervalMs?: number;
-}
-
-export type WatchStartOutcome =
-  | {
-      ok: true;
-      commitment: Commitment;
-      updated: boolean;
-      sources: ReadonlyArray<"editor" | "ubt">;
-      editorOpen: boolean;
-      branch: string;
-      /** The newest build already in the logs; told in the confirmation, never to the policy. */
-      lastBuild?: WatchResultRecord;
-      promise: string;
-    }
-  | { ok: false; reason: "cap" | "no_source" | "deadline"; message: string };
-
-/** `names`: the matching watches when ambiguous; for `none`, the watches there are. */
-export type WatchCancelOutcome =
-  | { ok: true; commitment: Commitment }
-  | { ok: false; reason: "none" | "ambiguous"; names: string[] };
-
-/** One project's editor log watcher. */
-export interface EditorLogWatch {
-  stop(): void;
-  /**
-   * Looks at the logs now and delivers any build found before it settles. A re-check asks first,
-   * so a fix logged while the computer slept is applied before a failure is told.
-   */
-  checkNow?(): Promise<unknown>;
-}
-
-export interface WatchSummary {
-  id: string;
-  projectName: string;
-  branch: string;
-  status: Commitment["status"];
-  endsAt: string;
-  /** The end Captain gave, if any (ISO). */
-  deadline?: string;
-  promise: string;
-  last?: WatchResultRecord;
-  unresolvedTargets?: UnresolvedTargetFailure[];
-  lastNotification?: WatchNotificationDeliveryRecord;
-  notificationDeliveryStatus?: WatchNotificationDeliveryStatus;
-  notificationDelivered?: boolean;
-  notificationDeliveryReason?: string;
-}
-
-const DEFAULT_TICK_MS = 20_000;
-const DEFAULT_POLL_INTERVAL_MS = 1_000;
-/** An editor log written to this recently means the editor is open. */
-const EDITOR_OPEN_MS = 10 * 60_000;
-/** "Stop" is what the inbox reads as a no, so the store marks the item stopped with the watch. */
-const DECISION_OPTIONS = ["Got it", "Stop"];
-const STOP_OPTION = "stop";
-const TASK_PREFIX = "watch:";
-/** The most of a failure line the phone alert carries; the Station cuts at 500 too. */
-const PHONE_BODY_MAX = 500;
-const TRAILING_STOPS = /(?<![\s.!?])[\s.!?]+$/;
-/**
- * A date and a time in a log line: the editor's `[2026.12.11-09.00.10:000]` prefix, or an ISO-like
- * `2026-12-11 09:00:10`. Only a header that has one tells one run from the next.
- */
-const HEADER_TIMESTAMP = /\d{4}[.-]\d{2}[.-]\d{2}[T\s_-]{0,3}\d{2}[.:]\d{2}[.:]\d{2}/;
-
-const SOURCE_WORDS = {
-  both: "builds from Rider or Visual Studio, and from the editor while it's open",
-  ubt: "builds from Rider or Visual Studio",
-  editor: "builds from the editor while it's open",
-} as const;
-
-/** What one watch needs while it runs; kept in memory only. */
-interface WatchRuntime {
-  /** Run keys already taken, from either source. */
-  seen: Set<string>;
-  /** Editor segments whose header has no timestamp, told apart by content and position. */
-  seenSegments: Set<string>;
-  /** Numbers the runs that have no key of their own. */
-  counter: number;
-  branch: string | null;
-  /** The latest time one of its sources could be read. */
-  sourceSeenAt: number | null;
-  editor: EditorLogWatch | null;
-  editorStarting: Promise<void> | null;
-  /** The UnrealBuildTool runs already in the log when it began are marked seen. */
-  ubtBaselined: boolean;
-  ended: boolean;
-  /** The promise last written to the Mission Inbox as its summary, while that is the summary. */
-  promiseShown?: string;
-}
-
-/** The story part of a raised card (C1): its items, and what is settled once the raise is known. */
-interface StoryCard {
-  detail?: DetailItem[];
-  /** The saved story a failure card names: its callback is noted only once the card is told. */
-  callback?: { store: StoriesStore; storyId: string; run: string };
-  /** A green-again card's offer: taken back when the card is not told. */
-  offer?: { offers: StoryOffers; offerId: string };
-}
-
-interface ResultInput {
-  at: number;
-  outcome: BuildResult["outcome"];
-  runKey: string;
-  source: BuildResult["source"];
-  target: string | null;
-  firstError: WatchResultRecord["firstError"];
-  detail?: DetailItem;
-  buildRevision?: number;
-  logTimestampMs?: number;
-  completedAtMs?: number;
-  logText?: string;
-  explicitBranch?: string;
-}
-
-interface ResolvedBuildBranch {
-  branch: string;
-  currentHead: string;
-  branchAttribution: WatchBranchAttribution;
-  mismatchedWithHead: boolean;
-  headMtimeMs: number | null;
-}
-
-const LOG_META_SAMPLE_BYTES = 16 * 1024;
-const BUILD_REVISION_RE = /\b(?:BuildRevision|build_revision)\s*[:=]\s*(\d{1,12})\b/i;
-
-interface UbtRunOnDisk {
-  path: string;
-  run: UbtRun;
-  size: number;
-  mtimeMs: number;
-}
-
-interface InboxChange {
-  changed: boolean;
-  summary?: string;
-  decision?: string;
-  /** The card she put up is out of date: the build is green again, or the watch ended. */
-  clearDecision?: boolean;
-}
-
 export class BuildWatchSupervisor {
   private readonly deps: BuildWatchSupervisorDeps;
   private readonly ledger: CommitmentLedger;
@@ -312,6 +132,18 @@ export class BuildWatchSupervisor {
   constructor(deps: BuildWatchSupervisorDeps) {
     this.deps = deps;
     this.ledger = deps.ledger;
+  }
+
+  private notificationHost(): BuildWatchNotificationHost {
+    return {
+      deps: this.deps,
+      ledger: this.ledger,
+      warned: this.warned,
+      now: () => this.now(),
+      isHandsOff: () => this.isHandsOff(),
+      safely: (what, act) => this.safely(what, act),
+      warnOnce: (key, what, error) => this.warnOnce(key, what, error),
+    };
   }
 
   /** Loads the record, closes the watches that ran out meanwhile and resumes the rest. */
@@ -825,34 +657,12 @@ export class BuildWatchSupervisor {
     }
   }
 
-  private async recordPendingSuppression(
+  private recordPendingSuppression(
     c: Commitment,
     state: WatchPolicyState,
     ctx: { now: number; moment: TellMoment; phone: boolean; handsOff: boolean; dnd: boolean },
   ): Promise<void> {
-    const pending = state.pendingTell;
-    if (!pending) return;
-    const reason = suppressionReasonFor(ctx.moment, ctx.phone, ctx.handsOff, ctx.dnd);
-    if (
-      c.lastNotification?.tellKey === pending.key &&
-      c.notificationDeliveryStatus === "suppressed" &&
-      c.notificationDeliveryReason === reason
-    ) {
-      return;
-    }
-    const delivery: WatchNotificationDeliveryRecord = sanitizeNotificationDelivery({
-      status: "suppressed",
-      delivered: false,
-      channel: "none",
-      reason,
-      tellKey: pending.key,
-      tellReason: pending.reason,
-      recordedAt: new Date(ctx.now).toISOString(),
-    });
-    await this.ledger.recordNotificationDelivery(c.id, delivery);
-    this.safely("report notification delivery", () => {
-      this.deps.onNotificationDelivery?.(c.id, delivery);
-    });
+    return recordPendingSuppressionImpl(this.notificationHost(), c, state, ctx);
   }
 
   /**
@@ -1081,87 +891,13 @@ export class BuildWatchSupervisor {
     if (inbox.changed || inbox.decision !== undefined) await this.syncInbox(id, inbox);
   }
 
-  /** The failure goes to the phone, and a line in the digest tells Captain on return. */
-  private async deliverPhone(
+  private deliverPhone(
     c: Commitment,
     tell: PendingTell,
     label: string,
     handsOff: boolean,
   ): Promise<{ delivery: WatchNotificationDeliveryRecord; digestItem: AttentionItem | null }> {
-    const nowMs = this.now();
-    const recordedAt = new Date(nowMs).toISOString();
-    if (handsOff || this.isHandsOff()) {
-      return {
-        delivery: sanitizeNotificationDelivery({
-          status: "suppressed",
-          delivered: false,
-          channel: "none",
-          reason: "Hands-Off mode active.",
-          tellKey: tell.key,
-          tellReason: tell.reason,
-          recordedAt,
-        }),
-        digestItem: null,
-      };
-    }
-    const lineage = tell.lineage ? { ...tell.lineage, label } : undefined;
-    let delivery: WatchNotificationDeliveryRecord;
-    if (!this.deps.phone) {
-      delivery = sanitizeNotificationDelivery({
-        status: "not_attempted",
-        delivered: false,
-        channel: "phone",
-        reason: "Phone transport is not configured.",
-        tellKey: tell.key,
-        tellReason: tell.reason,
-        recordedAt,
-      });
-    } else {
-      let rawOutcome: BuildNotificationDispatchOutcome | Error | undefined;
-      try {
-        rawOutcome = await this.deps.phone.alert({
-          title: `The ${label} build failed`,
-          body: tell.text.slice(0, PHONE_BODY_MAX),
-        });
-      } catch (error) {
-        console.warn("[build-watch] could not send a build failure to the phone:", error);
-        rawOutcome = error instanceof Error ? error : new Error(String(error));
-      }
-      const norm = normalizeBuildNotificationOutcome(rawOutcome, { nowMs });
-      delivery = sanitizeNotificationDelivery({
-        status: norm.notificationDeliveryStatus,
-        delivered: norm.delivered,
-        channel: "phone",
-        ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
-        tellKey: tell.key,
-        tellReason: tell.reason,
-        recordedAt,
-      });
-    }
-    if (delivery.delivered && this.deps.notify) {
-      const hookDelivery = await this.invokeNotifyHook(c, tell, label, nowMs, recordedAt);
-      if (!hookDelivery.delivered) delivery = hookDelivery;
-    }
-    const sent = delivery.delivered;
-    // The digest reaches the brain untainted, and the failure line quotes the compiler, which
-    // quotes the project's source: so the line names the build, never the error. Only claim the
-    // send when it actually succeeded.
-    const when = tell.lineage ? ` at ${clockTime(tell.lineage.sequence)}` : "";
-    const named = `The ${label} build failed${onBranch(tell.lineage?.branch ?? "-")}${when}`;
-    const text = sent
-      ? `${named}. I sent it to your phone.`
-      : this.deps.inbox
-        ? `${named}; the error is on its Mission Inbox item.`
-        : `${named}.`;
-    const digestItem: AttentionItem = {
-      id: lineage ? lineageId(c.id, lineage) : `${TASK_PREFIX}${c.id}:phone`,
-      kind: "mission",
-      urgency: "digestible",
-      text,
-      plain: text,
-      ...(lineage ? { buildLineage: lineage } : {}),
-    };
-    return { delivery, digestItem };
+    return deliverPhoneImpl(this.notificationHost(), c, tell, label, handsOff);
   }
 
   private phoneReachable(): boolean {
@@ -1191,228 +927,32 @@ export class BuildWatchSupervisor {
     }
   }
 
-  private async invokeNotifyHook(
+  private invokeNotifyHook(
     c: Commitment,
     tell: PendingTell,
     label: string,
     nowMs: number,
     recordedAt: string,
   ): Promise<WatchNotificationDeliveryRecord> {
-    const notify = this.deps.notify;
-    if (!notify) {
-      return sanitizeNotificationDelivery({
-        status: "not_attempted",
-        delivered: false,
-        channel: "callback",
-        reason: "Notification callback is not configured.",
-        tellKey: tell.key,
-        tellReason: tell.reason,
-        recordedAt,
-      });
-    }
-    let rawOutcome: BuildNotificationDispatchOutcome | Error | undefined;
-    try {
-      rawOutcome = await notify({
-        projectId: c.id,
-        projectName: label,
-        targetName: tell.lineage?.target ?? `${label}Editor`,
-        status: tell.reason,
-        title: `Build watch: ${label}`,
-        summary: tell.text,
-        alertId: tell.key,
-        branch: tell.lineage?.branch ?? null,
-      });
-    } catch (error) {
-      console.warn("[build-watch] notification callback rejected:", error);
-      rawOutcome = error instanceof Error ? error : new Error(String(error));
-    }
-    const norm = normalizeBuildNotificationOutcome(rawOutcome, { nowMs });
-    return sanitizeNotificationDelivery({
-      status: norm.notificationDeliveryStatus,
-      delivered: norm.delivered,
-      channel: "callback",
-      ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
-      tellKey: tell.key,
-      tellReason: tell.reason,
-      recordedAt,
-    });
+    return invokeNotifyHookImpl(this.notificationHost(), c, tell, label, nowMs, recordedAt);
   }
 
-  private async deliverTell(
+  private deliverTell(
     c: Commitment,
     tell: PendingTell,
     label: string,
     asNotice = false,
     handsOff = false,
   ): Promise<WatchNotificationDeliveryRecord> {
-    const nowMs = this.now();
-    const recordedAt = new Date(nowMs).toISOString();
-    if (handsOff || this.isHandsOff()) {
-      return sanitizeNotificationDelivery({
-        status: "suppressed",
-        delivered: false,
-        channel: "none",
-        reason: "Hands-Off mode active.",
-        tellKey: tell.key,
-        tellReason: tell.reason,
-        recordedAt,
-      });
-    }
-    const lineage = tell.lineage ? { ...tell.lineage, label } : undefined;
-    const showNotice = this.deps.showNotice;
-    let primary: WatchNotificationDeliveryRecord | null = null;
-    if (asNotice && showNotice) {
-      // In a game a voice would talk over it: the line goes on screen, and the card is in the inbox.
-      try {
-        const res = await showNotice.call(this.deps, tell.text);
-        if (res === undefined) {
-          primary = sanitizeNotificationDelivery({
-            status: "delivered",
-            delivered: true,
-            channel: "notice",
-            tellKey: tell.key,
-            tellReason: tell.reason,
-            recordedAt,
-          });
-        } else {
-          const norm = normalizeBuildNotificationOutcome(res, { nowMs });
-          primary = sanitizeNotificationDelivery({
-            status: norm.notificationDeliveryStatus,
-            delivered: norm.delivered,
-            channel: "notice",
-            ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
-            tellKey: tell.key,
-            tellReason: tell.reason,
-            recordedAt,
-          });
-        }
-      } catch (error) {
-        console.warn("[build-watch] could not show a build result:", error);
-        const norm = normalizeBuildNotificationOutcome(
-          error instanceof Error ? error : new Error(String(error)),
-          { nowMs },
-        );
-        primary = sanitizeNotificationDelivery({
-          status: norm.notificationDeliveryStatus,
-          delivered: norm.delivered,
-          channel: "notice",
-          ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
-          tellKey: tell.key,
-          tellReason: tell.reason,
-          recordedAt,
-        });
-      }
-    } else if (this.deps.raise) {
-      // The card's items. Only this path reads the stories: a notice, the phone and the digest
-      // never match one, note a callback or make an offer.
-      const card = this.storyCard(c, tell);
-      let rawOutcome: BuildNotificationDispatchOutcome | Error | undefined;
-      try {
-        rawOutcome = await this.deps.raise({
-          kind: "mission",
-          urgency: "timely",
-          requested: true,
-          key: tell.key,
-          text: tell.text,
-          plain: tell.text,
-          // A failure line quotes the compiler, which quotes the project's source.
-          ...(tell.reason === "failure" ? { outsideText: true } : {}),
-          ...(card.detail ? { detail: card.detail } : {}),
-          ...(lineage ? { buildLineage: lineage } : {}),
-        });
-      } catch (error) {
-        console.warn("[build-watch] could not tell a build result:", error);
-        rawOutcome = error instanceof Error ? error : new Error(String(error));
-      }
-      const norm = normalizeBuildNotificationOutcome(rawOutcome, { nowMs });
-      if (!norm.delivered) console.warn(`[build-watch] a ${tell.reason} line was not told`);
-      const storyId = this.settleStoryCard(c, card, norm.delivered);
-      primary = sanitizeNotificationDelivery({
-        status: norm.notificationDeliveryStatus,
-        delivered: norm.delivered,
-        channel: "desktop",
-        ...(norm.reason !== undefined ? { reason: norm.reason } : {}),
-        tellKey: tell.key,
-        tellReason: tell.reason,
-        ...(storyId !== undefined ? { storyId } : {}),
-        recordedAt,
-      });
-    }
-
-    if (this.deps.notify) {
-      const hookDelivery = await this.invokeNotifyHook(c, tell, label, nowMs, recordedAt);
-      if (primary === null) return hookDelivery;
-      if (primary.delivered && !hookDelivery.delivered) return hookDelivery;
-      return primary;
-    }
-
-    if (primary !== null) return primary;
-    return sanitizeNotificationDelivery({
-      status: "not_attempted",
-      delivered: false,
-      channel: "none",
-      reason: "No notification transport configured.",
-      tellKey: tell.key,
-      tellReason: tell.reason,
-      recordedAt,
-    });
+    return deliverTellImpl(this.notificationHost(), c, tell, label, asNotice, handsOff);
   }
 
-  /**
-   * What a raised tell's card carries (C1). A failure card carries its item, with the id of the
-   * newest saved story it matches; a green-again card for a told chain carries the items that
-   * passed, with one offer to save what fixed them. The tell's words and key are never touched
-   * (A4). A fault here is warned about without its text, and the card is the one it was before
-   * stories (R22).
-   */
   private storyCard(c: Commitment, tell: PendingTell): StoryCard {
-    const plain: StoryCard =
-      tell.reason === "failure" && tell.detail ? { detail: [tell.detail] } : {};
-    if (tell.reason !== "failure" && tell.reason !== "green_again") return plain;
-    try {
-      const stories = this.deps.stories?.() ?? null;
-      if (!stories) return plain;
-      if (tell.reason === "green_again") return offerCard(c, tell, stories) ?? plain;
-      const { detail: item, lineage } = tell;
-      const signature = item ? errorSignature(item) : null;
-      if (!item || !lineage || signature === null) return plain;
-      const root = c.subject.projectDir;
-      const storyId = stories.store.match({ root, target: lineage.target, signature });
-      if (storyId === null) return plain;
-      return {
-        detail: [{ ...item, storyId }],
-        callback: { store: stories.store, storyId, run: lineage.run },
-      };
-    } catch {
-      console.warn(
-        "[build-watch] could not check the saved stories; the tell goes out without them",
-      );
-      return plain;
-    }
+    return buildStoryCard(c, tell, this.deps.stories);
   }
 
-  /**
-   * After the raise. A card that was told and named a story notes the callback, without the tell
-   * waiting for it, and answers the story's id for the delivery record (R20). An offer whose
-   * card was not told is taken back.
-   */
   private settleStoryCard(c: Commitment, card: StoryCard, delivered: boolean): string | undefined {
-    if (!delivered) {
-      try {
-        if (card.offer) card.offer.offers.take(card.offer.offerId);
-      } catch {
-        console.warn("[build-watch] could not take back a story offer");
-      }
-      return undefined;
-    }
-    if (!card.callback) return undefined;
-    const { store, storyId, run } = card.callback;
-    void Promise.resolve()
-      .then(() => store.noteCallback(storyId, { watchId: c.id, run }))
-      .catch(() => {
-        console.warn("[build-watch] could not note a story callback");
-      });
-    return storyId;
+    return settleStoryCardImpl(c, card, delivered);
   }
 
   private async end(id: string, reason: EndReason): Promise<void> {
@@ -1425,72 +965,16 @@ export class BuildWatchSupervisor {
     this.refreshUbtPoller();
   }
 
-  private async syncInbox(id: string, change: InboxChange): Promise<void> {
-    const inbox = this.deps.inbox;
-    const c = this.ledger.get(id);
-    if (!inbox || !c) return;
-    const taskId = `${TASK_PREFIX}${id}`;
-    let { summary, decision } = change;
-    const { phoneCanAnswer } = this.deps;
-    if (
-      decision !== undefined &&
-      phoneCanAnswer &&
-      !this.safelyAnswerable(phoneCanAnswer, decision)
-    ) {
-      // The failure's words would make the Station keep this card to the PC. The card says only
-      // that the build is failing; the error stays in the item's summary.
-      summary = decision;
-      const named = `The ${c.subject.projectName} build is failing. The error is in the watch's details.`;
-      decision = this.safelyAnswerable(phoneCanAnswer, named)
-        ? named
-        : "The build is failing. The error is in the watch's details.";
-    }
-    try {
-      // A watch's own news never makes it the task "stop", "undo that" or "where were we?"
-      // mean: that stays whatever the user was last working on.
-      await inbox.upsertTask({
-        taskId,
-        title: `Watching the ${c.subject.projectName} build`,
-        source: "mission",
-        status: inboxStatus(c),
-        ...(summary !== undefined ? { summary } : {}),
-        makeActionable: false,
-      });
-      if (decision !== undefined) {
-        await inbox.setNextDecision({
-          taskId,
-          kind: "review",
-          prompt: decision,
-          options: [...DECISION_OPTIONS],
-          makeActionable: false,
-        });
-      }
-      this.warned.delete(`inbox:${id}`);
-    } catch (error) {
-      this.warnOnce(`inbox:${id}`, "could not update the Mission Inbox", error);
-    }
-    this.safely("publish the Mission Inbox", () => {
-      this.deps.publishInbox?.();
-    });
+  private syncInbox(id: string, change: InboxChange): Promise<void> {
+    return syncInboxImpl(this.notificationHost(), id, change);
   }
 
-  /** A check that throws counts as "no": the safe card is the one that always works. */
   private safelyAnswerable(check: (prompt: string) => boolean, prompt: string): boolean {
-    try {
-      return check(prompt);
-    } catch {
-      return false;
-    }
+    return safelyAnswerable(check, prompt);
   }
 
-  private async clearInboxDecision(id: string): Promise<void> {
-    const inbox = this.deps.inbox;
-    if (!inbox?.clearTaskDecision) return;
-    try {
-      await inbox.clearTaskDecision(`${TASK_PREFIX}${id}`);
-    } catch (error) {
-      this.warnOnce(`inbox-card:${id}`, "could not take down a Mission Inbox card", error);
-    }
+  private clearInboxDecision(id: string): Promise<void> {
+    return clearInboxDecisionImpl(this.notificationHost(), id);
   }
 
   // ---------- The editor source ----------
@@ -1784,15 +1268,7 @@ export class BuildWatchSupervisor {
     }
   }
 
-  /**
-   * Resolves honest branch provenance for a build log without blindly stamping current `.git/HEAD`
-   * onto an offline/historical failure written before a branch switch:
-   * (1) explicit caller/log metadata (`Branch:`, `GitBranch=`, `[branch=...]`),
-   * (2) `.git/logs/HEAD` reflog timestamps compared against `logTimestampMs`,
-   * (3) fail-closed `"historical_mismatch"` (`branch: "unknown"`) if HEAD switched after the log
-   *     was written (or since the watch last ran) and the original branch cannot be verified.
-   */
-  private async resolveBuildBranch(
+  private resolveBuildBranch(
     projectDir: string,
     logTimestampMs: number,
     options: {
@@ -1803,270 +1279,16 @@ export class BuildWatchSupervisor {
       observedHeadMtimeMs?: number;
     } = {},
   ): Promise<ResolvedBuildBranch> {
-    const currentHead = await this.readBranch(projectDir);
-    const repoRoot = await findGitWorkTreeRoot(projectDir);
-    const headMtimeMs = repoRoot ? await mtimeOf(join(repoRoot.gitDir, "HEAD")) : null;
-
-    if (options.explicitBranch && options.explicitBranch.trim() !== "") {
-      const branch = options.explicitBranch.trim();
-      return {
-        branch,
-        currentHead,
-        branchAttribution: "explicit",
-        mismatchedWithHead: currentHead !== "-" && branch !== currentHead,
-        headMtimeMs,
-      };
-    }
-
-    const logMeta = extractBuildLogBranchMetadata(options.logText);
-    if (logMeta.branch) {
-      return {
-        branch: logMeta.branch,
-        currentHead,
-        branchAttribution: "log_metadata",
-        mismatchedWithHead: currentHead !== "-" && logMeta.branch !== currentHead,
-        headMtimeMs,
-      };
-    }
-
-    if (!repoRoot) {
-      if (this.deps.readBranch && currentHead !== "-") {
-        if (
-          options.whileOff &&
-          options.observedBranch &&
-          options.observedBranch !== "-" &&
-          currentHead !== options.observedBranch
-        ) {
-          return {
-            branch: "unknown",
-            currentHead,
-            branchAttribution: "historical_mismatch",
-            mismatchedWithHead: true,
-            headMtimeMs: null,
-          };
-        }
-        return {
-          branch: currentHead,
-          currentHead,
-          branchAttribution: "current_head",
-          mismatchedWithHead: false,
-          headMtimeMs: null,
-        };
-      }
-      return {
-        branch: "-",
-        currentHead: "-",
-        branchAttribution: "unknown",
-        mismatchedWithHead: false,
-        headMtimeMs: null,
-      };
-    }
-
-    const checkouts = await readGitCheckoutReflog(repoRoot.gitDir);
-    const latestCheckout = checkouts.length > 0 ? checkouts[checkouts.length - 1] : undefined;
-
-    // Explicit commit SHA provenance in the build log overrides timestamp ambiguity:
-    // accept if it uniquely proves current HEAD (not the pre-checkout commit), reject if it
-    // matches the pre-checkout commit.
-    if (logMeta.commitSha) {
-      const headCtx = readGitHeadContextSync(repoRoot.worktreeDir);
-      const currentHeadSha = headCtx.commitSha ?? null;
-      if (currentHeadSha) {
-        const matchesCurrentSha = commitShaMatches(logMeta.commitSha, currentHeadSha);
-        const matchesOldSha = Boolean(
-          latestCheckout && commitShaMatches(logMeta.commitSha, latestCheckout.oldSha),
-        );
-        if (matchesCurrentSha && !matchesOldSha) {
-          return {
-            branch: currentHead,
-            currentHead,
-            branchAttribution: "log_metadata",
-            mismatchedWithHead: false,
-            headMtimeMs,
-          };
-        }
-        if (!matchesCurrentSha && matchesOldSha) {
-          const prevBranch = validCheckoutBranch(latestCheckout?.checkoutFrom);
-          if (prevBranch) {
-            return {
-              branch: prevBranch,
-              currentHead,
-              branchAttribution: "git_reflog",
-              mismatchedWithHead: currentHead !== "-" && prevBranch !== currentHead,
-              headMtimeMs,
-            };
-          }
-          return {
-            branch: "unknown",
-            currentHead,
-            branchAttribution: "historical_mismatch",
-            mismatchedWithHead: true,
-            headMtimeMs,
-          };
-        }
-      }
-    }
-
-    const prov = resolveBuildLogBranchProvenance({
-      projectDir: repoRoot.worktreeDir,
-      logText: options.logText,
+    return resolveBuildBranchImpl(
+      {
+        hasCustomReadBranch: Boolean(this.deps.readBranch),
+        readBranch: (dir) => this.readBranch(dir),
+        now: () => this.now(),
+      },
+      projectDir,
       logTimestampMs,
-    });
-    const headMtimeInFutureOfClock = headMtimeMs !== null && headMtimeMs > this.now() + 5_000;
-    const observedSwitched =
-      options.observedBranch !== undefined &&
-      options.observedBranch !== "-" &&
-      currentHead !== "-" &&
-      currentHead !== options.observedBranch;
-    const headFileTouchedSinceWatch =
-      options.observedHeadMtimeMs !== undefined &&
-      headMtimeMs !== null &&
-      Math.trunc(headMtimeMs) > Math.trunc(options.observedHeadMtimeMs);
-
-    if (prov.branchAttribution === "log_metadata" && prov.branch) {
-      return {
-        branch: prov.branch,
-        currentHead,
-        branchAttribution: "log_metadata",
-        mismatchedWithHead: currentHead !== "-" && prov.branch !== currentHead,
-        headMtimeMs,
-      };
-    }
-
-    if (prov.branchAttribution === "git_reflog" && prov.branch) {
-      return {
-        branch: prov.branch,
-        currentHead,
-        branchAttribution: "git_reflog",
-        mismatchedWithHead: currentHead !== "-" && prov.branch !== currentHead,
-        headMtimeMs,
-      };
-    }
-
-    if (prov.branchAttribution === "historical_mismatch") {
-      const fromReflog =
-        prov.reason !== undefined &&
-        /\b(?:reflog|checkout|checkouts)\b/i.test(prov.reason);
-      if (fromReflog || !headMtimeInFutureOfClock || observedSwitched || headFileTouchedSinceWatch) {
-        return {
-          branch: "unknown",
-          currentHead,
-          branchAttribution: "historical_mismatch",
-          mismatchedWithHead: true,
-          headMtimeMs,
-        };
-      }
-      return {
-        branch: currentHead,
-        currentHead,
-        branchAttribution: "current_head",
-        mismatchedWithHead: false,
-        headMtimeMs,
-      };
-    }
-
-    if (prov.branchAttribution === "current_head") {
-      // Strict `<=` causality guard on exact timestamp ties (`logTimestampMs === checkoutTimestampMs`
-      // or `logTimestampMs === headMtimeMs`): never attribute a log written at or before a branch
-      // switch to the newly checked-out branch unless explicit log provenance proved it above.
-      const logMs = Math.trunc(logTimestampMs);
-      const logSec = Math.floor(logMs / 1000);
-      const headMs = headMtimeMs !== null ? Math.trunc(headMtimeMs) : null;
-      if (checkouts.length > 0) {
-        const sameSecCheckouts = checkouts.filter((e) => e.timestampSec === logSec);
-        const strictlyAfterCheckouts = checkouts.filter((e) => e.timestampSec > logSec);
-        const latestSameSecProvenAfter =
-          latestCheckout !== undefined &&
-          headMs !== null &&
-          Math.floor(headMs / 1000) >= latestCheckout.timestampSec &&
-          logMs > headMs;
-        if (
-          strictlyAfterCheckouts.length === 0 &&
-          sameSecCheckouts.length > 1 &&
-          !latestSameSecProvenAfter
-        ) {
-          return {
-            branch: "unknown",
-            currentHead,
-            branchAttribution: "historical_mismatch",
-            mismatchedWithHead: true,
-            headMtimeMs,
-          };
-        }
-        let firstCheckoutAtOrAfterLog: ParsedCheckoutReflogEntry | null = null;
-        for (let i = 0; i < checkouts.length; i += 1) {
-          const entry = checkouts[i];
-          if (!entry) continue;
-          const isLast = i === checkouts.length - 1;
-          const strictlyAfterSec = entry.timestampSec > logSec;
-          const sameSecNotProvenAfter =
-            entry.timestampSec === logSec && !(isLast && latestSameSecProvenAfter);
-          if (strictlyAfterSec || sameSecNotProvenAfter) {
-            firstCheckoutAtOrAfterLog = entry;
-            break;
-          }
-        }
-        if (firstCheckoutAtOrAfterLog) {
-          const prevBranch = validCheckoutBranch(firstCheckoutAtOrAfterLog.checkoutFrom);
-          if (prevBranch) {
-            return {
-              branch: prevBranch,
-              currentHead,
-              branchAttribution: "git_reflog",
-              mismatchedWithHead: currentHead !== "-" && prevBranch !== currentHead,
-              headMtimeMs,
-            };
-          }
-          return {
-            branch: "unknown",
-            currentHead,
-            branchAttribution: "historical_mismatch",
-            mismatchedWithHead: true,
-            headMtimeMs,
-          };
-        }
-      }
-      if (
-        headMs !== null &&
-        logMs <= headMs &&
-        (!headMtimeInFutureOfClock || observedSwitched || headFileTouchedSinceWatch)
-      ) {
-        return {
-          branch: "unknown",
-          currentHead,
-          branchAttribution: "historical_mismatch",
-          mismatchedWithHead: true,
-          headMtimeMs,
-        };
-      }
-      if (options.whileOff && observedSwitched) {
-        const hasReflog = await isFile(join(repoRoot.gitDir, "logs", "HEAD"));
-        if (!hasReflog) {
-          return {
-            branch: "unknown",
-            currentHead,
-            branchAttribution: "historical_mismatch",
-            mismatchedWithHead: true,
-            headMtimeMs,
-          };
-        }
-      }
-      return {
-        branch: currentHead,
-        currentHead,
-        branchAttribution: "current_head",
-        mismatchedWithHead: false,
-        headMtimeMs,
-      };
-    }
-
-    return {
-      branch: currentHead === "-" ? "-" : "unknown",
-      currentHead,
-      branchAttribution: "unknown",
-      mismatchedWithHead: false,
-      headMtimeMs,
-    };
+      options,
+    );
   }
 
   private policyWatch(c: Commitment): PolicyWatch {
@@ -2175,388 +1397,5 @@ export class BuildWatchSupervisor {
     if (this.warned.has(key)) return;
     this.warned.add(key);
     console.warn(`[build-watch] ${what}:`, error);
-  }
-}
-
-interface TimedRecord {
-  atMs: number;
-  record: WatchResultRecord;
-  /** The failure's card item, kept beside the record so the record's words stay as they were. */
-  detail?: DetailItem;
-  /** Bounded head+tail sample used for branch/revision provenance. */
-  logText?: string;
-}
-
-function restoreToldAfterUndelivered(
-  finalState: WatchPolicyState,
-  prevState: WatchPolicyState,
-  tell: PendingTell,
-  status: WatchNotificationDeliveryStatus,
-): void {
-  if (prevState.told) finalState.told = structuredClone(prevState.told);
-  else delete finalState.told;
-  if (prevState.lastFailureTellAt !== undefined) {
-    finalState.lastFailureTellAt = prevState.lastFailureTellAt;
-  } else {
-    delete finalState.lastFailureTellAt;
-  }
-  if (status === "suppressed") {
-    finalState.pendingTell = structuredClone(tell);
-  }
-}
-
-function suppressionReasonFor(
-  moment: TellMoment,
-  phone: boolean,
-  handsOff: boolean,
-  dnd: boolean,
-): string {
-  if (handsOff) return "Suppressed while Hands-Off mode is active.";
-  if (dnd) return "Suppressed while Do-Not-Disturb is active.";
-  if (moment === "game") return "Suppressed during Game Mode.";
-  if (moment === "away" && !phone) return "Suppressed while away with no reachable phone.";
-  if (moment === "busy") return "Suppressed while busy / Do-Not-Disturb.";
-  return "Suppressed by notification cooldown or policy.";
-}
-
-function extractBuildRevision(logText?: string): number | undefined {
-  if (!logText) return undefined;
-  const match = BUILD_REVISION_RE.exec(logText);
-  if (!match?.[1]) return undefined;
-  const parsed = Number.parseInt(match[1], 10);
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
-}
-
-async function findGitWorkTreeRoot(
-  startDir: string,
-): Promise<{ worktreeDir: string; gitDir: string } | null> {
-  let dir = startDir;
-  for (;;) {
-    const gitDir = await gitDirOfWorkTree(dir);
-    if (gitDir === null) return null;
-    if (gitDir !== "none") return { worktreeDir: dir, gitDir };
-    const parent = dirname(dir);
-    if (parent === dir) return null;
-    dir = parent;
-  }
-}
-
-async function readLogMetadataSample(path: string): Promise<string | undefined> {
-  try {
-    const fh = await open(path, "r");
-    try {
-      const { size } = await fh.stat();
-      if (size <= 0) return "";
-      const readChunk = async (start: number, length: number): Promise<string> => {
-        const buf = Buffer.allocUnsafe(length);
-        let offset = 0;
-        while (offset < length) {
-          const { bytesRead } = await fh.read(buf, offset, length - offset, start + offset);
-          if (bytesRead <= 0) break;
-          offset += bytesRead;
-        }
-        return buf.subarray(0, offset).toString("utf8");
-      };
-      if (size <= LOG_META_SAMPLE_BYTES * 2) {
-        return await readChunk(0, size);
-      }
-      const head = await readChunk(0, LOG_META_SAMPLE_BYTES);
-      const tail = await readChunk(size - LOG_META_SAMPLE_BYTES, LOG_META_SAMPLE_BYTES);
-      return `${head}\n${tail}`;
-    } finally {
-      await fh.close();
-    }
-  } catch {
-    return undefined;
-  }
-}
-
-/** A green-again card with an offer: the items that passed, each resolved and naming the offer. */
-function offerCard(c: Commitment, tell: PendingTell, stories: Stories): StoryCard | null {
-  const draft = storyDraftOf(c, tell, stories.store);
-  if (!draft) return null;
-  const offerId = stories.offers.create(draft);
-  return {
-    detail: (tell.fixed?.items ?? []).map((item): DetailItem => ({
-      ...item,
-      resolved: true,
-      offerId,
-    })),
-    offer: { offers: stories.offers, offerId },
-  };
-}
-
-/**
- * The draft a green-again card offers, built by code from the chain's log, the watch's subject and
- * the tell's lineage, never from the window (R19). Null when no offer is made: a chain with no log
- * or no items, the project excluded now, a store that can't be read, no item with a signature, or
- * a story that already covers one of them (D-11).
- */
-function storyDraftOf(c: Commitment, tell: PendingTell, store: StoriesStore): StoryDraft | null {
-  const { fixed } = tell;
-  const run = tell.lineage?.run;
-  if (!fixed || fixed.items.length === 0 || run === undefined) return null;
-  const root = c.subject.projectDir;
-  // Readability is asked before the overlap: an unreadable store answers "no overlap" (R18).
-  if (store.excludesProject(root) || !store.canRead()) return null;
-  const signatures = [
-    ...new Set(
-      fixed.items
-        .map((item) => errorSignature(item))
-        .filter((signature): signature is string => signature !== null),
-    ),
-  ];
-  if (signatures.length === 0) return null;
-  const match = { root, target: fixed.target, signatures };
-  if (store.hasOverlap(match)) return null;
-  const iso = (ms: number): string => new Date(ms).toISOString();
-  const passedAt = iso(fixed.passedAt);
-  return {
-    goal: `the ${buildName(c.subject.projectName, fixed.target)} build`,
-    items: fixed.items.map(storyItemOf),
-    redForMs: fixed.passedAt - fixed.startedAt,
-    failedRuns: fixed.failedRuns,
-    steps: [
-      ...fixed.steps.map((step) => ({
-        at: iso(step.at),
-        outcome: "failed" as const,
-        branch: step.branch,
-      })),
-      { at: passedAt, outcome: "passed", branch: fixed.branch },
-    ],
-    evidence: {
-      project: c.subject.projectName,
-      target: fixed.target,
-      branch: fixed.branch,
-      run,
-      passedAt,
-    },
-    match,
-  };
-}
-
-/** An item as a story keeps it: no absolute path, root, jump id or story field (R19). */
-function storyItemOf(item: DetailItem): StoryErrorItem {
-  return {
-    ...(item.code !== undefined ? { code: item.code } : {}),
-    ...(item.file !== undefined ? { file: item.file } : {}),
-    ...(item.line !== undefined ? { line: item.line } : {}),
-    ...(item.column !== undefined ? { column: item.column } : {}),
-    text: item.text,
-  };
-}
-
-/** `{ detail }` for a failure's full error, built with the watch's approved project root. */
-function detailOf(e: UnrealBuildError | null, root: string | undefined): { detail?: DetailItem } {
-  return e ? { detail: detailFromUnrealError(e, root) } : {};
-}
-
-function toRecord(state: WatchPolicyState): Record<string, unknown> {
-  return { ...state };
-}
-
-/** For lines owed while she was not running: into the digest, never aloud. */
-function toDigest(step: PolicyStep): PolicyStep {
-  const state = structuredClone(step.state);
-  const effects: PolicyEffect[] = step.effects.map((effect) =>
-    effect.kind === "tell" ? quietOf(effect.tell) : effect,
-  );
-  if (state.pendingTell) {
-    effects.push(quietOf(state.pendingTell));
-    delete state.pendingTell;
-  }
-  return { state, effects };
-}
-
-/** The end and lost-source lines go in as `watch:<id>:end`; one about a result keeps its lineage. */
-function quietOf(tell: PendingTell): PolicyEffect {
-  const aboutResult = tell.reason === "failure" || tell.reason === "green_again";
-  return {
-    kind: "quiet",
-    text: tell.text,
-    ...(aboutResult && tell.lineage ? { lineage: tell.lineage } : {}),
-  };
-}
-
-function lineageId(id: string, lineage: BuildLineage): string {
-  return `${TASK_PREFIX}${id}:${lineage.run}:${lineage.sequence}`;
-}
-
-function watchIdOf(taskId: string): string | null {
-  if (!taskId.startsWith(TASK_PREFIX)) return null;
-  const id = taskId.slice(TASK_PREFIX.length).trim();
-  return id === "" ? null : id;
-}
-
-function inboxStatus(c: Commitment): NonNullable<UpsertInboxTaskInput["status"]> {
-  if (c.status === "ended") return c.endReason === "cancelled" ? "stopped" : "completed";
-  return c.status === "needs_you" ? "waiting_decision" : "running";
-}
-
-function outcomeOf(status: UnrealBuildStatus): BuildResult["outcome"] | null {
-  if (status === "red") return "failed";
-  if (status === "green") return "passed";
-  return null;
-}
-
-/** The file as the project names it (or just its name), never a full path from the machine. */
-function firstErrorOf(e: UnrealBuildError | null): WatchResultRecord["firstError"] {
-  if (!e) return undefined;
-  const file = e.file === "" ? undefined : (e.relativeFile ?? win32.basename(e.file));
-  return { ...(file ? { file, line: e.line } : {}), phase: e.phase, message: e.message };
-}
-
-function ubtRecord(
-  found: UbtRunOnDisk,
-  branch: string,
-  projectDir: string,
-  branchAttribution?: WatchBranchAttribution,
-): TimedRecord | null {
-  const outcome = outcomeOf(found.run.parse.status);
-  if (!outcome) return null;
-  const firstError = firstErrorOf(found.run.parse.firstError);
-  return {
-    atMs: found.mtimeMs,
-    record: {
-      at: new Date(found.mtimeMs).toISOString(),
-      outcome,
-      branch,
-      run: found.run.runKey ?? `ubt:${found.mtimeMs}`,
-      source: "ubt",
-      ...(branchAttribution !== undefined ? { branchAttribution } : {}),
-      ...(firstError ? { firstError } : {}),
-    },
-    ...detailOf(found.run.parse.firstError, projectDir),
-  };
-}
-
-function resultSummary(r: WatchResultRecord): string {
-  const when = clockTime(Date.parse(r.at));
-  const on = onBranch(r.branch);
-  if (r.outcome === "passed") return `The last build passed${on} at ${when}.`;
-  const e = r.firstError;
-  const where = e?.file ? (e.line !== undefined ? `${e.file}:${e.line}` : e.file) : "";
-  const message = e?.message.replace(/\s+/g, " ").trim().replace(TRAILING_STOPS, "") ?? "";
-  const detail = [where, message].filter((part) => part !== "").join(": ");
-  return `The last build failed${on} at ${when}${detail ? `: ${detail}` : ""}.`;
-}
-
-function clockTime(at: number): string {
-  return new Date(at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
-}
-
-function shortHash(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 12);
-}
-
-function isMissing(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException | null)?.code;
-  return code === "ENOENT" || code === "ENOTDIR";
-}
-
-async function isDirectory(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isDirectory();
-  } catch {
-    return false;
-  }
-}
-
-async function isFile(path: string): Promise<boolean> {
-  try {
-    return (await stat(path)).isFile();
-  } catch {
-    return false;
-  }
-}
-
-async function mtimeOf(path: string): Promise<number | null> {
-  try {
-    const { mtimeMs } = await stat(path);
-    return Number.isFinite(mtimeMs) ? mtimeMs : null;
-  } catch {
-    return null;
-  }
-}
-
-/** The last `maxBytes` of a log, from the first whole line. */
-async function readTail(path: string, maxBytes: number): Promise<string> {
-  const fh = await open(path, "r");
-  try {
-    const { size } = await fh.stat();
-    const start = Math.max(0, size - maxBytes);
-    const buf = Buffer.alloc(size - start);
-    let offset = 0;
-    while (offset < buf.length) {
-      const { bytesRead } = await fh.read(buf, offset, buf.length - offset, start + offset);
-      if (bytesRead <= 0) break;
-      offset += bytesRead;
-    }
-    const text = buf.subarray(0, offset).toString("utf8");
-    return start > 0 ? text.slice(text.indexOf("\n") + 1) : text;
-  } finally {
-    await fh.close();
-  }
-}
-
-interface ParsedCheckoutReflogEntry {
-  oldSha: string;
-  newSha: string;
-  timestampSec: number;
-  checkoutFrom: string;
-  checkoutTo: string;
-}
-
-const MAX_REFLOG_TAIL_BYTES = 256 * 1024;
-const ZERO_SHA = "0".repeat(40);
-const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const SHORT_OR_FULL_SHA_RE = /^[0-9a-f]{7,40}$/i;
-const VALID_GIT_BRANCH_TOKEN_RE = /^[A-Za-z0-9._/@+-]{1,120}$/;
-
-function commitShaMatches(a: string | null | undefined, b: string | null | undefined): boolean {
-  if (!a || !b) return false;
-  const na = a.trim().toLowerCase();
-  const nb = b.trim().toLowerCase();
-  if (!SHORT_OR_FULL_SHA_RE.test(na) || !SHORT_OR_FULL_SHA_RE.test(nb)) return false;
-  if (na === ZERO_SHA || nb === ZERO_SHA) return false;
-  return na === nb || na.startsWith(nb) || nb.startsWith(na);
-}
-
-function validCheckoutBranch(raw: string | undefined): string | null {
-  if (!raw) return null;
-  const clean = raw.replace(/^refs\/heads\//i, "").trim();
-  if (!clean || FULL_SHA_RE.test(clean) || !VALID_GIT_BRANCH_TOKEN_RE.test(clean)) return null;
-  return clean;
-}
-
-async function readGitCheckoutReflog(gitDir: string): Promise<ParsedCheckoutReflogEntry[]> {
-  try {
-    const raw = await readTail(join(gitDir, "logs", "HEAD"), MAX_REFLOG_TAIL_BYTES);
-    const entries: ParsedCheckoutReflogEntry[] = [];
-    for (const line of raw.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const tabIdx = line.indexOf("\t");
-      if (tabIdx < 0) continue;
-      const meta = line.slice(0, tabIdx).trim();
-      const message = line.slice(tabIdx + 1).trim();
-      const metaMatch = /^([0-9a-f]{40})\s+([0-9a-f]{40})\s+.+?\s+(\d{9,12})\s+[+-]\d{4}$/i.exec(
-        meta,
-      );
-      if (!metaMatch?.[1] || !metaMatch[2] || !metaMatch[3]) continue;
-      const timestampSec = Number.parseInt(metaMatch[3], 10);
-      if (!Number.isFinite(timestampSec)) continue;
-      const checkoutMatch = /^checkout:\s+moving\s+from\s+(\S+)\s+to\s+(\S+)/i.exec(message);
-      if (!checkoutMatch?.[1] || !checkoutMatch[2]) continue;
-      entries.push({
-        oldSha: metaMatch[1].toLowerCase(),
-        newSha: metaMatch[2].toLowerCase(),
-        timestampSec,
-        checkoutFrom: checkoutMatch[1].replace(/^refs\/heads\//i, ""),
-        checkoutTo: checkoutMatch[2].replace(/^refs\/heads\//i, ""),
-      });
-    }
-    return entries;
-  } catch {
-    return [];
   }
 }

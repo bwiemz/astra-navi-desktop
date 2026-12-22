@@ -43,8 +43,8 @@ const BRAIN_MAX_LOC = 1_999;
 const BRAIN_RUN_TURN_MAX_LOC = 250;
 const BRAIN_RUN_TURN_MAX_NESTING = 6;
 const DECOMPOSED_MONOLITH_MAX_LOC = 1_999;
-// Global monolith ratchet (CLM-192): src/** ts/tsx files > 2,000 LOC reduced from 77 -> 69 -> 57 -> 45 (split Wave 2).
-const MAX_SRC_FILES_OVER_2000_LOC = 45;
+// Global monolith ratchet (CLM-192): src/** ts/tsx files > 2,000 LOC reduced from 77 -> 69 -> 57 -> 45 -> 33 -> 21 (split Wave 4).
+const MAX_SRC_FILES_OVER_2000_LOC = 21;
 
 const DECOMPOSED_CORE_AND_STAGE_MONOLITHS = [
   { facade: "src/core/brain.ts", dir: "src/core/brain", isRenderer: false },

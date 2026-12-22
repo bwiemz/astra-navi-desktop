@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isContextOverflowText } from "./contextFit.ts";
 import {
   connectPinnedPqcMtlsSocket,
   HomeClusterFabricError,
@@ -492,12 +493,16 @@ export async function streamOpenAiChatViaPinnedPqcTls(
             return;
           }
           if (httpStatus < 200 || httpStatus >= 300) {
+            const responseBody = jsonBodyBuf.slice(0, 600);
+            const contextLengthExceeded =
+              (httpStatus === 400 || httpStatus === 413 || httpStatus === 422) &&
+              isContextOverflowText(responseBody);
             const err = Object.assign(
               new ClusterAdapterError(
                 "PEER_PROTOCOL_ERROR",
-                `Cluster peer "${peer.id}" returned HTTP ${httpStatus}: ${jsonBodyBuf.slice(0, 200)}`,
+                `Cluster peer "${peer.id}" returned HTTP ${httpStatus}: ${jsonBodyBuf.slice(0, 240)}`,
               ),
-              { httpStatus, responseBody: jsonBodyBuf.slice(0, 400) },
+              { httpStatus, responseBody, contextLengthExceeded },
             );
             finish(err);
             return;

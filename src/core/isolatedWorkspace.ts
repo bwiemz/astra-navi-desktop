@@ -265,6 +265,8 @@ export interface IsolatedWorkspaceManagerOptions {
   worktreeApprovalSecret?: Buffer;
   /** Platform override for cross-platform path validation tests. */
   platform?: NodeJS.Platform;
+  /** When true, `dispose()` leaves unmerged active mission worktrees intact for restart recovery (`cleanupAllWorktrees("handsOff")` still removes all). */
+  preservePendingWorktreesOnDispose?: boolean;
   now?: () => Date;
 }
 
@@ -1538,6 +1540,7 @@ export class IsolatedWorkspaceManager {
   private readonly hostProbe: WorkspaceHostProbe;
   private readonly driverFactory?: (backend: SelectableWorkspaceBackend) => WorkspaceDriver;
   private readonly execRunner?: IsolatedWorkspaceManagerOptions["execRunner"];
+  private readonly preservePendingWorktreesOnDispose: boolean;
   private readonly now: () => Date;
   private readonly workspaces = new Map<string, InternalWorkspaceEntry>();
   private readonly pendingCreates = new Map<string, Promise<IsolatedWorkspaceInfo>>();
@@ -1570,6 +1573,7 @@ export class IsolatedWorkspaceManager {
     this.hostProbe = options.hostProbe ?? createWorkspaceHostProbe();
     this.driverFactory = options.driverFactory;
     this.execRunner = options.execRunner;
+    this.preservePendingWorktreesOnDispose = options.preservePendingWorktreesOnDispose === true;
     this.now = options.now ?? (() => new Date());
     this.gitWorktrees = new MissionWorktreeManager({
       runtimeDir: this.runtimeDir,
@@ -2012,6 +2016,14 @@ export class IsolatedWorkspaceManager {
     return this.gitWorktrees.listWorktrees(options);
   }
 
+  /** Re-registers a persisted active worktree after restart when its directory still exists. */
+  async restoreWorktree(
+    info: Omit<MissionWorktreeInfo, "baseCommit"> & { baseCommit?: string },
+  ): Promise<boolean> {
+    if (this.disposed) return false;
+    return this.gitWorktrees.restoreWorktree(info);
+  }
+
   /** Inspects diffstat + unified diff preview for an active mission worktree. */
   async inspectWorktreeDiff(missionId: string): Promise<WorktreeDiffPreview> {
     return this.gitWorktrees.inspectWorktreeDiff(missionId);
@@ -2071,6 +2083,8 @@ export class IsolatedWorkspaceManager {
       await this.stop(id).catch(() => undefined);
     }
     this.workspaces.clear();
-    await this.gitWorktrees.cleanupAllWorktrees("dispose").catch(() => undefined);
+    if (!this.preservePendingWorktreesOnDispose) {
+      await this.gitWorktrees.cleanupAllWorktrees("dispose").catch(() => undefined);
+    }
   }
 }
