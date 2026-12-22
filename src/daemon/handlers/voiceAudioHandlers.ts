@@ -476,8 +476,8 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
         speechInputEndedAtMs: t0,
         textDispatchedAtMs: performance.now(),
         // Standalone daemon TTS (`voice.say`, `astra say`, Wyoming `synthesize`) speaks caller-
-        // supplied text outside any Brain turn or tool-receipt context.
-        skipReceiptClaimCheck: true,
+        // supplied text outside any Brain turn unless `enforceToolReceipts: true` is requested.
+        skipReceiptClaimCheck: request.enforceToolReceipts !== true,
       });
       if (!decision.emitted || !decision.text) {
         return {

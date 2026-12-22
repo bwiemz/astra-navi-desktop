@@ -129,6 +129,8 @@ export interface SpeechRequest {
   language?: string;
   /** Stop with an error once the speech, as 16-bit PCM, would be larger than this. */
   maxAudioBytes?: number;
+  /** Enforce receipt verification for autonomous/model-generated completion claims (default false for direct caller-supplied TTS). */
+  enforceToolReceipts?: boolean;
   signal?: AbortSignal;
 }
 

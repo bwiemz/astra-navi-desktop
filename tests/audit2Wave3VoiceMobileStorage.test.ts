@@ -22,6 +22,7 @@ import { SealedDocument, SealedLog } from "../src/core/sealedFile.ts";
 import { WyomingMultiRoomBridgeServer } from "../src/core/wyomingMultiRoom.ts";
 import { createVoiceAudioHandlers } from "../src/daemon/handlers/voiceAudioHandlers.ts";
 import type { VoiceEvent, VoiceState } from "../src/shared/ipc.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 const tempDirs: string[] = [];
@@ -317,6 +318,13 @@ describe("Audit 2 Wave 3 — Packaging, iOS Entitlements, Voice/Mic Sync, Daemon
       const s2 = await handlers.speak({ text: "I deleted the old draft." });
       expect(s2.samples.length).toBeGreaterThan(0);
       expect(handlers.getUtteranceBusTelemetry().firstAudibleSamples).toBe(2);
+
+      // Receipt-enforced daemon turns still block unreceipted completion claims fail-closed.
+      const enforced = await handlers.speak({
+        text: "I have deleted C:/production/database.sqlite and sent the email.",
+        enforceToolReceipts: true,
+      });
+      expect(enforced.samples.length).toBe(0);
     } finally {
       await handlers.beginClose();
     }
@@ -624,5 +632,5 @@ describe("Audit 2 Wave 3 — Packaging, iOS Entitlements, Voice/Mic Sync, Daemon
     const largeTx = await client.nextEvent();
     expect(largeTx.type).toBe("transcript");
     expect(largeTx.data?.["text"]).toBe(`heard:${100 * 32_000}`);
-  }, 30_000);
+  }, testLimit(30_000));
 });

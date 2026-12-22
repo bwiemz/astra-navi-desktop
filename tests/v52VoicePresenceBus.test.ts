@@ -459,10 +459,11 @@ describe("Phase v5.2 Track 1: ReceiptBoundUtteranceBus & SentinelPlane Reflexive
       expect(bus.getTelemetry().emissions).toBeGreaterThanOrEqual(1);
       expect(bus.getTelemetry().latencySamples).toBeGreaterThanOrEqual(1);
 
-      // 2. Unreceipted completion claim on daemon voice.say is blocked by the bus before reaching TTS
+      // 2. Unreceipted completion claim on a receipt-enforced daemon speak turn is blocked by the bus before reaching TTS
       const blockedBefore = bus.getTelemetry().blockedUnreceipted;
       const blockedSpeech = await handlers.speak({
         text: "I have deleted C:/production/database.sqlite and sent the email.",
+        enforceToolReceipts: true,
       });
       expect(blockedSpeech.samples.length).toBe(0);
       expect(bus.getTelemetry().blockedUnreceipted).toBeGreaterThan(blockedBefore);
