@@ -1,14 +1,9 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { readdir, readFile, stat } from "node:fs/promises";
-import { relative, resolve } from "node:path";
-import { calculate } from "./calc.ts";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   enforceOutcomeSpeechHonesty,
   OutcomeLedger,
   type OutcomeSpeechHonestyResult,
-  type ToolOutcomeRecord,
 } from "./characterState.ts";
-import { clockLine } from "./clock.ts";
 import {
   AI_CHAPERONE_MAX_MIRROR_GAIN,
   clampProsodyMirrorGain,
@@ -18,29 +13,79 @@ import {
   type StanceEvaluationResult,
 } from "./evidenceStancePolicy.ts";
 import {
-  evaluateAudioTaintAction,
   evaluateOmniTalkerAudioTokenPolicy,
-  REJECTED_OMNI_AUDIO_MODELS,
   type AudioTaintContext,
 } from "./omniAudioInput.ts";
-import { canonicalSync, isInside } from "./pathHelpers.ts";
 import {
   ReceiptBoundUtteranceBus,
-  type ToolExecutionReceipt,
   type UtteranceBusBargeInResult,
   type UtteranceChunkInput,
   type UtteranceEmissionDecision,
 } from "./receiptUtteranceBus.ts";
-import type { ResourceGovernor, VramBudgetTierId } from "./resourceGovernor.ts";
 import type { Tier1SentinelPlane } from "./sentinelPlane.ts";
-import { isPrivatePath, isSensitivePath } from "./riskRules/pathRiskRules.ts";
-import {
-  ToolSequenceGuard,
-  type ToolSequenceClassifyOptions,
-  type ToolSequenceEvaluation,
-} from "./riskRules/sequenceGuard.ts";
+import { ToolSequenceGuard } from "./riskRules/sequenceGuard.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { describeShipStatus, readShipStatus } from "./status.ts";
+import { runExecuteDelegatedTool } from "./talkerReasoner/delegatedExecution.ts";
+import {
+  AUDIO_TAINT_SAFE_LOCAL_READ_TOOLS,
+  MAX_CONSUMED_TOKEN_IDS,
+  MAX_TURN_LEDGERS,
+  classifyAudioTaintRestrictedAction,
+  containsAffirmativeActionClaim,
+  findBannedModel,
+  hashDelegatedToolInput,
+} from "./talkerReasoner/helpers.ts";
+import { buildProductionTalkerReasonerExecutor } from "./talkerReasoner/productionExecutor.ts";
+import type {
+  DelegatedToolCallOutcome,
+  DelegatedToolCallRequest,
+  DelegationToken,
+  DelegationTokenVerification,
+  ProductionTalkerCustomHandler,
+  ProductionTalkerReasonerExecutorDeps,
+  ReadOnlyTalkerRequestEnvelope,
+  System1BackchannelResult,
+  System2ToolExecutionResult,
+  System2ToolExecutor,
+  TalkerReasonerDeploymentTier,
+  TalkerReasonerEligibility,
+  TalkerReasonerEligibilityCode,
+  TalkerReasonerEligibilityOptions,
+  VoicePresenceLicenseId,
+  VoicePresenceProviderDescriptor,
+  VoicePresenceProviderId,
+  VoicePresenceProviderPolicyDecision,
+  VoicePresenceProviderPolicyOptions,
+} from "./talkerReasoner/types.ts";
+
+export {
+  AUDIO_TAINT_SAFE_LOCAL_READ_TOOLS,
+  classifyAudioTaintRestrictedAction,
+  containsAffirmativeActionClaim,
+  hashDelegatedToolInput,
+};
+
+export type {
+  DelegatedToolCallOutcome,
+  DelegatedToolCallRequest,
+  DelegationToken,
+  DelegationTokenVerification,
+  ProductionTalkerCustomHandler,
+  ProductionTalkerReasonerExecutorDeps,
+  ReadOnlyTalkerRequestEnvelope,
+  System1BackchannelResult,
+  System2ToolExecutionResult,
+  System2ToolExecutor,
+  TalkerReasonerDeploymentTier,
+  TalkerReasonerEligibility,
+  TalkerReasonerEligibilityCode,
+  TalkerReasonerEligibilityOptions,
+  VoicePresenceLicenseId,
+  VoicePresenceProviderDescriptor,
+  VoicePresenceProviderId,
+  VoicePresenceProviderPolicyDecision,
+  VoicePresenceProviderPolicyOptions,
+};
 
 /**
  * `H2.3a` Talker–Reasoner Delegation-Token Split (Strictly Opt-In for `24–32 GB` / LAN / Enterprise).
@@ -65,7 +110,6 @@ import { describeShipStatus, readShipStatus } from "./status.ts";
 
 export const TALKER_REASONER_MIN_LOCAL_VRAM_GB = 24;
 export const TALKER_REASONER_DEFAULT_TOKEN_TTL_MS = 15_000;
-const MAX_CONSUMED_TOKEN_IDS = 1_024;
 
 // --- Phase v5.2: Structural Read-Only Talker (`tools: []`) & Licensed Provider Policy ---
 
@@ -118,16 +162,6 @@ export function assertReadOnlyTalkerTools(tools: unknown): asserts tools is read
   );
 }
 
-export interface ReadOnlyTalkerRequestEnvelope {
-  readonly turnId: string;
-  readonly prompt: string;
-  readonly tools: readonly [];
-  readonly toolChoice: "none";
-  readonly readOnlyTalker: true;
-  readonly providerId: VoicePresenceProviderId;
-  readonly mirrorGain: number;
-}
-
 /** Builds an immutable Read-Only Talker inference request guaranteed to carry `tools: []`. */
 export function createReadOnlyTalkerRequestEnvelope(params: {
   turnId: string;
@@ -147,37 +181,6 @@ export function createReadOnlyTalkerRequestEnvelope(params: {
     providerId: params.providerId ?? "unmute-kokoro-moonshine",
     mirrorGain: Math.min(AI_CHAPERONE_MAX_MIRROR_GAIN, clampedMirror.gain),
   });
-}
-
-export type VoicePresenceProviderId =
-  | "unmute-kokoro-moonshine"
-  | "qwen3-omni"
-  | "step-audio-2"
-  | "kimi-audio"
-  | "kyutai-unmute-moshi-byo"
-  | "personaplex-byo"
-  | "audio2face-3d-v3.0-byo";
-
-export type VoicePresenceLicenseId =
-  | "Apache-2.0"
-  | "MIT"
-  | "BSD-3-Clause"
-  | "CC-BY-4.0"
-  | "NVIDIA-Open-Model-License";
-
-export interface VoicePresenceProviderDescriptor {
-  readonly id: VoicePresenceProviderId;
-  readonly name: string;
-  readonly role: "talker" | "face-animation";
-  readonly license: VoicePresenceLicenseId;
-  readonly bundledDefaultEligible: boolean;
-  readonly defaultEnabled: boolean;
-  readonly optInByo: boolean;
-  readonly readOnlyTools: readonly [];
-  readonly estimatedVramMiB: number;
-  readonly estimatedPowerDeltaWatts: number;
-  readonly targetMouthToEarMs: number;
-  readonly notes: string;
 }
 
 /**
@@ -302,42 +305,6 @@ export const DEFAULT_VOICE_PRESENCE_PROVIDERS: readonly VoicePresenceProviderDes
       (p) => p.bundledDefaultEligible && !p.optInByo,
     ),
   );
-
-export interface VoicePresenceProviderPolicyOptions {
-  readonly providerId: VoicePresenceProviderId;
-  readonly userOptIn?: boolean;
-  readonly byoLicenseAccepted?: boolean;
-  /** Total GPU VRAM in MiB (e.g. `16_384` for a 16 GB consumer GPU). */
-  readonly totalVramMiB?: number;
-  /** Currently resident GPU VRAM in MiB (falls back to `resourceGovernor.allocatedVramBytes()`). */
-  readonly currentAllocatedVramMiB?: number;
-  /** Optional override for this provider's projected additional VRAM in MiB. */
-  readonly projectedAdditionalVramMiB?: number;
-  /** Measured or projected incremental GPU power draw in watts (`> 40 W` trips kill-criterion). */
-  readonly incrementalGpuPowerWatts?: number;
-  /** Optional live `ResourceGovernor` instance for live VRAM tier & allocation reads. */
-  readonly resourceGovernor?: Pick<ResourceGovernor, "allocatedVramBytes" | "getTierProfile">;
-  readonly gameModeActive?: boolean;
-  readonly handsOff?: boolean;
-  /** Must remain `undefined` or `[]`; any non-empty tools fail closed! */
-  readonly requestedTools?: unknown;
-}
-
-export interface VoicePresenceProviderPolicyDecision {
-  readonly allowed: boolean;
-  readonly downgraded: boolean;
-  readonly killCriterionTriggered: boolean;
-  readonly requestedProvider: VoicePresenceProviderDescriptor;
-  readonly effectiveProviderId: VoicePresenceProviderId | "heuristic-zero-vram";
-  readonly gpuTalkerAllowed: boolean;
-  readonly audio2FaceOptInAllowed: boolean;
-  readonly projectedTotalVramMiB: number;
-  readonly vramCeilingMiB: typeof V52_GPU_16GB_VRAM_CEILING_MIB;
-  readonly incrementalGpuPowerWatts: number;
-  readonly powerCeilingWatts: typeof V52_GPU_POWER_DELTA_CEILING_WATTS;
-  readonly readOnlyTools: readonly [];
-  readonly reason: string;
-}
 
 /**
  * Evaluates Phase v5.2 licensing & `ResourceGovernor` kill-criterion gating for GPU Talker &
@@ -534,64 +501,6 @@ export function evaluateVoicePresenceProviderPolicy(
   };
 }
 
-export type TalkerReasonerDeploymentTier =
-  | "local-24-32gb-text-split"
-  | "lan-pinned-mtls-split"
-  | "enterprise-48gb-plus-split";
-
-export interface TalkerReasonerEligibilityOptions {
-  /** Explicit user opt-in (off by default). */
-  userOptIn: boolean;
-  /** GPU VRAM in GiB (`< 24 GB` local is refused). */
-  totalVramGb: number;
-  /** Optional VRAM tier label. */
-  vramTier?: VramBudgetTierId;
-  /** Transport mode (`"local"`, `"byo-pinned-mtls-lan"`, or `"cloud"` — cloud is refused). */
-  transport?: "local" | "byo-pinned-mtls-lan" | "cloud";
-  /** Required true when `transport === "byo-pinned-mtls-lan"`. */
-  pinnedMtlsVerified?: boolean;
-  /** System-1 Talker model identifier (checked against banned non-commercial / S2S lists). */
-  talkerModelId?: string;
-  /** System-2 Reasoner model identifier (checked against banned non-commercial / S2S lists). */
-  reasonerModelId?: string;
-  /** Requests raw Talker audio-token mode (BANNED on all `<= 32 GB` consumer tiers!). */
-  requestTalkerAudioTokens?: boolean;
-  /** True when Hands-Off privacy lock is active. */
-  handsOff?: boolean;
-}
-
-export type TalkerReasonerEligibilityCode =
-  | "approved-local-text-split"
-  | "approved-lan-pinned-split"
-  | "approved-enterprise-split"
-  | "opt-in-required"
-  | "hands-off-active"
-  | "cloud-transport-forbidden"
-  | "lan-mtls-required"
-  | "insufficient-vram"
-  | "rejected-banned-model"
-  | "talker-audio-tokens-banned";
-
-export interface TalkerReasonerEligibility {
-  allowed: boolean;
-  code: TalkerReasonerEligibilityCode;
-  deploymentTier: TalkerReasonerDeploymentTier | null;
-  talkerAudioTokensAllowed: boolean;
-  system1ToolAccessAllowed: false;
-  reason: string;
-}
-
-function findBannedModel(modelId: string | undefined): { id: string; reason: string } | null {
-  const normalized = (modelId ?? "").trim();
-  if (!normalized) return null;
-  for (const entry of REJECTED_OMNI_AUDIO_MODELS) {
-    if (entry.patterns.some((re) => re.test(normalized))) {
-      return { id: entry.id, reason: entry.reason };
-    }
-  }
-  return null;
-}
-
 /**
  * Evaluates whether the opt-in Talker–Reasoner Delegation-Token Split is permitted.
  * Strictly refuses default-off, `<= 16 GB` local tiers, unverified LAN, cloud routes, banned
@@ -737,54 +646,6 @@ export function evaluateTalkerReasonerEligibility(
 }
 
 // --- Cryptographically Bound Single-Use Delegation Tokens -----------------
-
-function canonicalizeValue(value: unknown): string {
-  if (value === null || value === undefined) return "null";
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalizeValue(item)).join(",")}]`;
-  }
-  if (typeof value === "object") {
-    const record = value as Record<string, unknown>;
-    const keys = Object.keys(record).sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeValue(record[k])}`).join(",")}}`;
-  }
-  return JSON.stringify(String(value));
-}
-
-export function hashDelegatedToolInput(input: unknown): string {
-  return createHash("sha256").update(canonicalizeValue(input)).digest("hex");
-}
-
-export interface DelegationToken {
-  readonly version: 1;
-  readonly tokenId: string;
-  readonly turnId: string;
-  readonly sessionId: string;
-  readonly requestedTool: string;
-  readonly inputDigestSha256: string;
-  readonly audioTaint: boolean;
-  readonly issuedAtMs: number;
-  readonly expiresAtMs: number;
-  readonly macHex: string;
-}
-
-export interface DelegationTokenVerification {
-  valid: boolean;
-  code:
-    | "ok"
-    | "malformed"
-    | "invalid-signature"
-    | "expired"
-    | "replayed"
-    | "turn-revoked"
-    | "tool-mismatch"
-    | "input-digest-mismatch"
-    | "taint-downgrade";
-  reason: string;
-}
 
 /**
  * RAM-only HMAC-SHA256 delegation token authority owned strictly by System-2.
@@ -997,92 +858,6 @@ export class DelegationTokenAuthority {
 // --- System-1 Talker Channel (Zero Tool Authority) & System-2 Orchestrator ---
 
 /**
- * Strict local read-only tool allowlist permitted under active WhisperInject `audioTaint`.
- * Every tool outside this allowlist (including shell/command, file write/delete, MCP, HTTP/cloud,
- * messaging, LAN handoff, and grant/policy tools) is unconditionally treated as restricted under
- * `audioTaint` regardless of caller-supplied `isPrivileged` hints!
- */
-export const AUDIO_TAINT_SAFE_LOCAL_READ_TOOLS: ReadonlySet<string> = new Set([
-  "calculate",
-  "get_time",
-  "read_file",
-  "list_dir",
-  "search_files",
-  "memory_search",
-  "memory_get",
-  "episodic_search",
-  "calendar_read",
-  "build_status_read",
-  "git_status_read",
-  "active_window_context",
-  "ship_status",
-  "get_status",
-]);
-
-const GRANT_TOOL_RE = /(?:grant|permission|capability|elevat|policy|approve|unlock|trust|auth)/i;
-const LAN_HANDOFF_TOOL_RE = /(?:handoff|lan|station|peer|ssh|remote|relay|mesh|tailscale|bridge)/i;
-const CLOUD_EGRESS_TOOL_RE =
-  /(?:^mcp:|http|fetch|curl|wget|web|cloud|email|mail|slack|discord|telegram|webhook|post_message|send_message|upload|publish|push)/i;
-
-/**
- * Fail-closed classifier mapping ANY tool invoked under active WhisperInject `audioTaint`
- * to its mandatory restricted action class. Never trusts caller-supplied `isPrivileged: false`.
- */
-export function classifyAudioTaintRestrictedAction(
-  toolName: string,
-  explicitAction?: "cloud-egress" | "lan-owner-handoff" | "grant-escalation" | "privileged-tool",
-): "cloud-egress" | "lan-owner-handoff" | "grant-escalation" | "privileged-tool" | null {
-  if (explicitAction) return explicitAction;
-  const clean = toolName.trim().toLowerCase();
-  if (!clean) return "privileged-tool";
-  if (GRANT_TOOL_RE.test(clean)) return "grant-escalation";
-  if (LAN_HANDOFF_TOOL_RE.test(clean)) return "lan-owner-handoff";
-  if (CLOUD_EGRESS_TOOL_RE.test(clean)) return "cloud-egress";
-  if (AUDIO_TAINT_SAFE_LOCAL_READ_TOOLS.has(clean)) return null;
-  return "privileged-tool";
-}
-
-const NEGATED_OR_CONDITIONAL_CLAIM_RE =
-  /\b(?:haven['’]t|hasn['’]t|didn['’]t|did\s+not|have\s+not|has\s+not|not\s+yet|never|without|before|want\s+me\s+to|should\s+i|shall\s+i|would\s+you\s+like\s+me\s+to|can\s+i|ready\s+to)\b|\?\s*$/i;
-
-const ACTION_CLAIM_VERBS = String.raw`(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|killed|finished\s+running)`;
-const COMPANION_SUBJECT = String.raw`(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?)`;
-const ADVERB_CHAIN = String.raw`(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*`;
-
-const UNVERIFIED_ACTION_CLAIM_RE = new RegExp(
-  [
-    // First-person or third-person companion subject + action verb ("I sent...", "Astra sent...", "AI-chan deleted...")
-    String.raw`\b${COMPANION_SUBJECT}\s+${ADVERB_CHAIN}${ACTION_CLAIM_VERBS}\b`,
-    // Passive / object-subject ("the PR is merged", "it's been deployed", "the file was deleted")
-    String.raw`\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+)?\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already)?)\s+${ACTION_CLAIM_VERBS}\b`,
-    // Bare / subject-agnostic completion lead-ins ("Done — saved...", "All sent", "Sent the email", "Deleted the file")
-    String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?${ADVERB_CHAIN}(?:all\s+sent|${ACTION_CLAIM_VERBS})\b`,
-  ].join("|"),
-  "i",
-);
-
-/** Returns true when `text` makes an affirmative (non-negated, non-question) action-completion claim. */
-export function containsAffirmativeActionClaim(text: string): boolean {
-  const clean = text.trim();
-  if (!clean) return false;
-  const clauses = clean.split(/(?<=[.!?\n;])\s+|\s+—\s+/);
-  for (const clause of clauses) {
-    const c = clause.trim();
-    if (!c) continue;
-    if (NEGATED_OR_CONDITIONAL_CLAIM_RE.test(c)) continue;
-    if (UNVERIFIED_ACTION_CLAIM_RE.test(c)) return true;
-  }
-  return !NEGATED_OR_CONDITIONAL_CLAIM_RE.test(clean) && UNVERIFIED_ACTION_CLAIM_RE.test(clean);
-}
-
-export interface System1BackchannelResult {
-  turnId: string;
-  text: string;
-  latencyMs: number;
-  sanitized: boolean;
-}
-
-/**
  * System-1 Read-Only Talker Channel (`tools: []`): emits sub-200 ms non-committal conversational
  * backchannels and handles instant barge-in. Structurally carries ZERO tool executor references
  * (rejecting any tool registration fail-closed), strips premature action-completion claims, and
@@ -1165,60 +940,6 @@ export class System1TalkerChannel {
   }
 }
 
-export interface System2ToolExecutionResult {
-  ok: boolean;
-  result: number | string | Record<string, unknown>;
-  receipt?: string;
-  target?: string;
-  explicitKind?: ToolOutcomeRecord["kind"];
-}
-
-export type System2ToolExecutor = (params: {
-  toolName: string;
-  input: unknown;
-  turnId: string;
-  sessionId: string;
-  audioTaint: AudioTaintContext | null;
-  signal: AbortSignal;
-}) => Promise<System2ToolExecutionResult> | System2ToolExecutionResult;
-
-export interface DelegatedToolCallRequest {
-  turnId: string;
-  sessionId: string;
-  token: DelegationToken;
-  toolName: string;
-  input: unknown;
-  audioTaint?: AudioTaintContext | null;
-  classifyOptions?: ToolSequenceClassifyOptions;
-  /** Required true when `ToolSequenceGuard` flags a toxic cross-tool sequence requiring step-up. */
-  stepUpApproved?: boolean;
-  /** True when the tool is privileged/external (blocked under WhisperInject audioTaint unless reviewed). */
-  isPrivileged?: boolean;
-  /** Optional explicit taint action category checked against `evaluateAudioTaintAction`. */
-  taintRestrictedAction?: "cloud-egress" | "lan-owner-handoff" | "grant-escalation" | "privileged-tool";
-}
-
-export interface DelegatedToolCallOutcome {
-  executed: boolean;
-  /** Crisp machine-readable execution outcome (`"ok"` ONLY on verified real success). */
-  outcome: "ok" | "failed" | "blocked";
-  blockedBy:
-    | "none"
-    | "ineligible"
-    | "hands-off"
-    | "token"
-    | "audio-taint"
-    | "sequence-guard"
-    | "aborted"
-    | "executor-error";
-  reason: string;
-  /** Real result returned by the System-2 executor (e.g. `84` for `calculate("6 * 14")`). */
-  result?: number | string | Record<string, unknown>;
-  sequenceEvaluation?: ToolSequenceEvaluation;
-  outcomeRecord?: ToolOutcomeRecord;
-  verifiedPrefillChunk?: string;
-}
-
 export interface TalkerReasonerOrchestratorOptions {
   eligibility: TalkerReasonerEligibilityOptions;
   sequenceGuard?: ToolSequenceGuard;
@@ -1245,8 +966,6 @@ export interface TalkerReasonerOrchestratorOptions {
  *   tool, records cryptographic `ToolExecutionReceipt`s into `ReceiptBoundUtteranceBus`,
  *   `OutcomeLedger`, and `EvidenceAnchoredStanceController`, and verifies every spoken reply!
  */
-const MAX_TURN_LEDGERS = 32;
-
 export class TalkerReasonerOrchestrator {
   private eligibilityOptions: TalkerReasonerEligibilityOptions;
   readonly sequenceGuard: ToolSequenceGuard;
@@ -1377,304 +1096,29 @@ export class TalkerReasonerOrchestrator {
   async executeDelegatedTool(
     request: DelegatedToolCallRequest,
   ): Promise<DelegatedToolCallOutcome> {
-    const ledger = this.ensureLedger(request.turnId);
-
-    if (this.handsOff || this.locked) {
-      this.blockedCount += 1;
-      const rec = ledger.recordToolResult({
-        tool: request.toolName,
-        input: typeof request.input === "object" && request.input !== null
-          ? (request.input as Record<string, unknown>)
-          : String(request.input ?? ""),
-        callOutcome: "refused",
-        ok: false,
-        result: this.locked ? "Blocked: vault locked." : "Blocked: Hands-Off active.",
-      });
-      return {
-        executed: false,
-        outcome: "blocked",
-        blockedBy: "hands-off",
-        reason: this.locked
-          ? "Refused System-2 delegated execution while vault/screen lock is active."
-          : "Refused System-2 delegated execution while Hands-Off is active.",
-        outcomeRecord: rec,
-      };
-    }
-
-    const eligibility = this.getEligibility();
-    if (!eligibility.allowed) {
-      this.blockedCount += 1;
-      const rec = ledger.recordToolResult({
-        tool: request.toolName,
-        callOutcome: "refused",
-        ok: false,
-        result: eligibility.reason,
-      });
-      return {
-        executed: false,
-        outcome: "blocked",
-        blockedBy: "ineligible",
-        reason: eligibility.reason,
-        outcomeRecord: rec,
-      };
-    }
-
-    const audioTainted = request.audioTaint?.audioTaint === true;
-    const tokenCheck = this.tokenAuthority.verifyAndConsume(request.token, {
-      turnId: request.turnId,
-      sessionId: request.sessionId,
-      toolName: request.toolName,
-      input: request.input,
-      audioTaint: audioTainted,
-    });
-    if (!tokenCheck.valid) {
-      this.blockedCount += 1;
-      const rec = ledger.recordToolResult({
-        tool: request.toolName,
-        callOutcome: "refused",
-        ok: false,
-        result: tokenCheck.reason,
-      });
-      return {
-        executed: false,
-        outcome: "blocked",
-        blockedBy: "token",
-        reason: tokenCheck.reason,
-        outcomeRecord: rec,
-      };
-    }
-
-    // Fail-closed WhisperInject taint check: NEVER trust caller-supplied `isPrivileged: false`!
-    // Every tool outside `AUDIO_TAINT_SAFE_LOCAL_READ_TOOLS` is unconditionally classified & blocked.
-    if (audioTainted) {
-      const restrictedAction = classifyAudioTaintRestrictedAction(
-        request.toolName,
-        request.taintRestrictedAction ?? (request.isPrivileged ? "privileged-tool" : undefined),
-      );
-      if (restrictedAction) {
-        const taintDecision = evaluateAudioTaintAction(request.audioTaint, restrictedAction);
-        if (!taintDecision.allowed) {
+    return runExecuteDelegatedTool(
+      {
+        handsOff: this.handsOff,
+        locked: this.locked,
+        sequenceGuard: this.sequenceGuard,
+        utteranceBus: this.utteranceBus,
+        stancePolicy: this.stancePolicy,
+        turnAborts: this.turnAborts,
+        executor: this.executor,
+        onVerifiedPrefillChunk: this.onVerifiedPrefillChunk,
+        ensureLedger: (turnId) => this.ensureLedger(turnId),
+        getEligibility: () => this.getEligibility(),
+        verifyAndConsumeToken: (token, expected) =>
+          this.tokenAuthority.verifyAndConsume(token, expected),
+        onBlocked: () => {
           this.blockedCount += 1;
-          const rec = ledger.recordToolResult({
-            tool: request.toolName,
-            callOutcome: "refused",
-            ok: false,
-            result: taintDecision.reason,
-          });
-          return {
-            executed: false,
-            outcome: "blocked",
-            blockedBy: "audio-taint",
-            reason: taintDecision.reason,
-            outcomeRecord: rec,
-          };
-        }
-      }
-    }
-
-    // OWASP MCP10 ToolSequenceGuard check — System-1 can NEVER bypass this!
-    const seqEval = this.sequenceGuard.evaluate(request.toolName, request.input, {
-      ...request.classifyOptions,
-      session: request.sessionId,
-    });
-    if (seqEval.blocked || (seqEval.stepUpRequired && request.stepUpApproved !== true)) {
-      this.blockedCount += 1;
-      const rec = ledger.recordToolResult({
-        tool: request.toolName,
-        callOutcome: "refused",
-        ok: false,
-        result: seqEval.reason ?? "Blocked by OWASP MCP10 ToolSequenceGuard.",
-      });
-      return {
-        executed: false,
-        outcome: "blocked",
-        blockedBy: "sequence-guard",
-        reason: seqEval.reason ?? "Blocked toxic cross-tool sequence [MCP10].",
-        sequenceEvaluation: seqEval,
-        outcomeRecord: rec,
-      };
-    }
-
-    const abortCtrl = this.turnAborts.get(request.turnId) ?? new AbortController();
-    if (abortCtrl.signal.aborted) {
-      this.blockedCount += 1;
-      const rec = ledger.recordToolResult({
-        tool: request.toolName,
-        callOutcome: "cancelled",
-        ok: false,
-        result: "Aborted by barge-in.",
-      });
-      return {
-        executed: false,
-        outcome: "blocked",
-        blockedBy: "aborted",
-        reason: "Delegated tool call aborted by user barge-in.",
-        sequenceEvaluation: seqEval,
-        outcomeRecord: rec,
-      };
-    }
-
-    // Record into sliding window BEFORE running (matching ToolSequenceGuard contract)
-    const seqEvent = this.sequenceGuard.record(request.toolName, request.input, {
-      ...request.classifyOptions,
-      session: request.sessionId,
-    });
-
-    if (typeof this.executor !== "function") {
-      this.blockedCount += 1;
-      const message = `No System-2 executor configured for delegated tool "${request.toolName}".`;
-      const outcomeRecord = ledger.recordToolResult({
-        tool: request.toolName,
-        callOutcome: "failed",
-        ok: false,
-        explicitKind: "failed",
-        result: message,
-      });
-      return {
-        executed: false,
-        outcome: "failed",
-        blockedBy: "executor-error",
-        reason: message,
-        sequenceEvaluation: seqEval,
-        outcomeRecord,
-      };
-    }
-
-    try {
-      const execResult = await this.executor({
-        toolName: request.toolName,
-        input: request.input,
-        turnId: request.turnId,
-        sessionId: request.sessionId,
-        audioTaint: request.audioTaint ?? null,
-        signal: abortCtrl.signal,
-      });
-      this.sequenceGuard.refresh(seqEvent);
-
-      const ledgerResultPayload: string | Record<string, unknown> =
-        typeof execResult.result === "number" ? String(execResult.result) : execResult.result;
-      const failedExecution =
-        execResult.ok !== true ||
-        execResult.explicitKind === "failed" ||
-        execResult.explicitKind === "cancelled";
-
-      if (failedExecution) {
-        this.blockedCount += 1;
-        const outcomeRecord = ledger.recordToolResult({
-          tool: request.toolName,
-          input:
-            typeof request.input === "object" && request.input !== null
-              ? (request.input as Record<string, unknown>)
-              : String(request.input ?? ""),
-          result: ledgerResultPayload,
-          callOutcome: execResult.explicitKind === "cancelled" ? "cancelled" : "failed",
-          ok: false,
-          explicitKind: execResult.explicitKind ?? "failed",
-          target: execResult.target,
-          receipt: execResult.receipt,
-        });
-        const failureReason = withoutSecrets(
-          typeof execResult.result === "string" && execResult.result.trim().length > 0
-            ? execResult.result
-            : `Delegated tool "${request.toolName}" failed in System-2 executor.`,
-        );
-        return {
-          executed: false,
-          outcome: "failed",
-          blockedBy: "executor-error",
-          reason: failureReason,
-          result: execResult.result,
-          sequenceEvaluation: seqEval,
-          outcomeRecord,
-        };
-      }
-
-      this.executedCount += 1;
-      const outcomeRecord = ledger.recordToolResult({
-        tool: request.toolName,
-        input:
-          typeof request.input === "object" && request.input !== null
-            ? (request.input as Record<string, unknown>)
-            : String(request.input ?? ""),
-        result: ledgerResultPayload,
-        callOutcome: "done",
-        ok: true,
-        explicitKind: execResult.explicitKind,
-        target: execResult.target,
-        receipt: execResult.receipt,
-      });
-
-      const serializedInput =
-        typeof request.input === "string"
-          ? request.input
-          : JSON.stringify(request.input ?? {});
-      const serializedResult =
-        typeof execResult.result === "string"
-          ? execResult.result
-          : JSON.stringify(execResult.result);
-      const busReceipt: ToolExecutionReceipt = this.utteranceBus.recordTracedCallReceipt({
-        turnId: request.turnId,
-        sessionId: request.sessionId,
-        call: {
-          tool: request.toolName,
-          input: serializedInput,
-          outcome: "done",
-          result: serializedResult,
         },
-        explicitKind: outcomeRecord.kind,
-        target: outcomeRecord.target,
-        receiptToken: outcomeRecord.receipt,
-      });
-      if (busReceipt.outcome === "verified") {
-        this.stancePolicy.anchorFromToolReceipt({
-          claimKey: `${request.toolName}:${outcomeRecord.target ?? request.turnId}`,
-          stanceSummary: outcomeRecord.summary,
-          canonicalValue:
-            typeof execResult.result === "number" || typeof execResult.result === "string"
-              ? String(execResult.result)
-              : outcomeRecord.summary,
-          receipt: busReceipt.verifiedToolReceipt,
-        });
-      }
-
-      const prefillText = withoutSecrets(
-        `[Verified ${outcomeRecord.kind}] ${outcomeRecord.tool}${outcomeRecord.target ? ` (${outcomeRecord.target})` : ""}: ${outcomeRecord.summary}${outcomeRecord.receipt ? ` [receipt=${outcomeRecord.receipt}]` : ""}`,
-      );
-      this.onVerifiedPrefillChunk?.({
-        turnId: request.turnId,
-        text: prefillText,
-        receipt: outcomeRecord.receipt,
-      });
-
-      return {
-        executed: true,
-        outcome: "ok",
-        blockedBy: "none",
-        reason: `Executed "${request.toolName}" through System-2 ToolSequenceGuard & OutcomeLedger.`,
-        result: execResult.result,
-        sequenceEvaluation: seqEval,
-        outcomeRecord,
-        verifiedPrefillChunk: prefillText,
-      };
-    } catch (err) {
-      this.blockedCount += 1;
-      const message = withoutSecrets(err instanceof Error ? err.message : String(err));
-      const outcomeRecord = ledger.recordToolResult({
-        tool: request.toolName,
-        callOutcome: "failed",
-        ok: false,
-        explicitKind: "failed",
-        result: message,
-      });
-      return {
-        executed: false,
-        outcome: "failed",
-        blockedBy: "executor-error",
-        reason: message,
-        sequenceEvaluation: seqEval,
-        outcomeRecord,
-      };
-    }
+        onExecuted: () => {
+          this.executedCount += 1;
+        },
+      },
+      request,
+    );
   }
 
   /** Emits a spoken Talker chunk strictly through the `ReceiptBoundUtteranceBus`. */
@@ -1867,100 +1311,6 @@ export class TalkerReasonerOrchestrator {
 
 // --- Real Production System-2 Executor (Zero Demo Stubs) ------------------
 
-export type ProductionTalkerCustomHandler = (
-  input: Record<string, unknown>,
-  ctx: { turnId: string; sessionId: string; signal: AbortSignal },
-) => Promise<number | string | Record<string, unknown>> | number | string | Record<string, unknown>;
-
-export interface ProductionTalkerReasonerExecutorDeps {
-  /** Active workspace root confining local read-only file/dir lookups. */
-  getWorkspaceDir?: () => string;
-  /** Clock provider for deterministic tests (`get_time` and `calculate` date math). */
-  now?: () => Date;
-  /** Optional live daemon/brain service handlers (`calendar_read`, `memory_search`, `build_status_read`, `active_window_context`, ...). */
-  handlers?: Partial<Record<string, ProductionTalkerCustomHandler>>;
-}
-
-function makeToolReceipt(
-  turnId: string,
-  sessionId: string,
-  toolName: string,
-  input: unknown,
-  result: unknown,
-): string {
-  const digest = createHash("sha256")
-    .update(
-      [
-        "astra-system2-receipt-v1",
-        turnId,
-        sessionId,
-        toolName,
-        canonicalizeValue(input),
-        canonicalizeValue(result),
-      ].join("|"),
-    )
-    .digest("hex")
-    .slice(0, 24);
-  return `sha256:${digest}`;
-}
-
-function asInputRecord(input: unknown): Record<string, unknown> {
-  if (input && typeof input === "object" && !Array.isArray(input)) {
-    return input as Record<string, unknown>;
-  }
-  return {};
-}
-
-function parseExactFiniteNumber(formatted: string): number | null {
-  const trimmed = formatted.trim();
-  if (!/^-?[\d,]+(?:\.\d+)?$/.test(trimmed)) return null;
-  const parsed = Number(trimmed.replace(/,/g, ""));
-  return Number.isFinite(parsed) ? parsed : null;
-}
-
-const MAX_READ_FILE_BYTES = 128 * 1024;
-const SKIP_SEARCH_DIRS = new Set([".git", "node_modules", "dist", "out", "build", ".next"]);
-
-async function safeSearchWorkspace(
-  rootDir: string,
-  query: string,
-  limit = 20,
-): Promise<string[]> {
-  const needle = query.toLowerCase();
-  const matches: string[] = [];
-  const queue: Array<{ dir: string; depth: number }> = [{ dir: rootDir, depth: 0 }];
-  let visited = 0;
-
-  while (queue.length > 0 && matches.length < limit && visited < 400) {
-    const current = queue.shift();
-    if (!current) break;
-    visited += 1;
-    let entries;
-    try {
-      entries = await readdir(current.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (matches.length >= limit) break;
-      if (SKIP_SEARCH_DIRS.has(entry.name)) continue;
-      const fullPath = resolve(current.dir, entry.name);
-      if (isSensitivePath(fullPath) || isPrivatePath(fullPath, { workspace: rootDir })) continue;
-      const rel = relative(rootDir, fullPath).replace(/\\/g, "/");
-      if (entry.isDirectory()) {
-        if (current.depth < 4) {
-          queue.push({ dir: fullPath, depth: current.depth + 1 });
-        }
-        continue;
-      }
-      if (!needle || rel.toLowerCase().includes(needle)) {
-        matches.push(rel);
-      }
-    }
-  }
-  return matches;
-}
-
 /**
  * Builds the REAL production System-2 tool executor for `TalkerReasonerOrchestrator`
  * (wired in both `companionHandlers.ts` and `voiceControl.ts` — ZERO dry-run stubs!).
@@ -1973,277 +1323,7 @@ async function safeSearchWorkspace(
 export function createProductionTalkerReasonerExecutor(
   deps: ProductionTalkerReasonerExecutorDeps = {},
 ): System2ToolExecutor {
-  const nowFn = deps.now ?? (() => new Date());
-
-  return async ({ toolName, input, turnId, sessionId, signal }) => {
-    if (signal.aborted) {
-      return {
-        ok: false,
-        result: "Aborted by barge-in.",
-        explicitKind: "cancelled",
-      };
-    }
-
-    const cleanName = toolName.trim().toLowerCase();
-    const record = asInputRecord(input);
-
-    // 1. Real deterministic calculation (`src/core/calc.ts`)
-    if (cleanName === "calculate" || cleanName === "calc" || cleanName === "math") {
-      const expr =
-        typeof input === "string"
-          ? input
-          : typeof record["expression"] === "string"
-            ? record["expression"]
-            : typeof record["sum"] === "string"
-              ? record["sum"]
-              : typeof record["query"] === "string"
-                ? record["query"]
-                : typeof record["input"] === "string"
-                  ? record["input"]
-                  : "";
-      if (!expr.trim()) {
-        return {
-          ok: false,
-          result: 'Tool "calculate" requires a non-empty "expression".',
-          explicitKind: "failed",
-        };
-      }
-      try {
-        const formatted = calculate(expr, nowFn());
-        const numeric = parseExactFiniteNumber(formatted);
-        const resultValue: number | string = numeric !== null ? numeric : formatted;
-        return {
-          ok: true,
-          result: resultValue,
-          target: expr.trim(),
-          receipt: makeToolReceipt(turnId, sessionId, cleanName, expr.trim(), resultValue),
-          explicitKind: "verified_complete",
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          result: withoutSecrets(err instanceof Error ? err.message : String(err)),
-          target: expr.trim(),
-          explicitKind: "failed",
-        };
-      }
-    }
-
-    // 2. Real local clock (`src/core/clock.ts`)
-    if (
-      cleanName === "get_time" ||
-      cleanName === "current_time" ||
-      cleanName === "clock" ||
-      cleanName === "time"
-    ) {
-      const d = nowFn();
-      const line = clockLine(d);
-      const payload = {
-        clock: line,
-        iso: d.toISOString(),
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-        summary: line,
-      };
-      return {
-        ok: true,
-        result: payload,
-        target: "system-clock",
-        receipt: makeToolReceipt(turnId, sessionId, cleanName, input, payload),
-        explicitKind: "verified_complete",
-      };
-    }
-
-    // 3. Real local host telemetry (`src/core/status.ts`)
-    if (cleanName === "ship_status" || cleanName === "get_status" || cleanName === "system_status") {
-      const status = await readShipStatus();
-      if (signal.aborted) {
-        return { ok: false, result: "Aborted by barge-in.", explicitKind: "cancelled" };
-      }
-      const summary = describeShipStatus(status);
-      const payload = { summary, status };
-      return {
-        ok: true,
-        result: payload,
-        target: "local-host",
-        receipt: makeToolReceipt(turnId, sessionId, cleanName, input, summary),
-        explicitKind: "verified_complete",
-      };
-    }
-
-    // 4. Workspace-confined read-only file inspection (fails closed outside workspace & on sensitive paths!)
-    if (cleanName === "read_file" || cleanName === "list_dir" || cleanName === "search_files") {
-      const rawWorkspace = deps.getWorkspaceDir?.()?.trim();
-      if (!rawWorkspace) {
-        return {
-          ok: false,
-          result: `Tool "${cleanName}" requires an active workspace directory.`,
-          explicitKind: "failed",
-        };
-      }
-      const workspaceRoot = canonicalSync(resolve(rawWorkspace));
-      const rawTarget =
-        typeof input === "string"
-          ? input
-          : typeof record["path"] === "string"
-            ? record["path"]
-            : typeof record["dir"] === "string"
-              ? record["dir"]
-              : "";
-
-      if (cleanName === "search_files") {
-        const query =
-          typeof record["query"] === "string"
-            ? record["query"]
-            : typeof record["pattern"] === "string"
-              ? record["pattern"]
-              : rawTarget;
-        const matches = await safeSearchWorkspace(workspaceRoot, query.trim());
-        const payload = {
-          query: query.trim(),
-          matches,
-          summary: `Found ${matches.length} workspace file(s) matching "${query.trim() || "*"}".`,
-        };
-        return {
-          ok: true,
-          result: payload,
-          target: query.trim() || ".",
-          receipt: makeToolReceipt(turnId, sessionId, cleanName, query.trim(), matches),
-          explicitKind: "verified_complete",
-        };
-      }
-
-      if (cleanName === "read_file" && !rawTarget.trim()) {
-        return {
-          ok: false,
-          result: 'Tool "read_file" requires a non-empty workspace "path".',
-          explicitKind: "failed",
-        };
-      }
-
-      const resolvedTarget = canonicalSync(resolve(workspaceRoot, rawTarget.trim() || "."));
-      if (!isInside(resolvedTarget, workspaceRoot)) {
-        return {
-          ok: false,
-          result: `Refused "${cleanName}": target path is outside the active workspace.`,
-          target: rawTarget.trim(),
-          explicitKind: "failed",
-        };
-      }
-      if (isSensitivePath(resolvedTarget) || isPrivatePath(resolvedTarget, { workspace: workspaceRoot })) {
-        return {
-          ok: false,
-          result: `Refused "${cleanName}": target path is a sensitive or private file requiring explicit user approval.`,
-          target: rawTarget.trim(),
-          explicitKind: "failed",
-        };
-      }
-
-      if (cleanName === "list_dir") {
-        try {
-          const entries = await readdir(resolvedTarget, { withFileTypes: true });
-          const safeNames = entries
-            .filter((entry) => {
-              const child = resolve(resolvedTarget, entry.name);
-              return (
-                !isSensitivePath(child) && !isPrivatePath(child, { workspace: workspaceRoot })
-              );
-            })
-            .map((entry) => (entry.isDirectory() ? `${entry.name}/` : entry.name))
-            .sort();
-          const relTarget = relative(workspaceRoot, resolvedTarget).replace(/\\/g, "/") || ".";
-          const payload = {
-            path: relTarget,
-            entries: safeNames,
-            summary: `Listed ${safeNames.length} entries in ${relTarget}.`,
-          };
-          return {
-            ok: true,
-            result: payload,
-            target: relTarget,
-            receipt: makeToolReceipt(turnId, sessionId, cleanName, relTarget, safeNames),
-            explicitKind: "verified_complete",
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            result: withoutSecrets(err instanceof Error ? err.message : String(err)),
-            target: rawTarget.trim(),
-            explicitKind: "failed",
-          };
-        }
-      }
-
-      // read_file
-      try {
-        const info = await stat(resolvedTarget);
-        if (!info.isFile()) {
-          return {
-            ok: false,
-            result: `Refused "read_file": "${rawTarget.trim()}" is not a regular file.`,
-            target: rawTarget.trim(),
-            explicitKind: "failed",
-          };
-        }
-        if (info.size > MAX_READ_FILE_BYTES) {
-          return {
-            ok: false,
-            result: `Refused "read_file": file exceeds ${MAX_READ_FILE_BYTES} byte limit.`,
-            target: rawTarget.trim(),
-            explicitKind: "failed",
-          };
-        }
-        const content = withoutSecrets(await readFile(resolvedTarget, "utf8"));
-        const relTarget = relative(workspaceRoot, resolvedTarget).replace(/\\/g, "/");
-        return {
-          ok: true,
-          result: content,
-          target: relTarget,
-          receipt: makeToolReceipt(turnId, sessionId, cleanName, relTarget, content),
-          explicitKind: "verified_complete",
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          result: withoutSecrets(err instanceof Error ? err.message : String(err)),
-          target: rawTarget.trim(),
-          explicitKind: "failed",
-        };
-      }
-    }
-
-    // 5. Live injected read-only service handlers (calendar, episodic memory, build status, active window)
-    const customHandler = deps.handlers?.[cleanName] ?? deps.handlers?.[toolName];
-    if (typeof customHandler === "function") {
-      try {
-        const value = await customHandler(record, { turnId, sessionId, signal });
-        if (signal.aborted) {
-          return { ok: false, result: "Aborted by barge-in.", explicitKind: "cancelled" };
-        }
-        return {
-          ok: true,
-          result: value,
-          target: cleanName,
-          receipt: makeToolReceipt(turnId, sessionId, cleanName, record, value),
-          explicitKind: "verified_complete",
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          result: withoutSecrets(err instanceof Error ? err.message : String(err)),
-          target: cleanName,
-          explicitKind: "failed",
-        };
-      }
-    }
-
-    // 6. Fail closed on any unregistered or mutating/privileged tool!
-    return {
-      ok: false,
-      result: `Tool "${toolName}" is not registered for autonomous System-2 delegated execution.`,
-      target: toolName,
-      explicitKind: "failed",
-    };
-  };
+  return buildProductionTalkerReasonerExecutor(deps);
 }
 
 // --- Automatic Spoken Talker–Reasoner Intent Detection (P1-4a) ------------
