@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T16:26:28.754Z",
-  "attestedCommit": "a160b40fc1d827c6e978f5a15ca8b29c3a9da68f",
+  "generatedAt": "2026-12-22T16:49:12.222Z",
+  "attestedCommit": "5509c0409ae521d72dbed9e7372ee3ed8f35d0c1",
   "tierCounts": {
     "A": 84,
     "B": 99,
@@ -3813,14 +3813,14 @@
       "claimId": "CLM-168",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "a160b40fc1d827c6e978f5a15ca8b29c3a9da68f",
-      "attestedAt": "2026-12-22T16:26:28.754Z",
+      "attestedCommit": "5509c0409ae521d72dbed9e7372ee3ed8f35d0c1",
+      "attestedAt": "2026-12-22T16:49:12.222Z",
       "rowDigest": "e980acd5e3f44efe676bf50daead7cb186f9c2c3fa0ea6a561ac3d98f1545570",
       "citedFiles": {
         "formal/attestations/wasm-plugins-v2-formal-attestations.json": "1e2cea57bc9104ea2fcfe356ef307433f87a8b93530b7dd60d502be4611638d7",
         "formal/quint/a2a_trust_transitions.qnt": "560ae1f481204c10011eb49742767bec0be934d66613258c46de2cd3ef65e899",
         "scripts/v64-a2a-worker-node.ts": "54d0664559317c218a419d4e1c83f73b9c64eba66e60e22edbc530898c0b8c6e",
-        "src/core/a2aFleetOrchestrator.ts": "6dff28b11eaefa191f0dc251b46bf8f29940c412d327fadfbb8d88aa04876ee2",
+        "src/core/a2aFleetOrchestrator.ts": "876243cf733ce5433e23b36b28a019492f5fe83fece4b96e134a2397bc1e93c5",
         "src/daemon/handlers/a2aFleetHandlers.ts": "1481ff59cf1bdba9f5341d9ea078b1c40e8f9aaf460e54d1a514abbe49d7db1b",
         "src/daemon/handlers/v5RuntimeWiring.ts": "1fcaca19599f310d3c992fa5bb603fdd76dbb166f5cd0a248dc891ed5b2e0997",
         "src/daemon/runtime.ts": "e12dce6db772f2f29fce4415a198d351a34764eb76b03d99654b96fc4e17161e",
@@ -3837,7 +3837,7 @@
         "tests/runtimeWiringContract.test.ts": "55fc4eaec0024314198e952985fc9fa3ff7987595942d18813e5dd15530ed482",
         "tests/v64A2aFleetLive.test.ts": "705a74cb5136d6a65cd75644a49499d4eb615a12dd4970abd0f78508e38b6bd7"
       },
-      "attestationDigest": "39c2114421a7c6b08611e3a6f00e33f23b241c384a628b608ea5cc3abef85b7a"
+      "attestationDigest": "a740c9c786bcef24d8e870cf47d8f5b00a83c7e7939d677e885496a8d6b6ac07"
     },
     "CLM-169": {
       "claimId": "CLM-169",
