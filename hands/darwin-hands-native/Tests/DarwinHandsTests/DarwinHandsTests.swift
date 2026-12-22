@@ -774,6 +774,21 @@ final class DarwinHandsTests: XCTestCase {
         )
         XCTAssertEqual(pt.x, 1280)
         XCTAssertEqual(pt.y, 360)
+        let negOriginPt = try MacAccessibility.clampPointerPoint(
+            x: 0.25,
+            y: 0.5,
+            normalized: true,
+            originX: -1920,
+            originY: -120,
+            width: 3840,
+            height: 1200
+        )
+        XCTAssertEqual(negOriginPt.x, -960)
+        XCTAssertEqual(negOriginPt.y, 480)
+        XCTAssertEqual(MacAccessibility.resolveScrollWheelDelta(notches: 3), -3)
+        XCTAssertEqual(MacAccessibility.resolveScrollWheelDelta(notches: -3), 3)
+        XCTAssertEqual(MacAccessibility.resolveScrollWheelDelta(notches: 0), 0)
+        XCTAssertEqual(MacAccessibility.resolveScrollWheelDelta(notches: 100), -40)
         XCTAssertThrowsError(
             try MacAccessibility.clampPointerPoint(
                 x: Double.nan,

@@ -514,9 +514,10 @@ export class Learner {
     this.timer.unref();
   }
 
-  /** Forgets the journal without writing it up. */
+  /** Forgets the journal without writing it up, waiting for any in-flight reflection first. */
   async clear(): Promise<void> {
     this.busy();
+    await this.running?.catch(() => undefined);
     this.turns = [];
     await this.persist();
   }

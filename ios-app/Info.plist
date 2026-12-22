@@ -32,6 +32,11 @@
   </array>
   <key>LSRequiresIPhoneOS</key>
   <true/>
+  <key>NSAppTransportSecurity</key>
+  <dict>
+    <key>NSAllowsLocalNetworking</key>
+    <true/>
+  </dict>
   <key>NSLocalNetworkUsageDescription</key>
   <string>Discover and connect to your Astra Navi Desktop companion on your home Wi-Fi network.</string>
   <key>NSBonjourServices</key>

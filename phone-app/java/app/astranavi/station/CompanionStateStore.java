@@ -84,7 +84,7 @@ final class CompanionStateStore {
     static final String KEY_PRESENCE_PENDING_STATE = "presence_pending_state";
     static final String KEY_PRESENCE_PENDING_SINCE = "presence_pending_since";
 
-    static final long DEFAULT_PRESENCE_DEBOUNCE_MS = 15_000L;
+    static final long DEFAULT_PRESENCE_DEBOUNCE_MS = 30_000L;
 
     static final class OfflineContextSummary {
         final String activeObjectiveTitle;

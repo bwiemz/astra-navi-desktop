@@ -858,8 +858,9 @@ export const ConfigSchema = z.object({
         .object({
           enabled: z.boolean().default(false),
           baseUrl: z.string().max(300).default("https://api.anthropic.com"),
-          model: z.string().max(200).default("claude-sonnet-4-5"),
+          model: z.string().max(200).default("claude-sonnet-4-6"),
           apiKey: z.string().max(400).default(""),
+          claude45Migrated: z.boolean().optional(),
         })
         .prefault({}),
       gemini: z
@@ -1138,6 +1139,8 @@ export const ConfigSchema = z.object({
     .prefault({}),
   /** Opt-in passive OS context episodes (`S-2b`): strictly local-only and OFF by default. */
   passiveEpisodes: z.boolean().default(false),
+  /** Opt-in auto-lock when paired phone presence transitions to `away` (OFF by default). */
+  presenceLockOnAway: z.boolean().default(false),
   /** Optional local quiet hours suppressing proactive nudges (`S-3`). */
   quietHours: z
     .object({
@@ -1406,7 +1409,14 @@ export type Config = z.infer<typeof ConfigSchema>;
 /** The settings of a new install: those of this version, with nothing to migrate. */
 function newConfig(): Config {
   const defaults = ConfigSchema.parse({});
-  return { ...defaults, offline: { ...defaults.offline, autoDetectDefaultOff: true } };
+  return {
+    ...defaults,
+    offline: { ...defaults.offline, autoDetectDefaultOff: true },
+    providers: {
+      ...defaults.providers,
+      anthropic: { ...defaults.providers.anthropic, claude45Migrated: true },
+    },
+  };
 }
 
 /** A new install's settings in memory: `newConfig()`, with nothing left for a later load to migrate. */
@@ -1693,6 +1703,56 @@ export class ConfigStore {
     if (this.current.offline.autoDetectDefaultOff !== true) {
       await this.update({
         offline: { ...this.current.offline, autoDetect: false, autoDetectDefaultOff: true },
+      });
+    }
+    // ONE-TIME: retired Claude 4.5 model IDs in pre-existing configs upgrade once to 4.6.
+    // A subsequent explicit edit by the user is preserved untouched.
+    const anthropicCfg = this.current.providers.anthropic;
+    if (anthropicCfg.claude45Migrated !== true) {
+      const migrateClaude45 = (modelId: string): string => {
+        const trimmed = modelId.trim();
+        if (/^claude-sonnet-4-5(?:$|[-.])/i.test(trimmed)) return "claude-sonnet-4-6";
+        if (/^claude-opus-4-5(?:$|[-.])/i.test(trimmed)) return "claude-opus-4-6";
+        return modelId;
+      };
+      const nextModel = migrateClaude45(anthropicCfg.model);
+      let bindingsChanged = false;
+      const nextBindings = Object.fromEntries(
+        Object.entries(this.current.routing.bindings).map(([k, b]) => {
+          if (b.provider !== "anthropic") return [k, b];
+          const upgraded = migrateClaude45(b.modelId);
+          if (upgraded !== b.modelId) bindingsChanged = true;
+          return [k, upgraded !== b.modelId ? { ...b, modelId: upgraded } : b];
+        }),
+      );
+      const prevCascade = this.current.routing.cascadeTarget;
+      const nextCascade =
+        prevCascade && prevCascade.provider === "anthropic"
+          ? (() => {
+              const upgraded = migrateClaude45(prevCascade.modelId);
+              return upgraded !== prevCascade.modelId
+                ? { ...prevCascade, modelId: upgraded }
+                : prevCascade;
+            })()
+          : prevCascade;
+      await this.update({
+        ...(bindingsChanged || nextCascade !== prevCascade
+          ? {
+              routing: {
+                ...this.current.routing,
+                ...(bindingsChanged ? { bindings: nextBindings } : {}),
+                ...(nextCascade !== prevCascade ? { cascadeTarget: nextCascade } : {}),
+              },
+            }
+          : {}),
+        providers: {
+          ...this.current.providers,
+          anthropic: {
+            ...anthropicCfg,
+            model: nextModel,
+            claude45Migrated: true,
+          },
+        },
       });
     }
   }

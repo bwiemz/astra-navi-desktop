@@ -13,6 +13,7 @@ import type { HostRamKvTierManager } from "./hostRamKvTiering.ts";
 import type { InterruptionTelemetryStore } from "./interruptionTelemetry.ts";
 import type { LessonsStore } from "./lessons.ts";
 import type { MemoryStore } from "./memory.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { digestErasureIdentifier, type MemoryOsStore } from "./memoryOs.ts";
 import type { PeerStateSyncEngine, SignedErasureTombstone } from "./peerSync.ts";
 import type { ProjectKnowledgeGraphStore } from "./projectKnowledgeGraph.ts";
@@ -417,6 +418,29 @@ export interface ErasureCascadeExecutionResult {
   readonly purgedVcrPaths: readonly string[];
 }
 
+export interface ErasurePreviewExcerpt {
+  readonly surface: "memory" | "episode" | "turn" | "memory_os" | "vcr" | "eval_log";
+  readonly id: string;
+  readonly snippet: string;
+}
+
+export interface ErasureCascadePreviewResult {
+  readonly targetIds: readonly string[];
+  readonly matchTokens: readonly string[];
+  readonly compartmentId: string | null;
+  readonly counts: {
+    readonly memoryFacts: number;
+    readonly memoryEdges: number;
+    readonly episodes: number;
+    readonly turns: number;
+    readonly memoryOsNodes: number;
+    readonly vcrCassettes: number;
+    readonly evalLogLines: number;
+    readonly totalMatches: number;
+  };
+  readonly excerpts: readonly ErasurePreviewExcerpt[];
+}
+
 // ─── CoW / Filesystem Snapshot Detection Hook (Surface 7) ─────────────────────
 
 const COW_FS_TYPES: ReadonlySet<string> = new Set(["btrfs", "zfs", "apfs", "bcachefs"]);
@@ -762,10 +786,8 @@ async function purgeTargetedVcrCassettes(
   }
 
   // Step 2: Content-aware targeted zero-overwrite + unlink for any cassette referencing erased IDs/tokens.
-  const needles = options.matchNeedles
-    .map((n) => n.trim().toLowerCase())
-    .filter((n) => n.length >= 3);
-  if (needles.length === 0 || !existsSync(vcrDir)) {
+  const matcher = compileErasureTokenMatcher(options.matchNeedles);
+  if (matcher.tokens.length === 0 || !existsSync(vcrDir)) {
     return { purgedCount: purgedPaths.length, purgedPaths, skippedCount };
   }
 
@@ -796,8 +818,7 @@ async function purgeTargetedVcrCassettes(
     } catch {
       text = raw.toString("utf8");
     }
-    const lower = text.toLowerCase();
-    if (needles.some((needle) => lower.includes(needle))) {
+    if (matcher.matches(text)) {
       try {
         await writeFile(fullPath, Buffer.alloc(raw.length, 0));
       } catch {
@@ -817,10 +838,8 @@ async function scrubEvalLogFiles(
   paths: readonly string[],
   matchNeedles: readonly string[],
 ): Promise<{ scrubbedFiles: number; scrubbedLines: number }> {
-  const needles = matchNeedles
-    .map((n) => n.trim().toLowerCase())
-    .filter((n) => n.length >= 3);
-  if (paths.length === 0 || needles.length === 0) {
+  const matcher = compileErasureTokenMatcher(matchNeedles);
+  if (paths.length === 0 || matcher.tokens.length === 0) {
     return { scrubbedFiles: 0, scrubbedLines: 0 };
   }
   let scrubbedFiles = 0;
@@ -844,8 +863,7 @@ async function scrubEvalLogFiles(
     const kept: string[] = [];
     let removedHere = 0;
     for (const line of lines) {
-      const lower = line.toLowerCase();
-      if (line.length > 0 && needles.some((needle) => lower.includes(needle))) {
+      if (line.length > 0 && matcher.matches(line)) {
         removedHere += 1;
       } else {
         kept.push(line);
@@ -859,6 +877,217 @@ async function scrubEvalLogFiles(
     }
   }
   return { scrubbedFiles, scrubbedLines };
+}
+
+/**
+ * Read-only preview of what `executeCryptographicErasure` would remove for the given criteria.
+ * Uses the exact same whole-term matching rules without deleting, zeroing, or issuing receipts.
+ */
+export async function previewCryptographicErasure(input: {
+  readonly targetIds?: readonly string[];
+  readonly compartmentId?: string;
+  readonly projectId?: string;
+  readonly matchTokens?: readonly string[];
+  readonly surfaces: Pick<
+    ErasureCascadeSurfaces,
+    "memoryStore" | "herStore" | "memoryOs" | "vcrDir" | "evalLogPaths"
+  >;
+}): Promise<ErasureCascadePreviewResult> {
+  const initialTargetIds = [
+    ...new Set((input.targetIds ?? []).map((id) => id.trim()).filter(Boolean)),
+  ];
+  const compartmentId = input.compartmentId?.trim() || undefined;
+  const projectId = input.projectId?.trim() || undefined;
+  const rawMatchTokens = [
+    ...new Set([
+      ...(input.matchTokens ?? []).map((t) => t.trim()).filter(Boolean),
+      ...(projectId ? [projectId] : []),
+    ]),
+  ];
+  const matcher = compileErasureTokenMatcher(rawMatchTokens);
+  const expandedIds = new Set<string>(initialTargetIds);
+  if (projectId) expandedIds.add(projectId);
+
+  const excerpts: ErasurePreviewExcerpt[] = [];
+  const pushExcerpt = (item: ErasurePreviewExcerpt): void => {
+    if (excerpts.length < 5) excerpts.push(item);
+  };
+
+  let memoryOsNodes = 0;
+  if (input.surfaces.memoryOs) {
+    if (compartmentId) {
+      const compIds = await input.surfaces.memoryOs.listIdsInCompartment(compartmentId);
+      for (const id of compIds) expandedIds.add(id);
+    }
+    if (expandedIds.size > 0 || rawMatchTokens.length > 0) {
+      const preview = await input.surfaces.memoryOs.previewProvenanceSubgraph(
+        [...expandedIds],
+        rawMatchTokens,
+      );
+      memoryOsNodes = preview.nodeCount;
+      for (const id of preview.nodeIds) expandedIds.add(id);
+      for (const ex of preview.excerpts) {
+        pushExcerpt({ surface: "memory_os", id: ex.id, snippet: ex.snippet });
+      }
+    }
+  }
+
+  const allCascadeIds = [...expandedIds];
+  const allMatchNeedles = [
+    ...new Set([
+      ...allCascadeIds,
+      ...(compartmentId ? [compartmentId] : []),
+      ...rawMatchTokens,
+    ]),
+  ];
+  const allMatcher = compileErasureTokenMatcher(allMatchNeedles);
+
+  let memoryFacts = 0;
+  let memoryEdges = 0;
+  let turns = 0;
+  if (input.surfaces.memoryStore) {
+    const memPreview = input.surfaces.memoryStore.previewForErasureCascade({
+      targetIds: allCascadeIds,
+      ...(compartmentId ? { compartmentId } : {}),
+      matchTokens: allMatchNeedles,
+    });
+    memoryFacts = memPreview.memoryCount;
+    memoryEdges = memPreview.edgeCount;
+    turns = memPreview.turnCount;
+    for (const ex of memPreview.excerpts) {
+      pushExcerpt(ex);
+    }
+  }
+
+  let episodes = 0;
+  if (input.surfaces.herStore && input.surfaces.herStore.isOpen) {
+    const db = input.surfaces.herStore;
+    const enc = db.getEncryptedStore();
+    if (db.hasTable("episodes") && matcher.tokens.length > 0) {
+      const rows = db.all<{ id: number; summary: string }>("SELECT id, summary FROM episodes");
+      for (const row of rows) {
+        let plainSummary = "";
+        if (typeof row.summary === "string" && row.summary.startsWith("enc:v1:")) {
+          if (!enc) continue;
+          try {
+            plainSummary = enc.openSealedField(row.summary, `ep:${row.id}:summary`);
+          } catch {
+            continue;
+          }
+        } else if (typeof row.summary === "string") {
+          plainSummary = row.summary;
+        }
+        if (plainSummary && matcher.matches(plainSummary)) {
+          episodes += 1;
+          pushExcerpt({
+            surface: "episode",
+            id: `episode:${row.id}`,
+            snippet: withoutSecrets(plainSummary.replace(/\s+/g, " ").trim()).slice(0, 120),
+          });
+        }
+      }
+    }
+    if (!input.surfaces.memoryStore && db.hasTable("turns") && matcher.tokens.length > 0) {
+      const turnRows = db.all<{ id: number; said: string; reply: string }>(
+        "SELECT id, said, reply FROM turns",
+      );
+      const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
+        if (typeof raw !== "string" || !raw) return "";
+        if (raw.startsWith("enc:v1:")) {
+          if (!enc) return "";
+          try {
+            return enc.openTurnField(raw, id, col);
+          } catch {
+            return "";
+          }
+        }
+        return raw;
+      };
+      for (const row of turnRows) {
+        const said = openTurnCol(row.said, row.id, "said");
+        const reply = openTurnCol(row.reply, row.id, "reply");
+        const hay = `${said} ${reply}`;
+        if (hay.trim() && matcher.matches(hay)) {
+          turns += 1;
+          pushExcerpt({
+            surface: "turn",
+            id: `turn:${row.id}`,
+            snippet: withoutSecrets((said || reply).replace(/\s+/g, " ").trim()).slice(0, 120),
+          });
+        }
+      }
+    }
+  }
+
+  let vcrCassettes = 0;
+  if (input.surfaces.vcrDir && allMatcher.tokens.length > 0 && existsSync(input.surfaces.vcrDir)) {
+    const entries = await readdir(input.surfaces.vcrDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      if (
+        !entry.name.endsWith(SESSION_VCR_EXTENSION) &&
+        !entry.name.endsWith(SESSION_VCR_GZ_EXTENSION)
+      ) {
+        continue;
+      }
+      const fullPath = join(input.surfaces.vcrDir, entry.name);
+      try {
+        const raw = await readFile(fullPath);
+        const isGz =
+          entry.name.endsWith(".gz") || (raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b);
+        const text = isGz
+          ? gunzipSync(raw, { maxOutputLength: MAX_VCR_UNCOMPRESSED_BYTES }).toString("utf8")
+          : raw.toString("utf8");
+        if (allMatcher.matches(text)) {
+          vcrCassettes += 1;
+          pushExcerpt({ surface: "vcr", id: entry.name, snippet: `VCR cassette ${entry.name}` });
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  let evalLogLines = 0;
+  if (input.surfaces.evalLogPaths && allMatcher.tokens.length > 0) {
+    for (const filePath of input.surfaces.evalLogPaths) {
+      try {
+        const st = await lstat(filePath);
+        if (!st.isFile() || st.isSymbolicLink()) continue;
+        const raw = await readFile(filePath, "utf8");
+        for (const line of raw.split(/\r?\n/)) {
+          if (line.length > 0 && allMatcher.matches(line)) {
+            evalLogLines += 1;
+            pushExcerpt({
+              surface: "eval_log",
+              id: filePath,
+              snippet: withoutSecrets(line.replace(/\s+/g, " ").trim()).slice(0, 120),
+            });
+          }
+        }
+      } catch {
+        continue;
+      }
+    }
+  }
+
+  const totalMatches = memoryFacts + memoryEdges + episodes + turns + memoryOsNodes + vcrCassettes + evalLogLines;
+  return {
+    targetIds: initialTargetIds,
+    matchTokens: [...matcher.tokens],
+    compartmentId: compartmentId ?? null,
+    counts: {
+      memoryFacts,
+      memoryEdges,
+      episodes,
+      turns,
+      memoryOsNodes,
+      vcrCassettes,
+      evalLogLines,
+      totalMatches,
+    },
+    excerpts,
+  };
 }
 
 // ─── Main Widened 7-Surface Cryptographic Erasure Cascade ─────────────────────
@@ -1044,12 +1273,66 @@ export async function executeCryptographicErasure(
         }
       }
       if (hasEpisodes && matchTokens.length > 0) {
-        const lowered = matchTokens.map((t) => t.toLowerCase()).filter((t) => t.length >= 3);
-        const rows = db.all<{ id: number; summary: string }>("SELECT id, summary FROM episodes");
-        for (const row of rows) {
-          const lower = row.summary.toLowerCase();
-          if (lowered.some((tok) => lower.includes(tok))) {
-            db.run("DELETE FROM episodes WHERE id = ?", row.id);
+        const enc = db.getEncryptedStore();
+        const hasEpisodeFeedback = db.hasTable("episode_feedback");
+        const hasEpisodeContexts = db.hasTable("episode_contexts");
+        const hasEpisodeWords = db.hasTable("episode_words");
+        const episodeMatcher = compileErasureTokenMatcher(matchTokens);
+        if (episodeMatcher.tokens.length > 0) {
+          const rows = db.all<{ id: number; summary: string }>("SELECT id, summary FROM episodes");
+          for (const row of rows) {
+            let plainSummary = "";
+            if (typeof row.summary === "string" && row.summary.startsWith("enc:v1:")) {
+              if (!enc) continue;
+              try {
+                plainSummary = enc.openSealedField(row.summary, `ep:${row.id}:summary`);
+              } catch {
+                continue;
+              }
+            } else if (typeof row.summary === "string") {
+              plainSummary = row.summary;
+            }
+            if (plainSummary && episodeMatcher.matches(plainSummary)) {
+              db.run("DELETE FROM episodes WHERE id = ?", row.id);
+              if (hasEpisodeFeedback) {
+                db.run("DELETE FROM episode_feedback WHERE episode_id = ?", row.id);
+              }
+              if (hasEpisodeContexts) {
+                db.run("DELETE FROM episode_contexts WHERE episode_id = ?", row.id);
+              }
+              if (hasEpisodeWords) {
+                db.run("DELETE FROM episode_words WHERE episode_id = ?", row.id);
+              }
+            }
+          }
+        }
+      }
+      if (db.hasTable("turns") && matchTokens.length > 0) {
+        const enc = db.getEncryptedStore();
+        const hasTurnWords = db.hasTable("turn_words");
+        const turnMatcher = compileErasureTokenMatcher(matchTokens);
+        if (turnMatcher.tokens.length > 0) {
+          const turnRows = db.all<{ id: number; said: string; reply: string }>(
+            "SELECT id, said, reply FROM turns",
+          );
+          const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
+            if (typeof raw !== "string" || !raw) return "";
+            if (raw.startsWith("enc:v1:")) {
+              if (!enc) return "";
+              try {
+                return enc.openTurnField(raw, id, col);
+              } catch {
+                return "";
+              }
+            }
+            return raw;
+          };
+          for (const row of turnRows) {
+            const hay = `${openTurnCol(row.said, row.id, "said")} ${openTurnCol(row.reply, row.id, "reply")}`;
+            if (hay.trim() && turnMatcher.matches(hay)) {
+              db.run("DELETE FROM turns WHERE id = ?", row.id);
+              if (hasTurnWords) db.run("DELETE FROM turn_words WHERE rowid = ?", row.id);
+            }
           }
         }
       }

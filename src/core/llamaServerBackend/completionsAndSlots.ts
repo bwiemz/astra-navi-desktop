@@ -64,6 +64,23 @@ export interface CompletionsAndSlotsHost {
   ): Promise<Response>;
   beginActiveTurn(kind?: "chat" | "stateless"): void;
   endActiveTurn(kind?: "chat" | "stateless"): void;
+  runInActiveTurn?<T>(kind: "chat" | "stateless", fn: () => Promise<T>): Promise<T>;
+}
+
+async function runHostActiveTurn<T>(
+  host: Pick<CompletionsAndSlotsHost, "beginActiveTurn" | "endActiveTurn" | "runInActiveTurn">,
+  kind: "chat" | "stateless",
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (typeof host.runInActiveTurn === "function") {
+    return host.runInActiveTurn(kind, fn);
+  }
+  host.beginActiveTurn(kind);
+  try {
+    return await fn();
+  } finally {
+    host.endActiveTurn(kind);
+  }
 }
 
 /**
@@ -99,34 +116,33 @@ export async function runManagedStatelessVerifier(
     max_tokens: 96,
     stream: false,
   };
-  host.beginActiveTurn("stateless");
-  try {
-    const res = await host.postChatCompletion(conn, body, input.signal, "application/json", {
-      enableThinking: false,
-      slotId,
-      cachePrompt: false,
-    });
-    const data = (await res.json()) as {
-      choices?: { message?: { content?: string | null } }[];
-    };
-    const raw = stripThinkingBlocks(data.choices?.[0]?.message?.content ?? "");
-    const parsed = parseStatelessVerifierResult(raw);
-    return {
-      ...parsed,
-      slotId,
-      ms: Math.round(performance.now() - startedAt),
-    };
-  } catch (err) {
-    return {
-      pass: true,
-      score: 0.75,
-      issue: `verifier-skipped:${err instanceof Error ? err.message.slice(0, 80) : "error"}`,
-      slotId,
-      ms: Math.round(performance.now() - startedAt),
-    };
-  } finally {
-    host.endActiveTurn("stateless");
-  }
+  return runHostActiveTurn(host, "stateless", async () => {
+    try {
+      const res = await host.postChatCompletion(conn, body, input.signal, "application/json", {
+        enableThinking: false,
+        slotId,
+        cachePrompt: false,
+      });
+      const data = (await res.json()) as {
+        choices?: { message?: { content?: string | null } }[];
+      };
+      const raw = stripThinkingBlocks(data.choices?.[0]?.message?.content ?? "");
+      const parsed = parseStatelessVerifierResult(raw);
+      return {
+        ...parsed,
+        slotId,
+        ms: Math.round(performance.now() - startedAt),
+      };
+    } catch (err) {
+      return {
+        pass: true,
+        score: 0.75,
+        issue: `verifier-skipped:${err instanceof Error ? err.message.slice(0, 80) : "error"}`,
+        slotId,
+        ms: Math.round(performance.now() - startedAt),
+      };
+    }
+  });
 }
 
 /** `ProviderAdapter.complete()` over the managed loopback `llama-server` (pinned to slot 0). */
@@ -172,7 +188,7 @@ export async function executeManagedComplete(
   };
 
   host.beginActiveTurn("chat");
-  try {
+  return runHostActiveTurn(host, "chat", async () => {
     const res = await host.postChatCompletion(conn, baseBody, req.signal, "application/json", {
       enableThinking: false,
       slotId: CHAT_SLOT_ID,
@@ -180,6 +196,7 @@ export async function executeManagedComplete(
     });
     const data = (await res.json()) as {
       choices?: {
+        finish_reason?: string | null;
         message?: {
           content?: string | null;
           tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
@@ -187,12 +204,18 @@ export async function executeManagedComplete(
       }[];
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     };
-    const msg = data.choices?.[0]?.message;
+    const firstChoice = data.choices?.[0];
+    const msg = firstChoice?.message;
+    const finishReason =
+      typeof firstChoice?.finish_reason === "string" ? firstChoice.finish_reason : undefined;
+    const truncatedByLength = finishReason === "length";
     const text = stripThinkingBlocks(typeof msg?.content === "string" ? msg.content : "");
     if (text && req.onTextChunk) req.onTextChunk(text);
 
     const toolCalls = Array.isArray(msg?.tool_calls)
-      ? msg.tool_calls.map((c, idx) => {
+      ? msg.tool_calls
+          .filter(() => !truncatedByLength)
+          .map((c, idx) => {
           const wireName = c.function?.name ?? "";
           const realName = nameMap?.wireToReal.get(wireName) ?? wireName;
           let params: Record<string, unknown> = {};
@@ -217,6 +240,8 @@ export async function executeManagedComplete(
       provider: "local-llama",
       modelId,
       locality: "local-loopback",
+      ...(finishReason ? { finishReason } : {}),
+      ...(truncatedByLength ? { truncatedByLength: true } : {}),
       ...(data.usage
         ? {
             usage: {
@@ -228,9 +253,7 @@ export async function executeManagedComplete(
         : {}),
       ...(toolCalls && toolCalls.length > 0 ? { toolCalls } : {}),
     };
-  } finally {
-    host.endActiveTurn("chat");
-  }
+  });
 }
 
 /**
@@ -324,18 +347,18 @@ export async function executeManagedCompleteMultimodal(
     };
   };
 
-  host.beginActiveTurn("stateless");
-  try {
-    return audioPayload
-      ? await withScrubbedOmniAudioPayload(audioPayload, () => executeRequest())
-      : await executeRequest();
-  } finally {
-    // Strictly clear RAM-only audio payload references immediately after request completes.
-    audioPayload?.scrub();
-    scrubMultimodalAudioParts(parts);
-    messages.length = 0;
-    host.endActiveTurn("stateless");
-  }
+  return runHostActiveTurn(host, "stateless", async () => {
+    try {
+      return audioPayload
+        ? await withScrubbedOmniAudioPayload(audioPayload, () => executeRequest())
+        : await executeRequest();
+    } finally {
+      // Strictly clear RAM-only audio payload references immediately after request completes.
+      audioPayload?.scrub();
+      scrubMultimodalAudioParts(parts);
+      messages.length = 0;
+    }
+  });
 }
 
 /**
@@ -436,18 +459,18 @@ export async function executeManagedDescribeImage(
     return cleaned.length > 0 ? cleaned : null;
   };
 
-  host.beginActiveTurn("stateless");
-  try {
-    return audioPayload
-      ? await withScrubbedOmniAudioPayload(audioPayload, () => executeDescribe())
-      : await executeDescribe();
-  } finally {
-    audioPayload?.scrub();
-    if (audioPart) {
-      audioPart.input_audio.data = "";
+  return runHostActiveTurn(host, "stateless", async () => {
+    try {
+      return audioPayload
+        ? await withScrubbedOmniAudioPayload(audioPayload, () => executeDescribe())
+        : await executeDescribe();
+    } finally {
+      audioPayload?.scrub();
+      if (audioPart) {
+        audioPart.input_audio.data = "";
+      }
     }
-    host.endActiveTurn("stateless");
-  }
+  });
 }
 
 /**

@@ -77,6 +77,7 @@ export interface ManagedLlamaChatSessionHost {
   ): Promise<Response>;
   beginActiveTurn(kind?: "chat" | "stateless"): void;
   endActiveTurn(kind?: "chat" | "stateless"): void;
+  runInActiveTurn?<T>(kind: "chat" | "stateless", fn: () => Promise<T>): Promise<T>;
 }
 
 export class ManagedLlamaChatSession implements ChatSessionLike {
@@ -177,6 +178,12 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     let finalAssistantText = "";
     let completedNormally = false;
     let skipHistoryOnFoldFallback = false;
+    let promptError: unknown = null;
+    let currentStepStreamedText = "";
+    const wrappedOnTextChunk = (delta: string): void => {
+      if (delta) currentStepStreamedText += delta;
+      options.onTextChunk?.(delta);
+    };
 
     const appendUserNoteMerging = (
       source: readonly WireMessage[],
@@ -229,13 +236,19 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 : {}),
             }
           : {}),
-        onTextChunk: options.onTextChunk,
+        onTextChunk: wrappedOnTextChunk,
         ...(options.onDeclinedToolStep
-          ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+          ? {
+              onDeclinedToolStep: () => {
+                currentStepStreamedText = "";
+                options.onDeclinedToolStep?.();
+              },
+            }
           : {}),
-        ...(options.onStepTextCommitted
-          ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
-          : {}),
+        onStepTextCommitted: (committedText) => {
+          currentStepStreamedText = "";
+          options.onStepTextCommitted?.(committedText);
+        },
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req) => {
@@ -334,7 +347,9 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
               ? null
               : rawStepThinkingOverride;
           const stepOptionsBase: ManagedLlamaSessionPromptOptions =
-            req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
+            req.maxTokens !== undefined
+              ? { ...options, maxTokens: req.maxTokens, onTextChunk: wrappedOnTextChunk }
+              : { ...options, onTextChunk: wrappedOnTextChunk };
           const stepOptions: ManagedLlamaSessionPromptOptions = stepThinkingOverride
             ? {
                 ...stepOptionsBase,
@@ -596,24 +611,48 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
         loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
     };
 
-    this.backend.beginActiveTurn("chat");
-    try {
-      if (ephemeralAudioPayload) {
-        await withScrubbedOmniAudioPayload(ephemeralAudioPayload, () => runLoop());
-      } else {
-        await runLoop();
+    const executeTurn = async (): Promise<void> => {
+      try {
+        if (ephemeralAudioPayload) {
+          await withScrubbedOmniAudioPayload(ephemeralAudioPayload, () => runLoop());
+        } else {
+          await runLoop();
+        }
+      } catch (err) {
+        promptError = err;
+        throw err;
+      } finally {
+        // Clear RAM-only audio references immediately even when the turn throws or aborts.
+        ephemeralAudioPayload?.scrub();
+        if (ephemeralMultimodalParts) {
+          scrubMultimodalAudioParts(ephemeralMultimodalParts);
+          ephemeralMultimodalParts.length = 0;
+        }
+        if (!completedNormally && !skipHistoryOnFoldFallback && currentStepStreamedText.trim().length > 0) {
+          const lastPart = modelResponseParts.at(-1);
+          if (lastPart !== currentStepStreamedText) {
+            modelResponseParts.push(currentStepStreamedText);
+          }
+        }
+        const preserveFailedExchange = promptError !== null && !options.signal?.aborted;
+        if (
+          (completedNormally && !skipHistoryOnFoldFallback) ||
+          modelResponseParts.length > 0 ||
+          preserveFailedExchange
+        ) {
+          this.history.push(userItem, { type: "model", response: modelResponseParts });
+        }
       }
-    } finally {
-      // Clear RAM-only audio references immediately even when the turn throws or aborts.
-      ephemeralAudioPayload?.scrub();
-      if (ephemeralMultimodalParts) {
-        scrubMultimodalAudioParts(ephemeralMultimodalParts);
-        ephemeralMultimodalParts.length = 0;
+    };
+    if (typeof this.backend.runInActiveTurn === "function") {
+      await this.backend.runInActiveTurn("chat", executeTurn);
+    } else {
+      this.backend.beginActiveTurn("chat");
+      try {
+        await executeTurn();
+      } finally {
+        this.backend.endActiveTurn("chat");
       }
-      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
-        this.history.push(userItem, { type: "model", response: modelResponseParts });
-      }
-      this.backend.endActiveTurn("chat");
     }
 
     return finalAssistantText;
@@ -696,8 +735,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
         : conn.parallelSlots >= 2
           ? STATELESS_SLOT_ID
           : CHAT_SLOT_ID;
-    this.backend.beginActiveTurn("stateless");
-    try {
+    const runDecide = async (): Promise<{ claimed: { value: number } }> => {
       const res = await this.backend.postChatCompletion(
         conn,
         {
@@ -724,6 +762,13 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
         );
       }
       return { claimed: { value: score } };
+    };
+    if (typeof this.backend.runInActiveTurn === "function") {
+      return this.backend.runInActiveTurn("stateless", runDecide);
+    }
+    this.backend.beginActiveTurn("stateless");
+    try {
+      return await runDecide();
     } finally {
       this.backend.endActiveTurn("stateless");
     }

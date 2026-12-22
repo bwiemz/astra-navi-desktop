@@ -209,6 +209,8 @@ export class ReminderStore {
   private timer: NodeJS.Timeout | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private started = false;
+  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
   constructor(
     file: string,
@@ -234,8 +236,22 @@ export class ReminderStore {
     return new Date(this.nowMs());
   }
 
-  /** Loads saved reminders and starts watching the clock. */
-  async start(): Promise<void> {
+  /** Lazily loads saved reminders once so CLI or early-startup writes never overwrite existing entries. */
+  async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    if (!this.loadPromise) {
+      this.loadPromise = this.loadFromDisk()
+        .then(() => {
+          this.loaded = true;
+        })
+        .finally(() => {
+          this.loadPromise = null;
+        });
+    }
+    await this.loadPromise;
+  }
+
+  private async loadFromDisk(): Promise<void> {
     try {
       const text = this.sealed ? await this.sealed.read() : await readFile(this.file, "utf8");
       if (text !== null) {
@@ -254,6 +270,15 @@ export class ReminderStore {
               if (validIds.has(id)) this.dailyTimes.set(id, wall);
             }
           }
+          // Backfill wall-clock anchors for legacy daily reminders written before `dailyTimes`.
+          for (const reminder of this.reminders) {
+            if (!reminder.daily || this.dailyTimes.has(reminder.id)) continue;
+            const d = new Date(Date.parse(reminder.dueAt));
+            if (Number.isFinite(d.getTime())) {
+              const two = (n: number): string => String(n).padStart(2, "0");
+              this.dailyTimes.set(reminder.id, `${two(d.getHours())}:${two(d.getMinutes())}`);
+            }
+          }
         } else {
           // It opened but is not something she can read (damaged, or written by a newer
           // version): she starts with none, and the next save keeps his copy beside the new one.
@@ -264,6 +289,11 @@ export class ReminderStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("[reminders]", error);
     }
+  }
+
+  /** Loads saved reminders and starts watching the clock. */
+  async start(): Promise<void> {
+    await this.ensureLoaded();
     this.started = true;
     this.schedule();
   }
@@ -284,6 +314,7 @@ export class ReminderStore {
   }
 
   async add(text: string, due: Date, daily = false): Promise<Reminder> {
+    await this.ensureLoaded();
     const trimmed = tidyText(text);
     if (!trimmed) throw new Error("A reminder needs to say what it is for.");
     const two = (n: number): string => String(n).padStart(2, "0");
@@ -311,6 +342,7 @@ export class ReminderStore {
   }
 
   async cancel(id: string): Promise<boolean> {
+    await this.ensureLoaded();
     const before = this.reminders.length;
     this.reminders = this.reminders.filter((reminder) => reminder.id !== id);
     if (this.reminders.length === before) return false;
@@ -328,6 +360,7 @@ export class ReminderStore {
     id: string,
     change: { due?: Date; text?: string },
   ): Promise<{ ok: true; reminder: Reminder } | { ok: false; reason: "not-found" | "not-saved" }> {
+    await this.ensureLoaded();
     // A one-off that has fired is gone from the list, so it is not found, never re-added.
     const reminder = this.reminders.find((other) => other.id === id);
     if (!reminder) return { ok: false, reason: "not-found" };
@@ -378,7 +411,12 @@ export class ReminderStore {
         // never permanently shift future occurrences by +1 hour, and jump close to `now`
         // so large forward clock jumps never spin for years.
         const orig = new Date(dueAt);
-        const savedDailyTime = this.dailyTimes.get(reminder.id);
+        let savedDailyTime = this.dailyTimes.get(reminder.id);
+        if (!savedDailyTime && Number.isFinite(orig.getTime())) {
+          const two = (n: number): string => String(n).padStart(2, "0");
+          savedDailyTime = `${two(orig.getHours())}:${two(orig.getMinutes())}`;
+          this.dailyTimes.set(reminder.id, savedDailyTime);
+        }
         const match = savedDailyTime ? /^(\d{2}):(\d{2})$/.exec(savedDailyTime) : null;
         const targetH = match ? Number(match[1]) : orig.getHours();
         const targetM = match ? Number(match[2]) : orig.getMinutes();

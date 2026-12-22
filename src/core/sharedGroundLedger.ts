@@ -27,6 +27,7 @@ import {
   type CmiCandidateDecision,
 } from "./causalMemoryIntervention.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 
 /**
  * Roadmap v9 Phase `v9.1` Track 2 — Inspectable Symbolic Shared-Ground Ledger & Unified
@@ -1013,9 +1014,7 @@ export class SharedGroundLedger {
       this.assertGeneration(gen);
       const db = this.requireDb();
       const targetIdSet = new Set((options.targetIds ?? []).map((id) => id.trim()).filter(Boolean));
-      const tokens = (options.matchTokens ?? [])
-        .map((t) => t.trim().toLowerCase())
-        .filter((t) => t.length >= 2);
+      const tokenMatcher = compileErasureTokenMatcher(options.matchTokens);
       const wipeAll = options.wipeAll === true;
 
       let purgedSharedGroundRows = 0;
@@ -1037,8 +1036,7 @@ export class SharedGroundLedger {
       } else {
         const matchesAny = (haystack: string, id: string): boolean => {
           if (targetIdSet.has(id)) return true;
-          const low = haystack.toLowerCase();
-          return tokens.some((tok) => low.includes(tok));
+          return tokenMatcher.matches(haystack);
         };
 
         const sgRows = db

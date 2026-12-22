@@ -173,6 +173,7 @@ import {
   buildVoiceExtraDeps,
   createDesktopReportsController,
   createDesktopTrayController,
+  createStartupWindowCoordinator,
   dispatchContinuityHandoffOnLock,
   dispatchContinuityWakeOnUnlock,
   disposeDesktopAuxShutdown,
@@ -958,6 +959,7 @@ function resizeWindow(
 }
 
 function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindow {
+  if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
   win32MpoGuard.syncConfiguredMode(config.value.windowMode);
   const solidDocked = win32MpoGuard.effectiveWindowMode() === "solid-docked";
   windowSolidDocked = solidDocked;
@@ -1756,11 +1758,18 @@ async function main(): Promise<void> {
     app.quit();
     return;
   }
+  const startupWindowCoordinator = createStartupWindowCoordinator({
+    hasLiveMainWindow: () => mainWindow !== null && !mainWindow.isDestroyed(),
+    isLockedEncryption: () => lockedEncryptionError !== null,
+    isQuitting: () => quitting,
+    showWindow,
+  });
   registerAppLifecycleGuards({
     isLockedEncryption: () => lockedEncryptionError !== null,
     isQuitting: () => quitting,
     setQuitting: (next) => { quitting = next; },
     showWindow,
+    onSecondInstance: () => startupWindowCoordinator.onSecondInstance(),
   });
   let cleanedUp = false;
   app.on("will-quit", (event) => {
@@ -2393,7 +2402,9 @@ async function main(): Promise<void> {
 
   settings.noteStartAtLogin(await startsAtLogin());
   const smokeFirstWindow = !app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1";
-  createWindow(smokeFirstWindow ? { showOnReady: "hidden" } : undefined);
+  startupWindowCoordinator.markStartupWindowReady(({ forceShow }) => {
+    createWindow(smokeFirstWindow && !forceShow ? { showOnReady: "hidden" } : undefined);
+  });
   await finalizeWindowStartupAndDebugAids({
     config,
     daemon,

@@ -564,9 +564,9 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
       importProfileBackup(dupArchive, targetDir, { allowUnencryptedLegacy: true }),
     ).rejects.toThrow(/Duplicate entry/i);
 
-    // Gzip bomb (>128 MiB uncompressed)
+    // Gzip bomb (>256 MiB envelope JSON uncompressed ceiling)
     const bombArchive = join(dir, "bomb.anprof");
-    await writeFile(bombArchive, gzipSync(Buffer.alloc(130 * 1024 * 1024, 0x20)));
+    await writeFile(bombArchive, gzipSync(Buffer.alloc(260 * 1024 * 1024, 0x20)));
     await expect(importProfileBackup(bombArchive, targetDir)).rejects.toThrow(/decompress/i);
 
     // Unencrypted ASTRANAVI_PROFILE_V1 is rejected by default & symlink target destination refused
@@ -698,7 +698,9 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
       currentVersion: "0.1.0",
       env: {},
       exists: () => false,
-      fetchImpl: vi.fn(async () => new Response("a".repeat(300_000), { status: 200 })) as unknown as typeof fetch,
+      fetchImpl: vi.fn(
+        async () => new Response("a".repeat(4 * 1024 * 1024 + 1), { status: 200 }),
+      ) as unknown as typeof fetch,
     });
     expect(bombRes.status).toBe("error");
     expect(bombRes.reason).toContain("exceeded");

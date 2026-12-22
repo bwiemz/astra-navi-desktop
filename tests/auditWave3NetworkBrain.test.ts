@@ -910,15 +910,23 @@ describe("Wave C1 Brain, Streaming & Scheduler fixes", () => {
       import { resolveWhen } from "./src/core/reminders.ts";
       const s = parseCron("30 1 * * *");
       if ("problem" in s) throw new Error(s.problem);
+      // Before 01:30 EDT on Nov 1 2026 (05:15Z), matches the first occurrence 01:30 EDT (05:30Z).
+      const beforeEdt = nextCronTime(s, new Date("2026-11-01T05:15:00.000Z"));
       // After 01:30 EDT on Nov 1 2026 (05:30Z), must NOT double-fire at 01:30 EST (06:30Z).
       const afterEdt = nextCronTime(s, new Date("2026-11-01T05:30:00.000Z"));
-      // After 01:15 EST on Nov 1 2026 (06:15Z), MUST still match 01:30 EST (06:30Z).
+      // After 01:15 EST on Nov 1 2026 (06:15Z, already past 01:30 EDT), must NOT double-fire at 01:30 EST either.
       const afterEst = nextCronTime(s, new Date("2026-11-01T06:15:00.000Z"));
+      // Wildcard-hour schedule still runs every 15 min through the repeated hour.
+      const every15 = parseCron("*/15 * * * *");
+      if ("problem" in every15) throw new Error(every15.problem);
+      const wildcardEst = nextCronTime(every15, new Date("2026-11-01T06:15:00.000Z"));
       // resolveWhen("1:45") at 01:15 EST (06:15Z) must pick 01:45 EST (06:45Z), not tomorrow.
       const rem = resolveWhen({ at: "1:45" }, new Date("2026-11-01T06:15:00.000Z"));
       console.log(JSON.stringify({
+        beforeEdt: beforeEdt?.toISOString(),
         afterEdt: afterEdt?.toISOString(),
         afterEst: afterEst?.toISOString(),
+        wildcardEst: wildcardEst?.toISOString(),
         rem: rem?.toISOString(),
       }));
     `;
@@ -927,9 +935,17 @@ describe("Wave C1 Brain, Streaming & Scheduler fixes", () => {
       env: { ...process.env, TZ: "America/New_York" },
       encoding: "utf8",
     }).trim();
-    const out = JSON.parse(raw) as { afterEdt: string; afterEst: string; rem: string };
+    const out = JSON.parse(raw) as {
+      beforeEdt: string;
+      afterEdt: string;
+      afterEst: string;
+      wildcardEst: string;
+      rem: string;
+    };
+    expect(out.beforeEdt).toBe("2026-11-01T05:30:00.000Z");
     expect(out.afterEdt).toBe("2026-11-02T06:30:00.000Z");
-    expect(out.afterEst).toBe("2026-11-01T06:30:00.000Z");
+    expect(out.afterEst).toBe("2026-11-02T06:30:00.000Z");
+    expect(out.wildcardEst).toBe("2026-11-01T06:30:00.000Z");
     expect(out.rem).toBe("2026-11-01T06:45:00.000Z");
     // Direct sanity check on exported symbols in current TZ
     const parsed = parseCron("0 9 * * *");

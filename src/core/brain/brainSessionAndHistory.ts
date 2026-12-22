@@ -157,6 +157,8 @@ export function issueBrainSingleTargetDeclassification(
   normalizedTarget?: string;
   expiresAt?: number;
   maxInvocations?: 1;
+  remainingInvocations?: 0 | 1;
+  answeredPendingPermission?: boolean;
   sessionTaintIntact: true;
   error?: string;
 } {
@@ -182,8 +184,13 @@ export function issueBrainSingleTargetDeclassification(
       workspace: brain.deps.environment.workspace,
       ...(brain.deps.privateDirs ? { privateDirs: brain.deps.privateDirs } : {}),
     });
+    let answeredPendingPermission = false;
     if (input.permissionId && brain.pendingPermissions.has(input.permissionId)) {
       brain.answerPermission(input.permissionId, "allow");
+      // Answering the pending prompt IS the single permitted use: exhaust the grant immediately
+      // so a second action on the same target must ask again instead of getting two approvals.
+      brain.capabilityGrants.consume(grant.grantId);
+      answeredPendingPermission = true;
     }
     return {
       ok: true,
@@ -192,6 +199,8 @@ export function issueBrainSingleTargetDeclassification(
       ...(grant.exactTarget ? { normalizedTarget: grant.exactTarget } : {}),
       expiresAt: grant.expiresAt,
       maxInvocations: 1,
+      remainingInvocations: answeredPendingPermission ? 0 : 1,
+      answeredPendingPermission,
       sessionTaintIntact: true,
     };
   } catch (error) {

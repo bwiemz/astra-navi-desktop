@@ -272,6 +272,10 @@ export class OpenAiAdapter implements ProviderAdapter {
       provider: "openai",
       modelId,
       locality: this.locality,
+      ...(typeof firstChoice?.finish_reason === "string"
+        ? { finishReason: firstChoice.finish_reason }
+        : {}),
+      ...(truncatedByLength ? { truncatedByLength: true } : {}),
       ...(data.usage
         ? {
             usage: {

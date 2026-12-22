@@ -136,7 +136,6 @@ export function nextCronTime(schedule: CronSchedule, after: Date): Date | null {
   // Step from a monotonic epoch minute boundary so ambiguous DST fall-back hours never loop backward.
   const startMs = Math.floor(after.getTime() / 60_000) * 60_000 + 60_000;
   const cursor = new Date(startMs);
-  const afterOffset = after.getTimezoneOffset();
   const specificHours = schedule.hours.length < 24;
 
   const limit = new Date(after.getTime());
@@ -195,12 +194,17 @@ export function nextCronTime(schedule: CronSchedule, after: Date): Date | null {
     }
 
     // Fall-back DST guard: for hour-specific schedules (e.g. `30 1 * * *`), skip the second
-    // occurrence of a repeated local hour when `after` was already at or past the first
-    // occurrence (different UTC offset), preventing duplicate daily runs on fall-back day.
+    // occurrence of a repeated local wall-clock time whenever the first occurrence was at or
+    // before `after` — even if `after` already crossed into the post-fall-back UTC offset —
+    // preventing duplicate daily runs on fall-back day.
     if (specificHours) {
       const curOffset = cursor.getTimezoneOffset();
-      const probe = new Date(cursor.getTime() - 60 * 60_000);
-      const offsetDiffMin = curOffset - probe.getTimezoneOffset();
+      let offsetDiffMin = 0;
+      for (const lookbackMin of [60, 30]) {
+        const probe = new Date(cursor.getTime() - lookbackMin * 60_000);
+        const diff = curOffset - probe.getTimezoneOffset();
+        if (diff > offsetDiffMin) offsetDiffMin = diff;
+      }
       if (offsetDiffMin > 0) {
         const firstOccurrence = new Date(cursor.getTime() - offsetDiffMin * 60_000);
         const sameLocalWallTime =
@@ -209,11 +213,7 @@ export function nextCronTime(schedule: CronSchedule, after: Date): Date | null {
           firstOccurrence.getDate() === cursor.getDate() &&
           firstOccurrence.getHours() === cursor.getHours() &&
           firstOccurrence.getMinutes() === cursor.getMinutes();
-        if (
-          sameLocalWallTime &&
-          afterOffset !== curOffset &&
-          firstOccurrence.getTime() <= after.getTime()
-        ) {
+        if (sameLocalWallTime && firstOccurrence.getTime() <= after.getTime()) {
           cursor.setTime(cursor.getTime() + 60_000);
           continue;
         }

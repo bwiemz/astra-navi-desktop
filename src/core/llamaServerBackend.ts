@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -308,6 +309,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private conn: RunningConnection | null = null;
   private runningKey: string | null = null;
   private runningGpuLayers = "99";
+  private readonly activeTurnScope = new AsyncLocalStorage<{ depth: number }>();
+  private reentrantStartDepth = 0;
   private runningMtpEnabled = false;
   private runningCpuMoeLayers: number | null = null;
   private runningParallelSlots = 2;
@@ -445,15 +448,28 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     }
   }
 
-  /** Completes an in-flight turn, wakes any draining `yieldGpu()` waiters, and rearms idle unload. */
+  /** Runs `fn` inside a tracked active-turn scope so re-entrant `ensureStarted()` never self-deadlocks. */
+  async runInActiveTurn<T>(kind: "chat" | "stateless", fn: () => Promise<T>): Promise<T> {
+    const prevDepth = this.activeTurnScope.getStore()?.depth ?? 0;
+    this.beginActiveTurn(kind);
+    try {
+      return await this.activeTurnScope.run({ depth: prevDepth + 1 }, fn);
+    } finally {
+      this.endActiveTurn(kind);
+    }
+  }
+
+  /** Completes an in-flight turn, wakes any draining `yieldGpu()` / re-entrant waiters, and rearms idle unload. */
   endActiveTurn(kind: "chat" | "stateless" = "chat"): void {
     this.activeTurns = Math.max(0, this.activeTurns - 1);
     if (kind === "chat") {
       this.lastChatTurnEndedAtMs = this.now();
     }
-    if (this.activeTurns === 0) {
+    if (this.activeTurnWaiters.length > 0) {
       const waiters = this.activeTurnWaiters.splice(0, this.activeTurnWaiters.length);
       for (const resolveWaiter of waiters) resolveWaiter();
+    }
+    if (this.activeTurns === 0) {
       if (this.deferredYieldOptions && this.child && (!this.opts.gpuBusy || this.opts.gpuBusy() === true)) {
         const pendingYield = this.deferredYieldOptions;
         this.deferredYieldOptions = null;
@@ -1047,26 +1063,50 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       specAutoDisabled: specDisabledForConfig,
     });
 
-    if (this.child && this.conn && this.runningKey === desiredKey) {
+    const ownActiveDepth = this.activeTurnScope.getStore()?.depth ?? 0;
+    if (this.child && this.conn && (this.runningKey === desiredKey || ownActiveDepth > 0)) {
       this.runningLoraIncompatibleReason = loraRejectReason;
       this.scheduleIdleUnload();
       return this.conn;
     }
 
     if (this.starting) {
+      if (ownActiveDepth > 0) {
+        this.reentrantStartDepth += ownActiveDepth;
+        const waiters = this.activeTurnWaiters.splice(0, this.activeTurnWaiters.length);
+        for (const resolveWaiter of waiters) resolveWaiter();
+        try {
+          return await this.starting.wait(signal);
+        } finally {
+          this.reentrantStartDepth = Math.max(0, this.reentrantStartDepth - ownActiveDepth);
+        }
+      }
       return this.starting.wait(signal);
     }
 
     const gen = this.disposeGeneration;
+    if (ownActiveDepth > 0) {
+      this.reentrantStartDepth += ownActiveDepth;
+    }
     const coordinator = new SharedBootCoordinator<RunningConnection>(async (bootSignal) => {
-      while (this.activeTurns > 0 && this.disposeGeneration === gen && !bootSignal.aborted) {
-        await this.waitForActiveTurnsDrain(60_000);
-      }
-      if (this.disposeGeneration !== gen || bootSignal.aborted) {
-        throw new Error("Managed llama-server startup cancelled.");
-      }
-      if (this.child) {
-        await this.stopInternal();
+      try {
+        while (
+          this.activeTurns > Math.max(ownActiveDepth, this.reentrantStartDepth) &&
+          this.disposeGeneration === gen &&
+          !bootSignal.aborted
+        ) {
+          await this.waitForActiveTurnsDrain(60_000);
+        }
+        if (this.disposeGeneration !== gen || bootSignal.aborted) {
+          throw new Error("Managed llama-server startup cancelled.");
+        }
+        if (this.child) {
+          await this.stopInternal();
+        }
+      } finally {
+        if (ownActiveDepth > 0) {
+          this.reentrantStartDepth = Math.max(0, this.reentrantStartDepth - ownActiveDepth);
+        }
       }
       if (this.disposeGeneration !== gen || bootSignal.aborted) {
         throw new Error("Managed llama-server startup cancelled.");
@@ -1581,6 +1621,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         this.postChatCompletion(conn, baseBody, signal, acceptHeader, requestOpts),
       beginActiveTurn: (kind) => this.beginActiveTurn(kind),
       endActiveTurn: (kind) => this.endActiveTurn(kind),
+      runInActiveTurn: (kind, fn) => this.runInActiveTurn(kind, fn),
     };
   }
 

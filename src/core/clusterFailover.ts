@@ -207,6 +207,7 @@ export interface FailoverTurnResult {
   readonly mcp10Violations: number;
   readonly interruptedToolCallsRequiringReapproval: number;
   readonly circuit: NodeCircuitHealth;
+  readonly finishReason?: string | null;
 }
 
 export interface ClusterFailoverStatus {
@@ -727,8 +728,17 @@ export class ClusterFailoverController {
     };
 
     let failure: unknown = null;
+    let clusterFinishReason: string | null = null;
     try {
-      await input.clusterStream(callbacks);
+      const streamRes = await input.clusterStream(callbacks);
+      if (
+        streamRes &&
+        typeof streamRes === "object" &&
+        "finishReason" in streamRes &&
+        typeof (streamRes as { finishReason?: unknown }).finishReason === "string"
+      ) {
+        clusterFinishReason = (streamRes as { finishReason: string }).finishReason;
+      }
       if (thermalTripped) failure = Object.assign(new Error("Peer reported thermal throttling."), { code: "THERMAL_THROTTLE" });
     } catch (err) {
       failure = thermalTripped ? Object.assign(new Error("Peer reported thermal throttling."), { code: "THERMAL_THROTTLE" }) : err;
@@ -738,7 +748,17 @@ export class ClusterFailoverController {
       await toolQueue.catch(() => undefined);
       db.prepare("UPDATE turn_checkpoints SET status = 'completed', updated_at = ? WHERE turn_id = ?").run(this.now(), turnId);
       await this.persistSerialized();
-      return this.buildResult(turnId, "cluster", false, null, null, null, partial, null);
+      return this.buildResult(
+        turnId,
+        "cluster",
+        false,
+        null,
+        null,
+        null,
+        partial,
+        null,
+        clusterFinishReason,
+      );
     }
 
     // ── Failover path: abort → flush exact state → re-read sealed checkpoint → resume locally ──
@@ -801,6 +821,7 @@ export class ClusterFailoverController {
     failoverMs: number | null,
     content: string,
     recoveredFromSealed: boolean | null,
+    finishReason?: string | null,
   ): FailoverTurnResult {
     const recovered = this.recoveryStats.get(turnId);
     this.recoveryStats.delete(turnId);
@@ -831,6 +852,7 @@ export class ClusterFailoverController {
       mcp10Violations,
       interruptedToolCallsRequiringReapproval: tools.filter((t) => t.status === "interrupted_requires_reapproval").length,
       circuit: this.computeHealth(nodeId),
+      ...(finishReason ? { finishReason } : {}),
     };
     if (failoverTriggered || routedLocalReason !== null) {
       this.lastFailoverSummary = {

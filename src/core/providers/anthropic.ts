@@ -203,6 +203,12 @@ class AnthropicChatSession implements ChatSessionLike {
     const modelResponseParts: ChatModelResponse["response"] = [];
     let completedNormally = false;
     let skipHistoryOnFoldFallback = false;
+    let promptError: unknown = null;
+    let currentStepStreamedText = "";
+    const wrappedOnTextChunk = (delta: string): void => {
+      if (delta) currentStepStreamedText += delta;
+      options.onTextChunk?.(delta);
+    };
 
     try {
       const loopResult = await runSharedToolLoop({
@@ -219,13 +225,19 @@ class AnthropicChatSession implements ChatSessionLike {
                 : {}),
             }
           : {}),
-        onTextChunk: options.onTextChunk,
+        onTextChunk: wrappedOnTextChunk,
         ...(options.onDeclinedToolStep
-          ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+          ? {
+              onDeclinedToolStep: () => {
+                currentStepStreamedText = "";
+                options.onDeclinedToolStep?.();
+              },
+            }
           : {}),
-        ...(options.onStepTextCommitted
-          ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
-          : {}),
+        onStepTextCommitted: (committedText) => {
+          currentStepStreamedText = "";
+          options.onStepTextCommitted?.(committedText);
+        },
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req): Promise<SharedModelStepResult> => {
@@ -282,18 +294,18 @@ class AnthropicChatSession implements ChatSessionLike {
             tools: req.allowTools ? tools : [],
             dataClassification: this.dataClassification,
             maxTokens: req.maxTokens ?? options.maxTokens ?? 1024,
-            temperature: options.temperature ?? 0.4,
+            ...(options.temperature !== undefined && anthropicModelSupportsTemperature(this.modelId)
+              ? { temperature: options.temperature }
+              : {}),
             signal: options.signal,
-            onTextChunk: options.onTextChunk
-              ? (chunk) => {
-                  const clean = foldStripper.push(chunk);
-                  if (clean) options.onTextChunk?.(clean);
-                }
-              : undefined,
+            onTextChunk: (chunk) => {
+              const clean = foldStripper.push(chunk);
+              if (clean) wrappedOnTextChunk(clean);
+            },
             onResponseChunk: options.onResponseChunk,
           });
           const foldTail = foldStripper.flush();
-          if (foldTail) options.onTextChunk?.(foldTail);
+          if (foldTail) wrappedOnTextChunk(foldTail);
           const hadFoldedBranchEcho =
             foldStripper.hadFoldedBranch ||
             containsFoldedBranchMarkup(stepRes.text) ||
@@ -363,8 +375,22 @@ class AnthropicChatSession implements ChatSessionLike {
       skipHistoryOnFoldFallback =
         loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
       return loopResult.text;
+    } catch (err) {
+      promptError = err;
+      throw err;
     } finally {
-      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
+      if (!completedNormally && !skipHistoryOnFoldFallback && currentStepStreamedText.trim().length > 0) {
+        const lastPart = modelResponseParts.at(-1);
+        if (lastPart !== currentStepStreamedText) {
+          modelResponseParts.push(currentStepStreamedText);
+        }
+      }
+      const preserveFailedExchange = promptError !== null && !options.signal?.aborted;
+      if (
+        (completedNormally && !skipHistoryOnFoldFallback) ||
+        modelResponseParts.length > 0 ||
+        preserveFailedExchange
+      ) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }
@@ -427,7 +453,7 @@ class AnthropicChatSession implements ChatSessionLike {
       tools: [],
       dataClassification: this.dataClassification,
       maxTokens: 256,
-      temperature: 0,
+      ...(anthropicModelSupportsTemperature(this.modelId) ? { temperature: 0 } : {}),
       signal: extra?.signal,
       stream: false,
     });
@@ -438,6 +464,16 @@ class AnthropicChatSession implements ChatSessionLike {
     // Stateless HTTP client.
   }
 }
+
+/**
+ * Returns false for Claude 4.6+ models where Anthropic rejects `temperature` (HTTP 400).
+ */
+export function anthropicModelSupportsTemperature(modelId: string): boolean {
+  const clean = modelId.trim().toLowerCase();
+  return !/^claude-(?:sonnet|opus|haiku)-(?:4-[6-9]|4-\d{2,}|[5-9](?:$|-|\.))/.test(clean);
+}
+
+const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6";
 
 export class AnthropicAdapter implements ProviderAdapter {
   readonly id = "anthropic" as const;
@@ -464,7 +500,7 @@ export class AnthropicAdapter implements ProviderAdapter {
       }
     })();
     this.apiKey = options.apiKey?.trim() ?? "";
-    this.defaultModel = options.model?.trim() || "claude-sonnet-4-5";
+    this.defaultModel = options.model?.trim() || DEFAULT_ANTHROPIC_MODEL;
     this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
@@ -498,7 +534,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     tools: AnthropicToolSpec[];
     dataClassification: DataClassification;
     maxTokens: number;
-    temperature: number;
+    temperature?: number;
     signal?: AbortSignal;
     onTextChunk?: (delta: string) => void;
     onResponseChunk?: ChatSessionPromptOptions["onResponseChunk"];
@@ -524,33 +560,47 @@ export class AnthropicAdapter implements ProviderAdapter {
     }
 
     const useStream = params.stream ?? true;
-    const body: Record<string, unknown> = {
+    const includeTemperature =
+      params.temperature !== undefined && anthropicModelSupportsTemperature(params.modelId);
+    const buildBody = (withTemp: boolean): Record<string, unknown> => ({
       model: params.modelId,
       max_tokens: params.maxTokens,
-      temperature: params.temperature,
+      ...(withTemp && params.temperature !== undefined ? { temperature: params.temperature } : {}),
       messages: params.messages,
       stream: useStream,
       ...(params.system.trim() ? { system: params.system } : {}),
       ...(params.tools.length > 0 ? { tools: params.tools } : {}),
-    };
-
-    const res = await this.fetchImpl(messagesEndpoint(this.baseUrl), {
-      method: "POST",
-      // The key travels in `x-api-key`, which `fetch` would carry to wherever a redirect points.
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": this.apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify(body),
-      signal: params.signal,
     });
 
+    const postOnce = async (withTemp: boolean): Promise<Response> =>
+      this.fetchImpl(messagesEndpoint(this.baseUrl), {
+        method: "POST",
+        // The key travels in `x-api-key`, which `fetch` would carry to wherever a redirect points.
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": this.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify(buildBody(withTemp)),
+        signal: params.signal,
+      });
+
+    let res = await postOnce(includeTemperature);
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
-      throw new Error(
-        `Anthropic API returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 180)}` : ""}`,
-      );
+      if (includeTemperature && res.status === 400 && /temperature/i.test(errText)) {
+        res = await postOnce(false);
+        if (!res.ok) {
+          const retryErrText = await res.text().catch(() => "");
+          throw new Error(
+            `Anthropic API returned HTTP ${res.status}${retryErrText ? `: ${retryErrText.slice(0, 180)}` : ""}`,
+          );
+        }
+      } else {
+        throw new Error(
+          `Anthropic API returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 180)}` : ""}`,
+        );
+      }
     }
 
     const contentType = res.headers.get("content-type") ?? "";
@@ -868,6 +918,8 @@ export class AnthropicAdapter implements ProviderAdapter {
       provider: "anthropic",
       modelId,
       locality: this.locality,
+      ...(result.stopReason ? { finishReason: result.stopReason } : {}),
+      ...(result.stopReason === "max_tokens" ? { truncatedByLength: true } : {}),
       usage: {
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,

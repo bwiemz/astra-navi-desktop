@@ -17,6 +17,8 @@
   [switch]$VerifyOnly,
   [switch]$RequireAllTargets,
   [bool]$SkipAlreadySigned = $true,
+  [int]$SignPathPollIntervalSec = 10,
+  [int]$SignPathTimeoutSec = 1200,
   [switch]$DryRun
 )
 
@@ -282,9 +284,24 @@ if ($toSign.Count -eq 0) {
 }
 
 if ($resolvedProvider -eq "signpath") {
-  $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) "astranavi-signpath-$([System.Guid]::NewGuid().ToString('N')).zip"
+  $workId = [System.Guid]::NewGuid().ToString("N")
+  $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) "astranavi-signpath-stage-$workId"
+  $tempZip = Join-Path ([System.IO.Path]::GetTempPath()) "astranavi-signpath-in-$workId.zip"
+  $signedZip = Join-Path ([System.IO.Path]::GetTempPath()) "astranavi-signpath-out-$workId.zip"
+  $extractDir = Join-Path ([System.IO.Path]::GetTempPath()) "astranavi-signpath-extract-$workId"
   try {
-    Compress-Archive -Path $toSign -DestinationPath $tempZip -Force
+    New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+    $targetMap = @{}
+    for ($i = 0; $i -lt $toSign.Count; $i++) {
+      $srcPath = $toSign[$i]
+      $leaf = [System.IO.Path]::GetFileName($srcPath)
+      $relKey = ("{0:D3}/{1}" -f $i, $leaf)
+      $stageSubDir = Join-Path $stageDir ("{0:D3}" -f $i)
+      New-Item -ItemType Directory -Path $stageSubDir -Force | Out-Null
+      Copy-Item -Path $srcPath -Destination (Join-Path $stageSubDir $leaf) -Force
+      $targetMap[$relKey] = $srcPath
+    }
+    Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $tempZip -Force
     $headers = @{ Authorization = "Bearer $spToken" }
     $submitUrl = "https://app.signpath.io/API/v1/$spOrg/Integrations/GitHub/SigningRequests"
     $form = @{
@@ -293,11 +310,111 @@ if ($resolvedProvider -eq "signpath") {
       ArtifactConfigurationSlug = $spArtifactConfig
       Artifact = Get-Item -Path $tempZip
     }
-    $response = Invoke-RestMethod -Method Post -Uri $submitUrl -Headers $headers -Form $form
+    $submitRespHeaders = $null
+    $response = Invoke-RestMethod -Method Post -Uri $submitUrl -Headers $headers -Form $form -ResponseHeadersVariable submitRespHeaders
     Write-Host "Submitted $($toSign.Count) file(s) to SignPath Foundation (request: $($response | ConvertTo-Json -Compress))."
+
+    $requestId = $null
+    if ($null -ne $response) {
+      if ($response.PSObject.Properties["signingRequestId"] -and -not [string]::IsNullOrWhiteSpace([string]$response.signingRequestId)) {
+        $requestId = [string]$response.signingRequestId
+      } elseif ($response.PSObject.Properties["id"] -and -not [string]::IsNullOrWhiteSpace([string]$response.id)) {
+        $requestId = [string]$response.id
+      }
+    }
+    $statusUrl = $null
+    if ($null -ne $response -and $response.PSObject.Properties["statusUrl"] -and -not [string]::IsNullOrWhiteSpace([string]$response.statusUrl)) {
+      $statusUrl = [string]$response.statusUrl
+    } elseif ($null -ne $submitRespHeaders -and $submitRespHeaders.ContainsKey("Location")) {
+      $locVal = $submitRespHeaders["Location"]
+      $statusUrl = if ($locVal -is [array]) { [string]$locVal[0] } else { [string]$locVal }
+    } elseif (-not [string]::IsNullOrWhiteSpace($requestId)) {
+      $statusUrl = "https://app.signpath.io/API/v1/$spOrg/SigningRequests/$requestId"
+    }
+    if ([string]::IsNullOrWhiteSpace($statusUrl)) {
+      throw "SignPath did not return a signingRequestId, id, statusUrl, or Location header to poll."
+    }
+    if ($statusUrl -notmatch '^https://app\.signpath\.io/') {
+      throw "Refusing unexpected SignPath status URL origin: $statusUrl"
+    }
+
+    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $SignPathTimeoutSec))
+    $pollSleep = [Math]::Max(1, $SignPathPollIntervalSec)
+    $finalStatus = $null
+    $signedArtifactLink = $null
+    while ((Get-Date) -lt $deadline) {
+      $statusResp = Invoke-RestMethod -Method Get -Uri $statusUrl -Headers $headers
+      $stateText = if ($null -ne $statusResp -and $statusResp.PSObject.Properties["status"]) { [string]$statusResp.status } else { "" }
+      $isFinal = ($null -ne $statusResp -and $statusResp.PSObject.Properties["isFinalStatus"] -and [bool]$statusResp.isFinalStatus)
+      if ($isFinal -or $stateText -in @("Completed", "Failed", "Denied", "Canceled", "Cancelled")) {
+        $finalStatus = $stateText
+        if ($statusResp.PSObject.Properties["signedArtifactLink"]) {
+          $signedArtifactLink = [string]$statusResp.signedArtifactLink
+        } elseif ($statusResp.PSObject.Properties["SignedArtifactUrl"]) {
+          $signedArtifactLink = [string]$statusResp.SignedArtifactUrl
+        }
+        break
+      }
+      Write-Host "Waiting for SignPath signing request ($statusUrl): status=$stateText"
+      Start-Sleep -Seconds $pollSleep
+    }
+    if ($null -eq $finalStatus) {
+      throw "Timed out after ${SignPathTimeoutSec}s waiting for SignPath signing request: $statusUrl"
+    }
+    if ($finalStatus -ne "Completed") {
+      throw "SignPath signing request failed with terminal status '$finalStatus' ($statusUrl)."
+    }
+    if ([string]::IsNullOrWhiteSpace($signedArtifactLink)) {
+      throw "SignPath signing request completed without a signedArtifactLink/SignedArtifactUrl."
+    }
+    $parsedArtifactUri = $null
+    if (-not [Uri]::TryCreate($signedArtifactLink, [UriKind]::Absolute, [ref]$parsedArtifactUri) -or $parsedArtifactUri.Scheme -ne "https") {
+      throw "Refusing non-HTTPS SignPath signedArtifactLink: $signedArtifactLink"
+    }
+
+    Invoke-WebRequest -Method Get -Uri $signedArtifactLink -Headers $headers -OutFile $signedZip
+    New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+    $extractRoot = [System.IO.Path]::GetFullPath($extractDir)
+    if (-not $extractRoot.EndsWith([System.IO.Path]::DirectorySeparatorChar)) {
+      $extractRoot += [System.IO.Path]::DirectorySeparatorChar
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($signedZip)
+    try {
+      foreach ($entry in $archive.Entries) {
+        if ([string]::IsNullOrEmpty($entry.Name)) { continue }
+        $normEntry = $entry.FullName -replace '\\', '/'
+        $destFull = [System.IO.Path]::GetFullPath((Join-Path $extractDir $normEntry))
+        if (-not $destFull.StartsWith($extractRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+          throw "Refusing Zip-Slip entry in SignPath signed artifact archive: $($entry.FullName)"
+        }
+        $destParent = [System.IO.Path]::GetDirectoryName($destFull)
+        if (-not [string]::IsNullOrEmpty($destParent)) {
+          New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+        }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destFull, $true)
+      }
+    } finally {
+      $archive.Dispose()
+    }
+
+    foreach ($relKey in $targetMap.Keys) {
+      $destPath = $targetMap[$relKey]
+      $candidate = Join-Path $extractDir ($relKey -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+      if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        throw "Signed artifact archive from SignPath is missing expected file '$relKey' for '$destPath'."
+      }
+      Copy-Item -LiteralPath $candidate -Destination $destPath -Force
+    }
   } finally {
-    Remove-Item -Path $tempZip -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $tempZip, $signedZip -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path $stageDir, $extractDir -Recurse -Force -ErrorAction SilentlyContinue
   }
+  $signtoolExe = Find-SigntoolExe
+  foreach ($file in $resolved) {
+    Invoke-VerifySignature -SigntoolExe $signtoolExe -FilePath $file
+  }
+  Write-Host "Signed, downloaded, and verified $($toSign.Count) file(s) via SignPath Foundation."
   exit 0
 }
 

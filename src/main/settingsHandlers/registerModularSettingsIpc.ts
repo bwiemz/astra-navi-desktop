@@ -332,6 +332,9 @@ export function registerModularSettingsIpc(ctx: {
     getErasureReceiptStore: () => deps.erasureReceiptStore?.() ?? null,
     getEncryptedStore: () => deps.encryptedStore?.() ?? null,
     getDataDir: () => deps.dataDir?.() || dataDir(),
+    ...(deps.previewDaemonErasureCascade
+      ? { previewDaemonErasureCascade: deps.previewDaemonErasureCascade }
+      : {}),
     ...(deps.executeDaemonErasureCascade
       ? { executeDaemonErasureCascade: deps.executeDaemonErasureCascade }
       : {}),

@@ -1602,6 +1602,12 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     const modelResponseParts: ChatModelResponse["response"] = [];
     let completedNormally = false;
     let skipHistoryOnFoldFallback = false;
+    let promptError: unknown = null;
+    let currentStepStreamedText = "";
+    const wrappedOnTextChunk = (delta: string): void => {
+      if (delta) currentStepStreamedText += delta;
+      options.onTextChunk?.(delta);
+    };
 
     try {
       const loopResult = await runSharedToolLoop({
@@ -1618,13 +1624,19 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
                 : {}),
             }
           : {}),
-        onTextChunk: options.onTextChunk,
+        onTextChunk: wrappedOnTextChunk,
         ...(options.onDeclinedToolStep
-          ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+          ? {
+              onDeclinedToolStep: () => {
+                currentStepStreamedText = "";
+                options.onDeclinedToolStep?.();
+              },
+            }
           : {}),
-        ...(options.onStepTextCommitted
-          ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
-          : {}),
+        onStepTextCommitted: (committedText) => {
+          currentStepStreamedText = "";
+          options.onStepTextCommitted?.(committedText);
+        },
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req) => {
@@ -1676,7 +1688,9 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
             }
           }
           const stepOptions: ChatSessionPromptOptions =
-            req.maxTokens !== undefined ? { ...options, maxTokens: req.maxTokens } : options;
+            req.maxTokens !== undefined
+              ? { ...options, maxTokens: req.maxTokens, onTextChunk: wrappedOnTextChunk }
+              : { ...options, onTextChunk: wrappedOnTextChunk };
           const rawActiveTools = req.allowTools ? tools : [];
           const stabilized = this.kvPrefixStabilizer.stabilize({
             messages: stepMessages,
@@ -1833,10 +1847,24 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       skipHistoryOnFoldFallback =
         loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
       return loopResult.text;
+    } catch (err) {
+      promptError = err;
+      throw err;
     } finally {
-      // Preserve executed tool calls (e.g. write_file) and streamed text even on abort or mid-turn error,
-      // but never pollute history when the anti-echo guard fell back on an echoed `<folded_branch>` turn.
-      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
+      // Preserve executed tool calls, streamed partial text, and the user's question on mid-stream
+      // provider errors or aborts, while never polluting history on an echoed `<folded_branch>` turn.
+      if (!completedNormally && !skipHistoryOnFoldFallback && currentStepStreamedText.trim().length > 0) {
+        const lastPart = modelResponseParts.at(-1);
+        if (lastPart !== currentStepStreamedText) {
+          modelResponseParts.push(currentStepStreamedText);
+        }
+      }
+      const preserveFailedExchange = promptError !== null && !options.signal?.aborted;
+      if (
+        (completedNormally && !skipHistoryOnFoldFallback) ||
+        modelResponseParts.length > 0 ||
+        preserveFailedExchange
+      ) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }
@@ -2246,17 +2274,20 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
 
 /**
  * True for OpenAI reasoning / GPT-5 series models that require `max_completion_tokens`
- * instead of `max_tokens`.
+ * instead of `max_tokens` (handles optional provider prefixes like `openai/o3` or `openrouter/openai/o3`).
  */
 export function usesOpenAiMaxCompletionTokens(modelId: string): boolean {
-  return /^(?:o1|o3|o4)(?:$|[-.])|^gpt-5(?:$|[-.])/i.test(modelId.trim());
+  const bare = modelId.trim().replace(/^.+\//, "");
+  return /^(?:o1|o3|o4)(?:$|[-.])|^gpt-5(?:$|[-.])/i.test(bare);
 }
 
 /**
- * False for OpenAI `o1`/`o3`/`o4` reasoning models that reject custom `temperature` values.
+ * False for OpenAI `o1`/`o3`/`o4` reasoning models that reject custom `temperature` values
+ * (handles optional provider prefixes like `openai/o3` or `openrouter/openai/o3`).
  */
 export function openAiModelSupportsTemperature(modelId: string): boolean {
-  return !/^(?:o1|o3|o4)(?:$|[-.])/i.test(modelId.trim());
+  const bare = modelId.trim().replace(/^.+\//, "");
+  return !/^(?:o1|o3|o4)(?:$|[-.])/i.test(bare);
 }
 
 function formatProviderStreamError(err: unknown): string {

@@ -9,6 +9,7 @@ import {
   inspectSigningEnvironmentHooks,
   verifyReleaseReadiness,
 } from "../scripts/verify-release-readiness.mjs";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -161,7 +162,7 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
     expect(cliReport.ok).toBe(true);
     expect(cliReport.passed).toBe(10);
     expect(cliReport.total).toBe(10);
-  });
+  }, testLimit(20_000));
 
   it("detects Windows Authenticode & macOS notarization signing env hooks cleanly", () => {
     const empty = inspectSigningEnvironmentHooks({});

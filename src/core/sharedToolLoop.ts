@@ -453,6 +453,50 @@ export function stripInlineToolCallMarkup(text: string): string {
   return text.replace(INLINE_TOOL_CALL_STRIP_RE, "").trim();
 }
 
+const SPECULATIVE_PRE_TOOL_NARRATION_RE =
+  /^(?:(?:sure|okay|ok|alright|got it|yes|yep|yeah|of course|no problem|understood|hold on|one moment|one sec(?:ond)?|just a moment|hang on)\s*[,!:.-]\s*)*(?:(?:i(?:'m| am|'ll| will|'ve| have)?|astra(?:'s| is|'ll| will| has)?|let me|going to|gonna|about to|now)\s+(?:just\s+|quickly\s+|now\s+)?(?:checking|check|looking|look|searching|search|reading|read|opening|open|running|run|executing|execute|deleting|delete|removing|remove|writing|write|editing|edit|updating|update|saving|save|remembering|remember|sending|send|posting|post|uploading|upload|downloading|download|installing|install|starting|start|stopping|stop|pausing|pause|resuming|resume|skipping|skip|playing|play|setting|set|adding|add|creating|create|calling|call|fetching|fetch|trying|try|doing|do|fixing|fix|moving|move|copying|copy|closing|close|pressing|press|clicking|click|typing|type|scrolling|scroll|locking|lock|switching|switch|toggling|toggle)\b|(?:checking|looking up|searching|reading|opening|running|executing|deleting|removing|writing|editing|updating|saving|remembering|sending|posting|uploading|downloading|installing|starting|stopping|pausing|resuming|skipping|playing|setting|adding|creating|calling|fetching|trying|fixing|moving|copying|closing|pressing|clicking|typing|scrolling|locking|switching|toggling|on it|working on it)\b)/i;
+
+const LEADING_MOOD_TAG_RE = /^(?:\s*\[\[[a-z]{3,14}\]\]\s*)+/i;
+
+/**
+ * Splits pre-tool text emitted in the same step as a declined/refused/failed tool call into
+ * factual sentences worth retaining vs speculative pre-tool action narration that must be
+ * discarded so Astra never falsely claims an unexecuted action.
+ */
+export function splitRetainedAndSpeculativePreToolText(text: string): {
+  retained: string;
+  discarded: string;
+} {
+  const trimmed = text.trim();
+  if (!trimmed) return { retained: "", discarded: "" };
+  const moodMatch = LEADING_MOOD_TAG_RE.exec(trimmed);
+  const leadingMood = moodMatch ? moodMatch[0].trim() : "";
+  const body = moodMatch ? trimmed.slice(moodMatch[0].length).trim() : trimmed;
+  if (!body) return { retained: "", discarded: trimmed };
+
+  const sentences = body
+    .split(/(?<=[.!?])\s+|\n+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  const kept: string[] = [];
+  const dropped: string[] = [];
+  for (const sentence of sentences) {
+    if (SPECULATIVE_PRE_TOOL_NARRATION_RE.test(sentence)) {
+      dropped.push(sentence);
+    } else {
+      kept.push(sentence);
+    }
+  }
+  if (kept.length === 0) {
+    return { retained: "", discarded: trimmed };
+  }
+  const retainedBody = kept.join(" ");
+  return {
+    retained: leadingMood ? `${leadingMood} ${retainedBody}` : retainedBody,
+    discarded: dropped.join(" "),
+  };
+}
+
 /**
  * Returns true when a tool execution result represents a permission decline, Hands-Off refusal,
  * or policy rejection where no side effect was performed (meaning any speculative pre-tool
@@ -934,7 +978,23 @@ export async function runSharedToolLoop(
       executions.length > 0 && executions.every((e) => isDeclinedOrFailedToolExecution(e));
     if (stepHadDeclinedOrRefused || stepAllDeclinedOrFailed) {
       if (cleanPreToolText.trim().length > 0) {
-        options.onDeclinedToolStep?.(stepResult, executions);
+        const { retained, discarded } = splitRetainedAndSpeculativePreToolText(cleanPreToolText);
+        if (retained.length === 0) {
+          options.onDeclinedToolStep?.(stepResult, executions);
+        } else if (discarded.length > 0) {
+          options.onDeclinedToolStep?.(stepResult, executions);
+          options.onTextChunk?.(retained);
+          finalAssistantText += retained;
+          modelResponseParts.splice(partsIdxBeforeTools, 0, retained);
+          options.onStepTextCommitted?.(retained);
+        } else {
+          if (!stepResult.textAlreadyStreamed) {
+            options.onTextChunk?.(retained);
+          }
+          finalAssistantText += retained;
+          modelResponseParts.splice(partsIdxBeforeTools, 0, retained);
+          options.onStepTextCommitted?.(retained);
+        }
       }
     } else if (cleanPreToolText) {
       if (!stepResult.textAlreadyStreamed) {

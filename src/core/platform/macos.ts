@@ -122,7 +122,21 @@ export function parseMacOsWindowsObject(parsed: Record<string, unknown>): Deskto
       height: winH,
     });
   }
-  return { windows, width, height };
+  const originX =
+    typeof parsed["originX"] === "number" && Number.isFinite(parsed["originX"])
+      ? parsed["originX"]
+      : undefined;
+  const originY =
+    typeof parsed["originY"] === "number" && Number.isFinite(parsed["originY"])
+      ? parsed["originY"]
+      : undefined;
+  return {
+    windows,
+    width,
+    height,
+    ...(originX !== undefined ? { originX } : {}),
+    ...(originY !== undefined ? { originY } : {}),
+  };
 }
 
 /** Validates JXA window enumeration JSON produced on macOS. */
@@ -437,23 +451,27 @@ export function scaleMacOsPointerCoords(
   y: number,
   screenWidth: number,
   screenHeight: number,
+  originX = 0,
+  originY = 0,
 ): { x: number; y: number; normalized: boolean } {
   if (!Number.isFinite(x) || !Number.isFinite(y)) {
     throw new Error("Pointer coordinates must be finite numbers.");
   }
   const safeW = Number.isFinite(screenWidth) && screenWidth > 0 ? screenWidth : 1728;
   const safeH = Number.isFinite(screenHeight) && screenHeight > 0 ? screenHeight : 1117;
+  const safeOx = Number.isFinite(originX) ? originX : 0;
+  const safeOy = Number.isFinite(originY) ? originY : 0;
   const normalized = x >= 0 && x <= 1 && y >= 0 && y <= 1;
   if (normalized) {
     return {
-      x: Math.max(0, Math.min(safeW, Math.round(x * safeW))),
-      y: Math.max(0, Math.min(safeH, Math.round(y * safeH))),
+      x: Math.max(safeOx, Math.min(safeOx + safeW, Math.round(safeOx + x * safeW))),
+      y: Math.max(safeOy, Math.min(safeOy + safeH, Math.round(safeOy + y * safeH))),
       normalized: true,
     };
   }
   return {
-    x: Math.max(0, Math.min(safeW, Math.round(x))),
-    y: Math.max(0, Math.min(safeH, Math.round(y))),
+    x: Math.max(safeOx, Math.min(safeOx + safeW, Math.round(x))),
+    y: Math.max(safeOy, Math.min(safeOy + safeH, Math.round(y))),
     normalized: false,
   };
 }
@@ -1261,7 +1279,11 @@ function run(argv) {
   ObjC.import("ApplicationServices");
   let px = req.x;
   let py = req.y;
-  if (typeof req.normX === "number" && typeof req.normY === "number") {
+  if (
+    (typeof px !== "number" || !Number.isFinite(px) || typeof py !== "number" || !Number.isFinite(py)) &&
+    typeof req.normX === "number" &&
+    typeof req.normY === "number"
+  ) {
     try {
       const bounds = $.CGDisplayBounds($.CGMainDisplayID());
       const bw = Number(bounds.size.width);
@@ -1833,7 +1855,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
   };
 
   readonly inputInjector: PlatformAdapter["inputInjector"] = {
-    pointer: async (x, y, click): Promise<void> => {
+    pointer: async (x, y, click, screen): Promise<void> => {
       this.assertHidAllowed("pointer");
       if (!Number.isFinite(x) || !Number.isFinite(y)) {
         throw new Error("Pointer coordinates must be finite numbers.");
@@ -1854,10 +1876,20 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
           // Clean fallback to JXA when darwin-hands is unavailable.
         }
       }
-      const layout = await this.windowManager
-        .layout()
-        .catch(() => ({ width: 1728, height: 1117, windows: [] }));
-      const scaled = scaleMacOsPointerCoords(x, y, layout.width, layout.height);
+      const layout =
+        screen && screen.width > 0 && screen.height > 0
+          ? screen
+          : await this.windowManager
+              .layout()
+              .catch(() => ({ width: 1728, height: 1117, originX: 0, originY: 0, windows: [] }));
+      const scaled = scaleMacOsPointerCoords(
+        x,
+        y,
+        layout.width,
+        layout.height,
+        layout.originX ?? 0,
+        layout.originY ?? 0,
+      );
       await this.runCommand("osascript", [
         "-l",
         "JavaScript",
@@ -1927,7 +1959,7 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
         "-l",
         "JavaScript",
         "-e",
-        `ObjC.import("ApplicationServices"); const ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, ${Math.trunc(notches)}); $.CGEventPost($.kCGHIDEventTap, ev);`,
+        `ObjC.import("ApplicationServices"); const ev = $.CGEventCreateScrollWheelEvent(null, $.kCGScrollEventUnitLine, 1, ${-Math.trunc(notches)}); $.CGEventPost($.kCGHIDEventTap, ev);`,
       ]);
     },
   };
@@ -1999,6 +2031,19 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
       await this.runCommand("screencapture", ["-x", "-t", "png", "-R", rect, outPath]);
     },
     captureScreen: async (outPath): Promise<void> => {
+      const layout = await this.windowManager.layout().catch(() => null);
+      if (
+        layout &&
+        layout.width > 0 &&
+        layout.height > 0 &&
+        (typeof layout.originX === "number" ||
+          typeof layout.originY === "number" ||
+          layout.windows.length > 0)
+      ) {
+        const rect = `${Math.round(layout.originX ?? 0)},${Math.round(layout.originY ?? 0)},${Math.max(1, Math.round(layout.width))},${Math.max(1, Math.round(layout.height))}`;
+        await this.runCommand("screencapture", ["-x", "-t", "png", "-R", rect, outPath]);
+        return;
+      }
       await this.runCommand("screencapture", ["-x", "-t", "png", outPath]);
     },
   };

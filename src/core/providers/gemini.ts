@@ -194,6 +194,12 @@ class GeminiChatSession implements ChatSessionLike {
     const modelResponseParts: ChatModelResponse["response"] = [];
     let completedNormally = false;
     let skipHistoryOnFoldFallback = false;
+    let promptError: unknown = null;
+    let currentStepStreamedText = "";
+    const wrappedOnTextChunk = (delta: string): void => {
+      if (delta) currentStepStreamedText += delta;
+      options.onTextChunk?.(delta);
+    };
 
     try {
       const loopResult = await runSharedToolLoop({
@@ -210,13 +216,19 @@ class GeminiChatSession implements ChatSessionLike {
                 : {}),
             }
           : {}),
-        onTextChunk: options.onTextChunk,
+        onTextChunk: wrappedOnTextChunk,
         ...(options.onDeclinedToolStep
-          ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
+          ? {
+              onDeclinedToolStep: () => {
+                currentStepStreamedText = "";
+                options.onDeclinedToolStep?.();
+              },
+            }
           : {}),
-        ...(options.onStepTextCommitted
-          ? { onStepTextCommitted: (committedText) => options.onStepTextCommitted?.(committedText) }
-          : {}),
+        onStepTextCommitted: (committedText) => {
+          currentStepStreamedText = "";
+          options.onStepTextCommitted?.(committedText);
+        },
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req): Promise<SharedModelStepResult> => {
@@ -277,16 +289,14 @@ class GeminiChatSession implements ChatSessionLike {
             maxTokens: req.maxTokens ?? options.maxTokens ?? 1024,
             temperature: options.temperature ?? 0.4,
             signal: options.signal,
-            onTextChunk: options.onTextChunk
-              ? (chunk) => {
-                  const clean = foldStripper.push(chunk);
-                  if (clean) options.onTextChunk?.(clean);
-                }
-              : undefined,
+            onTextChunk: (chunk) => {
+              const clean = foldStripper.push(chunk);
+              if (clean) wrappedOnTextChunk(clean);
+            },
             onResponseChunk: options.onResponseChunk,
           });
           const foldTail = foldStripper.flush();
-          if (foldTail) options.onTextChunk?.(foldTail);
+          if (foldTail) wrappedOnTextChunk(foldTail);
           const hadFoldedBranchEcho =
             foldStripper.hadFoldedBranch ||
             containsFoldedBranchMarkup(stepRes.text) ||
@@ -358,8 +368,22 @@ class GeminiChatSession implements ChatSessionLike {
       skipHistoryOnFoldFallback =
         loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
       return loopResult.text;
+    } catch (err) {
+      promptError = err;
+      throw err;
     } finally {
-      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
+      if (!completedNormally && !skipHistoryOnFoldFallback && currentStepStreamedText.trim().length > 0) {
+        const lastPart = modelResponseParts.at(-1);
+        if (lastPart !== currentStepStreamedText) {
+          modelResponseParts.push(currentStepStreamedText);
+        }
+      }
+      const preserveFailedExchange = promptError !== null && !options.signal?.aborted;
+      if (
+        (completedNormally && !skipHistoryOnFoldFallback) ||
+        modelResponseParts.length > 0 ||
+        preserveFailedExchange
+      ) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }
@@ -828,6 +852,8 @@ export class GeminiAdapter implements ProviderAdapter {
       provider: "gemini",
       modelId,
       locality: this.locality,
+      ...(result.finishReason ? { finishReason: result.finishReason } : {}),
+      ...(result.finishReason === "MAX_TOKENS" ? { truncatedByLength: true } : {}),
       usage: {
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,

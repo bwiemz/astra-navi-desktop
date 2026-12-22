@@ -39,7 +39,10 @@ import type {
   SemanticNote,
   WorkingScratchpadItem,
 } from "../core/memoryOs.ts";
-import type { ErasureCascadeReceipt } from "../core/erasureCascade.ts";
+import type {
+  ErasureCascadePreviewResult,
+  ErasureCascadeReceipt,
+} from "../core/erasureCascade.ts";
 import type { AnlifeExportSummary, AnlifeImportSummary } from "../core/anlifeBundle.ts";
 
 // ─── 1. Updates, Safe Mode Rollback & Zero-PII Crashpad Diagnostics ──────────
@@ -202,7 +205,14 @@ export interface ErasureCascadeRunView {
   readonly totalSurfaces: 7;
 }
 
+export type ErasureCascadePreviewView =
+  | { readonly ok: true; readonly preview: ErasureCascadePreviewResult }
+  | { readonly ok: false; readonly error: string };
+
 export interface ErasureCascadeBridge {
+  preview(
+    input: Omit<ErasureCascadeRunInput, "reason">,
+  ): Promise<ErasureCascadePreviewView>;
   run(
     input: ErasureCascadeRunInput,
   ): Promise<ErasureCascadeRunView | { ok: false; error: string }>;

@@ -30,8 +30,8 @@ import {
   VOICE_WS_CLOSE_PROTOCOL_ERROR,
   WsFrameDecoder,
 } from "./stationVoiceStream.ts";
-import { withoutUnseen } from "./unseen.ts";
 import {
+  isXrSafeAmbientAllowlistedCommand,
   XrAmbientGestureBus,
   type AmbientGestureEvaluationResult,
   type AmbientTargetCardDescriptor,
@@ -67,31 +67,13 @@ export const XR_HIGH_IMPACT_PC_ONLY_CATEGORIES = [
   "payment",
 ] as const;
 
-const XR_HIGH_IMPACT_SHELL_RE =
-  /(?:^|[\s_.:/\\-])(?:shell|bash|sh|zsh|fish|powershell(?:\.exe)?|pwsh|cmd(?:\.exe)?|run_command|exec|execsync|eval|spawn|spawnsync|child_process|terminal|sudo|doas|rm|rmdir|del|chmod|chown|mkfs|dd|kill|pkill|systemctl|docker|kubectl|ssh|scp|curl|wget|osascript|wscript|cscript|mshta|regedit|schtasks)(?:$|[\s_.:/\\-])|(?:^|[\s_.:/\\-])(?:node|perl|ruby)\s+-e\b|(?:^|[\s_.:/\\-])python3?\s+-c\b|(?:^|[\s_.:/\\-])php\s+-r\b|\bgit\s+push\s+(?:--force|-f)\b|\b(?:npm|yarn|pnpm|cargo)\s+publish\b|[|`;>]|\$\(|&&|シェル|コマンド実行|実行命令|执行命令|运行命令|系统命令|端末|终端/i;
-const XR_HIGH_IMPACT_FILE_WRITE_RE =
-  /(?:^|[\s_.:/\\-])(?:write_file|writefile|writefilesync|write\s+file|edit_file|editfile|delete_file|deletefile|delete|file_write|file\s+write|save_file|savefile|save\s+file|create_file|createfile|overwrite|truncate|unlink|unlinksync|rmsync|rmdir|patch_file|apply_patch|fs\.write|fs\.rm|fs\.unlink|tee|mv)(?:$|[\s_.:/\\-])|\bsed\s+-i\b|ファイル書|書き込|上書き|ファイル削除|削除|写入文件|寫入文件|修改文件|覆盖文件|删除文件|删除/i;
-const XR_HIGH_IMPACT_CREDENTIAL_RE =
-  /(?:^|[\s_.:/\\-])(?:credentials?|passwords?|passwd|secrets?|api_?key|api\s+key|tokens?|ssh_?key|id_rsa|id_ed25519|keychain|vault|oauth|cookies?|private_?key|private\s+key|bearer|jwt|totp|mfa|2fa|seed\s+phrase|mnemonic|\.env|aws_access)(?:$|[\s_.:/\\-])|\bghp_|パスワード|認証情報|秘密鍵|トークン|シークレット|密码|密碼|凭证|憑證|私钥|私鑰|密钥|密鑰|令牌|口令/i;
-const XR_HIGH_IMPACT_PAYMENT_RE =
-  /(?:^|[\s_.:/\\-])(?:payments?|pay|paypal|venmo|purchase|buy|checkout|transfer|wire|bank|invoice|billing|stripe|credit_?card|credit\s+card|debit|wallet|crypto|bitcoin|eth_send|sign_tx|send\s+money|charge|refund|iban|ach)(?:$|[\s_.:/\\-])|銀行振込|振込|決済|支払|送金|購入|銀行轉帳|银行转账|转账|轉帳|付款|支付|汇款|匯款|购买|購買|刷卡|钱包/i;
-
 /**
- * Fail-closed high-impact classifier for Android XR glasses (`xr_hud`): blocks shell execution,
- * script/publish destructive one-liners, file writes, credential access, and payment actions
- * across EN/JA/ZH while stripping NFKC homoglyphs and ALL invisible/format/BiDi characters.
+ * Fail-closed high-impact classifier for Android XR glasses (`xr_hud`): denies EVERY action
+ * by default unless it strictly matches the harmless ambient allowlist
+ * (`isXrSafeAmbientAllowlistedCommand`) with zero metacharacters or destructive/sensitive verbs.
  */
 export function isXrHighImpactCommand(command: string, title = ""): boolean {
-  const raw = `${typeof command === "string" ? command : ""} ${typeof title === "string" ? title : ""}`;
-  if (raw.length > 4_096) return true;
-  const combined = withoutUnseen(raw.normalize("NFKC")).trim();
-  if (!combined) return true;
-  return (
-    XR_HIGH_IMPACT_SHELL_RE.test(combined) ||
-    XR_HIGH_IMPACT_FILE_WRITE_RE.test(combined) ||
-    XR_HIGH_IMPACT_CREDENTIAL_RE.test(combined) ||
-    XR_HIGH_IMPACT_PAYMENT_RE.test(combined)
-  );
+  return !isXrSafeAmbientAllowlistedCommand(command, title);
 }
 
 export type RemoteContinuityEndpoint = Exclude<ContinuityEndpoint, "desktop">;
@@ -742,7 +724,7 @@ export class StationContinuityHub {
         : {};
     const cardId = typeof rawEvent["cardId"] === "string" ? rawEvent["cardId"].trim() : "";
 
-    if (input.endpoint === "desktop") {
+    if (input.endpoint !== "xr_hud") {
       return {
         ok: false,
         status: 403,
@@ -750,7 +732,10 @@ export class StationContinuityHub {
         cardId,
         sequence: typeof rawEvent["sequence"] === "number" ? rawEvent["sequence"] : 0,
         latencyMs: 0,
-        reason: "Remote ambient gestures cannot spoof the local desktop endpoint.",
+        reason:
+          input.endpoint === "desktop"
+            ? "Remote ambient gestures cannot spoof the local desktop endpoint."
+            : "Ambient micro-gestures are strictly restricted to paired xr_hud glasses.",
         executed: false,
         pcOnlyBlockedCount: this.ambientGestureBus.snapshot().pcOnlyBlockedCount,
       };

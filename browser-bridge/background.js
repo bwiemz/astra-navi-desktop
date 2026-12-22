@@ -106,6 +106,29 @@
     });
   }
 
+  function parseHttpUrl(raw) {
+    if (typeof raw !== "string" || !raw.trim()) return null;
+    try {
+      const parsed = new globalThis.URL(raw);
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  function urlMatchesRequestedTarget(actualRaw, requestedRaw) {
+    const actual = parseHttpUrl(actualRaw);
+    const requested = parseHttpUrl(requestedRaw);
+    if (!actual || !requested) return false;
+    if (actual.origin !== requested.origin) return false;
+    const reqPath = requested.pathname || "/";
+    if (reqPath === "/") return true;
+    if (actual.pathname === reqPath) return true;
+    const prefix = reqPath.endsWith("/") ? reqPath : `${reqPath}/`;
+    return actual.pathname.startsWith(prefix);
+  }
+
   async function handleHostRequest(message) {
     const id = message && typeof message.id === "string" ? message.id : "";
     const action = message && typeof message.action === "string" ? message.action : "";
@@ -127,11 +150,24 @@
       const requestedUrl = typeof message.url === "string" ? message.url : "";
 
       if (action === "read-page") {
-        if (requestedUrl && tabUrl && !tabUrl.startsWith(requestedUrl.split("#")[0])) {
+        if (!parseHttpUrl(requestedUrl)) {
+          reply(id, false, "A valid http/https requested URL is required.");
+          return;
+        }
+        if (tabUrl && !urlMatchesRequestedTarget(tabUrl, requestedUrl)) {
           reply(id, false, "Active tab URL does not match requested allowlisted page.");
           return;
         }
         const data = await extractTabDom(tab.id);
+        const extractedUrl = data && typeof data.url === "string" ? data.url : "";
+        if (!urlMatchesRequestedTarget(extractedUrl, requestedUrl)) {
+          reply(id, false, "Active tab URL does not match requested allowlisted page.");
+          return;
+        }
+        if (tabUrl && extractExactOrigin(extractedUrl) !== extractExactOrigin(tabUrl)) {
+          reply(id, false, "Active tab navigated during DOM inspection.");
+          return;
+        }
         reply(id, true, data);
         return;
       }

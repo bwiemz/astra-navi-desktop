@@ -1275,6 +1275,7 @@ interface PendingRpc {
 export class StdioMcpTransport implements McpTransport {
   private readonly cfg: McpServerConfig;
   private child: ChildProcess | null = null;
+  private terminatingChildren = new Set<Promise<void>>();
   private nextId = 1;
   private stdoutBuf = "";
   private readonly pending = new Map<number, PendingRpc>();
@@ -1350,10 +1351,20 @@ export class StdioMcpTransport implements McpTransport {
       if (this.child === child) {
         this.child = null;
         this.rejectAll(new Error(reason));
+        this.trackTermination(this.terminateChild(child));
         if (!this.closedByCaller) {
           this.disconnectListener?.(reason);
         }
       }
+    });
+    child.stdin?.on("close", () => {
+      if (this.child !== child || this.closedByCaller) return;
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      const reason = "MCP stdio stdin closed unexpectedly";
+      this.child = null;
+      this.rejectAll(new Error(reason));
+      this.trackTermination(this.terminateChild(child));
+      this.disconnectListener?.(reason);
     });
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
@@ -1401,10 +1412,23 @@ export class StdioMcpTransport implements McpTransport {
    * ended (or, should even that not end it, a little after the force). Nothing is left
    * running, nor holding files open, after the caller has been told it is closed.
    */
+  private trackTermination(promise: Promise<void>): Promise<void> {
+    this.terminatingChildren.add(promise);
+    const cleanup = (): void => {
+      this.terminatingChildren.delete(promise);
+    };
+    void promise.then(cleanup, cleanup);
+    return promise;
+  }
+
   private killChildQuietly(): Promise<void> {
     const child = this.child;
     this.child = null;
     if (!child) return Promise.resolve();
+    return this.trackTermination(this.terminateChild(child));
+  }
+
+  private terminateChild(child: ChildProcess): Promise<void> {
     // A program that never started (no process id) has nothing to wait for.
     const ended = (): boolean =>
       child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
@@ -1643,6 +1667,9 @@ export class StdioMcpTransport implements McpTransport {
     this.closedByCaller = true;
     this.rejectAll(new Error("MCP stdio transport closed."));
     await this.killChildQuietly();
+    if (this.terminatingChildren.size > 0) {
+      await Promise.allSettled([...this.terminatingChildren]);
+    }
   }
 }
 

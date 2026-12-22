@@ -4,6 +4,7 @@ import type { ConfigStore } from "../../core/config.ts";
 import type { CrashpadSummary } from "../../core/crashSummary.ts";
 import type {
   ErasureCascadeExecutionResult,
+  ErasureCascadePreviewResult,
   ErasureCascadeReceipt,
 } from "../../core/erasureCascade.ts";
 import type { SafeModeRollbackNotice } from "../../core/signedUpdater.ts";
@@ -960,6 +961,23 @@ export function buildSettingsControllerDeps(
     workspaceDir: () => ctx.getDaemon()?.getEnvironment()?.workspace ?? workspaceDir(),
     memoryOs: () => ctx.getDaemon()?.getMemoryOs() ?? null,
     erasureReceiptStore: () => ctx.getDaemon()?.getErasureReceiptStore() ?? null,
+    previewDaemonErasureCascade: async (params) => {
+      const daemon = ctx.getDaemon();
+      if (daemon) {
+        return (await daemon.invokeRpc(
+          "memory.erasureCascadePreview",
+          params as Record<string, unknown>,
+        )) as ErasureCascadePreviewResult;
+      }
+      const attachedClient = ctx.getAttachedClient();
+      if (ctx.isAttachedMode() && attachedClient) {
+        return attachedClient.call<ErasureCascadePreviewResult>(
+          "memory.erasureCascadePreview",
+          params as Record<string, unknown>,
+        );
+      }
+      throw new Error("Memory OS erasure daemon is not running.");
+    },
     executeDaemonErasureCascade: async (params) => {
       const daemon = ctx.getDaemon();
       if (daemon) {
