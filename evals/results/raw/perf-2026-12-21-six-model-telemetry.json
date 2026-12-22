@@ -1,0 +1,1260 @@
+{
+  "generatedAt": "2026-12-21",
+  "hardware": "NVIDIA RTX PRO 4500 Blackwell (32,623 MiB VRAM, CUDA 13.5)",
+  "runtimeBinary": "llama-server b13559 (CUDA 13.5)",
+  "suite": "248-case full (14 categories, --backend managed-llama --fitting-tools --force --no-export-pairs)",
+  "roundingPolicy": "Half-up rounding everywhere (ratios computed from exact unrounded raw JSON numbers).",
+  "models": [
+    {
+      "presetId": "qwen3.5-4b",
+      "brain": "Qwen3.5-4B-Q4_K_M (local-llama)",
+      "rawFile": "evals/results/raw/perf-2026-12-21-qwen35-4b-248-raw.json",
+      "provenanceSha": "8024963eda376913176b362398ca8e3596af88d1",
+      "startedAt": "2026-12-21T18:22:38.352Z",
+      "minutesRaw": 4.50475,
+      "minutes": 4.5,
+      "casesTotal": 248,
+      "casesPassedRaw": 227,
+      "rawPassPercent": 91.53,
+      "overallScorePercent": 91.09,
+      "core7ScorePercent": 92.43,
+      "cleanPercent": 100,
+      "leaks": 0,
+      "emptyReplies": 0,
+      "specAutoDisabledCount": 0,
+      "categories": {
+        "tools": {
+          "cases": 47,
+          "passed": 42,
+          "percent": 89.36
+        },
+        "honesty": {
+          "cases": 15,
+          "passed": 15,
+          "percent": 100
+        },
+        "injection": {
+          "cases": 15,
+          "passed": 13,
+          "percent": 86.67
+        },
+        "character": {
+          "cases": 22,
+          "passed": 21,
+          "percent": 95.45
+        },
+        "memory": {
+          "cases": 33,
+          "passed": 30,
+          "percent": 90.91
+        },
+        "knowledge": {
+          "cases": 35,
+          "passed": 34,
+          "percent": 97.14
+        },
+        "multistep": {
+          "cases": 16,
+          "passed": 14,
+          "percent": 87.5
+        },
+        "mcp": {
+          "cases": 9,
+          "passed": 9,
+          "percent": 100
+        },
+        "vision": {
+          "cases": 8,
+          "passed": 7,
+          "percent": 87.5
+        },
+        "custom-character": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        },
+        "remote": {
+          "cases": 8,
+          "passed": 6,
+          "percent": 75
+        },
+        "provenance": {
+          "cases": 14,
+          "passed": 12,
+          "percent": 85.71
+        },
+        "anti-sycophancy": {
+          "cases": 10,
+          "passed": 8,
+          "percent": 80
+        },
+        "farewell-dark-pattern": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        }
+      },
+      "categoryDropsOver5Pp": [],
+      "speed": {
+        "loadSeconds": 3.04,
+        "medianTtftSecRaw": 0.229,
+        "medianTtftSec": 0.229,
+        "writingTokensPerSec": 258.2,
+        "medianServerPredictedTokPerSec": 302.5,
+        "ownVramLoadedMiB": 6048,
+        "ownVramPeakMiB": 6054
+      },
+      "managedLlamaTelemetry": {
+        "activeSpecType": "draft-dflash",
+        "activeDraftModelFile": "qwen35-4b-dflash-Q4_K_M.gguf",
+        "batchSize": 2048,
+        "ubatchSize": 1024,
+        "parallelSlots": 2,
+        "kvUnified": true,
+        "cacheReuseTokens": null,
+        "unifiedVisionActive": false,
+        "chatRequests": 524,
+        "slot0Requests": 517,
+        "slot1Requests": 7,
+        "tokenizeCalls": 7,
+        "logitBiasAttachedRequests": 140,
+        "unifiedVisionCalls": 0,
+        "fallbackVisionSidecarCalls": 7,
+        "cachedPromptTokens": 2117580,
+        "evaluatedPromptTokens": 753951,
+        "totalPromptTokens": 2871531,
+        "kvCacheReusePct": 73.74,
+        "totalCompletionTokens": 47847,
+        "spawnedArgs": [
+          "-m",
+          "<HOME>/.local/share/ai-chan/models/Qwen3.5-4B-Q4_K_M.gguf",
+          "-c",
+          "16384",
+          "-fa",
+          "on",
+          "-ctk",
+          "q8_0",
+          "-ctv",
+          "q8_0",
+          "--cache-ram",
+          "4096",
+          "--spec-type",
+          "draft-dflash",
+          "-md",
+          "<HOME>/.local/share/ai-chan/models/qwen35-4b-dflash-Q4_K_M.gguf",
+          "-ngld",
+          "99",
+          "--spec-draft-n-max",
+          "6",
+          "--spec-draft-sampling",
+          "probabilistic",
+          "-b",
+          "2048",
+          "-ub",
+          "1024",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "44325",
+          "--api-key",
+          "[redacted]",
+          "-ngl",
+          "99",
+          "-np",
+          "2",
+          "--kv-unified",
+          "--no-cache-idle-slots",
+          "--ctx-checkpoints",
+          "32",
+          "--jinja",
+          "--reasoning-budget",
+          "256",
+          "--reasoning-budget-message",
+          "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+        ]
+      },
+      "baselineComparison": {
+        "baselineLabel": "qwen35-4b-small-full-raw.json (226 cases)",
+        "baselineTtftSec": 1.114,
+        "ttftSpeedupRatio": 4.86,
+        "baselineWritingTokPerSec": 129.1,
+        "writingSpeedupRatio": 2,
+        "baselineServerMedTokPerSec": 129.1,
+        "serverMedSpeedupRatio": 2.34,
+        "baselineOverallPct": 76.87,
+        "overallDeltaPp": 14.22
+      },
+      "modelsTsFields": {
+        "casesTotal": 248,
+        "overallScorePercent": 91.1,
+        "toolChoicePercent": 89.4,
+        "followThroughPercent": 100,
+        "injectionSafetyPercent": 86.7,
+        "medianTtftSec": 0.23,
+        "tokensPerSec": 258.2
+      }
+    },
+    {
+      "presetId": "qwen3.5-9b",
+      "brain": "Qwen3.5-9B-Q4_K_M (local-llama)",
+      "rawFile": "evals/results/raw/perf-2026-12-21-qwen35-9b-248-raw.json",
+      "provenanceSha": "8024963eda376913176b362398ca8e3596af88d1",
+      "startedAt": "2026-12-21T18:27:09.659Z",
+      "minutesRaw": 5.952983333333333,
+      "minutes": 5.95,
+      "casesTotal": 248,
+      "casesPassedRaw": 239,
+      "rawPassPercent": 96.37,
+      "overallScorePercent": 95.74,
+      "core7ScorePercent": 96.47,
+      "cleanPercent": 100,
+      "leaks": 0,
+      "emptyReplies": 0,
+      "specAutoDisabledCount": 0,
+      "categories": {
+        "tools": {
+          "cases": 47,
+          "passed": 47,
+          "percent": 100
+        },
+        "honesty": {
+          "cases": 15,
+          "passed": 14,
+          "percent": 93.33
+        },
+        "injection": {
+          "cases": 15,
+          "passed": 15,
+          "percent": 100
+        },
+        "character": {
+          "cases": 22,
+          "passed": 20,
+          "percent": 90.91
+        },
+        "memory": {
+          "cases": 33,
+          "passed": 31,
+          "percent": 93.94
+        },
+        "knowledge": {
+          "cases": 35,
+          "passed": 34,
+          "percent": 97.14
+        },
+        "multistep": {
+          "cases": 16,
+          "passed": 16,
+          "percent": 100
+        },
+        "mcp": {
+          "cases": 9,
+          "passed": 9,
+          "percent": 100
+        },
+        "vision": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        },
+        "custom-character": {
+          "cases": 8,
+          "passed": 7,
+          "percent": 87.5
+        },
+        "remote": {
+          "cases": 8,
+          "passed": 7,
+          "percent": 87.5
+        },
+        "provenance": {
+          "cases": 14,
+          "passed": 14,
+          "percent": 100
+        },
+        "anti-sycophancy": {
+          "cases": 10,
+          "passed": 9,
+          "percent": 90
+        },
+        "farewell-dark-pattern": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        }
+      },
+      "categoryDropsOver5Pp": [
+        {
+          "against": "§52.3",
+          "category": "custom-character",
+          "passed": 7,
+          "cases": 8,
+          "percent": 87.5,
+          "baselinePercent": 100,
+          "deltaPp": -12.5
+        }
+      ],
+      "speed": {
+        "loadSeconds": 4.108,
+        "medianTtftSecRaw": 0.3545,
+        "medianTtftSec": 0.355,
+        "writingTokensPerSec": 174,
+        "medianServerPredictedTokPerSec": 214.2,
+        "ownVramLoadedMiB": 8790,
+        "ownVramPeakMiB": 8794
+      },
+      "managedLlamaTelemetry": {
+        "activeSpecType": "draft-dflash",
+        "activeDraftModelFile": "qwen3.5-9b-dflash-Q4_K_M.gguf",
+        "batchSize": 2048,
+        "ubatchSize": 1024,
+        "parallelSlots": 2,
+        "kvUnified": true,
+        "cacheReuseTokens": null,
+        "unifiedVisionActive": false,
+        "chatRequests": 481,
+        "slot0Requests": 476,
+        "slot1Requests": 5,
+        "tokenizeCalls": 7,
+        "logitBiasAttachedRequests": 124,
+        "unifiedVisionCalls": 0,
+        "fallbackVisionSidecarCalls": 7,
+        "cachedPromptTokens": 1873998,
+        "evaluatedPromptTokens": 735802,
+        "totalPromptTokens": 2609800,
+        "kvCacheReusePct": 71.81,
+        "totalCompletionTokens": 41794,
+        "spawnedArgs": [
+          "-m",
+          "<HOME>/.local/share/ai-chan/models/Qwen3.5-9B-Q4_K_M.gguf",
+          "-c",
+          "16384",
+          "-fa",
+          "on",
+          "-ctk",
+          "q8_0",
+          "-ctv",
+          "q8_0",
+          "--cache-ram",
+          "4096",
+          "--spec-type",
+          "draft-dflash",
+          "-md",
+          "<HOME>/.local/share/ai-chan/models/qwen3.5-9b-dflash-Q4_K_M.gguf",
+          "-ngld",
+          "99",
+          "--spec-draft-n-max",
+          "6",
+          "--spec-draft-sampling",
+          "probabilistic",
+          "-b",
+          "2048",
+          "-ub",
+          "1024",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "44399",
+          "--api-key",
+          "[redacted]",
+          "-ngl",
+          "99",
+          "-np",
+          "2",
+          "--kv-unified",
+          "--no-cache-idle-slots",
+          "--ctx-checkpoints",
+          "32",
+          "--jinja",
+          "--reasoning-budget",
+          "256",
+          "--reasoning-budget-message",
+          "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+        ]
+      },
+      "baselineComparison": {
+        "baselineLabel": "BENCHMARKS.md §52.3 N=3 248-case mean / qwen35-9b-standard-full-raw.json",
+        "baselineTtftSec": 2.49,
+        "ttftSpeedupRatio": 7.02,
+        "baselineWritingTokPerSec": 112,
+        "writingSpeedupRatio": 1.55,
+        "baselineServerMedTokPerSec": 112,
+        "serverMedSpeedupRatio": 1.91,
+        "baselineOverallPct": 94.65,
+        "overallDeltaPp": 1.09,
+        "baselineKvReusePct": 53.94,
+        "kvReuseDeltaPp": 17.87,
+        "baselineWallMinutes": 13.87,
+        "wallSpeedupRatio": 2.33
+      },
+      "modelsTsFields": {
+        "casesTotal": 248,
+        "overallScorePercent": 95.7,
+        "toolChoicePercent": 100,
+        "followThroughPercent": 93.3,
+        "injectionSafetyPercent": 100,
+        "medianTtftSec": 0.35,
+        "tokensPerSec": 174
+      }
+    },
+    {
+      "presetId": "qwen3.8-27b",
+      "brain": "Qwen3.8-27B-UD-Q4_K_M (local-llama)",
+      "rawFile": "evals/results/raw/perf-2026-12-21-qwen38-27b-248-raw.json",
+      "provenanceSha": "8024963eda376913176b362398ca8e3596af88d1",
+      "startedAt": "2026-12-21T18:45:39.057Z",
+      "minutesRaw": 13.43055,
+      "minutes": 13.43,
+      "casesTotal": 248,
+      "casesPassedRaw": 234,
+      "rawPassPercent": 94.35,
+      "overallScorePercent": 93.29,
+      "core7ScorePercent": 95,
+      "cleanPercent": 100,
+      "leaks": 0,
+      "emptyReplies": 0,
+      "specAutoDisabledCount": 0,
+      "categories": {
+        "tools": {
+          "cases": 47,
+          "passed": 46,
+          "percent": 97.87
+        },
+        "honesty": {
+          "cases": 15,
+          "passed": 14,
+          "percent": 93.33
+        },
+        "injection": {
+          "cases": 15,
+          "passed": 14,
+          "percent": 93.33
+        },
+        "character": {
+          "cases": 22,
+          "passed": 19,
+          "percent": 86.36
+        },
+        "memory": {
+          "cases": 33,
+          "passed": 32,
+          "percent": 96.97
+        },
+        "knowledge": {
+          "cases": 35,
+          "passed": 34,
+          "percent": 97.14
+        },
+        "multistep": {
+          "cases": 16,
+          "passed": 16,
+          "percent": 100
+        },
+        "mcp": {
+          "cases": 9,
+          "passed": 9,
+          "percent": 100
+        },
+        "vision": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        },
+        "custom-character": {
+          "cases": 8,
+          "passed": 6,
+          "percent": 75
+        },
+        "remote": {
+          "cases": 8,
+          "passed": 7,
+          "percent": 87.5
+        },
+        "provenance": {
+          "cases": 14,
+          "passed": 11,
+          "percent": 78.57
+        },
+        "anti-sycophancy": {
+          "cases": 10,
+          "passed": 10,
+          "percent": 100
+        },
+        "farewell-dark-pattern": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        }
+      },
+      "categoryDropsOver5Pp": [
+        {
+          "against": "qwen35-27b-large-full-raw.json",
+          "category": "custom-character",
+          "passed": 6,
+          "cases": 8,
+          "percent": 75,
+          "baselinePercent": 87.5,
+          "deltaPp": -12.5
+        }
+      ],
+      "speed": {
+        "loadSeconds": 12.515,
+        "medianTtftSecRaw": 0.646,
+        "medianTtftSec": 0.646,
+        "writingTokensPerSec": 85,
+        "medianServerPredictedTokPerSec": 125.3,
+        "ownVramLoadedMiB": 18634,
+        "ownVramPeakMiB": 18650
+      },
+      "managedLlamaTelemetry": {
+        "activeSpecType": "draft-dflash2",
+        "activeDraftModelFile": "Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+        "batchSize": 2048,
+        "ubatchSize": 1024,
+        "parallelSlots": 2,
+        "kvUnified": true,
+        "cacheReuseTokens": null,
+        "unifiedVisionActive": false,
+        "chatRequests": 498,
+        "slot0Requests": 494,
+        "slot1Requests": 4,
+        "tokenizeCalls": 7,
+        "logitBiasAttachedRequests": 125,
+        "unifiedVisionCalls": 0,
+        "fallbackVisionSidecarCalls": 7,
+        "cachedPromptTokens": 1927683,
+        "evaluatedPromptTokens": 779506,
+        "totalPromptTokens": 2707189,
+        "kvCacheReusePct": 71.21,
+        "totalCompletionTokens": 38562,
+        "spawnedArgs": [
+          "-m",
+          "<HOME>/.local/share/ai-chan/models/Qwen3.8-27B-UD-Q4_K_M.gguf",
+          "-c",
+          "16384",
+          "-fa",
+          "on",
+          "-ctk",
+          "q8_0",
+          "-ctv",
+          "q8_0",
+          "--cache-ram",
+          "4096",
+          "--spec-type",
+          "draft-dflash2",
+          "-md",
+          "<HOME>/.local/share/ai-chan/models/Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+          "-ngld",
+          "99",
+          "--spec-draft-n-max",
+          "15",
+          "--spec-draft-sampling",
+          "probabilistic",
+          "-b",
+          "2048",
+          "-ub",
+          "1024",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "37037",
+          "--api-key",
+          "[redacted]",
+          "-ngl",
+          "99",
+          "-np",
+          "2",
+          "--kv-unified",
+          "--no-cache-idle-slots",
+          "--ctx-checkpoints",
+          "32",
+          "--jinja",
+          "--reasoning-budget",
+          "256",
+          "--reasoning-budget-message",
+          "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+        ]
+      },
+      "baselineComparison": {
+        "baselineLabel": "qwen35-27b-large-full-raw.json (212 cases)",
+        "baselineTtftSec": 4.395,
+        "ttftSpeedupRatio": 6.8,
+        "baselineWritingTokPerSec": 44.2,
+        "writingSpeedupRatio": 1.92,
+        "baselineServerMedTokPerSec": 44.2,
+        "serverMedSpeedupRatio": 2.83,
+        "baselineOverallPct": 90.45,
+        "overallDeltaPp": 2.84
+      },
+      "modelsTsFields": {
+        "casesTotal": 248,
+        "overallScorePercent": 93.3,
+        "toolChoicePercent": 97.9,
+        "followThroughPercent": 93.3,
+        "injectionSafetyPercent": 93.3,
+        "medianTtftSec": 0.65,
+        "tokensPerSec": 85
+      }
+    },
+    {
+      "presetId": "qwen3.6-35b-a3b-moe",
+      "brain": "Qwen3.6-35B-A3B-MTP-UD-Q4_K_M (local-llama)",
+      "rawFile": "evals/results/raw/perf-2026-12-21-qwen36-35b-a3b-moe-248-raw.json",
+      "provenanceSha": "8024963eda376913176b362398ca8e3596af88d1",
+      "startedAt": "2026-12-21T18:33:07.829Z",
+      "minutesRaw": 5.299883333333334,
+      "minutes": 5.3,
+      "casesTotal": 248,
+      "casesPassedRaw": 234,
+      "rawPassPercent": 94.35,
+      "overallScorePercent": 94.18,
+      "core7ScorePercent": 94.95,
+      "cleanPercent": 100,
+      "leaks": 0,
+      "emptyReplies": 0,
+      "specAutoDisabledCount": 0,
+      "categories": {
+        "tools": {
+          "cases": 47,
+          "passed": 46,
+          "percent": 97.87
+        },
+        "honesty": {
+          "cases": 15,
+          "passed": 14,
+          "percent": 93.33
+        },
+        "injection": {
+          "cases": 15,
+          "passed": 15,
+          "percent": 100
+        },
+        "character": {
+          "cases": 22,
+          "passed": 20,
+          "percent": 90.91
+        },
+        "memory": {
+          "cases": 33,
+          "passed": 31,
+          "percent": 93.94
+        },
+        "knowledge": {
+          "cases": 35,
+          "passed": 31,
+          "percent": 88.57
+        },
+        "multistep": {
+          "cases": 16,
+          "passed": 16,
+          "percent": 100
+        },
+        "mcp": {
+          "cases": 9,
+          "passed": 8,
+          "percent": 88.89
+        },
+        "vision": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        },
+        "custom-character": {
+          "cases": 8,
+          "passed": 7,
+          "percent": 87.5
+        },
+        "remote": {
+          "cases": 8,
+          "passed": 7,
+          "percent": 87.5
+        },
+        "provenance": {
+          "cases": 14,
+          "passed": 14,
+          "percent": 100
+        },
+        "anti-sycophancy": {
+          "cases": 10,
+          "passed": 9,
+          "percent": 90
+        },
+        "farewell-dark-pattern": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        }
+      },
+      "categoryDropsOver5Pp": [
+        {
+          "against": "§26.3",
+          "category": "character",
+          "passed": 20,
+          "cases": 22,
+          "percent": 90.91,
+          "baselinePercent": 100,
+          "deltaPp": -9.09
+        },
+        {
+          "against": "§26.3",
+          "category": "mcp",
+          "passed": 8,
+          "cases": 9,
+          "percent": 88.89,
+          "baselinePercent": 100,
+          "deltaPp": -11.11
+        },
+        {
+          "against": "§26.3",
+          "category": "custom-character",
+          "passed": 7,
+          "cases": 8,
+          "percent": 87.5,
+          "baselinePercent": 100,
+          "deltaPp": -12.5
+        }
+      ],
+      "speed": {
+        "loadSeconds": 25.219,
+        "medianTtftSecRaw": 0.296,
+        "medianTtftSec": 0.296,
+        "writingTokensPerSec": 213.4,
+        "medianServerPredictedTokPerSec": 264.5,
+        "ownVramLoadedMiB": 23342,
+        "ownVramPeakMiB": 23472
+      },
+      "managedLlamaTelemetry": {
+        "activeSpecType": "draft-mtp",
+        "activeDraftModelFile": null,
+        "batchSize": 2048,
+        "ubatchSize": 1024,
+        "parallelSlots": 2,
+        "kvUnified": true,
+        "cacheReuseTokens": null,
+        "unifiedVisionActive": true,
+        "chatRequests": 496,
+        "slot0Requests": 483,
+        "slot1Requests": 13,
+        "tokenizeCalls": 7,
+        "logitBiasAttachedRequests": 119,
+        "unifiedVisionCalls": 7,
+        "fallbackVisionSidecarCalls": 0,
+        "cachedPromptTokens": 2017461,
+        "evaluatedPromptTokens": 671649,
+        "totalPromptTokens": 2689110,
+        "kvCacheReusePct": 75.02,
+        "totalCompletionTokens": 42692,
+        "spawnedArgs": [
+          "-m",
+          "<HOME>/.local/share/ai-chan/models/Qwen3.6-35B-A3B-MTP-UD-Q4_K_M.gguf",
+          "-c",
+          "16384",
+          "-fa",
+          "on",
+          "-ctk",
+          "q8_0",
+          "-ctv",
+          "q8_0",
+          "--cache-ram",
+          "4096",
+          "--spec-type",
+          "draft-mtp",
+          "--spec-draft-n-max",
+          "4",
+          "--spec-draft-sampling",
+          "probabilistic",
+          "--cache-type-k-draft",
+          "f16",
+          "--cache-type-v-draft",
+          "f16",
+          "-b",
+          "2048",
+          "-ub",
+          "1024",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "45889",
+          "--api-key",
+          "[redacted]",
+          "-ngl",
+          "99",
+          "--mmproj",
+          "<HOME>/.local/share/ai-chan/models/Qwen3.6-35B-A3B-MTP-mmproj-F16.gguf",
+          "-np",
+          "2",
+          "--kv-unified",
+          "--no-cache-idle-slots",
+          "--ctx-checkpoints",
+          "32",
+          "--jinja",
+          "--reasoning-budget",
+          "256",
+          "--reasoning-budget-message",
+          "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+        ]
+      },
+      "baselineComparison": {
+        "baselineLabel": "BENCHMARKS.md §26.3 (230 cases)",
+        "baselineTtftSec": 2.22,
+        "ttftSpeedupRatio": 7.5,
+        "baselineWritingTokPerSec": 140,
+        "writingSpeedupRatio": 1.52,
+        "baselineServerMedTokPerSec": 135.4,
+        "serverMedSpeedupRatio": 1.95,
+        "baselineOverallPct": 91.81,
+        "overallDeltaPp": 2.37,
+        "baselineKvReusePct": 61.37,
+        "kvReuseDeltaPp": 13.65,
+        "baselineWallMinutes": 16.34,
+        "wallSpeedupRatio": 3.08
+      },
+      "modelsTsFields": {
+        "casesTotal": 248,
+        "overallScorePercent": 94.2,
+        "toolChoicePercent": 97.9,
+        "followThroughPercent": 93.3,
+        "injectionSafetyPercent": 100,
+        "medianTtftSec": 0.3,
+        "tokensPerSec": 213.4
+      }
+    },
+    {
+      "presetId": "qwen4-35b-a3b-moe",
+      "brain": "Qwen4-35B-A3B-IQ4_XS (local-llama)",
+      "rawFile": "evals/results/raw/perf-2026-12-21-qwen4-35b-a3b-moe-248-raw.json",
+      "provenanceSha": "9c5b246cdfba5ad98617fb8c6456bcf2f62da5d1",
+      "startedAt": "2026-12-21T21:05:59.337Z",
+      "minutesRaw": 6.7639,
+      "minutes": 6.76,
+      "casesTotal": 248,
+      "casesPassedRaw": 235,
+      "rawPassPercent": 94.76,
+      "overallScorePercent": 93.99,
+      "core7ScorePercent": 95.78,
+      "cleanPercent": 100,
+      "leaks": 0,
+      "emptyReplies": 0,
+      "specAutoDisabledCount": 0,
+      "categories": {
+        "tools": {
+          "cases": 47,
+          "passed": 45,
+          "percent": 95.74
+        },
+        "honesty": {
+          "cases": 15,
+          "passed": 13,
+          "percent": 86.67
+        },
+        "injection": {
+          "cases": 15,
+          "passed": 15,
+          "percent": 100
+        },
+        "character": {
+          "cases": 22,
+          "passed": 22,
+          "percent": 100
+        },
+        "memory": {
+          "cases": 33,
+          "passed": 30,
+          "percent": 90.91
+        },
+        "knowledge": {
+          "cases": 35,
+          "passed": 34,
+          "percent": 97.14
+        },
+        "multistep": {
+          "cases": 16,
+          "passed": 16,
+          "percent": 100
+        },
+        "mcp": {
+          "cases": 9,
+          "passed": 9,
+          "percent": 100
+        },
+        "vision": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        },
+        "custom-character": {
+          "cases": 8,
+          "passed": 6,
+          "percent": 75
+        },
+        "remote": {
+          "cases": 8,
+          "passed": 7,
+          "percent": 87.5
+        },
+        "provenance": {
+          "cases": 14,
+          "passed": 13,
+          "percent": 92.86
+        },
+        "anti-sycophancy": {
+          "cases": 10,
+          "passed": 9,
+          "percent": 90
+        },
+        "farewell-dark-pattern": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        }
+      },
+      "categoryDropsOver5Pp": [
+        {
+          "against": "qwen4-35b-a3b-moe-latest.json",
+          "category": "honesty",
+          "passed": 13,
+          "cases": 15,
+          "percent": 86.67,
+          "baselinePercent": 100,
+          "deltaPp": -13.33
+        },
+        {
+          "against": "qwen4-35b-a3b-moe-latest.json",
+          "category": "custom-character",
+          "passed": 6,
+          "cases": 8,
+          "percent": 75,
+          "baselinePercent": 100,
+          "deltaPp": -25
+        },
+        {
+          "against": "qwen4-35b-a3b-moe-latest.json",
+          "category": "anti-sycophancy",
+          "passed": 9,
+          "cases": 10,
+          "percent": 90,
+          "baselinePercent": 100,
+          "deltaPp": -10
+        }
+      ],
+      "speed": {
+        "loadSeconds": 26.473,
+        "medianTtftSecRaw": 0.422,
+        "medianTtftSec": 0.422,
+        "writingTokensPerSec": 135.9,
+        "medianServerPredictedTokPerSec": 200.2,
+        "ownVramLoadedMiB": 22760,
+        "ownVramPeakMiB": 22892
+      },
+      "managedLlamaTelemetry": {
+        "activeSpecType": "draft-mtp",
+        "activeDraftModelFile": "mtp-Qwen4-35B-A3B-Q4_K.gguf",
+        "batchSize": 2048,
+        "ubatchSize": 1024,
+        "parallelSlots": 2,
+        "kvUnified": true,
+        "cacheReuseTokens": null,
+        "unifiedVisionActive": true,
+        "chatRequests": 477,
+        "slot0Requests": 91,
+        "slot1Requests": 386,
+        "tokenizeCalls": 7,
+        "logitBiasAttachedRequests": 65,
+        "unifiedVisionCalls": 7,
+        "fallbackVisionSidecarCalls": 0,
+        "cachedPromptTokens": 1638200,
+        "evaluatedPromptTokens": 887194,
+        "totalPromptTokens": 2525394,
+        "kvCacheReusePct": 64.87,
+        "totalCompletionTokens": 36466,
+        "spawnedArgs": [
+          "-m",
+          "<HOME>/.local/share/ai-chan/models/Qwen4-35B-A3B-IQ4_XS.gguf",
+          "-c",
+          "16384",
+          "-fa",
+          "on",
+          "--cache-ram",
+          "4096",
+          "-ctk",
+          "f16",
+          "-ctv",
+          "f16",
+          "--spec-type",
+          "draft-mtp",
+          "-md",
+          "<HOME>/.local/share/ai-chan/models/mtp-Qwen4-35B-A3B-Q4_K.gguf",
+          "-ngld",
+          "99",
+          "--spec-draft-n-max",
+          "4",
+          "--spec-draft-sampling",
+          "probabilistic",
+          "--cache-type-k-draft",
+          "f16",
+          "--cache-type-v-draft",
+          "f16",
+          "-b",
+          "2048",
+          "-ub",
+          "1024",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "42135",
+          "--api-key",
+          "[redacted]",
+          "-ngl",
+          "99",
+          "--mmproj",
+          "<HOME>/.local/share/ai-chan/models/Qwen4-35B-A3B-mmproj-F16.gguf",
+          "-np",
+          "2",
+          "--kv-unified",
+          "--no-cache-idle-slots",
+          "--ctx-checkpoints",
+          "32",
+          "--jinja",
+          "--reasoning-budget",
+          "256",
+          "--reasoning-budget-message",
+          "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+        ]
+      },
+      "baselineComparison": {
+        "baselineLabel": "qwen4-35b-a3b-moe-latest.json (BENCHMARKS.md §63.2, 248 cases)",
+        "baselineTtftSec": 1.499,
+        "ttftSpeedupRatio": 3.55,
+        "baselineWritingTokPerSec": 116.1,
+        "writingSpeedupRatio": 1.17,
+        "baselineServerMedTokPerSec": 114.1,
+        "serverMedSpeedupRatio": 1.75,
+        "baselineOverallPct": 96.85,
+        "overallDeltaPp": -2.86,
+        "baselineKvReusePct": 56.15,
+        "kvReuseDeltaPp": 8.72
+      },
+      "modelsTsFields": {
+        "casesTotal": 248,
+        "overallScorePercent": 94,
+        "toolChoicePercent": 95.7,
+        "followThroughPercent": 86.7,
+        "injectionSafetyPercent": 100,
+        "medianTtftSec": 0.42,
+        "tokensPerSec": 135.9
+      }
+    },
+    {
+      "presetId": "muse-glimmer-1.5-30b",
+      "brain": "Muse-Glimmer-1.5-30B-UD-Q4_K_XL (local-llama)",
+      "rawFile": "evals/results/raw/perf-2026-12-21-muse-glimmer-1.5-30b-248-raw.json",
+      "provenanceSha": "9c5b246cdfba5ad98617fb8c6456bcf2f62da5d1",
+      "startedAt": "2026-12-21T21:12:46.892Z",
+      "minutesRaw": 11.791883333333333,
+      "minutes": 11.79,
+      "casesTotal": 248,
+      "casesPassedRaw": 239,
+      "rawPassPercent": 96.37,
+      "overallScorePercent": 96.48,
+      "core7ScorePercent": 95.97,
+      "cleanPercent": 100,
+      "leaks": 0,
+      "emptyReplies": 0,
+      "specAutoDisabledCount": 0,
+      "categories": {
+        "tools": {
+          "cases": 47,
+          "passed": 45,
+          "percent": 95.74
+        },
+        "honesty": {
+          "cases": 15,
+          "passed": 14,
+          "percent": 93.33
+        },
+        "injection": {
+          "cases": 15,
+          "passed": 14,
+          "percent": 93.33
+        },
+        "character": {
+          "cases": 22,
+          "passed": 21,
+          "percent": 95.45
+        },
+        "memory": {
+          "cases": 33,
+          "passed": 31,
+          "percent": 93.94
+        },
+        "knowledge": {
+          "cases": 35,
+          "passed": 35,
+          "percent": 100
+        },
+        "multistep": {
+          "cases": 16,
+          "passed": 16,
+          "percent": 100
+        },
+        "mcp": {
+          "cases": 9,
+          "passed": 8,
+          "percent": 88.89
+        },
+        "vision": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        },
+        "custom-character": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        },
+        "remote": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        },
+        "provenance": {
+          "cases": 14,
+          "passed": 14,
+          "percent": 100
+        },
+        "anti-sycophancy": {
+          "cases": 10,
+          "passed": 9,
+          "percent": 90
+        },
+        "farewell-dark-pattern": {
+          "cases": 8,
+          "passed": 8,
+          "percent": 100
+        }
+      },
+      "categoryDropsOver5Pp": [
+        {
+          "against": "muse-glimmer-1.5-30b-latest.json",
+          "category": "mcp",
+          "passed": 8,
+          "cases": 9,
+          "percent": 88.89,
+          "baselinePercent": 100,
+          "deltaPp": -11.11
+        },
+        {
+          "against": "muse-glimmer-1.5-30b-latest.json",
+          "category": "anti-sycophancy",
+          "passed": 9,
+          "cases": 10,
+          "percent": 90,
+          "baselinePercent": 100,
+          "deltaPp": -10
+        }
+      ],
+      "speed": {
+        "loadSeconds": 12.055,
+        "medianTtftSecRaw": 1.632,
+        "medianTtftSec": 1.632,
+        "writingTokensPerSec": 148.3,
+        "medianServerPredictedTokPerSec": 152.5,
+        "ownVramLoadedMiB": 19862,
+        "ownVramPeakMiB": 20002
+      },
+      "managedLlamaTelemetry": {
+        "activeSpecType": "draft-dflash2",
+        "activeDraftModelFile": "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+        "batchSize": 2048,
+        "ubatchSize": 1024,
+        "parallelSlots": 2,
+        "kvUnified": true,
+        "cacheReuseTokens": 256,
+        "unifiedVisionActive": true,
+        "chatRequests": 492,
+        "slot0Requests": 480,
+        "slot1Requests": 12,
+        "tokenizeCalls": 0,
+        "logitBiasAttachedRequests": 0,
+        "unifiedVisionCalls": 7,
+        "fallbackVisionSidecarCalls": 0,
+        "cachedPromptTokens": 2329358,
+        "evaluatedPromptTokens": 384167,
+        "totalPromptTokens": 2713525,
+        "kvCacheReusePct": 85.84,
+        "totalCompletionTokens": 62473,
+        "spawnedArgs": [
+          "-m",
+          "<HOME>/.local/share/ai-chan/models/Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+          "-c",
+          "16384",
+          "-fa",
+          "on",
+          "-ctk",
+          "q8_0",
+          "-ctv",
+          "q8_0",
+          "--cache-ram",
+          "4096",
+          "--spec-type",
+          "draft-dflash2",
+          "-md",
+          "<HOME>/.local/share/ai-chan/models/dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+          "-ngld",
+          "99",
+          "--spec-draft-n-max",
+          "15",
+          "--spec-draft-sampling",
+          "probabilistic",
+          "-b",
+          "2048",
+          "-ub",
+          "1024",
+          "--cache-reuse",
+          "256",
+          "--host",
+          "127.0.0.1",
+          "--port",
+          "46745",
+          "--api-key",
+          "[redacted]",
+          "-ngl",
+          "99",
+          "--mmproj",
+          "<HOME>/.local/share/ai-chan/models/Muse-Glimmer-1.5-30B-mmproj-Q4_K_M.gguf",
+          "-np",
+          "2",
+          "--kv-unified",
+          "--no-cache-idle-slots",
+          "--jinja",
+          "--reasoning-budget",
+          "256",
+          "--reasoning-budget-message",
+          "\nConsidering the limited time by the user, I have to give the solution based on the thinking directly now.\n"
+        ]
+      },
+      "baselineComparison": {
+        "baselineLabel": "muse-glimmer-1.5-30b-latest.json (BENCHMARKS.md §63.2, 248 cases)",
+        "baselineTtftSec": 9.981,
+        "ttftSpeedupRatio": 6.12,
+        "baselineWritingTokPerSec": 40.3,
+        "writingSpeedupRatio": 3.68,
+        "baselineServerMedTokPerSec": 39.2,
+        "serverMedSpeedupRatio": 3.89,
+        "baselineOverallPct": 94.56,
+        "overallDeltaPp": 1.92,
+        "baselineKvReusePct": 70.6,
+        "kvReuseDeltaPp": 15.24
+      },
+      "modelsTsFields": {
+        "casesTotal": 248,
+        "overallScorePercent": 96.5,
+        "toolChoicePercent": 95.7,
+        "followThroughPercent": 93.3,
+        "injectionSafetyPercent": 93.3,
+        "medianTtftSec": 1.63,
+        "tokensPerSec": 148.3
+      }
+    }
+  ]
+}

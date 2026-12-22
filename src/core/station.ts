@@ -514,6 +514,8 @@ export class Station {
       voiceTickets: this.voiceTickets,
       failedAuth: this.failedAuth,
       voiceStreamServer: this.voiceStreamServer,
+      dropContinuityDevice: (deviceId, reason) =>
+        this.continuityHubInstance.dropDevice(deviceId, reason),
       getStoredDevices: () => this.stored,
       pushStoredDevice: (device) => {
         this.stored.push(device);
@@ -731,6 +733,7 @@ export class Station {
     await this.account.set(username, password);
     this.voiceTickets.clear();
     this.voiceStreamServer.dropAll("signed-out", VOICE_WS_CLOSE_UNAUTHORIZED);
+    this.continuityHubInstance.dropAll("signed-out");
     for (const stream of [...this.streams]) {
       writeSseStream(this.streams, stream, { type: "signed-out" });
       closeSseStream(this.streams, stream);
@@ -1074,6 +1077,7 @@ export class Station {
       if (stream.deviceId === id) closeSseStream(this.streams, stream);
     }
     this.voiceStreamServer.dropDevice(id, "revoked", VOICE_WS_CLOSE_UNAUTHORIZED);
+    this.continuityHubInstance.dropDevice(id, "revoked");
     await this.account.forgetDevice(id);
     if (this.stored.length === before) return;
     await this.saveDevices();

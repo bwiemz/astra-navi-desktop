@@ -564,9 +564,9 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
       importProfileBackup(dupArchive, targetDir, { allowUnencryptedLegacy: true }),
     ).rejects.toThrow(/Duplicate entry/i);
 
-    // Gzip bomb (>128 MiB uncompressed)
+    // Gzip bomb (>256 MiB envelope JSON uncompressed ceiling)
     const bombArchive = join(dir, "bomb.anprof");
-    await writeFile(bombArchive, gzipSync(Buffer.alloc(130 * 1024 * 1024, 0x20)));
+    await writeFile(bombArchive, gzipSync(Buffer.alloc(260 * 1024 * 1024, 0x20)));
     await expect(importProfileBackup(bombArchive, targetDir)).rejects.toThrow(/decompress/i);
 
     // Unencrypted ASTRANAVI_PROFILE_V1 is rejected by default & symlink target destination refused

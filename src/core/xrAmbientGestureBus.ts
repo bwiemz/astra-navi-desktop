@@ -170,13 +170,54 @@ export interface XrAmbientGestureBusOptions {
   readonly isHighImpactCommand?: (command: string, title?: string) => boolean;
 }
 
-const FALLBACK_HIGH_IMPACT_RE =
-  /(?:^|[\s_.:/\\-])(?:shell|bash|sh|powershell|pwsh|cmd|run_command|exec|sudo|rm|write_file|edit_file|delete_file|unlink|credentials?|passwords?|secrets?|api_?key|tokens?|ssh_?key|private_?key|payments?|paypal|stripe|wire|transfer|bank|crypto|sign_tx)(?:$|[\s_.:/\\-])|[|`;>]|\$\(|&&/i;
+const XR_SAFE_AMBIENT_EXACT_IDS = new Set([
+  "hud_notification_safe_ack",
+  "notification_ack",
+  "notification_dismiss",
+  "notification_snooze",
+  "reminder_ack",
+  "reminder_dismiss",
+  "reminder_snooze",
+  "calendar_snooze_5m",
+  "リマインダー確認",
+  "提醒确认",
+]);
+
+const XR_SAFE_AMBIENT_ID_RE =
+  /^(?:calendar|reminder|timer|alarm|notification)_(?:ack|dismiss|snooze)(?:_[a-z0-9]{1,12})?$/i;
+
+const XR_SAFE_AMBIENT_PREFIX_RE =
+  /^(?:lights|focus|media|timer|alarm|reminder|calendar):\s*[\p{L}\p{N}\s.,!?_-]{1,80}$/u;
+
+const XR_SAFE_AMBIENT_META_RE = /[|;&$`><(){}\\/'"\n\r]|(?:^|[\s:_-])--?auto-approve|:\/\//;
+
+const XR_HIGH_IMPACT_VERB_RE =
+  /(?:^|[\s_.:/\\-])(?:shell|bash|sh|zsh|fish|powershell(?:\.exe)?|pwsh|cmd(?:\.exe)?|run_command|exec|execsync|eval|spawn|spawnsync|child_process|terminal|sudo|doas|rm|rmdir|del|remove-item|chmod|chown|mkfs|dd|kill|pkill|systemctl|shutdown|reboot|terraform|tofu|git|push|psql|sql|drop|destroy|docker|kubectl|ssh|scp|curl|wget|osascript|wscript|cscript|mshta|regedit|schtasks|node|perl|ruby|python3?|php|write_file|writefile|writefilesync|edit_file|editfile|delete_file|deletefile|delete|file_write|save_file|savefile|create_file|createfile|overwrite|truncate|unlink|unlinksync|rmsync|patch_file|apply_patch|tee|mv|install|uninstall|credentials?|passwords?|passwd|secrets?|api_?key|tokens?|ssh_?key|id_rsa|id_ed25519|keychain|vault|oauth|cookies?|private_?key|bearer|jwt|totp|mfa|2fa|seed|mnemonic|\.env|aws_access|payments?|pay|paypal|venmo|purchase|buy|checkout|transfer|wire|bank|invoice|billing|stripe|credit_?card|debit|wallet|crypto|bitcoin|eth_send|sign_tx|charge|refund|iban|ach)(?:$|[\s_.:/\\-])|ghp_|シェル|コマンド実行|実行命令|执行命令|运行命令|系统命令|端末|终端|ファイル書|書き込|上書き|ファイル削除|削除|写入文件|寫入文件|修改文件|覆盖文件|删除文件|删除|パスワード|認証情報|秘密鍵|トークン|シークレット|密码|密碼|凭证|憑證|私钥|私鑰|密钥|密鑰|令牌|口令|銀行振込|振込|決済|支払|送金|購入|銀行轉帳|银行转账|转账|轉帳|付款|支付|汇款|匯款|购买|購買|刷卡|钱包/i;
+
+/**
+ * Strict fail-closed allowlist check for ambient XR micro-gestures (`xr_hud`):
+ * returns `true` (high-impact / PC-only) for EVERYTHING unless the normalized command
+ * strictly matches a harmless notification, reminder, calendar-snooze, or comfort action
+ * with zero shell metacharacters or destructive/sensitive verbs.
+ */
+export function isXrSafeAmbientAllowlistedCommand(command: string, title = ""): boolean {
+  if (typeof command !== "string" || command.length > 200) return false;
+  if (typeof title === "string" && title.length > 200) return false;
+  const cleanCmd = withoutUnseen(command.normalize("NFKC")).trim();
+  if (!cleanCmd || cleanCmd.length > 160) return false;
+  const cleanTitle = withoutUnseen((typeof title === "string" ? title : "").normalize("NFKC")).trim();
+  const combined = cleanTitle ? `${cleanCmd} ${cleanTitle}` : cleanCmd;
+  if (XR_SAFE_AMBIENT_META_RE.test(combined)) return false;
+  if (XR_HIGH_IMPACT_VERB_RE.test(combined)) return false;
+  return (
+    XR_SAFE_AMBIENT_EXACT_IDS.has(cleanCmd) ||
+    XR_SAFE_AMBIENT_ID_RE.test(cleanCmd) ||
+    XR_SAFE_AMBIENT_PREFIX_RE.test(cleanCmd)
+  );
+}
 
 function defaultHighImpactCheck(command: string, title = ""): boolean {
-  const combined = withoutUnseen(`${command} ${title}`.normalize("NFKC")).trim();
-  if (!combined || combined.length > 4_096) return true;
-  return FALLBACK_HIGH_IMPACT_RE.test(combined);
+  return !isXrSafeAmbientAllowlistedCommand(command, title);
 }
 
 export function classifyGestureModalityFamily(

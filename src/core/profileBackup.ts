@@ -154,8 +154,9 @@ export {
 
 export const PROFILE_BACKUP_MAGIC = "ASTRANAVI_PROFILE_V1";
 export const PROFILE_BACKUP_ENC_MAGIC = "ASTRANAVI_PROFILE_ENC_V1";
-export const MAX_ARCHIVE_COMPRESSED_BYTES = 64 * 1024 * 1024;
+export const MAX_ARCHIVE_COMPRESSED_BYTES = 200 * 1024 * 1024;
 export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
+export const MAX_ARCHIVE_ENVELOPE_JSON_BYTES = 256 * 1024 * 1024;
 export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
@@ -1115,10 +1116,29 @@ export async function exportProfileBackup(
     files: packed,
   };
   const jsonText = encryptBackupJson(JSON.stringify(payload), passphrase);
+  if (Buffer.byteLength(jsonText, "utf8") > MAX_ARCHIVE_ENVELOPE_JSON_BYTES) {
+    throw new Error(
+      `Exported profile envelope exceeds ${MAX_ARCHIVE_ENVELOPE_JSON_BYTES} byte safety limit.`,
+    );
+  }
   const compressed = gzipSync(Buffer.from(jsonText, "utf8"), { level: 6 });
+  if (compressed.byteLength > MAX_ARCHIVE_COMPRESSED_BYTES) {
+    throw new Error(
+      `Exported compressed profile archive exceeds ${MAX_ARCHIVE_COMPRESSED_BYTES} byte safety limit.`,
+    );
+  }
 
   await mkdir(dirname(archivePath), { recursive: true, mode: 0o700 });
   await writeAtomicPrivate(archivePath, compressed);
+  try {
+    await inspectProfileBackup(archivePath, { passphrase });
+  } catch (error) {
+    await rm(archivePath, { force: true }).catch(() => undefined);
+    throw new Error(
+      `Exported profile archive failed round-trip integrity check and was removed: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
 
   return {
     version: 1,
@@ -1158,11 +1178,19 @@ function parseAndVerifyArchive(
   }
   let plain: Buffer;
   try {
-    plain = gunzipSync(rawGzip, { maxOutputLength: MAX_ARCHIVE_UNCOMPRESSED_BYTES });
+    plain = gunzipSync(rawGzip, { maxOutputLength: MAX_ARCHIVE_ENVELOPE_JSON_BYTES });
   } catch (error) {
     throw new Error(
       `Invalid profile archive: could not decompress cleanly (${error instanceof Error ? error.message : String(error)}).`,
       { cause: error },
+    );
+  }
+  if (
+    plain.byteLength > 32 * 1024 * 1024 &&
+    plain.byteLength / Math.max(1, rawGzip.byteLength) > 100
+  ) {
+    throw new Error(
+      "Invalid profile archive: decompression ratio exceeded safety limit (possible decompression bomb).",
     );
   }
   let rawJson: unknown;

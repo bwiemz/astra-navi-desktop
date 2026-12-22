@@ -188,6 +188,8 @@ export class ReminderStore {
   private timer: NodeJS.Timeout | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private started = false;
+  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
   constructor(
     file: string,
@@ -213,8 +215,22 @@ export class ReminderStore {
     return new Date(this.nowMs());
   }
 
-  /** Loads saved reminders and starts watching the clock. */
-  async start(): Promise<void> {
+  /** Lazily loads saved reminders once so CLI or early-startup writes never overwrite existing entries. */
+  async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    if (!this.loadPromise) {
+      this.loadPromise = this.loadFromDisk()
+        .then(() => {
+          this.loaded = true;
+        })
+        .finally(() => {
+          this.loadPromise = null;
+        });
+    }
+    await this.loadPromise;
+  }
+
+  private async loadFromDisk(): Promise<void> {
     try {
       const text = this.sealed ? await this.sealed.read() : await readFile(this.file, "utf8");
       if (text !== null) {
@@ -236,6 +252,11 @@ export class ReminderStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("[reminders]", error);
     }
+  }
+
+  /** Loads saved reminders and starts watching the clock. */
+  async start(): Promise<void> {
+    await this.ensureLoaded();
     this.started = true;
     this.schedule();
   }
@@ -256,6 +277,7 @@ export class ReminderStore {
   }
 
   async add(text: string, due: Date, daily = false): Promise<Reminder> {
+    await this.ensureLoaded();
     const trimmed = tidyText(text);
     if (!trimmed) throw new Error("A reminder needs to say what it is for.");
     const reminder: Reminder = {
@@ -278,6 +300,7 @@ export class ReminderStore {
   }
 
   async cancel(id: string): Promise<boolean> {
+    await this.ensureLoaded();
     const before = this.reminders.length;
     this.reminders = this.reminders.filter((reminder) => reminder.id !== id);
     if (this.reminders.length === before) return false;
@@ -294,6 +317,7 @@ export class ReminderStore {
     id: string,
     change: { due?: Date; text?: string },
   ): Promise<{ ok: true; reminder: Reminder } | { ok: false; reason: "not-found" | "not-saved" }> {
+    await this.ensureLoaded();
     // A one-off that has fired is gone from the list, so it is not found, never re-added.
     const reminder = this.reminders.find((other) => other.id === id);
     if (!reminder) return { ok: false, reason: "not-found" };

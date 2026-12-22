@@ -74,6 +74,7 @@ export interface AuthStreamsHost {
   readonly voiceTickets: Map<string, VoiceTicketEntry>;
   readonly failedAuth: Tally;
   readonly voiceStreamServer: StationVoiceStreamServer;
+  dropContinuityDevice(deviceId: string, reason?: string): void;
   getStoredDevices(): StoredDevice[];
   pushStoredDevice(device: StoredDevice): void;
   getPairing(): PairingWindow | null;
@@ -179,6 +180,7 @@ function completeTakeover(host: AuthStreamsHost, device: StoredDevice, hash: Buf
     if (entry.deviceId === device.id) host.voiceTickets.delete(ticket);
   }
   host.voiceStreamServer.dropDevice(device.id, "takeover", VOICE_WS_CLOSE_UNAUTHORIZED);
+  host.dropContinuityDevice(device.id, "takeover");
   host.account.endAccess(device.id).catch((error: unknown) => console.warn("[station]", error));
   host.saveDevices().catch((error: unknown) => console.warn("[station]", error));
 }
@@ -323,6 +325,7 @@ export async function handleSignInRoute(
       if (entry.deviceId === device.id) host.voiceTickets.delete(ticket);
     }
     host.voiceStreamServer.dropDevice(device.id, "signed-out", VOICE_WS_CLOSE_UNAUTHORIZED);
+    host.dropContinuityDevice(device.id, "signed-out");
     for (const stream of [...host.streams]) {
       if (stream.deviceId === device.id) closeSseStream(host.streams, stream);
     }
