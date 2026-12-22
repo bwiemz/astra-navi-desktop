@@ -332,8 +332,22 @@ describe("Audit 2 Wave 2 — Missions, Constraints, Build-Fix CoW Sandbox & Self
       return origWrite.call(this, text);
     });
 
+    const waitForState = async (
+      predicate: () => boolean,
+      label: string,
+      timeoutMs = 10_000,
+    ): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate() && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      if (!predicate()) {
+        throw new Error(`Timed out waiting for mission condition: ${label}`);
+      }
+    };
+
     await board.add(mission);
-    await new Promise((r) => setTimeout(r, 150));
+    await waitForState(() => board.get(mission.id)?.state === "blocked", "blocked after save failure");
 
     const blocked = board.get(mission.id);
     expect(blocked?.state).toBe("blocked");
@@ -344,7 +358,7 @@ describe("Audit 2 Wave 2 — Missions, Constraints, Build-Fix CoW Sandbox & Self
     // Once storage recovers, resume() completes cleanly.
     const resumed = await board.resume(mission.id);
     expect(resumed).toBe(true);
-    await new Promise((r) => setTimeout(r, 150));
+    await waitForState(() => board.get(mission.id)?.state === "completed", "completed after resume");
     const finished: DurableMission | null = board.get(mission.id);
     expect(finished?.state).toBe("completed");
     expect(runs).toBe(1);

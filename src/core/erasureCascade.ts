@@ -50,6 +50,7 @@ import type { HerStore } from "./store.ts";
  * containing ZERO raw target/canary plaintext, sealed in `erasure-receipts.enc`.
  */
 
+export { formatProjectErasureSummary, summarizeExecutedErasureSurfaces } from "../shared/erasureSurfaceSummary.ts";
 /** Sealed erasure cascade receipt ledger inside `dataDir` (registered in `zpDataDir.ts` & `profileBackup.ts`). */
 export const ERASURE_RECEIPTS_SEALED_FILE = "erasure-receipts.enc" as const;
 

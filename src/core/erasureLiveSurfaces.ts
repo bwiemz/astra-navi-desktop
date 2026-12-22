@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { CLOCK_MARK } from "./clock.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { SealedDocument } from "./sealedFile.ts";
@@ -93,12 +94,66 @@ function splitGenericExchanges<T extends { type?: string }>(
   return { leading, exchanges };
 }
 
-function stringifyEntry(entry: unknown): string {
-  try {
-    return JSON.stringify(entry) ?? "";
-  } catch {
-    return "";
+const HISTORY_NODE_TYPES = new Set([
+  "user",
+  "model",
+  "system",
+  "functionCall",
+  "segment",
+  "thought",
+]);
+
+/** Removes app-injected `[ship's clock]` timestamp lines while keeping user-written lines intact. */
+export function stripAppClockLines(text: string): string {
+  if (!text.includes(CLOCK_MARK)) return text;
+  return text
+    .split(/\r?\n/)
+    .filter((line) => !line.trimStart().startsWith(CLOCK_MARK))
+    .join("\n");
+}
+
+function collectDecodedStrings(
+  value: unknown,
+  out: string[],
+  stripClock: boolean,
+  seen: Set<object>,
+): void {
+  if (typeof value === "string") {
+    out.push(stripClock ? stripAppClockLines(value) : value);
+    return;
   }
+  if (!value || typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      collectDecodedStrings(entry, out, stripClock, seen);
+    }
+    return;
+  }
+  const rec = value as Record<string, unknown>;
+  const isUserItem = rec["type"] === "user";
+  for (const [key, entry] of Object.entries(rec)) {
+    if (key === "type" && typeof entry === "string" && HISTORY_NODE_TYPES.has(entry)) {
+      continue;
+    }
+    const stripHere = stripClock && (isUserItem && key === "text");
+    collectDecodedStrings(entry, out, stripHere, seen);
+  }
+}
+
+/**
+ * Extracts decoded message text from a conversation exchange so newline-prefixed terms
+ * match across real `\n` boundaries and app-injected `[ship's clock]` banners never
+ * trigger false-positive deletions.
+ */
+export function extractErasureSearchTextFromExchange(exchange: readonly unknown[]): string {
+  const parts: string[] = [];
+  const seen = new Set<object>();
+  for (const item of exchange) {
+    collectDecodedStrings(item, parts, true, seen);
+  }
+  return parts.join("\n");
 }
 
 async function operateSealedConversationFile(
@@ -169,7 +224,7 @@ async function operateSealedConversationFile(
 
   for (let i = 0; i < exchanges.length; i += 1) {
     const ex = exchanges[i] ?? [];
-    const hay = stringifyEntry(ex);
+    const hay = extractErasureSearchTextFromExchange(ex);
     if (matcher.matches(hay)) {
       matched += 1;
       if (excerpts.length < 5) {
@@ -177,7 +232,7 @@ async function operateSealedConversationFile(
         excerpts.push({
           surface: "conversation",
           id: `conv:${i}`,
-          snippet: redactSnippet(userText),
+          snippet: redactSnippet(stripAppClockLines(userText)),
         });
       }
     } else {

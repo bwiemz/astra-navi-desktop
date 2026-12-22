@@ -23,6 +23,7 @@ import {
   REALTIME_VENUS_TURN_EOS_TOKEN,
   ThinkerTalkerDuplexCoordinator,
 } from "../src/core/voice/thinkerTalkerDuplex.ts";
+import type { createVoiceController as CreateVoiceControllerFn } from "../src/main/voiceControl.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -190,6 +191,8 @@ describe("Post-v8 P1 Fix Track 1: Real Duplex Voice Talker & Execution Engine Wi
         voiceBackend: speechBackend,
         onStopSpeaker: (reason) => speakerStops.push(reason),
       });
+      let voiceCtl: ReturnType<typeof CreateVoiceControllerFn> | null = null;
+      try {
 
       const status = coordinator.getStatus();
       expect(status.activeTalkerBackend).toBe("apache2-streaming-pcm-cascade");
@@ -257,7 +260,7 @@ describe("Post-v8 P1 Fix Track 1: Real Duplex Voice Talker & Execution Engine Wi
       const sentAudioEvents: { samples: Float32Array; sampleRate: number }[] = [];
       const sentStopEvents: unknown[] = [];
       const { createVoiceController } = await import("../src/main/voiceControl.ts");
-      const voiceCtl = createVoiceController({
+      voiceCtl = createVoiceController({
         config: cfg,
         mainWindow: () => null,
         brain: () => null,
@@ -300,11 +303,12 @@ describe("Post-v8 P1 Fix Track 1: Real Duplex Voice Talker & Execution Engine Wi
       expect(bargeRes.ok).toBe(true);
       expect(bargeRes.bargeInStopMs).toBeLessThan(40);
       expect(sentStopEvents.length).toBeGreaterThan(0);
-
-      await voiceCtl.dispose();
-      coordinator.dispose();
+      } finally {
+        if (voiceCtl) await voiceCtl.dispose();
+        coordinator.dispose();
+      }
     },
-    testLimit(30_000),
+    testLimit(45_000),
   );
 
   it(

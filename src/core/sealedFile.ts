@@ -150,6 +150,11 @@ export class SealedDocument {
     return this.enc !== null;
   }
 
+  /** True when the last read failed due to a transient lock or locked vault key. */
+  hasTransientReadFailure(): boolean {
+    return this.transientReadFailed;
+  }
+
   /**
    * The document's text, or null when there is none yet. Throws when the sealed copy is
    * there but does not open; the next `write` then keeps it beside the new one (see there).

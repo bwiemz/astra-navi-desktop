@@ -1,4 +1,8 @@
 import type { MasteryLevel } from "../../../core/lessonFading.ts";
+import {
+  formatProjectErasureSummary,
+  summarizeExecutedErasureSurfaces,
+} from "../../../shared/erasureSurfaceSummary.ts";
 import type {
   ProjectGraphEraseResponse,
   ProjectGraphWorkbenchBridge,
@@ -168,13 +172,13 @@ export function renderWorkbenchProjectTimelineGraphPanel(
     try {
       const res = await ops.projectGraph.eraseProject({
         projectId: pid,
-        reason: `Workbench confirmed 7-surface erasure for ${pid}`,
+        reason: `Workbench confirmed project erasure for ${pid}`,
       });
       uiState.lastEraseReceipt = res;
       clearEraseConfirm();
       ops.setStatus(
         res.ok
-          ? `Erased project "${pid}" across 7 surfaces (0 residual rows, receipt ${res.receipt?.receiptId ?? "verified"}).`
+          ? formatProjectErasureSummary(pid, res.receipt, res.residualRows)
           : (res.error ?? "Project erasure failed."),
       );
       await ops.refresh();
@@ -183,7 +187,7 @@ export function renderWorkbenchProjectTimelineGraphPanel(
     }
   });
 
-  const eraseBtn = el("button", "btn-danger", "Erase Project (7-Surface)");
+  const eraseBtn = el("button", "btn-danger", "Erase Project");
   eraseBtn.id = "pg-erase-project-btn";
   eraseBtn.type = "button";
   eraseBtn.disabled = snapshot.locked;
@@ -229,10 +233,15 @@ export function renderWorkbenchProjectTimelineGraphPanel(
   if (uiState.lastEraseReceipt) {
     const r = uiState.lastEraseReceipt;
     const pgSurf = r.receipt?.surfaces.projectKnowledgeGraph;
+    const surfaceSummary = summarizeExecutedErasureSurfaces(r.receipt?.surfaces);
     const recCard = el("div", "list-row stack");
     const recHead = el("div", "row-between");
     recHead.append(
-      el("strong", undefined, `7-Surface Erasure Receipt — ${r.projectId}`),
+      el(
+        "strong",
+        undefined,
+        `Erasure Receipt (${surfaceSummary.executedCount} surface${surfaceSummary.executedCount === 1 ? "" : "s"}) — ${r.projectId}`,
+      ),
       el(
         "span",
         `badge ${r.ok && r.residualRows === 0 ? "ok" : "critical"}`,
@@ -247,6 +256,15 @@ export function renderWorkbenchProjectTimelineGraphPanel(
         "div",
         "mono",
         `receiptId=${r.receipt?.receiptId ?? "none"} · sha256=${r.receipt?.receiptHash?.slice(0, 24) ?? "n/a"}…`,
+      ),
+      el(
+        "div",
+        "muted",
+        `Executed (${surfaceSummary.executedCount}): ${surfaceSummary.executedSurfaces.join(", ") || "none"}${
+          surfaceSummary.skippedSurfaces.length > 0
+            ? ` · Not run: ${surfaceSummary.skippedSurfaces.join(", ")}`
+            : ""
+        }`,
       ),
       el(
         "div",

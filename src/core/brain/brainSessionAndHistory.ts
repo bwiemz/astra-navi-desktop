@@ -1,9 +1,12 @@
+import { existsSync } from "node:fs";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import type { HoldForWordsResult } from "../../shared/ipc.ts";
 import { EARLIER_MARK, trimOldResults } from "../compaction.ts";
 import { RAPPORT_MARK } from "../companionState.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
+import { KeyUnavailableError } from "../encryptedStore.ts";
 import { INTERRUPTION_MARK } from "../interruptionRecord.ts";
+import { isTransientSealedReadError, type SealedDocument } from "../sealedFile.ts";
 import { carriesFiles, ownerWordsOf } from "../memoryProvenance.ts";
 import {
   consentRequiredMessage,
@@ -28,7 +31,13 @@ import {
   matchesCarryOn,
   OFFER_LAPSE_MS,
 } from "../turnBudget.ts";
-import type { LiveSurfaceExcerpt, LiveSurfacePreview, LiveSurfacePurgeResult } from "../erasureLiveSurfaces.ts";
+import {
+  extractErasureSearchTextFromExchange,
+  stripAppClockLines,
+  type LiveSurfaceExcerpt,
+  type LiveSurfacePreview,
+  type LiveSurfacePurgeResult,
+} from "../erasureLiveSurfaces.ts";
 import { compileErasureTokenMatcher } from "../memory/policy.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { TONE_MARK } from "../voice/expressiveAudio.ts";
@@ -476,7 +485,7 @@ export async function resetBrainNewConversation(
   brain.deps.engine.setHistory([]);
   if (options.keepLoaded) brain.deps.engine.renew();
   else await brain.deps.engine.unload();
-  await brain.saveHistory();
+  await saveBrainHistory(brain, { replaceAfterTransient: true });
 }
 
 /** Handles the user's "carry on" reply to a budget-stopped background continuation offer. */
@@ -539,43 +548,156 @@ export async function takeUpBrainCarryOnOffer(
   return true;
 }
 
-/** Loads persisted conversation items & taint provenance from sealed history storage. */
-export async function loadBrainHistory(brain: BrainTurnRuntime): Promise<{
+type ParsedHistoryLoad = {
   items: ChatHistoryItem[];
   localOnly: boolean;
   lanOwnerHandoffBlocked?: boolean;
   turnTaints: TurnTaintProvenance[] | null;
-}> {
+  transientReadFailed?: boolean;
+};
+
+const HISTORY_TRIM_MARKS = [
+  NOTES_MARK,
+  INTERRUPTION_MARK,
+  FORM_MARK,
+  RAPPORT_MARK,
+  TONE_MARK,
+  CONTEXT_PULSE_MARK,
+] as const;
+
+function parseDiskHistoryText(text: string, historyDoc: SealedDocument): ParsedHistoryLoad {
+  const parsed: unknown = JSON.parse(text);
+  if (isNewerHistoryEnvelope(parsed)) {
+    historyDoc.keepAsideOnNextWrite();
+    console.warn("[brain] the saved conversation is from a newer version; starting fresh.");
+    const locked = parsed["localOnly"] === true;
+    return { items: [], localOnly: locked, lanOwnerHandoffBlocked: locked, turnTaints: [] };
+  }
+  if (isProvenanceEnvelope(parsed)) {
+    return {
+      items: parsed.items,
+      localOnly: parsed.localOnly,
+      ...(parsed.lanOwnerHandoffBlocked !== undefined
+        ? { lanOwnerHandoffBlocked: parsed.lanOwnerHandoffBlocked }
+        : {}),
+      turnTaints: parsed.turnTaints,
+    };
+  }
+  if (isHistory(parsed)) return { items: parsed, localOnly: false, turnTaints: null };
+  if (isLockedHistory(parsed)) {
+    return { items: parsed.items, localOnly: true, lanOwnerHandoffBlocked: true, turnTaints: null };
+  }
+  historyDoc.keepAsideOnNextWrite();
+  console.warn("[brain] the saved conversation is not in a usable form; starting fresh.");
+  return { items: [], localOnly: false, lanOwnerHandoffBlocked: false, turnTaints: [] };
+}
+
+function alignTaintsForSave(
+  brain: BrainTurnRuntime,
+  history: readonly ChatHistoryItem[],
+): TurnTaintProvenance[] {
+  const totalExchanges = splitHistoryExchanges(history).exchanges.length;
+  return brain.exchangeTaints.length === totalExchanges
+    ? brain.exchangeTaints
+    : Array.from({ length: totalExchanges }, (_, idx) => {
+        const existing = brain.exchangeTaints[idx];
+        if (existing) return existing;
+        return {
+          outsideText: brain.readOutsideText,
+          visualTaint: brain.visualTaint !== null,
+          ...(brain.visualTaint?.source ? { visualTaintSource: brain.visualTaint.source } : {}),
+        };
+      });
+}
+
+function applyRecoveredDiskHistory(
+  brain: BrainTurnRuntime,
+  loaded: ParsedHistoryLoad,
+  mergeWithLive: boolean,
+): void {
+  const saved = trimOldResults(loaded.items, undefined, [...HISTORY_TRIM_MARKS]);
+  const savedExchangeCount = splitHistoryExchanges(saved).exchanges.length;
+  let diskTaints: TurnTaintProvenance[];
+  if (savedExchangeCount === 0) {
+    diskTaints = [];
+  } else if (loaded.turnTaints !== null && loaded.turnTaints.length === savedExchangeCount) {
+    diskTaints = loaded.turnTaints.map((t) => ({ ...t }));
+    if (loaded.turnTaints.some((t) => t.outsideText || t.visualTaint)) {
+      brain.readOutsideText = true;
+      brain.externalOutsideText = true;
+      brain.lanOwnerHandoffBlocked = true;
+    }
+    const lastVisual = [...loaded.turnTaints].reverse().find((t) => t.visualTaint);
+    if (lastVisual) {
+      brain.visualTaint = { source: lastVisual.visualTaintSource ?? "reloaded-screen" };
+    }
+  } else {
+    diskTaints = Array.from({ length: savedExchangeCount }, () => ({
+      outsideText: true,
+      visualTaint: false,
+    }));
+    brain.readOutsideText = true;
+    brain.externalOutsideText = true;
+    brain.lanOwnerHandoffBlocked = true;
+  }
+
+  if (mergeWithLive) {
+    const liveItems = brain.deps.engine.getHistory();
+    if (liveItems.length > 0) {
+      const liveTaints = alignTaintsForSave(brain, liveItems);
+      brain.deps.engine.setHistory([...saved, ...liveItems]);
+      brain.exchangeTaints = [...diskTaints, ...liveTaints];
+    } else {
+      brain.deps.engine.setHistory(saved);
+      brain.exchangeTaints = diskTaints;
+    }
+  } else {
+    brain.deps.engine.setHistory(saved);
+    brain.exchangeTaints = diskTaints;
+  }
+
+  const historyReadLocalOnly = saved.some(readLocalOnlyData);
+  if (loaded.localOnly || historyReadLocalOnly) {
+    brain.sessionReadLocalOnly = true;
+    brain.sessionLocalOnlySources.add("saved-session");
+    const lanBlocked =
+      loaded.lanOwnerHandoffBlocked !== undefined
+        ? loaded.lanOwnerHandoffBlocked || historyReadLocalOnly
+        : true;
+    if (lanBlocked) {
+      brain.sessionReadUntrustedLocalOnly = true;
+      brain.lanOwnerHandoffBlocked = true;
+    }
+    brain.deps.engine.markSessionLocalOnly?.({ cloudOnly: !lanBlocked });
+  } else if (loaded.lanOwnerHandoffBlocked === true) {
+    brain.lanOwnerHandoffBlocked = true;
+  }
+}
+
+/** Loads persisted conversation items & taint provenance from sealed history storage. */
+export async function loadBrainHistory(brain: BrainTurnRuntime): Promise<ParsedHistoryLoad> {
   const historyDoc = brain.getHistoryDocument();
   try {
     const text = await historyDoc.read();
     if (text === null) {
       return { items: [], localOnly: false, lanOwnerHandoffBlocked: false, turnTaints: [] };
     }
-    const parsed: unknown = JSON.parse(text);
-    if (isNewerHistoryEnvelope(parsed)) {
-      historyDoc.keepAsideOnNextWrite();
-      console.warn("[brain] the saved conversation is from a newer version; starting fresh.");
-      const locked = parsed["localOnly"] === true;
-      return { items: [], localOnly: locked, lanOwnerHandoffBlocked: locked, turnTaints: [] };
-    }
-    if (isProvenanceEnvelope(parsed)) {
+    return parseDiskHistoryText(text, historyDoc);
+  } catch (error) {
+    if (isTransientSealedReadError(error) || error instanceof KeyUnavailableError) {
+      // Never mark a transiently locked file as damaged/keepAside; retry on next load/save.
+      console.warn(
+        "[brain] saved conversation temporarily unreadable; will retry once unlocked:",
+        error,
+      );
       return {
-        items: parsed.items,
-        localOnly: parsed.localOnly,
-        ...(parsed.lanOwnerHandoffBlocked !== undefined
-          ? { lanOwnerHandoffBlocked: parsed.lanOwnerHandoffBlocked }
-          : {}),
-        turnTaints: parsed.turnTaints,
+        items: [],
+        localOnly: false,
+        lanOwnerHandoffBlocked: false,
+        turnTaints: [],
+        transientReadFailed: true,
       };
     }
-    if (isHistory(parsed)) return { items: parsed, localOnly: false, turnTaints: null };
-    if (isLockedHistory(parsed)) {
-      return { items: parsed.items, localOnly: true, lanOwnerHandoffBlocked: true, turnTaints: null };
-    }
-    historyDoc.keepAsideOnNextWrite();
-    console.warn("[brain] the saved conversation is not in a usable form; starting fresh.");
-  } catch (error) {
     historyDoc.keepAsideOnNextWrite();
     console.warn("[brain] could not read the saved conversation:", error);
   }
@@ -586,143 +708,24 @@ export async function loadBrainHistory(brain: BrainTurnRuntime): Promise<{
 export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise<void> {
   brain.savedConversationLoad ??= (async () => {
     const conversation = brain.conversationsStarted;
-    const { items, localOnly, lanOwnerHandoffBlocked, turnTaints } = await brain.loadHistory();
-    const saved = trimOldResults(items, undefined, [
-      NOTES_MARK,
-      INTERRUPTION_MARK,
-      FORM_MARK,
-      RAPPORT_MARK,
-      TONE_MARK,
-      CONTEXT_PULSE_MARK,
-    ]);
+    const recoveringFromTransient = brain.getHistoryDocument().hasTransientReadFailure();
+    const loaded = await brain.loadHistory();
     if (brain.conversationsStarted !== conversation) return;
-    brain.deps.engine.setHistory(saved);
-    const savedExchangeCount = splitHistoryExchanges(saved).exchanges.length;
-    if (savedExchangeCount === 0) {
-      brain.exchangeTaints = [];
-    } else if (turnTaints !== null && turnTaints.length === savedExchangeCount) {
-      brain.exchangeTaints = turnTaints.map((t) => ({ ...t }));
-      if (turnTaints.some((t) => t.outsideText || t.visualTaint)) {
-        brain.readOutsideText = true;
-        brain.externalOutsideText = true;
-        brain.lanOwnerHandoffBlocked = true;
-      }
-      const lastVisual = [...turnTaints].reverse().find((t) => t.visualTaint);
-      if (lastVisual) {
-        brain.visualTaint = { source: lastVisual.visualTaintSource ?? "reloaded-screen" };
-      }
-    } else {
-      brain.exchangeTaints = Array.from({ length: savedExchangeCount }, () => ({
-        outsideText: true,
-        visualTaint: false,
-      }));
-      brain.readOutsideText = true;
-      brain.externalOutsideText = true;
-      brain.lanOwnerHandoffBlocked = true;
+    if (loaded.transientReadFailed) {
+      // Allow future turns/saves/erasures to retry once the transient lock clears.
+      brain.savedConversationLoad = null;
+      return;
     }
-    const historyReadLocalOnly = saved.some(readLocalOnlyData);
-    if (localOnly || historyReadLocalOnly) {
-      brain.sessionReadLocalOnly = true;
-      brain.sessionLocalOnlySources.add("saved-session");
-      const lanBlocked =
-        lanOwnerHandoffBlocked !== undefined
-          ? lanOwnerHandoffBlocked || historyReadLocalOnly
-          : true;
-      if (lanBlocked) {
-        brain.sessionReadUntrustedLocalOnly = true;
-        brain.lanOwnerHandoffBlocked = true;
-      }
-      brain.deps.engine.markSessionLocalOnly?.({ cloudOnly: !lanBlocked });
-    } else if (lanOwnerHandoffBlocked === true) {
-      brain.lanOwnerHandoffBlocked = true;
-    }
+    const shouldMergeLive =
+      recoveringFromTransient && brain.deps.engine.getHistory().length > 0;
+    applyRecoveredDiskHistory(brain, loaded, shouldMergeLive);
   })();
   return brain.savedConversationLoad;
 }
 
-/** Previews whole-term matches inside the live conversation history without mutating. */
-export function previewBrainConversationErasure(
-  brain: BrainTurnRuntime,
-  matchTokens: readonly string[],
-): LiveSurfacePreview {
-  const matcher = compileErasureTokenMatcher(matchTokens);
-  if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
-  const { exchanges } = splitHistoryExchanges(brain.deps.engine.getHistory());
-  const excerpts: LiveSurfaceExcerpt[] = [];
-  let count = 0;
-  for (let i = 0; i < exchanges.length; i += 1) {
-    const exchange = exchanges[i] ?? [];
-    const hay = JSON.stringify(exchange) ?? "";
-    if (matcher.matches(hay)) {
-      count += 1;
-      if (excerpts.length < 5) {
-        const userEntry = exchange.find((e) => e.type === "user") as { text?: unknown } | undefined;
-        const raw = typeof userEntry?.text === "string" ? userEntry.text : hay;
-        excerpts.push({
-          surface: "conversation",
-          id: `conv:${i}`,
-          snippet: withoutSecrets(raw.replace(/\s+/g, " ").trim()).slice(0, 120),
-        });
-      }
-    }
-  }
-  return { count, excerpts };
-}
-
-/** Purges matching exchanges from live brain history and persists the cleaned `conversation.enc`. */
-export async function purgeBrainConversationForErasure(
-  brain: BrainTurnRuntime,
-  matchTokens: readonly string[],
-): Promise<LiveSurfacePurgeResult> {
-  const matcher = compileErasureTokenMatcher(matchTokens);
-  if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
-  const history = brain.deps.engine.getHistory();
-  const { leading, exchanges } = splitHistoryExchanges(history);
-  const keptItems: typeof history = [];
-  const keptTaints: TurnTaintProvenance[] = [];
-  let purgedCount = 0;
-  for (let i = 0; i < exchanges.length; i += 1) {
-    const exchange = exchanges[i] ?? [];
-    const hay = JSON.stringify(exchange) ?? "";
-    if (matcher.matches(hay)) {
-      purgedCount += 1;
-    } else {
-      keptItems.push(...exchange);
-      const priorTaint = brain.exchangeTaints[i];
-      if (priorTaint) {
-        keptTaints.push({ ...priorTaint });
-      }
-    }
-  }
-  if (purgedCount > 0) {
-    brain.deps.engine.setHistory([...leading, ...keptItems]);
-    brain.deps.engine.refresh?.();
-    if (brain.exchangeTaints.length > 0) {
-      brain.exchangeTaints = keptTaints;
-    }
-    brain.turnsBegun += 1;
-    await brain.saveHistory();
-  }
-  const residualCount = previewBrainConversationErasure(brain, matchTokens).count;
-  return { executed: true, purgedCount, residualCount };
-}
-
-/** Persists conversation history and aligned per-turn taint provenance to sealed storage. */
-export function saveBrainHistory(brain: BrainTurnRuntime): Promise<void> {
+function buildConversationEnvelopePayload(brain: BrainTurnRuntime): string {
   const fullHistory = brain.deps.engine.getHistory();
-  const totalExchanges = splitHistoryExchanges(fullHistory).exchanges.length;
-  const alignedTaints: TurnTaintProvenance[] =
-    brain.exchangeTaints.length === totalExchanges
-      ? brain.exchangeTaints
-      : Array.from({ length: totalExchanges }, (_, idx) => {
-          const existing = brain.exchangeTaints[idx];
-          if (existing) return existing;
-          return {
-            outsideText: brain.readOutsideText,
-            visualTaint: brain.visualTaint !== null,
-            ...(brain.visualTaint?.source ? { visualTaintSource: brain.visualTaint.source } : {}),
-          };
-        });
+  const alignedTaints = alignTaintsForSave(brain, fullHistory);
   const items = withoutUnsavedResults(
     historyWithMarksStubbed(fullHistory.slice(-SAVED_HISTORY_ITEMS)),
     brain.deps.config.value.character.userAddress,
@@ -743,11 +746,237 @@ export function saveBrainHistory(brain: BrainTurnRuntime): Promise<void> {
     items: kept,
     turnTaints: keptTaints,
   };
-  const payload = JSON.stringify(envelope);
+  return JSON.stringify(envelope);
+}
+
+/** Previews whole-term matches inside the live conversation history without mutating. */
+export function previewBrainConversationErasure(
+  brain: BrainTurnRuntime,
+  matchTokens: readonly string[],
+): LiveSurfacePreview {
+  const matcher = compileErasureTokenMatcher(matchTokens);
+  if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
+  const { exchanges } = splitHistoryExchanges(brain.deps.engine.getHistory());
+  const excerpts: LiveSurfaceExcerpt[] = [];
+  let count = 0;
+  for (let i = 0; i < exchanges.length; i += 1) {
+    const exchange = exchanges[i] ?? [];
+    const hay = extractErasureSearchTextFromExchange(exchange);
+    if (matcher.matches(hay)) {
+      count += 1;
+      if (excerpts.length < 5) {
+        const userEntry = exchange.find((e) => e.type === "user") as { text?: unknown } | undefined;
+        const raw = typeof userEntry?.text === "string" ? stripAppClockLines(userEntry.text) : hay;
+        excerpts.push({
+          surface: "conversation",
+          id: `conv:${i}`,
+          snippet: withoutSecrets(raw.replace(/\s+/g, " ").trim()).slice(0, 120),
+        });
+      }
+    }
+  }
+  return { count, excerpts };
+}
+
+function purgeMatchingExchangesFromList(
+  history: readonly ChatHistoryItem[],
+  taints: readonly TurnTaintProvenance[] | null,
+  matcher: ReturnType<typeof compileErasureTokenMatcher>,
+): {
+  purgedCount: number;
+  keptHistory: ChatHistoryItem[];
+  keptTaints: TurnTaintProvenance[];
+} {
+  const { leading, exchanges } = splitHistoryExchanges(history);
+  const keptItems: ChatHistoryItem[] = [];
+  const keptTaints: TurnTaintProvenance[] = [];
+  let purgedCount = 0;
+  for (let i = 0; i < exchanges.length; i += 1) {
+    const exchange = exchanges[i] ?? [];
+    const hay = extractErasureSearchTextFromExchange(exchange);
+    if (matcher.matches(hay)) {
+      purgedCount += 1;
+    } else {
+      keptItems.push(...exchange);
+      const priorTaint = taints?.[i];
+      if (priorTaint) {
+        keptTaints.push({ ...priorTaint });
+      }
+    }
+  }
+  return { purgedCount, keptHistory: [...leading, ...keptItems], keptTaints };
+}
+
+/** Purges matching exchanges from live brain history and persists the cleaned `conversation.enc`. */
+export async function purgeBrainConversationForErasure(
+  brain: BrainTurnRuntime,
+  matchTokens: readonly string[],
+): Promise<LiveSurfacePurgeResult> {
+  const matcher = compileErasureTokenMatcher(matchTokens);
+  if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
+  const acquiredHold = !brain.held;
+  if (acquiredHold) {
+    await brain.hold();
+  } else {
+    brain.interrupt();
+    await brain.whenIdle();
+    await brain.saveChain.catch(() => undefined);
+  }
+  try {
+    await brain.loadSavedConversationOnce();
+    const historyDoc = brain.getHistoryDocument();
+    let totalPurged = 0;
+    let diskResidual = 0;
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      const history = brain.deps.engine.getHistory();
+      const liveRes = purgeMatchingExchangesFromList(
+        history,
+        brain.exchangeTaints.length > 0 ? brain.exchangeTaints : null,
+        matcher,
+      );
+      if (liveRes.purgedCount > 0) {
+        totalPurged += liveRes.purgedCount;
+        brain.deps.engine.setHistory(liveRes.keptHistory);
+        brain.deps.engine.refresh?.();
+        if (brain.exchangeTaints.length > 0) {
+          brain.exchangeTaints = liveRes.keptTaints;
+        }
+        brain.turnsBegun += 1;
+        await brain.saveHistory();
+      } else if (historyDoc.hasTransientReadFailure()) {
+        // Retry loading/merging once before verifying disk residual.
+        await brain.saveHistory();
+      }
+
+      if (!historyDoc.sealed && !existsSync(historyDoc.plainFile)) {
+        diskResidual = 0;
+        break;
+      }
+
+      let diskText: string | null = null;
+      try {
+        diskText = await historyDoc.read();
+      } catch (error) {
+        if (isTransientSealedReadError(error) || error instanceof KeyUnavailableError) {
+          const liveResidual = previewBrainConversationErasure(brain, matchTokens).count;
+          return { executed: false, purgedCount: totalPurged, residualCount: liveResidual };
+        }
+        // Damaged file cannot be verified as clean.
+        const liveResidual = previewBrainConversationErasure(brain, matchTokens).count;
+        return { executed: false, purgedCount: totalPurged, residualCount: liveResidual };
+      }
+
+      if (diskText === null) {
+        diskResidual = 0;
+        break;
+      }
+
+      let parsedDisk: ParsedHistoryLoad;
+      try {
+        parsedDisk = parseDiskHistoryText(diskText, historyDoc);
+      } catch {
+        const liveResidual = previewBrainConversationErasure(brain, matchTokens).count;
+        return { executed: false, purgedCount: totalPurged, residualCount: liveResidual };
+      }
+      const diskRes = purgeMatchingExchangesFromList(parsedDisk.items, parsedDisk.turnTaints, matcher);
+      diskResidual = diskRes.purgedCount;
+      if (diskRes.purgedCount === 0) {
+        break;
+      }
+      // Strip newly discovered on-disk matches directly and re-verify on the next pass.
+      totalPurged += diskRes.purgedCount;
+      const diskPayload = JSON.stringify({
+        version: 2,
+        localOnly: parsedDisk.localOnly,
+        ...(parsedDisk.lanOwnerHandoffBlocked !== undefined
+          ? { lanOwnerHandoffBlocked: parsedDisk.lanOwnerHandoffBlocked }
+          : {}),
+        items: diskRes.keptHistory,
+        turnTaints:
+          parsedDisk.turnTaints !== null &&
+          parsedDisk.turnTaints.length === splitHistoryExchanges(parsedDisk.items).exchanges.length
+            ? diskRes.keptTaints
+            : [],
+      });
+      await historyDoc.write(diskPayload);
+      diskResidual = 0;
+    }
+
+    const liveResidual = previewBrainConversationErasure(brain, matchTokens).count;
+    // Final disk confirmation when we rewrote the disk directly.
+    if (historyDoc.sealed || existsSync(historyDoc.plainFile)) {
+      try {
+        const finalText = await historyDoc.read();
+        if (finalText !== null) {
+          const parsedFinal = parseDiskHistoryText(finalText, historyDoc);
+          diskResidual = purgeMatchingExchangesFromList(
+            parsedFinal.items,
+            parsedFinal.turnTaints,
+            matcher,
+          ).purgedCount;
+        }
+      } catch {
+        return { executed: false, purgedCount: totalPurged, residualCount: Math.max(liveResidual, 1) };
+      }
+    }
+    return {
+      executed: true,
+      purgedCount: totalPurged,
+      residualCount: Math.max(liveResidual, diskResidual),
+    };
+  } finally {
+    if (acquiredHold) {
+      brain.release();
+    }
+  }
+}
+
+/** Persists conversation history and aligned per-turn taint provenance to sealed storage. */
+export function saveBrainHistory(
+  brain: BrainTurnRuntime,
+  options?: { replaceAfterTransient?: boolean },
+): Promise<void> {
+  const startConversation = brain.conversationsStarted;
+  const replaceAfterTransient = options?.replaceAfterTransient === true;
+  const initialPayload = buildConversationEnvelopePayload(brain);
   const history = brain.getHistoryDocument();
   brain.saveChain = brain.saveChain
     .catch(() => undefined)
-    .then(() => history.write(payload))
+    .then(async () => {
+      let payload = initialPayload;
+      if (history.hasTransientReadFailure()) {
+        let diskText: string | null;
+        try {
+          diskText = await history.read();
+        } catch (error) {
+          console.warn(
+            `[brain] conversation save deferred; "${history.sealedName}" is still unreadable and was not overwritten:`,
+            error,
+          );
+          return;
+        }
+        if (
+          diskText !== null &&
+          !replaceAfterTransient &&
+          brain.conversationsStarted === startConversation
+        ) {
+          try {
+            const recovered = parseDiskHistoryText(diskText, history);
+            applyRecoveredDiskHistory(brain, recovered, true);
+            brain.savedConversationLoad = Promise.resolve();
+            payload = buildConversationEnvelopePayload(brain);
+          } catch (error) {
+            history.keepAsideOnNextWrite();
+            console.warn(
+              "[brain] recovered saved conversation could not be parsed; keeping aside before saving:",
+              error,
+            );
+          }
+        }
+      }
+      await history.write(payload);
+    })
     .catch((error: unknown) => console.warn("[brain] could not save the conversation:", error));
   return brain.saveChain;
 }

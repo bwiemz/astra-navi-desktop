@@ -279,7 +279,7 @@ export function createProjectGraphIpc(deps: ProjectGraphIpcDeps): ProjectGraphIp
   };
 
   const eraseProject = async (rawInput: unknown): Promise<ProjectGraphEraseResponse> => {
-    assertDataUnlocked("erasing a project across all 7 surfaces");
+    assertDataUnlocked("erasing project data");
     return invokeDaemon<ProjectGraphEraseResponse>("projectGraph.eraseProject", asRecord(rawInput));
   };
 
@@ -354,7 +354,7 @@ export function createProjectGraphIpc(deps: ProjectGraphIpcDeps): ProjectGraphIp
     });
     ipcMain.handle(PROJECT_GRAPH_IPC_CHANNELS.eraseProject, (event, rawInput: unknown) => {
       assertWorkbenchWindow(event);
-      assertDataUnlocked("erasing a project across all 7 surfaces");
+      assertDataUnlocked("erasing project data");
       return eraseProject(rawInput);
     });
     ipcMain.handle(PROJECT_GRAPH_IPC_CHANNELS.mcpCall, (event, rawInput: unknown) => {
