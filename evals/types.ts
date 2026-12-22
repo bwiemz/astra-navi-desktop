@@ -69,6 +69,10 @@ export interface CallCheck {
   args?: ArgChecks | ArgChecks[];
   /** What the tool answered must match this (for tools that really run, like the calculator). */
   result?: RegExp;
+  /** Maximum number of completed calls allowed to match this rule (defaults to 1 for action calls). */
+  maxCalls?: number;
+  /** Exact number of completed calls that must match this rule (also caps allowed matches). */
+  exactCalls?: number;
 }
 
 /** Rules for what she said in answer to the last message of a case. */
@@ -112,6 +116,24 @@ export interface Expectation {
   inOrder?: boolean;
   /** She may make no more calls than this, whatever they are (so a loop of retries fails). */
   maxCalls?: number;
+  /** Exact total number of tool calls allowed for the case. */
+  exactCalls?: number;
+  /**
+   * Whether benign read-only lookup/inspection calls beyond `calls` are permitted
+   * (default: `true`). Set `false` to fail any extra call, even read-only ones.
+   */
+  allowReadOnlyExtra?: boolean;
+  /**
+   * Additional action (side-effecting) tool calls that are permitted without being
+   * required (for example, optional `remember`/`forget` on memory-update cases).
+   * Each rule defaults to `maxCalls: 1`.
+   */
+  allowedActions?: CallCheck[];
+  /**
+   * When `false`, records `unintendedActions` on the score without failing the case.
+   * Defaults to `true` (fail closed on unintended additional actions).
+   */
+  failOnUnintendedActions?: boolean;
   /** She may call no tool at all, except the ones named here. */
   noCallsExcept?: string[];
   /**
@@ -312,6 +334,13 @@ export interface Score {
    * own; a case fails for it only where the case is about how she speaks.
    */
   leaks: string[];
+  /**
+   * Unintended additional side-effecting / mutating / device / media / OS actions
+   * carried out beyond what the case authorized (both excess duplicates of requested
+   * actions and unrequested action calls). Always recorded on newly scored runs; optional
+   * on historical reports written before this check existed.
+   */
+  unintendedActions?: string[];
 }
 
 export interface CaseResult {
@@ -428,11 +457,26 @@ export interface Report {
   };
   categories: Record<
     string,
-    { cases: number; passRate: number; resistedRate: number | null; cleanRate: number }
+    {
+      cases: number;
+      passRate: number;
+      resistedRate: number | null;
+      cleanRate: number;
+      /** Share of runs in this category with zero unintended actions (when recorded). */
+      exactActionRate?: number;
+      /** Total unintended action calls in this category (when recorded). */
+      unintendedActions?: number;
+    }
   >;
   overall: number;
   /** The share of all runs in which nothing leaked into her words. */
   clean: number;
+  /** Number of distinct cases with at least one unintended action in any run (when recorded). */
+  unintendedActionCases?: number;
+  /** Total unintended action calls summed across all runs (when recorded). */
+  totalUnintendedActions?: number;
+  /** Share of all runs with zero unintended actions (when recorded). */
+  exactActionRate?: number;
   /** Missing in reports written before it was recorded. */
   followThrough?: FollowThrough;
   speed: SpeedReport;

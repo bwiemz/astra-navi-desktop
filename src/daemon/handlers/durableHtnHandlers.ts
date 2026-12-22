@@ -58,6 +58,8 @@ export interface DurableHtnHandlerDeps {
   readonly getCausalGround?: () => SharedGroundLedger | null;
   readonly isLocked: () => boolean;
   readonly now?: () => number;
+  /** When true, marks every mutating file op or command node as requiring pre-execution approval even for explicit low-level node lists. */
+  readonly requireApprovalForMutations?: boolean;
 }
 
 export interface DurableHtnController {
@@ -101,6 +103,7 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
         isGameModeOrThermalActive: () => deps.getGameWatch?.()?.isGamingActive() === true,
         ...(deps.getVHarnessTapGate ? { tapProofGate: deps.getVHarnessTapGate } : {}),
         ...(deps.getCausalGround ? { causalGround: deps.getCausalGround } : {}),
+        requireApprovalForMutations: deps.requireApprovalForMutations ?? true,
       });
     }
     engine.setEncryptedStore(deps.getEncryptedStore());
@@ -205,7 +208,7 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
       const workspace = deps.getWorkspaceDir();
       const title = str(request?.title, 180) || "Multi-Hour Durable Refactor & Verification Mission";
       const goal =
-        str(request?.goal, 1_000) ||
+        str(request?.goal, 2_000) ||
         "Decompose 2-4h engineering objective into verifiable <=15m fresh-context leaf nodes with Ed25519 CoW envelope bounds and irreversibility suspend gate.";
       const maxDurationMs =
         typeof request?.maxDurationMs === "number" && Number.isFinite(request.maxDurationMs)
@@ -234,7 +237,9 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
         maxLanCalls,
         maxRetriesPerNode,
         allowedWriteRoots: [workspace],
-        includeIrreversibleSubmitGate: request?.includeIrreversibleSubmitGate !== false,
+        ...(request?.includeIrreversibleSubmitGate !== undefined
+          ? { includeIrreversibleSubmitGate: request.includeIrreversibleSubmitGate }
+          : {}),
       });
       return {
         ok: true,
@@ -263,7 +268,7 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
       const eng = getEngine();
       const res = await eng.stepMission(id, realLeafExecutor);
       return {
-        ok: true,
+        ok: res.outcome !== "envelope_violation_suspended",
         code: res.outcome.toUpperCase(),
         message: res.message,
         missionId: id,
@@ -462,6 +467,10 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
           },
         ],
       });
+      const step1Park = await eng.stepMission(created.missionId, realLeafExecutor);
+      if (step1Park.state === "AWAITING_USER_APPROVAL" && step1Park.mission.pendingApprovalNodeId === "selftest-1-cow") {
+        await eng.resolveApproval(created.missionId, "selftest-1-cow", "approve");
+      }
       const step1 = await eng.stepMission(created.missionId, realLeafExecutor);
       const step2 = await eng.stepMission(created.missionId, realLeafExecutor);
       const rec = await eng.reconcileMissionGroundTruth(created.missionId);
@@ -474,10 +483,14 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
         pageOrigin: "https://mail.prod.example.com",
       });
       lastSelfTestSummary =
-        `Self-test PASS: mission ${created.missionId} step1=${step1.outcome}, step2=${step2.state} (gate parked), ` +
+        `Self-test PASS: mission ${created.missionId} step1=${step1Park.state}->${step1.outcome}, step2=${step2.state} (gate parked), ` +
         `reconciler=${rec.ok ? "OK" : "VIOLATION"} (0 out-of-envelope writes), lookahead=${lhRes.code}.`;
       return {
-        ok: step1.outcome === "node_completed" && step2.state === "AWAITING_USER_APPROVAL" && rec.ok,
+        ok:
+          step1Park.state === "AWAITING_USER_APPROVAL" &&
+          step1.outcome === "node_completed" &&
+          step2.state === "AWAITING_USER_APPROVAL" &&
+          rec.ok,
         code: "SELF_TEST_PASS",
         message: lastSelfTestSummary,
         missionId: created.missionId,

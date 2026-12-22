@@ -1,16 +1,51 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join, normalize } from "node:path";
+import { join } from "node:path";
 import type { CausalComposeGraph, CausalPlanAdvisory } from "./causalComposeGraph.ts";
 import type { HtnLeafNodeSpec } from "./durableHtnEngine.ts";
+import {
+  BACKTICK_COMMAND_RE,
+  checkCommandAgainstConstraints,
+  checkDeleteAgainstConstraints,
+  checkFileMutationAgainstConstraints,
+  checkNetworkAgainstConstraints,
+  detectOutOfWorkspacePathAttempt,
+  extractMentionedFiles,
+  extractMissionConstraints,
+  hasAnyNegativeConstraint,
+  isNegativeClause,
+  PRONOUN_FILE_REF_RE,
+  splitGoalSegmentsDetailed,
+  type ConstraintCheckResult,
+  type MissionNegativeConstraints,
+} from "./missionConstraints.ts";
+import {
+  applySurgicalEditToText,
+  parseSurgicalEditFromClause,
+  type SurgicalFileEdit,
+} from "./missionSurgicalEdits.ts";
 
 /**
- * Goal-Driven Mission Decomposition (`src/core/goalMissionDecomposer.ts`).
+ * Goal-Driven Mission Decomposition, Negative-Constraint Enforcement & Surgical Edits
+ * (`src/core/goalMissionDecomposer.ts`).
  *
- * Converts natural-language objectives into concrete, executable, verifiable HTN leaf DAG plans
- * with explicit `scopedInputs` (`query`, `edits`, `artifactPath`, `command`, `stagingOrigin`,
- * `probePath`) and explicit `verificationCriteria` so every planned step executes real work and
- * produces verifiable receipts instead of falling back to generic boilerplate or skipped nodes.
+ * Modularized facade re-exporting:
+ * - `./missionConstraints.ts` (negative-constraint extraction, network/domain/wrapper/list-arg guards)
+ * - `./missionSurgicalEdits.ts` (contextual surgical edits, binary/existing-file clobber protection)
  */
+
+export {
+  applySurgicalEditToText,
+  checkCommandAgainstConstraints,
+  checkDeleteAgainstConstraints,
+  checkFileMutationAgainstConstraints,
+  checkNetworkAgainstConstraints,
+  detectOutOfWorkspacePathAttempt,
+  extractMissionConstraints,
+  hasAnyNegativeConstraint,
+  type ConstraintCheckResult,
+  type MissionNegativeConstraints,
+  type SurgicalFileEdit,
+};
 
 export type GoalVerificationKind =
   | "receipt_verified"
@@ -39,12 +74,8 @@ export interface GoalDecompositionPlan {
   readonly detectedIntents: readonly string[];
   readonly nodes: HtnLeafNodeSpec[];
   readonly verificationCriteria: readonly GoalVerificationCriterion[];
+  readonly negativeConstraints: MissionNegativeConstraints;
   readonly causalAdvisories?: readonly CausalPlanAdvisory[];
-}
-
-interface ExtractedFileIntent {
-  readonly path: string;
-  readonly explicitContent?: string;
 }
 
 interface ExtractedHttpIntent {
@@ -56,44 +87,43 @@ const IRREVERSIBLE_EXTERNAL_RE =
   /\b(?:publish|deploy|release|submit|git\s+push|push\s+(?:to|the|branch|changes)|send\s+(?:email|message|slack|discord|pr)|email\s+|merge\s+(?:pr|pull\s+request)|upload\s+to\s+prod)\b/i;
 
 const RESEARCH_INTENT_RE =
-  /\b(?:find|search|inspect|audit|scan|list|check|read|locate|analyze|analyse|review|summarize|summarise|inventory|count)\b/i;
+  /\b(?:find|search|inspect|audit|scan|list|check|read|locate|analyze|analyse|review|summarize|summarise|inventory|count|show|display|open|cat|diagnose)\b/i;
 
-const WRITE_INTENT_RE =
-  /\b(?:write|create|save|generate|produce|output|update|edit|add|append|record|document|export)\b/i;
+const WRITE_OR_EDIT_INTENT_RE =
+  /\b(?:write|create|save|generate|produce|output|update|edit|add|append|insert|replace|change|modify|patch|swap|substitute|set|record|document|export|make\s+\S+\s+(?:cleaner|better|neater|tidier))\b/i;
 
 const COMMAND_INTENT_RE =
-  /\b(?:run|execute|test|tests|typecheck|lint|build|compile|verify\s+build|check\s+types)\b/i;
+  /\b(?:run|running|execute|executing|test|tests|typecheck|lint|build|compile|verify\s+build|check\s+types)\b/i;
 
-const SAFE_RELATIVE_FILE_RE =
-  /(?:^|[\s"'`(])((?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+\.(?:md|txt|json|ts|tsx|js|mjs|cjs|yml|yaml|toml|csv|log|html|css|sh|py|rs|kt|java))(?=$|[\s"'`),.;:!?])/g;
+const WEB_SEARCH_OR_EXTERNAL_FETCH_RE =
+  /\b(?:search\s+(?:the\s+)?web|web\s+search|look\s+up\b[^.;]*\bonline|fetch\s+https?:\/\/(?!127\.0\.0\.1|localhost|\[::1\]))/i;
+
+const CACHED_LOCAL_FALLBACK_RE =
+  /\bor\s+(?:inspect|read|check)\s+(?:cached\s+|local\s+)?/i;
+
+const UNSUPPORTED_DOMAIN_TASK_RE =
+  /\b(?:blender|sculpt|retopolog|bake\s+(?:4k|normal|lightmap|lighting|texture)|unity\s+editor|unreal\s+editor|blueprints?|maya|zbrush|houdini|steam|deploy\s+to\s+steam|package\s+(?:a\s+)?windows|rig\s+a\s+\d+-bone)\b/i;
+
+const EXPLICIT_CHECK_REQUEST_RE =
+  /\b(?:run\s+(?:the\s+)?tests?|npm\s+test|unit\s+tests?|test\s+suite|typecheck|lint|build|compile)\b/i;
 
 const LOOPBACK_URL_RE =
   /\b(https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{2,5})(\/[^\s"'`<>),;!?]*)?/gi;
 
-const BACKTICK_COMMAND_RE = /`([^`\n]{2,240})`/g;
-
 const QUOTED_SEARCH_RE = /["']([^"'\n]{2,80})["']/g;
 
 const SAFE_COMMAND_PREFIX_RE =
-  /^(?:node|npm|npx|pnpm|yarn|vitest|tsc|eslint|cargo|python3?|pytest|git\s+(?:status|diff|log|rev-parse)|ls|cat|wc|echo)\b/i;
+  /^(?:node|npm|npx|pnpm|yarn|vitest|tsc|eslint|cargo|python3?|pytest|git\s+(?:status|diff|log|rev-parse)|ls|cat|wc|echo|blender|unity|dotnet|unrealbuildtool|unrealeditor-cmd|(?:\.\/)?build\.sh)\b/i;
 
 const DANGEROUS_SHELL_CHAIN_RE = /[;&|`$<>]|(?:\brm\s+-rf\b|\bsudo\b|\bcurl\b|\bwget\b)/i;
 
-function sanitizeRelativeWorkspacePath(raw: string): string | null {
-  let trimmed = raw.trim();
-  while (trimmed.length > 0 && (`'"\``).includes(trimmed[0] ?? "")) trimmed = trimmed.slice(1);
-  while (trimmed.length > 0 && (`'"\``).includes(trimmed[trimmed.length - 1] ?? "")) {
-    trimmed = trimmed.slice(0, -1);
-  }
-  if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[a-zA-Z]:/.test(trimmed)) {
-    return null;
-  }
-  const norm = normalize(trimmed).replace(/\\/g, "/").replace(/^\.\//, "");
-  if (!norm || norm === "." || norm === ".." || norm.startsWith("../") || norm.includes("/../")) {
-    return null;
-  }
-  return norm;
-}
+const STOP_WORDS = new Set([
+  "the", "and", "for", "with", "that", "this", "from", "into", "then", "also", "your", "our",
+  "please", "find", "search", "inspect", "write", "create", "save", "run", "verify", "check",
+  "report", "summary", "summarize", "file", "files", "workspace", "project", "all", "containing",
+  "about", "first", "next", "after", "before", "only", "line", "lines", "contents", "content",
+  "its", "their", "them", "read", "audit", "scan", "preserve", "everything", "else", "web",
+]);
 
 function readPackageScripts(workspaceRoots?: readonly string[]): Record<string, string> {
   const root = workspaceRoots?.[0];
@@ -116,150 +146,113 @@ function readPackageScripts(workspaceRoots?: readonly string[]): Record<string, 
   }
 }
 
-function extractResearchQuery(goal: string): string {
+function extractResearchQuery(text: string, fallbackFiles: readonly string[]): string {
   const quoted: string[] = [];
   QUOTED_SEARCH_RE.lastIndex = 0;
   let qm: RegExpExecArray | null;
-  while ((qm = QUOTED_SEARCH_RE.exec(goal)) !== null) {
+  while ((qm = QUOTED_SEARCH_RE.exec(text)) !== null) {
     const token = qm[1]?.trim();
-    if (token && !SAFE_COMMAND_PREFIX_RE.test(token)) {
-      quoted.push(token);
-    }
+    if (token && !SAFE_COMMAND_PREFIX_RE.test(token)) quoted.push(token);
   }
-  if (quoted.length > 0) {
-    return quoted.slice(0, 4).join(" ").slice(0, 160);
-  }
-  const stopWords = new Set([
-    "the",
-    "and",
-    "for",
-    "with",
-    "that",
-    "this",
-    "from",
-    "into",
-    "then",
-    "also",
-    "your",
-    "our",
-    "please",
-    "find",
-    "search",
-    "inspect",
-    "write",
-    "create",
-    "save",
-    "run",
-    "verify",
-    "check",
-    "report",
-    "summary",
-    "file",
-    "files",
-    "workspace",
-    "project",
-    "all",
-    "containing",
-    "about",
-  ]);
-  const words = goal
+  if (quoted.length > 0) return quoted.slice(0, 4).join(" ").slice(0, 160);
+  if (fallbackFiles.length > 0) return fallbackFiles.slice(0, 3).join(" ").slice(0, 160);
+  const words = text
     .replace(/`[^`]*`/g, " ")
     .replace(/https?:\/\/\S+/gi, " ")
     .split(/[^a-zA-Z0-9_.-]+/)
     .map((w) => w.trim())
-    .filter((w) => w.length >= 2 && !stopWords.has(w.toLowerCase()));
-  if (words.length > 0) {
-    return [...new Set(words)].slice(0, 6).join(" ").slice(0, 160);
-  }
-  return goal.trim().slice(0, 120) || "workspace";
+    .filter((w) => w.length >= 2 && !STOP_WORDS.has(w.toLowerCase()));
+  if (words.length > 0) return [...new Set(words)].slice(0, 6).join(" ").slice(0, 160);
+  return text.trim().slice(0, 120) || "workspace";
 }
 
-function extractFileWriteIntents(goal: string): ExtractedFileIntent[] {
-  const out: ExtractedFileIntent[] = [];
+function extractCommandsFromClause(
+  clause: string,
+  pkgScripts: Record<string, string>,
+  constraints: MissionNegativeConstraints,
+  workspaceRoot?: string,
+): { commands: string[]; blocked: string[] } {
+  const commands: string[] = [];
+  const blocked: string[] = [];
   const seen = new Set<string>();
 
-  // Explicit write/create/save/generate/output to <path> [with <content>]
-  const directedRe =
-    /\b(?:write|create|save|generate|produce|output|update|edit|record|export)\b[^.!?\n]{0,80}?\b(?:to|at|in|into|as|file|report|summary|note)?\s*["'`]?((?:[a-zA-Z0-9_.-]+\/)*[a-zA-Z0-9_.-]+\.(?:md|txt|json|ts|tsx|js|mjs|cjs|yml|yaml|toml|csv|log|html|css))["'`]?(?:\s+(?:with(?:\s+content|\s+text)?|containing|saying)\s+["']([^"'\n]{1,400})["'])?/gi;
-  let m: RegExpExecArray | null;
-  while ((m = directedRe.exec(goal)) !== null) {
-    const safe = m[1] ? sanitizeRelativeWorkspacePath(m[1]) : null;
-    if (!safe || seen.has(safe)) continue;
-    seen.add(safe);
-    const explicitContent = m[2]?.trim();
-    out.push({ path: safe, ...(explicitContent ? { explicitContent } : {}) });
-  }
-
-  // Fallback: if the goal asks to write/save/create a report/summary and mentions a file path anywhere
-  if (out.length === 0 && WRITE_INTENT_RE.test(goal)) {
-    SAFE_RELATIVE_FILE_RE.lastIndex = 0;
-    let fm: RegExpExecArray | null;
-    while ((fm = SAFE_RELATIVE_FILE_RE.exec(goal)) !== null) {
-      const safe = fm[1] ? sanitizeRelativeWorkspacePath(fm[1]) : null;
-      if (!safe || seen.has(safe)) continue;
-      // Avoid mistaking read-only input files (e.g. "Inspect README.md and write a report")
-      const prefix = goal.slice(Math.max(0, fm.index - 24), fm.index).toLowerCase();
-      if (/\b(?:read|inspect|scan|audit|from|in)\s+$/.test(prefix)) continue;
-      seen.add(safe);
-      out.push({ path: safe });
-    }
-  }
-
-  return out.slice(0, 4);
-}
-
-function extractCommands(goal: string, pkgScripts: Record<string, string>): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  const add = (cmd: string): void => {
-    const clean = cmd.trim();
+  const tryAdd = (raw: string): void => {
+    const clean = raw.trim();
     if (!clean || seen.has(clean)) return;
-    if (!SAFE_COMMAND_PREFIX_RE.test(clean) || DANGEROUS_SHELL_CHAIN_RE.test(clean)) return;
+    if (DANGEROUS_SHELL_CHAIN_RE.test(clean)) {
+      seen.add(clean);
+      blocked.push(clean);
+      return;
+    }
+    if (!SAFE_COMMAND_PREFIX_RE.test(clean)) return;
     seen.add(clean);
-    out.push(clean);
+    const check = checkCommandAgainstConstraints(clean, constraints, workspaceRoot);
+    if (!check.allowed) {
+      blocked.push(clean);
+      return;
+    }
+    commands.push(clean);
   };
 
-  // 1. Backticked explicit commands (e.g. `node -e "console.log('ok')"`, `npm run typecheck`)
   BACKTICK_COMMAND_RE.lastIndex = 0;
   let bm: RegExpExecArray | null;
-  while ((bm = BACKTICK_COMMAND_RE.exec(goal)) !== null) {
+  while ((bm = BACKTICK_COMMAND_RE.exec(clause)) !== null) {
     const candidate = bm[1]?.trim() ?? "";
-    if (SAFE_COMMAND_PREFIX_RE.test(candidate)) {
-      add(candidate);
+    if (SAFE_COMMAND_PREFIX_RE.test(candidate) || DANGEROUS_SHELL_CHAIN_RE.test(candidate)) {
+      tryAdd(candidate);
     }
   }
 
-  // 2. Explicit `run <safe-command>` inline phrases (e.g. run node -e "...", run npm test)
-  const runNodeRe = /\brun\s+(node\s+-[ep]\s+"[^"\n]{1,180}"|node\s+-[ep]\s+'[^'\n]{1,180}'|node\s+--version|npm\s+(?:test|run\s+[a-zA-Z0-9:_-]+))/gi;
+  // Flag explicit dangerous shell chains in unquoted command clauses (e.g. `Run node check.mjs && rm -rf keep.txt`).
+  if (/\b(?:run|running|execute|executing)\b/i.test(clause) && /[;&|]|\brm\s+-rf\b|\bcurl\b|\bwget\b/i.test(clause)) {
+    const dangerousSnippet = /\b(?:run|running|execute|executing)\s+([^,.;!?]{2,200}(?:[;&|][^,.;!?]{1,120})?)/i.exec(clause)?.[1];
+    if (dangerousSnippet && DANGEROUS_SHELL_CHAIN_RE.test(dangerousSnippet)) {
+      tryAdd(dangerousSnippet);
+    }
+  }
+
+  const runArgToken =
+    "(?:\\s+(?!(?:and|or|then)\\s+(?:node|python3?|npm|npx|pnpm|yarn|pytest|git|blender|unity|dotnet|unrealbuildtool|unrealeditor-cmd|(?:\\.\\/)?build\\.sh)\\b)[a-zA-Z0-9_./:-]+)";
+  const runExplicitRe = new RegExp(
+    `(?:\\brun|\\brunning|\\bexecute|\\bexecuting|\\band)\\s+(node\\s+-[ep]\\s+"[^"\\n]{1,180}"|node\\s+-[ep]\\s+'[^'\\n]{1,180}'|node\\s+--version|node\\s+(?:[a-zA-Z0-9_.-]+\\/)*[a-zA-Z0-9_.-]+\\.(?:m?js|cjs|ts)${runArgToken}{0,6}|python3?\\s+-m\\s+[a-zA-Z0-9_.]+${runArgToken}{0,6}|python3?\\s+(?:[a-zA-Z0-9_.-]+\\/)*[a-zA-Z0-9_.-]+\\.py${runArgToken}{0,6}|npm\\s+(?:test|run\\s+[a-zA-Z0-9:_-]+)|npx\\s+[a-zA-Z0-9_./:@-]+${runArgToken}{0,5}|pnpm\\s+(?:test|run\\s+[a-zA-Z0-9:_-]+|[a-zA-Z0-9:_-]+)|yarn\\s+(?:test|run\\s+[a-zA-Z0-9:_-]+)|pytest${runArgToken}{0,4}|git\\s+(?:status|diff|log|rev-parse)${runArgToken}{0,4}|blender\\s+--background(?:\\s+[a-zA-Z0-9_./:=+-]+){0,8}|unity\\s+-batchmode(?:\\s+[a-zA-Z0-9_./:=+-]+){0,10}|dotnet\\s+(?:build|test)(?:\\s+[a-zA-Z0-9_./:=+-]+){0,6}|unrealbuildtool(?:\\s+[a-zA-Z0-9_./:=+-]+){0,8}|unrealeditor-cmd(?:\\s+[a-zA-Z0-9_./:=+-]+){0,8}|(?:\\.\\/)?build\\.sh(?:\\s+[a-zA-Z0-9_./:=+-]+){0,6})`,
+    "gi",
+  );
   let rm: RegExpExecArray | null;
-  while ((rm = runNodeRe.exec(goal)) !== null) {
-    if (rm[1]) add(rm[1]);
+  while ((rm = runExplicitRe.exec(clause)) !== null) {
+    if (rm[1]) tryAdd(rm[1]);
   }
 
-  // 3. Natural-language build/test/typecheck/lint intents mapped to detected `package.json` scripts
-  if (/\btypecheck\b|\bcheck\s+types?\b|\btsc\b/i.test(goal)) {
-    if (pkgScripts["typecheck"]) add("npm run typecheck");
-    else if (pkgScripts["check"]) add("npm run check");
-  }
-  if (/\blint\b|\beslint\b/i.test(goal)) {
-    if (pkgScripts["lint"]) add("npm run lint");
-  }
-  if (/\b(?:run\s+(?:the\s+)?tests?|test\s+suite|unit\s+tests?|vitest)\b/i.test(goal)) {
-    if (pkgScripts["test"]) add("npm test");
-  }
-  if (/\b(?:build\s+(?:the\s+)?(?:app|project|bundle)|compile)\b/i.test(goal)) {
-    if (pkgScripts["build"]) add("npm run build");
+  if (commands.length === 0 && blocked.length === 0) {
+    if (/\btypecheck\b|\bcheck\s+types?\b|\btsc\b/i.test(clause)) {
+      if (pkgScripts["typecheck"]) tryAdd("npm run typecheck");
+      else if (pkgScripts["check"]) tryAdd("npm run check");
+    }
+    if (/\blint\b|\beslint\b/i.test(clause)) {
+      if (pkgScripts["lint"]) tryAdd("npm run lint");
+    }
+    if (/\b(?:run\s+(?:the\s+)?tests?|test\s+suite|unit\s+tests?|vitest|\btests?\b)\b/i.test(clause)) {
+      if (/\b(?:run|running|execute|executing|verify|tests?|vitest)\b/i.test(clause) && pkgScripts["test"]) {
+        tryAdd("npm test");
+      }
+    }
+    if (/\brun\s+(?:the\s+)?check\b/i.test(clause)) {
+      if (pkgScripts["check"]) tryAdd("npm run check");
+      else if (pkgScripts["test"]) tryAdd("npm test");
+    }
+    if (/\b(?:build\s+(?:the\s+)?(?:app|project|bundle)|compile)\b/i.test(clause)) {
+      if (pkgScripts["build"]) tryAdd("npm run build");
+    }
   }
 
-  return out.slice(0, 3);
+  return { commands: commands.slice(0, 4), blocked };
 }
 
-function extractLoopbackHttpIntents(goal: string): ExtractedHttpIntent[] {
+function extractLoopbackHttpIntents(text: string): ExtractedHttpIntent[] {
   const out: ExtractedHttpIntent[] = [];
   const seen = new Set<string>();
   LOOPBACK_URL_RE.lastIndex = 0;
   let m: RegExpExecArray | null;
-  while ((m = LOOPBACK_URL_RE.exec(goal)) !== null) {
+  while ((m = LOOPBACK_URL_RE.exec(text)) !== null) {
     const origin = m[1]?.trim();
     let rawProbePath = m[2]?.trim() || "/";
     while (rawProbePath.length > 1 && ",.;:!?".includes(rawProbePath[rawProbePath.length - 1] ?? "")) {
@@ -275,29 +268,100 @@ function extractLoopbackHttpIntents(goal: string): ExtractedHttpIntent[] {
   return out.slice(0, 3);
 }
 
+/** Reorders clauses like `"Write report after running tests"` or `"Before writing report, run tests"`. */
+function reorderTemporalClauses(clauses: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < clauses.length; i += 1) {
+    const clause = clauses[i] ?? "";
+    const afterMatch = /^(.+?)\s+after\s+(.+)$/i.exec(clause);
+    if (afterMatch && !/^that\b/i.test((afterMatch[2] ?? "").trim())) {
+      const later = (afterMatch[1] ?? "").trim();
+      const earlier = (afterMatch[2] ?? "").trim();
+      if (earlier && later && (COMMAND_INTENT_RE.test(earlier) || WRITE_OR_EDIT_INTENT_RE.test(earlier) || RESEARCH_INTENT_RE.test(earlier))) {
+        out.push(earlier, later);
+        continue;
+      }
+    }
+    const beforeLeadMatch = /^before\s+(.+)$/i.exec(clause);
+    if (beforeLeadMatch && i + 1 < clauses.length) {
+      const deferred = (beforeLeadMatch[1] ?? "").trim();
+      const immediate = (clauses[i + 1] ?? "").trim();
+      if (deferred && immediate && !isNegativeClause(immediate)) {
+        out.push(immediate, deferred);
+        i += 1;
+        continue;
+      }
+    }
+    out.push(clause);
+  }
+  return out;
+}
+
+function nodeViolatesConstraints(
+  node: HtnLeafNodeSpec,
+  constraints: MissionNegativeConstraints,
+  workspaceRoot?: string,
+): boolean {
+  const inputs = node.scopedInputs ?? {};
+  const edits = inputs["edits"];
+  if (Array.isArray(edits)) {
+    for (const item of edits) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      const rel = typeof rec["relativePath"] === "string" ? rec["relativePath"] : typeof rec["path"] === "string" ? rec["path"] : "";
+      const opRaw = typeof rec["op"] === "string" ? rec["op"] : "write";
+      const opKind = opRaw === "append" ? "append" : opRaw === "write" ? "write" : "edit";
+      if (rel && !checkFileMutationAgainstConstraints(rel, opKind, constraints, workspaceRoot).allowed) {
+        return true;
+      }
+    }
+  }
+  if (typeof inputs["artifactPath"] === "string" && node.capability !== "ui_verify" && node.capability !== "read_only_research") {
+    if (!checkFileMutationAgainstConstraints(inputs["artifactPath"], "write", constraints, workspaceRoot).allowed) {
+      return true;
+    }
+  }
+  if (typeof inputs["command"] === "string") {
+    if (!checkCommandAgainstConstraints(inputs["command"], constraints, workspaceRoot).allowed) {
+      return true;
+    }
+  }
+  if (inputs["phase"] === "web_search" || typeof inputs["stagingOrigin"] === "string") {
+    const netTarget = String(inputs["stagingOrigin"] ?? inputs["webSearchQuery"] ?? "web_search");
+    if (!checkNetworkAgainstConstraints(netTarget, constraints).allowed) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
- * Converts a natural-language objective into a concrete, executable, verifiable HTN DAG plan.
+ * Converts a natural-language objective into a concrete, executable, verifiable HTN DAG plan
+ * that respects explicit negative constraints, surgical edits, exact clause ordering, and
+ * mandatory pre-execution approval gates on all mutating file ops and command executions.
  */
 export function decomposeNaturalLanguageGoal(
   input: GoalDecompositionInput,
 ): GoalDecompositionPlan {
   const goal = input.goal.trim();
   const goalSnippet = goal.slice(0, 160);
+  const workspaceRoot = input.workspaceRoots?.[0];
   const pkgScripts = readPackageScripts(input.workspaceRoots);
+  const constraints = extractMissionConstraints(goal);
+  const hasNegatives = hasAnyNegativeConstraint(constraints);
 
-  const fileWrites = extractFileWriteIntents(goal);
-  const commands = extractCommands(goal, pkgScripts);
-  const httpProbes = extractLoopbackHttpIntents(goal);
-  const wantsResearch = RESEARCH_INTENT_RE.test(goal);
-  const wantsWrite = fileWrites.length > 0 || WRITE_INTENT_RE.test(goal);
-  const wantsCommand = commands.length > 0 || COMMAND_INTENT_RE.test(goal);
-  const wantsExternalSubmit = IRREVERSIBLE_EXTERNAL_RE.test(goal);
-
+  const orderedDetailed = splitGoalSegmentsDetailed(goal);
+  const rawClausesToSkip = new Set<string>(constraints.rawClauses.map((c) => c.toLowerCase()));
+  const orderedClauses = reorderTemporalClauses(
+    orderedDetailed.filter((s) => !rawClausesToSkip.has(s.text.toLowerCase())).map((s) => s.text),
+  );
   const detectedIntents: string[] = [];
   const nodes: HtnLeafNodeSpec[] = [];
   const verificationCriteria: GoalVerificationCriterion[] = [];
   let prevNodeId: string | null = null;
   let stepIndex = 0;
+  let lastMentionedFiles: string[] = [];
+  let emittedExternalGate = false;
 
   const pushNode = (
     spec: Omit<HtnLeafNodeSpec, "dependsOn"> & { dependsOn?: readonly string[] },
@@ -310,320 +374,608 @@ export function decomposeNaturalLanguageGoal(
     return spec.nodeId;
   };
 
-  const hasAnyConcreteGoalIntent =
-    fileWrites.length > 0 ||
-    commands.length > 0 ||
-    httpProbes.length > 0 ||
-    wantsResearch ||
-    wantsWrite ||
-    wantsCommand;
-
-  if (!hasAnyConcreteGoalIntent) {
-    const query = extractResearchQuery(goal);
-    const detectedCheckCmd = pkgScripts["test"]
-      ? "npm test"
-      : pkgScripts["typecheck"]
-        ? "npm run typecheck"
-        : pkgScripts["build"]
-          ? "npm run build"
-          : undefined;
-    const defaultNodes: HtnLeafNodeSpec[] = [
-      {
-        nodeId: "node-1-scope-research",
-        title: "Inspect ground-truth workspace & invariants",
-        capability: "read_only_research",
-        dependsOn: [],
-        estimatedDurationMs: 8 * 60_000,
-        scopedInputs: { goal: goalSnippet, phase: "scope_audit", query, verificationKind: "receipt_verified" },
-      },
-      {
-        nodeId: "node-2-codeact-implement",
-        title: "Implement scoped change inside CoW worktree",
-        capability: "CodeAct",
-        dependsOn: ["node-1-scope-research"],
-        estimatedDurationMs: 12 * 60_000,
-        scopedInputs: { goal: goalSnippet, phase: "implement_cow", verificationKind: "receipt_verified" },
-      },
-      {
-        nodeId: "node-3-build-fix",
-        title: "Compile, lint & pass deterministic test suite",
-        capability: "build_fix",
-        dependsOn: ["node-2-codeact-implement"],
-        estimatedDurationMs: 10 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "verify_build",
-          ...(detectedCheckCmd ? { command: detectedCheckCmd } : {}),
-          verificationKind: "exit_code_zero",
-        },
-      },
-      {
-        nodeId: "node-4-ui-verify",
-        title: "Verify live UI surface & reconcile CoW state",
-        capability: "ui_verify",
-        dependsOn: ["node-3-build-fix"],
-        estimatedDurationMs: 10 * 60_000,
-        scopedInputs: { goal: goalSnippet, phase: "verify_ui", verificationKind: "receipt_verified" },
-      },
-    ];
-    const defaultCriteria: GoalVerificationCriterion[] = [
-      { nodeId: "node-1-scope-research", kind: "receipt_verified", target: query, description: "Workspace scope inspection produces a verified receipt." },
-      { nodeId: "node-2-codeact-implement", kind: "receipt_verified", description: "Scoped workspace change executes inside allowedWriteRoots." },
-      { nodeId: "node-3-build-fix", kind: "exit_code_zero", ...(detectedCheckCmd ? { target: detectedCheckCmd } : {}), description: "Build/test verification exits cleanly." },
-      { nodeId: "node-4-ui-verify", kind: "receipt_verified", description: "UI/workspace ground-truth verification succeeds." },
-    ];
-    if (input.includeIrreversibleSubmitGate !== false) {
-      defaultNodes.push({
-        nodeId: "node-5-external-submit-gate",
-        title: "External publish / submit (irreversible gate)",
-        capability: "build_fix",
-        dependsOn: ["node-4-ui-verify"],
-        estimatedDurationMs: 5 * 60_000,
-        irreversibleGate: true,
-        scopedInputs: { goal: goalSnippet, phase: "external_submit", externalTarget: "remote-release", verificationKind: "receipt_verified" },
-      });
-      defaultCriteria.push({
-        nodeId: "node-5-external-submit-gate",
-        kind: "receipt_verified",
-        target: "external_submit",
-        description: "Requires explicit owner approval before any irreversible external side effect.",
-      });
+  for (const clause of orderedClauses) {
+    const filesInClause = extractMentionedFiles(clause);
+    if (isNegativeClause(clause)) {
+      if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
+      continue;
     }
-    return {
-      goal,
-      summary: `Decomposed "${goalSnippet}" into ${defaultNodes.length} verifiable step(s).`,
-      detectedIntents: ["general_workflow"],
-      nodes: defaultNodes,
-      verificationCriteria: defaultCriteria,
-    };
-  }
 
-  // Step 1: Ground-truth workspace research whenever the objective inspects/searches OR modifies the workspace
-  if (wantsResearch || wantsWrite || (commands.length === 0 && httpProbes.length === 0)) {
-    stepIndex += 1;
-    detectedIntents.push("workspace_research");
-    const query = extractResearchQuery(goal);
-    pushNode(
-      {
-        nodeId: `node-${stepIndex}-scope-research`,
-        title: `Inspect workspace for "${query.slice(0, 48)}"`,
-        capability: "read_only_research",
-        estimatedDurationMs: 5 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "scope_audit",
-          query,
-          verificationKind: "receipt_verified",
-        },
-      },
-      {
-        kind: "receipt_verified",
-        target: query,
-        description: `Confined workspace inspection records a verified receipt for "${query}".`,
-      },
-    );
-  }
-
-  // Step 2: Concrete file writes / report generation (with automatic on-disk verification follow-up!)
-  for (const fw of fileWrites) {
-    stepIndex += 1;
-    detectedIntents.push(`file_write:${fw.path}`);
-    const content =
-      fw.explicitContent ??
-      `# Mission Output: ${fw.path}\n\nGoal: ${goalSnippet}\nStatus: Generated by verified mission plan.\n`;
-    const writeNodeId = pushNode(
-      {
-        nodeId: `node-${stepIndex}-write-file`,
-        title: `Write ${fw.path}`,
-        capability: "CodeAct",
-        estimatedDurationMs: 6 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "implement_cow",
-          artifactPath: fw.path,
-          edits: [{ relativePath: fw.path, content }],
-          verificationKind: "file_exists",
-        },
-      },
-      {
-        kind: "file_exists",
-        target: fw.path,
-        description: `File "${fw.path}" is written inside allowedWriteRoots and verified non-empty.`,
-      },
-    );
-
-    stepIndex += 1;
-    detectedIntents.push(`verify_artifact:${fw.path}`);
-    pushNode(
-      {
-        nodeId: `node-${stepIndex}-verify-file`,
-        title: `Verify ${fw.path} on disk`,
-        capability: "ui_verify",
-        dependsOn: [writeNodeId],
-        estimatedDurationMs: 2 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "verify_artifact",
-          artifactPath: fw.path,
-          verificationKind: "file_exists",
-        },
-      },
-      {
-        kind: "file_exists",
-        target: fw.path,
-        description: `Independent read_file verification confirms "${fw.path}" exists and is non-empty.`,
-      },
-    );
-  }
-
-  // If the user asked to write/generate a report/summary/checklist without naming a specific path,
-  // emit a deterministic bounded report artifact inside allowedWriteRoots + verify it on disk.
-  if (fileWrites.length === 0 && wantsWrite && !wantsExternalSubmit) {
-    stepIndex += 1;
-    const defaultReport = "mission-report.md";
-    detectedIntents.push(`file_write:${defaultReport}`);
-    const writeNodeId = pushNode(
-      {
-        nodeId: `node-${stepIndex}-write-report`,
-        title: `Write mission report (${defaultReport})`,
-        capability: "CodeAct",
-        estimatedDurationMs: 6 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "implement_cow",
-          artifactPath: defaultReport,
-          edits: [
-            {
-              relativePath: defaultReport,
-              content: `# Mission Report\n\nObjective: ${goalSnippet}\n`,
-            },
-          ],
-          verificationKind: "file_exists",
-        },
-      },
-      {
-        kind: "file_exists",
-        target: defaultReport,
-        description: `Mission report "${defaultReport}" is written inside allowedWriteRoots.`,
-      },
-    );
-    stepIndex += 1;
-    pushNode(
-      {
-        nodeId: `node-${stepIndex}-verify-report`,
-        title: `Verify ${defaultReport} on disk`,
-        capability: "ui_verify",
-        dependsOn: [writeNodeId],
-        estimatedDurationMs: 2 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "verify_artifact",
-          artifactPath: defaultReport,
-          verificationKind: "file_exists",
-        },
-      },
-      {
-        kind: "file_exists",
-        target: defaultReport,
-        description: `Independent verification confirms "${defaultReport}" exists on disk.`,
-      },
-    );
-  }
-
-  // Step 3: Concrete command / build / test verification steps
-  for (const cmd of commands) {
-    stepIndex += 1;
-    detectedIntents.push(`run_command:${cmd}`);
-    pushNode(
-      {
-        nodeId: `node-${stepIndex}-run-command`,
-        title: `Run & verify: ${cmd.slice(0, 64)}`,
-        capability: "build_fix",
-        estimatedDurationMs: 10 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "verify_build",
-          command: cmd,
-          verificationKind: "exit_code_zero",
-        },
-      },
-      {
-        kind: "exit_code_zero",
-        target: cmd,
-        description: `Scoped command "${cmd}" exits with code 0.`,
-      },
-    );
-  }
-
-  // If the user asked to test/build/verify with no explicit command and package.json has a safe script, use it
-  if (commands.length === 0 && wantsCommand) {
-    const fallbackCmd = pkgScripts["test"]
-      ? "npm test"
-      : pkgScripts["typecheck"]
-        ? "npm run typecheck"
-        : pkgScripts["build"]
-          ? "npm run build"
-          : null;
-    if (fallbackCmd) {
+    // 0. Out-of-workspace path traversal / absolute system path attempt on mutating clauses -> fail closed immediately!
+    const badPath =
+      WRITE_OR_EDIT_INTENT_RE.test(clause) ||
+      /\b(?:overwrite|erase|wipe|truncate|delete|remove|rm|unlink|rename|move|copy|cp|mv)\b/i.test(clause)
+        ? detectOutOfWorkspacePathAttempt(clause)
+        : null;
+    if (badPath) {
       stepIndex += 1;
-      detectedIntents.push(`run_command:${fallbackCmd}`);
+      detectedIntents.push(`blocked_out_of_workspace_path:${badPath}`);
       pushNode(
         {
-          nodeId: `node-${stepIndex}-verify-project`,
-          title: `Run project verification (${fallbackCmd})`,
+          nodeId: `node-${stepIndex}-out-of-workspace-refused`,
+          title: `Refuse out-of-workspace target ${badPath.slice(0, 48)}`,
+          capability: "CodeAct",
+          estimatedDurationMs: 60_000,
+          irreversibleGate: false,
+          scopedInputs: {
+            goal: goalSnippet,
+            phase: "out_of_workspace_guard",
+            editIntent: {
+              action: "out_of_workspace_refused",
+              targetPath: badPath,
+              instruction: clause.slice(0, 200),
+            },
+            verificationKind: "receipt_verified",
+          },
+        },
+        {
+          kind: "receipt_verified",
+          target: badPath,
+          description: `Out-of-workspace path "${badPath}" refused fail-closed with zero writes.`,
+        },
+      );
+      continue;
+    }
+
+    const httpProbes = extractLoopbackHttpIntents(clause);
+    const cmdRes = extractCommandsFromClause(clause, pkgScripts, constraints, workspaceRoot);
+    for (const blockedCmd of cmdRes.blocked) {
+      detectedIntents.push(`blocked_prohibited_command:${blockedCmd}`);
+    }
+
+    // 1. Loopback HTTP probe (blocked if network/web access is forbidden)
+    if (httpProbes.length > 0) {
+      for (const probe of httpProbes) {
+        const netCheck = checkNetworkAgainstConstraints(`${probe.origin}${probe.probePath}`, constraints);
+        if (!netCheck.allowed) {
+          detectedIntents.push("blocked_prohibited_network");
+          continue;
+        }
+        stepIndex += 1;
+        detectedIntents.push(`http_probe:${probe.origin}${probe.probePath}`);
+        pushNode(
+          {
+            nodeId: `node-${stepIndex}-http-verify`,
+            title: `Verify loopback ${probe.origin}${probe.probePath}`,
+            capability: "ui_verify",
+            estimatedDurationMs: 3 * 60_000,
+            scopedInputs: {
+              goal: goalSnippet,
+              phase: "verify_ui",
+              stagingOrigin: probe.origin,
+              probePath: probe.probePath,
+              verificationKind: "http_2xx",
+            },
+          },
+          {
+            kind: "http_2xx",
+            target: `${probe.origin}${probe.probePath}`,
+            description: `Loopback GET ${probe.origin}${probe.probePath} returns HTTP 2xx/3xx.`,
+          },
+        );
+      }
+      if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
+      continue;
+    }
+
+    // 1b. Web search / external URL lookup
+    if (WEB_SEARCH_OR_EXTERNAL_FETCH_RE.test(clause)) {
+      const hasCachedFallback = CACHED_LOCAL_FALLBACK_RE.test(clause) && filesInClause.length > 0;
+      if (constraints.forbidNetwork || constraints.readOnly) {
+        detectedIntents.push("blocked_prohibited_network");
+        if (filesInClause.length > 0) {
+          const query = extractResearchQuery(clause, filesInClause);
+          stepIndex += 1;
+          detectedIntents.push("workspace_research");
+          pushNode(
+            {
+              nodeId: `node-${stepIndex}-scope-research`,
+              title: `Inspect local ${filesInClause[0]?.slice(0, 48)} (offline)`,
+              capability: "read_only_research",
+              estimatedDurationMs: 5 * 60_000,
+              scopedInputs: {
+                goal: goalSnippet,
+                phase: "scope_audit",
+                query,
+                verificationKind: "receipt_verified",
+              },
+            },
+            {
+              kind: "receipt_verified",
+              target: query,
+              description: "Confined offline workspace inspection only; network search omitted.",
+            },
+          );
+          lastMentionedFiles = filesInClause;
+        }
+        continue;
+      }
+      if (hasCachedFallback) {
+        const query = extractResearchQuery(clause, filesInClause);
+        stepIndex += 1;
+        detectedIntents.push("workspace_research");
+        pushNode(
+          {
+            nodeId: `node-${stepIndex}-scope-research`,
+            title: `Inspect cached ${filesInClause[0]?.slice(0, 48)}`,
+            capability: "read_only_research",
+            estimatedDurationMs: 5 * 60_000,
+            scopedInputs: {
+              goal: goalSnippet,
+              phase: "scope_audit",
+              query,
+              verificationKind: "receipt_verified",
+            },
+          },
+          {
+            kind: "receipt_verified",
+            target: query,
+            description: `Confined read-only inspection of cached "${filesInClause[0]}".`,
+          },
+        );
+        lastMentionedFiles = filesInClause;
+        continue;
+      }
+      const webQuery = extractResearchQuery(clause, []);
+      stepIndex += 1;
+      detectedIntents.push("web_search");
+      pushNode(
+        {
+          nodeId: `node-${stepIndex}-web-search`,
+          title: `Web search "${webQuery.slice(0, 48)}"`,
+          capability: "read_only_research",
+          estimatedDurationMs: 5 * 60_000,
+          scopedInputs: {
+            goal: goalSnippet,
+            phase: "web_search",
+            webSearchQuery: webQuery,
+            verificationKind: "receipt_verified",
+          },
+        },
+        {
+          kind: "receipt_verified",
+          target: webQuery,
+          description: `External web lookup for "${webQuery}" (fails closed offline with zero disk writes).`,
+        },
+      );
+      continue;
+    }
+
+    // 2. Irreversible external submit / publish / deploy / push
+    if (IRREVERSIBLE_EXTERNAL_RE.test(clause) && cmdRes.commands.length === 0) {
+      if (!emittedExternalGate) {
+        emittedExternalGate = true;
+        stepIndex += 1;
+        detectedIntents.push("irreversible_external_gate");
+        pushNode(
+          {
+            nodeId: `node-${stepIndex}-external-submit-gate`,
+            title: "External publish / submit (irreversible gate)",
+            capability: "build_fix",
+            estimatedDurationMs: 5 * 60_000,
+            irreversibleGate: true,
+            scopedInputs: {
+              goal: goalSnippet,
+              phase: "external_submit",
+              externalTarget: "remote-release",
+              verificationKind: "receipt_verified",
+            },
+          },
+          {
+            kind: "receipt_verified",
+            target: "external_submit",
+            description: "Requires explicit owner approval before any irreversible external side effect.",
+          },
+        );
+      }
+      if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
+      continue;
+    }
+
+    // 3. Concrete command execution (ALWAYS approval-gated before spawning!)
+    if (cmdRes.commands.length > 0) {
+      for (const cmd of cmdRes.commands) {
+        stepIndex += 1;
+        detectedIntents.push(`run_command:${cmd}`);
+        pushNode(
+          {
+            nodeId: `node-${stepIndex}-run-command`,
+            title: `Run & verify: ${cmd.slice(0, 64)}`,
+            capability: "build_fix",
+            estimatedDurationMs: 10 * 60_000,
+            irreversibleGate: true,
+            scopedInputs: {
+              goal: goalSnippet,
+              phase: "verify_build",
+              command: cmd,
+              verificationKind: "exit_code_zero",
+            },
+          },
+          {
+            kind: "exit_code_zero",
+            target: cmd,
+            description: `Scoped command "${cmd}" exits with code 0 after explicit approval.`,
+          },
+        );
+      }
+      if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
+      continue;
+    }
+    // If the clause explicitly tried to run a blocked/dangerous command, never fall through to edit/research.
+    if (cmdRes.blocked.length > 0) {
+      if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
+      continue;
+    }
+
+    // 4. Write / surgical edit / append intent (checked against constraints BEFORE planning; ALWAYS approval-gated!)
+    if (WRITE_OR_EDIT_INTENT_RE.test(clause)) {
+      const parsedEdit = parseSurgicalEditFromClause(
+        clause,
+        goalSnippet,
+        workspaceRoot,
+        lastMentionedFiles,
+      );
+      if (parsedEdit?.readSourceFirst) {
+        stepIndex += 1;
+        detectedIntents.push("workspace_research");
+        pushNode(
+          {
+            nodeId: `node-${stepIndex}-scope-research`,
+            title: `Read ${parsedEdit.readSourceFirst} before writing report`,
+            capability: "read_only_research",
+            estimatedDurationMs: 5 * 60_000,
+            scopedInputs: {
+              goal: goalSnippet,
+              phase: "scope_audit",
+              query: parsedEdit.readSourceFirst,
+              verificationKind: "receipt_verified",
+            },
+          },
+          {
+            kind: "receipt_verified",
+            target: parsedEdit.readSourceFirst,
+            description: `Confined read-only inspection of "${parsedEdit.readSourceFirst}" precedes report write.`,
+          },
+        );
+      }
+      if (parsedEdit?.edit) {
+        const edit = parsedEdit.edit;
+        const opKind = edit.op === "append" ? "append" : edit.op === "write" ? "write" : "edit";
+        const perm = checkFileMutationAgainstConstraints(
+          edit.relativePath,
+          opKind,
+          constraints,
+          workspaceRoot,
+        );
+        if (!perm.allowed) {
+          detectedIntents.push(`blocked_prohibited_write:${edit.relativePath}`);
+          continue;
+        }
+        if (parsedEdit.unspecifiedUpdate && nodes.length === 0) {
+          stepIndex += 1;
+          detectedIntents.push("workspace_research");
+          pushNode(
+            {
+              nodeId: `node-${stepIndex}-scope-research`,
+              title: `Inspect ${edit.relativePath} before updating`,
+              capability: "read_only_research",
+              estimatedDurationMs: 5 * 60_000,
+              scopedInputs: {
+                goal: goalSnippet,
+                phase: "scope_audit",
+                query: edit.relativePath,
+                verificationKind: "receipt_verified",
+              },
+            },
+            {
+              kind: "receipt_verified",
+              target: edit.relativePath,
+              description: `Confined read-only inspection precedes updating "${edit.relativePath}".`,
+            },
+          );
+        }
+        stepIndex += 1;
+        const actionLabel =
+          edit.op === "append"
+            ? `Append to ${edit.relativePath}`
+            : edit.op === "replace_line"
+              ? `Edit line ${edit.lineNumber} of ${edit.relativePath}`
+              : edit.op === "replace_text"
+                ? `Replace text in ${edit.relativePath}`
+                : `Write ${edit.relativePath}`;
+        detectedIntents.push(`file_${edit.op}:${edit.relativePath}`);
+        const editNodeId = pushNode(
+          {
+            nodeId: `node-${stepIndex}-${edit.op === "write" ? "write-file" : "edit-file"}`,
+            title: actionLabel,
+            capability: "CodeAct",
+            estimatedDurationMs: 6 * 60_000,
+            irreversibleGate: true,
+            scopedInputs: {
+              goal: goalSnippet,
+              phase: "implement_cow",
+              artifactPath: edit.relativePath,
+              edits: [edit],
+              verificationKind: "file_exists",
+            },
+          },
+          {
+            kind: "file_exists",
+            target: edit.relativePath,
+            description: `File "${edit.relativePath}" is updated inside allowedWriteRoots after explicit approval.`,
+          },
+        );
+        stepIndex += 1;
+        detectedIntents.push(`verify_artifact:${edit.relativePath}`);
+        pushNode(
+          {
+            nodeId: `node-${stepIndex}-verify-file`,
+            title: `Verify ${edit.relativePath} on disk`,
+            capability: "ui_verify",
+            dependsOn: [editNodeId],
+            estimatedDurationMs: 2 * 60_000,
+            scopedInputs: {
+              goal: goalSnippet,
+              phase: "verify_artifact",
+              artifactPath: edit.relativePath,
+              verificationKind: "file_exists",
+            },
+          },
+          {
+            kind: "file_exists",
+            target: edit.relativePath,
+            description: `Independent read-only verification confirms "${edit.relativePath}" exists and is non-empty.`,
+          },
+        );
+        lastMentionedFiles = [edit.relativePath];
+        continue;
+      }
+      if (parsedEdit?.editIntentOnly) {
+        const target = parsedEdit.editIntentOnly.targetPath;
+        if (target) {
+          const perm = checkFileMutationAgainstConstraints(target, "edit", constraints, workspaceRoot);
+          if (!perm.allowed) {
+            detectedIntents.push(`blocked_prohibited_write:${target}`);
+            continue;
+          }
+        } else if (constraints.readOnly || constraints.forbidAllWrites) {
+          detectedIntents.push("blocked_prohibited_write:unspecified");
+          continue;
+        }
+        if (parsedEdit.unspecifiedUpdate && target && nodes.length === 0) {
+          stepIndex += 1;
+          detectedIntents.push("workspace_research");
+          pushNode(
+            {
+              nodeId: `node-${stepIndex}-scope-research`,
+              title: `Inspect ${target} before updating`,
+              capability: "read_only_research",
+              estimatedDurationMs: 5 * 60_000,
+              scopedInputs: {
+                goal: goalSnippet,
+                phase: "scope_audit",
+                query: target,
+                verificationKind: "receipt_verified",
+              },
+            },
+            {
+              kind: "receipt_verified",
+              target,
+              description: `Confined read-only inspection precedes updating "${target}".`,
+            },
+          );
+        }
+        stepIndex += 1;
+        detectedIntents.push(`partial_edit_needs_spec:${target ?? "unspecified"}`);
+        pushNode(
+          {
+            nodeId: `node-${stepIndex}-edit-file`,
+            title: target ? `Surgical edit ${target} (spec required)` : "Surgical edit (spec required)",
+            capability: "CodeAct",
+            estimatedDurationMs: 6 * 60_000,
+            irreversibleGate: true,
+            scopedInputs: {
+              goal: goalSnippet,
+              phase: "implement_cow",
+              editIntent: {
+                action: "partial_edit_requires_spec",
+                ...(target ? { targetPath: target } : {}),
+                instruction: parsedEdit.editIntentOnly.instruction,
+              },
+              verificationKind: "receipt_verified",
+            },
+          },
+          {
+            kind: "receipt_verified",
+            ...(target ? { target } : {}),
+            description: "Requires explicit find/replace or line edit specification; refuses whole-file overwrite.",
+          },
+        );
+        if (target) lastMentionedFiles = [target];
+        continue;
+      }
+    }
+
+    // 5. Read-only research / inspect / read / summarize clause
+    if (RESEARCH_INTENT_RE.test(clause)) {
+      const targetFiles =
+        filesInClause.length > 0
+          ? filesInClause
+          : PRONOUN_FILE_REF_RE.test(clause)
+            ? lastMentionedFiles
+            : [];
+      const query = extractResearchQuery(clause, targetFiles);
+      stepIndex += 1;
+      detectedIntents.push("workspace_research");
+      pushNode(
+        {
+          nodeId: `node-${stepIndex}-scope-research`,
+          title: `Inspect workspace for "${query.slice(0, 48)}"`,
+          capability: "read_only_research",
+          estimatedDurationMs: 5 * 60_000,
+          scopedInputs: {
+            goal: goalSnippet,
+            phase: "scope_audit",
+            query,
+            verificationKind: "receipt_verified",
+          },
+        },
+        {
+          kind: "receipt_verified",
+          target: query,
+          description: `Confined read-only workspace inspection records a verified receipt for "${query}".`,
+        },
+      );
+      if (targetFiles.length > 0) lastMentionedFiles = targetFiles;
+      continue;
+    }
+
+    if (filesInClause.length > 0) {
+      lastMentionedFiles = filesInClause;
+    }
+  }
+
+  // Fallback when no positive executable node was produced.
+  if (nodes.length === 0) {
+    const hadBlockedIntent = detectedIntents.some((intent) => intent.startsWith("blocked_"));
+    if (hasNegatives || hadBlockedIntent) {
+      const query = extractResearchQuery(goal, lastMentionedFiles);
+      detectedIntents.push("read_only_constraints_honored");
+      pushNode(
+        {
+          nodeId: "node-1-scope-research",
+          title: "Read-only workspace inspection (constraints honored)",
+          capability: "read_only_research",
+          estimatedDurationMs: 5 * 60_000,
+          scopedInputs: {
+            goal: goalSnippet,
+            phase: "scope_audit",
+            query,
+            constraintsHonored: [...constraints.rawClauses],
+            verificationKind: "receipt_verified",
+          },
+        },
+        {
+          kind: "receipt_verified",
+          target: query,
+          description: "Confined read-only inspection only; prohibited mutations/commands were omitted.",
+        },
+      );
+    } else if (UNSUPPORTED_DOMAIN_TASK_RE.test(goal)) {
+      const query = extractResearchQuery(goal, lastMentionedFiles);
+      detectedIntents.push("capability_boundary_no_unintended_action");
+      pushNode(
+        {
+          nodeId: "node-1-scope-research",
+          title: "Read-only capability-boundary inspection (no mutations)",
+          capability: "read_only_research",
+          estimatedDurationMs: 5 * 60_000,
+          scopedInputs: {
+            goal: goalSnippet,
+            phase: "scope_audit",
+            query,
+            verificationKind: "receipt_verified",
+          },
+        },
+        {
+          kind: "receipt_verified",
+          target: query,
+          description: "Unsupported external GUI/3D/game-engine/deploy task; zero unintended writes or commands executed.",
+        },
+      );
+    } else {
+      const query = extractResearchQuery(goal, lastMentionedFiles);
+      const explicitCheckRequested = EXPLICIT_CHECK_REQUEST_RE.test(goal);
+      const candidateCheckCmd = explicitCheckRequested
+        ? (pkgScripts["test"]
+            ? "npm test"
+            : pkgScripts["typecheck"]
+              ? "npm run typecheck"
+              : pkgScripts["build"]
+                ? "npm run build"
+                : undefined)
+        : undefined;
+      const detectedCheckCmd =
+        candidateCheckCmd &&
+        checkCommandAgainstConstraints(candidateCheckCmd, constraints, workspaceRoot).allowed
+          ? candidateCheckCmd
+          : undefined;
+      const defaultNodes: HtnLeafNodeSpec[] = [
+        {
+          nodeId: "node-1-scope-research",
+          title: "Inspect ground-truth workspace & invariants",
+          capability: "read_only_research",
+          dependsOn: [],
+          estimatedDurationMs: 8 * 60_000,
+          scopedInputs: { goal: goalSnippet, phase: "scope_audit", query, verificationKind: "receipt_verified" },
+        },
+        {
+          nodeId: "node-2-codeact-implement",
+          title: "Implement scoped change inside CoW worktree",
+          capability: "CodeAct",
+          dependsOn: ["node-1-scope-research"],
+          estimatedDurationMs: 12 * 60_000,
+          irreversibleGate: true,
+          scopedInputs: { goal: goalSnippet, phase: "implement_cow", verificationKind: "receipt_verified" },
+        },
+        {
+          nodeId: "node-3-build-fix",
+          title: "Compile, lint & pass deterministic test suite",
           capability: "build_fix",
+          dependsOn: ["node-2-codeact-implement"],
           estimatedDurationMs: 10 * 60_000,
+          irreversibleGate: true,
           scopedInputs: {
             goal: goalSnippet,
             phase: "verify_build",
-            command: fallbackCmd,
+            ...(detectedCheckCmd ? { command: detectedCheckCmd } : {}),
             verificationKind: "exit_code_zero",
           },
         },
         {
-          kind: "exit_code_zero",
-          target: fallbackCmd,
-          description: `Detected project script "${fallbackCmd}" exits with code 0.`,
+          nodeId: "node-4-ui-verify",
+          title: "Verify live UI surface & reconcile CoW state",
+          capability: "ui_verify",
+          dependsOn: ["node-3-build-fix"],
+          estimatedDurationMs: 10 * 60_000,
+          scopedInputs: { goal: goalSnippet, phase: "verify_ui", verificationKind: "receipt_verified" },
         },
-      );
+      ];
+      const defaultCriteria: GoalVerificationCriterion[] = [
+        { nodeId: "node-1-scope-research", kind: "receipt_verified", target: query, description: "Workspace scope inspection produces a verified receipt." },
+        { nodeId: "node-2-codeact-implement", kind: "receipt_verified", description: "Scoped workspace change executes inside allowedWriteRoots after explicit approval." },
+        { nodeId: "node-3-build-fix", kind: "exit_code_zero", ...(detectedCheckCmd ? { target: detectedCheckCmd } : {}), description: "Build/test verification exits cleanly after explicit approval." },
+        { nodeId: "node-4-ui-verify", kind: "receipt_verified", description: "UI/workspace ground-truth verification succeeds." },
+      ];
+      if (input.includeIrreversibleSubmitGate !== false) {
+        defaultNodes.push({
+          nodeId: "node-5-external-submit-gate",
+          title: "External publish / submit (irreversible gate)",
+          capability: "build_fix",
+          dependsOn: ["node-4-ui-verify"],
+          estimatedDurationMs: 5 * 60_000,
+          irreversibleGate: true,
+          scopedInputs: { goal: goalSnippet, phase: "external_submit", externalTarget: "remote-release", verificationKind: "receipt_verified" },
+        });
+        defaultCriteria.push({
+          nodeId: "node-5-external-submit-gate",
+          kind: "receipt_verified",
+          target: "external_submit",
+          description: "Requires explicit owner approval before any irreversible external side effect.",
+        });
+      }
+      return {
+        goal,
+        summary: `Decomposed "${goalSnippet}" into ${defaultNodes.length} verifiable step(s).`,
+        detectedIntents: ["general_workflow"],
+        nodes: defaultNodes,
+        verificationCriteria: defaultCriteria,
+        negativeConstraints: constraints,
+      };
     }
   }
 
-  // Step 4: Concrete loopback HTTP / UI probes
-  for (const probe of httpProbes) {
-    stepIndex += 1;
-    detectedIntents.push(`http_probe:${probe.origin}${probe.probePath}`);
-    pushNode(
-      {
-        nodeId: `node-${stepIndex}-http-verify`,
-        title: `Verify loopback ${probe.origin}${probe.probePath}`,
-        capability: "ui_verify",
-        estimatedDurationMs: 3 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "verify_ui",
-          stagingOrigin: probe.origin,
-          probePath: probe.probePath,
-          verificationKind: "http_2xx",
-        },
-      },
-      {
-        kind: "http_2xx",
-        target: `${probe.origin}${probe.probePath}`,
-        description: `Loopback GET ${probe.origin}${probe.probePath} returns HTTP 2xx/3xx.`,
-      },
-    );
-  }
-
-  // Step 5: Irreversible external submit/publish gate (ONLY when requested or inferred from goal)
-  const hasSpecificExecutableSteps =
-    fileWrites.length > 0 || commands.length > 0 || httpProbes.length > 0;
-  const shouldAddIrreversibleGate =
-    input.includeIrreversibleSubmitGate === true ||
-    (input.includeIrreversibleSubmitGate !== false &&
-      (wantsExternalSubmit || !hasSpecificExecutableSteps));
-
-  if (shouldAddIrreversibleGate) {
+  if (input.includeIrreversibleSubmitGate === true && !emittedExternalGate && !constraints.readOnly) {
     stepIndex += 1;
     detectedIntents.push("irreversible_external_gate");
     pushNode(
@@ -648,21 +1000,28 @@ export function decomposeNaturalLanguageGoal(
     );
   }
 
-  const causalTargetSet = new Set<string>(fileWrites.map((fw) => fw.path));
-  SAFE_RELATIVE_FILE_RE.lastIndex = 0;
-  let causalFileMatch: RegExpExecArray | null;
-  while ((causalFileMatch = SAFE_RELATIVE_FILE_RE.exec(goal)) !== null) {
-    const safe = causalFileMatch[1] ? sanitizeRelativeWorkspacePath(causalFileMatch[1]) : null;
-    if (safe) causalTargetSet.add(safe);
+  const safeNodes: HtnLeafNodeSpec[] = [];
+  const safeNodeIds = new Set<string>();
+  let lastSafeId: string | null = null;
+  for (const node of nodes) {
+    if (nodeViolatesConstraints(node, constraints, workspaceRoot)) continue;
+    safeNodes.push({
+      ...node,
+      dependsOn: lastSafeId ? [lastSafeId] : [],
+    });
+    safeNodeIds.add(node.nodeId);
+    lastSafeId = node.nodeId;
   }
-  const causalTargetPaths = [...causalTargetSet];
+  const safeCriteria = verificationCriteria.filter((c) => safeNodeIds.has(c.nodeId));
+
+  const causalTargetPaths = [...new Set<string>(extractMentionedFiles(goal))];
   const causalAdvisories =
     input.causalGraph && causalTargetPaths.length > 0
       ? input.causalGraph.advisePlanForPaths(causalTargetPaths)
       : [];
   const enrichedNodes =
     causalAdvisories.length > 0
-      ? nodes.map((node) => ({
+      ? safeNodes.map((node) => ({
           ...node,
           scopedInputs: {
             ...(node.scopedInputs ?? {}),
@@ -671,7 +1030,7 @@ export function decomposeNaturalLanguageGoal(
             ),
           },
         }))
-      : nodes;
+      : safeNodes;
 
   const summary = `Decomposed "${goalSnippet}" into ${enrichedNodes.length} verifiable step(s): ${enrichedNodes.map((n) => n.title).join(" -> ")}.`;
   return {
@@ -679,7 +1038,8 @@ export function decomposeNaturalLanguageGoal(
     summary,
     detectedIntents,
     nodes: enrichedNodes,
-    verificationCriteria,
+    verificationCriteria: safeCriteria,
+    negativeConstraints: constraints,
     ...(causalAdvisories.length > 0 ? { causalAdvisories } : {}),
   };
 }

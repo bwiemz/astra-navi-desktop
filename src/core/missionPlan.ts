@@ -7,6 +7,13 @@ import { describeCron, nextCronTime, parseCron } from "./cron.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { shown } from "./fleetRules.ts";
+import {
+  checkCommandAgainstConstraints,
+  checkDeleteAgainstConstraints,
+  checkFileMutationAgainstConstraints,
+  checkNetworkAgainstConstraints,
+  extractMissionConstraints,
+} from "./goalMissionDecomposer.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -1050,6 +1057,51 @@ function sealedArtifactName(missionId: string, file: string): string {
 /** The version the missions file is written with; a file with a higher one is not read as hers. */
 const MISSIONS_FILE_VERSION = 1;
 
+function checkMissionStepAgainstGoalConstraints(goal: string, step: MissionStep): string | null {
+  if (!goal.trim()) return null;
+  const constraints = extractMissionConstraints(goal);
+  const kind = stepKindOf(step);
+  if (kind === "shell") {
+    const res = checkCommandAgainstConstraints(step.command, constraints);
+    return res.allowed ? null : (res.reason ?? "Step violates mission negative constraints.");
+  }
+  const toolCall = step.toolCall;
+  if (!toolCall) return null;
+  const lowerTool = toolCall.tool.trim().toLowerCase();
+  const targetPath =
+    typeof toolCall.args["path"] === "string"
+      ? toolCall.args["path"]
+      : typeof toolCall.args["file"] === "string"
+        ? toolCall.args["file"]
+        : typeof toolCall.args["relativePath"] === "string"
+          ? toolCall.args["relativePath"]
+          : typeof toolCall.args["target"] === "string"
+            ? toolCall.args["target"]
+            : typeof toolCall.args["dest"] === "string"
+              ? toolCall.args["dest"]
+              : typeof toolCall.args["destination"] === "string"
+                ? toolCall.args["destination"]
+                : "";
+  if (targetPath && /(?:^|[^a-z])(?:delete|remove|unlink|rm|erase|purge|drop)(?:$|[^a-z])/.test(lowerTool)) {
+    const res = checkDeleteAgainstConstraints(targetPath, constraints);
+    return res.allowed ? null : (res.reason ?? "Step violates mission delete constraint.");
+  }
+  if (targetPath && /(?:^|[^a-z])(?:write|edit|append|replace|save|modify|patch|create|update|overwrite|insert|rename|move|copy)(?:$|[^a-z])/.test(lowerTool)) {
+    const opKind = lowerTool.includes("append") ? "append" : lowerTool.includes("write") ? "write" : "edit";
+    const res = checkFileMutationAgainstConstraints(targetPath, opKind, constraints);
+    return res.allowed ? null : (res.reason ?? "Step violates mission write constraint.");
+  }
+  if (typeof toolCall.args["command"] === "string" && toolCall.args["command"].trim()) {
+    const res = checkCommandAgainstConstraints(toolCall.args["command"], constraints);
+    return res.allowed ? null : (res.reason ?? "Step violates mission command constraint.");
+  }
+  if (/(?:^|[^a-z])(?:web_search|read_web_page|fetch_url|http_get|http_post|browse|navigate)(?:$|[^a-z])/.test(lowerTool)) {
+    const res = checkNetworkAgainstConstraints(toolCall.tool, constraints);
+    if (!res.allowed) return res.reason ?? "Step violates mission network constraint.";
+  }
+  return null;
+}
+
 export class MissionBoard {
   private readonly deps: MissionDeps;
   private missions: DurableMission[] = [];
@@ -1575,6 +1627,12 @@ export class MissionBoard {
     // A plan with a step the rules will not have at all is not taken on: better said
     // now than after the steps before it have run and left the job half done.
     for (const [index, step] of mission.steps.entries()) {
+      const constraintViolation = checkMissionStepAgainstGoalConstraints(mission.goal, step);
+      if (constraintViolation) {
+        throw new Error(
+          `Step ${index + 1} ("${step.title}") violates mission constraints: ${constraintViolation} Nothing was taken on.`,
+        );
+      }
       const verdict = await this.deps.judge(structuredClone(step));
       if (verdict.decision === "refuse") {
         throw new Error(
@@ -1803,6 +1861,22 @@ export class MissionBoard {
       delete candidate.toolCall;
     }
 
+    const constraintViolation = checkMissionStepAgainstGoalConstraints(mission.goal, candidate);
+    if (constraintViolation) {
+      proposal.status = "rejected";
+      proposal.decidedAt = this.now().toISOString();
+      proposal.decidedBy = by;
+      step.pendingRecovery = null;
+      this.pushThread(
+        mission,
+        { from: "mission" },
+        "approval",
+        `Recovery proposal ${proposal.id} refused by mission constraints: ${constraintViolation}`,
+      );
+      await this.save();
+      if (mission.pinnedToDevices) this.notifyPinned();
+      return { ok: false, reason: constraintViolation };
+    }
     const verdict = await this.deps.judge(structuredClone(candidate));
     if (verdict.decision === "refuse") {
       proposal.status = "rejected";
@@ -2132,18 +2206,22 @@ export class MissionBoard {
         return;
       }
 
-      // What do the rules say, now? Judged afresh before every run, a second try
-      // included: rules, switches and machines change while a mission waits.
+      // Enforce negative constraints derived strictly from the mission goal BEFORE judging, asking, or executing.
+      const constraintViolation = checkMissionStepAgainstGoalConstraints(mission.goal, step);
       let verdict: StepVerdict;
       let print = "";
-      try {
-        verdict = await this.deps.judge(structuredClone(step));
-        if (verdict.decision === "ask") print = this.deps.fingerprint(structuredClone(step));
-      } catch (error) {
-        verdict = {
-          decision: "refuse",
-          reason: error instanceof Error ? error.message : String(error),
-        };
+      if (constraintViolation) {
+        verdict = { decision: "refuse", reason: constraintViolation };
+      } else {
+        try {
+          verdict = await this.deps.judge(structuredClone(step));
+          if (verdict.decision === "ask") print = this.deps.fingerprint(structuredClone(step));
+        } catch (error) {
+          verdict = {
+            decision: "refuse",
+            reason: error instanceof Error ? error.message : String(error),
+          };
+        }
       }
       if (signal.aborted) return;
       if (verdict.decision === "refuse") {

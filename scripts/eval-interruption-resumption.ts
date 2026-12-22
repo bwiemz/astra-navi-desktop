@@ -1134,8 +1134,9 @@ async function runScenario9DesktopUserRequestedMission(
     await daemon1.start();
     const createMissionRpc = daemon1.getRegisteredRpcHandler("durableHtn.createMission");
     const stepMissionRpc = daemon1.getRegisteredRpcHandler("durableHtn.stepMission");
+    const resolveApprovalRpc = daemon1.getRegisteredRpcHandler("durableHtn.resolveApproval");
     const statusMissionRpc = daemon1.getRegisteredRpcHandler("durableHtn.snapshot");
-    if (!createMissionRpc || !stepMissionRpc || !statusMissionRpc) {
+    if (!createMissionRpc || !stepMissionRpc || !resolveApprovalRpc || !statusMissionRpc) {
       throw new Error("Expected durableHtn RPC handlers on AstraDaemon");
     }
 
@@ -1241,15 +1242,31 @@ async function runScenario9DesktopUserRequestedMission(
     // 4. Complete remaining mission steps through the real daemon entry point!
     let guard = 0;
     let finalState = "READY";
-    while (guard < 8) {
+    while (guard < 20) {
       guard += 1;
       await stepMissionRpc({ missionId }, { emitEvent: () => undefined });
       const st = (await statusMissionRpc({}, { emitEvent: () => undefined })) as {
-        missions?: { missionId: string; state: string; nodes: { state: string }[] }[];
+        missions?: {
+          missionId: string;
+          state: string;
+          pendingApprovalNodeId?: string | null;
+          nodes: { state: string }[];
+        }[];
       };
       const m = st.missions?.find((item) => item.missionId === missionId);
       if (m) {
         finalState = m.state;
+        if (m.state === "AWAITING_USER_APPROVAL" && m.pendingApprovalNodeId) {
+          await resolveApprovalRpc(
+            {
+              missionId,
+              nodeId: m.pendingApprovalNodeId,
+              decision: "approve",
+            },
+            { emitEvent: () => undefined },
+          );
+          continue;
+        }
         if (m.state === "COMPLETED") {
           completedAllNonSkipped =
             m.nodes.length >= 4 && m.nodes.every((n) => n.state === "completed");

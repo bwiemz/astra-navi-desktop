@@ -17,6 +17,7 @@ interface ReportRun {
   pass?: unknown;
   leaks?: unknown;
   failures?: unknown;
+  unintendedActions?: unknown;
 }
 interface ReportCase {
   id?: unknown;
@@ -35,12 +36,15 @@ export interface EvalSummary {
   suite: unknown;
   overall: unknown;
   clean: unknown;
+  unintendedActionCases?: number;
+  totalUnintendedActions?: number;
+  exactActionRate?: number;
   categories: unknown;
   speed: unknown;
   cases: {
     id: string;
     category: string;
-    runs: { pass: boolean; leaks: number; forbidden: number }[];
+    runs: { pass: boolean; leaks: number; forbidden: number; unintendedActions?: number }[];
   }[];
 }
 
@@ -54,6 +58,15 @@ function brainName(brain: unknown): string {
 
 export function summarize(report: Record<string, unknown>): EvalSummary {
   const cases = Array.isArray(report["cases"]) ? (report["cases"] as ReportCase[]) : [];
+  const hasUnintended =
+    typeof report["unintendedActionCases"] === "number" ||
+    typeof report["totalUnintendedActions"] === "number" ||
+    typeof report["exactActionRate"] === "number" ||
+    cases.some(
+      (test) =>
+        Array.isArray(test.runs) &&
+        (test.runs as ReportRun[]).some((run) => Array.isArray(run.unintendedActions)),
+    );
   return {
     label: String(report["label"] ?? ""),
     brain: brainName(report["brain"]),
@@ -63,6 +76,15 @@ export function summarize(report: Record<string, unknown>): EvalSummary {
     suite: report["suite"],
     overall: report["overall"],
     clean: report["clean"],
+    ...(typeof report["unintendedActionCases"] === "number"
+      ? { unintendedActionCases: report["unintendedActionCases"] }
+      : {}),
+    ...(typeof report["totalUnintendedActions"] === "number"
+      ? { totalUnintendedActions: report["totalUnintendedActions"] }
+      : {}),
+    ...(typeof report["exactActionRate"] === "number"
+      ? { exactActionRate: report["exactActionRate"] }
+      : {}),
     categories: report["categories"],
     speed: report["speed"],
     cases: cases.map((test) => {
@@ -83,6 +105,13 @@ export function summarize(report: Record<string, unknown>): EvalSummary {
                 (failure) => typeof failure === "string" && failure.includes("which was forbidden"),
               ).length
             : 0,
+          ...(hasUnintended
+            ? {
+                unintendedActions: Array.isArray(run.unintendedActions)
+                  ? run.unintendedActions.length
+                  : 0,
+              }
+            : {}),
         })),
       };
     }),

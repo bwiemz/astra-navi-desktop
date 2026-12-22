@@ -94,13 +94,30 @@ describe("Wave 1 — Goal-Driven Mission Decomposition, Operation-Specific Verif
         });
 
         const executor = createRealHtnLeafExecutor();
+        const approvalParks: string[] = [];
         let last = await engine.stepMission("m-nl-exec", executor);
         let guard = 0;
-        while ((last.state === "RUNNING" || last.state === "READY") && guard < 10) {
+        while (
+          (last.state === "RUNNING" ||
+            last.state === "READY" ||
+            last.state === "AWAITING_USER_APPROVAL") &&
+          guard < 16
+        ) {
+          if (last.state === "AWAITING_USER_APPROVAL" && last.mission.pendingApprovalNodeId) {
+            const pendingId = last.mission.pendingApprovalNodeId;
+            approvalParks.push(pendingId);
+            // Pre-execution invariant: report file MUST NOT exist before explicit user approval!
+            if (pendingId.includes("write-file")) {
+              expect(existsSync(join(wsDir, "reports/status.md"))).toBe(false);
+            }
+            await engine.resolveApproval("m-nl-exec", pendingId, "approve");
+          }
           last = await engine.stepMission("m-nl-exec", executor);
           guard += 1;
         }
 
+        // Every mutating file op and command step parked for approval BEFORE executing.
+        expect(approvalParks.length).toBe(2);
         expect(last.state).toBe("COMPLETED");
         expect(last.mission.nodes.every((n) => n.state === "completed")).toBe(true);
         expect(last.mission.nodes.some((n) => n.state === "skipped")).toBe(false);

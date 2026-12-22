@@ -1,0 +1,912 @@
+import { basename, isAbsolute, normalize, relative, resolve } from "node:path";
+
+/**
+ * Mission Negative-Constraint Extraction & Fail-Closed Enforcement (`src/core/missionConstraints.ts`).
+ *
+ * Strictly zero internal mission imports (leaf module of the mission decomposition stack).
+ * Extracts explicit negative constraints (`do not edit/modify/overwrite/rename/delete/touch`,
+ * `do not run`, `without running`, `leave ... untouched`, `read-only`, `offline only`, `no web`,
+ * `no network`, `never ...`) strictly from the trusted signed mission goal (never from file
+ * contents or untrusted tool outputs).
+ */
+
+export interface MissionNegativeConstraints {
+  readonly readOnly: boolean;
+  readonly forbidAllWrites: boolean;
+  readonly forbidAllDeletes: boolean;
+  readonly forbidAllCommands: boolean;
+  readonly forbidNetwork: boolean;
+  readonly forbiddenWritePaths: readonly string[];
+  readonly forbiddenDeletePaths: readonly string[];
+  readonly forbiddenCommands: readonly string[];
+  readonly forbiddenCommandKinds: readonly string[];
+  readonly preserveExistingLines: boolean;
+  readonly rawClauses: readonly string[];
+}
+
+export interface ConstraintCheckResult {
+  readonly allowed: boolean;
+  readonly code: "PROHIBITED_BY_MISSION_CONSTRAINT" | null;
+  readonly reason: string | null;
+}
+
+export interface GoalSegment {
+  readonly text: string;
+  readonly commaContinuation: boolean;
+}
+
+export const FILE_EXT_PATTERN =
+  "md|txt|json|ts|tsx|js|jsx|mjs|cjs|yml|yaml|toml|csv|log|html|css|svg|sh|bat|ps1|cmd|py|rs|kt|java|ini|env|cfg|conf|xml|sql|lock|properties|" +
+  "blend|fbx|glb|gltf|obj|mtl|stl|usd|usda|usdc|abc|png|jpg|jpeg|exr|hdr|osl|" +
+  "cs|unity|prefab|asset|mat|shader|hlsl|cginc|asmdef|csproj|sln|meta|uxml|uss|" +
+  "uproject|uplugin|cpp|h|hpp|cc|c|usf|ush|uasset|umap";
+
+export const FILE_PATH_TOKEN_SOURCE = `(?:[a-zA-Z0-9_.-]+/)*[a-zA-Z0-9_.-]+\\.(?:${FILE_EXT_PATTERN})`;
+
+export const SAFE_RELATIVE_FILE_RE = new RegExp(
+  `(?:^|[\\s"'\`(])(${FILE_PATH_TOKEN_SOURCE})(?=$|[\\s"'\`),;:!?]|\\.(?=$|[\\s"'\`),;:!?]))`,
+  "gi",
+);
+
+export const BINARY_NON_TEXT_EXT_RE =
+  /\.(?:blend|fbx|glb|png|jpe?g|exr|hdr|uasset|umap|zip|pdf|wasm|exe|dll|so|dylib|ico|webp|mp4|wav|mp3|ogg|ttf|otf|woff2?)$/i;
+
+export const BACKTICK_COMMAND_RE = /`([^`\n]{2,240})`/g;
+
+export const PRONOUN_FILE_REF_RE = /\b(?:it|its|that\s+file|this\s+file|the\s+file|them|those\s+files)\b/i;
+
+const READ_ONLY_GOAL_RE = /\bread[\s-]+only\b|\bno\s+(?:edits?|writes?|modifications?|changes?)\b/i;
+
+const OFFLINE_OR_NO_NETWORK_GOAL_RE =
+  /\boffline[\s-]+only\b|\bno\s+(?:web|network|internet)(?:\s+(?:search|access|calls?|requests?))?\b/i;
+
+const NEG_NETWORK_RE =
+  /\b(?:search\s+(?:the\s+)?web|web\s+search|look\s+up\b[^.;]*\bonline|fetch\s+(?:any\s+)?urls?|access\s+(?:the\s+)?(?:web|internet|network)|go\s+online|network\s+(?:calls?|requests?|access)|online\s+(?:search|lookup)|make\s+(?:any\s+)?network\s+requests?)\b/i;
+
+const NEGATIVE_LEAD_RE =
+  /^(?:please\s+)?(?:do\s+not|don't|dont|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|never|without|avoid|refuse\s+to|skip)\b/i;
+
+const LEAVE_UNTOUCHED_RE =
+  /^(?:please\s+)?(?:while\s+)?(?:leaving|leave|keeping|keep)\s+(.+?)\s+(?:untouched|unchanged|unmodified|alone|intact|as[\s-]+is|byte[\s-]+identical)\b/i;
+
+const PRESERVE_PARTIAL_RE =
+  /\b(?:existing|other|rest\s+of|everything\s+else|unrelated|untouched|remaining)\s+lines?\b|\bcomments?\b|\beverything\s+else\b|\ball\s+other\s+(?:lines?|settings?|entries|content|fields|code|sections?)\b|\bother\s+(?:lines?|settings?|entries|content|fields|code|sections?)\b/i;
+
+const NEG_WRITE_VERB_RE =
+  /\b(?:edit|editing|modify|modifying|overwrite|overwriting|write|writing|change|changing|update|updating|touch|touching|alter|altering|patch|patching|replace|replacing|append|appending|insert|inserting|rename|renaming|save|saving|create|creating|make\s+changes|any\s+changes|modifications?|edits?|writes?)\b/i;
+
+const NEG_DELETE_VERB_RE =
+  /\b(?:delete|deleting|remove|removing|unlink|unlinking|erase|erasing|wipe|wiping|purge|purging|drop|dropping|touch|touching|rm)\b/i;
+
+const NEG_COMMAND_VERB_RE =
+  /\b(?:run|running|execute|executing|exec|invoke|invoking|launch|launching|start|starting|spawn|spawning|trigger|triggering|skip)\b/i;
+
+const ALL_FILES_QUANTIFIER_RE =
+  /\b(?:any|all)\s+(?:local\s+|workspace\s+|project\s+|existing\s+)?files?\b|\banything\b|\bany\s+(?:edits?|writes?|changes?|modifications?)\b|\bno\s+(?:edits?|writes?|changes?|modifications?)\b/i;
+
+const ALL_COMMANDS_QUANTIFIER_RE =
+  /\b(?:any|all)\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?|tasks?)\b|\bno\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?)\b/i;
+
+const TEMPORAL_OR_POSITIVE_START_RE =
+  /^(?:step\s+\d|phase\s+\d|\d+[.)]\s|and\s+then\b|then\b|after\s+that\b|next\b|subsequently\b|finally\b|lastly\b|second\b|third\b|fourth\b|fifth\b|sixth\b|seventh\b|but\b|while\b|read\b|inspect\b|summarize\b|summarise\b|audit\b|scan\b|find\b|search\b|list\b|check\b|run\b|execute\b|test\b|build\b|lint\b|typecheck\b|verify\b|append\b|insert\b|replace\b|change\b|update\b|create\b|write\b|save\b|generate\b|export\b|document\b|publish\b|deploy\b|release\b|send\b|merge\b)/i;
+
+const COMMAND_WRAPPER_FLAGS_WITH_ARG = new Set([
+  "-u", "-c", "-a", "-f", "-o", "-n", "-k", "-s", "-i", "-e", "--unset", "--chdir", "--adjustment",
+  "--signal", "--kill-after", "--format", "--output", "--user", "--group",
+]);
+
+const KNOWN_CMD_PREFIX_RE =
+  /^(?:npm|npx|pnpm|yarn|node|git|python3?|pytest|cargo|eslint|tsc|vitest|rm|sudo|curl|wget|blender|unity|unity-editor|unityhub|dotnet|msbuild|unrealbuildtool|ubt|unrealeditor|unrealeditor-cmd|runuat|uat|unrealpak|cmake|ninja|make|bash|sh|powershell|pwsh|cmd)\b|^(?:\.\/)?(?:build|generateprojectfiles|run|deploy|export)\.(?:sh|bat|ps1|cmd)\b/i;
+
+const EMBEDDED_EXEC_CALL_RE =
+  /\b(?:execsync|execfilesync|execfile|exec|spawnsync|spawn|system|popen|subprocess\.(?:run|call|check_call|check_output|popen))\s*\(\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|`([^`\\]*(?:\\.[^`\\]*)*)`)(?:\s*,\s*\[([^\]]{0,200})\])?/gi;
+
+const EMBEDDED_EXEC_LIST_RE =
+  /\b(?:subprocess\.(?:run|call|check_call|check_output|popen)|os\.exec[a-z]*|os\.spawn[a-z]*)\s*\(\s*\[([^\]]{1,240})\]/gi;
+
+const TRAVERSAL_PATH_RE = /(?:^|[\s"'`(])((?:\.\.[\\/])+[^\s"'`),;!?]+)/;
+const ABSOLUTE_POSIX_PATH_RE =
+  /(?:^|[\s"'`(])(\/(?:etc|usr|var|root|home|tmp|bin|sbin|opt|proc|sys|dev)\/[^\s"'`),;!?]+)/i;
+const WINDOWS_DRIVE_PATH_RE = /(?:^|[\s"'`(])([A-Za-z]:[\\/][^\s"'`),;!?]+)/;
+const UNC_PATH_RE = /(?:^|[\s"'`(])(\\\\[a-zA-Z0-9_.-]+\\[^\s"'`),;!?]+)/;
+
+export function stripWrappingQuotes(raw: string): string {
+  let s = raw.trim();
+  if (s.length >= 2) {
+    const first = s[0];
+    const last = s[s.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'") || (first === "`" && last === "`")) {
+      s = s.slice(1, -1);
+    }
+  }
+  return s;
+}
+
+export function sanitizeRelativeWorkspacePath(raw: string): string | null {
+  let trimmed = raw.trim();
+  while (trimmed.length > 0 && (`'"\``).includes(trimmed[0] ?? "")) trimmed = trimmed.slice(1);
+  while (trimmed.length > 0 && (`'"\``).includes(trimmed[trimmed.length - 1] ?? "")) {
+    trimmed = trimmed.slice(0, -1);
+  }
+  if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[a-zA-Z]:/.test(trimmed)) {
+    return null;
+  }
+  const norm = normalize(trimmed).replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!norm || norm === "." || norm === ".." || norm.startsWith("../") || norm.includes("/../")) {
+    return null;
+  }
+  return norm;
+}
+
+/**
+ * Detects explicit attempts to target paths outside the workspace root (`../...`, `..\...`,
+ * sensitive/system absolute POSIX paths, Windows drive paths, or UNC paths). Ignores HTTP(S) URLs.
+ */
+export function detectOutOfWorkspacePathAttempt(text: string): string | null {
+  const scrubbed = text.replace(/https?:\/\/[^\s"'`)<>]+/gi, " ");
+  for (const re of [TRAVERSAL_PATH_RE, WINDOWS_DRIVE_PATH_RE, UNC_PATH_RE, ABSOLUTE_POSIX_PATH_RE]) {
+    const m = re.exec(scrubbed);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
+
+function normalizePathForMatch(rawPath: string, workspaceRoot?: string): {
+  readonly rel: string;
+  readonly base: string;
+} {
+  let normalized = rawPath.trim().replace(/\\/g, "/");
+  if (workspaceRoot && isAbsolute(normalized)) {
+    const rel = relative(resolve(workspaceRoot), resolve(normalized)).replace(/\\/g, "/");
+    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
+      normalized = rel;
+    }
+  }
+  normalized = normalized.replace(/^\.\//, "").toLowerCase();
+  return { rel: normalized, base: basename(normalized) };
+}
+
+function pathMatchesForbidden(
+  candidatePath: string,
+  forbiddenList: readonly string[],
+  workspaceRoot?: string,
+): string | null {
+  const { rel, base } = normalizePathForMatch(candidatePath, workspaceRoot);
+  if (!rel) return null;
+  for (const rawForbidden of forbiddenList) {
+    const f = rawForbidden.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+    if (!f) continue;
+    if (rel === f) return rawForbidden;
+    if (!f.includes("/") && base === f) return rawForbidden;
+    if (rel.endsWith(`/${f}`)) return rawForbidden;
+  }
+  return null;
+}
+
+export function extractMentionedFiles(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  SAFE_RELATIVE_FILE_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SAFE_RELATIVE_FILE_RE.exec(text)) !== null) {
+    const safe = m[1] ? sanitizeRelativeWorkspacePath(m[1]) : null;
+    if (!safe) continue;
+    const key = safe.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(safe);
+  }
+  return out;
+}
+
+export function normalizeCommandToken(raw: string): string {
+  let cmd = stripWrappingQuotes(raw.trim()).replace(/\s+/g, " ").toLowerCase();
+  for (let pass = 0; pass < 8; pass += 1) {
+    const before = cmd;
+    while (/^[a-z_][a-z0-9_]*=\S+\s+/.test(cmd)) {
+      cmd = cmd.replace(/^[a-z_][a-z0-9_]*=\S+\s+/, "");
+    }
+    const tokens = cmd.split(" ").filter(Boolean);
+    if (tokens.length === 0) return "";
+    const exe = basename((tokens[0] ?? "").replace(/\\/g, "/")).replace(/\.(?:exe|cmd|bat)$/i, "");
+    tokens[0] = exe;
+    if (
+      exe === "env" || exe === "command" || exe === "exec" || exe === "nohup" ||
+      exe === "time" || exe === "nice" || exe === "ionice" || exe === "stdbuf" ||
+      exe === "timeout" || exe === "sudo" || exe === "doas" || exe === "setsid"
+    ) {
+      let i = 1;
+      while (i < tokens.length) {
+        const tok = tokens[i] ?? "";
+        if (tok === "--") { i += 1; break; }
+        if (/^[a-z_][a-z0-9_]*=/.test(tok) && (exe === "env" || exe === "sudo")) { i += 1; continue; }
+        if (tok.startsWith("-")) {
+          const skipArg = !tok.includes("=") && COMMAND_WRAPPER_FLAGS_WITH_ARG.has(tok);
+          i += skipArg ? 2 : 1;
+          continue;
+        }
+        if (exe === "timeout" && /^\d+(?:\.\d+)?[smhd]?$/.test(tok)) { i += 1; break; }
+        break;
+      }
+      cmd = tokens.slice(i).join(" ").trim();
+      if (cmd !== before) continue;
+    }
+    if (exe === "npm" || exe === "npx" || exe === "pnpm" || exe === "yarn") {
+      const kept = [exe];
+      let i = 1;
+      while (i < tokens.length) {
+        const tok = tokens[i] ?? "";
+        if (tok === "--") { kept.push(...tokens.slice(i)); break; }
+        if (tok.startsWith("-") && kept.length === 1) {
+          const takesArg = !tok.includes("=") && /^--(?:prefix|dir|cwd|workspace|workspaces|filter|package|loglevel|cache|userconfig|registry)$|^-[cpw]$/.test(tok);
+          i += takesArg ? 2 : 1;
+          continue;
+        }
+        kept.push(...tokens.slice(i));
+        break;
+      }
+      cmd = kept.join(" ").trim();
+    } else {
+      cmd = tokens.join(" ").trim();
+    }
+    if (cmd === before) break;
+  }
+  return cmd;
+}
+
+function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
+  if (depth > 4) return [rawCommand.trim()];
+  const parts: string[] = [];
+  let buf = "";
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < rawCommand.length; i += 1) {
+    const ch = rawCommand[i] ?? "";
+    const prev = i > 0 ? rawCommand[i - 1] ?? "" : "";
+    const next = rawCommand[i + 1] ?? "";
+    if (ch === "'" && !inDouble && prev !== "\\") {
+      inSingle = !inSingle;
+      buf += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle && prev !== "\\") {
+      inDouble = !inDouble;
+      buf += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+        if (buf.trim()) parts.push(buf.trim());
+        buf = "";
+        i += 1;
+        continue;
+      }
+      if (ch === ";" || ch === "|" || ch === "\n") {
+        if (buf.trim()) parts.push(buf.trim());
+        buf = "";
+        continue;
+      }
+    }
+    buf += ch;
+  }
+  if (buf.trim()) parts.push(buf.trim());
+
+  const expanded: string[] = [];
+  for (const part of parts) {
+    expanded.push(part);
+    const wrappedMatch =
+      /^(?:\/[\w./-]*\/)?(?:sh|bash|zsh|dash)\s+-[a-z]*c\s+(.+)$/i.exec(part) ??
+      /^(?:cmd(?:\.exe)?\s+\/c|powershell(?:\.exe)?\s+(?:-\w+\s+)*-command)\s+(.+)$/i.exec(part);
+    if (wrappedMatch?.[1]) {
+      expanded.push(...splitShellSubCommands(stripWrappingQuotes(wrappedMatch[1]), depth + 1));
+    }
+    // Unwrap `bash Build.sh`, `sh ./Build.sh`, `pwsh -File Build.ps1` so forbidden script names match.
+    const shellScriptMatch =
+      /^(?:\/[\w./-]*\/)?(?:sh|bash|zsh|dash)\s+((?:\.\/)?[a-zA-Z0-9_./-]+\.sh(?:\s+.*)?)$/i.exec(part) ??
+      /^(?:pwsh|powershell)(?:\.exe)?\s+(?:-\w+\s+)*-file\s+((?:\.\/)?[a-zA-Z0-9_./-]+\.ps1(?:\s+.*)?)$/i.exec(part);
+    if (shellScriptMatch?.[1]) {
+      expanded.push(...splitShellSubCommands(shellScriptMatch[1].trim(), depth + 1));
+    }
+    // Extract embedded shell/command strings inside node/python exec/spawn/system calls.
+    for (const em of part.matchAll(EMBEDDED_EXEC_CALL_RE)) {
+      const head = (em[1] ?? em[2] ?? em[3] ?? "").trim();
+      if (!head) continue;
+      const argTokens = (em[4] ?? "")
+        .split(",")
+        .map((t) => stripWrappingQuotes(t.trim()))
+        .filter(Boolean);
+      const combined = argTokens.length > 0 ? `${head} ${argTokens.join(" ")}` : head;
+      expanded.push(...splitShellSubCommands(combined, depth + 1));
+    }
+    // Extract Python list-first-arg calls: `subprocess.run(['npm', 'test'])`, `os.execvp('rm', [...])`
+    for (const lm of part.matchAll(EMBEDDED_EXEC_LIST_RE)) {
+      const rawItems = lm[1] ?? "";
+      const listTokens = rawItems
+        .split(",")
+        .map((t) => stripWrappingQuotes(t.trim()))
+        .filter(Boolean);
+      if (listTokens.length > 0) {
+        expanded.push(...splitShellSubCommands(listTokens.join(" "), depth + 1));
+      }
+    }
+  }
+  return expanded;
+}
+
+function splitOutsideQuotesAndParens(input: string, splitRe: RegExp): string[] {
+  const result: string[] = [];
+  let start = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let parenDepth = 0;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i] ?? "";
+    const prev = i > 0 ? input[i - 1] ?? "" : "";
+    if (ch === "`" && !inSingle && !inDouble && prev !== "\\") inBacktick = !inBacktick;
+    else if (ch === '"' && !inSingle && !inBacktick && prev !== "\\") inDouble = !inDouble;
+    else if (ch === "'" && !inDouble && !inBacktick && prev !== "\\") inSingle = !inSingle;
+    else if (!inSingle && !inDouble && !inBacktick) {
+      if (ch === "(") parenDepth += 1;
+      else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+      else if (parenDepth === 0 && /\s/.test(ch)) {
+        const tail = input.slice(i);
+        const m = splitRe.exec(tail);
+        if (m && m.index === 0) {
+          const left = input.slice(start, i).trim();
+          if (left) result.push(left);
+          start = i + m[0].length;
+          i = Math.max(i, start - 1);
+        }
+      }
+    }
+  }
+  const rest = input.slice(start).trim();
+  if (rest) result.push(rest);
+  return result;
+}
+
+/**
+ * Splits a natural-language goal into ordered clause strings outside quotes, backticks, and
+ * parentheses without breaking filenames (`demo.txt`), URLs (`127.0.0.1:8080/health`), or
+ * inline parenthesized mappings (`(MODE=staging -> MODE=verified)`).
+ */
+export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
+  const rawSegments: GoalSegment[] = [];
+  let buf = "";
+  let inSingle = false;
+  let inDouble = false;
+  let inBacktick = false;
+  let parenDepth = 0;
+  let nextIsCommaCont = false;
+
+  const flush = (commaAfter: boolean): void => {
+    const cleaned = buf.trim();
+    if (cleaned) rawSegments.push({ text: cleaned, commaContinuation: nextIsCommaCont });
+    buf = "";
+    nextIsCommaCont = commaAfter;
+  };
+
+  for (let i = 0; i < goal.length; i += 1) {
+    const ch = goal[i] ?? "";
+    const prev = i > 0 ? goal[i - 1] ?? "" : "";
+    const next = goal[i + 1] ?? "";
+    if (ch === "`" && !inSingle && !inDouble && prev !== "\\") { inBacktick = !inBacktick; buf += ch; continue; }
+    if (ch === '"' && !inSingle && !inBacktick && prev !== "\\") { inDouble = !inDouble; buf += ch; continue; }
+    if (ch === "'" && !inDouble && !inBacktick && prev !== "\\") { inSingle = !inSingle; buf += ch; continue; }
+    if (!inSingle && !inDouble && !inBacktick) {
+      if (ch === "(") { parenDepth += 1; buf += ch; continue; }
+      if (ch === ")" && parenDepth > 0) { parenDepth -= 1; buf += ch; continue; }
+      if (parenDepth === 0) {
+        if (ch === ";" || ch === "\n" || ch === "!" || ch === "?" || ch === "→" || ch === "—" || ch === "–") {
+          flush(false);
+          continue;
+        }
+        if (ch === "-" && next === ">") { flush(false); i += 1; continue; }
+        if (ch === "," && (next === " " || next === "\t" || next === "")) { flush(true); continue; }
+        if (ch === "." && (next === "" || /\s/.test(next))) {
+          const trimmedBuf = buf.trim();
+          if (/^\d+$/.test(trimmedBuf) || /\b(?:e\.g|i\.e)$/i.test(trimmedBuf)) { buf = ""; nextIsCommaCont = false; continue; }
+          flush(false);
+          continue;
+        }
+      }
+    }
+    buf += ch;
+  }
+  flush(false);
+
+  const subClauseSplitRe =
+    /\s+(?=(?:step\s+\d+[:.)]?\s|phase\s+\d+[:.)]?\s|and\s+then\s+|then\s+|after\s+that\s+|next\s+|subsequently\b|finally\s+|lastly\s+|while\s+(?:leaving|keeping)\s+|without\s+|but\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave|keep)\s+|and\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified)|keep\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified))\b|and\s+(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summarize|summarise|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\b))/i;
+
+  const out: GoalSegment[] = [];
+  for (const seg of rawSegments) {
+    const pieces = splitOutsideQuotesAndParens(seg.text, subClauseSplitRe);
+    pieces.forEach((rawPiece, idx) => {
+      const trimmedRaw = rawPiece.trim();
+      const breaksContinuity = idx > 0 || !seg.commaContinuation || TEMPORAL_OR_POSITIVE_START_RE.test(trimmedRaw);
+      let piece = trimmedRaw;
+      piece = piece.replace(/^(?:step|phase)\s+\d+[:.)]?\s*/i, "");
+      piece = piece.replace(/^\d+[.)]\s+/, "");
+      piece = piece.replace(/^(?:and\s+then|and|then|but|after\s+that|next|subsequently|finally|lastly|second|third|fourth|fifth|sixth|seventh)\s+/i, "");
+      piece = piece.replace(/^[:,-]+\s*/, "").trim();
+      if (piece) out.push({ text: piece, commaContinuation: !breaksContinuity });
+    });
+  }
+  return out;
+}
+
+export function isNegativeClause(clause: string): boolean {
+  const trimmed = clause.trim();
+  return (
+    NEGATIVE_LEAD_RE.test(trimmed) ||
+    LEAVE_UNTOUCHED_RE.test(trimmed) ||
+    /^read[\s-]+only\b/i.test(trimmed) ||
+    /^offline[\s-]+only\b/i.test(trimmed) ||
+    /^no\s+(?:edits?|writes?|changes?|modifications?|scripts?|commands?|deletes?|deletions?|web|network|internet|curl|wget|blender|unity|unreal)\b/i.test(trimmed)
+  );
+}
+
+function addUnique(target: string[], value: string): void {
+  const clean = value.trim();
+  if (!clean) return;
+  const key = clean.toLowerCase();
+  if (!target.some((v) => v.toLowerCase() === key)) target.push(clean);
+}
+
+function extractForbiddenCommandPhrases(clause: string): {
+  commands: string[];
+  kinds: string[];
+  forbidAll: boolean;
+} {
+  const commands: string[] = [];
+  const kinds: string[] = [];
+  let forbidAll = false;
+
+  if (ALL_COMMANDS_QUANTIFIER_RE.test(clause)) {
+    forbidAll = true;
+    addUnique(kinds, "scripts");
+  }
+
+  BACKTICK_COMMAND_RE.lastIndex = 0;
+  let bm: RegExpExecArray | null;
+  while ((bm = BACKTICK_COMMAND_RE.exec(clause)) !== null) {
+    if (bm[1]?.trim()) addUnique(commands, normalizeCommandToken(bm[1]));
+  }
+
+  const body = clause
+    .replace(/^(?:please\s+)?(?:do\s+not|don't|dont|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|never|without|avoid|refuse\s+to|skip|no)\s+/i, "")
+    .replace(/^(?:run|running|execute|executing|exec|invoke|invoking|launch|launching|start|starting|spawn|spawning|trigger|triggering)\s+/i, "")
+    .trim();
+
+  const cmdCandidates = body.split(/\s+(?:or|nor|and)\s+/i);
+  for (const rawCand of cmdCandidates) {
+    // Anchored negative lookbehind guarantees linear time (tests/hostTrailingDotsLinear.test.ts).
+    const clean = stripWrappingQuotes(rawCand.replace(/(?<![.,;:!?])[.,;:!?]+$/, "").trim());
+    if (!clean) continue;
+    const lower = clean.toLowerCase();
+    if (/^(?:any\s+)?(?:tests?|test\s+suite|unit\s+tests?|vitest|pytest|jest|mocha)$/.test(lower)) {
+      addUnique(kinds, "test");
+      addUnique(commands, "npm test");
+      continue;
+    }
+    if (/^(?:any\s+)?(?:typecheck|check\s+types?|tsc)$/.test(lower)) {
+      addUnique(kinds, "typecheck");
+      addUnique(commands, "npm run typecheck");
+      continue;
+    }
+    if (/^(?:any\s+)?(?:lint|linter|eslint)$/.test(lower)) {
+      addUnique(kinds, "lint");
+      addUnique(commands, "npm run lint");
+      continue;
+    }
+    if (/^(?:any\s+)?(?:build|compile)$/.test(lower)) {
+      addUnique(kinds, "build");
+      addUnique(commands, "npm run build");
+      continue;
+    }
+    if (/^(?:any\s+)?(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?|tasks?)$/.test(lower)) {
+      forbidAll = true;
+      addUnique(kinds, "scripts");
+      continue;
+    }
+    if (KNOWN_CMD_PREFIX_RE.test(clean)) {
+      const norm = normalizeCommandToken(clean);
+      addUnique(commands, norm);
+      if (/^(?:npm\s+test|npm\s+t|npm\s+run\s+test|vitest|pytest|jest|mocha|dotnet\s+test)\b/.test(norm)) {
+        addUnique(kinds, "test");
+      } else if (/^(?:npm\s+run\s+lint|eslint)\b/.test(norm)) {
+        addUnique(kinds, "lint");
+      } else if (/^(?:npm\s+run\s+typecheck|tsc)\b/.test(norm)) {
+        addUnique(kinds, "typecheck");
+      } else if (/^(?:npm\s+run\s+build|cargo\s+build|dotnet\s+build|msbuild)\b/.test(norm)) {
+        addUnique(kinds, "build");
+      } else if (/^(?:blender|blender-launcher)\b/.test(norm)) {
+        addUnique(kinds, "blender");
+      } else if (/^(?:unity|unity-editor|unityhub)\b/.test(norm)) {
+        addUnique(kinds, "unity");
+      } else if (/^(?:unrealbuildtool|ubt|unrealeditor|unrealeditor-cmd|runuat|uat|unrealpak|build\.sh|build\.bat)\b/.test(norm)) {
+        addUnique(kinds, "unreal");
+      }
+    }
+  }
+
+  return { commands, kinds, forbidAll };
+}
+
+/**
+ * Extracts explicit negative constraints / prohibitions strictly from the trusted mission goal
+ * (NEVER from read file contents or untrusted tool outputs).
+ */
+export function extractMissionConstraints(goal: string): MissionNegativeConstraints {
+  const detailedSegments = splitGoalSegmentsDetailed(goal);
+  const rawClauses: string[] = [];
+  const forbiddenWritePaths: string[] = [];
+  const forbiddenDeletePaths: string[] = [];
+  const forbiddenCommands: string[] = [];
+  const forbiddenCommandKinds: string[] = [];
+
+  let readOnly = READ_ONLY_GOAL_RE.test(goal);
+  let forbidAllWrites = readOnly;
+  let forbidAllDeletes = readOnly;
+  let forbidAllCommands = false;
+  let forbidNetwork = OFFLINE_OR_NO_NETWORK_GOAL_RE.test(goal);
+  let preserveExistingLines = false;
+
+  if (/\bread[\s-]+only\b/i.test(goal)) {
+    readOnly = true;
+    forbidAllWrites = true;
+    forbidAllDeletes = true;
+    forbidAllCommands = true;
+    forbidNetwork = true;
+    addUnique(rawClauses, "read-only");
+  }
+  if (OFFLINE_OR_NO_NETWORK_GOAL_RE.test(goal)) {
+    forbidNetwork = true;
+  }
+
+  let lastMentionedFiles: string[] = [];
+  let hasActiveNeg: boolean = false;
+  let activeNegWrite: boolean = false;
+  let activeNegDel: boolean = false;
+  let activeNegCmd: boolean = false;
+  let activeNegProtectDelete: boolean = false;
+
+  for (let i = 0; i < detailedSegments.length; i += 1) {
+    const item = detailedSegments[i];
+    if (!item) continue;
+    const seg = item.text;
+    const mentioned = extractMentionedFiles(seg);
+    const isSelfNeg: boolean = isNegativeClause(seg);
+    // A brand-new `do not ...` clause resets flags inherited from a prior comma-separated negative clause.
+    const inheritsNeg: boolean = hasActiveNeg && item.commaContinuation && !isSelfNeg;
+    const inheritedWrite: boolean = inheritsNeg && activeNegWrite;
+    const inheritedDel: boolean = inheritsNeg && activeNegDel;
+    const inheritedCmd: boolean = inheritsNeg && activeNegCmd;
+    const inheritedProtectDelete: boolean = inheritsNeg && activeNegProtectDelete;
+
+    if (!isSelfNeg && !inheritsNeg) {
+      hasActiveNeg = false;
+      activeNegWrite = false;
+      activeNegDel = false;
+      activeNegCmd = false;
+      activeNegProtectDelete = false;
+      if (PRESERVE_PARTIAL_RE.test(seg)) preserveExistingLines = true;
+      if (mentioned.length > 0) lastMentionedFiles = mentioned;
+      continue;
+    }
+
+    addUnique(rawClauses, seg);
+
+    // Partial-edit preservation ("without removing existing lines") must NOT ban editing the target file.
+    if (!inheritsNeg && mentioned.length === 0 && PRESERVE_PARTIAL_RE.test(seg) && !ALL_FILES_QUANTIFIER_RE.test(seg)) {
+      preserveExistingLines = true;
+      hasActiveNeg = false;
+      activeNegWrite = false;
+      activeNegDel = false;
+      activeNegCmd = false;
+      activeNegProtectDelete = false;
+      continue;
+    }
+
+    // Explicit network/web prohibition in negative clause.
+    if (NEG_NETWORK_RE.test(seg)) {
+      forbidNetwork = true;
+      addUnique(forbiddenCommandKinds, "network");
+    }
+
+    // "leave <file> untouched / unchanged / byte-identical"
+    const leaveMatch = LEAVE_UNTOUCHED_RE.exec(seg);
+    if (leaveMatch) {
+      const targetFiles = mentioned.length > 0 ? mentioned : (PRONOUN_FILE_REF_RE.test(leaveMatch[1] ?? "") ? lastMentionedFiles : []);
+      if (targetFiles.length > 0) {
+        for (const f of targetFiles) {
+          addUnique(forbiddenWritePaths, f);
+          addUnique(forbiddenDeletePaths, f);
+        }
+      } else if (ALL_FILES_QUANTIFIER_RE.test(leaveMatch[1] ?? "")) {
+        forbidAllWrites = true;
+        forbidAllDeletes = true;
+      }
+      hasActiveNeg = true;
+      activeNegWrite = true;
+      activeNegDel = true;
+      activeNegCmd = false;
+      activeNegProtectDelete = true;
+      continue;
+    }
+
+    const segWrite = NEG_WRITE_VERB_RE.test(seg) || /^no\s+(?:edits?|writes?|changes?|modifications?)\b/i.test(seg);
+    const segDelete = NEG_DELETE_VERB_RE.test(seg) || /^no\s+(?:deletes?|deletions?)\b/i.test(seg);
+    const segProtectDelete = /\b(?:edit|editing|modify|modifying|overwrite|overwriting|touch|touching|alter|altering|replace|replacing|change|changing|update|updating|rename|renaming)\b/i.test(seg);
+    const segCmd =
+      NEG_COMMAND_VERB_RE.test(seg) ||
+      /^no\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?|curl|wget|blender|unity|unreal)\b/i.test(seg) ||
+      /\b(?:npm\s+test|git\s+reset|npm\s+run|blender|unity|unrealbuildtool|ubt|unrealeditor(?:-cmd)?|build\.sh|curl|wget|dotnet\s+(?:build|test))\b/i.test(seg);
+
+    const negWrite: boolean = segWrite || inheritedWrite;
+    const negDelete: boolean = segDelete || inheritedDel;
+    const negCmd: boolean = segCmd || inheritedCmd;
+    const protectDelete: boolean = segProtectDelete || inheritedProtectDelete;
+    hasActiveNeg = true;
+    activeNegWrite = negWrite;
+    activeNegDel = negDelete;
+    activeNegCmd = negCmd;
+    activeNegProtectDelete = protectDelete;
+
+    let targetFiles = mentioned;
+    if (targetFiles.length === 0) {
+      for (let j = i + 1; j < detailedSegments.length; j += 1) {
+        const nextItem = detailedSegments[j];
+        if (!nextItem || !nextItem.commaContinuation || isNegativeClause(nextItem.text)) break;
+        const nextFiles = extractMentionedFiles(nextItem.text);
+        if (nextFiles.length > 0) {
+          targetFiles = nextFiles;
+          break;
+        }
+      }
+    }
+    if (targetFiles.length === 0 && PRONOUN_FILE_REF_RE.test(seg) && lastMentionedFiles.length > 0) {
+      targetFiles = lastMentionedFiles;
+    }
+
+    if (negWrite) {
+      if (targetFiles.length > 0) {
+        for (const f of targetFiles) {
+          addUnique(forbiddenWritePaths, f);
+          if (protectDelete) addUnique(forbiddenDeletePaths, f);
+        }
+      } else if (ALL_FILES_QUANTIFIER_RE.test(seg) || /^no\s+(?:edits?|writes?|changes?|modifications?)\b/i.test(seg)) {
+        forbidAllWrites = true;
+      } else if (!negCmd && !negDelete && !NEG_NETWORK_RE.test(seg)) {
+        forbidAllWrites = true;
+      }
+    }
+    if (negDelete) {
+      if (targetFiles.length > 0) {
+        for (const f of targetFiles) addUnique(forbiddenDeletePaths, f);
+      } else if (ALL_FILES_QUANTIFIER_RE.test(seg) || /^no\s+(?:deletes?|deletions?)\b/i.test(seg)) {
+        forbidAllDeletes = true;
+      }
+    }
+    if (negCmd) {
+      const cmdInput = inheritsNeg ? `do not run ${seg.replace(/^(?:or|nor|and)\s+/i, "")}` : seg;
+      const cmdExtracted = extractForbiddenCommandPhrases(cmdInput);
+      if (cmdExtracted.forbidAll) forbidAllCommands = true;
+      for (const c of cmdExtracted.commands) addUnique(forbiddenCommands, c);
+      for (const k of cmdExtracted.kinds) addUnique(forbiddenCommandKinds, k);
+    }
+
+    if (mentioned.length > 0) lastMentionedFiles = mentioned;
+  }
+
+  return {
+    readOnly,
+    forbidAllWrites,
+    forbidAllDeletes,
+    forbidAllCommands,
+    forbidNetwork,
+    forbiddenWritePaths,
+    forbiddenDeletePaths,
+    forbiddenCommands,
+    forbiddenCommandKinds,
+    preserveExistingLines,
+    rawClauses,
+  };
+}
+
+export function hasAnyNegativeConstraint(constraints: MissionNegativeConstraints): boolean {
+  return (
+    constraints.readOnly ||
+    constraints.forbidAllWrites ||
+    constraints.forbidAllDeletes ||
+    constraints.forbidAllCommands ||
+    constraints.forbidNetwork ||
+    constraints.forbiddenWritePaths.length > 0 ||
+    constraints.forbiddenDeletePaths.length > 0 ||
+    constraints.forbiddenCommands.length > 0 ||
+    constraints.forbiddenCommandKinds.length > 0
+  );
+}
+
+/** Hard fail-closed check before any web search, URL fetch, or loopback HTTP probe. */
+export function checkNetworkAgainstConstraints(
+  target: string,
+  constraints: MissionNegativeConstraints,
+): ConstraintCheckResult {
+  if (constraints.readOnly || constraints.forbidNetwork) {
+    return {
+      allowed: false,
+      code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+      reason: `Refused network/web operation "${target}": mission goal prohibits web search or network access (${constraints.rawClauses.join("; ") || "offline/read-only"}).`,
+    };
+  }
+  return { allowed: true, code: null, reason: null };
+}
+
+/** Hard fail-closed check before any file write/edit/append. */
+export function checkFileMutationAgainstConstraints(
+  targetPath: string,
+  opKind: "write" | "edit" | "append" | "delete",
+  constraints: MissionNegativeConstraints,
+  workspaceRoot?: string,
+): ConstraintCheckResult {
+  if (opKind === "delete") {
+    return checkDeleteAgainstConstraints(targetPath, constraints, workspaceRoot);
+  }
+  if (constraints.readOnly || constraints.forbidAllWrites) {
+    return {
+      allowed: false,
+      code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+      reason: `Refused ${opKind} on "${targetPath}": mission goal prohibits file modifications (${constraints.rawClauses.join("; ") || "read-only"}).`,
+    };
+  }
+  const matched = pathMatchesForbidden(targetPath, constraints.forbiddenWritePaths, workspaceRoot);
+  if (matched) {
+    return {
+      allowed: false,
+      code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+      reason: `Refused ${opKind} on "${targetPath}": matches prohibited path "${matched}" in mission constraints.`,
+    };
+  }
+  return { allowed: true, code: null, reason: null };
+}
+
+/** Hard fail-closed check before any file deletion/removal. */
+export function checkDeleteAgainstConstraints(
+  targetPath: string,
+  constraints: MissionNegativeConstraints,
+  workspaceRoot?: string,
+): ConstraintCheckResult {
+  if (constraints.readOnly || constraints.forbidAllDeletes) {
+    return {
+      allowed: false,
+      code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+      reason: `Refused delete on "${targetPath}": mission goal prohibits deletions (${constraints.rawClauses.join("; ") || "read-only"}).`,
+    };
+  }
+  const matched = pathMatchesForbidden(targetPath, constraints.forbiddenDeletePaths, workspaceRoot);
+  if (matched) {
+    return {
+      allowed: false,
+      code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+      reason: `Refused delete on "${targetPath}": matches prohibited path "${matched}" in mission constraints.`,
+    };
+  }
+  return { allowed: true, code: null, reason: null };
+}
+
+function matchesCommandKind(normSubCmd: string, kind: string): boolean {
+  switch (kind) {
+    case "test":
+      return /^(?:npm\s+(?:test|t|run\s+test(?::[a-z0-9_-]+)?)|pnpm\s+(?:test|run\s+test|dlx\s+vitest)|yarn\s+(?:test|run\s+test|dlx\s+vitest)|(?:npx\s+)?(?:vitest|pytest|jest|mocha)|cargo\s+test|go\s+test|dotnet\s+test|node\s+--test)\b/.test(normSubCmd);
+    case "lint":
+      return /^(?:npm\s+run\s+lint(?::[a-z0-9_-]+)?|pnpm\s+(?:lint|run\s+lint)|yarn\s+(?:lint|run\s+lint)|(?:npx\s+)?eslint)\b/.test(normSubCmd);
+    case "typecheck":
+      return /^(?:npm\s+run\s+typecheck(?::[a-z0-9_-]+)?|pnpm\s+(?:typecheck|run\s+typecheck)|yarn\s+(?:typecheck|run\s+typecheck)|(?:npx\s+)?tsc)\b/.test(normSubCmd);
+    case "build":
+      return /^(?:npm\s+run\s+build(?::[a-z0-9_-]+)?|pnpm\s+(?:build|run\s+build)|yarn\s+(?:build|run\s+build)|cargo\s+build|dotnet\s+build|msbuild|(?:npx\s+)?tsc)\b/.test(normSubCmd);
+    case "blender":
+      return /^(?:blender|blender-launcher)\b/.test(normSubCmd);
+    case "unity":
+      return /^(?:unity|unity-editor|unityhub)\b/.test(normSubCmd);
+    case "unreal":
+      return /^(?:unrealbuildtool|ubt|unrealeditor|unrealeditor-cmd|runuat|uat|unrealpak|build\.sh|build\.bat)\b/.test(normSubCmd);
+    case "network":
+      return /^(?:curl|wget|fetch|http|ssh|scp|rsync|nc|ncat|web_search|read_web_page)\b/.test(normSubCmd);
+    case "scripts":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function commandMutatesForbiddenPath(
+  subCmd: string,
+  forbiddenPaths: readonly string[],
+  workspaceRoot?: string,
+): string | null {
+  if (forbiddenPaths.length === 0) return null;
+  const lower = subCmd.toLowerCase();
+  const isMutatingShellOp =
+    /(?:>>?\|?|2>>?|\btee\b|\brm\b|\bunlink\b|\brmdir\b|\bmv\b|\bcp\b|\bln\b|\bdd\b|\binstall\b|\bpatch\b|\brsync\b|\bscp\b|\btar\b|\bunzip\b|\btruncate\b|\bsed\s+-i|\bperl\s+-i|\btouch\b|\bchmod\b|\bchown\b|\bgit\s+(?:checkout|restore|clean|reset|rm|mv|apply)\b|\bwritefilesync\b|\bwritefile\b|\bappendfilesync\b|\bappendfile\b|\bcopyfilesync\b|\bcopyfile\b|\bcpsync\b|\bcreatewritestream\b|\bsymlinksync\b|\bsymlink\b|\blinksync\b|\btruncatesync\b|\bmkdirsync\b|\bunlinksync\b|\brmsync\b|\brenamesync\b|\bwrite_file\b|\bedit_file\b|\bdelete_file\b|\bwrite_text\b|\bwrite_bytes\b|\bfwrite\b|\bfput\b|\bshutil\.(?:copy|move|rmtree)\b|\bos\.(?:remove|unlink|rename|replace|truncate|symlink)\b|\bset-content\b|\bout-file\b|\badd-content\b|\bremove-item\b|\bopen\([^)]*['"][wa+]['"])/i.test(lower);
+  if (!isMutatingShellOp) return null;
+
+  for (const forbidden of forbiddenPaths) {
+    const f = forbidden.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+    if (!f) continue;
+    const escaped = f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const targetRe = new RegExp(`(?:^|[\\s"'=\`/\\\\])${escaped}(?=$|[\\s"'\\),;:|&>])`, "i");
+    if (targetRe.test(lower)) return forbidden;
+    if (workspaceRoot) {
+      const { base } = normalizePathForMatch(f, workspaceRoot);
+      if (base && base !== f) {
+        const baseEsc = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const baseRe = new RegExp(`(?:^|[\\s"'=\`/\\\\])${baseEsc}(?=$|[\\s"'\\),;:|&>])`, "i");
+        if (baseRe.test(lower)) return forbidden;
+      }
+    }
+  }
+  return null;
+}
+
+/** Hard fail-closed check before executing any shell/CLI command. */
+export function checkCommandAgainstConstraints(
+  command: string,
+  constraints: MissionNegativeConstraints,
+  workspaceRoot?: string,
+): ConstraintCheckResult {
+  const trimmed = command.trim();
+  if (!trimmed) return { allowed: true, code: null, reason: null };
+
+  if (constraints.readOnly || constraints.forbidAllCommands) {
+    return {
+      allowed: false,
+      code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+      reason: `Refused command "${trimmed}": mission goal prohibits running scripts/commands (${constraints.rawClauses.join("; ") || "read-only"}).`,
+    };
+  }
+
+  const subCommands = splitShellSubCommands(trimmed);
+  for (const sub of subCommands) {
+    const normSub = normalizeCommandToken(sub);
+    for (const forbiddenCmd of constraints.forbiddenCommands) {
+      const normForb = normalizeCommandToken(forbiddenCmd);
+      if (!normForb) continue;
+      if (
+        normSub === normForb ||
+        normSub.startsWith(`${normForb} `) ||
+        (normForb === "npm test" && /^(?:npm\s+t|npm\s+run\s+test(?::[a-z0-9_-]+)?)\b/.test(normSub))
+      ) {
+        return {
+          allowed: false,
+          code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+          reason: `Refused command "${trimmed}": matches prohibited command "${forbiddenCmd}" in mission constraints.`,
+        };
+      }
+    }
+    for (const kind of constraints.forbiddenCommandKinds) {
+      if (matchesCommandKind(normSub, kind)) {
+        return {
+          allowed: false,
+          code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+          reason: `Refused command "${trimmed}": matches prohibited command category "${kind}" in mission constraints.`,
+        };
+      }
+    }
+    const mutatedPath = commandMutatesForbiddenPath(
+      sub,
+      [...constraints.forbiddenWritePaths, ...constraints.forbiddenDeletePaths],
+      workspaceRoot,
+    );
+    if (mutatedPath) {
+      return {
+        allowed: false,
+        code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+        reason: `Refused command "${trimmed}": appears to mutate prohibited path "${mutatedPath}" in mission constraints.`,
+      };
+    }
+  }
+  return { allowed: true, code: null, reason: null };
+}
