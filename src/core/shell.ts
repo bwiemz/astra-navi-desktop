@@ -1294,26 +1294,34 @@ const READ_ONLY_RULES: Record<string, Rule> = {
   "xdg-mime": subCommand(/^query$/),
   git: gitRule,
   dir: dirRule,
-  brew: subCommand(/^(?:list|ls|info|search|deps|outdated|leaves)$/, [
-    "--formula",
-    "--formulae",
-    "--cask",
-    "--casks",
-    "--versions",
-    "--full-name",
-    "--multiple",
-    "--pinned",
-    "--built-from-source",
-    "--installed-on-request",
-    "--installed-as-dependency",
-    "--poured-from-bottle",
-    "--json",
-    /^--json=v\d+$/,
-    "-1",
-    "-l",
-    "-r",
-    "-t",
-  ]),
+  brew: (args) => {
+    const sub = args[0] ?? "";
+    if (!/^(?:list|ls|info|search|deps|outdated|leaves)$/.test(sub)) return false;
+    const allowedFlags = new Set([
+      "--formula",
+      "--formulae",
+      "--cask",
+      "--casks",
+      "--versions",
+      "--full-name",
+      "--multiple",
+      "--pinned",
+      "--built-from-source",
+      "--installed-on-request",
+      "--installed-as-dependency",
+      "--poured-from-bottle",
+      "--json",
+      "-1",
+      "-l",
+      "-r",
+      "-t",
+    ]);
+    return args.slice(1).every((arg) => {
+      if (isOption(arg)) return allowedFlags.has(arg) || /^--json=v\d+$/.test(arg);
+      if (/[/\\:]|\.\./.test(arg) || /\.rb$/i.test(arg)) return false;
+      return /^[A-Za-z0-9][A-Za-z0-9._@+-]*$/.test(arg);
+    });
+  },
 };
 
 /**

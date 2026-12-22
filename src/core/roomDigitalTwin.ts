@@ -10,6 +10,7 @@ import {
   PROVENANCE_CLASSES,
   type ProvenanceClass,
 } from "./memory.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import {
   ROOM_TWIN_MAX_RAM_BYTES,
   ROOM_TWIN_MAX_VRAM_BYTES,
@@ -1736,9 +1737,7 @@ export class RoomDigitalTwin {
       }
 
       const targetIds = new Set((options.targetIds ?? []).map((s) => s.trim()).filter(Boolean));
-      const matchTokens = (options.matchTokens ?? [])
-        .map((t) => t.trim().toLowerCase())
-        .filter((t) => t.length >= 2);
+      const tokenMatcher = compileErasureTokenMatcher(options.matchTokens);
       const objectLabels = (options.objectLabels ?? [])
         .map((l) => l.trim().toLowerCase())
         .filter(Boolean);
@@ -1770,18 +1769,11 @@ export class RoomDigitalTwin {
           for (const row of allRows) {
             const lLower = row.object_label.toLowerCase();
             const zLower = row.room_zone.toLowerCase();
-            const aLower = row.aliases_json.toLowerCase();
             const matched =
               targetIds.has(row.id) ||
               roomZones.has(zLower) ||
               objectLabels.some((n) => lLower === n || lLower.includes(n) || row.canonical_label.includes(n)) ||
-              matchTokens.some(
-                (tok) =>
-                  row.id.toLowerCase().includes(tok) ||
-                  lLower.includes(tok) ||
-                  zLower.includes(tok) ||
-                  aLower.includes(tok),
-              ) ||
+              tokenMatcher.matches(`${row.id} ${row.object_label} ${row.room_zone} ${row.aliases_json}`) ||
               (hasTimeWindow && row.last_seen_ts >= sinceMs && row.last_seen_ts <= untilMs);
             if (matched) {
               const r = delStmt.run(row.id);

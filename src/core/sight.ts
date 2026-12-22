@@ -3994,7 +3994,7 @@ export class Sight {
    */
   async lookAtWindowWithSom(options: {
     window: { x: number; y: number; width: number; height: number; title?: string; app?: string };
-    desktop: { width: number; height: number };
+    desktop: { width: number; height: number; originX?: number; originY?: number };
     controls: readonly Control[];
     /** Her own windows' boxes in layout units: no mark is made on them. */
     excludeRects?: readonly { x: number; y: number; width: number; height: number }[];
@@ -4135,7 +4135,7 @@ export class Sight {
    */
   async groundTargetInWindow(options: {
     window: { x: number; y: number; width: number; height: number; title?: string; app?: string };
-    desktop: { width: number; height: number };
+    desktop: { width: number; height: number; originX?: number; originY?: number };
     controls: readonly Control[];
     targetDescription: string;
     visualGrounder?: HybridVisualGrounder;
@@ -4193,14 +4193,16 @@ export class Sight {
         };
       }
 
+      const originX = Number.isFinite(options.desktop.originX) ? (options.desktop.originX ?? 0) : 0;
+      const originY = Number.isFinite(options.desktop.originY) ? (options.desktop.originY ?? 0) : 0;
       const scaleX = options.desktop.width > 0 ? screenW / options.desktop.width : 1;
       const scaleY = options.desktop.height > 0 ? screenH / options.desktop.height : 1;
       const clamp = (value: number, most: number): number =>
         Math.min(most, Math.max(0, Math.round(value)));
-      const left = clamp(options.window.x * scaleX, screenW - 2);
-      const top = clamp(options.window.y * scaleY, screenH - 2);
-      const right = clamp((options.window.x + options.window.width) * scaleX, screenW);
-      const bottom = clamp((options.window.y + options.window.height) * scaleY, screenH);
+      const left = clamp((options.window.x - originX) * scaleX, screenW - 2);
+      const top = clamp((options.window.y - originY) * scaleY, screenH - 2);
+      const right = clamp((options.window.x - originX + options.window.width) * scaleX, screenW);
+      const bottom = clamp((options.window.y - originY + options.window.height) * scaleY, screenH);
       const cropW = right - left;
       const cropH = bottom - top;
       if (cropW < 8 || cropH < 8) {
@@ -4252,8 +4254,8 @@ export class Sight {
         grounded: true,
         skippedScreenshot: false,
         coordinate: {
-          x: Math.round(normX * desktopW),
-          y: Math.round(normY * desktopH),
+          x: Math.round(originX + normX * desktopW),
+          y: Math.round(originY + normY * desktopH),
           normX: Number(normX.toFixed(4)),
           normY: Number(normY.toFixed(4)),
           windowX: grounded.coordinate.x,

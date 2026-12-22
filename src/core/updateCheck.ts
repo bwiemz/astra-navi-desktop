@@ -165,7 +165,8 @@ const PINNED_API_LIST_PATH = "/repos/bwiemz/astra-navi-desktop/releases";
 export const PINNED_RELEASES_BASE =
   "https://github.com/bwiemz/astra-navi-desktop/releases";
 const PINNED_DOWNLOAD_PREFIX = "/bwiemz/astra-navi-desktop/releases/download/";
-const MAX_RELEASE_RESPONSE_BYTES = 256 * 1024;
+const MAX_RELEASE_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_MANIFEST_RESPONSE_BYTES = 256 * 1024;
 const SEMVER_RE =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -1106,7 +1107,7 @@ export async function checkSignedRuntimeUpdate(
       };
     }
 
-    const rawBody = await readBoundedText(response, MAX_RELEASE_RESPONSE_BYTES);
+    const rawBody = await readBoundedText(response, MAX_MANIFEST_RESPONSE_BYTES);
     const parsedJson: unknown = JSON.parse(rawBody);
 
     const floorState = options.floorStore ? await options.floorStore.load() : (options.floorState ?? null);

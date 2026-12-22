@@ -13,6 +13,7 @@ import type { LocalEngine } from "../../core/engine.ts";
 import type { EpisodicGraph } from "../../core/episodic.ts";
 import type {
   ErasureCascadeExecutionResult,
+  ErasureCascadePreviewResult,
   ErasureCascadeReceipt,
   ErasureReceiptStore,
 } from "../../core/erasureCascade.ts";
@@ -341,6 +342,11 @@ export interface SettingsIpcDeps {
   workspaceDir?(): string;
   memoryOs?(): MemoryOsStore | null;
   erasureReceiptStore?(): ErasureReceiptStore | null;
+  previewDaemonErasureCascade?(params: {
+    targetIds?: readonly string[];
+    matchTokens?: readonly string[];
+    compartmentId?: string;
+  }): Promise<ErasureCascadePreviewResult>;
   executeDaemonErasureCascade?(params: {
     targetIds?: readonly string[];
     matchTokens?: readonly string[];

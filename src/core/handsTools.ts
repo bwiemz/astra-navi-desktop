@@ -23,9 +23,22 @@ import {
   NoSuchControl,
   parseKeys,
   SeveralControls,
-  type Control,
   type Hands,
 } from "./hands.ts";
+import {
+  boundsDeltaPx,
+  byListedNumber,
+  describeControl,
+  preferShowing,
+  sameName,
+  wait,
+  whereabouts,
+  windowAtToBounds,
+  windowToBounds,
+  withoutRects,
+  type LivePreActProbe,
+  type WindowHitWithOptionalBounds,
+} from "./handsToolsHelpers.ts";
 import {
   forbidden,
   forgetListed,
@@ -121,158 +134,6 @@ const CLICK_STOPPED = "Nothing was clicked: stopped.";
 const PRESS_STOPPED = "Nothing was pressed: stopped.";
 const TYPE_STOPPED = "Nothing was typed: stopped.";
 
-function describeControl(control: Control): string {
-  const parts = [`${control.n}. ${control.kind} "${control.name}"`];
-  if (control.value !== undefined) parts.push(`= "${control.value}"`);
-  if (control.on !== undefined) parts.push(control.on ? "(on)" : "(off)");
-  if (control.selected) parts.push("(selected)");
-  if (control.focused) parts.push("(has the cursor)");
-  if (control.greyed) parts.push("(greyed out)");
-  if (control.hidden) parts.push("(inside a menu)");
-  return parts.join(" ");
-}
-
-/** A control's name as the helper compares it: whole, ignoring case and the space around it. */
-function sameName(a: string | undefined, b: string | undefined): boolean {
-  return (a ?? "").trim().toLowerCase() === (b ?? "").trim().toLowerCase();
-}
-
-/**
- * RB56, RB60: what a press or a fill that gives a number acts on. The helper reads a number against
- * its own last listing, and when the name given with it is the same, its number decides. So the
- * number must still stand, in the last list she was shown for that window, for the name she gives.
- * Gives the control to send, or the rest of a refusal: the caller puts "No control matches:" or
- * "Nothing was filled in:" before it.
- */
-function byListedNumber(
-  windowId: string,
-  name: string | undefined,
-  which: number,
-): { name: string; which: number } | { refusal: string } {
-  const shown = listedControl(windowId, which);
-  if (!shown) {
-    return {
-      refusal: `there is no number ${which} in the last list for that window. List its controls again.`,
-    };
-  }
-  if (name !== undefined && !sameName(shown.name, name)) {
-    // The listed name is left out: she is told to list again, not what the number was.
-    return {
-      refusal: `number ${which} in the last list for that window is not "${name}". List its controls again.`,
-    };
-  }
-  return { name: shown.name, which };
-}
-
-/**
- * The choices the helper itself refused with, kept without their rects: unlike a listing's, they
- * do not pass through the adapter's conversion to screen space.
- */
-function withoutRects(choices: readonly Control[]): Control[] {
-  return choices.map(({ n, kind, name }) => ({ n, kind, name }));
-}
-
-/**
- * I1: with words the helper lists hidden controls too, such as a closed menu's "Save". When a
- * control that is showing has the name, the hidden ones are left out of the match, as the helper's
- * own search prefers what is showing. When only hidden ones have it, they all stay and the helper
- * decides. The numbers are kept, so they still stand for the helper's listing.
- */
-function preferShowing(controls: readonly Control[], name: string): readonly Control[] {
-  const showing = controls.some((control) => !control.hidden && sameName(control.name, name));
-  return showing ? controls.filter((control) => !control.hidden) : controls;
-}
-
-/** Roughly where on the desktop a spot is, in words. */
-function whereabouts(spot: { x: number; y: number }): string {
-  const row = spot.y < 0.34 ? "top" : spot.y > 0.66 ? "bottom" : "middle";
-  const column = spot.x < 0.34 ? "left" : spot.x > 0.66 ? "right" : "centre";
-  return row === "middle" && column === "centre" ? "centre" : `${row} ${column}`;
-}
-
-function wait(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function windowToBounds(w: WindowDetail): WindowBoundsSnapshot {
-  return {
-    id: w.id,
-    pid: w.pid,
-    app: w.app,
-    title: w.title,
-    x: w.x,
-    y: w.y,
-    width: w.width,
-    height: w.height,
-    ...(w.dialog ? { dialog: true } : {}),
-  };
-}
-
-type WindowHitWithOptionalBounds = {
-  id: string;
-  app: string;
-  title: string;
-} & Partial<WindowBoundsSnapshot>;
-
-function windowAtToBounds(
-  hit: WindowHitWithOptionalBounds,
-  fromLayout: WindowDetail | null,
-): WindowBoundsSnapshot {
-  const hasHitBounds =
-    typeof hit.x === "number" &&
-    typeof hit.y === "number" &&
-    typeof hit.width === "number" &&
-    typeof hit.height === "number" &&
-    Number.isFinite(hit.x) &&
-    Number.isFinite(hit.y) &&
-    Number.isFinite(hit.width) &&
-    Number.isFinite(hit.height) &&
-    hit.width > 0 &&
-    hit.height > 0;
-  return {
-    id: hit.id,
-    pid: typeof hit.pid === "number" ? hit.pid : (fromLayout?.pid ?? -1),
-    app: hit.app,
-    title: hit.title,
-    x: hasHitBounds ? (hit.x as number) : (fromLayout?.x ?? 0),
-    y: hasHitBounds ? (hit.y as number) : (fromLayout?.y ?? 0),
-    width: hasHitBounds ? (hit.width as number) : (fromLayout?.width ?? 0),
-    height: hasHitBounds ? (hit.height as number) : (fromLayout?.height ?? 0),
-    ...(hit.dialog || fromLayout?.dialog ? { dialog: true } : {}),
-  };
-}
-
-function boundsDeltaPx(a: WindowBoundsSnapshot, b: WindowBoundsSnapshot): number {
-  if (
-    !Number.isFinite(a.x) ||
-    !Number.isFinite(a.y) ||
-    !Number.isFinite(a.width) ||
-    !Number.isFinite(a.height) ||
-    !Number.isFinite(b.x) ||
-    !Number.isFinite(b.y) ||
-    !Number.isFinite(b.width) ||
-    !Number.isFinite(b.height) ||
-    b.width <= 0 ||
-    b.height <= 0
-  ) {
-    return Number.MAX_SAFE_INTEGER;
-  }
-  return Math.max(
-    Math.abs(a.x - b.x),
-    Math.abs(a.y - b.y),
-    Math.abs(a.width - b.width),
-    Math.abs(a.height - b.height),
-  );
-}
-
-interface LivePreActProbe {
-  readonly snapshot: WindowBoundsSnapshot | null;
-  readonly under: WindowHitWithOptionalBounds | null;
-  readonly freshLayout: DesktopLayout | null;
-  readonly freshTarget: WindowDetail | null;
-  readonly coveringOtherWindow: boolean;
-}
-
 /** Her hands in other programs: one tool, one step at a time. */
 export function createHandsTools(
   host: ToolHost,
@@ -286,6 +147,19 @@ export function createHandsTools(
   const getLayout = () => (adapter ? adapter.windowManager.layout() : desktopLayout(scriptDir));
   const getWindowAt = (x: number, y: number): Promise<WindowHitWithOptionalBounds | null> =>
     adapter ? adapter.windowManager.windowAt(x, y) : windowAt(scriptDir, x, y);
+  const injectPointer = async (
+    normX: number,
+    normY: number,
+    click: { button: "left" | "right" | "middle"; clicks: number } | undefined,
+    target: { app?: string; title?: string } | undefined,
+    screen: { width: number; height: number; originX?: number; originY?: number } | undefined,
+  ): Promise<void> => {
+    if (adapter) {
+      await adapter.inputInjector.pointer(normX, normY, click, screen);
+    } else {
+      await hands.pointer(normX, normY, click, target, screen);
+    }
+  };
   /** Places a phrase was found when it was written in several, so "which: 2" can pick one. */
   let lastSpots: { window: string; phrase: string; count: number } | null = null;
 
@@ -639,7 +513,20 @@ export function createHandsTools(
         : {}),
       executeAction: async () => {
         assertAntiCheatSafe("click", activeTarget, lastPreProbe?.under);
-        await injector.pointer(activePoint.normX, activePoint.normY, { button: params.button, clicks: params.clicks }, activeDesktop && activeDesktop.width > 0 && activeDesktop.height > 0 ? { width: activeDesktop.width, height: activeDesktop.height, originX: activeDesktop.originX ?? 0, originY: activeDesktop.originY ?? 0 } : undefined);
+        await injectPointer(
+          activePoint.normX,
+          activePoint.normY,
+          { button: params.button, clicks: params.clicks },
+          { app: activeTarget.app, title: activeTarget.title },
+          activeDesktop && activeDesktop.width > 0 && activeDesktop.height > 0
+            ? {
+                width: activeDesktop.width,
+                height: activeDesktop.height,
+                originX: activeDesktop.originX ?? 0,
+                originY: activeDesktop.originY ?? 0,
+              }
+            : undefined,
+        );
       },
       observePostAction: async () => ({
         liveWindow: await readLivePostActWindow(activeTarget, {
@@ -1005,8 +892,7 @@ export function createHandsTools(
     const groundedTarget = brought.target;
     const groundedLayout = brought.layout;
     const inWindow = (spot: TextSpot): boolean => {
-      const x = spot.x * groundedLayout.width;
-      const y = spot.y * groundedLayout.height;
+      const { screenX: x, screenY: y } = normalizedToScreenPoint(spot.x, spot.y, groundedLayout);
       return (
         x >= groundedTarget.x &&
         x < groundedTarget.x + groundedTarget.width &&
@@ -1026,9 +912,14 @@ export function createHandsTools(
       if (fresh) hers = ownWindowRects(fresh.windows, ownApps, groundedTarget);
     }
     try {
+      const targetNormOrigin = screenPointToNormalized(
+        groundedTarget.x,
+        groundedTarget.y,
+        groundedLayout,
+      );
       found = await sight.findOnScreen(phrase, host.signal(), {
-        left: groundedTarget.x / groundedLayout.width,
-        top: groundedTarget.y / groundedLayout.height,
+        left: targetNormOrigin.normX,
+        top: targetNormOrigin.normY,
         width: groundedTarget.width / groundedLayout.width,
         height: groundedTarget.height / groundedLayout.height,
       });
@@ -1057,7 +948,12 @@ export function createHandsTools(
         try {
           grounded = await sight.groundTargetInWindow({
             window: groundedTarget,
-            desktop: { width: groundedLayout.width, height: groundedLayout.height },
+            desktop: {
+              width: groundedLayout.width,
+              height: groundedLayout.height,
+              originX: groundedLayout.originX ?? 0,
+              originY: groundedLayout.originY ?? 0,
+            },
             controls: a11yControls,
             targetDescription: phrase,
             ...(services.visualGrounder ? { visualGrounder: services.visualGrounder } : {}),
@@ -1136,7 +1032,12 @@ export function createHandsTools(
               forgetListed();
               const regrounded = await sight.groundTargetInWindow?.({
                 window: freshTarget,
-                desktop: { width: freshLayout.width, height: freshLayout.height },
+                desktop: {
+                  width: freshLayout.width,
+                  height: freshLayout.height,
+                  originX: freshLayout.originX ?? 0,
+                  originY: freshLayout.originY ?? 0,
+                },
                 controls: freshA11y,
                 targetDescription: phrase,
                 ...(services.visualGrounder ? { visualGrounder: services.visualGrounder } : {}),
@@ -1950,7 +1851,19 @@ export function createHandsTools(
                 },
                 executeAction: async () => {
                   assertAntiCheatSafe("scroll", scrollTarget, scrollProbeBox.current?.under);
-                  await injector.pointer(x / scrollLayout.width, y / scrollLayout.height);
+                  const scrollNorm = screenPointToNormalized(x, y, scrollLayout);
+                  await injectPointer(
+                    scrollNorm.normX,
+                    scrollNorm.normY,
+                    undefined,
+                    { app: scrollTarget.app, title: scrollTarget.title },
+                    {
+                      width: scrollLayout.width,
+                      height: scrollLayout.height,
+                      originX: scrollLayout.originX ?? 0,
+                      originY: scrollLayout.originY ?? 0,
+                    },
+                  );
                   await injector.scroll(notches);
                 },
                 observePostAction: async () => ({

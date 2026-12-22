@@ -310,6 +310,7 @@ export async function initializeCompanionAndReach(
   const companionSenses = new CompanionSenses({
     doNotDisturb: () => config.value.doNotDisturb,
     inGame: () => deps.getGameWatch()?.current()?.game ?? null,
+    getLockOnAway: () => config.value.presenceLockOnAway === true,
     skipApps: () => config.value.notices.skip,
     adapter: deps.getPlatformAdapter() ?? undefined,
     osEventBus: deps.getOsEventBus() ?? undefined,

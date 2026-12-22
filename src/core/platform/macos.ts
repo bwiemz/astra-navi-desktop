@@ -2031,6 +2031,19 @@ export class MacOsPlatformAdapter implements PlatformAdapter {
       await this.runCommand("screencapture", ["-x", "-t", "png", "-R", rect, outPath]);
     },
     captureScreen: async (outPath): Promise<void> => {
+      const layout = await this.windowManager.layout().catch(() => null);
+      if (
+        layout &&
+        layout.width > 0 &&
+        layout.height > 0 &&
+        (typeof layout.originX === "number" ||
+          typeof layout.originY === "number" ||
+          layout.windows.length > 0)
+      ) {
+        const rect = `${Math.round(layout.originX ?? 0)},${Math.round(layout.originY ?? 0)},${Math.max(1, Math.round(layout.width))},${Math.max(1, Math.round(layout.height))}`;
+        await this.runCommand("screencapture", ["-x", "-t", "png", "-R", rect, outPath]);
+        return;
+      }
       await this.runCommand("screencapture", ["-x", "-t", "png", outPath]);
     },
   };

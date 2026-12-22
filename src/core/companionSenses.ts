@@ -239,6 +239,8 @@ export interface CompanionSensesOptions {
   presenceEnabled?: boolean;
   /** Opt-in gate for locking the PC screen when presence transitions to `away`. */
   lockOnAway?: boolean;
+  /** Live lock-on-away provider (e.g. `() => config.value.presenceLockOnAway`). */
+  getLockOnAway?: () => boolean;
   /** When true, logs exact platform lock command without locking the live session. */
   lockDryRun?: boolean;
   /** Optional hysteresis delay (ms) for single-source `away` transitions (default 0). */
@@ -408,7 +410,7 @@ export class CompanionSenses {
   private readonly options: CompanionSensesOptions;
   private notificationsEnabled: boolean;
   private presenceEnabled: boolean;
-  private lockOnAway: boolean;
+  private lockOnAwayOverride: boolean | null;
   private lockDryRun: boolean;
   private awayHysteresisMs: number;
   private lockCooldownMs: number;
@@ -449,7 +451,7 @@ export class CompanionSenses {
     this.options = options;
     this.notificationsEnabled = options.notificationsEnabled ?? true;
     this.presenceEnabled = options.presenceEnabled ?? true;
-    this.lockOnAway = options.lockOnAway ?? false;
+    this.lockOnAwayOverride = options.lockOnAway !== undefined ? options.lockOnAway : null;
     this.lockDryRun =
       options.lockDryRun ??
       Boolean(
@@ -549,7 +551,7 @@ export class CompanionSenses {
       this.presenceEnabled = patch.presenceEnabled;
     }
     if (patch.lockOnAway !== undefined) {
-      this.lockOnAway = patch.lockOnAway;
+      this.lockOnAwayOverride = patch.lockOnAway;
     }
     if (patch.lockDryRun !== undefined) {
       this.lockDryRun = patch.lockDryRun;
@@ -962,6 +964,10 @@ export class CompanionSenses {
 
   // ---------- Home / Away Presence ----------
 
+  private effectiveLockOnAway(): boolean {
+    return this.lockOnAwayOverride ?? (this.options.getLockOnAway?.() ?? false);
+  }
+
   presenceSnapshot(): PresenceSnapshot {
     const lastLockEntry = this.lockAuditLog[this.lockAuditLog.length - 1];
     return {
@@ -977,7 +983,7 @@ export class CompanionSenses {
             confirmAfterMs: this.awayHysteresisMs,
           }
         : null,
-      lockOnAway: this.lockOnAway,
+      lockOnAway: this.effectiveLockOnAway(),
       lockDryRun: this.lockDryRun,
       lastLock: lastLockEntry ? { ...lastLockEntry } : null,
       lastWelcomeBack: this.lastWelcomeBack ? { ...this.lastWelcomeBack } : null,
@@ -1163,7 +1169,7 @@ export class CompanionSenses {
     locked: boolean;
     audit: LockAuditEntry | null;
   }> {
-    if (!this.lockOnAway) {
+    if (!this.effectiveLockOnAway()) {
       return { action: "lock-disabled", locked: false, audit: null };
     }
     if (!immediate && this.lastLockAtMs > 0 && nowMs - this.lastLockAtMs < this.lockCooldownMs) {
