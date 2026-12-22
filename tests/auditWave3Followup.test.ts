@@ -933,7 +933,8 @@ describe("Audit Wave 3 Follow-up (PR #377 review items)", () => {
       command: process.execPath,
       args: [
         "-e",
-        `const fs = require("node:fs"); fs.closeSync(0); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 30000);`,
+        // Destroy the Node stdin stream (for Windows named-pipe handles) AND close fd 0 (for POSIX).
+        `const fs = require("node:fs"); try { process.stdin.destroy(); } catch {} try { fs.closeSync(0); } catch {} fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 30000);`,
       ],
       allowUnsafeLauncher: true,
       timeoutMs: 2_000,

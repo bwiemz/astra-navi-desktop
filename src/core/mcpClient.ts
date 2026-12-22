@@ -1347,24 +1347,12 @@ export class StdioMcpTransport implements McpTransport {
     });
     this.child = child;
     child.stdin?.on("error", (err: Error) => {
-      const reason = `MCP stdio stdin error: ${err.message}`;
-      if (this.child === child) {
-        this.child = null;
-        this.rejectAll(new Error(reason));
-        this.trackTermination(this.terminateChild(child));
-        if (!this.closedByCaller) {
-          this.disconnectListener?.(reason);
-        }
-      }
+      this.handleBrokenStdin(child, `MCP stdio stdin error: ${err.message}`);
     });
     child.stdin?.on("close", () => {
       if (this.child !== child || this.closedByCaller) return;
       if (child.exitCode !== null || child.signalCode !== null) return;
-      const reason = "MCP stdio stdin closed unexpectedly";
-      this.child = null;
-      this.rejectAll(new Error(reason));
-      this.trackTermination(this.terminateChild(child));
-      this.disconnectListener?.(reason);
+      this.handleBrokenStdin(child, "MCP stdio stdin closed unexpectedly");
     });
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
@@ -1397,6 +1385,16 @@ export class StdioMcpTransport implements McpTransport {
         }
       }
     });
+  }
+
+  private handleBrokenStdin(child: ChildProcess, reason: string): void {
+    if (this.child !== child) return;
+    this.child = null;
+    this.rejectAll(new Error(reason));
+    this.trackTermination(this.terminateChild(child));
+    if (!this.closedByCaller) {
+      this.disconnectListener?.(reason);
+    }
   }
 
   private rejectAll(err: Error): void {
@@ -1490,18 +1488,32 @@ export class StdioMcpTransport implements McpTransport {
   }
 
   private writeStdinLine(payload: string, onWriteError?: (err: Error) => void): boolean {
-    const stdin = this.child?.stdin;
-    if (!stdin || stdin.destroyed || !stdin.writable) {
-      onWriteError?.(new Error("MCP stdio stdin stream is not writable."));
+    const child = this.child;
+    const stdin = child?.stdin;
+    if (!child || !stdin || stdin.destroyed || !stdin.writable) {
+      const err = new Error("MCP stdio stdin stream is not writable.");
+      onWriteError?.(err);
+      if (child && !this.closedByCaller) {
+        this.handleBrokenStdin(child, err.message);
+      }
       return false;
     }
     try {
       stdin.write(`${payload}\n`, "utf8", (writeErr) => {
-        if (writeErr) onWriteError?.(writeErr);
+        if (writeErr) {
+          onWriteError?.(writeErr);
+          if (!this.closedByCaller) {
+            this.handleBrokenStdin(child, `MCP stdio stdin write error: ${writeErr.message}`);
+          }
+        }
       });
       return true;
     } catch (err) {
-      onWriteError?.(err instanceof Error ? err : new Error(String(err)));
+      const normalized = err instanceof Error ? err : new Error(String(err));
+      onWriteError?.(normalized);
+      if (!this.closedByCaller) {
+        this.handleBrokenStdin(child, `MCP stdio stdin write error: ${normalized.message}`);
+      }
       return false;
     }
   }
