@@ -38,6 +38,7 @@ import type {
   AnlifeBundleBridge,
   BetaDiagnosticsBridge,
   ErasureCascadeBridge,
+  ExclusionsBridge,
   MemoryOsBridge,
 } from "./v6MountedIpc.ts";
 import type { OnboardingShippingBridge } from "./v61OnboardingShippingIpc.ts";
@@ -1736,6 +1737,8 @@ export interface SettingsBridge {
   erasureCascade?: ErasureCascadeBridge;
   /** Roadmap v6.0 Track 2: Portable encrypted `.anlife` (`astra.companion.v2`) companion bundle export/import. */
   anlifeBundle?: AnlifeBundleBridge;
+  /** Unified privacy ExclusionPolicy rules manager (apps, URLs, folders/files). */
+  exclusions?: ExclusionsBridge;
   /** Roadmap v6.1 Track 2: Hardware-Fit badge, loopback local server auto-discovery, two-stage warmup & unified Beta Report drawer. */
   onboardingShipping?: OnboardingShippingBridge;
   /** Roadmap v6.2 Track 1: 0-VRAM NPU/CPU Sentinel Kill Switch, Blackwell sm_120a quant policy & 3-Tier Audio/BYO consent. */

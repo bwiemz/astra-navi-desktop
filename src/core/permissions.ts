@@ -211,6 +211,12 @@ export interface PolicyContext {
    */
   readOutsideText?: boolean;
   /**
+   * Explicitly false once any external/non-`run_command` taint source arrived during this session.
+   * When undefined or true, `shadowIfc` only permits clean read-only shell commands if provenance
+   * proves local `run_command` output only (never workspace `read_file` after outside text).
+   */
+  onlyLocalReadOnlyOutsideText?: boolean;
+  /**
    * True once any non-allowlisted window/screen capture has occurred in this turn (VPI-Bench
    * visual prompt-injection taint latch). Escalates all subsequent file writes, clipboard writes,
    * shell commands, and outbound calls to non-rememberable human step-up approval.
@@ -1295,6 +1301,9 @@ function buildIfcContextSnapshot(
     workspace: context.workspace,
     ...(context.home ? { home: context.home } : {}),
     ...(context.readOutsideText ? { readOutsideText: true } : {}),
+    ...(context.onlyLocalReadOnlyOutsideText !== undefined
+      ? { onlyLocalReadOnlyOutsideText: context.onlyLocalReadOnlyOutsideText }
+      : {}),
     ...(visualTainted ? { visualTaint: true } : {}),
     ...(context.audioTaint ? { audioTaint: true } : {}),
     ...(context.contextPulseTaint ? { contextPulseTaint: true } : {}),

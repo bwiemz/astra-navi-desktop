@@ -22,6 +22,7 @@ import {
 import type { GameWatch } from "../../core/gameWatch.ts";
 import type { HostRamKvTierManager } from "../../core/hostRamKvTiering.ts";
 import type { InterruptionTelemetryStore } from "../../core/interruptionTelemetry.ts";
+import type { Learner } from "../../core/learner.ts";
 import type { ImportedSkillEntry, ImportedSkillRecord } from "../../core/importedSkillRecord.ts";
 import type { ListenersRuntimeStatus } from "../../core/localApiServer.ts";
 import type { MemoryStore } from "../../core/memory.ts";
@@ -126,6 +127,7 @@ export interface SyncConnectorsHandlerDeps {
   getEncryptedStore: () => EncryptedStore | null;
   getEpisodicGraph: () => EpisodicGraph | null;
   getCompanionState?: () => CompanionStateStore | null;
+  getLearner?: () => Learner | null;
   getBrain: () => Brain | null;
   getEngine: () => LocalEngine | null;
   getRecall: () => Recall | null;
@@ -949,6 +951,10 @@ export function createSyncConnectorsHandlers(
         causalGround: deps.getCausalGround?.() ?? null,
         fastWeightShadow: deps.getFastWeightShadow?.() ?? null,
         roomDigitalTwin: deps.getRoomDigitalTwin?.() ?? null,
+        brain: deps.getBrain?.() ?? null,
+        learner: deps.getLearner?.() ?? null,
+        companionState: deps.getCompanionState?.() ?? null,
+        encryptedStore: deps.getEncryptedStore?.() ?? null,
       },
     });
   }
@@ -972,6 +978,12 @@ export function createSyncConnectorsHandlers(
         memoryOs: getMemoryOs(),
         ...(input.vcrDir ? { vcrDir: input.vcrDir } : {}),
         evalLogPaths: input.evalLogPaths,
+        projectKnowledgeGraph: deps.getProjectKnowledgeGraph?.() ?? null,
+        brain: deps.getBrain?.() ?? null,
+        learner: deps.getLearner?.() ?? null,
+        companionState: deps.getCompanionState?.() ?? null,
+        encryptedStore: deps.getEncryptedStore?.() ?? null,
+        dataDir: deps.dataPath,
       },
     });
   }

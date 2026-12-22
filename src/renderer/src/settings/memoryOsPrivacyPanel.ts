@@ -15,7 +15,7 @@ export interface MemoryOsPrivacyPanelHandle {
 }
 
 export function mountMemoryOsPrivacyPanel(
-  bridge: Pick<SettingsBridge, "memoryOs" | "erasureCascade" | "anlifeBundle">,
+  bridge: Pick<SettingsBridge, "memoryOs" | "erasureCascade" | "anlifeBundle" | "exclusions">,
   options: { doc?: Document; autoLoad?: boolean } = {},
 ): MemoryOsPrivacyPanelHandle | null {
   const doc = options.doc ?? document;
@@ -72,6 +72,112 @@ export function mountMemoryOsPrivacyPanel(
   const anlifeExportBtn = doc.getElementById("anlife-export-btn") as HTMLButtonElement | null;
   const anlifeImportBtn = doc.getElementById("anlife-import-btn") as HTMLButtonElement | null;
   const anlifeStatusEl = doc.getElementById("anlife-status-line");
+  const exclusionsApi = bridge.exclusions;
+  const exclusionAppEl = doc.getElementById("exclusion-app-input") as HTMLInputElement | null;
+  const exclusionUrlEl = doc.getElementById("exclusion-url-input") as HTMLInputElement | null;
+  const exclusionPathEl = doc.getElementById("exclusion-path-input") as HTMLInputElement | null;
+  const exclusionAddBtn = doc.getElementById("exclusion-add-btn") as HTMLButtonElement | null;
+  const exclusionStatusEl = doc.getElementById("exclusion-status-line");
+  const exclusionListEl = doc.getElementById("exclusion-rules-list");
+
+  const renderExclusionRules = (
+    rules: readonly {
+      id: string;
+      apps: readonly string[];
+      urls: readonly string[];
+      paths: readonly string[];
+      reason?: string;
+      locked: boolean;
+    }[],
+  ): void => {
+    if (!exclusionListEl) return;
+    if (rules.length === 0) {
+      const li = doc.createElement("li");
+      li.className = "note";
+      li.textContent = "No exclusion rules configured.";
+      exclusionListEl.replaceChildren(li);
+      return;
+    }
+    const items = rules.map((rule) => {
+      const li = doc.createElement("li");
+      li.className = "mcp-card";
+      const summary = doc.createElement("span");
+      const parts: string[] = [];
+      if (rule.apps.length > 0) parts.push(`apps: ${rule.apps.join(", ")}`);
+      if (rule.urls.length > 0) parts.push(`urls: ${rule.urls.join(", ")}`);
+      if (rule.paths.length > 0) parts.push(`paths: ${rule.paths.join(", ")}`);
+      summary.textContent = `${rule.locked ? "[Locked] " : ""}${parts.join(" · ") || rule.id}${rule.reason ? ` (${rule.reason})` : ""}`;
+      li.append(summary);
+      if (!rule.locked && exclusionsApi) {
+        const rmBtn = doc.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "quiet";
+        rmBtn.textContent = "Remove";
+        rmBtn.addEventListener("click", async () => {
+          rmBtn.disabled = true;
+          try {
+            const res = await exclusionsApi.remove(rule.id);
+            if (exclusionStatusEl) {
+              exclusionStatusEl.textContent = res.ok
+                ? `Removed exclusion rule ${rule.id}.`
+                : `Could not remove rule: ${res.error ?? "Unknown error"}`;
+            }
+            if (res.rules) renderExclusionRules(res.rules);
+          } finally {
+            rmBtn.disabled = false;
+          }
+        });
+        li.append(rmBtn);
+      }
+      return li;
+    });
+    exclusionListEl.replaceChildren(...items);
+  };
+
+  const refreshExclusions = async (): Promise<void> => {
+    if (!exclusionsApi) return;
+    try {
+      const res = await exclusionsApi.list();
+      if (res.ok) renderExclusionRules(res.rules);
+    } catch {
+      // Leave list intact while locked.
+    }
+  };
+
+  exclusionAddBtn?.addEventListener("click", async () => {
+    if (!exclusionsApi) {
+      if (exclusionStatusEl) exclusionStatusEl.textContent = "Exclusion rules bridge unavailable.";
+      return;
+    }
+    const app = exclusionAppEl?.value.trim() ?? "";
+    const url = exclusionUrlEl?.value.trim() ?? "";
+    const path = exclusionPathEl?.value.trim() ?? "";
+    if (!app && !url && !path) {
+      if (exclusionStatusEl) {
+        exclusionStatusEl.textContent = "Enter an app name, URL, or folder/file pattern first.";
+      }
+      return;
+    }
+    exclusionAddBtn.disabled = true;
+    try {
+      const res = await exclusionsApi.add({
+        ...(app ? { apps: [app] } : {}),
+        ...(url ? { urls: [url] } : {}),
+        ...(path ? { paths: [path] } : {}),
+      });
+      if (res.ok) {
+        if (exclusionAppEl) exclusionAppEl.value = "";
+        if (exclusionUrlEl) exclusionUrlEl.value = "";
+        if (exclusionPathEl) exclusionPathEl.value = "";
+        if (exclusionStatusEl) exclusionStatusEl.textContent = "Exclusion rule saved to exclusions.enc.";
+        if (res.rules) renderExclusionRules(res.rules);
+      } else if (exclusionStatusEl) {
+        exclusionStatusEl.textContent = `Could not add rule: ${res.error ?? "Unknown error"}`;
+      }
+    } finally {
+      exclusionAddBtn.disabled = false;
+    }
+  });
 
   const renderTierCard = (label: string, count: number, detail: string, testId: string): HTMLElement => {
     const card = doc.createElement("div");
@@ -360,6 +466,8 @@ export function mountMemoryOsPrivacyPanel(
           `Preview: ${c.totalMatches} match(es) will be erased — ` +
           `${c.memoryFacts} memory note(s), ${c.memoryEdges} graph edge(s), ` +
           `${c.episodes} episode(s), ${c.turns} turn(s), ` +
+          `${c.conversationExchanges ?? 0} live conversation exchange(s), ` +
+          `${c.journalTurns ?? 0} journal turn(s), ${c.companionEntries ?? 0} companion-state slot(s), ` +
           `${c.memoryOsNodes} Memory OS node(s), ${c.vcrCassettes} VCR cassette(s), ` +
           `${c.evalLogLines} eval log line(s). Confirm to execute permanent erasure.`;
       }
@@ -492,7 +600,12 @@ export function mountMemoryOsPrivacyPanel(
 
   if (options.autoLoad) {
     void refreshAll();
+    void refreshExclusions();
   }
 
-  return { refreshAll };
+  return {
+    refreshAll: async () => {
+      await Promise.all([refreshAll(), refreshExclusions()]);
+    },
+  };
 }

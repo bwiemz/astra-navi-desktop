@@ -13,6 +13,7 @@ import type { ProjectGraphController } from "../daemon/handlers/projectGraphHand
 import {
   PROJECT_GRAPH_IPC_CHANNELS,
   type ProjectGraphAstSummary,
+  type ProjectGraphErasePreviewResponse,
   type ProjectGraphEraseResponse,
   type ProjectGraphMasteryView,
   type ProjectGraphWorkbenchSnapshot,
@@ -94,6 +95,7 @@ export interface ProjectGraphIpcController {
     decision?: AntiCollapseTurnDecision;
     error?: string;
   }>;
+  previewEraseProject(rawInput: unknown): Promise<ProjectGraphErasePreviewResponse>;
   eraseProject(rawInput: unknown): Promise<ProjectGraphEraseResponse>;
   mcpCall(rawInput: unknown): Promise<{
     ok: boolean;
@@ -266,6 +268,16 @@ export function createProjectGraphIpc(deps: ProjectGraphIpcDeps): ProjectGraphIp
     }>("projectGraph.evaluatePracticeTurn", asRecord(rawInput));
   };
 
+  const previewEraseProject = async (
+    rawInput: unknown,
+  ): Promise<ProjectGraphErasePreviewResponse> => {
+    assertDataUnlocked("previewing project erasure");
+    return invokeDaemon<ProjectGraphErasePreviewResponse>(
+      "projectGraph.previewEraseProject",
+      asRecord(rawInput),
+    );
+  };
+
   const eraseProject = async (rawInput: unknown): Promise<ProjectGraphEraseResponse> => {
     assertDataUnlocked("erasing a project across all 7 surfaces");
     return invokeDaemon<ProjectGraphEraseResponse>("projectGraph.eraseProject", asRecord(rawInput));
@@ -335,6 +347,11 @@ export function createProjectGraphIpc(deps: ProjectGraphIpcDeps): ProjectGraphIp
       assertWorkbenchWindow(event);
       return evaluatePracticeTurn(rawInput);
     });
+    ipcMain.handle(PROJECT_GRAPH_IPC_CHANNELS.previewEraseProject, (event, rawInput: unknown) => {
+      assertWorkbenchWindow(event);
+      assertDataUnlocked("previewing project erasure");
+      return previewEraseProject(rawInput);
+    });
     ipcMain.handle(PROJECT_GRAPH_IPC_CHANNELS.eraseProject, (event, rawInput: unknown) => {
       assertWorkbenchWindow(event);
       assertDataUnlocked("erasing a project across all 7 surfaces");
@@ -359,6 +376,7 @@ export function createProjectGraphIpc(deps: ProjectGraphIpcDeps): ProjectGraphIp
     resetMastery,
     setShowFullSolution,
     evaluatePracticeTurn,
+    previewEraseProject,
     eraseProject,
     mcpCall,
   };

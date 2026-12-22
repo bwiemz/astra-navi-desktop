@@ -137,6 +137,52 @@ export function renderWorkbenchProjectTimelineGraphPanel(
     }
   });
 
+  const confirmBox = el("div", "list-row stack");
+  confirmBox.id = "pg-erase-confirm-box";
+  confirmBox.hidden = true;
+  const confirmSummary = el("p", "muted", "");
+  confirmSummary.id = "pg-erase-confirm-summary";
+  const confirmActions = el("div", "row");
+  const confirmEraseBtn = el("button", "btn-danger", "Confirm Erase");
+  confirmEraseBtn.id = "pg-erase-confirm-btn";
+  confirmEraseBtn.type = "button";
+  const cancelEraseBtn = el("button", "btn", "Cancel");
+  cancelEraseBtn.id = "pg-erase-cancel-btn";
+  cancelEraseBtn.type = "button";
+  confirmActions.append(confirmEraseBtn, cancelEraseBtn);
+  confirmBox.append(confirmSummary, confirmActions);
+  let pendingErasePid: string | null = null;
+  const clearEraseConfirm = (): void => {
+    pendingErasePid = null;
+    confirmBox.hidden = true;
+    confirmSummary.textContent = "";
+  };
+  cancelEraseBtn.addEventListener("click", () => {
+    clearEraseConfirm();
+    ops.setStatus("Project erasure canceled.");
+  });
+  confirmEraseBtn.addEventListener("click", async () => {
+    const pid = pendingErasePid;
+    if (!pid) return;
+    confirmEraseBtn.disabled = true;
+    try {
+      const res = await ops.projectGraph.eraseProject({
+        projectId: pid,
+        reason: `Workbench confirmed 7-surface erasure for ${pid}`,
+      });
+      uiState.lastEraseReceipt = res;
+      clearEraseConfirm();
+      ops.setStatus(
+        res.ok
+          ? `Erased project "${pid}" across 7 surfaces (0 residual rows, receipt ${res.receipt?.receiptId ?? "verified"}).`
+          : (res.error ?? "Project erasure failed."),
+      );
+      await ops.refresh();
+    } finally {
+      confirmEraseBtn.disabled = false;
+    }
+  });
+
   const eraseBtn = el("button", "btn-danger", "Erase Project (7-Surface)");
   eraseBtn.id = "pg-erase-project-btn";
   eraseBtn.type = "button";
@@ -149,24 +195,33 @@ export function renderWorkbenchProjectTimelineGraphPanel(
     }
     eraseBtn.disabled = true;
     try {
-      const res = await ops.projectGraph.eraseProject({
-        projectId: pid,
-        reason: `Workbench 1-click 7-surface erasure for ${pid}`,
-      });
-      uiState.lastEraseReceipt = res;
-      ops.setStatus(
-        res.ok
-          ? `Erased project "${pid}" across 7 surfaces (0 residual rows, receipt ${res.receipt?.receiptId ?? "verified"}).`
-          : (res.error ?? "Project erasure failed."),
-      );
-      await ops.refresh();
+      if (typeof ops.projectGraph.previewEraseProject === "function") {
+        const previewRes = await ops.projectGraph.previewEraseProject({ projectId: pid });
+        if (!previewRes.ok || !previewRes.preview) {
+          ops.setStatus(previewRes.error ?? "Could not preview project erasure.");
+          return;
+        }
+        const c = previewRes.preview.counts;
+        pendingErasePid = pid;
+        confirmSummary.textContent =
+          `Erase project "${pid}" by project ID/tag only (unrelated memories are kept)? ` +
+          `${c.projectGraphFacts ?? 0} fact node(s), ${c.projectGraphSymbols ?? 0} AST symbol(s), ` +
+          `${c.projectGraphEpisodes ?? 0} resolution episode(s), ${c.projectGraphMastery ?? 0} mastery record(s), ` +
+          `${c.memoryFacts} project-scoped memory note(s), ${c.memoryOsNodes} Memory OS node(s).`;
+        confirmBox.hidden = false;
+        ops.setStatus(`Review erasure preview for "${pid}" and click Confirm Erase to proceed.`);
+      } else {
+        pendingErasePid = pid;
+        confirmSummary.textContent = `Erase project "${pid}" by project ID/tag only?`;
+        confirmBox.hidden = false;
+      }
     } finally {
       eraseBtn.disabled = snapshot.locked;
     }
   });
 
   projectBar.append(projectInput, filterBtn, indexBtn, eraseBtn);
-  headerCard.append(projectBar);
+  headerCard.append(projectBar, confirmBox);
 
   // Verified 7-Surface Erasure Receipt box
   const receiptBox = el("div", "stack");

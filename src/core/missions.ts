@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync } from "node:fs";
-import { isAbsolute, resolve } from "node:path";
+import { existsSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, resolve } from "node:path";
 import {
   buildSnapshotCapturedEvent,
   type SnapshotCapturedEvent,
@@ -203,38 +204,101 @@ function buildMinimalBubblewrapEnv(execCwd: string): NodeJS.ProcessEnv {
   });
 }
 
-function runCommandInWorktreeBubblewrap(
-  bwrapBinary: string,
-  command: string,
-  execCwd: string,
-  timeoutMs: number,
-  signal: AbortSignal,
-): Promise<CommandResult> {
-  if (!isAbsolute(bwrapBinary) || bwrapBinary.includes("\0")) {
-    return Promise.reject(new Error("Invalid non-absolute bwrap binary path."));
-  }
+function buildWorktreeBwrapArgs(command: string, execCwd: string): string[] {
   const bwrapArgs: string[] = [
     "--unshare-net",
     "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-uts",
+    "--unshare-user-try",
+    "--cap-drop",
+    "ALL",
     "--new-session",
     "--die-with-parent",
-    "--ro-bind",
-    "/",
-    "/",
+    "--clearenv",
     "--dev",
     "/dev",
     "--proc",
     "/proc",
     "--tmpfs",
     "/tmp",
+    "--tmpfs",
+    "/run",
+    "--tmpfs",
+    "/var/tmp",
+    "--tmpfs",
+    "/home",
   ];
-  if (existsSync("/home")) {
-    bwrapArgs.push("--tmpfs", "/home");
+  const roDirs = ["/usr", "/lib", "/lib64", "/bin", "/sbin"];
+  for (const dir of roDirs) {
+    if (existsSync(dir)) {
+      bwrapArgs.push("--ro-bind", dir, dir);
+    }
   }
-  if (existsSync("/root")) {
-    bwrapArgs.push("--tmpfs", "/root");
+  const roEtc = [
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/localtime",
+    "/etc/passwd",
+    "/etc/group",
+  ];
+  for (const file of roEtc) {
+    if (existsSync(file)) {
+      bwrapArgs.push("--ro-bind", file, file);
+    }
+  }
+  const pathDirs = ["/usr/local/bin", "/usr/bin", "/bin"];
+  let customNodePrefix: string | null = null;
+  try {
+    const realNode = realpathSync(process.execPath);
+    const nodePrefix = dirname(dirname(realNode));
+    const home = resolve(homedir());
+    if (
+      !realNode.startsWith("/usr/") &&
+      !realNode.startsWith("/bin/") &&
+      nodePrefix !== "/" &&
+      nodePrefix !== home &&
+      existsSync(nodePrefix)
+    ) {
+      customNodePrefix = nodePrefix;
+      pathDirs.unshift("/opt/astra-node/bin");
+    }
+  } catch {
+    // Default /usr/bin PATH covers system node installations.
+  }
+  if (customNodePrefix) {
+    bwrapArgs.push("--ro-bind", customNodePrefix, "/opt/astra-node");
   }
   bwrapArgs.push(
+    "--setenv",
+    "PATH",
+    pathDirs.join(":"),
+    "--setenv",
+    "LANG",
+    process.env["LANG"] ?? "C.UTF-8",
+    "--setenv",
+    "LC_ALL",
+    process.env["LC_ALL"] ?? "C.UTF-8",
+    "--setenv",
+    "TERM",
+    "dumb",
+    "--setenv",
+    "HOME",
+    "/tmp",
+    "--setenv",
+    "TMPDIR",
+    "/tmp",
+    "--setenv",
+    "TEMP",
+    "/tmp",
+    "--setenv",
+    "TMP",
+    "/tmp",
+    "--setenv",
+    "PWD",
+    execCwd,
     "--bind",
     execCwd,
     execCwd,
@@ -245,6 +309,24 @@ function runCommandInWorktreeBubblewrap(
     "-c",
     command,
   );
+  return bwrapArgs;
+}
+
+export function buildWorktreeBubblewrapArgsForTest(command: string, execCwd: string): string[] {
+  return buildWorktreeBwrapArgs(command, execCwd);
+}
+
+function runCommandInWorktreeBubblewrap(
+  bwrapBinary: string,
+  command: string,
+  execCwd: string,
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<CommandResult> {
+  if (!isAbsolute(bwrapBinary) || bwrapBinary.includes("\0")) {
+    return Promise.reject(new Error("Invalid non-absolute bwrap binary path."));
+  }
+  const bwrapArgs = buildWorktreeBwrapArgs(command, execCwd);
   return new Promise<CommandResult>((resolvePromise) => {
     execFile(
       bwrapBinary,

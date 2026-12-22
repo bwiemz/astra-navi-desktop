@@ -11,7 +11,10 @@ import type { HybridPipelineRequest } from "../../core/hybridPipeline.ts";
 import type { LlamaRpcDistributedFabric } from "../../core/llamaRpcTunnel.ts";
 import type { ManagedLlamaServerBackend } from "../../core/llamaServerBackend.ts";
 import { validateLocalMlxUrl } from "../../core/mlxEngine.ts";
-import type { ConfiguredNpuSentinelClientOptions } from "../../core/npuSentinelSidecar.ts";
+import {
+  validateNpuSentinelClientConfig,
+  type ConfiguredNpuSentinelClientOptions,
+} from "../../core/npuSentinelSidecar.ts";
 import type { OfflineState } from "../../core/offlineCoordinator.ts";
 import type { EffectiveInferenceLocality, OpenAiServerPreset } from "../../core/openaiBackend.ts";
 import { validateProviderEndpointUrl } from "../../core/providers/index.ts";
@@ -646,6 +649,7 @@ export function buildCloudCascadeRpcHandlers(
       if (!config || typeof config !== "object") {
         throw new Error("sentinel.attachSidecar requires a config object.");
       }
+      await validateNpuSentinelClientConfig(config, { dataDir: deps.dataPath });
       const options =
         params["options"] && typeof params["options"] === "object"
           ? (params["options"] as Parameters<

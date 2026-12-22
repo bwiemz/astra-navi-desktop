@@ -240,6 +240,7 @@ export function createDaemonRuntimeHandlers(
     getEncryptedStore: () => daemon.getEncryptedStore(),
     getEpisodicGraph: () => daemon.getEpisodicGraph(),
     getCompanionState: () => daemon.getCompanionState(),
+    getLearner: () => daemon.getLearner(),
     getBrain: () => daemon.getBrain(),
     getEngine: () => daemon.getEngine(),
     getRecall: () => daemon.getRecall(),

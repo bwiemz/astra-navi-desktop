@@ -32,6 +32,7 @@ import type {
   ErasureCascadeRunInput,
   ErasureCascadeRunView,
   ErasureReceiptView,
+  ExclusionRuleView,
   MemoryOsAddFactInput,
   MemoryOsSnapshotView,
 } from "../../shared/v6MountedIpc.ts";
@@ -56,6 +57,9 @@ export const MEMORY_OS_PRIVACY_IPC_CHANNELS = {
   erasureReceiptsList: "settings:erasure-receipts-list",
   anlifeExport: "settings:anlife-export",
   anlifeImport: "settings:anlife-import",
+  exclusionsList: "settings:exclusions-list",
+  exclusionsAdd: "settings:exclusions-add",
+  exclusionsRemove: "settings:exclusions-remove",
 } as const;
 
 export interface MemoryOsPrivacyIpcDeps {
@@ -287,6 +291,8 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
               surfaces: {
                 memoryOs,
                 memoryStore: deps.getMemoryStore?.() ?? null,
+                encryptedStore: deps.getEncryptedStore?.() ?? null,
+                dataDir: resolveDataDir(),
               },
             });
         return { ok: true, preview };
@@ -343,7 +349,9 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
               requestedBy: "owner",
               surfaces: {
                 memoryOs,
+                memoryStore: deps.getMemoryStore?.() ?? null,
                 receiptStore,
+                encryptedStore: deps.getEncryptedStore?.() ?? null,
                 dataDir: resolveDataDir(),
               },
             });
@@ -513,6 +521,85 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
           canceled: false,
           error: err instanceof Error ? err.message : String(err),
         };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    MEMORY_OS_PRIVACY_IPC_CHANNELS.exclusionsList,
+    async (event): Promise<{ ok: boolean; rules: ExclusionRuleView[]; error?: string }> => {
+      assertSettingsWindow(event);
+      try {
+        const mem = deps.getMemoryStore?.();
+        if (!mem) return { ok: false, rules: [], error: "Memory store is locked or unavailable." };
+        const policy = mem.getExclusionPolicy();
+        if (!policy) return { ok: false, rules: [], error: "Exclusion policy is unavailable." };
+        return { ok: true, rules: policy.listRules() };
+      } catch (err: unknown) {
+        return { ok: false, rules: [], error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    MEMORY_OS_PRIVACY_IPC_CHANNELS.exclusionsAdd,
+    async (
+      event,
+      rawInput: unknown,
+    ): Promise<{ ok: boolean; rule?: ExclusionRuleView; rules?: ExclusionRuleView[]; error?: string }> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("adding a privacy exclusion rule");
+      try {
+        const mem = deps.getMemoryStore?.();
+        if (!mem) return { ok: false, error: "Memory store is locked or unavailable." };
+        const rec = asRecord(rawInput);
+        const listOf = (key: string): string[] =>
+          Array.isArray(rec[key])
+            ? rec[key].filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+            : [];
+        const apps = listOf("apps");
+        const urls = listOf("urls");
+        const paths = listOf("paths");
+        const reason = typeof rec["reason"] === "string" && rec["reason"].trim() ? rec["reason"].trim() : undefined;
+        if (apps.length === 0 && urls.length === 0 && paths.length === 0) {
+          return { ok: false, error: "Enter at least one app, URL, or folder/file pattern." };
+        }
+        const policy = mem.getExclusionPolicy();
+        if (!policy) return { ok: false, error: "Exclusion policy is unavailable." };
+        const rule = policy.addRule({
+          ...(apps.length > 0 ? { apps } : {}),
+          ...(urls.length > 0 ? { urls } : {}),
+          ...(paths.length > 0 ? { paths } : {}),
+          ...(reason ? { reason } : {}),
+        });
+        return { ok: true, rule, rules: policy.listRules() };
+      } catch (err: unknown) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    MEMORY_OS_PRIVACY_IPC_CHANNELS.exclusionsRemove,
+    async (
+      event,
+      rawId: unknown,
+    ): Promise<{ ok: boolean; removed?: boolean; rules?: ExclusionRuleView[]; error?: string }> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("removing a privacy exclusion rule");
+      try {
+        const mem = deps.getMemoryStore?.();
+        if (!mem) return { ok: false, error: "Memory store is locked or unavailable." };
+        const id = typeof rawId === "string" ? rawId.trim() : "";
+        if (!id) return { ok: false, error: "Missing rule ID." };
+        const policy = mem.getExclusionPolicy();
+        if (!policy) return { ok: false, error: "Exclusion policy is unavailable." };
+        const target = policy.listRules().find((r) => r.id === id);
+        if (target?.locked) return { ok: false, error: "Locked default rules cannot be removed." };
+        const removed = policy.removeRule(id);
+        return { ok: removed, removed, rules: policy.listRules(), ...(removed ? {} : { error: `Rule "${id}" not found.` }) };
+      } catch (err: unknown) {
+        return { ok: false, error: err instanceof Error ? err.message : String(err) };
       }
     },
   );

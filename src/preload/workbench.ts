@@ -348,6 +348,8 @@ const projectGraph: ProjectGraphWorkbenchBridge = {
     ipcRenderer.invoke("project-graph:set-show-full-solution", input),
   evaluatePracticeTurn: (input: ProjectGraphPracticeTurnRequest) =>
     ipcRenderer.invoke("project-graph:evaluate-practice-turn", input),
+  previewEraseProject: (input: { projectId: string }) =>
+    ipcRenderer.invoke("project-graph:preview-erase-project", input),
   eraseProject: (input: ProjectGraphEraseRequest) =>
     ipcRenderer.invoke("project-graph:erase-project", input) as Promise<ProjectGraphEraseResponse>,
   mcpCall: (input: ProjectGraphMcpCallRequest) =>

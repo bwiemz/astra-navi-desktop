@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, rm } from "node:fs/promises";
-import { createServer } from "node:net";
+import { createServer, isIP } from "node:net";
 import { homedir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { dataDir as defaultDataDir } from "./paths.ts";
@@ -1116,6 +1116,121 @@ export type ConfiguredNpuSentinelClientOptions =
   | ({ readonly kind: "llama-cpu-ternary" } & ConstructorParameters<
       typeof LlamaCpuTernarySentinelClient
     >[0]);
+
+const DANGEROUS_SENTINEL_ENV_KEYS = new Set([
+  "LD_PRELOAD",
+  "LD_LIBRARY_PATH",
+  "DYLD_INSERT_LIBRARIES",
+  "DYLD_LIBRARY_PATH",
+  "NODE_OPTIONS",
+  "PYTHONSTARTUP",
+  "BASH_ENV",
+  "ENV",
+]);
+
+function isPathWithinDir(target: string, dir: string): boolean {
+  const rel = relative(resolve(dir), resolve(target));
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+/**
+ * Validates `sentinel.attachSidecar` RPC input fail-closed before constructing or spawning
+ * any sidecar process (prevents arbitrary binary execution or dangerous env injection).
+ */
+export async function validateNpuSentinelClientConfig(
+  config: ConfiguredNpuSentinelClientOptions,
+  options: { allowedDirs?: readonly string[]; dataDir?: string } = {},
+): Promise<void> {
+  if (!config || typeof config !== "object") {
+    throw new Error("sentinel.attachSidecar requires a config object.");
+  }
+  const env = (config as { env?: NodeJS.ProcessEnv }).env;
+  if (env && typeof env === "object") {
+    for (const key of Object.keys(env)) {
+      if (DANGEROUS_SENTINEL_ENV_KEYS.has(key.toUpperCase())) {
+        throw new Error(`Refused unsafe environment override "${key}" in sentinel.attachSidecar.`);
+      }
+    }
+  }
+  const managedDirs: string[] = [
+    userCacheDir(),
+    options.dataDir ?? defaultDataDir(),
+    ...(options.allowedDirs ?? []),
+  ];
+  if (config.kind === "llama-cpu-ternary") {
+    const rawBaseUrl = (config as { baseUrl?: unknown }).baseUrl;
+    const rawBinary = (config as { binaryPath?: unknown }).binaryPath;
+    if (typeof rawBaseUrl === "string" && rawBaseUrl.trim()) {
+      let parsed: URL;
+      try {
+        parsed = new URL(rawBaseUrl.trim());
+      } catch {
+        throw new Error("Invalid baseUrl for llama-cpu-ternary sentinel sidecar.");
+      }
+      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+        throw new Error("Sentinel sidecar baseUrl must use http or https.");
+      }
+      const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const isLoopback =
+        host === "localhost" ||
+        host === "::1" ||
+        (isIP(host) === 4 && host.startsWith("127."));
+      if (!isLoopback) {
+        throw new Error("Sentinel sidecar baseUrl must point to loopback (127.0.0.1 / localhost / ::1).");
+      }
+      if (typeof rawBinary !== "string" || !rawBinary.trim()) {
+        return;
+      }
+    }
+    if (typeof rawBinary !== "string" || !rawBinary.trim()) {
+      throw new Error("llama-cpu-ternary sentinel sidecar requires either loopback baseUrl or binaryPath.");
+    }
+    const binPath = rawBinary.trim();
+    if (!isAbsolute(binPath) || binPath.includes("\0")) {
+      throw new Error("Sentinel sidecar binaryPath must be an absolute path without NUL bytes.");
+    }
+    const binName = basename(binPath);
+    if (!/^llama-server(?:\.exe)?$/i.test(binName)) {
+      throw new Error(`Refused sentinel binary "${binName}": expected llama-server.`);
+    }
+    const cpuAllowedDirs = [...managedDirs, "/usr/local/lib/ollama"];
+    if (!cpuAllowedDirs.some((dir) => dir && isPathWithinDir(binPath, dir))) {
+      throw new Error("Refused sentinel binaryPath outside managed runtime directories.");
+    }
+    try {
+      const info = await lstat(binPath);
+      if (info.isSymbolicLink() || !info.isFile()) {
+        throw new Error("Refused sentinel binaryPath: must be a regular non-symlink file.");
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+    }
+    return;
+  }
+
+  if (config.kind !== "npu-ndjson") {
+    throw new Error(`Unsupported sentinel sidecar kind: ${String((config as { kind?: unknown }).kind)}`);
+  }
+  const binPath = typeof config.binaryPath === "string" ? config.binaryPath.trim() : "";
+  if (!binPath || !isAbsolute(binPath) || binPath.includes("\0")) {
+    throw new Error("NPU sentinel sidecar binaryPath must be an absolute path without NUL bytes.");
+  }
+  const expected = typeof config.expectedSha256 === "string" ? config.expectedSha256.trim() : "";
+  if (!/^[0-9a-f]{64}$/i.test(expected)) {
+    throw new Error("NPU sentinel sidecar requires a 64-hex expectedSha256 digest.");
+  }
+  if (!managedDirs.some((dir) => dir && isPathWithinDir(binPath, dir))) {
+    throw new Error("Refused NPU sentinel binaryPath outside managed cache/data directories.");
+  }
+  try {
+    const info = await lstat(binPath);
+    if (info.isSymbolicLink() || !info.isFile()) {
+      throw new Error("Refused NPU sentinel binaryPath: must be a regular non-symlink file.");
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
+  }
+}
 
 /**
  * Constructs an explicit NPU NDJSON or CPU ternary `llama-server` Sentinel client on demand

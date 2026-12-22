@@ -229,6 +229,9 @@ function printHelp(out: CliOutputStream): void {
       "  astra routing get [--json]",
       "  astra routing lock-local <glob>",
       "  astra routing allow <glob> <local-only|local-or-lan|cloud-redacted|cloud-allowed>",
+      "  astra exclusions list [--json]",
+      "  astra exclusions add [--app <name>] [--url <pattern>] [--path <glob>] [--reason <text>] [--json]",
+      "  astra exclusions remove <id> [--json]",
       "  astra offline status [--json]",
       "  astra offline on | off | check | auto <on|off> | replay [--json]",
       "  astra vcr replay <cassette.vcr.json[.gz]> [--json]",
@@ -1454,6 +1457,72 @@ export async function runCli(
       }
 
       throw new Error(`Unknown routing subcommand: ${sub}`);
+    }
+
+    if (cmd === "exclusions") {
+      if (sub === "list" || sub === undefined) {
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("exclusions.list"),
+          (d) => {
+            const p = d.getMemoryStore()?.getExclusionPolicy();
+            if (!p) throw new Error("Memory store is locked or unavailable.");
+            return Promise.resolve({ ok: true, rules: p.listRules() });
+          },
+        );
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+      if (sub === "add") {
+        const apps = (multiFlags["app"] ?? []).map((v) => v.trim()).filter(Boolean);
+        const urls = (multiFlags["url"] ?? []).map((v) => v.trim()).filter(Boolean);
+        const paths = (multiFlags["path"] ?? []).map((v) => v.trim()).filter(Boolean);
+        const rawReason = flags["reason"];
+        const reason = typeof rawReason === "string" && rawReason.trim() ? rawReason.trim() : undefined;
+        if (apps.length === 0 && urls.length === 0 && paths.length === 0) {
+          throw new Error("Usage: astra exclusions add [--app <name>] [--url <pattern>] [--path <glob>]");
+        }
+        const payload = {
+          ...(apps.length > 0 ? { apps } : {}),
+          ...(urls.length > 0 ? { urls } : {}),
+          ...(paths.length > 0 ? { paths } : {}),
+          ...(reason ? { reason } : {}),
+        };
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("exclusions.add", payload),
+          (d) => {
+            const p = d.getMemoryStore()?.getExclusionPolicy();
+            if (!p) throw new Error("Memory store is locked or unavailable.");
+            const rule = p.addRule(payload);
+            return Promise.resolve({ ok: true, rule, rules: p.listRules() });
+          },
+        );
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+      if (sub === "remove") {
+        const id = positional[2]?.trim() ?? "";
+        if (!id) throw new Error("Usage: astra exclusions remove <id>");
+        const { result } = await withClientOrStandalone(
+          deps,
+          standalone,
+          (c) => c.call("exclusions.remove", { id }),
+          (d) => {
+            const p = d.getMemoryStore()?.getExclusionPolicy();
+            if (!p) throw new Error("Memory store is locked or unavailable.");
+            const target = p.listRules().find((r) => r.id === id);
+            if (target?.locked) throw new Error("Locked default exclusion rules cannot be removed.");
+            const removed = p.removeRule(id);
+            return Promise.resolve({ ok: removed, removed, rules: p.listRules() });
+          },
+        );
+        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        return 0;
+      }
+      throw new Error(`Unknown exclusions subcommand: ${sub}`);
     }
 
     if (cmd === "offline") {

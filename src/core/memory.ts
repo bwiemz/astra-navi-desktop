@@ -941,6 +941,7 @@ export class MemoryStore {
   previewForErasureCascade(criteria: {
     targetIds?: readonly string[];
     compartmentId?: string;
+    projectId?: string;
     matchTokens?: readonly string[];
   }): {
     memoryCount: number;
@@ -955,6 +956,7 @@ export class MemoryStore {
   async purgeForErasureCascade(criteria: {
     targetIds?: readonly string[];
     compartmentId?: string;
+    projectId?: string;
     matchTokens?: readonly string[];
   }): Promise<{ purgedMemoryIds: string[]; purgedVectorRows: number; vacuumed: boolean }> {
     return purgeForErasureCascadeMutation(this.host, criteria);

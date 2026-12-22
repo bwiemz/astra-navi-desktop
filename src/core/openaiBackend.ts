@@ -1199,6 +1199,7 @@ export interface ChatSessionLike {
   getChatHistory(): ChatHistoryItem[];
   setChatHistory(items: ChatHistoryItem[]): void;
   prompt(text: string, options?: ChatSessionPromptOptions): Promise<string>;
+  consumeDroppedExchanges?(): number;
   decide(
     options: unknown,
     extra?: {
@@ -1233,6 +1234,7 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
   private supportsChatTemplateKwargs = true;
   private systemPrompt: string;
   private history: ChatHistoryItem[] = [];
+  private droppedExchanges = 0;
   private inputTokens = 0;
   private outputTokens = 0;
 
@@ -1345,7 +1347,15 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
       this.systemPrompt = sys.text;
     }
     this.history = items.filter((item) => item.type !== "system");
+    this.droppedExchanges = 0;
     this.kvPrefixStabilizer.reset();
+  }
+
+  /** Returns and resets the number of leading user exchanges dropped by context-window pruning. */
+  consumeDroppedExchanges(): number {
+    const count = this.droppedExchanges;
+    this.droppedExchanges = 0;
+    return count;
   }
 
   meter(): { input: number; output: number; held: number; size: number; kept: number } {
@@ -1415,12 +1425,19 @@ export class OpenAiCompatibleSession implements ChatSessionLike {
     if (totalChars() <= budgetChars) return;
 
     // Pass 2: Drop oldest user+model turn pairs until within budget (keeping at least the latest turn).
+    const countExchanges = (items: readonly ChatHistoryItem[]): number =>
+      items.reduce((acc, item) => (item.type === "user" ? acc + 1 : acc), 0);
+    const beforeExchanges = countExchanges(this.history);
     while (this.history.length > 2 && totalChars() > budgetChars) {
       if (this.history[0]?.type === "user" && this.history[1]?.type === "model") {
         this.history.splice(0, 2);
       } else {
         this.history.shift();
       }
+    }
+    const dropped = Math.max(0, beforeExchanges - countExchanges(this.history));
+    if (dropped > 0) {
+      this.droppedExchanges += dropped;
     }
   }
 

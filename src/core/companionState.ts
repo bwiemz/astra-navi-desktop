@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import type { LiveSurfaceExcerpt, LiveSurfacePreview, LiveSurfacePurgeResult } from "./erasureLiveSurfaces.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   assertMemoryWriteAllowed,
@@ -7,6 +8,7 @@ import {
   MemoryContractError,
   type ProvenanceClass,
 } from "./memory.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -1361,6 +1363,75 @@ export class CompanionStateStore {
     this.previousSnapshot = null;
     await this.persist(this.state);
     return true;
+  }
+
+  /** Previews whole-term matches across persisted affective continuity slots without mutating. */
+  previewForErasure(matchTokens: readonly string[]): LiveSurfacePreview {
+    const matcher = compileErasureTokenMatcher(matchTokens);
+    if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
+    const excerpts: LiveSurfaceExcerpt[] = [];
+    let count = 0;
+    const note = (id: string, text: string): void => {
+      count += 1;
+      if (excerpts.length < 5) {
+        excerpts.push({
+          surface: "companion_state",
+          id,
+          snippet: withoutSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 120),
+        });
+      }
+    };
+    if (this.state.recentTopic && matcher.matches(this.state.recentTopic)) {
+      note("companion:recentTopic", this.state.recentTopic);
+    }
+    if (this.state.rapportStyle && matcher.matches(this.state.rapportStyle)) {
+      note("companion:rapportStyle", this.state.rapportStyle);
+    }
+    for (const h of this.state.recentHighlights) {
+      if (matcher.matches(h.summary)) note(`companion:highlight:${h.id}`, h.summary);
+    }
+    for (const j of this.state.runningJokes) {
+      if (matcher.matches(j.label)) note(`companion:joke:${j.id}`, j.label);
+    }
+    return { count, excerpts };
+  }
+
+  /** Purges whole-term matches across affective continuity slots and re-seals `companion-state.enc`. */
+  async purgeForErasure(matchTokens: readonly string[]): Promise<LiveSurfacePurgeResult> {
+    const matcher = compileErasureTokenMatcher(matchTokens);
+    if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
+    const next = cloneState(this.state);
+    let purgedCount = 0;
+    if (next.recentTopic && matcher.matches(next.recentTopic)) {
+      next.recentTopic = null;
+      purgedCount += 1;
+    }
+    if (next.rapportStyle && matcher.matches(next.rapportStyle)) {
+      next.rapportStyle = null;
+      purgedCount += 1;
+    }
+    next.recentHighlights = next.recentHighlights.filter((h) => {
+      if (matcher.matches(h.summary)) {
+        purgedCount += 1;
+        return false;
+      }
+      return true;
+    });
+    next.runningJokes = next.runningJokes.filter((j) => {
+      if (matcher.matches(j.label)) {
+        purgedCount += 1;
+        return false;
+      }
+      return true;
+    });
+    if (purgedCount > 0) {
+      next.updatedAt = this.now().toISOString();
+      this.state = next;
+      this.previousSnapshot = null;
+      await this.persist(this.state);
+    }
+    const residualCount = this.previewForErasure(matchTokens).count;
+    return { executed: true, purgedCount, residualCount };
   }
 
   /**

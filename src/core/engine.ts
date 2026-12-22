@@ -92,6 +92,7 @@ import {
   anchorLoadedSession,
   buildLlamaServerLaunchPlan,
   computeWordBias,
+  consumeDroppedExchanges,
   filterHistoryForCloud,
   getHistory,
   instructStaleSession,
@@ -1156,6 +1157,11 @@ export class LocalEngine {
   /** The conversation without its system prompt. */
   getHistory(): ChatHistoryItem[] {
     return getHistory(this.sessionHost());
+  }
+
+  /** Returns and resets the number of leading exchanges pruned silently by the active session. */
+  consumeDroppedExchanges(): number {
+    return consumeDroppedExchanges(this.sessionHost());
   }
 
   setHistory(items: ChatHistoryItem[]): void {

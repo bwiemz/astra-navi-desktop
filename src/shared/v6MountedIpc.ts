@@ -241,3 +241,24 @@ export interface AnlifeBundleBridge {
   exportBundle(input: AnlifeExportActionInput): Promise<AnlifeExportActionResult>;
   importBundle(input: AnlifeImportActionInput): Promise<AnlifeImportActionResult>;
 }
+
+export interface ExclusionRuleView {
+  readonly id: string;
+  readonly apps: readonly string[];
+  readonly urls: readonly string[];
+  readonly paths: readonly string[];
+  readonly reason?: string;
+  readonly locked: boolean;
+  readonly createdAt: string;
+}
+
+export interface ExclusionsBridge {
+  list(): Promise<{ ok: boolean; rules: ExclusionRuleView[]; error?: string }>;
+  add(input: {
+    apps?: readonly string[];
+    urls?: readonly string[];
+    paths?: readonly string[];
+    reason?: string;
+  }): Promise<{ ok: boolean; rule?: ExclusionRuleView; rules?: ExclusionRuleView[]; error?: string }>;
+  remove(id: string): Promise<{ ok: boolean; removed?: boolean; rules?: ExclusionRuleView[]; error?: string }>;
+}
