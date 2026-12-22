@@ -187,7 +187,6 @@ export async function executeManagedComplete(
       : {}),
   };
 
-  host.beginActiveTurn("chat");
   return runHostActiveTurn(host, "chat", async () => {
     const res = await host.postChatCompletion(conn, baseBody, req.signal, "application/json", {
       enableThinking: false,
