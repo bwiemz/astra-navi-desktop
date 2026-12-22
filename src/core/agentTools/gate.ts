@@ -12,6 +12,7 @@ import {
   ApprovalBudgetExceededError,
   buildActionPreview,
   changesSomething,
+  ExclusionBlockedError,
   hasShellExpansion,
   LOCAL_ONLY_RESULT_TOOLS,
   noteToolSequence,
@@ -312,9 +313,13 @@ export function gate<Input>(
     // Every call is put to a sequence guard and, once it goes ahead, written down in it:
     // the one the host's rules carry, or one kept for this host when they carry none.
     const sharedSequenceGuard = hostPolicy.sequenceGuard !== undefined;
-    const policySnapshot: PolicyContext = sharedSequenceGuard
+    const basePolicy: PolicyContext = sharedSequenceGuard
       ? hostPolicy
       : { ...hostPolicy, sequenceGuard: ownSequenceGuardOf(host) };
+    const policySnapshot: PolicyContext =
+      host.exclusionPolicy && !basePolicy.exclusionPolicy
+        ? { ...basePolicy, exclusionPolicy: host.exclusionPolicy }
+        : basePolicy;
     const tainted = policySnapshot.readOutsideText === true;
     const isDryRun = host.dryRun === true;
     const finished = (ok: boolean): void =>
@@ -783,6 +788,10 @@ export function gate<Input>(
       return result;
     } catch (error) {
       finished(false);
+      if (error instanceof ExclusionBlockedError) {
+        audit("refused", "refused", error.message);
+        return error.message;
+      }
       if (error instanceof ApprovalBudgetExceededError) {
         audit("refused", "refused", error.message);
         host.onApprovalBudgetPaused?.(error.snapshot);

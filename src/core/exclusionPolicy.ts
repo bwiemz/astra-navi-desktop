@@ -335,16 +335,19 @@ export class ExclusionPolicy {
     return true;
   }
 
-  private matchesApp(app: string): boolean {
+  private matchesApp(app: string, includeLocked = true): boolean {
     const trimmed = app.trim();
     if (!trimmed) return false;
     const decoded = safePercentDecode(trimmed).trim();
-    if (isPrivateAppName(trimmed) || isPrivateAppName(decoded)) return true;
+    if (includeLocked && (isPrivateAppName(trimmed) || isPrivateAppName(decoded))) return true;
     const variants =
       decoded && decoded !== trimmed
         ? [trimmed.toLowerCase(), decoded.toLowerCase()]
         : [trimmed.toLowerCase()];
-    for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+    const rules = includeLocked
+      ? [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]
+      : this.customRules;
+    for (const rule of rules) {
       for (const pattern of rule.apps) {
         const lowerPat = pattern.toLowerCase();
         if (variants.some((v) => v === lowerPat || v.includes(lowerPat))) {
@@ -355,7 +358,7 @@ export class ExclusionPolicy {
     return false;
   }
 
-  private matchesPath(rawPath: string): boolean {
+  private matchesPath(rawPath: string, includeLocked = true): boolean {
     const trimmed = rawPath.trim();
     if (!trimmed) return false;
     const candidates = new Set<string>([trimmed]);
@@ -371,6 +374,9 @@ export class ExclusionPolicy {
         }
       }
     }
+    const rules = includeLocked
+      ? [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]
+      : this.customRules;
     for (const candidate of candidates) {
       const expanded = decodeAndNormalizePathInput(candidate, this.home);
       const { logical, real } = canonicalSync(candidate, this.home, this.workspace);
@@ -381,7 +387,7 @@ export class ExclusionPolicy {
         const posixDirect = normalizePosix(posix.normalize(expanded), this.caseInsensitivePaths);
         if (!pathVariants.includes(posixDirect)) pathVariants.push(posixDirect);
       }
-      for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+      for (const rule of rules) {
         for (const glob of rule.paths) {
           for (const re of this.pathRegExpsFor(glob)) {
             if (pathVariants.some((p) => re.test(p))) {
@@ -394,23 +400,28 @@ export class ExclusionPolicy {
     return false;
   }
 
-  private matchesUrl(rawUrl: string): boolean {
+  private matchesUrl(rawUrl: string, includeLocked = true): boolean {
     return matchesExcludedUrl(rawUrl, {
-      rules: [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules],
+      rules: includeLocked
+        ? [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]
+        : this.customRules,
       urlRegExpsFor: (glob) => this.urlRegExpsFor(glob),
-      matchesPath: (rawPath) => this.matchesPath(rawPath),
+      matchesPath: (rawPath) => this.matchesPath(rawPath, includeLocked),
     });
   }
 
-  private matchesTitle(title: string): boolean {
+  private matchesTitle(title: string, includeLocked = true): boolean {
     const clean = title.trim();
     if (!clean) return false;
-    if (isPrivateWindowTitle(clean) || isBankingWindowTitle(clean)) return true;
+    if (includeLocked && (isPrivateWindowTitle(clean) || isBankingWindowTitle(clean))) return true;
     const decoded = safePercentDecode(clean).trim();
     const variants = decoded && decoded !== clean ? [clean, decoded] : [clean];
+    const rules = includeLocked
+      ? [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]
+      : this.customRules;
     for (const variant of variants) {
       const lower = variant.toLowerCase();
-      for (const rule of [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]) {
+      for (const rule of rules) {
         for (const pat of rule.titles ?? []) {
           const lowerPat = pat.trim().toLowerCase();
           if (lowerPat && lower.includes(lowerPat)) return true;
@@ -422,11 +433,41 @@ export class ExclusionPolicy {
 
   /** Evaluates whether an app, URL, window title, or file path is excluded by locked or user rules. */
   isExcluded(target: ExclusionTarget): boolean {
-    if (target.app !== undefined && this.matchesApp(target.app)) return true;
-    if (target.title !== undefined && this.matchesTitle(target.title)) return true;
-    if (target.path !== undefined && this.matchesPath(target.path)) return true;
-    if (target.url !== undefined && this.matchesUrl(target.url)) return true;
+    if (target.app !== undefined && this.matchesApp(target.app, true)) return true;
+    if (target.title !== undefined && this.matchesTitle(target.title, true)) return true;
+    if (target.path !== undefined && this.matchesPath(target.path, true)) return true;
+    if (target.url !== undefined && this.matchesUrl(target.url, true)) return true;
     return false;
+  }
+
+  /** Evaluates whether a target matches a user-configured custom exclusion rule (excluding locked defaults). */
+  isCustomExcluded(target: ExclusionTarget): boolean {
+    if (this.customRules.length === 0) return false;
+    if (target.app !== undefined && this.matchesApp(target.app, false)) return true;
+    if (target.title !== undefined && this.matchesTitle(target.title, false)) return true;
+    if (target.path !== undefined && this.matchesPath(target.path, false)) return true;
+    if (target.url !== undefined && this.matchesUrl(target.url, false)) return true;
+    return false;
+  }
+
+  /** Scans arbitrary text (window titles, OCR, DOM, control values) for an excluded URL or domain. */
+  findTextExcludedUrl(text: string): string | null {
+    const clean = text.trim();
+    if (!clean) return null;
+    for (const rawUrl of clean.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
+      const trimmed = stripTrailingRefPunctuation(rawUrl);
+      if (trimmed && this.isExcluded({ url: trimmed })) return trimmed;
+    }
+    const decoded = clean.includes("%") ? safePercentDecode(clean).trim() : "";
+    const sources = decoded && decoded !== clean ? [clean, decoded] : [clean];
+    for (const src of sources) {
+      for (const { candidate, line, candStart, candEnd } of scanDomainCandidateMatches(src)) {
+        if (isUrlUserinfoDomainMatch(line, candStart, candEnd)) continue;
+        if (isEmailAddressDomainMatch(line, candStart, candidate)) continue;
+        if (this.isExcluded({ url: candidate })) return candidate;
+      }
+    }
+    return null;
   }
 
   private hasUrlRules(): boolean {

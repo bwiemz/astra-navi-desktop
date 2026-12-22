@@ -617,6 +617,10 @@ final class WatchStationClient {
         }
     }
 
+    static boolean shouldFallbackToPhoneRelay(int httpStatus) {
+        return httpStatus == 0 || httpStatus == 401;
+    }
+
     static ApprovalResult respondApproval(Context context, String approvalId, boolean allow) {
         if (approvalId == null || !approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
             return new ApprovalResult(false, 400, "Invalid approval id", "invalid-id");

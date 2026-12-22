@@ -182,6 +182,48 @@ interface ContinuityWsClient {
   closed: boolean;
 }
 
+export interface QueuedApprovalCardView {
+  readonly id: string;
+  readonly mission: string;
+  readonly missionId: string;
+  readonly step: number;
+  readonly steps: number;
+  readonly title: string;
+  readonly where: string;
+  readonly command: string;
+  readonly reason: string;
+  readonly askedAt: string;
+  readonly pcOnly: boolean;
+  readonly kind: string;
+}
+
+export function queuedActionToApprovalCard(
+  action: QueuedContinuityAction,
+): QueuedApprovalCardView {
+  const isFleet = action.command.startsWith("a2a-fleet:");
+  const parts = isFleet ? action.command.split(":") : [];
+  const missionId = isFleet && parts[1] ? scrubHandoffText(parts[1]).trim() : action.actionId;
+  const where = isFleet && parts[3] ? scrubHandoffText(parts[3]).trim() : action.sourceEndpoint;
+  return {
+    id: action.approvalId,
+    mission: isFleet ? "Personal Fleet DAG" : "Queued continuity action",
+    missionId: missionId || action.actionId,
+    step: 1,
+    steps: 1,
+    title: action.title,
+    where: where || "paired PC",
+    command: action.command,
+    reason: action.pcOnly
+      ? "Approve sensitive, key, or mission-resume actions directly on your PC."
+      : isFleet
+        ? "Approve this remote fleet step on Phone, Watch, or Desktop."
+        : "Approve this queued action on Phone, Watch, or Desktop.",
+    askedAt: new Date(action.createdAtMs).toISOString(),
+    pcOnly: action.pcOnly,
+    kind: isFleet ? "a2a_fleet" : "continuity_action",
+  };
+}
+
 export interface StationContinuityHubOptions {
   readonly leaseLedger?: FourDeviceLeaseLedger;
   readonly approvalSecret?: string | Buffer;
@@ -192,6 +234,10 @@ export interface StationContinuityHubOptions {
   readonly onUpgraded?: (socket: Duplex) => void;
   readonly isSessionAlive: (deviceId: string, session: string) => boolean;
   readonly externalApprovals?: ContinuityApprovalExternalLookup;
+  readonly onQueuedActionChanged?: (
+    action: QueuedContinuityAction,
+    kind: "queued" | "resolved",
+  ) => void;
   readonly onDismissalBroadcast?: (event: NotificationDismissalEvent) => void;
   readonly onLeaseIssuedBroadcast?: (
     lease: NotificationLease,
@@ -336,6 +382,7 @@ export class StationContinuityHub {
     if (input.onResolve) {
       this.queuedActionResolvers.set(action.actionId, input.onResolve);
     }
+    this.options.onQueuedActionChanged?.({ ...action }, "queued");
     return action;
   }
 
@@ -343,7 +390,7 @@ export class StationContinuityHub {
     action: QueuedContinuityAction,
     event: QueuedActionResolutionEvent,
   ):
-    | { readonly ok: true }
+    | { readonly ok: true; readonly message?: string }
     | {
         readonly ok: false;
         readonly code: NonNullable<ContinuityApprovalExecutionResult["code"]>;
@@ -371,6 +418,7 @@ export class StationContinuityHub {
           return "ACTION_REJECTED";
       }
     };
+    let message: string | undefined;
     for (const fn of callbacks) {
       const outcome = fn(event);
       if (outcome && outcome.ok === false) {
@@ -380,8 +428,11 @@ export class StationContinuityHub {
           message: outcome.message ?? "Queued action resolver rejected approval.",
         };
       }
+      if (outcome?.message && !message) {
+        message = outcome.message;
+      }
     }
-    return { ok: true };
+    return message ? { ok: true, message } : { ok: true };
   }
 
   /**
@@ -450,10 +501,11 @@ export class StationContinuityHub {
     action.resolvedAtMs = this.now();
     this.queuedActionResolvers.delete(action.actionId);
     this.leaseLedger.dismissNotification(action.actionId, endpoint, this.now());
+    this.options.onQueuedActionChanged?.({ ...action }, "resolved");
     return {
       ok: true,
       status: 200,
-      reason: input.allow ? "Queued action approved." : "Queued action denied.",
+      reason: outcome.message ?? (input.allow ? "Queued action approved." : "Queued action denied."),
       approvalId: action.approvalId,
       actionId: action.actionId,
       allow: input.allow,
@@ -474,6 +526,17 @@ export class StationContinuityHub {
 
   listQueuedActions(): QueuedContinuityAction[] {
     return [...this.queuedActions.values()].map((a) => ({ ...a }));
+  }
+
+  /** Returns pending queued continuity/fleet actions formatted as Station approval cards. */
+  pendingApprovalCards(): QueuedApprovalCardView[] {
+    const cards: QueuedApprovalCardView[] = [];
+    for (const action of this.queuedActions.values()) {
+      if (action.status === "pending") {
+        cards.push(queuedActionToApprovalCard(action));
+      }
+    }
+    return cards;
   }
 
   /**
@@ -767,10 +830,11 @@ export class StationContinuityHub {
       target.action.resolvedAtMs = this.now();
       this.queuedActionResolvers.delete(target.action.actionId);
       this.leaseLedger.dismissNotification(target.action.actionId, endpoint, this.now());
+      this.options.onQueuedActionChanged?.({ ...target.action }, "resolved");
       return {
         ok: true,
         status: 200,
-        reason: input.allow ? "Queued action approved." : "Queued action denied.",
+        reason: outcome.message ?? (input.allow ? "Queued action approved." : "Queued action denied."),
         approvalId: target.approvalId,
         actionId: target.actionId,
         allow: input.allow,
@@ -1016,6 +1080,7 @@ export class StationContinuityHub {
         input.endpoint,
         this.now(),
       );
+      this.options.onQueuedActionChanged?.({ ...resolvedTarget.action }, "resolved");
       return {
         ...evalRes,
         executed: true,

@@ -15,6 +15,7 @@ import {
   type IfcEnforcementMode,
   type ShadowIfcEvaluation,
 } from "../shadowIfc.ts";
+import { checkToolCallExclusions } from "./exclusionCheck.ts";
 import { isOutboundUnderTaint, resolveGrantPaths } from "./grantPaths.ts";
 import { stringField } from "./requestsAndState.ts";
 import { evaluateRuleVerdict } from "./ruleVerdict.ts";
@@ -38,6 +39,7 @@ async function evaluateCoreVerdict(
   input: unknown,
   context: PolicyContext,
 ): Promise<Verdict> {
+  await checkToolCallExclusions(toolName, input, context);
   const seq = askSequenceGuard(toolName, input, context);
   if (seq?.blocked) {
     throw new Error(

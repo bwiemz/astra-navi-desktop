@@ -62,9 +62,9 @@ import {
   verifyFleetExecutionEnvelope,
 } from "./a2aFleetOrchestrator/isolation.ts";
 import {
-  applyPersistedA2aFleetState,
-  buildPersistedA2aFleetState,
-  readPersistedA2aFleetState,
+  applyPersistedA2aFleetState, findMissionAndStepByApprovalId,
+  buildPersistedA2aFleetState, missionHasActiveWork,
+  probePersistedA2aFleetFileStatus, readPersistedA2aFleetState,
 } from "./a2aFleetOrchestrator/persistence.ts";
 import {
   PinnedMtlsA2aError,
@@ -665,11 +665,14 @@ export class A2aFleetOrchestrator {
   private readonly revokedCertPins = new Set<string>();
   private readonly revokedPublicKeys = new Set<string>();
   private readonly missions = new Map<string, InternalMissionState>();
+  private readonly inFlightMissions = new Map<string, InternalMissionState>();
   private readonly secretCanaries = new Set<string>();
   private localIdentity: LocalFleetIdentity | null;
   private lastUpdatedAtMs: number;
   private hydrated = false;
   private hydrating = false;
+  private lastReadUnavailable = false;
+  private pendingUnlockPersist = false;
   private handlingDirectApprovalId: string | null = null;
   private persistChain: Promise<void> = Promise.resolve();
   private persistDirty = false;
@@ -733,13 +736,31 @@ export class A2aFleetOrchestrator {
   }
 
   private schedulePersist(): void {
-    if (this.hydrating || this.options.isVaultLocked?.()) return;
+    if (this.hydrating || this.options.isVaultLocked?.()) {
+      if (this.options.isVaultLocked?.() && !this.hydrating) this.pendingUnlockPersist = true;
+      return;
+    }
+    if (this.lastReadUnavailable) return;
     if (!this.resolveEncryptedStore()) return;
     this.persistDirty = true;
     const next = this.persistChain.then(async () => {
-      if (!this.persistDirty || this.options.isVaultLocked?.()) return;
+      if (!this.persistDirty || this.options.isVaultLocked?.() || this.lastReadUnavailable) return;
       const enc = this.resolveEncryptedStore();
       if (!enc) return;
+      if (!this.hydrated) {
+        const probe = await readPersistedA2aFleetState({
+          sealedFile: A2A_FLEET_SEALED_FILE,
+          dataDir: this.options.dataDir,
+          encryptedStore: enc,
+          isVaultLocked: this.options.isVaultLocked,
+        });
+        if (probe.kind !== "missing") {
+          this.lastReadUnavailable = probe.kind === "unavailable";
+          this.persistDirty = false;
+          return;
+        }
+        this.hydrated = true;
+      }
       this.persistDirty = false;
       const payload = Buffer.from(JSON.stringify(this.buildPersistedState()), "utf8");
       try {
@@ -753,14 +774,24 @@ export class A2aFleetOrchestrator {
 
   /** Waits for any queued encrypted persistence write to finish. */
   async flushPersistence(): Promise<void> {
-    if (this.persistDirty && !this.options.isVaultLocked?.() && this.resolveEncryptedStore()) {
+    if (
+      this.persistDirty &&
+      !this.lastReadUnavailable &&
+      !this.options.isVaultLocked?.() &&
+      this.resolveEncryptedStore()
+    ) {
       this.schedulePersist();
     }
     await this.persistChain;
   }
 
-  /** Drops all in-memory fleet state on vault/screen lock (sealed file remains on disk). */
+  /** Drops idle in-memory fleet caches on lock while keeping active remote missions tracked until unlock/completion. */
   releaseLockedCaches(): void {
+    for (const mission of this.missions.values()) {
+      if (missionHasActiveWork(mission)) {
+        this.inFlightMissions.set(mission.missionId, mission);
+      }
+    }
     this.nodes.clear();
     this.missions.clear();
     this.revokedCertPins.clear();
@@ -796,6 +827,56 @@ export class A2aFleetOrchestrator {
     }
   }
 
+  private reconcileInFlightAfterHydrate(): void {
+    if (this.inFlightMissions.size === 0) return;
+    const stepsToLaunch: Array<{ mission: InternalMissionState; step: InternalStepState }> = [];
+    const reconciled: InternalMissionState[] = [];
+    for (const mission of this.inFlightMissions.values()) {
+      this.missions.set(mission.missionId, mission);
+      reconciled.push(mission);
+      for (const step of mission.steps.values()) {
+        if (step.status === "ready" && step.approvedBy && !step.startedAtMs) {
+          stepsToLaunch.push({ mission, step });
+        }
+      }
+      recomputeMissionStatus(mission, this.now());
+    }
+    this.inFlightMissions.clear();
+    for (const { mission, step } of stepsToLaunch) {
+      if (step.outputSummary?.startsWith("Approved while PC locked;")) {
+        step.outputSummary = undefined;
+      }
+      this.launchStep(mission, step);
+    }
+    for (const mission of reconciled) {
+      this.scheduleReadySteps(mission);
+    }
+    this.pendingUnlockPersist = true;
+  }
+
+  private fleetStateUnavailableResult(): A2aFleetActionResult {
+    return {
+      ok: false,
+      code: "FLEET_STATE_UNAVAILABLE",
+      message:
+        "Fleet state could not be read from disk; refusing to modify enrolled or revoked peers until it can be loaded.",
+    };
+  }
+
+  private checkStateAvailableBeforeMutation(): A2aFleetActionResult | null {
+    if (this.lastReadUnavailable) return this.fleetStateUnavailableResult();
+    if (!this.hydrated && this.resolveEncryptedStore()) {
+      const status = probePersistedA2aFleetFileStatus({
+        sealedFile: A2A_FLEET_SEALED_FILE,
+        dataDir: this.options.dataDir,
+      });
+      if (status === "present" || status === "unavailable") {
+        return this.fleetStateUnavailableResult();
+      }
+    }
+    return null;
+  }
+
   /**
    * Restores enrolled fleet nodes, sticky revocations, local identity, and mission DAG state
    * from `a2a-fleet.enc` ONLY when already present on disk and unlocked (zero cold-boot writes).
@@ -815,10 +896,20 @@ export class A2aFleetOrchestrator {
       isVaultLocked: this.options.isVaultLocked,
     });
     if (loaded.kind === "missing") {
+      this.lastReadUnavailable = false;
       this.hydrated = true;
+      this.reconcileInFlightAfterHydrate();
+      if (this.pendingUnlockPersist) {
+        this.pendingUnlockPersist = false;
+        this.schedulePersist();
+      }
       return false;
     }
-    if (loaded.kind !== "loaded") return false;
+    if (loaded.kind !== "loaded") {
+      this.lastReadUnavailable = true;
+      return false;
+    }
+    this.lastReadUnavailable = false;
     this.hydrating = true;
     try {
       applyPersistedA2aFleetState(loaded.state, {
@@ -829,16 +920,22 @@ export class A2aFleetOrchestrator {
         revokedCertPins: this.revokedCertPins,
         revokedPublicKeys: this.revokedPublicKeys,
         missions: this.missions,
+        activeInFlightMissions: this.inFlightMissions,
         leaseLedger: this.getLeaseLedger(),
         nowMs: this.now(),
       });
       this.hydrated = true;
+      this.reconcileInFlightAfterHydrate();
       this.syncPendingApprovalsToHub();
       this.lastUpdatedAtMs = this.now();
-      return true;
     } finally {
       this.hydrating = false;
     }
+    if (this.pendingUnlockPersist) {
+      this.pendingUnlockPersist = false;
+      this.schedulePersist();
+    }
+    return true;
   }
 
   /**
@@ -849,28 +946,21 @@ export class A2aFleetOrchestrator {
     if (this.handlingDirectApprovalId === event.approvalId) {
       return { ok: true, message: "Handled by active direct approval call." };
     }
-    let matchedMission: InternalMissionState | null = null;
-    let matchedStep: InternalStepState | null = null;
-    for (const mission of this.missions.values()) {
-      for (const step of mission.steps.values()) {
-        if (step.approvalId === event.approvalId) {
-          matchedMission = mission;
-          matchedStep = step;
-          break;
-        }
+    const found = findMissionAndStepByApprovalId(
+      [this.missions, this.inFlightMissions],
+      event.approvalId,
+    );
+    if (!found) {
+      if (event.command.startsWith("a2a-fleet:")) {
+        return {
+          ok: false,
+          code: "ACTION_NOT_FOUND",
+          message: "Fleet approval step is not available or no longer awaiting approval.",
+        };
       }
-      if (matchedStep) break;
-    }
-    if (!matchedMission || !matchedStep) {
       return { ok: true, message: "Not a fleet approval." };
     }
-    if (this.options.isVaultLocked?.()) {
-      return {
-        ok: false,
-        code: "VAULT_LOCKED",
-        message: "Encrypted data is locked; unlock before approving a remote fleet write edge.",
-      };
-    }
+    const { mission: matchedMission, step: matchedStep } = found;
     if (event.allow && this.options.isHandsOff?.()) {
       return {
         ok: false,
@@ -892,10 +982,10 @@ export class A2aFleetOrchestrator {
         message: `Step "${matchedStep.input.id}" is not awaiting Owner approval (status=${matchedStep.status}).`,
       };
     }
+    const decidedBy = event.endpoint === "watch" ? "watch_token" : "phone_token";
     if (!event.allow) {
-      const deniedBy = event.endpoint === "watch" ? "watch_token" : "phone_token";
       matchedStep.status = "rejected";
-      matchedStep.error = `Remote write denied by Owner (${deniedBy}).`;
+      matchedStep.error = `Remote write denied by Owner (${decidedBy}).`;
       matchedStep.finishedAtMs = this.now();
       cancelDownstreamSteps(
         matchedMission,
@@ -908,23 +998,36 @@ export class A2aFleetOrchestrator {
       this.touchAndNotify();
       return {
         ok: true,
-        message: `Denied remote write step "${matchedStep.input.id}" and cancelled dependent edges.`,
+        message: this.options.isVaultLocked?.()
+          ? `Denied remote write step "${matchedStep.input.id}" via ${decidedBy}; queued to persist on unlock.`
+          : `Denied remote write step "${matchedStep.input.id}" and cancelled dependent edges.`,
         mission: buildMissionView(matchedMission),
       };
     }
-    const approvedBy = event.endpoint === "watch" ? "watch_token" : "phone_token";
-    matchedStep.approvedBy = approvedBy;
+    matchedStep.approvedBy = decidedBy;
     matchedStep.approvalTokenId = event.tokenId;
     matchedStep.approvalDigestForWire =
       matchedStep.approvalActionDigest ?? hashApprovalCommand(matchedStep.approvalCommand);
     matchedStep.status = "ready";
     matchedMission.updatedAtMs = this.now();
+    if (this.options.isVaultLocked?.()) {
+      matchedStep.outputSummary = "Approved while PC locked; queued for dispatch on unlock.";
+      this.inFlightMissions.set(matchedMission.missionId, matchedMission);
+      this.pendingUnlockPersist = true;
+      recomputeMissionStatus(matchedMission, this.now());
+      this.touchAndNotify();
+      return {
+        ok: true,
+        message: `Approved remote write step "${matchedStep.input.id}" via ${decidedBy}; queued for dispatch when the PC unlocks.`,
+        mission: buildMissionView(matchedMission),
+      };
+    }
     this.launchStep(matchedMission, matchedStep);
     recomputeMissionStatus(matchedMission, this.now());
     this.touchAndNotify();
     return {
       ok: true,
-      message: `Approved remote write step "${matchedStep.input.id}" via ${approvedBy}.`,
+      message: `Approved remote write step "${matchedStep.input.id}" via ${decidedBy}.`,
       mission: buildMissionView(matchedMission),
     };
   }
@@ -963,6 +1066,8 @@ export class A2aFleetOrchestrator {
 
   /** Verifies a signed Ed25519 AAIF Agent Card fail-closed and enrolls the peer node. */
   enrollNode(request: A2aFleetEnrollRequest): A2aFleetActionResult {
+    const unavail = this.checkStateAvailableBeforeMutation();
+    if (unavail) return unavail;
     if (this.options.isHandsOff?.()) {
       return {
         ok: false,
@@ -1021,6 +1126,8 @@ export class A2aFleetOrchestrator {
    * any active or waiting mission DAG steps targeting the revoked peer (0 orphans).
    */
   revokeNode(nodeId: string): A2aFleetActionResult {
+    const unavail = this.checkStateAvailableBeforeMutation();
+    if (unavail) return unavail;
     const cleanId = nodeId.trim();
     const entry = this.nodes.get(cleanId);
     if (!entry) {
@@ -1202,6 +1309,8 @@ export class A2aFleetOrchestrator {
    * write/destructive steps halt cleanly in `"awaiting_owner_approval"`.
    */
   dispatchMission(request: A2aFleetDispatchRequest): A2aFleetActionResult {
+    const unavail = this.checkStateAvailableBeforeMutation();
+    if (unavail) return unavail;
     if (this.options.isHandsOff?.()) {
       return {
         ok: false,
@@ -1309,6 +1418,8 @@ export class A2aFleetOrchestrator {
       readonly isOwnerDevice?: boolean;
     } = {},
   ): A2aFleetActionResult {
+    const unavail = this.checkStateAvailableBeforeMutation();
+    if (unavail) return unavail;
     if (this.options.isHandsOff?.() && request.allow) {
       return {
         ok: false,
@@ -1523,13 +1634,19 @@ export class A2aFleetOrchestrator {
 
   /** Cleanly aborts active running missions, reaps subprocesses, and flushes sealed state. */
   async dispose(): Promise<void> {
-    for (const mission of [...this.missions.values()]) {
+    const allMissions = new Map<string, InternalMissionState>([
+      ...this.inFlightMissions.entries(),
+      ...this.missions.entries(),
+    ]);
+    for (const mission of allMissions.values()) {
+      this.missions.set(mission.missionId, mission);
       if (mission.status === "running") {
         await this.abortMission(mission.missionId, "Orchestrator shutting down.");
       } else if (mission.trackedSubprocesses.size > 0) {
         await this.reapMissionSubprocesses(mission);
       }
     }
+    this.inFlightMissions.clear();
     await this.flushPersistence();
   }
 
@@ -1546,6 +1663,11 @@ export class A2aFleetOrchestrator {
 
   private scheduleReadySteps(mission: InternalMissionState): void {
     if (mission.abortController.signal.aborted) return;
+    if (this.options.isVaultLocked?.()) {
+      this.pendingUnlockPersist = true;
+      recomputeMissionStatus(mission, this.now());
+      return;
+    }
     for (const stepId of mission.stepOrder) {
       const step = mission.steps.get(stepId);
       if (!step || step.status !== "pending") continue;
@@ -1829,6 +1951,9 @@ export class A2aFleetOrchestrator {
     }
 
     step.status = "completed";
+    if (this.options.isVaultLocked?.()) {
+      this.pendingUnlockPersist = true;
+    }
     this.emitStationStepProgress(mission, step);
     this.scheduleReadySteps(mission);
     recomputeMissionStatus(mission, this.now());

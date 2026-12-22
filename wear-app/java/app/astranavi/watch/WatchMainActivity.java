@@ -873,7 +873,10 @@ public final class WatchMainActivity extends Activity {
                         () -> {
                             WatchStationClient.ApprovalResult direct =
                                     WatchStationClient.respondRecovery(this, rec.proposalId, allow);
-                            if (!direct.ok && direct.httpStatus == 0) {
+                            if (!direct.ok
+                                    && WatchStationClient.shouldFallbackToPhoneRelay(
+                                            direct.httpStatus)
+                                    && !(allow && rec.pcOnly)) {
                                 WearPhoneRelayClient.RelayAttempt relay =
                                         WearPhoneRelayClient.relayRecoveryDecision(
                                                 this, rec.proposalId, allow, rec.pcOnly);
@@ -937,7 +940,10 @@ public final class WatchMainActivity extends Activity {
                         () -> {
                             WatchStationClient.ApprovalResult direct =
                                     WatchStationClient.respondApproval(this, approvalId, allow);
-                            if (!direct.ok && direct.httpStatus == 0) {
+                            if (!direct.ok
+                                    && WatchStationClient.shouldFallbackToPhoneRelay(
+                                            direct.httpStatus)
+                                    && !(allow && snap.approvalPcOnly)) {
                                 WearPhoneRelayClient.RelayAttempt relay =
                                         WearPhoneRelayClient.relayApproval(
                                                 this, approvalId, allow, snap.approvalPcOnly);
@@ -993,7 +999,9 @@ public final class WatchMainActivity extends Activity {
                         () -> {
                             WatchStationClient.PttResult direct =
                                     WatchStationClient.sendPushToTalkText(this, prompt);
-                            if (!direct.ok && direct.httpStatus == 0) {
+                            if (!direct.ok
+                                    && WatchStationClient.shouldFallbackToPhoneRelay(
+                                            direct.httpStatus)) {
                                 WearPhoneRelayClient.RelayAttempt relay =
                                         WearPhoneRelayClient.relayPttText(this, prompt);
                                 if (relay.ok) {
