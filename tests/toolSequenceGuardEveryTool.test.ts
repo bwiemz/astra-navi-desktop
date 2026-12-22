@@ -393,9 +393,13 @@ describe("the tool-sequence guard sees every tool call", () => {
     };
     const dir = join(process.cwd(), "src", "core");
     const files = (await readdir(dir)).filter((name) => name.endsWith("Tools.ts"));
-    expect(files.length).toBeGreaterThan(8);
+    const agentToolFiles = (await readdir(join(dir, "agentTools")).catch(() => []))
+      .filter((name) => name.endsWith(".ts"))
+      .map((name) => `agentTools/${name}`);
+    const toolFiles = [...files, ...agentToolFiles];
+    expect(toolFiles.length).toBeGreaterThan(8);
     const offered = new Set<string>();
-    for (const file of files) {
+    for (const file of toolFiles) {
       const source = await readFile(join(dir, file), "utf8");
       const definitions = source.split(/(?=defineChatSessionFunction\()/).slice(1);
       for (const definition of definitions) {

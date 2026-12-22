@@ -42,9 +42,13 @@ interface ToolSource {
 /** Each `[TOOLS.x]: defineChatSessionFunction(...)` in the tool files, with its source text. */
 async function toolSources(): Promise<ToolSource[]> {
   const files = (await readdir(CORE)).filter((name) => name.endsWith("Tools.ts"));
+  const agentToolEntries = (await readdir(join(CORE, "agentTools")).catch(() => []))
+    .filter((name) => name.endsWith(".ts"))
+    .map((name) => `agentTools/${name}`);
+  const allFiles = [...files, ...agentToolEntries];
   const key = /\[TOOLS\.(\w+)\]:\s*defineChatSessionFunction/g;
   const found: ToolSource[] = [];
-  for (const file of files) {
+  for (const file of allFiles) {
     const text = await readFile(join(CORE, file), "utf8");
     const marks = [...text.matchAll(key)];
     marks.forEach((mark, index) => {

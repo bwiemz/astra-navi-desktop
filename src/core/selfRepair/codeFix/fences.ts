@@ -42,12 +42,14 @@ export const FENCES: {
     // Permissions and approval.
     "src/core/permissions.ts",
     "src/core/agentTools.ts",
+    "src/core/agentTools/**",
     "src/core/a2aPolicyEngine.ts",
     "src/core/riskRules/**",
     "src/core/missions.ts",
     "src/core/missionInbox.ts",
     "src/core/missionLease.ts",
     "src/core/station*.ts",
+    "src/core/stationPageScript/**",
     "src/shared/missionInbox.ts",
     // What she says is true.
     "src/core/claims.ts",
@@ -87,6 +89,7 @@ export const FENCES: {
     "src/core/desktopTools.ts",
     "src/core/desktopActions.ts",
     "src/core/sight.ts",
+    "src/core/sight/**",
     "src/core/operateRules.ts",
     "src/core/handsTools.ts",
     "src/core/shadowIfc.ts",
