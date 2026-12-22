@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { stationPage } from "../src/core/stationPage.ts";
@@ -2658,8 +2658,17 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
   });
 
   it("renders Phase 2 Hybrid Recovery cards text-safely (0 innerHTML), handles 401 fresh-biometric step-up, and disables pcOnly cards", async () => {
-    const scriptSrc = await readFile(join(process.cwd(), "src", "core", "stationPageScript.ts"), "utf8");
-    expect(scriptSrc).not.toContain("innerHTML");
+    const scriptDir = join(process.cwd(), "src", "core", "stationPageScript");
+    const scriptFiles = [
+      join(process.cwd(), "src", "core", "stationPageScript.ts"),
+      ...(await readdir(scriptDir))
+        .filter((name) => name.endsWith(".ts"))
+        .map((name) => join(scriptDir, name)),
+    ];
+    for (const file of scriptFiles) {
+      const scriptSrc = await readFile(file, "utf8");
+      expect(scriptSrc, file).not.toContain("innerHTML");
+    }
 
     const page = openPage({ paired: true });
     let stepUpPrompts = 0;

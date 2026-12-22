@@ -293,8 +293,19 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       "src/core/visionSidecar.ts",
     ];
     for (const rel of checkedSources) {
-      const content = readFileSync(join(REPO_ROOT, rel), "utf8");
-      expect(content.match(mlImportRe), `${rel} must not statically import ML/image runtimes`).toBeNull();
+      const siblingDir = join(REPO_ROOT, rel.replace(/\.ts$/, ""));
+      const files = [
+        rel,
+        ...(existsSync(siblingDir)
+          ? readdirSync(siblingDir)
+              .filter((name) => name.endsWith(".ts"))
+              .map((name) => `${rel.replace(/\.ts$/, "")}/${name}`)
+          : []),
+      ];
+      for (const fileRel of files) {
+        const content = readFileSync(join(REPO_ROOT, fileRel), "utf8");
+        expect(content.match(mlImportRe), `${fileRel} must not statically import ML/image runtimes`).toBeNull();
+      }
     }
 
     for (const dirRel of ["out/main", "out/chunks"]) {

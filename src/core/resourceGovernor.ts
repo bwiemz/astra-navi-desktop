@@ -1,6 +1,47 @@
 import { totalmem } from "node:os";
 import type { HardwareProfile } from "./hardwareTuner.ts";
-import type { BrainModel, DedicatedVisionModel } from "./models.ts";
+import {
+  CO_WORKING_TILED_DETECTOR_WORKLOAD,
+  DEFAULT_SENTINEL_WORKLOADS,
+  evaluateCoWorkingVisionGateImpl,
+} from "./resourceGovernor/coWorkingGate.ts";
+import { OnnxRuntimePool } from "./resourceGovernor/onnxPool.ts";
+import {
+  computeCpuRamCapBytes,
+  computeOnnxPoolRamBudgetBytes,
+  DEFAULT_IDLE_SWEEP_INTERVAL_MS,
+  DEFAULT_ONNX_IDLE_EVICT_MS,
+  DEFAULT_WASM_MEMORY_CAP_BYTES,
+  evaluateQwen3OmniThinkerTierPolicy,
+  GIB,
+  MIB,
+  REFLEX_DEFAULT_BRAIN_DEFERRAL_MS,
+  REFLEX_MAX_BRAIN_DEFERRAL_MS,
+  resolveVramBudgetTierId,
+  VRAM_TIER_PROFILES,
+} from "./resourceGovernor/tierProfiles.ts";
+import type {
+  CoWorkingVisionGateDecision,
+  CoWorkingVisionGateRequest,
+  InternalResourceSlot,
+  Qwen3OmniThinkerTierPolicy,
+  ReflexResourceStatusSnapshot,
+  ReflexSlotArbitrationDecision,
+  ReflexSlotArbitrationRequest,
+  ResourceAllocationDecision,
+  ResourceAllocationRequest,
+  ResourceGovernorOptions,
+  ResourceGovernorProfileRecommendation,
+  ResourceGovernorSnapshot,
+  ResourceSlotRegistration,
+  StageYieldMode,
+  StageYieldRequest,
+  StageYieldResult,
+  VisionSpawnArbitrationDecision,
+  VisionSpawnArbitrationRequest,
+  VramBudgetProfileSetting,
+  VramTierBudgetProfile,
+} from "./resourceGovernor/types.ts";
 import {
   SentinelPlane,
   Tier1SentinelPlane,
@@ -12,9 +53,7 @@ import {
 import {
   ThermalVramPolicyEvaluator,
   type ThermalVramPolicyDirective,
-  type ThermalVramPolicyThresholds,
   type ThermalVramSnapshot,
-  type ThermalVramState,
 } from "./thermalVramArbiter.ts";
 
 export {
@@ -25,6 +64,61 @@ export {
   type SentinelWorkloadSpec,
   type Tier1SentinelStatusSnapshot,
 };
+
+export type {
+  CoWorkingFollowUpKind,
+  CoWorkingVisionGateDecision,
+  CoWorkingVisionGateRequest,
+  OnnxExecutionProvider,
+  OnnxPoolBudgetDecision,
+  OnnxPoolOwnerKind,
+  OnnxPoolRegistration,
+  OnnxPoolSessionEntry,
+  OnnxPoolSessionSnapshot,
+  OnnxRuntimePoolOptions,
+  Qwen3OmniThinkerTierPolicy,
+  ReflexResourceStatusSnapshot,
+  ReflexSlotArbitrationDecision,
+  ReflexSlotArbitrationRequest,
+  ResourceAllocationDecision,
+  ResourceAllocationRequest,
+  ResourceGovernorOptions,
+  ResourceGovernorProfileRecommendation,
+  ResourceGovernorSnapshot,
+  ResourceGovernorTelemetryTruth,
+  ResourceSlotKind,
+  ResourceSlotRegistration,
+  ResourceSlotSnapshot,
+  StageYieldMode,
+  StageYieldRequest,
+  StageYieldResult,
+  VisionSpawnArbitrationDecision,
+  VisionSpawnArbitrationRequest,
+  VramBudgetProfileSetting,
+  VramBudgetTierId,
+  VramTierBudgetProfile,
+} from "./resourceGovernor/types.ts";
+
+export {
+  computeCpuRamCapBytes,
+  computeOnnxPoolRamBudgetBytes,
+  DEFAULT_IDLE_SWEEP_INTERVAL_MS,
+  DEFAULT_ONNX_IDLE_EVICT_MS,
+  DEFAULT_WASM_MEMORY_CAP_BYTES,
+  evaluateQwen3OmniThinkerTierPolicy,
+  GIB,
+  MIB,
+  ONNX_POOL_RAM_BUDGET_16GB_HOST_BYTES,
+  ONNX_POOL_RAM_BUDGET_32GB_HOST_BYTES,
+  ONNX_POOL_RAM_BUDGET_8GB_HOST_BYTES,
+  ONNX_POOL_RAM_BUDGET_LARGE_HOST_BYTES,
+  REFLEX_DEFAULT_BRAIN_DEFERRAL_MS,
+  REFLEX_MAX_BRAIN_DEFERRAL_MS,
+  resolveVramBudgetTierId,
+  VRAM_TIER_PROFILES,
+} from "./resourceGovernor/tierProfiles.ts";
+
+export { OnnxRuntimePool } from "./resourceGovernor/onnxPool.ts";
 
 /**
  * Unified GPU VRAM + CPU System RAM Resource Governor & Shared ONNX Pool.
@@ -41,1163 +135,12 @@ export {
  * for **8 GB**, **12 GB**, **24 GB**, **32 GB**, and **enterprise (48–192 GB+)**.
  */
 
-export const GIB = 1024 ** 3;
-export const MIB = 1024 ** 2;
-
-/** Default idle eviction window for pooled ONNX runtime sessions (5 minutes = 300_000 ms). */
-export const DEFAULT_ONNX_IDLE_EVICT_MS = 300_000;
-
-/** Hard ONNX pool RAM ceiling on `<= 8 GB` host RAM machines (768 MiB). */
-export const ONNX_POOL_RAM_BUDGET_8GB_HOST_BYTES = 768 * MIB;
-/** Hard ONNX pool RAM ceiling on `<= 16 GB` host RAM machines (1,024 MiB). */
-export const ONNX_POOL_RAM_BUDGET_16GB_HOST_BYTES = 1024 * MIB;
-/** Hard ONNX pool RAM ceiling on `<= 32 GB` host RAM machines (2,048 MiB). */
-export const ONNX_POOL_RAM_BUDGET_32GB_HOST_BYTES = 2048 * MIB;
-/** Hard ONNX pool RAM ceiling on `> 32 GB` host RAM machines (4,096 MiB). */
-export const ONNX_POOL_RAM_BUDGET_LARGE_HOST_BYTES = 4096 * MIB;
-
-/**
- * Computes the hard total CPU RAM ceiling for `ResourceGovernor.onnxPool` scaled cleanly by host RAM:
- * - `<= 8 GiB` host RAM  -> `768 MiB`
- * - `<= 16 GiB` host RAM -> `1,024 MiB`
- * - `<= 32 GiB` host RAM -> `2,048 MiB`
- * - `> 32 GiB` host RAM  -> `4,096 MiB`
- */
-export function computeOnnxPoolRamBudgetBytes(
-  systemRamBytes: number = totalmem(),
-  overrideBytes?: number,
-): number {
-  if (typeof overrideBytes === "number" && Number.isFinite(overrideBytes) && overrideBytes > 0) {
-    return Math.max(128 * MIB, Math.round(overrideBytes));
-  }
-  const safeRam =
-    Number.isFinite(systemRamBytes) && systemRamBytes > 0 ? systemRamBytes : 16 * GIB;
-  if (safeRam <= 8 * GIB) return ONNX_POOL_RAM_BUDGET_8GB_HOST_BYTES;
-  if (safeRam <= 16 * GIB) return ONNX_POOL_RAM_BUDGET_16GB_HOST_BYTES;
-  if (safeRam <= 32 * GIB) return ONNX_POOL_RAM_BUDGET_32GB_HOST_BYTES;
-  return ONNX_POOL_RAM_BUDGET_LARGE_HOST_BYTES;
-}
-
-/** Default periodic sweep interval when the idle eviction scheduler is running. */
-export const DEFAULT_IDLE_SWEEP_INTERVAL_MS = 30_000;
-
-/** Supported explicit GPU VRAM budget tiers. */
-export type VramBudgetTierId = "8gb" | "12gb" | "16gb" | "24gb" | "32gb" | "enterprise";
-
-/** Config setting value allowing automatic detection or explicit tier pinning. */
-export type VramBudgetProfileSetting = "auto" | VramBudgetTierId;
-
-/** Default per-invocation WebAssembly linear memory ceiling (`R-2`, 256 MiB). */
-export const DEFAULT_WASM_MEMORY_CAP_BYTES = 256 * MIB;
-
 /** Phase v7.5 hard ceiling on combined extra GPU VRAM for System-0 + System-1 reflex slots (1.65 GiB). */
 export const REFLEX_MAX_EXTRA_VRAM_BYTES = Math.round(1.65 * GIB);
 /** Phase v9.3 Track 1 hard ceiling on 3D Room Digital Twin (`Clio` + `SpatialLM-Qwen-0.5B`) GPU VRAM (`< 1.5 GB`). */
 export const ROOM_TWIN_MAX_VRAM_BYTES = 1_500_000_000;
 /** Phase v9.3 Track 1 hard ceiling on 3D Room Digital Twin host RAM (`< 2.0 GB`). */
 export const ROOM_TWIN_MAX_RAM_BYTES = 2_000_000_000;
-/** Default bounded cooperative Brain prefill deferral window during active reflex bursts (ms). */
-export const REFLEX_DEFAULT_BRAIN_DEFERRAL_MS = 1_500;
-export const REFLEX_MAX_BRAIN_DEFERRAL_MS = 5_000;
-
-/** Managed resource slot categories arbitrated by `ResourceGovernor`. */
-export type ResourceSlotKind =
-  | "llm"
-  | "vision"
-  | "stage"
-  | "embedder"
-  | "voice"
-  | "onnx"
-  | "wasm"
-  | "reflex"
-  | "room_twin";
-
-/** Stage GPU-yield mode requested when VRAM headroom gets tight. */
-export type StageYieldMode = "none" | "0fps-pause" | "2d-fallback";
-
-/** Execution provider used by a pooled ONNX runtime session. */
-export type OnnxExecutionProvider = "cpu" | "cuda" | "dml" | "coreml" | "webgpu";
-
-/** Per-tier GPU VRAM + CPU RAM budget profile. */
-export interface VramTierBudgetProfile {
-  tier: VramBudgetTierId;
-  label: string;
-  /** True for the 16 GB VRAM primary consumer desktop target. */
-  primaryTarget: boolean;
-  /** Nominal discrete GPU VRAM capacity in GiB represented by this tier. */
-  nominalVramGb: number;
-  /** Recommended built-in brain tier for `"auto"` selection on this GPU class. */
-  recommendedBrainTier: BrainModel["id"];
-  /** Recommended rolling catalog preset ID for this GPU class. */
-  recommendedBrainPresetId: string;
-  /** Expected VRAM footprint of the recommended LLM (weights + Q8_0 KV) in GiB. */
-  llmBudgetGb: number;
-  /** Expected OS compositor + Electron + Babylon.js 3D stage VRAM in GiB. */
-  osAndStageNominalGb: number;
-  /** Expected OS + Stage VRAM after invoking `onStageYield` (2D / 0-FPS fallback) in GiB. */
-  osAndStageYieldedGb: number;
-  /** Recommended dedicated vision sidecar model for this VRAM tier. */
-  visionModelId: DedicatedVisionModel["id"];
-  /** Expected VRAM footprint of the recommended vision sidecar in GiB. */
-  visionBudgetGb: number;
-  /**
-   * Minimum free GPU VRAM (GiB) required before launching the vision sidecar on GPU (`-ngl 99`);
-   * below this threshold the governor forces CPU offload (`-ngl 0`).
-   */
-  visionMinFreeGpuVramGb: number;
-  /** Whether optional GPU TTS (e.g. Qwen3-TTS) may allocate GPU VRAM on this tier. */
-  allowGpuTts: boolean;
-  /** Reserved GPU headroom for optional GPU TTS when enabled (0 when TTS is CPU-only). */
-  gpuTtsHeadroomGb: number;
-  /** Estimated combined steady-state peak VRAM across active GPU slots in GiB. */
-  estimatedPeakVramGb: number;
-  /** Recommended default context window in tokens for this tier. */
-  recommendedContextSize: number;
-  /** Whether Q8_0 KV cache quantization should be enabled by default on this tier. */
-  recommendedLeanKv: boolean;
-  /** Whether a tiny speculative draft model may co-reside in spare VRAM. */
-  allowSpeculativeDraft: boolean;
-  /** Human-readable summary of how the VRAM budget is partitioned. */
-  summary: string;
-}
-
-/**
- * Canonical GPU VRAM tier budgets.
- * - 8 GB:  `4B Q4_K_M` (3.8 GiB) + OS/Stage (1.8 -> 1.0 GiB yielded) + `0.8B` Vision GPU only if
- *          `freeVram >= 1.8 GiB` else `-ngl 0`; TTS strictly CPU-only.
- * - 12 GB: `9B Q4_K_M` (6.0 GiB) + OS/Stage (2.0 GiB) + `2B` Vision (2.3 GiB); TTS CPU-only.
- * - 16 GB (PRIMARY TARGET): `9B Q4_K_M` (6.0 GiB) + OS/Stage (2.0 GiB) + `2B` Vision (2.3 GiB) +
- *          optional GPU TTS headroom (~2.3 GiB) = ~12.6 GiB.
- * - 24 GB: `27B Q4_K_M` (~18.0 GiB w/ hybrid Q8_0 KV) + OS/Stage (2.0 GiB) + `2B` Vision (2.3 GiB).
- * - 32 GB: `27B Q4_K_M` or `35B-A3B` MoE (~22.5 GiB) + OS/Stage (2.0 GiB) + `2B` Vision (2.3 GiB) +
- *          optional GPU TTS headroom (~2.3 GiB).
- * - Enterprise (48–192 GB+): `122B-A10B` MoE / BYO HuggingFace GGUF + full Vision & GPU TTS.
- */
-export const VRAM_TIER_PROFILES: Readonly<Record<VramBudgetTierId, VramTierBudgetProfile>> = {
-  "8gb": {
-    tier: "8gb",
-    label: "8 GB VRAM (Compact — 4B Q4_K_M + CPU TTS)",
-    primaryTarget: false,
-    nominalVramGb: 8,
-    recommendedBrainTier: "small",
-    recommendedBrainPresetId: "qwen3.5-4b",
-    llmBudgetGb: 3.8,
-    osAndStageNominalGb: 1.8,
-    osAndStageYieldedGb: 1.0,
-    visionModelId: "qwen3.5-0.8b-vl",
-    visionBudgetGb: 1.5,
-    visionMinFreeGpuVramGb: 1.8,
-    allowGpuTts: false,
-    gpuTtsHeadroomGb: 0,
-    estimatedPeakVramGb: 6.3,
-    recommendedContextSize: 8_192,
-    recommendedLeanKv: true,
-    allowSpeculativeDraft: false,
-    summary:
-      "4B Q4_K_M (3.8 GiB) + OS/Stage (1.5–2.0 GiB, yields to ~1.0 GiB) + 0.8B Vision on GPU only if free VRAM >= 1.8 GiB else CPU (-ngl 0); TTS CPU-only.",
-  },
-  "12gb": {
-    tier: "12gb",
-    label: "12 GB VRAM (Balanced — 9B Q4_K_M + 2B Vision + CPU TTS)",
-    primaryTarget: false,
-    nominalVramGb: 12,
-    recommendedBrainTier: "standard",
-    recommendedBrainPresetId: "qwen3.5-9b",
-    llmBudgetGb: 6.0,
-    osAndStageNominalGb: 2.0,
-    osAndStageYieldedGb: 1.0,
-    visionModelId: "qwen3.5-2b-vl",
-    visionBudgetGb: 2.3,
-    visionMinFreeGpuVramGb: 2.5,
-    allowGpuTts: false,
-    gpuTtsHeadroomGb: 0,
-    estimatedPeakVramGb: 10.3,
-    recommendedContextSize: 16_384,
-    recommendedLeanKv: true,
-    allowSpeculativeDraft: false,
-    summary:
-      "9B Q4_K_M (6.0 GiB) + OS/Stage (2.0 GiB) + 2B Vision (2.3 GiB) = ~10.3 GiB; TTS CPU-only.",
-  },
-  "16gb": {
-    tier: "16gb",
-    label: "16 GB VRAM (Primary Target — 9B Q4_K_M + 2B Vision + GPU TTS Headroom)",
-    primaryTarget: true,
-    nominalVramGb: 16,
-    recommendedBrainTier: "standard",
-    recommendedBrainPresetId: "qwen3.5-9b",
-    llmBudgetGb: 6.0,
-    osAndStageNominalGb: 2.0,
-    osAndStageYieldedGb: 1.0,
-    visionModelId: "qwen3.5-2b-vl",
-    visionBudgetGb: 2.3,
-    visionMinFreeGpuVramGb: 2.3,
-    allowGpuTts: true,
-    gpuTtsHeadroomGb: 2.3,
-    estimatedPeakVramGb: 12.6,
-    recommendedContextSize: 16_384,
-    recommendedLeanKv: true,
-    allowSpeculativeDraft: true,
-    summary:
-      "Primary 16 GB target: 9B Q4_K_M (6.0 GiB) + OS/Stage (2.0 GiB) + 2B Vision (2.3 GiB) + optional GPU TTS headroom (2.3 GiB) = ~12.6 GiB.",
-  },
-  "24gb": {
-    tier: "24gb",
-    label: "24 GB VRAM (High — 27B Q4_K_M + 2B Vision)",
-    primaryTarget: false,
-    nominalVramGb: 24,
-    recommendedBrainTier: "large",
-    recommendedBrainPresetId: "qwen3.8-27b",
-    llmBudgetGb: 18.0,
-    osAndStageNominalGb: 2.0,
-    osAndStageYieldedGb: 1.0,
-    visionModelId: "qwen3.5-2b-vl",
-    visionBudgetGb: 2.3,
-    visionMinFreeGpuVramGb: 2.3,
-    allowGpuTts: true,
-    gpuTtsHeadroomGb: 1.5,
-    estimatedPeakVramGb: 22.3,
-    recommendedContextSize: 32_768,
-    recommendedLeanKv: true,
-    allowSpeculativeDraft: true,
-    summary:
-      "27B Q4_K_M (~18.0 GiB with hybrid Q8_0 KV) + OS/Stage (2.0 GiB) + 2B Vision (2.3 GiB) = ~22.3 GiB; stage yields when GPU TTS & Vision coincide.",
-  },
-  "32gb": {
-    tier: "32gb",
-    label: "32 GB VRAM (Workstation — 27B / 35B-A3B MoE + 2B Vision + GPU TTS)",
-    primaryTarget: false,
-    nominalVramGb: 32,
-    recommendedBrainTier: "large",
-    recommendedBrainPresetId: "qwen3.5-35b-a3b-moe",
-    llmBudgetGb: 22.5,
-    osAndStageNominalGb: 2.0,
-    osAndStageYieldedGb: 1.0,
-    visionModelId: "qwen3.5-2b-vl",
-    visionBudgetGb: 2.3,
-    visionMinFreeGpuVramGb: 2.3,
-    allowGpuTts: true,
-    gpuTtsHeadroomGb: 2.3,
-    estimatedPeakVramGb: 29.1,
-    recommendedContextSize: 32_768,
-    recommendedLeanKv: true,
-    allowSpeculativeDraft: true,
-    summary:
-      "35B-A3B MoE / 27B Q4_K_M (~22.5 GiB) + OS/Stage (2.0 GiB) + 2B Vision (2.3 GiB) + GPU TTS (2.3 GiB) = ~29.1 GiB.",
-  },
-  enterprise: {
-    tier: "enterprise",
-    label: "48–192 GB+ VRAM (Enterprise — 122B MoE / BYO HuggingFace GGUF)",
-    primaryTarget: false,
-    nominalVramGb: 64,
-    recommendedBrainTier: "xl",
-    recommendedBrainPresetId: "qwen3.5-122b-a10b-moe",
-    llmBudgetGb: 48.0,
-    osAndStageNominalGb: 2.5,
-    osAndStageYieldedGb: 1.2,
-    visionModelId: "qwen3.5-2b-vl",
-    visionBudgetGb: 2.3,
-    visionMinFreeGpuVramGb: 2.3,
-    allowGpuTts: true,
-    gpuTtsHeadroomGb: 2.5,
-    estimatedPeakVramGb: 55.3,
-    recommendedContextSize: 32_768,
-    recommendedLeanKv: false,
-    allowSpeculativeDraft: true,
-    summary:
-      "Enterprise 48–192 GB+ VRAM: 122B-A10B MoE or custom BYO HuggingFace GGUF + 2B Vision + GPU TTS with full headroom.",
-  },
-};
-
-/**
- * Tier policy evaluation for opt-in `Qwen3-Omni-30B-A3B-Thinker` (`P6-1` / `VO-8b`).
- * - `<= 16 GB` VRAM: strictly refused locally (recommend `Gemma 4 E4B` swap-in or BYO pinned-mTLS LAN `vLLM-Omni`).
- * - `24 GB` VRAM: requires `>= 32 GB` host RAM + `--n-cpu-moe 6..8` + 0-VRAM CPU TTS (`~21.5 GiB` peak VRAM, Talker disabled).
- * - `32 GB` VRAM: full GPU (`--n-cpu-moe 0`) + optional `Qwen3-TTS-0.6B` decoupled TTS (`~25.7–26.7 GiB` peak VRAM, Talker strictly disabled on `<= 32 GB`).
- */
-export interface Qwen3OmniThinkerTierPolicy {
-  allowed: boolean;
-  tier: VramBudgetTierId;
-  mode: "refused" | "moe-cpu-spill" | "full-gpu" | "full-gpu-enterprise";
-  code: "ALLOWED" | "INSUFFICIENT_VRAM" | "INSUFFICIENT_HOST_RAM";
-  recommendedNCpuMoe: number;
-  minNCpuMoe: number;
-  maxNCpuMoe: number;
-  minRequiredHostRamGb: number;
-  talkerAllowed: false;
-  ttsPolicy: "refused" | "cpu-only-0-vram" | "optional-qwen3-tts-0.6b-decoupled";
-  estimatedPeakVramGb: number;
-  recommendedAlternatives: readonly ("gemma-4-e4b-omni" | "vllm-omni")[];
-  reason: string;
-}
-
-export function evaluateQwen3OmniThinkerTierPolicy(input: {
-  totalVramBytes: number;
-  systemRamBytes?: number;
-  vramOverride?: VramBudgetProfileSetting;
-  wantGpuTts?: boolean;
-}): Qwen3OmniThinkerTierPolicy {
-  const tier = resolveVramBudgetTierId(input.totalVramBytes, input.vramOverride ?? "auto");
-  const safeRamBytes =
-    typeof input.systemRamBytes === "number" &&
-    Number.isFinite(input.systemRamBytes) &&
-    input.systemRamBytes > 0
-      ? input.systemRamBytes
-      : totalmem();
-  const hostRamGb = Number((safeRamBytes / GIB).toFixed(2));
-
-  if (tier === "8gb" || tier === "12gb" || tier === "16gb") {
-    return {
-      allowed: false,
-      tier,
-      mode: "refused",
-      code: "INSUFFICIENT_VRAM",
-      recommendedNCpuMoe: 0,
-      minNCpuMoe: 0,
-      maxNCpuMoe: 0,
-      minRequiredHostRamGb: 32,
-      talkerAllowed: false,
-      ttsPolicy: "refused",
-      estimatedPeakVramGb: 0,
-      recommendedAlternatives: ["gemma-4-e4b-omni", "vllm-omni"],
-      reason: `Refused local Qwen3-Omni-30B-A3B-Thinker on ${tier} VRAM tier (<= 16 GB VRAM); use Apache-2.0 Gemma 4 E4B single-process swap-in or BYO Enterprise pinned-mTLS LAN vLLM-Omni instead.`,
-    };
-  }
-
-  if (tier === "24gb") {
-    // Allow minor firmware-reserved rounding (31.0 GiB on a 32 GB host) while blocking 16 GB & 24 GB hosts.
-    if (hostRamGb < 31.0) {
-      return {
-        allowed: false,
-        tier,
-        mode: "refused",
-        code: "INSUFFICIENT_HOST_RAM",
-        recommendedNCpuMoe: 7,
-        minNCpuMoe: 6,
-        maxNCpuMoe: 8,
-        minRequiredHostRamGb: 32,
-        talkerAllowed: false,
-        ttsPolicy: "cpu-only-0-vram",
-        estimatedPeakVramGb: 21.5,
-        recommendedAlternatives: ["gemma-4-e4b-omni", "vllm-omni"],
-        reason: `Refused Qwen3-Omni-30B-A3B-Thinker on 24 GB VRAM with ${hostRamGb.toFixed(1)} GiB host RAM: requires >= 32 GB host RAM for safe --n-cpu-moe 6..8 MoE expert spill without swap thrashing.`,
-      };
-    }
-    return {
-      allowed: true,
-      tier,
-      mode: "moe-cpu-spill",
-      code: "ALLOWED",
-      recommendedNCpuMoe: 7,
-      minNCpuMoe: 6,
-      maxNCpuMoe: 8,
-      minRequiredHostRamGb: 32,
-      talkerAllowed: false,
-      ttsPolicy: "cpu-only-0-vram",
-      estimatedPeakVramGb: 21.5,
-      recommendedAlternatives: ["gemma-4-e4b-omni", "vllm-omni"],
-      reason:
-        "24 GB VRAM + >= 32 GB host RAM: Qwen3-Omni-30B-A3B-Thinker approved with --n-cpu-moe 6..8 and 0-VRAM CPU TTS (~21.5 GiB peak VRAM; Talker strictly disabled).",
-    };
-  }
-
-  if (tier === "32gb") {
-    const peakGb = input.wantGpuTts ? 26.7 : 25.7;
-    return {
-      allowed: true,
-      tier,
-      mode: "full-gpu",
-      code: "ALLOWED",
-      recommendedNCpuMoe: 0,
-      minNCpuMoe: 0,
-      maxNCpuMoe: 0,
-      minRequiredHostRamGb: 16,
-      talkerAllowed: false,
-      ttsPolicy: "optional-qwen3-tts-0.6b-decoupled",
-      estimatedPeakVramGb: peakGb,
-      recommendedAlternatives: ["vllm-omni"],
-      reason: `32 GB VRAM: Qwen3-Omni-30B-A3B-Thinker approved full-GPU (--n-cpu-moe 0) with decoupled TTS (${input.wantGpuTts ? "optional Qwen3-TTS-0.6B GPU" : "CPU TTS"}, ~${peakGb.toFixed(1)} GiB peak VRAM; Talker strictly disabled on <= 32 GB).`,
-    };
-  }
-
-  const enterprisePeakGb = input.wantGpuTts ? 26.7 : 25.7;
-  return {
-    allowed: true,
-    tier,
-    mode: "full-gpu-enterprise",
-    code: "ALLOWED",
-    recommendedNCpuMoe: 0,
-    minNCpuMoe: 0,
-    maxNCpuMoe: 0,
-    minRequiredHostRamGb: 16,
-    talkerAllowed: false,
-    ttsPolicy: "optional-qwen3-tts-0.6b-decoupled",
-    estimatedPeakVramGb: enterprisePeakGb,
-    recommendedAlternatives: ["vllm-omni"],
-    reason:
-      "Enterprise (>= 48 GB VRAM): Qwen3-Omni-30B-A3B-Thinker approved full-GPU (--n-cpu-moe 0) with decoupled TTS locally; use BYO pinned-mTLS LAN vLLM-Omni for optional >= 48 GB remote Talker audio-out.",
-  };
-}
-
-/**
- * Resolves the active `VramBudgetTierId` from total GPU VRAM bytes and an optional explicit
- * user override (`config.hardware.vramBudgetProfile`).
- */
-export function resolveVramBudgetTierId(
-  totalVramBytes: number | null | undefined,
-  override: VramBudgetProfileSetting = "auto",
-): VramBudgetTierId {
-  if (override !== "auto" && override in VRAM_TIER_PROFILES) {
-    return override;
-  }
-  const vramGb = (totalVramBytes ?? 0) / GIB;
-  if (vramGb >= 48) return "enterprise";
-  if (vramGb >= 30) return "32gb";
-  if (vramGb >= 22) return "24gb";
-  if (vramGb >= 14) return "16gb";
-  if (vramGb >= 10) return "12gb";
-  return "8gb";
-}
-
-/**
- * Computes the host CPU System RAM RSS cap in bytes.
- * Enforces `<= 8 GiB` RSS cap on 16 GB hosts (and `<= 50%` of RAM on smaller hosts) so Astra
- * never triggers OS swap thrashing alongside a browser or IDE, while scaling cleanly on
- * 32–256 GB workstations/enterprise hosts.
- */
-export function computeCpuRamCapBytes(systemRamBytes: number, overrideMb = 0): number {
-  const safeSystemRam =
-    Number.isFinite(systemRamBytes) && systemRamBytes > 0 ? systemRamBytes : 16 * GIB;
-  if (Number.isFinite(overrideMb) && overrideMb > 0) {
-    const requested = Math.trunc(overrideMb) * MIB;
-    const hardMax = Math.round(safeSystemRam * 0.85);
-    return Math.max(1024 * MIB, Math.min(requested, hardMax));
-  }
-  if (safeSystemRam <= 16 * GIB) {
-    return Math.min(8 * GIB, Math.round(safeSystemRam * 0.5));
-  }
-  if (safeSystemRam <= 32 * GIB) {
-    return Math.min(16 * GIB, Math.round(safeSystemRam * 0.5));
-  }
-  return Math.round(safeSystemRam * 0.55);
-}
-
-// --- Shared ONNX Runtime Pool & Idle Eviction Scheduler ------------------
-
-/** Logical owner subsystem categories tracked in `ResourceGovernor.onnxPool`. */
-export type OnnxPoolOwnerKind =
-  | "embedder"
-  | "sight"
-  | "ocr"
-  | "transcriber"
-  | "liveSubtitles"
-  | "voice"
-  | "listener"
-  | "other";
-
-export interface OnnxPoolSessionEntry {
-  /** Stable slot identifier (e.g. `"embedder"`, `"sight:florence2"`, `"ocr:ppocrv4"`, `"transcriber:whisper"`, `"liveSubtitles:vad"`, `"voice:kokoro"`, `"listener:moonshine"`). */
-  id: string;
-  /** Human-readable label for diagnostics and Settings telemetry. */
-  label: string;
-  /** Execution provider hosting this session. */
-  executionProvider: OnnxExecutionProvider;
-  /** Estimated host CPU RAM footprint in bytes. */
-  estimatedRamBytes: number;
-  /** Estimated GPU VRAM footprint in bytes (0 for CPU-only sessions). */
-  estimatedVramBytes?: number;
-  /** Custom idle eviction timeout in ms (defaults to pool default, 300_000 ms). */
-  idleEvictMs?: number;
-  /** Lower priority sessions are evicted first when tie-breaking LRU pressure eviction (default 10). */
-  priority?: number;
-  /** Optional owner subsystem tag for diagnostics and cross-module registration parity. */
-  owner?: OnnxPoolOwnerKind;
-  /** Disposes the underlying ONNX Runtime session / transformers.js pipeline. */
-  dispose: () => Promise<void> | void;
-}
-
-/**
- * Canonical registration contract exported for every ONNX-backed subsystem (`embedder`, `sight`,
- * `ocr`, `transcriber`, `liveSubtitles`, and voice modules `OnnxVoice` & `Listener`):
- *
- * 1. Call `await governor.onnxPool.prepareAllocation(reg)` BEFORE allocating a new ONNX session
- *    so LRU / idle pressure eviction reclaims RAM first and peak RSS never spikes over cap.
- * 2. Call `governor.onnxPool.register(reg)` once the session is instantiated (or use
- *    `await governor.onnxPool.registerWithBudget(reg)` when registering an existing session).
- * 3. Guard inference with `acquire(id)` / `release(id)` (or `withLease(id, fn)`).
- * 4. Call `governor.onnxPool.unregister(id)` inside `rest()` / `dispose()`.
- */
-export interface OnnxPoolRegistration extends OnnxPoolSessionEntry {
-  owner: OnnxPoolOwnerKind;
-}
-
-export interface OnnxPoolBudgetDecision {
-  granted: boolean;
-  evictedIds: string[];
-  freedBytes: number;
-  projectedRamBytes: number;
-  maxRamBytes: number;
-  reason: string;
-}
-
-export interface OnnxPoolSessionSnapshot {
-  id: string;
-  label: string;
-  owner?: OnnxPoolOwnerKind;
-  executionProvider: OnnxExecutionProvider;
-  estimatedRamBytes: number;
-  estimatedVramBytes: number;
-  idleEvictMs: number;
-  priority: number;
-  activeUsers: number;
-  registeredAt: number;
-  lastUsedAt: number;
-}
-
-interface InternalOnnxSession {
-  id: string;
-  label: string;
-  owner: OnnxPoolOwnerKind;
-  executionProvider: OnnxExecutionProvider;
-  estimatedRamBytes: number;
-  estimatedVramBytes: number;
-  idleEvictMs: number;
-  priority: number;
-  activeUsers: number;
-  registeredAt: number;
-  lastUsedAt: number;
-  dispose: () => Promise<void> | void;
-  evicting: boolean;
-}
-
-export interface OnnxRuntimePoolOptions {
-  /** Default idle timeout before calling `dispose()` on an unused session (default 300_000 ms). */
-  defaultIdleEvictMs?: number;
-  /** Sweep interval when the background timer is started (default 30s). */
-  sweepIntervalMs?: number;
-  /**
-   * Hard total CPU RAM budget in bytes (static number or live getter).
-   * Defaults to `computeOnnxPoolRamBudgetBytes(totalmem())`: `768 MiB` on `<= 8 GB` hosts,
-   * `1,024 MiB` on `<= 16 GB` hosts, `2,048 MiB` on `<= 32 GB`, `4,096 MiB` above.
-   */
-  maxRamBytes?: number | (() => number);
-  /** Injectable clock for deterministic testing (default `Date.now`). */
-  now?: () => number;
-  /** Optional listener notified whenever a session is evicted or disposed. */
-  onEvict?: (event: { id: string; reason: "idle" | "ram-pressure" | "vram-pressure" | "dispose" }) => void;
-}
-
-/**
- * Shared ONNX runtime session pool tracker + hard RAM cap + LRU idle eviction scheduler
- * (`idleEvictMs = 300_000`). Prevents `LocalEmbedder`, `Sight` (Florence-2), `FastOcr`,
- * `ClipTranscriber`, `LiveSubtitles` (Silero VAD), `OnnxVoice`, and `Listener` from accumulating
- * unbounded RSS on 8–16 GB consumer hosts.
- */
-export class OnnxRuntimePool {
-  private readonly sessions = new Map<string, InternalOnnxSession>();
-  private readonly defaultIdleEvictMs: number;
-  private readonly sweepIntervalMs: number;
-  private maxRamBytesSource?: number | (() => number);
-  private readonly now: () => number;
-  private readonly onEvict?: OnnxRuntimePoolOptions["onEvict"];
-  private sweepTimer: NodeJS.Timeout | null = null;
-
-  constructor(options: OnnxRuntimePoolOptions = {}) {
-    this.defaultIdleEvictMs = Math.max(0, options.defaultIdleEvictMs ?? DEFAULT_ONNX_IDLE_EVICT_MS);
-    this.sweepIntervalMs = Math.max(100, options.sweepIntervalMs ?? DEFAULT_IDLE_SWEEP_INTERVAL_MS);
-    this.maxRamBytesSource = options.maxRamBytes;
-    this.now = options.now ?? (() => Date.now());
-    this.onEvict = options.onEvict;
-  }
-
-  /** Returns the active hard CPU RAM budget ceiling for all pooled ONNX sessions combined. */
-  getMaxRamBytes(): number {
-    const raw =
-      typeof this.maxRamBytesSource === "function"
-        ? this.maxRamBytesSource()
-        : this.maxRamBytesSource;
-    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
-      return Math.round(raw);
-    }
-    return computeOnnxPoolRamBudgetBytes(totalmem());
-  }
-
-  /** Updates the hard ONNX pool RAM cap dynamically (e.g. after hardware profile detection). */
-  setMaxRamBytes(limit: number | (() => number) | undefined): void {
-    this.maxRamBytesSource = limit;
-  }
-
-  /** Returns remaining CPU RAM headroom inside the hard ONNX pool ceiling. */
-  remainingRamBytes(): number {
-    return Math.max(0, this.getMaxRamBytes() - this.totalRamBytes());
-  }
-
-  /**
-   * Enforces the hard ONNX pool RAM budget BEFORE allocating a new session:
-   * 1. Evicts expired idle sessions (`now - lastUsedAt >= idleEvictMs`).
-   * 2. If `totalRamBytes() - existing + request.estimatedRamBytes > maxRamBytes`, evicts idle
-   *    (`activeUsers === 0`) sessions in strict LRU order (`lastUsedAt` ascending, tie-breaking by
-   *    lowest priority) until the new session fits cleanly inside the RAM cap.
-   */
-  async prepareAllocation(
-    request: Pick<OnnxPoolSessionEntry, "id" | "estimatedRamBytes"> & { label?: string },
-  ): Promise<OnnxPoolBudgetDecision> {
-    const maxRamBytes = this.getMaxRamBytes();
-    const evictedIds: string[] = [];
-    let freedBytes = 0;
-
-    // 1. Reclaim any sessions past their idle window first.
-    const idleReaped = await this.evictIdle(this.now());
-    evictedIds.push(...idleReaped);
-
-    const requestedBytes = Math.max(0, Math.round(request.estimatedRamBytes));
-    const existingBytes = this.sessions.get(request.id)?.estimatedRamBytes ?? 0;
-    const projectedBefore = Math.max(0, this.totalRamBytes() - existingBytes) + requestedBytes;
-    const overflow = projectedBefore - maxRamBytes;
-
-    // 2. Evict least-recently-used idle sessions until the new allocation fits inside the hard cap.
-    if (overflow > 0) {
-      const pressure = await this.evictForRamPressure(overflow, [request.id], "lru");
-      evictedIds.push(...pressure.evictedIds);
-      freedBytes += pressure.freedBytes;
-    }
-
-    const projectedAfter =
-      Math.max(0, this.totalRamBytes() - (this.sessions.get(request.id)?.estimatedRamBytes ?? 0)) +
-      requestedBytes;
-    const granted = projectedAfter <= maxRamBytes;
-    const label = request.label ?? request.id;
-
-    return {
-      granted,
-      evictedIds,
-      freedBytes,
-      projectedRamBytes: projectedAfter,
-      maxRamBytes,
-      reason: granted
-        ? `ONNX pool budget granted for "${label}" (${Math.round(projectedAfter / MIB)}/${Math.round(maxRamBytes / MIB)} MiB${evictedIds.length > 0 ? `, evicted: ${evictedIds.join(", ")}` : ""}).`
-        : `ONNX pool RAM cap (${Math.round(maxRamBytes / MIB)} MiB) exceeded for "${label}" (projected ${Math.round(projectedAfter / MIB)} MiB; remaining sessions are actively in flight).`,
-    };
-  }
-
-  /** Runs `prepareAllocation()` pressure eviction first, then registers the session entry. */
-  async registerWithBudget(entry: OnnxPoolRegistration): Promise<OnnxPoolBudgetDecision> {
-    const decision = await this.prepareAllocation(entry);
-    this.register(entry);
-    return decision;
-  }
-
-  /** Acquires an in-flight lease on `id` for the duration of `fn()`, always releasing in `finally`. */
-  async withLease<T>(id: string, fn: () => Promise<T>): Promise<T> {
-    const leased = this.acquire(id);
-    try {
-      return await fn();
-    } finally {
-      if (leased) this.release(id);
-    }
-  }
-
-  /** Registers (or refreshes) an active ONNX session in the shared pool. */
-  register(entry: OnnxPoolSessionEntry): void {
-    const ts = this.now();
-    const existing = this.sessions.get(entry.id);
-    this.sessions.set(entry.id, {
-      id: entry.id,
-      label: entry.label,
-      owner: entry.owner ?? existing?.owner ?? "other",
-      executionProvider: entry.executionProvider,
-      estimatedRamBytes: Math.max(0, Math.round(entry.estimatedRamBytes)),
-      estimatedVramBytes: Math.max(0, Math.round(entry.estimatedVramBytes ?? 0)),
-      idleEvictMs: Math.max(0, entry.idleEvictMs ?? this.defaultIdleEvictMs),
-      priority: entry.priority ?? 10,
-      activeUsers: existing?.activeUsers ?? 0,
-      registeredAt: existing?.registeredAt ?? ts,
-      lastUsedAt: ts,
-      dispose: entry.dispose,
-      evicting: false,
-    });
-  }
-
-  /** Removes a session from tracking without calling `dispose()` (used when caller already disposed it). */
-  unregister(id: string): boolean {
-    return this.sessions.delete(id);
-  }
-
-  /** Marks a session as recently used so its idle eviction countdown resets. */
-  touch(id: string): void {
-    const entry = this.sessions.get(id);
-    if (entry) entry.lastUsedAt = this.now();
-  }
-
-  /** Marks a session in-flight so eviction never disposes it mid-inference. */
-  acquire(id: string): boolean {
-    const entry = this.sessions.get(id);
-    if (!entry || entry.evicting) return false;
-    entry.activeUsers += 1;
-    entry.lastUsedAt = this.now();
-    return true;
-  }
-
-  /** Releases an in-flight lease on a session and updates `lastUsedAt`. */
-  release(id: string): void {
-    const entry = this.sessions.get(id);
-    if (!entry) return;
-    entry.activeUsers = Math.max(0, entry.activeUsers - 1);
-    entry.lastUsedAt = this.now();
-  }
-
-  has(id: string): boolean {
-    return this.sessions.has(id);
-  }
-
-  /** Lists snapshots of all currently tracked ONNX sessions. */
-  list(): OnnxPoolSessionSnapshot[] {
-    return [...this.sessions.values()].map((s) => ({
-      id: s.id,
-      label: s.label,
-      owner: s.owner,
-      executionProvider: s.executionProvider,
-      estimatedRamBytes: s.estimatedRamBytes,
-      estimatedVramBytes: s.estimatedVramBytes,
-      idleEvictMs: s.idleEvictMs,
-      priority: s.priority,
-      activeUsers: s.activeUsers,
-      registeredAt: s.registeredAt,
-      lastUsedAt: s.lastUsedAt,
-    }));
-  }
-
-  totalRamBytes(): number {
-    let sum = 0;
-    for (const s of this.sessions.values()) sum += s.estimatedRamBytes;
-    return sum;
-  }
-
-  totalVramBytes(): number {
-    let sum = 0;
-    for (const s of this.sessions.values()) sum += s.estimatedVramBytes;
-    return sum;
-  }
-
-  /** Starts the periodic `unref()`'d idle eviction sweep timer. */
-  startIdleScheduler(sweepIntervalMs = this.sweepIntervalMs): void {
-    this.stopIdleScheduler();
-    const interval = Math.max(50, sweepIntervalMs);
-    this.sweepTimer = setInterval(() => {
-      void this.evictIdle();
-    }, interval);
-    this.sweepTimer.unref();
-  }
-
-  /** Stops the periodic idle eviction sweep timer. */
-  stopIdleScheduler(): void {
-    if (this.sweepTimer) {
-      clearInterval(this.sweepTimer);
-      this.sweepTimer = null;
-    }
-  }
-
-  /** Disposes every idle session whose `now - lastUsedAt >= idleEvictMs` and `activeUsers === 0` (oldest LRU first). */
-  async evictIdle(nowMs = this.now()): Promise<string[]> {
-    const evicted: string[] = [];
-    const candidates = [...this.sessions.values()]
-      .filter(
-        (s) =>
-          !s.evicting &&
-          s.activeUsers === 0 &&
-          s.idleEvictMs > 0 &&
-          nowMs - s.lastUsedAt >= s.idleEvictMs,
-      )
-      .sort((a, b) => a.lastUsedAt - b.lastUsedAt || a.priority - b.priority);
-    for (const entry of candidates) {
-      if (await this.evictEntry(entry, "idle")) {
-        evicted.push(entry.id);
-      }
-    }
-    return evicted;
-  }
-
-  /**
-   * Evicts idle (`activeUsers === 0`) sessions until `bytesToFree` of CPU RAM is reclaimed.
-   * Supports `"priority"` (lowest priority then oldest LRU, default) or `"lru"` (oldest LRU then lowest priority).
-   */
-  async evictForRamPressure(
-    bytesToFree: number,
-    excludeIds: readonly string[] = [],
-    strategy: "priority" | "lru" = "priority",
-  ): Promise<{ evictedIds: string[]; freedBytes: number }> {
-    const exclude = new Set(excludeIds);
-    const candidates = [...this.sessions.values()]
-      .filter(
-        (s) => !s.evicting && s.activeUsers === 0 && !exclude.has(s.id) && s.estimatedRamBytes > 0,
-      )
-      .sort((a, b) =>
-        strategy === "lru"
-          ? a.lastUsedAt - b.lastUsedAt || a.priority - b.priority
-          : a.priority - b.priority || a.lastUsedAt - b.lastUsedAt,
-      );
-
-    let freedBytes = 0;
-    const evictedIds: string[] = [];
-    for (const entry of candidates) {
-      if (freedBytes >= bytesToFree) break;
-      if (await this.evictEntry(entry, "ram-pressure")) {
-        evictedIds.push(entry.id);
-        freedBytes += entry.estimatedRamBytes;
-      }
-    }
-    return { evictedIds, freedBytes };
-  }
-
-  /** Evicts lowest-priority / oldest idle GPU sessions until `bytesToFree` of VRAM is reclaimed. */
-  async evictForVramPressure(
-    bytesToFree: number,
-    excludeIds: readonly string[] = [],
-  ): Promise<{ evictedIds: string[]; freedBytes: number }> {
-    const exclude = new Set(excludeIds);
-    const candidates = [...this.sessions.values()]
-      .filter(
-        (s) => !s.evicting && s.activeUsers === 0 && !exclude.has(s.id) && s.estimatedVramBytes > 0,
-      )
-      .sort((a, b) => a.priority - b.priority || a.lastUsedAt - b.lastUsedAt);
-
-    let freedBytes = 0;
-    const evictedIds: string[] = [];
-    for (const entry of candidates) {
-      if (freedBytes >= bytesToFree) break;
-      if (await this.evictEntry(entry, "vram-pressure")) {
-        evictedIds.push(entry.id);
-        freedBytes += entry.estimatedVramBytes;
-      }
-    }
-    return { evictedIds, freedBytes };
-  }
-
-  /** Disposes all tracked ONNX sessions and stops the scheduler. */
-  async dispose(): Promise<void> {
-    this.stopIdleScheduler();
-    const all = [...this.sessions.values()];
-    for (const entry of all) {
-      await this.evictEntry(entry, "dispose");
-    }
-  }
-
-  private async evictEntry(
-    entry: InternalOnnxSession,
-    reason: "idle" | "ram-pressure" | "vram-pressure" | "dispose",
-  ): Promise<boolean> {
-    if (entry.evicting || this.sessions.get(entry.id) !== entry) return false;
-    entry.evicting = true;
-    this.sessions.delete(entry.id);
-    try {
-      await entry.dispose();
-    } catch {
-      // Best-effort disposal: session is already removed from pool accounting.
-    }
-    this.onEvict?.({ id: entry.id, reason });
-    return true;
-  }
-}
-
-// --- Unified ResourceGovernor --------------------------------------------
-
-export interface StageYieldRequest {
-  reason: string;
-  mode: Exclude<StageYieldMode, "none">;
-  targetVramSavedBytes: number;
-}
-
-export interface StageYieldResult {
-  yielded: boolean;
-  mode: StageYieldMode;
-  freedVramBytes?: number;
-}
-
-export interface ResourceSlotRegistration {
-  id: string;
-  kind: ResourceSlotKind;
-  label: string;
-  vramBytes: number;
-  ramBytes: number;
-  /** Higher priority slots are protected over lower priority ones during eviction (default 50). */
-  priority?: number;
-  /** Whether the governor may invoke `onEvict` when memory pressure rises. */
-  evictable?: boolean;
-  /** Optional custom idle eviction timeout in ms (0 = never idle-evicted by governor). */
-  idleEvictMs?: number;
-  /** Optional callback to unload/dispose this slot under pressure, idle timeout, or anti-cheat lock. */
-  onEvict?: (
-    reason: "idle" | "vram-pressure" | "ram-pressure" | "anticheat-lock",
-  ) => Promise<void> | void;
-}
-
-export interface ResourceSlotSnapshot {
-  id: string;
-  kind: ResourceSlotKind;
-  label: string;
-  vramBytes: number;
-  ramBytes: number;
-  priority: number;
-  evictable: boolean;
-  idleEvictMs: number;
-  lastUsedAt: number;
-}
-
-export interface ResourceAllocationRequest {
-  id: string;
-  kind: ResourceSlotKind;
-  label: string;
-  vramBytes: number;
-  ramBytes: number;
-  priority?: number;
-  evictable?: boolean;
-  idleEvictMs?: number;
-  /** Allow invoking `onStageYield` when GPU VRAM is tight. */
-  allowStageYield?: boolean;
-  /** Optional live free VRAM override (bytes) from driver/engine telemetry. */
-  freeVramBytes?: number | null;
-  onEvict?: (
-    reason: "idle" | "vram-pressure" | "ram-pressure" | "anticheat-lock",
-  ) => Promise<void> | void;
-}
-
-export interface ReflexSlotArbitrationRequest {
-  /** Stable reflex slot id (defaults to `"reflex"`). */
-  id?: string;
-  /** Human-readable label (e.g. `"System-0 RF-DETR + System-1 Qwen3.5-0.8B DSL"`). */
-  label?: string;
-  /** Requested extra GPU VRAM bytes (capped strictly below `1.65 GiB`). */
-  requestedVramBytes: number;
-  /** Estimated host CPU RAM bytes. */
-  estimatedRamBytes?: number;
-  /** Live free GPU VRAM bytes if already probed, or null to probe via governor. */
-  freeVramBytes?: number | null;
-  /** True when `ANTICHEAT_HID_LOCKED` is set in SHM — forces immediate 0 MiB eviction & refusal. */
-  antiCheatHidLocked?: boolean;
-  /** True during active high-frequency S0/S1 burst so heavy Brain prefills cooperatively defer. */
-  activeBurst?: boolean;
-  /** Duration of cooperative Brain prefill deferral in ms (clamped to `<= 5,000 ms`). */
-  deferBrainPrefillMs?: number;
-  /** Optional disposal callback invoked immediately on anti-cheat lock or VRAM pressure. */
-  onEvict?: (
-    reason: "idle" | "vram-pressure" | "ram-pressure" | "anticheat-lock",
-  ) => Promise<void> | void;
-}
-
-export interface ReflexSlotArbitrationDecision {
-  readonly granted: boolean;
-  readonly device: "gpu" | "cpu" | "denied";
-  readonly tier: VramBudgetTierId;
-  readonly allocatedVramBytes: number;
-  readonly maxExtraVramBytes: number;
-  readonly brainPrefillDeferred: boolean;
-  readonly antiCheatHidLocked: boolean;
-  readonly evictedSlots: readonly string[];
-  readonly reason: string;
-}
-
-export interface ReflexResourceStatusSnapshot {
-  readonly slotActive: boolean;
-  readonly vramBytes: number;
-  readonly maxExtraVramBytes: number;
-  readonly brainPrefillDeferred: boolean;
-  readonly antiCheatHidLocked: boolean;
-  readonly lastAntiCheatEvictAtMs: number | null;
-}
-
-export interface ResourceAllocationDecision {
-  granted: boolean;
-  device: "gpu" | "cpu" | "denied";
-  tier: VramBudgetTierId;
-  stageYielded: boolean;
-  stageYieldMode: StageYieldMode;
-  evictedSlots: string[];
-  projectedVramBytes: number;
-  projectedRamBytes: number;
-  cpuRamCapBytes: number;
-  reason: string;
-}
-
-export interface VisionSpawnArbitrationRequest {
-  modelPath: string;
-  mmprojPath: string;
-  source: "dedicated" | "brain";
-  /** Estimated VRAM bytes for weights + mmproj + context headroom. */
-  estimatedVramBytes: number;
-  /** Estimated host RAM bytes if forced onto CPU (`-ngl 0`). */
-  estimatedRamBytes?: number;
-  /** Live free GPU VRAM bytes reported by engine/driver, or null if unknown. */
-  freeVramBytes: number | null;
-  localModelLoaded: boolean;
-  gpuBusy: boolean;
-}
-
-export interface VisionSpawnArbitrationDecision {
-  gpuLayers: "0" | "99";
-  device: "gpu" | "cpu";
-  tier: VramBudgetTierId;
-  stageYielded: boolean;
-  stageYieldMode: StageYieldMode;
-  evictedSlots: string[];
-  minRequiredGpuVramBytes: number;
-  effectiveFreeVramBytes: number | null;
-  reason: string;
-}
-
-export type CoWorkingFollowUpKind = "accessibility_read" | "cropped_ocr" | "full_vlm";
-
-export interface CoWorkingVisionGateRequest {
-  /** Follow-up escalation requested after a tiled visual change signal. */
-  requestedKind: CoWorkingFollowUpKind;
-  /** True only while an explicit foreground co-working session is active. */
-  sessionActive: boolean;
-  /** True when a protected / fullscreen game is active (hard-suspends surface capture & vision). */
-  gameActive: boolean;
-  /** True when Hands-Off or vault lock is active. */
-  handsOffOrLocked?: boolean;
-  /** True when the target window is private / excluded by ExclusionPolicy. */
-  privateWindow?: boolean;
-  /** True when the desktop is idle (forbids continuous idle inference). */
-  idleDesktop?: boolean;
-  /** Estimated host RAM bytes needed for cropped OCR when not already resident in `onnxPool`. */
-  estimatedRamBytes?: number;
-  /**
-   * True only when the user explicitly asked for a heavier VLM look.
-   * Automatic tiled-change escalations must NEVER invoke full-screen VLM inference.
-   */
-  explicitUserVlmRequest?: boolean;
-}
-
-export interface CoWorkingVisionGateDecision {
-  allowed: boolean;
-  effectiveKind: CoWorkingFollowUpKind | "none";
-  device: "cpu" | "denied";
-  requiresVramBytes: 0;
-  thermalState: ThermalVramState;
-  reason: string;
-}
-
-export interface ResourceGovernorProfileRecommendation {
-  tier: VramBudgetTierId;
-  source: "override" | "detected";
-  profile: VramTierBudgetProfile;
-  totalVramBytes: number;
-  freeVramBytes: number;
-  systemRamBytes: number;
-  cpuRamCapBytes: number;
-  recommendedBrainTier: BrainModel["id"];
-  recommendedBrainPresetId: string;
-  recommendedVisionModelId: DedicatedVisionModel["id"];
-  allowGpuTts: boolean;
-  visionMinFreeGpuVramBytes: number;
-  stageYieldRecommended: boolean;
-  warnings: string[];
-}
-
-export interface ResourceGovernorTelemetryTruth {
-  /** Static profile budgets & configured caps (never live sensor readings). */
-  readonly configuredTargets: {
-    readonly vramTier: VramBudgetTierId;
-    readonly nominalVramBytes: number;
-    readonly estimatedPeakVramBytes: number;
-    readonly cpuRamCapBytes: number;
-    readonly onnxPoolMaxRamBytes: number;
-    readonly reflexMaxExtraVramBytes: number;
-  };
-  /** Live measured process / hardware readings (`null` whenever no live GPU probe has run). */
-  readonly measuredPerformance: {
-    readonly totalVramBytes: number | null;
-    readonly vramMeasuredFromGpu: boolean;
-    readonly processRssBytes: number;
-    readonly liveGpuTempC: number | null;
-    readonly liveGpuVramUsedBytes: number | null;
-    readonly liveThermalSampledAtMs: number | null;
-    readonly trackedSlotVramEstimateBytes: number;
-    readonly trackedSlotRamEstimateBytes: number;
-    readonly trackedSlotBytesAreEstimates: true;
-  };
-}
-
-export interface ResourceGovernorSnapshot {
-  tier: VramBudgetTierId;
-  profile: VramTierBudgetProfile;
-  totalVramBytes: number;
-  allocatedVramBytes: number;
-  systemRamBytes: number;
-  cpuRamCapBytes: number;
-  currentRssBytes: number;
-  allocatedRamBytes: number;
-  stageYieldMode: StageYieldMode;
-  slots: ResourceSlotSnapshot[];
-  onnxSessions: OnnxPoolSessionSnapshot[];
-  /** Current total estimated CPU RAM of pooled ONNX sessions in bytes. */
-  onnxPoolRamBytes?: number;
-  /** Hard CPU RAM ceiling for pooled ONNX sessions in bytes (`768 MiB` <=8 GB, `1024 MiB` <=16 GB, scaled above). */
-  onnxPoolMaxRamBytes?: number;
-  /** H3 Seam 4: Live telemetry snapshot of the explicit 0-VRAM `SentinelPlane`. */
-  sentinelPlane?: SentinelPlaneSnapshot;
-  /** Latest hysteresis-debounced thermal/VRAM policy state (`nominal` until snapshots are applied). */
-  thermalVramState?: ThermalVramState;
-  /** Phase v7.5 live status for the `< 1.65 GiB` `"reflex"` slot, Brain deferral, and anti-cheat lock. */
-  reflex?: ReflexResourceStatusSnapshot;
-  /** Explicit separation between static configured targets/budgets and live measured resource readings. */
-  telemetryTruth: ResourceGovernorTelemetryTruth;
-}
-
-export interface ResourceGovernorOptions {
-  /** Current hardware profile (static object or live getter). */
-  hardwareProfile?: HardwareProfile | null | (() => HardwareProfile | null);
-  /** Explicit VRAM budget override from `config.hardware.vramBudgetProfile`. */
-  vramBudgetProfile?: VramBudgetProfileSetting | (() => VramBudgetProfileSetting);
-  /** Optional explicit CPU RAM cap in MiB from `config.hardware.cpuRamCapMb` (0 = auto). */
-  cpuRamCapMb?: number | (() => number);
-  /** Optional explicit R-2 per-invocation WebAssembly RAM budget ceiling in bytes. */
-  wasmMaxMemoryBytes?: number | (() => number);
-  /** Optional live probe for free GPU VRAM bytes (e.g. `engine.freeVramBytes()`). */
-  freeVramBytes?: () => Promise<number | null>;
-  /** Injectable process RSS sampler (default `() => process.memoryUsage().rss`). */
-  rssBytes?: () => number;
-  /**
-   * Callback invoked when GPU VRAM pressure requires the 3D WebGL stage to yield to 2D / 0-FPS
-   * fallback (reclaiming ~0.5–1.0 GiB on 8–12 GB GPUs).
-   */
-  onStageYield?: (
-    request: StageYieldRequest,
-  ) => Promise<StageYieldResult | undefined> | StageYieldResult | undefined;
-  /** Callback invoked when temporary GPU pressure clears and the 3D stage may resume. */
-  onStageRestore?: (info: { reason: string }) => Promise<void> | void;
-  /** Default idle eviction window for pooled ONNX sessions (default 5 minutes = 300_000 ms). */
-  onnxIdleEvictMs?: number;
-  /** Optional explicit hard total RAM cap in bytes for `onnxPool` (defaults to host-RAM-scaled tier). */
-  onnxPoolMaxRamBytes?: number;
-  /** Sweep interval for the idle eviction scheduler (default 30s). */
-  idleSweepIntervalMs?: number;
-  /** Start the `unref()`'d idle eviction scheduler automatically (default false). */
-  autoStartIdleScheduler?: boolean;
-  /** Optional custom thresholds for the lazy thermal/VRAM hysteresis policy adapter. */
-  thermalVramThresholds?: Partial<ThermalVramPolicyThresholds>;
-  /** Optional callback invoked when thermal/VRAM policy enters `emergency_pause`. */
-  onThermalEmergencyPause?: (
-    directive: ThermalVramPolicyDirective,
-    snapshot: ThermalVramSnapshot,
-  ) => Promise<void> | void;
-  /** Injectable clock for deterministic unit tests (default `Date.now`). */
-  now?: () => number;
-}
-
-interface InternalSlot {
-  id: string;
-  kind: ResourceSlotKind;
-  label: string;
-  vramBytes: number;
-  ramBytes: number;
-  priority: number;
-  evictable: boolean;
-  idleEvictMs: number;
-  lastUsedAt: number;
-  onEvict?: (
-    reason: "idle" | "vram-pressure" | "ram-pressure" | "anticheat-lock",
-  ) => Promise<void> | void;
-}
 
 /**
  * Central VRAM + CPU System RAM arbiter for Astra Navi.
@@ -1214,7 +157,7 @@ export class ResourceGovernor {
   private onStageRestoreCb?: ResourceGovernorOptions["onStageRestore"];
   private onThermalEmergencyPauseCb?: ResourceGovernorOptions["onThermalEmergencyPause"];
   private readonly now: () => number;
-  private readonly slots = new Map<string, InternalSlot>();
+  private readonly slots = new Map<string, InternalResourceSlot>();
   private readonly onnxPoolMaxRamOverride?: number;
   /** H3 Seam 4: Explicit 0-VRAM always-on CPU/NPU SentinelPlane. */
   readonly sentinelPlane: SentinelPlane;
@@ -2389,13 +1332,7 @@ export class ResourceGovernor {
    * explicit foreground co-working session starts (never called on default cold boot).
    */
   admitCoWorkingTiledDetectorSentinel(): SentinelPlaneSnapshot {
-    this.sentinelPlane.registerWorkload({
-      id: "sight-tiled-cowork-detector",
-      label: "Sight Tiled Co-Working Change Detector (RAM-only)",
-      backend: "deterministic-cpu",
-      estimatedRamBytes: 4 * MIB,
-      requestedVramBytes: 0,
-    });
+    this.sentinelPlane.registerWorkload(CO_WORKING_TILED_DETECTOR_WORKLOAD);
     return this.sentinelPlane.snapshot();
   }
 
@@ -2412,145 +1349,13 @@ export class ResourceGovernor {
    *   0-VRAM OS accessibility reads first, then CPU-RAM-capped cropped OCR.
    */
   evaluateCoWorkingVisionGate(req: CoWorkingVisionGateRequest): CoWorkingVisionGateDecision {
-    const thermal = this.thermalPolicy.getDirective();
-
-    if (req.handsOffOrLocked) {
-      return {
-        allowed: false,
-        effectiveKind: "none",
-        device: "denied",
-        requiresVramBytes: 0,
-        thermalState: thermal.state,
-        reason: "Hands-Off or vault lock active: co-working visual follow-up denied.",
-      };
-    }
-
-    if (req.privateWindow) {
-      return {
-        allowed: false,
-        effectiveKind: "none",
-        device: "denied",
-        requiresVramBytes: 0,
-        thermalState: thermal.state,
-        reason: "Private or excluded window active: co-working visual follow-up denied.",
-      };
-    }
-
-    if (req.gameActive) {
-      return {
-        allowed: false,
-        effectiveKind: "none",
-        device: "denied",
-        requiresVramBytes: 0,
-        thermalState: thermal.state,
-        reason:
-          "Protected Game Mode active: surface capture and vision inference suspended; use permitted external event streams only.",
-      };
-    }
-
-    if (!req.sessionActive || req.idleDesktop) {
-      return {
-        allowed: false,
-        effectiveKind: "none",
-        device: "denied",
-        requiresVramBytes: 0,
-        thermalState: thermal.state,
-        reason:
-          "No active foreground co-working session (or desktop idle): continuous background vision inference is forbidden.",
-      };
-    }
-
-    if (req.requestedKind === "full_vlm") {
-      if (!req.explicitUserVlmRequest) {
-        return {
-          allowed: false,
-          effectiveKind: "none",
-          device: "denied",
-          requiresVramBytes: 0,
-          thermalState: thermal.state,
-          reason:
-            "Automatic full-screen VLM calls are forbidden on tiled visual changes; prefer accessibility read or cropped OCR.",
-        };
-      }
-      if (thermal.yieldAuxiliaryOnnxAndVision || thermal.pauseDreamingAndMissions) {
-        return {
-          allowed: false,
-          effectiveKind: "none",
-          device: "denied",
-          requiresVramBytes: 0,
-          thermalState: thermal.state,
-          reason: `GPU thermal/VRAM policy (${thermal.state}) forbids escalating co-working follow-up to full VLM.`,
-        };
-      }
-      return {
-        allowed: true,
-        effectiveKind: "full_vlm",
-        device: "cpu",
-        requiresVramBytes: 0,
-        thermalState: thermal.state,
-        reason: "Explicit user-requested VLM escalation permitted under ResourceGovernor control.",
-      };
-    }
-
-    if (req.requestedKind === "accessibility_read") {
-      return {
-        allowed: true,
-        effectiveKind: "accessibility_read",
-        device: "cpu",
-        requiresVramBytes: 0,
-        thermalState: thermal.state,
-        reason: "OS/accessibility read permitted (0 VRAM, 0 model RAM).",
-      };
-    }
-
-    // `cropped_ocr`: enforce thermal emergency pause and CPU RAM cap headroom.
-    if (thermal.pauseDreamingAndMissions) {
-      return {
-        allowed: false,
-        effectiveKind: "none",
-        device: "denied",
-        requiresVramBytes: 0,
-        thermalState: thermal.state,
-        reason:
-          "GPU/thermal emergency_pause active: deferring cropped OCR follow-up to protect host responsiveness.",
-      };
-    }
-
-    const ocrResident = this.onnxPool.list().some((s) => s.id === "ocr:ppocrv4");
-    const neededRamBytes = ocrResident
-      ? 0
-      : Math.max(0, Math.round(req.estimatedRamBytes ?? 180 * MIB));
-    if (neededRamBytes > 0) {
-      const cpuRamCapBytes = this.getCpuRamCapBytes();
-      const baselineRam = Math.max(this.rssBytes(), this.allocatedRamBytes());
-      let reclaimableRam = 0;
-      for (const s of this.onnxPool.list()) {
-        if (s.activeUsers === 0 && s.estimatedRamBytes > 0) reclaimableRam += s.estimatedRamBytes;
-      }
-      for (const s of this.slots.values()) {
-        if (s.evictable && s.priority < 50 && s.ramBytes > 0) reclaimableRam += s.ramBytes;
-      }
-      const availableRam = Math.max(0, cpuRamCapBytes - baselineRam + reclaimableRam);
-      if (neededRamBytes > availableRam) {
-        return {
-          allowed: false,
-          effectiveKind: "none",
-          device: "denied",
-          requiresVramBytes: 0,
-          thermalState: thermal.state,
-          reason: `CPU RAM cap (${(cpuRamCapBytes / GIB).toFixed(1)} GiB) lacks headroom for cropped OCR follow-up; prefer accessibility events.`,
-        };
-      }
-    }
-
-    return {
-      allowed: true,
-      effectiveKind: "cropped_ocr",
-      device: "cpu",
-      requiresVramBytes: 0,
-      thermalState: thermal.state,
-      reason: "Cropped OCR follow-up permitted on CPU (0 VRAM) within ResourceGovernor RAM cap.",
-    };
+    return evaluateCoWorkingVisionGateImpl(req, {
+      thermal: this.thermalPolicy.getDirective(),
+      onnxSessions: this.onnxPool.list(),
+      slots: this.slots.values(),
+      getCpuRamCapBytes: () => this.getCpuRamCapBytes(),
+      getBaselineRamBytes: () => Math.max(this.rssBytes(), this.allocatedRamBytes()),
+    });
   }
 
   /**
@@ -2559,32 +1364,7 @@ export class ResourceGovernor {
    * with strict `requestedVramBytes: 0` enforcement.
    */
   admitDefaultSentinels(): SentinelPlaneSnapshot {
-    const defaults: readonly {
-      id: string;
-      label: string;
-      backend: SentinelBackendKind;
-      estimatedRamBytes: number;
-    }[] = [
-      {
-        id: "care-cpu-span-verifier",
-        label: "CARE + CpuSpanVerifier Runtime Truth Guard",
-        backend: "deterministic-cpu",
-        estimatedRamBytes: 12 * MIB,
-      },
-      {
-        id: "vigil-efsm",
-        label: "Vigil EFSM & ToolSequenceGuard Sentinel",
-        backend: "deterministic-cpu",
-        estimatedRamBytes: 8 * MIB,
-      },
-      {
-        id: "conformal-entropy-sentinel",
-        label: "Conformal Span-Entropy Calibration Sentinel",
-        backend: "deterministic-cpu",
-        estimatedRamBytes: 16 * MIB,
-      },
-    ];
-    for (const item of defaults) {
+    for (const item of DEFAULT_SENTINEL_WORKLOADS) {
       this.sentinelPlane.registerWorkload({ ...item, requestedVramBytes: 0 });
     }
     return this.sentinelPlane.snapshot();

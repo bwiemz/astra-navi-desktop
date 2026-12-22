@@ -66,7 +66,7 @@ afterEach(async () => {
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -115,6 +115,10 @@ describe("Audit 2 Wave 2 — Missions, Constraints, Build-Fix CoW Sandbox & Self
             resolveRun({ ok: code === 0, output: code === 0 ? "finished" : "aborted" });
           });
         }),
+    });
+    cleanups.push(async () => {
+      await localBoard.whenSaved();
+      await localBoard.dispose();
     });
     // Also verify AstraDaemon.setHandsOff(true) calls pauseAll on daemon.getMissionBoard().
     const daemonBoardPauseSpy = vi.spyOn(board, "pauseAll");
@@ -279,6 +283,10 @@ describe("Audit 2 Wave 2 — Missions, Constraints, Build-Fix CoW Sandbox & Self
         return { ok: true, output: "ran" };
       },
     });
+    cleanups.push(async () => {
+      await board.whenSaved();
+      await board.dispose();
+    });
     const mission = buildMission({
       title: "Compat change",
       goal: unparsedGoal,
@@ -310,6 +318,10 @@ describe("Audit 2 Wave 2 — Missions, Constraints, Build-Fix CoW Sandbox & Self
         runs += 1;
         return { ok: true, output: "ok" };
       },
+    });
+    cleanups.push(async () => {
+      await board.whenSaved();
+      await board.dispose();
     });
 
     const mission = buildMission({
