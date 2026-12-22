@@ -675,9 +675,8 @@ export async function syncPostTurnStateHelper(ctx: {
   const { deps, message, falseClaim } = ctx;
   // T-1: Sync per-exchange taint provenance aligned 1-to-1 with engine history.
   const dropped = deps.engine.consumeDroppedExchanges?.() ?? 0;
-  if (dropped > 0) {
-    ctx.setExchangeTaints(ctx.exchangeTaints.slice(dropped));
-  }
+  let liveTaints =
+    dropped > 0 ? ctx.exchangeTaints.slice(dropped) : ctx.exchangeTaints.slice();
   const expectedBefore = Math.max(0, ctx.exchangesBeforeTurn - dropped);
   const afterExchanges = splitHistoryExchanges(deps.engine.getHistory()).exchanges;
   const visualAfter =
@@ -691,8 +690,8 @@ export async function syncPostTurnStateHelper(ctx: {
     visualAfter;
   const visualSource = ctx.visualTaint?.source ?? ctx.taintBeforeTurn.visualTaintSource;
   if (afterExchanges.length > expectedBefore) {
-    while (ctx.exchangeTaints.length < expectedBefore) {
-      ctx.exchangeTaints.push({
+    while (liveTaints.length < expectedBefore) {
+      liveTaints.push({
         outsideText: ctx.taintBeforeTurn.outsideText || outsideAfter,
         visualTaint: ctx.taintBeforeTurn.visualTaint,
         ...(ctx.taintBeforeTurn.visualTaintSource
@@ -701,20 +700,21 @@ export async function syncPostTurnStateHelper(ctx: {
       });
     }
     for (let i = expectedBefore; i < afterExchanges.length; i += 1) {
-      ctx.exchangeTaints.push({
+      liveTaints.push({
         outsideText: outsideAfter,
         visualTaint: visualAfter,
         ...(visualSource ? { visualTaintSource: visualSource } : {}),
       });
     }
-    if (ctx.exchangeTaints.length > afterExchanges.length) {
-      ctx.setExchangeTaints(ctx.exchangeTaints.slice(0, afterExchanges.length));
+    if (liveTaints.length > afterExchanges.length) {
+      liveTaints = liveTaints.slice(0, afterExchanges.length);
     }
+    ctx.setExchangeTaints(liveTaints);
   } else if (afterExchanges.length > 0 && (outsideAfter || visualAfter)) {
     // Silent trimming occurred (no reliable drop count or turn count shrank/stayed flat):
     // fail closed by marking surviving exchanges tainted so outside text never loses its mark.
-    const nextTaints = afterExchanges.map((_, idx) => {
-      const prior = ctx.exchangeTaints[idx];
+    liveTaints = afterExchanges.map((_, idx) => {
+      const prior = liveTaints[idx];
       const markAll = dropped === 0 && afterExchanges.length <= ctx.exchangesBeforeTurn;
       const isNewest = idx === afterExchanges.length - 1;
       if (markAll || isNewest || !prior) {
@@ -728,7 +728,12 @@ export async function syncPostTurnStateHelper(ctx: {
       }
       return { ...prior };
     });
-    ctx.setExchangeTaints(nextTaints);
+    ctx.setExchangeTaints(liveTaints);
+  } else if (dropped > 0) {
+    if (liveTaints.length > afterExchanges.length) {
+      liveTaints = liveTaints.slice(0, afterExchanges.length);
+    }
+    ctx.setExchangeTaints(liveTaints);
   }
   if (!message.event && !message.correction) {
     ctx.setLastTurnRecord({

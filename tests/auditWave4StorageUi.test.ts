@@ -88,6 +88,7 @@ describe("Wave C2 Storage fixes", () => {
     // 1. Mid-stream network error preserves written bytes in .part and resumes via HTTP 206.
     let attempt = 0;
     const seenRanges: (string | null)[] = [];
+    let streamCtrl: ReadableStreamDefaultController<Uint8Array> | null = null;
     await expect(
       downloadModelResumable({
         url: "https://example.local/model.gguf",
@@ -95,13 +96,20 @@ describe("Wave C2 Storage fixes", () => {
         expectedSizeBytes: payload.length,
         expectedSha256: sha256,
         skipDiskCheck: true,
+        onProgress: ({ received }) => {
+          if (received >= 20 && streamCtrl) {
+            const ctrl = streamCtrl;
+            streamCtrl = null;
+            ctrl.error(new TypeError("socket hang up"));
+          }
+        },
         fetchImpl: async (_url, init) => {
           attempt += 1;
           seenRanges.push((init?.headers as Record<string, string> | undefined)?.Range ?? null);
           const stream = new ReadableStream<Uint8Array>({
             start(ctrl) {
+              streamCtrl = ctrl;
               ctrl.enqueue(payload.subarray(0, 20));
-              setTimeout(() => ctrl.error(new TypeError("socket hang up")), 10);
             },
           });
           return new Response(stream, {

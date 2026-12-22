@@ -579,9 +579,9 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
         return { ok: false, projectId: "", residualRows: 0, error: 'Missing required "projectId".' };
       }
       try {
-        const pg = requireUnlockedStore("erasing project across all 7 surfaces");
+        const pg = requireUnlockedStore("erasing project data");
         const reason =
-          strParam(params, "reason") || `Owner 7-surface erasure of project ${projectId}`;
+          strParam(params, "reason") || `Owner erasure of project ${projectId}`;
         const cascadeRes = await executeCryptographicErasure({
           projectId,
           compartmentId: projectId,
