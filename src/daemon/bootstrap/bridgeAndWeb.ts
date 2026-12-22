@@ -85,7 +85,11 @@ export interface BridgeAndWebDeps {
 
 export interface BridgeAndWebBundle {
   webSearch: (query: string, signal?: AbortSignal) => Promise<SearchResult[]>;
-  webRead: (url: string, signal?: AbortSignal) => ReturnType<typeof readWebPage>;
+  webRead: (
+    url: string,
+    signal?: AbortSignal,
+    options?: { isUrlExcluded?: (url: string) => boolean },
+  ) => ReturnType<typeof readWebPage>;
   research: ResearchDesk;
   screenTimeline: ScreenTimelineConnector;
   connectorManager: MemoryConnectorManager;
@@ -173,21 +177,39 @@ export async function initializeBridgeAndWeb(
     );
   };
 
-  const webRead = async (url: string, signal?: AbortSignal): ReturnType<typeof readWebPage> => {
+  const webRead = async (
+    url: string,
+    signal?: AbortSignal,
+    options?: { isUrlExcluded?: (url: string) => boolean },
+  ): ReturnType<typeof readWebPage> => {
     const guard = deps.getOfflineCoordinator()?.guardExternalWebCall(`read_web_page(${url})`);
     if (guard && !guard.allowed) {
       throw new Error(guard.reason);
     }
+    const isUrlExcluded = (candidate: string): boolean =>
+      Boolean(options?.isUrlExcluded?.(candidate) || deps.exclusionPolicy.isExcluded({ url: candidate }));
+    if (isUrlExcluded(url)) {
+      throw new Error(`Refused to open "${url}": blocked by your privacy exclusion rules.`);
+    }
     try {
-      const page = await readWebPage(url, signal);
+      const page = await readWebPage(url, signal, { isUrlExcluded });
+      if (isUrlExcluded(page.url)) {
+        throw new Error(`Refused to read "${page.url}": blocked by your privacy exclusion rules.`);
+      }
       if (page.text.length >= 400 || !hasBrowserReadBridge()) return page;
     } catch (error) {
-      if (!hasBrowserReadBridge() || signal?.aborted) throw error;
+      if (!hasBrowserReadBridge() || signal?.aborted || /privacy exclusion/i.test(String(error))) {
+        throw error;
+      }
     }
     if (!hasBrowserReadBridge()) {
       throw new Error("Browser read bridge is unavailable.");
     }
-    return invokeBrowserRead(url, signal);
+    const bridged = await invokeBrowserRead(url, signal);
+    if (isUrlExcluded(bridged.url)) {
+      throw new Error(`Refused to read "${bridged.url}": blocked by your privacy exclusion rules.`);
+    }
+    return bridged;
   };
 
   const research = new ResearchDesk({
@@ -209,12 +231,17 @@ export async function initializeBridgeAndWeb(
           signal,
         );
       },
-      read: async (url, signal) => {
+      read: async (url, signal, options) => {
         const guard = deps.getOfflineCoordinator()?.guardExternalWebCall("research_read_web_page");
         if (guard && !guard.allowed) throw new Error(guard.reason);
-        return readWebPage(url, signal);
+        const isUrlExcluded = (candidate: string): boolean =>
+          Boolean(
+            options?.isUrlExcluded?.(candidate) || deps.exclusionPolicy.isExcluded({ url: candidate }),
+          );
+        return readWebPage(url, signal, { isUrlExcluded });
       },
     },
+    exclusionPolicy: deps.exclusionPolicy,
     language: () => config.value.language,
     userAddress: () => config.value.character.userAddress,
     displayName: () => config.value.character.displayName,

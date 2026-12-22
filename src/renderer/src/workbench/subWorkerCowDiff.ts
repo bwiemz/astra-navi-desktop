@@ -102,7 +102,7 @@ export function renderWorkbenchSubWorkerCowDiffPanel(
     el(
       "span",
       snapshot.linuxBwrapAvailable ? "badge ok" : "badge warn",
-      snapshot.linuxBwrapAvailable ? "Linux bwrap --unshare-net: Ready" : "bwrap: Platform Spec",
+      snapshot.linuxBwrapAvailable ? "Linux bwrap --unshare-net: Ready" : "Build-Fix Sandbox: Unavailable",
     ),
     el(
       "span",

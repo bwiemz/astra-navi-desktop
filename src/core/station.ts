@@ -38,6 +38,7 @@ import { SealedDocument } from "./sealedFile.ts";
 import { StationAccount } from "./stationAccount.ts";
 import {
   CONTINUITY_STREAM_PATH,
+  queuedActionToApprovalCard,
   StationContinuityHub,
   type QueuedContinuityAction,
 } from "./stationContinuityWs.ts";
@@ -448,6 +449,13 @@ export class Station {
         answerApprovalCard: (id, allow, dev) =>
           this.deps.approvals?.answer(id, allow, dev) === true,
       },
+      onQueuedActionChanged: (action, kind) => {
+        if (kind === "queued") {
+          this.offerApproval(queuedActionToApprovalCard(action));
+        } else {
+          this.withdrawApproval(action.approvalId);
+        }
+      },
       onDismissalBroadcast: (event) => {
         this.broadcastToTarget({ type: "notification-dismissed", event }, undefined, true);
       },
@@ -534,6 +542,7 @@ export class Station {
       annotateInboxSnapshot: (inbox) => annotateInboxSnapshot(this.approvalsHost, inbox),
       companionState: (includePrivate, isOwner, context) =>
         this.companionState(includePrivate, isOwner, context),
+      pendingQueuedApprovalCards: () => this.continuityHubInstance.pendingApprovalCards(),
       pendingCameraRequestsFor: (deviceId) => this.pendingCameraRequestsFor(deviceId),
     };
     this.handoffHost = {

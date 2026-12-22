@@ -1,5 +1,6 @@
 import { withLinkMemo } from "./pathIdentity.ts";
 import { commandEffectImpl, runsWithoutAskingImpl } from "./permissions/commandPolicy.ts";
+import { ExclusionBlockedError } from "./permissions/exclusionCheck.ts";
 import { judgeToolCall } from "./permissions/judgeToolCall.ts";
 import {
   changesSomething,
@@ -164,6 +165,7 @@ export {
   auditSecurityRules,
   changesSomething,
   describePlan,
+  ExclusionBlockedError,
   hasRlmKernelSandbox,
   MAX_CLIPBOARD_CHARS,
   missionFor,

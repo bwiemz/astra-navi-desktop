@@ -204,7 +204,15 @@ export function buildCompanionState(
   const moodSnap = host.moodChannel.snapshot();
   const dnd = host.companionSenses.dndState();
   const pres = host.companionSenses.presenceSnapshot();
-  const cards = (host.deps.approvals?.cards() ?? []).map(annotateApprovalCard);
+  const mergedCards: StationApprovalCard[] = [...(host.deps.approvals?.cards() ?? [])];
+  const seenCardIds = new Set(mergedCards.map((c) => c.id));
+  for (const queuedCard of host.continuityHub.pendingApprovalCards()) {
+    if (!seenCardIds.has(queuedCard.id)) {
+      seenCardIds.add(queuedCard.id);
+      mergedCards.push(queuedCard);
+    }
+  }
+  const cards = mergedCards.map(annotateApprovalCard);
   const pendingRecoveries = isOwner ? host.pendingRecoveryProposals() : [];
   const pinned = host.deps.pinnedMission?.current() ?? null;
   const activeMission = pinned

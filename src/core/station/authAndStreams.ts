@@ -50,6 +50,7 @@ import {
   type CompanionRequestContext,
   type HandoverEntry,
   type OpenStream,
+  type StationApprovalCard,
   type StationDeps,
   type StationEvent,
   type StoredDevice,
@@ -92,6 +93,7 @@ export interface AuthStreamsHost {
     isOwner?: boolean,
     context?: CompanionRequestContext,
   ): CompanionStateSnapshot;
+  pendingQueuedApprovalCards(): StationApprovalCard[];
   pendingCameraRequestsFor(deviceId: string): {
     requestId: string;
     nonce: string;
@@ -564,7 +566,15 @@ export function openSseStream(
     writeSseStream(host.streams, stream, { type: "status", state: host.getLastStatus() });
     if (isOwner) {
       try {
-        for (const card of host.deps.approvals?.cards() ?? []) {
+        const merged: StationApprovalCard[] = [...(host.deps.approvals?.cards() ?? [])];
+        const seen = new Set(merged.map((c) => c.id));
+        for (const q of host.pendingQueuedApprovalCards()) {
+          if (!seen.has(q.id)) {
+            seen.add(q.id);
+            merged.push(q);
+          }
+        }
+        for (const card of merged) {
           writeSseStream(host.streams, stream, {
             type: "approval",
             card: annotateApprovalCard(card),
@@ -617,7 +627,15 @@ export function openSseStream(
   // Questions that were put while this device was away are waiting for it (owner devices only).
   if (isOwner) {
     try {
-      for (const card of host.deps.approvals?.cards() ?? []) {
+      const merged: StationApprovalCard[] = [...(host.deps.approvals?.cards() ?? [])];
+      const seen = new Set(merged.map((c) => c.id));
+      for (const q of host.pendingQueuedApprovalCards()) {
+        if (!seen.has(q.id)) {
+          seen.add(q.id);
+          merged.push(q);
+        }
+      }
+      for (const card of merged) {
         writeSseStream(host.streams, stream, {
           type: "approval",
           card: annotateApprovalCard(card),

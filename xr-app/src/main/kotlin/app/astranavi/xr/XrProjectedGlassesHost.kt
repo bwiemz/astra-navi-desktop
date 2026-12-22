@@ -80,6 +80,7 @@ object XrProjectedGlassesHost {
         onDismissCaption: () -> Unit,
         onAmbientGesture: (XrStationClient.AmbientGestureEvent, XrStationClient.ApprovalCard?) -> Unit =
             { _, _ -> },
+        onPairStation: () -> Unit = {},
     ) {
         // Keep parameter referenced for callers supplying custom gesture bridges alongside detector
         @Suppress("UNUSED_EXPRESSION")
@@ -103,6 +104,12 @@ object XrProjectedGlassesHost {
                     fontSize = 13.sp,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
                 )
+            }
+
+            if (!snapshot.connected) {
+                OutlinedButton(onClick = onPairStation) {
+                    Text("Pair Station", color = Color(0xFFE2E8F0), fontSize = 12.sp)
+                }
             }
 
             // 2. Live captions / transcript card (bound to real gaze-ray hover + pinch pointer input)

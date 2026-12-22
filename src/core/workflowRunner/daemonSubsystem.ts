@@ -195,6 +195,7 @@ export function registerWorkspaceWorkflowSubsystemWithFactories(
         runtimeDir: daemon.getWorkspacesRuntimeDir(),
         workspaceDir,
         dataDir,
+        preservePendingWorktreesOnDispose: true,
       });
     }
     if (!durableStore && encryptedStore) {

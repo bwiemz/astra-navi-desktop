@@ -29,7 +29,7 @@ import {
   type SubWorkerToolHandler,
   validateSubWorkerToolName,
 } from "./missionSubWorkers.ts";
-import type { WorktreeDiffPreview } from "./missionWorktree.ts";
+import type { MissionWorktreeInfo, WorktreeDiffPreview } from "./missionWorktree.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { TOOLS, type PolicyContext } from "./permissions.ts";
@@ -821,6 +821,103 @@ export interface IsolatedWorkerResult {
   readonly reason?: string;
 }
 
+export interface PersistedIsolatedWorkerRecord {
+  readonly missionId: string;
+  readonly jobId: string | null;
+  readonly title: string;
+  readonly status: string;
+  readonly diffDigest: string | null;
+  readonly bubblewrapUsed: boolean;
+  readonly worktree: MissionWorktreeInfo;
+  readonly recordedAt: string;
+}
+
+/**
+ * Lists persisted isolated worker worktree records from `AgentQueueManager`'s sealed
+ * `DurableExecutionStore` (`durable-execution.enc`), deduplicated by `missionId` (latest wins).
+ */
+export function listPersistedIsolatedWorkers(
+  agentQueue: AgentQueueManager | null | undefined,
+): PersistedIsolatedWorkerRecord[] {
+  if (!agentQueue) return [];
+  const outcomes = agentQueue.listVerifiedOutcomes();
+  const byMission = new Map<string, PersistedIsolatedWorkerRecord>();
+  for (const outcome of outcomes) {
+    if (outcome.kind !== "isolated_worktree_worker") continue;
+    const rec = outcome.receipt;
+    if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+    const r = rec as Record<string, unknown>;
+    const wtRaw = r["worktree"];
+    if (!wtRaw || typeof wtRaw !== "object" || Array.isArray(wtRaw)) continue;
+    const wt = wtRaw as Record<string, unknown>;
+    const missionId = typeof wt["missionId"] === "string" ? wt["missionId"] : "";
+    const repoRoot = typeof wt["repoRoot"] === "string" ? wt["repoRoot"] : "";
+    const worktreePath = typeof wt["worktreePath"] === "string" ? wt["worktreePath"] : "";
+    const branch = typeof wt["branch"] === "string" ? wt["branch"] : "";
+    const baseBranch = typeof wt["baseBranch"] === "string" ? wt["baseBranch"] : "";
+    const createdAt = typeof wt["createdAt"] === "string" ? wt["createdAt"] : outcome.verifiedAt;
+    const state =
+      wt["state"] === "active" || wt["state"] === "merged" || wt["state"] === "cleaned"
+        ? wt["state"]
+        : "active";
+    if (!missionId || !repoRoot || !worktreePath || !branch || !baseBranch) {
+      continue;
+    }
+    byMission.set(missionId, {
+      missionId,
+      jobId: typeof r["jobId"] === "string" ? r["jobId"] : null,
+      title: typeof r["title"] === "string" ? r["title"] : outcome.summary,
+      status: outcome.status,
+      diffDigest:
+        typeof r["diffDigest"] === "string" && r["diffDigest"] !== "[hidden]"
+          ? r["diffDigest"]
+          : null,
+      bubblewrapUsed: r["bubblewrapUsed"] === true,
+      worktree: {
+        missionId,
+        repoRoot,
+        worktreePath,
+        branch,
+        baseBranch,
+        baseCommit:
+          typeof wt["baseCommit"] === "string" && /^[0-9a-f]{40}$/i.test(wt["baseCommit"])
+            ? wt["baseCommit"]
+            : "",
+        createdAt,
+        state,
+      },
+      recordedAt: outcome.verifiedAt,
+    });
+  }
+  return [...byMission.values()];
+}
+
+/**
+ * Restores persisted active isolated worker worktrees into `IsolatedWorkspaceManager` after a
+ * restart so pending diffs can still be inspected, approved, and merged safely.
+ */
+export async function restorePersistedIsolatedWorkers(
+  agentQueue: AgentQueueManager | null | undefined,
+  isolatedWorkspace:
+    | {
+        restoreWorktree(
+          info: Omit<MissionWorktreeInfo, "baseCommit"> & { baseCommit?: string },
+        ): Promise<boolean> | boolean;
+      }
+    | null
+    | undefined,
+): Promise<PersistedIsolatedWorkerRecord[]> {
+  if (!agentQueue || !isolatedWorkspace) return [];
+  const restored: PersistedIsolatedWorkerRecord[] = [];
+  for (const record of listPersistedIsolatedWorkers(agentQueue)) {
+    if (record.worktree.state !== "active") continue;
+    if (await isolatedWorkspace.restoreWorktree(record.worktree)) {
+      restored.push(record);
+    }
+  }
+  return restored;
+}
+
 /**
  * Dispatches a mutating coding/maintenance worker strictly inside an isolated git worktree
  * (plus optional Linux `bwrap --unshare-net` confinement), fenced at execution time by
@@ -1160,15 +1257,36 @@ export async function runIsolatedWriteWorker(
         ctx.signal.addEventListener("abort", onJobAbort, { once: true });
         try {
           capturedResult = await executeIsolatedMission();
+          const liveWorktreeInfo =
+            capturedResult.mission.worktree && capturedResult.diffPreview
+              ? {
+                  missionId: capturedResult.mission.id,
+                  repoRoot: capturedResult.diffPreview.repoRoot,
+                  worktreePath: capturedResult.mission.worktree.worktreePath,
+                  branch: capturedResult.mission.worktree.branch,
+                  baseBranch: capturedResult.mission.worktree.baseBranch,
+                  baseCommit: capturedResult.mission.worktree.baseCommit,
+                  createdAt: new Date().toISOString(),
+                  state: capturedResult.mission.worktree.merged
+                    ? ("merged" as const)
+                    : capturedResult.mission.worktree.cleaned
+                      ? ("cleaned" as const)
+                      : ("active" as const),
+                }
+              : null;
           await ctx.recordVerifiedOutcome({
             kind: "isolated_worktree_worker",
             status: capturedResult.mission.state === "succeeded" ? "verified_done" : "failed",
             summary: `${capturedResult.mission.state}: ${capturedResult.diffPreview?.changedFiles.length ?? 0} changed file(s)`,
             receipt: {
               missionId: capturedResult.mission.id,
+              jobId: ctx.job.id,
+              title,
               branch: capturedResult.mission.worktree?.branch ?? null,
+              baseBranch: capturedResult.mission.worktree?.baseBranch ?? null,
               diffDigest: capturedResult.diffPreview?.diffDigest ?? null,
               bubblewrapUsed: Boolean(bwrapPath),
+              ...(liveWorktreeInfo ? { worktree: liveWorktreeInfo } : {}),
             },
           });
           return capturedResult.mission.output;

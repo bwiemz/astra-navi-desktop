@@ -241,7 +241,12 @@ export async function handleApproveRoute(
       });
     }
     if (queuedResult?.ok) {
-      sendJson(response, 200, { ok: true, id: matchingQueued.approvalId, allow });
+      sendJson(response, 200, {
+        ok: true,
+        id: matchingQueued.approvalId,
+        allow,
+        reason: queuedResult.reason,
+      });
       return;
     }
   }

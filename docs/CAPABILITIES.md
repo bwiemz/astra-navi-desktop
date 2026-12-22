@@ -153,9 +153,10 @@ Astra prefers clean, reliable OS interfaces over blind screen clicking (`src/cor
 ### Paired Phone, Watch & XR Companions (`Station`)
 - **Direct Local Encrypted Connection:** Pair Android (`phone-app/`) and iPhone (`ios-app/`) over
   LAN or Tailscale via camera QR scanning or deep links, and pair Wear OS (`wear-app/`) and Android
-  XR (`xr-app/`) via certificate-pinned deep links (`astranavi-watch://` / `astranavi-xr://` /
-  `astranavi://pair-mesh`) or 6-digit pairing codes exchanging over pinned TLS `POST /pair` into
-  AndroidKeyStore-sealed tokens. All companions enforce 64-hex cert pinning and **phone-compatible
+  XR (`xr-app/`) via certificate-pinned deep links (`astranavi://station`, `astranavi://pair-mesh`,
+  `astranavi-watch://`, `astranavi-xr://`) or manual 6-digit pairing code entry exchanging over
+  pinned TLS `POST /pair` into AndroidKeyStore-sealed tokens. All companions enforce 64-hex cert
+  pinning and **phone-compatible
   Hybrid Post-Quantum TLS 1.3** (`X25519MLKEM768:X25519:P-256`, automatically negotiating
   post-quantum security where supported while staying compatible with standard mobile TLS 1.3 stacks
   — `CLM-202`).

@@ -122,6 +122,19 @@ export function parseMacOsWindowsObject(parsed: Record<string, unknown>): Deskto
       height: winH,
     });
   }
+  const rawOrders = windows
+    .map((win) => win.order)
+    .filter((o): o is number => typeof o === "number" && Number.isFinite(o));
+  if (rawOrders.length > 0) {
+    // MacAccessibility.swift emits order=0 for the topmost/focused window, whereas WindowDetail.order
+    // across desktopTools/KWin/X11/Hyprland expects highest = on top. Invert cleanly.
+    const maxRawOrder = Math.max(...rawOrders);
+    for (const win of windows) {
+      if (typeof win.order === "number" && Number.isFinite(win.order)) {
+        win.order = maxRawOrder - win.order;
+      }
+    }
+  }
   const originX =
     typeof parsed["originX"] === "number" && Number.isFinite(parsed["originX"])
       ? parsed["originX"]

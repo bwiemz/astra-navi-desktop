@@ -357,12 +357,21 @@ async function fetchText(
   target: string,
   signal?: AbortSignal,
   trusted = false,
-  options: { headers?: Record<string, string>; timeoutMs?: number; allowLocal?: boolean } = {},
+  options: {
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+    allowLocal?: boolean;
+    isUrlExcluded?: (url: string) => boolean;
+  } = {},
 ): Promise<{ text: string; url: string }> {
   let address = target;
   const deadline = AbortSignal.timeout(options.timeoutMs ?? TIMEOUT_MS);
   const stop = signal ? AbortSignal.any([signal, deadline]) : deadline;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    // Check privacy exclusions BEFORE DNS lookup or opening any connection, on hop 0 and every redirect hop.
+    if (options.isUrlExcluded?.(address)) {
+      throw new Error(`Refused to open "${address}": blocked by your privacy exclusion rules.`);
+    }
     // Checked on every hop, so a public page cannot bounce the request to this computer or network.
     if (!(trusted && hop === 0) && !isPlainWebAddress(address)) {
       throw new Error(`Refusing to open "${address}": it is not an ordinary public web address.`);
@@ -409,12 +418,15 @@ export async function fetchJson(
     timeoutMs?: number;
     /** The address is one the user typed into their settings, so it may be on this computer. */
     allowLocal?: boolean;
+    /** Optional URL exclusion check enforced before opening hop 0 and every redirect hop. */
+    isUrlExcluded?: (url: string) => boolean;
   } = {},
 ): Promise<unknown> {
   const { text } = await fetchText(address, options.signal, true, {
     headers: { accept: "application/json", ...options.headers },
     timeoutMs: options.timeoutMs,
     allowLocal: options.allowLocal,
+    isUrlExcluded: options.isUrlExcluded,
   });
   return JSON.parse(text) as unknown;
 }
@@ -441,8 +453,11 @@ export async function webSearch(query: string, signal?: AbortSignal): Promise<Se
 export async function readWebPage(
   address: string,
   signal?: AbortSignal,
+  options?: { isUrlExcluded?: (url: string) => boolean },
 ): Promise<{ url: string; text: string; shortened: boolean; links?: PageLink[] }> {
-  const { text, url } = await fetchText(address, signal);
+  const { text, url } = await fetchText(address, signal, false, {
+    isUrlExcluded: options?.isUrlExcluded,
+  });
   const isHtml = /<html|<body|<div|<p[\s>]/i.test(text);
   const readable = isHtml ? htmlToText(text) : text;
   return {
@@ -458,13 +473,14 @@ export async function readWebPageQuarantined(
   address: string,
   reader: QuarantinedReader,
   signal?: AbortSignal,
+  options?: { isUrlExcluded?: (url: string) => boolean },
 ): Promise<{
   url: string;
   shortened: boolean;
   links?: PageLink[];
   quarantined: QuarantinedExtractResult<DefaultUntrustedSummary>;
 }> {
-  const page = await readWebPage(address, signal);
+  const page = await readWebPage(address, signal, options);
   const quarantined = await reader.summarizeUntrusted({
     source: "web",
     sourceRef: page.url,
