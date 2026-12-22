@@ -6,6 +6,7 @@ import type {
   StructuredSideEffectPredictor,
 } from "../counterfactualWorldModel.ts";
 import type { WindowDetail } from "../desktop.ts";
+import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import type { Backup, Machine } from "../fleet.ts";
 import type { DeclarativePolicyIr } from "../formalPolicySeam.ts";
 import type {
@@ -73,6 +74,7 @@ export interface PolicyContext {
   pointerTakenOver?: boolean;
   privateDirs?: readonly string[];
   allowedReadDirs?: readonly string[];
+  exclusionPolicy?: ExclusionPolicy;
   windows?(): Promise<readonly WindowDetail[]>;
   ownApps?: readonly string[];
   findMachine?(name: string): Machine;

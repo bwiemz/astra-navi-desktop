@@ -485,7 +485,13 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
         TOOLS.readWebPage,
         () => "Reading a web page",
         async (input) => {
+          if (host.exclusionPolicy?.isExcluded({ url: input.url })) {
+            return `Refused to open "${input.url}": blocked by your privacy exclusion rules.`;
+          }
           const page = await (host.web ?? PLAIN_WEB).read(input.url, host.signal());
+          if (host.exclusionPolicy?.isExcluded({ url: page.url })) {
+            return `Refused to read "${page.url}": blocked by your privacy exclusion rules.`;
+          }
           host.noteOutsideText();
           const policy = host.policy();
           host.recordAuditEvent?.({

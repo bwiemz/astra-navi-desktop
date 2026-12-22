@@ -72,6 +72,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
       handsOff: deps.config.value.handsOff,
       ...(deps.isPointerTakenOver?.() === true ? { pointerTakenOver: true } : {}),
       privateDirs: deps.privateDirs,
+      ...(brain.exclusionPolicy ? { exclusionPolicy: brain.exclusionPolicy } : {}),
       windows: deps.hands
         ? async () => (await desktopLayout(deps.hands?.scriptDir ?? "")).windows
         : undefined,

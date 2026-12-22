@@ -656,6 +656,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let listenChoices = 0;
   /** Listening paused while the voice is rebuilt, to come back after: still his listening. */
   let pausedForRebuild = false;
+  let voiceChangeGen = 0;
+  let rebuildGen = 0;
+  let pendingListenAfterRebuild = false;
   /** A reply is being written (from "thinking" to the next status): gaps in it are not silence. */
   let replyOpen = false;
   const voicedGraceMs = Math.max(
@@ -1642,13 +1645,27 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       micMuted = false;
       listeningBeforeMicMute = false;
     }
+    if (!on) pendingListenAfterRebuild = false;
     if (!listener || !speaker || on === listening) return;
     if (rebuildingVoice && on) {
       // Asked for while the voice is being swapped: do it once the swap is done,
       // unless the user muted or stopped listening meanwhile.
       const requestedChoices = listenChoices;
-      void voiceRebuild.then(() => {
-        if (!micMuted && requestedChoices === listenChoices) applyListening(true);
+      const pendingRebuild = voiceRebuild;
+      pendingListenAfterRebuild = true;
+      void pendingRebuild.then(() => {
+        if (pendingRebuild !== voiceRebuild) return;
+        pendingListenAfterRebuild = false;
+        if (micMuted || requestedChoices !== listenChoices || rebuildingVoice) {
+          if (micMuted) {
+            listening = false;
+            listener?.reset();
+            clearUtterancePcm();
+            sendVoice({ type: "state", state: "off" });
+          }
+          return;
+        }
+        applyListening(true);
       });
       return;
     }
@@ -1689,7 +1706,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     Promise.all([warmEars, warmVoice])
       .then(() => {
         if (listener === ears) repairSurface.noteHearingOk();
-        if (!listening) return;
+        if (!listening || micMuted || choices !== listenChoices || listener !== ears) {
+          if (micMuted && listening) {
+            listening = false;
+            ears.reset();
+            clearUtterancePcm();
+            sendVoice({ type: "state", state: "off" });
+          }
+          return;
+        }
         sendVoice({ type: "state", state: "listening" });
         if (!canSpeak) {
           sendVoice({
@@ -1700,7 +1725,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       })
       .catch((error: unknown) => {
         // Still wanted only if he has not chosen since this start (off, or the mic muted).
-        const stillWanted = listening && choices === listenChoices;
+        const stillWanted = listening && !micMuted && choices === listenChoices;
         listening = false;
         sendVoice({ type: "state", state: "off" });
         sendVoice({
@@ -1807,11 +1832,14 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   /** `byRepair`: whether her self-repair asked for it. User mic/listening choices made meanwhile always stand. */
   async function rebuildVoice(byRepair: boolean): Promise<void> {
     void byRepair;
-    const wasListening = listening;
+    const myRebuild = ++rebuildGen;
+    const wasListening = listening || pendingListenAfterRebuild;
     const choices = listenChoices;
     const prevWasOnnx = voiceBackend instanceof OnnxVoice;
-    if (wasListening) {
+    if (listening) {
       applyListening(false);
+      pausedForRebuild = true;
+    } else if (pendingListenAfterRebuild) {
       pausedForRebuild = true;
     }
     stopSpeaking({ suppressBargeIn: true });
@@ -1824,11 +1852,23 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         await OnnxVoice.disposeSharedEngines();
       }
     } finally {
-      rebuildingVoice = false;
-      pausedForRebuild = false;
+      if (myRebuild === rebuildGen) {
+        rebuildingVoice = false;
+        pausedForRebuild = false;
+        if (micMuted) {
+          pendingListenAfterRebuild = false;
+          listening = false;
+          listener?.reset();
+          clearUtterancePcm();
+          sendVoice({ type: "state", state: "off" });
+        }
+      }
     }
     // Never undo a mic mute or "stop listening" choice made while the rebuild ran.
-    if (wasListening && !micMuted && choices === listenChoices) applyListening(true);
+    if (wasListening && !micMuted && myRebuild === rebuildGen && choices === listenChoices) {
+      pendingListenAfterRebuild = false;
+      applyListening(true);
+    }
   }
 
   /** Builds the voice and the listener for the current settings, replacing any earlier ones. */
@@ -1842,12 +1882,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function chooseVoice(engine: "full" | "light", design: string): void {
+    const choiceGen = ++voiceChangeGen;
     void (async () => {
       await deps.config.update({ voice: { ...deps.config.value.voice, engine, design } });
+      if (choiceGen !== voiceChangeGen) return;
       await createVoice();
+      if (choiceGen !== voiceChangeGen) return;
       deps.rebuildTrayMenu();
       // Let the new voice introduce itself, so it can be judged by ear straight away.
-      if (speaker?.canSpeak && !voiceMuted) {
+      if (speaker?.canSpeak && !voiceMuted && choiceGen === voiceChangeGen) {
         const sampleTurnId = nextVoiceBusTurnId();
         const t0 = busNowMs();
         utteranceBus.beginTurn(sampleTurnId, { speechInputEndedAtMs: t0 });
@@ -1897,13 +1940,13 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         if (speaker?.paused) stopSpeaking({ preserveActiveTurn: true, suppressBargeIn: true });
         holdState.noWordsComing();
         // Listening paused for a rebuild is still his listening: unmuting brings it back.
-        listeningBeforeMicMute = listening || pausedForRebuild;
-        if (listening) {
-          listening = false;
-          listener?.reset();
-          clearUtterancePcm();
-          sendVoice({ type: "state", state: "off" });
-        }
+        listeningBeforeMicMute = listening || pausedForRebuild || pendingListenAfterRebuild;
+        pendingListenAfterRebuild = false;
+        listening = false;
+        listener?.reset();
+        clearUtterancePcm();
+        // Always emit "off" so any in-flight renderer startMic()/rebuild transition closes immediately.
+        sendVoice({ type: "state", state: "off" });
       } else if (!state.mic && micMuted) {
         micMuted = false;
         if (listeningBeforeMicMute) {

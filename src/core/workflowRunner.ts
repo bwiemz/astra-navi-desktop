@@ -802,15 +802,18 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
     let approvalUsed = false;
     let currentCall: string | null = null;
 
+    const exclusionPolicy = memory.getExclusionPolicy?.() ?? undefined;
     const host: ToolHost = {
       policy: () => {
         const eff = policy();
         return {
           ...eff,
+          ...(exclusionPolicy && !eff.exclusionPolicy ? { exclusionPolicy } : {}),
           isKnownAddress: (url) =>
             knownAddresses.has(url) || Boolean(eff.isKnownAddress?.(url)),
         };
       },
+      ...(exclusionPolicy ? { exclusionPolicy } : {}),
       memory,
       recall: daemon.getRecall() ?? undefined,
       archive: cfg.keepConversations ? (daemon.getArchive() ?? undefined) : undefined,
