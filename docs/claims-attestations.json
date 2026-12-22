@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T21:15:48.167Z",
-  "attestedCommit": "9ef55e8a747eaae05110f10e1c37d6ccd84cac1d",
+  "generatedAt": "2026-12-22T22:20:18.101Z",
+  "attestedCommit": "a5065e12da12f5298bbd91ec6e9b3c9accad4e36",
   "tierCounts": {
     "A": 84,
     "B": 99,
@@ -13,8 +13,8 @@
       "claimId": "CLM-01",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "9ef55e8a747eaae05110f10e1c37d6ccd84cac1d",
-      "attestedAt": "2026-12-22T21:15:48.167Z",
+      "attestedCommit": "a5065e12da12f5298bbd91ec6e9b3c9accad4e36",
+      "attestedAt": "2026-12-22T22:20:18.101Z",
       "rowDigest": "0fb03ec9b7ccae0b87e20b01a76dbeaf7533418ff6a5596d9f3c087079e566bf",
       "citedFiles": {
         "README.md": "a41860d5b6fe00e6dbcaa87d58c2154090f5a957b939f2a890f938641306d271",
@@ -27,13 +27,13 @@
         "src/main/voiceControl.ts": "d67ad928e5a3faac4e6df4785474fb29ba993e169cb5172fe256df4addb39289",
         "tests/cliDaemon.test.ts": "a79a84215f8898113ff164cc9bcb8a9a5a365dae410643a6151dd59a9c2c63f0",
         "tests/daemonLifecycle.test.ts": "ae76bdb45a38ed36d61fd0be34ce83d50e5837c513d4b48939e02cbcfe47b684",
-        "tests/daemonVoice.test.ts": "61fe07478c56aba82b1c3a13a5b721b1e2fbdc7ce17479bda09d310cd701d872",
+        "tests/daemonVoice.test.ts": "12de22196c481fa1f7b95ec2f9c2bb495262a3d4f73fc14249335faa234c90a5",
         "tests/defaultBoot.test.ts": "cfc7ddd844dc9d61c9d65c8b672e87f29f370a8a8e16f3dd41c388db25001d1d",
         "tests/localOnlyNeverToRemoteInference.test.ts": "48320e3de562ef0038408384aedd96c88bb2b9907e31677e6338c4fdd7d9d3ae",
         "tests/mlxDaemonRoute.test.ts": "505698f13eea6494839d3f746fbdc4d748ad338b662edfaf7caed00aabe1dbac",
         "tests/nativeNoPython.test.ts": "0603d8a98c56f3ba860e4a2a896e220b804c983aa558d6f1759d87c7909a190b"
       },
-      "attestationDigest": "1b6237fd8576d8b35b649e8ca2694003468c92cc58b161d131988e795e50cf4a"
+      "attestationDigest": "2484b21c9749f69aea99642a5cecb19c71132d745fffe3c0109379a635ca48a3"
     },
     "CLM-02": {
       "claimId": "CLM-02",

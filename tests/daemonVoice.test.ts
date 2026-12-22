@@ -442,8 +442,9 @@ describe("her voice in the headless daemon", () => {
   }, 60_000);
 
   it("refuses over-long text before loading, stops when the speech passes the listener's size cap, ends with a cancelled request, and does not queue without end", async () => {
-    // 5,000,000 samples a clause: the second clause takes the speech past the bridge's 16 MiB.
-    const long = standInVoice({ samplesPerClause: 5_000_000 });
+    // 5,000,000 silent samples a clause: the second clause takes the speech past the bridge's 16 MiB
+    // without spending >5s in pitch autocorrelation racing WyomingTcpClient's 5s event timeout.
+    const long = standInVoice({ samplesPerClause: 5_000_000, silent: true });
     const daemon = await startDaemon({ voiceOverrides: { loadEngine: long.loadEngine } });
     const client = await satellite(await openWyoming(daemon));
 

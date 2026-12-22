@@ -40,6 +40,8 @@ export function standInPcm(samples: number, clauses = 1): Buffer {
 export function standInVoice(
   options: {
     samplesPerClause?: number;
+    /** Skip the ramp fill so large cap-check buffers avoid pitch autocorrelation overhead. */
+    silent?: boolean;
     /** Each clause waits for this before it is "spoken". */
     gate?: Promise<void>;
     onSaid?: () => void;
@@ -60,7 +62,9 @@ export function standInVoice(
           stand.said.push({ text, voice: opts.voice, speed: opts.speed });
           await options.gate;
           const audio = new Float32Array(samplesPerClause);
-          for (let i = 0; i < audio.length; i += 1) audio[i] = standInSample(i);
+          if (options.silent !== true) {
+            for (let i = 0; i < audio.length; i += 1) audio[i] = standInSample(i);
+          }
           options.onSaid?.();
           return { audio, sampling_rate: STAND_IN_SAMPLE_RATE };
         },
