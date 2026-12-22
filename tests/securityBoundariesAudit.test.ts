@@ -698,7 +698,9 @@ describe("Adversarial security audit across 7 trust boundaries", () => {
       currentVersion: "0.1.0",
       env: {},
       exists: () => false,
-      fetchImpl: vi.fn(async () => new Response("a".repeat(300_000), { status: 200 })) as unknown as typeof fetch,
+      fetchImpl: vi.fn(
+        async () => new Response("a".repeat(4 * 1024 * 1024 + 1), { status: 200 }),
+      ) as unknown as typeof fetch,
     });
     expect(bombRes.status).toBe("error");
     expect(bombRes.reason).toContain("exceeded");
