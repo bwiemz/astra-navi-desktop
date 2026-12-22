@@ -2171,6 +2171,7 @@ export class EncryptedStore {
     try {
       return this.unseal(raw, safeName);
     } catch (error) {
+      if (error instanceof KeyUnavailableError) throw error;
       const msg = error instanceof Error ? error.message : String(error);
       if (msg.includes(safeName)) throw error;
       throw new Error(`Could not open sealed file "${safeName}": ${msg}`, { cause: error });
@@ -2184,6 +2185,7 @@ export class EncryptedStore {
     try {
       return this.unseal(raw, safeName);
     } catch (error) {
+      if (error instanceof KeyUnavailableError) throw error;
       const msg = error instanceof Error ? error.message : String(error);
       if (msg.includes(safeName)) throw error;
       throw new Error(`Could not open sealed file "${safeName}": ${msg}`, { cause: error });

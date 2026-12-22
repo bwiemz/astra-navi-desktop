@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T06:20:47.962Z",
-  "attestedCommit": "9b5993203d17a549d303ccca61271d4d6d4f8da3",
+  "generatedAt": "2026-12-22T06:40:55.684Z",
+  "attestedCommit": "997e620f5960648c3c069b1a59a70d2fd72934ce",
   "tierCounts": {
     "A": 84,
     "B": 99,
@@ -247,8 +247,8 @@
       "claimId": "CLM-11",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "9b5993203d17a549d303ccca61271d4d6d4f8da3",
-      "attestedAt": "2026-12-22T06:20:47.962Z",
+      "attestedCommit": "997e620f5960648c3c069b1a59a70d2fd72934ce",
+      "attestedAt": "2026-12-22T06:40:55.684Z",
       "rowDigest": "837f34a7a1d44e1d97f4b4baafc8185ffb5951eff796ace6f79c879f7b4083e5",
       "citedFiles": {
         "PRIVACY.md": "5d062de6cf10b0f2f4e7ea38246f55e425cbc2e713418fdef433425f1101cd9b",
@@ -259,7 +259,7 @@
         "src/core/configSecrets.ts": "e9da82add5c99b18042b40d857072778c82f4670be4285d44ba6a8e0606262ac",
         "src/core/costAudit.ts": "7661c77ed642e2e8eeb2c237f03a23c8b47ba53c2a584ddb695fe774e64a8703",
         "src/core/cryptoPrimitives.ts": "ddf461be807a208404381b2d8706d252b1167f7b8b22ee82532eb5d174583a54",
-        "src/core/encryptedStore.ts": "8212aeb3ff9990cd3f66feb50e69a5719b1c65fd422aca71a62ee0e90d68c240",
+        "src/core/encryptedStore.ts": "aec30c50b8454f9597b5876533949ffa67ae509aaba40dbc65a850efea10bc30",
         "src/core/memory.ts": "480a1c2c2f5a5fb9ab11e228cec264fdc4bb530879addfbebc2faf27445add21",
         "src/core/sealedConfig.ts": "c60dbc3b03aef3974a92518d0c716c447af7aefc115a471dff38c9e49c17f94e",
         "src/core/sealedConfigFile.ts": "128592683c91db752709eb8382b9db63ceb69fd715d31d38b8359090f29cdab1",
@@ -283,7 +283,7 @@
         "tests/safeStorageKeyring.test.ts": "f64a0954cfc6d1a1adef2a18b35bc2216178b013ca1f37497e625e0f07bcef13",
         "tests/sealedLists.test.ts": "16e845d4e6d147ca2b7967cbef9fae2ec0e5dc5dbbde391320988320505a01e0"
       },
-      "attestationDigest": "bdda69819585cce6abec2524b10a536c3518aec5aa7cada12a8e5713a74c92c2"
+      "attestationDigest": "b5978695fdeb986cef20c74e463036fe275f80f127a90922cf7a7864002605ab"
     },
     "CLM-12": {
       "claimId": "CLM-12",
@@ -875,15 +875,15 @@
       "claimId": "CLM-35",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "9b5993203d17a549d303ccca61271d4d6d4f8da3",
-      "attestedAt": "2026-12-22T06:20:47.962Z",
+      "attestedCommit": "997e620f5960648c3c069b1a59a70d2fd72934ce",
+      "attestedAt": "2026-12-22T06:40:55.684Z",
       "rowDigest": "2194e270d7c4244af65c9e7b1d316fc8a9efd6fee5b80d4939ed579bfe000bf8",
       "citedFiles": {
         "PRIVACY.md": "5d062de6cf10b0f2f4e7ea38246f55e425cbc2e713418fdef433425f1101cd9b",
         "README.md": "c2f0ad0fc892567182ce946d7ab90eb0bf336ceeacdf3be09f5564591776edcc",
         "src/cli/index.ts": "41c1fc6a72d2b5d69cc97211a2f726c78c386ac0db1fe673d8d32a436c9b654c",
         "src/core/cryptoPrimitives.ts": "ddf461be807a208404381b2d8706d252b1167f7b8b22ee82532eb5d174583a54",
-        "src/core/encryptedStore.ts": "8212aeb3ff9990cd3f66feb50e69a5719b1c65fd422aca71a62ee0e90d68c240",
+        "src/core/encryptedStore.ts": "aec30c50b8454f9597b5876533949ffa67ae509aaba40dbc65a850efea10bc30",
         "src/core/keyRecovery.ts": "6d427a77cb6991b0e65a15e22f9339cb2fafaa188abd7938fb7d8147b65e3986",
         "src/core/profileBackup.ts": "55d6e71a9c24fe9cd462ad27a2b4fed0660cf0cbfac2818d7c64585463ac3d94",
         "src/daemon/runtime.ts": "65320b5e4b7946b70e45c1a1cb3d8b1f6ec35e76e18906e2fce5dcbdebbc7d53",
@@ -895,7 +895,7 @@
         "tests/profileBackupSealedState.test.ts": "2491f6156cfcda890242794d4bb742eca37d9b92bf8d1be8832fc256dbc57402",
         "tests/settingsIpcHandlers.test.ts": "2daac14df42228370db9c4eef4b51573c150ccc10c9f111a4792d3871a3b1352"
       },
-      "attestationDigest": "048629a33638bb51fa47e103e98aa1a8e02144fca8cc8b3ed099bd844707da7a"
+      "attestationDigest": "f27a415e264023001443c54e75f28a22cefbc0c5180c0b540215d946c9651c95"
     },
     "CLM-36": {
       "claimId": "CLM-36",
@@ -1449,14 +1449,14 @@
       "claimId": "CLM-62",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "9b5993203d17a549d303ccca61271d4d6d4f8da3",
-      "attestedAt": "2026-12-22T06:20:47.962Z",
+      "attestedCommit": "997e620f5960648c3c069b1a59a70d2fd72934ce",
+      "attestedAt": "2026-12-22T06:40:55.684Z",
       "rowDigest": "401fd3d62e0089c092661593f9378c810ba0c2ea1fce30527c290da988c48db8",
       "citedFiles": {
         "README.md": "c2f0ad0fc892567182ce946d7ab90eb0bf336ceeacdf3be09f5564591776edcc",
         "SECURITY.md": "96d5a569b434be05c91111b25f6125aa15b1204904f822cfc9e91afc76041f05",
         "src/core/dataDirFreeze.ts": "ea22878c83bd388c1ce090eb5edcd47b286d04dc79cf42e834b73bde8f702462",
-        "src/core/encryptedStore.ts": "8212aeb3ff9990cd3f66feb50e69a5719b1c65fd422aca71a62ee0e90d68c240",
+        "src/core/encryptedStore.ts": "aec30c50b8454f9597b5876533949ffa67ae509aaba40dbc65a850efea10bc30",
         "src/core/profileBackup.ts": "55d6e71a9c24fe9cd462ad27a2b4fed0660cf0cbfac2818d7c64585463ac3d94",
         "src/daemon/runtime.ts": "65320b5e4b7946b70e45c1a1cb3d8b1f6ec35e76e18906e2fce5dcbdebbc7d53",
         "src/main/settingsIpc.ts": "a69fe22dd2bedf31317027adb20d4647f59cef2774afbda624e36f76ca9e4c80",
@@ -1464,7 +1464,7 @@
         "tests/profileRestoreEqualsBackup.test.ts": "15f6255a2bc4ce0aac8304629b073e48dd35dfc78862314889515c294a20dc6f",
         "tests/profileRestoreQuiesce.test.ts": "5749f6ef42e618d35286f2f7dc818de71cfecfb0c2923ea102763d79ca823d81"
       },
-      "attestationDigest": "43cb95940694981cce9841ce2f0301c540ddb4c187dc157b30a01a5cb7a4e6d1"
+      "attestationDigest": "e16854177cd1c85af1bd69cad810ad6b515c7c4a9bec30642e249c4a248bf6a6"
     },
     "CLM-63": {
       "claimId": "CLM-63",
@@ -1537,12 +1537,12 @@
       "claimId": "CLM-67",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "9b5993203d17a549d303ccca61271d4d6d4f8da3",
-      "attestedAt": "2026-12-22T06:20:47.962Z",
+      "attestedCommit": "997e620f5960648c3c069b1a59a70d2fd72934ce",
+      "attestedAt": "2026-12-22T06:40:55.684Z",
       "rowDigest": "b54d5b4199a902eb45e45cc8cadd8c21cfd2f736b05ad6ca7514c5b6d7ecab1c",
       "citedFiles": {
         "PRIVACY.md": "5d062de6cf10b0f2f4e7ea38246f55e425cbc2e713418fdef433425f1101cd9b",
-        "src/core/encryptedStore.ts": "8212aeb3ff9990cd3f66feb50e69a5719b1c65fd422aca71a62ee0e90d68c240",
+        "src/core/encryptedStore.ts": "aec30c50b8454f9597b5876533949ffa67ae509aaba40dbc65a850efea10bc30",
         "src/core/paths.ts": "136b561d958e441f354d0f0b24e6f857b4c4c3329890b120b1eec55bf7440d70",
         "src/core/sealedColumns.ts": "97c414329ea475a42c7d9322be811b5d7d52d42df12c60e61f594f32380a9818",
         "src/core/snapshotVault.ts": "25acf92aa57e28714f1761224d799ca0b2c1b56cadfd90ef1cb83a4131901729",
@@ -1551,7 +1551,7 @@
         "tests/zpDataDirAudit.test.ts": "b167ae3ec71f3c29d1765720be1248b6ee43472ec766d1f91ccc61275c810347",
         "tests/zpSkillsOutsideDataDir.test.ts": "23b9716ecced1d0bbead2d2b07793636bb1c7f33964a0a4b891b07da69d12bae"
       },
-      "attestationDigest": "d1eb4020032211be402bc73683da72da1bd7c8746e386245ccce6ff7dbdccc88"
+      "attestationDigest": "0d0eda9fafeec691aa1e1e6ff8a1c601d4b9558eeda3af4e0ad120fdddf45164"
     },
     "CLM-68": {
       "claimId": "CLM-68",
@@ -1592,15 +1592,15 @@
       "claimId": "CLM-70",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "9b5993203d17a549d303ccca61271d4d6d4f8da3",
-      "attestedAt": "2026-12-22T06:20:47.962Z",
+      "attestedCommit": "997e620f5960648c3c069b1a59a70d2fd72934ce",
+      "attestedAt": "2026-12-22T06:40:55.684Z",
       "rowDigest": "7624e8cf486f8065c4d436d679c8ef79ce6dc91663effdd0469718ccccbdc212",
       "citedFiles": {
         "README.md": "c2f0ad0fc892567182ce946d7ab90eb0bf336ceeacdf3be09f5564591776edcc",
         "SECURITY.md": "96d5a569b434be05c91111b25f6125aa15b1204904f822cfc9e91afc76041f05",
         "src/cli/index.ts": "41c1fc6a72d2b5d69cc97211a2f726c78c386ac0db1fe673d8d32a436c9b654c",
         "src/core/durableFile.ts": "1a4478719a348c1aa58484b7ba680af7d78c1032c59c0396e9733409150c258f",
-        "src/core/encryptedStore.ts": "8212aeb3ff9990cd3f66feb50e69a5719b1c65fd422aca71a62ee0e90d68c240",
+        "src/core/encryptedStore.ts": "aec30c50b8454f9597b5876533949ffa67ae509aaba40dbc65a850efea10bc30",
         "src/core/keyRecovery.ts": "6d427a77cb6991b0e65a15e22f9339cb2fafaa188abd7938fb7d8147b65e3986",
         "tests/envPassphraseKeyringData.test.ts": "ed21e63cb3eea2febecb8279b714e6c53222dc5bdbcb41024bcafb9b0c175fe5",
         "tests/keyChangeCrash.test.ts": "84c849f9fefd860e0489e374055815c7b9957654663d6fd0892c85158635947a",
@@ -1610,7 +1610,7 @@
         "tests/recoveryKeyUseCli.test.ts": "8ad799454211ff90b8420ad5664535f5a32740e75bf705d99cd7b3951f294784",
         "tests/recoveryWithoutKeyring.test.ts": "7f7539c116f7c7f445a2133b82eceb052dd06ca0f33e9633fb18866baf698747"
       },
-      "attestationDigest": "19cad8b5c3a9823dcaf56727bbf75c18bc6def3febcf583cb613aa1fd9adec33"
+      "attestationDigest": "3bff1258c6b84512e71f45cb0eb01e4b1fb6cecb73f0b85eb6cb3b132bd230f9"
     },
     "CLM-71": {
       "claimId": "CLM-71",
@@ -5252,8 +5252,8 @@
       "claimId": "CLM-209",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "9b5993203d17a549d303ccca61271d4d6d4f8da3",
-      "attestedAt": "2026-12-22T06:20:47.962Z",
+      "attestedCommit": "997e620f5960648c3c069b1a59a70d2fd72934ce",
+      "attestedAt": "2026-12-22T06:40:55.684Z",
       "rowDigest": "261e1abb05f3231dced00b2cd347845069a06ff2e52b0f4ee36f486c893bb8c0",
       "citedFiles": {
         "evals/results/raw/README.md": "5a6143fb461899d075397d6f9f693948aab7e7008b6d2465654c641362a3a766",
@@ -5261,14 +5261,14 @@
         "src/core/cryptoPrimitives.ts": "ddf461be807a208404381b2d8706d252b1167f7b8b22ee82532eb5d174583a54",
         "src/core/durableHtnEngine.ts": "57b9b1219554b30e19112b37bd5260537392873520c913d37dabe01b64d7e372",
         "src/core/durableHtnWorkers.ts": "890c44d41d5060a7568404bfa57def79b8e51ca5a280fa646815e34b810e2582",
-        "src/core/encryptedStore.ts": "8212aeb3ff9990cd3f66feb50e69a5719b1c65fd422aca71a62ee0e90d68c240",
+        "src/core/encryptedStore.ts": "aec30c50b8454f9597b5876533949ffa67ae509aaba40dbc65a850efea10bc30",
         "src/core/keyRecovery.ts": "6d427a77cb6991b0e65a15e22f9339cb2fafaa188abd7938fb7d8147b65e3986",
         "src/core/missionPlan.ts": "94260f67c206795e08072483c349b0fceff62da6c415ca2105ae2f891c1cd881",
         "src/daemon/handlers/configRecoveryHandlers.ts": "018d69b0b94ef6d847c6a4ab6acd8849c360ba7ed6c686c6d7da1343d6047e26",
         "src/main/settingsHandlers/sovereignRecoveryIpc.ts": "24392bf941c91f7eb3eb60d6e7eca565b75d4d9332068fef7119795a16cf945e",
         "tests/recoveryShardsAndSkippedSteps.test.ts": "a4cece8f117c14fd1536e30dcff07535d4319b3855e5d1232344039acabb8ac3"
       },
-      "attestationDigest": "bd9c2b724058c29093413990752ad2c8f77bc0df5f63f8f5683a3eb29de697d6"
+      "attestationDigest": "852f3903c118d32890670bbe0345f18dbbe12c1bacba2d20c2e1a6b212afc8c2"
     },
     "CLM-210": {
       "claimId": "CLM-210",

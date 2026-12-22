@@ -21,8 +21,8 @@ const ROOT = join(import.meta.dirname, "..");
 /** Plain renames that move what is there aside or back, per file: how many, and why. */
 const MOVES_NOT_SAVES: Readonly<Record<string, { count: number; why: string }>> = {
   "src/core/encryptedStore.ts": {
-    count: 7,
-    why: "a stale creating-lock set aside and back; damaged files set aside and put back; files kept aside and quarantined at start",
+    count: 8,
+    why: "a stale creating-lock set aside and back; damaged files set aside and put back; damaged non-essential files quarantined at start; files kept aside and quarantined at start",
   },
   "src/core/heldForLater.ts": {
     count: 1,
@@ -31,8 +31,8 @@ const MOVES_NOT_SAVES: Readonly<Record<string, { count: number; why: string }>> 
   "src/core/keyRecovery.ts": { count: 2, why: "key files set aside for a recovery, and put back" },
   "src/core/mcpLockfile.ts": { count: 1, why: "a lockfile that does not open is set aside" },
   "src/core/profileBackup.ts": {
-    count: 5,
-    why: "folders and files moved aside for a restore, and put back (including interrupted-restore rollback)",
+    count: 6,
+    why: "folders and files moved aside for a restore, and put back (including interrupted-restore rollback and moving a failed restore journal aside)",
   },
   "src/core/sealedConfigFile.ts": { count: 1, why: "a refused settings file is set aside" },
   "src/core/sealedFile.ts": { count: 2, why: "a document that does not open is set aside" },
