@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WyomingTcpClient } from "../plugins/home-assistant-mqtt/wyoming.ts";
 import { AgentSpecMonitor } from "../src/core/agentSpecMonitor.ts";
@@ -17,7 +18,9 @@ import { generateListenerToken } from "../src/core/listenerSecurity.ts";
 import { MissionBoard, planMission, type DurableMission } from "../src/core/missionPlan.ts";
 import { toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
 import {
+  exportProfileBackup,
   getLastMixedRestoreWarning,
+  importProfileBackup,
   PRE_RESTORE_UNDER_DATA_KEY_SUFFIX,
   recoverInterruptedProfileRestore,
   RESTORE_JOURNAL_FILE,
@@ -315,6 +318,31 @@ describe("Audit 3 Wave 2B — Hands-Off Scheduled Missions, Workspace Read IFC, 
     expect(lsClean.decision).toBe("allow");
     expect(gitClean.decision).toBe("allow");
 
+    // Case (a2): benign local tools (recall / remember / write_file) + workspace read_file -> ls / git status remain allow.
+    const withRecall = makeBrainRig("Recall app notes, read src/app.ts, then run ls");
+    withRecall.tracker.recordToolResult("recall", { query: "app" }, "note about app");
+    await withRecall.tools["read_file"]?.handler?.({ path: "src/app.ts" } as never);
+    expect(
+      (await toolVerdict("run_command", { command: "ls" }, withRecall.host.policy() as PolicyContext)).decision,
+    ).toBe("allow");
+
+    const withRemember = makeBrainRig("Remember preference, read src/app.ts, then run git status");
+    withRemember.tracker.recordToolResult("remember", { text: "prefer tabs" }, "saved");
+    await withRemember.tools["read_file"]?.handler?.({ path: "src/app.ts" } as never);
+    expect(
+      (await toolVerdict("run_command", { command: "git status" }, withRemember.host.policy() as PolicyContext)).decision,
+    ).toBe("allow");
+
+    const withWrite = makeBrainRig("Write src/new.ts, read src/app.ts, then run git status");
+    await withWrite.tools["write_file"]?.handler?.({
+      path: "src/new.ts",
+      content: "export const created = true;\n",
+    } as never);
+    await withWrite.tools["read_file"]?.handler?.({ path: "src/app.ts" } as never);
+    expect(
+      (await toolVerdict("run_command", { command: "git status" }, withWrite.host.policy() as PolicyContext)).decision,
+    ).toBe("allow");
+
     // Case (b): web/outside text -> ls and git status MUST ask.
     const webOnly = makeBrainRig("Check webpage then run ls and git status");
     webOnly.host.noteOutsideText();
@@ -352,8 +380,14 @@ describe("Audit 3 Wave 2B — Hands-Off Scheduled Missions, Workspace Read IFC, 
     mkdirSync(snapDir, { recursive: true });
 
     const enc = new EncryptedStore({ dataDir, key: randomBytes(32) });
-    writeFileSync(join(dataDir, "alpha.enc"), '{"state":"new-alpha"}');
-    writeFileSync(join(dataDir, "beta.enc"), '{"state":"new-beta"}');
+    writeFileSync(
+      join(dataDir, "alpha.enc"),
+      JSON.stringify(enc.seal(Buffer.from('{"state":"new-alpha"}'), "alpha.enc")),
+    );
+    writeFileSync(
+      join(dataDir, "beta.enc"),
+      JSON.stringify(enc.seal(Buffer.from('{"state":"new-beta"}'), "beta.enc")),
+    );
     // alpha.enc has a valid copy, beta.enc rollback copy is deliberately damaged.
     writeFileSync(
       join(snapDir, `alpha.enc${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}`),
@@ -432,6 +466,35 @@ describe("Audit 3 Wave 2B — Hands-Off Scheduled Missions, Workspace Read IFC, 
     );
     expect(view.restoreMixedStateWarning).toEqual(warning);
     expect(readdirSync(backupsDir).some((f) => /^restore-failed-\d+\.json$/.test(f))).toBe(true);
+
+    // Fresh process reads persisted warning directly from disk (not relying on in-memory Map).
+    const freshOut = execFileSync(
+      process.execPath,
+      [
+        "-e",
+        `import(${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "..", "src", "core", "profileBackup.ts")).href)}).then((m) => console.log(JSON.stringify(m.getLastMixedRestoreWarning(${JSON.stringify(dataDir)}))))`,
+      ],
+      { encoding: "utf8" },
+    ).trim();
+    expect(JSON.parse(freshOut)).toEqual(warning);
+
+    // Subsequent clean importProfileBackup clears BOTH the in-memory warning and stale restore-failed-*.json files.
+    const cleanSrcDir = join(root, "clean-src");
+    mkdirSync(cleanSrcDir, { recursive: true });
+    const cleanSrcEnc = new EncryptedStore({ dataDir: cleanSrcDir, key: randomBytes(32) });
+    await cleanSrcEnc.writeEncrypted("config.enc", Buffer.from('{"ok":true}'));
+    const archivePath = join(root, "clean.anprof");
+    const pass = "test-passphrase-31-clear";
+    await exportProfileBackup(cleanSrcDir, archivePath, {
+      passphrase: pass,
+      encryptedStore: cleanSrcEnc,
+    });
+    await importProfileBackup(archivePath, dataDir, {
+      passphrase: pass,
+      targetEncryptedStore: enc,
+    });
+    expect(getLastMixedRestoreWarning(dataDir)).toBeNull();
+    expect(readdirSync(backupsDir).filter((f) => /^restore-failed-\d+\.json$/.test(f))).toEqual([]);
   });
 
   it("3.4: self-repair fences refuse edits to brainSessionAndHistory, brainTurnFinalizePhase, memory/review, and a2aFleetOrchestrator", async () => {
@@ -537,5 +600,67 @@ describe("Audit 3 Wave 2B — Hands-Off Scheduled Missions, Workspace Read IFC, 
     expect(smallTx.type).toBe("transcript");
     expect(smallTx.data?.["text"]).toBe(`ok:${totalBytes}`);
     expect(receivedPcms[1]?.equals(expectedPcm)).toBe(true);
+
+    // 4. dispatchRoomTts 100 s (3,200,000 B) with maxSocketBackpressureBytes (32 KiB) below Node's 64 KiB
+    // writableHighWaterMark: must NOT deadlock waiting for a "drain" event when writableNeedDrain is false.
+    const roomToken = generateListenerToken();
+    const roomTotalBytes = rate * width * 100; // 3,200,000 bytes (100 s @ 16 kHz mono 16-bit)
+    const roomPcm = Buffer.alloc(roomTotalBytes);
+    for (let i = 0; i < roomTotalBytes; i += 1) {
+      roomPcm[i] = (i * 31 + 11) & 0xff;
+    }
+    const roomServer = new WyomingMultiRoomBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      authToken: roomToken,
+      requestTimeoutMs: 5_000,
+      idleTimeoutMs: 5_000,
+      maxSocketBackpressureBytes: 32 * 1024,
+    });
+    const roomAddr = await roomServer.start();
+    cleanups.push(() => roomServer.stop());
+
+    const satClient = new WyomingTcpClient(roomAddr.host, roomAddr.port, {
+      authToken: roomToken,
+      maxResponseAudioBytes: 8 * 1024 * 1024,
+    });
+    cleanups.push(() => satClient.close());
+    await satClient.connect();
+    satClient.send({
+      type: "satellite-register",
+      data: { satelliteId: "sat-long-1", roomId: "studio", hardwareMuteState: "unmuted" },
+    });
+    const regAck = await satClient.nextEvent(5_000);
+    expect(regAck.type).toBe("satellite-registered");
+
+    const receivedChunks: Buffer[] = [];
+    let gotStart = false;
+    let gotStop = false;
+    const readDone = (async () => {
+      for (;;) {
+        const ev = await satClient.nextEvent(10_000);
+        if (ev.type === "audio-start") gotStart = true;
+        else if (ev.type === "audio-chunk" && ev.payload) receivedChunks.push(ev.payload);
+        else if (ev.type === "audio-stop") {
+          gotStop = true;
+          break;
+        } else if (ev.type === "error") {
+          throw new Error(`Unexpected Wyoming error: ${JSON.stringify(ev.data)}`);
+        }
+      }
+    })();
+
+    const receipt = await roomServer.dispatchRoomTts({
+      text: "Long 100s room reply",
+      targetSatelliteId: "sat-long-1",
+      audioPcm: roomPcm,
+      format: { rate, width, channels: 1 },
+    });
+    await readDone;
+    expect(receipt.delivered).toBe(true);
+    expect(receipt.bytesSent).toBe(roomTotalBytes);
+    expect(gotStart).toBe(true);
+    expect(gotStop).toBe(true);
+    expect(Buffer.concat(receivedChunks).equals(roomPcm)).toBe(true);
   }, testLimit(45_000));
 });

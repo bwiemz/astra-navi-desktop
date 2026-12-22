@@ -1174,9 +1174,10 @@ export async function importProfileBackup(
       if (note !== null) await writeAtomicPrivate(join(realTargetDir, SEALED_SINCE_FILE), note);
     }
 
-    // Commit point: delete the recovery journal; clean up an empty snapshot folder if nothing was saved.
+    // Commit point: delete the recovery journal and clear any stale mixed-restore warnings.
     await rm(journalPath, { force: true });
     journalPath = null;
+    await clearMixedRestoreWarningImpl(targetDataDir);
     if (!hadSavedCopies) {
       await rmdir(snapshotDir).catch(() => undefined);
       await rmdir(backupsRoot).catch(() => undefined);
@@ -1467,7 +1468,7 @@ export async function recoverInterruptedProfileRestore(
       }
 
       await rm(journalPath, { force: true });
-      clearMixedRestoreWarningImpl(targetDataDir);
+      await clearMixedRestoreWarningImpl(targetDataDir);
       recoveredAny = true;
     }
   } catch (error) {

@@ -457,8 +457,20 @@ export function recordMixedRestoreWarningImpl(
   return safe;
 }
 
-export function clearMixedRestoreWarningImpl(targetDataDir: string): void {
-  mixedRestoreWarningsByDir.delete(resolve(targetDataDir));
+export async function clearMixedRestoreWarningImpl(targetDataDir: string): Promise<void> {
+  const key = resolve(targetDataDir);
+  mixedRestoreWarningsByDir.delete(key);
+  const backupsRoot = join(key, PRE_RESTORE_BACKUPS_DIR);
+  try {
+    const names = await readdir(backupsRoot);
+    for (const name of names) {
+      if (RESTORE_FAILED_JOURNAL_RE.test(name)) {
+        await rm(join(backupsRoot, name), { force: true }).catch(() => undefined);
+      }
+    }
+  } catch {
+    // No pre-restore-backups directory or unreadable; ignore cleanly.
+  }
 }
 
 function parseFailedJournalWarning(

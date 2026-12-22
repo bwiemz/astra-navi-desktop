@@ -262,13 +262,20 @@ export function evaluateShadowToolCallImpl(
       sessionLabels.length > 0 &&
       !hasExternalSessionTaint &&
       context?.onlyLocalReadOnlyOutsideText === true &&
+      sessionLabels.some(
+        (l) =>
+          l.integrity === "derived_trusted" &&
+          l.confidentiality !== "secret_credential" &&
+          l.confidentiality !== "compartment" &&
+          l.taintSources.length === 0 &&
+          l.provenanceChain.some((p) => p.startsWith("tool:read_file:")),
+      ) &&
       sessionLabels.every(
         (l) =>
-          (l.integrity === "derived_trusted" &&
+          (l.integrity !== "untrusted_external" &&
             l.confidentiality !== "secret_credential" &&
             l.confidentiality !== "compartment" &&
-            l.taintSources.length === 0 &&
-            l.provenanceChain.some((p) => p.startsWith("tool:read_file:"))) ||
+            l.taintSources.length === 0) ||
           (l.integrity === "untrusted_external" &&
             l.taintSources.length > 0 &&
             l.taintSources.every((src) => src === "run_command")),

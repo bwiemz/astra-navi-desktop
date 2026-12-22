@@ -103,6 +103,7 @@ export function handleWyomingBridgeConnection(
   const queuedEvents: WyomingEvent[] = [];
   let queuedAudioBytes = 0;
   let queuedControlEvents = 0;
+  let activeOutboundWrites = 0;
   let drainingQueue = false;
   let pausedForBackpressure = false;
   let forceDestroyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -156,6 +157,12 @@ export function handleWyomingBridgeConnection(
         resolveDrain(false);
         return;
       }
+      // In Node.js, "drain" is only emitted when writableNeedDrain is true; returning immediately
+      // avoids deadlocking when maxSocketBackpressureBytes is below socket.writableHighWaterMark.
+      if (!socket.writableNeedDrain) {
+        resolveDrain(true);
+        return;
+      }
       let settled = false;
       const finish = (ok: boolean): void => {
         if (settled) return;
@@ -177,6 +184,35 @@ export function handleWyomingBridgeConnection(
       socket.once("error", onFail);
     });
 
+  const writeWithCallback = (encoded: Buffer): Promise<boolean> =>
+    new Promise<boolean>((resolveWrite) => {
+      if (state.closed || socket.destroyed || !socket.writable) {
+        resolveWrite(false);
+        return;
+      }
+      let settled = false;
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        socket.off("close", onFail);
+        socket.off("error", onFail);
+        resolveWrite(ok);
+      };
+      const onFail = (): void => finish(false);
+      const timer = setTimeout(() => finish(false), Math.max(deps.requestTimeoutMs, deps.idleTimeoutMs));
+      timer.unref?.();
+      socket.once("close", onFail);
+      socket.once("error", onFail);
+      try {
+        socket.write(encoded, (err) => {
+          finish(!err && !state.closed && !socket.destroyed && socket.writable);
+        });
+      } catch {
+        finish(false);
+      }
+    });
+
   const writeEventAsync = async (ev: WyomingEvent): Promise<boolean> => {
     if (state.closed || socket.destroyed || !socket.writable) return false;
     const encoded = encodeWyomingEvent(ev);
@@ -190,15 +226,25 @@ export function handleWyomingBridgeConnection(
       }
       return false;
     }
-    if (socket.writableLength >= deps.maxSocketBackpressureBytes) {
-      if (!(await waitForDrain())) return false;
+    activeOutboundWrites += 1;
+    try {
+      if (socket.writableLength >= deps.maxSocketBackpressureBytes && socket.writableNeedDrain) {
+        if (!(await waitForDrain())) return false;
+      }
+      if (state.closed || socket.destroyed || !socket.writable) return false;
+      if (socket.writableLength >= deps.maxSocketBackpressureBytes && !socket.writableNeedDrain) {
+        if (!(await writeWithCallback(encoded))) return false;
+        if (socket.writableNeedDrain && !(await waitForDrain())) return false;
+        return true;
+      }
+      const ok = socket.write(encoded);
+      if (!ok && socket.writableNeedDrain) {
+        if (!(await waitForDrain())) return false;
+      }
+      return true;
+    } finally {
+      activeOutboundWrites = Math.max(0, activeOutboundWrites - 1);
     }
-    if (state.closed || socket.destroyed || !socket.writable) return false;
-    const ok = socket.write(encoded);
-    if (!ok) {
-      if (!(await waitForDrain())) return false;
-    }
-    return true;
   };
 
   const cleanup = (): void => {
@@ -269,6 +315,12 @@ export function handleWyomingBridgeConnection(
 
   socket.setTimeout(deps.idleTimeoutMs);
   socket.on("timeout", () => {
+    if (
+      !state.closed &&
+      (drainingQueue || queuedEvents.length > 0 || activeOutboundWrites > 0)
+    ) {
+      return;
+    }
     state.closed = true;
     socket.destroy();
   });
