@@ -1,3 +1,4 @@
+import { createConnection } from "node:net";
 import { execFileSync, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -662,5 +663,66 @@ describe("Audit 3 Wave 2B — Hands-Off Scheduled Missions, Workspace Read IFC, 
     expect(gotStart).toBe(true);
     expect(gotStop).toBe(true);
     expect(Buffer.concat(receivedChunks).equals(roomPcm)).toBe(true);
+
+    // 5. Stalled peer during dispatchRoomTts must be reaped (re-arming idle timeout + destroying
+    // timed-out writes) so maxConnectionsPerIp slots never leak.
+    const stallToken = generateListenerToken();
+    const stallServer = new WyomingMultiRoomBridgeServer({
+      host: "127.0.0.1",
+      port: 0,
+      authToken: stallToken,
+      idleTimeoutMs: 100,
+      requestTimeoutMs: 250,
+      maxConnectionsPerIp: 1,
+      maxSocketBackpressureBytes: 16 * 1024,
+    });
+    const stallAddr = await stallServer.start();
+    cleanups.push(() => stallServer.stop());
+
+    const rawSock = createConnection({ host: stallAddr.host, port: stallAddr.port });
+    await new Promise<void>((res, rej) => {
+      rawSock.once("connect", () => res());
+      rawSock.once("error", rej);
+    });
+    rawSock.on("error", () => undefined);
+    const sendRaw = (ev: Record<string, unknown>): void => {
+      rawSock.write(`${JSON.stringify(ev)}\n`);
+    };
+    sendRaw({ type: "auth", data: { token: stallToken } });
+    sendRaw({
+      type: "satellite-register",
+      data: { satelliteId: "sat-stall-1", roomId: "kitchen", hardwareMuteState: "unmuted" },
+    });
+    await waitUntil(
+      () => stallServer.router.getSatellite("sat-stall-1")?.connected === true,
+      "stalled satellite registered",
+    );
+    // Stop reading completely so kernel TCP buffer fills and outbound write stalls.
+    rawSock.pause();
+    const stallReceipt = await stallServer.dispatchRoomTts({
+      text: "Stalled room stream",
+      targetSatelliteId: "sat-stall-1",
+      audioPcm: Buffer.alloc(4 * 1024 * 1024, 0x33),
+      format: { rate, width, channels: 1 },
+    });
+    expect(stallReceipt.delivered).toBe(false);
+    await waitUntil(
+      () => stallServer.router.getSatellite("sat-stall-1") === null || stallServer.router.getSatellite("sat-stall-1")?.connected === false,
+      "stalled satellite reaped after timeout",
+      3_000,
+    );
+    rawSock.destroy();
+
+    const replacement = new WyomingTcpClient(stallAddr.host, stallAddr.port, {
+      authToken: stallToken,
+    });
+    cleanups.push(() => replacement.close());
+    await replacement.connect(2_000);
+    replacement.send({
+      type: "satellite-register",
+      data: { satelliteId: "sat-stall-2", roomId: "kitchen", hardwareMuteState: "unmuted" },
+    });
+    const repAck = await replacement.nextEvent(2_000);
+    expect(repAck.type).toBe("satellite-registered");
   }, testLimit(45_000));
 });

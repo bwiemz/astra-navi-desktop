@@ -177,7 +177,11 @@ export function handleWyomingBridgeConnection(
       const onFail = (): void => finish(false);
       // Wait cleanly for kernel drain up to the connection idle timeout so long streamed replies
       // never cut off mid-utterance while the peer is actively reading.
-      const timer = setTimeout(() => finish(false), Math.max(deps.requestTimeoutMs, deps.idleTimeoutMs));
+      const timer = setTimeout(() => {
+        finish(false);
+        state.closed = true;
+        if (!socket.destroyed) socket.destroy();
+      }, Math.max(deps.requestTimeoutMs, deps.idleTimeoutMs));
       timer.unref?.();
       socket.once("drain", onDrain);
       socket.once("close", onFail);
@@ -200,7 +204,11 @@ export function handleWyomingBridgeConnection(
         resolveWrite(ok);
       };
       const onFail = (): void => finish(false);
-      const timer = setTimeout(() => finish(false), Math.max(deps.requestTimeoutMs, deps.idleTimeoutMs));
+      const timer = setTimeout(() => {
+        finish(false);
+        state.closed = true;
+        if (!socket.destroyed) socket.destroy();
+      }, Math.max(deps.requestTimeoutMs, deps.idleTimeoutMs));
       timer.unref?.();
       socket.once("close", onFail);
       socket.once("error", onFail);
@@ -319,6 +327,8 @@ export function handleWyomingBridgeConnection(
       !state.closed &&
       (drainingQueue || queuedEvents.length > 0 || activeOutboundWrites > 0)
     ) {
+      // Node.js socket "timeout" is one-shot; re-arm so the socket is still reaped once idle.
+      socket.setTimeout(deps.idleTimeoutMs);
       return;
     }
     state.closed = true;
