@@ -18,6 +18,7 @@ import type { ProvenanceClass } from "./memory.ts";
 import type { OfflineCoordinator } from "./offlineCoordinator.ts";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import {
+  canonicalJson,
   type ClusterFailoverController,
   type ClusterToolCallRequest,
   type ConfiguredClusterPeer,
@@ -104,6 +105,12 @@ export interface ClusterRoutedTurnRequest {
   readonly tools?: readonly Record<string, unknown>[];
   /** Native Astra `ChatSessionModelFunctions` forwarded to local fallback adapters so tool calling stays identical across cluster and local routes. */
   readonly providerTools?: ChatSessionModelFunctions;
+  /** Completed tool calls executed in earlier steps of the SAME multi-step turn (never re-run on failover). */
+  readonly priorCompletedToolCalls?: readonly {
+    readonly toolName: string;
+    readonly args: Record<string, unknown>;
+    readonly resultText: string;
+  }[];
   readonly dataClassification?: DataClassification;
   readonly sessionReadLocalOnly?: boolean;
   readonly credentials?: HomeClusterMtlsCredentials;
@@ -465,9 +472,14 @@ export async function runModelRouterClusterTurn(deps: {
         );
       }
       usedLocalProvider = local.id;
+      const priorCalls = request.priorCompletedToolCalls ?? [];
+      const priorCallKeys = new Set<string>(
+        priorCalls.map((t) => `${t.toolName}:${canonicalJson(t.args)}`),
+      );
       const blockedToolNames = new Set<string>([
         ...ctx.completedToolCalls.map((t) => t.toolName),
         ...ctx.interruptedToolCalls.map((t) => t.toolName),
+        ...priorCalls.map((t) => t.toolName),
       ]);
       const filteredProviderTools: ChatSessionModelFunctions | undefined = request.providerTools
         ? (() => {
@@ -480,6 +492,18 @@ export async function runModelRouterClusterTurn(deps: {
           })()
         : undefined;
       const continuationMessages = buildLocalContinuationMessages(wireMessages, ctx);
+      if (priorCalls.length > 0) {
+        const summary = priorCalls
+          .map(
+            (t) =>
+              `${t.toolName}(${canonicalJson(t.args)}) -> ${t.resultText.slice(0, 400)}`,
+          )
+          .join("; ");
+        continuationMessages.push({
+          role: "user",
+          content: `Completed verified tool calls ALREADY executed in earlier steps of this turn (do NOT call them again): ${summary}.`,
+        });
+      }
       const localRes = await local.complete({
         taskId,
         modelId: request.localModelId ?? request.modelId ?? "auto",
@@ -493,7 +517,11 @@ export async function runModelRouterClusterTurn(deps: {
         onTextChunk: request.onTextChunk,
       });
       localEmittedToolCalls = localRes.toolCalls
-        ? localRes.toolCalls.filter((tc) => !blockedToolNames.has(tc.name))
+        ? localRes.toolCalls.filter(
+            (tc) =>
+              !blockedToolNames.has(tc.name) &&
+              !priorCallKeys.has(`${tc.name}:${canonicalJson(tc.params)}`),
+          )
         : [];
       localFinishReason = localRes.finishReason ?? null;
       localTruncatedByLength =

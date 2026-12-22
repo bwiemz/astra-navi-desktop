@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
+import { canonicalJson } from "./clusterFailover.ts";
 import { fitWireMessagesToContext } from "./contextFit.ts";
 import { stripMemoriesForCloud, stripNotesForCloud, type ModelRouter } from "./modelRouter.ts";
 import type {
@@ -190,6 +191,32 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
     let completedNormally = false;
     let promptError: unknown = null;
     let currentStepStreamedText = "";
+    const priorCompletedToolCalls: { toolName: string; args: Record<string, unknown>; resultText: string }[] = [];
+    const priorCompletedByKey = new Map<string, string>();
+    const dedupedFunctions: ChatSessionModelFunctions | undefined = options?.functions
+      ? (() => {
+          const wrapped: Record<string, ChatSessionModelFunctions[string]> = {};
+          for (const [toolName, fn] of Object.entries(options.functions)) {
+            if (!fn) continue;
+            wrapped[toolName] = {
+              ...fn,
+              handler: async (params: unknown) => {
+                const argsObj =
+                  params && typeof params === "object" && !Array.isArray(params)
+                    ? (params as Record<string, unknown>)
+                    : {};
+                const key = `${toolName}:${canonicalJson(argsObj)}`;
+                const prev = priorCompletedByKey.get(key);
+                if (prev !== undefined) {
+                  return `[Already executed earlier in this turn — skipped duplicate call] ${prev}`;
+                }
+                return fn.handler(params as never);
+              },
+            } as ChatSessionModelFunctions[string];
+          }
+          return wrapped as ChatSessionModelFunctions;
+        })()
+      : undefined;
     const wrappedOnTextChunk = (delta: string): void => {
       if (delta) currentStepStreamedText += delta;
       options?.onTextChunk?.(delta);
@@ -207,7 +234,7 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
 
     try {
       const loopResult = await runSharedToolLoop({
-        functions: options?.functions,
+        functions: dedupedFunctions,
         maxTokens: options?.maxTokens,
         signal: options?.signal,
         modelResponseParts,
@@ -256,7 +283,7 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
               stepMessages.push({ role: "user", content: stripNotesForCloud(stepHook.userTurnTail) });
             }
           }
-          const activeFunctions = allowTools ? options?.functions : undefined;
+          const activeFunctions = allowTools ? dedupedFunctions : undefined;
           const wireTools = allowTools ? serializeFunctionsToOpenAiTools(activeFunctions) : [];
           let messagesForDispatch: SimpleProviderMessage[] = stepMessages;
           if (this.learnedContextWindow !== null) {
@@ -300,6 +327,9 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
             messages: messagesForDispatch,
             ...(wireTools.length > 0 ? { tools: wireTools } : {}),
             ...(activeFunctions ? { providerTools: activeFunctions } : {}),
+            ...(priorCompletedToolCalls.length > 0
+              ? { priorCompletedToolCalls: [...priorCompletedToolCalls] }
+              : {}),
             ...(typeof maxTokens === "number" ? { maxTokens } : {}),
             ...(typeof options?.temperature === "number" ? { temperature: options.temperature } : {}),
             ...(options?.signal ? { signal: options.signal } : {}),
@@ -342,6 +372,19 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
               : `[tool_calls: ${callSummary}]`,
           });
           for (const exec of executions) {
+            const argsObj =
+              exec.params && typeof exec.params === "object" && !Array.isArray(exec.params)
+                ? (exec.params as Record<string, unknown>)
+                : {};
+            priorCompletedToolCalls.push({
+              toolName: exec.realName,
+              args: argsObj,
+              resultText: exec.resultText,
+            });
+            priorCompletedByKey.set(
+              `${exec.realName}:${canonicalJson(argsObj)}`,
+              exec.resultText,
+            );
             workingMessages.push({
               role: "tool",
               toolCallId: exec.call.id,

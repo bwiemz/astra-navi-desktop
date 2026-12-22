@@ -18,6 +18,7 @@ import {
   resolveNarrowCustomNodeMount,
 } from "../src/core/buildFixCowSandbox.ts";
 import { CascadeController, DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.ts";
+import { CascadeAwareSession } from "../src/core/cascadeSession.ts";
 import { ClusterRoutedChatSession } from "../src/core/clusterChatSession.ts";
 import { ClusterFailoverController } from "../src/core/clusterFailover.ts";
 import { runModelRouterClusterTurn } from "../src/core/clusterFailoverRouter.ts";
@@ -39,16 +40,17 @@ import { ModelRouter } from "../src/core/modelRouter.ts";
 import type { ChatSessionLike, ChatSessionPromptOptions } from "../src/core/openaiBackend.ts";
 import {
   listPersistedIsolatedWorkers,
-  restorePersistedIsolatedWorkers,
   runIsolatedWriteWorker,
 } from "../src/core/orchestrationTools.ts";
+import { parseMacOsWindowsJson } from "../src/core/platform/macos.ts";
 import { buildPqcTlsServerOptions } from "../src/core/pqcTls.ts";
 import { LocalLlamaAdapter } from "../src/core/providers/localLlama.ts";
 import type { ProviderAdapter } from "../src/core/providers/types.ts";
-import { GIB, ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { defineChatSessionFunction } from "../src/core/toolFunction.ts";
 import { spawnTrainerWithAbort } from "../src/daemon/handlers/sdftTrainerProcess.ts";
+import type { BrainEvent } from "../src/shared/ipc.ts";
+import { expectNoThrownErrors, scriptedBrain } from "./helpers/scriptedBrain.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
@@ -158,9 +160,10 @@ afterEach(async () => {
 });
 
 describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Workers & SDFT", () => {
-  it("§1.3: preserves completed step tool calls/results in LocalLlamaAdapter failover without re-sending original prompt", async () => {
+  it("§1.3: real pinned PQC-TLS peer drop after step-1 tool call fails over to LocalLlamaAdapter without duplicating the tool", async () => {
     const seenHistories: ChatHistoryItem[][] = [];
     const seenPrompts: string[] = [];
+    const seenLocalToolNames: string[][] = [];
     let emailExecutions = 0;
 
     const localBridge = {
@@ -169,8 +172,9 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
           onSetHistory: (items) => {
             seenHistories.push(items);
           },
-          onPrompt: (text) => {
+          onPrompt: (text, opts) => {
             seenPrompts.push(text);
+            seenLocalToolNames.push(Object.keys(opts?.functions ?? {}));
           },
         });
         s.setChatHistory([{ type: "system", text: systemPrompt }]);
@@ -186,12 +190,64 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     const dataDir = await makeTemp("astra-tl3-13-");
     const enc = new EncryptedStore({ dataDir, key: randomBytes(32) });
     const failover = new ClusterFailoverController({ dataDir, encryptedStore: enc });
+
+    const { certPem, keyPem } = generateSelfSignedCertPem({
+      commonName: "failover-peer",
+      ipAddresses: ["127.0.0.1"],
+      days: 1,
+    });
+    const pin = certDerSha256(new X509Certificate(certPem).raw).toLowerCase();
+    let requestIndex = 0;
+    const srv = createTlsServer(
+      {
+        cert: certPem,
+        key: keyPem,
+        requestCert: false,
+        rejectUnauthorized: false,
+        ...buildPqcTlsServerOptions(),
+      },
+      (sock) => {
+        let raw = "";
+        sock.on("data", (chunk: Buffer) => {
+          raw += chunk.toString("utf8");
+          const sep = raw.indexOf("\r\n\r\n");
+          if (sep < 0) return;
+          const head = raw.slice(0, sep);
+          const clMatch = /content-length:\s*(\d+)/i.exec(head);
+          const expectedLen = clMatch ? Number(clMatch[1]) : 0;
+          const body = raw.slice(sep + 4);
+          if (Buffer.byteLength(body, "utf8") < expectedLen) return;
+          requestIndex += 1;
+          if (requestIndex === 1) {
+            const sse =
+              'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-email-1","type":"function","function":{"name":"send_email","arguments":"{\\"to\\":\\"bob@example.com\\"}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n';
+            sock.end(
+              `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(sse)}\r\nConnection: close\r\n\r\n${sse}`,
+            );
+          } else if (requestIndex === 2) {
+            // Re-emit the exact same tool call on step 2 to prove session-level dedup blocks re-execution too.
+            const sse =
+              'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-email-dup","type":"function","function":{"name":"send_email","arguments":"{\\"to\\":\\"bob@example.com\\"}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n';
+            sock.end(
+              `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(sse)}\r\nConnection: close\r\n\r\n${sse}`,
+            );
+          } else {
+            // Drop socket abruptly on step 3 so failover routes to LocalLlamaAdapter!
+            sock.destroy();
+          }
+        });
+      },
+    );
+    await new Promise<void>((res) => srv.listen(0, "127.0.0.1", () => res()));
+    cleanups.push(() => new Promise<void>((res) => srv.close(() => res())));
+    const port = (srv.address() as AddressInfo).port;
+
     await failover.upsertConfiguredPeer({
       id: "peer-1",
       label: "Office GPU",
-      host: "192.168.1.50",
-      port: 8443,
-      certPinSha256: "a".repeat(64),
+      host: "127.0.0.1",
+      port,
+      certPinSha256: pin,
       backend: "llama-server",
       role: "primary",
       modelId: "qwen3.5-27b",
@@ -202,66 +258,6 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
       clusterFailoverController: failover,
     });
 
-    let dispatchCount = 0;
-    const origDispatch = router.dispatchClusterTurnWithFailover.bind(router);
-    vi.spyOn(router, "dispatchClusterTurnWithFailover").mockImplementation(async (req) => {
-      dispatchCount += 1;
-      if (dispatchCount === 1) {
-        return {
-          turnId: "t1",
-          executedOn: "cluster",
-          failoverTriggered: false,
-          routedLocalReason: null,
-          failureCode: null,
-          failoverMs: null,
-          withinTarget: true,
-          content: "",
-          recoveredFromSealedCheckpoint: false,
-          recoveredTokens: 0,
-          recoveredToolCalls: 0,
-          corruptedToolCalls: 0,
-          mcp10Violations: 0,
-          interruptedToolCallsRequiringReapproval: 0,
-          circuit: await failover.getNodeHealth("peer-1"),
-          peerId: "peer-1",
-          negotiatedGroup: "X25519MLKEM768",
-          serverCertSha256: "a".repeat(64),
-          localFallbackProvider: null,
-          toolCalls: [{ id: "call-email-1", name: "send_email", params: { to: "bob@example.com" } }],
-        };
-      }
-      // Step 2: real failover path feeds stepMessages (with completed tool call + result) into LocalLlamaAdapter.complete!
-      const localRes = await localAdapter.complete({
-        taskId: req.taskId ?? "t",
-        systemPrompt: req.systemPrompt,
-        messages: req.messages ?? [],
-        dataClassification: "local-only",
-        tools: req.providerTools,
-      });
-      return {
-        turnId: "t2",
-        executedOn: "local_fallback",
-        failoverTriggered: true,
-        routedLocalReason: null,
-        failureCode: "PEER_SOCKET_DROPPED",
-        failoverMs: 12,
-        withinTarget: true,
-        content: localRes.text,
-        recoveredFromSealedCheckpoint: false,
-        recoveredTokens: 0,
-        recoveredToolCalls: 0,
-        corruptedToolCalls: 0,
-        mcp10Violations: 0,
-        interruptedToolCallsRequiringReapproval: 0,
-        circuit: await failover.getNodeHealth("peer-1"),
-        peerId: "peer-1",
-        negotiatedGroup: null,
-        serverCertSha256: null,
-        localFallbackProvider: "local-llama",
-      };
-    });
-    expect(origDispatch).toBeDefined();
-
     const session = new ClusterRoutedChatSession({
       modelRouter: router,
       taskId: "task-13",
@@ -271,6 +267,7 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     });
 
     const reply = await session.prompt("Send email to bob@example.com", {
+      maxToolSteps: 4,
       functions: {
         send_email: defineChatSessionFunction({
           description: "Send email",
@@ -283,14 +280,16 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
       },
     });
 
+    expect(requestIndex).toBe(3);
     expect(emailExecutions).toBe(1);
     expect(reply).toContain("already sent");
+    expect(seenLocalToolNames.at(-1) ?? []).not.toContain("send_email");
     const lastHistory = seenHistories.at(-1) ?? [];
     const serialized = JSON.stringify(lastHistory);
     expect(serialized).toContain("send_email");
     expect(serialized).toContain("SENT_RECEIPT_42");
     expect(seenPrompts.at(-1)).not.toBe("Send email to bob@example.com");
-    expect(seenPrompts.at(-1)).toMatch(/without repeating/i);
+    expect(seenPrompts.at(-1)).toMatch(/ALREADY executed|do NOT call them again/i);
   });
 
   it("§1.4: shrinks & retries context-length errors without striking circuit breaker and throws clearly when local fallback is unavailable", async () => {
@@ -532,106 +531,75 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     expect(streamed2.join("")).not.toContain("without prior conversation history");
   });
 
-  it("§2.8: CascadeAwareSession emits immediate progress, resets partial escalated text on mid-reply drop, and restores complete small reply", async () => {
-    const primaryAdapter: ProviderAdapter = {
-      id: "local-llama",
-      locality: "local-gguf",
-      getModelSpec: (m) => ({
-        provider: "local-llama",
-        modelId: m,
-        label: "Small 4B",
-        locality: "local-gguf",
-        supportsTools: true,
-        supportsVision: false,
-        supportsStructuredOutput: true,
-        contextWindow: 16_384,
-      }),
-      isAvailable: async () => ({ ok: true }),
-      createSession: () =>
-        makeFakeSession("SMALL: Complete answer.", {
-          chunks: ["SMALL: ", "Complete answer."],
-        }),
-      complete: async () => {
-        throw new Error("unused");
-      },
-    };
-    const bigAdapter: ProviderAdapter = {
-      id: "openai",
-      locality: "local-loopback",
-      getModelSpec: (m) => ({
-        provider: "openai",
-        modelId: m,
-        label: "Big 27B",
-        locality: "local-loopback",
-        supportsTools: true,
-        supportsVision: false,
-        supportsStructuredOutput: true,
-        contextWindow: 32_768,
-      }),
-      isAvailable: async () => ({ ok: true }),
-      createSession: () =>
-        makeFakeSession("", {
-          errorAfterChunks: ["Half a sen"],
-          error: new Error("TCP RST mid-stream"),
-        }),
-      complete: async () => {
-        throw new Error("unused");
-      },
-    };
-    const router = new ModelRouter({
-      providers: [primaryAdapter, bigAdapter],
-      resourceGovernor: new ResourceGovernor({
-        hardwareProfile: {
-          cpuThreads: 16,
-          systemRamBytes: 64 * GIB,
-          gpuName: "Test GPU",
-          gpuVendor: "nvidia",
-          totalVramBytes: 32 * GIB,
-          freeVramBytes: 24 * GIB,
-          unifiedMemory: false,
-          activeGameOrRender: false,
-        },
-      }),
-      cascadeController: new CascadeController({
+  it("§2.8: real Brain + MoodStream + CascadeAwareSession show escalation progress and never concatenate replies on mid-reply drop", async () => {
+    const runCase = async (spoken: boolean): Promise<{ text: string; waitingLabels: Array<string | null> }> => {
+      const dir = await makeTemp(`astra-tl3-28-${spoken ? "sp" : "tx"}-`);
+      const cascade = new CascadeController({
         config: { ...DEFAULT_CASCADE_CONFIG, enabled: true },
         escalationTarget: { provider: "openai", modelId: "qwen3.5-27b" },
-      }),
-      modelCallGate: {
-        open: async () => ({ settle: () => undefined, basis: "session" }) as never,
-        assertAllowed: async () => undefined,
-      } as never,
-    });
+      });
+      const primarySession = makeFakeSession("SMALL: Complete answer.", {
+        chunks: ["SMALL: ", "Complete answer."],
+      });
+      const bigSession = makeFakeSession("", {
+        errorAfterChunks: ["First sentence from big model. ", "Half a sen"],
+        error: new Error("TCP RST mid-stream"),
+      });
+      const cascadeSession = new CascadeAwareSession(
+        primarySession,
+        cascade,
+        async () => ({
+          session: bigSession,
+          targetLabel: "Big 27B",
+          leavesMachine: false,
+        }),
+      );
+      const rig = await scriptedBrain(dir, {
+        engine: { session: () => Promise.resolve(cascadeSession) },
+      });
+      cleanups.push(() => rig.brain.dispose());
+      cleanups.push(() => rig.config.whenSaved());
 
-    const { session } = router.createSessionForTask({
-      taskId: "cascade-mid-drop",
-      systemPrompt: "Sys",
-    });
-    let liveBuffer = "";
-    let resetCalls = 0;
-    const progressEvents: string[] = [];
-    const reply = await session.prompt("Check logs and then fix the config", {
-      onResponseChunk: (chunk) => {
-        if (chunk.segmentType) progressEvents.push(chunk.segmentType);
-      },
-      onDeclinedToolStep: () => {
-        resetCalls += 1;
-        liveBuffer = "";
-      },
-      onTextChunk: (c) => {
-        liveBuffer += c;
-      },
-    });
-    expect(progressEvents).toContain("escalation");
-    expect(resetCalls).toBe(1);
-    expect(reply).toBe("SMALL: Complete answer.");
-    expect(liveBuffer).toBe("SMALL: Complete answer.");
+      rig.brain.send("Check logs and summarize clearly", { spoken });
+      await rig.brain.whenIdle();
+      expectNoThrownErrors();
+      const text = rig.events
+        .filter((e): e is Extract<BrainEvent, { type: "text" }> => e.type === "text")
+        .map((e) => e.delta)
+        .join("");
+      const waitingLabels = rig.events
+        .filter((e): e is Extract<BrainEvent, { type: "waiting" }> => e.type === "waiting")
+        .map((e) => e.label);
+      return { text, waitingLabels };
+    };
+
+    const textTurn = await runCase(false);
+    expect(textTurn.waitingLabels).toContain("Refining reply...");
+    expect(textTurn.waitingLabels.at(-1)).toBeNull();
+    expect(textTurn.text).toBe("SMALL: Complete answer.");
+
+    const spokenTurn = await runCase(true);
+    expect(spokenTurn.waitingLabels).toContain("Refining reply...");
+    expect(spokenTurn.waitingLabels.at(-1)).toBeNull();
+    // Never concatenate primaryReply onto already-emitted escalated text.
+    expect(
+      spokenTurn.text.includes("First sentence from big model.") &&
+        spokenTurn.text.includes("SMALL: Complete answer."),
+    ).toBe(false);
+    expect(spokenTurn.text.length).toBeGreaterThan(0);
   });
 
   it("§2.2: fixes all 6 goal-constraint false blocks, false allows, and generic-caution prompting cases", async () => {
-    // 1. Contrastive carve-out allows editing server.ts while blocking unmentioned files.
+    // 1. Contrastive carve-out allows editing server.ts while blocking unmentioned files,
+    //    and obeys specificity precedence for directory bans vs file carve-outs (failing closed otherwise).
     const c1 = extractMissionConstraints("Don't change the API, but edit server.ts");
     expect(checkFileMutationAgainstConstraints("server.ts", "edit", c1).allowed).toBe(true);
     expect(checkFileMutationAgainstConstraints("api.ts", "edit", c1).allowed).toBe(false);
+    const c1Dir = extractMissionConstraints("Don't edit src/, except src/server.ts");
+    expect(checkFileMutationAgainstConstraints("src/server.ts", "edit", c1Dir).allowed).toBe(true);
+    expect(checkFileMutationAgainstConstraints("src/other.ts", "edit", c1Dir).allowed).toBe(false);
+    const c1BroadExcept = extractMissionConstraints("Don't edit src/server.ts, except src/");
+    expect(checkFileMutationAgainstConstraints("src/server.ts", "edit", c1BroadExcept).allowed).toBe(false);
 
     // 2. Adverbial "Read only the first 10 lines" does NOT trigger global read-only ban.
     const c2 = extractMissionConstraints("Read only the first 10 lines of log.txt, then write summary.md");
@@ -694,7 +662,13 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     );
     if ("problem" in planned) throw new Error(planned.problem);
     await board.add(planned.mission);
-    await new Promise((r) => setTimeout(r, 100));
+    const stepDeadline = Date.now() + 5_000;
+    while (Date.now() < stepDeadline) {
+      const state = board.get(planned.mission.id)?.steps[0]?.state;
+      if (state === "done" || state === "failed" || state === "interrupted" || state === "refused" || state === "skipped") break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    expect(board.get(planned.mission.id)?.steps[0]?.state).toBe("done");
     expect(asked).toBe(0);
     expect(ran).toBe(1);
   });
@@ -961,6 +935,131 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     expect(String(failRes)).toMatch(/could not inspect the open window list/i);
     expect(lookAtScreenSpy).not.toHaveBeenCalled();
     expect(lookAtSomSpy).not.toHaveBeenCalled();
+
+    // Case 4: macOS accessibility z-order (0 = topmost) parsed via parseMacOsWindowsJson MUST
+    // refuse an active topmost private window, mask a non-active topmost private window over Code,
+    // and leave an occluded private window unmasked.
+    lookAtSomSpy.mockClear();
+    const macTopPrivateLayout = parseMacOsWindowsJson(
+      JSON.stringify({
+        width: 1920,
+        height: 1080,
+        windows: [
+          {
+            id: "mac-secret",
+            pid: 10,
+            app: "KeePassXC",
+            title: "vault.kdbx",
+            active: true,
+            order: 0,
+            bounds: { x: 100, y: 100, width: 600, height: 400 },
+          },
+          {
+            id: "mac-code",
+            pid: 11,
+            app: "Code",
+            title: "app.ts",
+            active: false,
+            order: 1,
+            bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+          },
+        ],
+      }),
+    );
+    const toolsMacTop = createDesktopTools(makeToolHost(workspace), {
+      sight: { lookAtScreen: lookAtScreenSpy, lookAtWindowWithSom: lookAtSomSpy } as never,
+      ownApps: ["astra-navi"],
+      scriptDir: workspace,
+      adapter: {
+        windowManager: { layout: async () => macTopPrivateLayout, list: async () => [] },
+        accessibilityTree: { controls: async () => ({ controls: [], text: [] }) },
+      } as never,
+    });
+    const macActivePrivateRes = await toolsMacTop["look_at_screen"]?.handler?.({} as never);
+    expect(String(macActivePrivateRes)).toMatch(/keeps passwords and keys|private or excluded window/i);
+    expect(lookAtSomSpy).not.toHaveBeenCalled();
+
+    lookAtSomSpy.mockClear();
+    const macFloatingPrivateLayout = parseMacOsWindowsJson(
+      JSON.stringify({
+        width: 1920,
+        height: 1080,
+        windows: [
+          {
+            id: "mac-secret",
+            pid: 10,
+            app: "KeePassXC",
+            title: "vault.kdbx",
+            active: false,
+            order: 0,
+            bounds: { x: 100, y: 100, width: 600, height: 400 },
+          },
+          {
+            id: "mac-code",
+            pid: 11,
+            app: "Code",
+            title: "app.ts",
+            active: true,
+            order: 1,
+            bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+          },
+        ],
+      }),
+    );
+    const toolsMacFloating = createDesktopTools(makeToolHost(workspace), {
+      sight: { lookAtScreen: lookAtScreenSpy, lookAtWindowWithSom: lookAtSomSpy } as never,
+      ownApps: ["astra-navi"],
+      scriptDir: workspace,
+      adapter: {
+        windowManager: { layout: async () => macFloatingPrivateLayout, list: async () => [] },
+        accessibilityTree: { controls: async () => ({ controls: [], text: [] }) },
+      } as never,
+    });
+    await toolsMacFloating["look_at_screen"]?.handler?.({} as never);
+    expect(lookAtSomSpy).toHaveBeenCalledTimes(1);
+    const macFloatArg = (lookAtSomSpy.mock.calls as unknown[][])[0]?.[0] as { maskRects?: unknown[] };
+    expect(Array.isArray(macFloatArg.maskRects) && macFloatArg.maskRects.length > 0).toBe(true);
+
+    lookAtSomSpy.mockClear();
+    const macOccludedLayout = parseMacOsWindowsJson(
+      JSON.stringify({
+        width: 1920,
+        height: 1080,
+        windows: [
+          {
+            id: "mac-code",
+            pid: 11,
+            app: "Code",
+            title: "app.ts",
+            active: true,
+            order: 0,
+            bounds: { x: 0, y: 0, width: 1920, height: 1080 },
+          },
+          {
+            id: "mac-secret",
+            pid: 10,
+            app: "KeePassXC",
+            title: "vault.kdbx",
+            active: false,
+            order: 1,
+            bounds: { x: 100, y: 100, width: 600, height: 400 },
+          },
+        ],
+      }),
+    );
+    const toolsMacOccluded = createDesktopTools(makeToolHost(workspace), {
+      sight: { lookAtScreen: lookAtScreenSpy, lookAtWindowWithSom: lookAtSomSpy } as never,
+      ownApps: ["astra-navi"],
+      scriptDir: workspace,
+      adapter: {
+        windowManager: { layout: async () => macOccludedLayout, list: async () => [] },
+        accessibilityTree: { controls: async () => ({ controls: [], text: [] }) },
+      } as never,
+    });
+    await toolsMacOccluded["look_at_screen"]?.handler?.({} as never);
+    expect(lookAtSomSpy).toHaveBeenCalledTimes(1);
+    const macOccArg = (lookAtSomSpy.mock.calls as unknown[][])[0]?.[0] as { maskRects?: unknown[] };
+    expect(macOccArg.maskRects).toBeUndefined();
   });
 
   it("§2.7: never mounts ../../ broad dirs for app binaries and binds full worktree root while chdir-ing into subfolder", async () => {
@@ -1042,22 +1141,27 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     await durable2.load();
     const queue2 = new AgentQueueManager({ maxConcurrency: 2, durableStore: durable2 });
     const ws2 = new IsolatedWorkspaceManager({ runtimeDir: rtDir, workspaceDir: repoDir });
+    const missions2 = new MissionControl(repoDir, () => undefined, {
+      isolatedWorkspace: ws2,
+      isolatedWorkerQueue: queue2,
+      workspaceDir: repoDir,
+      preserveUnmergedWorktreesOnStop: true,
+    });
     cleanups.push(() => ws2.dispose());
 
     const persisted = listPersistedIsolatedWorkers(queue2);
-    expect(persisted.some((r) => r.missionId === "iw-persist-210")).toBe(true);
-    const restored = await restorePersistedIsolatedWorkers(queue2, ws2);
-    expect(restored.some((r) => r.missionId === "iw-persist-210")).toBe(true);
+    expect(persisted.some((r) => r.missionId === "iw-persist-210" && r.worktree.state === "active")).toBe(true);
 
-    const diff = await ws2.inspectWorktreeDiff("iw-persist-210");
+    // NO manual restorePersistedIsolatedWorkers call: MissionControl restores automatically!
+    const diff = await missions2.inspectWorktreeDiff("iw-persist-210");
     expect(diff.untrackedFiles).toContain("hello.txt");
 
     // Switch host repo branch away from `main` -> merge MUST fail closed with wrong_base_branch!
     execFileSync("git", ["checkout", "-b", "other-branch"], { cwd: repoDir, stdio: "ignore" });
-    const approval = await ws2.issuePcOnlyMergeApproval("iw-persist-210", {
+    const approval = await missions2.issueMergeApproval("iw-persist-210", {
       channel: "pc_local_console",
     });
-    const wrongBranchMerge = await ws2.mergeWorktreeIntoBase("iw-persist-210", {
+    const wrongBranchMerge = await missions2.mergeWorktree("iw-persist-210", {
       approvalToken: approval,
       channel: "pc_local_console",
     });
@@ -1066,9 +1170,9 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     expect(wrongBranchMerge.blockedBy).toBe("wrong_base_branch");
     expect(wrongBranchMerge.actualBranch).toBe("other-branch");
 
-    // Switch back to `main` -> the SAME unconsumed approval token succeeds cleanly!
+    // Switch back to `main` -> the SAME unconsumed approval token succeeds cleanly and updates persisted state to merged!
     execFileSync("git", ["checkout", "main"], { cwd: repoDir, stdio: "ignore" });
-    const okMerge = await ws2.mergeWorktreeIntoBase("iw-persist-210", {
+    const okMerge = await missions2.mergeWorktree("iw-persist-210", {
       approvalToken: approval,
       channel: "pc_local_console",
     });
@@ -1076,6 +1180,9 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     expect(okMerge.merged).toBe(true);
     expect(okMerge.baseBranch).toBe("main");
     expect(existsSync(join(repoDir, "hello.txt"))).toBe(true);
+    expect(
+      listPersistedIsolatedWorkers(queue2).find((r) => r.missionId === "iw-persist-210")?.worktree.state,
+    ).toBe("merged");
     await queue2.dispose();
   }, testLimit(30_000));
 

@@ -225,23 +225,34 @@ export class CascadeAwareSession implements ChatSessionLike {
         : rawStitchedPrompt;
       let escalatedReply: string;
       let escalatedStreamed = false;
+      let escalatedPartial = "";
       const escalationOptions: ChatSessionPromptOptions = {
         ...options,
         ...(options?.omniAudio ? { omniAudio: null } : {}),
         ...(options?.onTextChunk
           ? {
               onTextChunk: (chunk: string) => {
-                if (chunk) escalatedStreamed = true;
+                if (chunk) {
+                  escalatedStreamed = true;
+                  escalatedPartial += chunk;
+                }
                 options.onTextChunk?.(chunk);
               },
             }
           : {}),
       };
-      const recoverPrimaryAfterDrop = (): void => {
-        if (escalatedStreamed) {
-          options?.onDeclinedToolStep?.();
+      const recoverAfterDrop = (): string => {
+        if (!escalatedStreamed) {
+          flushPrimaryToCaller();
+          return primaryReply;
         }
-        flushPrimaryToCaller();
+        const rolledBack = options?.onEscalationRollback?.() === true;
+        if (rolledBack) {
+          flushPrimaryToCaller();
+          return primaryReply;
+        }
+        // Downstream already emitted escalated text: never append the primary reply onto it.
+        return escalatedPartial.trim() ? escalatedPartial : primaryReply;
       };
       try {
         escalatedReply = await target.session.prompt(stitchedPrompt, escalationOptions);
@@ -253,7 +264,8 @@ export class CascadeAwareSession implements ChatSessionLike {
           throw error;
         }
         // Refused before anything was sent (no consent for that model) or failed mid-escalation:
-        // keep the already-completed primary reply intact instead of losing it or leaving half a sentence.
+        // roll back held escalated text cleanly and restore the completed primary reply, or keep
+        // the already-emitted escalated partial without concatenating both replies.
         if (error instanceof EscalationRefusedError || error instanceof OffMachineRefusedError) {
           this.cascadeController.recordPolicyBlock();
         } else {
@@ -262,12 +274,10 @@ export class CascadeAwareSession implements ChatSessionLike {
             error instanceof Error ? error.message : String(error),
           );
         }
-        recoverPrimaryAfterDrop();
-        return primaryReply;
+        return recoverAfterDrop();
       }
       if (!escalatedReply.trim()) {
-        recoverPrimaryAfterDrop();
-        return primaryReply;
+        return recoverAfterDrop();
       }
       this.cascadeController.recordEscalated();
       const escalatedModelItem = [...target.session.getChatHistory()]

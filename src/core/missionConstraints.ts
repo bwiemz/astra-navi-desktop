@@ -993,7 +993,17 @@ export function checkFileMutationAgainstConstraints(
     return checkDeleteAgainstConstraints(targetPath, constraints, workspaceRoot);
   }
   const matched = pathMatchesForbidden(targetPath, constraints.forbiddenWritePaths, workspaceRoot);
+  const allowedMatch =
+    !constraints.readOnly &&
+    constraints.allowedWritePaths &&
+    constraints.allowedWritePaths.length > 0
+      ? pathMatchesForbidden(targetPath, constraints.allowedWritePaths, workspaceRoot)
+      : null;
   if (matched) {
+    // Honor an explicit, strictly more specific carve-out (e.g. "Don't edit src/, except src/server.ts").
+    if (allowedMatch !== null && allowedMatch.length > matched.length) {
+      return { allowed: true, code: null, reason: null };
+    }
     return {
       allowed: false,
       code: "PROHIBITED_BY_MISSION_CONSTRAINT",
@@ -1001,12 +1011,7 @@ export function checkFileMutationAgainstConstraints(
     };
   }
   if (constraints.readOnly || constraints.forbidAllWrites) {
-    if (
-      !constraints.readOnly &&
-      constraints.allowedWritePaths &&
-      constraints.allowedWritePaths.length > 0 &&
-      pathMatchesForbidden(targetPath, constraints.allowedWritePaths, workspaceRoot) !== null
-    ) {
+    if (allowedMatch !== null) {
       return { allowed: true, code: null, reason: null };
     }
     return {

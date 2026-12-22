@@ -265,6 +265,12 @@ export async function executePromptStreamPhase(
 
   const useMonotonicToolPrefix =
     !message.event && !message.correction && !brain.turnAway && !activeLocality?.leavesMachine;
+  let escalationWaitingShown = false;
+  const clearEscalationWaiting = (): void => {
+    if (!escalationWaitingShown) return;
+    escalationWaitingShown = false;
+    deps.emit({ type: "waiting", label: null, progress: null });
+  };
   const promptRun = session.prompt(ctx.prompt, {
     ...(bias
       ? {
@@ -272,7 +278,22 @@ export async function executePromptStreamPhase(
         }
       : {}),
     onResponseChunk: (chunk) => {
+      if (chunk.type === "segment" && chunk.segmentType === "escalation") {
+        waiting.end();
+        ctx.receivedResponseChunk = true;
+        if (!escalationWaitingShown) {
+          escalationWaitingShown = true;
+          deps.emit({ type: "waiting", label: "Refining reply...", progress: null });
+        }
+        if (!message.spoken && !brain.moodStream.isHoldingForVerification()) {
+          brain.moodStream.beginVerificationHold();
+        }
+        return;
+      }
       waiting.end();
+      if (chunk.type === "text" && !brain.moodStream.isHoldingForVerification()) {
+        clearEscalationWaiting();
+      }
       ctx.receivedResponseChunk = true;
       if (bias) {
         thinking =
@@ -363,6 +384,13 @@ export async function executePromptStreamPhase(
       onDeclinedToolStep: () => {
         brain.moodStream.discardHeldPreToolNarration();
       },
+      onEscalationRollback: () => {
+        if (brain.moodStream.hasEmittedText()) return false;
+        brain.moodStream.discardHeldPreToolNarration();
+        ctx.receivedTextChunk = false;
+        clearEscalationWaiting();
+        return true;
+      },
       onStepTextCommitted: () => {
         brain.moodStream.commitHeldStepBoundary();
       },
@@ -395,6 +423,9 @@ export async function executePromptStreamPhase(
       }
     },
     onTextChunk: (chunk) => {
+      if (!brain.moodStream.isHoldingForVerification()) {
+        clearEscalationWaiting();
+      }
       ctx.receivedTextChunk = true;
       const cleanChunk = foldStripper.push(chunk);
       if (!cleanChunk) {
@@ -435,6 +466,7 @@ export async function executePromptStreamPhase(
     }
     throw err;
   } finally {
+    clearEscalationWaiting();
     stopListener?.();
     if (brain.turnMarks !== null) brain.leaveMarksStub(brain.turnMarks.stub);
   }

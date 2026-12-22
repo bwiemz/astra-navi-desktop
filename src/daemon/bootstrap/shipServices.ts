@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import type { ActionLog } from "../../core/actionLog.ts";
 import { Agenda } from "../../core/agenda.ts";
+import { getDefaultWorkspaceWorkflowRuntime } from "../../core/agentQueueCore.ts";
 import { AgendaWatch } from "../../core/agendaWatch.ts";
 import type { AntiCheatBoundaryGuard } from "../../core/antiCheatGuard.ts";
 import type { Brain } from "../../core/brain.ts";
@@ -393,6 +394,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
         locked: deps.isLocked() || deps.isScreenLocked(),
       }),
       preserveUnmergedWorktreesOnStop: true,
+      isolatedWorkerQueue: () => getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null,
       workspaceDir: workspace,
       skillDistiller: () => deps.evolutionSdft.getSkillDistiller(),
       leaseGuard: () => deps.syncConnectors.getActiveMissionLeaseManager(),
@@ -404,6 +406,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       },
     },
   );
+  void missions.restorePersistedWorktrees().catch(() => undefined);
 
   const approvalDesk = new ApprovalDesk({
     showAtPc: async (card, sensitive, signal) => {
