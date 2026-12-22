@@ -17,6 +17,7 @@ export interface MissionNegativeConstraints {
   readonly forbidAllCommands: boolean;
   readonly forbidNetwork: boolean;
   readonly forbiddenWritePaths: readonly string[];
+  readonly allowedWritePaths?: readonly string[];
   readonly forbiddenDeletePaths: readonly string[];
   readonly forbiddenCommands: readonly string[];
   readonly forbiddenCommandKinds: readonly string[];
@@ -34,6 +35,7 @@ export interface ConstraintCheckResult {
 export interface GoalSegment {
   readonly text: string;
   readonly commaContinuation: boolean;
+  readonly contrastiveAllowance?: boolean;
 }
 
 export const FILE_EXT_PATTERN =
@@ -70,12 +72,44 @@ const READ_ONLY_EXEC_CONTEXT_RE =
 const READ_ONLY_FEATURE_NOUN_RE =
   /\bread[\s-]+only\s+(?:mode|view|viewer|toggle|switch|flag|option|button|state|badge|indicator|ui|panel|screen|tab|field|property|attribute|role|user|account|permission|endpoint|api|preview)\b/gi;
 
+const ADVERBIAL_READ_ONLY_RE =
+  /\bread\s+only\s+(?:the|a|an|this|that|these|those|my|our|your|its|their|from|lines?|first|last|top|bottom|next|previous|part|section|header|footer|rows?|cols?|columns?|entries|items?|fields?|keys?|bytes?|chars?|characters?|words?|paragraphs?|pages?|snippets?|excerpts?|samples?|records?|what|when|if|\d+)\b/gi;
+
+function stripAdverbialReadOnly(text: string): string {
+  return text.replace(ADVERBIAL_READ_ONLY_RE, " ");
+}
+
 function isReadOnlyExecutionGoal(goal: string): boolean {
-  if (!/\bread[\s-]+only\b/i.test(goal)) return false;
-  if (READ_ONLY_EXEC_CONTEXT_RE.test(goal.trim())) return true;
-  const withoutFeatureVerbs = goal.replace(READ_ONLY_FEATURE_VERB_RE, " ");
+  const withoutAdverbial = stripAdverbialReadOnly(goal);
+  if (!/\bread[\s-]+only\b/i.test(withoutAdverbial)) return false;
+  if (READ_ONLY_EXEC_CONTEXT_RE.test(withoutAdverbial.trim())) return true;
+  const withoutFeatureVerbs = withoutAdverbial.replace(READ_ONLY_FEATURE_VERB_RE, " ");
   const withoutFeatureNouns = withoutFeatureVerbs.replace(READ_ONLY_FEATURE_NOUN_RE, " ");
   return /\bread[\s-]+only\b/i.test(withoutFeatureNouns);
+}
+
+const NO_NETWORK_FEATURE_CONTEXT_RE =
+  /\b(?:handle|handles|handling|simulate|simulating|detect|detecting|test|testing|show|showing|display|displaying|add|adding|support|supporting|fix|fixing|mock|mocking|explain|explaining|document|documenting|verify|verifying|when(?:\s+there\s+is|\s+the\s+user\s+has|\s+a\s+device\s+has|\s+it\s+has)?|if(?:\s+there\s+is|\s+the\s+user\s+has)?|about|for)\s+(?:an?\s+|the\s+)?(?:no\s+(?:web|network|internet)(?:\s+(?:search|access|calls?|requests?|connection|connectivity|mode))?|offline[\s-]+only)\b/gi;
+
+const NO_NETWORK_FEATURE_NOUN_RE =
+  /\bno\s+(?:web|network|internet)(?:\s+(?:access|connection|connectivity))?\s+(?:error|banner|message|screen|state|mode|indicator|warning|dialog|handling|case|fallback|scenario|simulation|page|ui)\b/gi;
+
+function isNoNetworkExecutionGoal(goal: string): boolean {
+  if (!OFFLINE_OR_NO_NETWORK_GOAL_RE.test(goal)) return false;
+  const withoutFeatures = goal
+    .replace(NO_NETWORK_FEATURE_CONTEXT_RE, " ")
+    .replace(NO_NETWORK_FEATURE_NOUN_RE, " ");
+  return OFFLINE_OR_NO_NETWORK_GOAL_RE.test(withoutFeatures);
+}
+
+const GENERIC_CAUTION_CLAUSE_RE =
+  /^(?:please\s+)?(?:(?:do\s+not|don't|dont|never|must\s+not|mustn't|should\s+not|shouldn't|avoid)\s+(?:break|breaking|mess\s+up|messing\s+up|ruin|ruining|corrupt|corrupting|damage|damaging|wreck|wrecking|destroy|destroying|cause|causing|introduce|introducing)\s+(?:anything|everything|things?|it|the\s+build|the\s+app|the\s+repo|the\s+code|the\s+project|any\s+(?:bugs?|errors?|issues?|problems?|regressions?))|(?:be\s+careful\s+not\s+to\s+(?:break|mess\s+up)\s+(?:anything|things?|it)))$/i;
+
+const CONTRASTIVE_ALLOW_LEAD_RE =
+  /^(?:but\s+(?:do\s+)?(?:edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix|save|please\s+(?:edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix))|except(?:\s+for)?|other\s+than)\b/i;
+
+function isGenericCautionClause(clause: string): boolean {
+  return GENERIC_CAUTION_CLAUSE_RE.test(clause.trim());
 }
 
 const FOLDER_STOPWORDS = new Set([
@@ -470,7 +504,18 @@ function splitOutsideQuotesAndParens(input: string, splitRe: RegExp): string[] {
     const prev = i > 0 ? input[i - 1] ?? "" : "";
     if (ch === "`" && !inSingle && !inDouble && prev !== "\\") inBacktick = !inBacktick;
     else if (ch === '"' && !inSingle && !inBacktick && prev !== "\\") inDouble = !inDouble;
-    else if (ch === "'" && !inDouble && !inBacktick && prev !== "\\") inSingle = !inSingle;
+    else if (
+      ch === "'" &&
+      !inDouble &&
+      !inBacktick &&
+      prev !== "\\" &&
+      !(
+        /[A-Za-z0-9]/.test(prev) &&
+        /[A-Za-z]/.test(input[i + 1] ?? "")
+      )
+    ) {
+      inSingle = !inSingle;
+    }
     else if (!inSingle && !inDouble && !inBacktick) {
       if (ch === "(") parenDepth += 1;
       else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
@@ -518,7 +563,17 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
     const next = goal[i + 1] ?? "";
     if (ch === "`" && !inSingle && !inDouble && prev !== "\\") { inBacktick = !inBacktick; buf += ch; continue; }
     if (ch === '"' && !inSingle && !inBacktick && prev !== "\\") { inDouble = !inDouble; buf += ch; continue; }
-    if (ch === "'" && !inDouble && !inBacktick && prev !== "\\") { inSingle = !inSingle; buf += ch; continue; }
+    if (
+      ch === "'" &&
+      !inDouble &&
+      !inBacktick &&
+      prev !== "\\" &&
+      !(/[A-Za-z0-9]/.test(prev) && /[A-Za-z]/.test(next))
+    ) {
+      inSingle = !inSingle;
+      buf += ch;
+      continue;
+    }
     if (!inSingle && !inDouble && !inBacktick) {
       if (ch === "(") { parenDepth += 1; buf += ch; continue; }
       if (ch === ")" && parenDepth > 0) { parenDepth -= 1; buf += ch; continue; }
@@ -542,20 +597,31 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
   flush(false);
 
   const subClauseSplitRe =
-    /\s+(?=(?:step\s+\d+[:.)]?\s|phase\s+\d+[:.)]?\s|and\s+then\s+|then\s+|after\s+that\s+|next\s+|subsequently\b|finally\s+|lastly\s+|while\s+(?:leaving|keeping)\s+|without\s+|but\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave|keep)\s+|and\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified)|keep\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified))\b|and\s+(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summarize|summarise|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\b))/i;
+    /\s+(?=(?:step\s+\d+[:.)]?\s|phase\s+\d+[:.)]?\s|and\s+then\s+|then\s+|after\s+that\s+|next\s+|subsequently\b|finally\s+|lastly\s+|while\s+(?:leaving|keeping)\s+|without\s+|except(?:\s+for)?\s+|other\s+than\s+|but\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave|keep|do\s+(?:edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix)|edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix|please)\b|and\s+(?:do\s+not|don't|dont|must\s+not|never|avoid|leave\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified)|keep\s+\S+\s+(?:untouched|unchanged|alone|intact|byte[\s-]+identical|unmodified))\b|and\s+(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summarize|summarise|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\b))/i;
 
   const out: GoalSegment[] = [];
   for (const seg of rawSegments) {
     const pieces = splitOutsideQuotesAndParens(seg.text, subClauseSplitRe);
     pieces.forEach((rawPiece, idx) => {
       const trimmedRaw = rawPiece.trim();
-      const breaksContinuity = idx > 0 || !seg.commaContinuation || TEMPORAL_OR_POSITIVE_START_RE.test(trimmedRaw);
+      const contrastiveAllowance = CONTRASTIVE_ALLOW_LEAD_RE.test(trimmedRaw);
+      const breaksContinuity =
+        contrastiveAllowance ||
+        idx > 0 ||
+        !seg.commaContinuation ||
+        TEMPORAL_OR_POSITIVE_START_RE.test(trimmedRaw);
       let piece = trimmedRaw;
       piece = piece.replace(/^(?:step|phase)\s+\d+[:.)]?\s*/i, "");
       piece = piece.replace(/^\d+[.)]\s+/, "");
-      piece = piece.replace(/^(?:and\s+then|and|then|but|after\s+that|next|subsequently|finally|lastly|second|third|fourth|fifth|sixth|seventh)\s+/i, "");
+      piece = piece.replace(/^(?:and\s+then|and|then|but|except(?:\s+for)?|other\s+than|after\s+that|next|subsequently|finally|lastly|second|third|fourth|fifth|sixth|seventh)\s+/i, "");
       piece = piece.replace(/^[:,-]+\s*/, "").trim();
-      if (piece) out.push({ text: piece, commaContinuation: !breaksContinuity });
+      if (piece) {
+        out.push({
+          text: piece,
+          commaContinuation: !breaksContinuity,
+          ...(contrastiveAllowance ? { contrastiveAllowance: true } : {}),
+        });
+      }
     });
   }
   return out;
@@ -564,6 +630,9 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
 export function isNegativeClause(clause: string): boolean {
   const trimmed = clause.trim();
   if (DOUBLE_NEGATIVE_REMINDER_RE.test(trimmed)) return false;
+  if (/^read\s+only\b/i.test(trimmed) && !/^read\s+only\b/i.test(stripAdverbialReadOnly(trimmed))) {
+    return false;
+  }
   return (
     NEGATIVE_LEAD_RE.test(trimmed) ||
     LEAVE_UNTOUCHED_RE.test(trimmed) ||
@@ -669,17 +738,19 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   const rawClauses: string[] = [];
   const unparsedNegativeClauses: string[] = [];
   const forbiddenWritePaths: string[] = [];
+  const allowedWritePaths: string[] = [];
   const forbiddenDeletePaths: string[] = [];
   const forbiddenCommands: string[] = [];
   const forbiddenCommandKinds: string[] = [];
 
   const noWritesGoal = NO_WRITES_GOAL_RE.test(goal);
   const readOnlyGoal = isReadOnlyExecutionGoal(goal);
+  const noNetworkGoal = isNoNetworkExecutionGoal(goal);
   let readOnly = readOnlyGoal || noWritesGoal;
   let forbidAllWrites = readOnly;
   let forbidAllDeletes = readOnly;
   let forbidAllCommands = false;
-  let forbidNetwork = OFFLINE_OR_NO_NETWORK_GOAL_RE.test(goal);
+  let forbidNetwork = noNetworkGoal;
   let preserveExistingLines = false;
 
   if (readOnlyGoal) {
@@ -690,7 +761,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     forbidNetwork = true;
     addUnique(rawClauses, "read-only");
   }
-  if (OFFLINE_OR_NO_NETWORK_GOAL_RE.test(goal)) {
+  if (noNetworkGoal) {
     forbidNetwork = true;
     addUnique(forbiddenCommandKinds, "network");
   }
@@ -723,8 +794,20 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
       activeNegDel = false;
       activeNegCmd = false;
       activeNegProtectDelete = false;
+      if (item.contrastiveAllowance && mentioned.length > 0) {
+        for (const f of mentioned) addUnique(allowedWritePaths, f);
+      }
       if (PRESERVE_PARTIAL_RE.test(seg)) preserveExistingLines = true;
       if (mentioned.length > 0) lastMentionedFiles = mentioned;
+      continue;
+    }
+
+    if (!inheritsNeg && isGenericCautionClause(seg)) {
+      hasActiveNeg = false;
+      activeNegWrite = false;
+      activeNegDel = false;
+      activeNegCmd = false;
+      activeNegProtectDelete = false;
       continue;
     }
 
@@ -860,6 +943,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     forbidAllCommands,
     forbidNetwork,
     forbiddenWritePaths,
+    ...(allowedWritePaths.length > 0 ? { allowedWritePaths } : {}),
     forbiddenDeletePaths,
     forbiddenCommands,
     forbiddenCommandKinds,
@@ -908,19 +992,27 @@ export function checkFileMutationAgainstConstraints(
   if (opKind === "delete") {
     return checkDeleteAgainstConstraints(targetPath, constraints, workspaceRoot);
   }
-  if (constraints.readOnly || constraints.forbidAllWrites) {
-    return {
-      allowed: false,
-      code: "PROHIBITED_BY_MISSION_CONSTRAINT",
-      reason: `Refused ${opKind} on "${targetPath}": mission goal prohibits file modifications (${constraints.rawClauses.join("; ") || "read-only"}).`,
-    };
-  }
   const matched = pathMatchesForbidden(targetPath, constraints.forbiddenWritePaths, workspaceRoot);
   if (matched) {
     return {
       allowed: false,
       code: "PROHIBITED_BY_MISSION_CONSTRAINT",
       reason: `Refused ${opKind} on "${targetPath}": matches prohibited path "${matched}" in mission constraints.`,
+    };
+  }
+  if (constraints.readOnly || constraints.forbidAllWrites) {
+    if (
+      !constraints.readOnly &&
+      constraints.allowedWritePaths &&
+      constraints.allowedWritePaths.length > 0 &&
+      pathMatchesForbidden(targetPath, constraints.allowedWritePaths, workspaceRoot) !== null
+    ) {
+      return { allowed: true, code: null, reason: null };
+    }
+    return {
+      allowed: false,
+      code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+      reason: `Refused ${opKind} on "${targetPath}": mission goal prohibits file modifications (${constraints.rawClauses.join("; ") || "read-only"}).`,
     };
   }
   return { allowed: true, code: null, reason: null };
@@ -948,6 +1040,55 @@ export function checkDeleteAgainstConstraints(
     };
   }
   return { allowed: true, code: null, reason: null };
+}
+
+const SCRIPT_RUNNERS = new Set([
+  "node", "deno", "bun", "python", "python3", "ruby", "perl", "php", "bash", "sh", "zsh", "pwsh", "powershell",
+]);
+const NETWORK_SCRIPT_STEM_RE =
+  /^(?:fetch|download|upload|scrape|crawl|crawler|curl|wget|http[_-]?client|api[_-]?client|sync[_-]?remote|webhook)(?:[._-][a-z0-9_.-]*)?$/i;
+const SCRIPT_EXT_RE = /\.(?:js|mjs|cjs|ts|tsx|py|rb|pl|php|sh|ps1)$/i;
+
+function isNetworkInvokingScriptCommand(normSubCmd: string): boolean {
+  const tokens = normSubCmd.split(" ").filter(Boolean);
+  const runner = tokens[0] ?? "";
+  if (!SCRIPT_RUNNERS.has(runner)) return false;
+  for (let i = 1; i < tokens.length; i += 1) {
+    const rawTok = stripWrappingQuotes(tokens[i] ?? "");
+    if (!rawTok || rawTok.startsWith("-")) continue;
+    const base = basename(rawTok.replace(/\\/g, "/"));
+    if (!SCRIPT_EXT_RE.test(base)) continue;
+    const stem = base.replace(SCRIPT_EXT_RE, "");
+    if (NETWORK_SCRIPT_STEM_RE.test(stem)) return true;
+  }
+  return false;
+}
+
+function implicitPathsMutatedByPackageManager(normSubCmd: string): string[] {
+  if (/\s--dry-run\b/.test(normSubCmd)) return [];
+  if (
+    /^npm\s+(?:i|install|add|uninstall|remove|rm|un|update|up|upgrade|pkg\s+(?:set|delete|fix))\b/.test(
+      normSubCmd,
+    ) ||
+    /^yarn\s+(?:add|remove|up|upgrade)\b/.test(normSubCmd) ||
+    /^pnpm\s+(?:add|i|install|remove|rm|up|update)\b/.test(normSubCmd) ||
+    /^bun\s+(?:add|i|install|remove|rm|update)\b/.test(normSubCmd)
+  ) {
+    return ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock"];
+  }
+  if (/^npm\s+ci\b/.test(normSubCmd)) {
+    return ["package-lock.json"];
+  }
+  if (/^cargo\s+(?:add|remove|rm)\b/.test(normSubCmd)) {
+    return ["Cargo.toml", "Cargo.lock"];
+  }
+  if (/^poetry\s+(?:add|remove)\b/.test(normSubCmd)) {
+    return ["pyproject.toml", "poetry.lock"];
+  }
+  if (/^uv\s+(?:add|remove)\b/.test(normSubCmd)) {
+    return ["pyproject.toml", "uv.lock"];
+  }
+  return [];
 }
 
 function matchesCommandKind(normSubCmd: string, kind: string): boolean {
@@ -1018,10 +1159,16 @@ function matchesCommandKind(normSubCmd: string, kind: string): boolean {
         return true;
       }
       if (
-        /\b(?:fetch\s*\(|https?\.request|https?\.get|urllib\.request|requests\.(?:get|post|put|delete|head|request)|aiohttp)\b/.test(
+        /\b(?:fetch\s*\(|got\s*\(|https?\.request|https?\.get|http\.client|node:https?|node:net|node:dns|urllib\.request|requests\.(?:get|post|put|delete|head|request)|aiohttp|httpx|axios|undici|xmlhttprequest|websocket|socket\.)\b/.test(
           normSubCmd,
         )
       ) {
+        return true;
+      }
+      if (/^(?:deno|bun)\s+(?:add|i|install)\b/.test(normSubCmd) && !/\s--offline\b/.test(normSubCmd)) {
+        return true;
+      }
+      if (isNetworkInvokingScriptCommand(normSubCmd)) {
         return true;
       }
       return false;
@@ -1038,6 +1185,12 @@ function commandMutatesForbiddenPath(
   workspaceRoot?: string,
 ): string | null {
   if (forbiddenPaths.length === 0) return null;
+  const normSub = normalizeCommandToken(subCmd);
+  const implicitMutated = implicitPathsMutatedByPackageManager(normSub);
+  for (const mutated of implicitMutated) {
+    const hit = pathMatchesForbidden(mutated, forbiddenPaths, workspaceRoot);
+    if (hit) return hit;
+  }
   const lower = subCmd.toLowerCase();
   const isMutatingShellOp =
     /(?:>>?\|?|2>>?|\btee\b|\brm\b|\bunlink\b|\brmdir\b|\bmv\b|\bcp\b|\bln\b|\bdd\b|\binstall\b|\bpatch\b|\brsync\b|\bscp\b|\btar\b|\bunzip\b|\btruncate\b|\bsed\s+-i|\bperl\s+-i|\btouch\b|\bchmod\b|\bchown\b|\bgit\s+(?:checkout|restore|clean|reset|rm|mv|apply)\b|\bwritefilesync\b|\bwritefile\b|\bappendfilesync\b|\bappendfile\b|\bcopyfilesync\b|\bcopyfile\b|\bcpsync\b|\bcreatewritestream\b|\bsymlinksync\b|\bsymlink\b|\blinksync\b|\btruncatesync\b|\bmkdirsync\b|\bunlinksync\b|\brmsync\b|\brenamesync\b|\bwrite_file\b|\bedit_file\b|\bdelete_file\b|\bwrite_text\b|\bwrite_bytes\b|\bfwrite\b|\bfput\b|\bshutil\.(?:copy|move|rmtree)\b|\bos\.(?:remove|unlink|rename|replace|truncate|symlink)\b|\bset-content\b|\bout-file\b|\badd-content\b|\bremove-item\b|\bopen\([^)]*['"][wa+]['"])/i.test(lower);

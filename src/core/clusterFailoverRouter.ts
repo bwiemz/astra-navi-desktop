@@ -1,4 +1,11 @@
 import {
+  estimateWireTokens,
+  fitWireMessagesToContext,
+  isContextOverflowText,
+  isWireContextOverflowError,
+  parseReportedContextLimit,
+} from "./contextFit.ts";
+import {
   type DataRoutingPolicy,
 } from "./dataRoutingPolicy.ts";
 import {
@@ -43,6 +50,38 @@ import {
  *   `ProviderAdapter` (`local-llama` / `ManagedLlamaServerBackend`) — ZERO synthetic fallback tokens.
  */
 
+export const DEFAULT_CLUSTER_CONTEXT_TOKENS = 32_768;
+
+/** True when a Home Cluster peer error indicates the prompt exceeded the peer's context window. */
+export function isClusterContextLengthError(err: unknown): boolean {
+  if (err && typeof err === "object") {
+    const rec = err as { contextLengthExceeded?: unknown; httpStatus?: unknown; responseBody?: unknown; code?: unknown };
+    if (rec.contextLengthExceeded === true || rec.code === "CONTEXT_LENGTH_EXCEEDED") return true;
+    if (
+      (rec.httpStatus === 400 || rec.httpStatus === 413 || rec.httpStatus === 422) &&
+      typeof rec.responseBody === "string" &&
+      isContextOverflowText(rec.responseBody)
+    ) {
+      return true;
+    }
+  }
+  return isWireContextOverflowError(err);
+}
+
+function computeClusterInputBudget(contextWindow: number | undefined, maxTokens: number | undefined): number {
+  const effectiveWindow =
+    typeof contextWindow === "number" && Number.isFinite(contextWindow) && contextWindow >= 1_024
+      ? Math.floor(contextWindow)
+      : DEFAULT_CLUSTER_CONTEXT_TOKENS;
+  const reserveOutput = Math.min(
+    typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0
+      ? Math.floor(maxTokens)
+      : 1_024,
+    Math.floor(effectiveWindow * 0.25),
+  );
+  return Math.max(1_024, effectiveWindow - reserveOutput);
+}
+
 export interface ClusterRoutedTurnRequest {
   readonly taskId?: string;
   readonly conversationId?: string;
@@ -54,6 +93,9 @@ export interface ClusterRoutedTurnRequest {
   readonly modelId?: string;
   readonly localModelId?: string;
   readonly localModelTier?: "9b" | "27b";
+  /** Optional advertised peer context window (tokens) used to trim outgoing messages before dispatch. */
+  readonly contextWindow?: number;
+  readonly onLearnedContextWindow?: (tokens: number) => void;
   readonly systemPrompt?: string;
   readonly prompt?: string;
   readonly messages?: readonly SimpleProviderMessage[];
@@ -210,7 +252,12 @@ export async function runModelRouterClusterTurn(deps: {
     const local = pickLocalFallbackAdapter();
     if (!local) {
       throw new Error(
-        `NO_LOCAL_FALLBACK_PROVIDER: Cannot execute local inference (${reasonCode}) because no local provider is registered.`,
+        `NO_LOCAL_FALLBACK_PROVIDER: Cannot execute local inference (${reasonCode}) because no local model is downloaded or available on this computer.`,
+      );
+    }
+    if (local.readyWithoutDownload?.() === false) {
+      throw new Error(
+        `NO_LOCAL_FALLBACK_MODEL: Cannot execute local inference (${reasonCode}) because no local model is downloaded on this computer.`,
       );
     }
     const res = await local.complete({
@@ -298,6 +345,10 @@ export async function runModelRouterClusterTurn(deps: {
   const clusterEmittedToolCalls: { id: string; name: string; params: Record<string, unknown> }[] = [];
   let localEmittedToolCalls: { id: string; name: string; params: Record<string, unknown> }[] = [];
 
+  const initialBudget = computeClusterInputBudget(request.contextWindow, request.maxTokens);
+  const initialFit = fitWireMessagesToContext(wireMessages, request.tools ?? [], initialBudget);
+  const fittedWireMessages: OpenAiPinnedPqcChatMessage[] = initialFit.messages;
+
   const result = await failoverController.runTurnWithFailover({
     turnId: request.turnId,
     conversationId: request.conversationId ?? `router-${taskId}`,
@@ -320,39 +371,79 @@ export async function runModelRouterClusterTurn(deps: {
           apiKey: request.apiKey,
           credentials: request.credentials,
         };
-        const chatReq = {
-          model: targetModel,
-          messages: wireMessages,
-          maxTokens: request.maxTokens,
-          temperature: request.temperature,
-          tools: request.tools,
-        };
-        const streamHooks = {
-          signal: mergedController.signal,
-          idleTimeoutMs: request.idleTimeoutMs,
-          firstTokenTimeoutMs: request.firstTokenTimeoutMs,
-          onToken: (delta: string) => {
-            cb.onToken(delta);
-            request.onTextChunk?.(delta);
-          },
-          onToolCall: (call: ClusterToolCallRequest) => {
-            clusterEmittedToolCalls.push({
-              id: call.callId,
-              name: call.toolName,
-              params: call.args,
-            });
-            cb.onToolCall(call);
-          },
-          onTelemetry: (t: { gpuTempC: number; throttling: boolean }) => cb.onTelemetry(t),
-        };
-        const streamRes =
-          peer.backend === "mlx-distributed-byo" && tb5RdmaBridge
+        let emittedAnyToken = false;
+        const invokePeer = async (messagesForPeer: readonly OpenAiPinnedPqcChatMessage[]) => {
+          const chatReq = {
+            model: targetModel,
+            messages: messagesForPeer,
+            maxTokens: request.maxTokens,
+            temperature: request.temperature,
+            tools: request.tools,
+          };
+          const streamHooks = {
+            signal: mergedController.signal,
+            idleTimeoutMs: request.idleTimeoutMs,
+            firstTokenTimeoutMs: request.firstTokenTimeoutMs,
+            onToken: (delta: string) => {
+              emittedAnyToken = true;
+              cb.onToken(delta);
+              request.onTextChunk?.(delta);
+            },
+            onToolCall: (call: ClusterToolCallRequest) => {
+              clusterEmittedToolCalls.push({
+                id: call.callId,
+                name: call.toolName,
+                params: call.args,
+              });
+              cb.onToolCall(call);
+            },
+            onTelemetry: (t: { gpuTempC: number; throttling: boolean }) => cb.onTelemetry(t),
+          };
+          return peer.backend === "mlx-distributed-byo" && tb5RdmaBridge
             ? await tb5RdmaBridge.streamPinnedTb5Peer(peerTarget, chatReq, streamHooks, {
                 connectTimeoutMs: request.connectTimeoutMs,
               })
             : await streamOpenAiChatViaPinnedPqcTls(peerTarget, chatReq, streamHooks, {
                 connectTimeoutMs: request.connectTimeoutMs,
               });
+        };
+        let streamRes;
+        try {
+          streamRes = await invokePeer(fittedWireMessages);
+        } catch (err) {
+          if (emittedAnyToken || !isClusterContextLengthError(err)) throw err;
+          const reportedLimit = parseReportedContextLimit(err);
+          if (reportedLimit !== null) {
+            request.onLearnedContextWindow?.(reportedLimit);
+          }
+          const currentEst = estimateWireTokens(fittedWireMessages, request.tools ?? []);
+          const retryBudget =
+            reportedLimit !== null
+              ? Math.max(
+                  1_024,
+                  Math.floor(reportedLimit * 0.75) -
+                    Math.min(request.maxTokens ?? 1_024, Math.floor(reportedLimit * 0.25)),
+                )
+              : Math.max(1_024, Math.floor(currentEst * 0.55));
+          const shrunk = fitWireMessagesToContext(
+            fittedWireMessages,
+            request.tools ?? [],
+            retryBudget,
+          );
+          try {
+            streamRes = await invokePeer(shrunk.messages);
+          } catch (retryErr) {
+            if (isClusterContextLengthError(retryErr)) {
+              throw Object.assign(
+                new Error(
+                  `CONTEXT_LENGTH_EXCEEDED: Home Cluster peer "${peer.id}" rejected the prompt as too long even after shrinking to fit (${retryErr instanceof Error ? retryErr.message : String(retryErr)}).`,
+                ),
+                { code: "CONTEXT_LENGTH_EXCEEDED", contextLengthExceeded: true },
+              );
+            }
+            throw retryErr;
+          }
+        }
         negotiatedGroup = streamRes.negotiatedGroup;
         serverCertSha256 = streamRes.serverCertSha256;
         return streamRes;
@@ -366,6 +457,11 @@ export async function runModelRouterClusterTurn(deps: {
       if (!local) {
         throw new Error(
           `NO_LOCAL_FALLBACK_PROVIDER: Cluster failover for peer "${peer.id}" requires a registered local inference provider.`,
+        );
+      }
+      if (local.readyWithoutDownload?.() === false) {
+        throw new Error(
+          `NO_LOCAL_FALLBACK_MODEL: Home Cluster peer "${peer.id}" could not complete the turn and no local model is downloaded on this computer to fall back to.`,
         );
       }
       usedLocalProvider = local.id;
@@ -402,11 +498,21 @@ export async function runModelRouterClusterTurn(deps: {
       localFinishReason = localRes.finishReason ?? null;
       localTruncatedByLength =
         localRes.truncatedByLength === true || localRes.finishReason === "length";
+      if (
+        !localRes.text.trim() &&
+        !ctx.partialOutput.trim() &&
+        localEmittedToolCalls.length === 0
+      ) {
+        throw new Error(
+          `LOCAL_FALLBACK_EMPTY_REPLY: Home Cluster peer "${peer.id}" could not complete the turn and local fallback returned an empty reply.`,
+        );
+      }
       return localRes.text;
     },
     toolGate: request.toolGate,
     executeTool: request.executeTool,
     classifyError: (err) => {
+      if (isClusterContextLengthError(err)) return "CONTEXT_LENGTH_EXCEEDED";
       if (err instanceof ClusterAdapterError || err instanceof HomeClusterFabricError) return err.code;
       if (err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string") {
         return (err as { code: string }).code;

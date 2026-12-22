@@ -361,7 +361,17 @@ describe("Audit 2 Wave 2 — Missions, Constraints, Build-Fix CoW Sandbox & Self
         args: ["-v"],
         bwrapBinaryPath: null,
       }),
-    ).toThrow(/not implemented|allowUnsandboxedFallback/i);
+    ).toThrow(/unavailable on Windows/i);
+    expect(() =>
+      resolveCowCommandExecutionPlan({
+        platform: "win32",
+        worktreePath: "C:\\Temp\\wt",
+        hostRepoPath: "C:\\Users\\Dev\\repo",
+        command: "node",
+        args: ["-v"],
+        bwrapBinaryPath: null,
+      }),
+    ).not.toThrow(/allowUnsandboxedFallback/i);
 
     // Windows explicit fallback reports unsandboxed honestly
     const winFallback = resolveCowCommandExecutionPlan({

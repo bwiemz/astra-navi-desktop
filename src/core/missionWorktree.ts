@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, existsSync } from "node:fs";
 import { lstat, mkdir, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -168,6 +168,7 @@ export type WorktreeMergeBlockReason =
   | "invalid_pc_only_approval"
   | "diff_changed"
   | "dirty_base_repo"
+  | "wrong_base_branch"
   | "merge_conflict"
   | "lease_denied"
   | "git_error";
@@ -178,6 +179,7 @@ export interface WorktreeMergeResult {
   missionId: string;
   branch?: string;
   baseBranch?: string;
+  actualBranch?: string;
   mergeCommit?: string;
   cleanedUp?: boolean;
   blockedBy?: WorktreeMergeBlockReason;
@@ -538,6 +540,39 @@ export class MissionWorktreeManager {
     return out;
   }
 
+  /** Re-registers a persisted active worktree after daemon/app restart if its folder still exists, resolving `baseCommit` from git if redacted. */
+  async restoreWorktree(info: Omit<MissionWorktreeInfo, "baseCommit"> & { baseCommit?: string }): Promise<boolean> {
+    if (info.state !== "active") return false;
+    if (!existsSync(info.worktreePath) || !existsSync(info.repoRoot)) return false;
+    try {
+      validateMissionWorktreeId(info.missionId);
+      validateGitRefName(info.branch);
+      validateGitRefName(info.baseBranch);
+    } catch {
+      return false;
+    }
+    let resolvedBaseCommit =
+      typeof info.baseCommit === "string" && /^[0-9a-f]{40}$/i.test(info.baseCommit)
+        ? info.baseCommit
+        : "";
+    if (!resolvedBaseCommit) {
+      resolvedBaseCommit = await this.gitExec(
+        info.baseBranch && info.baseBranch !== "HEAD"
+          ? ["merge-base", info.baseBranch, info.branch]
+          : ["rev-parse", "HEAD"],
+        { cwd: info.repoRoot },
+      )
+        .then((res) => res.stdout.trim())
+        .catch(() => "");
+    }
+    if (!/^[0-9a-f]{40}$/i.test(resolvedBaseCommit)) return false;
+    this.worktrees.set(info.missionId, {
+      ...info,
+      baseCommit: resolvedBaseCommit,
+    });
+    return true;
+  }
+
   /**
    * Inspects all changes in a mission's isolated worktree (both committed and uncommitted/untracked)
    * relative to `baseCommit`, producing stat, unified diff preview, and a canonical `diffDigest`.
@@ -892,6 +927,37 @@ export class MissionWorktreeManager {
         baseBranch: entry.baseBranch,
         blockedBy: "dirty_base_repo",
         reason: "Base repository has uncommitted changes; commit or stash them before merging worktree.",
+      };
+    }
+
+    // Verify the repository is actually on the recorded target branch BEFORE consuming the token or merging!
+    const currentHeadRef = await this.gitExec(["symbolic-ref", "--quiet", "--short", "HEAD"], {
+      cwd: entry.repoRoot,
+    })
+      .then((res) => res.stdout.trim())
+      .catch(() => "");
+    if (entry.baseBranch && entry.baseBranch !== "HEAD" && currentHeadRef !== entry.baseBranch) {
+      return {
+        ok: false,
+        merged: false,
+        missionId,
+        branch: entry.branch,
+        baseBranch: entry.baseBranch,
+        actualBranch: currentHeadRef || "HEAD",
+        blockedBy: "wrong_base_branch",
+        reason: `Refused merge: repository is currently on "${currentHeadRef || "detached HEAD"}", not recorded target branch "${entry.baseBranch}". Switch back to "${entry.baseBranch}" before merging.`,
+      };
+    }
+    if (entry.baseBranch === "HEAD" && currentHeadRef !== "") {
+      return {
+        ok: false,
+        merged: false,
+        missionId,
+        branch: entry.branch,
+        baseBranch: entry.baseBranch,
+        actualBranch: currentHeadRef,
+        blockedBy: "wrong_base_branch",
+        reason: `Refused merge: worktree was based on detached HEAD, but repository is currently on "${currentHeadRef}". Check out the original commit before merging.`,
       };
     }
 

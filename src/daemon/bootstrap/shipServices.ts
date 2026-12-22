@@ -392,6 +392,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
         handsOff: config.value.handsOff === true,
         locked: deps.isLocked() || deps.isScreenLocked(),
       }),
+      preserveUnmergedWorktreesOnStop: true,
       workspaceDir: workspace,
       skillDistiller: () => deps.evolutionSdft.getSkillDistiller(),
       leaseGuard: () => deps.syncConnectors.getActiveMissionLeaseManager(),

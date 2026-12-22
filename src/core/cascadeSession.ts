@@ -110,6 +110,7 @@ export class CascadeAwareSession implements ChatSessionLike {
     const bufferedPrimaryChunks: string[] = [];
     let sawPrimaryTextChunk = false;
     let primaryFlushed = false;
+    let emittedEscalationProgress = false;
     const primaryOptions: ChatSessionPromptOptions | undefined = cascadeActive
       ? {
           ...options,
@@ -117,6 +118,10 @@ export class CascadeAwareSession implements ChatSessionLike {
             ? {
                 onTextChunk: (chunk: string) => {
                   bufferedPrimaryChunks.push(chunk);
+                  if (chunk && !emittedEscalationProgress) {
+                    emittedEscalationProgress = true;
+                    options.onResponseChunk?.({ type: "segment", segmentType: "escalation" });
+                  }
                 },
               }
             : {}),
@@ -125,6 +130,10 @@ export class CascadeAwareSession implements ChatSessionLike {
                 onResponseChunk: (chunk) => {
                   if (chunk.type === "text") {
                     sawPrimaryTextChunk = true;
+                    if (!emittedEscalationProgress) {
+                      emittedEscalationProgress = true;
+                      options.onResponseChunk?.({ type: "segment", segmentType: "escalation" });
+                    }
                     return;
                   }
                   options.onResponseChunk?.(chunk);
@@ -134,7 +143,16 @@ export class CascadeAwareSession implements ChatSessionLike {
           onStepTextCommitted: undefined,
         }
       : options;
-    const primaryReply = await this.primary.prompt(text, primaryOptions);
+    let primaryReply: string;
+    try {
+      primaryReply = await this.primary.prompt(text, primaryOptions);
+    } catch (primaryErr) {
+      if (cascadeActive && options?.signal?.aborted && bufferedPrimaryChunks.length > 0) {
+        for (const chunk of bufferedPrimaryChunks) options.onTextChunk?.(chunk);
+        if (sawPrimaryTextChunk) options.onResponseChunk?.({ type: "text" });
+      }
+      throw primaryErr;
+    }
     const flushPrimaryToCaller = (): void => {
       if (!cascadeActive || primaryFlushed) return;
       primaryFlushed = true;
@@ -219,14 +237,23 @@ export class CascadeAwareSession implements ChatSessionLike {
             }
           : {}),
       };
+      const recoverPrimaryAfterDrop = (): void => {
+        if (escalatedStreamed) {
+          options?.onDeclinedToolStep?.();
+        }
+        flushPrimaryToCaller();
+      };
       try {
         escalatedReply = await target.session.prompt(stitchedPrompt, escalationOptions);
       } catch (error) {
         if (options?.signal?.aborted) {
+          if (!escalatedStreamed && primaryReply.trim()) {
+            flushPrimaryToCaller();
+          }
           throw error;
         }
         // Refused before anything was sent (no consent for that model) or failed mid-escalation:
-        // keep the already-completed primary reply intact instead of losing it.
+        // keep the already-completed primary reply intact instead of losing it or leaving half a sentence.
         if (error instanceof EscalationRefusedError || error instanceof OffMachineRefusedError) {
           this.cascadeController.recordPolicyBlock();
         } else {
@@ -235,15 +262,11 @@ export class CascadeAwareSession implements ChatSessionLike {
             error instanceof Error ? error.message : String(error),
           );
         }
-        if (!escalatedStreamed) {
-          flushPrimaryToCaller();
-        }
+        recoverPrimaryAfterDrop();
         return primaryReply;
       }
       if (!escalatedReply.trim()) {
-        if (!escalatedStreamed) {
-          flushPrimaryToCaller();
-        }
+        recoverPrimaryAfterDrop();
         return primaryReply;
       }
       this.cascadeController.recordEscalated();

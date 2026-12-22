@@ -1,13 +1,14 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
   buildSnapshotCapturedEvent,
   type SnapshotCapturedEvent,
 } from "../shared/snapshotUndoEvents.ts";
+import { resolveNarrowCustomNodeMount } from "./buildFixCowSandbox.ts";
 import { withGitSafetySettings } from "./gitRepoSafety.ts";
 import type { IsolatedWorkspaceManager } from "./isolatedWorkspace.ts";
 import type { MissionExecutorLeaseManager } from "./missionLease.ts";
@@ -111,6 +112,8 @@ export interface MissionSafetyState {
 export interface MissionControlOptions {
   /** Optional IsolatedWorkspaceManager for SA-7a git worktree isolation. */
   isolatedWorkspace?: IsolatedWorkspaceManager;
+  /** When true, graceful `stopAll()` leaves unmerged isolated worktrees intact for restart recovery (`handsOff` still wipes all worktrees). */
+  preserveUnmergedWorktreesOnStop?: boolean;
   /** Optional SnapshotUndoManager for SA-7a pre-shell rollback capture. */
   snapshotUndo?: SnapshotUndoManager;
   /** Event sink receiving Phase 4's `snapshot-captured` event right after pre-shell capture. */
@@ -205,7 +208,17 @@ function buildMinimalBubblewrapEnv(execCwd: string): NodeJS.ProcessEnv {
   });
 }
 
-function buildWorktreeBwrapArgs(command: string, execCwd: string): string[] {
+function buildWorktreeBwrapArgs(
+  command: string,
+  execCwd: string,
+  mountRoot?: string,
+): string[] {
+  const resolvedExecCwd = resolve(execCwd);
+  let effectiveMountRoot = mountRoot ? resolve(mountRoot) : resolvedExecCwd;
+  const relSub = relative(effectiveMountRoot, resolvedExecCwd);
+  if (relSub.startsWith("..") || isAbsolute(relSub)) {
+    effectiveMountRoot = resolvedExecCwd;
+  }
   const bwrapArgs: string[] = [
     "--unshare-net",
     "--unshare-pid",
@@ -251,26 +264,13 @@ function buildWorktreeBwrapArgs(command: string, execCwd: string): string[] {
     }
   }
   const pathDirs = ["/usr/local/bin", "/usr/bin", "/bin"];
-  let customNodePrefix: string | null = null;
-  try {
-    const realNode = realpathSync(process.execPath);
-    const nodePrefix = dirname(dirname(realNode));
-    const home = resolve(homedir());
-    if (
-      !realNode.startsWith("/usr/") &&
-      !realNode.startsWith("/bin/") &&
-      nodePrefix !== "/" &&
-      nodePrefix !== home &&
-      existsSync(nodePrefix)
-    ) {
-      customNodePrefix = nodePrefix;
-      pathDirs.unshift("/opt/astra-node/bin");
+  const customNodeMount = resolveNarrowCustomNodeMount(process.execPath, homedir());
+  if (customNodeMount) {
+    pathDirs.unshift("/opt/astra-node/bin");
+    if (customNodeMount.isFile) {
+      bwrapArgs.push("--dir", "/opt/astra-node", "--dir", "/opt/astra-node/bin");
     }
-  } catch {
-    // Default /usr/bin PATH covers system node installations.
-  }
-  if (customNodePrefix) {
-    bwrapArgs.push("--ro-bind", customNodePrefix, "/opt/astra-node");
+    bwrapArgs.push("--ro-bind", customNodeMount.hostPath, customNodeMount.mountPath);
   }
   bwrapArgs.push(
     "--setenv",
@@ -299,22 +299,25 @@ function buildWorktreeBwrapArgs(command: string, execCwd: string): string[] {
     "/tmp",
     "--setenv",
     "PWD",
-    execCwd,
+    resolvedExecCwd,
     "--bind",
-    execCwd,
-    execCwd,
-    "--chdir",
-    execCwd,
-    "--",
-    "/bin/sh",
-    "-c",
-    command,
+    effectiveMountRoot,
+    effectiveMountRoot,
   );
+  const worktreeGitPath = join(effectiveMountRoot, ".git");
+  if (existsSync(worktreeGitPath)) {
+    bwrapArgs.push("--ro-bind", "/dev/null", worktreeGitPath);
+  }
+  bwrapArgs.push("--chdir", resolvedExecCwd, "--", "/bin/sh", "-c", command);
   return bwrapArgs;
 }
 
-export function buildWorktreeBubblewrapArgsForTest(command: string, execCwd: string): string[] {
-  return buildWorktreeBwrapArgs(command, execCwd);
+export function buildWorktreeBubblewrapArgsForTest(
+  command: string,
+  execCwd: string,
+  mountRoot?: string,
+): string[] {
+  return buildWorktreeBwrapArgs(command, execCwd, mountRoot);
 }
 
 function runCommandInWorktreeBubblewrap(
@@ -323,11 +326,12 @@ function runCommandInWorktreeBubblewrap(
   execCwd: string,
   timeoutMs: number,
   signal: AbortSignal,
+  mountRoot?: string,
 ): Promise<CommandResult> {
   if (!isAbsolute(bwrapBinary) || bwrapBinary.includes("\0")) {
     return Promise.reject(new Error("Invalid non-absolute bwrap binary path."));
   }
-  const bwrapArgs = buildWorktreeBwrapArgs(command, execCwd);
+  const bwrapArgs = buildWorktreeBwrapArgs(command, execCwd, mountRoot);
   return new Promise<CommandResult>((resolvePromise) => {
     execFile(
       bwrapBinary,
@@ -447,6 +451,10 @@ export class MissionControl {
     } else {
       delete this.options.isolatedWorkspace;
     }
+  }
+
+  getIsolatedWorkspace(): IsolatedWorkspaceManager | null {
+    return this.options.isolatedWorkspace ?? null;
   }
 
   /** Exposes the bounded read-only sub-worker pool (`SA-7b`) owned by this `MissionControl`. */
@@ -919,6 +927,7 @@ export class MissionControl {
           execCwd,
           startOptions.timeoutMs ?? MISSION_LIMIT_MS,
           stopper.signal,
+          mission.worktree?.worktreePath ?? execCwd,
         );
       } else {
         result = await runCommand(command, {
@@ -1148,7 +1157,7 @@ export class MissionControl {
     while (this.running > 0 && Date.now() < deadline) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
     }
-    if (this.options.isolatedWorkspace) {
+    if (this.options.isolatedWorkspace && this.options.preserveUnmergedWorktreesOnStop !== true) {
       await this.options.isolatedWorkspace.cleanupAllWorktrees("stopAll").catch(() => undefined);
     }
   }
