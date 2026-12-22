@@ -46,6 +46,7 @@ export interface CausalGroundController {
   setAgencyMode(mode: AgencyMode): Promise<CausalGroundActionResult>;
   recordAgencyOutcome(request: AgencyOutcomeRecordRequest): Promise<CausalGroundActionResult>;
   runSelfTest(): Promise<CausalGroundActionResult>;
+  flushPersistence(): Promise<void>;
   releaseLockedCaches(): void;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
@@ -330,6 +331,7 @@ export function createCausalGroundHandlers(
     setAgencyMode,
     recordAgencyOutcome,
     runSelfTest,
+    flushPersistence: () => ledger.flushPersistence(),
     releaseLockedCaches: () => {
       ledger.releaseLockedCaches();
     },

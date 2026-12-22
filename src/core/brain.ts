@@ -1156,7 +1156,13 @@ export class Brain implements BrainTurnRuntime {
     this.makingRoom?.abort();
     this.interrupt();
     await this.whenIdle();
+    await this.costAudit?.flush().catch(() => undefined);
     await this.saveChain.catch(() => undefined);
+    const causalGround =
+      typeof this.deps.causalGround === "function"
+        ? this.deps.causalGround()
+        : (this.deps.causalGround ?? null);
+    await causalGround?.flushPersistence?.().catch(() => undefined);
   }
 
   release(): void {

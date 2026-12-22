@@ -966,6 +966,7 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
       self.v5Handlers.whiteBoxProbes.releaseLockedCaches();
       self.v5Handlers.vharness.releaseLockedCaches();
       self.v5Handlers.projectLoraDgm.releaseLockedCaches();
+      await self.v5Handlers.causalGround.flushPersistence().catch(() => undefined);
       self.v5Handlers.causalGround.releaseLockedCaches();
       self.v5Handlers.sel4Edge.releaseLockedCaches();
       self.v5Handlers.omniShadow.releaseLockedCaches();
