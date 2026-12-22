@@ -136,6 +136,22 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                     String text = intent.getStringExtra(EXTRA_TEXT);
                                     WatchStationClient.PttResult res =
                                             WatchStationClient.sendPushToTalkText(context, text);
+                                    if (!res.ok
+                                            && WatchStationClient.shouldFallbackToPhoneRelay(
+                                                    res.httpStatus)) {
+                                        WearPhoneRelayClient.RelayAttempt relay =
+                                                WearPhoneRelayClient.relayPttText(context, text);
+                                        if (relay.ok) {
+                                            res =
+                                                    new WatchStationClient.PttResult(
+                                                            true,
+                                                            200,
+                                                            text,
+                                                            relay.detail,
+                                                            "happy",
+                                                            null);
+                                        }
+                                    }
                                     if (res.ok) WatchHaptics.vibrateMissionComplete(context);
                                     Log.i(
                                             TAG,

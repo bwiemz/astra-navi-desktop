@@ -64,7 +64,7 @@ import {
 import {
   applyPersistedA2aFleetState, findMissionAndStepByApprovalId,
   buildPersistedA2aFleetState, missionHasActiveWork,
-  readPersistedA2aFleetState,
+  probePersistedA2aFleetFileStatus, readPersistedA2aFleetState,
 } from "./a2aFleetOrchestrator/persistence.ts";
 import {
   PinnedMtlsA2aError,
@@ -863,6 +863,20 @@ export class A2aFleetOrchestrator {
     };
   }
 
+  private checkStateAvailableBeforeMutation(): A2aFleetActionResult | null {
+    if (this.lastReadUnavailable) return this.fleetStateUnavailableResult();
+    if (!this.hydrated && this.resolveEncryptedStore()) {
+      const status = probePersistedA2aFleetFileStatus({
+        sealedFile: A2A_FLEET_SEALED_FILE,
+        dataDir: this.options.dataDir,
+      });
+      if (status === "present" || status === "unavailable") {
+        return this.fleetStateUnavailableResult();
+      }
+    }
+    return null;
+  }
+
   /**
    * Restores enrolled fleet nodes, sticky revocations, local identity, and mission DAG state
    * from `a2a-fleet.enc` ONLY when already present on disk and unlocked (zero cold-boot writes).
@@ -1052,7 +1066,8 @@ export class A2aFleetOrchestrator {
 
   /** Verifies a signed Ed25519 AAIF Agent Card fail-closed and enrolls the peer node. */
   enrollNode(request: A2aFleetEnrollRequest): A2aFleetActionResult {
-    if (this.lastReadUnavailable) return this.fleetStateUnavailableResult();
+    const unavail = this.checkStateAvailableBeforeMutation();
+    if (unavail) return unavail;
     if (this.options.isHandsOff?.()) {
       return {
         ok: false,
@@ -1111,7 +1126,8 @@ export class A2aFleetOrchestrator {
    * any active or waiting mission DAG steps targeting the revoked peer (0 orphans).
    */
   revokeNode(nodeId: string): A2aFleetActionResult {
-    if (this.lastReadUnavailable) return this.fleetStateUnavailableResult();
+    const unavail = this.checkStateAvailableBeforeMutation();
+    if (unavail) return unavail;
     const cleanId = nodeId.trim();
     const entry = this.nodes.get(cleanId);
     if (!entry) {
@@ -1293,7 +1309,8 @@ export class A2aFleetOrchestrator {
    * write/destructive steps halt cleanly in `"awaiting_owner_approval"`.
    */
   dispatchMission(request: A2aFleetDispatchRequest): A2aFleetActionResult {
-    if (this.lastReadUnavailable) return this.fleetStateUnavailableResult();
+    const unavail = this.checkStateAvailableBeforeMutation();
+    if (unavail) return unavail;
     if (this.options.isHandsOff?.()) {
       return {
         ok: false,
@@ -1401,7 +1418,8 @@ export class A2aFleetOrchestrator {
       readonly isOwnerDevice?: boolean;
     } = {},
   ): A2aFleetActionResult {
-    if (this.lastReadUnavailable) return this.fleetStateUnavailableResult();
+    const unavail = this.checkStateAvailableBeforeMutation();
+    if (unavail) return unavail;
     if (this.options.isHandsOff?.() && request.allow) {
       return {
         ok: false,

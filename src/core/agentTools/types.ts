@@ -41,6 +41,7 @@ export interface WebAccess {
   read(
     url: string,
     signal?: AbortSignal,
+    options?: { isUrlExcluded?: (url: string) => boolean },
   ): Promise<{ url: string; text: string; shortened: boolean; links?: PageLink[] }>;
 }
 

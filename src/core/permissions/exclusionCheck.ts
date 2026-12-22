@@ -209,18 +209,40 @@ function collectCommandRefs(
     tokens.forEach((tok, idx) => {
       pushCandidateToken(tok.value, isNetworkVerb, isFsVerb, idx === 0);
     });
-    // Also catch bare `open('taxes/2026.txt')` or `cat<taxes/2026.txt` inside the raw segment.
+    // Also catch bare `open('taxes/2026.txt')`, `Path('taxes', '2026.txt')`, or `cat<taxes/2026.txt`.
     for (const m of rawSeg.matchAll(/https?:\/\/[^\s<>"')\]]+/gi)) {
       if (m[0]) urls.add(m[0]);
     }
     INLINE_SCRIPT_STRING_RE.lastIndex = 0;
     let litMatch: RegExpExecArray | null;
+    const inlineLiterals: string[] = [];
     while ((litMatch = INLINE_SCRIPT_STRING_RE.exec(rawSeg)) !== null) {
       const inner = litMatch[2]?.trim() ?? "";
       if (!inner) continue;
+      inlineLiterals.push(inner);
       if (isUrlLike(inner)) urls.add(inner);
       else if (inner.startsWith("file:") || /[\\/]/.test(inner) || inner.includes(".")) {
         paths.add(inner);
+      }
+    }
+    for (let i = 0; i < inlineLiterals.length; i++) {
+      let joined = inlineLiterals[i] ?? "";
+      for (let j = i + 1; j < inlineLiterals.length && j - i <= 3; j++) {
+        const segPart = inlineLiterals[j];
+        if (!segPart || isUrlLike(segPart)) break;
+        let leftEnd = joined.length;
+        while (leftEnd > 0 && (joined[leftEnd - 1] === "/" || joined[leftEnd - 1] === "\\")) {
+          leftEnd -= 1;
+        }
+        let rightStart = 0;
+        while (
+          rightStart < segPart.length &&
+          (segPart[rightStart] === "/" || segPart[rightStart] === "\\")
+        ) {
+          rightStart += 1;
+        }
+        joined = `${joined.slice(0, leftEnd)}/${segPart.slice(rightStart)}`;
+        paths.add(joined);
       }
     }
   }

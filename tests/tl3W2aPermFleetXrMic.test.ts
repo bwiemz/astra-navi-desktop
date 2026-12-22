@@ -1,6 +1,8 @@
 import { generateKeyPairSync, X509Certificate } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest } from "node:https";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -25,6 +27,7 @@ import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import type { Sight } from "../src/core/sight.ts";
 import { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import { Station } from "../src/core/station.ts";
+import { fetchJson, readWebPage } from "../src/core/web.ts";
 import type { VoiceEvent } from "../src/shared/ipc.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -211,10 +214,13 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
     await writeFile(join(taxDir, "2026.txt"), "SENSITIVE_TAX_CANARY", "utf8");
     await writeFile(join(workspace, "public.txt"), "PUBLIC_OK", "utf8");
 
+    // Relative-only "taxes/**" (no absolute duplicate) + excluded domain + excluded app.
     const exclusionPolicy = new ExclusionPolicy({
       home,
-      paths: [join(taxDir, "**"), "taxes/**"],
+      workspace,
+      paths: ["taxes/**"],
       urls: ["https://excluded.example/*"],
+      apps: ["SecretEditor"],
     });
 
     const policyCtx: PolicyContext = {
@@ -235,6 +241,7 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       "cat < taxes/2026.txt",
       "cd taxes && cat 2026.txt",
       `python3 -c "print(open('taxes/2026.txt').read())"`,
+      `python3 -c "import pathlib; print(pathlib.Path('taxes', '2026.txt').read_text())"`,
     ]) {
       await expect(
         judgeToolCall("run_command", { command: cmd }, policyCtx),
@@ -244,7 +251,7 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
     const okRead = await judgeToolCall("read_file", { path: "public.txt" }, policyCtx);
     expect(okRead.decision).toBe("allow");
 
-    // Excluded URLs blocked at judgeToolCall (including shell curl) and via redirect inside read_web_page.
+    // Excluded URLs blocked at judgeToolCall (including shell curl) and pre-hop on real 3xx redirects.
     await expect(
       judgeToolCall("read_web_page", { url: "https://excluded.example/private" }, policyCtx),
     ).rejects.toBeInstanceOf(ExclusionBlockedError);
@@ -252,11 +259,63 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       judgeToolCall("run_command", { command: "curl https://excluded.example/private" }, policyCtx),
     ).rejects.toBeInstanceOf(ExclusionBlockedError);
 
+    let excludedHits = 0;
+    const excludedServer = createHttpServer((_req, res) => {
+      excludedHits += 1;
+      res.writeHead(302, { Location: `http://127.0.0.1:${safePort}/final` });
+      res.end("EXCLUDED_PAGE_CANARY");
+    });
+    await new Promise<void>((resolve) => excludedServer.listen(0, "127.0.0.1", resolve));
+    cleanups.push(
+      () => new Promise<void>((resolve) => excludedServer.close(() => resolve())),
+    );
+    const excludedPort = (excludedServer.address() as AddressInfo).port;
+
+    let safePort = 0;
+    const safeServer = createHttpServer((req, res) => {
+      if (req.url === "/to-excluded" || req.url === "/multi-hop") {
+        res.writeHead(302, { Location: `http://127.0.0.1:${excludedPort}/secret` });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>((resolve) => safeServer.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise<void>((resolve) => safeServer.close(() => resolve())));
+    safePort = (safeServer.address() as AddressInfo).port;
+
+    const redirectPolicy = new ExclusionPolicy({
+      home,
+      workspace,
+      urls: [`http://127.0.0.1:${excludedPort}/*`, "https://excluded.example/*"],
+    });
+    const isRedirectUrlExcluded = (url: string) => redirectPolicy.isExcluded({ url });
+    await expect(
+      fetchJson(`http://127.0.0.1:${safePort}/to-excluded`, {
+        allowLocal: true,
+        isUrlExcluded: isRedirectUrlExcluded,
+      }),
+    ).rejects.toThrow(/privacy exclusion/i);
+    await expect(
+      fetchJson(`http://127.0.0.1:${safePort}/multi-hop`, {
+        allowLocal: true,
+        isUrlExcluded: isRedirectUrlExcluded,
+      }),
+    ).rejects.toThrow(/privacy exclusion/i);
+    await expect(
+      readWebPage("https://excluded.example/doc", undefined, {
+        isUrlExcluded: isRedirectUrlExcluded,
+      }),
+    ).rejects.toThrow(/privacy exclusion/i);
+    expect(excludedHits).toBe(0);
+
     let askCalls = 0;
     let stepCount = 0;
     const ranTools: string[] = [];
     const audited: Array<{ outcome: string; detail: string }> = [];
-    let webReads = 0;
+    let webReadCalls = 0;
+    let forwardedUrlCheck = false;
     const memory = new MemoryStore(join(root, "memory.json"));
     await memory.load();
     const host: ToolHost = {
@@ -265,14 +324,10 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       exclusionPolicy,
       web: {
         search: async () => [],
-        read: async (url) => {
-          webReads += 1;
-          // Simulate redirect from allowed URL to excluded URL.
-          return {
-            url: url.includes("redirect.example") ? "https://excluded.example/landed" : url,
-            text: "EXCLUDED_PAGE_CANARY",
-            shortened: false,
-          };
+        read: async (url, signal, options) => {
+          webReadCalls += 1;
+          forwardedUrlCheck = Boolean(options?.isUrlExcluded?.("https://excluded.example/hop"));
+          return readWebPage(url, signal, options);
         },
       },
       learnAddresses: () => undefined,
@@ -316,21 +371,24 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       url: "https://excluded.example/doc",
     });
     expect(webDirectRes).toMatch(/privacy exclusion/i);
-    expect(webReads).toBe(0);
-
-    const webRedirectRes = await readWebPageTool.handler({
-      url: "https://redirect.example/go",
-    });
-    expect(webRedirectRes).toMatch(/privacy exclusion/i);
-    expect(webRedirectRes).not.toContain("EXCLUDED_PAGE_CANARY");
+    expect(webReadCalls).toBe(0);
     expect(askCalls).toBe(0);
-    // Pre-execution gate refuses read_file, run_command, and direct read_web_page; redirect is blocked inside read_web_page post-fetch.
     expect(audited.filter((a) => a.outcome === "refused").length).toBe(3);
+
+    // Ensure read_web_page forwards pre-hop isUrlExcluded into the real readWebPage call.
+    const webForwardedRes = await readWebPageTool.handler({
+      url: `http://127.0.0.1:${safePort}/to-excluded`,
+    });
+    expect(webReadCalls).toBe(1);
+    expect(forwardedUrlCheck).toBe(true);
+    expect(webForwardedRes).toMatch(/ordinary public web address|privacy exclusion/i);
+    expect(excludedHits).toBe(0);
 
     // look_at_screen enforces website exclusion even when window title omits the URL:
     // (a) activeBrowserUrl metadata, (b) address-bar control value, (c) post-capture OCR text.
     const browserWin = {
       id: "win-browser",
+      pid: 1234,
       app: "Firefox",
       title: "Dashboard",
       active: true,
@@ -341,20 +399,39 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       height: 800,
     };
     const makeScreenTools = (opts: {
+      win?: typeof browserWin;
       activeUrl?: string | null;
       addressBarValue?: string;
       ocrText?: string;
+      omitServicePolicy?: boolean;
+      wholeScreenOnly?: boolean;
+      editorLsp?: Parameters<typeof createDesktopTools>[1]["editorLsp"];
+      mcpBridge?: Parameters<typeof createDesktopTools>[1]["mcpBridge"];
     }) => {
+      const targetWin = opts.win ?? browserWin;
       let captures = 0;
       const sight = {
-        lookAtWindowWithSom: async () => {
+        ...(opts.wholeScreenOnly
+          ? {}
+          : {
+              lookAtWindowWithSom: async () => {
+                captures += 1;
+                return {
+                  width: 1280,
+                  height: 800,
+                  description: opts.ocrText ?? "Safe page text",
+                  text: opts.ocrText ?? "Safe page text",
+                  marks: [],
+                };
+              },
+            }),
+        lookAtScreen: async () => {
           captures += 1;
           return {
             width: 1280,
             height: 800,
             description: opts.ocrText ?? "Safe page text",
             text: opts.ocrText ?? "Safe page text",
-            marks: [],
           };
         },
         look: async () => {
@@ -371,7 +448,7 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
         list: async () =>
           opts.addressBarValue
             ? {
-                window: browserWin,
+                window: targetWin,
                 text: `Address bar: ${opts.addressBarValue}`,
                 controls: [
                   {
@@ -391,17 +468,19 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       const desktopTools = createDesktopTools(host, {
         sight,
         hands,
-        exclusionPolicy,
+        ...(opts.omitServicePolicy ? {} : { exclusionPolicy }),
+        ...(opts.editorLsp ? { editorLsp: opts.editorLsp } : {}),
+        ...(opts.mcpBridge ? { mcpBridge: opts.mcpBridge } : {}),
         scriptDir: join(root, "scripts"),
         activeBrowserUrl: () => opts.activeUrl ?? null,
         adapter: {
           platform: "linux",
           windowManager: {
-            list: async () => [browserWin],
+            list: async () => [targetWin],
             layout: async () => ({
               width: 1280,
               height: 800,
-              windows: [browserWin],
+              windows: [targetWin],
             }),
             act: async () => "ok",
             lockScreen: async () => true,
@@ -410,7 +489,7 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
             controls: async () =>
               opts.addressBarValue
                 ? {
-                    window: browserWin,
+                    window: targetWin,
                     text: [`Address bar: ${opts.addressBarValue}`],
                     controls: [
                       {
@@ -425,7 +504,7 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
                       },
                     ],
                   }
-                : { window: browserWin, text: [], controls: [] },
+                : { window: targetWin, text: [], controls: [] },
           },
         } as unknown as Parameters<typeof createDesktopTools>[1]["adapter"],
       });
@@ -463,6 +542,95 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
     });
     expect(resOcr).toMatch(/privacy exclusion/i);
     expect(resOcr).not.toContain("secret-report");
+
+    // 2A: editorLsp on excluded app must not execute or leak diagnostics.
+    let lspCalls = 0;
+    const secretWin = { ...browserWin, id: "win-sec", app: "SecretEditor", title: "Notes" };
+    const byLsp = makeScreenTools({
+      win: secretWin,
+      editorLsp: {
+        supports: () => true,
+        execute: async () => {
+          lspCalls += 1;
+          return [{ uri: "file:///a", line: 1, severity: "error", message: "LEAKED_LSP_CANARY" }];
+        },
+      } as unknown as Parameters<typeof createDesktopTools>[1]["editorLsp"],
+    });
+    const resLsp = await byLsp.lookAtScreen.handler({
+      window: "Notes",
+      question: "show diagnostics",
+    });
+    expect(resLsp).toMatch(/privacy exclusion/i);
+    expect(resLsp).not.toContain("LEAKED_LSP_CANARY");
+    expect(lspCalls).toBe(0);
+
+    // 2B: mcpBridge blocked on excluded app AND on excluded URL in MCP output.
+    let mcpCalls = 0;
+    const byMcpApp = makeScreenTools({
+      win: secretWin,
+      mcpBridge: {
+        resolveTool: () => "inspect_app",
+        execute: async () => {
+          mcpCalls += 1;
+          return {
+            content: [{ type: "text", text: "LEAKED_MCP_CANARY" }],
+            textSummary: "LEAKED_MCP_CANARY",
+            isError: false,
+            outsideText: true,
+          };
+        },
+      } as unknown as Parameters<typeof createDesktopTools>[1]["mcpBridge"],
+    });
+    const resMcpApp = await byMcpApp.lookAtScreen.handler({
+      window: "Notes",
+      question: "inspect app",
+    });
+    expect(resMcpApp).toMatch(/privacy exclusion/i);
+    expect(resMcpApp).not.toContain("LEAKED_MCP_CANARY");
+    expect(mcpCalls).toBe(0);
+
+    const byMcpText = makeScreenTools({
+      mcpBridge: {
+        resolveTool: () => "inspect_tab",
+        execute: async () => ({
+          content: [{ type: "text", text: "LEAKED_MCP_CANARY https://excluded.example/account" }],
+          textSummary: "LEAKED_MCP_CANARY https://excluded.example/account",
+          isError: false,
+          outsideText: true,
+        }),
+      } as unknown as Parameters<typeof createDesktopTools>[1]["mcpBridge"],
+    });
+    const resMcpText = await byMcpText.lookAtScreen.handler({
+      window: "Dashboard",
+      question: "inspect tab",
+    });
+    expect(resMcpText).toMatch(/privacy exclusion/i);
+    expect(resMcpText).not.toContain("LEAKED_MCP_CANARY");
+
+    // 2C: whole-screen fallback checks frontWindow accessibility controls before capturing.
+    const byWholeScreen = makeScreenTools({
+      wholeScreenOnly: true,
+      activeUrl: null,
+      addressBarValue: "https://excluded.example/private-bank",
+    });
+    const resWholeScreen = await byWholeScreen.lookAtScreen.handler({
+      window: "Dashboard",
+      question: "whole screen check",
+    });
+    expect(resWholeScreen).toMatch(/privacy exclusion/i);
+    expect(byWholeScreen.getCaptures()).toBe(0);
+
+    // 2D: omitting services.exclusionPolicy still enforces host.exclusionPolicy.
+    const byHostPolicy = makeScreenTools({
+      omitServicePolicy: true,
+      activeUrl: "https://excluded.example/hidden",
+    });
+    const resHostPolicy = await byHostPolicy.lookAtScreen.handler({
+      window: "Dashboard",
+      question: "host policy fallback check",
+    });
+    expect(resHostPolicy).toMatch(/privacy exclusion/i);
+    expect(byHostPolicy.getCaptures()).toBe(0);
   });
 
   it(
@@ -558,6 +726,10 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
         approvalSecret,
       });
       cleanups.push(() => orch2.dispose());
+      // Even BEFORE hydrateIfPersisted(), mutations on an existing a2a-fleet.enc must fail closed.
+      const preHydrateEnroll = orch2.enrollNode({ card: card2 });
+      expect(preHydrateEnroll.ok).toBe(false);
+      expect(preHydrateEnroll.code).toBe("FLEET_STATE_UNAVAILABLE");
       expect(await orch2.hydrateIfPersisted()).toBe(false);
       // Attempting mutations while unread MUST fail closed and leave a2a-fleet.enc untouched.
       const blockedEnroll = orch2.enrollNode({ card: card2 });
@@ -608,16 +780,18 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       vaultLocked = true;
       orch3.releaseLockedCaches();
 
-      // Remote peer completes work while PC is locked.
+      // Remote peer completes work while PC is locked; wait deterministically after unlock/rehydrate.
       workerGate.open();
-      await new Promise((r) => setTimeout(r, 120));
-
-      // Unlock and re-hydrate: mission must report completed, NOT failed!
-      vaultLocked = false;
-      expect(await orch3.hydrateIfPersisted()).toBe(true);
-      const view = orch3.snapshot().missions.find((m) => m.missionId === "mission-lock-survive");
-      expect(view?.status).toBe("completed");
-      expect(view?.steps.find((s) => s.id === "step_read")?.status).toBe("completed");
+      await vi.waitFor(
+        async () => {
+          vaultLocked = false;
+          await orch3.hydrateIfPersisted();
+          const view = orch3.snapshot().missions.find((m) => m.missionId === "mission-lock-survive");
+          expect(view?.status).toBe("completed");
+          expect(view?.steps.find((s) => s.id === "step_read")?.status).toBe("completed");
+        },
+        { timeout: testLimit(5_000) },
+      );
     },
     testLimit(30_000),
   );
@@ -640,7 +814,7 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
         join(process.cwd(), "wear-app/java/app/astranavi/watch/WatchActionReceiver.java"),
         "utf8",
       );
-      expect(watchReceiverSrc.match(/shouldFallbackToPhoneRelay/g)?.length).toBeGreaterThanOrEqual(2);
+      expect(watchReceiverSrc.match(/shouldFallbackToPhoneRelay/g)?.length).toBeGreaterThanOrEqual(3);
 
       // (b) Verify XR accepts both astranavi:// and astranavi-xr:// links, provides manual code entry, and docs match.
       const xrManifest = await readFile(join(process.cwd(), "xr-app/AndroidManifest.xml"), "utf8");
@@ -850,8 +1024,10 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       await config.load();
       cleanups.push(() => config.whenSaved());
 
+      const disposeEntered = createGate();
       const disposeGate = createGate();
       let firstDispose = true;
+      let backendBuilds = 0;
       const events: VoiceEvent[] = [];
       let listenerResetCalls = 0;
 
@@ -870,19 +1046,23 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
           getElementAtPoint: async () => null,
           runner: () => Promise.reject(new Error("unused")),
         }),
-        createBackendOverride: () => ({
-          label: "race-test-voice",
-          supports: () => true,
-          warm: async () => undefined,
-          synthesize: async () => ({ samples: new Float32Array(16_000), sampleRate: 16_000 }),
-          rest: async () => undefined,
-          dispose: async () => {
-            if (firstDispose) {
-              firstDispose = false;
-              await disposeGate.promise;
-            }
-          },
-        }),
+        createBackendOverride: () => {
+          backendBuilds += 1;
+          return {
+            label: "race-test-voice",
+            supports: () => true,
+            warm: async () => undefined,
+            synthesize: async () => ({ samples: new Float32Array(16_000), sampleRate: 16_000 }),
+            rest: async () => undefined,
+            dispose: async () => {
+              if (firstDispose) {
+                firstDispose = false;
+                disposeEntered.open();
+                await disposeGate.promise;
+              }
+            },
+          };
+        },
       });
       cleanups.push(() => controller.dispose());
       await controller.createVoice();
@@ -894,9 +1074,9 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       };
       listener.warm = async () => undefined;
 
-      // Start a voice change (enters rebuildVoice and blocks inside backend.dispose()).
+      // Start a voice change and wait deterministically until rebuildVoice enters backend.dispose().
       controller.chooseVoice("light", "default");
-      await new Promise((r) => setTimeout(r, 20));
+      await disposeEntered.promise;
 
       // Click mic button while voice change is rebuilding, then mute before the change finishes.
       controller.setListening(true);
@@ -913,9 +1093,13 @@ describe("Wave 2A: exclusions, fleet durability/lock, watch/XR/fleet approvals, 
       ).toBe(true);
       expect(listenerResetCalls).toBeGreaterThanOrEqual(1);
 
-      // Now let the voice rebuild finish while still muted.
+      // Let the voice rebuild finish while still muted and wait deterministically for completion.
       disposeGate.open();
-      await new Promise((r) => setTimeout(r, 50));
+      await vi.waitFor(() => expect(backendBuilds).toBeGreaterThanOrEqual(2), {
+        timeout: testLimit(5_000),
+      });
+      await Promise.resolve();
+      await Promise.resolve();
 
       expect(controller.muteState().mic).toBe(true);
       expect(controller.listening()).toBe(false);

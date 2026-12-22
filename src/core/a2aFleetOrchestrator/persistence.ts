@@ -71,6 +71,22 @@ export function findMissionAndStepByApprovalId(
   return null;
 }
 
+export function probePersistedA2aFleetFileStatus(options: {
+  readonly sealedFile: string;
+  readonly dataDir?: string;
+}): "missing" | "present" | "unavailable" | "unknown" {
+  if (!options.dataDir) return "unknown";
+  try {
+    statSync(join(options.dataDir, options.sealedFile));
+    return "present";
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return "missing";
+    }
+    return "unavailable";
+  }
+}
+
 export async function readPersistedA2aFleetState(options: {
   readonly sealedFile: string;
   readonly dataDir?: string;
