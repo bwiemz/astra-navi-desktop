@@ -1,10 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ScreenRect } from "../shared/hologramCamera.ts";
-import {
-  assertAntiCheatBoundary,
-  findProtectedGameTarget,
-  type AntiCheatBoundaryGuard,
-} from "./antiCheatGuard.ts";
+import { assertAntiCheatBoundary, findProtectedGameTarget, type AntiCheatBoundaryGuard } from "./antiCheatGuard.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   buildAntiCollapsePromptGuardrail,
@@ -15,20 +11,11 @@ import {
   type HintRung,
   type MasteryLevel,
 } from "./lessonFading.ts";
-import { forgetListed } from "./operateRules.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
-import {
-  isBankingWindowTitle,
-  isPrivateAppName,
-  isPrivateWindowTitle,
-} from "./privacyDefaults.ts";
+import { isBankingWindowTitle, isPrivateAppName, isPrivateWindowTitle } from "./privacyDefaults.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { SemanticResolver, type PriorityTier } from "./semanticBridge.ts";
-import type {
-  SpatialContext,
-  SpatialContextBinder,
-  SpatialElementInfo,
-} from "./spatialBinding.ts";
+import type { SpatialContextBinder } from "./spatialBinding.ts";
 import {
   computeUnifiedTargetGazeSignal,
   UnifiedTargetBindingRegistry,
@@ -36,6 +23,19 @@ import {
   type UnifiedTargetGazeSignal,
 } from "./unifiedTargetBinding.ts";
 import { cleanForSpeech } from "./voice/speechText.ts";
+import {
+  resolveVerifiedTargetRect,
+  tokenizeQuery,
+  validateCoachBounds,
+  verifyCoachTargetRect,
+  windowGeometryChanged,
+} from "./guidedCoachCore/geometry.ts";
+import { groundTargetViaAccessibility, resolveTargetWindow } from "./guidedCoachCore/grounding.ts";
+import type {
+  GuidedCoachUnifiedTargetContext, InternalSession, VoiceCommandDispatchOptions, VoiceCommandDispatchResult, VoiceCommandHandlers,
+} from "./guidedCoachCore/types.ts";
+import { matchAndDispatchVoiceCommand } from "./guidedCoachCore/voiceCommands.ts";
+export { validateCoachBounds, verifyCoachTargetRect }; export type { GuidedCoachUnifiedTargetContext, VoiceCommandDispatchOptions, VoiceCommandDispatchResult, VoiceCommandHandlers };
 
 export interface CoachBounds {
   x: number;
@@ -323,61 +323,6 @@ export function buildAriaNarration(input: {
   };
 }
 
-/** Validates and clamps a target rectangle; returns null for zero-area or non-finite bounds. */
-export function validateCoachBounds(raw: CoachBounds | null | undefined): CoachBounds | null {
-  if (!raw) return null;
-  if (
-    !Number.isFinite(raw.x) ||
-    !Number.isFinite(raw.y) ||
-    !Number.isFinite(raw.width) ||
-    !Number.isFinite(raw.height)
-  ) {
-    return null;
-  }
-  const width = Math.round(raw.width);
-  const height = Math.round(raw.height);
-  if (width < 8 || height < 8 || width > 16_384 || height > 16_384) {
-    return null;
-  }
-  return {
-    x: Math.round(raw.x),
-    y: Math.round(raw.y),
-    width,
-    height,
-  };
-}
-
-/**
- * Verifies that an explicit `targetRect` is geometrically grounded against an optional
- * resolved window (intersecting or within a small toolbar/popover margin) so stale or
- * fabricated off-window coordinates are never highlighted.
- */
-export function verifyCoachTargetRect(
-  rect: CoachBounds | null,
-  win: CoachWindowTarget | null,
-): boolean {
-  if (!rect) return false;
-  if (!win) return true;
-  if (
-    !Number.isFinite(win.x) ||
-    !Number.isFinite(win.y) ||
-    !Number.isFinite(win.width) ||
-    !Number.isFinite(win.height) ||
-    win.width < 16 ||
-    win.height < 16
-  ) {
-    return false;
-  }
-  const margin = 48;
-  const rx2 = rect.x + rect.width;
-  const ry2 = rect.y + rect.height;
-  const wx1 = win.x - margin;
-  const wy1 = win.y - margin;
-  const wx2 = win.x + win.width + margin;
-  const wy2 = win.y + win.height + margin;
-  return rect.x < wx2 && rx2 > wx1 && rect.y < wy2 && ry2 > wy1;
-}
-
 /**
  * Builds a structured read-only step plan when the caller did not supply explicit steps.
  * Anchors to real resolved window context when available and NEVER fabricates dummy
@@ -407,98 +352,6 @@ function buildStructuredFallbackPlan(
   ];
 }
 
-/**
- * Resolves a verified target rectangle strictly from real explicit `targetRect` or verified
- * window geometry. NEVER invents hardcoded `(120, 120 + 40*i)` screen coordinates.
- */
-function resolveVerifiedTargetRect(
-  win: CoachWindowTarget | null,
-  customRaw: CoachBounds | null | undefined,
-): { rect: CoachBounds | null; verified: boolean } {
-  const custom = validateCoachBounds(customRaw);
-  if (custom) {
-    const ok = verifyCoachTargetRect(custom, win);
-    return ok ? { rect: custom, verified: true } : { rect: null, verified: false };
-  }
-  if (win && validateCoachBounds(win)) {
-    const padX = Math.min(16, Math.max(4, Math.round(win.width * 0.03)));
-    const padY = Math.min(16, Math.max(4, Math.round(win.height * 0.04)));
-    const rect = validateCoachBounds({
-      x: win.x + padX,
-      y: win.y + padY,
-      width: Math.max(32, win.width - padX * 2),
-      height: Math.max(32, Math.min(win.height - padY * 2, Math.round(win.height * 0.28))),
-    });
-    return { rect, verified: rect !== null };
-  }
-  return { rect: null, verified: false };
-}
-
-const PASSWORD_ELEMENT_RE =
-  /\b(?:password|passphrase|pin|secret|otp|token|credential)\b|password[-_\s]?text|axsecuretextfield/i;
-
-function isPasswordOrSecureCoachElement(
-  el: Pick<CoachAccessibilityElement, "name" | "role" | "subrole" | "password"> | null | undefined,
-): boolean {
-  if (!el) return false;
-  if (el.password === true) return true;
-  return (
-    PASSWORD_ELEMENT_RE.test(el.role ?? "") ||
-    PASSWORD_ELEMENT_RE.test(el.subrole ?? "") ||
-    PASSWORD_ELEMENT_RE.test(el.name ?? "")
-  );
-}
-
-function tokenizeQuery(raw: string): string[] {
-  return raw
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .split(/\s+/)
-    .filter((tok) => tok.length >= 2 && !["the", "and", "for", "with", "click", "step", "open"].includes(tok));
-}
-
-function scoreAccessibilityElement(
-  el: CoachAccessibilityElement,
-  queryTokens: readonly string[],
-  selectorHint?: string,
-): number {
-  const name = (el.name ?? "").toLowerCase();
-  const role = (el.role ?? "").toLowerCase();
-  const sel = (el.selector ?? "").toLowerCase();
-  let score = 0;
-  if (selectorHint) {
-    const cleanSel = selectorHint.toLowerCase().replace(/^#/, "");
-    if (sel && (sel === selectorHint.toLowerCase() || sel.includes(cleanSel))) score += 60;
-    if (name && name.includes(cleanSel)) score += 35;
-  }
-  for (const tok of queryTokens) {
-    if (name === tok) score += 45;
-    else if (name.includes(tok)) score += 20;
-    else if (role.includes(tok)) score += 8;
-  }
-  if (el.bounds && validateCoachBounds(el.bounds)) score += 5;
-  return score;
-}
-
-/**
- * Practice only: an element may carry the ring only when a NAME says so. A role match or
- * the bounds bonus in `scoreAccessibilityElement` never qualifies it.
- */
-function practiceNameMatches(
-  el: CoachAccessibilityElement,
-  control: string | undefined,
-  titleTokens: readonly string[],
-): boolean {
-  const name = (el.name ?? "").toLowerCase();
-  if (control) {
-    const want = control.trim().toLowerCase();
-    if (!want) return false;
-    const sel = (el.selector ?? "").toLowerCase();
-    return name.includes(want) || (sel !== "" && sel.includes(want));
-  }
-  return name !== "" && titleTokens.some((tok) => name.includes(tok));
-}
-
 function sanitizeStepInput(s: GuidedCoachStepInput): GuidedCoachStepInput {
   const label = sanitizeCoachText(s.label ?? s.title ?? "Step", 160) || "Step";
   const rect = validateCoachBounds(s.targetRect ?? s.bounds);
@@ -515,54 +368,6 @@ function sanitizeStepInput(s: GuidedCoachStepInput): GuidedCoachStepInput {
     ...(s.windowId ? { windowId: sanitizeCoachText(s.windowId, 120) } : {}),
     ...(s.verifyTarget ? { verifyTarget: s.verifyTarget } : {}),
   };
-}
-
-function windowGeometryChanged(
-  prev: CoachWindowTarget | null,
-  next: CoachWindowTarget | null,
-): boolean {
-  if (!prev || !next) return false;
-  return (
-    prev.x !== next.x ||
-    prev.y !== next.y ||
-    prev.width !== next.width ||
-    prev.height !== next.height
-  );
-}
-
-export interface GuidedCoachUnifiedTargetContext {
-  bindingId?: string;
-  controlId?: string;
-  taskRevision?: number;
-  requestRevision?: number;
-  projectKey?: string;
-  branch?: string;
-  targetName?: string;
-  buildStatus?: "failed" | "running" | "succeeded" | "unknown";
-  errorSummary?: string;
-}
-
-interface InternalSession {
-  sessionId: string;
-  task: string;
-  active: boolean;
-  completed: boolean;
-  stepIndex: number;
-  templates: GuidedCoachStepInput[];
-  steps: GuidedCoachStep[];
-  lastAnchorWindow: CoachWindowTarget | null;
-  resolveWindow?: (task: string) => Promise<CoachWindowTarget | null>;
-  getTargetLabel?: (task: string, stepIndex: number) => Promise<string>;
-  unifiedTarget?: GuidedCoachUnifiedTargetContext;
-  bindingId?: string;
-  practice?: CoachPractice;
-  /** Phase v6.4 Contingent Fading-Scaffolding & Anti-Collapse state for Practice Mode. */
-  masteryLevel?: MasteryLevel;
-  showFullSolutionEnabled: boolean;
-  hintRungIndex: number;
-  repeatedErrors: number;
-  /** Per step index: the newest resolution (or template swap) started, so an older one cannot write. */
-  resolveGen: Map<number, number>;
 }
 
 /**
@@ -879,297 +684,6 @@ export class GuidedCoach {
     });
   }
 
-  /**
-   * Read-only window resolution using explicit `resolveWindow` first, then `spatialBinder`,
-   * then read-only `platformAdapter.windowManager.layout()`.
-   */
-  private async resolveTargetWindow(
-    task: string,
-    resolveWindowFn: ((task: string) => Promise<CoachWindowTarget | null>) | undefined,
-    hint: { windowTitle?: string; windowId?: string } = {},
-    practice = false,
-  ): Promise<{
-    win: CoachWindowTarget | null;
-    windowMissing: boolean;
-    spatialContext: SpatialContext | null;
-    blocked?: { reason: GuidedCoachBlockReason; message: string };
-  }> {
-    let spatialContext: SpatialContext | null = null;
-
-    if (resolveWindowFn) {
-      try {
-        const win = await resolveWindowFn(task);
-        if (!win) {
-          return { win: null, windowMissing: true, spatialContext: null };
-        }
-        return { win, windowMissing: false, spatialContext: null };
-      } catch {
-        return { win: null, windowMissing: true, spatialContext: null };
-      }
-    }
-
-    // A practice anchors only to the window its own resolver names: no pointer probe, no layout guess.
-    if (practice) return { win: null, windowMissing: false, spatialContext: null };
-
-    if (this.options.spatialBinder) {
-      try {
-        const ctx = await this.options.spatialBinder.capture({ utterance: task });
-        spatialContext = ctx;
-        if (ctx.excluded) {
-          const reason: GuidedCoachBlockReason =
-            ctx.blockedReason === "password_field" ? "password-field" : "excluded-window";
-          return {
-            win: null,
-            windowMissing: false,
-            spatialContext: ctx,
-            blocked: {
-              reason,
-              message:
-                ctx.summary ||
-                (reason === "password-field"
-                  ? "Guided Coach blocked on password or secure input field."
-                  : "Guided Coach blocked on excluded or private window."),
-            },
-          };
-        }
-        if (ctx.window?.bounds && validateCoachBounds(ctx.window.bounds)) {
-          const b = ctx.window.bounds;
-          return {
-            win: {
-              id: ctx.window.id,
-              app: ctx.window.app,
-              title: ctx.window.title,
-              ...(ctx.window.pid !== undefined ? { pid: ctx.window.pid } : {}),
-              x: b.x,
-              y: b.y,
-              width: b.width,
-              height: b.height,
-            },
-            windowMissing: false,
-            spatialContext: ctx,
-          };
-        }
-      } catch {
-        // Degrade cleanly to read-only layout or ungrounded step.
-      }
-    }
-
-    const layoutFn = this.options.platformAdapter?.windowManager?.layout;
-    if (layoutFn) {
-      try {
-        const layout = await layoutFn();
-        const windows = layout.windows ?? [];
-        const queryTokens = tokenizeQuery(`${hint.windowTitle ?? ""} ${task}`);
-        const hintTitleLower = hint.windowTitle?.toLowerCase();
-        let chosen =
-          (hint.windowId ? windows.find((w) => w.id === hint.windowId) : undefined) ??
-          (hintTitleLower
-            ? windows.find((w) => w.title.toLowerCase().includes(hintTitleLower))
-            : undefined);
-        if (!chosen && queryTokens.length > 0) {
-          let bestScore = 0;
-          for (const w of windows) {
-            const hay = `${w.app} ${w.title}`.toLowerCase();
-            let s = w.active ? 2 : 0;
-            for (const tok of queryTokens) {
-              if (hay.includes(tok)) s += 10;
-            }
-            if (s > bestScore) {
-              bestScore = s;
-              chosen = w;
-            }
-          }
-        }
-        chosen ??= windows.find((w) => w.active) ?? windows[0];
-        if (chosen && validateCoachBounds(chosen)) {
-          return {
-            win: {
-              id: chosen.id,
-              app: chosen.app,
-              title: chosen.title,
-              pid: chosen.pid,
-              x: chosen.x,
-              y: chosen.y,
-              width: chosen.width,
-              height: chosen.height,
-            },
-            windowMissing: false,
-            spatialContext,
-          };
-        }
-      } catch {
-        // Degrade cleanly if compositor layout is unavailable.
-      }
-    }
-
-    return { win: null, windowMissing: false, spatialContext };
-  }
-
-  /**
-   * Resolves a real accessibility element bounding box via `SemanticResolver` prioritizing
-   * AT-SPI2 / Windows UIA / macOS AXUIElement (`accessibility` tier) strictly read-only.
-   */
-  private async groundTargetViaAccessibility(input: {
-    win: CoachWindowTarget | null;
-    spatialContext: SpatialContext | null;
-    query: string;
-    selectorHint?: string;
-    /** Practice only: a name match is required and the cursor fallback is skipped. */
-    practice?: { control?: string; titleTokens: readonly string[] };
-  }): Promise<{
-    rect: CoachBounds | null;
-    label?: string;
-    selector?: string;
-    source: CoachGroundingSource;
-    tier: PriorityTier | null;
-    blockedPassword?: boolean;
-  }> {
-    const { win, spatialContext, query, selectorHint, practice } = input;
-    const queryTokens = tokenizeQuery(query);
-
-    interface A11yHit {
-      bounds: CoachBounds;
-      label?: string;
-      selector?: string;
-      source: "accessibility" | "spatial-binder";
-      passwordBlocked?: boolean;
-    }
-
-    const res = await this.semanticResolver.resolveTarget<A11yHit>({
-      action: "controls",
-      target: query,
-      ...(win
-        ? {
-            window: {
-              ...(win.id ? { id: win.id } : {}),
-              ...(win.app ? { app: win.app } : {}),
-              ...(win.title ? { title: win.title } : {}),
-              ...(win.pid !== undefined ? { pid: win.pid } : {}),
-            },
-          }
-        : {}),
-      allowedTiers: ["accessibility"],
-      accessibility: async () => {
-        // 1. Custom injected a11y resolver (AT-SPI2 / UIA / AXUIElement)
-        if (win && this.options.resolveAccessibilityControls) {
-          const elements = await this.options.resolveAccessibilityControls({ window: win, query });
-          if (elements && elements.length > 0) {
-            const ranked = [...elements]
-              .filter((el) => !practice || practiceNameMatches(el, practice.control, practice.titleTokens))
-              .map((el) => ({ el, score: scoreAccessibilityElement(el, queryTokens, selectorHint) }))
-              .sort((a, b) => b.score - a.score);
-            const top = ranked[0]?.el;
-            if (top && isPasswordOrSecureCoachElement(top)) {
-              return {
-                bounds: { x: 0, y: 0, width: 0, height: 0 },
-                source: "accessibility",
-                passwordBlocked: true,
-              };
-            }
-            for (const item of ranked) {
-              if (isPasswordOrSecureCoachElement(item.el)) continue;
-              const valid = validateCoachBounds(item.el.bounds);
-              if (valid && verifyCoachTargetRect(valid, win)) {
-                return {
-                  bounds: valid,
-                  ...(item.el.name ? { label: item.el.name } : {}),
-                  ...(item.el.selector ? { selector: item.el.selector } : {}),
-                  source: "accessibility",
-                };
-              }
-            }
-          }
-        }
-
-        // 2. Read-only PlatformAdapter accessibilityTree.controls (AT-SPI2 / Windows UIA / macOS AXUIElement)
-        const controlsFn = this.options.platformAdapter?.accessibilityTree?.controls;
-        if (win && controlsFn) {
-          const list = await controlsFn(
-            {
-              pid: win.pid ?? 0,
-              title: win.title ?? "",
-              ...(win.app ? { app: win.app } : {}),
-            },
-            query,
-            // RB56: the coach's reading is never shown to her as a numbered list, and it
-            // renumbered the helper's list, whether it answered or failed part way.
-          ).finally(forgetListed);
-          const mapped: CoachAccessibilityElement[] = (list.controls ?? [])
-            .filter((c) => !c.hidden)
-            .map((c) => ({
-              name: c.name,
-              role: c.kind,
-              bounds: c.rect ?? null,
-              selector: `${c.kind}:${c.n}`,
-            }));
-          if (mapped.length > 0) {
-            const ranked = mapped
-              .filter((el) => !practice || practiceNameMatches(el, practice.control, practice.titleTokens))
-              .map((el) => ({ el, score: scoreAccessibilityElement(el, queryTokens, selectorHint) }))
-              .sort((a, b) => b.score - a.score);
-            const top = ranked[0]?.el;
-            if (top && isPasswordOrSecureCoachElement(top)) {
-              return {
-                bounds: { x: 0, y: 0, width: 0, height: 0 },
-                source: "accessibility",
-                passwordBlocked: true,
-              };
-            }
-            for (const item of ranked) {
-              if (isPasswordOrSecureCoachElement(item.el)) continue;
-              const valid = validateCoachBounds(item.el.bounds);
-              if (valid && verifyCoachTargetRect(valid, win)) {
-                return {
-                  bounds: valid,
-                  ...(item.el.name ? { label: item.el.name } : {}),
-                  ...(item.el.selector ? { selector: item.el.selector } : {}),
-                  source: "accessibility",
-                };
-              }
-            }
-          }
-        }
-
-        // 3. SpatialContextBinder probed a11y element (when available & non-password)
-        const spatialEl: SpatialElementInfo | null = practice ? null : (spatialContext?.element ?? null);
-        if (spatialEl) {
-          if (isPasswordOrSecureCoachElement(spatialEl)) {
-            return {
-              bounds: { x: 0, y: 0, width: 0, height: 0 },
-              source: "spatial-binder",
-              passwordBlocked: true,
-            };
-          }
-          const valid = validateCoachBounds(spatialEl.bounds);
-          if (valid && verifyCoachTargetRect(valid, win)) {
-            return {
-              bounds: valid,
-              ...(spatialEl.name ? { label: spatialEl.name } : {}),
-              selector: `${spatialEl.role}:${spatialEl.name || "element"}`,
-              source: "spatial-binder",
-            };
-          }
-        }
-
-        return null;
-      },
-    });
-
-    if (res.ok && res.target) {
-      if (res.target.passwordBlocked) {
-        return { rect: null, source: "none", tier: null, blockedPassword: true };
-      }
-      return {
-        rect: res.target.bounds,
-        label: res.target.label,
-        selector: res.target.selector,
-        source: res.target.source,
-        tier: res.tier,
-      };
-    }
-    return { rect: null, source: "none", tier: null };
-  }
-
   private async resolveStep(
     session: InternalSession,
     stepIndex: number,
@@ -1199,7 +713,8 @@ export class GuidedCoach {
       : (session.resolveWindow ?? this.options.resolveWindow);
     const windowResolution = cardOnly
       ? { win: null, windowMissing: false, spatialContext: null }
-      : await this.resolveTargetWindow(
+      : await resolveTargetWindow(
+          this.options,
           session.task,
           resolveWindowFn,
           { windowTitle: template.windowTitle, windowId: template.windowId },
@@ -1287,7 +802,7 @@ export class GuidedCoach {
 
     if (!windowMissing && !rawExplicitRect && !cardOnly) {
       const control = template.control?.trim();
-      a11yGrounded = await this.groundTargetViaAccessibility({
+      a11yGrounded = await groundTargetViaAccessibility(this.semanticResolver, this.options, {
         win,
         spatialContext: windowResolution.spatialContext,
         query: practice
@@ -1580,7 +1095,8 @@ export class GuidedCoach {
         ? options.resolveWindow
         : undefined
       : (options.resolveWindow ?? this.options.resolveWindow);
-    const initialResolution = await this.resolveTargetWindow(
+    const initialResolution = await resolveTargetWindow(
+      this.options,
       cleanTask,
       resolveWindowFn,
       {},
@@ -1803,32 +1319,6 @@ export class GuidedCoach {
   }
 }
 
-export interface VoiceCommandHandlers {
-  coachStart?: (task: string) => Promise<unknown> | unknown;
-  coachNext?: () => Promise<unknown> | unknown;
-  coachPrev?: () => Promise<unknown> | unknown;
-  coachRepeat?: () => Promise<unknown> | unknown;
-  coachStop?: () => Promise<unknown> | unknown;
-  setHandsOff?: (enabled: boolean) => Promise<unknown> | unknown;
-  stopListening?: () => Promise<unknown> | unknown;
-  openWorkbench?: () => Promise<unknown> | unknown;
-  openSettings?: () => Promise<unknown> | unknown;
-  forgetLastTurn?: () => Promise<unknown> | unknown;
-}
-
-export interface VoiceCommandDispatchResult {
-  matched: boolean;
-  handled: boolean;
-  dryRun?: boolean;
-  command?: string;
-  detail?: string;
-}
-
-export interface VoiceCommandDispatchOptions {
-  /** Preview / dry-run mode: returns a preview result without invoking mutating handlers. */
-  dryRun?: boolean;
-}
-
 /**
  * Dispatches normalized post-wake voice commands for coaching, accessibility, and app controls.
  * Unmatched conversational utterances fall through (`matched: false`) to the LLM Brain.
@@ -1838,204 +1328,5 @@ export async function dispatchVoiceCommand(
   handlers: VoiceCommandHandlers,
   options: VoiceCommandDispatchOptions = {},
 ): Promise<VoiceCommandDispatchResult> {
-  const dryRun = options.dryRun === true;
-  const clean = utterance.trim();
-  if (!clean) return { matched: false, handled: false };
-  const lower = clean.toLowerCase().replace(/(?<![.!?])[.!?]+$/g, "").trim();
-
-  const showMeMatch = /^show me how(?:\s+to)?\s+(.+)$/i.exec(lower);
-  if (showMeMatch?.[1]) {
-    const task = clean.slice(clean.toLowerCase().indexOf(showMeMatch[1])).trim();
-    if (handlers.coachStart) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "coach.start",
-          detail: `[Dry-run preview] Would start coaching: ${task}`,
-        };
-      }
-      await handlers.coachStart(task);
-      return {
-        matched: true,
-        handled: true,
-        command: "coach.start",
-        detail: `Started coaching: ${task}`,
-      };
-    }
-    return { matched: true, handled: false, command: "coach.start" };
-  }
-
-  if (/^(?:next step|coach next)$/.test(lower)) {
-    if (handlers.coachNext) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "coach.nextStep",
-          detail: "[Dry-run preview] Would advance Guided Coach to the next step.",
-        };
-      }
-      await handlers.coachNext();
-      return { matched: true, handled: true, command: "coach.nextStep" };
-    }
-    return { matched: true, handled: false, command: "coach.nextStep" };
-  }
-
-  if (/^(?:previous step|prev step|coach back)$/.test(lower)) {
-    if (handlers.coachPrev) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "coach.prevStep",
-          detail: "[Dry-run preview] Would return Guided Coach to the previous step.",
-        };
-      }
-      await handlers.coachPrev();
-      return { matched: true, handled: true, command: "coach.prevStep" };
-    }
-    return { matched: true, handled: false, command: "coach.prevStep" };
-  }
-
-  if (/^(?:repeat step|repeat coaching)$/.test(lower)) {
-    if (handlers.coachRepeat) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "coach.repeatStep",
-          detail: "[Dry-run preview] Would repeat the current Guided Coach step.",
-        };
-      }
-      await handlers.coachRepeat();
-      return { matched: true, handled: true, command: "coach.repeatStep" };
-    }
-    return { matched: true, handled: false, command: "coach.repeatStep" };
-  }
-
-  if (/^(?:stop coaching|exit coaching|end coaching)$/.test(lower)) {
-    if (handlers.coachStop) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "coach.stop",
-          detail: "[Dry-run preview] Would stop the active Guided Coach session.",
-        };
-      }
-      await handlers.coachStop();
-      return { matched: true, handled: true, command: "coach.stop" };
-    }
-    return { matched: true, handled: false, command: "coach.stop" };
-  }
-
-  if (/^(?:hands off|enable hands off)$/.test(lower)) {
-    if (handlers.setHandsOff) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "handsOff.on",
-          detail: "[Dry-run preview] Would enable hands-off mode.",
-        };
-      }
-      await handlers.setHandsOff(true);
-      return { matched: true, handled: true, command: "handsOff.on" };
-    }
-    return { matched: true, handled: false, command: "handsOff.on" };
-  }
-
-  if (/^(?:resume hands|hands on|disable hands off)$/.test(lower)) {
-    if (handlers.setHandsOff) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "handsOff.off",
-          detail: "[Dry-run preview] Would disable hands-off mode.",
-        };
-      }
-      await handlers.setHandsOff(false);
-      return { matched: true, handled: true, command: "handsOff.off" };
-    }
-    return { matched: true, handled: false, command: "handsOff.off" };
-  }
-
-  if (/^(?:mute|stop listening|go to sleep)$/.test(lower)) {
-    if (handlers.stopListening) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "voice.mute",
-          detail: "[Dry-run preview] Would stop listening.",
-        };
-      }
-      await handlers.stopListening();
-      return { matched: true, handled: true, command: "voice.mute" };
-    }
-    return { matched: true, handled: false, command: "voice.mute" };
-  }
-
-  if (/^(?:open workbench|show workbench)$/.test(lower)) {
-    if (handlers.openWorkbench) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "ui.workbench",
-          detail: "[Dry-run preview] Would open the workbench.",
-        };
-      }
-      await handlers.openWorkbench();
-      return { matched: true, handled: true, command: "ui.workbench" };
-    }
-    return { matched: true, handled: false, command: "ui.workbench" };
-  }
-
-  if (/^(?:open settings|show settings)$/.test(lower)) {
-    if (handlers.openSettings) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "ui.settings",
-          detail: "[Dry-run preview] Would open Settings.",
-        };
-      }
-      await handlers.openSettings();
-      return { matched: true, handled: true, command: "ui.settings" };
-    }
-    return { matched: true, handled: false, command: "ui.settings" };
-  }
-
-  if (/^(?:forget last turn|forget that)$/.test(lower)) {
-    if (handlers.forgetLastTurn) {
-      if (dryRun) {
-        return {
-          matched: true,
-          handled: true,
-          dryRun: true,
-          command: "chat.forgetLast",
-          detail: "[Dry-run preview] Would forget the last conversation turn.",
-        };
-      }
-      await handlers.forgetLastTurn();
-      return { matched: true, handled: true, command: "chat.forgetLast" };
-    }
-    return { matched: true, handled: false, command: "chat.forgetLast" };
-  }
-
-  return { matched: false, handled: false };
+  return matchAndDispatchVoiceCommand(utterance, handlers, options);
 }

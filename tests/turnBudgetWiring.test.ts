@@ -4,7 +4,7 @@
  * one-shot daemon passes none: it ends with its one reply, so "carry on" could never be
  * taken up, and a job in the background would end with it.
  */
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -137,15 +137,28 @@ describe("which production sites pass DEFAULT_TURN_BUDGETS", () => {
   });
 
   it("not the CLI's one-shot daemon", () => {
-    const call = callAt("src/cli/index.ts", /new AstraDaemon\(\{\s*startIpcServer: false/);
+    const call = callAt("src/cli/index/helpers.ts", /new AstraDaemon\(\{\s*startIpcServer: false/);
     expect(call).toMatch(/skipBackgroundTimers: true/);
     expect(call).not.toMatch(/turnBudgets/);
   });
 
   it("no other daemon in the CLI or the app", () => {
-    const sites = (file: string): number =>
-      readFileSync(join(ROOT, file), "utf8").match(/turnBudgets:\s*DEFAULT_TURN_BUDGETS/g)
-        ?.length ?? 0;
+    const sites = (file: string): number => {
+      const siblingDir = join(ROOT, file.replace(/\.ts$/, ""));
+      const files = [
+        file,
+        ...(existsSync(siblingDir)
+          ? readdirSync(siblingDir)
+              .filter((name) => name.endsWith(".ts"))
+              .map((name) => `${file.replace(/\.ts$/, "")}/${name}`)
+          : []),
+      ];
+      return files.reduce(
+        (sum, rel) =>
+          sum + (readFileSync(join(ROOT, rel), "utf8").match(/turnBudgets:\s*DEFAULT_TURN_BUDGETS/g)?.length ?? 0),
+        0,
+      );
+    };
     expect(sites("src/cli/index.ts")).toBe(1);
     expect(sites("src/main/index.ts")).toBe(1);
   });
