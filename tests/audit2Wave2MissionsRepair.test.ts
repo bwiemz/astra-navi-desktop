@@ -186,7 +186,7 @@ describe("Audit 2 Wave 2 — Missions, Constraints, Build-Fix CoW Sandbox & Self
 
     const startRes = await tools["start_mission"]?.handler?.({
       title: "Create report in place",
-      command: `node -e 'require("node:fs").writeFileSync("report.txt", "IN_PLACE_OK")'`,
+      command: `node -e "require('node:fs').writeFileSync('report.txt','IN_PLACE_OK')"`,
     } as never);
     expect(String(startRes)).toMatch(/running in the background/i);
     const idMatch = /\[([^\]]+)\]/.exec(String(startRes));
@@ -205,7 +205,7 @@ describe("Audit 2 Wave 2 — Missions, Constraints, Build-Fix CoW Sandbox & Self
     const subDir = join(repoDir, "packages", "sub");
     const subMission = missions.start(
       "Subfolder isolated job",
-      `node -e 'require("node:fs").writeFileSync("out.txt", process.cwd())'`,
+      `node -e "require('node:fs').writeFileSync('out.txt',process.cwd())"`,
       { isolateWorktree: true, mutating: true, cwd: subDir },
     );
     const subDone = await missions.waitForMission(subMission.id);
