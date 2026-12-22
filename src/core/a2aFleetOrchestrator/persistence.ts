@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { statSync } from "node:fs";
 import { join } from "node:path";
 import type { FourDeviceLeaseLedger } from "../continuity.ts";
 import type { EncryptedStore } from "../encryptedStore.ts";
@@ -40,6 +40,53 @@ export function buildPersistedA2aFleetState(input: {
   };
 }
 
+export function missionHasActiveWork(mission: InternalMissionState): boolean {
+  if (mission.runningPromises.size > 0) return true;
+  if (mission.status === "running" || mission.status === "awaiting_owner_approval") return true;
+  for (const step of mission.steps.values()) {
+    if (
+      step.status === "running" ||
+      step.status === "ready" ||
+      step.status === "awaiting_owner_approval"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function findMissionAndStepByApprovalId(
+  maps: readonly ReadonlyMap<string, InternalMissionState>[],
+  approvalId: string,
+): { mission: InternalMissionState; step: InternalStepState } | null {
+  for (const map of maps) {
+    for (const mission of map.values()) {
+      for (const step of mission.steps.values()) {
+        if (step.approvalId === approvalId) {
+          return { mission, step };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function probePersistedA2aFleetFileStatus(options: {
+  readonly sealedFile: string;
+  readonly dataDir?: string;
+}): "missing" | "present" | "unavailable" | "unknown" {
+  if (!options.dataDir) return "unknown";
+  try {
+    statSync(join(options.dataDir, options.sealedFile));
+    return "present";
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      return "missing";
+    }
+    return "unavailable";
+  }
+}
+
 export async function readPersistedA2aFleetState(options: {
   readonly sealedFile: string;
   readonly dataDir?: string;
@@ -52,8 +99,15 @@ export async function readPersistedA2aFleetState(options: {
 > {
   if (options.isVaultLocked?.()) return { kind: "unavailable" };
   const sealedPath = options.dataDir ? join(options.dataDir, options.sealedFile) : null;
-  if (sealedPath && !existsSync(sealedPath)) {
-    return { kind: "missing" };
+  if (sealedPath) {
+    try {
+      statSync(sealedPath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { kind: "missing" };
+      }
+      return { kind: "unavailable" };
+    }
   }
   let raw: Buffer;
   try {
@@ -83,6 +137,7 @@ export function applyPersistedA2aFleetState(
     readonly revokedCertPins: Set<string>;
     readonly revokedPublicKeys: Set<string>;
     readonly missions: Map<string, InternalMissionState>;
+    readonly activeInFlightMissions?: ReadonlyMap<string, InternalMissionState>;
     readonly leaseLedger: FourDeviceLeaseLedger | null;
     readonly nowMs: number;
   },
@@ -113,6 +168,11 @@ export function applyPersistedA2aFleetState(
   if (Array.isArray(parsed.missions)) {
     for (const saved of parsed.missions) {
       if (!saved || typeof saved.missionId !== "string" || !Array.isArray(saved.steps)) continue;
+      const inFlight = target.activeInFlightMissions?.get(saved.missionId);
+      if (inFlight) {
+        target.missions.set(inFlight.missionId, inFlight);
+        continue;
+      }
       const stepsMap = new Map<string, InternalStepState>();
       for (const rawStep of saved.steps) {
         if (!rawStep?.input?.id) continue;

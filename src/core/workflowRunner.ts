@@ -802,15 +802,18 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
     let approvalUsed = false;
     let currentCall: string | null = null;
 
+    const exclusionPolicy = memory.getExclusionPolicy?.() ?? undefined;
     const host: ToolHost = {
       policy: () => {
         const eff = policy();
         return {
           ...eff,
+          ...(exclusionPolicy && !eff.exclusionPolicy ? { exclusionPolicy } : {}),
           isKnownAddress: (url) =>
             knownAddresses.has(url) || Boolean(eff.isKnownAddress?.(url)),
         };
       },
+      ...(exclusionPolicy ? { exclusionPolicy } : {}),
       memory,
       recall: daemon.getRecall() ?? undefined,
       archive: cfg.keepConversations ? (daemon.getArchive() ?? undefined) : undefined,
@@ -830,10 +833,14 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
             signal,
           );
         },
-        read: async (url, signal) => {
+        read: async (url, signal, options) => {
           const guard = offline?.guardExternalWebCall(`workflow_read_web_page(${url})`);
           if (guard && !guard.allowed) throw new Error(guard.reason);
-          return readWebPage(url, signal);
+          const isUrlExcluded = (candidate: string): boolean =>
+            Boolean(
+              options?.isUrlExcluded?.(candidate) || exclusionPolicy?.isExcluded({ url: candidate }),
+            );
+          return readWebPage(url, signal, { isUrlExcluded });
         },
       },
       learnAddresses: (urls) => {
@@ -932,13 +939,16 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
     const toolMap = {
       ...createTools(host),
       ...createKnowledgeTools(host),
-      ...createRlmPythonReplTools(host),
+      ...createRlmPythonReplTools(host, {
+        ...(exclusionPolicy ? { exclusionPolicy } : {}),
+      }),
       ...(sight && reach
         ? createDesktopTools(host, {
             sight,
             hands: reach.hands,
             adapter,
             antiCheatGuard,
+            ...(exclusionPolicy ? { exclusionPolicy } : {}),
             ownApps: ["Astra Navi"],
             scriptDir: join(daemon.getScratchDir(), "scripts"),
             ...reach.desktopExtras,
@@ -948,6 +958,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
       ...(reach
         ? createHandsTools(host, {
             ...reach.handsServices,
+            ...(exclusionPolicy ? { exclusionPolicy } : {}),
             ...(adapter ? { adapter } : {}),
             ...(semanticResolver ? { semanticResolver } : {}),
           })
@@ -959,6 +970,7 @@ export function createDaemonWorkflowStepExecutor(daemon: AstraDaemon): WorkflowS
             missions,
             agentQueue: daemon.getAgentQueue(),
             leaseGuard: missions.getLeaseGuard(),
+            ...(exclusionPolicy ? { exclusionPolicy } : {}),
           })
         : {}),
       ...(reminders && missions

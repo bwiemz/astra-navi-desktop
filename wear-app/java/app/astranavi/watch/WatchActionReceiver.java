@@ -40,9 +40,23 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                 if (ACTION_DECIDE_RECOVERY.equals(action)) {
                                     String proposalId = intent.getStringExtra(EXTRA_PROPOSAL_ID);
                                     boolean allow = intent.getBooleanExtra(EXTRA_ALLOW, false);
+                                    boolean pcOnly = intent.getBooleanExtra(EXTRA_PC_ONLY, false);
                                     WatchStationClient.ApprovalResult res =
                                             WatchStationClient.respondRecovery(
                                                     context, proposalId, allow);
+                                    if (!res.ok
+                                            && WatchStationClient.shouldFallbackToPhoneRelay(
+                                                    res.httpStatus)
+                                            && !(allow && pcOnly)) {
+                                        WearPhoneRelayClient.RelayAttempt relay =
+                                                WearPhoneRelayClient.relayRecoveryDecision(
+                                                        context, proposalId, allow, pcOnly);
+                                        if (relay.ok) {
+                                            res =
+                                                    new WatchStationClient.ApprovalResult(
+                                                            true, 200, relay.detail, "");
+                                        }
+                                    }
                                     if (res.ok) WatchHaptics.vibrateTapConfirm(context);
                                     Log.i(
                                             TAG,
@@ -59,6 +73,7 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                 } else if (ACTION_APPROVE.equals(action)) {
                                     String id = intent.getStringExtra(EXTRA_APPROVAL_ID);
                                     boolean allow = intent.getBooleanExtra(EXTRA_ALLOW, false);
+                                    boolean pcOnly = intent.getBooleanExtra(EXTRA_PC_ONLY, false);
                                     JSONObject tokenJson =
                                             parseTokenJson(
                                                     intent.getStringExtra(EXTRA_APPROVAL_TOKEN_JSON));
@@ -68,6 +83,19 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                                             context, id, allow, tokenJson)
                                                     : WatchStationClient.respondApproval(
                                                             context, id, allow);
+                                    if (!res.ok
+                                            && WatchStationClient.shouldFallbackToPhoneRelay(
+                                                    res.httpStatus)
+                                            && !(allow && pcOnly)) {
+                                        WearPhoneRelayClient.RelayAttempt relay =
+                                                WearPhoneRelayClient.relayApproval(
+                                                        context, id, allow, pcOnly);
+                                        if (relay.ok) {
+                                            res =
+                                                    new WatchStationClient.ApprovalResult(
+                                                            true, 200, relay.detail, "");
+                                        }
+                                    }
                                     if (res.ok) WatchHaptics.vibrateTapConfirm(context);
                                     Log.i(
                                             TAG,
@@ -108,6 +136,22 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                     String text = intent.getStringExtra(EXTRA_TEXT);
                                     WatchStationClient.PttResult res =
                                             WatchStationClient.sendPushToTalkText(context, text);
+                                    if (!res.ok
+                                            && WatchStationClient.shouldFallbackToPhoneRelay(
+                                                    res.httpStatus)) {
+                                        WearPhoneRelayClient.RelayAttempt relay =
+                                                WearPhoneRelayClient.relayPttText(context, text);
+                                        if (relay.ok) {
+                                            res =
+                                                    new WatchStationClient.PttResult(
+                                                            true,
+                                                            200,
+                                                            text,
+                                                            relay.detail,
+                                                            "happy",
+                                                            null);
+                                        }
+                                    }
                                     if (res.ok) WatchHaptics.vibrateMissionComplete(context);
                                     Log.i(
                                             TAG,

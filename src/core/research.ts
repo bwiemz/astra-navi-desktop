@@ -7,6 +7,7 @@ import { calculate } from "./calc.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import { DataRoutingPolicyViolationError } from "./dataRoutingPolicy.ts";
 import type { EngineWorker } from "./engine.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { writeOwnerOnlyFile } from "./exportFiles.ts";
 import { LANGUAGES, type LanguageCode } from "./languages.ts";
 import type { MemoryStore } from "./memory.ts";
@@ -41,6 +42,8 @@ export interface ResearchDeps {
   /** The record of every tool call; her research is written into it too. */
   actions?: ActionLog;
   workspace: string;
+  /** Optional privacy exclusion rules enforced across research web fetches and redirect hops. */
+  exclusionPolicy?: ExclusionPolicy;
   /** Optional custom user form of address so background research prompts don't say "Captain". */
   userAddress?(): string;
   /** Optional custom companion display name so localized language instructions match the active persona. */
@@ -291,7 +294,9 @@ export class ResearchDesk {
         // Only addresses a search gave it; it cannot be talked into opening any other.
         isKnownAddress: (url) => known.has(key(url)),
         readOutsideText: true,
+        ...(this.deps.exclusionPolicy ? { exclusionPolicy: this.deps.exclusionPolicy } : {}),
       }),
+      ...(this.deps.exclusionPolicy ? { exclusionPolicy: this.deps.exclusionPolicy } : {}),
       memory: this.deps.memory,
       web: this.deps.web,
       learnAddresses: (urls) => urls.forEach((url) => known.add(key(url))),
@@ -343,7 +348,20 @@ export class ResearchDesk {
           TOOLS.readWebPage,
           () => "reading a page",
           async (input) => {
-            const page = await this.deps.web.read(input.url, signal);
+            const isUrlExcluded = this.deps.exclusionPolicy
+              ? (url: string) => this.deps.exclusionPolicy?.isExcluded({ url }) === true
+              : undefined;
+            if (isUrlExcluded?.(input.url)) {
+              return `Refused to open "${input.url}": blocked by your privacy exclusion rules.`;
+            }
+            const page = await this.deps.web.read(
+              input.url,
+              signal,
+              isUrlExcluded ? { isUrlExcluded } : undefined,
+            );
+            if (isUrlExcluded?.(page.url)) {
+              return `Refused to read "${page.url}": blocked by your privacy exclusion rules.`;
+            }
             sources.add(page.url);
             const links = (page.links ?? []).slice(0, 10);
             host.learnAddresses(links.map((link) => link.url));

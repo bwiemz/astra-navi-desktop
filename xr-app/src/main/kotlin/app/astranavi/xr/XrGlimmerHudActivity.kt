@@ -7,9 +7,12 @@ import android.hardware.Sensor
 import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
+import android.text.InputType
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
+import android.widget.EditText
+import android.widget.LinearLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
@@ -98,6 +101,9 @@ class XrGlimmerHudActivity : ComponentActivity() {
                     onAmbientGesture = { event, targetCard ->
                         dispatchDetectedAmbientGesture(prefs, event, targetCard)
                     },
+                    onPairStation = {
+                        showManualPairDialog(prefs)
+                    },
                 )
                 XrStereoArOverlayHost.StereoArPinOverlayCard(
                     anchor = stereoAnchorController.getAnchorState(),
@@ -130,31 +136,110 @@ class XrGlimmerHudActivity : ComponentActivity() {
             .setCancelable(false)
             .setPositiveButton("Trust") { _, _ ->
                 if (req.code.isEmpty()) {
-                    ambientGestureStatus = "Pairing link missing code; regenerate on desktop"
+                    showPairCodeDialog(prefs, req.authority, req.fingerprint)
                     return@setPositiveButton
                 }
-                ioExecutor.execute {
-                    val outcome = XrStationClient.pairWithStation(
-                        prefs,
-                        req.authority,
-                        req.fingerprint,
-                        req.code,
-                        Build.MODEL ?: "Android XR HUD",
-                    )
-                    runOnUiThread {
-                        ambientGestureStatus = if (outcome.ok) {
-                            "Paired with ${req.authority}"
-                        } else {
-                            "Pair failed (${outcome.code})"
-                        }
-                    }
-                    if (outcome.ok) {
-                        refreshFromStation(prefs)
-                    }
-                }
+                performPairing(prefs, req.authority, req.fingerprint, req.code)
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun showPairCodeDialog(
+        prefs: android.content.SharedPreferences,
+        authority: String,
+        fingerprint: String,
+    ) {
+        val codeInput = EditText(this).apply {
+            hint = "6-digit pairing code"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Enter Pairing Code")
+            .setMessage("Enter the 6-digit code shown on desktop for $authority")
+            .setView(codeInput)
+            .setPositiveButton("Pair") { _, _ ->
+                val entered = codeInput.text?.toString()?.trim().orEmpty()
+                performPairing(prefs, authority, fingerprint, entered)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showManualPairDialog(prefs: android.content.SharedPreferences) {
+        val form = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 12, 24, 12)
+        }
+        val linkOrAddr = EditText(this).apply {
+            hint = "Pairing link or host:port"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        val fpInput = EditText(this).apply {
+            hint = "Cert SHA-256 (if manual)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        val codeInput = EditText(this).apply {
+            hint = "6-digit pairing code"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        form.addView(linkOrAddr)
+        form.addView(fpInput)
+        form.addView(codeInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Pair XR HUD with Station")
+            .setView(form)
+            .setPositiveButton("Pair") { _, _ ->
+                val raw = linkOrAddr.text?.toString()?.trim().orEmpty()
+                if (raw.startsWith("astranavi://") || raw.startsWith("astranavi-xr://")) {
+                    val parsed = XrStationClient.parsePairingUri(raw)
+                    if (parsed == null) {
+                        ambientGestureStatus = "Rejected invalid pairing link"
+                        return@setPositiveButton
+                    }
+                    val manualCode = codeInput.text?.toString()?.trim().orEmpty()
+                    val effectiveCode = parsed.code.ifEmpty { manualCode }
+                    if (effectiveCode.isEmpty()) {
+                        showPairCodeDialog(prefs, parsed.authority, parsed.fingerprint)
+                    } else {
+                        performPairing(prefs, parsed.authority, parsed.fingerprint, effectiveCode)
+                    }
+                    return@setPositiveButton
+                }
+                val fp = fpInput.text?.toString()?.replace(":", "")?.replace(" ", "")?.trim().orEmpty()
+                val code = codeInput.text?.toString()?.trim().orEmpty()
+                performPairing(prefs, raw, fp, code)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun performPairing(
+        prefs: android.content.SharedPreferences,
+        authority: String,
+        fingerprint: String,
+        code: String,
+    ) {
+        ioExecutor.execute {
+            val outcome = XrStationClient.pairWithStation(
+                prefs,
+                authority,
+                fingerprint,
+                code,
+                Build.MODEL ?: "Android XR HUD",
+            )
+            runOnUiThread {
+                ambientGestureStatus = if (outcome.ok) {
+                    "Paired with $authority"
+                } else {
+                    "Pair failed (${outcome.code})"
+                }
+            }
+            if (outcome.ok) {
+                refreshFromStation(prefs)
+            }
+        }
     }
 
     override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
