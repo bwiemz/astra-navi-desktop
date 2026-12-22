@@ -1,9 +1,8 @@
-import { createHash, randomUUID, sign as ed25519Sign, verify as ed25519Verify } from "node:crypto";
+import { createHash, sign as ed25519Sign, verify as ed25519Verify } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
-import { lstat, mkdir, rm } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { lstat, mkdir } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
-import { z } from "zod";
 import { shouldCheckGithubUpdates } from "../shared/distribution.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
@@ -13,7 +12,6 @@ import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import {
   DEFAULT_PINNED_ARTIFACT_ORIGINS,
-  DEFAULT_PINNED_MANIFEST_ORIGINS,
   DEFAULT_SIGNED_MANIFEST_URL,
   MAX_MANIFEST_LIFETIME_DAYS,
   MAX_MANIFEST_LIFETIME_MS,
@@ -21,27 +19,101 @@ import {
   compareRuntimeSemver,
   computeSha256Hex,
   constantTimeSha256Equal,
-  downloadPinnedArtifact,
-  parseRuntimeSemver,
-  selectManifestArtifact,
-  stageVerifiedBytesAtomically,
   validatePinnedHttpsUrl,
-  verifyBytesSha256,
-  verifyPinnedBinaryBeforeSpawn,
-  verifySignedRuntimeManifest,
   type PinnedOriginRule,
-  type SignedRuntimeArch,
   type SignedRuntimeArtifact,
-  type SignedRuntimeManifest,
-  type SignedRuntimePlatform,
-  type UpdateFloorState,
 } from "./signedRuntimeManifest.ts";
+import {
+  runExecuteRollback,
+  runMarkBootHealthy,
+  runRecordBootFailure,
+  runRecordBootStartup,
+  type BootHealthOpsContext,
+} from "./signedUpdater/bootHealthOps.ts";
+import { canonicalSortObject, resolveDefaultExternalRecoveryDir } from "./signedUpdater/helpers.ts";
+import { runStageMacBinaryDeltaUpdate } from "./signedUpdater/macDeltaStaging.ts";
+import {
+  runActivateStagedUpdate,
+  runCheckForUpdate,
+  runStageManifestUpdate,
+  type ManifestOpsContext,
+} from "./signedUpdater/manifestOps.ts";
+import {
+  BINARY_DELTA_MAGIC,
+  DeltaFallbackAuditEventSchema,
+  ExternalBootHealthStateSchema,
+  MAX_BINARY_DELTA_TARGET_BYTES,
+  MAX_EXTERNAL_BOOT_HEALTH_BYTES,
+  MacDeltaEntrySchema,
+  SafeModeRollbackNoticeSchema,
+  SignedMacDeltaFeedSchema,
+  SignedUpdaterStateSchema,
+  UnsignedMacDeltaFeedSchema,
+} from "./signedUpdater/schemas.ts";
+import type {
+  ActivateSignedUpdateOutcome,
+  BootCrashCheckOutcome,
+  BootCrashTrackerOptions,
+  BootHealthCheckResult,
+  DeltaFallbackAuditEvent,
+  ExternalBootHealthState,
+  GenerateMacDeltaFeedInput,
+  MacDeltaEntry,
+  ReleaseChannel,
+  RollbackEvent,
+  SafeModeRollbackNotice,
+  SignedMacDeltaFeed,
+  SignedUpdateCheckOutcome,
+  SignedUpdaterOptions,
+  SignedUpdaterState,
+  SignedUpdaterStatus,
+  StageMacBinaryDeltaInput,
+  StageMacBinaryDeltaOutcome,
+  StageSignedUpdateOutcome,
+  StagedUpdateRecord,
+  UnsignedMacDeltaFeed,
+  VerifyMacDeltaFeedResult,
+} from "./signedUpdater/types.ts";
 import { isInsideDataDir, userCacheDir } from "./transientDirs.ts";
 import {
   IN_APP_UPDATE_DISABLED_CHANNELS,
   detectManagedDistributionChannel,
   type ManagedDistributionChannel,
 } from "./updateCheck.ts";
+
+export {
+  DeltaFallbackAuditEventSchema,
+  MacDeltaEntrySchema,
+  SafeModeRollbackNoticeSchema,
+  SignedMacDeltaFeedSchema,
+  UnsignedMacDeltaFeedSchema,
+  resolveDefaultExternalRecoveryDir,
+};
+
+export type {
+  ActivateSignedUpdateOutcome,
+  BootCrashCheckOutcome,
+  BootCrashTrackerOptions,
+  BootHealthCheckResult,
+  DeltaFallbackAuditEvent,
+  ExternalBootHealthState,
+  GenerateMacDeltaFeedInput,
+  MacDeltaEntry,
+  ReleaseChannel,
+  RollbackEvent,
+  SafeModeRollbackNotice,
+  SignedMacDeltaFeed,
+  SignedUpdateCheckOutcome,
+  SignedUpdaterOptions,
+  SignedUpdaterState,
+  SignedUpdaterStatus,
+  StageMacBinaryDeltaInput,
+  StageMacBinaryDeltaOutcome,
+  StageSignedUpdateOutcome,
+  StagedUpdateRecord,
+  UnsignedMacDeltaFeed,
+  VerifyMacDeltaFeedResult,
+};
 
 /**
  * Signed Updater with `"stable" | "beta"` Channels, Sealed State (`updater-state.enc`),
@@ -67,12 +139,6 @@ export const UPDATER_STATE_SEALED_FILE = "updater-state.enc" as const;
 export const DEFAULT_MAX_BOOT_FAILURES = 2 as const;
 export const BOOT_CRASH_WINDOW_MS = 15_000 as const;
 export const EXTERNAL_BOOT_HEALTH_FILENAME = "boot-health.json" as const;
-const MAX_EXTERNAL_BOOT_HEALTH_BYTES = 16 * 1024;
-const MAX_ROLLBACK_HISTORY = 25;
-const MAX_DELTA_FALLBACK_HISTORY = 25;
-const MAX_BLOCKED_VERSIONS = 64;
-const MAX_MANIFEST_BYTES = 256 * 1024;
-const SHA256_HEX64_RE = /^[0-9a-f]{64}$/i;
 
 /** Domain-separation prefix for Ed25519-signed Squirrel.Mac BinaryDelta feed manifests. */
 export const MAC_DELTA_FEED_SIGNATURE_CONTEXT = "astra-navi mac binary-delta feed v1\n" as const;
@@ -80,106 +146,6 @@ export const MAC_DELTA_FEED_SIGNATURE_CONTEXT = "astra-navi mac binary-delta fee
 /** Domain-separation prefix for Ed25519 signatures over individual `.delta` packages. */
 export const MAC_DELTA_PACKAGE_SIGNATURE_CONTEXT =
   "astra-navi mac binary-delta package v1\n" as const;
-
-const BINARY_DELTA_MAGIC = Buffer.from("ANDELTA1", "ascii");
-const MAX_BINARY_DELTA_TARGET_BYTES = 512 * 1024 * 1024;
-
-export const MacDeltaEntrySchema = z.object({
-  fromVersion: z
-    .string()
-    .refine((v) => parseRuntimeSemver(v) !== null, "fromVersion must be valid SemVer"),
-  deltaUrl: z.string().min(1).max(2048),
-  deltaSha256: z
-    .string()
-    .regex(SHA256_HEX64_RE, "deltaSha256 must be 64 hex chars")
-    .transform((v) => v.toLowerCase()),
-  deltaSizeBytes: z.number().int().positive(),
-  deltaSignature: z.string().min(1).max(512).optional(),
-});
-
-export type MacDeltaEntry = z.infer<typeof MacDeltaEntrySchema>;
-
-export const UnsignedMacDeltaFeedSchema = z.object({
-  schemaVersion: z.literal(1),
-  format: z.literal("squirrel-mac-binary-delta"),
-  appId: z.literal("app.astranavi.Desktop"),
-  version: z
-    .string()
-    .refine((v) => parseRuntimeSemver(v) !== null, "version must be valid SemVer"),
-  tag: z.string().min(1).max(128),
-  arch: z.enum(["arm64", "x64"]),
-  sequenceNumber: z.number().int().min(1),
-  issuedAt: z.string().min(1).max(64),
-  expiresAt: z.string().min(1).max(64),
-  fullZip: z.object({
-    url: z.string().min(1).max(2048),
-    sha256: z
-      .string()
-      .regex(SHA256_HEX64_RE, "fullZip.sha256 must be 64 hex chars")
-      .transform((v) => v.toLowerCase()),
-    sizeBytes: z.number().int().positive(),
-  }),
-  deltas: z.array(MacDeltaEntrySchema),
-  squirrelReleases: z.object({
-    currentRelease: z.string().min(1).max(64),
-    releases: z
-      .array(
-        z.object({
-          version: z.string().min(1).max(64),
-          updateTo: z.object({
-            version: z.string().min(1).max(64),
-            url: z.string().min(1).max(2048),
-            sha256: z.string().regex(SHA256_HEX64_RE),
-            notes: z.string().max(1000).optional(),
-          }),
-        }),
-      )
-      .min(1),
-  }),
-});
-
-export type UnsignedMacDeltaFeed = z.infer<typeof UnsignedMacDeltaFeedSchema>;
-
-export const SignedMacDeltaFeedSchema = UnsignedMacDeltaFeedSchema.extend({
-  signature: z.string().min(1).max(512),
-});
-
-export type SignedMacDeltaFeed = z.infer<typeof SignedMacDeltaFeedSchema>;
-
-export const DeltaFallbackAuditEventSchema = z.object({
-  id: z.string().min(1).max(64),
-  at: z.string().min(1).max(64),
-  version: z.string().min(1).max(64),
-  fromVersion: z.string().min(1).max(64),
-  arch: z.enum(["arm64", "x64"]),
-  deltaUrl: z.string().min(1).max(2048),
-  failureStage: z.enum([
-    "delta-signature",
-    "delta-sha256",
-    "delta-download",
-    "delta-patch-apply",
-  ]),
-  failureCode: z.string().min(1).max(64),
-  reason: z.string().min(1).max(400),
-  fallbackUrl: z.string().min(1).max(2048),
-  fallbackSucceeded: z.boolean(),
-  fallbackSha256: z.string().regex(SHA256_HEX64_RE).nullable(),
-});
-
-export type DeltaFallbackAuditEvent = z.infer<typeof DeltaFallbackAuditEventSchema>;
-
-function canonicalSortObject(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalSortObject);
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const entry = (value as Record<string, unknown>)[key];
-      if (entry !== undefined) out[key] = canonicalSortObject(entry);
-    }
-    return out;
-  }
-  return value;
-}
 
 /** Creates a deterministic `ANDELTA1` binary patch from `baseBytes` to `targetBytes`. */
 export function createBinaryDeltaPatch(
@@ -331,21 +297,6 @@ export function signMacDeltaFeed(
   return { ...parsed, signature };
 }
 
-export interface GenerateMacDeltaFeedInput {
-  readonly version: string;
-  readonly tag?: string;
-  readonly arch: "arm64" | "x64";
-  readonly sequenceNumber: number;
-  readonly fullZipUrl: string;
-  readonly fullZipSha256: string;
-  readonly fullZipSizeBytes: number;
-  readonly deltas?: readonly MacDeltaEntry[];
-  readonly releaseNotes?: string;
-  readonly issuedAt?: string;
-  readonly expiresAt?: string;
-  readonly privateKeyPem?: string;
-}
-
 /**
  * Generates a Squirrel.Mac `BinaryDelta` feed manifest referencing optional `.delta`
  * upgrades and the mandatory full signed `.zip` fallback. Signs with Ed25519 when
@@ -399,10 +350,6 @@ export function generateMacDeltaFeed(
   });
   return input.privateKeyPem ? signMacDeltaFeed(unsigned, input.privateKeyPem) : unsigned;
 }
-
-export type VerifyMacDeltaFeedResult =
-  | { ok: true; feed: SignedMacDeltaFeed }
-  | { ok: false; code: string; reason: string };
 
 /**
  * Verifies a Squirrel.Mac `SignedMacDeltaFeed` fail-closed:
@@ -519,96 +466,6 @@ export function verifyMacDeltaFeed(
     };
   }
   return { ok: true, feed };
-}
-
-export const SafeModeRollbackNoticeSchema = z.object({
-  active: z.boolean(),
-  failedVersion: z.string().min(1).max(64),
-  rolledBackToVersion: z.string().min(1).max(64),
-  rolledBackToArtifactPath: z.string().max(1024).nullable(),
-  consecutiveRapidCrashes: z.number().int().min(0),
-  windowMs: z.number().int().min(1_000),
-  triggeredAtIso: z.string().min(1).max(64),
-  reason: z.string().min(1).max(400),
-});
-
-export type SafeModeRollbackNotice = z.infer<typeof SafeModeRollbackNoticeSchema>;
-
-const ExternalBootHealthStateSchema = z.object({
-  schemaVersion: z.literal(1),
-  previousStableVersion: z.string().max(64).nullable(),
-  previousArtifactPath: z.string().max(1024).nullable(),
-  postUpdateWatch: z
-    .object({
-      targetVersion: z.string().min(1).max(64),
-      previousStableVersion: z.string().min(1).max(64),
-      previousArtifactPath: z.string().max(1024).nullable(),
-      armedAtMs: z.number().finite(),
-    })
-    .nullable(),
-  activeBoot: z
-    .object({
-      version: z.string().min(1).max(64),
-      startedAtMs: z.number().finite(),
-      healthy: z.boolean(),
-    })
-    .nullable(),
-  consecutiveRapidCrashes: z.number().int().min(0).max(100),
-  rapidCrashTimestampsMs: z.array(z.number().finite()).max(32),
-  safeModeNotice: SafeModeRollbackNoticeSchema.nullable(),
-  updatedAt: z.string().min(1).max(64),
-});
-
-export type ExternalBootHealthState = z.infer<typeof ExternalBootHealthStateSchema>;
-
-export interface BootCrashTrackerOptions {
-  /** Directory STRICTLY OUTSIDE sealed `dataDir` for crash-loop recovery state. */
-  externalRecoveryDir?: string;
-  /** Sealed `dataDir` path used to derive sibling recovery dir & assert strict separation. */
-  dataDir: string;
-  /** Rapid crash window in ms (default 15,000 ms). */
-  windowMs?: number;
-  /** Consecutive rapid crashes required to trigger auto-rollback + Safe Mode notice (default 2). */
-  threshold?: number;
-  platform?: NodeJS.Platform;
-  env?: Record<string, string | undefined>;
-  nowMs?: () => number;
-  onAutoRollback?: (notice: SafeModeRollbackNotice) => Promise<void> | void;
-  onSafeModeNotice?: (notice: SafeModeRollbackNotice) => void;
-}
-
-export interface BootCrashCheckOutcome {
-  action: "idle-no-update" | "watching-boot" | "auto-rollback-triggered";
-  consecutiveRapidCrashes: number;
-  threshold: number;
-  windowMs: number;
-  rollbackTriggered: boolean;
-  previousStableVersion: string | null;
-  safeModeNotice: SafeModeRollbackNotice | null;
-}
-
-/**
- * Resolves the default external recovery state directory strictly OUTSIDE `dataDir`
- * (sibling OS app-state directory `<dirname(dataDir)>/astra-recovery`, falling back to
- * `<userCacheDir>/recovery` if `dataDir` sits at a filesystem root).
- */
-export function resolveDefaultExternalRecoveryDir(options: {
-  dataDir: string;
-  platform?: NodeJS.Platform;
-  env?: Record<string, string | undefined>;
-}): string {
-  const absDataDir = resolve(options.dataDir);
-  const parent = dirname(absDataDir);
-  if (parent && parent !== absDataDir) {
-    return join(parent, "astra-recovery");
-  }
-  return join(
-    userCacheDir({
-      ...(options.platform ? { platform: options.platform } : {}),
-      ...(options.env ? { env: options.env } : {}),
-    }),
-    "recovery",
-  );
 }
 
 /**
@@ -949,275 +806,16 @@ export class BootCrashTracker {
   }
 }
 
-export type ReleaseChannel = "stable" | "beta";
-
 export const DEFAULT_CHANNEL_MANIFEST_URLS: Readonly<Record<ReleaseChannel, string>> = {
   stable: DEFAULT_SIGNED_MANIFEST_URL,
   beta: "https://github.com/bwiemz/astra-navi-desktop/releases/download/beta/runtime-manifest.json",
 };
-
-const StagedUpdateRecordSchema = z.object({
-  version: z.string().min(1).max(64),
-  channel: z.enum(["stable", "beta"]),
-  sequenceNumber: z.number().int().min(1),
-  issuedAt: z.string().min(1).max(64),
-  artifactId: z.string().min(1).max(128),
-  artifactPath: z.string().min(1).max(1024),
-  sha256: z.string().regex(/^[0-9a-f]{64}$/i),
-  previousVersion: z.string().min(1).max(64),
-  previousArtifactPath: z.string().max(1024).nullable(),
-  stagedAt: z.string().min(1).max(64),
-  appliedAt: z.string().min(1).max(64).nullable(),
-});
-
-export type StagedUpdateRecord = z.infer<typeof StagedUpdateRecordSchema>;
-
-const RollbackEventSchema = z.object({
-  id: z.string().min(1).max(64),
-  at: z.string().min(1).max(64),
-  failedVersion: z.string().min(1).max(64),
-  rolledBackToVersion: z.string().min(1).max(64),
-  rolledBackToArtifactPath: z.string().max(1024).nullable(),
-  channel: z.enum(["stable", "beta"]),
-  attempts: z.number().int().min(0),
-  maxBootFailures: z.number().int().min(1),
-  reason: z.string().min(1).max(400),
-});
-
-export type RollbackEvent = z.infer<typeof RollbackEventSchema>;
-
-const SignedUpdaterStateSchema = z.object({
-  schemaVersion: z.literal(1),
-  channel: z.enum(["stable", "beta"]),
-  currentVersion: z.string().min(1).max(64),
-  currentArtifactPath: z.string().max(1024).nullable(),
-  previousVersion: z.string().max(64).nullable(),
-  previousArtifactPath: z.string().max(1024).nullable(),
-  stagedUpdate: StagedUpdateRecordSchema.nullable(),
-  pendingActivation: StagedUpdateRecordSchema.nullable(),
-  pendingBootAttempts: z.number().int().min(0),
-  failedBootCount: z.number().int().min(0),
-  bootInProgress: z.boolean(),
-  maxBootFailures: z.number().int().min(1).max(10),
-  bootHealthy: z.boolean(),
-  blockedVersions: z.array(z.string().min(1).max(64)).max(MAX_BLOCKED_VERSIONS),
-  rollbackHistory: z.array(RollbackEventSchema).max(MAX_ROLLBACK_HISTORY),
-  deltaFallbackHistory: z.array(DeltaFallbackAuditEventSchema).max(MAX_DELTA_FALLBACK_HISTORY).optional(),
-  lastCheckedAt: z.string().max(64).nullable(),
-  updatedAt: z.string().min(1).max(64),
-});
-
-export type SignedUpdaterState = z.infer<typeof SignedUpdaterStateSchema>;
-
-export interface SignedUpdaterStatus {
-  channel: ReleaseChannel;
-  managedDistribution: ManagedDistributionChannel;
-  updatesDisabledByDistribution: boolean;
-  currentVersion: string;
-  currentArtifactPath: string | null;
-  previousVersion: string | null;
-  previousArtifactPath: string | null;
-  stagedVersion: string | null;
-  pendingActivationVersion: string | null;
-  pendingBootAttempts: number;
-  failedBootCount: number;
-  maxBootFailures: number;
-  bootHealthy: boolean;
-  blockedVersions: readonly string[];
-  rollbackCount: number;
-  lastRollback: RollbackEvent | null;
-  deltaFallbackCount?: number;
-  lastDeltaFallback?: DeltaFallbackAuditEvent | null;
-  lastCheckedAt: string | null;
-  safeModeRollbackNotice?: SafeModeRollbackNotice | null;
-  externalRecoveryPath?: string;
-}
-
-export interface BootHealthCheckResult {
-  action: "healthy-no-pending" | "boot-attempt-recorded" | "rolled-back";
-  currentVersion: string;
-  pendingBootAttempts: number;
-  failedBootCount: number;
-  maxBootFailures: number;
-  rolledBack: boolean;
-  rollbackEvent: RollbackEvent | null;
-  quarantinedVersion: string | null;
-  safeModeNotice?: SafeModeRollbackNotice | null;
-}
-
-export type SignedUpdateCheckOutcome =
-  | {
-      ok: true;
-      status: "disabled" | "up-to-date" | "available" | "quarantined";
-      channel: ReleaseChannel;
-      managedDistribution: ManagedDistributionChannel;
-      currentVersion: string;
-      latestVersion?: string;
-      manifest?: SignedRuntimeManifest;
-      selectedArtifact?: SignedRuntimeArtifact | null;
-      reason: string;
-    }
-  | {
-      ok: false;
-      code: string;
-      channel: ReleaseChannel;
-      managedDistribution: ManagedDistributionChannel;
-      reason: string;
-    };
-
-export type StageSignedUpdateOutcome =
-  | {
-      ok: true;
-      staged: StagedUpdateRecord;
-      floor: UpdateFloorState | null;
-    }
-  | {
-      ok: false;
-      code: string;
-      reason: string;
-    };
-
-export type ActivateSignedUpdateOutcome =
-  | {
-      ok: true;
-      activated: StagedUpdateRecord;
-      state: SignedUpdaterState;
-    }
-  | {
-      ok: false;
-      code: string;
-      reason: string;
-    };
-
-export type StageMacBinaryDeltaOutcome =
-  | {
-      ok: true;
-      usedDelta: boolean;
-      fallbackTriggered: boolean;
-      fallbackAudit: DeltaFallbackAuditEvent | null;
-      staged: StagedUpdateRecord;
-    }
-  | {
-      ok: false;
-      code: string;
-      reason: string;
-      fallbackTriggered: boolean;
-      fallbackAudit: DeltaFallbackAuditEvent | null;
-    };
-
-export interface StageMacBinaryDeltaInput {
-  readonly rawFeed: unknown;
-  readonly baseArchiveBytes?: Uint8Array;
-  readonly deltaBytes?: Uint8Array;
-  readonly fullZipBytes?: Uint8Array;
-  readonly requireDeltaSignature?: boolean;
-  readonly applyDelta?: (
-    baseBytes: Uint8Array,
-    deltaBytes: Uint8Array,
-  ) => Promise<{ ok: true; targetBytes: Uint8Array } | { ok: false; code?: string; reason: string }> | { ok: true; targetBytes: Uint8Array } | { ok: false; code?: string; reason: string };
-}
-
-export interface SignedUpdaterOptions {
-  encryptedStore: EncryptedStore;
-  currentVersion: string;
-  currentArtifactPath?: string | null;
-  defaultChannel?: ReleaseChannel;
-  maxBootFailures?: number;
-  trustedPublicKeysPem?: readonly string[];
-  channelManifestUrls?: Readonly<Partial<Record<ReleaseChannel, string>>>;
-  pinnedManifestOrigins?: readonly PinnedOriginRule[];
-  pinnedArtifactOrigins?: Readonly<
-    Partial<Record<"app" | "wasmtime" | "llama-server" | "companion", readonly PinnedOriginRule[]>>
-  >;
-  allowedRedirectOrigins?: readonly string[];
-  stagingDir?: string;
-  /** Directory STRICTLY OUTSIDE `dataDir` for external `BootCrashTracker` recovery state. */
-  externalRecoveryDir?: string;
-  /** Rapid crash window in ms for post-update auto-rollback (default `15_000`). */
-  rapidCrashWindowMs?: number;
-  platform?: NodeJS.Platform;
-  arch?: string;
-  env?: Record<string, string | undefined>;
-  exists?: (path: string) => boolean;
-  execPath?: string;
-  windowsStore?: boolean;
-  nowMs?: () => number;
-  fetchImpl?: typeof fetch;
-  floorStore?: UpdateFloorStore | null;
-  applyArtifactHook?: (staged: StagedUpdateRecord) => Promise<void> | void;
-  applyRollbackHook?: (event: RollbackEvent) => Promise<void> | void;
-  onSafeModeRollbackNotice?: (notice: SafeModeRollbackNotice) => void;
-  onDeltaFallbackAudit?: (event: DeltaFallbackAuditEvent) => void;
-}
 
 export function resolveChannelManifestUrl(
   channel: ReleaseChannel,
   overrides?: Readonly<Partial<Record<ReleaseChannel, string>>>,
 ): string {
   return overrides?.[channel] ?? DEFAULT_CHANNEL_MANIFEST_URLS[channel];
-}
-
-function normalizePlatform(p: NodeJS.Platform): SignedRuntimePlatform | null {
-  if (p === "linux" || p === "win32" || p === "darwin") return p;
-  return null;
-}
-
-function normalizeArch(a: string): SignedRuntimeArch | null {
-  if (a === "x64" || a === "arm64") return a;
-  return null;
-}
-
-function safeStagedFilename(artifact: SignedRuntimeArtifact, channel: ReleaseChannel): string {
-  const urlPath = new URL(artifact.url).pathname;
-  const rawBase = basename(urlPath).replace(/[^A-Za-z0-9._-]/g, "_");
-  const clean = rawBase && rawBase !== "." && rawBase !== ".." ? rawBase : `${artifact.id}.bin`;
-  return `${channel}-${artifact.version}-${clean}`;
-}
-
-function isPrereleaseVersion(version: string): boolean {
-  const parsed = parseRuntimeSemver(version);
-  return parsed !== null && parsed.prerelease.length > 0;
-}
-
-async function readBoundedManifestText(response: Response, maxBytes: number): Promise<string> {
-  const contentLen = response.headers.get("content-length");
-  if (contentLen !== null) {
-    const parsed = Number(contentLen);
-    if (Number.isFinite(parsed) && parsed > maxBytes) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new Error(`MANIFEST_TOO_LARGE: Content-Length ${parsed} exceeds ${maxBytes} byte limit.`);
-    }
-  }
-  const reader = response.body?.getReader();
-  if (reader) {
-    const decoder = new TextDecoder("utf-8");
-    const chunks: string[] = [];
-    let total = 0;
-    try {
-      for (;;) {
-        const next = await reader.read();
-        if (next.done) break;
-        if (next.value) {
-          total += next.value.byteLength;
-          if (total > maxBytes) {
-            await reader.cancel().catch(() => undefined);
-            throw new Error(`MANIFEST_TOO_LARGE: Stream exceeded ${maxBytes} byte limit.`);
-          }
-          chunks.push(decoder.decode(next.value, { stream: true }));
-        }
-      }
-      chunks.push(decoder.decode());
-      return chunks.join("");
-    } catch (err) {
-      await reader.cancel().catch(() => undefined);
-      throw err;
-    }
-  }
-  const text = await response.text();
-  if (Buffer.byteLength(text, "utf8") > maxBytes) {
-    throw new Error(`MANIFEST_TOO_LARGE: Payload exceeded ${maxBytes} byte limit.`);
-  }
-  return text;
 }
 
 /**
@@ -1412,6 +1010,38 @@ export class SignedUpdater {
     };
   }
 
+  private manifestOpsContext(): ManifestOpsContext {
+    return {
+      options: this.options,
+      platform: this.platform,
+      arch: this.arch,
+      nowMs: this.nowMs,
+      trustedKeysPem: this.trustedKeysPem,
+      floorStore: this.floorStore,
+      managedDistribution: () => this.managedDistribution(),
+      isDisabledByDistribution: () => this.isDisabledByDistribution(),
+      resolveChannelManifestUrl,
+      resolveSafeStagingDir: () => this.resolveSafeStagingDir(),
+      saveState: (s) => this.saveState(s),
+      armPostUpdateWatch: (input) => this.bootCrashTracker.armPostUpdateWatch(input),
+    };
+  }
+
+  private bootHealthOpsContext(): BootHealthOpsContext {
+    return {
+      currentVersionDefault: this.options.currentVersion,
+      nowMs: this.nowMs,
+      floorStore: this.floorStore,
+      applyRollbackHook: this.options.applyRollbackHook,
+      recordBootAttempt: (opts) => this.bootCrashTracker.recordBootAttempt(opts),
+      recordRapidCrash: (opts) => this.bootCrashTracker.recordRapidCrash(opts),
+      markExternalBootHealthy: () => this.bootCrashTracker.markBootHealthy(),
+      getSafeModeNotice: () => this.bootCrashTracker.getSafeModeNotice(),
+      saveState: (s) => this.saveState(s),
+      formatStatus: (s, n) => this.formatStatus(s, n),
+    };
+  }
+
   getStatus(): Promise<SignedUpdaterStatus> {
     return this.runSerialized(async () => {
       const [state, notice] = await Promise.all([
@@ -1468,159 +1098,9 @@ export class SignedUpdater {
    * NEVER invoked automatically on cold boot.
    */
   checkForUpdate(): Promise<SignedUpdateCheckOutcome> {
-    return this.runSerialized(async () => {
-      const state = await this.loadStateInternal();
-      const managedDistribution = this.managedDistribution();
-      if (this.isDisabledByDistribution()) {
-        return {
-          ok: true,
-          status: "disabled",
-          channel: state.channel,
-          managedDistribution,
-          currentVersion: state.currentVersion,
-          reason: `In-app updates are disabled on managed distribution channel "${managedDistribution}".`,
-        };
-      }
-
-      const manifestUrl = resolveChannelManifestUrl(state.channel, this.options.channelManifestUrls);
-      const pinnedOrigins = this.options.pinnedManifestOrigins ?? DEFAULT_PINNED_MANIFEST_ORIGINS;
-      const validatedUrl = validatePinnedHttpsUrl(manifestUrl, pinnedOrigins);
-      if (!validatedUrl) {
-        return {
-          ok: false,
-          code: "UNTRUSTED_MANIFEST_URL",
-          channel: state.channel,
-          managedDistribution,
-          reason: `Manifest URL for channel "${state.channel}" is not on a pinned HTTPS origin.`,
-        };
-      }
-
-      const fetchFn = this.options.fetchImpl ?? fetch;
-      let rawManifest: unknown;
-      try {
-        const response = await fetchFn(validatedUrl, {
-          redirect: "error",
-          headers: {
-            Accept: "application/json",
-            "User-Agent": `AstraNaviDesktop/${state.currentVersion} (${state.channel})`,
-          },
-        });
-        if (!response.ok) {
-          await response.body?.cancel().catch(() => undefined);
-          return {
-            ok: false,
-            code: "HTTP_ERROR",
-            channel: state.channel,
-            managedDistribution,
-            reason: `Manifest fetch returned HTTP ${response.status}.`,
-          };
-        }
-        const text = await readBoundedManifestText(response, MAX_MANIFEST_BYTES);
-        rawManifest = JSON.parse(text);
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        if (msg.startsWith("MANIFEST_TOO_LARGE:")) {
-          return {
-            ok: false,
-            code: "MANIFEST_TOO_LARGE",
-            channel: state.channel,
-            managedDistribution,
-            reason: `Signed manifest exceeded ${MAX_MANIFEST_BYTES} byte limit.`,
-          };
-        }
-        return {
-          ok: false,
-          code: "NETWORK_ERROR",
-          channel: state.channel,
-          managedDistribution,
-          reason: withoutSecrets(msg),
-        };
-      }
-
-      const floorState = await this.floorStore.load();
-      const verified = verifySignedRuntimeManifest(rawManifest, {
-        trustedPublicKeysPem: this.trustedKeysPem,
-        currentVersion: state.currentVersion,
-        floorState,
-        nowMs: this.nowMs,
-        ...(this.options.pinnedArtifactOrigins
-          ? { pinnedArtifactOrigins: this.options.pinnedArtifactOrigins }
-          : {}),
-      });
-
-      state.lastCheckedAt = new Date(this.nowMs()).toISOString();
-      await this.saveState(state);
-
-      if (!verified.ok) {
-        return {
-          ok: false,
-          code: verified.code,
-          channel: state.channel,
-          managedDistribution,
-          reason: verified.reason,
-        };
-      }
-
-      if (state.channel === "stable" && isPrereleaseVersion(verified.manifest.appVersion)) {
-        return {
-          ok: false,
-          code: "PRERELEASE_BLOCKED_ON_STABLE",
-          channel: state.channel,
-          managedDistribution,
-          reason: `Refused prerelease version v${verified.manifest.appVersion} on "stable" channel; switch to "beta" channel to opt in.`,
-        };
-      }
-
-      if (state.blockedVersions.includes(verified.manifest.appVersion)) {
-        return {
-          ok: true,
-          status: "quarantined",
-          channel: state.channel,
-          managedDistribution,
-          currentVersion: state.currentVersion,
-          latestVersion: verified.manifest.appVersion,
-          reason: `Version v${verified.manifest.appVersion} is quarantined after repeated boot failures and will not be re-applied.`,
-        };
-      }
-
-      const runtimePlatform = normalizePlatform(this.platform);
-      const runtimeArch = normalizeArch(this.arch);
-      const selectedArtifact =
-        runtimePlatform && runtimeArch
-          ? selectManifestArtifact(verified.manifest, {
-              kind: "app",
-              platform: runtimePlatform,
-              arch: runtimeArch,
-              deltaFromVersion: state.currentVersion,
-            })
-          : null;
-
-      if (!verified.updateAvailable) {
-        return {
-          ok: true,
-          status: "up-to-date",
-          channel: state.channel,
-          managedDistribution,
-          currentVersion: state.currentVersion,
-          latestVersion: verified.manifest.appVersion,
-          manifest: verified.manifest,
-          selectedArtifact,
-          reason: `Already running latest ${state.channel} release v${state.currentVersion}.`,
-        };
-      }
-
-      return {
-        ok: true,
-        status: "available",
-        channel: state.channel,
-        managedDistribution,
-        currentVersion: state.currentVersion,
-        latestVersion: verified.manifest.appVersion,
-        manifest: verified.manifest,
-        selectedArtifact,
-        reason: `Verified ${state.channel} update v${verified.manifest.appVersion} is available.`,
-      };
-    });
+    return this.runSerialized(async () =>
+      runCheckForUpdate(this.manifestOpsContext(), await this.loadStateInternal()),
+    );
   }
 
   /**
@@ -1637,157 +1117,9 @@ export class SignedUpdater {
     artifactBytes?: Uint8Array;
     explicitArtifact?: SignedRuntimeArtifact;
   }): Promise<StageSignedUpdateOutcome> {
-    return this.runSerialized(async () => {
-      if (this.isDisabledByDistribution()) {
-        return {
-          ok: false,
-          code: "CHANNEL_DISABLED",
-          reason: `In-app updates are disabled on ${this.managedDistribution()} distribution channel.`,
-        };
-      }
-
-      const state = await this.loadStateInternal();
-      const floorState = await this.floorStore.load();
-      const verified = verifySignedRuntimeManifest(input.rawManifest, {
-        trustedPublicKeysPem: this.trustedKeysPem,
-        currentVersion: state.currentVersion,
-        floorState,
-        nowMs: this.nowMs,
-        ...(this.options.pinnedArtifactOrigins
-          ? { pinnedArtifactOrigins: this.options.pinnedArtifactOrigins }
-          : {}),
-      });
-      if (!verified.ok) {
-        return { ok: false, code: verified.code, reason: verified.reason };
-      }
-
-      if (state.channel === "stable" && isPrereleaseVersion(verified.manifest.appVersion)) {
-        return {
-          ok: false,
-          code: "PRERELEASE_BLOCKED_ON_STABLE",
-          reason: `Refused staging prerelease version v${verified.manifest.appVersion} while on "stable" channel.`,
-        };
-      }
-
-      if (!verified.updateAvailable) {
-        return {
-          ok: false,
-          code: "ALREADY_UP_TO_DATE",
-          reason: `Manifest version v${verified.manifest.appVersion} is not newer than installed v${state.currentVersion}.`,
-        };
-      }
-
-      if (state.blockedVersions.includes(verified.manifest.appVersion)) {
-        return {
-          ok: false,
-          code: "VERSION_QUARANTINED",
-          reason: `Refused quarantined version v${verified.manifest.appVersion} (previously rolled back after boot failures).`,
-        };
-      }
-
-      const runtimePlatform = normalizePlatform(this.platform);
-      const runtimeArch = normalizeArch(this.arch);
-      const artifact =
-        input.explicitArtifact ??
-        (runtimePlatform && runtimeArch
-          ? selectManifestArtifact(verified.manifest, {
-              kind: "app",
-              platform: runtimePlatform,
-              arch: runtimeArch,
-              deltaFromVersion: state.currentVersion,
-            })
-          : null);
-
-      if (!artifact || artifact.kind !== "app") {
-        return {
-          ok: false,
-          code: "ARTIFACT_NOT_FOUND",
-          reason: `No signed app artifact in manifest for ${this.platform}-${this.arch}.`,
-        };
-      }
-
-      if (
-        !verified.manifest.artifacts.some(
-          (a) => a.id === artifact.id && a.url === artifact.url && a.sha256 === artifact.sha256,
-        )
-      ) {
-        return {
-          ok: false,
-          code: "ARTIFACT_NOT_IN_MANIFEST",
-          reason: "Refused artifact not signed inside the verified manifest.",
-        };
-      }
-
-      let bytes: Uint8Array;
-      if (input.artifactBytes) {
-        const check = verifyBytesSha256(input.artifactBytes, artifact.sha256);
-        if (!check.ok) {
-          return {
-            ok: false,
-            code: "SHA256_MISMATCH",
-            reason: check.reason ?? "Supplied artifact bytes failed SHA-256 verification.",
-          };
-        }
-        bytes = input.artifactBytes;
-      } else {
-        const downloaded = await downloadPinnedArtifact({
-          url: artifact.url,
-          expectedSha256: artifact.sha256,
-          kind: "app",
-          ...(this.options.pinnedArtifactOrigins?.app
-            ? { pinnedOrigins: this.options.pinnedArtifactOrigins.app }
-            : {}),
-          ...(this.options.allowedRedirectOrigins
-            ? { allowedRedirectOrigins: this.options.allowedRedirectOrigins }
-            : {}),
-          ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
-        });
-        if (!downloaded.ok) {
-          return { ok: false, code: downloaded.code, reason: downloaded.reason };
-        }
-        bytes = downloaded.bytes;
-      }
-
-      let stagingDir: string;
-      try {
-        stagingDir = await this.resolveSafeStagingDir();
-      } catch (error) {
-        return {
-          ok: false,
-          code: "UNSAFE_STAGING_DIR",
-          reason: error instanceof Error ? error.message : String(error),
-        };
-      }
-
-      const destPath = join(stagingDir, safeStagedFilename(artifact, state.channel));
-      const stagedWrite = await stageVerifiedBytesAtomically(destPath, bytes, artifact.sha256, {
-        mode: this.platform === "win32" ? 0o600 : 0o700,
-        platform: this.platform,
-      });
-      if (!stagedWrite.ok) {
-        await rm(destPath, { force: true }).catch(() => undefined);
-        return { ok: false, code: "STAGING_FAILED", reason: stagedWrite.reason };
-      }
-
-      const stagedRecord: StagedUpdateRecord = {
-        version: verified.manifest.appVersion,
-        channel: state.channel,
-        sequenceNumber: verified.manifest.sequenceNumber,
-        issuedAt: verified.manifest.issuedAt,
-        artifactId: artifact.id,
-        artifactPath: stagedWrite.path,
-        sha256: stagedWrite.sha256,
-        previousVersion: state.currentVersion,
-        previousArtifactPath: state.currentArtifactPath,
-        stagedAt: new Date(this.nowMs()).toISOString(),
-        appliedAt: null,
-      };
-
-      state.stagedUpdate = stagedRecord;
-      await this.saveState(state);
-
-      return { ok: true, staged: { ...stagedRecord }, floor: floorState };
-    });
+    return this.runSerialized(async () =>
+      runStageManifestUpdate(this.manifestOpsContext(), await this.loadStateInternal(), input),
+    );
   }
 
   /**
@@ -1796,130 +1128,9 @@ export class SignedUpdater {
    * boot-health rollback monitoring.
    */
   activateStagedUpdate(): Promise<ActivateSignedUpdateOutcome> {
-    return this.runSerialized(async () => {
-      if (this.isDisabledByDistribution()) {
-        return {
-          ok: false,
-          code: "CHANNEL_DISABLED",
-          reason: `In-app updates are disabled on ${this.managedDistribution()} distribution channel.`,
-        };
-      }
-
-      const state = await this.loadStateInternal();
-      const staged = state.stagedUpdate;
-      if (!staged) {
-        return { ok: false, code: "NO_STAGED_UPDATE", reason: "No verified staged update to activate." };
-      }
-      if (state.channel === "stable" && isPrereleaseVersion(staged.version)) {
-        return {
-          ok: false,
-          code: "PRERELEASE_BLOCKED_ON_STABLE",
-          reason: `Refused activating prerelease version v${staged.version} on "stable" channel.`,
-        };
-      }
-      if (state.blockedVersions.includes(staged.version)) {
-        return {
-          ok: false,
-          code: "VERSION_QUARANTINED",
-          reason: `Version v${staged.version} is quarantined and cannot be activated.`,
-        };
-      }
-
-      const preSpawn = await verifyPinnedBinaryBeforeSpawn(staged.artifactPath, {
-        expectedSha256: staged.sha256,
-        platform: this.platform,
-      });
-      if (!preSpawn.ok) {
-        return { ok: false, code: preSpawn.code, reason: preSpawn.reason };
-      }
-
-      const activated: StagedUpdateRecord = {
-        ...staged,
-        appliedAt: new Date(this.nowMs()).toISOString(),
-      };
-      if (this.options.applyArtifactHook) {
-        await this.options.applyArtifactHook({ ...activated });
-      }
-
-      state.previousVersion = staged.previousVersion;
-      state.previousArtifactPath = staged.previousArtifactPath;
-      state.currentVersion = activated.version;
-      state.currentArtifactPath = activated.artifactPath;
-      state.pendingActivation = activated;
-      state.stagedUpdate = null;
-      state.pendingBootAttempts = 0;
-      state.failedBootCount = 0;
-      state.bootInProgress = false;
-      state.bootHealthy = false;
-
-      const saved = await this.saveState(state);
-      await this.bootCrashTracker.armPostUpdateWatch({
-        targetVersion: activated.version,
-        previousStableVersion: staged.previousVersion,
-        previousArtifactPath: staged.previousArtifactPath,
-      });
-      return { ok: true, activated, state: saved };
-    });
-  }
-
-  private async executeRollback(
-    state: SignedUpdaterState,
-    reason: string,
-  ): Promise<RollbackEvent> {
-    const failedVersion = state.pendingActivation?.version ?? state.currentVersion;
-    const targetVersion =
-      state.pendingActivation?.previousVersion ??
-      state.previousVersion ??
-      this.options.currentVersion;
-    const targetArtifactPath =
-      state.pendingActivation?.previousArtifactPath ?? state.previousArtifactPath ?? null;
-
-    if (
-      failedVersion !== targetVersion &&
-      !state.blockedVersions.includes(failedVersion) &&
-      parseRuntimeSemver(failedVersion)
-    ) {
-      state.blockedVersions.push(failedVersion);
-      if (state.blockedVersions.length > MAX_BLOCKED_VERSIONS) {
-        state.blockedVersions.splice(0, state.blockedVersions.length - MAX_BLOCKED_VERSIONS);
-      }
-    }
-
-    const event: RollbackEvent = {
-      id: `rb-${randomUUID().slice(0, 12)}`,
-      at: new Date(this.nowMs()).toISOString(),
-      failedVersion,
-      rolledBackToVersion: targetVersion,
-      rolledBackToArtifactPath: targetArtifactPath,
-      channel: state.channel,
-      attempts: Math.max(state.pendingBootAttempts, state.failedBootCount),
-      maxBootFailures: state.maxBootFailures,
-      reason: withoutSecrets(reason).slice(0, 400),
-    };
-
-    if (this.options.applyRollbackHook) {
-      await this.options.applyRollbackHook({ ...event });
-    }
-
-    state.currentVersion = targetVersion;
-    state.currentArtifactPath = targetArtifactPath;
-    // Clear previousVersion/previousArtifactPath after rollback so a second rollback cannot
-    // self-rollback and quarantine the healthy restored version.
-    state.previousVersion = null;
-    state.previousArtifactPath = null;
-    state.pendingActivation = null;
-    state.stagedUpdate = null;
-    state.pendingBootAttempts = 0;
-    state.failedBootCount = 0;
-    state.bootInProgress = false;
-    state.bootHealthy = true;
-    state.rollbackHistory.push(event);
-    if (state.rollbackHistory.length > MAX_ROLLBACK_HISTORY) {
-      state.rollbackHistory.splice(0, state.rollbackHistory.length - MAX_ROLLBACK_HISTORY);
-    }
-
-    await this.saveState(state);
-    return event;
+    return this.runSerialized(async () =>
+      runActivateStagedUpdate(this.manifestOpsContext(), await this.loadStateInternal()),
+    );
   }
 
   /**
@@ -1933,87 +1144,9 @@ export class SignedUpdater {
    * - Otherwise increments `pendingBootAttempts` and persists atomically before app load.
    */
   recordBootStartup(): Promise<BootHealthCheckResult> {
-    return this.runSerialized(async () => {
-      const state = await this.loadStateInternal();
-      const externalCheck = await this.bootCrashTracker.recordBootAttempt({
-        version: state.pendingActivation?.version ?? state.currentVersion,
-      });
-
-      if (!state.pendingActivation || state.bootHealthy) {
-        if (externalCheck.rollbackTriggered && externalCheck.safeModeNotice) {
-          const event = await this.executeRollback(
-            state,
-            externalCheck.safeModeNotice.reason,
-          );
-          return {
-            action: "rolled-back",
-            currentVersion: event.rolledBackToVersion,
-            pendingBootAttempts: 0,
-            failedBootCount: 0,
-            maxBootFailures: state.maxBootFailures,
-            rolledBack: true,
-            rollbackEvent: event,
-            quarantinedVersion: externalCheck.safeModeNotice.failedVersion,
-            safeModeNotice: externalCheck.safeModeNotice,
-          };
-        }
-        return {
-          action: "healthy-no-pending",
-          currentVersion: state.currentVersion,
-          pendingBootAttempts: state.pendingBootAttempts,
-          failedBootCount: state.failedBootCount,
-          maxBootFailures: state.maxBootFailures,
-          rolledBack: false,
-          rollbackEvent: null,
-          quarantinedVersion: null,
-          safeModeNotice: externalCheck.safeModeNotice,
-        };
-      }
-
-      if (state.bootInProgress) {
-        state.failedBootCount += 1;
-      }
-
-      if (externalCheck.rollbackTriggered || state.failedBootCount >= state.maxBootFailures) {
-        const failedVer = state.pendingActivation.version;
-        const reason =
-          externalCheck.safeModeNotice?.reason ??
-          `Automatic boot-health rollback: v${failedVer} failed to reach healthy startup across ${state.failedBootCount}/${state.maxBootFailures} boot attempts.`;
-        const event = await this.executeRollback(state, reason);
-        let safeModeNotice = externalCheck.safeModeNotice;
-        if (!safeModeNotice) {
-          const triggered = await this.bootCrashTracker.recordRapidCrash({ reason });
-          safeModeNotice = triggered.safeModeNotice;
-        }
-        return {
-          action: "rolled-back",
-          currentVersion: event.rolledBackToVersion,
-          pendingBootAttempts: 0,
-          failedBootCount: 0,
-          maxBootFailures: state.maxBootFailures,
-          rolledBack: true,
-          rollbackEvent: event,
-          quarantinedVersion: failedVer,
-          safeModeNotice,
-        };
-      }
-
-      state.pendingBootAttempts += 1;
-      state.bootInProgress = true;
-      await this.saveState(state);
-
-      return {
-        action: "boot-attempt-recorded",
-        currentVersion: state.currentVersion,
-        pendingBootAttempts: state.pendingBootAttempts,
-        failedBootCount: state.failedBootCount,
-        maxBootFailures: state.maxBootFailures,
-        rolledBack: false,
-        rollbackEvent: null,
-        quarantinedVersion: null,
-        safeModeNotice: externalCheck.safeModeNotice,
-      };
-    });
+    return this.runSerialized(async () =>
+      runRecordBootStartup(this.bootHealthOpsContext(), await this.loadStateInternal()),
+    );
   }
 
   /**
@@ -2023,58 +1156,9 @@ export class SignedUpdater {
   recordBootFailure(
     reason = "Uncaught boot crash before markBootHealthy().",
   ): Promise<BootHealthCheckResult> {
-    return this.runSerialized(async () => {
-      const state = await this.loadStateInternal();
-      if (!state.pendingActivation || state.bootHealthy) {
-        return {
-          action: "healthy-no-pending",
-          currentVersion: state.currentVersion,
-          pendingBootAttempts: state.pendingBootAttempts,
-          failedBootCount: state.failedBootCount,
-          maxBootFailures: state.maxBootFailures,
-          rolledBack: false,
-          rollbackEvent: null,
-          quarantinedVersion: null,
-        };
-      }
-
-      state.failedBootCount += 1;
-      state.bootInProgress = false;
-      const extCrash = await this.bootCrashTracker.recordRapidCrash({ reason });
-
-      if (extCrash.rollbackTriggered || state.failedBootCount >= state.maxBootFailures) {
-        const failedVer = state.pendingActivation.version;
-        const event = await this.executeRollback(
-          state,
-          extCrash.safeModeNotice?.reason ??
-            `Automatic boot-health rollback after ${state.failedBootCount}/${state.maxBootFailures} boot failures: ${reason}`,
-        );
-        return {
-          action: "rolled-back",
-          currentVersion: event.rolledBackToVersion,
-          pendingBootAttempts: 0,
-          failedBootCount: 0,
-          maxBootFailures: state.maxBootFailures,
-          rolledBack: true,
-          rollbackEvent: event,
-          quarantinedVersion: failedVer,
-          safeModeNotice: extCrash.safeModeNotice,
-        };
-      }
-
-      await this.saveState(state);
-      return {
-        action: "boot-attempt-recorded",
-        currentVersion: state.currentVersion,
-        pendingBootAttempts: state.pendingBootAttempts,
-        failedBootCount: state.failedBootCount,
-        maxBootFailures: state.maxBootFailures,
-        rolledBack: false,
-        rollbackEvent: null,
-        quarantinedVersion: null,
-        safeModeNotice: extCrash.safeModeNotice,
-      };
-    });
+    return this.runSerialized(async () =>
+      runRecordBootFailure(this.bootHealthOpsContext(), await this.loadStateInternal(), reason),
+    );
   }
 
   /**
@@ -2083,40 +1167,9 @@ export class SignedUpdater {
    * Zero-write on cold boot when already healthy.
    */
   markBootHealthy(): Promise<SignedUpdaterStatus> {
-    return this.runSerialized(async () => {
-      const state = await this.loadStateInternal();
-      const pending = state.pendingActivation;
-      if (pending) {
-        const existingFloor = await this.floorStore.load();
-        const nextMinVersion =
-          existingFloor && compareRuntimeSemver(existingFloor.minInstalledVersion, pending.version) > 0
-            ? existingFloor.minInstalledVersion
-            : pending.version;
-        await this.floorStore.advanceFloor({
-          sequenceNumber: pending.sequenceNumber,
-          minInstalledVersion: nextMinVersion,
-          lastManifestIssuedAt: pending.issuedAt,
-        });
-      }
-      await this.bootCrashTracker.markBootHealthy();
-      const notice = await this.bootCrashTracker.getSafeModeNotice();
-      if (
-        pending !== null ||
-        !state.bootHealthy ||
-        state.bootInProgress ||
-        state.pendingBootAttempts > 0 ||
-        state.failedBootCount > 0
-      ) {
-        state.pendingActivation = null;
-        state.pendingBootAttempts = 0;
-        state.failedBootCount = 0;
-        state.bootInProgress = false;
-        state.bootHealthy = true;
-        const saved = await this.saveState(state);
-        return this.formatStatus(saved, notice);
-      }
-      return this.formatStatus(state, notice);
-    });
+    return this.runSerialized(async () =>
+      runMarkBootHealthy(this.bootHealthOpsContext(), await this.loadStateInternal()),
+    );
   }
 
   /**
@@ -2132,328 +1185,26 @@ export class SignedUpdater {
   stageMacBinaryDeltaUpdate(
     input: StageMacBinaryDeltaInput,
   ): Promise<StageMacBinaryDeltaOutcome> {
-    return this.runSerialized(async () => {
-      if (this.isDisabledByDistribution()) {
-        return {
-          ok: false,
-          code: "CHANNEL_DISABLED",
-          reason: `In-app updates are disabled on ${this.managedDistribution()} distribution channel.`,
-          fallbackTriggered: false,
-          fallbackAudit: null,
-        };
-      }
-
-      const state = await this.loadStateInternal();
-      const floorState = await this.floorStore.load();
-      const verifiedFeed = verifyMacDeltaFeed(input.rawFeed, {
-        trustedPublicKeysPem: this.trustedKeysPem,
-        currentVersion: state.currentVersion,
-        ...(this.options.pinnedArtifactOrigins?.app
-          ? { pinnedOrigins: this.options.pinnedArtifactOrigins.app }
-          : {}),
-        nowMs: this.nowMs,
-      });
-      if (!verifiedFeed.ok) {
-        return {
-          ok: false,
-          code: verifiedFeed.code,
-          reason: verifiedFeed.reason,
-          fallbackTriggered: false,
-          fallbackAudit: null,
-        };
-      }
-      const { feed } = verifiedFeed;
-      if (floorState && feed.sequenceNumber < floorState.sequenceNumber) {
-        return {
-          ok: false,
-          code: "SEQUENCE_ROLLBACK",
-          reason: `Refused macOS delta feed sequenceNumber ${feed.sequenceNumber} below sealed floor ${floorState.sequenceNumber}.`,
-          fallbackTriggered: false,
-          fallbackAudit: null,
-        };
-      }
-      if (state.channel === "stable" && isPrereleaseVersion(feed.version)) {
-        return {
-          ok: false,
-          code: "PRERELEASE_BLOCKED_ON_STABLE",
-          reason: `Refused prerelease macOS delta feed v${feed.version} on "stable" channel.`,
-          fallbackTriggered: false,
-          fallbackAudit: null,
-        };
-      }
-      if (compareRuntimeSemver(feed.version, state.currentVersion) <= 0) {
-        return {
-          ok: false,
-          code: "ALREADY_UP_TO_DATE",
-          reason: `macOS delta feed v${feed.version} is not newer than installed v${state.currentVersion}.`,
-          fallbackTriggered: false,
-          fallbackAudit: null,
-        };
-      }
-      if (state.blockedVersions.includes(feed.version)) {
-        return {
-          ok: false,
-          code: "VERSION_QUARANTINED",
-          reason: `Refused quarantined macOS version v${feed.version}.`,
-          fallbackTriggered: false,
-          fallbackAudit: null,
-        };
-      }
-
-      const matchingDelta =
-        feed.deltas.find((d) => d.fromVersion === state.currentVersion) ?? null;
-
-      let verifiedZipBytes: Uint8Array | null = null;
-      let usedDelta = false;
-      let deltaFailure: {
-        stage: DeltaFallbackAuditEvent["failureStage"];
-        code: string;
-        reason: string;
-        deltaUrl: string;
-      } | null = null;
-
-      if (matchingDelta && input.baseArchiveBytes) {
-        let rawDeltaBytes: Uint8Array | null = input.deltaBytes ?? null;
-        if (!rawDeltaBytes) {
-          const downloadedDelta = await downloadPinnedArtifact({
-            url: matchingDelta.deltaUrl,
-            expectedSha256: matchingDelta.deltaSha256,
-            kind: "app",
-            ...(this.options.pinnedArtifactOrigins?.app
-              ? { pinnedOrigins: this.options.pinnedArtifactOrigins.app }
-              : {}),
-            ...(this.options.allowedRedirectOrigins
-              ? { allowedRedirectOrigins: this.options.allowedRedirectOrigins }
-              : {}),
-            ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
-          });
-          if (!downloadedDelta.ok) {
-            deltaFailure = {
-              stage: downloadedDelta.code === "SHA256_MISMATCH" ? "delta-sha256" : "delta-download",
-              code: downloadedDelta.code,
-              reason: downloadedDelta.reason,
-              deltaUrl: matchingDelta.deltaUrl,
-            };
-          } else {
-            rawDeltaBytes = downloadedDelta.bytes;
-          }
-        }
-
-        if (rawDeltaBytes && !deltaFailure) {
-          const requireSig =
-            input.requireDeltaSignature !== false || matchingDelta.deltaSignature !== undefined;
-          if (requireSig) {
-            const sigOk =
-              typeof matchingDelta.deltaSignature === "string" &&
-              verifyMacDeltaPackageSignature(
-                rawDeltaBytes,
-                matchingDelta.deltaSignature,
-                this.trustedKeysPem,
-              );
-            if (!sigOk) {
-              deltaFailure = {
-                stage: "delta-signature",
-                code: "DELTA_SIGNATURE_FAILED",
-                reason: "Squirrel.Mac .delta package failed Ed25519 signature verification.",
-                deltaUrl: matchingDelta.deltaUrl,
-              };
-            }
-          }
-        }
-
-        if (rawDeltaBytes && !deltaFailure) {
-          const deltaHash = verifyBytesSha256(rawDeltaBytes, matchingDelta.deltaSha256);
-          if (!deltaHash.ok) {
-            deltaFailure = {
-              stage: "delta-sha256",
-              code: "DELTA_SHA256_MISMATCH",
-              reason: deltaHash.reason ?? "Squirrel.Mac .delta package failed SHA-256 verification.",
-              deltaUrl: matchingDelta.deltaUrl,
-            };
-          }
-        }
-
-        if (rawDeltaBytes && !deltaFailure) {
-          const applied = input.applyDelta
-            ? await input.applyDelta(input.baseArchiveBytes, rawDeltaBytes)
-            : applyBinaryDeltaPatch(input.baseArchiveBytes, rawDeltaBytes);
-          if (!applied.ok) {
-            deltaFailure = {
-              stage: "delta-patch-apply",
-              code: applied.code ?? "DELTA_PATCH_APPLY_FAILED",
-              reason: applied.reason,
-              deltaUrl: matchingDelta.deltaUrl,
-            };
-          } else {
-            const targetHash = verifyBytesSha256(applied.targetBytes, feed.fullZip.sha256);
-            if (!targetHash.ok) {
-              deltaFailure = {
-                stage: "delta-patch-apply",
-                code: "DELTA_TARGET_SHA256_MISMATCH",
-                reason:
-                  targetHash.reason ??
-                  "Reconstructed macOS archive failed post-delta SHA-256 check.",
-                deltaUrl: matchingDelta.deltaUrl,
-              };
-            } else {
-              verifiedZipBytes = applied.targetBytes;
-              usedDelta = true;
-            }
-          }
-        }
-      }
-
-      let fallbackAudit: DeltaFallbackAuditEvent | null = null;
-      const fallbackTriggered = deltaFailure !== null;
-
-      if (!verifiedZipBytes) {
-        let fullBytes: Uint8Array | null = null;
-        let fullFailCode = "FULL_ZIP_VERIFICATION_FAILED";
-        let fullFailReason = "Full macOS .zip fallback verification failed.";
-
-        if (input.fullZipBytes) {
-          const check = verifyBytesSha256(input.fullZipBytes, feed.fullZip.sha256);
-          if (check.ok) {
-            fullBytes = input.fullZipBytes;
-          } else {
-            fullFailCode = "FULL_ZIP_SHA256_MISMATCH";
-            fullFailReason =
-              check.reason ?? "Full macOS .zip fallback failed SHA-256 verification.";
-          }
-        } else {
-          const downloadedFull = await downloadPinnedArtifact({
-            url: feed.fullZip.url,
-            expectedSha256: feed.fullZip.sha256,
-            kind: "app",
-            ...(this.options.pinnedArtifactOrigins?.app
-              ? { pinnedOrigins: this.options.pinnedArtifactOrigins.app }
-              : {}),
-            ...(this.options.allowedRedirectOrigins
-              ? { allowedRedirectOrigins: this.options.allowedRedirectOrigins }
-              : {}),
-            ...(this.options.fetchImpl ? { fetchImpl: this.options.fetchImpl } : {}),
-          });
-          if (downloadedFull.ok) {
-            fullBytes = downloadedFull.bytes;
-          } else {
-            fullFailCode =
-              downloadedFull.code === "SHA256_MISMATCH"
-                ? "FULL_ZIP_SHA256_MISMATCH"
-                : downloadedFull.code;
-            fullFailReason = downloadedFull.reason;
-          }
-        }
-
-        if (deltaFailure) {
-          fallbackAudit = DeltaFallbackAuditEventSchema.parse({
-            id: `dfb-${randomUUID().slice(0, 12)}`,
-            at: new Date(this.nowMs()).toISOString(),
-            version: feed.version,
-            fromVersion: state.currentVersion,
-            arch: feed.arch,
-            deltaUrl: deltaFailure.deltaUrl,
-            failureStage: deltaFailure.stage,
-            failureCode: deltaFailure.code,
-            reason: withoutSecrets(deltaFailure.reason).slice(0, 400),
-            fallbackUrl: feed.fullZip.url,
-            fallbackSucceeded: fullBytes !== null,
-            fallbackSha256: fullBytes ? feed.fullZip.sha256 : null,
-          });
-          const history = state.deltaFallbackHistory ?? [];
-          history.push(fallbackAudit);
-          if (history.length > MAX_DELTA_FALLBACK_HISTORY) {
-            history.splice(0, history.length - MAX_DELTA_FALLBACK_HISTORY);
-          }
-          state.deltaFallbackHistory = history;
-          this.options.onDeltaFallbackAudit?.({ ...fallbackAudit });
-        }
-
-        if (!fullBytes) {
-          if (fallbackAudit) {
-            await this.saveState(state);
-          }
-          return {
-            ok: false,
-            code: fullFailCode,
-            reason: fullFailReason,
-            fallbackTriggered,
-            fallbackAudit,
-          };
-        }
-
-        verifiedZipBytes = fullBytes;
-      }
-
-      let stagingDir: string;
-      try {
-        stagingDir = await this.resolveSafeStagingDir();
-      } catch (error) {
-        return {
-          ok: false,
-          code: "UNSAFE_STAGING_DIR",
-          reason: error instanceof Error ? error.message : String(error),
-          fallbackTriggered,
-          fallbackAudit,
-        };
-      }
-
-      const syntheticArtifact: SignedRuntimeArtifact = {
-        kind: "app",
-        id: `astra-darwin-${feed.arch}`,
-        version: feed.version,
-        platform: "darwin",
-        arch: feed.arch,
-        format: "zip",
-        url: feed.fullZip.url,
-        sha256: feed.fullZip.sha256,
-        sizeBytes: feed.fullZip.sizeBytes,
-        osSignaturePolicy: "codesign-notarized",
-      };
-      const destPath = join(stagingDir, safeStagedFilename(syntheticArtifact, state.channel));
-      const stagedWrite = await stageVerifiedBytesAtomically(
-        destPath,
-        verifiedZipBytes,
-        feed.fullZip.sha256,
+    return this.runSerialized(async () =>
+      runStageMacBinaryDeltaUpdate(
         {
-          mode: 0o600,
+          options: this.options,
           platform: this.platform,
+          nowMs: this.nowMs,
+          trustedKeysPem: this.trustedKeysPem,
+          floorStore: this.floorStore,
+          managedDistribution: () => this.managedDistribution(),
+          isDisabledByDistribution: () => this.isDisabledByDistribution(),
+          resolveSafeStagingDir: () => this.resolveSafeStagingDir(),
+          saveState: (s) => this.saveState(s),
+          verifyFeed: verifyMacDeltaFeed,
+          verifyPackageSignature: verifyMacDeltaPackageSignature,
+          applyPatch: applyBinaryDeltaPatch,
         },
-      );
-      if (!stagedWrite.ok) {
-        await rm(destPath, { force: true }).catch(() => undefined);
-        return {
-          ok: false,
-          code: "STAGING_FAILED",
-          reason: stagedWrite.reason,
-          fallbackTriggered,
-          fallbackAudit,
-        };
-      }
-
-      const stagedRecord: StagedUpdateRecord = {
-        version: feed.version,
-        channel: state.channel,
-        sequenceNumber: feed.sequenceNumber,
-        issuedAt: feed.issuedAt,
-        artifactId: syntheticArtifact.id,
-        artifactPath: stagedWrite.path,
-        sha256: stagedWrite.sha256,
-        previousVersion: state.currentVersion,
-        previousArtifactPath: state.currentArtifactPath,
-        stagedAt: new Date(this.nowMs()).toISOString(),
-        appliedAt: null,
-      };
-      state.stagedUpdate = stagedRecord;
-      await this.saveState(state);
-
-      return {
-        ok: true,
-        usedDelta,
-        fallbackTriggered,
-        fallbackAudit,
-        staged: { ...stagedRecord },
-      };
-    });
+        await this.loadStateInternal(),
+        input,
+      ),
+    );
   }
 
   /** Operator-initiated manual rollback to `previousVersion` / `previousArtifactPath`. */
@@ -2471,7 +1222,7 @@ export class SignedUpdater {
           reason: "No distinct previous version is recorded to roll back to.",
         };
       }
-      const event = await this.executeRollback(state, reason);
+      const event = await runExecuteRollback(this.bootHealthOpsContext(), state, reason);
       return { ok: true, event };
     });
   }
