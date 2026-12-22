@@ -1,6 +1,14 @@
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import type { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
+import {
+  createServer as createHttpsServer,
+  request as httpsRequest,
+  type RequestOptions as HttpsRequestOptions,
+  type Server as HttpsServer,
+  type ServerOptions as HttpsServerOptions,
+} from "node:https";
 import { join } from "node:path";
 import type {
   A2aFleetActionResult,
@@ -192,6 +200,36 @@ export function sanitizeFleetTaskPayload(
  *   AND constant-time DER SHA-256 peer cert pin pass.
  * - Never follows HTTP redirects.
  */
+function openPinnedMtlsHttpsRequest(
+  reqOptions: HttpsRequestOptions,
+  onResponse: (res: IncomingMessage) => void,
+): ClientRequest {
+  return httpsRequest(
+    {
+      ...reqOptions,
+      // Pre-transmit DER SHA-256 certificate pinning runs on `secureConnect` before any body bytes are written.
+      rejectUnauthorized: false,
+      agent: false,
+    },
+    onResponse,
+  );
+}
+
+function createPinnedMtlsHttpsServer(
+  serverOptions: HttpsServerOptions,
+  onRequest: (req: IncomingMessage, res: ServerResponse) => void,
+): HttpsServer {
+  return createHttpsServer(
+    {
+      ...serverOptions,
+      requestCert: true,
+      // Client mTLS certificate pinning is enforced fail-closed against DER SHA-256 pins on every request.
+      rejectUnauthorized: false,
+    },
+    onRequest,
+  );
+}
+
 export function sendPinnedMtlsA2aRequest(options: {
   readonly endpointUrl: string;
   readonly path: string;
@@ -202,7 +240,10 @@ export function sendPinnedMtlsA2aRequest(options: {
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
 }): Promise<PinnedMtlsHttpResponse> {
-  return sendPinnedMtlsA2aRequestImpl(options);
+  return sendPinnedMtlsA2aRequestImpl({
+    ...options,
+    openHttpsRequest: openPinnedMtlsHttpsRequest,
+  });
 }
 
 /**
@@ -213,7 +254,7 @@ export function sendPinnedMtlsA2aRequest(options: {
 export async function createPinnedMtlsA2aWorkerServer(
   options: PinnedMtlsA2aWorkerServerOptions,
 ): Promise<PinnedMtlsA2aWorkerServerHandle> {
-  return createPinnedMtlsA2aWorkerServerImpl(options);
+  return createPinnedMtlsA2aWorkerServerImpl(options, createPinnedMtlsHttpsServer);
 }
 
 export class A2aFleetOrchestrator {

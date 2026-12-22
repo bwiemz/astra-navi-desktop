@@ -1,10 +1,10 @@
 import type { ChildProcess } from "node:child_process";
 import { X509Certificate } from "node:crypto";
-import type { IncomingMessage, ServerResponse } from "node:http";
-import {
-  createServer as createHttpsServer,
-  request as httpsRequest,
-  type Server as HttpsServer,
+import type { ClientRequest, IncomingMessage, ServerResponse } from "node:http";
+import type {
+  RequestOptions as HttpsRequestOptions,
+  Server as HttpsServer,
+  ServerOptions as HttpsServerOptions,
 } from "node:https";
 import type { AddressInfo, Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
@@ -70,6 +70,10 @@ export function sendPinnedMtlsA2aRequestImpl(options: {
   readonly body?: Record<string, unknown>;
   readonly timeoutMs?: number;
   readonly signal?: AbortSignal;
+  readonly openHttpsRequest: (
+    reqOptions: HttpsRequestOptions,
+    onResponse: (res: IncomingMessage) => void,
+  ) => ClientRequest;
 }): Promise<PinnedMtlsHttpResponse> {
   const endpointCheck = isAllowedFleetEndpointUrlImpl(options.endpointUrl);
   if (!endpointCheck.ok) {
@@ -102,7 +106,7 @@ export function sendPinnedMtlsA2aRequestImpl(options: {
       return;
     }
 
-    const req = httpsRequest(
+    const req = options.openHttpsRequest(
       {
         hostname: endpointCheck.hostname,
         port: endpointCheck.port,
@@ -110,7 +114,6 @@ export function sendPinnedMtlsA2aRequestImpl(options: {
         method: options.method,
         key: options.clientIdentity.clientKeyPem,
         cert: options.clientIdentity.clientCertPem,
-        rejectUnauthorized: false,
         agent: false,
         timeout: timeoutMs,
         headers: {
@@ -285,6 +288,10 @@ export function sendPinnedMtlsA2aRequestImpl(options: {
  */
 export async function createPinnedMtlsA2aWorkerServerImpl(
   options: PinnedMtlsA2aWorkerServerOptions,
+  createHttpsServer: (
+    serverOptions: HttpsServerOptions,
+    onRequest: (req: IncomingMessage, res: ServerResponse) => void,
+  ) => HttpsServer,
 ): Promise<PinnedMtlsA2aWorkerServerHandle> {
   const host = (options.host ?? "127.0.0.1").trim();
   if (!isPrivateLanHost(host) && !isStrictTailscaleIp(host)) {
@@ -319,7 +326,6 @@ export async function createPinnedMtlsA2aWorkerServerImpl(
       key: options.tlsKeyPem,
       cert: options.tlsCertPem,
       requestCert: true,
-      rejectUnauthorized: false,
     },
     (req: IncomingMessage, res: ServerResponse) => {
       const tlsSocket = req.socket as TLSSocket;
