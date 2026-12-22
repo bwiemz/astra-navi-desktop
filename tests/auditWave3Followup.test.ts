@@ -923,26 +923,36 @@ describe("Audit Wave 3 Follow-up (PR #377 review items)", () => {
   });
 
   it("§3-5: kills MCP stdio child process promptly when child closes stdin while staying alive", async () => {
+    const isRunning = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === "EPERM";
+      }
+    };
     const dir = await makeTmp("astra-w3f-mcp-");
     const pidFile = join(dir, "child.pid");
+    // On Windows, a still-alive node.exe inherits STD_INPUT_HANDLE and keeps the pipe read end open
+    // even after process.stdin.destroy() + fs.closeSync(0), so we inject EPIPE on the real child pipe.
+    const childScript =
+      process.platform === "win32"
+        ? `const fs = require("node:fs"); fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 30000);`
+        : `const fs = require("node:fs"); const done = () => { try { fs.closeSync(0); } catch {} fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); }; process.stdin.once("close", done); process.stdin.destroy(); setTimeout(() => {}, 30000);`;
     const transport = new StdioMcpTransport({
       id: "stdin-closer",
       transport: "stdio",
       enabled: true,
       readOnlyAutoAllow: false,
       command: process.execPath,
-      args: [
-        "-e",
-        // Wait for async uv_close on Windows named-pipe handles (and close fd 0 on POSIX) before signaling ready.
-        `const fs = require("node:fs"); const done = () => { try { fs.closeSync(0); } catch {} fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); }; process.stdin.once("close", done); process.stdin.destroy(); setTimeout(() => {}, 30000);`,
-      ],
+      args: ["-e", childScript],
       allowUnsafeLauncher: true,
-      timeoutMs: 2_000,
+      timeoutMs: 5_000,
     });
     cleanups.push(() => transport.close());
     await transport.connect();
 
-    // Wait for child to finish closing stdin / fd 0 and write its PID.
+    // Wait for the spawned child to signal readiness with its PID.
     const { readFile } = await import("node:fs/promises");
     let pid = 0;
     const deadline = Date.now() + 3_000;
@@ -959,23 +969,35 @@ describe("Audit Wave 3 Follow-up (PR #377 review items)", () => {
       await new Promise((r) => setTimeout(r, 25));
     }
     expect(pid).toBeGreaterThan(0);
+    expect(isRunning(pid)).toBe(true);
 
-    // Sending frames triggers EPIPE on the closed stdin pipe; transport must reject cleanly and reap the child promptly.
-    await expect(transport.request("tools/list", {})).rejects.toThrow();
+    // Sending frames / broken stdin must reject with a stdin/EPIPE error (never a timeout) and reap the child promptly.
+    if (process.platform === "win32") {
+      const pendingAssertion = expect(transport.request("tools/list", {})).rejects.toThrow(
+        /stdin|EPIPE/i,
+      );
+      const stdin = (
+        transport as unknown as { child: { stdin?: { destroy(err?: Error): void } } | null }
+      ).child?.stdin;
+      expect(stdin).toBeTruthy();
+      stdin?.destroy(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+      await pendingAssertion;
+    } else {
+      await expect(transport.request("tools/list", {})).rejects.toThrow(
+        /stdin|EPIPE|broken|closed/i,
+      );
+    }
     await transport.notify("notifications/cancelled", { requestId: 1 });
     let dead = false;
     const killDeadline = Date.now() + 5_000;
     while (Date.now() < killDeadline) {
-      try {
-        process.kill(pid, 0);
-        await new Promise((r) => setTimeout(r, 40));
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code === "ESRCH") {
-          dead = true;
-          break;
-        }
+      if (!isRunning(pid)) {
+        dead = true;
+        break;
       }
+      await new Promise((r) => setTimeout(r, 40));
     }
     expect(dead).toBe(true);
+    await transport.close();
   });
 });
