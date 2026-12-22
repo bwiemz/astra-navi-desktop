@@ -177,14 +177,27 @@ describe("which production sites pass selfRepair", () => {
   });
 
   it("not the CLI's one-shot daemon", () => {
-    const call = callAt("src/cli/index.ts", /new AstraDaemon\(\{\s*startIpcServer: false/);
+    const call = callAt("src/cli/index/helpers.ts", /new AstraDaemon\(\{\s*startIpcServer: false/);
     expect(call).toMatch(/skipBackgroundTimers: true/);
     expect(call).not.toMatch(/selfRepair/);
   });
 
   it("no other daemon in the CLI or the app", () => {
-    const sites = (file: string): number =>
-      readFileSync(join(ROOT, file), "utf8").match(/selfRepair:\s*\{/g)?.length ?? 0;
+    const sites = (file: string): number => {
+      const siblingDir = join(ROOT, file.replace(/\.ts$/, ""));
+      const files = [
+        file,
+        ...(existsSync(siblingDir)
+          ? readdirSync(siblingDir)
+              .filter((name) => name.endsWith(".ts"))
+              .map((name) => `${file.replace(/\.ts$/, "")}/${name}`)
+          : []),
+      ];
+      return files.reduce(
+        (sum, rel) => sum + (readFileSync(join(ROOT, rel), "utf8").match(/selfRepair:\s*\{/g)?.length ?? 0),
+        0,
+      );
+    };
     expect(sites("src/cli/index.ts")).toBe(1);
     expect(sites("src/main/index.ts")).toBe(1);
   });
