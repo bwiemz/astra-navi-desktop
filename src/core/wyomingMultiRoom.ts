@@ -70,10 +70,13 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const DEFAULT_RATE_LIMIT_PER_MIN = 120;
 const DEFAULT_MAX_FRAMES_PER_MIN = 4_800;
 const DEFAULT_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const DEFAULT_MAX_TTS_AUDIO_BYTES = 2 * 1024 * 1024;
+const DEFAULT_MAX_TTS_AUDIO_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_TRANSCRIPT_BYTES = 32 * 1024;
 const DEFAULT_MAX_BACKPRESSURE_BYTES = 1024 * 1024;
 const DEFAULT_MAX_PENDING_FRAMES = 64;
+const AUTHENTICATED_PAUSE_HIGH_WATER = 64;
+const AUTHENTICATED_RESUME_LOW_WATER = 32;
+const AUTHENTICATED_HARD_QUEUE_CAP = 4_096;
 const DEFAULT_HANDOFF_COOLDOWN_MS = 4_000;
 const DEFAULT_HANDOFF_HYSTERESIS_MARGIN = 6;
 const DEFAULT_RING_CAPACITY_BYTES = 64_000;
@@ -1100,6 +1103,7 @@ function pcm16LeToMonoFloat32(pcm: Buffer, channels = 1): Float32Array {
 interface BoundSocketEntry {
   readonly socket: Socket;
   readonly writeEvent: (ev: WyomingEvent) => boolean;
+  readonly writeEventAsync: (ev: WyomingEvent) => Promise<boolean>;
   readonly scrubPendingChunks: () => { bytesZeroized: number; residualNonZeroBytes: number };
 }
 
@@ -1417,7 +1421,7 @@ export class WyomingMultiRoomBridgeServer {
       format = request.format ?? { rate: 24_000, width: 2, channels: 1 };
     }
 
-    if (audioPcm.length > this.maxTtsAudioBytes || audioPcm.length > this.maxResponseBytes) {
+    if (audioPcm.length > this.maxTtsAudioBytes) {
       return {
         delivered: false,
         targetRoomId: target.roomId,
@@ -1429,7 +1433,7 @@ export class WyomingMultiRoomBridgeServer {
       };
     }
 
-    const started = bound.writeEvent({
+    const started = await bound.writeEventAsync({
       type: "audio-start",
       data: {
         rate: format.rate,
@@ -1456,7 +1460,7 @@ export class WyomingMultiRoomBridgeServer {
     const chunkSize = 16_384;
     for (let off = 0; off < audioPcm.length; off += chunkSize) {
       const slice = audioPcm.subarray(off, Math.min(audioPcm.length, off + chunkSize));
-      const ok = bound.writeEvent({
+      const ok = await bound.writeEventAsync({
         type: "audio-chunk",
         data: {
           rate: format.rate,
@@ -1481,7 +1485,7 @@ export class WyomingMultiRoomBridgeServer {
       chunksSent += 1;
     }
 
-    bound.writeEvent({
+    await bound.writeEventAsync({
       type: "audio-stop",
       data: { roomId: target.roomId, satelliteId: target.satelliteId },
     });
@@ -1638,11 +1642,12 @@ export class WyomingMultiRoomBridgeServer {
     let boundSatelliteId: string | null = null;
     let detachScrubber: (() => void) | null = null;
     let utteranceAbortedByMute = false;
-    let chain: Promise<void> = Promise.resolve();
     let authenticated = false;
     let verifiedToken: VerifiedListenerToken | null = null;
     let closed = false;
-    let pendingFrames = 0;
+    const queuedEvents: WyomingEvent[] = [];
+    let drainingQueue = false;
+    let pausedForBackpressure = false;
     let authTimer: ReturnType<typeof setTimeout> | null = null;
     let forceDestroyTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1680,6 +1685,55 @@ export class WyomingMultiRoomBridgeServer {
         return false;
       }
       socket.write(encoded);
+      return true;
+    };
+
+    const waitForDrain = (): Promise<boolean> =>
+      new Promise<boolean>((resolveDrain) => {
+        if (closed || socket.destroyed || !socket.writable) {
+          resolveDrain(false);
+          return;
+        }
+        let settled = false;
+        const finish = (ok: boolean): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          socket.off("drain", onDrain);
+          socket.off("close", onFail);
+          socket.off("error", onFail);
+          resolveDrain(ok);
+        };
+        const onDrain = (): void => finish(!closed && !socket.destroyed && socket.writable);
+        const onFail = (): void => finish(false);
+        const timer = setTimeout(() => finish(false), this.requestTimeoutMs);
+        timer.unref?.();
+        socket.once("drain", onDrain);
+        socket.once("close", onFail);
+        socket.once("error", onFail);
+      });
+
+    const writeEventAsync = async (ev: WyomingEvent): Promise<boolean> => {
+      if (closed || socket.destroyed || !socket.writable) return false;
+      const encoded = encodeWyomingEvent(ev);
+      if (encoded.length > this.maxResponseBytes) {
+        if (ev.type !== "error") {
+          const errBuf = encodeWyomingEvent({
+            type: "error",
+            data: { code: "response_too_large", text: "Wyoming response exceeded maximum size." },
+          });
+          if (errBuf.length <= this.maxResponseBytes) socket.write(errBuf);
+        }
+        return false;
+      }
+      if (socket.writableLength >= this.maxSocketBackpressureBytes) {
+        if (!(await waitForDrain())) return false;
+      }
+      if (closed || socket.destroyed || !socket.writable) return false;
+      const ok = socket.write(encoded);
+      if (!ok && socket.writableLength >= Math.floor(this.maxSocketBackpressureBytes / 2)) {
+        if (!(await waitForDrain())) return false;
+      }
       return true;
     };
 
@@ -1822,6 +1876,7 @@ export class WyomingMultiRoomBridgeServer {
       this.satelliteSockets.set(state.satelliteId, {
         socket,
         writeEvent,
+        writeEventAsync,
         scrubPendingChunks,
       });
       return state;
@@ -2392,10 +2447,7 @@ export class WyomingMultiRoomBridgeServer {
             });
             return;
           }
-          if (
-            synth.audioPcm.length > this.maxTtsAudioBytes ||
-            synth.audioPcm.length > this.maxResponseBytes
-          ) {
+          if (synth.audioPcm.length > this.maxTtsAudioBytes) {
             writeEvent({
               type: "error",
               data: {
@@ -2405,14 +2457,18 @@ export class WyomingMultiRoomBridgeServer {
             });
             return;
           }
-          writeEvent({
-            type: "audio-start",
-            data: {
-              rate: synth.format.rate,
-              width: synth.format.width,
-              channels: synth.format.channels,
-            },
-          });
+          if (
+            !(await writeEventAsync({
+              type: "audio-start",
+              data: {
+                rate: synth.format.rate,
+                width: synth.format.width,
+                channels: synth.format.channels,
+              },
+            }))
+          ) {
+            return;
+          }
           const chunkSize = 16_384;
           for (let off = 0; off < synth.audioPcm.length; off += chunkSize) {
             const slice = synth.audioPcm.subarray(
@@ -2420,7 +2476,7 @@ export class WyomingMultiRoomBridgeServer {
               Math.min(synth.audioPcm.length, off + chunkSize),
             );
             if (
-              !writeEvent({
+              !(await writeEventAsync({
                 type: "audio-chunk",
                 data: {
                   rate: synth.format.rate,
@@ -2428,16 +2484,58 @@ export class WyomingMultiRoomBridgeServer {
                   channels: synth.format.channels,
                 },
                 payload: slice,
-              })
+              }))
             ) {
               return;
             }
           }
-          writeEvent({ type: "audio-stop" });
+          await writeEventAsync({ type: "audio-stop" });
           return;
         }
         default:
           return;
+      }
+    };
+
+    const drainQueue = async (): Promise<void> => {
+      if (drainingQueue) return;
+      drainingQueue = true;
+      try {
+        while (!closed && queuedEvents.length > 0) {
+          const ev = queuedEvents.shift();
+          if (
+            pausedForBackpressure &&
+            queuedEvents.length <= AUTHENTICATED_RESUME_LOW_WATER &&
+            !closed &&
+            !socket.destroyed
+          ) {
+            pausedForBackpressure = false;
+            socket.resume();
+          }
+          if (!ev) continue;
+          try {
+            await processEvent(ev);
+          } catch (err: unknown) {
+            writeEvent({
+              type: "error",
+              data: {
+                code: "handler_error",
+                text: withoutSecrets(err instanceof Error ? err.message : String(err)),
+              },
+            });
+          }
+        }
+      } finally {
+        drainingQueue = false;
+        if (
+          pausedForBackpressure &&
+          queuedEvents.length <= AUTHENTICATED_RESUME_LOW_WATER &&
+          !closed &&
+          !socket.destroyed
+        ) {
+          pausedForBackpressure = false;
+          socket.resume();
+        }
       }
     };
 
@@ -2458,29 +2556,27 @@ export class WyomingMultiRoomBridgeServer {
       }
       for (const ev of events) {
         if (closed) break;
-        if (pendingFrames >= DEFAULT_MAX_PENDING_FRAMES) {
+        const hardLimit = authenticated
+          ? AUTHENTICATED_HARD_QUEUE_CAP
+          : DEFAULT_MAX_PENDING_FRAMES;
+        if (queuedEvents.length >= hardLimit) {
           closeSocketWithFrame({
             type: "error",
             data: { code: "rate_limited", text: "Too many queued Wyoming frames." },
           });
           return;
         }
-        pendingFrames += 1;
-        chain = chain
-          .then(() => processEvent(ev))
-          .catch((err: unknown) => {
-            writeEvent({
-              type: "error",
-              data: {
-                code: "handler_error",
-                text: withoutSecrets(err instanceof Error ? err.message : String(err)),
-              },
-            });
-          })
-          .finally(() => {
-            pendingFrames = Math.max(0, pendingFrames - 1);
-          });
+        queuedEvents.push(ev);
+        if (
+          authenticated &&
+          queuedEvents.length >= AUTHENTICATED_PAUSE_HIGH_WATER &&
+          !pausedForBackpressure
+        ) {
+          pausedForBackpressure = true;
+          socket.pause();
+        }
       }
+      void drainQueue();
     });
   }
 }

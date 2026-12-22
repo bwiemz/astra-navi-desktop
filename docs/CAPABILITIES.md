@@ -151,11 +151,14 @@ Astra prefers clean, reliable OS interfaces over blind screen clicking (`src/cor
 ## 5. Cross-Device Continuity & Smart Home
 
 ### Paired Phone, Watch & XR Companions (`Station`)
-- **Direct Local Encrypted Connection:** Pair Android (`phone-app/`), iPhone PWA (`ios-app/`), Wear
-  OS (`wear-app/`), or Android XR (`xr-app/`) over LAN or Tailscale using QR pairing, 64-hex cert
-  pinning, and **phone-compatible Hybrid Post-Quantum TLS 1.3** (`X25519MLKEM768:X25519:P-256`,
-  automatically negotiating post-quantum security where supported while staying compatible with
-  standard mobile TLS 1.3 stacks — `CLM-202`).
+- **Direct Local Encrypted Connection:** Pair Android (`phone-app/`) and iPhone (`ios-app/`) over
+  LAN or Tailscale via camera QR scanning or deep links, and pair Wear OS (`wear-app/`) and Android
+  XR (`xr-app/`) via certificate-pinned deep links (`astranavi-watch://` / `astranavi-xr://` /
+  `astranavi://pair-mesh`) or 6-digit pairing codes exchanging over pinned TLS `POST /pair` into
+  AndroidKeyStore-sealed tokens. All companions enforce 64-hex cert pinning and **phone-compatible
+  Hybrid Post-Quantum TLS 1.3** (`X25519MLKEM768:X25519:P-256`, automatically negotiating
+  post-quantum security where supported while staying compatible with standard mobile TLS 1.3 stacks
+  — `CLM-202`).
 - **4-Device Continuity Lease Ledger (`CLM-167`):** Routes each notification to exactly one active
   surface (Desktop → Phone → Watch → Room satellite) with zero duplicate alerts, instant dismissal
   sync, and `powerMonitor` sleep/wake handoff. High-impact PC-only actions stay locked to your PC.

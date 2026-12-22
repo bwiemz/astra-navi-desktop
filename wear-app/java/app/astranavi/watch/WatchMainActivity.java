@@ -408,23 +408,135 @@ public final class WatchMainActivity extends Activity {
         refreshBtn.setOnClickListener(v -> refreshStateAsync());
         interactiveContainer.addView(refreshBtn, new LinearLayout.LayoutParams(full));
 
+        Button pairBtn = pillButton("Pair Station", getColor(R.color.watch_card), getColor(R.color.watch_sky));
+        pairBtn.setOnClickListener(v -> showManualPairDialog());
+        interactiveContainer.addView(pairBtn, new LinearLayout.LayoutParams(full));
+
         rootScroll.addView(col);
         setContentView(rootScroll);
+    }
+
+    private void showManualPairDialog() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(10), dp(6), dp(10), dp(6));
+
+        EditText linkOrAddr = new EditText(this);
+        linkOrAddr.setHint("Pairing link or host:port");
+        linkOrAddr.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        form.addView(linkOrAddr);
+
+        EditText fpInput = new EditText(this);
+        fpInput.setHint("Cert SHA-256 (if manual)");
+        fpInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        form.addView(fpInput);
+
+        EditText codeInput = new EditText(this);
+        codeInput.setHint("6-digit pairing code");
+        codeInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        form.addView(codeInput);
+
+        new AlertDialog.Builder(this)
+                .setTitle("Pair Watch Station")
+                .setView(form)
+                .setPositiveButton(
+                        "Pair",
+                        (d, w) -> {
+                            String rawAddr = linkOrAddr.getText().toString().trim();
+                            if (rawAddr.startsWith("astranavi-watch://")
+                                    || rawAddr.startsWith("astranavi://")) {
+                                Intent parsedIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(rawAddr));
+                                handleIntent(parsedIntent);
+                                return;
+                            }
+                            String fp =
+                                    fpInput.getText()
+                                            .toString()
+                                            .replace(":", "")
+                                            .replace(" ", "")
+                                            .trim()
+                                            .toUpperCase(Locale.ROOT);
+                            String code = codeInput.getText().toString().trim();
+                            performPairingAsync(rawAddr, fp, code);
+                        })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void showPairCodeDialog(String at, String fp) {
+        EditText codeInput = new EditText(this);
+        codeInput.setHint("6-digit pairing code");
+        codeInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        new AlertDialog.Builder(this)
+                .setTitle("Enter Pairing Code")
+                .setMessage("Enter the 6-digit code shown on desktop for " + at)
+                .setView(codeInput)
+                .setPositiveButton(
+                        "Pair",
+                        (d, w) -> performPairingAsync(at, fp, codeInput.getText().toString().trim()))
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void performPairingAsync(String at, String fp, String code) {
+        if (replyView != null) replyView.setText("Pairing with Station…");
+        new Thread(
+                        () -> {
+                            String devName =
+                                    android.os.Build.MODEL != null
+                                                    && !android.os.Build.MODEL.trim().isEmpty()
+                                            ? android.os.Build.MODEL.trim()
+                                            : "Wear OS Watch";
+                            WatchStationClient.PairResult res =
+                                    WatchStationClient.pairWithCode(this, at, fp, code, devName);
+                            runOnUiThread(
+                                    () -> {
+                                        if (res.ok) {
+                                            if (replyView != null) replyView.setText("Paired.");
+                                            refreshStateAsync();
+                                        } else if (replyView != null) {
+                                            replyView.setText("Pair failed: " + res.detail);
+                                        }
+                                    });
+                        })
+                .start();
     }
 
     private void handleIntent(Intent intent) {
         if (intent == null) return;
         Uri data = intent.getData();
-        if (data != null && "astranavi-watch".equals(data.getScheme()) && "station".equals(data.getHost())) {
-            final String at = data.getQueryParameter("at");
+        String scheme = data == null ? null : data.getScheme();
+        String host = data == null ? null : data.getHost();
+        boolean isStationLink =
+                ("astranavi-watch".equals(scheme) || "astranavi".equals(scheme))
+                        && ("station".equals(host) || "pair-mesh".equals(host));
+        if (data != null && isStationLink) {
+            final String at =
+                    "pair-mesh".equals(host)
+                            ? data.getQueryParameter("addr")
+                            : data.getQueryParameter("at");
             final String rawFp = data.getQueryParameter("fp");
+            final String rawCode =
+                    "pair-mesh".equals(host)
+                            ? data.getQueryParameter("token")
+                            : data.getQueryParameter("code");
+            final String fallbackToken =
+                    rawCode != null && !rawCode.trim().isEmpty()
+                            ? rawCode
+                            : data.getQueryParameter("token");
+            final String pairingCode =
+                    fallbackToken == null ? "" : fallbackToken.replaceAll("\\s+", "");
             intent.setData(null);
-            final String fp = rawFp == null ? "" : rawFp.replace(":", "").toUpperCase(Locale.ROOT);
+            final String fp =
+                    rawFp == null
+                            ? ""
+                            : rawFp.replace(":", "").replace(" ", "").trim().toUpperCase(Locale.ROOT);
             if (WatchPinnedTls.isHomeAddress(at) && fp.matches("^[0-9A-F]{64}$")) {
                 SharedPreferences p = WatchStationClient.prefs(this);
                 String prevAt = p.getString(WatchStationClient.KEY_ADDRESS, "");
                 String prevFp = p.getString(WatchStationClient.KEY_FINGERPRINT, "");
-                if (!at.equals(prevAt) || !fp.equals(prevFp)) {
+                boolean hasCode = pairingCode.matches("^[A-Za-z0-9_-]{6,64}$");
+                if (!at.equals(prevAt) || !fp.equals(prevFp) || hasCode) {
                     // Security: never silently repoint credentials via exported deep-link intent.
                     String tail = fp.substring(fp.length() - 16);
                     new AlertDialog.Builder(this)
@@ -434,15 +546,19 @@ public final class WatchMainActivity extends Activity {
                             .setPositiveButton(
                                     "Trust",
                                     (d, w) -> {
-                                        WatchTokenVault.clearToken(p, WatchStationClient.KEY_TOKEN);
-                                        WatchTokenVault.clearToken(p, WatchStationClient.KEY_SESSION);
-                                        p.edit()
-                                                .putString(WatchStationClient.KEY_ADDRESS, at)
-                                                .putString(WatchStationClient.KEY_FINGERPRINT, fp)
-                                                .remove(WatchStationClient.KEY_TOKEN)
-                                                .remove(WatchStationClient.KEY_SESSION)
-                                                .apply();
-                                        refreshStateAsync();
+                                        if (hasCode) {
+                                            performPairingAsync(at, fp, pairingCode);
+                                        } else {
+                                            WatchTokenVault.clearToken(p, WatchStationClient.KEY_TOKEN);
+                                            WatchTokenVault.clearToken(p, WatchStationClient.KEY_SESSION);
+                                            p.edit()
+                                                    .putString(WatchStationClient.KEY_ADDRESS, at)
+                                                    .putString(WatchStationClient.KEY_FINGERPRINT, fp)
+                                                    .remove(WatchStationClient.KEY_TOKEN)
+                                                    .remove(WatchStationClient.KEY_SESSION)
+                                                    .apply();
+                                            showPairCodeDialog(at, fp);
+                                        }
                                     })
                             .setNegativeButton("Cancel", null)
                             .show();

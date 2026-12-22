@@ -52,6 +52,10 @@ targets:
         UILaunchScreen: {}
     entitlements:
       path: Entitlements/AstraStationApp.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.app.astranavi.station
+        com.apple.developer.kernel.increased-memory-limit: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.astranavi.station
@@ -76,6 +80,9 @@ targets:
       - path: AppEntries/AstraStatusWidgetExtensionEntry.swift
     entitlements:
       path: Entitlements/AstraStatusWidgetExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.app.astranavi.station
     info:
       path: build/AstraStatusWidgetExtension-Info.plist
       properties:
@@ -103,6 +110,9 @@ targets:
       - path: AppEntries/AstraWatchAppEntry.swift
     entitlements:
       path: Entitlements/AstraWatchApp.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.app.astranavi.station
     info:
       path: build/AstraWatchApp-Info.plist
       properties:
@@ -133,6 +143,9 @@ targets:
       - path: AppEntries/AstraWatchComplicationExtensionEntry.swift
     entitlements:
       path: Entitlements/AstraWatchApp.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.app.astranavi.station
     info:
       path: build/AstraWatchWidgetExtension-Info.plist
       properties:

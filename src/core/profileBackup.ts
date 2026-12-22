@@ -2348,9 +2348,35 @@ export async function importProfileBackup(
   }
 }
 
+const TRANSIENT_ROLLBACK_ERRNO_CODES = new Set([
+  "EBUSY",
+  "EAGAIN",
+  "EACCES",
+  "EPERM",
+  "EMFILE",
+  "ENFILE",
+  "ETXTBSY",
+]);
+
+function isTransientRollbackError(error: unknown): boolean {
+  let cur: unknown = error;
+  for (let depth = 0; depth < 4 && cur !== null && cur !== undefined; depth += 1) {
+    if (typeof cur === "object") {
+      const code = (cur as { code?: unknown }).code;
+      if (typeof code === "string" && TRANSIENT_ROLLBACK_ERRNO_CODES.has(code)) return true;
+      cur = (cur as { cause?: unknown }).cause;
+    } else {
+      break;
+    }
+  }
+  return false;
+}
+
 /**
  * Rolls back any profile restore interrupted mid-flight (leaving `restore-in-progress.json`
- * inside `pre-restore-backups/`). Safe to run on every daemon start and before any new restore.
+ * inside `pre-restore-backups/`). Validates and pre-stages every rollback copy before modifying
+ * `targetDataDir` so a bad copy never leaves a mixed old/new state, and retains the journal on
+ * transient I/O errors so the next startup retries cleanly.
  */
 export async function recoverInterruptedProfileRestore(
   targetDataDir: string,
@@ -2376,6 +2402,7 @@ export async function recoverInterruptedProfileRestore(
   const restoredFiles: string[] = [];
   const removedFiles: string[] = [];
   let recoveredAny = false;
+  let phase2Started = false;
 
   try {
     realTargetDir = await realpath(targetDataDir);
@@ -2406,6 +2433,10 @@ export async function recoverInterruptedProfileRestore(
       const staleUnopenedSet = new Set(journal.staleUnopenedFiles);
       const hadSet = new Set(journal.hadFiles);
 
+      // Phase 1: validate and read EVERY rollback copy before modifying a single target file.
+      const stagedWrites: Array<{ name: string; dest: string; bytes: Buffer }> = [];
+      const stagedRemovals: Array<{ name: string; dest: string }> = [];
+
       for (const name of journal.staleUnderDataKey) {
         const dest = resolve(realTargetDir, name);
         if (!isInside(dest, realTargetDir)) {
@@ -2416,11 +2447,16 @@ export async function recoverInterruptedProfileRestore(
           journal.sealedCopies ? `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}` : name,
         );
         const fromStat = await lstat(from).catch(() => null);
-        if (fromStat?.isFile() && !fromStat.isSymbolicLink()) {
-          await assertNotSymlinkIfExists(dest, "restore rollback destination");
-          await rename(from, dest);
-          restoredFiles.push(name);
+        if (!fromStat?.isFile() || fromStat.isSymbolicLink()) {
+          throw new Error(`Missing or invalid restore rollback copy for "${name}".`);
         }
+        await assertNotSymlinkIfExists(dest, "restore rollback destination");
+        const bytes = await readRegularFileBounded(
+          from,
+          MAX_SINGLE_FILE_BYTES,
+          "restore rollback copy",
+        );
+        stagedWrites.push({ name, dest, bytes });
       }
 
       for (const name of journal.hadFiles) {
@@ -2443,8 +2479,7 @@ export async function recoverInterruptedProfileRestore(
             "restore rollback copy",
           );
         }
-        await writeAtomicPrivate(dest, bytes);
-        restoredFiles.push(name);
+        stagedWrites.push({ name, dest, bytes });
       }
 
       for (const name of journal.restoreNames) {
@@ -2454,10 +2489,21 @@ export async function recoverInterruptedProfileRestore(
           throw new Error(`Unsafe restore rollback path "${name}".`);
         }
         await assertNotSymlinkIfExists(dest, "restore rollback removal");
-        const st = await lstat(dest).catch(() => null);
+        stagedRemovals.push({ name, dest });
+      }
+
+      // Phase 2: commit atomically only after every preflight check and read succeeded.
+      phase2Started = true;
+      for (const item of stagedWrites) {
+        await writeAtomicPrivate(item.dest, item.bytes);
+        restoredFiles.push(item.name);
+      }
+
+      for (const item of stagedRemovals) {
+        const st = await lstat(item.dest).catch(() => null);
         if (st) {
-          await rm(dest, { force: true });
-          removedFiles.push(name);
+          await rm(item.dest, { force: true });
+          removedFiles.push(item.name);
         }
       }
 
@@ -2465,10 +2511,14 @@ export async function recoverInterruptedProfileRestore(
       recoveredAny = true;
     }
   } catch (error) {
-    // Move the failed journal aside so subsequent startups do not keep replaying a broken rollback.
-    await rename(journalPath, join(backupsRoot, `restore-failed-${Date.now()}.json`)).catch(
-      () => undefined,
-    );
+    // Retain the journal on transient I/O errors (or mid-commit failure while snapshot copies
+    // remain intact) so the next startup retries cleanly. Only permanent Phase 1 defects move
+    // the journal aside to avoid replay loops.
+    if (!isTransientRollbackError(error) && !phase2Started) {
+      await rename(journalPath, join(backupsRoot, `restore-failed-${Date.now()}.json`)).catch(
+        () => undefined,
+      );
+    }
     throw error;
   }
 

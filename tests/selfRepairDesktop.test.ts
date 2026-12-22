@@ -1503,7 +1503,7 @@ describe("the desktop voice controller's repair API", () => {
     expect(v.controller.listening()).toBe(true);
   });
 
-  it("a rebuild he caused (not a repair) keeps today's behaviour: a mute made meanwhile is undone", async () => {
+  it("a mic mute made during a user-triggered rebuild survives it, and unmuting brings listening back", async () => {
     vi.spyOn(Listener.prototype, "modelsMissing").mockReturnValue([]);
     vi.spyOn(Listener.prototype, "warm").mockResolvedValue(undefined);
     let release: () => void = () => undefined;
@@ -1521,7 +1521,9 @@ describe("the desktop voice controller's repair API", () => {
     v.controller.setMuted({ mic: true });
     release();
     await rebuilt;
-    expect(v.controller.muteState().mic).toBe(false);
+    expect(v.controller.muteState().mic).toBe(true);
+    expect(v.controller.listening()).toBe(false);
+    v.controller.setMuted({ mic: false });
     expect(v.controller.listening()).toBe(true);
   });
 

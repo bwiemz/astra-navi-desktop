@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.regex.Pattern;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONArray;
@@ -39,6 +40,22 @@ final class WatchStationClient {
 
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
     private static final Pattern RECOVERY_PROPOSAL_ID = Pattern.compile("^[A-Za-z0-9_:-]{6,80}$");
+    private static final Pattern PAIRING_CODE = Pattern.compile("^[A-Za-z0-9_-]{6,64}$");
+    private static final Pattern DEVICE_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{20,128}$");
+
+    static final class PairResult {
+        final boolean ok;
+        final int httpStatus;
+        final String detail;
+        final String errorCode;
+
+        PairResult(boolean ok, int httpStatus, String detail, String errorCode) {
+            this.ok = ok;
+            this.httpStatus = httpStatus;
+            this.detail = detail;
+            this.errorCode = errorCode;
+        }
+    }
 
     static final class RecoveryCard {
         final String proposalId;
@@ -271,6 +288,85 @@ final class WatchStationClient {
 
     static SharedPreferences prefs(Context context) {
         return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+    }
+
+    /**
+     * Exchanges a short-lived pairing code over certificate-pinned TLS (`POST /pair`) and seals
+     * the returned device token inside AndroidKeyStore via {@link WatchTokenVault}.
+     * Fails closed without persisting plaintext tokens if validation or keystore sealing fails.
+     */
+    static PairResult pairWithCode(
+            Context context, String address, String fingerprint, String code, String deviceName) {
+        if (context == null) {
+            return new PairResult(false, 0, "Missing app context", "no-context");
+        }
+        String cleanAddr = address == null ? "" : address.trim();
+        String normFp =
+                fingerprint == null
+                        ? ""
+                        : fingerprint.replace(":", "").replace(" ", "").trim().toUpperCase(Locale.ROOT);
+        String cleanCode = code == null ? "" : code.replaceAll("\\s+", "");
+        if (!WatchPinnedTls.isHomeAddress(cleanAddr) || !normFp.matches("^[0-9A-F]{64}$")) {
+            return new PairResult(false, 400, "Invalid address or certificate pin", "invalid-target");
+        }
+        if (!PAIRING_CODE.matcher(cleanCode).matches()) {
+            return new PairResult(false, 400, "Invalid pairing code", "invalid-code");
+        }
+        String safeName =
+                deviceName == null || deviceName.trim().isEmpty()
+                        ? "Wear OS Watch"
+                        : deviceName.trim().substring(0, Math.min(deviceName.trim().length(), 48));
+        HttpsURLConnection conn = null;
+        try {
+            byte[] payload =
+                    new JSONObject()
+                            .put("code", cleanCode)
+                            .put("name", safeName)
+                            .toString()
+                            .getBytes(StandardCharsets.UTF_8);
+            conn = WatchPinnedTls.openPinned(cleanAddr, normFp, "/pair");
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = conn.getResponseCode();
+            if (status < 200 || status >= 300) {
+                String errBody = readErrorBody(conn);
+                String msg = parseField(errBody, "error");
+                return new PairResult(
+                        false,
+                        status,
+                        msg.isEmpty() ? ("Pairing refused (HTTP " + status + ")") : msg,
+                        "http-" + status);
+            }
+            String token = parseField(readBody(conn), "token");
+            if (!DEVICE_TOKEN.matcher(token).matches()) {
+                return new PairResult(false, 502, "Station returned an invalid device token", "invalid-token");
+            }
+            SharedPreferences p = prefs(context);
+            if (!WatchTokenVault.putToken(p, KEY_TOKEN, token)) {
+                return new PairResult(
+                        false, 0, "Could not seal device token in AndroidKeyStore", "keystore-error");
+            }
+            WatchTokenVault.clearToken(p, KEY_SESSION);
+            p.edit()
+                    .putString(KEY_ADDRESS, cleanAddr)
+                    .putString(KEY_FINGERPRINT, normFp)
+                    .apply();
+            return new PairResult(true, status, "Paired", "");
+        } catch (Exception err) {
+            return new PairResult(
+                    false,
+                    0,
+                    err.getMessage() == null ? err.getClass().getSimpleName() : err.getMessage(),
+                    "network");
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     static CompanionState fetchState(Context context) {
