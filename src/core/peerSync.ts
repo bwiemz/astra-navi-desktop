@@ -2,7 +2,6 @@ import {
   createCipheriv,
   createDecipheriv,
   createHash,
-  generateKeyPairSync,
   randomBytes,
   sign,
   timingSafeEqual,
@@ -10,18 +9,90 @@ import {
 } from "node:crypto";
 import { request as httpRequest, type IncomingMessage, type ServerResponse } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { isIP, type Socket } from "node:net";
+import { type Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { sanitizeHandoff } from "./continuity.ts";
-import { canonicalJsonBytes } from "./pluginSdk.ts";
-import { hidePrivateKeyBlocks } from "./secrets.ts";
 import {
   isTailscaleMagicDnsHost,
   requestPinnedTailscaleHttps,
   type PinnedTailscaleConnectOptions,
   type TailscaleLookupAllFn,
 } from "./tailscaleMesh.ts";
-import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
+import { isPrivateLanHost } from "./workerMesh.ts";
+import {
+  canonicalSignPayload,
+  DEFAULT_DELTA_CHUNK_BYTES,
+  DEFAULT_MAX_SKEW_MS,
+  envelopeAad,
+  erasureTombstoneSignPayload,
+  generatePeerKeypair,
+  isValidErasureTombstone,
+  isValidRevocationRecord,
+  isValidSyncRecord,
+  MAX_DELTA_DRAIN_ROUNDS,
+  MAX_GOSSIP_REVOCATIONS_PER_REQUEST,
+  MAX_HTTP_BODY_BYTES,
+  MIN_DELTA_CHUNK_BYTES,
+  recordStorageKey,
+  sanitizeVersionVector,
+  scrubSecretsForSync,
+  signRevocationRecord,
+  valuesJsonEqual,
+  verifyRevocationSignature,
+} from "./peerSync/cryptoAndValidation.ts";
+import {
+  isLoopbackSyncHost,
+  normalizeSyncTlsPin,
+  parseSyncEndpointTarget,
+} from "./peerSync/endpointTarget.ts";
+import {
+  buildDeltaEnvelopeChunks,
+  findMaxMatchingUpdatedAtMs,
+  isRecordSuppressedByErasure,
+  purgeMatchingRecordsForTombstone,
+} from "./peerSync/engineOperations.ts";
+import type {
+  ApplyErasureTombstoneResult,
+  ApplyRevocationResult,
+  DeltaEnvelopeChunk,
+  EncryptedSyncEnvelope,
+  ExportDeltaEnvelopesOptions,
+  PairedPeerKeys,
+  PeerNodeKeypair,
+  PeerSyncOptions,
+  RevocationGossipResult,
+  SignedErasureTombstone,
+  SignedRevocationRecord,
+  SyncEndpointTargetResult,
+  SyncRecord,
+} from "./peerSync/types.ts";
+
+export {
+  DEFAULT_DELTA_CHUNK_BYTES,
+  generatePeerKeypair,
+  isLoopbackSyncHost,
+  isValidErasureTombstone,
+  isValidRevocationRecord,
+  MAX_HTTP_BODY_BYTES,
+  normalizeSyncTlsPin,
+  parseSyncEndpointTarget,
+  scrubSecretsForSync,
+  signRevocationRecord,
+  verifyRevocationSignature,
+  type ApplyErasureTombstoneResult,
+  type ApplyRevocationResult,
+  type DeltaEnvelopeChunk,
+  type EncryptedSyncEnvelope,
+  type ExportDeltaEnvelopesOptions,
+  type PairedPeerKeys,
+  type PeerNodeKeypair,
+  type PeerSyncOptions,
+  type RevocationGossipResult,
+  type SignedErasureTombstone,
+  type SignedRevocationRecord,
+  type SyncEndpointTargetResult,
+  type SyncRecord,
+};
 
 /**
  * Encrypted Peer-to-Peer LAN State Sync Engine (Tier 10 §5).
@@ -34,382 +105,11 @@ import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
  * - Secret & raw-dump scrubbing (`sanitizeHandoff` + secret redaction)
  */
 
-export interface SyncRecord {
-  key: string;
-  namespace: string;
-  value: unknown;
-  updatedAtMs: number;
-  originNodeId: string;
-  deleted: boolean;
-  /** Monotonic per-origin sequence number assigned by the originating node. */
-  seq?: number;
-}
-
-/** Ed25519-signed monotonic revocation record gossiped across paired PCs. */
-export interface SignedRevocationRecord {
-  revokedNodeId: string;
-  /** Strictly monotonic positive integer revocation epoch (>= 1). */
-  epoch: number;
-  issuedAtMs: number;
-  issuerNodeId: string;
-  reason: string;
-  /** Base64 Ed25519 signature created by `issuerNodeId`. */
-  signature: string;
-}
-
 export const ERASURE_TOMBSTONE_NAMESPACE = "erasure_tombstone" as const;
-
-/** Ed25519-signed cryptographic erasure tombstone CRDT record replicated across paired LAN peers. */
-export interface SignedErasureTombstone {
-  tombstoneId: string;
-  issuerNodeId: string;
-  erasedAtMs: number;
-  /** SHA-256 hex digests of erased record keys (never raw sensitive text). */
-  targetKeyDigests: string[];
-  /** Optional SHA-256 hex digest of an erased compartment/namespace identifier. */
-  compartmentDigest: string | null;
-  reason: string;
-  /** Base64 Ed25519 signature created by `issuerNodeId`. */
-  signature: string;
-}
-
-export interface ApplyErasureTombstoneResult {
-  ok: boolean;
-  applied: boolean;
-  purgedLocalCount: number;
-  reason?: string;
-}
-
-export interface ExportDeltaEnvelopesOptions {
-  /** Maximum serialized byte length per encrypted delta envelope (default 256 KiB). */
-  maxChunkBytes?: number;
-}
-
-export interface DeltaEnvelopeChunk {
-  envelope: EncryptedSyncEnvelope;
-  chunkIndex: number;
-  totalChunks: number;
-  recordCount: number;
-  byteLength: number;
-  fromSeq: number;
-  toSeq: number;
-  hasMore: boolean;
-}
-
-export interface ApplyRevocationResult {
-  ok: boolean;
-  applied: boolean;
-  reason?: string;
-}
-
-export interface RevocationGossipResult {
-  applied: SignedRevocationRecord[];
-  rejected: Array<{ record: SignedRevocationRecord; reason: string }>;
-}
-
-export interface EncryptedSyncEnvelope {
-  /** 1 = group key shared by every node; 2 = pairwise key addressed to one paired device. */
-  version: 1 | 2;
-  senderNodeId: string;
-  /** Version 2 only: the one paired device whose pairwise key sealed this envelope. */
-  recipientNodeId?: string;
-  sentAtMs: number;
-  ivB64: string;
-  tagB64: string;
-  ciphertextB64: string;
-  sigB64: string;
-}
-
-export interface PeerNodeKeypair {
-  nodeId: string;
-  publicKeyPem: string;
-  privateKeyPem: string;
-}
-
-/** Keys pinned for one paired device: its Ed25519 signing key and the pairwise AES-256 key. */
-export interface PairedPeerKeys {
-  ed25519PublicKeyPem: string;
-  sharedKey: Uint8Array;
-}
-
-export interface PeerSyncOptions {
-  nodeId: string;
-  /**
-   * Group mode: one 256-bit key shared by every node (version-1 envelopes). Leave unset when
-   * `pairedPeerKeys` is given.
-   */
-  sharedSecret?: Uint8Array;
-  /**
-   * Pairwise mode: returns the pinned Ed25519 key and the X25519-derived pairwise key for a
-   * paired device, or null when that device is not paired. Envelopes are then addressed to
-   * one recipient (version 2) and only that device can open them.
-   */
-  pairedPeerKeys?: (peerNodeId: string) => PairedPeerKeys | null;
-  privateKeyPem: string;
-  publicKeyPem: string;
-  trustedPeers?: Record<string, string>;
-  /** Optional previously persisted revocation records to hydrate on startup. */
-  initialRevocations?: readonly SignedRevocationRecord[];
-  /** Optional hook fired whenever a peer is revoked locally or via verified gossip. */
-  onPeerRevoked?: (record: SignedRevocationRecord) => void;
-  now?: () => number;
-  maxClockSkewMs?: number;
-}
-
-const DEFAULT_MAX_SKEW_MS = 5 * 60_000;
-export const MAX_HTTP_BODY_BYTES = 512 * 1024;
-export const DEFAULT_DELTA_CHUNK_BYTES = 256 * 1024;
-const MAX_DELTA_CHUNK_BYTES = 448 * 1024;
-const MIN_DELTA_CHUNK_BYTES = 4 * 1024;
-const MAX_GOSSIP_REVOCATIONS_PER_REQUEST = 128;
-const MAX_DELTA_DRAIN_ROUNDS = 128;
-
-/** Redacts common API tokens, bearer credentials, and private key markers before peer sync. */
-export function scrubSecretsForSync(text: string): string {
-  const scrubbed = text
-    .replace(/\bsk-(?:live-|proj-)?[A-Za-z0-9_-]{12,}\b/g, "[redacted-secret]")
-    .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "[redacted-secret]")
-    .replace(/\b(?:ghp|gho|github_pat)_[A-Za-z0-9_]{16,}\b/g, "[redacted-secret]")
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "[redacted-aws-key]")
-    .replace(/\bBearer\s+[A-Za-z0-9._-]{12,}\b/gi, "Bearer [redacted-token]")
-    .replace(/\bBasic\s+[A-Za-z0-9+/=]{12,}\b/gi, "Basic [redacted-token]")
-    .replace(
-      /\b((?:api[_-]?key|access[_-]?token|auth[_-]?token|password)\s*[:=]\s*["']?)[^\s"',}]{8,}(["']?)/gi,
-      "$1[redacted-secret]$2",
-    );
-  // In one pass: a pattern that looks for an end line from every header grows with the square
-  // of a text holding many headers with no end. A key cut off before its end goes too.
-  return hidePrivateKeyBlocks(scrubbed, "[redacted-key]");
-}
-
-/** Generates an Ed25519 node signing identity for encrypted LAN P2P sync. */
-export function generatePeerKeypair(nodeId: string): PeerNodeKeypair {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  return {
-    nodeId,
-    publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
-    privateKeyPem: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
-  };
-}
-
-function envelopeAad(
-  envelope: Pick<
-    EncryptedSyncEnvelope,
-    "version" | "senderNodeId" | "recipientNodeId" | "sentAtMs"
-  >,
-): Buffer {
-  if (envelope.version === 2) {
-    return Buffer.from(
-      `astranavi-sync:2:${envelope.senderNodeId}:${envelope.recipientNodeId ?? ""}:${envelope.sentAtMs}`,
-      "utf8",
-    );
-  }
-  return Buffer.from(`astranavi-sync:${envelope.version}:${envelope.senderNodeId}:${envelope.sentAtMs}`, "utf8");
-}
-
-function canonicalSignPayload(
-  envelope: Omit<EncryptedSyncEnvelope, "sigB64">,
-): Buffer {
-  return Buffer.from(
-    [
-      String(envelope.version),
-      envelope.senderNodeId,
-      ...(envelope.version === 2 ? [envelope.recipientNodeId ?? ""] : []),
-      String(envelope.sentAtMs),
-      envelope.ivB64,
-      envelope.tagB64,
-      envelope.ciphertextB64,
-    ].join("|"),
-    "utf8",
-  );
-}
-
-/**
- * Namespaces whose records belong to the device that wrote them. Their CRDT slot is keyed by
- * origin as well as key, so a peer's record can never take the slot of another device's record
- * (it can only ever replace its own).
- */
-const OWNED_NAMESPACES: ReadonlySet<string> = new Set([
-  "memory",
-  "episode",
-  "companion_state",
-  "open_loop",
-  "mission_inbox",
-]);
-
-function recordStorageKey(namespace: string, key: string, originNodeId: string): string {
-  return OWNED_NAMESPACES.has(namespace)
-    ? `${namespace}\u0000${originNodeId}\u0000${key}`
-    : `${namespace}\u0000${key}`;
-}
-
-function isValidSyncRecord(item: unknown): item is SyncRecord {
-  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-  const r = item as Record<string, unknown>;
-  const seqOk =
-    r["seq"] === undefined ||
-    (typeof r["seq"] === "number" && Number.isSafeInteger(r["seq"]) && r["seq"] >= 1);
-  return (
-    typeof r["key"] === "string" &&
-    r["key"].length > 0 &&
-    r["key"].length <= 160 &&
-    typeof r["namespace"] === "string" &&
-    r["namespace"].length <= 80 &&
-    typeof r["updatedAtMs"] === "number" &&
-    Number.isFinite(r["updatedAtMs"]) &&
-    typeof r["originNodeId"] === "string" &&
-    r["originNodeId"].length > 0 &&
-    typeof r["deleted"] === "boolean" &&
-    seqOk
-  );
-}
-
-function revocationSignPayload(record: Omit<SignedRevocationRecord, "signature">): Buffer {
-  return canonicalJsonBytes({
-    type: "astranavi-revocation-v1",
-    revokedNodeId: record.revokedNodeId,
-    epoch: record.epoch,
-    issuedAtMs: record.issuedAtMs,
-    issuerNodeId: record.issuerNodeId,
-    reason: record.reason,
-  });
-}
-
-/** Validates structural shape of a `SignedRevocationRecord`. */
-export function isValidRevocationRecord(item: unknown): item is SignedRevocationRecord {
-  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-  const r = item as Record<string, unknown>;
-  return (
-    typeof r["revokedNodeId"] === "string" &&
-    r["revokedNodeId"].trim().length > 0 &&
-    r["revokedNodeId"].length <= 160 &&
-    typeof r["issuerNodeId"] === "string" &&
-    r["issuerNodeId"].trim().length > 0 &&
-    r["issuerNodeId"].length <= 160 &&
-    typeof r["epoch"] === "number" &&
-    Number.isSafeInteger(r["epoch"]) &&
-    r["epoch"] >= 1 &&
-    typeof r["issuedAtMs"] === "number" &&
-    Number.isFinite(r["issuedAtMs"]) &&
-    r["issuedAtMs"] > 0 &&
-    typeof r["reason"] === "string" &&
-    r["reason"].length <= 240 &&
-    typeof r["signature"] === "string" &&
-    /^[A-Za-z0-9+/=]{16,256}$/.test(r["signature"])
-  );
-}
-
-/** Signs a monotonic revocation record with an Ed25519 private key PEM. */
-export function signRevocationRecord(input: {
-  revokedNodeId: string;
-  epoch: number;
-  issuedAtMs: number;
-  issuerNodeId: string;
-  reason: string;
-  privateKeyPem: string;
-}): SignedRevocationRecord {
-  const revokedNodeId = input.revokedNodeId.trim();
-  const issuerNodeId = input.issuerNodeId.trim();
-  const epoch = Math.trunc(input.epoch);
-  const issuedAtMs = Math.trunc(input.issuedAtMs);
-  const reason = input.reason.trim().slice(0, 240) || "Revoked by owner";
-  if (!revokedNodeId || revokedNodeId.length > 160) {
-    throw new Error("SignedRevocationRecord requires a valid revokedNodeId.");
-  }
-  if (!issuerNodeId || issuerNodeId.length > 160) {
-    throw new Error("SignedRevocationRecord requires a valid issuerNodeId.");
-  }
-  if (!Number.isSafeInteger(epoch) || epoch < 1) {
-    throw new Error("SignedRevocationRecord requires a positive integer epoch.");
-  }
-  if (!Number.isFinite(issuedAtMs) || issuedAtMs <= 0) {
-    throw new Error("SignedRevocationRecord requires a valid issuedAtMs timestamp.");
-  }
-  const unsigned: Omit<SignedRevocationRecord, "signature"> = {
-    revokedNodeId,
-    epoch,
-    issuedAtMs,
-    issuerNodeId,
-    reason,
-  };
-  const signature = sign(null, revocationSignPayload(unsigned), input.privateKeyPem).toString(
-    "base64",
-  );
-  return { ...unsigned, signature };
-}
-
-/** Cryptographically verifies a `SignedRevocationRecord`'s Ed25519 signature. */
-export function verifyRevocationSignature(
-  record: SignedRevocationRecord,
-  issuerPublicKeyPem: string,
-): boolean {
-  if (!isValidRevocationRecord(record)) return false;
-  try {
-    return verify(
-      null,
-      revocationSignPayload({
-        revokedNodeId: record.revokedNodeId,
-        epoch: record.epoch,
-        issuedAtMs: record.issuedAtMs,
-        issuerNodeId: record.issuerNodeId,
-        reason: record.reason,
-      }),
-      issuerPublicKeyPem,
-      Buffer.from(record.signature, "base64"),
-    );
-  } catch {
-    return false;
-  }
-}
 
 /** Computes canonical SHA-256 hex digest for an erasure tombstone key or compartment token. */
 export function hashSyncErasureToken(raw: string): string {
   return createHash("sha256").update(`astra-sync-erasure:v1:${raw.trim()}`, "utf8").digest("hex");
-}
-
-function erasureTombstoneSignPayload(
-  tombstone: Omit<SignedErasureTombstone, "signature">,
-): Buffer {
-  return canonicalJsonBytes({
-    type: "astranavi-erasure-tombstone-v1",
-    tombstoneId: tombstone.tombstoneId,
-    issuerNodeId: tombstone.issuerNodeId,
-    erasedAtMs: tombstone.erasedAtMs,
-    targetKeyDigests: [...tombstone.targetKeyDigests].sort(),
-    compartmentDigest: tombstone.compartmentDigest,
-    reason: tombstone.reason,
-  });
-}
-
-/** Validates structural shape of a `SignedErasureTombstone`. */
-export function isValidErasureTombstone(item: unknown): item is SignedErasureTombstone {
-  if (!item || typeof item !== "object" || Array.isArray(item)) return false;
-  const r = item as Record<string, unknown>;
-  const digests = r["targetKeyDigests"];
-  const digestsOk =
-    Array.isArray(digests) &&
-    digests.length <= 2_048 &&
-    digests.every((d) => typeof d === "string" && /^[0-9a-f]{64}$/i.test(d));
-  const compOk =
-    r["compartmentDigest"] === null ||
-    (typeof r["compartmentDigest"] === "string" && /^[0-9a-f]{64}$/i.test(r["compartmentDigest"]));
-  return (
-    typeof r["tombstoneId"] === "string" &&
-    r["tombstoneId"].trim().length > 0 &&
-    r["tombstoneId"].length <= 128 &&
-    typeof r["issuerNodeId"] === "string" &&
-    r["issuerNodeId"].trim().length > 0 &&
-    r["issuerNodeId"].length <= 160 &&
-    typeof r["erasedAtMs"] === "number" &&
-    Number.isFinite(r["erasedAtMs"]) &&
-    r["erasedAtMs"] > 0 &&
-    digestsOk &&
-    compOk &&
-    typeof r["reason"] === "string" &&
-    r["reason"].length <= 240 &&
-    typeof r["signature"] === "string" &&
-    /^[A-Za-z0-9+/=]{16,256}$/.test(r["signature"])
-  );
 }
 
 /** Signs a `SignedErasureTombstone` using the issuing node's Ed25519 private key. */
@@ -459,27 +159,6 @@ export function verifyErasureTombstoneSignature(
   } catch {
     return false;
   }
-}
-
-function valuesJsonEqual(a: unknown, b: unknown): boolean {
-  if (Object.is(a, b)) return true;
-  try {
-    return JSON.stringify(a) === JSON.stringify(b);
-  } catch {
-    return false;
-  }
-}
-
-function sanitizeVersionVector(raw: unknown): Record<string, number> | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const out: Record<string, number> = {};
-  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-    if (k.length === 0 || k.length > 160) continue;
-    if (typeof v === "number" && Number.isSafeInteger(v) && v >= 0) {
-      out[k] = v;
-    }
-  }
-  return out;
 }
 
 export class PeerStateSyncEngine {
@@ -908,60 +587,25 @@ export class PeerStateSyncEngine {
     return includeDeleted ? out : out.filter((r) => !r.deleted);
   }
 
-  private extractRecordCompartment(rec: Pick<SyncRecord, "namespace" | "value">): string | null {
-    if (rec.value && typeof rec.value === "object" && !Array.isArray(rec.value)) {
-      const obj = rec.value as Record<string, unknown>;
-      if (typeof obj["compartmentId"] === "string" && obj["compartmentId"].trim().length > 0) {
-        return obj["compartmentId"].trim();
-      }
-      if (typeof obj["compartment"] === "string" && obj["compartment"].trim().length > 0) {
-        return obj["compartment"].trim();
-      }
-    }
-    return null;
-  }
-
   private isSuppressedByErasureWatermark(
     rec: Pick<SyncRecord, "key" | "namespace" | "value" | "updatedAtMs">,
   ): boolean {
-    if (rec.namespace === ERASURE_TOMBSTONE_NAMESPACE) return false;
-    const keyDigest = hashSyncErasureToken(rec.key);
-    const keyWm = this.erasureKeyWatermarks.get(keyDigest);
-    if (keyWm !== undefined && rec.updatedAtMs <= keyWm) return true;
-
-    const nsDigest = hashSyncErasureToken(rec.namespace);
-    const nsWm = this.erasureCompartmentWatermarks.get(nsDigest);
-    if (nsWm !== undefined && rec.updatedAtMs <= nsWm) return true;
-
-    const comp = this.extractRecordCompartment(rec);
-    if (comp) {
-      const compWm = this.erasureCompartmentWatermarks.get(hashSyncErasureToken(comp));
-      if (compWm !== undefined && rec.updatedAtMs <= compWm) return true;
-    }
-    return false;
+    return isRecordSuppressedByErasure(
+      rec,
+      ERASURE_TOMBSTONE_NAMESPACE,
+      this.erasureKeyWatermarks,
+      this.erasureCompartmentWatermarks,
+      hashSyncErasureToken,
+    );
   }
 
   private purgeRecordsForTombstone(tombstone: SignedErasureTombstone): number {
-    const targetDigests = new Set(tombstone.targetKeyDigests);
-    let purged = 0;
-    for (const [sk, rec] of this.records.entries()) {
-      if (rec.namespace === ERASURE_TOMBSTONE_NAMESPACE) continue;
-      if (rec.updatedAtMs > tombstone.erasedAtMs) continue;
-      const keyMatches = targetDigests.has(hashSyncErasureToken(rec.key));
-      const nsMatches =
-        tombstone.compartmentDigest !== null &&
-        hashSyncErasureToken(rec.namespace) === tombstone.compartmentDigest;
-      const comp = this.extractRecordCompartment(rec);
-      const compMatches =
-        tombstone.compartmentDigest !== null &&
-        comp !== null &&
-        hashSyncErasureToken(comp) === tombstone.compartmentDigest;
-      if (keyMatches || nsMatches || compMatches) {
-        this.records.delete(sk);
-        purged += 1;
-      }
-    }
-    return purged;
+    return purgeMatchingRecordsForTombstone(
+      this.records,
+      tombstone,
+      ERASURE_TOMBSTONE_NAMESPACE,
+      hashSyncErasureToken,
+    );
   }
 
   /**
@@ -989,21 +633,13 @@ export class PeerStateSyncEngine {
     // matching local records so local erasure always purges synced records even when local clock
     // trails a remote peer within `DEFAULT_MAX_SKEW_MS`.
     const targetDigestSet = new Set(targetKeyDigests);
-    let maxMatchingUpdatedAtMs = 0;
-    for (const rec of this.records.values()) {
-      if (rec.namespace === ERASURE_TOMBSTONE_NAMESPACE) continue;
-      const keyMatches = targetDigestSet.has(hashSyncErasureToken(rec.key));
-      const nsMatches =
-        compartmentDigest !== null && hashSyncErasureToken(rec.namespace) === compartmentDigest;
-      const comp = this.extractRecordCompartment(rec);
-      const compMatches =
-        compartmentDigest !== null &&
-        comp !== null &&
-        hashSyncErasureToken(comp) === compartmentDigest;
-      if ((keyMatches || nsMatches || compMatches) && rec.updatedAtMs > maxMatchingUpdatedAtMs) {
-        maxMatchingUpdatedAtMs = rec.updatedAtMs;
-      }
-    }
+    const maxMatchingUpdatedAtMs = findMaxMatchingUpdatedAtMs(
+      this.records.values(),
+      targetDigestSet,
+      compartmentDigest,
+      ERASURE_TOMBSTONE_NAMESPACE,
+      hashSyncErasureToken,
+    );
     const erasedAtMs = Math.max(Math.trunc(input.erasedAtMs ?? this.now()), maxMatchingUpdatedAtMs);
     const tombstoneId =
       input.tombstoneId?.trim() || `tomb-${randomBytes(8).toString("hex")}`;
@@ -1189,82 +825,13 @@ export class PeerStateSyncEngine {
     peerVector: Readonly<Record<string, number>> = {},
     options: ExportDeltaEnvelopesOptions = {},
   ): DeltaEnvelopeChunk[] {
-    const maxChunkBytes = Math.max(
-      MIN_DELTA_CHUNK_BYTES,
-      Math.min(MAX_DELTA_CHUNK_BYTES, Math.trunc(options.maxChunkBytes ?? DEFAULT_DELTA_CHUNK_BYTES)),
-    );
-    const ackSeq = Math.max(0, Math.trunc(peerVector[this.nodeId] ?? 0));
-    const deltaRecords = this.allRecords(true)
-      .filter(
-        (r) =>
-          r.originNodeId === this.nodeId &&
-          (r.seq === undefined ? ackSeq === 0 : r.seq > ackSeq),
-      )
-      .sort(
-        (a, b) =>
-          (a.seq ?? 0) - (b.seq ?? 0) ||
-          a.updatedAtMs - b.updatedAtMs ||
-          a.namespace.localeCompare(b.namespace) ||
-          a.key.localeCompare(b.key),
-      );
-
-    if (deltaRecords.length === 0) return [];
-
-    const recipientOpts = peerId ? { recipientNodeId: peerId } : {};
-    // Reserve headroom for AES-GCM envelope JSON wrapper + base64 (4/3) expansion.
-    const targetPlaintextBytes = Math.max(512, Math.floor(((maxChunkBytes - 2048) * 3) / 4));
-
-    const rawBatches: SyncRecord[][] = [];
-    let currentBatch: SyncRecord[] = [];
-    let currentPlainBytes = 2; // "[]"
-
-    for (const rec of deltaRecords) {
-      const recBytes = Buffer.byteLength(JSON.stringify(rec), "utf8") + (currentBatch.length > 0 ? 1 : 0);
-      if (currentBatch.length > 0 && currentPlainBytes + recBytes > targetPlaintextBytes) {
-        rawBatches.push(currentBatch);
-        currentBatch = [rec];
-        currentPlainBytes = 2 + Buffer.byteLength(JSON.stringify(rec), "utf8");
-      } else {
-        currentBatch.push(rec);
-        currentPlainBytes += recBytes;
-      }
-    }
-    if (currentBatch.length > 0) rawBatches.push(currentBatch);
-
-    const built: Array<{
-      envelope: EncryptedSyncEnvelope;
-      records: SyncRecord[];
-      byteLength: number;
-    }> = [];
-
-    const queue = [...rawBatches];
-    while (queue.length > 0) {
-      const batch = queue.shift();
-      if (!batch || batch.length === 0) continue;
-      const envelope = this.exportEncryptedEnvelope(batch, recipientOpts);
-      const byteLength = Buffer.byteLength(JSON.stringify(envelope), "utf8");
-      if (byteLength > maxChunkBytes && batch.length > 1) {
-        const mid = Math.ceil(batch.length / 2);
-        queue.unshift(batch.slice(0, mid), batch.slice(mid));
-        continue;
-      }
-      built.push({ envelope, records: batch, byteLength });
-    }
-
-    const totalChunks = built.length;
-    return built.map((item, idx) => {
-      const firstSeq = item.records[0]?.seq ?? 0;
-      const lastSeq = item.records[item.records.length - 1]?.seq ?? firstSeq;
-      return {
-        envelope: item.envelope,
-        chunkIndex: idx,
-        totalChunks,
-        recordCount: item.records.length,
-        byteLength: item.byteLength,
-        fromSeq: firstSeq,
-        toSeq: lastSeq,
-        hasMore: idx < totalChunks - 1,
-      };
+    return buildDeltaEnvelopeChunks({
+      allRecords: this.allRecords(true),
+      localNodeId: this.nodeId,
+      peerId,
+      peerVector,
+      options,
+      encryptBatch: (subset, opts) => this.exportEncryptedEnvelope(subset, opts),
     });
   }
 
@@ -1613,209 +1180,6 @@ export class PeerStateSyncEngine {
 
     sendJson(404, { ok: false, reason: "Not found." });
   }
-}
-
-const SHA256_PIN_HEX_RE = /^[0-9a-f]{64}$/i;
-const SHA256_PIN_COLON_RE = /^[0-9a-f]{2}(?::[0-9a-f]{2}){31}$/i;
-
-/**
- * Validates and normalizes a DER SHA-256 TLS certificate fingerprint pin to 64 lowercase hex chars.
- * Accepts continuous 64-hex or 32 colon-separated hex octets; returns `null` otherwise.
- */
-export function normalizeSyncTlsPin(raw: string | null | undefined): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  if (SHA256_PIN_HEX_RE.test(trimmed)) return trimmed.toLowerCase();
-  if (SHA256_PIN_COLON_RE.test(trimmed)) return trimmed.replaceAll(":", "").toLowerCase();
-  return null;
-}
-
-/** True only for loopback hosts (`127.0.0.0/8`, `::1`, `::ffff:127.x.y.z`, `localhost`). */
-export function isLoopbackSyncHost(rawHost: string): boolean {
-  const clean = rawHost.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  if (!clean) return false;
-  if (clean === "localhost" || clean === "::1") return true;
-  if (isIP(clean) === 4) return clean.startsWith("127.");
-  const groups = parseIpv6Groups(clean);
-  if (!groups) return false;
-  const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
-    return true;
-  }
-  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
-    return ((g6 >>> 8) & 0xff) === 127;
-  }
-  return false;
-}
-
-function extractUrlTlsPin(url: URL): { pin: string | null; invalid: boolean } {
-  const candidates: string[] = [];
-  const collect = (params: URLSearchParams): void => {
-    for (const key of ["pin", "fp", "sha256"]) {
-      for (const value of params.getAll(key)) {
-        candidates.push(value);
-      }
-    }
-  };
-  if (url.hash.length > 1) {
-    collect(new URLSearchParams(url.hash.slice(1)));
-  }
-  if (url.search.length > 1) {
-    collect(url.searchParams);
-  }
-  if (candidates.length === 0) return { pin: null, invalid: false };
-  let resolved: string | null = null;
-  for (const raw of candidates) {
-    const norm = normalizeSyncTlsPin(raw);
-    if (!norm) return { pin: null, invalid: true };
-    if (resolved !== null && resolved !== norm) return { pin: null, invalid: true };
-    resolved = norm;
-  }
-  return { pin: resolved, invalid: false };
-}
-
-export type SyncEndpointTargetResult =
-  | {
-      ok: true;
-      protocol: "http:" | "https:";
-      host: string;
-      port: number;
-      tlsCertSha256?: string;
-      isTailscaleMagicDns?: boolean;
-      normalizedEndpoint: string;
-    }
-  | {
-      ok: false;
-      code:
-        | "invalid-url"
-        | "disallowed-host"
-        | "insecure-non-loopback-http"
-        | "missing-or-invalid-tls-pin"
-        | "tls-pin-on-http";
-      reason: string;
-    };
-
-/**
- * Parses and validates a peer sync endpoint URL with strict transport security:
- * - Only private LAN, loopback, or dedicated Tailscale `*.ts.net` MagicDNS hosts are permitted
- *   (without ever widening global `isPrivateLanHost()`).
- * - Plaintext `http://` is strictly restricted to loopback (`127.0.0.1`, `::1`, `localhost`).
- * - `https://` strictly requires a valid 64-hex DER SHA-256 TLS certificate pin (either via
- *   `explicitTlsPin` or embedded `#pin=<64-hex>` / `?fp=<64-hex>`) and never downgrades to HTTP.
- */
-export function parseSyncEndpointTarget(
-  rawEndpoint: string,
-  explicitTlsPin?: string,
-): SyncEndpointTargetResult {
-  let url: URL;
-  try {
-    url = new URL(rawEndpoint.trim());
-  } catch {
-    return { ok: false, code: "invalid-url", reason: "Malformed sync endpoint URL." };
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") {
-    return {
-      ok: false,
-      code: "invalid-url",
-      reason: `Unsupported sync endpoint protocol "${url.protocol}".`,
-    };
-  }
-  if (url.username || url.password) {
-    return {
-      ok: false,
-      code: "invalid-url",
-      reason: "Sync endpoint URL must not include credentials.",
-    };
-  }
-  const host = url.hostname.replace(/^\[(.*)\]$/, "$1").replace(/\.$/, "").toLowerCase();
-  const isTailscaleMagicDns = isTailscaleMagicDnsHost(host);
-  if (!isPrivateLanHost(host) && !isTailscaleMagicDns) {
-    return {
-      ok: false,
-      code: "disallowed-host",
-      reason: `Refused sync target "${host}": only private LAN / loopback / Tailscale hosts are permitted.`,
-    };
-  }
-  const port = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return {
-      ok: false,
-      code: "invalid-url",
-      reason: `Sync endpoint port (${port}) must be between 1 and 65535.`,
-    };
-  }
-
-  const urlPinInfo = extractUrlTlsPin(url);
-  if (urlPinInfo.invalid) {
-    return {
-      ok: false,
-      code: "missing-or-invalid-tls-pin",
-      reason: `Sync endpoint "${host}" carries a malformed or conflicting SHA-256 TLS certificate pin.`,
-    };
-  }
-  let explicitPin: string | null = null;
-  if (explicitTlsPin !== undefined && explicitTlsPin.trim() !== "") {
-    explicitPin = normalizeSyncTlsPin(explicitTlsPin);
-    if (!explicitPin) {
-      return {
-        ok: false,
-        code: "missing-or-invalid-tls-pin",
-        reason: `Sync target "${host}" requires a valid 64-hex SHA-256 TLS certificate fingerprint pin.`,
-      };
-    }
-  }
-
-  const hostForUrl = isIP(host) === 6 ? `[${host}]` : host;
-  if (url.protocol === "http:") {
-    if (explicitPin || urlPinInfo.pin) {
-      return {
-        ok: false,
-        code: "tls-pin-on-http",
-        reason: `Refused plaintext http:// sync target "${host}" with a TLS pin; use https://.`,
-      };
-    }
-    if (!isLoopbackSyncHost(host)) {
-      return {
-        ok: false,
-        code: "insecure-non-loopback-http",
-        reason: `Refused plaintext http:// sync target "${host}": non-loopback LAN/mesh sync strictly requires pinned https://.`,
-      };
-    }
-    return {
-      ok: true,
-      protocol: "http:",
-      host,
-      port,
-      isTailscaleMagicDns: false,
-      normalizedEndpoint: `http://${hostForUrl}:${port}`,
-    };
-  }
-
-  if (explicitPin && urlPinInfo.pin && explicitPin !== urlPinInfo.pin) {
-    return {
-      ok: false,
-      code: "missing-or-invalid-tls-pin",
-      reason: `Conflicting TLS certificate pins provided for HTTPS sync target "${host}".`,
-    };
-  }
-  const resolvedPin = explicitPin ?? urlPinInfo.pin;
-  if (!resolvedPin) {
-    return {
-      ok: false,
-      code: "missing-or-invalid-tls-pin",
-      reason: `Refused HTTPS sync target "${host}": a valid 64-hex SHA-256 TLS certificate fingerprint pin is strictly required.`,
-    };
-  }
-  return {
-    ok: true,
-    protocol: "https:",
-    host,
-    port,
-    tlsCertSha256: resolvedPin,
-    isTailscaleMagicDns,
-    normalizedEndpoint: `https://${hostForUrl}:${port}#pin=${resolvedPin}`,
-  };
 }
 
 interface RawSyncHttpResponse {
