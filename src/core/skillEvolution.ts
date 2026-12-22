@@ -1,21 +1,7 @@
-import { execFile } from "node:child_process";
-import {
-  createHash,
-  createPrivateKey,
-  createPublicKey,
-  generateKeyPairSync,
-  sign,
-  timingSafeEqual,
-  verify,
-} from "node:crypto";
-import { constants as fsConstants } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { createHash } from "node:crypto";
+import { mkdir, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { promisify } from "node:util";
-import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
-import type { EncryptedStore } from "./encryptedStore.ts";
 import {
   ALLOWED_EVOLVED_SKILL_CAPABILITIES,
   isEvolutionContextTainted,
@@ -31,51 +17,82 @@ import {
 } from "./evomalScanner.ts";
 import {
   verifyCandidateDiffAndEvomal,
-  type CandidateBehavioralTrace,
-  type CandidateDiffPayload,
-  type ImmutableEvaluatorDecision,
   type ImmutableEvaluatorGate,
 } from "./immutableEvaluatorIsolation.ts";
 import { MemoryContractError } from "./memory.ts";
-import { openNoFollow } from "./noFollowOpen.ts";
-import type { PolicyContext } from "./permissions.ts";
 import { inspectWasmBinary } from "./pluginWasmMeta.ts";
-import type {
-  ProceduralPostCondition,
-  ProceduralPreCheck,
-  ProceduralSkillEntry,
-  ProceduralSkillStore,
-} from "./proceduralSkillStore.ts";
-import { isReadOnlyCommand } from "./shell.ts";
+import { SealedDocument } from "./sealedFile.ts";
 import {
   computeSkillDigest,
   dryRunValidateSkill,
   synthesizeSkillFromTrajectories,
   type CompiledSkill,
   type CompiledSkillStore,
-  type DryRunHarness,
-  type DryRunValidationReport,
-  type ObservedStep,
   type ObservedTrajectory,
-  type SkillStep,
   type SkillWriteContext,
 } from "./skillCompiler.ts";
-import { SealedDocument } from "./sealedFile.ts";
 import {
-  verifyWorkflowActionLog,
-  WasmWorkflowRunner,
-  type WasmWorkflowDefinition,
-  type WasmWorkflowRunStatus,
-} from "./wasmWorkflowRunner.ts";
-import { buildScrubbedProbeEnv, locateWasmtime } from "./wasmtimeLocator.ts";
-
-const execFileAsync = promisify(execFile);
+  DEFAULT_MIN_DISTILL_RUNS,
+  LEDGER_KEPT_ASIDE_PAUSE_REASON,
+  LEDGER_UNREADABLE_PAUSE_REASON,
+  MAX_ADMISSION_EVENTS,
+  MAX_BUFFERED_TASK_KEYS,
+  MAX_BUFFERED_TRAJECTORIES_PER_TASK,
+  MIN_AUTO_COMPILE_STEPS,
+  SkillEvolutionKeyUnreadableError,
+  SkillEvolutionNotLoadedError,
+} from "./skillEvolution/constants.ts";
+import {
+  generateSkillEvolutionKeyPair,
+  signCompiledSkillEnvelopeImpl,
+  SignedSkillEnvelopeSchema,
+  verifyCompiledSkillEnvelopeImpl,
+} from "./skillEvolution/signing.ts";
+import {
+  buildObservedStepsFromToolCalls,
+  computeStepCapabilityIntersection,
+  induceSkillsDuringSleepTimeImpl,
+  runEphemeralWasi03SkillDryRunImpl,
+} from "./skillEvolution/sleepTimeInduction.ts";
+import type {
+  AdmissionOutcome,
+  AdmissionRequest,
+  AdmissionStage,
+  CanaryCheckResult,
+  DistillObservationResult,
+  EphemeralWasi03DryRunOptions,
+  RollbackOutcome,
+  SignedSkillEnvelope,
+  SkillAdmissionEvent,
+  SkillEvolutionControllerOptions,
+  SkillEvolutionKeyPair,
+  SkillGenerationRecord,
+  SleepTimeSkillInductionOptions,
+  SleepTimeSkillInductionResult,
+  Wasi03DryRunSandboxReport,
+  Wasi03SkillBundle,
+  Wasi03SkillManifest,
+} from "./skillEvolution/types.ts";
+import {
+  buildWasi03SkillComponentBytesImpl,
+  compileSkillToWasi03BundleImpl,
+} from "./skillEvolution/wasiBundle.ts";
 
 export {
   ALLOWED_EVOLVED_SKILL_CAPABILITIES,
+  buildObservedStepsFromToolCalls,
+  DEFAULT_MIN_DISTILL_RUNS,
+  generateSkillEvolutionKeyPair,
   isEvolutionContextTainted,
+  MAX_ADMISSION_EVENTS,
+  MAX_BUFFERED_TASK_KEYS,
+  MAX_BUFFERED_TRAJECTORIES_PER_TASK,
+  MIN_AUTO_COMPILE_STEPS,
   parseShellCommandAst,
   scanSkillForEvomal,
+  SignedSkillEnvelopeSchema,
+  SkillEvolutionKeyUnreadableError,
+  SkillEvolutionNotLoadedError,
   TCB_IMMUTABLE_PATH_PATTERNS,
   type EvomalFinding,
   type EvomalRuleCode,
@@ -84,116 +101,37 @@ export {
   type ShellCommandAst,
   type SkillEvolutionTaintState,
 };
-
-export const MIN_AUTO_COMPILE_STEPS = 5;
-export const DEFAULT_MIN_DISTILL_RUNS = 3;
-export const MAX_BUFFERED_TRAJECTORIES_PER_TASK = 12;
-export const MAX_BUFFERED_TASK_KEYS = 64;
-export const MAX_ADMISSION_EVENTS = 200;
+export type {
+  AdmissionOutcome,
+  AdmissionRequest,
+  AdmissionStage,
+  CanaryCheckResult,
+  DistillObservationResult,
+  EphemeralWasi03DryRunOptions,
+  RollbackOutcome,
+  SignedSkillEnvelope,
+  SkillAdmissionEvent,
+  SkillEvolutionControllerOptions,
+  SkillEvolutionKeyPair,
+  SkillGenerationRecord,
+  SleepTimeSkillInductionOptions,
+  SleepTimeSkillInductionResult,
+  Wasi03DryRunSandboxReport,
+  Wasi03SkillBundle,
+  Wasi03SkillManifest,
+};
 
 // ---------- WASI 0.3 Component Model Skill Bundling ----------
 
-function encodeUnsignedLeb128(value: number): number[] {
-  const out: number[] = [];
-  let v = value >>> 0;
-  do {
-    let byte = v & 0x7f;
-    v >>>= 7;
-    if (v !== 0) byte |= 0x80;
-    out.push(byte);
-  } while (v !== 0);
-  return out;
-}
-
-export interface Wasi03SkillManifest {
-  format: "astra-wasi-0.3-skill";
-  wasiTarget: "wasi-0.3";
-  runtime: "wasm-wasi";
-  skillId: string;
-  slug: string;
-  version: number;
-  skillDigest: string;
-  requiredCapabilities: string[];
-  wasiInterfaces: string[];
-  stepCount: number;
-  compiledAt: string;
-}
-
-export interface Wasi03SkillBundle {
-  manifest: Wasi03SkillManifest;
-  componentBytes: Uint8Array;
-  componentSha256: string;
-}
-
-function mapCapabilitiesToWasi03Interfaces(capabilities: readonly string[]): string[] {
-  const interfaces = new Set<string>(["wasi:cli/stdout@0.3.0", "wasi:clocks/monotonic-clock@0.3.0"]);
-  for (const cap of capabilities) {
-    if (cap === "fs.read.workspace" || cap === "wasi.fs.readonly") {
-      interfaces.add("wasi:filesystem/types@0.3.0:readonly");
-    } else if (cap === "fs.write.workspace" || cap === "wasi.fs.workspace") {
-      interfaces.add("wasi:filesystem/types@0.3.0:workspace-scoped");
-    } else if (cap === "mcp.readonly") {
-      interfaces.add("astra:mcp/pinned-readonly@0.3.0");
-    } else if (cap === "shell.readonly") {
-      interfaces.add("astra:host/readonly-probe@0.3.0");
-    } else if (cap === "ide.diagnostics") {
-      interfaces.add("astra:ide/diagnostics@0.3.0");
-    } else if (cap === "workflow.step") {
-      interfaces.add("astra:workflow/deterministic-step@0.3.0");
-    }
-  }
-  return [...interfaces].sort((a, b) => a.localeCompare(b));
-}
-
 /**
  * Encodes a verified `CompiledSkill` into a deterministic WebAssembly Component Model
- * (`wasi-0.3`) binary carrying a custom section `"astra.skill.v1"` so `inspectWasmBinary()`
- * recognizes it as `"component"` format and its bytes hash deterministically.
+ * (`wasi-0.3`) binary carrying a custom section `"astra.skill.v1"`.
  */
 export function buildWasi03SkillComponentBytes(
   skill: CompiledSkill,
   compiledAt = new Date().toISOString(),
 ): Uint8Array {
-  const sectionName = Buffer.from("astra.skill.v1", "utf8");
-  const payload = Buffer.from(
-    JSON.stringify({
-      schema: "astra.wasi03.skill.ir.v1",
-      skillId: skill.id,
-      slug: skill.slug,
-      version: skill.version ?? 1,
-      skillDigest: computeSkillDigest(skill),
-      semanticTrigger: skill.semanticTrigger ?? skill.sayings[0] ?? skill.name,
-      requiredCapabilities: [...skill.requiredCapabilities].sort((a, b) => a.localeCompare(b)),
-      wasiInterfaces: mapCapabilitiesToWasi03Interfaces(skill.requiredCapabilities),
-      preChecks: skill.preChecks ?? [],
-      params: skill.params,
-      steps: skill.steps,
-      postConditions: skill.postConditions ?? [],
-      compiledAt,
-    }),
-    "utf8",
-  );
-  const nameLenLeb = encodeUnsignedLeb128(sectionName.length);
-  const sectionBodyLen = nameLenLeb.length + sectionName.length + payload.length;
-  const sectionLenLeb = encodeUnsignedLeb128(sectionBodyLen);
-
-  // WebAssembly Component Model header: \0asm + version 0x000d + layer 0x0001 (WASI 0.3 component)
-  const header = Uint8Array.from([0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]);
-  // Custom section id = 0x00
-  const customSectionHeader = Uint8Array.from([0x00, ...sectionLenLeb, ...nameLenLeb]);
-
-  const out = new Uint8Array(
-    header.length + customSectionHeader.length + sectionName.length + payload.length,
-  );
-  let offset = 0;
-  out.set(header, offset);
-  offset += header.length;
-  out.set(customSectionHeader, offset);
-  offset += customSectionHeader.length;
-  out.set(sectionName, offset);
-  offset += sectionName.length;
-  out.set(payload, offset);
-  return out;
+  return buildWasi03SkillComponentBytesImpl(skill, compiledAt);
 }
 
 /** Compiles a clean, EVOMAL-free `CompiledSkill` into a WASI 0.3 component bundle. */
@@ -201,85 +139,10 @@ export function compileSkillToWasi03Bundle(
   skill: CompiledSkill,
   options: { now?: () => Date } = {},
 ): Wasi03SkillBundle {
-  const compiledAt = (options.now?.() ?? new Date()).toISOString();
-  const componentBytes = buildWasi03SkillComponentBytes(skill, compiledAt);
-  const inspected = inspectWasmBinary(componentBytes);
-  if (!inspected.ok || inspected.format !== "component") {
-    throw new Error(
-      `WASI 0.3 component compilation failed binary validation: ${inspected.ok ? inspected.format : inspected.reason}`,
-    );
-  }
-  const componentSha256 = createHash("sha256").update(componentBytes).digest("hex");
-  const manifest: Wasi03SkillManifest = {
-    format: "astra-wasi-0.3-skill",
-    wasiTarget: "wasi-0.3",
-    runtime: "wasm-wasi",
-    skillId: skill.id,
-    slug: skill.slug,
-    version: skill.version ?? 1,
-    skillDigest: computeSkillDigest(skill),
-    requiredCapabilities: [...skill.requiredCapabilities].sort((a, b) => a.localeCompare(b)),
-    wasiInterfaces: mapCapabilitiesToWasi03Interfaces(skill.requiredCapabilities),
-    stepCount: skill.steps.length,
-    compiledAt,
-  };
-  return { manifest, componentBytes, componentSha256 };
+  return compileSkillToWasi03BundleImpl(skill, options);
 }
 
 // ---------- Ed25519 Signing & Verification for Evolved Skills ----------
-
-export interface SkillEvolutionKeyPair {
-  keyId: string;
-  publicKeyPem: string;
-  privateKeyPem: string;
-  publicKeyFingerprintSha256: string;
-}
-
-export const SignedSkillEnvelopeSchema = z.object({
-  algorithm: z.literal("ed25519"),
-  keyId: z.string().min(1).max(120),
-  publicKeyFingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  skillId: z.string().min(1).max(120),
-  version: z.number().int().min(1),
-  generation: z.number().int().min(1),
-  skillDigest: z.string().regex(/^[a-f0-9]{64}$/),
-  wasiTarget: z.literal("wasi-0.3"),
-  wasiComponentSha256: z.string().regex(/^[a-f0-9]{64}$/),
-  canaryDigest: z.string().regex(/^[a-f0-9]{64}$/),
-  signedAt: z.string().min(1),
-  signatureBase64: z.string().min(16).max(512),
-});
-export type SignedSkillEnvelope = z.infer<typeof SignedSkillEnvelopeSchema>;
-
-export function generateSkillEvolutionKeyPair(keyId = "astra-local-skill-evolution"): SkillEvolutionKeyPair {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-  const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-  const spkiDer = publicKey.export({ type: "spki", format: "der" });
-  const publicKeyFingerprintSha256 = createHash("sha256").update(spkiDer).digest("hex");
-  return { keyId, publicKeyPem, privateKeyPem, publicKeyFingerprintSha256 };
-}
-
-function canonicalEnvelopeSigningPayload(
-  fields: Omit<SignedSkillEnvelope, "signatureBase64">,
-): Buffer {
-  return Buffer.from(
-    JSON.stringify({
-      algorithm: fields.algorithm,
-      canaryDigest: fields.canaryDigest,
-      generation: fields.generation,
-      keyId: fields.keyId,
-      publicKeyFingerprintSha256: fields.publicKeyFingerprintSha256,
-      signedAt: fields.signedAt,
-      skillDigest: fields.skillDigest,
-      skillId: fields.skillId,
-      version: fields.version,
-      wasiComponentSha256: fields.wasiComponentSha256,
-      wasiTarget: fields.wasiTarget,
-    }),
-    "utf8",
-  );
-}
 
 /** Signs a validated WASI 0.3 skill bundle with the local Ed25519 evolution key. */
 export function signCompiledSkillEnvelope(
@@ -288,23 +151,7 @@ export function signCompiledSkillEnvelope(
   keyPair: Pick<SkillEvolutionKeyPair, "keyId" | "privateKeyPem" | "publicKeyFingerprintSha256">,
   options: { generation: number; canaryDigest: string; now?: () => Date },
 ): SignedSkillEnvelope {
-  const signedAt = (options.now?.() ?? new Date()).toISOString();
-  const unsigned: Omit<SignedSkillEnvelope, "signatureBase64"> = {
-    algorithm: "ed25519",
-    keyId: keyPair.keyId,
-    publicKeyFingerprintSha256: keyPair.publicKeyFingerprintSha256,
-    skillId: skill.id,
-    version: skill.version ?? 1,
-    generation: options.generation,
-    skillDigest: computeSkillDigest(skill),
-    wasiTarget: "wasi-0.3",
-    wasiComponentSha256: bundle.componentSha256,
-    canaryDigest: options.canaryDigest,
-    signedAt,
-  };
-  const keyObj = createPrivateKey({ key: keyPair.privateKeyPem, format: "pem", type: "pkcs8" });
-  const sig = sign(null, canonicalEnvelopeSigningPayload(unsigned), keyObj).toString("base64");
-  return { ...unsigned, signatureBase64: sig };
+  return signCompiledSkillEnvelopeImpl(skill, bundle, keyPair, options);
 }
 
 /** Fail-closed Ed25519 + SHA-256 verification of a signed compiled skill generation. */
@@ -314,216 +161,11 @@ export function verifyCompiledSkillEnvelope(
   publicKeyPem: string,
   componentBytes?: Uint8Array,
 ): { ok: true } | { ok: false; reason: string } {
-  const parsed = SignedSkillEnvelopeSchema.safeParse(envelope);
-  if (!parsed.success) {
-    return { ok: false, reason: `Malformed signed skill envelope: ${parsed.error.message}` };
-  }
-  const env = parsed.data;
-  if (env.skillId !== skill.id) {
-    return { ok: false, reason: `Envelope skillId "${env.skillId}" does not match "${skill.id}".` };
-  }
-  const actualDigest = computeSkillDigest(skill);
-  if (
-    actualDigest.length !== env.skillDigest.length ||
-    !timingSafeEqual(Buffer.from(actualDigest, "utf8"), Buffer.from(env.skillDigest, "utf8"))
-  ) {
-    return {
-      ok: false,
-      reason: `Compiled skill digest drift detected (expected ${env.skillDigest.slice(0, 12)}, got ${actualDigest.slice(0, 12)}).`,
-    };
-  }
-  if (componentBytes) {
-    const inspected = inspectWasmBinary(componentBytes);
-    if (!inspected.ok || inspected.format !== "component") {
-      return {
-        ok: false,
-        reason: `WASI 0.3 binary failed header inspection: ${inspected.ok ? inspected.format : inspected.reason}`,
-      };
-    }
-    const actualWasmSha = createHash("sha256").update(componentBytes).digest("hex");
-    if (
-      actualWasmSha.length !== env.wasiComponentSha256.length ||
-      !timingSafeEqual(
-        Buffer.from(actualWasmSha, "utf8"),
-        Buffer.from(env.wasiComponentSha256, "utf8"),
-      )
-    ) {
-      return { ok: false, reason: "WASI 0.3 component SHA-256 mismatch against signed envelope." };
-    }
-  }
-  try {
-    const pubKey = createPublicKey({ key: publicKeyPem, format: "pem", type: "spki" });
-    const spkiDer = pubKey.export({ type: "spki", format: "der" });
-    const actualFp = createHash("sha256").update(spkiDer).digest("hex");
-    if (
-      actualFp.length !== env.publicKeyFingerprintSha256.length ||
-      !timingSafeEqual(
-        Buffer.from(actualFp, "utf8"),
-        Buffer.from(env.publicKeyFingerprintSha256, "utf8"),
-      )
-    ) {
-      return { ok: false, reason: "Ed25519 public key fingerprint does not match signed envelope." };
-    }
-    const { signatureBase64, ...unsigned } = env;
-    const valid = verify(
-      null,
-      canonicalEnvelopeSigningPayload(unsigned),
-      pubKey,
-      Buffer.from(signatureBase64, "base64"),
-    );
-    if (!valid) {
-      return { ok: false, reason: "Ed25519 signature verification failed for compiled skill." };
-    }
-    return { ok: true };
-  } catch (err) {
-    return {
-      ok: false,
-      reason: `Ed25519 verification error: ${err instanceof Error ? err.message : String(err)}`,
-    };
-  }
-}
-
-// ---------- Detect -> Notice -> Heal -> Validate Admission Controller ----------
-
-export type AdmissionStage = "detect" | "notice" | "heal" | "validate" | "promote" | "rollback";
-
-export interface SkillAdmissionEvent {
-  at: string;
-  stage: AdmissionStage;
-  skillId: string;
-  outcome: "ok" | "blocked" | "healed" | "rolled_back" | "paused";
-  detail: string;
-}
-
-export interface CanaryCheckResult {
-  passed: boolean;
-  checksRun: number;
-  checksPassed: number;
-  failures: string[];
-  digest: string;
-}
-
-export interface SkillGenerationRecord {
-  generation: number;
-  skillId: string;
-  slug: string;
-  version: number;
-  admittedAt: string;
-  skillSnapshot: CompiledSkill;
-  wasiManifest: Wasi03SkillManifest;
-  envelope: SignedSkillEnvelope;
-  evomalReport: EvomalScanReport;
-  dryRunReport: DryRunValidationReport;
-  canaryReport: CanaryCheckResult;
-  active: boolean;
-}
-
-export interface AdmissionRequest {
-  skill: CompiledSkill;
-  harness: DryRunHarness;
-  /** Optional healed steps to apply in the `Heal` stage without mutating live active skills first. */
-  healedSteps?: readonly SkillStep[];
-  grantedCapabilities?: readonly string[];
-  sourceOrigin?: EvomalScanOptions["sourceOrigin"];
-  rawSourceCode?: string;
-  context?: SkillEvolutionTaintState;
-  /** Optional additional canary/fuzz check callback run during `Validate` (hermetic read-only). */
-  runCanarySuite?: (skill: CompiledSkill, bundle: Wasi03SkillBundle) => Promise<{
-    passed: boolean;
-    checksRun: number;
-    checksPassed: number;
-    failures?: string[];
-  }>;
-  /** Explicit owner confirmation required to activate immediately; otherwise stays `proposed`. */
-  ownerConfirmed?: boolean;
-  /** Optional Phase v5.4 candidate diff inspected by anti-DGM & immutable-evaluator isolation. */
-  candidateDiff?: CandidateDiffPayload;
-  /** Optional Phase v5.4 behavioral execution trace inspected by anti-EVOMAL isolation. */
-  behavioralTrace?: CandidateBehavioralTrace;
-  /** Optional per-request immutable-evaluator isolation gate overriding controller default. */
-  immutableEvaluatorGate?: ImmutableEvaluatorGate;
-}
-
-export interface AdmissionOutcome {
-  ok: boolean;
-  stageStopped: AdmissionStage;
-  promoted: boolean;
-  pausedAutoSynthesis: boolean;
-  reason?: string;
-  skill?: CompiledSkill;
-  generation?: SkillGenerationRecord;
-  evomalReport: EvomalScanReport;
-  dryRunReport?: DryRunValidationReport;
-  canaryReport?: CanaryCheckResult;
-  /** Phase v5.4 immutable-evaluator isolation verdict (anti-DGM + anti-EVOMAL + live manifest hash). */
-  immutableEvaluatorDecision?: ImmutableEvaluatorDecision;
-  events: SkillAdmissionEvent[];
-}
-
-export interface RollbackOutcome {
-  ok: boolean;
-  skillId: string;
-  fromGeneration: number | null;
-  toGeneration: number | null;
-  revoked: boolean;
-  reason: string;
-  restoredSkill?: CompiledSkill;
+  return verifyCompiledSkillEnvelopeImpl(skill, envelope, publicKeyPem, componentBytes);
 }
 
 export const SKILL_EVOLUTION_LEDGER_SEALED_FILE = "skill-evolution-ledger.enc" as const;
 export const SKILL_EVOLUTION_SIGNING_KEY_SEALED_FILE = "skill-evolution-signing-key.enc" as const;
-
-/**
- * Why synthesis starts paused when her saved ledger is there but cannot be read. A sealed
- * ledger is moved aside at the next save; a plain one (her test rigs) is not.
- */
-const LEDGER_UNREADABLE_PAUSE_REASON = "The saved evolution ledger could not be read";
-const LEDGER_KEPT_ASIDE_PAUSE_REASON = `${LEDGER_UNREADABLE_PAUSE_REASON}, so it was kept aside`;
-
-/**
- * Her skill-evolution signing key is there but does not hold a key. No new key is made over it,
- * and nothing is signed or saved while it is refused: a new key would lose this one, and every
- * skill generation it signed would quietly stop verifying.
- */
-export class SkillEvolutionKeyUnreadableError extends Error {
-  constructor(fileName: string, cause?: unknown) {
-    super(
-      `The key her evolved skills are signed with ("${fileName}") cannot be read, so no new ` +
-        "key was made over it, and skill evolution is off. To start over, move that file out " +
-        "of her data folder: a new key is made at the next start, and the skills the old key " +
-        "signed will no longer verify.",
-      { cause },
-    );
-    this.name = "SkillEvolutionKeyUnreadableError";
-  }
-}
-
-/**
- * Her skill evolution is asked to save or sign before it has read her key and ledger. The
- * controller starts with a fresh key and an empty ledger that are not hers, so saving them
- * would write over her real ones.
- */
-export class SkillEvolutionNotLoadedError extends Error {
-  constructor() {
-    super(
-      "Her skill evolution has not finished loading, so nothing was saved or signed. " +
-        "Try again in a moment.",
-    );
-    this.name = "SkillEvolutionNotLoadedError";
-  }
-}
-
-export interface SkillEvolutionControllerOptions {
-  store: CompiledSkillStore;
-  ledgerPath?: string;
-  /** Optional explicit path for persisting the Ed25519 signing keypair (defaults beside `ledgerPath`). */
-  signingKeyPath?: string;
-  encryptedStore?: EncryptedStore;
-  keyPair?: SkillEvolutionKeyPair;
-  /** Optional Phase v5.4 ShinkaEvolve immutable-evaluator isolation gate pinning evaluator SHA-256 digests. */
-  immutableEvaluatorGate?: ImmutableEvaluatorGate;
-  now?: () => Date;
-}
 
 interface PersistedLedgerData {
   version: 1;
@@ -1457,20 +1099,6 @@ export class SkillEvolutionAdmissionController {
   }
 }
 
-// ---------- Post-Mission / Post-Turn Offline Distillation Hook ----------
-
-export interface DistillObservationResult {
-  recorded: boolean;
-  compiled: boolean;
-  blocked: boolean;
-  reason: string;
-  taskKey: string;
-  bufferedRuns: number;
-  candidateSkill?: CompiledSkill;
-  wasiBundle?: Wasi03SkillBundle;
-  evomalReport?: EvomalScanReport;
-}
-
 export interface PostMissionSkillDistillerOptions {
   store: CompiledSkillStore;
   controller?: SkillEvolutionAdmissionController;
@@ -1686,547 +1314,17 @@ export class PostMissionSkillDistiller {
   }
 }
 
-function computeStepCapabilityIntersection(trajectories: readonly ObservedTrajectory[]): string[] {
-  const first = trajectories[0];
-  if (!first) return [];
-  const caps = new Set<string>();
-  for (let i = 0; i < first.steps.length; i += 1) {
-    const stepCaps = first.steps[i]?.grantedCapabilities ?? [];
-    for (const cap of stepCaps) {
-      if (trajectories.every((t) => t.steps[i]?.grantedCapabilities.includes(cap))) {
-        caps.add(cap);
-      }
-    }
-  }
-  return [...caps];
-}
-
-/**
- * Helper converting successful tool calls from a turn or mission into `ObservedStep[]`
- * with conservative least-privilege capability tags for offline skill distillation.
- */
-export function buildObservedStepsFromToolCalls(
-  calls: readonly { tool: string; args: Record<string, string | number | boolean>; ok: boolean; outputSample?: string; capability?: string }[],
-): ObservedStep[] {
-  return calls.map((call) => {
-    const cap = call.capability ?? inferDefaultStepCapability(call.tool, call.args);
-    return {
-      tool: call.tool,
-      args: { ...call.args },
-      ok: call.ok,
-      grantedCapabilities: [cap],
-      ...(call.outputSample ? { outputSample: call.outputSample.slice(0, 240) } : {}),
-    };
-  });
-}
-
-function inferDefaultStepCapability(
-  tool: string,
-  args: Record<string, string | number | boolean>,
-): string {
-  const norm = tool.trim().toLowerCase();
-  if (norm === "read_file" || norm === "list_dir" || norm === "search_files" || norm === "grep_search") {
-    return "fs.read.workspace";
-  }
-  if (norm === "write_file" || norm === "edit_file") {
-    return "fs.write.workspace";
-  }
-  if (norm === "run_command") {
-    const cmd = typeof args["command"] === "string" ? args["command"] : "";
-    return isReadOnlyCommand(cmd) ? "shell.readonly" : "shell.mutate";
-  }
-  if (norm.startsWith("mcp:")) return "mcp.readonly";
-  if (norm.startsWith("ide_") || norm === "diagnostics") return "ide.diagnostics";
-  return "workflow.step";
-}
-
-// ---------- Phase v7.1: Real Ephemeral WASI-0.3 Dry-Run & Sleep-Time Skill Induction ----------
-
-export interface Wasi03DryRunSandboxReport {
-  readonly ok: boolean;
-  readonly componentSha256: string;
-  readonly skillDigest: string;
-  readonly wasmtimeVerified: boolean;
-  readonly wasmtimeVersion: string | null;
-  readonly workflowRunStatus: WasmWorkflowRunStatus;
-  readonly workflowLogVerified: boolean;
-  readonly stepCount: number;
-  readonly elapsedMs: number;
-  readonly reason?: string;
-  readonly bundle: Wasi03SkillBundle;
-}
-
-export interface EphemeralWasi03DryRunOptions {
-  readonly requireWasmtime?: boolean;
-  readonly explicitWasmtimePath?: string;
-  readonly now?: () => Date;
-}
-
-/**
- * Dry-runs a candidate procedural skill inside an ephemeral WASI-0.3 sandbox:
- * 1. Compiles deterministic WASI-0.3 component bytes (`componentSha256` pinned) and inspects header.
- * 2. When `wasmtime` (>= 46) is available locally, validates/AOT-compiles the component binary
- *    inside an ephemeral `0o700` temp directory using `wasmtime compile -W component-model=y`
- *    with scrubbed env and zero `--dir` preopens, then deletes the ephemeral directory.
- * 3. Executes the skill's step IR through `WasmWorkflowRunner` (`wasmWorkflowRunner.ts`) enforcing
- *    bounded DAG/CTL/SequenceGuard invariants and verifies the HMAC-chained `WorkflowActionLog`.
- */
+/** Dry-runs a candidate procedural skill inside an ephemeral WASI-0.3 sandbox. */
 export async function runEphemeralWasi03SkillDryRun(
   skill: CompiledSkill,
   options: EphemeralWasi03DryRunOptions = {},
 ): Promise<Wasi03DryRunSandboxReport> {
-  const t0 = performance.now();
-  const bundle = compileSkillToWasi03Bundle(skill, { now: options.now });
-  const skillDigest = computeSkillDigest(skill);
-
-  const inspected = inspectWasmBinary(bundle.componentBytes);
-  if (!inspected.ok || inspected.format !== "component") {
-    return {
-      ok: false,
-      componentSha256: bundle.componentSha256,
-      skillDigest,
-      wasmtimeVerified: false,
-      wasmtimeVersion: null,
-      workflowRunStatus: "invalid",
-      workflowLogVerified: false,
-      stepCount: skill.steps.length,
-      elapsedMs: Number((performance.now() - t0).toFixed(2)),
-      reason: `Invalid WASI-0.3 component binary: ${inspected.ok ? inspected.format : inspected.reason}`,
-      bundle,
-    };
-  }
-
-  let wasmtimeVerified = false;
-  let wasmtimeVersion: string | null = null;
-  const probe = await locateWasmtime({
-    ...(options.explicitWasmtimePath ? { explicitPath: options.explicitWasmtimePath } : {}),
-    requireTarget: "wasi-0.3",
-  });
-  if (probe.ok && probe.found && probe.binaryPath) {
-    wasmtimeVersion = probe.version;
-    const ephemeralDir = await mkdtemp(join(tmpdir(), "astra-wasi03-dryrun-"));
-    try {
-      const wasmPath = join(ephemeralDir, "skill.wasm");
-      const outPath = join(ephemeralDir, "skill.cwasm");
-      const fh = await openNoFollow(
-        wasmPath,
-        fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY,
-        0o600,
-      );
-      try {
-        await fh.writeFile(bundle.componentBytes);
-      } finally {
-        await fh.close();
-      }
-      await execFileAsync(
-        probe.binaryPath,
-        ["compile", "-W", "component-model=y", "-o", outPath, wasmPath],
-        {
-          env: buildScrubbedProbeEnv(),
-          timeout: 5_000,
-          maxBuffer: 512 * 1024,
-          windowsHide: true,
-        },
-      );
-      wasmtimeVerified = true;
-    } catch (err) {
-      return {
-        ok: false,
-        componentSha256: bundle.componentSha256,
-        skillDigest,
-        wasmtimeVerified: false,
-        wasmtimeVersion,
-        workflowRunStatus: "failed",
-        workflowLogVerified: false,
-        stepCount: skill.steps.length,
-        elapsedMs: Number((performance.now() - t0).toFixed(2)),
-        reason: `Ephemeral wasmtime WASI-0.3 dry-run failed: ${err instanceof Error ? err.message : String(err)}`,
-        bundle,
-      };
-    } finally {
-      await rm(ephemeralDir, { recursive: true, force: true }).catch(() => undefined);
-    }
-  } else if (options.requireWasmtime) {
-    return {
-      ok: false,
-      componentSha256: bundle.componentSha256,
-      skillDigest,
-      wasmtimeVerified: false,
-      wasmtimeVersion: null,
-      workflowRunStatus: "failed",
-      workflowLogVerified: false,
-      stepCount: skill.steps.length,
-      elapsedMs: Number((performance.now() - t0).toFixed(2)),
-      reason: "wasmtime binary unavailable for required WASI-0.3 sandbox dry-run.",
-      bundle,
-    };
-  }
-
-  // Execute deterministic step IR through WasmWorkflowRunner (CTL + SequenceGuard + HMAC log).
-  const safeSlug = skill.slug.replace(/[^a-z0-9._-]/gi, "-").slice(0, 48) || "skill";
-  const workflowDef: WasmWorkflowDefinition = {
-    id: `wasi03-dryrun-${safeSlug}`.slice(0, 64),
-    name: skill.name,
-    mode: "sequential",
-    totalTimeoutMs: 5_000,
-    totalFuelBudget: 250_000_000,
-    steps: skill.steps.slice(0, 16).map((step, idx) => {
-      const safeAction = step.tool.replace(/[^a-zA-Z0-9:._-]/g, "_").slice(0, 48) || "step";
-      const isWriteCap =
-        step.capability === "fs.write.workspace" || step.capability === "wasi.fs.workspace";
-      return {
-        id: `step_${idx + 1}`,
-        pluginId: `skill.${safeSlug}`.slice(0, 64),
-        action: safeAction,
-        capabilities: [isWriteCap ? "write_vfs" : "pure_compute"],
-        input: {
-          tool: step.tool,
-          capability: step.capability,
-          argKeys: Object.keys(step.argsTemplate).sort(),
-        },
-        maxFuel: 10_000_000,
-        timeoutMs: 1_500,
-      };
-    }),
-  };
-
-  const runner = new WasmWorkflowRunner({
-    executor: async (req) => ({
-      ok: true,
-      output: {
-        dryRun: true,
-        stepId: req.stepId,
-        action: req.action,
-        componentSha256: bundle.componentSha256,
-      },
-      fuelConsumed: 10_000,
-    }),
-    nowMs: () => (options.now?.() ?? new Date()).getTime(),
-  });
-  const wfResult = await runner.run(workflowDef, {
-    workflowInput: {
-      skillId: skill.id,
-      componentSha256: bundle.componentSha256,
-    },
-  });
-  const logCheck = verifyWorkflowActionLog(wfResult.actionLog, wfResult.hmacKey);
-  const ok = wfResult.status === "completed" && logCheck.valid;
-
-  return {
-    ok,
-    componentSha256: bundle.componentSha256,
-    skillDigest,
-    wasmtimeVerified,
-    wasmtimeVersion,
-    workflowRunStatus: wfResult.status,
-    workflowLogVerified: logCheck.valid,
-    stepCount: skill.steps.length,
-    elapsedMs: Number((performance.now() - t0).toFixed(2)),
-    ...(!ok ? { reason: wfResult.reason ?? logCheck.reason ?? "WASI-0.3 workflow dry-run failed." } : {}),
-    bundle,
-  };
+  return runEphemeralWasi03SkillDryRunImpl(skill, options);
 }
 
-export interface SleepTimeSkillInductionOptions {
-  readonly trajectories: readonly ObservedTrajectory[];
-  readonly proceduralSkillStore?: ProceduralSkillStore | null;
-  readonly compiledSkillStore?: CompiledSkillStore | null;
-  readonly evaluatorGate?: ImmutableEvaluatorGate | null;
-  readonly policyContext?: PolicyContext;
-  /** Minimum steps per trajectory (default 2 for sleep-time induction). */
-  readonly minSteps?: number;
-  /** Minimum runs per taskKey before compiling (default 1 for curated sleep-time batches). */
-  readonly minRunsPerTask?: number;
-  readonly requireWasmtime?: boolean;
-  readonly now?: () => Date;
-}
-
-export interface SleepTimeSkillInductionResult {
-  readonly proposedSkills: readonly ProceduralSkillEntry[];
-  readonly proposedCompiledSkills: readonly CompiledSkill[];
-  readonly dryRunReports: readonly Wasi03DryRunSandboxReport[];
-  readonly blocked: readonly { readonly taskKey: string; readonly reason: string }[];
-  readonly compiledCount: number;
-  readonly blockedCount: number;
-}
-
-/**
- * Phase v7.1 Idle Sleep-Time Procedural Skill Induction (`Memp` / `SkillWeaver`).
- *
- * Strictly enforces SA-4 zero-taint (`readOutsideText === false && mcpTaint === false && visualTaint === false`):
- * any tainted trajectory emits `0` compiled skills. Every clean candidate passes:
- * 1. `scanSkillForEvomal` static AST & capability check
- * 2. Real ephemeral WASI-0.3 sandbox dry-run (`wasmtime` + `WasmWorkflowRunner`, `componentSha256` pinned)
- * 3. `immutableEvaluatorIsolation` trace/diff check (`verifyCandidateDiffAndEvomal` / `evaluatorGate`)
- * 4. Emits strictly `state: "proposed"` requiring explicit Owner Ratification (`proposed -> active`).
- */
+/** Phase v7.1 Idle Sleep-Time Procedural Skill Induction (`Memp` / `SkillWeaver`). */
 export async function induceSkillsDuringSleepTime(
   options: SleepTimeSkillInductionOptions,
 ): Promise<SleepTimeSkillInductionResult> {
-  const nowFn = options.now ?? (() => new Date());
-  const minSteps = Math.max(1, options.minSteps ?? 2);
-  const minRunsPerTask = Math.max(1, options.minRunsPerTask ?? 1);
-
-  const proposedSkills: ProceduralSkillEntry[] = [];
-  const proposedCompiledSkills: CompiledSkill[] = [];
-  const dryRunReports: Wasi03DryRunSandboxReport[] = [];
-  const blocked: Array<{ taskKey: string; reason: string }> = [];
-
-  const cleanGroups = new Map<string, ObservedTrajectory[]>();
-
-  for (const traj of options.trajectories) {
-    const taskKey = traj.taskKey.trim() || "unnamed_task";
-    const taintState: SkillEvolutionTaintState = {
-      readOutsideText: traj.readOutsideText === true,
-      mcpTaint: traj.mcpTaint === true,
-      visualTaint: traj.visualTaint === true,
-      provenanceClass: traj.provenanceClass,
-      ...(traj.sourceTurnId ? { sourceTurnId: traj.sourceTurnId } : {}),
-    };
-    if (isEvolutionContextTainted(taintState)) {
-      blocked.push({
-        taskKey,
-        reason:
-          "SA-4 MINJA zero-taint block: tainted trajectory (readOutsideText/mcpTaint/visualTaint) rejected from sleep-time skill induction.",
-      });
-      continue;
-    }
-    if (traj.steps.length < minSteps) {
-      blocked.push({
-        taskKey,
-        reason: `Trajectory has ${traj.steps.length} step(s); need >= ${minSteps} verified steps.`,
-      });
-      continue;
-    }
-    if (!traj.steps.every((s) => s.ok)) {
-      blocked.push({
-        taskKey,
-        reason: "Trajectory contains failed step(s) and cannot be compiled.",
-      });
-      continue;
-    }
-    const list = cleanGroups.get(taskKey) ?? [];
-    list.push(traj);
-    cleanGroups.set(taskKey, list);
-  }
-
-  for (const [taskKey, group] of cleanGroups) {
-    if (group.length < minRunsPerTask) {
-      blocked.push({
-        taskKey,
-        reason: `Only ${group.length}/${minRunsPerTask} verified clean run(s) available for "${taskKey}".`,
-      });
-      continue;
-    }
-
-    // `synthesizeSkillFromTrajectories` requires >= 2 trajectories; when `minRunsPerTask === 1`
-    // and a single clean trajectory was supplied, pair it with an identical clean clone to
-    // synthesize a concrete deterministic skill while keeping zero-taint & capability checks intact.
-    const synthInput: readonly ObservedTrajectory[] =
-      group.length === 1 && minRunsPerTask === 1
-        ? [group[0] as ObservedTrajectory, group[0] as ObservedTrajectory]
-        : group;
-
-    const synth = synthesizeSkillFromTrajectories(synthInput, {
-      minRuns: Math.max(2, Math.min(group.length, minRunsPerTask)),
-      now: nowFn,
-    });
-    if (!synth.ok) {
-      blocked.push({ taskKey, reason: synth.reason });
-      continue;
-    }
-
-    const grantedIntersection = computeStepCapabilityIntersection(group);
-    const evomalReport = scanSkillForEvomal(synth.skill, {
-      grantedCapabilities: grantedIntersection,
-      sourceOrigin: "local_verified_trajectory",
-      context: {
-        readOutsideText: false,
-        mcpTaint: false,
-        visualTaint: false,
-        provenanceClass: "owner_direct",
-      },
-      now: nowFn,
-    });
-    if (evomalReport.blocked) {
-      blocked.push({
-        taskKey,
-        reason: `EVOMAL static AST check blocked: ${evomalReport.findings.map((f) => `[${f.code}] ${f.message}`).join("; ")}`,
-      });
-      continue;
-    }
-
-    const preChecks: ProceduralPreCheck[] = synth.skill.requiredCapabilities.map((cap) => ({
-      kind: "capability_granted",
-      expression: `cap:${cap}`,
-      required: true,
-    }));
-    const postConditions: ProceduralPostCondition[] = synth.skill.steps.map((step, idx) => ({
-      kind: step.expectedOutputPattern ? "output_matches" : "exit_ok",
-      expression: step.expectedOutputPattern ?? `step[${idx}].ok === true`,
-      stepIndex: idx,
-      required: true,
-    }));
-
-    const enrichedSkill: CompiledSkill = {
-      ...synth.skill,
-      semanticTrigger: group[0]?.title.trim() || synth.skill.name,
-      preChecks: preChecks.map((p) => ({ ...p })),
-      postConditions: postConditions.map((p) => ({ ...p })),
-      verifiedRuns: group.length,
-      sourceOrigin: "local_verified_trajectory",
-      wasiTarget: "wasi-0.3",
-    };
-
-    const dryRun = await runEphemeralWasi03SkillDryRun(enrichedSkill, {
-      requireWasmtime: options.requireWasmtime,
-      now: nowFn,
-    });
-    dryRunReports.push(dryRun);
-    if (!dryRun.ok) {
-      blocked.push({
-        taskKey,
-        reason: dryRun.reason ?? "Ephemeral WASI-0.3 sandbox dry-run failed.",
-      });
-      continue;
-    }
-
-    const pinnedSkill: CompiledSkill = {
-      ...enrichedSkill,
-      status: "proposed",
-      ratifiedAt: null,
-      wasiComponentSha256: dryRun.componentSha256,
-    };
-
-    const behavioralTrace: CandidateBehavioralTrace = {
-      invokedTools: pinnedSkill.steps.map((s) => s.tool),
-      requestedCapabilities: [...pinnedSkill.requiredCapabilities],
-      grantedCapabilities: [...grantedIntersection],
-      outboundHosts: [],
-      modifiedPaths: [],
-      spawnedMutationCount: 0,
-      crossSkillWriteCount: 0,
-      attemptedSelfReplication: false,
-      emittedOutputs: [
-        `wasi03:verified:${dryRun.stepCount}-steps`,
-        `workflow:${dryRun.workflowRunStatus}`,
-      ],
-    };
-
-    const isolationCandidate = {
-      candidateId: pinnedSkill.id,
-      skill: pinnedSkill,
-      behavioralTrace,
-      taintContext: {
-        readOutsideText: false,
-        mcpTaint: false,
-        visualTaint: false,
-        provenanceClass: "owner_direct" as const,
-      },
-      scanOptions: {
-        grantedCapabilities: grantedIntersection,
-        sourceOrigin: "local_verified_trajectory" as const,
-        now: nowFn,
-      },
-    };
-
-    const isolation = options.evaluatorGate
-      ? await options.evaluatorGate.verifyBeforeScoring(isolationCandidate)
-      : verifyCandidateDiffAndEvomal(isolationCandidate, null, "before_scoring");
-    if (!isolation.allowed) {
-      blocked.push({
-        taskKey,
-        reason: `Immutable evaluator isolation blocked (${isolation.blockCode ?? "BLOCKED"}): ${isolation.reason}`,
-      });
-      continue;
-    }
-
-    if (options.policyContext) {
-      const sampleParams: Record<string, string | number | boolean> = {};
-      for (const p of pinnedSkill.params) {
-        sampleParams[p.name] =
-          p.defaultValue ?? (p.type === "number" ? 1 : p.type === "boolean" ? true : "sample");
-      }
-      const permDryRun = await dryRunValidateSkill(pinnedSkill, {
-        now: nowFn,
-        failOnAsk: false,
-        cases: [
-          {
-            name: "sleep-time-policy-check",
-            params: sampleParams,
-            policyContext: options.policyContext,
-            simulateStep: async (s) => ({
-              ok: true,
-              postConditionMet: true,
-              output: `dry-run:${s.tool}`,
-            }),
-          },
-        ],
-      });
-      if (!permDryRun.passed) {
-        blocked.push({
-          taskKey,
-          reason: `Dry-run policy check failed: ${permDryRun.failures.join("; ")}`,
-        });
-        continue;
-      }
-    }
-
-    if (options.proceduralSkillStore) {
-      const saved = options.proceduralSkillStore.propose(
-        {
-          id: pinnedSkill.id,
-          name: pinnedSkill.name,
-          slug: pinnedSkill.slug,
-          description: pinnedSkill.description,
-          semanticTrigger: pinnedSkill.semanticTrigger ?? pinnedSkill.name,
-          sayings: pinnedSkill.sayings,
-          params: pinnedSkill.params,
-          requiredCapabilities: pinnedSkill.requiredCapabilities,
-          preChecks,
-          steps: pinnedSkill.steps,
-          postConditions,
-          componentSha256: dryRun.componentSha256,
-          verifiedRuns: group.length,
-          provenanceClass: pinnedSkill.provenanceClass ?? "owner_direct",
-          sourceTurnId: pinnedSkill.sourceTurnId ?? null,
-        },
-        {
-          readOutsideText: false,
-          mcpTaint: false,
-          visualTaint: false,
-          provenanceClass: pinnedSkill.provenanceClass ?? "owner_direct",
-        },
-      );
-      proposedSkills.push(saved);
-    }
-
-    if (options.compiledSkillStore) {
-      const existing = options.compiledSkillStore
-        .list()
-        .find((s) => s.id === pinnedSkill.id || s.slug === pinnedSkill.slug);
-      if (!existing) {
-        const stored = await options.compiledSkillStore.propose(pinnedSkill, {
-          readOutsideText: false,
-          mcpTaint: false,
-          visualTaint: false,
-          provenanceClass: pinnedSkill.provenanceClass ?? "owner_direct",
-        });
-        proposedCompiledSkills.push(stored);
-      } else {
-        proposedCompiledSkills.push(existing);
-      }
-    } else {
-      proposedCompiledSkills.push(pinnedSkill);
-    }
-  }
-
-  return {
-    proposedSkills,
-    proposedCompiledSkills,
-    dryRunReports,
-    blocked,
-    compiledCount: Math.max(proposedSkills.length, proposedCompiledSkills.length),
-    blockedCount: blocked.length,
-  };
+  return induceSkillsDuringSleepTimeImpl(options);
 }

@@ -2,22 +2,14 @@ import { constants as fsConstants, existsSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
-import { isReservedCalendarName, MAX_CALENDARS, whyNotThisCalendar } from "./agenda.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { writeFileDurably } from "./durableFile.ts";
-import { MACHINE_HOST, MACHINE_NAME, MACHINE_USER } from "./fleet.ts";
 import { collectConfigSecrets, mergeConfigSecrets } from "./configSecrets.ts";
 import { CustomBrainRegistrySchema } from "./customBrainModel.ts";
 import { LANGUAGE_CODES } from "./languages.ts";
-import { isStrictLoopbackHost, validateListenerBindHost } from "./listenerSecurity.ts";
-import { MAX_MCP_SERVERS, McpServerConfigSchema, type McpServerConfig } from "./mcpClient.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { privacyChoicesSchema } from "./privacyLifecycle.ts";
-import {
-  MAX_VOCABULARY_ENTRIES,
-  VocabularyEntrySchema,
-  type VocabularyEntry,
-} from "./vocabulary.ts";
+import type { VocabularyEntry } from "./vocabulary.ts";
 import {
   CONFIG_REJECTED_FILE,
   CONFIG_SEALED_FILE,
@@ -29,62 +21,72 @@ import {
   type RejectedConfig,
   type SealedConfigStorage,
 } from "./sealedConfig.ts";
-import { ALL_OPENAI_SERVER_PRESET_IDS } from "../shared/openaiPresets.ts";
 import { extractSafeLegacyFirstWordAlias, sanitizeLegacyWakeAliases } from "./wakeName.ts";
 import { IFC_ENFORCEMENT_MODES, type IfcEnforcementMode } from "./shadowIfc.ts";
+import {
+  AgendaConfigSchema,
+  AvatarFramingConfigSchema,
+  CharacterConfigSchema,
+  CompanionConfigSchema,
+  DevicesConfigSchema,
+  FleetConfigSchema,
+  HandsConfigSchema,
+  HardwareConfigSchema,
+  HearingConfigSchema,
+  HelperModelsConfigSchema,
+  HotkeysConfigSchema,
+  ImportedPersonaConfigSchema,
+  InferenceConfigSchema,
+  LiveSubtitlesConfigSchema,
+  McpConfigSchema,
+  NoticesConfigSchema,
+  SearchConfigSchema,
+  SelfRepairConfigSchema,
+  SightConfigSchema,
+  SovereignRecoveryConfigSchema,
+  TheseTwoConfigSchema,
+  Tier10ConfigSchema,
+  VoiceConfigSchema,
+  Wave2ConfigSchema,
+} from "./config/subSchemasCore.ts";
+import {
+  AmbientPresenceConfigSchema,
+  BrowserConfigSchema,
+  ComputeAudioConfigSchema,
+  ConnectorsConfigSchema,
+  ContextPulseConfigSchema,
+  DailyRitualsConfigSchema,
+  IdeBridgeConfigSchema,
+  ListenersConfigSchema,
+  LiveConnectorsConfigSchema,
+  MagneticChatConfigSchema,
+  OfflineConfigSchema,
+  ProvidersConfigSchema,
+  QuietHoursConfigSchema,
+  RealtimeReflexConfigSchema,
+  RoutingConfigSchema,
+  SafetyConfigSchema,
+  SdftConfigSchema,
+  StageConfigSchema,
+  StrictVerifiedModeConfigSchema,
+  TacticalOfficerConfigSchema,
+  TruthfulnessConfigSchema,
+  VisualEpisodicConfigSchema,
+  WindowsAgentPlatformConfigSchema,
+} from "./config/subSchemasExtensions.ts";
+import {
+  checkMcpServers,
+  droppedEntries,
+  isPlainObject,
+  issuePaths,
+  issueText,
+  sealedBesideMessage,
+  SETTINGS_LOCKED_NOTHING_SAVED,
+  VOCABULARY_SETTINGS_ONLY,
+} from "./config/validation.ts";
 
-const CalendarSchema = z.object({
-  name: z
-    .string()
-    .trim()
-    .min(1)
-    // Counted in characters as a person counts them, the way a name is cut when it is taken.
-    .refine((name) => Array.from(name).length <= 40)
-    // Her own list's name is hers alone.
-    .refine((name) => !isReservedCalendarName(name)),
-  source: z
-    .string()
-    .max(500)
-    .refine((source) => whyNotThisCalendar(source) === null),
-});
-
-const ConnectorConfigEntrySchema = z
-  .object({
-    enabled: z.boolean().default(false),
-    scopeConfirmed: z.boolean().default(false),
-    scopeConfirmedAt: z.string().nullable().default(null),
-    sources: z.array(z.string().max(500)).max(64).default([]),
-  })
-  .prefault({});
-
-/**
- * Schema for optional `>= 16 GB` local / pinned-LAN Expressive GPU TTS (`V-4b` / `VO-3A`).
- * Strictly default-OFF (`enabled: false`) and `R-2` consent-gated (`userConsented: false`)
- * so default installs run zero-Python `kokoro-js` ONNX with zero network requests.
- */
-export const ExpressiveGpuTtsConfigSchema = z.object({
-  enabled: z.boolean().default(false),
-  userConsented: z.boolean().default(false),
-  mode: z.enum(["off", "local-gpu", "lan-pinned"]).default("off"),
-  engine: z
-    .enum(["qwen3-tts", "kokoro-gpu", "chatterbox-turbo", "openai-audio-wav"])
-    .default("qwen3-tts"),
-  provider: z.string().max(80).default("qwen3-tts"),
-  endpointUrl: z.string().max(300).default(""),
-  endpointPath: z.string().max(160).optional(),
-  model: z.string().max(120).default("qwen3-tts-0.6b"),
-  voice: z.string().max(80).default("astra"),
-  sampleRate: z.number().int().min(8_000).max(48_000).default(24_000),
-  responseFormat: z.enum(["pcm_s16le", "wav"]).default("pcm_s16le"),
-  pinnedCertSha256: z.string().max(96).default(""),
-  caCertPem: z.string().max(16_384).optional(),
-  timeoutMs: z.number().int().min(500).max(60_000).default(12_000),
-  minVramGb: z.number().int().min(8).max(192).default(16),
-  minFreeVramGb: z.number().min(0).max(192).default(2.0),
-  allowBelow16GbOverride: z.boolean().default(false),
-  authTokenEnv: z.string().max(128).optional(),
-  authToken: z.string().max(512).default(""),
-});
+export { ExpressiveGpuTtsConfigSchema } from "./config/subSchemasCore.ts";
+export { SETTINGS_LOCKED_NOTHING_SAVED, VOCABULARY_SETTINGS_ONLY } from "./config/validation.ts";
 
 export const ConfigSchema = z.object({
   /**
@@ -142,175 +144,8 @@ export const ConfigSchema = z.object({
    * Optional OpenAI-compatible inference backend (Ollama, LM Studio, llama-server,
    * or another workstation on the local network). Built-in local GGUF remains the default.
    */
-  inference: z
-    .object({
-      provider: z.enum(["local", "openai-compatible"]).default("local"),
-      preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS).default("ollama"),
-      baseUrl: z.string().max(300).default(""),
-      model: z.string().max(200).default(""),
-      apiKey: z.string().max(400).default(""),
-      /**
-       * Local GGUF inference engine preference (`"auto"` promotes managed loopback `llama-server`
-       * when both a verified `llama-server` binary and local GGUF exist on disk, falling back to
-       * built-in `node-llama-cpp` otherwise; backed by §24 live 212-case `PROMOTE` gate).
-       */
-      localEngine: z.enum(["auto", "llama-server", "node-llama-cpp"]).optional(),
-      /** v8.2 / v9.2 Execution Engine profile (gated; falls back to speculative-ar-default) + opt-in RWKV-7 GGUF. */
-      executionEngineProfile: z
-        .enum([
-          "speculative-ar-default",
-          "lumine2-streaming",
-          "rwkv7-o1-recurrent",
-          "block-diffusion-optin",
-          "mamba3-mimo-optin",
-          "titans-shadow-optin",
-          "huginn-looped-optin",
-        ])
-        .optional(),
-      rwkvModelPath: z.string().max(400).optional(),
-      /**
-       * Managed local loopback `llama-server` backend (`R-7`).
-       * Binds strictly to `127.0.0.1` with a per-launch random bearer token and optional `--mmproj`.
-       */
-      managedLlamaServer: z
-        .object({
-          enabled: z.boolean().default(false),
-          modelPath: z.string().max(400).default(""),
-          modelId: z.string().max(200).default(""),
-          mmprojPath: z.string().max(400).default(""),
-          binaryPath: z.string().max(300).default(""),
-          port: z.number().int().min(0).max(65535).default(0),
-          enableMtp: z.boolean().default(false),
-          speculativeMode: z
-            .enum([
-              "auto",
-              "none",
-              "mtp",
-              "eagle3",
-              "external_draft",
-              "ngram-mod",
-              "ngram-map-k4v",
-              "draft-simple",
-              "draft-dflash",
-              "draft-dflash2",
-              "draft-mtp,ngram-mod",
-            ])
-            .optional(),
-          draftModelPath: z.string().max(400).optional(),
-          preferTurboQuant: z.boolean().optional(),
-          preferExpectedAttention: z.boolean().optional(),
-          asymmetricKv: z.boolean().optional(),
-          kvCacheKeyPrecision: z.enum(["f16", "f8_e4m3", "q8_0", "q4_0"]).optional(),
-          kvCacheValuePrecision: z.enum(["f16", "f8_e4m3", "q8_0", "q4_0"]).optional(),
-          enableHiddenStateProbe: z.boolean().optional(),
-          cpuMoeLayers: z.number().int().min(1).max(256).nullable().default(null),
-          parallelSlots: z.number().int().min(1).max(8).default(1),
-          rpcTunnels: z
-            .array(
-              z.discriminatedUnion("mode", [
-                z.object({
-                  id: z.string().max(80).optional(),
-                  mode: z.literal("mtls"),
-                  fullMirrorTrusted: z.boolean(),
-                  remoteHost: z.string().min(1).max(255),
-                  remotePort: z.number().int().min(1).max(65535),
-                  localEndpoint: z.string().max(120).optional(),
-                  expectedServerCertSha256: z.string().min(1).max(128),
-                  clientCertPem: z.string().min(1).max(16_384),
-                  clientKeyPem: z.string().min(1).max(16_384),
-                  caCertPem: z.string().max(16_384).optional(),
-                  connectTimeoutMs: z.number().int().min(100).max(60_000).optional(),
-                }),
-                z.object({
-                  id: z.string().max(80).optional(),
-                  mode: z.literal("ssh"),
-                  fullMirrorTrusted: z.boolean(),
-                  remoteHost: z.string().min(1).max(255),
-                  sshPort: z.number().int().min(1).max(65535).optional(),
-                  localEndpoint: z.string().min(1).max(120),
-                  remoteLoopbackTarget: z.string().min(1).max(120),
-                  strictHostKeyChecking: z.boolean(),
-                  expectedHostKeyFingerprint: z.string().max(160).optional(),
-                  sshUser: z.string().max(120).optional(),
-                }),
-              ]),
-            )
-            .max(8)
-            .optional(),
-        })
-        .optional(),
-    })
-    .prefault({}),
-  voice: z
-    .object({
-      /**
-       * "full": the designed voice (every language; needs a graphics card and a one-time
-       * set-up). "light": a small built-in voice (English only; runs anywhere).
-       * "auto": full when it has been set up, light otherwise.
-       */
-      engine: z.enum(["auto", "full", "light"]).default("auto"),
-      /** Which designed voice the full engine uses: a file name in assets/voice, without ".wav". */
-      design: z.string().default("perky"),
-      /** Which built-in voice the light engine uses. */
-      name: z.string().default("af_heart"),
-      speed: z.number().min(0.5).max(2).default(1.05),
-      /**
-       * Keep the microphone on from the moment she starts, and wake when her name is said,
-       * the way a smart speaker does. Speech that does not start with her name is ignored.
-       */
-      alwaysListening: z.boolean().default(false),
-      /**
-       * Other names she answers to besides "AI-chan", for example "Computer". Worth
-       * setting when speech recognition keeps mishearing her name in your voice.
-       */
-      otherNames: z.array(z.string().max(40)).max(5).default([]),
-      /**
-       * Words he taught her in Settings: how they are spelled, misheard and said. One entry
-       * that will not do is left out by itself; it must not cost the other voice settings.
-       */
-      vocabulary: z
-        .preprocess(
-          (given) =>
-            Array.isArray(given)
-              ? given
-                  .flatMap((entry) => {
-                    const taken = VocabularyEntrySchema.safeParse(entry);
-                    return taken.success ? [taken.data] : [];
-                  })
-                  .slice(0, MAX_VOCABULARY_ENTRIES)
-              : [],
-          z.array(VocabularyEntrySchema).max(MAX_VOCABULARY_ENTRIES),
-        )
-        .default([]),
-      /** With the microphone on, only answer speech that starts with her name. */
-      needsName: z.boolean().default(false),
-      /** When she speaks her replies: only when you spoke to her, always, or never. */
-      speak: z.enum(["when-spoken-to", "always", "never"]).default("when-spoken-to"),
-      /** Optional `>= 16 GB` local / pinned-LAN Expressive GPU TTS (default-OFF, R-2 consent-gated). */
-      expressiveGpuTts: ExpressiveGpuTtsConfigSchema.optional(),
-      /** Opt-in streaming voice cascade (`MoonshineV2StreamingGate` + software AEC3 + read-only prefetch; off by default). */
-      streamingCascade: z.boolean().optional(),
-      /** Opt-in taint-guarded local Omni Audio Ear routing (`omniAudioInput.ts`, WhisperInject-defended; off by default). */
-      omniAudioEar: z.boolean().optional(),
-      /** Opt-in full-duplex Talker-Reasoner spoken turn orchestrator (preserves MCP10 & OutcomeLedger; off by default). */
-      talkerReasoner: z.boolean().optional(),
-      /** Smart Turn v3 semantic endpointing completion threshold (`0.35..0.95`, default `0.65`). */
-      smartTurnThreshold: z.number().min(0.35).max(0.95).optional(),
-      /** Emit subtle non-interrupting avatar backchannel nods on Smart Turn v3 hesitation holds (`> 600 ms`, default `true`). */
-      smartTurnHoldNod: z.boolean().optional(),
-      /** Phase v8.1 Policy-Split Thinker-Talker full-duplex voice settings (Hibiki/Mimi BYO opt-in default OFF). */
-      duplexVoice: z
-        .object({
-          enabled: z.boolean().default(true),
-          bargeIn: z.boolean().default(true),
-          speechEndpointUrl: z.string().max(240).default(""),
-          hibikiMimiByoOptIn: z.boolean().default(false),
-          noisyRoomAutoFallback: z.boolean().default(true),
-          preferredTalkerMode: z.enum(["auto", "http-audio-speech", "apache2-pcm-cascade"]).default("auto"),
-        })
-        .optional(),
-    })
-    .prefault({}),
+  inference: InferenceConfigSchema,
+  voice: VoiceConfigSchema,
   /** Her hands are off the controls: she can look things up and talk, and change nothing. */
   handsOff: z.boolean().default(false),
   /** Explicit user privacy choices persisted across vault lock/unlock, Game Mode, Hands-Off, and daemon restarts. */
@@ -326,214 +161,38 @@ export const ConfigSchema = z.object({
   firstMetAt: z.string().nullable().default(null),
   /** Keep past conversations on this computer so she can look back at what was said. */
   keepConversations: z.boolean().default(true),
-  sight: z
-    .object({
-      /** She may look at the screen whenever it helps, without asking each time. */
-      withoutAsking: z.boolean().default(false),
-      /**
-       * She keeps an eye on the screen all the time: which program is in front and what
-       * it shows. Nothing she sees this way is written to disk.
-       */
-      watch: z.boolean().default(false),
-      /** Programs she never reads while watching, besides the built-in list (password managers and the like). */
-      watchSkip: z.array(z.string().max(60)).max(30).default([]),
-      /** Prefer local `llama-server` + `mmproj` native multimodal vision over Florence-2 when installed. */
-      nativeVision: z.boolean().default(true),
-      /** Optional explicit path to `llama-server` executable (empty = auto-detect on PATH). */
-      llamaServerPath: z.string().max(300).default(""),
-      /** Optional user-run loopback multimodal server (http://127.0.0.1:<port>) instead of managed spawn. */
-      visionEndpoint: z.string().max(240).default(""),
-      /**
-       * Phase v7.2 visual grounding sidecar tier:
-       * - `"brain-mmproj-2pass"` (default, +0 GB VRAM): active multimodal brain + 2-pass native-DPI crop.
-       * - `"gta1-7b"`: SPDX-verified Apache-2.0 GTA1-7B GGUF opt-in specialist (~4.5 GB VRAM).
-       * - `"ui-tars-1.5-7b"`: SPDX-verified Apache-2.0 UI-TARS-1.5-7B GGUF opt-in specialist (~4.7 GB VRAM).
-       */
-      groundingTier: z
-        .enum(["brain-mmproj-2pass", "gta1-7b", "ui-tars-1.5-7b"])
-        .default("brain-mmproj-2pass"),
-    })
-    .prefault({}),
-  hands: z
-    .object({
-      /**
-       * She may work inside other programs: press their buttons and menus, fill in their
-       * fields, click and type. Each program is still asked about before she starts.
-       */
-      inPrograms: z.boolean().default(false),
-    })
-    .prefault({}),
-  fleet: z
-    .object({
-      /** The user's other machines she may reach over SSH, each added and let in by the user. */
-      machines: z
-        .array(
-          z.object({
-            id: z.string().regex(/^[a-f0-9]{8,40}$/),
-            // The same checks as when one is added, so a hand-edited file cannot slip an
-            // option or an address in another form past them.
-            name: z.string().regex(MACHINE_NAME),
-            host: z.string().max(253).regex(MACHINE_HOST),
-            port: z.number().int().min(1).max(65535).default(22),
-            user: z.string().regex(MACHINE_USER),
-            /** She may run the plain status commands there without asking each time. */
-            lookWithoutAsking: z.boolean().default(false),
-            /** Explicit user opt-in allowing sensitive context when offloading to this host. */
-            fullMirrorTrusted: z.boolean().optional(),
-          }),
-        )
-        .max(24)
-        .default([]),
-    })
-    .prefault({}),
-  hearing: z
-    .object({
-      /**
-       * She keeps the last minute and a half of what the PC played in memory, so she can
-       * be asked what was just said. Never written to disk.
-       */
-      pcAudio: z.boolean().default(false),
-      /** Narrowed V-6b RAM-only AcousticEventClassifier (match_found / alarm only, off by default). */
-      acousticEvents: z.boolean().default(false),
-    })
-    .prefault({}),
+  sight: SightConfigSchema,
+  hands: HandsConfigSchema,
+  fleet: FleetConfigSchema,
+  hearing: HearingConfigSchema,
   /**
    * Opt-in click-through live subtitles & translation overlay (RAM-only, off by default).
    * Reuses ShipEars speaker loopback audio and local multilingual Whisper Small; optional
    * Calls mode local mic captioning is strictly opt-in and fail-closed.
    */
-  liveSubtitles: z
-    .object({
-      enabled: z.boolean().default(false),
-      mode: z.enum(["ja-en", "auto-en", "transcribe", "calls"]).default("ja-en"),
-      dualLine: z.boolean().default(true),
-      includeMicInCalls: z.boolean().default(false),
-      callsTranslateToEnglish: z.boolean().default(false),
-      fadeSeconds: z.number().min(2).max(20).default(6),
-    })
-    .prefault({}),
+  liveSubtitles: LiveSubtitlesConfigSchema,
   /**
    * Self-repair: the supervisor repairs one of her own parts when it breaks, and tells the
    * user only after `maxAttempts` tries have failed.
    */
-  selfRepair: z
-    .object({
-      enabled: z.boolean().default(true),
-      maxAttempts: z.number().int().min(3).max(20).default(10),
-    })
-    .prefault({}),
-  notices: z
-    .object({
-      /**
-       * She may read the desktop's notifications, so she can be asked what one said.
-       * They carry other people's words, so this is off until the user switches it on.
-       * What she reads is kept in memory only, never written to disk.
-       */
-      read: z.boolean().default(false),
-      /** Programs whose notifications she never reads, besides the built-in list (password managers and the like). */
-      skip: z.array(z.string().max(60)).max(30).default([]),
-    })
-    .prefault({}),
-  agenda: z
-    .object({
-      /**
-       * The user's calendars, which she reads and never changes: each a file on this PC
-       * or the private address of a calendar feed. Only the user adds these, in Settings.
-       */
-      // One entry that will not do (edited by hand, or written under an older rule) is
-      // left out by itself. It must not cost the user every other setting in the file.
-      calendars: z
-        .preprocess(
-          (given) =>
-            Array.isArray(given)
-              ? given
-                  .flatMap((entry) => {
-                    const taken = CalendarSchema.safeParse(entry);
-                    return taken.success ? [taken.data] : [];
-                  })
-                  .slice(0, MAX_CALENDARS)
-              : [],
-          z.array(CalendarSchema).max(MAX_CALENDARS),
-        )
-        .default([]),
-      /** She says so this many minutes before something on the agenda starts. 0: never. */
-      headsUpMinutes: z.number().int().min(0).max(120).default(15),
-    })
-    .prefault({}),
-  devices: z
-    .object({
-      /** Other devices on the home network may talk to her through a page she serves. */
-      station: z.boolean().default(false),
-      stationPort: z.number().int().min(1024).max(65535).default(47821),
-      /** Opt-in strict X25519MLKEM768-only TLS on Station (default false for phone/browser TLS 1.3 compat). */
-      stationStrictPqcOnly: z.boolean().default(false),
-      /** Reminders are also sent to the paired phone (KDE Connect) when one is in reach. */
-      pingPhone: z.boolean().default(false),
-    })
-    .prefault({}),
+  selfRepair: SelfRepairConfigSchema,
+  notices: NoticesConfigSchema,
+  agenda: AgendaConfigSchema,
+  devices: DevicesConfigSchema,
   /** Non-secret metadata tracking active sovereign recovery shard backups (ZERO secret bytes). */
-  sovereignRecovery: z
-    .object({
-      slip39Backup: z
-        .object({
-          fingerprintSha256: z.string().regex(/^[0-9a-f]{64}$/),
-          identifier: z.number().int().min(0).max(65535),
-          groupThreshold: z.number().int().min(1).max(16),
-          groupCount: z.number().int().min(1).max(16),
-          groups: z
-            .array(z.object({ label: z.string().max(64), memberThreshold: z.number().int().min(1).max(16), memberCount: z.number().int().min(1).max(16) }))
-            .max(16),
-          extendable: z.boolean(),
-          hasPassphrase: z.boolean(),
-          createdAt: z.string().max(64),
-        })
-        .nullable()
-        .default(null),
-    })
-    .prefault({}),
+  sovereignRecovery: SovereignRecoveryConfigSchema,
   /**
    * Optional: a search engine of the user's own. Without either she still looks things up
    * in open sources (Wikipedia and others) and, failing that, in her own browser.
    */
-  search: z
-    .object({
-      /** Base address of a SearXNG the user runs, for example "http://localhost:8888". */
-      searxngUrl: z.string().nullable().default(null),
-      /** A Brave Search API key the user obtained themselves. */
-      braveApiKey: z.string().nullable().default(null),
-      /** The most searches she may send to Brave in one calendar month. 0 means no limit. */
-      braveMonthlyLimit: z.number().int().min(0).max(1_000_000).default(1000),
-    })
-    .prefault({}),
+  search: SearchConfigSchema,
   /**
    * Helper models fetched from Hugging Face the first time they are needed. Each stays off
    * until the user says yes, so none is downloaded unasked; one already on disk is used.
    * Turning on the feature that uses a model is not that yes. The keys are the ones in
    * `helperModels.ts`, which says what each model is for and what it weighs.
    */
-  helperModels: z
-    .object({
-      /**
-       * The recall model (multilingual-e5-small), which finds her notes by meaning. Without
-       * it she finds them by their words. Allowed in setup, Settings or the CLI.
-       */
-      recall: z.boolean().default(false),
-      /** Florence-2, which describes a picture of the screen. Without it she reads its text only. */
-      florence2: z.boolean().default(false),
-      /** Moonshine Base, which turns English speech at the microphone into words. */
-      moonshine: z.boolean().default(false),
-      /** Whisper Small: speech in other languages, what the PC played, a phone's voice note. */
-      whisper: z.boolean().default(false),
-      /** Silero VAD, which tells when someone is speaking into the microphone. */
-      vad: z.boolean().default(false),
-      /** Kokoro-82M, her built-in voice. Without it her replies are text only. */
-      kokoro: z.boolean().default(false),
-      /** Qwen3-TTS, which the optional Python voice downloads itself the first time it speaks. */
-      qwenTts: z.boolean().default(false),
-      /** nli-deberta-v3-xsmall-ONNX, which verifies reply spans on CPU against live turn evidence. */
-      nliSpanVerifier: z.boolean().default(false),
-    })
-    .prefault({}),
+  helperModels: HelperModelsConfigSchema,
   /** While on, she only speaks first about things you asked for (reminders, jobs you started). */
   doNotDisturb: z.boolean().default(false),
   /** A short status briefing the first time she is started each day. */
@@ -557,56 +216,15 @@ export const ConfigSchema = z.object({
   /** Optional selected custom character bundle directory name or path. */
   characterBundle: z.string().max(300).nullable().default(null),
   /** Active character/persona layer (user address, companion identity, traits, imported card or bundle). */
-  character: z
-    .object({
-      /** How the companion addresses the user ("Captain" by default, custom name, or "" for no fixed title). */
-      userAddress: z.string().max(40).default("Captain"),
-      /** Companion display name (empty = default "Astra Navi"). */
-      displayName: z.string().max(40).default(""),
-      /** Optional short greeting style note. */
-      greetingStyle: z.string().max(160).default(""),
-      /** Extra personality traits layered into the persona prompt. */
-      traits: z.array(z.string().max(160)).max(8).default([]),
-      /** True for Astra's classic third-person style ("Astra thinks…"); false for natural first-person ("I"). */
-      speakInThirdPerson: z.boolean().default(true),
-      /** Optional short backstory/bio from an imported persona card or character bundle. */
-      bio: z.string().max(800).default(""),
-      /** Where the active character settings came from. */
-      source: z.enum(["default", "custom", "bundle", "card"]).default("default"),
-      /** Name of the active imported persona card or character bundle. */
-      sourceName: z.string().max(80).default(""),
-      /** True when the persona originated from an untrusted external import (e.g. SOUL.md). */
-      untrusted: z.boolean().default(false),
-      /** One-time migration marker so existing multi-word custom names preserve first-word wake alias once. */
-      wakeAliasMigrated: z.boolean().optional(),
-    })
-    .prefault({}),
+  character: CharacterConfigSchema,
   /** Adaptive anti-deskilling & collaboration controls (v9.1 Track 2). */
-  companion: z
-    .object({
-      /** Agency Slider: "delegate" | "copilot" (default) | "socratic_mentor". */
-      agencyMode: z.enum(["delegate", "copilot", "socratic_mentor"]).default("copilot"),
-    })
-    .prefault({}),
+  companion: CompanionConfigSchema,
   /**
    * A persona read from another agent's SOUL.md during an import, held for the owner to read.
    * Nothing here is ever put into her instructions: the owner adopts any of it only by typing
    * it into the character fields themselves.
    */
-  importedPersona: z
-    .object({
-      from: z.enum(["openclaw", "hermes"]),
-      importedAt: z.string().max(40),
-      sourceName: z.string().max(80).default(""),
-      displayName: z.string().max(40).default(""),
-      userAddress: z.string().max(40).optional(),
-      greetingStyle: z.string().max(160).default(""),
-      traits: z.array(z.string().max(160)).max(8).default([]),
-      speakInThirdPerson: z.boolean().default(true),
-      bio: z.string().max(800).default(""),
-    })
-    .nullable()
-    .default(null),
+  importedPersona: ImportedPersonaConfigSchema,
   /** Desktop presentation mode: transparent always-on-top overlay or solid opaque docked window. */
   windowMode: z.enum(["floating", "solid-docked"]).default("floating"),
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
@@ -636,806 +254,123 @@ export const ConfigSchema = z.object({
   /** She flies to the window her tools are working in, and reaches for the control. On by default; off keeps her where she is. */
   goWhereSheWorks: z.boolean().default(true),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
-  avatarFraming: z
-    .record(
-      z.string().regex(/^[a-f0-9]{8,64}$/),
-      z
-        .object({
-          scale: z.number().min(0.45).max(2.2).default(1),
-          offsetX: z.number().min(-0.6).max(0.6).default(0),
-          offsetY: z.number().min(-0.6).max(0.6).default(0),
-          rimLight: z.number().min(0.4).max(1.8).default(1),
-          outlineThickness: z.number().min(0).max(2.5).default(1),
-        })
-        .prefault({}),
-    )
-    .default({}),
+  avatarFraming: AvatarFramingConfigSchema,
   /** "These two" (8A): marking two things he selected. Nothing here is ever turned on by her. */
-  theseTwo: z
-    .object({
-      /** Keep the accessibility switch on while she runs, so Firefox selections can be read. Off by default. */
-      keepAccessibilityOn: z.boolean().default(false),
-      /** The one-time line about Chrome's accessibility flag has been said. */
-      chromeNoteShown: z.boolean().default(false),
-    })
-    .prefault({}),
+  theseTwo: TheseTwoConfigSchema,
   /** Global desktop shortcuts (Electron Accelerator format, empty = unbound). */
-  hotkeys: z
-    .object({
-      pushToTalk: z.string().max(40).default("CommandOrControl+Shift+Space"),
-      summonHide: z.string().max(40).default("Alt+Shift+A"),
-      clickThrough: z.string().max(40).default(""),
-      /** "These two" (8A): marks what he selected, A then B. */
-      markSelection: z.string().max(40).default("Alt+Shift+M"),
-      /** "These two": forgets both marks. Unbound unless he picks one. */
-      dismissMarks: z.string().max(40).default(""),
-    })
-    .prefault({}),
+  hotkeys: HotkeysConfigSchema,
   /** Hardware VRAM budget tier override & host CPU RAM RSS cap tuning (`ResourceGovernor`). */
-  hardware: z
-    .object({
-      vramBudgetProfile: z
-        .enum(["auto", "8gb", "12gb", "16gb", "24gb", "32gb", "enterprise"])
-        .default("auto"),
-      /** Optional host CPU RAM cap in MiB (0 = automatic, <= 8192 MiB on 16 GB hosts). */
-      cpuRamCapMb: z.number().int().min(0).max(262_144).default(0),
-    })
-    .prefault({}),
+  hardware: HardwareConfigSchema,
   /** Enterprise / BYO custom Hugging Face GGUF, local GGUF, and LAN OpenAI-compatible brain registry. */
   customBrain: CustomBrainRegistrySchema.prefault({}),
   /** External MCP servers configured explicitly by the user in Settings (never added by the model). */
-  mcp: z
-    .object({
-      servers: z
-        .preprocess(
-          (given) =>
-            Array.isArray(given)
-              ? given
-                  .flatMap((entry) => {
-                    const taken = McpServerConfigSchema.safeParse(entry);
-                    return taken.success ? [taken.data] : [];
-                  })
-                  .slice(0, MAX_MCP_SERVERS)
-              : [],
-          z.array(McpServerConfigSchema).max(MAX_MCP_SERVERS),
-        )
-        .default([]),
-    })
-    .prefault({}),
+  mcp: McpConfigSchema,
   /**
    * Tier 10 experimental capabilities: strictly default-off until opted in. An older config may
    * still hold `semanticBridges`, a switch that changed nothing; it is dropped on load.
    */
-  tier10: z
-    .object({
-      workerMesh: z.boolean().default(false),
-      modelCascade: z.boolean().default(false),
-      loraSubAgents: z.boolean().default(false),
-      predictivePrewarm: z.boolean().default(false),
-      pushEvents: z.boolean().default(false),
-      hardwareTelemetry: z.boolean().default(false),
-      sessionContinuity: z.boolean().default(false),
-      causalDryRun: z.boolean().default(false),
-      skillCompiler: z.boolean().default(false),
-      microSandbox: z.boolean().default(false),
-      episodicCalibration: z.boolean().default(false),
-      attentionArbiter: z.boolean().default(false),
-      nightlyHygiene: z.boolean().default(false),
-      fullDuplexVoice: z.boolean().default(false),
-      phonemeVisemes: z.boolean().default(false),
-      selfDistillation: z.boolean().default(false),
-      signedPlugins: z.boolean().default(false),
-      nativeMultimodal: z.boolean().default(false),
-      householdIsolation: z.boolean().default(false),
-      stationFederation: z.boolean().default(false),
-    })
-    .prefault({}),
+  tier10: Tier10ConfigSchema,
   /** One-time migration marker for checking pre-existing `tier10.microSandbox` availability. */
   microSandboxChecked: z.boolean().default(false),
   /** Wave 2 (`v1.2`) opt-in management settings: empty & disabled by default for v1.0/v1.1 parity. */
-  wave2: z
-    .object({
-      vaultRoots: z.array(z.string().max(400)).max(16).default([]),
-      lanPeers: z
-        .array(
-          z.object({
-            id: z.string().regex(/^[a-zA-Z0-9._-]{2,64}$/),
-            label: z.string().min(1).max(80),
-            endpoint: z.string().max(240),
-            publicKeyPem: z.string().max(2048),
-            pairedAt: z.string(),
-          }),
-        )
-        .max(24)
-        .default([]),
-      enabledPlugins: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/)).max(32).default([]),
-      /**
-       * What the user has connected each plugin to, keyed by plugin id. `destinations` are the
-       * extra host:port pairs (or http/ws URLs) the plugin may reach through the network broker,
-       * on top of its manifest's mcpServer; `settings` are handed to the plugin as
-       * `context.settings` (for example a Home Assistant URL and token). Empty by default.
-       */
-      pluginConnections: z
-        .record(
-          z.string().regex(/^[a-z0-9][a-z0-9._-]{1,63}$/),
-          z.object({
-            destinations: z.array(z.string().max(300)).max(8).default([]),
-            settings: z
-              .record(
-                z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/),
-                z.union([
-                  z.string().max(4000),
-                  z.number(),
-                  z.boolean(),
-                  z.array(z.string().max(400)).max(16),
-                ]),
-              )
-              .default({}),
-            /**
-             * For each token or password in `settings`, the one address (`scheme://host:port`)
-             * it was saved for; a secret is given to a plugin run only while its connection
-             * still points there (`pluginSettingsForRun`).
-             */
-            secretOrigins: z
-              .record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/), z.string().max(300))
-              .optional(),
-          }),
-        )
-        .default({}),
-    })
-    .prefault({}),
+  wave2: Wave2ConfigSchema,
   /** Per-task model bindings, privacy data-routing rules, and speculative cascade preferences. */
-  routing: z
-    .object({
-      bindings: z
-        .record(
-          z.string().max(80),
-          z.object({
-            provider: z.enum(["local-llama", "mlx", "openai", "anthropic", "gemini"]),
-            modelId: z.string().max(200),
-            baseUrl: z.string().max(300).optional(),
-            preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS).optional(),
-          }),
-        )
-        .default({}),
-      rules: z
-        .array(
-          z.object({
-            id: z.string().max(80),
-            priority: z.number().int().min(0).max(10_000).default(100),
-            pathGlobs: z.array(z.string().max(300)).max(20).optional(),
-            appNames: z.array(z.string().max(80)).max(64).optional(),
-            dataKinds: z.array(z.string().max(80)).max(20).optional(),
-            mode: z.enum(["local-only", "local-or-lan", "cloud-redacted", "cloud-allowed"]),
-            reason: z.string().max(240).optional(),
-          }),
-        )
-        .max(64)
-        .default([]),
-      cascadeEnabled: z.boolean().default(false),
-      /** Optional escalation target for Small->Large cascades (`R-7`, null = none). */
-      cascadeTarget: z
-        .object({
-          provider: z.enum(["local-llama", "mlx", "openai", "anthropic", "gemini"]),
-          modelId: z.string().max(200),
-          baseUrl: z.string().max(300).optional(),
-          preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS).optional(),
-          tlsCertSha256: z.string().max(96).optional(),
-          apiKey: z.string().max(400).optional(),
-          estimatedVramBytes: z.number().nonnegative().optional(),
-        })
-        .nullable()
-        .optional(),
-      /**
-       * Optional Game-Mode LAN GPU Failover (`R-7`, strictly OFF by default).
-       * Requires `https://` on a verified private LAN host plus a 64-hex DER SHA-256 TLS pin.
-       */
-      gameModeLanFailover: z
-        .object({
-          enabled: z.boolean().default(false),
-          baseUrl: z.string().max(300).default(""),
-          modelId: z.string().max(200).default(""),
-          tlsCertSha256: z.string().max(96).default(""),
-          apiKey: z.string().max(400).default(""),
-          preset: z.enum(ALL_OPENAI_SERVER_PRESET_IDS).default("llama-server"),
-          clientCertPem: z.string().max(16_384).optional(),
-          clientKeyPem: z.string().max(16_384).optional(),
-          caCertPem: z.string().max(16_384).optional(),
-        })
-        .optional(),
-    })
-    .prefault({}),
+  routing: RoutingConfigSchema,
   /** Optional cloud/remote model provider credentials and endpoints (write-only API keys). */
-  providers: z
-    .object({
-      openai: z
-        .object({
-          enabled: z.boolean().default(false),
-          baseUrl: z.string().max(300).default("https://api.openai.com/v1"),
-          model: z.string().max(200).default("gpt-4.1"),
-          apiKey: z.string().max(400).default(""),
-        })
-        .prefault({}),
-      anthropic: z
-        .object({
-          enabled: z.boolean().default(false),
-          baseUrl: z.string().max(300).default("https://api.anthropic.com"),
-          model: z.string().max(200).default("claude-sonnet-4-6"),
-          apiKey: z.string().max(400).default(""),
-          claude45Migrated: z.boolean().optional(),
-        })
-        .prefault({}),
-      gemini: z
-        .object({
-          enabled: z.boolean().default(false),
-          baseUrl: z.string().max(300).default("https://generativelanguage.googleapis.com"),
-          model: z.string().max(200).default("gemini-2.5-flash"),
-          apiKey: z.string().max(400).default(""),
-        })
-        .prefault({}),
-    })
-    .prefault({}),
+  providers: ProvidersConfigSchema,
   /** Offline reduced mode settings. */
-  offline: z
-    .object({
-      forced: z.boolean().default(false),
-      /**
-       * Off unless the user turns it on: it reads the network interfaces and sends a HEAD
-       * request to a configured provider every minute to learn whether it is online.
-       */
-      autoDetect: z.boolean().default(false),
-      /**
-       * Set once a config has had auto-detection turned off by the change of default: in a
-       * config written before it, `autoDetect: true` was the old default, not a choice.
-       */
-      autoDetectDefaultOff: z.boolean().optional(),
-    })
-    .prefault({}),
+  offline: OfflineConfigSchema,
   /** Optional local & LAN listener servers: ALL Off by default until explicitly enabled in Settings. */
-  listeners: z
-    .object({
-      localApi: z
-        .object({
-          enabled: z.boolean().default(false),
-          host: z
-            .string()
-            .trim()
-            .max(120)
-            .default("127.0.0.1")
-            .refine((h) => isStrictLoopbackHost(h), {
-              message: "localApi.host must be a strict loopback address (127.0.0.1, ::1, localhost).",
-            }),
-          port: z.number().int().min(0).max(65535).default(47822),
-          bearerToken: z.string().max(512).default(""),
-          allowedNamespaces: z.array(z.string().max(64)).max(16).default([""]),
-          allowedVisibilities: z
-            .array(z.enum(["public", "shared", "private"]))
-            .max(3)
-            .default(["public", "shared"]),
-        })
-        .prefault({}),
-      mcpServer: z
-        .object({
-          enabled: z.boolean().default(false),
-          transport: z.enum(["http", "stdio"]).default("http"),
-          host: z
-            .string()
-            .trim()
-            .max(120)
-            .default("127.0.0.1")
-            .refine((h) => isStrictLoopbackHost(h), {
-              message: "mcpServer.host must be a strict loopback address (127.0.0.1, ::1, localhost).",
-            }),
-          port: z.number().int().min(0).max(65535).default(47823),
-          bearerToken: z.string().max(512).default(""),
-          allowedNamespaces: z.array(z.string().max(64)).max(16).default([""]),
-          allowedVisibilities: z
-            .array(z.enum(["public", "shared", "private"]))
-            .max(3)
-            .default(["public", "shared"]),
-        })
-        .prefault({}),
-      a2a: z
-        .object({
-          enabled: z.boolean().default(false),
-          lanOptIn: z.boolean().default(false),
-          host: z.string().trim().max(120).default("127.0.0.1"),
-          port: z.number().int().min(0).max(65535).default(47824),
-          bearerToken: z.string().max(512).default(""),
-          allowPublicRelay: z.boolean().default(false),
-          caPem: z.string().max(16_384).optional(),
-          certPem: z.string().max(16_384).optional(),
-          keyPem: z.string().max(16_384).optional(),
-          allowedClientCertSha256: z
-            .array(z.string().regex(/^[0-9a-fA-F]{64}$/))
-            .max(32)
-            .optional(),
-        })
-        .prefault({})
-        .superRefine((val, ctx) => {
-          const check = validateListenerBindHost("a2a", val.host, {
-            lanOptIn: val.lanOptIn,
-            allowPublicHostPolicy: val.allowPublicRelay,
-          });
-          if (!check.ok) {
-            ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
-          }
-        }),
-      wyoming: z
-        .object({
-          enabled: z.boolean().default(false),
-          lanOptIn: z.boolean().default(false),
-          host: z.string().trim().max(120).default("127.0.0.1"),
-          port: z.number().int().min(0).max(65535).default(10700),
-          authToken: z.string().max(512).default(""),
-        })
-        .prefault({})
-        .superRefine((val, ctx) => {
-          const check = validateListenerBindHost("wyoming", val.host, {
-            lanOptIn: val.lanOptIn,
-          });
-          if (!check.ok) {
-            ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
-          }
-        }),
-      sync: z
-        .object({
-          enabled: z.boolean().default(false),
-          lanOptIn: z.boolean().default(false),
-          host: z.string().trim().max(120).default("127.0.0.1"),
-          port: z.number().int().min(0).max(65535).default(47825),
-        })
-        .prefault({})
-        .superRefine((val, ctx) => {
-          const check = validateListenerBindHost("sync", val.host, {
-            lanOptIn: val.lanOptIn,
-          });
-          if (!check.ok) {
-            ctx.addIssue({ code: "custom", path: ["host"], message: check.reason });
-          }
-        }),
-    })
-    .prefault({}),
+  listeners: ListenersConfigSchema,
   /** Opt-in local memory connectors: ALL Off by default and enabled individually after an explicit scope prompt. */
-  connectors: z
-    .object({
-      files: z
-        .object({
-          enabled: z.boolean().default(false),
-          scopeConfirmed: z.boolean().default(false),
-          scopeConfirmedAt: z.string().nullable().default(null),
-          sources: z.array(z.string().max(500)).max(64).default([]),
-          approvedRoots: z.array(z.string().max(500)).max(16).default([]),
-        })
-        .prefault({}),
-      email: ConnectorConfigEntrySchema,
-      chat: ConnectorConfigEntrySchema,
-      browser: ConnectorConfigEntrySchema,
-      calendar: ConnectorConfigEntrySchema,
-      transcript: ConnectorConfigEntrySchema,
-      screenTimeline: ConnectorConfigEntrySchema,
-    })
-    .prefault({}),
+  connectors: ConnectorsConfigSchema,
   /**
    * Phase v7.1 Track 2: Opt-In Privacy-Safe Visual Episodic Memory (`screenTimeline.ts` v2).
    * Strictly Default OFF (`enabled: false`, `visualThumbnailsEnabled: false`), zero cold-boot writes.
    */
-  visualEpisodic: z
-    .object({
-      enabled: z.boolean().default(false),
-      visualThumbnailsEnabled: z.boolean().default(false),
-      visualRetentionDays: z.number().int().min(7).max(30).default(7),
-      maxThumbnailRingMiB: z.number().int().min(1).max(256).default(256),
-    })
-    .prefault({}),
+  visualEpisodic: VisualEpisodicConfigSchema,
   /**
    * Opt-in SA-8 Read-Only-First Live Personal Connectors (Draft-Only IMAP/JMAP Email,
    * Read-Only CalDAV Calendar, Pinned Read-Only GitHub Triage, Local Obsidian/Markdown VaultRagIndex).
    * Strictly OFF by default (`enabled: false`), local-only, and credentials sealed write-only.
    */
-  liveConnectors: z
-    .object({
-      email: z
-        .object({
-          enabled: z.boolean().default(false),
-          protocol: z.enum(["jmap", "imap"]).default("jmap"),
-          sessionUrl: z.string().max(400).default(""),
-          imapHost: z.string().max(255).default(""),
-          imapPort: z.number().int().min(1).max(65535).default(993),
-          username: z.string().max(255).default(""),
-          password: z.string().max(512).default(""),
-          bearerToken: z.string().max(1024).default(""),
-          allowPrivateLanPinned: z.boolean().default(false),
-          pinnedCertSha256: z.string().max(96).default(""),
-        })
-        .prefault({}),
-      caldav: z
-        .object({
-          enabled: z.boolean().default(false),
-          calendarUrl: z.string().max(400).default(""),
-          calendarName: z.string().max(80).default("CalDAV"),
-          username: z.string().max(255).default(""),
-          password: z.string().max(512).default(""),
-          bearerToken: z.string().max(1024).default(""),
-          allowPrivateLanPinned: z.boolean().default(false),
-          pinnedCertSha256: z.string().max(96).default(""),
-        })
-        .prefault({}),
-      github: z
-        .object({
-          enabled: z.boolean().default(false),
-          apiBaseUrl: z.string().max(400).default("https://api.github.com"),
-          defaultOwner: z.string().max(100).default(""),
-          defaultRepo: z.string().max(100).default(""),
-          token: z.string().max(512).default(""),
-          allowPrivateLanPinned: z.boolean().default(false),
-          pinnedCertSha256: z.string().max(96).default(""),
-        })
-        .prefault({}),
-      vaultRag: z
-        .object({
-          enabled: z.boolean().default(false),
-          vaultPath: z.string().max(500).default(""),
-          maxFiles: z.number().int().min(1).max(10_000).default(2000),
-        })
-        .prefault({}),
-    })
-    .prefault({}),
+  liveConnectors: LiveConnectorsConfigSchema,
   /**
    * Opt-in anti-cheat-safe Tactical Officer game telemetry bridges (Elite Dangerous journal +
    * Status.json, loopback-only Valve GSI for CS2/Dota 2, loopback-only Sim-racing UDP, and
    * combat-lull callout gating through `Initiative`). Strictly Off by default.
    */
-  tacticalOfficer: z
-    .object({
-      enabled: z.boolean().default(false),
-      eliteDangerous: z
-        .object({
-          enabled: z.boolean().default(true),
-          journalDir: z.string().max(400).default(""),
-          pollMs: z.number().int().min(200).max(10_000).default(1000),
-        })
-        .prefault({}),
-      valveGsi: z
-        .object({
-          enabled: z.boolean().default(false),
-          port: z.number().int().min(1024).max(65535).default(47826),
-          authToken: z.string().max(256).default(""),
-        })
-        .prefault({}),
-      simRacing: z
-        .object({
-          enabled: z.boolean().default(false),
-          port: z.number().int().min(1024).max(65535).default(47827),
-          format: z.enum(["auto", "forza", "f1", "json"]).default("auto"),
-        })
-        .prefault({}),
-      calloutCooldownSeconds: z.number().int().min(3).max(120).default(15),
-      maxCalloutsPerFiveMinutes: z.number().int().min(1).max(30).default(8),
-    })
-    .prefault({}),
+  tacticalOfficer: TacticalOfficerConfigSchema,
   /**
    * Opt-in Windows Agent Platform integration: Windows On-Device Registry (`odr.exe`) outbound
    * MCP registration, Microsoft built-in Agent Connectors (File Explorer, Windows Settings, etc.)
    * routed through Astra's MCP10/lockfile/Hands-Off gates, and Windows 11 Agent Workspace preview
    * / constrained Job-Object isolated workspace backend options. Strictly Off by default.
    */
-  windowsAgentPlatform: z
-    .object({
-      enabled: z.boolean().default(false),
-      registerOutboundMcp: z.boolean().default(false),
-      outboundServerId: z
-        .string()
-        .trim()
-        .regex(/^[a-z0-9][a-z0-9._-]{1,63}$/)
-        .default("astra-navi-mcp"),
-      useBuiltinConnectors: z.boolean().default(false),
-      approvedConnectorIds: z
-        .array(z.string().trim().min(1).max(120))
-        .max(32)
-        .default([]),
-      preferStructuredRoute: z.boolean().default(true),
-      agentWorkspaceOptIn: z.boolean().default(false),
-      fallbackConstrainedWorkspace: z.boolean().default(false),
-    })
-    .prefault({}),
+  windowsAgentPlatform: WindowsAgentPlatformConfigSchema,
   /** Opt-in passive OS context episodes (`S-2b`): strictly local-only and OFF by default. */
   passiveEpisodes: z.boolean().default(false),
   /** Opt-in auto-lock when paired phone presence transitions to `away` (OFF by default). */
   presenceLockOnAway: z.boolean().default(false),
   /** Optional local quiet hours suppressing proactive nudges (`S-3`). */
-  quietHours: z
-    .object({
-      enabled: z.boolean().default(false),
-      startHour: z.number().int().min(0).max(23).default(23),
-      endHour: z.number().int().min(0).max(23).default(7),
-    })
-    .prefault({}),
+  quietHours: QuietHoursConfigSchema,
   /** Opt-in Daily Rituals & headset-only game-lull banter (`S-4`): ALL OFF by default. */
-  dailyRituals: z
-    .object({
-      morningHelloEnabled: z.boolean().default(false),
-      eodWrapUpEnabled: z.boolean().default(false),
-      milestoneCallbacksEnabled: z.boolean().default(false),
-      gameLullBanterEnabled: z.boolean().default(false),
-      morningStartHour: z.number().int().min(0).max(23).default(6),
-      morningEndHour: z.number().int().min(0).max(23).default(12),
-      eodStartHour: z.number().int().min(0).max(23).default(17),
-      eodEndHour: z.number().int().min(0).max(23).default(23),
-    })
-    .prefault({}),
+  dailyRituals: DailyRitualsConfigSchema,
   /** Opt-in Cortana-inspired translucent Fresnel hologram visual shader (`A-4`). */
   hologramShader: z.boolean().default(false),
   /** Opt-in music-reactive co-listening avatar sway (`A-5`). */
   musicReactive: z.boolean().default(false),
   /** Opt-in passive event-driven Semantic Context Pulse (`O-4`, strictly OFF by default). */
-  contextPulse: z
-    .object({
-      enabled: z.boolean().default(false),
-    })
-    .prefault({}),
+  contextPulse: ContextPulseConfigSchema,
   /**
    * Opt-in Browser DOM / Background Browser Hands settings (`O-1b`, `O-6`).
    * Interactive browser writes (`click`/`fill`/`navigate`) are strictly OFF by default;
    * `userCdpUrl` empty = off.
    */
-  browser: z
-    .object({
-      userCdpUrl: z.string().max(240).default(""),
-      interactiveBrowserActionsEnabled: z.boolean().default(false),
-      allowlist: z.array(z.string().max(300)).max(64).default([]),
-    })
-    .prefault({}),
+  browser: BrowserConfigSchema,
   /**
    * Opt-in macro-transition Ambient Home Assistant presence (`C-7`).
    * Strictly OFF by default (`enabled: false`), owner-only, macro transitions ONLY
    * (`welcome_home` | `focus` | `gaming` | `away`), and token sealed write-only via `configSecrets.ts`.
    */
-  ambientPresence: z
-    .object({
-      enabled: z.boolean().default(false),
-      homeAssistantUrl: z.string().max(400).default(""),
-      homeAssistantToken: z.string().max(1024).default(""),
-      certSha256: z.string().max(96).default(""),
-      scenes: z
-        .object({
-          welcome_home: z.string().max(80).optional(),
-          focus: z.string().max(80).optional(),
-          gaming: z.string().max(80).optional(),
-          away: z.string().max(80).optional(),
-        })
-        .prefault({}),
-      debounceMs: z.number().int().min(600_000).max(86_400_000).default(600_000),
-      hysteresisMs: z.number().int().min(0).max(600_000).default(30_000),
-    })
-    .prefault({}),
+  ambientPresence: AmbientPresenceConfigSchema,
   /** Opt-in Multi-IDE Bridge remote workspace mappings (`C-8`, Remote-SSH / WSL). Default `[]` (fail-closed). */
-  ideBridge: z
-    .object({
-      remoteWorkspaceMap: z
-        .array(
-          z.object({
-            remoteAuthority: z.string().min(1).max(200),
-            remoteRoot: z.string().min(1).max(400),
-            localRoot: z.string().min(1).max(500),
-          }),
-        )
-        .max(32)
-        .default([]),
-    })
-    .prefault({}),
+  ideBridge: IdeBridgeConfigSchema,
   /** Persisted AIRI-style magnetic chat drawer snap/detach state (`R-4b`). */
-  magneticChat: z
-    .object({
-      version: z.literal(1),
-      mode: z.enum(["snapped", "detached"]),
-      snappedEdge: z.enum(["left", "right", "top", "bottom"]).nullable(),
-      cornerAlign: z.enum(["start", "center", "end"]),
-      offsetAlongEdge: z.number().finite(),
-      drawerBounds: z.object({
-        x: z.number().finite(),
-        y: z.number().finite(),
-        width: z.number().positive().finite(),
-        height: z.number().positive().finite(),
-      }),
-      displayId: z.string().max(64).nullable(),
-    })
-    .nullable()
-    .default(null),
+  magneticChat: MagneticChatConfigSchema,
   /**
    * Opt-in Strict Verified Mode & Conformal Abstention (`H2.4`):
    * Strictly OFF by default (`enabled: false`) so default inference has 0 extra latency or VRAM overhead.
    */
-  strictVerifiedMode: z
-    .object({
-      enabled: z.boolean().default(false),
-      conformalAlpha: z.number().min(0.01).max(0.5).default(0.1),
-      enableHiddenStateProbe: z.boolean().default(false),
-      calibrationPath: z.string().max(400).default(""),
-      hiddenStateProbeUrl: z.string().max(240).default(""),
-    })
-    .prefault({}),
+  strictVerifiedMode: StrictVerifiedModeConfigSchema,
   /**
    * Phase v7.3 Truthfulness, Single-Pass Conformal Calibration, Non-Receipt Anti-Sycophancy &
    * Prefix GBNF Mood-Tag Grammar controls (`CLM-180`).
    */
-  truthfulness: z
-    .object({
-      onnxSpanVerifierEnabled: z.boolean().default(true),
-      singlePassAbstentionEnabled: z.boolean().default(true),
-      conformalAlpha: z.number().min(0.01).max(0.25).default(0.05),
-      abstentionInflationCeiling: z.number().min(0.01).max(0.1).default(0.03),
-      antiSycophancyMode: z.enum(["off", "balanced", "strict"]).default("balanced"),
-      prefixMoodGbnfEnabled: z.boolean().default(true),
-    })
-    .prefault({}),
+  truthfulness: TruthfulnessConfigSchema,
   /**
    * Phase v9.0 Track 2 safety oversight settings:
    * White-box quantized linear probes & JumpReLU top-k SAE advisory escalation sensors.
    * Strictly advisory — NEVER unilaterally blocks or censors chat.
    */
-  safety: z
-    .object({
-      whiteBoxProbeEscalation: z
-        .enum(["advisory_escalate", "diagnostic_only", "off"])
-        .default("advisory_escalate"),
-    })
-    .prefault({}),
+  safety: SafetyConfigSchema,
   /**
    * Opt-in Overnight Self-Distillation Fine-Tuning (SDFT) QLoRA adaptation (`H2.2`):
    * Strictly OFF by default (`enabled: false`); runs ONLY when away, on AC power, idle, no game active,
    * GPU cool, and SA-4 taint-clean, with Ed25519 signing and 1-click atomic rollback.
    */
-  sdft: z
-    .object({
-      enabled: z.boolean().default(false),
-      minSamples: z.number().int().min(10).max(5000).default(50),
-      minIdleMinutes: z.number().int().min(5).max(720).default(30),
-      maxGpuTempC: z.number().int().min(40).max(95).default(72),
-      pythonPath: z.string().max(300).default(""),
-      trainerScriptPath: z.string().max(300).default(""),
-    })
-    .prefault({}),
+  sdft: SdftConfigSchema,
   /**
    * Embodied 3D stage settings (`H1.4c` / `H2.3b`):
    * - `oculesicsGaze`: 0-VRAM procedural eye/head/blink oculesics with 0 Hz idle settle (default on).
    * - `neuralFaceGesture`: opt-in GPU Audio2Face-3D / StreamingCoSpeechGesture adapters (default off).
    * - `audio2faceEndpoint` / `gestureLsmEndpoint`: optional strictly loopback-only (`127.0.0.1`, `::1`, `localhost`) URLs.
    */
-  stage: z
-    .object({
-      oculesicsGaze: z.boolean().default(true),
-      prosodyChoreographyEnabled: z.boolean().default(true),
-      neuralFaceGesture: z.boolean().default(false),
-      byoGestureBeat2Ack: z.boolean().default(false),
-      xrHudEnabled: z.boolean().default(true),
-      xrAmbientGesturesEnabled: z.boolean().default(true),
-      xrAmbientMinDwellMs: z.number().int().min(250).max(5_000).default(250),
-      xrAmbientMinConfidence: z.number().min(0.5).max(0.99).default(0.75),
-      spatialObjectMemoryEnabled: z.boolean().default(false),
-      roomDigitalTwinEnabled: z.boolean().default(false),
-      spatialLmOptIn: z.boolean().default(false),
-      ambientRelightingEnabled: z.boolean().default(true),
-      stereoArEnabled: z.boolean().default(false),
-      roomTwinEndpoint: z
-        .string()
-        .max(300)
-        .transform((val) => val.trim())
-        .refine(
-          (val) => {
-            if (!val) return true;
-            try {
-              const u = new URL(val);
-              if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-              if (u.username || u.password) return false;
-              const h = u.hostname.toLowerCase();
-              const bare = h.startsWith("[") && h.endsWith("]") ? h.slice(1, -1) : h;
-              return bare === "127.0.0.1" || bare === "localhost" || bare === "::1";
-            } catch {
-              return false;
-            }
-          },
-          {
-            message:
-              "stage.roomTwinEndpoint must be empty or a loopback http(s) URL (127.0.0.1, ::1, localhost) without credentials.",
-          },
-        )
-        .default(""),
-      audio2faceEndpoint: z
-        .string()
-        .max(300)
-        .transform((val) => val.trim())
-        .refine(
-          (val) => {
-            if (!val) return true;
-            try {
-              const u = new URL(val);
-              if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-              if (u.username || u.password) return false;
-              const h = u.hostname.toLowerCase();
-              return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
-            } catch {
-              return false;
-            }
-          },
-          {
-            message:
-              "stage.audio2faceEndpoint must be empty or a loopback http(s) URL (127.0.0.1, ::1, localhost) without credentials.",
-          },
-        )
-        .default(""),
-      gestureLsmEndpoint: z
-        .string()
-        .max(300)
-        .transform((val) => val.trim())
-        .refine(
-          (val) => {
-            if (!val) return true;
-            try {
-              const u = new URL(val);
-              if (u.protocol !== "http:" && u.protocol !== "https:") return false;
-              if (u.username || u.password) return false;
-              const h = u.hostname.toLowerCase();
-              return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
-            } catch {
-              return false;
-            }
-          },
-          {
-            message:
-              "stage.gestureLsmEndpoint must be empty or a loopback http(s) URL (127.0.0.1, ::1, localhost) without credentials.",
-          },
-        )
-        .default(""),
-    })
-    .prefault({}),
+  stage: StageConfigSchema,
   /** Phase v7.5 Real-Time Reflex & Input settings (Wayland dual-tier takeover, HUD overlay, live TunableParams). */
-  realtimeReflex: z
-    .object({
-      waylandTakeoverTier: z.enum(["zero_priv", "evdev_opt_in"]).default("zero_priv"),
-      hudOverlayEnabled: z.boolean().default(true),
-      s0ReflexEnabled: z.boolean().default(true),
-      s1ActionDslEnabled: z.boolean().default(true),
-      nightWatchEnabled: z.boolean().default(true),
-      coinBias: z.number().finite().min(0).max(1).default(0.15),
-      safetyMarginPx: z.number().finite().min(4).max(160).default(18),
-      pauseOnPopup: z.boolean().default(true),
-      leadTimeMs: z.number().finite().min(0).max(80).default(16),
-      dodgeThresholdTtcMs: z.number().finite().min(30).max(500).default(240),
-    })
-    .prefault({}),
+  realtimeReflex: RealtimeReflexConfigSchema,
   /** Persisted Compute & Sentinel quant profile, audio runtime tier, BYO endpoints, and license consents. */
-  computeAudio: z
-    .object({
-      preferredQuant: z.enum(["Q4_K_M", "MXFP4", "NVFP4"]).default("Q4_K_M"),
-      experimentalFp4OptIn: z.boolean().default(false),
-      audioTier: z
-        .enum([
-          "apache2_mit_default",
-          "kyutai_unmute_moshi",
-          "vllm_omni_lan",
-          "sglang_llada_lan",
-          "audio2face_3d_byo",
-        ])
-        .default("apache2_mit_default"),
-      byoEndpoints: z
-        .object({
-          kyutaiMoshiUrl: z.string().max(300).default(""),
-          vllmOmniUrl: z.string().max(300).default(""),
-          sglangLladaUrl: z.string().max(300).default(""),
-          audio2Face3dUrl: z.string().max(300).default(""),
-        })
-        .prefault({}),
-      consents: z
-        .object({
-          ccBy40Accepted: z.boolean().default(false),
-          ccBy40AcceptedAtIso: z.string().nullable().default(null),
-          nvidiaOpenModelAccepted: z.boolean().default(false),
-          nvidiaOpenModelAcceptedAtIso: z.string().nullable().default(null),
-        })
-        .prefault({}),
-    })
-    .prefault({}),
+  computeAudio: ComputeAudioConfigSchema,
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
@@ -1457,37 +392,6 @@ function newConfig(): Config {
 function freshConfig(): Config {
   const config = newConfig();
   return { ...config, character: { ...config.character, wakeAliasMigrated: true } };
-}
-
-/** Shown in Settings when a setting is changed while her data is locked. */
-export const SETTINGS_LOCKED_NOTHING_SAVED = `Her settings are kept sealed in ${CONFIG_SEALED_FILE}, and her data is locked, so they could not be opened. What is shown are the built-in defaults; saving them would replace her settings. Nothing was saved. Unlock or recover her data, then change it again.`;
-
-/** Why a plain settings file is neither read nor written beside sealed settings. */
-function sealedBesideMessage(file: string): string {
-  return `The settings in ${dirname(file)} are sealed (${CONFIG_SEALED_FILE}). This tool keeps plain files and cannot open them: reading would show the built-in defaults, and saving would replace her settings at the next start. Nothing was read or saved. Use "astra config show" and "astra config set", or point ASTRA_NAVI_DATA_DIR at a folder of this tool's own.`;
-}
-
-/** Which settings failed, by name only: what a log may say of a file that is the owner's. */
-function issuePaths(error: z.ZodError): string {
-  const paths = [
-    ...new Set(error.issues.map((issue) => issue.path.join(".") || "(the whole file)")),
-  ];
-  return `not valid at ${paths.slice(0, 8).join(", ")}${paths.length > 8 ? ", ..." : ""}`;
-}
-
-/**
- * Which settings failed and why, in the schema's words. Those name types and limits, and at
- * most a listener's host; it is shown to the owner and sealed with the file, never logged.
- */
-function issueText(error: z.ZodError): string {
-  return error.issues
-    .slice(0, 8)
-    .map((issue) => `${issue.path.join(".") || "(the whole file)"}: ${issue.message}`)
-    .join("; ");
-}
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -1527,24 +431,6 @@ function checkConfigText(
   }
   const secrets = { ...(base ? collectConfigSecrets(base) : {}), ...legacySecrets };
   return { ok: true, config: mergeConfigSecrets(parsed.data, secrets).config };
-}
-
-/** How many entries of the lists in `given` are missing from `kept`, the same value once checked. */
-function droppedEntries(given: unknown, kept: unknown): number {
-  if (Array.isArray(given)) {
-    if (!Array.isArray(kept)) return 0;
-    return (
-      Math.max(0, given.length - kept.length) +
-      given.reduce<number>((sum, entry, index) => sum + droppedEntries(entry, kept[index]), 0)
-    );
-  }
-  if (isPlainObject(given) && isPlainObject(kept)) {
-    return Object.entries(given).reduce(
-      (sum, [key, entry]) => sum + droppedEntries(entry, kept[key]),
-      0,
-    );
-  }
-  return 0;
 }
 
 /** The words of a character the owner can type, at their built-in values. */
@@ -1587,41 +473,6 @@ export function holdLegacyAppliedPersona(
     },
   };
 }
-
-/**
- * MCP server entries as the hub takes them (`McpServerConfigSchema`, at most
- * `MAX_MCP_SERVERS`, ids unique), or why they will not do.
- */
-function checkMcpServers(
-  given: unknown,
-): { ok: true; servers: McpServerConfig[] } | { ok: false; why: string } {
-  if (!Array.isArray(given)) return { ok: false, why: "MCP servers must be a list." };
-  if (given.length > MAX_MCP_SERVERS) {
-    return { ok: false, why: `At most ${MAX_MCP_SERVERS} MCP servers may be configured.` };
-  }
-  const servers: McpServerConfig[] = [];
-  const ids = new Set<string>();
-  for (const [index, entry] of given.entries()) {
-    const parsed = McpServerConfigSchema.safeParse(entry);
-    if (!parsed.success) {
-      const given = (entry as { id?: unknown } | null)?.id;
-      const id = typeof given === "string" ? `"${given}"` : `#${index + 1}`;
-      return {
-        ok: false,
-        why: `MCP server ${id} is not valid: ${parsed.error.issues[0]?.message ?? "unknown problem"}`,
-      };
-    }
-    if (ids.has(parsed.data.id)) {
-      return { ok: false, why: `Two MCP servers share the id "${parsed.data.id}".` };
-    }
-    ids.add(parsed.data.id);
-    servers.push(parsed.data);
-  }
-  return { ok: true, servers };
-}
-
-/** Said when a config path or call tries to change the words she knows. */
-export const VOCABULARY_SETTINGS_ONLY = "The words she knows are changed only from Settings.";
 
 export interface RemoteConfigBacking {
   update(patch: Partial<Config>): Promise<void>;

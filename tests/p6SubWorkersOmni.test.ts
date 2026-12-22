@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -1091,11 +1091,22 @@ describe("VO-8b: Flagship Qwen3-Omni-30B-A3B-Thinker & BYO Enterprise vLLM-Omni 
     const autoUpdaterRe = /\bautoUpdater\b/;
 
     for (const rel of files) {
-      const src = readFileSync(join(REPO_ROOT, rel), "utf8");
-      expect(staticMlImport.test(src), `${rel}: zero static ML imports`).toBe(false);
-      expect(plainWriteSync.test(src), `${rel}: zero fs.writeFileSync`).toBe(false);
-      expect(unsafeHtml.test(src), `${rel}: zero unsafe HTML sinks`).toBe(false);
-      expect(autoUpdaterRe.test(src), `${rel}: zero autoUpdater`).toBe(false);
+      const siblingDir = join(REPO_ROOT, rel.replace(/\.ts$/, ""));
+      const targets = [
+        rel,
+        ...(existsSync(siblingDir)
+          ? readdirSync(siblingDir)
+              .filter((name) => name.endsWith(".ts"))
+              .map((name) => `${rel.replace(/\.ts$/, "")}/${name}`)
+          : []),
+      ];
+      for (const targetRel of targets) {
+        const src = readFileSync(join(REPO_ROOT, targetRel), "utf8");
+        expect(staticMlImport.test(src), `${targetRel}: zero static ML imports`).toBe(false);
+        expect(plainWriteSync.test(src), `${targetRel}: zero fs.writeFileSync`).toBe(false);
+        expect(unsafeHtml.test(src), `${targetRel}: zero unsafe HTML sinks`).toBe(false);
+        expect(autoUpdaterRe.test(src), `${targetRel}: zero autoUpdater`).toBe(false);
+      }
     }
   });
 });

@@ -1,9 +1,7 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { LookupAddress, LookupOptions } from "node:dns";
-import { lookup as dnsLookup } from "node:dns/promises";
 import { request as httpRequest, type ClientRequest, type IncomingMessage } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { isIP, type LookupFunction, type Socket } from "node:net";
+import type { Socket } from "node:net";
 import { connect as tlsConnect, type TLSSocket } from "node:tls";
 import {
   BluezAncsManager,
@@ -14,7 +12,6 @@ import type { CompanionSenses } from "./companionSenses.ts";
 import type { HouseholdRole } from "./household.ts";
 import {
   isStrictTailscaleIp,
-  isTailscaleMagicDnsHost,
   normalizeCertFingerprintSha256,
   requestPinnedTailscaleHttps,
   resolvePinnedTailscaleTarget,
@@ -22,7 +19,83 @@ import {
   type TailscaleLookupAllFn,
 } from "./tailscaleMesh.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
+import {
+  canonicalIpKey,
+  createAbortError,
+  isAbortError,
+  isStrictPrivateLanOrLoopbackIp,
+  raceWithAbort,
+  resolvePrivateLanTarget,
+  validateHomeAssistantEndpoint,
+} from "./ambientPresence/endpoint.ts";
+import {
+  AMBIENT_DEFAULT_HYSTERESIS_MS,
+  AMBIENT_HA_FORBIDDEN_BUNDLE_FIELDS,
+  AMBIENT_HA_REDACTION_PATTERNS,
+  AMBIENT_HA_SCENE_ID_RE,
+  AMBIENT_HA_SCENE_TURN_ON_PATH,
+  AMBIENT_HA_SECRET_KEY,
+  AMBIENT_MACRO_STATES,
+  AMBIENT_MIN_DEBOUNCE_MS,
+  clampAmbientDebounceMs,
+  clampAmbientHysteresisMs,
+  deriveAmbientMacroState,
+  redactAmbientHaSecrets,
+  validateAmbientSceneId,
+  validateAmbientSceneMap,
+} from "./ambientPresence/policy.ts";
+import type {
+  ActiveDispatchTracker,
+  AmbientAttentionState,
+  AmbientEvaluationReason,
+  AmbientEvaluationResult,
+  AmbientMacroInput,
+  AmbientMacroState,
+  AmbientPhonePresence,
+  AmbientPresenceConfig,
+  AmbientPresenceEngineOptions,
+  AmbientPresenceStatus,
+  AmbientSceneMap,
+  AmbientSignalInput,
+  HomeAssistantEndpointValidationResult,
+  HomeAssistantLookupAllFn,
+  HomeAssistantSceneDispatchResult,
+} from "./ambientPresence/types.ts";
+
+export {
+  AMBIENT_DEFAULT_HYSTERESIS_MS,
+  AMBIENT_HA_FORBIDDEN_BUNDLE_FIELDS,
+  AMBIENT_HA_REDACTION_PATTERNS,
+  AMBIENT_HA_SCENE_ID_RE,
+  AMBIENT_HA_SCENE_TURN_ON_PATH,
+  AMBIENT_HA_SECRET_KEY,
+  AMBIENT_MACRO_STATES,
+  AMBIENT_MIN_DEBOUNCE_MS,
+  clampAmbientDebounceMs,
+  clampAmbientHysteresisMs,
+  deriveAmbientMacroState,
+  isStrictPrivateLanOrLoopbackIp,
+  redactAmbientHaSecrets,
+  validateAmbientSceneId,
+  validateAmbientSceneMap,
+  validateHomeAssistantEndpoint,
+};
+export type {
+  AmbientAttentionState,
+  AmbientEvaluationReason,
+  AmbientEvaluationResult,
+  AmbientMacroInput,
+  AmbientMacroState,
+  AmbientPhonePresence,
+  AmbientPresenceConfig,
+  AmbientPresenceEngineOptions,
+  AmbientPresenceStatus,
+  AmbientSceneMap,
+  AmbientSignalInput,
+  HomeAssistantEndpointValidationResult,
+  HomeAssistantLookupAllFn,
+  HomeAssistantSceneDispatchResult,
+};
 
 /**
  * Phase 6 `C-7`: Opt-In Macro-Transition Ambient Home Assistant Engine.
@@ -42,586 +115,10 @@ import { isPrivateLanHost, parseIpv6Groups } from "./workerMesh.ts";
  *   from OS keyring (`AMBIENT_HA_SECRET_KEY`).
  */
 
-/** Hard minimum debounce interval between Home Assistant macro scene transitions (10 minutes). */
-export const AMBIENT_MIN_DEBOUNCE_MS = 10 * 60 * 1000;
-
-/** Default signal stability hysteresis window before declaring a macro transition (30 seconds). */
-export const AMBIENT_DEFAULT_HYSTERESIS_MS = 30_000;
-
-/** OS keyring / sealed-config secret path constant for `p6-integrator` (`configSecrets.ts`). */
-export const AMBIENT_HA_SECRET_KEY = "ambientPresence.homeAssistantToken" as const;
-
-/** Strict allowlist regex for Home Assistant scene entity IDs. */
-export const AMBIENT_HA_SCENE_ID_RE = /^scene\.[a-z0-9_]{1,64}$/;
-
-/** Hardcoded Home Assistant service endpoint path — never user-configurable. */
-export const AMBIENT_HA_SCENE_TURN_ON_PATH = "/api/services/scene/turn_on" as const;
-
-export const AMBIENT_MACRO_STATES = ["welcome_home", "focus", "gaming", "away"] as const;
-export type AmbientMacroState = (typeof AMBIENT_MACRO_STATES)[number];
-
-export type AmbientSceneMap = Partial<Record<AmbientMacroState, string>>;
-
-export type AmbientAttentionState = "focus" | "idle" | "active";
-export type AmbientPhonePresence = "home" | "away";
-
-/** Support-bundle forbidden field names for `p6-integrator` (`supportBundle.ts`). */
-export const AMBIENT_HA_FORBIDDEN_BUNDLE_FIELDS = [
-  "homeAssistantToken",
-  "home_assistant_token",
-  "ambientPresenceToken",
-  "ambientHaToken",
-  "homeAssistantUrl",
-  "home_assistant_url",
-] as const;
-
-const HA_JSON_FIELD_RE =
-  /("(?:ambientPresence\.)?(?:homeAssistantToken|home_assistant_token|ambientHaToken)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
-const HA_KV_FIELD_RE =
-  /\b((?:ambientPresence\.)?(?:homeAssistantToken|home_assistant_token|ambientHaToken)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,;)}\]]+)/gi;
-const HA_AUTH_BEARER_RE = /\b(Authorization\s*:\s*Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi;
-const HA_BEARER_JWT_RE =
-  /\b(Bearer\s+)eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/gi;
-const HA_BARE_JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
-
-/**
- * Linear-time redaction patterns for Home Assistant long-lived tokens, Bearer headers, and
- * `homeAssistantToken` fields — exported for `p6-integrator` to wire into `supportBundle.ts`.
- */
-export const AMBIENT_HA_REDACTION_PATTERNS: readonly RegExp[] = Object.freeze([
-  HA_JSON_FIELD_RE,
-  HA_KV_FIELD_RE,
-  HA_AUTH_BEARER_RE,
-  HA_BEARER_JWT_RE,
-  HA_BARE_JWT_RE,
-]);
-
-const HA_SECRET_REPLACEMENT = "[redacted-ha-secret]";
-
-/**
- * Redacts Home Assistant tokens, Bearer authorization headers, and `homeAssistantToken`
- * assignments from any diagnostic text or error string (pure, stateless, linear-time).
- */
-export function redactAmbientHaSecrets(
-  text: string,
-  extraTokenLiterals: readonly string[] = [],
-): string {
-  if (!text) return text;
-  let out = text;
-
-  // Apply structured capture-preserving redactions using fresh RegExp instances (stateless).
-  out = out.replace(new RegExp(HA_JSON_FIELD_RE.source, "gi"), `$1"${HA_SECRET_REPLACEMENT}"`);
-  out = out.replace(new RegExp(HA_KV_FIELD_RE.source, "gi"), `$1${HA_SECRET_REPLACEMENT}`);
-  out = out.replace(new RegExp(HA_AUTH_BEARER_RE.source, "gi"), `$1${HA_SECRET_REPLACEMENT}`);
-  out = out.replace(new RegExp(HA_BEARER_JWT_RE.source, "gi"), `$1${HA_SECRET_REPLACEMENT}`);
-  out = out.replace(new RegExp(HA_BARE_JWT_RE.source, "g"), HA_SECRET_REPLACEMENT);
-
-  for (const literal of extraTokenLiterals) {
-    const clean = literal.trim();
-    if (clean.length >= 4 && out.includes(clean)) {
-      out = out.split(clean).join(HA_SECRET_REPLACEMENT);
-    }
-  }
-  return out;
-}
-
-/** Clamps a requested debounce interval strictly to `>= AMBIENT_MIN_DEBOUNCE_MS` (10 minutes). */
-export function clampAmbientDebounceMs(requestedMs?: number): number {
-  if (typeof requestedMs !== "number" || !Number.isFinite(requestedMs)) {
-    return AMBIENT_MIN_DEBOUNCE_MS;
-  }
-  return Math.max(AMBIENT_MIN_DEBOUNCE_MS, Math.trunc(requestedMs));
-}
-
-/** Clamps a requested hysteresis stability window to a safe non-negative integer. */
-export function clampAmbientHysteresisMs(requestedMs?: number): number {
-  if (typeof requestedMs !== "number" || !Number.isFinite(requestedMs)) {
-    return AMBIENT_DEFAULT_HYSTERESIS_MS;
-  }
-  return Math.max(0, Math.min(AMBIENT_MIN_DEBOUNCE_MS, Math.trunc(requestedMs)));
-}
-
-/**
- * Strict allowlist validator for Home Assistant scene entity IDs (`/^scene\.[a-z0-9_]{1,64}$/`).
- * Rejects `lock.*`, `alarm_control_panel.*`, `switch.*`, `shell_command.*`, `script.*`,
- * path traversal, uppercase, whitespace, and arbitrary service names.
- */
-export function validateAmbientSceneId(
-  sceneId: unknown,
-): { ok: true; sceneId: string } | { ok: false; reason: string } {
-  if (typeof sceneId !== "string" || !AMBIENT_HA_SCENE_ID_RE.test(sceneId)) {
-    const preview =
-      typeof sceneId === "string"
-        ? sceneId.replace(/[\r\n]/g, " ").slice(0, 64)
-        : String(typeof sceneId);
-    return {
-      ok: false,
-      reason: `Refused Home Assistant entity "${preview}": only scene.<lowercase_snake_case> IDs matching /^scene\\.[a-z0-9_]{1,64}$/ are allowed.`,
-    };
-  }
-  return { ok: true, sceneId };
-}
-
-/** Validates an entire macro-state -> `scene.*` mapping table, failing closed on any bad entry. */
-export function validateAmbientSceneMap(
-  scenes: AmbientSceneMap,
-): { ok: true; scenes: AmbientSceneMap } | { ok: false; reason: string } {
-  const validated: AmbientSceneMap = {};
-  for (const [stateKey, rawSceneId] of Object.entries(scenes)) {
-    if (!AMBIENT_MACRO_STATES.includes(stateKey as AmbientMacroState)) {
-      return {
-        ok: false,
-        reason: `Refused unknown ambient macro state "${stateKey}".`,
-      };
-    }
-    if (rawSceneId === undefined) continue;
-    const checked = validateAmbientSceneId(rawSceneId);
-    if (!checked.ok) return checked;
-    validated[stateKey as AmbientMacroState] = checked.sceneId;
-  }
-  return { ok: true, scenes: validated };
-}
-
-/** Input payload for deterministic macro-state fusion. */
-export interface AmbientMacroInput {
-  phonePresence: AmbientPhonePresence;
-  gameActive: boolean;
-  attentionState: AmbientAttentionState;
-  ancsConnected?: boolean;
-}
-
-/**
- * Deterministic macro-state fusion with strict precedence:
- * `away` > `gaming` > `focus` > `welcome_home`.
- */
-export function deriveAmbientMacroState(input: AmbientMacroInput): AmbientMacroState {
-  if (input.phonePresence === "away") return "away";
-  if (input.gameActive) return "gaming";
-  if (input.attentionState === "focus") return "focus";
-  return "welcome_home";
-}
-
 // ---------- Strict Private-LAN / Pinned-Tailscale SSRF + 0-Byte MITM Transport ----------
-
-export type HomeAssistantLookupAllFn = TailscaleLookupAllFn;
-
-export type HomeAssistantEndpointValidationResult =
-  | {
-      ok: true;
-      mode: "tailscale";
-      protocol: "https:";
-      host: string;
-      port: number;
-      normalizedOrigin: string;
-      certSha256: string;
-    }
-  | {
-      ok: true;
-      mode: "lan";
-      protocol: "http:" | "https:";
-      host: string;
-      port: number;
-      normalizedOrigin: string;
-      certSha256: string | null;
-    }
-  | {
-      ok: false;
-      code:
-        | "invalid-url"
-        | "forbidden-url-parts"
-        | "disallowed-host"
-        | "insecure-tailscale-http"
-        | "missing-tailscale-pin"
-        | "invalid-cert-pin"
-        | "tls-pin-on-http";
-      reason: string;
-    };
-
-function isStrictRfc1918OrLoopbackIpv4(ip: string): boolean {
-  if (isIP(ip) !== 4) return false;
-  const parts = ip.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return false;
-  }
-  const [a = -1, b = -1] = parts;
-  return (
-    a === 127 ||
-    a === 10 ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168)
-  );
-}
-
-/**
- * Strictly true ONLY for loopback (`127.0.0.0/8`, `::1`), RFC1918 IPv4 (`10/8`, `172.16/12`,
- * `192.168/16`), IPv4-mapped loopback/RFC1918, or RFC 4193 IPv6 ULA (`fc00::/7`, excluding
- * Tailscale `fd7a:115c:a1e0::/48` which must take the pinned Tailscale path).
- * Explicitly rejects `169.254.0.0/16`, `fe80::/10`, `0.0.0.0`, multicast, and all public IPs.
- */
-export function isStrictPrivateLanOrLoopbackIp(ip: string): boolean {
-  const clean = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
-  if (!clean || clean.includes("%")) return false;
-  if (isStrictTailscaleIp(clean)) return false;
-  if (!isPrivateLanHost(clean)) return false;
-
-  const kind = isIP(clean);
-  if (kind === 4) {
-    return isStrictRfc1918OrLoopbackIpv4(clean);
-  }
-  if (kind === 6) {
-    const groups = parseIpv6Groups(clean);
-    if (!groups) return false;
-    const [g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0] = groups;
-    // Loopback ::1
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
-      return true;
-    }
-    // IPv4-mapped ::ffff:a.b.c.d
-    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
-      const v4 = `${(g6 >>> 8) & 0xff}.${g6 & 0xff}.${(g7 >>> 8) & 0xff}.${g7 & 0xff}`;
-      return isStrictRfc1918OrLoopbackIpv4(v4);
-    }
-    // RFC 4193 ULA fc00::/7 (excluding link-local fe80::/10 and multicast ff00::/8)
-    return (g0 & 0xfe00) === 0xfc00;
-  }
-  return false;
-}
-
-function canonicalIpKey(ip: string): string | null {
-  const clean = ip.trim().replace(/^\[|\]$/g, "").toLowerCase();
-  const kind = isIP(clean);
-  if (kind === 4) return clean;
-  if (kind === 6) {
-    const groups = parseIpv6Groups(clean);
-    if (!groups) return null;
-    return groups.map((g) => g.toString(16).padStart(4, "0")).join(":");
-  }
-  return null;
-}
-
-/**
- * Fail-closed validator for Home Assistant endpoint URLs & optional 64-hex TLS certificate pins.
- * - `*.ts.net` and Tailscale overlay IPs (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) MUST use
- *   `https://` + a valid 64-hex DER SHA-256 certificate pin (`resolvePinnedTailscaleTarget`).
- * - Local LAN/loopback hosts MUST pass `isPrivateLanHost()` and reject public/metadata/link-local
- *   hosts, embedded credentials, paths, queries, and downgraded `http://` + TLS pins.
- */
-export function validateHomeAssistantEndpoint(
-  rawUrl: string,
-  rawCertSha256?: string | null,
-): HomeAssistantEndpointValidationResult {
-  const trimmed = typeof rawUrl === "string" ? rawUrl.trim() : "";
-  if (!trimmed || trimmed.length > 1024) {
-    return {
-      ok: false,
-      code: "invalid-url",
-      reason: "Home Assistant endpoint URL must be a non-empty http:// or https:// URL.",
-    };
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return {
-      ok: false,
-      code: "invalid-url",
-      reason: "Malformed Home Assistant endpoint URL.",
-    };
-  }
-
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    return {
-      ok: false,
-      code: "invalid-url",
-      reason: `Unsupported Home Assistant URL scheme "${parsed.protocol}".`,
-    };
-  }
-
-  if (
-    parsed.username ||
-    parsed.password ||
-    parsed.search ||
-    parsed.hash ||
-    (parsed.pathname && parsed.pathname !== "/")
-  ) {
-    return {
-      ok: false,
-      code: "forbidden-url-parts",
-      reason:
-        "Home Assistant endpoint URL must contain only scheme://host[:port] with no credentials, path, query, or fragment.",
-    };
-  }
-
-  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return {
-      ok: false,
-      code: "invalid-url",
-      reason: `Home Assistant port (${port}) must be between 1 and 65535.`,
-    };
-  }
-
-  let normalizedPin: string | null = null;
-  if (rawCertSha256 !== undefined && rawCertSha256 !== null && rawCertSha256.trim() !== "") {
-    normalizedPin = normalizeCertFingerprintSha256(rawCertSha256);
-    if (!normalizedPin) {
-      return {
-        ok: false,
-        code: "invalid-cert-pin",
-        reason: "Home Assistant TLS certificate pin must be a valid 64-hex DER SHA-256 digest.",
-      };
-    }
-  }
-
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
-  const hostForOrigin = isIP(host) === 6 ? `[${host}]` : host;
-  const normalizedOrigin = `${parsed.protocol}//${hostForOrigin}:${port}`;
-
-  const isTsMagicDns = isTailscaleMagicDnsHost(host);
-  const isTsIp = isStrictTailscaleIp(host);
-  if (isTsMagicDns || isTsIp) {
-    if (parsed.protocol !== "https:") {
-      return {
-        ok: false,
-        code: "insecure-tailscale-http",
-        reason: `Refused plaintext ${parsed.protocol} Tailscale Home Assistant endpoint "${host}": pinned https:// is strictly required.`,
-      };
-    }
-    if (!normalizedPin) {
-      return {
-        ok: false,
-        code: "missing-tailscale-pin",
-        reason: `Refused Tailscale Home Assistant endpoint "${host}": a 64-hex DER SHA-256 certificate pin is strictly required.`,
-      };
-    }
-    return {
-      ok: true,
-      mode: "tailscale",
-      protocol: "https:",
-      host,
-      port,
-      normalizedOrigin,
-      certSha256: normalizedPin,
-    };
-  }
-
-  // Local LAN / loopback validation (strictly rejects public hosts, 169.254/16, fe80::/10, etc.)
-  const ipKind = isIP(host);
-  const hostAllowed =
-    ipKind === 4 || ipKind === 6
-      ? isStrictPrivateLanOrLoopbackIp(host)
-      : isPrivateLanHost(host);
-  if (!hostAllowed) {
-    return {
-      ok: false,
-      code: "disallowed-host",
-      reason: `Refused Home Assistant host "${host}": only private LAN/loopback (RFC1918, loopback, *.local) or pinned Tailscale (*.ts.net, 100.64.0.0/10, fd7a:115c:a1e0::/48) targets are permitted.`,
-    };
-  }
-
-  if (parsed.protocol === "http:" && normalizedPin) {
-    return {
-      ok: false,
-      code: "tls-pin-on-http",
-      reason: `Refused plaintext http:// Home Assistant target "${host}" with a TLS certificate pin; use https://.`,
-    };
-  }
-
-  return {
-    ok: true,
-    mode: "lan",
-    protocol: parsed.protocol,
-    host,
-    port,
-    normalizedOrigin,
-    certSha256: normalizedPin,
-  };
-}
-
-interface ResolvedLanTarget {
-  host: string;
-  port: number;
-  protocol: "http:" | "https:";
-  certSha256: string | null;
-  addresses: readonly LookupAddress[];
-  pinnedIpKeys: ReadonlySet<string>;
-  lookup: LookupFunction;
-}
-
-async function resolvePrivateLanTarget(
-  validated: Extract<HomeAssistantEndpointValidationResult, { ok: true; mode: "lan" }>,
-  lookupAll?: HomeAssistantLookupAllFn,
-): Promise<ResolvedLanTarget> {
-  const verifiedAddresses: LookupAddress[] = [];
-  const seenKeys = new Set<string>();
-  const ipKind = isIP(validated.host);
-
-  if (ipKind === 4 || ipKind === 6) {
-    if (!isStrictPrivateLanOrLoopbackIp(validated.host)) {
-      throw new Error(
-        `Refused Home Assistant IP "${validated.host}": not a private LAN or loopback address.`,
-      );
-    }
-    const key = canonicalIpKey(validated.host);
-    if (!key) throw new Error(`Invalid Home Assistant IP "${validated.host}".`);
-    seenKeys.add(key);
-    verifiedAddresses.push({ address: validated.host, family: ipKind });
-  } else {
-    const resolver: HomeAssistantLookupAllFn =
-      lookupAll ?? (async (hostname: string) => dnsLookup(hostname, { all: true, verbatim: true }));
-    const rawRecords = await resolver(validated.host);
-    if (!Array.isArray(rawRecords) || rawRecords.length === 0) {
-      throw new Error(
-        `Refused Home Assistant host "${validated.host}": DNS resolution returned no addresses.`,
-      );
-    }
-    for (const entry of rawRecords) {
-      const addr = (typeof entry === "string" ? entry : entry?.address ?? "")
-        .trim()
-        .replace(/^\[|\]$/g, "");
-      const detectedFamily = isIP(addr);
-      if (
-        (detectedFamily !== 4 && detectedFamily !== 6) ||
-        !isStrictPrivateLanOrLoopbackIp(addr)
-      ) {
-        throw new Error(
-          `Refused Home Assistant host "${validated.host}": resolved to disallowed non-private/metadata/link-local address "${addr || "unknown"}".`,
-        );
-      }
-      if (
-        typeof entry !== "string" &&
-        entry.family !== undefined &&
-        entry.family !== 0 &&
-        entry.family !== detectedFamily
-      ) {
-        throw new Error(
-          `Refused Home Assistant host "${validated.host}": mismatched DNS family (${entry.family}) for "${addr}".`,
-        );
-      }
-      const key = canonicalIpKey(addr);
-      if (!key || seenKeys.has(key)) continue;
-      seenKeys.add(key);
-      verifiedAddresses.push({ address: addr, family: detectedFamily });
-    }
-    if (verifiedAddresses.length === 0) {
-      throw new Error(
-        `Refused Home Assistant host "${validated.host}": no valid private LAN/loopback addresses found.`,
-      );
-    }
-  }
-
-  const host = validated.host;
-  const pinnedLookup: LookupFunction = (
-    requestedHost: string,
-    options: LookupOptions,
-    callback: (
-      err: NodeJS.ErrnoException | null,
-      address: string | LookupAddress[],
-      family?: number,
-    ) => void,
-  ): void => {
-    const cleanReq = requestedHost.trim().replace(/^\[|\]$/g, "").replace(/\.$/, "").toLowerCase();
-    if (cleanReq !== host) {
-      const err = Object.assign(
-        new Error(`Pinned LAN lookup refused mismatched hostname "${requestedHost}".`),
-        { code: "ENOTFOUND" },
-      ) as NodeJS.ErrnoException;
-      queueMicrotask(() => callback(err, ""));
-      return;
-    }
-    const reqFamily = options?.family;
-    const candidates =
-      reqFamily === 4 || reqFamily === 6
-        ? verifiedAddresses.filter((entry) => entry.family === reqFamily)
-        : verifiedAddresses;
-    if (candidates.length === 0) {
-      const err = Object.assign(
-        new Error(`Pinned LAN lookup found no IPv${String(reqFamily)} address for "${host}".`),
-        { code: "ENOTFOUND" },
-      ) as NodeJS.ErrnoException;
-      queueMicrotask(() => callback(err, ""));
-      return;
-    }
-    if (options?.all) {
-      const list = candidates.map((entry) => ({ address: entry.address, family: entry.family }));
-      queueMicrotask(() => callback(null, list));
-      return;
-    }
-    const chosen = candidates[0];
-    if (!chosen) {
-      const err = Object.assign(new Error(`No pinned LAN address for "${host}".`), {
-        code: "ENOTFOUND",
-      }) as NodeJS.ErrnoException;
-      queueMicrotask(() => callback(err, ""));
-      return;
-    }
-    queueMicrotask(() => callback(null, chosen.address, chosen.family));
-  };
-
-  return {
-    host,
-    port: validated.port,
-    protocol: validated.protocol,
-    certSha256: validated.certSha256,
-    addresses: Object.freeze(verifiedAddresses),
-    pinnedIpKeys: seenKeys,
-    lookup: pinnedLookup,
-  };
-}
-
-export interface HomeAssistantSceneDispatchResult {
-  statusCode: number;
-  sceneId: string;
-  endpointMode: "tailscale" | "lan";
-  remoteAddress: string;
-  certSha256?: string;
-}
-
-interface ActiveDispatchTracker {
-  registerRequest(req: ClientRequest): () => void;
-  registerSocket(socket: Socket): () => void;
-}
 
 const DEFAULT_HA_REQUEST_TIMEOUT_MS = 8_000;
 const MAX_HA_RESPONSE_BYTES = 128 * 1024;
-
-function createAbortError(message = "Home Assistant scene dispatch aborted."): Error {
-  return Object.assign(new Error(message), { name: "AbortError", code: "ABORT_ERR" });
-}
-
-function isAbortError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return (
-    error.name === "AbortError" ||
-    (error as NodeJS.ErrnoException).code === "ABORT_ERR" ||
-    error.message.includes("aborted")
-  );
-}
-
-async function raceWithAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    promise.catch(() => undefined);
-    throw createAbortError();
-  }
-  let onAbort: (() => void) | null = null;
-  const abortPromise = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      promise.catch(() => undefined);
-      reject(createAbortError());
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  abortPromise.catch(() => undefined);
-  try {
-    return await Promise.race([promise, abortPromise]);
-  } finally {
-    if (onAbort) {
-      signal.removeEventListener("abort", onAbort);
-      onAbort = null;
-    }
-  }
-}
 
 async function dispatchHomeAssistantSceneTurnOn(params: {
   endpointUrl: string;
@@ -1016,108 +513,6 @@ async function dispatchHomeAssistantSceneTurnOn(params: {
 }
 
 // ---------- Macro-Transition Ambient Presence Engine ----------
-
-export type AmbientSignalInput =
-  | {
-      kind: "mood_turn";
-      mood: string;
-      actorRole?: HouseholdRole | string;
-      role?: HouseholdRole | string;
-    }
-  | ({
-      kind?: "macro";
-      actorRole?: HouseholdRole | string;
-      role?: HouseholdRole | string;
-    } & AmbientMacroInput);
-
-export type AmbientEvaluationReason =
-  | "triggered"
-  | "mood-strobing-forbidden"
-  | "disabled"
-  | "hands-off"
-  | "locked"
-  | "owner-only"
-  | "unchanged"
-  | "hysteresis-pending"
-  | "debounced"
-  | "dispatch-in-flight"
-  | "scene-not-mapped"
-  | "invalid-scene"
-  | "invalid-endpoint"
-  | "missing-token"
-  | "dispatch-failed";
-
-export interface AmbientEvaluationResult {
-  triggered: boolean;
-  reason: AmbientEvaluationReason;
-  targetState?: AmbientMacroState;
-  currentState: AmbientMacroState | null;
-  sceneId?: string;
-  remainingHysteresisMs?: number;
-  remainingDebounceMs?: number;
-  statusCode?: number;
-  endpointMode?: "tailscale" | "lan";
-  aborted?: boolean;
-  error?: string;
-  at: number;
-}
-
-export interface AmbientPresenceConfig {
-  /** Strictly opt-in; defaults to `false`. */
-  enabled?: boolean;
-  /** Home Assistant base URL (private LAN/loopback or pinned Tailscale). */
-  homeAssistantUrl?: string;
-  /** Optional (mandatory for Tailscale) 64-hex DER SHA-256 TLS certificate pin. */
-  certSha256?: string | null;
-  /** Macro-state to `scene.*` allowlist mapping. */
-  scenes?: AmbientSceneMap;
-  /** Debounce interval between scene transitions (clamped strictly to `>= 10 min`). */
-  debounceMs?: number;
-  /** Signal stability hysteresis window before declaring a transition (default `30 s`). */
-  hysteresisMs?: number;
-  /** HTTP request timeout in milliseconds (default `8000 ms`). */
-  requestTimeoutMs?: number;
-}
-
-export interface AmbientPresenceEngineOptions extends AmbientPresenceConfig {
-  /**
-   * Async OS keyring token provider (key: `AMBIENT_HA_SECRET_KEY`).
-   * Token is NEVER stored in config objects, NEVER logged, and NEVER written to disk.
-   */
-  getToken?: () => Promise<string | null>;
-  /** Injectable deterministic clock (defaults to `Date.now`). */
-  now?: () => number;
-  /** Initial fail-closed `handsOff` state (default `false`). */
-  handsOff?: boolean;
-  /** Initial fail-closed vault/session `locked` state (default `false`). */
-  locked?: boolean;
-  /** Injectable DNS resolver for deterministic SSRF/rebinding verification. */
-  lookupAll?: HomeAssistantLookupAllFn;
-  /** Optional custom TLS socket dialer forwarded to `requestPinnedTailscaleHttps` in tests. */
-  tailscaleCreateConnection?: (options: PinnedTailscaleConnectOptions) => TLSSocket;
-  onTransition?: (result: AmbientEvaluationResult) => void;
-}
-
-export interface AmbientPresenceStatus {
-  enabled: boolean;
-  handsOff: boolean;
-  locked: boolean;
-  paused: boolean;
-  currentState: AmbientMacroState | null;
-  pendingTransition: {
-    targetState: AmbientMacroState;
-    sinceMs: number;
-  } | null;
-  debounceMs: number;
-  hysteresisMs: number;
-  lastTriggeredAtMs: number | null;
-  lastAncsConnected: boolean | null;
-  mappedStates: AmbientMacroState[];
-  endpointConfigured: boolean;
-  endpointMode: "tailscale" | "lan" | null;
-  inFlightDispatches: number;
-  secretKey: typeof AMBIENT_HA_SECRET_KEY;
-}
 
 /**
  * Opt-in, owner-only, macro-transition-only Ambient Home Assistant scene engine.
