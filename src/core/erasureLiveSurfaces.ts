@@ -1,9 +1,17 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { CLOCK_MARK } from "./clock.ts";
+import { EARLIER_MARK } from "./compaction.ts";
+import { RAPPORT_MARK } from "./companionState.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { INTERRUPTION_MARK } from "./interruptionRecord.ts";
 import { compileErasureTokenMatcher } from "./memory/policy.ts";
+import { AWAY_MARK, EVENT_MARK, FORM_MARK, NOTES_MARK, VOICE_MARK } from "./persona.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { SHARED_GROUND_MARK } from "./sharedGroundLedger.ts";
+import { TONE_MARK } from "./voice/expressiveAudio.ts";
+import { SCREEN_MARK } from "./watch.ts";
 
 /**
  * Leaf helpers for previewing and purging live/sealed owner surfaces during
@@ -93,12 +101,102 @@ function splitGenericExchanges<T extends { type?: string }>(
   return { leading, exchanges };
 }
 
-function stringifyEntry(entry: unknown): string {
-  try {
-    return JSON.stringify(entry) ?? "";
-  } catch {
-    return "";
+const HISTORY_NODE_TYPES = new Set([
+  "user",
+  "model",
+  "system",
+  "functionCall",
+  "segment",
+  "thought",
+]);
+
+const CONTEXT_PULSE_MARK_PREFIX = "[context-pulse]";
+
+const DROP_ENTIRE_LINE_MARKS = [
+  CLOCK_MARK,
+  FORM_MARK,
+  RAPPORT_MARK,
+  TONE_MARK,
+  NOTES_MARK,
+  INTERRUPTION_MARK,
+  CONTEXT_PULSE_MARK_PREFIX,
+  SHARED_GROUND_MARK,
+  EARLIER_MARK,
+  "[Verified Outcome Ledger",
+] as const;
+
+const STRIP_PREFIX_MARKS = [VOICE_MARK, EVENT_MARK, AWAY_MARK, SCREEN_MARK] as const;
+
+const RAPPORT_JOKE_RE =
+  /Optional callback if it fits naturally \(at most once today\): "([^"]+)"/;
+
+/** Removes app-injected side-mark banner/directive lines while preserving user and payload text. */
+export function stripAppSideMarkLines(text: string): string {
+  if (!text.includes("[")) return text;
+  const out: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trimStart();
+    if (DROP_ENTIRE_LINE_MARKS.some((m) => trimmed.startsWith(m))) {
+      if (trimmed.startsWith(RAPPORT_MARK)) {
+        const jokeMatch = RAPPORT_JOKE_RE.exec(trimmed);
+        if (jokeMatch?.[1]) out.push(jokeMatch[1]);
+      }
+      continue;
+    }
+    let kept = line;
+    for (const prefix of STRIP_PREFIX_MARKS) {
+      if (trimmed.startsWith(prefix)) {
+        kept = trimmed.slice(prefix.length).trimStart();
+        break;
+      }
+    }
+    out.push(kept);
   }
+  return out.join("\n");
+}
+
+function collectDecodedStrings(
+  value: unknown,
+  out: string[],
+  stripMarks: boolean,
+  seen: Set<object>,
+): void {
+  if (typeof value === "string") {
+    out.push(stripMarks ? stripAppSideMarkLines(value) : value);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      collectDecodedStrings(entry, out, stripMarks, seen);
+    }
+    return;
+  }
+  const rec = value as Record<string, unknown>;
+  const isUserItem = rec["type"] === "user";
+  for (const [key, entry] of Object.entries(rec)) {
+    if (key === "type" && typeof entry === "string" && HISTORY_NODE_TYPES.has(entry)) {
+      continue;
+    }
+    const stripHere = stripMarks && isUserItem && key === "text";
+    collectDecodedStrings(entry, out, stripHere, seen);
+  }
+}
+
+/**
+ * Extracts decoded message text from a conversation exchange so newline-prefixed terms
+ * match across real `\n` boundaries and app-injected side-mark banners never trigger
+ * false-positive deletions.
+ */
+export function extractErasureSearchTextFromExchange(exchange: readonly unknown[]): string {
+  const parts: string[] = [];
+  const seen = new Set<object>();
+  for (const item of exchange) {
+    collectDecodedStrings(item, parts, true, seen);
+  }
+  return parts.join("\n");
 }
 
 async function operateSealedConversationFile(
@@ -169,7 +267,7 @@ async function operateSealedConversationFile(
 
   for (let i = 0; i < exchanges.length; i += 1) {
     const ex = exchanges[i] ?? [];
-    const hay = stringifyEntry(ex);
+    const hay = extractErasureSearchTextFromExchange(ex);
     if (matcher.matches(hay)) {
       matched += 1;
       if (excerpts.length < 5) {
@@ -177,7 +275,7 @@ async function operateSealedConversationFile(
         excerpts.push({
           surface: "conversation",
           id: `conv:${i}`,
-          snippet: redactSnippet(userText),
+          snippet: redactSnippet(stripAppSideMarkLines(userText)),
         });
       }
     } else {

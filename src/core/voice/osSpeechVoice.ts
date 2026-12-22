@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, rm } from "node:fs/promises";
@@ -22,8 +22,278 @@ const LINUX_ESPEAK_CANDIDATES = [
 
 const MACOS_SAY_BINARY = "/usr/bin/say" as const;
 const DEFAULT_SYNTH_TIMEOUT_MS = 10_000;
+const WIN_SAPI_COLD_START_TIMEOUT_MS = 30_000;
+const WIN_SAPI_IDLE_STOP_MS = 60_000;
 const MAX_WAV_BUFFER_BYTES = 16 * 1024 * 1024;
+const MAX_WORKER_LINE_BYTES = 24 * 1024 * 1024;
 const STREAM_CHUNK_MS = 20;
+
+const PS_SAPI_WORKER_SCRIPT = [
+  "$ErrorActionPreference = 'Stop';",
+  "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false);",
+  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
+  "Add-Type -AssemblyName System.Speech;",
+  "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;",
+  "try {",
+  "  while ($null -ne ($line = [Console]::In.ReadLine())) {",
+  "    if ([string]::IsNullOrWhiteSpace($line)) { continue }",
+  "    $req = $line | ConvertFrom-Json;",
+  "    try {",
+  "      $s.Rate = [int]$req.rate;",
+  "      $ms = New-Object System.IO.MemoryStream;",
+  "      try {",
+  "        $s.SetOutputToWaveStream($ms);",
+  "        $t = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String([string]$req.textB64));",
+  "        $s.Speak($t);",
+  "        $s.SetOutputToNull();",
+  "        $out = @{ id = [string]$req.id; ok = $true; wavB64 = [System.Convert]::ToBase64String($ms.ToArray()) } | ConvertTo-Json -Compress;",
+  "      } finally { $ms.Dispose(); }",
+  "    } catch {",
+  "      $out = @{ id = [string]$req.id; ok = $false; error = [string]$_.Exception.Message } | ConvertTo-Json -Compress;",
+  "    }",
+  "    [Console]::Out.WriteLine($out);",
+  "    [Console]::Out.Flush();",
+  "  }",
+  "} finally { $s.Dispose(); }",
+].join(" ");
+
+export type OsSpeechSpawnFn = (
+  file: string,
+  args: readonly string[],
+) => ChildProcessWithoutNullStreams;
+
+function defaultSpawnWorker(
+  file: string,
+  args: readonly string[],
+): ChildProcessWithoutNullStreams {
+  return spawn(file, [...args], {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+}
+
+interface PendingSapiRequest {
+  readonly id: string;
+  readonly resolve: (wav: Buffer) => void;
+  readonly reject: (err: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+class WinSapiWorker {
+  private readonly binaryPath: string;
+  private readonly spawnImpl: OsSpeechSpawnFn;
+  private readonly steadyTimeoutMs: number;
+  private readonly coldStartTimeoutMs: number;
+  private child: ChildProcessWithoutNullStreams | null = null;
+  private ready = false;
+  private stdoutBuf = "";
+  private stderrTail = "";
+  private pending: PendingSapiRequest | null = null;
+  private queue: Promise<unknown> = Promise.resolve();
+  private idleTimer: NodeJS.Timeout | null = null;
+  private disposed = false;
+
+  constructor(options: {
+    binaryPath: string;
+    spawnImpl: OsSpeechSpawnFn;
+    steadyTimeoutMs: number;
+    coldStartTimeoutMs?: number;
+  }) {
+    this.binaryPath = options.binaryPath;
+    this.spawnImpl = options.spawnImpl;
+    this.steadyTimeoutMs = options.steadyTimeoutMs;
+    this.coldStartTimeoutMs = Math.max(
+      options.steadyTimeoutMs,
+      options.coldStartTimeoutMs ?? WIN_SAPI_COLD_START_TIMEOUT_MS,
+    );
+  }
+
+  synthesize(textB64: string, sapiRate: number): Promise<Buffer> {
+    if (this.disposed) {
+      return Promise.reject(new Error("OsSpeechVoice has been disposed."));
+    }
+    const run = this.queue.then(
+      () => this.sendOne(textB64, sapiRate),
+      () => this.sendOne(textB64, sapiRate),
+    );
+    this.queue = run.catch(() => undefined);
+    return run;
+  }
+
+  stop(): void {
+    this.clearIdleTimer();
+    const proc = this.child;
+    this.child = null;
+    this.ready = false;
+    this.stdoutBuf = "";
+    this.stderrTail = "";
+    if (this.pending) {
+      const req = this.pending;
+      this.pending = null;
+      clearTimeout(req.timer);
+      req.reject(new Error("Windows SAPI worker stopped."));
+    }
+    if (proc) {
+      try {
+        proc.stdin.end();
+      } catch {
+        // Ignore already-closed stdin.
+      }
+      try {
+        proc.kill();
+      } catch {
+        // Ignore already-exited worker.
+      }
+      proc.unref?.();
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.stop();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private armIdleTimer(): void {
+    this.clearIdleTimer();
+    if (this.disposed || !this.child) return;
+    this.idleTimer = setTimeout(() => {
+      if (!this.pending) this.stop();
+    }, WIN_SAPI_IDLE_STOP_MS);
+    this.idleTimer.unref?.();
+  }
+
+  private ensureStarted(): ChildProcessWithoutNullStreams {
+    if (this.child) return this.child;
+    const proc = this.spawnImpl(this.binaryPath, [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      PS_SAPI_WORKER_SCRIPT,
+    ]);
+    this.child = proc;
+    this.ready = false;
+    this.stdoutBuf = "";
+    this.stderrTail = "";
+    proc.stdout.setEncoding("utf8");
+    proc.stderr.setEncoding("utf8");
+    proc.stdout.on("data", (chunk: string) => {
+      if (this.child !== proc) return;
+      this.handleStdout(chunk);
+    });
+    proc.stderr.on("data", (chunk: string) => {
+      if (this.child !== proc) return;
+      this.stderrTail = (this.stderrTail + chunk).slice(-512);
+    });
+    proc.stdin.on("error", () => {
+      // Handled by exit/close path.
+    });
+    proc.on("error", (err: Error) => {
+      if (this.child !== proc) return;
+      this.failAndReset(new Error(`Windows SAPI worker failed to start: ${err.message}`));
+    });
+    proc.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.child !== proc) return;
+      const tail = this.stderrTail.trim();
+      const why = tail ? `: ${tail}` : ` (code=${code ?? "null"}, signal=${signal ?? "none"})`;
+      this.failAndReset(new Error(`Windows SAPI worker exited${why}`));
+    });
+    return proc;
+  }
+
+  private failAndReset(err: Error): void {
+    this.clearIdleTimer();
+    const proc = this.child;
+    this.child = null;
+    this.ready = false;
+    this.stdoutBuf = "";
+    this.stderrTail = "";
+    const req = this.pending;
+    this.pending = null;
+    if (req) {
+      clearTimeout(req.timer);
+      req.reject(err);
+    }
+    if (proc) {
+      try {
+        proc.kill();
+      } catch {
+        // Ignore already-exited worker.
+      }
+      proc.unref?.();
+    }
+  }
+
+  private handleStdout(chunk: string): void {
+    this.stdoutBuf += chunk;
+    if (this.stdoutBuf.length > MAX_WORKER_LINE_BYTES) {
+      this.failAndReset(new Error("Windows SAPI worker output exceeded buffer limit."));
+      return;
+    }
+    while (true) {
+      const nl = this.stdoutBuf.indexOf("\n");
+      if (nl < 0) break;
+      const rawLine = this.stdoutBuf.slice(0, nl).replace(/^\uFEFF/, "").replace(/\r$/, "").trim();
+      this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
+      if (!rawLine || !this.pending) continue;
+      let parsed: { id?: unknown; ok?: unknown; wavB64?: unknown; error?: unknown };
+      try {
+        parsed = JSON.parse(rawLine) as typeof parsed;
+      } catch (err) {
+        this.failAndReset(
+          new Error(`Windows SAPI worker returned invalid JSON: ${(err as Error).message}`),
+        );
+        return;
+      }
+      if (parsed.id !== this.pending.id) continue;
+      const req = this.pending;
+      this.pending = null;
+      clearTimeout(req.timer);
+      this.ready = true;
+      this.armIdleTimer();
+      if (parsed.ok === true && typeof parsed.wavB64 === "string") {
+        req.resolve(Buffer.from(parsed.wavB64, "base64"));
+      } else {
+        const msg =
+          typeof parsed.error === "string" && parsed.error.trim()
+            ? parsed.error.trim()
+            : "Windows SAPI synthesis failed.";
+        req.reject(new Error(msg));
+      }
+    }
+  }
+
+  private sendOne(textB64: string, sapiRate: number): Promise<Buffer> {
+    if (this.disposed) {
+      return Promise.reject(new Error("OsSpeechVoice has been disposed."));
+    }
+    this.clearIdleTimer();
+    const proc = this.ensureStarted();
+    const id = randomUUID();
+    const timeoutMs = this.ready ? this.steadyTimeoutMs : this.coldStartTimeoutMs;
+    return new Promise<Buffer>((resolvePromise, rejectPromise) => {
+      const timer = setTimeout(() => {
+        if (this.pending?.id === id) {
+          this.failAndReset(new Error(`Windows SAPI synthesis timed out after ${timeoutMs}ms.`));
+        }
+      }, timeoutMs);
+      timer.unref?.();
+      this.pending = { id, resolve: resolvePromise, reject: rejectPromise, timer };
+      const line = `${JSON.stringify({ id, rate: sapiRate, textB64 })}\n`;
+      proc.stdin.write(line, "utf8", (err) => {
+        if (err && this.pending?.id === id) {
+          this.failAndReset(new Error(`Failed to write to Windows SAPI worker: ${err.message}`));
+        }
+      });
+    });
+  }
+}
 
 export interface OsSpeechExecResult {
   readonly stdout: Buffer;
@@ -200,7 +470,9 @@ export interface OsSpeechVoiceOptions {
   readonly provider?: DetectedOsSpeechProvider | null;
   readonly speed?: number;
   readonly timeoutMs?: number;
+  readonly coldStartTimeoutMs?: number;
   readonly execImpl?: OsSpeechExecFn;
+  readonly spawnImpl?: OsSpeechSpawnFn;
 }
 
 /**
@@ -219,6 +491,8 @@ export class OsSpeechVoice implements VoiceBackend {
   private readonly speed: number;
   private readonly timeoutMs: number;
   private readonly execImpl: OsSpeechExecFn;
+  private readonly usesCustomExec: boolean;
+  private readonly winWorker: WinSapiWorker | null;
   private disposed = false;
 
   constructor(options: OsSpeechVoiceOptions = {}) {
@@ -236,7 +510,17 @@ export class OsSpeechVoice implements VoiceBackend {
       1_000,
       Math.min(30_000, Math.trunc(options.timeoutMs ?? DEFAULT_SYNTH_TIMEOUT_MS)),
     );
+    this.usesCustomExec = options.execImpl !== undefined;
     this.execImpl = options.execImpl ?? defaultExecBuffer;
+    this.winWorker =
+      detected.platform === "win32" && !this.usesCustomExec
+        ? new WinSapiWorker({
+            binaryPath: detected.binaryPath,
+            spawnImpl: options.spawnImpl ?? defaultSpawnWorker,
+            steadyTimeoutMs: this.timeoutMs,
+            coldStartTimeoutMs: options.coldStartTimeoutMs,
+          })
+        : null;
   }
 
   static detect(options?: {
@@ -261,11 +545,13 @@ export class OsSpeechVoice implements VoiceBackend {
   }
 
   rest(): Promise<void> {
+    this.winWorker?.stop();
     return Promise.resolve();
   }
 
   dispose(): Promise<void> {
     this.disposed = true;
+    this.winWorker?.dispose();
     return Promise.resolve();
   }
 
@@ -320,6 +606,10 @@ export class OsSpeechVoice implements VoiceBackend {
     // Windows SAPI via System.Speech.Synthesis.SpeechSynthesizer (UTF-8 Base64 text, zero interpolation).
     const textB64 = Buffer.from(clean, "utf8").toString("base64");
     const sapiRate = Math.max(-5, Math.min(5, Math.round((rateScale - 1.0) * 6)));
+    if (this.winWorker) {
+      const wavBytes = await this.winWorker.synthesize(textB64, sapiRate);
+      return decodePcm16WavBuffer(wavBytes);
+    }
     const psScript = [
       "Add-Type -AssemblyName System.Speech;",
       "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;",

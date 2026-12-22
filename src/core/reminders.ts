@@ -28,6 +28,7 @@ const FileSchema = z.object({
  * after the computer sleeps, because timers do not count the time spent asleep.
  */
 const CHECK_EVERY_MS = 30_000;
+const LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000, 5_000, 10_000, 30_000] as const;
 
 export interface WhenInput {
   /** "in 20 minutes": minutes from now. */
@@ -207,10 +208,14 @@ export class ReminderStore {
   private reminders: Reminder[] = [];
   private dailyTimes = new Map<string, string>();
   private timer: NodeJS.Timeout | null = null;
+  private retryTimer: NodeJS.Timeout | null = null;
+  private retryAttempt = 0;
+  private loadDeferred = false;
   private writeChain: Promise<void> = Promise.resolve();
   private started = false;
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
+  private readonly loadRetryDelaysMs: readonly number[];
 
   constructor(
     file: string,
@@ -221,6 +226,8 @@ export class ReminderStore {
       now?: () => number;
       /** The save seam, for tests; nothing in src passes it. */
       write?: (payload: string) => Promise<void>;
+      /** Bounded backoff schedule for retrying transient startup lock errors. */
+      loadRetryDelaysMs?: readonly number[];
     } = {},
   ) {
     this.file = file;
@@ -229,6 +236,7 @@ export class ReminderStore {
     // Read Date.now at each call, not once here, so a clock faked after construction still counts.
     this.nowMs = options.now ?? (() => Date.now());
     this.write = options.write ?? ((payload) => this.writeFile(payload));
+    this.loadRetryDelaysMs = options.loadRetryDelaysMs ?? LOAD_RETRY_DELAYS_MS;
   }
 
   /** The store's clock, for a caller that settles a time against it. */
@@ -243,6 +251,9 @@ export class ReminderStore {
       this.loadPromise = this.loadFromDisk()
         .then(() => {
           this.loaded = true;
+          this.loadDeferred = false;
+          this.retryAttempt = 0;
+          this.clearRetryTimer();
         })
         .finally(() => {
           this.loadPromise = null;
@@ -289,6 +300,7 @@ export class ReminderStore {
     } catch (error) {
       if (error instanceof KeyUnavailableError || isTransientSealedReadError(error)) {
         // Keep `loaded = false` so callers retry once the lock clears instead of overwriting with empty state.
+        this.loadDeferred = true;
         console.warn("[reminders] saved reminders temporarily unreadable; will retry.", error);
         throw error;
       }
@@ -304,6 +316,10 @@ export class ReminderStore {
       console.warn("[reminders] initial load deferred after transient error:", error);
     }
     this.started = true;
+    if (!this.loaded && this.loadDeferred) {
+      this.scheduleLoadRetry();
+      return;
+    }
     this.schedule();
   }
 
@@ -311,6 +327,48 @@ export class ReminderStore {
     this.started = false;
     if (this.timer) clearTimeout(this.timer);
     this.timer = null;
+    this.clearRetryTimer();
+  }
+
+  dispose(): void {
+    this.stop();
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  private scheduleLoadRetry(): void {
+    this.clearRetryTimer();
+    if (!this.started || this.loaded) return;
+    const delay = this.loadRetryDelaysMs[this.retryAttempt];
+    if (delay === undefined) {
+      console.warn(
+        "[reminders] stopped automatic retries after transient lock failures; will retry on next action.",
+      );
+      return;
+    }
+    this.retryAttempt += 1;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.retryDeferredLoad();
+    }, delay);
+    this.retryTimer.unref?.();
+  }
+
+  private async retryDeferredLoad(): Promise<void> {
+    if (!this.started || this.loaded) return;
+    try {
+      await this.ensureLoaded();
+    } catch {
+      if (this.started && !this.loaded) {
+        this.scheduleLoadRetry();
+      }
+      return;
+    }
+    if (!this.started) return;
+    this.fire();
   }
 
   /** Waits for any in-flight disk persistence triggered by firing or updates to settle. */
