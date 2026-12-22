@@ -266,6 +266,7 @@ export interface SettingsView {
   pastExchanges: number;
   notes: number;
   doNotDisturb: boolean;
+  presenceLockOnAway?: boolean;
   morningBriefing: boolean;
   startAtLogin: boolean;
   idleUnloadMinutes: number;
@@ -956,6 +957,7 @@ export interface SettingsPatch {
   handsOff?: boolean;
   keepConversations?: boolean;
   doNotDisturb?: boolean;
+  presenceLockOnAway?: boolean;
   morningBriefing?: boolean;
   startAtLogin?: boolean;
   idleUnloadMinutes?: number;

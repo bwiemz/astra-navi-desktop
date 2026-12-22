@@ -1139,6 +1139,8 @@ export const ConfigSchema = z.object({
     .prefault({}),
   /** Opt-in passive OS context episodes (`S-2b`): strictly local-only and OFF by default. */
   passiveEpisodes: z.boolean().default(false),
+  /** Opt-in auto-lock when paired phone presence transitions to `away` (OFF by default). */
+  presenceLockOnAway: z.boolean().default(false),
   /** Optional local quiet hours suppressing proactive nudges (`S-3`). */
   quietHours: z
     .object({

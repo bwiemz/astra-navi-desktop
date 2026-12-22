@@ -161,6 +161,7 @@ export const FORBIDDEN_BUNDLE_FIELDS = [
   // Passive episodes & episodic graph / context pulse (strictly local-only).
   "passiveEpisodes",
   "passive_episodes",
+  "presenceLockOnAway",
   "episodes",
   "episodicGraph",
   "contextPulse",

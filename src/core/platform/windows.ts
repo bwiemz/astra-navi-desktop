@@ -64,7 +64,22 @@ export function parseWin32WindowsJson(raw: string): DesktopLayout {
     });
   }
 
-  return { windows, width, height };
+  const originX =
+    typeof parsed["originX"] === "number" && Number.isFinite(parsed["originX"])
+      ? parsed["originX"]
+      : undefined;
+  const originY =
+    typeof parsed["originY"] === "number" && Number.isFinite(parsed["originY"])
+      ? parsed["originY"]
+      : undefined;
+
+  return {
+    windows,
+    width,
+    height,
+    ...(originX !== undefined ? { originX } : {}),
+    ...(originY !== undefined ? { originY } : {}),
+  };
 }
 
 /** Validates UI Automation (UIA) control JSON produced by `win_hands.ps1 controls`. */
