@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -55,6 +55,8 @@ const BWRAP_CANDIDATES: readonly string[] = [
 
 export type BuildFixSandboxBackend =
   | "linux-bwrap-unshare-net"
+  | "macos-seatbelt-sandbox-exec"
+  | "unsandboxed-direct"
   | "windows-appcontainer-jobobject-spec"
   | "macos-seatbelt-spec";
 
@@ -107,7 +109,8 @@ export interface BuildFixTestReceipt {
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
   readonly sandboxBackend: BuildFixSandboxBackend;
-  readonly networkDisabled: true;
+  readonly networkDisabled: boolean;
+  readonly sandboxEnforced?: boolean;
   readonly completedAt: string;
 }
 
@@ -180,6 +183,13 @@ export interface RunBuildFixInCowOptions {
   readonly maxMemoryMb?: number;
   readonly bwrapBinaryPath?: string;
   readonly requireLinuxBwrap?: boolean;
+  /** Optional explicit macOS `/usr/bin/sandbox-exec` path (defaults to `/usr/bin/sandbox-exec`). */
+  readonly sandboxExecBinaryPath?: string;
+  /**
+   * Explicit opt-in for unsandboxed execution when no OS network sandbox launcher is available
+   * (Windows, or macOS without `sandbox-exec`). When false/omitted, execution fails closed.
+   */
+  readonly allowUnsandboxedFallback?: boolean;
   readonly signal?: AbortSignal;
   readonly processTracker?: BuildFixProcessTracker;
 }
@@ -296,6 +306,7 @@ function runSafeGit(
   args: readonly string[],
   cwd: string,
   timeoutMs = 15_000,
+  extraEnv?: Record<string, string>,
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
     execFile(
@@ -303,7 +314,7 @@ function runSafeGit(
       [...SAFE_GIT_ARGS, ...args],
       {
         cwd,
-        env: withGitSafetySettings(process.env),
+        env: { ...withGitSafetySettings(process.env), ...(extraEnv ?? {}) },
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
         encoding: "utf8",
@@ -573,30 +584,34 @@ function killProcessGroupSync(child: ChildProcess, detached: boolean): void {
   }
 }
 
-async function runSandboxedCowCommand(params: {
-  workerId: string;
+export interface CowCommandExecutionPlan {
+  readonly spawnBin: string;
+  readonly spawnArgs: string[];
+  readonly sandboxBackend: BuildFixSandboxBackend;
+  readonly networkDisabled: boolean;
+  readonly sandboxEnforced: boolean;
+}
+
+/**
+ * Pure platform-aware execution plan resolver for CoW `build_fix` commands.
+ * Fails closed whenever kernel network isolation is unavailable unless the caller
+ * explicitly sets `allowUnsandboxedFallback: true` (in which case receipts truthfully
+ * report `networkDisabled: false` and `sandboxEnforced: false`).
+ */
+export function resolveCowCommandExecutionPlan(params: {
+  platform: NodeJS.Platform;
   worktreePath: string;
+  hostRepoPath: string;
   command: string;
   args: readonly string[];
-  timeoutMs: number;
   bwrapBinaryPath: string | null;
-  requireLinuxBwrap: boolean;
-  signal?: AbortSignal;
-  processTracker?: BuildFixProcessTracker;
-}): Promise<BuildFixTestReceipt> {
-  const startedMs = performance.now();
-  const clampedTimeout = Math.max(
-    100,
-    Math.min(BUILD_FIX_MAX_TIMEOUT_MS, Math.trunc(params.timeoutMs)),
-  );
-
-  let spawnBin: string;
-  let spawnArgs: string[];
-  let sandboxBackend: BuildFixSandboxBackend;
-
-  if (process.platform === "linux") {
+  sandboxExecBinaryPath?: string | null;
+  requireLinuxBwrap?: boolean;
+  allowUnsandboxedFallback?: boolean;
+}): CowCommandExecutionPlan {
+  if (params.platform === "linux") {
     if (!params.bwrapBinaryPath) {
-      if (params.requireLinuxBwrap) {
+      if (params.requireLinuxBwrap !== false) {
         throw new Error(
           "Refused build_fix execution: verified Linux /usr/bin/bwrap binary is required for --unshare-net micro-sandbox confinement.",
         );
@@ -608,17 +623,92 @@ async function runSandboxedCowCommand(params: {
       command: params.command,
       args: params.args,
     });
-    spawnBin = params.bwrapBinaryPath;
-    spawnArgs = built.args;
-    sandboxBackend = "linux-bwrap-unshare-net";
-  } else {
-    sandboxBackend =
-      process.platform === "win32"
-        ? "windows-appcontainer-jobobject-spec"
-        : "macos-seatbelt-spec";
-    spawnBin = params.command;
-    spawnArgs = [...params.args];
+    return {
+      spawnBin: params.bwrapBinaryPath,
+      spawnArgs: built.args,
+      sandboxBackend: "linux-bwrap-unshare-net",
+      networkDisabled: true,
+      sandboxEnforced: true,
+    };
   }
+
+  if (params.platform === "darwin") {
+    const seatbeltBin = params.sandboxExecBinaryPath ?? (isExecutableFile("/usr/bin/sandbox-exec") ? "/usr/bin/sandbox-exec" : null);
+    if (seatbeltBin) {
+      const profile = buildMacOsSeatbeltProfile({
+        worktreePath: params.worktreePath,
+        hostRepoPath: params.hostRepoPath,
+      });
+      return {
+        spawnBin: seatbeltBin,
+        spawnArgs: ["-p", profile.sbplProfile, "--", params.command, ...params.args],
+        sandboxBackend: "macos-seatbelt-sandbox-exec",
+        networkDisabled: true,
+        sandboxEnforced: true,
+      };
+    }
+    if (params.allowUnsandboxedFallback === true) {
+      return {
+        spawnBin: params.command,
+        spawnArgs: [...params.args],
+        sandboxBackend: "unsandboxed-direct",
+        networkDisabled: false,
+        sandboxEnforced: false,
+      };
+    }
+    throw new Error(
+      "Refused build_fix execution on macOS: /usr/bin/sandbox-exec is unavailable for Seatbelt network confinement. Pass allowUnsandboxedFallback: true only when unsandboxed host execution is explicitly accepted.",
+    );
+  }
+
+  if (params.allowUnsandboxedFallback === true) {
+    return {
+      spawnBin: params.command,
+      spawnArgs: [...params.args],
+      sandboxBackend: "unsandboxed-direct",
+      networkDisabled: false,
+      sandboxEnforced: false,
+    };
+  }
+  throw new Error(
+    `Refused build_fix execution on ${params.platform}: OS network sandbox launcher is not implemented in this build; pass allowUnsandboxedFallback: true only when unsandboxed host execution is explicitly accepted.`,
+  );
+}
+
+async function runSandboxedCowCommand(params: {
+  workerId: string;
+  worktreePath: string;
+  hostRepoPath: string;
+  command: string;
+  args: readonly string[];
+  timeoutMs: number;
+  bwrapBinaryPath: string | null;
+  sandboxExecBinaryPath?: string;
+  requireLinuxBwrap: boolean;
+  allowUnsandboxedFallback?: boolean;
+  signal?: AbortSignal;
+  processTracker?: BuildFixProcessTracker;
+}): Promise<BuildFixTestReceipt> {
+  const startedMs = performance.now();
+  const clampedTimeout = Math.max(
+    100,
+    Math.min(BUILD_FIX_MAX_TIMEOUT_MS, Math.trunc(params.timeoutMs)),
+  );
+
+  const plan = resolveCowCommandExecutionPlan({
+    platform: process.platform,
+    worktreePath: params.worktreePath,
+    hostRepoPath: params.hostRepoPath,
+    command: params.command,
+    args: params.args,
+    bwrapBinaryPath: params.bwrapBinaryPath,
+    ...(params.sandboxExecBinaryPath ? { sandboxExecBinaryPath: params.sandboxExecBinaryPath } : {}),
+    requireLinuxBwrap: params.requireLinuxBwrap,
+    ...(params.allowUnsandboxedFallback !== undefined
+      ? { allowUnsandboxedFallback: params.allowUnsandboxedFallback }
+      : {}),
+  });
+  const { spawnBin, spawnArgs, sandboxBackend, networkDisabled, sandboxEnforced } = plan;
 
   if (params.signal?.aborted) {
     return {
@@ -635,7 +725,8 @@ async function runSandboxedCowCommand(params: {
       stdoutExcerpt: "",
       stderrExcerpt: "Aborted before execution",
       sandboxBackend,
-      networkDisabled: true,
+      networkDisabled,
+      sandboxEnforced,
       completedAt: new Date().toISOString(),
     };
   }
@@ -716,7 +807,8 @@ async function runSandboxedCowCommand(params: {
         stdoutExcerpt: cleanOut.slice(0, BUILD_FIX_MAX_OUTPUT_EXCERPT_CHARS),
         stderrExcerpt: cleanErr.slice(0, BUILD_FIX_MAX_OUTPUT_EXCERPT_CHARS),
         sandboxBackend,
-        networkDisabled: true,
+        networkDisabled,
+        sandboxEnforced,
         completedAt: new Date().toISOString(),
       });
     };
@@ -761,7 +853,6 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
   const statusRes = await runSafeGit(["status", "--porcelain=v1", "-uall", "-z"], worktreePath);
   const rawModeRes = await runSafeGit(["diff", "--raw", "--no-renames", "HEAD"], worktreePath);
   const changedFilesSet = new Set<string>();
-  const untrackedFiles: string[] = [];
   const securityViolations: string[] = [];
 
   for (const rawLine of rawModeRes.stdout.split("\n")) {
@@ -803,9 +894,6 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
       );
     }
     changedFilesSet.add(relPath);
-    if (code === "??") {
-      untrackedFiles.push(relPath);
-    }
   }
 
   // Inspect EVERY changed/untracked path in the worktree for symlinks at any segment!
@@ -821,18 +909,29 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
     }
   }
 
-  const trackedDiffRes = await runSafeGit(["diff", "--no-ext-diff", "--binary", "HEAD"], worktreePath);
-  let combined = trackedDiffRes.stdout;
-
-  if (DIFF_SYMLINK_MODE_RE.test(combined)) {
-    securityViolations.push(
-      "Refused CoW unified diff containing symlink (120000) or gitlink (160000) file mode.",
-    );
+  // Build lossless git-native patches (binary PNGs, 0-byte empty files, +x executable modes)
+  // via a temporary GIT_INDEX_FILE so the CoW worktree's own index stays untouched.
+  const safeTrackedDeleted: string[] = [];
+  const safeStagePaths: string[] = [];
+  const codeByPath = new Map<string, string>();
+  for (let i = 0; i < statusEntries.length; i += 1) {
+    const entry = statusEntries[i] ?? "";
+    if (!entry || entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    const relPath = entry.slice(3);
+    if (code.startsWith("R") || code.startsWith("C")) {
+      i += 1;
+    }
+    if (!relPath || relPath === ".git") continue;
+    codeByPath.set(relPath, code);
   }
-
-  // Format untracked new files as standard unified diff patches so `git apply` applies them cleanly!
-  for (const relPath of untrackedFiles.sort()) {
+  for (const relPath of [...changedFilesSet].sort()) {
     if (hasForbiddenControlSegment(relPath)) continue;
+    const code = codeByPath.get(relPath) ?? "";
+    if (code.includes("D") && !existsSync(join(worktreePath, relPath))) {
+      safeTrackedDeleted.push(relPath);
+      continue;
+    }
     const abs = join(worktreePath, relPath);
     const st = await lstat(abs).catch(() => null);
     if (!st) continue;
@@ -841,23 +940,57 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
       continue;
     }
     if (!st.isFile()) continue;
-    const raw = await readFile(abs, "utf8");
-    const hasTrailingNl = raw.endsWith("\n");
-    const lines = raw.length === 0 ? [] : (hasTrailingNl ? raw.slice(0, -1) : raw).split("\n");
-    const patchLines = [
-      `diff --git a/${relPath} b/${relPath}`,
-      "new file mode 100644",
-      "--- /dev/null",
-      `+++ b/${relPath}`,
-      `@@ -0,0 +1,${lines.length} @@`,
-      ...lines.map((l) => `+${l}`),
-      ...(lines.length > 0 && !hasTrailingNl ? ["\\ No newline at end of file"] : []),
-      "",
-    ];
-    if (combined.length > 0 && !combined.endsWith("\n")) {
-      combined += "\n";
+    safeStagePaths.push(relPath);
+  }
+
+  let combined: string;
+  const tempIndexDir = await mkdtemp(join(tmpdir(), "astra-cow-idx-"));
+  const tempIndexPath = join(tempIndexDir, "index");
+  const idxEnv = { GIT_INDEX_FILE: tempIndexPath };
+  try {
+    await runSafeGit(["read-tree", "HEAD"], worktreePath, 15_000, idxEnv);
+    for (let i = 0; i < safeTrackedDeleted.length; i += 64) {
+      const batch = safeTrackedDeleted.slice(i, i + 64);
+      await runSafeGit(["rm", "--cached", "--ignore-unmatch", "--", ...batch], worktreePath, 15_000, idxEnv);
     }
-    combined += patchLines.join("\n");
+    for (let i = 0; i < safeStagePaths.length; i += 64) {
+      const batch = safeStagePaths.slice(i, i + 64);
+      await runSafeGit(["add", "--", ...batch], worktreePath, 15_000, idxEnv);
+    }
+    const cachedRaw = await runSafeGit(
+      ["diff", "--cached", "--raw", "--no-renames", "HEAD"],
+      worktreePath,
+      15_000,
+      idxEnv,
+    );
+    for (const rawLine of cachedRaw.stdout.split("\n")) {
+      const trimmed = rawLine.trim();
+      if (!trimmed.startsWith(":")) continue;
+      const [metaPart = "", pathPart = ""] = trimmed.split("\t");
+      const tokens = metaPart.slice(1).split(" ");
+      const oldMode = tokens[0] ?? "";
+      const newMode = tokens[1] ?? "";
+      if (oldMode === "120000" || newMode === "120000" || oldMode === "160000" || newMode === "160000") {
+        securityViolations.push(
+          `Refused symlink/gitlink mode (${oldMode}->${newMode}) in CoW diff for "${pathPart || "unknown"}".`,
+        );
+      }
+    }
+    const cachedDiff = await runSafeGit(
+      ["diff", "--cached", "--no-ext-diff", "--binary", "--no-renames", "HEAD"],
+      worktreePath,
+      15_000,
+      idxEnv,
+    );
+    combined = cachedDiff.stdout;
+  } finally {
+    await rm(tempIndexDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  if (DIFF_SYMLINK_MODE_RE.test(combined)) {
+    securityViolations.push(
+      "Refused CoW unified diff containing symlink (120000) or gitlink (160000) file mode.",
+    );
   }
 
   let truncated = false;
@@ -958,11 +1091,16 @@ export class BuildFixCowRegistry {
         buildReceipt = await runSandboxedCowCommand({
           workerId: options.workerId,
           worktreePath,
+          hostRepoPath: gitTop,
           command: options.command.command,
           args: options.command.args ?? [],
           timeoutMs: options.command.timeoutMs ?? options.timeoutMs ?? BUILD_FIX_DEFAULT_TIMEOUT_MS,
           bwrapBinaryPath,
+          ...(options.sandboxExecBinaryPath ? { sandboxExecBinaryPath: options.sandboxExecBinaryPath } : {}),
           requireLinuxBwrap,
+          ...(options.allowUnsandboxedFallback !== undefined
+            ? { allowUnsandboxedFallback: options.allowUnsandboxedFallback }
+            : {}),
           signal: options.signal,
           processTracker: options.processTracker,
         });
@@ -975,11 +1113,16 @@ export class BuildFixCowRegistry {
         testReceipt = await runSandboxedCowCommand({
           workerId: options.workerId,
           worktreePath,
+          hostRepoPath: gitTop,
           command: testSpec.command,
           args: testSpec.args ?? [],
           timeoutMs: testSpec.timeoutMs ?? options.timeoutMs ?? BUILD_FIX_DEFAULT_TIMEOUT_MS,
           bwrapBinaryPath,
+          ...(options.sandboxExecBinaryPath ? { sandboxExecBinaryPath: options.sandboxExecBinaryPath } : {}),
           requireLinuxBwrap,
+          ...(options.allowUnsandboxedFallback !== undefined
+            ? { allowUnsandboxedFallback: options.allowUnsandboxedFallback }
+            : {}),
           signal: options.signal,
           processTracker: options.processTracker,
         });
@@ -990,11 +1133,16 @@ export class BuildFixCowRegistry {
         testReceipt = await runSandboxedCowCommand({
           workerId: options.workerId,
           worktreePath,
+          hostRepoPath: gitTop,
           command: process.execPath,
           args: ["-e", "process.stdout.write('cow-sandbox-verified')"],
           timeoutMs: options.timeoutMs ?? 5_000,
           bwrapBinaryPath,
+          ...(options.sandboxExecBinaryPath ? { sandboxExecBinaryPath: options.sandboxExecBinaryPath } : {}),
           requireLinuxBwrap,
+          ...(options.allowUnsandboxedFallback !== undefined
+            ? { allowUnsandboxedFallback: options.allowUnsandboxedFallback }
+            : {}),
           signal: options.signal,
           processTracker: options.processTracker,
         });

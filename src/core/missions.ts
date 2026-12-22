@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
+import { mkdir, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   buildSnapshotCapturedEvent,
   type SnapshotCapturedEvent,
@@ -819,7 +820,18 @@ export class MissionControl {
           repoPath: baseCwd,
           ...(startOptions.baseRef ? { baseRef: startOptions.baseRef } : {}),
         });
-        execCwd = wt.worktreePath;
+        const realBase = await realpath(resolve(baseCwd)).catch(() => resolve(baseCwd));
+        const realRepo = await realpath(wt.repoRoot).catch(() => resolve(wt.repoRoot));
+        const relSub = relative(realRepo, realBase);
+        if (relSub && !relSub.startsWith("..") && !isAbsolute(relSub)) {
+          const subPath = join(wt.worktreePath, relSub);
+          if (!existsSync(subPath)) {
+            await mkdir(subPath, { recursive: true });
+          }
+          execCwd = subPath;
+        } else {
+          execCwd = wt.worktreePath;
+        }
         mission.isolationMode = "worktree";
         mission.worktree = {
           worktreePath: wt.worktreePath,

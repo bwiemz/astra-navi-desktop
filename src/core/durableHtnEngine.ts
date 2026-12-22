@@ -817,6 +817,31 @@ export class DurableHtnEngine {
       return this.suspendForConstraintViolation(missionId, nextNode.node_id, preExecViolation);
     }
 
+    if (
+      missionConstraints.unparsedNegativeClauses.length > 0 &&
+      nextNode.approval_status !== "approved" &&
+      (isMutatingHtnNode({
+        nodeId: nextNode.node_id,
+        title: nextNode.title,
+        capability: nextNode.capability,
+        estimatedDurationMs: nextNode.estimated_duration_ms,
+        irreversibleGate: nextNode.irreversible_gate === 1,
+        scopedInputs: parsedNodeScopedInputs,
+      }) ||
+        nextNode.capability === "build_fix" ||
+        nextNode.capability === "CodeAct")
+    ) {
+      const at = this.now();
+      db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ? WHERE mission_id = ? AND node_id = ?").run(
+        `Mission goal includes restriction(s) that could not be enforced automatically (${missionConstraints.unparsedNegativeClauses.join("; ")}). Confirm "${nextNode.title}" before executing.`,
+        missionId,
+        nextNode.node_id,
+      );
+      db.prepare("UPDATE missions SET state = 'AWAITING_USER_APPROVAL', updated_at_ms = ? WHERE mission_id = ?").run(at, missionId);
+      await this.persist();
+      return { missionId, state: "AWAITING_USER_APPROVAL", executedNodeId: nextNode.node_id, outcome: "awaiting_user_approval", message: `Node "${nextNode.node_id}" parked in AWAITING_USER_APPROVAL (unparsed goal constraint requires owner confirmation).`, mission: this.buildMissionView(missionId) };
+    }
+
     if (envelope.payload.irreversibilitySuspendGates && nextNode.irreversible_gate === 1 && nextNode.approval_status !== "approved") {
       const at = this.now();
       db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ? WHERE mission_id = ? AND node_id = ?").run(

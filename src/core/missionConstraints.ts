@@ -22,6 +22,7 @@ export interface MissionNegativeConstraints {
   readonly forbiddenCommandKinds: readonly string[];
   readonly preserveExistingLines: boolean;
   readonly rawClauses: readonly string[];
+  readonly unparsedNegativeClauses: readonly string[];
 }
 
 export interface ConstraintCheckResult {
@@ -55,7 +56,51 @@ export const BACKTICK_COMMAND_RE = /`([^`\n]{2,240})`/g;
 
 export const PRONOUN_FILE_REF_RE = /\b(?:it|its|that\s+file|this\s+file|the\s+file|them|those\s+files)\b/i;
 
-const READ_ONLY_GOAL_RE = /\bread[\s-]+only\b|\bno\s+(?:edits?|writes?|modifications?|changes?)\b/i;
+const NO_WRITES_GOAL_RE = /\bno\s+(?:edits?|writes?|modifications?|changes?)\b/i;
+
+const DOUBLE_NEGATIVE_REMINDER_RE =
+  /^(?:please\s+)?(?:do\s+not|don't|dont|never|must\s+not|mustn't|should\s+not|shouldn't)\s+(?:forget|fail|neglect|omit|miss|skip)\b/i;
+
+const READ_ONLY_FEATURE_VERB_RE =
+  /\b(?:add|adding|implement|implementing|create|creating|build|building|support|supporting|enable|enabling|introduce|introducing|design|designing|test|testing|document|documenting|fix|fixing|expose|exposing|toggle|toggling|wire|wiring|render|rendering)\s+(?:a\s+|an\s+|the\s+|optional\s+|new\s+)?read[\s-]+only\b/gi;
+
+const READ_ONLY_EXEC_CONTEXT_RE =
+  /\b(?:in|as|strictly|keep(?:\s+this|\s+it)?|stay(?:\s+in)?|operate(?:\s+in)?|run(?:\s+in)?)\s+(?:a\s+)?read[\s-]+only\b|\bread[\s-]+only\s+(?:audit|inspection|check|pass|mission|task|analysis|review|summary|scan|session|run)\b|\(\s*read[\s-]+only\s*\)|^read[\s-]+only\b|,\s*read[\s-]+only\b|read[\s-]+only\s*:/i;
+
+const READ_ONLY_FEATURE_NOUN_RE =
+  /\bread[\s-]+only\s+(?:mode|view|viewer|toggle|switch|flag|option|button|state|badge|indicator|ui|panel|screen|tab|field|property|attribute|role|user|account|permission|endpoint|api|preview)\b/gi;
+
+function isReadOnlyExecutionGoal(goal: string): boolean {
+  if (!/\bread[\s-]+only\b/i.test(goal)) return false;
+  if (READ_ONLY_EXEC_CONTEXT_RE.test(goal.trim())) return true;
+  const withoutFeatureVerbs = goal.replace(READ_ONLY_FEATURE_VERB_RE, " ");
+  const withoutFeatureNouns = withoutFeatureVerbs.replace(READ_ONLY_FEATURE_NOUN_RE, " ");
+  return /\bread[\s-]+only\b/i.test(withoutFeatureNouns);
+}
+
+const FOLDER_STOPWORDS = new Set([
+  "current", "root", "parent", "working", "project", "workspace", "same", "whole", "entire",
+  "other", "any", "all", "a", "an", "the", "my", "our", "this", "that", "local", "existing",
+  "source", "output", "target", "new", "old", "empty", "hidden", "sub", "main", "top", "base",
+  "each", "every", "some", "no", "one", "two",
+]);
+
+const DOTFILE_PATH_RE =
+  /(?:^|[\s"'`(])((?:[a-zA-Z0-9_.-]+\/)*\.[a-zA-Z][a-zA-Z0-9._-]{0,60})(?=$|[\s"'`),;:!?])/g;
+
+const FOLDER_SUFFIX_RE =
+  /\b([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*)\/?\s+(?:folder|directory|dir|sub[\s-]?folder|sub[\s-]?directory)\b/gi;
+
+const FOLDER_PREFIX_RE =
+  /\b(?:folder|directory|dir)\s+[`"']?([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*)\/?[`"']?(?=$|[\s"'`),;:!?])/gi;
+
+const TRAILING_SLASH_DIR_RE =
+  /(?:^|[\s"'`(])([a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*)\/(?=$|[\s"'`),;:!?])/g;
+
+const MULTI_SEG_PATH_RE =
+  /(?:^|[\s"'`(])([a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*)(?=$|[\s"'`),;:!?])/g;
+
+const QUOTED_SINGLE_TARGET_RE = /[`"']([a-zA-Z0-9_.-]{1,64})[`"']/g;
 
 const OFFLINE_OR_NO_NETWORK_GOAL_RE =
   /\boffline[\s-]+only\b|\bno\s+(?:web|network|internet)(?:\s+(?:search|access|calls?|requests?))?\b/i;
@@ -166,6 +211,12 @@ function normalizePathForMatch(rawPath: string, workspaceRoot?: string): {
   return { rel: normalized, base: basename(normalized) };
 }
 
+function stripTrailingSlashes(raw: string): string {
+  let end = raw.length;
+  while (end > 0 && raw.charCodeAt(end - 1) === 47) end -= 1;
+  return end === raw.length ? raw : raw.slice(0, end);
+}
+
 function pathMatchesForbidden(
   candidatePath: string,
   forbiddenList: readonly string[],
@@ -174,13 +225,86 @@ function pathMatchesForbidden(
   const { rel, base } = normalizePathForMatch(candidatePath, workspaceRoot);
   if (!rel) return null;
   for (const rawForbidden of forbiddenList) {
-    const f = rawForbidden.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+    const f = stripTrailingSlashes(rawForbidden.trim().replace(/\\/g, "/").replace(/^\.\//, "")).toLowerCase();
     if (!f) continue;
     if (rel === f) return rawForbidden;
     if (!f.includes("/") && base === f) return rawForbidden;
     if (rel.endsWith(`/${f}`)) return rawForbidden;
+    if (rel.startsWith(`${f}/`)) return rawForbidden;
+    if (!f.includes("/") && rel.includes(`/${f}/`)) return rawForbidden;
   }
   return null;
+}
+
+function extractMentionedDotfilesAndFolders(text: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string): void => {
+    const cleaned = stripTrailingSlashes(raw.trim());
+    if (!cleaned || cleaned === "." || cleaned === "..") return;
+    if (cleaned.startsWith("http:") || cleaned.startsWith("https:")) return;
+    const safe = sanitizeRelativeWorkspacePath(cleaned);
+    if (!safe) return;
+    const key = safe.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(safe);
+  };
+
+  DOTFILE_PATH_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = DOTFILE_PATH_RE.exec(text)) !== null) {
+    if (m[1]) push(m[1]);
+  }
+  FOLDER_SUFFIX_RE.lastIndex = 0;
+  while ((m = FOLDER_SUFFIX_RE.exec(text)) !== null) {
+    const tok = m[1]?.trim() ?? "";
+    if (!tok) continue;
+    if (!tok.includes("/") && FOLDER_STOPWORDS.has(tok.toLowerCase())) continue;
+    push(tok);
+  }
+  FOLDER_PREFIX_RE.lastIndex = 0;
+  while ((m = FOLDER_PREFIX_RE.exec(text)) !== null) {
+    const tok = m[1]?.trim() ?? "";
+    if (!tok) continue;
+    if (!tok.includes("/") && FOLDER_STOPWORDS.has(tok.toLowerCase())) continue;
+    push(tok);
+  }
+  TRAILING_SLASH_DIR_RE.lastIndex = 0;
+  while ((m = TRAILING_SLASH_DIR_RE.exec(text)) !== null) {
+    if (m[1]) push(m[1]);
+  }
+  MULTI_SEG_PATH_RE.lastIndex = 0;
+  while ((m = MULTI_SEG_PATH_RE.exec(text)) !== null) {
+    const tok = m[1]?.trim() ?? "";
+    if (tok && !/\s/.test(tok)) push(tok);
+  }
+  return out;
+}
+
+function extractMentionedTargets(text: string, allowQuotedSingle = false): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (item: string): void => {
+    const key = item.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(item);
+    }
+  };
+  for (const f of extractMentionedFiles(text)) add(f);
+  for (const d of extractMentionedDotfilesAndFolders(text)) add(d);
+  if (allowQuotedSingle && out.length === 0) {
+    QUOTED_SINGLE_TARGET_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = QUOTED_SINGLE_TARGET_RE.exec(text)) !== null) {
+      const tok = m[1]?.trim() ?? "";
+      if (tok && !FOLDER_STOPWORDS.has(tok.toLowerCase()) && !KNOWN_CMD_PREFIX_RE.test(tok)) {
+        add(tok);
+      }
+    }
+  }
+  return out;
 }
 
 export function extractMentionedFiles(text: string): string[] {
@@ -439,6 +563,7 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
 
 export function isNegativeClause(clause: string): boolean {
   const trimmed = clause.trim();
+  if (DOUBLE_NEGATIVE_REMINDER_RE.test(trimmed)) return false;
   return (
     NEGATIVE_LEAD_RE.test(trimmed) ||
     LEAVE_UNTOUCHED_RE.test(trimmed) ||
@@ -542,19 +667,22 @@ function extractForbiddenCommandPhrases(clause: string): {
 export function extractMissionConstraints(goal: string): MissionNegativeConstraints {
   const detailedSegments = splitGoalSegmentsDetailed(goal);
   const rawClauses: string[] = [];
+  const unparsedNegativeClauses: string[] = [];
   const forbiddenWritePaths: string[] = [];
   const forbiddenDeletePaths: string[] = [];
   const forbiddenCommands: string[] = [];
   const forbiddenCommandKinds: string[] = [];
 
-  let readOnly = READ_ONLY_GOAL_RE.test(goal);
+  const noWritesGoal = NO_WRITES_GOAL_RE.test(goal);
+  const readOnlyGoal = isReadOnlyExecutionGoal(goal);
+  let readOnly = readOnlyGoal || noWritesGoal;
   let forbidAllWrites = readOnly;
   let forbidAllDeletes = readOnly;
   let forbidAllCommands = false;
   let forbidNetwork = OFFLINE_OR_NO_NETWORK_GOAL_RE.test(goal);
   let preserveExistingLines = false;
 
-  if (/\bread[\s-]+only\b/i.test(goal)) {
+  if (readOnlyGoal) {
     readOnly = true;
     forbidAllWrites = true;
     forbidAllDeletes = true;
@@ -564,6 +692,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   }
   if (OFFLINE_OR_NO_NETWORK_GOAL_RE.test(goal)) {
     forbidNetwork = true;
+    addUnique(forbiddenCommandKinds, "network");
   }
 
   let lastMentionedFiles: string[] = [];
@@ -577,8 +706,10 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     const item = detailedSegments[i];
     if (!item) continue;
     const seg = item.text;
-    const mentioned = extractMentionedFiles(seg);
     const isSelfNeg: boolean = isNegativeClause(seg);
+    const mentioned = isSelfNeg
+      ? extractMentionedTargets(seg, true)
+      : extractMentionedTargets(seg, false);
     // A brand-new `do not ...` clause resets flags inherited from a prior comma-separated negative clause.
     const inheritsNeg: boolean = hasActiveNeg && item.commaContinuation && !isSelfNeg;
     const inheritedWrite: boolean = inheritsNeg && activeNegWrite;
@@ -598,6 +729,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     }
 
     addUnique(rawClauses, seg);
+    const beforeState = `${forbidAllWrites}|${forbidAllDeletes}|${forbidAllCommands}|${forbidNetwork}|${forbiddenWritePaths.length}|${forbiddenDeletePaths.length}|${forbiddenCommands.length}|${forbiddenCommandKinds.length}`;
 
     // Partial-edit preservation ("without removing existing lines") must NOT ban editing the target file.
     if (!inheritsNeg && mentioned.length === 0 && PRESERVE_PARTIAL_RE.test(seg) && !ALL_FILES_QUANTIFIER_RE.test(seg)) {
@@ -619,7 +751,14 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     // "leave <file> untouched / unchanged / byte-identical"
     const leaveMatch = LEAVE_UNTOUCHED_RE.exec(seg);
     if (leaveMatch) {
-      const targetFiles = mentioned.length > 0 ? mentioned : (PRONOUN_FILE_REF_RE.test(leaveMatch[1] ?? "") ? lastMentionedFiles : []);
+      const targetFiles =
+        mentioned.length > 0
+          ? mentioned
+          : extractMentionedTargets(leaveMatch[1] ?? "", true).length > 0
+            ? extractMentionedTargets(leaveMatch[1] ?? "", true)
+            : PRONOUN_FILE_REF_RE.test(leaveMatch[1] ?? "")
+              ? lastMentionedFiles
+              : [];
       if (targetFiles.length > 0) {
         for (const f of targetFiles) {
           addUnique(forbiddenWritePaths, f);
@@ -628,6 +767,8 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
       } else if (ALL_FILES_QUANTIFIER_RE.test(leaveMatch[1] ?? "")) {
         forbidAllWrites = true;
         forbidAllDeletes = true;
+      } else if (!/^offline|^read/i.test(seg)) {
+        addUnique(unparsedNegativeClauses, seg);
       }
       hasActiveNeg = true;
       activeNegWrite = true;
@@ -699,6 +840,17 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     }
 
     if (mentioned.length > 0) lastMentionedFiles = mentioned;
+
+    const afterState = `${forbidAllWrites}|${forbidAllDeletes}|${forbidAllCommands}|${forbidNetwork}|${forbiddenWritePaths.length}|${forbiddenDeletePaths.length}|${forbiddenCommands.length}|${forbiddenCommandKinds.length}`;
+    if (
+      isSelfNeg &&
+      afterState === beforeState &&
+      !/^read[\s-]+only\b/i.test(seg) &&
+      !/^offline[\s-]+only\b/i.test(seg) &&
+      !OFFLINE_OR_NO_NETWORK_GOAL_RE.test(seg)
+    ) {
+      addUnique(unparsedNegativeClauses, seg);
+    }
   }
 
   return {
@@ -713,6 +865,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     forbiddenCommandKinds,
     preserveExistingLines,
     rawClauses,
+    unparsedNegativeClauses,
   };
 }
 
@@ -814,7 +967,64 @@ function matchesCommandKind(normSubCmd: string, kind: string): boolean {
     case "unreal":
       return /^(?:unrealbuildtool|ubt|unrealeditor|unrealeditor-cmd|runuat|uat|unrealpak|build\.sh|build\.bat)\b/.test(normSubCmd);
     case "network":
-      return /^(?:curl|wget|fetch|http|ssh|scp|rsync|nc|ncat|web_search|read_web_page)\b/.test(normSubCmd);
+      if (
+        /^(?:curl|wget|fetch|http|ssh|scp|rsync|nc|ncat|telnet|ftp|sftp|dig|nslookup|host|ping|web_search|read_web_page)\b/.test(
+          normSubCmd,
+        )
+      ) {
+        return true;
+      }
+      if (/^git\s+(?:clone|fetch|pull|push|ls-remote|submodule\s+update)\b/.test(normSubCmd)) {
+        return true;
+      }
+      if (
+        /^npm\s+(?:i|install|ci|add|update|up|upgrade|audit|outdated|publish|search|view|info|ping)\b/.test(
+          normSubCmd,
+        ) &&
+        !/\s--offline\b/.test(normSubCmd)
+      ) {
+        return true;
+      }
+      if (/^npx\b/.test(normSubCmd) && !/\s--(?:no-install|offline)\b/.test(normSubCmd)) {
+        return true;
+      }
+      if (
+        /^pnpm\s+(?:i|install|add|up|update|dlx|audit|publish)\b/.test(normSubCmd) &&
+        !/\s--offline\b/.test(normSubCmd)
+      ) {
+        return true;
+      }
+      if (
+        /^yarn\s+(?:add|install|up|upgrade|dlx|npm)\b/.test(normSubCmd) &&
+        !/\s--offline\b/.test(normSubCmd)
+      ) {
+        return true;
+      }
+      if (
+        /^pip3?\s+(?:install|download|search)\b/.test(normSubCmd) &&
+        !/\s--no-index\b/.test(normSubCmd)
+      ) {
+        return true;
+      }
+      if (/^uv\s+(?:pip\s+install|add|sync)\b/.test(normSubCmd) && !/\s--offline\b/.test(normSubCmd)) {
+        return true;
+      }
+      if (
+        /^(?:cargo\s+(?:install|add|update|fetch|publish)|go\s+(?:get|install)|dotnet\s+(?:restore|add\s+package)|gem\s+install|composer\s+(?:install|require|update)|apt(?:-get)?\s+(?:update|install)|brew\s+(?:install|update|upgrade))\b/.test(
+          normSubCmd,
+        ) &&
+        !/\s--offline\b/.test(normSubCmd)
+      ) {
+        return true;
+      }
+      if (
+        /\b(?:fetch\s*\(|https?\.request|https?\.get|urllib\.request|requests\.(?:get|post|put|delete|head|request)|aiohttp)\b/.test(
+          normSubCmd,
+        )
+      ) {
+        return true;
+      }
+      return false;
     case "scripts":
       return true;
     default:
@@ -834,17 +1044,84 @@ function commandMutatesForbiddenPath(
   if (!isMutatingShellOp) return null;
 
   for (const forbidden of forbiddenPaths) {
-    const f = forbidden.trim().replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
+    const f = stripTrailingSlashes(forbidden.trim().replace(/\\/g, "/").replace(/^\.\//, "")).toLowerCase();
     if (!f) continue;
     const escaped = f.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const targetRe = new RegExp(`(?:^|[\\s"'=\`/\\\\])${escaped}(?=$|[\\s"'\\),;:|&>])`, "i");
+    const targetRe = new RegExp(`(?:^|[\\s"'=\`/\\\\])${escaped}(?=$|[\\s"'\\),;:|&>/\\\\])`, "i");
     if (targetRe.test(lower)) return forbidden;
     if (workspaceRoot) {
       const { base } = normalizePathForMatch(f, workspaceRoot);
       if (base && base !== f) {
         const baseEsc = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const baseRe = new RegExp(`(?:^|[\\s"'=\`/\\\\])${baseEsc}(?=$|[\\s"'\\),;:|&>])`, "i");
+        const baseRe = new RegExp(`(?:^|[\\s"'=\`/\\\\])${baseEsc}(?=$|[\\s"'\\),;:|&>/\\\\])`, "i");
         if (baseRe.test(lower)) return forbidden;
+      }
+    }
+  }
+  return null;
+}
+
+function globTokenToRegex(glob: string): RegExp {
+  const norm = stripTrailingSlashes(glob.trim().replace(/\\/g, "/").replace(/^\.\//, "")).toLowerCase();
+  let src = "^";
+  for (let i = 0; i < norm.length; i += 1) {
+    const ch = norm[i] ?? "";
+    if (ch === "*") {
+      src += ".*";
+    } else if (ch === "?") {
+      src += "[^/]";
+    } else if (".+^${}()|[]\\".includes(ch)) {
+      src += `\\${ch}`;
+    } else {
+      src += ch;
+    }
+  }
+  src += "$";
+  return new RegExp(src, "i");
+}
+
+function commandWideDeleteThreatensForbidden(
+  subCmd: string,
+  forbiddenPaths: readonly string[],
+  forbidAllDeletes: boolean,
+  forbidAllWrites: boolean,
+): string | null {
+  const hasAnyProtection = forbidAllDeletes || forbidAllWrites || forbiddenPaths.length > 0;
+  if (!hasAnyProtection) return null;
+  const norm = normalizeCommandToken(subCmd);
+  if (
+    /^git\s+(?:clean\b.*-[a-z]*[fdx]|reset\s+--hard|checkout\s+--\s+\.|restore\s+(?:--[^\s]+\s+)*\.)/.test(
+      norm,
+    ) ||
+    /\bfind\b.*(?:-delete\b|-exec\s+rm\b)/.test(norm) ||
+    /\b(?:shutil\.rmtree|rmsync)\s*\(\s*['"](?:\.|\.\/|\*)['"]/.test(norm)
+  ) {
+    return "wide workspace delete/reset";
+  }
+  const rmMatch = /^(?:rm|unlink|rmdir|del|erase|rd|remove-item)\s+(.+)$/i.exec(norm);
+  if (!rmMatch?.[1]) return null;
+  const rawTokens = rmMatch[1]
+    .split(/\s+/)
+    .map((t) => stripWrappingQuotes(t).trim())
+    .filter((t) => t.length > 0 && t !== "--" && !t.startsWith("-") && !/^\/[sqf]$/i.test(t));
+  for (const tok of rawTokens) {
+    const cleanTok = tok.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (tok === "." || tok === "./" || tok === "./*" || tok === "*" || tok === ".." || tok === "/*" || cleanTok === "*" || cleanTok === "") {
+      return `wide delete target "${tok}"`;
+    }
+    const cleanNoSlash = stripTrailingSlashes(cleanTok).toLowerCase();
+    for (const rawForb of forbiddenPaths) {
+      const f = stripTrailingSlashes(rawForb.trim().replace(/\\/g, "/").replace(/^\.\//, "")).toLowerCase();
+      if (!f) continue;
+      // Deleting a parent folder of a protected path (e.g. `rm -rf src` when `src/app.ts` is protected).
+      if (f === cleanNoSlash || f.startsWith(`${cleanNoSlash}/`)) {
+        return rawForb;
+      }
+      if (/[*?]/.test(cleanTok)) {
+        const re = globTokenToRegex(cleanTok);
+        if (re.test(f) || (!cleanTok.includes("/") && re.test(basename(f)))) {
+          return rawForb;
+        }
       }
     }
   }
@@ -886,6 +1163,13 @@ export function checkCommandAgainstConstraints(
         };
       }
     }
+    if (constraints.forbidNetwork && matchesCommandKind(normSub, "network")) {
+      return {
+        allowed: false,
+        code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+        reason: `Refused command "${trimmed}": mission goal prohibits network access (${constraints.rawClauses.join("; ") || "offline/no-network"}).`,
+      };
+    }
     for (const kind of constraints.forbiddenCommandKinds) {
       if (matchesCommandKind(normSub, kind)) {
         return {
@@ -894,6 +1178,19 @@ export function checkCommandAgainstConstraints(
           reason: `Refused command "${trimmed}": matches prohibited command category "${kind}" in mission constraints.`,
         };
       }
+    }
+    const wideDeleteHit = commandWideDeleteThreatensForbidden(
+      sub,
+      [...constraints.forbiddenWritePaths, ...constraints.forbiddenDeletePaths],
+      constraints.forbidAllDeletes,
+      constraints.forbidAllWrites,
+    );
+    if (wideDeleteHit) {
+      return {
+        allowed: false,
+        code: "PROHIBITED_BY_MISSION_CONSTRAINT",
+        reason: `Refused command "${trimmed}": ${wideDeleteHit} threatens prohibited path(s) in mission constraints.`,
+      };
     }
     const mutatedPath = commandMutatesForbiddenPath(
       sub,

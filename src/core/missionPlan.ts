@@ -2040,6 +2040,62 @@ export class MissionBoard {
     this.pendingNudge.delete(id);
   }
 
+  /**
+   * Synchronously aborts all active mission step loops and cancels pending retry/wake timers
+   * in `< 1 ms` (used by the "Hands off the controls" kill switch before any async I/O).
+   */
+  abortActiveSync(): number {
+    const ids = new Set<string>([...this.working.keys(), ...this.timers.keys()]);
+    for (const id of ids) {
+      this.halt(id);
+      this.retryNotBefore.delete(id);
+    }
+    return ids.size;
+  }
+
+  /**
+   * Pauses every active (`running`, `planned`, `awaiting_approval`) mission into `blocked`
+   * state without discarding completed steps, aborting running commands immediately first.
+   */
+  async pauseAll(reason = 'Paused because "Hands off the controls" was enabled.'): Promise<number> {
+    this.abortActiveSync();
+    await this.ensureLoaded();
+    let paused = 0;
+    let anyPinned = false;
+    const pausedMissions: DurableMission[] = [];
+    for (const mission of this.missions) {
+      if (
+        mission.state !== "running" &&
+        mission.state !== "planned" &&
+        mission.state !== "awaiting_approval"
+      ) {
+        continue;
+      }
+      this.halt(mission.id);
+      this.retryNotBefore.delete(mission.id);
+      for (const step of mission.steps) {
+        if (step.state === "running") step.state = "interrupted";
+        else if (step.state === "asking") step.state = "waiting";
+      }
+      mission.state = "blocked";
+      mission.note = reason;
+      this.pushThread(mission, { from: "pc" }, "state", reason);
+      paused += 1;
+      if (mission.pinnedToDevices) anyPinned = true;
+      pausedMissions.push(copyOf(mission));
+    }
+    if (paused > 0) {
+      await this.save().catch((error: unknown) =>
+        console.warn("[missions] could not save hands-off pause:", error),
+      );
+      if (anyPinned) this.notifyPinned();
+      for (const m of pausedMissions) {
+        this.deps.tell(m, reason);
+      }
+    }
+    return paused;
+  }
+
   /** Stops everything, for when she closes. What was running is found interrupted next time. */
   async dispose(): Promise<void> {
     this.disposed = true;
@@ -2105,6 +2161,36 @@ export class MissionBoard {
   }
 
   private async work(id: string, signal: AbortSignal): Promise<void> {
+    try {
+      await this.workLoop(id, signal);
+    } catch (error: unknown) {
+      if (signal.aborted) return;
+      const mission = this.missions.find((entry) => entry.id === id);
+      if (!mission || mission.state === "completed" || mission.state === "cancelled") {
+        console.warn("[missions] a mission could not go on:", error);
+        return;
+      }
+      const errMsg = error instanceof Error ? error.message : String(error);
+      for (const step of mission.steps) {
+        if (step.state === "running") step.state = "interrupted";
+        else if (step.state === "asking") step.state = "waiting";
+      }
+      this.pushThread(
+        mission,
+        { from: "mission" },
+        "state",
+        `Paused because saving mission state failed: ${errMsg}`,
+      );
+      this.block(
+        mission,
+        `Mission "${mission.title}" paused because saving mission state failed (${errMsg}). Resume once storage is available.`,
+      );
+      await this.save().catch(() => undefined);
+      if (mission.pinnedToDevices) this.notifyPinned();
+    }
+  }
+
+  private async workLoop(id: string, signal: AbortSignal): Promise<void> {
     const lookAgain = this.deps.lookAgainMs ?? 60_000;
     for (;;) {
       const mission = this.missions.find((entry) => entry.id === id);
@@ -2207,6 +2293,7 @@ export class MissionBoard {
       }
 
       // Enforce negative constraints derived strictly from the mission goal BEFORE judging, asking, or executing.
+      const goalConstraints = mission.goal.trim() ? extractMissionConstraints(mission.goal) : null;
       const constraintViolation = checkMissionStepAgainstGoalConstraints(mission.goal, step);
       let verdict: StepVerdict;
       let print = "";
@@ -2215,6 +2302,17 @@ export class MissionBoard {
       } else {
         try {
           verdict = await this.deps.judge(structuredClone(step));
+          if (
+            verdict.decision === "allow" &&
+            goalConstraints &&
+            goalConstraints.unparsedNegativeClauses.length > 0
+          ) {
+            verdict = {
+              decision: "ask",
+              sensitive: false,
+              reason: `Mission goal includes restriction(s) that could not be enforced automatically (${goalConstraints.unparsedNegativeClauses.join("; ")}). Confirm step "${step.title}" before running.`,
+            };
+          }
           if (verdict.decision === "ask") print = this.deps.fingerprint(structuredClone(step));
         } catch (error) {
           verdict = {
