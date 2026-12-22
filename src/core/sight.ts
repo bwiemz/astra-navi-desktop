@@ -72,6 +72,7 @@ import {
   recognizeSightCroppedImageBuffer,
 } from "./sight/sightCapture.ts";
 import {
+  loadVisionPipeline,
   sightFindOnScreen,
   sightGroundTargetInWindow,
   sightLookAtScreen,
@@ -1479,6 +1480,10 @@ export class Sight {
         authoritativeWindowSeq: desc(() => this.authoritativeWindowSeq, (v) => { this.authoritativeWindowSeq = v; }),
       },
     ) as SightCaptureHost;
+  }
+
+  private load(): Promise<Vision> {
+    return loadVisionPipeline(this.visionHost());
   }
 
   private visionHost(): SightVisionHost {

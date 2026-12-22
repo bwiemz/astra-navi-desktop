@@ -362,12 +362,12 @@ describe("hints from her tools", () => {
         tool: TOOLS.webSearch,
         codeSuspect: {
           errorClass: "programming",
-          topFrame: expect.stringMatching(/^src\/core\/agentTools\.ts:\d+$/) as string,
+          topFrame: expect.stringMatching(/^src\/core\/agentTools(?:\/[^/]+)?\.ts:\d+$/) as string,
           message: "Cannot read properties of null (reading 'map')",
           errorName: "TypeError",
           frames: {
             top: {
-              path: expect.stringMatching(/agentTools\.ts$/) as string,
+              path: expect.stringMatching(/agentTools(?:\/[^/]+)?\.ts$/) as string,
               line: expect.any(Number) as number,
               column: expect.any(Number) as number,
             },

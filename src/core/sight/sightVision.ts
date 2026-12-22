@@ -673,7 +673,7 @@ host: SightVisionHost,file: string): Promise<string> {
   }
 }
 
-function loadVisionPipeline(
+export function loadVisionPipeline(
 host: SightVisionHost,): Promise<Vision> {
   if (!host.vision) {
     const mayDownload = host.mayDownload("florence2");

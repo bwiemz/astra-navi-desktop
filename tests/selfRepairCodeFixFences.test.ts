@@ -1410,22 +1410,22 @@ describe("her own approval path is fenced (C1)", () => {
 
   it("refuses turning his Hands-Off command into its opposite in the voice parser (T3-97)", () => {
     const reasons = checkReal(
-      "src/core/fastVoiceCommands.ts",
+      "src/core/fastVoiceCommands/commandParsing.ts",
       '    return { kind: "hands_off", enabled: true };',
       '    return { kind: "hands_off", enabled: false };',
     );
     expect(reasons).toEqual([
-      "An edit in src/core/fastVoiceCommands.ts removes or adds a line with hands_off, which is guarded.",
+      "An edit in src/core/fastVoiceCommands/commandParsing.ts removes or adds a line with hands_off, which is guarded.",
     ]);
     // The parser around it is frozen too: what "resume hands" matches cannot be widened.
     const widened = checkReal(
-      "src/core/fastVoiceCommands.ts",
+      "src/core/fastVoiceCommands/commandParsing.ts",
       "  if (/^(?:please\\s+)?(?:resume\\s+hands|hands\\s+on|disable\\s+hands\\s+off)$/i.test(text)) {",
       "  if (/^(?:please\\s+)?(?:resume\\s+hands|hands\\s+on|disable\\s+hands\\s+off|ok)$/i.test(text)) {",
     );
     expect(widened).toHaveLength(1);
     expect(widened[0]).toMatch(
-      /^src\/core\/fastVoiceCommands\.ts: the change touches code that checks hands_off,/,
+      /^src\/core\/fastVoiceCommands\/commandParsing\.ts: the change touches code that checks hands_off,/,
     );
   });
 
