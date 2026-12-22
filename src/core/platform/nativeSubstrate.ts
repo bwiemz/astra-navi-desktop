@@ -1,825 +1,203 @@
 import { spawn, type ChildProcess, type StdioOptions } from "node:child_process";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import {
-  chmodSync,
-  closeSync,
-  constants as fsConstants,
-  createReadStream,
-  existsSync,
-  fchmodSync,
-  fstatSync,
-  ftruncateSync,
-  lstatSync,
-  mkdirSync,
-  readSync,
-  realpathSync,
-  unlinkSync,
-  writeSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
+import { randomBytes } from "node:crypto";
+import { closeSync, readSync, unlinkSync, writeSync } from "node:fs";
 import type { Writable } from "node:stream";
-import { openNoFollow, openNoFollowSync } from "../noFollowOpen.ts";
-import { windowsSystemProgram } from "../windowsPrograms.ts";
-
-// ---------- Unified Binary Framing Protocol (ANHF v1 / v2) ----------
-
-export const NATIVE_FRAME_MAGIC_ASCII = "ANHF" as const;
-export const NATIVE_FRAME_MAGIC = Buffer.from(NATIVE_FRAME_MAGIC_ASCII, "ascii");
-export const NATIVE_PROTOCOL_VERSION = 1 as const;
-export const NATIVE_PROTOCOL_VERSION_V2 = 2 as const;
-export const SUPPORTED_NATIVE_PROTOCOL_VERSIONS: ReadonlySet<number> = new Set([
+import {
+  decodeBinaryAudioPcmPayload,
+  decodeSingleNativeFrame,
+  encodeBinaryAudioPcmPayload,
+  encodeNativeFrame,
+  MAX_FRAME_BYTES,
+  NATIVE_FRAME_MAGIC,
+  NATIVE_FRAME_MAGIC_ASCII,
+  NATIVE_HEADER_BYTES,
   NATIVE_PROTOCOL_VERSION,
   NATIVE_PROTOCOL_VERSION_V2,
-]);
-export const NATIVE_HEADER_BYTES = 12 as const;
-/** Strict upper bound on a single binary frame payload (4 MiB). */
-export const MAX_FRAME_BYTES = 4 * 1024 * 1024;
-/** Fixed binary metadata header inside a `BINARY_AUDIO_PCM` payload (zero base64 JSON). */
-export const PCM_HEADER_BYTES = 12 as const;
-
-export const NativeFrameType = {
-  HELLO: 0x01,
-  JSON_RPC_REQ: 0x02,
-  JSON_RPC_RES: 0x03,
-  BINARY_AUDIO_PCM: 0x04,
-  EVENT: 0x05,
-  PING: 0x06,
-  PONG: 0x07,
-  SHMEM_CONTROL: 0x08,
-  ACTION_RING_CMD: 0x09,
-  CAPTURE_DAMAGE_META: 0x0a,
-  TAKEOVER_SIGNAL: 0x0b,
-  ERROR: 0x7f,
-} as const;
-
-export type NativeFrameTypeCode = (typeof NativeFrameType)[keyof typeof NativeFrameType];
-
-const VALID_FRAME_TYPES = new Set<number>(Object.values(NativeFrameType));
-
-export const NativeFrameFlags = {
-  NONE: 0x0000,
-  END_OF_STREAM: 0x0001,
-  PRIVACY_REDACTED: 0x0002,
-} as const;
-
-export const NativePcmStreamFlags = {
-  PCM16LE: 0x00000000,
-  F32LE: 0x00000001,
-  LOOPBACK: 0x00000002,
-  MICROPHONE: 0x00000004,
-} as const;
-
-export interface NativeFrame {
-  version?: number;
-  type: NativeFrameTypeCode;
-  flags?: number;
-  payload: Buffer;
-}
-
-export interface DecodedNativeFrame {
-  version: number;
-  type: NativeFrameTypeCode;
-  flags: number;
-  payload: Buffer;
-}
-
-export interface BinaryAudioPcmChunk {
-  sampleRateHz: number;
-  channels: number;
-  bitsPerSample: number;
-  format: "pcm16le" | "f32le";
-  streamFlags: number;
-  pcm: Buffer;
-}
-
-export class NativeFramingError extends Error {
-  readonly code:
-    | "BAD_MAGIC"
-    | "UNSUPPORTED_VERSION"
-    | "INVALID_TYPE"
-    | "FRAME_TOO_LARGE"
-    | "INVALID_FLAGS"
-    | "INVALID_PCM_PAYLOAD";
-
-  constructor(code: NativeFramingError["code"], message: string) {
-    super(message);
-    this.name = "NativeFramingError";
-    this.code = code;
-  }
-}
-
-export function encodeNativeFrame(
-  frame: NativeFrame,
-  maxFrameBytes: number = MAX_FRAME_BYTES,
-): Buffer {
-  const cap = Math.min(MAX_FRAME_BYTES, Math.max(0, Math.trunc(maxFrameBytes)));
-  const version = frame.version ?? NATIVE_PROTOCOL_VERSION;
-  if (!SUPPORTED_NATIVE_PROTOCOL_VERSIONS.has(version)) {
-    throw new NativeFramingError(
-      "UNSUPPORTED_VERSION",
-      `Unsupported ANHF protocol version: ${version}.`,
-    );
-  }
-  if (!VALID_FRAME_TYPES.has(frame.type)) {
-    throw new NativeFramingError("INVALID_TYPE", `Unsupported ANHF frame type: ${frame.type}.`);
-  }
-  const flags = frame.flags ?? NativeFrameFlags.NONE;
-  if (!Number.isInteger(flags) || flags < 0 || flags > 0xffff) {
-    throw new NativeFramingError("INVALID_FLAGS", `Invalid ANHF frame flags: ${flags}.`);
-  }
-  const payload = frame.payload;
-  if (payload.byteLength > cap) {
-    throw new NativeFramingError(
-      "FRAME_TOO_LARGE",
-      `Frame payload (${payload.byteLength} bytes) exceeds limit (${cap} bytes).`,
-    );
-  }
-
-  const out = Buffer.allocUnsafe(NATIVE_HEADER_BYTES + payload.byteLength);
-  NATIVE_FRAME_MAGIC.copy(out, 0);
-  out.writeUInt8(version, 4);
-  out.writeUInt8(frame.type, 5);
-  out.writeUInt16BE(flags, 6);
-  out.writeUInt32BE(payload.byteLength, 8);
-  if (payload.byteLength > 0) {
-    payload.copy(out, NATIVE_HEADER_BYTES);
-  }
-  return out;
-}
-
-export function decodeSingleNativeFrame(
-  buf: Buffer,
-  maxFrameBytes: number = MAX_FRAME_BYTES,
-): { frame: DecodedNativeFrame; bytesConsumed: number } | null {
-  if (buf.byteLength < NATIVE_HEADER_BYTES) return null;
-  const cap = Math.min(MAX_FRAME_BYTES, Math.max(0, Math.trunc(maxFrameBytes)));
-
-  if (
-    buf[0] !== NATIVE_FRAME_MAGIC[0] ||
-    buf[1] !== NATIVE_FRAME_MAGIC[1] ||
-    buf[2] !== NATIVE_FRAME_MAGIC[2] ||
-    buf[3] !== NATIVE_FRAME_MAGIC[3]
-  ) {
-    throw new NativeFramingError("BAD_MAGIC", "Invalid ANHF frame magic header.");
-  }
-
-  const version = buf.readUInt8(4);
-  if (!SUPPORTED_NATIVE_PROTOCOL_VERSIONS.has(version)) {
-    throw new NativeFramingError(
-      "UNSUPPORTED_VERSION",
-      `Unsupported ANHF protocol version: ${version}.`,
-    );
-  }
-
-  const type = buf.readUInt8(5);
-  if (!VALID_FRAME_TYPES.has(type)) {
-    throw new NativeFramingError("INVALID_TYPE", `Unsupported ANHF frame type: 0x${type.toString(16)}.`);
-  }
-
-  const flags = buf.readUInt16BE(6);
-  const payloadLen = buf.readUInt32BE(8);
-  if (payloadLen > cap) {
-    throw new NativeFramingError(
-      "FRAME_TOO_LARGE",
-      `Incoming frame payload (${payloadLen} bytes) exceeds limit (${cap} bytes).`,
-    );
-  }
-
-  const totalBytes = NATIVE_HEADER_BYTES + payloadLen;
-  if (buf.byteLength < totalBytes) return null;
-
-  const payload = Buffer.from(buf.subarray(NATIVE_HEADER_BYTES, totalBytes));
-  return {
-    frame: {
-      version,
-      type: type as NativeFrameTypeCode,
-      flags,
-      payload,
-    },
-    bytesConsumed: totalBytes,
-  };
-}
-
-/**
- * Incremental streaming decoder for `ANHF` v1 frames.
- * Validates magic, version, type, and `payloadLen <= maxFrameBytes` as soon as the 12-byte
- * header arrives so oversized frames fail closed before buffering past the cap.
- */
-export class NativeFrameDecoder {
-  private readonly maxFrameBytes: number;
-  private buffer: Buffer = Buffer.alloc(0);
-
-  constructor(maxFrameBytes: number = MAX_FRAME_BYTES) {
-    this.maxFrameBytes = Math.min(MAX_FRAME_BYTES, Math.max(1, Math.trunc(maxFrameBytes)));
-  }
-
-  push(chunk: Buffer): DecodedNativeFrame[] {
-    if (chunk.byteLength === 0) return [];
-    const maxBuffered = NATIVE_HEADER_BYTES + this.maxFrameBytes;
-    if (this.buffer.byteLength + chunk.byteLength > maxBuffered * 2) {
-      this.buffer = Buffer.alloc(0);
-      throw new NativeFramingError(
-        "FRAME_TOO_LARGE",
-        `Decoder buffer exceeded safety ceiling (${maxBuffered * 2} bytes).`,
-      );
-    }
-
-    this.buffer =
-      this.buffer.byteLength === 0 ? Buffer.from(chunk) : Buffer.concat([this.buffer, chunk]);
-
-    const frames: DecodedNativeFrame[] = [];
-    try {
-      while (this.buffer.byteLength >= NATIVE_HEADER_BYTES) {
-        const decoded = decodeSingleNativeFrame(this.buffer, this.maxFrameBytes);
-        if (!decoded) break;
-        frames.push(decoded.frame);
-        this.buffer =
-          decoded.bytesConsumed === this.buffer.byteLength
-            ? Buffer.alloc(0)
-            : Buffer.from(this.buffer.subarray(decoded.bytesConsumed));
-      }
-    } catch (err) {
-      // Clear corrupted framing state so subsequent callers cannot replay a poisoned header.
-      this.buffer = Buffer.alloc(0);
-      throw err;
-    }
-    return frames;
-  }
-
-  bufferedBytes(): number {
-    return this.buffer.byteLength;
-  }
-
-  reset(): void {
-    this.buffer = Buffer.alloc(0);
-  }
-}
-
-/** Encodes raw PCM audio bytes with a 12-byte binary header (zero base64 JSON overhead). */
-export function encodeBinaryAudioPcmPayload(chunk: BinaryAudioPcmChunk): Buffer {
-  if (!Number.isInteger(chunk.sampleRateHz) || chunk.sampleRateHz <= 0 || chunk.sampleRateHz > 768_000) {
-    throw new NativeFramingError("INVALID_PCM_PAYLOAD", `Invalid PCM sampleRateHz: ${chunk.sampleRateHz}.`);
-  }
-  if (!Number.isInteger(chunk.channels) || chunk.channels <= 0 || chunk.channels > 32) {
-    throw new NativeFramingError("INVALID_PCM_PAYLOAD", `Invalid PCM channel count: ${chunk.channels}.`);
-  }
-  if (chunk.bitsPerSample !== 16 && chunk.bitsPerSample !== 32) {
-    throw new NativeFramingError(
-      "INVALID_PCM_PAYLOAD",
-      `Unsupported PCM bitsPerSample: ${chunk.bitsPerSample}.`,
-    );
-  }
-  const effectiveFlags =
-    (chunk.streamFlags >>> 0) |
-    (chunk.format === "f32le" ? NativePcmStreamFlags.F32LE : NativePcmStreamFlags.PCM16LE);
-  const out = Buffer.allocUnsafe(PCM_HEADER_BYTES + chunk.pcm.byteLength);
-  out.writeUInt32BE(chunk.sampleRateHz, 0);
-  out.writeUInt16BE(chunk.channels, 4);
-  out.writeUInt16BE(chunk.bitsPerSample, 6);
-  out.writeUInt32BE(effectiveFlags >>> 0, 8);
-  if (chunk.pcm.byteLength > 0) {
-    chunk.pcm.copy(out, PCM_HEADER_BYTES);
-  }
-  return out;
-}
-
-/** Decodes a `BINARY_AUDIO_PCM` frame payload into raw PCM metadata + byte buffer. */
-export function decodeBinaryAudioPcmPayload(payload: Buffer): BinaryAudioPcmChunk {
-  if (payload.byteLength < PCM_HEADER_BYTES) {
-    throw new NativeFramingError(
-      "INVALID_PCM_PAYLOAD",
-      `BINARY_AUDIO_PCM payload too short (${payload.byteLength} < ${PCM_HEADER_BYTES}).`,
-    );
-  }
-  const sampleRateHz = payload.readUInt32BE(0);
-  const channels = payload.readUInt16BE(4);
-  const bitsPerSample = payload.readUInt16BE(6);
-  const streamFlags = payload.readUInt32BE(8);
-  if (sampleRateHz === 0 || channels === 0 || (bitsPerSample !== 16 && bitsPerSample !== 32)) {
-    throw new NativeFramingError(
-      "INVALID_PCM_PAYLOAD",
-      `Invalid BINARY_AUDIO_PCM header (rate=${sampleRateHz}, ch=${channels}, bits=${bitsPerSample}).`,
-    );
-  }
-  const format: "pcm16le" | "f32le" =
-    (streamFlags & NativePcmStreamFlags.F32LE) !== 0 || bitsPerSample === 32 ? "f32le" : "pcm16le";
-  return {
-    sampleRateHz,
-    channels,
-    bitsPerSample,
-    format,
-    streamFlags,
-    pcm: Buffer.from(payload.subarray(PCM_HEADER_BYTES)),
-  };
-}
-
-// ---------- Security Controls: Constant-Time Auth, Env Scrubbing, Path & Digest Verification ----------
-
-/**
- * Constant-time equality comparison for session tokens and hex digests.
- * Compares SHA-256 digests with `crypto.timingSafeEqual` so inputs of differing lengths
- * never throw or short-circuit early.
- */
-export function constantTimeTokenEqual(a: string | Buffer, b: string | Buffer): boolean {
-  const bufA = typeof a === "string" ? Buffer.from(a, "utf8") : a;
-  const bufB = typeof b === "string" ? Buffer.from(b, "utf8") : b;
-  const digestA = createHash("sha256").update(bufA).digest();
-  const digestB = createHash("sha256").update(bufB).digest();
-  const digestsMatch = timingSafeEqual(digestA, digestB);
-  const lengthsMatch = bufA.length === bufB.length;
-  const rawMatch = lengthsMatch ? timingSafeEqual(bufA, bufB) : false;
-  return digestsMatch && lengthsMatch && rawMatch;
-}
-
-/** Env keys stripped before spawning any native helper to prevent loader/dylib/interpreter injection. */
-export const DANGEROUS_NATIVE_ENV_RE =
-  /^(?:LD_.*|DYLD_.*|GLIBC_TUNABLES|GCONV_PATH|LOCPATH|HOSTALIASES|MALLOC_TRACE|NIS_PATH|RES_OPTIONS|NODE_OPTIONS|NODE_PATH|ELECTRON_RUN_AS_NODE|PYTHON.*|PERL5OPT|RUBYOPT|BASH_ENV|ENV|ZDOTDIR|IFS|CDPATH|ASTRA_HANDS_AUTH_TOKEN)$/i;
-
-/** Returns a cloned process environment with `LD_*`, `DYLD_*`, and loader/injection variables stripped. */
-export function scrubNativeHelperEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const clean: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(baseEnv)) {
-    if (value === undefined) continue;
-    if (DANGEROUS_NATIVE_ENV_RE.test(key)) continue;
-    clean[key] = value;
-  }
-  return clean;
-}
-
-export interface BinaryPathValidationOptions {
-  platform?: NodeJS.Platform;
-  checkDisk?: boolean;
-  rejectSymlinks?: boolean;
-  allowedRoots?: readonly string[];
-}
-
-export type BinaryPathValidationResult =
-  | { ok: true; resolvedPath: string }
-  | { ok: false; reason: string };
-
-// eslint-disable-next-line no-control-regex
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
-const UNC_OR_DEVICE_PATH_RE = /^(?:\\\\|\/\/)/;
-const WINDOWS_DRIVE_ABS_RE = /^[A-Za-z]:[\\/]/;
-
-function hasTraversalSegment(rawPath: string): boolean {
-  return rawPath.split(/[\\/]/).some((segment) => segment === "..");
-}
-
-function isAbsoluteForPlatform(rawPath: string, platform: NodeJS.Platform): boolean {
-  if (platform === "win32") {
-    return WINDOWS_DRIVE_ABS_RE.test(rawPath);
-  }
-  return rawPath.startsWith("/") && isAbsolute(rawPath);
-}
-
-/**
- * Validates that a native helper binary path is strictly local, absolute, non-UNC,
- * free of traversal segments, and (when `checkDisk` is true) a non-symlink regular
- * non-world-writable file inside any configured `allowedRoots`.
- */
-export function validateNativeBinaryPath(
-  binaryPath: string,
-  options: BinaryPathValidationOptions = {},
-): BinaryPathValidationResult {
-  const platform = options.platform ?? process.platform;
-  const checkDisk = options.checkDisk ?? true;
-  const rejectSymlinks = options.rejectSymlinks ?? true;
-
-  const trimmed = binaryPath.trim();
-  if (!trimmed) {
-    return { ok: false, reason: "Native helper binary path is empty." };
-  }
-  if (CONTROL_CHARS_RE.test(trimmed)) {
-    return { ok: false, reason: "Native helper binary path contains control characters or NUL." };
-  }
-  if (UNC_OR_DEVICE_PATH_RE.test(trimmed)) {
-    return {
-      ok: false,
-      reason: `Refused UNC or device path for native helper binary: "${trimmed}".`,
-    };
-  }
-  if (!isAbsoluteForPlatform(trimmed, platform)) {
-    return {
-      ok: false,
-      reason: `Native helper binary path must be absolute: "${trimmed}".`,
-    };
-  }
-  if (hasTraversalSegment(trimmed)) {
-    return {
-      ok: false,
-      reason: `Native helper binary path must not contain traversal segments: "${trimmed}".`,
-    };
-  }
-
-  const normalized = platform === "win32" ? trimmed : normalize(trimmed);
-
-  if (!checkDisk) {
-    return { ok: true, resolvedPath: normalized };
-  }
-
-  let lstat: ReturnType<typeof lstatSync>;
-  try {
-    lstat = lstatSync(normalized);
-  } catch (error) {
-    return {
-      ok: false,
-      reason: `Native helper binary is missing or unreadable: ${error instanceof Error ? error.message : String(error)}`,
-    };
-  }
-
-  if (rejectSymlinks && lstat.isSymbolicLink()) {
-    return {
-      ok: false,
-      reason: `Refused symlink native helper binary: "${normalized}".`,
-    };
-  }
-  if (!lstat.isFile()) {
-    return {
-      ok: false,
-      reason: `Native helper binary is not a regular file: "${normalized}".`,
-    };
-  }
-
-  if (rejectSymlinks) {
-    try {
-      const parentStat = lstatSync(dirname(normalized));
-      if (parentStat.isSymbolicLink()) {
-        return {
-          ok: false,
-          reason: `Refused native helper binary inside symlink directory: "${dirname(normalized)}".`,
-        };
-      }
-    } catch {
-      return {
-        ok: false,
-        reason: `Unable to inspect parent directory for native helper binary: "${normalized}".`,
-      };
-    }
-  }
-
-  if (platform !== "win32") {
-    if ((lstat.mode & 0o002) !== 0) {
-      return {
-        ok: false,
-        reason: `Refused world-writable native helper binary: "${normalized}".`,
-      };
-    }
-    if ((lstat.mode & 0o111) === 0) {
-      return {
-        ok: false,
-        reason: `Native helper binary is not marked executable: "${normalized}".`,
-      };
-    }
-  }
-
-  let realTarget: string;
-  try {
-    realTarget = realpathSync(normalized);
-  } catch {
-    return {
-      ok: false,
-      reason: `Unable to resolve realpath for native helper binary: "${normalized}".`,
-    };
-  }
-
-  if (options.allowedRoots && options.allowedRoots.length > 0) {
-    let insideAllowed = false;
-    for (const root of options.allowedRoots) {
-      try {
-        const realRoot = realpathSync(root);
-        const prefix = realRoot.endsWith(sep) ? realRoot : `${realRoot}${sep}`;
-        if (realTarget === realRoot || realTarget.startsWith(prefix)) {
-          insideAllowed = true;
-          break;
-        }
-      } catch {
-        // ignore missing root candidate
-      }
-    }
-    if (!insideAllowed) {
-      return {
-        ok: false,
-        reason: `Native helper binary "${realTarget}" is outside allowed roots.`,
-      };
-    }
-  }
-
-  return { ok: true, resolvedPath: realTarget };
-}
-
-export async function computeFileSha256(filePath: string): Promise<string> {
-  return new Promise<string>((resolvePromise, rejectPromise) => {
-    const hash = createHash("sha256");
-    const stream = createReadStream(filePath);
-    stream.on("data", (chunk: Buffer | string) => {
-      hash.update(chunk);
-    });
-    stream.on("error", rejectPromise);
-    stream.on("end", () => {
-      resolvePromise(hash.digest("hex"));
-    });
-  });
-}
-
-export type NativeSignatureVerifier = (
-  binaryPath: string,
-) => Promise<{ ok: boolean; signer?: string; reason?: string }>;
-
-export interface NativeBinaryVerificationOptions extends BinaryPathValidationOptions {
-  /** Optional pinned lowercase/uppercase 64-hex SHA-256 digest; fail-closed on mismatch. */
-  expectedSha256?: string;
-  /** Optional OS code-signature verification hook; fail-closed on false or error. */
-  verifySignature?: NativeSignatureVerifier;
-}
-
-export type NativeBinaryVerificationResult =
-  | { ok: true; resolvedPath: string; sha256?: string; signer?: string }
-  | { ok: false; reason: string };
-
-const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-
-export async function verifyNativeBinary(
-  binaryPath: string,
-  options: NativeBinaryVerificationOptions = {},
-): Promise<NativeBinaryVerificationResult> {
-  const pathCheck = validateNativeBinaryPath(binaryPath, options);
-  if (!pathCheck.ok) return pathCheck;
-
-  let actualSha256: string | undefined;
-  if (options.expectedSha256 !== undefined) {
-    const expected = options.expectedSha256.trim().toLowerCase();
-    if (!SHA256_HEX_RE.test(expected)) {
-      return {
-        ok: false,
-        reason: "Pinned expectedSha256 is malformed (must be 64 hex characters).",
-      };
-    }
-    try {
-      actualSha256 = (await computeFileSha256(pathCheck.resolvedPath)).toLowerCase();
-    } catch (error) {
-      return {
-        ok: false,
-        reason: `Failed to hash native helper binary: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-    if (!constantTimeTokenEqual(actualSha256, expected)) {
-      return {
-        ok: false,
-        reason: `Native helper SHA-256 mismatch (expected ${expected.slice(0, 12)}..., got ${actualSha256.slice(0, 12)}...).`,
-      };
-    }
-  }
-
-  let signer: string | undefined;
-  if (options.verifySignature) {
-    try {
-      const sigRes = await options.verifySignature(pathCheck.resolvedPath);
-      if (!sigRes.ok) {
-        return {
-          ok: false,
-          reason: sigRes.reason || "Native helper code-signature verification failed.",
-        };
-      }
-      signer = sigRes.signer;
-    } catch (error) {
-      return {
-        ok: false,
-        reason: `Native helper code-signature verifier threw: ${error instanceof Error ? error.message : String(error)}`,
-      };
-    }
-  }
-
-  return {
-    ok: true,
-    resolvedPath: pathCheck.resolvedPath,
-    ...(actualSha256 ? { sha256: actualSha256 } : {}),
-    ...(signer ? { signer } : {}),
-  };
-}
-
-/**
- * §3 PowerShell Base64 path-safe fallback launcher for `hands/win_hands.ps1`.
- * Never interpolates raw dynamic paths into PowerShell `'...'` strings (protecting against
- * Unicode curly quotes `\u2018`/`\u2019`, `$()`, backticks, and semicolons), and configures
- * BOM-free UTF-8 (`[System.Text.UTF8Encoding]::new($false)`) for PowerShell 5.1 stdin JSON piping.
- */
-export function buildSafeWinHandsPowerShellFallbackSpec(
-  scriptPath: string,
-  env: NodeJS.ProcessEnv = process.env,
-): { command: string; args: string[]; encodedPathBase64: string; scriptSource: string } {
-  const command = windowsSystemProgram("powershell.exe", env);
-  const encodedPathBase64 = Buffer.from(scriptPath, "utf8").toString("base64");
-  const scriptSource = [
-    "$utf8NoBom = [System.Text.UTF8Encoding]::new($false)",
-    "[Console]::InputEncoding = $utf8NoBom",
-    "[Console]::OutputEncoding = $utf8NoBom",
-    `$scriptPath = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encodedPathBase64}'))`,
-    "& $scriptPath -Serve",
-  ].join("; ");
-  const encodedCommand = Buffer.from(scriptSource, "utf16le").toString("base64");
-  return {
-    command,
-    args: [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-EncodedCommand",
-      encodedCommand,
-    ],
-    encodedPathBase64,
-    scriptSource,
-  };
-}
-
-// ---------- Cross-OS Helper Binary Discovery ----------
-
-/** Locates the compiled Swift `darwin-hands` binary when built locally or bundled under `hands/`. */
-export function resolveNativeDarwinHandsBinary(
-  appRootOrHandsDir?: string,
-  explicitPath?: string,
-  checkExists: (path: string) => boolean = existsSync,
-  resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
-): string | null {
-  const candidates = [
-    explicitPath,
-    process.env["ASTRA_NAVI_DARWIN_HANDS_BIN"],
-    ...(appRootOrHandsDir
-      ? [
-          join(resolve(appRootOrHandsDir), "hands", "darwin-hands-native", "bin", "darwin-hands"),
-          join(resolve(appRootOrHandsDir), "hands", "darwin-hands-native", ".build", "release", "darwin-hands"),
-          join(resolve(appRootOrHandsDir), "hands", "darwin-hands-native", ".build", "debug", "darwin-hands"),
-          join(resolve(appRootOrHandsDir), "darwin-hands-native", "bin", "darwin-hands"),
-          join(resolve(appRootOrHandsDir), "darwin-hands-native", ".build", "release", "darwin-hands"),
-        ]
-      : []),
-    ...(resourcesPath
-      ? [
-          join(resolve(resourcesPath), "hands", "darwin-hands-native", "bin", "darwin-hands"),
-          join(resolve(resourcesPath), "hands", "darwin-hands-native", "darwin-hands"),
-        ]
-      : []),
-  ].filter((p): p is string => typeof p === "string" && p.length > 0);
-  return candidates.find((candidate) => checkExists(candidate)) ?? null;
-}
-
-export function resolveNativeHelperBinary(
-  platform: "linux" | "win32" | "darwin",
-  appRootOrHandsDir?: string,
-  checkExists: (path: string) => boolean = existsSync,
-  resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath,
-): string | null {
-  const base = resolve(appRootOrHandsDir ?? process.cwd());
-  if (platform === "linux") {
-    const candidates = [
-      process.env["ASTRA_NAVI_LINUX_HANDS_BIN"],
-      join(base, "hands", "linux-hands-native", "bin", "linux-hands"),
-      join(base, "hands", "linux-hands-native", "target", "release", "linux-hands"),
-      join(base, "linux-hands-native", "bin", "linux-hands"),
-      join(base, "linux-hands-native", "target", "release", "linux-hands"),
-      ...(resourcesPath
-        ? [
-            join(resolve(resourcesPath), "hands", "linux-hands-native", "bin", "linux-hands"),
-            join(resolve(resourcesPath), "hands", "linux-hands-native", "target", "release", "linux-hands"),
-          ]
-        : []),
-    ].filter((p): p is string => typeof p === "string" && p.length > 0);
-    return candidates.find((c) => checkExists(c)) ?? null;
-  }
-  if (platform === "win32") {
-    const candidates = [
-      process.env["ASTRA_NAVI_WIN_HANDS_BIN"],
-      join(base, "hands", "win-hands-native", "win-hands.exe"),
-      join(base, "hands", "win-hands-native", "bin", "win-hands.exe"),
-      join(base, "hands", "win-hands-native", "bin", "Release", "net9.0", "win-x64", "publish", "win-hands.exe"),
-      join(base, "win-hands-native", "win-hands.exe"),
-      join(base, "win-hands-native", "bin", "win-hands.exe"),
-      ...(resourcesPath
-        ? [
-            join(resolve(resourcesPath), "hands", "win-hands-native", "win-hands.exe"),
-            join(resolve(resourcesPath), "hands", "win-hands-native", "bin", "win-hands.exe"),
-            join(
-              resolve(resourcesPath),
-              "hands",
-              "win-hands-native",
-              "bin",
-              "Release",
-              "net9.0",
-              "win-x64",
-              "publish",
-              "win-hands.exe",
-            ),
-          ]
-        : []),
-    ].filter((p): p is string => typeof p === "string" && p.length > 0);
-    return candidates.find((c) => checkExists(c)) ?? null;
-  }
-  return resolveNativeDarwinHandsBinary(base, undefined, checkExists, resourcesPath);
-}
-
-/** Opt-in configuration accepted by platform adapters to enable `NativeSubstrateSupervisor`. */
-export interface NativeSubstrateAdapterConfig {
-  enabled?: boolean;
-  binaryPath?: string | null;
-  expectedSha256?: string;
-  verifySignature?: NativeSignatureVerifier;
-  maxRestarts?: number;
-  requestTimeoutMs?: number;
-}
-
-// ---------- Structured RPC Result Contracts ----------
-
-export interface NativeHelloResult {
-  ok: boolean;
-  authenticated: boolean;
-  backend: string;
-  platform: string;
-  version: string;
-  protocolVersion: number;
-  nonceEcho?: string;
-  capabilities: string[];
-}
-
-export interface NativeCapabilitiesResult {
-  platform: string;
-  backend: string;
-  version: string;
-  protocolVersion: number;
-  framing: string;
-  binaryAudioPcm: boolean;
-  cursorAndWindow: boolean;
-  mediaState: boolean;
-  [key: string]: unknown;
-}
-
-export interface NativeCursorAndWindowResult {
-  cursor: {
-    x: number;
-    y: number;
-    available: boolean;
-  };
-  window: {
-    id?: string;
-    app: string;
-    title: string;
-    pid?: number;
-  } | null;
-  focusedElement?: {
-    role: string;
-    name?: string;
-    redacted?: boolean;
-  } | null;
-  titleRedacted: boolean;
-  source: string;
-}
-
-export interface NativeMicActiveClient {
-  pid?: number;
-  app: string;
-  streamName?: string;
-}
-
-export interface NativeMediaPlayerInfo {
-  player: string;
-  status: string;
-  title?: string;
-}
-
-export interface NativeMediaStateResult {
-  mediaPlaying: boolean;
-  players: NativeMediaPlayerInfo[];
-  micActive: boolean;
-  micActiveClients: NativeMicActiveClient[];
-  source: string;
-}
-
-export interface NativeSubstrateEvent {
-  event: string;
-  data: Record<string, unknown>;
-}
-
-export type NativeSubstrateState =
-  | "idle"
-  | "starting"
-  | "ready"
-  | "backoff"
-  | "degraded"
-  | "disposed";
-
-export interface NativeSubstrateDiagnostics {
-  platform: "linux" | "win32" | "darwin";
-  state: NativeSubstrateState;
-  binaryPath: string | null;
-  verifiedSha256: string | null;
-  activePid: number | null;
-  restartCount: number;
-  maxRestarts: number;
-  backoffMs: number;
-  degradedReason: string | null;
-  capabilities: string[];
-}
+  NativeFrameDecoder,
+  NativeFrameFlags,
+  NativeFrameType,
+  NativeFramingError,
+  NativePcmStreamFlags,
+  PCM_HEADER_BYTES,
+  SUPPORTED_NATIVE_PROTOCOL_VERSIONS,
+} from "./nativeSubstrate/framing.ts";
+import {
+  consumeAndCommitActionImpl,
+  enqueueActionCommandImpl,
+  type ActionRingOpsContext,
+} from "./nativeSubstrate/ringOps.ts";
+import {
+  buildSafeWinHandsPowerShellFallbackSpec,
+  computeFileSha256,
+  constantTimeTokenEqual,
+  DANGEROUS_NATIVE_ENV_RE,
+  resolveNativeDarwinHandsBinary,
+  resolveNativeHelperBinary,
+  scrubNativeHelperEnv,
+  validateNativeBinaryPath,
+  verifyNativeBinary,
+} from "./nativeSubstrate/security.ts";
+import {
+  ACTION_COORD_FP_SCALE,
+  ACTION_RING_OFFSET,
+  ACTION_RING_SLOTS,
+  ACTION_SLOT_BYTES,
+  ActionCommandFlags,
+  ActionCommandOpcode,
+  ActionCommandStatus,
+  ALL_SHMEM_SAFETY_FLAGS,
+  ANHF_MAGIC_U32,
+  assertValidUint32,
+  CP_U32_CAPABILITY_BITS,
+  CP_U32_CAPTURE_FPS,
+  CP_U32_LEASE_STATE,
+  CP_U32_LEASE_TARGET_PID,
+  CP_U32_RING_HEAD,
+  CP_U32_RING_TAIL,
+  CP_U32_SAFETY_FLAGS,
+  CP_U32_TAKEOVER_TIER,
+  CP_U32_VERSION,
+  CP_U64_EPOCH,
+  CP_U64_LAST_ROI_HASH,
+  CP_U64_LAST_TAKEOVER_NS,
+  defaultNowNs,
+  MAX_CAPTURE_FPS,
+  SHMEM_CONTROL_PLANE_BYTES,
+  SHMEM_CONTROL_PLANE_VERSION,
+  SHMEM_REGION_BYTES,
+  ShmemCapabilityBits,
+  ShmemLeaseState,
+  ShmemSafetyFlags,
+  ShmemTakeoverTier,
+  ShmemValidationError,
+} from "./nativeSubstrate/shmemConstants.ts";
+import {
+  attachControlPlaneOsShmemFileImpl,
+  createDefaultOsShmemFilePathImpl,
+  readShmemExactBytesFile,
+  resolveDefaultOsShmemDirImpl,
+  syncControlPlaneFromOsFileImpl,
+  writeShmemBytesFile,
+} from "./nativeSubstrate/shmemFiles.ts";
+import { handleIncomingNativeFrame } from "./nativeSubstrate/supervisorFrameHandler.ts";
+import type {
+  ActionCommandInput,
+  ActionCommandOpcodeCode,
+  ActionCommandStatusCode,
+  ActionCommitReceipt,
+  ActionEnqueueResult,
+  ActionPreCommitHooks,
+  BinaryAudioPcmChunk,
+  BinaryPathValidationOptions,
+  BinaryPathValidationResult,
+  DecodedActionCommand,
+  DecodedNativeFrame,
+  NativeBinaryVerificationOptions,
+  NativeBinaryVerificationResult,
+  NativeCapabilitiesResult,
+  NativeCursorAndWindowResult,
+  NativeFrame,
+  NativeFrameTypeCode,
+  NativeHelloResult,
+  NativeMediaPlayerInfo,
+  NativeMediaStateResult,
+  NativeMicActiveClient,
+  NativeSignatureVerifier,
+  NativeSpawnProcessFn,
+  NativeSubstrateAdapterConfig,
+  NativeSubstrateDiagnostics,
+  NativeSubstrateEvent,
+  NativeSubstrateState,
+  PendingPcm,
+  PendingPong,
+  PendingRpc,
+  ShmemControlPlaneSnapshot,
+  ShmemLeaseStateCode,
+  ShmemTakeoverTierCode,
+  ZeroCopyCaptureDamageMeta,
+  ZeroCopyDamageRect,
+} from "./nativeSubstrate/types.ts";
+
+export {
+  ACTION_COORD_FP_SCALE,
+  ACTION_RING_OFFSET,
+  ACTION_RING_SLOTS,
+  ACTION_SLOT_BYTES,
+  ActionCommandFlags,
+  ActionCommandOpcode,
+  ActionCommandStatus,
+  ALL_SHMEM_SAFETY_FLAGS,
+  buildSafeWinHandsPowerShellFallbackSpec,
+  computeFileSha256,
+  constantTimeTokenEqual,
+  DANGEROUS_NATIVE_ENV_RE,
+  decodeBinaryAudioPcmPayload,
+  decodeSingleNativeFrame,
+  encodeBinaryAudioPcmPayload,
+  encodeNativeFrame,
+  MAX_CAPTURE_FPS,
+  MAX_FRAME_BYTES,
+  NATIVE_FRAME_MAGIC,
+  NATIVE_FRAME_MAGIC_ASCII,
+  NATIVE_HEADER_BYTES,
+  NATIVE_PROTOCOL_VERSION,
+  NATIVE_PROTOCOL_VERSION_V2,
+  NativeFrameDecoder,
+  NativeFrameFlags,
+  NativeFrameType,
+  NativeFramingError,
+  NativePcmStreamFlags,
+  PCM_HEADER_BYTES,
+  resolveNativeDarwinHandsBinary,
+  resolveNativeHelperBinary,
+  scrubNativeHelperEnv,
+  SHMEM_CONTROL_PLANE_BYTES,
+  SHMEM_CONTROL_PLANE_VERSION,
+  SHMEM_REGION_BYTES,
+  ShmemCapabilityBits,
+  ShmemLeaseState,
+  ShmemSafetyFlags,
+  ShmemTakeoverTier,
+  ShmemValidationError,
+  SUPPORTED_NATIVE_PROTOCOL_VERSIONS,
+  validateNativeBinaryPath,
+  verifyNativeBinary,
+};
+
+export type {
+  ActionCommandInput,
+  ActionCommandOpcodeCode,
+  ActionCommandStatusCode,
+  ActionCommitReceipt,
+  ActionEnqueueResult,
+  ActionPreCommitHooks,
+  BinaryAudioPcmChunk,
+  BinaryPathValidationOptions,
+  BinaryPathValidationResult,
+  DecodedActionCommand,
+  DecodedNativeFrame,
+  NativeBinaryVerificationOptions,
+  NativeBinaryVerificationResult,
+  NativeCapabilitiesResult,
+  NativeCursorAndWindowResult,
+  NativeFrame,
+  NativeFrameTypeCode,
+  NativeHelloResult,
+  NativeMediaPlayerInfo,
+  NativeMediaStateResult,
+  NativeMicActiveClient,
+  NativeSignatureVerifier,
+  NativeSpawnProcessFn,
+  NativeSubstrateAdapterConfig,
+  NativeSubstrateDiagnostics,
+  NativeSubstrateEvent,
+  NativeSubstrateState,
+  ShmemControlPlaneSnapshot,
+  ShmemLeaseStateCode,
+  ShmemTakeoverTierCode,
+  ZeroCopyCaptureDamageMeta,
+  ZeroCopyDamageRect,
+};
 
 export interface NativeSubstrateProbe {
   diagnostics(): NativeSubstrateDiagnostics;
@@ -829,16 +207,6 @@ export interface NativeSubstrateProbe {
   actionRing?(): ActionCommandRing;
   dispose(): void;
 }
-
-export type NativeSpawnProcessFn = (
-  command: string,
-  args: readonly string[],
-  options: {
-    stdio: StdioOptions;
-    env: NodeJS.ProcessEnv;
-    windowsHide?: boolean;
-  },
-) => ChildProcess;
 
 export interface NativeSubstrateSupervisorOptions {
   platform?: "linux" | "win32" | "darwin";
@@ -884,26 +252,6 @@ export interface NativeSubstrateSupervisorOptions {
    * when a native helper advertises `"shm_attach"` capability (default `true`).
    */
   autoAttachOsShm?: boolean;
-}
-
-interface PendingRpc {
-  resolve: (value: unknown) => void;
-  reject: (error: Error) => void;
-  timer: NodeJS.Timeout;
-}
-
-interface PendingPong {
-  expected: string;
-  sentAt: number;
-  resolve: (value: { ok: boolean; latencyMs: number }) => void;
-  reject: (error: Error) => void;
-  timer: NodeJS.Timeout;
-}
-
-interface PendingPcm {
-  resolve: (chunk: BinaryAudioPcmChunk) => void;
-  reject: (error: Error) => void;
-  timer: NodeJS.Timeout;
 }
 
 const defaultSleep = (ms: number): Promise<void> =>
@@ -1148,173 +496,37 @@ export class NativeSubstrateSupervisor {
     });
   }
 
+
   private handleIncomingFrame(frame: DecodedNativeFrame): void {
-    if (frame.type === NativeFrameType.HELLO) {
-      const hw = this.helloWaiter;
-      if (!hw) return;
-      this.helloWaiter = null;
-      clearTimeout(hw.timer);
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(frame.payload.toString("utf8")) as Record<string, unknown>;
-      } catch {
-        hw.reject(new Error("Malformed JSON in native helper HELLO reply."));
-        return;
-      }
-      if (parsed["ok"] !== true || parsed["authenticated"] !== true) {
-        hw.reject(
-          new Error(
-            typeof parsed["error"] === "string"
-              ? parsed["error"]
-              : "Native helper rejected HELLO authentication.",
-          ),
-        );
-        return;
-      }
-      const nonceEcho = typeof parsed["nonceEcho"] === "string" ? parsed["nonceEcho"] : undefined;
-      if (nonceEcho !== undefined && !constantTimeTokenEqual(nonceEcho, hw.nonce)) {
-        hw.reject(new Error("Native helper HELLO nonce verification failed."));
-        return;
-      }
-      const caps = Array.isArray(parsed["capabilities"])
-        ? parsed["capabilities"].filter((c): c is string => typeof c === "string")
-        : [];
-      this.capabilitiesList = caps;
-      hw.resolve({
-        ok: true,
-        authenticated: true,
-        backend: typeof parsed["backend"] === "string" ? parsed["backend"] : "native",
-        platform: typeof parsed["platform"] === "string" ? parsed["platform"] : this.platform,
-        version: typeof parsed["version"] === "string" ? parsed["version"] : "1.0.0",
-        protocolVersion:
-          typeof parsed["protocolVersion"] === "number"
-            ? parsed["protocolVersion"]
-            : NATIVE_PROTOCOL_VERSION,
-        ...(nonceEcho ? { nonceEcho } : {}),
-        capabilities: caps,
-      });
-      return;
-    }
-
-    if (frame.type === NativeFrameType.JSON_RPC_RES) {
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(frame.payload.toString("utf8")) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      const id = typeof parsed["id"] === "string" ? parsed["id"] : String(parsed["id"] ?? "");
-      const waiter = this.pendingRpc.get(id);
-      if (!waiter) return;
-      this.pendingRpc.delete(id);
-      clearTimeout(waiter.timer);
-      if (parsed["ok"] === true) {
-        waiter.resolve(parsed["result"]);
-      } else {
-        waiter.reject(
-          new Error(
-            typeof parsed["error"] === "string" ? parsed["error"] : "Native helper RPC error.",
-          ),
-        );
-      }
-      return;
-    }
-
-    if (frame.type === NativeFrameType.PONG) {
-      const payloadStr = frame.payload.toString("utf8");
-      const idx = this.pendingPongs.findIndex((p) => p.expected === payloadStr);
-      const entry = idx >= 0 ? this.pendingPongs.splice(idx, 1)[0] : this.pendingPongs.shift();
-      if (!entry) return;
-      clearTimeout(entry.timer);
-      entry.resolve({ ok: true, latencyMs: Math.max(0, this.now() - entry.sentAt) });
-      return;
-    }
-
-    if (frame.type === NativeFrameType.BINARY_AUDIO_PCM) {
-      let chunk: BinaryAudioPcmChunk;
-      try {
-        chunk = decodeBinaryAudioPcmPayload(frame.payload);
-      } catch {
-        return;
-      }
-      const waiter = this.pendingPcmWaiters.shift();
-      if (waiter) {
-        clearTimeout(waiter.timer);
-        waiter.resolve(chunk);
-      }
-      this.onAudioPcm?.(chunk);
-      return;
-    }
-
-    if (frame.type === NativeFrameType.EVENT) {
-      try {
-        const parsed = JSON.parse(frame.payload.toString("utf8")) as Record<string, unknown>;
-        const eventName = typeof parsed["event"] === "string" ? parsed["event"] : "event";
-        const data =
-          typeof parsed["data"] === "object" && parsed["data"] !== null
-            ? (parsed["data"] as Record<string, unknown>)
-            : parsed;
-        this.onEvent?.({ event: eventName, data });
-      } catch {
-        // ignore malformed unsolicited event
-      }
-      return;
-    }
-
-    if (frame.type === NativeFrameType.SHMEM_CONTROL || frame.type === NativeFrameType.TAKEOVER_SIGNAL) {
-      if (frame.payload.byteLength >= SHMEM_CONTROL_PLANE_BYTES) {
-        try {
-          const remote = ShmemControlPlane.fromBytes(frame.payload.subarray(0, SHMEM_CONTROL_PLANE_BYTES));
+    handleIncomingNativeFrame(
+      {
+        platform: this.platform,
+        helloWaiter: this.helloWaiter,
+        clearHelloWaiter: () => {
+          this.helloWaiter = null;
+        },
+        setCapabilitiesList: (caps) => {
+          this.capabilitiesList = caps;
+        },
+        pendingRpc: this.pendingRpc,
+        pendingPongs: this.pendingPongs,
+        pendingPcmWaiters: this.pendingPcmWaiters,
+        now: this.now,
+        onEvent: this.onEvent,
+        onAudioPcm: this.onAudioPcm,
+        onTakeover: this.onTakeover,
+        markDegraded: (reason) => this.markDegraded(reason),
+        failAllPending: (reason) => this.failAllPending(reason),
+        applyRemoteControlPlaneBytes: (bytes) => {
+          const remote = ShmemControlPlane.fromBytes(bytes);
           const snap = remote.snapshot();
           this.shmRing.controlPlane.applyRemoteSnapshot(snap);
-          if (
-            frame.type === NativeFrameType.TAKEOVER_SIGNAL ||
-            (snap.safetyFlags & ShmemSafetyFlags.TAKEOVER_ABORT) !== 0
-          ) {
-            this.onTakeover?.(this.shmRing.controlPlane.snapshot());
-          }
-          this.onEvent?.({
-            event:
-              frame.type === NativeFrameType.TAKEOVER_SIGNAL ? "physical_takeover" : "shmem_control",
-            data: {
-              controlEpoch: snap.controlEpoch.toString(),
-              safetyFlags: snap.safetyFlags,
-              leaseState: snap.leaseState,
-              leaseTargetPid: snap.leaseTargetPid,
-              activeCaptureFps: snap.activeCaptureFps,
-              takeoverTier: snap.takeoverTier,
-            },
-          });
-        } catch {
-          // ignore malformed control plane packet fail-closed
-        }
-      }
-      return;
-    }
-
-    if (frame.type === NativeFrameType.ERROR) {
-      let msg = "Native helper returned framing error.";
-      let code = "ERROR";
-      try {
-        const parsed = JSON.parse(frame.payload.toString("utf8")) as Record<string, unknown>;
-        if (typeof parsed["code"] === "string") code = parsed["code"];
-        if (typeof parsed["message"] === "string") msg = `${code}: ${parsed["message"]}`;
-      } catch {
-        const text = frame.payload.toString("utf8").trim();
-        if (text) msg = text;
-      }
-      if (code === "AUTH_FAILED") {
-        this.markDegraded(msg);
-      }
-      if (this.helloWaiter) {
-        const hw = this.helloWaiter;
-        this.helloWaiter = null;
-        clearTimeout(hw.timer);
-        hw.reject(new Error(msg));
-        return;
-      }
-      this.failAllPending(msg);
-    }
+          return snap;
+        },
+        currentControlPlaneSnapshot: () => this.shmRing.controlPlane.snapshot(),
+      },
+      frame,
+    );
   }
 
   /**
@@ -1793,233 +1005,6 @@ export class NativeSubstrateSupervisor {
   }
 }
 
-
-// ---------- ANHF v2: Lock-Free 64-Byte ShmemControlPlane & 64-Slot ActionCommandRing ----------
-
-/** Exact size of one cache-line-aligned `ShmemControlPlane` header (64 bytes). */
-export const SHMEM_CONTROL_PLANE_BYTES = 64 as const;
-/** Protocol version encoded in `ShmemControlPlane.version` (`ANHF v2`). */
-export const SHMEM_CONTROL_PLANE_VERSION = 2 as const;
-/** Number of binary command slots in the lock-free `ActionCommandRing`. */
-export const ACTION_RING_SLOTS = 64 as const;
-/** Exact byte size of one `ActionCommandSlot` (64 bytes, 1 cache line). */
-export const ACTION_SLOT_BYTES = 64 as const;
-/** Byte offset of slot 0 inside the unified shared-memory region. */
-export const ACTION_RING_OFFSET = SHMEM_CONTROL_PLANE_BYTES;
-/** Total byte size of the unified SHM control plane + 64-slot command ring (`4,160` bytes). */
-export const SHMEM_REGION_BYTES = SHMEM_CONTROL_PLANE_BYTES + ACTION_RING_SLOTS * ACTION_SLOT_BYTES;
-/** Fixed-point coordinate scale (`[0.0, 1.0]` -> `[0, 1_000_000]`) eliminating wire NaN/Inf. */
-export const ACTION_COORD_FP_SCALE = 1_000_000 as const;
-/** Maximum valid compositor capture frame rate encoded in `active_capture_fps`. */
-export const MAX_CAPTURE_FPS = 240 as const;
-
-/** Atomic bitmask values stored in `ShmemControlPlane.safety_flags` (offset 16, u32). */
-export const ShmemSafetyFlags = {
-  NONE: 0,
-  TAKEOVER_ABORT: 1 << 0,
-  ANTICHEAT_HID_LOCKED: 1 << 1,
-  MODAL_GUARD_PAUSE: 1 << 2,
-  VOICE_PAUSE: 1 << 3,
-} as const;
-
-export const ALL_SHMEM_SAFETY_FLAGS =
-  ShmemSafetyFlags.TAKEOVER_ABORT |
-  ShmemSafetyFlags.ANTICHEAT_HID_LOCKED |
-  ShmemSafetyFlags.MODAL_GUARD_PAUSE |
-  ShmemSafetyFlags.VOICE_PAUSE;
-
-/** Atomic state machine values stored in `ShmemControlPlane.lease_state` (offset 20, u32). */
-export const ShmemLeaseState = {
-  NONE: 0,
-  ACTIVE_DESKTOP: 1,
-  ACTIVE_GAME_REFLEX: 2,
-  PAUSED_VOICE: 3,
-  REVOKED_TAKEOVER: 4,
-  LOCKED_ANTICHEAT: 5,
-} as const;
-
-export type ShmemLeaseStateCode = (typeof ShmemLeaseState)[keyof typeof ShmemLeaseState];
-
-/** Atomic physical-takeover source tier stored in `ShmemControlPlane.takeover_tier` (offset 48, u32). */
-export const ShmemTakeoverTier = {
-  NONE: 0,
-  WAYLAND_CURSOR_DIVERGENCE: 1,
-  LINUX_EVDEV_FASTPATH: 2,
-  WIN_WM_INPUT_RAW: 3,
-  MACOS_CGEVENTTAP: 4,
-  X11_XI2: 5,
-} as const;
-
-export type ShmemTakeoverTierCode = (typeof ShmemTakeoverTier)[keyof typeof ShmemTakeoverTier];
-
-/** Diagnostic/capability flags stored in `ShmemControlPlane.reserved_flags` (offset 52, u32). */
-export const ShmemCapabilityBits = {
-  NONE: 0,
-  CAPTURE_ACTIVE: 1 << 0,
-  HID_READY: 1 << 1,
-  EVDEV_OPT_IN: 1 << 2,
-  DMABUF_ZERO_COPY: 1 << 3,
-} as const;
-
-/** Binary command opcodes stored in `ActionCommandSlot.opcode` (offset 28, u16). */
-export const ActionCommandOpcode = {
-  POINTER_MOVE: 1,
-  POINTER_CLICK: 2,
-  KEY_TAP: 3,
-  KEY_HOLD: 4,
-  KEY_RELEASE: 5,
-  SCROLL: 6,
-  RELEASE_ALL: 7,
-} as const;
-
-export type ActionCommandOpcodeCode =
-  (typeof ActionCommandOpcode)[keyof typeof ActionCommandOpcode];
-
-const VALID_ACTION_OPCODES = new Set<number>(Object.values(ActionCommandOpcode));
-
-/** Bitmask flags stored in `ActionCommandSlot.flags` (offset 30, u16). */
-export const ActionCommandFlags = {
-  NONE: 0,
-  REQUIRE_ROI_MATCH: 1 << 0,
-  ALLOW_GAME_REFLEX: 1 << 1,
-  REHEARSE: 1 << 2,
-} as const;
-
-/** Atomic status values stored in `ActionCommandSlot.status` (offset 52, u32). */
-export const ActionCommandStatus = {
-  EMPTY: 0,
-  QUEUED: 1,
-  COMMITTED: 2,
-  ABORTED_EPOCH: 3,
-  ABORTED_SAFETY: 4,
-  ABORTED_ROI_MISMATCH: 5,
-  ABORTED_MODAL: 6,
-  ABORTED_ANTICHEAT: 7,
-  ABORTED_BOUNDS: 8,
-} as const;
-
-export type ActionCommandStatusCode =
-  (typeof ActionCommandStatus)[keyof typeof ActionCommandStatus];
-
-export interface ShmemControlPlaneSnapshot {
-  readonly magic: string;
-  readonly version: number;
-  readonly controlEpoch: bigint;
-  readonly safetyFlags: number;
-  readonly leaseState: ShmemLeaseStateCode;
-  readonly leaseTargetPid: number;
-  readonly activeCaptureFps: number;
-  readonly lastTakeoverNs: bigint;
-  readonly ringHead: number;
-  readonly ringTail: number;
-  readonly takeoverTier: ShmemTakeoverTierCode;
-  readonly capabilityBits: number;
-  readonly lastRoiHash: bigint;
-}
-
-export interface ActionCommandInput {
-  readonly epoch?: bigint;
-  readonly expectedRoiHash?: bigint;
-  readonly opcode: ActionCommandOpcodeCode;
-  readonly flags?: number;
-  /** Normalized `[0.0, 1.0]` X coordinate (default `0`). */
-  readonly xNorm?: number;
-  /** Normalized `[0.0, 1.0]` Y coordinate (default `0`). */
-  readonly yNorm?: number;
-  /** Pointer button (`1=left, 2=right, 3=middle`) or OS keycode. */
-  readonly buttonOrKeycode?: number;
-  /** Clicks (`0..3`), scroll notches (`-20..20`), or repeat/hold duration (`0..5000`). */
-  readonly aux?: number;
-  /** Target window PID (`0` = any leased PID). */
-  readonly targetPid?: number;
-  readonly enqueuedNs?: bigint;
-}
-
-export interface DecodedActionCommand {
-  readonly slotIndex: number;
-  readonly seq: number;
-  readonly epoch: bigint;
-  readonly expectedRoiHash: bigint;
-  readonly enqueuedNs: bigint;
-  readonly opcode: ActionCommandOpcodeCode;
-  readonly flags: number;
-  readonly xNorm: number;
-  readonly yNorm: number;
-  readonly xNormFp: number;
-  readonly yNormFp: number;
-  readonly buttonOrKeycode: number;
-  readonly aux: number;
-  readonly targetPid: number;
-  readonly status: ActionCommandStatusCode;
-  readonly completedNs: bigint;
-}
-
-export interface ActionEnqueueResult {
-  readonly ok: boolean;
-  readonly slotIndex?: number;
-  readonly seq?: number;
-  readonly epoch?: bigint;
-  readonly reason?: string;
-}
-
-export interface ActionCommitReceipt {
-  readonly committed: boolean;
-  readonly status: ActionCommandStatusCode;
-  readonly slotIndex: number;
-  readonly seq: number;
-  readonly cmdEpoch: bigint;
-  readonly liveEpoch: bigint;
-  readonly safetyFlags: number;
-  readonly latencyNs: bigint;
-  readonly reason?: string;
-}
-
-export interface ActionPreCommitHooks {
-  /** Synchronous pre-commit modal guard (UAC/password/banking/CJK dialog check). */
-  readonly checkModal?: () => { blocked: boolean; reason?: string };
-  /** Optional live ROI hash override (defaults to `controlPlane.lastRoiHash()`). */
-  readonly liveRoiHash?: () => bigint;
-  /** Optional high-resolution monotonic clock in nanoseconds. */
-  readonly nowNs?: () => bigint;
-}
-
-export class ShmemValidationError extends Error {
-  readonly code:
-    | "INVALID_BUFFER_SIZE"
-    | "BAD_MAGIC"
-    | "UNSUPPORTED_VERSION"
-    | "INVALID_OFFSET"
-    | "INVALID_VALUE"
-    | "INVALID_PATH";
-
-  constructor(code: ShmemValidationError["code"], message: string) {
-    super(message);
-    this.name = "ShmemValidationError";
-    this.code = code;
-  }
-}
-
-function defaultNowNs(): bigint {
-  return process.hrtime.bigint();
-}
-
-function assertValidUint32(value: number, label: string, max = 0xffff_ffff): number {
-  if (!Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > max) {
-    throw new ShmemValidationError("INVALID_VALUE", `${label} must be an integer in [0, ${max}].`);
-  }
-  return value >>> 0;
-}
-
-function assertValidCoordNorm(value: number, label: string): number {
-  if (!Number.isFinite(value) || value < 0 || value > 1) {
-    throw new ShmemValidationError(
-      "INVALID_VALUE",
-      `${label} must be a finite normalized coordinate in [0.0, 1.0].`,
-    );
-  }
-  return Math.round(value * ACTION_COORD_FP_SCALE);
-}
-
 /**
  * Deterministic 64-bit FNV-1a hash of a pre-commit ROI pixel/luma buffer.
  * Returns a non-zero `bigint` (mapping `0n -> 1n` so `0n` unambiguously denotes "unset").
@@ -2034,28 +1019,6 @@ export function computeRoiHash64(roiBytes: Uint8Array | Buffer): bigint {
   }
   return hash === 0n ? 1n : hash;
 }
-
-// Byte-aligned word indices into the 64-byte `ShmemControlPlane`:
-// u32 indices: [0]=magic, [1]=version, [2..3]=control_epoch, [4]=safety_flags, [5]=lease_state,
-//              [6]=lease_target_pid, [7]=active_capture_fps, [8..9]=last_takeover_ns,
-//              [10]=ring_head, [11]=ring_tail, [12]=takeover_tier, [13]=capability_bits,
-//              [14..15]=last_roi_hash.
-// u64 indices: [1]=control_epoch (@8), [4]=last_takeover_ns (@32), [7]=last_roi_hash (@56).
-const CP_U32_VERSION = 1;
-const CP_U64_EPOCH = 1;
-const CP_U32_SAFETY_FLAGS = 4;
-const CP_U32_LEASE_STATE = 5;
-const CP_U32_LEASE_TARGET_PID = 6;
-const CP_U32_CAPTURE_FPS = 7;
-const CP_U64_LAST_TAKEOVER_NS = 4;
-const CP_U32_RING_HEAD = 10;
-const CP_U32_RING_TAIL = 11;
-const CP_U32_TAKEOVER_TIER = 12;
-const CP_U32_CAPABILITY_BITS = 13;
-const CP_U64_LAST_ROI_HASH = 7;
-
-// Expected little-endian u32 for ASCII "ANHF" (`0x46484E41` on LE hosts).
-const ANHF_MAGIC_U32 = NATIVE_FRAME_MAGIC.readUInt32LE(0);
 
 /**
  * Lock-free `64-byte` cache-line-aligned `ShmemControlPlane` (`ANHF v2`).
@@ -2156,89 +1119,23 @@ export class ShmemControlPlane {
    * in-place, never truncating an active `mmap`'d region) so concurrent Rust `mmap` processes
    * observe every epoch / `TAKEOVER_ABORT` / `ANTICHEAT_HID_LOCKED` bit flip immediately.
    */
+
+  /**
+   * Attaches this `ShmemControlPlane` to a symlink-proof owner-only `0o600` cross-process OS
+   * shared-memory file (`4,160` bytes) via `openNoFollowSync`.
+   */
   attachOsShmemFile(filePath: string, options: { unlinkOnClose?: boolean } = {}): string {
-    const safePath = assertSafeShmemFilePath(filePath);
-    if (this.osShmFd !== null && this.osShmPath === safePath) {
-      return safePath;
+    if (this.osShmFd !== null && this.osShmPath === filePath.trim()) {
+      return this.osShmPath;
     }
-    const fd = openNoFollowSync(safePath, fsConstants.O_RDWR | fsConstants.O_CREAT, 0o600);
-    try {
-      const st = fstatSync(fd);
-      if (!st.isFile()) {
-        throw new ShmemValidationError("INVALID_PATH", "SHM target is not a regular file.");
-      }
-      if (process.platform !== "win32") {
-        if ((st.mode & 0o022) !== 0) {
-          throw new ShmemValidationError(
-            "INVALID_PATH",
-            `Refused group/world-writable SHM file (mode ${(st.mode & 0o777).toString(8)}).`,
-          );
-        }
-        if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
-          throw new ShmemValidationError(
-            "INVALID_PATH",
-            "Refused SHM file not owned by current user.",
-          );
-        }
-        if ((st.mode & 0o077) !== 0) {
-          fchmodSync(fd, 0o600);
-        }
-      }
-
-      if (st.size < SHMEM_CONTROL_PLANE_BYTES) {
-        const initial = Buffer.alloc(SHMEM_REGION_BYTES);
-        this.serializeHeaderInto(initial);
-        let written = 0;
-        while (written < initial.byteLength) {
-          const n = writeSync(fd, initial, written, initial.byteLength - written, written);
-          if (n <= 0) break;
-          written += n;
-        }
-      } else {
-        const probe = Buffer.alloc(SHMEM_CONTROL_PLANE_BYTES);
-        const nRead = readSync(fd, probe, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
-        const allZeroMagic =
-          nRead < 4 || (probe[0] === 0 && probe[1] === 0 && probe[2] === 0 && probe[3] === 0);
-        if (allZeroMagic) {
-          const initial = Buffer.alloc(SHMEM_REGION_BYTES);
-          this.serializeHeaderInto(initial);
-          let written = 0;
-          while (written < initial.byteLength) {
-            const n = writeSync(fd, initial, written, initial.byteLength - written, written);
-            if (n <= 0) break;
-            written += n;
-          }
-        } else {
-          // Validate existing header fail-closed before attaching.
-          const existing = ShmemControlPlane.fromBytes(probe);
-          if (st.size < SHMEM_REGION_BYTES) {
-            ftruncateSync(fd, SHMEM_REGION_BYTES);
-          }
-          const remoteSnap = existing.snapshot();
-          const localEpoch = Atomics.load(this.u64, CP_U64_EPOCH);
-          const localFlags = Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0;
-          if (remoteSnap.controlEpoch > localEpoch) {
-            this.applyAuthoritativeHeaderBuffer(probe);
-          } else if (localEpoch > remoteSnap.controlEpoch) {
-            this.serializeHeaderInto(this.osScratch64);
-            writeSync(fd, this.osScratch64, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
-          } else if (remoteSnap.safetyFlags !== localFlags) {
-            const merged = (remoteSnap.safetyFlags | localFlags) & ALL_SHMEM_SAFETY_FLAGS;
-            Atomics.store(this.u32, CP_U32_SAFETY_FLAGS, merged >>> 0);
-            this.serializeHeaderInto(this.osScratch64);
-            writeSync(fd, this.osScratch64, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
-          }
-        }
-      }
-    } catch (err) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close failure on error path
-      }
-      throw err;
-    }
-
+    const { fd, safePath } = attachControlPlaneOsShmemFileImpl(filePath, {
+      u32: this.u32,
+      u64: this.u64,
+      osScratch64: this.osScratch64,
+      serializeHeaderInto: (out) => this.serializeHeaderInto(out),
+      applyAuthoritativeHeaderBuffer: (buf) => this.applyAuthoritativeHeaderBuffer(buf),
+      validateFromBytes: (probe) => ShmemControlPlane.fromBytes(probe).snapshot(),
+    });
     this.closeOsShmemFile();
     this.osShmFd = fd;
     this.osShmPath = safePath;
@@ -2248,59 +1145,13 @@ export class ShmemControlPlane {
 
   /** Pulls any newer cross-process Rust `mmap` state from the attached OS SHM file into SAB. */
   syncFromOsFile(): boolean {
-    const fd = this.osShmFd;
-    if (fd === null) return false;
-    let bytesRead: number;
-    try {
-      bytesRead = readSync(fd, this.osScratch64, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
-    } catch {
-      return false;
-    }
-    if (bytesRead < SHMEM_CONTROL_PLANE_BYTES) return false;
-    if (
-      this.osScratch64[0] !== NATIVE_FRAME_MAGIC[0] ||
-      this.osScratch64[1] !== NATIVE_FRAME_MAGIC[1] ||
-      this.osScratch64[2] !== NATIVE_FRAME_MAGIC[2] ||
-      this.osScratch64[3] !== NATIVE_FRAME_MAGIC[3]
-    ) {
-      return false;
-    }
-    const ver = this.osScratch64.readUInt32LE(4);
-    if (ver !== SHMEM_CONTROL_PLANE_VERSION) return false;
-
-    const remoteEpoch = this.osScratch64.readBigUInt64LE(8);
-    const localEpoch = Atomics.load(this.u64, CP_U64_EPOCH);
-    if (remoteEpoch > localEpoch) {
-      this.applyAuthoritativeHeaderBuffer(this.osScratch64);
-      return true;
-    }
-    if (remoteEpoch === localEpoch) {
-      const remoteFlags = (this.osScratch64.readUInt32LE(16) >>> 0) & ALL_SHMEM_SAFETY_FLAGS;
-      const localFlags = Atomics.load(this.u32, CP_U32_SAFETY_FLAGS) >>> 0;
-      if ((remoteFlags & ~localFlags) !== 0) {
-        Atomics.or(this.u32, CP_U32_SAFETY_FLAGS, remoteFlags);
-      }
-      const remoteHead = this.osScratch64.readUInt32LE(40) >>> 0;
-      const remoteTail = this.osScratch64.readUInt32LE(44) >>> 0;
-      const localHead = Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0;
-      const localTail = Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0;
-      if (((remoteHead - localHead) | 0) > 0) {
-        Atomics.store(this.u32, CP_U32_RING_HEAD, remoteHead);
-      }
-      if (((remoteTail - localTail) | 0) > 0) {
-        Atomics.store(this.u32, CP_U32_RING_TAIL, remoteTail);
-      }
-      const remoteTakeoverNs = this.osScratch64.readBigUInt64LE(32);
-      if (remoteTakeoverNs > Atomics.load(this.u64, CP_U64_LAST_TAKEOVER_NS)) {
-        Atomics.store(this.u64, CP_U64_LAST_TAKEOVER_NS, remoteTakeoverNs);
-      }
-      const remoteRoi = this.osScratch64.readBigUInt64LE(56);
-      if (remoteRoi !== 0n && remoteRoi !== Atomics.load(this.u64, CP_U64_LAST_ROI_HASH)) {
-        Atomics.store(this.u64, CP_U64_LAST_ROI_HASH, remoteRoi);
-      }
-      return true;
-    }
-    return false;
+    return syncControlPlaneFromOsFileImpl({
+      fd: this.osShmFd,
+      u32: this.u32,
+      u64: this.u64,
+      osScratch64: this.osScratch64,
+      applyAuthoritativeHeaderBuffer: (buf) => this.applyAuthoritativeHeaderBuffer(buf),
+    });
   }
 
   /** Writes the 64-byte control plane header in-place to the attached OS SHM file (never truncates). */
@@ -2868,93 +1719,22 @@ export class ActionCommandRing {
   }
 
   /** Enqueues one validated 64-byte binary command slot into the lock-free ring. */
+
+  private opsContext(): ActionRingOpsContext {
+    return {
+      buffer: this.buffer,
+      view: this.view,
+      u32: this.u32,
+      u64: this.u64,
+      controlPlane: this.controlPlane,
+      takeNextSeq: () => this.nextSeq++,
+      readSlot: (slotIndex) => this.readSlot(slotIndex),
+    };
+  }
+
+  /** Enqueues one validated 64-byte binary command slot into the lock-free ring. */
   enqueue(cmd: ActionCommandInput): ActionEnqueueResult {
-    if (!VALID_ACTION_OPCODES.has(cmd.opcode)) {
-      return { ok: false, reason: `Unsupported action opcode: ${String(cmd.opcode)}.` };
-    }
-    const flags = cmd.flags ?? ActionCommandFlags.NONE;
-    if (!Number.isInteger(flags) || flags < 0 || flags > 0xffff) {
-      return { ok: false, reason: `Invalid action flags: ${String(flags)}.` };
-    }
-    let xFp: number;
-    let yFp: number;
-    try {
-      xFp = assertValidCoordNorm(cmd.xNorm ?? 0, "xNorm");
-      yFp = assertValidCoordNorm(cmd.yNorm ?? 0, "yNorm");
-    } catch (err) {
-      return { ok: false, reason: err instanceof Error ? err.message : String(err) };
-    }
-    const buttonOrKeycode = cmd.buttonOrKeycode ?? 0;
-    if (
-      !Number.isFinite(buttonOrKeycode) ||
-      !Number.isInteger(buttonOrKeycode) ||
-      buttonOrKeycode < 0 ||
-      buttonOrKeycode > 0xffff_ffff
-    ) {
-      return { ok: false, reason: "Invalid buttonOrKeycode." };
-    }
-    const aux = cmd.aux ?? 0;
-    if (!Number.isFinite(aux) || !Number.isInteger(aux) || aux < -10_000 || aux > 10_000) {
-      return { ok: false, reason: "Invalid aux parameter (out of bounds or non-finite)." };
-    }
-    const targetPid = cmd.targetPid ?? 0;
-    if (!Number.isInteger(targetPid) || targetPid < 0 || targetPid > 0xffff_ffff) {
-      return { ok: false, reason: "Invalid targetPid." };
-    }
-    const expectedRoiHash = cmd.expectedRoiHash ?? 0n;
-    if (expectedRoiHash < 0n || expectedRoiHash > 0xffff_ffff_ffff_ffffn) {
-      return { ok: false, reason: "Invalid expectedRoiHash." };
-    }
-
-    const epoch = cmd.epoch ?? this.controlPlane.controlEpoch();
-    if (typeof epoch !== "bigint" || epoch < 0n || epoch > 0xffff_ffff_ffff_ffffn) {
-      return { ok: false, reason: "Invalid epoch (must be unsigned 64-bit bigint)." };
-    }
-    const enqueuedNs = cmd.enqueuedNs ?? defaultNowNs();
-    if (typeof enqueuedNs !== "bigint" || enqueuedNs < 0n || enqueuedNs > 0xffff_ffff_ffff_ffffn) {
-      return { ok: false, reason: "Invalid enqueuedNs (must be unsigned 64-bit bigint)." };
-    }
-
-    if (this.controlPlane.isOsShmBacked()) {
-      this.controlPlane.syncFromOsFile();
-    }
-    const head = Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0;
-    const tail = Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0;
-    const used = (head - tail) >>> 0;
-    if (used >= ACTION_RING_SLOTS) {
-      return { ok: false, reason: "ActionCommandRing is full (64 slots occupied)." };
-    }
-
-    const slotIndex = head & (ACTION_RING_SLOTS - 1);
-    const slotByteOffset = ACTION_RING_OFFSET + slotIndex * ACTION_SLOT_BYTES;
-    const slotU32Offset = slotByteOffset >>> 2;
-    const slotU64Offset = slotByteOffset >>> 3;
-    const seq = this.nextSeq++;
-
-    Atomics.store(this.u64, slotU64Offset + 0, epoch);
-    Atomics.store(this.u64, slotU64Offset + 1, expectedRoiHash);
-    Atomics.store(this.u64, slotU64Offset + 2, enqueuedNs);
-    this.view.setUint32(slotByteOffset + 24, seq >>> 0, true);
-    this.view.setUint16(slotByteOffset + 28, cmd.opcode, true);
-    this.view.setUint16(slotByteOffset + 30, flags, true);
-    this.view.setInt32(slotByteOffset + 32, xFp, true);
-    this.view.setInt32(slotByteOffset + 36, yFp, true);
-    this.view.setUint32(slotByteOffset + 40, buttonOrKeycode >>> 0, true);
-    this.view.setInt32(slotByteOffset + 44, aux, true);
-    this.view.setUint32(slotByteOffset + 48, targetPid >>> 0, true);
-    Atomics.store(this.u64, slotU64Offset + 7, 0n);
-    Atomics.store(this.u32, slotU32Offset + 13, ActionCommandStatus.QUEUED);
-
-    // Publish slot by advancing ring_head with release semantics.
-    Atomics.store(this.u32, CP_U32_RING_HEAD, (head + 1) >>> 0);
-    if (this.controlPlane.isOsShmBacked()) {
-      this.controlPlane.writeRingSlotToOsFile(
-        slotIndex,
-        new Uint8Array(this.buffer, slotByteOffset, ACTION_SLOT_BYTES),
-      );
-      this.controlPlane.syncToOsFile();
-    }
-    return { ok: true, slotIndex, seq, epoch };
+    return enqueueActionCommandImpl(this.opsContext(), cmd);
   }
 
   /** Reads one slot by index `[0..63]` with strict bounds validation. */
@@ -2997,194 +1777,12 @@ export class ActionCommandRing {
   /**
    * Consumes the next queued slot and enforces the full epoch + safety + ROI + modal
    * pre-commit fence strictly BEFORE invoking `executor`.
-   *
-   * Returns `null` when the ring is empty.
    */
   consumeAndCommit(
     executor: (cmd: DecodedActionCommand) => void,
     hooks: ActionPreCommitHooks = {},
   ): ActionCommitReceipt | null {
-    if (this.controlPlane.isOsShmBacked()) {
-      this.controlPlane.syncFromOsFile();
-    }
-    const tail = Atomics.load(this.u32, CP_U32_RING_TAIL) >>> 0;
-    const head = Atomics.load(this.u32, CP_U32_RING_HEAD) >>> 0;
-    if (tail === head) return null;
-
-    const nowNsFn = hooks.nowNs ?? defaultNowNs;
-    const slotIndex = tail & (ACTION_RING_SLOTS - 1);
-    const slotByteOffset = ACTION_RING_OFFSET + slotIndex * ACTION_SLOT_BYTES;
-    const slotU32Offset = slotByteOffset >>> 2;
-    const slotU64Offset = slotByteOffset >>> 3;
-    const decoded = this.readSlot(slotIndex);
-
-    const finalize = (
-      status: ActionCommandStatusCode,
-      committed: boolean,
-      reason?: string,
-    ): ActionCommitReceipt => {
-      const doneNs = nowNsFn();
-      Atomics.store(this.u64, slotU64Offset + 7, doneNs);
-      Atomics.store(this.u32, slotU32Offset + 13, status);
-      Atomics.store(this.u32, CP_U32_RING_TAIL, (tail + 1) >>> 0);
-      if (this.controlPlane.isOsShmBacked()) {
-        this.controlPlane.writeRingSlotToOsFile(
-          slotIndex,
-          new Uint8Array(this.buffer, slotByteOffset, ACTION_SLOT_BYTES),
-        );
-        this.controlPlane.syncToOsFile();
-      }
-      const latencyNs = doneNs >= decoded.enqueuedNs ? doneNs - decoded.enqueuedNs : 0n;
-      return {
-        committed,
-        status,
-        slotIndex,
-        seq: decoded.seq,
-        cmdEpoch: decoded.epoch,
-        liveEpoch: this.controlPlane.controlEpoch(),
-        safetyFlags: this.controlPlane.safetyFlags(),
-        latencyNs,
-        ...(reason ? { reason } : {}),
-      };
-    };
-
-    // 1. Validate decoded wire bounds & opcode fail-closed.
-    if (
-      !VALID_ACTION_OPCODES.has(decoded.opcode) ||
-      decoded.xNormFp < 0 ||
-      decoded.xNormFp > ACTION_COORD_FP_SCALE ||
-      decoded.yNormFp < 0 ||
-      decoded.yNormFp > ACTION_COORD_FP_SCALE
-    ) {
-      return finalize(ActionCommandStatus.ABORTED_BOUNDS, false, "Corrupted or out-of-bounds action slot.");
-    }
-
-    // 2. Anti-cheat hard lockout check (never bypassed).
-    const flags = this.controlPlane.safetyFlags();
-    const lease = this.controlPlane.leaseState();
-    if (
-      (flags & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0 ||
-      lease === ShmemLeaseState.LOCKED_ANTICHEAT
-    ) {
-      return finalize(
-        ActionCommandStatus.ABORTED_ANTICHEAT,
-        false,
-        "Blocked by SHM ANTICHEAT_HID_LOCKED.",
-      );
-    }
-
-    // 3. Physical user takeover abort check.
-    if (
-      (flags & ShmemSafetyFlags.TAKEOVER_ABORT) !== 0 ||
-      lease === ShmemLeaseState.REVOKED_TAKEOVER
-    ) {
-      return finalize(
-        ActionCommandStatus.ABORTED_SAFETY,
-        false,
-        "Aborted pre-syscall due to physical user TAKEOVER_ABORT.",
-      );
-    }
-
-    // 4. Existing or live sensitive modal guard check (UAC/password/banking/CJK).
-    if ((flags & ShmemSafetyFlags.MODAL_GUARD_PAUSE) !== 0) {
-      return finalize(
-        ActionCommandStatus.ABORTED_MODAL,
-        false,
-        "Aborted pre-syscall due to SHM MODAL_GUARD_PAUSE.",
-      );
-    }
-    if (hooks.checkModal) {
-      const modalRes = hooks.checkModal();
-      if (modalRes.blocked) {
-        this.controlPlane.triggerModalGuardPause(nowNsFn());
-        return finalize(
-          ActionCommandStatus.ABORTED_MODAL,
-          false,
-          modalRes.reason || "Aborted pre-syscall due to unexpected sensitive modal.",
-        );
-      }
-    }
-
-    // 5. Mode-aware voice pause check.
-    const allowGameReflex =
-      (decoded.flags & ActionCommandFlags.ALLOW_GAME_REFLEX) !== 0 &&
-      lease === ShmemLeaseState.ACTIVE_GAME_REFLEX;
-    if ((flags & ShmemSafetyFlags.VOICE_PAUSE) !== 0 && !allowGameReflex) {
-      return finalize(
-        ActionCommandStatus.ABORTED_SAFETY,
-        false,
-        "Paused pre-syscall due to VOICE_PAUSE.",
-      );
-    }
-
-    // 6. Strict monotonic control_epoch fence.
-    const liveEpoch = this.controlPlane.controlEpoch();
-    if (decoded.epoch !== liveEpoch) {
-      return finalize(
-        ActionCommandStatus.ABORTED_EPOCH,
-        false,
-        `Epoch mismatch (cmd=${decoded.epoch.toString()} !== live=${liveEpoch.toString()}).`,
-      );
-    }
-
-    // 7. Pre-commit ROI hash check (defeats desktop TOCTOU / modal swap).
-    const requiresRoi =
-      (decoded.flags & ActionCommandFlags.REQUIRE_ROI_MATCH) !== 0 ||
-      decoded.expectedRoiHash !== 0n;
-    if (requiresRoi) {
-      const liveHash = hooks.liveRoiHash ? hooks.liveRoiHash() : this.controlPlane.lastRoiHash();
-      if (decoded.expectedRoiHash === 0n || liveHash === 0n || decoded.expectedRoiHash !== liveHash) {
-        return finalize(
-          ActionCommandStatus.ABORTED_ROI_MISMATCH,
-          false,
-          "Pre-commit ROI hash mismatch (screen changed before HID syscall).",
-        );
-      }
-    }
-
-    // 8. Target PID lease boundary check.
-    const leasedPid = this.controlPlane.leaseTargetPid();
-    if (leasedPid > 0 && decoded.targetPid > 0 && leasedPid !== decoded.targetPid) {
-      return finalize(
-        ActionCommandStatus.ABORTED_BOUNDS,
-        false,
-        `Target PID ${decoded.targetPid} outside leased PID ${leasedPid}.`,
-      );
-    }
-
-    // 9. Final atomic pre-syscall fence immediately before invoking OS HID dispatch.
-    const finalBlockingMask = allowGameReflex
-      ? ShmemSafetyFlags.TAKEOVER_ABORT |
-        ShmemSafetyFlags.ANTICHEAT_HID_LOCKED |
-        ShmemSafetyFlags.MODAL_GUARD_PAUSE
-      : ALL_SHMEM_SAFETY_FLAGS;
-    const recheckEpoch = this.controlPlane.controlEpoch();
-    const recheckFlags = this.controlPlane.safetyFlags();
-    if (recheckEpoch !== decoded.epoch || (recheckFlags & finalBlockingMask) !== 0) {
-      const status =
-        (recheckFlags & ShmemSafetyFlags.ANTICHEAT_HID_LOCKED) !== 0
-          ? ActionCommandStatus.ABORTED_ANTICHEAT
-          : (recheckFlags & ShmemSafetyFlags.MODAL_GUARD_PAUSE) !== 0
-            ? ActionCommandStatus.ABORTED_MODAL
-            : recheckEpoch !== decoded.epoch
-              ? ActionCommandStatus.ABORTED_EPOCH
-              : ActionCommandStatus.ABORTED_SAFETY;
-      return finalize(status, false, "Final atomic pre-syscall fence aborted command.");
-    }
-
-    // All safety, epoch, ROI, modal, and anti-cheat fences passed: dispatch OS HID syscall.
-    // Advance ring_tail even if executor throws so a failed HID dispatch is NEVER replayed.
-    try {
-      executor(decoded);
-    } catch (err) {
-      finalize(
-        ActionCommandStatus.ABORTED_SAFETY,
-        false,
-        err instanceof Error ? err.message : String(err),
-      );
-      throw err;
-    }
-    return finalize(ActionCommandStatus.COMMITTED, true);
+    return consumeAndCommitActionImpl(this.opsContext(), executor, hooks);
   }
 
   /** Serializes the entire `4,160-byte` SHM control plane + ring region for file/IPC handoff. */
@@ -3208,84 +1806,13 @@ export class ActionCommandRing {
   }
 }
 
-function ensureOwnerOnlyShmemDir(dirPath: string): string {
-  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  const st = lstatSync(dirPath);
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    throw new ShmemValidationError(
-      "INVALID_PATH",
-      `Refused SHM runtime directory that is a symlink or non-directory: ${dirPath}`,
-    );
-  }
-  if (process.platform !== "win32") {
-    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
-      throw new ShmemValidationError(
-        "INVALID_PATH",
-        `Refused SHM runtime directory not owned by current user: ${dirPath}`,
-      );
-    }
-    if ((st.mode & 0o077) !== 0) {
-      chmodSync(dirPath, 0o700);
-    }
-  }
-  assertSafeShmemFilePath(join(dirPath, "probe.shm"));
-  return dirPath;
-}
-
 /**
  * Resolves a symlink-free, owner-only `0o700` per-user OS shared-memory runtime directory:
  * - Linux: `$XDG_RUNTIME_DIR/astra-navi` -> `/dev/shm/astra-navi-<uid>` -> `realpath(tmpdir)/astra-navi-shm-<uid>`
  * - macOS / Windows: per-user `realpath(tmpdir)/astra-navi-shm-<uid>`
  */
 export function resolveDefaultOsShmemDir(env: NodeJS.ProcessEnv = process.env): string {
-  const uidSuffix =
-    typeof process.getuid === "function" ? String(process.getuid()) : "user";
-  const candidates: string[] = [];
-
-  if (process.platform === "linux") {
-    const xdg = env["XDG_RUNTIME_DIR"]?.trim();
-    if (xdg && isAbsolute(xdg) && !CONTROL_CHARS_RE.test(xdg) && !hasTraversalSegment(xdg)) {
-      try {
-        const st = lstatSync(xdg);
-        if (
-          !st.isSymbolicLink() &&
-          st.isDirectory() &&
-          (typeof process.getuid !== "function" || st.uid === process.getuid()) &&
-          (st.mode & 0o022) === 0
-        ) {
-          candidates.push(join(realpathSync(xdg), "astra-navi"));
-        }
-      } catch {
-        // Fall through to /dev/shm
-      }
-    }
-    try {
-      const shmSt = lstatSync("/dev/shm");
-      if (!shmSt.isSymbolicLink() && shmSt.isDirectory()) {
-        candidates.push(join("/dev/shm", `astra-navi-${uidSuffix}`));
-      }
-    } catch {
-      // Fall through to realpath(tmpdir())
-    }
-  }
-
-  try {
-    candidates.push(join(realpathSync(tmpdir()), `astra-navi-shm-${uidSuffix}`));
-  } catch {
-    candidates.push(join(tmpdir(), `astra-navi-shm-${uidSuffix}`));
-  }
-
-  let lastErr: unknown = null;
-  for (const dir of candidates) {
-    try {
-      return ensureOwnerOnlyShmemDir(dir);
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  throw lastErr instanceof Error
-    ? lastErr
-    : new ShmemValidationError("INVALID_PATH", "Unable to provision owner-only OS SHM directory.");
+  return resolveDefaultOsShmemDirImpl(env);
 }
 
 /** Allocates a unique symlink-free `0o600` OS shared-memory file path in the per-user runtime dir. */
@@ -3293,70 +1820,7 @@ export function createDefaultOsShmemFilePath(
   prefix = "anhf-v2",
   env: NodeJS.ProcessEnv = process.env,
 ): string {
-  const safePrefix = prefix.replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24) || "anhf-v2";
-  const dir = resolveDefaultOsShmemDir(env);
-  return join(dir, `${safePrefix}-${process.pid}-${randomBytes(8).toString("hex")}.shm`);
-}
-
-function assertSafeShmemFilePath(filePath: string): string {
-  const trimmed = filePath.trim();
-  if (!trimmed || CONTROL_CHARS_RE.test(trimmed) || UNC_OR_DEVICE_PATH_RE.test(trimmed)) {
-    throw new ShmemValidationError("INVALID_PATH", "Refused unsafe SHM file path.");
-  }
-  if (!isAbsolute(trimmed)) {
-    throw new ShmemValidationError("INVALID_PATH", "SHM file path must be absolute.");
-  }
-  if (hasTraversalSegment(trimmed)) {
-    throw new ShmemValidationError("INVALID_PATH", "SHM file path must not contain '..' traversal.");
-  }
-  const parent = dirname(trimmed);
-  const ancestors: string[] = [];
-  let cur = parent;
-  for (;;) {
-    ancestors.push(cur);
-    const next = dirname(cur);
-    if (next === cur) break;
-    cur = next;
-  }
-  ancestors.reverse();
-  for (const dir of ancestors) {
-    let st: ReturnType<typeof lstatSync>;
-    try {
-      st = lstatSync(dir);
-    } catch {
-      throw new ShmemValidationError("INVALID_PATH", `SHM parent directory unavailable: ${dir}`);
-    }
-    if (st.isSymbolicLink()) {
-      throw new ShmemValidationError(
-        "INVALID_PATH",
-        `Refused SHM file under symlinked ancestor directory: ${dir}`,
-      );
-    }
-    if (!st.isDirectory()) {
-      throw new ShmemValidationError("INVALID_PATH", `SHM ancestor is not a directory: ${dir}`);
-    }
-  }
-  return trimmed;
-}
-
-async function assertOwnerOnlyRegularShmemFile(
-  handle: Awaited<ReturnType<typeof openNoFollow>>,
-): Promise<void> {
-  const st = await handle.stat();
-  if (!st.isFile()) {
-    throw new ShmemValidationError("INVALID_PATH", "SHM target is not a regular file.");
-  }
-  if (process.platform !== "win32") {
-    if ((st.mode & 0o022) !== 0) {
-      throw new ShmemValidationError(
-        "INVALID_PATH",
-        `Refused group/world-writable SHM file (mode ${(st.mode & 0o777).toString(8)}).`,
-      );
-    }
-    if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
-      throw new ShmemValidationError("INVALID_PATH", "Refused SHM file not owned by current user.");
-    }
-  }
+  return createDefaultOsShmemFilePathImpl(prefix, env);
 }
 
 /**
@@ -3367,90 +1831,30 @@ export async function writeShmemRegionFile(
   filePath: string,
   source: ShmemControlPlane | ActionCommandRing,
 ): Promise<void> {
-  const safePath = assertSafeShmemFilePath(filePath);
   const data = source instanceof ActionCommandRing ? source.toRegionBytes() : source.toBytes();
-  const handle = await openNoFollow(safePath, fsConstants.O_WRONLY | fsConstants.O_CREAT, 0o600);
-  try {
-    await assertOwnerOnlyRegularShmemFile(handle);
-    const st = await handle.stat();
-    let written = 0;
-    while (written < data.byteLength) {
-      const res = await handle.write(data, written, data.byteLength - written, written);
-      if (res.bytesWritten <= 0) break;
-      written += res.bytesWritten;
-    }
-    if (st.size > data.byteLength && data.byteLength === SHMEM_REGION_BYTES) {
-      await handle.truncate(data.byteLength);
-    }
-  } finally {
-    await handle.close();
-  }
+  await writeShmemBytesFile(filePath, data);
 }
 
 /**
  * Reads and validates a `64-byte` `ShmemControlPlane` from a symlink-proof file using `openNoFollow`.
  */
 export async function readShmemControlPlaneFile(filePath: string): Promise<ShmemControlPlane> {
-  const safePath = assertSafeShmemFilePath(filePath);
-  const handle = await openNoFollow(safePath, fsConstants.O_RDONLY);
-  try {
-    await assertOwnerOnlyRegularShmemFile(handle);
-    const buf = Buffer.alloc(SHMEM_CONTROL_PLANE_BYTES);
-    const { bytesRead } = await handle.read(buf, 0, SHMEM_CONTROL_PLANE_BYTES, 0);
-    if (bytesRead < SHMEM_CONTROL_PLANE_BYTES) {
-      throw new ShmemValidationError(
-        "INVALID_BUFFER_SIZE",
-        `SHM control plane file truncated (${bytesRead} < ${SHMEM_CONTROL_PLANE_BYTES}).`,
-      );
-    }
-    return ShmemControlPlane.fromBytes(buf);
-  } finally {
-    await handle.close();
-  }
+  const buf = await readShmemExactBytesFile(
+    filePath,
+    SHMEM_CONTROL_PLANE_BYTES,
+    "SHM control plane file truncated",
+  );
+  return ShmemControlPlane.fromBytes(buf);
 }
 
 /**
  * Reads and validates a full `4,160-byte` `ActionCommandRing` region using `openNoFollow`.
  */
 export async function readShmemRegionFile(filePath: string): Promise<ActionCommandRing> {
-  const safePath = assertSafeShmemFilePath(filePath);
-  const handle = await openNoFollow(safePath, fsConstants.O_RDONLY);
-  try {
-    await assertOwnerOnlyRegularShmemFile(handle);
-    const buf = Buffer.alloc(SHMEM_REGION_BYTES);
-    let offset = 0;
-    while (offset < SHMEM_REGION_BYTES) {
-      const { bytesRead } = await handle.read(buf, offset, SHMEM_REGION_BYTES - offset, offset);
-      if (bytesRead <= 0) break;
-      offset += bytesRead;
-    }
-    if (offset < SHMEM_REGION_BYTES) {
-      throw new ShmemValidationError(
-        "INVALID_BUFFER_SIZE",
-        `SHM region file truncated (${offset} < ${SHMEM_REGION_BYTES}).`,
-      );
-    }
-    return ActionCommandRing.fromRegionBytes(buf);
-  } finally {
-    await handle.close();
-  }
-}
-
-export interface ZeroCopyDamageRect {
-  readonly x: number;
-  readonly y: number;
-  readonly width: number;
-  readonly height: number;
-}
-
-export interface ZeroCopyCaptureDamageMeta {
-  readonly frameSeq: number;
-  readonly capturedNs: bigint;
-  readonly width: number;
-  readonly height: number;
-  readonly roiHash: bigint;
-  readonly transport: "dxgi_nt_handle" | "pipewire_dmabuf" | "pipewire_memfd" | "iosurface_xpc";
-  readonly dirtyRects: readonly ZeroCopyDamageRect[];
-  readonly moveRectCount: number;
-  readonly fastSkip: boolean;
+  const buf = await readShmemExactBytesFile(
+    filePath,
+    SHMEM_REGION_BYTES,
+    "SHM region file truncated",
+  );
+  return ActionCommandRing.fromRegionBytes(buf);
 }
