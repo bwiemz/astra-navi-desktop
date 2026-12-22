@@ -58,6 +58,7 @@ import {
   type OsKeyringProbeResult,
 } from "../core/secrets.ts";
 import { HER_COMMAND_ENV } from "../core/shell.ts";
+import { withoutSecrets } from "../core/secrets.ts";
 import {
   formatMigrationReport,
   runAgentMigration,
@@ -2947,37 +2948,42 @@ export async function runCli(
 
       if (sub === "start") {
         if (flags["foreground"] === true) {
-          const daemon = deps.createDaemon
-            ? deps.createDaemon()
-            : new AstraDaemon({
-                serveIpcWhileLocked: true,
-                turnBudgets: DEFAULT_TURN_BUDGETS,
-                // No desktop of its own: with none attached, a repair report goes to his phone.
-                selfRepair: { phoneWhenNoDesktop: true },
-              });
-          await daemon.start();
-          remindOfPendingRecoveryKey(
-            shouldPromptRecoveryKey(daemon.hasSavedUserData(), {
-              recoveryKeyPending: daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
-            }),
-            err,
-          );
-          const lockedNote = daemon.isLocked()
-            ? " (locked — unlock via auth.unlockWithPassphrase)"
-            : "";
-          out.write(
-            `AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}${lockedNote}\n`,
-          );
-          await new Promise<void>((resolveStop) => {
-            const onSig = (): void => {
-              process.off("SIGINT", onSig);
-              process.off("SIGTERM", onSig);
-              void daemon.stop().finally(resolveStop);
-            };
-            process.on("SIGINT", onSig);
-            process.on("SIGTERM", onSig);
-          });
-          return 0;
+          const removeGuards = installHeadlessDaemonProcessGuards({ stderr: err });
+          try {
+            const daemon = deps.createDaemon
+              ? deps.createDaemon()
+              : new AstraDaemon({
+                  serveIpcWhileLocked: true,
+                  turnBudgets: DEFAULT_TURN_BUDGETS,
+                  // No desktop of its own: with none attached, a repair report goes to his phone.
+                  selfRepair: { phoneWhenNoDesktop: true },
+                });
+            await daemon.start();
+            remindOfPendingRecoveryKey(
+              shouldPromptRecoveryKey(daemon.hasSavedUserData(), {
+                recoveryKeyPending: daemon.getEncryptedStore()?.isRecoveryKeyPending() === true,
+              }),
+              err,
+            );
+            const lockedNote = daemon.isLocked()
+              ? " (locked — unlock via auth.unlockWithPassphrase)"
+              : "";
+            out.write(
+              `AstraDaemon listening on ${daemon.getIpcServer()?.socketPath ?? "in-process"}${lockedNote}\n`,
+            );
+            await new Promise<void>((resolveStop) => {
+              const onSig = (): void => {
+                process.off("SIGINT", onSig);
+                process.off("SIGTERM", onSig);
+                void daemon.stop().finally(resolveStop);
+              };
+              process.on("SIGINT", onSig);
+              process.on("SIGTERM", onSig);
+            });
+            return 0;
+          } finally {
+            removeGuards();
+          }
         }
 
         const cliPath = resolve(import.meta.dirname, "index.ts");
@@ -3463,6 +3469,37 @@ export async function runCli(
     err.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
+}
+
+export interface HeadlessDaemonGuardOptions {
+  stderr?: CliOutputStream;
+  onUnhandledRejection?: (reason: unknown) => void;
+}
+
+/**
+ * Installs an `unhandledRejection` guard for the headless daemon process so an unexpected
+ * background rejection logs a secret-scrubbed diagnostic instead of crashing the daemon.
+ * Returns a disposer that removes the installed listener.
+ */
+export function installHeadlessDaemonProcessGuards(
+  options: HeadlessDaemonGuardOptions = {},
+): () => void {
+  const errOut = options.stderr ?? process.stderr;
+  const onRejection = (reason: unknown): void => {
+    const raw =
+      reason instanceof Error ? (reason.stack ?? reason.message) : String(reason);
+    const safe = withoutSecrets(raw);
+    try {
+      errOut.write(`[astra-daemon] unhandledRejection: ${safe}\n`);
+    } catch {
+      // Ignore stderr write errors while exiting or under broken pipes.
+    }
+    options.onUnhandledRejection?.(reason);
+  };
+  process.on("unhandledRejection", onRejection);
+  return () => {
+    process.off("unhandledRejection", onRejection);
+  };
 }
 
 function isExecutedDirectly(): boolean {

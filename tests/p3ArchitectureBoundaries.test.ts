@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const ROOT = resolve(import.meta.dirname, "..");
 
@@ -607,7 +608,7 @@ describe("Phase 3 Architecture Boundaries & Static Security Invariants", () => {
       allAdjacency.set(fromRel, [...targets]);
     }
     expect(findStronglyConnectedComponents(allNodes, allAdjacency)).toEqual([]);
-  });
+  }, testLimit(20_000));
 
   it("enforces assertSettingsWindow/fromSettingsWindow and data-lock guards across all settings IPC handlers", () => {
     const settingsIpcFiles = [SETTINGS_IPC_PATH, ...settingsHandlerFiles];

@@ -3,7 +3,9 @@ import {
   classifyInferenceEndpoint,
   convertFunctionsToOpenAiTools,
   OpenAiCompatibleSession,
+  openAiModelSupportsTemperature,
   probeOpenAiModels,
+  usesOpenAiMaxCompletionTokens,
   type ChatSessionLike,
   type InferenceBackendConfig,
   type OpenAiServerPreset,
@@ -135,8 +137,10 @@ export class OpenAiAdapter implements ProviderAdapter {
     const baseBody: Record<string, unknown> = {
       model: modelId,
       messages,
-      temperature: req.temperature ?? 0.3,
-      max_tokens: req.maxTokens ?? 1024,
+      ...(openAiModelSupportsTemperature(modelId) ? { temperature: req.temperature ?? 0.3 } : {}),
+      ...(usesOpenAiMaxCompletionTokens(modelId)
+        ? { max_completion_tokens: req.maxTokens ?? 1024 }
+        : { max_tokens: req.maxTokens ?? 1024 }),
       stream: false,
       ...(tools.length > 0 ? { tools } : {}),
       ...(req.responseSchema
@@ -159,25 +163,43 @@ export class OpenAiAdapter implements ProviderAdapter {
       ...(this.apiKey ? { Authorization: `Bearer ${this.apiKey}` } : {}),
     };
 
-    const post = (withThinkingToggle: boolean): Promise<Response> =>
+    const post = (withThinkingToggle: boolean, bodyOverride: Record<string, unknown> = baseBody): Promise<Response> =>
       this.fetchImpl(`${this.apiBaseUrl}/chat/completions`, {
         method: "POST",
         headers,
         body: JSON.stringify(
           withThinkingToggle
-            ? { ...baseBody, chat_template_kwargs: { enable_thinking: false } }
-            : baseBody,
+            ? { ...bodyOverride, chat_template_kwargs: { enable_thinking: false } }
+            : bodyOverride,
         ),
         signal: req.signal,
       });
 
-    // Preserve Qwen3.5 `enable_thinking: false` + 400/422 retry invariant for compatible servers.
+    // Preserve Qwen3.5 `enable_thinking: false` + 400/422 retry invariant for compatible servers,
+    // and retry with `max_completion_tokens` if an endpoint rejects `max_tokens`.
     const tryThinkingToggle = this.locality !== "remote-internet";
-    let res = await post(tryThinkingToggle);
-    if (tryThinkingToggle && (res.status === 400 || res.status === 422)) {
+    let activeBody = baseBody;
+    let useThinkingToggle = tryThinkingToggle;
+    let res = await post(useThinkingToggle, activeBody);
+    if (useThinkingToggle && (res.status === 400 || res.status === 422)) {
       const errBody = await res.text().catch(() => "");
       if (/chat_template_kwargs|enable_thinking|extra_body|unknown|unrecognized|additional/i.test(errBody)) {
-        res = await post(false);
+        useThinkingToggle = false;
+        res = await post(false, activeBody);
+      } else if (activeBody["max_tokens"] !== undefined && /max_completion_tokens/i.test(errBody)) {
+        activeBody = { ...activeBody, max_completion_tokens: activeBody["max_tokens"] };
+        delete activeBody["max_tokens"];
+        res = await post(useThinkingToggle, activeBody);
+      } else {
+        throw new Error(`OpenAI provider returned HTTP ${res.status}: ${errBody.slice(0, 180)}`);
+      }
+    }
+    if (res.status === 400 && activeBody["max_tokens"] !== undefined) {
+      const errBody = await res.text().catch(() => "");
+      if (/max_completion_tokens/i.test(errBody)) {
+        activeBody = { ...activeBody, max_completion_tokens: activeBody["max_tokens"] };
+        delete activeBody["max_tokens"];
+        res = await post(useThinkingToggle, activeBody);
       } else {
         throw new Error(`OpenAI provider returned HTTP ${res.status}: ${errBody.slice(0, 180)}`);
       }
@@ -190,7 +212,9 @@ export class OpenAiAdapter implements ProviderAdapter {
     }
 
     const data = (await res.json()) as {
+      error?: { message?: string } | string;
       choices?: {
+        finish_reason?: string | null;
         message?: {
           content?: string | null;
           tool_calls?: { id?: string; function?: { name?: string; arguments?: string } }[];
@@ -198,12 +222,23 @@ export class OpenAiAdapter implements ProviderAdapter {
       }[];
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     };
-    const msg = data.choices?.[0]?.message;
+    if (data.error !== undefined && data.error !== null) {
+      const detail =
+        typeof data.error === "string"
+          ? data.error
+          : data.error.message ?? JSON.stringify(data.error);
+      throw new Error(`OpenAI provider error: ${detail.slice(0, 180)}`);
+    }
+    const firstChoice = data.choices?.[0];
+    const msg = firstChoice?.message;
     const text = typeof msg?.content === "string" ? msg.content : "";
     if (text && req.onTextChunk) req.onTextChunk(text);
+    const truncatedByLength = firstChoice?.finish_reason === "length";
 
     const toolCalls = Array.isArray(msg?.tool_calls)
-      ? msg.tool_calls.map((c, idx) => {
+      ? msg.tool_calls
+          .filter(() => !truncatedByLength)
+          .map((c, idx) => {
           const wireName = c.function?.name ?? "";
           const realName = nameMap?.wireToReal.get(wireName) ?? wireName;
           let params: Record<string, unknown> = {};
@@ -237,6 +272,10 @@ export class OpenAiAdapter implements ProviderAdapter {
       provider: "openai",
       modelId,
       locality: this.locality,
+      ...(typeof firstChoice?.finish_reason === "string"
+        ? { finishReason: firstChoice.finish_reason }
+        : {}),
+      ...(truncatedByLength ? { truncatedByLength: true } : {}),
       ...(data.usage
         ? {
             usage: {

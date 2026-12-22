@@ -1832,10 +1832,6 @@ export function registerEcosystemSubsystem(
       }
     }
 
-    if (throwOnError && errors.length > 0) {
-      throw errors[0];
-    }
-
     const sc = listeners.sync;
     const stopSyncServer = async (): Promise<void> => {
       if (!syncHttpServer) return;

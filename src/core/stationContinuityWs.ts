@@ -1302,13 +1302,25 @@ export class StationContinuityHub {
     }
   }
 
-  private closeClient(client: ContinuityWsClient, code: number, reason: string): void {
+  private closeClient(
+    client: ContinuityWsClient,
+    code: number,
+    reason: string,
+    options?: { forceImmediate?: boolean },
+  ): void {
     if (client.closed) return;
     client.closed = true;
     this.clients.delete(client);
+    const delayMs = options?.forceImmediate ? 50 : 250;
+    const forceTimer = setTimeout(() => {
+      if (!client.socket.destroyed) client.socket.destroy();
+    }, delayMs);
+    forceTimer.unref?.();
+    client.socket.once("close", () => clearTimeout(forceTimer));
     try {
       client.socket.end(encodeWsCloseFrame(code, reason));
     } catch {
+      clearTimeout(forceTimer);
       client.socket.destroy();
     }
   }
@@ -1317,14 +1329,14 @@ export class StationContinuityHub {
   dropDevice(deviceId: string, reason = "device-revoked"): void {
     for (const client of [...this.clients]) {
       if (client.device.id === deviceId) {
-        this.closeClient(client, VOICE_WS_CLOSE_GOING_AWAY, reason);
+        this.closeClient(client, VOICE_WS_CLOSE_GOING_AWAY, reason, { forceImmediate: true });
       }
     }
   }
 
   dropAll(reason = "station-stopped"): void {
     for (const client of [...this.clients]) {
-      this.closeClient(client, VOICE_WS_CLOSE_GOING_AWAY, reason);
+      this.closeClient(client, VOICE_WS_CLOSE_GOING_AWAY, reason, { forceImmediate: true });
     }
   }
 

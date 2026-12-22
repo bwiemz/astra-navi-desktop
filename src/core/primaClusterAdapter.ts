@@ -591,6 +591,7 @@ export interface ClusterStreamResult {
   readonly tokens: number;
   readonly serverCertSha256: string;
   readonly negotiatedGroup: string | null;
+  readonly finishReason?: string | null;
 }
 
 const TOOL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_.:-]{0,127}$/;

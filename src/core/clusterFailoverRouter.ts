@@ -83,6 +83,8 @@ export interface ClusterRoutedTurnResult extends FailoverTurnResult {
   readonly localFallbackProvider: ProviderKind | null;
   /** Structured tool calls emitted by either the remote cluster peer or local fallback adapter on this step. */
   readonly toolCalls?: readonly { id: string; name: string; params: Record<string, unknown> }[];
+  readonly finishReason?: string | null;
+  readonly truncatedByLength?: boolean;
 }
 
 function isOpenAiCompatBackend(backend: ConfiguredClusterPeer["backend"]): boolean {
@@ -236,6 +238,8 @@ export async function runModelRouterClusterTurn(deps: {
       negotiatedGroup: null,
       serverCertSha256: null,
       localFallbackProvider: local.id,
+      ...(res.finishReason ? { finishReason: res.finishReason } : {}),
+      ...(res.truncatedByLength || res.finishReason === "length" ? { truncatedByLength: true } : {}),
       ...(res.toolCalls && res.toolCalls.length > 0 ? { toolCalls: res.toolCalls } : {}),
     };
   };
@@ -272,6 +276,8 @@ export async function runModelRouterClusterTurn(deps: {
   let negotiatedGroup: string | null = null;
   let serverCertSha256: string | null = null;
   let usedLocalProvider: ProviderKind | null = null;
+  let localFinishReason: string | null = null;
+  let localTruncatedByLength = false;
   const clusterEmittedToolCalls: { id: string; name: string; params: Record<string, unknown> }[] = [];
   let localEmittedToolCalls: { id: string; name: string; params: Record<string, unknown> }[] = [];
 
@@ -359,6 +365,9 @@ export async function runModelRouterClusterTurn(deps: {
         onTextChunk: request.onTextChunk,
       });
       localEmittedToolCalls = localRes.toolCalls ? [...localRes.toolCalls] : [];
+      localFinishReason = localRes.finishReason ?? null;
+      localTruncatedByLength =
+        localRes.truncatedByLength === true || localRes.finishReason === "length";
       return localRes.text;
     },
     toolGate: request.toolGate,
@@ -374,6 +383,12 @@ export async function runModelRouterClusterTurn(deps: {
 
   const emittedToolCalls =
     result.executedOn === "cluster" ? clusterEmittedToolCalls : localEmittedToolCalls;
+  const effectiveFinishReason =
+    result.executedOn === "cluster" ? (result.finishReason ?? null) : localFinishReason;
+  const effectiveTruncatedByLength =
+    result.executedOn === "cluster"
+      ? effectiveFinishReason === "length"
+      : localTruncatedByLength || effectiveFinishReason === "length";
 
   return {
     ...result,
@@ -381,6 +396,8 @@ export async function runModelRouterClusterTurn(deps: {
     negotiatedGroup,
     serverCertSha256,
     localFallbackProvider: usedLocalProvider,
+    ...(effectiveFinishReason ? { finishReason: effectiveFinishReason } : {}),
+    ...(effectiveTruncatedByLength ? { truncatedByLength: true } : {}),
     ...(emittedToolCalls.length > 0 ? { toolCalls: emittedToolCalls } : {}),
   };
 }
