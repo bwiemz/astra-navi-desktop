@@ -32,6 +32,7 @@ interface SnapshotUndoModuleLike extends Record<string, unknown> {
       workspace?: string;
       allowPrivate?: boolean;
     }): Promise<SnapshotRecordLike>;
+    recordPostChange(snapshotId: string): Promise<unknown>;
     undo(snapshotId: string): Promise<UndoResultLike>;
   };
 }
@@ -92,6 +93,7 @@ describe("Tier 5 Adversarial — SnapshotUndoManager Relative Workspace Resoluti
     expect(snap.targets[0]?.kind).toBe("file");
 
     await writeFile(notePath, "MUTATED_WS_NOTE\n", "utf8");
+    await mgr.recordPostChange(snap.snapshotId);
     const undone = await mgr.undo(snap.snapshotId);
     expect(undone.ok).toBe(true);
     expect(undone.restoredPaths).toContain(notePath);
@@ -151,6 +153,7 @@ describe("Tier 5 Adversarial — SnapshotUndoManager Relative Workspace Resoluti
     });
     expect(symWsSnap.targets[0]?.path).toBe(realWsFile);
     await writeFile(realWsFile, "REAL_WS_MUTATED", "utf8");
+    await mgr.recordPostChange(symWsSnap.snapshotId);
     const symWsUndo = await mgr.undo(symWsSnap.snapshotId);
     expect(symWsUndo.ok).toBe(true);
     expect(await readFile(realWsFile, "utf8")).toBe("REAL_WS_ORIG");
@@ -165,6 +168,7 @@ describe("Tier 5 Adversarial — SnapshotUndoManager Relative Workspace Resoluti
       reason: "concurrent-undo-test",
     });
     await writeFile(raceFile, "RACE_MUTATED\n", "utf8");
+    await mgr.recordPostChange(raceSnap.snapshotId);
     const results = await Promise.all(
       Array.from({ length: 10 }, () => mgr.undo(raceSnap.snapshotId)),
     );

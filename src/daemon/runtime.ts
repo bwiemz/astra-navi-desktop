@@ -159,7 +159,7 @@ import {
 import { createPlatformAdapter, type PlatformAdapter } from "../core/platform/adapter.ts";
 import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
 import type { ProviderAdapter } from "../core/providers/index.ts";
-import { sealPreRestoreBackups } from "../core/profileBackup.ts";
+import { recoverInterruptedProfileRestore, sealPreRestoreBackups } from "../core/profileBackup.ts";
 import type { Reach } from "../core/reach.ts";
 import { type AccessibilitySwitch, createAccessibilitySwitch, stopAccessibilitySwitch } from "../core/accessibilitySwitch.ts";
 import type { Recall } from "../core/recall.ts";
@@ -2251,6 +2251,12 @@ export class AstraDaemon {
       }
       throw error;
     }
+    // Before anything of hers is read or re-sealed: roll back any profile restore interrupted mid-flight.
+    await recoverInterruptedProfileRestore(this.dataPath, { encryptedStore }).catch(
+      (error: unknown) => {
+        console.warn("[daemon] could not recover interrupted profile restore:", error);
+      },
+    );
     // Before anything of hers is read or re-sealed: which plain files at the names of her sealed
     // ones are hers (left by an older version when her data was first sealed). No other is read.
     establishSealedSince(encryptedStore, { sealedBefore });
@@ -3520,6 +3526,8 @@ export class AstraDaemon {
       await this.screenTimeline?.stop().catch(() => undefined);
       this.screenTimeline = null;
       this.connectorManager = null;
+      await this.reminders?.flush().catch(() => undefined);
+      await this.config.whenSaved().catch(() => undefined);
       this.store?.close();
       this.store = null;
       this.encryptedStore = null;

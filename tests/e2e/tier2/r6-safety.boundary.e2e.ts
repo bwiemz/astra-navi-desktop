@@ -271,6 +271,7 @@ interface SnapshotUndoManagerLike {
     workspace?: string;
     allowPrivate?: boolean;
   }): Promise<{ snapshotId: string; backend: string }>;
+  recordPostChange(snapshotId: string): Promise<unknown>;
   undo(snapshotId: string): Promise<{
     ok: boolean;
     snapshotId: string;
@@ -1072,6 +1073,7 @@ describe("R6 Trust & Safety — Tier 2 Boundary & Corner Cases (F6.1–F6.5)", (
         reason: "edit",
       });
       await writeFile(file, "v2\n", "utf8");
+      await mgr.recordPostChange(snap.snapshotId);
 
       const firstUndo = await mgr.undo(snap.snapshotId);
       expect(firstUndo.ok).toBe(true);

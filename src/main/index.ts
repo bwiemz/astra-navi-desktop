@@ -20,6 +20,7 @@ import { createGrantKillSwitchHook } from "../core/capabilityGrants.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { ConfigStore } from "../core/config.ts";
 import { KeyUnavailableError, type EncryptedStore } from "../core/encryptedStore.ts";
+import { SealedConfigFile } from "../core/sealedConfigFile.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
 import { isGameRunning, type GameWatch } from "../core/gameWatch.ts";
 import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
@@ -207,9 +208,11 @@ import {
   connectedDisplays,
   createDesktopUiActions,
   createMainAuxState,
+  StageRendererRecoveryGuard,
   createRecentErrorRecorder,
   createUpdaterInhibitorTracker,
   createWorkPresenceControllerHelper,
+  handleStageRenderProcessGone,
   perchDisplaysNow,
   readCursorScreenPoint,
   registerAppProtocolSchemes,
@@ -836,6 +839,7 @@ function sendStageCrop(): void {
 /** `--import-model` runs without her daemon: the store it opens to seal the model's key with. */
 let commandLineImportStore: EncryptedStore | null = null;
 
+const stageCrashRecovery = new StageRendererRecoveryGuard();
 const modelFiles = createModelFiles({
   encryptedStore: () => daemon?.getEncryptedStore() ?? commandLineImportStore,
   scheme: SCHEME,
@@ -844,6 +848,13 @@ const modelFiles = createModelFiles({
   bundledRoot: resolveBundledRoot(app.getAppPath()),
   sendToWindow,
   appState,
+  onImportedStandaloneModel: async () => {
+    if (config.value.characterBundle) {
+      await config.update({ characterBundle: null }).catch((error: unknown) => {
+        console.warn("[model] could not clear saved character bundle after import:", error);
+      });
+    }
+  },
   defaultModelPath: join(
     resolveBundledRoot(app.getAppPath()),
     "assets",
@@ -1043,12 +1054,35 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
     resyncMarks: () => {
       void theseTwo.resync();
     },
+    onRenderProcessGone: (details) => {
+      handleStageRenderProcessGone(details, {
+        recoveryGuard: stageCrashRecovery,
+        getMainWindow: () => mainWindow,
+        setMainWindowNull: () => {
+          mainWindow = null;
+          stage = null;
+          linuxInputRegion?.dispose();
+          linuxInputRegion = null;
+        },
+        setRecreatingWindow: (recreating) => {
+          recreatingWindow = recreating;
+        },
+        createWindow: (opts) => createWindow(opts),
+        syncMainWebcamStatus,
+        syncDesktopCursorGazeTimer,
+        sendPresence,
+        rebuildTrayMenu,
+      });
+    },
   });
   // A lock tells the page to stop drawing her only when it happens. A page loaded while the
   // screen is locked (the desktop started locked, or the window was made again) is told now:
   // it listens from its first script on.
   created.contents.on("did-finish-load", () => {
     if (screenLocked && !window.isDestroyed()) created.contents.send("stage:suspend", true);
+    if (shouldYieldStage2d() && !window.isDestroyed()) {
+      created.contents.send("stage:yield-2d", { yield: true });
+    }
   });
   created.contents.on("did-finish-load", sendStageCrop);
   attachNavigationGuards(created.contents, {
@@ -1106,8 +1140,23 @@ function restrictPermissions(): void {
   );
 }
 
+function shouldYieldStage2d(): boolean {
+  return (
+    (fullscreenGameActive && config.value.yieldToGames) ||
+    aux.avatarStudioStageYielded ||
+    aux.stageYieldLowPower
+  );
+}
+
 function showWindow(focusInput: boolean): void {
-  if (!mainWindow) createWindow();
+  if (lockedEncryptionError !== null) {
+    settings.openSettings();
+    return;
+  }
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    stageCrashRecovery.reset();
+    createWindow({ showOnReady: "show" });
+  }
   mainWindow?.show();
   if (focusInput) {
     mainWindow?.focus();
@@ -1651,6 +1700,14 @@ async function importFromCommandLine(): Promise<boolean> {
       commandLineImportStore = store;
     },
     packIntoBundle,
+    onImportedStandaloneModel: async (store) => {
+      config.useSealedStorage(new SealedConfigFile(store));
+      await config.load();
+      if (!config.locked && config.value.characterBundle) {
+        await config.update({ characterBundle: null });
+        await config.whenSaved();
+      }
+    },
   });
 }
 
@@ -1740,11 +1797,13 @@ async function shutDown(): Promise<void> {
   unsubscribeAttachedEvents = null;
   unsubscribeAttachedLink?.();
   unsubscribeAttachedLink = null;
+  await config.whenSaved().catch(() => undefined);
   config.setRemoteBacking(null);
   brain = null; engine = null; noticeWatch = null; gameWatch = null; agenda = null; agendaWatch = null; initiative = null;
   const runtime = desktopRuntime;
   desktopRuntime = null; daemon = null; attachedClient = null; attachedMode = false; attachedPresence = null;
   await runtime?.dispose();
+  await config.whenSaved().catch(() => undefined);
   await voice.dispose();
 }
 
@@ -1769,6 +1828,7 @@ async function main(): Promise<void> {
     isQuitting: () => quitting,
     setQuitting: (next) => { quitting = next; },
     showWindow,
+    showLockedWindow: () => settings.openSettings(),
     onSecondInstance: () => startupWindowCoordinator.onSecondInstance(),
   });
   let cleanedUp = false;
@@ -2189,6 +2249,14 @@ async function main(): Promise<void> {
     isAttachedMode: () => attachedMode,
     onPowerSleepOrLock,
     onPowerWakeOrUnlock,
+    isScreenStillLocked: () => {
+      try {
+        if (powerMonitor.getSystemIdleState(60) === "locked") return true;
+      } catch {
+        // Platform or test harness may not expose idle state.
+      }
+      return daemon?.getOsEventBus()?.isPolledScreenLocked() === true;
+    },
   });
   powerMonitor.on("suspend", () => { lockAtStart?.stop(); pmContinuity.onSuspend(); });
   powerMonitor.on("lock-screen", () => { lockAtStart?.stop(); pmContinuity.onLockScreen(); });

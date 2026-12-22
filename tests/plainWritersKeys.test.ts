@@ -391,6 +391,7 @@ describe("a file an undo puts back (restore-file)", () => {
     });
     await writeFile(file, "after\n");
     await chmod(file, 0o600);
+    await manager.recordPostChange(record.snapshotId);
     onWindows();
     refuseRenamesOnto(/[\\/]notes\.txt$/, 1);
 
@@ -415,6 +416,7 @@ describe("a file an undo puts back (restore-file)", () => {
       reason: "plain writers",
     });
     await writeFile(file, "after\n");
+    await manager.recordPostChange(record.snapshotId);
     // The temporary name is made from a random id: here that id is known, and a link waits at
     // the name made from it, as one would where the name could be guessed.
     hooks.uuid = "0f0e0d0c-0b0a-4908-8706-050403020100";
@@ -454,6 +456,7 @@ describe("a file in a folder an undo puts back (restore-dir-item)", () => {
     });
     await writeFile(file, "after\n");
     await chmod(file, 0o600);
+    await manager.recordPostChange(record.snapshotId);
     onWindows();
     refuseRenamesOnto(/[\\/]chapter\.txt$/, 1);
 

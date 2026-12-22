@@ -1005,7 +1005,8 @@ body[data-advanced="false"] .advanced-only {
   gap: 8px;
 }
 
-#safe-mode-banner {
+#safe-mode-banner,
+#damaged-sealed-files-banner {
   width: 100%;
   margin: 0 auto 14px;
   max-width: var(--page-max);
@@ -1021,7 +1022,8 @@ body[data-advanced="false"] .advanced-only {
   gap: 10px;
 }
 
-#safe-mode-banner[hidden] {
+#safe-mode-banner[hidden],
+#damaged-sealed-files-banner[hidden] {
   display: none;
 }
 

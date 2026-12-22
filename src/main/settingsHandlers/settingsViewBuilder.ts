@@ -520,6 +520,7 @@ export function buildSettingsViewSnapshot(
     },
     desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
     ...(state.lastBootstrapStatus ? { bootstrapStatus: state.lastBootstrapStatus } : {}),
+    damagedSealedFiles: deps.encryptedStore?.()?.getDamagedNonEssentialFiles() ?? [],
     encryption: buildEncryptionStatusView(deps),
     listeners: (() => {
       const lc = config.value.listeners;

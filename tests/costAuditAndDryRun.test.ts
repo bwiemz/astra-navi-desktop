@@ -438,6 +438,7 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
         reason: "rpc-test",
       });
       await writeFile(targetFile, "after rpc", "utf8");
+      await handle.snapshotUndo.recordPostChange(snap.snapshotId);
 
       const undoRes = await client.call<{ ok: boolean; restoredPaths: string[] }>("safety.undo", {
         snapshotId: snap.snapshotId,

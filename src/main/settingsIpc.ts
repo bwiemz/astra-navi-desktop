@@ -855,6 +855,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
 
   function openSettings(): void {
     if (settingsWindow && !settingsWindow.isDestroyed()) {
+      if (settingsWindow.isMinimized()) settingsWindow.restore();
       settingsWindow.show();
       settingsWindow.focus();
       return;
