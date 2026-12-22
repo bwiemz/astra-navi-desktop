@@ -5,6 +5,7 @@ import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodeRecord } from "./episodic.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import {
   advanceSkillMastery,
   createSkillMasteryRecord,
@@ -1720,14 +1721,8 @@ export class ProjectKnowledgeGraphStore {
       : "";
     return this.runSerialized(async () => {
       const state = await this.loadInternal();
-      const needles = (options?.matchTokens ?? [])
-        .map((t) => t.trim().toLowerCase())
-        .filter((t) => t.length >= 3);
-      const matchesTokens = (text: string): boolean => {
-        if (needles.length === 0) return false;
-        const lower = text.toLowerCase();
-        return needles.some((n) => lower.includes(n));
-      };
+      const tokenMatcher = compileErasureTokenMatcher(options?.matchTokens);
+      const matchesTokens = (text: string): boolean => tokenMatcher.matches(text);
 
       const purgedNodeIds: string[] = [];
 
@@ -1803,7 +1798,7 @@ export class ProjectKnowledgeGraphStore {
           (Object.hasOwn(state.projects, cleanPid) ? 1 : 0)
         : 0;
       const tokenResiduals =
-        needles.length > 0
+        tokenMatcher.tokens.length > 0
           ? state.facts.filter((f) => matchesTokens(JSON.stringify(f))).length +
             Object.values(state.astGraphs).filter((a) => matchesTokens(JSON.stringify(a))).length +
             state.resolutionEpisodes.filter((ep) => matchesTokens(JSON.stringify(ep))).length +

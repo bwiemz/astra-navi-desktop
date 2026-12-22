@@ -46,9 +46,26 @@ export function mountMemoryOsPrivacyPanel(
   const erasureCompEl = doc.getElementById("erasure-compartment-id") as HTMLInputElement | null;
   const erasureReasonEl = doc.getElementById("erasure-reason") as HTMLInputElement | null;
   const erasureRunBtn = doc.getElementById("erasure-run-btn") as HTMLButtonElement | null;
+  const erasurePreviewBox = doc.getElementById("erasure-preview-box") as HTMLElement | null;
+  const erasurePreviewSummary = doc.getElementById("erasure-preview-summary");
+  const erasurePreviewExcerpts = doc.getElementById("erasure-preview-excerpts");
+  const erasureConfirmBtn = doc.getElementById("erasure-confirm-btn") as HTMLButtonElement | null;
+  const erasureCancelBtn = doc.getElementById("erasure-cancel-btn") as HTMLButtonElement | null;
   const erasureRefreshBtn = doc.getElementById("erasure-refresh-receipts-btn") as HTMLButtonElement | null;
   const erasureStatusEl = doc.getElementById("erasure-status-line");
   const erasureReceiptListEl = doc.getElementById("erasure-receipt-list");
+  let pendingErasureRequest: {
+    targetIds?: readonly string[];
+    matchTokens?: readonly string[];
+    compartmentId?: string;
+    reason: string;
+  } | null = null;
+  const clearErasurePreview = (): void => {
+    pendingErasureRequest = null;
+    if (erasurePreviewBox) erasurePreviewBox.hidden = true;
+    if (erasurePreviewSummary) erasurePreviewSummary.textContent = "";
+    if (erasurePreviewExcerpts) erasurePreviewExcerpts.replaceChildren();
+  };
 
   const anlifePassEl = doc.getElementById("anlife-passphrase") as HTMLInputElement | null;
   const anlifePathEl = doc.getElementById("anlife-file-path") as HTMLInputElement | null;
@@ -295,6 +312,14 @@ export function mountMemoryOsPrivacyPanel(
     }
   });
 
+  for (const field of [erasureQueryEl, erasureIdEl, erasureCompEl, erasureReasonEl]) {
+    field?.addEventListener("input", () => {
+      if (pendingErasureRequest) {
+        clearErasurePreview();
+      }
+    });
+  }
+
   erasureRunBtn?.addEventListener("click", async () => {
     const queryToken = erasureQueryEl?.value.trim() ?? "";
     const targetId = erasureIdEl?.value.trim() ?? "";
@@ -302,20 +327,80 @@ export function mountMemoryOsPrivacyPanel(
     const reason = erasureReasonEl?.value.trim() || "Owner requested 7-surface erasure";
 
     if (!queryToken && !targetId && !compartmentId) {
+      clearErasurePreview();
       if (erasureStatusEl) {
         erasureStatusEl.textContent = "Enter a target query/token, target ID, or compartment ID.";
       }
       return;
     }
 
+    const request = {
+      ...(targetId ? { targetIds: [targetId] } : {}),
+      ...(queryToken ? { matchTokens: [queryToken] } : {}),
+      ...(compartmentId ? { compartmentId } : {}),
+      reason,
+    };
+
     if (erasureRunBtn) erasureRunBtn.disabled = true;
+    clearErasurePreview();
     try {
-      const res = await erasureApi.run({
+      const res = await erasureApi.preview({
         ...(targetId ? { targetIds: [targetId] } : {}),
         ...(queryToken ? { matchTokens: [queryToken] } : {}),
         ...(compartmentId ? { compartmentId } : {}),
-        reason,
       });
+      if (!res.ok) {
+        if (erasureStatusEl) erasureStatusEl.textContent = `Preview failed: ${res.error}`;
+        return;
+      }
+      const c = res.preview.counts;
+      pendingErasureRequest = request;
+      if (erasurePreviewSummary) {
+        erasurePreviewSummary.textContent =
+          `Preview: ${c.totalMatches} match(es) will be erased — ` +
+          `${c.memoryFacts} memory note(s), ${c.memoryEdges} graph edge(s), ` +
+          `${c.episodes} episode(s), ${c.turns} turn(s), ` +
+          `${c.memoryOsNodes} Memory OS node(s), ${c.vcrCassettes} VCR cassette(s), ` +
+          `${c.evalLogLines} eval log line(s). Confirm to execute permanent erasure.`;
+      }
+      if (erasurePreviewExcerpts) {
+        const items = res.preview.excerpts.map((ex) => {
+          const li = doc.createElement("li");
+          li.textContent = `[${ex.surface}] ${ex.snippet}`;
+          return li;
+        });
+        erasurePreviewExcerpts.replaceChildren(...items);
+      }
+      if (erasurePreviewBox) erasurePreviewBox.hidden = false;
+      if (erasureStatusEl) {
+        erasureStatusEl.textContent =
+          `Preview ready (${c.totalMatches} match(es)). Nothing has been erased yet.`;
+      }
+    } catch (err: unknown) {
+      if (erasureStatusEl) {
+        erasureStatusEl.textContent = err instanceof Error ? err.message : String(err);
+      }
+    } finally {
+      if (erasureRunBtn) erasureRunBtn.disabled = false;
+    }
+  });
+
+  erasureCancelBtn?.addEventListener("click", () => {
+    clearErasurePreview();
+    if (erasureStatusEl) {
+      erasureStatusEl.textContent = "Erasure canceled — nothing was deleted.";
+    }
+  });
+
+  erasureConfirmBtn?.addEventListener("click", async () => {
+    const request = pendingErasureRequest;
+    if (!request) return;
+    if (erasureConfirmBtn) erasureConfirmBtn.disabled = true;
+    if (erasureCancelBtn) erasureCancelBtn.disabled = true;
+    if (erasureRunBtn) erasureRunBtn.disabled = true;
+    try {
+      const res = await erasureApi.run(request);
+      clearErasurePreview();
       if (!res.ok) {
         if (erasureStatusEl) erasureStatusEl.textContent = `Erasure failed: ${res.error}`;
       } else {
@@ -329,10 +414,13 @@ export function mountMemoryOsPrivacyPanel(
         await refreshAll();
       }
     } catch (err: unknown) {
+      clearErasurePreview();
       if (erasureStatusEl) {
         erasureStatusEl.textContent = err instanceof Error ? err.message : String(err);
       }
     } finally {
+      if (erasureConfirmBtn) erasureConfirmBtn.disabled = false;
+      if (erasureCancelBtn) erasureCancelBtn.disabled = false;
       if (erasureRunBtn) erasureRunBtn.disabled = false;
     }
   });

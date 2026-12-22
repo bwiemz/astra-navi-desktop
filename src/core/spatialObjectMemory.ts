@@ -9,6 +9,7 @@ import {
   PROVENANCE_CLASSES,
   type ProvenanceClass,
 } from "./memory.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { hasUnseen, withoutUnseen } from "./unseen.ts";
 
@@ -909,9 +910,7 @@ export class SpatialObjectMemoryStore {
       const targetIds = new Set(
         (options.targetIds ?? []).map((id) => id.trim()).filter(Boolean),
       );
-      const matchTokens = (options.matchTokens ?? [])
-        .map((t) => t.trim().toLowerCase())
-        .filter((t) => t.length >= 2);
+      const tokenMatcher = compileErasureTokenMatcher(options.matchTokens);
       const objectLabels = (options.objectLabels ?? [])
         .map((l) => l.trim().toLowerCase())
         .filter(Boolean);
@@ -950,11 +949,8 @@ export class SpatialObjectMemoryStore {
             const labelMatch = objectLabels.some(
               (needle) => labelLower === needle || labelLower.includes(needle),
             );
-            const tokenMatch = matchTokens.some(
-              (tok) =>
-                row.id.toLowerCase().includes(tok) ||
-                labelLower.includes(tok) ||
-                zoneLower.includes(tok),
+            const tokenMatch = tokenMatcher.matches(
+              `${row.id} ${row.object_label} ${row.room_zone}`,
             );
             const timeMatch =
               hasTimeWindow && row.last_seen_ts >= sinceMs && row.last_seen_ts <= untilMs;

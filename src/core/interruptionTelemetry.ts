@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpistemicDecisionRecord } from "./epistemicPolicySeam.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 
@@ -1347,16 +1348,11 @@ export class InterruptionTelemetryStore {
       } else {
         const idSet = new Set(filter.eventIds ?? []);
         const decSet = new Set(filter.epistemicDecisionIds ?? []);
-        const tokens = (filter.matchTokens ?? [])
-          .map((t) => t.trim().toLowerCase())
-          .filter((t) => t.length >= 3);
+        const matcher = compileErasureTokenMatcher(filter.matchTokens);
         state.events = state.events.filter((ev) => {
           if (idSet.has(ev.id)) return false;
           if (ev.epistemicDecisionId && decSet.has(ev.epistemicDecisionId)) return false;
-          if (tokens.length > 0) {
-            const hay = JSON.stringify(ev).toLowerCase();
-            if (tokens.some((tok) => hay.includes(tok))) return false;
-          }
+          if (matcher.tokens.length > 0 && matcher.matches(JSON.stringify(ev))) return false;
           return true;
         });
       }
