@@ -5,6 +5,7 @@ import type {
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
 import {
+  estimateTextTokens,
   estimateWireTokens,
   fitWireMessagesToContext,
   isWireContextOverflowError,
@@ -1200,6 +1201,7 @@ export interface ChatSessionLike {
   setChatHistory(items: ChatHistoryItem[]): void;
   prompt(text: string, options?: ChatSessionPromptOptions): Promise<string>;
   consumeDroppedExchanges?(): number;
+  meter?(): { input: number; output: number; held: number; size: number; kept: number } | null;
   decide(
     options: unknown,
     extra?: {
@@ -1212,7 +1214,7 @@ export interface ChatSessionLike {
 }
 
 function approxTokens(text: string): number {
-  return Math.max(1, Math.ceil(text.length / 4));
+  return Math.max(1, estimateTextTokens(text));
 }
 
 /**

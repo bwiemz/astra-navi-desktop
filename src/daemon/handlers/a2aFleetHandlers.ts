@@ -1,6 +1,7 @@
 import { A2aFleetOrchestrator } from "../../core/a2aFleetOrchestrator.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { FourDeviceLeaseLedger } from "../../core/continuity.ts";
+import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { StationContinuityHub } from "../../core/stationContinuityWs.ts";
 import type {
   A2aFleetActionResult,
@@ -21,6 +22,8 @@ import type { DaemonRpcHandler } from "../ipcServer.ts";
 
 export interface A2aFleetHandlerDeps {
   readonly config: ConfigStore;
+  readonly dataPath?: string;
+  readonly getEncryptedStore?: () => EncryptedStore | null;
   readonly isLocked: () => boolean;
   readonly getStationContinuityHub?: () => StationContinuityHub | null;
   readonly getLeaseLedger?: () => FourDeviceLeaseLedger | null;
@@ -37,6 +40,9 @@ export interface A2aFleetController {
     context?: { readonly trustedLocalOwner?: boolean },
   ): A2aFleetActionResult;
   abortMission(missionId: string, reason?: string): Promise<A2aFleetActionResult>;
+  hydrateIfPersisted(): Promise<boolean>;
+  flushPersistence(): Promise<void>;
+  releaseLockedCaches(): void;
   dispose(): Promise<void>;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
 }
@@ -51,6 +57,8 @@ export function createA2aFleetHandlers(deps: A2aFleetHandlerDeps): A2aFleetContr
   const getOrchestrator = (): A2aFleetOrchestrator => {
     if (!orchestrator) {
       orchestrator = new A2aFleetOrchestrator({
+        ...(deps.dataPath ? { dataDir: deps.dataPath } : {}),
+        ...(deps.getEncryptedStore ? { getEncryptedStore: deps.getEncryptedStore } : {}),
         isHandsOff: () => deps.config.value.handsOff === true,
         isVaultLocked: () => deps.isLocked(),
         getStationContinuityHub: () => deps.getStationContinuityHub?.() ?? null,
@@ -58,6 +66,20 @@ export function createA2aFleetHandlers(deps: A2aFleetHandlerDeps): A2aFleetContr
       });
     }
     return orchestrator;
+  };
+
+  const hydrateIfPersisted = async (): Promise<boolean> => {
+    if (deps.isLocked()) return false;
+    return getOrchestrator().hydrateIfPersisted();
+  };
+
+  const flushPersistence = async (): Promise<void> => {
+    if (!orchestrator) return;
+    await orchestrator.flushPersistence();
+  };
+
+  const releaseLockedCaches = (): void => {
+    orchestrator?.releaseLockedCaches();
   };
 
   const getSnapshot = (): A2aFleetSnapshot => {
@@ -141,8 +163,12 @@ export function createA2aFleetHandlers(deps: A2aFleetHandlerDeps): A2aFleetContr
   };
 
   const buildRpcHandlers = (): Record<string, DaemonRpcHandler> => ({
-    "a2aFleet.status": () => getSnapshot(),
-    "a2aFleet.localIdentity": () => {
+    "a2aFleet.status": async () => {
+      if (!deps.isLocked()) await hydrateIfPersisted().catch(() => false);
+      return getSnapshot();
+    },
+    "a2aFleet.localIdentity": async () => {
+      if (!deps.isLocked()) await hydrateIfPersisted().catch(() => false);
       const id = getOrchestrator().getLocalIdentity();
       return {
         nodeId: id.nodeId,
@@ -151,7 +177,8 @@ export function createA2aFleetHandlers(deps: A2aFleetHandlerDeps): A2aFleetContr
         signingPublicKeyPem: id.signingPublicKeyPem,
       };
     },
-    "a2aFleet.enrollNode": (params) => {
+    "a2aFleet.enrollNode": async (params) => {
+      if (!deps.isLocked()) await hydrateIfPersisted().catch(() => false);
       if (!isPlainRecord(params) || !isPlainRecord(params["card"])) {
         return { ok: false, code: "INVALID_REQUEST", message: "Missing signed Agent Card." };
       }
@@ -162,9 +189,12 @@ export function createA2aFleetHandlers(deps: A2aFleetHandlerDeps): A2aFleetContr
           : {}),
       });
     },
-    "a2aFleet.revokeNode": (params) =>
-      revokeNode(typeof params["nodeId"] === "string" ? params["nodeId"] : ""),
-    "a2aFleet.dispatchMission": (params) => {
+    "a2aFleet.revokeNode": async (params) => {
+      if (!deps.isLocked()) await hydrateIfPersisted().catch(() => false);
+      return revokeNode(typeof params["nodeId"] === "string" ? params["nodeId"] : "");
+    },
+    "a2aFleet.dispatchMission": async (params) => {
+      if (!deps.isLocked()) await hydrateIfPersisted().catch(() => false);
       if (!isPlainRecord(params)) {
         return { ok: false, code: "INVALID_REQUEST", message: "Invalid mission dispatch payload." };
       }
@@ -176,7 +206,8 @@ export function createA2aFleetHandlers(deps: A2aFleetHandlerDeps): A2aFleetContr
           : [],
       });
     },
-    "a2aFleet.approveStep": (params) => {
+    "a2aFleet.approveStep": async (params) => {
+      if (!deps.isLocked()) await hydrateIfPersisted().catch(() => false);
       if (!isPlainRecord(params)) {
         return { ok: false, code: "INVALID_REQUEST", message: "Invalid step approval payload." };
       }
@@ -199,11 +230,13 @@ export function createA2aFleetHandlers(deps: A2aFleetHandlerDeps): A2aFleetContr
         { trustedLocalOwner: params["ownerConfirmed"] === true && params["approvalToken"] === undefined },
       );
     },
-    "a2aFleet.abortMission": (params) =>
-      abortMission(
+    "a2aFleet.abortMission": async (params) => {
+      if (!deps.isLocked()) await hydrateIfPersisted().catch(() => false);
+      return abortMission(
         typeof params["missionId"] === "string" ? params["missionId"] : "",
         typeof params["reason"] === "string" ? params["reason"] : undefined,
-      ),
+      );
+    },
   });
 
   return {
@@ -214,6 +247,9 @@ export function createA2aFleetHandlers(deps: A2aFleetHandlerDeps): A2aFleetContr
     dispatchMission,
     approveStep,
     abortMission,
+    hydrateIfPersisted,
+    flushPersistence,
+    releaseLockedCaches,
     dispose,
     buildRpcHandlers,
   };

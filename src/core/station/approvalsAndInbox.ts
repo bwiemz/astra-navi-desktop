@@ -165,14 +165,19 @@ export async function handleApproveRoute(
     throw new Refusal(400, "That is not an answer to a question.");
   }
   const matchingCard = findApprovalCardById(host, id);
+  const matchingQueued = host.continuityHub.getQueuedAction(id);
   if (
     host.knownPcOnlyApprovalIds.has(id) ||
     host.knownPcOnlyRecoveryIds.has(id) ||
     isPcOnlyApprovalCard(matchingCard) ||
     isPcOnlyRecoveryProposal(host, matchingRecovery) ||
+    matchingQueued?.pcOnly === true ||
     (matchingCard &&
       host.continuityHub.isXrOnlyRegisteredDevice(device.id) &&
-      isXrHighImpactCommand(matchingCard.command, matchingCard.title))
+      isXrHighImpactCommand(matchingCard.command, matchingCard.title)) ||
+    (matchingQueued &&
+      host.continuityHub.isXrOnlyRegisteredDevice(device.id) &&
+      isXrHighImpactCommand(matchingQueued.command, matchingQueued.title))
   ) {
     throw new Refusal(403, "pc-only-approval", null, {
       ok: false,
@@ -181,7 +186,7 @@ export async function handleApproveRoute(
   }
   const rawApprovalToken = field(body, "approvalToken");
   if (rawApprovalToken !== undefined) {
-    const cardCommand = matchingCard?.command ?? id;
+    const cardCommand = matchingCard?.command ?? matchingQueued?.command ?? id;
     const tokenCheck = host.continuityHub.verifySuppliedApprovalToken({
       approvalId: id,
       command: cardCommand,
@@ -221,6 +226,24 @@ export async function handleApproveRoute(
       allow,
     });
     return;
+  }
+  if (matchingQueued && matchingQueued.status === "pending") {
+    const queuedResult = host.continuityHub.resolveQueuedActionByVerifiedOwner({
+      id: matchingQueued.approvalId,
+      allow,
+      device: publicView(device),
+    });
+    if (queuedResult && !queuedResult.ok) {
+      throw new Refusal(queuedResult.status, queuedResult.error ?? "approval-rejected", null, {
+        ok: false,
+        code: queuedResult.code,
+        reason: queuedResult.reason,
+      });
+    }
+    if (queuedResult?.ok) {
+      sendJson(response, 200, { ok: true, id: matchingQueued.approvalId, allow });
+      return;
+    }
   }
   // Legacy `/approve` is gated by paired device token, owner role, PC-only guard, and <= 5m fresh
   // auth above (cryptographic `CrossDeviceApprovalToken` verification is enforced unconditionally

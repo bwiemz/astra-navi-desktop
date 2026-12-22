@@ -34,7 +34,7 @@ import {
 } from "../hardwareTuner.ts";
 import { scrubTextForCloud } from "../hybridPipeline.ts";
 import type { WordLogitBiasCarrier } from "../llamaServerBackend.ts";
-import type { ModelBinding, ModelRouter, TaskRoutingContext } from "../modelRouter.ts";
+import { stripMemoriesForCloud, type ModelBinding, type ModelRouter, type TaskRoutingContext } from "../modelRouter.ts";
 import {
   BRAIN_MODELS,
   findCatalogEntry,
@@ -734,16 +734,21 @@ export async function openChatSession(
       }
     }
   }
-  const staleRouted = host.getRoutedSession();
-  if (staleRouted) {
+  const clearRoutedSession = (onlyHomeCluster: boolean): void => {
+    const stale = host.getRoutedSession();
+    if (!stale) return;
+    const isHomeCluster = stale.key.startsWith("home-cluster:");
+    if (onlyHomeCluster ? !isHomeCluster : isHomeCluster) return;
     syncHistoryFromActiveSession(host);
-    staleRouted.session.dispose();
+    stale.session.dispose();
     host.setRoutedSession(null);
     host.setRoutedStale(false);
     host.setRoutedSessionWasIsolated(false);
     host.setRoutedSessionSyncedCount(0);
-  }
+  };
+  clearRoutedSession(false);
   if (explicitBinding) {
+    clearRoutedSession(true);
     const existingRemote = host.getRemoteSession();
     if (existingRemote) {
       syncHistoryFromActiveSession(host);
@@ -805,6 +810,7 @@ export async function openChatSession(
       });
     }
     const remoteLeavesMachine = checked.ok && checked.leavesMachine;
+    clearRoutedSession(true);
     host.cancelIdleUnload();
     host.setResting(false);
     const existingRemote = host.getRemoteSession();
@@ -881,28 +887,102 @@ export async function openChatSession(
       const configuredPeers = await clusterController.listConfiguredPeers();
       const healthyPeer = configuredPeers.find((peer) => clusterController.isNodeRoutable(peer.id));
       if (healthyPeer) {
+        const clusterRouteKey = `home-cluster:${activeTaskId}:${healthyPeer.id}:${healthyPeer.modelId ?? ""}`;
+        const label = `${healthyPeer.modelId || healthyPeer.label} (home-cluster)`;
+        const existingRouted = host.getRoutedSession();
+        const needsHistoryTransferUpgrade =
+          allowHistoryTransfer &&
+          host.isRoutedSessionWasIsolated() &&
+          host.getRoutedSessionSyncedCount() === 0 &&
+          host.getHistoryRef().length > 0;
+        if (
+          existingRouted &&
+          !host.isRoutedStale() &&
+          existingRouted.moved !== true &&
+          existingRouted.key === clusterRouteKey &&
+          !needsHistoryTransferUpgrade
+        ) {
+          options.onStatus({ stage: "ready", label });
+          return existingRouted.session;
+        }
+        const priorSamePeerItems =
+          existingRouted &&
+          existingRouted.key === clusterRouteKey &&
+          !needsHistoryTransferUpgrade
+            ? existingRouted.session.getChatHistory().filter((item) => item.type !== "system")
+            : null;
+        syncHistoryFromActiveSession(host);
+        const existingRemote = host.getRemoteSession();
+        if (existingRemote) {
+          existingRemote.dispose();
+          host.setRemoteSession(null);
+          host.setRemoteStale(false);
+          host.setRemoteSessionWasIsolated(false);
+          host.setRemoteSessionSyncedCount(0);
+        }
+        const loaded = host.getLoaded();
+        if (loaded) {
+          if (!loaded.stale) loaded.session.dispose?.();
+          loaded.stale = true;
+        }
+        host.getRoutedSession()?.session.dispose();
+        const effectiveSystem = scrubTextForCloud(
+          stripMemoriesForCloud(systemPrompt),
+          new Map(),
+          options.home,
+          options.userName,
+        );
         const clusterSession = new ClusterRoutedChatSession({
           modelRouter,
           taskId: activeTaskId,
-          systemPrompt,
+          systemPrompt: effectiveSystem,
           peerId: healthyPeer.id,
+          peerHost: healthyPeer.host,
+          peerLabel: healthyPeer.label,
           ...(healthyPeer.modelId ? { modelId: healthyPeer.modelId } : {}),
           sessionReadLocalOnly: () => host.isSessionLocalOnly(),
         });
-        const history = host.getHistoryRef();
-        if (history.length > 0) {
-          clusterSession.setChatHistory([{ type: "system", text: systemPrompt }, ...history]);
-        }
-        options.onStatus({
-          stage: "ready",
-          label: `${healthyPeer.modelId || healthyPeer.label} (home-cluster)`,
+        host.setRoutedSession({
+          key: clusterRouteKey,
+          session: clusterSession,
+          label,
         });
+        host.setRoutedStale(false);
+        host.setRoutedSessionWasIsolated(true);
+        const history = host.getHistoryRef();
+        if (priorSamePeerItems && priorSamePeerItems.length > 0) {
+          clusterSession.setChatHistory([
+            { type: "system", text: effectiveSystem },
+            ...priorSamePeerItems,
+          ]);
+          host.setRoutedSessionSyncedCount(priorSamePeerItems.length);
+        } else if (allowHistoryTransfer && history.length > 0) {
+          const allowedHistory = await host.filterHistoryForCloud(
+            history,
+            "openai",
+            "private-lan",
+          );
+          const sanitized = sanitizeHistoryForCloud(
+            allowedHistory,
+            options.home,
+            options.userName,
+          );
+          clusterSession.setChatHistory([
+            { type: "system", text: effectiveSystem },
+            ...sanitized,
+          ]);
+          host.setRoutedSessionSyncedCount(sanitized.length);
+        } else {
+          host.setRoutedSessionSyncedCount(0);
+        }
+        options.onStatus({ stage: "ready", label });
         return clusterSession;
       }
     } catch {
       // Fail open to local engine when cluster store is locked or unavailable.
     }
   }
+  clearRoutedSession(true);
   return host.nativeLocalSession(systemPrompt, { download: !heldBackHere });
 }
 

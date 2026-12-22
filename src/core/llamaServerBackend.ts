@@ -1695,6 +1695,14 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     return executeManagedComplete(this.completionsAndSlotsHost(), req);
   }
 
+  getContextSize(): number {
+    return this.currentConfig().contextSize ?? 16_384;
+  }
+
+  isRunning(): boolean {
+    return this.conn !== null;
+  }
+
   /** `ProviderAdapter.createSession()` backed by the unified loopback `llama-server`. */
   createSession(options: {
     taskId: string;

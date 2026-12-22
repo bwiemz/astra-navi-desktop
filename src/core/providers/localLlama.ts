@@ -81,6 +81,10 @@ class DeferredLocalLlamaSession implements ChatSessionLike {
     return session.decide(options, extra);
   }
 
+  meter(): { input: number; output: number; held: number; size: number; kept: number } | null {
+    return this.inner?.meter?.() ?? null;
+  }
+
   dispose(): void {
     this.disposed = true;
     this.inner?.dispose();

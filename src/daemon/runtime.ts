@@ -828,6 +828,7 @@ export class AstraDaemon {
       this.v5Handlers.spatialMemory.releaseLockedCaches();
       this.v5Handlers.executionEngine.releaseLockedCaches();
       this.v5Handlers.homeCluster.releaseLockedCaches();
+      this.v5Handlers.a2aFleet.releaseLockedCaches();
       this.v5Handlers.durableHtn.releaseLockedCaches();
       this.v5Handlers.flourishing.releaseLockedCaches();
       this.v5Handlers.whiteBoxProbes.releaseLockedCaches();
@@ -838,6 +839,7 @@ export class AstraDaemon {
       this.v5Handlers.omniShadow.releaseLockedCaches();
       this.v5Handlers.roomTwin.releaseLockedCaches();
       this.v5Handlers.roboticsSafety.releaseLockedCaches();
+      this.evolutionSdft.cancelActiveOvernightRun("screen locked");
       this.emitClearedGaze(false, true);
       this.missions?.handleVaultLock();
       void killActiveWorkflows("screen-lock").catch(() => undefined);
@@ -853,6 +855,7 @@ export class AstraDaemon {
         void this.v5Handlers.omniShadow.hydrateIfPersisted().catch(() => undefined);
         void this.v5Handlers.roomTwin.hydrateIfPersisted().catch(() => undefined);
         void this.v5Handlers.roboticsSafety.getBridge().hydrateIfPersisted().catch(() => undefined);
+        void this.v5Handlers.a2aFleet.hydrateIfPersisted().catch(() => undefined);
       }
     }
   }
@@ -866,6 +869,7 @@ export class AstraDaemon {
       this.missions?.abortAllSubWorkers("hands-off");
       this.board?.abortActiveSync();
       this.v5Handlers.subWorkerCow.abortAll("hands-off");
+      this.evolutionSdft.cancelActiveOvernightRun("hands-off enabled");
       this.buildWatch.onHandsOff(true);
       this.vaultRagIndex = null;
       this.vaultRagRootsKey = "";
@@ -2672,6 +2676,7 @@ export class AstraDaemon {
     this.fastVoiceTimers = companionReach.fastVoiceTimers;
     this.fastFollowUps = companionReach.fastFollowUps;
     this.reach = companionReach.reach;
+    await this.v5Handlers.a2aFleet.hydrateIfPersisted().catch(() => undefined);
     await this.ambientContinuity.reconcilePersistedBuildTasks();
     await this.buildWatch.start();
     if (this.buildWatch.isOwnerPaused()) {
@@ -3222,6 +3227,7 @@ export class AstraDaemon {
           this.lastTurnEndedAtMs = ts;
         },
         enqueueChatTurn: (fn) => {
+          this.evolutionSdft.cancelActiveOvernightRun("user chat started");
           const run = this.chatSendQueue.then(fn);
           this.chatSendQueue = run.then(
             () => undefined,
@@ -3387,6 +3393,7 @@ export class AstraDaemon {
     this.noticeWatch?.dispose();
     this.agendaWatch?.stop();
     await this.v5Handlers.roomProtocols.dispose().catch(() => undefined);
+    this.evolutionSdft.cancelActiveOvernightRun("daemon stopping");
     await this.v5Handlers.reachyMini.dispose().catch(() => undefined);
     await this.v5Handlers.a2aFleet.dispose().catch(() => undefined);
     await this.v5Handlers.subWorkerCow.dispose().catch(() => undefined);

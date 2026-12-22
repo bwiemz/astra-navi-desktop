@@ -1,13 +1,23 @@
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
-  buildStitchPrompt,
   CascadeController,
   DEFAULT_CASCADE_CONFIG,
-  EscalationRefusedError,
   type CascadeConfig,
   type CascadeEscalationTarget,
-  type PlannedToolCall,
 } from "./cascade.ts";
+import {
+  CascadeAwareSession,
+  stripMemoriesForCloud as stripMemoriesForCloudImpl,
+  stripNotesForCloud as stripNotesForCloudImpl,
+} from "./cascadeSession.ts";
+
+export function stripMemoriesForCloud(systemPrompt: string): string {
+  return stripMemoriesForCloudImpl(systemPrompt);
+}
+
+export function stripNotesForCloud(promptText: string): string {
+  return stripNotesForCloudImpl(promptText);
+}
 import {
   appendCloudProfileCardToSystemPrompt,
   type CloudProfileCardStore,
@@ -76,9 +86,7 @@ import {
   classifyInferenceEndpoint,
   providerSendsToBindingBaseUrl,
   scrubJsonValueStrings,
-  type BeforeModelStepHook,
   type ChatSessionLike,
-  type ChatSessionPromptOptions,
   type OpenAiServerPreset,
 } from "./openaiBackend.ts";
 import {
@@ -239,188 +247,6 @@ function mergeRoutingContext(
   if (extra.sessionReadLocalOnly === true) merged.sessionReadLocalOnly = true;
   if (extra.tainted === true) merged.tainted = true;
   return merged;
-}
-
-export function stripMemoriesForCloud(systemPrompt: string): string {
-  return systemPrompt.replace(
-    /<memories>[\s\S]*?<\/memories>/gi,
-    "<memories>\n(excluded — off-machine model)\n</memories>",
-  );
-}
-
-export function stripNotesForCloud(promptText: string): string {
-  return promptText.replace(
-    /\n*\[your notes\](?:\s*\(from your own memory;[^)]*\))?[\s\S]*?(?=\n+\[form\]|$)/gi,
-    "",
-  );
-}
-
-interface EscalationInput {
-  text: string;
-  primaryReply: string;
-  toolResults: readonly { tool: string; result: string }[];
-  plannedToolCalls: readonly PlannedToolCall[];
-  /**
-   * The session has read something that stays on this computer (a memory, a connector
-   * record...), in this turn or an earlier one: any reply of it may quote that.
-   */
-  sessionReadLocalOnly: boolean;
-}
-
-type EscalationSessionFactory = (input: EscalationInput) => Promise<{
-  session: ChatSessionLike;
-  targetLabel: string;
-  leavesMachine: boolean;
-} | null>;
-
-/** True when a history item records a call to a tool whose result stays on this computer. */
-function callsLocalOnlyTool(item: ChatHistoryItem): boolean {
-  return (
-    item.type === "model" &&
-    item.response.some(
-      (part) =>
-        typeof part === "object" &&
-        part.type === "functionCall" &&
-        LOCAL_ONLY_RESULT_TOOLS.has(part.name),
-    )
-  );
-}
-
-class CascadeAwareSession implements ChatSessionLike {
-  private readonly primary: ChatSessionLike;
-  private readonly escalateSessionFactory?: EscalationSessionFactory;
-  private readonly cascadeController: CascadeController;
-  private readonly userAddress?: () => string;
-  private readonly home?: string;
-  private readonly userName?: string;
-  private readonly isSessionLocalOnly?: () => boolean;
-  /** Set once any turn of this session ran a local-only tool; cleared with its history. */
-  private readLocalOnly = false;
-
-  constructor(
-    primary: ChatSessionLike,
-    cascadeController: CascadeController,
-    escalateSessionFactory?: EscalationSessionFactory,
-    userAddress?: () => string,
-    home?: string,
-    userName?: string,
-    isSessionLocalOnly?: () => boolean,
-  ) {
-    this.primary = primary;
-    this.isSessionLocalOnly = isSessionLocalOnly;
-    this.cascadeController = cascadeController;
-    this.escalateSessionFactory = escalateSessionFactory;
-    this.userAddress = userAddress;
-    this.home = home;
-    this.userName = userName;
-  }
-
-  getChatHistory() {
-    return this.primary.getChatHistory();
-  }
-
-  setChatHistory(items: ReturnType<ChatSessionLike["getChatHistory"]>): void {
-    // A new conversation starts afresh; carried-over turns are checked when it escalates.
-    if (items.every((item) => item.type === "system")) this.readLocalOnly = false;
-    this.primary.setChatHistory(items);
-  }
-
-  async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
-    if (options?.omniAudio) this.readLocalOnly = true;
-    const primaryReply = await this.primary.prompt(text, options);
-    if (!this.cascadeController.getConfig().enabled || !this.escalateSessionFactory) {
-      return primaryReply;
-    }
-
-    const history = this.primary.getChatHistory();
-    // What an earlier turn recalled may be repeated in this turn's reply, which a stitched
-    // escalation hands on: so the whole session counts, not only this turn's tool calls.
-    if (history.some(callsLocalOnlyTool)) this.readLocalOnly = true;
-    const sessionReadLocalOnly = this.readLocalOnly || this.isSessionLocalOnly?.() === true;
-    const lastModel = [...history].reverse().find((h) => h.type === "model");
-    const plannedToolCalls: PlannedToolCall[] = [];
-    const toolResults: { tool: string; result: string }[] = [];
-    if (lastModel && lastModel.type === "model") {
-      for (const part of lastModel.response) {
-        if (typeof part === "object" && part.type === "functionCall") {
-          plannedToolCalls.push({ tool: part.name, args: part.params as Record<string, unknown> });
-          toolResults.push({
-            tool: part.name,
-            result:
-              typeof part.result === "string" ? part.result : JSON.stringify(part.result ?? ""),
-          });
-        }
-      }
-    }
-
-    const target = await this.escalateSessionFactory({
-      text,
-      primaryReply,
-      toolResults,
-      plannedToolCalls,
-      sessionReadLocalOnly,
-    });
-    if (!target) {
-      return primaryReply;
-    }
-
-    try {
-      if (!target.leavesMachine) {
-        target.session.setChatHistory(history.slice(0, -1));
-      }
-      const safeText = target.leavesMachine ? stripNotesForCloud(text) : text;
-      const rawStitchedPrompt = buildStitchPrompt(
-        safeText,
-        primaryReply,
-        toolResults,
-        this.userAddress?.(),
-      );
-      const stitchedPrompt = target.leavesMachine
-        ? scrubTextForCloud(rawStitchedPrompt, new Map(), this.home, this.userName)
-        : rawStitchedPrompt;
-      let escalatedReply: string;
-      const escalationOptions: ChatSessionPromptOptions | undefined = options?.omniAudio
-        ? { ...options, omniAudio: null }
-        : options;
-      try {
-        escalatedReply = await target.session.prompt(stitchedPrompt, escalationOptions);
-      } catch (error) {
-        // Refused before anything was sent (no consent for that model): the reply already
-        // given stands.
-        if (error instanceof EscalationRefusedError || error instanceof OffMachineRefusedError) {
-          this.cascadeController.recordPolicyBlock();
-          return primaryReply;
-        }
-        throw error;
-      }
-      this.cascadeController.recordEscalated();
-      if (!target.leavesMachine) {
-        this.primary.setChatHistory(target.session.getChatHistory());
-      } else {
-        const systemItems = history.filter((item) => item.type === "system");
-        const escalatedTurns = target.session.getChatHistory().filter((item) => item.type !== "system");
-        this.primary.setChatHistory([...systemItems, ...history.slice(0, -1).filter((item) => item.type !== "system"), ...escalatedTurns]);
-      }
-      return escalatedReply || primaryReply;
-    } finally {
-      target.session.dispose();
-    }
-  }
-
-  decide(
-    options: unknown,
-    extra?: {
-      functions?: ChatSessionPromptOptions["functions"];
-      signal?: AbortSignal;
-      beforeModelStep?: BeforeModelStepHook;
-    },
-  ) {
-    return this.primary.decide(options, extra);
-  }
-
-  dispose(): void {
-    this.primary.dispose();
-  }
 }
 
 /** Why a binding for `provider` cannot carry an address of its own (`baseUrl`). */
@@ -1820,6 +1646,7 @@ export class ModelRouter {
         getChatHistory: () => inner.getChatHistory(),
         setChatHistory: (items) => inner.setChatHistory(items),
         dispose: () => inner.dispose(),
+        meter: () => inner.meter?.() ?? null,
         prompt: async (text, promptOpts) => {
           checkFailoverSafe(text);
           const safePrompt = scrubTextForCloud(

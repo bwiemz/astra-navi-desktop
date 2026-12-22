@@ -214,7 +214,7 @@ export interface EngineWorker {
   session:
     | LlamaChatSession
     | OpenAiCompatibleSession
-    | (ChatSessionLike & {
+    | (Omit<ChatSessionLike, "meter"> & {
         meter(): { input: number; output: number; held: number; size: number; kept: number };
       });
   /** Fires when the work must stop: the model is being let go. */

@@ -51,6 +51,7 @@ export async function authorizeRouteAndOpenSessionPhase(
   const { deps } = brain;
   const { message, turnTaskId, signal, offMachine } = ctx;
 
+  await deps.engine.prepareLocality?.();
   const activeLocality =
     deps.engine.effectiveLocality?.(turnTaskId) ?? deps.engine.inferenceLocality?.() ?? null;
   ctx.activeLocality = activeLocality;
@@ -305,6 +306,33 @@ export async function authorizeRouteAndOpenSessionPhase(
     allowHistoryTransfer: message.allowHistoryTransfer === true,
   });
   if (signal.aborted) return { earlyReturn: true };
+
+  // Defense-in-depth: if session resolution selected an off-machine route (e.g. a Home Cluster
+  // peer) that was not yet reflected in `activeLocality`, upgrade locality and enforce policy +
+  // consent BEFORE Phase 5 can assemble saved memories into the prompt.
+  const openedSession = ctx.session as {
+    leavesMachine?: boolean;
+    getLocalityView?: () => InferenceLocalityView;
+  } | null;
+  if (openedSession?.leavesMachine === true && ctx.activeLocality?.leavesMachine !== true) {
+    const upgraded =
+      openedSession.getLocalityView?.() ??
+      deps.engine.effectiveLocality?.(turnTaskId) ?? {
+        provider: "openai",
+        scope: "private-lan" as const,
+        host: null,
+        leavesMachine: true,
+        label: "home-cluster",
+      };
+    ctx.activeLocality = upgraded;
+    turnConsent.staysLocal = false;
+    await assertOffMachineStepAllowed({
+      provider: toProviderKind(upgraded.provider),
+      locality: upgraded.scope,
+    });
+    await ensureOffMachineConsent(upgraded);
+    if (signal.aborted) return { earlyReturn: true };
+  }
 
   return { earlyReturn: false };
 }

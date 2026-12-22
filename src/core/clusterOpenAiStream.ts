@@ -24,6 +24,9 @@ import {
 
 const TOOL_NAME_RE = /^[a-zA-Z_][a-zA-Z0-9_.:-]{0,127}$/;
 
+export const DEFAULT_CLUSTER_IDLE_TIMEOUT_MS = 15_000;
+export const DEFAULT_CLUSTER_FIRST_TOKEN_TIMEOUT_MS = 90_000;
+
 export interface OpenAiPinnedPqcPeerTarget {
   readonly id: string;
   readonly host: string;
@@ -215,7 +218,13 @@ export async function streamOpenAiChatViaPinnedPqcTls(
       isAborted: () => hooks.signal?.aborted === true,
     });
     const sock = handle.socket;
-    const idleMs = Math.max(250, Math.trunc(hooks.idleTimeoutMs ?? 15_000));
+    const idleMs = Math.max(250, Math.trunc(hooks.idleTimeoutMs ?? DEFAULT_CLUSTER_IDLE_TIMEOUT_MS));
+    const firstTokenMs =
+      hooks.firstTokenTimeoutMs !== undefined
+        ? Math.max(250, Math.trunc(hooks.firstTokenTimeoutMs))
+        : hooks.idleTimeoutMs !== undefined
+          ? Math.max(idleMs, Math.min(DEFAULT_CLUSTER_FIRST_TOKEN_TIMEOUT_MS, idleMs * 6))
+          : DEFAULT_CLUSTER_FIRST_TOKEN_TIMEOUT_MS;
     const prefix = stripTrailingSlashes(peer.pathPrefix ?? "/v1");
     const payloadObj: Record<string, unknown> = {
       model: request.model,
@@ -250,6 +259,7 @@ export async function streamOpenAiChatViaPinnedPqcTls(
       let headBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
       let sseLineBuf = "";
       let jsonBodyBuf = "";
+      let receivedFirstToken = false;
       let idle: NodeJS.Timeout | undefined;
       const chunkDecoder = decodeHttpChunkedStream();
       const thinkStripper = new StreamingThinkStripper();
@@ -298,13 +308,29 @@ export async function streamOpenAiChatViaPinnedPqcTls(
         }
       };
 
-      const armIdle = (): void => {
+      const armTimer = (): void => {
         if (idle) clearTimeout(idle);
+        const timeoutMs = receivedFirstToken ? idleMs : firstTokenMs;
         idle = setTimeout(
-          () => finish(new ClusterAdapterError("PEER_TIMEOUT", `Cluster peer "${peer.id}" stalled > ${idleMs} ms.`)),
-          idleMs,
+          () =>
+            finish(
+              new ClusterAdapterError(
+                "PEER_TIMEOUT",
+                receivedFirstToken
+                  ? `Cluster peer "${peer.id}" stalled > ${idleMs} ms.`
+                  : `Cluster peer "${peer.id}" did not emit a first token within ${firstTokenMs} ms.`,
+              ),
+            ),
+          timeoutMs,
         );
         idle.unref?.();
+      };
+
+      const markFirstToken = (): void => {
+        if (!receivedFirstToken) {
+          receivedFirstToken = true;
+        }
+        armTimer();
       };
 
       const onAbort = (): void =>
@@ -335,14 +361,19 @@ export async function streamOpenAiChatViaPinnedPqcTls(
             : null;
         if (delta && typeof delta["content"] === "string" && delta["content"].length > 0) {
           sawDone = false;
+          markFirstToken();
           const visible = thinkStripper.push(delta["content"]);
           if (visible.length > 0) {
             hooks.onToken(visible, tokens);
             tokens += 1;
           }
         }
+        if (delta && typeof delta["reasoning_content"] === "string" && delta["reasoning_content"].length > 0) {
+          markFirstToken();
+        }
         if (delta && Array.isArray(delta["tool_calls"])) {
           sawDone = false;
+          markFirstToken();
           for (const rawTc of delta["tool_calls"] as Record<string, unknown>[]) {
             const idx = typeof rawTc["index"] === "number" ? rawTc["index"] : 0;
             const prev = toolAccum.get(idx) ?? { id: "", name: "", argsRaw: "" };
@@ -389,32 +420,35 @@ export async function streamOpenAiChatViaPinnedPqcTls(
 
       sock.on("data", (chunk: Buffer) => {
         if (settled) return;
-        armIdle();
-        let bodyData: Buffer | null;
-        if (!headersParsed) {
-          headBuf = headBuf.length === 0 ? chunk : Buffer.concat([headBuf, chunk]);
-          const sep = headBuf.indexOf("\r\n\r\n");
-          if (sep === -1) {
-            if (headBuf.length > 32 * 1024) {
-              finish(new ClusterAdapterError("PEER_PROTOCOL_ERROR", "Cluster peer HTTP headers exceeded 32 KiB."));
+        try {
+          if (receivedFirstToken) armTimer();
+          let bodyData: Buffer | null;
+          if (!headersParsed) {
+            headBuf = headBuf.length === 0 ? chunk : Buffer.concat([headBuf, chunk]);
+            const sep = headBuf.indexOf("\r\n\r\n");
+            if (sep === -1) {
+              if (headBuf.length > 32 * 1024) {
+                finish(new ClusterAdapterError("PEER_PROTOCOL_ERROR", "Cluster peer HTTP headers exceeded 32 KiB."));
+              }
+              return;
             }
-            return;
+            headersParsed = true;
+            const headerText = headBuf.subarray(0, sep).toString("latin1");
+            const statusLine = headerText.split("\r\n")[0] ?? "";
+            const m = /^HTTP\/1\.[01]\s+(\d{3})/.exec(statusLine);
+            httpStatus = m ? Number.parseInt(m[1] ?? "0", 10) : 0;
+            isChunked = /transfer-encoding:\s*chunked/i.test(headerText);
+            isSse = /content-type:\s*text\/event-stream/i.test(headerText);
+            bodyData = headBuf.subarray(sep + 4);
+            headBuf = Buffer.alloc(0);
+          } else {
+            bodyData = chunk;
           }
-          headersParsed = true;
-          const headerText = headBuf.subarray(0, sep).toString("latin1");
-          const statusLine = headerText.split("\r\n")[0] ?? "";
-          const m = /^HTTP\/1\.[01]\s+(\d{3})/.exec(statusLine);
-          httpStatus = m ? Number.parseInt(m[1] ?? "0", 10) : 0;
-          isChunked = /transfer-encoding:\s*chunked/i.test(headerText);
-          isSse = /content-type:\s*text\/event-stream/i.test(headerText);
-          bodyData = headBuf.subarray(sep + 4);
-          headBuf = Buffer.alloc(0);
-        } else {
-          bodyData = chunk;
-        }
-        if (bodyData && bodyData.length > 0) {
-          if (isChunked) {
-            try {
+          if (bodyData && bodyData.length > 0) {
+            if (!isSse && httpStatus >= 200 && httpStatus < 300) {
+              markFirstToken();
+            }
+            if (isChunked) {
               const dec = chunkDecoder.push(bodyData);
               consumeBody(dec.data);
               if (!settled && dec.done && (sawDone || !isSse)) {
@@ -441,65 +475,69 @@ export async function streamOpenAiChatViaPinnedPqcTls(
                 }
                 if (sawDone) finish(null);
               }
-            } catch (err) {
-              finish(toStreamError(err, "PEER_PROTOCOL_ERROR"));
+            } else {
+              consumeBody(bodyData);
             }
-          } else {
-            consumeBody(bodyData);
           }
+        } catch (err) {
+          finish(toStreamError(err, "PEER_PROTOCOL_ERROR"));
         }
       });
 
       sock.on("end", () => {
         if (settled) return;
-        if (!headersParsed) {
-          finish(new ClusterAdapterError("PEER_SOCKET_DROPPED", `Cluster peer "${peer.id}" closed before HTTP headers.`));
-          return;
-        }
-        if (httpStatus < 200 || httpStatus >= 300) {
-          const err = Object.assign(
-            new ClusterAdapterError(
-              "PEER_PROTOCOL_ERROR",
-              `Cluster peer "${peer.id}" returned HTTP ${httpStatus}: ${jsonBodyBuf.slice(0, 200)}`,
-            ),
-            { httpStatus, responseBody: jsonBodyBuf.slice(0, 400) },
-          );
-          finish(err);
-          return;
-        }
-        if (!isSse && jsonBodyBuf.trim()) {
-          try {
-            const parsed = JSON.parse(jsonBodyBuf) as {
-              choices?: { finish_reason?: string | null; message?: { content?: string } }[];
-            };
-            const content = parsed.choices?.[0]?.message?.content;
-            if (typeof parsed.choices?.[0]?.finish_reason === "string") {
-              lastFinishReason = parsed.choices[0].finish_reason;
-            }
-            if (typeof content === "string" && content) {
-              const clean = thinkStripper.push(content);
-              if (clean) {
-                hooks.onToken(clean, tokens);
-                tokens += 1;
-              }
-            }
-            finish(null);
-            return;
-          } catch {
-            finish(new ClusterAdapterError("PEER_PROTOCOL_ERROR", `Malformed JSON from cluster peer "${peer.id}".`));
+        try {
+          if (!headersParsed) {
+            finish(new ClusterAdapterError("PEER_SOCKET_DROPPED", `Cluster peer "${peer.id}" closed before HTTP headers.`));
             return;
           }
-        }
-        if (sawDone) {
-          flushCompleteTools();
-          finish(null);
-        } else {
-          finish(
-            new ClusterAdapterError(
-              "PEER_SOCKET_DROPPED",
-              `Cluster peer "${peer.id}" closed SSE stream mid-generation before [DONE].`,
-            ),
-          );
+          if (httpStatus < 200 || httpStatus >= 300) {
+            const err = Object.assign(
+              new ClusterAdapterError(
+                "PEER_PROTOCOL_ERROR",
+                `Cluster peer "${peer.id}" returned HTTP ${httpStatus}: ${jsonBodyBuf.slice(0, 200)}`,
+              ),
+              { httpStatus, responseBody: jsonBodyBuf.slice(0, 400) },
+            );
+            finish(err);
+            return;
+          }
+          if (!isSse && jsonBodyBuf.trim()) {
+            try {
+              const parsed = JSON.parse(jsonBodyBuf) as {
+                choices?: { finish_reason?: string | null; message?: { content?: string } }[];
+              };
+              const content = parsed.choices?.[0]?.message?.content;
+              if (typeof parsed.choices?.[0]?.finish_reason === "string") {
+                lastFinishReason = parsed.choices[0].finish_reason;
+              }
+              if (typeof content === "string" && content) {
+                const clean = thinkStripper.push(content);
+                if (clean) {
+                  hooks.onToken(clean, tokens);
+                  tokens += 1;
+                }
+              }
+              finish(null);
+              return;
+            } catch {
+              finish(new ClusterAdapterError("PEER_PROTOCOL_ERROR", `Malformed JSON from cluster peer "${peer.id}".`));
+              return;
+            }
+          }
+          if (sawDone) {
+            flushCompleteTools();
+            finish(null);
+          } else {
+            finish(
+              new ClusterAdapterError(
+                "PEER_SOCKET_DROPPED",
+                `Cluster peer "${peer.id}" closed SSE stream mid-generation before [DONE].`,
+              ),
+            );
+          }
+        } catch (err) {
+          finish(toStreamError(err, "PEER_PROTOCOL_ERROR"));
         }
       });
 
@@ -517,7 +555,7 @@ export async function streamOpenAiChatViaPinnedPqcTls(
         }
       });
 
-      armIdle();
+      armTimer();
       sock.write(Buffer.concat([Buffer.from(reqHead, "latin1"), bodyBuf]));
     });
   };

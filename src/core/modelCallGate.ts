@@ -397,6 +397,7 @@ export function gateSessionSteps(
     getChatHistory: () => session.getChatHistory(),
     setChatHistory: (items) => session.setChatHistory(items),
     dispose: () => session.dispose(),
+    ...(session.meter ? { meter: () => session.meter?.() ?? null } : {}),
     prompt: (text: string, options: ChatSessionPromptOptions = {}) =>
       run(options.beforeModelStep, options.signal, (hook) =>
         session.prompt(text, { ...options, ...(hook ? { beforeModelStep: hook } : {}) }),

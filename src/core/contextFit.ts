@@ -333,23 +333,77 @@ export function parseReportedContextLimit(error: unknown): number | null {
  *   headroom under 16K `targetInput = 13,107` so full-tool follow-through retries never drop Turn 0.
  */
 const MESSAGE_CHARS_PER_TOKEN = 3.5;
+const MESSAGE_NON_ASCII_CHARS_PER_TOKEN = 1.6;
+const MESSAGE_CJK_CHARS_PER_TOKEN = 0.85;
+const MESSAGE_ASTRAL_CHARS_PER_TOKEN = 0.65;
 const TOOL_SCHEMA_ASCII_CHARS_PER_TOKEN = 3.8;
 const TOOL_SCHEMA_NON_ASCII_CHARS_PER_TOKEN = 1.6;
 
-function wireContentChars(content: WireContextMessage["content"]): number {
-  if (typeof content === "string") return content.length;
+function isCjkCodeUnit(code: number): boolean {
+  return (
+    (code >= 0x3000 && code <= 0x30ff) ||
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0xac00 && code <= 0xd7af) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xff00 && code <= 0xffef)
+  );
+}
+
+/**
+ * Estimates tokens for arbitrary text in O(N) time without undercounting CJK/Japanese/Chinese
+ * or astral characters (pure ASCII stays exact at `3.5` chars/token).
+ */
+export function estimateTextTokensRaw(text: string): number {
+  let ascii = 0;
+  let cjk = 0;
+  let astral = 0;
+  let otherNonAscii = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      ascii += 1;
+    } else if (
+      code >= 0xd800 &&
+      code <= 0xdbff &&
+      i + 1 < text.length &&
+      text.charCodeAt(i + 1) >= 0xdc00 &&
+      text.charCodeAt(i + 1) <= 0xdfff
+    ) {
+      astral += 1;
+      i += 1;
+    } else if (isCjkCodeUnit(code)) {
+      cjk += 1;
+    } else {
+      otherNonAscii += 1;
+    }
+  }
+  return (
+    ascii / MESSAGE_CHARS_PER_TOKEN +
+    cjk / MESSAGE_CJK_CHARS_PER_TOKEN +
+    astral / MESSAGE_ASTRAL_CHARS_PER_TOKEN +
+    otherNonAscii / MESSAGE_NON_ASCII_CHARS_PER_TOKEN
+  );
+}
+
+export function estimateTextTokens(text: string): number {
+  return text.length === 0 ? 0 : Math.ceil(estimateTextTokensRaw(text));
+}
+
+function wireContentTokens(content: WireContextMessage["content"]): number {
+  if (typeof content === "string") return estimateTextTokensRaw(content);
   if (!Array.isArray(content)) return 0;
   let total = 0;
   for (const part of content) {
     if (typeof part === "object" && part !== null) {
       const rec = part as Record<string, unknown>;
       if (typeof rec["text"] === "string") {
-        total += rec["text"].length;
+        total += estimateTextTokensRaw(rec["text"]);
       } else if (rec["type"] === "image_url") {
         // Conservative image patch token reservation (~1,024 chars ≈ 293 tokens).
-        total += 1_024;
+        total += 1_024 / MESSAGE_CHARS_PER_TOKEN;
       } else if (rec["type"] === "input_audio") {
-        total += 1_536;
+        total += 1_536 / MESSAGE_CHARS_PER_TOKEN;
       }
     }
   }
@@ -373,25 +427,29 @@ function estimateToolSchemaTokens(tools: readonly unknown[]): number {
 
 /**
  * Conservative token estimate for wire messages plus offered tool JSON schemas.
- * Keeps `messages` at `3.5` chars/token while using a dedicated calibrated divisor (`3.8` ASCII,
- * `1.6` non-ASCII) for `JSON.stringify(tools)` so 16K full-tool (`45+`-tool) follow-through
- * retries do not spuriously drop Turn 0 while genuine overflows still trigger fit/folding early.
+ * Keeps ASCII `messages` at `3.5` chars/token while weighting CJK/non-ASCII/astral code points
+ * conservatively and keeping the calibrated divisor (`3.8` ASCII, `1.6` non-ASCII) for tool schemas.
  */
 export function estimateWireTokens(
   messages: readonly WireContextMessage[],
   tools: readonly unknown[] = [],
 ): number {
-  let msgChars = 0;
+  let msgTokens = 0;
   for (const msg of messages) {
-    msgChars += 16 + wireContentChars(msg.content);
-    if (typeof msg.reasoning_content === "string") msgChars += msg.reasoning_content.length;
+    msgTokens += 16 / MESSAGE_CHARS_PER_TOKEN + wireContentTokens(msg.content);
+    if (typeof msg.reasoning_content === "string") {
+      msgTokens += estimateTextTokensRaw(msg.reasoning_content);
+    }
     if (Array.isArray(msg.tool_calls)) {
       for (const tc of msg.tool_calls) {
-        msgChars += (tc.function?.name?.length ?? 0) + (tc.function?.arguments?.length ?? 0) + 24;
+        msgTokens +=
+          24 / MESSAGE_CHARS_PER_TOKEN +
+          estimateTextTokensRaw(tc.function?.name ?? "") +
+          estimateTextTokensRaw(tc.function?.arguments ?? "");
       }
     }
   }
-  return Math.ceil(msgChars / MESSAGE_CHARS_PER_TOKEN + estimateToolSchemaTokens(tools));
+  return Math.ceil(msgTokens + estimateToolSchemaTokens(tools));
 }
 
 /**

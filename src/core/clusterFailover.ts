@@ -236,6 +236,8 @@ export class ClusterFailoverController {
   private readonly cooldownMs: number;
   private db: DatabaseSync | null = null;
   private loaded = false;
+  private lockGeneration = 0;
+  private peersCache: ConfiguredClusterPeer[] | null = null;
   private queue: Promise<void> = Promise.resolve();
   private readonly circuitCache = new Map<string, NodeCircuitHealth>();
   private readonly recoveryStats = new Map<string, RecoveredTurnCheckpoint>();
@@ -273,6 +275,7 @@ export class ClusterFailoverController {
 
   /** Drops the in-memory DB and circuit cache (vault/screen lock). The sealed file stays on disk. */
   releaseLockedCaches(): void {
+    this.lockGeneration += 1;
     try {
       this.db?.close();
     } catch {
@@ -280,6 +283,7 @@ export class ClusterFailoverController {
     }
     this.db = null;
     this.loaded = false;
+    this.peersCache = null;
     this.circuitCache.clear();
     this.lastFailoverSummary = null;
   }
@@ -340,6 +344,45 @@ export class ClusterFailoverController {
     this.db = db;
     this.loaded = true;
     this.refreshCircuitCache();
+    this.refreshPeersCache();
+  }
+
+  private refreshPeersCache(): void {
+    if (!this.db || !this.loaded) {
+      this.peersCache = null;
+      return;
+    }
+    try {
+      const rows = this.db
+        .prepare("SELECT * FROM cluster_peers ORDER BY created_at_ms ASC, id ASC")
+        .all() as Record<string, string | number | null>[];
+      this.peersCache = rows.map((r) => this.rowToPeer(r));
+    } catch {
+      this.peersCache = null;
+    }
+  }
+
+  /**
+   * Warms the in-memory peer/circuit cache from `cluster-failover.enc` ONLY when already
+   * persisted on disk and unlocked (zero cold-boot writes).
+   */
+  async warmPeersCache(): Promise<ConfiguredClusterPeer[]> {
+    if (!this.enc) return [];
+    if (!this.loaded && !existsSync(this.sealedFilePath)) {
+      return [];
+    }
+    try {
+      await this.load();
+      return this.peersCache ? [...this.peersCache] : [];
+    } catch {
+      return [];
+    }
+  }
+
+  /** Synchronously returns the first routable configured cluster peer, or null if unloaded/none. */
+  peekRoutablePeerSync(): ConfiguredClusterPeer | null {
+    if (!this.enc || !this.loaded || !this.peersCache) return null;
+    return this.peersCache.find((peer) => this.isNodeRoutable(peer.id)) ?? null;
   }
 
   private requireDb(): DatabaseSync {
@@ -348,10 +391,19 @@ export class ClusterFailoverController {
   }
 
   private async persist(): Promise<void> {
-    const db = this.requireDb();
-    const enc = this.requireEnc();
-    const serialized = db.serialize();
+    if (!this.db || !this.loaded || !this.enc) return;
+    const db = this.db;
+    const enc = this.enc;
+    const gen = this.lockGeneration;
+    let serialized: Uint8Array;
     try {
+      serialized = db.serialize();
+    } catch {
+      // DB was closed concurrently (e.g. screen lock calling releaseLockedCaches()).
+      return;
+    }
+    try {
+      if (this.lockGeneration !== gen || this.enc !== enc) return;
       await enc.writeEncrypted(
         CLUSTER_FAILOVER_SEALED_FILE,
         Buffer.from(serialized.buffer, serialized.byteOffset, serialized.byteLength),
@@ -496,11 +548,8 @@ export class ClusterFailoverController {
   /** Lists all user-configured pinned LAN cluster peers persisted in `cluster-failover.enc`. */
   async listConfiguredPeers(): Promise<ConfiguredClusterPeer[]> {
     await this.load();
-    const db = this.requireDb();
-    const rows = db
-      .prepare("SELECT * FROM cluster_peers ORDER BY created_at_ms ASC, id ASC")
-      .all() as Record<string, string | number | null>[];
-    return rows.map((r) => this.rowToPeer(r));
+    this.refreshPeersCache();
+    return this.peersCache ? [...this.peersCache] : [];
   }
 
   async getConfiguredPeer(peerId: string): Promise<ConfiguredClusterPeer | null> {
@@ -549,6 +598,7 @@ export class ClusterFailoverController {
       createdAt,
       ts,
     );
+    this.refreshPeersCache();
     await this.persistSerialized();
     return {
       id: input.id.slice(0, 64),
@@ -570,7 +620,10 @@ export class ClusterFailoverController {
     const db = this.requireDb();
     const res = db.prepare("DELETE FROM cluster_peers WHERE id = ?").run(peerId);
     const removed = Number(res.changes ?? 0) > 0;
-    if (removed) await this.persistSerialized();
+    if (removed) {
+      this.refreshPeersCache();
+      await this.persistSerialized();
+    }
     return removed;
   }
 
@@ -662,9 +715,36 @@ export class ClusterFailoverController {
     }
     await this.load();
     const db = this.requireDb();
+    const turnGen = this.lockGeneration;
     const turnId = input.turnId?.trim() || `turn-${randomUUID().slice(0, 12)}`;
     const tier = input.localModelTier ?? "9b";
     const created = this.now();
+    const dbUsable = (): boolean => this.db === db && this.loaded && this.lockGeneration === turnGen;
+    const safeDbRun = (fn: () => void): void => {
+      if (!dbUsable()) return;
+      try {
+        fn();
+      } catch {
+        // Ignore DB-closed races if screen/vault lock closed SQLite mid-turn.
+      }
+    };
+    const inMemoryTools = new Map<string, RecoveredToolCall>();
+    const seenToolIds = new Set<string>();
+    const seenToolKeys = new Set<string>();
+    const buildInMemoryRecovery = (status: string, executedOn: string, failureCode: string | null): RecoveredTurnCheckpoint => ({
+      turnId,
+      conversationId: input.conversationId.slice(0, 128),
+      nodeId: input.nodeId,
+      modelId: input.modelId.slice(0, 128),
+      prompt: input.prompt,
+      partialOutput: partial,
+      tokensEmitted: tokens,
+      status,
+      executedOn,
+      failureCode,
+      toolCalls: [...inMemoryTools.values()].sort((a, b) => a.seq - b.seq),
+    });
+
     db.prepare(
       `INSERT OR REPLACE INTO turn_checkpoints (turn_id, conversation_id, node_id, model_id, prompt, partial_output,
         tokens_emitted, status, executed_on, failure_code, created_at, updated_at)
@@ -672,15 +752,37 @@ export class ClusterFailoverController {
     ).run(turnId, input.conversationId.slice(0, 128), input.nodeId, input.modelId.slice(0, 128), input.prompt, created, created);
     this.pruneTurns();
 
+    let partial = "";
+    let tokens = 0;
+
     if (!this.isNodeRoutable(input.nodeId)) {
-      const content = await this.finishLocal(turnId, input, tier, "CIRCUIT_OPEN", null);
-      return this.buildResult(turnId, "local_fallback", false, "CIRCUIT_OPEN", "CIRCUIT_OPEN", null, content, null);
+      const content = await this.finishLocal(
+        turnId,
+        input,
+        tier,
+        "CIRCUIT_OPEN",
+        null,
+        dbUsable,
+        () => buildInMemoryRecovery("failed_over", "local_fallback", "CIRCUIT_OPEN"),
+      );
+      return this.buildResult(
+        turnId,
+        input.nodeId,
+        "local_fallback",
+        false,
+        "CIRCUIT_OPEN",
+        "CIRCUIT_OPEN",
+        null,
+        content,
+        null,
+        undefined,
+        dbUsable() ? db : null,
+        [...inMemoryTools.values()],
+      );
     }
     await this.persistSerialized();
 
     const controller = new AbortController();
-    let partial = "";
-    let tokens = 0;
     let seq = 0;
     let thermalTripped = false;
     let toolQueue: Promise<void> = Promise.resolve();
@@ -699,7 +801,9 @@ export class ClusterFailoverController {
         if (controller.signal.aborted) return;
         partial += text;
         tokens += 1;
-        updTurn.run(partial, tokens, this.now(), turnId); // exact in-memory state, every token
+        safeDbRun(() => {
+          updTurn.run(partial, tokens, this.now(), turnId); // exact in-memory state, every token
+        });
       },
       onTelemetry: (t) => {
         if (t.throttling && !controller.signal.aborted) {
@@ -710,19 +814,62 @@ export class ClusterFailoverController {
       onToolCall: (call) => {
         if (controller.signal.aborted) return;
         const argsJson = canonicalJson(call.args);
+        const argsSha256 = sha256Hex(argsJson);
         const callId = call.callId.slice(0, 128);
-        insTool.run(turnId, callId, seq, call.toolName.slice(0, 128), argsJson, sha256Hex(argsJson));
+        const dedupKey = `${call.toolName.slice(0, 128)}:${argsSha256}`;
+        if (seenToolIds.has(callId) || seenToolKeys.has(dedupKey)) return;
+        seenToolIds.add(callId);
+        seenToolKeys.add(dedupKey);
+        const currentSeq = seq;
         seq += 1;
+        inMemoryTools.set(callId, {
+          callId,
+          toolName: call.toolName.slice(0, 128),
+          args: call.args,
+          seq: currentSeq,
+          status: "in_flight",
+          argsSha256,
+          policyContextPresent: false,
+          callerApproved: false,
+          integrityOk: true,
+        });
+        safeDbRun(() => {
+          insTool.run(turnId, callId, currentSeq, call.toolName.slice(0, 128), argsJson, argsSha256);
+        });
         toolQueue = toolQueue.then(async () => {
           const gate = input.toolGate ? await input.toolGate(call) : { approved: false, policyContextPresent: false };
           if (controller.signal.aborted) return; // never execute after the turn was cut over
           if (gate.approved && gate.policyContextPresent) {
             const result = input.executeTool ? await input.executeTool(call) : null;
-            setTool.run("completed", 1, 1, sha256Hex(canonicalJson(result)), turnId, callId);
+            const prev = inMemoryTools.get(callId);
+            if (prev) {
+              inMemoryTools.set(callId, {
+                ...prev,
+                status: "completed",
+                policyContextPresent: true,
+                callerApproved: true,
+              });
+            }
+            safeDbRun(() => {
+              setTool.run("completed", 1, 1, sha256Hex(canonicalJson(result)), turnId, callId);
+            });
           } else {
-            setTool.run("blocked_by_gate", gate.policyContextPresent ? 1 : 0, gate.approved ? 1 : 0, null, turnId, callId);
+            const prev = inMemoryTools.get(callId);
+            if (prev) {
+              inMemoryTools.set(callId, {
+                ...prev,
+                status: "blocked_by_gate",
+                policyContextPresent: gate.policyContextPresent,
+                callerApproved: gate.approved,
+              });
+            }
+            safeDbRun(() => {
+              setTool.run("blocked_by_gate", gate.policyContextPresent ? 1 : 0, gate.approved ? 1 : 0, null, turnId, callId);
+            });
           }
-          await this.persistSerialized();
+          if (dbUsable()) {
+            await this.persistSerialized().catch(() => undefined);
+          }
         });
       },
     };
@@ -746,10 +893,15 @@ export class ClusterFailoverController {
 
     if (!failure) {
       await toolQueue.catch(() => undefined);
-      db.prepare("UPDATE turn_checkpoints SET status = 'completed', updated_at = ? WHERE turn_id = ?").run(this.now(), turnId);
-      await this.persistSerialized();
+      safeDbRun(() => {
+        db.prepare("UPDATE turn_checkpoints SET status = 'completed', updated_at = ? WHERE turn_id = ?").run(this.now(), turnId);
+      });
+      if (dbUsable()) {
+        await this.persistSerialized().catch(() => undefined);
+      }
       return this.buildResult(
         turnId,
+        input.nodeId,
         "cluster",
         false,
         null,
@@ -758,28 +910,63 @@ export class ClusterFailoverController {
         partial,
         null,
         clusterFinishReason,
+        dbUsable() ? db : null,
+        [...inMemoryTools.values()],
       );
     }
 
-    // ── Failover path: abort → flush exact state → re-read sealed checkpoint → resume locally ──
+    // ── Failover path: abort → flush exact state → re-read sealed checkpoint (or in-memory if locked) → resume locally ──
     const failStarted = performance.now();
     controller.abort();
     await toolQueue.catch(() => undefined);
     const code = thermalTripped
       ? "THERMAL_THROTTLE"
       : (input.classifyError?.(failure) ?? String((failure as { code?: unknown }).code ?? "PEER_SOCKET_DROPPED"));
-    db.prepare(
-      "UPDATE tool_checkpoints SET status = 'interrupted_requires_reapproval' WHERE turn_id = ? AND status = 'in_flight'",
-    ).run(turnId);
-    db.prepare("UPDATE turn_checkpoints SET status = 'failed_over', failure_code = ?, updated_at = ? WHERE turn_id = ?").run(
-      code.slice(0, 64),
-      this.now(),
+    for (const [id, entry] of inMemoryTools.entries()) {
+      if (entry.status === "in_flight") {
+        inMemoryTools.set(id, { ...entry, status: "interrupted_requires_reapproval" });
+      }
+    }
+    safeDbRun(() => {
+      db.prepare(
+        "UPDATE tool_checkpoints SET status = 'interrupted_requires_reapproval' WHERE turn_id = ? AND status = 'in_flight'",
+      ).run(turnId);
+      db.prepare("UPDATE turn_checkpoints SET status = 'failed_over', failure_code = ?, updated_at = ? WHERE turn_id = ?").run(
+        code.slice(0, 64),
+        this.now(),
+        turnId,
+      );
+    });
+    if (dbUsable()) {
+      await this.persistSerialized().catch(() => undefined);
+    }
+    const content = await this.finishLocal(
       turnId,
+      input,
+      tier,
+      code,
+      failStarted,
+      dbUsable,
+      () => buildInMemoryRecovery("failed_over", "local_fallback", code.slice(0, 64)),
     );
-    await this.persistSerialized();
-    const content = await this.finishLocal(turnId, input, tier, code, failStarted);
-    await this.recordNodeEvent(input.nodeId, thermalTripped ? "thermal_throttle" : "failover", code);
-    return this.buildResult(turnId, "local_fallback", true, null, code, this.lastFailoverMs, content, true);
+    const recoveredFromSealed = dbUsable() && this.enc !== null;
+    if (dbUsable()) {
+      await this.recordNodeEvent(input.nodeId, thermalTripped ? "thermal_throttle" : "failover", code).catch(() => undefined);
+    }
+    return this.buildResult(
+      turnId,
+      input.nodeId,
+      "local_fallback",
+      true,
+      null,
+      code,
+      this.lastFailoverMs,
+      content,
+      recoveredFromSealed,
+      undefined,
+      dbUsable() ? db : null,
+      [...inMemoryTools.values()],
+    );
   }
 
   private async finishLocal(
@@ -788,9 +975,22 @@ export class ClusterFailoverController {
     tier: "9b" | "27b",
     code: string,
     failStarted: number | null,
+    dbUsable: () => boolean,
+    fallbackRecovery: () => RecoveredTurnCheckpoint,
   ): Promise<string> {
-    if (failStarted === null) await this.persistSerialized();
-    const recovered = await this.readCheckpointFromSealedFile(turnId);
+    if (failStarted === null && dbUsable()) {
+      await this.persistSerialized().catch(() => undefined);
+    }
+    let recovered: RecoveredTurnCheckpoint;
+    if (dbUsable() && this.enc !== null) {
+      try {
+        recovered = await this.readCheckpointFromSealedFile(turnId);
+      } catch {
+        recovered = fallbackRecovery();
+      }
+    } else {
+      recovered = fallbackRecovery();
+    }
     this.lastRecoveredTurnId = turnId;
     this.recoveryStats.set(turnId, recovered);
     const continuation = await input.localGenerate({
@@ -804,16 +1004,22 @@ export class ClusterFailoverController {
     });
     const content = `${recovered.partialOutput}${continuation}`;
     if (failStarted !== null) this.lastFailoverMs = Number((performance.now() - failStarted).toFixed(2));
-    const db = this.requireDb();
-    db.prepare(
-      "UPDATE turn_checkpoints SET partial_output = ?, status = 'completed', executed_on = 'local_fallback', failure_code = ?, updated_at = ? WHERE turn_id = ?",
-    ).run(content, code.slice(0, 64), this.now(), turnId);
-    await this.persistSerialized();
+    if (dbUsable() && this.db) {
+      try {
+        this.db.prepare(
+          "UPDATE turn_checkpoints SET partial_output = ?, status = 'completed', executed_on = 'local_fallback', failure_code = ?, updated_at = ? WHERE turn_id = ?",
+        ).run(content, code.slice(0, 64), this.now(), turnId);
+        await this.persistSerialized().catch(() => undefined);
+      } catch {
+        // DB closed concurrently (e.g. screen lock).
+      }
+    }
     return content;
   }
 
   private buildResult(
     turnId: string,
+    fallbackNodeId: string,
     executedOn: "cluster" | "local_fallback",
     failoverTriggered: boolean,
     routedLocalReason: "CIRCUIT_OPEN" | null,
@@ -822,20 +1028,55 @@ export class ClusterFailoverController {
     content: string,
     recoveredFromSealed: boolean | null,
     finishReason?: string | null,
+    activeDb?: DatabaseSync | null,
+    memoryTools: readonly RecoveredToolCall[] = [],
   ): FailoverTurnResult {
     const recovered = this.recoveryStats.get(turnId);
     this.recoveryStats.delete(turnId);
-    const db = this.requireDb();
-    const tools = db.prepare("SELECT tool_name, status, policy_context, caller_approved FROM tool_checkpoints WHERE turn_id = ?").all(turnId) as {
-      tool_name: string;
-      status: string;
-      policy_context: number;
-      caller_approved: number;
-    }[];
+    let nodeId = fallbackNodeId;
+    let tools: { tool_name: string; status: string; policy_context: number; caller_approved: number }[] = [];
+    let circuit: NodeCircuitHealth | null = null;
+    if (activeDb) {
+      try {
+        tools = activeDb
+          .prepare("SELECT tool_name, status, policy_context, caller_approved FROM tool_checkpoints WHERE turn_id = ?")
+          .all(turnId) as {
+          tool_name: string;
+          status: string;
+          policy_context: number;
+          caller_approved: number;
+        }[];
+        const row = activeDb.prepare("SELECT node_id FROM turn_checkpoints WHERE turn_id = ?").get(turnId) as
+          | { node_id: string }
+          | undefined;
+        if (row?.node_id) nodeId = String(row.node_id);
+        circuit = this.computeHealth(nodeId);
+      } catch {
+        circuit = null;
+      }
+    }
+    if (!circuit) {
+      tools = memoryTools.map((t) => ({
+        tool_name: t.toolName,
+        status: t.status,
+        policy_context: t.policyContextPresent ? 1 : 0,
+        caller_approved: t.callerApproved ? 1 : 0,
+      }));
+      circuit = this.circuitCache.get(nodeId) ?? {
+        nodeId,
+        state: "closed",
+        eventsLastHour: 0,
+        failoversLastHour: 0,
+        thermalEventsLastHour: 0,
+        openedAtMs: null,
+        cooldownRemainingMs: 0,
+        reason: null,
+        resetCount: 0,
+      };
+    }
     const mcp10Violations = tools.filter(
       (t) => t.status === "completed" && !(Number(t.policy_context) === 1 && Number(t.caller_approved) === 1),
     ).length;
-    const nodeId = String((db.prepare("SELECT node_id FROM turn_checkpoints WHERE turn_id = ?").get(turnId) as { node_id: string }).node_id);
     const res: FailoverTurnResult = {
       turnId,
       executedOn,
@@ -851,7 +1092,7 @@ export class ClusterFailoverController {
       corruptedToolCalls: recovered ? recovered.toolCalls.filter((t) => !t.integrityOk).length : 0,
       mcp10Violations,
       interruptedToolCallsRequiringReapproval: tools.filter((t) => t.status === "interrupted_requires_reapproval").length,
-      circuit: this.computeHealth(nodeId),
+      circuit,
       ...(finishReason ? { finishReason } : {}),
     };
     if (failoverTriggered || routedLocalReason !== null) {

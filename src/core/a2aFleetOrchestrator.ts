@@ -15,7 +15,9 @@ import {
   request as httpsRequest,
   type Server as HttpsServer,
 } from "node:https";
+import { existsSync } from "node:fs";
 import { isIP, type AddressInfo, type Socket } from "node:net";
+import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
 import type {
   A2aFleetActionResult,
@@ -36,6 +38,7 @@ import type {
 } from "../shared/v64A2aFleetIpc.ts";
 import { containsCredentialOrSecret } from "./a2aAgentCard.ts";
 import type { FourDeviceLeaseLedger } from "./continuity.ts";
+import type { EncryptedStore } from "./encryptedStore.ts";
 import { OWNER_ONLY_TOOLS } from "./household.ts";
 import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
 import { hearOutBytesFor, hearOutRequestBody } from "./listenerSecurity.ts";
@@ -47,7 +50,7 @@ import { canonicalJsonBytes } from "./pluginSdk.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { generateSelfSignedCertPem } from "./selfSignedCert.ts";
 import type { PairedDevice } from "./station.ts";
-import type { StationContinuityHub } from "./stationContinuityWs.ts";
+import type { QueuedActionResolutionEvent, StationContinuityHub } from "./stationContinuityWs.ts";
 import { isStrictTailscaleIp, normalizeCertFingerprintSha256 } from "./tailscaleMesh.ts";
 import { isPrivateLanHost } from "./workerMesh.ts";
 
@@ -1267,9 +1270,32 @@ export interface LocalFleetIdentity {
   readonly certSha256: string;
 }
 
+export const A2A_FLEET_SEALED_FILE = "a2a-fleet.enc" as const;
+
+interface PersistedA2aFleetState {
+  readonly version: 1;
+  readonly localIdentity: LocalFleetIdentity | null;
+  readonly nodes: readonly InternalEnrolledNode[];
+  readonly revokedCertPins: readonly string[];
+  readonly revokedPublicKeys: readonly string[];
+  readonly missions: readonly {
+    readonly missionId: string;
+    readonly title: string;
+    readonly createdAtMs: number;
+    readonly updatedAtMs: number;
+    readonly status: A2aFleetMissionView["status"];
+    readonly stepOrder: readonly string[];
+    readonly steps: readonly InternalStepState[];
+    readonly error?: string;
+  }[];
+}
+
 export interface A2aFleetOrchestratorOptions {
   readonly localIdentity?: LocalFleetIdentity;
   readonly localDisplayName?: string;
+  readonly dataDir?: string;
+  readonly encryptedStore?: EncryptedStore | null;
+  readonly getEncryptedStore?: () => EncryptedStore | null;
   readonly isHandsOff?: () => boolean;
   readonly isVaultLocked?: () => boolean;
   readonly getStationContinuityHub?: () => StationContinuityHub | null;
@@ -1428,6 +1454,11 @@ export class A2aFleetOrchestrator {
   private readonly secretCanaries = new Set<string>();
   private localIdentity: LocalFleetIdentity | null;
   private lastUpdatedAtMs: number;
+  private hydrated = false;
+  private hydrating = false;
+  private handlingDirectApprovalId: string | null = null;
+  private persistChain: Promise<void> = Promise.resolve();
+  private persistDirty = false;
 
   constructor(options: A2aFleetOrchestratorOptions = {}) {
     this.options = options;
@@ -1473,8 +1504,293 @@ export class A2aFleetOrchestrator {
     );
   }
 
+  private resolveEncryptedStore(): EncryptedStore | null {
+    return this.options.getEncryptedStore?.() ?? this.options.encryptedStore ?? null;
+  }
+
+  private sealedFilePath(): string | null {
+    return this.options.dataDir ? join(this.options.dataDir, A2A_FLEET_SEALED_FILE) : null;
+  }
+
+  private buildPersistedState(): PersistedA2aFleetState {
+    return {
+      version: 1,
+      localIdentity: this.localIdentity ? { ...this.localIdentity } : null,
+      nodes: [...this.nodes.values()].map((entry) => ({
+        ...entry,
+        card: structuredClone(entry.card),
+      })),
+      revokedCertPins: [...this.revokedCertPins],
+      revokedPublicKeys: [...this.revokedPublicKeys],
+      missions: [...this.missions.values()].map((mission) => ({
+        missionId: mission.missionId,
+        title: mission.title,
+        createdAtMs: mission.createdAtMs,
+        updatedAtMs: mission.updatedAtMs,
+        status: mission.status,
+        stepOrder: [...mission.stepOrder],
+        steps: [...mission.steps.values()].map((step) => structuredClone(step)),
+        ...(mission.error ? { error: mission.error } : {}),
+      })),
+    };
+  }
+
+  private schedulePersist(): void {
+    if (this.hydrating || this.options.isVaultLocked?.()) return;
+    if (!this.resolveEncryptedStore()) return;
+    this.persistDirty = true;
+    const next = this.persistChain.then(async () => {
+      if (!this.persistDirty || this.options.isVaultLocked?.()) return;
+      const enc = this.resolveEncryptedStore();
+      if (!enc) return;
+      this.persistDirty = false;
+      const payload = Buffer.from(JSON.stringify(this.buildPersistedState()), "utf8");
+      try {
+        await enc.writeEncrypted(A2A_FLEET_SEALED_FILE, payload);
+      } finally {
+        payload.fill(0);
+      }
+    });
+    this.persistChain = next.catch(() => undefined);
+  }
+
+  /** Waits for any queued encrypted persistence write to finish. */
+  async flushPersistence(): Promise<void> {
+    if (this.persistDirty && !this.options.isVaultLocked?.() && this.resolveEncryptedStore()) {
+      this.schedulePersist();
+    }
+    await this.persistChain;
+  }
+
+  /** Drops all in-memory fleet state on vault/screen lock (sealed file remains on disk). */
+  releaseLockedCaches(): void {
+    this.nodes.clear();
+    this.missions.clear();
+    this.revokedCertPins.clear();
+    this.revokedPublicKeys.clear();
+    this.seenApprovalTokenIds.clear();
+    this.localIdentity = null;
+    this.hydrated = false;
+    this.persistDirty = false;
+  }
+
+  private syncPendingApprovalsToHub(): void {
+    const hub = this.options.getStationContinuityHub?.();
+    if (!hub) return;
+    for (const mission of this.missions.values()) {
+      for (const step of mission.steps.values()) {
+        if (
+          step.status === "awaiting_owner_approval" &&
+          step.approvalId &&
+          step.approvalCommand &&
+          !hub.getQueuedAction(step.approvalId)
+        ) {
+          hub.queueAction({
+            actionId: step.approvalId,
+            approvalId: step.approvalId,
+            title: "Fleet approval needed",
+            command: step.approvalCommand,
+            pcOnly: false,
+            sourceEndpoint: "desktop",
+            onResolve: (ev) => this.handleVerifiedStationApproval(ev),
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * Restores enrolled fleet nodes, sticky revocations, local identity, and mission DAG state
+   * from `a2a-fleet.enc` ONLY when already present on disk and unlocked (zero cold-boot writes).
+   */
+  async hydrateIfPersisted(): Promise<boolean> {
+    if (this.hydrated) {
+      this.syncPendingApprovalsToHub();
+      return true;
+    }
+    if (this.options.isVaultLocked?.()) return false;
+    const enc = this.resolveEncryptedStore();
+    if (!enc) return false;
+    const sealedPath = this.sealedFilePath();
+    if (sealedPath && !existsSync(sealedPath)) {
+      this.hydrated = true;
+      return false;
+    }
+    let raw: Buffer;
+    try {
+      raw = await enc.readEncrypted(A2A_FLEET_SEALED_FILE);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+        this.hydrated = true;
+        return false;
+      }
+      return false;
+    }
+    this.hydrating = true;
+    try {
+      const parsed = JSON.parse(raw.toString("utf8")) as Partial<PersistedA2aFleetState>;
+      if (parsed.version !== 1) return false;
+      if (parsed.localIdentity && typeof parsed.localIdentity.nodeId === "string") {
+        this.localIdentity = { ...parsed.localIdentity };
+      }
+      if (Array.isArray(parsed.revokedCertPins)) {
+        for (const pin of parsed.revokedCertPins) {
+          if (typeof pin === "string" && pin.trim()) this.revokedCertPins.add(pin.toLowerCase());
+        }
+      }
+      if (Array.isArray(parsed.revokedPublicKeys)) {
+        for (const key of parsed.revokedPublicKeys) {
+          if (typeof key === "string" && key.trim()) this.revokedPublicKeys.add(key.trim());
+        }
+      }
+      if (Array.isArray(parsed.nodes)) {
+        for (const entry of parsed.nodes) {
+          if (entry && entry.card && typeof entry.card.nodeId === "string") {
+            this.nodes.set(entry.card.nodeId, {
+              ...entry,
+              card: structuredClone(entry.card),
+            });
+          }
+        }
+      }
+      if (Array.isArray(parsed.missions)) {
+        for (const saved of parsed.missions) {
+          if (!saved || typeof saved.missionId !== "string" || !Array.isArray(saved.steps)) continue;
+          const stepsMap = new Map<string, InternalStepState>();
+          for (const rawStep of saved.steps) {
+            if (!rawStep?.input?.id) continue;
+            stepsMap.set(rawStep.input.id, structuredClone(rawStep));
+          }
+          const mission: InternalMissionState = {
+            missionId: saved.missionId,
+            title: saved.title,
+            createdAtMs: saved.createdAtMs,
+            updatedAtMs: saved.updatedAtMs,
+            status: saved.status,
+            stepOrder: Array.isArray(saved.stepOrder) ? [...saved.stepOrder] : [...stepsMap.keys()],
+            steps: stepsMap,
+            abortController: new AbortController(),
+            trackedSubprocesses: new Set(),
+            runningPromises: new Set(),
+            ...(saved.error ? { error: saved.error } : {}),
+          };
+          for (const step of mission.steps.values()) {
+            if (step.status === "running" || step.status === "ready") {
+              step.status = "failed";
+              step.error = "Interrupted by daemon restart before completion.";
+              step.finishedAtMs = this.now();
+              this.cancelDownstreamSteps(
+                mission,
+                step.input.id,
+                "Cancelled because upstream step was interrupted by daemon restart.",
+              );
+            }
+          }
+          this.recomputeMissionStatus(mission);
+          this.missions.set(mission.missionId, mission);
+        }
+      }
+      this.hydrated = true;
+      this.syncPendingApprovalsToHub();
+      this.lastUpdatedAtMs = this.now();
+      return true;
+    } catch {
+      return false;
+    } finally {
+      raw.fill(0);
+      this.hydrating = false;
+    }
+  }
+
+  /**
+   * Handles a verified Phone/Watch approval decision delivered from `StationContinuityHub`
+   * (`POST /api/continuity/approve`, WS `/api/continuity/stream`, or `POST /approve`).
+   */
+  handleVerifiedStationApproval(event: QueuedActionResolutionEvent): A2aFleetActionResult {
+    if (this.handlingDirectApprovalId === event.approvalId) {
+      return { ok: true, message: "Handled by active direct approval call." };
+    }
+    let matchedMission: InternalMissionState | null = null;
+    let matchedStep: InternalStepState | null = null;
+    for (const mission of this.missions.values()) {
+      for (const step of mission.steps.values()) {
+        if (step.approvalId === event.approvalId) {
+          matchedMission = mission;
+          matchedStep = step;
+          break;
+        }
+      }
+      if (matchedStep) break;
+    }
+    if (!matchedMission || !matchedStep) {
+      return { ok: true, message: "Not a fleet approval." };
+    }
+    if (this.options.isVaultLocked?.()) {
+      return {
+        ok: false,
+        code: "VAULT_LOCKED",
+        message: "Encrypted data is locked; unlock before approving a remote fleet write edge.",
+      };
+    }
+    if (event.allow && this.options.isHandsOff?.()) {
+      return {
+        ok: false,
+        code: "HANDS_OFF",
+        message: "Hands-off mode is active; refusing to approve remote write step.",
+      };
+    }
+    if (event.endpoint === "xr_hud") {
+      return {
+        ok: false,
+        code: "PC_ONLY_ACTION_REJECTED",
+        message: "Remote fleet write edges cannot be approved from XR glasses.",
+      };
+    }
+    if (matchedStep.status !== "awaiting_owner_approval" || !matchedStep.approvalCommand) {
+      return {
+        ok: false,
+        code: "INVALID_STEP_STATE",
+        message: `Step "${matchedStep.input.id}" is not awaiting Owner approval (status=${matchedStep.status}).`,
+      };
+    }
+    if (!event.allow) {
+      const deniedBy = event.endpoint === "watch" ? "watch_token" : "phone_token";
+      matchedStep.status = "rejected";
+      matchedStep.error = `Remote write denied by Owner (${deniedBy}).`;
+      matchedStep.finishedAtMs = this.now();
+      this.cancelDownstreamSteps(
+        matchedMission,
+        matchedStep.input.id,
+        `Cancelled because prerequisite "${matchedStep.input.id}" was denied by Owner.`,
+      );
+      this.recomputeMissionStatus(matchedMission);
+      this.touchAndNotify();
+      return {
+        ok: true,
+        message: `Denied remote write step "${matchedStep.input.id}" and cancelled dependent edges.`,
+        mission: this.buildMissionView(matchedMission),
+      };
+    }
+    const approvedBy = event.endpoint === "watch" ? "watch_token" : "phone_token";
+    matchedStep.approvedBy = approvedBy;
+    matchedStep.approvalTokenId = event.tokenId;
+    matchedStep.approvalDigestForWire =
+      matchedStep.approvalActionDigest ?? hashApprovalCommand(matchedStep.approvalCommand);
+    matchedStep.status = "ready";
+    matchedMission.updatedAtMs = this.now();
+    this.launchStep(matchedMission, matchedStep);
+    this.recomputeMissionStatus(matchedMission);
+    this.touchAndNotify();
+    return {
+      ok: true,
+      message: `Approved remote write step "${matchedStep.input.id}" via ${approvedBy}.`,
+      mission: this.buildMissionView(matchedMission),
+    };
+  }
+
   private touchAndNotify(): void {
     this.lastUpdatedAtMs = this.now();
+    this.schedulePersist();
     this.options.onSnapshotChanged?.(this.snapshot());
   }
 
@@ -1986,14 +2302,20 @@ export class A2aFleetOrchestrator {
       }
       const hub = this.options.getStationContinuityHub?.();
       if (hub && context.pairedDevice) {
-        const exec = hub.verifyAndExecuteTokenApproval({
-          id: step.approvalId,
-          allow: request.allow,
-          approvalToken: request.approvalToken,
-          device: context.pairedDevice,
-          isOwner: true,
-          byEndpoint: request.byEndpoint === "watch" ? "watch" : "phone",
-        });
+        this.handlingDirectApprovalId = step.approvalId;
+        let exec: ReturnType<StationContinuityHub["verifyAndExecuteTokenApproval"]>;
+        try {
+          exec = hub.verifyAndExecuteTokenApproval({
+            id: step.approvalId,
+            allow: request.allow,
+            approvalToken: request.approvalToken,
+            device: context.pairedDevice,
+            isOwner: true,
+            byEndpoint: request.byEndpoint === "watch" ? "watch" : "phone",
+          });
+        } finally {
+          this.handlingDirectApprovalId = null;
+        }
         if (!exec.ok) {
           return {
             ok: false,
@@ -2141,15 +2463,16 @@ export class A2aFleetOrchestrator {
     return mission ? this.buildMissionView(mission) : null;
   }
 
-  /** Cleanly aborts all active missions and reaps every tracked subprocess on daemon shutdown. */
+  /** Cleanly aborts active running missions, reaps subprocesses, and flushes sealed state. */
   async dispose(): Promise<void> {
     for (const mission of [...this.missions.values()]) {
-      if (mission.status === "running" || mission.status === "awaiting_owner_approval") {
+      if (mission.status === "running") {
         await this.abortMission(mission.missionId, "Orchestrator shutting down.");
       } else if (mission.trackedSubprocesses.size > 0) {
         await this.reapMissionSubprocesses(mission);
       }
     }
+    await this.flushPersistence();
   }
 
   private async reapMissionSubprocesses(mission: InternalMissionState): Promise<number[]> {
@@ -2204,6 +2527,7 @@ export class A2aFleetOrchestrator {
         command,
         pcOnly: false,
         sourceEndpoint: "desktop",
+        onResolve: (ev) => this.handleVerifiedStationApproval(ev),
       });
     }
     const ledger = this.getLeaseLedger();

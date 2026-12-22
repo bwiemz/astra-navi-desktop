@@ -33,7 +33,7 @@ import {
   isVulkanFlashAttentionKvError,
   tuned,
 } from "./helpers.ts";
-import type { EngineOptions, EngineWorker, Loaded, SideWorkEntry } from "./shared.ts";
+import type { EngineOptions, EngineWorker, Loaded, RoutedSessionState, SideWorkEntry } from "./shared.ts";
 
 export interface SideWorkHost {
   getOptions(): EngineOptions;
@@ -45,6 +45,8 @@ export interface SideWorkHost {
   getActiveTaskId(): string;
   getActiveTaskContext(): TaskRoutingContext;
   getLoaded(): Loaded | null;
+  getRoutedSession?: () => RoutedSessionState | null;
+  isRoutedStale?: () => boolean;
   isDisposed(): boolean;
   isUnloading(): boolean;
   isResting(): boolean;
@@ -333,6 +335,52 @@ export async function askSideQuestion(
       return answer.text;
     } finally {
       host.setAnswering(false);
+    }
+  }
+  const routed = host.getRoutedSession?.();
+  if (
+    routed &&
+    !host.isRoutedStale?.() &&
+    !host.getLoaded() &&
+    !host.isDisposed() &&
+    !host.isAnswering() &&
+    !host.isUnloading()
+  ) {
+    const localAdapter = host.getModelRouter()?.getProvider("local-llama");
+    const runningCheck = (localAdapter as { isRunning?: () => boolean } | undefined)?.isRunning;
+    if (
+      localAdapter &&
+      localAdapter.locality === "local-loopback" &&
+      (typeof runningCheck !== "function" || runningCheck.call(localAdapter))
+    ) {
+      const stop = new AbortController();
+      const stopSignal = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal;
+      const work = localAdapter
+        .complete({
+          taskId: "side-question",
+          modelId: "auto",
+          systemPrompt: instructions,
+          messages: [{ role: "user", content: text }],
+          maxTokens: 900,
+          temperature: 0.2,
+          dataClassification: "local-only",
+          signal: stopSignal,
+        })
+        .then((res) => (stopSignal.aborted ? null : res.text || null));
+      const entry: SideWorkEntry = { done: work.catch(() => undefined), stop };
+      const sideWorks = host.getSideWorks();
+      sideWorks.add(entry);
+      host.setAnswering(true);
+      try {
+        return await work;
+      } catch (error) {
+        if (!stopSignal.aborted) console.warn("[engine] side work failed:", error);
+        return null;
+      } finally {
+        host.setAnswering(false);
+        sideWorks.delete(entry);
+        if (host.isResting() && host.getLoaded() && !host.hasIdleTimer()) host.armTimers();
+      }
     }
   }
   return localModelSideQuestion(host, instructions, text, signal);

@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
-import type { ModelRouter } from "./modelRouter.ts";
+import { stripMemoriesForCloud, stripNotesForCloud, type ModelRouter } from "./modelRouter.ts";
 import type {
   ChatSessionLike,
   ChatSessionPromptOptions,
+  EffectiveInferenceLocality,
 } from "./openaiBackend.ts";
 import type { SimpleProviderMessage } from "./providers/types.ts";
 import { runSharedToolLoop } from "./sharedToolLoop.ts";
@@ -27,6 +28,10 @@ export interface ClusterRoutedChatSessionOptions {
   readonly modelId?: string;
   readonly localModelId?: string;
   readonly peerId?: string;
+  readonly peerHost?: string;
+  readonly peerLabel?: string;
+  readonly idleTimeoutMs?: number;
+  readonly firstTokenTimeoutMs?: number;
   readonly sessionReadLocalOnly?: () => boolean;
 }
 
@@ -78,6 +83,7 @@ function historyToSimpleMessages(history: readonly ChatHistoryItem[]): SimplePro
 }
 
 export class ClusterRoutedChatSession implements ChatSessionLike {
+  readonly leavesMachine = true;
   private readonly opts: ClusterRoutedChatSessionOptions;
   private systemPrompt: string;
   private history: ChatHistoryItem[] = [];
@@ -100,6 +106,17 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
     return this.lastRouteMetadata;
   }
 
+  getLocalityView(): EffectiveInferenceLocality {
+    const modelLabel = this.opts.modelId || this.opts.peerLabel || this.opts.peerId || "home-cluster";
+    return {
+      provider: "openai",
+      scope: "private-lan",
+      host: this.opts.peerHost ?? this.opts.peerId ?? null,
+      leavesMachine: true,
+      label: `${modelLabel} (home-cluster)`,
+    };
+  }
+
   getChatHistory(): ChatHistoryItem[] {
     return structuredClone(this.history);
   }
@@ -113,12 +130,15 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
   }
 
   async prompt(text: string, options?: ChatSessionPromptOptions): Promise<string> {
+    const safeWireText = stripNotesForCloud(text);
     const workingMessages: SimpleProviderMessage[] = [
-      ...historyToSimpleMessages(this.history),
-      { role: "user", content: text },
+      ...historyToSimpleMessages(this.history).map((m) =>
+        m.role === "user" ? { ...m, content: stripNotesForCloud(m.content) } : m,
+      ),
+      { role: "user", content: safeWireText },
     ];
     const modelResponseParts: ChatModelResponse["response"] = [];
-    const userItem: ChatHistoryItem = { type: "user", text };
+    const userItem: ChatHistoryItem = { type: "user", text: safeWireText };
     let lastPeerId: string | null = null;
     let anyFailedOver = false;
     let lastLocalProvider: string | null = null;
@@ -163,7 +183,7 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
           : undefined,
         executeStep: async ({ step, isWrapUp, maxTokens }) => {
           const allowTools = !isWrapUp;
-          let stepSystemPrompt = this.systemPrompt;
+          let stepSystemPrompt = stripMemoriesForCloud(this.systemPrompt);
           const stepMessages: SimpleProviderMessage[] = [...workingMessages];
           if (options?.beforeModelStep) {
             beforeModelStepCalls += 1;
@@ -172,15 +192,15 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
               kind: "prompt",
               provider: "openai",
               locality: "private-lan",
-              host: this.opts.peerId ?? null,
+              host: this.opts.peerHost ?? this.opts.peerId ?? null,
               systemPrompt: stepSystemPrompt,
               messages: [...stepMessages],
             });
             if (stepHook && typeof stepHook.systemPrompt === "string") {
-              stepSystemPrompt = stepHook.systemPrompt;
+              stepSystemPrompt = stripMemoriesForCloud(stepHook.systemPrompt);
             }
             if (stepHook && typeof stepHook.userTurnTail === "string" && stepHook.userTurnTail.trim()) {
-              stepMessages.push({ role: "user", content: stepHook.userTurnTail });
+              stepMessages.push({ role: "user", content: stripNotesForCloud(stepHook.userTurnTail) });
             }
           }
           const activeFunctions = allowTools ? options?.functions : undefined;
@@ -194,8 +214,10 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
             ...(this.opts.peerId ? { peerId: this.opts.peerId } : {}),
             ...(this.opts.modelId ? { modelId: this.opts.modelId } : {}),
             ...(this.opts.localModelId ? { localModelId: this.opts.localModelId } : {}),
+            ...(this.opts.idleTimeoutMs !== undefined ? { idleTimeoutMs: this.opts.idleTimeoutMs } : {}),
+            ...(this.opts.firstTokenTimeoutMs !== undefined ? { firstTokenTimeoutMs: this.opts.firstTokenTimeoutMs } : {}),
             systemPrompt: stepSystemPrompt,
-            prompt: text,
+            prompt: safeWireText,
             messages: stepMessages,
             ...(wireTools.length > 0 ? { tools: wireTools } : {}),
             ...(activeFunctions ? { providerTools: activeFunctions } : {}),

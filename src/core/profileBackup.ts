@@ -90,6 +90,7 @@ import { HARDWARE_PRESENCE_AUTH_SEALED_FILE } from "./hardwarePresenceAuth.ts";
 import { CONCIERGE_SDJWT_VAULT_SEALED_FILE } from "./sdJwtConcierge.ts";
 import { SPATIAL_OBJECT_MEMORY_SEALED_FILE } from "./spatialObjectMemory.ts";
 import { RWKV_STATE_SNAPSHOTS_SEALED_FILE } from "./rwkvRecurrentProfile.ts";
+import { A2A_FLEET_SEALED_FILE } from "./a2aFleetOrchestrator.ts";
 import { CLUSTER_FAILOVER_SEALED_FILE } from "./clusterFailover.ts";
 import { DURABLE_HTN_SEALED_FILE } from "./durableHtnEngine.ts";
 import { USAGE_HEALTH_PACING_SEALED_FILE } from "./flourishingGuard.ts";
@@ -400,6 +401,7 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   // Model-specific RWKV-7 recurrent state (v8.2): kept on this computer, never restored onto another.
   RWKV_STATE_SNAPSHOTS_SEALED_FILE,
   CLUSTER_FAILOVER_SEALED_FILE,
+  A2A_FLEET_SEALED_FILE,
   DURABLE_HTN_SEALED_FILE,
   USAGE_HEALTH_PACING_SEALED_FILE,
   WHITEBOX_PROBES_SEALED_FILE,
