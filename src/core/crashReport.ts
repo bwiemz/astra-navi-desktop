@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { z } from "zod";
 import type { CrashpadSummary } from "./crashSummary.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { PRIVATE_KEY_HEADER_TEST_RE, withoutSecrets } from "./secrets.ts";
 import { redactSupportText, scrubCredentialTokens } from "./supportBundle.ts";
@@ -777,15 +778,10 @@ export class CrashHealthStore {
         state.crashRecords = [];
       } else {
         const idSet = new Set(filter.crashIds ?? []);
-        const lowered = (filter.matchLiterals ?? [])
-          .map((t) => t.trim().toLowerCase())
-          .filter((t) => t.length >= 3);
+        const matcher = compileErasureTokenMatcher(filter.matchLiterals);
         state.crashRecords = state.crashRecords.filter((rec) => {
           if (idSet.has(rec.id)) return false;
-          if (lowered.length > 0) {
-            const hay = JSON.stringify(rec).toLowerCase();
-            if (lowered.some((tok) => hay.includes(tok))) return false;
-          }
+          if (matcher.tokens.length > 0 && matcher.matches(JSON.stringify(rec))) return false;
           return true;
         });
       }

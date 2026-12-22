@@ -10,8 +10,10 @@ import type { EpisodicGraph } from "../../core/episodic.ts";
 import {
   ErasureReceiptStore,
   executeCryptographicErasure,
+  previewCryptographicErasure,
   type CausalGroundErasureSurface,
   type ErasureCascadeExecutionResult,
+  type ErasureCascadePreviewResult,
   type ErasureCascadeReceipt,
   type FastWeightShadowErasureSurface,
   type RoomDigitalTwinErasureSurface,
@@ -183,6 +185,14 @@ export interface SyncConnectorsController {
     evalLogPaths?: readonly string[];
     reason: string;
   }): Promise<ErasureCascadeExecutionResult>;
+  previewErasureCascade(input: {
+    targetIds?: readonly string[];
+    compartmentId?: string;
+    projectId?: string;
+    matchTokens?: readonly string[];
+    vcrDir?: string;
+    evalLogPaths?: readonly string[];
+  }): Promise<ErasureCascadePreviewResult>;
   listErasureReceipts(): Promise<ErasureCascadeReceipt[]>;
   ensureSyncSubsystem(): { engine: PeerStateSyncEngine; bridge: MemorySyncBridge };
   onSyncStateChange(listener: () => void): () => void;
@@ -943,6 +953,29 @@ export function createSyncConnectorsHandlers(
     });
   }
 
+  async function previewErasureCascade(input: {
+    targetIds?: readonly string[];
+    compartmentId?: string;
+    projectId?: string;
+    matchTokens?: readonly string[];
+    vcrDir?: string;
+    evalLogPaths?: readonly string[];
+  }): Promise<ErasureCascadePreviewResult> {
+    return previewCryptographicErasure({
+      targetIds: input.targetIds,
+      ...(input.compartmentId ? { compartmentId: input.compartmentId } : {}),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      matchTokens: input.matchTokens,
+      surfaces: {
+        memoryStore: deps.getMemoryStore(),
+        herStore: deps.getStore(),
+        memoryOs: getMemoryOs(),
+        ...(input.vcrDir ? { vcrDir: input.vcrDir } : {}),
+        evalLogPaths: input.evalLogPaths,
+      },
+    });
+  }
+
   async function listErasureReceipts(): Promise<ErasureCascadeReceipt[]> {
     return getErasureReceiptStore().listReceipts();
   }
@@ -964,6 +997,7 @@ export function createSyncConnectorsHandlers(
       getMemoryOs,
       flushPendingMemoryOsSync,
       executeErasureCascade,
+      previewErasureCascade,
       listErasureReceipts,
       resolveMissionLeaseManager,
       resolveUniversalClipboard,
@@ -983,6 +1017,7 @@ export function createSyncConnectorsHandlers(
     bindMemoryStore,
     flushPendingMemoryOsSync,
     executeErasureCascade,
+    previewErasureCascade,
     listErasureReceipts,
     ensureSyncSubsystem,
     onSyncStateChange,

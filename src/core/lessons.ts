@@ -13,6 +13,7 @@ import {
 } from "./lessonFading.ts";
 import { LessonRefusedError, validateOutcomeAtSave, type OutcomeDeps } from "./lessonOutcome.ts";
 import type { Lesson, LessonAttempt, LessonOutcome, LessonStep } from "./lessonTypes.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { SealedDocument } from "./sealedFile.ts";
 
 /** Her practice lessons, sealed whole. Only `LessonsStore`'s own functions write it. */
@@ -615,14 +616,11 @@ export class LessonsStore {
   ): Promise<number> {
     return this.serial(async () => {
       const cleanPid = projectId.trim();
-      const needles = (options?.matchTokens ?? [])
-        .map((t) => t.trim().toLowerCase())
-        .filter((t) => t.length >= 3);
-      if (!cleanPid && needles.length === 0) return 0;
+      const tokenMatcher = compileErasureTokenMatcher(options?.matchTokens);
+      if (!cleanPid && tokenMatcher.tokens.length === 0) return 0;
       const matchesTokens = (m: SkillMasteryRecord): boolean => {
-        if (needles.length === 0) return false;
-        const text = JSON.stringify(m).toLowerCase();
-        return needles.some((n) => text.includes(n));
+        if (tokenMatcher.tokens.length === 0) return false;
+        return tokenMatcher.matches(JSON.stringify(m));
       };
       const kept = this.masteryRecords.filter(
         (m) => !(cleanPid && m.projectId === cleanPid) && !matchesTokens(m),

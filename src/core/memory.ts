@@ -67,6 +67,7 @@ import {
   forgetMemoryMutation,
   invalidateFactMutation,
   needingReviewMemories,
+  previewForErasureCascadeQuery,
   protectedSlotHolderMemory,
   purgeExpiredSetAsideMutation,
   purgeForErasureCascadeMutation,
@@ -937,6 +938,20 @@ export class MemoryStore {
    * Removes matching notes, graph edges, FTS5 indexes, and cached vectors by ID, compartment/namespace,
    * sourceTurnId, or token needles, enforcing SQLite `PRAGMA secure_delete = ON` + `VACUUM`.
    */
+  previewForErasureCascade(criteria: {
+    targetIds?: readonly string[];
+    compartmentId?: string;
+    matchTokens?: readonly string[];
+  }): {
+    memoryCount: number;
+    edgeCount: number;
+    turnCount: number;
+    memoryIds: string[];
+    excerpts: Array<{ surface: "memory" | "turn"; id: string; snippet: string }>;
+  } {
+    return previewForErasureCascadeQuery(this.host, criteria);
+  }
+
   async purgeForErasureCascade(criteria: {
     targetIds?: readonly string[];
     compartmentId?: string;
