@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { GameWatch } from "../../core/gameWatch.ts";
 import type { OsContextEventBus } from "../../core/osEventBus.ts";
+import { windowsSystemProgram } from "../../core/windowsPrograms.ts";
 
 export class SdftRunAbortedError extends Error {
   constructor(reason: string) {
@@ -9,15 +10,69 @@ export class SdftRunAbortedError extends Error {
   }
 }
 
+function killPosixGroup(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // Group may already be gone or process not a group leader.
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Already exited.
+  }
+}
+
 export function terminateTrainerChild(child: ChildProcess): void {
-  if (child.exitCode !== null || child.signalCode !== null) return;
+  const pid = child.pid;
+  if (process.platform === "win32") {
+    if (typeof pid === "number" && pid > 0) {
+      let taskkillPath: string | null;
+      try {
+        taskkillPath = windowsSystemProgram("taskkill.exe", process.env);
+      } catch {
+        taskkillPath = null;
+      }
+      if (taskkillPath) {
+        try {
+          const killer = spawn(taskkillPath, ["/T", "/F", "/PID", String(pid)], {
+            windowsHide: true,
+            stdio: "ignore",
+          });
+          killer.once("error", () => {
+            try {
+              child.kill("SIGTERM");
+            } catch {
+              // already exited
+            }
+          });
+          killer.unref?.();
+          return;
+        } catch {
+          // Fall through to direct kill.
+        }
+      }
+    }
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // already exited
+    }
+    return;
+  }
+
+  if (typeof pid === "number" && pid > 0) {
+    killPosixGroup(pid, "SIGTERM");
+  }
   try {
     child.kill("SIGTERM");
   } catch {
-    return;
+    // already exited
   }
-  if (process.platform === "win32") return;
   const forceTimer = setTimeout(() => {
+    if (typeof pid === "number" && pid > 0) {
+      killPosixGroup(pid, "SIGKILL");
+    }
     if (child.exitCode === null && child.signalCode === null) {
       try {
         child.kill("SIGKILL");
@@ -54,6 +109,7 @@ export function spawnTrainerWithAbort(
     const child = spawn(command, [...args], {
       cwd: options.cwd,
       env: options.env,
+      detached: process.platform !== "win32",
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -120,6 +176,9 @@ export function spawnTrainerWithAbort(
       settled = true;
       cleanup();
       if (abortedReason !== null || options.signal.aborted) {
+        if (process.platform !== "win32" && typeof child.pid === "number" && child.pid > 0) {
+          killPosixGroup(child.pid, "SIGKILL");
+        }
         rejectPromise(new SdftRunAbortedError(abortedReason ?? "user activity resumed"));
         return;
       }

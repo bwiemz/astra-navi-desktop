@@ -149,6 +149,12 @@ export interface ChatSessionPromptOptions {
   onTextChunk?: (chunk: string) => void;
   /** Invoked when a tool step ends with declined/refused tool results so streaming buffers can discard unexecuted pre-tool narration. */
   onDeclinedToolStep?: () => void;
+  /**
+   * Invoked when an escalated cascade reply fails or returns empty after streaming chunks.
+   * Returns `true` strictly when the caller discarded all buffered escalated output without
+   * emitting any text to downstream UI/TTS sinks, allowing the completed primary reply to replace it.
+   */
+  onEscalationRollback?: () => boolean;
   /** Invoked when accepted step text is committed so verification-hold sinks preserve earlier answers. */
   onStepTextCommitted?: (text: string) => void;
   /** Optional RAM-only `libmtmd` audio clip (strictly local-only, never sent off-machine). */

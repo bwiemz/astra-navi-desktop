@@ -261,11 +261,20 @@ export function withToolAwareContextFit<Session extends LlamaChatSession>(
   return session;
 }
 
+/** True when an error body or message reports a context-window / prompt-too-long overflow. */
+export function isContextOverflowText(text: string): boolean {
+  return /exceed_context_size_error|exceeds the available context size|context_length_exceeded|maximum context length|too many tokens|prompt is too long|input is too long|context length exceeded|context window exceeded|too long for (?:the )?(?:context|model)/i.test(
+    text,
+  );
+}
+
 /** True for the library's or HTTP backend's errors that mean the conversation could not be made to fit. */
 export function isContextOverflow(error: unknown): boolean {
   const text = error instanceof Error ? error.message : String(error);
-  return /did not return a history that fits the context size|failed to compress chat history|is too small to fit the context shift size|exceed_context_size_error|exceeds the available context size|context_length_exceeded|maximum context length|too many tokens/i.test(
-    text,
+  return (
+    /did not return a history that fits the context size|failed to compress chat history|is too small to fit the context shift size/i.test(
+      text,
+    ) || isContextOverflowText(text)
   );
 }
 
@@ -303,12 +312,7 @@ export interface WireContextFitOptions {
 /** True when an HTTP wire backend error reports a context-window overflow (e.g. `exceed_context_size_error`). */
 export function isWireContextOverflowError(error: unknown): boolean {
   const msg = error instanceof Error ? error.message : String(error);
-  return (
-    /returned HTTP 400/i.test(msg) &&
-    /exceed_context_size_error|exceeds the available context size|context_length_exceeded|maximum context length|too many tokens/i.test(
-      msg,
-    )
-  );
+  return /returned HTTP (?:400|413|422)/i.test(msg) && isContextOverflowText(msg);
 }
 
 /** Extracts an exact server-reported token context limit from an HTTP 400 error body when present. */

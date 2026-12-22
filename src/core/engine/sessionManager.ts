@@ -932,6 +932,13 @@ export async function openChatSession(
           options.home,
           options.userName,
         );
+        const history = host.getHistoryRef();
+        const priorHistoryOmittedCount =
+          !(priorSamePeerItems && priorSamePeerItems.length > 0) &&
+          !allowHistoryTransfer &&
+          history.length > 0
+            ? history.length
+            : 0;
         const clusterSession = new ClusterRoutedChatSession({
           modelRouter,
           taskId: activeTaskId,
@@ -940,6 +947,7 @@ export async function openChatSession(
           peerHost: healthyPeer.host,
           peerLabel: healthyPeer.label,
           ...(healthyPeer.modelId ? { modelId: healthyPeer.modelId } : {}),
+          ...(priorHistoryOmittedCount > 0 ? { priorHistoryOmittedCount } : {}),
           sessionReadLocalOnly: () => host.isSessionLocalOnly(),
         });
         host.setRoutedSession({
@@ -949,7 +957,6 @@ export async function openChatSession(
         });
         host.setRoutedStale(false);
         host.setRoutedSessionWasIsolated(true);
-        const history = host.getHistoryRef();
         if (priorSamePeerItems && priorSamePeerItems.length > 0) {
           clusterSession.setChatHistory([
             { type: "system", text: effectiveSystem },

@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
+import { canonicalJson } from "./clusterFailover.ts";
+import { fitWireMessagesToContext } from "./contextFit.ts";
 import { stripMemoriesForCloud, stripNotesForCloud, type ModelRouter } from "./modelRouter.ts";
 import type {
   ChatSessionLike,
@@ -30,6 +32,8 @@ export interface ClusterRoutedChatSessionOptions {
   readonly peerId?: string;
   readonly peerHost?: string;
   readonly peerLabel?: string;
+  readonly contextWindow?: number;
+  readonly priorHistoryOmittedCount?: number;
   readonly idleTimeoutMs?: number;
   readonly firstTokenTimeoutMs?: number;
   readonly sessionReadLocalOnly?: () => boolean;
@@ -73,10 +77,28 @@ function historyToSimpleMessages(history: readonly ChatHistoryItem[]): SimplePro
         }
       }
     } else if (item.type === "model") {
-      const text = item.response
-        .filter((part: unknown): part is string => typeof part === "string")
-        .join("");
-      if (text) out.push({ role: "assistant", content: text });
+      const textParts: string[] = [];
+      const toolResults: { toolCallId?: string; content: string }[] = [];
+      for (const part of item.response) {
+        if (typeof part === "string") {
+          textParts.push(part);
+        } else if (typeof part === "object" && part.type === "functionCall") {
+          textParts.push(`[tool_calls: ${part.name}(${JSON.stringify(part.params ?? {})})]`);
+          toolResults.push({
+            content:
+              typeof part.result === "string" ? part.result : JSON.stringify(part.result ?? ""),
+          });
+        }
+      }
+      const joined = textParts.join("\n").trim();
+      if (joined) out.push({ role: "assistant", content: joined });
+      for (const tr of toolResults) {
+        out.push({
+          role: "tool",
+          ...(tr.toolCallId ? { toolCallId: tr.toolCallId } : {}),
+          content: tr.content,
+        });
+      }
     }
   }
   return out;
@@ -87,6 +109,10 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
   private readonly opts: ClusterRoutedChatSessionOptions;
   private systemPrompt: string;
   private history: ChatHistoryItem[] = [];
+  private learnedContextWindow: number | null;
+  private readonly priorHistoryOmittedCount: number;
+  private readonly freshPeerNotice: string | null;
+  private freshPeerNoticeDisclosed = false;
   private lastRouteMetadata: {
     peerId: string | null;
     failedOverToLocal: boolean;
@@ -94,12 +120,30 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
     negotiatedGroup: string | null;
     toolStepsExecuted: number;
     beforeModelStepCalls: number;
+    priorHistoryOmitted: boolean;
+    priorHistoryOmittedCount: number;
+    freshPeerNotice: string | null;
+    learnedContextWindow: number | null;
   } | null = null;
 
   constructor(opts: ClusterRoutedChatSessionOptions) {
     this.opts = opts;
     this.systemPrompt = opts.systemPrompt;
     this.history = [{ type: "system", text: opts.systemPrompt }];
+    this.learnedContextWindow =
+      typeof opts.contextWindow === "number" &&
+      Number.isFinite(opts.contextWindow) &&
+      opts.contextWindow >= 1_024
+        ? Math.floor(opts.contextWindow)
+        : null;
+    this.priorHistoryOmittedCount = Math.max(0, Math.trunc(opts.priorHistoryOmittedCount ?? 0));
+    if (this.priorHistoryOmittedCount > 0) {
+      const peerName = opts.peerLabel || opts.peerId || opts.peerHost || "Home Cluster peer";
+      const noun = this.priorHistoryOmittedCount === 1 ? "message" : "messages";
+      this.freshPeerNotice = `[Note: Home Cluster peer "${peerName}" started without prior conversation history (${this.priorHistoryOmittedCount} earlier ${noun} stayed on this computer).]`;
+    } else {
+      this.freshPeerNotice = null;
+    }
   }
 
   getLastRouteMetadata() {
@@ -147,14 +191,50 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
     let completedNormally = false;
     let promptError: unknown = null;
     let currentStepStreamedText = "";
+    const priorCompletedToolCalls: { toolName: string; args: Record<string, unknown>; resultText: string }[] = [];
+    const priorCompletedByKey = new Map<string, string>();
+    const dedupedFunctions: ChatSessionModelFunctions | undefined = options?.functions
+      ? (() => {
+          const wrapped: Record<string, ChatSessionModelFunctions[string]> = {};
+          for (const [toolName, fn] of Object.entries(options.functions)) {
+            if (!fn) continue;
+            wrapped[toolName] = {
+              ...fn,
+              handler: async (params: unknown) => {
+                const argsObj =
+                  params && typeof params === "object" && !Array.isArray(params)
+                    ? (params as Record<string, unknown>)
+                    : {};
+                const key = `${toolName}:${canonicalJson(argsObj)}`;
+                const prev = priorCompletedByKey.get(key);
+                if (prev !== undefined) {
+                  return `[Already executed earlier in this turn — skipped duplicate call] ${prev}`;
+                }
+                return fn.handler(params as never);
+              },
+            } as ChatSessionModelFunctions[string];
+          }
+          return wrapped as ChatSessionModelFunctions;
+        })()
+      : undefined;
     const wrappedOnTextChunk = (delta: string): void => {
       if (delta) currentStepStreamedText += delta;
       options?.onTextChunk?.(delta);
     };
+    const emitNotice =
+      this.freshPeerNotice !== null && !this.freshPeerNoticeDisclosed;
+    const noticePrefix =
+      emitNotice && this.freshPeerNotice ? `${this.freshPeerNotice}\n\n` : "";
+    if (emitNotice && noticePrefix) {
+      this.freshPeerNoticeDisclosed = true;
+      modelResponseParts.push(noticePrefix);
+      options?.onTextChunk?.(noticePrefix);
+      options?.onResponseChunk?.({ type: "text" });
+    }
 
     try {
       const loopResult = await runSharedToolLoop({
-        functions: options?.functions,
+        functions: dedupedFunctions,
         maxTokens: options?.maxTokens,
         signal: options?.signal,
         modelResponseParts,
@@ -203,8 +283,26 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
               stepMessages.push({ role: "user", content: stripNotesForCloud(stepHook.userTurnTail) });
             }
           }
-          const activeFunctions = allowTools ? options?.functions : undefined;
+          const activeFunctions = allowTools ? dedupedFunctions : undefined;
           const wireTools = allowTools ? serializeFunctionsToOpenAiTools(activeFunctions) : [];
+          let messagesForDispatch: SimpleProviderMessage[] = stepMessages;
+          if (this.learnedContextWindow !== null) {
+            const reserveOutput = Math.min(
+              typeof maxTokens === "number" && Number.isFinite(maxTokens) && maxTokens > 0
+                ? Math.floor(maxTokens)
+                : 1_024,
+              Math.floor(this.learnedContextWindow * 0.25),
+            );
+            const fitRes = fitWireMessagesToContext(
+              [
+                ...(stepSystemPrompt ? [{ role: "system" as const, content: stepSystemPrompt }] : []),
+                ...stepMessages,
+              ],
+              wireTools,
+              Math.max(1_024, this.learnedContextWindow - reserveOutput),
+            );
+            messagesForDispatch = fitRes.messages.filter((m) => m.role !== "system");
+          }
           const turnId = `cluster-turn-${randomUUID().slice(0, 12)}-s${step}`;
           let stepStreamed = "";
           const res = await this.opts.modelRouter.dispatchClusterTurnWithFailover({
@@ -214,13 +312,24 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
             ...(this.opts.peerId ? { peerId: this.opts.peerId } : {}),
             ...(this.opts.modelId ? { modelId: this.opts.modelId } : {}),
             ...(this.opts.localModelId ? { localModelId: this.opts.localModelId } : {}),
+            ...(this.learnedContextWindow !== null
+              ? { contextWindow: this.learnedContextWindow }
+              : {}),
+            onLearnedContextWindow: (tokens: number) => {
+              if (Number.isFinite(tokens) && tokens >= 1_024) {
+                this.learnedContextWindow = Math.floor(tokens);
+              }
+            },
             ...(this.opts.idleTimeoutMs !== undefined ? { idleTimeoutMs: this.opts.idleTimeoutMs } : {}),
             ...(this.opts.firstTokenTimeoutMs !== undefined ? { firstTokenTimeoutMs: this.opts.firstTokenTimeoutMs } : {}),
             systemPrompt: stepSystemPrompt,
             prompt: safeWireText,
-            messages: stepMessages,
+            messages: messagesForDispatch,
             ...(wireTools.length > 0 ? { tools: wireTools } : {}),
             ...(activeFunctions ? { providerTools: activeFunctions } : {}),
+            ...(priorCompletedToolCalls.length > 0
+              ? { priorCompletedToolCalls: [...priorCompletedToolCalls] }
+              : {}),
             ...(typeof maxTokens === "number" ? { maxTokens } : {}),
             ...(typeof options?.temperature === "number" ? { temperature: options.temperature } : {}),
             ...(options?.signal ? { signal: options.signal } : {}),
@@ -263,6 +372,19 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
               : `[tool_calls: ${callSummary}]`,
           });
           for (const exec of executions) {
+            const argsObj =
+              exec.params && typeof exec.params === "object" && !Array.isArray(exec.params)
+                ? (exec.params as Record<string, unknown>)
+                : {};
+            priorCompletedToolCalls.push({
+              toolName: exec.realName,
+              args: argsObj,
+              resultText: exec.resultText,
+            });
+            priorCompletedByKey.set(
+              `${exec.realName}:${canonicalJson(argsObj)}`,
+              exec.resultText,
+            );
             workingMessages.push({
               role: "tool",
               toolCallId: exec.call.id,
@@ -278,6 +400,14 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
         },
       });
 
+      if (anyFailedOver && !loopResult.text.trim() && loopResult.toolStepsExecuted === 0) {
+        throw new Error(
+          `Home Cluster peer "${lastPeerId ?? this.opts.peerId ?? "cluster"}" could not finish the request and no local fallback reply was produced.`,
+        );
+      }
+
+      const finalReply = noticePrefix ? `${noticePrefix}${loopResult.text}` : loopResult.text;
+
       this.lastRouteMetadata = {
         peerId: lastPeerId,
         failedOverToLocal: anyFailedOver,
@@ -285,9 +415,13 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
         negotiatedGroup: lastNegotiatedGroup,
         toolStepsExecuted: loopResult.toolStepsExecuted,
         beforeModelStepCalls,
+        priorHistoryOmitted: this.priorHistoryOmittedCount > 0,
+        priorHistoryOmittedCount: this.priorHistoryOmittedCount,
+        freshPeerNotice: this.freshPeerNotice,
+        learnedContextWindow: this.learnedContextWindow,
       };
       completedNormally = true;
-      return loopResult.text;
+      return finalReply;
     } catch (err) {
       promptError = err;
       throw err;

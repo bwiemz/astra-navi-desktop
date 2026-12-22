@@ -1,10 +1,11 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { accessSync, constants as fsConstants, existsSync, realpathSync, statSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { accessSync, constants as fsConstants, createReadStream, existsSync, realpathSync, statSync } from "node:fs";
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
+import { writeFileDurably } from "./durableFile.ts";
 import { withGitSafetySettings } from "./gitRepoSafety.ts";
 import { withoutSecrets } from "./secrets.ts";
 
@@ -36,6 +37,7 @@ export const BUILD_FIX_DEFAULT_TIMEOUT_MS = 20_000;
 export const BUILD_FIX_MAX_TIMEOUT_MS = 120_000;
 export const BUILD_FIX_DEFAULT_MEMORY_MB = 512;
 export const BUILD_FIX_MAX_DIFF_BYTES = 256 * 1024;
+export const BUILD_FIX_MAX_BINARY_FILE_BYTES = 64 * 1024 * 1024;
 export const BUILD_FIX_MAX_OUTPUT_EXCERPT_CHARS = 8_192;
 
 const SAFE_GIT_ARGS: readonly string[] = [
@@ -413,6 +415,78 @@ async function assertNoSymlinkPathInsideRoot(
   return destAbs;
 }
 
+function isBroadSandboxMountDir(dir: string, home: string): boolean {
+  const norm = resolve(dir);
+  const homeNorm = resolve(home);
+  const broad = new Set<string>([
+    "/",
+    "/tmp",
+    "/var/tmp",
+    "/home",
+    "/Users",
+    "/root",
+    "/var",
+    "/opt",
+    "/usr",
+    "/etc",
+    "/mnt",
+    "/media",
+    resolve(tmpdir()),
+    homeNorm,
+    join(homeNorm, "Downloads"),
+    join(homeNorm, "Desktop"),
+    join(homeNorm, "Documents"),
+    join(homeNorm, "Pictures"),
+    join(homeNorm, "Videos"),
+    join(homeNorm, "Music"),
+  ]);
+  if (broad.has(norm)) return true;
+  try {
+    const real = realpathSync(norm);
+    if (broad.has(real)) return true;
+  } catch {
+    // non-existent already excluded by caller
+  }
+  return false;
+}
+
+/**
+ * Resolves the narrowest safe read-only mount for a custom non-system Node binary.
+ * Never walks two directories up (`../..`) for app binaries or binaries sitting under broad
+ * folders such as `/tmp` or `~/Downloads`.
+ */
+export function resolveNarrowCustomNodeMount(
+  execPath: string,
+  home = homedir(),
+): { hostPath: string; mountPath: string; isFile: boolean } | null {
+  try {
+    const realNode = realpathSync(execPath);
+    if (realNode.startsWith("/usr/") || realNode.startsWith("/bin/")) {
+      return null;
+    }
+    const exeName = basename(realNode).toLowerCase();
+    if (exeName !== "node") {
+      return null;
+    }
+    const nodeBinDir = dirname(realNode);
+    if (basename(nodeBinDir) === "bin") {
+      const nodePrefix = dirname(nodeBinDir);
+      if (existsSync(nodePrefix) && !isBroadSandboxMountDir(nodePrefix, home)) {
+        return { hostPath: nodePrefix, mountPath: "/opt/astra-node", isFile: false };
+      }
+    }
+    if (existsSync(nodeBinDir) && !isBroadSandboxMountDir(nodeBinDir, home)) {
+      return { hostPath: nodeBinDir, mountPath: "/opt/astra-node/bin", isFile: false };
+    }
+    if (existsSync(realNode)) {
+      return { hostPath: realNode, mountPath: "/opt/astra-node/bin/node", isFile: true };
+    }
+  } catch {
+    // Default /usr/bin PATH covers system node installations.
+  }
+  return null;
+}
+
 /**
  * Builds minimal-privilege Linux `bwrap --unshare-net` arguments for executing inside a CoW
  * worktree mounted at `/work`.
@@ -465,28 +539,13 @@ export function buildLinuxBwrapCowArgs(params: {
     }
   }
 
-  // If Node runtime resides in a custom non-/usr prefix (e.g., ~/.local/lib/nodejs, nvm, fnm, opt),
-  // bind ONLY that specific Node prefix read-only at neutral `/opt/astra-node` AFTER `--tmpfs /home`
-  // so the sandbox NEVER learns the host username or sees any part of `/home/<user>`!
+  // If Node runtime resides in a custom non-/usr prefix (e.g., ~/.local/lib/nodejs, nvm, fnm),
+  // bind ONLY that narrow Node install (or the single node binary if under a broad dir like /tmp
+  // or ~/Downloads) read-only at neutral `/opt/astra-node` AFTER `--tmpfs /home`.
   const pathDirs = ["/usr/local/bin", "/usr/bin", "/bin"];
-  let customNodeMount: { prefix: string; realNode: string } | null = null;
-  try {
-    const realNode = realpathSync(process.execPath);
-    const nodeBinDir = dirname(realNode);
-    const nodePrefix = dirname(nodeBinDir);
-    const home = resolve(homedir());
-    if (
-      !realNode.startsWith("/usr/") &&
-      !realNode.startsWith("/bin/") &&
-      nodePrefix !== "/" &&
-      nodePrefix !== home &&
-      existsSync(nodePrefix)
-    ) {
-      customNodeMount = { prefix: nodePrefix, realNode };
-      pathDirs.unshift("/opt/astra-node/bin");
-    }
-  } catch {
-    // Default /usr/bin PATH covers system node installations.
+  const customNodeMount = resolveNarrowCustomNodeMount(process.execPath, homedir());
+  if (customNodeMount) {
+    pathDirs.unshift("/opt/astra-node/bin");
   }
 
   const sandboxPathEnv = pathDirs.join(":");
@@ -510,7 +569,10 @@ export function buildLinuxBwrapCowArgs(params: {
   );
 
   if (customNodeMount) {
-    bwrapArgs.push("--ro-bind", customNodeMount.prefix, "/opt/astra-node");
+    if (customNodeMount.isFile) {
+      bwrapArgs.push("--dir", "/opt/astra-node", "--dir", "/opt/astra-node/bin");
+    }
+    bwrapArgs.push("--ro-bind", customNodeMount.hostPath, customNodeMount.mountPath);
   }
 
   // Mask `.git` file inside `/work` so the sandboxed worker can neither discover the host repo
@@ -523,7 +585,7 @@ export function buildLinuxBwrapCowArgs(params: {
   const effectiveCommand =
     customNodeMount &&
     (params.command === process.execPath ||
-      params.command === customNodeMount.realNode ||
+      params.command === customNodeMount.hostPath ||
       params.command === "node")
       ? "/opt/astra-node/bin/node"
       : params.command;
@@ -555,6 +617,24 @@ export function buildLinuxBwrapCowArgs(params: {
   );
 
   return { args: bwrapArgs, sandboxPathEnv };
+}
+
+function sha256FileHex(filePath: string): Promise<string> {
+  return new Promise((resolveHash, rejectHash) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(filePath);
+    stream.on("data", (chunk: Buffer | string) => hash.update(chunk));
+    stream.once("end", () => resolveHash(hash.digest("hex")));
+    stream.once("error", rejectHash);
+  });
+}
+
+interface BuildFixBinaryEntry {
+  readonly path: string;
+  readonly action: "add" | "modify" | "delete";
+  readonly sizeBytes: number;
+  readonly sha256: string;
+  readonly mode: number;
 }
 
 function sha256Hex(text: string): string {
@@ -657,7 +737,7 @@ export function resolveCowCommandExecutionPlan(params: {
       };
     }
     throw new Error(
-      "Refused build_fix execution on macOS: /usr/bin/sandbox-exec is unavailable for Seatbelt network confinement. Pass allowUnsandboxedFallback: true only when unsandboxed host execution is explicitly accepted.",
+      "Build-fix sandboxing is currently unavailable on macOS because /usr/bin/sandbox-exec was not found. Execution was refused to protect this computer.",
     );
   }
 
@@ -670,8 +750,9 @@ export function resolveCowCommandExecutionPlan(params: {
       sandboxEnforced: false,
     };
   }
+  const osLabel = params.platform === "win32" ? "Windows" : params.platform;
   throw new Error(
-    `Refused build_fix execution on ${params.platform}: OS network sandbox launcher is not implemented in this build; pass allowUnsandboxedFallback: true only when unsandboxed host execution is explicitly accepted.`,
+    `Build-fix sandboxing is currently unavailable on ${osLabel} because no OS network sandbox launcher is included in this build. Execution was refused to protect this computer.`,
   );
 }
 
@@ -842,9 +923,11 @@ async function runSandboxedCowCommand(params: {
   });
 }
 
-async function computeCowUnifiedDiff(worktreePath: string): Promise<{
+export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
   changedFiles: string[];
   unifiedDiff: string;
+  textPatch: string;
+  binaryEntries: BuildFixBinaryEntry[];
   diffDigest: string;
   truncated: boolean;
   securityViolations: string[];
@@ -854,6 +937,9 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
   const rawModeRes = await runSafeGit(["diff", "--raw", "--no-renames", "HEAD"], worktreePath);
   const changedFilesSet = new Set<string>();
   const securityViolations: string[] = [];
+  const renamedOrigPaths = new Set<string>();
+  const codeByPath = new Map<string, string>();
+  const presentStatusPaths = new Set<string>();
 
   for (const rawLine of rawModeRes.stdout.split("\n")) {
     const trimmed = rawLine.trim();
@@ -884,6 +970,9 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
         securityViolations.push(
           `Refused forbidden git/hook control file mutation "${origPath}" (${origForbidden}).`,
         );
+      } else if (code.startsWith("R") && origPath && origPath !== ".git") {
+        renamedOrigPaths.add(origPath);
+        changedFilesSet.add(origPath);
       }
     }
     if (!relPath || relPath === ".git") continue;
@@ -894,6 +983,10 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
       );
     }
     changedFilesSet.add(relPath);
+    codeByPath.set(relPath, code);
+    if (!code.includes("D")) {
+      presentStatusPaths.add(relPath);
+    }
   }
 
   // Inspect EVERY changed/untracked path in the worktree for symlinks at any segment!
@@ -909,30 +1002,20 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
     }
   }
 
-  // Build lossless git-native patches (binary PNGs, 0-byte empty files, +x executable modes)
-  // via a temporary GIT_INDEX_FILE so the CoW worktree's own index stays untouched.
+  // Build lossless git-native patches (text, 0-byte empty files, +x executable modes, renames)
+  // and streaming SHA-256 binary manifests (handling multi-MB images cleanly without blowing up
+  // UTF-8 stdout maxBuffer!) via a temporary GIT_INDEX_FILE so the CoW index stays untouched.
   const safeTrackedDeleted: string[] = [];
   const safeStagePaths: string[] = [];
-  const codeByPath = new Map<string, string>();
-  for (let i = 0; i < statusEntries.length; i += 1) {
-    const entry = statusEntries[i] ?? "";
-    if (!entry || entry.length < 4) continue;
-    const code = entry.slice(0, 2);
-    const relPath = entry.slice(3);
-    if (code.startsWith("R") || code.startsWith("C")) {
-      i += 1;
-    }
-    if (!relPath || relPath === ".git") continue;
-    codeByPath.set(relPath, code);
-  }
   for (const relPath of [...changedFilesSet].sort()) {
     if (hasForbiddenControlSegment(relPath)) continue;
     const code = codeByPath.get(relPath) ?? "";
-    if (code.includes("D") && !existsSync(join(worktreePath, relPath))) {
+    const isRenamedSource = renamedOrigPaths.has(relPath) && !presentStatusPaths.has(relPath);
+    const abs = join(worktreePath, relPath);
+    if (isRenamedSource || (code.includes("D") && !existsSync(abs))) {
       safeTrackedDeleted.push(relPath);
       continue;
     }
-    const abs = join(worktreePath, relPath);
     const st = await lstat(abs).catch(() => null);
     if (!st) continue;
     if (st.isSymbolicLink()) {
@@ -943,7 +1026,8 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
     safeStagePaths.push(relPath);
   }
 
-  let combined: string;
+  let textPatch: string;
+  const binaryEntries: BuildFixBinaryEntry[] = [];
   const tempIndexDir = await mkdtemp(join(tmpdir(), "astra-cow-idx-"));
   const tempIndexPath = join(tempIndexDir, "index");
   const idxEnv = { GIT_INDEX_FILE: tempIndexPath };
@@ -963,6 +1047,7 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
       15_000,
       idxEnv,
     );
+    const rawStatusByPath = new Map<string, { oldMode: string; newMode: string; status: string }>();
     for (const rawLine of cachedRaw.stdout.split("\n")) {
       const trimmed = rawLine.trim();
       if (!trimmed.startsWith(":")) continue;
@@ -970,40 +1055,130 @@ async function computeCowUnifiedDiff(worktreePath: string): Promise<{
       const tokens = metaPart.slice(1).split(" ");
       const oldMode = tokens[0] ?? "";
       const newMode = tokens[1] ?? "";
+      const status = tokens[4] ?? "";
       if (oldMode === "120000" || newMode === "120000" || oldMode === "160000" || newMode === "160000") {
         securityViolations.push(
           `Refused symlink/gitlink mode (${oldMode}->${newMode}) in CoW diff for "${pathPart || "unknown"}".`,
         );
       }
+      if (pathPart) {
+        rawStatusByPath.set(pathPart, { oldMode, newMode, status });
+      }
     }
-    const cachedDiff = await runSafeGit(
-      ["diff", "--cached", "--no-ext-diff", "--binary", "--no-renames", "HEAD"],
+
+    const numstatRes = await runSafeGit(
+      ["diff", "--cached", "--numstat", "--no-renames", "-z", "HEAD"],
       worktreePath,
       15_000,
       idxEnv,
     );
-    combined = cachedDiff.stdout;
+    const textPaths: string[] = [];
+    const binaryPaths: string[] = [];
+    const numstatParts = numstatRes.stdout.split("\0");
+    for (const part of numstatParts) {
+      if (!part) continue;
+      const tab1 = part.indexOf("\t");
+      if (tab1 < 0) continue;
+      const tab2 = part.indexOf("\t", tab1 + 1);
+      if (tab2 < 0) continue;
+      const adds = part.slice(0, tab1);
+      const dels = part.slice(tab1 + 1, tab2);
+      const pathStr = part.slice(tab2 + 1);
+      if (!pathStr || hasForbiddenControlSegment(pathStr)) continue;
+      if (adds === "-" && dels === "-") {
+        binaryPaths.push(pathStr);
+      } else {
+        textPaths.push(pathStr);
+      }
+    }
+
+    for (const binRel of binaryPaths.sort()) {
+      const meta = rawStatusByPath.get(binRel);
+      const statusCode = meta?.status ?? "M";
+      if (statusCode.startsWith("D")) {
+        binaryEntries.push({
+          path: binRel,
+          action: "delete",
+          sizeBytes: 0,
+          sha256: "",
+          mode: 0,
+        });
+        continue;
+      }
+      const abs = join(worktreePath, binRel);
+      const st = await lstat(abs).catch(() => null);
+      if (!st || st.isSymbolicLink() || !st.isFile()) {
+        securityViolations.push(`Refused non-regular binary CoW path "${binRel}".`);
+        continue;
+      }
+      if (st.size > BUILD_FIX_MAX_BINARY_FILE_BYTES) {
+        securityViolations.push(
+          `Binary CoW file "${binRel}" (${st.size} bytes) exceeds ${BUILD_FIX_MAX_BINARY_FILE_BYTES}-byte limit.`,
+        );
+        continue;
+      }
+      const sha256 = await sha256FileHex(abs);
+      const mode = meta?.newMode === "100755" ? 0o755 : 0o644;
+      binaryEntries.push({
+        path: binRel,
+        action: statusCode.startsWith("A") ? "add" : "modify",
+        sizeBytes: st.size,
+        sha256,
+        mode,
+      });
+    }
+
+    const patchChunks: string[] = [];
+    for (let i = 0; i < textPaths.length; i += 64) {
+      const batch = textPaths.slice(i, i + 64);
+      const batchDiff = await runSafeGit(
+        ["diff", "--cached", "--no-ext-diff", "--no-renames", "HEAD", "--", ...batch],
+        worktreePath,
+        15_000,
+        idxEnv,
+      );
+      if (batchDiff.stdout) patchChunks.push(batchDiff.stdout);
+    }
+    textPatch = patchChunks.join("");
   } finally {
     await rm(tempIndexDir, { recursive: true, force: true }).catch(() => undefined);
   }
 
-  if (DIFF_SYMLINK_MODE_RE.test(combined)) {
+  if (DIFF_SYMLINK_MODE_RE.test(textPatch)) {
     securityViolations.push(
       "Refused CoW unified diff containing symlink (120000) or gitlink (160000) file mode.",
     );
   }
 
   let truncated = false;
-  let finalDiff = combined;
-  if (Buffer.byteLength(finalDiff, "utf8") > BUILD_FIX_MAX_DIFF_BYTES) {
-    finalDiff = Buffer.from(finalDiff, "utf8").subarray(0, BUILD_FIX_MAX_DIFF_BYTES).toString("utf8");
+  let finalTextPatch = textPatch;
+  if (Buffer.byteLength(finalTextPatch, "utf8") > BUILD_FIX_MAX_DIFF_BYTES) {
+    finalTextPatch = Buffer.from(finalTextPatch, "utf8").subarray(0, BUILD_FIX_MAX_DIFF_BYTES).toString("utf8");
     truncated = true;
   }
 
-  const diffDigest = sha256Hex(finalDiff);
+  const binarySummaryLines = binaryEntries.map((b) =>
+    b.action === "delete"
+      ? `Binary file ${b.path} (deleted)`
+      : `Binary file ${b.path} (${b.action}, ${b.sizeBytes} bytes, sha256:${b.sha256.slice(0, 16)}, mode:${b.mode.toString(8)})`,
+  );
+  const combinedDisplay =
+    binarySummaryLines.length > 0
+      ? finalTextPatch
+        ? `${finalTextPatch.trimEnd()}\n${binarySummaryLines.join("\n")}\n`
+        : `${binarySummaryLines.join("\n")}\n`
+      : finalTextPatch;
+
+  const digestInput =
+    binaryEntries.length > 0
+      ? `${finalTextPatch}\n__BINARY_MANIFEST__:${JSON.stringify(binaryEntries)}`
+      : finalTextPatch;
+  const diffDigest = sha256Hex(digestInput);
   return {
     changedFiles: [...changedFilesSet].sort(),
-    unifiedDiff: finalDiff,
+    unifiedDiff: combinedDisplay,
+    textPatch: finalTextPatch,
+    binaryEntries,
     diffDigest,
     truncated,
     securityViolations: [...new Set(securityViolations)],
@@ -1307,7 +1482,7 @@ export class BuildFixCowRegistry {
         message: `Refused applying CoW diff: live digest ${liveDiff.diffDigest.slice(0, 12)} does not match approved digest ${expected.slice(0, 12)}.`,
       };
     }
-    if (!liveDiff.unifiedDiff.trim()) {
+    if (!liveDiff.textPatch.trim() && liveDiff.binaryEntries.length === 0) {
       return {
         ok: false,
         proposalId,
@@ -1340,10 +1515,34 @@ export class BuildFixCowRegistry {
       }
     }
 
-    const patchFile = join(proposal.tempRootDir, "approved.patch");
-    await writeFile(patchFile, liveDiff.unifiedDiff, "utf8");
     try {
-      await runSafeGit(["apply", "--whitespace=nowarn", patchFile], proposal.repoRoot);
+      if (liveDiff.textPatch.trim()) {
+        const patchFile = join(proposal.tempRootDir, "approved.patch");
+        await writeFile(patchFile, liveDiff.textPatch, "utf8");
+        await runSafeGit(["apply", "--whitespace=nowarn", patchFile], proposal.repoRoot);
+      }
+      for (const bin of liveDiff.binaryEntries) {
+        const safeRel = validateSafeRelativeWorktreePath(bin.path);
+        const destAbs = await assertNoSymlinkPathInsideRoot(hostRepoReal, safeRel);
+        if (bin.action === "delete") {
+          await rm(destAbs, { force: true });
+          continue;
+        }
+        const srcAbs = await assertNoSymlinkPathInsideRoot(
+          await realpath(proposal.worktreePath),
+          safeRel,
+        );
+        const liveSha = await sha256FileHex(srcAbs);
+        if (liveSha !== bin.sha256) {
+          throw new Error(`Binary file "${bin.path}" changed between digest check and apply.`);
+        }
+        await mkdir(dirname(destAbs), { recursive: true });
+        const data = await readFile(srcAbs);
+        await writeFileDurably(destAbs, data, bin.mode || 0o644);
+        if (process.platform !== "win32" && bin.mode) {
+          await chmod(destAbs, bin.mode).catch(() => undefined);
+        }
+      }
     } catch (err) {
       return {
         ok: false,
