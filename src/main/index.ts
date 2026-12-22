@@ -17,10 +17,8 @@ import { briefingLines } from "../core/agendaTools.ts";
 import type { AgendaWatch } from "../core/agendaWatch.ts";
 import type { Brain } from "../core/brain.ts";
 import { createGrantKillSwitchHook } from "../core/capabilityGrants.ts";
-import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { ConfigStore } from "../core/config.ts";
 import { KeyUnavailableError, type EncryptedStore } from "../core/encryptedStore.ts";
-import { SealedConfigFile } from "../core/sealedConfigFile.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
 import { isGameRunning, type GameWatch } from "../core/gameWatch.ts";
 import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
@@ -28,7 +26,6 @@ import type { IdeBridgeServer } from "../core/ideBridge.ts";
 import type { Initiative } from "../core/initiative.ts";
 import { shouldPromptRecoveryKey } from "../core/keyRecovery.ts";
 import type { LanguageCode } from "../core/languages.ts";
-import type { PinnedMissionView } from "../core/missionPlan.ts";
 import type { NoticeWatch } from "../core/notices.ts";
 import { describeEffectiveInferenceLocality } from "../core/openaiBackend.ts";
 import { configFile, dataDir, resolveBundledRoot } from "../core/paths.ts";
@@ -36,7 +33,6 @@ import { holdPassphraseOutOfEnvironment } from "../core/secrets.ts";
 import { SpeculativeIntentCoordinator } from "../core/speculativeIntent.ts";
 import { excerpt } from "../core/standingOrders.ts";
 import type { Stories } from "../core/storyOffers.ts";
-import type { ConfigRedactionSource } from "../core/supportBundle.ts";
 import type { TurnTrace } from "../core/trace.ts";
 import { userCacheDir } from "../core/transientDirs.ts";
 import { DEFAULT_TURN_BUDGETS } from "../core/turnBudget.ts";
@@ -56,11 +52,7 @@ import {
   type AppState,
   type BrainEvent,
   type HeldCorner,
-  type LiveSubtitlesStatus,
   type PerchStatus,
-  type StageNeuralAnimationTelemetry,
-  type WebcamPauseReason,
-  type WebcamPresenceStatus,
   type WindowLayout,
   WINDOW_COMPACT,
   WINDOW_EXPANDED,
@@ -68,7 +60,6 @@ import {
   fitWindow,
   resizeAboutCorner,
   resizeAboutTopRight,
-  resolveMainWindowIgnoreMouseEvents,
 } from "../shared/ipc.ts";
 import { computeMultiMonitorDock, type DockEdge } from "../shared/spatialStage.ts";
 import { stageModeFor, type StageDrawnSide } from "../shared/stageCrop.ts";
@@ -77,16 +68,8 @@ import {
   DEFAULT_PERCH_TELEMETRY,
   type PerchBackend,
 } from "../shared/windowPerching.ts";
-import {
-  WORK_PRESENCE_CAPABILITY,
-  parseWorkTarget,
-  type StageAnchor,
-  type WorkTargetReply,
-} from "../shared/workPresence.ts";
+import { WORK_PRESENCE_CAPABILITY, type StageAnchor } from "../shared/workPresence.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
-import { registerMemoryV7Ipc } from "./memoryV7Ipc.ts";
-import { registerProactivityV7Ipc } from "./proactivityV7Ipc.ts";
-import { syncContextTaintAndLineage } from "./approvalPreviewIpc.ts";
 import { boundedShutdown, relaunchCleanly } from "./codeFixRestart.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
 import { DetailJumps, relayBrainEvent } from "./detailJumps.ts";
@@ -101,7 +84,6 @@ import {
   LinuxInputRegionController,
 } from "./linuxInputRegion.ts";
 import { startsAtLogin } from "./loginStart.ts";
-import { createModelFiles } from "./modelFiles.ts";
 import { mainCoachCardState, registerPracticeCardIpc } from "./practiceCardIpc.ts";
 import { applyScreenLockAtStart, type ScreenLockAtStart } from "./screenLockAtStart.ts";
 import {
@@ -139,80 +121,37 @@ import {
   evaluateMediaPermissionCheck,
   evaluateMediaPermissionRequest,
   isWebContentsGuarded,
-  resolveWebcamPauseReason,
 } from "./windowSecurity.ts";
 import { createWorkbenchController } from "./workbenchIpc.ts";
 import { type WorkPresenceController, perchStatusEndsPresence, watchTurnEnd } from "./workPresence.ts";
-import {
-  applyDesktopHotkeys,
-  buildDesktopIpcExtraHandlers,
-  buildVoiceAuxCallbacks,
-  handleAttachedAuxEvent,
-  wireEmbeddedDaemonRuntimeCallbacks,
-} from "./bootstrap/attachedAndDesktopEvents.ts";
-import {
-  createUpdaterAndCrashDiagnostics,
-  initLocalCrashReporter,
-} from "./bootstrap/crashAndRollback.ts";
+import { applyDesktopHotkeys, buildDesktopIpcExtraHandlers } from "./bootstrap/attachedAndDesktopEvents.ts";
+import { initLocalCrashReporter } from "./bootstrap/crashAndRollback.ts";
 import {
   askAboutMissionStepHelper,
-  clearContextTaintHelper,
-  collectDesktopRedactionExtrasHelper,
   confirmAndForgetConversations,
-  createPowerMonitorContinuityDispatchers,
-  emitCoachUnifiedTargetGazeHelper,
   loadAndBindCharacterBundleHelper,
   refreshAttachedSnapshotsHelper,
-  refreshPluginSandboxTelemetryHelper,
-  runImportFromCommandLine,
-  setQuietForOneHourHelper,
 } from "./bootstrap/desktopLifecycleHelpers.ts";
 import {
   buildDaemonReverseHandlers,
   buildDesktopIpcCoreAccessors,
-  buildEmbeddedDaemonAuxUiBridge,
-  buildVoiceExtraDeps,
   createDesktopReportsController,
-  createDesktopTrayController,
-  createStartupWindowCoordinator,
   dispatchContinuityHandoffOnLock,
   dispatchContinuityWakeOnUnlock,
-  disposeDesktopAuxShutdown,
-  finalizeAttachedModeSession,
-  finalizeWindowStartupAndDebugAids,
   initDesktopKeyringAndBrowserDeck,
   probeLinuxXdgPortalIfNeeded,
-  registerAppLifecycleGuards,
-  registerSupplementalIpcAndKwin,
   reopenSavedCharacterBundle,
 } from "./bootstrap/mainRuntimeWiring.ts";
 import { buildSettingsControllerDeps } from "./bootstrap/settingsControllerDeps.ts";
 import {
-  buildCustomBrainTelemetry,
-  buildStageNeuralAnimationStatus,
-  dispatchStageMissionUpdate,
-  ensureStageGpuTelemetryProbed as ensureStageGpuTelemetryProbedHelper,
-  getEffectiveSubtitlesStatusHelper,
-  getEffectiveWebcamStatusHelper,
-  readStageEmbodimentConfig as readStageEmbodimentConfigHelper,
-  syncDesktopCursorGazeTimerHelper,
-  syncHologramWindowTrackerHelper,
-  syncLiveSubtitlesHelper,
-  type MainStageEmbodimentConfig,
-  type StageGpuTelemetryState,
-} from "./bootstrap/stageRuntimeHelpers.ts";
-import {
-  attachStageWindowAuxEvents,
   buildKwinPerchOption,
   computeDefaultStagePosition,
   connectedDisplays,
-  createDesktopUiActions,
   createMainAuxState,
   StageRendererRecoveryGuard,
   createRecentErrorRecorder,
   createUpdaterInhibitorTracker,
   createWorkPresenceControllerHelper,
-  handleStageRenderProcessGone,
   perchDisplaysNow,
   readCursorScreenPoint,
   registerAppProtocolSchemes,
@@ -224,6 +163,33 @@ import {
   buildWorkbenchControllerDeps,
   emitStagePresenceBundle,
 } from "./bootstrap/workbenchAndTrayDeps.ts";
+import {
+  buildMainDesktopIpcExtraArgs,
+  buildSettingsDepsArgs,
+  createMainDesktopUiActions,
+  createMainTrayController,
+} from "./index/controllerWiring.ts";
+import {
+  applyFullscreenGameState,
+  attachMainStageAuxEvents,
+  buildMainEmbeddedAuxUiBridge,
+  buildMainVoiceAuxCallbacks,
+  buildMainVoiceExtraDeps,
+  createMainModelFiles,
+  createMainPowerMonitorContinuity,
+  disposeMainAux,
+  finalizeMainAttachedSession,
+  handleMainAttachedAuxEvent,
+  initMainStartupGuards,
+  wireMainEmbeddedDaemon,
+} from "./index/mainEnvHelpers.ts";
+import { createStageSubsystems } from "./index/stageSubsystems.ts";
+import {
+  finalizeMainStartup,
+  importFromCommandLineHelper,
+  initUpdaterDiagnosticsAndBootTimer,
+  registerV7AndSupplementalIpc,
+} from "./index/windowAndIpcHelpers.ts";
 
 // Before anything starts: no command, model server or other program it starts gets her key.
 holdPassphraseOutOfEnvironment();
@@ -344,74 +310,52 @@ const grantKillSwitch = createGrantKillSwitchHook({
   },
 });
 
-/** Her daemon's `repair.list` answer, over the link when attached; null with no daemon. */
-function readRepairListRpc(): Promise<unknown> {
-  return attachedClient
-    ? attachedClient.call("repair.list")
-    : (daemon?.invokeRpc("repair.list") ?? Promise.resolve(null));
-}
-
-function currentWebcamPauseReason(): WebcamPauseReason {
-  return resolveWebcamPauseReason({
-    windowVisible: Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
-    gameActive: fullscreenGameActive || Boolean(gameWatch?.current()),
-    handsOff: config.value.handsOff,
-    screenLocked,
-  });
-}
-
-function isCameraPipelineEnabled(): boolean {
-  return config.value.webcamPresence === true || config.value.hologramMode === true;
-}
-
-function isWebcamPresencePermitted(): boolean {
-  return isCameraPipelineEnabled() && !quitting && currentWebcamPauseReason() === null;
-}
-
-function syncHologramWindowTracker(): void {
-  syncHologramWindowTrackerHelper({
-    config,
-    quitting,
-    currentWebcamPauseReason,
-    mainWindow: () => mainWindow,
-    getTracker: () => aux.activeWindowDirectionTracker,
-    setTracker: (tracker) => {
-      aux.activeWindowDirectionTracker = tracker;
-    },
-    getDaemon: () => daemon,
-    getPerchController: () => windowPerchController,
-    isScreenLocked: () => screenLocked,
-    sendToWindow,
-  });
-}
-
-function syncDesktopCursorGazeTimer(): void {
-  const shouldRun =
-    !quitting &&
-    !screenLocked &&
-    !fullscreenGameActive &&
-    !config.value.handsOff &&
-    !config.value.lowPowerStage &&
-    !aux.stageYieldLowPower &&
-    mainWindow !== null &&
-    !mainWindow.isDestroyed() &&
-    mainWindow.isVisible() &&
-    !mainWindow.isMinimized();
-  syncDesktopCursorGazeTimerHelper({
-    shouldRun,
-    getTimer: () => aux.desktopCursorGazeTimer,
-    setTimer: (timer) => {
-      aux.desktopCursorGazeTimer = timer;
-    },
-    mainWindow: () => mainWindow,
-    getLastDir: () => aux.lastDesktopCursorDir,
-    setLastDir: (dir) => {
-      aux.lastDesktopCursorDir = dir;
-    },
-    sendToWindow,
-    onResyncNeeded: syncDesktopCursorGazeTimer,
-  });
-}
+const stageSubsystems = createStageSubsystems({
+  appOrigin: APP_ORIGIN,
+  config,
+  aux,
+  linuxDesktopEnv,
+  win32MpoGuard,
+  getDaemon: () => daemon,
+  getAttachedClient: () => attachedClient,
+  getBrain: () => brain,
+  getEngine: () => engine,
+  getGameWatch: () => gameWatch,
+  getMainWindow: () => mainWindow,
+  getWindowPerchController: () => windowPerchController,
+  getWorkPresence: () => workPresence,
+  getLinuxInputRegion: () => linuxInputRegion,
+  getSettings: () => settings,
+  isQuitting: () => quitting,
+  isScreenLocked: () => screenLocked,
+  isFullscreenGameActive: () => fullscreenGameActive,
+  getClickThrough: () => clickThrough,
+  getSilhouettePassThrough: () => silhouettePassThrough,
+  setSilhouettePassThroughFlag: (on) => { silhouettePassThrough = on; },
+  sendToWindow,
+  sendPresence,
+  rebuildTrayMenu: () => rebuildTrayMenu(),
+  syncWindowPerching: () => syncWindowPerching(),
+  syncUpdaterInhibitor,
+});
+const {
+  readRepairListRpc,
+  currentWebcamPauseReason,
+  isWebcamPresencePermitted,
+  syncDesktopCursorGazeTimer,
+  readStageEmbodimentConfig,
+  syncEffectiveClickThrough,
+  setSilhouettePassThrough,
+  setQuietForOneHour,
+  syncContextTaintFromBrain,
+  clearContextTaint,
+  collectDesktopRedactionExtras,
+  handleWorkTarget,
+  getEffectiveSubtitlesStatus,
+  syncLiveSubtitles,
+  syncMainWebcamStatus,
+  emitCoachUnifiedTargetGaze,
+} = stageSubsystems;
 
 function resolveCompositorPerchBackend(): MultiCompositorPerchBackend {
   return resolveMultiCompositorPerchBackend({ env: process.env, platform: process.platform });
@@ -440,142 +384,6 @@ function sendCompanionStateEnums(): void {
   const enums = daemon?.getCompanionState()?.toStagePresenceEnums();
   if (!enums) return;
   sendToWindow("stage:companion-state-enums", enums);
-}
-
-const stageGpuTelemetryState: StageGpuTelemetryState = {
-  cached: null,
-  probePromise: null,
-  latestNeural: null,
-};
-
-function ensureStageGpuTelemetryProbed(): void {
-  ensureStageGpuTelemetryProbedHelper({
-    state: stageGpuTelemetryState,
-    getDaemon: () => daemon,
-    hasLiveMainWindow: () => Boolean(mainWindow && !mainWindow.isDestroyed()),
-    onTelemetryReady: () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        sendToWindow("stage:embodiment-config", readStageEmbodimentConfig());
-      }
-      settings.sendNeuralAnimationStatus(getStageNeuralAnimationStatus());
-    },
-  });
-}
-
-function readStageEmbodimentConfig(overrides?: {
-  oculesicsGaze?: boolean;
-  neuralFaceGesture?: boolean;
-  audio2FaceEndpointUrl?: string;
-  gestureEndpointUrl?: string;
-  ambientRelightingEnabled?: boolean;
-}): MainStageEmbodimentConfig {
-  return readStageEmbodimentConfigHelper(
-    {
-      config,
-      getDaemon: () => daemon,
-      state: stageGpuTelemetryState,
-      ensureProbed: ensureStageGpuTelemetryProbed,
-    },
-    overrides,
-  );
-}
-
-function getStageNeuralAnimationStatus(): StageNeuralAnimationTelemetry {
-  return buildStageNeuralAnimationStatus({
-    emb: readStageEmbodimentConfig(),
-    live: stageGpuTelemetryState.latestNeural,
-    handsOff: config.value.handsOff,
-    fullscreenGameActive,
-  });
-}
-
-function sendStageMissionUpdate(pinned: PinnedMissionView | null): void {
-  dispatchStageMissionUpdate(pinned, syncUpdaterInhibitor, sendToWindow);
-}
-
-function syncEffectiveClickThrough(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  const effectiveWindowMode = win32MpoGuard.effectiveWindowMode();
-  if (effectiveWindowMode === "solid-docked" || process.platform === "linux") {
-    silhouettePassThrough = false;
-  }
-  const decision = resolveMainWindowIgnoreMouseEvents({
-    platform: process.platform,
-    windowMode: effectiveWindowMode,
-    userClickThrough: clickThrough,
-    perchDodging: aux.perchTempClickThrough,
-    silhouettePassThrough,
-  });
-  if (process.platform === "linux" && linuxInputRegion) {
-    // Strictly input-only region control (never unpadded `win.setShape()`).
-    linuxInputRegion.setFullPassThrough(decision.ignore);
-  }
-  if (decision.ignore) {
-    mainWindow.setIgnoreMouseEvents(true, { forward: decision.forward });
-  } else {
-    mainWindow.setIgnoreMouseEvents(false);
-  }
-}
-
-function setSilhouettePassThrough(passThrough: boolean): void {
-  // On Linux X11/Wayland, Electron's `{ forward: true }` cannot deliver pointer events back once
-  // ignored, and solid-docked windows are opaque — never engage automatic silhouette pass-through.
-  const effective =
-    process.platform === "linux" || win32MpoGuard.effectiveWindowMode() === "solid-docked"
-      ? false
-      : passThrough;
-  if (silhouettePassThrough === effective) return;
-  silhouettePassThrough = effective;
-  syncEffectiveClickThrough();
-}
-
-async function setQuietForOneHour(active: boolean): Promise<void> {
-  return setQuietForOneHourHelper({
-    active,
-    config,
-    getTimer: () => aux.quietOneHourTimer,
-    setTimer: (t) => {
-      aux.quietOneHourTimer = t;
-    },
-    sendPresence,
-    rebuildTrayMenu,
-  });
-}
-
-function syncContextTaintFromBrain(): void {
-  syncContextTaintAndLineage({
-    brain: daemon?.getBrain() ?? null,
-    latestContextTainted: aux.latestContextTainted,
-    latestLineageKey: aux.latestTaintLineageKey,
-    setLatestContextTainted: (t) => { aux.latestContextTainted = t; },
-    setLatestLineageKey: (k) => { aux.latestTaintLineageKey = k; },
-    sendToWindow,
-    sendPresence,
-  });
-}
-
-async function clearContextTaint(): Promise<{ cleared: boolean }> {
-  return clearContextTaintHelper({
-    brain,
-    daemon,
-    attachedClient,
-    setLatestContextTainted: (tainted) => {
-      aux.latestContextTainted = tainted;
-    },
-    sendToWindow,
-    sendPresence,
-  });
-}
-
-function collectDesktopRedactionExtras(): Pick<
-  ConfigRedactionSource,
-  "ideBridge" | "wasmPlugins" | "station" | "publisherKeys"
-> {
-  return collectDesktopRedactionExtrasHelper(daemon, aux.ideBridge);
-}
-
-function sendCustomBrainTelemetry(): void {
-  sendToWindow("stage:custom-brain-telemetry", buildCustomBrainTelemetry(config, daemon));
 }
 
 /** Layout rects are physical pixels on Windows and X11; perching and work presence agree. */
@@ -699,72 +507,6 @@ function createWorkPresence(perch: WindowPerchController): WorkPresenceControlle
   });
 }
 
-/** A work target from the daemon (in-process or attached), parsed again here: geometry only. */
-function handleWorkTarget(raw: unknown): Promise<WorkTargetReply> {
-  const target = parseWorkTarget(raw);
-  if (target === null || workPresence === null) return Promise.resolve({ outcome: "gated" });
-  return workPresence.handle(target);
-}
-
-function getEffectiveSubtitlesStatus(): LiveSubtitlesStatus {
-  return getEffectiveSubtitlesStatusHelper({
-    controller: aux.liveSubtitlesController,
-    linuxDesktopEnv,
-    config,
-    latestStatus: aux.latestSubtitlesStatus,
-  });
-}
-
-function syncLiveSubtitles(): void {
-  syncLiveSubtitlesHelper({
-    appOrigin: APP_ORIGIN,
-    config,
-    linuxDesktopEnv,
-    quitting,
-    screenLocked,
-    getController: () => aux.liveSubtitlesController,
-    setController: (ctrl) => {
-      aux.liveSubtitlesController = ctrl;
-    },
-    setLatestStatus: (status) => {
-      aux.latestSubtitlesStatus = status;
-    },
-    setLatestTelemetry: (telemetry) => {
-      aux.latestSubtitlesTelemetry = telemetry;
-    },
-    getBrain: () => brain,
-    getEngine: () => engine,
-    getDaemon: () => daemon,
-    sendSettingsSubtitlesStatus: (status) => settings?.sendSubtitlesStatus(status),
-    sendToWindow,
-    rebuildTrayMenu,
-    sendPresence,
-  });
-}
-
-function getEffectiveWebcamStatus(): WebcamPresenceStatus {
-  return getEffectiveWebcamStatusHelper({
-    isCameraPipelineEnabled: isCameraPipelineEnabled(),
-    pauseReason: currentWebcamPauseReason(),
-    webcamStatus: aux.webcamStatus,
-    hologramMode: config.value.hologramMode,
-  });
-}
-
-function syncMainWebcamStatus(): void {
-  const next = getEffectiveWebcamStatus();
-  aux.webcamStatus = next;
-  settings?.sendWebcamStatus(next);
-  syncHologramWindowTracker();
-  syncWindowPerching();
-  syncLiveSubtitles();
-}
-
-function gameOnCard(): Promise<string | null> {
-  const adapter = daemon?.getPlatformAdapter();
-  return adapter ? adapter.gameDetector.activeFullscreenGame() : cardGameOnCard();
-}
-
 function appState(showNotice: boolean): AppState {
   const modelBundle = modelFiles.bundle();
   const modelRevision = modelFiles.revision();
@@ -840,28 +582,15 @@ function sendStageCrop(): void {
 let commandLineImportStore: EncryptedStore | null = null;
 
 const stageCrashRecovery = new StageRendererRecoveryGuard();
-const modelFiles = createModelFiles({
-  encryptedStore: () => daemon?.getEncryptedStore() ?? commandLineImportStore,
+const modelFiles = createMainModelFiles({
   scheme: SCHEME,
   appOrigin: APP_ORIGIN,
   rendererDir: RENDERER_DIR,
-  bundledRoot: resolveBundledRoot(app.getAppPath()),
+  config,
+  getDaemon: () => daemon,
+  getCommandLineImportStore: () => commandLineImportStore,
   sendToWindow,
   appState,
-  onImportedStandaloneModel: async () => {
-    if (config.value.characterBundle) {
-      await config.update({ characterBundle: null }).catch((error: unknown) => {
-        console.warn("[model] could not clear saved character bundle after import:", error);
-      });
-    }
-  },
-  defaultModelPath: join(
-    resolveBundledRoot(app.getAppPath()),
-    "assets",
-    "models",
-    "ai-navigator",
-    "ai-navigator.pmx",
-  ),
 });
 const { loadModelBundle, packIntoBundle, registerProtocol, importModel, importModelFile, removeModel } =
   modelFiles;
@@ -1034,46 +763,22 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
   } else if (showOnReady === "showInactive") {
     created.onceReadyToShow(() => window.showInactive());
   }
-  attachStageWindowAuxEvents(created, {
+  attachMainStageAuxEvents(created, {
+    stageCrashRecovery,
+    theseTwo,
     isQuitting: () => quitting,
     isRecreatingWindow: () => recreatingWindow,
     isAttachedMode: () => attachedMode,
+    getMainWindow: () => mainWindow,
     getWindowPerchController: () => windowPerchController,
     getWorkPresence: () => workPresence,
-    onMainWindowClosed: (closedWindow) => {
-      if (mainWindow === closedWindow) {
-        mainWindow = null;
-        stage = null;
-        linuxInputRegion?.dispose();
-        linuxInputRegion = null;
-      }
-    },
+    clearStageAndInputRegion: () => { mainWindow = null; stage = null; linuxInputRegion?.dispose(); linuxInputRegion = null; },
+    setRecreatingWindow: (recreating) => { recreatingWindow = recreating; },
+    createWindow: (opts) => createWindow(opts),
     syncMainWebcamStatus,
     syncDesktopCursorGazeTimer,
     sendPresence,
-    resyncMarks: () => {
-      void theseTwo.resync();
-    },
-    onRenderProcessGone: (details) => {
-      handleStageRenderProcessGone(details, {
-        recoveryGuard: stageCrashRecovery,
-        getMainWindow: () => mainWindow,
-        setMainWindowNull: () => {
-          mainWindow = null;
-          stage = null;
-          linuxInputRegion?.dispose();
-          linuxInputRegion = null;
-        },
-        setRecreatingWindow: (recreating) => {
-          recreatingWindow = recreating;
-        },
-        createWindow: (opts) => createWindow(opts),
-        syncMainWebcamStatus,
-        syncDesktopCursorGazeTimer,
-        sendPresence,
-        rebuildTrayMenu,
-      });
-    },
+    rebuildTrayMenu,
   });
   // A lock tells the page to stop drawing her only when it happens. A page loaded while the
   // screen is locked (the desktop started locked, or the window was made again) is told now:
@@ -1292,16 +997,10 @@ const voice = createVoiceController({
   brain: () => daemon?.getBrain() ?? null,
   isAttachedToDaemon: () => attachedClient !== null,
   isDryRunMode: () => daemon?.getBrain()?.isDryRunMode() === true || attachedPresence?.dryRun === true,
-  ...buildVoiceAuxCallbacks({
-    config,
-    getDaemon: () => daemon,
-    getAttachedClient: () => attachedClient,
-    isScreenLocked: () => screenLocked,
-    getMainWindow: () => mainWindow,
-    getWindowPerchController: () => windowPerchController,
-    getVoice: () => voice,
-    syncUpdaterInhibitor,
-    sendToWindow,
+  ...buildMainVoiceAuxCallbacks({
+    config, getDaemon: () => daemon, getAttachedClient: () => attachedClient, isScreenLocked: () => screenLocked,
+    getMainWindow: () => mainWindow, getWindowPerchController: () => windowPerchController, getVoice: () => voice,
+    syncUpdaterInhibitor, sendToWindow,
   }),
   guidedCoach: () => daemon?.getGuidedCoach() ?? null,
   // Phase 9 E1: his practice words drive her daemon's own practice runs. Never a second set here:
@@ -1329,22 +1028,11 @@ const voice = createVoiceController({
   // He talked over her (8B-1): her brain holds its work until his words are known; attached,
   // her daemon's brain does.
   ...createVoiceHoldDeps({ brain: () => brain, attached: () => attachedClient, toldStopped }),
-  ...buildVoiceExtraDeps({
-    config,
-    speculativeIntent,
-    theseTwo,
-    getControlSeparation: () => controlSeparation,
-    aux,
-    getDaemon: () => daemon,
-    getAgenda: () => agenda,
-    getAttachedClient: () => attachedClient,
-    isScreenLocked: () => screenLocked,
-    interruptBrain,
-    rebuildTrayMenu: () => rebuildTrayMenu(),
-    addTtsMs: (ms) => {
-      ttsThisTurn += Math.round(ms);
-      if (traceForTurn) traceForTurn.ms.tts = ttsThisTurn;
-    },
+  ...buildMainVoiceExtraDeps({
+    config, speculativeIntent, theseTwo, getControlSeparation: () => controlSeparation, aux,
+    getDaemon: () => daemon, getAgenda: () => agenda, getAttachedClient: () => attachedClient,
+    isScreenLocked: () => screenLocked, interruptBrain, rebuildTrayMenu: () => rebuildTrayMenu(),
+    addTtsMs: (ms) => { ttsThisTurn += Math.round(ms); if (traceForTurn) traceForTurn.ms.tts = ttsThisTurn; },
   }),
 });
 
@@ -1365,43 +1053,18 @@ function chooseLanguage(language: LanguageCode): void {
 }
 
 const {
-  desktopNotification,
-  repairChanged,
-  ensureCoachOverlay,
-  setLiveSubtitlesEnabled,
-  setLiveSubtitlesMode,
-  setLiveSubtitlesDualLine,
-  forceReleaseVram,
-  exportSupportBundleFromTray,
-  chooseBrain,
-} = createDesktopUiActions({
-  appOrigin: APP_ORIGIN,
-  config,
-  linuxDesktopEnv,
-  voice,
-  aux,
-  getDaemon: () => daemon,
-  getAttachedClient: () => attachedClient,
-  getMainWindow: () => mainWindow,
-  isFullscreenGameActive: () => fullscreenGameActive,
-  syncLiveSubtitles,
-  sendToWindow,
-  appState,
-  sendPresence,
-  rebuildTrayMenu: () => rebuildTrayMenu(),
-  interruptBrain,
-  showWindow,
-  notifyOnly,
-  showNotice,
-  repairsChanged: () => workbench.repairsChanged(),
-  exportSupportBundle: () => settings.exportSupportBundle(),
+  desktopNotification, repairChanged, ensureCoachOverlay, setLiveSubtitlesEnabled,
+  setLiveSubtitlesMode, setLiveSubtitlesDualLine, forceReleaseVram, exportSupportBundleFromTray, chooseBrain,
+} = createMainDesktopUiActions({
+  appOrigin: APP_ORIGIN, config, linuxDesktopEnv, voice, aux, stageSubsystems,
+  getDaemon: () => daemon, getAttachedClient: () => attachedClient, getMainWindow: () => mainWindow,
+  isFullscreenGameActive: () => fullscreenGameActive, sendToWindow, appState, sendPresence,
+  rebuildTrayMenu: () => rebuildTrayMenu(), interruptBrain, showWindow, notifyOnly, showNotice,
+  getWorkbench: () => workbench, getSettings: () => settings,
 });
 
 const { runSelfCheck, showSelfCheck, showActions, showLearned } = createDesktopReportsController({
-  config,
-  voice,
-  getDaemon: () => daemon,
-  getBrainAsleepFor: () => brainAsleepFor,
+  config, voice, getDaemon: () => daemon, getBrainAsleepFor: () => brainAsleepFor,
   describeBraveUse: () => settings.describeBraveUse(),
 });
 
@@ -1411,65 +1074,20 @@ const getStories = (): Stories | null => daemon?.getStories() ?? null;
 const storiesInApp: StoriesAccess = { get: getStories, calls: createStoriesCalls(getStories) };
 
 const settings = createSettingsController({
-  ...buildSettingsControllerDeps({
-    appOrigin: APP_ORIGIN,
-    config,
-    hearing,
-    voice,
-    storiesInApp,
-    linuxDesktopEnv,
-    getDaemon: () => daemon,
-    getAttachedClient: () => attachedClient,
-    isAttachedMode: () => attachedMode,
-    getAttachedPresence: () => attachedPresence,
-    getSettingsController: () => settings,
-    getCachedPortalNotice: () => aux.cachedPortalNotice,
-    getRecentErrors,
-    getCrashpadSummaries: () => aux.updaterCrashDiag?.listCrashpadSummaries() ?? Promise.resolve([]),
-    getSafeModeRollbackNotice: () => aux.updaterCrashDiag?.getSafeModeRollbackNotice() ?? null,
-    getLockedEncryptionError: () => lockedEncryptionError,
-    setLockedEncryptionError: (err) => { lockedEncryptionError = err; },
-    getRecoveryKeyringCtx: () => aux.recoveryKeyringCtx,
-    setRecoveryKeyringCtx: (ctx) => { aux.recoveryKeyringCtx = ctx; },
-    getPassphraseForRelaunch: () => aux.passphraseForRelaunch,
-    setPassphraseForRelaunch: (value) => { aux.passphraseForRelaunch = value; },
-    setQuitting: (q) => { quitting = q; },
-    isFullscreenGameActive: () => fullscreenGameActive,
-    isStageYieldLowPower: () => aux.stageYieldLowPower,
-    setAvatarStudioStageYielded: (yielded) => { aux.avatarStudioStageYielded = yielded; },
-    getLatestMicHotplugState: () => aux.latestMicHotplugState,
-    chooseBrain,
-    chooseLean,
-    chooseLanguage,
-    setHandsOff,
-    forgetConversations,
-    showLearned,
-    showActions,
-    showSelfCheck,
-    runSelfCheck,
-    applyHotkeys,
-    applyStageOptions,
-    readStageEmbodimentConfig,
-    getStageNeuralAnimationStatus,
-    showWindow,
-    importModel,
-    getEffectiveWebcamStatus,
-    getEffectivePerchStatus,
-    getEffectiveSubtitlesStatus,
-    syncLiveSubtitles,
-    loadAndBindCharacterBundle,
-    loadModelBundle,
-    interruptBrain,
-    gameOnCard,
-    sendCustomBrainTelemetry,
-    collectDesktopRedactionExtras,
-    readRepairListRpc,
-    syncDesktopCursorGazeTimer,
-    appState,
-    sendPresence,
-    sendToWindow,
-    rebuildTrayMenu: () => rebuildTrayMenu(),
-  }),
+  ...buildSettingsControllerDeps(
+    buildSettingsDepsArgs({
+      appOrigin: APP_ORIGIN, config, hearing, voice, storiesInApp, linuxDesktopEnv, aux, stageSubsystems,
+      getDaemon: () => daemon, getAttachedClient: () => attachedClient, isAttachedMode: () => attachedMode,
+      getAttachedPresence: () => attachedPresence, getSettingsController: () => settings, getRecentErrors,
+      getLockedEncryptionError: () => lockedEncryptionError,
+      setLockedEncryptionError: (err) => { lockedEncryptionError = err; },
+      setQuitting: (q) => { quitting = q; }, isFullscreenGameActive: () => fullscreenGameActive,
+      chooseBrain, chooseLean, chooseLanguage, setHandsOff, forgetConversations,
+      showLearned, showActions, showSelfCheck, runSelfCheck, applyHotkeys, applyStageOptions, showWindow,
+      importModel, getEffectivePerchStatus, loadAndBindCharacterBundle, loadModelBundle, interruptBrain,
+      appState, sendPresence, sendToWindow, rebuildTrayMenu: () => rebuildTrayMenu(),
+    }),
+  ),
   onAmbientPresenceChanged: async () => {
     if (daemon) {
       daemon.getAmbientContinuity().syncFromConfig();
@@ -1486,12 +1104,8 @@ const settings = createSettingsController({
 
 const workbench = createWorkbenchController({
   ...buildWorkbenchControllerDeps({
-    appOrigin: APP_ORIGIN,
-    config,
-    getDaemon: () => daemon,
-    getAttachedClient: () => attachedClient,
-    getLockedEncryptionError: () => lockedEncryptionError,
-    readRepairListRpc,
+    appOrigin: APP_ORIGIN, config, getDaemon: () => daemon, getAttachedClient: () => attachedClient,
+    getLockedEncryptionError: () => lockedEncryptionError, readRepairListRpc,
   }),
   relaunchApp: () =>
     relaunchCleanly(() => {
@@ -1499,40 +1113,13 @@ const workbench = createWorkbenchController({
     }),
 });
 
-const { rebuildTrayMenu, createTray } = createDesktopTrayController({
-  config,
-  windowTitle: WINDOW_TITLE,
-  voice,
-  settings,
-  workbench,
-  getMainWindow: () => mainWindow,
-  getDaemon: () => daemon,
-  newConversation: async () => {
-    await attachedClient?.newConversation();
-  },
-  getLiveSubtitlesController: () => aux.liveSubtitlesController,
-  getClickThrough: () => clickThrough,
-  showWindow,
-  sendToWindow,
-  chooseBrain,
-  chooseLanguage,
-  setHandsOff,
-  showSelfCheck,
-  showActions,
-  showLearned,
-  forgetConversations,
-  toldStopped,
-  importModel,
-  removeModel,
-  setClickThrough,
-  setWindowPerching,
-  setLiveSubtitlesEnabled,
-  setLiveSubtitlesMode,
-  setLiveSubtitlesDualLine,
-  resetWindowToPrimary,
-  forceReleaseVram,
-  restartInSafeMode,
-  exportSupportBundle: exportSupportBundleFromTray,
+const { rebuildTrayMenu, createTray } = createMainTrayController({
+  config, windowTitle: WINDOW_TITLE, voice, settings, workbench, aux,
+  getMainWindow: () => mainWindow, getDaemon: () => daemon, getAttachedClient: () => attachedClient,
+  getClickThrough: () => clickThrough, showWindow, sendToWindow, chooseBrain, chooseLanguage, setHandsOff,
+  showSelfCheck, showActions, showLearned, forgetConversations, toldStopped, importModel, removeModel,
+  setClickThrough, setWindowPerching, setLiveSubtitlesEnabled, setLiveSubtitlesMode, setLiveSubtitlesDualLine,
+  resetWindowToPrimary, forceReleaseVram, restartInSafeMode, exportSupportBundle: exportSupportBundleFromTray,
 });
 
 function sendPresence(): void {
@@ -1553,16 +1140,7 @@ function sendPresence(): void {
     latestSubtitlesTelemetry: aux.latestSubtitlesTelemetry,
     latestPluginSandboxTelemetry: aux.latestPluginSandboxTelemetry,
     sendToWindow,
-    sendCustomBrainTelemetry,
-  });
-}
-
-function refreshPluginSandboxTelemetry(): void {
-  refreshPluginSandboxTelemetryHelper({
-    daemon,
-    attachedClient,
-    setLatest: (summary) => { aux.latestPluginSandboxTelemetry = summary; },
-    sendToWindow,
+    sendCustomBrainTelemetry: stageSubsystems.sendCustomBrainTelemetry,
   });
 }
 
@@ -1627,19 +1205,6 @@ async function holdHands(held: boolean): Promise<boolean> {
   return answer.ok && answer.takenOver === held;
 }
 
-function emitCoachUnifiedTargetGaze(payload: CoachOverlayPayload | null): void {
-  emitCoachUnifiedTargetGazeHelper({
-    payload,
-    config,
-    screenLocked,
-    fullscreenGameActive,
-    windowPerchController,
-    mainWindow,
-    daemon,
-    sendToWindow,
-  });
-}
-
 function interruptBrain(): void {
   brain?.interrupt();
   toldStopped();
@@ -1698,19 +1263,12 @@ function notifyOnly(text: string): void {
 }
 
 async function importFromCommandLine(): Promise<boolean> {
-  return runImportFromCommandLine({
+  return importFromCommandLineHelper({
     setCommandLineImportStore: (store) => {
       commandLineImportStore = store;
     },
     packIntoBundle,
-    onImportedStandaloneModel: async (store) => {
-      config.useSealedStorage(new SealedConfigFile(store));
-      await config.load();
-      if (!config.locked && config.value.characterBundle) {
-        await config.update({ characterBundle: null });
-        await config.whenSaved();
-      }
-    },
+    config,
   });
 }
 
@@ -1788,17 +1346,14 @@ async function shutDown(): Promise<void> {
     vmcBridge = null;
     await activeVmcBridge.close().catch(() => undefined);
   }
-  await disposeDesktopAuxShutdown({
-    desktopSelfRepairStopMs: DESKTOP_SELF_REPAIR_STOP_MS,
-    aux,
-    releaseAllUpdaterInhibitors,
+  await disposeMainAux({
+    desktopSelfRepairStopMs: DESKTOP_SELF_REPAIR_STOP_MS, aux, releaseAllUpdaterInhibitors,
     takeAutoUpdaterHandle: () => { const h = autoUpdaterHandle; autoUpdaterHandle = null; return h; },
     takeLinuxInputRegion: () => { const r = linuxInputRegion; linuxInputRegion = null; return r; },
     takeWorkPresence: () => { const w = workPresence; workPresence = null; return w; },
     takeWindowPerchController: () => { const p = windowPerchController; windowPerchController = null; return p; },
     takeRemoveKwinHelper: () => { const f = removeKwinHelper; removeKwinHelper = null; return f; },
-    watchIdeClients,
-    beginVoiceShutdown: () => voice.beginShutdown(),
+    watchIdeClients, beginVoiceShutdown: () => voice.beginShutdown(),
   });
   noticeWatch?.dispose();
   agendaWatch?.stop();
@@ -1827,19 +1382,10 @@ async function main(): Promise<void> {
     app.quit();
     return;
   }
-  const startupWindowCoordinator = createStartupWindowCoordinator({
-    hasLiveMainWindow: () => mainWindow !== null && !mainWindow.isDestroyed(),
-    isLockedEncryption: () => lockedEncryptionError !== null,
-    isQuitting: () => quitting,
-    showWindow,
-  });
-  registerAppLifecycleGuards({
-    isLockedEncryption: () => lockedEncryptionError !== null,
-    isQuitting: () => quitting,
-    setQuitting: (next) => { quitting = next; },
-    showWindow,
-    showLockedWindow: () => settings.openSettings(),
-    onSecondInstance: () => startupWindowCoordinator.onSecondInstance(),
+  const startupWindowCoordinator = initMainStartupGuards({
+    getMainWindow: () => mainWindow, isLockedEncryption: () => lockedEncryptionError !== null,
+    isQuitting: () => quitting, setQuitting: (next) => { quitting = next; },
+    showWindow, showLockedWindow: () => settings.openSettings(),
   });
   let cleanedUp = false;
   app.on("will-quit", (event) => {
@@ -1918,29 +1464,12 @@ async function main(): Promise<void> {
         new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime() - 1,
       formatAgendaBriefing: (onToday, now) => briefingLines(onToday, now),
       uiBridge: {
-        ...buildEmbeddedDaemonAuxUiBridge({
-          config,
-          voice,
-          settings,
-          theseTwo,
-          aux,
-          getMainWindow: () => mainWindow,
-          getBrainDownloading: () => brainDownloading,
-          setBrainDownloading: (dl) => { brainDownloading = dl; },
-          isScreenLocked: () => screenLocked,
-          getTtsMsThisTurn: () => ttsThisTurn,
-          sendToWindow,
-          appState,
-          rebuildTrayMenu: () => rebuildTrayMenu(),
-          showNotice,
-          syncDesktopCursorGazeTimer,
-          sendStageMissionUpdate,
-          askAboutStep,
-          recordRecentError,
-          interruptBrain,
-          runSelfCheck,
-          handleWorkTarget,
-          readStageEmbodimentConfig,
+        ...buildMainEmbeddedAuxUiBridge({
+          config, voice, settings, theseTwo, aux, stageSubsystems,
+          getMainWindow: () => mainWindow, getBrainDownloading: () => brainDownloading,
+          setBrainDownloading: (dl) => { brainDownloading = dl; }, isScreenLocked: () => screenLocked,
+          getTtsMsThisTurn: () => ttsThisTurn, sendToWindow, appState, rebuildTrayMenu: () => rebuildTrayMenu(),
+          showNotice, askAboutStep, recordRecentError, interruptBrain, runSelfCheck, handleWorkTarget,
         }),
         onPresenceChanged: () => {
           syncHandsOffConsumers(config.value.handsOff === true);
@@ -1982,37 +1511,19 @@ async function main(): Promise<void> {
         onEngineStatus,
         onFullscreenGameStarted: (game) => {
           fullscreenGameActive = true;
-          syncUpdaterInhibitor("game-mode", true, game);
-          settings.setGameModeYield(true);
-          void aux.coachOverlayWindow?.setGameActive(true);
-          syncMainWebcamStatus();
-          syncDesktopCursorGazeTimer();
-          sendPresence();
           const mpoTransition = win32MpoGuard.onFullscreenGameStarted(game);
-          if (mpoTransition.changed) {
-            applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
-          }
-          if (config.value.yieldToGames) {
-            sendToWindow("stage:yield-2d", { yield: true });
-            void voice.yieldForGame(game).catch(() => undefined);
-          }
+          applyFullscreenGameState({
+            active: true, game, config, aux, settings, voice, stageSubsystems,
+            syncUpdaterInhibitor, sendPresence, sendToWindow, applyStageOptions, mpoTransition,
+          });
         },
         onFullscreenGameEnded: () => {
           fullscreenGameActive = false;
-          syncUpdaterInhibitor("game-mode", false);
-          settings.setGameModeYield(false);
-          void aux.coachOverlayWindow?.setGameActive(false);
-          syncMainWebcamStatus();
-          syncDesktopCursorGazeTimer();
-          sendPresence();
           const mpoTransition = win32MpoGuard.onFullscreenGameEnded();
-          if (mpoTransition.changed) {
-            applyStageOptions({ preserveFocus: mpoTransition.preserveFocus });
-          }
-          if (!aux.avatarStudioStageYielded && !aux.stageYieldLowPower) {
-            sendToWindow("stage:yield-2d", { yield: false });
-          }
-          void voice.resumeAfterGame().catch(() => undefined);
+          applyFullscreenGameState({
+            active: false, config, aux, settings, voice, stageSubsystems,
+            syncUpdaterInhibitor, sendPresence, sendToWindow, applyStageOptions, mpoTransition,
+          });
         },
         onDeliverAlertFallback: (options) => {
           if (mainWindow && !mainWindow.isVisible()) mainWindow.showInactive();
@@ -2126,29 +1637,15 @@ async function main(): Promise<void> {
         speakPracticeLine(payload);
         sendToWindow("coach:step", mainCoachCardState(payload));
       } else {
-        handleAttachedAuxEvent(ev, {
-          config,
-          isScreenLocked: () => screenLocked,
-          getLatestContextTainted: () => aux.latestContextTainted,
-          setLatestContextTainted: (tainted) => { aux.latestContextTainted = tainted; },
-          sendToWindow,
-          sendPresence,
-          settings,
-          readStageEmbodimentConfig,
-          getLiveSubtitlesController: () => aux.liveSubtitlesController,
-          voice,
-          repairChanged,
-          refreshAttachedSnapshots,
+        handleMainAttachedAuxEvent(ev, {
+          config, aux, settings, voice, stageSubsystems, isScreenLocked: () => screenLocked,
+          sendToWindow, sendPresence, repairChanged, refreshAttachedSnapshots,
         });
       }
     });
-    const attachedSession = await finalizeAttachedModeSession({
-      attachedClient,
-      health: desktopRuntime.health,
-      config,
-      theseTwo,
-      getAttachedClient: () => attachedClient,
-      getAttachedPresence: () => attachedPresence,
+    const attachedSession = await finalizeMainAttachedSession({
+      attachedClient, health: desktopRuntime.health, config, theseTwo,
+      getAttachedClient: () => attachedClient, getAttachedPresence: () => attachedPresence,
       refreshAttachedSnapshots,
     });
     const stopAttachedEvents = unsubscribeAttachedEvents;
@@ -2163,19 +1660,10 @@ async function main(): Promise<void> {
     attachedClient = null;
     daemon = desktopRuntime.daemon;
     unsubscribeGrantChanges?.();
-    unsubscribeGrantChanges = wireEmbeddedDaemonRuntimeCallbacks({
-      daemon,
-      config,
-      settings,
-      voice,
-      isScreenLocked: () => screenLocked,
-      isFullscreenGameActive: () => fullscreenGameActive,
-      isAvatarStudioStageYielded: () => aux.avatarStudioStageYielded,
-      setStageYieldLowPower: (on) => { aux.stageYieldLowPower = on; },
-      sendToWindow,
-      appState,
-      syncDesktopCursorGazeTimer,
-      refreshPluginSandboxTelemetry,
+    unsubscribeGrantChanges = wireMainEmbeddedDaemon({
+      daemon, config, aux, settings, voice, stageSubsystems,
+      isScreenLocked: () => screenLocked, isFullscreenGameActive: () => fullscreenGameActive,
+      sendToWindow, appState,
     });
     recoveryKeyPending = daemon.getEncryptedStore()?.isRecoveryKeyPending() === true;
     promptRecoveryKey = shouldPromptRecoveryKey(daemon.hasSavedUserData(), { recoveryKeyPending });
@@ -2253,20 +1741,9 @@ async function main(): Promise<void> {
   };
   // Each event ends the start reading's re-checks (below): from then on the events say it.
   let lockAtStart: ScreenLockAtStart | null = null;
-  const pmContinuity = createPowerMonitorContinuityDispatchers({
-    getDaemon: () => daemon,
-    getAttachedClient: () => attachedClient,
-    isAttachedMode: () => attachedMode,
-    onPowerSleepOrLock,
-    onPowerWakeOrUnlock,
-    isScreenStillLocked: () => {
-      try {
-        if (powerMonitor.getSystemIdleState(60) === "locked") return true;
-      } catch {
-        // Platform or test harness may not expose idle state.
-      }
-      return daemon?.getOsEventBus()?.isPolledScreenLocked() === true;
-    },
+  const pmContinuity = createMainPowerMonitorContinuity({
+    getDaemon: () => daemon, getAttachedClient: () => attachedClient, isAttachedMode: () => attachedMode,
+    onPowerSleepOrLock, onPowerWakeOrUnlock,
   });
   powerMonitor.on("suspend", () => { lockAtStart?.stop(); pmContinuity.onSuspend(); });
   powerMonitor.on("lock-screen", () => { lockAtStart?.stop(); pmContinuity.onLockScreen(); });
@@ -2335,7 +1812,9 @@ async function main(): Promise<void> {
       });
     },
   });
-  aux.updaterCrashDiag = createUpdaterAndCrashDiagnostics({
+  initUpdaterDiagnosticsAndBootTimer({
+    aux,
+    getHandle: () => autoUpdaterHandle,
     encryptedStore: daemon?.getEncryptedStore() ?? null,
     appVersion: app.getVersion(),
     execPath: process.execPath,
@@ -2344,14 +1823,7 @@ async function main(): Promise<void> {
       safeModeBoot = { safeMode: true, consecutiveCrashes: notice.consecutiveRapidCrashes, reason: notice.reason };
     },
   });
-
   replayUpdaterInhibitors();
-  aux.autoUpdaterBootHealthyTimer = setTimeout(() => {
-    autoUpdaterHandle?.markBootHealthy();
-    void aux.updaterCrashDiag?.signedUpdater?.markBootHealthy().catch(() => undefined);
-    aux.autoUpdaterBootHealthyTimer = null;
-  }, 15_000);
-  aux.autoUpdaterBootHealthyTimer.unref();
 
   registerDesktopIpc({
     config,
@@ -2375,32 +1847,16 @@ async function main(): Promise<void> {
     setHandsOff,
     sendToWindow,
     isLocked: () => screenLocked || lockedEncryptionError !== null,
-    ...buildDesktopIpcExtraHandlers({
-      config,
-      getDaemon: () => daemon,
-      getAttachedClient: () => attachedClient,
-      isAttachedMode: () => attachedMode,
-      getLockedEncryptionError: () => lockedEncryptionError,
-      isFullscreenGameActive: () => fullscreenGameActive,
-      isCameraPipelineEnabled,
-      currentWebcamPauseReason,
-      syncMainWebcamStatus,
-      setWebcamStatus: (status) => { aux.webcamStatus = status; },
-      setLatestNeuralTelemetry: (telemetry) => { stageGpuTelemetryState.latestNeural = telemetry; },
-      getStageNeuralAnimationStatus,
-      setLatestContextTainted: (tainted) => { aux.latestContextTainted = tainted; },
-      setLatestMicHotplugState: (state) => { aux.latestMicHotplugState = state; },
-      setLatestReachGeometry: (geometry) => { aux.latestReachGeometry = geometry; },
-      setLatestUiOpenState: (state) => { aux.latestUiOpenState = state; },
-      getWorkPresence: () => workPresence,
-      syncLiveSubtitles,
-      setLiveSubtitlesEnabled,
-      grantKillSwitchRevokeNow: (reason) => grantKillSwitch.revokeNow(reason),
-      settings,
-      appState,
-      sendToWindow,
-      sendPresence,
-    }),
+    ...buildDesktopIpcExtraHandlers(
+      buildMainDesktopIpcExtraArgs({
+        config, aux, stageSubsystems, settings,
+        getDaemon: () => daemon, getAttachedClient: () => attachedClient,
+        isAttachedMode: () => attachedMode, getLockedEncryptionError: () => lockedEncryptionError,
+        isFullscreenGameActive: () => fullscreenGameActive, getWorkPresence: () => workPresence,
+        setLiveSubtitlesEnabled, grantKillSwitchRevokeNow: (reason) => grantKillSwitch.revokeNow(reason),
+        appState, sendToWindow, sendPresence,
+      }),
+    ),
     openSettings: () => settings.openSettings(),
     triggerReflexHudEstop: (reason) => settings.triggerReflexEstop(reason),
     importModel,
@@ -2429,84 +1885,32 @@ async function main(): Promise<void> {
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
   });
-  registerMemoryV7Ipc({
-    config,
-    fromSettingsWindow: settings.fromSettingsWindow,
-    assertDataUnlocked: (label) => {
-      if (lockedEncryptionError || daemon?.isLocked())
-        throw new Error(lockedEncryptionError?.message || `Encrypted storage is locked; unlock before ${label}.`);
-    },
-    isLocked: () => Boolean(lockedEncryptionError || daemon?.isLocked()),
-    getEncryptedStore: () => daemon?.getEncryptedStore() ?? null,
-    getMemoryV7Controller: () => daemon?.getMemoryV7() ?? null,
-    getAttachedClient: () => attachedClient,
-    getDataDir: () => dataDir(),
-  });
-  registerProactivityV7Ipc({
-    fromSettingsWindow: settings.fromSettingsWindow,
-    assertDataUnlocked: (label) => {
-      if (lockedEncryptionError || daemon?.isLocked())
-        throw new Error(lockedEncryptionError?.message || `Encrypted storage is locked; unlock before ${label}.`);
-    },
-    isLocked: () => Boolean(lockedEncryptionError || daemon?.isLocked()),
-    getProactivityV7Controller: () => daemon?.getProactivityV7() ?? null,
-    getAttachedClient: () => attachedClient,
-  });
-  const auxIpc = await registerSupplementalIpcAndKwin({
-    config,
-    settings,
-    theseTwo,
-    detailJumps,
-    storiesInApp,
-    linuxDesktopEnv,
-    windowTitle: WINDOW_TITLE,
-    cornerMargin: CORNER_MARGIN,
-    crashDumpsDir: localCrashReporter.crashDumpsDir,
-    aux,
-    getDaemon: () => daemon,
-    getAttachedClient: () => attachedClient,
-    getAttachedPresence: () => attachedPresence,
+  const smokeFirstWindow = !app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1";
+  const auxCtx = {
+    config, settings, workbench, voice, theseTwo, detailJumps, storiesInApp, linuxDesktopEnv,
+    windowTitle: WINDOW_TITLE, cornerMargin: CORNER_MARGIN, crashDumpsDir: localCrashReporter.crashDumpsDir,
+    aux, smokeFirstWindow, safeMode: safeModeBoot.safeMode, promptRecoveryKey,
+    isBrainDownloading: () => brainDownloading !== null, getDaemon: () => daemon,
+    getAttachedClient: () => attachedClient, getAttachedPresence: () => attachedPresence,
     getLockedEncryptionError: () => lockedEncryptionError,
-    fromStageSender: (event) => event.sender === stageContents(),
-    fromMainWindow,
-    sendToWindow,
-    showWindow,
-    watchIdeClients,
-  });
+    fromStageSender: (event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent) =>
+      event.sender === stageContents(),
+    fromMainWindow, getMainWindow: () => mainWindow, stageContents, getStage: () => stage,
+    getWindowPerchController: () => windowPerchController, sendToWindow, showWindow, watchIdeClients,
+    rescueOffscreenWindow, applyHotkeys, createTray, syncLiveSubtitles, rebuildTrayMenu,
+    sendPresence, sendCompanionStateEnums,
+  };
+  const auxIpc = await registerV7AndSupplementalIpc(auxCtx);
   vmcBridge = auxIpc.vmcBridge;
   vmcBridgeIpc = auxIpc.vmcBridgeIpc;
   removeKwinHelper = auxIpc.removeKwinHelper;
   if (auxIpc.kwinCanResize !== undefined) canResize = auxIpc.kwinCanResize;
 
   settings.noteStartAtLogin(await startsAtLogin());
-  const smokeFirstWindow = !app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1";
   startupWindowCoordinator.markStartupWindowReady(({ forceShow }) => {
     createWindow(smokeFirstWindow && !forceShow ? { showOnReady: "hidden" } : undefined);
   });
-  await finalizeWindowStartupAndDebugAids({
-    config,
-    daemon,
-    settings,
-    workbench,
-    voice,
-    aux,
-    smokeFirstWindow,
-    safeMode: safeModeBoot.safeMode,
-    promptRecoveryKey,
-    brainDownloading: brainDownloading !== null,
-    getMainWindow: () => mainWindow,
-    stageContents,
-    getStage: () => stage,
-    getWindowPerchController: () => windowPerchController,
-    rescueOffscreenWindow,
-    applyHotkeys,
-    createTray,
-    syncLiveSubtitles,
-    rebuildTrayMenu,
-    sendPresence,
-    sendCompanionStateEnums,
-    sendToWindow,
-  });
+  await finalizeMainStartup(auxCtx);
 }
 
 void main().catch((error: unknown) => {

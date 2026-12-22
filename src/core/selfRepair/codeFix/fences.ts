@@ -65,6 +65,7 @@ export const FENCES: {
     "src/core/contextPulseTaint.ts",
     // Who may talk to her.
     "src/daemon/ipcServer.ts",
+    "src/daemon/ipcServer/**",
     "src/daemon/windowsPipeOwner.ts",
     "src/core/localApiServer.ts",
     "src/core/localApiServer/**",

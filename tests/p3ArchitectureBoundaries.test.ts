@@ -28,12 +28,12 @@ const CORE_BRAIN_DIR = join(ROOT, "src", "core", "brain");
  * v6.0 Track 1A restored headroom across runtime/settingsIpc/handlers and added caps for the
  * 4 previously uncapped monoliths (voiceControl.ts, main/index.ts, renderer/src/main.ts, settings.html).
  */
-const RUNTIME_MAX_LOC = 4_200;
+const RUNTIME_MAX_LOC = 1_999;
 const SETTINGS_IPC_MAX_LOC = 2_000;
 const HANDLER_MODULE_MAX_LOC = 1_750;
 const DECOMPOSED_DAEMON_HANDLER_MAX_LOC = 1_250;
-const VOICE_CONTROL_MAX_LOC = 3_000;
-const MAIN_INDEX_MAX_LOC = 3_200;
+const VOICE_CONTROL_MAX_LOC = 1_999;
+const MAIN_INDEX_MAX_LOC = 1_999;
 const RENDERER_MAIN_MAX_LOC = 2_500;
 const SETTINGS_HTML_MAX_LOC = 1_200;
 const RISK_RULES_BARREL_MAX_LOC = 250;
@@ -43,8 +43,8 @@ const BRAIN_MAX_LOC = 1_999;
 const BRAIN_RUN_TURN_MAX_LOC = 250;
 const BRAIN_RUN_TURN_MAX_NESTING = 6;
 const DECOMPOSED_MONOLITH_MAX_LOC = 1_999;
-// Global monolith ratchet (CLM-192): src/** ts/tsx files > 2,000 LOC reduced from 77 -> 69 -> 57 -> 45 -> 33 -> 21 -> 9 (split Wave 5).
-const MAX_SRC_FILES_OVER_2000_LOC = 9;
+// Global monolith ratchet (CLM-192): src/** ts/tsx files > 2,000 LOC reduced from 77 -> 69 -> 57 -> 45 -> 33 -> 21 -> 9 -> 0 (split Wave 6).
+const MAX_SRC_FILES_OVER_2000_LOC = 0;
 
 const DECOMPOSED_CORE_AND_STAGE_MONOLITHS = [
   { facade: "src/core/brain.ts", dir: "src/core/brain", isRenderer: false },

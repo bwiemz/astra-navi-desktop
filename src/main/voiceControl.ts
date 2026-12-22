@@ -1,28 +1,16 @@
 import { performance } from "node:perf_hooks";
-import type { BaseWindow } from "electron";
-import type { DesktopApp } from "../core/apps.ts";
-import type { Brain } from "../core/brain.ts";
-import type { CompanionStateData } from "../core/companionState.ts";
-import type { Config, ConfigStore } from "../core/config.ts";
+import type { Config } from "../core/config.ts";
 import {
   ControlSeparationController,
   type ControlDispatchReceipt,
 } from "../core/controlSeparation.ts";
 import {
   warmFastVoiceEarcons,
-  type FastVoiceAudioFrame,
-  type FastVoiceCommandContext,
-  type FastVoiceCommandResult,
-  type FastVoiceLatencyTelemetry,
   type FastVoiceTimerManager,
 } from "../core/fastVoiceCommands.ts";
 import type { FastFollowUps } from "../core/fastFollowUps.ts";
 import type { GameWatch } from "../core/gameWatch.ts";
-import type {
-  CoachPractice,
-  GuidedCoach,
-  VoiceCommandHandlers,
-} from "../core/guidedCoach.ts";
+import type { GuidedCoach } from "../core/guidedCoach.ts";
 import {
   HelperModelNotDownloadedError,
   isHelperModelNotDownloaded,
@@ -30,18 +18,9 @@ import {
   type MayDownloadHelper,
 } from "../core/helperModels.ts";
 import { LANGUAGES } from "../core/languages.ts";
-import type { MissionInboxActionContext, MissionInboxStore } from "../core/missionInbox.ts";
-import {
-  scrubAudioBuffer,
-  type AudioTaintContext,
-  type OmniAudioInputPayload,
-  type QuarantinedAudioTurn,
-} from "../core/omniAudioInput.ts";
-import type { MissionInboxActResult } from "../shared/missionInbox.ts";
-import type { PracticeAction, PracticeRuns } from "../core/practiceRun.ts";
+import type { MissionInboxStore } from "../core/missionInbox.ts";
 import {
   ReceiptBoundUtteranceBus,
-  type UtteranceBusTelemetrySnapshot,
 } from "../core/receiptUtteranceBus.ts";
 import type { ResourceGovernor } from "../core/resourceGovernor.ts";
 import {
@@ -51,33 +30,18 @@ import {
 import {
   SpatialContextBinder,
   type SpatialContext,
-  type SpatialCoordinates,
 } from "../core/spatialBinding.ts";
-import type {
-  DelegatedToolCallOutcome,
-  System2ToolExecutor,
-  TalkerReasonerEligibility,
-  TalkerReasonerOrchestrator,
-} from "../core/talkerReasoner.ts";
 import {
   BargeInController,
   type BargeInEvent,
-  type NlmsEchoCanceller,
 } from "../core/voice/aec.ts";
-import {
+import type {
+  Aec3EchoCanceller,
   PolyphaseFirDecimator,
-  type Aec3EchoCanceller,
-  type Aec3EchoCancellerOptions,
 } from "../core/voice/aec3.ts";
 import type { ProsodyHints, VoiceBackend } from "../core/voice/backend.ts";
 import type { CallHushingMonitor } from "../core/voice/callHushing.ts";
-import { Qwen3StreamingTtsBackend } from "../core/voice/experimentalMultilingualVoice.ts";
 import type { UserVocalTone } from "../core/voice/expressiveAudio.ts";
-import {
-  ExpressiveGpuTtsBackend,
-  type StreamingTtsTierSelectionResult,
-} from "../core/voice/expressiveGpuTts.ts";
-import { FullVoice } from "../core/voice/fullVoice.ts";
 import type {
   Listener,
   ListenerUtteranceAudioStats,
@@ -86,11 +50,10 @@ import type {
 } from "../core/voice/listener.ts";
 import { configuredVoice } from "../core/voice/daemonVoice.ts";
 import { OnnxVoice } from "../core/voice/onnxVoice.ts";
-import { floatToPcm16le, wavFromPcm16le } from "../core/voice/pcm16.ts";
 import { ReadBackMemory } from "../core/voice/readBack.ts";
 import { SelfEchoDetector } from "../core/voice/selfEcho.ts";
 import { correctTranscript, type VocabularyEntry } from "../core/vocabulary.ts";
-import { echoWords, SelfEcho, START_GRACE_MS } from "../core/voice/selfEchoWords.ts";
+import { SelfEcho } from "../core/voice/selfEchoWords.ts";
 import {
   ThinkBlockStripper,
   type Speaker,
@@ -99,36 +62,20 @@ import {
 import { SentenceSplitter } from "../core/voice/speechText.ts";
 import type {
   SpeculativePrefetchKind,
-  SpeculativeReadOnlyExecutor,
   SpeculativeReadOnlyPrefetcher,
   StreamingVoiceCascade,
   StreamingVoiceMicStepResult,
 } from "../core/voice/streamingVoiceCascade.ts";
-import type { HearingTimeline } from "./hearingTimeline.ts";
 import type {
   BrainEvent,
-  HoldForWordsResult,
-  HoldListenerState,
   Mood,
   VoiceEvent,
   VoiceHoldRelease,
   VoicePlaybackAck,
 } from "../shared/ipc.ts";
-import { join } from "node:path";
-import { SMART_TURN_V3_PIN } from "../core/hubModelPins.ts";
-import { modelsDir } from "../core/paths.ts";
-import { resolveSmartTurnV3ModelPath } from "../core/voice/smartTurnOnnx.ts";
-import type { ThinkerTalkerDuplexCoordinator } from "../core/voice/thinkerTalkerDuplex.ts";
 import type {
   CallHushingSignal,
   CallHushingState,
-  DuplexTaskResolveRequest,
-  DuplexTaskResolveResult,
-  DuplexVoiceConfigureRequest,
-  DuplexVoiceProbeResult,
-  DuplexVoiceStatusView,
-  ExpressiveGpuTtsConfig,
-  ExpressiveGpuTtsStatus,
   SmartTurnConfigureRequest,
   SmartTurnStatusView,
 } from "../shared/nativeVoiceIpc.ts";
@@ -137,7 +84,6 @@ import { DesktopDuplexSpeechChannel } from "./voice/desktopDuplexBridge.ts";
 import {
   buildCharacterVoicedFillerPhrases,
   computeProsodyModulation,
-  extractAudioPayload,
   FILLER_ABORT_CROSSFADE_MS,
   forwardedCuePlayer,
   isLateNightHour,
@@ -145,7 +91,6 @@ import {
   parsePracticeWord,
   PlaybackReferenceRing,
   practiceLineSpeaker,
-  REF_SAMPLE_RATE,
   toSamples,
   VOICED_FILLER_COOLDOWN_MS,
   VOICED_FILLER_GRACE_MS,
@@ -176,6 +121,26 @@ import {
   type TalkerBackchannelSnapshot,
   type TalkerReasonerRuntimeConfig,
 } from "./voice/voiceTalkerAndStreaming.ts";
+import {
+  createUtterancePcmBuffer,
+  feedAudioFrame,
+  runStreamingMicFrame,
+} from "./voiceControl/audioFeedAndCascade.ts";
+import {
+  releaseVoiceIdleMemory,
+  resumeVoiceAfterGame,
+  yieldVoiceForGame,
+} from "./voiceControl/lifecycle.ts";
+import {
+  applySmartTurnPatch,
+  createFillerAndWordPlayer,
+  readSmartTurnStatus,
+} from "./voiceControl/smartTurnAndFillers.ts";
+import type {
+  BargeInSnapshot,
+  VoiceController,
+  VoiceControllerDeps,
+} from "./voiceControl/types.ts";
 
 export {
   buildCharacterVoicedFillerPhrases,
@@ -192,6 +157,7 @@ export {
   VoiceMicroFillerCache,
   voiceSampleFor,
   wakeReplyFor,
+  type BargeInSnapshot,
   type DesktopVoiceRepair,
   type ForwardedStreamEvent,
   type MicroFillerKind,
@@ -203,6 +169,8 @@ export {
   type TalkerAutoDelegationSnapshot,
   type TalkerBackchannelSnapshot,
   type TalkerReasonerRuntimeConfig,
+  type VoiceController,
+  type VoiceControllerDeps,
   type VoicedFillerKind,
 };
 
@@ -217,379 +185,6 @@ const CONVERSATION_WINDOW_MS = 25_000;
  * limit, a television talking after one exchange would keep being answered for ever.
  */
 const NAMELESS_FOLLOW_UPS_MS = 90_000;
-const EARCON_COOLDOWN_MS = 1_600;
-
-export interface BargeInSnapshot {
-  fullText: string;
-  heardText: string;
-  spokenWordOffset: number;
-  elapsedMs: number;
-  atMs: number;
-}
-
-export interface VoiceControllerDeps {
-  config: ConfigStore;
-  /** What she said and when, to spot her own voice heard back; defaults to one on this clock. */
-  selfEcho?: SelfEcho;
-  mainWindow(): BaseWindow | null;
-  brain(): Brain | null;
-  /** Optional fallback when Electron is attached to a headless AstraDaemon over IPC. */
-  onSpokenSend?(
-    text: string,
-    options: {
-      spoken: true;
-      dryRun?: boolean;
-      sttMs?: number;
-      vocalTone?: UserVocalTone;
-      vocalToneConfidence?: number;
-      /** His speech started while she read text aloud: the words may be that text heard back. */
-      overReadOut?: true;
-      /**
-       * The message as it would read without the words he taught, when they changed it. Checks that
-       * act without the model read this; she never does.
-       */
-      heardRaw?: string;
-      /** Spoken at the PC, whose window draws the detail card (8B-3b). */
-      showsCards?: true;
-    },
-  ): void;
-  /** Explicit predicate indicating desktop is attached to an external AstraDaemon over IPC. */
-  isAttachedToDaemon?: () => boolean;
-  /** Optional preview / dry-run mode predicate resolved BEFORE any voice command acts. */
-  isDryRunMode?: () => boolean;
-  sendToWindow(channel: string, payload?: unknown): void;
-  interruptBrain(): void;
-  /**
-   * He talked over her (8B-1): asks the brain to hold its work until his words are known, and
-   * answers whether it did. Absent, a barge-in interrupts the brain (`interruptBrain`).
-   */
-  holdBrain?: () => Promise<HoldForWordsResult>;
-  /** Ends the brain's hold the way his words came out. */
-  releaseHold?: (how: VoiceHoldRelease) => void;
-  /** What the listener is doing while the brain holds: it sets the hold's limits. */
-  holdListenerState?: (state: HoldListenerState) => void;
-  rebuildTrayMenu(): void;
-  /** Records per-sentence TTS synthesis time for the active reply's turn trace. */
-  onTtsMs?(ms: number): void;
-  /** Optional point-and-talk spatial context binder (lazy Electron screen fallback when omitted). */
-  spatialBinder?: SpatialContextBinder | (() => SpatialContextBinder | null);
-  /** Optional cursor probe override for tests. */
-  getCursorPosition?: () => Promise<SpatialCoordinates | null>;
-  /** Optional guided coach for voice-controlled walkthrough commands. */
-  guidedCoach?: GuidedCoach | (() => GuidedCoach | null);
-  /**
-   * The practice runs of her daemon in this process (phase 9 E1), read when he speaks: his practice
-   * words drive them, and a safety stop ends one. Null while attached, where her daemon runs them.
-   */
-  practiceRuns?: () => Pick<PracticeRuns, "active" | "command" | "endAsStopped"> | null;
-  /**
-   * Attached: drives the practice her daemon runs (`lessons.command`), and answers whether it
-   * acted and whether a practice still runs after it. Asked only while the last coach payload
-   * (`notePracticePayload`) shows a practice.
-   */
-  commandAttachedPractice?: (
-    action: PracticeAction,
-    pick?: string,
-  ) => Promise<{ acted: boolean; running: boolean }>;
-  /** Optional custom voice command handlers merged into `dispatchVoiceCommand`. */
-  voiceCommandHandlers?: Partial<VoiceCommandHandlers>;
-  /** Optional durable timer manager for zero-LLM fast voice timer commands. */
-  fastVoiceTimers?: FastVoiceTimerManager | (() => FastVoiceTimerManager | null);
-  /**
-   * The fast path's short memory of its last timer action, which reads "make that fifteen".
-   * Embedded it is her daemon's own; attached it is null, and the daemon reads its own.
-   */
-  fastFollowUps?: FastFollowUps | (() => FastFollowUps | null);
-  /**
-   * Attached: a fast command was carried out here (a stop is this desktop's), so her daemon's
-   * fast memory drops what it held, as it does for one carried out in her own process: "never
-   * mind" ends her "which one?". Not called for a preview.
-   */
-  clearAttachedFollowUps?: () => void;
-  /** Optional Mission Inbox store for zero-LLM fast voice status/stop/undo commands. */
-  missionInbox?: MissionInboxStore | (() => MissionInboxStore | null);
-  /**
-   * Attached to her daemon, which keeps the Mission Inbox: asks it to stop its active task, as
-   * "stop" does with `missionInbox` where she runs in this process. Its answer says what the
-   * stop came to; a rejection means it is not known.
-   */
-  stopAttachedTask?: (actionCtx: MissionInboxActionContext) => Promise<MissionInboxActResult>;
-  /** Optional GameWatch instance for fast-voice latency telemetry. */
-  gameWatch?: Pick<GameWatch, "current"> | (() => Pick<GameWatch, "current"> | null);
-  /** Optional build-watch supervisor for fast-voice "what are you watching?" / "stop watching". */
-  buildWatch?: () => FastVoiceCommandContext["buildWatch"];
-  /** Optional standing orders, which "stop watching" can also end. */
-  standingOrders?: () => FastVoiceCommandContext["standingOrders"];
-  /** His marks ("these two", 8A), for "mark this", "forget A" and "re-anchor A". */
-  marks?: () => FastVoiceCommandContext["marks"];
-  /** Optional lock-screen predicate preserving locked-screen security invariants on voice commands. */
-  isScreenLocked?: () => boolean;
-  /** Optional pending-approval predicate preserving approval invariants on voice commands. */
-  hasPendingApproval?: () => boolean;
-  /** Timing-only record of when he heard her; absent in tests and when not wired. */
-  hearing?: HearingTimeline;
-  /**
-   * What "read me the exact …" reads: the latest reply's blocks, fed here from every reply,
-   * spoken or typed. Absent, one of its own on `now`.
-   */
-  readBack?: ReadBackMemory;
-  /** Optional overrides and observers for desktop `tryHandleFastVoiceCommand` wiring. */
-  fastVoice?: {
-    listApps?: () => Promise<DesktopApp[]>;
-    openApp?: (id: string) => Promise<DesktopApp>;
-    checkAppPermission?: FastVoiceCommandContext["checkAppPermission"];
-    onAudioFrame?: (frame: FastVoiceAudioFrame) => void;
-    onResult?: (result: FastVoiceCommandResult) => void;
-    onTelemetry?: (telemetry: FastVoiceLatencyTelemetry) => void;
-  };
-  /** Optional legacy software NLMS AEC override for tests (unused on default WebRTC-APM hot path). */
-  aec?: NlmsEchoCanceller;
-  /** Optional BargeInController override for tests. */
-  bargeInController?: BargeInController;
-  /** Optional clock override for deterministic late-night prosody testing. */
-  now?: () => Date;
-  /** Optional minimum wake-room SNR dB override (default 6 dB). */
-  minWakeSnrDb?: number;
-  /** Optional voice backend factory override for deterministic unit testing. */
-  createBackendOverride?: () => VoiceBackend;
-  /** Optional `A-3b` OS-mic call-hushing monitor (auto-hushes proactive speech & wake interruptions). */
-  callHushingMonitor?: CallHushingMonitor;
-  /** Optional observer called whenever `CallHushingSignal` changes (ready for `OsContextEventBus`). */
-  onCallHushingChange?: (signal: CallHushingSignal, state: CallHushingState | null) => void;
-  /** Optional `V-4b` Expressive GPU TTS config getter (default-OFF, R-2 consent-gated). */
-  expressiveGpuTtsConfig?: () => Partial<ExpressiveGpuTtsConfig> | undefined;
-  /** Optional `ResourceGovernor` (or lazy getter) consulted for `>= 16 GB` GPU TTS & `onnxPool`. */
-  resourceGovernor?: ResourceGovernor | (() => ResourceGovernor | null);
-  /** Optional live free GPU VRAM probe (bytes) for local expressive GPU TTS. */
-  getFreeVramBytes?: () => Promise<number | null> | number | null;
-  /** Optional Game Mode predicate (forces clean fallback to CPU Kokoro-82M). */
-  isGameModeActive?: () => boolean;
-  /** Optional offline predicate (skips LAN expressive GPU TTS with zero network calls). */
-  isOffline?: () => boolean;
-  /** Optional explicit auth token for expressive GPU TTS (never surfaced in status/errors). */
-  expressiveAuthToken?: string;
-  /** Optional status observer for `V-4b` Expressive GPU TTS transitions. */
-  onExpressiveTtsStatusChange?: (status: ExpressiveGpuTtsStatus) => void;
-  /** Optional local `CompanionState` getter modulating `parseProsodyScript()` delivery. */
-  companionState?: () => Pick<CompanionStateData, "mood" | "energy"> | null;
-  /** Optional `SmartTurnV3EndpointDetector` override for semantic end-of-turn detection. */
-  endpointDetector?: SmartTurnV3EndpointDetector;
-  /** Optional `MoonshineV2StreamingGate` override for stateful sliding-window ASR. */
-  streamingAsrGate?: MoonshineV2StreamingGate;
-  /** Optional voiced activity/wait grace timer in ms (clamped `>= 650 ms` per Panel UX Rule). */
-  voicedFillerGraceMs?: number;
-  /** Optional `H1.4b` Streaming Voice Cascade runtime config override (defaults to `config.voice.streamingCascade`). */
-  streamingCascadeConfig?: () => Partial<StreamingVoiceRuntimeConfig> | undefined;
-  /** Optional AEC3 options applied when Streaming Voice Cascade / software AEC3 is enabled. */
-  aec3Options?: Aec3EchoCancellerOptions;
-  /** Optional Moonshine v2 incremental decode callback override (defaults to `listener.transcribeWindowIfLoaded`). */
-  streamingDecodeWindow?: (audio16k: Float32Array) => Promise<string>;
-  /** Strictly allowlisted read-only speculative prefetcher executors (`memory_recall`, `calendar_read`, etc.). */
-  speculativePrefetchExecutors?: Partial<Record<SpeculativePrefetchKind, SpeculativeReadOnlyExecutor>>;
-  /** Optional observer invoked whenever a live spatial context is captured on speech onset. */
-  onSpatialCaptured?: (ctx: SpatialContext | null) => void;
-  /** Optional active local brain parameter size in B (e.g. `4`, `9`, `27`) for VRAM co-residency checks. */
-  getCoResidentBrainParamsB?: () => number | undefined;
-  /** Optional active local brain model identifier (for Omni Ear / Chatterbox co-residency checks). */
-  getActiveBrainModelId?: () => string | undefined;
-  /** Optional `VO-8a`/`VO-8b` opt-in Omni Audio Ear runtime config override (defaults to `config.voice.omniAudioEar`). */
-  omniAudioConfig?: () => Partial<OmniAudioEarRuntimeConfig> | undefined;
-  /** Optional custom live Omni Audio Ear dispatch hook (defaults to `brain.send(..., { audioTaint: true, omniAudio })`). */
-  onOmniAudioDispatch?: (ctx: {
-    payload: OmniAudioInputPayload;
-    quarantinedTurn: QuarantinedAudioTurn;
-    promptText: string;
-    sttMs?: number;
-    vocalTone?: UserVocalTone;
-    vocalToneConfidence?: number;
-    /** His speech started while she read text aloud: the words may be that text heard back. */
-    overReadOut?: true;
-    /**
-     * The message as it would read without the words he taught, when they changed it. Checks that
-     * act without the model read this; she never does.
-     */
-    heardRaw?: string;
-  }) => Promise<{ dispatchedToBrain: boolean; reason?: string }> | { dispatchedToBrain: boolean; reason?: string };
-  /** Optional `H2.3a` opt-in Talker–Reasoner runtime config override (defaults to `config.voice.talkerReasoner`). */
-  talkerReasonerConfig?: () => Partial<TalkerReasonerRuntimeConfig> | undefined;
-  /** Optional live workspace root getter for System-2 Talker-Reasoner read-only tools. */
-  getWorkspaceDir?: () => string;
-  /** Optional System-2 delegated tool executor for `TalkerReasonerOrchestrator` (always gated by ToolSequenceGuard + OutcomeLedger). */
-  talkerReasonerExecutor?: System2ToolExecutor;
-  /** Optional observer invoked when opt-in System-1 Talker emits a ledger-verified backchannel. */
-  onTalkerBackchannel?: (snapshot: TalkerBackchannelSnapshot) => void;
-  /**
-   * Tells her daemon his mouse and keyboard are his (true, "leave my mouse alone") or hers to use
-   * again (false, "resume hands"); resolves true when her daemon now holds it so.
-   */
-  holdHands?: (held: boolean) => Promise<boolean> | boolean;
-  /** Optional observer invoked when ordinary desktop voice automatically delegates through System-2. */
-  onTalkerAutoDelegation?: (snapshot: TalkerAutoDelegationSnapshot) => void;
-  /** Optional unified 3-way `ControlSeparationController` (`silence_voice` | `pointer_takeover` | `cancel_task`). */
-  controlSeparation?: ControlSeparationController | (() => ControlSeparationController | null);
-  /** Optional observer invoked whenever a spoken control command dispatches via `ControlSeparationController`. */
-  onControlCommandReceipt?: (receipt: ControlDispatchReceipt) => void;
-  /** Optional shared `ReceiptBoundUtteranceBus` gating every spoken output & barge-in (auto-created if omitted). */
-  utteranceBus?: ReceiptBoundUtteranceBus;
-  /**
-   * A voice or listening error that may mean the part is broken: a hint for her self-repair. It
-   * carries the kind only, never the error's words; an error that is not breakage sends none.
-   */
-  onRepairHint?(kind: "voice-error" | "hearing-error"): void;
-}
-
-export interface VoiceController {
-  setListening(on: boolean): void;
-  setMuted(state: { mic?: boolean; voice?: boolean }): void;
-  muteState(): { mic: boolean; voice: boolean };
-  /** Applies an OS-mic `CallHushingSignal` (e.g. from `NativeSubstrateSupervisor` or `CallHushingMonitor`). */
-  setCallHushing(signal: CallHushingSignal): void;
-  /** Attaches (or detaches) a live `CallHushingMonitor` once `AstraDaemon` has started. */
-  attachCallHushingMonitor(monitor: CallHushingMonitor | null): void;
-  /** True while another OS app holds an active mic capture stream (Discord, Zoom, Meet, Teams, etc.). */
-  isCallHushed(): boolean;
-  /** Latest `CallHushingSignal` snapshot. */
-  callHushingSignal(): CallHushingSignal;
-  /** Latest full `CallHushingState` when backed by a `CallHushingMonitor`, else `null`. */
-  callHushingState(): CallHushingState | null;
-  /** Explicitly marks user push-to-talk / click-to-talk active so manual speech still works during calls. */
-  setExplicitPushToTalk(active: boolean): void;
-  /** Live `V-4b` Expressive GPU TTS status when `ExpressiveGpuTtsBackend` is active, else `null`. */
-  expressiveTtsStatus(): ExpressiveGpuTtsStatus | null;
-  stopSpeaking(options?: {
-    preserveActiveTurn?: boolean;
-    bargeInReason?: string;
-    suppressBargeIn?: boolean;
-  }): void;
-  /** Shared `ReceiptBoundUtteranceBus` gating all spoken output and reflexive barge-in. */
-  getUtteranceBus(): ReceiptBoundUtteranceBus;
-  /** Alias for `getUtteranceBus()`. */
-  utteranceBus(): ReceiptBoundUtteranceBus;
-  /** Live `ReceiptBoundUtteranceBus` telemetry (`submissions`, `emissions`, `blockedUnreceipted`, `bargeIns`, `latencyMs`). */
-  getUtteranceBusTelemetry(): UtteranceBusTelemetrySnapshot;
-  /**
-   * Speaks a practice's fixed line, made by code, never the brain. A line naming a file found in
-   * his folder (`outsideText`) is marked as outside text; muted, locked, or set never to speak,
-   * she says nothing.
-   */
-  sayPracticeLine(text: string, outsideText?: boolean): void;
-  /**
-   * Attached: the practice in the latest coach payload from her daemon, or null when none runs. It
-   * tells the voice whether his practice words go to her daemon, and which question is asked.
-   */
-  notePracticePayload(practice: CoachPractice | null): void;
-  /** Active unified `ControlSeparationController` routing `silence_voice` / `pointer_takeover` / `cancel_task`. */
-  controlSeparation(): ControlSeparationController | null;
-  /** Most recent control-separation dispatch receipt emitted from spoken routing, if any. */
-  lastControlReceipt(): ControlDispatchReceipt | null;
-  sendVoice(event: VoiceEvent): void;
-  createVoice(): Promise<void>;
-  chooseVoice(engine: "full" | "light", design: string): void;
-  feedAudio(payload: unknown): void;
-  setSpeakerPlaying(speaking: boolean): void;
-  /** Locks `BargeInController` and `Speaker` playback timelines to renderer `source.start()` ACKs. */
-  ackPlaybackStart(ack: VoicePlaybackAck): void;
-  /** Her audio went silent at `at` (epoch ms); pairs with a barge-in in the hearing record. */
-  playbackStopped(at: number): void;
-  /** Says her line about his marks ("these two", 8A) as a read-out (G26): heard over, it is not his. */
-  sayReadOut(line: string): void;
-  /** Plays a pre-cached `<50ms` soft harmonic earcon from RAM (`V-4a`). */
-  playMicroFiller(kind: MicroFillerKind): boolean;
-  /** Plays a character-matched voiced micro-filler variant subject to `>= 15 s` cooldown (`VO-2`). */
-  playVoicedFiller(kind: VoicedFillerKind): boolean;
-  onBrainEvent(event: BrainEvent): void;
-  nameRequired(): boolean;
-  listening(): boolean;
-  audioBlocks(): number;
-  speaker(): Speaker | null;
-  listener(): Listener | null;
-  voiceBackend(): VoiceBackend | null;
-  endpointDetector(): SmartTurnV3EndpointDetector | null;
-  /** Live Phase v7.0 Smart Turn v3 ONNX endpointing status and latency telemetry. */
-  smartTurnStatus(): SmartTurnStatusView;
-  /** Applies Smart Turn v3 threshold / hesitation-nod settings live to active detectors. */
-  configureSmartTurn(patch: SmartTurnConfigureRequest): SmartTurnStatusView;
-  /** Live Phase v8.1 Policy-Split Thinker-Talker Full-Duplex coordinator & controls. */
-  duplexVoiceCoordinator(): ThinkerTalkerDuplexCoordinator;
-  duplexVoiceStatus(): DuplexVoiceStatusView;
-  desktopDuplexChannel(): DesktopDuplexSpeechChannel;
-  configureDuplexVoice(patch: DuplexVoiceConfigureRequest): DuplexVoiceStatusView;
-  probeDuplexSpeechEndpoint(endpointUrl?: string): Promise<DuplexVoiceProbeResult>;
-  resolveDuplexTask(req: DuplexTaskResolveRequest): DuplexTaskResolveResult;
-  streamingAsrGate(): MoonshineV2StreamingGate | null;
-  /** Active `Aec3EchoCanceller` when Streaming Voice Cascade / software AEC3 is enabled, else `null`. */
-  aec3(): Aec3EchoCanceller | null;
-  /** Active `SpeculativeReadOnlyPrefetcher` when Streaming Voice Cascade is enabled, else `null`. */
-  speculativePrefetcher(): SpeculativeReadOnlyPrefetcher | null;
-  /** Active `StreamingVoiceCascade` instance when Streaming Voice Cascade is enabled, else `null`. */
-  streamingCascade(): StreamingVoiceCascade | null;
-  /** Evaluates the active streaming TTS tier (`kokoro-82m` CPU default, `qwen3-tts-0.6b`, or opt-in `chatterbox-turbo`). */
-  streamingTtsTier(): StreamingTtsTierSelectionResult;
-  /** Active opt-in `TalkerReasonerOrchestrator` (null when not opted in or ineligible). */
-  talkerReasoner(): TalkerReasonerOrchestrator | null;
-  /** Acoustic & lexical self-echo detector guarding barge-in against Astra's own TTS playback. */
-  selfEchoDetector(): SelfEchoDetector;
-  /**
-   * Makes a clip of her saying `voiceText` for Settings to play ("Listen"), as a WAV data address,
-   * and notes `shown` and `voiceText` as her own line for the clip's length. Null when no voice
-   * is loaded or it cannot speak her language. While the clip plays (and the echo tail after it),
-   * an utterance that is wholly `shown`, `voiceText` or one of `heardAs` is her echo, at any length.
-   */
-  sayWord(shown: string, voiceText: string, heardAs?: readonly string[]): Promise<string | null>;
-  /**
-   * AbortSignal for the currently active spoken reply turn: aborted on a barge-in the brain can't
-   * hold, or when a held pause becomes a real stop.
-   */
-  activeReplySignal(): AbortSignal | null;
-  /** Executes a delegated System-2 tool call through the active desktop Talker-Reasoner orchestrator. */
-  delegateTalkerReasonerTool(params: {
-    toolName: string;
-    input?: unknown;
-    turnId?: string;
-    sessionId?: string;
-    audioTaint?: AudioTaintContext | null;
-    stepUpApproved?: boolean;
-    isPrivileged?: boolean;
-  }): Promise<DelegatedToolCallOutcome>;
-  /** Latest automatic desktop Talker–Reasoner delegation outcome & verified reply, if any. */
-  lastTalkerDelegation(): TalkerAutoDelegationSnapshot | null;
-  /** Latest opt-in Talker–Reasoner eligibility & status snapshot. */
-  talkerReasonerStatus(): {
-    optedIn: boolean;
-    eligibility: TalkerReasonerEligibility;
-    lastBackchannel: TalkerBackchannelSnapshot | null;
-    lastDelegation: TalkerAutoDelegationSnapshot | null;
-    utteranceBus: UtteranceBusTelemetrySnapshot;
-  };
-  /** Latest opt-in Omni Audio Ear live routing snapshot (secret-scrubbed, zero raw PCM). */
-  lastOmniEarStatus(): OmniEarRoutingSnapshot | null;
-  /**
-   * Processes one live streaming microphone frame directly through the integrated
-   * `StreamingVoiceCascade` (`PolyphaseFirDecimator` -> `Aec3EchoCanceller` ->
-   * `MoonshineV2StreamingGate` -> `SmartTurnV3EndpointDetector` -> `SpeculativeReadOnlyPrefetcher`),
-   * forwarding any committed utterance through `handleUtterance` (including Omni Ear & Talker–Reasoner).
-   */
-  processStreamingMicFrame(
-    samples: Float32Array,
-    options?: {
-      sampleRate?: number;
-      vadProbability?: number;
-      prefetchKindHint?: SpeculativePrefetchKind;
-    },
-  ): Promise<StreamingVoiceMicStepResult | null>;
-  fillerCache(): VoiceMicroFillerCache;
-  designedVoices(): string[];
-  fullVoiceReady(): boolean;
-  lastBargeIn(): BargeInSnapshot | null;
-  captureSpatialForTurn(): Promise<SpatialContext | null>;
-  beginShutdown(): void;
-  releaseIdleMemory(): Promise<void>;
-  yieldForGame(game: string): Promise<void>;
-  resumeAfterGame(): Promise<void>;
-  dispose(): Promise<void>;
-  /** What her self-repair uses to look at, test and rebuild this voice and listener. */
-  readonly repair: DesktopVoiceRepair;
-}
 
 /**
  * The voice her built-in (Kokoro) engine speaks in. `voice.design` names a reference clip of
@@ -641,13 +236,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let spatialCaptureGen = 0;
   let currentMood: Mood = "neutral";
   let lastUserVocalTone: UserVocalTone = "neutral";
-  let lastEarconAtMs = 0;
-  let lastVoicedFillerAtMs = Number.NEGATIVE_INFINITY;
-  let activeFillerEndMs = 0;
   let hasEmittedAudioForTurn = false;
   /** Whether this reply's long read has had its one soft earcon. */
   let waitingEarconPlayed = false;
-  let voicedFillerTimer: ReturnType<typeof setTimeout> | null = null;
   let explicitPushToTalk = false;
   let gameModeActive = false;
   /** Listening stopped because it broke, not because he turned it off: a repair turns it back on. */
@@ -666,10 +257,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     Math.round(deps.voicedFillerGraceMs ?? VOICED_FILLER_GRACE_MS),
   );
   const pendingPermissionIds = new Set<string>();
-  const MAX_TONE_PCM_SAMPLES = 16_000 * 5;
-  let utterancePcmChunks: Float32Array[] = [];
-  let utterancePcmSamples = 0;
-  let pendingVadTrimmedAudio: Float32Array | null = null;
+  const pcmBuffer = createUtterancePcmBuffer();
   let activeCallHushingMonitor: CallHushingMonitor | null = deps.callHushingMonitor ?? null;
   let callHushingSignalState: CallHushingSignal = activeCallHushingMonitor
     ? activeCallHushingMonitor.getSignal()
@@ -972,33 +560,37 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     return !nameRequired() || now - lastNamedAt < NAMELESS_FOLLOW_UPS_MS;
   }
 
-  function cancelVoicedActivityFiller(): void {
-    if (voicedFillerTimer !== null) {
-      clearTimeout(voicedFillerTimer);
-      voicedFillerTimer = null;
-    }
-  }
-
-  function scheduleVoicedActivityFiller(): void {
-    if (voicedFillerTimer !== null) return;
-    if (!speakThisReply || voiceMuted || hasEmittedAudioForTurn) return;
-    if (deps.config.value.voice.speak === "never" || deps.config.value.doNotDisturb) return;
-    if (callHushingSignalState.active && !explicitPushToTalk) return;
-    voicedFillerTimer = setTimeout(() => {
-      voicedFillerTimer = null;
-      if (!speakThisReply || voiceMuted || hasEmittedAudioForTurn) return;
-      if (speakerPlaying || (speaker && !speaker.quiet)) return;
-      playVoicedFiller("activity-voiced");
-    }, voicedGraceMs);
-    if (typeof voicedFillerTimer === "object" && "unref" in voicedFillerTimer) {
-      voicedFillerTimer.unref();
-    }
-  }
+  const fillerPlayer = createFillerAndWordPlayer({
+    config: deps.config,
+    fillerCache,
+    selfEcho,
+    selfEchoDetector,
+    voicedGraceMs,
+    nowMs,
+    currentProsody,
+    sendVoice,
+    isVoiceMuted: () => voiceMuted,
+    isSpeakThisReply: () => speakThisReply,
+    isHasEmittedAudioForTurn: () => hasEmittedAudioForTurn,
+    isSpeakerPlaying: () => speakerPlaying,
+    isExplicitPushToTalk: () => explicitPushToTalk,
+    getCallHushingSignalState: () => callHushingSignalState,
+    getSpeaker: () => speaker,
+    getVoiceBackend: () => voiceBackend,
+  });
+  const {
+    cancelVoicedActivityFiller,
+    playMicroFiller,
+    playVoicedFiller,
+    scheduleVoicedActivityFiller,
+    isListenEcho,
+    sayWord,
+  } = fillerPlayer;
 
   /** Her audio stops now; what she had still to say is not touched (paused or not). */
   function silenceNow(): void {
     cancelVoicedActivityFiller();
-    activeFillerEndMs = 0;
+    fillerPlayer.setActiveFillerEndMs(0);
     bargeIn.endSpeaking();
     selfEchoDetector.clearAudioRef();
     // What the window had still to play is not heard: a lexical echo can only start before this.
@@ -1033,7 +625,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       speakerPlaying ||
       bargeIn.speaking ||
       (speakThisReply && speaker !== null && !speaker.quiet) ||
-      activeFillerEndMs > nowMs() ||
+      fillerPlayer.getActiveFillerEndMs() > nowMs() ||
       activeVoiceBusTurnId !== null ||
       activeTalkerTurnId !== null ||
       pendingAudioTurnIds.size > 0;
@@ -1174,146 +766,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function clearUtterancePcm(): void {
-    for (const chunk of utterancePcmChunks) scrubAudioBuffer(chunk);
-    utterancePcmChunks = [];
-    utterancePcmSamples = 0;
-    if (pendingVadTrimmedAudio) {
-      scrubAudioBuffer(pendingVadTrimmedAudio);
-      pendingVadTrimmedAudio = null;
-    }
+    pcmBuffer.clear();
   }
 
   function takeUtteranceTonePcm(): Float32Array {
-    // Prefer `Listener`'s VAD-trimmed utterance PCM so pre-speech room noise cannot skew vocal
-    // tone classification; fall back to the bounded raw PCM ring only when VAD audio is absent.
-    const vadAudio =
-      pendingVadTrimmedAudio && pendingVadTrimmedAudio.length > 0
-        ? pendingVadTrimmedAudio.slice()
-        : null;
-    if (vadAudio) {
-      clearUtterancePcm();
-      return vadAudio;
-    }
-    if (utterancePcmSamples === 0 || utterancePcmChunks.length === 0) {
-      clearUtterancePcm();
-      return new Float32Array(0);
-    }
-    const merged = new Float32Array(utterancePcmSamples);
-    let offset = 0;
-    for (const chunk of utterancePcmChunks) {
-      merged.set(chunk, offset);
-      offset += chunk.length;
-    }
-    clearUtterancePcm();
-    return merged;
+    return pcmBuffer.take();
   }
 
   function setExplicitPushToTalk(active: boolean): void {
     explicitPushToTalk = active;
-  }
-
-  function playMicroFiller(kind: MicroFillerKind): boolean {
-    if (voiceMuted) return false;
-    if (
-      callHushingSignalState.active &&
-      !explicitPushToTalk &&
-      (kind === "wake" || kind === "activity" || kind === "wakeup")
-    ) {
-      return false;
-    }
-    if (deps.config.value.voice.speak === "never") return false;
-    if (deps.config.value.doNotDisturb && kind === "activity") return false;
-    if (speakerPlaying && kind !== "wake") return false;
-    const currentTime = nowMs();
-    if (kind !== "wakeup" && currentTime - lastEarconAtMs < EARCON_COOLDOWN_MS) return false;
-    const clip = fillerCache.get(kind);
-    if (!clip) return false;
-    lastEarconAtMs = currentTime;
-    const { gainScale } = currentProsody();
-    sendVoice({
-      type: "audio",
-      samples: clip.samples,
-      sampleRate: clip.sampleRate,
-      cues: clip.cues,
-      gainScale,
-      isFiller: true,
-      voiced: false,
-    });
-    return true;
-  }
-
-  function playVoicedFiller(kind: VoicedFillerKind): boolean {
-    if (voiceMuted) return false;
-    if (callHushingSignalState.active && !explicitPushToTalk) return false;
-    if (deps.config.value.voice.speak === "never") return false;
-    if (deps.config.value.doNotDisturb && kind === "activity-voiced") return false;
-    if (speakerPlaying && kind !== "wake-voiced") return false;
-    const currentTime = nowMs();
-    if (currentTime - lastVoicedFillerAtMs < VOICED_FILLER_COOLDOWN_MS) return false;
-    const clip = fillerCache.nextVoiced(kind);
-    if (!clip) return false;
-    lastVoicedFillerAtMs = currentTime;
-    const durationMs = (clip.samples.length / Math.max(1, clip.sampleRate)) * 1000;
-    activeFillerEndMs = currentTime + durationMs;
-    if (clip.text) selfEcho.noteHeardNow(clip.text, durationMs);
-    const { gainScale } = currentProsody();
-    sendVoice({
-      type: "audio",
-      samples: clip.samples,
-      sampleRate: clip.sampleRate,
-      cues: clip.cues,
-      ...(clip.text ? { text: clip.text } : {}),
-      gainScale,
-      isFiller: true,
-      voiced: true,
-      ...(clip.variantId ? { fillerVariantId: clip.variantId } : {}),
-    });
-    return true;
-  }
-
-  /** Chunk ids for Listen clips count down from -1: her Speaker only numbers chunks 1, 2, 3, ... */
-  let listenChunkId = 0;
-
-  /** The newest Listen clip's window and the forms of its word, as echo words. One at a time. */
-  let listenWindow: { from: number; to: number; forms: Set<string> } | null = null;
-
-  /** True when his whole utterance is a form of the word she is saying, inside its window. */
-  function isListenEcho(text: string, speechStartAt: number | undefined): boolean {
-    const window = listenWindow;
-    if (window === null || speechStartAt === undefined) return false;
-    if (speechStartAt < window.from || speechStartAt > window.to) return false;
-    return window.forms.has(echoWords(text).join(" "));
-  }
-
-  async function sayWord(
-    shown: string,
-    voiceText: string,
-    heardAs: readonly string[] = [],
-  ): Promise<string | null> {
-    const backend = voiceBackend;
-    const { language } = deps.config.value;
-    if (backend === null || !backend.supports(language)) return null;
-    const { samples, sampleRate } = await backend.synthesize(voiceText, language);
-    if (samples.length === 0 || sampleRate <= 0) return null;
-    // The page plays this through the speakers the mic hears: note it as her own line, under an id
-    // her Speaker never uses, so no other line of hers is re-timed.
-    listenChunkId -= 1;
-    const chunkId = listenChunkId;
-    const durationMs = (samples.length / sampleRate) * 1000;
-    const startedAtMs = nowMs();
-    selfEchoDetector.recordSpokenText(shown, startedAtMs, chunkId, voiceText);
-    selfEchoDetector.notePlaybackStarted({ chunkId, startedAtMs, durationMs });
-    selfEcho.noteSent(chunkId, shown, durationMs, { alsoSaid: voiceText });
-    selfEcho.ack({ chunkId, startedAtMs, durationMs, phase: "started" });
-    // The same echo tail her lines get (both echo checks use 250 ms).
-    listenWindow = {
-      from: startedAtMs,
-      to: startedAtMs + durationMs + START_GRACE_MS,
-      forms: new Set(
-        [shown, voiceText, ...heardAs].map((form) => echoWords(form).join(" ")).filter(Boolean),
-      ),
-    };
-    return `data:audio/wav;base64,${wavFromPcm16le(floatToPcm16le(samples), sampleRate).toString("base64")}`;
   }
 
   function ackPlaybackStart(ack: VoicePlaybackAck): void {
@@ -1358,7 +819,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       bargeIn.speaking ||
       desktopDuplexChannel.isActive() ||
       (speakThisReply && speaker !== null && !speaker.quiet && !speaker.paused) ||
-      activeFillerEndMs > nowMs();
+      fillerPlayer.getActiveFillerEndMs() > nowMs();
     if (!activelySpeaking) return;
     if (desktopDuplexChannel.isActive() && !inDuplexStop) {
       inDuplexStop = true;
@@ -1766,10 +1227,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       setHasEmittedAudioForTurn: (on) => {
         hasEmittedAudioForTurn = on;
       },
-      getActiveFillerEndMs: () => activeFillerEndMs,
-      setActiveFillerEndMs: (ms) => {
-        activeFillerEndMs = ms;
-      },
+      getActiveFillerEndMs: fillerPlayer.getActiveFillerEndMs,
+      setActiveFillerEndMs: fillerPlayer.setActiveFillerEndMs,
       sendVoice,
       setLastBargeInSnapshot: (snap) => {
         lastBargeInSnapshot = snap;
@@ -1785,10 +1244,8 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       captureSpatialForTurn,
       clearCalledTimer: holdState.clearCalledTimer,
       reportListener: holdState.reportListener,
-      setPendingVadTrimmedAudio: (audio) => {
-        pendingVadTrimmedAudio = audio;
-      },
-      getPendingVadTrimmedAudio: () => pendingVadTrimmedAudio,
+      setPendingVadTrimmedAudio: pcmBuffer.setPendingVadTrimmedAudio,
+      getPendingVadTrimmedAudio: pcmBuffer.getPendingVadTrimmedAudio,
       handleUtterance,
       decrementRoutingUtterances: () => {
         routingUtterances = Math.max(0, routingUtterances - 1);
@@ -1958,68 +1415,29 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   function feedAudio(payload: unknown): void {
-    const extracted = extractAudioPayload(payload);
-    // A second of audio at most per message; anything larger is not from our capture code.
-    if (!listening || micMuted || !extracted || extracted.samples.length > extracted.sampleRate) {
-      return;
-    }
-    debugAudioBlocks += 1;
-    let mic16k = extracted.samples;
-    if (
-      extracted.sampleRate > REF_SAMPLE_RATE &&
-      extracted.sampleRate % REF_SAMPLE_RATE === 0
-    ) {
-      if (!activeDecimator || activeDecimator.inputSampleRate !== extracted.sampleRate) {
-        activeDecimator = new PolyphaseFirDecimator({
-          inputSampleRate: extracted.sampleRate,
-          outputSampleRate: REF_SAMPLE_RATE,
-        });
-      }
-      mic16k = activeDecimator.process(extracted.samples);
-    }
-    if (speakerPlaying) {
-      const refForAec3 =
-        activeAec3 && activeAec3RefRing && !legacyAec
-          ? activeAec3RefRing.pull(mic16k.length)
-          : null;
-      const refForSelfEcho = selfEchoDetector.consumePlaybackReference(mic16k.length);
-      const activeRef =
-        refForSelfEcho && refForSelfEcho.length > 0
-          ? refForSelfEcho
-          : refForAec3 && refForAec3.length > 0
-            ? refForAec3
-            : null;
-      const echoEval = activeRef ? selfEchoDetector.evaluateAcousticEcho(mic16k, activeRef) : null;
-      if (refForSelfEcho) scrubAudioBuffer(refForSelfEcho);
-      if (echoEval?.isSelfEcho) {
-        if (activeAec3 && refForAec3 && refForAec3.length > 0) {
-          const suppressedOut = activeAec3.process(mic16k, refForAec3);
-          scrubAudioBuffer(suppressedOut);
-        }
-        if (refForAec3) scrubAudioBuffer(refForAec3);
-        if (legacyAec && legacyRefRing) {
-          const legacyRef = legacyRefRing.pull(mic16k.length);
-          if (legacyRef) scrubAudioBuffer(legacyRef);
-        }
-        return;
-      }
-      if (activeAec3 && refForAec3 && refForAec3.length > 0) {
-        mic16k = activeAec3.process(mic16k, refForAec3);
-      }
-      if (refForAec3) scrubAudioBuffer(refForAec3);
-    }
-    const copy = mic16k.slice();
-    utteranceBus.sentinel.ingestAudioFrame(copy);
-    utterancePcmChunks.push(copy);
-    utterancePcmSamples += copy.length;
-    while (utterancePcmSamples > MAX_TONE_PCM_SAMPLES && utterancePcmChunks.length > 1) {
-      const dropped = utterancePcmChunks.shift();
-      if (dropped) {
-        utterancePcmSamples -= dropped.length;
-        scrubAudioBuffer(dropped);
-      }
-    }
-    listener?.feed(mic16k);
+    feedAudioFrame(
+      {
+        isListening: () => listening,
+        isMicMuted: () => micMuted,
+        isSpeakerPlaying: () => speakerPlaying,
+        incrementAudioBlocks: () => {
+          debugAudioBlocks += 1;
+        },
+        getActiveDecimator: () => activeDecimator,
+        setActiveDecimator: (dec) => {
+          activeDecimator = dec;
+        },
+        getActiveAec3: () => activeAec3,
+        getActiveAec3RefRing: () => activeAec3RefRing,
+        legacyAec,
+        legacyRefRing,
+        selfEchoDetector,
+        utteranceBus,
+        pcmBuffer,
+        getListener: () => listener,
+      },
+      payload,
+    );
   }
 
   async function processStreamingMicFrame(
@@ -2030,30 +1448,19 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       prefetchKindHint?: SpeculativePrefetchKind;
     } = {},
   ): Promise<StreamingVoiceMicStepResult | null> {
-    if (!listening || micMuted) return null;
-    if (!activeStreamingCascade) return null;
-    activeStreamingCascade.setHandsOff(deps.config.value.handsOff === true);
-    activeStreamingCascade.setLocked(deps.isScreenLocked?.() === true);
-    const step = await activeStreamingCascade.processMicFrame(samples, {
-      ...(options.vadProbability !== undefined ? { vadProbability: options.vadProbability } : {}),
-      ...(options.prefetchKindHint ? { prefetchKindHint: options.prefetchKindHint } : {}),
-    });
-    if (step.cleaned16k.length > 0) {
-      const copy = step.cleaned16k.slice();
-      utterancePcmChunks.push(copy);
-      utterancePcmSamples += copy.length;
-      while (utterancePcmSamples > MAX_TONE_PCM_SAMPLES && utterancePcmChunks.length > 1) {
-        const dropped = utterancePcmChunks.shift();
-        if (dropped) {
-          utterancePcmSamples -= dropped.length;
-          scrubAudioBuffer(dropped);
-        }
-      }
-    }
-    if (step.finalEvent?.text) {
-      await handleUtterance(step.finalEvent.text, Math.round(step.aecMs));
-    }
-    return step;
+    return runStreamingMicFrame(
+      {
+        isListening: () => listening,
+        isMicMuted: () => micMuted,
+        isHandsOff: () => deps.config.value.handsOff === true,
+        isScreenLocked: () => deps.isScreenLocked?.() === true,
+        getStreamingCascade: () => activeStreamingCascade,
+        pcmBuffer,
+        handleUtterance,
+      },
+      samples,
+      options,
+    );
   }
 
   function setSpeakerPlaying(speaking: boolean): void {
@@ -2213,34 +1620,18 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   async function releaseIdleMemory(): Promise<void> {
-    if (speaker && !speaker.quiet) return;
-    await speaker?.restIfQuiet().catch(() => undefined);
-    if (voiceBackend instanceof OnnxVoice || voiceBackend instanceof ExpressiveGpuTtsBackend) {
-      await OnnxVoice.disposeSharedEngines();
-    } else if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
-      await voiceBackend.yieldGpu();
-    }
+    await releaseVoiceIdleMemory(speaker, voiceBackend);
   }
 
   async function yieldForGame(): Promise<void> {
     gameModeActive = true;
     stopSpeaking({ suppressBargeIn: true });
-    if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
-      await voiceBackend.yieldGpu();
-    } else if (typeof voiceBackend?.yieldForGame === "function") {
-      await voiceBackend.yieldForGame().catch(() => undefined);
-    } else if (voiceBackend instanceof FullVoice) {
-      await voiceBackend.rest().catch(() => undefined);
-    }
+    await yieldVoiceForGame(voiceBackend);
   }
 
   async function resumeAfterGame(): Promise<void> {
     gameModeActive = false;
-    if (voiceBackend instanceof Qwen3StreamingTtsBackend) {
-      voiceBackend.resumeGpu();
-    } else if (typeof voiceBackend?.resumeAfterGame === "function") {
-      voiceBackend.resumeAfterGame();
-    }
+    resumeVoiceAfterGame(voiceBackend);
   }
 
   async function dispose(): Promise<void> {
@@ -2299,68 +1690,15 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   });
 
   function smartTurnStatus(): SmartTurnStatusView {
-    const speechCacheDir = join(modelsDir(), "speech");
-    const onnxOnDisk = resolveSmartTurnV3ModelPath({ cacheDir: speechCacheDir }) !== null;
-    const cascadeTel = activeStreamingCascade?.getSmartTurnTelemetry();
-    const detectorTel = activeEndpointDetector?.getTelemetry();
-    const primary =
-      cascadeTel && (cascadeTel.onnxSessionLoaded || cascadeTel.inferenceCount > (detectorTel?.inferenceCount ?? 0))
-        ? cascadeTel
-        : detectorTel;
-    if (primary) {
-      return {
-        modelId: primary.modelId,
-        revision: primary.revision,
-        spdxLicense: primary.spdxLicense,
-        onnxOnDisk,
-        onnxSessionLoaded: primary.onnxSessionLoaded,
-        activeSource: primary.activeSource,
-        p50CpuMs: primary.p50CpuMs,
-        p95CpuMs: primary.p95CpuMs,
-        lastInferenceMs: primary.lastInferenceMs,
-        inferenceCount: primary.inferenceCount,
-        completeThreshold: primary.completeThreshold,
-        hesitationThreshold: primary.hesitationThreshold,
-        holdNodEnabled: primary.holdNodEnabled,
-        holdNodTriggerMs: primary.holdNodTriggerMs,
-        holdEventsCount: primary.holdEventsCount,
-        commitCount: primary.commitCount,
-        lastDecision: primary.lastDecision,
-        lastProbability: primary.lastProbability,
-      };
-    }
-    return {
-      modelId: SMART_TURN_V3_PIN.hfRepo,
-      revision: SMART_TURN_V3_PIN.hfRevision,
-      spdxLicense: SMART_TURN_V3_PIN.spdxLicense,
-      onnxOnDisk,
-      onnxSessionLoaded: false,
-      activeSource: "prosody-lexical-fallback",
-      p50CpuMs: null,
-      p95CpuMs: null,
-      lastInferenceMs: null,
-      inferenceCount: 0,
-      completeThreshold: deps.config.value.voice.smartTurnThreshold ?? 0.65,
-      hesitationThreshold: 0.4,
-      holdNodEnabled: deps.config.value.voice.smartTurnHoldNod !== false,
-      holdNodTriggerMs: 600,
-      holdEventsCount: 0,
-      commitCount: 0,
-      lastDecision: null,
-      lastProbability: null,
-    };
+    return readSmartTurnStatus({
+      config: deps.config,
+      activeStreamingCascade,
+      activeEndpointDetector,
+    });
   }
 
   function configureSmartTurn(patch: SmartTurnConfigureRequest): SmartTurnStatusView {
-    if (typeof patch.completeThreshold === "number" && Number.isFinite(patch.completeThreshold)) {
-      activeEndpointDetector?.setCompleteThreshold(patch.completeThreshold);
-      activeStreamingCascade?.setSmartTurnThreshold(patch.completeThreshold);
-    }
-    if (typeof patch.holdNodEnabled === "boolean") {
-      activeEndpointDetector?.setHoldNodEnabled(patch.holdNodEnabled);
-      activeStreamingCascade?.setHoldNodEnabled(patch.holdNodEnabled);
-    }
-    return smartTurnStatus();
+    return applySmartTurnPatch(patch, activeEndpointDetector, activeStreamingCascade, smartTurnStatus);
   }
 
   return {
