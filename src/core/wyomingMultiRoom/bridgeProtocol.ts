@@ -249,10 +249,21 @@ export async function dispatchWyomingRoomTts(
     chunksSent += 1;
   }
 
-  await bound.writeEventAsync({
+  const stopped = await bound.writeEventAsync({
     type: "audio-stop",
     data: { roomId: target.roomId, satelliteId: target.satelliteId },
   });
+  if (!stopped) {
+    return {
+      delivered: false,
+      targetRoomId: target.roomId,
+      targetSatelliteId: target.satelliteId,
+      bytesSent: audioPcm.length,
+      chunksSent,
+      otherRoomsIsolated: true,
+      reason: "Socket closed or stalled before delivering audio-stop frame.",
+    };
+  }
 
   return {
     delivered: true,

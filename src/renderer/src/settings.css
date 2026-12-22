@@ -1006,7 +1006,8 @@ body[data-advanced="false"] .advanced-only {
 }
 
 #safe-mode-banner,
-#damaged-sealed-files-banner {
+#damaged-sealed-files-banner,
+#restore-mixed-state-banner {
   width: 100%;
   margin: 0 auto 14px;
   max-width: var(--page-max);
@@ -1023,7 +1024,8 @@ body[data-advanced="false"] .advanced-only {
 }
 
 #safe-mode-banner[hidden],
-#damaged-sealed-files-banner[hidden] {
+#damaged-sealed-files-banner[hidden],
+#restore-mixed-state-banner[hidden] {
   display: none;
 }
 

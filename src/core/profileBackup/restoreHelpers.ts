@@ -1,4 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { chmod, lstat, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -12,6 +13,7 @@ import { isRecoveryEnvelopeTarget } from "../keyRecovery.ts";
 import { isInside } from "../riskRules.ts";
 import { CONFIG_SEALED_FILE } from "../sealedConfig.ts";
 import { resolveLocalSecretBackend } from "../secrets.ts";
+import { withoutSecrets } from "../secrets.ts";
 import { PRE_RESTORE_BACKUPS_DIR } from "../snapshotVault.ts";
 import {
   assertNotSymlinkIfExists,
@@ -20,10 +22,15 @@ import {
   opensWith,
   readRegularFileBounded,
   requireNonEmptyPassphrase,
+  RESTORE_JOURNAL_FILE,
   writeAtomicPrivate,
 } from "./cryptoAndFiles.ts";
 import { resealBackupFiles, SQLITE_SIDECARS } from "./sqliteAndStaging.ts";
-import type { DecodedBackupFile, ProfileBackupCryptoOptions } from "./types.ts";
+import type {
+  DecodedBackupFile,
+  ProfileBackupCryptoOptions,
+  ProfileRestoreMixedStateWarning,
+} from "./types.ts";
 
 /**
  * What is left of the profile that was here once the backup's files are in place: every
@@ -422,4 +429,138 @@ export function isTransientRollbackError(error: unknown): boolean {
     }
   }
   return false;
+}
+
+const mixedRestoreWarningsByDir = new Map<string, ProfileRestoreMixedStateWarning>();
+
+const RESTORE_FAILED_JOURNAL_RE = /^restore-failed-(\d+)\.json$/;
+
+function sanitizeRestoreWarning(
+  warning: ProfileRestoreMixedStateWarning,
+): ProfileRestoreMixedStateWarning {
+  const safeFiles = [...new Set(warning.failedFiles.map((f) => basename(f)).filter(Boolean))].sort();
+  return {
+    detectedAt: warning.detectedAt,
+    reason: withoutSecrets(warning.reason).slice(0, 400),
+    failedFiles: safeFiles,
+    journalFile: warning.journalFile ? basename(warning.journalFile) : null,
+    recoveryCopiesDir: warning.recoveryCopiesDir ? basename(warning.recoveryCopiesDir) : null,
+  };
+}
+
+export function recordMixedRestoreWarningImpl(
+  targetDataDir: string,
+  warning: ProfileRestoreMixedStateWarning,
+): ProfileRestoreMixedStateWarning {
+  const safe = sanitizeRestoreWarning(warning);
+  mixedRestoreWarningsByDir.set(resolve(targetDataDir), safe);
+  return safe;
+}
+
+export function clearMixedRestoreWarningImpl(targetDataDir: string): void {
+  mixedRestoreWarningsByDir.delete(resolve(targetDataDir));
+}
+
+function parseFailedJournalWarning(
+  backupsRoot: string,
+  journalFile: string,
+): ProfileRestoreMixedStateWarning | null {
+  try {
+    const raw = readFileSync(join(backupsRoot, journalFile), "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const embedded = parsed["mixedWarning"];
+    if (embedded && typeof embedded === "object") {
+      const rec = embedded as Record<string, unknown>;
+      const detectedAt =
+        typeof rec["detectedAt"] === "string" ? rec["detectedAt"] : new Date(0).toISOString();
+      const reason =
+        typeof rec["reason"] === "string"
+          ? rec["reason"]
+          : "An interrupted profile restore could not finish rolling back.";
+      const failedFiles = Array.isArray(rec["failedFiles"])
+        ? rec["failedFiles"].filter((item): item is string => typeof item === "string")
+        : [];
+      return sanitizeRestoreWarning({
+        detectedAt,
+        reason,
+        failedFiles,
+        journalFile,
+        recoveryCopiesDir:
+          typeof parsed["snapshotDirName"] === "string" ? parsed["snapshotDirName"] : null,
+      });
+    }
+    const hadFiles = Array.isArray(parsed["hadFiles"])
+      ? parsed["hadFiles"].filter((item): item is string => typeof item === "string")
+      : [];
+    const restoreNames = Array.isArray(parsed["restoreNames"])
+      ? parsed["restoreNames"].filter((item): item is string => typeof item === "string")
+      : [];
+    const tsMatch = RESTORE_FAILED_JOURNAL_RE.exec(journalFile);
+    const detectedMs = tsMatch ? Number(tsMatch[1]) : 0;
+    return sanitizeRestoreWarning({
+      detectedAt: Number.isFinite(detectedMs) && detectedMs > 0
+        ? new Date(detectedMs).toISOString()
+        : new Date(0).toISOString(),
+      reason:
+        "An interrupted profile restore could not complete rollback. Your profile may contain a mix of old and new files.",
+      failedFiles: [...hadFiles, ...restoreNames],
+      journalFile,
+      recoveryCopiesDir:
+        typeof parsed["snapshotDirName"] === "string" ? parsed["snapshotDirName"] : null,
+    });
+  } catch {
+    return null;
+  }
+}
+
+export function readMixedRestoreWarningSyncImpl(
+  targetDataDir: string,
+): ProfileRestoreMixedStateWarning | null {
+  const key = resolve(targetDataDir);
+  const inMemory = mixedRestoreWarningsByDir.get(key);
+  if (inMemory) return inMemory;
+  const backupsRoot = join(key, PRE_RESTORE_BACKUPS_DIR);
+  if (!existsSync(backupsRoot)) return null;
+  try {
+    const names = readdirSync(backupsRoot);
+    const failedJournals = names
+      .filter((name) => RESTORE_FAILED_JOURNAL_RE.test(name))
+      .sort((a, b) => {
+        const ta = Number(RESTORE_FAILED_JOURNAL_RE.exec(a)?.[1] ?? "0");
+        const tb = Number(RESTORE_FAILED_JOURNAL_RE.exec(b)?.[1] ?? "0");
+        return tb - ta;
+      });
+    const latest = failedJournals[0];
+    if (latest) return parseFailedJournalWarning(backupsRoot, latest);
+    if (names.includes(RESTORE_JOURNAL_FILE)) {
+      return sanitizeRestoreWarning({
+        detectedAt: new Date().toISOString(),
+        reason:
+          "A previous profile restore was interrupted and has not finished rolling back yet. Your profile may contain a mix of old and new files.",
+        failedFiles: [],
+        journalFile: RESTORE_JOURNAL_FILE,
+        recoveryCopiesDir: null,
+      });
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+export async function persistMixedWarningInFailedJournal(
+  failedJournalPath: string,
+  rawJournal: Buffer,
+  warning: ProfileRestoreMixedStateWarning,
+): Promise<void> {
+  try {
+    const parsed = JSON.parse(rawJournal.toString("utf8")) as Record<string, unknown>;
+    const updated = {
+      ...parsed,
+      mixedWarning: sanitizeRestoreWarning(warning),
+    };
+    await writeAtomicPrivate(failedJournalPath, Buffer.from(JSON.stringify(updated, null, 2), "utf8"));
+  } catch {
+    // Keep the renamed restore-failed-<ts>.json intact even if annotation fails.
+  }
 }

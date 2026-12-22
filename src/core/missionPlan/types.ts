@@ -214,6 +214,14 @@ export interface DurableMission {
   runs?: number;
   /** Explicitly pinned at the PC to share ONLY this mission's thread with paired devices. */
   pinnedToDevices?: boolean;
+  /**
+   * Recorded when an idle/scheduled mission was paused automatically by "Hands off the controls"
+   * so disabling Hands-Off restores it cleanly without auto-resuming interrupted running steps.
+   */
+  pausedByHandsOff?: {
+    previousState: "planned" | "awaiting_approval";
+    pausedAt: string;
+  } | null;
   /** Checkpointed timeline of step progress, approvals, and user steering notes. */
   thread?: MissionThreadEntry[];
 }
@@ -307,6 +315,8 @@ export interface MissionDeps {
   ask(question: StepQuestion, signal: AbortSignal): Promise<{ allowed: boolean; by: AnsweredFrom }>;
   /** True while a game has the graphics card. */
   gameOn?(): boolean;
+  /** True while "Hands off the controls" is active (prevents scheduled missions from firing). */
+  handsOff?(): boolean;
   /** Current GPU utilization percentage (0-100) for `idle_gpu` wake triggers, or null. */
   gpuBusy?(): Promise<number | null>;
   /** Something the user should hear about: a mission finished, or stopped and why. */

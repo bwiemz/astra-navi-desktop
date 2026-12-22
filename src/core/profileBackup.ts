@@ -137,9 +137,13 @@ import {
 } from "./profileBackup/cryptoAndFiles.ts";
 import {
   assertKeptAsSealedImpl,
+  clearMixedRestoreWarningImpl,
   isTransientRollbackError,
+  persistMixedWarningInFailedJournal,
   preflightRestoreTargetDirImpl,
   prepareLockedRecoveryImportImpl,
+  readMixedRestoreWarningSyncImpl,
+  recordMixedRestoreWarningImpl,
   selfCheckedRestoreNotesImpl,
   staleStateFilesImpl,
 } from "./profileBackup/restoreHelpers.ts";
@@ -158,11 +162,27 @@ import type {
   DecodedBackupFile,
   ProfileBackupCryptoOptions,
   ProfileBackupSummary,
+  ProfileRestoreMixedStateWarning,
   ProfileRestoreResult,
   RestoreJournal,
 } from "./profileBackup/types.ts";
 
-export type { ProfileBackupCryptoOptions, ProfileBackupSummary, ProfileRestoreResult };
+export type {
+  ProfileBackupCryptoOptions,
+  ProfileBackupSummary,
+  ProfileRestoreMixedStateWarning,
+  ProfileRestoreResult,
+};
+
+/**
+ * Returns the latest persisted or live mixed-restore warning for `targetDataDir`, or `null`
+ * when no interrupted/partial restore rollback defect is present. Performs zero writes.
+ */
+export function getLastMixedRestoreWarning(
+  targetDataDir: string,
+): ProfileRestoreMixedStateWarning | null {
+  return readMixedRestoreWarningSyncImpl(targetDataDir);
+}
 export {
   ANLIFE_EXTENSION,
   ANLIFE_SCHEMA_VERSION,
@@ -1268,7 +1288,16 @@ export async function importProfileBackup(
       }
     }
     if (notPutBack.size > 0) {
-      throw new ProfileRestoreRollbackError(error, [...notPutBack].sort(), copiesIn);
+      const sortedNotPutBack = [...notPutBack].sort();
+      recordMixedRestoreWarningImpl(targetDataDir, {
+        detectedAt: new Date().toISOString(),
+        reason:
+          "Profile restore failed and some files could not be rolled back cleanly. Your profile may contain a mix of old and new files.",
+        failedFiles: sortedNotPutBack,
+        journalFile: journalPath ? basename(journalPath) : null,
+        recoveryCopiesDir: copiesIn[0] ? basename(copiesIn[0]) : null,
+      });
+      throw new ProfileRestoreRollbackError(error, sortedNotPutBack, copiesIn);
     }
     throw error;
   }
@@ -1303,6 +1332,8 @@ export async function recoverInterruptedProfileRestore(
   let realTargetDir: string;
   const restoredFiles: string[] = [];
   const removedFiles: string[] = [];
+  const failedFiles: string[] = [];
+  let activeSnapshotDirName: string | null = null;
   let recoveredAny = false;
   let phase2Started = false;
 
@@ -1316,6 +1347,7 @@ export async function recoverInterruptedProfileRestore(
 
     for (const dirName of entries) {
       if (!/^r-[0-9a-f]{32}$/.test(dirName)) continue;
+      activeSnapshotDirName = dirName;
       const snapshotDir = join(backupsRoot, dirName);
       const dirStat = await lstat(snapshotDir).catch(() => null);
       if (!dirStat?.isDirectory() || dirStat.isSymbolicLink()) {
@@ -1340,86 +1372,125 @@ export async function recoverInterruptedProfileRestore(
       const stagedRemovals: Array<{ name: string; dest: string }> = [];
 
       for (const name of journal.staleUnderDataKey) {
-        const dest = resolve(realTargetDir, name);
-        if (!isInside(dest, realTargetDir)) {
-          throw new Error(`Unsafe restore rollback path "${name}".`);
-        }
-        const from = join(
-          snapshotDir,
-          journal.sealedCopies ? `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}` : name,
-        );
-        const fromStat = await lstat(from).catch(() => null);
-        if (!fromStat?.isFile() || fromStat.isSymbolicLink()) {
-          throw new Error(`Missing or invalid restore rollback copy for "${name}".`);
-        }
-        await assertNotSymlinkIfExists(dest, "restore rollback destination");
-        const bytes = await readRegularFileBounded(
-          from,
-          MAX_SINGLE_FILE_BYTES,
-          "restore rollback copy",
-        );
-        stagedWrites.push({ name, dest, bytes });
-      }
-
-      for (const name of journal.hadFiles) {
-        const dest = resolve(realTargetDir, name);
-        if (!isInside(dest, realTargetDir)) {
-          throw new Error(`Unsafe restore rollback path "${name}".`);
-        }
-        await assertNotSymlinkIfExists(dest, "restore rollback destination");
-        let bytes: Buffer;
-        if (journal.sealedCopies && enc) {
-          const copyName = staleUnopenedSet.has(name) ? `${name}.unopened` : name;
-          const opened = await readPreRestoreBackupFile(enc, snapshotDir, copyName);
-          bytes = staleSealedSet.has(name)
-            ? Buffer.from(JSON.stringify(enc.seal(opened, name)), "utf8")
-            : opened;
-        } else {
-          bytes = await readRegularFileBounded(
-            join(snapshotDir, name),
+        try {
+          const dest = resolve(realTargetDir, name);
+          if (!isInside(dest, realTargetDir)) {
+            throw new Error(`Unsafe restore rollback path "${name}".`);
+          }
+          const from = join(
+            snapshotDir,
+            journal.sealedCopies ? `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}` : name,
+          );
+          const fromStat = await lstat(from).catch(() => null);
+          if (!fromStat?.isFile() || fromStat.isSymbolicLink()) {
+            throw new Error(`Missing or invalid restore rollback copy for "${name}".`);
+          }
+          await assertNotSymlinkIfExists(dest, "restore rollback destination");
+          const bytes = await readRegularFileBounded(
+            from,
             MAX_SINGLE_FILE_BYTES,
             "restore rollback copy",
           );
+          stagedWrites.push({ name, dest, bytes });
+        } catch (fileErr) {
+          failedFiles.push(name);
+          throw fileErr;
         }
-        stagedWrites.push({ name, dest, bytes });
+      }
+
+      for (const name of journal.hadFiles) {
+        try {
+          const dest = resolve(realTargetDir, name);
+          if (!isInside(dest, realTargetDir)) {
+            throw new Error(`Unsafe restore rollback path "${name}".`);
+          }
+          await assertNotSymlinkIfExists(dest, "restore rollback destination");
+          let bytes: Buffer;
+          if (journal.sealedCopies && enc) {
+            const copyName = staleUnopenedSet.has(name) ? `${name}.unopened` : name;
+            const opened = await readPreRestoreBackupFile(enc, snapshotDir, copyName);
+            bytes = staleSealedSet.has(name)
+              ? Buffer.from(JSON.stringify(enc.seal(opened, name)), "utf8")
+              : opened;
+          } else {
+            bytes = await readRegularFileBounded(
+              join(snapshotDir, name),
+              MAX_SINGLE_FILE_BYTES,
+              "restore rollback copy",
+            );
+          }
+          stagedWrites.push({ name, dest, bytes });
+        } catch (fileErr) {
+          failedFiles.push(name);
+          throw fileErr;
+        }
       }
 
       for (const name of journal.restoreNames) {
         if (hadSet.has(name)) continue;
-        const dest = resolve(realTargetDir, name);
-        if (!isInside(dest, realTargetDir)) {
-          throw new Error(`Unsafe restore rollback path "${name}".`);
+        try {
+          const dest = resolve(realTargetDir, name);
+          if (!isInside(dest, realTargetDir)) {
+            throw new Error(`Unsafe restore rollback path "${name}".`);
+          }
+          await assertNotSymlinkIfExists(dest, "restore rollback removal");
+          stagedRemovals.push({ name, dest });
+        } catch (fileErr) {
+          failedFiles.push(name);
+          throw fileErr;
         }
-        await assertNotSymlinkIfExists(dest, "restore rollback removal");
-        stagedRemovals.push({ name, dest });
       }
 
       // Phase 2: commit atomically only after every preflight check and read succeeded.
       phase2Started = true;
       for (const item of stagedWrites) {
-        await writeAtomicPrivate(item.dest, item.bytes);
-        restoredFiles.push(item.name);
+        try {
+          await writeAtomicPrivate(item.dest, item.bytes);
+          restoredFiles.push(item.name);
+        } catch (fileErr) {
+          failedFiles.push(item.name);
+          throw fileErr;
+        }
       }
 
       for (const item of stagedRemovals) {
-        const st = await lstat(item.dest).catch(() => null);
-        if (st) {
-          await rm(item.dest, { force: true });
-          removedFiles.push(item.name);
+        try {
+          const st = await lstat(item.dest).catch(() => null);
+          if (st) {
+            await rm(item.dest, { force: true });
+            removedFiles.push(item.name);
+          }
+        } catch (fileErr) {
+          failedFiles.push(item.name);
+          throw fileErr;
         }
       }
 
       await rm(journalPath, { force: true });
+      clearMixedRestoreWarningImpl(targetDataDir);
       recoveredAny = true;
     }
   } catch (error) {
     // Retain the journal on transient I/O errors (or mid-commit failure while snapshot copies
     // remain intact) so the next startup retries cleanly. Only permanent Phase 1 defects move
     // the journal aside to avoid replay loops.
+    const errText = error instanceof Error ? error.message : String(error);
+    let journalFileName: string | null = RESTORE_JOURNAL_FILE;
+    let failedJournalPath: string | null = null;
     if (!isTransientRollbackError(error) && !phase2Started) {
-      await rename(journalPath, join(backupsRoot, `restore-failed-${Date.now()}.json`)).catch(
-        () => undefined,
-      );
+      journalFileName = `restore-failed-${Date.now()}.json`;
+      failedJournalPath = join(backupsRoot, journalFileName);
+      await rename(journalPath, failedJournalPath).catch(() => undefined);
+    }
+    const warning = recordMixedRestoreWarningImpl(targetDataDir, {
+      detectedAt: new Date().toISOString(),
+      reason: `Interrupted profile restore could not finish rolling back (${errText}). Your profile may contain a mix of old and new files.`,
+      failedFiles,
+      journalFile: journalFileName,
+      recoveryCopiesDir: activeSnapshotDirName,
+    });
+    if (failedJournalPath) {
+      await persistMixedWarningInFailedJournal(failedJournalPath, rawJournal, warning);
     }
     throw error;
   }

@@ -71,6 +71,8 @@ export interface ToolHost {
   noteOutsideText(): void;
   /** Records output from a local read-only shell command (`ls`, `pwd`, etc.) without marking external taint. */
   noteReadOnlyShellOutput?(): void;
+  /** Records a read of a plain-text file inside the user's own workspace without marking external web/outside taint. */
+  noteWorkspaceRead?(): void;
   /**
    * Hands over what the tool read word for word (a compiler's, an IDE's or a test runner's
    * errors) for the card under her reply (8B-3b). It adds to `noteOutsideText` and never stands

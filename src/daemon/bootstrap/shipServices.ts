@@ -519,6 +519,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
     proposeRecovery: (ctx, signal) => deps.proposeHybridMissionRecovery(ctx, signal),
     ask: (question, signal) => approvalDesk.ask(question, signal),
     gameOn: () => (gameWatch?.current()?.game ?? null) !== null,
+    handsOff: () => config.value.handsOff === true,
     gpuBusy: gpuUtilization,
     onChanged: (pinned) => {
       deps.getReach()?.updatePinnedMission(pinned);

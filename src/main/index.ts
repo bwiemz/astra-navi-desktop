@@ -1746,14 +1746,17 @@ async function setHandsOff(off: boolean): Promise<void> {
   await daemon?.getTacticalOfficer()?.syncGates().catch(() => undefined);
   sendPresence();
   rebuildTrayMenu();
-  if (!off) return;
+  if (!off) {
+    await daemon?.getMissionBoard()?.resumeHandsOffPaused().catch(() => undefined);
+    return;
+  }
   interruptBrain();
   await daemon?.getGuidedCoach()?.stop().catch(() => undefined);
   await daemon?.getResearch()?.stopAll();
   await daemon?.getMissions()?.stopAll();
   await daemon
     ?.getMissionBoard()
-    ?.pauseAll('Paused because "Hands off the controls" was enabled.')
+    ?.pauseAll('Paused because "Hands off the controls" was enabled.', { byHandsOff: true })
     .catch(() => undefined);
   if (killWf) await killWf;
   await daemon?.getWorkspaceManager()?.cleanupAllWorktrees("handsOff").catch(() => undefined);

@@ -341,6 +341,14 @@ export interface SettingsView {
   onboardingComplete: boolean;
   /** Non-essential sealed files quarantined on startup because they could not be opened. */
   damagedSealedFiles?: string[];
+  /** Structured warning when an interrupted profile restore could not finish rolling back. */
+  restoreMixedStateWarning?: {
+    readonly detectedAt: string;
+    readonly reason: string;
+    readonly failedFiles: string[];
+    readonly journalFile: string | null;
+    readonly recoveryCopiesDir: string | null;
+  } | null;
   /** Whether Advanced power-user controls are shown in Settings. */
   advancedSettings: boolean;
   windowMode: "floating" | "solid-docked";

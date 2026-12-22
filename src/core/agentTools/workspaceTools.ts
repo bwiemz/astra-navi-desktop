@@ -318,7 +318,11 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
           if (data.subarray(0, 4096).includes(0)) {
             return `${path} is not a text file (${info.size} bytes). Use run_command with a tool that understands it.`;
           }
-          host.noteOutsideText();
+          if (classification === "workspace" && host.noteWorkspaceRead) {
+            host.noteWorkspaceRead();
+          } else {
+            host.noteOutsideText();
+          }
           const text = clip(data.toString("utf8"), MAX_FILE_CHARS);
           host.recordAuditEvent?.({
             taskId: policy.taskId ?? "default",
