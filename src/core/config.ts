@@ -730,6 +730,8 @@ export const ConfigSchema = z.object({
       stationFederation: z.boolean().default(false),
     })
     .prefault({}),
+  /** One-time migration marker for checking pre-existing `tier10.microSandbox` availability. */
+  microSandboxChecked: z.boolean().default(false),
   /** Wave 2 (`v1.2`) opt-in management settings: empty & disabled by default for v1.0/v1.1 parity. */
   wave2: z
     .object({
@@ -1402,6 +1404,38 @@ export const ConfigSchema = z.object({
       dodgeThresholdTtcMs: z.number().finite().min(30).max(500).default(240),
     })
     .prefault({}),
+  /** Persisted Compute & Sentinel quant profile, audio runtime tier, BYO endpoints, and license consents. */
+  computeAudio: z
+    .object({
+      preferredQuant: z.enum(["Q4_K_M", "MXFP4", "NVFP4"]).default("Q4_K_M"),
+      experimentalFp4OptIn: z.boolean().default(false),
+      audioTier: z
+        .enum([
+          "apache2_mit_default",
+          "kyutai_unmute_moshi",
+          "vllm_omni_lan",
+          "sglang_llada_lan",
+          "audio2face_3d_byo",
+        ])
+        .default("apache2_mit_default"),
+      byoEndpoints: z
+        .object({
+          kyutaiMoshiUrl: z.string().max(300).default(""),
+          vllmOmniUrl: z.string().max(300).default(""),
+          sglangLladaUrl: z.string().max(300).default(""),
+          audio2Face3dUrl: z.string().max(300).default(""),
+        })
+        .prefault({}),
+      consents: z
+        .object({
+          ccBy40Accepted: z.boolean().default(false),
+          ccBy40AcceptedAtIso: z.string().nullable().default(null),
+          nvidiaOpenModelAccepted: z.boolean().default(false),
+          nvidiaOpenModelAcceptedAtIso: z.string().nullable().default(null),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
@@ -1703,6 +1737,20 @@ export class ConfigStore {
     if (this.current.offline.autoDetectDefaultOff !== true) {
       await this.update({
         offline: { ...this.current.offline, autoDetect: false, autoDetectDefaultOff: true },
+      });
+    }
+    // ONE-TIME: turn off previously enabled microSandbox on non-Linux hosts or Linux hosts
+    // lacking rootless bubblewrap (bwrap) so existing configs do not block every command.
+    if (
+      this.current.tier10.microSandbox === true &&
+      this.current.microSandboxChecked !== true
+    ) {
+      const bwrapOk =
+        process.platform === "linux" &&
+        (await (await import("./dryRun.ts")).defaultProbeBwrapIsolation());
+      await this.update({
+        microSandboxChecked: true,
+        ...(bwrapOk ? {} : { tier10: { ...this.current.tier10, microSandbox: false } }),
       });
     }
     // ONE-TIME: retired Claude 4.5 model IDs in pre-existing configs upgrade once to 4.6.

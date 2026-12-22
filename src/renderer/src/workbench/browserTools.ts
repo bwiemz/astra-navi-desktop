@@ -170,6 +170,7 @@ export function renderWorkbenchBrowserToolsPanel(
   const confirmCb = document.createElement("input");
   confirmCb.type = "checkbox";
   confirmCb.id = "webmcp-captain-confirm-reset";
+  confirmCb.setAttribute("aria-label", "Captain confirms resetting WebMCP kill-switch");
   confirmLabel.append(confirmCb, el("span", "muted", "Captain confirms reset"));
 
   const resetBtn = el("button", "btn-primary", "Reset Kill-Switch");

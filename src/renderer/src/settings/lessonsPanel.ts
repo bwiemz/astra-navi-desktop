@@ -131,6 +131,7 @@ function stepField(
   input.className = className;
   input.maxLength = max;
   input.placeholder = placeholder;
+  input.setAttribute("aria-label", placeholder || "Lesson text");
   input.value = value;
   input.addEventListener("input", () => onChange(input.value));
   input.addEventListener("change", () => onChange(input.value));

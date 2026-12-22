@@ -303,7 +303,9 @@ export function wireEmbeddedDaemonRuntimeCallbacks(deps: {
       return {
         yielded: true,
         mode: req.mode,
-        freedVramBytes: Math.max(req.targetVramSavedBytes, 512 * 1024 * 1024),
+        // Renderer yield currently hides the WebGL canvas and clears caches without
+        // a cross-process GPU VRAM measurement; never fabricate 512 MiB freed.
+        freedVramBytes: 0,
       };
     },
     onStageRestore: () => {

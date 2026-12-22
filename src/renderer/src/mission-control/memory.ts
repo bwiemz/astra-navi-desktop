@@ -45,6 +45,7 @@ export function renderMemoryPanel(
   searchInput.value = searchText;
 
   const kindSelect = document.createElement("select");
+  kindSelect.setAttribute("aria-label", "Filter memories by kind");
   for (const opt of [
     "all",
     "pinned-only",
@@ -64,6 +65,7 @@ export function renderMemoryPanel(
   }
 
   const newKind = document.createElement("select");
+  newKind.setAttribute("aria-label", "New memory kind");
   for (const k of ["fact", "preference", "profile", "project", "episode"] as const) {
     const o = document.createElement("option");
     o.value = k;
@@ -186,6 +188,7 @@ export function renderMemoryPanel(
         editBtn.addEventListener("click", () => {
           const input = document.createElement("textarea");
           input.rows = 2;
+          input.setAttribute("aria-label", "Edit memory text");
           input.style.width = "100%";
           input.value = mem.text;
           const saveBtn = el("button", "btn-ok", "Save");

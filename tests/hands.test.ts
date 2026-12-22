@@ -1112,7 +1112,10 @@ describe("keys as she writes them", () => {
     ["+", ["="]],
     ["", []],
     ["   ", []],
-    ["ctrl++", ["ctrl"]],
+    ["ctrl++", ["ctrl", "plus"]],
+    ["ctrl+shift++", ["ctrl", "shift", "plus"]],
+    ["ctrl+-", ["ctrl", "minus"]],
+    ["ctrl+/", ["ctrl", "slash"]],
   ])("%j", (written, keys) => {
     expect(parseKeys(written)).toEqual(keys);
   });

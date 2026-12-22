@@ -1,11 +1,22 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
-import { connect, isIP } from "node:net";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { isIP } from "node:net";
+import { isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import {
+  decodeNativeMessages,
+  defaultDomBridgeSocketPath,
+  detectNativeBrowserDomHost,
+  discoverDomBridgeEndpoints,
+  encodeNativeMessage,
+  NATIVE_HOST_NAME as TRANSPORT_NATIVE_HOST_NAME,
+  nativeBrowserDomManifestPaths,
+  sendNativeBridgeSocketRequest,
+  windowsDomBridgePipeRegistryDir,
+  type NativeBrowserBridgeRequest,
+  type NativeBrowserBridgeResponse,
+} from "./semanticBridgeTransport.ts";
 import { CoActHybridRouter } from "./coactRouter.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import type { IdeBridgeServer, IdeDiagnostic } from "./ideBridge.ts";
@@ -600,39 +611,20 @@ export class EditorLspBridge implements SemanticBridgeProvider<
 
 // ---------- 3. Browser Native Messaging DOM Bridge ----------
 
-const MAX_NATIVE_MSG_BYTES = 1024 * 1024;
+export {
+  decodeNativeMessages,
+  defaultDomBridgeSocketPath,
+  detectNativeBrowserDomHost,
+  discoverDomBridgeEndpoints,
+  encodeNativeMessage,
+  nativeBrowserDomManifestPaths,
+  sendNativeBridgeSocketRequest,
+  windowsDomBridgePipeRegistryDir,
+  type NativeBrowserBridgeRequest,
+  type NativeBrowserBridgeResponse,
+};
 
-/** Encodes a Chrome/Firefox Native Messaging 32-bit LE length-prefixed JSON payload. */
-export function encodeNativeMessage(payload: unknown): Buffer {
-  const json = Buffer.from(JSON.stringify(payload), "utf8");
-  if (json.length > MAX_NATIVE_MSG_BYTES) {
-    throw new Error("Native messaging payload exceeded 1 MiB limit.");
-  }
-  const lenBuf = Buffer.alloc(4);
-  lenBuf.writeUInt32LE(json.length, 0);
-  return Buffer.concat([lenBuf, json]);
-}
-
-/** Decodes complete Native Messaging frames, returning remaining partial bytes. */
-export function decodeNativeMessages(buffer: Buffer): { messages: unknown[]; rest: Buffer } {
-  const messages: unknown[] = [];
-  let offset = 0;
-  while (offset + 4 <= buffer.length) {
-    const len = buffer.readUInt32LE(offset);
-    if (len > MAX_NATIVE_MSG_BYTES) {
-      return { messages, rest: Buffer.alloc(0) };
-    }
-    if (offset + 4 + len > buffer.length) break;
-    const raw = buffer.subarray(offset + 4, offset + 4 + len).toString("utf8");
-    offset += 4 + len;
-    try {
-      messages.push(JSON.parse(raw) as unknown);
-    } catch {
-      // skip invalid JSON
-    }
-  }
-  return { messages, rest: buffer.subarray(offset) };
-}
+export const NATIVE_HOST_NAME = TRANSPORT_NATIVE_HOST_NAME;
 
 /** Strict origin allowlist enforcing Spec §4.1 before reading browser DOM state. */
 export function isBrowserOriginAllowed(rawUrl: string, allowlist: readonly string[]): boolean {
@@ -667,8 +659,6 @@ export function isBrowserOriginAllowed(rawUrl: string, allowlist: readonly strin
   }
   return true;
 }
-
-export const NATIVE_HOST_NAME = "app.astranavi.dom_bridge";
 
 export const INTERACTIVE_BROWSER_ACTIONS = ["click", "fill", "navigate"] as const;
 export type InteractiveBrowserAction = (typeof INTERACTIVE_BROWSER_ACTIONS)[number];
@@ -775,36 +765,6 @@ export interface BrowserInteractiveActionResult {
   detail?: string;
 }
 
-export interface NativeBrowserBridgeRequest {
-  id: string;
-  action:
-    | "read-page"
-    | "ping"
-    | "webmcp-discover"
-    | "webmcp-invoke"
-    | InteractiveBrowserAction;
-  url?: string;
-  targetUrl?: string;
-  selector?: string;
-  text?: string;
-  backgroundTab?: boolean;
-  active?: boolean;
-  tabId?: number;
-  frameId?: number;
-  expectedOrigin?: string;
-  documentSessionNonce?: string;
-  toolName?: string;
-  arguments?: Record<string, unknown>;
-}
-
-export interface NativeBrowserBridgeResponse {
-  ok: boolean;
-  data?: BrowserDomState | Record<string, unknown> | null;
-  detail?: string;
-  error?: string;
-  errorCode?: string;
-}
-
 function tagBrowserDomState(page: BrowserDomState): TaggedBrowserDomState {
   return {
     ...page,
@@ -904,105 +864,6 @@ export class BrowserDomBridge {
     });
     return attachNonEnumerableOutsideTextProvenance(page);
   }
-}
-
-/**
- * Returns the standard cross-platform Chrome/Chromium/Brave/Edge/Firefox native messaging
- * host manifest paths where `app.astranavi.dom_bridge` is registered (`browser-bridge/install-host.mjs`).
- */
-export function nativeBrowserDomManifestPaths(options: {
-  platform?: NodeJS.Platform;
-  homeDir?: string;
-  configHome?: string;
-  localAppData?: string;
-} = {}): string[] {
-  const platform = options.platform ?? process.platform;
-  const home = options.homeDir ?? homedir();
-  if (platform === "win32") {
-    const localAppData =
-      options.localAppData ?? process.env["LOCALAPPDATA"] ?? join(home, "AppData", "Local");
-    const manifestDir = join(localAppData, "AstraNavi", "BrowserBridge");
-    return [
-      join(manifestDir, `${NATIVE_HOST_NAME}.chrome.json`),
-      join(manifestDir, `${NATIVE_HOST_NAME}.firefox.json`),
-    ];
-  }
-  if (platform === "darwin") {
-    const lib = join(home, "Library", "Application Support");
-    return [
-      join(lib, "Google", "Chrome", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
-      join(lib, "Chromium", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
-      join(lib, "BraveSoftware", "Brave-Browser", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
-      join(lib, "Microsoft Edge", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
-      join(lib, "Mozilla", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
-    ];
-  }
-  const configHome = options.configHome ?? process.env["XDG_CONFIG_HOME"] ?? join(home, ".config");
-  return [
-    join(configHome, "google-chrome", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
-    join(configHome, "chromium", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
-    join(configHome, "BraveSoftware", "Brave-Browser", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
-    join(configHome, "microsoft-edge", "NativeMessagingHosts", `${NATIVE_HOST_NAME}.json`),
-    join(home, ".mozilla", "native-messaging-hosts", `${NATIVE_HOST_NAME}.json`),
-  ];
-}
-
-/**
- * Detects whether the `app.astranavi.dom_bridge` native messaging host is registered on disk
- * (or its runtime socket already exists) without ever throwing when uninstalled.
- */
-export function detectNativeBrowserDomHost(options: {
-  platform?: NodeJS.Platform;
-  homeDir?: string;
-  configHome?: string;
-  localAppData?: string;
-  socketPath?: string;
-} = {}): { registered: boolean; manifestPaths: string[]; socketPresent: boolean } {
-  const platform = options.platform ?? process.platform;
-  const candidates = nativeBrowserDomManifestPaths(options);
-  const found: string[] = [];
-  for (const path of candidates) {
-    try {
-      if (existsSync(path)) found.push(path);
-    } catch {
-      // ignore permission/probe errors
-    }
-  }
-  let socketPresent = false;
-  if (platform !== "win32") {
-    const sock = options.socketPath ?? defaultDomBridgeSocketPath(platform);
-    try {
-      socketPresent = existsSync(sock);
-    } catch {
-      socketPresent = false;
-    }
-  }
-  return {
-    registered: found.length > 0 || socketPresent,
-    manifestPaths: found,
-    socketPresent,
-  };
-}
-
-/**
- * Where the browser's native-messaging host listens: a socket, never under the data folder.
- * It is `$XDG_RUNTIME_DIR/astra-navi/dom-bridge.sock` where the session has a runtime folder
- * (Linux), else in the user's cache folder (`~/Library/Caches/astra-navi` on macOS,
- * `$XDG_CACHE_HOME/astra-navi` or `~/.cache/astra-navi` elsewhere); a named pipe on Windows.
- * `browser-bridge/native-host.mjs` works out the same path: keep the two alike.
- */
-export function defaultDomBridgeSocketPath(platform = process.platform): string {
-  const override = process.env["ASTRA_NAVI_DOM_SOCKET"];
-  if (override) return override;
-  if (platform === "win32") return "\\\\.\\pipe\\astra-navi-dom-bridge";
-  const runtime = process.env["XDG_RUNTIME_DIR"];
-  if (runtime && isAbsolute(runtime)) return join(runtime, "astra-navi", "dom-bridge.sock");
-  if (platform === "darwin") {
-    return join(homedir(), "Library", "Caches", "astra-navi", "dom-bridge.sock");
-  }
-  const cache = process.env["XDG_CACHE_HOME"];
-  const base = cache && isAbsolute(cache) ? cache : join(homedir(), ".cache");
-  return join(base, "astra-navi", "dom-bridge.sock");
 }
 
 /**
@@ -1118,63 +979,8 @@ export class NativeBrowserDomClient {
   private sendNativeRequestRaw(
     req: NativeBrowserBridgeRequest,
   ): Promise<NativeBrowserBridgeResponse> {
-    if (this.transport) {
-      return this.transport(req);
-    }
-    return new Promise((resolve, reject) => {
-      const targetSocket = this.socketPath();
-      const socket = connect(targetSocket);
-      let recv = Buffer.alloc(0);
-      let settled = false;
-
-      const finish = (err: Error | null, value: NativeBrowserBridgeResponse | null): void => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        socket.destroy();
-        if (err) reject(err);
-        else resolve(value ?? { ok: false, error: "Empty browser bridge response." });
-      };
-
-      const timer = setTimeout(
-        () => finish(new Error(`Browser DOM bridge timed out waiting for ${NATIVE_HOST_NAME}.`), null),
-        this.timeoutMs,
-      );
-
-      socket.on("connect", () => {
-        socket.write(encodeNativeMessage(req));
-      });
-      socket.on("data", (chunk: Buffer) => {
-        const combined = Buffer.concat([recv, chunk]);
-        const decoded = decodeNativeMessages(combined);
-        recv = Buffer.from(decoded.rest);
-        for (const msg of decoded.messages) {
-          if (typeof msg !== "object" || msg === null) continue;
-          const record = msg as Record<string, unknown>;
-          if (record["id"] !== req.id) continue;
-          if (record["ok"] !== true) {
-            finish(null, {
-              ok: false,
-              error: String(record["error"] ?? "Browser DOM bridge failed."),
-              ...(typeof record["errorCode"] === "string"
-                ? { errorCode: record["errorCode"] }
-                : {}),
-            });
-            return;
-          }
-          const data = record["data"] as BrowserDomState | Record<string, unknown> | undefined;
-          const detail = typeof record["detail"] === "string" ? record["detail"] : undefined;
-          finish(null, {
-            ok: true,
-            data: data ?? null,
-            ...(detail ? { detail } : {}),
-          });
-          return;
-        }
-      });
-      socket.on("error", (err) => finish(err, null));
-      socket.on("end", () => finish(new Error("Browser DOM bridge disconnected before replying."), null));
-    });
+    if (this.transport) return this.transport(req);
+    return sendNativeBridgeSocketRequest(this.socketPath(), req, this.timeoutMs);
   }
 
   private async sendNativeRequest(

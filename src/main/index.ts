@@ -1210,9 +1210,9 @@ function rescueOffscreenWindow(): void {
 
 async function restartInSafeMode(): Promise<void> {
   await daemon?.getStartupGuard()?.requestSafeModeNextBoot("tray");
-  quitting = true;
-  app.relaunch();
-  app.exit(0);
+  relaunchCleanly(() => {
+    quitting = true;
+  });
 }
 
 function applyStageOptions(options?: { preserveFocus?: boolean }): void {
@@ -1507,6 +1507,9 @@ const { rebuildTrayMenu, createTray } = createDesktopTrayController({
   workbench,
   getMainWindow: () => mainWindow,
   getDaemon: () => daemon,
+  newConversation: async () => {
+    await attachedClient?.newConversation();
+  },
   getLiveSubtitlesController: () => aux.liveSubtitlesController,
   getClickThrough: () => clickThrough,
   showWindow,

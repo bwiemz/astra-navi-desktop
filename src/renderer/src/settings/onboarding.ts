@@ -23,6 +23,100 @@ let wizardDismissed = false;
 let activePreviewAudio: HTMLAudioElement | null = null;
 let latestDownloadStatus: ModelDownloadStatusView | null = null;
 let latestTwoStageSnapshot: TwoStageOnboardingSnapshot | null = null;
+let previousWizardFocus: HTMLElement | null = null;
+let wizardTrapInstalled = false;
+const inertBackgroundState = new Map<HTMLElement, { ariaHidden: string | null; inert: boolean }>();
+
+function getWizardFocusable(dialog: HTMLElement): HTMLElement[] {
+  if (typeof dialog.querySelectorAll !== "function") return [];
+  const candidates = Array.from(
+    dialog.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+    ),
+  );
+  return candidates.filter(
+    (el) => !el.hidden && (typeof el.closest !== "function" || el.closest("[hidden]") === null),
+  );
+}
+
+function setWizardBackgroundInert(dialog: HTMLElement, makeInert: boolean): void {
+  const parent = dialog.parentElement;
+  if (!parent || !parent.children) return;
+  if (makeInert) {
+    for (const child of Array.from(parent.children)) {
+      if (child === dialog || (typeof HTMLElement === "function" && !(child instanceof HTMLElement))) {
+        continue;
+      }
+      if (child.tagName === "SCRIPT" || child.tagName === "STYLE") continue;
+      if (!inertBackgroundState.has(child as HTMLElement)) {
+        inertBackgroundState.set(child as HTMLElement, {
+          ariaHidden: child.getAttribute("aria-hidden"),
+          inert: Boolean((child as { inert?: boolean }).inert),
+        });
+      }
+      child.setAttribute("aria-hidden", "true");
+      (child as { inert?: boolean }).inert = true;
+    }
+    return;
+  }
+  for (const [el, prev] of inertBackgroundState) {
+    if (prev.ariaHidden === null) el.removeAttribute("aria-hidden");
+    else el.setAttribute("aria-hidden", prev.ariaHidden);
+    (el as { inert?: boolean }).inert = prev.inert;
+  }
+  inertBackgroundState.clear();
+}
+
+function closeWizardDialog(): void {
+  const dialog = document.getElementById("onboarding-wizard");
+  if (!dialog) return;
+  dialog.hidden = true;
+  setWizardBackgroundInert(dialog, false);
+  const restore = previousWizardFocus;
+  previousWizardFocus = null;
+  if (restore && restore.isConnected && typeof restore.focus === "function") {
+    restore.focus();
+  }
+}
+
+function installWizardFocusTrap(): void {
+  if (wizardTrapInstalled || typeof document.addEventListener !== "function") return;
+  wizardTrapInstalled = true;
+  document.addEventListener("keydown", (event) => {
+    const dialog = document.getElementById("onboarding-wizard");
+    if (!dialog || dialog.hidden) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      wizardDismissed = true;
+      closeWizardDialog();
+      return;
+    }
+    if (event.key !== "Tab") return;
+    const focusable = getWizardFocusable(dialog);
+    if (focusable.length === 0) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (!first || !last) {
+      event.preventDefault();
+      dialog.focus();
+      return;
+    }
+    const active = document.activeElement;
+    if (event.shiftKey) {
+      if (active === first || !dialog.contains(active)) {
+        event.preventDefault();
+        last.focus();
+      }
+    } else if (active === last || !dialog.contains(active)) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+}
 
 function formatEtaHuman(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds <= 0) return "a moment";
@@ -524,10 +618,21 @@ const wizardDirtyFields = new Set<"brain" | "language" | "voice" | "alwaysListen
 
 export function openWizard(step = 1): void {
   wizardOpenedOnce = true;
+  installWizardFocusTrap();
   wizardDirtyFields.clear();
+  const dialog = element("onboarding-wizard");
+  if (dialog.hidden) {
+    previousWizardFocus =
+      typeof HTMLElement === "function" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
   element("wiz-finish-note").textContent = "";
-  element("onboarding-wizard").hidden = false;
+  dialog.hidden = false;
+  setWizardBackgroundInert(dialog, true);
   showWizardStep(step);
+  const first = getWizardFocusable(dialog)[0] ?? dialog;
+  if (typeof first.focus === "function") first.focus();
 }
 
 export function showOnboarding(view: SettingsView): void {
@@ -589,11 +694,11 @@ export function wireOnboarding(
   });
   element<HTMLButtonElement>("wiz-skip").addEventListener("click", () => {
     wizardDismissed = true;
-    element("onboarding-wizard").hidden = true;
+    closeWizardDialog();
   });
   element<HTMLButtonElement>("wiz-minimize").addEventListener("click", () => {
     wizardDismissed = true;
-    element("onboarding-wizard").hidden = true;
+    closeWizardDialog();
   });
   element<HTMLButtonElement>("wiz-prev").addEventListener("click", () =>
     showWizardStep(wizardStep - 1),
@@ -792,7 +897,7 @@ export function wireOnboarding(
     void savePatch({ onboardingComplete: true }).then((saved) => {
       if (saved) {
         wizardDirtyFields.clear();
-        element("onboarding-wizard").hidden = true;
+        closeWizardDialog();
         return;
       }
       // The reason is stamped on the page behind this window, where it cannot be seen:

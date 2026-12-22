@@ -359,6 +359,7 @@ export function createDesktopTrayController(ctx: {
   workbench: WorkbenchController;
   getMainWindow: () => BaseWindow | null;
   getDaemon: () => AstraDaemon | null;
+  newConversation?: () => Promise<unknown>;
   getLiveSubtitlesController: () => LiveSubtitlesController | null;
   getClickThrough: () => boolean;
   showWindow: (focusInput: boolean) => void;
@@ -388,6 +389,7 @@ export function createDesktopTrayController(ctx: {
     windowTitle: ctx.windowTitle,
     mainWindow: ctx.getMainWindow,
     brain: () => ctx.getDaemon()?.getBrain() ?? null,
+    newConversation: ctx.newConversation,
     reach: () => ctx.getDaemon()?.getReach() ?? null,
     initiative: () => ctx.getDaemon()?.getInitiative() ?? null,
     voiceBackend: () => ctx.voice.voiceBackend(),

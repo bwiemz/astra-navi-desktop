@@ -217,6 +217,65 @@ describe("browser-bridge: desktop app -> native host (stdio) -> extension", () =
     }
     expect(readFileSync(BACKGROUND_SCRIPT, "utf8")).toContain("connectNative(HOST_NAME)");
   });
+
+  it(
+    "survives an abrupt desktop socket disconnect without exiting and continues serving",
+    async () => {
+      const rig = await startBridge({ id: 7, url: PAGE_URL, incognito: false }, PAGE);
+      // Force an abrupt client connection close before the request finishes.
+      const socketPath = rig.client["socketPath"]();
+      const { connect } = await import("node:net");
+      await new Promise<void>((resolve) => {
+        const sock = connect(socketPath, () => {
+          sock.destroy();
+          resolve();
+        });
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      await expect(rig.client.readPage(PAGE_URL)).resolves.toEqual(PAGE);
+    },
+    testLimit(BRIDGE_TEST_MS),
+  );
+
+  it(
+    "keeps both native-host instances alive on non-clashing sockets when two browsers connect",
+    async () => {
+      const dir = await makeTempDir("astra-dom-multi-");
+      const primarySock = localIpcPath(dir, "dom-bridge");
+      const spawnHost = () => {
+        const host = spawn(process.execPath, [HOST_SCRIPT], {
+          env: {
+            ...process.env,
+            ASTRA_NAVI_DOM_SOCKET: primarySock,
+            XDG_DATA_HOME: join(dir, "xdg"),
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        cleanups.push(async () => {
+          if (host.exitCode !== null || host.signalCode !== null) return;
+          const exited = new Promise<void>((resolve) => host.once("exit", () => resolve()));
+          host.stdin.end();
+          const timer = setTimeout(() => host.kill("SIGKILL"), 2000);
+          await exited;
+          clearTimeout(timer);
+        });
+        return host;
+      };
+      const host1 = spawnHost();
+      await waitFor(async () => isListening(primarySock), 10_000, "first native host socket");
+      const host2 = spawnHost();
+      const siblingSock =
+        process.platform === "win32"
+          ? `${primarySock}-${host2.pid}`
+          : join(dir, `dom-bridge.${host2.pid}.sock`);
+      await waitFor(async () => isListening(siblingSock), 10_000, "second native host sibling socket");
+      expect(host1.exitCode).toBeNull();
+      expect(host2.exitCode).toBeNull();
+      expect(await isListening(primarySock)).toBe(true);
+      expect(await isListening(siblingSock)).toBe(true);
+    },
+    testLimit(BRIDGE_TEST_MS),
+  );
 });
 
 interface SeenRequest {

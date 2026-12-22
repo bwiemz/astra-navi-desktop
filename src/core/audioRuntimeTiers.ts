@@ -1395,6 +1395,51 @@ export class AudioRuntimeTierManager {
     this.wsl2Detected = options.wsl2Detected === true;
   }
 
+  /** Restores saved consents, endpoints, and tier without disk/network I/O, reverting if invalid. */
+  hydrateFromPersisted(saved: {
+    audioTier?: AudioRuntimeTierId;
+    byoEndpoints?: Partial<AudioRuntimeTierSnapshot["byoEndpoints"]>;
+    consents?: Partial<AudioRuntimeConsentState>;
+  }): void {
+    if (saved.consents) {
+      this.consents = {
+        ccBy40Accepted: saved.consents.ccBy40Accepted === true,
+        ccBy40AcceptedAtIso:
+          saved.consents.ccBy40Accepted === true ? (saved.consents.ccBy40AcceptedAtIso ?? null) : null,
+        nvidiaOpenModelAccepted: saved.consents.nvidiaOpenModelAccepted === true,
+        nvidiaOpenModelAcceptedAtIso:
+          saved.consents.nvidiaOpenModelAccepted === true
+            ? (saved.consents.nvidiaOpenModelAcceptedAtIso ?? null)
+            : null,
+      };
+    }
+    if (saved.byoEndpoints) {
+      this.byoEndpoints = {
+        kyutaiMoshiUrl: saved.byoEndpoints.kyutaiMoshiUrl ?? "",
+        vllmOmniUrl: saved.byoEndpoints.vllmOmniUrl ?? "",
+        sglangLladaUrl: saved.byoEndpoints.sglangLladaUrl ?? "",
+        audio2Face3dUrl: saved.byoEndpoints.audio2Face3dUrl ?? "",
+      };
+    }
+    if (saved.audioTier && saved.audioTier !== "apache2_mit_default") {
+      const endpoint =
+        saved.audioTier === "kyutai_unmute_moshi"
+          ? this.byoEndpoints.kyutaiMoshiUrl
+          : saved.audioTier === "vllm_omni_lan"
+            ? this.byoEndpoints.vllmOmniUrl
+            : saved.audioTier === "sglang_llada_lan"
+              ? this.byoEndpoints.sglangLladaUrl
+              : this.byoEndpoints.audio2Face3dUrl;
+      const res = this.selectTier({
+        tierId: saved.audioTier,
+        ...(endpoint ? { endpointUrl: endpoint } : {}),
+      });
+      if (!res.ok) {
+        this.activeTier = "apache2_mit_default";
+      }
+    }
+  }
+
   recordLicenseConsent(license: AudioRuntimeConsentLicense, accepted: boolean): AudioRuntimeConsentState {
     const nowIso = new Date().toISOString();
     if (license === "CC-BY-4.0") {

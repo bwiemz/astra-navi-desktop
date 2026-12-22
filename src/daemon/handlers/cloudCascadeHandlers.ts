@@ -390,6 +390,12 @@ export function createCloudCascadeHandlers(
               ...(cur?.rpcTunnels && cur.rpcTunnels.length > 0
                 ? { rpcTunnels: cur.rpcTunnels }
                 : {}),
+              ...(deps.config.value.computeAudio
+                ? {
+                    preferredQuant: deps.config.value.computeAudio.preferredQuant,
+                    optInFp4: deps.config.value.computeAudio.experimentalFp4OptIn === true,
+                  }
+                : {}),
               idleUnloadMs:
                 deps.config.value.idleUnloadMinutes > 0
                   ? deps.config.value.idleUnloadMinutes * 60_000

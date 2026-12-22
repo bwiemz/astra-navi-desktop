@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { afterAll, describe, expect, it } from "vitest";
+import { expectWithinPerfBudget } from "./helpers/perfBudget.ts";
 import { createTools, type ToolHost } from "../src/core/agentTools.ts";
 import type { ArchivedTurn } from "../src/core/archive.ts";
 import {
@@ -169,8 +170,11 @@ describe("Phase v7.1 Track 1: 6-Class Provenance, Real ONNX Cross-Script Verifie
     const tPerfStart = performance.now();
     verifyCrossScriptStageA({ noteText: adversarial54k, ownerMessages: [adversarial54k] });
     const tPerfMs = performance.now() - tPerfStart;
-    const perfCeilingMs = process.platform === "win32" && Boolean(process.env["CI"]) ? 500 : 200;
-    expect(tPerfMs).toBeLessThan(perfCeilingMs);
+    expectWithinPerfBudget(
+      tPerfMs,
+      process.platform === "win32" && Boolean(process.env["CI"]) ? 500 : 200,
+      "verifyCrossScriptStageA 54 KB linear-time scan",
+    );
 
     // Speech/UI echo stripping catches all 6 badges
     const leaked =
@@ -784,7 +788,7 @@ describe("Phase v7.1 Track 1: 6-Class Provenance, Real ONNX Cross-Script Verifie
         `[v7.1-5k-sqlite-proof] notes=${readerIndex.noteCount} hydrateMs=${hydrateMs}ms query(p50=${p50}ms,p95=${p95}ms) synEdges=${readerIndex.synonymyEdgeCount} plaintextHits=0`,
       );
       expect(multiHopHit).toBe(true);
-      expect(p95).toBeLessThan(50);
+      expectWithinPerfBudget(p95, 50, "5k SQLite associative retrieval p95");
 
       // Bounded MemR3 controller proof: max 1 secondary hop, 0 LLM calls, + explicit NO_VERIFIED_RECORD sentinel
       const memory = new MemoryStore(join(dataDir, "memory.json"), reopened, {
@@ -923,8 +927,8 @@ describe("Phase v7.1 Track 1: 6-Class Provenance, Real ONNX Cross-Script Verifie
         `[v7.1-dreamer-halt] halted=${haltReport.haltedForGameMode} reportHaltMs=${haltReport.haltLatencyMs}ms wallHaltMs=${wallHaltMs}ms`,
       );
       expect(haltReport.haltedForGameMode).toBe(true);
-      expect(wallHaltMs).toBeLessThan(500);
-      expect(haltReport.haltLatencyMs ?? wallHaltMs).toBeLessThan(500);
+      expectWithinPerfBudget(wallHaltMs, 500, "MemoryDreamer Game Mode wall halt");
+      expectWithinPerfBudget(haltReport.haltLatencyMs ?? wallHaltMs, 500, "MemoryDreamer reported halt");
 
       // 5c. Full clean SA-4 idle dreaming pass (A-MEM + synonymy + STALE Owner Conflict Review + Tier-1 Core brief + 0 taint promotions!)
       const cleanRoot = await mkdtemp(join(tmpdir(), "astra-v71-dreamer-clean-"));

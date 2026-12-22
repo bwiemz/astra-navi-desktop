@@ -203,17 +203,21 @@ export function renderWorkbenchWave2Panel(
   const peerIdInput = document.createElement("input");
   peerIdInput.type = "text";
   peerIdInput.placeholder = "Peer ID (e.g. proxmox-win11)";
+  peerIdInput.setAttribute("aria-label", "LAN peer ID");
   const peerLabelInput = document.createElement("input");
   peerLabelInput.type = "text";
   peerLabelInput.placeholder = "Label (e.g. Studio Workstation)";
+  peerLabelInput.setAttribute("aria-label", "LAN peer label");
   const peerEndpointInput = document.createElement("input");
   peerEndpointInput.type = "text";
   peerEndpointInput.placeholder = "http://192.168.50.2:48025";
+  peerEndpointInput.setAttribute("aria-label", "LAN peer endpoint URL");
   peerRow1.append(peerIdInput, peerLabelInput, peerEndpointInput);
 
   const peerPemInput = document.createElement("textarea");
   peerPemInput.rows = 3;
   peerPemInput.placeholder = "-----BEGIN PUBLIC KEY----- (Ed25519 SPKI PEM)";
+  peerPemInput.setAttribute("aria-label", "LAN peer Ed25519 public key PEM");
   const pairBtn = el("button", "btn-primary", "Add to Peer List");
   pairBtn.type = "button";
   pairBtn.dataset.action = "wave2-peer-pair";

@@ -137,6 +137,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
     archive: deps.config.value.keepConversations ? deps.archive : undefined,
     web: deps.web,
     dryRun: brain.turnDryRun,
+    microSandbox: process.platform === "linux" && deps.config.value.tier10.microSandbox === true,
     ...(brain.dryRunner ? { dryRunner: brain.dryRunner } : {}),
     ...(brain.quarantinedReader ? { quarantinedReader: brain.quarantinedReader } : {}),
     turnEvidenceText: () =>

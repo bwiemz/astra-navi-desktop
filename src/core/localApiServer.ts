@@ -1503,6 +1503,7 @@ export function registerEcosystemSubsystem(
     const ctx = ctxRef;
     const listeners = cfg.listeners;
     const errors: Error[] = [];
+    eventBus.setEnabled(Boolean(deps.enableEventBus || cfg.tier10?.pushEvents));
 
     if (!externalMcp) {
       const mc = listeners.mcpServer;

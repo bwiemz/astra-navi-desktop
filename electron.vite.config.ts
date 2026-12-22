@@ -17,6 +17,7 @@ export default defineConfig({
     build: {
       outDir: "out",
       emptyOutDir: false,
+      minify: true,
       sourcemap: "hidden",
       rollupOptions: {
         input: {
@@ -52,6 +53,7 @@ export default defineConfig({
     ],
     build: {
       emptyOutDir: true,
+      minify: true,
       rollupOptions: {
         input: {
           index: resolve(import.meta.dirname, "src/preload/index.ts"),
@@ -71,6 +73,7 @@ export default defineConfig({
     css,
     build: {
       target: "esnext",
+      minify: true,
       rollupOptions: {
         input: {
           index: resolve(import.meta.dirname, "src/renderer/index.html"),

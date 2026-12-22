@@ -197,6 +197,7 @@ export function renderWorkbenchTurnXrayProbePanel(
 
   const modeSelect = document.createElement("select");
   modeSelect.id = "xray-whitebox-mode-select";
+  modeSelect.setAttribute("aria-label", "White-box escalation policy");
   for (const opt of [
     { value: "advisory_escalate", label: "Advisory Escalate (Tier-2 Verifier + Turn X-Ray)" },
     { value: "diagnostic_only", label: "Diagnostic Only (Log in Turn X-Ray)" },

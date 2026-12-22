@@ -53,6 +53,7 @@ function numField(
   const input = document.createElement("input");
   input.id = id;
   input.type = "number";
+  input.setAttribute("aria-label", labelText);
   input.step = step;
   input.value = String(value);
   input.disabled = disabled;
@@ -324,6 +325,7 @@ export function renderWorkbenchRoboticsSafetyPanel(
   vlaInput.id = "robotics-smolvla-url";
   vlaInput.type = "text";
   vlaInput.placeholder = "http://127.0.0.1:8765/v1/act (loopback-only SmolVLA sidecar)";
+  vlaInput.setAttribute("aria-label", "SmolVLA loopback sidecar URL");
   vlaInput.value = snapshot.smolvla.endpointUrl ?? "";
   vlaInput.disabled = snapshot.vaultLocked;
   const saveVlaBtn = button("robotics-save-smolvla-btn", "Save SmolVLA Loopback URL");

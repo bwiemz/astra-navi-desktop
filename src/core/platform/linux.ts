@@ -726,8 +726,33 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
       }
       return this.requireHands().fill(target, control, text);
     },
-    // The native helper has no read_selection; the Python one is the only reader.
-    readSelection: () => this.requireHands().readSelection(),
+    readSelection: async () => {
+      const sup = this.usableNativeA11y();
+      if (sup) {
+        try {
+          const raw = await sup.call<Record<string, unknown>>("read_selection", {});
+          if (raw && typeof raw === "object") {
+            if (typeof raw["text"] === "string" && typeof raw["toolkit"] === "string") {
+              return {
+                text: raw["text"],
+                toolkit: raw["toolkit"] as "konsole" | "firefox" | "chrome" | "gtk" | "qt" | "other",
+                app: typeof raw["app"] === "string" ? raw["app"] : "",
+                pid: typeof raw["pid"] === "number" ? raw["pid"] : -1,
+                start: typeof raw["start"] === "number" ? raw["start"] : 0,
+                end: typeof raw["end"] === "number" ? raw["end"] : 0,
+                cut: raw["cut"] === true,
+              };
+            }
+            if (raw["none"] === "no-selection" || raw["none"] === "no-focus" || raw["none"] === "too-big") {
+              return { none: raw["none"] };
+            }
+          }
+        } catch (err) {
+          rethrowIfNativeLinuxRefusal(err);
+        }
+      }
+      return this.requireHands().readSelection();
+    },
   };
 
   readonly inputInjector: PlatformAdapter["inputInjector"] = {
