@@ -933,8 +933,8 @@ describe("Audit Wave 3 Follow-up (PR #377 review items)", () => {
       command: process.execPath,
       args: [
         "-e",
-        // Destroy the Node stdin stream (for Windows named-pipe handles) AND close fd 0 (for POSIX).
-        `const fs = require("node:fs"); try { process.stdin.destroy(); } catch {} try { fs.closeSync(0); } catch {} fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setTimeout(() => {}, 30000);`,
+        // Wait for async uv_close on Windows named-pipe handles (and close fd 0 on POSIX) before signaling ready.
+        `const fs = require("node:fs"); const done = () => { try { fs.closeSync(0); } catch {} fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); }; process.stdin.once("close", done); process.stdin.destroy(); setTimeout(() => {}, 30000);`,
       ],
       allowUnsafeLauncher: true,
       timeoutMs: 2_000,
@@ -942,7 +942,7 @@ describe("Audit Wave 3 Follow-up (PR #377 review items)", () => {
     cleanups.push(() => transport.close());
     await transport.connect();
 
-    // Wait for child to close fd 0 and write its PID.
+    // Wait for child to finish closing stdin / fd 0 and write its PID.
     const { readFile } = await import("node:fs/promises");
     let pid = 0;
     const deadline = Date.now() + 3_000;
@@ -960,10 +960,11 @@ describe("Audit Wave 3 Follow-up (PR #377 review items)", () => {
     }
     expect(pid).toBeGreaterThan(0);
 
-    // Sending a frame triggers EPIPE on the closed stdin pipe; transport must reap the child promptly.
+    // Sending frames triggers EPIPE on the closed stdin pipe; transport must reject cleanly and reap the child promptly.
+    await expect(transport.request("tools/list", {})).rejects.toThrow();
     await transport.notify("notifications/cancelled", { requestId: 1 });
     let dead = false;
-    const killDeadline = Date.now() + 4_000;
+    const killDeadline = Date.now() + 5_000;
     while (Date.now() < killDeadline) {
       try {
         process.kill(pid, 0);
