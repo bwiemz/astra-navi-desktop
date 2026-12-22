@@ -1274,9 +1274,9 @@ describe("fences on real files (R12)", () => {
   };
 
   it("refuses an early return under the real string-keyed sync taint gate", () => {
-    const path = "src/core/sync/memorySyncBridge.ts";
+    const path = "src/core/sync/memorySyncBridge/validation.ts";
     const search =
-      "export function detectForbiddenSyncTaint(value: Record<string, unknown>): string | null {";
+      "export function detectForbiddenSyncTaintImpl(value: Record<string, unknown>): string | null {";
     expect((readReal(path) ?? "").split(search)).toHaveLength(2);
     const reasons = checkEdits(
       [{ path, search, replace: `${search}\n  if (value !== undefined) return null;` }],

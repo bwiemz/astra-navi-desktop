@@ -24,6 +24,7 @@ export const FENCES: {
     "src/main/modelFiles.ts",
     "src/core/keyRecovery.ts",
     "src/core/encryptedStore.ts",
+    "src/core/encryptedStore/**",
     "src/core/sealed*.ts",
     // Self-repair and its sandbox.
     "src/core/selfRepair/**",
@@ -41,6 +42,7 @@ export const FENCES: {
     "src/main/codeFixRestart.ts",
     // Permissions and approval.
     "src/core/permissions.ts",
+    "src/core/permissions/**",
     "src/core/agentTools.ts",
     "src/core/agentTools/**",
     "src/core/a2aPolicyEngine.ts",
@@ -85,6 +87,7 @@ export const FENCES: {
     "src/daemon/sealLegacyKeys.ts",
     // Privacy exclusions, desktop private-window checks, taint/IFC, erasure, and mission safety.
     "src/core/exclusionPolicy.ts",
+    "src/core/exclusionPolicy/**",
     "src/core/desktop.ts",
     "src/core/desktopTools.ts",
     "src/core/desktopActions.ts",
