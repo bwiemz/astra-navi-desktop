@@ -1,6 +1,8 @@
 import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodicGraph } from "./episodic.ts";
+import type { LiveSurfaceExcerpt, LiveSurfacePreview, LiveSurfacePurgeResult } from "./erasureLiveSurfaces.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
@@ -512,6 +514,46 @@ export class Learner {
       });
     }, wait);
     this.timer.unref();
+  }
+
+  /** Previews whole-term matches inside pending `journal.enc` reflection turns without mutating. */
+  previewJournalErasure(matchTokens: readonly string[]): LiveSurfacePreview {
+    const matcher = compileErasureTokenMatcher(matchTokens);
+    if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
+    const excerpts: LiveSurfaceExcerpt[] = [];
+    let count = 0;
+    for (let i = 0; i < this.turns.length; i += 1) {
+      const turn = this.turns[i];
+      if (!turn) continue;
+      const hay = `${turn.said} ${turn.reply ?? ""}`;
+      if (matcher.matches(hay)) {
+        count += 1;
+        if (excerpts.length < 5) {
+          excerpts.push({
+            surface: "journal",
+            id: `journal:${turn.at || i}`,
+            snippet: withoutSecrets((turn.said || turn.reply || hay).replace(/\s+/g, " ").trim()).slice(0, 120),
+          });
+        }
+      }
+    }
+    return { count, excerpts };
+  }
+
+  /** Purges matching turns from memory and re-seals `journal.enc`, stopping any in-flight reflection. */
+  async purgeJournalForErasure(matchTokens: readonly string[]): Promise<LiveSurfacePurgeResult> {
+    const matcher = compileErasureTokenMatcher(matchTokens);
+    if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
+    this.busy();
+    await this.running?.catch(() => undefined);
+    const before = this.turns.length;
+    this.turns = this.turns.filter((turn) => !matcher.matches(`${turn.said} ${turn.reply ?? ""}`));
+    const purgedCount = before - this.turns.length;
+    if (purgedCount > 0) {
+      await this.persist();
+    }
+    const residualCount = this.previewJournalErasure(matchTokens).count;
+    return { executed: true, purgedCount, residualCount };
   }
 
   /** Forgets the journal without writing it up, waiting for any in-flight reflection first. */

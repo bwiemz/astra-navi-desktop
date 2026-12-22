@@ -356,20 +356,67 @@ export function createDesktopTools(
                   );
 
                 const ownApps = services.ownApps ?? ["ai-chan-desktop"];
-                const isOwn = (win: WindowDetail): boolean =>
+                const isOwn = (win: { app: string }): boolean =>
                   ownApps.some((name) => name.toLowerCase() === win.app.toLowerCase());
+                const windowBlockedReason = (win: { app: string; title: string }): string | null => {
+                  const base = forbidden(win, "controls", ownApps, host.userAddress?.());
+                  if (base !== null) return base;
+                  const url =
+                    ("id" in win ? services.activeBrowserUrl?.(win as WindowDetail) : null) ??
+                    extractUrlFromTitle(win.title) ??
+                    undefined;
+                  if (
+                    services.exclusionPolicy?.isExcluded({
+                      app: win.app,
+                      title: win.title,
+                      ...(url ? { url } : {}),
+                    })
+                  ) {
+                    return replaceInternalCaptain(
+                      "That window or site is excluded by your privacy exclusion rules. You do not read or touch it.",
+                      host.userAddress?.(),
+                    );
+                  }
+                  return null;
+                };
+                const privateWindowMaskRectsForTarget = (
+                  allWindows: readonly WindowDetail[],
+                  target: WindowDetail,
+                ): Array<{ x: number; y: number; width: number; height: number }> => {
+                  const out: Array<{ x: number; y: number; width: number; height: number }> = [];
+                  for (const w of allWindows) {
+                    if (w.id === target.id || w.minimized || isOwn(w)) continue;
+                    if (windowBlockedReason(w) === null) continue;
+                    const x1 = Math.max(target.x, w.x);
+                    const y1 = Math.max(target.y, w.y);
+                    const x2 = Math.min(target.x + target.width, w.x + w.width);
+                    const y2 = Math.min(target.y + target.height, w.y + w.height);
+                    if (x2 > x1 && y2 > y1) {
+                      out.push({ x: x1 - target.x, y: y1 - target.y, width: x2 - x1, height: y2 - y1 });
+                    }
+                  }
+                  return out;
+                };
+                const privateWindowScreenRects = (
+                  allWindows: readonly WindowDetail[],
+                ): Array<{ x: number; y: number; width: number; height: number }> =>
+                  allWindows
+                    .filter((w) => !w.minimized && !isOwn(w) && windowBlockedReason(w) !== null)
+                    .map((w) => ({ x: w.x, y: w.y, width: w.width, height: w.height }));
 
                 const runScreenshotFallback = async (): Promise<string> => {
-                  if (typeof sight.lookAtWindowWithSom === "function") {
-                    const layout = await getLayout().catch(() => null);
-                    if (layout && layout.windows.length > 0) {
-                      const wanted = (input.window ?? "").trim();
-                      const candidates = layout.windows.filter((win) => !isOwn(win));
-                      const chosen: WindowDetail | undefined = wanted
-                        ? (matchWindows(candidates, wanted) as WindowDetail[])[0]
-                        : (candidates.find((win) => win.active && !win.minimized) ??
-                          candidates.find((win) => !win.minimized));
-                      if (chosen && forbidden(chosen, "controls", ownApps) === null) {
+                  const layout = await getLayout().catch(() => null);
+                  if (layout && layout.windows.length > 0) {
+                    const wanted = (input.window ?? "").trim();
+                    const candidates = layout.windows.filter((win) => !isOwn(win));
+                    const chosen: WindowDetail | undefined = wanted
+                      ? (matchWindows(candidates, wanted) as WindowDetail[])[0]
+                      : (candidates.find((win) => win.active && !win.minimized) ??
+                        candidates.find((win) => !win.minimized));
+                    if (chosen) {
+                      const blocked = windowBlockedReason(chosen);
+                      if (blocked !== null) return blocked;
+                      if (typeof sight.lookAtWindowWithSom === "function") {
                         const controls: Control[] = adapter
                           ? await adapter.accessibilityTree
                               .controls({ pid: chosen.pid, title: chosen.title })
@@ -391,12 +438,19 @@ export function createDesktopTools(
                         const herNow = mayHaveMoved(looked)
                           ? await getLayout().catch(() => layout)
                           : layout;
+                        const maskRects = privateWindowMaskRectsForTarget(herNow.windows, chosen);
                         try {
                           somSeen = await sight.lookAtWindowWithSom({
                             window: chosen,
-                            desktop: { width: layout.width, height: layout.height },
+                            desktop: {
+                              width: layout.width,
+                              height: layout.height,
+                              ...(layout.originX !== undefined ? { originX: layout.originX } : {}),
+                              ...(layout.originY !== undefined ? { originY: layout.originY } : {}),
+                            },
                             controls,
                             excludeRects: ownWindowRects(herNow.windows, ownApps, chosen),
+                            ...(maskRects.length > 0 ? { maskRects } : {}),
                             ...(input.question ? { question: input.question } : {}),
                             signal: host.signal(),
                           });
@@ -433,22 +487,35 @@ export function createDesktopTools(
                     }
                   }
 
-                  let seen;
-                  let windows: readonly { app: string; title: string; active: boolean }[] = [];
-                  try {
-                    [seen, windows] = await Promise.all([
-                      sight.lookAtScreen(
-                        host.signal(),
-                        input.question ? { question: input.question } : undefined,
-                      ),
-                      getWindows().catch(() => []),
-                    ]);
-                  } finally {
-                    const activeWin = windows.find((window) => window.active);
-                    // Whole-screen capture is never allowlisted: always trips outside-text & visual taint.
-                    tripVisualTaintIfNeeded("screen", activeWin?.app, activeWin?.title);
+                  const screenWindows = layout?.windows ?? (await getWindows().catch(() => []));
+                  const frontWindow = screenWindows.find((win) => win.active && !isOwn(win));
+                  if (frontWindow) {
+                    const frontBlocked = windowBlockedReason(frontWindow);
+                    if (frontBlocked !== null) return frontBlocked;
                   }
-                  const active = windows.find((window) => window.active);
+                  const screenMaskRects = privateWindowScreenRects(layout?.windows ?? []);
+
+                  let seen;
+                  try {
+                    seen = await sight.lookAtScreen(host.signal(), {
+                      ...(input.question ? { question: input.question } : {}),
+                      ...(layout
+                        ? {
+                            desktop: {
+                              width: layout.width,
+                              height: layout.height,
+                              ...(layout.originX !== undefined ? { originX: layout.originX } : {}),
+                              ...(layout.originY !== undefined ? { originY: layout.originY } : {}),
+                            },
+                          }
+                        : {}),
+                      ...(screenMaskRects.length > 0 ? { maskRects: screenMaskRects } : {}),
+                    });
+                  } finally {
+                    // Whole-screen capture is never allowlisted: always trips outside-text & visual taint.
+                    tripVisualTaintIfNeeded("screen", frontWindow?.app, frontWindow?.title);
+                  }
+                  const active = frontWindow;
                   const cleanDesc = seen.description ? sanitizeVisualText(seen.description, 1200) : "";
                   const cleanText = seen.text ? sanitizeVisualText(seen.text, 5000) : "";
                   return [
@@ -608,7 +675,8 @@ export function createDesktopTools(
                   accessibility: async () => {
                     if (pixelOnly) return null;
                     const chosen = await resolveChosenWindow();
-                    if (!chosen || forbidden(chosen, "controls", ownApps) !== null) return null;
+                    if (!chosen) return null;
+                    if (windowBlockedReason(chosen) !== null) return null;
                     const list = adapter
                       ? await adapter.accessibilityTree
                           .controls({ pid: chosen.pid, title: chosen.title })

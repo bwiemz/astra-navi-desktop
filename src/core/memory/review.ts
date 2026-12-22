@@ -11,6 +11,7 @@ import {
   oneLine,
 } from "./policy.ts";
 import { withoutSecrets } from "../secrets.ts";
+import { recordDreamingTombstonesInDb } from "./tombstones.ts";
 import {
   ACTR_RESTORED_SENTINEL,
   MemoryContractError,
@@ -734,9 +735,11 @@ export async function forgetMemoryMutation(ctx: MemoryStoreContext, id: string):
   }
   if (!ctx.memories.some((m) => m.id === id)) return false;
   const drop = withSetAsideHistoryIds(ctx.memories, [id]);
+  const forgotten = ctx.memories.filter((m) => drop.has(m.id));
   const dropped = [...drop];
   ctx.memories = ctx.memories.filter((m) => !drop.has(m.id));
   ctx.edges = ctx.edges.filter((e) => e.factId === null || !drop.has(e.factId));
+  recordDreamingTombstonesInDb(ctx.db, forgotten, "owner-forgot");
   deleteFactsFromDb(ctx, dropped);
   dropFromReviews(ctx.memories, dropped);
   await ctx.releaseOrphanedHolds();
@@ -760,12 +763,14 @@ export async function forgetIdsMutation(
     }
   }
   const drop = withSetAsideHistoryIds(ctx.memories, ids);
+  const forgotten = ctx.memories.filter((m) => drop.has(m.id));
   const before = ctx.memories.length;
   ctx.memories = ctx.memories.filter((m) => !drop.has(m.id));
   ctx.edges = ctx.edges.filter((e) => e.factId === null || !drop.has(e.factId));
   const removed = before - ctx.memories.length;
   if (removed > 0) {
     const dropped = [...drop];
+    recordDreamingTombstonesInDb(ctx.db, forgotten, "owner-forgot");
     deleteFactsFromDb(ctx, dropped);
     dropFromReviews(ctx.memories, dropped);
     await ctx.releaseOrphanedHolds();
@@ -780,6 +785,7 @@ function collectMemoryErasureTargets(
   criteria: {
     targetIds?: readonly string[];
     compartmentId?: string;
+    projectId?: string;
     matchTokens?: readonly string[];
   },
 ): {
@@ -791,6 +797,10 @@ function collectMemoryErasureTargets(
 } {
   const idSet = new Set((criteria.targetIds ?? []).map((id) => id.trim()).filter(Boolean));
   const comp = criteria.compartmentId?.trim() || null;
+  const proj = criteria.projectId?.trim() || null;
+  const scopedTags = new Set<string>();
+  if (comp) scopedTags.add(`compartment:${comp.toLowerCase()}`);
+  if (proj) scopedTags.add(`project:${proj.toLowerCase()}`);
   const matcher = compileErasureTokenMatcher(criteria.matchTokens);
 
   const matchedIds = new Set<string>(idSet);
@@ -801,6 +811,17 @@ function collectMemoryErasureTargets(
       continue;
     }
     if (comp && (mem.namespace ?? "") === comp) {
+      matchedIds.add(mem.id);
+      continue;
+    }
+    if (proj && (mem.namespace ?? "") === proj) {
+      matchedIds.add(mem.id);
+      continue;
+    }
+    if (
+      scopedTags.size > 0 &&
+      mem.tags.some((t) => scopedTags.has(t.trim().toLowerCase()))
+    ) {
       matchedIds.add(mem.id);
       continue;
     }
@@ -883,6 +904,7 @@ export function previewForErasureCascadeQuery(
   criteria: {
     targetIds?: readonly string[];
     compartmentId?: string;
+    projectId?: string;
     matchTokens?: readonly string[];
   },
 ): {
@@ -925,6 +947,7 @@ export async function purgeForErasureCascadeMutation(
   criteria: {
     targetIds?: readonly string[];
     compartmentId?: string;
+    projectId?: string;
     matchTokens?: readonly string[];
   },
 ): Promise<{ purgedMemoryIds: string[]; purgedVectorRows: number; vacuumed: boolean }> {

@@ -202,6 +202,7 @@ export interface BrainTurnRuntime {
   readonly clock: ClockTeller;
   readonly knownAddresses: Set<string>;
   readOutsideText: boolean;
+  externalOutsideText: boolean;
   visualTaint: { source: string } | null;
   idleWaiters: (() => void)[];
   currentTicket: TurnTicket | null;

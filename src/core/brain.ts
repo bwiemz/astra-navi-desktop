@@ -190,6 +190,8 @@ import {
   issueBrainSingleTargetDeclassification,
   loadBrainHistory,
   loadBrainSavedConversationOnce,
+  previewBrainConversationErasure,
+  purgeBrainConversationForErasure,
   resetBrainNewConversation,
   saveBrainHistory,
   takeUpBrainCarryOnOffer,
@@ -357,6 +359,7 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ readonly clock = new ClockTeller();
   /** @internal */ readonly knownAddresses = new Set<string>();
   /** @internal */ readOutsideText = false;
+  /** @internal */ externalOutsideText = false;
   /** @internal */ visualTaint: { source: string } | null = null;
   /** @internal */ idleWaiters: (() => void)[] = [];
   /** @internal */ currentTicket: TurnTicket | null = null;
@@ -982,6 +985,7 @@ export class Brain implements BrainTurnRuntime {
     if (trimmed.length === 0 || this.disposed) return;
     if (options.outsideText) {
       this.readOutsideText = true;
+      this.externalOutsideText = true;
       this.nonPulseOutsideText = true;
       this.nonPulseLanHandoffBlocked = true;
     }
@@ -1091,6 +1095,7 @@ export class Brain implements BrainTurnRuntime {
 
   private latchOutsideText(kind: "file" | "text"): void {
     this.readOutsideText = true;
+    this.externalOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
     this.savedTasks.noteEvent(kind);
@@ -1102,6 +1107,7 @@ export class Brain implements BrainTurnRuntime {
 
   noteBrowserOutsideText(): void {
     this.readOutsideText = true;
+    this.externalOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
     this.savedTasks.noteEvent("browser");
@@ -1110,6 +1116,7 @@ export class Brain implements BrainTurnRuntime {
 
   noteDroppedVisualTaint(target: VisualCaptureTarget): void {
     this.readOutsideText = true;
+    this.externalOutsideText = true;
     this.nonPulseOutsideText = true;
     this.nonPulseLanHandoffBlocked = true;
     this.visualTaint = { source: target.app ?? target.source };
@@ -1963,5 +1970,15 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */
   saveHistory(): Promise<void> {
     return saveBrainHistory(this);
+  }
+
+  /** Previews whole-term matches inside live conversation history without mutating. */
+  previewConversationErasure(matchTokens: readonly string[]) {
+    return previewBrainConversationErasure(this, matchTokens);
+  }
+
+  /** Purges matching exchanges from live conversation history and persists `conversation.enc`. */
+  purgeConversationForErasure(matchTokens: readonly string[]) {
+    return purgeBrainConversationForErasure(this, matchTokens);
   }
 }

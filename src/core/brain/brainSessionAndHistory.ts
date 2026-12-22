@@ -28,6 +28,9 @@ import {
   matchesCarryOn,
   OFFER_LAPSE_MS,
 } from "../turnBudget.ts";
+import type { LiveSurfaceExcerpt, LiveSurfacePreview, LiveSurfacePurgeResult } from "../erasureLiveSurfaces.ts";
+import { compileErasureTokenMatcher } from "../memory/policy.ts";
+import { withoutSecrets } from "../secrets.ts";
 import { TONE_MARK } from "../voice/expressiveAudio.ts";
 import {
   ALREADY_DONE,
@@ -386,6 +389,7 @@ export async function clearBrainContextTaintWithExcision(
   await brain.saveHistory();
 
   brain.readOutsideText = false;
+  brain.externalOutsideText = false;
   brain.nonPulseOutsideText = false;
   brain.contextPulseTaint = false;
   brain.mcpTaint = false;
@@ -452,6 +456,7 @@ export async function resetBrainNewConversation(
   brain.revokeAllSessionGrants();
   brain.deps.desktop?.sight?.resetVisualTaint?.();
   brain.readOutsideText = false;
+  brain.externalOutsideText = false;
   brain.nonPulseOutsideText = false;
   brain.visualTaint = null;
   brain.turnReadLocalOnly = false;
@@ -599,6 +604,7 @@ export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise
       brain.exchangeTaints = turnTaints.map((t) => ({ ...t }));
       if (turnTaints.some((t) => t.outsideText || t.visualTaint)) {
         brain.readOutsideText = true;
+        brain.externalOutsideText = true;
         brain.lanOwnerHandoffBlocked = true;
       }
       const lastVisual = [...turnTaints].reverse().find((t) => t.visualTaint);
@@ -611,6 +617,7 @@ export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise
         visualTaint: false,
       }));
       brain.readOutsideText = true;
+      brain.externalOutsideText = true;
       brain.lanOwnerHandoffBlocked = true;
     }
     const historyReadLocalOnly = saved.some(readLocalOnlyData);
@@ -631,6 +638,73 @@ export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise
     }
   })();
   return brain.savedConversationLoad;
+}
+
+/** Previews whole-term matches inside the live conversation history without mutating. */
+export function previewBrainConversationErasure(
+  brain: BrainTurnRuntime,
+  matchTokens: readonly string[],
+): LiveSurfacePreview {
+  const matcher = compileErasureTokenMatcher(matchTokens);
+  if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
+  const { exchanges } = splitHistoryExchanges(brain.deps.engine.getHistory());
+  const excerpts: LiveSurfaceExcerpt[] = [];
+  let count = 0;
+  for (let i = 0; i < exchanges.length; i += 1) {
+    const exchange = exchanges[i] ?? [];
+    const hay = JSON.stringify(exchange) ?? "";
+    if (matcher.matches(hay)) {
+      count += 1;
+      if (excerpts.length < 5) {
+        const userEntry = exchange.find((e) => e.type === "user") as { text?: unknown } | undefined;
+        const raw = typeof userEntry?.text === "string" ? userEntry.text : hay;
+        excerpts.push({
+          surface: "conversation",
+          id: `conv:${i}`,
+          snippet: withoutSecrets(raw.replace(/\s+/g, " ").trim()).slice(0, 120),
+        });
+      }
+    }
+  }
+  return { count, excerpts };
+}
+
+/** Purges matching exchanges from live brain history and persists the cleaned `conversation.enc`. */
+export async function purgeBrainConversationForErasure(
+  brain: BrainTurnRuntime,
+  matchTokens: readonly string[],
+): Promise<LiveSurfacePurgeResult> {
+  const matcher = compileErasureTokenMatcher(matchTokens);
+  if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
+  const history = brain.deps.engine.getHistory();
+  const { leading, exchanges } = splitHistoryExchanges(history);
+  const keptItems: typeof history = [];
+  const keptTaints: TurnTaintProvenance[] = [];
+  let purgedCount = 0;
+  for (let i = 0; i < exchanges.length; i += 1) {
+    const exchange = exchanges[i] ?? [];
+    const hay = JSON.stringify(exchange) ?? "";
+    if (matcher.matches(hay)) {
+      purgedCount += 1;
+    } else {
+      keptItems.push(...exchange);
+      const priorTaint = brain.exchangeTaints[i];
+      if (priorTaint) {
+        keptTaints.push({ ...priorTaint });
+      }
+    }
+  }
+  if (purgedCount > 0) {
+    brain.deps.engine.setHistory([...leading, ...keptItems]);
+    brain.deps.engine.refresh?.();
+    if (brain.exchangeTaints.length > 0) {
+      brain.exchangeTaints = keptTaints;
+    }
+    brain.turnsBegun += 1;
+    await brain.saveHistory();
+  }
+  const residualCount = previewBrainConversationErasure(brain, matchTokens).count;
+  return { executed: true, purgedCount, residualCount };
 }
 
 /** Persists conversation history and aligned per-turn taint provenance to sealed storage. */

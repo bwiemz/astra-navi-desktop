@@ -1,4 +1,7 @@
-import type { ErasureCascadeReceipt } from "../core/erasureCascade.ts";
+import type {
+  ErasureCascadePreviewResult,
+  ErasureCascadeReceipt,
+} from "../core/erasureCascade.ts";
 import type {
   AdaptiveScaffoldingProfile,
   AntiCollapseTurnDecision,
@@ -36,6 +39,7 @@ export const PROJECT_GRAPH_IPC_CHANNELS = {
   resetMastery: "project-graph:reset-mastery",
   setShowFullSolution: "project-graph:set-show-full-solution",
   evaluatePracticeTurn: "project-graph:evaluate-practice-turn",
+  previewEraseProject: "project-graph:preview-erase-project",
   eraseProject: "project-graph:erase-project",
   mcpCall: "project-graph:mcp-call",
 } as const;
@@ -155,6 +159,13 @@ export interface ProjectGraphPracticeTurnRequest {
   readonly stepFullSolution: string;
 }
 
+export interface ProjectGraphErasePreviewResponse {
+  readonly ok: boolean;
+  readonly projectId: string;
+  readonly preview?: ErasureCascadePreviewResult;
+  readonly error?: string;
+}
+
 export interface ProjectGraphEraseRequest {
   readonly projectId: string;
   readonly reason?: string;
@@ -227,6 +238,7 @@ export interface ProjectGraphWorkbenchBridge {
     decision?: AntiCollapseTurnDecision;
     error?: string;
   }>;
+  previewEraseProject?(input: { projectId: string }): Promise<ProjectGraphErasePreviewResponse>;
   eraseProject(input: ProjectGraphEraseRequest): Promise<ProjectGraphEraseResponse>;
   mcpCall(input: ProjectGraphMcpCallRequest): Promise<{
     ok: boolean;

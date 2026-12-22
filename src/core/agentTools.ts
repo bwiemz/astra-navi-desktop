@@ -124,7 +124,7 @@ import {
 import { withoutSecrets } from "./secrets.ts";
 import { classifyError, ownCodeFrameLabel, ownCodeFrames } from "./selfRepair/signature.ts";
 import type { RepairHint } from "./selfRepair/supervisor.ts";
-import { clip, mayPrintOutsideText, runCommand } from "./shell.ts";
+import { clip, isReadOnlyCommand, mayPrintOutsideText, runCommand } from "./shell.ts";
 import { DEFAULT_MAX_TOOL_STEPS, TOOL_STEP_LIMIT_REFUSAL } from "./sharedToolLoop.ts";
 import type { CommandSnapshotTargetPlan } from "./shellSnapshotTargets.ts";
 import type { CallGate, CallOutcome, TracedCall } from "./trace.ts";
@@ -340,6 +340,8 @@ export interface ToolHost {
   learnAddresses(urls: string[]): void;
   /** Records that the conversation now holds text written by someone other than the user. */
   noteOutsideText(): void;
+  /** Records output from a local read-only shell command (`ls`, `pwd`, etc.) without marking external taint. */
+  noteReadOnlyShellOutput?(): void;
   /**
    * Hands over what the tool read word for word (a compiler's, an IDE's or a test runner's
    * errors) for the card under her reply (8B-3b). It adds to `noteOutsideText` and never stands
@@ -1517,7 +1519,13 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
               await host.snapshotAfterChange(capturedSnapshotId).catch(() => undefined);
             }
           }
-          if (mayPrintOutsideText(input.command)) host.noteOutsideText();
+          if (mayPrintOutsideText(input.command)) {
+            if (isReadOnlyCommand(input.command) && host.noteReadOnlyShellOutput) {
+              host.noteReadOnlyShellOutput();
+            } else {
+              host.noteOutsideText();
+            }
+          }
           if (!effect.onlyLooks) host.noteChange(input.command);
           const status = result.timedOut
             ? "It was stopped after running too long."
@@ -1574,6 +1582,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          if (
+            host.exclusionPolicy?.isExcluded({ path }) ||
+            host.exclusionPolicy?.isExcluded({ path: input.path })
+          ) {
+            return `Refused to read "${basename(path)}": blocked by your privacy exclusion rules.`;
+          }
           if (
             isImmutableFormalSpecPath(input.path, policy.workspace) ||
             isImmutableFormalSpecPath(path, policy.workspace)
@@ -1686,6 +1700,12 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
         async (input) => {
           const policy = host.policy();
           const path = await resolveToolPath(input.path, policy);
+          if (
+            host.exclusionPolicy?.isExcluded({ path }) ||
+            host.exclusionPolicy?.isExcluded({ path: input.path })
+          ) {
+            return `Refused to write "${basename(path)}": blocked by your privacy exclusion rules.`;
+          }
           if (
             isImmutableFormalSpecPath(input.path, policy.workspace) ||
             isImmutableFormalSpecPath(path, policy.workspace)

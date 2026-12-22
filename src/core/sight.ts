@@ -411,19 +411,21 @@ export interface WindowVisualGroundResult {
  */
 export function scaleHiDpiWindowCrop(
   window: { x: number; y: number; width: number; height: number },
-  desktop: { width: number; height: number },
+  desktop: { width: number; height: number; originX?: number; originY?: number },
   image: { width: number; height: number },
 ): { left: number; top: number; cropW: number; cropH: number; scaleX: number; scaleY: number } {
   const screenW = Math.max(0, Math.round(image.width));
   const screenH = Math.max(0, Math.round(image.height));
+  const originX = typeof desktop.originX === "number" && Number.isFinite(desktop.originX) ? desktop.originX : 0;
+  const originY = typeof desktop.originY === "number" && Number.isFinite(desktop.originY) ? desktop.originY : 0;
   const scaleX = desktop.width > 0 ? screenW / desktop.width : 1;
   const scaleY = desktop.height > 0 ? screenH / desktop.height : 1;
   const clamp = (value: number, most: number): number =>
     Math.min(most, Math.max(0, Math.round(value)));
-  const left = clamp(window.x * scaleX, Math.max(0, screenW - 2));
-  const top = clamp(window.y * scaleY, Math.max(0, screenH - 2));
-  const right = clamp((window.x + window.width) * scaleX, screenW);
-  const bottom = clamp((window.y + window.height) * scaleY, screenH);
+  const left = clamp((window.x - originX) * scaleX, Math.max(0, screenW - 2));
+  const top = clamp((window.y - originY) * scaleY, Math.max(0, screenH - 2));
+  const right = clamp((window.x + window.width - originX) * scaleX, screenW);
+  const bottom = clamp((window.y + window.height - originY) * scaleY, screenH);
   return {
     left,
     top,
@@ -432,6 +434,36 @@ export function scaleHiDpiWindowCrop(
     scaleX,
     scaleY,
   };
+}
+
+/** Redacts rectangular regions on a PNG buffer with solid opaque `#000000` before OCR or vision. */
+export async function maskBlackRectsOnPng(
+  buf: Buffer,
+  imageSize: { width: number; height: number },
+  rects: readonly { x: number; y: number; width: number; height: number }[],
+): Promise<Buffer> {
+  if (rects.length === 0 || imageSize.width <= 0 || imageSize.height <= 0) return buf;
+  const clamped = rects
+    .map((r) => {
+      const x1 = Math.max(0, Math.min(imageSize.width, Math.floor(r.x)));
+      const y1 = Math.max(0, Math.min(imageSize.height, Math.floor(r.y)));
+      const x2 = Math.max(0, Math.min(imageSize.width, Math.ceil(r.x + r.width)));
+      const y2 = Math.max(0, Math.min(imageSize.height, Math.ceil(r.y + r.height)));
+      return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
+    })
+    .filter((r) => r.width > 0 && r.height > 0);
+  if (clamped.length === 0) return buf;
+  const sharp = await loadSharp();
+  const svgRects = clamped
+    .map((r) => `<rect x="${r.x}" y="${r.y}" width="${r.width}" height="${r.height}" fill="#000000"/>`)
+    .join("");
+  const overlay = Buffer.from(
+    `<svg xmlns="http://www.w3.org/2000/svg" width="${Math.round(imageSize.width)}" height="${Math.round(imageSize.height)}">${svgRects}</svg>`,
+  );
+  return sharp(buf)
+    .composite([{ input: overlay, top: 0, left: 0 }])
+    .png()
+    .toBuffer();
 }
 
 export const DEFAULT_COWORK_INTERVAL_MS = 1500;
@@ -3965,12 +3997,42 @@ export class Sight {
   /** Takes a picture of the whole screen, reads it, and deletes it. */
   async lookAtScreen(
     signal?: AbortSignal,
-    options?: { question?: string; windowTitle?: string },
+    options?: {
+      question?: string;
+      windowTitle?: string;
+      desktop?: { width: number; height: number; originX?: number; originY?: number };
+      maskRects?: readonly { x: number; y: number; width: number; height: number }[];
+    },
   ): Promise<Seen> {
     await mkdir(this.workDir, { recursive: true, mode: 0o700 });
     const file = join(this.workDir, `screen-${randomBytes(6).toString("hex")}.png`);
     try {
       await this.captureWholeScreen(file, signal);
+      if (options?.maskRects && options.maskRects.length > 0 && options.desktop) {
+        const sharp = await loadSharp();
+        const raw = await readFile(file);
+        const meta = await sharp(raw).metadata();
+        const screenW = meta.width ?? options.desktop.width;
+        const screenH = meta.height ?? options.desktop.height;
+        const ox =
+          typeof options.desktop.originX === "number" && Number.isFinite(options.desktop.originX)
+            ? options.desktop.originX
+            : 0;
+        const oy =
+          typeof options.desktop.originY === "number" && Number.isFinite(options.desktop.originY)
+            ? options.desktop.originY
+            : 0;
+        const sx = options.desktop.width > 0 ? screenW / options.desktop.width : 1;
+        const sy = options.desktop.height > 0 ? screenH / options.desktop.height : 1;
+        const scaled = options.maskRects.map((r) => ({
+          x: (r.x - ox) * sx,
+          y: (r.y - oy) * sy,
+          width: r.width * sx,
+          height: r.height * sy,
+        }));
+        const masked = await maskBlackRectsOnPng(raw, { width: screenW, height: screenH }, scaled);
+        await writeFile(file, masked, { mode: 0o600 });
+      }
       const latch = this.noteVisualCapture({
         source: "screen",
         ...(options?.windowTitle ? { title: options.windowTitle } : {}),
@@ -3998,6 +4060,8 @@ export class Sight {
     controls: readonly Control[];
     /** Her own windows' boxes in layout units: no mark is made on them. */
     excludeRects?: readonly { x: number; y: number; width: number; height: number }[];
+    /** Private or excluded windows overlapping this window (in window-local layout units): blacked out before OCR/vision. */
+    maskRects?: readonly { x: number; y: number; width: number; height: number }[];
     question?: string;
     signal?: AbortSignal;
   }): Promise<SomSeen> {
@@ -4045,10 +4109,22 @@ export class Sight {
         };
       }
 
-      const cropBuf = await sharp(screenFile)
+      const rawCropBuf = await sharp(screenFile)
         .extract({ left, top, width: cropW, height: cropH })
         .png()
         .toBuffer();
+      const cropBuf = options.maskRects?.length
+        ? await maskBlackRectsOnPng(
+            rawCropBuf,
+            { width: cropW, height: cropH },
+            options.maskRects.map((rect) => ({
+              x: rect.x * scaleX,
+              y: rect.y * scaleY,
+              width: rect.width * scaleX,
+              height: rect.height * scaleY,
+            })),
+          )
+        : rawCropBuf;
 
       const scaledControls: readonly Control[] =
         scaleX === 1 && scaleY === 1
@@ -4074,14 +4150,18 @@ export class Sight {
           signal: options.signal,
           imageSize: { width: cropW, height: cropH },
         });
+        const combinedExcludeRects = [
+          ...(options.excludeRects ?? []),
+          ...(options.maskRects ?? []),
+        ];
         const marks = buildSomMarks({
           window: { x: left, y: top, width: cropW, height: cropH },
           desktop: { width: screenW, height: screenH },
           controls: scaledControls,
           ocrBoxes: ocr.boxes,
-          ...(options.excludeRects?.length
+          ...(combinedExcludeRects.length > 0
             ? {
-                excludeRects: options.excludeRects.map((rect) => ({
+                excludeRects: combinedExcludeRects.map((rect) => ({
                   x: rect.x * scaleX,
                   y: rect.y * scaleY,
                   width: rect.width * scaleX,

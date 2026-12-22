@@ -148,6 +148,24 @@ export function syncHistoryFromActiveSession(host: SessionManagerHost): void {
 }
 
 /** The conversation without its system prompt. */
+export function consumeDroppedExchanges(host: SessionManagerHost): number {
+  let dropped = 0;
+  const routed = host.getRoutedSession();
+  if (routed && !host.isRoutedStale() && typeof routed.session.consumeDroppedExchanges === "function") {
+    dropped += routed.session.consumeDroppedExchanges();
+  }
+  const remote = host.getRemoteSession();
+  if (remote && !host.isRemoteStale() && typeof remote.consumeDroppedExchanges === "function") {
+    dropped += remote.consumeDroppedExchanges();
+  }
+  const loaded = host.getLoaded();
+  const loadedSession = loaded?.session as { consumeDroppedExchanges?(): number } | undefined;
+  if (loaded && !loaded.stale && typeof loadedSession?.consumeDroppedExchanges === "function") {
+    dropped += loadedSession.consumeDroppedExchanges();
+  }
+  return dropped;
+}
+
 export function getHistory(host: SessionManagerHost): ChatHistoryItem[] {
   const routedSession = host.getRoutedSession();
   if (routedSession && !host.isRoutedStale()) {

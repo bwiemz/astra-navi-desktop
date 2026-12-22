@@ -494,6 +494,43 @@ export function buildSyncConnectorsRpcHandlers(
       });
     },
     "memory.erasureReceipts": () => listErasureReceipts(),
+    "exclusions.list": () => {
+      const policy = deps.getMemoryStore()?.getExclusionPolicy();
+      if (!policy) return { ok: false, rules: [], error: "Memory store is locked or unavailable." };
+      return { ok: true, rules: policy.listRules() };
+    },
+    "exclusions.add": (params) => {
+      const policy = deps.getMemoryStore()?.getExclusionPolicy();
+      if (!policy) return { ok: false, error: "Memory store is locked or unavailable." };
+      const strList = (key: string): string[] =>
+        Array.isArray(params[key])
+          ? params[key].filter((x): x is string => typeof x === "string" && x.trim().length > 0).map((x) => x.trim())
+          : [];
+      const apps = strList("apps");
+      const urls = strList("urls");
+      const paths = strList("paths");
+      const reason = typeof params["reason"] === "string" && params["reason"].trim() ? params["reason"].trim() : undefined;
+      if (apps.length === 0 && urls.length === 0 && paths.length === 0) {
+        return { ok: false, error: "Provide at least one app, URL, or path exclusion pattern." };
+      }
+      const rule = policy.addRule({
+        ...(apps.length > 0 ? { apps } : {}),
+        ...(urls.length > 0 ? { urls } : {}),
+        ...(paths.length > 0 ? { paths } : {}),
+        ...(reason ? { reason } : {}),
+      });
+      return { ok: true, rule, rules: policy.listRules() };
+    },
+    "exclusions.remove": (params) => {
+      const policy = deps.getMemoryStore()?.getExclusionPolicy();
+      if (!policy) return { ok: false, error: "Memory store is locked or unavailable." };
+      const id = typeof params["id"] === "string" ? params["id"].trim() : "";
+      if (!id) return { ok: false, error: 'Missing required "id".' };
+      const target = policy.listRules().find((r) => r.id === id);
+      if (target?.locked) return { ok: false, error: "Locked default exclusion rules cannot be removed." };
+      const removed = policy.removeRule(id);
+      return { ok: removed, removed, rules: policy.listRules(), ...(removed ? {} : { error: `Exclusion rule "${id}" not found.` }) };
+    },
     "sync.continuityReplicas": () => {
       const syncBridge = getSyncBridge();
       return {

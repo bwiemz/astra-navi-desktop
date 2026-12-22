@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
 import {
-  normalizeEntity,
-  normalizeField,
-  type MemoryStore,
-} from "./memory.ts";
+  buildMemoryTextFingerprint as buildMemoryTextFingerprintLeaf,
+  buildTripleFingerprint as buildTripleFingerprintLeaf,
+} from "./memory/tombstones.ts";
+import { type MemoryStore } from "./memory.ts";
 import type { OpenLoopTracker } from "./openLoops.ts";
 import type { Recall } from "./recall.ts";
 import {
@@ -108,18 +108,14 @@ interface JournalRow {
   meta: string;
 }
 
-function normalizeFingerprintValue(raw: string): string {
-  return (raw.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).join(" ");
-}
-
 /** Deterministic canonical fingerprint for a structured `(subject, field, value)` triple. */
 export function buildTripleFingerprint(subject: string, field: string, value: string): string {
-  return `triple:${normalizeEntity(subject)}::${normalizeField(field)}::${normalizeFingerprintValue(value)}`;
+  return buildTripleFingerprintLeaf(subject, field, value);
 }
 
 /** Deterministic canonical fingerprint for a free-text promoted memory. */
 export function buildMemoryTextFingerprint(text: string): string {
-  return `text:${normalizeFingerprintValue(text)}`;
+  return buildMemoryTextFingerprintLeaf(text);
 }
 
 function parseKind(raw: string | null): DreamingJournalKind {

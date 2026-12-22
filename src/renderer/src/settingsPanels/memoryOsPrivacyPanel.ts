@@ -346,4 +346,86 @@ export const MEMORY_OS_PRIVACY_NODES: readonly PanelNode[] = [
       ],
     ],
   ],
+  [
+    "div",
+    { id: "exclusion-rules-panel", class: "card", "data-panel": "exclusion-rules" },
+      [
+        ["h3", null, ["Privacy Exclusion Rules"]],
+        [
+          "p",
+          { class: "note" },
+          [
+            "Block Astra from reading specific folders/files, inspecting specific websites, or interacting with specific apps. Saved sealed in exclusions.enc.",
+          ],
+        ],
+        [
+          "div",
+          { class: "row" },
+          [
+            ["span", { class: "what" }, ["App Name"]],
+            [
+              "input",
+              {
+                id: "exclusion-app-input",
+                type: "text",
+                "aria-label": "Excluded app name",
+                placeholder: "e.g. KeePassXC or Signal",
+                autocomplete: "off",
+              },
+            ],
+          ],
+        ],
+        [
+          "div",
+          { class: "row" },
+          [
+            ["span", { class: "what" }, ["URL / Domain"]],
+            [
+              "input",
+              {
+                id: "exclusion-url-input",
+                type: "text",
+                "aria-label": "Excluded URL or domain",
+                placeholder: "e.g. bank.example.com",
+                autocomplete: "off",
+              },
+            ],
+          ],
+        ],
+        [
+          "div",
+          { class: "row" },
+          [
+            ["span", { class: "what" }, ["Folder or File Pattern"]],
+            [
+              "input",
+              {
+                id: "exclusion-path-input",
+                type: "text",
+                "aria-label": "Excluded folder or file pattern",
+                placeholder: "e.g. ~/Documents/Taxes/**",
+                autocomplete: "off",
+              },
+            ],
+          ],
+        ],
+        [
+          "div",
+          { class: "backup-actions" },
+          [
+            [
+              "button",
+              { id: "exclusion-add-btn", type: "button", class: "primary" },
+              ["Add Exclusion Rule"],
+            ],
+          ],
+        ],
+        [
+          "p",
+          { id: "exclusion-status-line", class: "why", role: "status", "aria-live": "polite" },
+          ["No custom exclusion rule changes pending."],
+        ],
+        ["ul", { id: "exclusion-rules-list", class: "mcp-list" }, []],
+      ],
+  ],
 ];

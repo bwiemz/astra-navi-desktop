@@ -172,6 +172,7 @@ import type {
 } from "../shared/avatarStudioIpc.ts";
 import type {
   AnlifeBundleBridge,
+  ExclusionsBridge,
   BetaDiagnosticsBridge,
   ErasureCascadeBridge,
   MemoryOsBridge,
@@ -1119,6 +1120,16 @@ const bridge: SettingsBridge = {
     importBundle: (input) =>
       ipcRenderer.invoke("settings:anlife-import", input) as ReturnType<
         AnlifeBundleBridge["importBundle"]
+      >,
+  },
+  exclusions: {
+    list: () =>
+      ipcRenderer.invoke("settings:exclusions-list") as ReturnType<ExclusionsBridge["list"]>,
+    add: (input) =>
+      ipcRenderer.invoke("settings:exclusions-add", input) as ReturnType<ExclusionsBridge["add"]>,
+    remove: (id) =>
+      ipcRenderer.invoke("settings:exclusions-remove", id) as ReturnType<
+        ExclusionsBridge["remove"]
       >,
   },
   onboardingShipping: {

@@ -8,6 +8,12 @@ import type { CrashHealthStore } from "./crashReport.ts";
 import type { Dreaming3CompartmentManager } from "./dreaming3Compartments.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import {
+  previewLiveErasureSurfaces,
+  previewProjectGraphSurface,
+  purgeLiveErasureSurfaces,
+  type ErasureLiveSurfacesInput,
+} from "./erasureLiveSurfaces.ts";
 import type { FastWeightShadowErasureReport } from "./fastWeightShadowState.ts";
 import type { HostRamKvTierManager } from "./hostRamKvTiering.ts";
 import type { InterruptionTelemetryStore } from "./interruptionTelemetry.ts";
@@ -319,6 +325,15 @@ export const ErasureCascadeReceiptSchema = z.object({
         residualRows: z.number().int().min(0),
       })
       .optional(),
+    liveConversation: z
+      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
+      .optional(),
+    journal: z
+      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
+      .optional(),
+    companionState: z
+      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
+      .optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -341,7 +356,7 @@ export type CowFilesystemProbeFn = (
   input: CowFilesystemProbeInput,
 ) => Promise<CowSnapshotAudit> | CowSnapshotAudit;
 
-export interface ErasureCascadeSurfaces {
+export interface ErasureCascadeSurfaces extends ErasureLiveSurfacesInput {
   readonly memoryStore?: MemoryStore | null;
   readonly herStore?: HerStore | null;
   readonly memoryOs?: MemoryOsStore | null;
@@ -369,7 +384,7 @@ export interface ErasureCascadeSurfaces {
   /** Optional Phase v6.4 Bi-Temporal Project Knowledge Graph purged atomically across all 7 surfaces. */
   readonly projectKnowledgeGraph?: Pick<
     ProjectKnowledgeGraphStore,
-    "purgeProject" | "inspectProjectTextForAudit"
+    "purgeProject" | "inspectProjectTextForAudit" | "queryFacts" | "getProjectAstGraph" | "listResolutionEpisodes" | "listSkillMastery"
   > | null;
   /** Optional LessonsStore whose project-scoped mastery records are purged alongside project erasure. */
   readonly lessonsStore?: Pick<LessonsStore, "purgeProjectMastery"> | null;
@@ -419,7 +434,16 @@ export interface ErasureCascadeExecutionResult {
 }
 
 export interface ErasurePreviewExcerpt {
-  readonly surface: "memory" | "episode" | "turn" | "memory_os" | "vcr" | "eval_log";
+  readonly surface:
+    | "memory"
+    | "episode"
+    | "turn"
+    | "memory_os"
+    | "vcr"
+    | "eval_log"
+    | "conversation"
+    | "journal"
+    | "companion_state";
   readonly id: string;
   readonly snippet: string;
 }
@@ -436,6 +460,13 @@ export interface ErasureCascadePreviewResult {
     readonly memoryOsNodes: number;
     readonly vcrCassettes: number;
     readonly evalLogLines: number;
+    readonly conversationExchanges?: number;
+    readonly journalTurns?: number;
+    readonly companionEntries?: number;
+    readonly projectGraphFacts?: number;
+    readonly projectGraphSymbols?: number;
+    readonly projectGraphEpisodes?: number;
+    readonly projectGraphMastery?: number;
     readonly totalMatches: number;
   };
   readonly excerpts: readonly ErasurePreviewExcerpt[];
@@ -890,7 +921,17 @@ export async function previewCryptographicErasure(input: {
   readonly matchTokens?: readonly string[];
   readonly surfaces: Pick<
     ErasureCascadeSurfaces,
-    "memoryStore" | "herStore" | "memoryOs" | "vcrDir" | "evalLogPaths"
+    | "memoryStore"
+    | "herStore"
+    | "memoryOs"
+    | "vcrDir"
+    | "evalLogPaths"
+    | "projectKnowledgeGraph"
+    | "brain"
+    | "learner"
+    | "companionState"
+    | "encryptedStore"
+    | "dataDir"
   >;
 }): Promise<ErasureCascadePreviewResult> {
   const initialTargetIds = [
@@ -899,10 +940,7 @@ export async function previewCryptographicErasure(input: {
   const compartmentId = input.compartmentId?.trim() || undefined;
   const projectId = input.projectId?.trim() || undefined;
   const rawMatchTokens = [
-    ...new Set([
-      ...(input.matchTokens ?? []).map((t) => t.trim()).filter(Boolean),
-      ...(projectId ? [projectId] : []),
-    ]),
+    ...new Set((input.matchTokens ?? []).map((t) => t.trim()).filter(Boolean)),
   ];
   const matcher = compileErasureTokenMatcher(rawMatchTokens);
   const expandedIds = new Set<string>(initialTargetIds);
@@ -933,15 +971,9 @@ export async function previewCryptographicErasure(input: {
   }
 
   const allCascadeIds = [...expandedIds];
-  const allMatchNeedles = [
-    ...new Set([
-      ...allCascadeIds,
-      ...(compartmentId ? [compartmentId] : []),
-      ...rawMatchTokens,
-    ]),
-  ];
-  const allMatcher = compileErasureTokenMatcher(allMatchNeedles);
-
+  const allMatcher = compileErasureTokenMatcher([
+    ...new Set([...initialTargetIds, ...rawMatchTokens]),
+  ]);
   let memoryFacts = 0;
   let memoryEdges = 0;
   let turns = 0;
@@ -949,7 +981,8 @@ export async function previewCryptographicErasure(input: {
     const memPreview = input.surfaces.memoryStore.previewForErasureCascade({
       targetIds: allCascadeIds,
       ...(compartmentId ? { compartmentId } : {}),
-      matchTokens: allMatchNeedles,
+      ...(projectId ? { projectId } : {}),
+      matchTokens: rawMatchTokens,
     });
     memoryFacts = memPreview.memoryCount;
     memoryEdges = memPreview.edgeCount;
@@ -1071,7 +1104,31 @@ export async function previewCryptographicErasure(input: {
     }
   }
 
-  const totalMatches = memoryFacts + memoryEdges + episodes + turns + memoryOsNodes + vcrCassettes + evalLogLines;
+  const {
+    projectGraphFacts,
+    projectGraphSymbols,
+    projectGraphEpisodes,
+    projectGraphMastery,
+  } = await previewProjectGraphSurface(input.surfaces.projectKnowledgeGraph, projectId);
+
+  const livePreview = await previewLiveErasureSurfaces(input.surfaces, rawMatchTokens);
+  for (const ex of livePreview.excerpts) pushExcerpt(ex);
+
+  const totalMatches =
+    memoryFacts +
+    memoryEdges +
+    episodes +
+    turns +
+    memoryOsNodes +
+    vcrCassettes +
+    evalLogLines +
+    livePreview.conversationExchanges +
+    livePreview.journalTurns +
+    livePreview.companionEntries +
+    projectGraphFacts +
+    projectGraphSymbols +
+    projectGraphEpisodes +
+    projectGraphMastery;
   return {
     targetIds: initialTargetIds,
     matchTokens: [...matcher.tokens],
@@ -1084,6 +1141,13 @@ export async function previewCryptographicErasure(input: {
       memoryOsNodes,
       vcrCassettes,
       evalLogLines,
+      conversationExchanges: livePreview.conversationExchanges,
+      journalTurns: livePreview.journalTurns,
+      companionEntries: livePreview.companionEntries,
+      projectGraphFacts,
+      projectGraphSymbols,
+      projectGraphEpisodes,
+      projectGraphMastery,
       totalMatches,
     },
     excerpts,
@@ -1110,10 +1174,7 @@ export async function executeCryptographicErasure(
   const compartmentId = request.compartmentId?.trim() || undefined;
   const projectId = request.projectId?.trim() || undefined;
   const matchTokens = [
-    ...new Set([
-      ...(request.matchTokens ?? []).map((t) => t.trim()).filter(Boolean),
-      ...(projectId ? [projectId] : []),
-    ]),
+    ...new Set((request.matchTokens ?? []).map((t) => t.trim()).filter(Boolean)),
   ];
 
   // Expand cascade IDs across Surfaces 2 & 3 first so downstream surfaces purge descendants too.
@@ -1218,14 +1279,7 @@ export async function executeCryptographicErasure(
   }
 
   const allCascadeIds = [...expandedCascadeIds];
-  const allMatchNeedles = [
-    ...new Set([
-      ...allCascadeIds,
-      ...(compartmentId ? [compartmentId] : []),
-      ...matchTokens,
-    ]),
-  ];
-
+  const allMatchNeedles = [...new Set([...initialTargetIds, ...matchTokens])];
   // Surface 1: SQLite rows & vectors (`MemoryStore` / `HerStore` + `secure_delete = ON` + `VACUUM`)
   let sqliteExecuted = false;
   let purgedMemoryCount = 0;
@@ -1238,7 +1292,8 @@ export async function executeCryptographicErasure(
     const memRes = await surfaces.memoryStore.purgeForErasureCascade({
       targetIds: allCascadeIds,
       ...(compartmentId ? { compartmentId } : {}),
-      matchTokens: allMatchNeedles,
+      ...(projectId ? { projectId } : {}),
+      matchTokens,
     });
     purgedMemoryCount += memRes.purgedMemoryIds.length;
     purgedVectorRows += memRes.purgedVectorRows;
@@ -1665,13 +1720,18 @@ export async function executeCryptographicErasure(
     prevReceiptHash,
   };
 
-  const receiptHash = computeErasureReceiptHash(unsignedReceipt);
+  const liveSurfaceReports = await purgeLiveErasureSurfaces(surfaces, matchTokens);
+  const receiptHash = computeErasureReceiptHash({
+    ...unsignedReceipt,
+    surfaces: { ...unsignedReceipt.surfaces, ...liveSurfaceReports },
+  });
   const signatureB64 = surfaces.signingPrivateKeyPem
     ? sign(null, Buffer.from(receiptHash, "utf8"), surfaces.signingPrivateKeyPem).toString("base64")
     : null;
 
   const receipt: ErasureCascadeReceipt = ErasureCascadeReceiptSchema.parse({
     ...unsignedReceipt,
+    surfaces: { ...unsignedReceipt.surfaces, ...liveSurfaceReports },
     receiptHash,
     signatureB64,
   });

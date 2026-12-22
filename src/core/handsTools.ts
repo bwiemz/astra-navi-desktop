@@ -6,6 +6,7 @@ import {
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
   actOnWindow,
   desktopLayout,
@@ -88,6 +89,8 @@ export interface HandsServices {
   adapter?: PlatformAdapter;
   /** Optional Anti-Cheat Safe Game Mode boundary guard blocking virtual HID during protected games. */
   antiCheatGuard?: AntiCheatBoundaryGuard;
+  /** Optional unified ExclusionPolicy blocking interaction with excluded apps/titles/URLs. */
+  exclusionPolicy?: ExclusionPolicy;
   /** Optional master hands-off state check shared identically across platforms. */
   isHandsOff?: () => boolean;
   /** Her eyes, for programs that do not describe their controls. */
@@ -1242,6 +1245,17 @@ export function createHandsTools(
           const settled = targetFor(input) ?? pickTarget(step, layout.windows, ownApps);
           const target = layout.windows.find((window) => window.id === settled.id);
           if (!target) return "That window is gone.";
+          if (
+            services.exclusionPolicy?.isExcluded({
+              app: target.app,
+              title: target.title,
+            })
+          ) {
+            return replaceInternalCaptain(
+              "That window is excluded by your privacy exclusion rules. You do not read or touch it.",
+              host.userAddress?.(),
+            );
+          }
           const activeForeground = layout.windows.find((window) => window.active) ?? null;
           if (
             step.action !== "controls" ||

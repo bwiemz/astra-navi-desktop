@@ -54,6 +54,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
       home: deps.environment.home,
       isKnownAddress: (url) => brain.knownAddresses.has(normalizeKnownAddressKey(url)),
       readOutsideText: brain.readOutsideText,
+      ...(brain.readOutsideText ? { onlyLocalReadOnlyOutsideText: !brain.externalOutsideText } : {}),
       ...(brain.visualTaint
         ? { visualTaint: true, visualTaintSource: brain.visualTaint.source }
         : {}),
@@ -120,6 +121,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
             mcpPolicy: mcp.policyHook(() => ({
               workspace: deps.environment.workspace,
               readOutsideText: brain.readOutsideText,
+      ...(brain.readOutsideText ? { onlyLocalReadOnlyOutsideText: !brain.externalOutsideText } : {}),
               ...(brain.visualTaint ? { visualTaint: true } : {}),
               handsOff: deps.config.value.handsOff,
               sequenceGuard: brain.sequenceGuard,
@@ -193,11 +195,20 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
     noteOutsideText: () => {
       brain.outsideNotes += 1;
       brain.readOutsideText = true;
+      brain.externalOutsideText = true;
       brain.nonPulseOutsideText = true;
       brain.lanOwnerHandoffBlocked = true;
       brain.nonPulseLanHandoffBlocked = true;
       brain.noteOutsideTextInActiveCall = true;
       brain.shadowIfc.recordTaintSignal("outside_text", "public");
+    },
+    noteReadOnlyShellOutput: () => {
+      brain.outsideNotes += 1;
+      brain.readOutsideText = true;
+      brain.nonPulseOutsideText = true;
+      brain.lanOwnerHandoffBlocked = true;
+      brain.nonPulseLanHandoffBlocked = true;
+      brain.noteOutsideTextInActiveCall = true;
     },
     noteDetail: (items) => {
       if (!brain.isBeingWritten(turnStop)) return;
@@ -206,6 +217,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
     noteVisualTaint: (seen) => {
       brain.outsideNotes += 1;
       brain.readOutsideText = true;
+      brain.externalOutsideText = true;
       brain.visualTaint = { source: seen.app ?? seen.source };
       brain.lanOwnerHandoffBlocked = true;
       brain.shadowIfc.recordTaintSignal(

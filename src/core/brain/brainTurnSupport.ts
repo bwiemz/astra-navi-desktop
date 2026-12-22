@@ -58,6 +58,9 @@ export function buildCoreBuiltInToolsMap(
       ? {
           ...createDesktopTools(host, {
             ...deps.desktop,
+            ...(brain.exclusionPolicy && !deps.desktop.exclusionPolicy
+              ? { exclusionPolicy: brain.exclusionPolicy }
+              : {}),
             ...(deps.semanticResolver && !deps.desktop.semanticResolver
               ? { semanticResolver: deps.semanticResolver }
               : {}),
@@ -86,6 +89,9 @@ export function buildCoreBuiltInToolsMap(
     ...(deps.hands && deps.config.value.hands.inPrograms
       ? createHandsTools(host, {
           ...deps.hands,
+          ...(brain.exclusionPolicy && !deps.hands.exclusionPolicy
+            ? { exclusionPolicy: brain.exclusionPolicy }
+            : {}),
           isHandsOff: () =>
             deps.hands?.isHandsOff?.() === true || deps.isPointerTakenOver?.() === true,
           ...(deps.semanticResolver && !deps.hands.semanticResolver

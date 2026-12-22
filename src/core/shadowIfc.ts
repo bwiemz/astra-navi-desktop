@@ -86,6 +86,7 @@ export interface ShadowIfcContextSnapshot {
   readonly workspace?: string;
   readonly home?: string;
   readonly readOutsideText?: boolean;
+  readonly onlyLocalReadOnlyOutsideText?: boolean;
   readonly visualTaint?: boolean;
   /** Alias for `visualTaint` set automatically on every Phase v7.3 vision-sidecar turn. */
   readonly visionTainted?: boolean;
@@ -1244,19 +1245,15 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
       (l) =>
         l.integrity === "untrusted_external" &&
         (l.taintSources.length === 0 ||
-          l.taintSources.some((src) => src !== "run_command" && src !== "read_file")),
+          l.taintSources.some((src) => src !== "run_command")),
     );
     const hasProvenLocalReadOnlyTaint =
       sessionLabels.length > 0 &&
       !hasExternalSessionTaint &&
-      sessionLabels.some(
-        (l) =>
-          l.taintSources.some((src) => src === "run_command" || src === "read_file") ||
-          (l.integrity === "derived_trusted" &&
-            l.provenanceChain.some((p) => p.startsWith("tool:read_file:"))),
-      );
+      sessionLabels.some((l) => l.taintSources.some((src) => src === "run_command"));
     const outsideTextPermitsReadOnlyShell =
-      !context?.readOutsideText || hasProvenLocalReadOnlyTaint;
+      !context?.readOutsideText ||
+      (context.onlyLocalReadOnlyOutsideText !== false && hasProvenLocalReadOnlyTaint);
     const isCleanReadOnlyShell =
       toolName === "run_command" &&
       Boolean(cmd) &&

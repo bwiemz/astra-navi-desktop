@@ -4,6 +4,7 @@ import type { ConfigStore } from "../../core/config.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import {
   executeCryptographicErasure,
+  previewCryptographicErasure,
   type ErasureReceiptStore,
 } from "../../core/erasureCascade.ts";
 import {
@@ -32,6 +33,7 @@ import { withoutSecrets } from "../../core/secrets.ts";
 import type { HerStore } from "../../core/store.ts";
 import type {
   ProjectGraphAstSummary,
+  ProjectGraphErasePreviewResponse,
   ProjectGraphEraseResponse,
   ProjectGraphMasteryView,
   ProjectGraphWorkbenchSnapshot,
@@ -541,6 +543,36 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
       }
     },
 
+    "projectGraph.previewEraseProject": async (params): Promise<ProjectGraphErasePreviewResponse> => {
+      const projectId = strParam(params, "projectId");
+      if (!projectId) {
+        return { ok: false, projectId: "", error: 'Missing required "projectId".' };
+      }
+      try {
+        const pg = requireUnlockedStore("previewing project erasure");
+        const preview = await previewCryptographicErasure({
+          projectId,
+          compartmentId: projectId,
+          targetIds: [],
+          matchTokens: [],
+          surfaces: {
+            projectKnowledgeGraph: pg,
+            memoryStore: deps.getMemoryStore?.() ?? null,
+            herStore: deps.getHerStore?.() ?? null,
+            memoryOs: deps.getMemoryOs?.() ?? null,
+            dataDir: deps.dataPath,
+          },
+        });
+        return { ok: true, projectId, preview };
+      } catch (err) {
+        return {
+          ok: false,
+          projectId,
+          error: withoutSecrets(err instanceof Error ? err.message : String(err)),
+        };
+      }
+    },
+
     "projectGraph.eraseProject": async (params): Promise<ProjectGraphEraseResponse> => {
       const projectId = strParam(params, "projectId");
       if (!projectId) {
@@ -553,8 +585,8 @@ export function createProjectGraphHandlers(deps: ProjectGraphHandlersDeps): Proj
         const cascadeRes = await executeCryptographicErasure({
           projectId,
           compartmentId: projectId,
-          targetIds: [projectId],
-          matchTokens: [projectId],
+          targetIds: [],
+          matchTokens: [],
           reason,
           requestedBy: "owner",
           surfaces: {
