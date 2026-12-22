@@ -118,6 +118,7 @@ export interface Tb5TensorParallelDispatchRequest {
   readonly hooks?: Partial<ClusterStreamHooks>;
   readonly connectTimeoutMs?: number;
   readonly idleTimeoutMs?: number;
+  readonly firstTokenTimeoutMs?: number;
   readonly extraConfigKeys?: Record<string, unknown>;
 }
 
@@ -633,6 +634,7 @@ export class Tb5RdmaBridge {
         request.chatRequest,
         {
           idleTimeoutMs: request.idleTimeoutMs,
+          firstTokenTimeoutMs: request.firstTokenTimeoutMs,
           signal: request.hooks?.signal,
           onToken: (delta, idx) => {
             streamed += delta;

@@ -1,5 +1,6 @@
 import type { ChatHistoryItem, ChatModelResponse } from "node-llama-cpp";
 import { replaceInternalCaptain } from "./characterLayer.ts";
+import { estimateTextTokens } from "./contextFit.ts";
 import { estimateLongHorizonMissionKv, type KvQuantBits } from "./kvCompression.ts";
 
 /**
@@ -285,8 +286,7 @@ export async function compact(
 ): Promise<Compacted> {
   const sizeOf = (list: readonly ChatHistoryItem[]): number => {
     const text = historyText(list);
-    // Without a model in memory to count with, four characters to a token is close enough.
-    return deps.countTokens(text) ?? Math.ceil(text.length / 4);
+    return deps.countTokens(text) ?? estimateTextTokens(text);
   };
   const before = sizeOf(items);
   const unchanged: Compacted = {
@@ -336,7 +336,7 @@ export async function compact(
     left = true;
   }
   // An earlier summary carried along takes its share of the room.
-  const tokensOf = (text: string): number => deps.countTokens(text) ?? Math.ceil(text.length / 2);
+  const tokensOf = (text: string): number => deps.countTokens(text) ?? estimateTextTokens(text);
   const sourceRoom = Math.max(600, MAX_SUMMARY_SOURCE_TOKENS - (carried ? tokensOf(carried) : 0));
   for (let tries = 0; tries < 4; tries += 1) {
     const tokens = tokensOf(source);

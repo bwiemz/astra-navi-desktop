@@ -103,11 +103,34 @@ export interface QueuedContinuityAction {
   resolvedAtMs?: number;
 }
 
+export interface QueuedActionResolutionEvent {
+  readonly actionId: string;
+  readonly approvalId: string;
+  readonly command: string;
+  readonly actionDigest: string;
+  readonly allow: boolean;
+  readonly deviceId: string;
+  readonly endpoint: ContinuityEndpoint;
+  readonly tokenId: string;
+}
+
+export type QueuedActionResolver = (
+  event: QueuedActionResolutionEvent,
+) => { readonly ok: boolean; readonly code?: string; readonly message?: string } | undefined;
+
 export interface ContinuityApprovalExecutionResult {
   readonly ok: boolean;
   readonly status: number;
   readonly error?: string;
-  readonly code?: CrossDeviceApprovalVerifyErrorCode | "ACTION_NOT_FOUND" | "ALREADY_RESOLVED" | "OWNER_REQUIRED";
+  readonly code?:
+    | CrossDeviceApprovalVerifyErrorCode
+    | "ACTION_NOT_FOUND"
+    | "ALREADY_RESOLVED"
+    | "OWNER_REQUIRED"
+    | "ACTION_REJECTED"
+    | "VAULT_LOCKED"
+    | "HANDS_OFF"
+    | "INVALID_STEP_STATE";
   readonly reason: string;
   readonly approvalId?: string;
   readonly actionId?: string;
@@ -231,6 +254,8 @@ export class StationContinuityHub {
   private readonly options: StationContinuityHubOptions;
   private readonly clients = new Set<ContinuityWsClient>();
   private readonly queuedActions = new Map<string, QueuedContinuityAction>();
+  private readonly queuedActionResolvers = new Map<string, QueuedActionResolver>();
+  private readonly queuedActionResolvedListeners = new Set<QueuedActionResolver>();
   private readonly seenTokenIds = new Map<string, number>();
   private readonly devicePublicKeys = new Map<string, string>();
   private readonly unsubscribeLedger: () => void;
@@ -265,6 +290,14 @@ export class StationContinuityHub {
     this.devicePublicKeys.set(cleanId, publicKeyPem.trim());
   }
 
+  /** Subscribes to verified Phone/Watch/XR resolutions of queued continuity actions. */
+  subscribeQueuedActionResolved(listener: QueuedActionResolver): () => void {
+    this.queuedActionResolvedListeners.add(listener);
+    return () => {
+      this.queuedActionResolvedListeners.delete(listener);
+    };
+  }
+
   /** Queues a room or desktop action that can be approved via cryptographic `CrossDeviceApprovalToken` unless `pcOnly: true`. */
   queueAction(input: {
     actionId?: string;
@@ -274,6 +307,7 @@ export class StationContinuityHub {
     pcOnly?: boolean;
     sourceEndpoint?: ContinuityEndpoint;
     roomId?: string;
+    onResolve?: QueuedActionResolver;
   }): QueuedContinuityAction {
     const actionId =
       input.actionId?.trim() || `act_${randomBytes(10).toString("base64url")}`;
@@ -293,10 +327,138 @@ export class StationContinuityHub {
     };
     if (this.queuedActions.size >= 256) {
       const oldest = this.queuedActions.keys().next().value;
-      if (oldest) this.queuedActions.delete(oldest);
+      if (oldest) {
+        this.queuedActions.delete(oldest);
+        this.queuedActionResolvers.delete(oldest);
+      }
     }
     this.queuedActions.set(action.actionId, action);
+    if (input.onResolve) {
+      this.queuedActionResolvers.set(action.actionId, input.onResolve);
+    }
     return action;
+  }
+
+  private dispatchQueuedActionResolution(
+    action: QueuedContinuityAction,
+    event: QueuedActionResolutionEvent,
+  ):
+    | { readonly ok: true }
+    | {
+        readonly ok: false;
+        readonly code: NonNullable<ContinuityApprovalExecutionResult["code"]>;
+        readonly message: string;
+      } {
+    const resolver = this.queuedActionResolvers.get(action.actionId);
+    const callbacks: QueuedActionResolver[] = [];
+    if (resolver) callbacks.push(resolver);
+    for (const listener of this.queuedActionResolvedListeners) {
+      if (listener !== resolver) callbacks.push(listener);
+    }
+    const normalizeCode = (
+      raw: string | undefined,
+    ): NonNullable<ContinuityApprovalExecutionResult["code"]> => {
+      switch (raw) {
+        case "PC_ONLY_ACTION_REJECTED":
+        case "ACTION_NOT_FOUND":
+        case "ALREADY_RESOLVED":
+        case "OWNER_REQUIRED":
+        case "VAULT_LOCKED":
+        case "HANDS_OFF":
+        case "INVALID_STEP_STATE":
+          return raw;
+        default:
+          return "ACTION_REJECTED";
+      }
+    };
+    for (const fn of callbacks) {
+      const outcome = fn(event);
+      if (outcome && outcome.ok === false) {
+        return {
+          ok: false,
+          code: normalizeCode(outcome.code),
+          message: outcome.message ?? "Queued action resolver rejected approval.",
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  /**
+   * Resolves a pending queued continuity action on behalf of a freshly authenticated owner
+   * paired device (used by `POST /approve` for Station Phone/Watch cards).
+   */
+  resolveQueuedActionByVerifiedOwner(input: {
+    id: string;
+    allow: boolean;
+    device: PairedDevice;
+    byEndpoint?: ContinuityEndpoint;
+    tokenId?: string;
+  }): ContinuityApprovalExecutionResult | null {
+    const action = this.getQueuedAction(input.id);
+    if (!action) return null;
+    const isXrOnly = this.isXrOnlyRegisteredDevice(input.device.id);
+    const isXrHighImpact = isXrHighImpactCommand(action.command, action.title);
+    if (action.pcOnly || (isXrHighImpact && (input.byEndpoint === "xr_hud" || isXrOnly))) {
+      return {
+        ok: false,
+        status: 403,
+        error: "pc-only-approval",
+        code: PC_ONLY_ACTION_REJECTED_CODE,
+        reason: "PC-only high-impact action cannot be approved from a remote device.",
+        approvalId: action.approvalId,
+        actionId: action.actionId,
+      };
+    }
+    if (action.status !== "pending") {
+      return {
+        ok: false,
+        status: 409,
+        error: "already-resolved",
+        code: "ALREADY_RESOLVED",
+        reason: "That action has already been settled.",
+        approvalId: action.approvalId,
+        actionId: action.actionId,
+      };
+    }
+    const endpoint = input.byEndpoint ?? (isXrOnly ? "xr_hud" : "phone");
+    const tokenId = input.tokenId ?? `owner-session:${input.device.id}:${randomBytes(6).toString("hex")}`;
+    const outcome = this.dispatchQueuedActionResolution(action, {
+      actionId: action.actionId,
+      approvalId: action.approvalId,
+      command: action.command,
+      actionDigest: action.actionDigest,
+      allow: input.allow,
+      deviceId: input.device.id,
+      endpoint,
+      tokenId,
+    });
+    if (!outcome.ok) {
+      return {
+        ok: false,
+        status: 409,
+        error: outcome.code.toLowerCase(),
+        code: outcome.code,
+        reason: outcome.message,
+        approvalId: action.approvalId,
+        actionId: action.actionId,
+      };
+    }
+    action.status = input.allow ? "approved" : "denied";
+    action.resolvedByDeviceId = input.device.id;
+    action.resolvedByEndpoint = endpoint;
+    action.resolvedAtMs = this.now();
+    this.queuedActionResolvers.delete(action.actionId);
+    this.leaseLedger.dismissNotification(action.actionId, endpoint, this.now());
+    return {
+      ok: true,
+      status: 200,
+      reason: input.allow ? "Queued action approved." : "Queued action denied.",
+      approvalId: action.approvalId,
+      actionId: action.actionId,
+      allow: input.allow,
+      tokenId,
+    };
   }
 
   getQueuedAction(id: string): QueuedContinuityAction | null {
@@ -578,10 +740,32 @@ export class StationContinuityHub {
       input.byEndpoint ??
       (verified.token.attestationType === "xr_tap" || isXrDeviceOnly ? "xr_hud" : "phone");
     if (target.kind === "queued_action" && target.action) {
+      const outcome = this.dispatchQueuedActionResolution(target.action, {
+        actionId: target.action.actionId,
+        approvalId: target.action.approvalId,
+        command: target.action.command,
+        actionDigest: target.action.actionDigest,
+        allow: input.allow,
+        deviceId: input.device.id,
+        endpoint,
+        tokenId: verified.token.tokenId,
+      });
+      if (!outcome.ok) {
+        return {
+          ok: false,
+          status: 409,
+          error: outcome.code.toLowerCase(),
+          code: outcome.code,
+          reason: outcome.message,
+          approvalId: target.approvalId,
+          actionId: target.actionId,
+        };
+      }
       target.action.status = input.allow ? "approved" : "denied";
       target.action.resolvedByDeviceId = input.device.id;
       target.action.resolvedByEndpoint = endpoint;
       target.action.resolvedAtMs = this.now();
+      this.queuedActionResolvers.delete(target.action.actionId);
       this.leaseLedger.dismissNotification(target.action.actionId, endpoint, this.now());
       return {
         ok: true,

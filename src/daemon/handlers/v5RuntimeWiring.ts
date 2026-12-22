@@ -247,6 +247,8 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
   });
   const a2aFleet = createA2aFleetHandlers({
     config: deps.config,
+    dataPath: deps.dataPath,
+    getEncryptedStore: deps.getEncryptedStore,
     isLocked: deps.isLocked,
     getStationContinuityHub: deps.getStationContinuityHub,
     getLeaseLedger: () => deps.getAttentionArbiter()?.getLeaseLedger() ?? null,

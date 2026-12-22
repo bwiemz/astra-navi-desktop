@@ -1,10 +1,10 @@
-import { execFile } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { SdftRunAbortedError, spawnTrainerWithAbort, startSdftActivityWatcher, terminateTrainerChild } from "./sdftTrainerProcess.ts";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, join, resolve } from "node:path";
-import { promisify } from "node:util";
 import { capturePersonaVoiceSnapshot } from "../../core/autobiographicalMemory.ts";
 import type { CalmProactivityFabricHandle } from "../../core/calmProactivityFabric.ts";
 import type { ConfigStore } from "../../core/config.ts";
@@ -55,8 +55,6 @@ import type { TraceKeeper } from "../../core/trace.ts";
 import { extractSdftData, type SdftExample } from "../../core/trainingExport.ts";
 import { createSkillEvolutionTurnHook, type TurnHook } from "../../core/turnHooks.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
-
-const execFileAsync = promisify(execFile);
 
 const SLEEP_TIME_DISTILL_SYSTEM_PROMPT =
   "You distill strictly grounded user facts, preferences, and verified troubleshooting lessons from the owner's own local turns (English, Japanese, or Chinese). " +
@@ -126,6 +124,7 @@ export interface SdftOvernightTrainerExec {
     outDir: string;
     samples: readonly SdftExample[];
     heldOutSamples?: readonly SdftExample[];
+    signal?: AbortSignal;
   }): Promise<{ ok: boolean; detail: string }>;
 }
 
@@ -137,6 +136,7 @@ export interface SdftOvernightCandidateEvaluator {
     heldOutExamples: readonly SdftExample[];
     trainIds: readonly string[];
     heldOutIds: readonly string[];
+    signal?: AbortSignal;
   }): Promise<SdftLiveEvaluationResult>;
 }
 
@@ -164,6 +164,7 @@ export interface EvolutionSdftHandlerDeps {
   trainerExec?: SdftOvernightTrainerExec;
   candidateEvaluator?: SdftOvernightCandidateEvaluator;
   yieldManagedLlamaServer?: () => Promise<void>;
+  activityCheckIntervalMs?: number;
   now?: () => Date;
 }
 
@@ -253,6 +254,10 @@ export interface EvolutionSdftController {
   getActiveVerifiedLoraPath(): Promise<string | null>;
   /** Returns combined opt-in SDFT overnight configuration, gate status, and signed epoch history. */
   getSdftOvernightStatus(): Promise<SdftOvernightStatusSnapshot>;
+  /** Immediately aborts any running overnight SDFT training or evaluation pass. */
+  cancelActiveOvernightRun(reason?: string): boolean;
+  /** True while an overnight SDFT training or evaluation pass is active. */
+  isOvernightRunActive(): boolean;
   /** Clears cached references cleanly on daemon stop / vault lock. */
   reset(): void;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
@@ -378,6 +383,21 @@ export function createEvolutionSdftController(
   let skillEncRef: EncryptedStore | null = null;
   let sdftRunning = false;
   let lastSdftCheck: SdftOvernightRunResult | null = null;
+  let activeRunAbort: AbortController | null = null;
+  let activeAbortReason: string | null = null;
+  let activeTrainerChild: ChildProcess | null = null;
+
+  function cancelActiveOvernightRun(reason = "user activity resumed"): boolean {
+    if (!sdftRunning && !activeRunAbort && !activeTrainerChild) return false;
+    if (activeAbortReason === null) activeAbortReason = reason;
+    if (activeRunAbort && !activeRunAbort.signal.aborted) {
+      activeRunAbort.abort(reason);
+    }
+    if (activeTrainerChild) {
+      terminateTrainerChild(activeTrainerChild);
+    }
+    return true;
+  }
 
   function ensureSkillEvolutionInstances(): {
     controller: SkillEvolutionAdmissionController | null;
@@ -681,6 +701,26 @@ export function createEvolutionSdftController(
     }
 
     sdftRunning = true;
+    const runAbort = new AbortController();
+    activeRunAbort = runAbort;
+    activeAbortReason = null;
+    const abortRun = (reason: string): void => {
+      if (activeAbortReason === null) activeAbortReason = reason;
+      if (!runAbort.signal.aborted) runAbort.abort(reason);
+      if (activeTrainerChild) terminateTrainerChild(activeTrainerChild);
+    };
+    const stopWatcher = startSdftActivityWatcher({
+      minIdleMinutes: cfg.minIdleMinutes,
+      checkIntervalMs: deps.activityCheckIntervalMs ?? 5_000,
+      signal: runAbort.signal,
+      getOsEventBus: deps.getOsEventBus,
+      getGameWatch: deps.getGameWatch,
+      isLocked: deps.isLocked,
+      isHandsOff: () => deps.config.value.handsOff === true,
+      isConversationActive: deps.isConversationActive,
+      probeOvernightWindow: deps.probeOvernightWindow,
+      onAbort: abortRun,
+    });
     try {
       const engine = deps.getEngine();
       const leavesMachine = engine ? engine.effectiveLocality().leavesMachine : false;
@@ -935,36 +975,84 @@ export function createEvolutionSdftController(
             : {}),
         });
         let execResult: { ok: boolean; detail: string };
+        let runAborted = false;
         if (deps.trainerExec) {
-          execResult = await deps.trainerExec({
-            pythonPath,
-            args,
-            datasetPath,
-            outDir,
-            samples: split.trainExamples,
-            heldOutSamples: split.heldOutExamples,
-          });
+          try {
+            execResult = await deps.trainerExec({
+              pythonPath,
+              args,
+              datasetPath,
+              outDir,
+              samples: split.trainExamples,
+              heldOutSamples: split.heldOutExamples,
+              signal: runAbort.signal,
+            });
+            if (runAbort.signal.aborted) runAborted = true;
+          } catch (err) {
+            if (runAbort.signal.aborted || err instanceof SdftRunAbortedError) {
+              runAborted = true;
+              execResult = {
+                ok: false,
+                detail: `Overnight SDFT stopped because ${activeAbortReason ?? "user activity resumed"}.`,
+              };
+            } else {
+              const detail = err instanceof Error ? err.message : String(err);
+              execResult = {
+                ok: false,
+                detail: `Overnight SDFT trainer failed closed: ${detail.slice(0, 320)}`,
+              };
+            }
+          }
         } else {
           await deps.yieldManagedLlamaServer?.().catch(() => undefined);
           try {
-            await execFileAsync(pythonPath, args, {
+            await spawnTrainerWithAbort(pythonPath, args, {
               cwd: deps.appRoot,
               env: buildTrainerEnv(
                 options.trainRootDir,
                 effectiveBaseModelDir,
                 resolvedConvert.ok ? resolvedConvert.scriptPath : undefined,
               ),
-              timeout: 60 * 60_000,
-              maxBuffer: 10 * 1024 * 1024,
+              timeoutMs: 60 * 60_000,
+              maxBufferBytes: 10 * 1024 * 1024,
+              signal: runAbort.signal,
+              onChild: (child) => {
+                activeTrainerChild = child;
+              },
             });
+            if (runAbort.signal.aborted) runAborted = true;
             execResult = { ok: true, detail: "Completed overnight SDFT QLoRA training pass." };
           } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            execResult = {
-              ok: false,
-              detail: `Overnight SDFT trainer failed closed: ${detail.slice(0, 320)}`,
-            };
+            if (runAbort.signal.aborted || err instanceof SdftRunAbortedError) {
+              runAborted = true;
+              execResult = {
+                ok: false,
+                detail: `Overnight SDFT stopped because ${activeAbortReason ?? "user activity resumed"}.`,
+              };
+            } else {
+              const detail = err instanceof Error ? err.message : String(err);
+              execResult = {
+                ok: false,
+                detail: `Overnight SDFT trainer failed closed: ${detail.slice(0, 320)}`,
+              };
+            }
           }
+        }
+        const makeAbortedResult = async (): Promise<SdftOvernightRunResult> => {
+          const res: SdftOvernightRunResult = {
+            attempted: true, ranTrainer: true, evaluated: false, promoted: false,
+            promotionStatus: "skipped", gate, cleanSampleCount: extracted.examples.length,
+            trainSampleCount: split.trainExamples.length, heldOutSampleCount: split.heldOutExamples.length,
+            skippedTaintedCount: extracted.skippedTaintedCount, activeEpochId,
+            activeAdapterPath: await getActiveVerifiedLoraPath(),
+            detail: `Overnight SDFT stopped because ${activeAbortReason ?? "user activity resumed"}.`,
+            checkedAt,
+          };
+          lastSdftCheck = res;
+          return res;
+        };
+        if (runAborted || runAbort.signal.aborted) {
+          return await makeAbortedResult();
         }
         if (!execResult.ok) {
           const res: SdftOvernightRunResult = {
@@ -1037,6 +1125,7 @@ export function createEvolutionSdftController(
               heldOutExamples: split.heldOutExamples,
               trainIds: split.trainIds,
               heldOutIds: split.heldOutIds,
+              signal: runAbort.signal,
             });
           } else {
             if (
@@ -1062,11 +1151,16 @@ export function createEvolutionSdftController(
                 ...(managedCfg?.binaryPath ? { binaryPath: managedCfg.binaryPath } : {}),
                 extraBinDirs: [join(deps.dataPath, "bin"), ...DEFAULT_SDFT_LLAMA_EXTRA_BIN_DIRS],
               },
+              signal: runAbort.signal,
               now,
             });
           }
         } catch (err) {
           evalFailureReason = err instanceof Error ? err.message : String(err);
+        }
+
+        if (runAbort.signal.aborted) {
+          return await makeAbortedResult();
         }
 
         if (!liveEval || !liveEval.ok) {
@@ -1166,6 +1260,10 @@ export function createEvolutionSdftController(
         }).catch(() => undefined);
       }
     } finally {
+      stopWatcher();
+      activeRunAbort = null;
+      activeAbortReason = null;
+      activeTrainerChild = null;
       sdftRunning = false;
     }
   }
@@ -1238,6 +1336,7 @@ export function createEvolutionSdftController(
   }
 
   function reset(): void {
+    cancelActiveOvernightRun("daemon reset");
     skillController = null;
     skillDistiller = null;
     skillStoreRef = null;
@@ -1455,6 +1554,8 @@ export function createEvolutionSdftController(
     runOvernightSdftJob: maybeRunOvernightSdft,
     getActiveVerifiedLoraPath,
     getSdftOvernightStatus,
+    cancelActiveOvernightRun,
+    isOvernightRunActive: () => sdftRunning,
     reset,
     buildRpcHandlers,
   };

@@ -67,6 +67,7 @@ export interface ClusterRoutedTurnRequest {
   readonly credentials?: HomeClusterMtlsCredentials;
   readonly apiKey?: string;
   readonly idleTimeoutMs?: number;
+  readonly firstTokenTimeoutMs?: number;
   readonly connectTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly onTextChunk?: (delta: string) => void;
@@ -109,18 +110,34 @@ function buildLocalContinuationMessages(
   }
   if (ctx.partialOutput.length > 0) {
     out.push({ role: "assistant", content: ctx.partialOutput });
-    const toolNote =
-      ctx.completedToolCalls.length > 0
-        ? ` Completed verified tool calls: ${ctx.completedToolCalls.map((t) => t.toolName).join(", ")}.`
-        : "";
-    const heldNote =
-      ctx.interruptedToolCalls.length > 0
-        ? ` Do NOT re-execute interrupted tool calls (${ctx.interruptedToolCalls.map((t) => t.toolName).join(", ")}); they are held for user re-approval.`
-        : "";
-    out.push({
-      role: "user",
-      content: `Continue directly from your partial reply above without repeating it.${toolNote}${heldNote}`,
-    });
+  }
+  if (
+    ctx.partialOutput.length > 0 ||
+    ctx.completedToolCalls.length > 0 ||
+    ctx.interruptedToolCalls.length > 0
+  ) {
+    const parts: string[] = [
+      ctx.partialOutput.length > 0
+        ? "Continue directly from your partial reply above without repeating it."
+        : "The remote cluster peer dropped mid-turn before replying. Continue cleanly on this computer.",
+    ];
+    if (ctx.completedToolCalls.length > 0) {
+      const summary = ctx.completedToolCalls
+        .map((t) => `${t.toolName}(${JSON.stringify(t.args)})`)
+        .join(", ");
+      parts.push(
+        `Completed verified tool calls ALREADY executed on this host (do NOT call them again): ${summary}.`,
+      );
+    }
+    if (ctx.interruptedToolCalls.length > 0) {
+      const summary = ctx.interruptedToolCalls
+        .map((t) => `${t.toolName}(${JSON.stringify(t.args)})`)
+        .join(", ");
+      parts.push(
+        `Do NOT re-execute interrupted tool calls (${summary}); they are held for user re-approval.`,
+      );
+    }
+    out.push({ role: "user", content: parts.join(" ") });
   }
   return out;
 }
@@ -313,6 +330,7 @@ export async function runModelRouterClusterTurn(deps: {
         const streamHooks = {
           signal: mergedController.signal,
           idleTimeoutMs: request.idleTimeoutMs,
+          firstTokenTimeoutMs: request.firstTokenTimeoutMs,
           onToken: (delta: string) => {
             cb.onToken(delta);
             request.onTextChunk?.(delta);
@@ -351,6 +369,20 @@ export async function runModelRouterClusterTurn(deps: {
         );
       }
       usedLocalProvider = local.id;
+      const blockedToolNames = new Set<string>([
+        ...ctx.completedToolCalls.map((t) => t.toolName),
+        ...ctx.interruptedToolCalls.map((t) => t.toolName),
+      ]);
+      const filteredProviderTools: ChatSessionModelFunctions | undefined = request.providerTools
+        ? (() => {
+            if (blockedToolNames.size === 0) return request.providerTools;
+            const kept: Record<string, ChatSessionModelFunctions[string]> = {};
+            for (const [name, fn] of Object.entries(request.providerTools)) {
+              if (!blockedToolNames.has(name)) kept[name] = fn;
+            }
+            return Object.keys(kept).length > 0 ? (kept as ChatSessionModelFunctions) : undefined;
+          })()
+        : undefined;
       const continuationMessages = buildLocalContinuationMessages(wireMessages, ctx);
       const localRes = await local.complete({
         taskId,
@@ -358,13 +390,15 @@ export async function runModelRouterClusterTurn(deps: {
         systemPrompt: normalized.system || undefined,
         messages: continuationMessages,
         dataClassification: "local-only",
-        ...(request.providerTools ? { tools: request.providerTools } : {}),
+        ...(filteredProviderTools ? { tools: filteredProviderTools } : {}),
         maxTokens: request.maxTokens,
         temperature: request.temperature,
         signal: request.signal,
         onTextChunk: request.onTextChunk,
       });
-      localEmittedToolCalls = localRes.toolCalls ? [...localRes.toolCalls] : [];
+      localEmittedToolCalls = localRes.toolCalls
+        ? localRes.toolCalls.filter((tc) => !blockedToolNames.has(tc.name))
+        : [];
       localFinishReason = localRes.finishReason ?? null;
       localTruncatedByLength =
         localRes.truncatedByLength === true || localRes.finishReason === "length";

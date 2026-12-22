@@ -3,6 +3,7 @@ import { CausalMemoryInterventionGate } from "../causalMemoryIntervention.ts";
 import { SHARED_GROUND_MARK } from "../sharedGroundLedger.ts";
 import { replaceInternalCaptain } from "../characterLayer.ts";
 import { compact, historyText } from "../compaction.ts";
+import { estimateTextTokens } from "../contextFit.ts";
 import { RAPPORT_MARK } from "../companionState.ts";
 import { splitStaticSystemPrefix } from "../contextFolding.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
@@ -345,7 +346,8 @@ export async function makeRoomInHistoryHelper(ctx: {
   const stop = new AbortController();
   ctx.setMakingRoom(stop);
   try {
-    const historyTokens = engine.countTokens(historyText(history)) ?? 0;
+    const historyTokens =
+      engine.countTokens(historyText(history)) ?? estimateTextTokens(historyText(history));
     const result = await compact(
       history,
       {

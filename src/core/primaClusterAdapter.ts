@@ -575,6 +575,8 @@ export interface ClusterStreamHooks {
   readonly signal?: AbortSignal;
   /** Stall detector: no frame within this window counts as a peer timeout (default `1_200 ms`). */
   readonly idleTimeoutMs?: number;
+  /** Prefill / TTFT deadline before the first token arrives (defaults higher than `idleTimeoutMs`). */
+  readonly firstTokenTimeoutMs?: number;
 }
 
 export interface ClusterStreamRequest {

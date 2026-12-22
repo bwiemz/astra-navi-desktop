@@ -7,6 +7,7 @@ import type {
   LlamaChatSession,
   TokenBias,
 } from "node-llama-cpp";
+import type { ConfiguredClusterPeer } from "./clusterFailover.ts";
 import type { DataRoutingPolicy } from "./dataRoutingPolicy.ts";
 import {
   DEFAULT_EXECUTION_ENGINE_PROFILE,
@@ -380,6 +381,8 @@ export class LocalEngine {
       getActiveTaskId: () => this.activeTaskId,
       getActiveTaskContext: () => this.activeTaskContext,
       getLoaded: () => this.loaded,
+      getRoutedSession: () => this.routedSession,
+      isRoutedStale: () => this.routedStale,
       isDisposed: () => this.disposed,
       isUnloading: () => this.unloading !== null,
       isResting: () => this.resting,
@@ -876,6 +879,44 @@ export class LocalEngine {
     );
   }
 
+  /** Warms optional encrypted cluster peer metadata before synchronous `effectiveLocality()`. */
+  async prepareLocality(): Promise<void> {
+    const clusterController = this.modelRouter?.getClusterFailoverController() ?? null;
+    if (!clusterController) return;
+    await clusterController.warmPeersCache().catch(() => []);
+  }
+
+  private resolveHomeClusterPeerSync(taskId = this.activeTaskId): ConfiguredClusterPeer | null {
+    const clusterController = this.modelRouter?.getClusterFailoverController() ?? null;
+    if (
+      !this.modelRouter ||
+      !clusterController ||
+      this.sessionLocalOnly ||
+      this.options.isSessionTainted?.() === true
+    ) {
+      return null;
+    }
+    const inf = this.options.inference;
+    const explicitBinding = this.explicitBindingFor(taskId) ?? null;
+    if (inf?.provider === "openai-compatible" && !explicitBinding) {
+      return null;
+    }
+    try {
+      const route = this.resolveConversationRoute(taskId);
+      if (
+        route.downgradedFrom !== undefined ||
+        route.adapter.id !== "local-llama" ||
+        route.adapter.locality === "local-loopback" ||
+        this.modelRouter.getCascadeConfig().enabled
+      ) {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+    return clusterController.peekRoutablePeerSync();
+  }
+
   /** Returns effective locality across `inference`, `ModelRouter` bindings, and provider configs. */
   effectiveLocality(taskId = this.activeTaskId): EffectiveInferenceLocality {
     const inf = this.options.inference ?? {
@@ -912,12 +953,25 @@ export class LocalEngine {
     }
     // A cloud binding the router has set aside for this turn (local-only data, offline) is
     // not where the turn goes: `session()` opens the local model, so that is what is reported.
-    return describeEffectiveInferenceLocality({
+    const baseLocality = describeEffectiveInferenceLocality({
       inference: inf,
       activeRoute,
       binding: downgradedToLocal ? null : binding,
       providers: this.options.providerConfigs?.(),
     });
+    if (!baseLocality.leavesMachine) {
+      const clusterPeer = this.resolveHomeClusterPeerSync(taskId);
+      if (clusterPeer) {
+        return {
+          provider: "openai",
+          scope: "private-lan",
+          host: clusterPeer.host,
+          leavesMachine: true,
+          label: `${clusterPeer.modelId || clusterPeer.label} (home-cluster)`,
+        };
+      }
+    }
+    return baseLocality;
   }
 
   /**
@@ -1334,6 +1388,10 @@ export class LocalEngine {
    * not in memory.
    */
   meter(): { input: number; output: number; held: number; size: number; kept: number } | null {
+    if (this.routedSession && !this.routedStale) {
+      const routedMeter = this.routedSession.session.meter?.() ?? null;
+      if (routedMeter) return routedMeter;
+    }
     if (this.remoteSession) return this.remoteSession.meter();
     if (!this.loaded) return null;
     const { tokenMeter, contextTokens, contextSize, checkpointsMemoryUsage } = this.loaded.sequence;

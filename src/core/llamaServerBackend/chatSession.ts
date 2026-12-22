@@ -1,5 +1,6 @@
 import type { ChatHistoryItem } from "node-llama-cpp";
 import {
+  estimateTextTokens,
   estimateWireTokens,
   fitWireMessagesToContext,
   isWireContextOverflowError,
@@ -78,6 +79,7 @@ export interface ManagedLlamaChatSessionHost {
   beginActiveTurn(kind?: "chat" | "stateless"): void;
   endActiveTurn(kind?: "chat" | "stateless"): void;
   runInActiveTurn?<T>(kind: "chat" | "stateless", fn: () => Promise<T>): Promise<T>;
+  getContextSize?(): number;
 }
 
 export class ManagedLlamaChatSession implements ChatSessionLike {
@@ -88,6 +90,10 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
   private systemPrompt: string;
   private history: ChatHistoryItem[] = [];
   private learnedContextTokens: number | null = null;
+  private inputTokens = 0;
+  private outputTokens = 0;
+  private lastContextSize: number | null = null;
+  private lastToolsTokens = 0;
   private readonly kvPrefixStabilizer = new SessionKvPrefixStabilizer<OpenAiToolSpec>();
   private readonly foldTracker = new ContextFoldTracker({
     preRotCeilingTokens: DEFAULT_PRE_ROT_CONTEXT_TOKENS,
@@ -135,6 +141,33 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     }
     this.history = items.filter((item) => item.type !== "system");
     this.kvPrefixStabilizer.reset();
+  }
+
+  meter(): { input: number; output: number; held: number; size: number; kept: number } {
+    const knownToolNames = new Set<string>();
+    for (const item of this.history) {
+      if (item.type !== "model") continue;
+      for (const part of item.response) {
+        if (typeof part === "object" && part.type === "functionCall") {
+          knownToolNames.add(part.name);
+        }
+      }
+    }
+    const nameMap = buildOpenAiToolNameMap(knownToolNames);
+    const wire = historyToWireMessages(this.systemPrompt, this.history, nameMap);
+    const held = estimateWireTokens(wire) + this.lastToolsTokens;
+    const size =
+      this.learnedContextTokens ??
+      this.lastContextSize ??
+      this.backend.getContextSize?.() ??
+      16_384;
+    return {
+      input: this.inputTokens,
+      output: this.outputTokens,
+      held,
+      size,
+      kept: 0,
+    };
   }
 
   async prompt(text: string, options: ManagedLlamaSessionPromptOptions = {}): Promise<string> {
@@ -508,6 +541,13 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 ...(stepOptions.logprobs === true ? { logprobs: stepCapture } : {}),
                 ...(stepMetrics.cbEvalProbe ? { cbEvalProbe: stepMetrics.cbEvalProbe } : {}),
               });
+              this.lastContextSize = fitted.knownCtx;
+              const stepInputTokens = (srvCacheN ?? 0) + (srvPromptN ?? 0);
+              this.inputTokens += stepInputTokens > 0 ? stepInputTokens : fitted.estimatedTokens;
+              const predictedN = stepMetrics.timings?.predictedN ?? 0;
+              this.outputTokens +=
+                predictedN > 0 ? predictedN : estimateTextTokens(stepRes.text || "");
+              this.lastToolsTokens = Math.ceil(estimateWireTokens([], stabilized.tools));
               break;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);
