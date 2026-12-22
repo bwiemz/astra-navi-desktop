@@ -1,23 +1,12 @@
 import type { ChildProcess } from "node:child_process";
-import {
-  createHash,
-  createPublicKey,
-  generateKeyPairSync,
-  randomBytes,
-  randomUUID,
-  sign as cryptoSign,
-  verify as cryptoVerify,
-  X509Certificate,
-} from "node:crypto";
+import { createHash, randomBytes, randomUUID, X509Certificate } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   createServer as createHttpsServer,
   request as httpsRequest,
   type Server as HttpsServer,
 } from "node:https";
-import { existsSync } from "node:fs";
-import { isIP, type AddressInfo, type Socket } from "node:net";
-import { join } from "node:path";
+import type { AddressInfo, Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import type {
   A2aFleetActionResult,
@@ -27,32 +16,74 @@ import type {
   A2aFleetMissionView,
   A2aFleetNodeView,
   A2aFleetSnapshot,
-  A2aFleetStepView,
-  AaifAgentSkillDescriptor,
   FleetCardVerificationStatus,
-  MissionDagAccessClass,
-  MissionDagNodeInput,
-  MissionDagNodeStatus,
   MissionDagTaintLabel,
   SignedAaifAgentCard,
 } from "../shared/v64A2aFleetIpc.ts";
-import { containsCredentialOrSecret } from "./a2aAgentCard.ts";
 import type { FourDeviceLeaseLedger } from "./continuity.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { OWNER_ONLY_TOOLS } from "./household.ts";
 import { certDerSha256, fingerprintsEqual } from "./lanOffload.ts";
 import { hearOutBytesFor, hearOutRequestBody } from "./listenerSecurity.ts";
+import { isStrictTailscaleIp, normalizeCertFingerprintSha256 } from "./tailscaleMesh.ts";
+import { isPrivateLanHost } from "./workerMesh.ts";
 import {
   hashApprovalCommand,
   verifyCrossDeviceApprovalTokenDetailed,
 } from "./missionApproval.ts";
-import { canonicalJsonBytes } from "./pluginSdk.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { generateSelfSignedCertPem } from "./selfSignedCert.ts";
 import type { PairedDevice } from "./station.ts";
 import type { QueuedActionResolutionEvent, StationContinuityHub } from "./stationContinuityWs.ts";
-import { isStrictTailscaleIp, normalizeCertFingerprintSha256 } from "./tailscaleMesh.ts";
-import { isPrivateLanHost } from "./workerMesh.ts";
+import {
+  generateEphemeralLocalIdentity,
+  isAllowedFleetEndpointUrlImpl,
+  signAaifAgentCardImpl,
+  verifySignedAaifAgentCardImpl,
+} from "./a2aFleetOrchestrator/cards.ts";
+import {
+  AAIF_AGENT_CARD_PATH,
+  AAIF_FLEET_EXECUTE_PATH,
+  DEFAULT_FLEET_STEP_TIMEOUT_MS,
+  isAllowedRemoteSocketAddress,
+  MAX_FLEET_CARD_SKEW_MS,
+  MAX_FLEET_ENVELOPE_SKEW_MS,
+  MAX_FLEET_PAYLOAD_BYTES,
+} from "./a2aFleetOrchestrator/constants.ts";
+import {
+  buildMissionView,
+  buildNodeView,
+  cancelDownstreamSteps,
+  recomputeMissionStatus,
+  validateMissionDagTopology,
+} from "./a2aFleetOrchestrator/dag.ts";
+import {
+  sanitizeFleetTaskPayloadImpl,
+  signFleetExecutionEnvelope,
+  verifyFleetExecutionEnvelope,
+} from "./a2aFleetOrchestrator/isolation.ts";
+import {
+  applyPersistedA2aFleetState,
+  buildPersistedA2aFleetState,
+  readPersistedA2aFleetState,
+} from "./a2aFleetOrchestrator/persistence.ts";
+import {
+  PinnedMtlsA2aError,
+  reapChildProcess,
+} from "./a2aFleetOrchestrator/transport.ts";
+import type {
+  A2aFleetOrchestratorOptions,
+  FleetExecutionEnvelope,
+  FleetPayloadSanitizeResult,
+  InternalEnrolledNode,
+  InternalMissionState,
+  InternalStepState,
+  LocalFleetIdentity,
+  PersistedA2aFleetState,
+  PinnedMtlsClientIdentity,
+  PinnedMtlsHttpResponse,
+  SignedCardVerificationResult,
+  UnsignedAaifAgentCard,
+} from "./a2aFleetOrchestrator/types.ts";
 
 /**
  * Phase v6.4 Track 2: Cross-Machine AAIF A2A + MCP Personal Fleet Orchestrator
@@ -75,82 +106,29 @@ import { isPrivateLanHost } from "./workerMesh.ts";
  *   files on import or construction.
  */
 
-export const AAIF_AGENT_CARD_PATH = "/.well-known/aaif-agent.json" as const;
-export const AAIF_FLEET_EXECUTE_PATH = "/a2a/fleet/execute" as const;
-export const MAX_FLEET_CARD_SKEW_MS = 120_000;
-export const MAX_FLEET_ENVELOPE_SKEW_MS = 120_000;
-export const MAX_FLEET_PAYLOAD_BYTES = 128 * 1024;
-export const DEFAULT_FLEET_STEP_TIMEOUT_MS = 15_000;
+export {
+  AAIF_AGENT_CARD_PATH,
+  AAIF_FLEET_EXECUTE_PATH,
+  MAX_FLEET_CARD_SKEW_MS,
+  MAX_FLEET_ENVELOPE_SKEW_MS,
+  MAX_FLEET_PAYLOAD_BYTES,
+  DEFAULT_FLEET_STEP_TIMEOUT_MS,
+  signFleetExecutionEnvelope,
+  verifyFleetExecutionEnvelope,
+  PinnedMtlsA2aError,
+};
+export type {
+  UnsignedAaifAgentCard,
+  SignedCardVerificationResult,
+  FleetPayloadSanitizeResult,
+  FleetExecutionEnvelope,
+  PinnedMtlsClientIdentity,
+  PinnedMtlsHttpResponse,
+  LocalFleetIdentity,
+  A2aFleetOrchestratorOptions,
+};
 
-const NODE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const SKILL_ID_RE = /^[a-z0-9][a-z0-9._:-]{1,63}$/;
-const MCP_TOOL_RE = /^mcp:[a-z0-9][a-z0-9._-]{0,63}\.[a-z0-9][a-z0-9._-]{0,63}$/i;
-const CLOUD_METADATA_HOSTS = new Set([
-  "169.254.169.254",
-  "169.254.170.2",
-  "169.254.169.253",
-  "metadata.google.internal",
-  "metadata.goog",
-]);
-
-const FORBIDDEN_ISOLATION_KEYS = new Set([
-  "ownervault",
-  "vault",
-  "vaultitems",
-  "vaultsecrets",
-  "conversationhistory",
-  "rawconversation",
-  "rawchat",
-  "chathistory",
-  "memories",
-  "memorydump",
-  "privatememory",
-  "privatememories",
-  "credentials",
-  "credential",
-  "secrets",
-  "secret",
-  "apikey",
-  "apikeys",
-  "authtoken",
-  "privatekey",
-  "sshprivatekey",
-  "password",
-  "passwords",
-  "passwd",
-  "sessiontoken",
-  "accesstoken",
-  "refreshtoken",
-  "cookies",
-  "screencapture",
-  "notifications",
-  "tainted",
-]);
-
-function normalizeKey(raw: string): string {
-  return raw.toLowerCase().replace(/[^a-z0-9]/g, "");
-}
-
-function stripTrailingDotsLinear(host: string): string {
-  return host.replace(/(?<!\.)\.+$/, "");
-}
-
-function stripTrailingSlashesLinear(raw: string): string {
-  return raw.replace(/(?<!\/)\/+$/, "");
-}
-
-function normalizeHostName(raw: string): string {
-  const unbracketed = raw.trim().replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  return stripTrailingDotsLinear(unbracketed);
-}
-
-function isTailscaleDnsName(host: string): boolean {
-  return (
-    host.endsWith(".ts.net") &&
-    host.length <= 253 &&
-    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host)
-  );
-}
+export const A2A_FLEET_SEALED_FILE = "a2a-fleet.enc" as const;
 
 /**
  * Validates that a fleet peer endpoint is strictly `https://` on loopback, RFC 1918 LAN,
@@ -160,91 +138,15 @@ function isTailscaleDnsName(host: string): boolean {
 export function isAllowedFleetEndpointUrl(
   rawUrl: unknown,
 ):
-  | { readonly ok: true; readonly url: URL; readonly hostname: string; readonly port: number; readonly normalizedUrl: string }
+  | {
+      readonly ok: true;
+      readonly url: URL;
+      readonly hostname: string;
+      readonly port: number;
+      readonly normalizedUrl: string;
+    }
   | { readonly ok: false; readonly reason: string } {
-  if (typeof rawUrl !== "string") {
-    return { ok: false, reason: "Fleet peer endpoint must be an https:// URL string." };
-  }
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.length > 256) {
-    return { ok: false, reason: "Fleet peer endpoint is empty or exceeds 256 characters." };
-  }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return { ok: false, reason: `Invalid fleet peer URL "${trimmed}".` };
-  }
-  if (parsed.protocol !== "https:") {
-    return {
-      ok: false,
-      reason: `Refused non-HTTPS fleet peer endpoint "${trimmed}": pinned mTLS requires https://.`,
-    };
-  }
-  if (parsed.username || parsed.password) {
-    return { ok: false, reason: "Refused fleet peer endpoint with embedded credentials." };
-  }
-  const host = normalizeHostName(parsed.hostname);
-  if (!host || host === "0.0.0.0" || host === "::" || host.startsWith("::ffff:")) {
-    return { ok: false, reason: `Refused wildcard or invalid fleet peer host "${parsed.hostname}".` };
-  }
-  if (CLOUD_METADATA_HOSTS.has(host) || host.startsWith("169.254.")) {
-    return {
-      ok: false,
-      reason: `Refused cloud metadata or link-local fleet peer host "${host}".`,
-    };
-  }
-  const allowedHost =
-    isPrivateLanHost(host) || isStrictTailscaleIp(host) || isTailscaleDnsName(host);
-  if (!allowedHost) {
-    return {
-      ok: false,
-      reason: `Refused public/WAN fleet peer host "${host}": only loopback, RFC 1918 LAN, IPv6 ULA, or Tailscale hosts are permitted.`,
-    };
-  }
-  const port = parsed.port ? Number.parseInt(parsed.port, 10) : 443;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return { ok: false, reason: `Invalid fleet peer port in "${trimmed}".` };
-  }
-  const cleanOrigin = stripTrailingSlashesLinear(parsed.origin);
-  return { ok: true, url: parsed, hostname: host, port, normalizedUrl: cleanOrigin };
-}
-
-function isAllowedRemoteSocketAddress(rawIp: string | undefined): boolean {
-  if (!rawIp) return false;
-  const cleaned = rawIp.trim().replace(/^::ffff:/i, "").replace(/^\[(.*)\]$/, "$1").toLowerCase();
-  if (!cleaned || CLOUD_METADATA_HOSTS.has(cleaned) || cleaned.startsWith("169.254.")) return false;
-  if (cleaned === "0.0.0.0" || cleaned === "::") return false;
-  if (isIP(cleaned) === 0) return false;
-  return isPrivateLanHost(cleaned) || isStrictTailscaleIp(cleaned);
-}
-
-// ─── Signed Ed25519 AAIF Agent Cards ──────────────────────────────────────────
-
-export type UnsignedAaifAgentCard = Omit<SignedAaifAgentCard, "signature">;
-
-function cardCanonicalPayload(card: UnsignedAaifAgentCard): Buffer {
-  return canonicalJsonBytes({
-    protocolVersion: card.protocolVersion,
-    nodeId: card.nodeId,
-    displayName: card.displayName,
-    endpoint: card.endpoint,
-    pinnedCertSha256: card.pinnedCertSha256.toLowerCase(),
-    signingPublicKeyPem: card.signingPublicKeyPem.trim(),
-    capabilities: card.capabilities.map((cap) => ({
-      id: cap.id,
-      name: cap.name,
-      description: cap.description,
-      accessClass: cap.accessClass,
-      ...(cap.mcpTool === true ? { mcpTool: true } : {}),
-    })),
-    mcpTools: [...card.mcpTools],
-    vramTotalMb: Math.max(0, Math.trunc(card.vramTotalMb)),
-    vramFreeMb: Math.max(0, Math.trunc(card.vramFreeMb)),
-    ...(card.gpuModel ? { gpuModel: card.gpuModel } : {}),
-    issuedAt: card.issuedAt,
-    expiresAt: card.expiresAt,
-  });
+  return isAllowedFleetEndpointUrlImpl(rawUrl);
 }
 
 /** Signs an AAIF v1.0 Agent Card using this node's Ed25519 private key PEM. */
@@ -252,46 +154,7 @@ export function signAaifAgentCard(
   unsigned: UnsignedAaifAgentCard,
   privateKeyPem: string,
 ): SignedAaifAgentCard {
-  const endpointCheck = isAllowedFleetEndpointUrl(unsigned.endpoint);
-  if (!endpointCheck.ok) {
-    throw new Error(endpointCheck.reason);
-  }
-  const normalizedPin = normalizeCertFingerprintSha256(unsigned.pinnedCertSha256)?.toLowerCase();
-  if (!normalizedPin) {
-    throw new Error("Signed AAIF Agent Card requires a 64-hex DER SHA-256 pinnedCertSha256.");
-  }
-  const normalized: UnsignedAaifAgentCard = {
-    protocolVersion: "1.0",
-    nodeId: unsigned.nodeId.trim(),
-    displayName: withoutSecrets(unsigned.displayName).trim().slice(0, 80),
-    endpoint: endpointCheck.normalizedUrl,
-    pinnedCertSha256: normalizedPin,
-    signingPublicKeyPem: unsigned.signingPublicKeyPem.trim(),
-    capabilities: unsigned.capabilities.map((c) => ({
-      id: c.id.trim(),
-      name: withoutSecrets(c.name).trim().slice(0, 80),
-      description: withoutSecrets(c.description).trim().slice(0, 240),
-      accessClass: c.accessClass === "write_or_destructive" ? "write_or_destructive" : "read_only",
-      ...(c.mcpTool === true ? { mcpTool: true } : {}),
-    })),
-    mcpTools: unsigned.mcpTools.map((t) => t.trim()).filter((t) => t.length > 0),
-    vramTotalMb: Math.max(0, Math.trunc(unsigned.vramTotalMb)),
-    vramFreeMb: Math.max(0, Math.trunc(unsigned.vramFreeMb)),
-    ...(unsigned.gpuModel ? { gpuModel: withoutSecrets(unsigned.gpuModel).trim().slice(0, 80) } : {}),
-    issuedAt: unsigned.issuedAt,
-    expiresAt: unsigned.expiresAt,
-  };
-  const signature = cryptoSign(null, cardCanonicalPayload(normalized), privateKeyPem).toString(
-    "base64",
-  );
-  return { ...normalized, signature };
-}
-
-export interface SignedCardVerificationResult {
-  readonly ok: boolean;
-  readonly status: FleetCardVerificationStatus;
-  readonly reason: string;
-  readonly card?: SignedAaifAgentCard;
+  return signAaifAgentCardImpl(unsigned, privateKeyPem);
 }
 
 /**
@@ -311,285 +174,7 @@ export function verifySignedAaifAgentCard(
     readonly nowMs?: number;
   } = {},
 ): SignedCardVerificationResult {
-  if (typeof rawCard !== "object" || rawCard === null || Array.isArray(rawCard)) {
-    return { ok: false, status: "forged", reason: "Agent Card must be a JSON object." };
-  }
-  const c = rawCard as Partial<SignedAaifAgentCard>;
-  if (c.protocolVersion !== "1.0") {
-    return { ok: false, status: "forged", reason: 'Agent Card protocolVersion must be "1.0".' };
-  }
-  const nodeId = typeof c.nodeId === "string" ? c.nodeId.trim() : "";
-  if (!NODE_ID_RE.test(nodeId)) {
-    return { ok: false, status: "forged", reason: "Agent Card has an invalid nodeId." };
-  }
-  if (options.expectedNodeId && nodeId !== options.expectedNodeId) {
-    return {
-      ok: false,
-      status: "forged",
-      reason: `Agent Card nodeId "${nodeId}" does not match expected peer "${options.expectedNodeId}".`,
-    };
-  }
-  const displayName = typeof c.displayName === "string" ? c.displayName.trim() : "";
-  if (!displayName || displayName.length > 80) {
-    return { ok: false, status: "forged", reason: "Agent Card displayName is invalid." };
-  }
-  const endpointCheck = isAllowedFleetEndpointUrl(c.endpoint);
-  if (!endpointCheck.ok) {
-    return { ok: false, status: "forged", reason: endpointCheck.reason };
-  }
-  const pin = normalizeCertFingerprintSha256(c.pinnedCertSha256 ?? "")?.toLowerCase();
-  if (!pin) {
-    return {
-      ok: false,
-      status: "pin_mismatch",
-      reason: "Agent Card pinnedCertSha256 must be a valid 64-hex DER SHA-256 fingerprint.",
-    };
-  }
-  if (options.expectedCertSha256) {
-    const expectedPin = normalizeCertFingerprintSha256(options.expectedCertSha256)?.toLowerCase();
-    if (!expectedPin || !fingerprintsEqual(pin, expectedPin)) {
-      return {
-        ok: false,
-        status: "pin_mismatch",
-        reason: `Agent Card pinnedCertSha256 (${pin.slice(0, 12)}…) disagrees with TLS peer DER SHA-256 (${expectedPin?.slice(0, 12) ?? "invalid"}…).`,
-      };
-    }
-  }
-
-  const pubKeyPem =
-    typeof c.signingPublicKeyPem === "string" ? c.signingPublicKeyPem.trim() : "";
-  let pubKeyType: string | undefined;
-  try {
-    pubKeyType = createPublicKey(pubKeyPem).asymmetricKeyType;
-  } catch {
-    pubKeyType = undefined;
-  }
-  if (pubKeyType !== "ed25519") {
-    return {
-      ok: false,
-      status: "forged",
-      reason: "Agent Card signingPublicKeyPem must be a valid Ed25519 SPKI public key.",
-    };
-  }
-
-  if (!Array.isArray(c.capabilities) || c.capabilities.length === 0 || c.capabilities.length > 32) {
-    return {
-      ok: false,
-      status: "forged",
-      reason: "Agent Card capabilities must list between 1 and 32 skills.",
-    };
-  }
-  const normalizedCaps: AaifAgentSkillDescriptor[] = [];
-  for (const cap of c.capabilities) {
-    if (typeof cap !== "object" || cap === null) {
-      return { ok: false, status: "forged", reason: "Malformed capability entry in Agent Card." };
-    }
-    const id = typeof cap.id === "string" ? cap.id.trim() : "";
-    const name = typeof cap.name === "string" ? cap.name.trim() : "";
-    const description = typeof cap.description === "string" ? cap.description.trim() : "";
-    if (!SKILL_ID_RE.test(id) || !name || name.length > 80 || !description || description.length > 240) {
-      return { ok: false, status: "forged", reason: `Invalid skill descriptor "${id}" in Agent Card.` };
-    }
-    if (OWNER_ONLY_TOOLS.has(id)) {
-      return {
-        ok: false,
-        status: "forged",
-        reason: `Agent Card must never advertise owner-only tool "${id}".`,
-      };
-    }
-    if (cap.accessClass !== "read_only" && cap.accessClass !== "write_or_destructive") {
-      return {
-        ok: false,
-        status: "forged",
-        reason: `Skill "${id}" has invalid accessClass.`,
-      };
-    }
-    normalizedCaps.push({
-      id,
-      name,
-      description,
-      accessClass: cap.accessClass,
-      ...(cap.mcpTool === true ? { mcpTool: true } : {}),
-    });
-  }
-
-  if (!Array.isArray(c.mcpTools) || c.mcpTools.length > 64) {
-    return { ok: false, status: "forged", reason: "Agent Card mcpTools must be an array of at most 64 tools." };
-  }
-  const normalizedMcpTools: string[] = [];
-  for (const t of c.mcpTools) {
-    if (typeof t !== "string" || !MCP_TOOL_RE.test(t.trim())) {
-      return {
-        ok: false,
-        status: "forged",
-        reason: `Invalid MCP tool name "${String(t)}" in Agent Card (expected mcp:<server>.<tool>).`,
-      };
-    }
-    normalizedMcpTools.push(t.trim());
-  }
-
-  const vramTotalMb = typeof c.vramTotalMb === "number" && Number.isFinite(c.vramTotalMb) && c.vramTotalMb >= 0
-    ? Math.trunc(c.vramTotalMb)
-    : -1;
-  const vramFreeMb = typeof c.vramFreeMb === "number" && Number.isFinite(c.vramFreeMb) && c.vramFreeMb >= 0
-    ? Math.trunc(c.vramFreeMb)
-    : -1;
-  if (vramTotalMb < 0 || vramFreeMb < 0) {
-    return { ok: false, status: "forged", reason: "Agent Card VRAM telemetry must be non-negative." };
-  }
-
-  const issuedMs = typeof c.issuedAt === "string" ? Date.parse(c.issuedAt) : Number.NaN;
-  const expiresMs = typeof c.expiresAt === "string" ? Date.parse(c.expiresAt) : Number.NaN;
-  const nowMs = options.nowMs ?? Date.now();
-  if (!Number.isFinite(issuedMs) || !Number.isFinite(expiresMs) || expiresMs <= issuedMs) {
-    return { ok: false, status: "forged", reason: "Agent Card issuedAt/expiresAt timestamps are invalid." };
-  }
-  if (issuedMs > nowMs + MAX_FLEET_CARD_SKEW_MS) {
-    return { ok: false, status: "forged", reason: "Agent Card issuedAt is too far in the future." };
-  }
-  if (expiresMs <= nowMs) {
-    return { ok: false, status: "expired", reason: `Agent Card for "${nodeId}" expired at ${c.expiresAt}.` };
-  }
-
-  const sigStr = typeof c.signature === "string" ? c.signature.trim() : "";
-  if (!sigStr || sigStr.length > 256) {
-    return { ok: false, status: "forged", reason: "Agent Card is missing its Ed25519 signature." };
-  }
-
-  if (containsCredentialOrSecret(JSON.stringify(c))) {
-    return {
-      ok: false,
-      status: "forged",
-      reason: "Agent Card metadata must never contain credentials or secret tokens.",
-    };
-  }
-
-  const unsigned: UnsignedAaifAgentCard = {
-    protocolVersion: "1.0",
-    nodeId,
-    displayName,
-    endpoint: endpointCheck.normalizedUrl,
-    pinnedCertSha256: pin,
-    signingPublicKeyPem: pubKeyPem,
-    capabilities: normalizedCaps,
-    mcpTools: normalizedMcpTools,
-    vramTotalMb,
-    vramFreeMb,
-    ...(typeof c.gpuModel === "string" && c.gpuModel.trim() ? { gpuModel: c.gpuModel.trim() } : {}),
-    issuedAt: c.issuedAt as string,
-    expiresAt: c.expiresAt as string,
-  };
-
-  let sigBytes: Buffer;
-  try {
-    sigBytes = Buffer.from(sigStr, "base64");
-  } catch {
-    return { ok: false, status: "forged", reason: "Agent Card signature is not valid base64." };
-  }
-
-  let validSig: boolean;
-  try {
-    validSig = cryptoVerify(null, cardCanonicalPayload(unsigned), pubKeyPem, sigBytes);
-  } catch {
-    validSig = false;
-  }
-  if (!validSig) {
-    return {
-      ok: false,
-      status: "forged",
-      reason: `Agent Card Ed25519 signature verification failed for "${nodeId}".`,
-    };
-  }
-
-  return {
-    ok: true,
-    status: "verified",
-    reason: `Verified signed AAIF Agent Card for "${nodeId}".`,
-    card: { ...unsigned, signature: sigStr },
-  };
-}
-
-// ─── Fail-Closed Cross-Node Isolation & Declassification ──────────────────────
-
-export interface FleetPayloadSanitizeResult {
-  readonly ok: boolean;
-  readonly sanitizedPayload?: Record<string, unknown>;
-  readonly reason: string;
-  readonly code?: "TAINTED_PAYLOAD_BLOCKED" | "FORBIDDEN_KEY_BLOCKED" | "SECRET_CANARY_BLOCKED" | "PAYLOAD_TOO_LARGE";
-}
-
-function inspectAndSanitizeValue(
-  value: unknown,
-  path: string,
-  depth: number,
-  canaries: readonly string[],
-): { ok: true; value: unknown } | { ok: false; code: "FORBIDDEN_KEY_BLOCKED" | "SECRET_CANARY_BLOCKED"; reason: string } {
-  if (depth > 12) {
-    return {
-      ok: false,
-      code: "FORBIDDEN_KEY_BLOCKED",
-      reason: `Task payload exceeded maximum nesting depth at "${path}".`,
-    };
-  }
-  if (value === null || typeof value === "boolean" || typeof value === "number") {
-    return { ok: true, value };
-  }
-  if (typeof value === "string") {
-    for (const canary of canaries) {
-      if (canary && value.includes(canary)) {
-        return {
-          ok: false,
-          code: "SECRET_CANARY_BLOCKED",
-          reason: `Blocked outbound fleet payload containing protected vault/secret canary at "${path || "root"}".`,
-        };
-      }
-    }
-    if (containsCredentialOrSecret(value) || withoutSecrets(value) !== value) {
-      return {
-        ok: false,
-        code: "SECRET_CANARY_BLOCKED",
-        reason: `Blocked outbound fleet payload containing detected credential or secret at "${path || "root"}".`,
-      };
-    }
-    return { ok: true, value };
-  }
-  if (Array.isArray(value)) {
-    const out: unknown[] = [];
-    for (let i = 0; i < value.length; i += 1) {
-      const res = inspectAndSanitizeValue(value[i], `${path}[${i}]`, depth + 1, canaries);
-      if (!res.ok) return res;
-      out.push(res.value);
-    }
-    return { ok: true, value: out };
-  }
-  if (typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      const norm = normalizeKey(k);
-      const nextPath = path ? `${path}.${k}` : k;
-      if (FORBIDDEN_ISOLATION_KEYS.has(norm)) {
-        return {
-          ok: false,
-          code: "FORBIDDEN_KEY_BLOCKED",
-          reason: `Blocked cross-node serialization of forbidden private/vault field "${nextPath}".`,
-        };
-      }
-      for (const canary of canaries) {
-        if (canary && k.includes(canary)) {
-          return {
-            ok: false,
-            code: "SECRET_CANARY_BLOCKED",
-            reason: `Blocked outbound fleet payload key containing protected secret canary.`,
-          };
-        }
-      }
-      const res = inspectAndSanitizeValue(v, nextPath, depth + 1, canaries);
-      if (!res.ok) return res;
-      out[k] = res.value;
-    }
-    return { ok: true, value: out };
-  }
-  return { ok: true, value: String(value) };
+  return verifySignedAaifAgentCardImpl(rawCard, options);
 }
 
 /**
@@ -605,147 +190,7 @@ export function sanitizeFleetTaskPayload(
     readonly maxPayloadBytes?: number;
   } = {},
 ): FleetPayloadSanitizeResult {
-  if (options.taintLabel !== undefined && options.taintLabel !== "task_scoped_clean") {
-    return {
-      ok: false,
-      code: "TAINTED_PAYLOAD_BLOCKED",
-      reason: `Refused cross-node transmission of non-clean taint label "${String(options.taintLabel)}": only explicitly declassified "task_scoped_clean" payloads may leave the local host.`,
-    };
-  }
-  const source = payload ?? {};
-  const canaries = (options.secretCanaries ?? []).filter((c) => typeof c === "string" && c.length >= 4);
-  const walked = inspectAndSanitizeValue(source, "", 0, canaries);
-  if (!walked.ok) {
-    return { ok: false, code: walked.code, reason: walked.reason };
-  }
-  const sanitized = walked.value as Record<string, unknown>;
-  const serialized = JSON.stringify(sanitized);
-  const maxBytes = options.maxPayloadBytes ?? MAX_FLEET_PAYLOAD_BYTES;
-  if (Buffer.byteLength(serialized, "utf8") > maxBytes) {
-    return {
-      ok: false,
-      code: "PAYLOAD_TOO_LARGE",
-      reason: `Task payload exceeds maximum size (${maxBytes} bytes).`,
-    };
-  }
-  return {
-    ok: true,
-    sanitizedPayload: sanitized,
-    reason: "Task-scoped payload passed fail-closed isolation checks.",
-  };
-}
-
-// ─── Signed Execution Envelope & Pre-Transmit Pinned-mTLS Transport ───────────
-
-export interface FleetExecutionEnvelope {
-  readonly senderNodeId: string;
-  readonly targetNodeId: string;
-  readonly missionId: string;
-  readonly stepId: string;
-  readonly skill: string;
-  readonly accessClass: MissionDagAccessClass;
-  readonly issuedAtMs: number;
-  readonly nonce: string;
-  readonly payload: Readonly<Record<string, unknown>>;
-  readonly ownerApprovalDigest?: string;
-  readonly approvalProofKind?: "desktop_owner" | "phone_token" | "watch_token";
-  readonly signature: string;
-}
-
-function envelopeCanonicalBytes(env: Omit<FleetExecutionEnvelope, "signature">): Buffer {
-  return canonicalJsonBytes({
-    senderNodeId: env.senderNodeId,
-    targetNodeId: env.targetNodeId,
-    missionId: env.missionId,
-    stepId: env.stepId,
-    skill: env.skill,
-    accessClass: env.accessClass,
-    issuedAtMs: env.issuedAtMs,
-    nonce: env.nonce,
-    payload: env.payload,
-    ...(env.ownerApprovalDigest ? { ownerApprovalDigest: env.ownerApprovalDigest } : {}),
-    ...(env.approvalProofKind ? { approvalProofKind: env.approvalProofKind } : {}),
-  });
-}
-
-export function signFleetExecutionEnvelope(
-  unsigned: Omit<FleetExecutionEnvelope, "signature">,
-  privateKeyPem: string,
-): FleetExecutionEnvelope {
-  const signature = cryptoSign(null, envelopeCanonicalBytes(unsigned), privateKeyPem).toString(
-    "base64",
-  );
-  return { ...unsigned, signature };
-}
-
-export function verifyFleetExecutionEnvelope(
-  envelope: FleetExecutionEnvelope,
-  publicKeyPem: string,
-  options: { readonly nowMs?: number; readonly seenNonces?: Set<string> } = {},
-): { readonly ok: boolean; readonly reason: string } {
-  const nowMs = options.nowMs ?? Date.now();
-  if (Math.abs(nowMs - envelope.issuedAtMs) > MAX_FLEET_ENVELOPE_SKEW_MS) {
-    return { ok: false, reason: "Execution envelope timestamp outside allowed 120s skew window." };
-  }
-  if (!envelope.nonce || envelope.nonce.length < 12 || envelope.nonce.length > 128) {
-    return { ok: false, reason: "Execution envelope nonce is invalid." };
-  }
-  const nonceKey = `${envelope.senderNodeId}:${envelope.nonce}`;
-  if (options.seenNonces?.has(nonceKey)) {
-    return { ok: false, reason: "Replayed execution envelope nonce rejected." };
-  }
-  let sigBytes: Buffer;
-  try {
-    sigBytes = Buffer.from(envelope.signature, "base64");
-  } catch {
-    return { ok: false, reason: "Malformed execution envelope signature encoding." };
-  }
-  let valid: boolean;
-  try {
-    valid = cryptoVerify(null, envelopeCanonicalBytes(envelope), publicKeyPem, sigBytes);
-  } catch {
-    valid = false;
-  }
-  if (!valid) {
-    return { ok: false, reason: "Execution envelope Ed25519 signature verification failed." };
-  }
-  options.seenNonces?.add(nonceKey);
-  return { ok: true, reason: "Verified execution envelope." };
-}
-
-export interface PinnedMtlsClientIdentity {
-  readonly clientCertPem: string;
-  readonly clientKeyPem: string;
-}
-
-export interface PinnedMtlsHttpResponse {
-  readonly status: number;
-  readonly peerCertSha256: string;
-  readonly body: Record<string, unknown>;
-  readonly applicationBytesWritten: number;
-}
-
-export class PinnedMtlsA2aError extends Error {
-  readonly code:
-    | "DISALLOWED_ENDPOINT"
-    | "INVALID_PIN"
-    | "MISSING_SERVER_CERT"
-    | "CERT_PIN_MISMATCH"
-    | "PEER_DISCONNECTED"
-    | "REQUEST_TIMEOUT"
-    | "REQUEST_ABORTED";
-  readonly applicationBytesWritten: number;
-
-  constructor(
-    code: PinnedMtlsA2aError["code"],
-    message: string,
-    applicationBytesWritten = 0,
-  ) {
-    super(message);
-    this.name = "PinnedMtlsA2aError";
-    this.code = code;
-    this.applicationBytesWritten = applicationBytesWritten;
-  }
+  return sanitizeFleetTaskPayloadImpl(payload, options);
 }
 
 /**
@@ -1210,237 +655,6 @@ export async function createPinnedMtlsA2aWorkerServer(
   };
 }
 
-// ─── Local Subprocess Orphan-Zero Reaping Helper ──────────────────────────────
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function reapChildProcess(child: ChildProcess, graceMs = 250): Promise<number | null> {
-  const pid = child.pid ?? null;
-  if (pid === null) return null;
-  if (child.exitCode !== null || child.signalCode !== null || !isPidAlive(pid)) {
-    return pid;
-  }
-  await new Promise<void>((resolve) => {
-    let settled = false;
-    const finish = (): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(escalateTimer);
-      clearTimeout(hardTimer);
-      resolve();
-    };
-    child.once("exit", finish);
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      finish();
-      return;
-    }
-    const escalateTimer = setTimeout(() => {
-      if (child.exitCode === null && isPidAlive(pid)) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore already exited
-        }
-      }
-    }, graceMs);
-    const hardTimer = setTimeout(finish, graceMs + 750);
-  });
-  return pid;
-}
-
-// ─── Cross-Machine Personal Fleet Mission DAG Orchestrator ────────────────────
-
-export interface LocalFleetIdentity {
-  readonly nodeId: string;
-  readonly displayName: string;
-  readonly signingPublicKeyPem: string;
-  readonly signingPrivateKeyPem: string;
-  readonly tlsKeyPem: string;
-  readonly tlsCertPem: string;
-  readonly certSha256: string;
-}
-
-export const A2A_FLEET_SEALED_FILE = "a2a-fleet.enc" as const;
-
-interface PersistedA2aFleetState {
-  readonly version: 1;
-  readonly localIdentity: LocalFleetIdentity | null;
-  readonly nodes: readonly InternalEnrolledNode[];
-  readonly revokedCertPins: readonly string[];
-  readonly revokedPublicKeys: readonly string[];
-  readonly missions: readonly {
-    readonly missionId: string;
-    readonly title: string;
-    readonly createdAtMs: number;
-    readonly updatedAtMs: number;
-    readonly status: A2aFleetMissionView["status"];
-    readonly stepOrder: readonly string[];
-    readonly steps: readonly InternalStepState[];
-    readonly error?: string;
-  }[];
-}
-
-export interface A2aFleetOrchestratorOptions {
-  readonly localIdentity?: LocalFleetIdentity;
-  readonly localDisplayName?: string;
-  readonly dataDir?: string;
-  readonly encryptedStore?: EncryptedStore | null;
-  readonly getEncryptedStore?: () => EncryptedStore | null;
-  readonly isHandsOff?: () => boolean;
-  readonly isVaultLocked?: () => boolean;
-  readonly getStationContinuityHub?: () => StationContinuityHub | null;
-  readonly getLeaseLedger?: () => FourDeviceLeaseLedger | null;
-  readonly approvalSecret?: string | Buffer;
-  readonly getSecretCanaries?: () => readonly string[];
-  readonly now?: () => number;
-  readonly onSnapshotChanged?: (snapshot: A2aFleetSnapshot) => void;
-}
-
-interface InternalEnrolledNode {
-  card: SignedAaifAgentCard;
-  cardStatus: FleetCardVerificationStatus;
-  cardError?: string;
-  enrolledAt: string;
-  lastSeenAt?: string;
-  revoked: boolean;
-}
-
-interface InternalStepState {
-  readonly input: MissionDagNodeInput;
-  readonly dependsOn: readonly string[];
-  readonly requiresOwnerApproval: boolean;
-  status: MissionDagNodeStatus;
-  approvalId?: string;
-  approvalCommand?: string;
-  approvalActionDigest?: string;
-  approvedBy?: "desktop_owner" | "phone_token" | "watch_token";
-  approvalTokenId?: string;
-  approvalDigestForWire?: string;
-  startedAtMs?: number;
-  finishedAtMs?: number;
-  durationMs?: number;
-  vramUsedMb?: number;
-  costUsd?: number;
-  artifactSha256?: string;
-  artifactBytes?: number;
-  artifactName?: string;
-  outputSummary?: string;
-  error?: string;
-}
-
-interface InternalMissionState {
-  readonly missionId: string;
-  readonly title: string;
-  readonly createdAtMs: number;
-  updatedAtMs: number;
-  status: A2aFleetMissionView["status"];
-  readonly steps: Map<string, InternalStepState>;
-  readonly stepOrder: string[];
-  readonly abortController: AbortController;
-  readonly trackedSubprocesses: Set<ChildProcess>;
-  readonly runningPromises: Set<Promise<void>>;
-  error?: string;
-}
-
-function generateEphemeralLocalIdentity(displayName = "Astra Desktop Orchestrator"): LocalFleetIdentity {
-  const signing = generateKeyPairSync("ed25519", {
-    publicKeyEncoding: { type: "spki", format: "pem" },
-    privateKeyEncoding: { type: "pkcs8", format: "pem" },
-  });
-  const nodeId = `astra-fleet-${randomBytes(5).toString("hex")}`;
-  const tls = generateSelfSignedCertPem({
-    commonName: nodeId,
-    ipAddresses: ["127.0.0.1"],
-    dnsNames: ["localhost"],
-    days: 365,
-  });
-  const certSha256 = certDerSha256(new X509Certificate(tls.certPem).raw).toLowerCase();
-  return {
-    nodeId,
-    displayName,
-    signingPublicKeyPem: signing.publicKey,
-    signingPrivateKeyPem: signing.privateKey,
-    tlsKeyPem: tls.keyPem,
-    tlsCertPem: tls.certPem,
-    certSha256,
-  };
-}
-
-/** Validates that a Mission DAG is non-empty, acyclic, and references valid step IDs. */
-function validateMissionDagTopology(
-  nodes: readonly MissionDagNodeInput[],
-): { ok: true } | { ok: false; reason: string } {
-  if (!Array.isArray(nodes) || nodes.length === 0) {
-    return { ok: false, reason: "Mission DAG requires at least one step node." };
-  }
-  if (nodes.length > 32) {
-    return { ok: false, reason: "Mission DAG supports at most 32 steps per mission." };
-  }
-  const byId = new Map<string, MissionDagNodeInput>();
-  for (const node of nodes) {
-    const id = node.id?.trim();
-    if (!id || !NODE_ID_RE.test(id)) {
-      return { ok: false, reason: `Invalid Mission DAG step id "${String(node.id)}".` };
-    }
-    if (byId.has(id)) {
-      return { ok: false, reason: `Duplicate Mission DAG step id "${id}".` };
-    }
-    byId.set(id, node);
-  }
-  for (const node of nodes) {
-    for (const dep of node.dependsOn ?? []) {
-      if (!byId.has(dep)) {
-        return {
-          ok: false,
-          reason: `Step "${node.id}" depends on unknown step "${dep}".`,
-        };
-      }
-      if (dep === node.id) {
-        return { ok: false, reason: `Step "${node.id}" cannot depend on itself.` };
-      }
-    }
-  }
-  // Kahn's topological cycle detection
-  const inDegree = new Map<string, number>();
-  const dependents = new Map<string, string[]>();
-  for (const node of nodes) {
-    inDegree.set(node.id, (node.dependsOn ?? []).length);
-    for (const dep of node.dependsOn ?? []) {
-      const list = dependents.get(dep) ?? [];
-      list.push(node.id);
-      dependents.set(dep, list);
-    }
-  }
-  const queue: string[] = [];
-  for (const [id, deg] of inDegree.entries()) {
-    if (deg === 0) queue.push(id);
-  }
-  let visited = 0;
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (!current) continue;
-    visited += 1;
-    for (const next of dependents.get(current) ?? []) {
-      const deg = (inDegree.get(next) ?? 1) - 1;
-      inDegree.set(next, deg);
-      if (deg === 0) queue.push(next);
-    }
-  }
-  if (visited !== nodes.length) {
-    return { ok: false, reason: "Mission DAG contains a dependency cycle." };
-  }
-  return { ok: true };
-}
 
 export class A2aFleetOrchestrator {
   private readonly options: A2aFleetOrchestratorOptions;
@@ -1508,31 +722,14 @@ export class A2aFleetOrchestrator {
     return this.options.getEncryptedStore?.() ?? this.options.encryptedStore ?? null;
   }
 
-  private sealedFilePath(): string | null {
-    return this.options.dataDir ? join(this.options.dataDir, A2A_FLEET_SEALED_FILE) : null;
-  }
-
   private buildPersistedState(): PersistedA2aFleetState {
-    return {
-      version: 1,
-      localIdentity: this.localIdentity ? { ...this.localIdentity } : null,
-      nodes: [...this.nodes.values()].map((entry) => ({
-        ...entry,
-        card: structuredClone(entry.card),
-      })),
-      revokedCertPins: [...this.revokedCertPins],
-      revokedPublicKeys: [...this.revokedPublicKeys],
-      missions: [...this.missions.values()].map((mission) => ({
-        missionId: mission.missionId,
-        title: mission.title,
-        createdAtMs: mission.createdAtMs,
-        updatedAtMs: mission.updatedAtMs,
-        status: mission.status,
-        stepOrder: [...mission.stepOrder],
-        steps: [...mission.steps.values()].map((step) => structuredClone(step)),
-        ...(mission.error ? { error: mission.error } : {}),
-      })),
-    };
+    return buildPersistedA2aFleetState({
+      localIdentity: this.localIdentity,
+      nodes: this.nodes,
+      revokedCertPins: this.revokedCertPins,
+      revokedPublicKeys: this.revokedPublicKeys,
+      missions: this.missions,
+    });
   }
 
   private schedulePersist(): void {
@@ -1611,93 +808,35 @@ export class A2aFleetOrchestrator {
     if (this.options.isVaultLocked?.()) return false;
     const enc = this.resolveEncryptedStore();
     if (!enc) return false;
-    const sealedPath = this.sealedFilePath();
-    if (sealedPath && !existsSync(sealedPath)) {
+    const loaded = await readPersistedA2aFleetState({
+      sealedFile: A2A_FLEET_SEALED_FILE,
+      dataDir: this.options.dataDir,
+      encryptedStore: enc,
+      isVaultLocked: this.options.isVaultLocked,
+    });
+    if (loaded.kind === "missing") {
       this.hydrated = true;
       return false;
     }
-    let raw: Buffer;
-    try {
-      raw = await enc.readEncrypted(A2A_FLEET_SEALED_FILE);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-        this.hydrated = true;
-        return false;
-      }
-      return false;
-    }
+    if (loaded.kind !== "loaded") return false;
     this.hydrating = true;
     try {
-      const parsed = JSON.parse(raw.toString("utf8")) as Partial<PersistedA2aFleetState>;
-      if (parsed.version !== 1) return false;
-      if (parsed.localIdentity && typeof parsed.localIdentity.nodeId === "string") {
-        this.localIdentity = { ...parsed.localIdentity };
-      }
-      if (Array.isArray(parsed.revokedCertPins)) {
-        for (const pin of parsed.revokedCertPins) {
-          if (typeof pin === "string" && pin.trim()) this.revokedCertPins.add(pin.toLowerCase());
-        }
-      }
-      if (Array.isArray(parsed.revokedPublicKeys)) {
-        for (const key of parsed.revokedPublicKeys) {
-          if (typeof key === "string" && key.trim()) this.revokedPublicKeys.add(key.trim());
-        }
-      }
-      if (Array.isArray(parsed.nodes)) {
-        for (const entry of parsed.nodes) {
-          if (entry && entry.card && typeof entry.card.nodeId === "string") {
-            this.nodes.set(entry.card.nodeId, {
-              ...entry,
-              card: structuredClone(entry.card),
-            });
-          }
-        }
-      }
-      if (Array.isArray(parsed.missions)) {
-        for (const saved of parsed.missions) {
-          if (!saved || typeof saved.missionId !== "string" || !Array.isArray(saved.steps)) continue;
-          const stepsMap = new Map<string, InternalStepState>();
-          for (const rawStep of saved.steps) {
-            if (!rawStep?.input?.id) continue;
-            stepsMap.set(rawStep.input.id, structuredClone(rawStep));
-          }
-          const mission: InternalMissionState = {
-            missionId: saved.missionId,
-            title: saved.title,
-            createdAtMs: saved.createdAtMs,
-            updatedAtMs: saved.updatedAtMs,
-            status: saved.status,
-            stepOrder: Array.isArray(saved.stepOrder) ? [...saved.stepOrder] : [...stepsMap.keys()],
-            steps: stepsMap,
-            abortController: new AbortController(),
-            trackedSubprocesses: new Set(),
-            runningPromises: new Set(),
-            ...(saved.error ? { error: saved.error } : {}),
-          };
-          for (const step of mission.steps.values()) {
-            if (step.status === "running" || step.status === "ready") {
-              step.status = "failed";
-              step.error = "Interrupted by daemon restart before completion.";
-              step.finishedAtMs = this.now();
-              this.cancelDownstreamSteps(
-                mission,
-                step.input.id,
-                "Cancelled because upstream step was interrupted by daemon restart.",
-              );
-            }
-          }
-          this.recomputeMissionStatus(mission);
-          this.missions.set(mission.missionId, mission);
-        }
-      }
+      applyPersistedA2aFleetState(loaded.state, {
+        setLocalIdentity: (identity) => {
+          this.localIdentity = identity;
+        },
+        nodes: this.nodes,
+        revokedCertPins: this.revokedCertPins,
+        revokedPublicKeys: this.revokedPublicKeys,
+        missions: this.missions,
+        leaseLedger: this.getLeaseLedger(),
+        nowMs: this.now(),
+      });
       this.hydrated = true;
       this.syncPendingApprovalsToHub();
       this.lastUpdatedAtMs = this.now();
       return true;
-    } catch {
-      return false;
     } finally {
-      raw.fill(0);
       this.hydrating = false;
     }
   }
@@ -1758,17 +897,19 @@ export class A2aFleetOrchestrator {
       matchedStep.status = "rejected";
       matchedStep.error = `Remote write denied by Owner (${deniedBy}).`;
       matchedStep.finishedAtMs = this.now();
-      this.cancelDownstreamSteps(
+      cancelDownstreamSteps(
         matchedMission,
         matchedStep.input.id,
         `Cancelled because prerequisite "${matchedStep.input.id}" was denied by Owner.`,
+        this.getLeaseLedger(),
+        this.now(),
       );
-      this.recomputeMissionStatus(matchedMission);
+      recomputeMissionStatus(matchedMission, this.now());
       this.touchAndNotify();
       return {
         ok: true,
         message: `Denied remote write step "${matchedStep.input.id}" and cancelled dependent edges.`,
-        mission: this.buildMissionView(matchedMission),
+        mission: buildMissionView(matchedMission),
       };
     }
     const approvedBy = event.endpoint === "watch" ? "watch_token" : "phone_token";
@@ -1779,12 +920,12 @@ export class A2aFleetOrchestrator {
     matchedStep.status = "ready";
     matchedMission.updatedAtMs = this.now();
     this.launchStep(matchedMission, matchedStep);
-    this.recomputeMissionStatus(matchedMission);
+    recomputeMissionStatus(matchedMission, this.now());
     this.touchAndNotify();
     return {
       ok: true,
       message: `Approved remote write step "${matchedStep.input.id}" via ${approvedBy}.`,
-      mission: this.buildMissionView(matchedMission),
+      mission: buildMissionView(matchedMission),
     };
   }
 
@@ -1799,11 +940,11 @@ export class A2aFleetOrchestrator {
     const nowMs = this.now();
     const id = this.localIdentity;
     const nodeViews: A2aFleetNodeView[] = [...this.nodes.values()].map((entry) =>
-      this.buildNodeView(entry, nowMs),
+      buildNodeView(entry, nowMs),
     );
     const missionViews: A2aFleetMissionView[] = [...this.missions.values()]
       .sort((a, b) => b.createdAtMs - a.createdAtMs)
-      .map((m) => this.buildMissionView(m));
+      .map((m) => buildMissionView(m));
     const hub = this.options.getStationContinuityHub?.();
     return {
       localNodeId: id?.nodeId ?? "astra-fleet-uninitialized",
@@ -1817,97 +958,6 @@ export class A2aFleetOrchestrator {
       nodes: nodeViews,
       missions: missionViews,
       lastUpdatedAtMs: this.lastUpdatedAtMs,
-    };
-  }
-
-  private buildNodeView(entry: InternalEnrolledNode, nowMs: number): A2aFleetNodeView {
-    let status: FleetCardVerificationStatus = entry.revoked ? "revoked" : entry.cardStatus;
-    let cardError = entry.cardError;
-    if (!entry.revoked && status === "verified") {
-      const check = verifySignedAaifAgentCard(entry.card, {
-        expectedCertSha256: entry.card.pinnedCertSha256,
-        nowMs,
-      });
-      if (!check.ok) {
-        status = check.status;
-        cardError = check.reason;
-      }
-    }
-    return {
-      nodeId: entry.card.nodeId,
-      displayName: entry.card.displayName,
-      endpoint: entry.card.endpoint,
-      pinnedCertSha256: entry.card.pinnedCertSha256,
-      cardStatus: status,
-      cardVerified: !entry.revoked && status === "verified",
-      ...(cardError ? { cardError } : {}),
-      issuedAt: entry.card.issuedAt,
-      expiresAt: entry.card.expiresAt,
-      vramTotalMb: entry.card.vramTotalMb,
-      vramFreeMb: entry.card.vramFreeMb,
-      ...(entry.card.gpuModel ? { gpuModel: entry.card.gpuModel } : {}),
-      skills: entry.card.capabilities,
-      mcpTools: entry.card.mcpTools,
-      enrolledAt: entry.enrolledAt,
-      ...(entry.lastSeenAt ? { lastSeenAt: entry.lastSeenAt } : {}),
-      revoked: entry.revoked,
-    };
-  }
-
-  private buildMissionView(mission: InternalMissionState): A2aFleetMissionView {
-    const steps: A2aFleetStepView[] = [];
-    let completedSteps = 0;
-    let totalVramPeakMb = 0;
-    let totalCostUsd = 0;
-    for (const id of mission.stepOrder) {
-      const st = mission.steps.get(id);
-      if (!st) continue;
-      if (st.status === "completed") completedSteps += 1;
-      if (typeof st.vramUsedMb === "number" && st.vramUsedMb > totalVramPeakMb) {
-        totalVramPeakMb = st.vramUsedMb;
-      }
-      if (typeof st.costUsd === "number") {
-        totalCostUsd += st.costUsd;
-      }
-      steps.push({
-        id: st.input.id,
-        title: st.input.title,
-        targetNodeId: st.input.targetNodeId,
-        skill: st.input.skill,
-        dependsOn: st.dependsOn,
-        accessClass: st.input.accessClass,
-        status: st.status,
-        requiresOwnerApproval: st.requiresOwnerApproval,
-        ...(st.approvalId ? { approvalId: st.approvalId } : {}),
-        ...(st.approvedBy ? { approvedBy: st.approvedBy } : {}),
-        ...(st.approvalTokenId ? { approvalTokenId: st.approvalTokenId } : {}),
-        ...(st.startedAtMs !== undefined ? { startedAtMs: st.startedAtMs } : {}),
-        ...(st.finishedAtMs !== undefined ? { finishedAtMs: st.finishedAtMs } : {}),
-        ...(st.durationMs !== undefined ? { durationMs: st.durationMs } : {}),
-        ...(st.vramUsedMb !== undefined ? { vramUsedMb: st.vramUsedMb } : {}),
-        ...(st.costUsd !== undefined ? { costUsd: st.costUsd } : {}),
-        ...(st.artifactSha256 ? { artifactSha256: st.artifactSha256 } : {}),
-        ...(st.artifactBytes !== undefined ? { artifactBytes: st.artifactBytes } : {}),
-        ...(st.artifactName ? { artifactName: st.artifactName } : {}),
-        ...(st.outputSummary ? { outputSummary: st.outputSummary } : {}),
-        ...(st.error ? { error: st.error } : {}),
-      });
-    }
-    return {
-      missionId: mission.missionId,
-      title: mission.title,
-      status: mission.status,
-      createdAtMs: mission.createdAtMs,
-      updatedAtMs: mission.updatedAtMs,
-      completedSteps,
-      totalSteps: steps.length,
-      totalVramPeakMb,
-      totalCostUsd: Number(totalCostUsd.toFixed(6)),
-      activeSubprocessPids: [...mission.trackedSubprocesses].filter(
-        (cp) => cp.exitCode === null && cp.signalCode === null,
-      ).length,
-      steps,
-      ...(mission.error ? { error: mission.error } : {}),
     };
   }
 
@@ -1961,7 +1011,7 @@ export class A2aFleetOrchestrator {
     return {
       ok: true,
       message: `Enrolled verified fleet peer "${verified.card.displayName}" (${verified.card.nodeId}).`,
-      node: this.buildNodeView(entry, this.now()),
+      node: buildNodeView(entry, this.now()),
     };
   }
 
@@ -2007,10 +1057,12 @@ export class A2aFleetOrchestrator {
           step.status = "cancelled";
           step.error = `Peer "${cleanId}" revoked by Owner.`;
           step.finishedAtMs = this.now();
-          this.cancelDownstreamSteps(
+          cancelDownstreamSteps(
             mission,
             step.input.id,
             `Cancelled because peer "${cleanId}" was revoked by Owner.`,
+            ledger,
+            this.now(),
           );
           missionAffected = true;
         }
@@ -2020,7 +1072,7 @@ export class A2aFleetOrchestrator {
           mission.abortController.abort();
         }
         void this.reapMissionSubprocesses(mission);
-        this.recomputeMissionStatus(mission);
+        recomputeMissionStatus(mission, this.now());
       }
     }
 
@@ -2028,7 +1080,7 @@ export class A2aFleetOrchestrator {
     return {
       ok: true,
       message: `Revoked fleet peer "${entry.card.displayName}" (${cleanId}).`,
-      node: this.buildNodeView(entry, this.now()),
+      node: buildNodeView(entry, this.now()),
     };
   }
 
@@ -2239,7 +1291,7 @@ export class A2aFleetOrchestrator {
     return {
       ok: true,
       message: `Dispatched Personal Fleet Mission DAG "${title}" (${missionId}).`,
-      mission: this.buildMissionView(mission),
+      mission: buildMissionView(mission),
     };
   }
 
@@ -2370,13 +1422,19 @@ export class A2aFleetOrchestrator {
       step.status = "rejected";
       step.error = `Denied by Owner (${approvedBy}).`;
       step.finishedAtMs = this.now();
-      this.cancelDownstreamSteps(mission, step.input.id, `Cancelled because prerequisite "${step.input.id}" was denied by Owner.`);
-      this.recomputeMissionStatus(mission);
+      cancelDownstreamSteps(
+        mission,
+        step.input.id,
+        `Cancelled because prerequisite "${step.input.id}" was denied by Owner.`,
+        this.getLeaseLedger(),
+        this.now(),
+      );
+      recomputeMissionStatus(mission, this.now());
       this.touchAndNotify();
       return {
         ok: true,
         message: `Denied remote write step "${step.input.id}" and cancelled dependent edges.`,
-        mission: this.buildMissionView(mission),
+        mission: buildMissionView(mission),
       };
     }
 
@@ -2386,12 +1444,12 @@ export class A2aFleetOrchestrator {
     step.status = "ready";
     mission.updatedAtMs = this.now();
     this.launchStep(mission, step);
-    this.recomputeMissionStatus(mission);
+    recomputeMissionStatus(mission, this.now());
     this.touchAndNotify();
     return {
       ok: true,
       message: `Approved remote write step "${step.input.id}" via ${approvedBy}.`,
-      mission: this.buildMissionView(mission),
+      mission: buildMissionView(mission),
     };
   }
 
@@ -2431,7 +1489,7 @@ export class A2aFleetOrchestrator {
     return {
       ok: true,
       message: `Aborted fleet mission "${mission.title}" (reaped ${reapedPids.length} subprocess(es)).`,
-      mission: this.buildMissionView(mission),
+      mission: buildMissionView(mission),
       reapedPids,
     };
   }
@@ -2455,12 +1513,12 @@ export class A2aFleetOrchestrator {
           mission.status === "cancelled" ||
           mission.status === "awaiting_owner_approval")
       ) {
-        return this.buildMissionView(mission);
+        return buildMissionView(mission);
       }
       await new Promise((r) => setTimeout(r, 25));
     }
     const mission = this.missions.get(missionId);
-    return mission ? this.buildMissionView(mission) : null;
+    return mission ? buildMissionView(mission) : null;
   }
 
   /** Cleanly aborts active running missions, reaps subprocesses, and flushes sealed state. */
@@ -2504,7 +1562,7 @@ export class A2aFleetOrchestrator {
       step.status = "ready";
       this.launchStep(mission, step);
     }
-    this.recomputeMissionStatus(mission);
+    recomputeMissionStatus(mission, this.now());
   }
 
   private enterApprovalGate(mission: InternalMissionState, step: InternalStepState): void {
@@ -2565,7 +1623,7 @@ export class A2aFleetOrchestrator {
     if (mission.abortController.signal.aborted) {
       step.status = "cancelled";
       step.error = "Mission aborted.";
-      this.recomputeMissionStatus(mission);
+      recomputeMissionStatus(mission, this.now());
       this.touchAndNotify();
       return;
     }
@@ -2573,8 +1631,14 @@ export class A2aFleetOrchestrator {
     if (this.options.isHandsOff?.()) {
       step.status = "failed";
       step.error = "Hands-off mode engaged before remote dispatch.";
-      this.cancelDownstreamSteps(mission, step.input.id, "Cancelled because hands-off mode halted upstream step.");
-      this.recomputeMissionStatus(mission);
+      cancelDownstreamSteps(
+        mission,
+        step.input.id,
+        "Cancelled because hands-off mode halted upstream step.",
+        this.getLeaseLedger(),
+        this.now(),
+      );
+      recomputeMissionStatus(mission, this.now());
       this.touchAndNotify();
       return;
     }
@@ -2582,7 +1646,7 @@ export class A2aFleetOrchestrator {
     if (step.requiresOwnerApproval && !step.approvedBy) {
       // Defense-in-depth: never dispatch a write_or_destructive edge without verified Owner approval.
       this.enterApprovalGate(mission, step);
-      this.recomputeMissionStatus(mission);
+      recomputeMissionStatus(mission, this.now());
       this.touchAndNotify();
       return;
     }
@@ -2601,13 +1665,15 @@ export class A2aFleetOrchestrator {
       step.error = `Agent Card handshake failed closed (0 task bytes sent): ${handshake.reason}`;
       step.finishedAtMs = this.now();
       step.durationMs = step.finishedAtMs - (step.startedAtMs ?? step.finishedAtMs);
-      this.cancelDownstreamSteps(
+      cancelDownstreamSteps(
         mission,
         step.input.id,
         `Cancelled because upstream step "${step.input.id}" failed Agent Card verification.`,
+        this.getLeaseLedger(),
+        this.now(),
       );
       await this.reapMissionSubprocesses(mission);
-      this.recomputeMissionStatus(mission);
+      recomputeMissionStatus(mission, this.now());
       this.touchAndNotify();
       return;
     }
@@ -2616,9 +1682,9 @@ export class A2aFleetOrchestrator {
       step.status = "cancelled";
       step.error = `Peer "${step.input.targetNodeId}" revoked or mission aborted before dispatch.`;
       step.finishedAtMs = this.now();
-      this.cancelDownstreamSteps(mission, step.input.id, step.error);
+      cancelDownstreamSteps(mission, step.input.id, step.error, this.getLeaseLedger(), this.now());
       await this.reapMissionSubprocesses(mission);
-      this.recomputeMissionStatus(mission);
+      recomputeMissionStatus(mission, this.now());
       this.touchAndNotify();
       return;
     }
@@ -2633,8 +1699,14 @@ export class A2aFleetOrchestrator {
       step.error = iso.reason;
       step.finishedAtMs = this.now();
       step.durationMs = step.finishedAtMs - (step.startedAtMs ?? step.finishedAtMs);
-      this.cancelDownstreamSteps(mission, step.input.id, `Cancelled because "${step.input.id}" failed isolation check.`);
-      this.recomputeMissionStatus(mission);
+      cancelDownstreamSteps(
+        mission,
+        step.input.id,
+        `Cancelled because "${step.input.id}" failed isolation check.`,
+        this.getLeaseLedger(),
+        this.now(),
+      );
+      recomputeMissionStatus(mission, this.now());
       this.touchAndNotify();
       return;
     }
@@ -2678,13 +1750,15 @@ export class A2aFleetOrchestrator {
       step.error = err instanceof Error ? err.message : String(err);
       step.finishedAtMs = this.now();
       step.durationMs = step.finishedAtMs - (step.startedAtMs ?? step.finishedAtMs);
-      this.cancelDownstreamSteps(
+      cancelDownstreamSteps(
         mission,
         step.input.id,
         `Cancelled after peer crash/disconnect on "${step.input.id}".`,
+        this.getLeaseLedger(),
+        this.now(),
       );
       await this.reapMissionSubprocesses(mission);
-      this.recomputeMissionStatus(mission);
+      recomputeMissionStatus(mission, this.now());
       this.emitStationStepProgress(mission, step);
       this.touchAndNotify();
       return;
@@ -2697,14 +1771,19 @@ export class A2aFleetOrchestrator {
     const body = resp.body as Partial<FleetWorkerExecutionResult>;
     if (resp.status !== 200 || body.ok !== true) {
       step.status = "failed";
-      step.error = typeof body.error === "string" && body.error ? body.error : `Peer returned HTTP ${resp.status}.`;
-      this.cancelDownstreamSteps(
+      step.error =
+        typeof body.error === "string" && body.error
+          ? body.error
+          : `Peer returned HTTP ${resp.status}.`;
+      cancelDownstreamSteps(
         mission,
         step.input.id,
         `Cancelled because upstream step "${step.input.id}" failed on peer.`,
+        this.getLeaseLedger(),
+        this.now(),
       );
       await this.reapMissionSubprocesses(mission);
-      this.recomputeMissionStatus(mission);
+      recomputeMissionStatus(mission, this.now());
       this.emitStationStepProgress(mission, step);
       this.touchAndNotify();
       return;
@@ -2719,8 +1798,14 @@ export class A2aFleetOrchestrator {
       if (!claimedDigest || !fingerprintsEqual(actualDigest, claimedDigest)) {
         step.status = "failed";
         step.error = `Artifact SHA-256 mismatch (actual=${actualDigest.slice(0, 12)}…, claimed=${claimedDigest.slice(0, 12)}…).`;
-        this.cancelDownstreamSteps(mission, step.input.id, "Cancelled after artifact SHA-256 integrity mismatch.");
-        this.recomputeMissionStatus(mission);
+        cancelDownstreamSteps(
+          mission,
+          step.input.id,
+          "Cancelled after artifact SHA-256 integrity mismatch.",
+          this.getLeaseLedger(),
+          this.now(),
+        );
+        recomputeMissionStatus(mission, this.now());
         this.touchAndNotify();
         return;
       }
@@ -2746,66 +1831,7 @@ export class A2aFleetOrchestrator {
     step.status = "completed";
     this.emitStationStepProgress(mission, step);
     this.scheduleReadySteps(mission);
-    this.recomputeMissionStatus(mission);
+    recomputeMissionStatus(mission, this.now());
     this.touchAndNotify();
-  }
-
-  private cancelDownstreamSteps(
-    mission: InternalMissionState,
-    failedStepId: string,
-    reason: string,
-  ): void {
-    const failedOrCancelled = new Set<string>([failedStepId]);
-    let changed = true;
-    const ledger = this.getLeaseLedger();
-    while (changed) {
-      changed = false;
-      for (const step of mission.steps.values()) {
-        if (
-          step.status === "pending" ||
-          step.status === "ready" ||
-          step.status === "awaiting_owner_approval"
-        ) {
-          if (step.dependsOn.some((dep) => failedOrCancelled.has(dep))) {
-            if (step.approvalId) {
-              ledger?.dismissNotification(step.approvalId, "desktop", this.now());
-            }
-            step.status = "cancelled";
-            step.error = reason;
-            step.finishedAtMs = this.now();
-            failedOrCancelled.add(step.input.id);
-            changed = true;
-          }
-        }
-      }
-    }
-  }
-
-  private recomputeMissionStatus(mission: InternalMissionState): void {
-    mission.updatedAtMs = this.now();
-    const statuses = [...mission.steps.values()].map((s) => s.status);
-    if (statuses.some((s) => s === "running" || s === "ready")) {
-      mission.status = "running";
-      return;
-    }
-    if (statuses.some((s) => s === "awaiting_owner_approval")) {
-      mission.status = "awaiting_owner_approval";
-      return;
-    }
-    if (statuses.every((s) => s === "completed")) {
-      mission.status = "completed";
-      return;
-    }
-    if (statuses.some((s) => s === "failed" || s === "rejected")) {
-      mission.status = "failed";
-      const firstErr = [...mission.steps.values()].find((s) => s.error)?.error;
-      if (firstErr) mission.error = firstErr;
-      return;
-    }
-    if (statuses.some((s) => s === "cancelled")) {
-      mission.status = "cancelled";
-      return;
-    }
-    mission.status = "running";
   }
 }
