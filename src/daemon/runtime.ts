@@ -864,6 +864,7 @@ export class AstraDaemon {
       this.offMachineConsentedTargets.clear();
       this.emitClearedGaze(true, false);
       this.missions?.abortAllSubWorkers("hands-off");
+      this.board?.abortActiveSync();
       this.v5Handlers.subWorkerCow.abortAll("hands-off");
       this.buildWatch.onHandsOff(true);
       this.vaultRagIndex = null;
@@ -1649,6 +1650,9 @@ export class AstraDaemon {
     await this.guidedCoach?.stop().catch(() => undefined);
     await this.research?.stopAll();
     await this.missions?.stopAll();
+    await this.board
+      ?.pauseAll('Paused because "Hands off the controls" was enabled.')
+      .catch(() => undefined);
     if (workflowKillPromise) await workflowKillPromise;
     await this.workspaceManager?.cleanupAllWorktrees("handsOff").catch(() => undefined);
     await this.pauseActiveQueueJobs("hands-off enabled");

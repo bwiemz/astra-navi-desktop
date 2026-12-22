@@ -535,7 +535,9 @@ export function createShipTools(host: ToolHost, services: ShipServices): ChatSes
         TOOLS.startMission,
         (input) => `Starting: ${input.title}`,
         async (input) => {
-          const mission = services.missions.start(input.title, input.command);
+          const mission = services.missions.start(input.title, input.command, {
+            isolateWorktree: false,
+          });
           host.noteChange(input.command);
           return `Mission [${mission.id}] "${mission.title}" is running in the background. You will be told when it ends; do not wait for it.`;
         },

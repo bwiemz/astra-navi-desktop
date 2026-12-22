@@ -50,7 +50,8 @@ export interface BuildFixTestReceiptView {
   readonly stdoutExcerpt: string;
   readonly stderrExcerpt: string;
   readonly sandboxBackend: string;
-  readonly networkDisabled: true;
+  readonly networkDisabled: boolean;
+  readonly sandboxEnforced?: boolean;
   readonly completedAt: string;
 }
 

@@ -1751,6 +1751,10 @@ async function setHandsOff(off: boolean): Promise<void> {
   await daemon?.getGuidedCoach()?.stop().catch(() => undefined);
   await daemon?.getResearch()?.stopAll();
   await daemon?.getMissions()?.stopAll();
+  await daemon
+    ?.getMissionBoard()
+    ?.pauseAll('Paused because "Hands off the controls" was enabled.')
+    .catch(() => undefined);
   if (killWf) await killWf;
   await daemon?.getWorkspaceManager()?.cleanupAllWorktrees("handsOff").catch(() => undefined);
   await daemon?.pauseActiveQueueJobs("hands-off enabled");
