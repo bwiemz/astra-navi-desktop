@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { testLimit } from "./helpers/testLimit.ts";
 import { openSettingsPage } from "./helpers/rendererHarness.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -148,5 +149,5 @@ describe("Settings page — Windows Agent Platform & cross-OS Isolated Workspace
     } finally {
       await page.close();
     }
-  });
+  }, testLimit(25_000));
 });

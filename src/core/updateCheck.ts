@@ -157,12 +157,16 @@ export function shouldAllowInAppUpdates(
 
 const GITHUB_RELEASES_API =
   "https://api.github.com/repos/bwiemz/astra-navi-desktop/releases/latest";
+const GITHUB_RELEASES_LIST_API =
+  "https://api.github.com/repos/bwiemz/astra-navi-desktop/releases?per_page=10";
 const PINNED_API_HOST = "api.github.com";
 const PINNED_API_PATH = "/repos/bwiemz/astra-navi-desktop/releases/latest";
+const PINNED_API_LIST_PATH = "/repos/bwiemz/astra-navi-desktop/releases";
 export const PINNED_RELEASES_BASE =
   "https://github.com/bwiemz/astra-navi-desktop/releases";
 const PINNED_DOWNLOAD_PREFIX = "/bwiemz/astra-navi-desktop/releases/download/";
-const MAX_RELEASE_RESPONSE_BYTES = 256 * 1024;
+const MAX_RELEASE_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_MANIFEST_RESPONSE_BYTES = 256 * 1024;
 const SEMVER_RE =
   /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
@@ -256,13 +260,17 @@ function isPinnedApiResponseUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+  const pathOk =
+    (parsed.pathname === PINNED_API_PATH && parsed.search === "") ||
+    (parsed.pathname === PINNED_API_LIST_PATH &&
+      (parsed.search === "" || parsed.search === "?per_page=10"));
   return (
     parsed.protocol === "https:" &&
     parsed.hostname.toLowerCase() === PINNED_API_HOST &&
     parsed.port === "" &&
     !parsed.username &&
     !parsed.password &&
-    parsed.pathname === PINNED_API_PATH
+    pathOk
   );
 }
 
@@ -568,6 +576,7 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
  */
 export async function checkGithubReleaseUpdate(options: {
   currentVersion: string;
+  includePrereleases?: boolean;
   env?: Record<string, string | undefined>;
   exists?: (path: string) => boolean;
   execPath?: string;
@@ -603,15 +612,19 @@ export async function checkGithubReleaseUpdate(options: {
   }
 
   const fetchFn = options.fetchImpl ?? fetch;
+  const currentParsed = parseSemverFull(options.currentVersion);
+  const allowPrereleases =
+    options.includePrereleases === true || (currentParsed?.prerelease.length ?? 0) > 0;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
+  const requestHeaders = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": `AstraNaviDesktop/${options.currentVersion}`,
+  };
   try {
-    const response = await fetchFn(GITHUB_RELEASES_API, {
+    let response = await fetchFn(GITHUB_RELEASES_API, {
       redirect: "error",
-      headers: {
-        Accept: "application/vnd.github+json",
-        "User-Agent": `AstraNaviDesktop/${options.currentVersion}`,
-      },
+      headers: requestHeaders,
       signal: controller.signal,
     });
     if (response.url && !isPinnedApiResponseUrl(response.url)) {
@@ -622,23 +635,94 @@ export async function checkGithubReleaseUpdate(options: {
         reason: `Refused unexpected update response origin (${response.url}).`,
       };
     }
-    if (!response.ok) {
+    let data: {
+      tag_name?: unknown;
+      html_url?: unknown;
+      draft?: unknown;
+      prerelease?: unknown;
+      assets?: unknown;
+    } | null = null;
+    if (response.status === 404) {
+      response = await fetchFn(GITHUB_RELEASES_LIST_API, {
+        redirect: "error",
+        headers: requestHeaders,
+        signal: controller.signal,
+      });
+      if (response.url && !isPinnedApiResponseUrl(response.url)) {
+        return {
+          status: "error",
+          channel,
+          currentVersion: options.currentVersion,
+          reason: `Refused unexpected update response origin (${response.url}).`,
+        };
+      }
+      if (!response.ok) {
+        return {
+          status: "error",
+          channel,
+          currentVersion: options.currentVersion,
+          reason: `GitHub Releases returned HTTP ${response.status}.`,
+        };
+      }
+      const listRaw = await readBoundedText(response, MAX_RELEASE_RESPONSE_BYTES);
+      const listParsed = JSON.parse(listRaw) as unknown;
+      if (!Array.isArray(listParsed)) {
+        return {
+          status: "error",
+          channel,
+          currentVersion: options.currentVersion,
+          reason: "Malformed GitHub Releases list response.",
+        };
+      }
+      const candidates = listParsed.filter(
+        (item): item is Record<string, unknown> =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          (item as Record<string, unknown>)["draft"] !== true &&
+          (allowPrereleases || (item as Record<string, unknown>)["prerelease"] !== true),
+      );
+      let best: Record<string, unknown> | null = null;
+      let bestVersion = "";
+      for (const candidate of candidates) {
+        const tag = typeof candidate["tag_name"] === "string" ? candidate["tag_name"].trim() : "";
+        const ver = tag.replace(/^v/i, "");
+        if (/^v/i.test(ver) || !parseSemverFull(ver)) continue;
+        if (!best || compareSemver(ver, bestVersion) > 0) {
+          best = candidate;
+          bestVersion = ver;
+        }
+      }
+      if (!best) {
+        return {
+          status: "up-to-date",
+          channel,
+          currentVersion: options.currentVersion,
+          latestVersion: options.currentVersion,
+          releaseUrl: PINNED_RELEASES_BASE,
+          reason: allowPrereleases
+            ? "No published release found on GitHub Releases."
+            : "No stable release published yet (pre-releases only).",
+        };
+      }
+      data = best;
+    } else if (!response.ok) {
       return {
         status: "error",
         channel,
         currentVersion: options.currentVersion,
         reason: `GitHub Releases returned HTTP ${response.status}.`,
       };
+    } else {
+      const rawBody = await readBoundedText(response, MAX_RELEASE_RESPONSE_BYTES);
+      data = JSON.parse(rawBody) as {
+        tag_name?: unknown;
+        html_url?: unknown;
+        draft?: unknown;
+        prerelease?: unknown;
+        assets?: unknown;
+      };
     }
-    const rawBody = await readBoundedText(response, MAX_RELEASE_RESPONSE_BYTES);
-    const data = JSON.parse(rawBody) as {
-      tag_name?: unknown;
-      html_url?: unknown;
-      draft?: unknown;
-      prerelease?: unknown;
-      assets?: unknown;
-    };
-    if (data.draft === true || data.prerelease === true) {
+    if (data.draft === true || (data.prerelease === true && !allowPrereleases)) {
       return {
         status: "up-to-date",
         channel,
@@ -752,8 +836,10 @@ export async function checkGithubReleaseUpdate(options: {
 
 export interface CheckSignedRuntimeUpdateOptions {
   currentVersion: string;
+  includePrereleases?: boolean;
   manifestUrl?: string;
   pinnedManifestOrigins?: readonly PinnedOriginRule[];
+  allowedRedirectOrigins?: readonly string[];
   trustedPublicKeysPem?: readonly string[];
   floorStore?: UpdateFloorStore;
   floorState?: UpdateFloorState | null;
@@ -841,28 +927,173 @@ export async function checkSignedRuntimeUpdate(
   }
 
   const fetchFn = options.fetchImpl ?? fetch;
+  const startOrigin = new URL(pinnedManifestUrl).origin.toLowerCase();
+  const redirectOriginAllowlist = new Set<string>(
+    (
+      options.allowedRedirectOrigins ??
+      (startOrigin === "https://github.com"
+        ? [
+            "https://objects.githubusercontent.com",
+            "https://release-assets.githubusercontent.com",
+          ]
+        : [])
+    ).map((origin) => {
+      const parsed = new URL(origin);
+      if (parsed.protocol !== "https:") {
+        throw new Error(`Allowed redirect origin must use https: (${origin}).`);
+      }
+      return parsed.origin.toLowerCase();
+    }),
+  );
+  const currentParsed = parseSemverFull(options.currentVersion);
+  const allowPrereleases =
+    options.includePrereleases === true || (currentParsed?.prerelease.length ?? 0) > 0;
+  const isAllowedManifestTarget = (rawTarget: string): string | null => {
+    const pinned = validatePinnedHttpsUrl(rawTarget, manifestOriginRules);
+    if (pinned) return pinned;
+    const trimmed = rawTarget.trim();
+    if (!trimmed || trimmed.includes("\\") || /%2e/i.test(trimmed)) return null;
+    try {
+      const parsed = new URL(trimmed);
+      if (
+        parsed.protocol === "https:" &&
+        !parsed.username &&
+        !parsed.password &&
+        !parsed.pathname.includes("..") &&
+        redirectOriginAllowlist.has(parsed.origin.toLowerCase())
+      ) {
+        return parsed.toString();
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  };
+  const fetchManifestWithPinnedRedirects = async (
+    initialUrl: string,
+    signal: AbortSignal,
+  ): Promise<
+    | { ok: true; response: Response }
+    | { ok: false; errorCode: string; reason: string }
+  > => {
+    let curUrl = initialUrl;
+    for (let hop = 0; hop <= 4; hop += 1) {
+      const resp = await fetchFn(curUrl, {
+        redirect: "manual",
+        headers: {
+          Accept: "application/json",
+          "User-Agent": `AstraNaviDesktop/${options.currentVersion}`,
+        },
+        signal,
+      });
+      if (resp.status === 301 || resp.status === 302 || resp.status === 303 || resp.status === 307 || resp.status === 308) {
+        const location = resp.headers.get("location");
+        await resp.body?.cancel().catch(() => undefined);
+        if (!location || hop >= 4) {
+          return {
+            ok: false,
+            errorCode: "CROSS_ORIGIN_REDIRECT",
+            reason: "Refused missing or excessive manifest redirect.",
+          };
+        }
+        let nextRaw: string;
+        try {
+          nextRaw = new URL(location, curUrl).toString();
+        } catch {
+          return {
+            ok: false,
+            errorCode: "CROSS_ORIGIN_REDIRECT",
+            reason: `Refused malformed manifest redirect (${location}).`,
+          };
+        }
+        const safeNext = isAllowedManifestTarget(nextRaw);
+        if (!safeNext) {
+          return {
+            ok: false,
+            errorCode: "CROSS_ORIGIN_REDIRECT",
+            reason: `Refused unpinned manifest redirect origin (${nextRaw}).`,
+          };
+        }
+        curUrl = safeNext;
+        continue;
+      }
+      if (resp.url && !isAllowedManifestTarget(resp.url)) {
+        await resp.body?.cancel().catch(() => undefined);
+        return {
+          ok: false,
+          errorCode: "CROSS_ORIGIN_REDIRECT",
+          reason: `Refused unexpected manifest response origin (${resp.url}).`,
+        };
+      }
+      return { ok: true, response: resp };
+    }
+    return {
+      ok: false,
+      errorCode: "CROSS_ORIGIN_REDIRECT",
+      reason: "Too many manifest redirects.",
+    };
+  };
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
   try {
-    const response = await fetchFn(pinnedManifestUrl, {
-      redirect: "error",
-      headers: {
-        Accept: "application/json",
-        "User-Agent": `AstraNaviDesktop/${options.currentVersion}`,
-      },
-      signal: controller.signal,
-    });
-    if (response.url) {
-      const checkedRespUrl = validatePinnedHttpsUrl(response.url, manifestOriginRules);
-      if (!checkedRespUrl) {
-        return {
-          status: "error",
-          channel,
-          managedChannel,
-          currentVersion: options.currentVersion,
-          errorCode: "CROSS_ORIGIN_REDIRECT",
-          reason: `Refused unexpected manifest response origin (${response.url}).`,
-        };
+    let fetched = await fetchManifestWithPinnedRedirects(pinnedManifestUrl, controller.signal);
+    if (!fetched.ok) {
+      return {
+        status: "error",
+        channel,
+        managedChannel,
+        currentVersion: options.currentVersion,
+        errorCode: fetched.errorCode,
+        reason: fetched.reason,
+      };
+    }
+    let response = fetched.response;
+    if (response.status === 404 && !options.manifestUrl && allowPrereleases) {
+      await response.body?.cancel().catch(() => undefined);
+      const listResp = await fetchFn(GITHUB_RELEASES_LIST_API, {
+        redirect: "error",
+        headers: {
+          Accept: "application/vnd.github+json",
+          "User-Agent": `AstraNaviDesktop/${options.currentVersion}`,
+        },
+        signal: controller.signal,
+      });
+      if (listResp.ok && (!listResp.url || isPinnedApiResponseUrl(listResp.url))) {
+        const listJson = JSON.parse(await readBoundedText(listResp, MAX_RELEASE_RESPONSE_BYTES)) as unknown;
+        if (Array.isArray(listJson)) {
+          let bestTag: string | null = null;
+          let bestVer = "";
+          for (const item of listJson) {
+            if (!item || typeof item !== "object") continue;
+            const rec = item as Record<string, unknown>;
+            if (rec["draft"] === true) continue;
+            const tag = typeof rec["tag_name"] === "string" ? rec["tag_name"].trim() : "";
+            const ver = tag.replace(/^v/i, "");
+            if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tag) || /^v/i.test(ver) || !parseSemverFull(ver)) {
+              continue;
+            }
+            if (!bestTag || compareSemver(ver, bestVer) > 0) {
+              bestTag = tag;
+              bestVer = ver;
+            }
+          }
+          if (bestTag) {
+            const fallbackUrl = `${PINNED_RELEASES_BASE}/download/${bestTag}/runtime-manifest.json`;
+            fetched = await fetchManifestWithPinnedRedirects(fallbackUrl, controller.signal);
+            if (!fetched.ok) {
+              return {
+                status: "error",
+                channel,
+                managedChannel,
+                currentVersion: options.currentVersion,
+                errorCode: fetched.errorCode,
+                reason: fetched.reason,
+              };
+            }
+            response = fetched.response;
+          }
+        }
       }
     }
     if (!response.ok) {
@@ -876,7 +1107,7 @@ export async function checkSignedRuntimeUpdate(
       };
     }
 
-    const rawBody = await readBoundedText(response, MAX_RELEASE_RESPONSE_BYTES);
+    const rawBody = await readBoundedText(response, MAX_MANIFEST_RESPONSE_BYTES);
     const parsedJson: unknown = JSON.parse(rawBody);
 
     const floorState = options.floorStore ? await options.floorStore.load() : (options.floorState ?? null);
@@ -888,13 +1119,17 @@ export async function checkSignedRuntimeUpdate(
     });
 
     if (!verified.ok) {
+      const reason =
+        verified.code === "MANIFEST_EXPIRED"
+          ? `${verified.reason} Refusing automatic update until a freshly signed manifest is published.`
+          : verified.reason;
       return {
         status: "error",
         channel,
         managedChannel,
         currentVersion: options.currentVersion,
         errorCode: verified.code,
-        reason: verified.reason,
+        reason,
       };
     }
 

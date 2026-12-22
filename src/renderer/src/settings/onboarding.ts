@@ -456,7 +456,13 @@ export function refreshHardwareWizard(): void {
         techDetails.hidden = techReason.textContent.length === 0;
       }
       const tierSelect = element<HTMLSelectElement>("wiz-brain-select");
-      if ([...tierSelect.options].some((opt) => opt.value === hw.recommendedTier)) {
+      const hasCurrentOption = [...tierSelect.options].some(
+        (opt) => opt.value === tierSelect.value,
+      );
+      if (
+        (!wizardDirtyFields.has("brain") || !hasCurrentOption) &&
+        [...tierSelect.options].some((opt) => opt.value === hw.recommendedTier)
+      ) {
         tierSelect.value = hw.recommendedTier;
       }
       refreshDiskSpaceWizard();

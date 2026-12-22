@@ -610,6 +610,7 @@ export async function executeManagedLlamaChatStep(
         deadline.dispose();
         cleanupStepSignal();
       })) as Record<string, unknown> & {
+      error?: unknown;
       choices?: {
         finish_reason?: string | null;
         message?: {
@@ -627,6 +628,15 @@ export async function executeManagedLlamaChatStep(
         };
       }[];
     };
+    if (data.error !== undefined && data.error !== null) {
+      const errDetail =
+        typeof data.error === "string"
+          ? data.error
+          : typeof (data.error as { message?: unknown }).message === "string"
+            ? String((data.error as { message: string }).message)
+            : JSON.stringify(data.error).slice(0, 200);
+      throw new Error(`llama-server error: ${errDetail}`);
+    }
     const parsedTimings = parseServerStepTimings(data);
     const nonStreamTtftMs =
       parsedTimings?.promptMs != null
@@ -699,6 +709,8 @@ export async function executeManagedLlamaChatStep(
       ...(attemptedToolWithoutTools ? { attemptedToolWithoutTools: true } : {}),
       toolCalls: calls,
       textAlreadyStreamed: true,
+      finishReason: nonStreamFinishReason,
+      truncatedByLength: nonStreamFinishReason === "length",
     };
   }
 
@@ -718,12 +730,21 @@ export async function executeManagedLlamaChatStep(
   let firstVisibleTokenMs: number | null = null;
   let streamFinishReason: string | null = null;
   let streamErrorMessage: string | null = null;
+  let currentEventType = "";
   /** When this step's reading began, for a server whose progress reports carry no time. */
   let readStartedAt: number | null = null;
 
   const handleLine = (line: string): void => {
-    if (trippedGuardError) return;
+    if (trippedGuardError || streamErrorMessage !== null) return;
     const trimmed = line.trim();
+    if (!trimmed) {
+      currentEventType = "";
+      return;
+    }
+    if (trimmed.startsWith("event:")) {
+      currentEventType = trimmed.slice(6).trim().toLowerCase();
+      return;
+    }
     if (!trimmed.startsWith("data:")) return;
     const payload = trimmed.slice(5).trim();
     if (!payload || payload === "[DONE]") return;
@@ -734,13 +755,14 @@ export async function executeManagedLlamaChatStep(
       return;
     }
     const chunkError = chunk["error"];
-    if (chunkError !== undefined && chunkError !== null) {
+    if (currentEventType === "error" || (chunkError !== undefined && chunkError !== null)) {
+      const errSource = chunkError ?? chunk;
       streamErrorMessage =
-        typeof chunkError === "string"
-          ? chunkError
-          : typeof (chunkError as { message?: unknown }).message === "string"
-            ? String((chunkError as { message: string }).message)
-            : JSON.stringify(chunkError).slice(0, 200);
+        typeof errSource === "string"
+          ? errSource
+          : typeof (errSource as { message?: unknown }).message === "string"
+            ? String((errSource as { message: string }).message)
+            : JSON.stringify(errSource).slice(0, 200);
       return;
     }
     if (chunk["timings"] || chunk["usage"]) {
@@ -883,19 +905,19 @@ export async function executeManagedLlamaChatStep(
 
   try {
     while (true) {
-      if (trippedGuardError) break;
+      if (trippedGuardError || streamErrorMessage !== null) break;
       const { done, value } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       let nl = buffer.indexOf("\n");
-      while (nl !== -1 && !trippedGuardError) {
+      while (nl !== -1 && !trippedGuardError && streamErrorMessage === null) {
         handleLine(buffer.slice(0, nl));
         buffer = buffer.slice(nl + 1);
         nl = buffer.indexOf("\n");
       }
-      if (trippedGuardError) break;
+      if (trippedGuardError || streamErrorMessage !== null) break;
     }
-    if (!trippedGuardError && buffer.trim()) handleLine(buffer);
+    if (!trippedGuardError && streamErrorMessage === null && buffer.trim()) handleLine(buffer);
     if (inReasoningSegment) {
       inReasoningSegment = false;
       input.options.onResponseChunk?.({
@@ -919,7 +941,7 @@ export async function executeManagedLlamaChatStep(
     }
     throw readErr;
   } finally {
-    if (trippedGuardError) {
+    if (trippedGuardError || streamErrorMessage !== null) {
       await reader.cancel().catch(() => undefined);
     }
     // Always close every forwarded tool-param stream (`done: true`) — including on guard trip
@@ -959,11 +981,19 @@ export async function executeManagedLlamaChatStep(
         : Math.round(performance.now() - stepStartedAt)),
   );
 
+  const isPhantomToolErrorWithoutTools =
+    streamErrorMessage !== null &&
+    input.tools.length === 0 &&
+    /tool.?call|function|json\.exception/i.test(streamErrorMessage);
+  if (streamErrorMessage !== null && !isPhantomToolErrorWithoutTools) {
+    throw new Error(`llama-server stream error: ${streamErrorMessage}`);
+  }
+
   const attemptedToolWithoutTools =
     input.tools.length === 0 &&
     (toolCalls.length > 0 ||
       streamFinishReason === "tool_calls" ||
-      streamErrorMessage !== null ||
+      isPhantomToolErrorWithoutTools ||
       containsInlineToolCallMarkup(fullText));
 
   return {
@@ -974,5 +1004,7 @@ export async function executeManagedLlamaChatStep(
     ...(attemptedToolWithoutTools ? { attemptedToolWithoutTools: true } : {}),
     toolCalls,
     textAlreadyStreamed: true,
+    finishReason: streamFinishReason,
+    truncatedByLength: streamFinishReason === "length",
   };
 }

@@ -258,6 +258,7 @@ export function buildSettingsViewSnapshot(
     pastExchanges: deps.archive()?.count ?? 0,
     notes: deps.memoryStore()?.all().length ?? 0,
     doNotDisturb: config.value.doNotDisturb,
+    presenceLockOnAway: config.value.presenceLockOnAway,
     morningBriefing: config.value.morningBriefing,
     startAtLogin: state.startAtLogin,
     idleUnloadMinutes: config.value.idleUnloadMinutes,
@@ -519,6 +520,7 @@ export function buildSettingsViewSnapshot(
     },
     desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
     ...(state.lastBootstrapStatus ? { bootstrapStatus: state.lastBootstrapStatus } : {}),
+    damagedSealedFiles: deps.encryptedStore?.()?.getDamagedNonEssentialFiles() ?? [],
     encryption: buildEncryptionStatusView(deps),
     listeners: (() => {
       const lc = config.value.listeners;

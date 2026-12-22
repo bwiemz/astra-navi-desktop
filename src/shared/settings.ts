@@ -266,6 +266,7 @@ export interface SettingsView {
   pastExchanges: number;
   notes: number;
   doNotDisturb: boolean;
+  presenceLockOnAway?: boolean;
   morningBriefing: boolean;
   startAtLogin: boolean;
   idleUnloadMinutes: number;
@@ -337,6 +338,8 @@ export interface SettingsView {
   canAskPassword: boolean;
   /** Whether the first-run setup wizard has been completed. */
   onboardingComplete: boolean;
+  /** Non-essential sealed files quarantined on startup because they could not be opened. */
+  damagedSealedFiles?: string[];
   /** Whether Advanced power-user controls are shown in Settings. */
   advancedSettings: boolean;
   windowMode: "floating" | "solid-docked";
@@ -956,6 +959,7 @@ export interface SettingsPatch {
   handsOff?: boolean;
   keepConversations?: boolean;
   doNotDisturb?: boolean;
+  presenceLockOnAway?: boolean;
   morningBriefing?: boolean;
   startAtLogin?: boolean;
   idleUnloadMinutes?: number;

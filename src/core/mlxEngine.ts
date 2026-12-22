@@ -528,6 +528,7 @@ export class MlxBackend {
     if (!res.body || contentType.includes("application/json")) {
       try {
         const data = (await res.json()) as {
+          error?: unknown;
           choices?: {
             finish_reason?: string | null;
             message?: {
@@ -538,6 +539,15 @@ export class MlxBackend {
             };
           }[];
         };
+        if (data.error !== undefined && data.error !== null) {
+          const detail =
+            typeof data.error === "string"
+              ? data.error
+              : typeof (data.error as { message?: unknown }).message === "string"
+                ? String((data.error as { message: string }).message)
+                : JSON.stringify(data.error);
+          throw new Error(`MLX server error: ${detail.slice(0, 180)}`);
+        }
         const first = data.choices?.[0];
         const raw = typeof first?.message?.content === "string" ? first.message.content : "";
         const reasoning =
@@ -576,10 +586,21 @@ export class MlxBackend {
     let fullText = "";
     let reasoningText = "";
     let finishReason: string | null = null;
+    let currentEventType = "";
+    let streamError: Error | null = null;
     const toolAcc = new Map<number, { id: string; name: string; args: string }>();
 
     const handleSseLine = (line: string): void => {
+      if (streamError) return;
       const trimmed = line.trim();
+      if (!trimmed) {
+        currentEventType = "";
+        return;
+      }
+      if (trimmed.startsWith("event:")) {
+        currentEventType = trimmed.slice(6).trim().toLowerCase();
+        return;
+      }
       if (!trimmed.startsWith("data:")) return;
       const payload = trimmed.slice(5).trim();
       if (!payload || payload === "[DONE]") return;
@@ -587,6 +608,20 @@ export class MlxBackend {
       try {
         chunk = JSON.parse(payload) as Record<string, unknown>;
       } catch {
+        return;
+      }
+      if (
+        currentEventType === "error" ||
+        (chunk["error"] !== undefined && chunk["error"] !== null)
+      ) {
+        const errObj = chunk["error"];
+        const detail =
+          typeof errObj === "string"
+            ? errObj
+            : errObj && typeof errObj === "object" && typeof (errObj as { message?: unknown }).message === "string"
+              ? String((errObj as { message: string }).message)
+              : JSON.stringify(errObj ?? chunk);
+        streamError = new Error(`MLX stream error: ${detail.slice(0, 180)}`);
         return;
       }
       const choices = Array.isArray(chunk["choices"]) ? chunk["choices"] : [];
@@ -635,23 +670,29 @@ export class MlxBackend {
 
     try {
       while (true) {
+        if (streamError) break;
         const { value, done } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let nl = buffer.indexOf("\n");
-        while (nl >= 0) {
+        while (nl >= 0 && !streamError) {
           handleSseLine(buffer.slice(0, nl));
           buffer = buffer.slice(nl + 1);
           nl = buffer.indexOf("\n");
         }
+        if (streamError) break;
       }
-      if (buffer.trim()) handleSseLine(buffer);
+      if (!streamError && buffer.trim()) handleSseLine(buffer);
+      if (streamError) throw streamError;
       const trailing = thinkStripper.flush();
       if (trailing.length > 0) {
         fullText += trailing;
         options.onDelta?.(trailing);
       }
     } finally {
+      if (streamError) {
+        await reader.cancel().catch(() => undefined);
+      }
       this.activeController = null;
     }
 

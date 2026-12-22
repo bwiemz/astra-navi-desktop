@@ -1745,6 +1745,30 @@ export class AstraDaemon {
       brain.interrupt();
       await brain.whenIdle();
     }
+    if (brain) {
+      await brain.newConversation({ keepLoaded: true });
+    } else if (this.dataPath) {
+      await Promise.all([
+        rm(join(this.dataPath, "conversation.enc"), { force: true }).catch(() => undefined),
+        rm(join(this.dataPath, "conversation.json"), { force: true }).catch(() => undefined),
+      ]);
+    }
+    if (this.learner) {
+      await this.learner.clear();
+    } else if (this.dataPath) {
+      await Promise.all([
+        rm(join(this.dataPath, "journal.enc"), { force: true }).catch(() => undefined),
+        rm(join(this.dataPath, "journal.json"), { force: true }).catch(() => undefined),
+      ]);
+    }
+    if (this.companionState) {
+      await this.companionState.forget();
+    } else if (this.dataPath) {
+      await Promise.all([
+        rm(join(this.dataPath, "companion-state.enc"), { force: true }).catch(() => undefined),
+        rm(join(this.dataPath, "companion-state.json"), { force: true }).catch(() => undefined),
+      ]);
+    }
     await this.heldForLater?.forget();
     await this.archive?.clear();
     this.handoffContinuity?.clearThread();

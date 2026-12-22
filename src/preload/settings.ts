@@ -1098,6 +1098,10 @@ const bridge: SettingsBridge = {
       >,
   },
   erasureCascade: {
+    preview: (input) =>
+      ipcRenderer.invoke("settings:erasure-cascade-preview", input) as ReturnType<
+        ErasureCascadeBridge["preview"]
+      >,
     run: (input) =>
       ipcRenderer.invoke("settings:erasure-cascade-run", input) as ReturnType<
         ErasureCascadeBridge["run"]

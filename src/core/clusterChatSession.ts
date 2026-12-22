@@ -59,7 +59,14 @@ function historyToSimpleMessages(history: readonly ChatHistoryItem[]): SimplePro
     if (item.type === "system") continue;
     if (item.type === "user") {
       const text = typeof item.text === "string" ? item.text : "";
-      if (text) out.push({ role: "user", content: text });
+      if (text) {
+        const prev = out.at(-1);
+        if (prev && prev.role === "user") {
+          prev.content = prev.content ? `${prev.content}\n\n${text}` : text;
+        } else {
+          out.push({ role: "user", content: text });
+        }
+      }
     } else if (item.type === "model") {
       const text = item.response
         .filter((part: unknown): part is string => typeof part === "string")
@@ -111,133 +118,173 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
       { role: "user", content: text },
     ];
     const modelResponseParts: ChatModelResponse["response"] = [];
+    const userItem: ChatHistoryItem = { type: "user", text };
     let lastPeerId: string | null = null;
     let anyFailedOver = false;
     let lastLocalProvider: string | null = null;
     let lastNegotiatedGroup: string | null = null;
     let beforeModelStepCalls = 0;
-
-    const loopResult = await runSharedToolLoop({
-      functions: options?.functions,
-      maxTokens: options?.maxTokens,
-      signal: options?.signal,
-      modelResponseParts,
-      onTextChunk: (delta: string) => {
-        if (!delta) return;
-        options?.onTextChunk?.(delta);
-        options?.onResponseChunk?.({ type: "text" });
-      },
-      ...(options?.onDeclinedToolStep
-        ? { onDeclinedToolStep: () => options.onDeclinedToolStep?.() }
-        : {}),
-      shouldWrapUp: options?.turnTimeBudget
-        ? () => options.turnTimeBudget?.shouldWrapUp() === true
-        : undefined,
-      wrapUpPrompt: options?.turnTimeBudget?.wrapUpPrompt
-        ? () => options.turnTimeBudget?.wrapUpPrompt?.()
-        : undefined,
-      executeStep: async ({ step, isWrapUp, maxTokens }) => {
-        const allowTools = !isWrapUp;
-        let stepSystemPrompt = this.systemPrompt;
-        const stepMessages: SimpleProviderMessage[] = [...workingMessages];
-        if (options?.beforeModelStep) {
-          beforeModelStepCalls += 1;
-          const stepHook = await options.beforeModelStep({
-            step,
-            kind: "prompt",
-            provider: "openai",
-            locality: "private-lan",
-            host: this.opts.peerId ?? null,
-            systemPrompt: stepSystemPrompt,
-            messages: [...stepMessages],
-          });
-          if (stepHook && typeof stepHook.systemPrompt === "string") {
-            stepSystemPrompt = stepHook.systemPrompt;
-          }
-          if (stepHook && typeof stepHook.userTurnTail === "string" && stepHook.userTurnTail.trim()) {
-            stepMessages.push({ role: "user", content: stepHook.userTurnTail });
-          }
-        }
-        const activeFunctions = allowTools ? options?.functions : undefined;
-        const wireTools = allowTools ? serializeFunctionsToOpenAiTools(activeFunctions) : [];
-        const turnId = `cluster-turn-${randomUUID().slice(0, 12)}-s${step}`;
-        let stepStreamed = "";
-        const res = await this.opts.modelRouter.dispatchClusterTurnWithFailover({
-          taskId: this.opts.taskId,
-          conversationId: this.opts.taskId,
-          turnId,
-          ...(this.opts.peerId ? { peerId: this.opts.peerId } : {}),
-          ...(this.opts.modelId ? { modelId: this.opts.modelId } : {}),
-          ...(this.opts.localModelId ? { localModelId: this.opts.localModelId } : {}),
-          systemPrompt: stepSystemPrompt,
-          prompt: text,
-          messages: stepMessages,
-          ...(wireTools.length > 0 ? { tools: wireTools } : {}),
-          ...(activeFunctions ? { providerTools: activeFunctions } : {}),
-          ...(typeof maxTokens === "number" ? { maxTokens } : {}),
-          ...(typeof options?.temperature === "number" ? { temperature: options.temperature } : {}),
-          ...(options?.signal ? { signal: options.signal } : {}),
-          ...(this.opts.sessionReadLocalOnly?.() ? { sessionReadLocalOnly: true } : {}),
-          onTextChunk: (delta: string) => {
-            if (!delta) return;
-            stepStreamed += delta;
-            options?.onTextChunk?.(delta);
-            options?.onResponseChunk?.({ type: "text" });
-          },
-        });
-        lastPeerId = res.peerId;
-        if (res.failoverTriggered) anyFailedOver = true;
-        if (res.localFallbackProvider) lastLocalProvider = res.localFallbackProvider;
-        if (res.negotiatedGroup) lastNegotiatedGroup = res.negotiatedGroup;
-        const stepText = res.content || stepStreamed;
-        const toolCalls = (res.toolCalls ?? []).map((tc) => ({
-          id: tc.id,
-          wireName: tc.name,
-          params: tc.params,
-        }));
-        return {
-          text: stepText,
-          textAlreadyStreamed: stepStreamed.length > 0,
-          toolCalls,
-        };
-      },
-      appendToolTurn: (stepResult, executions) => {
-        const callSummary = executions
-          .map((e) => `${e.realName}(${JSON.stringify(e.params)})`)
-          .join(", ");
-        workingMessages.push({
-          role: "assistant",
-          content: stepResult.text
-            ? `${stepResult.text}\n[tool_calls: ${callSummary}]`
-            : `[tool_calls: ${callSummary}]`,
-        });
-        for (const exec of executions) {
-          workingMessages.push({
-            role: "tool",
-            toolCallId: exec.call.id,
-            content: exec.resultText,
-          });
-        }
-      },
-      appendWrapUpPrompt: (wrapUpText) => {
-        workingMessages.push({ role: "user", content: wrapUpText });
-      },
-    });
-
-    this.lastRouteMetadata = {
-      peerId: lastPeerId,
-      failedOverToLocal: anyFailedOver,
-      localFallbackProvider: lastLocalProvider,
-      negotiatedGroup: lastNegotiatedGroup,
-      toolStepsExecuted: loopResult.toolStepsExecuted,
-      beforeModelStepCalls,
+    let completedNormally = false;
+    let promptError: unknown = null;
+    let currentStepStreamedText = "";
+    const wrappedOnTextChunk = (delta: string): void => {
+      if (delta) currentStepStreamedText += delta;
+      options?.onTextChunk?.(delta);
     };
-    this.history.push({ type: "user", text });
-    this.history.push({
-      type: "model",
-      response: modelResponseParts.length > 0 ? modelResponseParts : [loopResult.text],
-    });
-    return loopResult.text;
+
+    try {
+      const loopResult = await runSharedToolLoop({
+        functions: options?.functions,
+        maxTokens: options?.maxTokens,
+        signal: options?.signal,
+        modelResponseParts,
+        onTextChunk: (delta: string) => {
+          if (!delta) return;
+          wrappedOnTextChunk(delta);
+          options?.onResponseChunk?.({ type: "text" });
+        },
+        ...(options?.onDeclinedToolStep
+          ? {
+              onDeclinedToolStep: () => {
+                currentStepStreamedText = "";
+                options.onDeclinedToolStep?.();
+              },
+            }
+          : {}),
+        onStepTextCommitted: (committedText) => {
+          currentStepStreamedText = "";
+          options?.onStepTextCommitted?.(committedText);
+        },
+        shouldWrapUp: options?.turnTimeBudget
+          ? () => options.turnTimeBudget?.shouldWrapUp() === true
+          : undefined,
+        wrapUpPrompt: options?.turnTimeBudget?.wrapUpPrompt
+          ? () => options.turnTimeBudget?.wrapUpPrompt?.()
+          : undefined,
+        executeStep: async ({ step, isWrapUp, maxTokens }) => {
+          const allowTools = !isWrapUp;
+          let stepSystemPrompt = this.systemPrompt;
+          const stepMessages: SimpleProviderMessage[] = [...workingMessages];
+          if (options?.beforeModelStep) {
+            beforeModelStepCalls += 1;
+            const stepHook = await options.beforeModelStep({
+              step,
+              kind: "prompt",
+              provider: "openai",
+              locality: "private-lan",
+              host: this.opts.peerId ?? null,
+              systemPrompt: stepSystemPrompt,
+              messages: [...stepMessages],
+            });
+            if (stepHook && typeof stepHook.systemPrompt === "string") {
+              stepSystemPrompt = stepHook.systemPrompt;
+            }
+            if (stepHook && typeof stepHook.userTurnTail === "string" && stepHook.userTurnTail.trim()) {
+              stepMessages.push({ role: "user", content: stepHook.userTurnTail });
+            }
+          }
+          const activeFunctions = allowTools ? options?.functions : undefined;
+          const wireTools = allowTools ? serializeFunctionsToOpenAiTools(activeFunctions) : [];
+          const turnId = `cluster-turn-${randomUUID().slice(0, 12)}-s${step}`;
+          let stepStreamed = "";
+          const res = await this.opts.modelRouter.dispatchClusterTurnWithFailover({
+            taskId: this.opts.taskId,
+            conversationId: this.opts.taskId,
+            turnId,
+            ...(this.opts.peerId ? { peerId: this.opts.peerId } : {}),
+            ...(this.opts.modelId ? { modelId: this.opts.modelId } : {}),
+            ...(this.opts.localModelId ? { localModelId: this.opts.localModelId } : {}),
+            systemPrompt: stepSystemPrompt,
+            prompt: text,
+            messages: stepMessages,
+            ...(wireTools.length > 0 ? { tools: wireTools } : {}),
+            ...(activeFunctions ? { providerTools: activeFunctions } : {}),
+            ...(typeof maxTokens === "number" ? { maxTokens } : {}),
+            ...(typeof options?.temperature === "number" ? { temperature: options.temperature } : {}),
+            ...(options?.signal ? { signal: options.signal } : {}),
+            ...(this.opts.sessionReadLocalOnly?.() ? { sessionReadLocalOnly: true } : {}),
+            onTextChunk: (delta: string) => {
+              if (!delta) return;
+              stepStreamed += delta;
+              wrappedOnTextChunk(delta);
+              options?.onResponseChunk?.({ type: "text" });
+            },
+          });
+          lastPeerId = res.peerId;
+          if (res.failoverTriggered) anyFailedOver = true;
+          if (res.localFallbackProvider) lastLocalProvider = res.localFallbackProvider;
+          if (res.negotiatedGroup) lastNegotiatedGroup = res.negotiatedGroup;
+          const stepText = res.content || stepStreamed;
+          const toolCalls = (res.toolCalls ?? []).map((tc) => ({
+            id: tc.id,
+            wireName: tc.name,
+            params: tc.params,
+          }));
+          const truncatedByLength =
+            res.truncatedByLength === true || res.finishReason === "length";
+          return {
+            text: stepText,
+            textAlreadyStreamed: stepStreamed.length > 0,
+            toolCalls,
+            ...(res.finishReason ? { finishReason: res.finishReason } : {}),
+            ...(truncatedByLength ? { truncatedByLength: true } : {}),
+          };
+        },
+        appendToolTurn: (stepResult, executions) => {
+          const callSummary = executions
+            .map((e) => `${e.realName}(${JSON.stringify(e.params)})`)
+            .join(", ");
+          workingMessages.push({
+            role: "assistant",
+            content: stepResult.text
+              ? `${stepResult.text}\n[tool_calls: ${callSummary}]`
+              : `[tool_calls: ${callSummary}]`,
+          });
+          for (const exec of executions) {
+            workingMessages.push({
+              role: "tool",
+              toolCallId: exec.call.id,
+              content: exec.resultText,
+            });
+          }
+        },
+        appendWrapUpPrompt: (wrapUpText) => {
+          workingMessages.push({ role: "user", content: wrapUpText });
+        },
+        appendAssistantMessage: (assistantText) => {
+          workingMessages.push({ role: "assistant", content: assistantText });
+        },
+      });
+
+      this.lastRouteMetadata = {
+        peerId: lastPeerId,
+        failedOverToLocal: anyFailedOver,
+        localFallbackProvider: lastLocalProvider,
+        negotiatedGroup: lastNegotiatedGroup,
+        toolStepsExecuted: loopResult.toolStepsExecuted,
+        beforeModelStepCalls,
+      };
+      completedNormally = true;
+      return loopResult.text;
+    } catch (err) {
+      promptError = err;
+      throw err;
+    } finally {
+      if (!completedNormally && currentStepStreamedText.trim().length > 0) {
+        const lastPart = modelResponseParts.at(-1);
+        if (lastPart !== currentStepStreamedText) {
+          modelResponseParts.push(currentStepStreamedText);
+        }
+      }
+      const preserveFailedExchange = promptError !== null && !options?.signal?.aborted;
+      if (completedNormally || modelResponseParts.length > 0 || preserveFailedExchange) {
+        this.history.push(userItem);
+        this.history.push({
+          type: "model",
+          response: modelResponseParts,
+        });
+      }
+    }
   }
 
   async decide(): Promise<{ claimed: { value: number } }> {

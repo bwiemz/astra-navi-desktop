@@ -1513,6 +1513,7 @@ export class PeerStateSyncEngine {
           envelope?: EncryptedSyncEnvelope;
           versionVector?: unknown;
           peerIncarnation?: unknown;
+          senderIncarnationId?: unknown;
           revocations?: unknown;
           maxChunkBytes?: unknown;
         };
@@ -1530,11 +1531,27 @@ export class PeerStateSyncEngine {
           sendJson(403, { ok: false, reason: imported.reason ?? "Rejected sync envelope." });
           return;
         }
+        const senderId = parsed.envelope.senderNodeId;
+        const rawSenderInc =
+          typeof parsed.senderIncarnationId === "string"
+            ? parsed.senderIncarnationId.trim()
+            : "";
+        if (/^[0-9a-f]{16,64}$/i.test(rawSenderInc)) {
+          const prevInc = this.peerIncarnations.get(senderId);
+          this.peerIncarnations.set(senderId, rawSenderInc);
+          if (prevInc !== undefined && prevInc !== rawSenderInc) {
+            const maxImportedSeq = imported.records.reduce(
+              (maxSeq, rec) => (typeof rec.seq === "number" && rec.seq > maxSeq ? rec.seq : maxSeq),
+              0,
+            );
+            this.versionVector.set(senderId, maxImportedSeq);
+            this.peerVersionVectors.delete(senderId);
+          }
+        }
         await hooks?.beforeExport?.();
-        await hooks?.onMerged?.(imported.applied, parsed.envelope.senderNodeId);
+        await hooks?.onMerged?.(imported.applied, senderId);
 
         const peerVector = sanitizeVersionVector(parsed.versionVector);
-        const senderId = parsed.envelope.senderNodeId;
         const recipientOpts = this.isPairwise ? { recipientNodeId: senderId } : {};
         const revocations = this.gossipRevocations();
 
@@ -2131,6 +2148,7 @@ export async function syncWithLanPeer(options: {
     const body = JSON.stringify({
       envelope,
       versionVector: options.engine.getVersionVector(),
+      senderIncarnationId: options.engine.incarnationId,
       ...(knownPeerIncarnation ? { peerIncarnation: knownPeerIncarnation } : {}),
       revocations: options.engine.gossipRevocations(),
       maxChunkBytes: effectiveChunkBudget,

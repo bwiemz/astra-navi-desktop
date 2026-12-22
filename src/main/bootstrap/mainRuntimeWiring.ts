@@ -775,19 +775,70 @@ export function buildDesktopIpcCoreAccessors(ctx: {
   };
 }
 
+export interface StartupWindowCoordinator {
+  onSecondInstance(): void;
+  markStartupWindowReady(createInitialWindow: (opts: { forceShow: boolean }) => void): void;
+  isReady(): boolean;
+  hasPendingFocus(): boolean;
+}
+
+/**
+ * Coordinates single-instance launches during async startup so a second launch arriving before
+ * the initial stage window exists focuses the single window once ready instead of spawning an
+ * orphan always-on-top BaseWindow (or creating a stage window while the vault is locked).
+ */
+export function createStartupWindowCoordinator(ctx: {
+  hasLiveMainWindow: () => boolean;
+  isLockedEncryption: () => boolean;
+  isQuitting: () => boolean;
+  showWindow: (focusInput: boolean) => void;
+}): StartupWindowCoordinator {
+  let startupReady = false;
+  let pendingFocusRequest = false;
+  return {
+    onSecondInstance(): void {
+      if (ctx.isQuitting()) return;
+      if (ctx.isLockedEncryption()) {
+        if (ctx.hasLiveMainWindow()) ctx.showWindow(true);
+        return;
+      }
+      if (!startupReady) {
+        pendingFocusRequest = true;
+        return;
+      }
+      ctx.showWindow(true);
+    },
+    markStartupWindowReady(createInitialWindow: (opts: { forceShow: boolean }) => void): void {
+      const shouldFocus = pendingFocusRequest;
+      pendingFocusRequest = false;
+      startupReady = true;
+      if (!ctx.hasLiveMainWindow()) {
+        createInitialWindow({ forceShow: shouldFocus });
+      }
+      if (shouldFocus && ctx.hasLiveMainWindow()) {
+        ctx.showWindow(true);
+      }
+    },
+    isReady: () => startupReady,
+    hasPendingFocus: () => pendingFocusRequest,
+  };
+}
+
 export function registerAppLifecycleGuards(ctx: {
   isLockedEncryption: () => boolean;
   isQuitting: () => boolean;
   setQuitting: (quitting: boolean) => void;
   showWindow: (focusInput: boolean) => void;
   showLockedWindow?: () => void;
+  onSecondInstance?: () => void;
 }): void {
   app.on("second-instance", () => {
     if (ctx.isLockedEncryption()) {
       ctx.showLockedWindow?.();
       return;
     }
-    ctx.showWindow(true);
+    if (ctx.onSecondInstance) ctx.onSecondInstance();
+    else ctx.showWindow(true);
   });
   app.on("window-all-closed", () => {
     if (ctx.isLockedEncryption() && !ctx.isQuitting()) app.quit();

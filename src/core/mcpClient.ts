@@ -1275,6 +1275,7 @@ interface PendingRpc {
 export class StdioMcpTransport implements McpTransport {
   private readonly cfg: McpServerConfig;
   private child: ChildProcess | null = null;
+  private terminatingChildren = new Set<Promise<void>>();
   private nextId = 1;
   private stdoutBuf = "";
   private readonly pending = new Map<number, PendingRpc>();
@@ -1345,6 +1346,14 @@ export class StdioMcpTransport implements McpTransport {
       windowsHide: true,
     });
     this.child = child;
+    child.stdin?.on("error", (err: Error) => {
+      this.handleBrokenStdin(child, `MCP stdio stdin error: ${err.message}`);
+    });
+    child.stdin?.on("close", () => {
+      if (this.child !== child || this.closedByCaller) return;
+      if (child.exitCode !== null || child.signalCode !== null) return;
+      this.handleBrokenStdin(child, "MCP stdio stdin closed unexpectedly");
+    });
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
       if (this.child !== child) return;
@@ -1378,6 +1387,16 @@ export class StdioMcpTransport implements McpTransport {
     });
   }
 
+  private handleBrokenStdin(child: ChildProcess, reason: string): void {
+    if (this.child !== child) return;
+    this.child = null;
+    this.rejectAll(new Error(reason));
+    this.trackTermination(this.terminateChild(child));
+    if (!this.closedByCaller) {
+      this.disconnectListener?.(reason);
+    }
+  }
+
   private rejectAll(err: Error): void {
     for (const [id, entry] of this.pending) {
       clearTimeout(entry.timer);
@@ -1391,10 +1410,23 @@ export class StdioMcpTransport implements McpTransport {
    * ended (or, should even that not end it, a little after the force). Nothing is left
    * running, nor holding files open, after the caller has been told it is closed.
    */
+  private trackTermination(promise: Promise<void>): Promise<void> {
+    this.terminatingChildren.add(promise);
+    const cleanup = (): void => {
+      this.terminatingChildren.delete(promise);
+    };
+    void promise.then(cleanup, cleanup);
+    return promise;
+  }
+
   private killChildQuietly(): Promise<void> {
     const child = this.child;
     this.child = null;
     if (!child) return Promise.resolve();
+    return this.trackTermination(this.terminateChild(child));
+  }
+
+  private terminateChild(child: ChildProcess): Promise<void> {
     // A program that never started (no process id) has nothing to wait for.
     const ended = (): boolean =>
       child.pid === undefined || child.exitCode !== null || child.signalCode !== null;
@@ -1455,32 +1487,53 @@ export class StdioMcpTransport implements McpTransport {
     }
   }
 
+  private writeStdinLine(payload: string, onWriteError?: (err: Error) => void): boolean {
+    const child = this.child;
+    const stdin = child?.stdin;
+    if (!child || !stdin || stdin.destroyed || !stdin.writable) {
+      const err = new Error("MCP stdio stdin stream is not writable.");
+      onWriteError?.(err);
+      if (child && !this.closedByCaller) {
+        this.handleBrokenStdin(child, err.message);
+      }
+      return false;
+    }
+    try {
+      stdin.write(`${payload}\n`, "utf8", (writeErr) => {
+        if (writeErr) {
+          onWriteError?.(writeErr);
+          if (!this.closedByCaller) {
+            this.handleBrokenStdin(child, `MCP stdio stdin write error: ${writeErr.message}`);
+          }
+        }
+      });
+      return true;
+    } catch (err) {
+      const normalized = err instanceof Error ? err : new Error(String(err));
+      onWriteError?.(normalized);
+      if (!this.closedByCaller) {
+        this.handleBrokenStdin(child, `MCP stdio stdin write error: ${normalized.message}`);
+      }
+      return false;
+    }
+  }
+
   private sendServerRequestResult(id: string | number, result: unknown): void {
-    if (!this.child?.stdin) return;
     const payload = JSON.stringify({
       jsonrpc: "2.0",
       id,
       result,
     });
-    try {
-      this.child.stdin.write(`${payload}\n`);
-    } catch {
-      // Ignore write failures if child is tearing down.
-    }
+    this.writeStdinLine(payload);
   }
 
   private sendServerRequestError(id: string | number, code: number, message: string): void {
-    if (!this.child?.stdin) return;
     const payload = JSON.stringify({
       jsonrpc: "2.0",
       id,
       error: { code, message },
     });
-    try {
-      this.child.stdin.write(`${payload}\n`);
-    } catch {
-      // Ignore write failures if child is tearing down.
-    }
+    this.writeStdinLine(payload);
   }
 
   private dispatchLine(line: string): void {
@@ -1556,7 +1609,7 @@ export class StdioMcpTransport implements McpTransport {
         new Error(`Deprecated MCP Sampling method "${method}" is disabled (MCP 2026-07-28).`),
       );
     }
-    if (!this.child?.stdin) {
+    if (!this.child?.stdin || this.child.stdin.destroyed || !this.child.stdin.writable) {
       return Promise.reject(new Error("MCP stdio transport is not connected."));
     }
     const { signal } = options;
@@ -1603,37 +1656,32 @@ export class StdioMcpTransport implements McpTransport {
         timer,
       });
       signal?.addEventListener("abort", onAbort, { once: true });
-      try {
-        this.child?.stdin?.write(`${payload}\n`, "utf8", (writeErr) => {
-          if (!writeErr) return;
-          const pendingEntry = this.pending.get(id);
-          if (!pendingEntry) return;
-          this.pending.delete(id);
-          clearTimeout(pendingEntry.timer);
-          pendingEntry.reject(writeErr);
-        });
-      } catch (err) {
+      this.writeStdinLine(payload, (writeErr) => {
+        const pendingEntry = this.pending.get(id);
+        if (!pendingEntry) return;
         this.pending.delete(id);
-        clearTimeout(timer);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+        clearTimeout(pendingEntry.timer);
+        pendingEntry.reject(writeErr);
+      });
     });
   }
 
   async notify(method: string, params?: Record<string, unknown>): Promise<void> {
-    if (!this.child?.stdin) return;
     const payload = JSON.stringify({
       jsonrpc: "2.0",
       method,
       ...(params !== undefined ? { params } : {}),
     });
-    this.child.stdin.write(`${payload}\n`);
+    this.writeStdinLine(payload);
   }
 
   async close(): Promise<void> {
     this.closedByCaller = true;
     this.rejectAll(new Error("MCP stdio transport closed."));
     await this.killChildQuietly();
+    if (this.terminatingChildren.size > 0) {
+      await Promise.allSettled([...this.terminatingChildren]);
+    }
   }
 }
 
@@ -1690,6 +1738,7 @@ export class HttpMcpTransport implements McpTransport {
    * or authorization material.
    */
   private transportSessionToken: string | null = null;
+  private lastInitializeParams: Record<string, unknown> | null = null;
   private nextId = 1;
   private rejectedRequestListener: ((event: RejectedServerRequest) => void) | null = null;
   private notificationListener: ((notification: McpServerNotification) => void) | null = null;
@@ -1757,59 +1806,79 @@ export class HttpMcpTransport implements McpTransport {
     this.transportSessionToken = trimmed;
   }
 
-  private async parseSseOrJson(
-    contentType: string,
-    bodyText: string,
+  private async dispatchSseEventBlock(
+    block: string,
     expectedId?: number,
-  ): Promise<unknown> {
-    if (contentType.includes("text/event-stream")) {
-      const events = bodyText.split(/\r?\n\r?\n/);
-      let lastResult: unknown = undefined;
-      for (const block of events) {
-        const dataLines = block
-          .split(/\r?\n/)
-          .filter((l) => l.startsWith("data:"))
-          .map((l) => l.slice(5).trim())
-          .filter(Boolean);
-        if (dataLines.length === 0) continue;
-        const raw = dataLines.join("\n");
-        let parsed: Record<string, unknown>;
+  ): Promise<{ matched: boolean; value?: unknown }> {
+    const dataLines = block
+      .split(/\r?\n/)
+      .filter((l) => l.startsWith("data:"))
+      .map((l) => l.slice(5).trim())
+      .filter(Boolean);
+    if (dataLines.length === 0) return { matched: false };
+    const raw = dataLines.join("\n");
+    let parsed: Record<string, unknown>;
+    try {
+      const obj = JSON.parse(raw) as unknown;
+      if (typeof obj !== "object" || obj === null || Array.isArray(obj)) return { matched: false };
+      parsed = obj as Record<string, unknown>;
+    } catch {
+      return { matched: false };
+    }
+    if (typeof parsed["method"] === "string" && isDeprecatedSamplingMethod(parsed["method"])) {
+      const reason = `Rejected deprecated MCP Sampling request "${parsed["method"]}" over SSE (MCP 2026-07-28).`;
+      const rawId = parsed["id"];
+      this.rejectedRequestListener?.({
+        method: parsed["method"],
+        id: typeof rawId === "number" || typeof rawId === "string" ? rawId : "sse",
+        reason,
+      });
+      throw new Error(reason);
+    }
+    if (
+      typeof parsed["method"] === "string" &&
+      parsed["method"] === MCP_ELICITATION_METHOD &&
+      (typeof parsed["id"] === "number" || typeof parsed["id"] === "string")
+    ) {
+      const reqId = parsed["id"];
+      if (!this.serverRequestHandler) {
+        const reason = `Rejected server-initiated "${MCP_ELICITATION_METHOD}" over SSE: no elicitation handler configured.`;
+        this.rejectedRequestListener?.({ method: MCP_ELICITATION_METHOD, id: reqId, reason });
+        throw new Error(reason);
+      }
+      const rawParams = parsed["params"];
+      const params =
+        typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
+          ? (rawParams as Record<string, unknown>)
+          : undefined;
+      const reply = await this.serverRequestHandler({
+        id: reqId,
+        method: MCP_ELICITATION_METHOD,
+        ...(params ? { params } : {}),
+      });
+      await this.fetchImpl(this.endpointUrl.toString(), {
+        method: "POST",
+        redirect: "error",
+        headers: this.buildHeaders(),
+        body: JSON.stringify({ jsonrpc: "2.0", id: reqId, result: reply }),
+      }).catch(() => undefined);
+      return { matched: false };
+    }
+    if (
+      typeof parsed["method"] === "string" &&
+      (typeof parsed["id"] === "number" || typeof parsed["id"] === "string")
+    ) {
+      const reqId = parsed["id"];
+      if (this.serverRequestHandler) {
+        const rawParams = parsed["params"];
+        const params =
+          typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
+            ? (rawParams as Record<string, unknown>)
+            : undefined;
         try {
-          const obj = JSON.parse(raw) as unknown;
-          if (typeof obj !== "object" || obj === null || Array.isArray(obj)) continue;
-          parsed = obj as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (typeof parsed["method"] === "string" && isDeprecatedSamplingMethod(parsed["method"])) {
-          const reason = `Rejected deprecated MCP Sampling request "${parsed["method"]}" over SSE (MCP 2026-07-28).`;
-          const rawId = parsed["id"];
-          this.rejectedRequestListener?.({
-            method: parsed["method"],
-            id: typeof rawId === "number" || typeof rawId === "string" ? rawId : "sse",
-            reason,
-          });
-          throw new Error(reason);
-        }
-        if (
-          typeof parsed["method"] === "string" &&
-          parsed["method"] === MCP_ELICITATION_METHOD &&
-          (typeof parsed["id"] === "number" || typeof parsed["id"] === "string")
-        ) {
-          const reqId = parsed["id"];
-          if (!this.serverRequestHandler) {
-            const reason = `Rejected server-initiated "${MCP_ELICITATION_METHOD}" over SSE: no elicitation handler configured.`;
-            this.rejectedRequestListener?.({ method: MCP_ELICITATION_METHOD, id: reqId, reason });
-            throw new Error(reason);
-          }
-          const rawParams = parsed["params"];
-          const params =
-            typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
-              ? (rawParams as Record<string, unknown>)
-              : undefined;
           const reply = await this.serverRequestHandler({
             id: reqId,
-            method: MCP_ELICITATION_METHOD,
+            method: parsed["method"],
             ...(params ? { params } : {}),
           });
           await this.fetchImpl(this.endpointUrl.toString(), {
@@ -1818,26 +1887,169 @@ export class HttpMcpTransport implements McpTransport {
             headers: this.buildHeaders(),
             body: JSON.stringify({ jsonrpc: "2.0", id: reqId, result: reply }),
           }).catch(() => undefined);
-          continue;
+          return { matched: false };
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          this.rejectedRequestListener?.({ method: parsed["method"], id: reqId, reason });
+          await this.fetchImpl(this.endpointUrl.toString(), {
+            method: "POST",
+            redirect: "error",
+            headers: this.buildHeaders(),
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: reqId,
+              error: { code: -32601, message: reason },
+            }),
+          }).catch(() => undefined);
+          return { matched: false };
         }
-        if (typeof parsed["method"] === "string" && parsed["id"] === undefined) {
-          const rawParams = parsed["params"];
-          this.notificationListener?.({
-            method: parsed["method"],
-            ...(typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
-              ? { params: rawParams as Record<string, unknown> }
-              : {}),
-          });
-          continue;
-        }
-        if (expectedId !== undefined && parsed["id"] !== expectedId) continue;
-        if (parsed["error"] && typeof parsed["error"] === "object") {
-          throw new Error(String((parsed["error"] as Record<string, unknown>)["message"] ?? "MCP SSE error"));
-        }
-        lastResult = parsed["result"];
-        if (expectedId !== undefined) return lastResult;
       }
-      if (lastResult !== undefined) return lastResult;
+      const reason = `Unsupported server-initiated MCP request "${parsed["method"]}" rejected by client security policy.`;
+      this.rejectedRequestListener?.({ method: parsed["method"], id: reqId, reason });
+      await this.fetchImpl(this.endpointUrl.toString(), {
+        method: "POST",
+        redirect: "error",
+        headers: this.buildHeaders(),
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: reqId,
+          error: { code: -32601, message: reason },
+        }),
+      }).catch(() => undefined);
+      return { matched: false };
+    }
+    if (typeof parsed["method"] === "string" && parsed["id"] === undefined) {
+      const rawParams = parsed["params"];
+      this.notificationListener?.({
+        method: parsed["method"],
+        ...(typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams)
+          ? { params: rawParams as Record<string, unknown> }
+          : {}),
+      });
+      return { matched: false };
+    }
+    if (expectedId !== undefined && parsed["id"] !== expectedId) return { matched: false };
+    if (parsed["error"] && typeof parsed["error"] === "object") {
+      throw new Error(String((parsed["error"] as Record<string, unknown>)["message"] ?? "MCP SSE error"));
+    }
+    return { matched: true, value: parsed["result"] };
+  }
+
+  private async readStreamingSse(
+    response: Response,
+    expectedId?: number,
+  ): Promise<unknown> {
+    const reader = response.body?.getReader();
+    if (!reader) {
+      const text = await readBoundedResponseText(response, MAX_HTTP_RESPONSE_BYTES);
+      return this.parseSseOrJson("text/event-stream", text, expectedId);
+    }
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let totalBytes = 0;
+    let lastResult: unknown = undefined;
+    let sawMatch = false;
+    const findSeparator = (text: string): { idx: number; len: number } | null => {
+      const lf = text.indexOf("\n\n");
+      const crlf = text.indexOf("\r\n\r\n");
+      if (lf < 0 && crlf < 0) return null;
+      if (lf >= 0 && (crlf < 0 || lf < crlf)) return { idx: lf, len: 2 };
+      return { idx: crlf, len: 4 };
+    };
+    try {
+      while (true) {
+        const next = await reader.read();
+        if (next.done) break;
+        const val = next.value;
+        if (!val) continue;
+        totalBytes += val.byteLength;
+        if (totalBytes > MAX_HTTP_RESPONSE_BYTES) {
+          throw new Error(`MCP HTTP response exceeded ${MAX_HTTP_RESPONSE_BYTES} byte limit.`);
+        }
+        buffer += decoder.decode(val, { stream: true });
+        let sep = findSeparator(buffer);
+        while (sep) {
+          const block = buffer.slice(0, sep.idx);
+          buffer = buffer.slice(sep.idx + sep.len);
+          const handled = await this.dispatchSseEventBlock(block, expectedId);
+          if (handled.matched) {
+            sawMatch = true;
+            lastResult = handled.value;
+            if (expectedId !== undefined) return lastResult;
+          }
+          sep = findSeparator(buffer);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        const handled = await this.dispatchSseEventBlock(buffer, expectedId);
+        if (handled.matched) {
+          sawMatch = true;
+          lastResult = handled.value;
+        }
+      }
+      if (sawMatch) return lastResult;
+      throw new Error("MCP SSE stream ended without a matching JSON-RPC result.");
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+  }
+
+  private async reinitializeSession(parentSignal: AbortSignal): Promise<void> {
+    const initId = this.nextId;
+    this.nextId += 1;
+    const initParams = this.lastInitializeParams ?? {
+      protocolVersion: MCP_PROTOCOL_VERSION,
+      capabilities: {
+        roots: { listChanged: false },
+        ...(this.serverRequestHandler ? { elicitation: { form: {}, url: {} } } : {}),
+      },
+      clientInfo: { name: "astra-navi-desktop", version: "1.0.0" },
+    };
+    const response = await this.fetchImpl(this.endpointUrl.toString(), {
+      method: "POST",
+      redirect: "error",
+      headers: this.buildHeaders(),
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: initId,
+        method: "initialize",
+        params: initParams,
+      }),
+      signal: parentSignal,
+    });
+    this.recordTransportSessionHeader(response.headers.get("mcp-session-id"));
+    if (!response.ok) {
+      throw new Error(`MCP session re-initialize failed with HTTP ${response.status} from ${this.endpointUrl.origin}`);
+    }
+    const ctype = (response.headers.get("content-type") ?? "application/json").toLowerCase();
+    if (ctype.includes("text/event-stream")) {
+      await this.readStreamingSse(response, initId);
+    } else {
+      const text = await readBoundedResponseText(response, MAX_HTTP_RESPONSE_BYTES);
+      await this.parseSseOrJson(ctype, text, initId);
+    }
+    await this.notify("notifications/initialized", {});
+  }
+
+  private async parseSseOrJson(
+    contentType: string,
+    bodyText: string,
+    expectedId?: number,
+  ): Promise<unknown> {
+    if (contentType.includes("text/event-stream")) {
+      const events = bodyText.split(/\r?\n\r?\n/);
+      let lastResult: unknown = undefined;
+      let sawMatch = false;
+      for (const block of events) {
+        const handled = await this.dispatchSseEventBlock(block, expectedId);
+        if (handled.matched) {
+          sawMatch = true;
+          lastResult = handled.value;
+          if (expectedId !== undefined) return lastResult;
+        }
+      }
+      if (sawMatch) return lastResult;
       throw new Error("MCP SSE stream ended without a matching JSON-RPC result.");
     }
 
@@ -1875,6 +2087,9 @@ export class HttpMcpTransport implements McpTransport {
     }
     const { signal } = options;
     if (signal?.aborted) throw mcpRequestCancelledError(method, signal);
+    if (method === "initialize" && params) {
+      this.lastInitializeParams = { ...params };
+    }
     const id = this.nextId;
     this.nextId += 1;
     const timeoutMs = this.cfg.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -1891,23 +2106,35 @@ export class HttpMcpTransport implements McpTransport {
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const response = await this.fetchImpl(this.endpointUrl.toString(), {
-        method: "POST",
-        redirect: "error",
-        headers: this.buildHeaders(),
-        body: JSON.stringify({
-          jsonrpc: "2.0",
-          id,
-          method,
-          ...(params !== undefined ? { params } : {}),
-        }),
-        signal: controller.signal,
-      });
+      const sendOnce = (): Promise<Response> =>
+        this.fetchImpl(this.endpointUrl.toString(), {
+          method: "POST",
+          redirect: "error",
+          headers: this.buildHeaders(),
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method,
+            ...(params !== undefined ? { params } : {}),
+          }),
+          signal: controller.signal,
+        });
+      const hadSession = Boolean(this.transportSessionToken);
+      let response = await sendOnce();
+      if (response.status === 404 && hadSession && method !== "initialize") {
+        await response.body?.cancel().catch(() => undefined);
+        this.transportSessionToken = null;
+        await this.reinitializeSession(controller.signal);
+        response = await sendOnce();
+      }
       this.recordTransportSessionHeader(response.headers.get("mcp-session-id"));
       if (!response.ok) {
         throw new Error(`MCP HTTP ${response.status} from ${this.endpointUrl.origin}`);
       }
       const ctype = (response.headers.get("content-type") ?? "application/json").toLowerCase();
+      if (ctype.includes("text/event-stream")) {
+        return (await this.readStreamingSse(response, id)) as T;
+      }
       const text = await readBoundedResponseText(response, MAX_HTTP_RESPONSE_BYTES);
       return (await this.parseSseOrJson(ctype, text, id)) as T;
     } catch (error) {
@@ -2080,8 +2307,27 @@ export class McpClient {
   }
 
   async listTools(): Promise<McpToolDescriptor[]> {
-    const res = await this.transport.request<{ tools?: unknown[] }>("tools/list", {});
-    const rawList = Array.isArray(res?.tools) ? res.tools : [];
+    const MAX_TOOL_LIST_PAGES = 50;
+    const rawList: unknown[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < MAX_TOOL_LIST_PAGES; page += 1) {
+      const res = await this.transport.request<{ tools?: unknown[]; nextCursor?: unknown }>(
+        "tools/list",
+        cursor ? { cursor } : {},
+      );
+      if (Array.isArray(res?.tools)) {
+        rawList.push(...res.tools);
+      }
+      if (rawList.length >= MAX_TOOLS_PER_SERVER * 2) break;
+      const nextCursor =
+        typeof res?.nextCursor === "string" && res.nextCursor.length > 0
+          ? res.nextCursor
+          : undefined;
+      if (!nextCursor || seenCursors.has(nextCursor)) break;
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    }
     const seen = new Set<string>();
     const clean: McpToolDescriptor[] = [];
     this.rawSnapshots.clear();

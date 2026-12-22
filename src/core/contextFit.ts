@@ -217,15 +217,46 @@ export function withToolAwareContextFit<Session extends LlamaChatSession>(
   create: (contextShift: LlamaChatSessionContextShiftOptions) => Session,
 ): Session {
   const session = create({ strategy: fitStrategy });
+  type PromptFn = LlamaChatSession["prompt"];
   type PromptWithMeta = LlamaChatSession["promptWithMeta"];
   type Decide = LlamaChatSession["decide"];
   const promptWithMeta = session.promptWithMeta.bind(session);
   const decide = session.decide.bind(session);
   const promptCarryingTools = (...args: Parameters<PromptWithMeta>): ReturnType<PromptWithMeta> =>
     offeredNow.run(offeredIn(args[1]), () => promptWithMeta(...args));
+  const promptWithTruncationHandling = async (
+    promptText: Parameters<PromptFn>[0],
+    options?: Parameters<PromptFn>[1],
+  ): Promise<string> => {
+    const meta = await promptCarryingTools(promptText, options);
+    let combined = meta.responseText;
+    if (meta.stopReason === "maxTokens" && !options?.signal?.aborted) {
+      const notice = "\n\n[Note: This reply was truncated at the output token limit.]";
+      if (meta.responseText.trim().length > 0) {
+        const contOptions = {
+          ...(options ?? {}),
+          functions: undefined,
+        } as Parameters<PromptWithMeta>[1];
+        const cont = await promptCarryingTools(
+          "Your previous reply was cut off at the output token limit. Continue cleanly from exactly where you stopped without repeating earlier text.",
+          contOptions,
+        );
+        combined += cont.responseText;
+        if (cont.stopReason === "maxTokens" || cont.responseText.trim().length === 0) {
+          combined += notice;
+          options?.onTextChunk?.(notice);
+        }
+      } else {
+        combined += notice;
+        options?.onTextChunk?.(notice);
+      }
+    }
+    return combined;
+  };
   const decideCarryingTools = (...args: Parameters<Decide>): ReturnType<Decide> =>
     offeredNow.run(offeredIn(args[1]), () => decide(...args));
   session.promptWithMeta = promptCarryingTools as PromptWithMeta;
+  session.prompt = promptWithTruncationHandling as PromptFn;
   session.decide = decideCarryingTools as Decide;
   return session;
 }

@@ -154,6 +154,17 @@ export function showSystem(view: SettingsView): void {
     safe?.reason ??
     "Safe Mode active: optional background hooks are paused until you resume them.";
 
+  const damagedFiles = view.damagedSealedFiles ?? [];
+  const damagedBanner = document.getElementById("damaged-sealed-files-banner");
+  const damagedMsg = document.getElementById("damaged-sealed-files-message");
+  if (damagedBanner && damagedMsg) {
+    damagedBanner.hidden = damagedFiles.length === 0;
+    damagedMsg.textContent =
+      damagedFiles.length > 0
+        ? `Recovered from damaged data file(s) set aside in your data folder: ${damagedFiles.join(", ")}. Astra started with clean defaults for those features; backup exports will skip them until replaced.`
+        : "";
+  }
+
   renderEncryptionState(view);
 
   element<HTMLSelectElement>("windowMode").value = view.windowMode;

@@ -514,6 +514,7 @@ describe("S-3: Shared OsContextEventBus, CallHushing contract, AttentionArbiter 
       phraseWelcomeBack: phrasedSpy,
       onWelcomeBackEvent: (ev) => events.push(ev.text),
       lockDryRun: true,
+      awayHysteresisMs: 0,
       now: () => clock,
     });
 

@@ -161,6 +161,8 @@ public struct MacLayoutWindow: Codable, Sendable, Equatable {
 public struct MacLayoutPayload: Codable, Sendable, Equatable {
     public let width: Int
     public let height: Int
+    public let originX: Int
+    public let originY: Int
     public let windows: [MacLayoutWindow]
     public let titleRedacted: Bool
     public let source: String
@@ -168,12 +170,16 @@ public struct MacLayoutPayload: Codable, Sendable, Equatable {
     public init(
         width: Int,
         height: Int,
+        originX: Int = 0,
+        originY: Int = 0,
         windows: [MacLayoutWindow],
         titleRedacted: Bool,
         source: String = "cgwindowlist"
     ) {
         self.width = width
         self.height = height
+        self.originX = originX
+        self.originY = originY
         self.windows = windows
         self.titleRedacted = titleRedacted
         self.source = source
@@ -440,6 +446,8 @@ public enum MacAccessibility {
         _ entries: [AxRawWindowEntry],
         desktopWidth: Int,
         desktopHeight: Int,
+        desktopOriginX: Int = 0,
+        desktopOriginY: Int = 0,
         source: String = "cgwindowlist"
     ) -> MacLayoutPayload {
         let safeW = max(1, desktopWidth)
@@ -485,6 +493,8 @@ public enum MacAccessibility {
         return MacLayoutPayload(
             width: safeW,
             height: safeH,
+            originX: desktopOriginX,
+            originY: desktopOriginY,
             windows: windows,
             titleRedacted: anyRedacted,
             source: source
@@ -781,6 +791,8 @@ public enum MacAccessibility {
             rawEntries,
             desktopWidth: Int(desktopBounds.size.width.rounded()),
             desktopHeight: Int(desktopBounds.size.height.rounded()),
+            desktopOriginX: Int(desktopBounds.origin.x.rounded()),
+            desktopOriginY: Int(desktopBounds.origin.y.rounded()),
             source: "cgwindowlist"
         )
         #else
@@ -1007,15 +1019,15 @@ public enum MacAccessibility {
             }
         }
         #if os(macOS)
-        let mainBounds = CGDisplayBounds(CGMainDisplayID())
+        let desktopBounds = combinedDisplayBounds()
         let target = try clampPointerPoint(
             x: x,
             y: y,
             normalized: normalized,
-            originX: Double(mainBounds.origin.x),
-            originY: Double(mainBounds.origin.y),
-            width: Double(mainBounds.size.width),
-            height: Double(mainBounds.size.height)
+            originX: Double(desktopBounds.origin.x),
+            originY: Double(desktopBounds.origin.y),
+            width: Double(desktopBounds.size.width),
+            height: Double(desktopBounds.size.height)
         )
         if rehearse {
             return MacInputResult(ok: true, x: target.x, y: target.y, rehearsed: true)
@@ -1141,12 +1153,19 @@ public enum MacAccessibility {
         #endif
     }
 
+    /// Converts contract scroll notches (positive = scroll down) into CoreGraphics line-wheel delta
+    /// (negative `wheel1` = scroll down, positive `wheel1` = scroll up).
+    public static func resolveScrollWheelDelta(notches: Int) -> Int32 {
+        let clamped = min(max(notches, -40), 40)
+        return Int32(-clamped)
+    }
+
     public static func injectScroll(
         notches: Int,
         rehearse: Bool = false
     ) throws -> MacInputResult {
-        let clamped = min(max(notches, -40), 40)
-        if rehearse || clamped == 0 {
+        let wheelDelta = resolveScrollWheelDelta(notches: notches)
+        if rehearse || wheelDelta == 0 {
             return MacInputResult(ok: true, rehearsed: rehearse)
         }
         #if os(macOS)
@@ -1154,7 +1173,7 @@ public enum MacAccessibility {
             scrollWheelEvent2Source: nil,
             units: .line,
             wheelCount: 1,
-            wheel1: Int32(clamped),
+            wheel1: wheelDelta,
             wheel2: 0,
             wheel3: 0
         ) else {

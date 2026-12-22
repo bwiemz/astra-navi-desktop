@@ -27,7 +27,7 @@ import type { WindowPerchController } from "../windowPerching.ts";
 export async function runImportFromCommandLine(deps: {
   setCommandLineImportStore: (store: EncryptedStore) => void;
   packIntoBundle: (file: string) => Promise<number>;
-  onImportedStandaloneModel?: () => Promise<void> | void;
+  onImportedStandaloneModel?: (store: EncryptedStore) => Promise<void> | void;
 }): Promise<boolean> {
   const flag = process.argv.indexOf("--import-model");
   if (flag === -1) return false;
@@ -49,7 +49,7 @@ export async function runImportFromCommandLine(deps: {
     store.verifyKeyAccess();
     deps.setCommandLineImportStore(store);
     const files = await deps.packIntoBundle(file);
-    await deps.onImportedStandaloneModel?.();
+    await deps.onImportedStandaloneModel?.(store);
     console.log(`Packed ${files} files into ${join(dataDir(), "model.astranavi")}`);
     app.exit(0);
   } catch (error) {

@@ -1,6 +1,6 @@
 import { classifyToolSequenceRole, isPrivatePath, isSensitivePath } from "./riskRules.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { isReadOnlyCommand } from "./shell.ts";
+import { isReadOnlyCommand, mayPrintOutsideText } from "./shell.ts";
 
 /**
  * Phase v5.1 Enforced Value-Level Information Flow Control (`CaMeL`/`FIDES` dual-lattice IFC).
@@ -754,6 +754,15 @@ export function labelToolResult(
       ["fleet"],
     );
   }
+  if (toolName === "run_command") {
+    const cmd = getArgString(args, "command");
+    if (mayPrintOutsideText(cmd)) {
+      return createUntrustedLabel(
+        isReadOnlyCommand(cmd) ? "run_command" : "run_command_external",
+        resultHasSecret ? "secret_credential" : "public",
+      );
+    }
+  }
   if (UNTRUSTED_READ_TOOLS.has(toolName)) {
     const conf: IfcConfidentiality = resultHasSecret
       ? "secret_credential"
@@ -1230,7 +1239,39 @@ export function evaluateShadowToolCall(input: ShadowToolCallInput): ShadowIfcEva
     shadowIfcReason = `Untrusted external data (${effectiveLabel.taintSources.join(", ") || "external"}) flows into ${sinkClass} (${toolName}).`;
   } else if (sinkClass === "code_exec_or_system") {
     const cmd = getArgString(args, "command");
-    if (
+    const sessionLabels = input.sessionTaintLabels ?? [];
+    const hasExternalSessionTaint = sessionLabels.some(
+      (l) =>
+        l.integrity === "untrusted_external" &&
+        (l.taintSources.length === 0 ||
+          l.taintSources.some((src) => src !== "run_command" && src !== "read_file")),
+    );
+    const hasProvenLocalReadOnlyTaint =
+      sessionLabels.length > 0 &&
+      !hasExternalSessionTaint &&
+      sessionLabels.some(
+        (l) =>
+          l.taintSources.some((src) => src === "run_command" || src === "read_file") ||
+          (l.integrity === "derived_trusted" &&
+            l.provenanceChain.some((p) => p.startsWith("tool:read_file:"))),
+      );
+    const outsideTextPermitsReadOnlyShell =
+      !context?.readOutsideText || hasProvenLocalReadOnlyTaint;
+    const isCleanReadOnlyShell =
+      toolName === "run_command" &&
+      Boolean(cmd) &&
+      isReadOnlyCommand(cmd) &&
+      turnLockVerdict === "allow" &&
+      !visualTainted &&
+      !context?.audioTaint &&
+      !context?.mcpTaint &&
+      !hasExternalSessionTaint &&
+      outsideTextPermitsReadOnlyShell &&
+      effectiveLabel.confidentiality === "public";
+    if (isCleanReadOnlyShell) {
+      shadowIfcVerdict = "allow";
+      shadowIfcReason = `Read-only shell command with clean trusted arguments defers to base permission policy (${toolName}).`;
+    } else if (
       context?.readOutsideText ||
       visualTainted ||
       context?.audioTaint ||
@@ -1902,7 +1943,14 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
     options?: { supersedePendingGenericOutsideText?: boolean },
   ): IfcValueLabel {
     const label = labelToolResult(toolName, args, resultPreview, context);
-    const argText = extractArgStrings(args).join(" ");
+    // Exclude the UI permission-card explanation field (`why`) from output taint tokens so
+    // benign repeated explanations (e.g. `why: "check"` on `ls` then `pwd`) never falsely
+    // self-taint later read-only commands; actual output and all other args stay tracked.
+    const argsForMatchTokens =
+      args && typeof args === "object" && !Array.isArray(args) && "why" in args
+        ? Object.fromEntries(Object.entries(args as Record<string, unknown>).filter(([k]) => k !== "why"))
+        : args;
+    const argText = extractArgStrings(argsForMatchTokens).join(" ");
     const argRes = extractFingerprintedTokensBounded(argText, 4, MAX_TRACKED_TOKENS);
     const previewRes = extractFingerprintedTokensBounded(resultPreview, 4, MAX_TRACKED_TOKENS);
     const combined = new Set<string>([...argRes.fps, ...previewRes.fps]);
@@ -1915,14 +1963,16 @@ export class ShadowIfcTracker implements ShadowIfcObserver {
       ...[...extractEmailsFromText(argText)].map(fingerprintToken),
       ...[...extractEmailsFromText(resultPreview)].map(fingerprintToken),
     ]);
-    // Only when the exact same workspace-scoped `read_file` call pushed a tentative generic
-    // `signal:outside_text` during execution, supersede that single tentative signal with its
-    // exact `derived_trusted` label (never dropping taint from any prior step or non-workspace tool).
-    if (
-      options?.supersedePendingGenericOutsideText === true &&
-      toolName === "read_file" &&
-      label.integrity === "derived_trusted"
-    ) {
+    // Only when the exact same workspace-scoped `read_file` or read-only `run_command` call
+    // pushed a tentative generic `signal:outside_text` during execution, supersede that single
+    // tentative signal with its exact label (never dropping taint from any prior step,
+    // non-read-only command, secret output, or non-workspace tool).
+    const canSupersedeGenericOutside =
+      (toolName === "read_file" && label.integrity === "derived_trusted") ||
+      (toolName === "run_command" &&
+        isReadOnlyCommand(getArgString(args, "command")) &&
+        label.confidentiality === "public");
+    if (options?.supersedePendingGenericOutsideText === true && canSupersedeGenericOutside) {
       const last = this.trackedOutputs[this.trackedOutputs.length - 1];
       if (last && last.tool === "signal:outside_text") {
         this.trackedOutputs.pop();

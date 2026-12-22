@@ -510,6 +510,8 @@ export class StandingOrders {
   private readonly running = new Set<Promise<void>>();
   private readonly stop = new AbortController();
   private writeChain: Promise<void> = Promise.resolve();
+  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
   constructor(file: string, deps: OrderDeps) {
     this.file = file;
@@ -559,88 +561,100 @@ export class StandingOrders {
       .slice(0, MAX_ORDERS);
   }
 
-  async start(): Promise<void> {
+  /** Lazily loads saved standing orders once so CLI or early-startup writes never overwrite existing entries. */
+  async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    if (!this.loadPromise) {
+      this.loadPromise = this.loadFromStorage()
+        .then(() => {
+          this.loaded = true;
+        })
+        .finally(() => {
+          this.loadPromise = null;
+        });
+    }
+    await this.loadPromise;
+  }
+
+  private async loadFromStorage(): Promise<void> {
     if (this.deps.store) {
       const store = this.deps.store;
-      if (store.isOpen) {
-        const enc = store.getEncryptedStore();
-        const broughtOver = store.wasBroughtOver("standing-orders.json");
-        let legacy: string | null = null;
-        let unreadable = false;
-        if (!broughtOver || enc) {
-          try {
-            const bytes = await readFile(this.file);
-            // Sealed, only the file an older version left when her data was first sealed is
-            // hers (`sealedSince.ts`): any other is never read, and is left where it is.
-            if (enc && !plainCopyIsHers(enc, this.file, bytes)) notePlainCopyLeft(enc, this.file);
-            else legacy = bytes.toString("utf8");
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-              console.warn("[orders] could not read the standing orders:", error);
-              unreadable = true;
-            }
-          }
-        }
-        // A file that could not be read is tried again next time rather than counted as brought over.
-        if (!broughtOver && !unreadable) {
-          let imported: StandingOrder[] = [];
-          try {
-            imported = legacy === null ? [] : this.parseLegacyOrders(legacy);
-          } catch (error) {
+      if (!store.isOpen) return;
+      const enc = store.getEncryptedStore();
+      const broughtOver = store.wasBroughtOver("standing-orders.json");
+      let legacy: string | null = null;
+      let unreadable = false;
+      if (!broughtOver || enc) {
+        try {
+          const bytes = await readFile(this.file);
+          // Sealed, only the file an older version left when her data was first sealed is
+          // hers (`sealedSince.ts`): any other is never read, and is left where it is.
+          if (enc && !plainCopyIsHers(enc, this.file, bytes)) notePlainCopyLeft(enc, this.file);
+          else legacy = bytes.toString("utf8");
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
             console.warn("[orders] could not read the standing orders:", error);
-          }
-          store.together(() => {
-            for (const order of imported) this.insertOrder(store, order);
-            store.noteBroughtOver("standing-orders.json");
-          });
-        }
-        // With her records sealed, the old plain file is not kept once it has been brought over;
-        // one that is damaged is left for the user to recover by hand.
-        if (enc && legacy !== null && isWellFormedJson(legacy, FileSchema)) {
-          noteBroughtIn(enc, this.file);
-          await rm(this.file, { force: true }).catch(() => undefined);
-          await removeSaveLeftovers(this.file);
-        }
-        const rows = store.all<{
-          id: string;
-          title: string;
-          check_json: string;
-          value: string;
-          baseline: string | null;
-          meta: string;
-        }>("SELECT id, title, check_json, value, baseline, meta FROM standing_orders");
-        const loaded: StandingOrder[] = [];
-        for (const row of rows) {
-          try {
-            const open = (field: string, value: string): string =>
-              openText(enc, value, SEALED_CONTEXT.orderField(row.id, field));
-            const meta = openMeta(enc, "standing_orders", [row.id], row.meta);
-            // An older layout's rows were brought forward with 1 and 0 for yes and no.
-            const flag = (value: unknown): unknown =>
-              value === 1 ? true : value === 0 ? false : value;
-            const parsed = OrderSchema.safeParse({
-              id: row.id,
-              title: open("title", row.title),
-              check: JSON.parse(open("check_json", row.check_json)) as unknown,
-              tellWhen: meta["tellWhen"],
-              value: open("value", row.value),
-              everyMinutes: meta["everyMinutes"],
-              repeat: flag(meta["repeat"]),
-              createdAt: meta["createdAt"],
-              expiresAt: meta["expiresAt"],
-              baseline: row.baseline === null ? null : open("baseline", row.baseline),
-              held: flag(meta["held"] ?? null),
-              lastCheckedAt: meta["lastCheckedAt"] ?? null,
-            });
-            if (parsed.success && isSoundOrder(parsed.data)) loaded.push(parsed.data);
-          } catch {
-            // a damaged row is skipped, the rest stand
+            unreadable = true;
           }
         }
-        this.orders = loaded.slice(0, MAX_ORDERS);
       }
-      this.timer = setInterval(() => void this.tick(), TICK_MS);
-      this.timer.unref();
+      // A file that could not be read is tried again next time rather than counted as brought over.
+      if (!broughtOver && !unreadable) {
+        let imported: StandingOrder[] = [];
+        try {
+          imported = legacy === null ? [] : this.parseLegacyOrders(legacy);
+        } catch (error) {
+          console.warn("[orders] could not read the standing orders:", error);
+        }
+        store.together(() => {
+          for (const order of imported) this.insertOrder(store, order);
+          store.noteBroughtOver("standing-orders.json");
+        });
+      }
+      // With her records sealed, the old plain file is not kept once it has been brought over;
+      // one that is damaged is left for the user to recover by hand.
+      if (enc && legacy !== null && isWellFormedJson(legacy, FileSchema)) {
+        noteBroughtIn(enc, this.file);
+        await rm(this.file, { force: true }).catch(() => undefined);
+        await removeSaveLeftovers(this.file);
+      }
+      const rows = store.all<{
+        id: string;
+        title: string;
+        check_json: string;
+        value: string;
+        baseline: string | null;
+        meta: string;
+      }>("SELECT id, title, check_json, value, baseline, meta FROM standing_orders");
+      const loaded: StandingOrder[] = [];
+      for (const row of rows) {
+        try {
+          const open = (field: string, value: string): string =>
+            openText(enc, value, SEALED_CONTEXT.orderField(row.id, field));
+          const meta = openMeta(enc, "standing_orders", [row.id], row.meta);
+          // An older layout's rows were brought forward with 1 and 0 for yes and no.
+          const flag = (value: unknown): unknown =>
+            value === 1 ? true : value === 0 ? false : value;
+          const parsed = OrderSchema.safeParse({
+            id: row.id,
+            title: open("title", row.title),
+            check: JSON.parse(open("check_json", row.check_json)) as unknown,
+            tellWhen: meta["tellWhen"],
+            value: open("value", row.value),
+            everyMinutes: meta["everyMinutes"],
+            repeat: flag(meta["repeat"]),
+            createdAt: meta["createdAt"],
+            expiresAt: meta["expiresAt"],
+            baseline: row.baseline === null ? null : open("baseline", row.baseline),
+            held: flag(meta["held"] ?? null),
+            lastCheckedAt: meta["lastCheckedAt"] ?? null,
+          });
+          if (parsed.success && isSoundOrder(parsed.data)) loaded.push(parsed.data);
+        } catch {
+          // a damaged row is skipped, the rest stand
+        }
+      }
+      this.orders = loaded.slice(0, MAX_ORDERS);
       return;
     }
 
@@ -651,8 +665,14 @@ export class StandingOrders {
         console.warn("[orders] could not read the standing orders:", error);
       }
     }
-    this.timer = setInterval(() => void this.tick(), TICK_MS);
-    this.timer.unref();
+  }
+
+  async start(): Promise<void> {
+    await this.ensureLoaded();
+    if (!this.timer) {
+      this.timer = setInterval(() => void this.tick(), TICK_MS);
+      this.timer.unref();
+    }
   }
 
   dispose(): void {
@@ -671,6 +691,7 @@ export class StandingOrders {
    * "tell me when it changes" has something to compare with.
    */
   async add(order: StandingOrder): Promise<{ alreadySo: boolean; first: Reading }> {
+    await this.ensureLoaded();
     if (this.orders.length >= MAX_ORDERS) {
       throw new Error(
         `There are already ${MAX_ORDERS} standing orders. Cancel one first (reminders lists them).`,
@@ -736,6 +757,7 @@ export class StandingOrders {
   }
 
   async cancel(id: string): Promise<boolean> {
+    await this.ensureLoaded();
     const before = this.orders.length;
     this.orders = this.orders.filter((order) => order.id !== id.trim());
     if (this.orders.length === before) return false;

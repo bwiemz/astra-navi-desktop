@@ -426,6 +426,56 @@ export class StageRendererRecoveryGuard {
     this.timestamps.push(nowMs);
     return true;
   }
+
+  reset(): void {
+    this.timestamps.length = 0;
+  }
+}
+
+export function handleStageRenderProcessGone(
+  details: { reason: string; exitCode: number },
+  ctx: {
+    recoveryGuard: StageRendererRecoveryGuard;
+    getMainWindow: () => BaseWindow | null;
+    setMainWindowNull: () => void;
+    setRecreatingWindow: (recreating: boolean) => void;
+    createWindow: (options: { showOnReady: "showInactive" | "hidden" }) => void;
+    syncMainWebcamStatus: () => void;
+    syncDesktopCursorGazeTimer?: () => void;
+    sendPresence: () => void;
+    rebuildTrayMenu: () => void;
+    onBreakerTripped?: () => void;
+  },
+): "recovered" | "closed" {
+  console.error(
+    `[stage] renderer exited unexpectedly (reason=${details.reason}, exitCode=${details.exitCode})`,
+  );
+  const win = ctx.getMainWindow();
+  const destroyCurrent = (): void => {
+    ctx.setRecreatingWindow(true);
+    try {
+      if (win && !win.isDestroyed()) win.destroy();
+    } finally {
+      ctx.setRecreatingWindow(false);
+    }
+    ctx.setMainWindowNull();
+  };
+  if (!ctx.recoveryGuard.recordAndShouldRecover()) {
+    console.error("[stage] automatic recovery limit reached; closing avatar window.");
+    destroyCurrent();
+    ctx.onBreakerTripped?.();
+    ctx.syncMainWebcamStatus();
+    ctx.syncDesktopCursorGazeTimer?.();
+    ctx.sendPresence();
+    ctx.rebuildTrayMenu();
+    return "closed";
+  }
+  const wasVisible = Boolean(win && !win.isDestroyed() && win.isVisible());
+  destroyCurrent();
+  ctx.createWindow({ showOnReady: wasVisible ? "showInactive" : "hidden" });
+  ctx.syncMainWebcamStatus();
+  ctx.sendPresence();
+  return "recovered";
 }
 
 export function attachStageWindowAuxEvents(

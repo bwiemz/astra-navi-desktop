@@ -1,5 +1,6 @@
 import type {
   ErasureCascadeExecutionResult,
+  ErasureCascadePreviewResult,
   ErasureCascadeReceipt,
 } from "../../core/erasureCascade.ts";
 import { parseImportedSkillEntries } from "../../core/importedSkillRecord.ts";
@@ -53,6 +54,14 @@ export interface SyncConnectorsRpcContext {
     evalLogPaths?: readonly string[];
     reason: string;
   }) => Promise<ErasureCascadeExecutionResult>;
+  previewErasureCascade: (input: {
+    targetIds?: readonly string[];
+    compartmentId?: string;
+    projectId?: string;
+    matchTokens?: readonly string[];
+    vcrDir?: string;
+    evalLogPaths?: readonly string[];
+  }) => Promise<ErasureCascadePreviewResult>;
   listErasureReceipts: () => Promise<ErasureCascadeReceipt[]>;
   resolveMissionLeaseManager: () => MissionExecutorLeaseManager | null;
   resolveUniversalClipboard: () => UniversalClipboardBridge | null;
@@ -96,6 +105,7 @@ export function buildSyncConnectorsRpcHandlers(
     getMemoryOs,
     flushPendingMemoryOsSync,
     executeErasureCascade,
+    previewErasureCascade,
     listErasureReceipts,
     resolveMissionLeaseManager,
     resolveUniversalClipboard,
@@ -442,6 +452,23 @@ export function buildSyncConnectorsRpcHandlers(
     "memoryOs.queryTimeline": async (params) => {
       await flushPendingMemoryOsSync();
       return getMemoryOs().queryTimeline(parseBitemporalQueryParams(params));
+    },
+    "memory.erasureCascadePreview": async (params) => {
+      const targetIds = Array.isArray(params["targetIds"])
+        ? params["targetIds"].filter((x): x is string => typeof x === "string")
+        : [];
+      const matchTokens = Array.isArray(params["matchTokens"])
+        ? params["matchTokens"].filter((x): x is string => typeof x === "string")
+        : [];
+      return previewErasureCascade({
+        targetIds,
+        matchTokens,
+        ...(typeof params["compartmentId"] === "string"
+          ? { compartmentId: params["compartmentId"] }
+          : {}),
+        ...(typeof params["projectId"] === "string" ? { projectId: params["projectId"] } : {}),
+        ...(typeof params["vcrDir"] === "string" ? { vcrDir: params["vcrDir"] } : {}),
+      });
     },
     "memory.erasureCascade": async (params) => {
       const reason =

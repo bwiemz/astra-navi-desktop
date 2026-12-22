@@ -20,6 +20,7 @@ import { createGrantKillSwitchHook } from "../core/capabilityGrants.ts";
 import { gameOnCard as cardGameOnCard } from "../core/cardWatch.ts";
 import { ConfigStore } from "../core/config.ts";
 import { KeyUnavailableError, type EncryptedStore } from "../core/encryptedStore.ts";
+import { SealedConfigFile } from "../core/sealedConfigFile.ts";
 import type { EngineStatus, LocalEngine } from "../core/engine.ts";
 import { isGameRunning, type GameWatch } from "../core/gameWatch.ts";
 import type { CoachOverlayPayload } from "../core/guidedCoach.ts";
@@ -173,6 +174,7 @@ import {
   buildVoiceExtraDeps,
   createDesktopReportsController,
   createDesktopTrayController,
+  createStartupWindowCoordinator,
   dispatchContinuityHandoffOnLock,
   dispatchContinuityWakeOnUnlock,
   disposeDesktopAuxShutdown,
@@ -210,6 +212,7 @@ import {
   createRecentErrorRecorder,
   createUpdaterInhibitorTracker,
   createWorkPresenceControllerHelper,
+  handleStageRenderProcessGone,
   perchDisplaysNow,
   readCursorScreenPoint,
   registerAppProtocolSchemes,
@@ -967,6 +970,7 @@ function resizeWindow(
 }
 
 function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindow {
+  if (mainWindow && !mainWindow.isDestroyed()) return mainWindow;
   win32MpoGuard.syncConfiguredMode(config.value.windowMode);
   const solidDocked = win32MpoGuard.effectiveWindowMode() === "solid-docked";
   windowSolidDocked = solidDocked;
@@ -1051,26 +1055,24 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
       void theseTwo.resync();
     },
     onRenderProcessGone: (details) => {
-      console.error(
-        `[stage] renderer exited unexpectedly (reason=${details.reason}, exitCode=${details.exitCode})`,
-      );
-      if (!stageCrashRecovery.recordAndShouldRecover()) {
-        console.error("[stage] automatic recovery limit reached; leaving avatar window closed.");
-        rebuildTrayMenu();
-        return;
-      }
-      const wasVisible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
-      recreatingWindow = true;
-      try {
-        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy();
-      } finally {
-        recreatingWindow = false;
-      }
-      mainWindow = null;
-      stage = null;
-      createWindow({ showOnReady: wasVisible ? "showInactive" : "hidden" });
-      syncMainWebcamStatus();
-      sendPresence();
+      handleStageRenderProcessGone(details, {
+        recoveryGuard: stageCrashRecovery,
+        getMainWindow: () => mainWindow,
+        setMainWindowNull: () => {
+          mainWindow = null;
+          stage = null;
+          linuxInputRegion?.dispose();
+          linuxInputRegion = null;
+        },
+        setRecreatingWindow: (recreating) => {
+          recreatingWindow = recreating;
+        },
+        createWindow: (opts) => createWindow(opts),
+        syncMainWebcamStatus,
+        syncDesktopCursorGazeTimer,
+        sendPresence,
+        rebuildTrayMenu,
+      });
     },
   });
   // A lock tells the page to stop drawing her only when it happens. A page loaded while the
@@ -1151,7 +1153,10 @@ function showWindow(focusInput: boolean): void {
     settings.openSettings();
     return;
   }
-  if (!mainWindow) createWindow();
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    stageCrashRecovery.reset();
+    createWindow({ showOnReady: "show" });
+  }
   mainWindow?.show();
   if (focusInput) {
     mainWindow?.focus();
@@ -1695,9 +1700,12 @@ async function importFromCommandLine(): Promise<boolean> {
       commandLineImportStore = store;
     },
     packIntoBundle,
-    onImportedStandaloneModel: async () => {
+    onImportedStandaloneModel: async (store) => {
+      config.useSealedStorage(new SealedConfigFile(store));
+      await config.load();
       if (!config.locked && config.value.characterBundle) {
-        await config.update({ characterBundle: null }).catch(() => undefined);
+        await config.update({ characterBundle: null });
+        await config.whenSaved();
       }
     },
   });
@@ -1809,12 +1817,19 @@ async function main(): Promise<void> {
     app.quit();
     return;
   }
+  const startupWindowCoordinator = createStartupWindowCoordinator({
+    hasLiveMainWindow: () => mainWindow !== null && !mainWindow.isDestroyed(),
+    isLockedEncryption: () => lockedEncryptionError !== null,
+    isQuitting: () => quitting,
+    showWindow,
+  });
   registerAppLifecycleGuards({
     isLockedEncryption: () => lockedEncryptionError !== null,
     isQuitting: () => quitting,
     setQuitting: (next) => { quitting = next; },
     showWindow,
     showLockedWindow: () => settings.openSettings(),
+    onSecondInstance: () => startupWindowCoordinator.onSecondInstance(),
   });
   let cleanedUp = false;
   app.on("will-quit", (event) => {
@@ -2240,7 +2255,7 @@ async function main(): Promise<void> {
       } catch {
         // Platform or test harness may not expose idle state.
       }
-      return daemon?.getOsEventBus()?.current().screenLocked === true;
+      return daemon?.getOsEventBus()?.isPolledScreenLocked() === true;
     },
   });
   powerMonitor.on("suspend", () => { lockAtStart?.stop(); pmContinuity.onSuspend(); });
@@ -2455,7 +2470,9 @@ async function main(): Promise<void> {
 
   settings.noteStartAtLogin(await startsAtLogin());
   const smokeFirstWindow = !app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1";
-  createWindow(smokeFirstWindow ? { showOnReady: "hidden" } : undefined);
+  startupWindowCoordinator.markStartupWindowReady(({ forceShow }) => {
+    createWindow(smokeFirstWindow && !forceShow ? { showOnReady: "hidden" } : undefined);
+  });
   await finalizeWindowStartupAndDebugAids({
     config,
     daemon,

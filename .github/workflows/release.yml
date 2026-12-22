@@ -179,9 +179,7 @@ jobs:
               $env:ASTRA_NAVI_CERT_PFX = $pfxOut
             }
             & .\scripts\sign-windows.ps1 -Provider $env:EFFECTIVE_PROVIDER -ProfileMode $env:PROFILE_MODE -Targets $helper
-            if ($env:EFFECTIVE_PROVIDER -ne "signpath") {
-              & .\scripts\sign-windows.ps1 -VerifyOnly -Targets $helper
-            }
+            & .\scripts\sign-windows.ps1 -VerifyOnly -Targets $helper
           } elseif ($env:REQUIRE_SIGNING -eq "true") {
             throw "Windows signing secrets are missing and require_windows_signing=true."
           } else {
@@ -649,7 +647,7 @@ jobs:
           Write-Host "Packaged astra-sel4-supervisor.exe confirmed: $packagedSel4 ($((Get-Item $packagedSel4).Length) bytes)"
 
       - name: Sign Stage 1 Windows executables (before installer bundling)
-        if: steps.signing_env.outputs.effective_mode != 'unsigned' && steps.signing_env.outputs.effective_mode != 'signpath'
+        if: steps.signing_env.outputs.effective_mode != 'unsigned'
         shell: pwsh
         env:
           EFFECTIVE_PROVIDER: ${{ steps.signing_env.outputs.effective_mode }}
@@ -661,6 +659,9 @@ jobs:
           AZURE_PRIVATE_TRUST_ROOT_CER_B64: ${{ secrets.AZURE_PRIVATE_TRUST_ROOT_CER_B64 }}
           ASTRA_NAVI_CERT_PFX_B64: ${{ secrets.ASTRA_NAVI_CERT_PFX_B64 }}
           ASTRA_NAVI_CERT_PASS: ${{ secrets.ASTRA_NAVI_CERT_PASS }}
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORG_SLUG: ${{ secrets.SIGNPATH_ORG_SLUG }}
+          SIGNPATH_PROJECT_SLUG: ${{ secrets.SIGNPATH_PROJECT_SLUG }}
         run: |
           if ($env:EFFECTIVE_PROVIDER -eq "pfx") {
             $pfxOut = Join-Path $env:RUNNER_TEMP "release-cert.pfx"
@@ -732,10 +733,6 @@ jobs:
             [IO.File]::WriteAllBytes($pfxOut, [Convert]::FromBase64String(($env:ASTRA_NAVI_CERT_PFX_B64 -replace '\s+', '')))
             $env:ASTRA_NAVI_CERT_PFX = $pfxOut
           }
-          if ($env:EFFECTIVE_PROVIDER -eq "signpath") {
-            & .\scripts\sign-windows.ps1 -Provider signpath
-            exit 0
-          }
           $stage2Targets = @(
             "dist\Astra Navi Desktop Setup*.exe",
             "dist\Astra Navi Desktop*.exe"
@@ -743,7 +740,7 @@ jobs:
           & .\scripts\sign-windows.ps1 -Provider $env:EFFECTIVE_PROVIDER -ProfileMode $env:PROFILE_MODE -RequireAllTargets -Targets $stage2Targets
 
       - name: Verify Authenticode signatures, RFC 3161 timestamps, and untouched third-party DLLs
-        if: steps.signing_env.outputs.effective_mode != 'unsigned' && steps.signing_env.outputs.effective_mode != 'signpath'
+        if: steps.signing_env.outputs.effective_mode != 'unsigned'
         shell: pwsh
         env:
           AZURE_PRIVATE_TRUST_ROOT_CER_B64: ${{ secrets.AZURE_PRIVATE_TRUST_ROOT_CER_B64 }}

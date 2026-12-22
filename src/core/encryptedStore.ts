@@ -195,6 +195,7 @@ export {
   listPreMigrationBackups,
   listUnsealedTablesInDatabase,
   migrateStorePlaintextToSealedSync,
+  NON_ESSENTIAL_RECOVERABLE_SEALED_FILES,
   noPassphraseMessage,
   openRecoveryKeySlot,
   openSlip39KeySlot,
@@ -1063,7 +1064,16 @@ export class EncryptedStore {
     let verified = 0;
     this.damagedNonEssentialFiles.clear();
     for (const entry of entries) {
-      if (entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
+      if (entry.name.endsWith(".tmp")) continue;
+      const quarantinedMatch = /^(.+\.enc)\.unopened-[0-9a-f]{16}$/.exec(entry.name);
+      if (quarantinedMatch) {
+        const baseName = quarantinedMatch[1] ?? "";
+        if (NON_ESSENTIAL_RECOVERABLE_SEALED_FILES.has(baseName)) {
+          this.damagedNonEssentialFiles.add(baseName);
+        }
+        continue;
+      }
+      if (!entry.name.endsWith(".enc")) continue;
       if (isSelfCheckedSealedFile(entry.name)) {
         selfChecked.push(entry.name);
         continue;
@@ -1079,15 +1089,28 @@ export class EncryptedStore {
     }
     if (verified > 0) {
       for (const name of nonEssential) {
-        const raw = readFileNoFollowSync(join(this.dataDir, name)).toString("utf8");
+        const srcPath = join(this.dataDir, name);
+        const raw = readFileNoFollowSync(srcPath).toString("utf8");
         if (isSetAsideNoteText(raw)) continue;
         try {
           this.unseal(raw, name);
         } catch {
           this.damagedNonEssentialFiles.add(name);
-          console.warn(
-            `[encryptedStore] non-essential sealed file "${name}" could not be opened; continuing startup so its store can quarantine and recover it.`,
-          );
+          const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+          const asideName = `${name}.unopened-${digest}`;
+          const asidePath = join(this.dataDir, asideName);
+          try {
+            if (existsSync(asidePath)) rmSync(asidePath, { force: true });
+            renameSync(srcPath, asidePath);
+            console.warn(
+              `[encryptedStore] non-essential sealed file "${name}" could not be opened; quarantined as "${asideName}" so startup can recover cleanly.`,
+            );
+          } catch (quarantineError) {
+            console.warn(
+              `[encryptedStore] non-essential sealed file "${name}" could not be opened and could not be quarantined:`,
+              quarantineError instanceof Error ? quarantineError.message : quarantineError,
+            );
+          }
         }
       }
     }
@@ -2145,14 +2168,26 @@ export class EncryptedStore {
   async readEncrypted(name: string): Promise<Buffer> {
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const raw = (await readFileNoFollow(targetPath)).toString("utf8");
-    return this.unseal(raw, safeName);
+    try {
+      return this.unseal(raw, safeName);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes(safeName)) throw error;
+      throw new Error(`Could not open sealed file "${safeName}": ${msg}`, { cause: error });
+    }
   }
 
   /** Synchronously reads and decrypts `name` from `dataDir`, verifying authenticity and context binding. */
   readEncryptedSync(name: string): Buffer {
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const raw = readFileNoFollowSync(targetPath).toString("utf8");
-    return this.unseal(raw, safeName);
+    try {
+      return this.unseal(raw, safeName);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes(safeName)) throw error;
+      throw new Error(`Could not open sealed file "${safeName}": ${msg}`, { cause: error });
+    }
   }
 
   private applyStoreRotationSnapshot(

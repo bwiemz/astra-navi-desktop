@@ -530,6 +530,9 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
         ? { keepConversations: patch.keepConversations }
         : {}),
       ...(patch.doNotDisturb !== undefined ? { doNotDisturb: patch.doNotDisturb } : {}),
+      ...(patch.presenceLockOnAway !== undefined
+        ? { presenceLockOnAway: patch.presenceLockOnAway }
+        : {}),
       ...(patch.morningBriefing !== undefined ? { morningBriefing: patch.morningBriefing } : {}),
       ...(patch.thinkingTokens !== undefined ? { thinkingTokens: patch.thinkingTokens } : {}),
       ...(patch.idleUnloadMinutes !== undefined

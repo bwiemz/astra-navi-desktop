@@ -338,6 +338,7 @@ function show(view: SettingsView): void {
   element<HTMLButtonElement>("forget").disabled = view.pastExchanges === 0;
 
   element<HTMLInputElement>("doNotDisturb").checked = view.doNotDisturb;
+  element<HTMLInputElement>("presenceLockOnAway").checked = view.presenceLockOnAway === true;
   element<HTMLInputElement>("morningBriefing").checked = view.morningBriefing;
   element<HTMLInputElement>("startAtLogin").checked = view.startAtLogin;
 
@@ -616,6 +617,7 @@ const toggles = [
   "handsOff",
   "keepConversations",
   "doNotDisturb",
+  "presenceLockOnAway",
   "morningBriefing",
   "startAtLogin",
   "workInPrograms",
