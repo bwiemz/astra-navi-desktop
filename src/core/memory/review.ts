@@ -791,7 +791,11 @@ export async function purgeForErasureCascadeMutation(
   const comp = criteria.compartmentId?.trim() || null;
   const loweredTokens = (criteria.matchTokens ?? [])
     .map((t) => t.trim().toLowerCase())
-    .filter((t) => t.length >= 3);
+    .filter(
+      (t) =>
+        t.length >= 3 ||
+        (t.length >= 2 && /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(t)),
+    );
 
   const matchedIds = new Set<string>(idSet);
   for (const mem of ctx.memories) {
@@ -872,14 +876,27 @@ export async function purgeForErasureCascadeMutation(
           db.run("DELETE FROM memory_vectors WHERE id = ?", id);
         }
       }
-      // Also purge unsealed raw rows matching tokens if SQLite holds any unsealed test entries.
+      // Decrypt sealed turn columns before token matching; NEVER substring-match raw ciphertext.
       if (loweredTokens.length > 0 && hasTurns) {
+        const enc = db.getEncryptedStore();
         const allTurns = db.all<{ id: number; said: string; reply: string }>(
           "SELECT id, said, reply FROM turns",
         );
+        const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
+          if (typeof raw !== "string" || !raw) return "";
+          if (raw.startsWith("enc:v1:")) {
+            if (!enc) return "";
+            try {
+              return enc.openTurnField(raw, id, col);
+            } catch {
+              return "";
+            }
+          }
+          return raw;
+        };
         for (const row of allTurns) {
-          const hay = `${row.said} ${row.reply}`.toLowerCase();
-          if (loweredTokens.some((tok) => hay.includes(tok))) {
+          const hay = `${openTurnCol(row.said, row.id, "said")} ${openTurnCol(row.reply, row.id, "reply")}`.toLowerCase();
+          if (hay && loweredTokens.some((tok) => hay.includes(tok))) {
             db.run("DELETE FROM turns WHERE id = ?", row.id);
             if (hasTurnWords) db.run("DELETE FROM turn_words WHERE rowid = ?", row.id);
           }

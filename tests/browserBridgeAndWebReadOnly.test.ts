@@ -151,7 +151,7 @@ async function startBridge(activeTab: BrowserTab, page: BrowserDomState): Promis
       },
     },
   };
-  runInContext(readFileSync(BACKGROUND_SCRIPT, "utf8"), createContext({ chrome, setTimeout }), {
+  runInContext(readFileSync(BACKGROUND_SCRIPT, "utf8"), createContext({ chrome, URL, setTimeout }), {
     filename: "background.js",
   });
 

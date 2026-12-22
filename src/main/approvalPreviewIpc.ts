@@ -338,12 +338,16 @@ export function createApprovalPreviewController(
     const brain = deps.getBrain();
     if (brain) {
       const issued = brain.issueSingleTargetDeclassification({
+        ...(permissionId ? { permissionId } : {}),
         toolName,
         target,
         ...(ttlMs !== undefined ? { ttlMs } : {}),
       });
-      if (issued.ok && permissionId) {
+      if (issued.ok && permissionId && !issued.answeredPendingPermission) {
         deps.answerPermission?.(permissionId, "allow");
+        if (issued.grantId) {
+          brain.capabilityGrants?.consume(issued.grantId);
+        }
       }
       // Keep session taint intact and push updated lineage so the drawer stays honest.
       deps.sendToMainWindow?.(TAINT_LINEAGE_EVENT_CHANNEL, brain.getTaintLineageSnapshot());
@@ -352,15 +356,15 @@ export function createApprovalPreviewController(
 
     const attached = deps.getAttachedClient?.();
     if (attached) {
-      const issued = await attached.call<DeclassifyTargetOnceResult>(
-        "ifc.declassifyTargetOnce",
-        {
-          toolName,
-          target,
-          ...(ttlMs !== undefined ? { ttlMs } : {}),
-        },
-      );
-      if (issued.ok && permissionId) {
+      const issued = await attached.call<
+        DeclassifyTargetOnceResult & { answeredPendingPermission?: boolean }
+      >("ifc.declassifyTargetOnce", {
+        ...(permissionId ? { permissionId } : {}),
+        toolName,
+        target,
+        ...(ttlMs !== undefined ? { ttlMs } : {}),
+      });
+      if (issued.ok && permissionId && !issued.answeredPendingPermission) {
         deps.answerPermission?.(permissionId, "allow");
       }
       return { ...issued, sessionTaintIntact: true };

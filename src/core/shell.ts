@@ -641,7 +641,259 @@ const psRule: Rule = (args) => PS_FORMS.has(args.join(" "));
 /** What `test` may ask about a path: is it there, a file, a folder, not empty, readable, a link. */
 const FILE_TESTS = new Set(["-e", "-f", "-d", "-s", "-r", "-L", "-h"]);
 
-const noAddresses: Rule = (args) => args.every((arg) => !arg.includes("://"));
+const XDG_USER_DIR_NAMES = new Set([
+  "DESKTOP",
+  "DOWNLOAD",
+  "TEMPLATES",
+  "PUBLICSHARE",
+  "DOCUMENTS",
+  "MUSIC",
+  "PICTURES",
+  "VIDEOS",
+]);
+
+/** Every argument must be an option from the given list; no positional arguments allowed. */
+function onlyFlags(allowed: readonly (string | RegExp)[]): Rule {
+  return (args) =>
+    args.every(
+      (arg) =>
+        isOption(arg) &&
+        allowed.some((entry) => (typeof entry === "string" ? entry === arg : entry.test(arg))),
+    );
+}
+
+/**
+ * Rejects URI schemes (`://`), UNC/protocol-relative paths, and any colon-bearing FFmpeg protocol
+ * spec (including comma-prefixed filters like `subfile,,start,0,,:pipe:0`) except Windows drive
+ * paths (`C:\...`), ffprobe stream specifiers (`v:0`), and `-show_entries` specs.
+ */
+function hasProtocolOrNetworkSpec(arg: string): boolean {
+  if (/^[A-Za-z]:[\\/][^:]*$/.test(arg) && !arg.includes("://") && !/^\\\\/.test(arg)) {
+    return false;
+  }
+  const candidates = arg.includes("\\") ? [arg, arg.replace(/\\/g, "")] : [arg];
+  for (const candidate of candidates) {
+    if (candidate.includes("://")) return true;
+    if (/^(?:\/\/|\\\\)/.test(candidate)) return true;
+    if (candidate.includes(":")) {
+      const safeStreamSpec = /^[vasd]:\d+$/.test(candidate);
+      const safeShowEntries = /^[a-z_]+=[a-z0-9_,]+(?::[a-z_]+=[a-z0-9_,]+)*$/.test(candidate);
+      if (!safeStreamSpec && !safeShowEntries) return true;
+    }
+  }
+  return false;
+}
+
+const noAddresses: Rule = (args) => args.every((arg) => !hasProtocolOrNetworkSpec(arg));
+
+const lspciRule: Rule = (args) => {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (arg === "-s" || arg === "-d") {
+      const val = args[i + 1];
+      if (!val || !/^[0-9a-fA-F:.*]+$/.test(val)) return false;
+      i += 1;
+      continue;
+    }
+    if (/^-[sd][0-9a-fA-F:.*]+$/.test(arg)) continue;
+    if (
+      arg === "-v" ||
+      arg === "-vv" ||
+      arg === "-vvv" ||
+      arg === "-k" ||
+      arg === "-n" ||
+      arg === "-nn" ||
+      arg === "-m" ||
+      arg === "-mm" ||
+      arg === "-t" ||
+      arg === "-D" ||
+      arg === "-b" ||
+      arg === "-q" ||
+      arg === "-x" ||
+      arg === "-xx" ||
+      /^-[vknmtDbqx]+$/.test(arg)
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+};
+
+const forbidOptionNames = (blocked: ReadonlySet<string>, prefixes: readonly string[] = []): Rule =>
+  (args) =>
+    args.every((arg) => {
+      if (!isOption(arg)) return true;
+      if (blocked.has(arg)) return false;
+      for (const prefix of prefixes) {
+        if (arg.startsWith(prefix)) return false;
+      }
+      return true;
+    });
+
+const SAFE_LSBLK_FLAGS = new Set([
+  "-a", "--all",
+  "-b", "--bytes",
+  "-d", "--nodeps",
+  "-D", "--discard",
+  "-f", "--fs",
+  "-i", "--ascii",
+  "-I", "--include",
+  "-J", "--json",
+  "-l", "--list",
+  "-m", "--perms",
+  "-n", "--noheadings",
+  "-O", "--output-all",
+  "-p", "--paths",
+  "-P", "--pairs",
+  "-r", "--raw",
+  "-S", "--scsi",
+  "-t", "--topology",
+  "-T", "--tree",
+  "-z", "--zoned",
+]);
+
+const lsblkRule: Rule = (args) => {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (!isOption(arg)) continue;
+    if (arg === "-o" || arg === "--output" || arg === "-e" || arg === "--exclude") {
+      const next = args[i + 1];
+      if (!next || !/^[\w,+-]+$/.test(next)) return false;
+      i += 1;
+      continue;
+    }
+    if (/^--(?:output|exclude)=[\w,+-]+$/.test(arg)) continue;
+    if (SAFE_LSBLK_FLAGS.has(arg) || /^-[abdDfijlmnOpPrStTz]+$/.test(arg)) continue;
+    return false;
+  }
+  return true;
+};
+
+const lsusbRule: Rule = (args) => {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (arg === "-v" || arg === "--verbose" || arg === "-t" || arg === "--tree") continue;
+    if (arg === "-s" || arg === "-d") {
+      const next = args[i + 1];
+      if (!next || !/^[0-9a-fA-F:]+$/.test(next)) return false;
+      i += 1;
+      continue;
+    }
+    if (arg === "-D") {
+      const next = args[i + 1];
+      if (!next || isOption(next)) return false;
+      i += 1;
+      continue;
+    }
+    return false;
+  }
+  return true;
+};
+
+const pgrepRule: Rule = (args) => {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (!isOption(arg)) continue;
+    if (
+      arg === "-F" ||
+      arg.startsWith("-F") ||
+      arg === "--pidfile" ||
+      arg.startsWith("--pidfile=")
+    ) {
+      return false;
+    }
+    if (
+      arg === "-u" ||
+      arg === "-U" ||
+      arg === "-P" ||
+      arg === "-g" ||
+      arg === "-G" ||
+      arg === "-s" ||
+      arg === "-t" ||
+      arg === "-d" ||
+      arg === "--euid" ||
+      arg === "--uid" ||
+      arg === "--parent" ||
+      arg === "--pgroup" ||
+      arg === "--group" ||
+      arg === "--session" ||
+      arg === "--terminal" ||
+      arg === "--delimiter"
+    ) {
+      const next = args[i + 1];
+      if (!next || isOption(next)) return false;
+      i += 1;
+      continue;
+    }
+    if (/^--(?:euid|uid|parent|pgroup|group|session|terminal|delimiter)=/.test(arg)) continue;
+    if (
+      arg === "-a" ||
+      arg === "-c" ||
+      arg === "-f" ||
+      arg === "-i" ||
+      arg === "-l" ||
+      arg === "-n" ||
+      arg === "-o" ||
+      arg === "-v" ||
+      arg === "-w" ||
+      arg === "-x" ||
+      arg === "--list-full" ||
+      arg === "--list-name" ||
+      arg === "--count" ||
+      arg === "--full" ||
+      arg === "--ignore-case" ||
+      arg === "--newest" ||
+      arg === "--oldest" ||
+      arg === "--inverse" ||
+      arg === "--lightweight" ||
+      arg === "--exact" ||
+      /^-[acfilnovwx]+$/.test(arg)
+    ) {
+      continue;
+    }
+    return false;
+  }
+  return true;
+};
+
+const safeGrepRule: Rule = (args) => {
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i] ?? "";
+    if (!isOption(arg)) continue;
+    if (arg === "--") return true;
+    if (
+      arg === "-f" ||
+      arg === "--file" ||
+      arg.startsWith("--file=") ||
+      arg === "--exclude-from" ||
+      arg.startsWith("--exclude-from=") ||
+      /^-[^-]*f/.test(arg)
+    ) {
+      return false;
+    }
+    if (
+      arg === "-e" ||
+      arg === "--regexp" ||
+      arg === "-A" ||
+      arg === "-B" ||
+      arg === "-C" ||
+      arg === "-m" ||
+      arg === "--max-count" ||
+      arg === "--after-context" ||
+      arg === "--before-context" ||
+      arg === "--context" ||
+      arg === "-d" ||
+      arg === "-D" ||
+      arg === "--label"
+    ) {
+      i += 1;
+      continue;
+    }
+  }
+  return true;
+};
+
 const PACKAGE_WORDS = [/^--(?:quiet|color=\w+|noconfirm)$/, "-q"] as const;
 
 const PS_NON_FILE_PROVIDER_RE =
@@ -932,54 +1184,80 @@ const CASE_INSENSITIVE_READ_ONLY_RULES: Record<string, Rule> = {
 
 /** Every command the assistant may run unasked, with what it may be given. */
 const READ_ONLY_RULES: Record<string, Rule> = {
-  ls: anyArguments,
-  pwd: anyArguments,
+  ls: forbidOptionNames(new Set(["--files0-from"]), ["--files0-from="]),
+  pwd: onlyFlags(["-L", "-P", "--logical", "--physical"]),
   whoami: noArguments,
-  id: anyArguments,
-  uname: anyArguments,
-  hostname: onlyOptions(["-f", "-s", "-i", "-I"]),
-  uptime: anyArguments,
+  id: (args) =>
+    args.every(
+      (arg) =>
+        !isOption(arg) ||
+        ["-u", "-g", "-G", "-n", "-r", "-u", "-z", "--user", "--group", "--groups", "--name", "--real", "--zero"].includes(
+          arg,
+        ) ||
+        /^-[ugGnrza]+$/.test(arg),
+    ),
+  uname: onlyFlags([
+    "-a", "-s", "-n", "-r", "-v", "-m", "-p", "-i", "-o",
+    "--all", "--kernel-name", "--nodename", "--kernel-release",
+    "--kernel-version", "--machine", "--processor", "--hardware-platform",
+    "--operating-system", /^-[asnrvmpio]+$/,
+  ]),
+  hostname: onlyFlags([
+    "-f", "-s", "-i", "-I", "--fqdn", "--short", "--ip-address", "--all-ip-addresses",
+  ]),
+  uptime: onlyFlags(["-p", "-s", "-V", "--pretty", "--since"]),
   date: (args) =>
     args.every((arg) => arg.startsWith("+") || ["-u", "--utc", "-R", "-I"].includes(arg)),
-  df: anyArguments,
-  du: anyArguments,
+  df: forbidOptionNames(new Set(["--files0-from"]), ["--files0-from="]),
+  du: (args) =>
+    forbidOptionNames(new Set(["--exclude-from", "-X"]), ["--exclude-from="])(args) &&
+    args.every((arg, i) => {
+      if (arg === "--files0-from") return args[i + 1] === "-";
+      if (arg.startsWith("--files0-from=")) return arg === "--files0-from=-";
+      return true;
+    }),
   free: onlyOptions(["-h", "-b", "-k", "-m", "-g", "-t", "-w", "--si", "--mega", "--giga"]),
-  nproc: anyArguments,
-  lscpu: anyArguments,
-  lsblk: anyArguments,
-  lsusb: anyArguments,
-  lspci: anyArguments,
-  which: anyArguments,
-  whereis: anyArguments,
-  type: anyArguments,
+  nproc: onlyFlags(["--all", /^--ignore=\d+$/]),
+  lscpu: forbidOptionNames(new Set(["-s", "--sysroot"]), ["--sysroot="]),
+  lsblk: lsblkRule,
+  lsusb: lsusbRule,
+  lspci: lspciRule,
+  which: (args) => args.every((arg) => !isOption(arg) || ["-a", "--all", "-s"].includes(arg)),
+  whereis: (args) =>
+    args.every(
+      (arg) => !isOption(arg) || ["-b", "-m", "-s", "-u", "-l", "-g"].includes(arg),
+    ),
+  type: (args) => args.every((arg) => !isOption(arg) || ["-a", "-t", "-p", "-P"].includes(arg)),
   command: (args) => args[0] === "-v" && args.length === 2,
   file: onlyOptions(["-b", "-i", "-L", "--brief", "--mime", "--mime-type"]),
-  stat: anyArguments,
-  wc: anyArguments,
-  head: anyArguments,
+  stat: forbidOptionNames(new Set(["--files0-from"]), ["--files0-from="]),
+  wc: forbidOptionNames(new Set(["--files0-from"]), ["--files0-from="]),
+  head: forbidOptionNames(new Set(), []),
   tail: onlyOptions([/^-n$/, /^-c$/, /^-\d+$/, /^-n\d+$/, /^--lines=\d+$/]),
-  cat: anyArguments,
-  cut: anyArguments,
-  grep: anyArguments,
+  cat: forbidOptionNames(new Set(), []),
+  cut: forbidOptionNames(new Set(), []),
+  grep: safeGrepRule,
   echo: anyArguments,
   // bash's printf can assign to a variable (`-v`), and working out that variable's name can
   // run code. Without options it only prints.
   printf: (args) => args.every((arg) => !isOption(arg)),
-  basename: anyArguments,
-  dirname: anyArguments,
-  realpath: anyArguments,
-  readlink: anyArguments,
-  md5sum: anyArguments,
-  sha256sum: anyArguments,
-  true: anyArguments,
+  basename: forbidOptionNames(new Set(), []),
+  dirname: forbidOptionNames(new Set(), []),
+  realpath: forbidOptionNames(new Set(), []),
+  readlink: forbidOptionNames(new Set(), []),
+  md5sum: forbidOptionNames(new Set(["-c", "--check"]), ["--check="]),
+  sha256sum: forbidOptionNames(new Set(["-c", "--check"]), ["--check="]),
+  true: noArguments,
   // Asks one thing about one path and prints nothing. Only these forms: bash's "test"
   // works out what is inside the brackets of "test -v 'a[$(…)]'", which runs a command.
   test: (args) =>
     args.length === 2 && FILE_TESTS.has(args[0] ?? "") && !/[$`[\]\\]/.test(args[1] ?? ""),
-  locate: anyArguments,
-  pgrep: anyArguments,
-  "xdg-user-dir": anyArguments,
-  "fc-list": anyArguments,
+  locate: forbidOptionNames(new Set(["-d", "--database"]), ["--database="]),
+  pgrep: pgrepRule,
+  // `xdg-user-dir` is a shell script that evals its argument; allow ONLY fixed XDG directory names.
+  "xdg-user-dir": (args) =>
+    args.length === 0 || (args.length === 1 && XDG_USER_DIR_NAMES.has(args[0] ?? "")),
+  "fc-list": forbidOptionNames(new Set(["-f", "--format"]), []),
   sensors: noArguments,
   // As a pipe stage only: with file names these two can write their output somewhere.
   sort: (args) => args.every((arg) => /^-[bdfghiMnRrVuz]+$/.test(arg)),
@@ -1038,6 +1316,32 @@ const READ_ONLY_RULES: Record<string, Rule> = {
   ]),
 };
 
+/**
+ * Explicit allowlist of binaries known not to load or execute project/cwd files when invoked
+ * with `--version` or `--help`. Tools such as `yarn`, `mvn`, `gradle`, `npm`, `npx`, `pnpm`,
+ * `bazel`, `nix`, `direnv`, `mise`, `asdf`, `composer`, `bundle`, `poetry`, `uv`, `pytest`,
+ * and `xdg-user-dir` are strictly excluded.
+ */
+const SAFE_VERSION_HELP_PROGRAMS = new Set([
+  "ls", "pwd", "whoami", "id", "uname", "hostname", "uptime", "date", "df", "du", "free", "nproc",
+  "lscpu", "lsblk", "lsusb", "lspci", "which", "whereis", "type", "file", "stat", "wc", "head",
+  "tail", "cat", "cut", "grep", "echo", "printf", "basename", "dirname", "realpath", "readlink",
+  "md5sum", "sha256sum", "locate", "pgrep", "fc-list", "sensors", "sort", "uniq", "find", "ps",
+  "nvidia-smi", "ffprobe", "mediainfo", "pacman", "paru", "yay", "flatpak", "apt", "apt-cache",
+  "dnf", "rpm", "dpkg", "systemctl", "xdg-mime", "git", "brew",
+  "kdenlive", "ffmpeg", "node", "python", "python3", "gcc", "g++", "clang", "clang++", "cc", "c++",
+  "cmake", "make", "ninja", "go", "javac", "java", "ruby", "perl", "php", "lua",
+  "bash", "sh", "zsh", "fish", "sox", "tesseract", "pdftoppm", "convert",
+  "magick", "curl", "wget", "ssh", "scp", "rsync", "tar", "gzip", "unzip", "zip", "xz", "zstd",
+  "7z", "jq", "rg", "fd", "bat", "fzf", "tmux", "screen", "vim", "nvim", "nano",
+  "docker", "podman", "kubectl", "sqlite3", "psql", "mysql", "redis-cli", "gh",
+  "llama-server",
+  "llama-cli", "whisper-cli", "piper", "espeak-ng", "pactl", "wpctl", "xdotool", "ydotool",
+  "wtype", "wl-copy", "xclip", "xsel", "grim", "scrot", "spectacle", "flameshot", "notify-send",
+  "journalctl", "ip", "ss", "nmcli", "bluetoothctl", "sed", "awk", "gawk", "diff",
+  "patch", "top", "htop",
+]);
+
 function isReadOnlyWords(words: string[]): boolean {
   const [name, ...args] = words;
   if (name === undefined) return false;
@@ -1049,10 +1353,9 @@ function isReadOnlyWords(words: string[]): boolean {
       ? CASE_INSENSITIVE_READ_ONLY_RULES[name.toLowerCase()]
       : undefined;
   if (rule) return rule(args);
-  // Asking an installed program for its version or help text. Bare names only, so this
-  // cannot be pointed at a file planted somewhere.
+  // Asking an explicitly allowlisted program for its version or help text.
   return (
-    /^[\w.+-]+$/.test(name) &&
+    SAFE_VERSION_HELP_PROGRAMS.has(name) &&
     args.length === 1 &&
     (args[0] === "--version" || args[0] === "--help")
   );
@@ -1141,7 +1444,13 @@ const SYSTEM_FACTS = new Set([
  */
 function printsOnlySystemFacts(name: string, args: readonly string[]): boolean {
   if (SYSTEM_FACTS.has(name)) return true;
-  if (args.length === 1 && (args[0] === "--version" || args[0] === "--help")) return true;
+  if (
+    SAFE_VERSION_HELP_PROGRAMS.has(name) &&
+    args.length === 1 &&
+    (args[0] === "--version" || args[0] === "--help")
+  ) {
+    return true;
+  }
   const [first, ...rest] = args;
   const plainWords = rest.every((word) => /^[\w.+@:-]+$/.test(word) && !word.startsWith("-"));
   if (name === "pacman" || name === "paru" || name === "yay") {

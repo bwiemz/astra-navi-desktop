@@ -1044,12 +1044,81 @@ export async function executeCryptographicErasure(
         }
       }
       if (hasEpisodes && matchTokens.length > 0) {
-        const lowered = matchTokens.map((t) => t.toLowerCase()).filter((t) => t.length >= 3);
-        const rows = db.all<{ id: number; summary: string }>("SELECT id, summary FROM episodes");
-        for (const row of rows) {
-          const lower = row.summary.toLowerCase();
-          if (lowered.some((tok) => lower.includes(tok))) {
-            db.run("DELETE FROM episodes WHERE id = ?", row.id);
+        const enc = db.getEncryptedStore();
+        const hasEpisodeFeedback = db.hasTable("episode_feedback");
+        const hasEpisodeContexts = db.hasTable("episode_contexts");
+        const hasEpisodeWords = db.hasTable("episode_words");
+        const lowered = matchTokens
+          .map((t) => t.toLowerCase())
+          .filter(
+            (t) =>
+              t.length >= 3 ||
+              (t.length >= 2 &&
+                /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(t)),
+          );
+        if (lowered.length > 0) {
+          const rows = db.all<{ id: number; summary: string }>("SELECT id, summary FROM episodes");
+          for (const row of rows) {
+            let plainSummary = "";
+            if (typeof row.summary === "string" && row.summary.startsWith("enc:v1:")) {
+              if (!enc) continue;
+              try {
+                plainSummary = enc.openSealedField(row.summary, `ep:${row.id}:summary`);
+              } catch {
+                continue;
+              }
+            } else if (typeof row.summary === "string") {
+              plainSummary = row.summary;
+            }
+            const lower = plainSummary.toLowerCase();
+            if (lower && lowered.some((tok) => lower.includes(tok))) {
+              db.run("DELETE FROM episodes WHERE id = ?", row.id);
+              if (hasEpisodeFeedback) {
+                db.run("DELETE FROM episode_feedback WHERE episode_id = ?", row.id);
+              }
+              if (hasEpisodeContexts) {
+                db.run("DELETE FROM episode_contexts WHERE episode_id = ?", row.id);
+              }
+              if (hasEpisodeWords) {
+                db.run("DELETE FROM episode_words WHERE episode_id = ?", row.id);
+              }
+            }
+          }
+        }
+      }
+      if (db.hasTable("turns") && matchTokens.length > 0) {
+        const enc = db.getEncryptedStore();
+        const hasTurnWords = db.hasTable("turn_words");
+        const lowered = matchTokens
+          .map((t) => t.toLowerCase())
+          .filter(
+            (t) =>
+              t.length >= 3 ||
+              (t.length >= 2 &&
+                /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(t)),
+          );
+        if (lowered.length > 0) {
+          const turnRows = db.all<{ id: number; said: string; reply: string }>(
+            "SELECT id, said, reply FROM turns",
+          );
+          const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
+            if (typeof raw !== "string" || !raw) return "";
+            if (raw.startsWith("enc:v1:")) {
+              if (!enc) return "";
+              try {
+                return enc.openTurnField(raw, id, col);
+              } catch {
+                return "";
+              }
+            }
+            return raw;
+          };
+          for (const row of turnRows) {
+            const hay = `${openTurnCol(row.said, row.id, "said")} ${openTurnCol(row.reply, row.id, "reply")}`.toLowerCase();
+            if (hay && lowered.some((tok) => hay.includes(tok))) {
+              db.run("DELETE FROM turns WHERE id = ?", row.id);
+              if (hasTurnWords) db.run("DELETE FROM turn_words WHERE rowid = ?", row.id);
+            }
           }
         }
       }

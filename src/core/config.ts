@@ -858,7 +858,7 @@ export const ConfigSchema = z.object({
         .object({
           enabled: z.boolean().default(false),
           baseUrl: z.string().max(300).default("https://api.anthropic.com"),
-          model: z.string().max(200).default("claude-sonnet-4-5"),
+          model: z.string().max(200).default("claude-sonnet-4-6"),
           apiKey: z.string().max(400).default(""),
         })
         .prefault({}),

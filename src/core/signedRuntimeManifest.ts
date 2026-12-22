@@ -50,6 +50,12 @@ export const DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM: readonly string[] =
 export const DEFAULT_SIGNED_MANIFEST_URL =
   "https://github.com/bwiemz/astra-navi-desktop/releases/latest/download/runtime-manifest.json" as const;
 
+/** Default pinned GitHub release asset CDN origins accepted on HTTPS redirects from `github.com`. */
+export const DEFAULT_GITHUB_RELEASE_REDIRECT_ORIGINS: readonly string[] = [
+  "https://objects.githubusercontent.com",
+  "https://release-assets.githubusercontent.com",
+];
+
 /** Default maximum artifact download size (512 MiB). */
 export const DEFAULT_MAX_ARTIFACT_BYTES = 512 * 1024 * 1024;
 
@@ -1236,9 +1242,13 @@ export async function downloadPinnedArtifact(
   }
 
   const startOrigin = new URL(validatedStart).origin.toLowerCase();
+  const defaultRedirectOrigins =
+    options.allowedRedirectOrigins === undefined && startOrigin === "https://github.com"
+      ? DEFAULT_GITHUB_RELEASE_REDIRECT_ORIGINS
+      : (options.allowedRedirectOrigins ?? []);
   const allowedOrigins = new Set<string>([
     startOrigin,
-    ...(options.allowedRedirectOrigins ?? []).map((o) => {
+    ...defaultRedirectOrigins.map((o) => {
       const parsed = new URL(o);
       if (parsed.protocol !== "https:") {
         throw new Error(`Allowed redirect origin must use https: (${o}).`);
