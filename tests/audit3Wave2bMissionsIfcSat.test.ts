@@ -72,7 +72,7 @@ afterEach(async () => {
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -181,7 +181,10 @@ describe("Audit 3 Wave 2B — Hands-Off Scheduled Missions, Workspace Read IFC, 
         });
       },
     });
-    cleanups.push(() => board.dispose());
+    cleanups.push(async () => {
+      await board.whenSaved();
+      await board.dispose();
+    });
 
     const active = buildMission(
       {
@@ -222,7 +225,10 @@ describe("Audit 3 Wave 2B — Hands-Off Scheduled Missions, Workspace Read IFC, 
     now = new Date(2026, 11, 22, 3, 0, 5);
     handsOff = false;
     await board.resumeHandsOffPaused();
-    await waitUntil(() => nightlyRuns === 1, "scheduled nightly mission executed after resume");
+    await waitUntil(
+      () => nightlyRuns === 1 && (board.get(scheduled.id)?.runs ?? 0) === 1,
+      "scheduled nightly mission completed after resume",
+    );
     expect(nightlyRuns).toBe(1);
     expect(board.get(active.id)?.state).toBe("blocked");
     expect(board.get(active.id)?.steps[0]?.state).toBe("interrupted");
