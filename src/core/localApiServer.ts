@@ -89,8 +89,8 @@ const DEFAULT_MAX_BODY_BYTES = 256 * 1024;
  * also loads the voice, so the bridge's usual 15 seconds would cut longer sentences off.
  */
 const WYOMING_REQUEST_TIMEOUT_MS = 60_000;
-/** The most sound one request to speak returns, as 16-bit PCM: the bridge's own cap. */
-const WYOMING_MAX_SPEECH_BYTES = 2 * 1024 * 1024;
+/** The most sound one request to speak returns, as 16-bit PCM: matches WyomingMultiRoomBridgeServer's 16 MiB cap. */
+const WYOMING_MAX_SPEECH_BYTES = 16 * 1024 * 1024;
 
 export class LocalApiServer {
   private readonly options: LocalApiServerOptions;

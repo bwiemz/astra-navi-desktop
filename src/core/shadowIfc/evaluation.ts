@@ -258,9 +258,32 @@ export function evaluateShadowToolCallImpl(
       sessionLabels.length > 0 &&
       !hasExternalSessionTaint &&
       sessionLabels.some((l) => l.taintSources.some((src) => src === "run_command"));
+    const hasOnlyWorkspaceReadFileTaint =
+      sessionLabels.length > 0 &&
+      !hasExternalSessionTaint &&
+      context?.onlyLocalReadOnlyOutsideText === true &&
+      sessionLabels.some(
+        (l) =>
+          l.integrity === "derived_trusted" &&
+          l.confidentiality !== "secret_credential" &&
+          l.confidentiality !== "compartment" &&
+          l.taintSources.length === 0 &&
+          l.provenanceChain.some((p) => p.startsWith("tool:read_file:")),
+      ) &&
+      sessionLabels.every(
+        (l) =>
+          (l.integrity !== "untrusted_external" &&
+            l.confidentiality !== "secret_credential" &&
+            l.confidentiality !== "compartment" &&
+            l.taintSources.length === 0) ||
+          (l.integrity === "untrusted_external" &&
+            l.taintSources.length > 0 &&
+            l.taintSources.every((src) => src === "run_command")),
+      );
     const outsideTextPermitsReadOnlyShell =
       !context?.readOutsideText ||
-      (context.onlyLocalReadOnlyOutsideText !== false && hasProvenLocalReadOnlyTaint);
+      (context.onlyLocalReadOnlyOutsideText !== false &&
+        (hasProvenLocalReadOnlyTaint || hasOnlyWorkspaceReadFileTaint));
     const isCleanReadOnlyShell =
       toolName === "run_command" &&
       Boolean(cmd) &&

@@ -16,6 +16,7 @@ import {
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../../core/models.ts";
 import { describeInferenceLocality } from "../../core/openaiBackend.ts";
 import { dataDir, modelsDir } from "../../core/paths.ts";
+import { getLastMixedRestoreWarning } from "../../core/profileBackup.ts";
 import type { StationAccount } from "../../core/stationAccount.ts";
 import { wakeAliasWarnings } from "../../core/wakeName.ts";
 import type { HardwareRecommendProfileResponse } from "../../shared/customBrainIpc.ts";
@@ -521,6 +522,11 @@ export function buildSettingsViewSnapshot(
     desktopSessionNotice: deps.desktopSessionNotice?.() ?? null,
     ...(state.lastBootstrapStatus ? { bootstrapStatus: state.lastBootstrapStatus } : {}),
     damagedSealedFiles: deps.encryptedStore?.()?.getDamagedNonEssentialFiles() ?? [],
+    restoreMixedStateWarning:
+      deps.restoreMixedStateWarning?.() ??
+      getLastMixedRestoreWarning(
+        deps.encryptionLockState?.()?.dataDir || deps.encryptedStore?.()?.dataDir || dataDir(),
+      ),
     encryption: buildEncryptionStatusView(deps),
     listeners: (() => {
       const lc = config.value.listeners;

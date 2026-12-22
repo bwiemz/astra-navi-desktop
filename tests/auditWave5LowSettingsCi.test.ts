@@ -144,7 +144,7 @@ describe("Wave D: Low items, no-op settings, tests/CI, structure, claims, bundle
 
   it("L5: raises WyomingMultiRoomBridgeServer audio-chunk limit to sustain 60 s/min speech", () => {
     const src = readFileSync(join(ROOT, "src/core/wyomingMultiRoom.ts"), "utf8");
-    expect(src).toContain("DEFAULT_MAX_FRAMES_PER_MIN = 4_800");
+    expect(src).toContain("DEFAULT_MAX_FRAMES_PER_MIN = 120_000");
     expect(WyomingMultiRoomBridgeServer).toBeTypeOf("function");
   });
 

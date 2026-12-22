@@ -1589,6 +1589,22 @@ describe("her own approval path is fenced (C1)", () => {
       "The edits to src/main/missionControlIpc.ts would change codeFixCardView, which is fenced.",
     );
   });
+
+  it("refuses edits to brain session/finalize, memory review, and fleet orchestrator safety files", () => {
+    for (const target of [
+      "src/core/brain/brainSessionAndHistory.ts",
+      "src/core/brain/brainTurnFinalizePhase.ts",
+      "src/core/memory/review.ts",
+      "src/core/a2aFleetOrchestrator.ts",
+      "src/core/a2aFleetOrchestrator/isolation.ts",
+    ]) {
+      const content = readReal(target) ?? "";
+      const firstExport = content.split("\n").find((line) => line.startsWith("export "));
+      expect(firstExport, target).toBeTruthy();
+      const reasons = checkReal(target, firstExport ?? "", `${firstExport ?? ""} // changed`);
+      expect(reasons, target).toEqual([`${target} is one of the files I may never change.`]);
+    }
+  });
 });
 
 describe("applyEdit", () => {

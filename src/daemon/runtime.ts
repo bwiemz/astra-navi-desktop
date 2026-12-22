@@ -159,7 +159,12 @@ import {
 import { createPlatformAdapter, type PlatformAdapter } from "../core/platform/adapter.ts";
 import { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
 import type { ProviderAdapter } from "../core/providers/index.ts";
-import { recoverInterruptedProfileRestore, sealPreRestoreBackups } from "../core/profileBackup.ts";
+import {
+  getLastMixedRestoreWarning,
+  recoverInterruptedProfileRestore,
+  sealPreRestoreBackups,
+  type ProfileRestoreMixedStateWarning,
+} from "../core/profileBackup.ts";
 import type { Reach } from "../core/reach.ts";
 import { type AccessibilitySwitch, createAccessibilitySwitch, stopAccessibilitySwitch } from "../core/accessibilitySwitch.ts";
 import type { Recall } from "../core/recall.ts";
@@ -752,6 +757,9 @@ export class AstraDaemon {
   }
   getEncryptedStore(): EncryptedStore | null {
     return this.encryptedStore;
+  }
+  getRestoreMixedStateWarning(): ProfileRestoreMixedStateWarning | null {
+    return getLastMixedRestoreWarning(this.dataPath);
   }
   getMemoryStore(): MemoryStore | null {
     return this.memoryStore;
@@ -1647,6 +1655,7 @@ export class AstraDaemon {
     if (!off) {
       // Her hands given back ("resume hands", from the desktop or the phone) end a takeover too.
       this.takeover.release();
+      await this.board?.resumeHandsOffPaused().catch(() => undefined);
       return;
     }
     this.spatialBinder?.clearCursorPosition();
@@ -1655,7 +1664,7 @@ export class AstraDaemon {
     await this.research?.stopAll();
     await this.missions?.stopAll();
     await this.board
-      ?.pauseAll('Paused because "Hands off the controls" was enabled.')
+      ?.pauseAll('Paused because "Hands off the controls" was enabled.', { byHandsOff: true })
       .catch(() => undefined);
     if (workflowKillPromise) await workflowKillPromise;
     await this.workspaceManager?.cleanupAllWorktrees("handsOff").catch(() => undefined);
@@ -2262,7 +2271,15 @@ export class AstraDaemon {
     // Before anything of hers is read or re-sealed: roll back any profile restore interrupted mid-flight.
     await recoverInterruptedProfileRestore(this.dataPath, { encryptedStore }).catch(
       (error: unknown) => {
+        const warning = getLastMixedRestoreWarning(this.dataPath);
+        const detail = warning?.failedFiles.length
+          ? ` Affected files: ${warning.failedFiles.join(", ")}.`
+          : "";
         console.warn("[daemon] could not recover interrupted profile restore:", error);
+        this.uiBridge.onError?.(
+          "restoreMixedState",
+          warning ? `${warning.reason}${detail}` : error,
+        );
       },
     );
     // Before anything of hers is read or re-sealed: which plain files at the names of her sealed
