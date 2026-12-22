@@ -560,6 +560,7 @@ type ParsedHistoryLoad = {
 interface HistoryRecoveryState {
   recoveredGeneration: number;
   replaceAfterTransientGeneration: number | null;
+  activeDiskRead: { generation: number; promise: Promise<void> } | null;
 }
 
 const recoveryStates = new WeakMap<BrainTurnRuntime, HistoryRecoveryState>();
@@ -567,7 +568,11 @@ const recoveryStates = new WeakMap<BrainTurnRuntime, HistoryRecoveryState>();
 function getRecoveryState(brain: BrainTurnRuntime): HistoryRecoveryState {
   let state = recoveryStates.get(brain);
   if (!state) {
-    state = { recoveredGeneration: -1, replaceAfterTransientGeneration: null };
+    state = {
+      recoveredGeneration: -1,
+      replaceAfterTransientGeneration: null,
+      activeDiskRead: null,
+    };
     recoveryStates.set(brain, state);
   }
   return state;
@@ -729,15 +734,22 @@ export async function loadBrainHistory(brain: BrainTurnRuntime): Promise<ParsedH
 export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise<void> {
   if (brain.savedConversationLoad) return brain.savedConversationLoad;
   const conversation = brain.conversationsStarted;
-  // Serialize with `brain.saveChain` so a concurrent save-time recovery and turn-start load
-  // can never both read disk and double-merge the same saved history.
-  const loadWork = brain.saveChain
-    .catch(() => undefined)
-    .then(async () => {
-      if (brain.conversationsStarted !== conversation) return;
-      const state = getRecoveryState(brain);
-      if (state.recoveredGeneration === conversation) return;
-      if (state.replaceAfterTransientGeneration === conversation) return;
+  const state = getRecoveryState(brain);
+  // Wait for any prior queued save before starting disk read so concurrent save-time recovery
+  // and turn-start load never double-merge, WITHOUT putting this read onto `brain.saveChain`
+  // (otherwise `newConversation()` saving generation N+1 would deadlock on generation N's read).
+  const priorSave = brain.saveChain.catch(() => undefined);
+  let resolveActiveRead!: () => void;
+  const activeReadPromise = new Promise<void>((resolve) => {
+    resolveActiveRead = resolve;
+  });
+  const loadWork = priorSave.then(async () => {
+    if (brain.conversationsStarted !== conversation) return;
+    if (state.recoveredGeneration === conversation) return;
+    if (state.replaceAfterTransientGeneration === conversation) return;
+    const activeEntry = { generation: conversation, promise: activeReadPromise };
+    state.activeDiskRead = activeEntry;
+    try {
       const recoveringFromTransient = brain.getHistoryDocument().hasTransientReadFailure();
       const loaded = await brain.loadHistory();
       if (brain.conversationsStarted !== conversation) return;
@@ -750,9 +762,12 @@ export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise
         recoveringFromTransient && brain.deps.engine.getHistory().length > 0;
       applyRecoveredDiskHistory(brain, loaded, shouldMergeLive);
       state.recoveredGeneration = conversation;
-    });
+    } finally {
+      if (state.activeDiskRead === activeEntry) state.activeDiskRead = null;
+      resolveActiveRead();
+    }
+  });
   brain.savedConversationLoad = loadWork;
-  brain.saveChain = loadWork.catch(() => undefined);
   return loadWork;
 }
 
@@ -981,8 +996,14 @@ export function saveBrainHistory(
     .catch(() => undefined)
     .then(async () => {
       const state = getRecoveryState(brain);
+      const activeRead = state.activeDiskRead;
+      if (activeRead !== null && activeRead.generation === startConversation) {
+        await activeRead.promise.catch(() => undefined);
+      }
       const replaceNow =
-        replaceAfterTransient || state.replaceAfterTransientGeneration === startConversation;
+        replaceAfterTransient ||
+        (state.replaceAfterTransientGeneration !== null &&
+          state.replaceAfterTransientGeneration === startConversation);
       let payload = initialPayload;
       if (history.hasTransientReadFailure()) {
         let diskText: string | null;

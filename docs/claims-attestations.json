@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-22T16:42:43.861Z",
-  "attestedCommit": "3cf73d2c78c5b987452d3ca8131a7b2f5bb9d53f",
+  "generatedAt": "2026-12-22T16:58:21.876Z",
+  "attestedCommit": "5e6fcf61d70abe5f7c76c7cfa34710a1d2394c8f",
   "tierCounts": {
     "A": 84,
     "B": 99,
@@ -4649,13 +4649,13 @@
       "claimId": "CLM-192",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "3cf73d2c78c5b987452d3ca8131a7b2f5bb9d53f",
-      "attestedAt": "2026-12-22T16:40:28.584Z",
+      "attestedCommit": "5e6fcf61d70abe5f7c76c7cfa34710a1d2394c8f",
+      "attestedAt": "2026-12-22T16:58:21.876Z",
       "rowDigest": "638276ab02a9c1d76930820f0fdaa91ebf3943f715c1248d81c5b939b01486e4",
       "citedFiles": {
         "scripts/verify-release-readiness.mjs": "e4bb7418374d74b8143509540f09558ccb781290b181cd82b2af063acfd8612c",
         "src/core/brain.ts": "9924cf2723e69bca9440d434f335f38ea96f752feea6c37a3f2ac871134c14ce",
-        "src/core/brain/brainSessionAndHistory.ts": "31e1924b2ded54be0f00420e40c09b45c4ce2e811b9845fa883ee1ab8f0be5cc",
+        "src/core/brain/brainSessionAndHistory.ts": "358352ab5f28d3f6ee34f2256df98d542a4e4a101466b2646a223bf13c90b0ad",
         "src/core/brain/brainTaintAndGrants.ts": "20e81086c0332ee6983fd7fd727ccb644e829efb19b82c79e4d009a4d4b536e2",
         "src/core/brain/brainToolHost.ts": "9fb4e6bbe1e4a89aedf881db62b193b90bfabc37d60798db996174f284a786b8",
         "src/core/brain/brainTurnExecuteAndVerifyPhase.ts": "6fd25db5eeb1b765c12c97377913dd999c25eaacd383bb8a58c2363bcffd89c9",
@@ -4679,7 +4679,7 @@
         "tests/selfRepairCodeFixFences.test.ts": "0f58ebe0f4fd0a543f723f51c42f8c45767e84ddb291cf7eb9908335a1c8941d",
         "tests/uiDomSafety.test.ts": "87015bbdafd3700a2b8319ad0b698849fb91c2d376a4e767e5bf67f53c3fc539"
       },
-      "attestationDigest": "bb83149e77ccbfb7b1784a1deb9518e522e7203b04af43fd8f34912f05bb7107"
+      "attestationDigest": "7b080a3481c6381c87ebe2f848f9da643ddebb9e432d6922cd0a8de2df79d67f"
     },
     "CLM-193": {
       "claimId": "CLM-193",
