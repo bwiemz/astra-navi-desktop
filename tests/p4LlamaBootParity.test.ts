@@ -1,6 +1,6 @@
 import { execFile, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -673,9 +673,20 @@ describe("Phase 4 P4-3a: <1.5s Cold-Boot, Zero-Dep toolFunction.ts & Lazy ONNX I
       "src/main/liveSubtitles.ts",
     ];
     for (const rel of fiveOnnxFiles) {
-      const src = readFileSync(join(ROOT, rel), "utf8");
-      expect(src).not.toMatch(/^import\s+(?!type\b)[^;]*?from\s+["']@huggingface\/transformers["']/m);
-      expect(src).not.toMatch(/^import\s+(?!type\b)[^;]*?from\s+["']onnxruntime-node["']/m);
+      const siblingDir = join(ROOT, rel.replace(/\.ts$/, ""));
+      const files = [
+        rel,
+        ...(existsSync(siblingDir)
+          ? readdirSync(siblingDir)
+              .filter((name) => name.endsWith(".ts"))
+              .map((name) => `${rel.replace(/\.ts$/, "")}/${name}`)
+          : []),
+      ];
+      for (const fileRel of files) {
+        const src = readFileSync(join(ROOT, fileRel), "utf8");
+        expect(src, fileRel).not.toMatch(/^import\s+(?!type\b)[^;]*?from\s+["']@huggingface\/transformers["']/m);
+        expect(src, fileRel).not.toMatch(/^import\s+(?!type\b)[^;]*?from\s+["']onnxruntime-node["']/m);
+      }
     }
     expect(readFileSync(join(ROOT, "src/core/transcriber.ts"), "utf8")).not.toContain(
       "./voice/listener.ts",

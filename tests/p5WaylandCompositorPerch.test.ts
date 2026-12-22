@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -1521,8 +1521,15 @@ describe("P5-3a Input-Only Click-Through & Zero-Shell Static Invariants", () => 
     coordinator.dispose();
 
     // Static check: zero BrowserWindow.setShape() and zero shell/CLI spawning in new/modified modules
+    const bridgeDir = join(ROOT, "src/main/waylandCompositorBridge");
+    const bridgeSubmodules = existsSync(bridgeDir)
+      ? readdirSync(bridgeDir)
+          .filter((name) => name.endsWith(".ts"))
+          .map((name) => `src/main/waylandCompositorBridge/${name}`)
+      : [];
     for (const relPath of [
       "src/main/waylandCompositorBridge.ts",
+      ...bridgeSubmodules,
       "src/main/windowPerching.ts",
     ]) {
       const code = readFileSync(join(ROOT, relPath), "utf8")

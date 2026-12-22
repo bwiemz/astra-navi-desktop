@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -406,13 +406,22 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
     expect(fn.description).toBe("Test tool");
     expect(typeof fn.handler).toBe("function");
 
-    const agentToolsSrc = readFileSync(join(REPO_ROOT, "src/core/agentTools.ts"), "utf8");
+    const agentToolsDir = join(REPO_ROOT, "src/core/agentTools");
+    const agentToolsFiles = [
+      join(REPO_ROOT, "src/core/agentTools.ts"),
+      ...(existsSync(agentToolsDir)
+        ? readdirSync(agentToolsDir)
+            .filter((name) => name.endsWith(".ts"))
+            .map((name) => join(agentToolsDir, name))
+        : []),
+    ];
+    const agentToolsSrc = agentToolsFiles.map((file) => readFileSync(file, "utf8")).join("\n");
     const brainSrc = readFileSync(join(REPO_ROOT, "src/core/brain.ts"), "utf8");
     const runtimeSrc = readFileSync(join(REPO_ROOT, "src/daemon/runtime.ts"), "utf8");
 
     expect(agentToolsSrc).toContain('from "./toolFunction.ts"');
     expect(brainSrc).toContain('from "./toolFunction.ts"');
-    // Only `import type` may reference "node-llama-cpp" in agentTools.ts and brain.ts
+    // Only `import type` may reference "node-llama-cpp" in agentTools (facade + submodules) and brain.ts
     for (const src of [agentToolsSrc, brainSrc]) {
       const llamaImports = [
         ...src.matchAll(/^import\s+(?:type\s+)?(?:\{[^}]*\}|[^\n;]+?)\s+from\s+["']node-llama-cpp["'];/gm),
