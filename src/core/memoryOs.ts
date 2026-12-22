@@ -18,6 +18,7 @@ import {
   type SynonymyEdge,
 } from "./hippoRagPpr.ts";
 import { isUntrustedOrLocalOnlyMemory, type Memory, type MemoryStore } from "./memory.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { HerStore } from "./store.ts";
@@ -1924,6 +1925,117 @@ export class MemoryOsStore {
   }
 
   /**
+   * Read-only preview of provenance-hypergraph erasure across ALL 6 tiers using whole-term matching.
+   * Never mutates state or writes to disk.
+   */
+  previewProvenanceSubgraph(
+    rootIds: readonly string[],
+    matchTokens: readonly string[] = [],
+  ): Promise<{
+    nodeCount: number;
+    nodeIds: string[];
+    excerpts: Array<{ id: string; snippet: string }>;
+  }> {
+    return this.runSerialized(async () => {
+      const state = await this.ensureLoadedInternal();
+      const matcher = compileErasureTokenMatcher(matchTokens);
+      const tokenHits = new Set<string>();
+      const excerptById = new Map<string, string>();
+      const recordExcerpt = (id: string, text: string): void => {
+        if (!excerptById.has(id)) {
+          excerptById.set(id, withoutSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 120));
+        }
+      };
+      const containsToken = (text: string): boolean => matcher.matches(text);
+
+      for (const f of state.coreWorking.facts) {
+        if (containsToken(`${f.key} ${f.value}`)) {
+          tokenHits.add(f.id);
+          recordExcerpt(f.id, `${f.key}: ${f.value}`);
+        }
+      }
+      for (const s of state.coreWorking.scratchpad) {
+        if (containsToken(s.text)) {
+          tokenHits.add(s.id);
+          recordExcerpt(s.id, s.text);
+        }
+      }
+      for (const e of state.episodicEvents) {
+        if (containsToken(`${e.entity} ${e.attribute} ${e.value} ${e.summary} ${e.tags.join(" ")}`)) {
+          tokenHits.add(e.id);
+          recordExcerpt(e.id, e.summary || `${e.entity}.${e.attribute}=${e.value}`);
+        }
+      }
+      for (const n of state.semanticNotes) {
+        if (containsToken(`${n.title} ${n.content} ${n.keywords.join(" ")} ${n.tags.join(" ")}`)) {
+          tokenHits.add(n.id);
+          recordExcerpt(n.id, `${n.title}: ${n.content}`);
+        }
+      }
+      for (const sk of state.proceduralSkills) {
+        if (containsToken(`${sk.name} ${sk.description} ${sk.steps.join(" ")} ${sk.tags.join(" ")}`)) {
+          tokenHits.add(sk.id);
+          recordExcerpt(sk.id, sk.name);
+        }
+      }
+      for (const r of state.resourceArtifacts) {
+        if (containsToken(`${r.title} ${r.summary} ${r.uriOrPath} ${r.tags.join(" ")}`)) {
+          tokenHits.add(r.id);
+          recordExcerpt(r.id, `${r.title} (${r.uriOrPath})`);
+        }
+      }
+      if (matcher.tokens.length > 0 && state.compartmentVault.entries.length > 0) {
+        const compMap = new Map(
+          state.compartmentVault.compartments.map((c) => [c.compartmentId, c]),
+        );
+        for (const v of state.compartmentVault.entries) {
+          if (containsToken(`${v.entryId} ${v.compartmentId} ${v.label} ${v.tags.join(" ")}`)) {
+            tokenHits.add(v.entryId);
+            recordExcerpt(v.entryId, v.label);
+            continue;
+          }
+          const comp = compMap.get(v.compartmentId);
+          if (comp && comp.epoch === v.epoch) {
+            try {
+              const plain = this.decryptVaultEntryInternal<unknown>(state, comp, v);
+              if (containsToken(JSON.stringify(plain))) {
+                tokenHits.add(v.entryId);
+                recordExcerpt(v.entryId, v.label);
+              }
+            } catch {
+              // Unopenable/shredded vault entry cannot be decrypted; leave to compartment shred.
+            }
+          }
+        }
+      }
+
+      const seedRoots = [...new Set([...rootIds.map((r) => r.trim()).filter(Boolean), ...tokenHits])];
+      const descendants = this.computeProvenanceClosureInternal(state, seedRoots);
+      const dropSet = new Set<string>([...seedRoots, ...descendants]);
+      const matchedIds: string[] = [];
+      const excerpts: Array<{ id: string; snippet: string }> = [];
+      const checkNode = (id: string, text: string): void => {
+        if (!dropSet.has(id)) return;
+        matchedIds.push(id);
+        if (excerpts.length < 5) {
+          excerpts.push({
+            id,
+            snippet: excerptById.get(id) ?? withoutSecrets(text.replace(/\s+/g, " ").trim()).slice(0, 120),
+          });
+        }
+      };
+      for (const f of state.coreWorking.facts) checkNode(f.id, `${f.key}: ${f.value}`);
+      for (const s of state.coreWorking.scratchpad) checkNode(s.id, s.text);
+      for (const e of state.episodicEvents) checkNode(e.id, e.summary || `${e.entity}.${e.attribute}=${e.value}`);
+      for (const n of state.semanticNotes) checkNode(n.id, `${n.title}: ${n.content}`);
+      for (const sk of state.proceduralSkills) checkNode(sk.id, sk.name);
+      for (const r of state.resourceArtifacts) checkNode(r.id, `${r.title} (${r.uriOrPath})`);
+      for (const v of state.compartmentVault.entries) checkNode(v.entryId, v.label);
+      return { nodeCount: matchedIds.length, nodeIds: matchedIds, excerpts };
+    });
+  }
+
+  /**
    * Purges `rootIds` AND every transitive provenance-hypergraph descendant across ALL 6 tiers,
    * removing dangling semantic cross-links & provenance references and persisting durably.
    */
@@ -1933,15 +2045,10 @@ export class MemoryOsStore {
   ): Promise<ProvenanceSubgraphPurgeResult> {
     return this.runSerialized(async () => {
       const state = await this.ensureLoadedInternal();
-      const loweredTokens = matchTokens
-        .map((t) => t.trim().toLowerCase())
-        .filter((t) => t.length >= 3);
+      const matcher = compileErasureTokenMatcher(matchTokens);
+      const loweredTokens = matcher.tokens;
       const tokenHits = new Set<string>();
-      const containsToken = (text: string): boolean => {
-        if (loweredTokens.length === 0) return false;
-        const hay = text.toLowerCase();
-        return loweredTokens.some((tok) => hay.includes(tok));
-      };
+      const containsToken = (text: string): boolean => matcher.matches(text);
 
       // Also seed BFS with any node across Tiers 1-5 matching explicit matchTokens.
       for (const f of state.coreWorking.facts) {

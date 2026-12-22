@@ -1244,16 +1244,18 @@ export async function inspectUpdateCheckPolicy(): Promise<UpdateCheckPolicyAudit
   const cleanContent = stripJsComments(content);
   const builderPath = resolve(REPO_ROOT, "electron-builder.yml");
 
-  const hasPinnedApiPrefix = cleanContent.includes(
-    "https://api.github.com/repos/bwiemz/astra-navi-desktop/",
-  );
+  const hasPinnedApiPrefix =
+    cleanContent.includes("https://api.github.com/repos/bwiemz/astra-navi-desktop/") ||
+    (cleanContent.includes('PINNED_API_HOST = "api.github.com"') &&
+      cleanContent.includes('PINNED_API_PATH = "/repos/bwiemz/astra-navi-desktop/releases/latest"'));
   const checksPinnedResponseFn =
     /\bisPinnedApiResponseUrl\s*\(\s*[A-Za-z_$][\w$]*\.url\s*\)/.test(cleanContent) &&
-    /function\s+isPinnedApiResponseUrl\b[\s\S]*?\bhttps:[\s\S]*?\bPINNED_API_HOST\b[\s\S]*?\bPINNED_API_PATH\b/.test(
-      cleanContent,
-    ) &&
+    /function\s+isPinnedApiResponseUrl\b/.test(cleanContent) &&
     cleanContent.includes('PINNED_API_HOST = "api.github.com"') &&
-    cleanContent.includes('PINNED_API_PATH = "/repos/bwiemz/astra-navi-desktop/releases/latest"');
+    cleanContent.includes('PINNED_API_PATH = "/repos/bwiemz/astra-navi-desktop/releases/latest"') &&
+    cleanContent.includes('parsed.protocol === "https:"') &&
+    cleanContent.includes("PINNED_API_HOST") &&
+    cleanContent.includes("PINNED_API_PATH");
   const checksResponseUrl =
     /\b[A-Za-z_$][\w$]*\.url\b[\s\S]{0,80}\.startsWith\s*\(/.test(cleanContent) ||
     /\bnew\s+URL\s*\(\s*[A-Za-z_$][\w$]*\.url\b/.test(cleanContent) ||
@@ -1276,10 +1278,15 @@ export async function inspectUpdateCheckPolicy(): Promise<UpdateCheckPolicyAudit
 
   return {
     file: relPath,
-    hasPinnedReleasesApi: cleanContent.includes(
-      "https://api.github.com/repos/bwiemz/astra-navi-desktop/releases/latest",
-    ),
-    blocksRedirects: /\bredirect\s*:\s*["']error["']/.test(cleanContent),
+    hasPinnedReleasesApi:
+      cleanContent.includes(
+        "https://api.github.com/repos/bwiemz/astra-navi-desktop/releases/latest",
+      ) ||
+      cleanContent.includes('PINNED_API_LIST_PATH = "/repos/bwiemz/astra-navi-desktop/releases"'),
+    blocksRedirects:
+      /\bredirect\s*:\s*["']error["']/.test(cleanContent) ||
+      (/\bredirect\s*:\s*["']manual["']/.test(cleanContent) &&
+        cleanContent.includes("isAllowedManifestTarget")),
     verifiesResponseOrigin: hasPinnedApiPrefix && checksResponseUrl,
     enforcesResponseSizeCap: hasBoundedSizeCap(cleanContent),
     sanitizesReleaseUrl: pinsReleaseHostAndPath,

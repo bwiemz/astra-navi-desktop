@@ -293,6 +293,7 @@ interface SnapshotUndoManagerLike {
     workspace?: string;
     allowPrivate?: boolean;
   }): Promise<{ snapshotId: string; backend: string }>;
+  recordPostChange(snapshotId: string): Promise<unknown>;
   undo(snapshotId: string): Promise<{
     ok: boolean;
     snapshotId: string;
@@ -977,6 +978,7 @@ describe("R6 Trust & Safety — Tier 1 Feature Coverage (F6.1–F6.5)", () => {
         reason: "Before edit",
       });
       await writeFile(targetFile, "mutated-content\n", "utf8");
+      await mgr.recordPostChange(snap.snapshotId);
       const undone = await mgr.undo(snap.snapshotId);
       expect(undone.ok).toBe(true);
       expect(undone.restoredPaths).toContain(targetFile);
@@ -1002,6 +1004,7 @@ describe("R6 Trust & Safety — Tier 1 Feature Coverage (F6.1–F6.5)", () => {
         reason: "Seed pre-change snapshot for safety.undo RPC",
       });
       await writeFile(targetFile, "corrupted\n", "utf8");
+      await mgr.recordPostChange(snap.snapshotId);
 
       const { daemon, client } = await startSafetyDaemon(sb, { snapshotUndo: mgr });
       const res = await callSafetyRpc<{ ok: boolean; restoredPaths: string[] }>(

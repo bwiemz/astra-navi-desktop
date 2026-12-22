@@ -382,6 +382,7 @@ interface SnapshotUndoManagerLike {
     workspace?: string;
     allowPrivate?: boolean;
   }): Promise<{ snapshotId: string; backend: string }>;
+  recordPostChange(snapshotId: string): Promise<unknown>;
   undo(snapshotId: string): Promise<{
     ok: boolean;
     snapshotId: string;
@@ -1696,6 +1697,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
     await writeFile(fileNew, "extra-created", "utf8");
     const { unlink } = await import("node:fs/promises");
     await unlink(fileB);
+    await snapMgr.recordPostChange(snap.snapshotId);
 
     const undoRes = await snapMgr.undo(snap.snapshotId);
     expect(undoRes.ok).toBe(true);
@@ -1777,6 +1779,7 @@ describe("EM5 Tier 3 — Cross-Feature Pairwise Core (C01–C20)", () => {
       reason: "c12 test",
     });
     await writeFile(target, "changed", "utf8");
+    await snapMgr.recordPostChange(snap.snapshotId);
 
     const undoRes = await client.call<{ ok: boolean; restoredPaths: string[] }>("safety.undo", {
       snapshotId: snap.snapshotId,

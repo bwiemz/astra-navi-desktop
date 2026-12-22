@@ -1287,6 +1287,37 @@ export interface DesktopLayout {
   /** The size of the whole desktop, all screens together. */
   width: number;
   height: number;
+  /** Optional virtual-desktop origin (may be negative on multi-monitor setups; defaults to 0). */
+  originX?: number;
+  originY?: number;
+}
+
+/** Converts desktop pixel coordinates to normalized `[0..1]` virtual-desktop coordinates, honoring multi-monitor origins. */
+export function screenPointToNormalized(
+  px: number,
+  py: number,
+  layout: Pick<DesktopLayout, "width" | "height" | "originX" | "originY">,
+): { normX: number; normY: number } {
+  const ox = typeof layout.originX === "number" && Number.isFinite(layout.originX) ? layout.originX : 0;
+  const oy = typeof layout.originY === "number" && Number.isFinite(layout.originY) ? layout.originY : 0;
+  return {
+    normX: (px - ox) / layout.width,
+    normY: (py - oy) / layout.height,
+  };
+}
+
+/** Converts normalized `[0..1]` virtual-desktop coordinates back into desktop pixel coordinates, honoring multi-monitor origins. */
+export function normalizedToScreenPoint(
+  normX: number,
+  normY: number,
+  layout: Pick<DesktopLayout, "width" | "height" | "originX" | "originY">,
+): { screenX: number; screenY: number } {
+  const ox = typeof layout.originX === "number" && Number.isFinite(layout.originX) ? layout.originX : 0;
+  const oy = typeof layout.originY === "number" && Number.isFinite(layout.originY) ? layout.originY : 0;
+  return {
+    screenX: ox + normX * layout.width,
+    screenY: oy + normY * layout.height,
+  };
 }
 
 const LIST_DETAIL = `

@@ -11,6 +11,7 @@ import type { HybridPipelineRequest } from "../../core/hybridPipeline.ts";
 import type { LlamaRpcDistributedFabric } from "../../core/llamaRpcTunnel.ts";
 import type { ManagedLlamaServerBackend } from "../../core/llamaServerBackend.ts";
 import { validateLocalMlxUrl } from "../../core/mlxEngine.ts";
+import type { ConfiguredNpuSentinelClientOptions } from "../../core/npuSentinelSidecar.ts";
 import type { OfflineState } from "../../core/offlineCoordinator.ts";
 import type { EffectiveInferenceLocality, OpenAiServerPreset } from "../../core/openaiBackend.ts";
 import { validateProviderEndpointUrl } from "../../core/providers/index.ts";
@@ -636,5 +637,22 @@ export function buildCloudCascadeRpcHandlers(
       fabric: getDistributedFabric()?.status() ?? null,
       sentinelPlane: deps.getResourceGovernor()?.getSentinelPlaneSnapshot() ?? null,
     }),
+    "sentinel.attachSidecar": async (params) => {
+      const governor = deps.getResourceGovernor();
+      if (!governor) {
+        throw new Error("ResourceGovernor is not initialized.");
+      }
+      const config = params["config"] as ConfiguredNpuSentinelClientOptions | undefined;
+      if (!config || typeof config !== "object") {
+        throw new Error("sentinel.attachSidecar requires a config object.");
+      }
+      const options =
+        params["options"] && typeof params["options"] === "object"
+          ? (params["options"] as Parameters<
+              typeof governor.tier1Sentinel.attachConfiguredSidecar
+            >[1])
+          : undefined;
+      return governor.tier1Sentinel.attachConfiguredSidecar(config, options);
+    },
   };
 }

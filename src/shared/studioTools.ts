@@ -265,9 +265,9 @@ export const EXPERIMENTAL_OPTION_DESCRIPTIONS: Record<
   },
   pushEvents: {
     title: "Instant Push Event Bus",
-    summary: "Reacts immediately to local file changes, Home Assistant MQTT alerts, or webhooks.",
+    summary: "Local file watchers, Home Assistant MQTT alerts, and webhook push triggers are not wired in this build yet.",
     riskTier: "medium",
-    wiredToRuntime: true,
+    wiredToRuntime: false,
   },
   hardwareTelemetry: {
     title: "Hardware Health Telemetry",
@@ -295,7 +295,7 @@ export const EXPERIMENTAL_OPTION_DESCRIPTIONS: Record<
   },
   microSandbox: {
     title: "Micro-Sandbox Execution",
-    summary: "Enforces fail-closed rootless bubblewrap isolation for run_command calls (refuses if unavailable).",
+    summary: "Enforces fail-closed rootless bubblewrap isolation for run_command calls (Linux with rootless bubblewrap only).",
     riskTier: "medium",
     wiredToRuntime: true,
   },

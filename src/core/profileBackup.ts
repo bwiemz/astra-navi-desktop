@@ -31,6 +31,7 @@ import {
   KEY_SLOTS_FILE,
   KeyUnavailableError,
   isSelfCheckedSealedFile,
+  NON_ESSENTIAL_RECOVERABLE_SEALED_FILES,
   SELF_CHECKED_SEALED_FILES,
   selfCheckedFileNotice,
   withExclusiveLockFile,
@@ -45,6 +46,7 @@ import {
 } from "./keyRecovery.ts";
 import { CONFIG_SECRETS_FILE } from "./configSecrets.ts";
 import { CLOUD_PROFILE_CARD_SEALED_FILE } from "./cloudProfileCard.ts";
+import { COMMITMENTS_SEALED_FILE } from "./commitments.ts";
 import { COMMUNITY_PUBLISHER_KEYS_FILE } from "./communityPublisherKeys.ts";
 import { COMPANION_STATE_SEALED_FILE } from "./companionState.ts";
 import { DAILY_RITUALS_SEALED_FILE } from "./dailyRituals.ts";
@@ -154,8 +156,9 @@ export {
 
 export const PROFILE_BACKUP_MAGIC = "ASTRANAVI_PROFILE_V1";
 export const PROFILE_BACKUP_ENC_MAGIC = "ASTRANAVI_PROFILE_ENC_V1";
-export const MAX_ARCHIVE_COMPRESSED_BYTES = 64 * 1024 * 1024;
+export const MAX_ARCHIVE_COMPRESSED_BYTES = 200 * 1024 * 1024;
 export const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
+export const MAX_ARCHIVE_ENVELOPE_JSON_BYTES = 256 * 1024 * 1024;
 export const MAX_SINGLE_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
@@ -229,6 +232,7 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   new RegExp(`^${MEMORY_OS_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${PROJECT_KNOWLEDGE_GRAPH_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${CONCIERGE_SDJWT_VAULT_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  new RegExp(`^${COMMITMENTS_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 export function isPatternStateFile(name: string): boolean {
@@ -274,7 +278,23 @@ export interface ProfileBackupCryptoOptions {
     keyring: KeyringSecretBackend;
     secretBackend?: LocalSecretBackendProbe;
   };
+  /** Test seam invoked after each restored file is atomically written so crash recovery can be exercised. */
+  onAfterWriteRestoredFileForTest?: (name: string) => void | Promise<void>;
 }
+
+export const RESTORE_JOURNAL_FILE = "restore-in-progress.json";
+
+const RestoreJournalSchema = z.object({
+  version: z.literal(1),
+  snapshotDirName: z.string().regex(/^r-[0-9a-f]{32}$/),
+  sealedCopies: z.boolean(),
+  hadFiles: z.array(z.string()),
+  staleSealedFiles: z.array(z.string()).default([]),
+  staleUnopenedFiles: z.array(z.string()).default([]),
+  restoreNames: z.array(z.string()),
+  staleUnderDataKey: z.array(z.string()),
+});
+type RestoreJournal = z.infer<typeof RestoreJournalSchema>;
 
 export const PROFILE_STATE_FILES = [
   "config.json",
@@ -1020,10 +1040,15 @@ export async function exportProfileBackup(
     // reset; re-sealing it for the backup would fail the whole export, so it is left out.
     if (
       options.encryptedStore &&
-      isSelfCheckedSealedFile(name) &&
+      (isSelfCheckedSealedFile(name) || NON_ESSENTIAL_RECOVERABLE_SEALED_FILES.has(name)) &&
       !opensWith(options.encryptedStore, raw, name)
     ) {
-      skipped.push({ name, why: selfCheckedFileNotice(name, "left out") });
+      skipped.push({
+        name,
+        why: isSelfCheckedSealedFile(name)
+          ? selfCheckedFileNotice(name, "left out")
+          : `"${name}" was damaged and could not be opened, so it was left out of this backup.`,
+      });
       continue;
     }
     // Reply records and step outputs go in while there is room; past the archive's limit the
@@ -1049,6 +1074,19 @@ export async function exportProfileBackup(
       bytes: raw.length,
       dataBase64: raw.toString("base64"),
     });
+  }
+
+  if (options.encryptedStore) {
+    const packedNames = new Set(packed.map((entry) => entry.name));
+    const skippedNames = new Set(skipped.map((entry) => entry.name));
+    for (const damagedName of options.encryptedStore.getDamagedNonEssentialFiles()) {
+      if (packedNames.has(damagedName) || skippedNames.has(damagedName)) continue;
+      skipped.push({
+        name: damagedName,
+        why: `"${damagedName}" was damaged and set aside, so it was left out of this backup.`,
+      });
+      skippedNames.add(damagedName);
+    }
   }
 
   if (options.encryptedStore) {
@@ -1115,10 +1153,29 @@ export async function exportProfileBackup(
     files: packed,
   };
   const jsonText = encryptBackupJson(JSON.stringify(payload), passphrase);
+  if (Buffer.byteLength(jsonText, "utf8") > MAX_ARCHIVE_ENVELOPE_JSON_BYTES) {
+    throw new Error(
+      `Exported profile envelope exceeds ${MAX_ARCHIVE_ENVELOPE_JSON_BYTES} byte safety limit.`,
+    );
+  }
   const compressed = gzipSync(Buffer.from(jsonText, "utf8"), { level: 6 });
+  if (compressed.byteLength > MAX_ARCHIVE_COMPRESSED_BYTES) {
+    throw new Error(
+      `Exported compressed profile archive exceeds ${MAX_ARCHIVE_COMPRESSED_BYTES} byte safety limit.`,
+    );
+  }
 
   await mkdir(dirname(archivePath), { recursive: true, mode: 0o700 });
   await writeAtomicPrivate(archivePath, compressed);
+  try {
+    await inspectProfileBackup(archivePath, { passphrase });
+  } catch (error) {
+    await rm(archivePath, { force: true }).catch(() => undefined);
+    throw new Error(
+      `Exported profile archive failed round-trip integrity check and was removed: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
 
   return {
     version: 1,
@@ -1158,11 +1215,19 @@ function parseAndVerifyArchive(
   }
   let plain: Buffer;
   try {
-    plain = gunzipSync(rawGzip, { maxOutputLength: MAX_ARCHIVE_UNCOMPRESSED_BYTES });
+    plain = gunzipSync(rawGzip, { maxOutputLength: MAX_ARCHIVE_ENVELOPE_JSON_BYTES });
   } catch (error) {
     throw new Error(
       `Invalid profile archive: could not decompress cleanly (${error instanceof Error ? error.message : String(error)}).`,
       { cause: error },
+    );
+  }
+  if (
+    plain.byteLength > 32 * 1024 * 1024 &&
+    plain.byteLength / Math.max(1, rawGzip.byteLength) > 100
+  ) {
+    throw new Error(
+      "Invalid profile archive: decompression ratio exceeded safety limit (possible decompression bomb).",
     );
   }
   let rawJson: unknown;
@@ -1866,6 +1931,9 @@ export async function importProfileBackup(
   const notRestored = plainFilesBesideTheirSealedForm(parsedArchive.decodedFiles);
   const decodedFiles = parsedArchive.decodedFiles.filter((file) => !notRestored.includes(file));
 
+  await recoverInterruptedProfileRestore(targetDataDir, {
+    encryptedStore: options.targetEncryptedStore ?? null,
+  });
   await preflightRestoreTargetDir(
     targetDataDir,
     decodedFiles,
@@ -1935,6 +2003,9 @@ export async function importProfileBackup(
   const movedToSnapshot: { name: string; from: string; to: string }[] = [];
   /** The snapshot folder, once it holds a copy of anything. */
   let copiesKeptIn: string | null = null;
+  let journalPath: string | null = null;
+  let journalDir: string | null = null;
+  let hadSavedCopies = false;
 
   try {
     await assertNotSymlinkIfExists(targetDataDir, "target data directory");
@@ -2004,9 +2075,61 @@ export async function importProfileBackup(
           await writeAtomicPrivate(join(snapshotDir, name), bytes);
         }
         originals.set(name, bytes);
+        hadSavedCopies = true;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
+    }
+
+    // Snapshot stale files BEFORE writing any restored file so a crash mid-restore can roll back
+    // every overwritten AND stale file cleanly using the recovery journal.
+    const staleSealedFiles: string[] = [];
+    const staleUnopenedFiles: string[] = [];
+    const staleUnderDataKey: string[] = [];
+    const staleToRemoveAfterWrite: string[] = [];
+    const staleToMoveAfterWrite: { name: string; from: string; to: string }[] = [];
+    for (const name of stale) {
+      const from = resolve(realTargetDir, name);
+      await assertNotSymlinkIfExists(from, "stale state file");
+      if (originals.has(name)) {
+        staleToRemoveAfterWrite.push(name);
+        continue;
+      }
+      if (sealWith && (await lstat(from)).size <= MAX_SINGLE_FILE_BYTES) {
+        if (!snapshotCreated) {
+          await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
+          snapshotCreated = true;
+          copiesKeptIn = snapshotDir;
+        }
+        const sealedBytes = await readRegularFileBounded(
+          from,
+          MAX_SINGLE_FILE_BYTES,
+          "stale state file",
+        );
+        copySealer ??= localCopySealer(sealWith, PRE_RESTORE_PURPOSE, backupsRoot);
+        const opened = opensAs(sealWith, sealedBytes, name);
+        if (
+          opened === null &&
+          (isSelfCheckedSealedFile(name) || NON_ESSENTIAL_RECOVERABLE_SEALED_FILES.has(name))
+        ) {
+          await writeSealedPreRestoreCopy(copySealer, snapshotDir, `${name}.unopened`, sealedBytes);
+          staleUnopenedFiles.push(name);
+          notes.push(
+            `"${name}" did not open with your key (damaged, or set aside by a key change); it was kept as it was among the copies the restore made.`,
+          );
+        } else {
+          const bytes = opened ?? sealWith.unseal(sealedBytes.toString("utf8"), name);
+          await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
+          staleSealedFiles.push(name);
+        }
+        originals.set(name, sealedBytes);
+        hadSavedCopies = true;
+        staleToRemoveAfterWrite.push(name);
+        continue;
+      }
+      const to = join(snapshotDir, sealWith ? `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}` : name);
+      staleUnderDataKey.push(name);
+      staleToMoveAfterWrite.push({ name, from, to });
     }
 
     // Validate all destination paths and symlink safety before writing any target file.
@@ -2018,6 +2141,31 @@ export async function importProfileBackup(
       await assertNotSymlinkIfExists(dest, "restore destination");
     }
 
+    // Write the durable recovery journal before mutating any file in targetDataDir.
+    const restoreNames = [
+      ...new Set([
+        ...decodedFiles.map((file) => file.name),
+        ...(recordSealer ? [SEALED_SINCE_FILE] : []),
+      ]),
+    ];
+    if (!snapshotCreated) {
+      await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
+      snapshotCreated = true;
+    }
+    journalDir = backupsRoot;
+    journalPath = join(backupsRoot, RESTORE_JOURNAL_FILE);
+    const journal: RestoreJournal = {
+      version: 1,
+      snapshotDirName: basename(snapshotDir),
+      sealedCopies: Boolean(sealWith),
+      hadFiles: [...originals.keys()],
+      staleSealedFiles,
+      staleUnopenedFiles,
+      restoreNames,
+      staleUnderDataKey,
+    };
+    await writeAtomicPrivate(journalPath, Buffer.from(JSON.stringify(journal, null, 2), "utf8"));
+
     const restoredFiles: string[] = [];
     for (const file of decodedFiles) {
       const dest = resolve(realTargetDir, file.name);
@@ -2027,6 +2175,7 @@ export async function importProfileBackup(
         await writeAtomicPrivate(dest, file.bytes);
       }
       committedNames.push(file.name);
+      await options.onAfterWriteRestoredFileForTest?.(file.name);
       // The record of imported skills, when the backup held none, was kept rather than restored.
       if (!(recordKeptOnly && file.name === IMPORTED_SKILL_RECORD_FILE)) {
         restoredFiles.push(file.name);
@@ -2034,76 +2183,29 @@ export async function importProfileBackup(
     }
 
     // A backup that holds both forms of her notes: the sealed one is the one that counts.
-    // (A legacy memory.json of the old profile that the backup does not hold goes with the
-    // other stale files below, where a failure puts it back.)
     const restoredSet = new Set(restoredFiles);
     if (restoredSet.has("memory.enc") && restoredSet.has("memory.json")) {
       const legacyMemoryPath = resolve(realTargetDir, "memory.json");
       await assertNotSymlinkIfExists(legacyMemoryPath, "stale legacy memory file");
       await rm(legacyMemoryPath, { force: true });
     }
-    // The settings and the exclusion rules each have two names: sealed now (config.enc,
-    // exclusions.enc), readable in an older version's backup (config.json with
-    // config-secrets.enc, exclusions.json). The form that was not restored is a state file
-    // the backup does not hold, so it goes with the stale files below; left in place it would
-    // be read in place of, or laid over, what was restored.
 
-    // What is left of the profile that was here goes: the SQLite side files of a her.db that
-    // was replaced or is gone, and every state file the backup does not hold. Each already
-    // has a copy in the snapshot, or is kept there now.
-    for (const name of stale) {
+    // Remove/move stale files now that every restored file is in place.
+    for (const name of staleToRemoveAfterWrite) {
       const from = resolve(realTargetDir, name);
       await assertNotSymlinkIfExists(from, "stale state file");
-      if (originals.has(name)) {
-        removedNames.push(name);
-        await rm(from, { force: true });
-        continue;
-      }
-      if (!snapshotCreated) {
-        await mkdir(snapshotDir, { recursive: true, mode: 0o700 });
-        snapshotCreated = true;
-        copiesKeptIn = snapshotDir;
-      }
-      // One of her sealed files: kept as a copy like the others, under the copies' own key,
-      // which a change of her data key leaves alone (it never looks in this folder). Opened
-      // first with her key, sealed, read back, and only then removed (`originals` puts it
-      // back if the restore fails).
-      if (sealWith && (await lstat(from)).size <= MAX_SINGLE_FILE_BYTES) {
-        const sealedBytes = await readRegularFileBounded(
-          from,
-          MAX_SINGLE_FILE_BYTES,
-          "stale state file",
-        );
-        copySealer ??= localCopySealer(sealWith, PRE_RESTORE_PURPOSE, backupsRoot);
-        const opened = opensAs(sealWith, sealedBytes, name);
-        if (opened === null && isSelfCheckedSealedFile(name)) {
-          // One whose owner reads around it when it does not open (a damaged segment of her
-          // reply records, or the note a key change left in its place): kept as it is,
-          // unopened, under a name that says so. It stops neither her start nor this restore.
-          await writeSealedPreRestoreCopy(copySealer, snapshotDir, `${name}.unopened`, sealedBytes);
-          notes.push(
-            `"${name}" did not open with your key (damaged, or set aside by a key change); it was kept as it was among the copies the restore made.`,
-          );
-        } else {
-          const bytes = opened ?? sealWith.unseal(sealedBytes.toString("utf8"), name);
-          await writeSealedPreRestoreCopy(copySealer, snapshotDir, name, bytes);
-        }
-        originals.set(name, sealedBytes);
-        removedNames.push(name);
-        await rm(from, { force: true });
-        continue;
-      }
-      // Too large to hold here (or no store to seal with, in a test rig): moved as it is. With
-      // a store it is named so, and the next start makes it a copy while her key opens it.
-      const to = join(snapshotDir, sealWith ? `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}` : name);
-      await rename(from, to);
-      movedToSnapshot.push({ name, from, to });
+      removedNames.push(name);
+      await rm(from, { force: true });
+    }
+    for (const move of staleToMoveAfterWrite) {
+      await assertNotSymlinkIfExists(move.from, "stale state file");
+      await rename(move.from, move.to);
+      movedToSnapshot.push(move);
+      copiesKeptIn = snapshotDir;
+      hadSavedCopies = true;
     }
 
-    // An older version's backup holds plain files (its settings, notes, lists, a her.db from
-    // before its rows were sealed): restored at the user's word from a backup sealed with its
-    // passphrase, they are noted as hers, so the next start brings each in once. A plain file
-    // is never otherwise taken for hers. (A sealed her.db noted so changes nothing.)
+    // An older version's backup holds plain files: note them as hers once restored.
     if (recordSealer) {
       const note = sealedSinceNoteWithRestored(
         recordSealer,
@@ -2114,9 +2216,18 @@ export async function importProfileBackup(
       if (note !== null) await writeAtomicPrivate(join(realTargetDir, SEALED_SINCE_FILE), note);
     }
 
+    // Commit point: delete the recovery journal; clean up an empty snapshot folder if nothing was saved.
+    await rm(journalPath, { force: true });
+    journalPath = null;
+    if (!hadSavedCopies) {
+      await rmdir(snapshotDir).catch(() => undefined);
+      await rmdir(backupsRoot).catch(() => undefined);
+      snapshotCreated = false;
+    }
+
     return {
       restoredFiles,
-      backupSnapshotDir: snapshotCreated ? snapshotDir : null,
+      backupSnapshotDir: snapshotCreated && hadSavedCopies ? snapshotDir : null,
       exportedAt: summary.exportedAt,
       removedFiles: [...removedNames, ...movedToSnapshot.map((moved) => moved.name)]
         .filter((name) => !SQLITE_SIDECARS.some((sidecar) => sidecar === name))
@@ -2223,9 +2334,143 @@ export async function importProfileBackup(
       // reason. (One that was there came back from the set-aside folder over it.)
       await rm(join(realTargetDir, SNAPSHOT_UPGRADE_FILE), { force: true }).catch(() => undefined);
     }
+    if (notPutBack.size === 0 && journalPath) {
+      await rm(journalPath, { force: true }).catch(() => undefined);
+      if (!hadSavedCopies && journalDir) {
+        await rmdir(journalDir).catch(() => undefined);
+        await rmdir(dirname(journalDir)).catch(() => undefined);
+      }
+    }
     if (notPutBack.size > 0) {
       throw new ProfileRestoreRollbackError(error, [...notPutBack].sort(), copiesIn);
     }
     throw error;
   }
+}
+
+/**
+ * Rolls back any profile restore interrupted mid-flight (leaving `restore-in-progress.json`
+ * inside `pre-restore-backups/`). Safe to run on every daemon start and before any new restore.
+ */
+export async function recoverInterruptedProfileRestore(
+  targetDataDir: string,
+  options: { encryptedStore?: EncryptedStore | null } = {},
+): Promise<{ recovered: boolean; restoredFiles: string[]; removedFiles: string[] }> {
+  const backupsRoot = join(resolve(targetDataDir), PRE_RESTORE_BACKUPS_DIR);
+  const journalPath = join(backupsRoot, RESTORE_JOURNAL_FILE);
+  let rawJournal: Buffer;
+  try {
+    const rootStat = await lstat(backupsRoot);
+    if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+      return { recovered: false, restoredFiles: [], removedFiles: [] };
+    }
+    rawJournal = await readRegularFileBounded(journalPath, MAX_SINGLE_FILE_BYTES, "restore journal");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { recovered: false, restoredFiles: [], removedFiles: [] };
+    }
+    throw error;
+  }
+
+  let realTargetDir: string;
+  const restoredFiles: string[] = [];
+  const removedFiles: string[] = [];
+  let recoveredAny = false;
+
+  try {
+    realTargetDir = await realpath(targetDataDir);
+    const parsedTop = RestoreJournalSchema.safeParse(JSON.parse(rawJournal.toString("utf8")));
+    if (!parsedTop.success) {
+      throw new Error("Refused malformed restore recovery journal.");
+    }
+    const entries = [parsedTop.data.snapshotDirName];
+
+    for (const dirName of entries) {
+      if (!/^r-[0-9a-f]{32}$/.test(dirName)) continue;
+      const snapshotDir = join(backupsRoot, dirName);
+      const dirStat = await lstat(snapshotDir).catch(() => null);
+      if (!dirStat?.isDirectory() || dirStat.isSymbolicLink()) {
+        throw new Error(`Invalid restore snapshot directory for journal: "${dirName}".`);
+      }
+      const parsed = parsedTop;
+      if (!parsed.success || parsed.data.snapshotDirName !== dirName) {
+        throw new Error(`Refused malformed restore recovery journal in "${dirName}".`);
+      }
+      const journal = parsed.data;
+      if (journal.sealedCopies && !options.encryptedStore) {
+        // Wait until the vault unlocks before rolling back sealed pre-restore copies.
+        return { recovered: false, restoredFiles, removedFiles };
+      }
+      const enc = options.encryptedStore ?? null;
+      const staleSealedSet = new Set(journal.staleSealedFiles);
+      const staleUnopenedSet = new Set(journal.staleUnopenedFiles);
+      const hadSet = new Set(journal.hadFiles);
+
+      for (const name of journal.staleUnderDataKey) {
+        const dest = resolve(realTargetDir, name);
+        if (!isInside(dest, realTargetDir)) {
+          throw new Error(`Unsafe restore rollback path "${name}".`);
+        }
+        const from = join(
+          snapshotDir,
+          journal.sealedCopies ? `${name}${PRE_RESTORE_UNDER_DATA_KEY_SUFFIX}` : name,
+        );
+        const fromStat = await lstat(from).catch(() => null);
+        if (fromStat?.isFile() && !fromStat.isSymbolicLink()) {
+          await assertNotSymlinkIfExists(dest, "restore rollback destination");
+          await rename(from, dest);
+          restoredFiles.push(name);
+        }
+      }
+
+      for (const name of journal.hadFiles) {
+        const dest = resolve(realTargetDir, name);
+        if (!isInside(dest, realTargetDir)) {
+          throw new Error(`Unsafe restore rollback path "${name}".`);
+        }
+        await assertNotSymlinkIfExists(dest, "restore rollback destination");
+        let bytes: Buffer;
+        if (journal.sealedCopies && enc) {
+          const copyName = staleUnopenedSet.has(name) ? `${name}.unopened` : name;
+          const opened = await readPreRestoreBackupFile(enc, snapshotDir, copyName);
+          bytes = staleSealedSet.has(name)
+            ? Buffer.from(JSON.stringify(enc.seal(opened, name)), "utf8")
+            : opened;
+        } else {
+          bytes = await readRegularFileBounded(
+            join(snapshotDir, name),
+            MAX_SINGLE_FILE_BYTES,
+            "restore rollback copy",
+          );
+        }
+        await writeAtomicPrivate(dest, bytes);
+        restoredFiles.push(name);
+      }
+
+      for (const name of journal.restoreNames) {
+        if (hadSet.has(name)) continue;
+        const dest = resolve(realTargetDir, name);
+        if (!isInside(dest, realTargetDir)) {
+          throw new Error(`Unsafe restore rollback path "${name}".`);
+        }
+        await assertNotSymlinkIfExists(dest, "restore rollback removal");
+        const st = await lstat(dest).catch(() => null);
+        if (st) {
+          await rm(dest, { force: true });
+          removedFiles.push(name);
+        }
+      }
+
+      await rm(journalPath, { force: true });
+      recoveredAny = true;
+    }
+  } catch (error) {
+    // Move the failed journal aside so subsequent startups do not keep replaying a broken rollback.
+    await rename(journalPath, join(backupsRoot, `restore-failed-${Date.now()}.json`)).catch(
+      () => undefined,
+    );
+    throw error;
+  }
+
+  return { recovered: recoveredAny, restoredFiles, removedFiles };
 }

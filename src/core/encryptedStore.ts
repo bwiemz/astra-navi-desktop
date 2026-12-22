@@ -40,6 +40,7 @@ import {
   isRecord,
   isSelfCheckedSealedFile,
   isSetAsideNoteText,
+  NON_ESSENTIAL_RECOVERABLE_SEALED_FILES,
   IV_LENGTH,
   KEPT_ASIDE_NAME,
   KEY_LENGTH,
@@ -194,6 +195,7 @@ export {
   listPreMigrationBackups,
   listUnsealedTablesInDatabase,
   migrateStorePlaintextToSealedSync,
+  NON_ESSENTIAL_RECOVERABLE_SEALED_FILES,
   noPassphraseMessage,
   openRecoveryKeySlot,
   openSlip39KeySlot,
@@ -460,6 +462,8 @@ export class EncryptedStore {
   readonly secretBackendResolution: LocalSecretBackendResolution;
   /** Whether this store has written a sealed file yet (`beforeSealedWrite`). */
   private wroteSealedFile = false;
+  /** Non-essential sealed files that failed to open while essential files verified the key. */
+  private readonly damagedNonEssentialFiles = new Set<string>();
 
   private passphrase: string | null = null;
   private rawMasterKey: Buffer | null = null;
@@ -998,6 +1002,11 @@ export class EncryptedStore {
     });
   }
 
+  /** Returns non-essential sealed files skipped during startup verification so stores can recover them. */
+  getDamagedNonEssentialFiles(): string[] {
+    return [...this.damagedNonEssentialFiles].sort();
+  }
+
   /** How many of her sealed files open with the key in hand, and the names of those that do not. */
   private sealedFilesByWhetherTheyOpen(): { opened: number; unopened: string[] } {
     let opened = 0;
@@ -1051,11 +1060,26 @@ export class EncryptedStore {
 
     const entries = readdirSync(this.dataDir, { withFileTypes: true });
     const selfChecked: string[] = [];
+    const nonEssential: string[] = [];
     let verified = 0;
+    this.damagedNonEssentialFiles.clear();
     for (const entry of entries) {
-      if (entry.name.endsWith(".tmp") || !entry.name.endsWith(".enc")) continue;
+      if (entry.name.endsWith(".tmp")) continue;
+      const quarantinedMatch = /^(.+\.enc)\.unopened-[0-9a-f]{16}$/.exec(entry.name);
+      if (quarantinedMatch) {
+        const baseName = quarantinedMatch[1] ?? "";
+        if (NON_ESSENTIAL_RECOVERABLE_SEALED_FILES.has(baseName)) {
+          this.damagedNonEssentialFiles.add(baseName);
+        }
+        continue;
+      }
+      if (!entry.name.endsWith(".enc")) continue;
       if (isSelfCheckedSealedFile(entry.name)) {
         selfChecked.push(entry.name);
+        continue;
+      }
+      if (NON_ESSENTIAL_RECOVERABLE_SEALED_FILES.has(entry.name)) {
+        nonEssential.push(entry.name);
         continue;
       }
       const targetPath = join(this.dataDir, entry.name);
@@ -1063,11 +1087,38 @@ export class EncryptedStore {
       this.unsealToCheck(raw, entry.name);
       verified += 1;
     }
+    if (verified > 0) {
+      for (const name of nonEssential) {
+        const srcPath = join(this.dataDir, name);
+        const raw = readFileNoFollowSync(srcPath).toString("utf8");
+        if (isSetAsideNoteText(raw)) continue;
+        try {
+          this.unseal(raw, name);
+        } catch {
+          this.damagedNonEssentialFiles.add(name);
+          const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+          const asideName = `${name}.unopened-${digest}`;
+          const asidePath = join(this.dataDir, asideName);
+          try {
+            if (existsSync(asidePath)) rmSync(asidePath, { force: true });
+            renameSync(srcPath, asidePath);
+            console.warn(
+              `[encryptedStore] non-essential sealed file "${name}" could not be opened; quarantined as "${asideName}" so startup can recover cleanly.`,
+            );
+          } catch (quarantineError) {
+            console.warn(
+              `[encryptedStore] non-essential sealed file "${name}" could not be opened and could not be quarantined:`,
+              quarantineError instanceof Error ? quarantineError.message : quarantineError,
+            );
+          }
+        }
+      }
+    }
     // A damaged one of these is not taken for the wrong key once her own files have opened
     // with it: its owner refuses just that feature and says how to reset it. Alone, they are
     // all there is to tell the key by, so they are checked like any other.
     if (verified === 0) {
-      for (const name of selfChecked) {
+      for (const name of [...selfChecked, ...nonEssential]) {
         const raw = readFileNoFollowSync(join(this.dataDir, name)).toString("utf8");
         // The note a key change left in a set-aside file's place was sealed with no key.
         if (isSetAsideNoteText(raw)) continue;
@@ -2117,14 +2168,28 @@ export class EncryptedStore {
   async readEncrypted(name: string): Promise<Buffer> {
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const raw = (await readFileNoFollow(targetPath)).toString("utf8");
-    return this.unseal(raw, safeName);
+    try {
+      return this.unseal(raw, safeName);
+    } catch (error) {
+      if (error instanceof KeyUnavailableError) throw error;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes(safeName)) throw error;
+      throw new Error(`Could not open sealed file "${safeName}": ${msg}`, { cause: error });
+    }
   }
 
   /** Synchronously reads and decrypts `name` from `dataDir`, verifying authenticity and context binding. */
   readEncryptedSync(name: string): Buffer {
     const { safeName, targetPath } = this.resolveSafeTarget(name);
     const raw = readFileNoFollowSync(targetPath).toString("utf8");
-    return this.unseal(raw, safeName);
+    try {
+      return this.unseal(raw, safeName);
+    } catch (error) {
+      if (error instanceof KeyUnavailableError) throw error;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (msg.includes(safeName)) throw error;
+      throw new Error(`Could not open sealed file "${safeName}": ${msg}`, { cause: error });
+    }
   }
 
   private applyStoreRotationSnapshot(

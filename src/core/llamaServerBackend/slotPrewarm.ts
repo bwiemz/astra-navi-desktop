@@ -326,7 +326,18 @@ export async function executeManagedLlamaYieldGpu(
       options?.drainTimeoutMs ??
       host.defaultActiveTurnDrainMs ??
       DEFAULT_ACTIVE_TURN_DRAIN_MS;
-    await host.waitForActiveTurnsDrain(drainTimeout);
+    const drained = await host.waitForActiveTurnsDrain(drainTimeout);
+    if (!drained && host.getActiveTurns() > 0) {
+      const retryAfterMs = Math.max(500, Math.min(Math.max(500, drainTimeout), 5_000));
+      host.scheduleDeferredYield(retryAfterMs, options);
+      return {
+        yielded: false,
+        deferred: true,
+        drainedActiveTurns: false,
+        retryAfterMs,
+        reason: "active-turn-in-progress",
+      };
+    }
     drainedActiveTurns = true;
   }
 
@@ -396,4 +407,65 @@ export async function executeManagedLlamaYieldGpu(
     drainedActiveTurns,
     reason: options?.reason ?? "yielded",
   };
+}
+
+/**
+ * Coordinates a shared startup promise across multiple concurrent callers so one caller
+ * aborting its `AbortSignal` cancels only that caller — aborting the underlying startup
+ * only when every waiting caller has cancelled (or when `abortAll()` is invoked on dispose).
+ */
+export class SharedBootCoordinator<T> {
+  readonly controller = new AbortController();
+  private waiters = 0;
+  private settled = false;
+
+  readonly promise: Promise<T>;
+
+  constructor(start: (bootSignal: AbortSignal) => Promise<T>) {
+    this.promise = start(this.controller.signal).finally(() => {
+      this.settled = true;
+    });
+    // Suppress unhandled rejection if all callers individually cancelled before settlement.
+    this.promise.catch(() => undefined);
+  }
+
+  wait(callerSignal?: AbortSignal, cancelMessage = "Managed llama-server startup cancelled."): Promise<T> {
+    if (callerSignal?.aborted) {
+      return Promise.reject(new Error(cancelMessage));
+    }
+    this.waiters += 1;
+    return new Promise<T>((resolve, reject) => {
+      let done = false;
+      const cleanup = (): void => {
+        if (done) return;
+        done = true;
+        callerSignal?.removeEventListener("abort", onAbort);
+        this.waiters = Math.max(0, this.waiters - 1);
+      };
+      const onAbort = (): void => {
+        cleanup();
+        reject(new Error(cancelMessage));
+        if (!this.settled && this.waiters === 0) {
+          this.controller.abort(new Error(cancelMessage));
+        }
+      };
+      callerSignal?.addEventListener("abort", onAbort, { once: true });
+      this.promise.then(
+        (value) => {
+          cleanup();
+          resolve(value);
+        },
+        (err: unknown) => {
+          cleanup();
+          reject(err);
+        },
+      );
+    });
+  }
+
+  abortAll(reason?: string): void {
+    if (!this.settled && !this.controller.signal.aborted) {
+      this.controller.abort(new Error(reason ?? "Managed llama-server startup cancelled."));
+    }
+  }
 }

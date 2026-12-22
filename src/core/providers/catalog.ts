@@ -7,8 +7,8 @@ import type { ModelSpec, ProviderKind } from "./types.ts";
 export const CLOUD_MODEL_CATALOG: readonly ModelSpec[] = [
   {
     provider: "anthropic",
-    modelId: "claude-sonnet-4-5",
-    label: "Claude Sonnet 4.5 (Anthropic)",
+    modelId: "claude-sonnet-4-6",
+    label: "Claude Sonnet 4.6 (Anthropic)",
     locality: "remote-internet",
     baseUrl: "https://api.anthropic.com",
     supportsTools: true,
@@ -20,16 +20,16 @@ export const CLOUD_MODEL_CATALOG: readonly ModelSpec[] = [
   },
   {
     provider: "anthropic",
-    modelId: "claude-opus-4-5",
-    label: "Claude Opus 4.5 (Anthropic)",
+    modelId: "claude-opus-4-6",
+    label: "Claude Opus 4.6 (Anthropic)",
     locality: "remote-internet",
     baseUrl: "https://api.anthropic.com",
     supportsTools: true,
     supportsVision: true,
     supportsStructuredOutput: true,
     contextWindow: 200_000,
-    costPer1kInputUsd: 0.015,
-    costPer1kOutputUsd: 0.075,
+    costPer1kInputUsd: 0.005,
+    costPer1kOutputUsd: 0.025,
   },
   {
     provider: "anthropic",
@@ -41,8 +41,8 @@ export const CLOUD_MODEL_CATALOG: readonly ModelSpec[] = [
     supportsVision: true,
     supportsStructuredOutput: true,
     contextWindow: 200_000,
-    costPer1kInputUsd: 0.0008,
-    costPer1kOutputUsd: 0.004,
+    costPer1kInputUsd: 0.001,
+    costPer1kOutputUsd: 0.005,
   },
   {
     provider: "openai",
@@ -130,11 +130,48 @@ export function listCloudModels(provider?: ProviderKind): ModelSpec[] {
     : [...CLOUD_MODEL_CATALOG];
 }
 
+/**
+ * Pricing fallback for retired/historical cloud model IDs so cost-audit history and existing
+ * records keep accurate USD figures without exposing retired models in `CLOUD_MODEL_CATALOG`.
+ */
+const LEGACY_CLOUD_MODEL_SPECS: readonly ModelSpec[] = [
+  {
+    provider: "anthropic",
+    modelId: "claude-sonnet-4-5",
+    label: "Claude Sonnet 4.5 (Anthropic, legacy)",
+    locality: "remote-internet",
+    baseUrl: "https://api.anthropic.com",
+    supportsTools: true,
+    supportsVision: true,
+    supportsStructuredOutput: true,
+    contextWindow: 200_000,
+    costPer1kInputUsd: 0.003,
+    costPer1kOutputUsd: 0.015,
+  },
+  {
+    provider: "anthropic",
+    modelId: "claude-opus-4-5",
+    label: "Claude Opus 4.5 (Anthropic, legacy)",
+    locality: "remote-internet",
+    baseUrl: "https://api.anthropic.com",
+    supportsTools: true,
+    supportsVision: true,
+    supportsStructuredOutput: true,
+    contextWindow: 200_000,
+    costPer1kInputUsd: 0.005,
+    costPer1kOutputUsd: 0.025,
+  },
+];
+
 export function findCloudModelSpec(provider: ProviderKind, modelId: string): ModelSpec | null {
   const wanted = modelId.trim().toLowerCase();
   return (
     CLOUD_MODEL_CATALOG.find(
       (entry) => entry.provider === provider && entry.modelId.toLowerCase() === wanted,
-    ) ?? null
+    ) ??
+    LEGACY_CLOUD_MODEL_SPECS.find(
+      (entry) => entry.provider === provider && entry.modelId.toLowerCase() === wanted,
+    ) ??
+    null
   );
 }

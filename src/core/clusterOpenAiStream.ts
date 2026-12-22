@@ -246,6 +246,7 @@ export async function streamOpenAiChatViaPinnedPqcTls(
       let isChunked = false;
       let isSse = false;
       let sawDone = false;
+      let lastFinishReason: string | null = null;
       let headBuf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
       let sseLineBuf = "";
       let jsonBodyBuf = "";
@@ -292,6 +293,7 @@ export async function streamOpenAiChatViaPinnedPqcTls(
             tokens,
             serverCertSha256: handle.serverCertSha256,
             negotiatedGroup: handle.handshake.groupName,
+            ...(lastFinishReason ? { finishReason: lastFinishReason } : {}),
           });
         }
       };
@@ -355,6 +357,9 @@ export async function streamOpenAiChatViaPinnedPqcTls(
           }
         }
         const finishReason = first["finish_reason"];
+        if (typeof finishReason === "string" && finishReason.length > 0) {
+          lastFinishReason = finishReason;
+        }
         if (finishReason === "tool_calls") {
           flushCompleteTools();
         }
@@ -415,8 +420,13 @@ export async function streamOpenAiChatViaPinnedPqcTls(
               if (!settled && dec.done && (sawDone || !isSse)) {
                 if (!isSse && httpStatus >= 200 && httpStatus < 300) {
                   try {
-                    const parsed = JSON.parse(jsonBodyBuf) as { choices?: { message?: { content?: string } }[] };
+                    const parsed = JSON.parse(jsonBodyBuf) as {
+                      choices?: { finish_reason?: string | null; message?: { content?: string } }[];
+                    };
                     const content = parsed.choices?.[0]?.message?.content;
+                    if (typeof parsed.choices?.[0]?.finish_reason === "string") {
+                      lastFinishReason = parsed.choices[0].finish_reason;
+                    }
                     if (typeof content === "string" && content) {
                       const clean = thinkStripper.push(content);
                       if (clean) {
@@ -459,8 +469,13 @@ export async function streamOpenAiChatViaPinnedPqcTls(
         }
         if (!isSse && jsonBodyBuf.trim()) {
           try {
-            const parsed = JSON.parse(jsonBodyBuf) as { choices?: { message?: { content?: string } }[] };
+            const parsed = JSON.parse(jsonBodyBuf) as {
+              choices?: { finish_reason?: string | null; message?: { content?: string } }[];
+            };
             const content = parsed.choices?.[0]?.message?.content;
+            if (typeof parsed.choices?.[0]?.finish_reason === "string") {
+              lastFinishReason = parsed.choices[0].finish_reason;
+            }
             if (typeof content === "string" && content) {
               const clean = thinkStripper.push(content);
               if (clean) {

@@ -51,6 +51,10 @@ export interface ProviderResponse {
   toolCalls?: { id: string; name: string; params: Record<string, unknown> }[];
   /** Present when audio input was processed (WhisperInject `audioTaint` propagation). */
   audioTaint?: AudioTaintContext;
+  /** Provider finish/stop reason when reported (e.g. `"length"`, `"max_tokens"`, `"MAX_TOKENS"`). */
+  finishReason?: string | null;
+  /** True when generation stopped at the output token ceiling. */
+  truncatedByLength?: boolean;
 }
 
 export interface ProviderAdapter {

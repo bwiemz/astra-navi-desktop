@@ -214,7 +214,7 @@ describe("Wave D: Low items, no-op settings, tests/CI, structure, claims, bundle
     ][];
     expect(entries.length).toBe(20);
     expect(EXPERIMENTAL_OPTION_DESCRIPTIONS.microSandbox.wiredToRuntime).toBe(true);
-    expect(EXPERIMENTAL_OPTION_DESCRIPTIONS.pushEvents.wiredToRuntime).toBe(true);
+    expect(EXPERIMENTAL_OPTION_DESCRIPTIONS.pushEvents.wiredToRuntime).toBe(false);
     expect(EXPERIMENTAL_OPTION_DESCRIPTIONS.loraSubAgents.wiredToRuntime).toBe(false);
 
     // microSandbox fails closed without running host command when bwrap probe is unavailable
@@ -444,6 +444,13 @@ describe("Wave D: Low items, no-op settings, tests/CI, structure, claims, bundle
 
     const builderYml = readFileSync(join(ROOT, "electron-builder.yml"), "utf8");
     expect(builderYml).toContain("afterPack: scripts/apply-electron-fuses.mjs");
+    const fusesSrc = readFileSync(join(ROOT, "scripts/apply-electron-fuses.mjs"), "utf8");
     expect(statSync(join(ROOT, "scripts/apply-electron-fuses.mjs")).size).toBeGreaterThan(200);
+    expect(fusesSrc).toContain("[FuseV1Options.RunAsNode]: true");
+    expect(fusesSrc).toContain("[FuseV1Options.EnableCookieEncryption]: true");
+    expect(fusesSrc).toContain("[FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false");
+    expect(fusesSrc).toContain("[FuseV1Options.EnableNodeCliInspectArguments]: false");
+    expect(fusesSrc).toContain("[FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true");
+    expect(fusesSrc).toContain("[FuseV1Options.OnlyLoadAppFromAsar]: true");
   });
 });

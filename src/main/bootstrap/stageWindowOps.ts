@@ -402,6 +402,82 @@ export function createWorkPresenceControllerHelper(
   });
 }
 
+export class StageRendererRecoveryGuard {
+  private readonly timestamps: number[] = [];
+  private readonly windowMs: number;
+  private readonly maxRecoveries: number;
+  private readonly now: () => number;
+
+  constructor(options: { windowMs?: number; maxRecoveries?: number; now?: () => number } = {}) {
+    this.windowMs = options.windowMs ?? 60_000;
+    this.maxRecoveries = options.maxRecoveries ?? 3;
+    this.now = options.now ?? (() => Date.now());
+  }
+
+  recordAndShouldRecover(): boolean {
+    const nowMs = this.now();
+    const cutoff = nowMs - this.windowMs;
+    while (this.timestamps.length > 0 && (this.timestamps[0] ?? 0) < cutoff) {
+      this.timestamps.shift();
+    }
+    if (this.timestamps.length >= this.maxRecoveries) {
+      return false;
+    }
+    this.timestamps.push(nowMs);
+    return true;
+  }
+
+  reset(): void {
+    this.timestamps.length = 0;
+  }
+}
+
+export function handleStageRenderProcessGone(
+  details: { reason: string; exitCode: number },
+  ctx: {
+    recoveryGuard: StageRendererRecoveryGuard;
+    getMainWindow: () => BaseWindow | null;
+    setMainWindowNull: () => void;
+    setRecreatingWindow: (recreating: boolean) => void;
+    createWindow: (options: { showOnReady: "showInactive" | "hidden" }) => void;
+    syncMainWebcamStatus: () => void;
+    syncDesktopCursorGazeTimer?: () => void;
+    sendPresence: () => void;
+    rebuildTrayMenu: () => void;
+    onBreakerTripped?: () => void;
+  },
+): "recovered" | "closed" {
+  console.error(
+    `[stage] renderer exited unexpectedly (reason=${details.reason}, exitCode=${details.exitCode})`,
+  );
+  const win = ctx.getMainWindow();
+  const destroyCurrent = (): void => {
+    ctx.setRecreatingWindow(true);
+    try {
+      if (win && !win.isDestroyed()) win.destroy();
+    } finally {
+      ctx.setRecreatingWindow(false);
+    }
+    ctx.setMainWindowNull();
+  };
+  if (!ctx.recoveryGuard.recordAndShouldRecover()) {
+    console.error("[stage] automatic recovery limit reached; closing avatar window.");
+    destroyCurrent();
+    ctx.onBreakerTripped?.();
+    ctx.syncMainWebcamStatus();
+    ctx.syncDesktopCursorGazeTimer?.();
+    ctx.sendPresence();
+    ctx.rebuildTrayMenu();
+    return "closed";
+  }
+  const wasVisible = Boolean(win && !win.isDestroyed() && win.isVisible());
+  destroyCurrent();
+  ctx.createWindow({ showOnReady: wasVisible ? "showInactive" : "hidden" });
+  ctx.syncMainWebcamStatus();
+  ctx.sendPresence();
+  return "recovered";
+}
+
 export function attachStageWindowAuxEvents(
   created: StageWindow,
   ctx: {
@@ -415,6 +491,7 @@ export function attachStageWindowAuxEvents(
     syncDesktopCursorGazeTimer: () => void;
     sendPresence: () => void;
     resyncMarks: () => void;
+    onRenderProcessGone?: (details: { reason: string; exitCode: number }) => void;
   },
 ): void {
   const window = created.window;
@@ -458,6 +535,10 @@ export function attachStageWindowAuxEvents(
       console.log(`[window:${details.level}] ${details.message}`);
     });
   }
+  created.contents.on("render-process-gone", (_event, details) => {
+    if (ctx.isQuitting() || ctx.isRecreatingWindow() || details.reason === "clean-exit") return;
+    ctx.onRenderProcessGone?.({ reason: details.reason, exitCode: details.exitCode });
+  });
   // A page loaded again has no panel yet: it gets her marks as they are.
   created.contents.on("did-finish-load", ctx.resyncMarks);
   if (!app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1") {

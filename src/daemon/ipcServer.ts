@@ -11,6 +11,7 @@ import { chmod, mkdir, readFile, rm, stat, unlink } from "node:fs/promises";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import type {
   DaemonAuthUnlockController,
   DaemonUnlockStatus,
@@ -979,6 +980,7 @@ export class DaemonIpcServer {
       backpressureDrainScheduled: false,
     });
     let buffer = "";
+    const decoder = new StringDecoder("utf8");
     // What this caller asked for is given up when it goes: see `DaemonRpcContext.signal`.
     const gone = new AbortController();
     this.connectionSignals.set(socket, gone.signal);
@@ -999,8 +1001,7 @@ export class DaemonIpcServer {
     socket.on("close", cleanup);
     socket.on("error", cleanup);
 
-    socket.on("data", (chunk: Buffer) => {
-      buffer += chunk.toString("utf8");
+    const drainLines = (): void => {
       if (Buffer.byteLength(buffer, "utf8") > MAX_FRAME_BYTES && !buffer.includes("\n")) {
         socket.write(
           `${JSON.stringify({ id: null, error: { code: -32600, message: "Frame exceeds 1 MiB limit" } })}\n`,
@@ -1024,6 +1025,18 @@ export class DaemonIpcServer {
         }
         void this.processLine(socket, line);
         if (socket.destroyed) break;
+      }
+    };
+
+    socket.on("data", (chunk: Buffer) => {
+      buffer += decoder.write(chunk);
+      drainLines();
+    });
+    socket.on("end", () => {
+      const tail = decoder.end();
+      if (tail) {
+        buffer += tail;
+        drainLines();
       }
     });
   }
@@ -1605,8 +1618,8 @@ export class DaemonIpcClient {
   }
 
   private attachListeners(sock: Socket): void {
-    sock.on("data", (chunk: Buffer) => {
-      this.buffer += chunk.toString("utf8");
+    const decoder = new StringDecoder("utf8");
+    const drainLines = (): void => {
       let nl = this.buffer.indexOf("\n");
       while (nl !== -1) {
         const line = this.buffer.slice(0, nl).trim();
@@ -1615,8 +1628,20 @@ export class DaemonIpcClient {
         if (!line) continue;
         this.handleLine(line);
       }
+    };
+    sock.on("data", (chunk: Buffer) => {
+      this.buffer += decoder.write(chunk);
+      drainLines();
+    });
+    sock.on("end", () => {
+      const tail = decoder.end();
+      if (tail) {
+        this.buffer += tail;
+        drainLines();
+      }
     });
     sock.on("close", () => {
+      if (this.socket === sock) this.buffer = "";
       for (const [, entry] of this.pending) {
         entry.reject(new Error("Daemon IPC connection closed."));
       }

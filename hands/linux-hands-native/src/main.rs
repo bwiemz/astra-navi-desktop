@@ -5,7 +5,7 @@ mod substrate;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -938,6 +938,105 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
     }
 }
 
+fn parse_display_geometry_output(output: &str) -> Option<(i64, i64)> {
+    let trimmed = output.trim();
+    // xdotool getdisplaygeometry format: "2560 1440"
+    let mut parts = trimmed.split_whitespace();
+    if let (Some(w_s), Some(h_s), None) = (parts.next(), parts.next(), parts.next()) {
+        if let (Ok(w), Ok(h)) = (w_s.parse::<i64>(), h_s.parse::<i64>()) {
+            if w > 0 && h > 0 {
+                return Some((w.clamp(1, 16_384), h.clamp(1, 16_384)));
+            }
+        }
+    }
+    // xrandr --current format: "... current 3840 x 2160, ..."
+    if let Some(idx) = trimmed.find("current ") {
+        let rest = &trimmed[idx + "current ".len()..];
+        let cleaned = rest.split(',').next().unwrap_or(rest).trim();
+        let mut xparts = cleaned.split_whitespace();
+        if let (Some(w_s), Some("x"), Some(h_s)) = (xparts.next(), xparts.next(), xparts.next()) {
+            if let (Ok(w), Ok(h)) = (w_s.parse::<i64>(), h_s.parse::<i64>()) {
+                if w > 0 && h > 0 {
+                    return Some((w.clamp(1, 16_384), h.clamp(1, 16_384)));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_argv_capture_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let resolved = find_in_path(cmd).ok_or_else(|| format!("{cmd} not found on PATH"))?;
+    let mut child = Command::new(&resolved)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{cmd} spawn failed: {e}"))?;
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!("{cmd} exited with status {status}"));
+                }
+                let mut buf = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.by_ref().take(8192).read_to_end(&mut buf);
+                }
+                return Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{cmd} timed out after {}ms", timeout.as_millis()));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{cmd} wait error: {e}"));
+            }
+        }
+    }
+}
+
+fn detect_display_geometry() -> Option<(i64, i64)> {
+    if let Ok(out) = run_argv_capture_timeout("xdotool", &["getdisplaygeometry"], SUBPROCESS_TIMEOUT) {
+        if let Some(dims) = parse_display_geometry_output(&out) {
+            return Some(dims);
+        }
+    }
+    if let Ok(out) = run_argv_capture_timeout("xrandr", &["--current"], SUBPROCESS_TIMEOUT) {
+        if let Some(dims) = parse_display_geometry_output(&out) {
+            return Some(dims);
+        }
+    }
+    None
+}
+
+fn resolve_pointer_screen_geometry(req: &HashMap<String, JsonVal>) -> (f64, f64, i64, i64) {
+    let req_w = req.get("screenWidth").and_then(|v| v.as_i64()).filter(|w| *w > 0);
+    let req_h = req.get("screenHeight").and_then(|v| v.as_i64()).filter(|h| *h > 0);
+    let (w, h) = match (req_w, req_h) {
+        (Some(w), Some(h)) => (w.clamp(1, 16_384), h.clamp(1, 16_384)),
+        _ => {
+            let detected = detect_display_geometry();
+            (
+                req_w.or(detected.map(|d| d.0)).unwrap_or(1920).clamp(1, 16_384),
+                req_h.or(detected.map(|d| d.1)).unwrap_or(1080).clamp(1, 16_384),
+            )
+        }
+    };
+    let origin_x = req.get("originX").and_then(|v| v.as_i64()).unwrap_or(0).clamp(-32_768, 32_768);
+    let origin_y = req.get("originY").and_then(|v| v.as_i64()).unwrap_or(0).clamp(-32_768, 32_768);
+    (w as f64, h as f64, origin_x, origin_y)
+}
+
 pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSessionGuard) -> String {
     let id = req.get("id");
     let id_str = id_json(id);
@@ -1081,16 +1180,7 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                     json_escape(&format!("Unsupported pointer button \"{button}\"."))
                 );
             }
-            let screen_w = req
-                .get("screenWidth")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(1920)
-                .clamp(1, 16_384) as f64;
-            let screen_h = req
-                .get("screenHeight")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(1080)
-                .clamp(1, 16_384) as f64;
+            let (screen_w, screen_h, origin_x, origin_y) = resolve_pointer_screen_geometry(req);
 
             if let Err(reason) = guard.shm.allows_hid() {
                 return format!(
@@ -1112,8 +1202,8 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                 );
             }
             if has_xdotool {
-                let px = (x.clamp(0.0, 1.0) * screen_w).round() as i64;
-                let py = (y.clamp(0.0, 1.0) * screen_h).round() as i64;
+                let px = origin_x + (x.clamp(0.0, 1.0) * screen_w).round() as i64;
+                let py = origin_y + (y.clamp(0.0, 1.0) * screen_h).round() as i64;
                 let px_s = px.to_string();
                 let py_s = py.to_string();
                 guard.mark_injected();
@@ -1488,5 +1578,25 @@ mod tests {
         let sel = JsonParser::new(r#"{"id":7,"op":"read_selection"}"#).parse_root().unwrap();
         let resp = handle_request(sel.as_obj().unwrap(), &mut guard);
         assert!(resp.contains("\"id\":7") && resp.contains("\"ok\":true"), "{resp}");
+    }
+
+    #[test]
+    fn parses_display_geometry_and_pointer_origin_overrides() {
+        assert_eq!(parse_display_geometry_output("2560 1440\n"), Some((2560, 1440)));
+        assert_eq!(
+            parse_display_geometry_output(
+                "Screen 0: minimum 8 x 8, current 3840 x 2160, maximum 32767 x 32767\nHDMI-1 connected"
+            ),
+            Some((3840, 2160))
+        );
+        assert_eq!(parse_display_geometry_output("invalid output"), None);
+
+        let parsed = JsonParser::new(
+            r#"{"id":9,"op":"pointer","x":0.5,"y":0.5,"screenWidth":3840,"screenHeight":1080,"originX":-1920,"originY":-120}"#,
+        )
+        .parse_root()
+        .unwrap();
+        let (w, h, ox, oy) = resolve_pointer_screen_geometry(parsed.as_obj().unwrap());
+        assert_eq!((w, h, ox, oy), (3840.0, 1080.0, -1920, -120));
     }
 }

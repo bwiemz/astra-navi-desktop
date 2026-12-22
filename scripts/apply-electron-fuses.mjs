@@ -4,11 +4,13 @@ import { FuseV1Options, FuseVersion, flipFuses } from "@electron/fuses";
 
 /**
  * Security fuses applied to the packaged Electron binary during `electron-builder` `afterPack`.
- * Disables arbitrary Node execution, env/inspect injection, and unverified non-ASAR loading.
+ * Disables env/inspect injection and unverified non-ASAR loading while keeping `RunAsNode: true`
+ * because packaged `browser-bridge/install-host.mjs` and `src/daemon/serviceUnits.ts` invoke the
+ * app binary with `ELECTRON_RUN_AS_NODE=1`.
  */
 export const REQUIRED_ELECTRON_FUSES = {
   version: FuseVersion.V1,
-  [FuseV1Options.RunAsNode]: false,
+  [FuseV1Options.RunAsNode]: true,
   [FuseV1Options.EnableCookieEncryption]: true,
   [FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false,
   [FuseV1Options.EnableNodeCliInspectArguments]: false,

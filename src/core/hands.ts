@@ -779,16 +779,34 @@ export class Hands {
     y: number,
     click?: { button: "left" | "right" | "middle"; clicks: number },
     target?: { app?: string; title?: string },
+    screen?: { width: number; height: number; originX?: number; originY?: number },
   ): Promise<void> {
     assertAntiCheatBoundary("pointer", {
       guard: this.antiCheatGuard,
       targets: [target?.app, target?.title],
     });
     if (this.options.adapter) {
-      await this.options.adapter.inputInjector.pointer(x, y, click);
+      await this.options.adapter.inputInjector.pointer(x, y, click, screen);
       return;
     }
-    await this.ask("pointer", { x, y, ...(click ?? {}) });
+    const screenPayload =
+      screen &&
+      Number.isFinite(screen.width) &&
+      screen.width > 0 &&
+      Number.isFinite(screen.height) &&
+      screen.height > 0
+        ? {
+            screenWidth: Math.round(screen.width),
+            screenHeight: Math.round(screen.height),
+            ...(typeof screen.originX === "number" && Number.isFinite(screen.originX)
+              ? { originX: Math.round(screen.originX) }
+              : {}),
+            ...(typeof screen.originY === "number" && Number.isFinite(screen.originY)
+              ? { originY: Math.round(screen.originY) }
+              : {}),
+          }
+        : {};
+    await this.ask("pointer", { x, y, ...(click ?? {}), ...screenPayload });
   }
 
   /** Turns the wheel under the pointer; positive scrolls down. */

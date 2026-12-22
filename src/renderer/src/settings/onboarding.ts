@@ -550,7 +550,13 @@ export function refreshHardwareWizard(): void {
         techDetails.hidden = techReason.textContent.length === 0;
       }
       const tierSelect = element<HTMLSelectElement>("wiz-brain-select");
-      if ([...tierSelect.options].some((opt) => opt.value === hw.recommendedTier)) {
+      const hasCurrentOption = [...tierSelect.options].some(
+        (opt) => opt.value === tierSelect.value,
+      );
+      if (
+        (!wizardDirtyFields.has("brain") || !hasCurrentOption) &&
+        [...tierSelect.options].some((opt) => opt.value === hw.recommendedTier)
+      ) {
         tierSelect.value = hw.recommendedTier;
       }
       refreshDiskSpaceWizard();
@@ -608,9 +614,12 @@ export function showWizardStep(step: number): void {
   if (wizardStep === 4) refreshPolicyAuditWizard();
 }
 
+const wizardDirtyFields = new Set<"brain" | "language" | "voice" | "alwaysListening">();
+
 export function openWizard(step = 1): void {
   wizardOpenedOnce = true;
   installWizardFocusTrap();
+  wizardDirtyFields.clear();
   const dialog = element("onboarding-wizard");
   if (dialog.hidden) {
     previousWizardFocus =
@@ -628,22 +637,35 @@ export function openWizard(step = 1): void {
 
 export function showOnboarding(view: SettingsView): void {
   latestView = view;
+  const wizardOpen = !element("onboarding-wizard").hidden;
+  const brainSelect = element<HTMLSelectElement>("wiz-brain-select");
+  const prevBrain = brainSelect.value;
   fill(
-    element<HTMLSelectElement>("wiz-brain-select"),
+    brainSelect,
     [
       { value: "auto", label: "Auto (hardware recommended)" },
       ...view.brains.map((b) => ({ value: b.id, label: b.label })),
     ],
-    view.brain,
+    wizardOpen && wizardDirtyFields.has("brain") && prevBrain ? prevBrain : view.brain,
   );
+  const langSelect = element<HTMLSelectElement>("wiz-language");
+  const prevLang = langSelect.value;
   fill(
-    element<HTMLSelectElement>("wiz-language"),
+    langSelect,
     view.languages.map((language) => ({ value: language.code, label: language.label })),
-    view.language,
+    wizardOpen && wizardDirtyFields.has("language") && prevLang ? prevLang : view.language,
   );
   const voiceList = view.voices.length > 0 ? view.voices : [...BUNDLED_VOICE_NAMES];
+  const voiceSelect = element<HTMLSelectElement>("wiz-voice");
+  const prevVoice = voiceSelect.value;
+  const desiredVoice =
+    wizardOpen && wizardDirtyFields.has("voice") && prevVoice
+      ? prevVoice
+      : voiceList.includes(view.voiceDesign)
+        ? view.voiceDesign
+        : (voiceList[0] ?? "aria");
   fill(
-    element<HTMLSelectElement>("wiz-voice"),
+    voiceSelect,
     voiceList.map((name) => {
       const cap = `${name[0]?.toUpperCase() ?? ""}${name.slice(1)}`;
       if (view.designedVoicesReady) return { value: name, label: cap };
@@ -652,9 +674,11 @@ export function showOnboarding(view: SettingsView): void {
         : "sample — needs Full Voice";
       return { value: name, label: `${cap} (${tag})` };
     }),
-    voiceList.includes(view.voiceDesign) ? view.voiceDesign : (voiceList[0] ?? "aria"),
+    desiredVoice,
   );
-  element<HTMLInputElement>("wiz-always-listening").checked = view.alwaysListening;
+  if (!(wizardOpen && wizardDirtyFields.has("alwaysListening"))) {
+    element<HTMLInputElement>("wiz-always-listening").checked = view.alwaysListening;
+  }
   if (!view.onboardingComplete && !wizardOpenedOnce && !wizardDismissed) {
     openWizard(1);
   }
@@ -686,8 +710,12 @@ export function wireOnboarding(
     refreshHardwareWizard(),
   );
   element<HTMLSelectElement>("wiz-brain-select").addEventListener("change", () => {
+    wizardDirtyFields.add("brain");
     refreshDiskSpaceWizard();
     refreshHardwareFitWizard();
+  });
+  element<HTMLSelectElement>("wiz-voice").addEventListener("change", () => {
+    wizardDirtyFields.add("voice");
   });
 
   // Phase v6.1 Track 2: Loopback local server discovery (strictly explicit user click, zero cold-boot network)
@@ -825,11 +853,13 @@ export function wireOnboarding(
       element("wiz-dl-stats").textContent = ipcErrorText(error, "Could not read download status.");
     });
   element<HTMLSelectElement>("wiz-language").addEventListener("change", (event) => {
+    wizardDirtyFields.add("language");
     void savePatch({
       language: (event.currentTarget as HTMLSelectElement).value as SettingsView["language"],
     });
   });
   element<HTMLInputElement>("wiz-always-listening").addEventListener("change", (event) => {
+    wizardDirtyFields.add("alwaysListening");
     void savePatch({ alwaysListening: (event.currentTarget as HTMLInputElement).checked });
   });
   element<HTMLButtonElement>("wiz-voice-preview").addEventListener("click", () => {
@@ -866,6 +896,7 @@ export function wireOnboarding(
     note.textContent = "";
     void savePatch({ onboardingComplete: true }).then((saved) => {
       if (saved) {
+        wizardDirtyFields.clear();
         closeWizardDialog();
         return;
       }

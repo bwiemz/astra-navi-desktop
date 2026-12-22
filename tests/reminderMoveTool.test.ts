@@ -46,7 +46,11 @@ describe("the reminders tool's move", () => {
       reminders: store,
       missions: undefined as never,
       deckLogFile: join(dir, "log.md"),
-      orders: { list: () => orderIds.map((id) => ({ id })), cancel: () => Promise.resolve(false) },
+      orders: {
+        ensureLoaded: () => Promise.resolve(),
+        list: () => orderIds.map((id) => ({ id })),
+        cancel: () => Promise.resolve(false),
+      },
       buildWatch: {
         list: () => watchIds.map((id) => ({ id, status: "watching", promise: "p" })),
         cancel: () => Promise.resolve({ ok: false }),

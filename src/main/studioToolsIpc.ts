@@ -257,7 +257,10 @@ export function buildPolicyComposerSnapshot(
     title: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].title,
     summary: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].summary,
     riskTier: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].riskTier,
-    wiredToRuntime: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].wiredToRuntime,
+    wiredToRuntime:
+      key === "microSandbox"
+        ? process.platform === "linux" && EXPERIMENTAL_OPTION_DESCRIPTIONS[key].wiredToRuntime
+        : EXPERIMENTAL_OPTION_DESCRIPTIONS[key].wiredToRuntime,
     enabled: cfg.tier10[key],
   }));
 
@@ -483,6 +486,21 @@ export function createStudioToolsIpc(deps: StudioToolsDeps): StudioToolsIpcContr
             ok: false,
             message: `${meta.title} is not wired in this build and cannot be enabled yet.`,
           };
+        }
+        if (flag === "microSandbox" && enabled) {
+          if (process.platform !== "linux") {
+            return {
+              ok: false,
+              message: `${meta.title} requires Linux with rootless bubblewrap (bwrap) and cannot be enabled on ${process.platform}.`,
+            };
+          }
+          const { defaultProbeBwrapIsolation } = await import("../core/dryRun.ts");
+          if (!(await defaultProbeBwrapIsolation())) {
+            return {
+              ok: false,
+              message: `${meta.title} requires rootless bubblewrap (bwrap), which is unavailable on this host.`,
+            };
+          }
         }
         await deps.config.update({
           tier10: {

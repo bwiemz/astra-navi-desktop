@@ -27,6 +27,7 @@ import type { WindowPerchController } from "../windowPerching.ts";
 export async function runImportFromCommandLine(deps: {
   setCommandLineImportStore: (store: EncryptedStore) => void;
   packIntoBundle: (file: string) => Promise<number>;
+  onImportedStandaloneModel?: (store: EncryptedStore) => Promise<void> | void;
 }): Promise<boolean> {
   const flag = process.argv.indexOf("--import-model");
   if (flag === -1) return false;
@@ -48,6 +49,7 @@ export async function runImportFromCommandLine(deps: {
     store.verifyKeyAccess();
     deps.setCommandLineImportStore(store);
     const files = await deps.packIntoBundle(file);
+    await deps.onImportedStandaloneModel?.(store);
     console.log(`Packed ${files} files into ${join(dataDir(), "model.astranavi")}`);
     app.exit(0);
   } catch (error) {
@@ -367,6 +369,8 @@ export interface BindPowerMonitorContinuityHandoffDeps {
   readonly onBeforeEvent?: () => void;
   readonly onPowerSleepOrLock: (reason: string) => void;
   readonly onPowerWakeOrUnlock: () => void;
+  /** Returns true when OS screen lock is still active after wake (`resume`). */
+  readonly isScreenStillLocked?: () => boolean;
 }
 
 export interface PowerMonitorContinuityDispatchers {
@@ -405,6 +409,7 @@ export function createPowerMonitorContinuityDispatchers(
     }
   };
 
+  let explicitlyLocked = false;
   return {
     onSuspend: (): void => {
       deps.onBeforeEvent?.();
@@ -412,16 +417,20 @@ export function createPowerMonitorContinuityDispatchers(
       deps.onPowerSleepOrLock("system-suspend");
     },
     onLockScreen: (): void => {
+      explicitlyLocked = true;
       deps.onBeforeEvent?.();
       yieldDesktopLease("screen-locked");
       deps.onPowerSleepOrLock("screen-locked");
     },
     onResume: (): void => {
       deps.onBeforeEvent?.();
+      // On Windows/macOS, waking from sleep (`resume`) does not mean the user unlocked the screen.
+      if (explicitlyLocked || deps.isScreenStillLocked?.() === true) return;
       reclaimDesktopLease();
       deps.onPowerWakeOrUnlock();
     },
     onUnlockScreen: (): void => {
+      explicitlyLocked = false;
       deps.onBeforeEvent?.();
       reclaimDesktopLease();
       deps.onPowerWakeOrUnlock();

@@ -290,8 +290,8 @@ function get(
   });
 }
 
-/** Reads a response body as text, undoing compression and stopping at the size limit. */
-async function readLimited(response: IncomingMessage): Promise<string> {
+/** Reads a response body as text, undoing compression and stopping at the size limit or abort signal. */
+async function readLimited(response: IncomingMessage, stop?: AbortSignal): Promise<string> {
   const encoding = String(response.headers["content-encoding"] ?? "").toLowerCase();
   const body: Readable =
     encoding === "gzip"
@@ -301,6 +301,35 @@ async function readLimited(response: IncomingMessage): Promise<string> {
         : encoding === "deflate"
           ? response.pipe(createInflate())
           : response;
+  const destroyAll = (err?: Error): void => {
+    if (body !== response && !body.destroyed) body.destroy(err);
+    if (!response.destroyed) response.destroy(err);
+  };
+  const onUpstreamError = (err: Error): void => {
+    if (body !== response && !body.destroyed) body.destroy(err);
+  };
+  const onUpstreamAborted = (): void => {
+    if (body !== response && !body.destroyed) {
+      body.destroy(new Error("Upstream response aborted."));
+    }
+  };
+  const onStopAbort = (): void => {
+    const raw: unknown = stop?.reason;
+    const abortErr =
+      raw instanceof Error ? raw : new DOMException("The operation was aborted.", "AbortError");
+    destroyAll(abortErr);
+  };
+  if (body !== response) {
+    response.once("error", onUpstreamError);
+    response.once("aborted", onUpstreamAborted);
+  }
+  if (stop?.aborted) {
+    onStopAbort();
+    throw stop.reason instanceof Error
+      ? stop.reason
+      : new DOMException("The operation was aborted.", "AbortError");
+  }
+  stop?.addEventListener("abort", onStopAbort, { once: true });
   const parts: Buffer[] = [];
   let total = 0;
   try {
@@ -310,7 +339,12 @@ async function readLimited(response: IncomingMessage): Promise<string> {
       if (total >= MAX_BYTES) break;
     }
   } finally {
-    response.destroy();
+    stop?.removeEventListener("abort", onStopAbort);
+    if (body !== response) {
+      response.off("error", onUpstreamError);
+      response.off("aborted", onUpstreamAborted);
+    }
+    destroyAll();
   }
   return new TextDecoder("utf-8").decode(Buffer.concat(parts).subarray(0, MAX_BYTES));
 }
@@ -358,7 +392,7 @@ async function fetchText(
       response.destroy();
       throw new Error(`That address is not a text page (${type || "unknown type"}).`);
     }
-    return { text: await readLimited(response), url: address };
+    return { text: await readLimited(response, stop), url: address };
   }
   throw new Error("Too many redirects.");
 }

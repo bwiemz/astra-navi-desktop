@@ -7,7 +7,7 @@
  * read-only DOM extraction on allowlisted origins.
  */
 import { createConnection, createServer } from "node:net";
-import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 
@@ -75,6 +75,34 @@ export function siblingDomSocketPath(socketPath, pid = process.pid, platform = p
   return join(dirname(socketPath), `${stem}.${pid}.sock`);
 }
 
+/** Per-user Windows named-pipe discovery directory (never under the app's dataDir). */
+export function windowsDomPipeRegistryDir(localAppData) {
+  const base = localAppData || process.env["LOCALAPPDATA"] || join(homedir(), "AppData", "Local");
+  return join(base, "AstraNavi", "BrowserBridge", "pipes");
+}
+
+function registerWindowsPipe(pipePath) {
+  if (process.platform !== "win32") return null;
+  try {
+    const dir = windowsDomPipeRegistryDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const entryPath = join(dir, `pipe-${process.pid}.json`);
+    writeFileSync(entryPath, JSON.stringify({ pipePath, pid: process.pid }), { mode: 0o600 });
+    return entryPath;
+  } catch {
+    return null;
+  }
+}
+
+function unregisterWindowsPipe(entryPath) {
+  if (!entryPath) return;
+  try {
+    unlinkSync(entryPath);
+  } catch {
+    // best-effort cleanup
+  }
+}
+
 export function probeSocketAlive(socketPath, timeoutMs = 250) {
   return new Promise((resolve) => {
     let done = false;
@@ -119,9 +147,27 @@ if (import.meta.main) {
     const primarySocketPath = defaultDomSocketPath();
     let boundSocketPath = primarySocketPath;
     let triedSibling = false;
+    let windowsPipeEntryPath = null;
     if (process.platform !== "win32") {
       mkdirSync(dirname(primarySocketPath), { recursive: true, mode: 0o700 });
     }
+
+    const listenOnPath = (targetPath) => {
+      if (process.platform === "win32") {
+        // Exclusive prevents two browsers from sharing/colliding on the same Windows pipe name.
+        server.listen({ path: targetPath, exclusive: true }, () => {
+          windowsPipeEntryPath = registerWindowsPipe(targetPath);
+        });
+        return;
+      }
+      server.listen(targetPath, () => {
+        try {
+          chmodSync(targetPath, 0o600);
+        } catch {
+          // best-effort permission hardening
+        }
+      });
+    };
 
     const startListening = async () => {
       if (process.platform !== "win32") {
@@ -146,15 +192,7 @@ if (import.meta.main) {
           }
         }
       }
-      server.listen(boundSocketPath, () => {
-        if (process.platform !== "win32") {
-          try {
-            chmodSync(boundSocketPath, 0o600);
-          } catch {
-            // best-effort permission hardening
-          }
-        }
-      });
+      listenOnPath(boundSocketPath);
     };
 
     const failPendingForConn = (conn, message) => {
@@ -252,15 +290,7 @@ if (import.meta.main) {
       if (err && err.code === "EADDRINUSE" && !triedSibling) {
         triedSibling = true;
         boundSocketPath = siblingDomSocketPath(primarySocketPath);
-        server.listen(boundSocketPath, () => {
-          if (process.platform !== "win32") {
-            try {
-              chmodSync(boundSocketPath, 0o600);
-            } catch {
-              // best-effort permission hardening
-            }
-          }
-        });
+        listenOnPath(boundSocketPath);
       }
     });
 
@@ -270,7 +300,9 @@ if (import.meta.main) {
       for (const entry of pending.values()) clearTimeout(entry.timer);
       pending.clear();
       server.close();
-      if (process.platform !== "win32") {
+      if (process.platform === "win32") {
+        unregisterWindowsPipe(windowsPipeEntryPath);
+      } else {
         try {
           unlinkSync(boundSocketPath);
         } catch {

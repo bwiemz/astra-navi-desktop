@@ -785,16 +785,46 @@ function parseContentRangeTotal(header: string | null): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+const downloadQueues = new Map<string, Promise<void>>();
+
 /**
  * Downloads large GGUF model files into `<destPath>.part` with HTTP `Range` resume,
  * free-space pre-checks, `AbortSignal` support, SHA-256 verification, and corrupt-file cleanup.
  *
  * The finished file, whether downloaded in one go or resumed, is moved to `destPath` only
  * when its SHA-256 matches `expectedSha256`; otherwise the download is deleted and this throws.
+ * Concurrent calls targeting the same `destPath` are serialized so they never corrupt `.part`.
  */
 export async function downloadModelResumable(
   options: ResumableDownloadOptions,
 ): Promise<{ path: string; bytes: number; resumed: boolean }> {
+  const queueKey = resolve(options.destPath);
+  const previous = downloadQueues.get(queueKey) ?? Promise.resolve();
+  let release!: () => void;
+  const current = new Promise<void>((res) => {
+    release = res;
+  });
+  const chained = previous.then(() => current);
+  downloadQueues.set(queueKey, chained);
+  await previous;
+  try {
+    return await downloadModelResumableLocked(options);
+  } finally {
+    release();
+    if (downloadQueues.get(queueKey) === chained) {
+      downloadQueues.delete(queueKey);
+    }
+  }
+}
+
+async function downloadModelResumableLocked(
+  options: ResumableDownloadOptions,
+): Promise<{ path: string; bytes: number; resumed: boolean }> {
+  if (options.signal?.aborted) {
+    throw options.signal.reason instanceof Error
+      ? options.signal.reason
+      : new DOMException("The operation was aborted.", "AbortError");
+  }
   const expected = String(options.expectedSha256 ?? "");
   const pin = { sha256: expected.trim().toLowerCase() };
   const label = basename(options.destPath);
@@ -802,6 +832,18 @@ export async function downloadModelResumable(
     throw new Error(
       `Refusing to download ${label}: it has no pinned SHA-256 to check the download against.`,
     );
+  }
+  // If an earlier concurrent download already verified and placed the exact pinned file, reuse it.
+  try {
+    const existingDest = await lstat(options.destPath);
+    if (existingDest.isFile()) {
+      const check = await fileMatchesPin(options.destPath, pin);
+      if (check.ok) {
+        return { path: options.destPath, bytes: existingDest.size, resumed: true };
+      }
+    }
+  } catch {
+    // Destination does not exist yet; proceed with download.
   }
   const destDir = dirname(options.destPath);
   await mkdir(destDir, { recursive: true });
@@ -904,9 +946,12 @@ export async function downloadModelResumable(
     // hashed again while its size and time are unchanged.
     await handle.sync();
   } catch (error) {
+    // Flush written bytes so transient network failures resume cleanly on retry.
+    await handle.sync().catch(() => undefined);
     await handle.close().catch(() => undefined);
-    const shouldClean = !options.signal?.aborted || options.cleanupPartialOnAbort === true;
-    if (shouldClean) {
+    const abortRequestedCleanup =
+      Boolean(options.signal?.aborted) && options.cleanupPartialOnAbort === true;
+    if (abortRequestedCleanup || received === 0) {
       await rm(partPath, { force: true }).catch(() => undefined);
     }
     throw error;
@@ -914,9 +959,14 @@ export async function downloadModelResumable(
   await handle.close();
 
   if (options.expectedSizeBytes && received < options.expectedSizeBytes * 0.98) {
-    await rm(partPath, { force: true }).catch(() => undefined);
+    if (received === 0) {
+      await rm(partPath, { force: true }).catch(() => undefined);
+      throw new Error(
+        `Downloaded model file appears incomplete (${received} bytes < expected ${options.expectedSizeBytes} bytes); empty partial file removed.`,
+      );
+    }
     throw new Error(
-      `Downloaded model file appears incomplete (${received} bytes < expected ${options.expectedSizeBytes} bytes); partial file removed.`,
+      `Downloaded model file ended early (${received} bytes < expected ${options.expectedSizeBytes} bytes); partial progress preserved for resume.`,
     );
   }
 

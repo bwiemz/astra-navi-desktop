@@ -16,7 +16,12 @@ const ReminderSchema = z.object({
   createdAt: z.string(),
 });
 export type Reminder = z.infer<typeof ReminderSchema>;
-const FileSchema = z.object({ version: z.literal(1), reminders: z.array(ReminderSchema) });
+const FileSchema = z.object({
+  version: z.literal(1),
+  reminders: z.array(ReminderSchema),
+  /** Original local wall-clock times ("HH:MM") keyed by reminder id, preserved across spring-forward DST gaps. */
+  dailyTimes: z.record(z.string(), z.string().regex(/^\d{2}:\d{2}$/)).optional(),
+});
 
 /**
  * The clock is looked at again at least this often. A single long timer would run late
@@ -80,6 +85,21 @@ function fromClock(when: WhenInput, now: Date): Date | null {
     due.setHours(hours, minutes, 0, 0);
     if (day === "tomorrow") due.setDate(due.getDate() + 1);
     else if (due.getTime() <= now.getTime()) {
+      // During a fall-back DST repeated hour (e.g. `now` is 01:15 EST and user says "1:45"),
+      // `setHours` yields the first fold (01:45 EDT <= now); check if the second fold matches.
+      const offsetShiftMin = now.getTimezoneOffset() - due.getTimezoneOffset();
+      if (offsetShiftMin > 0) {
+        const secondFold = new Date(due.getTime() + offsetShiftMin * 60_000);
+        const matchesWall =
+          secondFold.getFullYear() === due.getFullYear() &&
+          secondFold.getMonth() === due.getMonth() &&
+          secondFold.getDate() === due.getDate() &&
+          secondFold.getHours() === hours &&
+          secondFold.getMinutes() === minutes;
+        if (matchesWall && secondFold.getTime() > now.getTime()) {
+          return secondFold;
+        }
+      }
       // "Today at nine" said at ten cannot be kept; a bare "nine" means the next nine.
       if (day === "today") return null;
       due.setDate(due.getDate() + 1);
@@ -185,9 +205,12 @@ export class ReminderStore {
   /** Saves one payload; by default the file, sealed or plain. */
   private readonly write: (payload: string) => Promise<void>;
   private reminders: Reminder[] = [];
+  private dailyTimes = new Map<string, string>();
   private timer: NodeJS.Timeout | null = null;
   private writeChain: Promise<void> = Promise.resolve();
   private started = false;
+  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
   constructor(
     file: string,
@@ -213,8 +236,22 @@ export class ReminderStore {
     return new Date(this.nowMs());
   }
 
-  /** Loads saved reminders and starts watching the clock. */
-  async start(): Promise<void> {
+  /** Lazily loads saved reminders once so CLI or early-startup writes never overwrite existing entries. */
+  async ensureLoaded(): Promise<void> {
+    if (this.loaded) return;
+    if (!this.loadPromise) {
+      this.loadPromise = this.loadFromDisk()
+        .then(() => {
+          this.loaded = true;
+        })
+        .finally(() => {
+          this.loadPromise = null;
+        });
+    }
+    await this.loadPromise;
+  }
+
+  private async loadFromDisk(): Promise<void> {
     try {
       const text = this.sealed ? await this.sealed.read() : await readFile(this.file, "utf8");
       if (text !== null) {
@@ -226,6 +263,22 @@ export class ReminderStore {
         }
         if (parsed?.success) {
           this.reminders = parsed.data.reminders;
+          this.dailyTimes.clear();
+          if (parsed.data.dailyTimes) {
+            const validIds = new Set(this.reminders.map((r) => r.id));
+            for (const [id, wall] of Object.entries(parsed.data.dailyTimes)) {
+              if (validIds.has(id)) this.dailyTimes.set(id, wall);
+            }
+          }
+          // Backfill wall-clock anchors for legacy daily reminders written before `dailyTimes`.
+          for (const reminder of this.reminders) {
+            if (!reminder.daily || this.dailyTimes.has(reminder.id)) continue;
+            const d = new Date(Date.parse(reminder.dueAt));
+            if (Number.isFinite(d.getTime())) {
+              const two = (n: number): string => String(n).padStart(2, "0");
+              this.dailyTimes.set(reminder.id, `${two(d.getHours())}:${two(d.getMinutes())}`);
+            }
+          }
         } else {
           // It opened but is not something she can read (damaged, or written by a newer
           // version): she starts with none, and the next save keeps his copy beside the new one.
@@ -236,6 +289,11 @@ export class ReminderStore {
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") console.warn("[reminders]", error);
     }
+  }
+
+  /** Loads saved reminders and starts watching the clock. */
+  async start(): Promise<void> {
+    await this.ensureLoaded();
     this.started = true;
     this.schedule();
   }
@@ -256,8 +314,10 @@ export class ReminderStore {
   }
 
   async add(text: string, due: Date, daily = false): Promise<Reminder> {
+    await this.ensureLoaded();
     const trimmed = tidyText(text);
     if (!trimmed) throw new Error("A reminder needs to say what it is for.");
+    const two = (n: number): string => String(n).padStart(2, "0");
     const reminder: Reminder = {
       id: randomBytes(3).toString("hex"),
       text: trimmed,
@@ -266,11 +326,15 @@ export class ReminderStore {
       createdAt: this.now().toISOString(),
     };
     this.reminders.push(reminder);
+    if (daily) {
+      this.dailyTimes.set(reminder.id, `${two(due.getHours())}:${two(due.getMinutes())}`);
+    }
     try {
       await this.persist();
     } catch (error) {
       // Not saved means not set: do not leave a reminder that vanishes on restart.
       this.reminders = this.reminders.filter((other) => other.id !== reminder.id);
+      this.dailyTimes.delete(reminder.id);
       throw error;
     }
     this.schedule();
@@ -278,9 +342,11 @@ export class ReminderStore {
   }
 
   async cancel(id: string): Promise<boolean> {
+    await this.ensureLoaded();
     const before = this.reminders.length;
     this.reminders = this.reminders.filter((reminder) => reminder.id !== id);
     if (this.reminders.length === before) return false;
+    this.dailyTimes.delete(id);
     await this.persist();
     this.schedule();
     return true;
@@ -294,16 +360,22 @@ export class ReminderStore {
     id: string,
     change: { due?: Date; text?: string },
   ): Promise<{ ok: true; reminder: Reminder } | { ok: false; reason: "not-found" | "not-saved" }> {
+    await this.ensureLoaded();
     // A one-off that has fired is gone from the list, so it is not found, never re-added.
     const reminder = this.reminders.find((other) => other.id === id);
     if (!reminder) return { ok: false, reason: "not-found" };
     const before = { dueAt: reminder.dueAt, text: reminder.text };
+    const prevDailyTime = this.dailyTimes.get(id);
+    const two = (n: number): string => String(n).padStart(2, "0");
     const after = {
       dueAt: change.due ? change.due.toISOString() : reminder.dueAt,
       text: tidyText(change.text ?? "") || reminder.text,
     };
     reminder.dueAt = after.dueAt;
     reminder.text = after.text;
+    if (reminder.daily && change.due) {
+      this.dailyTimes.set(id, `${two(change.due.getHours())}:${two(change.due.getMinutes())}`);
+    }
     try {
       await this.persist();
     } catch {
@@ -313,6 +385,8 @@ export class ReminderStore {
       if (still && still.dueAt === after.dueAt && still.text === after.text) {
         still.dueAt = before.dueAt;
         still.text = before.text;
+        if (prevDailyTime !== undefined) this.dailyTimes.set(id, prevDailyTime);
+        else this.dailyTimes.delete(id);
       }
       this.schedule();
       // The disk may now hold neither; save what is kept. Queued before returning, so the
@@ -333,14 +407,35 @@ export class ReminderStore {
     for (const reminder of due) {
       const dueAt = Date.parse(reminder.dueAt);
       if (reminder.daily) {
-        // The same clock time on the next day that is still ahead. Stepping the calendar
-        // day, not 24 hours, keeps it at that time across a daylight-saving change.
-        const next = new Date(dueAt);
-        do next.setDate(next.getDate() + 1);
-        while (next.getTime() <= now);
+        // Anchor to the original wall-clock time (`dailyTime`) so spring-forward DST gaps
+        // never permanently shift future occurrences by +1 hour, and jump close to `now`
+        // so large forward clock jumps never spin for years.
+        const orig = new Date(dueAt);
+        let savedDailyTime = this.dailyTimes.get(reminder.id);
+        if (!savedDailyTime && Number.isFinite(orig.getTime())) {
+          const two = (n: number): string => String(n).padStart(2, "0");
+          savedDailyTime = `${two(orig.getHours())}:${two(orig.getMinutes())}`;
+          this.dailyTimes.set(reminder.id, savedDailyTime);
+        }
+        const match = savedDailyTime ? /^(\d{2}):(\d{2})$/.exec(savedDailyTime) : null;
+        const targetH = match ? Number(match[1]) : orig.getHours();
+        const targetM = match ? Number(match[2]) : orig.getMinutes();
+        const anchor = new Date(Math.max(dueAt, now - 86_400_000));
+        let year = anchor.getFullYear();
+        let month = anchor.getMonth();
+        let day = anchor.getDate() + (dueAt >= now - 86_400_000 ? 1 : 0);
+        let next = new Date(year, month, day, targetH, targetM, 0, 0);
+        while (next.getTime() <= now) {
+          day += 1;
+          next = new Date(year, month, day, targetH, targetM, 0, 0);
+          year = next.getFullYear();
+          month = next.getMonth();
+          day = next.getDate();
+        }
         reminder.dueAt = next.toISOString();
       } else {
         this.reminders = this.reminders.filter((other) => other.id !== reminder.id);
+        this.dailyTimes.delete(reminder.id);
       }
       try {
         this.onDue({ ...reminder, dueAt: new Date(dueAt).toISOString() }, now - dueAt);
@@ -372,7 +467,15 @@ export class ReminderStore {
 
   /** Saves the list as it is now, after any save already under way, whether or not that failed. */
   private persist(): Promise<void> {
-    const payload = JSON.stringify({ version: 1, reminders: this.reminders }, null, 2);
+    const payload = JSON.stringify(
+      {
+        version: 1,
+        reminders: this.reminders,
+        ...(this.dailyTimes.size > 0 ? { dailyTimes: Object.fromEntries(this.dailyTimes) } : {}),
+      },
+      null,
+      2,
+    );
     this.writeChain = this.writeChain.catch(() => undefined).then(() => this.write(payload));
     return this.writeChain;
   }

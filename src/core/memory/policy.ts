@@ -450,3 +450,80 @@ export function activeSameMemory(
       normalize(m.text) === key,
   );
 }
+
+const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Normalizes and filters erasure match tokens consistently across every erasure surface:
+ * non-CJK tokens require length >= 3; CJK tokens require length >= 2.
+ */
+export function filterErasureMatchTokens(tokens: readonly string[] | undefined): string[] {
+  if (!tokens || tokens.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of tokens) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const lowered = trimmed.toLowerCase();
+    const ok =
+      lowered.length >= 3 || (lowered.length >= 2 && CJK_SCRIPT_RE.test(lowered));
+    if (!ok || seen.has(lowered)) continue;
+    seen.add(lowered);
+    out.push(lowered);
+  }
+  return out;
+}
+
+/**
+ * Whole-term case-insensitive matcher for erasure and scrubbing so short words like "Ann"
+ * do not wipe unrelated words like "cannot" or "planning".
+ * CJK tokens (no word-spacing) fall back to case-insensitive substring matching.
+ */
+export function matchesWholeTerm(haystack: string, token: string): boolean {
+  const needle = token.trim();
+  if (!haystack || !needle) return false;
+  if (CJK_SCRIPT_RE.test(needle)) {
+    return haystack.toLowerCase().includes(needle.toLowerCase());
+  }
+  const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExpLiteral(needle)}(?![\\p{L}\\p{N}_])`, "iu");
+  return re.test(haystack);
+}
+
+/**
+ * Compiles a batch of filtered erasure tokens once so multi-row scans stay fast.
+ */
+export function compileErasureTokenMatcher(
+  tokens: readonly string[] | undefined,
+): { readonly tokens: readonly string[]; matches(haystack: string): boolean } {
+  const filtered = filterErasureMatchTokens(tokens);
+  if (filtered.length === 0) {
+    return { tokens: filtered, matches: () => false };
+  }
+  const cjkTokens: string[] = [];
+  const wordRegexes: RegExp[] = [];
+  for (const tok of filtered) {
+    if (CJK_SCRIPT_RE.test(tok)) {
+      cjkTokens.push(tok);
+    } else {
+      wordRegexes.push(
+        new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExpLiteral(tok)}(?![\\p{L}\\p{N}_])`, "iu"),
+      );
+    }
+  }
+  return {
+    tokens: filtered,
+    matches(haystack: string): boolean {
+      if (!haystack) return false;
+      if (wordRegexes.some((re) => re.test(haystack))) return true;
+      if (cjkTokens.length > 0) {
+        const lower = haystack.toLowerCase();
+        return cjkTokens.some((tok) => lower.includes(tok));
+      }
+      return false;
+    },
+  };
+}

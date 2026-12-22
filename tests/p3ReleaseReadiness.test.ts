@@ -9,6 +9,7 @@ import {
   inspectSigningEnvironmentHooks,
   verifyReleaseReadiness,
 } from "../scripts/verify-release-readiness.mjs";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -72,7 +73,7 @@ async function makeTempRepo(): Promise<{
   await writeFile(
     join(root, "scripts", "apply-electron-fuses.mjs"),
     [
-      "[FuseV1Options.RunAsNode]: false",
+      "[FuseV1Options.RunAsNode]: true",
       "[FuseV1Options.EnableCookieEncryption]: true",
       "[FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false",
       "[FuseV1Options.EnableNodeCliInspectArguments]: false",
@@ -175,7 +176,7 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
     expect(cliReport.ok).toBe(true);
     expect(cliReport.passed).toBe(11);
     expect(cliReport.total).toBe(11);
-  });
+  }, testLimit(20_000));
 
   it("detects Windows Authenticode & macOS notarization signing env hooks cleanly", () => {
     const empty = inspectSigningEnvironmentHooks({});

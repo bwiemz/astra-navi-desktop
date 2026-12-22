@@ -136,6 +136,7 @@ public final class MainActivity extends Activity {
     private static final int REQ_WEB_MEDIA_PERMS = 105;
     private static final int REQ_PRESENCE_PERMS = 106;
     private static final int REQ_QR_SCAN = 107;
+    private static final int REQ_PRESENCE_BACKGROUND_LOCATION = 108;
     private static final int MAX_CAMERA_UPLOAD_BYTES = 2 * 1024 * 1024;
 
     /** A SHA-256 fingerprint as 64 hex digits. */
@@ -1819,9 +1820,29 @@ public final class MainActivity extends Activity {
         }
         if (!needed.isEmpty()) {
             requestPermissions(needed.toArray(new String[0]), REQ_PRESENCE_PERMS);
+        } else {
+            maybeRequestBackgroundLocationForPresence();
         }
         PresenceMonitorService.schedule(this);
         PresenceMonitorService.checkNow(this);
+    }
+
+    /**
+     * Android 10+ (API 29) forbids requesting ACCESS_BACKGROUND_LOCATION alongside
+     * ACCESS_FINE_LOCATION; it must be requested separately after foreground location is granted.
+     */
+    private void maybeRequestBackgroundLocationForPresence() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        if (checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(
+                    new String[] {Manifest.permission.ACCESS_BACKGROUND_LOCATION},
+                    REQ_PRESENCE_BACKGROUND_LOCATION);
+        }
     }
 
     @Override
@@ -1877,6 +1898,11 @@ public final class MainActivity extends Activity {
                 req.deny();
             }
         } else if (requestCode == REQ_PRESENCE_PERMS) {
+            if (CompanionStateStore.isPresenceEnabled(this)) {
+                maybeRequestBackgroundLocationForPresence();
+                PresenceMonitorService.checkNow(this);
+            }
+        } else if (requestCode == REQ_PRESENCE_BACKGROUND_LOCATION) {
             if (CompanionStateStore.isPresenceEnabled(this)) {
                 PresenceMonitorService.checkNow(this);
             }

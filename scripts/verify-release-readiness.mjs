@@ -761,7 +761,7 @@ async function checkClaimsHonestyGate(root) {
   };
 }
 
-/** Verifies `electron-builder.yml` hooks `scripts/apply-electron-fuses.mjs` locking all 6 fuses. */
+/** Verifies `electron-builder.yml` hooks `scripts/apply-electron-fuses.mjs` with `RunAsNode: true` (required by packaged helpers) and the 5 locked security fuses. */
 async function checkElectronFusesConfig(root) {
   const failures = [];
   const builderPath = join(root, "electron-builder.yml");
@@ -779,7 +779,7 @@ async function checkElectronFusesConfig(root) {
   } else {
     const scriptSrc = await readFile(scriptPath, "utf8");
     const required = [
-      "[FuseV1Options.RunAsNode]: false",
+      "[FuseV1Options.RunAsNode]: true",
       "[FuseV1Options.EnableCookieEncryption]: true",
       "[FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false",
       "[FuseV1Options.EnableNodeCliInspectArguments]: false",
@@ -797,7 +797,7 @@ async function checkElectronFusesConfig(root) {
     ok: failures.length === 0,
     detail:
       failures.length === 0
-        ? "electron-builder.yml wires scripts/apply-electron-fuses.mjs locking all 6 Electron security fuses."
+        ? "electron-builder.yml wires scripts/apply-electron-fuses.mjs with RunAsNode: true (required by packaged browser-bridge/daemon) and all 5 other Electron security fuses locked."
         : failures.join(" "),
     failures,
   };

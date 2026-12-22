@@ -866,11 +866,17 @@ describe("Phase v6.0 Track 2 Live Electron Mounted Controls E2E", () => {
           "Portable fact saved into Memory OS",
         );
 
-        // Run live 7-surface cryptographic erasure on the canary token
+        // Preview then confirm live 7-surface cryptographic erasure on the canary token
         await settingsCdp.eval(`(() => {
           document.getElementById('erasure-target-query').value = 'E2E_LIVE_CANARY_8842';
           document.getElementById('erasure-run-btn').click();
         })()`);
+        await settingsCdp.waitFor<boolean>(
+          "Boolean(document.getElementById('erasure-preview-box') && !document.getElementById('erasure-preview-box').hidden)",
+          10_000,
+          "Erasure preview shown before destructive wipe",
+        );
+        await settingsCdp.eval("document.getElementById('erasure-confirm-btn').click()");
         const erasureStatus = await settingsCdp.waitFor<string | false>(
           `(() => {
             const el = document.getElementById('erasure-status-line');
