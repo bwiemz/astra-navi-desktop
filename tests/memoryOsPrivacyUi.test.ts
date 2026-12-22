@@ -6,6 +6,7 @@ import {
   Window,
   type Document,
   type HTMLButtonElement,
+  type HTMLElement,
   type HTMLInputElement,
 } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -264,6 +265,12 @@ describe("Memory OS 6-Tier, 7-Surface Erasure & .anlife Settings IPC + UI", () =
           >,
       },
       erasureCascade: {
+        preview: (input: Parameters<ErasureCascadeBridge["preview"]>[0]) =>
+          invoke(
+            MEMORY_OS_PRIVACY_IPC_CHANNELS.erasureCascadePreview,
+            trustedEvent,
+            input,
+          ) as ReturnType<ErasureCascadeBridge["preview"]>,
         run: (input: Parameters<ErasureCascadeBridge["run"]>[0]) =>
           invoke(
             MEMORY_OS_PRIVACY_IPC_CHANNELS.erasureCascadeRun,
@@ -315,9 +322,28 @@ describe("Memory OS 6-Tier, 7-Surface Erasure & .anlife Settings IPC + UI", () =
     );
     expect(doc.getElementById("memos-add-feedback")?.textContent).toContain("Saved");
 
-    // Erase the newly added UI canary via UI click
+    // Preview then cancel keeps the UI canary intact; confirming erases it.
     (doc.getElementById("erasure-target-query") as HTMLInputElement).value = "UI_CANARY_TOKEN_771";
     (doc.getElementById("erasure-run-btn") as HTMLButtonElement).click();
+    await waitFor(
+      () =>
+        Boolean(
+          doc.getElementById("erasure-preview-summary")?.textContent?.includes("1 Memory OS node(s)"),
+        ),
+      "erasure-preview-summary shows match count",
+    );
+    expect((doc.getElementById("erasure-preview-box") as HTMLElement).hidden).toBe(false);
+    (doc.getElementById("erasure-cancel-btn") as HTMLButtonElement).click();
+    expect(doc.getElementById("erasure-status-line")?.textContent).toContain("nothing was deleted");
+    expect((doc.getElementById("erasure-preview-box") as HTMLElement).hidden).toBe(true);
+
+    // Re-preview and confirm erasure
+    (doc.getElementById("erasure-run-btn") as HTMLButtonElement).click();
+    await waitFor(
+      () => Boolean(doc.getElementById("erasure-preview-summary")?.textContent?.includes("Confirm")),
+      "erasure-preview-summary ready for confirm",
+    );
+    (doc.getElementById("erasure-confirm-btn") as HTMLButtonElement).click();
     await waitFor(
       () =>
         Boolean(

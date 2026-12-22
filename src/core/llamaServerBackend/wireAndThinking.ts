@@ -219,18 +219,34 @@ export function historyToWireMessages(
       continue;
     }
     if (item.type === "model") {
-      const textParts: string[] = [];
-      const toolCalls: NonNullable<WireMessage["tool_calls"]> = [];
-      const toolResults: WireMessage[] = [];
+      let pendingTextParts: string[] = [];
+      let pendingToolCalls: NonNullable<WireMessage["tool_calls"]> = [];
+      let pendingToolResults: WireMessage[] = [];
+      const flushPendingTools = (): void => {
+        if (pendingToolCalls.length === 0) return;
+        wire.push({
+          role: "assistant",
+          content: pendingTextParts.join("") || null,
+          tool_calls: pendingToolCalls,
+        });
+        wire.push(...pendingToolResults);
+        pendingTextParts = [];
+        pendingToolCalls = [];
+        pendingToolResults = [];
+      };
       for (const part of item.response) {
         if (typeof part === "string") {
           const cleanPart = stripFoldedBranchMarkup(part);
-          if (cleanPart.length > 0) textParts.push(cleanPart);
+          if (cleanPart.length === 0) continue;
+          if (pendingToolCalls.length > 0) {
+            flushPendingTools();
+          }
+          pendingTextParts.push(cleanPart);
         } else if (part.type === "functionCall") {
           callCounter += 1;
           const callId = `hist_call_${callCounter}`;
           const wireName = nameMap?.realToWire.get(part.name) ?? part.name;
-          toolCalls.push({
+          pendingToolCalls.push({
             id: callId,
             type: "function",
             function: {
@@ -238,7 +254,7 @@ export function historyToWireMessages(
               arguments: JSON.stringify(part.params ?? {}),
             },
           });
-          toolResults.push({
+          pendingToolResults.push({
             role: "tool",
             tool_call_id: callId,
             content:
@@ -248,15 +264,10 @@ export function historyToWireMessages(
           });
         }
       }
-      if (toolCalls.length > 0) {
-        wire.push({
-          role: "assistant",
-          content: textParts.join("") || null,
-          tool_calls: toolCalls,
-        });
-        wire.push(...toolResults);
-      } else if (textParts.length > 0) {
-        wire.push({ role: "assistant", content: textParts.join("") });
+      if (pendingToolCalls.length > 0) {
+        flushPendingTools();
+      } else if (pendingTextParts.length > 0) {
+        wire.push({ role: "assistant", content: pendingTextParts.join("") });
       }
     }
   }

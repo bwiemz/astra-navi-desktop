@@ -125,6 +125,12 @@ class MlxChatSession implements ChatSessionLike {
     const modelResponseParts: ChatModelResponse["response"] = [];
     let completedNormally = false;
     let skipHistoryOnFoldFallback = false;
+    let promptError: unknown = null;
+    let currentStepStreamedText = "";
+    const wrappedOnTextChunk = (delta: string): void => {
+      if (delta) currentStepStreamedText += delta;
+      options.onTextChunk?.(delta);
+    };
 
     try {
       const loopResult = await runSharedToolLoop({
@@ -141,7 +147,19 @@ class MlxChatSession implements ChatSessionLike {
                 : {}),
             }
           : {}),
-        onTextChunk: options.onTextChunk,
+        onTextChunk: wrappedOnTextChunk,
+        ...(options.onDeclinedToolStep
+          ? {
+              onDeclinedToolStep: () => {
+                currentStepStreamedText = "";
+                options.onDeclinedToolStep?.();
+              },
+            }
+          : {}),
+        onStepTextCommitted: (committedText) => {
+          currentStepStreamedText = "";
+          options.onStepTextCommitted?.(committedText);
+        },
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req): Promise<SharedModelStepResult> => {
@@ -214,17 +232,13 @@ class MlxChatSession implements ChatSessionLike {
               : {}),
             enableThinking: false,
             ...(options.signal ? { signal: options.signal } : {}),
-            ...(options.onTextChunk
-              ? {
-                  onDelta: (chunk: string) => {
-                    const clean = foldStripper.push(chunk);
-                    if (clean) options.onTextChunk?.(clean);
-                  },
-                }
-              : {}),
+            onDelta: (chunk: string) => {
+              const clean = foldStripper.push(chunk);
+              if (clean) wrappedOnTextChunk(clean);
+            },
           });
           const foldTail = foldStripper.flush();
-          if (foldTail) options.onTextChunk?.(foldTail);
+          if (foldTail) wrappedOnTextChunk(foldTail);
           const hadFoldedBranchEcho =
             foldStripper.hadFoldedBranch ||
             containsFoldedBranchMarkup(result.text) ||
@@ -240,6 +254,8 @@ class MlxChatSession implements ChatSessionLike {
               argumentsJson: tc.argumentsJson,
             })),
             textAlreadyStreamed: true,
+            finishReason: result.finishReason,
+            truncatedByLength: result.finishReason === "length",
           };
         },
         appendToolTurn: (stepRes, executions) => {
@@ -260,13 +276,30 @@ class MlxChatSession implements ChatSessionLike {
         appendWrapUpPrompt: (wrapUpPrompt) => {
           wire.push({ role: "user", content: wrapUpPrompt });
         },
+        appendAssistantMessage: (assistantText) => {
+          wire.push({ role: "assistant", content: assistantText });
+        },
       });
       completedNormally = true;
       skipHistoryOnFoldFallback =
         loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
       return loopResult.text;
+    } catch (err) {
+      promptError = err;
+      throw err;
     } finally {
-      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
+      if (!completedNormally && !skipHistoryOnFoldFallback && currentStepStreamedText.trim().length > 0) {
+        const lastPart = modelResponseParts.at(-1);
+        if (lastPart !== currentStepStreamedText) {
+          modelResponseParts.push(currentStepStreamedText);
+        }
+      }
+      const preserveFailedExchange = promptError !== null && !options.signal?.aborted;
+      if (
+        (completedNormally && !skipHistoryOnFoldFallback) ||
+        modelResponseParts.length > 0 ||
+        preserveFailedExchange
+      ) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }
@@ -391,6 +424,8 @@ export class MlxAdapter implements ProviderAdapter {
       provider: "mlx",
       modelId,
       locality: "local-loopback",
+      ...(result.finishReason ? { finishReason: result.finishReason } : {}),
+      ...(result.finishReason === "length" ? { truncatedByLength: true } : {}),
     };
   }
 

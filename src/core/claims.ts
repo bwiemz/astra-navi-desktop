@@ -471,9 +471,12 @@ export function asksBack(reply: string): boolean {
 
 /** "Let me check the server status for you." / "Let Astra do the math properly." and then nothing. */
 const SAYS_SHE_WILL = new RegExp(
-  String.raw`^\W*(?:(?:ok(?:ay)?|sure|right|alright|got it|of course|certainly|one moment|one sec(?:ond)?|hold on|hang on)[,.!]?\s+)?(?:captain[,.!]?\s+)?(?:let me|let ${NAVI_NAME}|i(?:'ll| will| need to|'m going to| am going to| have to)|${NAVI_NAME}\s+(?:will|needs to|is going to|has to)|${NAVI_NAME}'ll|need to|needs to|going to|first,? (?:i|${NAVI_NAME})(?:'ll| will| needs? to)?)\s+(?:just |quickly |first |go and |go )?(?:check|look|find|search|pull up|read|fetch|ping|see (?:what|if|whether|how)|calculate|compute|do the math|work (?:that|it|this|the math|the numbers) out|run the numbers|crunch the numbers)\b|(?:探|調|確認|検索|思い出)(?:してみ(?:よう|ます|ましょう)|します|すね)|我来?(?:查|找|看)(?:一下|看)`,
+  String.raw`(?:^\W*|[—–]\s*|\s-\s+)(?:(?:ok(?:ay)?|sure|right|alright|got it|of course|certainly|one moment|one sec(?:ond)?|hold on|hang on)[,.!]?\s+)?(?:captain[,.!]?\s+)?(?:(?:let me|let ${NAVI_NAME}|i(?:'ll| will| need to|'m going to| am going to| have to)|${NAVI_NAME}\s+(?:will|needs to|is going to|has to)|${NAVI_NAME}'ll|need to|needs to|going to|first,? (?:i|${NAVI_NAME})(?:'ll| will| needs? to)?)\s+(?:just |quickly |first |go and |go )?(?:check|look|find|search|pull up|read|fetch|ping|see (?:what|if|whether|how)|calculate|compute|do (?:the )?(?:\w+ )?maths?|work (?:that|it|this|the maths?|the numbers) out|add (?:that|it|this|them) up|run (?:that |the |a )?(?:calculation|numbers|maths?)|crunch the numbers|verify\b[^.!?\n]{0,40}\b(?:calculation|maths?|numbers|arithmetic|count|term|answer))|(?:i(?:'m|\s+am)|${NAVI_NAME}(?:'s|\s+is))\s+(?:now |just |quickly )?(?:checking|calculating|computing|counting|adding (?:that|it|this|them) up|working (?:that|it|this|the maths?|the numbers) out|running (?:that |the |a )?(?:calculation|numbers|maths?)|doing (?:the )?(?:\w+ )?maths?|verifying\b[^.!?\n]{0,40}\b(?:calculation|maths?|numbers|arithmetic|count|term|answer)))\b|(?:探|調|確認|検索|思い出)(?:してみ(?:よう|ます|ましょう)|します|すね)|我来?(?:查|找|看)(?:一下|看)`,
   "i",
 );
+/** A sentence that already states a concrete answer rather than only promising to check/calculate. */
+const ALREADY_GAVE_ANSWER =
+  /\b(?:answer\s+is|answer:|equals?|=|comes\s+to|(?:is|are|was|were)\s+(?:about\s+|roughly\s+|exactly\s+)?(?:\$?\d+|sunday|monday|tuesday|wednesday|thursday|friday|saturday|yes|no))\b|['’]s\s+\$?\d+/i;
 /** "I'll look once you tell me which one": waiting on the user, not stopped short. */
 const WAITS_FOR_THE_USER = new RegExp(
   String.raw`\b(?:when|once|if|after|as soon as|until) you\b|\btell (?:me|${NAVI_NAME})\b`,
@@ -497,6 +500,7 @@ export function onlySaysSheWill(reply: string): boolean {
     .trim();
   if (text.length > 220 || /[?？]/.test(text)) return false;
   if (WAITS_FOR_THE_USER.test(text) || NOT_JUST_NOW.test(text)) return false;
+  if (ALREADY_GAVE_ANSWER.test(text)) return false;
   const sentences = sentencesOf(text);
   if (sentences.length === 0 || sentences.length > 2) return false;
   // Every sentence is such an announcement, or a word or two beside one ("One moment.").

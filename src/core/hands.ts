@@ -779,16 +779,34 @@ export class Hands {
     y: number,
     click?: { button: "left" | "right" | "middle"; clicks: number },
     target?: { app?: string; title?: string },
+    screen?: { width: number; height: number; originX?: number; originY?: number },
   ): Promise<void> {
     assertAntiCheatBoundary("pointer", {
       guard: this.antiCheatGuard,
       targets: [target?.app, target?.title],
     });
     if (this.options.adapter) {
-      await this.options.adapter.inputInjector.pointer(x, y, click);
+      await this.options.adapter.inputInjector.pointer(x, y, click, screen);
       return;
     }
-    await this.ask("pointer", { x, y, ...(click ?? {}) });
+    const screenPayload =
+      screen &&
+      Number.isFinite(screen.width) &&
+      screen.width > 0 &&
+      Number.isFinite(screen.height) &&
+      screen.height > 0
+        ? {
+            screenWidth: Math.round(screen.width),
+            screenHeight: Math.round(screen.height),
+            ...(typeof screen.originX === "number" && Number.isFinite(screen.originX)
+              ? { originX: Math.round(screen.originX) }
+              : {}),
+            ...(typeof screen.originY === "number" && Number.isFinite(screen.originY)
+              ? { originY: Math.round(screen.originY) }
+              : {}),
+          }
+        : {};
+    await this.ask("pointer", { x, y, ...(click ?? {}), ...screenPayload });
   }
 
   /** Turns the wheel under the pointer; positive scrolls down. */
@@ -927,11 +945,34 @@ function restoreAccessibilitySwitch(): void {
 }
 
 /** Splits "ctrl+shift+s" into its keys. A lone "+" is the plus key itself. */
+const LITERAL_PUNCT_NAMES: Readonly<Record<string, string>> = {
+  "+": "plus",
+  "-": "minus",
+  "=": "equal",
+  "/": "slash",
+  ".": "period",
+  ",": "comma",
+  ";": "semicolon",
+  "'": "apostrophe",
+  "`": "grave",
+  "[": "bracketleft",
+  "]": "bracketright",
+  "\\": "backslash",
+};
+
 export function parseKeys(written: string): string[] {
   const text = written.trim().toLowerCase();
+  if (!text) return [];
   if (text === "+") return ["="];
-  return text
+  // Protect literal "+" key tokens (e.g. "ctrl++", "ctrl + +") so splitting on "+"
+  // separators never drops the main key and leaves a bare modifier.
+  const sentinel = "\u0000plus\u0000";
+  const normalized = text
+    .replace(/\+\s*\+(?=\s*$|\s*\+|\s+)/g, `+${sentinel}`)
+    .replace(/^\+\s*(?=\+)/, sentinel);
+  return normalized
     .split(/\s*\+\s*|\s+/)
     .map((key) => key.trim())
-    .filter((key) => key.length > 0);
+    .filter((key) => key.length > 0)
+    .map((key) => (key === sentinel ? "plus" : (LITERAL_PUNCT_NAMES[key] ?? key)));
 }

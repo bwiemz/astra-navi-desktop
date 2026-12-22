@@ -309,6 +309,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
       if (editingId === entry.id) {
         const textArea = document.createElement("textarea");
         textArea.rows = 2;
+        textArea.setAttribute("aria-label", "Memory note text");
         textArea.value = entry.text;
 
         let pointsArea: HTMLTextAreaElement | null = null;
@@ -316,6 +317,7 @@ function renderList(onView: (fresh: SettingsView) => void): void {
           pointsArea = document.createElement("textarea");
           pointsArea.rows = Math.min(6, Math.max(2, entry.points.length + 1));
           pointsArea.placeholder = "One key point or step per line";
+          pointsArea.setAttribute("aria-label", "Key points or steps, one per line");
           pointsArea.value = entry.points.join("\n");
         }
 
@@ -510,16 +512,19 @@ function ensureProjectWatchSection(): {
   pathInput.id = "project-watch-path";
   pathInput.type = "text";
   pathInput.placeholder = "Canonical project path (e.g. /ws-a/OrionGame)";
+  pathInput.setAttribute("aria-label", "Canonical project path");
 
   const branchInput = document.createElement("input");
   branchInput.id = "project-watch-branch";
   branchInput.type = "text";
   branchInput.placeholder = "Branch (e.g. main)";
+  branchInput.setAttribute("aria-label", "Project branch");
 
   const targetInput = document.createElement("input");
   targetInput.id = "project-watch-target";
   targetInput.type = "text";
   targetInput.placeholder = "Target (e.g. Server)";
+  targetInput.setAttribute("aria-label", "Project build target");
 
   const addBtn = document.createElement("button");
   addBtn.id = "project-watch-add-submit";
@@ -746,16 +751,19 @@ function renderProjectWatchItem(
     const branchField = document.createElement("input");
     branchField.type = "text";
     branchField.placeholder = "Branch";
+    branchField.setAttribute("aria-label", "Project branch");
     branchField.value = project.branch;
 
     const commitField = document.createElement("input");
     commitField.type = "text";
     commitField.placeholder = "Commit SHA";
+    commitField.setAttribute("aria-label", "Project commit SHA");
     commitField.value = project.commitSha;
 
     const targetField = document.createElement("input");
     targetField.type = "text";
     targetField.placeholder = "Selected target";
+    targetField.setAttribute("aria-label", "Selected project target");
     targetField.value = project.selectedTarget ?? "";
 
     const notesField = document.createElement("input");

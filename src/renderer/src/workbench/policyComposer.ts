@@ -46,6 +46,7 @@ export function renderWorkbenchPolicyPanel(
   titleField.append(el("label", undefined, "Rule Title (what she tells you)"));
   const titleInput = document.createElement("input");
   titleInput.placeholder = "e.g., NAS pool health degraded";
+  titleInput.setAttribute("aria-label", "Rule Title");
   titleInput.addEventListener("input", () => {
     draft.title = titleInput.value;
   });
@@ -54,6 +55,7 @@ export function renderWorkbenchPolicyPanel(
   const whereField = el("div", "field");
   whereField.append(el("label", undefined, "Target Machine / Web URL"));
   const whereSelect = document.createElement("select");
+  whereSelect.setAttribute("aria-label", "Target Machine or Web URL");
   const hereOpt = document.createElement("option");
   hereOpt.value = "here";
   hereOpt.textContent = "This PC (read-only command)";
@@ -74,6 +76,7 @@ export function renderWorkbenchPolicyPanel(
   cmdField.append(el("label", undefined, "Read-Only Command or Address"));
   const cmdInput = document.createElement("input");
   cmdInput.placeholder = "df -h (or https://192.168.1.10:8080/health)";
+  cmdInput.setAttribute("aria-label", "Read-Only Command or Address");
   const syncTarget = (): void => {
     if (whereSelect.value === "__address__") {
       draft.where = "here";
@@ -92,6 +95,7 @@ export function renderWorkbenchPolicyPanel(
   const whenField = el("div", "field");
   whenField.append(el("label", undefined, "Notify When"));
   const whenSelect = document.createElement("select");
+  whenSelect.setAttribute("aria-label", "Notify When");
   for (const kind of [
     "fails",
     "works",
@@ -116,6 +120,7 @@ export function renderWorkbenchPolicyPanel(
   valField.append(el("label", undefined, "Match Text / Threshold"));
   const valInput = document.createElement("input");
   valInput.placeholder = "Optional word or threshold";
+  valInput.setAttribute("aria-label", "Match Text or Threshold");
   valInput.addEventListener("input", () => {
     draft.value = valInput.value;
   });
@@ -125,6 +130,7 @@ export function renderWorkbenchPolicyPanel(
   everyField.append(el("label", undefined, "Interval (minutes)"));
   const everyInput = document.createElement("input");
   everyInput.type = "number";
+  everyInput.setAttribute("aria-label", "Interval in minutes");
   everyInput.min = "1";
   everyInput.max = "1440";
   everyInput.value = "5";
@@ -192,7 +198,7 @@ export function renderWorkbenchPolicyPanel(
     el(
       "p",
       "muted",
-      "All flags default off. Some (such as signedPlugins, nightlyHygiene, modelCascade and sessionContinuity) change what the app does when switched on; the others only keep the preference, off by default.",
+      "All flags default off. Only flags wired to live runtime enforcement can be enabled; unwired experimental entries stay locked off.",
     ),
   );
   const expGrid = el("div", "option-grid");
@@ -201,6 +207,9 @@ export function renderWorkbenchPolicyPanel(
     const top = el("div", "row-between");
     top.append(el("strong", undefined, opt.title));
     const right = el("div", "btn-row");
+    if (!opt.wiredToRuntime) {
+      right.append(el("span", "badge warn", "Not wired"));
+    }
     right.append(
       el(
         "span",
@@ -210,8 +219,14 @@ export function renderWorkbenchPolicyPanel(
     );
     const chk = document.createElement("input");
     chk.type = "checkbox";
-    chk.checked = opt.enabled;
+    chk.setAttribute("aria-label", opt.title);
+    chk.checked = opt.wiredToRuntime ? opt.enabled : false;
+    chk.disabled = !opt.wiredToRuntime;
     chk.addEventListener("change", async () => {
+      if (!opt.wiredToRuntime) {
+        chk.checked = false;
+        return;
+      }
       const want = chk.checked;
       chk.disabled = true;
       try {

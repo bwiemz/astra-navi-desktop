@@ -244,6 +244,30 @@ export const MEMORY_OS_PRIVACY_NODES: readonly PanelNode[] = [
         ],
       ],
       [
+        "div",
+        { id: "erasure-preview-box", class: "mcp-card", hidden: "" },
+        [
+          ["p", { id: "erasure-preview-summary", class: "why" }],
+          ["ul", { id: "erasure-preview-excerpts", class: "why" }],
+          [
+            "div",
+            { class: "backup-actions" },
+            [
+              [
+                "button",
+                { id: "erasure-confirm-btn", type: "button", class: "danger" },
+                ["Confirm Erase"],
+              ],
+              [
+                "button",
+                { id: "erasure-cancel-btn", type: "button", class: "quiet" },
+                ["Cancel"],
+              ],
+            ],
+          ],
+        ],
+      ],
+      [
         "p",
         { id: "erasure-status-line", class: "why", role: "status", "aria-live": "polite" },
         ["No erasure executed in this session."],

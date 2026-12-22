@@ -94,6 +94,7 @@ export const SettingsPatchSchema = z
     handsOff: z.boolean(),
     keepConversations: z.boolean(),
     doNotDisturb: z.boolean(),
+    presenceLockOnAway: z.boolean(),
     morningBriefing: z.boolean(),
     startAtLogin: z.boolean(),
     idleUnloadMinutes: z.number().min(0).max(1440),

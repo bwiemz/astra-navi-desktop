@@ -327,6 +327,7 @@ export function inferRuntimeArtifactMetadata(
   const lower = filename.toLowerCase();
   if (
     METADATA_SKIP_NAMES.has(lower) ||
+    /^win-hands(?:-[a-z0-9-]+)?\.exe$/i.test(lower) ||
     lower.endsWith(".blockmap") ||
     lower.endsWith(".sig") ||
     lower.startsWith("sha256sums") ||

@@ -730,6 +730,8 @@ export const ConfigSchema = z.object({
       stationFederation: z.boolean().default(false),
     })
     .prefault({}),
+  /** One-time migration marker for checking pre-existing `tier10.microSandbox` availability. */
+  microSandboxChecked: z.boolean().default(false),
   /** Wave 2 (`v1.2`) opt-in management settings: empty & disabled by default for v1.0/v1.1 parity. */
   wave2: z
     .object({
@@ -858,8 +860,9 @@ export const ConfigSchema = z.object({
         .object({
           enabled: z.boolean().default(false),
           baseUrl: z.string().max(300).default("https://api.anthropic.com"),
-          model: z.string().max(200).default("claude-sonnet-4-5"),
+          model: z.string().max(200).default("claude-sonnet-4-6"),
           apiKey: z.string().max(400).default(""),
+          claude45Migrated: z.boolean().optional(),
         })
         .prefault({}),
       gemini: z
@@ -1138,6 +1141,8 @@ export const ConfigSchema = z.object({
     .prefault({}),
   /** Opt-in passive OS context episodes (`S-2b`): strictly local-only and OFF by default. */
   passiveEpisodes: z.boolean().default(false),
+  /** Opt-in auto-lock when paired phone presence transitions to `away` (OFF by default). */
+  presenceLockOnAway: z.boolean().default(false),
   /** Optional local quiet hours suppressing proactive nudges (`S-3`). */
   quietHours: z
     .object({
@@ -1399,6 +1404,38 @@ export const ConfigSchema = z.object({
       dodgeThresholdTtcMs: z.number().finite().min(30).max(500).default(240),
     })
     .prefault({}),
+  /** Persisted Compute & Sentinel quant profile, audio runtime tier, BYO endpoints, and license consents. */
+  computeAudio: z
+    .object({
+      preferredQuant: z.enum(["Q4_K_M", "MXFP4", "NVFP4"]).default("Q4_K_M"),
+      experimentalFp4OptIn: z.boolean().default(false),
+      audioTier: z
+        .enum([
+          "apache2_mit_default",
+          "kyutai_unmute_moshi",
+          "vllm_omni_lan",
+          "sglang_llada_lan",
+          "audio2face_3d_byo",
+        ])
+        .default("apache2_mit_default"),
+      byoEndpoints: z
+        .object({
+          kyutaiMoshiUrl: z.string().max(300).default(""),
+          vllmOmniUrl: z.string().max(300).default(""),
+          sglangLladaUrl: z.string().max(300).default(""),
+          audio2Face3dUrl: z.string().max(300).default(""),
+        })
+        .prefault({}),
+      consents: z
+        .object({
+          ccBy40Accepted: z.boolean().default(false),
+          ccBy40AcceptedAtIso: z.string().nullable().default(null),
+          nvidiaOpenModelAccepted: z.boolean().default(false),
+          nvidiaOpenModelAcceptedAtIso: z.string().nullable().default(null),
+        })
+        .prefault({}),
+    })
+    .prefault({}),
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
@@ -1406,7 +1443,14 @@ export type Config = z.infer<typeof ConfigSchema>;
 /** The settings of a new install: those of this version, with nothing to migrate. */
 function newConfig(): Config {
   const defaults = ConfigSchema.parse({});
-  return { ...defaults, offline: { ...defaults.offline, autoDetectDefaultOff: true } };
+  return {
+    ...defaults,
+    offline: { ...defaults.offline, autoDetectDefaultOff: true },
+    providers: {
+      ...defaults.providers,
+      anthropic: { ...defaults.providers.anthropic, claude45Migrated: true },
+    },
+  };
 }
 
 /** A new install's settings in memory: `newConfig()`, with nothing left for a later load to migrate. */
@@ -1693,6 +1737,70 @@ export class ConfigStore {
     if (this.current.offline.autoDetectDefaultOff !== true) {
       await this.update({
         offline: { ...this.current.offline, autoDetect: false, autoDetectDefaultOff: true },
+      });
+    }
+    // ONE-TIME: turn off previously enabled microSandbox on non-Linux hosts or Linux hosts
+    // lacking rootless bubblewrap (bwrap) so existing configs do not block every command.
+    if (
+      this.current.tier10.microSandbox === true &&
+      this.current.microSandboxChecked !== true
+    ) {
+      const bwrapOk =
+        process.platform === "linux" &&
+        (await (await import("./dryRun.ts")).defaultProbeBwrapIsolation());
+      await this.update({
+        microSandboxChecked: true,
+        ...(bwrapOk ? {} : { tier10: { ...this.current.tier10, microSandbox: false } }),
+      });
+    }
+    // ONE-TIME: retired Claude 4.5 model IDs in pre-existing configs upgrade once to 4.6.
+    // A subsequent explicit edit by the user is preserved untouched.
+    const anthropicCfg = this.current.providers.anthropic;
+    if (anthropicCfg.claude45Migrated !== true) {
+      const migrateClaude45 = (modelId: string): string => {
+        const trimmed = modelId.trim();
+        if (/^claude-sonnet-4-5(?:$|[-.])/i.test(trimmed)) return "claude-sonnet-4-6";
+        if (/^claude-opus-4-5(?:$|[-.])/i.test(trimmed)) return "claude-opus-4-6";
+        return modelId;
+      };
+      const nextModel = migrateClaude45(anthropicCfg.model);
+      let bindingsChanged = false;
+      const nextBindings = Object.fromEntries(
+        Object.entries(this.current.routing.bindings).map(([k, b]) => {
+          if (b.provider !== "anthropic") return [k, b];
+          const upgraded = migrateClaude45(b.modelId);
+          if (upgraded !== b.modelId) bindingsChanged = true;
+          return [k, upgraded !== b.modelId ? { ...b, modelId: upgraded } : b];
+        }),
+      );
+      const prevCascade = this.current.routing.cascadeTarget;
+      const nextCascade =
+        prevCascade && prevCascade.provider === "anthropic"
+          ? (() => {
+              const upgraded = migrateClaude45(prevCascade.modelId);
+              return upgraded !== prevCascade.modelId
+                ? { ...prevCascade, modelId: upgraded }
+                : prevCascade;
+            })()
+          : prevCascade;
+      await this.update({
+        ...(bindingsChanged || nextCascade !== prevCascade
+          ? {
+              routing: {
+                ...this.current.routing,
+                ...(bindingsChanged ? { bindings: nextBindings } : {}),
+                ...(nextCascade !== prevCascade ? { cascadeTarget: nextCascade } : {}),
+              },
+            }
+          : {}),
+        providers: {
+          ...this.current.providers,
+          anthropic: {
+            ...anthropicCfg,
+            model: nextModel,
+            claude45Migrated: true,
+          },
+        },
       });
     }
   }

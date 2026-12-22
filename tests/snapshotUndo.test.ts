@@ -257,6 +257,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(record.backend).toBe("btrfs-reflink");
 
     await writeFile(target, "corrupted", "utf8");
+    await manager.recordPostChange(record.snapshotId);
     const undone = await manager.undo(record.snapshotId);
     expect(undone.ok).toBe(true);
     expect(await readFile(target, "utf8")).toBe("Btrfs CoW reflink payload ".repeat(128));
@@ -411,6 +412,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(bigSnap.targets[0]?.dirPreExistingPaths).toHaveLength(8);
     await rm(join(bigDir, "f01.txt"));
     await writeFile(join(bigDir, "new-created.txt"), "remove-me", "utf8");
+    await cappedMgr.recordPostChange(bigSnap.snapshotId);
 
     const bigUndo = await cappedMgr.undo(bigSnap.snapshotId);
     expect(bigUndo.ok).toBe(false);
@@ -443,6 +445,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await rm(directCollide);
     await mkdir(join(directCollide, "nested"), { recursive: true });
     await writeFile(join(directCollide, "nested", "y.txt"), "y", "utf8");
+    await mgr.recordPostChange(dirReplaceSnap.snapshotId);
 
     const replaceUndo = await mgr.undo(dirReplaceSnap.snapshotId);
     expect(replaceUndo.ok).toBe(true);
@@ -922,6 +925,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
         expect(pSnap.targets[0]?.captureErrors?.length).toBeGreaterThan(0);
 
         await writeFile(join(partialDir, "ok.txt"), "after", "utf8");
+        await partialMgr.recordPostChange(pSnap.snapshotId);
         const pUndo = await partialMgr.undo(pSnap.snapshotId);
         expect(pUndo.ok).toBe(false);
         expect(pUndo.partial).toBe(true);

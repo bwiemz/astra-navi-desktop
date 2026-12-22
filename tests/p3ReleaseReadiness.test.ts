@@ -9,6 +9,7 @@ import {
   inspectSigningEnvironmentHooks,
   verifyReleaseReadiness,
 } from "../scripts/verify-release-readiness.mjs";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -49,6 +50,7 @@ async function makeTempRepo(): Promise<{
       "      - '!win_hands.ps1'",
       "win:",
       "  signAndEditExecutable: true",
+      "afterPack: scripts/apply-electron-fuses.mjs",
       "mac:",
       "  hardenedRuntime: true",
       "  gatekeeperAssess: false",
@@ -66,6 +68,18 @@ async function makeTempRepo(): Promise<{
   await writeFile(
     join(root, "scripts", "sign-windows.ps1"),
     "Get-AuthenticodeSignature TimeStamperCertificate AZURE_CODE_SIGNING_ENDPOINT SIGNPATH_API_TOKEN ASTRA_NAVI_CERT_PFX\n",
+    "utf8",
+  );
+  await writeFile(
+    join(root, "scripts", "apply-electron-fuses.mjs"),
+    [
+      "[FuseV1Options.RunAsNode]: true",
+      "[FuseV1Options.EnableCookieEncryption]: true",
+      "[FuseV1Options.EnableNodeOptionsEnvironmentVariable]: false",
+      "[FuseV1Options.EnableNodeCliInspectArguments]: false",
+      "[FuseV1Options.EnableEmbeddedAsarIntegrityValidation]: true",
+      "[FuseV1Options.OnlyLoadAppFromAsar]: true",
+    ].join("\n"),
     "utf8",
   );
   await writeFile(
@@ -146,11 +160,12 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
   it("passes all 7/7 offline release-readiness gates (incl. doc-counts) on the live repository via API and CLI", async () => {
     const report = await verifyReleaseReadiness({ rootDir: REPO_ROOT });
     expect(report.ok, JSON.stringify(report.checks, null, 2)).toBe(true);
-    expect(report.passed).toBe(10);
-    expect(report.total).toBe(10);
+    expect(report.passed).toBe(11);
+    expect(report.total).toBe(11);
     expect(report.checks.find((c) => c.id === "stale_attestation")?.ok).toBe(true);
     expect(report.checks.find((c) => c.id === "catalog-pins")?.ok).toBe(true);
     expect(report.checks.find((c) => c.id === "claims-honesty")?.ok).toBe(true);
+    expect(report.checks.find((c) => c.id === "electron-fuses")?.ok).toBe(true);
 
     const { stdout } = await execFileAsync(
       process.execPath,
@@ -159,9 +174,9 @@ describe("Phase 3 Track 3 (T-3a): Zero-Network Release-Readiness Guardrails", ()
     );
     const cliReport = JSON.parse(stdout) as { ok: boolean; passed: number; total: number };
     expect(cliReport.ok).toBe(true);
-    expect(cliReport.passed).toBe(10);
-    expect(cliReport.total).toBe(10);
-  });
+    expect(cliReport.passed).toBe(11);
+    expect(cliReport.total).toBe(11);
+  }, testLimit(20_000));
 
   it("detects Windows Authenticode & macOS notarization signing env hooks cleanly", () => {
     const empty = inspectSigningEnvironmentHooks({});

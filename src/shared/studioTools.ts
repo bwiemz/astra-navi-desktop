@@ -159,6 +159,8 @@ export interface ExperimentalOptionMeta {
   summary: string;
   enabled: boolean;
   riskTier: "low" | "medium" | "high";
+  /** True when live runtime code reads and enforces this flag; false when not yet wired. */
+  wiredToRuntime: boolean;
 }
 
 export interface StandingOrderDraft {
@@ -235,108 +237,128 @@ export interface StudioToolsBridge {
 /** Human-friendly descriptions for experimental toggles so non-technical users understand each one. */
 export const EXPERIMENTAL_OPTION_DESCRIPTIONS: Record<
   keyof Config["tier10"],
-  { title: string; summary: string; riskTier: "low" | "medium" | "high" }
+  { title: string; summary: string; riskTier: "low" | "medium" | "high"; wiredToRuntime: boolean }
 > = {
   workerMesh: {
     title: "Home Worker Mesh",
     summary: "Lets paired LAN computers share heavy file and build tasks.",
     riskTier: "medium",
+    wiredToRuntime: false,
   },
   modelCascade: {
     title: "Small-to-Large Brain Cascade",
     summary: "Starts replies on the fast small model and escalates to the big model only when needed.",
     riskTier: "low",
+    wiredToRuntime: true,
   },
   loraSubAgents: {
     title: "Specialist Skill Adapters",
     summary: "Swaps tiny fine-tuned helper weights for Linux admin, coding, or scheduling.",
     riskTier: "low",
+    wiredToRuntime: false,
   },
   predictivePrewarm: {
     title: "Predictive Model Pre-Warm",
     summary: "Keeps your preferred local model warm before you finish typing.",
     riskTier: "low",
+    wiredToRuntime: false,
   },
   pushEvents: {
     title: "Instant Push Event Bus",
-    summary: "Reacts immediately to local file changes, Home Assistant MQTT alerts, or webhooks.",
+    summary: "Local file watchers, Home Assistant MQTT alerts, and webhook push triggers are not wired in this build yet.",
     riskTier: "medium",
+    wiredToRuntime: false,
   },
   hardwareTelemetry: {
     title: "Hardware Health Telemetry",
     summary: "Watches GPU heat, UPS battery, and disk health before running heavy jobs.",
     riskTier: "low",
+    wiredToRuntime: false,
   },
   sessionContinuity: {
     title: "Phone-to-Desktop Handoff",
     summary: "Lets you pick up your current conversation cleanly when moving between PC and phone.",
     riskTier: "medium",
+    wiredToRuntime: true,
   },
   causalDryRun: {
     title: "Dry-Run Consensus Check",
     summary: "Simulates file/command previews and double-checks risky plans before asking you.",
     riskTier: "low",
+    wiredToRuntime: false,
   },
   skillCompiler: {
     title: "Repeatable Skill Compiler",
     summary: "Turns multi-step fixes you approved into reusable, verifiable checklists.",
     riskTier: "medium",
+    wiredToRuntime: true,
   },
   microSandbox: {
     title: "Micro-Sandbox Execution",
-    summary: "Isolates temporary scripts and builds in restricted local workspaces.",
+    summary: "Enforces fail-closed rootless bubblewrap isolation for run_command calls (Linux with rootless bubblewrap only).",
     riskTier: "medium",
+    wiredToRuntime: true,
   },
   episodicCalibration: {
     title: "Quiet-Interruption Learning",
     summary: "Notices when you dismiss proactive alerts and speaks up less at bad times.",
     riskTier: "low",
+    wiredToRuntime: false,
   },
   attentionArbiter: {
     title: "Quiet Notification Gate",
     summary: "Holds non-urgent popups when you appear stepped away or deep in focus.",
     riskTier: "low",
+    wiredToRuntime: false,
   },
   nightlyHygiene: {
     title: "Nightly Memory Cleanup",
     summary: "Merges duplicate notes and checks storage while plugged in and idle overnight.",
     riskTier: "low",
+    wiredToRuntime: true,
   },
   fullDuplexVoice: {
     title: "Full-Duplex Barge-In Voice",
     summary: "Lets you naturally interrupt while she is speaking without pressing a key.",
     riskTier: "low",
+    wiredToRuntime: false,
   },
   phonemeVisemes: {
     title: "Phoneme Lip-Sync",
     summary: "Drives tighter A/I/U/E/O mouth shapes from speech audio and prosody tags.",
     riskTier: "low",
+    wiredToRuntime: false,
   },
   selfDistillation: {
     title: "Local Training Pair Export",
     summary: "Saves verified local trajectories for optional router fine-tuning on your GPU.",
     riskTier: "medium",
+    wiredToRuntime: false,
   },
   signedPlugins: {
     title: "Signed Linux Plugins (bwrap)",
     summary:
       "Allows enabling per-plugin approved, Ed25519 release-signed and SHA-256 verified plugins inside fail-closed Linux-only rootless bwrap sandboxes.",
     riskTier: "high",
+    wiredToRuntime: true,
   },
   nativeMultimodal: {
     title: "Direct Audio & Vision Input",
     summary: "Sends camera/mic frames straight to multimodal local engines instead of separate transcribers.",
     riskTier: "medium",
+    wiredToRuntime: false,
   },
   householdIsolation: {
     title: "Separate Household Profiles",
     summary: "Keeps memories and notes separated per household speaker namespace.",
     riskTier: "low",
+    wiredToRuntime: true,
   },
   stationFederation: {
     title: "LAN Station Federation",
     summary: "Discovers and syncs read-only status across other Astra Navi stations on your LAN.",
     riskTier: "high",
+    wiredToRuntime: false,
   },
 };
 

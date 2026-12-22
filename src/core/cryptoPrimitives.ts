@@ -1151,6 +1151,65 @@ export const SELF_CHECKED_SEALED_FILES: ReadonlySet<string> = new Set([
 ]);
 
 /**
+ * Non-essential sealed stores whose owners handle unreadable/corrupt envelopes gracefully
+ * (warning, starting empty, and moving the damaged file aside via `SealedDocument` on the next
+ * write). Once at least one essential sealed file verifies the key, damage in one of these files
+ * does NOT block startup. Essential keys/config/memory/identity files and unknown/foreign `.enc`
+ * filenames are intentionally excluded so they still fail closed.
+ */
+export const NON_ESSENTIAL_RECOVERABLE_SEALED_FILES: ReadonlySet<string> = new Set([
+  "reminders.enc",
+  "agenda.enc",
+  "commitments.enc",
+  "routines.enc",
+  "stories.enc",
+  "open-loops.enc",
+  "daily-rituals.enc",
+  "search-count.enc",
+  "companion-state.enc",
+  "proactive-rules.enc",
+  "proactive-tuning.enc",
+  "project-watch-ledger.enc",
+  "cloud-profile-card.enc",
+  "missions.enc",
+  "mission-inbox.enc",
+  "mission-lease.enc",
+  "voice-timers.enc",
+  "offline-queue.enc",
+  "offline-outbox.enc",
+  "sdft-epochs.enc",
+  "skill-compiler.enc",
+  "compiled-skills.enc",
+  "skill-evolution-ledger.enc",
+  "skill-provenance.enc",
+  "skill-dgm-archive.enc",
+  "durable-execution.enc",
+  "durable-htn-missions.enc",
+  "learner-journal.enc",
+  "visual-episodic-thumbs.enc",
+  "memory-os.enc",
+  "project-knowledge-graph.enc",
+  "erasure-receipts.enc",
+  "update-floor.enc",
+  "updater-state.enc",
+  "crash-health.enc",
+  "cluster-failover.enc",
+  "dreaming3-compartments.enc",
+  "fast-weight-shadow.enc",
+  "usage-health-pacing.enc",
+  "interruption-log.enc",
+  "matter-fabric.enc",
+  "matter-fabric-kv.enc",
+  "project-lora-adapters.enc",
+  "room-digital-twin.enc",
+  "rwkv-state-snapshots.enc",
+  "causal-ground.enc",
+  "spatial-object-memory.enc",
+  "vharness-audit.enc",
+  "whitebox-probes.enc",
+]);
+
+/**
  * The segments of her logs (`SealedLog`: the record of each reply, the examples set aside for
  * training, the record of each repair she tried), which are read around a damaged one, naming
  * it; and the note of which plain files are hers (`sealedSince.ts`), without which no plain

@@ -12,8 +12,10 @@ import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import {
   auditErasureCanaryResiduals,
   executeCryptographicErasure,
+  previewCryptographicErasure,
   verifyErasureCascadeReceipt,
   type ErasureCascadeExecutionResult,
+  type ErasureCascadePreviewResult,
   type ErasureCascadeReceipt,
   type ErasureReceiptStore,
 } from "../../core/erasureCascade.ts";
@@ -26,6 +28,7 @@ import type {
   AnlifeExportActionResult,
   AnlifeImportActionInput,
   AnlifeImportActionResult,
+  ErasureCascadePreviewView,
   ErasureCascadeRunInput,
   ErasureCascadeRunView,
   ErasureReceiptView,
@@ -48,6 +51,7 @@ export const MEMORY_OS_PRIVACY_IPC_CHANNELS = {
   memoryOsSnapshot: "settings:memory-os-snapshot",
   memoryOsQueryTimeline: "settings:memory-os-query-timeline",
   memoryOsAddFact: "settings:memory-os-add-fact",
+  erasureCascadePreview: "settings:erasure-cascade-preview",
   erasureCascadeRun: "settings:erasure-cascade-run",
   erasureReceiptsList: "settings:erasure-receipts-list",
   anlifeExport: "settings:anlife-export",
@@ -64,6 +68,12 @@ export interface MemoryOsPrivacyIpcDeps {
   getErasureReceiptStore: () => ErasureReceiptStore | null;
   getEncryptedStore?: () => EncryptedStore | null;
   getDataDir?: () => string;
+  /** Daemon-backed read-only whole-term erasure preview RPC executor (preferred over fallback). */
+  previewDaemonErasureCascade?: (params: {
+    targetIds?: readonly string[];
+    matchTokens?: readonly string[];
+    compartmentId?: string;
+  }) => Promise<ErasureCascadePreviewResult>;
   /** Daemon-backed 7-surface erasure RPC executor (preferred over fallback). */
   executeDaemonErasureCascade?: (params: {
     targetIds?: readonly string[];
@@ -233,6 +243,53 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
         }
         const snapshot = await memoryOs.getInspectionSnapshot({ limit: 25 });
         return { ok: true, id: createdId, snapshot };
+      } catch (err: unknown) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    MEMORY_OS_PRIVACY_IPC_CHANNELS.erasureCascadePreview,
+    async (event, rawInput: unknown): Promise<ErasureCascadePreviewView> => {
+      assertSettingsWindow(event);
+      assertDataUnlocked("previewing 7-surface cryptographic erasure");
+      const input = asRecord(rawInput) as Partial<Omit<ErasureCascadeRunInput, "reason">>;
+      const targetIds = normalizeStringList(input.targetIds);
+      const matchTokens = normalizeStringList(input.matchTokens);
+      const compartmentId =
+        typeof input.compartmentId === "string" && input.compartmentId.trim()
+          ? input.compartmentId.trim()
+          : undefined;
+
+      if (targetIds.length === 0 && matchTokens.length === 0 && !compartmentId) {
+        return {
+          ok: false,
+          error: "Specify a target ID, match query/token, or compartment ID to preview.",
+        };
+      }
+
+      try {
+        const { memoryOs } = resolveStores();
+        const preview = deps.previewDaemonErasureCascade
+          ? await deps.previewDaemonErasureCascade({
+              targetIds,
+              matchTokens,
+              ...(compartmentId ? { compartmentId } : {}),
+            })
+          : await previewCryptographicErasure({
+              targetIds,
+              matchTokens,
+              ...(compartmentId ? { compartmentId } : {}),
+              surfaces: {
+                memoryOs,
+                memoryStore: deps.getMemoryStore?.() ?? null,
+              },
+            });
+        return { ok: true, preview };
       } catch (err: unknown) {
         return {
           ok: false,

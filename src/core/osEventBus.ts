@@ -410,6 +410,14 @@ export class OsContextEventBus {
     return cloneSnapshot(this.snapshot);
   }
 
+  /**
+   * Whether the bus's own OS/screensaver lock probe last reported locked.
+   * Unlike `current().screenLocked`, this excludes synthetic values pushed via `setScreenLocked(true)` on suspend.
+   */
+  isPolledScreenLocked(): boolean {
+    return this.polledScreenLocked;
+  }
+
   /** Returns the latest snapshot once at least one poll or push has completed, otherwise null. */
   lastKnown(): OsContextSnapshot | null {
     return this.hasEmitted ? cloneSnapshot(this.snapshot) : null;

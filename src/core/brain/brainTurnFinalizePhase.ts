@@ -99,6 +99,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         userAddress: deps.config.value.character.userAddress,
         has: (tool) => Object.hasOwn(everyTool, tool),
         offered: (tool) => Object.hasOwn(functions, tool),
+        offeredCount: Object.keys(functions).length,
         aborted: () => signal.aborted,
         userWentOn: () => brain.backlog.some((waiting) => !waiting.event),
         onEpistemicDecision: (record) => brain.recordEpistemicDecision(record),

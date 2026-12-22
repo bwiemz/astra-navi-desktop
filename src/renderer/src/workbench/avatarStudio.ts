@@ -564,6 +564,7 @@ export function createWorkbenchAvatarPanel(
     lab.append(el("span", undefined, label), valSpan);
     const inp = document.createElement("input");
     inp.type = "range";
+    inp.setAttribute("aria-label", label);
     inp.min = String(min);
     inp.max = String(max);
     inp.step = String(step);
@@ -582,6 +583,7 @@ export function createWorkbenchAvatarPanel(
     const modeField = el("div", "field");
     modeField.append(el("label", undefined, "Window Presentation"));
     const sel = document.createElement("select");
+    sel.setAttribute("aria-label", "Window Presentation");
     for (const [v, text] of [
       ["floating", "Floating Transparent Overlay"],
       ["solid-docked", "Solid Docked Window"],
@@ -602,6 +604,7 @@ export function createWorkbenchAvatarPanel(
     lowRow.append(el("span", undefined, "Low-Power Stage Cap"));
     const lowChk = document.createElement("input");
     lowChk.type = "checkbox";
+    lowChk.setAttribute("aria-label", "Low-Power Stage Cap");
     lowChk.checked = lowPowerStage;
     lowChk.addEventListener("change", () => {
       lowPowerStage = lowChk.checked;
@@ -613,6 +616,7 @@ export function createWorkbenchAvatarPanel(
     blinkRow.append(el("span", undefined, "Auto Blink Preview"));
     const blinkChk = document.createElement("input");
     blinkChk.type = "checkbox";
+    blinkChk.setAttribute("aria-label", "Auto Blink Preview");
     blinkChk.checked = autoBlinkEnabled;
     blinkChk.addEventListener("change", () => {
       autoBlinkEnabled = blinkChk.checked;

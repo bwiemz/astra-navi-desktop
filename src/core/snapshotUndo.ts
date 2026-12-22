@@ -80,6 +80,8 @@ export interface SnapshotTargetEntry {
   /** Set when the copy is sealed: how many sealed pieces it is kept in. */
   backupPieces?: number;
   dirManifest?: SnapshotDirFileEntry[];
+  dirSubdirs?: string[];
+  dirOmittedEntries?: { path: string; reason: string }[];
   dirTruncated?: boolean;
   dirPreExistingPaths?: string[];
   dirInventoryTruncated?: boolean;
@@ -119,6 +121,8 @@ export interface CapturePreChangeRequest {
 export interface UndoOptions {
   asked?: boolean;
   by?: ActionEntry["by"];
+  /** Explicit override allowing undo even when post-action hashes were not recorded. */
+  allowUnverifiedPostState?: boolean;
 }
 
 export interface UndoResult {
@@ -1426,6 +1430,7 @@ export class SnapshotUndoManager {
     truncated: boolean;
     inventoryTruncated: boolean;
     captureErrors: { path: string; reason: string }[];
+    omittedEntries: { path: string; reason: string }[];
   }> {
     const copyLimit = options.copyLimit ?? this.maxFilesPerDir;
     const byteLimit = options.byteLimit ?? this.maxTotalBytesPerDir;
@@ -1435,6 +1440,7 @@ export class SnapshotUndoManager {
     const allRelPaths: string[] = [];
     const allDirRelPaths: string[] = [];
     const captureErrors: { path: string; reason: string }[] = [];
+    const omittedEntries: { path: string; reason: string }[] = [];
     const queue: string[] = [""];
     let totalBytes = 0;
     let truncated = false;
@@ -1458,13 +1464,25 @@ export class SnapshotUndoManager {
       }
       entries.sort((a, b) => a.name.localeCompare(b.name));
       for (const entry of entries) {
-        if (entry.isSymbolicLink()) continue;
         const abs = join(absDir, entry.name);
+        if (entry.isSymbolicLink()) {
+          omittedEntries.push({
+            path: abs,
+            reason: "Symbolic link was omitted from directory snapshot.",
+          });
+          continue;
+        }
         if (!isInside(abs, rootCanon)) continue;
         if (isInside(abs, snapshotRootCanonical)) continue;
         const rel = relDir === "" ? entry.name : posix.join(relDir, entry.name);
         if (entry.isDirectory()) {
-          if (this.ignoreDirNames.has(entry.name)) continue;
+          if (this.ignoreDirNames.has(entry.name)) {
+            omittedEntries.push({
+              path: abs,
+              reason: `Ignored directory "${entry.name}" was omitted from directory snapshot.`,
+            });
+            continue;
+          }
           if (allDirRelPaths.length >= maxInventory) {
             inventoryTruncated = true;
             truncated = true;
@@ -1506,7 +1524,15 @@ export class SnapshotUndoManager {
       }
       if (inventoryTruncated) break;
     }
-    return { files, allRelPaths, allDirRelPaths, truncated, inventoryTruncated, captureErrors };
+    return {
+      files,
+      allRelPaths,
+      allDirRelPaths,
+      truncated,
+      inventoryTruncated,
+      captureErrors,
+      omittedEntries,
+    };
   }
 
   private async pruneSnapshots(preserveIds: ReadonlySet<string> = new Set()): Promise<void> {
@@ -1797,6 +1823,8 @@ export class SnapshotUndoManager {
           mode: lInfo.mode & 0o777,
           backupRelPath: null,
           dirManifest,
+          ...(inv.allDirRelPaths.length > 0 ? { dirSubdirs: inv.allDirRelPaths } : {}),
+          ...(inv.omittedEntries.length > 0 ? { dirOmittedEntries: inv.omittedEntries } : {}),
           ...(dirTruncated ? { dirTruncated: true } : {}),
           ...(dirTruncated && !inv.inventoryTruncated
             ? { dirPreExistingPaths: inv.allRelPaths }
@@ -2223,6 +2251,7 @@ export class SnapshotUndoManager {
     const removedPaths: string[] = [];
     const skippedPaths: { path: string; reason: string }[] = [];
     const conflicts: { path: string; reason: string }[] = [];
+    let hadLostOmittedEntries = false;
     const snapshotRootCanonical = await canonical(this.snapshotRoot);
 
     type PlannedOp =
@@ -2309,6 +2338,12 @@ export class SnapshotUndoManager {
             );
             continue;
           }
+        } else if (options?.allowUnverifiedPostState !== true) {
+          recordConflict(
+            target.path,
+            "Post-action state was not recorded; refusing destructive removal of existing file.",
+          );
+          continue;
         }
         addPreUndoPath(target.path);
         plannedOps.push({ kind: "remove-file", path: target.path });
@@ -2472,6 +2507,22 @@ export class SnapshotUndoManager {
             );
             continue;
           }
+        } else if (options?.allowUnverifiedPostState !== true && cur) {
+          if (!cur.isFile()) {
+            recordConflict(
+              target.path,
+              "Post-action state was not recorded; refusing overwrite of replaced path.",
+            );
+            continue;
+          }
+          const liveHash = await sha256File(target.path).catch(() => null);
+          if (!target.sha256Before || liveHash !== target.sha256Before) {
+            recordConflict(
+              target.path,
+              "Post-action state was not recorded; refusing overwrite of modified file.",
+            );
+            continue;
+          }
         }
         addPreUndoPath(target.path);
         plannedOps.push({ kind: "restore-file", target, curIsDir: Boolean(cur?.isDirectory()) });
@@ -2528,6 +2579,12 @@ export class SnapshotUndoManager {
               continue;
             }
           }
+        } else if (options?.allowUnverifiedPostState !== true && dirInfo && !dirInfo.isDirectory()) {
+          recordConflict(
+            target.path,
+            "Post-action state was not recorded; refusing removal of non-directory replacement.",
+          );
+          continue;
         }
 
         const removeNonDir = Boolean(dirInfo && !dirInfo.isDirectory());
@@ -2542,6 +2599,16 @@ export class SnapshotUndoManager {
             removeNonDir,
             mkdirNeeded,
           });
+        }
+
+        // Report entries that were omitted from capture (symlinks, ignored dirs such as .git / node_modules)
+        // ONLY when they are actually missing/lost on disk during undo.
+        for (const omitted of target.dirOmittedEntries ?? []) {
+          const { stat: curOmitted } = await lstatSafe(omitted.path);
+          if (!curOmitted) {
+            hadLostOmittedEntries = true;
+            pushUniqueSkip(omitted.path, omitted.reason);
+          }
         }
 
         const expectedByRel = new Map(
@@ -2597,6 +2664,12 @@ export class SnapshotUndoManager {
                   );
                   continue;
                 }
+              } else if (options?.allowUnverifiedPostState !== true) {
+                recordConflict(
+                  absPath,
+                  "Post-action state was not recorded; preserving added file without deletion.",
+                );
+                continue;
               }
               addPreUndoPath(absPath);
               plannedOps.push({ kind: "remove-file", path: absPath });
@@ -2781,6 +2854,22 @@ export class SnapshotUndoManager {
                 continue;
               }
             }
+          } else if (options?.allowUnverifiedPostState !== true && cur) {
+            if (!cur.isFile()) {
+              recordConflict(
+                dstPath,
+                "Post-action state was not recorded; refusing overwrite of replaced path.",
+              );
+              continue;
+            }
+            const liveHash = await sha256File(dstPath).catch(() => null);
+            if (liveHash !== item.sha256) {
+              recordConflict(
+                dstPath,
+                "Post-action state was not recorded; refusing overwrite of modified file.",
+              );
+              continue;
+            }
           }
           if (!removeNonDir) {
             addPreUndoPath(dstPath);
@@ -2792,6 +2881,77 @@ export class SnapshotUndoManager {
             dstPath,
             curIsDir: Boolean(cur?.isDirectory()),
           });
+        }
+
+        // Plan restoration of captured subdirectories (including empty folders) after
+        // dirManifest so post-action file<->dir replacements are already resolved safely.
+        for (const relSubdir of target.dirSubdirs ?? []) {
+          if (
+            !relSubdir ||
+            relSubdir.includes("\0") ||
+            isAbsolute(relSubdir) ||
+            relSubdir.split(/[/\\]/).some((part) => part === "..")
+          ) {
+            continue;
+          }
+          const subAbs = join(target.path, relSubdir);
+          if (!isInside(subAbs, target.path)) continue;
+          const resSub = resolve(subAbs);
+          if (
+            plannedOps.some((op) => op.kind === "prepare-dir" && resolve(op.path) === resSub) ||
+            conflicts.some((c) => resolve(c.path) === resSub) ||
+            blockedPaths.has(resSub)
+          ) {
+            continue;
+          }
+          if (await hasSymlinkComponent(target.path, relSubdir)) {
+            pushUniqueSkip(subAbs, "Subdirectory path traverses a symbolic link; refused creation.");
+            addBlockedPath(subAbs);
+            continue;
+          }
+          const { stat: subCur, error: subErr } = await lstatSafe(subAbs);
+          if (subErr) {
+            pushUniqueSkip(subAbs, subErr);
+            addBlockedPath(subAbs);
+            continue;
+          }
+          if (subCur?.isSymbolicLink()) {
+            pushUniqueSkip(subAbs, "Subdirectory became a symbolic link; refused creation.");
+            addBlockedPath(subAbs);
+            continue;
+          }
+          if (subCur && !subCur.isDirectory()) {
+            if (
+              target.postRecorded &&
+              target.dirAfterHashes &&
+              Object.hasOwn(target.dirAfterHashes, relSubdir)
+            ) {
+              const liveHash = await sha256File(subAbs).catch(() => null);
+              if (liveHash === target.dirAfterHashes[relSubdir]) {
+                addPreUndoPath(subAbs);
+                plannedOps.push({
+                  kind: "prepare-dir",
+                  path: subAbs,
+                  removeNonDir: true,
+                  mkdirNeeded: true,
+                });
+                continue;
+              }
+            }
+            recordConflict(
+              subAbs,
+              "A file exists where a captured subdirectory belongs; refusing overwrite.",
+            );
+            continue;
+          }
+          if (!subCur) {
+            plannedOps.push({
+              kind: "prepare-dir",
+              path: subAbs,
+              removeNonDir: false,
+              mkdirNeeded: true,
+            });
+          }
         }
       }
     }
@@ -3230,6 +3390,7 @@ export class SnapshotUndoManager {
 
     const hasPartialCapture =
       record.partial === true ||
+      hadLostOmittedEntries ||
       record.targets.some((t) =>
         Boolean(
           t.dirTruncated ||

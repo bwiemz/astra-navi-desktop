@@ -19,11 +19,11 @@ import {
   type AvatarStudioViseme,
 } from "../../../shared/avatarStudioIpc.ts";
 import type { SettingsBridge } from "../../../shared/settings.ts";
-import {
-  AvatarStudioViewport,
-  type AvatarStudioViewportOptions,
-  type AvatarStudioViewportSnapshot,
-  type StageContextYieldHook,
+import type {
+  AvatarStudioViewport as AvatarStudioViewportInstance,
+  AvatarStudioViewportOptions,
+  AvatarStudioViewportSnapshot,
+  StageContextYieldHook,
 } from "../avatarStudio/studioViewport.ts";
 import {
   createInlineSvg2DAssetLoader,
@@ -270,20 +270,48 @@ export function mountAvatarStudioPanel(
   statusLine.setAttribute("role", "status");
   statusLine.setAttribute("aria-live", "polite");
 
-  const viewport = new AvatarStudioViewport({
-    canvas3d,
-    canvas2d,
-    stageContextYield: stageYieldHook,
-    createEngine: options.createEngine,
-    ctx2d: options.ctx2d,
-    onError: (err) => {
-      statusLine.textContent = `Studio viewport error (Main Stage 3D restored): ${err.message}`;
-      syncYieldBadge();
-    },
+  let viewport: AvatarStudioViewportInstance | null = null;
+  let viewportPromise: Promise<AvatarStudioViewportInstance> | null = null;
+  const idleViewportSnapshot = (): AvatarStudioViewportSnapshot => ({
+    open: false,
+    mode: currentMode,
+    webglActive: false,
+    stageYieldHeld: false,
+    sessionId: "avatar-studio-idle",
+    loadedAssetName: "",
+    activeExpression: "neutral",
+    activeViseme: "closed",
+    activeEmote: null,
+    cortanaHologram: { ...DEFAULT_AVATAR_STUDIO_CORTANA_PRESET },
+    outfitToggles: {},
+    disposed: false,
   });
+  const getViewportSnapshotNow = (): AvatarStudioViewportSnapshot =>
+    viewport ? viewport.getSnapshot() : idleViewportSnapshot();
+  const ensureViewport = async (): Promise<AvatarStudioViewportInstance> => {
+    if (viewport) return viewport;
+    if (!viewportPromise) {
+      viewportPromise = import("../avatarStudio/studioViewport.ts").then(({ AvatarStudioViewport }) => {
+        const instance = new AvatarStudioViewport({
+          canvas3d,
+          canvas2d,
+          stageContextYield: stageYieldHook,
+          createEngine: options.createEngine,
+          ctx2d: options.ctx2d,
+          onError: (err) => {
+            statusLine.textContent = `Studio viewport error (Main Stage 3D restored): ${err.message}`;
+            syncYieldBadge();
+          },
+        });
+        viewport = instance;
+        return instance;
+      });
+    }
+    return viewportPromise;
+  };
 
   const syncYieldBadge = (): void => {
-    const snap = viewport.getSnapshot();
+    const snap = getViewportSnapshotNow();
     openBtn.disabled = snap.open;
     closeBtn.disabled = !snap.open;
     if (snap.stageYieldHeld) {
@@ -336,7 +364,7 @@ export function mountAvatarStudioPanel(
     btn.id = `avatar-studio-expr-${expr}`;
     btn.dataset["expression"] = expr;
     btn.addEventListener("click", () => {
-      viewport.setExpression(expr, 1);
+      viewport?.setExpression(expr, 1);
       statusLine.textContent = `Previewing expression "${expr}".`;
     });
     exprRow.append(btn);
@@ -348,7 +376,7 @@ export function mountAvatarStudioPanel(
     btn.type = "button";
     btn.id = `avatar-studio-viseme-${vis}`;
     btn.addEventListener("click", () => {
-      viewport.setViseme(vis, 1);
+      viewport?.setViseme(vis, 1);
       statusLine.textContent = `Previewing mouth viseme "${vis}".`;
     });
     visemeRow.append(btn);
@@ -365,7 +393,7 @@ export function mountAvatarStudioPanel(
     btn.type = "button";
     btn.id = `avatar-studio-emote-${emote}`;
     btn.addEventListener("click", () => {
-      viewport.triggerEmote(emote);
+      viewport?.triggerEmote(emote);
       statusLine.textContent = `Triggered emote preview "${emote}".`;
     });
     emoteRow.append(btn);
@@ -449,7 +477,7 @@ export function mountAvatarStudioPanel(
     const tintCandidate = /^#[0-9a-fA-F]{6}$/.test(tintInput.value.trim())
       ? tintInput.value.trim().toLowerCase()
       : DEFAULT_AVATAR_STUDIO_CORTANA_PRESET.tintHex;
-    viewport.setCortanaHologram({
+    viewport?.setCortanaHologram({
       enabled: holoEnabledBox.checked,
       tintHex: tintCandidate,
       rimIntensity: Number(glowInput.value) || DEFAULT_AVATAR_STUDIO_CORTANA_PRESET.rimIntensity,
@@ -621,11 +649,11 @@ export function mountAvatarStudioPanel(
     const targets =
       currentMapping.outfitTargets.length > 0
         ? currentMapping.outfitTargets
-        : Object.keys(viewport.getSnapshot().outfitToggles);
+        : Object.keys(getViewportSnapshotNow().outfitToggles);
     if (targets.length === 0) {
       outfitList.append(makeEl("span", "cc-phase1-note", "No toggleable outfit meshes/layers detected."));
     } else {
-      const currentToggles = viewport.getSnapshot().outfitToggles;
+      const currentToggles = getViewportSnapshotNow().outfitToggles;
       for (const target of targets.slice(0, 24)) {
         const label = makeEl("label", "cc-phase1-toggle");
         const box = makeEl("input");
@@ -633,7 +661,7 @@ export function mountAvatarStudioPanel(
         box.checked = currentToggles[target] ?? true;
         box.dataset["outfitTarget"] = target;
         box.addEventListener("change", () => {
-          viewport.setOutfitToggle(target, box.checked);
+          viewport?.setOutfitToggle(target, box.checked);
           statusLine.textContent = `Outfit "${target}" ${box.checked ? "shown" : "hidden"}.`;
         });
         label.append(box, makeEl("span", undefined, target));
@@ -646,7 +674,8 @@ export function mountAvatarStudioPanel(
   const openStudio = async (mode: AvatarStudioMode = currentMode): Promise<AvatarStudioViewportSnapshot> => {
     currentMode = mode;
     modeSelect.value = mode;
-    const snap = await viewport.open(mode);
+    const vp = await ensureViewport();
+    const snap = await vp.open(mode);
     syncYieldBadge();
     renderDiagnosticsAndMappings();
     statusLine.textContent =
@@ -657,7 +686,7 @@ export function mountAvatarStudioPanel(
   };
 
   const closeStudio = async (reason = "avatar-studio-user-close"): Promise<AvatarStudioViewportSnapshot> => {
-    const snap = await viewport.close(reason);
+    const snap = viewport ? await viewport.close(reason) : idleViewportSnapshot();
     syncYieldBadge();
     statusLine.textContent = "Avatar Studio closed — Main Stage 3D context restored.";
     return snap;
@@ -666,7 +695,8 @@ export function mountAvatarStudioPanel(
   const setMode = async (mode: AvatarStudioMode): Promise<AvatarStudioViewportSnapshot> => {
     currentMode = mode;
     modeSelect.value = mode;
-    const snap = await viewport.setMode(mode);
+    const vp = await ensureViewport();
+    const snap = await vp.setMode(mode);
     syncYieldBadge();
     renderDiagnosticsAndMappings();
     return snap;
@@ -723,8 +753,8 @@ export function mountAvatarStudioPanel(
     });
     renderDiagnosticsAndMappings();
     loadSample2dBtn.disabled = true;
-    void viewport
-      .load2dRig(bundledRig, createInlineSvg2DAssetLoader(bundledSample.svgByRelPath))
+    void ensureViewport()
+      .then((vp) => vp.load2dRig(bundledRig, createInlineSvg2DAssetLoader(bundledSample.svgByRelPath)))
       .then(() => {
         syncYieldBadge();
         statusLine.textContent =
@@ -771,7 +801,7 @@ export function mountAvatarStudioPanel(
   });
 
   const getDraft = (): AvatarStudioDraft => {
-    const snap = viewport.getSnapshot();
+    const snap = getViewportSnapshotNow();
     return {
       mode: currentMode,
       sourcePath: sourceInput.value,
@@ -907,10 +937,10 @@ export function mountAvatarStudioPanel(
     setMode,
     getDraft,
     getMapping: () => currentMapping,
-    getViewportSnapshot: () => viewport.getSnapshot(),
+    getViewportSnapshot: getViewportSnapshotNow,
     getStatusText: () => statusLine.textContent ?? "",
     unmount: async () => {
-      await viewport.dispose();
+      await viewport?.dispose();
       root.remove();
     },
   };

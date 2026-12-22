@@ -143,7 +143,12 @@ internal sealed record WindowRectItem(
     int width,
     int height);
 
-internal sealed record DesktopLayoutResult(WindowRectItem[] windows, int width, int height);
+internal sealed record DesktopLayoutResult(
+    WindowRectItem[] windows,
+    int width,
+    int height,
+    int originX = 0,
+    int originY = 0);
 
 internal sealed record WindowAtResult(string id, string app, string title);
 
@@ -927,6 +932,35 @@ internal static class Program
         return JsonDocument.Parse(raw);
     }
 
+    private static string ExtractRequestIdJson(string raw)
+    {
+        int limit = Math.Min(raw.Length, 1024);
+        string slice = raw[..limit];
+        int keyIdx = slice.IndexOf("\"id\"", StringComparison.Ordinal);
+        if (keyIdx < 0) return "";
+        int i = keyIdx + 4;
+        while (i < limit && char.IsWhiteSpace(slice[i])) i++;
+        if (i >= limit || slice[i] != ':') return "";
+        i++;
+        while (i < limit && char.IsWhiteSpace(slice[i])) i++;
+        if (i >= limit) return "";
+        if (slice[i] == '"')
+        {
+            int start = i + 1;
+            int end = start;
+            while (end < limit)
+            {
+                if (slice[end] == '\\') { end += 2; continue; }
+                if (slice[end] == '"') return slice[start..end];
+                end++;
+            }
+            return "";
+        }
+        int numStart = i;
+        while (i < limit && (char.IsAsciiDigit(slice[i]) || slice[i] == '-')) i++;
+        return i > numStart ? slice[numStart..i] : "";
+    }
+
     private static int RunServeLoop()
     {
         string? line;
@@ -950,6 +984,7 @@ internal static class Program
             }
             catch (Exception ex)
             {
+                if (string.IsNullOrEmpty(reqId)) reqId = ExtractRequestIdJson(line);
                 WriteRpc(new RpcResponse(reqId, false, null, ex.Message));
             }
         }
@@ -1161,6 +1196,7 @@ internal static partial class Win32Bridge
     private static readonly Guid IidAudioSessionControl2 = new("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d");
     private static readonly Guid IidAudioClient = new("1cb9ad4c-dbfa-4c32-b178-c2f568a703b2");
     private static readonly Guid IidAudioCaptureClient = new("c8adbd64-e71e-48a0-a4de-185c395cd317");
+    private static readonly Guid IidAudioEndpointVolume = new("5cdf2c82-841e-4546-9722-0cf74078229a");
 
     // IUnknown::QueryInterface -> slot 0
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -1225,6 +1261,22 @@ internal static partial class Win32Bridge
     // IAudioSessionControl2::IsSystemSoundsSession -> slot 15
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
     private delegate int AudioSessionCtrl2IsSystemSoundsDelegate(IntPtr self);
+
+    // IAudioEndpointVolume::SetMasterVolumeLevelScalar -> slot 7
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioEndpointVolumeSetMasterScalarDelegate(IntPtr self, float fLevel, IntPtr pguidEventContext);
+
+    // IAudioEndpointVolume::GetMasterVolumeLevelScalar -> slot 9
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioEndpointVolumeGetMasterScalarDelegate(IntPtr self, out float pfLevel);
+
+    // IAudioEndpointVolume::SetMute -> slot 14
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioEndpointVolumeSetMuteDelegate(IntPtr self, int bMute, IntPtr pguidEventContext);
+
+    // IAudioEndpointVolume::GetMute -> slot 15
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+    private delegate int AudioEndpointVolumeGetMuteDelegate(IntPtr self, out int pbMute);
 
     // IAudioClient::Initialize -> slot 3
     [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -1354,12 +1406,6 @@ internal static partial class Win32Bridge
 
     [DllImport("shell32.dll")]
     private static extern int SHQueryUserNotificationState(out int state);
-
-    [DllImport("winmm.dll")]
-    private static extern int waveOutGetVolume(IntPtr hwo, out uint volume);
-
-    [DllImport("winmm.dll")]
-    private static extern int waveOutSetVolume(IntPtr hwo, uint volume);
 
     // --- DXGI 1.4 (dxgi1_4.h) & DisplayConfig LUID-matched VRAM interop ---
 
@@ -1952,10 +1998,12 @@ internal static partial class Win32Bridge
             return true;
         }, IntPtr.Zero);
 
+        int deskX = GetSystemMetrics(76); // SM_XVIRTUALSCREEN
+        int deskY = GetSystemMetrics(77); // SM_YVIRTUALSCREEN
         int deskW = Math.Max(1, GetSystemMetrics(78)); // SM_CXVIRTUALSCREEN
         int deskH = Math.Max(1, GetSystemMetrics(79)); // SM_CYVIRTUALSCREEN
         return JsonSerializer.Serialize(
-            new DesktopLayoutResult(items.ToArray(), deskW, deskH),
+            new DesktopLayoutResult(items.ToArray(), deskW, deskH, deskX, deskY),
             WinHandsJsonContext.Default.DesktopLayoutResult);
     }
 
@@ -2003,18 +2051,16 @@ internal static partial class Win32Bridge
             if (fg != expected) throw new InvalidOperationException("Foreground window changed before SendInput.");
         }
 
-        int vx = GetSystemMetrics(76);
-        int vy = GetSystemMetrics(77);
-        int vw = Math.Max(1, GetSystemMetrics(78));
-        int vh = Math.Max(1, GetSystemMetrics(79));
         double nx = GetDouble(payload, "x");
         double ny = GetDouble(payload, "y");
         if (!double.IsFinite(nx) || !double.IsFinite(ny))
             throw new InvalidOperationException("Pointer coordinates must be finite.");
-        int px = (int)Math.Round(nx * vw) + vx;
-        int py = (int)Math.Round(ny * vh) + vy;
-        int dx = Math.Clamp((int)Math.Round(((px - vx) * 65535.0) / vw), 0, 65535);
-        int dy = Math.Clamp((int)Math.Round(((py - vy) * 65535.0) / vh), 0, 65535);
+        // MouseEventAbsolute | MouseEventVirtualDesk maps [0..65535] linearly across the entire
+        // virtual desktop [SM_XVIRTUALSCREEN, SM_XVIRTUALSCREEN + SM_CXVIRTUALSCREEN).
+        double clampedNx = Math.Clamp(nx, 0.0, 1.0);
+        double clampedNy = Math.Clamp(ny, 0.0, 1.0);
+        int dx = Math.Clamp((int)Math.Round(clampedNx * 65535.0), 0, 65535);
+        int dy = Math.Clamp((int)Math.Round(clampedNy * 65535.0), 0, 65535);
 
         int size = Marshal.SizeOf<INPUT>();
         var move = new INPUT[1];
@@ -2056,9 +2102,13 @@ internal static partial class Win32Bridge
         {
             foreach (var item in keysProp.EnumerateArray())
             {
-                if (item.ValueKind != JsonValueKind.String) continue;
-                ushort vk = ResolveVk(item.GetString() ?? "");
-                if (vk > 0) vks.Add(vk);
+                if (item.ValueKind != JsonValueKind.String)
+                    throw new InvalidOperationException("Key token must be a string.");
+                string token = item.GetString() ?? "";
+                ushort vk = ResolveVk(token);
+                if (vk == 0)
+                    throw new InvalidOperationException($"Unsupported Windows key token \"{token}\".");
+                vks.Add(vk);
             }
         }
         if (vks.Count > 0)
@@ -2232,30 +2282,96 @@ internal static partial class Win32Bridge
         }
     }
 
+    private static T WithDefaultAudioEndpointVolume<T>(Func<IntPtr, T> action)
+    {
+        IntPtr enumerator = IntPtr.Zero;
+        IntPtr device = IntPtr.Zero;
+        IntPtr endpointVolume = IntPtr.Zero;
+        try
+        {
+            EnsureComInitialized();
+            int hr = CoCreateInstance(in ClsidMmDeviceEnumerator, IntPtr.Zero, ClsCtxAll, in IidMmDeviceEnumerator, out enumerator);
+            if (hr < 0 || enumerator == IntPtr.Zero)
+            {
+                throw new InvalidOperationException($"Failed to create MMDeviceEnumerator (0x{hr:X8}).");
+            }
+            var getDefault = GetComMethod<MmGetDefaultAudioEndpointDelegate>(enumerator, 4);
+            hr = getDefault(enumerator, AudioFlowRender, 1 /* eMultimedia */, out device);
+            if (hr < 0 || device == IntPtr.Zero)
+            {
+                throw new InvalidOperationException($"Failed to get default audio render endpoint (0x{hr:X8}).");
+            }
+            var activate = GetComMethod<MmDeviceActivateDelegate>(device, 3);
+            hr = activate(device, in IidAudioEndpointVolume, ClsCtxAll, IntPtr.Zero, out endpointVolume);
+            if (hr < 0 || endpointVolume == IntPtr.Zero)
+            {
+                throw new InvalidOperationException($"Failed to activate IAudioEndpointVolume (0x{hr:X8}).");
+            }
+            return action(endpointVolume);
+        }
+        finally
+        {
+            ReleaseComObject(endpointVolume);
+            ReleaseComObject(device);
+            ReleaseComObject(enumerator);
+        }
+    }
+
+    private static VolumeStateResult ReadEndpointVolumeState(IntPtr endpointVolume)
+    {
+        var getScalar = GetComMethod<AudioEndpointVolumeGetMasterScalarDelegate>(endpointVolume, 9);
+        int hrVol = getScalar(endpointVolume, out float scalar);
+        if (hrVol < 0)
+        {
+            throw new InvalidOperationException($"GetMasterVolumeLevelScalar failed (0x{hrVol:X8}).");
+        }
+        var getMute = GetComMethod<AudioEndpointVolumeGetMuteDelegate>(endpointVolume, 15);
+        int hrMute = getMute(endpointVolume, out int muted);
+        if (hrMute < 0)
+        {
+            throw new InvalidOperationException($"GetMute failed (0x{hrMute:X8}).");
+        }
+        int pct = Math.Clamp((int)Math.Round(Math.Clamp(scalar, 0f, 1f) * 100.0), 0, 100);
+        return new VolumeStateResult(pct, muted != 0);
+    }
+
     private static string HandleVolumeGet()
     {
-        int pct = 50;
-        if (waveOutGetVolume(IntPtr.Zero, out uint vol) == 0)
-        {
-            uint left = vol & 0xFFFF;
-            pct = (int)Math.Round((left * 100.0) / 65535.0);
-        }
-        return JsonSerializer.Serialize(new VolumeStateResult(pct, pct == 0), WinHandsJsonContext.Default.VolumeStateResult);
+        var state = WithDefaultAudioEndpointVolume(ReadEndpointVolumeState);
+        return JsonSerializer.Serialize(state, WinHandsJsonContext.Default.VolumeStateResult);
     }
 
     private static string HandleVolumeSet(JsonElement payload)
     {
         int pct = Math.Clamp(GetInt(payload, "percent", 50), 0, 100);
-        uint ch = (uint)Math.Round((pct / 100.0) * 65535.0);
-        _ = waveOutSetVolume(IntPtr.Zero, ch | (ch << 16));
-        return JsonSerializer.Serialize(new VolumeStateResult(pct, pct == 0), WinHandsJsonContext.Default.VolumeStateResult);
+        float targetScalar = pct / 100.0f;
+        var state = WithDefaultAudioEndpointVolume(endpointVolume =>
+        {
+            var setScalar = GetComMethod<AudioEndpointVolumeSetMasterScalarDelegate>(endpointVolume, 7);
+            int hr = setScalar(endpointVolume, targetScalar, IntPtr.Zero);
+            if (hr < 0)
+            {
+                throw new InvalidOperationException($"SetMasterVolumeLevelScalar failed (0x{hr:X8}).");
+            }
+            return ReadEndpointVolumeState(endpointVolume);
+        });
+        return JsonSerializer.Serialize(state, WinHandsJsonContext.Default.VolumeStateResult);
     }
 
     private static string HandleVolumeMute(JsonElement payload)
     {
         bool muted = GetBool(payload, "muted");
-        if (muted) _ = waveOutSetVolume(IntPtr.Zero, 0);
-        return JsonSerializer.Serialize(new VolumeStateResult(muted ? 0 : 50, muted), WinHandsJsonContext.Default.VolumeStateResult);
+        var state = WithDefaultAudioEndpointVolume(endpointVolume =>
+        {
+            var setMute = GetComMethod<AudioEndpointVolumeSetMuteDelegate>(endpointVolume, 14);
+            int hr = setMute(endpointVolume, muted ? 1 : 0, IntPtr.Zero);
+            if (hr < 0)
+            {
+                throw new InvalidOperationException($"SetMute failed (0x{hr:X8}).");
+            }
+            return ReadEndpointVolumeState(endpointVolume);
+        });
+        return JsonSerializer.Serialize(state, WinHandsJsonContext.Default.VolumeStateResult);
     }
 
     private static string HandleMediaControl(JsonElement payload)
@@ -3046,22 +3162,34 @@ internal static partial class Win32Bridge
         "ctrl" or "control" => 0x11,
         "alt" => 0x12,
         "shift" => 0x10,
-        "win" or "super" => 0x5B,
+        "win" or "super" or "cmd" or "meta" => 0x5B,
         "enter" or "return" => 0x0D,
         "tab" => 0x09,
         "escape" or "esc" => 0x1B,
         "backspace" => 0x08,
-        "delete" => 0x2E,
+        "insert" => 0x2D,
+        "delete" or "del" => 0x2E,
         "space" => 0x20,
-        "left" => 0x25,
-        "up" => 0x26,
-        "right" => 0x27,
-        "down" => 0x28,
+        "left" or "arrowleft" => 0x25,
+        "up" or "arrowup" => 0x26,
+        "right" or "arrowright" => 0x27,
+        "down" or "arrowdown" => 0x28,
         "home" => 0x24,
         "end" => 0x23,
-        "pageup" => 0x21,
-        "pagedown" => 0x22,
-        var s when s.StartsWith('f') && int.TryParse(s[1..], out int fn) && fn is >= 1 and <= 12 => (ushort)(0x6F + fn),
+        "pageup" or "page_up" => 0x21,
+        "pagedown" or "page_down" => 0x22,
+        ";" or "semicolon" => 0xBA,
+        "=" or "equal" or "+" or "plus" => 0xBB,
+        "," or "comma" => 0xBC,
+        "-" or "minus" => 0xBD,
+        "." or "period" or "dot" => 0xBE,
+        "/" or "slash" => 0xBF,
+        "`" or "grave" => 0xC0,
+        "[" or "bracketleft" => 0xDB,
+        "\\" or "backslash" => 0xDC,
+        "]" or "bracketright" => 0xDD,
+        "'" or "apostrophe" => 0xDE,
+        var s when s.StartsWith('f') && int.TryParse(s[1..], out int fn) && fn is >= 1 and <= 24 => (ushort)(0x6F + fn),
         var s when s.Length == 1 && char.IsAsciiLetterOrDigit(s[0]) => (ushort)char.ToUpperInvariant(s[0]),
         _ => 0,
     };

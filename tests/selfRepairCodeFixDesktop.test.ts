@@ -309,15 +309,15 @@ describe("the card's code-fix buttons in main", () => {
     expect(electronBus().app.relaunched).toBe(1);
   });
 
-  it("main wires Restart now to the clean quit, with its own quitting flag; the safe-mode restart keeps exit()", () => {
+  it("main wires Restart now and the safe-mode restart to the clean quit (never app.exit(0))", () => {
     const src = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
     expect(src).toMatch(
       /relaunchApp: \(\) =>\s+relaunchCleanly\(\(\) => \{\s+quitting = true;\s+\}\),/,
     );
     const safeMode = src.slice(src.indexOf("async function restartInSafeMode"));
-    expect(safeMode.slice(0, safeMode.indexOf("\n}\n"))).toMatch(
-      /quitting = true;\s+app\.relaunch\(\);\s+app\.exit\(0\);/,
-    );
+    const body = safeMode.slice(0, safeMode.indexOf("\n}\n"));
+    expect(body).toMatch(/relaunchCleanly\(\(\) => \{\s+quitting = true;\s+\}\);/);
+    expect(body).not.toContain("app.exit(0)");
   });
 });
 

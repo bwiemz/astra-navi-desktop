@@ -9,7 +9,9 @@ import {
 } from "./fastVoiceCommands.ts";
 import {
   ALL_NPU_SENTINEL_BACKEND_IDS,
+  createConfiguredNpuSentinelClient,
   NPU_SENTINEL_BACKENDS,
+  type ConfiguredNpuSentinelClientOptions,
   type NpuSentinelBackendId,
   type NpuSentinelHardwareClass,
   type NpuSentinelSidecarClientLike,
@@ -1152,6 +1154,18 @@ export class Tier1SentinelPlane {
     this.killSwitchTripped = false;
     this.killSwitchReason = null;
     return report;
+  }
+
+  /**
+   * Builds and attaches an explicitly configured NPU/CPU Sentinel sidecar client on demand.
+   * Zero subprocesses are spawned on default cold boot.
+   */
+  async attachConfiguredSidecar(
+    config: ConfiguredNpuSentinelClientOptions,
+    options?: Parameters<Tier1SentinelPlane["attachNpuSidecarClient"]>[1],
+  ) {
+    const client = createConfiguredNpuSentinelClient(config);
+    return this.attachNpuSidecarClient(client, options);
   }
 
   /**

@@ -106,22 +106,33 @@ function historyToAnthropicWire(
       continue;
     }
     if (item.type === "model") {
-      const assistantBlocks: AnthropicBlock[] = [];
-      const toolResults: AnthropicBlock[] = [];
+      let pendingBlocks: AnthropicBlock[] = [];
+      let pendingResults: AnthropicBlock[] = [];
+      const flushPendingTools = (): void => {
+        if (pendingResults.length === 0) return;
+        wire.push({ role: "assistant", content: pendingBlocks });
+        wire.push({ role: "user", content: pendingResults });
+        pendingBlocks = [];
+        pendingResults = [];
+      };
       for (const part of item.response) {
         if (typeof part === "string" && part.length > 0) {
           const clean = stripFoldedBranchMarkup(part);
-          if (clean.length > 0) assistantBlocks.push({ type: "text", text: clean });
+          if (clean.length === 0) continue;
+          if (pendingResults.length > 0) {
+            flushPendingTools();
+          }
+          pendingBlocks.push({ type: "text", text: clean });
         } else if (typeof part === "object" && part.type === "functionCall") {
           counter += 1;
           const id = `toolu_hist_${counter}`;
-          assistantBlocks.push({
+          pendingBlocks.push({
             type: "tool_use",
             id,
             name: nameMap.realToWire.get(part.name) ?? part.name,
             input: (part.params as Record<string, unknown>) ?? {},
           });
-          toolResults.push({
+          pendingResults.push({
             type: "tool_result",
             tool_use_id: id,
             content:
@@ -129,11 +140,10 @@ function historyToAnthropicWire(
           });
         }
       }
-      if (assistantBlocks.length > 0) {
-        wire.push({ role: "assistant", content: assistantBlocks });
-      }
-      if (toolResults.length > 0) {
-        wire.push({ role: "user", content: toolResults });
+      if (pendingResults.length > 0) {
+        flushPendingTools();
+      } else if (pendingBlocks.length > 0) {
+        wire.push({ role: "assistant", content: pendingBlocks });
       }
     }
   }
@@ -193,6 +203,12 @@ class AnthropicChatSession implements ChatSessionLike {
     const modelResponseParts: ChatModelResponse["response"] = [];
     let completedNormally = false;
     let skipHistoryOnFoldFallback = false;
+    let promptError: unknown = null;
+    let currentStepStreamedText = "";
+    const wrappedOnTextChunk = (delta: string): void => {
+      if (delta) currentStepStreamedText += delta;
+      options.onTextChunk?.(delta);
+    };
 
     try {
       const loopResult = await runSharedToolLoop({
@@ -209,7 +225,19 @@ class AnthropicChatSession implements ChatSessionLike {
                 : {}),
             }
           : {}),
-        onTextChunk: options.onTextChunk,
+        onTextChunk: wrappedOnTextChunk,
+        ...(options.onDeclinedToolStep
+          ? {
+              onDeclinedToolStep: () => {
+                currentStepStreamedText = "";
+                options.onDeclinedToolStep?.();
+              },
+            }
+          : {}),
+        onStepTextCommitted: (committedText) => {
+          currentStepStreamedText = "";
+          options.onStepTextCommitted?.(committedText);
+        },
         modelResponseParts,
         resolveToolName: (wireName) => nameMap.wireToReal.get(wireName) ?? wireName,
         executeStep: async (req): Promise<SharedModelStepResult> => {
@@ -266,18 +294,18 @@ class AnthropicChatSession implements ChatSessionLike {
             tools: req.allowTools ? tools : [],
             dataClassification: this.dataClassification,
             maxTokens: req.maxTokens ?? options.maxTokens ?? 1024,
-            temperature: options.temperature ?? 0.4,
+            ...(options.temperature !== undefined && anthropicModelSupportsTemperature(this.modelId)
+              ? { temperature: options.temperature }
+              : {}),
             signal: options.signal,
-            onTextChunk: options.onTextChunk
-              ? (chunk) => {
-                  const clean = foldStripper.push(chunk);
-                  if (clean) options.onTextChunk?.(clean);
-                }
-              : undefined,
+            onTextChunk: (chunk) => {
+              const clean = foldStripper.push(chunk);
+              if (clean) wrappedOnTextChunk(clean);
+            },
             onResponseChunk: options.onResponseChunk,
           });
           const foldTail = foldStripper.flush();
-          if (foldTail) options.onTextChunk?.(foldTail);
+          if (foldTail) wrappedOnTextChunk(foldTail);
           const hadFoldedBranchEcho =
             foldStripper.hadFoldedBranch ||
             containsFoldedBranchMarkup(stepRes.text) ||
@@ -292,8 +320,11 @@ class AnthropicChatSession implements ChatSessionLike {
               id: tc.id,
               wireName: tc.wireName,
               params: tc.params,
+              ...(tc.malformedArguments ? { malformedArguments: true } : {}),
             })),
             textAlreadyStreamed: true,
+            finishReason: stepRes.stopReason ?? null,
+            truncatedByLength: stepRes.stopReason === "max_tokens",
           };
         },
         appendToolTurn: (stepRes, executions) => {
@@ -336,13 +367,30 @@ class AnthropicChatSession implements ChatSessionLike {
             wire.push({ role: "user", content: wrapUpPrompt });
           }
         },
+        appendAssistantMessage: (assistantText) => {
+          wire.push({ role: "assistant", content: assistantText });
+        },
       });
       completedNormally = true;
       skipHistoryOnFoldFallback =
         loopResult.foldedEchoFallbackUsed === true && modelResponseParts.length === 0;
       return loopResult.text;
+    } catch (err) {
+      promptError = err;
+      throw err;
     } finally {
-      if ((completedNormally && !skipHistoryOnFoldFallback) || modelResponseParts.length > 0) {
+      if (!completedNormally && !skipHistoryOnFoldFallback && currentStepStreamedText.trim().length > 0) {
+        const lastPart = modelResponseParts.at(-1);
+        if (lastPart !== currentStepStreamedText) {
+          modelResponseParts.push(currentStepStreamedText);
+        }
+      }
+      const preserveFailedExchange = promptError !== null && !options.signal?.aborted;
+      if (
+        (completedNormally && !skipHistoryOnFoldFallback) ||
+        modelResponseParts.length > 0 ||
+        preserveFailedExchange
+      ) {
         this.history.push(userItem, { type: "model", response: modelResponseParts });
       }
     }
@@ -405,7 +453,7 @@ class AnthropicChatSession implements ChatSessionLike {
       tools: [],
       dataClassification: this.dataClassification,
       maxTokens: 256,
-      temperature: 0,
+      ...(anthropicModelSupportsTemperature(this.modelId) ? { temperature: 0 } : {}),
       signal: extra?.signal,
       stream: false,
     });
@@ -416,6 +464,16 @@ class AnthropicChatSession implements ChatSessionLike {
     // Stateless HTTP client.
   }
 }
+
+/**
+ * Returns false for Claude 4.6+ models where Anthropic rejects `temperature` (HTTP 400).
+ */
+export function anthropicModelSupportsTemperature(modelId: string): boolean {
+  const clean = modelId.trim().toLowerCase();
+  return !/^claude-(?:sonnet|opus|haiku)-(?:4-[6-9]|4-\d{2,}|[5-9](?:$|-|\.))/.test(clean);
+}
+
+const DEFAULT_ANTHROPIC_MODEL = "claude-sonnet-4-6";
 
 export class AnthropicAdapter implements ProviderAdapter {
   readonly id = "anthropic" as const;
@@ -442,7 +500,7 @@ export class AnthropicAdapter implements ProviderAdapter {
       }
     })();
     this.apiKey = options.apiKey?.trim() ?? "";
-    this.defaultModel = options.model?.trim() || "claude-sonnet-4-5";
+    this.defaultModel = options.model?.trim() || DEFAULT_ANTHROPIC_MODEL;
     this.fetchImpl = sameOriginRedirectsOnly(options.fetchImpl ?? fetch);
   }
 
@@ -476,7 +534,7 @@ export class AnthropicAdapter implements ProviderAdapter {
     tools: AnthropicToolSpec[];
     dataClassification: DataClassification;
     maxTokens: number;
-    temperature: number;
+    temperature?: number;
     signal?: AbortSignal;
     onTextChunk?: (delta: string) => void;
     onResponseChunk?: ChatSessionPromptOptions["onResponseChunk"];
@@ -486,9 +544,15 @@ export class AnthropicAdapter implements ProviderAdapter {
     reasoning: string;
     thinkingBlocks: AnthropicBlock[];
     hadThinking: boolean;
-    toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[];
+    toolCalls: {
+      id: string;
+      wireName: string;
+      params: Record<string, unknown>;
+      malformedArguments?: boolean;
+    }[];
     inputTokens: number;
     outputTokens: number;
+    stopReason?: string | null;
   }> {
     assertProviderClassificationAllowed(params.dataClassification, this.locality, "anthropic");
     if (!this.apiKey) {
@@ -496,45 +560,74 @@ export class AnthropicAdapter implements ProviderAdapter {
     }
 
     const useStream = params.stream ?? true;
-    const body: Record<string, unknown> = {
+    const includeTemperature =
+      params.temperature !== undefined && anthropicModelSupportsTemperature(params.modelId);
+    const buildBody = (withTemp: boolean): Record<string, unknown> => ({
       model: params.modelId,
       max_tokens: params.maxTokens,
-      temperature: params.temperature,
+      ...(withTemp && params.temperature !== undefined ? { temperature: params.temperature } : {}),
       messages: params.messages,
       stream: useStream,
       ...(params.system.trim() ? { system: params.system } : {}),
       ...(params.tools.length > 0 ? { tools: params.tools } : {}),
-    };
-
-    const res = await this.fetchImpl(messagesEndpoint(this.baseUrl), {
-      method: "POST",
-      // The key travels in `x-api-key`, which `fetch` would carry to wherever a redirect points.
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": this.apiKey,
-        "anthropic-version": "2023-06-01",
-      },
-      body: JSON.stringify(body),
-      signal: params.signal,
     });
 
+    const postOnce = async (withTemp: boolean): Promise<Response> =>
+      this.fetchImpl(messagesEndpoint(this.baseUrl), {
+        method: "POST",
+        // The key travels in `x-api-key`, which `fetch` would carry to wherever a redirect points.
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": this.apiKey,
+          "anthropic-version": "2023-06-01",
+        },
+        body: JSON.stringify(buildBody(withTemp)),
+        signal: params.signal,
+      });
+
+    let res = await postOnce(includeTemperature);
     if (!res.ok) {
       const errText = await res.text().catch(() => "");
-      throw new Error(
-        `Anthropic API returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 180)}` : ""}`,
-      );
+      if (includeTemperature && res.status === 400 && /temperature/i.test(errText)) {
+        res = await postOnce(false);
+        if (!res.ok) {
+          const retryErrText = await res.text().catch(() => "");
+          throw new Error(
+            `Anthropic API returned HTTP ${res.status}${retryErrText ? `: ${retryErrText.slice(0, 180)}` : ""}`,
+          );
+        }
+      } else {
+        throw new Error(
+          `Anthropic API returned HTTP ${res.status}${errText ? `: ${errText.slice(0, 180)}` : ""}`,
+        );
+      }
     }
 
     const contentType = res.headers.get("content-type") ?? "";
     if (!useStream || !res.body || contentType.includes("application/json")) {
       const json = (await res.json()) as {
+        type?: string;
+        error?: { message?: string } | string;
+        stop_reason?: string | null;
         content?: AnthropicBlock[];
         usage?: { input_tokens?: number; output_tokens?: number };
       };
+      if (json.type === "error" || (json.error !== undefined && json.error !== null)) {
+        const detail =
+          typeof json.error === "string"
+            ? json.error
+            : json.error?.message ?? JSON.stringify(json.error ?? json);
+        throw new Error(`Anthropic API error: ${detail.slice(0, 180)}`);
+      }
       let text = "";
       let reasoning = "";
       const thinkingBlocks: AnthropicBlock[] = [];
-      const toolCalls: { id: string; wireName: string; params: Record<string, unknown> }[] = [];
+      const toolCalls: {
+        id: string;
+        wireName: string;
+        params: Record<string, unknown>;
+        malformedArguments?: boolean;
+      }[] = [];
       for (const blk of json.content ?? []) {
         if (blk.type === "thinking" && typeof blk.thinking === "string") {
           reasoning += blk.thinking;
@@ -564,6 +657,7 @@ export class AnthropicAdapter implements ProviderAdapter {
         toolCalls,
         inputTokens: json.usage?.input_tokens ?? 0,
         outputTokens: json.usage?.output_tokens ?? 0,
+        stopReason: typeof json.stop_reason === "string" ? json.stop_reason : null,
       };
     }
 
@@ -575,6 +669,9 @@ export class AnthropicAdapter implements ProviderAdapter {
     let inThinkingSegment = false;
     let inputTokens = 0;
     let outputTokens = 0;
+    let stopReason: string | null = null;
+    let currentEventType = "";
+    let streamError: Error | null = null;
     const blockAcc = new Map<
       number,
       {
@@ -588,7 +685,16 @@ export class AnthropicAdapter implements ProviderAdapter {
     >();
 
     const handleLine = (line: string): void => {
+      if (streamError) return;
       const trimmed = line.trim();
+      if (!trimmed) {
+        currentEventType = "";
+        return;
+      }
+      if (trimmed.startsWith("event:")) {
+        currentEventType = trimmed.slice(6).trim().toLowerCase();
+        return;
+      }
       if (!trimmed.startsWith("data:")) return;
       const payload = trimmed.slice(5).trim();
       if (!payload || payload === "[DONE]") return;
@@ -599,11 +705,30 @@ export class AnthropicAdapter implements ProviderAdapter {
         return;
       }
       const evType = ev["type"];
+      if (
+        currentEventType === "error" ||
+        evType === "error" ||
+        (ev["error"] !== undefined && ev["error"] !== null)
+      ) {
+        const errObj = ev["error"];
+        const detail =
+          typeof errObj === "string"
+            ? errObj
+            : errObj && typeof errObj === "object" && typeof (errObj as { message?: unknown }).message === "string"
+              ? String((errObj as { message: string }).message)
+              : JSON.stringify(errObj ?? ev);
+        streamError = new Error(`Anthropic stream error: ${detail.slice(0, 180)}`);
+        return;
+      }
       if (evType === "message_start") {
         const msg = ev["message"] as Record<string, unknown> | undefined;
         const usage = msg?.["usage"] as Record<string, unknown> | undefined;
         if (typeof usage?.["input_tokens"] === "number") inputTokens = usage["input_tokens"];
       } else if (evType === "message_delta") {
+        const delta = ev["delta"] as Record<string, unknown> | undefined;
+        if (typeof delta?.["stop_reason"] === "string" && delta["stop_reason"].length > 0) {
+          stopReason = delta["stop_reason"];
+        }
         const usage = ev["usage"] as Record<string, unknown> | undefined;
         if (typeof usage?.["output_tokens"] === "number") outputTokens = usage["output_tokens"];
       } else if (evType === "content_block_start") {
@@ -676,17 +801,20 @@ export class AnthropicAdapter implements ProviderAdapter {
 
     try {
       while (true) {
+        if (streamError) break;
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let nl = buffer.indexOf("\n");
-        while (nl !== -1) {
+        while (nl !== -1 && !streamError) {
           handleLine(buffer.slice(0, nl));
           buffer = buffer.slice(nl + 1);
           nl = buffer.indexOf("\n");
         }
+        if (streamError) break;
       }
-      if (buffer.trim()) handleLine(buffer);
+      if (!streamError && buffer.trim()) handleLine(buffer);
+      if (streamError) throw streamError;
       if (inThinkingSegment) {
         inThinkingSegment = false;
         params.onResponseChunk?.({
@@ -696,6 +824,9 @@ export class AnthropicAdapter implements ProviderAdapter {
         });
       }
     } finally {
+      if (streamError) {
+        await reader.cancel().catch(() => undefined);
+      }
       reader.releaseLock();
     }
 
@@ -712,15 +843,27 @@ export class AnthropicAdapter implements ProviderAdapter {
       .filter(([, b]) => b.type === "tool_use" && b.name.length > 0)
       .map(([, b]) => {
         let parsedParams: Record<string, unknown> = {};
-        try {
-          const parsed = JSON.parse(b.jsonBuf || "{}") as unknown;
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-            parsedParams = parsed as Record<string, unknown>;
+        let malformedArguments = false;
+        const rawJson = b.jsonBuf.trim();
+        if (rawJson.length > 0) {
+          try {
+            const parsed = JSON.parse(rawJson) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              parsedParams = parsed as Record<string, unknown>;
+            } else {
+              malformedArguments = true;
+            }
+          } catch {
+            malformedArguments = true;
+            parsedParams = {};
           }
-        } catch {
-          parsedParams = {};
         }
-        return { id: b.id, wireName: b.name, params: parsedParams };
+        return {
+          id: b.id,
+          wireName: b.name,
+          params: parsedParams,
+          ...(malformedArguments ? { malformedArguments: true } : {}),
+        };
       });
 
     return {
@@ -731,6 +874,7 @@ export class AnthropicAdapter implements ProviderAdapter {
       toolCalls,
       inputTokens,
       outputTokens,
+      stopReason,
     };
   }
 
@@ -774,6 +918,8 @@ export class AnthropicAdapter implements ProviderAdapter {
       provider: "anthropic",
       modelId,
       locality: this.locality,
+      ...(result.stopReason ? { finishReason: result.stopReason } : {}),
+      ...(result.stopReason === "max_tokens" ? { truncatedByLength: true } : {}),
       usage: {
         inputTokens: result.inputTokens,
         outputTokens: result.outputTokens,

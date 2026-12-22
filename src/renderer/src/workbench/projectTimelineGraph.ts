@@ -216,6 +216,7 @@ export function renderWorkbenchProjectTimelineGraphPanel(
   const toggleHistCb = document.createElement("input");
   toggleHistCb.type = "checkbox";
   toggleHistCb.id = "pg-show-superseded-toggle";
+  toggleHistCb.setAttribute("aria-label", "Show superseded history");
   toggleHistCb.checked = uiState.showSuperseded;
   toggleHistCb.addEventListener("change", () => {
     uiState.showSuperseded = toggleHistCb.checked;
@@ -563,6 +564,7 @@ export function renderWorkbenchProjectTimelineGraphPanel(
       const fullSolLabel = el("label", "btn-row");
       const fullSolCb = document.createElement("input");
       fullSolCb.type = "checkbox";
+      fullSolCb.setAttribute("aria-label", `Show full solution for ${rec.skillId}`);
       fullSolCb.checked = rec.showFullSolutionOptIn;
       fullSolCb.disabled = snapshot.locked;
       fullSolCb.dataset["showFullSolutionToggle"] = rec.skillId;

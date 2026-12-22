@@ -77,6 +77,14 @@ export interface ObservedReflexFrame {
   readonly atMs: number;
   readonly app?: string;
   readonly title?: string;
+  readonly roiHash?: string;
+  readonly expectedRoiHash?: string;
+  readonly modalAlertScore?: number;
+  readonly targetMovedPx?: number;
+  readonly uiSettledMs?: number;
+  readonly activeBrainReasoning?: boolean;
+  readonly pendingHidAction?: boolean;
+  readonly waitingForUiSettle?: boolean;
 }
 
 export interface FeedObservedFrameResult {
@@ -309,6 +317,7 @@ export function createRealtimeReflexHandlers(
   const getStatus = async (): Promise<RealtimeReflexStatusView> => {
     const vaultLocked = deps.isLocked();
     const cfg = readConfigReflex();
+    nightWatch.setEnabled(cfg.nightWatchEnabled && !estopActive);
     const gov = deps.getResourceGovernor();
     const govReflex = gov?.getReflexResourceStatus();
     const substrate = readLiveTrack1Substrate();
@@ -475,6 +484,7 @@ export function createRealtimeReflexHandlers(
     }
     if (typeof req.nightWatchEnabled === "boolean") {
       nextPatch["nightWatchEnabled"] = req.nightWatchEnabled;
+      nightWatch.setEnabled(req.nightWatchEnabled && !estopActive);
     }
     if (typeof req.simulateAntiCheatLock === "boolean") {
       simulatedAntiCheatLock = req.simulateAntiCheatLock;
@@ -810,6 +820,40 @@ export function createRealtimeReflexHandlers(
     const motionDelta = prevFrameMeanLuma === null ? 0 : Math.abs(meanLuma - prevFrameMeanLuma);
     prevFrameMeanLuma = meanLuma;
 
+    if (cfg.nightWatchEnabled && !estopActive) {
+      nightWatch.setEnabled(true);
+      const nw = nightWatch.evaluateFrame({
+        frameSeq: recentP2aSamplesMs.length + 1,
+        timestampMs: Math.max(0, Math.trunc(frame.atMs)),
+        roiHash: frame.roiHash ?? `${outW}x${outH}:${Math.round(meanLuma)}:${Math.round(motionDelta)}`,
+        ...(frame.expectedRoiHash !== undefined ? { expectedRoiHash: frame.expectedRoiHash } : {}),
+        meanLumaDelta: motionDelta / 255,
+        modalAlertScore: frame.modalAlertScore ?? 0,
+        targetMovedPx: frame.targetMovedPx ?? 0,
+        uiSettledMs: frame.uiSettledMs ?? 0,
+        activeBrainReasoning: frame.activeBrainReasoning ?? false,
+        pendingHidAction: frame.pendingHidAction ?? false,
+        waitingForUiSettle: frame.waitingForUiSettle ?? false,
+      });
+      const nwSnap = nightWatch.snapshot();
+      telemetry = {
+        ...telemetry,
+        nightWatchInterrupts: nwSnap.interruptCount,
+        nightWatchVoids: nwSnap.voidCount,
+        nightWatchWakes: nwSnap.wakeCount,
+      };
+      if (nw.decision === "Interrupt" || nw.decision === "Void") {
+        void emitHudUpdate();
+        return {
+          dispatched: false,
+          reason: nw.decision === "Interrupt" ? "night_watch_interrupt" : "night_watch_void",
+          sampleCount: recentP2aSamplesMs.length,
+        };
+      }
+    } else {
+      nightWatch.setEnabled(false);
+    }
+
     const resp = await tickTierA({
       pixels,
       width: outW,
@@ -879,6 +923,8 @@ export function createRealtimeReflexHandlers(
     "realtimeReflex.clearEstop": async () => clearEstop(),
     "realtimeReflex.ensureEngine": async () => startNativeEngine(),
     "realtimeReflex.tickTierA": async (params) => tickTierA(params),
+    "realtimeReflex.feedFrame": async (params) =>
+      feedObservedFrame(params as unknown as ObservedReflexFrame),
   });
 
   return {

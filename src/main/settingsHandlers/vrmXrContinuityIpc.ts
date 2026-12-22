@@ -594,6 +594,13 @@ export function registerVrmXrContinuityIpc(deps: VrmXrContinuityIpcDeps): void {
       const req = asRecord(rawReq) as unknown as VrmXrPresenceRequest;
       const active = req.active === true;
       const glassesWorn = req.glassesWorn === true;
+      if (active && config.value.stage.xrHudEnabled === false) {
+        return {
+          ok: false,
+          error: "XR HUD is disabled in Settings.",
+          status: await buildStatus(),
+        };
+      }
       try {
         const client = deps.attachedClient?.() ?? null;
         if (client) {

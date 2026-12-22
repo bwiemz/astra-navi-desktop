@@ -253,6 +253,15 @@ export const WATCH_SWITCHES_NODES: readonly PanelNode[] = [
     "label",
     { class: "row switch" },
     [
+      ["input", { id: "presenceLockOnAway", type: "checkbox" }],
+      ["span", { class: "what" }, ["Lock PC when phone leaves"]],
+      ["span", { class: "why" }, ["Off by default. Locks your screen when paired phone presence reports away."]],
+    ],
+  ],
+  [
+    "label",
+    { class: "row switch" },
+    [
       ["input", { id: "startAtLogin", type: "checkbox" }],
       ["span", { class: "what" }, ["Start when I log in"]],
     ],

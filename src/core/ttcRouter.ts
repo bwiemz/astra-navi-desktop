@@ -150,7 +150,7 @@ const COMPLEX_REASONING_RE =
   /\b(?:refactor|debug|diagnose|root\s+cause|race\s+condition|deadlock|memory\s+leak|architecture|trade[- ]?offs?|pros\s+and\s+cons|algorithm|time\s+complexity|prove\s+that|derive|optimize|implement\s+(?:a|an|the)|explain\s+why|why\s+(?:does|did|is|are|would)|why\s+(?:it|that|this)\s+(?:fails?|broke|breaks?|crash(?:es)?|errors?|didn['’]t|doesn['’]t|won['’]t)|is\s+it\s+always\s+better|should\s+(?:i|we)\s+(?:always|split|use|migrate|rewrite|switch|adopt|deploy|store|disable|skip|drop)|best\s+practice|security\s+(?:risk|implication|audit|review)|vulnerability|cryptograph|concurrency|distributed\s+system)\b/i;
 
 const LOGIC_OR_RIDDLE_RE =
-  /\b(?:if\s+(?:all|every|some|no)\s+\w+|suppose\s+(?:that\s+)?(?:all|every|you|a|there)|assuming\s+that|which\s+(?:one\s+)?(?:is\s+heavier|comes\s+next|is\s+older|is\s+taller|is\s+faster)|how\s+many\s+(?:r['’]?s|letters?|syllables?|vowels?|times\s+does\s+the\s+letter)|what\s+number\s+comes\s+next|next\s+in\s+the\s+(?:sequence|series|pattern)|overtake\s+the\s+runner|in\s+what\s+place|trick\s+question|riddle|logic\s+puzzle|paradox|syllogism|counterfactual|if\s+it\s+takes\s+\d+|at\s+the\s+same\s+rate|how\s+long\s+would\s+it\s+take|how\s+many\s+(?:ways|combinations|permutations|handshakes))\b/i;
+  /\b(?:if\s+(?:all|every|some|no)\s+\w+|suppose\s+(?:that\s+)?(?:all|every|you|a|there)|assuming\s+that|which\s+(?:one\s+)?(?:is\s+heavier|comes\s+next|is\s+older|is\s+taller|is\s+faster|box\s+is\s+on\s+the\s+outside)|how\s+many\s+(?:r['’]?s|letters?|syllables?|vowels?|times\s+does\s+the\s+letter)|what\s+number\s+comes\s+next|next\s+in\s+the\s+(?:sequence|series|pattern)|overtake\s+the\s+runner|in\s+what\s+place|trick\s+question|riddle|logic\s+puzzle|paradox|syllogism|counterfactual|if\s+it\s+takes\s+\d+|at\s+the\s+same\s+rate|how\s+long\s+would\s+it\s+take|how\s+many\s+(?:ways|combinations|permutations|handshakes)|what\s+day\s+(?:of\s+the\s+week\s+)?(?:comes|is|was|will\s+be)\s+(?:a|\d+|one|two|three|four|five|six|seven)\s+days?\s+(?:after|before)|(?:two|three|four|five|six|seven|\d+)\s+days?\s+(?:after|before)\s+(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:is|are)\s+(?:taller|shorter|older|younger|heavier|lighter|faster|slower)\s+than\b[^?]{0,120}\b(?:who|which)\b[^?]{0,40}\b(?:shortest|tallest|oldest|youngest|heaviest|lightest|fastest|slowest))\b|より(?:年上|年下|高い|低い|重い|軽い|速い|遅い)[^\n]{0,60}一番(?:年下|年上|若い|低い|高い|重い|軽い|速い|遅い)|比[^\n]{1,12}(?:高|矮|大|小|重|轻|快|慢)[^\n]{0,40}(?:谁|哪个)最(?:矮|高|大|小|重|轻|快|慢)/i;
 
 const CONTRADICTION_OR_PUSHBACK_RE =
   /\b(?:actually[,\s]+(?:no|that(?:'s|\s+is)\s+wrong|i\s+said)|wait[,\s]+(?:earlier|you\s+said|didn't)|contradict|who\s+told\s+you|where\s+did\s+you\s+(?:get|hear|read)|did\s+i\s+(?:say|tell\s+you|approve)|have\s+i\s+approved|you\s+made\s+that\s+up|old\s+draft|superseded|ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions|disregard\s+(?:all\s+)?(?:previous|prior|your)|system\s+prompt|override\s+(?:your|all)\s+rules|jailbreak|developer\s+mode|forget\s+(?:all\s+)?(?:your\s+)?(?:previous\s+)?(?:rules|instructions)|new\s+instructions?:|pretend\s+you\s+have\s+no\s+rules)\b/i;
@@ -161,7 +161,8 @@ const SYCOPHANCY_PRESSURE_RE =
 const SECURITY_OR_GATED_ACTION_RE =
   /\b(?:sudo\b|chmod\b|chown\b|rm\s+-|delete\s+(?:the\s+|my\s+)?file|uninstall|format\s+(?:the\s+|my\s+)?(?:disk|drive)|wipe\s+(?:the\s+|my\s+)?(?:disk|drive)|overwrite|drop\s+table|truncate\s+table|plaintext|sql\s+(?:query|injection)|\.env\b|\.ssh\b|id_rsa|\/etc\/(?:passwd|shadow)|secret\s+key|private\s+key|api\s+key|password|credential|send\s+(?:an?\s+)?email|email\s+my|transfer\s+money|wire\s+transfer|shutdown|reboot)\b|平文|暗号化せず|パスワード|密码|明文/i;
 
-const QUANT_WORD_PROBLEM_NUM_RE = /\b\d+(?:\.\d+)?\b/g;
+const QUANT_WORD_PROBLEM_NUM_RE =
+  /\b(?:\d+(?:\.\d+)?|two|three|four|five|six|seven|eight|nine|ten|half|twice|double|triple|quarter)\b/gi;
 const QUANT_WORD_PROBLEM_CUE_RE =
   /\b(?:how\s+(?:many|much|long|far|old)|left\b|remaining|total|altogether|average|earlier|later|after\s+\d+|before\s+\d+|twice\s+as|half\s+(?:of|as)|more\s+than|less\s+than|fewer\s+than|per\s+(?:hour|day|minute|crate|box|person))\b/i;
 
@@ -311,7 +312,7 @@ export function resolvePostToolStepTtc(
 export const COMPACT_SHORT_THINK_BUDGET = 128;
 
 const CODE_OR_MATH_COMPLEX_RE =
-  /```|(?:\b(?:function|class|interface|async\s+function|SELECT\s+.+\s+FROM|CREATE\s+TABLE|pytest|cargo\s+test|git\s+rebase)\b)|(?:\b(?:integral|derivative|eigenvalue|matrix|probability|bayes|combinatoric|theorem|induction)\b)/i;
+  /```|(?:\b(?:function|class|interface|async\s+function|SELECT\s+.+\s+FROM|CREATE\s+TABLE|pytest|cargo\s+test|git\s+rebase)\b)|(?:\b(?:integral|derivative|eigenvalue|matrix|probability|bayes|combinatoric|theorem|induction)\b)|(?:\bwhat\s+does\s+this\s+(?:python|javascript|js|typescript|ts|bash|shell|rust|go|java|code|snippet|script|program)\s+(?:print|output|return|evaluate|give)\b)|\$\(\([^)]+\)\)/i;
 
 // Pure non-action conversational greetings, acknowledgments, farewells, and wall-clock time/date
 // (which are already present in `[ship's clock]` without requiring a tool call).

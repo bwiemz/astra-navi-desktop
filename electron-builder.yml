@@ -2,6 +2,7 @@ appId: app.astranavi.Desktop
 productName: Astra Navi Desktop
 copyright: Copyright © 2026 Astra Navi Contributors (MIT)
 npmRebuild: false
+afterPack: scripts/apply-electron-fuses.mjs
 directories:
   output: dist
   buildResources: assets

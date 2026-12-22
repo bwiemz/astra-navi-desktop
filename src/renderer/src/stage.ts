@@ -293,6 +293,7 @@ export class Stage {
   private readonly procedural = new ProceduralAvatarController();
   private readonly oculesics = new OculesicsGazeController();
   private readonly prosodyChoreography = new ProsodyChoreographyController();
+  private prosodyChoreographyEnabled = true;
   private readonly neural: StageNeuralOculesicsController;
   private readonly webcamHologram: StageWebcamHologramController;
   private readonly transientProps: StageTransientPropsController;
@@ -503,6 +504,25 @@ export class Stage {
       clearLast2DFrameAt: () => {
         this.last2DFrameAtMs = null;
       },
+      releaseGpuResources: () => {
+        const w = typeof this.canvas.width === "number" ? this.canvas.width : 0;
+        const h = typeof this.canvas.height === "number" ? this.canvas.height : 0;
+        let freed = 0;
+        if (w > 1 || h > 1) {
+          freed = w * h * 4 * 2;
+          this.canvas.width = 1;
+          this.canvas.height = 1;
+        }
+        if (typeof (this.engine as { wipeCaches?: (bruteForce?: boolean) => void }).wipeCaches === "function") {
+          (this.engine as { wipeCaches: (bruteForce?: boolean) => void }).wipeCaches(true);
+        }
+        return freed;
+      },
+      restoreGpuResources: () => {
+        if (typeof this.engine.resize === "function") {
+          this.engine.resize();
+        }
+      },
       stir: () => this.stir(),
     });
     this.stageContextYield = this.yield2d.createStageContextYieldHandle();
@@ -671,7 +691,11 @@ export class Stage {
   } {
     return this.neural.configureNeuralFaceGesture(options);
   }
-  setProsodyChoreographyEnabled(enabled: boolean): void { this.prosodyChoreography.setEnabled(enabled); }
+  setProsodyChoreographyEnabled(enabled: boolean): void {
+    this.prosodyChoreographyEnabled = enabled;
+    this.prosodyChoreography.setEnabled(enabled);
+    if (!enabled) this.faceState.speechCueBoost = { eyebrowRaise: 0, headTiltDeg: 0 };
+  }
   getProsodyChoreographyTelemetry(): ProsodyChoreographyTelemetry { return this.prosodyChoreography.getTelemetry(); }
   pushAudio2FaceFrame(frame: Audio2Face3DFrame): boolean { return this.neural.pushAudio2FaceFrame(frame); }
   feedNeuralAudioChunk(
@@ -1408,6 +1432,7 @@ export class Stage {
   }
 
   processSpeechTextDelta(delta: string, nowMs = performance.now()): SpeechBeatEvent | null {
+    if (!this.prosodyChoreographyEnabled) return null;
     const beat = this.speechBeat.push(delta, nowMs);
     if (!beat) return null;
     this.faceState.speechCueBoost = {

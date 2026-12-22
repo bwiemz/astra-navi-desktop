@@ -353,6 +353,12 @@ describe("Perf Wave 4 Hotfix: MTP 0.12 Break-Even Floor & Muse-Glimmer Always-Th
       grammar: moodGrammar,
       tokenBias: createWordLogitBiasCarrier([{ text: "I", logit: -4 }]),
     });
+    await qwen4Session.prompt("Quick single tool recall", {
+      budgets: { thoughtTokens: 128 },
+      ttcTier: "short_think",
+      grammar: moodGrammar,
+      tokenBias: createWordLogitBiasCarrier([{ text: "I", logit: -4 }]),
+    } as ManagedLlamaSessionPromptOptions);
     await qwen4Session.prompt("Reason deeply", {
       budgets: { thoughtTokens: 256 },
       ttcTier: "short_think",
@@ -360,13 +366,16 @@ describe("Perf Wave 4 Hotfix: MTP 0.12 Break-Even Floor & Muse-Glimmer Always-Th
       tokenBias: createWordLogitBiasCarrier([{ text: "I", logit: -4 }]),
     } as ManagedLlamaSessionPromptOptions);
 
-    expect(qwen4Srv.chatBodies).toHaveLength(2);
+    expect(qwen4Srv.chatBodies).toHaveLength(3);
     expect(qwen4Srv.chatBodies[0]?.["chat_template_kwargs"]).toEqual({ enable_thinking: false });
     expect(qwen4Srv.chatBodies[0]?.["grammar"]).toBe(moodGrammar);
     expect(qwen4Srv.chatBodies[0]?.["logit_bias"]).toEqual({ "353": -4 });
     expect(qwen4Srv.chatBodies[1]?.["chat_template_kwargs"]).toEqual({ reasoning_effort: "low" });
     expect(qwen4Srv.chatBodies[1]?.["grammar"]).toBeUndefined();
     expect(qwen4Srv.chatBodies[1]?.["logit_bias"]).toBeUndefined();
+    expect(qwen4Srv.chatBodies[2]?.["chat_template_kwargs"]).toEqual({ reasoning_effort: "high" });
+    expect(qwen4Srv.chatBodies[2]?.["grammar"]).toBeUndefined();
+    expect(qwen4Srv.chatBodies[2]?.["logit_bias"]).toBeUndefined();
     await qwen4Backend.dispose();
   });
 });

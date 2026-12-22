@@ -531,11 +531,12 @@ describe("what her window's page may ask of the app", () => {
     expect(source.slice(refreshAt, refreshAt + 220), "refreshInstructions()").toContain(
       "toldStopped()",
     );
-    const newConvAt = traySource.indexOf("?.newConversation()");
+    const newConvAt = traySource.indexOf("brain.newConversation()");
     expect(newConvAt, "newConversation()").toBeGreaterThan(-1);
     expect(traySource.slice(newConvAt, newConvAt + 220), "newConversation()").toContain(
       "deps.toldStopped()",
     );
+    expect(traySource, "attached newConversation").toContain("deps.newConversation?.()");
   });
 
   // A late message from a page that is gone must not pass for her window's: the one gate is

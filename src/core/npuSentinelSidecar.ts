@@ -1110,3 +1110,22 @@ export class LlamaCpuTernarySentinelClient implements NpuSentinelSidecarClientLi
     this.child = null;
   }
 }
+
+export type ConfiguredNpuSentinelClientOptions =
+  | ({ readonly kind: "npu-ndjson" } & NpuSentinelNdjsonClientOptions)
+  | ({ readonly kind: "llama-cpu-ternary" } & ConstructorParameters<
+      typeof LlamaCpuTernarySentinelClient
+    >[0]);
+
+/**
+ * Constructs an explicit NPU NDJSON or CPU ternary `llama-server` Sentinel client on demand
+ * without spawning anything on default cold boot (`CLM-60`, `CLM-165`).
+ */
+export function createConfiguredNpuSentinelClient(
+  opts: ConfiguredNpuSentinelClientOptions,
+): NpuSentinelSidecarClientLike {
+  if (opts.kind === "llama-cpu-ternary") {
+    return new LlamaCpuTernarySentinelClient(opts);
+  }
+  return new NpuSentinelNdjsonClient(opts);
+}

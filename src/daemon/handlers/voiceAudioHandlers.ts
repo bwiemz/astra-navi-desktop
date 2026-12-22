@@ -22,6 +22,7 @@ import {
   registerFastVoiceVerifiedReceipts,
   type UtteranceBusTelemetrySnapshot,
 } from "../../core/receiptUtteranceBus.ts";
+import { AudioRuntimeTierManager } from "../../core/audioRuntimeTiers.ts";
 import type { StandingOrders } from "../../core/standingOrders.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import {
@@ -176,6 +177,17 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
   let voiceOpen = false;
   let ears: HearingTranscriber | null = null;
   const initialDuplexCfg = deps.config.value.voice.duplexVoice;
+  const audioRuntimeManager = new AudioRuntimeTierManager();
+  const hydrateAudioRuntimeFromConfig = (): void => {
+    const persisted = deps.config.value.computeAudio;
+    if (!persisted) return;
+    audioRuntimeManager.hydrateFromPersisted({
+      audioTier: persisted.audioTier,
+      byoEndpoints: persisted.byoEndpoints,
+      consents: persisted.consents,
+    });
+  };
+  hydrateAudioRuntimeFromConfig();
   let cachedDaemonOsVoice: OsSpeechVoice | null | undefined;
   let inDuplexDaemonStop = false;
   const resolveDaemonDuplexBackend = (): VoiceBackend | null => {
@@ -944,6 +956,10 @@ export function createVoiceAudioHandlers(deps: VoiceAudioHandlerDeps): VoiceAudi
       "voice.clearFollowUps": () => {
         if (deps.getBrain()?.isDryRunMode() !== true) deps.getFastFollowUps()?.clear();
         return { ok: true };
+      },
+      "voice.audioRuntimeStatus": () => {
+        hydrateAudioRuntimeFromConfig();
+        return audioRuntimeManager.snapshot();
       },
     };
   }

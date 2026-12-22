@@ -410,6 +410,8 @@ export interface ToolHost {
   dryRun?: boolean;
   /** Optional CoW CausalDryRunner used to simulate commands/writes during dry-run mode. */
   dryRunner?: CausalDryRunner;
+  /** When true (tier10.microSandbox), run_command executes exclusively inside rootless bwrap or refuses fail-closed. */
+  microSandbox?: boolean;
   /** Optional zero-tool QuarantinedReader used to isolate untrusted web/external content (F6.2). */
   quarantinedReader?: QuarantinedReader;
   /** Optional verbatim current-turn evidence (user turns + tool outputs) for H1.2 write-time memory entailment. */
@@ -1489,11 +1491,27 @@ export function createTools(host: ToolHost): ChatSessionModelFunctions {
           }
           let result;
           try {
-            result = await runCommand(input.command, {
-              cwd: policy.workspace,
-              timeoutMs: COMMAND_TIMEOUT_MS,
-              signal: host.signal(),
-            });
+            if (host.microSandbox === true) {
+              const dryMod = await import("./dryRun.ts");
+              const bwrapOk = await dryMod.defaultProbeBwrapIsolation();
+              if (!bwrapOk) {
+                return "Refused to run command: Micro-Sandbox Execution is enabled, but rootless bubblewrap (bwrap) isolation is unavailable on this host.";
+              }
+              result = await dryMod.defaultRunBwrapShell(
+                dryMod.buildDryRunBwrapArgs(policy.workspace, policy.workspace, input.command),
+                {
+                  cwd: policy.workspace,
+                  timeoutMs: COMMAND_TIMEOUT_MS,
+                  signal: host.signal(),
+                },
+              );
+            } else {
+              result = await runCommand(input.command, {
+                cwd: policy.workspace,
+                timeoutMs: COMMAND_TIMEOUT_MS,
+                signal: host.signal(),
+              });
+            }
           } finally {
             if (capturedSnapshotId && host.snapshotAfterChange) {
               await host.snapshotAfterChange(capturedSnapshotId).catch(() => undefined);

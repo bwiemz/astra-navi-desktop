@@ -370,6 +370,7 @@ interface SnapshotUndoManagerLike {
     reason: string;
     workspace?: string;
   }): Promise<{ snapshotId: string; backend: string }>;
+  recordPostChange(snapshotId: string): Promise<unknown>;
   listSnapshots(limit?: number): Promise<{ snapshotId: string }[]>;
   undo(snapshotId: string): Promise<{
     ok: boolean;
@@ -1140,6 +1141,7 @@ describe("Tier 4 — Real-World User Workloads (T4-W01..T4-W10)", () => {
     ).toBeNull();
 
     await writeFile(reportPath, `v2: ${extractRes.data?.summary ?? ""}`, "utf8");
+    await snapMgr.recordPostChange(snap.snapshotId);
     expect(await readFile(reportPath, "utf8")).toContain("420 units");
 
     const undoRes = await snapMgr.undo(snap.snapshotId);

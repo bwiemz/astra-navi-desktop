@@ -188,6 +188,16 @@ export class NightWatchWatcher {
   private continueCount = 0;
   private savedWaitMs = 0;
   private lastDecision: NightWatchDecision = "Continue";
+  private enabled = true;
+
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    if (!enabled) this.lastDecision = "Continue";
+  }
+
+  isEnabled(): boolean {
+    return this.enabled;
+  }
 
   constructor(
     options: {
@@ -207,6 +217,16 @@ export class NightWatchWatcher {
 
   evaluateFrame(frame: NightWatchRoiFrame): NightWatchEvaluationResult {
     const t0 = performance.now();
+    if (!this.enabled) {
+      this.lastDecision = "Continue";
+      return {
+        decision: "Continue",
+        reason: "NightWatch watcher disabled in Settings.",
+        frameSeq: frame.frameSeq,
+        latencyMs: Math.max(0.01, performance.now() - t0),
+        source: "deterministic-fast-path",
+      };
+    }
     this.evaluations += 1;
 
     // 1. `Void` — discard pending click right before HID if target drifted or ROI hash diverged.

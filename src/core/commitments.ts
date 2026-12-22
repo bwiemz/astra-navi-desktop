@@ -319,6 +319,8 @@ function copyOf(c: Commitment): Commitment {
   return structuredClone(c);
 }
 
+export const COMMITMENTS_SEALED_FILE = "commitments.enc";
+
 /** The durable record of the builds she promised to watch. */
 export class CommitmentLedger {
   private readonly options: CommitmentLedgerOptions;
@@ -331,7 +333,7 @@ export class CommitmentLedger {
   constructor(options: CommitmentLedgerOptions) {
     this.options = options;
     this.sealed = options.encryptedStore
-      ? new SealedDocument(options.file, options.encryptedStore, "commitments.enc")
+      ? new SealedDocument(options.file, options.encryptedStore, COMMITMENTS_SEALED_FILE)
       : null;
   }
 

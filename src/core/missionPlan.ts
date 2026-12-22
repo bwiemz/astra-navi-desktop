@@ -1127,6 +1127,8 @@ export class MissionBoard {
    */
   private readonly unsavedCancels = new Map<string, boolean>();
   private disposed = false;
+  private loaded = false;
+  private loadPromise: Promise<void> | null = null;
 
   private readonly sealed: SealedDocument | null;
 
@@ -1358,6 +1360,27 @@ export class MissionBoard {
     }
   }
 
+  /** Lazily loads persisted missions once so CLI or early-startup writes never overwrite existing missions. */
+  async ensureLoaded(options: { advance?: boolean } = {}): Promise<void> {
+    if (!this.loaded) {
+      if (!this.loadPromise) {
+        this.loadPromise = this.loadFromDisk()
+          .then(() => {
+            this.loaded = true;
+          })
+          .finally(() => {
+            this.loadPromise = null;
+          });
+      }
+      await this.loadPromise;
+    }
+    if (options.advance === true) {
+      for (const mission of this.missions) {
+        if (mission.state === "planned") this.advance(mission.id);
+      }
+    }
+  }
+
   /**
    * Reads the missions written down and takes each up where it stood. A step that was
    * running when she was closed is marked as interrupted, and its mission stops there.
@@ -1367,6 +1390,10 @@ export class MissionBoard {
    * therefore costs one more question for a step that was approved and still waiting.
    */
   async load(): Promise<void> {
+    await this.ensureLoaded({ advance: true });
+  }
+
+  private async loadFromDisk(): Promise<void> {
     let found: DurableMission[] = [];
     let text: string | null = null;
     try {
@@ -1446,9 +1473,6 @@ export class MissionBoard {
     }
     if (changed) await this.save();
     if (this.pinnedView()) this.notifyPinned();
-    for (const mission of this.missions) {
-      if (mission.state === "planned") this.advance(mission.id);
-    }
   }
 
   private save(): Promise<void> {
@@ -1502,6 +1526,7 @@ export class MissionBoard {
 
   /** Pins one mission for paired devices (at the PC only). Replaces any earlier pin. */
   async pinToDevices(id: string): Promise<DurableMission | null> {
+    await this.ensureLoaded();
     const target = this.missions.find((entry) => entry.id === id);
     if (!target || target.state === "cancelled") return null;
     for (const entry of this.missions) {
@@ -1516,6 +1541,7 @@ export class MissionBoard {
 
   /** Unpins the pinned mission (or the named one if it is pinned). */
   async unpinFromDevices(id?: string): Promise<boolean> {
+    await this.ensureLoaded();
     let changed = false;
     for (const entry of this.missions) {
       if (entry.pinnedToDevices && (id === undefined || entry.id === id)) {
@@ -1532,6 +1558,7 @@ export class MissionBoard {
 
   /** Appends a steering note to a mission thread (devices may steer only the pinned mission). */
   async steer(id: string, text: string, by: AnsweredFrom): Promise<DurableMission | null> {
+    await this.ensureLoaded();
     const mission = this.missions.find((entry) => entry.id === id);
     if (!mission || mission.state === "completed" || mission.state === "cancelled") return null;
     if (by.from === "device" && !mission.pinnedToDevices) return null;
@@ -1548,6 +1575,7 @@ export class MissionBoard {
    * True only when this request cancelled it and that was written down.
    */
   async cancelPinned(id: string, by: AnsweredFrom): Promise<boolean> {
+    await this.ensureLoaded();
     const mission = this.missions.find((entry) => entry.id === id);
     if (!mission || !mission.pinnedToDevices) return false;
     return (await this.cancel(id, by)) === "cancelled";
@@ -1555,6 +1583,7 @@ export class MissionBoard {
 
   /** Wakes missions waiting on a standing order once that order triggers. */
   async wakeForOrder(orderId: string, summary?: string): Promise<number> {
+    await this.ensureLoaded();
     let woken = 0;
     const now = this.now();
     const touchedIds: string[] = [];
@@ -1594,6 +1623,7 @@ export class MissionBoard {
 
   /** Takes a planned mission on and begins it. Throws, in words for her, when there are too many. */
   async add(mission: DurableMission): Promise<DurableMission> {
+    await this.ensureLoaded();
     // A plan with a step the rules will not have at all is not taken on: better said
     // now than after the steps before it have run and left the job half done.
     for (const [index, step] of mission.steps.entries()) {
@@ -1693,6 +1723,7 @@ export class MissionBoard {
    * the cases it was (see `MissionCancelOutcome`); asking twice cancels once.
    */
   async cancel(id: string, by: AnsweredFrom = { from: "pc" }): Promise<MissionCancelOutcome> {
+    await this.ensureLoaded();
     const mission = this.missions.find((entry) => entry.id === id);
     if (!mission) return "missing";
     if (mission.state === "completed") return "already_finished";
@@ -1755,6 +1786,7 @@ export class MissionBoard {
    * only because the user, having looked, said to.
    */
   async resume(id: string): Promise<boolean> {
+    await this.ensureLoaded();
     const mission = this.missions.find((entry) => entry.id === id);
     if (!mission || mission.state !== "blocked") return false;
     let clearedRecovery = false;
@@ -1796,6 +1828,7 @@ export class MissionBoard {
     proposalId: string,
     by: AnsweredFrom = { from: "pc" },
   ): Promise<{ ok: boolean; reason?: string; mission?: DurableMission }> {
+    await this.ensureLoaded();
     const mission = this.missions.find((entry) => entry.id === missionId);
     if (!mission || mission.state !== "blocked") {
       return { ok: false, reason: "Mission is not blocked awaiting recovery approval." };
@@ -1909,6 +1942,7 @@ export class MissionBoard {
     proposalId: string,
     by: AnsweredFrom = { from: "pc" },
   ): Promise<boolean> {
+    await this.ensureLoaded();
     const mission = this.missions.find((entry) => entry.id === missionId);
     if (!mission || mission.state !== "blocked") return false;
     if (by.from === "device" && !mission.pinnedToDevices) return false;
@@ -1935,6 +1969,7 @@ export class MissionBoard {
 
   /** Pauses a planned/running/awaiting mission into `blocked` state without discarding progress. */
   async pause(id: string): Promise<boolean> {
+    await this.ensureLoaded();
     const mission = this.missions.find((entry) => entry.id === id);
     if (
       !mission ||
@@ -1959,6 +1994,7 @@ export class MissionBoard {
 
   /** Rolls incomplete/failed steps (or the last completed step) back to waiting checkpoint state. */
   async rollback(id: string): Promise<boolean> {
+    await this.ensureLoaded();
     const mission = this.missions.find((entry) => entry.id === id);
     if (!mission || mission.steps.length === 0) return false;
     this.halt(id);

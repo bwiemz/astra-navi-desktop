@@ -661,6 +661,8 @@ export interface StageEmbodimentConfig {
   gestureEndpointUrl?: string;
   /** FLAME-free ICT-FaceKit (MIT) L2 9-band SH ambient room-probe relighting toggle (default ON). */
   ambientRelightingEnabled?: boolean;
+  /** Prosody-coupled co-speech head/eyebrow/gesture choreography toggle (default ON). */
+  prosodyChoreographyEnabled?: boolean;
 }
 
 export type StageNeuralFaceProvider =

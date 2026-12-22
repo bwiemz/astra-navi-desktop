@@ -257,6 +257,10 @@ export function buildPolicyComposerSnapshot(
     title: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].title,
     summary: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].summary,
     riskTier: EXPERIMENTAL_OPTION_DESCRIPTIONS[key].riskTier,
+    wiredToRuntime:
+      key === "microSandbox"
+        ? process.platform === "linux" && EXPERIMENTAL_OPTION_DESCRIPTIONS[key].wiredToRuntime
+        : EXPERIMENTAL_OPTION_DESCRIPTIONS[key].wiredToRuntime,
     enabled: cfg.tier10[key],
   }));
 
@@ -476,6 +480,28 @@ export function createStudioToolsIpc(deps: StudioToolsDeps): StudioToolsIpcContr
         if (!(flag in EXPERIMENTAL_OPTION_DESCRIPTIONS)) {
           return { ok: false, message: `Unknown experimental flag "${String(flag)}".` };
         }
+        const meta = EXPERIMENTAL_OPTION_DESCRIPTIONS[flag];
+        if (!meta.wiredToRuntime && enabled) {
+          return {
+            ok: false,
+            message: `${meta.title} is not wired in this build and cannot be enabled yet.`,
+          };
+        }
+        if (flag === "microSandbox" && enabled) {
+          if (process.platform !== "linux") {
+            return {
+              ok: false,
+              message: `${meta.title} requires Linux with rootless bubblewrap (bwrap) and cannot be enabled on ${process.platform}.`,
+            };
+          }
+          const { defaultProbeBwrapIsolation } = await import("../core/dryRun.ts");
+          if (!(await defaultProbeBwrapIsolation())) {
+            return {
+              ok: false,
+              message: `${meta.title} requires rootless bubblewrap (bwrap), which is unavailable on this host.`,
+            };
+          }
+        }
         await deps.config.update({
           tier10: {
             ...deps.config.value.tier10,
@@ -487,7 +513,7 @@ export function createStudioToolsIpc(deps: StudioToolsDeps): StudioToolsIpcContr
         }
         return {
           ok: true,
-          message: `${EXPERIMENTAL_OPTION_DESCRIPTIONS[flag].title} ${enabled ? "enabled" : "disabled"}.`,
+          message: `${meta.title} ${enabled ? "enabled" : "disabled"}.`,
         };
       },
     );

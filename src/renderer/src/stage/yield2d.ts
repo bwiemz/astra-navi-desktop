@@ -122,6 +122,10 @@ export interface StageYield2DHost {
   canRunLoop: () => boolean;
   scheduleImmediateTick: () => void;
   clearLast2DFrameAt: () => void;
+  /** Invoked when switching into 2D yield mode so WebGL resources/buffers can be released. Returns approximate freed bytes. */
+  releaseGpuResources?: () => number;
+  /** Invoked when restoring 3D rendering so WebGL buffers can be resized back to active dimensions. */
+  restoreGpuResources?: () => void;
   stir: () => void;
 }
 
@@ -201,6 +205,9 @@ export class StageYield2DController {
     this.host.syncPhysicsPauseState();
     this.sync2DCanvasBackingSize();
     this.setCanvasVisibilityForMode(true);
+    if (rig?.kind !== "sprite2d") {
+      this.host.releaseGpuResources?.();
+    }
 
     if (rig?.kind !== "sprite2d") {
       if (this.yield2DRenderer) {
@@ -296,6 +303,9 @@ export class StageYield2DController {
     this.yield2DManifestName = null;
     const still2D = rig?.kind === "sprite2d";
     this.setCanvasVisibilityForMode(still2D);
+    if (!still2D) {
+      this.host.restoreGpuResources?.();
+    }
     this.host.syncPhysicsPauseState();
     this.host.clearLast2DFrameAt();
     this.host.stir();

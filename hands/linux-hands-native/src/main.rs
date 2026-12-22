@@ -5,7 +5,7 @@ mod substrate;
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -18,7 +18,7 @@ const WATCH_INTERFACE: &str = "app.astranavi.HandsWatch";
 const MAX_LINE_BYTES: usize = 65_536;
 const MAX_JSON_DEPTH: usize = 32;
 const MAX_JSON_ITEMS: usize = 256;
-const MAX_STR_LEN: usize = 4096;
+const MAX_STR_LEN: usize = 60_000;
 pub(crate) const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug)]
@@ -365,10 +365,46 @@ pub(crate) fn id_json(id: Option<&JsonVal>) -> String {
 }
 
 fn is_valid_key_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 32
-        && !s.starts_with('-')
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    if s.is_empty() || s.len() > 32 {
+        return false;
+    }
+    if s.len() == 1 {
+        let b = s.as_bytes()[0];
+        return b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'+' | b'-'
+                    | b'='
+                    | b'['
+                    | b']'
+                    | b'\\'
+                    | b';'
+                    | b'\''
+                    | b','
+                    | b'.'
+                    | b'/'
+                    | b'`'
+            );
+    }
+    !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn xdotool_keysym_name(token: &str) -> String {
+    match token.to_ascii_lowercase().as_str() {
+        "+" | "plus" => "plus".to_string(),
+        "-" | "minus" => "minus".to_string(),
+        "=" | "equal" => "equal".to_string(),
+        "/" | "slash" => "slash".to_string(),
+        "." | "period" | "dot" => "period".to_string(),
+        "," | "comma" => "comma".to_string(),
+        ";" | "semicolon" => "semicolon".to_string(),
+        "'" | "apostrophe" => "apostrophe".to_string(),
+        "`" | "grave" => "grave".to_string(),
+        "[" | "bracketleft" => "bracketleft".to_string(),
+        "]" | "bracketright" => "bracketright".to_string(),
+        "\\" | "backslash" => "backslash".to_string(),
+        _ => token.to_string(),
+    }
 }
 
 fn wtype_modifier_name(token: &str) -> Option<&'static str> {
@@ -411,6 +447,18 @@ fn wtype_keysym_name(token: &str) -> String {
         "f10" => "F10".to_string(),
         "f11" => "F11".to_string(),
         "f12" => "F12".to_string(),
+        "+" | "plus" => "plus".to_string(),
+        "-" | "minus" => "minus".to_string(),
+        "=" | "equal" => "equal".to_string(),
+        "/" | "slash" => "slash".to_string(),
+        "." | "period" | "dot" => "period".to_string(),
+        "," | "comma" => "comma".to_string(),
+        ";" | "semicolon" => "semicolon".to_string(),
+        "'" | "apostrophe" => "apostrophe".to_string(),
+        "`" | "grave" => "grave".to_string(),
+        "[" | "bracketleft" => "bracketleft".to_string(),
+        "]" | "bracketright" => "bracketright".to_string(),
+        "\\" | "backslash" => "backslash".to_string(),
         _ => token.to_string(),
     }
 }
@@ -768,21 +816,78 @@ impl Drop for InputSessionGuard {
     }
 }
 
+const MAX_ID_PREFIX_BYTES: usize = 1024;
+
+pub(crate) fn extract_request_id_json(raw: &[u8]) -> String {
+    let slice = &raw[..raw.len().min(MAX_ID_PREFIX_BYTES)];
+    let needle = b"\"id\"";
+    let Some(pos) = slice.windows(needle.len()).position(|w| w == needle) else {
+        return "null".to_string();
+    };
+    let mut i = pos + needle.len();
+    while i < slice.len() && slice[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= slice.len() || slice[i] != b':' {
+        return "null".to_string();
+    }
+    i += 1;
+    while i < slice.len() && slice[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= slice.len() {
+        return "null".to_string();
+    }
+    if slice[i] == b'"' {
+        let start = i + 1;
+        let mut end = start;
+        while end < slice.len() {
+            if slice[end] == b'\\' {
+                end = end.saturating_add(2);
+                continue;
+            }
+            if slice[end] == b'"' {
+                if let Ok(s) = std::str::from_utf8(&slice[start..end]) {
+                    return json_escape(s);
+                }
+                return "null".to_string();
+            }
+            end += 1;
+        }
+        return "null".to_string();
+    }
+    let start = i;
+    if slice[i] == b'-' {
+        i += 1;
+    }
+    let digit_start = i;
+    while i < slice.len() && slice[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > digit_start {
+        if let Ok(s) = std::str::from_utf8(&slice[start..i]) {
+            return s.to_string();
+        }
+    }
+    "null".to_string()
+}
+
 enum LineReadOutcome {
     Line(String),
-    TooLong,
+    TooLong(Vec<u8>),
     Eof,
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineReadOutcome> {
     let mut buf: Vec<u8> = Vec::with_capacity(256);
+    let mut id_prefix: Vec<u8> = Vec::new();
     let mut too_long = false;
 
     loop {
         let available = reader.fill_buf()?;
         if available.is_empty() {
             if too_long {
-                return Ok(LineReadOutcome::TooLong);
+                return Ok(LineReadOutcome::TooLong(id_prefix));
             }
             if buf.is_empty() {
                 return Ok(LineReadOutcome::Eof);
@@ -795,13 +900,20 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
             if !too_long {
                 if buf.len() + nl_idx > max_bytes {
                     too_long = true;
+                    if id_prefix.is_empty() {
+                        id_prefix.extend_from_slice(&buf[..buf.len().min(MAX_ID_PREFIX_BYTES)]);
+                    }
+                    if id_prefix.len() < MAX_ID_PREFIX_BYTES {
+                        let need = MAX_ID_PREFIX_BYTES - id_prefix.len();
+                        id_prefix.extend_from_slice(&available[..nl_idx.min(need)]);
+                    }
                 } else {
                     buf.extend_from_slice(&available[..nl_idx]);
                 }
             }
             reader.consume(nl_idx + 1);
             if too_long {
-                return Ok(LineReadOutcome::TooLong);
+                return Ok(LineReadOutcome::TooLong(id_prefix));
             }
             let s = String::from_utf8(buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 frame"))?;
@@ -812,6 +924,11 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         if !too_long {
             if buf.len() + len > max_bytes {
                 too_long = true;
+                id_prefix.extend_from_slice(&buf[..buf.len().min(MAX_ID_PREFIX_BYTES)]);
+                if id_prefix.len() < MAX_ID_PREFIX_BYTES {
+                    let need = MAX_ID_PREFIX_BYTES - id_prefix.len();
+                    id_prefix.extend_from_slice(&available[..len.min(need)]);
+                }
                 buf.clear();
             } else {
                 buf.extend_from_slice(available);
@@ -819,6 +936,105 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result
         }
         reader.consume(len);
     }
+}
+
+fn parse_display_geometry_output(output: &str) -> Option<(i64, i64)> {
+    let trimmed = output.trim();
+    // xdotool getdisplaygeometry format: "2560 1440"
+    let mut parts = trimmed.split_whitespace();
+    if let (Some(w_s), Some(h_s), None) = (parts.next(), parts.next(), parts.next()) {
+        if let (Ok(w), Ok(h)) = (w_s.parse::<i64>(), h_s.parse::<i64>()) {
+            if w > 0 && h > 0 {
+                return Some((w.clamp(1, 16_384), h.clamp(1, 16_384)));
+            }
+        }
+    }
+    // xrandr --current format: "... current 3840 x 2160, ..."
+    if let Some(idx) = trimmed.find("current ") {
+        let rest = &trimmed[idx + "current ".len()..];
+        let cleaned = rest.split(',').next().unwrap_or(rest).trim();
+        let mut xparts = cleaned.split_whitespace();
+        if let (Some(w_s), Some("x"), Some(h_s)) = (xparts.next(), xparts.next(), xparts.next()) {
+            if let (Ok(w), Ok(h)) = (w_s.parse::<i64>(), h_s.parse::<i64>()) {
+                if w > 0 && h > 0 {
+                    return Some((w.clamp(1, 16_384), h.clamp(1, 16_384)));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_argv_capture_timeout(cmd: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let resolved = find_in_path(cmd).ok_or_else(|| format!("{cmd} not found on PATH"))?;
+    let mut child = Command::new(&resolved)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{cmd} spawn failed: {e}"))?;
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return Err(format!("{cmd} exited with status {status}"));
+                }
+                let mut buf = Vec::new();
+                if let Some(mut stdout) = child.stdout.take() {
+                    let _ = stdout.by_ref().take(8192).read_to_end(&mut buf);
+                }
+                return Ok(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("{cmd} timed out after {}ms", timeout.as_millis()));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{cmd} wait error: {e}"));
+            }
+        }
+    }
+}
+
+fn detect_display_geometry() -> Option<(i64, i64)> {
+    if let Ok(out) = run_argv_capture_timeout("xdotool", &["getdisplaygeometry"], SUBPROCESS_TIMEOUT) {
+        if let Some(dims) = parse_display_geometry_output(&out) {
+            return Some(dims);
+        }
+    }
+    if let Ok(out) = run_argv_capture_timeout("xrandr", &["--current"], SUBPROCESS_TIMEOUT) {
+        if let Some(dims) = parse_display_geometry_output(&out) {
+            return Some(dims);
+        }
+    }
+    None
+}
+
+fn resolve_pointer_screen_geometry(req: &HashMap<String, JsonVal>) -> (f64, f64, i64, i64) {
+    let req_w = req.get("screenWidth").and_then(|v| v.as_i64()).filter(|w| *w > 0);
+    let req_h = req.get("screenHeight").and_then(|v| v.as_i64()).filter(|h| *h > 0);
+    let (w, h) = match (req_w, req_h) {
+        (Some(w), Some(h)) => (w.clamp(1, 16_384), h.clamp(1, 16_384)),
+        _ => {
+            let detected = detect_display_geometry();
+            (
+                req_w.or(detected.map(|d| d.0)).unwrap_or(1920).clamp(1, 16_384),
+                req_h.or(detected.map(|d| d.1)).unwrap_or(1080).clamp(1, 16_384),
+            )
+        }
+    };
+    let origin_x = req.get("originX").and_then(|v| v.as_i64()).unwrap_or(0).clamp(-32_768, 32_768);
+    let origin_y = req.get("originY").and_then(|v| v.as_i64()).unwrap_or(0).clamp(-32_768, 32_768);
+    (w as f64, h as f64, origin_x, origin_y)
 }
 
 pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSessionGuard) -> String {
@@ -964,16 +1180,7 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                     json_escape(&format!("Unsupported pointer button \"{button}\"."))
                 );
             }
-            let screen_w = req
-                .get("screenWidth")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(1920)
-                .clamp(1, 16_384) as f64;
-            let screen_h = req
-                .get("screenHeight")
-                .and_then(|v| v.as_i64())
-                .unwrap_or(1080)
-                .clamp(1, 16_384) as f64;
+            let (screen_w, screen_h, origin_x, origin_y) = resolve_pointer_screen_geometry(req);
 
             if let Err(reason) = guard.shm.allows_hid() {
                 return format!(
@@ -995,8 +1202,8 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                 );
             }
             if has_xdotool {
-                let px = (x.clamp(0.0, 1.0) * screen_w).round() as i64;
-                let py = (y.clamp(0.0, 1.0) * screen_h).round() as i64;
+                let px = origin_x + (x.clamp(0.0, 1.0) * screen_w).round() as i64;
+                let py = origin_y + (y.clamp(0.0, 1.0) * screen_h).round() as i64;
                 let px_s = px.to_string();
                 let py_s = py.to_string();
                 guard.mark_injected();
@@ -1124,7 +1331,11 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
                 );
             }
             if has_xdotool {
-                let combo = keys.join("+");
+                let combo = keys
+                    .iter()
+                    .map(|k| xdotool_keysym_name(k))
+                    .collect::<Vec<_>>()
+                    .join("+");
                 guard.mark_injected();
                 for _ in 0..times {
                     if let Err(err) =
@@ -1153,6 +1364,13 @@ pub(crate) fn handle_request(req: &HashMap<String, JsonVal>, guard: &mut InputSe
             format!(
                 "{{\"id\":{id_str},\"ok\":false,\"error\":{}}}",
                 json_escape("No native key injector (Wayland EIS, /dev/uinput, xdotool, or wtype) available.")
+            )
+        }
+        "read_selection" => {
+            let fields = guard.atspi.read_selection();
+            format!(
+                "{{\"id\":{id_str},\"ok\":true,\"switchOn\":{},{fields}}}",
+                guard.atspi.is_switch_on()
             )
         }
         "watch" => format!(
@@ -1215,9 +1433,10 @@ fn main() {
     loop {
         match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
             Ok(LineReadOutcome::Eof) => break,
-            Ok(LineReadOutcome::TooLong) => {
+            Ok(LineReadOutcome::TooLong(prefix)) => {
+                let req_id = extract_request_id_json(&prefix);
                 emit(&format!(
-                    "{{\"id\":null,\"ok\":false,\"error\":\"Input frame exceeded {MAX_LINE_BYTES} byte limit.\"}}"
+                    "{{\"id\":{req_id},\"ok\":false,\"error\":\"Input frame exceeded {MAX_LINE_BYTES} byte limit.\"}}"
                 ));
             }
             Ok(LineReadOutcome::Line(raw)) => {
@@ -1234,8 +1453,9 @@ fn main() {
                         }
                     }
                     Err(err) => {
+                        let req_id = extract_request_id_json(trimmed.as_bytes());
                         emit(&format!(
-                            "{{\"id\":null,\"ok\":false,\"error\":{}}}",
+                            "{{\"id\":{req_id},\"ok\":false,\"error\":{}}}",
                             json_escape(&err)
                         ));
                     }
@@ -1265,7 +1485,7 @@ mod tests {
         payload.push_str("{\"id\":1,\"op\":\"ping\"}\n");
         let mut cursor = Cursor::new(payload.into_bytes());
         match read_bounded_line(&mut cursor, 64).unwrap() {
-            LineReadOutcome::TooLong => {}
+            LineReadOutcome::TooLong(_) => {}
             _ => panic!("expected TooLong"),
         }
         match read_bounded_line(&mut cursor, 64).unwrap() {
@@ -1334,5 +1554,49 @@ mod tests {
             build_wtype_args(&["escape".to_string()], 1),
             vec!["-k", "Escape"]
         );
+    }
+
+    #[test]
+    fn preserves_reply_id_on_overlong_lines_and_handles_punctuation_shortcuts() {
+        let long_payload = format!("{{\"id\":\"req-42\",\"op\":\"fill\",\"text\":\"{}\"}}\n", "x".repeat(200));
+        let mut cursor = Cursor::new(long_payload.into_bytes());
+        match read_bounded_line(&mut cursor, 64).unwrap() {
+            LineReadOutcome::TooLong(prefix) => assert_eq!(extract_request_id_json(&prefix), "\"req-42\""),
+            _ => panic!("expected TooLong"),
+        }
+        assert_eq!(extract_request_id_json(br#"{"id": 99, "op": "x"}"#), "99");
+        assert!(is_valid_key_token("+"));
+        assert!(is_valid_key_token("-"));
+        assert!(is_valid_key_token("/"));
+        assert!(!is_valid_key_token("--clearmodifiers"));
+        assert_eq!(xdotool_keysym_name("+"), "plus");
+        assert_eq!(xdotool_keysym_name("/"), "slash");
+        assert_eq!(wtype_keysym_name("+"), "plus");
+        assert_eq!(wtype_keysym_name("-"), "minus");
+
+        let mut guard = InputSessionGuard::new(false);
+        let sel = JsonParser::new(r#"{"id":7,"op":"read_selection"}"#).parse_root().unwrap();
+        let resp = handle_request(sel.as_obj().unwrap(), &mut guard);
+        assert!(resp.contains("\"id\":7") && resp.contains("\"ok\":true"), "{resp}");
+    }
+
+    #[test]
+    fn parses_display_geometry_and_pointer_origin_overrides() {
+        assert_eq!(parse_display_geometry_output("2560 1440\n"), Some((2560, 1440)));
+        assert_eq!(
+            parse_display_geometry_output(
+                "Screen 0: minimum 8 x 8, current 3840 x 2160, maximum 32767 x 32767\nHDMI-1 connected"
+            ),
+            Some((3840, 2160))
+        );
+        assert_eq!(parse_display_geometry_output("invalid output"), None);
+
+        let parsed = JsonParser::new(
+            r#"{"id":9,"op":"pointer","x":0.5,"y":0.5,"screenWidth":3840,"screenHeight":1080,"originX":-1920,"originY":-120}"#,
+        )
+        .parse_root()
+        .unwrap();
+        let (w, h, ox, oy) = resolve_pointer_screen_geometry(parsed.as_obj().unwrap());
+        assert_eq!((w, h, ox, oy), (3840.0, 1080.0, -1920, -120));
     }
 }
