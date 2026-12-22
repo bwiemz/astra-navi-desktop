@@ -323,6 +323,7 @@ export interface BrainTurnRuntime {
     localOnly: boolean;
     lanOwnerHandoffBlocked?: boolean;
     turnTaints: TurnTaintProvenance[] | null;
+    transientReadFailed?: boolean;
   }>;
   latchScreenSeen(windows: readonly VisualCaptureTarget[]): void;
   marksForThisTurn(
@@ -425,6 +426,8 @@ export interface BrainTurnRuntime {
   finishReply(skipPersist?: boolean): void;
   interrupt(): void;
   whenIdle(): Promise<void>;
+  hold(): Promise<void>;
+  release(): void;
   saveHistory(): Promise<void>;
   getSessionPrivacyState(): {
     cloudEgressBlocked: boolean;

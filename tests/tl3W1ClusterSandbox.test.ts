@@ -203,7 +203,6 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
         cert: certPem,
         key: keyPem,
         requestCert: false,
-        rejectUnauthorized: false,
         ...buildPqcTlsServerOptions(),
       },
       (sock) => {
@@ -381,7 +380,6 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
         cert: certPem,
         key: keyPem,
         requestCert: false,
-        rejectUnauthorized: false,
         ...buildPqcTlsServerOptions(),
       },
       (sock) => {
