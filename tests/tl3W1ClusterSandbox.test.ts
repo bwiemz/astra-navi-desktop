@@ -155,7 +155,7 @@ afterEach(async () => {
   }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -659,16 +659,33 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
       new Date(),
     );
     if ("problem" in planned) throw new Error(planned.problem);
-    await board.add(planned.mission);
-    const stepDeadline = Date.now() + 5_000;
-    while (Date.now() < stepDeadline) {
-      const state = board.get(planned.mission.id)?.steps[0]?.state;
-      if (state === "done" || state === "failed" || state === "interrupted" || state === "refused" || state === "skipped") break;
-      await new Promise((r) => setTimeout(r, 15));
+    try {
+      await board.add(planned.mission);
+      const stepDeadline = Date.now() + 5_000;
+      while (Date.now() < stepDeadline) {
+        const mission = board.get(planned.mission.id);
+        const stepState = mission?.steps[0]?.state;
+        const missionState = mission?.state;
+        if (
+          (stepState === "done" ||
+            stepState === "failed" ||
+            stepState === "interrupted" ||
+            stepState === "refused" ||
+            stepState === "skipped") &&
+          (missionState === "completed" || missionState === "blocked" || missionState === "cancelled")
+        ) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(board.get(planned.mission.id)?.state).toBe("completed");
+      expect(board.get(planned.mission.id)?.steps[0]?.state).toBe("done");
+      expect(asked).toBe(0);
+      expect(ran).toBe(1);
+    } finally {
+      await board.whenSaved();
+      await board.dispose();
     }
-    expect(board.get(planned.mission.id)?.steps[0]?.state).toBe("done");
-    expect(asked).toBe(0);
-    expect(ran).toBe(1);
   });
 
   it("§2.3 & §2.4: BuildFixCowRegistry removes old path on git mv, applies 4MB binary cleanly, and Windows refusal omits internal option", async () => {
