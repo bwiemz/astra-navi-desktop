@@ -7,10 +7,17 @@ import {
 } from "./cascade.ts";
 import {
   CascadeAwareSession,
-  stripMemoriesForCloud,
-  stripNotesForCloud,
+  stripMemoriesForCloud as stripMemoriesForCloudImpl,
+  stripNotesForCloud as stripNotesForCloudImpl,
 } from "./cascadeSession.ts";
-export { stripMemoriesForCloud, stripNotesForCloud };
+
+export function stripMemoriesForCloud(systemPrompt: string): string {
+  return stripMemoriesForCloudImpl(systemPrompt);
+}
+
+export function stripNotesForCloud(promptText: string): string {
+  return stripNotesForCloudImpl(promptText);
+}
 import {
   appendCloudProfileCardToSystemPrompt,
   type CloudProfileCardStore,
