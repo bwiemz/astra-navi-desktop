@@ -7,7 +7,9 @@
  *   node scripts/sign-release.ts sign-checksums --key-file <private.pem> --file <dir>/SHA256SUMS.txt
  *   node scripts/sign-release.ts verify-checksums --file <dir>/SHA256SUMS.txt
  *   node scripts/sign-release.ts sign-runtime-manifest --key-file <private.pem> --checksums <dir>/SHA256SUMS.txt --version <semver> --tag <tag> --repo <owner/repo> --out <dir>/runtime-manifest.json
- *   node scripts/sign-release.ts verify-runtime-manifest --file <dir>/runtime-manifest.json
+ *   node scripts/sign-release.ts renew-runtime-manifest --key-file <private.pem> --manifest <runtime-manifest.json> --checksums <SHA256SUMS.txt> --out <renewed.json> [--lifetime-days <1-30>]
+ *   node scripts/sign-release.ts verify-runtime-manifest --file <dir>/runtime-manifest.json [--manifest-only] [--checksums <SHA256SUMS.txt>]
+ *   node scripts/sign-release.ts resolve-release-tag --file <releases.json>
  *
  * `--public-key-file <public.pem>` puts another public key in place of the one pinned in
  * `src/core/pluginSigning.ts`: for rehearsing a key change, and for tests. Nothing here
@@ -241,6 +243,54 @@ export interface ChecksumsVerdict {
   files: number;
 }
 
+export interface ChecksumsSignatureVerdict {
+  ok: boolean;
+  problems: string[];
+  entries: Map<string, string>;
+}
+
+/**
+ * Verifies a `SHA256SUMS.txt` file strictly against its detached `SHA256SUMS.txt.sig`
+ * Ed25519 signature and parses all checksum lines without requiring artifact binaries on disk.
+ */
+export async function verifyChecksumsSignatureOnly(
+  sumsPath: string,
+  publicKeyPem: string = BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM,
+): Promise<ChecksumsSignatureVerdict> {
+  let sums: Buffer;
+  try {
+    sums = await readFile(sumsPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? "unknown error";
+    return {
+      ok: false,
+      problems: [`Could not read ${sumsPath} (${code}).`],
+      entries: new Map(),
+    };
+  }
+  const signature = await readFile(`${sumsPath}.sig`, "utf8").catch(() => null);
+  if (signature === null) {
+    return { ok: false, problems: [`${sumsPath}.sig is missing.`], entries: new Map() };
+  }
+  if (!verifyChecksumsSignature(sums, signature, publicKeyPem)) {
+    return {
+      ok: false,
+      problems: ["The signature is not the release key's signature of this checksum list."],
+      entries: new Map(),
+    };
+  }
+  try {
+    const entries = parseChecksums(sums.toString("utf8"));
+    return { ok: true, problems: [], entries };
+  } catch (error) {
+    return {
+      ok: false,
+      problems: [error instanceof Error ? error.message : String(error)],
+      entries: new Map(),
+    };
+  }
+}
+
 /**
  * Checks a signed checksum list: the signature against the public key, then every file it
  * names, in the list's own folder, against its SHA-256. A file that is named and missing is
@@ -250,19 +300,11 @@ export async function verifyChecksumsFile(
   sumsPath: string,
   publicKeyPem: string = BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM,
 ): Promise<ChecksumsVerdict> {
-  const sums = await readFile(sumsPath);
-  const signature = await readFile(`${sumsPath}.sig`, "utf8").catch(() => null);
-  if (signature === null) {
-    return { ok: false, problems: [`${sumsPath}.sig is missing.`], files: 0 };
+  const sigVerdict = await verifyChecksumsSignatureOnly(sumsPath, publicKeyPem);
+  if (!sigVerdict.ok) {
+    return { ok: false, problems: sigVerdict.problems, files: 0 };
   }
-  if (!verifyChecksumsSignature(sums, signature, publicKeyPem)) {
-    return {
-      ok: false,
-      problems: ["The signature is not the release key's signature of this checksum list."],
-      files: 0,
-    };
-  }
-  const named = parseChecksums(sums.toString("utf8"));
+  const named = sigVerdict.entries;
   const problems: string[] = [];
   for (const [name, expected] of named) {
     let actual: string;
@@ -681,6 +723,195 @@ export async function signRuntimeManifestFromChecksums(
   return signRuntimeManifest(unsigned, normalizedPrivateKeyPem);
 }
 
+function verifyManifestArtifactsAgainstChecksums(
+  manifest: SignedRuntimeManifest,
+  checksums: ReadonlyMap<string, string>,
+): string[] {
+  const problems: string[] = [];
+  for (const artifact of manifest.artifacts) {
+    const filename = extractFilenameFromDownloadUrl(artifact.url);
+    if (!filename) {
+      problems.push(
+        `Artifact "${artifact.id}" has an invalid download filename in URL ${artifact.url}.`,
+      );
+      continue;
+    }
+    const expectedSha = checksums.get(filename);
+    if (!expectedSha) {
+      problems.push(`${filename} is listed in runtime-manifest.json but missing from SHA256SUMS.txt.`);
+    } else if (expectedSha.toLowerCase() !== artifact.sha256.toLowerCase()) {
+      problems.push(`${filename} SHA-256 in runtime-manifest.json does not match SHA256SUMS.txt.`);
+    }
+    if (artifact.blockmapUrl && artifact.blockmapSha256) {
+      const bmName = extractFilenameFromDownloadUrl(artifact.blockmapUrl);
+      if (!bmName) {
+        problems.push(`Artifact "${artifact.id}" has an invalid blockmap filename.`);
+      } else {
+        const expectedBmSha = checksums.get(bmName);
+        if (!expectedBmSha) {
+          problems.push(`${bmName} is listed as blockmap in runtime-manifest.json but missing from SHA256SUMS.txt.`);
+        } else if (expectedBmSha.toLowerCase() !== artifact.blockmapSha256.toLowerCase()) {
+          problems.push(`${bmName} blockmapSha256 in runtime-manifest.json does not match SHA256SUMS.txt.`);
+        }
+      }
+    }
+  }
+  return problems;
+}
+
+export interface RenewRuntimeManifestOptions {
+  manifestPath: string;
+  checksumsPath: string;
+  privateKeyPem: string;
+  expectedPublicKeyPem?: string;
+  lifetimeDays?: number;
+  sequenceNumber?: number;
+  rollbackFloor?: number;
+  nowMs?: number;
+}
+
+/**
+ * Renews an existing authentic `SignedRuntimeManifest` with a fresh `<= 30 days` validity window
+ * and strictly higher `sequenceNumber` without re-downloading installer binaries.
+ *
+ * Security invariants:
+ * - Verifies `privateKeyPem` matches `expectedPublicKeyPem`.
+ * - Verifies `SHA256SUMS.txt` + `SHA256SUMS.txt.sig` against `expectedPublicKeyPem`.
+ * - Verifies the existing manifest's schema, pinned origins, and Ed25519 signature (evaluating
+ *   at `issuedAt + 1s` so an already-expired authentic manifest can still be renewed, while any
+ *   tampered/forged manifest is rejected fail-closed).
+ * - Confirms every artifact (and optional blockmap) SHA-256 matches `SHA256SUMS.txt`.
+ * - Copies all artifact metadata, version, tag, and URLs verbatim.
+ */
+export async function renewRuntimeManifestFromExisting(
+  options: RenewRuntimeManifestOptions,
+): Promise<SignedRuntimeManifest> {
+  const expectedPublicKeyPem =
+    options.expectedPublicKeyPem ?? BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM;
+  const normalizedPrivateKeyPem = normalizePrivateKeyPem(options.privateKeyPem);
+  assertKeyMatches(normalizedPrivateKeyPem, expectedPublicKeyPem);
+
+  const sumsVerdict = await verifyChecksumsSignatureOnly(
+    options.checksumsPath,
+    expectedPublicKeyPem,
+  );
+  if (!sumsVerdict.ok) {
+    throw new Error(`Checksum signature verification failed: ${sumsVerdict.problems.join(" ")}`);
+  }
+
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(await readFile(options.manifestPath, "utf8"));
+  } catch (error) {
+    throw new Error(
+      `Could not read or parse existing manifest ${options.manifestPath}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  const issuedAtRaw =
+    rawJson && typeof rawJson === "object"
+      ? (rawJson as Record<string, unknown>)["issuedAt"]
+      : undefined;
+  const issuedAtMs = typeof issuedAtRaw === "string" ? Date.parse(issuedAtRaw) : Number.NaN;
+  if (!Number.isFinite(issuedAtMs)) {
+    throw new Error("Existing manifest is missing a valid ISO 8601 issuedAt timestamp.");
+  }
+
+  const verifiedExisting = verifySignedRuntimeManifest(rawJson, {
+    trustedPublicKeysPem: [expectedPublicKeyPem],
+    nowMs: () => issuedAtMs + 1000,
+  });
+  if (!verifiedExisting.ok) {
+    throw new Error(
+      `Existing manifest failed authentication (${verifiedExisting.code}): ${verifiedExisting.reason}`,
+    );
+  }
+  const existing = verifiedExisting.manifest;
+  const checksumProblems = verifyManifestArtifactsAgainstChecksums(existing, sumsVerdict.entries);
+  if (checksumProblems.length > 0) {
+    throw new Error(
+      `Existing manifest does not match signed SHA256SUMS.txt: ${checksumProblems.join(" ")}`,
+    );
+  }
+
+  const nowMs = options.nowMs ?? Date.now();
+  const lifetimeDays = options.lifetimeDays ?? MAX_MANIFEST_LIFETIME_DAYS;
+  if (
+    !Number.isFinite(lifetimeDays) ||
+    lifetimeDays <= 0 ||
+    lifetimeDays > MAX_MANIFEST_LIFETIME_DAYS
+  ) {
+    throw new Error(
+      `Invalid --lifetime-days ${String(lifetimeDays)} (must be > 0 and <= ${MAX_MANIFEST_LIFETIME_DAYS}).`,
+    );
+  }
+  const lifetimeMs = Math.min(
+    Math.round(lifetimeDays * 24 * 60 * 60 * 1000),
+    MAX_MANIFEST_LIFETIME_MS,
+  );
+
+  const sequenceNumber =
+    options.sequenceNumber ?? Math.max(existing.sequenceNumber + 1, Math.floor(nowMs / 1000));
+  if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber <= existing.sequenceNumber) {
+    throw new Error(
+      `Renewed --sequence ${String(sequenceNumber)} must be strictly greater than existing sequenceNumber ${existing.sequenceNumber}.`,
+    );
+  }
+  const prevFloor = existing.rollbackFloor ?? 1;
+  const rollbackFloor = options.rollbackFloor ?? sequenceNumber;
+  if (
+    !Number.isSafeInteger(rollbackFloor) ||
+    rollbackFloor < prevFloor ||
+    rollbackFloor > sequenceNumber
+  ) {
+    throw new Error(
+      `Invalid --rollback-floor ${String(rollbackFloor)} (must be between ${prevFloor} and ${sequenceNumber}).`,
+    );
+  }
+
+  const unsigned: UnsignedSignedRuntimeManifest = {
+    schemaVersion: existing.schemaVersion,
+    sequenceNumber,
+    issuedAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + lifetimeMs).toISOString(),
+    appVersion: existing.appVersion,
+    tag: existing.tag,
+    releaseUrl: existing.releaseUrl,
+    minCompanionProtocolVersion: existing.minCompanionProtocolVersion,
+    ...(existing.minimumSafeVersion !== undefined
+      ? { minimumSafeVersion: existing.minimumSafeVersion }
+      : {}),
+    rollbackFloor,
+    keyId: existing.keyId ?? `release-${publicKeyFingerprint(expectedPublicKeyPem).slice(0, 16)}`,
+    artifacts: existing.artifacts.map((artifact) => ({ ...artifact })),
+  };
+
+  return signRuntimeManifest(unsigned, normalizedPrivateKeyPem);
+}
+
+/**
+ * Selects the highest published SemVer release tag from a GitHub Releases API list,
+ * skipping drafts and including pre-releases (matching `src/core/updateCheck.ts`).
+ */
+export function selectLatestPublishedReleaseTag(
+  releases: readonly { tag_name: string; draft?: boolean; prerelease?: boolean }[],
+): string | null {
+  let bestTag: string | null = null;
+  let bestVer = "";
+  for (const rel of releases) {
+    if (!rel || rel.draft === true || typeof rel.tag_name !== "string") continue;
+    const tag = rel.tag_name.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tag)) continue;
+    const ver = tag.replace(/^v/i, "");
+    if (/^v/i.test(ver) || !parseRuntimeSemver(ver)) continue;
+    if (!bestTag || compareRuntimeSemver(ver, bestVer) > 0) {
+      bestTag = tag;
+      bestVer = ver;
+    }
+  }
+  return bestTag;
+}
+
 export interface RuntimeManifestVerdict {
   ok: boolean;
   problems: string[];
@@ -692,14 +923,19 @@ export interface RuntimeManifestVerdict {
 /**
  * Verifies a signed `runtime-manifest.json` against the pinned Ed25519 public key (including
  * schema, pinned HTTPS origins, `<= 30 days` lifetime, wall-clock freshness, `minimumSafeVersion`,
- * and `rollbackFloor`) AND verifies every listed artifact (and optional `.blockmap`) exists on disk
- * and matches its exact `sizeBytes` and SHA-256 digest.
+ * and `rollbackFloor`) AND either:
+ * - verifies every listed artifact (and optional `.blockmap`) exists on disk and matches its exact
+ *   `sizeBytes` and SHA-256 digest (default), OR
+ * - when `manifestOnly: true`, skips on-disk installer reads (optionally cross-checking all hashes
+ *   against a signature-verified `SHA256SUMS.txt` when `checksumsPath` is supplied).
  */
 export async function verifyRuntimeManifestFile(
   manifestPath: string,
   options: {
     publicKeyPem?: string;
     artifactsDir?: string;
+    manifestOnly?: boolean;
+    checksumsPath?: string;
     nowMs?: () => number;
     currentVersion?: string;
   } = {},
@@ -736,6 +972,23 @@ export async function verifyRuntimeManifestFile(
   }
 
   const problems: string[] = [];
+  if (options.checksumsPath) {
+    const sumsVerdict = await verifyChecksumsSignatureOnly(options.checksumsPath, publicKeyPem);
+    if (!sumsVerdict.ok) {
+      problems.push(...sumsVerdict.problems);
+    } else {
+      problems.push(...verifyManifestArtifactsAgainstChecksums(verified.manifest, sumsVerdict.entries));
+    }
+  }
+  if (options.manifestOnly) {
+    return {
+      ok: problems.length === 0,
+      problems,
+      artifacts: verified.manifest.artifacts.length,
+      ...(problems.length > 0 ? { code: "ARTIFACT_MISMATCH" as const } : {}),
+      manifest: verified.manifest,
+    };
+  }
   for (const artifact of verified.manifest.artifacts) {
     const filename = extractFilenameFromDownloadUrl(artifact.url);
     if (!filename) {
@@ -831,7 +1084,9 @@ const USAGE = [
   "  node scripts/sign-release.ts sign-checksums --key-file <private.pem> --file <SHA256SUMS.txt> [--public-key-file <public.pem>]",
   "  node scripts/sign-release.ts verify-checksums --file <SHA256SUMS.txt> [--public-key-file <public.pem>]",
   "  node scripts/sign-release.ts sign-runtime-manifest --key-file <private.pem> --checksums <SHA256SUMS.txt> --version <semver> [--tag <tag>] [--repo <owner/repo>] --out <runtime-manifest.json> [--sequence <int>] [--lifetime-days <1-30>] [--min-safe-version <semver>] [--rollback-floor <int>] [--public-key-file <public.pem>]",
-  "  node scripts/sign-release.ts verify-runtime-manifest --file <runtime-manifest.json> [--dir <artifacts-dir>] [--public-key-file <public.pem>]",
+  "  node scripts/sign-release.ts renew-runtime-manifest --key-file <private.pem> --manifest <runtime-manifest.json> --checksums <SHA256SUMS.txt> --out <renewed-manifest.json> [--lifetime-days <1-30>] [--sequence <int>] [--rollback-floor <int>] [--public-key-file <public.pem>]",
+  "  node scripts/sign-release.ts verify-runtime-manifest --file <runtime-manifest.json> [--dir <artifacts-dir>] [--manifest-only] [--checksums <SHA256SUMS.txt>] [--public-key-file <public.pem>]",
+  "  node scripts/sign-release.ts resolve-release-tag --file <releases.json>",
 ].join("\n");
 
 function parseOptionalIntFlag(name: string): number | undefined {
@@ -927,11 +1182,52 @@ async function main(): Promise<number> {
     );
     return 0;
   }
+  if (command === "renew-runtime-manifest") {
+    const manifestPath = flag("--manifest");
+    const checksumsPath = flag("--checksums");
+    const outPath = flag("--out");
+    if (!keyFile || !manifestPath || !checksumsPath || !outPath) {
+      console.error(USAGE);
+      return 2;
+    }
+    const privateKeyPem = await readPrivateKeyFile(keyFile);
+    const sequenceNumber = parseOptionalIntFlag("--sequence");
+    const rollbackFloor = parseOptionalIntFlag("--rollback-floor");
+    const lifetimeDaysRaw = flag("--lifetime-days");
+    const lifetimeDays = lifetimeDaysRaw !== null ? Number(lifetimeDaysRaw) : undefined;
+    const renewed = await renewRuntimeManifestFromExisting({
+      manifestPath,
+      checksumsPath,
+      privateKeyPem,
+      expectedPublicKeyPem: publicKeyPem,
+      ...(sequenceNumber !== undefined ? { sequenceNumber } : {}),
+      ...(rollbackFloor !== undefined ? { rollbackFloor } : {}),
+      ...(lifetimeDays !== undefined ? { lifetimeDays } : {}),
+    });
+    await writeFile(outPath, `${JSON.stringify(renewed, null, 2)}\n`, "utf8");
+    const verdict = await verifyRuntimeManifestFile(outPath, {
+      publicKeyPem,
+      manifestOnly: true,
+      checksumsPath,
+    });
+    if (!verdict.ok) {
+      for (const problem of verdict.problems) console.error(`FAIL ${problem}`);
+      return 1;
+    }
+    console.log(
+      `Renewed runtime manifest ${outPath} (v${renewed.appVersion}, seq #${renewed.sequenceNumber}, expires ${renewed.expiresAt}, ${verdict.artifacts} artifacts) and verified it.`,
+    );
+    return 0;
+  }
   if (command === "verify-runtime-manifest" && file) {
     const dir = flag("--dir") ?? undefined;
+    const checksumsPath = flag("--checksums") ?? undefined;
+    const manifestOnly = process.argv.includes("--manifest-only");
     const verdict = await verifyRuntimeManifestFile(file, {
       publicKeyPem,
+      manifestOnly,
       ...(dir ? { artifactsDir: dir } : {}),
+      ...(checksumsPath ? { checksumsPath } : {}),
     });
     if (!verdict.ok) {
       for (const problem of verdict.problems) console.error(`FAIL ${problem}`);
@@ -940,6 +1236,30 @@ async function main(): Promise<number> {
     console.log(
       `${file}: Ed25519 signature good (v${verdict.manifest?.appVersion}, seq #${verdict.manifest?.sequenceNumber}), ${verdict.artifacts} artifacts match.`,
     );
+    return 0;
+  }
+  if (command === "resolve-release-tag") {
+    let rawText: string;
+    if (file) {
+      rawText = await readFile(file, "utf8");
+    } else {
+      const chunks: Buffer[] = [];
+      for await (const chunk of process.stdin) {
+        chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : (chunk as Buffer));
+      }
+      rawText = Buffer.concat(chunks).toString("utf8");
+    }
+    const parsed = JSON.parse(rawText) as unknown;
+    if (!Array.isArray(parsed)) {
+      throw new Error("Expected a JSON array of GitHub release objects.");
+    }
+    const tag = selectLatestPublishedReleaseTag(
+      parsed as Array<{ tag_name: string; draft?: boolean; prerelease?: boolean }>,
+    );
+    if (!tag) {
+      throw new Error("No published SemVer release tag found.");
+    }
+    console.log(tag);
     return 0;
   }
   console.error(USAGE);

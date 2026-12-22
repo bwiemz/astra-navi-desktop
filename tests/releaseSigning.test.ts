@@ -9,7 +9,10 @@ import {
   CHECKSUMS_SIGNATURE_CONTEXT,
   parseChecksums,
   publicKeyPemOf,
+  renewRuntimeManifestFromExisting,
+  selectLatestPublishedReleaseTag,
   signChecksums,
+  signRuntimeManifestFromChecksums,
   verifyChecksumsSignature,
 } from "../scripts/sign-release.ts";
 import {
@@ -482,5 +485,174 @@ describe("the release key check and the signed checksum list (scripts/sign-relea
     ]) {
       expect(() => parseChecksums(bad), JSON.stringify(bad)).toThrow();
     }
+  });
+
+  it("renews an already-expired signed runtime manifest without installer binaries and rejects tampering", async () => {
+    const { dir } = await workFolder();
+    const key = await throwawayKey(dir, "release");
+    const otherKey = await throwawayKey(dir, "other");
+    const installerName = "Astra.Navi.Desktop.1.0.0-beta.6.AppImage";
+    const installerBytes = Buffer.from("installer-bytes-for-renewal-test");
+    const installerSha = createHash("sha256").update(installerBytes).digest("hex");
+    await writeFile(join(dir, installerName), installerBytes);
+
+    const sumsPath = join(dir, "SHA256SUMS.txt");
+    const sumsBytes = Buffer.from(`${installerSha}  ${installerName}\n`, "utf8");
+    await writeFile(sumsPath, sumsBytes);
+    await writeFile(`${sumsPath}.sig`, `${signChecksums(sumsBytes, key.privatePem)}\n`, "utf8");
+
+    // Sign an initial manifest 45 days in the past so it is ALREADY expired today.
+    const pastMs = Date.now() - 45 * 24 * 60 * 60 * 1000;
+    const oldManifest = await signRuntimeManifestFromChecksums({
+      checksumsPath: sumsPath,
+      version: "1.0.0-beta.6",
+      tag: "v1.0.0-beta.6",
+      repo: "bwiemz/astra-navi-desktop",
+      sequenceNumber: 100,
+      rollbackFloor: 100,
+      lifetimeDays: 30,
+      nowMs: pastMs,
+      privateKeyPem: key.privatePem,
+      expectedPublicKeyPem: key.publicPem,
+    });
+    const manifestPath = join(dir, "runtime-manifest.json");
+    await writeFile(manifestPath, `${JSON.stringify(oldManifest, null, 2)}\n`, "utf8");
+
+    // Remove the installer binary to prove renewal needs ONLY manifest + signed SHA256SUMS.
+    await rm(join(dir, installerName));
+
+    const renewedPath = join(dir, "runtime-manifest.renewed.json");
+    const cliRenew = await run("sign-release.ts", [
+      "renew-runtime-manifest",
+      "--key-file",
+      key.privateFile,
+      "--public-key-file",
+      key.publicFile,
+      "--manifest",
+      manifestPath,
+      "--checksums",
+      sumsPath,
+      "--out",
+      renewedPath,
+      "--lifetime-days",
+      "30",
+    ]);
+    expect(cliRenew.code, cliRenew.out).toBe(0);
+
+    const renewed = JSON.parse(await readFile(renewedPath, "utf8")) as typeof oldManifest;
+    expect(renewed.appVersion).toBe("1.0.0-beta.6");
+    expect(renewed.tag).toBe("v1.0.0-beta.6");
+    expect(renewed.artifacts).toEqual(oldManifest.artifacts);
+    expect(renewed.sequenceNumber).toBeGreaterThan(oldManifest.sequenceNumber);
+    expect(Date.parse(renewed.expiresAt) - Date.parse(renewed.issuedAt)).toBeLessThanOrEqual(
+      30 * 24 * 60 * 60 * 1000,
+    );
+    expect(Date.parse(renewed.expiresAt)).toBeGreaterThan(Date.now());
+
+    const verifyCli = await run("sign-release.ts", [
+      "verify-runtime-manifest",
+      "--file",
+      renewedPath,
+      "--manifest-only",
+      "--checksums",
+      sumsPath,
+      "--public-key-file",
+      key.publicFile,
+    ]);
+    expect(verifyCli.code, verifyCli.out).toBe(0);
+
+    // Fail-closed: wrong private key.
+    await expect(
+      renewRuntimeManifestFromExisting({
+        manifestPath,
+        checksumsPath: sumsPath,
+        privateKeyPem: otherKey.privatePem,
+        expectedPublicKeyPem: key.publicPem,
+      }),
+    ).rejects.toThrow(/not the release key/);
+
+    // Fail-closed: forged existing manifest signature.
+    const forgedPath = join(dir, "forged.json");
+    await writeFile(
+      forgedPath,
+      JSON.stringify({ ...oldManifest, signature: Buffer.alloc(64, 7).toString("base64") }),
+      "utf8",
+    );
+    await expect(
+      renewRuntimeManifestFromExisting({
+        manifestPath: forgedPath,
+        checksumsPath: sumsPath,
+        privateKeyPem: key.privatePem,
+        expectedPublicKeyPem: key.publicPem,
+      }),
+    ).rejects.toThrow(/failed authentication/);
+
+    // Fail-closed: tampered SHA256SUMS.txt.sig.
+    const badSumsDir = join(dir, "bad-sums");
+    await mkdir(badSumsDir);
+    const badSumsPath = join(badSumsDir, "SHA256SUMS.txt");
+    await writeFile(badSumsPath, sumsBytes);
+    await writeFile(`${badSumsPath}.sig`, `${Buffer.alloc(64, 9).toString("base64")}\n`, "utf8");
+    await expect(
+      renewRuntimeManifestFromExisting({
+        manifestPath,
+        checksumsPath: badSumsPath,
+        privateKeyPem: key.privatePem,
+        expectedPublicKeyPem: key.publicPem,
+      }),
+    ).rejects.toThrow(/Checksum signature verification failed/);
+
+    // Fail-closed: valid signed SHA256SUMS.txt whose hash differs from the manifest artifact.
+    const mismatchDir = join(dir, "mismatch-sums");
+    await mkdir(mismatchDir);
+    const mismatchSumsPath = join(mismatchDir, "SHA256SUMS.txt");
+    const mismatchBytes = Buffer.from(`${"f".repeat(64)}  ${installerName}\n`, "utf8");
+    await writeFile(mismatchSumsPath, mismatchBytes);
+    await writeFile(
+      `${mismatchSumsPath}.sig`,
+      `${signChecksums(mismatchBytes, key.privatePem)}\n`,
+      "utf8",
+    );
+    await expect(
+      renewRuntimeManifestFromExisting({
+        manifestPath,
+        checksumsPath: mismatchSumsPath,
+        privateKeyPem: key.privatePem,
+        expectedPublicKeyPem: key.publicPem,
+      }),
+    ).rejects.toThrow(/does not match signed SHA256SUMS\.txt/);
+  }, testLimit(30_000));
+
+  it("selects the highest published SemVer release tag (including pre-releases) while skipping drafts", async () => {
+    expect(
+      selectLatestPublishedReleaseTag([
+        { tag_name: "v1.0.0-beta.4", prerelease: true },
+        { tag_name: "v2.0.0", draft: true },
+        { tag_name: "v1.0.0-beta.6", prerelease: true },
+        { tag_name: "not-a-semver" },
+        { tag_name: "v1.0.0-beta.5", prerelease: true },
+      ]),
+    ).toBe("v1.0.0-beta.6");
+    expect(
+      selectLatestPublishedReleaseTag([
+        { tag_name: "v1.0.0-beta.6", prerelease: true },
+        { tag_name: "v1.0.0", prerelease: false },
+      ]),
+    ).toBe("v1.0.0");
+    expect(selectLatestPublishedReleaseTag([{ tag_name: "v1.0.0", draft: true }])).toBeNull();
+
+    const { dir } = await workFolder();
+    const listFile = join(dir, "releases.json");
+    await writeFile(
+      listFile,
+      JSON.stringify([
+        { tag_name: "v1.0.0-beta.3", prerelease: true },
+        { tag_name: "v1.0.0-beta.6", prerelease: true },
+        { tag_name: "v1.0.0-rc.1", draft: true },
+      ]),
+    );
+    const cli = await run("sign-release.ts", ["resolve-release-tag", "--file", listFile]);
+    expect(cli.code, cli.out).toBe(0);
+    expect(cli.out.trim()).toBe("v1.0.0-beta.6");
   });
 });

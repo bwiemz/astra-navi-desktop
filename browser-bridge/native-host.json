@@ -4,6 +4,6 @@
   "path": "/usr/local/bin/astra-navi-dom-bridge",
   "type": "stdio",
   "allowed_origins": [
-    "chrome-extension://astranavidombridgeplaceholderid/"
+    "chrome-extension://gehhfbejilagabfdkgilaaeamokecbjc/"
   ]
 }

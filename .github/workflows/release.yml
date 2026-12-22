@@ -204,12 +204,52 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run package:extension
+      - name: Sign Firefox extension (AMO unlisted) and write firefox-updates.json when AMO secrets are configured
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          set -euo pipefail
+          is_trusted=false
+          if [[ "${GITHUB_REF}" == "refs/heads/main" || "${GITHUB_REF}" == refs/tags/v* ]]; then
+            is_trusted=true
+          fi
+          if [[ "${is_trusted}" != "true" || -z "${AMO_JWT_ISSUER}" || -z "${AMO_JWT_SECRET}" ]]; then
+            echo "Skipping AMO unlisted Firefox signing (requires refs/heads/main or refs/tags/v* plus AMO_JWT_ISSUER and AMO_JWT_SECRET secrets)."
+            exit 0
+          fi
+          EXT_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("browser-bridge/manifest.json","utf8")).version')"
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${TAG}" != v* ]]; then
+            TAG="v$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json","utf8")).version')"
+          fi
+          rm -rf dist/firefox-unpacked dist/amo-signed
+          node scripts/package-extension.ts --stage-firefox-dir dist/firefox-unpacked
+          WEB_EXT_API_KEY="${AMO_JWT_ISSUER}" WEB_EXT_API_SECRET="${AMO_JWT_SECRET}" \
+            npx --yes web-ext@8 sign \
+              --channel=unlisted \
+              --source-dir dist/firefox-unpacked \
+              --artifacts-dir dist/amo-signed
+          signed_xpi="$(find dist/amo-signed -maxdepth 1 -type f -name '*.xpi' | head -n 1)"
+          if [[ -z "${signed_xpi}" ]]; then
+            echo "::error::web-ext sign did not produce an .xpi artifact."
+            exit 1
+          fi
+          out_xpi="dist/astra-navi-browser-bridge-firefox-${EXT_VERSION}.xpi"
+          cp "${signed_xpi}" "${out_xpi}"
+          node scripts/package-extension.ts --write-firefox-updates \
+            --xpi "${out_xpi}" \
+            --tag "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out dist/firefox-updates.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: browser-bridge-store-zips
           path: |
             dist/astra-navi-browser-bridge-chromium-*.zip
             dist/astra-navi-browser-bridge-firefox-*.zip
+            dist/astra-navi-browser-bridge-firefox-*.xpi
+            dist/firefox-updates.json
             dist/browser-bridge-checksums.txt
 
   android-apk:
@@ -1199,7 +1239,7 @@ jobs:
               exit 1
             fi
             cp -v "${file}" "upload/${base}"
-          done < <(find release-artifacts -path 'release-artifacts/win-hands-native-*' -prune -o -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.dmg' -o -name '*.blockmap' -o -name '*.zip' -o -name '*.apk' \) -print0)
+          done < <(find release-artifacts -path 'release-artifacts/win-hands-native-*' -prune -o -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.dmg' -o -name '*.blockmap' -o -name '*.zip' -o -name '*.apk' -o -name '*.xpi' -o -name 'firefox-updates.json' \) -print0)
           (cd upload && sha256sum * > SHA256SUMS.txt)
       # The key goes from the secret to one file under runner.temp that only this user can
       # read, and nowhere else: it is never printed and never passed on a command line.

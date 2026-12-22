@@ -98,6 +98,151 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(pkgExtScript).toContain('background: { scripts: ["background.js"] }');
   });
 
+  it("renews signed runtime-manifest.json on a 14-day schedule in the manifest-renewal environment with strict key hygiene (workflow source)", () => {
+    const renew = workflow("renew-runtime-manifest.yml");
+    const job = jobOf(renew, "renew-runtime-manifest");
+    const SECRET = "PLUGIN_RELEASE_KEY_PEM";
+
+    expect(renew).toContain('cron: "0 6 1,15 * *"');
+    expect(renew).toContain("workflow_dispatch:");
+    expect(job).toMatch(/\n {4}environment: manifest-renewal\n/);
+    expect(job).toContain("npm ci --ignore-scripts");
+    expect(job).not.toMatch(/npm (?:ci|install)\s*\n/);
+    // Never interpolate workflow inputs directly inside shell run scripts.
+    for (const line of job.split("\n")) {
+      if (!line.trim().startsWith("INPUT_")) {
+        expect(line, `unsafe inline inputs interpolation: ${line}`).not.toContain("${{ inputs.");
+      }
+    }
+
+    const fromSecrets = job.split("\n").filter((line) => line.includes(`secrets.${SECRET}`));
+    expect(fromSecrets.map((line) => line.trim())).toEqual([
+      `${SECRET}: \${{ secrets.${SECRET} }}`,
+    ]);
+    const expanded = job
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => new RegExp(`\\$\\{?${SECRET}\\b`).test(line));
+    expect(expanded).toEqual([
+      `if [[ -z "\${${SECRET}}" ]]; then`,
+      `printf '%s\\n' "\${${SECRET}}" > "\${RELEASE_KEY_FILE}"`,
+    ]);
+    expect(job).not.toMatch(
+      /set -[a-z]*x|xtrace|\b(?:cat|tee|base64|od|xxd)\b[^\n]*RELEASE_KEY_FILE/,
+    );
+    for (const line of job.split("\n").filter((entry) => entry.includes("RELEASE_KEY_FILE:"))) {
+      expect(line.trim()).toBe("RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem");
+    }
+
+    const steps = stepsOf(job);
+    const stepWith = (needle: string): number => {
+      const found = steps.findIndex((step) => step.includes(needle));
+      expect(found, `no step with: ${needle}`).toBeGreaterThanOrEqual(0);
+      return found;
+    };
+    const write = stepWith('> "${RELEASE_KEY_FILE}"');
+    const checkKey = stepWith("sign-release.ts check-key --key-file");
+    const renewStep = stepWith("sign-release.ts renew-runtime-manifest");
+    const remove = stepWith('rm -f "${RELEASE_KEY_FILE}"');
+    const verify = stepWith("sign-release.ts verify-runtime-manifest");
+    const upload = stepWith("gh release upload");
+
+    expect(write).toBeLessThan(checkKey);
+    expect(checkKey).toBeLessThan(renewStep);
+    expect(renewStep).toBeLessThan(remove);
+    expect(remove).toBeLessThan(verify);
+    expect(verify).toBeLessThan(upload);
+    expect(steps[remove]).toMatch(/\n\s+if: always\(\)\n/);
+    for (const [index, step] of steps.entries()) {
+      if (index !== remove) expect(step, step.slice(0, 80)).not.toMatch(/\n\s+if:/);
+    }
+    expect(steps[verify]).toContain("--manifest-only");
+    expect(steps[verify]).toContain("--checksums renew-work/SHA256SUMS.txt");
+    expect(steps[upload]).toContain("--clobber");
+  });
+
+  it("pins deterministic browser-bridge Chromium ID, Firefox auto-update URL, and packages clean Firefox staging trees", async () => {
+    const { buildFirefoxUpdatesManifest, computeChromiumExtensionIdFromKey } = await import(
+      "../scripts/package-extension.ts"
+    );
+    const manifest = JSON.parse(readFileSync(join(ROOT, "browser-bridge", "manifest.json"), "utf8")) as {
+      version: string;
+      key: string;
+      browser_specific_settings?: { gecko?: { id?: string; update_url?: string } };
+    };
+    expect(manifest.version).toBe("0.2.0");
+    expect(manifest.browser_specific_settings?.gecko?.id).toBe("dom-bridge@astranavi.app");
+    expect(manifest.browser_specific_settings?.gecko?.update_url).toBe(
+      "https://github.com/bwiemz/astra-navi-desktop/releases/latest/download/firefox-updates.json",
+    );
+    const derivedId = computeChromiumExtensionIdFromKey(manifest.key);
+    expect(derivedId).toMatch(/^[a-p]{32}$/);
+
+    const nativeHost = JSON.parse(
+      readFileSync(join(ROOT, "browser-bridge", "native-host.json"), "utf8"),
+    ) as { allowed_origins: string[] };
+    expect(nativeHost.allowed_origins).toEqual([`chrome-extension://${derivedId}/`]);
+
+    const installHostSrc = readFileSync(join(ROOT, "browser-bridge", "install-host.mjs"), "utf8");
+    expect(installHostSrc).not.toContain("astranavidombridgeplaceholderid");
+    expect(installHostSrc).toContain(derivedId);
+
+    const tmp = mkdtempSync(join(tmpdir(), "astra-ext-stage-"));
+    try {
+      const stageDir = join(tmp, "ff");
+      execFileSync(process.execPath, [
+        join(ROOT, "scripts", "package-extension.ts"),
+        "--stage-firefox-dir",
+        stageDir,
+      ]);
+      const stagedManifest = JSON.parse(readFileSync(join(stageDir, "manifest.json"), "utf8")) as Record<
+        string,
+        unknown
+      >;
+      expect(stagedManifest["key"]).toBeUndefined();
+      expect(stagedManifest["background"]).toEqual({ scripts: ["background.js"] });
+      expect(
+        (stagedManifest["browser_specific_settings"] as { gecko?: { update_url?: string } })?.gecko
+          ?.update_url,
+      ).toBe("https://github.com/bwiemz/astra-navi-desktop/releases/latest/download/firefox-updates.json");
+
+      const fakeXpi = join(tmp, "astra-navi-browser-bridge-firefox-0.2.0.xpi");
+      writeFileSync(fakeXpi, "signed-xpi-placeholder-bytes");
+      const updatesOut = join(tmp, "firefox-updates.json");
+      execFileSync(process.execPath, [
+        join(ROOT, "scripts", "package-extension.ts"),
+        "--write-firefox-updates",
+        "--xpi",
+        fakeXpi,
+        "--tag",
+        "v1.0.0-beta.7",
+        "--out",
+        updatesOut,
+      ]);
+      const updates = JSON.parse(readFileSync(updatesOut, "utf8")) as {
+        addons: Record<
+          string,
+          { updates: Array<{ version: string; update_link: string; update_hash: string }> }
+        >;
+      };
+      const entry = updates.addons["dom-bridge@astranavi.app"]?.updates[0];
+      expect(entry?.version).toBe("0.2.0");
+      expect(entry?.update_link).toBe(
+        "https://github.com/bwiemz/astra-navi-desktop/releases/download/v1.0.0-beta.7/astra-navi-browser-bridge-firefox-0.2.0.xpi",
+      );
+      expect(entry?.update_hash).toMatch(/^sha256:[0-9a-f]{64}$/);
+      expect(() =>
+        buildFirefoxUpdatesManifest({
+          version: "0.2.0",
+          xpiUrl: "https://evil.example/ext.xpi",
+          xpiSha256: "a".repeat(64),
+        }),
+      ).toThrow(/non-GitHub/);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("attaches SHA256SUMS.txt of the release files and its release-key signature to the draft GitHub release (workflow source)", () => {
     const job = jobOf(workflow("release.yml"), "draft-github-release");
     expect(job).toContain("startsWith(github.ref, 'refs/tags/v')");
@@ -119,10 +264,12 @@ describe("release asset, legal, community & workflow completeness", () => {
     const job = jobOf(release, "draft-github-release");
     const SECRET = "PLUGIN_RELEASE_KEY_PEM";
 
-    // One job, one workflow, and the job is in the environment that owns the secret.
+    // One job in release.yml, plus the dedicated main-only manifest-renewal workflow.
     expect(release.split(SECRET).length - 1).toBe(job.split(SECRET).length - 1);
     for (const name of readdirSync(join(ROOT, ".github", "workflows"))) {
-      if (name !== "release.yml") expect(workflow(name), name).not.toContain(SECRET);
+      if (name !== "release.yml" && name !== "renew-runtime-manifest.yml") {
+        expect(workflow(name), name).not.toContain(SECRET);
+      }
     }
     expect(job).toMatch(/\n {4}environment: release\n/);
 

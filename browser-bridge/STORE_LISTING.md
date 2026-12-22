@@ -11,9 +11,10 @@ npm run package:extension
 ```
 
 Generated artifacts in `dist/`:
-- `dist/astra-navi-browser-bridge-chromium-0.1.0.zip` — Chrome Web Store / Edge Add-ons (`background.service_worker`, no `browser_specific_settings`)
-- `dist/astra-navi-browser-bridge-firefox-0.1.0.zip` — Firefox AMO (`background.scripts`, keeps `gecko.id: "dom-bridge@astranavi.app"`)
-- `dist/browser-bridge-checksums.txt` — SHA-256 checksums for both archives
+- `dist/astra-navi-browser-bridge-chromium-0.2.0.zip` — Chromium unpacked/sideloaded archive (`background.service_worker`, deterministic `"key"` matching extension ID `gehhfbejilagabfdkgilaaeamokecbjc`, no `browser_specific_settings`). Pass `--chrome-web-store` to strip `"key"` when uploading to the Chrome Web Store (then run `node browser-bridge/install-host.mjs --extension-id <cws-id>`).
+- `dist/astra-navi-browser-bridge-firefox-0.2.0.zip` — Firefox AMO source archive (`background.scripts`, strips Chromium `"key"`, keeps `gecko.id: "dom-bridge@astranavi.app"` and self-hosted `gecko.update_url`).
+- `dist/astra-navi-browser-bridge-firefox-0.2.0.xpi` & `dist/firefox-updates.json` — generated automatically in `.github/workflows/release.yml` when `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` are configured (`web-ext sign --channel=unlisted`), enabling Firefox auto-updates via GitHub Releases (`releases/latest/download/firefox-updates.json`).
+- `dist/browser-bridge-checksums.txt` — SHA-256 checksums for both ZIP archives
 
 ---
 
