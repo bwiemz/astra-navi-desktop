@@ -21,7 +21,7 @@ import { el } from "./dom.ts";
  *    definitions/callers/callees/imports, and inspect recurring build/linker Resolution Episodes.
  * 3. Contingent Fading-Scaffolding Mastery (`L0`–`L3`): inspect, edit, reset per-skill mastery
  *    levels + explicit "Show full solution" opt-in toggle (default OFF; Anti-Collapse protected).
- * 4. 1-Click Erase Project (7-Surface): executes full cryptographic erasure and renders the
+ * 4. 1-Click Erase Project: executes cryptographic erasure and renders the
  *    verified SHA-256 `ErasureCascadeReceipt` with `0` residual rows.
  *
  * Pure DOM construction (`document.createElement` / `textContent`), zero unsafe HTML sinks.
@@ -194,7 +194,7 @@ export function renderWorkbenchProjectTimelineGraphPanel(
   eraseBtn.addEventListener("click", async () => {
     const pid = projectInput.value.trim();
     if (!pid) {
-      ops.setStatus("Enter a Project ID before running 7-surface erasure.");
+      ops.setStatus("Enter a Project ID before running project erasure.");
       return;
     }
     eraseBtn.disabled = true;
@@ -227,7 +227,7 @@ export function renderWorkbenchProjectTimelineGraphPanel(
   projectBar.append(projectInput, filterBtn, indexBtn, eraseBtn);
   headerCard.append(projectBar, confirmBox);
 
-  // Verified 7-Surface Erasure Receipt box
+  // Verified Erasure Receipt box
   const receiptBox = el("div", "stack");
   receiptBox.id = "pg-erasure-receipt";
   if (uiState.lastEraseReceipt) {
@@ -260,11 +260,7 @@ export function renderWorkbenchProjectTimelineGraphPanel(
       el(
         "div",
         "muted",
-        `Executed (${surfaceSummary.executedCount}): ${surfaceSummary.executedSurfaces.join(", ") || "none"}${
-          surfaceSummary.skippedSurfaces.length > 0
-            ? ` · Not run: ${surfaceSummary.skippedSurfaces.join(", ")}`
-            : ""
-        }`,
+        `Executed (${surfaceSummary.executedCount}): ${surfaceSummary.executedSurfaces.join(", ") || "none"}`,
       ),
       el(
         "div",

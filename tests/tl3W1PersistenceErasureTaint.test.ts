@@ -6,8 +6,8 @@ import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Brain } from "../src/core/brain.ts";
-import { clockLine } from "../src/core/clock.ts";
 import { ConfigStore } from "../src/core/config.ts";
+import { CONTEXT_PULSE_MARK } from "../src/core/contextPulse.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import type { EnvironmentFacts } from "../src/core/environment.ts";
@@ -49,6 +49,7 @@ interface RigOptions {
   dir: string;
   enc: EncryptedStore;
   initialHistory?: ChatHistoryItem[];
+  now?: () => Date;
   onPrompt?: (
     text: string,
     opts: { signal?: AbortSignal; functions?: unknown },
@@ -129,6 +130,7 @@ function createRealBrainRig(opts: RigOptions) {
     engine: engine as unknown as LocalEngine,
     historyFile: join(opts.dir, "conversation.json"),
     encryptedStore: opts.enc,
+    ...(opts.now ? { lab: { now: opts.now } } : {}),
     emit: () => undefined,
   });
   cleanups.push(() => brain.dispose());
@@ -147,7 +149,7 @@ function makeBusyError(): NodeJS.ErrnoException {
 
 describe("TL3 Wave 1: Sealed lock recovery, targeted erasure, eviction taint, surface summary, and WinSapi worker", () => {
   it(
-    "recovers conversation.enc after a >300ms startup EBUSY lock, merges disk + live turns, and never overwrites unseen history while locked",
+    "recovers conversation.enc after a >300ms startup EBUSY lock across save-time merge, concurrent save+load, and newConversation()",
     async () => {
       const dir = await makeTemp("astra-tl3-conv-lock-");
       const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
@@ -163,7 +165,7 @@ describe("TL3 Wave 1: Sealed lock recovery, targeted erasure, eviction taint, su
       await flushBrainSaves(rig1.brain);
       await rig1.brain.dispose();
 
-      // Simulate a >300ms transient lock (longer than SealedDocument's 25+75+150=250ms retry).
+      // (a) Deterministic lock gate held across startup, Turn 1, AND Turn 1's saveHistory().
       const origRead = EncryptedStore.prototype.readEncrypted;
       let locked = true;
       vi.spyOn(EncryptedStore.prototype, "readEncrypted").mockImplementation(function (
@@ -181,33 +183,97 @@ describe("TL3 Wave 1: Sealed lock recovery, targeted erasure, eviction taint, su
         enc,
         onPrompt: async (prompt) => `Ack: ${prompt.split("\n")[0]}`,
       });
-      const lockStart = Date.now();
-      setTimeout(() => {
-        locked = false;
-      }, 400);
-
-      // First turn starts while conversation.enc is locked (>300ms). Save must NOT overwrite disk.
       await rig2.brain.loadSavedConversationOnce();
-      expect(Date.now() - lockStart).toBeGreaterThanOrEqual(240);
+      expect(rig2.brain.getHistoryDocument().hasTransientReadFailure()).toBe(true);
+
       rig2.brain.send("Turn one during lock");
       await rig2.brain.whenIdle();
       await flushBrainSaves(rig2.brain);
+      // Still locked: save must have deferred without overwriting Turn 0 on disk!
+      expect(rig2.brain.getHistoryDocument().hasTransientReadFailure()).toBe(true);
+      const untouchedRaw = await origRead.call(enc, "conversation.enc");
+      const untouchedPlain = untouchedRaw.toString("utf8");
+      expect(untouchedPlain).toContain("Turn zero from yesterday");
+      expect(untouchedPlain).not.toContain("Turn one during lock");
 
-      // Still locked right after turn 1? Verify original Turn 0 on disk was never overwritten.
-      const docCheck = new SealedDocument(join(dir, "conversation.json"), enc, "conversation.enc");
-      const rawStill = await origRead.call(enc, "conversation.enc");
-      expect(rawStill.byteLength).toBeGreaterThan(0);
-
-      // Release lock (wait until past 400ms lock window) and run Turn 2.
-      while (locked) {
-        await new Promise((r) => setTimeout(r, 20));
-      }
+      // Unlock and immediately send Turn 2 while save-time recovery runs.
+      locked = false;
       rig2.brain.send("Turn two after unlock");
       await rig2.brain.whenIdle();
       await flushBrainSaves(rig2.brain);
       await rig2.brain.dispose();
 
-      // Zero `.unopened-*` quarantine files were created.
+      // (b) Concurrent Turn 1 save + immediate Turn 2 load right as lock clears must NEVER duplicate Turn 0!
+      locked = false;
+      const raceDir = await makeTemp("astra-tl3-conv-race-");
+      const raceEnc = new EncryptedStore({ dataDir: raceDir, key: randomBytes(32) });
+      const seedRace = createRealBrainRig({ dir: raceDir, enc: raceEnc, onPrompt: async () => "Reply zero." });
+      seedRace.brain.send("Turn zero race");
+      await seedRace.brain.whenIdle();
+      await flushBrainSaves(seedRace.brain);
+      await seedRace.brain.dispose();
+      locked = true;
+
+      const raceRig = createRealBrainRig({
+        dir: raceDir,
+        enc: raceEnc,
+        onPrompt: async (prompt) => `Ack: ${prompt.split("\n")[0]}`,
+      });
+      await raceRig.brain.loadSavedConversationOnce();
+      expect(raceRig.brain.getHistoryDocument().hasTransientReadFailure()).toBe(true);
+      raceRig.brain.send("Turn one race");
+      await raceRig.brain.whenIdle();
+      // Start save while locked, then unlock 50ms later AND send Turn 2 concurrently!
+      const saveP = raceRig.brain.saveHistory();
+      setTimeout(() => {
+        locked = false;
+      }, 50);
+      raceRig.brain.send("Turn two race");
+      await raceRig.brain.whenIdle();
+      await saveP;
+      await flushBrainSaves(raceRig.brain);
+      const raceUsers = raceRig.state.history.filter((item) => item.type === "user");
+      expect(raceUsers.length).toBe(3);
+      expect(raceUsers.filter((u) => JSON.stringify(u).includes("Turn zero race")).length).toBe(1);
+      expect(raceUsers.filter((u) => JSON.stringify(u).includes("Turn one race")).length).toBe(1);
+      expect(raceUsers.filter((u) => JSON.stringify(u).includes("Turn two race")).length).toBe(1);
+      const raceDisk = JSON.parse(
+        (await new SealedDocument(join(raceDir, "conversation.json"), raceEnc, "conversation.enc").read()) ?? "{}",
+      ) as { items: ChatHistoryItem[]; turnTaints: unknown[] };
+      expect(raceDisk.items.filter((i) => i.type === "user").length).toBe(3);
+      expect(raceDisk.turnTaints.length).toBe(3);
+      await raceRig.brain.dispose();
+
+      // (c) newConversation() while locked must NOT resurrect old disk history after unlock.
+      locked = false;
+      const resetDir = await makeTemp("astra-tl3-conv-reset-");
+      const resetEnc = new EncryptedStore({ dataDir: resetDir, key: randomBytes(32) });
+      const seedReset = createRealBrainRig({ dir: resetDir, enc: resetEnc, onPrompt: async () => "Old reply." });
+      seedReset.brain.send("Old history before reset");
+      await seedReset.brain.whenIdle();
+      await flushBrainSaves(seedReset.brain);
+      await seedReset.brain.dispose();
+      locked = true;
+
+      const resetRig = createRealBrainRig({ dir: resetDir, enc: resetEnc, onPrompt: async () => "Fresh reply." });
+      await resetRig.brain.loadSavedConversationOnce();
+      expect(resetRig.brain.getHistoryDocument().hasTransientReadFailure()).toBe(true);
+      await resetRig.brain.newConversation({ keepLoaded: true });
+      await flushBrainSaves(resetRig.brain);
+      expect(resetRig.brain.getHistoryDocument().hasTransientReadFailure()).toBe(true);
+      locked = false;
+      resetRig.brain.send("Brand new chat turn");
+      await resetRig.brain.whenIdle();
+      await flushBrainSaves(resetRig.brain);
+      expect(JSON.stringify(resetRig.state.history)).not.toContain("Old history before reset");
+      expect(JSON.stringify(resetRig.state.history)).toContain("Brand new chat turn");
+      await resetRig.brain.dispose();
+      const resetVerify = createRealBrainRig({ dir: resetDir, enc: resetEnc });
+      await resetVerify.brain.loadSavedConversationOnce();
+      expect(JSON.stringify(resetVerify.state.history)).not.toContain("Old history before reset");
+      expect(JSON.stringify(resetVerify.state.history)).toContain("Brand new chat turn");
+
+      // Zero `.unopened-*` quarantine files were created in the main recovery dir.
       const entries = await readdir(dir);
       expect(entries.filter((name) => name.includes(".unopened-"))).toEqual([]);
 
@@ -218,9 +284,11 @@ describe("TL3 Wave 1: Sealed lock recovery, targeted erasure, eviction taint, su
       expect(loadedText).toContain("Turn zero from yesterday");
       expect(loadedText).toContain("Turn one during lock");
       expect(loadedText).toContain("Turn two after unlock");
+      expect(rig3.state.history.filter((u) => u.type === "user").length).toBe(3);
+      const docCheck = new SealedDocument(join(dir, "conversation.json"), enc, "conversation.enc");
       expect(await docCheck.read()).not.toBeNull();
     },
-    testLimit(20_000),
+    testLimit(30_000),
   );
 
   it(
@@ -287,29 +355,42 @@ describe("TL3 Wave 1: Sealed lock recovery, targeted erasure, eviction taint, su
   );
 
   it(
-    "targeted erasure matches \\n-prefixed names, ignores app-injected [ship's clock] lines, and drains concurrent in-flight turns",
+    "targeted erasure matches \\n-prefixed names, ignores app-injected side marks ([ship's clock], [form]), and drains concurrent in-flight turns",
     async () => {
       const dir = await makeTemp("astra-tl3-erasure-");
       const enc = new EncryptedStore({ dataDir: dir, key: randomBytes(32) });
-      const tuesdayClock = clockLine(new Date(2026, 11, 22, 9, 0, 0));
-      expect(tuesdayClock).toContain("Tuesday");
 
+      // Real Brain.send() turns on a real Tuesday so `[ship's clock]` and `[form]` are genuinely injected!
       const rig = createRealBrainRig({
         dir,
         enc,
-        initialHistory: [
-          { type: "user", text: "Guest list:\nMarten Holt" },
-          { type: "model", response: ["Noted Marten Holt on the guest list."] },
-          {
-            type: "user",
-            text: `How long should I boil an egg?\n\n${tuesdayClock}`,
-          },
-          { type: "model", response: ["About seven minutes for a jammy yolk."] },
-          { type: "user", text: "Remind me about Tuesday dentist appointment" },
-          { type: "model", response: ["Got it, Tuesday dentist appointment."] },
-        ],
+        now: () => new Date(2026, 11, 22, 9, 0, 0),
+        onPrompt: async (prompt) => {
+          if (prompt.includes("Guest list:")) return "Noted Marten Holt on the guest list.";
+          if (prompt.includes("boil an egg")) return "About seven minutes for a jammy yolk.";
+          return "Got it, dentist appointment scheduled.";
+        },
       });
-      await rig.brain.saveHistory();
+      rig.brain.send("Guest list:\nMarten Holt");
+      await rig.brain.whenIdle();
+      await flushBrainSaves(rig.brain);
+      rig.brain.send("How long should I boil an egg?");
+      await rig.brain.whenIdle();
+      await flushBrainSaves(rig.brain);
+      rig.brain.send("Remind me about Tuesday dentist appointment");
+      await rig.brain.whenIdle();
+      await flushBrainSaves(rig.brain);
+
+      // Confirm app-injected `[ship's clock]` (Tuesday) and `[form]` banners really exist on disk.
+      const rawUserTexts = rig.state.history
+        .filter((h): h is Extract<ChatHistoryItem, { type: "user" }> => h.type === "user")
+        .map((h) => h.text);
+      expect(rawUserTexts.some((t) => t.includes("[ship's clock] Tuesday"))).toBe(true);
+      expect(rawUserTexts.every((t) => t.includes("[form]"))).toBe(true);
+
+      // App-injected `[form]` banner must never match any turn!
+      expect(CONTEXT_PULSE_MARK).toBe("[context-pulse]");
+      expect(rig.brain.previewConversationErasure(["form"]).count).toBe(0);
 
       // (a) Newline-prefixed name matches and is erased with 0 residual.
       const martenPreview = rig.brain.previewConversationErasure(["Marten"]);
@@ -320,7 +401,7 @@ describe("TL3 Wave 1: Sealed lock recovery, targeted erasure, eviction taint, su
       expect(martenPurge.residualCount).toBe(0);
       expect(JSON.stringify(rig.state.history)).not.toContain("Marten");
 
-      // (b) App-injected clock line containing "Tuesday" does NOT delete the boiling-egg chat!
+      // (b) App-injected `[ship's clock] Tuesday` does NOT delete the boiling-egg chat!
       const tuesdayPreview = rig.brain.previewConversationErasure(["Tuesday"]);
       expect(tuesdayPreview.count).toBe(1);
       const tuesdayPurge = await rig.brain.purgeConversationForErasure(["Tuesday"]);
@@ -481,7 +562,9 @@ describe("TL3 Wave 1: Sealed lock recovery, targeted erasure, eviction taint, su
       expect(text).toContain("across 3 surfaces");
       expect(text).not.toContain("across 7 surfaces");
       expect(text).toContain("project knowledge graph");
-      expect(text).toContain("not run: HKDF compartment keys");
+      expect(text).not.toContain("HKDF compartment keys");
+      expect(text).not.toContain("VCR cassettes");
+      expect(text).not.toContain("not run:");
     },
     testLimit(15_000),
   );

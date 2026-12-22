@@ -33,7 +33,7 @@ import {
 } from "../turnBudget.ts";
 import {
   extractErasureSearchTextFromExchange,
-  stripAppClockLines,
+  stripAppSideMarkLines,
   type LiveSurfaceExcerpt,
   type LiveSurfacePreview,
   type LiveSurfacePurgeResult,
@@ -481,6 +481,7 @@ export async function resetBrainNewConversation(
   brain.deps.engine.clearSessionLocalOnly?.();
   brain.instructionsDirty = false;
   brain.conversationsStarted += 1;
+  markReplaceAfterTransient(brain, brain.conversationsStarted);
   brain.savedConversationLoad = Promise.resolve();
   brain.deps.engine.setHistory([]);
   if (options.keepLoaded) brain.deps.engine.renew();
@@ -555,6 +556,26 @@ type ParsedHistoryLoad = {
   turnTaints: TurnTaintProvenance[] | null;
   transientReadFailed?: boolean;
 };
+
+interface HistoryRecoveryState {
+  recoveredGeneration: number;
+  replaceAfterTransientGeneration: number | null;
+}
+
+const recoveryStates = new WeakMap<BrainTurnRuntime, HistoryRecoveryState>();
+
+function getRecoveryState(brain: BrainTurnRuntime): HistoryRecoveryState {
+  let state = recoveryStates.get(brain);
+  if (!state) {
+    state = { recoveredGeneration: -1, replaceAfterTransientGeneration: null };
+    recoveryStates.set(brain, state);
+  }
+  return state;
+}
+
+function markReplaceAfterTransient(brain: BrainTurnRuntime, generation: number): void {
+  getRecoveryState(brain).replaceAfterTransientGeneration = generation;
+}
 
 const HISTORY_TRIM_MARKS = [
   NOTES_MARK,
@@ -706,21 +727,33 @@ export async function loadBrainHistory(brain: BrainTurnRuntime): Promise<ParsedH
 
 /** Hydrates saved conversation history once per launch, restoring exact taint provenance. */
 export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise<void> {
-  brain.savedConversationLoad ??= (async () => {
-    const conversation = brain.conversationsStarted;
-    const recoveringFromTransient = brain.getHistoryDocument().hasTransientReadFailure();
-    const loaded = await brain.loadHistory();
-    if (brain.conversationsStarted !== conversation) return;
-    if (loaded.transientReadFailed) {
-      // Allow future turns/saves/erasures to retry once the transient lock clears.
-      brain.savedConversationLoad = null;
-      return;
-    }
-    const shouldMergeLive =
-      recoveringFromTransient && brain.deps.engine.getHistory().length > 0;
-    applyRecoveredDiskHistory(brain, loaded, shouldMergeLive);
-  })();
-  return brain.savedConversationLoad;
+  if (brain.savedConversationLoad) return brain.savedConversationLoad;
+  const conversation = brain.conversationsStarted;
+  // Serialize with `brain.saveChain` so a concurrent save-time recovery and turn-start load
+  // can never both read disk and double-merge the same saved history.
+  const loadWork = brain.saveChain
+    .catch(() => undefined)
+    .then(async () => {
+      if (brain.conversationsStarted !== conversation) return;
+      const state = getRecoveryState(brain);
+      if (state.recoveredGeneration === conversation) return;
+      if (state.replaceAfterTransientGeneration === conversation) return;
+      const recoveringFromTransient = brain.getHistoryDocument().hasTransientReadFailure();
+      const loaded = await brain.loadHistory();
+      if (brain.conversationsStarted !== conversation) return;
+      if (loaded.transientReadFailed) {
+        // Allow future turns/saves/erasures to retry once the transient lock clears.
+        brain.savedConversationLoad = null;
+        return;
+      }
+      const shouldMergeLive =
+        recoveringFromTransient && brain.deps.engine.getHistory().length > 0;
+      applyRecoveredDiskHistory(brain, loaded, shouldMergeLive);
+      state.recoveredGeneration = conversation;
+    });
+  brain.savedConversationLoad = loadWork;
+  brain.saveChain = loadWork.catch(() => undefined);
+  return loadWork;
 }
 
 function buildConversationEnvelopePayload(brain: BrainTurnRuntime): string {
@@ -766,7 +799,7 @@ export function previewBrainConversationErasure(
       count += 1;
       if (excerpts.length < 5) {
         const userEntry = exchange.find((e) => e.type === "user") as { text?: unknown } | undefined;
-        const raw = typeof userEntry?.text === "string" ? stripAppClockLines(userEntry.text) : hay;
+        const raw = typeof userEntry?.text === "string" ? stripAppSideMarkLines(userEntry.text) : hay;
         excerpts.push({
           surface: "conversation",
           id: `conv:${i}`,
@@ -939,11 +972,17 @@ export function saveBrainHistory(
 ): Promise<void> {
   const startConversation = brain.conversationsStarted;
   const replaceAfterTransient = options?.replaceAfterTransient === true;
+  if (replaceAfterTransient) {
+    markReplaceAfterTransient(brain, startConversation);
+  }
   const initialPayload = buildConversationEnvelopePayload(brain);
   const history = brain.getHistoryDocument();
   brain.saveChain = brain.saveChain
     .catch(() => undefined)
     .then(async () => {
+      const state = getRecoveryState(brain);
+      const replaceNow =
+        replaceAfterTransient || state.replaceAfterTransientGeneration === startConversation;
       let payload = initialPayload;
       if (history.hasTransientReadFailure()) {
         let diskText: string | null;
@@ -958,12 +997,14 @@ export function saveBrainHistory(
         }
         if (
           diskText !== null &&
-          !replaceAfterTransient &&
+          !replaceNow &&
+          state.recoveredGeneration !== startConversation &&
           brain.conversationsStarted === startConversation
         ) {
           try {
             const recovered = parseDiskHistoryText(diskText, history);
             applyRecoveredDiskHistory(brain, recovered, true);
+            state.recoveredGeneration = startConversation;
             brain.savedConversationLoad = Promise.resolve();
             payload = buildConversationEnvelopePayload(brain);
           } catch (error) {
@@ -973,9 +1014,18 @@ export function saveBrainHistory(
               error,
             );
           }
+        } else if (brain.conversationsStarted === startConversation) {
+          // Disk was either empty, already recovered, or intentionally replaced after newConversation().
+          payload = buildConversationEnvelopePayload(brain);
         }
       }
       await history.write(payload);
+      if (state.replaceAfterTransientGeneration === startConversation) {
+        state.replaceAfterTransientGeneration = null;
+      }
+      if (brain.conversationsStarted === startConversation) {
+        state.recoveredGeneration = startConversation;
+      }
     })
     .catch((error: unknown) => console.warn("[brain] could not save the conversation:", error));
   return brain.saveChain;

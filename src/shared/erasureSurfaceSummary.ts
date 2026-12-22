@@ -110,12 +110,8 @@ export function formatProjectErasureSummary(
   if (!receipt) {
     return `Erased project "${projectId}" (${residualRows} residual rows).`;
   }
-  const { executedCount, executedSurfaces, skippedSurfaces } = summarizeExecutedErasureSurfaces(
-    receipt.surfaces,
-  );
+  const { executedCount, executedSurfaces } = summarizeExecutedErasureSurfaces(receipt.surfaces);
   const noun = executedCount === 1 ? "surface" : "surfaces";
   const ranList = executedSurfaces.length > 0 ? executedSurfaces.join(", ") : "none";
-  const skippedPart =
-    skippedSurfaces.length > 0 ? `; not run: ${skippedSurfaces.join(", ")}` : "";
-  return `Erased project "${projectId}" across ${executedCount} ${noun} (${ranList}${skippedPart}; ${residualRows} residual rows, receipt ${receipt.receiptId}).`;
+  return `Erased project "${projectId}" across ${executedCount} ${noun} (${ranList}; ${residualRows} residual rows, receipt ${receipt.receiptId}).`;
 }
