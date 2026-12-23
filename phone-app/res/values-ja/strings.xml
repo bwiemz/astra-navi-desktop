@@ -152,4 +152,13 @@
     <string name="presence_bg_disclosure_decline">今はしない</string>
     <string name="presence_bg_disclosure_inline">位置情報のお知らせ: アプリが閉じているときや未使用時にも在宅 / 外出検出で Wi-Fi SSID / BSSID を読み取るため、Android の位置情報（「常に許可」）が必要です。端末内で判定し、ペア設定済み PC に在宅 / 外出状態のみ送信します。</string>
     <string name="presence_bg_disclosure_declined_status">バックグラウンド位置情報をスキップしました（フォアグラウンドおよび Bluetooth プレゼンスは利用可能です）。</string>
+    <string name="approval_toast_approved">承認しました</string>
+    <string name="approval_toast_declined">拒否しました</string>
+    <string name="approval_toast_verify">通知をタップして本人確認し、承認を完了してください</string>
+    <string name="approval_toast_already_answered">すでに回答済みです</string>
+    <string name="approval_toast_unreachable">PC ステーションに接続できませんでした</string>
+    <string name="approval_toast_sign_in">サインインして承認を完了してください</string>
+    <string name="offline_queue_for_pc_button">PC ステーション用にキュー</string>
+    <string name="offline_queued_for_pc_status">PC ステーション用にキューしました — 再接続時に自動送信されます。</string>
+    <string name="offline_model_missing_queue_hint">オフラインモデルが未ダウンロードです — 再接続後に送信するには「PC ステーション用にキュー」をタップしてください。</string>
 </resources>

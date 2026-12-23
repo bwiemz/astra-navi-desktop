@@ -334,7 +334,11 @@ export function stationPage(nonce: string): string {
   <p class="activity" id="activity" role="status"></p>
   <form class="composer" id="say-form">
     <textarea id="say" rows="1" maxlength="2000" placeholder="Say something to her" aria-label="Message to her" enterkeyhint="send"></textarea>
-    <button type="button" class="quiet voice-hold" id="voice-hold" aria-label="Hold to talk">Hold</button>
+    <button type="button" class="quiet voice-hold" id="voice-hold" aria-label="Hold to talk" aria-pressed="false" title="Hold to talk">
+      <svg class="voice-mic-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false">
+        <path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 0-2 0 3 3 0 0 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 11z"/>
+      </svg>
+    </button>
     <button type="button" class="quiet voice-interrupt" id="voice-interrupt" aria-label="Interrupt voice reply" hidden>Interrupt</button>
     <button type="button" id="stop" hidden>Stop</button>
     <button type="submit" id="send">Send</button>
@@ -355,6 +359,15 @@ export function stationPage(nonce: string): string {
       <p class="note" id="app-note" role="status"></p>
     </section>
   </aside>
+  <section id="companion-app-section" hidden>
+    <h3>Phone companion</h3>
+    <p>Configure Home/Away presence, notification forwarding, Private Mesh, offline AI, and Push-to-Talk on this phone.</p>
+    <div class="steps">
+      <button type="button" id="companion-settings-open" hidden>Senses &amp; Offline Settings</button>
+      <button type="button" class="quiet" id="companion-offline-open" hidden>Chat Offline (On-Device AI)</button>
+      <button type="button" class="quiet" id="companion-ptt-open" hidden>Native Push-to-Talk</button>
+    </div>
+  </section>
   <section>
     <h3>Signed in</h3>
     <p>Closing this signs you out, and so does half a day. Signing out here does it now.</p>

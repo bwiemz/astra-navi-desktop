@@ -274,7 +274,7 @@ public final class AlertPollerService extends JobService {
                                     0,
                                     open,
                                     PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-                    int notifyId = (id.hashCode() & 0x7fffffff) + 1000;
+                    int notifyId = 1000 + ((id.hashCode() & 0x7fffffff) % 100_000_000);
                     Notification.Builder builder =
                             new Notification.Builder(this, CHANNEL_ID)
                                     .setSmallIcon(R.mipmap.ic_launcher)

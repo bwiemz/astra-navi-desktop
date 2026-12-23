@@ -49,9 +49,18 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
     try { app.unlock(); } catch (e) { /* the form is there */ }
   }
 
+  function syncDeviceToken(tok) {
+    try {
+      if (app && typeof app.setDeviceToken === "function") {
+        app.setDeviceToken(tok ? String(tok) : "");
+      }
+    } catch (e) { /* ignore */ }
+  }
+
   // Asks the PC how things stand for this device and shows the screen that fits.
   function enter(words) {
     if (!token) { show("pair"); return; }
+    syncDeviceToken(token);
     show("sign");
     noAccount.hidden = true;
     signBox.hidden = false;
@@ -102,6 +111,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
     lastFreshAuthAt = (authMeta && Number(authMeta.freshAuthAt)) || Date.now();
     freshAuthMaxAgeMs = (authMeta && Number(authMeta.freshAuthMaxAgeMs)) || 300000;
     try { if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(session); } catch (e) { /* ignore */ }
+    syncDeviceToken(token);
     saidActiveAt = Date.now();
     signPassword.value = "";
     signProblem.textContent = "";
@@ -492,6 +502,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
         }
         token = String(result.data.token);
         keep(TOKEN_KEY, token);
+        syncDeviceToken(token);
         myName = String((result.data.device && result.data.device.name) || "");
         keep(NAME_KEY, myName);
         codeBox.value = "";

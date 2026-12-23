@@ -152,4 +152,13 @@
     <string name="presence_bg_disclosure_decline">暂不</string>
     <string name="presence_bg_disclosure_inline">位置说明：即使应用关闭或未使用，Android 仍需要“始终允许”位置权限才能读取 Wi-Fi SSID/BSSID 用于在家/外出检测。检测在本地完成，仅向已配对电脑发送在家/外出状态。</string>
     <string name="presence_bg_disclosure_declined_status">已跳过后台位置权限，前台与蓝牙状态检测仍可使用。</string>
+    <string name="approval_toast_approved">已批准</string>
+    <string name="approval_toast_declined">已拒绝</string>
+    <string name="approval_toast_verify">请点击通知完成验证并处理批准请求</string>
+    <string name="approval_toast_already_answered">该请求已处理</string>
+    <string name="approval_toast_unreachable">无法连接到 PC 工作站</string>
+    <string name="approval_toast_sign_in">请登录后完成此批准</string>
+    <string name="offline_queue_for_pc_button">加入 PC 工作站队列</string>
+    <string name="offline_queued_for_pc_status">已加入队列 — 重连后将自动发送至 PC 工作站。</string>
+    <string name="offline_model_missing_queue_hint">尚未下载离线模型 — 请点击“加入 PC 工作站队列”，重连后自动发送。</string>
 </resources>

@@ -716,4 +716,57 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(protoReadme).toContain("ProtoLayout");
     expect(protoGradle).toContain("protolayout-material3");
   });
+
+  it("supports LAN station QR pairing, full-res CameraCaptureProvider, decoupled device token, approval feedback, and offline outbox fallback", async () => {
+    const manifest = await readFile(join(PHONE_DIR, "AndroidManifest.xml"), "utf8");
+    expect(manifest).toMatch(
+      /<provider[^>]*android:name="\.CameraCaptureProvider"[^>]*android:authorities="app\.astranavi\.station\.camera\.provider"[^>]*android:exported="false"[^>]*android:grantUriPermissions="true"/s,
+    );
+
+    const provider = await readFile(join(PHONE_JAVA, "CameraCaptureProvider.java"), "utf8");
+    expect(provider).toContain('AUTHORITY = "app.astranavi.station.camera.provider"');
+    expect(provider).toContain("SAFE_NAME");
+    expect(provider).toContain("getCanonicalFile()");
+    expect(provider).toContain("ExifInterface");
+    expect(provider).toContain("inJustDecodeBounds = true");
+    expect(provider).toContain("deleteQuietly(");
+
+    const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
+    expect(main).toContain("handleStationUri(scanned)");
+    expect(main).toContain("MediaStore.EXTRA_OUTPUT");
+    expect(main).toContain("FLAG_GRANT_WRITE_URI_PERMISSION");
+    expect(main).toContain("CameraCaptureProvider.decodeAndCompressForUpload(");
+    expect(main).toContain("public void setDeviceToken(");
+    expect(main).toContain("private void setDeviceTokenNow(");
+    expect(main).toContain("R.string.approval_toast_sign_in");
+    expect(main).toContain("R.string.offline_queue_for_pc_button");
+    expect(main).toMatch(/R\.string\s*\.offline_model_missing_queue_hint/);
+    expect(main.split("\n").length).toBeLessThan(4300);
+
+    // Disabling background alerts must not wipe KEY_ALERT_TOKEN needed by Presence/OfflineSync
+    const alertFnStart = main.indexOf("private void setAlertPollingNow(");
+    expect(alertFnStart).toBeGreaterThan(-1);
+    const alertFnEnd = main.indexOf("private void startVoiceNow(", alertFnStart);
+    expect(alertFnEnd).toBeGreaterThan(alertFnStart);
+    const alertFnBody = main.slice(alertFnStart, alertFnEnd);
+    expect(alertFnBody).not.toContain("TokenVault.clearToken(prefs, KEY_ALERT_TOKEN)");
+
+    // QR scanner must keep cameraCaptureInFlight clean (no CameraCaptureProvider inside launchQrScanner)
+    const qrStart = main.indexOf("void launchQrScanner()");
+    const qrEnd = main.indexOf("private boolean consumeValidStepUpNonce(", qrStart);
+    expect(main.slice(qrStart, qrEnd)).not.toContain("CameraCaptureProvider");
+
+    const receiver = await readFile(join(PHONE_JAVA, "ApprovalActionReceiver.java"), "utf8");
+    expect(receiver).toContain("status == 404 || status == 409 || status == 410");
+    expect(receiver).toContain("showToast(");
+    expect(receiver).toContain("R.string.approval_toast_approved");
+    expect(receiver).toContain("R.string.approval_toast_declined");
+    expect(receiver).toContain("R.string.approval_toast_verify");
+    expect(receiver).toContain("R.string.approval_toast_already_answered");
+    expect(receiver).toContain("R.string.approval_toast_unreachable");
+    expect(receiver).toContain("nm.cancel(originalNotifyId)");
+
+    const poller = await readFile(join(PHONE_JAVA, "AlertPollerService.java"), "utf8");
+    expect(poller).toContain("1000 + ((id.hashCode() & 0x7fffffff) % 100_000_000)");
+  });
 });

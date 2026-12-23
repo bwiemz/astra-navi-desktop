@@ -34,6 +34,10 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   var offlineShellRetry = byId("offline-shell-retry");
   var problem = byId("pair-problem"), pairButton = byId("pair-button"), codeBox = byId("code");
   var sheet = byId("sheet"), menuOpen = byId("menu-open"), forget = byId("forget");
+  var companionAppSection = byId("companion-app-section");
+  var companionSettingsOpen = byId("companion-settings-open");
+  var companionOfflineOpen = byId("companion-offline-open");
+  var companionPttOpen = byId("companion-ptt-open");
   var getApp = byId("get-app"), appNote = byId("app-note"), appHint = byId("app-hint");
   var handoffBanner = byId("handoff-banner"), handoffBannerTitle = byId("handoff-banner-title");
   var handoffBannerMeta = byId("handoff-banner-meta"), handoffBannerNote = byId("handoff-banner-note");

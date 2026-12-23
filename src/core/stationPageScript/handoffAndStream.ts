@@ -653,6 +653,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
     keep(OUTBOX_KEY, null);
     renderOutbox();
     try { if (app && typeof app.setAlertPolling === "function") app.setAlertPolling(false, ""); } catch (e) { /* ignore */ }
+    try { if (app && typeof app.setDeviceToken === "function") app.setDeviceToken(""); } catch (e) { /* ignore */ }
     try { if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(""); } catch (e) { /* ignore */ }
     keep(TOKEN_KEY, null);
     dropStream();

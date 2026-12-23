@@ -148,6 +148,10 @@ interface FakeApp {
   stopVoice?(): void;
   cancelVoice?(): void;
   takeNativeOutbox?(): string;
+  setDeviceToken?(token: string): void;
+  openCompanionSettings?(): void;
+  openOfflineMode?(): void;
+  openNativePtt?(): void;
   kept: string | null;
   prompts: number;
 }
@@ -1942,6 +1946,112 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     expect(voiceReqs[0]?.headers["Authorization"]).toBe("Bearer token-of-this-device");
     expect(voiceReqs[0]?.headers["X-Session"]).toBe(SESSION);
     expect(voiceReqs[0]?.headers["Content-Type"]).toBe("audio/wav");
+  });
+
+  it("renders inline SVG mic icon on #voice-hold, wires companion app sheet buttons, and syncs device token separately from alert polling", async () => {
+    const html = stationPage("nonce-mic-test");
+    expect(html).toContain('id="voice-hold" aria-label="Hold to talk" aria-pressed="false"');
+    expect(html).toContain('<svg class="voice-mic-icon"');
+    expect(html).not.toMatch(/id="voice-hold"[^>]*>Hold</);
+
+    // Without native companion methods, buttons and section stay hidden
+    const bareApp = fakeApp(KEY);
+    const barePage = openPage({
+      paired: true,
+      app: bareApp,
+      account: { set: true, signedIn: false, unlock: true, wait: 0 },
+    });
+    await settle();
+    barePage.byId("menu-open").click();
+    expect(barePage.byId("companion-app-section").hidden).toBe(true);
+    expect(barePage.byId("companion-settings-open").hidden).toBe(true);
+    expect(barePage.byId("companion-offline-open").hidden).toBe(true);
+    expect(barePage.byId("companion-ptt-open").hidden).toBe(true);
+
+    // With native companion methods, section opens and invokes bridge callbacks
+    const app = fakeApp(KEY);
+    const deviceTokens: string[] = [];
+    let openedSettings = 0;
+    let openedOffline = 0;
+    let openedPtt = 0;
+    let alertsEnabled = false;
+    let alertToken = "";
+
+    app.setDeviceToken = (tok) => {
+      deviceTokens.push(tok);
+    };
+    app.openCompanionSettings = () => {
+      openedSettings += 1;
+    };
+    app.openOfflineMode = () => {
+      openedOffline += 1;
+    };
+    app.openNativePtt = () => {
+      openedPtt += 1;
+    };
+    app.canPollAlerts = () => true;
+    app.isAlertPollingOn = () => alertsEnabled;
+    app.setAlertPolling = (on, tok) => {
+      alertsEnabled = on;
+      alertToken = tok;
+    };
+    app.canRecordVoice = () => true;
+    app.startVoice = () => undefined;
+    app.stopVoice = () => undefined;
+
+    const page = openPage({
+      paired: true,
+      app,
+      account: { set: true, signedIn: false, unlock: true, wait: 0 },
+    });
+    await settle();
+    expect(deviceTokens).toContain("token-of-this-device");
+
+    page.window["aiChanUnlocked"]?.(KEY);
+    await settle();
+    await openListening(page);
+
+    // Mic button updates ARIA state on press/release without wiping child SVG via textContent
+    const holdBtn = page.byId("voice-hold");
+    holdBtn.fire("pointerdown");
+    expect(holdBtn.dataset["recording"]).toBe("yes");
+    expect(holdBtn.getAttribute("aria-label")).toBe("Release to send");
+    expect(holdBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(holdBtn.written).toHaveLength(0);
+    holdBtn.fire("pointerup");
+    expect(holdBtn.dataset["recording"]).toBe("");
+    expect(holdBtn.getAttribute("aria-label")).toBe("Hold to talk");
+    expect(holdBtn.getAttribute("aria-pressed")).toBe("false");
+    expect(holdBtn.written).toHaveLength(0);
+
+    // Companion buttons are visible and wired
+    page.byId("menu-open").click();
+    expect(page.byId("companion-app-section").hidden).toBe(false);
+    expect(page.byId("companion-settings-open").hidden).toBe(false);
+    expect(page.byId("companion-offline-open").hidden).toBe(false);
+    expect(page.byId("companion-ptt-open").hidden).toBe(false);
+    page.byId("companion-settings-open").click();
+    page.byId("companion-offline-open").click();
+    page.byId("companion-ptt-open").click();
+    expect(openedSettings).toBe(1);
+    expect(openedOffline).toBe(1);
+    expect(openedPtt).toBe(1);
+
+    // Disabling background alerts must NOT clear native device token
+    const clearedBefore = deviceTokens.filter((t) => t === "").length;
+    page.byId("alerts-switch").checked = true;
+    page.byId("alerts-switch").fire("change");
+    expect(alertsEnabled).toBe(true);
+    expect(alertToken).toBe("token-of-this-device");
+    page.byId("alerts-switch").checked = false;
+    page.byId("alerts-switch").fire("change");
+    expect(alertsEnabled).toBe(false);
+    expect(deviceTokens.filter((t) => t === "").length).toBe(clearedBefore);
+
+    // Unpairing clears native device token
+    page.byId("forget").click();
+    page.byId("forget").click();
+    expect(deviceTokens[deviceTokens.length - 1]).toBe("");
   });
 });
 
