@@ -1233,13 +1233,36 @@ jobs:
             dist/*.blockmap
             dist/SHA256SUMS-macos-*.txt
 
+  # Gate release drafting on green CI checks (Linux + Windows unit shards, Android, iOS, plugins,
+  # and Security Scan / CodeQL) for the tagged commit so a red test run cannot ship a release.
+  verify-ci-gate:
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      checks: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Verify required CI & security checks passed on tagged commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node scripts/verify-release-ci-gate.mjs \
+            --repo "${GITHUB_REPOSITORY}" \
+            --sha "${GITHUB_SHA}"
+
   # The only job that holds the release key (docs/RELEASING.md). The key is a secret of the
   # protected `release` environment, so no other job or workflow can read it. Nothing is
   # published unless the key is there, is the key pinned in the app, signs the plugins to
   # exactly what the tag holds, and signs the checksum list.
   draft-github-release:
     runs-on: ubuntu-latest
-    needs: [verify-plugins, verify-packaging-manifests, browser-extension, android-apk, package-linux, package-windows, package-macos]
+    needs: [verify-ci-gate, verify-plugins, verify-packaging-manifests, browser-extension, android-apk, package-linux, package-windows, package-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     environment: release
     # Less than the workflow's own: this job asks for no identity token.

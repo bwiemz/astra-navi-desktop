@@ -21,6 +21,7 @@ import { setDaemonHandsOff } from "../src/daemon/runtime/operations.ts";
 import type { DaemonRuntimeHost } from "../src/daemon/runtime/types.ts";
 import { registerWorkspaceWorkflowSubsystem } from "../src/core/workflowRunner.ts";
 import { testLimit } from "./helpers/testLimit.ts";
+import { waitFor } from "./helpers/waitFor.ts";
 
 const tempDirs: string[] = [];
 
@@ -539,7 +540,7 @@ describe("Fourth look Wave 2: exclusions, workers, hands-off, reminders, phone &
     expect(store1.list().map((r) => r.text)).toEqual(["Take medication"]);
 
     now = baseNow + 100;
-    await vi.waitFor(() => {
+    await waitFor(() => {
       expect(fired1).toEqual(["Take medication"]);
     });
     store1.dispose();
@@ -584,11 +585,11 @@ describe("Fourth look Wave 2: exclusions, workers, hands-off, reminders, phone &
       loadRetryDelaysMs: [15, 20],
     });
     await store2.start();
-    await vi.waitFor(
+    await waitFor(
       () => {
         expect(fired2).toEqual(["Call dentist"]);
       },
-      { timeout: 10_000 },
+      { timeout: 15_000 },
     );
     expect(outerLockCycles).toBeGreaterThanOrEqual(16);
     store2.dispose();

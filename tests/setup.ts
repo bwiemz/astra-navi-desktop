@@ -2,6 +2,7 @@
 // test's own home, never the real one (see the file).
 import { assertNoRealHomeTouches, removeOwnFolder, removeTestHome } from "./helpers/testHome.ts";
 import { testLimit } from "./helpers/testLimit.ts";
+import { installDefaultWaitForTimeout } from "./helpers/waitFor.ts";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,6 +11,7 @@ import { env as hfEnv } from "@huggingface/transformers";
 import { afterAll, afterEach, beforeAll, beforeEach, expect } from "vitest";
 
 hfEnv.allowRemoteModels = false;
+installDefaultWaitForTimeout();
 
 const rawCallerDataDir = process.env["ASTRA_NAVI_DATA_DIR"];
 const hasCallerDataDir = typeof rawCallerDataDir === "string" && rawCallerDataDir.length > 0;
@@ -124,6 +126,7 @@ function ensureOwnedWorkspaceTempDir(): string {
 
 function applyIsolatedDataDir(): void {
   hfEnv.allowRemoteModels = false;
+  installDefaultWaitForTimeout();
   if (callerDataDir !== undefined) {
     process.env["ASTRA_NAVI_DATA_DIR"] = callerDataDir;
   } else {
