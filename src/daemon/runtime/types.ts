@@ -328,6 +328,8 @@ export interface DaemonRuntimeHost {
   dreamingTimer: NodeJS.Timeout | null;
   offlineTimer: NodeJS.Timeout | null;
   lastTurnEndedAtMs: number;
+  handsOffEpoch: number;
+  handsOffChain: Promise<void>;
   readonly offMachineConsentedTargets: Set<string>;
   readonly modelCallGate: ModelCallGate;
   readonly traces: TraceKeeper;

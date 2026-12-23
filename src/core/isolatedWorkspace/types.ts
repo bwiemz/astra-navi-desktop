@@ -146,6 +146,8 @@ export interface IsolatedWorkspaceManagerOptions {
   platform?: NodeJS.Platform;
   /** When true, `dispose()` leaves unmerged active mission worktrees intact for restart recovery (`cleanupAllWorktrees("handsOff")` still removes all). */
   preservePendingWorktreesOnDispose?: boolean;
+  /** Optional persistent absolute directory outside `dataDir` for isolated mission git worktrees (defaults to `runtimeDir`). */
+  worktreesDir?: string;
   now?: () => Date;
 }
 

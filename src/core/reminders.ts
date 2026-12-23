@@ -254,6 +254,9 @@ export class ReminderStore {
           this.loadDeferred = false;
           this.retryAttempt = 0;
           this.clearRetryTimer();
+          if (this.started) {
+            this.schedule();
+          }
         })
         .finally(() => {
           this.loadPromise = null;
@@ -342,12 +345,18 @@ export class ReminderStore {
   private scheduleLoadRetry(): void {
     this.clearRetryTimer();
     if (!this.started || this.loaded) return;
-    const delay = this.loadRetryDelaysMs[this.retryAttempt];
-    if (delay === undefined) {
+    const capDelay =
+      this.loadRetryDelaysMs.length > 0
+        ? (this.loadRetryDelaysMs[this.loadRetryDelaysMs.length - 1] ?? 30_000)
+        : 30_000;
+    const delay =
+      this.retryAttempt < this.loadRetryDelaysMs.length
+        ? (this.loadRetryDelaysMs[this.retryAttempt] ?? capDelay)
+        : capDelay;
+    if (this.retryAttempt === this.loadRetryDelaysMs.length) {
       console.warn(
-        "[reminders] stopped automatic retries after transient lock failures; will retry on next action.",
+        `[reminders] transient lock persists; continuing background retries every ${delay} ms.`,
       );
-      return;
     }
     this.retryAttempt += 1;
     this.retryTimer = setTimeout(() => {

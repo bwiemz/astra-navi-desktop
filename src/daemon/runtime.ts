@@ -340,6 +340,8 @@ export class AstraDaemon {
   private readonly uiBridge: DaemonUiBridge;
   private readonly brainEventListeners = new Set<(event: BrainEvent) => void>();
   private chatSendQueue: Promise<void> = Promise.resolve();
+  private handsOffEpoch = 0;
+  private handsOffChain: Promise<void> = Promise.resolve();
   private readonly subsystems = new Map<string, RegisteredSubsystem>();
   private readonly rpcTable = new Map<string, DaemonRpcHandler>();
   private readonly timers: NodeJS.Timeout[] = [];
@@ -636,6 +638,10 @@ export class AstraDaemon {
   getWorkspacesRuntimeDir(): string {
     return this.transientDirs().workspaces;
   }
+  /** Where isolated mission git worktrees persist across normal restarts: outside the data folder. */
+  getWorktreesRuntimeDir(): string {
+    return this.transientDirs().worktrees;
+  }
   /** Where the readable pages and bundles the user asks for are written: in her own folder. */
   getExportsDir(): string {
     return exportsDir(this.getWorkspaceDir());
@@ -652,7 +658,9 @@ export class AstraDaemon {
       ...new Set([
         ...herPrivateDirs(this.dataPath, this.workspacePath),
         ...herPrivateDirs(this.dataPath, this.getWorkspaceDir()),
-        ...(this.transient ? [this.transient.scratch, this.transient.workspaces] : []),
+        ...(this.transient
+          ? [this.transient.scratch, this.transient.workspaces, this.transient.worktrees]
+          : []),
       ]),
     ];
   }

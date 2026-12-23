@@ -740,6 +740,7 @@ export function buildStandingPolicyHelper(deps: BrainDeps): PolicyContext {
     away: false,
     handsOff: deps.config.value.handsOff,
     privateDirs: deps.privateDirs,
+    ...(deps.exclusionPolicy ? { exclusionPolicy: deps.exclusionPolicy } : {}),
     findMachine: deps.fleet ? (name) => deps.fleet?.find(name) as Machine : undefined,
     machines: deps.fleet ? () => deps.fleet?.machines() ?? [] : undefined,
     ...(mcp

@@ -232,8 +232,14 @@ export class IsolatedWorkspaceManager {
     this.execRunner = options.execRunner;
     this.preservePendingWorktreesOnDispose = options.preservePendingWorktreesOnDispose === true;
     this.now = options.now ?? (() => new Date());
+    const worktreesRuntimeDir = options.worktreesDir ?? this.runtimeDir;
+    if (typeof worktreesRuntimeDir !== "string" || !isAbsolute(worktreesRuntimeDir)) {
+      throw new Error(
+        "IsolatedWorkspaceManager worktreesDir must be an absolute path outside the repository.",
+      );
+    }
     this.gitWorktrees = new MissionWorktreeManager({
-      runtimeDir: this.runtimeDir,
+      runtimeDir: worktreesRuntimeDir,
       ...(this.dataDir ? { dataDir: this.dataDir } : {}),
       homeDir: this.homeDir,
       now: this.now,

@@ -469,6 +469,15 @@ export class MissionWorktreeManager {
     return await realpath(base);
   }
 
+  private async isLocalBranch(repoRoot: string, ref: string): Promise<boolean> {
+    if (!ref || ref === "HEAD") return false;
+    return this.gitExec(["show-ref", "--verify", "--quiet", `refs/heads/${ref}`], {
+      cwd: repoRoot,
+    })
+      .then(() => true)
+      .catch(() => false);
+  }
+
   /**
    * Creates an isolated git worktree (`git worktree add -b astra/mission-<id> <worktreePath> <baseRef>`)
    * strictly via `execFile("git", ...)` outside the repository source tree.
@@ -490,7 +499,8 @@ export class MissionWorktreeManager {
       .then((res) => res.stdout.trim())
       .catch(() => "HEAD");
 
-    const baseRef = validateGitRefName(options.baseRef?.trim() || currentBranchRaw || "HEAD");
+    const requestedBaseRef = options.baseRef?.trim() || "";
+    const baseRef = validateGitRefName(requestedBaseRef || currentBranchRaw || "HEAD");
     const baseCommit = (
       await this.gitExec(["rev-parse", "--verify", `${baseRef}^{commit}`], { cwd: repoRoot })
     ).stdout.trim();
@@ -498,10 +508,14 @@ export class MissionWorktreeManager {
       throw new Error(`Could not resolve baseRef "${baseRef}" to a valid commit.`);
     }
 
-    const baseBranch =
-      options.baseRef?.trim() && options.baseRef.trim() !== "HEAD"
-        ? baseRef
-        : currentBranchRaw || "HEAD";
+    // Only record `baseRef` as the required target branch when it is an actual local branch;
+    // tags (`v1`), commit SHAs, and remote-tracking refs (`origin/main`) cannot be checked out
+    // as a symbolic HEAD branch, so target the repository's current branch (or detached HEAD).
+    const baseRefIsLocalBranch =
+      requestedBaseRef !== "" &&
+      requestedBaseRef !== "HEAD" &&
+      (await this.isLocalBranch(repoRoot, baseRef));
+    const baseBranch = baseRefIsLocalBranch ? baseRef : currentBranchRaw || "HEAD";
 
     const worktreePath = join(worktreesRoot, `${missionId}-${randomBytes(4).toString("hex")}`);
     if (isInside(worktreePath, repoRoot) || isInside(repoRoot, worktreePath)) {
@@ -937,16 +951,45 @@ export class MissionWorktreeManager {
       .then((res) => res.stdout.trim())
       .catch(() => "");
     if (entry.baseBranch && entry.baseBranch !== "HEAD" && currentHeadRef !== entry.baseBranch) {
-      return {
-        ok: false,
-        merged: false,
-        missionId,
-        branch: entry.branch,
-        baseBranch: entry.baseBranch,
-        actualBranch: currentHeadRef || "HEAD",
-        blockedBy: "wrong_base_branch",
-        reason: `Refused merge: repository is currently on "${currentHeadRef || "detached HEAD"}", not recorded target branch "${entry.baseBranch}". Switch back to "${entry.baseBranch}" before merging.`,
-      };
+      const targetIsLocalBranch = await this.isLocalBranch(entry.repoRoot, entry.baseBranch);
+      if (targetIsLocalBranch) {
+        return {
+          ok: false,
+          merged: false,
+          missionId,
+          branch: entry.branch,
+          baseBranch: entry.baseBranch,
+          actualBranch: currentHeadRef || "HEAD",
+          blockedBy: "wrong_base_branch",
+          reason: `Refused merge: repository is currently on "${currentHeadRef || "detached HEAD"}", not recorded target branch "${entry.baseBranch}". Switch back to "${entry.baseBranch}" before merging.`,
+        };
+      }
+      // Legacy persisted worktrees started from a tag, commit SHA, or remote ref (`origin/main`)
+      // recorded that non-branch ref in `baseBranch`. Allow merging when HEAD is at or descended
+      // from the recorded base commit rather than trapping the user on an uncheckoutable branch.
+      const currentHeadCommit = await this.gitExec(["rev-parse", "HEAD"], { cwd: entry.repoRoot })
+        .then((res) => res.stdout.trim())
+        .catch(() => "");
+      const headDescendsFromBase =
+        currentHeadCommit !== "" &&
+        (currentHeadCommit === entry.baseCommit ||
+          (await this.gitExec(["merge-base", "--is-ancestor", entry.baseCommit, "HEAD"], {
+            cwd: entry.repoRoot,
+          })
+            .then(() => true)
+            .catch(() => false)));
+      if (!headDescendsFromBase) {
+        return {
+          ok: false,
+          merged: false,
+          missionId,
+          branch: entry.branch,
+          baseBranch: entry.baseBranch,
+          actualBranch: currentHeadRef || "HEAD",
+          blockedBy: "wrong_base_branch",
+          reason: `Refused merge: repository HEAD is not at or descended from recorded base "${entry.baseBranch}" (${entry.baseCommit.slice(0, 12)}). Check out a branch containing that base commit before merging.`,
+        };
+      }
     }
     if (entry.baseBranch === "HEAD" && currentHeadRef !== "") {
       return {
@@ -992,7 +1035,18 @@ export class MissionWorktreeManager {
 
       // Merge mission branch into the base repository.
       try {
-        await this.gitExec(["merge", "--no-edit", entry.branch], { cwd: entry.repoRoot });
+        await this.gitExec(
+          [
+            "-c",
+            "user.name=Astra Mission",
+            "-c",
+            "user.email=astra-mission@local",
+            "merge",
+            "--no-edit",
+            entry.branch,
+          ],
+          { cwd: entry.repoRoot },
+        );
       } catch (mergeErr) {
         await this.gitExec(["merge", "--abort"], { cwd: entry.repoRoot }).catch(() => undefined);
         return {

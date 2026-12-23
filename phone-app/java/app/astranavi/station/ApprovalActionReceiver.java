@@ -324,9 +324,8 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                             .setOnlyAlertOnce(false)
                             .setAutoCancel(true)
                             .build();
-            if (originalNotifyId != 0 && originalNotifyId != STEP_UP_NOTIFY_ID) {
-                nm.cancel(originalNotifyId);
-            }
+            // Keep the original approval notification alive until biometric step-up actually
+            // delivers the decision (MainActivity cancels originalNotifyId on HTTP 2xx).
             nm.notify(STEP_UP_NOTIFY_ID, notif);
             return;
         }
