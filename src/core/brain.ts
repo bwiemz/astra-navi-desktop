@@ -1753,7 +1753,8 @@ export class Brain implements BrainTurnRuntime {
       getReadOutsideText: () => this.readOutsideText,
       getExternalOutsideText: () => this.externalOutsideText,
       getVisualTaint: () => this.visualTaint,
-      waitForPendingSave: () => waitForBrainPendingSave(this),
+      waitForPendingSave: () =>
+        this.getHistoryDocument().hasTransientReadFailure() ? waitForBrainPendingSave(this) : Promise.resolve(),
       getHistoryMutationVersion: () => getBrainHistoryMutationVersion(this),
       saveHistory: () => this.saveHistory(),
     });

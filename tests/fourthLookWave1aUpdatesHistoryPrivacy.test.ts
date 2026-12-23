@@ -261,6 +261,7 @@ describe("Fourth Look Wave 1A: updates fallback, dual Android keys, history/eras
       },
       prependRecoveredLocalHistory: (items: readonly ChatHistoryItem[]) => {
         liveHistory = [...items, ...liveHistory];
+        return true;
       },
       meter: () => ({ size: 120, held: 115, used: 115 }),
       countTokens: (text: string) => Math.max(1, Math.ceil(text.length / 3)),
@@ -364,6 +365,7 @@ describe("Fourth Look Wave 1A: updates fallback, dual Android keys, history/eras
       },
       prependRecoveredLocalHistory: (items: readonly ChatHistoryItem[]) => {
         liveHistory = [...items, ...liveHistory];
+        return true;
       },
       refresh: () => undefined,
       restingNow: () => undefined,
@@ -484,6 +486,7 @@ describe("Fourth Look Wave 1A: updates fallback, dual Android keys, history/eras
       },
       prependRecoveredLocalHistory: (items: readonly ChatHistoryItem[]) => {
         liveHistory = [...items, ...liveHistory];
+        return true;
       },
       isSessionLocalOnly: () => false,
     } as unknown as LocalEngine;

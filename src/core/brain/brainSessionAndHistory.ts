@@ -721,29 +721,23 @@ function applyRecoveredDiskHistory(
       const liveTaints = alignTaintsForSave(brain, liveItems);
       // Keep recovered disk history strictly local when an isolated off-machine (cloud or
       // Home Cluster) session is active so unconsented earlier turns are never sent off-PC.
-      if (typeof brain.deps.engine.prependRecoveredLocalHistory === "function") {
-        brain.deps.engine.prependRecoveredLocalHistory(saved);
-      } else {
+      const handledLocalPrepend =
+        typeof brain.deps.engine.prependRecoveredLocalHistory === "function" &&
+        brain.deps.engine.prependRecoveredLocalHistory(saved) === true;
+      if (!handledLocalPrepend) {
         brain.deps.engine.setHistory([...saved, ...liveItems]);
       }
       brain.exchangeTaints = [...diskTaints, ...liveTaints];
-    } else if (
-      saved.length > 0 &&
-      typeof brain.deps.engine.prependRecoveredLocalHistory === "function"
-    ) {
-      brain.deps.engine.prependRecoveredLocalHistory(saved);
-      brain.exchangeTaints = diskTaints;
     } else {
-      brain.deps.engine.setHistory(saved);
+      const handledLocalPrepend =
+        saved.length > 0 &&
+        typeof brain.deps.engine.prependRecoveredLocalHistory === "function" &&
+        brain.deps.engine.prependRecoveredLocalHistory(saved) === true;
+      if (!handledLocalPrepend) {
+        brain.deps.engine.setHistory(saved);
+      }
       brain.exchangeTaints = diskTaints;
     }
-  } else if (
-    saved.length > 0 &&
-    brain.deps.engine.getHistory().length === 0 &&
-    typeof brain.deps.engine.prependRecoveredLocalHistory === "function"
-  ) {
-    brain.deps.engine.prependRecoveredLocalHistory(saved);
-    brain.exchangeTaints = diskTaints;
   } else {
     brain.deps.engine.setHistory(saved);
     brain.exchangeTaints = diskTaints;
