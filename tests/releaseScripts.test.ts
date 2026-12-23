@@ -101,8 +101,9 @@ describe("release asset, legal, community & workflow completeness", () => {
   it("renews signed runtime-manifest.json on a 14-day schedule in the manifest-renewal environment with strict key hygiene (workflow source)", () => {
     const renew = workflow("renew-runtime-manifest.yml");
     const job = jobOf(renew, "renew-runtime-manifest");
-    const SECRET = "PLUGIN_RELEASE_KEY_PEM";
+    const SECRET = "MANIFEST_TIMESTAMP_KEY_PEM";
 
+    expect(renew).not.toContain("PLUGIN_RELEASE_KEY_PEM");
     expect(renew).toContain('cron: "0 6 1,15 * *"');
     expect(renew).toContain("workflow_dispatch:");
     expect(job).toMatch(/\n {4}environment: manifest-renewal\n/);
@@ -125,13 +126,13 @@ describe("release asset, legal, community & workflow completeness", () => {
       .filter((line) => new RegExp(`\\$\\{?${SECRET}\\b`).test(line));
     expect(expanded).toEqual([
       `if [[ -z "\${${SECRET}}" ]]; then`,
-      `printf '%s\\n' "\${${SECRET}}" > "\${RELEASE_KEY_FILE}"`,
+      `printf '%s\\n' "\${${SECRET}}" > "\${TIMESTAMP_KEY_FILE}"`,
     ]);
     expect(job).not.toMatch(
-      /set -[a-z]*x|xtrace|\b(?:cat|tee|base64|od|xxd)\b[^\n]*RELEASE_KEY_FILE/,
+      /set -[a-z]*x|xtrace|\b(?:cat|tee|base64|od|xxd)\b[^\n]*TIMESTAMP_KEY_FILE/,
     );
-    for (const line of job.split("\n").filter((entry) => entry.includes("RELEASE_KEY_FILE:"))) {
-      expect(line.trim()).toBe("RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem");
+    for (const line of job.split("\n").filter((entry) => entry.includes("TIMESTAMP_KEY_FILE:"))) {
+      expect(line.trim()).toBe("TIMESTAMP_KEY_FILE: ${{ runner.temp }}/manifest-timestamp-key.pem");
     }
 
     const steps = stepsOf(job);
@@ -140,10 +141,10 @@ describe("release asset, legal, community & workflow completeness", () => {
       expect(found, `no step with: ${needle}`).toBeGreaterThanOrEqual(0);
       return found;
     };
-    const write = stepWith('> "${RELEASE_KEY_FILE}"');
-    const checkKey = stepWith("sign-release.ts check-key --key-file");
-    const renewStep = stepWith("sign-release.ts renew-runtime-manifest");
-    const remove = stepWith('rm -f "${RELEASE_KEY_FILE}"');
+    const write = stepWith('> "${TIMESTAMP_KEY_FILE}"');
+    const checkKey = stepWith("sign-release.ts check-timestamp-key --key-file");
+    const renewStep = stepWith("--timestamp-key-file");
+    const remove = stepWith('rm -f "${TIMESTAMP_KEY_FILE}"');
     const verify = stepWith("sign-release.ts verify-runtime-manifest");
     const upload = stepWith("gh release upload");
 
@@ -264,12 +265,10 @@ describe("release asset, legal, community & workflow completeness", () => {
     const job = jobOf(release, "draft-github-release");
     const SECRET = "PLUGIN_RELEASE_KEY_PEM";
 
-    // One job in release.yml, plus the dedicated main-only manifest-renewal workflow.
+    // One job, one workflow, and the job is in the environment that owns the secret.
     expect(release.split(SECRET).length - 1).toBe(job.split(SECRET).length - 1);
     for (const name of readdirSync(join(ROOT, ".github", "workflows"))) {
-      if (name !== "release.yml" && name !== "renew-runtime-manifest.yml") {
-        expect(workflow(name), name).not.toContain(SECRET);
-      }
+      if (name !== "release.yml") expect(workflow(name), name).not.toContain(SECRET);
     }
     expect(job).toMatch(/\n {4}environment: release\n/);
 

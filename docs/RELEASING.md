@@ -138,28 +138,34 @@ To put the secret in from a terminal instead (it reads the file; nothing is echo
 gh secret set PLUGIN_RELEASE_KEY_PEM --env release < /path/to/plugin-release-key.pem
 ```
 
-## Renewing the signed update manifest (`runtime-manifest.json`)
+## Renewing the signed update manifest (`runtime-manifest.json` — TUF two-key split)
 
 `runtime-manifest.json` enforces a strict `<= 30 days` validity window (`expiresAt - issuedAt`).
-`.github/workflows/renew-runtime-manifest.yml` renews the manifest for the highest published
-SemVer release every ~14 days (`cron: "0 6 1,15 * *"`) or on manual dispatch, without
-re-downloading installer binaries:
+To keep renewal **100% unattended** without ever exposing `PLUGIN_RELEASE_KEY_PEM` to `main`,
+manifest renewal uses a **TUF two-key split**:
 
-- Create a `manifest-renewal` GitHub environment restricted to the `main` branch only, with the
-  repository owner as required reviewer (1-click approval).
-- Seed `PLUGIN_RELEASE_KEY_PEM` into `manifest-renewal` (separate from the `v*`-tag-only `release`
-  environment):
+- **Root / Release key (`PLUGIN_RELEASE_KEY_PEM`):** stays strictly in the `v*`-tag-only `release`
+  environment. Signs the immutable base manifest (`appVersion`, `tag`, `releaseUrl`, `artifacts`,
+  SHA-256 digests), `SHA256SUMS.txt`, and plugins.
+- **Online timestamp key (`MANIFEST_TIMESTAMP_KEY_PEM`):** lives in the `main`-only, unattended
+  `manifest-renewal` environment (`BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM`, SHA-256
+  `15c91518474fe103663adfd57a0abfe7a83879f1785c787bc255838d1136c135`). It can **only** sign a
+  domain-separated `timestampAttestation` (`manifestSha256`, `sequenceNumber`, `issuedAt`,
+  `expiresAt`) over an already root-signed manifest — it can never alter artifacts, URLs, or plugins.
 
-```bash
-gh secret set PLUGIN_RELEASE_KEY_PEM --env manifest-renewal < /path/to/plugin-release-key.pem
-```
+`.github/workflows/renew-runtime-manifest.yml` runs every ~14 days (`cron: "0 6 1,15 * *"`) or on
+manual dispatch, without re-downloading installer binaries.
 
-- To renew manually on your own machine from downloaded `runtime-manifest.json`, `SHA256SUMS.txt`,
-  and `SHA256SUMS.txt.sig`:
+- To rotate the timestamp key: generate a new Ed25519 keypair, replace
+  `BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM` in `src/core/signedRuntimeManifest.ts` (and the
+  fingerprint above), update `MANIFEST_TIMESTAMP_KEY_PEM` in the `manifest-renewal` environment,
+  and cut a release.
+- To countersign manually from downloaded `runtime-manifest.json`, `SHA256SUMS.txt`, and
+  `SHA256SUMS.txt.sig`:
 
 ```bash
 node scripts/sign-release.ts renew-runtime-manifest \
-  --key-file /path/to/plugin-release-key.pem \
+  --timestamp-key-file /path/to/manifest-timestamp-key.pem \
   --manifest runtime-manifest.json \
   --checksums SHA256SUMS.txt \
   --out runtime-manifest.renewed.json \

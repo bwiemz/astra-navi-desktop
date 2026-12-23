@@ -18,10 +18,12 @@ import {
   PROFILE_STATE_FILES,
 } from "../src/core/profileBackup.ts";
 import {
+  computeRuntimeManifestSha256,
   computeSha256Hex,
   downloadPinnedArtifact,
   MAX_MANIFEST_LIFETIME_MS,
   negotiateCompanionProtocol,
+  signManifestTimestampAttestation,
   signRuntimeManifest,
   stageVerifiedBytesAtomically,
   UPDATE_FLOOR_SEALED_FILE,
@@ -423,6 +425,166 @@ describe("P4-6b: Unified SignedRuntimeManifest, Sealed TUF Anti-Rollback Floor &
     // Tampered update-floor.enc fails closed (throws rather than resetting floor to 0!)
     await writeFile(join(dataDir, UPDATE_FLOOR_SEALED_FILE), "TAMPERED-FLOOR", "utf8");
     await expect(floorStore.load()).rejects.toThrow(/fail-closed/i);
+  });
+
+  it("verifies TUF two-key timestampAttestation over expired root manifests and enforces monotonic timestamp rollback floors", async () => {
+    const rootKeys = makeEd25519KeyPair();
+    const tsKeys = makeEd25519KeyPair();
+    const otherKeys = makeEd25519KeyPair();
+    const pastIssuedMs = Date.parse("2026-10-01T00:00:00.000Z");
+    const unsigned = makeBaseManifest({
+      sequenceNumber: 10,
+      issuedAt: new Date(pastIssuedMs).toISOString(),
+      expiresAt: new Date(pastIssuedMs + MAX_MANIFEST_LIFETIME_MS).toISOString(),
+      rollbackFloor: 10,
+    });
+    const baseSigned = signRuntimeManifest(unsigned, rootKeys.privateKeyPem);
+    const baseSha256 = computeRuntimeManifestSha256(unsigned);
+
+    // Base manifest alone is expired at NOW_VALID (2026-12-10).
+    const baseExpired = verifySignedRuntimeManifest(baseSigned, {
+      trustedPublicKeysPem: [rootKeys.publicKeyPem],
+      trustedTimestampPublicKeysPem: [tsKeys.publicKeyPem],
+      nowMs: () => NOW_VALID,
+    });
+    expect(baseExpired.ok).toBe(false);
+    if (!baseExpired.ok) expect(baseExpired.code).toBe("MANIFEST_EXPIRED");
+
+    // Valid fresh timestampAttestation revives the authentic base manifest.
+    const tsNowMs = NOW_VALID - 60_000;
+    const validAttestation = signManifestTimestampAttestation(
+      {
+        schemaVersion: 1,
+        manifestSha256: baseSha256,
+        sequenceNumber: 20,
+        issuedAt: new Date(tsNowMs).toISOString(),
+        expiresAt: new Date(tsNowMs + MAX_MANIFEST_LIFETIME_MS).toISOString(),
+        keyId: "timestamp-test",
+      },
+      tsKeys.privateKeyPem,
+    );
+    const renewed = { ...baseSigned, timestampAttestation: validAttestation };
+    const dataDir = await makeTempDir("astra-p4-tuf-floor-");
+    const enc = new EncryptedStore({ dataDir, passphrase: "p4-tuf-floor-passphrase" });
+    const floorStore = new UpdateFloorStore({ encryptedStore: enc, nowMs: () => NOW_VALID });
+    const okRes = await floorStore.verifyAndRecordManifest(renewed, {
+      trustedPublicKeysPem: [rootKeys.publicKeyPem],
+      trustedTimestampPublicKeysPem: [tsKeys.publicKeyPem],
+      currentVersion: "1.0.0",
+      nowMs: () => NOW_VALID,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.floor?.sequenceNumber).toBe(20);
+
+    // Replay of an older timestampAttestation (seq 19 < sealed floor 20) fails closed.
+    const olderTs = signManifestTimestampAttestation(
+      {
+        schemaVersion: 1,
+        manifestSha256: baseSha256,
+        sequenceNumber: 19,
+        issuedAt: new Date(tsNowMs - 10_000).toISOString(),
+        expiresAt: new Date(tsNowMs - 10_000 + MAX_MANIFEST_LIFETIME_MS).toISOString(),
+      },
+      tsKeys.privateKeyPem,
+    );
+    const replayRes = await floorStore.verifyAndRecordManifest(
+      { ...baseSigned, timestampAttestation: olderTs },
+      {
+        trustedPublicKeysPem: [rootKeys.publicKeyPem],
+        trustedTimestampPublicKeysPem: [tsKeys.publicKeyPem],
+        nowMs: () => NOW_VALID,
+      },
+    );
+    expect(replayRes.ok).toBe(false);
+    if (!replayRes.ok) expect(replayRes.code).toBe("SEQUENCE_ROLLBACK");
+
+    // Timestamp key cannot sign a base manifest.
+    const forgedBase = signRuntimeManifest(
+      makeBaseManifest({ sequenceNumber: 99 }),
+      tsKeys.privateKeyPem,
+    );
+    const forgedBaseRes = verifySignedRuntimeManifest(forgedBase, {
+      trustedPublicKeysPem: [rootKeys.publicKeyPem],
+      trustedTimestampPublicKeysPem: [tsKeys.publicKeyPem],
+      nowMs: () => NOW_VALID,
+    });
+    expect(forgedBaseRes.ok).toBe(false);
+    if (!forgedBaseRes.ok) expect(forgedBaseRes.code).toBe("SIGNATURE_FAILED");
+
+    // Wrong manifestSha256 rejected fail-closed.
+    const wrongHashTs = signManifestTimestampAttestation(
+      {
+        schemaVersion: 1,
+        manifestSha256: "f".repeat(64),
+        sequenceNumber: 25,
+        issuedAt: new Date(tsNowMs).toISOString(),
+        expiresAt: new Date(tsNowMs + MAX_MANIFEST_LIFETIME_MS).toISOString(),
+      },
+      tsKeys.privateKeyPem,
+    );
+    const wrongHashRes = verifySignedRuntimeManifest(
+      { ...baseSigned, timestampAttestation: wrongHashTs },
+      {
+        trustedPublicKeysPem: [rootKeys.publicKeyPem],
+        trustedTimestampPublicKeysPem: [tsKeys.publicKeyPem],
+        nowMs: () => NOW_VALID,
+      },
+    );
+    expect(wrongHashRes.ok).toBe(false);
+    if (!wrongHashRes.ok) expect(wrongHashRes.code).toBe("SIGNATURE_FAILED");
+
+    // > 30-day timestamp attestation lifetime rejected fail-closed.
+    const over30dTs = signManifestTimestampAttestation(
+      {
+        schemaVersion: 1,
+        manifestSha256: baseSha256,
+        sequenceNumber: 26,
+        issuedAt: new Date(tsNowMs).toISOString(),
+        expiresAt: new Date(tsNowMs + MAX_MANIFEST_LIFETIME_MS + 1000).toISOString(),
+      },
+      tsKeys.privateKeyPem,
+    );
+    const over30dRes = verifySignedRuntimeManifest(
+      { ...baseSigned, timestampAttestation: over30dTs },
+      {
+        trustedPublicKeysPem: [rootKeys.publicKeyPem],
+        trustedTimestampPublicKeysPem: [tsKeys.publicKeyPem],
+        nowMs: () => NOW_VALID,
+      },
+    );
+    expect(over30dRes.ok).toBe(false);
+    if (!over30dRes.ok) expect(over30dRes.code).toBe("LIFETIME_EXCEEDED");
+
+    // Expired timestamp attestation rejected fail-closed.
+    const expiredTsRes = verifySignedRuntimeManifest(renewed, {
+      trustedPublicKeysPem: [rootKeys.publicKeyPem],
+      trustedTimestampPublicKeysPem: [tsKeys.publicKeyPem],
+      nowMs: () => tsNowMs + MAX_MANIFEST_LIFETIME_MS + 1000,
+    });
+    expect(expiredTsRes.ok).toBe(false);
+    if (!expiredTsRes.ok) expect(expiredTsRes.code).toBe("MANIFEST_EXPIRED");
+
+    // Wrong timestamp signing key rejected fail-closed.
+    const wrongTsKey = signManifestTimestampAttestation(
+      {
+        schemaVersion: 1,
+        manifestSha256: baseSha256,
+        sequenceNumber: 27,
+        issuedAt: new Date(tsNowMs).toISOString(),
+        expiresAt: new Date(tsNowMs + MAX_MANIFEST_LIFETIME_MS).toISOString(),
+      },
+      otherKeys.privateKeyPem,
+    );
+    const wrongTsKeyRes = verifySignedRuntimeManifest(
+      { ...baseSigned, timestampAttestation: wrongTsKey },
+      {
+        trustedPublicKeysPem: [rootKeys.publicKeyPem],
+        trustedTimestampPublicKeysPem: [tsKeys.publicKeyPem],
+        nowMs: () => NOW_VALID,
+      },
+    );
+    expect(wrongTsKeyRes.ok).toBe(false);
+    if (!wrongTsKeyRes.ok) expect(wrongTsKeyRes.code).toBe("SIGNATURE_FAILED");
   });
 
   it("gracefully degrades older companion phones away from home instead of locking them out", () => {

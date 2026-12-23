@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   assertKeyMatches,
   CHECKSUMS_SIGNATURE_CONTEXT,
+  countersignRuntimeManifestTimestamp,
   parseChecksums,
   publicKeyPemOf,
   renewRuntimeManifestFromExisting,
@@ -655,4 +656,139 @@ describe("the release key check and the signed checksum list (scripts/sign-relea
     expect(cli.code, cli.out).toBe(0);
     expect(cli.out.trim()).toBe("v1.0.0-beta.6");
   });
+
+  it("countersigns expired manifests using only the dedicated online timestamp key (TUF two-key split)", async () => {
+    const { dir } = await workFolder();
+    const rootKey = await throwawayKey(dir, "root");
+    const tsKey = await throwawayKey(dir, "timestamp");
+    const wrongKey = await throwawayKey(dir, "wrong");
+
+    const installerName = "Astra.Navi.Desktop.1.0.0-beta.6.AppImage";
+    const installerBytes = Buffer.from("tuf-two-key-installer-bytes");
+    const installerSha = createHash("sha256").update(installerBytes).digest("hex");
+    await writeFile(join(dir, installerName), installerBytes);
+
+    const sumsPath = join(dir, "SHA256SUMS.txt");
+    const sumsBytes = Buffer.from(`${installerSha}  ${installerName}\n`, "utf8");
+    await writeFile(sumsPath, sumsBytes);
+    await writeFile(`${sumsPath}.sig`, `${signChecksums(sumsBytes, rootKey.privatePem)}\n`, "utf8");
+
+    const pastMs = Date.now() - 45 * 24 * 60 * 60 * 1000;
+    const baseManifest = await signRuntimeManifestFromChecksums({
+      checksumsPath: sumsPath,
+      version: "1.0.0-beta.6",
+      tag: "v1.0.0-beta.6",
+      repo: "bwiemz/astra-navi-desktop",
+      sequenceNumber: 100,
+      rollbackFloor: 100,
+      lifetimeDays: 30,
+      nowMs: pastMs,
+      privateKeyPem: rootKey.privatePem,
+      expectedPublicKeyPem: rootKey.publicPem,
+    });
+    const manifestPath = join(dir, "runtime-manifest.json");
+    await writeFile(manifestPath, `${JSON.stringify(baseManifest, null, 2)}\n`, "utf8");
+    await rm(join(dir, installerName));
+
+    // check-timestamp-key accepts only the matching timestamp key.
+    const checkOk = await run("sign-release.ts", [
+      "check-timestamp-key",
+      "--key-file",
+      tsKey.privateFile,
+      "--timestamp-public-key-file",
+      tsKey.publicFile,
+    ]);
+    expect(checkOk.code, checkOk.out).toBe(0);
+    const checkBad = await run("sign-release.ts", [
+      "check-timestamp-key",
+      "--key-file",
+      rootKey.privateFile,
+      "--timestamp-public-key-file",
+      tsKey.publicFile,
+    ]);
+    expect(checkBad.code, checkBad.out).toBe(1);
+
+    // Renew with ONLY the timestamp key (never passing root private key).
+    const renewedPath = join(dir, "runtime-manifest.renewed.json");
+    const cliRenew = await run("sign-release.ts", [
+      "renew-runtime-manifest",
+      "--timestamp-key-file",
+      tsKey.privateFile,
+      "--public-key-file",
+      rootKey.publicFile,
+      "--timestamp-public-key-file",
+      tsKey.publicFile,
+      "--manifest",
+      manifestPath,
+      "--checksums",
+      sumsPath,
+      "--out",
+      renewedPath,
+      "--lifetime-days",
+      "30",
+    ]);
+    expect(cliRenew.code, cliRenew.out).toBe(0);
+
+    const renewed = JSON.parse(await readFile(renewedPath, "utf8")) as typeof baseManifest & {
+      timestampAttestation?: { sequenceNumber: number; issuedAt: string; expiresAt: string; signature: string };
+    };
+    // Immutable base manifest + root signature MUST remain byte-for-byte identical.
+    expect(renewed.signature).toBe(baseManifest.signature);
+    expect(renewed.artifacts).toEqual(baseManifest.artifacts);
+    expect(renewed.sequenceNumber).toBe(baseManifest.sequenceNumber);
+    expect(renewed.timestampAttestation?.sequenceNumber).toBeGreaterThan(baseManifest.sequenceNumber);
+
+    const verifyCli = await run("sign-release.ts", [
+      "verify-runtime-manifest",
+      "--file",
+      renewedPath,
+      "--manifest-only",
+      "--checksums",
+      sumsPath,
+      "--public-key-file",
+      rootKey.publicFile,
+      "--timestamp-public-key-file",
+      tsKey.publicFile,
+    ]);
+    expect(verifyCli.code, verifyCli.out).toBe(0);
+
+    // Fail-closed: wrong timestamp key or root key passed as timestamp key.
+    await expect(
+      countersignRuntimeManifestTimestamp({
+        manifestPath,
+        checksumsPath: sumsPath,
+        timestampPrivateKeyPem: wrongKey.privatePem,
+        expectedPublicKeyPem: rootKey.publicPem,
+        expectedTimestampPublicKeyPem: tsKey.publicPem,
+      }),
+    ).rejects.toThrow(/not the release key/);
+    await expect(
+      countersignRuntimeManifestTimestamp({
+        manifestPath,
+        checksumsPath: sumsPath,
+        timestampPrivateKeyPem: rootKey.privatePem,
+        expectedPublicKeyPem: rootKey.publicPem,
+        expectedTimestampPublicKeyPem: tsKey.publicPem,
+      }),
+    ).rejects.toThrow(/not the release key/);
+
+    // Fail-closed: tampered base artifact rejected even with valid timestamp key.
+    const tamperedBasePath = join(dir, "tampered-base.json");
+    await writeFile(
+      tamperedBasePath,
+      JSON.stringify({
+        ...baseManifest,
+        artifacts: [{ ...baseManifest.artifacts[0], sha256: "e".repeat(64) }],
+      }),
+    );
+    await expect(
+      countersignRuntimeManifestTimestamp({
+        manifestPath: tamperedBasePath,
+        checksumsPath: sumsPath,
+        timestampPrivateKeyPem: tsKey.privatePem,
+        expectedPublicKeyPem: rootKey.publicPem,
+        expectedTimestampPublicKeyPem: tsKey.publicPem,
+      }),
+    ).rejects.toThrow(/failed root authentication/);
+  }, testLimit(30_000));
 });

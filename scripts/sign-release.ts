@@ -28,11 +28,15 @@ import { readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM } from "../src/core/pluginSigning.ts";
 import {
+  BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM,
   compareRuntimeSemver,
+  computeRuntimeManifestSha256,
+  effectiveManifestFreshness,
   MAX_MANIFEST_LIFETIME_DAYS,
   MAX_MANIFEST_LIFETIME_MS,
   parseRuntimeSemver,
   SIGNED_RUNTIME_MANIFEST_SCHEMA_VERSION,
+  signManifestTimestampAttestation,
   signRuntimeManifest,
   verifySignedRuntimeManifest,
   type OsSignaturePolicy,
@@ -890,6 +894,150 @@ export async function renewRuntimeManifestFromExisting(
   return signRuntimeManifest(unsigned, normalizedPrivateKeyPem);
 }
 
+export interface CountersignRuntimeManifestTimestampOptions {
+  manifestPath: string;
+  checksumsPath: string;
+  timestampPrivateKeyPem: string;
+  expectedPublicKeyPem?: string;
+  expectedTimestampPublicKeyPem?: string;
+  lifetimeDays?: number;
+  sequenceNumber?: number;
+  nowMs?: number;
+}
+
+/**
+ * Two-key TUF renewal: authenticates an existing root-signed `runtime-manifest.json`
+ * (including already-expired manifests) and `SHA256SUMS.txt` against the pinned root key,
+ * then attaches a fresh Ed25519 `timestampAttestation` signed by the dedicated online
+ * timestamp key while leaving the base manifest and root `signature` 100% untouched.
+ */
+export async function countersignRuntimeManifestTimestamp(
+  options: CountersignRuntimeManifestTimestampOptions,
+): Promise<SignedRuntimeManifest> {
+  const expectedPublicKeyPem =
+    options.expectedPublicKeyPem ?? BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM;
+  const expectedTimestampPublicKeyPem =
+    options.expectedTimestampPublicKeyPem ?? BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM;
+  const normalizedTimestampKeyPem = normalizePrivateKeyPem(options.timestampPrivateKeyPem);
+  assertKeyMatches(normalizedTimestampKeyPem, expectedTimestampPublicKeyPem);
+
+  const sumsVerdict = await verifyChecksumsSignatureOnly(
+    options.checksumsPath,
+    expectedPublicKeyPem,
+  );
+  if (!sumsVerdict.ok) {
+    throw new Error(`Checksum signature verification failed: ${sumsVerdict.problems.join(" ")}`);
+  }
+
+  let rawJson: unknown;
+  try {
+    rawJson = JSON.parse(await readFile(options.manifestPath, "utf8"));
+  } catch (error) {
+    throw new Error(
+      `Could not read or parse existing manifest ${options.manifestPath}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
+  }
+  const issuedAtRaw =
+    rawJson && typeof rawJson === "object"
+      ? (rawJson as Record<string, unknown>)["issuedAt"]
+      : undefined;
+  const baseIssuedAtMs = typeof issuedAtRaw === "string" ? Date.parse(issuedAtRaw) : Number.NaN;
+  if (!Number.isFinite(baseIssuedAtMs)) {
+    throw new Error("Existing manifest is missing a valid ISO 8601 issuedAt timestamp.");
+  }
+
+  // Strip any prior timestampAttestation so we authenticate the immutable base root signature.
+  const baseCandidate =
+    rawJson && typeof rawJson === "object"
+      ? { ...(rawJson as Record<string, unknown>) }
+      : rawJson;
+  if (baseCandidate && typeof baseCandidate === "object") {
+    delete (baseCandidate as Record<string, unknown>)["timestampAttestation"];
+  }
+  const verifiedBase = verifySignedRuntimeManifest(baseCandidate, {
+    trustedPublicKeysPem: [expectedPublicKeyPem],
+    nowMs: () => baseIssuedAtMs + 1000,
+  });
+  if (!verifiedBase.ok) {
+    throw new Error(
+      `Existing manifest failed root authentication (${verifiedBase.code}): ${verifiedBase.reason}`,
+    );
+  }
+  const baseManifest = verifiedBase.manifest;
+  const checksumProblems = verifyManifestArtifactsAgainstChecksums(
+    baseManifest,
+    sumsVerdict.entries,
+  );
+  if (checksumProblems.length > 0) {
+    throw new Error(
+      `Existing manifest does not match signed SHA256SUMS.txt: ${checksumProblems.join(" ")}`,
+    );
+  }
+
+  const priorTsSeq =
+    rawJson &&
+    typeof rawJson === "object" &&
+    (rawJson as Record<string, unknown>)["timestampAttestation"] &&
+    typeof (rawJson as Record<string, unknown>)["timestampAttestation"] === "object"
+      ? Number(
+          ((rawJson as Record<string, unknown>)["timestampAttestation"] as Record<string, unknown>)[
+            "sequenceNumber"
+          ],
+        )
+      : 0;
+  const prevEffectiveSeq = Math.max(
+    baseManifest.sequenceNumber,
+    Number.isSafeInteger(priorTsSeq) && priorTsSeq > 0 ? priorTsSeq : 0,
+  );
+
+  const nowMs = options.nowMs ?? Date.now();
+  const lifetimeDays = options.lifetimeDays ?? MAX_MANIFEST_LIFETIME_DAYS;
+  if (
+    !Number.isFinite(lifetimeDays) ||
+    lifetimeDays <= 0 ||
+    lifetimeDays > MAX_MANIFEST_LIFETIME_DAYS
+  ) {
+    throw new Error(
+      `Invalid --lifetime-days ${String(lifetimeDays)} (must be > 0 and <= ${MAX_MANIFEST_LIFETIME_DAYS}).`,
+    );
+  }
+  const lifetimeMs = Math.min(
+    Math.round(lifetimeDays * 24 * 60 * 60 * 1000),
+    MAX_MANIFEST_LIFETIME_MS,
+  );
+  const sequenceNumber =
+    options.sequenceNumber ?? Math.max(prevEffectiveSeq + 1, Math.floor(nowMs / 1000));
+  if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber <= prevEffectiveSeq) {
+    throw new Error(
+      `Renewed --sequence ${String(sequenceNumber)} must be strictly greater than previous sequenceNumber ${prevEffectiveSeq}.`,
+    );
+  }
+  if (nowMs < baseIssuedAtMs) {
+    throw new Error("Refusing to issue timestampAttestation earlier than base manifest issuedAt.");
+  }
+
+  const { signature: baseSig, timestampAttestation: _prevTs, ...baseUnsigned } = baseManifest;
+  void _prevTs;
+  const timestampAttestation = signManifestTimestampAttestation(
+    {
+      schemaVersion: 1,
+      manifestSha256: computeRuntimeManifestSha256(baseUnsigned),
+      sequenceNumber,
+      issuedAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + lifetimeMs).toISOString(),
+      keyId: `timestamp-${publicKeyFingerprint(expectedTimestampPublicKeyPem).slice(0, 16)}`,
+    },
+    normalizedTimestampKeyPem,
+  );
+
+  return {
+    ...baseUnsigned,
+    signature: baseSig,
+    timestampAttestation,
+  };
+}
+
 /**
  * Selects the highest published SemVer release tag from a GitHub Releases API list,
  * skipping drafts and including pre-releases (matching `src/core/updateCheck.ts`).
@@ -934,6 +1082,7 @@ export async function verifyRuntimeManifestFile(
   manifestPath: string,
   options: {
     publicKeyPem?: string;
+    timestampPublicKeyPem?: string;
     artifactsDir?: string;
     manifestOnly?: boolean;
     checksumsPath?: string;
@@ -942,6 +1091,8 @@ export async function verifyRuntimeManifestFile(
   } = {},
 ): Promise<RuntimeManifestVerdict> {
   const publicKeyPem = options.publicKeyPem ?? BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM;
+  const timestampPublicKeyPem =
+    options.timestampPublicKeyPem ?? BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM;
   const artifactsDir = options.artifactsDir ?? dirname(manifestPath);
 
   let rawJson: unknown;
@@ -960,6 +1111,7 @@ export async function verifyRuntimeManifestFile(
 
   const verified = verifySignedRuntimeManifest(rawJson, {
     trustedPublicKeysPem: [publicKeyPem],
+    trustedTimestampPublicKeysPem: [timestampPublicKeyPem],
     ...(options.nowMs ? { nowMs: options.nowMs } : {}),
     ...(options.currentVersion ? { currentVersion: options.currentVersion } : {}),
   });
@@ -1082,11 +1234,12 @@ export async function readPrivateKeyFile(path: string): Promise<string> {
 const USAGE = [
   "Usage:",
   "  node scripts/sign-release.ts check-key --key-file <private.pem> [--public-key-file <public.pem>]",
+  "  node scripts/sign-release.ts check-timestamp-key --key-file <private.pem> [--timestamp-public-key-file <public.pem>]",
   "  node scripts/sign-release.ts sign-checksums --key-file <private.pem> --file <SHA256SUMS.txt> [--public-key-file <public.pem>]",
   "  node scripts/sign-release.ts verify-checksums --file <SHA256SUMS.txt> [--public-key-file <public.pem>]",
   "  node scripts/sign-release.ts sign-runtime-manifest --key-file <private.pem> --checksums <SHA256SUMS.txt> --version <semver> [--tag <tag>] [--repo <owner/repo>] --out <runtime-manifest.json> [--sequence <int>] [--lifetime-days <1-30>] [--min-safe-version <semver>] [--rollback-floor <int>] [--public-key-file <public.pem>]",
-  "  node scripts/sign-release.ts renew-runtime-manifest --key-file <private.pem> --manifest <runtime-manifest.json> --checksums <SHA256SUMS.txt> --out <renewed-manifest.json> [--lifetime-days <1-30>] [--sequence <int>] [--rollback-floor <int>] [--public-key-file <public.pem>]",
-  "  node scripts/sign-release.ts verify-runtime-manifest --file <runtime-manifest.json> [--dir <artifacts-dir>] [--manifest-only] [--checksums <SHA256SUMS.txt>] [--public-key-file <public.pem>]",
+  "  node scripts/sign-release.ts renew-runtime-manifest (--timestamp-key-file <ts-private.pem> | --key-file <private.pem>) --manifest <runtime-manifest.json> --checksums <SHA256SUMS.txt> --out <renewed-manifest.json> [--lifetime-days <1-30>] [--sequence <int>] [--rollback-floor <int>] [--public-key-file <public.pem>] [--timestamp-public-key-file <ts-public.pem>]",
+  "  node scripts/sign-release.ts verify-runtime-manifest --file <runtime-manifest.json> [--dir <artifacts-dir>] [--manifest-only] [--checksums <SHA256SUMS.txt>] [--public-key-file <public.pem>] [--timestamp-public-key-file <ts-public.pem>]",
   "  node scripts/sign-release.ts resolve-release-tag --file <releases.json>",
 ].join("\n");
 
@@ -1105,13 +1258,25 @@ async function main(): Promise<number> {
   const publicKeyPem = publicKeyFile
     ? await readFile(publicKeyFile, "utf8")
     : BUNDLED_PLUGIN_RELEASE_PUBLIC_KEY_PEM;
+  const timestampPublicKeyFile = flag("--timestamp-public-key-file");
+  const timestampPublicKeyPem = timestampPublicKeyFile
+    ? await readFile(timestampPublicKeyFile, "utf8")
+    : BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM;
   const keyFile = flag("--key-file");
+  const timestampKeyFile = flag("--timestamp-key-file");
   const file = flag("--file");
 
   if (command === "check-key" && keyFile) {
     assertKeyMatches(await readPrivateKeyFile(keyFile), publicKeyPem);
     console.log(
       `The private key matches the expected public key (SHA-256 ${publicKeyFingerprint(publicKeyPem)}).`,
+    );
+    return 0;
+  }
+  if (command === "check-timestamp-key" && keyFile) {
+    assertKeyMatches(await readPrivateKeyFile(keyFile), timestampPublicKeyPem);
+    console.log(
+      `The timestamp private key matches the expected public key (SHA-256 ${publicKeyFingerprint(timestampPublicKeyPem)}).`,
     );
     return 0;
   }
@@ -1187,27 +1352,37 @@ async function main(): Promise<number> {
     const manifestPath = flag("--manifest");
     const checksumsPath = flag("--checksums");
     const outPath = flag("--out");
-    if (!keyFile || !manifestPath || !checksumsPath || !outPath) {
+    if ((!timestampKeyFile && !keyFile) || !manifestPath || !checksumsPath || !outPath) {
       console.error(USAGE);
       return 2;
     }
-    const privateKeyPem = await readPrivateKeyFile(keyFile);
     const sequenceNumber = parseOptionalIntFlag("--sequence");
     const rollbackFloor = parseOptionalIntFlag("--rollback-floor");
     const lifetimeDaysRaw = flag("--lifetime-days");
     const lifetimeDays = lifetimeDaysRaw !== null ? Number(lifetimeDaysRaw) : undefined;
-    const renewed = await renewRuntimeManifestFromExisting({
-      manifestPath,
-      checksumsPath,
-      privateKeyPem,
-      expectedPublicKeyPem: publicKeyPem,
-      ...(sequenceNumber !== undefined ? { sequenceNumber } : {}),
-      ...(rollbackFloor !== undefined ? { rollbackFloor } : {}),
-      ...(lifetimeDays !== undefined ? { lifetimeDays } : {}),
-    });
+    const renewed = timestampKeyFile
+      ? await countersignRuntimeManifestTimestamp({
+          manifestPath,
+          checksumsPath,
+          timestampPrivateKeyPem: await readPrivateKeyFile(timestampKeyFile),
+          expectedPublicKeyPem: publicKeyPem,
+          expectedTimestampPublicKeyPem: timestampPublicKeyPem,
+          ...(sequenceNumber !== undefined ? { sequenceNumber } : {}),
+          ...(lifetimeDays !== undefined ? { lifetimeDays } : {}),
+        })
+      : await renewRuntimeManifestFromExisting({
+          manifestPath,
+          checksumsPath,
+          privateKeyPem: await readPrivateKeyFile(keyFile as string),
+          expectedPublicKeyPem: publicKeyPem,
+          ...(sequenceNumber !== undefined ? { sequenceNumber } : {}),
+          ...(rollbackFloor !== undefined ? { rollbackFloor } : {}),
+          ...(lifetimeDays !== undefined ? { lifetimeDays } : {}),
+        });
     await writeFile(outPath, `${JSON.stringify(renewed, null, 2)}\n`, "utf8");
     const verdict = await verifyRuntimeManifestFile(outPath, {
       publicKeyPem,
+      timestampPublicKeyPem,
       manifestOnly: true,
       checksumsPath,
     });
@@ -1215,8 +1390,9 @@ async function main(): Promise<number> {
       for (const problem of verdict.problems) console.error(`FAIL ${problem}`);
       return 1;
     }
+    const eff = effectiveManifestFreshness(renewed);
     console.log(
-      `Renewed runtime manifest ${outPath} (v${renewed.appVersion}, seq #${renewed.sequenceNumber}, expires ${renewed.expiresAt}, ${verdict.artifacts} artifacts) and verified it.`,
+      `Renewed runtime manifest ${outPath} (v${renewed.appVersion}, seq #${eff.sequenceNumber}, expires ${eff.expiresAt}, ${verdict.artifacts} artifacts) and verified it.`,
     );
     return 0;
   }
@@ -1226,6 +1402,7 @@ async function main(): Promise<number> {
     const manifestOnly = process.argv.includes("--manifest-only");
     const verdict = await verifyRuntimeManifestFile(file, {
       publicKeyPem,
+      timestampPublicKeyPem,
       manifestOnly,
       ...(dir ? { artifactsDir: dir } : {}),
       ...(checksumsPath ? { checksumsPath } : {}),
@@ -1234,8 +1411,9 @@ async function main(): Promise<number> {
       for (const problem of verdict.problems) console.error(`FAIL ${problem}`);
       return 1;
     }
+    const eff = verdict.manifest ? effectiveManifestFreshness(verdict.manifest) : null;
     console.log(
-      `${file}: Ed25519 signature good (v${verdict.manifest?.appVersion}, seq #${verdict.manifest?.sequenceNumber}), ${verdict.artifacts} artifacts match.`,
+      `${file}: Ed25519 signature good (v${verdict.manifest?.appVersion}, seq #${eff?.sequenceNumber}), ${verdict.artifacts} artifacts match.`,
     );
     return 0;
   }
