@@ -1,6 +1,6 @@
 import { execFile, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -33,6 +33,7 @@ import {
   type BrainModel,
 } from "../src/core/models.ts";
 import { FastOcr, ONNX_POOL_OCR_ID } from "../src/core/ocr.ts";
+import { listModuleTreeFilesSync, readModuleTreeSync } from "./helpers/readModuleTree.ts";
 import {
   computeOnnxPoolRamBudgetBytes,
   DEFAULT_ONNX_IDLE_EVICT_MS,
@@ -654,17 +655,23 @@ describe("Phase 4 P4-3a: <1.5s Cold-Boot, Zero-Dep toolFunction.ts & Lazy ONNX I
       "src/core/shipTools.ts",
     ];
     for (const rel of nineToolFiles) {
-      const src = readFileSync(join(ROOT, rel), "utf8");
-      expect(src).toContain("./toolFunction.ts");
-      expect(src).not.toMatch(/from\s+["']node-llama-cpp["']/);
+      const treeSrc = readModuleTreeSync(ROOT, rel);
+      expect(treeSrc, rel).toContain("./toolFunction.ts");
+      for (const fileRel of listModuleTreeFilesSync(ROOT, rel)) {
+        const src = readFileSync(join(ROOT, fileRel), "utf8");
+        expect(src, fileRel).not.toMatch(/from\s+["']node-llama-cpp["']/);
+      }
     }
 
-    // engine.ts has zero value import of node-llama-cpp
-    const engineSrc = readFileSync(join(ROOT, "src/core/engine.ts"), "utf8");
-    expect(engineSrc).not.toMatch(/^import\s+(?!type\b)[^;]*?from\s+["']node-llama-cpp["']/m);
-    expect(engineSrc).toContain('import("node-llama-cpp")');
+    // engine.ts and all split submodules have zero value import of node-llama-cpp
+    const engineFiles = listModuleTreeFilesSync(ROOT, "src/core/engine.ts");
+    for (const fileRel of engineFiles) {
+      const src = readFileSync(join(ROOT, fileRel), "utf8");
+      expect(src, fileRel).not.toMatch(/^import\s+(?!type\b)[^;]*?from\s+["']node-llama-cpp["']/m);
+    }
+    expect(readModuleTreeSync(ROOT, "src/core/engine.ts")).toContain('import("node-llama-cpp")');
 
-    // 5 non-voice ONNX files have zero eager value imports of @huggingface/transformers or onnxruntime-node
+    // 5 non-voice ONNX files and all split submodules have zero eager value imports of @huggingface/transformers or onnxruntime-node
     const fiveOnnxFiles = [
       "src/core/embedder.ts",
       "src/core/sight.ts",
@@ -673,22 +680,13 @@ describe("Phase 4 P4-3a: <1.5s Cold-Boot, Zero-Dep toolFunction.ts & Lazy ONNX I
       "src/main/liveSubtitles.ts",
     ];
     for (const rel of fiveOnnxFiles) {
-      const siblingDir = join(ROOT, rel.replace(/\.ts$/, ""));
-      const files = [
-        rel,
-        ...(existsSync(siblingDir)
-          ? readdirSync(siblingDir)
-              .filter((name) => name.endsWith(".ts"))
-              .map((name) => `${rel.replace(/\.ts$/, "")}/${name}`)
-          : []),
-      ];
-      for (const fileRel of files) {
+      for (const fileRel of listModuleTreeFilesSync(ROOT, rel)) {
         const src = readFileSync(join(ROOT, fileRel), "utf8");
         expect(src, fileRel).not.toMatch(/^import\s+(?!type\b)[^;]*?from\s+["']@huggingface\/transformers["']/m);
         expect(src, fileRel).not.toMatch(/^import\s+(?!type\b)[^;]*?from\s+["']onnxruntime-node["']/m);
       }
     }
-    expect(readFileSync(join(ROOT, "src/core/transcriber.ts"), "utf8")).not.toContain(
+    expect(readModuleTreeSync(ROOT, "src/core/transcriber.ts")).not.toContain(
       "./voice/listener.ts",
     );
 

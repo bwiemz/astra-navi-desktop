@@ -42,6 +42,7 @@ import {
 import { AutoUpdaterController } from "../src/main/signedUpdater.ts";
 import { NATIVE_VOICE_IPC_CHANNELS } from "../src/shared/nativeVoiceIpc.ts";
 import type { SettingsBridge, SettingsView } from "../src/shared/settings.ts";
+import { readModuleTreeSync } from "./helpers/readModuleTree.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -580,8 +581,9 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
 
       // Clicking Save invokes bridge.save with expressiveGpuTts patch and clears write-only token input
       saveBtn.click();
-      await new Promise((r) => setTimeout(r, 20));
-      expect(savedPatches).toHaveLength(1);
+      await vi.waitFor(() => {
+        expect(savedPatches).toHaveLength(1);
+      });
       expect(savedPatches[0]).toMatchObject({
         expressiveGpuTts: {
           enabled: true,
@@ -1066,7 +1068,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
     await c3.flushBootHealth();
     expect(c3.shouldOfferRollback().rollbackRecommended).toBe(false);
 
-    const mainSrc = readFileSync(join(REPO_ROOT, "src/main/index.ts"), "utf8");
+    const mainSrc = readModuleTreeSync(REPO_ROOT, "src/main/index.ts");
     expect(mainSrc).toContain('stagingDir: join(userCacheDir(), "updates")');
     expect(mainSrc).toContain("launchInstallerAndQuit:");
     expect(mainSrc).toContain("replayUpdaterInhibitors();");

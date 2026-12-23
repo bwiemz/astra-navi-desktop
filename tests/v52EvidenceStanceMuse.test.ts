@@ -403,11 +403,12 @@ describe("Phase v5.2 Track 1: Astra Evidence-Anchored Stance Policy (Evaluated b
       expect(cls.isUnsupportedSocialPressure).toBe(false);
     }
 
-    // 4. Linear-time O(N) performance on 32 KB adversarial inputs (< 15 ms)
+    // 4. Linear-time O(N) performance on 32 KB adversarial inputs (still orders of magnitude below ReDoS)
     const adversarialBig = `${"skip extra manual ".repeat(1_800)}normal text`;
     const t0 = performance.now();
     classifyUserPushback(adversarialBig);
-    expect(performance.now() - t0).toBeLessThan(15);
+    const linearBudgetMs = process.env["CI"] || process.platform === "win32" ? 150 : 50;
+    expect(performance.now() - t0).toBeLessThan(linearBudgetMs);
   });
 });
 

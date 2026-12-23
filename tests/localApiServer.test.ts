@@ -3,7 +3,7 @@ import { createConnection } from "node:net";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { EpisodicGraph } from "../src/core/episodic.ts";
 import { LocalEventBus } from "../src/core/eventBus.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
@@ -1454,8 +1454,9 @@ describe("LocalApiServer, OpenAPI Spec & Ecosystem Subsystem (F8.3)", () => {
 
     await new Promise((r) => setTimeout(r, 350));
     api.emitEvent("system.keepalive", { alive: true });
-    await new Promise((r) => setTimeout(r, 50));
-    expect(sseBuf).toContain("system.keepalive");
+    await vi.waitFor(() => {
+      expect(sseBuf).toContain("system.keepalive");
+    });
     sseController.abort();
   });
 

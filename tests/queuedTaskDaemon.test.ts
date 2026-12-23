@@ -175,8 +175,12 @@ describe("queued task jobs through the daemon", () => {
     for (const id of held) {
       await rpc("queue.enqueue")({ id, title: id, task: `Task number ${id}` }, RPC_CTX);
     }
-    await new Promise((r) => setTimeout(r, 100));
-    expect((await queue.list()).filter((j) => j.state === "running")).toHaveLength(held.length);
+    await vi.waitFor(
+      async () => {
+        expect((await queue.list()).filter((j) => j.state === "running")).toHaveLength(held.length);
+      },
+      { timeout: 5_000 },
+    );
     await rpc("queue.cancel")({ id: must(held[0], "id") }, RPC_CTX);
     await rpc("queue.pause")({ id: must(held[1], "id") }, RPC_CTX);
     for (const id of held.slice(2)) await rpc("queue.cancel")({ id }, RPC_CTX);
@@ -185,7 +189,7 @@ describe("queued task jobs through the daemon", () => {
     await vi.waitFor(
       async () =>
         expect((await queue.list()).find((j) => j.id === "job-after")?.state).toBe("done"),
-      { timeout: 1_000 },
+      { timeout: 5_000 },
     );
   });
 

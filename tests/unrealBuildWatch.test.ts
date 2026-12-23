@@ -1564,11 +1564,15 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
 
       // Now settle the async notifier with permission_denied rejection -> ledger records honest "rejected"!
       resolveRejectNotify({ delivered: false, status: "rejected", reason: "permission_denied" });
-      await new Promise((r) => setTimeout(r, 40));
-      await ledger.flush();
-      const clientTarget = ledger.getSelectedProject()?.targets["Client"];
-      expect(clientTarget?.notificationDeliveryStatus).toBe("rejected");
-      expect(clientTarget?.notificationDelivered).toBe(false);
+      await vi.waitFor(
+        async () => {
+          await ledger.flush();
+          const clientTarget = ledger.getSelectedProject()?.targets["Client"];
+          expect(clientTarget?.notificationDeliveryStatus).toBe("rejected");
+          expect(clientTarget?.notificationDelivered).toBe(false);
+        },
+        { timeout: 5_000 },
+      );
 
       // 4. Async throwing `notify` (even alongside an Initiative) MUST NEVER emit delivered:true synchronously
       //    and MUST settle into ledger as `"rejected"` / `notificationDelivered: false`.
@@ -1602,11 +1606,15 @@ describe("P1-5 Build-Monitoring Regression Suite", () => {
       expect(throwEvents).toHaveLength(1);
       expect(throwEvents[0]?.delivered).toBe(false);
       expect(throwEvents[0]?.status).toBe("not_attempted");
-      await new Promise((r) => setTimeout(r, 40));
-      await ledger.flush();
-      const linuxTarget = ledger.getSelectedProject()?.targets["LinuxServer"];
-      expect(linuxTarget?.notificationDeliveryStatus).toBe("rejected");
-      expect(linuxTarget?.notificationDelivered).toBe(false);
+      await vi.waitFor(
+        async () => {
+          await ledger.flush();
+          const linuxTarget = ledger.getSelectedProject()?.targets["LinuxServer"];
+          expect(linuxTarget?.notificationDeliveryStatus).toBe("rejected");
+          expect(linuxTarget?.notificationDelivered).toBe(false);
+        },
+        { timeout: 5_000 },
+      );
     },
     testLimit(30_000),
   );

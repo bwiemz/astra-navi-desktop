@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { AutoUpdaterController, type BootHealthState } from "../src/main/signedUpdater.ts";
 
 // The updater writes boot-health.json in the background after each boot event. These pin the
@@ -62,11 +62,13 @@ describe("AutoUpdaterController boot-health saves", () => {
       settled = true;
     });
 
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(started).toEqual([1]);
+    await vi.waitFor(() => {
+      expect(started).toEqual([1]);
+    });
     finishers[0]?.();
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(started).toEqual([1, 2]);
+    await vi.waitFor(() => {
+      expect(started).toEqual([1, 2]);
+    });
     expect(settled).toBe(false);
     finishers[1]?.();
     await controller.whenSaved();

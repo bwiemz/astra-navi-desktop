@@ -18,6 +18,7 @@ import type { WorkflowSpec, WorkflowStep } from "../src/core/workflowRecorder.ts
 import { createDaemonWorkflowStepExecutor } from "../src/core/workflowRunner.ts";
 import { BUDGET_DECLINE_RESULT } from "../src/core/turnBudget.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { readModuleTreeSync } from "./helpers/readModuleTree.ts";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -82,5 +83,8 @@ describe("a saved task is not limited by a turn's budget", () => {
     expect(body).toContain("const host: ToolHost = {");
     expect(body).not.toMatch(/turnBudget/i);
     expect(source.getFullText()).not.toMatch(/\bcreateTurnBudget\b/);
+    expect(readModuleTreeSync(process.cwd(), "src/core/workflowRunner.ts")).not.toMatch(
+      /\bcreateTurnBudget\b/,
+    );
   });
 });

@@ -29,6 +29,7 @@ import {
   WasmWorkflowRunner,
   type WasmStepExecutor,
 } from "../src/core/wasmWorkflowRunner.ts";
+import { readModuleTree } from "./helpers/readModuleTree.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import {
   attachNativeSurfaceController,
@@ -158,7 +159,7 @@ describe("Phase 6 Stage 2 Integration Wiring", () => {
     const settingsIpcSrc = await readFile(join(REPO_ROOT, "src/main/settingsIpc.ts"), "utf8");
     const coachSrc = await readFile(join(REPO_ROOT, "src/main/guidedCoachOverlay.ts"), "utf8");
     const subtitlesSrc = await readFile(join(REPO_ROOT, "src/main/subtitlesOverlay.ts"), "utf8");
-    const mainSrc = await readFile(join(REPO_ROOT, "src/main/index.ts"), "utf8");
+    const mainSrc = await readModuleTree(REPO_ROOT, "src/main/index.ts");
     expect(settingsIpcSrc).toContain('windowRole: "settings"');
     expect(settingsIpcSrc).toContain("isTransparentOverlay: false");
     expect(coachSrc).not.toContain("attachNativeSurfaceController");
@@ -412,8 +413,8 @@ describe("Phase 6 Stage 3 Integration Wiring", () => {
     expect(awayRes?.triggered).toBe(false);
     expect(awayRes?.reason).toBe("disabled");
 
-    // Static invariant: runtime.ts never hooks moodChannel or turnHooks into ambientContinuity
-    const runtimeSrc = await readFile(join(REPO_ROOT, "src/daemon/runtime.ts"), "utf8");
+    // Static invariant: runtime.ts and its split submodules never hook moodChannel or turnHooks into ambientContinuity
+    const runtimeSrc = await readModuleTree(REPO_ROOT, "src/daemon/runtime.ts");
     expect(runtimeSrc).not.toMatch(/moodChannel[\s\S]{0,120}ambientContinuity/);
     expect(runtimeSrc).not.toMatch(/turnHooks[\s\S]{0,120}ambientContinuity/);
   });

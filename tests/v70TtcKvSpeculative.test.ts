@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Window, type HTMLButtonElement, type HTMLElement } from "happy-dom";
 import { defineChatSessionFunction } from "node-llama-cpp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { SessionKvPrefixStabilizer } from "../src/core/contextFolding.ts";
 import {
   probeKvAndSpeculativeCapabilities,
@@ -696,9 +696,10 @@ describe("Phase v7.0 Track 1: Byte-Identical Immutable KV Prefix, Real Server Ti
     const refreshBtn = root.querySelector("#xray-refresh-ttc-kv") as HTMLButtonElement | null;
     expect(refreshBtn).not.toBeNull();
     refreshBtn?.click();
-    await new Promise((r) => setTimeout(r, 20));
-    expect(getTtcCalls).toBe(1);
-    expect(lastStatus).toContain("TTC/KV refreshed");
+    await vi.waitFor(() => {
+      expect(getTtcCalls).toBe(1);
+      expect(lastStatus).toContain("TTC/KV refreshed");
+    });
   });
 });
 

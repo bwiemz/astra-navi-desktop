@@ -153,8 +153,9 @@ describe("Phase 3.4 Verifiable Anti-Cheat Safe Game Mode Boundary & Virtual-HID 
     await games.look();
     expect(guard.isVirtualHidLocked()).toBe(true);
     expect(games.isVirtualHidLocked()).toBe(true);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(helpers[0]?.inputEnded).toBe(true);
+    await vi.waitFor(() => {
+      expect(helpers[0]?.inputEnded).toBe(true);
+    });
 
     // Confirm second look makes game confirmed active.
     now = new Date(now.getTime() + 30_000);

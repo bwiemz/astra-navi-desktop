@@ -28,6 +28,7 @@ import {
   resetElectronBus,
   type StandInWebContents,
 } from "./helpers/electronStandIn.ts";
+import { readModuleTreeSync } from "./helpers/readModuleTree.ts";
 import { openWorkbenchPage, type WorkbenchPage } from "./helpers/rendererHarness.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -348,7 +349,7 @@ describe("the quit's shutdown has a deadline (T12-306)", () => {
   });
 
   it("main's will-quit waits for shutDown only through the bound; the locked-encryption quit keeps its own", () => {
-    const src = readFileSync(join(import.meta.dirname, "../src/main/index.ts"), "utf8");
+    const src = readModuleTreeSync(join(import.meta.dirname, ".."), "src/main/index.ts");
     expect(src).toMatch(/void boundedShutdown\(shutDown\)\.finally\(\(\) => app\.quit\(\)\);/);
     expect(src).not.toMatch(/void shutDown\(\)\.finally\(/);
     expect(src).toMatch(

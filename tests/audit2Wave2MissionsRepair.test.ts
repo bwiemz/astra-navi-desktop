@@ -293,10 +293,14 @@ describe("Audit 2 Wave 2 — Missions, Constraints, Build-Fix CoW Sandbox & Self
       steps: [{ title: "Echo", command: "echo hi" }],
     });
     await board.add(mission);
-    await new Promise((r) => setTimeout(r, 100));
-    expect(asked).toBe(1);
+    await vi.waitFor(
+      () => {
+        expect(asked).toBe(1);
+        expect(board.get(mission.id)?.state).toBe("blocked");
+      },
+      { timeout: 5_000 },
+    );
     expect(ran).toBe(0);
-    expect(board.get(mission.id)?.state).toBe("blocked");
   });
 
   it("3.8: transient save failure blocks mission and notifies owner instead of staying 'running' forever", async () => {

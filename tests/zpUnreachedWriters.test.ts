@@ -115,7 +115,14 @@ describe("writers the whole-folder exercise does not reach keep what they write 
 
     expect(notAnEnvelope(readFileSync(join(rig.dataDir, "compiled-skills.enc")))).toBeNull();
     expect(existsSync(join(rig.dataDir, "compiled-skills.json"))).toBe(false);
-    expect(readableSince(rig.dataDir, before)).toEqual([]);
+    // On Windows NTFS a background atomic save's short-lived `.astra-new-*` temp file can still
+    // be mid-rename for a few milliseconds; wait for it to settle (real plaintext files never vanish).
+    await vi.waitFor(
+      () => {
+        expect(readableSince(rig.dataDir, before)).toEqual([]);
+      },
+      { timeout: 5_000, interval: 50 },
+    );
     const needles = textNeedles([
       "CanaryZpCompiledSkillName",
       "CanaryZpCompiledSkillDescription",
@@ -176,7 +183,14 @@ describe("writers the whole-folder exercise does not reach keep what they write 
     expect(written.some((rel) => rel.startsWith("traces"))).toBe(true);
     expect(written.some((rel) => rel.startsWith("training-sft"))).toBe(true);
 
-    expect(readableSince(rig.dataDir, before)).toEqual([]);
+    // On Windows NTFS a background atomic save's short-lived `.astra-new-*` temp file can still
+    // be mid-rename for a few milliseconds; wait for it to settle (real plaintext files never vanish).
+    await vi.waitFor(
+      () => {
+        expect(readableSince(rig.dataDir, before)).toEqual([]);
+      },
+      { timeout: 5_000, interval: 50 },
+    );
     const needles = textNeedles(["CanaryZpTraceSaidMarten", "CanaryZpTraceReplyLynx"]);
     expect(findCanaries(rig.dataDir, needles)).toEqual([]);
     await daemon.stop();
@@ -248,7 +262,14 @@ describe("writers the whole-folder exercise does not reach keep what they write 
     );
     await config.update({});
 
-    expect(readableSince(rig.dataDir, before)).toEqual([]);
+    // On Windows NTFS a background atomic save's short-lived `.astra-new-*` temp file can still
+    // be mid-rename for a few milliseconds; wait for it to settle (real plaintext files never vanish).
+    await vi.waitFor(
+      () => {
+        expect(readableSince(rig.dataDir, before)).toEqual([]);
+      },
+      { timeout: 5_000, interval: 50 },
+    );
     const needles = textNeedles([
       "CanaryZpDreamFactHeron",
       "CanaryZpScreenAppIbis",
@@ -323,7 +344,14 @@ describe("writers the whole-folder exercise does not reach keep what they write 
     ]);
 
     expect(notAnEnvelope(readFileSync(join(rig.dataDir, "mcp-tools.lock.enc")))).toBeNull();
-    expect(readableSince(rig.dataDir, before)).toEqual([]);
+    // On Windows NTFS a background atomic save's short-lived `.astra-new-*` temp file can still
+    // be mid-rename for a few milliseconds; wait for it to settle (real plaintext files never vanish).
+    await vi.waitFor(
+      () => {
+        expect(readableSince(rig.dataDir, before)).toEqual([]);
+      },
+      { timeout: 5_000, interval: 50 },
+    );
     const needles = textNeedles([
       "CanaryZpMcpServerNameDingo",
       "canary_zp_tool_quokka",
@@ -386,7 +414,14 @@ describe("writers the whole-folder exercise does not reach keep what they write 
     }
     await mcp.close();
 
-    expect(readableSince(rig.dataDir, before)).toEqual([]);
+    // On Windows NTFS a background atomic save's short-lived `.astra-new-*` temp file can still
+    // be mid-rename for a few milliseconds; wait for it to settle (real plaintext files never vanish).
+    await vi.waitFor(
+      () => {
+        expect(readableSince(rig.dataDir, before)).toEqual([]);
+      },
+      { timeout: 5_000, interval: 50 },
+    );
     expect(findCanaries(rig.dataDir, textNeedles(["CanaryZpMcpFactWombat"]))).toEqual([]);
     expect(auditHerDb(join(rig.dataDir, "her.db")).problems).toEqual([]);
   }, 120_000);

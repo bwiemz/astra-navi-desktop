@@ -503,8 +503,9 @@ describe("H1.4a: Covert Inner-Thoughts Stream, Structured ToM & 4-Level Attentio
     const flushed = fabric.notifyBreakpoint("git_commit");
     expect(flushed).toHaveLength(1);
     expect(flushed[0]?.decision.level).toBe(2);
-    await new Promise((r) => setTimeout(r, 30));
-    expect(delivered.some((d) => d.includes("Build finished with 1 warning."))).toBe(true);
+    await vi.waitFor(() => {
+      expect(delivered.some((d) => d.includes("Build finished with 1 warning."))).toBe(true);
+    });
 
     // Default ToM helper sanity check
     expect(createDefaultToMSlots().undoErrorLoopCount).toBe(0);

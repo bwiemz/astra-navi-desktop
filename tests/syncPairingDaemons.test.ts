@@ -33,7 +33,7 @@ afterEach(async () => {
   while (running.length > 0) await running.pop()?.stop();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -324,7 +324,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
         ?.all()
         .some((m) => m.text === "Written after unpairing"),
     ).toBe(false);
-  }, 60_000);
+  }, 120_000);
 
   it("refuses a hostile paired peer's overwrites and forged origins, and one bad record does not halt the rest", async () => {
     const { a, b } = await twoDevices();
@@ -436,7 +436,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     });
     await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
     expect(memA.get(ok3.memory.id)?.text).toBe("Library books due on the 14th");
-  }, 60_000);
+  }, 120_000);
 
   it("refuses a code holder who claims a paired device's id, a forged id, or a key it cannot sign with", async () => {
     const { a, b } = await twoDevices();
@@ -547,7 +547,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     const round = await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
     expect(round.errors).toEqual([]);
     expect(memA.get(still.memory.id)?.text).toBe("Recycling goes out on Thursday");
-  }, 60_000);
+  }, 120_000);
 
   it("pairs from the CLI: pair-code refuses without the running daemon, pair joins a code", async () => {
     const { a } = await twoDevices();
@@ -605,7 +605,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     expect(joined.fingerprint).toBe(begun.fingerprint);
     expect(a.cfg.value.wave2.lanPeers).toHaveLength(1);
     expect(existsSync(join(dirC, "sync-identity.enc"))).toBe(true);
-  }, 60_000);
+  }, 120_000);
 
   it("shows a pairing code from the running daemon over its socket, and another device pairs with it", async () => {
     const workspace = await mkdtemp(join(tmpdir(), "astra-pair-sock-ws-"));
@@ -678,7 +678,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     ).toBe(1);
     expect(stderr).toMatch(/needs the running daemon/);
     expect(stdout).toBe("");
-  }, 60_000);
+  }, 120_000);
 
   it("locks out only the address that keeps guessing; the user's device still pairs with the code", async () => {
     const { a, b } = await twoDevices();
@@ -715,7 +715,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
       code: begun.code,
     });
     expect(joined.nodeId).toBe(begun.nodeId);
-  }, 60_000);
+  }, 120_000);
 
   it("pins the joining device only once it confirms it verified this device", async () => {
     const { a, b } = await twoDevices();
@@ -771,7 +771,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     expect(
       (await postFrom("127.0.0.1", `${begun.endpoint}/sync/pair/confirm`, confirm)).status,
     ).toBe(404);
-  }, 60_000);
+  }, 120_000);
 
   it("pairs nothing on either side when the code is cancelled before the joiner confirms", async () => {
     const { a, b } = await twoDevices();
@@ -793,7 +793,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     expect(b.daemon.getSyncBridge()?.listPinnedPeers()).toEqual([]);
     expect(a.cfg.value.wave2.lanPeers).toEqual([]);
     expect(b.cfg.value.wave2.lanPeers).toEqual([]);
-  }, 60_000);
+  }, 120_000);
 
   it("keeps the joiner's pin when A took the confirmation but its answer was lost", async () => {
     const { a, b } = await twoDevices();
@@ -840,7 +840,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     expect(b.daemon.getMemoryStore()?.get(saved?.memory.id ?? "")?.text).toBe(
       "Wi-Fi password is on the fridge",
     );
-  }, 60_000);
+  }, 120_000);
 
   it("refuses a code once it is cancelled or has expired", async () => {
     const { a, b } = await twoDevices();
@@ -865,7 +865,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     expect(b.daemon.getSyncBridge()?.listPinnedPeers()).toEqual([]);
     expect(a.cfg.value.wave2.lanPeers).toEqual([]);
     expect(b.cfg.value.wave2.lanPeers).toEqual([]);
-  }, 60_000);
+  }, 120_000);
 
   it("re-announces a forget after the device that made it restarts", async () => {
     const { a, b } = await twoDevices();
@@ -896,7 +896,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     const round = await rpc<SyncPeersResult>(b.daemon, "sync.syncPeers");
     expect(round.errors).toEqual([]);
     expect(b.daemon.getMemoryStore()?.get(id)).toBeUndefined();
-  }, 60_000);
+  }, 120_000);
 
   it("supports two-step mutual confirmation over RPC (requireLocalConfirm + startJoin/confirmJoin/confirmIncoming/rejectIncoming)", async () => {
     const { a, b } = await twoDevices();
@@ -969,7 +969,7 @@ describe("E2E memory sync between two real daemons paired with a one-time code",
     expect(confirmedOnB.nodeId).toBe(begun2.nodeId);
     expect(a.daemon.getSyncStatus().pairedPeers).toBe(1);
     expect(b.daemon.getSyncStatus().pairedPeers).toBe(1);
-  }, 60_000);
+  }, 120_000);
 });
 
 describe("pairingGuessSource", () => {

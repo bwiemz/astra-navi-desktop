@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   ANCS_CONTROL_POINT_UUID,
   ANCS_DATA_SOURCE_UUID,
@@ -221,13 +221,13 @@ describe("Apple Notification Center Service (ANCS) binary protocol & BlueZ manag
       message: "Dinner at 7?",
     });
 
-    // Wait a microtask for async Control Point write + fragmented Data Source responses
-    await new Promise((r) => setTimeout(r, 20));
-
-    expect(peripheral.receivedControlWrites).toHaveLength(1);
-    expect(ingested).toEqual(["queued"]);
+    // Wait for async Control Point write + fragmented Data Source responses
+    await vi.waitFor(() => {
+      expect(peripheral.receivedControlWrites).toHaveLength(1);
+      expect(ingested).toEqual(["queued"]);
+      expect(senses.queuedNotifications()).toHaveLength(1);
+    });
     expect(delivered).toHaveLength(0);
-    expect(senses.queuedNotifications()).toHaveLength(1);
     expect(senses.queuedNotifications()[0]).toMatchObject({
       app: "Messages",
       packageName: "com.apple.MobileSMS",
@@ -244,8 +244,10 @@ describe("Apple Notification Center Service (ANCS) binary protocol & BlueZ manag
       title: "1Password",
       message: "OTP 992104",
     });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(senses.queuedNotifications()[1]?.notRead).toBe(true);
+    await vi.waitFor(() => {
+      expect(senses.queuedNotifications()).toHaveLength(2);
+      expect(senses.queuedNotifications()[1]?.notRead).toBe(true);
+    });
     expect(senses.queuedNotifications()[1]?.text).toBe("");
 
     // End the game match -> flushes queued iOS notifications to Astra!

@@ -34,7 +34,7 @@ afterEach(async () => {
 
 async function tempDir(prefix: string): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), prefix));
-  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
   return dir;
 }
 
@@ -182,7 +182,7 @@ describe("approving a changed MCP server", () => {
     // The tool is shown whole, its input schema too, as pinned and as offered.
     expect(review.summary).toContain(ORIGINAL);
     expect(review.summary.match(/"required": \[\s*"title"\s*\]/g)).toHaveLength(2);
-  });
+  }, 120_000);
 
   it("over RPC:the change is listed with what changed, a wrong fingerprint pins nothing, the right one connects it and stays pinned after a restart", async () => {
     const { dataDir, server, descFile } = await pinnedServer("astra-mcp-drift-rpc");
@@ -231,7 +231,7 @@ describe("approving a changed MCP server", () => {
     const fourth = await boot(dataDir);
     expect((await hubOf(fourth).syncServers([server])).connected).toEqual([]);
     expect(((await rpc(fourth, "mcp.drift.list")) as Pending).pending).toHaveLength(1);
-  }, 90_000);
+  }, 150_000);
 
   it("over the CLI: astra mcp pending shows the change and how to approve it; astra mcp approve pins it, across a restart", async () => {
     const { dataDir, server, descFile } = await pinnedServer("astra-mcp-drift-cli");
@@ -268,7 +268,7 @@ describe("approving a changed MCP server", () => {
     const after = await boot(dataDir);
     expect((await hubOf(after).syncServers([server])).connected).toEqual(["notes"]);
     expect((await cli(dataDir, ["mcp", "pending"])).out).toContain("No MCP server is waiting");
-  }, 90_000);
+  }, 150_000);
 });
 
 describe("approving a changed MCP server in Settings", () => {
@@ -309,7 +309,7 @@ describe("approving a changed MCP server in Settings", () => {
     expect(done.ok).toBe(true);
     expect(done.view.mcpServers[0]).toMatchObject({ connected: true, toolCount: 1 });
     expect(done.view.mcpServers[0]?.pendingChange).toBeUndefined();
-  }, 90_000);
+  }, 150_000);
 });
 
 describe("a damaged MCP lockfile", () => {
@@ -347,7 +347,7 @@ describe("a damaged MCP lockfile", () => {
     const noop = await cli(dataDir, ["mcp", "reset-pins", "--yes"]);
     expect(noop.code).toBe(1);
     expect(noop.out).toContain("nothing was reset");
-  }, 90_000);
+  }, 150_000);
 });
 
 describe("saving MCP servers", () => {
@@ -383,5 +383,5 @@ describe("saving MCP servers", () => {
     expect(config.value.mcp.servers.map((s) => s.id)).toEqual(["files"]);
     const onDisk = await sealedConfigOnDisk(dataDir, { passphrase: PASSPHRASE });
     expect(onDisk.mcp.servers.map((s) => s.id)).toEqual(["files"]);
-  }, 60_000);
+  }, 120_000);
 });

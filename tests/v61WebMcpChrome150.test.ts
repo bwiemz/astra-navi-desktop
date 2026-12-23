@@ -323,15 +323,17 @@ describe("Phase v6.1 Track 1: Chrome 150+ WebMCP (document.modelContext + Declar
       const previewBtn = host.querySelector("[data-webmcp-preview-tool]") as unknown as HTMLButtonElement | null;
       expect(previewBtn).not.toBeNull();
       previewBtn?.click();
-      await new Promise((r) => setTimeout(r, 20));
-      expect(host.textContent).toContain("4-Row ActionPreview Impact Card");
+      await vi.waitFor(() => {
+        expect(host.textContent).toContain("4-Row ActionPreview Impact Card");
+      });
 
       // Click Disable WebMCP Mutations
       const disableBtn = doc.getElementById("webmcp-disable-mutations") as unknown as HTMLButtonElement;
       disableBtn.click();
-      await new Promise((r) => setTimeout(r, 20));
-      expect(currentSnap.killSwitch.mutationsDisabled).toBe(true);
-      expect(host.textContent).toContain("Mutations Disabled");
+      await vi.waitFor(() => {
+        expect(currentSnap.killSwitch.mutationsDisabled).toBe(true);
+        expect(host.textContent).toContain("Mutations Disabled");
+      });
     } finally {
       g["document"] = prevDoc;
     }

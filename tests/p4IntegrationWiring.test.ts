@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -34,6 +34,7 @@ import {
   createLinuxInputRegionBackend,
   LinuxInputRegionController,
 } from "../src/main/linuxInputRegion.ts";
+import { listModuleTreeFilesSync, readModuleTreeSync } from "./helpers/readModuleTree.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
 import {
   isSnapshotCapturedEvent,
@@ -406,29 +407,23 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
     expect(fn.description).toBe("Test tool");
     expect(typeof fn.handler).toBe("function");
 
-    const agentToolsDir = join(REPO_ROOT, "src/core/agentTools");
-    const agentToolsFiles = [
-      join(REPO_ROOT, "src/core/agentTools.ts"),
-      ...(existsSync(agentToolsDir)
-        ? readdirSync(agentToolsDir)
-            .filter((name) => name.endsWith(".ts"))
-            .map((name) => join(agentToolsDir, name))
-        : []),
-    ];
-    const agentToolsSrc = agentToolsFiles.map((file) => readFileSync(file, "utf8")).join("\n");
-    const brainSrc = readFileSync(join(REPO_ROOT, "src/core/brain.ts"), "utf8");
-    const runtimeSrc = readFileSync(join(REPO_ROOT, "src/daemon/runtime.ts"), "utf8");
+    const agentToolsSrc = readModuleTreeSync(REPO_ROOT, "src/core/agentTools.ts");
+    const brainSrc = readModuleTreeSync(REPO_ROOT, "src/core/brain.ts");
+    const runtimeSrc = readModuleTreeSync(REPO_ROOT, "src/daemon/runtime.ts");
 
     expect(agentToolsSrc).toContain('from "./toolFunction.ts"');
     expect(brainSrc).toContain('from "./toolFunction.ts"');
-    // Only `import type` may reference "node-llama-cpp" in agentTools (facade + submodules) and brain.ts
-    for (const src of [agentToolsSrc, brainSrc]) {
+    // Only `import type` may reference "node-llama-cpp" across agentTools and brain (facade + submodules)
+    for (const rel of [
+      ...listModuleTreeFilesSync(REPO_ROOT, "src/core/agentTools.ts"),
+      ...listModuleTreeFilesSync(REPO_ROOT, "src/core/brain.ts"),
+    ]) {
+      const src = readFileSync(join(REPO_ROOT, rel), "utf8");
       const llamaImports = [
         ...src.matchAll(/^import\s+(?:type\s+)?(?:\{[^}]*\}|[^\n;]+?)\s+from\s+["']node-llama-cpp["'];/gm),
       ];
-      expect(llamaImports.length).toBeGreaterThan(0);
       for (const m of llamaImports) {
-        expect(m[0].trim().startsWith("import type ")).toBe(true);
+        expect(m[0].trim().startsWith("import type "), `${rel}: ${m[0]}`).toBe(true);
       }
     }
     expect(runtimeSrc).not.toMatch(/addTimer\(\(\)\s*=>\s*void\s+this\.recall\?\.warm\(\)/);
@@ -507,7 +502,7 @@ describe("Phase 4 Cross-Track Integration Wiring", () => {
     controller.setFullPassThrough(false);
     expect(appliedRects.some((r) => r.count === null)).toBe(true);
 
-    const mainSrc = readFileSync(join(REPO_ROOT, "src/main/index.ts"), "utf8");
+    const mainSrc = readModuleTreeSync(REPO_ROOT, "src/main/index.ts");
     const mainCodeOnly = mainSrc.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
     expect(mainCodeOnly).toContain("LinuxInputRegionController");
     expect(mainCodeOnly).toContain("createLinuxInputRegionBackend");

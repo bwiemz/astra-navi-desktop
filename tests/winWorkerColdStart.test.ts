@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { PersistentWinWorker } from "../src/core/platform/windows.ts";
 
 /**
@@ -107,7 +107,8 @@ describe("her hands' worker on Windows", () => {
     const pending = worker.call("layout", {});
     worker.dispose();
     await expect(pending).rejects.toThrow(/disposed|exited|EPIPE/i);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(killCalled).toBe(true);
+    await vi.waitFor(() => {
+      expect(killCalled).toBe(true);
+    });
   });
 });

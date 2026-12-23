@@ -49,6 +49,7 @@ import { describeRequest } from "../src/core/requestWords.ts";
 import { buildSystemPrompt } from "../src/core/persona.ts";
 import { describeAgendaReading } from "../src/core/selfCheck.ts";
 import { createShipTools } from "../src/core/shipTools.ts";
+import { readModuleTree } from "./helpers/readModuleTree.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const source = (path: string): Promise<string> => readFile(join(ROOT, path), "utf8");
@@ -1429,8 +1430,9 @@ describe("what is shown when there is no model to retell it", () => {
       doNotDisturb: () => false,
     });
     initiative.raise(headsUp(item({}), local(2026, 11, 21, 16, 50)));
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(delivered).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(delivered).toHaveLength(1);
+    });
     expect(delivered[0]?.text).toContain("Tell Captain in one short sentence");
     expect(delivered[0]?.plain).toBe(
       'In 10 minutes, from your calendar "Work": "Sprint review" (Room 4) at 17:00',
@@ -1442,7 +1444,7 @@ describe("what is shown when there is no model to retell it", () => {
   });
 
   it("shows that wording, not her instructions, where her brain is not there yet", async () => {
-    const main = await source("src/main/index.ts");
+    const main = await readModuleTree(ROOT, "src/main/index.ts");
     expect(main).toContain("message: excerpt(options.plain),");
     expect(main).not.toContain("message: excerpt(text),");
   });
@@ -1568,10 +1570,11 @@ describe("the agenda's settings", () => {
   );
 
   it("goes from the settings page to the agenda and back without the address reaching the page", async () => {
-    const [main, schema, settingsIpc, agendaIpc] = await Promise.all([
-      source("src/main/index.ts"),
+    const [main, schema, settingsIpc, settingsTree, agendaIpc] = await Promise.all([
+      readModuleTree(ROOT, "src/main/index.ts"),
       source("src/main/settingsSchema.ts"),
       source("src/main/settingsIpc.ts"),
+      readModuleTree(ROOT, "src/main/settingsIpc.ts"),
       source("src/main/agendaIpc.ts"),
     ]);
     expect(schema).toContain("headsUpMinutes: z.number().int().min(0).max(120),");
@@ -1585,6 +1588,7 @@ describe("the agenda's settings", () => {
       settingsIpc.indexOf("async function setWatching("),
     );
     expect(view).not.toMatch(/calendars: config\.value\.agenda\.calendars,/);
+    expect(settingsTree).not.toMatch(/calendars:\s*config\.value\.agenda\.calendars,/);
     // both calls check who is asking, validate, and are the only way a calendar is added
     expect(agendaIpc.match(/fromSettings\(event\);/g)).toHaveLength(2);
     expect(agendaIpc).toContain("whyNotThisCalendar(source)");
@@ -1615,7 +1619,7 @@ describe("the agenda's settings", () => {
 
   it("is started, fed to her tools and her briefing, and stopped, in the app", async () => {
     const [main, agendaIpc, reports] = await Promise.all([
-      source("src/main/index.ts"),
+      readModuleTree(ROOT, "src/main/index.ts"),
       source("src/main/agendaIpc.ts"),
       source("src/main/reports.ts"),
     ]);

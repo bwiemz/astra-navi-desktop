@@ -1,5 +1,4 @@
 import { mkdtemp, rm } from "node:fs/promises";
-import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -16,6 +15,7 @@ import { classifyUserVocalTone } from "../src/core/voice/expressiveAudio.ts";
 import { createVoiceController } from "../src/main/voiceControl.ts";
 import type { Canvas2DContextLike } from "../src/renderer/src/canvas2dStage.ts";
 import type { VoiceEvent } from "../src/shared/ipc.ts";
+import { readModuleTreeSync } from "./helpers/readModuleTree.ts";
 
 /**
  * Phase 4.0 `H-5b` permanent regression suite:
@@ -616,8 +616,8 @@ describe("Phase 4.0 H-5b: Voice & Stage Dead-Wire Fixes, 2D Yield Rig & HiDPI Sh
       stage.restoreGpuFrom2D();
       expect(stage.getYield2DStatus().yielded).toBe(false);
 
-      // Confirm main.ts no longer invokes bare `yieldGpuTo2D()` without bundled options.
-      const mainSrc = readFileSync(join(process.cwd(), "src/renderer/src/main.ts"), "utf8");
+      // Confirm main.ts and its split submodules never invoke bare `yieldGpuTo2D()` without bundled options.
+      const mainSrc = readModuleTreeSync(process.cwd(), "src/renderer/src/main.ts");
       expect(mainSrc).not.toMatch(/yieldGpuTo2D\??\.\(\s*\)/);
       expect(mainSrc).toContain("getBundledYield2DOptions()");
     } finally {
