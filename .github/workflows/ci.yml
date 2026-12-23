@@ -724,10 +724,11 @@ jobs:
           -derivedDataPath .build/xcode
           CODE_SIGNING_ALLOWED=NO
 
-  # Builds both Android companion and Wear OS Watch Station APKs on Linux using the pinned,
-  # SHA-256-verified Temurin JDK 21 and Android API 35 build-tools (`javac -Xlint:all -Werror`,
-  # 16 KB ELF page alignment `zipalign -c -P 16`, `apksigner verify`), and runs the Android
-  # companion security, manifest, and release-hardening Vitest suites.
+  # Builds both Android companion and Wear OS Watch Station APKs + Play Store AAB bundles on
+  # Linux using the pinned, SHA-256-verified Temurin JDK 21, Android API 36 build-tools, and
+  # Google bundletool (`javac -Xlint:all -Werror`, 16 KB ELF page alignment `zipalign -c -P 16`,
+  # `apksigner verify`, `jarsigner -verify`, `bundletool validate`), and runs the Android
+  # companion security, manifest, Play readiness, and release-hardening Vitest suites.
   verify-android:
     runs-on: ubuntu-latest
     steps:
@@ -744,17 +745,18 @@ jobs:
           key: ${{ runner.os }}-android-sdk-${{ hashFiles('scripts/setup-android.sh') }}
           restore-keys: |
             ${{ runner.os }}-android-sdk-
-      - name: Provision pinned Temurin JDK 21 & Android API 35 build-tools
+      - name: Provision pinned Temurin JDK 21, Android API 36 build-tools & bundletool
         run: bash scripts/setup-android.sh
-      - name: Build & verify Android phone APK (javac -Werror, 16 KB zipalign, apksigner)
-        run: bash scripts/build-android.sh
-      - name: Build & verify Wear OS APK (javac -Werror, 16 KB zipalign, apksigner)
-        run: bash scripts/build-wear.sh
-      - name: Run Android & Wear OS security, manifest, and release hardening tests
+      - name: Build & verify Android phone APK + Play AAB (API 36, 16 KB zipalign, bundletool validate)
+        run: bash scripts/build-android.sh --aab
+      - name: Build & verify Wear OS APK + Play AAB (API 36, 16 KB zipalign, bundletool validate)
+        run: bash scripts/build-wear.sh --aab
+      - name: Run Android & Wear OS security, manifest, Play readiness, and release hardening tests
         run: >
           npx vitest run
           tests/androidCompanionSecurity.test.ts
           tests/android15Manifest.test.ts
+          tests/googlePlayReadiness.test.ts
           tests/releaseHardening.test.ts
 
   verify-model-sizes:

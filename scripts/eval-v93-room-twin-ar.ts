@@ -501,6 +501,13 @@ async function main(): Promise<void> {
     let java17ParityChecked = false;
     let java17MaxDriftDiffCm: number | null = null;
     const xdgData = process.env["XDG_DATA_HOME"] || join(homedir(), ".local", "share");
+    const resolveAndroidJar = (d: string): string | null => {
+      for (const api of ["android-36", "android-35"]) {
+        const jar = join(d, "sdk", "platforms", api, "android.jar");
+        if (existsSync(jar)) return jar;
+      }
+      return null;
+    };
     const foundTools = [
       process.env["ASTRA_NAVI_ANDROID_TOOLS"],
       process.env["AI_CHAN_ANDROID_TOOLS"],
@@ -509,16 +516,14 @@ async function main(): Promise<void> {
     ]
       .filter((d): d is string => Boolean(d))
       .find(
-        (d) =>
-          existsSync(join(d, "jdk", "bin", "javac")) &&
-          existsSync(join(d, "sdk", "platforms", "android-35", "android.jar")),
+        (d) => existsSync(join(d, "jdk", "bin", "javac")) && resolveAndroidJar(d) !== null,
       );
-    if (foundTools) {
+    const androidJar = foundTools ? resolveAndroidJar(foundTools) : null;
+    if (foundTools && androidJar) {
       const jOut = join(tmp, "javac-out");
       await mkdir(jOut, { recursive: true });
       const javac = join(foundTools, "jdk", "bin", "javac");
       const javaBin = join(foundTools, "jdk", "bin", "java");
-      const androidJar = join(foundTools, "sdk", "platforms", "android-35", "android.jar");
       execFileSync(javac, [
         "--release",
         "17",

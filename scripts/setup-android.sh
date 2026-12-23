@@ -13,8 +13,9 @@ xdg_data="${XDG_DATA_HOME:-${HOME}/.local/share}"
 default_tools="${xdg_data}/astra-navi-android"
 [[ ! -d "${default_tools}" && -d "${xdg_data}/ai-chan-android" ]] && default_tools="${xdg_data}/ai-chan-android"
 tools="${ASTRA_NAVI_ANDROID_TOOLS:-${AI_CHAN_ANDROID_TOOLS:-${default_tools}}}"
-platform="android-35"
-build_tools="35.0.0"
+platform="android-36"
+build_tools="36.0.0"
+bundletool_version="1.18.3"
 mkdir -p "${tools}"
 cd "${tools}"
 
@@ -23,8 +24,10 @@ cd "${tools}"
 # this script was written for. To move to newer ones, change the address and the sum together.
 jdk_url="https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jdk_x64_linux_hotspot_21.0.13.1_2.tar.gz"
 jdk_sum="bb8a93f9ae6e7a693b2b721e85dbeff26ae1a77447985a8d7afcdd9c7cf6222e"
-platform_sum="0988cacad01b38a18a47bac14a0695f246bc76c1b06c0eeb8eb0dc825ab0c8e0"
-build_tools_sum="bd3a4966912eb8b30ed0d00b0cda6b6543b949d5ffe00bea54c04c81e1561d88"
+platform_sum="37607369a28c5b640b3a7998868d45898ebcb777565a0e85f9acf36f29631d2e"
+build_tools_sum="5d9ac77fb6ff43d9da518a337b4fcf8f9097113df531d99ccefe80ef7ce8250b"
+bundletool_url="https://github.com/google/bundletool/releases/download/${bundletool_version}/bundletool-all-${bundletool_version}.jar"
+bundletool_sum="a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29"
 
 fetch_checked() { # <address> <file to save as> <expected sha256>
   curl -fsSL --retry 3 -o "$2" "$1"
@@ -64,12 +67,19 @@ fetch_archive() { # <file name on the server> <folder to end up with> <expected 
 }
 
 if [[ ! -f "sdk/platforms/${platform}/android.jar" ]]; then
-  echo "Fetching the Android platform (about 65 MB)…"
-  fetch_archive "platform-35_r02.zip" "sdk/platforms/${platform}" "${platform_sum}"
+  echo "Fetching the Android 16 (API 36) platform (about 65 MB)…"
+  fetch_archive "platform-36_r02.zip" "sdk/platforms/${platform}" "${platform_sum}"
 fi
 if [[ ! -x "sdk/build-tools/${build_tools}/d8" ]]; then
-  echo "Fetching the Android build tools (about 60 MB)…"
-  fetch_archive "build-tools_r35_linux.zip" "sdk/build-tools/${build_tools}" "${build_tools_sum}"
+  echo "Fetching the Android build tools 36.0.0 (about 64 MB)…"
+  fetch_archive "build-tools_r36_linux.zip" "sdk/build-tools/${build_tools}" "${build_tools_sum}"
+fi
+bundletool_jar="bundletool/bundletool-all-${bundletool_version}.jar"
+if [[ ! -f "${bundletool_jar}" ]]; then
+  echo "Fetching Google bundletool ${bundletool_version} (about 32 MB)…"
+  mkdir -p bundletool
+  fetch_checked "${bundletool_url}" "${bundletool_jar}.tmp" "${bundletool_sum}"
+  mv "${bundletool_jar}.tmp" "${bundletool_jar}"
 fi
 
 # Optional: provision small on-device GGUF model (SmolLM2-135M-Instruct Q4_K_M, ~105 MB)

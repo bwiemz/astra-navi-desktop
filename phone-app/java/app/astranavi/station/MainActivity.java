@@ -2,6 +2,7 @@ package app.astranavi.station;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.Dialog;
 import android.app.NotificationManager;
 import android.appwidget.AppWidgetManager;
@@ -64,6 +65,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 import app.astranavi.station.llm.OnDeviceLlmEngine;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -162,6 +164,8 @@ public final class MainActivity extends Activity {
     private String pendingHandoffTicketId;
     /** The question on screen, if any, so it can be taken down with the app. */
     private Dialog asking;
+    /** Prominent background-location disclosure dialog, if currently showing. */
+    private AlertDialog bgLocationDisclosureDialog;
     /** The screen of this app's own that is up, if one is, so it can be drawn again. */
     private Runnable screen;
     /** Whether the phone was in its dark mode when the colours were last read. */
@@ -696,6 +700,8 @@ public final class MainActivity extends Activity {
         endCheck();
         if (asking != null) asking.dismiss();
         asking = null;
+        if (bgLocationDisclosureDialog != null) bgLocationDisclosureDialog.dismiss();
+        bgLocationDisclosureDialog = null;
         dropWeb();
         super.onDestroy();
     }
@@ -1829,7 +1835,9 @@ public final class MainActivity extends Activity {
 
     /**
      * Android 10+ (API 29) forbids requesting ACCESS_BACKGROUND_LOCATION alongside
-     * ACCESS_FINE_LOCATION; it must be requested separately after foreground location is granted.
+     * ACCESS_FINE_LOCATION; it must be requested separately after foreground location is granted,
+     * and Google Play requires an explicit in-app Prominent Disclosure modal before showing the
+     * OS background-location prompt.
      */
     private void maybeRequestBackgroundLocationForPresence() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return;
@@ -1839,10 +1847,52 @@ public final class MainActivity extends Activity {
         }
         if (checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
                 != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(
-                    new String[] {Manifest.permission.ACCESS_BACKGROUND_LOCATION},
-                    REQ_PRESENCE_BACKGROUND_LOCATION);
+            showBackgroundLocationProminentDisclosure();
         }
+    }
+
+    private void showBackgroundLocationProminentDisclosure() {
+        if (isFinishing() || isDestroyed()) return;
+        if (bgLocationDisclosureDialog != null && bgLocationDisclosureDialog.isShowing()) {
+            return;
+        }
+        bgLocationDisclosureDialog =
+                new AlertDialog.Builder(this)
+                        .setTitle(R.string.presence_bg_disclosure_title)
+                        .setMessage(R.string.presence_bg_disclosure_body)
+                        .setCancelable(false)
+                        .setPositiveButton(
+                                R.string.presence_bg_disclosure_accept,
+                                (dialog, which) -> {
+                                    bgLocationDisclosureDialog = null;
+                                    CompanionStateStore.setBackgroundLocationDisclosureAccepted(
+                                            this, true);
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                                            && checkSelfPermission(
+                                                            Manifest.permission
+                                                                    .ACCESS_BACKGROUND_LOCATION)
+                                                    != PackageManager.PERMISSION_GRANTED) {
+                                        requestPermissions(
+                                                new String[] {
+                                                    Manifest.permission.ACCESS_BACKGROUND_LOCATION
+                                                },
+                                                REQ_PRESENCE_BACKGROUND_LOCATION);
+                                    }
+                                })
+                        .setNegativeButton(
+                                R.string.presence_bg_disclosure_decline,
+                                (dialog, which) -> {
+                                    bgLocationDisclosureDialog = null;
+                                    CompanionStateStore.setBackgroundLocationDisclosureAccepted(
+                                            this, false);
+                                    Toast.makeText(
+                                                    this,
+                                                    R.string.presence_bg_disclosure_declined_status,
+                                                    Toast.LENGTH_LONG)
+                                            .show();
+                                })
+                        .create();
+        bgLocationDisclosureDialog.show();
     }
 
     @Override
