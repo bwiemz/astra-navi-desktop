@@ -304,7 +304,9 @@ describe("MissionInboxStore", () => {
     clickByText("Undo that");
     clickByText("Approve");
 
-    await new Promise((r) => setTimeout(r, 10));
+    await vi.waitFor(() => {
+      expect(dispatched).toHaveLength(4);
+    });
     expect(dispatched.map((d) => d.action)).toEqual([
       "inbox:where_were_we",
       "inbox:stop",
@@ -412,9 +414,9 @@ describe("MissionInboxStore", () => {
     const targetBtn = buttons.find((b) => b.textContent === "Run full E2E: nightly");
     if (!targetBtn) throw new Error('Missing button "Run full E2E: nightly"');
     targetBtn.click();
-    await new Promise((r) => setTimeout(r, 10));
-
-    expect(dispatched).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(dispatched).toHaveLength(1);
+    });
     const action = dispatched[0]?.action ?? "";
     expect(action).toBe(
       `inbox:decide:allow:${encodeURIComponent(dec.id)}:${encodeURIComponent("Run full E2E: nightly")}`,

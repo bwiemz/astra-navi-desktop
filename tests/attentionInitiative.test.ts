@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   AttentionArbiter,
   deriveAttentionState,
@@ -228,8 +228,9 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
     inMeeting = false;
     const flushed = initiative.flushAttentionDigest("After your meeting:");
     expect(flushed.count).toBe(2);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(deliveries).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(deliveries).toHaveLength(1);
+    });
     expect(deliveries[0]?.text).toContain("Build finished");
     expect(deliveries[0]?.text).toContain("Calendar reminder");
   });
@@ -294,8 +295,9 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
     inMeeting = false;
     const flushed = initiative.flushAttentionDigest("After your meeting:");
     expect(flushed.count).toBe(3);
-    await new Promise((r) => setTimeout(r, 20));
-    expect(deliveries).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(deliveries).toHaveLength(1);
+    });
     expect(deliveries[0]?.text).toContain("Orbit on experimental passed after a retry.");
     expect(deliveries[0]?.text).not.toContain("broken import");
   });
@@ -330,9 +332,9 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
         key: "timely-1",
       }),
     ).toBe(true);
-    await new Promise((r) => setTimeout(r, 25));
-
-    expect(deliveries).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(deliveries).toHaveLength(1);
+    });
     expect(deliveries[0]?.text).toBe("First timely alert");
     expect(arbiter.queuedCount).toBe(0);
     expect(raisedKeys).toEqual(["timely-1"]);
@@ -416,9 +418,10 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
     });
 
     asyncInit.raise({ kind: "alert", text: "Async mobile", requested: false, key: "k-amob" });
-    await new Promise((r) => setTimeout(r, 25));
-    expect(asyncMobile).toEqual(["Async mobile"]);
-    expect(asyncRaised).toEqual(["k-amob"]);
+    await vi.waitFor(() => {
+      expect(asyncMobile).toEqual(["Async mobile"]);
+      expect(asyncRaised).toEqual(["k-amob"]);
+    });
 
     asyncLocked = false;
     asyncGame = true;
@@ -429,9 +432,10 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
       requested: false,
       key: "k-aovl",
     });
-    await new Promise((r) => setTimeout(r, 25));
-    expect(asyncOverlay).toEqual(["Async overlay"]);
-    expect(asyncRaised).toEqual(["k-amob", "k-aovl"]);
+    await vi.waitFor(() => {
+      expect(asyncOverlay).toEqual(["Async overlay"]);
+      expect(asyncRaised).toEqual(["k-amob", "k-aovl"]);
+    });
   });
 
   it("never leaks unhandledRejection or crashes on async rejecting or sync throwing attentionSignals", async () => {
@@ -462,9 +466,10 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
           key: "rej-1",
         }),
       ).toBe(true);
-      await new Promise((r) => setTimeout(r, 35));
-      expect(deliveries).toEqual(["Fallback after async reject"]);
-      expect(asyncCalls).toBe(1);
+      await vi.waitFor(() => {
+        expect(deliveries).toEqual(["Fallback after async reject"]);
+        expect(asyncCalls).toBe(1);
+      });
 
       const syncDeliveries: string[] = [];
       const syncThrowInit = new Initiative({
@@ -485,8 +490,9 @@ describe("Focus-Aware Proactivity & Digest Batching (F7.3)", () => {
           key: "sync-throw-1",
         }),
       ).toBe(true);
-      await new Promise((r) => setTimeout(r, 35));
-      expect(syncDeliveries).toEqual(["Fallback after sync throw"]);
+      await vi.waitFor(() => {
+        expect(syncDeliveries).toEqual(["Fallback after sync throw"]);
+      });
 
       const dir = mkdtempSync(join(tmpdir(), "astra-init-rej-"));
       const daemon = new AstraDaemon({
@@ -580,8 +586,9 @@ describe("an alert routed to a channel nobody can take waits instead of being lo
       // Unlocking: coming back to the desk tells what waited.
       set({ screenLocked: false });
       expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
-      await new Promise((r) => setTimeout(r, 40));
-      expect(delivered).toHaveLength(1);
+      await vi.waitFor(() => {
+        expect(delivered).toHaveLength(1);
+      });
       expect(delivered[0]).toContain("While you were away:");
       expect(delivered[0]).toContain("The Orbit build failed.");
       expect(arbiter.queuedCount).toBe(0);
@@ -604,8 +611,9 @@ describe("an alert routed to a channel nobody can take waits instead of being lo
 
     set({ gameActive: false });
     expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
-    await new Promise((r) => setTimeout(r, 40));
-    expect(delivered).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(delivered).toHaveLength(1);
+    });
     expect(delivered[0]).toContain("While you were playing:");
     expect(delivered[0]).toContain("Disk nearly full.");
   });
@@ -630,8 +638,9 @@ describe("an alert routed to a channel nobody can take waits instead of being lo
       current(),
     );
     expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
-    await new Promise((r) => setTimeout(r, 40));
-    expect(delivered.join("\n")).toContain("The Orbit build failed.");
+    await vi.waitFor(() => {
+      expect(delivered.join("\n")).toContain("The Orbit build failed.");
+    });
   });
 
   it("counts the return from being away even when the user talks to her first", async () => {
@@ -649,8 +658,9 @@ describe("an alert routed to a channel nobody can take waits instead of being lo
     expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(false);
     set({});
     expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
-    await new Promise((r) => setTimeout(r, 40));
-    expect(delivered.join("\n")).toContain("While you were away:");
+    await vi.waitFor(() => {
+      expect(delivered.join("\n")).toContain("While you were away:");
+    });
   });
 
   it("still tells what waited when the user starts talking right after coming back", async () => {
@@ -671,9 +681,10 @@ describe("an alert routed to a channel nobody can take waits instead of being lo
     expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(false);
     set({});
     expect(arbiter.observeSignals(current()).autoFlushScheduled).toBe(true);
-    await new Promise((r) => setTimeout(r, 40));
-    expect(delivered.join("\n")).toContain("While you were away:");
-    expect(delivered.join("\n")).toContain("The Orbit build failed.");
+    await vi.waitFor(() => {
+      expect(delivered.join("\n")).toContain("While you were away:");
+      expect(delivered.join("\n")).toContain("The Orbit build failed.");
+    });
   });
 
   it("does not reopen a return once what waited has been told another way", () => {

@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { SettingsPatchSchema } from "../src/main/settingsSchema.ts";
 import { TIER10_KEYS } from "../src/shared/settings.ts";
+import { readModuleTree } from "./helpers/readModuleTree.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 
@@ -34,7 +35,7 @@ describe("Tier 10 Settings Schema, Config Synchronization & UI Integration", () 
 
     const [html, uiScript, ipcScript] = await Promise.all([
       readFile(join(ROOT, "src/renderer/settings.html"), "utf8"),
-      readFile(join(ROOT, "src/renderer/src/settings.ts"), "utf8"),
+      readModuleTree(ROOT, "src/renderer/src/settings.ts"),
       readFile(join(ROOT, "src/main/settingsIpc.ts"), "utf8"),
     ]);
     // Inactive Tier 10 switches remain hidden from the Settings UI so users are not shown dead toggles.

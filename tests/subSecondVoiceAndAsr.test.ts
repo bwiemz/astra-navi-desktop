@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ShipEars, SHIP_EARS_RATE, type EarsProcess } from "../src/core/shipEars.ts";
 import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
 import {
@@ -457,13 +457,13 @@ describe("Phase 3.2: Dual-Language Voice Mode (Japanese voice + English subtitle
 
     speaker.push(raw);
     speaker.end();
-    await new Promise((r) => setTimeout(r, 40));
-
-    expect(synthCalls).toEqual([
-      { text: "おはよう、艦長！", language: "ja" },
-      { text: "準備はばっちりだよ。", language: "ja" },
-    ]);
-    expect(subtitles).toHaveLength(2);
+    await vi.waitFor(() => {
+      expect(synthCalls).toEqual([
+        { text: "おはよう、艦長！", language: "ja" },
+        { text: "準備はばっちりだよ。", language: "ja" },
+      ]);
+      expect(subtitles).toHaveLength(2);
+    });
     expect(audioMetas[0]?.text).toBe("おはよう、艦長！");
     expect(audioMetas[0]?.spokenLanguage).toBe("ja");
     expect(audioMetas[0]?.subtitleText).toBe("Good morning, Captain!");

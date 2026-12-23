@@ -413,8 +413,9 @@ describe("S-3: Shared OsContextEventBus, CallHushing contract, AttentionArbiter 
       // Now genuinely leave focus -> auto-flushes after 40ms AND logs `proactive_alert` episode!
       currentApp = "firefox";
       await bus.pollOnce();
-      await new Promise((r) => setTimeout(r, 75));
-      expect(delivered).toHaveLength(1);
+      await vi.waitFor(() => {
+        expect(delivered).toHaveLength(1);
+      });
       expect(delivered[0]).toContain("Daily dependency report ready.");
       expect(arbiter.queuedCount).toBe(0);
 

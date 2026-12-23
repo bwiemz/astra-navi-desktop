@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BargeInController,
   buildPipeWireAecArgs,
@@ -126,8 +126,9 @@ describe("Full-Duplex AEC, Sub-150ms Barge-In & Room Wake Gating (Tier 10 §7.1)
     });
 
     speaker.say("All four servers are healthy today.");
-    await new Promise((r) => setTimeout(r, 25));
-    expect(emitted).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(emitted).toHaveLength(1);
+    });
     expect(emitted[0]?.visemeCount).toBeGreaterThan(5);
 
     const stopReport = speaker.interrupt(Date.now() + 500);

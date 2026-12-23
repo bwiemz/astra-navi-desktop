@@ -1,7 +1,7 @@
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ClusterFailoverController } from "../src/core/clusterFailover.ts";
 import { ClusterRoutedChatSession } from "../src/core/clusterChatSession.ts";
 import { ConfigStore } from "../src/core/config.ts";
@@ -117,9 +117,10 @@ describe("Wave 2 Real Wiring Proofs — All 6 Subsystems", () => {
       for (const tok of ["Systems ", "are ", "online, ", "ready ", "now. "]) {
         expect(channel.pushTokenDelta(tok)).toBe(true);
       }
-      // Give the async Talker a moment to emit clause 1 BEFORE pushing sentence 2 / closing!
-      await new Promise((r) => setTimeout(r, 80));
-      expect(chunksBeforeEnd.length).toBeGreaterThan(0);
+      // Wait for the async Talker to emit clause 1 BEFORE pushing sentence 2 / closing!
+      await vi.waitFor(() => {
+        expect(chunksBeforeEnd.length).toBeGreaterThan(0);
+      });
 
       for (const tok of ["Second ", "clause ", "arrives."]) {
         channel.pushTokenDelta(tok);

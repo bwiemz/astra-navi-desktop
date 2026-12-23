@@ -901,8 +901,9 @@ describe("Phase 4.0 H-5a: AttentionArbiter 3/hr Default & visualGrounder Unified
         key: "timer-pasta",
       }),
     ).toBe(true);
-    await new Promise((r) => setTimeout(r, 25));
-    expect(delivered).toContain("Your 10-minute pasta timer is up!");
+    await vi.waitFor(() => {
+      expect(delivered).toContain("Your 10-minute pasta timer is up!");
+    });
   });
 
   it("routes AstraDaemon visualGrounder through unifiedVisionDescriber when ManagedLlamaServerBackend unified vision is active (zero duplicate sidecar)", async () => {

@@ -26,6 +26,7 @@ import { ANSWER_WINDOW_MS, PRACTICE_LINES, type PracticeAction } from "../src/co
 import type { SpatialContextBinder } from "../src/core/spatialBinding.ts";
 import { SelfEcho } from "../src/core/voice/selfEchoWords.ts";
 import { afterWakeName } from "../src/core/wakeName.ts";
+import { readModuleTree } from "./helpers/readModuleTree.ts";
 import {
   createVoiceController,
   parsePracticeWord,
@@ -1244,6 +1245,7 @@ describe("her fixed end line", () => {
       "unsubscribeAttachedLink = attachedClient.onLinkChange(() => voice.notePracticePayload(null));",
     );
     expect(src).toMatch(/unsubscribeAttachedLink\?\.\(\);\n\s*unsubscribeAttachedLink = null;/);
-    expect(src).not.toMatch(/new PracticeRuns\(/);
+    const mainTree = await readModuleTree(join(import.meta.dirname, ".."), "src/main/index.ts");
+    expect(mainTree).not.toMatch(/new PracticeRuns\(/);
   });
 });

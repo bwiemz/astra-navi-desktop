@@ -782,8 +782,9 @@ describe("P4-6a Deliverable 3: Persistent Linux D-Bus Portals & Background::Requ
         );
         expect(gs.ok).toBe(true);
         mockPortal.emitGlobalShortcutActivated("ptt", 99999n);
-        await new Promise((r) => setTimeout(r, 80));
-        expect(activatedEvents).toEqual(["ptt"]);
+        await vi.waitFor(() => {
+          expect(activatedEvents).toEqual(["ptt"]);
+        });
 
         // 5) RemoteDesktop CreateSession -> SelectDevices -> Start with restore_token capture
         const rd = await adapter.createRemoteDesktopSession({

@@ -1,6 +1,6 @@
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   buildContextBucket,
   classifyImplicitReaction,
@@ -98,8 +98,9 @@ describe("Implicit-Feedback Episodic Graph & Self-Calibrating Thresholds (Tier 1
       confidence: 0.4,
       contextBucket: bucket,
     });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(delivered).toEqual(["Meeting in 5 minutes"]);
+    await vi.waitFor(() => {
+      expect(delivered).toEqual(["Meeting in 5 minutes"]);
+    });
 
     // Repeated positive engagement in a fresh bucket lowers thresholds.
     const morning = buildContextBucket({ mode: "idle_at_desk", app: "dolphin", hour: 9 });

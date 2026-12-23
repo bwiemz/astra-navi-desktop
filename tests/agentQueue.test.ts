@@ -62,19 +62,22 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
 
     // Finish j1 -> j4 (highest priority) should run before j3!
     resolvers.get("j1")?.();
-    await new Promise((r) => setTimeout(r, 30));
-    expect((await queue.get("j1"))?.state).toBe("done");
-    expect((await queue.get("j4"))?.state).toBe("running");
+    await vi.waitFor(async () => {
+      expect((await queue.get("j1"))?.state).toBe("done");
+      expect((await queue.get("j4"))?.state).toBe("running");
+    });
     expect((await queue.get("j3"))?.state).toBe("queued");
     expect(order).toEqual(["j1", "j2", "j4"]);
 
     resolvers.get("j2")?.();
     resolvers.get("j4")?.();
-    await new Promise((r) => setTimeout(r, 30));
+    await vi.waitFor(() => {
+      expect(resolvers.has("j3")).toBe(true);
+    });
     resolvers.get("j3")?.();
-    await new Promise((r) => setTimeout(r, 30));
-
-    expect((await queue.get("j3"))?.state).toBe("done");
+    await vi.waitFor(async () => {
+      expect((await queue.get("j3"))?.state).toBe("done");
+    });
   });
 
   it("rejects invalid job specs and enforces pause/resume/cancel state transitions", async () => {
@@ -287,12 +290,11 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
 
     await workspaces.takeover(wsA.id);
     releaseJ1?.();
-    await new Promise((r) => setTimeout(r, 40));
-
-    // j1 & j2 must both be in takeover; j3 on ws-b must run & finish unstarved!
-    expect((await queue.get("j1"))?.state).toBe("takeover");
-    expect((await queue.get("j2"))?.state).toBe("takeover");
-    expect((await queue.get("j3"))?.state).toBe("done");
+    await vi.waitFor(async () => {
+      expect((await queue.get("j1"))?.state).toBe("takeover");
+      expect((await queue.get("j2"))?.state).toBe("takeover");
+      expect((await queue.get("j3"))?.state).toBe("done");
+    });
     expect(started).toEqual(["j1", "j3"]);
 
     // Newly enqueued j4 on ws-a during takeover must NOT start
@@ -311,10 +313,11 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
 
     // Handback resumes and completes j1, j2, j4
     await workspaces.handback(wsA.id);
-    await new Promise((r) => setTimeout(r, 60));
-    expect((await queue.get("j1"))?.state).toBe("done");
-    expect((await queue.get("j2"))?.state).toBe("done");
-    expect((await queue.get("j4"))?.state).toBe("done");
+    await vi.waitFor(async () => {
+      expect((await queue.get("j1"))?.state).toBe("done");
+      expect((await queue.get("j2"))?.state).toBe("done");
+      expect((await queue.get("j4"))?.state).toBe("done");
+    });
   });
 
   it("pumps jobs moved to queued via resume() during user_takeover when handback() fires without takeover jobs", async () => {
@@ -353,10 +356,11 @@ describe("F3.3 Concurrent Agent Queue & Subsystem RPC", () => {
     expect((await queue.get(job.id))?.state).toBe("queued");
 
     await workspaces.handback(wsA.id);
-    await new Promise((r) => setTimeout(r, 50));
-    expect(ran).toBe(true);
-    const done = await queue.get(job.id);
-    expect(done?.state).toBe("done");
-    expect(done?.output).toBe("approved-ok");
+    await vi.waitFor(async () => {
+      expect(ran).toBe(true);
+      const done = await queue.get(job.id);
+      expect(done?.state).toBe("done");
+      expect(done?.output).toBe("approved-ok");
+    });
   });
 });

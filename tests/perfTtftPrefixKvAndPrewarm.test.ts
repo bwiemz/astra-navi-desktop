@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { Brain } from "../src/core/brain.ts";
 import {
   buildBrainSlot0PrewarmSpecHelper,
@@ -556,15 +556,16 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
 
     // Boot triggers non-blocking slot-0 prewarm + /tokenize warmup automatically
     await backend.ensureStarted();
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.waitFor(() => {
+      expect(seenCompletions.length).toBe(1);
+      expect(seenTokenize).toHaveLength(FIRST_PERSON_WORDS.length);
+      expect(backend.getLastPrewarmedPrefixFingerprint()).toMatch(/^[0-9a-f]{16}$/);
+    });
 
-    expect(seenCompletions.length).toBe(1);
     expect(seenCompletions[0]?.["id_slot"]).toBe(CHAT_SLOT_ID);
     expect(seenCompletions[0]?.["cache_prompt"]).toBe(true);
     expect(seenCompletions[0]?.["max_tokens"]).toBe(1);
     expect(seenCompletions[0]?.["chat_template_kwargs"]).toEqual({ enable_thinking: false });
-    expect(seenTokenize).toHaveLength(FIRST_PERSON_WORDS.length);
-    expect(backend.getLastPrewarmedPrefixFingerprint()).toMatch(/^[0-9a-f]{16}$/);
 
     // Repeat prewarm with identical prefix is deduplicated (`already-warm`, 0 extra HTTP requests)
     const second = await backend.prewarmSlot0Prefix(prewarmSpec);
@@ -595,8 +596,9 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
     backend.endActiveTurn("chat");
     expect(abortedResult.warmed).toBe(false);
     expect(abortedResult.skippedReason).toBe("aborted");
-    await new Promise((r) => setTimeout(r, 30));
-    expect(prewarmAbortedOnServer).toBe(true);
+    await vi.waitFor(() => {
+      expect(prewarmAbortedOnServer).toBe(true);
+    });
 
     // Also verify Brain.buildPrewarmPrefixSpec() wires cleanly with canonical core tools & 0 disk writes
     const brainDir = await makeTempDir("astra-t1-brain-prewarm-");

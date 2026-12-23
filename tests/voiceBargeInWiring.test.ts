@@ -68,8 +68,9 @@ describe("Voice Barge-In, AEC & Spatial Wiring (F7.1, F7.2, F7.4)", () => {
     const t0 = Date.now();
     speaker.push("First sentence playing now. Second sentence pre-synthesized.");
     speaker.end();
-    await new Promise((r) => setTimeout(r, 30));
-    expect(synthCount).toBe(2);
+    await vi.waitFor(() => {
+      expect(synthCount).toBe(2);
+    });
 
     // Interrupt 350ms after start -> still inside sentence 1 (0..1000ms), NOT sentence 2
     const report = speaker.interrupt(t0 + 350);
@@ -97,8 +98,9 @@ describe("Voice Barge-In, AEC & Spatial Wiring (F7.1, F7.2, F7.4)", () => {
 
     speaker.push("First sentence finished completely. Second sentence has not started yet.");
     speaker.end();
-    await new Promise((r) => setTimeout(r, 30));
-    expect(firstAudioAt).toBeGreaterThan(0);
+    await vi.waitFor(() => {
+      expect(firstAudioAt).toBeGreaterThan(0);
+    });
 
     // Interrupt at firstAudioAt + 1060ms: dead-center inside the 120ms breathing gap (1000ms..1120ms)
     const gapReport = speaker.interrupt(firstAudioAt + 1060);

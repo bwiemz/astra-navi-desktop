@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { RepairJournal } from "../src/core/selfRepair/journal.ts";
 import { RepairSupervisor } from "../src/core/selfRepair/supervisor.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
+import { listModuleTreeFilesSync } from "./helpers/readModuleTree.ts";
 
 const ROOT = process.cwd();
 const cleanups: (() => Promise<void>)[] = [];
@@ -183,21 +184,11 @@ describe("which production sites pass selfRepair", () => {
   });
 
   it("no other daemon in the CLI or the app", () => {
-    const sites = (file: string): number => {
-      const siblingDir = join(ROOT, file.replace(/\.ts$/, ""));
-      const files = [
-        file,
-        ...(existsSync(siblingDir)
-          ? readdirSync(siblingDir)
-              .filter((name) => name.endsWith(".ts"))
-              .map((name) => `${file.replace(/\.ts$/, "")}/${name}`)
-          : []),
-      ];
-      return files.reduce(
+    const sites = (file: string): number =>
+      listModuleTreeFilesSync(ROOT, file).reduce(
         (sum, rel) => sum + (readFileSync(join(ROOT, rel), "utf8").match(/selfRepair:\s*\{/g)?.length ?? 0),
         0,
       );
-    };
     expect(sites("src/cli/index.ts")).toBe(1);
     expect(sites("src/main/index.ts")).toBe(1);
   });

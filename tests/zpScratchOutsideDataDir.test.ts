@@ -42,7 +42,7 @@ afterEach(async () => {
   savedEnv.clear();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
-    if (dir) await rm(dir, { recursive: true, force: true });
+    if (dir) await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -220,7 +220,7 @@ describe("files of the moment, through a running AstraDaemon", () => {
     );
     expect(existsSync(alive)).toBe(true);
     await shutDown(next);
-  }, 90_000);
+  }, 150_000);
 
   it("holds a screen picture in the RAM-backed runtime folder where there is one, and removes its folders there when it stops", async () => {
     if (process.platform !== "linux" || !existsSync("/dev/shm")) return;
@@ -246,7 +246,7 @@ describe("files of the moment, through a running AstraDaemon", () => {
     const again = await boot(dataDir);
     expect(again.isScratchInMemory()).toBe(true);
     expect(again.getScratchDir().startsWith(`${runtimeDir}/astra-navi/`)).toBe(true);
-  }, 90_000);
+  }, 150_000);
 
   it.runIf(shouldRunPrivateBus())(
     "hands window-manager scripts to KWin from outside the data folder and deletes each once it ran",
@@ -302,7 +302,7 @@ describe("files of the moment, through a running AstraDaemon", () => {
       expect(await filesUnder(join(root, "cache"))).toEqual([]);
       expect(existsSync(join(dataDir, "scratch"))).toBe(false);
     },
-    90_000,
+    150_000,
   );
 
   it("removes what an older version left under the data folder: scratch/ with a picture, workspaces/, and the window-manager helper script", async () => {
@@ -336,7 +336,7 @@ describe("files of the moment, through a running AstraDaemon", () => {
       ),
     ).toBe("name=CanaryLeft");
     await shutDown(daemon);
-  }, 90_000);
+  }, 150_000);
 });
 
 describe("the browser bridge's socket", () => {

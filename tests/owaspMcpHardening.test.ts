@@ -2,7 +2,7 @@ import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   evaluateMcpToolVerdict,
   HttpMcpTransport,
@@ -411,11 +411,18 @@ describe("OWASP MCP Top 10 (2026) Hardening", () => {
       const init = await client.initialize();
       expect(init.serverInfo?.name).toBe("OK");
       await client.listTools();
-      // Give child process a tick to persist the client's -32601 rejection reply.
-      await new Promise((r) => setTimeout(r, 80));
-      expect(client.rejectedServerRequests.length).toBeGreaterThanOrEqual(1);
+      // Wait for the child process to persist the client's -32601 rejection reply.
+      let replyRaw = "";
+      await vi.waitFor(
+        async () => {
+          expect(client.rejectedServerRequests.length).toBeGreaterThanOrEqual(1);
+          replyRaw = await readFile(samplingLog, "utf8");
+          expect(replyRaw.trim().length).toBeGreaterThan(0);
+        },
+        { timeout: 5_000 },
+      );
       expect(client.rejectedServerRequests[0]?.method).toBe("sampling/createMessage");
-      const reply = JSON.parse(await readFile(samplingLog, "utf8")) as {
+      const reply = JSON.parse(replyRaw) as {
         id: number;
         error: { code: number; message: string };
       };

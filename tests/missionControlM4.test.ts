@@ -473,12 +473,12 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
 
     pauseBtn?.listeners.get("click")?.forEach((fn) => fn({}));
     runBtn?.listeners.get("click")?.forEach((fn) => fn({}));
-    await new Promise((r) => setTimeout(r, 20));
-
-    expect(onActionCalls).toEqual([
-      { id: "q-wb", action: "queue:pause" },
-      { id: "wf-wb", action: "workflow:run" },
-    ]);
+    await vi.waitFor(() => {
+      expect(onActionCalls).toEqual([
+        { id: "q-wb", action: "queue:pause" },
+        { id: "wf-wb", action: "workflow:run" },
+      ]);
+    });
     // Must not double-dispatch to actMission when onAction callback is supplied
     expect(actMissionSpy).not.toHaveBeenCalled();
   });

@@ -17,6 +17,7 @@ import { buildSystemPrompt } from "../src/core/persona.ts";
 import { describeGameMode } from "../src/core/selfCheck.ts";
 import { createShipTools } from "../src/core/shipTools.ts";
 import { expectMode } from "./helpers/posixModes.ts";
+import { readModuleTree } from "./helpers/readModuleTree.ts";
 
 const CIV = "Sid Meier's Civilization VII";
 
@@ -677,7 +678,9 @@ describe("the setting for staying quiet in games", () => {
   });
 
   it('is what the app\'s answer to "in a game?" follows, and her brain is left asleep for a notice', async () => {
-    const main = await readFile(join(import.meta.dirname, "..", "src/main/index.ts"), "utf8");
+    const root = join(import.meta.dirname, "..");
+    const main = await readFile(join(root, "src/main/index.ts"), "utf8");
+    const mainTree = await readModuleTree(root, "src/main/index.ts");
     expect(main).toContain(
       "inGame: () => (config.value.quietInGames ? (gameWatch?.current()?.game ?? null) : null),",
     );
@@ -687,7 +690,7 @@ describe("the setting for staying quiet in games", () => {
     // What is shown without her is cut short and cleaned first, whatever it is.
     const notice = main.slice(main.indexOf("function showNotice("));
     expect(notice.slice(0, notice.indexOf("\n}\n"))).toContain("const message = excerpt(text);");
-    expect(main).not.toMatch(/new Notification\(\{[^}]*body: text/);
+    expect(mainTree).not.toMatch(/new Notification\(\{[^}]*body: text/);
   });
 });
 
@@ -705,8 +708,8 @@ describe("whether a game is running, asked of a watch that may not be there", ()
   });
 
   it("is what the desktop app's voice is told", async () => {
-    const main = await readFile(join(import.meta.dirname, "..", "src", "main", "index.ts"), "utf8");
-    expect(main).toContain("isGameModeActive: () => isGameRunning(daemon?.getGameWatch()),");
-    expect(main).not.toMatch(/getGameWatch\(\)\?\.current\(\) !== null/);
+    const mainTree = await readModuleTree(join(import.meta.dirname, ".."), "src/main/index.ts");
+    expect(mainTree).toContain("isGameModeActive: () => isGameRunning(daemon?.getGameWatch()),");
+    expect(mainTree).not.toMatch(/getGameWatch\(\)\?\.current\(\) !== null/);
   });
 });

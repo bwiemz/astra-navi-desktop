@@ -1022,8 +1022,9 @@ describe("PR 1 — Tiled Visual Change Detection & Foreground Co-Working Session
     await controller.evaluateFrame(makeSolidFrame(0, { atMs: 1000 }));
     const samplePending = controller.sampleOnce();
     const evalPending = controller.evaluateFrame(changed);
-    await new Promise((r) => setTimeout(r, 15));
-    expect(seenSignals.length).toBe(2);
+    await vi.waitFor(() => {
+      expect(seenSignals.length).toBe(2);
+    });
     controller.stopSession("abort-both");
     expect(seenSignals[0]?.aborted).toBe(true);
     expect(seenSignals[1]?.aborted).toBe(true);

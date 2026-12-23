@@ -12,6 +12,7 @@ import {
 import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
 import { Speaker } from "../src/core/voice/speaker.ts";
 import { programShown } from "../src/main/shown.ts";
+import { readModuleTree } from "./helpers/readModuleTree.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const source = (path: string): Promise<string> => readFile(join(ROOT, path), "utf8");
@@ -84,7 +85,7 @@ describe("the two switches, from the settings page to the engine", () => {
 
   it("are shown, saved and acted on", async () => {
     const [main, settingsIpc] = await Promise.all([
-      source("src/main/index.ts"),
+      readModuleTree(ROOT, "src/main/index.ts"),
       source("src/main/settingsIpc.ts"),
     ]);
     expect(settingsIpc).toContain("yieldToGames: config.value.yieldToGames,");
