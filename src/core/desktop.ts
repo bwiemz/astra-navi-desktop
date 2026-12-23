@@ -408,6 +408,7 @@ export interface XpropRootInfo {
   desktopHeight: number;
   activeWindowId: string | null;
   clientIds: string[];
+  hasStackingOrder: boolean;
 }
 
 export interface XpropWindowProps {
@@ -479,6 +480,7 @@ export function parseXpropRootIds(raw: string): XpropRootInfo {
     desktopHeight: desktopHeight > 0 ? desktopHeight : 1080,
     activeWindowId,
     clientIds: stackingIds.length > 0 ? stackingIds : clientListIds,
+    hasStackingOrder: stackingIds.length > 0,
   };
 }
 
@@ -681,7 +683,6 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "from gi.repository import Atspi",
   "desktop = Atspi.get_desktop(0)",
   "windows = []",
-  "order = 0",
   "for i in range(desktop.get_child_count()):",
   "    app = desktop.get_child_at_index(i)",
   "    if not app:",
@@ -710,7 +711,6 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "                    x, y, w, h = int(ext.x), int(ext.y), int(ext.width), int(ext.height)",
   "        except Exception:",
   "            pass",
-  "        order += 1",
   "        windows.append({",
   "            'id': f'atspi:{pid}:{j}',",
   "            'title': (win.get_name() or '')[:160],",
@@ -720,7 +720,6 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "            'pid': pid,",
   "            'fullScreen': False,",
   "            'dialog': role == 'dialog',",
-  "            'order': order,",
   "            'x': x, 'y': y, 'width': w, 'height': h,",
   "        })",
   "print(json.dumps({'windows': windows, 'width': 1920, 'height': 1080}))",
@@ -795,14 +794,14 @@ export function parseHyprlandClientsJson(
       pid: typeof c["pid"] === "number" ? c["pid"] : -1,
       fullScreen: c["fullscreen"] === true || c["fullscreen"] === 1 || c["fullscreen"] === 2,
       dialog: c["floating"] === true && Boolean(c["transient"]),
-      order: Math.max(0, 1000 - focusId),
       x: typeof at[0] === "number" ? at[0] : 0,
       y: typeof at[1] === "number" ? at[1] : 0,
       width: w,
       height: h,
     });
   }
-  return { windows, width, height };
+  // Hyprland exposes focusHistoryID, not visual z-order (floating windows sit above focused tiled windows).
+  return { windows, width, height, stackingOrderReliable: false };
 }
 
 /** Parses `swaymsg -t get_tree` + optional `swaymsg -t get_outputs` into `DesktopLayout`. */
@@ -874,7 +873,6 @@ export function parseSwayTreeJson(treeJson: string, outputsJson?: string): Deskt
           pid,
           fullScreen: n["fullscreen_mode"] === 1,
           dialog: n["window_role"] === "dialog" || type === "floating_con",
-          order,
           x: typeof rect["x"] === "number" ? rect["x"] : 0,
           y: typeof rect["y"] === "number" ? rect["y"] : 0,
           width: w,
@@ -890,7 +888,7 @@ export function parseSwayTreeJson(treeJson: string, outputsJson?: string): Deskt
     }
   };
   visit(root);
-  return { windows, width, height };
+  return { windows, width, height, stackingOrderReliable: false };
 }
 
 /** Parses AT-SPI2 JSON layout output produced by `PYTHON_ATSPI_LAYOUT_SCRIPT`. */
@@ -906,8 +904,13 @@ export function parseAtspiWindowsJson(rawJson: string): DesktopLayout {
   const height =
     typeof parsed["height"] === "number" && parsed["height"] > 0 ? parsed["height"] : 1080;
   const rawList = Array.isArray(parsed["windows"]) ? parsed["windows"] : [];
-  const windows = rawList.filter(isDetail);
-  return { windows, width, height };
+  // AT-SPI2 reports application/window registration order, not compositor stacking order.
+  const windows = rawList.filter(isDetail).map((win) => {
+    const { order: _unreliableOrder, ...rest } = win;
+    void _unreliableOrder;
+    return rest;
+  });
+  return { windows, width, height, stackingOrderReliable: false };
 }
 
 async function x11DesktopLayout(runner: DesktopRunner): Promise<DesktopLayout> {
@@ -980,7 +983,7 @@ async function x11DesktopLayout(runner: DesktopRunner): Promise<DesktopLayout> {
       pid: props.pid,
       fullScreen: props.fullScreen,
       dialog: props.dialog,
-      order: idx,
+      ...(rootInfo.hasStackingOrder ? { order: idx } : {}),
       x: rect.x,
       y: rect.y,
       width: rect.width,
@@ -992,6 +995,7 @@ async function x11DesktopLayout(runner: DesktopRunner): Promise<DesktopLayout> {
     windows,
     width: rootInfo.desktopWidth,
     height: rootInfo.desktopHeight,
+    stackingOrderReliable: rootInfo.hasStackingOrder,
   };
 }
 
@@ -1290,6 +1294,13 @@ export interface DesktopLayout {
   /** Optional virtual-desktop origin (may be negative on multi-monitor setups; defaults to 0). */
   originX?: number;
   originY?: number;
+  /**
+   * True when `WindowDetail.order` reflects true compositor visual stacking order (e.g. KWin
+   * `stackingOrder`, X11 `_NET_CLIENT_LIST_STACKING`, Win32 Z-order, macOS CGWindowList).
+   * False on backends whose ordering is focus history or registration list order (Hyprland,
+   * GNOME/AT-SPI2, Sway, X11 `_NET_CLIENT_LIST` fallback).
+   */
+  stackingOrderReliable?: boolean;
 }
 
 /** Converts desktop pixel coordinates to normalized `[0..1]` virtual-desktop coordinates, honoring multi-monitor origins. */
@@ -1376,7 +1387,7 @@ export async function desktopLayout(
       const height = typeof answer?.["height"] === "number" ? answer["height"] : 0;
       if (width <= 0 || height <= 0)
         throw new Error("The window manager did not say how big the desktop is.");
-      return { windows, width, height };
+      return { windows, width, height, stackingOrderReliable: true };
     } catch (kwinErr) {
       if (!isKwinUnavailableError(kwinErr)) throw kwinErr;
       const fb = fallbackAfterKwin(env);

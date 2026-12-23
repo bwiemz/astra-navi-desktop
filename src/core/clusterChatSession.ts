@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
 import { canonicalJson } from "./clusterFailover.ts";
+import { isReadOnlyClusterToolCall } from "./clusterFailoverRouter.ts";
 import { fitWireMessagesToContext } from "./contextFit.ts";
 import { stripMemoriesForCloud, stripNotesForCloud, type ModelRouter } from "./modelRouter.ts";
 import type {
@@ -205,10 +206,12 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
                   params && typeof params === "object" && !Array.isArray(params)
                     ? (params as Record<string, unknown>)
                     : {};
-                const key = `${toolName}:${canonicalJson(argsObj)}`;
-                const prev = priorCompletedByKey.get(key);
-                if (prev !== undefined) {
-                  return `[Already executed earlier in this turn — skipped duplicate call] ${prev}`;
+                if (anyFailedOver && !isReadOnlyClusterToolCall(toolName, argsObj)) {
+                  const key = `${toolName}:${canonicalJson(argsObj)}`;
+                  const prev = priorCompletedByKey.get(key);
+                  if (prev !== undefined) {
+                    return `[Already executed earlier in this turn — skipped duplicate call] ${prev}`;
+                  }
                 }
                 return fn.handler(params as never);
               },
@@ -381,10 +384,12 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
               args: argsObj,
               resultText: exec.resultText,
             });
-            priorCompletedByKey.set(
-              `${exec.realName}:${canonicalJson(argsObj)}`,
-              exec.resultText,
-            );
+            if (!isReadOnlyClusterToolCall(exec.realName, argsObj)) {
+              priorCompletedByKey.set(
+                `${exec.realName}:${canonicalJson(argsObj)}`,
+                exec.resultText,
+              );
+            }
             workingMessages.push({
               role: "tool",
               toolCallId: exec.call.id,

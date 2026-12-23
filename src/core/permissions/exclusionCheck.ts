@@ -62,7 +62,38 @@ const PATH_FIELD_NAMES = new Set([
 
 const INLINE_SCRIPT_STRING_RE = /(["'])([^"'\\\r\n]{1,320})\1/g;
 const REDIR_SPLIT_RE = /(?:^\d*>>?|^\d*<>?|^\d*<&|^\d*>&|^\d*<<<?)/;
-const NETWORK_CLI_VERBS = new Set(["curl", "wget", "http", "https", "lynx", "w3m", "fetch", "aria2c"]);
+const NETWORK_CLI_VERBS = new Set([
+  "curl",
+  "wget",
+  "http",
+  "https",
+  "lynx",
+  "w3m",
+  "fetch",
+  "aria2c",
+  "open",
+  "xdg-open",
+  "start",
+  "firefox",
+  "chromium",
+  "chrome",
+  "google-chrome",
+  "brave",
+  "safari",
+]);
+const SCRIPT_NETWORK_CLI_VERBS = new Set([
+  "python",
+  "python3",
+  "node",
+  "deno",
+  "bun",
+  "ruby",
+  "perl",
+  "php",
+  "powershell",
+  "pwsh",
+]);
+const URL_LIST_FIELD_NAMES = new Set(["urls", "links", "origins", "sites", "domains", "endpoints"]);
 const FS_CLI_VERBS = new Set([
   "ls", "dir", "find", "fd", "tree", "du", "grep", "rg", "ag", "ack",
   "tar", "zip", "7z", "cp", "mv", "rm", "rsync", "scp", "stat", "file",
@@ -141,13 +172,15 @@ function collectCommandRefs(
   const pushCandidateToken = (
     tok: string,
     isNetworkVerb: boolean,
+    isScriptNetworkVerb: boolean,
     isFsVerb: boolean,
     isVerbToken = false,
   ): void => {
     const trimmed = tok.trim();
     if (!trimmed) return;
+    const mayReachUrl = isNetworkVerb || isScriptNetworkVerb;
     if (isUrlLike(trimmed)) {
-      urls.add(trimmed);
+      if (mayReachUrl) urls.add(trimmed);
       return;
     }
     if (trimmed.startsWith("file:")) {
@@ -157,7 +190,7 @@ function collectCommandRefs(
     const eqIdx = trimmed.indexOf("=");
     if (trimmed.startsWith("-") && eqIdx > 0) {
       const rhs = trimmed.slice(eqIdx + 1).trim();
-      if (rhs) pushCandidateToken(rhs, isNetworkVerb, isFsVerb);
+      if (rhs) pushCandidateToken(rhs, isNetworkVerb, isScriptNetworkVerb, isFsVerb);
       return;
     }
     if (trimmed.startsWith("-")) return;
@@ -172,7 +205,7 @@ function collectCommandRefs(
         const inner = m[2]?.trim() ?? "";
         if (!inner) continue;
         if (isUrlLike(inner)) {
-          urls.add(inner);
+          if (mayReachUrl) urls.add(inner);
         } else if (inner.startsWith("file:") || /[\\/]/.test(inner) || inner.includes(".")) {
           paths.add(inner);
         }
@@ -180,7 +213,7 @@ function collectCommandRefs(
     }
     for (const part of stripRedirectionOperators(trimmed)) {
       if (isUrlLike(part)) {
-        urls.add(part);
+        if (mayReachUrl) urls.add(part);
       } else if (part.startsWith("file:")) {
         paths.add(part);
       } else if (!part.startsWith("-")) {
@@ -195,6 +228,7 @@ function collectCommandRefs(
     if (tokens.length === 0) continue;
     const first = (tokens[0]?.value ?? "").replace(/^.*[\\/]/, "").toLowerCase();
     const isNetworkVerb = NETWORK_CLI_VERBS.has(first);
+    const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(first);
     const isFsVerb = FS_CLI_VERBS.has(first);
     if (first === "cd" || first === "pushd") {
       const dest = tokens.slice(1).find((t) => t.value && !t.value.startsWith("-"))?.value;
@@ -207,11 +241,13 @@ function collectCommandRefs(
       }
     }
     tokens.forEach((tok, idx) => {
-      pushCandidateToken(tok.value, isNetworkVerb, isFsVerb, idx === 0);
+      pushCandidateToken(tok.value, isNetworkVerb, isScriptNetworkVerb, isFsVerb, idx === 0);
     });
-    // Also catch bare `open('taxes/2026.txt')`, `Path('taxes', '2026.txt')`, or `cat<taxes/2026.txt`.
-    for (const m of rawSeg.matchAll(/https?:\/\/[^\s<>"')\]]+/gi)) {
-      if (m[0]) urls.add(m[0]);
+    // Only treat URLs inside shell segments as outbound targets for actual network/browser/script commands.
+    if (isNetworkVerb || isScriptNetworkVerb) {
+      for (const m of rawSeg.matchAll(/https?:\/\/[^\s<>"')\]]+/gi)) {
+        if (m[0]) urls.add(m[0]);
+      }
     }
     INLINE_SCRIPT_STRING_RE.lastIndex = 0;
     let litMatch: RegExpExecArray | null;
@@ -220,8 +256,9 @@ function collectCommandRefs(
       const inner = litMatch[2]?.trim() ?? "";
       if (!inner) continue;
       inlineLiterals.push(inner);
-      if (isUrlLike(inner)) urls.add(inner);
-      else if (inner.startsWith("file:") || /[\\/]/.test(inner) || inner.includes(".")) {
+      if (isUrlLike(inner)) {
+        if (isNetworkVerb || isScriptNetworkVerb) urls.add(inner);
+      } else if (inner.startsWith("file:") || /[\\/]/.test(inner) || inner.includes(".")) {
         paths.add(inner);
       }
     }
@@ -250,9 +287,10 @@ function collectCommandRefs(
   for (const list of extractUnwrappedTokenLists(command)) {
     const verb = (list[0]?.value ?? "").replace(/^.*[\\/]/, "").toLowerCase();
     const isNetworkVerb = NETWORK_CLI_VERBS.has(verb);
+    const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(verb);
     const isFsVerb = FS_CLI_VERBS.has(verb);
     for (const tok of list.slice(1)) {
-      pushCandidateToken(tok.value, isNetworkVerb, isFsVerb);
+      pushCandidateToken(tok.value, isNetworkVerb, isScriptNetworkVerb, isFsVerb);
     }
   }
 
@@ -285,11 +323,8 @@ function collectInputUrlsAndPaths(
 ): void {
   if (depth > 8 || input === null || input === undefined) return;
   if (typeof input === "string") {
-    const trimmed = input.trim();
-    if (isUrlLike(trimmed)) urls.add(trimmed);
-    for (const m of trimmed.matchAll(/https?:\/\/[^\s<>"')\]]+/gi)) {
-      if (m[0]) urls.add(m[0]);
-    }
+    // Only collect URLs from explicit URL/address fields and network commands (never scan
+    // arbitrary document content such as README markdown with a PayPal donate link).
     return;
   }
   if (Array.isArray(input)) {
@@ -309,8 +344,14 @@ function collectInputUrlsAndPaths(
         urls.add(trimmed);
       } else if (PATH_FIELD_NAMES.has(lower) || lower === "target") {
         paths.add(trimmed);
-      } else {
-        collectInputUrlsAndPaths(trimmed, urls, paths, depth + 1);
+      }
+    } else if (URL_LIST_FIELD_NAMES.has(lower) && Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === "string" && item.trim()) {
+          const t = item.trim();
+          if (/^file:/i.test(t)) paths.add(t);
+          else urls.add(t);
+        }
       }
     } else if (lower === "files" && Array.isArray(val)) {
       for (const item of val) {

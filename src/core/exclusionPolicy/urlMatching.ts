@@ -18,6 +18,7 @@ export interface UrlMatchDeps {
   readonly rules: readonly ExclusionRule[];
   readonly urlRegExpsFor: (glob: string) => RegExp[];
   readonly matchesPath: (rawPath: string) => boolean;
+  readonly includeLockedBanking?: boolean;
 }
 
 export function matchesExcludedUrl(rawUrl: string, deps: UrlMatchDeps): boolean {
@@ -317,11 +318,17 @@ export function matchesExcludedUrl(rawUrl: string, deps: UrlMatchDeps): boolean 
       collectUrlForms(`//${normalizedInput.slice(labelSchemeMatch[0].length)}`);
     }
 
-    for (const hostLower of hostCandidates) {
-      if (isBankingHostname(hostLower)) return true;
+    if (deps.includeLockedBanking !== false) {
+      for (const hostLower of hostCandidates) {
+        if (isBankingHostname(hostLower)) return true;
+      }
     }
 
     for (const rule of deps.rules) {
+      // Locked banking domains are already evaluated by `isBankingHostname` above so public
+      // developer/docs subdomains (e.g. `developer.paypal.com`) stay exempt while explicit
+      // user-defined rules still match every subdomain.
+      if (rule.locked && rule.id === "locked-default-banking-sites") continue;
       for (const pat of rule.urls) {
         const cleanPat = trimTrailing(pat.trim().toLowerCase(), ".");
         if (

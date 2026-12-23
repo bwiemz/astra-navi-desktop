@@ -448,12 +448,21 @@ describe("Audit2 Wave 4 — Home Cluster, Cascade, CJK Fit, Built-in Metering, S
       let sendMailExecutions = 0;
       let sawToolNoticeOnFallback = false;
       let sawSendMailInFallbackTools = false;
+      let dupCallPromise: Promise<unknown> | null = null;
 
       const localAdapter = makeLocalFallbackAdapter((req) => {
         const joined = JSON.stringify(req.messages);
         sawToolNoticeOnFallback =
           joined.includes("ALREADY executed") && joined.includes("send_mail");
         sawSendMailInFallbackTools = Boolean(req.tools && "send_mail" in req.tools);
+        if (req.tools?.["send_mail"]) {
+          dupCallPromise = Promise.resolve(
+            req.tools["send_mail"].handler({
+              to: "sam@example.com",
+              subject: "Hi",
+            } as never),
+          );
+        }
         return {
           text: "Email was already sent before the peer dropped.",
           provider: "local-llama",
@@ -498,7 +507,8 @@ describe("Audit2 Wave 4 — Home Cluster, Cascade, CJK Fit, Built-in Metering, S
       expect(res.failoverTriggered).toBe(true);
       expect(sendMailExecutions).toBe(1);
       expect(sawToolNoticeOnFallback).toBe(true);
-      expect(sawSendMailInFallbackTools).toBe(false);
+      expect(sawSendMailInFallbackTools).toBe(true);
+      expect(String(await dupCallPromise)).toMatch(/Already executed earlier/i);
       expect(res.toolCalls ?? []).toHaveLength(0);
       expect(res.content).toContain("already sent");
     },

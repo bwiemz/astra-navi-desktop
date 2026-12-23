@@ -252,13 +252,50 @@ export function isBankingWindowTitle(title: string): boolean {
   return Boolean(decoded && decoded !== clean && CANONICAL_BANKING_WINDOW_TITLE_RE.test(decoded));
 }
 
+/** Public developer, documentation, status, and help subdomains on payment/financial domains. */
+const PUBLIC_NON_BANKING_SUBDOMAIN_LABELS = new Set([
+  "developer",
+  "developers",
+  "docs",
+  "doc",
+  "api-docs",
+  "apidocs",
+  "status",
+  "support",
+  "help",
+  "community",
+  "blog",
+  "newsroom",
+  "about",
+  "careers",
+  "press",
+  "investor",
+  "investors",
+  "ir",
+]);
+
+function isPublicNonBankingSubdomainOf(host: string, bankingDomain: string): boolean {
+  if (!host.endsWith(`.${bankingDomain}`)) return false;
+  const prefix = host.slice(0, -(bankingDomain.length + 1));
+  if (!prefix) return false;
+  const labels = prefix.split(".").filter(Boolean);
+  if (labels.length === 0) return false;
+  const effective = labels[0] === "www" && labels.length > 1 ? labels.slice(1) : labels;
+  return (
+    effective.length > 0 &&
+    effective.every((label) => PUBLIC_NON_BANKING_SUBDOMAIN_LABELS.has(label))
+  );
+}
+
 export function isBankingHostname(rawHost: string): boolean {
   const host = trimTrailingDotsLocal(rawHost.trim().toLowerCase());
   if (!host) return false;
   if (CANONICAL_BANKING_HOST_LABEL_RE.test(host)) return true;
-  return CANONICAL_BANKING_DOMAINS.some(
-    (domain) => host === domain || host.endsWith(`.${domain}`),
-  );
+  return CANONICAL_BANKING_DOMAINS.some((domain) => {
+    if (host === domain) return true;
+    if (!host.endsWith(`.${domain}`)) return false;
+    return !isPublicNonBankingSubdomainOf(host, domain);
+  });
 }
 
 const HEX_BYTE_STICKY_RE = /%[0-9A-Fa-f]{2}/y;

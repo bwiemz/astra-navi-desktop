@@ -407,6 +407,7 @@ export class ExclusionPolicy {
         : this.customRules,
       urlRegExpsFor: (glob) => this.urlRegExpsFor(glob),
       matchesPath: (rawPath) => this.matchesPath(rawPath, includeLocked),
+      includeLockedBanking: includeLocked,
     });
   }
 
@@ -452,11 +453,26 @@ export class ExclusionPolicy {
 
   /** Scans arbitrary text (window titles, OCR, DOM, control values) for an excluded URL or domain. */
   findTextExcludedUrl(text: string): string | null {
+    return this.findTextExcludedUrlInternal(text, true);
+  }
+
+  /**
+   * Scans free-form screen/OCR/control text for URLs matching ONLY user-configured custom URL
+   * exclusion rules (never triggering locked banking defaults on incidental mentions in docs/pages).
+   */
+  findCustomTextExcludedUrl(text: string): string | null {
+    if (!this.customRules.some((r) => r.urls.length > 0)) return null;
+    return this.findTextExcludedUrlInternal(text, false);
+  }
+
+  private findTextExcludedUrlInternal(text: string, includeLocked: boolean): string | null {
     const clean = text.trim();
     if (!clean) return null;
+    const check = (url: string): boolean =>
+      includeLocked ? this.isExcluded({ url }) : this.isCustomExcluded({ url });
     for (const rawUrl of clean.match(/https?:\/\/[^\s<>"')\]]+/gi) ?? []) {
       const trimmed = stripTrailingRefPunctuation(rawUrl);
-      if (trimmed && this.isExcluded({ url: trimmed })) return trimmed;
+      if (trimmed && check(trimmed)) return trimmed;
     }
     const decoded = clean.includes("%") ? safePercentDecode(clean).trim() : "";
     const sources = decoded && decoded !== clean ? [clean, decoded] : [clean];
@@ -464,7 +480,7 @@ export class ExclusionPolicy {
       for (const { candidate, line, candStart, candEnd } of scanDomainCandidateMatches(src)) {
         if (isUrlUserinfoDomainMatch(line, candStart, candEnd)) continue;
         if (isEmailAddressDomainMatch(line, candStart, candidate)) continue;
-        if (this.isExcluded({ url: candidate })) return candidate;
+        if (check(candidate)) return candidate;
       }
     }
     return null;
