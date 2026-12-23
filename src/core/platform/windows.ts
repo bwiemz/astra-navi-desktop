@@ -79,6 +79,7 @@ export function parseWin32WindowsJson(raw: string): DesktopLayout {
     height,
     ...(originX !== undefined ? { originX } : {}),
     ...(originY !== undefined ? { originY } : {}),
+    stackingOrderReliable: windows.some((w) => typeof w.order === "number" && Number.isFinite(w.order)),
   };
 }
 

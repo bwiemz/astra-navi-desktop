@@ -166,6 +166,7 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
     const seenLocalToolNames: string[][] = [];
     let emailExecutions = 0;
 
+    let localDupResult = "";
     const localBridge = {
       createNativeSession: async (systemPrompt: string) => {
         const s = makeFakeSession("Email was already sent to Bob.", {
@@ -175,6 +176,14 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
           onPrompt: (text, opts) => {
             seenPrompts.push(text);
             seenLocalToolNames.push(Object.keys(opts?.functions ?? {}));
+            const fn = opts?.functions?.["send_email"];
+            if (fn) {
+              // Prove that even if local fallback attempts to replay the exact same side-effecting
+              // tool call with the same arguments, it is skipped without re-executing!
+              void Promise.resolve(fn.handler({ to: "bob@example.com" } as never)).then((r) => {
+                localDupResult = String(r);
+              });
+            }
           },
         });
         s.setChatHistory([{ type: "system", text: systemPrompt }]);
@@ -223,15 +232,8 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
             sock.end(
               `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(sse)}\r\nConnection: close\r\n\r\n${sse}`,
             );
-          } else if (requestIndex === 2) {
-            // Re-emit the exact same tool call on step 2 to prove session-level dedup blocks re-execution too.
-            const sse =
-              'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-email-dup","type":"function","function":{"name":"send_email","arguments":"{\\"to\\":\\"bob@example.com\\"}"}}]},"finish_reason":"tool_calls"}]}\n\ndata: [DONE]\n\n';
-            sock.end(
-              `HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${Buffer.byteLength(sse)}\r\nConnection: close\r\n\r\n${sse}`,
-            );
           } else {
-            // Drop socket abruptly on step 3 so failover routes to LocalLlamaAdapter!
+            // Drop socket abruptly on step 2 so failover routes to LocalLlamaAdapter!
             sock.destroy();
           }
         });
@@ -279,10 +281,13 @@ describe("TL3 Wave 1 — Cluster, Cascade, Constraints, CoW Sandbox, Masking, Wo
       },
     });
 
-    expect(requestIndex).toBe(3);
+    expect(requestIndex).toBe(2);
     expect(emailExecutions).toBe(1);
     expect(reply).toContain("already sent");
-    expect(seenLocalToolNames.at(-1) ?? []).not.toContain("send_email");
+    // Tool remains registered on local fallback (so different args / read-only tools still work),
+    // while exact same-args side-effecting replay is skipped without executing the handler.
+    expect(seenLocalToolNames.at(-1) ?? []).toContain("send_email");
+    expect(localDupResult).toMatch(/Already executed earlier/i);
     const lastHistory = seenHistories.at(-1) ?? [];
     const serialized = JSON.stringify(lastHistory);
     expect(serialized).toContain("send_email");
