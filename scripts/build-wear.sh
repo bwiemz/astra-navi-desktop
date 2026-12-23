@@ -163,27 +163,52 @@ with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     --modules="${out}/base.zip" \
     --output="${out}/unsigned.aab"
 
+  if [[ "${release_mode}" == "true" && -n "${ASTRA_NAVI_ANDROID_PLAY_KEYSTORE:-}" ]]; then
+    aab_key="${ASTRA_NAVI_ANDROID_PLAY_KEYSTORE}"
+    aab_pass_file="${ASTRA_NAVI_ANDROID_PLAY_PASS_FILE:-}"
+    aab_pass_env="${ASTRA_NAVI_ANDROID_PLAY_PASS:-}"
+    aab_alias="${ASTRA_NAVI_ANDROID_PLAY_ALIAS:-astranavi-release}"
+    if [[ ! -f "${aab_key}" ]]; then
+      echo "ASTRA_NAVI_ANDROID_PLAY_KEYSTORE does not exist: ${aab_key}" >&2
+      exit 1
+    fi
+    ensure_path_outside_repo "${aab_key}"
+    if [[ -n "${aab_pass_file}" && ! -f "${aab_pass_file}" ]]; then
+      echo "ASTRA_NAVI_ANDROID_PLAY_PASS_FILE does not exist: ${aab_pass_file}" >&2
+      exit 1
+    fi
+    if [[ -z "${aab_pass_file}" && -z "${aab_pass_env}" ]]; then
+      echo "ASTRA_NAVI_ANDROID_PLAY_KEYSTORE requires ASTRA_NAVI_ANDROID_PLAY_PASS_FILE or ASTRA_NAVI_ANDROID_PLAY_PASS." >&2
+      exit 1
+    fi
+    aab_pass_env_name="ASTRA_NAVI_ANDROID_PLAY_PASS"
+  else
+    aab_key="${key}"
+    aab_pass_file="${pass_file}"
+    aab_alias="${alias_name}"
+    aab_pass_env_name="ASTRA_NAVI_ANDROID_RELEASE_PASS"
+  fi
   if [[ "${release_mode}" == "true" ]]; then
-    if [[ -n "${pass_file}" ]]; then
-      key_info="$(keytool -list -v -keystore "${key}" -storetype PKCS12 -storepass:file "${pass_file}" -alias "${alias_name}" 2>/dev/null || true)"
+    if [[ -n "${aab_pass_file}" ]]; then
+      key_info="$(keytool -list -v -keystore "${aab_key}" -storetype PKCS12 -storepass:file "${aab_pass_file}" -alias "${aab_alias}" 2>/dev/null || true)"
     else
-      key_info="$(keytool -list -v -keystore "${key}" -storetype PKCS12 -storepass:env ASTRA_NAVI_ANDROID_RELEASE_PASS -alias "${alias_name}" 2>/dev/null || true)"
+      key_info="$(keytool -list -v -keystore "${aab_key}" -storetype PKCS12 -storepass:env "${aab_pass_env_name}" -alias "${aab_alias}" 2>/dev/null || true)"
     fi
     if ! printf '%s\n' "${key_info}" | grep -q "RSA key"; then
-      echo "Warning: Release keystore ${key} does not use an RSA key; Google Play App Signing requires an RSA >= 2048-bit upload key (recreate with --init-release-key)." >&2
+      echo "Warning: Play bundle keystore ${aab_key} does not use an RSA key; Google Play App Signing requires an RSA >= 2048-bit upload key (create a dedicated RSA key with --init-release-key and pass ASTRA_NAVI_ANDROID_PLAY_KEYSTORE to preserve an existing EC APK key)." >&2
     fi
   fi
   # Sign the App Bundle with Android's apksig V1SchemeSigner (matching Android Gradle Plugin's
   # FinalizeBundleTask: v1 JAR signing only, zero JDK 21 jarsigner PKCS#7 SignedAttributes).
-  if [[ -n "${pass_file}" ]]; then
-    "${bt}/apksigner" sign --ks "${key}" --ks-type PKCS12 --ks-key-alias "${alias_name}" \
-      --ks-pass "file:${pass_file}" --min-sdk-version 29 \
+  if [[ -n "${aab_pass_file}" ]]; then
+    "${bt}/apksigner" sign --ks "${aab_key}" --ks-type PKCS12 --ks-key-alias "${aab_alias}" \
+      --ks-pass "file:${aab_pass_file}" --min-sdk-version 29 \
       --v1-signing-enabled true --v2-signing-enabled false \
       --v3-signing-enabled false --v4-signing-enabled false \
       --out "${out}/astra-navi-wear.aab" "${out}/unsigned.aab"
   else
-    "${bt}/apksigner" sign --ks "${key}" --ks-type PKCS12 --ks-key-alias "${alias_name}" \
-      --ks-pass "env:ASTRA_NAVI_ANDROID_RELEASE_PASS" --min-sdk-version 29 \
+    "${bt}/apksigner" sign --ks "${aab_key}" --ks-type PKCS12 --ks-key-alias "${aab_alias}" \
+      --ks-pass "env:${aab_pass_env_name}" --min-sdk-version 29 \
       --v1-signing-enabled true --v2-signing-enabled false \
       --v3-signing-enabled false --v4-signing-enabled false \
       --out "${out}/astra-navi-wear.aab" "${out}/unsigned.aab"

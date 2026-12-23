@@ -99,6 +99,7 @@ import {
   instructStaleSession,
   openChatSession,
   prepareHistoryForNextUserTurn,
+  prependRecoveredLocalHistory,
   reasoningHistoryRule,
   setHistory,
   syncHistoryFromActiveSession,
@@ -1220,6 +1221,11 @@ export class LocalEngine {
 
   setHistory(items: ChatHistoryItem[]): void {
     setHistory(this.sessionHost(), items);
+  }
+
+  /** Prepends recovered disk history to local history only (never into an isolated off-machine session). */
+  prependRecoveredLocalHistory(items: readonly ChatHistoryItem[]): void {
+    prependRecoveredLocalHistory(this.sessionHost(), items);
   }
 
   /**

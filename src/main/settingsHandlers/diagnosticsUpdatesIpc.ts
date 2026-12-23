@@ -9,7 +9,6 @@ import {
 import { ordersFile, resolveBundledRoot } from "../../core/paths.ts";
 import { auditSecurityRules } from "../../core/ruleAudit.ts";
 import {
-  DEFAULT_SIGNED_MANIFEST_URL,
   DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
   UpdateFloorStore,
 } from "../../core/signedRuntimeManifest.ts";
@@ -144,7 +143,6 @@ export function registerDiagnosticsUpdatesIpc(ctx: DiagnosticsUpdatesIpcDeps): v
     const floorStore = enc ? new UpdateFloorStore({ encryptedStore: enc }) : undefined;
     const res = await checkSignedRuntimeUpdate({
       currentVersion: app.getVersion(),
-      manifestUrl: DEFAULT_SIGNED_MANIFEST_URL,
       trustedPublicKeysPem: DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
       ...(floorStore ? { floorStore } : {}),
     });
@@ -160,6 +158,11 @@ export function registerDiagnosticsUpdatesIpc(ctx: DiagnosticsUpdatesIpcDeps): v
   ipcMain.handle("settings:clear-safe-mode", async (event): Promise<SettingsView> => {
     assertSettingsWindow(event);
     await deps.clearSafeMode?.();
+    return settingsView();
+  });
+  ipcMain.handle("settings:dismiss-restore-mixed-state", async (event): Promise<SettingsView> => {
+    assertSettingsWindow(event);
+    await deps.dismissRestoreMixedStateWarning?.();
     return settingsView();
   });
 }

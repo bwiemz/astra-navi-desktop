@@ -438,6 +438,7 @@ export function isTurnTaintProvenance(value: unknown): value is TurnTaintProvena
   const rec = value as Record<string, unknown>;
   return (
     typeof rec["outsideText"] === "boolean" &&
+    (rec["externalOutsideText"] === undefined || typeof rec["externalOutsideText"] === "boolean") &&
     typeof rec["visualTaint"] === "boolean" &&
     (rec["visualTaintSource"] === undefined || typeof rec["visualTaintSource"] === "string") &&
     (rec["compactedSummary"] === undefined || typeof rec["compactedSummary"] === "boolean")

@@ -185,6 +185,7 @@ import {
   authorizeBrainOffMachine,
   clearBrainContextTaintWithExcision,
   forgetBrainLastTurn,
+  getBrainHistoryMutationVersion,
   getBrainTaintLineageSnapshot,
   holdBrainForWords,
   issueBrainSingleTargetDeclassification,
@@ -195,6 +196,7 @@ import {
   resetBrainNewConversation,
   saveBrainHistory,
   takeUpBrainCarryOnOffer,
+  waitForBrainPendingSave,
 } from "./brain/brainSessionAndHistory.ts";
 import { createSkillAndWorkflowToolsHelper } from "./brain/brainSkillDispatchHelpers.ts";
 import {
@@ -1749,7 +1751,10 @@ export class Brain implements BrainTurnRuntime {
         this.exchangeTaints = taints;
       },
       getReadOutsideText: () => this.readOutsideText,
+      getExternalOutsideText: () => this.externalOutsideText,
       getVisualTaint: () => this.visualTaint,
+      waitForPendingSave: () => waitForBrainPendingSave(this),
+      getHistoryMutationVersion: () => getBrainHistoryMutationVersion(this),
       saveHistory: () => this.saveHistory(),
     });
   }

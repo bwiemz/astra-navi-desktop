@@ -1325,6 +1325,7 @@ export interface SettingsBridge {
   exportSupportBundle(): Promise<SupportBundleResultView>;
   checkUpdates(): Promise<UpdateCheckResult>;
   clearSafeMode(): Promise<SettingsView>;
+  dismissRestoreMixedStateWarning(): Promise<SettingsView>;
   exportProfileBackup(input: { passphrase: string }): Promise<ProfileBackupActionResult>;
   importProfileBackup(input: { passphrase: string }): Promise<ProfileRestoreActionResult>;
   getEncryptionStatus(): Promise<EncryptionRecoveryStatusView>;

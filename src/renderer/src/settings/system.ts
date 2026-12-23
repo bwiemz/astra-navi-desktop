@@ -247,6 +247,23 @@ export function wireSystem(
       });
   });
 
+  const dismissMixedBtn = document.getElementById(
+    "dismiss-restore-mixed-state",
+  ) as HTMLButtonElement | null;
+  dismissMixedBtn?.addEventListener("click", () => {
+    dismissMixedBtn.disabled = true;
+    void bridge
+      .dismissRestoreMixedStateWarning()
+      .then((fresh) => {
+        onView(fresh);
+        stamp("Restore warning dismissed");
+      })
+      .catch(() => stamp("Could not dismiss restore warning.", true))
+      .finally(() => {
+        dismissMixedBtn.disabled = false;
+      });
+  });
+
   element<HTMLSelectElement>("windowMode").addEventListener("change", (event) => {
     void savePatch({
       windowMode: (event.currentTarget as HTMLSelectElement).value as SettingsView["windowMode"],

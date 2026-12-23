@@ -363,6 +363,8 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:export-support-bundle") as Promise<SupportBundleResultView>,
   checkUpdates: () => ipcRenderer.invoke("settings:check-updates") as Promise<UpdateCheckResult>,
   clearSafeMode: () => ipcRenderer.invoke("settings:clear-safe-mode") as Promise<SettingsView>,
+  dismissRestoreMixedStateWarning: () =>
+    ipcRenderer.invoke("settings:dismiss-restore-mixed-state") as Promise<SettingsView>,
   exportProfileBackup: (input) =>
     ipcRenderer.invoke("settings:export-profile", input) as Promise<ProfileBackupActionResult>,
   importProfileBackup: (input) =>

@@ -482,6 +482,9 @@ export async function resetBrainNewConversation(
   brain.instructionsDirty = false;
   brain.conversationsStarted += 1;
   markReplaceAfterTransient(brain, brain.conversationsStarted);
+  const recState = getRecoveryState(brain);
+  recState.pendingErasureTokenSets = [];
+  recState.historyMutationVersion += 1;
   brain.savedConversationLoad = Promise.resolve();
   brain.deps.engine.setHistory([]);
   if (options.keepLoaded) brain.deps.engine.renew();
@@ -561,6 +564,8 @@ interface HistoryRecoveryState {
   recoveredGeneration: number;
   replaceAfterTransientGeneration: number | null;
   activeDiskRead: { generation: number; promise: Promise<void> } | null;
+  historyMutationVersion: number;
+  pendingErasureTokenSets: string[][];
 }
 
 const recoveryStates = new WeakMap<BrainTurnRuntime, HistoryRecoveryState>();
@@ -572,10 +577,22 @@ function getRecoveryState(brain: BrainTurnRuntime): HistoryRecoveryState {
       recoveredGeneration: -1,
       replaceAfterTransientGeneration: null,
       activeDiskRead: null,
+      historyMutationVersion: 0,
+      pendingErasureTokenSets: [],
     };
     recoveryStates.set(brain, state);
   }
   return state;
+}
+
+/** Monotonic version incremented whenever recovered disk history or erasure mutates live history. */
+export function getBrainHistoryMutationVersion(brain: BrainTurnRuntime): number {
+  return getRecoveryState(brain).historyMutationVersion;
+}
+
+/** Waits for any in-flight history save (including transient-lock recovery) to settle. */
+export async function waitForBrainPendingSave(brain: BrainTurnRuntime): Promise<void> {
+  await brain.saveChain.catch(() => undefined);
 }
 
 function markReplaceAfterTransient(brain: BrainTurnRuntime, generation: number): void {
@@ -630,6 +647,7 @@ function alignTaintsForSave(
         if (existing) return existing;
         return {
           outsideText: brain.readOutsideText,
+          externalOutsideText: brain.externalOutsideText,
           visualTaint: brain.visualTaint !== null,
           ...(brain.visualTaint?.source ? { visualTaintSource: brain.visualTaint.source } : {}),
         };
@@ -641,46 +659,96 @@ function applyRecoveredDiskHistory(
   loaded: ParsedHistoryLoad,
   mergeWithLive: boolean,
 ): void {
-  const saved = trimOldResults(loaded.items, undefined, [...HISTORY_TRIM_MARKS]);
+  const state = getRecoveryState(brain);
+  let saved = trimOldResults(loaded.items, undefined, [...HISTORY_TRIM_MARKS]);
   const savedExchangeCount = splitHistoryExchanges(saved).exchanges.length;
   let diskTaints: TurnTaintProvenance[];
   if (savedExchangeCount === 0) {
     diskTaints = [];
   } else if (loaded.turnTaints !== null && loaded.turnTaints.length === savedExchangeCount) {
     diskTaints = loaded.turnTaints.map((t) => ({ ...t }));
-    if (loaded.turnTaints.some((t) => t.outsideText || t.visualTaint)) {
-      brain.readOutsideText = true;
-      brain.externalOutsideText = true;
-      brain.lanOwnerHandoffBlocked = true;
-    }
-    const lastVisual = [...loaded.turnTaints].reverse().find((t) => t.visualTaint);
-    if (lastVisual) {
-      brain.visualTaint = { source: lastVisual.visualTaintSource ?? "reloaded-screen" };
-    }
   } else {
     diskTaints = Array.from({ length: savedExchangeCount }, () => ({
       outsideText: true,
+      externalOutsideText: true,
       visualTaint: false,
     }));
+  }
+
+  // Apply any erasures that were requested while `conversation.enc` was transiently locked
+  // BEFORE merging recovered history back into live chat or persisting to disk.
+  if (state.pendingErasureTokenSets.length > 0 && saved.length > 0) {
+    for (const tokens of state.pendingErasureTokenSets) {
+      const matcher = compileErasureTokenMatcher(tokens);
+      if (matcher.tokens.length === 0) continue;
+      const purged = purgeMatchingExchangesFromList(saved, diskTaints, matcher);
+      if (purged.purgedCount > 0) {
+        saved = purged.keptHistory;
+        diskTaints = purged.keptTaints;
+      }
+    }
+  }
+
+  if (diskTaints.some((t) => t.outsideText || t.visualTaint)) {
     brain.readOutsideText = true;
-    brain.externalOutsideText = true;
     brain.lanOwnerHandoffBlocked = true;
+    // Preserve distinction between external untrusted text (web/MCP/visual) and local-only
+    // workspace reads (`externalOutsideText === false`); legacy v2 records without the field
+    // remain fail-closed (`externalOutsideText === undefined` -> true).
+    const hasExternalOrLegacyTaint = diskTaints.some(
+      (t) =>
+        t.visualTaint ||
+        t.externalOutsideText === true ||
+        (t.outsideText && t.externalOutsideText === undefined),
+    );
+    if (hasExternalOrLegacyTaint) {
+      brain.externalOutsideText = true;
+    } else if (!loaded.localOnly) {
+      // Saved taint came strictly from local workspace/read-only reads (no external/visual/local-only
+      // taint): rehydrate a clean local-read provenance record in ShadowIfc so read-only commands
+      // (`ls`, `git status`) stay auto-allowed across restarts while mutating/exfil calls still prompt.
+      brain.shadowIfc.recordToolResult("read_file", { path: "reloaded-workspace-history" }, "");
+    }
+  }
+  const lastVisual = [...diskTaints].reverse().find((t) => t.visualTaint);
+  if (lastVisual) {
+    brain.visualTaint = { source: lastVisual.visualTaintSource ?? "reloaded-screen" };
   }
 
   if (mergeWithLive) {
     const liveItems = brain.deps.engine.getHistory();
     if (liveItems.length > 0) {
       const liveTaints = alignTaintsForSave(brain, liveItems);
-      brain.deps.engine.setHistory([...saved, ...liveItems]);
+      // Keep recovered disk history strictly local when an isolated off-machine (cloud or
+      // Home Cluster) session is active so unconsented earlier turns are never sent off-PC.
+      if (typeof brain.deps.engine.prependRecoveredLocalHistory === "function") {
+        brain.deps.engine.prependRecoveredLocalHistory(saved);
+      } else {
+        brain.deps.engine.setHistory([...saved, ...liveItems]);
+      }
       brain.exchangeTaints = [...diskTaints, ...liveTaints];
+    } else if (
+      saved.length > 0 &&
+      typeof brain.deps.engine.prependRecoveredLocalHistory === "function"
+    ) {
+      brain.deps.engine.prependRecoveredLocalHistory(saved);
+      brain.exchangeTaints = diskTaints;
     } else {
       brain.deps.engine.setHistory(saved);
       brain.exchangeTaints = diskTaints;
     }
+  } else if (
+    saved.length > 0 &&
+    brain.deps.engine.getHistory().length === 0 &&
+    typeof brain.deps.engine.prependRecoveredLocalHistory === "function"
+  ) {
+    brain.deps.engine.prependRecoveredLocalHistory(saved);
+    brain.exchangeTaints = diskTaints;
   } else {
     brain.deps.engine.setHistory(saved);
     brain.exchangeTaints = diskTaints;
   }
+  state.historyMutationVersion += 1;
 
   const historyReadLocalOnly = saved.some(readLocalOnlyData);
   if (loaded.localOnly || historyReadLocalOnly) {
@@ -890,6 +958,7 @@ export async function purgeBrainConversationForErasure(
         if (brain.exchangeTaints.length > 0) {
           brain.exchangeTaints = liveRes.keptTaints;
         }
+        getRecoveryState(brain).historyMutationVersion += 1;
         brain.turnsBegun += 1;
         await brain.saveHistory();
       } else if (historyDoc.hasTransientReadFailure()) {
@@ -907,12 +976,23 @@ export async function purgeBrainConversationForErasure(
         diskText = await historyDoc.read();
       } catch (error) {
         if (isTransientSealedReadError(error) || error instanceof KeyUnavailableError) {
+          // Queue this erasure so when `conversation.enc` unlocks and merges back in,
+          // matching exchanges are stripped before reaching live history or disk.
+          getRecoveryState(brain).pendingErasureTokenSets.push([...matcher.tokens]);
           const liveResidual = previewBrainConversationErasure(brain, matchTokens).count;
-          return { executed: false, purgedCount: totalPurged, residualCount: liveResidual };
+          return {
+            executed: false,
+            purgedCount: totalPurged,
+            residualCount: Math.max(liveResidual, 1),
+          };
         }
         // Damaged file cannot be verified as clean.
         const liveResidual = previewBrainConversationErasure(brain, matchTokens).count;
-        return { executed: false, purgedCount: totalPurged, residualCount: liveResidual };
+        return {
+          executed: false,
+          purgedCount: totalPurged,
+          residualCount: Math.max(liveResidual, 1),
+        };
       }
 
       if (diskText === null) {
@@ -1046,6 +1126,7 @@ export function saveBrainHistory(
       }
       if (brain.conversationsStarted === startConversation) {
         state.recoveredGeneration = startConversation;
+        state.pendingErasureTokenSets = [];
       }
     })
     .catch((error: unknown) => console.warn("[brain] could not save the conversation:", error));

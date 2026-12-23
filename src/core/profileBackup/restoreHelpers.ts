@@ -545,8 +545,18 @@ export function readMixedRestoreWarningSyncImpl(
     const latest = failedJournals[0];
     if (latest) return parseFailedJournalWarning(backupsRoot, latest);
     if (names.includes(RESTORE_JOURNAL_FILE)) {
+      let startedAtIso = new Date(0).toISOString();
+      try {
+        const journalRaw = readFileSync(join(backupsRoot, RESTORE_JOURNAL_FILE), "utf8");
+        const parsed = JSON.parse(journalRaw) as Record<string, unknown>;
+        if (typeof parsed["startedAt"] === "string" && parsed["startedAt"].trim()) {
+          startedAtIso = parsed["startedAt"].trim();
+        }
+      } catch {
+        // Keep epoch fallback rather than fabricating "now" on every read.
+      }
       return sanitizeRestoreWarning({
-        detectedAt: new Date().toISOString(),
+        detectedAt: startedAtIso,
         reason:
           "A previous profile restore was interrupted and has not finished rolling back yet. Your profile may contain a mix of old and new files.",
         failedFiles: [],

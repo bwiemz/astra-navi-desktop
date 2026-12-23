@@ -357,7 +357,25 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
             });
 
         const verified = verifyErasureCascadeReceipt(result.receipt);
-        let residualSurfaces = 0;
+        const residualSurfaceSet = new Set<string>();
+        const incompleteSurfaces: string[] = [];
+        const checkLiveSurface = (
+          name: string,
+          report: { executed: boolean; residualCount: number } | undefined,
+        ): void => {
+          if (!report) return;
+          if (!report.executed) {
+            incompleteSurfaces.push(name);
+            residualSurfaceSet.add(name);
+          } else if (report.residualCount > 0) {
+            incompleteSurfaces.push(name);
+            residualSurfaceSet.add(name);
+          }
+        };
+        checkLiveSurface("conversation", result.receipt.surfaces.liveConversation);
+        checkLiveSurface("journal", result.receipt.surfaces.journal);
+        checkLiveSurface("companion_state", result.receipt.surfaces.companionState);
+
         const canaries = [...new Set([...matchTokens, ...targetIds])].map((token, idx) => ({
           id: `canary-${idx}`,
           token,
@@ -369,13 +387,19 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
             memoryStore: deps.getMemoryStore?.() ?? null,
             receiptStore,
           });
-          residualSurfaces = new Set(audit.leaks.map((l) => l.surface)).size;
+          for (const leak of audit.leaks) {
+            residualSurfaceSet.add(leak.surface);
+          }
         }
+        const residualSurfaces = residualSurfaceSet.size;
+        const complete = verified && residualSurfaces === 0 && incompleteSurfaces.length === 0;
 
         return {
           ok: true,
           receipt: result.receipt,
           verified,
+          complete,
+          incompleteSurfaces,
           residualSurfaces,
           totalSurfaces: 7,
         };
