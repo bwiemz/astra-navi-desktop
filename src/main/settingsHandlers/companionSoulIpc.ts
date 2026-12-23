@@ -817,7 +817,7 @@ export function registerCompanionSoulIpc(deps: CompanionSoulIpcDeps): void {
         recentHearing,
         firstTextMs,
         budgetStop,
-        vramUsedMb: toMb(govSnap?.allocatedVramBytes),
+        vramUsedMb: toMb(govSnap?.usedVramBytes ?? govSnap?.allocatedVramBytes),
         vramTotalMb: govSnap && govSnap.totalVramBytes > 0 ? toMb(govSnap.totalVramBytes) : null,
         cpuRamUsedMb: toMb(govSnap?.currentRssBytes),
         cpuRamCapMb: govSnap && govSnap.cpuRamCapBytes > 0 ? toMb(govSnap.cpuRamCapBytes) : null,

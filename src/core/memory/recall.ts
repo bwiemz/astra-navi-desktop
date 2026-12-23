@@ -863,7 +863,7 @@ const SNAPSHOT_SWITCH_RE =
 const SNAPSHOT_RELOCATED_TO_RE =
   /\b(?:relocated|moved)\s+to\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)|\bcurrently\s+lives?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
 
-const SNAPSHOT_PAST_LIVED_RE = /\blived\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
+const SNAPSHOT_LIVED_IN_RE = /\blive[ds]?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
 
 const SNAPSHOT_SUBJECT_STOP = new Set([
   "captain",
@@ -934,7 +934,7 @@ export function findSupersededSnapshotNoteIds(
         const older = candidates[j];
         if (!older || older.kind !== newer.kind || older.pinned === true) continue;
         if (!isSnapshotNoteStrictlyNewer(newer, older, insertionOrder)) continue;
-        const past = SNAPSHOT_PAST_LIVED_RE.exec(older.text);
+        const past = SNAPSHOT_LIVED_IN_RE.exec(older.text);
         const oldCity = (past?.[1] ?? "").trim().toLowerCase();
         if (
           oldCity.length >= 2 &&

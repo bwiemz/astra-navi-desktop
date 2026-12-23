@@ -524,9 +524,15 @@ export class MemoryOsStore {
       const newValidFromMs = Date.parse(record.validFrom);
 
       if (input.supersedeExisting !== false) {
+        let earliestAfter: BitemporalEpisodicRecord | null = null;
+        let earliestAfterMs = Number.POSITIVE_INFINITY;
         for (const prev of existingSlot) {
-          if (prev.supersededAt !== null) continue;
           const prevValidFromMs = Date.parse(prev.validFrom);
+          if (prevValidFromMs > newValidFromMs && prevValidFromMs < earliestAfterMs) {
+            earliestAfter = prev;
+            earliestAfterMs = prevValidFromMs;
+          }
+          if (prev.supersededAt !== null) continue;
           const prevValidToMs = parseTimestampMs(prev.validTo);
           // Supersede currently-open or overlapping prior facts when new fact starts at or after prev.
           if (
@@ -537,6 +543,16 @@ export class MemoryOsStore {
             prev.supersededAt = record.ingestedAt;
             prev.supersededById = record.id;
             supersededIds.push(prev.id);
+          }
+        }
+        // Backdated historical fact inserted out of order: NEVER overwrite later facts,
+        // and cap an open or overlapping historical interval at the earliest subsequent fact.
+        if (earliestAfter !== null) {
+          const recExplicitEndMs = parseTimestampMs(record.explicitValidTo);
+          if (recExplicitEndMs === null || recExplicitEndMs > earliestAfterMs) {
+            record.validTo = earliestAfter.validFrom;
+            record.supersededAt = earliestAfter.ingestedAt;
+            record.supersededById = earliestAfter.id;
           }
         }
       }

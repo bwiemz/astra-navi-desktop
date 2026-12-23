@@ -26,6 +26,7 @@ import {
   describeRecalled,
   describeRecalledForTurn,
   filterSupersededMemories,
+  isHistoricalMemoryQuery,
 } from "../recall.ts";
 import { isOfferableWorkflow, isSavedTask } from "../savedTasks.ts";
 import { recallProceduralSkillsForPlanning } from "../skillPlanningHook.ts";
@@ -524,13 +525,20 @@ export async function buildTurnNotesHelper(ctx: {
         : ctx.deps.roomTwin
       : null;
 
+  const historicalQuery = trimmed.length > 0 && isHistoricalMemoryQuery(trimmed);
+  const recallSkipKinds: readonly ("profile" | "preference")[] = historicalQuery
+    ? ["preference"]
+    : ["profile", "preference"];
+
   // Run semantic memory recall and 3D room-twin spatial recall concurrently (independent I/O).
   const [found, roomTwinNote] = await Promise.all([
     recall && recallQuery !== null
       ? recall.relevant(recallQuery, {
           limit: 3,
-          // Who the user is and how they like things is in her instructions already.
-          skipKinds: ["profile", "preference"],
+          // Who the user is and how they like things is in her instructions already,
+          // except on historical questions where older profile notes omitted from the
+          // current-state snapshot must remain recallable.
+          skipKinds: [...recallSkipKinds],
           patienceMs: NOTES_PATIENCE_MS,
           allowLexicalFallback: ctx.deps.offlineCoordinator?.shouldUseLexicalFallback() === true,
         })
@@ -602,7 +610,7 @@ export async function buildTurnNotesHelper(ctx: {
         lexicalTrigramRecall(trimmed, allMemories, {
           exclusionPolicy: activeExclusion,
           limit: maxAutoInject,
-          skipKinds: ["profile", "preference"],
+          skipKinds: [...recallSkipKinds],
           excludeIds: includedIds,
         }),
         allMemories,

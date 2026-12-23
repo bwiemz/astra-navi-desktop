@@ -1012,14 +1012,28 @@ export class CustomBrainModelManager {
         : this.hardwareProfileFn
           ? this.hardwareProfileFn()
           : this.resourceGovernor
-            ? {
-                gpuName: null,
-                totalVramBytes: this.resourceGovernor.getSnapshot().totalVramBytes,
-                freeVramBytes: this.resourceGovernor.getSnapshot().totalVramBytes,
-                systemRamBytes: this.resourceGovernor.getSnapshot().systemRamBytes,
-                cpuThreads: 8,
-                activeGameOrRender: false,
-              }
+            ? (() => {
+                const snap = this.resourceGovernor.getSnapshot();
+                const derivedFree =
+                  typeof snap.freeVramBytes === "number" && Number.isFinite(snap.freeVramBytes)
+                    ? Math.max(0, Math.min(snap.totalVramBytes, snap.freeVramBytes))
+                    : Math.max(
+                        0,
+                        snap.totalVramBytes -
+                          Math.max(snap.usedVramBytes ?? 0, snap.allocatedVramBytes),
+                      );
+                return {
+                  gpuName: null,
+                  totalVramBytes: snap.totalVramBytes,
+                  ...(snap.usedVramBytes !== undefined
+                    ? { usedVramBytes: snap.usedVramBytes }
+                    : {}),
+                  freeVramBytes: derivedFree,
+                  systemRamBytes: snap.systemRamBytes,
+                  cpuThreads: 8,
+                  activeGameOrRender: false,
+                };
+              })()
             : null;
     const hardwareFit = evaluateHardwareFit(totalSizeBytes, hw);
 

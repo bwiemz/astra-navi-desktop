@@ -407,7 +407,10 @@ async function queryNvidiaSmiVram(
   try {
     const { stdout } = await run(
       command,
-      ["--query-gpu=name,memory.total,memory.free,utilization.gpu", "--format=csv,noheader,nounits"],
+      [
+        "--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu",
+        "--format=csv,noheader,nounits",
+      ],
       { timeout: 4000, windowsHide: true },
     );
     let best: GpuVramSnapshot | null = null;
@@ -417,21 +420,31 @@ async function queryNvidiaSmiVram(
       if (!line) continue;
       const parts = line.split(",").map((part) => part.trim());
       if (parts.length < 3) continue;
+      const hasExplicitUsed = parts.length >= 5;
       const totalMb = Number(parts[1]);
-      const freeMb = Number(parts[2]);
+      const explicitUsedMb = hasExplicitUsed ? Number(parts[2]) : Number.NaN;
+      const freeMb = Number(hasExplicitUsed ? parts[3] : parts[2]);
       if (!Number.isFinite(totalMb) || totalMb <= 0) continue;
       const totalVramBytes = Math.round(totalMb * MIB);
       const freeVramBytes = Math.max(
         0,
         Math.min(totalVramBytes, Math.round((Number.isFinite(freeMb) ? freeMb : 0) * MIB)),
       );
-      const util = parts.length >= 4 ? Number(parts[3]) : Number.NaN;
+      const usedVramBytes =
+        Number.isFinite(explicitUsedMb) && explicitUsedMb >= 0
+          ? Math.max(0, Math.min(totalVramBytes, Math.round(explicitUsedMb * MIB)))
+          : Math.max(0, totalVramBytes - freeVramBytes);
+      const util = hasExplicitUsed
+        ? Number(parts[4])
+        : parts.length >= 4
+          ? Number(parts[3])
+          : Number.NaN;
       if (!best || totalVramBytes > best.totalVramBytes) {
         best = {
           gpuName: parts[0] || null,
           totalVramBytes,
           freeVramBytes,
-          usedVramBytes: Math.max(0, totalVramBytes - freeVramBytes),
+          usedVramBytes,
           utilizationPercent: Number.isFinite(util) && util >= 0 ? util : null,
           vendor: "nvidia",
           source: "nvml",

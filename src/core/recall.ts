@@ -1344,12 +1344,23 @@ export async function onlyNew(
 }
 
 const HISTORICAL_MEMORY_QUERY_RE =
-  /\b(?:before\b|previously|formerly|used\s+to|earlier\b|prior\b|was\s+i\b|did\s+i\b|back\s+in\b|in\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+20\d\d)\b|以前|前に|之前/i;
+  /\b(?:before\b|previously|formerly|used?\s+to|earlier\b|prior\b|old\b|former\b|past\b|previous\b|original(?:ly)?\b|histor(?:y|ical)|timeline|what\s+was\b|where\s+was\b|when\s+i\s+lived|was\s+i\b|did\s+i\b|back\s+in\b|in\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+20\d\d|in\s+20\d\d)\b|以前|前に|之前/i;
+
+/** Returns true when a user query asks about historical/past state rather than current state. */
+export function isHistoricalMemoryQuery(query: string): boolean {
+  return HISTORICAL_MEMORY_QUERY_RE.test(query);
+}
 
 const SUPERSEDE_TRANSITION_PATTERNS: readonly RegExp[] = [
   /\b(?:switched|moved|relocated|upgraded|migrated|changed)\b[^.!?\n]{0,60}\bfrom\s+([a-z0-9][a-z0-9 ._-]{1,30}?)\s+to\s+([a-z0-9][a-z0-9 ._-]{1,30}?)(?:[.!,;\n]|$)/i,
   /\breplaced\s+(?:the\s+|my\s+|old\s+)?([a-z0-9][a-z0-9 ._-]{1,30}?)\s+with\s+([a-z0-9][a-z0-9 ._-]{1,30}?)(?:[.!,;\n]|$)/i,
 ];
+
+const RELOCATION_TO_RE =
+  /\b(?:relocated|moved)\s+to\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)|\bcurrently\s+lives?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
+
+const LIVED_IN_CITY_RE =
+  /\blive[ds]?\s+in\s+([A-Z][\w.-]{1,30}(?:\s+[A-Z][\w.-]{1,20})?)/;
 
 const SUPERSEDE_STOPWORDS = new Set([
   "captain",
@@ -1371,6 +1382,7 @@ const SUPERSEDE_STOPWORDS = new Set([
   "runs",
   "uses",
   "lives",
+  "lived",
 ]);
 
 function escapeRegExpTerm(raw: string): string {
@@ -1392,15 +1404,15 @@ function extractSupersedeTransition(text: string): { from: string; to: string } 
 /**
  * Filters out older facts explicitly superseded by a newer active clean transition fact
  * (e.g. `"switched the main workstation from Ubuntu to Arch Linux"` superseding
- * `"main workstation runs Ubuntu 22.04"`) for current-state queries while preserving full
- * historical notes whenever the user asks about the past (`before`, `in January 2026`, etc.).
+ * `"main workstation runs Ubuntu 22.04"`, or `"moved to Dubai"` superseding `"lives/lived in Mexico City"`)
+ * for current-state queries while preserving full historical notes whenever the user asks about the past.
  */
 export function filterSupersededMemories<T extends { memory: Memory }>(
   hits: readonly T[],
   allMemories: readonly Memory[],
   query: string,
 ): T[] {
-  if (hits.length === 0 || HISTORICAL_MEMORY_QUERY_RE.test(query)) return [...hits];
+  if (hits.length === 0 || isHistoricalMemoryQuery(query)) return [...hits];
 
   const orderById = new Map<string, number>();
   allMemories.forEach((m, idx) => orderById.set(m.id, idx));
@@ -1414,6 +1426,13 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
     domainTokens: Set<string>;
   }[] = [];
 
+  const relocations: {
+    memory: Memory;
+    updatedMs: number;
+    order: number;
+    newCityLower: string;
+  }[] = [];
+
   for (const mem of allMemories) {
     if (
       !isActiveMemory(mem) ||
@@ -1422,9 +1441,23 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
     ) {
       continue;
     }
+    const updatedMs = Date.parse(mem.updatedAt);
+    const safeUpdatedMs = Number.isFinite(updatedMs) ? updatedMs : 0;
+    const order = orderById.get(mem.id) ?? -1;
+
+    const reloc = RELOCATION_TO_RE.exec(mem.text);
+    const newCity = (reloc?.[1] ?? reloc?.[2] ?? "").trim().toLowerCase();
+    if (newCity.length >= 2) {
+      relocations.push({
+        memory: mem,
+        updatedMs: safeUpdatedMs,
+        order,
+        newCityLower: newCity,
+      });
+    }
+
     const tr = extractSupersedeTransition(mem.text);
     if (!tr) continue;
-    const updatedMs = Date.parse(mem.updatedAt);
     const domainTokens = new Set(
       meaningfulTokens(mem.text)
         .map((t) => t.toLowerCase())
@@ -1432,15 +1465,15 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
     );
     transitions.push({
       memory: mem,
-      updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0,
-      order: orderById.get(mem.id) ?? -1,
+      updatedMs: safeUpdatedMs,
+      order,
       fromRe: new RegExp(`\\b${escapeRegExpTerm(tr.from)}\\b`, "i"),
       toRe: new RegExp(`\\b${escapeRegExpTerm(tr.to)}\\b`, "i"),
       domainTokens,
     });
   }
 
-  if (transitions.length === 0) return [...hits];
+  if (transitions.length === 0 && relocations.length === 0) return [...hits];
 
   return hits.filter((entry) => {
     const cand = entry.memory;
@@ -1448,6 +1481,21 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
     const candMs = Date.parse(cand.updatedAt);
     const candTime = Number.isFinite(candMs) ? candMs : 0;
     const candOrder = orderById.get(cand.id) ?? -1;
+
+    const livedMatch = LIVED_IN_CITY_RE.exec(cand.text);
+    const oldCity = livedMatch?.[1]?.trim().toLowerCase() ?? "";
+    if (oldCity.length >= 2) {
+      for (const rel of relocations) {
+        if (rel.memory.id === cand.id) continue;
+        const newer =
+          rel.updatedMs > candTime || (rel.updatedMs === candTime && rel.order > candOrder);
+        if (!newer) continue;
+        if (rel.newCityLower !== oldCity && !cand.text.toLowerCase().includes(rel.newCityLower)) {
+          return false;
+        }
+      }
+    }
+
     const candTokens = meaningfulTokens(cand.text)
       .map((t) => t.toLowerCase())
       .filter((t) => t.length >= 3 && !SUPERSEDE_STOPWORDS.has(t));
@@ -1455,9 +1503,7 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
     for (const tr of transitions) {
       if (tr.memory.id === cand.id) continue;
       const newer =
-        tr.updatedMs > candTime ||
-        (tr.updatedMs === candTime &&
-          (tr.order > candOrder || extractSupersedeTransition(cand.text) === null));
+        tr.updatedMs > candTime || (tr.updatedMs === candTime && tr.order > candOrder);
       if (!newer) continue;
       if (!tr.fromRe.test(cand.text) || tr.toRe.test(cand.text)) continue;
       const sharesDomain = candTokens.some((tok) => tr.domainTokens.has(tok));

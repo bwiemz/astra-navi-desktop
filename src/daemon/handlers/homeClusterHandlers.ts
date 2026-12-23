@@ -518,7 +518,7 @@ export function createHomeClusterHandlers(deps: HomeClusterHandlerDeps): HomeClu
     }
     localGpu = await (deps.probeLocalGpuTelemetry ? deps.probeLocalGpuTelemetry() : probeRealLocalGpuTelemetry(now));
     const desc = localGpu.gpuName
-      ? `${localGpu.gpuName} (${localGpu.vramFreeMb}/${localGpu.vramTotalMb} MB free, temp ${localGpu.gpuTempC ?? "unknown"} °C, ${localGpu.computeBackend})`
+      ? `${localGpu.gpuName} (${localGpu.vramFreeMb}/${localGpu.vramTotalMb} MiB free, temp ${localGpu.gpuTempC ?? "unknown"} °C, ${localGpu.computeBackend})`
       : `No discrete GPU detected (${localGpu.computeBackend}, source=${localGpu.source})`;
     return result(true, "LOCAL_GPU_PROBED", `Probed real local host hardware: ${desc}.`);
   };
