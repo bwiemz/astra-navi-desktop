@@ -919,13 +919,15 @@ describe("P5 Seam 5: Voice Studio mount, gpu-backend-state.json audit, handsOff 
     await daemon.stop();
     expect(daemon.getStore()).toBeNull();
 
-    // Verify src/main/index.ts setHandsOff also hooks all 5 subsystems
+    // Verify src/main/index.ts setHandsOff delegates to daemon.setHandsOff and hooks all 5 subsystems
     const mainSrc = readFileSync(join(ROOT, "src/main/index.ts"), "utf8");
+    const opsSrc = readFileSync(join(ROOT, "src/daemon/runtime/operations.ts"), "utf8");
     expect(mainSrc).toContain("grantKillSwitch.onHandsOff(off)");
     expect(mainSrc).toContain("daemon?.getAcousticEventLoop()?.setHandsOff(off)");
     expect(mainSrc).toContain("vmcBridge?.setHandsOff(off)");
     expect(mainSrc).toContain("daemon?.getReach()?.station?.setHandsOff(off)");
-    expect(mainSrc).toContain('daemon?.getWorkspaceManager()?.cleanupAllWorktrees("handsOff")');
+    expect(mainSrc).toContain("activeDaemon.setHandsOff(off)");
+    expect(opsSrc).toContain('workspaceManager?.cleanupAllWorktrees("handsOff")');
 
     // Seam 6 hold check: MLX_MODELS.xl remains on legacy compat alias until dd0b2e91 merges
     expect(MLX_MODELS.xl.repoId).toBe("mlx-community/Qwen2.5-72B-Instruct-4bit");

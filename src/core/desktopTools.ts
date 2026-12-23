@@ -139,6 +139,85 @@ function extractUrlFromTitle(title: string): string | null {
   return match ? match[0] : null;
 }
 
+const BROWSER_APP_RE =
+  /(?:chrome|chromium|firefox|brave|msedge|microsoft[- ]edge|vivaldi|opera|safari|librewolf|waterfox|floorp|epiphany|falkon|tor[- ]?browser|zen[- ]?browser|arc|orion|thorium|helium|browser)/i;
+
+const BROWSER_TITLE_SUFFIX_RE =
+  /(?: - | — | \| )(?:Google Chrome|Chromium|Mozilla Firefox|Firefox|Microsoft Edge|Brave|Vivaldi|Opera|Safari|LibreWolf|Waterfox|Zen Browser)\s*$/i;
+
+function isBrowserWindow(win: { app: string; title: string }): boolean {
+  const app = win.app.trim();
+  if (app && BROWSER_APP_RE.test(app)) return true;
+  return BROWSER_TITLE_SUFFIX_RE.test(win.title);
+}
+
+const NON_ADDRESS_CONTROL_KIND_RE =
+  /^(?:link|hyperlink|anchor|button|push button|toggle button|menu|menu item|menuitem|checkbox|check box|radio|radio button|slider|scrollbar|scroll bar|separator|image|graphic|icon)$/i;
+
+const ADDRESS_DECORATION_CHARS = new Set([
+  "\u200B",
+  "\u200C",
+  "\u200D",
+  "\uFEFF",
+  "🔒",
+  "🔐",
+  "🔓",
+  "ⓘ",
+  "ℹ",
+  "☆",
+  "★",
+  "⟳",
+  "↻",
+  "←",
+  "→",
+  "◀",
+  "▶",
+  "•",
+  "|",
+  "[",
+  "]",
+  "(",
+  ")",
+  "<",
+  ">",
+]);
+
+function trimAddressDecorations(raw: string): string {
+  const chars = [...raw.trim()];
+  let start = 0;
+  let end = chars.length;
+  while (start < end) {
+    const ch = chars[start] ?? "";
+    if (!ADDRESS_DECORATION_CHARS.has(ch) && !/\s/.test(ch)) break;
+    start += 1;
+  }
+  while (end > start) {
+    const ch = chars[end - 1] ?? "";
+    if (!ADDRESS_DECORATION_CHARS.has(ch) && !/\s/.test(ch)) break;
+    end -= 1;
+  }
+  return chars.slice(start, end).join("");
+}
+
+/**
+ * Returns the address when a control value or OCR text line consists solely of a URL/address
+ * (with optional browser chrome glyphs like a padlock icon), or `null` for multi-word prose.
+ */
+function extractStandaloneAddress(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const trimmed = trimAddressDecorations(raw);
+  if (!trimmed || trimmed.length > 2048 || /\s/.test(trimmed)) return null;
+  if (/^(?:https?|file):\/\/[^\s"'<>]+$/i.test(trimmed)) return trimmed;
+  if (
+    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,24}(?::\d{1,5})?(?:[/?#][^\s"'<>]*)?$/i.test(
+      trimmed,
+    )
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
 function formatControlsForSight(
   chosen: WindowDetail,
   controls: readonly Control[],
@@ -373,9 +452,22 @@ export function createDesktopTools(
                   if (!value || !exclusionPolicy) return false;
                   return exclusionPolicy.findCustomTextExcludedUrl(value) !== null;
                 };
+                const textHasStandaloneExcludedAddress = (
+                  value: string | undefined | null,
+                ): boolean => {
+                  if (!value || !exclusionPolicy) return false;
+                  for (const line of value.split(/\r?\n/)) {
+                    const addr = extractStandaloneAddress(line);
+                    if (addr && exclusionPolicy.isExcluded({ url: addr })) {
+                      return true;
+                    }
+                  }
+                  return false;
+                };
                 const controlsHaveExcludedTarget = (
                   controls: readonly Control[],
                   visibleText: readonly string[] = [],
+                  isBrowser = false,
                 ): boolean => {
                   if (!exclusionPolicy) return false;
                   for (const ctrl of controls) {
@@ -389,12 +481,45 @@ export function createDesktopTools(
                       }
                       continue;
                     }
+                    if (!NON_ADDRESS_CONTROL_KIND_RE.test(ctrl.kind.trim())) {
+                      const standalone = extractStandaloneAddress(ctrl.value);
+                      if (standalone && exclusionPolicy.isExcluded({ url: standalone })) {
+                        return true;
+                      }
+                    }
                     if (customTextHasExcludedUrl(ctrl.value)) return true;
                   }
                   for (const line of visibleText) {
                     if (customTextHasExcludedUrl(line)) return true;
+                    if (isBrowser && textHasStandaloneExcludedAddress(line)) return true;
                   }
                   return false;
+                };
+                const readWindowControls = async (win: WindowDetail) => {
+                  if (typeof win.pid !== "number") return null;
+                  const target = { pid: win.pid, title: win.title };
+                  return adapter
+                    ? await adapter.accessibilityTree.controls(target).catch(() => null)
+                    : services.hands
+                      ? await services.hands.controls(target).catch(() => null)
+                      : null;
+                };
+                const findControlExcludedWindowIds = async (
+                  windows: readonly WindowDetail[],
+                  skipId?: string,
+                ): Promise<ReadonlySet<string>> => {
+                  const excluded = new Set<string>();
+                  if (!exclusionPolicy || (!adapter && !services.hands)) return excluded;
+                  for (const win of windows) {
+                    if (win.minimized || isOwn(win) || win.id === skipId) continue;
+                    if (windowBlockedReason(win) !== null) continue;
+                    if (!isBrowserWindow(win)) continue;
+                    const list = await readWindowControls(win);
+                    if (list && controlsHaveExcludedTarget(list.controls, list.text, true)) {
+                      excluded.add(win.id);
+                    }
+                  }
+                  return excluded;
                 };
                 const windowBlockedReason = (win: { app: string; title: string }): string | null => {
                   const base = forbidden(win, "controls", ownApps, host.userAddress?.());
@@ -468,6 +593,7 @@ export function createDesktopTools(
                   allWindows: readonly WindowDetail[],
                   subject: WindowDetail,
                   stackingOrderReliable: boolean,
+                  extraBlockedIds?: ReadonlySet<string>,
                 ): PixelRect[] => {
                   if (
                     !stackingOrderReliable ||
@@ -481,7 +607,7 @@ export function createDesktopTools(
                     if (other.id === subject.id || other.minimized || isOwn(other)) continue;
                     if (typeof other.order !== "number" || !Number.isFinite(other.order)) continue;
                     if (other.order <= subject.order) continue;
-                    if (windowBlockedReason(other) !== null) continue;
+                    if (windowBlockedReason(other) !== null || extraBlockedIds?.has(other.id)) continue;
                     out.push({ x: other.x, y: other.y, width: other.width, height: other.height });
                   }
                   return out;
@@ -490,6 +616,7 @@ export function createDesktopTools(
                   allWindows: readonly WindowDetail[],
                   target: WindowDetail,
                   stackingOrderReliable: boolean,
+                  extraBlockedIds?: ReadonlySet<string>,
                 ): PixelRect[] => {
                   const out: PixelRect[] = [];
                   const targetOrderKnown =
@@ -498,7 +625,7 @@ export function createDesktopTools(
                     Number.isFinite(target.order);
                   for (const w of allWindows) {
                     if (w.id === target.id || w.minimized || isOwn(w)) continue;
-                    if (windowBlockedReason(w) === null) continue;
+                    if (windowBlockedReason(w) === null && !extraBlockedIds?.has(w.id)) continue;
                     if (
                       targetOrderKnown &&
                       typeof w.order === "number" &&
@@ -514,7 +641,7 @@ export function createDesktopTools(
                     if (x2 <= x1 || y2 <= y1) continue;
                     const visible = subtractCoverRects(
                       { x: x1, y: y1, width: x2 - x1, height: y2 - y1 },
-                      occludersAbove(allWindows, w, stackingOrderReliable),
+                      occludersAbove(allWindows, w, stackingOrderReliable, extraBlockedIds),
                     );
                     for (const part of visible) {
                       out.push({
@@ -530,13 +657,20 @@ export function createDesktopTools(
                 const privateWindowScreenRects = (
                   allWindows: readonly WindowDetail[],
                   stackingOrderReliable: boolean,
+                  extraBlockedIds?: ReadonlySet<string>,
                 ): PixelRect[] => {
                   const out: PixelRect[] = [];
                   for (const w of allWindows) {
-                    if (w.minimized || isOwn(w) || windowBlockedReason(w) === null) continue;
+                    if (
+                      w.minimized ||
+                      isOwn(w) ||
+                      (windowBlockedReason(w) === null && !extraBlockedIds?.has(w.id))
+                    ) {
+                      continue;
+                    }
                     const visible = subtractCoverRects(
                       { x: w.x, y: w.y, width: w.width, height: w.height },
-                      occludersAbove(allWindows, w, stackingOrderReliable),
+                      occludersAbove(allWindows, w, stackingOrderReliable, extraBlockedIds),
                     );
                     out.push(...visible);
                   }
@@ -569,21 +703,19 @@ export function createDesktopTools(
                       const blocked = windowBlockedReason(chosen);
                       if (blocked !== null) return blocked;
                       if (typeof sight.lookAtWindowWithSom === "function") {
-                        const controls: Control[] = adapter
-                          ? await adapter.accessibilityTree
-                              .controls({ pid: chosen.pid, title: chosen.title })
-                              .then((res) => res.controls)
-                              .catch(() => [])
-                          : services.hands
-                            ? await services.hands
-                                .controls({ pid: chosen.pid, title: chosen.title })
-                                .then((res) => res.controls)
-                                .catch(() => [])
-                            : [];
+                        const chosenList = await readWindowControls(chosen);
+                        const controls: Control[] = chosenList?.controls ?? [];
+                        const chosenIsBrowser = isBrowserWindow(chosen);
                         // RB56: she is shown marks, not this numbered list, and it renumbered the
                         // helper's.
                         forgetListed();
-                        if (controlsHaveExcludedTarget(controls)) {
+                        if (
+                          controlsHaveExcludedTarget(
+                            controls,
+                            chosenList?.text ?? [],
+                            chosenIsBrowser,
+                          )
+                        ) {
                           return exclusionRefusal();
                         }
                         let somSeen;
@@ -596,10 +728,15 @@ export function createDesktopTools(
                         if (!herNow) {
                           return windowListUnavailableReason();
                         }
+                        const extraBlockedIds = await findControlExcludedWindowIds(
+                          herNow.windows,
+                          chosen.id,
+                        );
                         const maskRects = privateWindowMaskRectsForTarget(
                           herNow.windows,
                           chosen,
                           herNow.stackingOrderReliable !== false,
+                          extraBlockedIds,
                         );
                         if (
                           rectFullyCovered(
@@ -629,7 +766,10 @@ export function createDesktopTools(
                         }
                         if (
                           customTextHasExcludedUrl(somSeen.text) ||
-                          customTextHasExcludedUrl(somSeen.description)
+                          customTextHasExcludedUrl(somSeen.description) ||
+                          (chosenIsBrowser &&
+                            (textHasStandaloneExcludedAddress(somSeen.text) ||
+                              textHasStandaloneExcludedAddress(somSeen.description)))
                         ) {
                           return exclusionRefusal();
                         }
@@ -684,28 +824,28 @@ export function createDesktopTools(
                   if (frontWindow) {
                     const frontBlocked = windowBlockedReason(frontWindow);
                     if (frontBlocked !== null) return frontBlocked;
-                    if (
-                      exclusionPolicy &&
-                      "pid" in frontWindow &&
-                      typeof frontWindow.pid === "number"
-                    ) {
-                      const frontTarget = { pid: frontWindow.pid, title: frontWindow.title };
-                      const frontList = adapter
-                        ? await adapter.accessibilityTree.controls(frontTarget).catch(() => null)
-                        : services.hands
-                          ? await services.hands.controls(frontTarget).catch(() => null)
-                          : null;
+                    if (exclusionPolicy) {
+                      const frontList = await readWindowControls(frontWindow);
                       if (
                         frontList &&
-                        controlsHaveExcludedTarget(frontList.controls, frontList.text)
+                        controlsHaveExcludedTarget(
+                          frontList.controls,
+                          frontList.text,
+                          isBrowserWindow(frontWindow),
+                        )
                       ) {
                         return exclusionRefusal();
                       }
                     }
                   }
+                  const extraScreenBlockedIds = await findControlExcludedWindowIds(
+                    screenWindows,
+                    frontWindow?.id,
+                  );
                   const screenMaskRects = privateWindowScreenRects(
                     screenWindows,
                     layout.stackingOrderReliable !== false,
+                    extraScreenBlockedIds,
                   );
                   if (
                     rectFullyCovered(
@@ -737,9 +877,15 @@ export function createDesktopTools(
                     // Whole-screen capture is never allowlisted: always trips outside-text & visual taint.
                     tripVisualTaintIfNeeded("screen", frontWindow?.app, frontWindow?.title);
                   }
+                  const anyVisibleBrowser =
+                    screenWindows.length === 0 ||
+                    screenWindows.some((w) => !w.minimized && !isOwn(w) && isBrowserWindow(w));
                   if (
                     customTextHasExcludedUrl(seen.text) ||
-                    customTextHasExcludedUrl(seen.description)
+                    customTextHasExcludedUrl(seen.description) ||
+                    (anyVisibleBrowser &&
+                      (textHasStandaloneExcludedAddress(seen.text) ||
+                        textHasStandaloneExcludedAddress(seen.description)))
                   ) {
                     return exclusionRefusal();
                   }
@@ -870,8 +1016,8 @@ export function createDesktopTools(
                                 url: page.url,
                                 title: page.title,
                               }) ||
-                              textHasExcludedUrl(page.title) ||
-                              textHasExcludedUrl(page.articleText)
+                              customTextHasExcludedUrl(page.title) ||
+                              customTextHasExcludedUrl(page.articleText)
                             ) {
                               return exclusionRefusal();
                             }
@@ -948,7 +1094,13 @@ export function createDesktopTools(
                       forgetListed();
                       return null;
                     }
-                    if (controlsHaveExcludedTarget(list.controls, list.text)) {
+                    if (
+                      controlsHaveExcludedTarget(
+                        list.controls,
+                        list.text,
+                        isBrowserWindow(chosen),
+                      )
+                    ) {
                       forgetListed();
                       return exclusionRefusal();
                     }

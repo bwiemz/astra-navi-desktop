@@ -1,5 +1,5 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { chmod, lstat, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -23,6 +23,9 @@ import {
   readRegularFileBounded,
   requireNonEmptyPassphrase,
   RESTORE_JOURNAL_FILE,
+  RESTORE_MIXED_WARNING_FILE,
+  RESTORE_WARNING_DISMISSED_FILE,
+  sha256Hex,
   writeAtomicPrivate,
 } from "./cryptoAndFiles.ts";
 import { resealBackupFiles, SQLITE_SIDECARS } from "./sqliteAndStaging.ts";
@@ -457,6 +460,27 @@ export function recordMixedRestoreWarningImpl(
   return safe;
 }
 
+function fallbackTimestampIso(filePath: string): string {
+  try {
+    const mtimeMs = statSync(filePath).mtimeMs;
+    if (Number.isFinite(mtimeMs) && mtimeMs > 0) {
+      return new Date(mtimeMs).toISOString();
+    }
+  } catch {
+    // Fall through to current time if stat fails.
+  }
+  return new Date().toISOString();
+}
+
+function validNonEpochIso(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs) || parsedMs <= 0) return null;
+  return trimmed;
+}
+
 export async function clearMixedRestoreWarningImpl(targetDataDir: string): Promise<void> {
   const key = resolve(targetDataDir);
   mixedRestoreWarningsByDir.delete(key);
@@ -464,12 +488,85 @@ export async function clearMixedRestoreWarningImpl(targetDataDir: string): Promi
   try {
     const names = await readdir(backupsRoot);
     for (const name of names) {
-      if (RESTORE_FAILED_JOURNAL_RE.test(name)) {
+      if (RESTORE_FAILED_JOURNAL_RE.test(name) || name === RESTORE_MIXED_WARNING_FILE) {
         await rm(join(backupsRoot, name), { force: true }).catch(() => undefined);
       }
     }
+    const journalPath = join(backupsRoot, RESTORE_JOURNAL_FILE);
+    const dismissedPath = join(backupsRoot, RESTORE_WARNING_DISMISSED_FILE);
+    if (names.includes(RESTORE_JOURNAL_FILE)) {
+      // Keep restore-in-progress.json intact so the next startup still completes recovery,
+      // while recording that the user dismissed the banner for this specific journal.
+      const rawJournal = await readRegularFileBounded(
+        journalPath,
+        MAX_SINGLE_FILE_BYTES,
+        "restore journal",
+      ).catch(() => null);
+      if (rawJournal) {
+        await writeAtomicPrivate(
+          dismissedPath,
+          Buffer.from(
+            JSON.stringify(
+              {
+                version: 1,
+                dismissedAt: new Date().toISOString(),
+                dismissedJournalSha256: sha256Hex(rawJournal),
+              },
+              null,
+              2,
+            ),
+            "utf8",
+          ),
+        ).catch(() => undefined);
+      }
+    } else if (names.includes(RESTORE_WARNING_DISMISSED_FILE)) {
+      await rm(dismissedPath, { force: true }).catch(() => undefined);
+    }
   } catch {
     // No pre-restore-backups directory or unreadable; ignore cleanly.
+  }
+}
+
+export async function persistMixedRestoreWarningFile(
+  backupsRoot: string,
+  warning: ProfileRestoreMixedStateWarning,
+): Promise<void> {
+  const safe = sanitizeRestoreWarning(warning);
+  await writeAtomicPrivate(
+    join(backupsRoot, RESTORE_MIXED_WARNING_FILE),
+    Buffer.from(JSON.stringify(safe, null, 2), "utf8"),
+  ).catch(() => undefined);
+  await rm(join(backupsRoot, RESTORE_WARNING_DISMISSED_FILE), { force: true }).catch(
+    () => undefined,
+  );
+}
+
+function parseStandaloneMixedWarning(
+  backupsRoot: string,
+  fileName: string,
+): ProfileRestoreMixedStateWarning | null {
+  const fullPath = join(backupsRoot, fileName);
+  try {
+    const raw = readFileSync(fullPath, "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const detectedAt = validNonEpochIso(parsed["detectedAt"]) ?? fallbackTimestampIso(fullPath);
+    const reason =
+      typeof parsed["reason"] === "string" && parsed["reason"].trim()
+        ? parsed["reason"]
+        : "An interrupted profile restore could not finish rolling back. Your profile may contain a mix of old and new files.";
+    const failedFiles = Array.isArray(parsed["failedFiles"])
+      ? parsed["failedFiles"].filter((item): item is string => typeof item === "string")
+      : [];
+    return sanitizeRestoreWarning({
+      detectedAt,
+      reason,
+      failedFiles,
+      journalFile: typeof parsed["journalFile"] === "string" ? parsed["journalFile"] : null,
+      recoveryCopiesDir:
+        typeof parsed["recoveryCopiesDir"] === "string" ? parsed["recoveryCopiesDir"] : null,
+    });
+  } catch {
+    return null;
   }
 }
 
@@ -477,14 +574,17 @@ function parseFailedJournalWarning(
   backupsRoot: string,
   journalFile: string,
 ): ProfileRestoreMixedStateWarning | null {
+  const fullPath = join(backupsRoot, journalFile);
   try {
-    const raw = readFileSync(join(backupsRoot, journalFile), "utf8");
+    const raw = readFileSync(fullPath, "utf8");
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const embedded = parsed["mixedWarning"];
     if (embedded && typeof embedded === "object") {
       const rec = embedded as Record<string, unknown>;
       const detectedAt =
-        typeof rec["detectedAt"] === "string" ? rec["detectedAt"] : new Date(0).toISOString();
+        validNonEpochIso(rec["detectedAt"]) ??
+        validNonEpochIso(parsed["startedAt"]) ??
+        fallbackTimestampIso(fullPath);
       const reason =
         typeof rec["reason"] === "string"
           ? rec["reason"]
@@ -510,9 +610,10 @@ function parseFailedJournalWarning(
     const tsMatch = RESTORE_FAILED_JOURNAL_RE.exec(journalFile);
     const detectedMs = tsMatch ? Number(tsMatch[1]) : 0;
     return sanitizeRestoreWarning({
-      detectedAt: Number.isFinite(detectedMs) && detectedMs > 0
-        ? new Date(detectedMs).toISOString()
-        : new Date(0).toISOString(),
+      detectedAt:
+        Number.isFinite(detectedMs) && detectedMs > 0
+          ? new Date(detectedMs).toISOString()
+          : fallbackTimestampIso(fullPath),
       reason:
         "An interrupted profile restore could not complete rollback. Your profile may contain a mix of old and new files.",
       failedFiles: [...hadFiles, ...restoreNames],
@@ -522,6 +623,18 @@ function parseFailedJournalWarning(
     });
   } catch {
     return null;
+  }
+}
+
+function isInProgressWarningDismissed(backupsRoot: string, rawJournal: Buffer): boolean {
+  const dismissedPath = join(backupsRoot, RESTORE_WARNING_DISMISSED_FILE);
+  if (!existsSync(dismissedPath)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(dismissedPath, "utf8")) as Record<string, unknown>;
+    const savedHash = parsed["dismissedJournalSha256"];
+    return typeof savedHash === "string" && savedHash === sha256Hex(rawJournal);
+  } catch {
+    return false;
   }
 }
 
@@ -535,6 +648,10 @@ export function readMixedRestoreWarningSyncImpl(
   if (!existsSync(backupsRoot)) return null;
   try {
     const names = readdirSync(backupsRoot);
+    if (names.includes(RESTORE_MIXED_WARNING_FILE)) {
+      const standalone = parseStandaloneMixedWarning(backupsRoot, RESTORE_MIXED_WARNING_FILE);
+      if (standalone) return standalone;
+    }
     const failedJournals = names
       .filter((name) => RESTORE_FAILED_JOURNAL_RE.test(name))
       .sort((a, b) => {
@@ -545,23 +662,29 @@ export function readMixedRestoreWarningSyncImpl(
     const latest = failedJournals[0];
     if (latest) return parseFailedJournalWarning(backupsRoot, latest);
     if (names.includes(RESTORE_JOURNAL_FILE)) {
-      let startedAtIso = new Date(0).toISOString();
+      const journalPath = join(backupsRoot, RESTORE_JOURNAL_FILE);
+      const rawJournalBuf = readFileSync(journalPath);
+      if (isInProgressWarningDismissed(backupsRoot, rawJournalBuf)) {
+        return null;
+      }
+      let startedAtIso: string | null = null;
+      let snapshotDirName: string | null = null;
       try {
-        const journalRaw = readFileSync(join(backupsRoot, RESTORE_JOURNAL_FILE), "utf8");
-        const parsed = JSON.parse(journalRaw) as Record<string, unknown>;
-        if (typeof parsed["startedAt"] === "string" && parsed["startedAt"].trim()) {
-          startedAtIso = parsed["startedAt"].trim();
+        const parsed = JSON.parse(rawJournalBuf.toString("utf8")) as Record<string, unknown>;
+        startedAtIso = validNonEpochIso(parsed["startedAt"]);
+        if (typeof parsed["snapshotDirName"] === "string" && parsed["snapshotDirName"].trim()) {
+          snapshotDirName = parsed["snapshotDirName"].trim();
         }
       } catch {
-        // Keep epoch fallback rather than fabricating "now" on every read.
+        // Fall through to file mtime below.
       }
       return sanitizeRestoreWarning({
-        detectedAt: startedAtIso,
+        detectedAt: startedAtIso ?? fallbackTimestampIso(journalPath),
         reason:
           "A previous profile restore was interrupted and has not finished rolling back yet. Your profile may contain a mix of old and new files.",
         failedFiles: [],
         journalFile: RESTORE_JOURNAL_FILE,
-        recoveryCopiesDir: null,
+        recoveryCopiesDir: snapshotDirName,
       });
     }
   } catch {

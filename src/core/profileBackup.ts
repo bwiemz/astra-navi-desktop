@@ -139,6 +139,7 @@ import {
   assertKeptAsSealedImpl,
   clearMixedRestoreWarningImpl,
   isTransientRollbackError,
+  persistMixedRestoreWarningFile,
   persistMixedWarningInFailedJournal,
   preflightRestoreTargetDirImpl,
   prepareLockedRecoveryImportImpl,
@@ -1122,6 +1123,7 @@ export async function importProfileBackup(
     journalPath = join(backupsRoot, RESTORE_JOURNAL_FILE);
     const journal: RestoreJournal = {
       version: 1,
+      startedAt: new Date().toISOString(),
       snapshotDirName: basename(snapshotDir),
       sealedCopies: Boolean(sealWith),
       hadFiles: [...originals.keys()],
@@ -1299,8 +1301,39 @@ export async function importProfileBackup(
     if (notPutBack.size > 0) {
       const sortedNotPutBack = [...notPutBack].sort();
       const detectedAt = new Date().toISOString();
-      let persistedJournalName: string | null = journalPath ? basename(journalPath) : null;
-      const warningBase: ProfileRestoreMixedStateWarning = {
+      // Keep restore-in-progress.json intact so the next startup retries and completes
+      // rollback for every remaining file from pre-restore-backups. Only update
+      // staleUnderDataKey if a moved file was already renamed back out of the snapshot dir.
+      if (
+        journalPath &&
+        movedToSnapshot.length > 0 &&
+        movedToSnapshot.some((m) => !notPutBack.has(m.name))
+      ) {
+        const rawJournalBuf = await readFile(journalPath).catch(() => null);
+        if (rawJournalBuf) {
+          try {
+            const parsed = JSON.parse(rawJournalBuf.toString("utf8")) as Record<string, unknown>;
+            const prevUnderDataKey = Array.isArray(parsed["staleUnderDataKey"])
+              ? parsed["staleUnderDataKey"].filter((n): n is string => typeof n === "string")
+              : [];
+            const movedBackNames = new Set(
+              movedToSnapshot.filter((m) => !notPutBack.has(m.name)).map((m) => m.name),
+            );
+            const updatedJournal = {
+              ...parsed,
+              staleUnderDataKey: prevUnderDataKey.filter((n) => !movedBackNames.has(n)),
+            };
+            await writeAtomicPrivate(
+              journalPath,
+              Buffer.from(JSON.stringify(updatedJournal, null, 2), "utf8"),
+            ).catch(() => undefined);
+          } catch {
+            // Keep existing journal intact on parse error.
+          }
+        }
+      }
+      const persistedJournalName: string | null = journalPath ? basename(journalPath) : null;
+      const warning: ProfileRestoreMixedStateWarning = {
         detectedAt,
         reason:
           "Profile restore failed and some files could not be rolled back cleanly. Your profile may contain a mix of old and new files.",
@@ -1308,33 +1341,10 @@ export async function importProfileBackup(
         journalFile: persistedJournalName,
         recoveryCopiesDir: copiesIn[0] ? basename(copiesIn[0]) : null,
       };
-      if (journalPath && journalDir) {
-        const failedJournalName = `restore-failed-${Date.now()}.json`;
-        const failedJournalPath = join(journalDir, failedJournalName);
-        const rawJournalBuf = await readFile(journalPath).catch(() =>
-          Buffer.from(
-            JSON.stringify({
-              version: 1,
-              startedAt: detectedAt,
-              hadFiles: sortedNotPutBack,
-              restoreNames: sortedNotPutBack,
-              snapshotDirName: copiesIn[0] ? basename(copiesIn[0]) : null,
-            }),
-            "utf8",
-          ),
-        );
-        const persistedWarning: ProfileRestoreMixedStateWarning = {
-          ...warningBase,
-          journalFile: failedJournalName,
-        };
-        await persistMixedWarningInFailedJournal(failedJournalPath, rawJournalBuf, persistedWarning);
-        await rm(journalPath, { force: true }).catch(() => undefined);
-        persistedJournalName = failedJournalName;
+      if (journalDir) {
+        await persistMixedRestoreWarningFile(journalDir, warning);
       }
-      recordMixedRestoreWarningImpl(targetDataDir, {
-        ...warningBase,
-        journalFile: persistedJournalName,
-      });
+      recordMixedRestoreWarningImpl(targetDataDir, warning);
       throw new ProfileRestoreRollbackError(error, sortedNotPutBack, copiesIn);
     }
     throw error;
@@ -1529,6 +1539,8 @@ export async function recoverInterruptedProfileRestore(
     });
     if (failedJournalPath) {
       await persistMixedWarningInFailedJournal(failedJournalPath, rawJournal, warning);
+    } else {
+      await persistMixedRestoreWarningFile(backupsRoot, warning);
     }
     throw error;
   }

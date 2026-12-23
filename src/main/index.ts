@@ -1272,11 +1272,14 @@ async function importFromCommandLine(): Promise<boolean> {
   });
 }
 
+let desktopHandsOffEpoch = 0;
+let desktopHandsOffChain: Promise<void> = Promise.resolve();
+
 async function setHandsOff(off: boolean): Promise<void> {
+  const epoch = (desktopHandsOffEpoch += 1);
   // Synchronous <1ms kill-switches before async I/O.
   grantKillSwitch.onHandsOff(off);
   controlSeparation.onHandsOff(off);
-  const killWf = off ? killActiveWorkflows("hands-off").catch(() => undefined) : null;
   settings.notifyHandsOff(off);
   daemon?.killSyncHandsOff(off);
   daemon?.getReach()?.station?.setHandsOff(off);
@@ -1284,41 +1287,57 @@ async function setHandsOff(off: boolean): Promise<void> {
   daemon?.getAcousticEventLoop()?.setHandsOff(off);
   void aux.coachOverlayWindow?.setHandsOff(off);
   if (off) {
-    await daemon?.getManagedLlamaServer()?.onPrivacyBoundary("hands-off").catch(() => undefined);
+    interruptBrain();
   }
-  await vmcBridge?.setHandsOff(off).catch(() => undefined);
-  if (attachedMode && attachedClient) {
-    await attachedClient.setHandsOff(off);
-    if (off) void attachedClient.call("spatial.clearCursor").catch(() => undefined);
+
+  // Embedded mode delegates directly to the daemon's serialized hands-off state machine so
+  // rapid on/off switches from desktop, tray, voice, and phone follow one exact lifecycle.
+  if (!attachedMode && daemon) {
+    const activeDaemon = daemon;
+    const daemonPromise = activeDaemon.setHandsOff(off);
+    const finishDesktop = async (): Promise<void> => {
+      await daemonPromise;
+      if (desktopHandsOffEpoch !== epoch) return;
+      await vmcBridge?.setHandsOff(off).catch(() => undefined);
+      syncMainWebcamStatus();
+      sendPresence();
+      rebuildTrayMenu();
+    };
+    const next = desktopHandsOffChain.then(finishDesktop, finishDesktop);
+    desktopHandsOffChain = next;
+    return next;
+  }
+
+  const runFallback = async (): Promise<void> => {
+    const killWf = off ? killActiveWorkflows("hands-off").catch(() => undefined) : null;
+    if (desktopHandsOffEpoch !== epoch) {
+      if (killWf) await killWf;
+      return;
+    }
+    await vmcBridge?.setHandsOff(off).catch(() => undefined);
+    if (desktopHandsOffEpoch !== epoch) {
+      if (killWf) await killWf;
+      return;
+    }
+    if (attachedMode && attachedClient) {
+      await attachedClient.setHandsOff(off);
+      if (off) void attachedClient.call("spatial.clearCursor").catch(() => undefined);
+      if (killWf) await killWf;
+      if (desktopHandsOffEpoch !== epoch) return;
+      await refreshAttachedSnapshots();
+      syncMainWebcamStatus();
+      return;
+    }
+    await config.update({ handsOff: off });
     if (killWf) await killWf;
-    await refreshAttachedSnapshots();
+    if (desktopHandsOffEpoch !== epoch) return;
     syncMainWebcamStatus();
-    if (off) toldStopped();
-    return;
-  }
-  await config.update({ handsOff: off });
-  if (off) {
-    daemon?.getSpatialBinder()?.clearCursorPosition();
-  }
-  syncMainWebcamStatus();
-  await daemon?.getTacticalOfficer()?.syncGates().catch(() => undefined);
-  sendPresence();
-  rebuildTrayMenu();
-  if (!off) {
-    await daemon?.getMissionBoard()?.resumeHandsOffPaused().catch(() => undefined);
-    return;
-  }
-  interruptBrain();
-  await daemon?.getGuidedCoach()?.stop().catch(() => undefined);
-  await daemon?.getResearch()?.stopAll();
-  await daemon?.getMissions()?.stopAll();
-  await daemon
-    ?.getMissionBoard()
-    ?.pauseAll('Paused because "Hands off the controls" was enabled.', { byHandsOff: true })
-    .catch(() => undefined);
-  if (killWf) await killWf;
-  await daemon?.getWorkspaceManager()?.cleanupAllWorktrees("handsOff").catch(() => undefined);
-  await daemon?.pauseActiveQueueJobs("hands-off enabled");
+    sendPresence();
+    rebuildTrayMenu();
+  };
+  const next = desktopHandsOffChain.then(runFallback, runFallback);
+  desktopHandsOffChain = next;
+  return next;
 }
 
 async function askAboutStep(

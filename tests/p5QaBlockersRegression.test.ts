@@ -595,16 +595,17 @@ describe("Phase 5 Unified QA Regression Suite (Blockers 1-7 & Minors 1-8)", () =
     );
 
     // BLOCKER-5: ManagedLlamaServerBackend receives handsOff, isHandsOff, and dataDir in cloudCascadeHandlers.ts
+    const opsSrc = await readFile(join(ROOT, "src/daemon/runtime/operations.ts"), "utf8");
     expect(cloudSrc).toContain("handsOff: deps.config.value.handsOff === true");
     expect(cloudSrc).toContain("isHandsOff: () => deps.config.value.handsOff === true");
     expect(cloudSrc).toContain("dataDir: deps.dataPath");
-    expect(mainSrc).toContain('onPrivacyBoundary("hands-off")');
+    expect(opsSrc).toContain('onPrivacyBoundary("hands-off")');
     expect(mainSrc).toContain('onPrivacyBoundary("screen-lock")');
 
     // MINOR-2: In main/index.ts setHandsOff(), station?.setHandsOff(off) & binaryAudioPlane?.setHandsOff(off)
-    // run synchronously right after grantKillSwitch.onHandsOff(off) and BEFORE await vmcBridge & await config.update
+    // run synchronously right after grantKillSwitch.onHandsOff(off) and BEFORE await vmcBridge & daemon/config update
     const fnStart = mainSrc.indexOf("async function setHandsOff(off: boolean)");
-    const fnBody = mainSrc.slice(fnStart, fnStart + 1100);
+    const fnBody = mainSrc.slice(fnStart, fnStart + 2400);
     const idxGrant = fnBody.indexOf("grantKillSwitch.onHandsOff(off)");
     const idxStation = fnBody.indexOf("daemon?.getReach()?.station?.setHandsOff(off)");
     const idxBinary = fnBody.indexOf(
