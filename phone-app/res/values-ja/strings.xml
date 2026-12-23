@@ -147,10 +147,10 @@
     <string name="household_remove_button">メンバーを削除</string>
     <string name="household_members_empty">この端末に登録された世帯メンバーはまだいません。</string>
     <string name="presence_bg_disclosure_title">バックグラウンド位置情報の明示</string>
-    <string name="presence_bg_disclosure_body">Astra Navi は、アプリが閉じているときや使用されていないときでもオプトインの在宅 / 外出プレゼンス検出を有効にするため、位置情報データ（Android の位置情報権限を通じた接続中 Wi-Fi ネットワーク名およびハッシュ化 BSSID）を取得します。\n\nこれにより、ペア設定されたデスクトップ PC があなたの帰宅・外出を認識できます（外出時の自動ロックなど）。判定は端末内で行われ、ピン留め TLS 経由で自宅の PC に在宅 / 外出ステータスのみを送信します。第三者共有や広告目的には一切使用しません。\n\n「今はしない」を選ぶと、バックグラウンド Wi-Fi 確認はオフのままフォアグラウンドおよび Bluetooth プレゼンスのみ利用できます。</string>
+    <string name="presence_bg_disclosure_body">Astra Navi は、アプリが閉じているときや使用されていないときでもオプトインの在宅 / 外出プレゼンス検出を有効にするため、位置情報データ（Android の位置情報権限を通じた接続中 Wi-Fi ネットワーク名およびアクセスポイント BSSID の SHA-256 ハッシュ）を取得します。\n\nこれにより、ペア設定されたデスクトップ PC があなたの帰宅・外出を認識できます（外出時の自動ロックなど）。判定は端末内で行われ、ピン留め TLS 経由でご自身のペア設定済み PC のみに在宅 / 外出ステータス、検出方式、ハッシュ化 Wi-Fi アクセスポイント ID、端末モデル名、画面のロック解除状態を送信します。GPS 座標や生の Wi-Fi 名は送信せず、第三者共有や広告目的には一切使用しません。\n\n「今はしない」を選ぶと、バックグラウンド Wi-Fi 確認はオフのままフォアグラウンドおよび Bluetooth プレゼンスのみ利用できます。</string>
     <string name="presence_bg_disclosure_accept">続ける</string>
     <string name="presence_bg_disclosure_decline">今はしない</string>
-    <string name="presence_bg_disclosure_inline">位置情報のお知らせ: アプリが閉じているときや未使用時にも在宅 / 外出検出で Wi-Fi SSID / BSSID を読み取るため、Android の位置情報（「常に許可」）が必要です。端末内で判定し、ペア設定済み PC に在宅 / 外出状態のみ送信します。</string>
+    <string name="presence_bg_disclosure_inline">位置情報のお知らせ: アプリが閉じているときや未使用時にも在宅 / 外出検出で Wi-Fi SSID / BSSID を読み取るため、Android の位置情報（「常に許可」）が必要です。端末内で判定し、ペア設定済み PC のみに在宅 / 外出状態、ハッシュ化 Wi-Fi AP ID、端末モデル、ロック状態を送信します。</string>
     <string name="presence_bg_disclosure_declined_status">バックグラウンド位置情報をスキップしました（フォアグラウンドおよび Bluetooth プレゼンスは利用可能です）。</string>
     <string name="approval_toast_approved">承認しました</string>
     <string name="approval_toast_declined">拒否しました</string>

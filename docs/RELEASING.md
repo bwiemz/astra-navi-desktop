@@ -151,15 +151,27 @@ manifest renewal uses a **TUF two-key split**:
   `manifest-renewal` environment (`BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM`, SHA-256
   `15c91518474fe103663adfd57a0abfe7a83879f1785c787bc255838d1136c135`). It can **only** sign a
   domain-separated `timestampAttestation` (`manifestSha256`, `sequenceNumber`, `issuedAt`,
-  `expiresAt`) over an already root-signed manifest — it can never alter artifacts, URLs, or plugins.
+  `expiresAt`) over an already root-signed manifest — it can never alter artifacts, URLs, or plugins,
+  cannot lower the separate sealed root-manifest `rootSequenceNumber` floor, and cannot extend any
+  root-signed manifest older than 180 days (`MAX_ROOT_MANIFEST_AGE_DAYS`).
 
-`.github/workflows/renew-runtime-manifest.yml` runs every ~14 days (`cron: "0 6 1,15 * *"`) or on
-manual dispatch, without re-downloading installer binaries.
+`.github/workflows/renew-runtime-manifest.yml` runs weekly (`cron: "0 6 * * 1"`, every Monday at
+06:00 UTC) or on manual dispatch, without re-downloading installer binaries. It renews both the
+latest published stable release and any newer published pre-release/beta (`resolve-release-tags`),
+keeps a backup before uploading (restoring it if `--clobber` is interrupted), and opens an alert
+issue if a run fails.
 
-- To rotate the timestamp key: generate a new Ed25519 keypair, replace
-  `BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM` in `src/core/signedRuntimeManifest.ts` (and the
-  fingerprint above), update `MANIFEST_TIMESTAMP_KEY_PEM` in the `manifest-renewal` environment,
-  and cut a release.
+- **Rotating the timestamp key without breaking older installs (two-release overlap):**
+  1. Generate a new Ed25519 timestamp keypair and **add** the new public key alongside the existing
+     key in `DEFAULT_TRUSTED_TIMESTAMP_PUBLIC_KEYS_PEM` in `src/core/signedRuntimeManifest.ts`
+     (keep the previous key trusted during the overlap), then ship a release first.
+  2. Once users have had an opportunity to update to a build that trusts both keys, update
+     `BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM` (and the fingerprint above) and switch
+     `MANIFEST_TIMESTAMP_KEY_PEM` in the `manifest-renewal` environment. Older installs that only
+     trust the previous timestamp key still accept unexpired root-signed manifests during their
+     30-day base window when encountering an unknown rotated timestamp `keyId`.
+  3. Remove the retired timestamp public key from `DEFAULT_TRUSTED_TIMESTAMP_PUBLIC_KEYS_PEM` in a
+     subsequent release after the overlap window.
 - To countersign manually from downloaded `runtime-manifest.json`, `SHA256SUMS.txt`, and
   `SHA256SUMS.txt.sig`:
 

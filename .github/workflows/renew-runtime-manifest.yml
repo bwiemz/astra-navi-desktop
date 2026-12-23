@@ -2,12 +2,13 @@ name: Renew Signed Update Manifest
 
 on:
   schedule:
-    # Renew every ~14 days (1st and 15th at 06:00 UTC), leaving a 16-day buffer before the 30-day expiry.
-    - cron: "0 6 1,15 * *"
+    # Renew weekly (every Monday at 06:00 UTC), leaving a 23-day buffer and multiple automatic
+    # retry windows before the 30-day expiry.
+    - cron: "0 6 * * 1"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Optional published release tag (e.g. v1.0.0-beta.6); empty selects highest published SemVer release"
+        description: "Optional published release tag (e.g. v1.0.0-beta.6); empty renews latest stable and any newer beta"
         required: false
         default: ""
         type: string
@@ -36,7 +37,7 @@ jobs:
           node-version: "24"
           cache: npm
       - run: npm ci --ignore-scripts
-      - name: Resolve release tag and download manifest and signed checksums
+      - name: Resolve release tag(s) and download manifests and signed checksums
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           INPUT_TAG: ${{ inputs.tag }}
@@ -48,23 +49,36 @@ jobs:
             echo "::error::lifetime_days must be an integer between 1 and 30."
             exit 1
           fi
-          TAG="${INPUT_TAG:-}"
-          if [[ -z "${TAG}" ]]; then
+          mkdir -p renew-work
+          TAGS_FILE="renew-work/target-tags.txt"
+          : > "${TAGS_FILE}"
+          if [[ -n "${INPUT_TAG:-}" ]]; then
+            printf '%s\n' "${INPUT_TAG}" > "${TAGS_FILE}"
+          else
             gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=30" > /tmp/astra-releases.json
-            TAG="$(node scripts/sign-release.ts resolve-release-tag --file /tmp/astra-releases.json)"
+            node scripts/sign-release.ts resolve-release-tags --file /tmp/astra-releases.json > "${TAGS_FILE}"
             rm -f /tmp/astra-releases.json
           fi
-          if [[ ! "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
-            echo "::error::Invalid release tag resolved."
+          if [[ ! -s "${TAGS_FILE}" ]]; then
+            echo "::error::No release tags resolved for manifest renewal."
             exit 1
           fi
-          echo "TARGET_TAG=${TAG}" >> "${GITHUB_ENV}"
+          while IFS= read -r TAG; do
+            [[ -z "${TAG}" ]] && continue
+            if [[ ! "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+              echo "::error::Invalid release tag resolved: ${TAG}"
+              exit 1
+            fi
+            TAG_DIR="renew-work/${TAG}"
+            mkdir -p "${TAG_DIR}"
+            gh release download "${TAG}" -D "${TAG_DIR}" \
+              -p runtime-manifest.json \
+              -p SHA256SUMS.txt \
+              -p SHA256SUMS.txt.sig
+            # Preserve an immutable backup of the previous live manifest before any upload.
+            cp "${TAG_DIR}/runtime-manifest.json" "${TAG_DIR}/runtime-manifest.backup.json"
+          done < "${TAGS_FILE}"
           echo "RENEW_LIFETIME_DAYS=${LIFETIME_DAYS}" >> "${GITHUB_ENV}"
-          mkdir -p renew-work
-          gh release download "${TAG}" -D renew-work \
-            -p runtime-manifest.json \
-            -p SHA256SUMS.txt \
-            -p SHA256SUMS.txt.sig
       # Dedicated online timestamp key (TUF two-key split): it can only countersign
       # timestampAttestation freshness metadata over an already root-signed manifest.
       - name: Write the timestamp key to a private file, or stop if there is none
@@ -83,32 +97,96 @@ jobs:
         env:
           TIMESTAMP_KEY_FILE: ${{ runner.temp }}/manifest-timestamp-key.pem
         run: node scripts/sign-release.ts check-timestamp-key --key-file "${TIMESTAMP_KEY_FILE}"
-      - name: Countersign runtime-manifest.json with a fresh timestamp attestation
+      - name: Countersign runtime-manifest.json for each target release
         env:
           TIMESTAMP_KEY_FILE: ${{ runner.temp }}/manifest-timestamp-key.pem
         run: |
-          node scripts/sign-release.ts renew-runtime-manifest \
-            --timestamp-key-file "${TIMESTAMP_KEY_FILE}" \
-            --manifest renew-work/runtime-manifest.json \
-            --checksums renew-work/SHA256SUMS.txt \
-            --out renew-work/runtime-manifest.renewed.json \
-            --lifetime-days "${RENEW_LIFETIME_DAYS}"
+          set -euo pipefail
+          while IFS= read -r TAG; do
+            [[ -z "${TAG}" ]] && continue
+            TAG_DIR="renew-work/${TAG}"
+            node scripts/sign-release.ts renew-runtime-manifest \
+              --timestamp-key-file "${TIMESTAMP_KEY_FILE}" \
+              --manifest "${TAG_DIR}/runtime-manifest.json" \
+              --checksums "${TAG_DIR}/SHA256SUMS.txt" \
+              --out "${TAG_DIR}/runtime-manifest.renewed.json" \
+              --lifetime-days "${RENEW_LIFETIME_DAYS}"
+          done < renew-work/target-tags.txt
       - name: Delete the timestamp key file
         if: always()
         env:
           TIMESTAMP_KEY_FILE: ${{ runner.temp }}/manifest-timestamp-key.pem
         run: rm -f "${TIMESTAMP_KEY_FILE}"
-      - name: Verify the renewed manifest against both pinned public keys and signed checksums
+      - name: Verify each renewed manifest against both pinned public keys and signed checksums
         run: |
-          test -s renew-work/runtime-manifest.renewed.json
-          node scripts/sign-release.ts verify-runtime-manifest \
-            --file renew-work/runtime-manifest.renewed.json \
-            --manifest-only \
-            --checksums renew-work/SHA256SUMS.txt
-      - name: Upload the renewed runtime-manifest.json to the GitHub Release
+          set -euo pipefail
+          while IFS= read -r TAG; do
+            [[ -z "${TAG}" ]] && continue
+            TAG_DIR="renew-work/${TAG}"
+            test -s "${TAG_DIR}/runtime-manifest.renewed.json"
+            node scripts/sign-release.ts verify-runtime-manifest \
+              --file "${TAG_DIR}/runtime-manifest.renewed.json" \
+              --manifest-only \
+              --checksums "${TAG_DIR}/SHA256SUMS.txt"
+          done < renew-work/target-tags.txt
+      - name: Upload renewed runtime-manifest.json with backup restoration on failure
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mv renew-work/runtime-manifest.renewed.json renew-work/runtime-manifest.json
-          gh release upload "${TARGET_TAG}" renew-work/runtime-manifest.json --clobber
-          echo "Renewed timestamp attestation on runtime-manifest.json for release ${TARGET_TAG}."
+          set -euo pipefail
+          while IFS= read -r TAG; do
+            [[ -z "${TAG}" ]] && continue
+            TAG_DIR="renew-work/${TAG}"
+            cp "${TAG_DIR}/runtime-manifest.renewed.json" "${TAG_DIR}/runtime-manifest.json"
+            UPLOAD_OK=0
+            for attempt in 1 2 3; do
+              if gh release upload "${TAG}" "${TAG_DIR}/runtime-manifest.json" --clobber; then
+                UPLOAD_OK=1
+                break
+              fi
+              echo "::warning::Upload attempt ${attempt} failed for ${TAG}; retrying..."
+              sleep $((attempt * 5))
+            done
+            if [[ "${UPLOAD_OK}" -ne 1 ]]; then
+              echo "::error::Failed to upload renewed runtime-manifest.json for ${TAG}; checking release asset integrity."
+              HAS_ASSET="$(gh release view "${TAG}" --json assets --jq '.assets[] | select(.name=="runtime-manifest.json") | .name' || true)"
+              if [[ -z "${HAS_ASSET}" && -s "${TAG_DIR}/runtime-manifest.backup.json" ]]; then
+                echo "::warning::runtime-manifest.json was removed by failed --clobber on ${TAG}; restoring previous backup manifest."
+                cp "${TAG_DIR}/runtime-manifest.backup.json" "${TAG_DIR}/runtime-manifest.json"
+                gh release upload "${TAG}" "${TAG_DIR}/runtime-manifest.json" --clobber || true
+              fi
+              exit 1
+            fi
+            ASSET_SIZE="$(gh release view "${TAG}" --json assets --jq '.assets[] | select(.name=="runtime-manifest.json") | .size' || true)"
+            if [[ -z "${ASSET_SIZE}" || "${ASSET_SIZE}" -le 0 ]]; then
+              echo "::error::Post-upload check failed: runtime-manifest.json missing or empty on ${TAG}."
+              exit 1
+            fi
+            echo "Renewed timestamp attestation on runtime-manifest.json for release ${TAG} (${ASSET_SIZE} bytes)."
+          done < renew-work/target-tags.txt
+
+  # Separate least-privilege alert job (no access to manifest-renewal environment or signing keys).
+  notify-renewal-failure:
+    runs-on: ubuntu-latest
+    needs: [renew-runtime-manifest]
+    if: failure()
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update an alert issue when manifest renewal fails
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          TITLE="[Release Ops] Signed runtime-manifest.json renewal failed"
+          BODY="Scheduled or manual signed manifest renewal failed on \`${GITHUB_REF_NAME}\`.
+
+          - Workflow run: ${RUN_URL}
+          - Action required: inspect the run logs and re-run **Renew Signed Update Manifest** before the 30-day attestation window expires."
+          EXISTING="$(gh issue list --state open --search "\"${TITLE}\" in:title" --json number --jq '.[0].number // empty' || true)"
+          if [[ -n "${EXISTING}" ]]; then
+            gh issue comment "${EXISTING}" --body "${BODY}"
+          else
+            gh issue create --title "${TITLE}" --body "${BODY}"
+          fi
