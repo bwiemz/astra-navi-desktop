@@ -20,6 +20,7 @@ import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { setDaemonHandsOff } from "../src/daemon/runtime/operations.ts";
 import type { DaemonRuntimeHost } from "../src/daemon/runtime/types.ts";
 import { registerWorkspaceWorkflowSubsystem } from "../src/core/workflowRunner.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const tempDirs: string[] = [];
 
@@ -221,7 +222,7 @@ describe("Fourth look Wave 2: exclusions, workers, hands-off, reminders, phone &
       encoding: "utf8",
     }).trim();
     expect(branches).toBe("");
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("2.3: merges workers started from a tag, commit SHA, or remote ref without trapping on 'Switch back to v1'", async () => {
     const root = await makeTempDir("astra-fl4-w2-baseref-");
@@ -591,7 +592,7 @@ describe("Fourth look Wave 2: exclusions, workers, hands-off, reminders, phone &
     );
     expect(outerLockCycles).toBeGreaterThanOrEqual(16);
     store2.dispose();
-  }, 20_000);
+  }, testLimit(20_000));
 
   it("2.6: phone biometric step-up preserves original approval notification and informs the user on cancel or failure", () => {
     const receiverSrc = readFileSync(
