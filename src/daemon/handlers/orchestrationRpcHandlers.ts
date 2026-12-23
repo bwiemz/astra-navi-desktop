@@ -245,6 +245,27 @@ export function createOrchestrationRpcHandlers(
         },
       );
     },
+    "mission.isolatedWorker.list": async () => {
+      const missions = deps.getMissions();
+      if (!missions) throw new Error("MissionControl is not initialized.");
+      const safety = missions.getEffectiveSafetyState();
+      const agentQueue =
+        deps.getAgentQueue?.() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null;
+      await restorePersistedIsolatedWorkers(agentQueue, missions.getIsolatedWorkspace());
+      const worktrees = await missions.listActiveWorktrees();
+      if (safety.locked) {
+        return {
+          ok: true,
+          vaultLocked: true,
+          worktrees: worktrees.map((w) => ({
+            missionId: w.missionId,
+            state: w.state,
+            createdAt: w.createdAt,
+          })),
+        };
+      }
+      return { ok: true, vaultLocked: false, worktrees };
+    },
     "mission.isolatedWorker.diff": async (params) => {
       const missions = deps.getMissions();
       if (!missions) throw new Error("MissionControl is not initialized.");
@@ -254,8 +275,86 @@ export function createOrchestrationRpcHandlers(
       const agentQueue =
         deps.getAgentQueue?.() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null;
       await restorePersistedIsolatedWorkers(agentQueue, missions.getIsolatedWorkspace());
+      await missions.restorePersistedWorktrees(missionId);
       const preview = await missions.inspectWorktreeDiff(missionId);
       return { ok: true, preview };
+    },
+    "mission.isolatedWorker.merge": async (params) => {
+      if (deps.config.value.handsOff) {
+        throw new Error('Refused isolatedWorker.merge: "Hands off the controls" is enabled.');
+      }
+      const missions = deps.getMissions();
+      if (!missions) throw new Error("MissionControl is not initialized.");
+      const safety = missions.getEffectiveSafetyState();
+      if (safety.handsOff) {
+        throw new Error('Refused isolatedWorker.merge: "Hands off the controls" is enabled.');
+      }
+      if (safety.locked) {
+        throw new Error("Refused isolatedWorker.merge: vault is locked.");
+      }
+      if (safety.away || params["away"] === true) {
+        throw new Error("Refused isolatedWorker.merge: local PC presence (pcOnly) is required.");
+      }
+      if (
+        safety.remote ||
+        params["remote"] === true ||
+        (params["channel"] !== undefined && params["channel"] !== "pc_local_console")
+      ) {
+        throw new Error("Refused isolatedWorker.merge: merge is strictly pcOnly (local PC console).");
+      }
+      if (params["ownerConfirmed"] !== true) {
+        throw new Error(
+          'Refused isolatedWorker.merge: explicit local owner confirmation ("ownerConfirmed: true") is required.',
+        );
+      }
+      const missionId =
+        typeof params["missionId"] === "string" ? params["missionId"].trim() : "";
+      if (!missionId) throw new Error('mission.isolatedWorker.merge requires "missionId".');
+      const expectedDiffDigest =
+        typeof params["expectedDiffDigest"] === "string"
+          ? params["expectedDiffDigest"].trim().toLowerCase()
+          : "";
+      if (!/^[0-9a-f]{64}$/.test(expectedDiffDigest)) {
+        throw new Error(
+          'mission.isolatedWorker.merge requires a 64-character hex "expectedDiffDigest" from diff inspection.',
+        );
+      }
+      const agentQueue =
+        deps.getAgentQueue?.() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null;
+      await restorePersistedIsolatedWorkers(agentQueue, missions.getIsolatedWorkspace());
+      await missions.restorePersistedWorktrees(missionId);
+      const liveDiff = await missions.inspectWorktreeDiff(missionId);
+      if (liveDiff.diffDigest.toLowerCase() !== expectedDiffDigest) {
+        return {
+          ok: false,
+          merged: false,
+          missionId,
+          branch: liveDiff.branch,
+          baseBranch: liveDiff.baseBranch,
+          blockedBy: "diff_changed",
+          reason:
+            "Worktree contents changed since diff inspection; inspect the updated diff and confirm merge again.",
+        };
+      }
+      const approvalToken = await missions.issueMergeApproval(missionId, {
+        channel: "pc_local_console",
+        away: false,
+        remote: false,
+        handsOff: false,
+      });
+      return missions.mergeWorktree(missionId, {
+        approvalToken,
+        channel: "pc_local_console",
+        ...(typeof params["commitMessage"] === "string" && params["commitMessage"].trim()
+          ? { commitMessage: params["commitMessage"].trim() }
+          : {}),
+        ...(typeof params["cleanupAfterMerge"] === "boolean"
+          ? { cleanupAfterMerge: params["cleanupAfterMerge"] }
+          : {}),
+        ...(typeof params["leaseEpoch"] === "number" && Number.isFinite(params["leaseEpoch"])
+          ? { leaseEpoch: Math.trunc(params["leaseEpoch"]) }
+          : {}),
+      });
     },
     "mission.isolatedWorker.cleanup": async (params) => {
       const missions = deps.getMissions();
@@ -266,6 +365,7 @@ export function createOrchestrationRpcHandlers(
       const agentQueue =
         deps.getAgentQueue?.() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null;
       await restorePersistedIsolatedWorkers(agentQueue, missions.getIsolatedWorkspace());
+      await missions.restorePersistedWorktrees(missionId);
       const reason =
         typeof params["reason"] === "string" && params["reason"].trim()
           ? params["reason"].trim().slice(0, 120)

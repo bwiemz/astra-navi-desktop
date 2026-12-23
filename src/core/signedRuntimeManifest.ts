@@ -1,4 +1,4 @@
-import { createHash, sign, timingSafeEqual, verify } from "node:crypto";
+import { createHash, createPublicKey, sign, timingSafeEqual, verify } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { chmod, lstat, mkdir, type FileHandle } from "node:fs/promises";
 import { dirname, isAbsolute, join, win32 } from "node:path";
@@ -62,6 +62,25 @@ export const MAX_MANIFEST_LIFETIME_MS = MAX_MANIFEST_LIFETIME_DAYS * 24 * 60 * 6
  */
 export const MAX_ROOT_MANIFEST_AGE_DAYS = 180 as const;
 export const MAX_ROOT_MANIFEST_AGE_MS = MAX_ROOT_MANIFEST_AGE_DAYS * 24 * 60 * 60 * 1000;
+
+/**
+ * Proactive warning threshold (`150 days`, 30 days before `MAX_ROOT_MANIFEST_AGE_DAYS`) so
+ * operators and users receive advance notice before a root-signed base manifest ages out.
+ */
+export const ROOT_MANIFEST_RENEWAL_WARNING_DAYS = 150 as const;
+export const ROOT_MANIFEST_RENEWAL_WARNING_MS =
+  ROOT_MANIFEST_RENEWAL_WARNING_DAYS * 24 * 60 * 60 * 1000;
+
+/** Computes the canonical SHA-256 hex fingerprint of an Ed25519 SPKI public key (DER form). */
+export function computeEd25519PublicKeyFingerprint(publicKeyPem: string): string {
+  const der = createPublicKey(publicKeyPem).export({ type: "spki", format: "der" });
+  return createHash("sha256").update(der).digest("hex");
+}
+
+/** Canonical `timestampAttestation.keyId` derived from a pinned Ed25519 SPKI timestamp public key. */
+export function computeTimestampKeyId(publicKeyPem: string): string {
+  return `timestamp-${computeEd25519PublicKeyFingerprint(publicKeyPem).slice(0, 16)}`;
+}
 
 /** Default tolerated clock skew when checking `issuedAt` against wall-clock time. */
 export const DEFAULT_MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
@@ -627,6 +646,10 @@ export type VerifySignedRuntimeManifestResult =
       updateAvailable: boolean;
       issuedAtMs: number;
       expiresAtMs: number;
+      /** Set when the base root-signed manifest reaches >= 150 days of its 180-day maximum age. */
+      rootRenewalWarning?: string;
+      rootAgeDays?: number;
+      daysUntilRootCap?: number;
     }
   | {
       ok: false;
@@ -778,8 +801,7 @@ export function verifySignedRuntimeManifest(
     const pinnedTsKeyIds = new Set<string>();
     for (const keyPem of tsKeys) {
       try {
-        const fp = createHash("sha256").update(keyPem).digest("hex").slice(0, 16);
-        pinnedTsKeyIds.add(`timestamp-${fp}`);
+        pinnedTsKeyIds.add(computeTimestampKeyId(keyPem));
       } catch {
         // ignore malformed key entry
       }
@@ -1010,12 +1032,33 @@ export function verifySignedRuntimeManifest(
     }
   }
 
+  const rootAgeMs = Math.max(0, now - baseIssuedAtMs);
+  const rootWarning =
+    rootAgeMs >= ROOT_MANIFEST_RENEWAL_WARNING_MS
+      ? (() => {
+          const rootAgeDays = Math.floor(rootAgeMs / (24 * 60 * 60 * 1000));
+          const daysUntilRootCap = Math.max(
+            0,
+            Math.ceil((MAX_ROOT_MANIFEST_AGE_MS - rootAgeMs) / (24 * 60 * 60 * 1000)),
+          );
+          const rootCapIso = new Date(baseIssuedAtMs + MAX_ROOT_MANIFEST_AGE_MS)
+            .toISOString()
+            .slice(0, 10);
+          return {
+            rootAgeDays,
+            daysUntilRootCap,
+            rootRenewalWarning: `Base root-signed runtime manifest is ${rootAgeDays} days old (${daysUntilRootCap} day(s) left before the ${MAX_ROOT_MANIFEST_AGE_DAYS}-day cap on ${rootCapIso}). Re-sign with the offline release key or publish a new release (see docs/RELEASING.md).`,
+          };
+        })()
+      : null;
+
   return {
     ok: true,
     manifest: verifiedManifest,
     updateAvailable,
     issuedAtMs: effectiveIssuedAtMs,
     expiresAtMs: effectiveExpiresAtMs,
+    ...(rootWarning ?? {}),
   };
 }
 

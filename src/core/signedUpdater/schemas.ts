@@ -127,6 +127,7 @@ export const StagedUpdateRecordSchema = z.object({
   version: z.string().min(1).max(64),
   channel: z.enum(["stable", "beta"]),
   sequenceNumber: z.number().int().min(1),
+  rootSequenceNumber: z.number().int().min(1).optional(),
   issuedAt: z.string().min(1).max(64),
   artifactId: z.string().min(1).max(128),
   artifactPath: z.string().min(1).max(1024),

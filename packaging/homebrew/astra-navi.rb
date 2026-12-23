@@ -10,7 +10,7 @@ cask "astra-navi" do
   on_intel do
     sha256 "REPLACE_WITH_RELEASE_SHA256_MACOS_X64_DMG"
 
-    url "https://github.com/bwiemz/astra-navi-desktop/releases/download/v#{version}/Astra.Navi.Desktop-#{version}-x64.dmg",
+    url "https://github.com/bwiemz/astra-navi-desktop/releases/download/v#{version}/Astra.Navi.Desktop-#{version}.dmg",
         verified: "github.com/bwiemz/astra-navi-desktop/"
   end
 

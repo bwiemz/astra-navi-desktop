@@ -237,6 +237,7 @@ export async function runMarkBootHealthy(
         : pending.version;
     await ctx.floorStore.advanceFloor({
       sequenceNumber: pending.sequenceNumber,
+      rootSequenceNumber: pending.rootSequenceNumber ?? pending.sequenceNumber,
       minInstalledVersion: nextMinVersion,
       lastManifestIssuedAt: pending.issuedAt,
     });

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { EncryptedStore } from "./encryptedStore.ts";
+import { KeyUnavailableError, type EncryptedStore } from "./encryptedStore.ts";
 import type { LiveSurfaceExcerpt, LiveSurfacePreview, LiveSurfacePurgeResult } from "./erasureLiveSurfaces.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import {
@@ -10,8 +10,10 @@ import {
 } from "./memory.ts";
 import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
-import { SealedDocument } from "./sealedFile.ts";
+import { isTransientSealedReadError, SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+
+const COMPANION_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000, 5_000, 10_000, 30_000] as const;
 
 /**
  * Hardened Affective Continuity Store (`S-1`).
@@ -680,8 +682,14 @@ function trustTierForCleanTurns(turns: number, current: CompanionTrustTier): Com
 export class CompanionStateStore {
   private readonly doc: SealedDocument;
   private readonly now: () => Date;
+  private readonly loadRetryDelaysMs: readonly number[];
   private state: CompanionStateData;
   private loaded = false;
+  private loadDeferred = false;
+  private loadPromise: Promise<CompanionStateData> | null = null;
+  private retryTimer: NodeJS.Timeout | null = null;
+  private retryAttempt = 0;
+  private disposed = false;
   private previousSnapshot: { turnId: string | null; state: CompanionStateData } | null = null;
   private writeChain: Promise<void> = Promise.resolve();
 
@@ -690,9 +698,12 @@ export class CompanionStateStore {
     options: {
       encryptedStore?: EncryptedStore | null;
       now?: () => Date;
+      /** Bounded backoff schedule for retrying transient startup lock errors. */
+      loadRetryDelaysMs?: readonly number[];
     } = {},
   ) {
     this.now = options.now ?? (() => new Date());
+    this.loadRetryDelaysMs = options.loadRetryDelaysMs ?? COMPANION_LOAD_RETRY_DELAYS_MS;
     this.doc = new SealedDocument(
       plainFile,
       options.encryptedStore ?? null,
@@ -706,27 +717,141 @@ export class CompanionStateStore {
     return this.doc.sealed;
   }
 
-  /** Loads sealed state from disk (starts clean if no file exists yet). */
-  async load(): Promise<CompanionStateData> {
-    const raw = await this.doc.read();
-    if (raw !== null) {
-      let parsed: CompanionStateData | null;
-      try {
-        parsed = parsePersistedState(JSON.parse(raw), this.now());
-      } catch {
-        parsed = null;
-      }
-      if (parsed) {
-        this.state = parsed;
-      } else {
-        // It opened but is not something she can read (damaged, or written by a newer
-        // version): she starts empty, and the next save keeps his copy beside the new one.
-        this.state = defaultState(this.now());
-        this.doc.keepAsideOnNextWrite();
+  /** True while startup load is deferred waiting for a transient lock on `companion-state.enc`. */
+  get isLoadDeferred(): boolean {
+    return this.loadDeferred;
+  }
+
+  private clearRetryTimer(): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+  }
+
+  private scheduleLoadRetry(): void {
+    this.clearRetryTimer();
+    if (this.disposed || this.loaded) return;
+    const capDelay =
+      this.loadRetryDelaysMs.length > 0
+        ? (this.loadRetryDelaysMs[this.loadRetryDelaysMs.length - 1] ?? 30_000)
+        : 30_000;
+    const delay =
+      this.retryAttempt < this.loadRetryDelaysMs.length
+        ? (this.loadRetryDelaysMs[this.retryAttempt] ?? capDelay)
+        : capDelay;
+    this.retryAttempt += 1;
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.load().catch(() => undefined);
+    }, delay);
+    this.retryTimer.unref?.();
+  }
+
+  /** Stops any background retry timer (called on daemon/app teardown). */
+  dispose(): void {
+    this.disposed = true;
+    this.clearRetryTimer();
+  }
+
+  private mergeRecoveredDiskIntoCurrent(
+    diskState: CompanionStateData,
+    current: CompanionStateData,
+  ): CompanionStateData {
+    const rank: Record<CompanionTrustTier, number> = {
+      new: 0,
+      familiar: 1,
+      trusted: 2,
+      close: 3,
+    };
+    const merged = cloneState(current);
+    merged.cleanTurnCount = Math.max(diskState.cleanTurnCount, current.cleanTurnCount);
+    merged.trustTier =
+      rank[diskState.trustTier] > rank[current.trustTier] ? diskState.trustTier : current.trustTier;
+    if (merged.recentTopic === null && diskState.recentTopic !== null) {
+      merged.recentTopic = diskState.recentTopic;
+    }
+    if (merged.rapportStyle === null && diskState.rapportStyle !== null) {
+      merged.rapportStyle = diskState.rapportStyle;
+    }
+    if (merged.mood === "calm" && diskState.mood !== "calm") {
+      merged.mood = diskState.mood;
+    }
+    if (merged.energy === "steady" && diskState.energy !== "steady") {
+      merged.energy = diskState.energy;
+    }
+    const highlights = new Map<string, CompanionHighlightEntry>();
+    for (const h of [...diskState.recentHighlights, ...current.recentHighlights]) {
+      highlights.set(h.summary.toLowerCase(), { ...h });
+    }
+    merged.recentHighlights = pruneExpiredHighlights([...highlights.values()], this.now());
+    const jokes = new Map<string, RunningJokeEntry>();
+    for (const j of [...diskState.runningJokes, ...current.runningJokes]) {
+      const key = j.label.toLowerCase();
+      const prev = jokes.get(key);
+      if (!prev || (j.lastUsedDate && (!prev.lastUsedDate || j.lastUsedDate > prev.lastUsedDate))) {
+        jokes.set(key, { ...j });
       }
     }
-    this.loaded = true;
-    return this.snapshot();
+    merged.runningJokes = [...jokes.values()].slice(-MAX_RUNNING_JOKES);
+    if (
+      diskState.lastJokeUsedDate &&
+      (!merged.lastJokeUsedDate || diskState.lastJokeUsedDate > merged.lastJokeUsedDate)
+    ) {
+      merged.lastJokeUsedDate = diskState.lastJokeUsedDate;
+    }
+    return merged;
+  }
+
+  /**
+   * Loads sealed state from disk (starts clean if no file exists yet).
+   * Tolerates transient lock errors (`EBUSY`/`EAGAIN`/key unavailable) at startup by deferring
+   * and retrying in the background without crashing daemon startup or overwriting on-disk state.
+   */
+  async load(): Promise<CompanionStateData> {
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async (): Promise<CompanionStateData> => {
+      let raw: string | null;
+      try {
+        raw = await this.doc.read();
+      } catch (error) {
+        if (error instanceof KeyUnavailableError || isTransientSealedReadError(error)) {
+          this.loadDeferred = true;
+          this.loaded = false;
+          console.warn(
+            "[companion-state] saved companion state temporarily unreadable; will retry.",
+            error,
+          );
+          this.scheduleLoadRetry();
+          return this.snapshot();
+        }
+        throw error;
+      }
+      if (raw !== null) {
+        let parsed: CompanionStateData | null;
+        try {
+          parsed = parsePersistedState(JSON.parse(raw), this.now());
+        } catch {
+          parsed = null;
+        }
+        if (parsed) {
+          this.state = this.loadDeferred
+            ? this.mergeRecoveredDiskIntoCurrent(parsed, this.state)
+            : parsed;
+        } else {
+          // It opened but is not something she can read (damaged, or written by a newer
+          // version): she starts empty, and the next save keeps his copy beside the new one.
+          this.state = defaultState(this.now());
+          this.doc.keepAsideOnNextWrite();
+        }
+      }
+      this.loaded = true;
+      this.loadDeferred = false;
+      this.retryAttempt = 0;
+      this.clearRetryTimer();
+      return this.snapshot();
+    })().finally(() => {
+      this.loadPromise = null;
+    });
+    return this.loadPromise;
   }
 
   /** Returns a defensive copy of the current affective continuity state (with expired highlights pruned). */
@@ -1081,11 +1206,37 @@ export class CompanionStateStore {
     await this.writeChain.catch(() => undefined);
   }
 
-  private persist(next: CompanionStateData): Promise<void> {
-    const payload = `${JSON.stringify(next, null, 2)}\n`;
+  private persist(next: CompanionStateData, options: { allowClobberDeferred?: boolean } = {}): Promise<void> {
     this.writeChain = this.writeChain
       .catch(() => undefined)
-      .then(() => this.doc.write(payload));
+      .then(async () => {
+        let toWrite = next;
+        if (!options.allowClobberDeferred && (this.loadDeferred || this.doc.hasTransientReadFailure())) {
+          // Reconcile the previously locked on-disk file before writing so we never overwrite
+          // persisted continuity state with an empty startup shell.
+          const diskRaw = await this.doc.read();
+          if (diskRaw !== null) {
+            let parsed: CompanionStateData | null;
+            try {
+              parsed = parsePersistedState(JSON.parse(diskRaw), this.now());
+            } catch {
+              parsed = null;
+            }
+            if (parsed) {
+              toWrite = this.mergeRecoveredDiskIntoCurrent(parsed, next);
+              this.state = toWrite;
+            } else {
+              this.doc.keepAsideOnNextWrite();
+            }
+          }
+          this.loaded = true;
+          this.loadDeferred = false;
+          this.retryAttempt = 0;
+          this.clearRetryTimer();
+        }
+        const payload = `${JSON.stringify(toWrite, null, 2)}\n`;
+        await this.doc.write(payload);
+      });
     return this.writeChain;
   }
 
@@ -1331,7 +1482,10 @@ export class CompanionStateStore {
     if (!needle) {
       this.state = defaultState(this.now());
       this.previousSnapshot = null;
-      await this.persist(this.state);
+      this.loaded = true;
+      this.loadDeferred = false;
+      this.clearRetryTimer();
+      await this.persist(this.state, { allowClobberDeferred: true });
       return true;
     }
 
@@ -1400,6 +1554,13 @@ export class CompanionStateStore {
   async purgeForErasure(matchTokens: readonly string[]): Promise<LiveSurfacePurgeResult> {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
+    if (this.loadDeferred || this.doc.hasTransientReadFailure()) {
+      await this.load();
+      if (this.loadDeferred || this.doc.hasTransientReadFailure()) {
+        const memResidual = this.previewForErasure(matchTokens).count;
+        return { executed: false, purgedCount: 0, residualCount: Math.max(memResidual, 1) };
+      }
+    }
     const next = cloneState(this.state);
     let purgedCount = 0;
     if (next.recentTopic && matcher.matches(next.recentTopic)) {

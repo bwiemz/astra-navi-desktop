@@ -75,6 +75,7 @@ import type {
   SubWorkerCowApproveApplyRequest,
   SubWorkerCowCodeActRequest,
   SubWorkerCowDispatchRequest,
+  SubWorkerCowMergeWorktreeRequest,
   SubWorkerCowSnapshot,
   SubWorkerCowWorkbenchBridge,
 } from "../shared/v72SubWorkerCowIpc.ts";
@@ -387,6 +388,16 @@ const subWorkerCow: SubWorkerCowWorkbenchBridge = {
     ipcRenderer.invoke("subworker-cow:approve-apply", request) as Promise<SubWorkerCowActionResult>,
   discardWorktree: (proposalId: string) =>
     ipcRenderer.invoke("subworker-cow:discard-worktree", proposalId) as Promise<SubWorkerCowActionResult>,
+  mergeIsolatedWorktree: (request: SubWorkerCowMergeWorktreeRequest) =>
+    ipcRenderer.invoke(
+      "subworker-cow:merge-isolated-worktree",
+      request,
+    ) as Promise<SubWorkerCowActionResult>,
+  cleanupIsolatedWorktree: (missionId: string) =>
+    ipcRenderer.invoke(
+      "subworker-cow:cleanup-isolated-worktree",
+      missionId,
+    ) as Promise<SubWorkerCowActionResult>,
   runCodeAct: (request: SubWorkerCowCodeActRequest) =>
     ipcRenderer.invoke("subworker-cow:run-codeact", request) as Promise<SubWorkerCowActionResult>,
   abortAll: (reason?: string) =>

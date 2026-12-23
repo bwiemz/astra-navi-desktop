@@ -304,6 +304,93 @@ export function renderWorkbenchSubWorkerCowDiffPanel(
   cowCard.append(proposalsList);
   wrap.append(cowCard);
 
+  // 3b. Pending & Crash-Recovered Isolated Worker Git Worktrees (PC-only merge)
+  const isolatedCard = el("div", "card stack");
+  isolatedCard.append(
+    el("h2", undefined, "Isolated Worker Git Worktrees (PC-Only Merge)"),
+    el(
+      "p",
+      "muted",
+      "Finished or crash-recovered isolated worker branches stay separate from your base branch until you inspect the diff and explicitly approve a local PC-only merge or discard the worktree.",
+    ),
+  );
+  const isolatedList = el("div", "stack");
+  isolatedList.id = "subworker-isolated-worktrees-list";
+  const isolatedWorktrees = snapshot.isolatedWorktrees ?? [];
+  if (isolatedWorktrees.length === 0) {
+    isolatedList.append(
+      el("div", "muted", "No pending isolated worker git worktrees."),
+    );
+  } else {
+    for (const wt of isolatedWorktrees) {
+      const row = el("div", "list-row stack");
+      row.dataset["isolatedMissionId"] = wt.missionId;
+      const head = el("div", "row-between");
+      head.append(
+        el("strong", undefined, `${wt.missionId} (${wt.branch} -> ${wt.baseBranch})`),
+        el("span", wt.hasChanges ? "badge warn" : "badge", wt.hasChanges ? "PENDING MERGE" : "NO CHANGES"),
+      );
+      row.append(head);
+
+      const meta = el("div", "btn-row");
+      meta.append(
+        el("span", "badge mono", `Digest: ${wt.diffDigest ? `${wt.diffDigest.slice(0, 16)}…` : "none"}`),
+        el("span", "badge", `Files: ${wt.changedFiles.join(", ") || "none"}`),
+      );
+      row.append(meta);
+
+      const diffPre = el("pre", "code-box");
+      diffPre.textContent = wt.unifiedDiff || wt.stat || "(no changes recorded)";
+      row.append(diffPre);
+
+      const actions = el("div", "btn-row");
+      const mergeBtn = el(
+        "button",
+        "btn-primary",
+        wt.truncated ? "Truncated Diff (Review Locally)" : "Approve & Merge (PC-Only)",
+      );
+      mergeBtn.type = "button";
+      mergeBtn.dataset["isolatedMerge"] = wt.missionId;
+      mergeBtn.disabled =
+        snapshot.vaultLocked || snapshot.handsOff || !wt.diffDigest || wt.truncated;
+      mergeBtn.addEventListener("click", async () => {
+        mergeBtn.disabled = true;
+        try {
+          const res = await ops.subWorkerCow.mergeIsolatedWorktree({
+            missionId: wt.missionId,
+            expectedDiffDigest: wt.diffDigest,
+            ownerConfirmed: true,
+          });
+          ops.setStatus(res.message);
+          await ops.refresh();
+        } catch (error) {
+          ops.setStatus(error instanceof Error ? error.message : String(error));
+        }
+      });
+
+      const cleanupBtn = el("button", "btn-danger", "Discard Worktree");
+      cleanupBtn.type = "button";
+      cleanupBtn.dataset["isolatedCleanup"] = wt.missionId;
+      cleanupBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
+      cleanupBtn.addEventListener("click", async () => {
+        cleanupBtn.disabled = true;
+        try {
+          const res = await ops.subWorkerCow.cleanupIsolatedWorktree(wt.missionId);
+          ops.setStatus(res.message);
+          await ops.refresh();
+        } catch (error) {
+          ops.setStatus(error instanceof Error ? error.message : String(error));
+        }
+      });
+
+      actions.append(mergeBtn, cleanupBtn);
+      row.append(actions);
+      isolatedList.append(row);
+    }
+  }
+  isolatedCard.append(isolatedList);
+  wrap.append(isolatedCard);
+
   // 4. Sandboxed WASI-0.3 `CodeAct` Script Runner & Fuel / Value-Level IFC Audit Log
   const codeActCard = el("div", "card stack");
   codeActCard.append(

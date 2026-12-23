@@ -186,12 +186,7 @@ export function buildWingetManifestFiles(input) {
   );
 
   if (input.requireAllHashes) {
-    const missing = [
-      ["x64Nsis", x64Nsis],
-      ["arm64Nsis", arm64Nsis],
-      ["x64Msix", x64Msix],
-      ["arm64Msix", arm64Msix],
-    ]
+    const missing = [["x64Nsis", x64Nsis]]
       .filter(([, entry]) => !entry.resolved)
       .map(([name]) => name);
     if (missing.length > 0) {
@@ -214,6 +209,41 @@ export function buildWingetManifestFiles(input) {
     "ManifestVersion: 1.6.0",
     "",
   ].join("\n");
+
+  const installerLines = [
+    "  - Architecture: x64",
+    "    InstallerType: nullsoft",
+    `    InstallerUrl: ${x64NsisUrl}`,
+    `    InstallerSha256: ${x64Nsis.sha256}`,
+  ];
+  if (arm64Nsis.resolved) {
+    installerLines.push(
+      "  - Architecture: arm64",
+      "    InstallerType: nullsoft",
+      `    InstallerUrl: ${arm64NsisUrl}`,
+      `    InstallerSha256: ${arm64Nsis.sha256}`,
+    );
+  }
+  if (x64Msix.resolved) {
+    installerLines.push(
+      "  - Architecture: x64",
+      "    InstallerType: msix",
+      `    PackageFamilyName: ${packageFamilyName}`,
+      `    InstallerUrl: ${x64MsixUrl}`,
+      `    InstallerSha256: ${x64Msix.sha256}`,
+      `    SignatureSha256: ${x64MsixSig.sha256}`,
+    );
+  }
+  if (arm64Msix.resolved) {
+    installerLines.push(
+      "  - Architecture: arm64",
+      "    InstallerType: msix",
+      `    PackageFamilyName: ${packageFamilyName}`,
+      `    InstallerUrl: ${arm64MsixUrl}`,
+      `    InstallerSha256: ${arm64Msix.sha256}`,
+      `    SignatureSha256: ${arm64MsixSig.sha256}`,
+    );
+  }
 
   const installerYaml = [
     "# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json",
@@ -238,26 +268,7 @@ export function buildWingetManifestFiles(input) {
     `    DisplayVersion: ${version}`,
     "    ProductCode: app.astranavi.Desktop",
     "Installers:",
-    "  - Architecture: x64",
-    "    InstallerType: nullsoft",
-    `    InstallerUrl: ${x64NsisUrl}`,
-    `    InstallerSha256: ${x64Nsis.sha256}`,
-    "  - Architecture: arm64",
-    "    InstallerType: nullsoft",
-    `    InstallerUrl: ${arm64NsisUrl}`,
-    `    InstallerSha256: ${arm64Nsis.sha256}`,
-    "  - Architecture: x64",
-    "    InstallerType: msix",
-    `    PackageFamilyName: ${packageFamilyName}`,
-    `    InstallerUrl: ${x64MsixUrl}`,
-    `    InstallerSha256: ${x64Msix.sha256}`,
-    `    SignatureSha256: ${x64MsixSig.sha256}`,
-    "  - Architecture: arm64",
-    "    InstallerType: msix",
-    `    PackageFamilyName: ${packageFamilyName}`,
-    `    InstallerUrl: ${arm64MsixUrl}`,
-    `    InstallerSha256: ${arm64Msix.sha256}`,
-    `    SignatureSha256: ${arm64MsixSig.sha256}`,
+    ...installerLines,
     "ManifestType: installer",
     "ManifestVersion: 1.6.0",
     "",

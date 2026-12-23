@@ -11,6 +11,7 @@ import {
   DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
   UpdateFloorStore,
   downloadPinnedArtifact,
+  effectiveManifestFreshness,
   selectManifestArtifact,
   stageVerifiedBytesAtomically,
   verifyPinnedBinaryBeforeSpawn,
@@ -1125,10 +1126,12 @@ export class AutoUpdaterController {
     // Advance sealed anti-rollback floor monotonically once dual verification passes.
     let updatedFloor: UpdateFloorState | null = currentFloor;
     if (this.floorStore) {
+      const freshness = effectiveManifestFreshness(verified.manifest);
       updatedFloor = await this.floorStore.advanceFloor({
-        sequenceNumber: verified.manifest.sequenceNumber,
+        sequenceNumber: freshness.sequenceNumber,
+        rootSequenceNumber: verified.manifest.sequenceNumber,
         minInstalledVersion: verified.manifest.appVersion,
-        lastManifestIssuedAt: verified.manifest.issuedAt,
+        lastManifestIssuedAt: freshness.issuedAt,
       });
     }
 

@@ -377,6 +377,7 @@ export function createDaemonRuntimeHandlers(
     getEngine: () => daemon.getEngine(),
     getManagedLlamaServer: () => cloudCascade.getManagedLlamaServer(),
     getWorkspaceDir: () => daemon.getWorkspaceDir(),
+    getMissions: () => daemon.getMissions(),
     isLocked: () => daemon.isLocked() || ctx.isScreenLocked(),
     getMemoryStore: () => daemon.getMemoryStore(),
     getMemoryDreamer: () => daemon.getMemoryDreamer(),

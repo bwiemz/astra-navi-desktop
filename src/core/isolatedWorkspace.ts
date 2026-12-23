@@ -612,6 +612,12 @@ export class IsolatedWorkspaceManager {
     return this.gitWorktrees.restoreWorktree(info);
   }
 
+  /** Discovers orphaned `astra/mission-*` worktrees left on disk after a crash. */
+  async discoverOrphanedWorktrees(): Promise<MissionWorktreeInfo[]> {
+    if (this.disposed) return [];
+    return this.gitWorktrees.discoverOrphanedWorktrees();
+  }
+
   /** Inspects diffstat + unified diff preview for an active mission worktree. */
   async inspectWorktreeDiff(missionId: string): Promise<WorktreeDiffPreview> {
     return this.gitWorktrees.inspectWorktreeDiff(missionId);

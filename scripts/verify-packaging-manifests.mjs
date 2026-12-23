@@ -451,7 +451,7 @@ async function checkWinget(root, semver) {
       }
     }
 
-    for (const requiredCombo of ["nullsoft:x64", "nullsoft:arm64", "msix:x64", "msix:arm64"]) {
+    for (const requiredCombo of ["nullsoft:x64"]) {
       if (!seenCombos.has(requiredCombo)) {
         failures.push(`AstraNavi.Desktop.installer.yaml missing required installer entry: ${requiredCombo}`);
       }
@@ -478,7 +478,7 @@ async function checkWinget(root, semver) {
     ok: failures.length === 0,
     detail:
       failures.length === 0
-        ? `WinGet 1.6 multi-file manifests valid (${semver}, x64+arm64 NSIS & MSIX, silent switches)`
+        ? `WinGet 1.6 multi-file manifests valid (${semver}, published Windows installer entries, silent switches)`
         : failures.join("; "),
     failures,
   };
@@ -537,8 +537,14 @@ async function checkHomebrew(root, semver) {
       if (!SHA256_OR_PLACEHOLDER_RE.test(intelSha)) {
         failures.push(`Homebrew on_intel sha256 invalid: "${intelSha}"`);
       }
-      if (!/x64\.dmg/.test(intelBlock) || !/https:\/\//.test(intelBlock)) {
-        failures.push("Homebrew on_intel block must reference HTTPS x64 DMG URL");
+      if (
+        !intelBlock.includes("Astra.Navi.Desktop-#{version}.dmg") ||
+        /-x64\.dmg/.test(intelBlock) ||
+        !/https:\/\//.test(intelBlock)
+      ) {
+        failures.push(
+          "Homebrew on_intel block must reference HTTPS Astra.Navi.Desktop-#{version}.dmg (no -x64 suffix)",
+        );
       }
     }
 
