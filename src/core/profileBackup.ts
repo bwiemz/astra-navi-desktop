@@ -1123,7 +1123,6 @@ export async function importProfileBackup(
     journalPath = join(backupsRoot, RESTORE_JOURNAL_FILE);
     const journal: RestoreJournal = {
       version: 1,
-      startedAt: new Date().toISOString(),
       snapshotDirName: basename(snapshotDir),
       sealedCopies: Boolean(sealWith),
       hadFiles: [...originals.keys()],
