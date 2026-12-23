@@ -3,8 +3,10 @@
 # then offers to paired phones. Needs the tools fetched by scripts/setup-android.sh.
 #
 # Modes:
-#   scripts/build-android.sh                       # Dev/local build using user data keystore
-#   scripts/build-android.sh --release             # Release build using permanent external keystore
+#   scripts/build-android.sh                       # Dev/local APK using user data keystore
+#   scripts/build-android.sh --aab                 # Also build & verify Play Store .aab bundle
+#   scripts/build-android.sh --release             # Release APK using permanent external keystore
+#   scripts/build-android.sh --release --aab       # Release APK + Play Store signed .aab bundle
 #   scripts/build-android.sh --init-release-key <path>  # Creates a permanent EC PKCS12 release keystore
 set -euo pipefail
 
@@ -17,15 +19,21 @@ tools="${ASTRA_NAVI_ANDROID_TOOLS:-${AI_CHAN_ANDROID_TOOLS:-${default_tools}}}"
 default_data="${xdg_data}/astra-navi"
 [[ ! -d "${default_data}" && -d "${xdg_data}/ai-chan" ]] && default_data="${xdg_data}/ai-chan"
 data="${ASTRA_NAVI_DATA_DIR:-${AI_CHAN_DATA_DIR:-${default_data}}}"
-bt="${tools}/sdk/build-tools/35.0.0"
-platform="${tools}/sdk/platforms/android-35/android.jar"
+bt="${tools}/sdk/build-tools/36.0.0"
+platform="${tools}/sdk/platforms/android-36/android.jar"
+bundletool="${tools}/bundletool/bundletool-all-1.18.3.jar"
 
 release_mode=false
+build_aab=false
 init_key_path=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --release)
       release_mode=true
+      shift
+      ;;
+    --aab)
+      build_aab=true
       shift
       ;;
     --init-release-key)
@@ -94,6 +102,10 @@ export PATH="${JAVA_HOME}/bin:${PATH}"
 
 if [[ ! -x "${JAVA_HOME}/bin/javac" || ! -f "${platform}" || ! -x "${bt}/d8" ]]; then
   echo "The Android build tools are not here yet. Run scripts/setup-android.sh first." >&2
+  exit 1
+fi
+if [[ "${build_aab}" == "true" && ! -f "${bundletool}" ]]; then
+  echo "Google bundletool is not here yet (${bundletool}). Run scripts/setup-android.sh first." >&2
   exit 1
 fi
 
@@ -165,7 +177,7 @@ code="$(($(date +%s) / 60))"
 "${bt}/aapt2" compile --dir "${src}/res" -o "${out}/res.zip"
 "${bt}/aapt2" link -o "${out}/unsigned.apk" -I "${platform}" \
   --manifest "${src}/AndroidManifest.xml" --java "${out}/gen" \
-  --min-sdk-version 29 --target-sdk-version 34 \
+  --min-sdk-version 29 --target-sdk-version 36 \
   --version-code "${code}" --version-name "${name:-0.1.0}" \
   "${out}/res.zip"
 
@@ -191,7 +203,62 @@ fi
 "${bt}/zipalign" -c -P 16 4 "${out}/astra-navi.apk"
 "${bt}/apksigner" verify --print-certs "${out}/astra-navi.apk" | grep -E "Signer #1 certificate DN:|Signer #1 certificate SHA-256 digest:" || "${bt}/apksigner" verify "${out}/astra-navi.apk"
 
+if [[ "${build_aab}" == "true" ]]; then
+  "${bt}/aapt2" link --proto-format -o "${out}/base-proto.apk" -I "${platform}" \
+    --manifest "${src}/AndroidManifest.xml" \
+    --min-sdk-version 29 --target-sdk-version 36 \
+    --version-code "${code}" --version-name "${name:-0.1.0}" \
+    "${out}/res.zip"
+  mkdir -p "${out}/base-stage/manifest" "${out}/base-stage/dex"
+  unzip -q "${out}/base-proto.apk" -d "${out}/base-stage"
+  mv "${out}/base-stage/AndroidManifest.xml" "${out}/base-stage/manifest/AndroidManifest.xml"
+  cp "${out}/dex/"*.dex "${out}/base-stage/dex/"
+  python3 -c '
+import os, sys, zipfile
+stage, dest = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for root, dirs, files in os.walk(stage):
+        dirs.sort()
+        for name in sorted(files):
+            full = os.path.join(root, name)
+            rel = os.path.relpath(full, stage)
+            zf.write(full, rel)
+' "${out}/base-stage" "${out}/base.zip"
+  java -jar "${bundletool}" build-bundle \
+    --modules="${out}/base.zip" \
+    --output="${out}/unsigned.aab"
+
+  aab_pass_file="${pass_file}"
+  tmp_aab_pass=""
+  if [[ -z "${aab_pass_file}" ]]; then
+    tmp_aab_pass="$(mktemp)"
+    chmod 600 "${tmp_aab_pass}"
+    printf '%s' "${pass_env}" >"${tmp_aab_pass}"
+    aab_pass_file="${tmp_aab_pass}"
+  fi
+  cleanup_aab_pass() {
+    if [[ -n "${tmp_aab_pass:-}" ]]; then
+      rm -f "${tmp_aab_pass}"
+    fi
+  }
+  trap cleanup_aab_pass EXIT
+  jarsigner -digestalg SHA-256 \
+    -keystore "${key}" -storetype PKCS12 \
+    -storepass:file "${aab_pass_file}" \
+    -signedjar "${out}/astra-navi.aab" \
+    "${out}/unsigned.aab" "${alias_name}" >/dev/null
+  cleanup_aab_pass
+  trap - EXIT
+  if ! verify_out="$(jarsigner -verify "${out}/astra-navi.aab" 2>&1)" || ! printf '%s\n' "${verify_out}" | grep -Fq "jar verified."; then
+    printf '%s\n' "${verify_out:-jarsigner verification failed}" >&2
+    exit 1
+  fi
+  java -jar "${bundletool}" validate --bundle="${out}/astra-navi.aab" >/dev/null
+  echo "Built & validated ${out}/astra-navi.aab ($(du -h "${out}/astra-navi.aab" | cut -f1), targetSdk 36, build ${code})"
+fi
+
 rm -rf "${out}/gen" "${out}/classes" "${out}/dex" "${out}/res.zip" "${out}/unsigned.apk" \
-  "${out}/aligned.apk" "${out}/astra-navi.apk.idsig"
+  "${out}/aligned.apk" "${out}/astra-navi.apk.idsig" "${out}/base-proto.apk" \
+  "${out}/base-stage" "${out}/base.zip" "${out}/unsigned.aab"
 printf '%s\n' "${name:-0.1.0}" >"${out}/version"
-echo "Built ${out}/astra-navi.apk ($(du -h "${out}/astra-navi.apk" | cut -f1), version ${name:-0.1.0}, build ${code}, mode $([[ "${release_mode}" == "true" ]] && echo release || echo dev))"
+echo "Built ${out}/astra-navi.apk ($(du -h "${out}/astra-navi.apk" | cut -f1), version ${name:-0.1.0}, build ${code}, targetSdk 36, mode $([[ "${release_mode}" == "true" ]] && echo release || echo dev))"

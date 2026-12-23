@@ -1019,16 +1019,21 @@ describe("Phase v7.4 Track 2: Prosody-Coupled VRM Choreography, Zero-XR station-
       join(xdgData, "astra-navi-android"),
       join(xdgData, "ai-chan-android"),
     ].filter((d): d is string => Boolean(d));
+    const resolveAndroidJar = (d: string): string | null => {
+      for (const api of ["android-36", "android-35"]) {
+        const jar = join(d, "sdk", "platforms", api, "android.jar");
+        if (existsSync(jar)) return jar;
+      }
+      return null;
+    };
     const foundTools = toolDirs.find(
-      (d) =>
-        existsSync(join(d, "jdk", "bin", "javac")) &&
-        existsSync(join(d, "sdk", "platforms", "android-35", "android.jar")),
+      (d) => existsSync(join(d, "jdk", "bin", "javac")) && resolveAndroidJar(d) !== null,
     );
-    if (foundTools) {
+    const androidJar = foundTools ? resolveAndroidJar(foundTools) : null;
+    if (foundTools && androidJar) {
       const outDir = await mkdtemp(join(tmpdir(), "astra-v74-javac-"));
       activeDirs.push(outDir);
       const javac = join(foundTools, "jdk", "bin", "javac");
-      const androidJar = join(foundTools, "sdk", "platforms", "android-35", "android.jar");
       await execFileAsync(javac, [
         "--release",
         "17",
