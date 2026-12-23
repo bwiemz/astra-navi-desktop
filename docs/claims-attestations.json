@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-23T01:37:41.015Z",
-  "attestedCommit": "0067837968f3da3086ecee84408076ffaec6ac84",
+  "generatedAt": "2026-12-23T02:11:44.599Z",
+  "attestedCommit": "0dc30d7c429b5abd2f5a0d89adeda5d2ee2be843",
   "tierCounts": {
     "A": 84,
     "B": 100,
@@ -2055,15 +2055,15 @@
       "claimId": "CLM-91",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "d0adcf13da6ddcc6ef3d9e652c82b1958d384440",
-      "attestedAt": "2026-12-22T23:51:21.728Z",
+      "attestedCommit": "0dc30d7c429b5abd2f5a0d89adeda5d2ee2be843",
+      "attestedAt": "2026-12-23T02:11:44.599Z",
       "rowDigest": "517ee177408888ab8b9f8430663d119ab1eb676037d0ed667422b0fba667601c",
       "citedFiles": {
         "ios-app/Package.swift": "4a0a536f4e344613a235a3f9e595cfda27bec89a39fd5d07f60f4b5a4f51adf9",
         "ios-app/Sources/AstraWatchStation/WatchAudioBridge.swift": "0ae6003a870dbe27b6eb1761135dfa304b949e55929b9fac30a590c2ee5b2aaf",
         "ios-app/Sources/AstraWatchStation/WatchStationView.swift": "ca4074401cae9a279a9e41b675e77c44414bc99e4bac0eef21c5e9f7c666b2d3",
         "README.md": "a7bb6810543c9a06874673513698f4359095fda8df2f98a1e2f25bb3ce06289d",
-        "scripts/build-wear.sh": "b08d704975ffd64334e5e12c533c4c3f0e64b5556c3c139d9a5776e51a039642",
+        "scripts/build-wear.sh": "a73045d1eb9b4f4f4fa6c9b9df8cb5b364e719d7ca5115b2556978fa93ee5f64",
         "tests/androidCompanionSecurity.test.ts": "1427969db048aedfbf44ec4ceed04a53b2c3819230aa898ca123c14ca1f6ecfe",
         "tests/phoneOutboxRefusals.test.ts": "d31d1dcd362d2eeebf25422b7b32aef69ac87a8bee4b4839f1dd2025a068e46d",
         "wear-app/AndroidManifest.xml": "8a85531b11088aa065a8ce8ab4b5ddab1e0ed03f0848d75a9a3c2b2effc2a31c",
@@ -2071,7 +2071,7 @@
         "wear-app/java/app/astranavi/watch/WatchTokenVault.java": "414612f6cf8ae91ef5f6575c3678664e201c699b4ff91bf53395a9166fd66ede",
         "wear-app/java/app/astranavi/watch/WearPhoneRelayClient.java": "22a4bf06123eb6c812e7915acf1239831c078020bf5b451850c357357f66bc73"
       },
-      "attestationDigest": "6bb9767db1afd23c23456a1a27bbb62fd32d3c217c020d912ce82ea987a8e506"
+      "attestationDigest": "8707162cad1f87a99ae1978b6b2a59d065aeb82f4c0d84e96aba74cb325237ed"
     },
     "CLM-92": {
       "claimId": "CLM-92",
@@ -4324,13 +4324,13 @@
       "claimId": "CLM-182",
       "tier": "A",
       "status": "verified",
-      "attestedCommit": "d0adcf13da6ddcc6ef3d9e652c82b1958d384440",
-      "attestedAt": "2026-12-22T23:55:07.272Z",
+      "attestedCommit": "0dc30d7c429b5abd2f5a0d89adeda5d2ee2be843",
+      "attestedAt": "2026-12-23T02:11:44.599Z",
       "rowDigest": "ffb5746d74428e70fc3d275c2afb1818e74a79b8afd66d33b2b76f2d77e4fb3c",
       "citedFiles": {
         "evals/results/BENCHMARKS.md": "ff28e2d7872fa722704a5191a93c4db3c1254bf7513e11aa8dc35a7c06b7dfa7",
-        "scripts/build-android.sh": "f194608683102a089ddb7beaf796a65d4158bde162ef9b1dccbe6e500b7aaf52",
-        "scripts/build-wear.sh": "b08d704975ffd64334e5e12c533c4c3f0e64b5556c3c139d9a5776e51a039642",
+        "scripts/build-android.sh": "0de3c89a950f767784fc92f52552c8ede7c7aa45bacd4b62b3f547c56edce238",
+        "scripts/build-wear.sh": "a73045d1eb9b4f4f4fa6c9b9df8cb5b364e719d7ca5115b2556978fa93ee5f64",
         "scripts/eval-llama-diffusion-probe.ts": "9100001ae8aa402bcada37032c9bf1a9384120f115798f2d5ef63b5f5124ad94",
         "src/core/brain.ts": "45379b3c2264a0c01c11ca9eae76474b361a0b9ffa2bb7361d15ecadd9b24e38",
         "src/core/continuity.ts": "8fb309b47d156cd5720429138d2d01a09872da1ebb868e0f4de15f5bb921798c",
@@ -4362,7 +4362,7 @@
         "xr-app/src/main/kotlin/app/astranavi/xr/XrGlimmerHudActivity.kt": "1019c10634a7907943b0347cdc2986f9194c291d08ed3d5f5d9b725f363cc21a",
         "xr-app/src/main/kotlin/app/astranavi/xr/XrProjectedGlassesHost.kt": "3b8c4f4b21ec89969a460a0f66b01c0f03ed09d8d9589c906429fbff6b7f2e6b"
       },
-      "attestationDigest": "9176292afbdf37d38126a70a84b653ea101571b717e5c862003380b3f6ee3004"
+      "attestationDigest": "59101e9fd9ec69ab5689045809086491316a50c2a9d16c4a5e397f3f7f28dd7a"
     },
     "CLM-183": {
       "claimId": "CLM-183",
@@ -5776,13 +5776,13 @@
       "claimId": "CLM-223",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "0067837968f3da3086ecee84408076ffaec6ac84",
-      "attestedAt": "2026-12-23T01:37:41.015Z",
-      "rowDigest": "4a29b045c668b67eaada0da0b8865f001f097e497e677933ca3b251a6be57c0e",
+      "attestedCommit": "0dc30d7c429b5abd2f5a0d89adeda5d2ee2be843",
+      "attestedAt": "2026-12-23T02:11:44.599Z",
+      "rowDigest": "f87432cf75cb33d12d613d44977706e1d596d446a41fc9a27f68620b06160831",
       "citedFiles": {
         ".github/workflows/ci.yml": "55927a0893cb899b1c876413b2081747e28ce45bb2548344c72a4e1becdd4bcc",
         ".github/workflows/release.yml": "658a40be4a81703d7ccf8a26f363a2064209b7ab6b3f1fe928434b34cf7d1328",
-        "docs/GOOGLE_PLAY_RELEASE.md": "decbff46549ef2a8cee3d29cb47b82c2e16baa0f06d8e60d53ca14ca04f6072e",
+        "docs/GOOGLE_PLAY_RELEASE.md": "a15e7a85e50296b163a81e63629ffa01d140afa968af72e454b1bb3bbe29f537",
         "docs/PRIVACY_POLICY.md": "2500f3fba547d067204300fc4473597c5a677980306562974934d33457a6821d",
         "phone-app/java/app/astranavi/station/CompanionSettingsScreen.java": "8d07b1327699ea7e13c57840f0470e27ac85672c27d9c24da9948e2ae994fd38",
         "phone-app/java/app/astranavi/station/CompanionStateStore.java": "7b54473439ebb8cf669daf7763b8211fed9b716b4900fd0f58729d2ae7ecb7e9",
@@ -5790,18 +5790,18 @@
         "phone-app/res/values-ja/strings.xml": "6a459e472bf0a30138180118fe938b675d305ead4295bbbeb1af5321d62b7b67",
         "phone-app/res/values-zh/strings.xml": "e31127346060a8b52a0a00602c4fa6cffec33562a400cde7a567414b2d806003",
         "phone-app/res/values/strings.xml": "eefd4a0ccc1f3ac65f1dbefacbf3a101887f39263d5a8c5e7224a6ee38cb2588",
-        "scripts/build-android.sh": "f194608683102a089ddb7beaf796a65d4158bde162ef9b1dccbe6e500b7aaf52",
-        "scripts/build-wear.sh": "b08d704975ffd64334e5e12c533c4c3f0e64b5556c3c139d9a5776e51a039642",
+        "scripts/build-android.sh": "0de3c89a950f767784fc92f52552c8ede7c7aa45bacd4b62b3f547c56edce238",
+        "scripts/build-wear.sh": "a73045d1eb9b4f4f4fa6c9b9df8cb5b364e719d7ca5115b2556978fa93ee5f64",
         "scripts/publish-google-play.mjs": "9bf198e4f533ab23169b225775e6c74257cacfd3f9589200ead31dd2d78826cb",
         "scripts/setup-android.sh": "551c4ac7e8e9290edcbde802a543e41d6fb55758e72d621538f9c0db5996ab6a",
         "scripts/sign-release.ts": "56fab1dc060f24b35a10d8b041a1f2355894a46fb32afd9c3bf391226783fc59",
         "tests/android15Manifest.test.ts": "1f31a3dd033b50552dbf7333379c3cb861bae0ab1e803ed11d95f9603aa8ef5a",
         "tests/androidCompanionSecurity.test.ts": "1427969db048aedfbf44ec4ceed04a53b2c3819230aa898ca123c14ca1f6ecfe",
         "tests/auditWave2Followup.test.ts": "8535d7924c7263f8e610f94d90af611d439331774fbd04e49f70cdeef0a83431",
-        "tests/googlePlayReadiness.test.ts": "7d1614d34a2b813718791c743a52583546b1646f99fb6d82e2345cbc8beb001f",
+        "tests/googlePlayReadiness.test.ts": "5fbf598b872c344e6e67f16330179037bf871cc514d45a3181df576784cf61c8",
         "tests/releaseHardening.test.ts": "f5d6caf0c706e830c18d1284da8c74bfe3f8b76839475b86c570f7f1f42308a3"
       },
-      "attestationDigest": "e5a60ae0891e7d132ec5dd9fb057ed907470fb62dd16724c1d36c26be7964c96"
+      "attestationDigest": "4c591a19e6f86e9dccedec388abb6b231bb0216535fcc598751872082e39e12a"
     }
   }
 }

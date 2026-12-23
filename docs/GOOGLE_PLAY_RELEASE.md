@@ -15,7 +15,9 @@ bash scripts/setup-android.sh
 bash scripts/build-android.sh --init-release-key ~/.local/share/astra-navi-release/android-release.p12
 ```
 
-Back up **both** `android-release.p12` and `android-release.pass` offline. This key serves as your **Google Play Upload Key** (Play App Signing manages the store signing key).
+Back up **both** `android-release.p12` and `android-release.pass` offline. This creates an **RSA 4096-bit (`SHA256withRSA`)** keystore required by Google Play App Signing as your **Google Play Upload Key** (Play App Signing manages the store signing key; ECDSA keys are rejected by Play Console AAB upload verification).
+
+> **Note:** If you previously generated an older EC (`secp256r1`) release keystore before this update and have not yet uploaded an accepted bundle to Play Console, move/remove that old `.p12`/`.pass` pair and re-run `--init-release-key` to create a Play-compatible RSA-4096 upload key.
 
 ### Building Signed Release `.apk` + `.aab` Locally
 

@@ -7,7 +7,7 @@
 #   scripts/build-android.sh --aab                 # Also build & verify Play Store .aab bundle
 #   scripts/build-android.sh --release             # Release APK using permanent external keystore
 #   scripts/build-android.sh --release --aab       # Release APK + Play Store signed .aab bundle
-#   scripts/build-android.sh --init-release-key <path>  # Creates a permanent EC PKCS12 release keystore
+#   scripts/build-android.sh --init-release-key <path>  # Creates a permanent RSA-4096 PKCS12 Play upload keystore
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -86,7 +86,7 @@ if [[ -n "${init_key_path}" ]]; then
     head -c 32 /dev/urandom | base64 | tr -d '\n/+=' >"${pass_file}"
     "${keytool_bin}" -genkeypair -keystore "${init_key_path}" -storetype PKCS12 \
       -storepass:file "${pass_file}" -alias astranavi-release \
-      -keyalg EC -groupname secp256r1 -validity 10950 \
+      -keyalg RSA -keysize 4096 -sigalg SHA256withRSA -validity 10000 \
       -dname "CN=Astra Navi Desktop Release,O=Astra Navi Project" >/dev/null
   )
   chmod 600 "${init_key_path}" "${pass_file}"
@@ -156,7 +156,7 @@ else
       umask 077
       head -c 24 /dev/urandom | base64 | tr -d '\n/+=' >"${pass_file}"
       keytool -genkeypair -keystore "${key}" -storetype PKCS12 -storepass:file "${pass_file}" \
-        -alias "${alias_name}" -keyalg EC -groupname secp256r1 -validity 10950 \
+        -alias "${alias_name}" -keyalg RSA -keysize 4096 -sigalg SHA256withRSA -validity 10000 \
         -dname "CN=Astra Navi companion app (built on this computer)" >/dev/null 2>&1
     )
   elif ! keytool -list -keystore "${key}" -storetype PKCS12 -storepass:file "${pass_file}" -alias "${alias_name}" >/dev/null 2>&1; then
@@ -228,27 +228,31 @@ with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     --modules="${out}/base.zip" \
     --output="${out}/unsigned.aab"
 
-  aab_pass_file="${pass_file}"
-  tmp_aab_pass=""
-  if [[ -z "${aab_pass_file}" ]]; then
-    tmp_aab_pass="$(mktemp)"
-    chmod 600 "${tmp_aab_pass}"
-    printf '%s' "${pass_env}" >"${tmp_aab_pass}"
-    aab_pass_file="${tmp_aab_pass}"
-  fi
-  cleanup_aab_pass() {
-    if [[ -n "${tmp_aab_pass:-}" ]]; then
-      rm -f "${tmp_aab_pass}"
+  if [[ "${release_mode}" == "true" ]]; then
+    if [[ -n "${pass_file}" ]]; then
+      key_info="$(keytool -list -v -keystore "${key}" -storetype PKCS12 -storepass:file "${pass_file}" -alias "${alias_name}" 2>/dev/null || true)"
+    else
+      key_info="$(keytool -list -v -keystore "${key}" -storetype PKCS12 -storepass:env ASTRA_NAVI_ANDROID_RELEASE_PASS -alias "${alias_name}" 2>/dev/null || true)"
     fi
-  }
-  trap cleanup_aab_pass EXIT
-  jarsigner -digestalg SHA-256 \
-    -keystore "${key}" -storetype PKCS12 \
-    -storepass:file "${aab_pass_file}" \
-    -signedjar "${out}/astra-navi.aab" \
-    "${out}/unsigned.aab" "${alias_name}" >/dev/null
-  cleanup_aab_pass
-  trap - EXIT
+    if ! printf '%s\n' "${key_info}" | grep -q "RSA key"; then
+      echo "Warning: Release keystore ${key} does not use an RSA key; Google Play App Signing requires an RSA >= 2048-bit upload key (recreate with --init-release-key)." >&2
+    fi
+  fi
+  # Sign the App Bundle with Android's apksig V1SchemeSigner (matching Android Gradle Plugin's
+  # FinalizeBundleTask: v1 JAR signing only, zero JDK 21 jarsigner PKCS#7 SignedAttributes).
+  if [[ -n "${pass_file}" ]]; then
+    "${bt}/apksigner" sign --ks "${key}" --ks-type PKCS12 --ks-key-alias "${alias_name}" \
+      --ks-pass "file:${pass_file}" --min-sdk-version 29 \
+      --v1-signing-enabled true --v2-signing-enabled false \
+      --v3-signing-enabled false --v4-signing-enabled false \
+      --out "${out}/astra-navi.aab" "${out}/unsigned.aab"
+  else
+    "${bt}/apksigner" sign --ks "${key}" --ks-type PKCS12 --ks-key-alias "${alias_name}" \
+      --ks-pass "env:ASTRA_NAVI_ANDROID_RELEASE_PASS" --min-sdk-version 29 \
+      --v1-signing-enabled true --v2-signing-enabled false \
+      --v3-signing-enabled false --v4-signing-enabled false \
+      --out "${out}/astra-navi.aab" "${out}/unsigned.aab"
+  fi
   if ! verify_out="$(jarsigner -verify "${out}/astra-navi.aab" 2>&1)" || ! printf '%s\n' "${verify_out}" | grep -Fq "jar verified."; then
     printf '%s\n' "${verify_out:-jarsigner verification failed}" >&2
     exit 1
