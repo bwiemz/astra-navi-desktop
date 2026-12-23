@@ -65,40 +65,40 @@ jobs:
             -p runtime-manifest.json \
             -p SHA256SUMS.txt \
             -p SHA256SUMS.txt.sig
-      # The key goes from the secret to one file under runner.temp that only this user can
-      # read, and nowhere else: it is never printed and never passed on a command line.
-      - name: Write the release key to a private file, or stop if there is none
+      # Dedicated online timestamp key (TUF two-key split): it can only countersign
+      # timestampAttestation freshness metadata over an already root-signed manifest.
+      - name: Write the timestamp key to a private file, or stop if there is none
         env:
-          PLUGIN_RELEASE_KEY_PEM: ${{ secrets.PLUGIN_RELEASE_KEY_PEM }}
-          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
+          MANIFEST_TIMESTAMP_KEY_PEM: ${{ secrets.MANIFEST_TIMESTAMP_KEY_PEM }}
+          TIMESTAMP_KEY_FILE: ${{ runner.temp }}/manifest-timestamp-key.pem
         run: |
-          if [[ -z "${PLUGIN_RELEASE_KEY_PEM}" ]]; then
-            echo "::error::The PLUGIN_RELEASE_KEY_PEM secret of the 'manifest-renewal' environment is not set. See docs/RELEASING.md."
+          if [[ -z "${MANIFEST_TIMESTAMP_KEY_PEM}" ]]; then
+            echo "::error::The MANIFEST_TIMESTAMP_KEY_PEM secret of the 'manifest-renewal' environment is not set. See docs/RELEASING.md."
             exit 1
           fi
           umask 077
-          printf '%s\n' "${PLUGIN_RELEASE_KEY_PEM}" > "${RELEASE_KEY_FILE}"
-          chmod 600 "${RELEASE_KEY_FILE}"
-      - name: Stop unless the key is the one pinned in the app
+          printf '%s\n' "${MANIFEST_TIMESTAMP_KEY_PEM}" > "${TIMESTAMP_KEY_FILE}"
+          chmod 600 "${TIMESTAMP_KEY_FILE}"
+      - name: Stop unless the timestamp key is the one pinned in the app
         env:
-          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
-        run: node scripts/sign-release.ts check-key --key-file "${RELEASE_KEY_FILE}"
-      - name: Renew runtime-manifest.json with a fresh validity window
+          TIMESTAMP_KEY_FILE: ${{ runner.temp }}/manifest-timestamp-key.pem
+        run: node scripts/sign-release.ts check-timestamp-key --key-file "${TIMESTAMP_KEY_FILE}"
+      - name: Countersign runtime-manifest.json with a fresh timestamp attestation
         env:
-          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
+          TIMESTAMP_KEY_FILE: ${{ runner.temp }}/manifest-timestamp-key.pem
         run: |
           node scripts/sign-release.ts renew-runtime-manifest \
-            --key-file "${RELEASE_KEY_FILE}" \
+            --timestamp-key-file "${TIMESTAMP_KEY_FILE}" \
             --manifest renew-work/runtime-manifest.json \
             --checksums renew-work/SHA256SUMS.txt \
             --out renew-work/runtime-manifest.renewed.json \
             --lifetime-days "${RENEW_LIFETIME_DAYS}"
-      - name: Delete the release key file
+      - name: Delete the timestamp key file
         if: always()
         env:
-          RELEASE_KEY_FILE: ${{ runner.temp }}/plugin-release-key.pem
-        run: rm -f "${RELEASE_KEY_FILE}"
-      - name: Verify the renewed manifest against the pinned public key and signed checksums
+          TIMESTAMP_KEY_FILE: ${{ runner.temp }}/manifest-timestamp-key.pem
+        run: rm -f "${TIMESTAMP_KEY_FILE}"
+      - name: Verify the renewed manifest against both pinned public keys and signed checksums
         run: |
           test -s renew-work/runtime-manifest.renewed.json
           node scripts/sign-release.ts verify-runtime-manifest \
@@ -111,4 +111,4 @@ jobs:
         run: |
           mv renew-work/runtime-manifest.renewed.json renew-work/runtime-manifest.json
           gh release upload "${TARGET_TAG}" renew-work/runtime-manifest.json --clobber
-          echo "Renewed runtime-manifest.json on release ${TARGET_TAG}."
+          echo "Renewed timestamp attestation on runtime-manifest.json for release ${TARGET_TAG}."
