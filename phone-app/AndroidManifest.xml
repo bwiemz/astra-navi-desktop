@@ -140,5 +140,10 @@
         <receiver
             android:name=".PresenceReceiver"
             android:exported="false" />
+        <provider
+            android:name=".CameraCaptureProvider"
+            android:authorities="app.astranavi.station.camera.provider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

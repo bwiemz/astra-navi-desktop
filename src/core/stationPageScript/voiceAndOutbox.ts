@@ -401,7 +401,10 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- offline que
   function resetVoiceButton() {
     voiceRecording = false;
     voiceHold.dataset.recording = "";
-    voiceHold.textContent = "Hold";
+    if (typeof voiceHold.setAttribute === "function") {
+      voiceHold.setAttribute("aria-label", "Hold to talk");
+      voiceHold.setAttribute("aria-pressed", "false");
+    }
   }
   function stopWebVoice(shouldSend) {
     var active = webAudio;
@@ -482,7 +485,10 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- offline que
     if (voiceSpeaking) interruptVoiceReply();
     voiceRecording = true;
     voiceHold.dataset.recording = "yes";
-    voiceHold.textContent = "Release";
+    if (typeof voiceHold.setAttribute === "function") {
+      voiceHold.setAttribute("aria-label", "Release to send");
+      voiceHold.setAttribute("aria-pressed", "true");
+    }
     if (canNativeVoice()) {
       try { app.startVoice(); } catch (e) { window.aiChanVoiceError("Could not start voice recording."); }
       return;
@@ -704,9 +710,36 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- offline que
       );
     } catch (e) { alertsSwitch.checked = false; }
     alertsNote.textContent = "";
+    var hasCompanionSettings = Boolean(app && typeof app.openCompanionSettings === "function");
+    var hasCompanionOffline = Boolean(app && typeof app.openOfflineMode === "function");
+    var hasCompanionPtt = Boolean(app && typeof app.openNativePtt === "function");
+    if (companionSettingsOpen) companionSettingsOpen.hidden = !hasCompanionSettings;
+    if (companionOfflineOpen) companionOfflineOpen.hidden = !hasCompanionOffline;
+    if (companionPttOpen) companionPttOpen.hidden = !hasCompanionPtt;
+    if (companionAppSection) {
+      companionAppSection.hidden = !(hasCompanionSettings || hasCompanionOffline || hasCompanionPtt);
+    }
     offerApp();
     if (sheet.showModal) sheet.showModal(); else sheet.setAttribute("open", "");
   });
+  if (companionSettingsOpen) {
+    companionSettingsOpen.addEventListener("click", function () {
+      if (sheet && typeof sheet.close === "function") sheet.close();
+      try { if (app && typeof app.openCompanionSettings === "function") app.openCompanionSettings(); } catch (e) { /* ignore */ }
+    });
+  }
+  if (companionOfflineOpen) {
+    companionOfflineOpen.addEventListener("click", function () {
+      if (sheet && typeof sheet.close === "function") sheet.close();
+      try { if (app && typeof app.openOfflineMode === "function") app.openOfflineMode(); } catch (e) { /* ignore */ }
+    });
+  }
+  if (companionPttOpen) {
+    companionPttOpen.addEventListener("click", function () {
+      if (sheet && typeof sheet.close === "function") sheet.close();
+      try { if (app && typeof app.openNativePtt === "function") app.openNativePtt(); } catch (e) { /* ignore */ }
+    });
+  }
   alertsSwitch.addEventListener("change", function () {
     if (!canPollAlerts() || !token) {
       alertsSwitch.checked = false;

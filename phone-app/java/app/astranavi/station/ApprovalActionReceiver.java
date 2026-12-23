@@ -11,8 +11,11 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Base64;
 import android.util.Log;
+import android.widget.Toast;
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -166,6 +169,11 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                     AstraStatusWidgetProvider.refreshAll(context);
                                     VoiceWidgetProvider.refreshAll(context);
                                     AlertPollerService.pollNow(context);
+                                    showToast(
+                                            context,
+                                            allow
+                                                    ? R.string.approval_toast_approved
+                                                    : R.string.approval_toast_declined);
                                 } else if (status == 401) {
                                     String need = parseJsonString(respBody, "need");
                                     TokenVault.clearToken(prefs, MainActivity.KEY_SESSION_TOKEN);
@@ -181,6 +189,26 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                                     + targetId);
                                     postBiometricStepUpNotification(
                                             context, prefs, nm, targetId, isRecovery, allow, notifyId);
+                                    showToast(context, R.string.approval_toast_verify);
+                                } else if (status == 404 || status == 409 || status == 410) {
+                                    clearPendingStepUp(prefs);
+                                    if (nm != null && notifyId != 0) {
+                                        nm.cancel(notifyId);
+                                    }
+                                    if (nm != null) {
+                                        nm.cancel(STEP_UP_NOTIFY_ID);
+                                        if (isRecovery) {
+                                            nm.cancel(AlertPollerService.RECOVERY_NOTIFY_ID);
+                                        }
+                                    }
+                                    if (isRecovery) {
+                                        CompanionStateStore.noteRecoveryAnswered(context, targetId);
+                                    } else {
+                                        CompanionStateStore.noteApprovalAnswered(context, targetId);
+                                    }
+                                    AstraStatusWidgetProvider.refreshAll(context);
+                                    VoiceWidgetProvider.refreshAll(context);
+                                    showToast(context, R.string.approval_toast_already_answered);
                                 } else if (status == 403) {
                                     String errCode = parseJsonString(respBody, "error");
                                     String structuredCode = parseJsonString(respBody, "code");
@@ -205,10 +233,19 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                         AstraStatusWidgetProvider.refreshAll(context);
                                         VoiceWidgetProvider.refreshAll(context);
                                         postPcOnlyNotification(context, nm, reason);
+                                    } else {
+                                        showToast(context, R.string.approval_toast_unreachable);
                                     }
+                                } else {
+                                    Log.w(TAG, "Approval action HTTP " + status + " id=" + targetId);
+                                    showToast(context, R.string.approval_toast_unreachable);
                                 }
-                            } catch (Exception ignored) {
+                            } catch (Exception err) {
                                 // Best-effort when away from LAN; mission remains safely paused.
+                                Log.w(
+                                        TAG,
+                                        "Approval action failed: " + err.getClass().getSimpleName());
+                                showToast(context, R.string.approval_toast_unreachable);
                             } finally {
                                 if (conn != null) conn.disconnect();
                                 pending.finish();
@@ -284,8 +321,12 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                                                     context.getString(
                                                             R.string.biometric_stepup_notif_body)))
                             .setContentIntent(pi)
+                            .setOnlyAlertOnce(false)
                             .setAutoCancel(true)
                             .build();
+            if (originalNotifyId != 0 && originalNotifyId != STEP_UP_NOTIFY_ID) {
+                nm.cancel(originalNotifyId);
+            }
             nm.notify(STEP_UP_NOTIFY_ID, notif);
             return;
         }
@@ -332,6 +373,13 @@ public final class ApprovalActionReceiver extends BroadcastReceiver {
                         NotificationManager.IMPORTANCE_HIGH);
         channel.setDescription(context.getString(R.string.alerts_channel_desc));
         nm.createNotificationChannel(channel);
+    }
+
+    private static void showToast(final Context context, final int resId) {
+        if (context == null) return;
+        final Context appCtx = context.getApplicationContext();
+        new Handler(Looper.getMainLooper())
+                .post(() -> Toast.makeText(appCtx, resId, Toast.LENGTH_SHORT).show());
     }
 
     private static boolean canPostNotifications(Context context) {

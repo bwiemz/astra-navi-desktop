@@ -7,6 +7,7 @@ import android.app.Dialog;
 import android.app.NotificationManager;
 import android.appwidget.AppWidgetManager;
 import android.bluetooth.BluetoothDevice;
+import android.content.ClipData;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -184,6 +185,7 @@ public final class MainActivity extends Activity {
     private String pendingCameraOrigin;
     private String pendingCameraBearer;
     private WebView pendingCameraPage;
+    private File pendingCameraOutputFile;
     private boolean cameraCaptureInFlight;
     private NsdManager nsdManager;
     private NsdManager.DiscoveryListener nsdDiscovery;
@@ -415,6 +417,20 @@ public final class MainActivity extends Activity {
     }
 
     private void handleScannedQrPayload(String payload) {
+        String trimmed = payload == null ? "" : payload.trim();
+        Uri scanned = trimmed.isEmpty() ? null : Uri.parse(trimmed);
+        String scheme = scanned == null ? null : scanned.getScheme();
+        if (scanned != null
+                && ("astranavi".equals(scheme) || "aichan".equals(scheme))
+                && "station".equals(scanned.getHost())) {
+            if (handleStationUri(scanned)) {
+                return;
+            }
+            Log.w("AstraQrScanner", "Rejected invalid station QR pairing link");
+            render();
+            showMeshRejectedDialog("Invalid station QR pairing link.");
+            return;
+        }
         PrivateMeshValidator.ParseResult parsed =
                 PrivateMeshValidator.parsePairMeshDeepLink(payload);
         if (!parsed.ok) {
@@ -769,6 +785,10 @@ public final class MainActivity extends Activity {
         }
         // The link has been read; it must not be acted on again if the screen is rebuilt.
         intent.setData(null);
+        return handleStationUri(link);
+    }
+
+    private boolean handleStationUri(Uri link) {
         final String at = link.getQueryParameter("at");
         final String print = upper(link.getQueryParameter("fp"));
         final String code = link.getQueryParameter("code");
@@ -1377,6 +1397,13 @@ public final class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void setDeviceToken(final String bearerToken) {
+            root.post(() -> {
+                if (herPage(page, origin)) setDeviceTokenNow(bearerToken);
+            });
+        }
+
+        @JavascriptInterface
         public void setAlertPolling(final boolean on, final String token) {
             root.post(() -> {
                 if (herPage(page, origin)) setAlertPollingNow(on, token);
@@ -1656,9 +1683,31 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void setAlertPollingNow(boolean on, String token) {
-        if (!on || token == null || !DEVICE_TOKEN.matcher(token).matches()) {
+    private void setDeviceTokenNow(String bearerToken) {
+        if (bearerToken == null || bearerToken.isEmpty()) {
             TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
+            prefs.edit()
+                    .remove(KEY_ALERT_ENABLED)
+                    .remove(KEY_LAST_ALERT_ID)
+                    .apply();
+            AlertPollerService.cancel(this);
+            PresenceMonitorService.cancel(this);
+            return;
+        }
+        if (!DEVICE_TOKEN.matcher(bearerToken).matches()) {
+            return;
+        }
+        if (TokenVault.putToken(prefs, KEY_ALERT_TOKEN, bearerToken)) {
+            if (CompanionStateStore.isPresenceEnabled(this)
+                    && prefs.getString(KEY_ADDRESS, null) != null
+                    && prefs.getString(KEY_FINGERPRINT, null) != null) {
+                PresenceMonitorService.schedule(this);
+            }
+        }
+    }
+
+    private void setAlertPollingNow(boolean on, String token) {
+        if (!on) {
             prefs.edit()
                     .remove(KEY_ALERT_ENABLED)
                     .remove(KEY_LAST_ALERT_ID)
@@ -1666,7 +1715,14 @@ public final class MainActivity extends Activity {
             AlertPollerService.cancel(this);
             return;
         }
-        if (!TokenVault.putToken(prefs, KEY_ALERT_TOKEN, token)) {
+        boolean hasToken = false;
+        if (token != null && DEVICE_TOKEN.matcher(token).matches()) {
+            hasToken = TokenVault.putToken(prefs, KEY_ALERT_TOKEN, token);
+        } else {
+            String existing = TokenVault.getToken(prefs, KEY_ALERT_TOKEN);
+            hasToken = existing != null && DEVICE_TOKEN.matcher(existing).matches();
+        }
+        if (!hasToken) {
             prefs.edit()
                     .remove(KEY_ALERT_ENABLED)
                     .apply();
@@ -1978,29 +2034,47 @@ public final class MainActivity extends Activity {
         final String targetOrigin = pendingCameraOrigin;
         final String reqId = pendingCameraRequestId;
         final String bearer = pendingCameraBearer;
+        final File outputFile = pendingCameraOutputFile;
+        pendingCameraOutputFile = null;
         clearPendingCamera();
-        if (targetPage == null || reqId == null || !herPage(targetPage, targetOrigin)) return;
-        if (resultCode != RESULT_OK || data == null || data.getExtras() == null) {
-            tell(
-                    targetPage,
-                    "window.astraNaviCameraError && window.astraNaviCameraError("
-                            + JSONObject.quote("Camera capture cancelled.")
-                            + ")");
-            return;
+        final byte[] jpegBytes;
+        try {
+            if (targetPage == null || reqId == null || !herPage(targetPage, targetOrigin)) return;
+            if (resultCode != RESULT_OK) {
+                tell(
+                        targetPage,
+                        "window.astraNaviCameraError && window.astraNaviCameraError("
+                                + JSONObject.quote("Camera capture cancelled.")
+                                + ")");
+                return;
+            }
+            byte[] captured = null;
+            if (outputFile != null && outputFile.exists() && outputFile.length() > 0) {
+                captured =
+                        CameraCaptureProvider.decodeAndCompressForUpload(
+                                outputFile, 1600, MAX_CAMERA_UPLOAD_BYTES);
+            }
+            if (captured == null && data != null && data.getExtras() != null) {
+                Object rawExtra = data.getExtras().get("data");
+                if (rawExtra instanceof Bitmap) {
+                    Bitmap frame = (Bitmap) rawExtra;
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    frame.compress(Bitmap.CompressFormat.JPEG, 85, baos);
+                    captured = baos.toByteArray();
+                }
+            }
+            if (captured == null || captured.length == 0) {
+                tell(
+                        targetPage,
+                        "window.astraNaviCameraError && window.astraNaviCameraError("
+                                + JSONObject.quote("No camera frame returned.")
+                                + ")");
+                return;
+            }
+            jpegBytes = captured;
+        } finally {
+            CameraCaptureProvider.deleteQuietly(outputFile);
         }
-        Object rawExtra = data.getExtras().get("data");
-        if (!(rawExtra instanceof Bitmap)) {
-            tell(
-                    targetPage,
-                    "window.astraNaviCameraError && window.astraNaviCameraError("
-                            + JSONObject.quote("No camera frame returned.")
-                            + ")");
-            return;
-        }
-        Bitmap frame = (Bitmap) rawExtra;
-        ByteArrayOutputStream baos = new ByteArrayOutputStream();
-        frame.compress(Bitmap.CompressFormat.JPEG, 85, baos);
-        byte[] jpegBytes = baos.toByteArray();
         if (jpegBytes.length > MAX_CAMERA_UPLOAD_BYTES) {
             tell(
                     targetPage,
@@ -2064,6 +2138,8 @@ public final class MainActivity extends Activity {
         pendingCameraOrigin = null;
         pendingCameraBearer = null;
         pendingCameraPage = null;
+        CameraCaptureProvider.deleteQuietly(pendingCameraOutputFile);
+        pendingCameraOutputFile = null;
     }
 
     private void startCameraBorrowNow(
@@ -2101,6 +2177,14 @@ public final class MainActivity extends Activity {
             }
             clearPendingCamera();
             return;
+        }
+        CameraCaptureProvider.CaptureTarget target = CameraCaptureProvider.createTempTarget(this);
+        if (target != null) {
+            pendingCameraOutputFile = target.file;
+            capture.putExtra(MediaStore.EXTRA_OUTPUT, target.uri);
+            capture.addFlags(
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            capture.setClipData(ClipData.newRawUri("camera_capture", target.uri));
         }
         cameraCaptureInFlight = true;
         try {
@@ -2482,7 +2566,8 @@ public final class MainActivity extends Activity {
                 || fp == null
                 || bearer == null
                 || !hasStrongCheck()) {
-            // No hardware biometric key enrolled on this phone: Station WebView handles sign-in.
+            // No hardware biometric key enrolled on this phone: guide user to sign in.
+            Toast.makeText(this, R.string.approval_toast_sign_in, Toast.LENGTH_LONG).show();
             return;
         }
         try {
@@ -3173,7 +3258,11 @@ public final class MainActivity extends Activity {
                                                                             + " tokens in "
                                                                             + res.durationMs
                                                                             + " ms · Queued for PC sync")
-                                                                    : finalReply);
+                                                                    : (!updatedSummary.modelReady
+                                                                            ? getString(
+                                                                                    R.string
+                                                                                            .offline_model_missing_queue_hint)
+                                                                            : finalReply));
                                                     modelInfo.setText(formatOfflineBanner(updatedSummary));
                                                     missionBody.setText(
                                                             formatMissionContextLines(updatedSummary));
@@ -3189,6 +3278,22 @@ public final class MainActivity extends Activity {
                 };
         sendBtn.setOnClickListener((View v) -> submitOffline.run());
         panel.addView(sendBtn);
+
+        final TextView offlineOutboxCount = words("", 13f, false);
+        offlineOutboxCount.setTextColor(getColor(R.color.soft));
+        updateNativeOutboxLabel(offlineOutboxCount);
+        Button queueForPcBtn = button(R.string.offline_queue_for_pc_button, false);
+        queueForPcBtn.setOnClickListener(
+                (View v) -> {
+                    String text = input.getText() == null ? "" : input.getText().toString().trim();
+                    if (text.isEmpty()) return;
+                    enqueueNativeOutbox(text);
+                    input.setText("");
+                    updateNativeOutboxLabel(offlineOutboxCount);
+                    statusLine.setText(R.string.offline_queued_for_pc_status);
+                });
+        panel.addView(queueForPcBtn);
+        panel.addView(offlineOutboxCount);
 
         panel.addView(transcript);
         renderOfflineTranscript(transcript);

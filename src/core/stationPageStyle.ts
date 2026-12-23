@@ -925,6 +925,11 @@ body[data-link="lost"] .start .away { display: inline; }
 }
 #stop { background: var(--lemon); }
 .voice-hold {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  padding: 10px 12px;
   background: var(--sky);
   user-select: none;
   -webkit-user-select: none;
@@ -932,7 +937,8 @@ body[data-link="lost"] .start .away { display: inline; }
   touch-action: none;
   -webkit-tap-highlight-color: transparent;
 }
-.voice-hold[data-recording="yes"] { background: var(--blush); color: #1b1f3b; }
+.voice-mic-icon { width: 20px; height: 20px; display: block; pointer-events: none; }
+.voice-hold[data-recording="yes"] { background: var(--blush); color: #1b1f3b; box-shadow: 0 0 0 3px rgba(255, 107, 139, 0.35); }
 .voice-interrupt { background: var(--lemon); color: #1b1f3b; }
 .outbox {
   margin: 0 14px 8px;

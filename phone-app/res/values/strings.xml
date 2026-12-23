@@ -152,4 +152,13 @@
     <string name="presence_bg_disclosure_decline">Not now</string>
     <string name="presence_bg_disclosure_inline">Location notice: Android requires Location ("Allow all the time") to read Wi-Fi SSID/BSSID for Home/Away presence even when the app is closed or not in use. Checked locally; only Home/Away status is sent to your paired PC.</string>
     <string name="presence_bg_disclosure_declined_status">Background location skipped — foreground &amp; Bluetooth presence remain available.</string>
+    <string name="approval_toast_approved">Approved</string>
+    <string name="approval_toast_declined">Declined</string>
+    <string name="approval_toast_verify">Tap the notification to verify and finish approval</string>
+    <string name="approval_toast_already_answered">Already answered</string>
+    <string name="approval_toast_unreachable">Could not reach PC Station</string>
+    <string name="approval_toast_sign_in">Sign in to finish this approval</string>
+    <string name="offline_queue_for_pc_button">Queue for PC Station</string>
+    <string name="offline_queued_for_pc_status">Queued for PC Station — will send automatically when reconnected.</string>
+    <string name="offline_model_missing_queue_hint">Offline model not downloaded yet — tap &quot;Queue for PC Station&quot; to send once reconnected.</string>
 </resources>
