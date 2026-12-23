@@ -37,6 +37,7 @@ describe("Google Play Store AAB pipeline, API 36 targeting, and Background Locat
       expect(sh, rel).toContain("--proto-format");
       expect(sh, rel).toContain("build-bundle");
       expect(sh, rel).toContain("-keyalg RSA -keysize 4096 -sigalg SHA256withRSA");
+      expect(sh, rel).toContain("ASTRA_NAVI_ANDROID_PLAY_KEYSTORE");
       expect(sh, rel).toContain("--v1-signing-enabled true --v2-signing-enabled false");
       expect(sh, rel).toContain("--v3-signing-enabled false --v4-signing-enabled false");
       expect(sh, rel).toContain("jarsigner -verify");

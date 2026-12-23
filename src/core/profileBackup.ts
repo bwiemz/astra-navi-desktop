@@ -1,4 +1,4 @@
-import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, rmdir } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -182,6 +182,14 @@ export function getLastMixedRestoreWarning(
   targetDataDir: string,
 ): ProfileRestoreMixedStateWarning | null {
   return readMixedRestoreWarningSyncImpl(targetDataDir);
+}
+
+/**
+ * Dismisses the persisted and in-memory mixed-restore warning for `targetDataDir`, removing
+ * acknowledged `restore-failed-*.json` journals while leaving pre-restore snapshot copies intact.
+ */
+export async function clearMixedRestoreWarning(targetDataDir: string): Promise<void> {
+  await clearMixedRestoreWarningImpl(targetDataDir);
 }
 export {
   ANLIFE_EXTENSION,
@@ -1290,13 +1298,42 @@ export async function importProfileBackup(
     }
     if (notPutBack.size > 0) {
       const sortedNotPutBack = [...notPutBack].sort();
-      recordMixedRestoreWarningImpl(targetDataDir, {
-        detectedAt: new Date().toISOString(),
+      const detectedAt = new Date().toISOString();
+      let persistedJournalName: string | null = journalPath ? basename(journalPath) : null;
+      const warningBase: ProfileRestoreMixedStateWarning = {
+        detectedAt,
         reason:
           "Profile restore failed and some files could not be rolled back cleanly. Your profile may contain a mix of old and new files.",
         failedFiles: sortedNotPutBack,
-        journalFile: journalPath ? basename(journalPath) : null,
+        journalFile: persistedJournalName,
         recoveryCopiesDir: copiesIn[0] ? basename(copiesIn[0]) : null,
+      };
+      if (journalPath && journalDir) {
+        const failedJournalName = `restore-failed-${Date.now()}.json`;
+        const failedJournalPath = join(journalDir, failedJournalName);
+        const rawJournalBuf = await readFile(journalPath).catch(() =>
+          Buffer.from(
+            JSON.stringify({
+              version: 1,
+              startedAt: detectedAt,
+              hadFiles: sortedNotPutBack,
+              restoreNames: sortedNotPutBack,
+              snapshotDirName: copiesIn[0] ? basename(copiesIn[0]) : null,
+            }),
+            "utf8",
+          ),
+        );
+        const persistedWarning: ProfileRestoreMixedStateWarning = {
+          ...warningBase,
+          journalFile: failedJournalName,
+        };
+        await persistMixedWarningInFailedJournal(failedJournalPath, rawJournalBuf, persistedWarning);
+        await rm(journalPath, { force: true }).catch(() => undefined);
+        persistedJournalName = failedJournalName;
+      }
+      recordMixedRestoreWarningImpl(targetDataDir, {
+        ...warningBase,
+        journalFile: persistedJournalName,
       });
       throw new ProfileRestoreRollbackError(error, sortedNotPutBack, copiesIn);
     }

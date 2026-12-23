@@ -530,6 +530,8 @@ export interface TurnConsent {
 /** Per-exchange taint provenance persisted alongside conversation history (`T-1`). */
 export interface TurnTaintProvenance {
   outsideText: boolean;
+  /** True when outside text came from external/untrusted sources (web/MCP/visual) rather than local workspace reads. */
+  externalOutsideText?: boolean;
   visualTaint: boolean;
   visualTaintSource?: string;
   compactedSummary?: boolean;

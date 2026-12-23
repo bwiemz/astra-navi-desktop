@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { chmodSync, existsSync, readdirSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { copyFile, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -289,13 +289,15 @@ export async function checkBootstrapStatus(deps: BootstrapDeps = {}): Promise<Bo
     (env.platform === "win32" && existsSync(launcherFile.replace(/\.lnk$/i, ".cmd")));
 
   const installer = (await import("../../browser-bridge/install-host.mjs")) as {
+    DEFAULT_CHROMIUM_EXTENSION_ORIGIN: string;
+    DEFAULT_GECKO_EXTENSION_ID: string;
     nativeHostTargets(opts?: {
       platform?: NodeJS.Platform;
       home?: string;
       configHome?: string;
       localAppData?: string;
       dataRoot?: string;
-    }): { launcherPath: string; manifests: { file: string }[] };
+    }): { launcherPath: string; manifests: { kind: "chromium" | "firefox"; file: string }[] };
   };
   const targets = installer.nativeHostTargets({
     platform: env.platform,
@@ -304,8 +306,46 @@ export async function checkBootstrapStatus(deps: BootstrapDeps = {}): Promise<Bo
     localAppData: env.localAppData,
     dataRoot: join(env.dataRoot, "browser-bridge"),
   });
-  const bridgeReady =
-    existsSync(targets.launcherPath) && targets.manifests.some((m) => existsSync(m.file));
+  const expectedChromiumOrigin = installer.DEFAULT_CHROMIUM_EXTENSION_ORIGIN;
+  const expectedGeckoId = installer.DEFAULT_GECKO_EXTENSION_ID;
+  const launcherExists = existsSync(targets.launcherPath);
+  const existingManifests = targets.manifests.filter((m) => existsSync(m.file));
+  let matchedValidManifest = false;
+  let staleExtensionIdManifests = 0;
+  for (const manifestTarget of existingManifests) {
+    try {
+      const parsed = JSON.parse(readFileSync(manifestTarget.file, "utf8")) as {
+        path?: unknown;
+        allowed_origins?: unknown;
+        allowed_extensions?: unknown;
+      };
+      const pathOk =
+        typeof parsed.path === "string" &&
+        resolve(parsed.path) === resolve(targets.launcherPath);
+      if (manifestTarget.kind === "chromium") {
+        const origins = Array.isArray(parsed.allowed_origins)
+          ? parsed.allowed_origins.filter((v): v is string => typeof v === "string")
+          : [];
+        if (pathOk && origins.includes(expectedChromiumOrigin)) {
+          matchedValidManifest = true;
+        } else {
+          staleExtensionIdManifests += 1;
+        }
+      } else {
+        const extensions = Array.isArray(parsed.allowed_extensions)
+          ? parsed.allowed_extensions.filter((v): v is string => typeof v === "string")
+          : [];
+        if (pathOk && extensions.includes(expectedGeckoId)) {
+          matchedValidManifest = true;
+        } else {
+          staleExtensionIdManifests += 1;
+        }
+      }
+    } catch {
+      staleExtensionIdManifests += 1;
+    }
+  }
+  const bridgeReady = launcherExists && matchedValidManifest && staleExtensionIdManifests === 0;
 
   const onnxSpeechDir = join(env.modelsRoot, "speech");
   const nativeLinuxBin = join(env.appRoot, "hands", "linux-hands-native", "target", "release", "linux-hands");
@@ -345,7 +385,11 @@ export async function checkBootstrapStatus(deps: BootstrapDeps = {}): Promise<Bo
     },
     browserBridge: {
       ready: bridgeReady,
-      detail: bridgeReady ? "Browser native messaging host registered" : "Browser DOM bridge host not registered",
+      detail: bridgeReady
+        ? "Browser native messaging host registered"
+        : staleExtensionIdManifests > 0
+          ? "Browser DOM bridge host manifest has an outdated extension ID or launcher path — re-run setup to repair"
+          : "Browser DOM bridge host not registered",
     },
   };
 }

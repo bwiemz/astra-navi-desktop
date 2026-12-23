@@ -245,7 +245,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     paramGuardTrippedReason: null,
     historyBeforeDryRun: null,
     exchangesBeforeTurn: 0,
-    taintBeforeTurn: { outsideText: false, visualTaint: false },
+    taintBeforeTurn: { outsideText: false, externalOutsideText: false, visualTaint: false },
     turnRecordId: "",
     effectiveMessageText: message.text,
     latchOmniAudioTaint: () => undefined,
@@ -363,6 +363,7 @@ export async function prepareTurnIngressPhase(
   ctx.exchangesBeforeTurn = splitHistoryExchanges(deps.engine.getHistory()).exchanges.length;
   ctx.taintBeforeTurn = {
     outsideText: brain.readOutsideText,
+    externalOutsideText: brain.externalOutsideText,
     visualTaint:
       brain.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true,
     visualTaintSource: brain.visualTaint?.source,

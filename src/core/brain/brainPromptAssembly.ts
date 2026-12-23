@@ -331,7 +331,10 @@ export async function makeRoomInHistoryHelper(ctx: {
   getExchangeTaints: () => TurnTaintProvenance[];
   setExchangeTaints: (taints: TurnTaintProvenance[]) => void;
   getReadOutsideText: () => boolean;
+  getExternalOutsideText?: () => boolean;
   getVisualTaint: () => { source: string } | null;
+  waitForPendingSave?: () => Promise<void>;
+  getHistoryMutationVersion?: () => number;
   saveHistory: () => Promise<void>;
 }): Promise<void> {
   const { engine } = ctx.deps;
@@ -340,85 +343,114 @@ export async function makeRoomInHistoryHelper(ctx: {
   if (activeLocality?.leavesMachine) return;
   const meter = engine.meter();
   if (!meter || !ctx.canStart()) return;
-  const history = engine.getHistory();
   const begun = ctx.getTurnsBegun();
   // Stopped the moment a reply begins: the model is wanted for that, not for this.
   const stop = new AbortController();
   ctx.setMakingRoom(stop);
   try {
-    const historyTokens =
-      engine.countTokens(historyText(history)) ?? estimateTextTokens(historyText(history));
-    const result = await compact(
-      history,
-      {
-        contextTokens: meter.size,
-        // Her instructions and tools: what is held beyond the conversation itself.
-        fixedTokens: Math.max(0, meter.held - historyTokens),
-        notesMark: [
-          NOTES_MARK,
-          INTERRUPTION_MARK,
-          FORM_MARK,
-          RAPPORT_MARK,
-          TONE_MARK,
-          CONTEXT_PULSE_MARK,
-          SHARED_GROUND_MARK,
-        ],
-        fromTheShip: (text) => text.startsWith(EVENT_MARK),
-        userAddress: ctx.deps.config.value.character.userAddress,
-      },
-      {
-        countTokens: (text) => engine.countTokens(text),
-        summarise: (instructions, text, signal) =>
-          engine.sideQuestion(instructions, text, signal),
-      },
-      stop.signal,
-    );
-    if (result.did === "nothing") return;
-    // Held (`hold`): whatever holds her has waited for her saves, and a save now would come after.
-    if (!ctx.canCommit() || ctx.getTurnsBegun() !== begun) return;
-    const oldExchangeCount = splitHistoryExchanges(history).exchanges.length;
-    const nextExchangeCount = splitHistoryExchanges(result.items).exchanges.length;
-    engine.setHistory(result.items);
-    // S-2a: Compaction strips/summarizes older `[your notes]` blocks, so clear `notesGiven`
-    // so relevant memories can re-surface when a topic returns later in the conversation.
-    ctx.notesGiven.clear();
-    // T-1: Propagate taint provenance onto compacted `[earlier]` summary exchanges so tainted
-    // summaries are excised together with tainted turns on `clearContextTaintWithExcision()`.
-    if (result.did === "summarised" && nextExchangeCount > 0) {
-      const keptTailCount = Math.max(0, nextExchangeCount - 1);
-      const existing = ctx.getExchangeTaints();
-      const readOutside = ctx.getReadOutsideText();
-      const visual = ctx.getVisualTaint();
-      const alignedOld =
-        existing.length === oldExchangeCount
-          ? existing
-          : Array.from({ length: oldExchangeCount }, () => ({
-              outsideText: readOutside,
-              visualTaint: visual !== null,
-              ...(visual?.source ? { visualTaintSource: visual.source } : {}),
-            }));
-      const foldedCount = Math.max(0, alignedOld.length - keptTailCount);
-      const folded = alignedOld.slice(0, foldedCount);
-      const tail = alignedOld.slice(foldedCount);
-      const summaryOutside = folded.some((t) => t.outsideText) || readOutside;
-      const summaryVisual = folded.some((t) => t.visualTaint) || visual !== null;
-      const summaryVisualSource =
-        folded.find((t) => t.visualTaintSource)?.visualTaintSource ?? visual?.source;
-      ctx.setExchangeTaints([
-        {
-          outsideText: summaryOutside,
-          visualTaint: summaryVisual,
-          ...(summaryVisualSource ? { visualTaintSource: summaryVisualSource } : {}),
-          compactedSummary: true,
-        },
-        ...tail,
-      ]);
+    // Wait for any queued save (including delayed transient-lock conversation recovery)
+    // before snapshotting history so compaction never overwrites freshly merged turns.
+    if (ctx.waitForPendingSave) {
+      await ctx.waitForPendingSave();
     }
-    void ctx.saveHistory();
-    if (process.env["AI_CHAN_DEBUG"]) {
-      console.log(
-        `\n[brain] made room (${result.did}): the conversation went from about ${result.tokensBefore} to ${result.tokensAfter} tokens`,
+    if (stop.signal.aborted || !ctx.canCommit() || ctx.getTurnsBegun() !== begun) return;
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const historyVersionBefore = ctx.getHistoryMutationVersion?.() ?? 0;
+      const history = engine.getHistory();
+      const historyTokens =
+        engine.countTokens(historyText(history)) ?? estimateTextTokens(historyText(history));
+      const result = await compact(
+        history,
+        {
+          contextTokens: meter.size,
+          // Her instructions and tools: what is held beyond the conversation itself.
+          fixedTokens: Math.max(0, meter.held - historyTokens),
+          notesMark: [
+            NOTES_MARK,
+            INTERRUPTION_MARK,
+            FORM_MARK,
+            RAPPORT_MARK,
+            TONE_MARK,
+            CONTEXT_PULSE_MARK,
+            SHARED_GROUND_MARK,
+          ],
+          fromTheShip: (text) => text.startsWith(EVENT_MARK),
+          userAddress: ctx.deps.config.value.character.userAddress,
+        },
+        {
+          countTokens: (text) => engine.countTokens(text),
+          summarise: (instructions, text, signal) =>
+            engine.sideQuestion(instructions, text, signal),
+        },
+        stop.signal,
       );
+      if (result.did === "nothing") return;
+      // Held (`hold`): whatever holds her has waited for her saves, and a save now would come after.
+      if (stop.signal.aborted || !ctx.canCommit() || ctx.getTurnsBegun() !== begun) return;
+      // If a concurrent recovery merge or erasure changed history while compact() ran,
+      // discard the stale compacted result and restart compaction on the updated history.
+      if (
+        ctx.getHistoryMutationVersion &&
+        ctx.getHistoryMutationVersion() !== historyVersionBefore
+      ) {
+        continue;
+      }
+      const oldExchangeCount = splitHistoryExchanges(history).exchanges.length;
+      const nextExchangeCount = splitHistoryExchanges(result.items).exchanges.length;
+      engine.setHistory(result.items);
+      // S-2a: Compaction strips/summarizes older `[your notes]` blocks, so clear `notesGiven`
+      // so relevant memories can re-surface when a topic returns later in the conversation.
+      ctx.notesGiven.clear();
+      // T-1: Propagate taint provenance onto compacted `[earlier]` summary exchanges so tainted
+      // summaries are excised together with tainted turns on `clearContextTaintWithExcision()`.
+      if (result.did === "summarised" && nextExchangeCount > 0) {
+        const keptTailCount = Math.max(0, nextExchangeCount - 1);
+        const existing = ctx.getExchangeTaints();
+        const readOutside = ctx.getReadOutsideText();
+        const externalOutside = ctx.getExternalOutsideText?.() ?? readOutside;
+        const visual = ctx.getVisualTaint();
+        const alignedOld =
+          existing.length === oldExchangeCount
+            ? existing
+            : Array.from({ length: oldExchangeCount }, () => ({
+                outsideText: readOutside,
+                externalOutsideText: externalOutside,
+                visualTaint: visual !== null,
+                ...(visual?.source ? { visualTaintSource: visual.source } : {}),
+              }));
+        const foldedCount = Math.max(0, alignedOld.length - keptTailCount);
+        const folded = alignedOld.slice(0, foldedCount);
+        const tail = alignedOld.slice(foldedCount);
+        const summaryOutside = folded.some((t) => t.outsideText) || readOutside;
+        const summaryExternalOutside =
+          folded.some(
+            (t) =>
+              t.visualTaint ||
+              t.externalOutsideText === true ||
+              (t.outsideText && t.externalOutsideText === undefined),
+          ) || externalOutside;
+        const summaryVisual = folded.some((t) => t.visualTaint) || visual !== null;
+        const summaryVisualSource =
+          folded.find((t) => t.visualTaintSource)?.visualTaintSource ?? visual?.source;
+        ctx.setExchangeTaints([
+          {
+            outsideText: summaryOutside,
+            externalOutsideText: summaryExternalOutside,
+            visualTaint: summaryVisual,
+            ...(summaryVisualSource ? { visualTaintSource: summaryVisualSource } : {}),
+            compactedSummary: true,
+          },
+          ...tail,
+        ]);
+      }
+      void ctx.saveHistory();
+      if (process.env["AI_CHAN_DEBUG"]) {
+        console.log(
+          `\n[brain] made room (${result.did}): the conversation went from about ${result.tokensBefore} to ${result.tokensAfter} tokens`,
+        );
+      }
+      return;
     }
   } catch (error) {
     console.warn("[brain] could not make room in the conversation:", error);

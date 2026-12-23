@@ -144,6 +144,7 @@ export interface SettingsIpcDeps {
     readonly journalFile: string | null;
     readonly recoveryCopiesDir: string | null;
   } | null;
+  dismissRestoreMixedStateWarning?(): Promise<void>;
   recentErrors?(): readonly string[];
   crashpadSummaries?(): Promise<readonly CrashpadSummary[]> | readonly CrashpadSummary[];
   safeModeStatus?(): { active: boolean; consecutiveCrashes: number; reason: string | null };

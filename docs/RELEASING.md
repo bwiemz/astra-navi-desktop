@@ -270,3 +270,11 @@ Stated so nobody assumes more than there is:
 
 The checksum list covers every file attached to the release, so each of the above can at
 least be checked against a list the release key signed.
+
+## Upgrade note for pre-release beta 6 users
+
+`v1.0.0-beta.6` predates the pre-release fallback in Settings → Check for Updates (it only
+queries GitHub's `/releases/latest` endpoint, which excludes pre-releases). When publishing
+the next beta release (`v1.0.0-beta.7`), include a prominent callout in the release notes
+asking users on `v1.0.0-beta.6` to download and install the new build manually once so their
+in-app update check switches to the fixed fallback path.

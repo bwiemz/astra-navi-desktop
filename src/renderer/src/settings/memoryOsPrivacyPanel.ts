@@ -511,6 +511,17 @@ export function mountMemoryOsPrivacyPanel(
       clearErasurePreview();
       if (!res.ok) {
         if (erasureStatusEl) erasureStatusEl.textContent = `Erasure failed: ${res.error}`;
+      } else if (!res.complete || res.residualSurfaces > 0 || res.incompleteSurfaces.length > 0) {
+        const missingList =
+          res.incompleteSurfaces.length > 0
+            ? res.incompleteSurfaces.join(", ")
+            : `${res.residualSurfaces}/${res.totalSurfaces} surfaces residual`;
+        if (erasureStatusEl) {
+          erasureStatusEl.textContent =
+            `Not erased — try again (${missingList} could not be cleared · ` +
+            `Receipt ${res.receipt.receiptId}).`;
+        }
+        await refreshAll();
       } else {
         if (erasureStatusEl) {
           erasureStatusEl.textContent =

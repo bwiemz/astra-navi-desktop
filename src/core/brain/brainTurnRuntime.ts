@@ -482,6 +482,7 @@ export interface TurnRunContext {
   exchangesBeforeTurn: number;
   taintBeforeTurn: {
     outsideText: boolean;
+    externalOutsideText?: boolean;
     visualTaint: boolean;
     visualTaintSource?: string;
   };

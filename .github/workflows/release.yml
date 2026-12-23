@@ -264,6 +264,9 @@ jobs:
           ANDROID_RELEASE_KEYSTORE_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}
           ASTRA_NAVI_ANDROID_RELEASE_PASS: ${{ secrets.ASTRA_NAVI_ANDROID_RELEASE_PASS }}
           ASTRA_NAVI_ANDROID_RELEASE_ALIAS: ${{ secrets.ASTRA_NAVI_ANDROID_RELEASE_ALIAS }}
+          ANDROID_PLAY_UPLOAD_KEYSTORE_B64: ${{ secrets.ANDROID_PLAY_UPLOAD_KEYSTORE_B64 }}
+          ASTRA_NAVI_ANDROID_PLAY_PASS: ${{ secrets.ASTRA_NAVI_ANDROID_PLAY_PASS }}
+          ASTRA_NAVI_ANDROID_PLAY_ALIAS: ${{ secrets.ASTRA_NAVI_ANDROID_PLAY_ALIAS }}
         run: |
           set -euo pipefail
           if [[ -z "${ANDROID_RELEASE_KEYSTORE_B64}" || -z "${ASTRA_NAVI_ANDROID_RELEASE_PASS}" ]]; then
@@ -275,7 +278,9 @@ jobs:
           fi
           key_path="${RUNNER_TEMP}/astranavi-android-release.p12"
           pass_path="${RUNNER_TEMP}/astranavi-android-release.pass"
-          trap 'rm -f "${key_path:-}" "${pass_path:-}"' EXIT
+          play_key_path="${RUNNER_TEMP}/astranavi-android-play.p12"
+          play_pass_path="${RUNNER_TEMP}/astranavi-android-play.pass"
+          trap 'rm -f "${key_path:-}" "${pass_path:-}" "${play_key_path:-}" "${play_pass_path:-}"' EXIT
 
           clean_b64="$(printf '%s' "${ANDROID_RELEASE_KEYSTORE_B64}" | tr -d '[:space:]')"
           if ! printf '%s' "${clean_b64}" | base64 --decode > "${key_path}"; then
@@ -310,14 +315,45 @@ jobs:
             exit 2
           fi
 
-          ASTRA_NAVI_ANDROID_RELEASE_KEYSTORE="${key_path}" \
-          ASTRA_NAVI_ANDROID_RELEASE_PASS_FILE="${pass_path}" \
-          ASTRA_NAVI_ANDROID_RELEASE_ALIAS="${clean_alias}" \
+          play_env_args=()
+          if [[ -n "${ANDROID_PLAY_UPLOAD_KEYSTORE_B64}" ]]; then
+            if [[ -z "${ASTRA_NAVI_ANDROID_PLAY_PASS}" ]]; then
+              echo "::error::ANDROID_PLAY_UPLOAD_KEYSTORE_B64 requires ASTRA_NAVI_ANDROID_PLAY_PASS."
+              exit 2
+            fi
+            clean_play_b64="$(printf '%s' "${ANDROID_PLAY_UPLOAD_KEYSTORE_B64}" | tr -d '[:space:]')"
+            if ! printf '%s' "${clean_play_b64}" | base64 --decode > "${play_key_path}"; then
+              echo "::error::ANDROID_PLAY_UPLOAD_KEYSTORE_B64 is not valid base64."
+              exit 2
+            fi
+            chmod 600 "${play_key_path}"
+            printf '%s' "${ASTRA_NAVI_ANDROID_PLAY_PASS}" | tr -d '\r\n' > "${play_pass_path}"
+            chmod 600 "${play_pass_path}"
+            clean_play_alias="$(printf '%s' "${ASTRA_NAVI_ANDROID_PLAY_ALIAS:-astranavi-release}" | tr -d '[:space:]')"
+            clean_play_alias="${clean_play_alias:-astranavi-release}"
+            if ! "${keytool_bin}" -list -keystore "${play_key_path}" -storetype PKCS12 -storepass:file "${play_pass_path}" -alias "${clean_play_alias}" >/dev/null 2>&1; then
+              echo "::error::Play upload keystore unlocked, but alias '${clean_play_alias}' was not found. Check ASTRA_NAVI_ANDROID_PLAY_ALIAS."
+              exit 2
+            fi
+            play_env_args=(
+              "ASTRA_NAVI_ANDROID_PLAY_KEYSTORE=${play_key_path}"
+              "ASTRA_NAVI_ANDROID_PLAY_PASS_FILE=${play_pass_path}"
+              "ASTRA_NAVI_ANDROID_PLAY_ALIAS=${clean_play_alias}"
+            )
+          fi
+
+          env \
+            "ASTRA_NAVI_ANDROID_RELEASE_KEYSTORE=${key_path}" \
+            "ASTRA_NAVI_ANDROID_RELEASE_PASS_FILE=${pass_path}" \
+            "ASTRA_NAVI_ANDROID_RELEASE_ALIAS=${clean_alias}" \
+            "${play_env_args[@]}" \
             bash scripts/build-android.sh --release --aab
 
-          ASTRA_NAVI_ANDROID_RELEASE_KEYSTORE="${key_path}" \
-          ASTRA_NAVI_ANDROID_RELEASE_PASS_FILE="${pass_path}" \
-          ASTRA_NAVI_ANDROID_RELEASE_ALIAS="${clean_alias}" \
+          env \
+            "ASTRA_NAVI_ANDROID_RELEASE_KEYSTORE=${key_path}" \
+            "ASTRA_NAVI_ANDROID_RELEASE_PASS_FILE=${pass_path}" \
+            "ASTRA_NAVI_ANDROID_RELEASE_ALIAS=${clean_alias}" \
+            "${play_env_args[@]}" \
             bash scripts/build-wear.sh --release --aab
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
