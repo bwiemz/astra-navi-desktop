@@ -460,13 +460,12 @@ export class Learner {
     try {
       parsed = JournalSchema.safeParse(JSON.parse(text));
     } catch (error) {
-      this.loadFailed = true;
       console.warn("[learner] could not read the journal:", error);
       parsed = null;
     }
+    this.loadFailed = false;
     if (parsed?.success) {
       this.turns = this.applyPendingErasures(parsed.data.turns).slice(-MAX_TURNS);
-      this.loadFailed = false;
       return;
     }
     // It opened but is not a journal she can read (damaged, or written by a newer version):
@@ -1098,13 +1097,20 @@ export class Learner {
           // Do not clobber older on-disk turns while the startup lock has not yet been reconciled.
           const diskText = await journal.read();
           if (diskText !== null) {
-            const parsed = JournalSchema.safeParse(JSON.parse(diskText));
-            if (parsed.success) {
+            let parsed: ReturnType<typeof JournalSchema.safeParse> | null;
+            try {
+              parsed = JournalSchema.safeParse(JSON.parse(diskText));
+            } catch {
+              parsed = null;
+            }
+            if (parsed?.success) {
               const memKeys = new Set(this.turns.map((t) => `${t.at}|${t.said}`));
               const recovered = this.applyPendingErasures(parsed.data.turns).filter(
                 (t) => !memKeys.has(`${t.at}|${t.said}`),
               );
               this.turns = [...recovered, ...this.turns].slice(-MAX_TURNS);
+            } else {
+              journal.keepAsideOnNextWrite();
             }
           }
           this.loadFailed = false;
