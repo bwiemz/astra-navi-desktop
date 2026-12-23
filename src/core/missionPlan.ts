@@ -873,8 +873,7 @@ export class MissionBoard {
         continue;
       }
       const previousState = mission.state;
-      const hadRunningStep =
-        previousState === "running" || mission.steps.some((step) => step.state === "running");
+      const hadRunningStep = mission.steps.some((step) => step.state === "running");
       this.halt(mission.id);
       this.retryNotBefore.delete(mission.id);
       for (const step of mission.steps) {
@@ -917,8 +916,18 @@ export class MissionBoard {
     await this.ensureLoaded();
     let resumed = 0;
     let anyPinned = false;
-    const toAdvance: string[] = [];
+    const toAdvance = new Set<string>();
     for (const mission of this.missions) {
+      if (mission.state === "planned" && !this.timers.has(mission.id)) {
+        // Missions resumed manually while Hands-Off was on (or paused synchronously before a rapid
+        // off-toggle) stayed "planned" without a wake timer once workLoop yielded to handsOff.
+        if (this.working.has(mission.id)) {
+          this.pendingNudge.add(mission.id);
+        } else {
+          toAdvance.add(mission.id);
+        }
+        continue;
+      }
       if (mission.state !== "blocked" || !mission.pausedByHandsOff) continue;
       const hasStoppedStep = mission.steps.some(
         (step) =>
@@ -941,7 +950,7 @@ export class MissionBoard {
         'Resumed after "Hands off the controls" was turned off.',
       );
       resumed += 1;
-      toAdvance.push(mission.id);
+      toAdvance.add(mission.id);
       if (mission.pinnedToDevices) anyPinned = true;
     }
     if (resumed > 0) {
@@ -949,9 +958,9 @@ export class MissionBoard {
         console.warn("[missions] could not save hands-off resume:", error),
       );
       if (anyPinned) this.notifyPinned();
-      if (!this.disposed) {
-        for (const id of toAdvance) this.advance(id);
-      }
+    }
+    if (!this.disposed && toAdvance.size > 0) {
+      for (const id of toAdvance) this.advance(id);
     }
     return resumed;
   }

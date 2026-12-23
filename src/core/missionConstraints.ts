@@ -89,7 +89,7 @@ function isReadOnlyExecutionGoal(goal: string): boolean {
 }
 
 const NO_NETWORK_FEATURE_CONTEXT_RE =
-  /\b(?:handle|handles|handling|simulate|simulating|detect|detecting|test|testing|show|showing|display|displaying|add|adding|support|supporting|fix|fixing|mock|mocking|explain|explaining|document|documenting|verify|verifying|when(?:\s+there\s+is|\s+the\s+user\s+has|\s+a\s+device\s+has|\s+it\s+has)?|if(?:\s+there\s+is|\s+the\s+user\s+has)?|about|for)\s+(?:an?\s+|the\s+)?(?:no\s+(?:web|network|internet)(?:\s+(?:search|access|calls?|requests?|connection|connectivity|mode))?|offline[\s-]+only)\b/gi;
+  /\b(?:handle|handles|handling|simulate|simulating|detect|detecting|test|testing|show|showing|display|displaying|add|adding|support|supporting|fix|fixing|mock|mocking|explain|explaining|document|documenting|when(?:\s+there\s+is|\s+the\s+user\s+has|\s+a\s+device\s+has|\s+it\s+has)?|if(?:\s+there\s+is|\s+the\s+user\s+has)?|about|for)\s+(?:an?\s+|the\s+)?(?:no\s+(?:web|network|internet)(?:\s+(?:search|access|calls?|requests?|connection|connectivity|mode))?|offline[\s-]+only)\b/gi;
 
 const NO_NETWORK_FEATURE_NOUN_RE =
   /\bno\s+(?:web|network|internet)(?:\s+(?:access|connection|connectivity))?\s+(?:error|banner|message|screen|state|mode|indicator|warning|dialog|handling|case|fallback|scenario|simulation|page|ui)\b/gi;
@@ -412,12 +412,128 @@ export function normalizeCommandToken(raw: string): string {
   return cmd;
 }
 
+function extractCommandSubstitutions(input: string): string[] {
+  const found: string[] = [];
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i] ?? "";
+    const prev = i > 0 ? input[i - 1] ?? "" : "";
+    const next = input[i + 1] ?? "";
+    if (ch === "'" && !inDouble && prev !== "\\") {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (ch === '"' && !inSingle && prev !== "\\") {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && ch === "$" && next === "(" && prev !== "\\") {
+      let depth = 1;
+      let j = i + 2;
+      let subSingle = false;
+      let subDouble = false;
+      for (; j < input.length; j += 1) {
+        const sc = input[j] ?? "";
+        const sp = input[j - 1] ?? "";
+        if (sc === "'" && !subDouble && sp !== "\\") subSingle = !subSingle;
+        else if (sc === '"' && !subSingle && sp !== "\\") subDouble = !subDouble;
+        else if (!subSingle && !subDouble) {
+          if (sc === "(") depth += 1;
+          else if (sc === ")") {
+            depth -= 1;
+            if (depth === 0) break;
+          }
+        }
+      }
+      if (depth === 0) {
+        const inner = input.slice(i + 2, j).trim();
+        if (inner) found.push(inner);
+        i = j;
+      }
+      continue;
+    }
+    if (!inSingle && ch === "`" && prev !== "\\") {
+      let j = i + 1;
+      for (; j < input.length; j += 1) {
+        if (input[j] === "`" && input[j - 1] !== "\\") break;
+      }
+      if (j < input.length) {
+        const inner = input.slice(i + 1, j).trim();
+        if (inner) found.push(inner);
+        i = j;
+      }
+    }
+  }
+  return found;
+}
+
+function unwrapShellGrouping(part: string): string | null {
+  const trimmed = part.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("(")) {
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const ch = trimmed[i] ?? "";
+      const prev = i > 0 ? trimmed[i - 1] ?? "" : "";
+      if (ch === "'" && !inDouble && prev !== "\\") inSingle = !inSingle;
+      else if (ch === '"' && !inSingle && prev !== "\\") inDouble = !inDouble;
+      else if (!inSingle && !inDouble) {
+        if (ch === "(") depth += 1;
+        else if (ch === ")") {
+          depth -= 1;
+          if (depth === 0) {
+            const inner = trimmed.slice(1, i).trim();
+            const tail = trimmed.slice(i + 1).trim();
+            // Allow trailing redirections/backgrounding after a subshell group `(npm test) > out.log`
+            if (inner && (tail === "" || /^(?:\d*[<>]|2>&1|&)/.test(tail))) {
+              return inner;
+            }
+            return null;
+          }
+        }
+      }
+    }
+    return null;
+  }
+  if (trimmed.startsWith("{") && (trimmed.length === 1 || /\s/.test(trimmed[1] ?? ""))) {
+    let depth = 0;
+    let inSingle = false;
+    let inDouble = false;
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const ch = trimmed[i] ?? "";
+      const prev = i > 0 ? trimmed[i - 1] ?? "" : "";
+      if (ch === "'" && !inDouble && prev !== "\\") inSingle = !inSingle;
+      else if (ch === '"' && !inSingle && prev !== "\\") inDouble = !inDouble;
+      else if (!inSingle && !inDouble) {
+        if (ch === "{") depth += 1;
+        else if (ch === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            const inner = trimmed.slice(1, i).trim();
+            const tail = trimmed.slice(i + 1).trim();
+            if (inner && (tail === "" || /^(?:\d*[<>]|2>&1|&)/.test(tail))) {
+              return inner;
+            }
+            return null;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
-  if (depth > 4) return [rawCommand.trim()];
+  if (depth > 5) return [rawCommand.trim()];
   const parts: string[] = [];
   let buf = "";
   let inSingle = false;
   let inDouble = false;
+  let parenDepth = 0;
+  let braceDepth = 0;
   for (let i = 0; i < rawCommand.length; i += 1) {
     const ch = rawCommand[i] ?? "";
     const prev = i > 0 ? rawCommand[i - 1] ?? "" : "";
@@ -433,16 +549,38 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
       continue;
     }
     if (!inSingle && !inDouble) {
-      if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
-        if (buf.trim()) parts.push(buf.trim());
-        buf = "";
-        i += 1;
+      if (ch === "(" && prev !== "\\") {
+        parenDepth += 1;
+        buf += ch;
         continue;
       }
-      if (ch === ";" || ch === "|" || ch === "\n") {
-        if (buf.trim()) parts.push(buf.trim());
-        buf = "";
+      if (ch === ")" && prev !== "\\" && parenDepth > 0) {
+        parenDepth -= 1;
+        buf += ch;
         continue;
+      }
+      if (ch === "{" && prev !== "\\" && buf.trim() === "" && /\s/.test(next)) {
+        braceDepth += 1;
+        buf += ch;
+        continue;
+      }
+      if (ch === "}" && prev !== "\\" && braceDepth > 0) {
+        braceDepth -= 1;
+        buf += ch;
+        continue;
+      }
+      if (parenDepth === 0 && braceDepth === 0) {
+        if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+          if (buf.trim()) parts.push(buf.trim());
+          buf = "";
+          i += 1;
+          continue;
+        }
+        if (ch === ";" || ch === "|" || ch === "\n") {
+          if (buf.trim()) parts.push(buf.trim());
+          buf = "";
+          continue;
+        }
       }
     }
     buf += ch;
@@ -452,6 +590,13 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
   const expanded: string[] = [];
   for (const part of parts) {
     expanded.push(part);
+    const groupedInner = unwrapShellGrouping(part);
+    if (groupedInner) {
+      expanded.push(...splitShellSubCommands(groupedInner, depth + 1));
+    }
+    for (const subCmd of extractCommandSubstitutions(part)) {
+      expanded.push(...splitShellSubCommands(subCmd, depth + 1));
+    }
     const wrappedMatch =
       /^(?:\/[\w./-]*\/)?(?:sh|bash|zsh|dash)\s+-[a-z]*c\s+(.+)$/i.exec(part) ??
       /^(?:cmd(?:\.exe)?\s+\/c|powershell(?:\.exe)?\s+(?:-\w+\s+)*-command)\s+(.+)$/i.exec(part);
@@ -1069,20 +1214,89 @@ function isNetworkInvokingScriptCommand(normSubCmd: string): boolean {
   return false;
 }
 
+const PM_VALUE_FLAGS = new Set([
+  "--prefix",
+  "--dir",
+  "--cwd",
+  "--workspace",
+  "--workspaces",
+  "--filter",
+  "--registry",
+  "--cache",
+  "--userconfig",
+  "--loglevel",
+  "--omit",
+  "--include",
+  "--tag",
+  "--otp",
+  "-w",
+  "-c",
+  "-C",
+  "-p",
+]);
+
+function hasPackageManagerPositionalArgs(normSubCmd: string): boolean {
+  const tokens = normSubCmd.split(" ").filter(Boolean);
+  let i = 2; // skip `<pm> <subcommand>`
+  while (i < tokens.length) {
+    const tok = tokens[i] ?? "";
+    if (tok === "--") return i + 1 < tokens.length;
+    if (tok.startsWith("-")) {
+      const takesArg = !tok.includes("=") && PM_VALUE_FLAGS.has(tok);
+      i += takesArg ? 2 : 1;
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 function implicitPathsMutatedByPackageManager(normSubCmd: string): string[] {
   if (/\s--dry-run\b/.test(normSubCmd)) return [];
-  if (
-    /^npm\s+(?:i|install|add|uninstall|remove|rm|un|update|up|upgrade|pkg\s+(?:set|delete|fix))\b/.test(
-      normSubCmd,
-    ) ||
-    /^yarn\s+(?:add|remove|up|upgrade)\b/.test(normSubCmd) ||
-    /^pnpm\s+(?:add|i|install|remove|rm|up|update)\b/.test(normSubCmd) ||
-    /^bun\s+(?:add|i|install|remove|rm|update)\b/.test(normSubCmd)
-  ) {
-    return ["package.json", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "bun.lock"];
-  }
+  // `npm ci` installs cleanly from the existing lockfile and never edits `package.json` or `package-lock.json`.
   if (/^npm\s+ci\b/.test(normSubCmd)) {
-    return ["package-lock.json"];
+    return [];
+  }
+  if (/^npm\s+(?:i|install)\b/.test(normSubCmd)) {
+    const skipsLockfile = /\s(?:--no-package-lock|--package-lock=false)\b/.test(normSubCmd);
+    if (hasPackageManagerPositionalArgs(normSubCmd)) {
+      const noSave = /\s(?:--no-save|--save=false)\b/.test(normSubCmd);
+      if (noSave) return skipsLockfile ? [] : ["package-lock.json"];
+      return skipsLockfile ? ["package.json"] : ["package.json", "package-lock.json"];
+    }
+    // Plain `npm install` without package arguments does not edit `package.json`.
+    return skipsLockfile ? [] : ["package-lock.json"];
+  }
+  if (
+    /^npm\s+(?:add|uninstall|remove|rm|un|update|up|upgrade|pkg\s+(?:set|delete|fix))\b/.test(
+      normSubCmd,
+    )
+  ) {
+    return ["package.json", "package-lock.json"];
+  }
+  if (/^pnpm\s+(?:i|install)\b/.test(normSubCmd)) {
+    if (hasPackageManagerPositionalArgs(normSubCmd)) {
+      return ["package.json", "pnpm-lock.yaml"];
+    }
+    return /\s--frozen-lockfile\b/.test(normSubCmd) ? [] : ["pnpm-lock.yaml"];
+  }
+  if (/^pnpm\s+(?:add|remove|rm|up|update)\b/.test(normSubCmd)) {
+    return ["package.json", "pnpm-lock.yaml"];
+  }
+  if (/^yarn\s+install\b/.test(normSubCmd)) {
+    return /\s(?:--frozen-lockfile|--immutable)\b/.test(normSubCmd) ? [] : ["yarn.lock"];
+  }
+  if (/^yarn\s+(?:add|remove|up|upgrade)\b/.test(normSubCmd)) {
+    return ["package.json", "yarn.lock"];
+  }
+  if (/^bun\s+(?:i|install)\b/.test(normSubCmd)) {
+    if (hasPackageManagerPositionalArgs(normSubCmd)) {
+      return ["package.json", "bun.lockb", "bun.lock"];
+    }
+    return /\s--frozen-lockfile\b/.test(normSubCmd) ? [] : ["bun.lockb", "bun.lock"];
+  }
+  if (/^bun\s+(?:add|remove|rm|update)\b/.test(normSubCmd)) {
+    return ["package.json", "bun.lockb", "bun.lock"];
   }
   if (/^cargo\s+(?:add|remove|rm)\b/.test(normSubCmd)) {
     return ["Cargo.toml", "Cargo.lock"];

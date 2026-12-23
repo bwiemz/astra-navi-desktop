@@ -84,6 +84,11 @@ export interface TransientDirs {
   readonly scratchInMemory: boolean;
   /** The working folders of isolated workspaces: on disk, outside the data folder. */
   readonly workspaces: string;
+  /**
+   * Persistent staging folder for unmerged isolated mission git worktrees: on disk, outside the
+   * data folder, and preserved across normal restarts so pending worker results stay reviewable.
+   */
+  readonly worktrees: string;
   /** Removes everything this instance put in either place. */
   release(): Promise<void>;
   /** As `release`, at once: for a process that is exiting and cannot wait (`"exit"`). */
@@ -322,6 +327,7 @@ export async function openTransientDirs(
   const tag = dataDirTag(forDataDir);
 
   const cacheRoot = join(userCacheDir(options), "run", tag);
+  const worktreesRoot = join(userCacheDir(options), "worktrees", tag);
 
   let scratchRoot: string;
   let scratchInMemory = false;
@@ -359,6 +365,13 @@ export async function openTransientDirs(
     const own = { name: instance, pid, clear: true, others: false };
     await sweep(root, own, isAlive, ["sight"], clock);
   }
+
+  if (await isInsideDataDir(worktreesRoot, forDataDir)) {
+    throw new TransientDirRefusedError(
+      `"${worktreesRoot}" lies inside the data folder "${forDataDir}". Isolated worktrees are never kept there; set ${CACHE_DIR_ENV} to a folder outside it.`,
+    );
+  }
+  await assertOwnFolderIfPresent(worktreesRoot);
 
   const scratchHome = join(scratchRoot, instance);
   const cacheHome = join(cacheRoot, instance);
@@ -399,13 +412,15 @@ export async function openTransientDirs(
     scratch: join(scratchHome, "scratch"),
     scratchInMemory,
     workspaces: join(cacheHome, "workspaces"),
+    worktrees: worktreesRoot,
     release: async () => {
       clearInterval(heartbeat);
       for (const home of new Set([scratchHome, cacheHome])) {
         await rm(home, { recursive: true, force: true }).catch(() => undefined);
       }
       // The data folder's own folder goes too once no instance has anything in it.
-      for (const root of new Set([scratchRoot, cacheRoot])) {
+      // `worktreesRoot` is only removed if empty, preserving pending unmerged worker worktrees.
+      for (const root of new Set([scratchRoot, cacheRoot, worktreesRoot])) {
         await rmdir(root).catch(() => undefined);
       }
     },
@@ -418,11 +433,11 @@ export async function openTransientDirs(
           // In use or gone: the next instance on this data folder clears it.
         }
       }
-      for (const root of new Set([scratchRoot, cacheRoot])) {
+      for (const root of new Set([scratchRoot, cacheRoot, worktreesRoot])) {
         try {
           rmdirSync(root);
         } catch {
-          // Another instance still has something there.
+          // Another instance or pending worktree still has something there.
         }
       }
     },

@@ -2547,6 +2547,20 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void notifyStepUpIncomplete(int messageResId) {
+        Runnable show =
+                () -> {
+                    Toast.makeText(MainActivity.this, messageResId, Toast.LENGTH_LONG).show();
+                    AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                    AlertPollerService.pollNow(MainActivity.this);
+                };
+        if (root != null) {
+            root.post(show);
+        } else {
+            runOnUiThread(show);
+        }
+    }
+
     /**
      * Native biometric step-up retry triggered when ApprovalActionReceiver receives
      * HTTP 401 { need: "fresh-biometric" }. Prompts BiometricPrompt to unseal the device unlock
@@ -2567,7 +2581,7 @@ public final class MainActivity extends Activity {
                 || bearer == null
                 || !hasStrongCheck()) {
             // No hardware biometric key enrolled on this phone: guide user to sign in.
-            Toast.makeText(this, R.string.approval_toast_sign_in, Toast.LENGTH_LONG).show();
+            notifyStepUpIncomplete(R.string.approval_toast_sign_in);
             return;
         }
         try {
@@ -2595,12 +2609,15 @@ public final class MainActivity extends Activity {
                                 at, fp, bearer, unlockKey, targetId, isRecovery, allow, notifyId);
                     },
                     () -> {
-                        // Cancelled: leave user on Station screen to sign in manually.
+                        // Cancelled: tell the user the approval was not sent and keep it reachable.
+                        notifyStepUpIncomplete(R.string.approval_toast_stepup_cancelled);
                     });
         } catch (InvalidKeyException | UnrecoverableKeyException gone) {
             forgetUnlock();
+            notifyStepUpIncomplete(R.string.approval_toast_sign_in);
         } catch (Exception ignored) {
-            // Fall back to Station WebView sign-in.
+            // Fall back to Station WebView sign-in with an explicit message.
+            notifyStepUpIncomplete(R.string.approval_toast_sign_in);
         }
     }
 
@@ -2638,13 +2655,20 @@ public final class MainActivity extends Activity {
                                 if (unlockStatus == 401) {
                                     // Revoked unlock key (password changed or disabled on PC): purge sealed material.
                                     root.post(this::forgetUnlock);
+                                    notifyStepUpIncomplete(R.string.approval_toast_sign_in);
                                     return;
                                 }
-                                if (unlockStatus != 200) return;
+                                if (unlockStatus != 200) {
+                                    notifyStepUpIncomplete(R.string.approval_toast_stepup_failed);
+                                    return;
+                                }
                                 JSONObject unlockJson =
                                         new JSONObject(readStreamFully(unlockConn.getInputStream()));
                                 String freshSession = unlockJson.optString("session", "").trim();
-                                if (!UNLOCK_KEY.matcher(freshSession).matches()) return;
+                                if (!UNLOCK_KEY.matcher(freshSession).matches()) {
+                                    notifyStepUpIncomplete(R.string.approval_toast_stepup_failed);
+                                    return;
+                                }
                                 long serverFreshAt =
                                         unlockJson.optLong("freshAuthAt", System.currentTimeMillis());
                                 if (TokenVault.putToken(prefs, KEY_SESSION_TOKEN, freshSession)) {
@@ -2696,6 +2720,42 @@ public final class MainActivity extends Activity {
                                     AstraStatusWidgetProvider.refreshAll(MainActivity.this);
                                     VoiceWidgetProvider.refreshAll(MainActivity.this);
                                     AlertPollerService.pollNow(MainActivity.this);
+                                    final int doneRes =
+                                            allow
+                                                    ? R.string.approval_toast_approved
+                                                    : R.string.approval_toast_declined;
+                                    root.post(
+                                            () ->
+                                                    Toast.makeText(
+                                                                    MainActivity.this,
+                                                                    doneRes,
+                                                                    Toast.LENGTH_SHORT)
+                                                            .show());
+                                } else if (approveStatus == 404
+                                        || approveStatus == 409
+                                        || approveStatus == 410) {
+                                    NotificationManager nm =
+                                            getSystemService(NotificationManager.class);
+                                    if (nm != null && notifyId != 0) nm.cancel(notifyId);
+                                    if (isRecovery) {
+                                        if (nm != null) {
+                                            nm.cancel(AlertPollerService.RECOVERY_NOTIFY_ID);
+                                        }
+                                        CompanionStateStore.noteRecoveryAnswered(
+                                                MainActivity.this, targetId);
+                                    } else {
+                                        CompanionStateStore.noteApprovalAnswered(
+                                                MainActivity.this, targetId);
+                                    }
+                                    AstraStatusWidgetProvider.refreshAll(MainActivity.this);
+                                    AlertPollerService.pollNow(MainActivity.this);
+                                    root.post(
+                                            () ->
+                                                    Toast.makeText(
+                                                                    MainActivity.this,
+                                                                    R.string.approval_toast_already_answered,
+                                                                    Toast.LENGTH_SHORT)
+                                                            .show());
                                 } else if (approveStatus == 403) {
                                     String errBody = readStreamFully(approveConn.getErrorStream());
                                     JSONObject errJson =
@@ -2716,10 +2776,15 @@ public final class MainActivity extends Activity {
                                         }
                                         AstraStatusWidgetProvider.refreshAll(MainActivity.this);
                                         root.post(() -> showPcOnlyApprovalDialog(reason));
+                                    } else {
+                                        notifyStepUpIncomplete(R.string.approval_toast_sign_in);
                                     }
+                                } else {
+                                    notifyStepUpIncomplete(R.string.approval_toast_stepup_failed);
                                 }
                             } catch (Exception ignored) {
-                                // Leave Station WebView visible for manual recovery.
+                                // Tell the user the approval did not go through and keep it visible.
+                                notifyStepUpIncomplete(R.string.approval_toast_unreachable);
                             } finally {
                                 if (unlockConn != null) unlockConn.disconnect();
                                 if (approveConn != null) approveConn.disconnect();

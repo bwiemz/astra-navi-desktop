@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { join, posix, resolve } from "node:path";
@@ -449,6 +449,113 @@ export class ExclusionPolicy {
     if (target.path !== undefined && this.matchesPath(target.path, false)) return true;
     if (target.url !== undefined && this.matchesUrl(target.url, false)) return true;
     return false;
+  }
+
+  /**
+   * Checks whether recursively walking `rawDirPath` (e.g. `grep -r SSN .`, `find .`) would enter
+   * any user-configured custom path exclusion rule (such as `taxes/**`). Returns the matched
+   * custom pattern, or `null` when no custom excluded path lives inside `rawDirPath`.
+   */
+  findCustomExcludedPathUnder(rawDirPath: string): string | null {
+    if (this.customRules.length === 0) return null;
+    const trimmed = rawDirPath.trim();
+    if (!trimmed) return null;
+    const { logical, real } = canonicalSync(trimmed, this.home, this.workspace);
+    const dirVariants = Array.from(
+      new Set([
+        normalizePosix(logical, this.caseInsensitivePaths),
+        normalizePosix(real, this.caseInsensitivePaths),
+      ]),
+    );
+    const normWorkspace = normalizePosix(
+      canonicalSync(this.workspace, this.home, this.workspace).logical,
+      this.caseInsensitivePaths,
+    );
+    const normHome = normalizePosix(
+      canonicalSync(this.home, this.home, this.workspace).logical,
+      this.caseInsensitivePaths,
+    );
+
+    const isSameOrUnderDir = (candidatePath: string, dir: string): boolean => {
+      if (candidatePath === dir) return true;
+      const prefix = dir === "/" ? "/" : `${dir}/`;
+      return candidatePath.startsWith(prefix);
+    };
+
+    const globMatchesInsideRealDir = (rootDir: string, regexes: readonly RegExp[]): boolean => {
+      if (!existsSync(rootDir)) return false;
+      const queue: { dir: string; depth: number }[] = [{ dir: rootDir, depth: 0 }];
+      let visited = 0;
+      const maxVisited = 500;
+      const maxDepth = 5;
+      while (queue.length > 0 && visited < maxVisited) {
+        const current = queue.shift();
+        if (!current) break;
+        let entries;
+        try {
+          entries = readdirSync(current.dir, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          visited += 1;
+          const full = join(current.dir, entry.name);
+          const normEntry = normalizePosix(full, this.caseInsensitivePaths);
+          const probe = `${normEntry}/__astra_excl_probe__`;
+          if (regexes.some((re) => re.test(normEntry) || re.test(probe))) {
+            return true;
+          }
+          if (entry.isDirectory() && current.depth < maxDepth && visited < maxVisited) {
+            queue.push({ dir: full, depth: current.depth + 1 });
+          }
+          if (visited >= maxVisited) break;
+        }
+      }
+      return false;
+    };
+
+    for (const rule of this.customRules) {
+      for (const glob of rule.paths) {
+        const expanded = decodeAndNormalizePathInput(glob, this.home);
+        const rawPattern = expanded.replace(/\\/g, "/");
+        if (rawPattern.startsWith("**/")) {
+          const regexes = this.pathRegExpsFor(glob);
+          if (existsSync(real)) {
+            if (globMatchesInsideRealDir(real, regexes)) return glob;
+          } else if (dirVariants.some((d) => d === normWorkspace || d === normHome)) {
+            return glob;
+          }
+          continue;
+        }
+        const candidates = [rawPattern];
+        const realized = realizeGlobPrefix(glob, this.home, this.workspace);
+        if (realized) candidates.push(realized.replace(/\\/g, "/"));
+        for (const cand of candidates) {
+          let resolvedPattern = cand;
+          if (!resolvedPattern.startsWith("/") && !/^[a-zA-Z]:\//.test(resolvedPattern)) {
+            resolvedPattern = `${normWorkspace}/${resolvedPattern}`;
+          }
+          resolvedPattern = posix.normalize(resolvedPattern).replace(/(?<!\/)\/+$/, "") || "/";
+          const normPat = this.caseInsensitivePaths
+            ? resolvedPattern.toLowerCase()
+            : resolvedPattern;
+          const wildcardIdx = normPat.search(/[*?[]/);
+          const staticRaw = wildcardIdx === -1 ? normPat : normPat.slice(0, wildcardIdx);
+          const staticPrefix =
+            wildcardIdx === -1
+              ? staticRaw
+              : staticRaw.endsWith("/")
+                ? staticRaw.slice(0, -1) || "/"
+                : staticRaw.slice(0, staticRaw.lastIndexOf("/")) || "/";
+          for (const dir of dirVariants) {
+            if (isSameOrUnderDir(staticPrefix, dir)) {
+              return glob;
+            }
+          }
+        }
+      }
+    }
+    return null;
   }
 
   /** Scans arbitrary text (window titles, OCR, DOM, control values) for an excluded URL or domain. */

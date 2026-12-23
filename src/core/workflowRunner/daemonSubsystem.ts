@@ -192,7 +192,10 @@ export function registerWorkspaceWorkflowSubsystemWithFactories(
       workspaces = new IsolatedWorkspaceManager({
         // Working folders are ordinary files other programs open, so they cannot be sealed:
         // they live outside the data folder and go when the workspace or the daemon stops.
+        // Pending unmerged git worktrees live in the dedicated persistent worktrees folder
+        // outside `dataDir` and outside per-instance transient folders so normal shutdowns keep them.
         runtimeDir: daemon.getWorkspacesRuntimeDir(),
+        worktreesDir: daemon.getWorktreesRuntimeDir(),
         workspaceDir,
         dataDir,
         preservePendingWorktreesOnDispose: true,

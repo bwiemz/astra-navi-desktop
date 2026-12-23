@@ -764,7 +764,11 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(receiver).toContain("R.string.approval_toast_verify");
     expect(receiver).toContain("R.string.approval_toast_already_answered");
     expect(receiver).toContain("R.string.approval_toast_unreachable");
-    expect(receiver).toContain("nm.cancel(originalNotifyId)");
+    // Original approval notification must stay alive until biometric step-up succeeds in MainActivity.
+    expect(receiver).not.toContain("nm.cancel(originalNotifyId)");
+    expect(main).toContain("notifyStepUpIncomplete(");
+    expect(main).toContain("R.string.approval_toast_stepup_cancelled");
+    expect(main).toContain("R.string.approval_toast_stepup_failed");
 
     const poller = await readFile(join(PHONE_JAVA, "AlertPollerService.java"), "utf8");
     expect(poller).toContain("1000 + ((id.hashCode() & 0x7fffffff) % 100_000_000)");
