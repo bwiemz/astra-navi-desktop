@@ -610,7 +610,7 @@ function extractReportKeysFromClause(
       const cleanedTokens = part
         .trim()
         .split(/\s+/)
-        .map((t) => stripWrappingQuotes(t.replace(/[,;:]+$/, "").trim()))
+        .map((t) => stripWrappingQuotes(t.replace(/(?<![,;:])[,;:]+$/, "").trim()))
         .filter((t) => {
           if (!t || !/^[A-Za-z0-9_.-]{2,64}$/.test(t)) return false;
           const low = t.toLowerCase();
