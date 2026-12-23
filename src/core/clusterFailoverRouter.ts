@@ -32,6 +32,7 @@ import {
 import { HomeClusterFabricError, type HomeClusterMtlsCredentials } from "./homeClusterFabric.ts";
 import { ClusterAdapterError } from "./primaClusterAdapter.ts";
 import type { Tb5RdmaBridge } from "./tb5RdmaBridge.ts";
+import { ONLY_LOOKS, TOOLS_DEF } from "./permissions/toolsAndSets.ts";
 import {
   normalizeMessagesToSimple,
   type DataClassification,
@@ -39,6 +40,37 @@ import {
   type ProviderKind,
   type SimpleProviderMessage,
 } from "./providers/types.ts";
+
+/**
+ * Returns true when a tool call is strictly read-only / observational (never mutates external
+ * or filesystem state), so repeating it after a Home Cluster failover drop is always safe.
+ */
+export function isReadOnlyClusterToolCall(
+  toolName: string,
+  args: Record<string, unknown>,
+): boolean {
+  if (ONLY_LOOKS.has(toolName)) return true;
+  if (toolName === TOOLS_DEF.agenda || toolName === TOOLS_DEF.deckLog) return true;
+  const action = typeof args["action"] === "string" ? args["action"].trim().toLowerCase() : "";
+  if (
+    toolName === TOOLS_DEF.reminders ||
+    toolName === TOOLS_DEF.missions ||
+    toolName === TOOLS_DEF.windows
+  ) {
+    return (
+      action === "" ||
+      action === "list" ||
+      action === "status" ||
+      action === "get" ||
+      action === "read" ||
+      action === "show"
+    );
+  }
+  if (toolName === TOOLS_DEF.clipboard) {
+    return action === "read" || action === "get";
+  }
+  return false;
+}
 
 /**
  * Production Cluster Turn Failover Orchestrator (`src/core/clusterFailoverRouter.ts`).
@@ -473,22 +505,54 @@ export async function runModelRouterClusterTurn(deps: {
       }
       usedLocalProvider = local.id;
       const priorCalls = request.priorCompletedToolCalls ?? [];
-      const priorCallKeys = new Set<string>(
-        priorCalls.map((t) => `${t.toolName}:${canonicalJson(t.args)}`),
-      );
-      const blockedToolNames = new Set<string>([
-        ...ctx.completedToolCalls.map((t) => t.toolName),
-        ...ctx.interruptedToolCalls.map((t) => t.toolName),
-        ...priorCalls.map((t) => t.toolName),
-      ]);
-      const filteredProviderTools: ChatSessionModelFunctions | undefined = request.providerTools
+      const priorSideEffectResults = new Map<string, string>();
+      for (const t of priorCalls) {
+        if (!isReadOnlyClusterToolCall(t.toolName, t.args)) {
+          priorSideEffectResults.set(`${t.toolName}:${canonicalJson(t.args)}`, t.resultText);
+        }
+      }
+      for (const t of ctx.completedToolCalls) {
+        if (!isReadOnlyClusterToolCall(t.toolName, t.args)) {
+          const key = `${t.toolName}:${canonicalJson(t.args)}`;
+          if (!priorSideEffectResults.has(key)) {
+            priorSideEffectResults.set(key, "completed before failover");
+          }
+        }
+      }
+      for (const t of ctx.interruptedToolCalls) {
+        if (!isReadOnlyClusterToolCall(t.toolName, t.args)) {
+          const key = `${t.toolName}:${canonicalJson(t.args)}`;
+          if (!priorSideEffectResults.has(key)) {
+            priorSideEffectResults.set(key, "already dispatched before peer disconnect");
+          }
+        }
+      }
+      // Keep every tool available to the local fallback (so e.g. `read_file("b.txt")` works
+      // after `read_file("a.txt")`), and skip ONLY exact tool+args replays of prior side-effecting calls.
+      const dedupedFallbackTools: ChatSessionModelFunctions | undefined = request.providerTools
         ? (() => {
-            if (blockedToolNames.size === 0) return request.providerTools;
-            const kept: Record<string, ChatSessionModelFunctions[string]> = {};
+            if (priorSideEffectResults.size === 0) return request.providerTools;
+            const wrapped: Record<string, ChatSessionModelFunctions[string]> = {};
             for (const [name, fn] of Object.entries(request.providerTools)) {
-              if (!blockedToolNames.has(name)) kept[name] = fn;
+              if (!fn) continue;
+              wrapped[name] = {
+                ...fn,
+                handler: async (params: unknown) => {
+                  const argsObj =
+                    params && typeof params === "object" && !Array.isArray(params)
+                      ? (params as Record<string, unknown>)
+                      : {};
+                  if (!isReadOnlyClusterToolCall(name, argsObj)) {
+                    const prev = priorSideEffectResults.get(`${name}:${canonicalJson(argsObj)}`);
+                    if (prev !== undefined) {
+                      return `[Already executed earlier in this turn — skipped duplicate call] ${prev}`;
+                    }
+                  }
+                  return fn.handler(params as never);
+                },
+              } as ChatSessionModelFunctions[string];
             }
-            return Object.keys(kept).length > 0 ? (kept as ChatSessionModelFunctions) : undefined;
+            return wrapped as ChatSessionModelFunctions;
           })()
         : undefined;
       const continuationMessages = buildLocalContinuationMessages(wireMessages, ctx);
@@ -501,7 +565,7 @@ export async function runModelRouterClusterTurn(deps: {
           .join("; ");
         continuationMessages.push({
           role: "user",
-          content: `Completed verified tool calls ALREADY executed in earlier steps of this turn (do NOT call them again): ${summary}.`,
+          content: `Completed verified tool calls ALREADY executed in earlier steps of this turn (do NOT call them again with the same arguments): ${summary}.`,
         });
       }
       const localRes = await local.complete({
@@ -510,18 +574,21 @@ export async function runModelRouterClusterTurn(deps: {
         systemPrompt: normalized.system || undefined,
         messages: continuationMessages,
         dataClassification: "local-only",
-        ...(filteredProviderTools ? { tools: filteredProviderTools } : {}),
+        ...(dedupedFallbackTools ? { tools: dedupedFallbackTools } : {}),
         maxTokens: request.maxTokens,
         temperature: request.temperature,
         signal: request.signal,
         onTextChunk: request.onTextChunk,
       });
       localEmittedToolCalls = localRes.toolCalls
-        ? localRes.toolCalls.filter(
-            (tc) =>
-              !blockedToolNames.has(tc.name) &&
-              !priorCallKeys.has(`${tc.name}:${canonicalJson(tc.params)}`),
-          )
+        ? localRes.toolCalls.filter((tc) => {
+            const tcArgs =
+              tc.params && typeof tc.params === "object" && !Array.isArray(tc.params)
+                ? tc.params
+                : {};
+            if (isReadOnlyClusterToolCall(tc.name, tcArgs)) return true;
+            return !priorSideEffectResults.has(`${tc.name}:${canonicalJson(tcArgs)}`);
+          })
         : [];
       localFinishReason = localRes.finishReason ?? null;
       localTruncatedByLength =

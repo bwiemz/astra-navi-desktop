@@ -369,23 +369,30 @@ export function createDesktopTools(
                   if (!value || !exclusionPolicy) return false;
                   return exclusionPolicy.findTextExcludedUrl(value) !== null;
                 };
+                const customTextHasExcludedUrl = (value: string | undefined | null): boolean => {
+                  if (!value || !exclusionPolicy) return false;
+                  return exclusionPolicy.findCustomTextExcludedUrl(value) !== null;
+                };
                 const controlsHaveExcludedTarget = (
                   controls: readonly Control[],
                   visibleText: readonly string[] = [],
                 ): boolean => {
                   if (!exclusionPolicy) return false;
                   for (const ctrl of controls) {
-                    if (textHasExcludedUrl(ctrl.value)) return true;
-                    if (
-                      /(?:address|location|url|omnibox|uri)/i.test(ctrl.name) &&
-                      ctrl.value &&
-                      exclusionPolicy.isExcluded({ url: ctrl.value })
-                    ) {
-                      return true;
+                    if (/(?:address|location|url|omnibox|uri)/i.test(ctrl.name)) {
+                      if (
+                        ctrl.value &&
+                        (exclusionPolicy.isExcluded({ url: ctrl.value }) ||
+                          textHasExcludedUrl(ctrl.value))
+                      ) {
+                        return true;
+                      }
+                      continue;
                     }
+                    if (customTextHasExcludedUrl(ctrl.value)) return true;
                   }
                   for (const line of visibleText) {
-                    if (textHasExcludedUrl(line)) return true;
+                    if (customTextHasExcludedUrl(line)) return true;
                   }
                   return false;
                 };
@@ -402,7 +409,7 @@ export function createDesktopTools(
                       title: win.title,
                       ...(url ? { url } : {}),
                     }) ||
-                    textHasExcludedUrl(win.title)
+                    customTextHasExcludedUrl(win.title)
                   ) {
                     return exclusionRefusal();
                   }
@@ -460,8 +467,13 @@ export function createDesktopTools(
                 const occludersAbove = (
                   allWindows: readonly WindowDetail[],
                   subject: WindowDetail,
+                  stackingOrderReliable: boolean,
                 ): PixelRect[] => {
-                  if (typeof subject.order !== "number" || !Number.isFinite(subject.order)) {
+                  if (
+                    !stackingOrderReliable ||
+                    typeof subject.order !== "number" ||
+                    !Number.isFinite(subject.order)
+                  ) {
                     return [];
                   }
                   const out: PixelRect[] = [];
@@ -477,10 +489,13 @@ export function createDesktopTools(
                 const privateWindowMaskRectsForTarget = (
                   allWindows: readonly WindowDetail[],
                   target: WindowDetail,
+                  stackingOrderReliable: boolean,
                 ): PixelRect[] => {
                   const out: PixelRect[] = [];
                   const targetOrderKnown =
-                    typeof target.order === "number" && Number.isFinite(target.order);
+                    stackingOrderReliable &&
+                    typeof target.order === "number" &&
+                    Number.isFinite(target.order);
                   for (const w of allWindows) {
                     if (w.id === target.id || w.minimized || isOwn(w)) continue;
                     if (windowBlockedReason(w) === null) continue;
@@ -499,7 +514,7 @@ export function createDesktopTools(
                     if (x2 <= x1 || y2 <= y1) continue;
                     const visible = subtractCoverRects(
                       { x: x1, y: y1, width: x2 - x1, height: y2 - y1 },
-                      occludersAbove(allWindows, w),
+                      occludersAbove(allWindows, w, stackingOrderReliable),
                     );
                     for (const part of visible) {
                       out.push({
@@ -514,13 +529,14 @@ export function createDesktopTools(
                 };
                 const privateWindowScreenRects = (
                   allWindows: readonly WindowDetail[],
+                  stackingOrderReliable: boolean,
                 ): PixelRect[] => {
                   const out: PixelRect[] = [];
                   for (const w of allWindows) {
                     if (w.minimized || isOwn(w) || windowBlockedReason(w) === null) continue;
                     const visible = subtractCoverRects(
                       { x: w.x, y: w.y, width: w.width, height: w.height },
-                      occludersAbove(allWindows, w),
+                      occludersAbove(allWindows, w, stackingOrderReliable),
                     );
                     out.push(...visible);
                   }
@@ -580,7 +596,11 @@ export function createDesktopTools(
                         if (!herNow) {
                           return windowListUnavailableReason();
                         }
-                        const maskRects = privateWindowMaskRectsForTarget(herNow.windows, chosen);
+                        const maskRects = privateWindowMaskRectsForTarget(
+                          herNow.windows,
+                          chosen,
+                          herNow.stackingOrderReliable !== false,
+                        );
                         if (
                           rectFullyCovered(
                             { x: 0, y: 0, width: chosen.width, height: chosen.height },
@@ -608,8 +628,8 @@ export function createDesktopTools(
                           tripVisualTaintIfNeeded("window_som", chosen.app, chosen.title);
                         }
                         if (
-                          textHasExcludedUrl(somSeen.text) ||
-                          textHasExcludedUrl(somSeen.description)
+                          customTextHasExcludedUrl(somSeen.text) ||
+                          customTextHasExcludedUrl(somSeen.description)
                         ) {
                           return exclusionRefusal();
                         }
@@ -683,7 +703,10 @@ export function createDesktopTools(
                       }
                     }
                   }
-                  const screenMaskRects = privateWindowScreenRects(screenWindows);
+                  const screenMaskRects = privateWindowScreenRects(
+                    screenWindows,
+                    layout.stackingOrderReliable !== false,
+                  );
                   if (
                     rectFullyCovered(
                       {
@@ -715,8 +738,8 @@ export function createDesktopTools(
                     tripVisualTaintIfNeeded("screen", frontWindow?.app, frontWindow?.title);
                   }
                   if (
-                    textHasExcludedUrl(seen.text) ||
-                    textHasExcludedUrl(seen.description)
+                    customTextHasExcludedUrl(seen.text) ||
+                    customTextHasExcludedUrl(seen.description)
                   ) {
                     return exclusionRefusal();
                   }

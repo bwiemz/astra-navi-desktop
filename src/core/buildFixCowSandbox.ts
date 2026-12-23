@@ -629,11 +629,32 @@ function sha256FileHex(filePath: string): Promise<string> {
   });
 }
 
+function sha256GitBlobHex(repoDir: string, commitRef: string, relPath: string): Promise<string | null> {
+  return new Promise((resolveHash) => {
+    const child = spawn(
+      "git",
+      [...SAFE_GIT_ARGS, "cat-file", "blob", `${commitRef}:${relPath}`],
+      {
+        cwd: repoDir,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      },
+    );
+    const hash = createHash("sha256");
+    child.stdout?.on("data", (chunk: Buffer) => hash.update(chunk));
+    child.once("error", () => resolveHash(null));
+    child.once("close", (code) => {
+      resolveHash(code === 0 ? hash.digest("hex") : null);
+    });
+  });
+}
+
 interface BuildFixBinaryEntry {
   readonly path: string;
   readonly action: "add" | "modify" | "delete";
   readonly sizeBytes: number;
   readonly sha256: string;
+  readonly expectedBaseSha256: string | null;
   readonly mode: number;
 }
 
@@ -1096,11 +1117,13 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
       const meta = rawStatusByPath.get(binRel);
       const statusCode = meta?.status ?? "M";
       if (statusCode.startsWith("D")) {
+        const expectedBaseSha256 = await sha256GitBlobHex(worktreePath, "HEAD", binRel);
         binaryEntries.push({
           path: binRel,
           action: "delete",
           sizeBytes: 0,
           sha256: "",
+          expectedBaseSha256,
           mode: 0,
         });
         continue;
@@ -1118,12 +1141,16 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
         continue;
       }
       const sha256 = await sha256FileHex(abs);
+      const action = statusCode.startsWith("A") ? "add" : "modify";
+      const expectedBaseSha256 =
+        action === "add" ? null : await sha256GitBlobHex(worktreePath, "HEAD", binRel);
       const mode = meta?.newMode === "100755" ? 0o755 : 0o644;
       binaryEntries.push({
         path: binRel,
-        action: statusCode.startsWith("A") ? "add" : "modify",
+        action,
         sizeBytes: st.size,
         sha256,
+        expectedBaseSha256,
         mode,
       });
     }
@@ -1516,26 +1543,62 @@ export class BuildFixCowRegistry {
     }
 
     try {
+      const patchFile = join(proposal.tempRootDir, "approved.patch");
       if (liveDiff.textPatch.trim()) {
-        const patchFile = join(proposal.tempRootDir, "approved.patch");
         await writeFile(patchFile, liveDiff.textPatch, "utf8");
-        await runSafeGit(["apply", "--whitespace=nowarn", patchFile], proposal.repoRoot);
+        await runSafeGit(["apply", "--check", "--whitespace=nowarn", patchFile], proposal.repoRoot);
       }
+      // Verify every binary destination on the host is unchanged from baseCommit before writing anything!
+      const worktreeReal = await realpath(proposal.worktreePath);
+      const verifiedBinaries: Array<{
+        bin: BuildFixBinaryEntry;
+        destAbs: string;
+        srcAbs?: string;
+      }> = [];
       for (const bin of liveDiff.binaryEntries) {
         const safeRel = validateSafeRelativeWorktreePath(bin.path);
         const destAbs = await assertNoSymlinkPathInsideRoot(hostRepoReal, safeRel);
+        const destStat = await lstat(destAbs).catch(() => null);
+        if (bin.expectedBaseSha256 === null) {
+          if (destStat !== null) {
+            throw new Error(
+              `Host file "${bin.path}" already exists and differs from proposal base; refusing to overwrite newer file.`,
+            );
+          }
+        } else {
+          if (!destStat || !destStat.isFile()) {
+            throw new Error(
+              `Host file "${bin.path}" changed or was removed since proposal creation; refusing to ${bin.action} it.`,
+            );
+          }
+          const liveHostSha = await sha256FileHex(destAbs);
+          if (liveHostSha !== bin.expectedBaseSha256) {
+            throw new Error(
+              `Host file "${bin.path}" was modified on the host since proposal creation; refusing to overwrite or delete it.`,
+            );
+          }
+        }
+        if (bin.action === "delete") {
+          verifiedBinaries.push({ bin, destAbs });
+        } else {
+          const srcAbs = await assertNoSymlinkPathInsideRoot(worktreeReal, safeRel);
+          const liveSha = await sha256FileHex(srcAbs);
+          if (liveSha !== bin.sha256) {
+            throw new Error(`Binary file "${bin.path}" changed between digest check and apply.`);
+          }
+          verifiedBinaries.push({ bin, destAbs, srcAbs });
+        }
+      }
+
+      if (liveDiff.textPatch.trim()) {
+        await runSafeGit(["apply", "--whitespace=nowarn", patchFile], proposal.repoRoot);
+      }
+      for (const { bin, destAbs, srcAbs } of verifiedBinaries) {
         if (bin.action === "delete") {
           await rm(destAbs, { force: true });
           continue;
         }
-        const srcAbs = await assertNoSymlinkPathInsideRoot(
-          await realpath(proposal.worktreePath),
-          safeRel,
-        );
-        const liveSha = await sha256FileHex(srcAbs);
-        if (liveSha !== bin.sha256) {
-          throw new Error(`Binary file "${bin.path}" changed between digest check and apply.`);
-        }
+        if (!srcAbs) continue;
         await mkdir(dirname(destAbs), { recursive: true });
         const data = await readFile(srcAbs);
         await writeFileDurably(destAbs, data, bin.mode || 0o644);

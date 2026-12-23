@@ -834,6 +834,9 @@ export class A2aFleetOrchestrator {
     for (const mission of this.inFlightMissions.values()) {
       this.missions.set(mission.missionId, mission);
       reconciled.push(mission);
+      if (mission.status === "cancelled" || mission.abortController.signal.aborted) {
+        continue;
+      }
       for (const step of mission.steps.values()) {
         if (step.status === "ready" && step.approvedBy && !step.startedAtMs) {
           stepsToLaunch.push({ mission, step });
@@ -843,12 +846,14 @@ export class A2aFleetOrchestrator {
     }
     this.inFlightMissions.clear();
     for (const { mission, step } of stepsToLaunch) {
+      if (mission.status === "cancelled" || mission.abortController.signal.aborted) continue;
       if (step.outputSummary?.startsWith("Approved while PC locked;")) {
         step.outputSummary = undefined;
       }
       this.launchStep(mission, step);
     }
     for (const mission of reconciled) {
+      if (mission.status === "cancelled" || mission.abortController.signal.aborted) continue;
       this.scheduleReadySteps(mission);
     }
     this.pendingUnlockPersist = true;
@@ -961,6 +966,13 @@ export class A2aFleetOrchestrator {
       return { ok: true, message: "Not a fleet approval." };
     }
     const { mission: matchedMission, step: matchedStep } = found;
+    if (matchedMission.status === "cancelled" || matchedMission.abortController.signal.aborted) {
+      return {
+        ok: false,
+        code: "INVALID_STEP_STATE",
+        message: `Fleet mission "${matchedMission.missionId}" was already aborted.`,
+      };
+    }
     if (event.allow && this.options.isHandsOff?.()) {
       return {
         ok: false,
@@ -1038,6 +1050,13 @@ export class A2aFleetOrchestrator {
     this.options.onSnapshotChanged?.(this.snapshot());
   }
 
+  private allTrackedMissions(): InternalMissionState[] {
+    const merged = new Map<string, InternalMissionState>();
+    for (const [id, m] of this.inFlightMissions) merged.set(id, m);
+    for (const [id, m] of this.missions) merged.set(id, m);
+    return [...merged.values()];
+  }
+
   /** Builds a safe, scrubbed snapshot for Desktop Workbench *Personal Fleet DAG* UI. */
   snapshot(): A2aFleetSnapshot {
     const nowMs = this.now();
@@ -1045,7 +1064,7 @@ export class A2aFleetOrchestrator {
     const nodeViews: A2aFleetNodeView[] = [...this.nodes.values()].map((entry) =>
       buildNodeView(entry, nowMs),
     );
-    const missionViews: A2aFleetMissionView[] = [...this.missions.values()]
+    const missionViews: A2aFleetMissionView[] = this.allTrackedMissions()
       .sort((a, b) => b.createdAtMs - a.createdAtMs)
       .map((m) => buildMissionView(m));
     const hub = this.options.getStationContinuityHub?.();
@@ -1144,7 +1163,7 @@ export class A2aFleetOrchestrator {
     this.revokedPublicKeys.add(entry.card.signingPublicKeyPem.trim());
 
     const ledger = this.getLeaseLedger();
-    for (const mission of this.missions.values()) {
+    for (const mission of this.allTrackedMissions()) {
       let missionAffected = false;
       let hadRunningStepOnPeer = false;
       for (const step of mission.steps.values()) {
@@ -1569,7 +1588,7 @@ export class A2aFleetOrchestrator {
    * pending Station notifications, and reaps any tracked helper subprocesses (`0` orphans).
    */
   async abortMission(missionId: string, reason = "Aborted by Owner."): Promise<A2aFleetActionResult> {
-    const mission = this.missions.get(missionId);
+    const mission = this.missions.get(missionId) ?? this.inFlightMissions.get(missionId);
     if (!mission) {
       return { ok: false, code: "MISSION_NOT_FOUND", message: `Unknown fleet mission "${missionId}".` };
     }
@@ -1593,6 +1612,12 @@ export class A2aFleetOrchestrator {
     mission.status = "cancelled";
     mission.error = reason;
     mission.updatedAtMs = this.now();
+    if (this.options.isVaultLocked?.()) {
+      // Keep the aborted mission tracked across lock so unlock reconciles and persists cancellation
+      // rather than re-launching any previously queued approval.
+      this.inFlightMissions.set(mission.missionId, mission);
+      this.pendingUnlockPersist = true;
+    }
 
     const reapedPids = await this.reapMissionSubprocesses(mission);
     await Promise.allSettled([...mission.runningPromises]);
@@ -1612,7 +1637,7 @@ export class A2aFleetOrchestrator {
   ): Promise<A2aFleetMissionView | null> {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const mission = this.missions.get(missionId);
+      const mission = this.missions.get(missionId) ?? this.inFlightMissions.get(missionId);
       if (!mission) return null;
       const anyRunning = [...mission.steps.values()].some(
         (s) => s.status === "running" || s.status === "ready",
@@ -1628,7 +1653,7 @@ export class A2aFleetOrchestrator {
       }
       await new Promise((r) => setTimeout(r, 25));
     }
-    const mission = this.missions.get(missionId);
+    const mission = this.missions.get(missionId) ?? this.inFlightMissions.get(missionId);
     return mission ? buildMissionView(mission) : null;
   }
 

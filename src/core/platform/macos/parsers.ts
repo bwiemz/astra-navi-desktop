@@ -88,6 +88,7 @@ export function parseMacOsWindowsObject(parsed: Record<string, unknown>): Deskto
     height,
     ...(originX !== undefined ? { originX } : {}),
     ...(originY !== undefined ? { originY } : {}),
+    stackingOrderReliable: rawOrders.length > 0,
   };
 }
 
