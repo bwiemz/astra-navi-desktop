@@ -5,6 +5,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0-beta.7] - 2026-12-23
+
+Seventh public beta delivering **Roadmap v9**, local inference speedups, the complete **modular source architecture split** (`0` files over 2,000 LOC), **two-key TUF signed manifest renewal**, **Google Play API 36 Android App Bundle publishing**, and broad desktop, cluster, worker, reminder, and CI reliability improvements.
+
+### Upgrade Notes for Beta 6 Users
+
+- **Desktop (`v1.0.0-beta.6` → `v1.0.0-beta.7`):** Please download and install `v1.0.0-beta.7` manually once from this release page. `v1.0.0-beta.6`'s in-app update checker queried GitHub's stable `releases/latest` endpoint without pre-release fallback and will not auto-discover `beta.7`. Starting in `v1.0.0-beta.7`, **Settings → Check for updates** automatically discovers both beta pre-releases and stable releases.
+- **Android Companion APK (GitHub sideload):** `v1.0.0-beta.7` starts a fresh RSA-4096 Android signing line aligned with the Google Play App Bundle (`app.astranavi.station`). If you previously sideloaded the older EC-signed `beta.6` APK from GitHub, uninstall the old phone app once before installing `v1.0.0-beta.7` (or switching to the Google Play build) and re-pair via QR code. Future updates on this RSA-4096 line will upgrade in place.
+
+### Added
+
+- **Roadmap v9 & Local Inference Speedups:**
+  - Ships quantized white-box advisory probes (`astra-probe-engine`), formally verified `astra-vharness-kernel` and `astra-sel4-supervisor` microkernels, `Qwen 4 35B` and `Muse Glimmer 1.5` local brain catalog presets, and faster time-to-first-token and token throughput across local GPU backends.
+- **Google Play Companion Pipeline (`app.astranavi.station`):**
+  - Builds signed API 36 Android APKs and Google Play App Bundles (`.aab`), expands in-app and documented telemetry disclosure (EN/JA/ZH) for paired-PC presence updates, adds optional dual-keystore release support, and gates Play uploads behind release checks and GitHub draft creation.
+- **Two-Key TUF Runtime Manifest Renewal:**
+  - Adds weekly automated manifest renewal covering both the latest published stable release and newer published pre-releases, with root-sequence floor tracking, 180-day root-manifest extension bounds, backup/restore protection around asset uploads, and least-privilege failure alerts.
+
+### Fixed
+
+- **Updates, Storage & Privacy:** Fixed Settings update discovery for pre-releases, serialized history compaction against pending encrypted saves, restricted lock-recovered history to local session state, applied pending erasures before merging while reporting incomplete erasures honestly in Settings, and verified saved browser-extension IDs against the installed extension.
+- **Missions, Workers, Exclusions & Desktop:** Enforced exclusions consistently across recursive search commands and mission steps while keeping domain checks scoped to real URLs/network commands; moved unmerged isolated worker worktrees to a persistent cache path outside `dataDir`; supported merging workers branched off tags, commits, or remote refs; serialized rapid Hands-off toggles and preserved paused/resumed mission progress; hardened build-fix binary drift detection, Hyprland/GNOME window masking, Home-Cluster repeat-tool execution, locked fleet mission aborts, deferred reminder retries, and phone biometric step-up feedback.
+- **Architecture & CI Stability:** Completed the modular source split (zero source files over 2,000 LOC, zero value-import cycles), expanded static guards across all split submodule trees, and hardened flaky timing assertions across Windows and Linux CI suites.
+
 ## [1.0.0-beta.6] - 2026-12-19
 
 Sixth public beta delivering the complete **Roadmap v8 (`v8.0`–`v8.3`, `CLM-194`–`CLM-201`, `BENCHMARKS.md §49`–`§52`)**, all **Post-v8 Real-Runtime & Security Closures (`PRs #343`–`#347`, `CLM-202`–`CLM-205`, `§53`–`§54`)**, and the **Beginner-Friendly Onboarding, Illustrated Guides & Live Demo Overhaul (`PR #348` + Guided Setup polish)**.
