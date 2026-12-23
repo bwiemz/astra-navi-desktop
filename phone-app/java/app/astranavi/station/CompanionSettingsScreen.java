@@ -137,6 +137,16 @@ final class CompanionSettingsScreen {
         presenceToggle.setChecked(CompanionStateStore.isPresenceEnabled(activity));
         panel.addView(presenceToggle);
 
+        TextView bgLocationNotice =
+                StationUiKit.words(
+                        activity,
+                        activity.getString(R.string.presence_bg_disclosure_inline),
+                        12f,
+                        false);
+        bgLocationNotice.setTextColor(activity.getColor(R.color.soft));
+        bgLocationNotice.setPadding(0, StationUiKit.dp(activity, 2), 0, StationUiKit.dp(activity, 6));
+        panel.addView(bgLocationNotice);
+
         final EditText ssidInput = styledInput(activity, R.string.presence_ssid_hint, false);
         ssidInput.setText(prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_SSID, ""));
         panel.addView(ssidInput);

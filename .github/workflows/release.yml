@@ -256,7 +256,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Build release APK when Android release keystore is configured
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "24"
+      - name: Build release APK + Play Store AAB when Android release keystore is configured
         env:
           ANDROID_RELEASE_KEYSTORE_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_B64 }}
           ASTRA_NAVI_ANDROID_RELEASE_PASS: ${{ secrets.ASTRA_NAVI_ANDROID_RELEASE_PASS }}
@@ -264,9 +267,10 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${ANDROID_RELEASE_KEYSTORE_B64}" || -z "${ASTRA_NAVI_ANDROID_RELEASE_PASS}" ]]; then
-            echo "Android release secrets not set; skipping APK build for this run."
-            mkdir -p phone-app/build
+            echo "Android release secrets not set; skipping APK/AAB build for this run."
+            mkdir -p phone-app/build wear-app/build
             echo "skipped" > phone-app/build/SKIPPED.txt
+            echo "skipped" > wear-app/build/SKIPPED.txt
             exit 0
           fi
           key_path="${RUNNER_TEMP}/astranavi-android-release.p12"
@@ -288,7 +292,10 @@ jobs:
 
           bash scripts/setup-android.sh
 
-          keytool_bin="${HOME}/.local/share/ai-chan-android/jdk/bin/keytool"
+          keytool_bin="${HOME}/.local/share/astra-navi-android/jdk/bin/keytool"
+          if [[ ! -x "${keytool_bin}" ]]; then
+            keytool_bin="${HOME}/.local/share/ai-chan-android/jdk/bin/keytool"
+          fi
           if [[ ! -x "${keytool_bin}" ]]; then
             keytool_bin="keytool"
           fi
@@ -306,11 +313,42 @@ jobs:
           ASTRA_NAVI_ANDROID_RELEASE_KEYSTORE="${key_path}" \
           ASTRA_NAVI_ANDROID_RELEASE_PASS_FILE="${pass_path}" \
           ASTRA_NAVI_ANDROID_RELEASE_ALIAS="${clean_alias}" \
-            bash scripts/build-android.sh --release
+            bash scripts/build-android.sh --release --aab
+
+          ASTRA_NAVI_ANDROID_RELEASE_KEYSTORE="${key_path}" \
+          ASTRA_NAVI_ANDROID_RELEASE_PASS_FILE="${pass_path}" \
+          ASTRA_NAVI_ANDROID_RELEASE_ALIAS="${clean_alias}" \
+            bash scripts/build-wear.sh --release --aab
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-release-apk
           path: phone-app/build/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wear-release-bundle
+          path: wear-app/build/
+      - name: Upload signed Android AAB to Google Play when configured on version tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GOOGLE_PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}
+          GOOGLE_PLAY_TRACK: ${{ vars.GOOGLE_PLAY_TRACK }}
+          GOOGLE_PLAY_RELEASE_STATUS: ${{ vars.GOOGLE_PLAY_RELEASE_STATUS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON}" ]]; then
+            echo "GOOGLE_PLAY_SERVICE_ACCOUNT_JSON not set; skipping automated Google Play upload."
+            exit 0
+          fi
+          if [[ ! -f "phone-app/build/astra-navi.aab" ]]; then
+            echo "::error::phone-app/build/astra-navi.aab missing; cannot publish to Google Play."
+            exit 1
+          fi
+          node scripts/publish-google-play.mjs \
+            --aab phone-app/build/astra-navi.aab \
+            --package app.astranavi.station \
+            --track "${GOOGLE_PLAY_TRACK:-internal}" \
+            --status "${GOOGLE_PLAY_RELEASE_STATUS:-draft}" \
+            --release-name "${GITHUB_REF_NAME}"
 
   # Every installer carries the plugins folder. This job needs no secret: it checks, against
   # the public key pinned in src/core/pluginSigning.ts, that each plugin is built from its
@@ -1239,7 +1277,7 @@ jobs:
               exit 1
             fi
             cp -v "${file}" "upload/${base}"
-          done < <(find release-artifacts -path 'release-artifacts/win-hands-native-*' -prune -o -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.dmg' -o -name '*.blockmap' -o -name '*.zip' -o -name '*.apk' -o -name '*.xpi' -o -name 'firefox-updates.json' \) -print0)
+          done < <(find release-artifacts -path 'release-artifacts/win-hands-native-*' -prune -o -type f \( -name '*.AppImage' -o -name '*.deb' -o -name '*.rpm' -o -name '*.exe' -o -name '*.dmg' -o -name '*.blockmap' -o -name '*.zip' -o -name '*.apk' -o -name '*.aab' -o -name '*.xpi' -o -name 'firefox-updates.json' \) -print0)
           (cd upload && sha256sum * > SHA256SUMS.txt)
       # The key goes from the secret to one file under runner.temp that only this user can
       # read, and nowhere else: it is never printed and never passed on a command line.

@@ -939,17 +939,22 @@ describe("Phase v9.3 Track 1: Encrypted 3D Room Digital Twin, FLAME-Free Relight
         join(xdgData, "astra-navi-android"),
         join(xdgData, "ai-chan-android"),
       ].filter((d): d is string => Boolean(d));
+      const resolveAndroidJar = (d: string): string | null => {
+        for (const api of ["android-36", "android-35"]) {
+          const jar = join(d, "sdk", "platforms", api, "android.jar");
+          if (existsSync(jar)) return jar;
+        }
+        return null;
+      };
       const foundTools = toolDirs.find(
-        (d) =>
-          existsSync(join(d, "jdk", "bin", "javac")) &&
-          existsSync(join(d, "sdk", "platforms", "android-35", "android.jar")),
+        (d) => existsSync(join(d, "jdk", "bin", "javac")) && resolveAndroidJar(d) !== null,
       );
-      if (foundTools) {
+      const androidJar = foundTools ? resolveAndroidJar(foundTools) : null;
+      if (foundTools && androidJar) {
         const outDir = await mkdtemp(join(tmpdir(), "astra-v93-javac-"));
         activeDirs.push(outDir);
         const javac = join(foundTools, "jdk", "bin", "javac");
         const javaBin = join(foundTools, "jdk", "bin", "java");
-        const androidJar = join(foundTools, "sdk", "platforms", "android-35", "android.jar");
         const coreDir = join(REPO_ROOT, "station-client-core");
         const xrDir = join(REPO_ROOT, "xr-app");
 

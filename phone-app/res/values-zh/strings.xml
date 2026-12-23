@@ -146,4 +146,10 @@
     <string name="household_enroll_button">登记家庭成员</string>
     <string name="household_remove_button">移除成员</string>
     <string name="household_members_empty">此手机尚未登记家庭成员。</string>
+    <string name="presence_bg_disclosure_title">后台位置信息使用说明</string>
+    <string name="presence_bg_disclosure_body">Astra Navi 会收集位置数据（通过 Android 位置权限读取当前 Wi-Fi 名称及哈希 BSSID），以便即使在应用关闭或未使用时也能启用可选的在家/外出状态检测。\n\n这可让你已配对的桌面电脑感知你的到达或离开（例如离开时自动锁屏）。检测仅在设备本地完成，仅通过固定 TLS 向你的已配对电脑发送在家/外出状态，绝不向第三方共享或用于广告。\n\n如果选择“暂不”，后台 Wi-Fi 检测将保持关闭，但前台与蓝牙状态检测仍可正常使用。</string>
+    <string name="presence_bg_disclosure_accept">继续</string>
+    <string name="presence_bg_disclosure_decline">暂不</string>
+    <string name="presence_bg_disclosure_inline">位置说明：即使应用关闭或未使用，Android 仍需要“始终允许”位置权限才能读取 Wi-Fi SSID/BSSID 用于在家/外出检测。检测在本地完成，仅向已配对电脑发送在家/外出状态。</string>
+    <string name="presence_bg_disclosure_declined_status">已跳过后台位置权限，前台与蓝牙状态检测仍可使用。</string>
 </resources>

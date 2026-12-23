@@ -372,6 +372,7 @@ export function inferRuntimeArtifactMetadata(
     /^win-hands(?:-[a-z0-9-]+)?\.exe$/i.test(lower) ||
     lower.endsWith(".blockmap") ||
     lower.endsWith(".sig") ||
+    lower.endsWith(".aab") ||
     lower.startsWith("sha256sums") ||
     lower.startsWith("astra-navi-browser-bridge-")
   ) {

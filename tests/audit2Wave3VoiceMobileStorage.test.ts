@@ -54,9 +54,11 @@ function findLocalAndroidTools(): { javac: string; java: string; androidJar: str
     const root = join(home, ".local", "share", base);
     const javac = join(root, "jdk", "bin", "javac");
     const java = join(root, "jdk", "bin", "java");
-    const androidJar = join(root, "sdk", "platforms", "android-35", "android.jar");
-    if (existsSync(javac) && existsSync(java) && existsSync(androidJar)) {
-      return { javac, java, androidJar };
+    for (const api of ["android-36", "android-35"]) {
+      const androidJar = join(root, "sdk", "platforms", api, "android.jar");
+      if (existsSync(javac) && existsSync(java) && existsSync(androidJar)) {
+        return { javac, java, androidJar };
+      }
     }
   }
   return null;

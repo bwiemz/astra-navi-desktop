@@ -83,6 +83,8 @@ final class CompanionStateStore {
     static final String KEY_PRESENCE_LAST_POSTED = "presence_last_posted";
     static final String KEY_PRESENCE_PENDING_STATE = "presence_pending_state";
     static final String KEY_PRESENCE_PENDING_SINCE = "presence_pending_since";
+    static final String KEY_BG_LOCATION_DISCLOSURE_ACCEPTED =
+            "presence_bg_location_disclosure_accepted";
 
     static final long DEFAULT_PRESENCE_DEBOUNCE_MS = 30_000L;
 
@@ -607,6 +609,14 @@ final class CompanionStateStore {
 
     static boolean isPresenceEnabled(Context context) {
         return prefs(context).getBoolean(KEY_PRESENCE_ENABLED, false);
+    }
+
+    static boolean isBackgroundLocationDisclosureAccepted(Context context) {
+        return prefs(context).getBoolean(KEY_BG_LOCATION_DISCLOSURE_ACCEPTED, false);
+    }
+
+    static void setBackgroundLocationDisclosureAccepted(Context context, boolean accepted) {
+        prefs(context).edit().putBoolean(KEY_BG_LOCATION_DISCLOSURE_ACCEPTED, accepted).apply();
     }
 
     static void setPresenceConfig(
