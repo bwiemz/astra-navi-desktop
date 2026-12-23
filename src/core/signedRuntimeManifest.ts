@@ -56,6 +56,13 @@ export const DEFAULT_TRUSTED_TIMESTAMP_PUBLIC_KEYS_PEM: readonly string[] = [
 export const MAX_MANIFEST_LIFETIME_DAYS = 30 as const;
 export const MAX_MANIFEST_LIFETIME_MS = MAX_MANIFEST_LIFETIME_DAYS * 24 * 60 * 60 * 1000;
 
+/**
+ * Strict upper bound on how long the online timestamp key may extend an existing root-signed
+ * base manifest (`180 days`) before a fresh root-key signature is required (`TUF` compromise cap).
+ */
+export const MAX_ROOT_MANIFEST_AGE_DAYS = 180 as const;
+export const MAX_ROOT_MANIFEST_AGE_MS = MAX_ROOT_MANIFEST_AGE_DAYS * 24 * 60 * 60 * 1000;
+
 /** Default tolerated clock skew when checking `issuedAt` against wall-clock time. */
 export const DEFAULT_MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
@@ -513,8 +520,9 @@ export function signRuntimeManifest(
 
 /** SHA-256 hex digest of the canonical base manifest payload bound by `timestampAttestation`. */
 export function computeRuntimeManifestSha256(unsigned: UnsignedSignedRuntimeManifest): string {
+  const parsed = UnsignedSignedRuntimeManifestSchema.parse(unsigned);
   return createHash("sha256")
-    .update(canonicalizeRuntimeManifestPayload(unsigned))
+    .update(canonicalizeRuntimeManifestPayload(parsed))
     .digest("hex");
 }
 
@@ -562,6 +570,8 @@ export function effectiveManifestFreshness(
 export interface UpdateFloorState {
   version: 1;
   sequenceNumber: number;
+  /** Monotonic floor for the root-signed base manifest `sequenceNumber` (distinct from online timestamp seq). */
+  rootSequenceNumber?: number;
   minInstalledVersion: string;
   lastManifestIssuedAt: string;
   updatedAt: string;
@@ -570,6 +580,7 @@ export interface UpdateFloorState {
 const UpdateFloorStateSchema = z.object({
   version: z.literal(1),
   sequenceNumber: z.number().int().min(1),
+  rootSequenceNumber: z.number().int().min(1).optional(),
   minInstalledVersion: z
     .string()
     .refine((v) => parseRuntimeSemver(v) !== null, "minInstalledVersion must be valid SemVer"),
@@ -758,114 +769,153 @@ export function verifySignedRuntimeManifest(
   let effectiveIssuedAt = manifest.issuedAt;
   let effectiveIssuedAtMs = baseIssuedAtMs;
   let effectiveExpiresAtMs = baseExpiresAtMs;
+  let verifiedManifest: SignedRuntimeManifest = manifest;
 
   if (timestampAttestation) {
     const tsKeys =
       options.trustedTimestampPublicKeysPem ?? DEFAULT_TRUSTED_TIMESTAMP_PUBLIC_KEYS_PEM;
-    if (!Array.isArray(tsKeys) || tsKeys.length === 0) {
-      return {
-        ok: false,
-        code: "NO_TRUSTED_KEYS",
-        reason: "No trusted Ed25519 public keys configured for timestampAttestation verification.",
-      };
-    }
-    const baseSha256 = createHash("sha256").update(payload).digest("hex");
-    if (timestampAttestation.manifestSha256.toLowerCase() !== baseSha256) {
-      return {
-        ok: false,
-        code: "SIGNATURE_FAILED",
-        reason: "timestampAttestation manifestSha256 does not match base SignedRuntimeManifest.",
-      };
-    }
-    const tsIssuedAtMs = Date.parse(timestampAttestation.issuedAt);
-    const tsExpiresAtMs = Date.parse(timestampAttestation.expiresAt);
-    if (!Number.isFinite(tsIssuedAtMs) || !Number.isFinite(tsExpiresAtMs)) {
-      return {
-        ok: false,
-        code: "INVALID_TIMESTAMPS",
-        reason: "timestampAttestation issuedAt or expiresAt is not a valid ISO 8601 timestamp.",
-      };
-    }
-    if (tsExpiresAtMs <= tsIssuedAtMs) {
-      return {
-        ok: false,
-        code: "INVALID_TIMESTAMPS",
-        reason: "timestampAttestation expiresAt must be strictly later than issuedAt.",
-      };
-    }
-    if (tsExpiresAtMs - tsIssuedAtMs > MAX_MANIFEST_LIFETIME_MS) {
-      const days = ((tsExpiresAtMs - tsIssuedAtMs) / (24 * 60 * 60 * 1000)).toFixed(1);
-      return {
-        ok: false,
-        code: "LIFETIME_EXCEEDED",
-        reason: `Refused timestampAttestation with lifetime ${days} days (strict maximum is ${MAX_MANIFEST_LIFETIME_DAYS} days).`,
-      };
-    }
-    if (tsIssuedAtMs < baseIssuedAtMs) {
-      return {
-        ok: false,
-        code: "TIMESTAMP_ROLLBACK",
-        reason: "Refused timestampAttestation issued earlier than the base SignedRuntimeManifest.",
-      };
-    }
-    if (
-      timestampAttestation.sequenceNumber < manifest.sequenceNumber ||
-      (manifest.rollbackFloor !== undefined &&
-        timestampAttestation.sequenceNumber < manifest.rollbackFloor)
-    ) {
-      return {
-        ok: false,
-        code: "SEQUENCE_ROLLBACK",
-        reason: "Refused timestampAttestation with sequenceNumber below base manifest or rollbackFloor.",
-      };
-    }
-    const tsSigBytes = Buffer.from(timestampAttestation.signature.trim(), "base64");
-    if (tsSigBytes.length !== 64) {
-      return {
-        ok: false,
-        code: "SIGNATURE_FAILED",
-        reason: "timestampAttestation signature is not a 64-byte Ed25519 signature.",
-      };
-    }
-    const { signature: _tsSig, ...tsUnsigned } = timestampAttestation;
-    void _tsSig;
-    const tsPayload = canonicalizeTimestampAttestationPayload(tsUnsigned);
-    let tsVerified = false;
+    const baseStillValid = now < baseExpiresAtMs && baseIssuedAtMs <= now + maxSkew;
+    const pinnedTsKeyIds = new Set<string>();
     for (const keyPem of tsKeys) {
       try {
-        if (verify(null, tsPayload, keyPem, tsSigBytes)) {
-          tsVerified = true;
-          break;
-        }
+        const fp = createHash("sha256").update(keyPem).digest("hex").slice(0, 16);
+        pinnedTsKeyIds.add(`timestamp-${fp}`);
       } catch {
-        // Try next configured trusted key.
+        // ignore malformed key entry
       }
     }
-    if (!tsVerified) {
-      return {
-        ok: false,
-        code: "SIGNATURE_FAILED",
-        reason: "timestampAttestation Ed25519 signature verification failed.",
-      };
+    const isUnknownRotatedTimestampKey =
+      typeof timestampAttestation.keyId === "string" &&
+      timestampAttestation.keyId.trim().length > 0 &&
+      !pinnedTsKeyIds.has(timestampAttestation.keyId.trim());
+
+    if (!Array.isArray(tsKeys) || tsKeys.length === 0) {
+      if (baseStillValid) {
+        verifiedManifest = { ...unsigned, signature: manifest.signature };
+      } else {
+        return {
+          ok: false,
+          code: "NO_TRUSTED_KEYS",
+          reason: "No trusted Ed25519 public keys configured for timestampAttestation verification.",
+        };
+      }
+    } else {
+      const baseSha256 = createHash("sha256").update(payload).digest("hex");
+      if (timestampAttestation.manifestSha256.toLowerCase() !== baseSha256) {
+        return {
+          ok: false,
+          code: "SIGNATURE_FAILED",
+          reason: "timestampAttestation manifestSha256 does not match base SignedRuntimeManifest.",
+        };
+      }
+      const tsIssuedAtMs = Date.parse(timestampAttestation.issuedAt);
+      const tsExpiresAtMs = Date.parse(timestampAttestation.expiresAt);
+      if (!Number.isFinite(tsIssuedAtMs) || !Number.isFinite(tsExpiresAtMs)) {
+        return {
+          ok: false,
+          code: "INVALID_TIMESTAMPS",
+          reason: "timestampAttestation issuedAt or expiresAt is not a valid ISO 8601 timestamp.",
+        };
+      }
+      if (tsExpiresAtMs <= tsIssuedAtMs) {
+        return {
+          ok: false,
+          code: "INVALID_TIMESTAMPS",
+          reason: "timestampAttestation expiresAt must be strictly later than issuedAt.",
+        };
+      }
+      if (tsExpiresAtMs - tsIssuedAtMs > MAX_MANIFEST_LIFETIME_MS) {
+        const days = ((tsExpiresAtMs - tsIssuedAtMs) / (24 * 60 * 60 * 1000)).toFixed(1);
+        return {
+          ok: false,
+          code: "LIFETIME_EXCEEDED",
+          reason: `Refused timestampAttestation with lifetime ${days} days (strict maximum is ${MAX_MANIFEST_LIFETIME_DAYS} days).`,
+        };
+      }
+      if (tsIssuedAtMs < baseIssuedAtMs) {
+        return {
+          ok: false,
+          code: "TIMESTAMP_ROLLBACK",
+          reason: "Refused timestampAttestation issued earlier than the base SignedRuntimeManifest.",
+        };
+      }
+      if (
+        timestampAttestation.sequenceNumber < manifest.sequenceNumber ||
+        (manifest.rollbackFloor !== undefined &&
+          timestampAttestation.sequenceNumber < manifest.rollbackFloor)
+      ) {
+        return {
+          ok: false,
+          code: "SEQUENCE_ROLLBACK",
+          reason: "Refused timestampAttestation with sequenceNumber below base manifest or rollbackFloor.",
+        };
+      }
+      const tsSigBytes = Buffer.from(timestampAttestation.signature.trim(), "base64");
+      if (tsSigBytes.length !== 64) {
+        return {
+          ok: false,
+          code: "SIGNATURE_FAILED",
+          reason: "timestampAttestation signature is not a 64-byte Ed25519 signature.",
+        };
+      }
+      const { signature: _tsSig, ...tsUnsigned } = timestampAttestation;
+      void _tsSig;
+      const tsPayload = canonicalizeTimestampAttestationPayload(tsUnsigned);
+      let tsVerified = false;
+      for (const keyPem of tsKeys) {
+        try {
+          if (verify(null, tsPayload, keyPem, tsSigBytes)) {
+            tsVerified = true;
+            break;
+          }
+        } catch {
+          // Try next configured trusted key.
+        }
+      }
+      if (!tsVerified) {
+        // Key-rotation grace path: if the attestation was signed by an unrecognized rotated
+        // timestamp key while the root-signed base manifest is still unexpired, fall back to
+        // the authenticated base manifest rather than blocking updates on older app builds.
+        if (baseStillValid && isUnknownRotatedTimestampKey) {
+          verifiedManifest = { ...unsigned, signature: manifest.signature };
+        } else {
+          return {
+            ok: false,
+            code: "SIGNATURE_FAILED",
+            reason: "timestampAttestation Ed25519 signature verification failed.",
+          };
+        }
+      } else {
+        if (
+          now - baseIssuedAtMs > MAX_ROOT_MANIFEST_AGE_MS ||
+          tsIssuedAtMs - baseIssuedAtMs > MAX_ROOT_MANIFEST_AGE_MS
+        ) {
+          return {
+            ok: false,
+            code: "MANIFEST_EXPIRED",
+            reason: `Refused timestampAttestation extending a root-signed manifest older than ${MAX_ROOT_MANIFEST_AGE_DAYS} days (base issuedAt ${manifest.issuedAt}).`,
+          };
+        }
+        if (now >= tsExpiresAtMs) {
+          return {
+            ok: false,
+            code: "MANIFEST_EXPIRED",
+            reason: `Refused expired timestampAttestation (expired at ${timestampAttestation.expiresAt}).`,
+          };
+        }
+        if (tsIssuedAtMs > now + maxSkew) {
+          return {
+            ok: false,
+            code: "ISSUED_IN_FUTURE",
+            reason: `Refused timestampAttestation issued in the future (${timestampAttestation.issuedAt}).`,
+          };
+        }
+        effectiveSeq = timestampAttestation.sequenceNumber;
+        effectiveIssuedAt = timestampAttestation.issuedAt;
+        effectiveIssuedAtMs = tsIssuedAtMs;
+        effectiveExpiresAtMs = tsExpiresAtMs;
+      }
     }
-    if (now >= tsExpiresAtMs) {
-      return {
-        ok: false,
-        code: "MANIFEST_EXPIRED",
-        reason: `Refused expired timestampAttestation (expired at ${timestampAttestation.expiresAt}).`,
-      };
-    }
-    if (tsIssuedAtMs > now + maxSkew) {
-      return {
-        ok: false,
-        code: "ISSUED_IN_FUTURE",
-        reason: `Refused timestampAttestation issued in the future (${timestampAttestation.issuedAt}).`,
-      };
-    }
-    effectiveSeq = timestampAttestation.sequenceNumber;
-    effectiveIssuedAt = timestampAttestation.issuedAt;
-    effectiveIssuedAtMs = tsIssuedAtMs;
-    effectiveExpiresAtMs = tsExpiresAtMs;
   } else {
     if (now >= baseExpiresAtMs) {
       return {
@@ -933,6 +983,16 @@ export function verifySignedRuntimeManifest(
         reason: `Refused TUF rollback: manifest sequenceNumber ${effectiveSeq} is below sealed floor ${floor.sequenceNumber}.`,
       };
     }
+    if (
+      floor.rootSequenceNumber !== undefined &&
+      manifest.sequenceNumber < floor.rootSequenceNumber
+    ) {
+      return {
+        ok: false,
+        code: "SEQUENCE_ROLLBACK",
+        reason: `Refused TUF root-manifest rollback: base sequenceNumber ${manifest.sequenceNumber} is below sealed root floor ${floor.rootSequenceNumber}.`,
+      };
+    }
     if (compareRuntimeSemver(manifest.appVersion, floor.minInstalledVersion) < 0) {
       return {
         ok: false,
@@ -952,7 +1012,7 @@ export function verifySignedRuntimeManifest(
 
   return {
     ok: true,
-    manifest,
+    manifest: verifiedManifest,
     updateAvailable,
     issuedAtMs: effectiveIssuedAtMs,
     expiresAtMs: effectiveExpiresAtMs,
@@ -1049,6 +1109,17 @@ export class UpdateFloorStore {
         reason: `Refused TUF rollback: sequenceNumber ${freshness.sequenceNumber} < sealed floor ${floor.sequenceNumber}.`,
       };
     }
+    if (
+      floor.rootSequenceNumber !== undefined &&
+      manifest.sequenceNumber < floor.rootSequenceNumber
+    ) {
+      return {
+        ok: false,
+        code: "SEQUENCE_ROLLBACK",
+        floor,
+        reason: `Refused TUF root-manifest rollback: base sequenceNumber ${manifest.sequenceNumber} < sealed root floor ${floor.rootSequenceNumber}.`,
+      };
+    }
     if (compareRuntimeSemver(manifest.appVersion, floor.minInstalledVersion) < 0) {
       return {
         ok: false,
@@ -1081,11 +1152,18 @@ export class UpdateFloorStore {
    */
   async advanceFloor(next: {
     sequenceNumber: number;
+    rootSequenceNumber?: number;
     minInstalledVersion: string;
     lastManifestIssuedAt: string;
   }): Promise<UpdateFloorState> {
     if (!Number.isSafeInteger(next.sequenceNumber) || next.sequenceNumber < 1) {
       throw new Error("Update floor sequenceNumber must be a positive integer.");
+    }
+    if (
+      next.rootSequenceNumber !== undefined &&
+      (!Number.isSafeInteger(next.rootSequenceNumber) || next.rootSequenceNumber < 1)
+    ) {
+      throw new Error("Update floor rootSequenceNumber must be a positive integer.");
     }
     if (!parseRuntimeSemver(next.minInstalledVersion)) {
       throw new Error("Update floor minInstalledVersion must be valid SemVer.");
@@ -1096,10 +1174,20 @@ export class UpdateFloorStore {
     }
 
     const existing = await this.load();
+    const effectiveRootSeq =
+      next.rootSequenceNumber ?? existing?.rootSequenceNumber ?? next.sequenceNumber;
     if (existing) {
       if (next.sequenceNumber < existing.sequenceNumber) {
         throw new Error(
           `Refused lowering sealed update floor sequenceNumber from ${existing.sequenceNumber} to ${next.sequenceNumber}.`,
+        );
+      }
+      if (
+        existing.rootSequenceNumber !== undefined &&
+        effectiveRootSeq < existing.rootSequenceNumber
+      ) {
+        throw new Error(
+          `Refused lowering sealed update floor rootSequenceNumber from ${existing.rootSequenceNumber} to ${effectiveRootSeq}.`,
         );
       }
       if (compareRuntimeSemver(next.minInstalledVersion, existing.minInstalledVersion) < 0) {
@@ -1118,6 +1206,7 @@ export class UpdateFloorStore {
     const updated: UpdateFloorState = {
       version: 1,
       sequenceNumber: next.sequenceNumber,
+      rootSequenceNumber: effectiveRootSeq,
       minInstalledVersion: next.minInstalledVersion,
       lastManifestIssuedAt: next.lastManifestIssuedAt,
       updatedAt: new Date(this.nowMs()).toISOString(),
@@ -1147,6 +1236,7 @@ export class UpdateFloorStore {
       const freshness = effectiveManifestFreshness(verified.manifest);
       const nextFloor = await this.advanceFloor({
         sequenceNumber: freshness.sequenceNumber,
+        rootSequenceNumber: verified.manifest.sequenceNumber,
         minInstalledVersion:
           options.currentVersion &&
           compareRuntimeSemver(options.currentVersion, verified.manifest.appVersion) > 0

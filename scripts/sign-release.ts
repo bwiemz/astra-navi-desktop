@@ -822,7 +822,30 @@ export async function renewRuntimeManifestFromExisting(
     throw new Error("Existing manifest is missing a valid ISO 8601 issuedAt timestamp.");
   }
 
-  const verifiedExisting = verifySignedRuntimeManifest(rawJson, {
+  // Strip any existing online timestampAttestation so root-key renewal authenticates
+  // the immutable root-signed base manifest cleanly without requiring timestamp keys.
+  const baseCandidate =
+    rawJson && typeof rawJson === "object" && !Array.isArray(rawJson)
+      ? { ...(rawJson as Record<string, unknown>) }
+      : rawJson;
+  if (baseCandidate && typeof baseCandidate === "object" && !Array.isArray(baseCandidate)) {
+    delete (baseCandidate as Record<string, unknown>)["timestampAttestation"];
+  }
+  const prevEffectiveSeq =
+    rawJson &&
+    typeof rawJson === "object" &&
+    !Array.isArray(rawJson) &&
+    (rawJson as Record<string, unknown>)["timestampAttestation"] &&
+    typeof (rawJson as Record<string, unknown>)["timestampAttestation"] === "object" &&
+    typeof ((rawJson as Record<string, unknown>)["timestampAttestation"] as Record<string, unknown>)[
+      "sequenceNumber"
+    ] === "number"
+      ? (((rawJson as Record<string, unknown>)["timestampAttestation"] as Record<string, unknown>)[
+          "sequenceNumber"
+        ] as number)
+      : 0;
+
+  const verifiedExisting = verifySignedRuntimeManifest(baseCandidate, {
     trustedPublicKeysPem: [expectedPublicKeyPem],
     nowMs: () => issuedAtMs + 1000,
   });
@@ -855,11 +878,12 @@ export async function renewRuntimeManifestFromExisting(
     MAX_MANIFEST_LIFETIME_MS,
   );
 
+  const minNextSeq = Math.max(existing.sequenceNumber, prevEffectiveSeq);
   const sequenceNumber =
-    options.sequenceNumber ?? Math.max(existing.sequenceNumber + 1, Math.floor(nowMs / 1000));
-  if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber <= existing.sequenceNumber) {
+    options.sequenceNumber ?? Math.max(minNextSeq + 1, Math.floor(nowMs / 1000));
+  if (!Number.isSafeInteger(sequenceNumber) || sequenceNumber <= minNextSeq) {
     throw new Error(
-      `Renewed --sequence ${String(sequenceNumber)} must be strictly greater than existing sequenceNumber ${existing.sequenceNumber}.`,
+      `Renewed --sequence ${String(sequenceNumber)} must be strictly greater than existing sequenceNumber ${minNextSeq}.`,
     );
   }
   const prevFloor = existing.rollbackFloor ?? 1;
@@ -1061,6 +1085,52 @@ export function selectLatestPublishedReleaseTag(
   return bestTag;
 }
 
+/**
+ * Selects every published release tag whose signed `runtime-manifest.json` must stay fresh:
+ * - The highest published stable release (if any), AND
+ * - The highest published pre-release/beta tag if no stable release exists OR the newest beta
+ *   has a higher SemVer than the latest stable release (so post-1.0.0 stable users and beta
+ *   testers both receive fresh manifests).
+ */
+export function selectPublishedReleaseTagsForRenewal(
+  releases: readonly { tag_name: string; draft?: boolean; prerelease?: boolean }[],
+): string[] {
+  let bestStableTag: string | null = null;
+  let bestStableVer = "";
+  let bestPrereleaseTag: string | null = null;
+  let bestPrereleaseVer = "";
+
+  for (const rel of releases) {
+    if (!rel || rel.draft === true || typeof rel.tag_name !== "string") continue;
+    const tag = rel.tag_name.trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tag)) continue;
+    const ver = tag.replace(/^v/i, "");
+    if (/^v/i.test(ver)) continue;
+    const parsed = parseRuntimeSemver(ver);
+    if (!parsed) continue;
+    const isPrerelease = rel.prerelease === true || parsed.prerelease.length > 0;
+    if (isPrerelease) {
+      if (!bestPrereleaseTag || compareRuntimeSemver(ver, bestPrereleaseVer) > 0) {
+        bestPrereleaseTag = tag;
+        bestPrereleaseVer = ver;
+      }
+    } else if (!bestStableTag || compareRuntimeSemver(ver, bestStableVer) > 0) {
+      bestStableTag = tag;
+      bestStableVer = ver;
+    }
+  }
+
+  const tags: string[] = [];
+  if (bestStableTag) tags.push(bestStableTag);
+  if (
+    bestPrereleaseTag &&
+    (!bestStableTag || compareRuntimeSemver(bestPrereleaseVer, bestStableVer) > 0)
+  ) {
+    tags.push(bestPrereleaseTag);
+  }
+  return tags;
+}
+
 export interface RuntimeManifestVerdict {
   ok: boolean;
   problems: string[];
@@ -1241,6 +1311,7 @@ const USAGE = [
   "  node scripts/sign-release.ts renew-runtime-manifest (--timestamp-key-file <ts-private.pem> | --key-file <private.pem>) --manifest <runtime-manifest.json> --checksums <SHA256SUMS.txt> --out <renewed-manifest.json> [--lifetime-days <1-30>] [--sequence <int>] [--rollback-floor <int>] [--public-key-file <public.pem>] [--timestamp-public-key-file <ts-public.pem>]",
   "  node scripts/sign-release.ts verify-runtime-manifest --file <runtime-manifest.json> [--dir <artifacts-dir>] [--manifest-only] [--checksums <SHA256SUMS.txt>] [--public-key-file <public.pem>] [--timestamp-public-key-file <ts-public.pem>]",
   "  node scripts/sign-release.ts resolve-release-tag --file <releases.json>",
+  "  node scripts/sign-release.ts resolve-release-tags --file <releases.json>",
 ].join("\n");
 
 function parseOptionalIntFlag(name: string): number | undefined {
@@ -1417,7 +1488,7 @@ async function main(): Promise<number> {
     );
     return 0;
   }
-  if (command === "resolve-release-tag") {
+  if (command === "resolve-release-tag" || command === "resolve-release-tags") {
     let rawText: string;
     if (file) {
       rawText = await readFile(file, "utf8");
@@ -1432,9 +1503,16 @@ async function main(): Promise<number> {
     if (!Array.isArray(parsed)) {
       throw new Error("Expected a JSON array of GitHub release objects.");
     }
-    const tag = selectLatestPublishedReleaseTag(
-      parsed as Array<{ tag_name: string; draft?: boolean; prerelease?: boolean }>,
-    );
+    const releases = parsed as Array<{ tag_name: string; draft?: boolean; prerelease?: boolean }>;
+    if (command === "resolve-release-tags") {
+      const tags = selectPublishedReleaseTagsForRenewal(releases);
+      if (tags.length === 0) {
+        throw new Error("No published SemVer release tags found.");
+      }
+      for (const tag of tags) console.log(tag);
+      return 0;
+    }
+    const tag = selectLatestPublishedReleaseTag(releases);
     if (!tag) {
       throw new Error("No published SemVer release tag found.");
     }

@@ -68,7 +68,7 @@ Outputs (automatically validated with `apksigner verify`, `jarsigner -verify`, `
 ## 3. Background Location Permission Declaration (`ACCESS_BACKGROUND_LOCATION`)
 
 Astra Navi retains `ACCESS_BACKGROUND_LOCATION` strictly for **opt-in Home/Away Wi-Fi SSID/BSSID presence detection**. Before requesting the Android system permission, `MainActivity.showBackgroundLocationProminentDisclosure()` displays a non-cancelable in-app **Prominent Disclosure** dialog (`presence_bg_disclosure_title` / `presence_bg_disclosure_body`) explaining:
-- What data is accessed (Wi-Fi network name / hashed BSSID via Android's location permission),
+- What data is accessed (Wi-Fi network name / SHA-256 hashed BSSID via Android's location permission) and exactly what is transmitted to the user's own paired desktop PC over pinned TLS (`home`/`away` status, detection source, hashed Wi-Fi access point BSSID, phone manufacturer/model, and whether the phone is unlocked — never GPS coordinates or raw SSID),
 - That access occurs **even when the app is closed or not in use**,
 - The exact user-facing purpose (notifying the user's paired local desktop PC of Home/Away transitions such as auto-lock on away),
 - That zero data is sent to third parties or used for advertising, and
