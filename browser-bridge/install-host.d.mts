@@ -1,4 +1,7 @@
 export const NATIVE_HOST_ID: string;
+export const DEFAULT_CHROMIUM_EXTENSION_ID: string;
+export const DEFAULT_CHROMIUM_EXTENSION_ORIGIN: string;
+export const DEFAULT_GECKO_EXTENSION_ID: string;
 
 export interface NativeHostTargetOptions {
   platform?: string;

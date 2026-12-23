@@ -12,12 +12,17 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 export const NATIVE_HOST_ID = "app.astranavi.dom_bridge";
+export const DEFAULT_CHROMIUM_EXTENSION_ID = "gehhfbejilagabfdkgilaaeamokecbjc";
+export const DEFAULT_CHROMIUM_EXTENSION_ORIGIN = `chrome-extension://${DEFAULT_CHROMIUM_EXTENSION_ID}/`;
+export const DEFAULT_GECKO_EXTENSION_ID = "dom-bridge@astranavi.app";
+
+const CHROMIUM_EXTENSION_ID_RE = /^[a-p]{32}$/;
+const CHROMIUM_EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-p]{32}\/$/;
 
 export function buildHostManifests(options) {
   const executablePath = options.executablePath;
-  const extensionOrigin =
-    options.extensionOrigin || "chrome-extension://astranavidombridgeplaceholderid/";
-  const geckoExtensionId = options.geckoExtensionId || "dom-bridge@astranavi.app";
+  const extensionOrigin = options.extensionOrigin || DEFAULT_CHROMIUM_EXTENSION_ORIGIN;
+  const geckoExtensionId = options.geckoExtensionId || DEFAULT_GECKO_EXTENSION_ID;
 
   const chromium = {
     name: NATIVE_HOST_ID,
@@ -170,9 +175,37 @@ export async function installNativeHost(options = {}) {
   };
 }
 
+function readFlagValue(args, name) {
+  const index = args.indexOf(name);
+  return index !== -1 ? (args[index + 1] ?? null) : null;
+}
+
 if (import.meta.main) {
-  const dryRun = process.argv.includes("--dry-run");
-  const uninstall = process.argv.includes("--uninstall");
-  const result = await installNativeHost({ dryRun, uninstall });
+  const args = process.argv.slice(2);
+  const dryRun = args.includes("--dry-run");
+  const uninstall = args.includes("--uninstall");
+  const extensionIdFlag = readFlagValue(args, "--extension-id");
+  const extensionOriginFlag = readFlagValue(args, "--extension-origin");
+  let extensionOrigin;
+  if (extensionOriginFlag !== null) {
+    if (!CHROMIUM_EXTENSION_ORIGIN_RE.test(extensionOriginFlag)) {
+      throw new Error(
+        `Invalid --extension-origin "${extensionOriginFlag}" (expected chrome-extension://<32 chars a-p>/).`,
+      );
+    }
+    extensionOrigin = extensionOriginFlag;
+  } else if (extensionIdFlag !== null) {
+    if (!CHROMIUM_EXTENSION_ID_RE.test(extensionIdFlag)) {
+      throw new Error(
+        `Invalid --extension-id "${extensionIdFlag}" (expected 32 lowercase characters a-p).`,
+      );
+    }
+    extensionOrigin = `chrome-extension://${extensionIdFlag}/`;
+  }
+  const result = await installNativeHost({
+    dryRun,
+    uninstall,
+    ...(extensionOrigin ? { extensionOrigin } : {}),
+  });
   console.log(JSON.stringify(result, null, 2));
 }

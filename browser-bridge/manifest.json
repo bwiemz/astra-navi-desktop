@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Astra Navi Local DOM Bridge",
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAz68AXokgNBi+Swgcc4aF9H9cBgyG9SFe6gkfgWpeI5pYSXcaNxkczam9xScb4twU9PI/bO/vH5KQW/Lb/wfvvq5PCfejxgZv3m/heCID9ii56OBGkECL0g6HoXoWph8yAo7moCyqVo5SqYScsk9+cmWpxDPaMaInZctBUDwS8W24qbV9rBBhjgtaeUfIKtGIdc1sDTKvkeZW182qSMMui0omdVYpepwolg2Q9Ev5mIT3F7Hdi2f+VT3h+a+y+04vvjtB3WHgIiMUExR4PhZW1v7mod04Qj+poFvp1/+yiE8httAS559gxPoZy5i5w1cvR4CQDdmHarS+IDygiHf4SQIDAQAB",
   "description": "Read-only local DOM and media companion communicating strictly via native messaging with Astra Navi Desktop.",
   "icons": {
     "16": "icons/icon-16.png",
@@ -33,6 +34,7 @@
     "gecko": {
       "id": "dom-bridge@astranavi.app",
       "strict_min_version": "140.0",
+      "update_url": "https://github.com/bwiemz/astra-navi-desktop/releases/latest/download/firefox-updates.json",
       "data_collection_permissions": {
         "required": ["none"]
       }
