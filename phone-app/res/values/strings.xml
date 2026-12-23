@@ -158,6 +158,8 @@
     <string name="approval_toast_already_answered">Already answered</string>
     <string name="approval_toast_unreachable">Could not reach PC Station</string>
     <string name="approval_toast_sign_in">Sign in to finish this approval</string>
+    <string name="approval_toast_stepup_cancelled">Verification cancelled — approval not sent yet; answer it on the Station page</string>
+    <string name="approval_toast_stepup_failed">Could not finish approval — it is still waiting on the Station page</string>
     <string name="offline_queue_for_pc_button">Queue for PC Station</string>
     <string name="offline_queued_for_pc_status">Queued for PC Station — will send automatically when reconnected.</string>
     <string name="offline_model_missing_queue_hint">Offline model not downloaded yet — tap &quot;Queue for PC Station&quot; to send once reconnected.</string>

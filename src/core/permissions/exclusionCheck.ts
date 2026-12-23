@@ -94,14 +94,119 @@ const SCRIPT_NETWORK_CLI_VERBS = new Set([
   "pwsh",
 ]);
 const URL_LIST_FIELD_NAMES = new Set(["urls", "links", "origins", "sites", "domains", "endpoints"]);
+const SEARCH_CLI_VERBS = new Set(["grep", "egrep", "fgrep", "rg", "ag", "ack"]);
+const SEARCH_FLAGS_WITH_VALUE = new Set([
+  "-e",
+  "--regexp",
+  "-f",
+  "--file",
+  "-m",
+  "--max-count",
+  "-A",
+  "--after-context",
+  "-B",
+  "--before-context",
+  "-C",
+  "--context",
+  "-g",
+  "--glob",
+  "--iglob",
+  "-t",
+  "--type",
+  "-T",
+  "--type-not",
+  "--include",
+  "--exclude",
+  "--exclude-dir",
+  "--label",
+  "-d",
+  "--directories",
+  "-D",
+  "--devices",
+  "--max-depth",
+  "--max-filesize",
+  "-j",
+  "--threads",
+  "--engine",
+  "--encoding",
+  "-M",
+  "--max-columns",
+  "--color",
+  "--colour",
+  "--binary-files",
+]);
+const ALWAYS_RECURSIVE_WALK_VERBS = new Set([
+  "find",
+  "fd",
+  "fdfind",
+  "tree",
+  "rg",
+  "ag",
+  "ack",
+  "du",
+  "tar",
+  "7z",
+  "7za",
+]);
+const IMPLICIT_DOT_WALK_VERBS = new Set(["find", "fd", "fdfind", "tree", "du"]);
 const FS_CLI_VERBS = new Set([
-  "ls", "dir", "find", "fd", "tree", "du", "grep", "rg", "ag", "ack",
-  "tar", "zip", "7z", "cp", "mv", "rm", "rsync", "scp", "stat", "file",
+  "ls", "dir", "find", "fd", "fdfind", "tree", "du", "grep", "egrep", "fgrep", "rg", "ag", "ack",
+  "tar", "zip", "7z", "7za", "cp", "mv", "rm", "rsync", "scp", "stat", "file",
   "cat", "head", "tail", "less", "more", "wc", "sed", "awk", "strings",
   "xxd", "hexdump", "od", "base64", "sha256sum", "md5sum", "openssl",
   "python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh",
 ]);
 const INLINE_PATH_GLOB_SUFFIX_RE = /(?:\/\*\*|\/\*|\*)$/;
+
+function hasShortFlagChar(flag: string, chars: string): boolean {
+  if (!flag.startsWith("-") || flag.startsWith("--") || flag.length < 2) return false;
+  for (let i = 1; i < flag.length; i += 1) {
+    if (chars.includes(flag[i] ?? "")) return true;
+  }
+  return false;
+}
+
+function isRecursiveWalkCommand(verb: string, argTokens: readonly string[]): boolean {
+  if (ALWAYS_RECURSIVE_WALK_VERBS.has(verb)) return true;
+  for (const tok of argTokens) {
+    if (tok === "--") break;
+    if (!tok.startsWith("-")) continue;
+    if (verb === "grep" || verb === "egrep" || verb === "fgrep") {
+      if (
+        tok === "--recursive" ||
+        tok === "--dereference-recursive" ||
+        tok === "-d=recurse" ||
+        tok === "--directories=recurse" ||
+        hasShortFlagChar(tok, "rR")
+      ) {
+        return true;
+      }
+    } else if (verb === "ls") {
+      if (tok === "--recursive" || hasShortFlagChar(tok, "R")) return true;
+    } else if (verb === "cp") {
+      if (tok === "--recursive" || tok === "--archive" || hasShortFlagChar(tok, "rRa")) return true;
+    } else if (verb === "rm") {
+      if (tok === "--recursive" || hasShortFlagChar(tok, "rR")) return true;
+    } else if (verb === "zip") {
+      if (tok === "--recurse-paths" || hasShortFlagChar(tok, "r")) return true;
+    } else if (verb === "rsync") {
+      if (tok === "--recursive" || tok === "--archive" || hasShortFlagChar(tok, "ra")) return true;
+    } else if (verb === "scp") {
+      if (hasShortFlagChar(tok, "r")) return true;
+    }
+  }
+  return false;
+}
+
+function isSegmentPrecededByPipe(command: string, rawSeg: string, searchFrom: number): { precededByPipe: boolean; nextFrom: number } {
+  const idx = command.indexOf(rawSeg, searchFrom);
+  if (idx < 0) return { precededByPipe: false, nextFrom: searchFrom };
+  let cursor = idx - 1;
+  while (cursor >= 0 && /\s/.test(command[cursor] ?? "")) cursor -= 1;
+  const precededByPipe =
+    cursor >= 0 && command[cursor] === "|" && (cursor === 0 || command[cursor - 1] !== "|");
+  return { precededByPipe, nextFrom: idx + rawSeg.length };
+}
 
 function isUrlLike(value: string): boolean {
   const trimmed = value.trim();
@@ -162,9 +267,10 @@ function collectCommandRefs(
   command: string,
   workspace: string,
   home: string,
-): { paths: string[]; urls: string[]; rawBareUrls: string[] } {
+): { paths: string[]; recursiveDirs: string[]; urls: string[]; rawBareUrls: string[] } {
   const paths = new Set<string>();
   const fsArgPaths = new Set<string>();
+  const rawRecursiveDirs = new Set<string>();
   const urls = new Set<string>();
   const rawBareUrls = new Set<string>();
   const cwds = new Set<string>([resolve(workspace)]);
@@ -223,15 +329,161 @@ function collectCommandRefs(
     }
   };
 
+  const processCommandTokens = (
+    rawTokenValues: readonly string[],
+    precededByPipe: boolean,
+  ): void => {
+    if (rawTokenValues.length === 0) return;
+    const verb = (rawTokenValues[0] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+    const argValues = rawTokenValues.slice(1);
+    const isNetworkVerb = NETWORK_CLI_VERBS.has(verb);
+    const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(verb);
+    const isFsVerb = FS_CLI_VERBS.has(verb);
+    const isRecursive = isRecursiveWalkCommand(verb, argValues);
+
+    if (SEARCH_CLI_VERBS.has(verb)) {
+      let afterDoubleDash = false;
+      let hasPattern = false;
+      let skipNextAsFlagValue: "none" | "pattern" | "patternFile" | "other" = "none";
+      const targetPaths: string[] = [];
+
+      for (const rawVal of argValues) {
+        const val = rawVal.trim();
+        if (!val) continue;
+        if (skipNextAsFlagValue !== "none") {
+          if (skipNextAsFlagValue === "patternFile") {
+            pushCandidateToken(val, false, false, true, false);
+          }
+          skipNextAsFlagValue = "none";
+          continue;
+        }
+        if (!afterDoubleDash && val === "--") {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (!afterDoubleDash && val.startsWith("-") && val !== "-") {
+          const eqIdx = val.indexOf("=");
+          const flagName = eqIdx > 0 ? val.slice(0, eqIdx) : val;
+          const inlineRhs = eqIdx > 0 ? val.slice(eqIdx + 1) : "";
+          if (flagName === "-e" || flagName === "--regexp") {
+            hasPattern = true;
+            if (eqIdx < 0) skipNextAsFlagValue = "pattern";
+            continue;
+          }
+          if (flagName === "-f" || flagName === "--file") {
+            hasPattern = true;
+            if (eqIdx > 0) {
+              if (inlineRhs) pushCandidateToken(inlineRhs, false, false, true, false);
+            } else {
+              skipNextAsFlagValue = "patternFile";
+            }
+            continue;
+          }
+          if (SEARCH_FLAGS_WITH_VALUE.has(flagName)) {
+            if (eqIdx < 0) skipNextAsFlagValue = "other";
+            continue;
+          }
+          // Combined short flags such as `-rn`, `-ePAT`, `-fFILE`
+          if (!val.startsWith("--") && eqIdx < 0) {
+            const ePos = val.indexOf("e", 1);
+            const fPos = val.indexOf("f", 1);
+            if (ePos > 0 && (fPos < 0 || ePos < fPos)) {
+              hasPattern = true;
+              if (ePos === val.length - 1) skipNextAsFlagValue = "pattern";
+              continue;
+            }
+            if (fPos > 0) {
+              hasPattern = true;
+              const rest = val.slice(fPos + 1);
+              if (rest) pushCandidateToken(rest, false, false, true, false);
+              else skipNextAsFlagValue = "patternFile";
+              continue;
+            }
+          }
+          continue;
+        }
+        if (!hasPattern) {
+          // First positional argument to grep/rg/ag/ack is the search pattern, NOT a file path.
+          hasPattern = true;
+          continue;
+        }
+        targetPaths.push(val);
+        pushCandidateToken(val, false, false, true, false);
+      }
+
+      if (isRecursive) {
+        if (targetPaths.length > 0) {
+          for (const target of targetPaths) {
+            if (target !== "-") rawRecursiveDirs.add(target);
+          }
+        } else if (!precededByPipe) {
+          rawRecursiveDirs.add(".");
+        }
+      }
+      return;
+    }
+
+    rawTokenValues.forEach((val, idx) => {
+      pushCandidateToken(val, isNetworkVerb, isScriptNetworkVerb, isFsVerb, idx === 0);
+    });
+
+    if (isRecursive) {
+      let explicitDirCount = 0;
+      let skipNext = false;
+      let afterDoubleDash = false;
+      for (const rawVal of argValues) {
+        const val = rawVal.trim();
+        if (!val) continue;
+        if (skipNext) {
+          skipNext = false;
+          continue;
+        }
+        if (!afterDoubleDash && val === "--") {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (verb === "find" && !afterDoubleDash) {
+          if (val.startsWith("-") || val === "!" || val === "(" || val === ")") {
+            break;
+          }
+        } else if (!afterDoubleDash && val.startsWith("-")) {
+          if (
+            (verb === "tar" && (val === "-f" || val === "--file" || val === "-C" || val === "--directory")) ||
+            (verb === "tar" && !val.startsWith("--") && val.endsWith("f"))
+          ) {
+            skipNext = true;
+          }
+          continue;
+        }
+        for (const part of stripRedirectionOperators(val)) {
+          if (!part || part.startsWith("-")) continue;
+          if (verb === "zip" && explicitDirCount === 0) {
+            // First positional arg to `zip -r archive.zip dir` is the output archive.
+            explicitDirCount += 1;
+            continue;
+          }
+          explicitDirCount += 1;
+          rawRecursiveDirs.add(part);
+        }
+      }
+      if (explicitDirCount === 0 && IMPLICIT_DOT_WALK_VERBS.has(verb)) {
+        rawRecursiveDirs.add(".");
+      }
+    }
+  };
+
+  let pipeScanCursor = 0;
   for (const rawSeg of splitRawShellSegments(command)) {
+    const { precededByPipe, nextFrom } = isSegmentPrecededByPipe(command, rawSeg, pipeScanCursor);
+    pipeScanCursor = nextFrom;
     const tokens = parseShellTokens(rawSeg, process.platform === "win32");
     if (tokens.length === 0) continue;
-    const first = (tokens[0]?.value ?? "").replace(/^.*[\\/]/, "").toLowerCase();
+    const tokenValues = tokens.map((t) => t.value);
+    const first = (tokenValues[0] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
     const isNetworkVerb = NETWORK_CLI_VERBS.has(first);
     const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(first);
-    const isFsVerb = FS_CLI_VERBS.has(first);
     if (first === "cd" || first === "pushd") {
-      const dest = tokens.slice(1).find((t) => t.value && !t.value.startsWith("-"))?.value;
+      const dest = tokenValues.slice(1).find((v) => v && !v.startsWith("-"));
       if (dest) {
         const expanded = expandCommandTokenHome(dest, home);
         for (const base of [...cwds]) {
@@ -240,58 +492,55 @@ function collectCommandRefs(
         }
       }
     }
-    tokens.forEach((tok, idx) => {
-      pushCandidateToken(tok.value, isNetworkVerb, isScriptNetworkVerb, isFsVerb, idx === 0);
-    });
+    processCommandTokens(tokenValues, precededByPipe);
     // Only treat URLs inside shell segments as outbound targets for actual network/browser/script commands.
     if (isNetworkVerb || isScriptNetworkVerb) {
       for (const m of rawSeg.matchAll(/https?:\/\/[^\s<>"')\]]+/gi)) {
         if (m[0]) urls.add(m[0]);
       }
     }
-    INLINE_SCRIPT_STRING_RE.lastIndex = 0;
-    let litMatch: RegExpExecArray | null;
-    const inlineLiterals: string[] = [];
-    while ((litMatch = INLINE_SCRIPT_STRING_RE.exec(rawSeg)) !== null) {
-      const inner = litMatch[2]?.trim() ?? "";
-      if (!inner) continue;
-      inlineLiterals.push(inner);
-      if (isUrlLike(inner)) {
-        if (isNetworkVerb || isScriptNetworkVerb) urls.add(inner);
-      } else if (inner.startsWith("file:") || /[\\/]/.test(inner) || inner.includes(".")) {
-        paths.add(inner);
+    if (!SEARCH_CLI_VERBS.has(first)) {
+      INLINE_SCRIPT_STRING_RE.lastIndex = 0;
+      let litMatch: RegExpExecArray | null;
+      const inlineLiterals: string[] = [];
+      while ((litMatch = INLINE_SCRIPT_STRING_RE.exec(rawSeg)) !== null) {
+        const inner = litMatch[2]?.trim() ?? "";
+        if (!inner) continue;
+        inlineLiterals.push(inner);
+        if (isUrlLike(inner)) {
+          if (isNetworkVerb || isScriptNetworkVerb) urls.add(inner);
+        } else if (inner.startsWith("file:") || /[\\/]/.test(inner) || inner.includes(".")) {
+          paths.add(inner);
+        }
       }
-    }
-    for (let i = 0; i < inlineLiterals.length; i++) {
-      let joined = inlineLiterals[i] ?? "";
-      for (let j = i + 1; j < inlineLiterals.length && j - i <= 3; j++) {
-        const segPart = inlineLiterals[j];
-        if (!segPart || isUrlLike(segPart)) break;
-        let leftEnd = joined.length;
-        while (leftEnd > 0 && (joined[leftEnd - 1] === "/" || joined[leftEnd - 1] === "\\")) {
-          leftEnd -= 1;
+      for (let i = 0; i < inlineLiterals.length; i++) {
+        let joined = inlineLiterals[i] ?? "";
+        for (let j = i + 1; j < inlineLiterals.length && j - i <= 3; j++) {
+          const segPart = inlineLiterals[j];
+          if (!segPart || isUrlLike(segPart)) break;
+          let leftEnd = joined.length;
+          while (leftEnd > 0 && (joined[leftEnd - 1] === "/" || joined[leftEnd - 1] === "\\")) {
+            leftEnd -= 1;
+          }
+          let rightStart = 0;
+          while (
+            rightStart < segPart.length &&
+            (segPart[rightStart] === "/" || segPart[rightStart] === "\\")
+          ) {
+            rightStart += 1;
+          }
+          joined = `${joined.slice(0, leftEnd)}/${segPart.slice(rightStart)}`;
+          paths.add(joined);
         }
-        let rightStart = 0;
-        while (
-          rightStart < segPart.length &&
-          (segPart[rightStart] === "/" || segPart[rightStart] === "\\")
-        ) {
-          rightStart += 1;
-        }
-        joined = `${joined.slice(0, leftEnd)}/${segPart.slice(rightStart)}`;
-        paths.add(joined);
       }
     }
   }
 
   for (const list of extractUnwrappedTokenLists(command)) {
-    const verb = (list[0]?.value ?? "").replace(/^.*[\\/]/, "").toLowerCase();
-    const isNetworkVerb = NETWORK_CLI_VERBS.has(verb);
-    const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(verb);
-    const isFsVerb = FS_CLI_VERBS.has(verb);
-    for (const tok of list.slice(1)) {
-      pushCandidateToken(tok.value, isNetworkVerb, isScriptNetworkVerb, isFsVerb);
-    }
+    processCommandTokens(
+      list.map((t) => t.value),
+      false,
+    );
   }
 
   const cwdList = [...cwds];
@@ -312,7 +561,26 @@ function collectCommandRefs(
     }
   }
 
-  return { paths: [...expandedPaths], urls: [...urls], rawBareUrls: [...rawBareUrls] };
+  const recursiveDirs = new Set<string>();
+  for (const rawDir of rawRecursiveDirs) {
+    const clean = rawDir.trim().replace(/^["']+|["']+$/g, "");
+    if (!clean || clean.length > 512) continue;
+    const expanded = expandCommandTokenHome(clean, home);
+    if (isAbsolute(expanded) || /^[A-Za-z]:[\\/]/.test(expanded)) {
+      recursiveDirs.add(expanded);
+    } else {
+      for (const cwd of cwdList) {
+        recursiveDirs.add(resolve(cwd, expanded));
+      }
+    }
+  }
+
+  return {
+    paths: [...expandedPaths],
+    recursiveDirs: [...recursiveDirs],
+    urls: [...urls],
+    rawBareUrls: [...rawBareUrls],
+  };
 }
 
 function collectInputUrlsAndPaths(
@@ -449,6 +717,12 @@ export async function checkToolCallExclusions(
       for (const u of cmdRefs.rawBareUrls) urls.add(u);
       for (const p of cmdRefs.paths) {
         assertNotCustomExcludedPath(policy, p);
+      }
+      for (const dir of cmdRefs.recursiveDirs) {
+        const matchedExcluded = policy.findCustomExcludedPathUnder(dir);
+        if (matchedExcluded !== null) {
+          throw new ExclusionBlockedError("path", dir);
+        }
       }
     }
   }

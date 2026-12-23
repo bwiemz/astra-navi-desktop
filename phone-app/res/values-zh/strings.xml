@@ -158,6 +158,8 @@
     <string name="approval_toast_already_answered">该请求已处理</string>
     <string name="approval_toast_unreachable">无法连接到 PC 工作站</string>
     <string name="approval_toast_sign_in">请登录后完成此批准</string>
+    <string name="approval_toast_stepup_cancelled">已取消验证 — 批准尚未发送，可在工作站页面继续处理</string>
+    <string name="approval_toast_stepup_failed">未能完成批准 — 该请求仍在工作站页面等待处理</string>
     <string name="offline_queue_for_pc_button">加入 PC 工作站队列</string>
     <string name="offline_queued_for_pc_status">已加入队列 — 重连后将自动发送至 PC 工作站。</string>
     <string name="offline_model_missing_queue_hint">尚未下载离线模型 — 请点击“加入 PC 工作站队列”，重连后自动发送。</string>
