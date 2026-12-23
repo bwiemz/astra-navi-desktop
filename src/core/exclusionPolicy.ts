@@ -486,9 +486,14 @@ export class ExclusionPolicy {
       if (!existsSync(rootDir)) return false;
       const queue: { dir: string; depth: number }[] = [{ dir: rootDir, depth: 0 }];
       let visited = 0;
-      const maxVisited = 500;
-      const maxDepth = 5;
-      while (queue.length > 0 && visited < maxVisited) {
+      const maxVisited = 10_000;
+      const maxDepth = 32;
+      let truncated = false;
+      while (queue.length > 0) {
+        if (visited >= maxVisited) {
+          truncated = true;
+          break;
+        }
         const current = queue.shift();
         if (!current) break;
         let entries;
@@ -505,21 +510,48 @@ export class ExclusionPolicy {
           if (regexes.some((re) => re.test(normEntry) || re.test(probe))) {
             return true;
           }
-          if (entry.isDirectory() && current.depth < maxDepth && visited < maxVisited) {
-            queue.push({ dir: full, depth: current.depth + 1 });
+          if (entry.isDirectory()) {
+            if (current.depth < maxDepth && visited < maxVisited) {
+              queue.push({ dir: full, depth: current.depth + 1 });
+            } else {
+              truncated = true;
+            }
           }
-          if (visited >= maxVisited) break;
+          if (visited >= maxVisited) {
+            truncated = true;
+            break;
+          }
         }
       }
-      return false;
+      // Fail closed if the directory tree exceeded the scan budget without proving absence.
+      return truncated;
+    };
+
+    const segmentGlobMatches = (patSeg: string, dirSeg: string): boolean => {
+      if (patSeg === "*" || patSeg === "**") return true;
+      if (!/[*?[]/.test(patSeg)) return patSeg === dirSeg;
+      return shellGlobToRegExp(patSeg).test(dirSeg);
+    };
+
+    const dirCouldContainPatternMatch = (normPat: string, dir: string): boolean => {
+      const patSegs = normPat.split("/").filter(Boolean);
+      const dirSegs = dir.split("/").filter(Boolean);
+      for (let i = 0; i < dirSegs.length; i += 1) {
+        const pSeg = patSegs[i];
+        if (pSeg === undefined) return false;
+        if (pSeg === "**") return true;
+        const dSeg = dirSegs[i] ?? "";
+        if (!segmentGlobMatches(pSeg, dSeg)) return false;
+      }
+      return true;
     };
 
     for (const rule of this.customRules) {
       for (const glob of rule.paths) {
         const expanded = decodeAndNormalizePathInput(glob, this.home);
         const rawPattern = expanded.replace(/\\/g, "/");
+        const regexes = this.pathRegExpsFor(glob);
         if (rawPattern.startsWith("**/")) {
-          const regexes = this.pathRegExpsFor(glob);
           if (existsSync(real)) {
             if (globMatchesInsideRealDir(real, regexes)) return glob;
           } else if (dirVariants.some((d) => d === normWorkspace || d === normHome)) {
@@ -550,6 +582,19 @@ export class ExclusionPolicy {
           for (const dir of dirVariants) {
             if (isSameOrUnderDir(staticPrefix, dir)) {
               return glob;
+            }
+            if (
+              wildcardIdx !== -1 &&
+              isSameOrUnderDir(dir, staticPrefix) &&
+              dirCouldContainPatternMatch(normPat, dir)
+            ) {
+              const probe = `${dir}/__astra_excl_probe__`;
+              if (regexes.some((re) => re.test(dir) || re.test(probe))) {
+                return glob;
+              }
+              if (!existsSync(real) || globMatchesInsideRealDir(real, regexes)) {
+                return glob;
+              }
             }
           }
         }

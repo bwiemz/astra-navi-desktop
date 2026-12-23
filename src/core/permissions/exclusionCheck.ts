@@ -4,9 +4,10 @@ import { extractPolicyRequestPaths, RequestPathDepthError } from "../capabilityG
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { resolvePath } from "../riskRules.ts";
 import {
-  extractUnwrappedTokenLists,
+  extractUnwrappedPipelines,
   parseShellTokens,
-  splitRawShellSegments,
+  splitRawPipelineStages,
+  splitRawShellChains,
 } from "../riskRules/shellUnwrap.ts";
 import { TOOLS_DEF } from "./toolsAndSets.ts";
 import type { PolicyContext } from "./types.ts";
@@ -43,6 +44,14 @@ const URL_FIELD_NAMES = new Set([
   "domain",
 ]);
 
+const URL_FIELD_SUFFIX_RE =
+  /(?:^|_|-)(?:url|uri|href|endpoint|link|origin|site|domain)s?$|(?<![A-Z])(?:Url|Uri|Href|Endpoint|Link|Origin|Site|Domain)s?$/;
+
+function isUrlFieldName(key: string): boolean {
+  const lower = key.toLowerCase();
+  return URL_FIELD_NAMES.has(lower) || URL_FIELD_SUFFIX_RE.test(key);
+}
+
 const PATH_FIELD_NAMES = new Set([
   "path",
   "file",
@@ -67,20 +76,64 @@ const NETWORK_CLI_VERBS = new Set([
   "wget",
   "http",
   "https",
+  "httpie",
+  "xh",
+  "curlie",
   "lynx",
   "w3m",
   "fetch",
   "aria2c",
   "open",
   "xdg-open",
+  "kde-open",
+  "kde-open5",
+  "kioclient",
+  "kioclient5",
+  "gnome-open",
+  "gvfs-open",
+  "exo-open",
+  "wslview",
+  "sensible-browser",
+  "x-www-browser",
   "start",
   "firefox",
+  "firefox-esr",
+  "librewolf",
+  "waterfox",
+  "zen-browser",
   "chromium",
+  "chromium-browser",
   "chrome",
   "google-chrome",
+  "google-chrome-stable",
+  "google-chrome-beta",
+  "google-chrome-unstable",
+  "microsoft-edge",
+  "microsoft-edge-stable",
+  "microsoft-edge-beta",
+  "microsoft-edge-dev",
+  "msedge",
   "brave",
+  "brave-browser",
+  "vivaldi",
+  "vivaldi-stable",
+  "opera",
   "safari",
+  "epiphany",
+  "falkon",
 ]);
+const GIT_NETWORK_SUBCOMMANDS = new Set([
+  "clone",
+  "fetch",
+  "pull",
+  "push",
+  "ls-remote",
+  "submodule",
+  "remote",
+]);
+const GIT_GLOBAL_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"]);
+const SHELL_VAR_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/;
+const SHELL_VAR_DECL_VERBS = new Set(["export", "local", "readonly", "declare", "typeset", "set"]);
 const SCRIPT_NETWORK_CLI_VERBS = new Set([
   "python",
   "python3",
@@ -143,12 +196,11 @@ const ALWAYS_RECURSIVE_WALK_VERBS = new Set([
   "rg",
   "ag",
   "ack",
-  "du",
   "tar",
   "7z",
   "7za",
 ]);
-const IMPLICIT_DOT_WALK_VERBS = new Set(["find", "fd", "fdfind", "tree", "du"]);
+const IMPLICIT_DOT_WALK_VERBS = new Set(["find", "fd", "fdfind", "tree"]);
 const FS_CLI_VERBS = new Set([
   "ls", "dir", "find", "fd", "fdfind", "tree", "du", "grep", "egrep", "fgrep", "rg", "ag", "ack",
   "tar", "zip", "7z", "7za", "cp", "mv", "rm", "rsync", "scp", "stat", "file",
@@ -166,8 +218,37 @@ function hasShortFlagChar(flag: string, chars: string): boolean {
   return false;
 }
 
+function normalizeCliVerb(raw: string): string {
+  return raw
+    .replace(/^.*[\\/]/, "")
+    .replace(/\.(?:exe|cmd|bat|com|ps1)$/i, "")
+    .toLowerCase();
+}
+
+function isDuSummarizedOnly(argTokens: readonly string[]): boolean {
+  for (let i = 0; i < argTokens.length; i += 1) {
+    const tok = argTokens[i] ?? "";
+    if (tok === "--") break;
+    if (
+      tok === "--summarize" ||
+      tok === "--max-depth=0" ||
+      tok === "-d0" ||
+      hasShortFlagChar(tok, "s")
+    ) {
+      return true;
+    }
+    if ((tok === "-d" || tok === "--max-depth") && argTokens[i + 1] === "0") {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isRecursiveWalkCommand(verb: string, argTokens: readonly string[]): boolean {
   if (ALWAYS_RECURSIVE_WALK_VERBS.has(verb)) return true;
+  if (verb === "du") {
+    return !isDuSummarizedOnly(argTokens);
+  }
   for (const tok of argTokens) {
     if (tok === "--") break;
     if (!tok.startsWith("-")) continue;
@@ -198,14 +279,100 @@ function isRecursiveWalkCommand(verb: string, argTokens: readonly string[]): boo
   return false;
 }
 
-function isSegmentPrecededByPipe(command: string, rawSeg: string, searchFrom: number): { precededByPipe: boolean; nextFrom: number } {
-  const idx = command.indexOf(rawSeg, searchFrom);
-  if (idx < 0) return { precededByPipe: false, nextFrom: searchFrom };
-  let cursor = idx - 1;
-  while (cursor >= 0 && /\s/.test(command[cursor] ?? "")) cursor -= 1;
-  const precededByPipe =
-    cursor >= 0 && command[cursor] === "|" && (cursor === 0 || command[cursor - 1] !== "|");
-  return { precededByPipe, nextFrom: idx + rawSeg.length };
+function parseGitCommandDetails(argValues: readonly string[]): {
+  subcommand: string;
+  gitCwd: string | null;
+  subArgs: string[];
+} {
+  let gitCwd: string | null = null;
+  let i = 0;
+  while (i < argValues.length) {
+    const tok = argValues[i] ?? "";
+    if (!tok.startsWith("-")) {
+      return {
+        subcommand: tok.toLowerCase(),
+        gitCwd,
+        subArgs: argValues.slice(i + 1),
+      };
+    }
+    if (tok === "-C" && i + 1 < argValues.length) {
+      gitCwd = argValues[i + 1] ?? null;
+      i += 2;
+      continue;
+    }
+    if (tok.startsWith("-C") && tok.length > 2) {
+      gitCwd = tok.slice(2);
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("--work-tree=")) {
+      gitCwd = tok.slice("--work-tree=".length) || null;
+      i += 1;
+      continue;
+    }
+    if (GIT_GLOBAL_VALUE_FLAGS.has(tok) && !tok.includes("=")) {
+      i += 2;
+      continue;
+    }
+    i += 1;
+  }
+  return { subcommand: "", gitCwd, subArgs: [] };
+}
+
+function gitSubcommandReadsFileContents(subcommand: string, subArgs: readonly string[]): boolean {
+  if (subcommand === "diff" || subcommand === "show" || subcommand === "grep") {
+    return true;
+  }
+  if (subcommand === "log") {
+    for (const tok of subArgs) {
+      if (tok === "--") break;
+      if (!tok.startsWith("-")) continue;
+      if (
+        tok === "-p" ||
+        tok === "--patch" ||
+        tok === "-u" ||
+        tok === "--unified" ||
+        tok.startsWith("--unified=") ||
+        tok === "-S" ||
+        tok.startsWith("-S") ||
+        tok === "-G" ||
+        tok.startsWith("-G") ||
+        tok === "-L" ||
+        tok.startsWith("-L") ||
+        tok === "--word-diff" ||
+        tok.startsWith("--word-diff=") ||
+        tok === "--ext-diff" ||
+        tok === "--text" ||
+        tok === "--full-diff" ||
+        tok === "--cc" ||
+        hasShortFlagChar(tok, "pu")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function expandKnownShellVars(value: string, envVars: ReadonlyMap<string, string>): string {
+  if (envVars.size === 0 || !value.includes("$")) return value;
+  return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, braced, bare) => {
+    const name = (braced ?? bare) as string;
+    const bound = envVars.get(name);
+    return bound !== undefined ? bound : full;
+  });
+}
+
+function stripOuterQuotes(raw: string): string {
+  const s = raw.trim();
+  if (s.length >= 2) {
+    const first = s[0];
+    const last = s[s.length - 1];
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      return s.slice(1, -1);
+    }
+  }
+  return s;
 }
 
 function isUrlLike(value: string): boolean {
@@ -268,15 +435,45 @@ function collectCommandRefs(
   workspace: string,
   home: string,
 ): { paths: string[]; recursiveDirs: string[]; urls: string[]; rawBareUrls: string[] } {
-  const paths = new Set<string>();
-  const fsArgPaths = new Set<string>();
-  const rawRecursiveDirs = new Set<string>();
+  const expandedPaths = new Set<string>();
+  const recursiveDirs = new Set<string>();
   const urls = new Set<string>();
   const rawBareUrls = new Set<string>();
-  const cwds = new Set<string>([resolve(workspace)]);
+  const envVars = new Map<string, string>();
+  const cwdStack: string[] = [resolve(workspace)];
+  const currentCwd = (): string => cwdStack[cwdStack.length - 1] ?? resolve(workspace);
+
+  const addPathCandidate = (rawPath: string, cwd: string, isFsArg: boolean): void => {
+    const clean = rawPath.trim();
+    if (!clean) return;
+    if (
+      clean.startsWith("file:") ||
+      /[\\/]/.test(clean) ||
+      clean.includes(".") ||
+      clean === "~" ||
+      isFsArg ||
+      cwd !== resolve(workspace)
+    ) {
+      for (const candidate of pathVariantsForExclusionCheck(clean, [cwd], home)) {
+        expandedPaths.add(candidate);
+      }
+    }
+  };
+
+  const addRecursiveDir = (rawDir: string, cwd: string): void => {
+    const clean = rawDir.trim().replace(/^["']+|["']+$/g, "");
+    if (!clean || clean.length > 512) return;
+    const expanded = expandCommandTokenHome(clean, home);
+    if (isAbsolute(expanded) || /^[A-Za-z]:[\\/]/.test(expanded)) {
+      recursiveDirs.add(expanded);
+    } else {
+      recursiveDirs.add(resolve(cwd, expanded));
+    }
+  };
 
   const pushCandidateToken = (
     tok: string,
+    cwd: string,
     isNetworkVerb: boolean,
     isScriptNetworkVerb: boolean,
     isFsVerb: boolean,
@@ -290,13 +487,13 @@ function collectCommandRefs(
       return;
     }
     if (trimmed.startsWith("file:")) {
-      paths.add(trimmed);
+      addPathCandidate(trimmed, cwd, true);
       return;
     }
     const eqIdx = trimmed.indexOf("=");
     if (trimmed.startsWith("-") && eqIdx > 0) {
       const rhs = trimmed.slice(eqIdx + 1).trim();
-      if (rhs) pushCandidateToken(rhs, isNetworkVerb, isScriptNetworkVerb, isFsVerb);
+      if (rhs) pushCandidateToken(rhs, cwd, isNetworkVerb, isScriptNetworkVerb, isFsVerb);
       return;
     }
     if (trimmed.startsWith("-")) return;
@@ -313,7 +510,7 @@ function collectCommandRefs(
         if (isUrlLike(inner)) {
           if (mayReachUrl) urls.add(inner);
         } else if (inner.startsWith("file:") || /[\\/]/.test(inner) || inner.includes(".")) {
-          paths.add(inner);
+          addPathCandidate(inner, cwd, true);
         }
       }
     }
@@ -321,10 +518,9 @@ function collectCommandRefs(
       if (isUrlLike(part)) {
         if (mayReachUrl) urls.add(part);
       } else if (part.startsWith("file:")) {
-        paths.add(part);
+        addPathCandidate(part, cwd, true);
       } else if (!part.startsWith("-")) {
-        paths.add(part);
-        if (isFsVerb && !isVerbToken) fsArgPaths.add(part);
+        addPathCandidate(part, cwd, isFsVerb && !isVerbToken);
       }
     }
   };
@@ -332,14 +528,85 @@ function collectCommandRefs(
   const processCommandTokens = (
     rawTokenValues: readonly string[],
     precededByPipe: boolean,
+    cwd: string,
+    recordEnv: boolean,
   ): void => {
     if (rawTokenValues.length === 0) return;
-    const verb = (rawTokenValues[0] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
-    const argValues = rawTokenValues.slice(1);
-    const isNetworkVerb = NETWORK_CLI_VERBS.has(verb);
+    const localEnv = new Map<string, string>(envVars);
+    let startIdx = 0;
+
+    // Handle standalone or prefix shell variable assignments (`U=https://...; curl $U`, `export U=...`).
+    const firstRaw = normalizeCliVerb(rawTokenValues[0] ?? "");
+    if (SHELL_VAR_DECL_VERBS.has(firstRaw)) {
+      for (let i = 1; i < rawTokenValues.length; i += 1) {
+        const tok = rawTokenValues[i] ?? "";
+        if (tok.startsWith("-")) continue;
+        const m = SHELL_VAR_ASSIGN_RE.exec(tok);
+        if (m?.[1]) {
+          const val = expandKnownShellVars(stripOuterQuotes(m[2] ?? ""), localEnv);
+          localEnv.set(m[1], val);
+          if (recordEnv) envVars.set(m[1], val);
+        }
+      }
+      return;
+    }
+
+    while (startIdx < rawTokenValues.length) {
+      const tok = rawTokenValues[startIdx] ?? "";
+      const m = SHELL_VAR_ASSIGN_RE.exec(tok);
+      if (!m?.[1]) break;
+      const val = expandKnownShellVars(stripOuterQuotes(m[2] ?? ""), localEnv);
+      localEnv.set(m[1], val);
+      // Persist pure assignments (`U=https://...`) across subsequent segments; inline prefix
+      // assignments (`U=https://... curl $U`) stay scoped to this command.
+      if (recordEnv && startIdx === rawTokenValues.length - 1) {
+        for (const [k, v] of localEnv.entries()) envVars.set(k, v);
+      }
+      startIdx += 1;
+    }
+    if (startIdx >= rawTokenValues.length) {
+      if (recordEnv) {
+        for (const [k, v] of localEnv.entries()) envVars.set(k, v);
+      }
+      return;
+    }
+
+    const effectiveTokens = rawTokenValues
+      .slice(startIdx)
+      .map((tok) => expandKnownShellVars(tok, localEnv));
+    const verb = normalizeCliVerb(effectiveTokens[0] ?? "");
+    const argValues = effectiveTokens.slice(1);
+    const gitInfo = verb === "git" ? parseGitCommandDetails(argValues) : null;
+    const isGioOpen =
+      verb === "gio" && (argValues[0] ?? "").trim().toLowerCase() === "open";
+    const isNetworkVerb =
+      NETWORK_CLI_VERBS.has(verb) ||
+      isGioOpen ||
+      (gitInfo !== null && GIT_NETWORK_SUBCOMMANDS.has(gitInfo.subcommand));
     const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(verb);
     const isFsVerb = FS_CLI_VERBS.has(verb);
     const isRecursive = isRecursiveWalkCommand(verb, argValues);
+
+    if (gitInfo !== null && gitSubcommandReadsFileContents(gitInfo.subcommand, gitInfo.subArgs)) {
+      const repoCwd = gitInfo.gitCwd
+        ? isAbsolute(expandCommandTokenHome(gitInfo.gitCwd, home))
+          ? resolve(expandCommandTokenHome(gitInfo.gitCwd, home))
+          : resolve(cwd, expandCommandTokenHome(gitInfo.gitCwd, home))
+        : cwd;
+      const doubleDashIdx = gitInfo.subArgs.indexOf("--");
+      const explicitPathspecs =
+        doubleDashIdx >= 0
+          ? gitInfo.subArgs.slice(doubleDashIdx + 1).filter((p) => p && p !== "-")
+          : [];
+      if (explicitPathspecs.length > 0) {
+        for (const spec of explicitPathspecs) {
+          addPathCandidate(spec, repoCwd, true);
+          addRecursiveDir(spec, repoCwd);
+        }
+      } else {
+        addRecursiveDir(".", repoCwd);
+      }
+    }
 
     if (SEARCH_CLI_VERBS.has(verb)) {
       let afterDoubleDash = false;
@@ -352,7 +619,7 @@ function collectCommandRefs(
         if (!val) continue;
         if (skipNextAsFlagValue !== "none") {
           if (skipNextAsFlagValue === "patternFile") {
-            pushCandidateToken(val, false, false, true, false);
+            pushCandidateToken(val, cwd, false, false, true, false);
           }
           skipNextAsFlagValue = "none";
           continue;
@@ -373,7 +640,7 @@ function collectCommandRefs(
           if (flagName === "-f" || flagName === "--file") {
             hasPattern = true;
             if (eqIdx > 0) {
-              if (inlineRhs) pushCandidateToken(inlineRhs, false, false, true, false);
+              if (inlineRhs) pushCandidateToken(inlineRhs, cwd, false, false, true, false);
             } else {
               skipNextAsFlagValue = "patternFile";
             }
@@ -395,7 +662,7 @@ function collectCommandRefs(
             if (fPos > 0) {
               hasPattern = true;
               const rest = val.slice(fPos + 1);
-              if (rest) pushCandidateToken(rest, false, false, true, false);
+              if (rest) pushCandidateToken(rest, cwd, false, false, true, false);
               else skipNextAsFlagValue = "patternFile";
               continue;
             }
@@ -408,23 +675,23 @@ function collectCommandRefs(
           continue;
         }
         targetPaths.push(val);
-        pushCandidateToken(val, false, false, true, false);
+        pushCandidateToken(val, cwd, false, false, true, false);
       }
 
       if (isRecursive) {
         if (targetPaths.length > 0) {
           for (const target of targetPaths) {
-            if (target !== "-") rawRecursiveDirs.add(target);
+            if (target !== "-") addRecursiveDir(target, cwd);
           }
         } else if (!precededByPipe) {
-          rawRecursiveDirs.add(".");
+          addRecursiveDir(".", cwd);
         }
       }
       return;
     }
 
-    rawTokenValues.forEach((val, idx) => {
-      pushCandidateToken(val, isNetworkVerb, isScriptNetworkVerb, isFsVerb, idx === 0);
+    effectiveTokens.forEach((val, idx) => {
+      pushCandidateToken(val, cwd, isNetworkVerb, isScriptNetworkVerb, isFsVerb, idx === 0);
     });
 
     if (isRecursive) {
@@ -449,7 +716,8 @@ function collectCommandRefs(
         } else if (!afterDoubleDash && val.startsWith("-")) {
           if (
             (verb === "tar" && (val === "-f" || val === "--file" || val === "-C" || val === "--directory")) ||
-            (verb === "tar" && !val.startsWith("--") && val.endsWith("f"))
+            (verb === "tar" && !val.startsWith("--") && val.endsWith("f")) ||
+            (verb === "du" && (val === "-d" || val === "--max-depth" || val === "--exclude"))
           ) {
             skipNext = true;
           }
@@ -463,114 +731,110 @@ function collectCommandRefs(
             continue;
           }
           explicitDirCount += 1;
-          rawRecursiveDirs.add(part);
+          addRecursiveDir(part, cwd);
         }
       }
-      if (explicitDirCount === 0 && IMPLICIT_DOT_WALK_VERBS.has(verb)) {
-        rawRecursiveDirs.add(".");
+      if (explicitDirCount === 0 && (IMPLICIT_DOT_WALK_VERBS.has(verb) || verb === "du")) {
+        addRecursiveDir(".", cwd);
       }
     }
   };
 
-  let pipeScanCursor = 0;
-  for (const rawSeg of splitRawShellSegments(command)) {
-    const { precededByPipe, nextFrom } = isSegmentPrecededByPipe(command, rawSeg, pipeScanCursor);
-    pipeScanCursor = nextFrom;
-    const tokens = parseShellTokens(rawSeg, process.platform === "win32");
-    if (tokens.length === 0) continue;
-    const tokenValues = tokens.map((t) => t.value);
-    const first = (tokenValues[0] ?? "").replace(/^.*[\\/]/, "").toLowerCase();
-    const isNetworkVerb = NETWORK_CLI_VERBS.has(first);
-    const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(first);
-    if (first === "cd" || first === "pushd") {
-      const dest = tokenValues.slice(1).find((v) => v && !v.startsWith("-"));
-      if (dest) {
-        const expanded = expandCommandTokenHome(dest, home);
-        for (const base of [...cwds]) {
-          cwds.add(isAbsolute(expanded) ? resolve(expanded) : resolve(base, expanded));
-          if (cwds.size > 16) break;
-        }
-      }
-    }
-    processCommandTokens(tokenValues, precededByPipe);
-    // Only treat URLs inside shell segments as outbound targets for actual network/browser/script commands.
-    if (isNetworkVerb || isScriptNetworkVerb) {
-      for (const m of rawSeg.matchAll(/https?:\/\/[^\s<>"')\]]+/gi)) {
-        if (m[0]) urls.add(m[0]);
-      }
-    }
-    if (!SEARCH_CLI_VERBS.has(first)) {
-      INLINE_SCRIPT_STRING_RE.lastIndex = 0;
-      let litMatch: RegExpExecArray | null;
-      const inlineLiterals: string[] = [];
-      while ((litMatch = INLINE_SCRIPT_STRING_RE.exec(rawSeg)) !== null) {
-        const inner = litMatch[2]?.trim() ?? "";
-        if (!inner) continue;
-        inlineLiterals.push(inner);
-        if (isUrlLike(inner)) {
-          if (isNetworkVerb || isScriptNetworkVerb) urls.add(inner);
-        } else if (inner.startsWith("file:") || /[\\/]/.test(inner) || inner.includes(".")) {
-          paths.add(inner);
-        }
-      }
-      for (let i = 0; i < inlineLiterals.length; i++) {
-        let joined = inlineLiterals[i] ?? "";
-        for (let j = i + 1; j < inlineLiterals.length && j - i <= 3; j++) {
-          const segPart = inlineLiterals[j];
-          if (!segPart || isUrlLike(segPart)) break;
-          let leftEnd = joined.length;
-          while (leftEnd > 0 && (joined[leftEnd - 1] === "/" || joined[leftEnd - 1] === "\\")) {
-            leftEnd -= 1;
+  for (const rawChain of splitRawShellChains(command)) {
+    const stages = splitRawPipelineStages(rawChain);
+    for (let stageIdx = 0; stageIdx < stages.length; stageIdx += 1) {
+      const rawSeg = stages[stageIdx] ?? "";
+      const precededByPipe = stageIdx > 0;
+      const tokens = parseShellTokens(rawSeg, process.platform === "win32");
+      if (tokens.length === 0) continue;
+      const tokenValues = tokens.map((t) => t.value);
+      const first = normalizeCliVerb(tokenValues[0] ?? "");
+      const segCwd = currentCwd();
+
+      if (first === "cd" || first === "pushd") {
+        const dest = tokenValues.slice(1).find((v) => v && !v.startsWith("-"));
+        if (dest) {
+          const expandedDest = expandCommandTokenHome(expandKnownShellVars(dest, envVars), home);
+          const nextDir = isAbsolute(expandedDest)
+            ? resolve(expandedDest)
+            : resolve(segCwd, expandedDest);
+          if (first === "pushd") {
+            cwdStack.push(nextDir);
+          } else {
+            cwdStack[cwdStack.length - 1] = nextDir;
           }
-          let rightStart = 0;
-          while (
-            rightStart < segPart.length &&
-            (segPart[rightStart] === "/" || segPart[rightStart] === "\\")
-          ) {
-            rightStart += 1;
+        }
+      } else if (first === "popd" && cwdStack.length > 1) {
+        cwdStack.pop();
+      }
+
+      processCommandTokens(tokenValues, precededByPipe, segCwd, true);
+
+      // Unwrap nested wrappers (`sh -c "..."`, `env`, `sudo`, `xargs`, etc.) while preserving
+      // pipeline stage indices and the exact working directory of this segment.
+      for (const nestedPipe of extractUnwrappedPipelines(rawSeg)) {
+        for (let nStageIdx = 0; nStageIdx < nestedPipe.length; nStageIdx += 1) {
+          const stageVariants = nestedPipe[nStageIdx] ?? [];
+          const nestedPrecededByPipe = precededByPipe || nStageIdx > 0;
+          for (const tokenList of stageVariants) {
+            processCommandTokens(
+              tokenList.map((t) => t.value),
+              nestedPrecededByPipe,
+              segCwd,
+              false,
+            );
           }
-          joined = `${joined.slice(0, leftEnd)}/${segPart.slice(rightStart)}`;
-          paths.add(joined);
         }
       }
-    }
-  }
 
-  for (const list of extractUnwrappedTokenLists(command)) {
-    processCommandTokens(
-      list.map((t) => t.value),
-      false,
-    );
-  }
+      const expandedSeg = expandKnownShellVars(rawSeg, envVars);
+      const gitInfo = first === "git" ? parseGitCommandDetails(tokenValues.slice(1)) : null;
+      const isNetworkVerb =
+        NETWORK_CLI_VERBS.has(first) ||
+        (first === "gio" && (tokenValues[1] ?? "").trim().toLowerCase() === "open") ||
+        (gitInfo !== null && GIT_NETWORK_SUBCOMMANDS.has(gitInfo.subcommand));
+      const isScriptNetworkVerb = SCRIPT_NETWORK_CLI_VERBS.has(first);
 
-  const cwdList = [...cwds];
-  const expandedPaths = new Set<string>();
-  for (const rawPath of paths) {
-    // Only test tokens that are plausible filesystem paths (avoid probing pure CLI prose/numbers).
-    if (
-      rawPath.startsWith("file:") ||
-      /[\\/]/.test(rawPath) ||
-      rawPath.includes(".") ||
-      rawPath === "~" ||
-      fsArgPaths.has(rawPath) ||
-      cwdList.some((cwd) => cwd !== resolve(workspace))
-    ) {
-      for (const candidate of pathVariantsForExclusionCheck(rawPath, cwdList, home)) {
-        expandedPaths.add(candidate);
+      // Only treat URLs inside shell segments as outbound targets for actual network/browser/script commands.
+      if (isNetworkVerb || isScriptNetworkVerb) {
+        for (const m of expandedSeg.matchAll(/https?:\/\/[^\s<>"')\]]+/gi)) {
+          if (m[0]) urls.add(m[0]);
+        }
       }
-    }
-  }
-
-  const recursiveDirs = new Set<string>();
-  for (const rawDir of rawRecursiveDirs) {
-    const clean = rawDir.trim().replace(/^["']+|["']+$/g, "");
-    if (!clean || clean.length > 512) continue;
-    const expanded = expandCommandTokenHome(clean, home);
-    if (isAbsolute(expanded) || /^[A-Za-z]:[\\/]/.test(expanded)) {
-      recursiveDirs.add(expanded);
-    } else {
-      for (const cwd of cwdList) {
-        recursiveDirs.add(resolve(cwd, expanded));
+      if (!SEARCH_CLI_VERBS.has(first)) {
+        INLINE_SCRIPT_STRING_RE.lastIndex = 0;
+        let litMatch: RegExpExecArray | null;
+        const inlineLiterals: string[] = [];
+        while ((litMatch = INLINE_SCRIPT_STRING_RE.exec(expandedSeg)) !== null) {
+          const inner = litMatch[2]?.trim() ?? "";
+          if (!inner) continue;
+          inlineLiterals.push(inner);
+          if (isUrlLike(inner)) {
+            if (isNetworkVerb || isScriptNetworkVerb) urls.add(inner);
+          } else if (inner.startsWith("file:") || /[\\/]/.test(inner) || inner.includes(".")) {
+            addPathCandidate(inner, segCwd, true);
+          }
+        }
+        for (let i = 0; i < inlineLiterals.length; i++) {
+          let joined = inlineLiterals[i] ?? "";
+          for (let j = i + 1; j < inlineLiterals.length && j - i <= 3; j++) {
+            const segPart = inlineLiterals[j];
+            if (!segPart || isUrlLike(segPart)) break;
+            let leftEnd = joined.length;
+            while (leftEnd > 0 && (joined[leftEnd - 1] === "/" || joined[leftEnd - 1] === "\\")) {
+              leftEnd -= 1;
+            }
+            let rightStart = 0;
+            while (
+              rightStart < segPart.length &&
+              (segPart[rightStart] === "/" || segPart[rightStart] === "\\")
+            ) {
+              rightStart += 1;
+            }
+            joined = `${joined.slice(0, leftEnd)}/${segPart.slice(rightStart)}`;
+            addPathCandidate(joined, segCwd, true);
+          }
+        }
       }
     }
   }
@@ -605,7 +869,7 @@ function collectInputUrlsAndPaths(
     if (typeof val === "string") {
       const trimmed = val.trim();
       if (!trimmed) continue;
-      if (URL_FIELD_NAMES.has(lower)) {
+      if (isUrlFieldName(key)) {
         if (/^file:/i.test(trimmed)) paths.add(trimmed);
         else urls.add(trimmed);
       } else if (lower === "target" && isUrlLike(trimmed)) {
@@ -613,7 +877,7 @@ function collectInputUrlsAndPaths(
       } else if (PATH_FIELD_NAMES.has(lower) || lower === "target") {
         paths.add(trimmed);
       }
-    } else if (URL_LIST_FIELD_NAMES.has(lower) && Array.isArray(val)) {
+    } else if ((URL_LIST_FIELD_NAMES.has(lower) || isUrlFieldName(key)) && Array.isArray(val)) {
       for (const item of val) {
         if (typeof item === "string" && item.trim()) {
           const t = item.trim();
@@ -721,7 +985,11 @@ export async function checkToolCallExclusions(
       for (const dir of cmdRefs.recursiveDirs) {
         const matchedExcluded = policy.findCustomExcludedPathUnder(dir);
         if (matchedExcluded !== null) {
-          throw new ExclusionBlockedError("path", dir);
+          throw new ExclusionBlockedError(
+            "path",
+            matchedExcluded,
+            `Refused recursive access under "${basename(dir) || dir}": includes excluded path "${matchedExcluded}" blocked by your privacy exclusion rules.`,
+          );
         }
       }
     }
