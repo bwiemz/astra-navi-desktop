@@ -9,6 +9,9 @@ import {
   CANONICAL_PRIVATE_APP_NAME_WORDS,
   CANONICAL_PRIVATE_APPS,
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
+  isBankingWindowTitle,
+  isPrivateAppName,
+  isPrivateWindowTitle,
 } from "./privacyDefaults.ts";
 import {
   BusError,
@@ -700,7 +703,7 @@ const PYTHON_ATSPI_LAYOUT_SCRIPT = [
   "        if role not in ('frame', 'dialog', 'window'):",
   "            continue",
   "        st = win.get_state_set()",
-  "        if not st.contains(Atspi.StateType.VISIBLE) and not st.contains(Atspi.StateType.SHOWING):",
+  "        if not st.contains(Atspi.StateType.SHOWING):",
   "            continue",
   "        x, y, w, h = 0, 0, 800, 600",
   "        try:",
@@ -733,6 +736,7 @@ export function parseHyprlandClientsJson(
 ): DesktopLayout {
   let width = 1920;
   let height = 1080;
+  const visibleWorkspaceIds = new Set<number>();
   if (monitorsJson) {
     try {
       const monitors = JSON.parse(monitorsJson) as unknown;
@@ -749,6 +753,20 @@ export function parseHyprlandClientsJson(
           if (mw > 0 && mh > 0) {
             maxX = Math.max(maxX, mx + mw);
             maxY = Math.max(maxY, my + mh);
+          }
+          const activeWs = rec["activeWorkspace"];
+          if (activeWs && typeof activeWs === "object") {
+            const wsId = (activeWs as Record<string, unknown>)["id"];
+            if (typeof wsId === "number" && Number.isFinite(wsId)) {
+              visibleWorkspaceIds.add(wsId);
+            }
+          }
+          const specialWs = rec["specialWorkspace"];
+          if (specialWs && typeof specialWs === "object") {
+            const swsId = (specialWs as Record<string, unknown>)["id"];
+            if (typeof swsId === "number" && Number.isFinite(swsId) && swsId !== 0) {
+              visibleWorkspaceIds.add(swsId);
+            }
           }
         }
         if (maxX > 0 && maxY > 0) {
@@ -769,6 +787,31 @@ export function parseHyprlandClientsJson(
   }
   if (!Array.isArray(parsed)) return { windows: [], width, height };
 
+  const clientWorkspaceId = (c: Record<string, unknown>): number | null => {
+    const ws = c["workspace"];
+    if (ws && typeof ws === "object") {
+      const id = (ws as Record<string, unknown>)["id"];
+      if (typeof id === "number" && Number.isFinite(id)) return id;
+    }
+    return null;
+  };
+
+  // Fallback when monitorsJson omitted activeWorkspace: infer the active workspace from the focused client.
+  if (visibleWorkspaceIds.size === 0) {
+    for (let i = 0; i < parsed.length; i += 1) {
+      const item = parsed[i];
+      if (typeof item !== "object" || item === null) continue;
+      const c = item as Record<string, unknown>;
+      const addr = typeof c["address"] === "string" ? c["address"] : "";
+      const focusId = typeof c["focusHistoryID"] === "number" ? c["focusHistoryID"] : i;
+      const isFocused = activeAddress ? addr === activeAddress : focusId === 0;
+      if (!isFocused) continue;
+      const wsId = clientWorkspaceId(c);
+      if (wsId !== null) visibleWorkspaceIds.add(wsId);
+      break;
+    }
+  }
+
   const windows: WindowDetail[] = [];
   for (let i = 0; i < parsed.length; i += 1) {
     const item = parsed[i];
@@ -776,6 +819,12 @@ export function parseHyprlandClientsJson(
     const c = item as Record<string, unknown>;
     const addr = typeof c["address"] === "string" ? c["address"] : "";
     if (!addr) continue;
+    const wsId = clientWorkspaceId(c);
+    const isPinned = c["pinned"] === true;
+    // Ignore windows sitting on workspaces that are not currently showing on any monitor.
+    if (!isPinned && wsId !== null && visibleWorkspaceIds.size > 0 && !visibleWorkspaceIds.has(wsId)) {
+      continue;
+    }
     const at = Array.isArray(c["at"]) ? (c["at"] as unknown[]) : [0, 0];
     const size = Array.isArray(c["size"]) ? (c["size"] as unknown[]) : [0, 0];
     const w = typeof size[0] === "number" ? size[0] : 0;
@@ -1096,19 +1145,43 @@ async function waylandAtspiDesktopLayout(runner: DesktopRunner): Promise<Desktop
   return parseAtspiWindowsJson(out);
 }
 
-function hitTestFromLayout(
+function isPrivateLayoutWindow(w: Pick<WindowDetail, "app" | "title">): boolean {
+  return isPrivateAppName(w.app) || isPrivateWindowTitle(w.title) || isBankingWindowTitle(w.title);
+}
+
+export function hitTestFromLayout(
   layout: DesktopLayout,
   x: number,
   y: number,
 ): { id: string; app: string; title: string } | null {
-  const sorted = [...layout.windows].sort((a, b) => (b.order ?? 0) - (a.order ?? 0));
-  for (const w of sorted) {
-    if (w.minimized) continue;
-    if (x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height) {
-      return { id: w.id, app: w.app, title: w.title };
-    }
+  const covering = layout.windows.filter(
+    (w) => !w.minimized && x >= w.x && x < w.x + w.width && y >= w.y && y < w.y + w.height,
+  );
+  if (covering.length === 0) return null;
+
+  if (layout.stackingOrderReliable !== false) {
+    covering.sort((a, b) => (b.order ?? 0) - (a.order ?? 0));
+    const top = covering[0];
+    return top ? { id: top.id, app: top.app, title: top.title } : null;
   }
-  return null;
+
+  // On compositors without reliable z-order (GNOME AT-SPI2, Hyprland), fail closed when a
+  // visible private/password-manager window covers the click point, and otherwise prefer the
+  // active/focused window rather than depending on arbitrary list order.
+  const privateHit = covering.find(isPrivateLayoutWindow);
+  if (privateHit) {
+    return { id: privateHit.id, app: privateHit.app, title: privateHit.title };
+  }
+  const activeHit = covering.find((w) => w.active);
+  if (activeHit) {
+    return { id: activeHit.id, app: activeHit.app, title: activeHit.title };
+  }
+  const dialogHit = covering.find((w) => w.dialog);
+  if (dialogHit) {
+    return { id: dialogHit.id, app: dialogHit.app, title: dialogHit.title };
+  }
+  const first = covering[0];
+  return first ? { id: first.id, app: first.app, title: first.title } : null;
 }
 
 async function dispatchBackendLayout(

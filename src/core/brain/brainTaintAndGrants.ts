@@ -207,6 +207,7 @@ export function latchBrainScreenSeen(
   const latch = {
     noteOutsideText: () => {
       brain.readOutsideText = true;
+      brain.externalOutsideText = true;
       brain.nonPulseOutsideText = true;
       brain.nonPulseLanHandoffBlocked = true;
     },
@@ -239,6 +240,7 @@ export function noteBrainSubWorkerTaint(
     taint.vaultRagTaint
   ) {
     brain.readOutsideText = true;
+    brain.externalOutsideText = true;
     brain.nonPulseOutsideText = true;
     brain.nonPulseLanHandoffBlocked = true;
     brain.savedTasks.noteEvent("helper");

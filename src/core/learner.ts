@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodicGraph } from "./episodic.ts";
@@ -421,11 +422,24 @@ export class Learner {
   private running: Promise<Learned | null> | null = null;
   private saveChain: Promise<void> = Promise.resolve();
   private disposed = false;
+  private loadFailed = false;
+  private readonly pendingErasureTokenSets: string[][] = [];
   private readonly journal: SealedDocument;
 
   constructor(deps: LearnerDeps) {
     this.deps = deps;
     this.journal = new SealedDocument(deps.journalFile, deps.encryptedStore);
+  }
+
+  private applyPendingErasures(turns: JournalTurn[]): JournalTurn[] {
+    if (this.pendingErasureTokenSets.length === 0) return turns;
+    let current = turns;
+    for (const tokens of this.pendingErasureTokenSets) {
+      const matcher = compileErasureTokenMatcher(tokens);
+      if (matcher.tokens.length === 0) continue;
+      current = current.filter((turn) => !matcher.matches(`${turn.said} ${turn.reply ?? ""}`));
+    }
+    return current;
   }
 
   /** Reads back what an earlier session had not written up yet. */
@@ -434,19 +448,25 @@ export class Learner {
     try {
       text = await this.journal.read();
     } catch (error) {
+      this.loadFailed = true;
       console.warn("[learner] could not read the journal:", error);
       return;
     }
-    if (text === null) return;
+    if (text === null) {
+      this.loadFailed = false;
+      return;
+    }
     let parsed: ReturnType<typeof JournalSchema.safeParse> | null;
     try {
       parsed = JournalSchema.safeParse(JSON.parse(text));
     } catch (error) {
+      this.loadFailed = true;
       console.warn("[learner] could not read the journal:", error);
       parsed = null;
     }
     if (parsed?.success) {
-      this.turns = parsed.data.turns.slice(-MAX_TURNS);
+      this.turns = this.applyPendingErasures(parsed.data.turns).slice(-MAX_TURNS);
+      this.loadFailed = false;
       return;
     }
     // It opened but is not a journal she can read (damaged, or written by a newer version):
@@ -546,12 +566,93 @@ export class Learner {
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
     this.busy();
     await this.running?.catch(() => undefined);
-    const before = this.turns.length;
+    await this.saveChain.catch(() => undefined);
+
+    const beforeMem = this.turns.length;
     this.turns = this.turns.filter((turn) => !matcher.matches(`${turn.said} ${turn.reply ?? ""}`));
-    const purgedCount = before - this.turns.length;
-    if (purgedCount > 0) {
+    let purgedCount = beforeMem - this.turns.length;
+
+    const hasDiskJournal =
+      this.loadFailed ||
+      this.journal.hasTransientReadFailure() ||
+      this.journal.sealed ||
+      existsSync(this.journal.plainFile);
+
+    if (hasDiskJournal) {
+      let diskText: string | null;
+      try {
+        diskText = await this.journal.read();
+      } catch {
+        // journal.enc is busy/locked/unreadable: record pending erasure and report honestly as NOT done.
+        this.pendingErasureTokenSets.push([...matcher.tokens]);
+        const memResidual = this.previewJournalErasure(matchTokens).count;
+        return { executed: false, purgedCount, residualCount: Math.max(memResidual, 1) };
+      }
+
+      if (diskText !== null) {
+        let parsed: ReturnType<typeof JournalSchema.safeParse> | null;
+        try {
+          parsed = JournalSchema.safeParse(JSON.parse(diskText));
+        } catch {
+          parsed = null;
+        }
+        if (!parsed?.success) {
+          this.pendingErasureTokenSets.push([...matcher.tokens]);
+          const memResidual = this.previewJournalErasure(matchTokens).count;
+          return { executed: false, purgedCount, residualCount: Math.max(memResidual, 1) };
+        }
+        const diskTurns = parsed.data.turns;
+        const keptDiskTurns = diskTurns.filter(
+          (turn) => !matcher.matches(`${turn.said} ${turn.reply ?? ""}`),
+        );
+        const diskPurged = diskTurns.length - keptDiskTurns.length;
+        if (this.loadFailed) {
+          // Recover non-matching earlier on-disk turns that were skipped when load() hit a busy lock.
+          const memKeys = new Set(this.turns.map((t) => `${t.at}|${t.said}`));
+          const recovered = keptDiskTurns.filter((t) => !memKeys.has(`${t.at}|${t.said}`));
+          this.turns = this.applyPendingErasures([...recovered, ...this.turns]).slice(-MAX_TURNS);
+          this.loadFailed = false;
+        }
+        if (diskPurged > 0 || purgedCount > 0) {
+          purgedCount = Math.max(purgedCount, diskPurged);
+          try {
+            await this.journal.write(JSON.stringify({ version: 1, turns: this.turns }));
+          } catch {
+            this.pendingErasureTokenSets.push([...matcher.tokens]);
+            return { executed: false, purgedCount: 0, residualCount: Math.max(diskPurged, 1) };
+          }
+        }
+        // Final on-disk verification pass.
+        try {
+          const finalText = await this.journal.read();
+          if (finalText !== null) {
+            const finalParsed = JournalSchema.safeParse(JSON.parse(finalText));
+            if (!finalParsed.success) {
+              return { executed: false, purgedCount, residualCount: 1 };
+            }
+            const diskResidual = finalParsed.data.turns.filter((turn) =>
+              matcher.matches(`${turn.said} ${turn.reply ?? ""}`),
+            ).length;
+            const memResidual = this.previewJournalErasure(matchTokens).count;
+            return {
+              executed: diskResidual === 0 && memResidual === 0,
+              purgedCount,
+              residualCount: Math.max(diskResidual, memResidual),
+            };
+          }
+        } catch {
+          return { executed: false, purgedCount, residualCount: 1 };
+        }
+      } else {
+        this.loadFailed = false;
+        if (purgedCount > 0) {
+          await this.persist();
+        }
+      }
+    } else if (purgedCount > 0) {
       await this.persist();
     }
+
     const residualCount = this.previewJournalErasure(matchTokens).count;
     return { executed: true, purgedCount, residualCount };
   }
@@ -990,10 +1091,27 @@ export class Learner {
   }
 
   private persist(): Promise<void> {
-    const payload = JSON.stringify({ version: 1, turns: this.turns });
     const journal = this.journal;
     this.saveChain = this.saveChain
-      .then(() => journal.write(payload))
+      .then(async () => {
+        if (this.loadFailed || journal.hasTransientReadFailure()) {
+          // Do not clobber older on-disk turns while the startup lock has not yet been reconciled.
+          const diskText = await journal.read();
+          if (diskText !== null) {
+            const parsed = JournalSchema.safeParse(JSON.parse(diskText));
+            if (parsed.success) {
+              const memKeys = new Set(this.turns.map((t) => `${t.at}|${t.said}`));
+              const recovered = this.applyPendingErasures(parsed.data.turns).filter(
+                (t) => !memKeys.has(`${t.at}|${t.said}`),
+              );
+              this.turns = [...recovered, ...this.turns].slice(-MAX_TURNS);
+            }
+          }
+          this.loadFailed = false;
+        }
+        const payload = JSON.stringify({ version: 1, turns: this.turns });
+        await journal.write(payload);
+      })
       .catch((error: unknown) => console.warn("[learner] could not save the journal:", error));
     return this.saveChain;
   }

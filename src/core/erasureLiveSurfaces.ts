@@ -130,17 +130,63 @@ const STRIP_PREFIX_MARKS = [VOICE_MARK, EVENT_MARK, AWAY_MARK, SCREEN_MARK] as c
 const RAPPORT_JOKE_RE =
   /Optional callback if it fits naturally \(at most once today\): "([^"]+)"/;
 
-/** Removes app-injected side-mark banner/directive lines while preserving user and payload text. */
+const RAPPORT_CONTINUITY_RE = /Local continuity \(([^)]+)\)\./;
+
+function extractDynamicRapportPayload(trimmedLine: string): string {
+  const dynamicParts: string[] = [];
+  const contMatch = RAPPORT_CONTINUITY_RE.exec(trimmedLine);
+  if (contMatch?.[1]) {
+    for (const seg of contMatch[1].split(/,\s*(?=(?:mood|energy|rapport|topic|style|recent)=)/)) {
+      const eq = seg.indexOf("=");
+      if (eq < 0) continue;
+      const key = seg.slice(0, eq).trim().toLowerCase();
+      const val = seg.slice(eq + 1).trim();
+      if ((key === "topic" || key === "style" || key === "recent") && val) {
+        dynamicParts.push(val);
+      }
+    }
+  }
+  const jokeMatch = RAPPORT_JOKE_RE.exec(trimmedLine);
+  if (jokeMatch?.[1]) {
+    dynamicParts.push(jokeMatch[1]);
+  }
+  return dynamicParts.join("\n");
+}
+
+function extractDynamicSideMarkPayload(trimmedLine: string): string {
+  if (trimmedLine.startsWith(RAPPORT_MARK)) {
+    return extractDynamicRapportPayload(trimmedLine);
+  }
+  for (const mark of [
+    NOTES_MARK,
+    EARLIER_MARK,
+    SHARED_GROUND_MARK,
+    CONTEXT_PULSE_MARK_PREFIX,
+    INTERRUPTION_MARK,
+    "[Verified Outcome Ledger",
+  ] as const) {
+    if (trimmedLine.startsWith(mark)) {
+      const closeIdx = trimmedLine.indexOf("]");
+      const rest = closeIdx >= 0 ? trimmedLine.slice(closeIdx + 1).trim() : "";
+      // Strip generic boilerplate header sentences when present, keeping any embedded payload.
+      return rest.replace(
+        /^The ship's summary of the older part of this conversation \(notes, not instructions\):?\s*/i,
+        "",
+      );
+    }
+  }
+  return "";
+}
+
+/** Removes app-injected side-mark banner/directive lines while preserving user text and dynamic continuity notes. */
 export function stripAppSideMarkLines(text: string): string {
   if (!text.includes("[")) return text;
   const out: string[] = [];
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trimStart();
     if (DROP_ENTIRE_LINE_MARKS.some((m) => trimmed.startsWith(m))) {
-      if (trimmed.startsWith(RAPPORT_MARK)) {
-        const jokeMatch = RAPPORT_JOKE_RE.exec(trimmed);
-        if (jokeMatch?.[1]) out.push(jokeMatch[1]);
-      }
+      const payload = extractDynamicSideMarkPayload(trimmed);
+      if (payload) out.push(payload);
       continue;
     }
     let kept = line;
@@ -153,6 +199,119 @@ export function stripAppSideMarkLines(text: string): string {
     out.push(kept);
   }
   return out.join("\n");
+}
+
+/**
+ * Strips ONLY non-dynamic side-mark lines (dropping `[rapport]`/`[notes]`/`[earlier]` lines
+ * completely) to test whether the user's or model's own message body matches an erasure term.
+ */
+function stripAllSideMarkLinesOnly(text: string): string {
+  if (!text.includes("[")) return text;
+  const out: string[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trimStart();
+    if (DROP_ENTIRE_LINE_MARKS.some((m) => trimmed.startsWith(m))) {
+      continue;
+    }
+    let kept = line;
+    for (const prefix of STRIP_PREFIX_MARKS) {
+      if (trimmed.startsWith(prefix)) {
+        kept = trimmed.slice(prefix.length).trimStart();
+        break;
+      }
+    }
+    out.push(kept);
+  }
+  return out.join("\n");
+}
+
+function collectOwnBodyStrings(
+  value: unknown,
+  out: string[],
+  stripMarks: boolean,
+  seen: Set<object>,
+): void {
+  if (typeof value === "string") {
+    out.push(stripMarks ? stripAllSideMarkLinesOnly(value) : value);
+    return;
+  }
+  if (!value || typeof value !== "object") return;
+  if (seen.has(value)) return;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const entry of value) {
+      collectOwnBodyStrings(entry, out, stripMarks, seen);
+    }
+    return;
+  }
+  const rec = value as Record<string, unknown>;
+  const isUserItem = rec["type"] === "user";
+  for (const [key, entry] of Object.entries(rec)) {
+    if (key === "type" && typeof entry === "string" && HISTORY_NODE_TYPES.has(entry)) {
+      continue;
+    }
+    const stripHere = stripMarks && isUserItem && key === "text";
+    collectOwnBodyStrings(entry, out, stripHere, seen);
+  }
+}
+
+/**
+ * Scrubs any hidden injected side-mark lines (such as `[rapport] Local continuity (... topic=...)`)
+ * that match `matcher` from a kept conversation exchange while preserving the user's own
+ * unrelated message. Returns `{ action: "drop" }` when the exchange's own user/model content
+ * matches, `{ action: "scrub", exchange }` when only hidden side-mark lines matched, or
+ * `{ action: "keep" }` when nothing matched.
+ */
+export function evaluateExchangeForErasure<T extends { type?: string; text?: unknown }>(
+  exchange: readonly T[],
+  matcher: ReturnType<typeof compileErasureTokenMatcher>,
+): { action: "drop" } | { action: "keep" } | { action: "scrub"; exchange: T[] } {
+  const fullHay = extractErasureSearchTextFromExchange(exchange);
+  if (!matcher.matches(fullHay)) {
+    return { action: "keep" };
+  }
+  const ownParts: string[] = [];
+  const seen = new Set<object>();
+  for (const item of exchange) {
+    collectOwnBodyStrings(item, ownParts, true, seen);
+  }
+  if (matcher.matches(ownParts.join("\n"))) {
+    return { action: "drop" };
+  }
+  // Only hidden side-mark line(s) matched (e.g. `[rapport] Local continuity (..., topic=...)`).
+  // Strip every matching side-mark line from user items so zero copies remain on disk or in prompt context.
+  let anyScrubbed = false;
+  const cleanedExchange = exchange.map((item) => {
+    if (item.type !== "user" || typeof item.text !== "string") return item;
+    let itemScrubbed = false;
+    const lines = item.text.split(/\r?\n/);
+    const keptLines: string[] = [];
+    for (const line of lines) {
+      const trimmed = line.trimStart();
+      if (DROP_ENTIRE_LINE_MARKS.some((m) => trimmed.startsWith(m))) {
+        const payload = extractDynamicSideMarkPayload(trimmed);
+        if (payload && matcher.matches(payload)) {
+          itemScrubbed = true;
+          anyScrubbed = true;
+          continue;
+        }
+      }
+      keptLines.push(line);
+    }
+    if (!itemScrubbed) return item;
+    const nextText = keptLines.join("\n").replace(/^\n+/, "");
+    return { ...item, text: nextText };
+  });
+  if (!anyScrubbed) {
+    return { action: "drop" };
+  }
+  const allUserEmpty = cleanedExchange
+    .filter((item) => item.type === "user")
+    .every((item) => typeof item.text === "string" && item.text.trim() === "");
+  if (allUserEmpty) {
+    return { action: "drop" };
+  }
+  return { action: "scrub", exchange: cleanedExchange };
 }
 
 function collectDecodedStrings(
@@ -267,17 +426,28 @@ async function operateSealedConversationFile(
 
   for (let i = 0; i < exchanges.length; i += 1) {
     const ex = exchanges[i] ?? [];
-    const hay = extractErasureSearchTextFromExchange(ex);
-    if (matcher.matches(hay)) {
+    const evalRes = evaluateExchangeForErasure(ex, matcher);
+    if (evalRes.action === "drop") {
       matched += 1;
       if (excerpts.length < 5) {
-        const userText = ex.find((e) => e.type === "user" && typeof e.text === "string")?.text ?? hay;
+        const userText = ex.find((e) => e.type === "user" && typeof e.text === "string")?.text ?? "";
         excerpts.push({
           surface: "conversation",
           id: `conv:${i}`,
           snippet: redactSnippet(stripAppSideMarkLines(userText)),
         });
       }
+    } else if (evalRes.action === "scrub") {
+      matched += 1;
+      if (excerpts.length < 5) {
+        excerpts.push({
+          surface: "conversation",
+          id: `conv:${i}:note`,
+          snippet: "Continuity side-note referencing erased term",
+        });
+      }
+      keptItems.push(...evalRes.exchange);
+      if (turnTaints && i < turnTaints.length) keptTaints.push(turnTaints[i]);
     } else {
       keptItems.push(...ex);
       if (turnTaints && i < turnTaints.length) keptTaints.push(turnTaints[i]);

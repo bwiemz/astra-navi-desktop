@@ -32,6 +32,7 @@ import {
   OFFER_LAPSE_MS,
 } from "../turnBudget.ts";
 import {
+  evaluateExchangeForErasure,
   extractErasureSearchTextFromExchange,
   stripAppSideMarkLines,
   type LiveSurfaceExcerpt,
@@ -903,9 +904,19 @@ function purgeMatchingExchangesFromList(
   let purgedCount = 0;
   for (let i = 0; i < exchanges.length; i += 1) {
     const exchange = exchanges[i] ?? [];
-    const hay = extractErasureSearchTextFromExchange(exchange);
-    if (matcher.matches(hay)) {
+    const evalRes = evaluateExchangeForErasure(
+      exchange as Array<ChatHistoryItem & { type?: string; text?: unknown }>,
+      matcher,
+    );
+    if (evalRes.action === "drop") {
       purgedCount += 1;
+    } else if (evalRes.action === "scrub") {
+      purgedCount += 1;
+      keptItems.push(...(evalRes.exchange as ChatHistoryItem[]));
+      const priorTaint = taints?.[i];
+      if (priorTaint) {
+        keptTaints.push({ ...priorTaint });
+      }
     } else {
       keptItems.push(...exchange);
       const priorTaint = taints?.[i];

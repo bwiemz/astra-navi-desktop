@@ -60,6 +60,14 @@ export const PRONOUN_FILE_REF_RE = /\b(?:it|its|that\s+file|this\s+file|the\s+fi
 
 const NO_WRITES_GOAL_RE = /\bno\s+(?:edits?|writes?|modifications?|changes?)\b/i;
 
+const NO_WRITES_PRESERVATION_RE =
+  /\bno\s+(?:edits?|writes?|modifications?|changes?)\s+(?:are|were|get|got|will\s+be|can\s+be|should\s+be|go|being)\s+(?:lost|dropped|discarded|overwritten|erased|wiped|reverted|undone|missing|forgotten)\b/gi;
+
+function isNoWritesExecutionGoal(goal: string): boolean {
+  const withoutPreservation = goal.replace(NO_WRITES_PRESERVATION_RE, " ");
+  return NO_WRITES_GOAL_RE.test(withoutPreservation);
+}
+
 const DOUBLE_NEGATIVE_REMINDER_RE =
   /^(?:please\s+)?(?:do\s+not|don't|dont|never|must\s+not|mustn't|should\s+not|shouldn't)\s+(?:forget|fail|neglect|omit|miss|skip)\b/i;
 
@@ -91,11 +99,15 @@ function isReadOnlyExecutionGoal(goal: string): boolean {
 const NO_NETWORK_FEATURE_CONTEXT_RE =
   /\b(?:handle|handles|handling|simulate|simulating|detect|detecting|test|testing|show|showing|display|displaying|add|adding|support|supporting|fix|fixing|mock|mocking|explain|explaining|document|documenting|when(?:\s+there\s+is|\s+the\s+user\s+has|\s+a\s+device\s+has|\s+it\s+has)?|if(?:\s+there\s+is|\s+the\s+user\s+has)?|about|for)\s+(?:an?\s+|the\s+)?(?:no\s+(?:web|network|internet)(?:\s+(?:search|access|calls?|requests?|connection|connectivity|mode))?|offline[\s-]+only)\b/gi;
 
+const OFFLINE_ONLY_EXEC_CONTEXT_RE =
+  /\b(?:in|as|strictly|keep(?:\s+this|\s+it)?|stay(?:\s+in)?|operate(?:\s+in)?|run(?:\s+in)?)\s+(?:an?\s+)?offline[\s-]+only\b|\boffline[\s-]+only\s+(?:audit|inspection|check|pass|mission|task|analysis|review|summary|scan|session|run)\b|\(\s*offline[\s-]+only\s*\)|^offline[\s-]+only\b|,\s*offline[\s-]+only\b|offline[\s-]+only\s*:/i;
+
 const NO_NETWORK_FEATURE_NOUN_RE =
-  /\bno\s+(?:web|network|internet)(?:\s+(?:access|connection|connectivity))?\s+(?:error|banner|message|screen|state|mode|indicator|warning|dialog|handling|case|fallback|scenario|simulation|page|ui)\b/gi;
+  /\bno\s+(?:web|network|internet)(?:\s+(?:access|connection|connectivity))?\s+(?:error|banner|message|screen|state|mode|indicator|warning|dialog|handling|case|fallback|scenario|simulation|page|ui)\b|\boffline[\s-]+only\s+(?:mode|view|toggle|switch|flag|option|state|behavior|behaviour|banner|indicator|ui|panel|screen|fallback|handling|feature|path|flow)\b/gi;
 
 function isNoNetworkExecutionGoal(goal: string): boolean {
   if (!OFFLINE_OR_NO_NETWORK_GOAL_RE.test(goal)) return false;
+  if (OFFLINE_ONLY_EXEC_CONTEXT_RE.test(goal.trim())) return true;
   const withoutFeatures = goal
     .replace(NO_NETWORK_FEATURE_CONTEXT_RE, " ")
     .replace(NO_NETWORK_FEATURE_NOUN_RE, " ");
@@ -468,8 +480,13 @@ function extractCommandSubstitutions(input: string): string[] {
   return found;
 }
 
+const SHELL_CONTROL_LEAD_RE = /^(?:do|then|else|elif|if|while|until|!)\s+/i;
+
 function unwrapShellGrouping(part: string): string | null {
-  const trimmed = part.trim();
+  let trimmed = part.trim();
+  while (SHELL_CONTROL_LEAD_RE.test(trimmed)) {
+    trimmed = trimmed.replace(SHELL_CONTROL_LEAD_RE, "").trim();
+  }
   if (!trimmed) return null;
   if (trimmed.startsWith("(")) {
     let depth = 0;
@@ -590,6 +607,10 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
   const expanded: string[] = [];
   for (const part of parts) {
     expanded.push(part);
+    const controlStripped = part.replace(SHELL_CONTROL_LEAD_RE, "").trim();
+    if (controlStripped && controlStripped !== part) {
+      expanded.push(...splitShellSubCommands(controlStripped, depth + 1));
+    }
     const groupedInner = unwrapShellGrouping(part);
     if (groupedInner) {
       expanded.push(...splitShellSubCommands(groupedInner, depth + 1));
@@ -778,12 +799,15 @@ export function isNegativeClause(clause: string): boolean {
   if (/^read\s+only\b/i.test(trimmed) && !/^read\s+only\b/i.test(stripAdverbialReadOnly(trimmed))) {
     return false;
   }
+  const withoutPreservation = trimmed.replace(NO_WRITES_PRESERVATION_RE, " ").trim();
   return (
     NEGATIVE_LEAD_RE.test(trimmed) ||
     LEAVE_UNTOUCHED_RE.test(trimmed) ||
     /^read[\s-]+only\b/i.test(trimmed) ||
     /^offline[\s-]+only\b/i.test(trimmed) ||
-    /^no\s+(?:edits?|writes?|changes?|modifications?|scripts?|commands?|deletes?|deletions?|web|network|internet|curl|wget|blender|unity|unreal)\b/i.test(trimmed)
+    /^no\s+(?:edits?|writes?|changes?|modifications?|scripts?|commands?|deletes?|deletions?|web|network|internet|curl|wget|blender|unity|unreal)\b/i.test(
+      withoutPreservation,
+    )
   );
 }
 
@@ -888,7 +912,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   const forbiddenCommands: string[] = [];
   const forbiddenCommandKinds: string[] = [];
 
-  const noWritesGoal = NO_WRITES_GOAL_RE.test(goal);
+  const noWritesGoal = isNoWritesExecutionGoal(goal);
   const readOnlyGoal = isReadOnlyExecutionGoal(goal);
   const noNetworkGoal = isNoNetworkExecutionGoal(goal);
   let readOnly = readOnlyGoal || noWritesGoal;
@@ -1219,7 +1243,6 @@ const PM_VALUE_FLAGS = new Set([
   "--dir",
   "--cwd",
   "--workspace",
-  "--workspaces",
   "--filter",
   "--registry",
   "--cache",
@@ -1229,10 +1252,7 @@ const PM_VALUE_FLAGS = new Set([
   "--include",
   "--tag",
   "--otp",
-  "-w",
-  "-c",
   "-C",
-  "-p",
 ]);
 
 function hasPackageManagerPositionalArgs(normSubCmd: string): boolean {
@@ -1266,6 +1286,24 @@ function implicitPathsMutatedByPackageManager(normSubCmd: string): string[] {
     }
     // Plain `npm install` without package arguments does not edit `package.json`.
     return skipsLockfile ? [] : ["package-lock.json"];
+  }
+  if (/^npm\s+version\b/.test(normSubCmd)) {
+    if (hasPackageManagerPositionalArgs(normSubCmd)) {
+      return ["package.json", "package-lock.json"];
+    }
+    return [];
+  }
+  if (/^pnpm\s+version\b/.test(normSubCmd)) {
+    if (hasPackageManagerPositionalArgs(normSubCmd)) {
+      return ["package.json", "pnpm-lock.yaml"];
+    }
+    return [];
+  }
+  if (/^yarn\s+version\b/.test(normSubCmd)) {
+    if (hasPackageManagerPositionalArgs(normSubCmd) || /\s--new-version\b/.test(normSubCmd)) {
+      return ["package.json", "yarn.lock"];
+    }
+    return [];
   }
   if (
     /^npm\s+(?:add|uninstall|remove|rm|un|update|up|upgrade|pkg\s+(?:set|delete|fix))\b/.test(
