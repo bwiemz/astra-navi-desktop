@@ -48,6 +48,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.0.0-beta.7" date="2026-12-23" type="development">
+      <description>
+        <p>Public beta 7 shipping Roadmap v9 (white-box probes, Verus vHarness microkernel, seL4 edge supervisor, Qwen 4 35B and Muse Glimmer 1.5 catalog presets, and inference acceleration), the full modular architecture split, two-key TUF timestamp manifest renewal, Google Play API 36 Android App Bundle publishing with complete telemetry disclosure, fixed beta update discovery, and broad desktop/cluster/worker/reminder/CI reliability hardening. Beta 6 desktop users should install beta 7 manually once to pick up prerelease update discovery; sideloaded GitHub Android APK users upgrading from beta 6 should uninstall once to switch to the fresh RSA-4096 signing line.</p>
+      </description>
+    </release>
     <release version="1.0.0-beta.6" date="2026-12-19" type="development">
       <description>
         <p>Public beta 6 shipping Roadmap v8 (hybrid post-quantum TLS 1.3 and .anlife v2, redeemable SLIP-0039 recovery shards, real WebAuthn L3 and USB FIDO2 hardware presence auth, full-duplex voice, live execution engine profiles, pinned-mTLS Home-Cluster inference with local failover, SQLite-WAL Durable HTN missions with WebDreamer lookahead, and Well-Being Boundaries), all post-v8 security and real-runtime fixes, and beginner-friendly Guided Setup and illustrated documentation.</p>

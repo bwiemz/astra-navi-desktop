@@ -2,7 +2,7 @@
 # Canonical App ID: app.astranavi.Desktop
 # Privacy posture: Local-first on-device inference & encrypted local memory; zero telemetry by default.
 
-%global upstream_version 1.0.0-beta.6
+%global upstream_version 1.0.0-beta.7
 %global app_id app.astranavi.Desktop
 %global debug_package %{nil}
 %global __brp_strip %{nil}
@@ -14,7 +14,7 @@
 %endif
 
 Name:           astra-navi-desktop
-Version:        1.0.0~beta.6
+Version:        1.0.0~beta.7
 Release:        1%{?dist}
 Summary:        Local-first AI desktop companion with 3D VRM/MMD avatar
 
@@ -95,6 +95,9 @@ appstream-util validate-relax --nonet %{buildroot}%{_metainfodir}/%{app_id}.meta
 %{_datadir}/icons/hicolor/256x256/apps/%{app_id}.png
 
 %changelog
+* Wed Dec 23 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.7-1
+- Astra Navi Desktop 1.0.0-beta.7 (Roadmap v9, inference acceleration, full modular source split under 2,000 LOC per file, TUF timestamp manifest renewal, Google Play API 36 AAB pipeline, prerelease update check fix, and desktop/cluster/worker/reminder/CI reliability hardening)
+
 * Sat Dec 19 2026 Astra Navi Contributors <maintainers@astranavi.app> - 1.0.0~beta.6-1
 - Astra Navi Desktop 1.0.0-beta.6 (Roadmap v8.0-v8.3 complete, redeemable SLIP-0039 vault recovery, phone-compatible hybrid PQC TLS 1.3, real WebAuthn/FIDO2 hardware auth, real duplex TTS & executionEngineProfile wiring, real PQC-TLS Home-Cluster streaming with <2s local failover, and beginner-friendly Guided Setup + illustrated docs)
 
