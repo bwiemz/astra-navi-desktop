@@ -98,14 +98,18 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(pkgExtScript).toContain('background: { scripts: ["background.js"] }');
   });
 
-  it("renews signed runtime-manifest.json on a 14-day schedule in the manifest-renewal environment with strict key hygiene (workflow source)", () => {
+  it("renews signed runtime-manifest.json on a weekly schedule in the manifest-renewal environment with strict key hygiene (workflow source)", () => {
     const renew = workflow("renew-runtime-manifest.yml");
     const job = jobOf(renew, "renew-runtime-manifest");
     const SECRET = "MANIFEST_TIMESTAMP_KEY_PEM";
 
     expect(renew).not.toContain("PLUGIN_RELEASE_KEY_PEM");
-    expect(renew).toContain('cron: "0 6 1,15 * *"');
+    expect(renew).toContain('cron: "0 6 * * 1"');
     expect(renew).toContain("workflow_dispatch:");
+    expect(job).toContain("resolve-release-tags");
+    expect(job).toContain("runtime-manifest.backup.json");
+    expect(renew).toContain("notify-renewal-failure:");
+    expect(renew).toContain("issues: write");
     expect(job).toMatch(/\n {4}environment: manifest-renewal\n/);
     expect(job).toContain("npm ci --ignore-scripts");
     expect(job).not.toMatch(/npm (?:ci|install)\s*\n/);
@@ -158,7 +162,7 @@ describe("release asset, legal, community & workflow completeness", () => {
       if (index !== remove) expect(step, step.slice(0, 80)).not.toMatch(/\n\s+if:/);
     }
     expect(steps[verify]).toContain("--manifest-only");
-    expect(steps[verify]).toContain("--checksums renew-work/SHA256SUMS.txt");
+    expect(steps[verify]).toContain('--checksums "${TAG_DIR}/SHA256SUMS.txt"');
     expect(steps[upload]).toContain("--clobber");
   });
 
