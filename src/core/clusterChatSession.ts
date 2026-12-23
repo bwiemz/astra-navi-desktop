@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { ChatHistoryItem, ChatModelResponse, ChatSessionModelFunctions } from "node-llama-cpp";
-import { canonicalJson } from "./clusterFailover.ts";
-import { isReadOnlyClusterToolCall } from "./clusterFailoverRouter.ts";
+import { clusterToolDedupeKey, isReadOnlyClusterToolCall } from "./clusterFailoverRouter.ts";
 import { fitWireMessagesToContext } from "./contextFit.ts";
 import { stripMemoriesForCloud, stripNotesForCloud, type ModelRouter } from "./modelRouter.ts";
 import type {
@@ -194,6 +193,7 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
     let currentStepStreamedText = "";
     const priorCompletedToolCalls: { toolName: string; args: Record<string, unknown>; resultText: string }[] = [];
     const priorCompletedByKey = new Map<string, string>();
+    const SKIPPED_DUP_PREFIX = "[Already executed earlier in this turn — skipped duplicate call]";
     const dedupedFunctions: ChatSessionModelFunctions | undefined = options?.functions
       ? (() => {
           const wrapped: Record<string, ChatSessionModelFunctions[string]> = {};
@@ -206,14 +206,25 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
                   params && typeof params === "object" && !Array.isArray(params)
                     ? (params as Record<string, unknown>)
                     : {};
-                if (anyFailedOver && !isReadOnlyClusterToolCall(toolName, argsObj)) {
-                  const key = `${toolName}:${canonicalJson(argsObj)}`;
+                const mutating = !isReadOnlyClusterToolCall(toolName, argsObj);
+                const key = mutating ? clusterToolDedupeKey(toolName, argsObj) : "";
+                if (anyFailedOver && mutating) {
                   const prev = priorCompletedByKey.get(key);
                   if (prev !== undefined) {
-                    return `[Already executed earlier in this turn — skipped duplicate call] ${prev}`;
+                    return `${SKIPPED_DUP_PREFIX} ${prev}`;
                   }
                 }
-                return fn.handler(params as never);
+                const result = await fn.handler(params as never);
+                if (anyFailedOver && mutating) {
+                  // A new mutating tool ran in between: clear older pre-drop side effects so
+                  // subsequent verification runs (e.g. re-running tests after a fix) execute cleanly.
+                  priorCompletedByKey.clear();
+                  priorCompletedByKey.set(
+                    key,
+                    typeof result === "string" ? result : JSON.stringify(result ?? ""),
+                  );
+                }
+                return result;
               },
             } as ChatSessionModelFunctions[string];
           }
@@ -374,27 +385,45 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
               ? `${stepResult.text}\n[tool_calls: ${callSummary}]`
               : `[tool_calls: ${callSummary}]`,
           });
+          const stepRealMutating: Array<{
+            key: string;
+            toolName: string;
+            args: Record<string, unknown>;
+            resultText: string;
+          }> = [];
           for (const exec of executions) {
             const argsObj =
               exec.params && typeof exec.params === "object" && !Array.isArray(exec.params)
                 ? (exec.params as Record<string, unknown>)
                 : {};
-            priorCompletedToolCalls.push({
-              toolName: exec.realName,
-              args: argsObj,
-              resultText: exec.resultText,
-            });
-            if (!isReadOnlyClusterToolCall(exec.realName, argsObj)) {
-              priorCompletedByKey.set(
-                `${exec.realName}:${canonicalJson(argsObj)}`,
-                exec.resultText,
-              );
+            const skippedDup = exec.resultText.startsWith(SKIPPED_DUP_PREFIX);
+            if (!skippedDup && !isReadOnlyClusterToolCall(exec.realName, argsObj)) {
+              stepRealMutating.push({
+                key: clusterToolDedupeKey(exec.realName, argsObj),
+                toolName: exec.realName,
+                args: argsObj,
+                resultText: exec.resultText,
+              });
             }
             workingMessages.push({
               role: "tool",
               toolCallId: exec.call.id,
               content: exec.resultText,
             });
+          }
+          if (stepRealMutating.length > 0) {
+            // Retain only this step's mutating calls for post-drop dedupe: any earlier step's
+            // side-effect (e.g. a prior `npm test` before a `write_file` fix) is now superseded.
+            priorCompletedByKey.clear();
+            priorCompletedToolCalls.length = 0;
+            for (const entry of stepRealMutating) {
+              priorCompletedByKey.set(entry.key, entry.resultText);
+              priorCompletedToolCalls.push({
+                toolName: entry.toolName,
+                args: entry.args,
+                resultText: entry.resultText,
+              });
+            }
           }
         },
         appendWrapUpPrompt: (wrapUpText) => {

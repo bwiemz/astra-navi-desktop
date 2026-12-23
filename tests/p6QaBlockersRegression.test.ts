@@ -225,7 +225,7 @@ describe("Phase 6 Unified QA Regression Suite (Blockers 1-5 & Minors 1-6)", () =
     expect(bootLockSlice).toContain("settings.notifyVaultLocked(true)");
 
     const handsOffIdx = mainSrc.indexOf("async function setHandsOff(off: boolean)");
-    const handsOffSlice = mainSrc.slice(handsOffIdx, handsOffIdx + 1100);
+    const handsOffSlice = mainSrc.slice(handsOffIdx, handsOffIdx + 2400);
     const idxNotify = handsOffSlice.indexOf("settings.notifyHandsOff(off)");
     const idxKillSync = handsOffSlice.indexOf("daemon?.killSyncHandsOff(off)");
     const idxCfgUpdate = handsOffSlice.indexOf("await config.update({ handsOff: off })");

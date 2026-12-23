@@ -17,20 +17,20 @@ bash scripts/build-android.sh --init-release-key ~/.local/share/astra-navi-relea
 
 Back up **both** `android-play-upload.p12` and `android-play-upload.pass` offline. This creates an **RSA 4096-bit (`SHA256withRSA`)** keystore required by Google Play App Signing as your **Google Play Upload Key** (Play App Signing manages the store signing key; ECDSA keys are rejected by Play Console AAB upload verification).
 
-> **CRITICAL — Do NOT delete an existing EC APK signing key:** Earlier published GitHub Release APKs (`astra-navi.apk`) were signed with an EC (`secp256r1`) keystore. If you replace or delete that EC key, Android will refuse in-place upgrades of already-installed GitHub APKs and users will have to uninstall and re-pair. Keep your existing EC keystore for `.apk` signing (`ASTRA_NAVI_ANDROID_RELEASE_KEYSTORE` / `ANDROID_RELEASE_KEYSTORE_B64`), and create a **separate** RSA-4096 keystore (e.g., `android-play-upload.p12`) for Google Play `.aab` bundles via `ASTRA_NAVI_ANDROID_PLAY_KEYSTORE` / `ANDROID_PLAY_UPLOAD_KEYSTORE_B64`. If you have never published an EC-signed APK, you may use a single RSA-4096 keystore for both.
+> **CRITICAL — Keep the permanent RSA-4096 signing key from `v1.0.0-beta.7` onward:** Starting with `v1.0.0-beta.7`, Astra Navi permanently moved both GitHub Release `.apk` builds and Google Play `.aab` bundles onto the **RSA-4096** signing line (certificate SHA-256 starting with `d0f862f0`). Do **NOT** switch `ANDROID_RELEASE_KEYSTORE_B64` back to the retired pre-beta.7 EC (`secp256r1`) key, or Android will refuse in-place upgrades over `v1.0.0-beta.7` and force users to uninstall and re-pair. Back up the RSA-4096 keystore and `.pass` file offline. Note also that switching in-place from a GitHub Release APK to a Google Play install only works if Play App Signing's **App signing key certificate** in Play Console matches the GitHub APK certificate (`d0f862f0...`); if Google Play manages a separate app-signing certificate, users switching between GitHub APK and Play Store must uninstall and re-pair once.
 
 ### Building Signed Release `.apk` + `.aab` Locally
 
 ```bash
-# Direct GitHub APK signing key (preserve existing EC key if APKs were already published):
-export ASTRA_NAVI_ANDROID_RELEASE_KEYSTORE=~/.local/share/astra-navi-release/android-release.p12
-export ASTRA_NAVI_ANDROID_RELEASE_PASS_FILE=~/.local/share/astra-navi-release/android-release.pass
+# Permanent RSA-4096 Android release keystore (used for both GitHub APKs and Play AABs from beta.7+):
+export ASTRA_NAVI_ANDROID_RELEASE_KEYSTORE=~/.local/share/astra-navi-release/android-play-upload.p12
+export ASTRA_NAVI_ANDROID_RELEASE_PASS_FILE=~/.local/share/astra-navi-release/android-play-upload.pass
 export ASTRA_NAVI_ANDROID_RELEASE_ALIAS=astranavi-release
 
-# Separate RSA-4096 Google Play upload key for .aab bundles (optional when the release keystore is already RSA-4096):
-export ASTRA_NAVI_ANDROID_PLAY_KEYSTORE=~/.local/share/astra-navi-release/android-play-upload.p12
-export ASTRA_NAVI_ANDROID_PLAY_PASS_FILE=~/.local/share/astra-navi-release/android-play-upload.pass
-export ASTRA_NAVI_ANDROID_PLAY_ALIAS=astranavi-release
+# Optional: only set ASTRA_NAVI_ANDROID_PLAY_* if your Play upload key differs from your APK release key:
+# export ASTRA_NAVI_ANDROID_PLAY_KEYSTORE=~/.local/share/astra-navi-release/android-play-upload.p12
+# export ASTRA_NAVI_ANDROID_PLAY_PASS_FILE=~/.local/share/astra-navi-release/android-play-upload.pass
+# export ASTRA_NAVI_ANDROID_PLAY_ALIAS=astranavi-release
 
 bash scripts/build-android.sh --release --aab
 bash scripts/build-wear.sh --release --aab
@@ -93,11 +93,11 @@ Once the first `.aab` has been uploaded manually in Play Console:
 1. In Google Cloud Console, create a Service Account with zero GCP project roles and download its JSON key.
 2. In **Google Play Console → Users and permissions**, invite that service account email and grant **Release apps to testing tracks** (and **Release to production** once ready) for `app.astranavi.station`.
 3. Add the following GitHub Repository secrets/variables:
-   - Secret `ANDROID_RELEASE_KEYSTORE_B64`: single-line base64 of the direct GitHub APK keystore (`android-release.p12` — keep your existing EC key here if APKs were already published!)
-   - Secret `ASTRA_NAVI_ANDROID_RELEASE_PASS`: contents of `android-release.pass`
+   - Secret `ANDROID_RELEASE_KEYSTORE_B64`: single-line base64 of the permanent **RSA-4096** Android keystore (`android-play-upload.p12`, certificate SHA-256 starting with `d0f862f0` from `v1.0.0-beta.7` onward — do **NOT** revert to the retired pre-beta.7 EC key!)
+   - Secret `ASTRA_NAVI_ANDROID_RELEASE_PASS`: contents of the matching `.pass` file
    - Secret `ASTRA_NAVI_ANDROID_RELEASE_ALIAS`: `astranavi-release` (optional; default)
-   - Secret `ANDROID_PLAY_UPLOAD_KEYSTORE_B64` *(optional; required when `ANDROID_RELEASE_KEYSTORE_B64` is an EC key)*: single-line base64 of the RSA-4096 Play upload keystore (`android-play-upload.p12`)
-   - Secret `ASTRA_NAVI_ANDROID_PLAY_PASS` *(optional; required with `ANDROID_PLAY_UPLOAD_KEYSTORE_B64`)*: contents of `android-play-upload.pass`
+   - Secret `ANDROID_PLAY_UPLOAD_KEYSTORE_B64` *(optional; only needed if your Play Console upload key differs from `ANDROID_RELEASE_KEYSTORE_B64`)*: single-line base64 of the alternate RSA-4096 Play upload keystore
+   - Secret `ASTRA_NAVI_ANDROID_PLAY_PASS` *(optional; required with `ANDROID_PLAY_UPLOAD_KEYSTORE_B64`)*: contents of its `.pass` file
    - Secret `ASTRA_NAVI_ANDROID_PLAY_ALIAS` *(optional; defaults to `astranavi-release`)*
    - Secret `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON`: raw JSON contents of the Google Play service account key
    - Variable `GOOGLE_PLAY_TRACK` *(optional, default `internal`)*: `internal`, `alpha`, `beta`, or `production`

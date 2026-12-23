@@ -25,6 +25,8 @@ export const MAX_BASE64_LEN = Math.ceil((MAX_SINGLE_FILE_BYTES * 4) / 3) + 8;
 export const SCRYPT_PARAMS = { N: 2 ** 16, r: 8, p: 1, maxmem: 256 * 1024 * 1024 } as const;
 
 export const RESTORE_JOURNAL_FILE = "restore-in-progress.json";
+export const RESTORE_MIXED_WARNING_FILE = "restore-mixed-warning.json";
+export const RESTORE_WARNING_DISMISSED_FILE = "restore-warning-dismissed.json";
 
 /** Room left for the few bytes a file's sealed envelope may grow by when it is re-sealed. */
 export const RESEAL_SLACK_BYTES = 4096;
@@ -45,6 +47,7 @@ export const MAX_SEALED_COPY_BYTES = MAX_SINGLE_FILE_BYTES * 2;
 
 export const RestoreJournalSchema = z.object({
   version: z.literal(1),
+  startedAt: z.string().optional(),
   snapshotDirName: z.string().regex(/^r-[0-9a-f]{32}$/),
   sealedCopies: z.boolean(),
   hadFiles: z.array(z.string()),

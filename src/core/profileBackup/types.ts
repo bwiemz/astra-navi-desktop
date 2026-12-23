@@ -23,6 +23,7 @@ export interface ProfileBackupCryptoOptions {
 
 export interface RestoreJournal {
   version: 1;
+  startedAt?: string;
   snapshotDirName: string;
   sealedCopies: boolean;
   hadFiles: string[];

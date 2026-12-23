@@ -259,21 +259,46 @@ export async function setDaemonHandsOff(self: DaemonRuntimeHost, off: boolean): 
     self.reach?.station?.setHandsOff(off);
     self.ipcServer?.getBinaryAudioPlane()?.setHandsOff(off);
 
+    const finishHandsOffPause = async (): Promise<void> => {
+      // `killSyncHandsOff(true)` already aborted running mission steps synchronously, so
+      // `pauseAll` MUST always finish even if a rapid `off = false` toggle arrived right after;
+      // otherwise an aborted mission stays stuck in `"running"` where Resume does nothing.
+      await self.board
+        ?.pauseAll('Paused because "Hands off the controls" was enabled.', { byHandsOff: true })
+        .catch(() => undefined);
+      if (workflowKillPromise) await workflowKillPromise;
+    };
+
     const run = async (): Promise<void> => {
-      if (self.handsOffEpoch !== epoch) return;
+      if (self.handsOffEpoch !== epoch) {
+        if (off) await finishHandsOffPause();
+        return;
+      }
       if (off) {
         await self.cloudCascade
           .getManagedLlamaServer()
           ?.onPrivacyBoundary("hands-off")
           .catch(() => undefined);
-        if (self.handsOffEpoch !== epoch) return;
+        if (self.handsOffEpoch !== epoch) {
+          await finishHandsOffPause();
+          return;
+        }
       }
       await Promise.resolve(self.vmcBridge?.setHandsOff(off)).catch(() => undefined);
-      if (self.handsOffEpoch !== epoch) return;
+      if (self.handsOffEpoch !== epoch) {
+        if (off) await finishHandsOffPause();
+        return;
+      }
       await self.config.update({ handsOff: off });
-      if (self.handsOffEpoch !== epoch) return;
+      if (self.handsOffEpoch !== epoch) {
+        if (off) await finishHandsOffPause();
+        return;
+      }
       await self.tacticalOfficer?.syncGates().catch(() => undefined);
-      if (self.handsOffEpoch !== epoch) return;
+      if (self.handsOffEpoch !== epoch) {
+        if (off) await finishHandsOffPause();
+        return;
+      }
       if (!off) {
         // Her hands given back ("resume hands", from the desktop or the phone) end a takeover too.
         self.takeover.release();
@@ -283,15 +308,17 @@ export async function setDaemonHandsOff(self: DaemonRuntimeHost, off: boolean): 
       self.spatialBinder?.clearCursorPosition();
       self.brain?.interrupt();
       await self.guidedCoach?.stop().catch(() => undefined);
-      if (self.handsOffEpoch !== epoch) return;
+      if (self.handsOffEpoch !== epoch) {
+        await finishHandsOffPause();
+        return;
+      }
       await self.research?.stopAll();
-      if (self.handsOffEpoch !== epoch) return;
+      if (self.handsOffEpoch !== epoch) {
+        await finishHandsOffPause();
+        return;
+      }
       await self.missions?.stopAll();
-      if (self.handsOffEpoch !== epoch) return;
-      await self.board
-        ?.pauseAll('Paused because "Hands off the controls" was enabled.', { byHandsOff: true })
-        .catch(() => undefined);
-      if (workflowKillPromise) await workflowKillPromise;
+      await finishHandsOffPause();
       if (self.handsOffEpoch !== epoch) return;
       await self.workspaceManager?.cleanupAllWorktrees("handsOff").catch(() => undefined);
       if (self.handsOffEpoch !== epoch) return;

@@ -41,6 +41,13 @@ import {
   type SimpleProviderMessage,
 } from "./providers/types.ts";
 
+const READ_ONLY_ACTIONS = new Set(["list", "status", "get", "read", "show"]);
+
+function hasNonEmptyStringField(args: Record<string, unknown>, key: string): boolean {
+  const val = args[key];
+  return typeof val === "string" && val.trim().length > 0;
+}
+
 /**
  * Returns true when a tool call is strictly read-only / observational (never mutates external
  * or filesystem state), so repeating it after a Home Cluster failover drop is always safe.
@@ -50,26 +57,62 @@ export function isReadOnlyClusterToolCall(
   args: Record<string, unknown>,
 ): boolean {
   if (ONLY_LOOKS.has(toolName)) return true;
-  if (toolName === TOOLS_DEF.agenda || toolName === TOOLS_DEF.deckLog) return true;
+  if (toolName === TOOLS_DEF.deckLog) return false;
   const action = typeof args["action"] === "string" ? args["action"].trim().toLowerCase() : "";
-  if (
-    toolName === TOOLS_DEF.reminders ||
-    toolName === TOOLS_DEF.missions ||
-    toolName === TOOLS_DEF.windows
-  ) {
-    return (
-      action === "" ||
-      action === "list" ||
-      action === "status" ||
-      action === "get" ||
-      action === "read" ||
-      action === "show"
-    );
+  if (toolName === TOOLS_DEF.agenda) {
+    return action === "list";
+  }
+  if (toolName === TOOLS_DEF.missions) {
+    if (
+      hasNonEmptyStringField(args, "stop") ||
+      hasNonEmptyStringField(args, "resume") ||
+      hasNonEmptyStringField(args, "pin") ||
+      hasNonEmptyStringField(args, "note") ||
+      args["unpin"] === true
+    ) {
+      return false;
+    }
+    return action === "" || READ_ONLY_ACTIONS.has(action);
+  }
+  if (toolName === TOOLS_DEF.reminders) {
+    if (hasNonEmptyStringField(args, "cancel") || hasNonEmptyStringField(args, "move")) {
+      return false;
+    }
+    return action === "" || READ_ONLY_ACTIONS.has(action);
+  }
+  if (toolName === TOOLS_DEF.windows) {
+    return action === "" || READ_ONLY_ACTIONS.has(action);
   }
   if (toolName === TOOLS_DEF.clipboard) {
     return action === "read" || action === "get";
   }
   return false;
+}
+
+/**
+ * Computes a stable deduplication key for side-effecting tool calls across Home Cluster failover.
+ * For `run_command`, compares strictly by the command text so reworded `why`/`reason` commentary
+ * from the fallback model never causes a side-effecting command to execute twice.
+ */
+export function clusterToolDedupeKey(
+  toolName: string,
+  args: Record<string, unknown>,
+): string {
+  if (toolName === TOOLS_DEF.runCommand) {
+    const command = typeof args["command"] === "string" ? args["command"].trim() : "";
+    if (command) {
+      return `${toolName}:${canonicalJson({ command })}`;
+    }
+  }
+  if ("why" in args || "reason" in args) {
+    const stripped: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(args)) {
+      if (k === "why" || k === "reason") continue;
+      stripped[k] = v;
+    }
+    return `${toolName}:${canonicalJson(stripped)}`;
+  }
+  return `${toolName}:${canonicalJson(args)}`;
 }
 
 /**
@@ -508,12 +551,12 @@ export async function runModelRouterClusterTurn(deps: {
       const priorSideEffectResults = new Map<string, string>();
       for (const t of priorCalls) {
         if (!isReadOnlyClusterToolCall(t.toolName, t.args)) {
-          priorSideEffectResults.set(`${t.toolName}:${canonicalJson(t.args)}`, t.resultText);
+          priorSideEffectResults.set(clusterToolDedupeKey(t.toolName, t.args), t.resultText);
         }
       }
       for (const t of ctx.completedToolCalls) {
         if (!isReadOnlyClusterToolCall(t.toolName, t.args)) {
-          const key = `${t.toolName}:${canonicalJson(t.args)}`;
+          const key = clusterToolDedupeKey(t.toolName, t.args);
           if (!priorSideEffectResults.has(key)) {
             priorSideEffectResults.set(key, "completed before failover");
           }
@@ -521,14 +564,16 @@ export async function runModelRouterClusterTurn(deps: {
       }
       for (const t of ctx.interruptedToolCalls) {
         if (!isReadOnlyClusterToolCall(t.toolName, t.args)) {
-          const key = `${t.toolName}:${canonicalJson(t.args)}`;
+          const key = clusterToolDedupeKey(t.toolName, t.args);
           if (!priorSideEffectResults.has(key)) {
             priorSideEffectResults.set(key, "already dispatched before peer disconnect");
           }
         }
       }
       // Keep every tool available to the local fallback (so e.g. `read_file("b.txt")` works
-      // after `read_file("a.txt")`), and skip ONLY exact tool+args replays of prior side-effecting calls.
+      // after `read_file("a.txt")`), skip exact post-drop replays of prior side-effecting calls,
+      // and clear superseded entries once a new mutating tool runs in between (so e.g.
+      // "run tests -> fix -> run tests again" executes the verification run cleanly).
       const dedupedFallbackTools: ChatSessionModelFunctions | undefined = request.providerTools
         ? (() => {
             if (priorSideEffectResults.size === 0) return request.providerTools;
@@ -542,13 +587,24 @@ export async function runModelRouterClusterTurn(deps: {
                     params && typeof params === "object" && !Array.isArray(params)
                       ? (params as Record<string, unknown>)
                       : {};
-                  if (!isReadOnlyClusterToolCall(name, argsObj)) {
-                    const prev = priorSideEffectResults.get(`${name}:${canonicalJson(argsObj)}`);
+                  const mutating = !isReadOnlyClusterToolCall(name, argsObj);
+                  const key = mutating ? clusterToolDedupeKey(name, argsObj) : "";
+                  if (mutating) {
+                    const prev = priorSideEffectResults.get(key);
                     if (prev !== undefined) {
                       return `[Already executed earlier in this turn — skipped duplicate call] ${prev}`;
                     }
                   }
-                  return fn.handler(params as never);
+                  const out = await fn.handler(params as never);
+                  if (mutating) {
+                    // Another change ran in between: supersede older pre-drop side effects.
+                    priorSideEffectResults.clear();
+                    priorSideEffectResults.set(
+                      key,
+                      typeof out === "string" ? out : JSON.stringify(out ?? ""),
+                    );
+                  }
+                  return out;
                 },
               } as ChatSessionModelFunctions[string];
             }
@@ -565,7 +621,7 @@ export async function runModelRouterClusterTurn(deps: {
           .join("; ");
         continuationMessages.push({
           role: "user",
-          content: `Completed verified tool calls ALREADY executed in earlier steps of this turn (do NOT call them again with the same arguments): ${summary}.`,
+          content: `Completed verified tool calls ALREADY executed in earlier steps of this turn (do NOT immediately repeat the same mutating call without an intervening change): ${summary}.`,
         });
       }
       const localRes = await local.complete({
@@ -580,16 +636,30 @@ export async function runModelRouterClusterTurn(deps: {
         signal: request.signal,
         onTextChunk: request.onTextChunk,
       });
-      localEmittedToolCalls = localRes.toolCalls
-        ? localRes.toolCalls.filter((tc) => {
-            const tcArgs =
-              tc.params && typeof tc.params === "object" && !Array.isArray(tc.params)
-                ? tc.params
-                : {};
-            if (isReadOnlyClusterToolCall(tc.name, tcArgs)) return true;
-            return !priorSideEffectResults.has(`${tc.name}:${canonicalJson(tcArgs)}`);
-          })
-        : [];
+      if (localRes.toolCalls && localRes.toolCalls.length > 0) {
+        const keptCalls: typeof localRes.toolCalls = [];
+        for (const tc of localRes.toolCalls) {
+          const tcArgs =
+            tc.params && typeof tc.params === "object" && !Array.isArray(tc.params)
+              ? tc.params
+              : {};
+          if (isReadOnlyClusterToolCall(tc.name, tcArgs)) {
+            keptCalls.push(tc);
+            continue;
+          }
+          const key = clusterToolDedupeKey(tc.name, tcArgs);
+          if (priorSideEffectResults.has(key)) {
+            continue;
+          }
+          // A new mutating tool call supersedes prior pre-drop side effects for later calls in the batch.
+          priorSideEffectResults.clear();
+          priorSideEffectResults.set(key, "scheduled in local fallback");
+          keptCalls.push(tc);
+        }
+        localEmittedToolCalls = keptCalls;
+      } else {
+        localEmittedToolCalls = [];
+      }
       localFinishReason = localRes.finishReason ?? null;
       localTruncatedByLength =
         localRes.truncatedByLength === true || localRes.finishReason === "length";
