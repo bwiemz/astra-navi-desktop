@@ -290,6 +290,74 @@ export function setHistory(host: SessionManagerHost, items: ChatHistoryItem[]): 
 }
 
 /**
+ * Prepends recovered disk conversation history to the local history store ONLY, without
+ * injecting unconsented earlier exchanges into an active isolated off-machine (cloud or
+ * Home Cluster) session.
+ */
+export function prependRecoveredLocalHistory(
+  host: SessionManagerHost,
+  items: readonly ChatHistoryItem[],
+): void {
+  const cleanSaved = items.filter((item) => item.type !== "system");
+  if (cleanSaved.length === 0) return;
+  const loaded = host.getLoaded();
+  const routedSession = host.getRoutedSession();
+  if (routedSession && !host.isRoutedStale()) {
+    if (host.isRoutedSessionWasIsolated()) {
+      // Off-machine / isolated session: keep recovered history strictly in local historyRef
+      // (and any live on-machine local session), NEVER in the remote/cluster session buffer.
+      host.setHistoryRef([...cleanSaved, ...host.getHistoryRef()]);
+    } else {
+      const system = routedSession.session
+        .getChatHistory()
+        .filter((item) => item.type === "system");
+      const current = routedSession.session
+        .getChatHistory()
+        .filter((item) => item.type !== "system");
+      const next = [...cleanSaved, ...current];
+      host.setHistoryRef(next);
+      routedSession.session.setChatHistory([...system, ...next]);
+    }
+    if (loaded && !loaded.stale) {
+      const loadedSystem = loaded.session
+        .getChatHistory()
+        .filter((item) => item.type === "system");
+      loaded.session.setChatHistory([...loadedSystem, ...host.getHistoryRef()]);
+    }
+    return;
+  }
+  const remoteSession = host.getRemoteSession();
+  if (remoteSession && !host.isRemoteStale()) {
+    if (host.isRemoteSessionWasIsolated()) {
+      host.setHistoryRef([...cleanSaved, ...host.getHistoryRef()]);
+    } else {
+      const system = remoteSession.getChatHistory().filter((item) => item.type === "system");
+      const current = remoteSession.getChatHistory().filter((item) => item.type !== "system");
+      const next = [...cleanSaved, ...current];
+      host.setHistoryRef(next);
+      remoteSession.setChatHistory([...system, ...next]);
+    }
+    if (loaded && !loaded.stale) {
+      const loadedSystem = loaded.session
+        .getChatHistory()
+        .filter((item) => item.type === "system");
+      loaded.session.setChatHistory([...loadedSystem, ...host.getHistoryRef()]);
+    }
+    return;
+  }
+  const currentLocal =
+    loaded && !loaded.stale
+      ? loaded.session.getChatHistory().filter((item) => item.type !== "system")
+      : host.getHistoryRef();
+  const nextLocal = [...cleanSaved, ...currentLocal];
+  host.setHistoryRef(nextLocal);
+  if (loaded && !loaded.stale) {
+    const system = loaded.session.getChatHistory().filter((item) => item.type === "system");
+    loaded.session.setChatHistory([...system, ...nextLocal]);
+  }
+}
+
+/**
  * Returns the active model's per-family reasoning-history rule (e.g. preserve thinking across
  * tool turns for Qwen3.8 / GLM-4.7-Flash; strip prior thoughts before next user turn for Gemma 4
  * except during active tool-call turns).

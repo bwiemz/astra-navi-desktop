@@ -637,7 +637,6 @@ describe("PR22 P1: settings:check-updates IPC uses Ed25519 SignedRuntimeManifest
       checkSignedUpdates: () =>
         checkSignedRuntimeUpdate({
           currentVersion: "1.0.0",
-          manifestUrl: DEFAULT_SIGNED_MANIFEST_URL,
           trustedPublicKeysPem: [publicKeyPem],
           floorStore,
           env: {},

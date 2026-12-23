@@ -659,6 +659,7 @@ export async function syncPostTurnStateHelper(ctx: {
   turnAway: boolean;
   antiCheatLockedNow: boolean;
   readOutsideText: boolean;
+  externalOutsideText?: boolean;
   nonPulseOutsideText: boolean;
   visualTaint: { source: string } | null;
   audioTaint: boolean;
@@ -688,11 +689,17 @@ export async function syncPostTurnStateHelper(ctx: {
     ctx.taintBeforeTurn.outsideText ||
     Boolean(message.outsideText) ||
     visualAfter;
+  const externalOutsideAfter =
+    Boolean(ctx.externalOutsideText) ||
+    Boolean(ctx.taintBeforeTurn.externalOutsideText) ||
+    Boolean(message.outsideText) ||
+    visualAfter;
   const visualSource = ctx.visualTaint?.source ?? ctx.taintBeforeTurn.visualTaintSource;
   if (afterExchanges.length > expectedBefore) {
     while (liveTaints.length < expectedBefore) {
       liveTaints.push({
         outsideText: ctx.taintBeforeTurn.outsideText || outsideAfter,
+        externalOutsideText: Boolean(ctx.taintBeforeTurn.externalOutsideText) || externalOutsideAfter,
         visualTaint: ctx.taintBeforeTurn.visualTaint,
         ...(ctx.taintBeforeTurn.visualTaintSource
           ? { visualTaintSource: ctx.taintBeforeTurn.visualTaintSource }
@@ -702,6 +709,7 @@ export async function syncPostTurnStateHelper(ctx: {
     for (let i = expectedBefore; i < afterExchanges.length; i += 1) {
       liveTaints.push({
         outsideText: outsideAfter,
+        externalOutsideText: externalOutsideAfter,
         visualTaint: visualAfter,
         ...(visualSource ? { visualTaintSource: visualSource } : {}),
       });
@@ -720,6 +728,10 @@ export async function syncPostTurnStateHelper(ctx: {
       if (markAll || isNewest || !prior) {
         return {
           outsideText: outsideAfter || prior?.outsideText === true,
+          externalOutsideText:
+            externalOutsideAfter ||
+            prior?.externalOutsideText === true ||
+            (prior?.outsideText === true && prior?.externalOutsideText === undefined),
           visualTaint: visualAfter || prior?.visualTaint === true,
           ...(visualSource ?? prior?.visualTaintSource
             ? { visualTaintSource: visualSource ?? prior?.visualTaintSource }

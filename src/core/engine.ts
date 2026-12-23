@@ -99,6 +99,7 @@ import {
   instructStaleSession,
   openChatSession,
   prepareHistoryForNextUserTurn,
+  prependRecoveredLocalHistory,
   reasoningHistoryRule,
   setHistory,
   syncHistoryFromActiveSession,
@@ -1220,6 +1221,21 @@ export class LocalEngine {
 
   setHistory(items: ChatHistoryItem[]): void {
     setHistory(this.sessionHost(), items);
+  }
+
+  /** Prepends recovered disk history to local history only (never into an isolated off-machine session). */
+  prependRecoveredLocalHistory(items: readonly ChatHistoryItem[]): boolean {
+    const cleanSaved = items.filter((item) => item.type !== "system");
+    if (cleanSaved.length === 0) return true;
+    const hasIsolatedOffMachine =
+      (this.routedSession !== null && !this.routedStale && this.routedSessionWasIsolated) ||
+      (this.remoteSession !== null && !this.remoteStale && this.remoteSessionWasIsolated);
+    if (hasIsolatedOffMachine) {
+      prependRecoveredLocalHistory(this.sessionHost(), cleanSaved);
+      return true;
+    }
+    this.setHistory([...cleanSaved, ...this.getHistory()]);
+    return true;
   }
 
   /**

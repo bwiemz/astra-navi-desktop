@@ -201,6 +201,8 @@ export interface ErasureCascadeRunView {
   readonly ok: true;
   readonly receipt: ErasureCascadeReceipt;
   readonly verified: boolean;
+  readonly complete: boolean;
+  readonly incompleteSurfaces: readonly string[];
   readonly residualSurfaces: number;
   readonly totalSurfaces: 7;
 }

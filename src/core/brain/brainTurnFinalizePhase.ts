@@ -496,6 +496,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       turnAway: brain.turnAway,
       antiCheatLockedNow: ctx.antiCheatLockedNow,
       readOutsideText: brain.readOutsideText,
+      externalOutsideText: brain.externalOutsideText,
       nonPulseOutsideText: brain.nonPulseOutsideText,
       visualTaint: brain.visualTaint,
       audioTaint: brain.audioTaint,

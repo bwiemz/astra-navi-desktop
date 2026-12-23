@@ -19,6 +19,7 @@ import {
 } from "../../core/keyRecovery.ts";
 import type { LanguageCode } from "../../core/languages.ts";
 import { dataDir, workspaceDir } from "../../core/paths.ts";
+import { clearMixedRestoreWarning } from "../../core/profileBackup.ts";
 import { PASSPHRASE_ENV, type LocalSecretBackendProbe } from "../../core/secrets.ts";
 import type { ConfigRedactionSource } from "../../core/supportBundle.ts";
 import type {
@@ -298,6 +299,10 @@ export function buildSettingsControllerDeps(
     },
     encryptedStore: () => ctx.getDaemon()?.getEncryptedStore() ?? null,
     restoreMixedStateWarning: () => ctx.getDaemon()?.getRestoreMixedStateWarning() ?? null,
+    dismissRestoreMixedStateWarning: async () => {
+      const targetDir = ctx.getDaemon()?.getDataDir() ?? dataDir();
+      await clearMixedRestoreWarning(targetDir);
+    },
     encryptionLockState: () => {
       const err = ctx.getLockedEncryptionError();
       return err
