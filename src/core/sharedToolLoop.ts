@@ -212,12 +212,22 @@ export interface SharedToolExecutionRecord {
   realName: string;
   params: Record<string, unknown>;
   resultText: string;
-  status: "executed" | "unknown" | "error" | "skipped-parallel-limit" | "cancelled";
+  status:
+    | "executed"
+    | "unknown"
+    | "error"
+    | "skipped-parallel-limit"
+    | "skipped-duplicate"
+    | "cancelled";
 }
 
 export interface SharedToolLoopOptions {
   /** Tool definitions available for this turn. */
   functions?: ChatSessionModelFunctions;
+  /** Optional raw user message for this turn used to allow explicitly requested repeat counts. */
+  userPrompt?: string;
+  /** Opt-out escape hatch for specialized tests that intentionally invoke identical calls repeatedly. */
+  disableDuplicateActionGuard?: boolean;
   /** Maximum tool steps before the mandatory tool-free closing wrap-up turn (default: 14). */
   maxToolSteps?: number;
   /** Strict per-turn cap on synthetic recoveries after `StreamingToolParamGuardError` (default: 2). */
@@ -548,6 +558,135 @@ export function formatToolError(error: unknown): string {
 /**
  * Runs the canonical multi-step agentic tool loop shared across every inference backend.
  */
+const REPEAT_WORD_COUNTS: Readonly<Record<string, number>> = {
+  once: 1,
+  one: 1,
+  twice: 2,
+  two: 2,
+  couple: 2,
+  thrice: 3,
+  three: 3,
+  four: 4,
+  five: 5,
+  six: 6,
+  seven: 7,
+  eight: 8,
+  nine: 9,
+  ten: 10,
+};
+
+const MAX_REQUESTED_REPEAT_COUNT = 10;
+
+const SOUND_ACTION_DEDUP_ONLY = new Set([
+  "next",
+  "previous",
+  "prev",
+  "play",
+  "pause",
+  "play_pause",
+  "stop",
+  "mute",
+  "unmute",
+  "now_playing",
+  "get_volume",
+]);
+
+function canonicalizeStableJson(value: unknown): string {
+  if (value === null || value === undefined) return "null";
+  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalizeStableJson(item)).join(",")}]`;
+  }
+  if (typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec)
+      .filter((k) => rec[k] !== undefined)
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeStableJson(rec[k])}`).join(",")}}`;
+  }
+  return JSON.stringify(String(value));
+}
+
+function parseRepeatCountToken(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const clean = raw.trim().toLowerCase();
+  if (!clean) return null;
+  if (/^\d+$/.test(clean)) {
+    const n = Number.parseInt(clean, 10);
+    return Number.isFinite(n) && n >= 1 ? Math.min(MAX_REQUESTED_REPEAT_COUNT, n) : null;
+  }
+  return REPEAT_WORD_COUNTS[clean] ?? null;
+}
+
+/**
+ * Extracts an explicit repeat count requested by the user for an action in a single turn
+ * (e.g. `"skip 3 tracks"`, `"skip two songs"`, `"twice"`, `"3 times"`). Defaults to `1`.
+ */
+export function extractRequestedRepeatCount(
+  userPrompt: string | undefined,
+  toolName: string,
+  params: Record<string, unknown>,
+): number {
+  const prompt = (userPrompt ?? "").trim();
+  if (!prompt) return 1;
+  const lowerTool = toolName.trim().toLowerCase();
+  const actionArg =
+    typeof params["action"] === "string" ? params["action"].trim().toLowerCase() : "";
+
+  if (lowerTool === "sound" && (actionArg === "next" || actionArg === "previous" || actionArg === "prev")) {
+    const skipMatch =
+      /\b(?:skip|jump|advance|forward|back|previous|prev)(?:\s+ahead|\s+back)?\s+(?:a\s+couple\s+of|(\d+|two|three|four|five|six|seven|eight|nine|ten))\s+(?:tracks?|songs?|times?)\b/i.exec(
+        prompt,
+      );
+    if (skipMatch) {
+      if (/\ba\s+couple\s+of\b/i.test(skipMatch[0])) return 2;
+      const parsed = parseRepeatCountToken(skipMatch[1]);
+      if (parsed !== null) return parsed;
+    }
+  }
+
+  const genericRepeatMatch =
+    /\b(?:repeat|do\s+(?:it|that|this))\s+(twice|thrice|(\d+|two|three|four|five|six|seven|eight|nine|ten)\s+times?)\b/i.exec(
+      prompt,
+    ) ??
+    /\b(twice|thrice)\b/i.exec(prompt) ??
+    /\b(\d+|two|three|four|five|six|seven|eight|nine|ten)\s+times\b/i.exec(prompt);
+  if (genericRepeatMatch) {
+    const tok = genericRepeatMatch[2] ?? genericRepeatMatch[1] ?? "";
+    const firstWord = tok.trim().split(/\s+/)[0];
+    const parsed = parseRepeatCountToken(firstWord);
+    if (parsed !== null) return parsed;
+  }
+
+  return 1;
+}
+
+/**
+ * Computes a deterministic per-turn deduplication key for a tool call.
+ * For `sound`, playback actions deduplicate strictly by `action` (ignoring extraneous
+ * stray parameters like `level: 40`), while `set_volume` keys on `(action, level)`.
+ */
+export function buildToolActionDedupKey(
+  toolName: string,
+  params: Record<string, unknown>,
+): string | null {
+  const lowerTool = toolName.trim().toLowerCase();
+  if (!lowerTool) return null;
+  if (lowerTool === "sound") {
+    const actionArg =
+      typeof params["action"] === "string" ? params["action"].trim().toLowerCase() : "";
+    if (SOUND_ACTION_DEDUP_ONLY.has(actionArg)) {
+      return `sound:${actionArg}`;
+    }
+    if (actionArg === "set_volume") {
+      return `sound:set_volume:${canonicalizeStableJson(params["level"] ?? params["volume"] ?? null)}`;
+    }
+  }
+  return `${lowerTool}:${canonicalizeStableJson(params)}`;
+}
+
 export async function runSharedToolLoop(
   options: SharedToolLoopOptions,
 ): Promise<SharedToolLoopResult> {
@@ -579,6 +718,8 @@ export async function runSharedToolLoop(
     options.maxParamGuardRecoveries >= 0
       ? Math.trunc(options.maxParamGuardRecoveries)
       : DEFAULT_MAX_PARAM_GUARD_RECOVERIES;
+  const completedActionCounts = new Map<string, number>();
+  const lastCompletedActionResult = new Map<string, string>();
   const foldTracker = options.contextFolding
     ? (options.contextFolding.tracker ??
       new ContextFoldTracker({
@@ -934,23 +1075,56 @@ export async function runSharedToolLoop(
         resultText = formatUnknownToolError(realName);
         status = "unknown";
       } else {
-        const cwCheck = resolveClosedWorldToolCall(
-          realName,
-          parsedParams,
-          functions as unknown as Record<string, ClosedWorldToolSchema>,
-        );
-        if (!cwCheck.ok) {
-          resultText = `Closed-world resolver rejected call (${cwCheck.code}): ${cwCheck.reason}`;
-          status = "error";
+        const dedupKey =
+          options.disableDuplicateActionGuard === true
+            ? null
+            : buildToolActionDedupKey(realName, parsedParams);
+        const allowedCount =
+          dedupKey !== null
+            ? extractRequestedRepeatCount(options.userPrompt, realName, parsedParams)
+            : 1;
+        const alreadyCompleted =
+          dedupKey !== null ? (completedActionCounts.get(dedupKey) ?? 0) : 0;
+        if (dedupKey !== null && alreadyCompleted >= allowedCount) {
+          const priorSummary = (lastCompletedActionResult.get(dedupKey) ?? "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 200);
+          resultText =
+            `Skipped duplicate action: "${realName}" already succeeded ${alreadyCompleted} time(s) this turn` +
+            `${priorSummary ? ` (prior result: ${priorSummary})` : ""}. ` +
+            "Do not repeat this action again — proceed to the next uncompleted step or finish answering the user.";
+          status = "skipped-duplicate";
         } else {
-          try {
-            const rawResult = await fn.handler(parsedParams as never);
-            resultText =
-              typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? "");
-            status = "executed";
-          } catch (error) {
-            resultText = formatToolError(error);
+          const cwCheck = resolveClosedWorldToolCall(
+            realName,
+            parsedParams,
+            functions as unknown as Record<string, ClosedWorldToolSchema>,
+          );
+          if (!cwCheck.ok) {
+            resultText = `Closed-world resolver rejected call (${cwCheck.code}): ${cwCheck.reason}`;
             status = "error";
+          } else {
+            try {
+              const rawResult = await fn.handler(parsedParams as never);
+              resultText =
+                typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? "");
+              status = "executed";
+              if (
+                dedupKey !== null &&
+                !isDeclinedOrRefusedToolResult(resultText) &&
+                !isDeclinedOrFailedToolExecution({
+                  resultText,
+                  status,
+                })
+              ) {
+                completedActionCounts.set(dedupKey, alreadyCompleted + 1);
+                lastCompletedActionResult.set(dedupKey, resultText);
+              }
+            } catch (error) {
+              resultText = formatToolError(error);
+              status = "error";
+            }
           }
         }
       }

@@ -25,6 +25,7 @@ import {
 import type { Tier1SentinelPlane } from "./sentinelPlane.ts";
 import { ToolSequenceGuard } from "./riskRules/sequenceGuard.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { verifySurfaceActionClaimsSync } from "./unifiedActionVerification.ts";
 import { runExecuteDelegatedTool } from "./talkerReasoner/delegatedExecution.ts";
 import {
   AUDIO_TAINT_SAFE_LOCAL_READ_TOOLS,
@@ -1184,6 +1185,25 @@ export class TalkerReasonerOrchestrator {
         cautionNotice: "System-1 claimed completion without a verified OutcomeLedger receipt.",
         telemetry: null,
       };
+    }
+    const turnReceipts = this.utteranceBus.getTurnVerifiedToolReceipts(turnId);
+    if (turnReceipts.length > 0 || containsAffirmativeActionClaim(base.replyText)) {
+      const unified = verifySurfaceActionClaimsSync({
+        surface: "voice",
+        text: base.replyText,
+        receipts: turnReceipts,
+        outcomeLedger: ledger,
+      });
+      if (!unified.verified) {
+        return {
+          guarded: true,
+          replyText: unified.text,
+          originalReplyText: candidateReply,
+          recommendedState: summary.recommendedState,
+          cautionNotice: unified.reason,
+          telemetry: base.telemetry,
+        };
+      }
     }
     const chaperone = evaluateAiChaperoneReply(base.replyText, { requestedMirrorGain: 0 });
     if (chaperone.blocked) {

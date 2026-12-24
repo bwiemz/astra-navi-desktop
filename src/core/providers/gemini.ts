@@ -204,6 +204,7 @@ class GeminiChatSession implements ChatSessionLike {
     try {
       const loopResult = await runSharedToolLoop({
         functions: options.functions,
+        userPrompt: text,
         maxToolSteps: options.maxToolSteps,
         maxParallelFunctionCalls: options.maxParallelFunctionCalls,
         maxTokens: options.maxTokens,

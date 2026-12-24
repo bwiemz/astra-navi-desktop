@@ -712,6 +712,23 @@ export class ReceiptBoundUtteranceBus {
     return integrityOk;
   }
 
+  /** Returns integrity-checked `VerifiedToolReceipt`s recorded for `turnId`. */
+  getTurnVerifiedToolReceipts(turnId: string): VerifiedToolReceipt[] {
+    const st = this.turns.get(turnId);
+    if (!st) return [];
+    return st.receipts.map((r) => {
+      if (verifyReceiptIntegrity(r)) return r.verifiedToolReceipt;
+      if (r.verifiedToolReceipt.postConditionStatus === "verified") {
+        return {
+          ...r.verifiedToolReceipt,
+          callOutcome: "failed",
+          postConditionStatus: "failed",
+        };
+      }
+      return r.verifiedToolReceipt;
+    });
+  }
+
   /** Queues a chunk for streaming dispatch (dropped synchronously if barge-in fires). */
   enqueueChunk(chunk: UtteranceChunkInput): boolean {
     const st = this.ensureTurn(chunk.turnId);

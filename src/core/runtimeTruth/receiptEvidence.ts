@@ -129,6 +129,79 @@ const GIT_COMMIT_CMD_RE = /\bgit\s+(?:-[^\n|;&]*\s+)?commit\b/i;
 
 const GIT_PUSH_CMD_RE = /\bgit\s+(?:-[^\n|;&]*\s+)?push\b/i;
 
+const GIT_BRANCH_SWITCH_CMD_RE =
+  /\bgit\s+(?:-[a-zA-Z-]+\s+)*(?:switch|checkout)(?:\s+(?:-[cCbB]|--create|--detach|--orphan))?\s+([A-Za-z0-9._/-]+)/i;
+
+const MEDIA_CONTROL_CMD_RE =
+  /\b(?:playerctl\s+(?:play-pause|play|pause|stop|next|previous)|mpc\s+(?:play|pause|toggle|stop|next|prev)|osascript\b[^\n]*(?:Music|Spotify|iTunes)[^\n]*(?:playpause|play|pause|stop|next\s+track|previous\s+track))\b/i;
+
+const AUDIO_VOLUME_CMD_RE =
+  /\b(?:pactl\s+set-sink-(?:volume|mute)|wpctl\s+set-(?:volume|mute)|amixer\b[^\n]*\b(?:set|sset|toggle|mute|unmute)\b|pamixer\b[^\n]*(?:--set-volume|--increase|--decrease|-t|--toggle-mute|-m|--mute|-u|--unmute)|osascript\b[^\n]*set\s+volume)\b/i;
+
+const DND_TOGGLE_CMD_RE =
+  /\b(?:dunstctl\s+set-paused|makoctl\s+mode|xfconf-query\b[^\n]*do-not-disturb|gsettings\b[^\n]*show-banners|defaults\s+write\b[^\n]*doNotDisturb|kde-inhibit\b[^\n]*--notifications)\b/i;
+
+const DND_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:dnd|do_not_disturb|focus_mode|quiet_hours)(?:$|[_.:-])/i;
+
+const SYSTEM_SETTING_TOOL_NAME_RE =
+  /(?:^|[_.:-])(?:settings|system_setting|system_settings|dark_mode|light_mode|night_light|bluetooth|wifi|airplane_mode|display_settings)(?:$|[_.:-])/i;
+
+const SOUND_AUDIO_VOLUME_ACTIONS = new Set([
+  "set_volume",
+  "volume",
+  "mute",
+  "unmute",
+  "toggle_mute",
+]);
+
+const SOUND_MEDIA_CONTROL_ACTIONS = new Set([
+  "play",
+  "pause",
+  "play_pause",
+  "stop",
+  "next",
+  "previous",
+  "prev",
+  "skip",
+]);
+
+const REMINDER_CANCEL_ACTIONS = new Set([
+  "cancel",
+  "delete",
+  "remove",
+  "clear",
+  "dismiss",
+  "complete",
+]);
+
+const DND_MUTATING_NOTIFICATION_ACTIONS = new Set([
+  "dnd",
+  "do_not_disturb",
+  "mute",
+  "unmute",
+  "pause",
+  "resume",
+  "enable",
+  "disable",
+  "on",
+  "off",
+  "toggle",
+  "set",
+]);
+
+function extractGitBranchSwitchTarget(cmd: string): string | null {
+  const m = GIT_BRANCH_SWITCH_CMD_RE.exec(cmd);
+  if (!m?.[1]) return null;
+  const candidate = m[1].trim();
+  if (!candidate || candidate === "--" || candidate.startsWith("-")) return null;
+  // Exclude file checkout forms such as `git checkout -- file.ts` or `git checkout HEAD -- file.ts`.
+  const afterCmd = cmd.slice(m.index);
+  if (/\bgit\s+(?:-[a-zA-Z-]+\s+)*checkout\s+--\s+/i.test(afterCmd)) return null;
+  if (/\bgit\s+(?:-[a-zA-Z-]+\s+)*checkout\s+[^\s|;&]+\s+--\s+/i.test(afterCmd)) return null;
+  return normalizeTargetToken(candidate);
+}
+
 const PACKAGE_INSTALL_CMD_RE =
   /\b(?:npm\s+(?:i|install|ci)|pnpm\s+(?:i|install|add)|yarn\s+(?:install|add)|bun\s+(?:i|install|add)|pip3?\s+install|uv\s+(?:pip\s+install|add)|cargo\s+(?:install|add)|apt(?:-get)?\s+install|brew\s+install|dnf\s+install|pacman\s+-S|choco\s+install|winget\s+install)\b/i;
 
@@ -369,7 +442,7 @@ export function classifyReceiptEvidence(
       }
     }
   }
-  for (const key of ["machine", "service", "name", "id", "query", "text", "title", "entry"]) {
+  for (const key of ["machine", "service", "name", "id", "query", "text", "title", "entry", "branch", "ref"]) {
     const val = parsedInput?.[key];
     if (typeof val === "string" && val.trim()) {
       const norm = normalizeTargetToken(val).slice(0, 120);
@@ -421,6 +494,17 @@ export function classifyReceiptEvidence(
       if (PUBLISH_RELEASE_CMD_RE.test(cmd)) kinds.add("publish_release");
       if (GIT_COMMIT_CMD_RE.test(cmd)) kinds.add("git_commit");
       if (GIT_PUSH_CMD_RE.test(cmd)) kinds.add("git_push");
+      const switchedBranch = extractGitBranchSwitchTarget(cmd);
+      if (switchedBranch) {
+        kinds.add("git_branch_switch");
+        targets.add(switchedBranch);
+      }
+      if (MEDIA_CONTROL_CMD_RE.test(cmd)) kinds.add("media_control");
+      if (AUDIO_VOLUME_CMD_RE.test(cmd)) kinds.add("audio_volume");
+      if (DND_TOGGLE_CMD_RE.test(cmd)) {
+        kinds.add("dnd_toggle");
+        kinds.add("system_setting");
+      }
       if (PACKAGE_INSTALL_CMD_RE.test(cmd)) kinds.add("package_install");
       if (PACKAGE_UNINSTALL_CMD_RE.test(cmd)) kinds.add("package_uninstall");
       if (FORM_SUBMIT_CMD_RE.test(cmd)) kinds.add("form_submit");
@@ -434,6 +518,25 @@ export function classifyReceiptEvidence(
   } else if (FILE_READ_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("file_read");
     kinds.add("read_only");
+  } else if (lowerTool === "sound") {
+    // Classify strictly by `actionArg` — NEVER infer `audio_volume` from extraneous `level` args!
+    if (actionArg === "get_volume" || actionArg === "now_playing") {
+      kinds.add("read_only");
+    } else if (SOUND_AUDIO_VOLUME_ACTIONS.has(actionArg)) {
+      kinds.add("audio_volume");
+    } else if (SOUND_MEDIA_CONTROL_ACTIONS.has(actionArg)) {
+      kinds.add("media_control");
+    } else {
+      kinds.add("other");
+    }
+  } else if (lowerTool === "notifications" && DND_MUTATING_NOTIFICATION_ACTIONS.has(actionArg)) {
+    kinds.add("dnd_toggle");
+    kinds.add("system_setting");
+  } else if (DND_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("dnd_toggle");
+    kinds.add("system_setting");
+  } else if (SYSTEM_SETTING_TOOL_NAME_RE.test(lowerTool)) {
+    kinds.add("system_setting");
   } else if (READ_ONLY_TOOLS.has(lowerTool) || READ_ONLY_MCP_TOOL_RE.test(lowerTool)) {
     kinds.add("read_only");
   } else if (
@@ -441,7 +544,6 @@ export function classifyReceiptEvidence(
     (lowerTool === "reminders" && (actionArg === "" || actionArg === "list")) ||
     (lowerTool === "phone" && actionArg === "list") ||
     (lowerTool === "windows" && actionArg === "list") ||
-    (lowerTool === "sound" && (actionArg === "get_volume" || actionArg === "now_playing")) ||
     (lowerTool === "clipboard" && actionArg === "read")
   ) {
     kinds.add("read_only");
@@ -458,9 +560,16 @@ export function classifyReceiptEvidence(
     lowerTool === "agenda" ||
     CALENDAR_TOOL_NAME_RE.test(lowerTool)
   ) {
-    kinds.add("reminder_create");
-    if (lowerTool === "agenda" || CALENDAR_TOOL_NAME_RE.test(lowerTool)) {
-      kinds.add("calendar_write");
+    if (
+      (lowerTool === "reminders" || lowerTool === "set_reminder" || lowerTool === "agenda") &&
+      REMINDER_CANCEL_ACTIONS.has(actionArg)
+    ) {
+      kinds.add("reminder_cancel");
+    } else {
+      kinds.add("reminder_create");
+      if (lowerTool === "agenda" || CALENDAR_TOOL_NAME_RE.test(lowerTool)) {
+        kinds.add("calendar_write");
+      }
     }
   } else if (lowerTool === "remember" || lowerTool === "deck_log") {
     kinds.add("note_save");

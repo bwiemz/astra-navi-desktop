@@ -1,14 +1,21 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, readdirSync, readlinkSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   DurableDagNodeState,
+  DurableHtnApprovalPreview,
   DurableHtnMissionView,
   DurableHtnNodeView,
   DurableHtnStorageView,
   DurableMissionState,
 } from "../shared/v83DurableHtnIpc.ts";
+import { scrubCredentialTokens } from "./credentialScrub.ts";
+import {
+  applySurgicalEditToText,
+  computeSurgicalDiffSummary,
+  type SurgicalFileEdit,
+} from "./missionSurgicalEdits.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "./tapProofTickets.ts";
 import {
@@ -90,7 +97,7 @@ export class DurableHtnError extends Error {
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS envelope_keys (id TEXT PRIMARY KEY, public_key_spki_b64 TEXT NOT NULL, private_key_pkcs8_b64 TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS missions (mission_id TEXT PRIMARY KEY, title TEXT NOT NULL, goal TEXT NOT NULL, state TEXT NOT NULL, envelope_json TEXT NOT NULL, envelope_pubkey_b64 TEXT NOT NULL, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, elapsed_virtual_ms INTEGER NOT NULL DEFAULT 0, tokens_used INTEGER NOT NULL DEFAULT 0, lan_calls_used INTEGER NOT NULL DEFAULT 0, replan_count INTEGER NOT NULL DEFAULT 0, halt_reason TEXT, violation_detail TEXT);
-CREATE TABLE IF NOT EXISTS dag_nodes (mission_id TEXT NOT NULL, node_id TEXT NOT NULL, seq INTEGER NOT NULL, title TEXT NOT NULL, capability TEXT NOT NULL, depends_on_json TEXT NOT NULL, estimated_duration_ms INTEGER NOT NULL, state TEXT NOT NULL, retries INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL, irreversible_gate INTEGER NOT NULL DEFAULT 0, approval_status TEXT NOT NULL DEFAULT 'none', approval_reason TEXT, scoped_inputs_json TEXT NOT NULL, last_error_hash TEXT, last_output_summary TEXT, started_at_ms INTEGER, finished_at_ms INTEGER, PRIMARY KEY (mission_id, node_id));
+CREATE TABLE IF NOT EXISTS dag_nodes (mission_id TEXT NOT NULL, node_id TEXT NOT NULL, seq INTEGER NOT NULL, title TEXT NOT NULL, capability TEXT NOT NULL, depends_on_json TEXT NOT NULL, estimated_duration_ms INTEGER NOT NULL, state TEXT NOT NULL, retries INTEGER NOT NULL DEFAULT 0, max_retries INTEGER NOT NULL, irreversible_gate INTEGER NOT NULL DEFAULT 0, approval_status TEXT NOT NULL DEFAULT 'none', approval_reason TEXT, approval_preview_json TEXT, scoped_inputs_json TEXT NOT NULL, last_error_hash TEXT, last_output_summary TEXT, started_at_ms INTEGER, finished_at_ms INTEGER, PRIMARY KEY (mission_id, node_id));
 CREATE TABLE IF NOT EXISTS node_checkpoints (checkpoint_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, node_id TEXT NOT NULL, attempt INTEGER NOT NULL, status TEXT NOT NULL, action_hash TEXT, error_hash TEXT, workspace_fingerprint TEXT NOT NULL, summary TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS idempotency_keys (idempotency_key TEXT PRIMARY KEY, mission_id TEXT NOT NULL, node_id TEXT NOT NULL, effect_kind TEXT NOT NULL, target TEXT NOT NULL, payload_sha256 TEXT NOT NULL, state TEXT NOT NULL, result_json TEXT, committed_at_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS side_effect_ledger (ledger_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, node_id TEXT NOT NULL, idempotency_key TEXT, effect_kind TEXT NOT NULL, target TEXT NOT NULL, reversible INTEGER NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
@@ -356,11 +363,172 @@ interface DagNodeRow {
   irreversible_gate: number;
   approval_status: "none" | "pending" | "approved" | "rejected";
   approval_reason: string | null;
+  approval_preview_json?: string | null;
   scoped_inputs_json: string;
   last_error_hash: string | null;
   last_output_summary: string | null;
   started_at_ms: number | null;
   finished_at_ms: number | null;
+}
+
+function ensureDagNodesPreviewColumn(db: DatabaseSync): void {
+  try {
+    db.exec("ALTER TABLE dag_nodes ADD COLUMN approval_preview_json TEXT;");
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/duplicate column name/i.test(msg)) throw err;
+  }
+}
+
+function buildNodeApprovalPreview(
+  envelope: SignedMissionEnvelope,
+  scopedInputs: Readonly<Record<string, unknown>>,
+): DurableHtnApprovalPreview {
+  const allowedRoot = envelope.payload.allowedWriteRoots[0];
+  const targetPaths: string[] = [];
+  const diffSections: string[] = [];
+  const summaryParts: string[] = [];
+  const warnings: string[] = [];
+
+  let command: string | undefined;
+  let args: string[] | undefined;
+  let cwd: string | undefined;
+  let exactCommandLine: string | undefined;
+
+  const cmdSpec =
+    scopedInputs["commandSpec"] && typeof scopedInputs["commandSpec"] === "object" && !Array.isArray(scopedInputs["commandSpec"])
+      ? (scopedInputs["commandSpec"] as Record<string, unknown>)
+      : scopedInputs["testCommand"] && typeof scopedInputs["testCommand"] === "object" && !Array.isArray(scopedInputs["testCommand"])
+        ? (scopedInputs["testCommand"] as Record<string, unknown>)
+        : null;
+  if (cmdSpec && typeof cmdSpec["command"] === "string" && cmdSpec["command"].trim()) {
+    command = scrubCredentialTokens(cmdSpec["command"].trim());
+    const rawArgs = Array.isArray(cmdSpec["args"])
+      ? cmdSpec["args"].filter((a): a is string => typeof a === "string")
+      : [];
+    args = rawArgs.map((a) => scrubCredentialTokens(a));
+    if (typeof cmdSpec["cwd"] === "string" && cmdSpec["cwd"].trim()) {
+      cwd = scrubCredentialTokens(cmdSpec["cwd"].trim());
+    }
+    exactCommandLine = args.length > 0 ? `${command} ${args.join(" ")}` : command;
+  } else if (typeof scopedInputs["command"] === "string" && scopedInputs["command"].trim()) {
+    const rawCmd = scopedInputs["command"].trim();
+    command = scrubCredentialTokens(rawCmd);
+    if (typeof scopedInputs["cwd"] === "string" && scopedInputs["cwd"].trim()) {
+      cwd = scrubCredentialTokens(scopedInputs["cwd"].trim());
+    }
+    exactCommandLine = command;
+  } else if (typeof scopedInputs["script"] === "string" && scopedInputs["script"].trim()) {
+    command = "script";
+    exactCommandLine = scrubCredentialTokens(scopedInputs["script"].trim().slice(0, 600));
+  }
+
+  const readExistingIfAllowed = (candidatePath: string): { resolved: string; text: string | null } | null => {
+    const resolved = allowedRoot ? resolve(allowedRoot, candidatePath) : resolve(candidatePath);
+    const bounds = checkPathWithinMissionEnvelope(envelope, resolved);
+    if (!bounds.allowed) {
+      warnings.push(`Preview skipped out-of-envelope path: ${candidatePath}`);
+      return null;
+    }
+    if (!existsSync(resolved)) return { resolved, text: null };
+    try {
+      return { resolved, text: readFileSync(resolved, "utf8") };
+    } catch {
+      return { resolved, text: null };
+    }
+  };
+
+  const edits = scopedInputs["edits"];
+  if (Array.isArray(edits)) {
+    for (const rawEdit of edits) {
+      if (!rawEdit || typeof rawEdit !== "object" || Array.isArray(rawEdit)) continue;
+      const rec = rawEdit as Record<string, unknown>;
+      const rel =
+        typeof rec["relativePath"] === "string"
+          ? rec["relativePath"].trim()
+          : typeof rec["path"] === "string"
+            ? rec["path"].trim()
+            : "";
+      if (!rel) continue;
+      targetPaths.push(rel);
+      const existing = readExistingIfAllowed(rel);
+      if (!existing) continue;
+      const op = typeof rec["op"] === "string" ? rec["op"] : "write";
+      if (op === "delete") {
+        const diff = computeSurgicalDiffSummary(existing.text ?? "", "", rel);
+        diffSections.push(scrubCredentialTokens(diff.unifiedDiff));
+        summaryParts.push(`${rel}: delete file`);
+        continue;
+      }
+      if (op === "write" && typeof rec["content"] === "string") {
+        const diff = computeSurgicalDiffSummary(existing.text, rec["content"], rel);
+        diffSections.push(scrubCredentialTokens(diff.unifiedDiff));
+        summaryParts.push(`${rel}: ${diff.changedLineNumbers.length} line(s) changed`);
+        continue;
+      }
+      if (op === "replace_text" || op === "append") {
+        const editObj = rawEdit as unknown as SurgicalFileEdit;
+        const dry = applySurgicalEditToText(existing.text, { ...editObj, relativePath: rel });
+        if (dry.ok) {
+          const diff = computeSurgicalDiffSummary(existing.text, dry.nextContent, rel);
+          diffSections.push(scrubCredentialTokens(diff.unifiedDiff));
+          summaryParts.push(`${rel}: ${diff.changedLineNumbers.length} line(s) changed`);
+        } else {
+          warnings.push(dry.error);
+        }
+        continue;
+      }
+      if (op === "extract_report") {
+        summaryParts.push(`${rel}: extract report from prior step/source`);
+      }
+    }
+  }
+
+  if (
+    diffSections.length === 0 &&
+    typeof scopedInputs["targetPath"] === "string" &&
+    scopedInputs["targetPath"].trim() &&
+    typeof scopedInputs["content"] === "string"
+  ) {
+    const rel = scopedInputs["targetPath"].trim();
+    targetPaths.push(rel);
+    const existing = readExistingIfAllowed(rel);
+    if (existing) {
+      const diff = computeSurgicalDiffSummary(existing.text, scopedInputs["content"], rel);
+      diffSections.push(scrubCredentialTokens(diff.unifiedDiff));
+      summaryParts.push(`${rel}: ${diff.changedLineNumbers.length} line(s) changed`);
+    }
+  }
+
+  const hasCmd = Boolean(exactCommandLine);
+  const hasFiles = targetPaths.length > 0 || diffSections.length > 0;
+  const kind: DurableHtnApprovalPreview["kind"] =
+    hasCmd && hasFiles ? "mixed" : hasCmd ? "command" : "file_edit";
+
+  return {
+    kind,
+    targetPaths: [...new Set(targetPaths)],
+    ...(command !== undefined ? { command } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(exactCommandLine !== undefined ? { exactCommandLine } : {}),
+    ...(diffSections.length > 0 ? { unifiedDiff: diffSections.join("\n\n").slice(0, 8_000) } : {}),
+    ...(summaryParts.length > 0 ? { diffSummary: summaryParts.join("; ") } : {}),
+    ...(warnings.length > 0 ? { warning: warnings.join(" | ").slice(0, 400) } : {}),
+  };
+}
+
+function parseApprovalPreviewJson(raw: string | null | undefined): DurableHtnApprovalPreview | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as DurableHtnApprovalPreview;
+    if (parsed && typeof parsed === "object" && Array.isArray(parsed.targetPaths)) {
+      return parsed;
+    }
+  } catch {
+    // Ignore corrupt preview JSON cleanly.
+  }
+  return null;
 }
 
 const TERMINAL_STATES = new Set<DurableMissionState>([
@@ -596,6 +764,7 @@ export class DurableHtnEngine {
       db.deserialize(new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength));
       db.exec("PRAGMA journal_mode = WAL;");
       db.exec(SCHEMA_SQL);
+      ensureDagNodesPreviewColumn(db);
       return db;
     } finally {
       plain.fill(0);
@@ -610,6 +779,7 @@ export class DurableHtnEngine {
       db.exec("PRAGMA journal_mode = WAL;");
     }
     db.exec(SCHEMA_SQL);
+    ensureDagNodesPreviewColumn(db);
     this.releaseLockedCaches();
     this.db = db;
     this.loaded = true;
@@ -852,8 +1022,10 @@ export class DurableHtnEngine {
         nextNode.capability === "CodeAct")
     ) {
       const at = this.now();
-      db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ? WHERE mission_id = ? AND node_id = ?").run(
+      const preview = buildNodeApprovalPreview(envelope, parsedNodeScopedInputs);
+      db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ?, approval_preview_json = ? WHERE mission_id = ? AND node_id = ?").run(
         `Mission goal includes restriction(s) that could not be enforced automatically (${missionConstraints.unparsedNegativeClauses.join("; ")}). Confirm "${nextNode.title}" before executing.`,
+        JSON.stringify(preview),
         missionId,
         nextNode.node_id,
       );
@@ -864,8 +1036,10 @@ export class DurableHtnEngine {
 
     if (envelope.payload.irreversibilitySuspendGates && nextNode.irreversible_gate === 1 && nextNode.approval_status !== "approved") {
       const at = this.now();
-      db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ? WHERE mission_id = ? AND node_id = ?").run(
+      const preview = buildNodeApprovalPreview(envelope, parsedNodeScopedInputs);
+      db.prepare("UPDATE dag_nodes SET state = 'awaiting_approval', approval_status = 'pending', approval_reason = ?, approval_preview_json = ? WHERE mission_id = ? AND node_id = ?").run(
         `Action "${nextNode.title}" parked in AWAITING_USER_APPROVAL strictly before execution.`,
+        JSON.stringify(preview),
         missionId,
         nextNode.node_id,
       );
@@ -1481,20 +1655,26 @@ export class DurableHtnEngine {
     } catch {
       signatureVerified = false;
     }
-    const nodes: DurableHtnNodeView[] = this.loadNodes(missionId).map((n) => ({
-      nodeId: n.node_id,
-      seq: n.seq,
-      title: n.title,
-      capability: n.capability,
-      estimatedDurationMs: n.estimated_duration_ms,
-      state: n.state,
-      retries: n.retries,
-      maxRetries: n.max_retries,
-      irreversibleGate: n.irreversible_gate === 1,
-      approvalStatus: n.approval_status,
-      lastOutputSummary: n.last_output_summary,
-    }));
-    const pendingGate = nodes.find((n) => n.state === "awaiting_approval")?.nodeId ?? null;
+    const nodes: DurableHtnNodeView[] = this.loadNodes(missionId).map((n) => {
+      const approvalPreview = parseApprovalPreviewJson(n.approval_preview_json);
+      return {
+        nodeId: n.node_id,
+        seq: n.seq,
+        title: n.title,
+        capability: n.capability,
+        estimatedDurationMs: n.estimated_duration_ms,
+        state: n.state,
+        retries: n.retries,
+        maxRetries: n.max_retries,
+        irreversibleGate: n.irreversible_gate === 1,
+        approvalStatus: n.approval_status,
+        lastOutputSummary: n.last_output_summary,
+        ...(approvalPreview ? { approvalPreview } : {}),
+      };
+    });
+    const pendingGateNode = nodes.find((n) => n.state === "awaiting_approval") ?? null;
+    const pendingGate = pendingGateNode?.nodeId ?? null;
+    const pendingApprovalPreview = pendingGateNode?.approvalPreview ?? null;
     const keyCount = Number((db.prepare("SELECT COUNT(*) AS n FROM idempotency_keys WHERE mission_id = ?").get(missionId) as { n: number })?.n ?? 0);
     const ledgerCount = Number((db.prepare("SELECT COUNT(*) AS n FROM side_effect_ledger WHERE mission_id = ?").get(missionId) as { n: number })?.n ?? 0);
     const loopCount = nodes.filter((n) => n.state === "loop_halted" || n.state === "replan_replaced").length;
@@ -1524,6 +1704,7 @@ export class DurableHtnEngine {
       },
       nodes,
       pendingApprovalNodeId: pendingGate,
+      ...(pendingApprovalPreview ? { pendingApprovalPreview } : {}),
       idempotencyKeyCount: keyCount,
       sideEffectLedgerCount: ledgerCount,
       loopBreakerTriggerCount: loopCount,

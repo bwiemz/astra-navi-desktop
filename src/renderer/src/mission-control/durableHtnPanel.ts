@@ -248,6 +248,62 @@ export function renderDurableHtnPanel(
         );
       }
 
+      if (m.state === "AWAITING_USER_APPROVAL" && m.pendingApprovalPreview) {
+        const preview = m.pendingApprovalPreview;
+        const previewBox = el("div", "step-item");
+        previewBox.id = `dhtn-approval-preview-${m.missionId}`;
+        previewBox.appendChild(
+          el(
+            "strong",
+            "",
+            preview.kind === "command"
+              ? "Proposed command before execution"
+              : preview.kind === "file_edit"
+                ? "Proposed file changes before execution"
+                : "Proposed command and file changes before execution",
+          ),
+        );
+        if (preview.targetPaths.length > 0) {
+          previewBox.appendChild(
+            el("div", "muted", `Targets: ${preview.targetPaths.join(", ")}`),
+          );
+        }
+        if (preview.cwd) {
+          previewBox.appendChild(el("div", "muted", `Working directory: ${preview.cwd}`));
+        }
+        if (preview.exactCommandLine) {
+          const cmdPre = el("pre", "muted", preview.exactCommandLine);
+          cmdPre.id = `dhtn-approval-cmd-${m.missionId}`;
+          previewBox.appendChild(cmdPre);
+        }
+        if (preview.diffSummary) {
+          previewBox.appendChild(el("div", "muted", preview.diffSummary));
+        }
+        if (preview.unifiedDiff) {
+          const diffWrap = el("pre", "muted");
+          diffWrap.id = `dhtn-approval-diff-${m.missionId}`;
+          for (const line of preview.unifiedDiff.split("\n")) {
+            const lineDiv = el(
+              "div",
+              line.startsWith("+") && !line.startsWith("+++")
+                ? "diff-line diff-add"
+                : line.startsWith("-") && !line.startsWith("---")
+                  ? "diff-line diff-del"
+                  : line.startsWith("@@")
+                    ? "diff-line diff-hunk"
+                    : "diff-line",
+              line === "" ? " " : line,
+            );
+            diffWrap.appendChild(lineDiv);
+          }
+          previewBox.appendChild(diffWrap);
+        }
+        if (preview.warning) {
+          previewBox.appendChild(el("div", "muted", preview.warning));
+        }
+        mCard.appendChild(previewBox);
+      }
+
       const mBtns = el("div", "btn-row");
       if (actions && (m.state === "READY" || m.state === "RUNNING")) {
         const stepBtn = el("button", "btn-primary", "Step Next Leaf Node");
