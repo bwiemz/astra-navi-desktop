@@ -20,7 +20,12 @@ import {
 } from "./missionConstraints.ts";
 import {
   applySurgicalEditToText,
+  computeSurgicalDiffSummary,
+  extractValuesFromSourceText,
+  isPlaceholderReportContent,
   parseSurgicalEditFromClause,
+  type ExtractReportResult,
+  type SurgicalDiffSummary,
   type SurgicalFileEdit,
 } from "./missionSurgicalEdits.ts";
 
@@ -39,17 +44,23 @@ export {
   checkDeleteAgainstConstraints,
   checkFileMutationAgainstConstraints,
   checkNetworkAgainstConstraints,
+  computeSurgicalDiffSummary,
   detectOutOfWorkspacePathAttempt,
   extractMissionConstraints,
+  extractValuesFromSourceText,
   hasAnyNegativeConstraint,
+  isPlaceholderReportContent,
   type ConstraintCheckResult,
+  type ExtractReportResult,
   type MissionNegativeConstraints,
+  type SurgicalDiffSummary,
   type SurgicalFileEdit,
 };
 
 export type GoalVerificationKind =
   | "receipt_verified"
   | "file_exists"
+  | "content_diff_verified"
   | "exit_code_zero"
   | "http_2xx";
 
@@ -681,12 +692,20 @@ export function decomposeNaturalLanguageGoal(
             : edit.op === "replace_line"
               ? `Edit line ${edit.lineNumber} of ${edit.relativePath}`
               : edit.op === "replace_text"
-                ? `Replace text in ${edit.relativePath}`
-                : `Write ${edit.relativePath}`;
+                ? edit.lineRange
+                  ? `Replace text on lines ${edit.lineRange[0]}-${edit.lineRange[1]} of ${edit.relativePath}`
+                  : edit.lineNumber !== undefined
+                    ? `Replace text on line ${edit.lineNumber} of ${edit.relativePath}`
+                    : `Replace text in ${edit.relativePath}`
+                : edit.op === "extract_report"
+                  ? edit.sourcePath
+                    ? `Extract report ${edit.relativePath} from ${edit.sourcePath}`
+                    : `Write report ${edit.relativePath}`
+                  : `Write ${edit.relativePath}`;
         detectedIntents.push(`file_${edit.op}:${edit.relativePath}`);
         const editNodeId = pushNode(
           {
-            nodeId: `node-${stepIndex}-${edit.op === "write" ? "write-file" : "edit-file"}`,
+            nodeId: `node-${stepIndex}-${edit.op === "write" || edit.op === "extract_report" ? "write-file" : "edit-file"}`,
             title: actionLabel,
             capability: "CodeAct",
             estimatedDurationMs: 6 * 60_000,
@@ -696,13 +715,13 @@ export function decomposeNaturalLanguageGoal(
               phase: "implement_cow",
               artifactPath: edit.relativePath,
               edits: [edit],
-              verificationKind: "file_exists",
+              verificationKind: "content_diff_verified",
             },
           },
           {
-            kind: "file_exists",
+            kind: "content_diff_verified",
             target: edit.relativePath,
-            description: `File "${edit.relativePath}" is updated inside allowedWriteRoots after explicit approval.`,
+            description: `File "${edit.relativePath}" matches expected content, diff scope, and SHA-256 hash inside allowedWriteRoots after explicit approval.`,
           },
         );
         stepIndex += 1;
@@ -710,7 +729,7 @@ export function decomposeNaturalLanguageGoal(
         pushNode(
           {
             nodeId: `node-${stepIndex}-verify-file`,
-            title: `Verify ${edit.relativePath} on disk`,
+            title: `Verify ${edit.relativePath} content & diff`,
             capability: "ui_verify",
             dependsOn: [editNodeId],
             estimatedDurationMs: 2 * 60_000,
@@ -718,13 +737,15 @@ export function decomposeNaturalLanguageGoal(
               goal: goalSnippet,
               phase: "verify_artifact",
               artifactPath: edit.relativePath,
-              verificationKind: "file_exists",
+              sourceEditNodeId: editNodeId,
+              edits: [edit],
+              verificationKind: "content_diff_verified",
             },
           },
           {
-            kind: "file_exists",
+            kind: "content_diff_verified",
             target: edit.relativePath,
-            description: `Independent read-only verification confirms "${edit.relativePath}" exists and is non-empty.`,
+            description: `Independent read-only verification confirms "${edit.relativePath}" matches post-edit SHA-256, expected diff scope, and required content (no stale or placeholder bytes).`,
           },
         );
         lastMentionedFiles = [edit.relativePath];

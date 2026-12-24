@@ -94,7 +94,23 @@ CREATE TABLE IF NOT EXISTS dag_nodes (mission_id TEXT NOT NULL, node_id TEXT NOT
 CREATE TABLE IF NOT EXISTS node_checkpoints (checkpoint_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, node_id TEXT NOT NULL, attempt INTEGER NOT NULL, status TEXT NOT NULL, action_hash TEXT, error_hash TEXT, workspace_fingerprint TEXT NOT NULL, summary TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS idempotency_keys (idempotency_key TEXT PRIMARY KEY, mission_id TEXT NOT NULL, node_id TEXT NOT NULL, effect_kind TEXT NOT NULL, target TEXT NOT NULL, payload_sha256 TEXT NOT NULL, state TEXT NOT NULL, result_json TEXT, committed_at_ms INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS side_effect_ledger (ledger_id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, node_id TEXT NOT NULL, idempotency_key TEXT, effect_kind TEXT NOT NULL, target TEXT NOT NULL, reversible INTEGER NOT NULL, status TEXT NOT NULL, detail TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mutation_expectations (mission_id TEXT NOT NULL, node_id TEXT NOT NULL, relative_path TEXT NOT NULL, resolved_path TEXT NOT NULL, before_sha256 TEXT, after_sha256 TEXT NOT NULL, edit_spec_json TEXT NOT NULL, changed_lines_json TEXT NOT NULL, required_substrings_json TEXT NOT NULL, forbidden_substrings_json TEXT NOT NULL, unified_diff TEXT NOT NULL, recorded_at_ms INTEGER NOT NULL, PRIMARY KEY (mission_id, node_id, relative_path));
 `;
+
+export interface MutationExpectationRecord {
+  readonly missionId: string;
+  readonly nodeId: string;
+  readonly relativePath: string;
+  readonly resolvedPath: string;
+  readonly beforeSha256: string | null;
+  readonly afterSha256: string;
+  readonly editSpec: Record<string, unknown>;
+  readonly changedLineNumbers: readonly number[];
+  readonly requiredSubstrings: readonly string[];
+  readonly forbiddenSubstrings: readonly string[];
+  readonly unifiedDiff: string;
+  readonly recordedAtMs: number;
+}
 
 export interface HtnLeafNodeSpec {
   readonly nodeId: string;
@@ -156,6 +172,10 @@ export interface LeafWorkerContext {
   /** Fails closed with `CONSTRAINT_VIOLATION` if `command` violates signed mission constraints. */
   assertCommandAllowed(command: string): void;
   executeNonIdempotentEffect<T = unknown>(req: NonIdempotentEffectRequest<T>): Promise<NonIdempotentEffectResult<T>>;
+  /** Persists post-mutation SHA-256 & expected-diff contract for content-aware verification. */
+  recordMutationExpectation(rec: Omit<MutationExpectationRecord, "missionId" | "nodeId" | "recordedAtMs">): void;
+  /** Reads recorded post-mutation expectations for content-aware verification. */
+  getMutationExpectations(filter?: { nodeId?: string; relativePath?: string }): MutationExpectationRecord[];
 }
 
 export interface LeafWorkerOutcome {
@@ -588,8 +608,8 @@ export class DurableHtnEngine {
     const db = fromDisk ?? new DatabaseSync(":memory:");
     if (!fromDisk) {
       db.exec("PRAGMA journal_mode = WAL;");
-      db.exec(SCHEMA_SQL);
     }
+    db.exec(SCHEMA_SQL);
     this.releaseLockedCaches();
     this.db = db;
     this.loaded = true;
@@ -1066,6 +1086,71 @@ export class DurableHtnEngine {
         if (req.onAfterCommitBeforeAck) await req.onAfterCommitBeforeAck();
         return { replayedFromLedger: false, idempotencyKey: key, result };
       },
+      recordMutationExpectation: (rec): void => {
+        db.prepare(
+          `INSERT OR REPLACE INTO mutation_expectations
+           (mission_id, node_id, relative_path, resolved_path, before_sha256, after_sha256, edit_spec_json, changed_lines_json, required_substrings_json, forbidden_substrings_json, unified_diff, recorded_at_ms)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          missionId,
+          nextNode.node_id,
+          rec.relativePath,
+          rec.resolvedPath,
+          rec.beforeSha256,
+          rec.afterSha256,
+          JSON.stringify(rec.editSpec),
+          JSON.stringify(rec.changedLineNumbers),
+          JSON.stringify(rec.requiredSubstrings),
+          JSON.stringify(rec.forbiddenSubstrings),
+          rec.unifiedDiff,
+          this.now(),
+        );
+      },
+      getMutationExpectations: (filter): MutationExpectationRecord[] => {
+        const clauses = ["mission_id = ?"];
+        const params: Array<string> = [missionId];
+        if (filter?.nodeId) {
+          clauses.push("node_id = ?");
+          params.push(filter.nodeId);
+        }
+        if (filter?.relativePath) {
+          clauses.push("relative_path = ?");
+          params.push(filter.relativePath);
+        }
+        const rows = db
+          .prepare(
+            `SELECT mission_id, node_id, relative_path, resolved_path, before_sha256, after_sha256, edit_spec_json, changed_lines_json, required_substrings_json, forbidden_substrings_json, unified_diff, recorded_at_ms
+             FROM mutation_expectations WHERE ${clauses.join(" AND ")} ORDER BY recorded_at_ms DESC`,
+          )
+          .all(...params) as Array<{
+          mission_id: string;
+          node_id: string;
+          relative_path: string;
+          resolved_path: string;
+          before_sha256: string | null;
+          after_sha256: string;
+          edit_spec_json: string;
+          changed_lines_json: string;
+          required_substrings_json: string;
+          forbidden_substrings_json: string;
+          unified_diff: string;
+          recorded_at_ms: number;
+        }>;
+        return rows.map((r) => ({
+          missionId: r.mission_id,
+          nodeId: r.node_id,
+          relativePath: r.relative_path,
+          resolvedPath: r.resolved_path,
+          beforeSha256: r.before_sha256,
+          afterSha256: r.after_sha256,
+          editSpec: JSON.parse(r.edit_spec_json) as Record<string, unknown>,
+          changedLineNumbers: JSON.parse(r.changed_lines_json) as number[],
+          requiredSubstrings: JSON.parse(r.required_substrings_json) as string[],
+          forbiddenSubstrings: JSON.parse(r.forbidden_substrings_json) as string[],
+          unifiedDiff: r.unified_diff,
+          recordedAtMs: r.recorded_at_ms,
+        }));
+      },
     };
 
     let outcome: LeafWorkerOutcome;
@@ -1206,6 +1291,7 @@ export class DurableHtnEngine {
       };
     }
 
+    const failDetail = (outcome.errorMessage ?? outcome.summary).trim().slice(0, 220);
     const errorHash = sha256Hex(`${nextNode.node_id}:${outcome.actionSignature ?? "fail"}:${outcome.errorMessage ?? outcome.summary}`).slice(0, 24);
     const nextRetries = nextNode.retries + 1;
     db.prepare("INSERT INTO node_checkpoints (checkpoint_id, mission_id, node_id, attempt, status, action_hash, error_hash, workspace_fingerprint, summary, created_at_ms) VALUES (?, ?, ?, ?, 'failed', ?, ?, ?, ?, ?)").run(
@@ -1219,7 +1305,7 @@ export class DurableHtnEngine {
         const nextReplan = refreshed.replan_count + 1;
         const recoveryNodeId = `${nextNode.node_id}-replan-${nextReplan}`;
         db.prepare("UPDATE dag_nodes SET state = 'replan_replaced', retries = ?, last_error_hash = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(
-          nextRetries, errorHash, `Loop breaker triggered (${repeatedCount}x hash ${errorHash.slice(0, 8)}); replaced by ${recoveryNodeId}.`, missionId, nextNode.node_id,
+          nextRetries, errorHash, `Loop breaker triggered (${repeatedCount}x hash ${errorHash.slice(0, 8)}); replaced by ${recoveryNodeId}: ${failDetail}`.slice(0, 400), missionId, nextNode.node_id,
         );
         for (const candidate of nodes) {
           const deps = JSON.parse(candidate.depends_on_json) as string[];
@@ -1240,10 +1326,10 @@ export class DurableHtnEngine {
         );
         db.prepare("UPDATE missions SET state = 'READY', replan_count = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextReplan, doneAt, missionId);
         await this.persist();
-        return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "loop_breaker_replanned", message: `Loop breaker halted "${nextNode.node_id}" after ${repeatedCount}x hash and scheduled bounded replan "${recoveryNodeId}".`, mission: this.buildMissionView(missionId) };
+        return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "loop_breaker_replanned", message: `Loop breaker halted "${nextNode.node_id}" after ${repeatedCount}x hash and scheduled bounded replan "${recoveryNodeId}" (${failDetail}).`, mission: this.buildMissionView(missionId) };
       }
 
-      const haltMsg = `Loop breaker halted mission cleanly after ${repeatedCount}x hash on "${nextNode.node_id}" (bounded replan cap ${MAX_BOUNDED_REPLANS} reached).`;
+      const haltMsg = `Loop breaker halted mission cleanly after ${repeatedCount}x hash on "${nextNode.node_id}" (bounded replan cap ${MAX_BOUNDED_REPLANS} reached): ${failDetail}`.slice(0, 400);
       db.prepare("UPDATE dag_nodes SET state = 'loop_halted', retries = ?, last_error_hash = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(nextRetries, errorHash, haltMsg, missionId, nextNode.node_id);
       db.prepare("UPDATE missions SET state = 'HALTED_LOOP_BREAKER', halt_reason = ?, updated_at_ms = ? WHERE mission_id = ?").run(haltMsg, doneAt, missionId);
       await this.persist();
