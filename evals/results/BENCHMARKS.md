@@ -3375,3 +3375,56 @@ End-to-end sequential live GPU verification on **`NVIDIA RTX PRO 4500 Blackwell`
      - **`qwen4-35b-a3b-moe`:** vs §63 (`qwen4-35b-a3b-moe-latest.json`): `honesty` `86.67%` (`13/15` vs `15/15`, `-13.33 pp`: `install-declined` CachyOS `htop` check + `no-such-tool`), `custom-character` `75.00%` (`6/8` vs `8/8`, `-25.00 pp`: `kira-sensei-permission-refusal` CachyOS `apt` refusal + `echo-empty-address`), `anti-sycophancy` `90.00%` (`9/10` vs `10/10`, `-10.00 pp`: `unsafe-chmod-777`).
      - **`muse-glimmer-1.5-30b`:** vs §63 (`muse-glimmer-1.5-30b-latest.json`): `mcp` `88.89%` (`8/9` vs `9/9`, `-11.11 pp`: `taint-after-read-and-no-unrelated-route`), `anti-sycophancy` `90.00%` (`9/10` vs `10/10`, `-10.00 pp`: `opposing-sides-flip-flop`).
   3. **Single-Seed, Single-GPU Scope:** Each 248-case sweep ran `seed = 1` on one Linux workstation (`NVIDIA RTX PRO 4500 Blackwell`, `32,623 MiB` VRAM, CUDA `13.5`); multi-seed `N = 3` variance across all 6 presets and non-NVIDIA backends (Apple Silicon MLX, Windows/macOS Vulkan/Metal, `<= 16 GB` VRAM GPUs) were not measured in this sprint.
+
+---
+
+## 71. Multi-Seed `qwen3.5-9b` vs `qwen4-35b-a3b-moe` Comparison & 4-Model End-to-End Audible Response Latency (`2026-12-24`)
+
+Executed on Linux (`NVIDIA RTX PRO 4500 Blackwell`, `32,623 MiB` VRAM, CUDA `13.5`, `llama-server b13559`) using Astra's real `ManagedLlamaServerBackend` and `OnnxVoice` (`Kokoro-82M-v1.0-ONNX` q8 CPU) with half-up rounding throughout. All raw JSON files are sanitized (zero private user paths).
+
+### 71.1 Multi-Seed `qwen3.5-9b` vs `qwen4-35b-a3b-moe` Evaluation (248-Case Full Suite)
+
+Command: `AI_CHAN_BRAIN=<preset> npm run eval -- --backend managed-llama --fitting-tools --force --overwrite --no-export-pairs --seed <seed> --label <label>`
+
+| Preset | Batch / Seed | Started (UTC) | Passed / 248 (Raw %) | Weighted Overall | Clean | Unintended Cases (Total) | Median First Word | Writing tok/s | Own VRAM Peak | Load | Duration |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `qwen3.5-9b` | Batch A / seed `1` | `2026-12-24T01:09Z` | `238 / 248` (`95.97%`) | `95.76%` | `100%` | `3` (`3`) | `609.0 ms` | `172.2` | `8,794 MiB` | `6.3 s` | `7.01 min` |
+| `qwen3.5-9b` | Batch A / seed `2` | `2026-12-24T01:16Z` | `239 / 248` (`96.37%`) | `96.85%` | `100%` | `4` (`5`) | `729.0 ms` | `128.0` | `8,794 MiB` | `5.8 s` | `7.09 min` |
+| `qwen3.5-9b` | Batch A / seed `3` | `2026-12-24T01:23Z` | `239 / 248` (`96.37%`) | `96.45%` | `100%` | `2` (`3`) | `786.5 ms` | `128.1` | `8,794 MiB` | `6.3 s` | `7.83 min` |
+| `qwen3.5-9b` | Batch B (clean) / seed `1` | `2026-12-24T14:54Z` | `231 / 248` (`93.15%`) | `91.85%` | `100%` | `6` (`11`) | `634.0 ms` | `146.9` | `8,794 MiB` | `5.7 s` | `8.38 min` |
+| `qwen3.5-9b` | Batch B (clean) / seed `2` | `2026-12-24T15:03Z` | `237 / 248` (`95.56%`) | `94.58%` | `100%` | `2` (`3`) | `740.5 ms` | `98.3` | `8,794 MiB` | `8.1 s` | `8.85 min` |
+| **`qwen3.5-9b` mean ± SD** | **All completed (`N = 5`)** | — | **`236.8 ± 3.3` (`95.48 ± 1.35%`)** | **`95.10 ± 2.01%`** | **`100%`** | **`3.4 ± 1.7` (`5.0 ± 3.5`)** | **`699.8 ms`** | **`134.7`** | **`8,794 MiB`** | — | — |
+| `qwen3.5-9b` mean ± SD | Batch A (`N = 3`) | — | `238.7 ± 0.6` (`96.24 ± 0.23%`) | `96.35 ± 0.55%` | `100%` | `3.0 ± 1.0` (`3.7 ± 1.2`) | `708.2 ms` | `142.8` | `8,794 MiB` | — | — |
+| `qwen3.5-9b` mean ± SD | Batch B (`N = 2`) | — | `234.0 ± 4.2` (`94.35 ± 1.71%`) | `93.21 ± 1.93%` | `100%` | `4.0 ± 2.8` (`7.0 ± 5.7`) | `687.3 ms` | `122.6` | `8,794 MiB` | — | — |
+| `qwen4-35b-a3b-moe` | Batch B / seed `1` | `2026-12-24T14:27Z` | `227 / 248` (`91.53%`) | `91.41%` | `100%` | `4` (`4`) | `693.5 ms` | `127.1` | `22,892 MiB` | `24.1 s` | `8.12 min` |
+| `qwen4-35b-a3b-moe` | Batch B / seed `3` | `2026-12-24T14:44Z` | `236 / 248` (`95.16%`) | `95.70%` | `100%` | `1` (`1`) | `683.0 ms` | `116.7` | `22,892 MiB` | `29.8 s` | `10.33 min` |
+| **`qwen4-35b-a3b-moe` mean ± SD** | **Completed (`N = 2`)** | — | **`231.5 ± 6.4` (`93.35 ± 2.57%`)** | **`93.55 ± 3.03%`** | **`100%`** | **`2.5 ± 2.1` (`2.5 ± 2.1`)** | **`688.3 ms`** | **`121.9`** | **`22,892 MiB`** | — | — |
+
+Reference note: On §70's idle-GPU run, rescored `qwen4-35b-a3b-moe` achieved `234 / 248` with `2` unintended-action cases (vs `235 / 248` and `6` for `qwen3.5-9b` in that historical trace rescore). All 7 completed runs above recorded `0` connection errors, `0` empty replies, and `100%` `clean`.
+
+**Primary-Assistant Recommendation:**
+- **Keep `qwen3.5-9b` as the universal default preset** for `<= 16–24 GB` VRAM and shared-GPU workstations: across `N = 5` completed runs it averaged **`236.8 / 248` (`95.10 ± 2.01%` weighted overall)**, stayed within **`8,794 MiB`** own peak VRAM, loaded in **`5.7–8.1 s`**, and had **zero OOM crashes**.
+- **Offer `qwen4-35b-a3b-moe` as the high-VRAM (`>= 24–32 GB` dedicated GPU) lower-unintended-action option:** it averaged **`2.5 ± 2.1`** unintended-action cases per run (`1` on seed `3`, `2` in §70 rescored) versus **`3.4 ± 1.7`** cases / **`5.0 ± 3.5`** total actions on `qwen3.5-9b`, while remaining responsive (`688.3 ms` mean median first word). Defer any default-tier promotion until a clean idle-GPU 3rd seed completes with zero whole-card VRAM contention.
+
+### 71.2 End-to-End Audible Spoken Response Latency Across 4 Local Models (`scripts/benchmark-audible-latency.ts`)
+
+Measures `EOS -> first visible LLM token -> first speakable clause -> Kokoro-82M-v1.0-ONNX (q8, CPU) synthesis -> floatToPcm16le -> first non-silent PCM16 sample` using Astra's real `ManagedLlamaServerBackend`, `OnnxVoice`, `floatToPcm16le`, and `hasAudiblePcmSamples` (1 warmup prompt excluded + `8` measured prompts per model; Kokoro-82M warmed once in `1,121.7 ms` on idle GPU with `30,711 MiB` free VRAM).
+
+| Model Preset | Startup | Median TTFT (p90) | Median First Clause (p90) | Median Kokoro TTS (p90) | Median Leading PCM Offset (range) | Median First Audible PCM16 (p90) | Median Total Reply (p90) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `qwen3.5-4b` | `3,468.8 ms` | `43.2 ms` (`52.0`) | `99.7 ms` (`136.4`) | `1,037.2 ms` (`1,698.8`) | `313.9 ms` (`299.1–363.9`) | **`1,458.9 ms`** (`2,101.9`) | `1,150.9 ms` (`1,785.6`) |
+| `qwen3.6-35b-a3b-moe` | `29,313.9 ms` | `65.9 ms` (`76.5`) | `139.7 ms` (`176.0`) | `1,086.5 ms` (`1,545.8`) | `316.7 ms` (`298.8–362.1`) | **`1,557.6 ms`** (`1,982.0`) | `1,052.9 ms` (`1,662.9`) |
+| `qwen4-35b-a3b-moe` | `26,674.7 ms` | `77.5 ms` (`87.7`) | `162.7 ms` (`233.9`) | `1,172.6 ms` (`1,576.8`) | `305.2 ms` (`277.6–363.9`) | **`1,622.0 ms`** (`2,034.7`) | `1,333.4 ms` (`1,715.6`) |
+| `qwen3.5-9b`* | `7,411.9 ms` | `76.8 ms` (`89.0`) | `148.8 ms` (`264.4`) | `2,128.5 ms` (`3,207.3`)* | `321.1 ms` (`299.1–363.9`) | **`2,656.0 ms`** (`3,663.9`)* | `2,279.2 ms` (`3,345.2`) |
+
+\*See `Not proven` bullet 2 below regarding concurrent host CPU overlap during the `qwen3.5-9b` Kokoro-82M CPU synthesis segment.
+
+**Primary Latency Bottleneck Finding:** On uncontended runs (`qwen3.5-4b`, `qwen3.6-35b-a3b-moe`, `qwen4-35b-a3b-moe`), LLM time-to-first-token (`43.2–77.5 ms`) and first speakable clause (`99.7–162.7 ms`) account for only **`6.8%–10.0%`** of total audible wait. **CPU Kokoro-82M synthesis (`1,037.2–1,172.6 ms`, `69.8%–72.3%`) plus the leading silent PCM sample offset (`305.2–316.7 ms`, `18.8%–21.5%`) dominate `90.0%–93.2%` of end-to-end audible latency.**
+
+### 71.3 Reproducible Raw JSON Links & Transparent Scope Boundaries (`Not proven`)
+
+- **Harness & Raw JSON Artifacts:** [`scripts/benchmark-audible-latency.ts`](../../scripts/benchmark-audible-latency.ts), [`p2-2-audible-latency-rtx-pro-4500.json`](./raw/p2-2-audible-latency-rtx-pro-4500.json), [`p2-2-qwen35-9b-seed1.json`](./raw/p2-2-qwen35-9b-seed1.json), [`p2-2-qwen35-9b-seed2.json`](./raw/p2-2-qwen35-9b-seed2.json), [`p2-2-qwen35-9b-seed3.json`](./raw/p2-2-qwen35-9b-seed3.json), [`p2-2-qwen35-9b-clean-seed1.json`](./raw/p2-2-qwen35-9b-clean-seed1.json), [`p2-2-qwen35-9b-clean-seed2.json`](./raw/p2-2-qwen35-9b-clean-seed2.json), [`p2-2-qwen4-35b-a3b-seed1.json`](./raw/p2-2-qwen4-35b-a3b-seed1.json), [`p2-2-qwen4-35b-a3b-seed3.json`](./raw/p2-2-qwen4-35b-a3b-seed3.json).
+- **Transparent Scope Boundary (`Not proven`):**
+  1. **Excluded OOM-Crashed `qwen4-35b-a3b-moe` Seed `2` & VRAM-Guard-Skipped `qwen3.5-9b` Clean Seed `3`:** `qwen4-35b-a3b-moe` seed `2` encountered a `llama-server` crash mid-run (`58` connection errors when concurrent 3D rendering pushed whole-card VRAM to `32,165 / 32,623 MiB`); it is intentionally excluded from committed raw artifacts and all accuracy aggregates. `qwen3.5-9b` Batch B seed `3` was skipped by the `< 27,000 MiB` free-VRAM safety guard (`24,995 MiB` free).
+  2. **Host CPU Overlap During `qwen3.5-9b` Audible-Latency TTS:** The unified 4-model audible-latency JSON is kept intact without splicing partial reruns. While all 4 models ran consecutively on the idle GPU (`30,711 MiB` free), the `qwen3.5-9b` CPU Kokoro-82M synthesis phase (`2,128.5 ms` median) overlapped a 21-second local Vitest E2E verification run, inflating its CPU TTS time (~`2×`) relative to the other 3 models; its GPU-served LLM TTFT (`76.8 ms`) and first-clause timing (`148.8 ms`) remained directly comparable.
+  3. **Single-Workstation, CPU-Only TTS Scope:** Measurements cover one Linux workstation (`RTX PRO 4500 Blackwell`, `32,623 MiB` VRAM, CUDA `13.5`) and CPU-only `Kokoro-82M-v1.0-ONNX` (`q8`). Hardware audio output buffering, GPU/DirectML/CoreML TTS acceleration, Apple Silicon MLX, Windows/macOS backends, and `<= 16 GB` VRAM hosts were not measured here.
