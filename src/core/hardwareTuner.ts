@@ -79,6 +79,7 @@ export interface MoeCpuOffloadPlan {
 export interface HardwareProfile {
   gpuName: string | null;
   totalVramBytes: number;
+  usedVramBytes?: number;
   freeVramBytes: number;
   systemRamBytes: number;
   cpuThreads: number;
@@ -1219,6 +1220,7 @@ export function recommendHardwareTier(
 export function parseNvidiaSmiProfile(output: string): {
   gpuName: string | null;
   totalVramBytes: number;
+  usedVramBytes?: number;
   freeVramBytes: number;
   memoryBandwidthGbps?: number;
   pcieBandwidthGbps?: number;
@@ -1260,6 +1262,62 @@ export function parseNvidiaSmiProfile(output: string): {
   return {
     gpuName: bestName,
     totalVramBytes: Math.round(bestTotalMb * MIB),
+    freeVramBytes: Math.round(bestFreeMb * MIB),
+    ...(bestMemBw !== undefined ? { memoryBandwidthGbps: bestMemBw } : {}),
+    ...(bestPcieBw !== undefined ? { pcieBandwidthGbps: bestPcieBw } : {}),
+  };
+}
+
+/** Parses `nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free[,clocks.max.memory,pcie.link.gen.max,pcie.link.width.max]`. */
+export function parseNvidiaSmiProfileWithUsed(output: string): {
+  gpuName: string | null;
+  totalVramBytes: number;
+  usedVramBytes?: number;
+  freeVramBytes: number;
+  memoryBandwidthGbps?: number;
+  pcieBandwidthGbps?: number;
+} {
+  let bestName: string | null = null;
+  let bestTotalMb = 0;
+  let bestUsedMb: number | undefined;
+  let bestFreeMb = 0;
+  let bestMemBw: number | undefined;
+  let bestPcieBw: number | undefined;
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(",").map((part) => part.trim());
+    if (parts.length < 4) return parseNvidiaSmiProfile(output);
+    const totalMb = Number(parts[1]);
+    const usedMb = Number(parts[2]);
+    const freeMb = Number(parts[3]);
+    if (!Number.isFinite(totalMb) || totalMb <= 0) continue;
+    if (totalMb > bestTotalMb) {
+      bestName = parts[0] || null;
+      bestTotalMb = totalMb;
+      bestUsedMb =
+        Number.isFinite(usedMb) && usedMb >= 0 ? Math.min(totalMb, usedMb) : undefined;
+      bestFreeMb = Number.isFinite(freeMb) && freeMb >= 0 ? Math.min(totalMb, freeMb) : 0;
+
+      const memClockMhz = Number(parts[4]);
+      const pcieGen = Number(parts[5]);
+      const pcieWidth = Number(parts[6]);
+      if (Number.isFinite(memClockMhz) && memClockMhz > 0) {
+        const busBytes = totalMb >= 49_152 ? 48 : totalMb >= 20_480 ? 32 : 24;
+        bestMemBw = Number(((memClockMhz * 2 * busBytes) / 1000).toFixed(1));
+      }
+      if (Number.isFinite(pcieGen) && Number.isFinite(pcieWidth) && pcieGen > 0 && pcieWidth > 0) {
+        const perLane = pcieGen >= 5 ? 3.938 : pcieGen === 4 ? 1.969 : 0.985;
+        bestPcieBw = Number((perLane * pcieWidth).toFixed(1));
+      }
+    }
+  }
+  const MIB = 1024 * 1024;
+  return {
+    gpuName: bestName,
+    totalVramBytes: Math.round(bestTotalMb * MIB),
+    ...(bestUsedMb !== undefined ? { usedVramBytes: Math.round(bestUsedMb * MIB) } : {}),
     freeVramBytes: Math.round(bestFreeMb * MIB),
     ...(bestMemBw !== undefined ? { memoryBandwidthGbps: bestMemBw } : {}),
     ...(bestPcieBw !== undefined ? { pcieBandwidthGbps: bestPcieBw } : {}),
@@ -1334,25 +1392,33 @@ export async function probeLocalHardware(options?: {
       : await execFileAsync(
           smi,
           [
-            "--query-gpu=name,memory.total,memory.free,clocks.max.memory,pcie.link.gen.max,pcie.link.width.max",
+            "--query-gpu=name,memory.total,memory.used,memory.free,clocks.max.memory,pcie.link.gen.max,pcie.link.width.max",
             "--format=csv,noheader,nounits",
           ],
           { timeout: 4_000, encoding: "utf8" },
         )
-          .then((res) => parseNvidiaSmiProfile(res.stdout))
+          .then((res) => parseNvidiaSmiProfileWithUsed(res.stdout))
           .catch(() => null);
 
-  let gpu: ReturnType<typeof parseNvidiaSmiProfile> =
+  let gpu: ReturnType<typeof parseNvidiaSmiProfileWithUsed> =
     queryWithBw ??
     (smi === null
       ? noCard
       : await execFileAsync(
           smi,
-          ["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+          ["--query-gpu=name,memory.total,memory.used,memory.free", "--format=csv,noheader,nounits"],
           { timeout: 4_000, encoding: "utf8" },
         )
-          .then((res) => parseNvidiaSmiProfile(res.stdout))
-          .catch((): ReturnType<typeof parseNvidiaSmiProfile> => noCard));
+          .then((res) => parseNvidiaSmiProfileWithUsed(res.stdout))
+          .catch(() =>
+            execFileAsync(
+              smi,
+              ["--query-gpu=name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+              { timeout: 4_000, encoding: "utf8" },
+            )
+              .then((res) => parseNvidiaSmiProfile(res.stdout))
+              .catch((): ReturnType<typeof parseNvidiaSmiProfile> => noCard),
+          ));
 
   let gpuVendor: GpuVendor = gpu.totalVramBytes > 0 ? "nvidia" : "unknown";
   let vramSource: HardwareProfile["vramSource"] = gpu.totalVramBytes > 0 ? "nvml" : "unknown";
@@ -1365,6 +1431,7 @@ export async function probeLocalHardware(options?: {
       gpu = {
         gpuName: drmCard.gpuName,
         totalVramBytes: drmCard.totalVramBytes,
+        usedVramBytes: drmCard.usedVramBytes,
         freeVramBytes: drmCard.freeVramBytes,
         ...(drmCard.pcieBandwidthGbps !== undefined
           ? { pcieBandwidthGbps: drmCard.pcieBandwidthGbps }

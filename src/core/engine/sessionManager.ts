@@ -66,6 +66,7 @@ export interface SessionManagerHost {
   isDisposed(): boolean;
   getLoaded(): Loaded | null;
   getLastTotalVramBytes(): number | null;
+  getLastFreeVramBytes?(): number | null;
   getHistoryRef(): ChatHistoryItem[];
   setHistoryRef(items: ChatHistoryItem[]): void;
   getRoutedSession(): RoutedSessionState | null;
@@ -494,6 +495,7 @@ export function buildLlamaServerLaunchPlan(
   };
 
   const lastTotalVramBytes = host.getLastTotalVramBytes();
+  const lastFreeVramBytes = host.getLastFreeVramBytes?.() ?? null;
   const resolved = resolveBrain(
     options.choice,
     options.modelsDir,
@@ -503,7 +505,7 @@ export function buildLlamaServerLaunchPlan(
   const effectiveProfile: HardwareProfile = profile ?? {
     gpuName: null,
     totalVramBytes: lastTotalVramBytes ?? 0,
-    freeVramBytes: lastTotalVramBytes ?? 0,
+    freeVramBytes: lastFreeVramBytes ?? lastTotalVramBytes ?? 0,
     systemRamBytes: 16 * GIB,
     cpuThreads: options.processorOnly?.threads ?? 4,
     activeGameOrRender: false,

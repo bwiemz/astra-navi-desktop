@@ -182,7 +182,7 @@ export function renderWorkbenchHomeClusterPanel(
   );
   if (g.vramTotalMb > 0) {
     localCard.append(
-      gauge("hc-local-gpu-vram", "Local VRAM free", g.vramFreeMb, g.vramTotalMb, g.vramTotalMb * 0.9, `${g.vramFreeMb} / ${g.vramTotalMb} MB`),
+      gauge("hc-local-gpu-vram", "Local VRAM free", g.vramFreeMb, g.vramTotalMb, g.vramTotalMb * 0.9, `${g.vramFreeMb} / ${g.vramTotalMb} MiB`),
     );
   }
   localCard.append(
@@ -285,7 +285,7 @@ export function renderWorkbenchHomeClusterPanel(
           n.vramFreeMb ?? 0,
           n.vramTotalMb,
           n.vramTotalMb * 0.9,
-          `${n.vramFreeMb ?? 0} / ${n.vramTotalMb} MB`,
+          `${n.vramFreeMb ?? 0} / ${n.vramTotalMb} MiB`,
         ),
       );
     }

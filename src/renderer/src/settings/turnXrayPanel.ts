@@ -506,7 +506,9 @@ export function mountTurnXrayPanel(
     if (snap) {
       diag = {
         ...diag,
-        vramUsedMb: Math.round(snap.allocatedVramBytes / (1024 * 1024)),
+        vramUsedMb: Math.round(
+          (snap.usedVramBytes ?? snap.allocatedVramBytes) / (1024 * 1024),
+        ),
         vramTotalMb: Math.round(snap.totalVramBytes / (1024 * 1024)),
         cpuRamUsedMb: Math.round(snap.allocatedRamBytes / (1024 * 1024)),
         cpuRamCapMb: Math.round(snap.cpuRamCapBytes / (1024 * 1024)),

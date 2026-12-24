@@ -173,6 +173,8 @@ export interface ResourceGovernorSnapshotView {
   tier: VramBudgetTierIdView;
   profile: VramTierBudgetProfileView;
   totalVramBytes: number;
+  usedVramBytes?: number;
+  freeVramBytes?: number;
   allocatedVramBytes: number;
   systemRamBytes: number;
   cpuRamCapBytes: number;

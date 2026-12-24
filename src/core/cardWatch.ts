@@ -400,45 +400,73 @@ export async function readLinuxDrmVram(options?: {
   return cards[0] ?? null;
 }
 
+/** Parses `nvidia-smi --query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu` CSV output. */
+export function parseNvidiaSmiVramOutput(stdout: string): GpuVramSnapshot | null {
+  let best: GpuVramSnapshot | null = null;
+  const MIB = 1024 * 1024;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.split(",").map((part) => part.trim());
+    if (parts.length < 3) continue;
+    const hasExplicitUsed = parts.length >= 5;
+    const totalMb = Number(parts[1]);
+    const explicitUsedMb = hasExplicitUsed ? Number(parts[2]) : Number.NaN;
+    const freeMb = Number(hasExplicitUsed ? parts[3] : parts[2]);
+    if (!Number.isFinite(totalMb) || totalMb <= 0) continue;
+    const totalVramBytes = Math.round(totalMb * MIB);
+    const freeVramBytes = Math.max(
+      0,
+      Math.min(totalVramBytes, Math.round((Number.isFinite(freeMb) ? freeMb : 0) * MIB)),
+    );
+    const usedVramBytes =
+      Number.isFinite(explicitUsedMb) && explicitUsedMb >= 0
+        ? Math.max(0, Math.min(totalVramBytes, Math.round(explicitUsedMb * MIB)))
+        : Math.max(0, totalVramBytes - freeVramBytes);
+    const util = hasExplicitUsed
+      ? Number(parts[4])
+      : parts.length >= 4
+        ? Number(parts[3])
+        : Number.NaN;
+    if (!best || totalVramBytes > best.totalVramBytes) {
+      best = {
+        gpuName: parts[0] || null,
+        totalVramBytes,
+        freeVramBytes,
+        usedVramBytes,
+        utilizationPercent: Number.isFinite(util) && util >= 0 ? util : null,
+        vendor: "nvidia",
+        source: "nvml",
+      };
+    }
+  }
+  return best;
+}
+
+const NVIDIA_SMI_VRAM_ARGS = [
+  "--query-gpu=name,memory.total,memory.used,memory.free,utilization.gpu",
+  "--format=csv,noheader,nounits",
+] as const;
+
 async function queryNvidiaSmiVram(
   command: string | null = nvidiaSmiProgram(),
+  runNvidiaSmi?: (args: readonly string[]) => Promise<string | null>,
 ): Promise<GpuVramSnapshot | null> {
+  if (runNvidiaSmi) {
+    try {
+      const stdout = await runNvidiaSmi(NVIDIA_SMI_VRAM_ARGS);
+      return stdout === null ? null : parseNvidiaSmiVramOutput(stdout);
+    } catch {
+      return null;
+    }
+  }
   if (command === null) return null;
   try {
-    const { stdout } = await run(
-      command,
-      ["--query-gpu=name,memory.total,memory.free,utilization.gpu", "--format=csv,noheader,nounits"],
-      { timeout: 4000, windowsHide: true },
-    );
-    let best: GpuVramSnapshot | null = null;
-    const MIB = 1024 * 1024;
-    for (const rawLine of stdout.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const parts = line.split(",").map((part) => part.trim());
-      if (parts.length < 3) continue;
-      const totalMb = Number(parts[1]);
-      const freeMb = Number(parts[2]);
-      if (!Number.isFinite(totalMb) || totalMb <= 0) continue;
-      const totalVramBytes = Math.round(totalMb * MIB);
-      const freeVramBytes = Math.max(
-        0,
-        Math.min(totalVramBytes, Math.round((Number.isFinite(freeMb) ? freeMb : 0) * MIB)),
-      );
-      const util = parts.length >= 4 ? Number(parts[3]) : Number.NaN;
-      if (!best || totalVramBytes > best.totalVramBytes) {
-        best = {
-          gpuName: parts[0] || null,
-          totalVramBytes,
-          freeVramBytes,
-          usedVramBytes: Math.max(0, totalVramBytes - freeVramBytes),
-          utilizationPercent: Number.isFinite(util) && util >= 0 ? util : null,
-          vendor: "nvidia",
-          source: "nvml",
-        };
-      }
-    }
-    return best;
+    const { stdout } = await run(command, [...NVIDIA_SMI_VRAM_ARGS], {
+      timeout: 4000,
+      windowsHide: true,
+    });
+    return parseNvidiaSmiVramOutput(stdout);
   } catch {
     return null;
   }
@@ -450,10 +478,11 @@ async function queryNvidiaSmiVram(
  */
 export async function readLinuxGpuVram(options?: {
   nvidiaSmiCommand?: string;
+  runNvidiaSmi?: (args: readonly string[]) => Promise<string | null>;
   drmRoot?: string;
 }): Promise<GpuVramSnapshot | null> {
   const [nv, drm] = await Promise.all([
-    queryNvidiaSmiVram(options?.nvidiaSmiCommand ?? nvidiaSmiProgram()),
+    queryNvidiaSmiVram(options?.nvidiaSmiCommand ?? nvidiaSmiProgram(), options?.runNvidiaSmi),
     readLinuxDrmVram({ drmRoot: options?.drmRoot }),
   ]);
   if (nv && drm) {

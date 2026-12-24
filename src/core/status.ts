@@ -3,6 +3,7 @@ import { readdir, readFile, statfs } from "node:fs/promises";
 import { cpus, homedir, loadavg, totalmem, uptime } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { readLinuxGpuVram } from "./cardWatch.ts";
 import { nvidiaSmiProgram } from "./windowsPrograms.ts";
 
 const run = promisify(execFile);
@@ -92,9 +93,24 @@ async function disk(mount: string): Promise<ShipStatus["disks"][number] | null> 
 }
 
 async function gpu(): Promise<ShipStatus["gpu"]> {
-  // No nvidia-smi that can be named by its full path: the card's line is left out.
+  // No nvidia-smi that can be named by its full path: fall back to Linux DRM sysfs (AMD/Intel).
   const smi = nvidiaSmiProgram();
-  if (smi === null) return null;
+  if (smi === null) {
+    if (process.platform === "linux") {
+      const snap = await readLinuxGpuVram();
+      if (snap && snap.totalVramBytes > 0) {
+        const MIB = 1024 * 1024;
+        return {
+          name: snap.gpuName ?? `${snap.vendor.toUpperCase()} GPU`,
+          usedPercent: snap.utilizationPercent !== null ? round(snap.utilizationPercent, 0) : 0,
+          memoryUsedGb: round(snap.usedVramBytes / (1024 * MIB)),
+          memoryTotalGb: round(snap.totalVramBytes / (1024 * MIB)),
+          temperatureC: null,
+        };
+      }
+    }
+    return null;
+  }
   try {
     const { stdout } = await run(
       smi,
@@ -117,6 +133,19 @@ async function gpu(): Promise<ShipStatus["gpu"]> {
       temperatureC: Number.isFinite(celsius) ? round(celsius, 0) : null,
     };
   } catch {
+    if (process.platform === "linux") {
+      const snap = await readLinuxGpuVram();
+      if (snap && snap.totalVramBytes > 0) {
+        const MIB = 1024 * 1024;
+        return {
+          name: snap.gpuName ?? `${snap.vendor.toUpperCase()} GPU`,
+          usedPercent: snap.utilizationPercent !== null ? round(snap.utilizationPercent, 0) : 0,
+          memoryUsedGb: round(snap.usedVramBytes / (1024 * MIB)),
+          memoryTotalGb: round(snap.totalVramBytes / (1024 * MIB)),
+          temperatureC: null,
+        };
+      }
+    }
     return null; // no NVIDIA card, or the tool is not installed
   }
 }

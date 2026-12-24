@@ -249,6 +249,8 @@ export class LocalEngine {
   private disposed = false;
   /** Last observed GPU total VRAM in bytes, shared with vision sidecar `"auto"` resolution. */
   private lastTotalVramBytes: number | null = null;
+  /** Last observed GPU free VRAM in bytes from live `getVramState()`. */
+  private lastFreeVramBytes: number | null = null;
   /** True once a session has read strictly local-only data (blocks off-machine cloud egress). */
   private sessionLocalOnly = false;
   /**
@@ -312,6 +314,7 @@ export class LocalEngine {
       isDisposed: () => this.disposed,
       getLoaded: () => this.loaded,
       getLastTotalVramBytes: () => this.lastTotalVramBytes,
+      getLastFreeVramBytes: () => this.lastFreeVramBytes,
       getHistoryRef: () => this.history,
       setHistoryRef: (items) => {
         this.history = items;
@@ -786,6 +789,7 @@ export class LocalEngine {
     try {
       const state = await this.llama.getVramState();
       this.lastTotalVramBytes = state.total;
+      this.lastFreeVramBytes = state.free;
       return state.free;
     } catch {
       return null;

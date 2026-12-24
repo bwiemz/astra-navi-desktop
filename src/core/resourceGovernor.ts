@@ -1262,11 +1262,27 @@ export class ResourceGovernor {
     const profile = this.getTierProfile();
     const systemRamBytes =
       hw?.systemRamBytes && hw.systemRamBytes > 0 ? hw.systemRamBytes : totalmem();
+    const totalVramBytes = hw?.totalVramBytes ?? 0;
+    const allocatedVramBytes = this.allocatedVramBytes();
+    const freeVramBytes =
+      hw && hw.totalVramBytes > 0 && typeof hw.freeVramBytes === "number" && Number.isFinite(hw.freeVramBytes)
+        ? Math.max(0, Math.min(totalVramBytes, Math.round(hw.freeVramBytes)))
+        : undefined;
+    const usedVramBytes =
+      hw && hw.totalVramBytes > 0
+        ? typeof hw.usedVramBytes === "number" && Number.isFinite(hw.usedVramBytes)
+          ? Math.max(0, Math.min(totalVramBytes, Math.round(hw.usedVramBytes)))
+          : freeVramBytes !== undefined
+            ? Math.max(0, totalVramBytes - freeVramBytes)
+            : undefined
+        : undefined;
     return {
       tier: profile.tier,
       profile,
-      totalVramBytes: hw?.totalVramBytes ?? 0,
-      allocatedVramBytes: this.allocatedVramBytes(),
+      totalVramBytes,
+      ...(usedVramBytes !== undefined ? { usedVramBytes } : {}),
+      ...(freeVramBytes !== undefined ? { freeVramBytes } : {}),
+      allocatedVramBytes,
       systemRamBytes,
       cpuRamCapBytes: this.getCpuRamCapBytes(),
       currentRssBytes: this.rssBytes(),

@@ -480,6 +480,9 @@ export async function applyPreferenceMutationOp(
     invalidatedByEpisodeId: null,
     sourceTurnId: mutation.source_event.turnId ?? null,
   };
+  for (const old of activeMatching) {
+    old.supersededById = memory.id;
+  }
   ctx.memories.push(memory);
 
   const primaryEdge: BiTemporalEdge = {
