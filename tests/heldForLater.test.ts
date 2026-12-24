@@ -28,6 +28,7 @@ import {
 import { Initiative, type InitiativeDeps } from "../src/core/initiative.ts";
 import { SealedDocument } from "../src/core/sealedFile.ts";
 import { testLimit } from "./helpers/testLimit.ts";
+import { waitFor } from "./helpers/waitFor.ts";
 
 const HOUR = 60 * 60 * 1000;
 const NOW = Date.parse("2026-12-15T12:00:00.000Z");
@@ -517,7 +518,7 @@ describe("HeldForLater (G44)", () => {
     await seed(document, heldDoc([]));
     const write = vi.spyOn(document, "write");
     const world = await start(document, dir);
-    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
     await write.mock.results[0]?.value;
 
     // With nothing held, a moved baseline is saved as nothing: no write.
@@ -528,7 +529,7 @@ describe("HeldForLater (G44)", () => {
 
     write.mockRejectedValueOnce(Object.assign(new Error(MARKER), { code: "ENOSPC" }));
     raiseAway(world, `${MARKER} first`);
-    await vi.waitFor(() => expect(world.warn).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(world.warn).toHaveBeenCalledTimes(1));
     expect(world.warn.mock.calls[0]?.[0]).toContain("ENOSPC");
     expect(world.warn.mock.calls[0]?.[0]).not.toContain(MARKER);
     raiseAway(world, "second");
@@ -547,7 +548,7 @@ describe("HeldForLater (G44)", () => {
     const world = await start(document, dir);
     write.mockRejectedValueOnce(Object.assign(new Error("full"), { code: "ENOSPC" }));
     raiseAway(world, "held when the disk was full");
-    await vi.waitFor(() => expect(world.warn).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(world.warn).toHaveBeenCalledTimes(1));
     expect(await readDoc(document)).toBeNull();
 
     // No change comes after the failure: the stop itself tries again.
@@ -564,7 +565,7 @@ describe("HeldForLater (G44)", () => {
     const failing = await start(document2, dir2);
     write2.mockRejectedValue(Object.assign(new Error("full"), { code: "ENOSPC" }));
     raiseAway(failing, "still held");
-    await vi.waitFor(() => expect(failing.warn).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(failing.warn).toHaveBeenCalledTimes(1));
     await expect(failing.owner.stop()).resolves.toBeUndefined();
     expect(write2).toHaveBeenCalledTimes(2);
     expect(failing.warn).toHaveBeenCalledTimes(2);
@@ -577,7 +578,7 @@ describe("HeldForLater (G44)", () => {
     const document = plainDocument(dir);
     const world = await start(document, dir);
     raiseAway(world, "the disk is full", { key: "disk" });
-    await vi.waitFor(async () => {
+    await waitFor(async () => {
       expect((await readDoc(document))?.items.map((item) => item.text)).toEqual([
         "the disk is full",
       ]);
@@ -590,7 +591,7 @@ describe("HeldForLater (G44)", () => {
     expect(world.owner.currentDocument().items.map((item) => item.text)).toEqual([
       "the disk is full",
     ]);
-    await vi.waitFor(async () => {
+    await waitFor(async () => {
       expect((await readDoc(document))?.items.map((item) => item.text)).toEqual([
         "the disk is full",
       ]);
@@ -599,9 +600,9 @@ describe("HeldForLater (G44)", () => {
     for (const [text] of write.mock.calls) expect(text).toContain("the disk is full");
     write.mockRestore();
     world.free();
-    await vi.waitFor(() => expect(world.deliver).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(world.deliver).toHaveBeenCalledTimes(1));
     // Told: it leaves, and the empty document keeps nothing of the moment.
-    await vi.waitFor(async () => {
+    await waitFor(async () => {
       expect(await readDoc(document)).toMatchObject({
         baseline: null,
         returnFrom: null,
@@ -616,12 +617,12 @@ describe("HeldForLater (G44)", () => {
     const document2 = plainDocument(dir2);
     const returned = await start(document2, dir2, { focusFlushDelayMs: 0 });
     raiseAway(returned, "the build failed", { key: "build" });
-    await vi.waitFor(async () => expect((await readDoc(document2))?.items).toHaveLength(1));
+    await waitFor(async () => expect((await readDoc(document2))?.items).toHaveLength(1));
     const write2 = vi.spyOn(document2, "write");
     returned.busy();
     returned.arbiter.observeSignals(AWAY);
     returned.arbiter.observeSignals(IDLE);
-    await vi.waitFor(() => expect(returned.arbiter.queuedCount).toBe(0));
+    await waitFor(() => expect(returned.arbiter.queuedCount).toBe(0));
     expect(returned.initiative.heldState().records).toHaveLength(1);
     await returned.owner.stop();
     const saved = await readDoc(document2);
@@ -688,7 +689,7 @@ describe("HeldForLater (G44)", () => {
     first.arbiter.observeSignals(IDLE);
     // Do-not-disturb goes on inside the return's short wait.
     first.state.dnd = true;
-    await vi.waitFor(() => expect(first.arbiter.queuedCount).toBe(0));
+    await waitFor(() => expect(first.arbiter.queuedCount).toBe(0));
     expect(first.initiative.heldCount).toBe(1);
     await first.owner.stop();
     expect(first.deliver).not.toHaveBeenCalled();
@@ -702,11 +703,11 @@ describe("HeldForLater (G44)", () => {
 
     second.state.dnd = false;
     second.initiative.release();
-    await vi.waitFor(() => expect(second.deliver).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(second.deliver).toHaveBeenCalledTimes(1));
     const [text, options] = second.deliver.mock.calls[0] ?? [];
     expect(text).toContain("a web page says the build is broken");
     expect(options?.outsideText).toBe(true);
-    await vi.waitFor(async () => expect((await readDoc(document))?.items).toEqual([]));
+    await waitFor(async () => expect((await readDoc(document))?.items).toEqual([]));
   });
 
   it(
@@ -851,7 +852,7 @@ describe("HeldForLater (G44)", () => {
     raiseAway(world, "in the digest", { key: "digest" });
     world.state.dnd = true;
     world.initiative.raise({ kind: "alert", requested: false, text: "held back", key: "held" });
-    await vi.waitFor(async () => {
+    await waitFor(async () => {
       expect((await readDoc(document))?.items.map((item) => item.text)).toEqual([
         "in the digest",
         "held back",
@@ -969,7 +970,7 @@ describe("HeldForLater (G44)", () => {
       text: `${MARKER} a page said so`,
     });
     expect(world.initiative.heldCount).toBe(1);
-    await vi.waitFor(async () => expect((await readDoc(document))?.items).toHaveLength(1));
+    await waitFor(async () => expect((await readDoc(document))?.items).toHaveLength(1));
 
     // Do-not-disturb goes off: what was held is handed on as one telling, which waits for her to
     // be free. Meanwhile he steps away, and asks her to forget.
@@ -1024,7 +1025,7 @@ describe("HeldForLater (G44)", () => {
         ...(key !== undefined ? { key } : {}),
       });
       expect(world.initiative.heldCount).toBe(1);
-      await vi.waitFor(async () => expect((await readDoc(document))?.items).toHaveLength(1));
+      await waitFor(async () => expect((await readDoc(document))?.items).toHaveLength(1));
 
       let answer: (signals: AttentionSignals) => void = () => undefined;
       const promise = new Promise<AttentionSignals>((resolve) => {
@@ -1034,7 +1035,7 @@ describe("HeldForLater (G44)", () => {
       const before = asked;
       world.state.dnd = false;
       world.initiative.release();
-      await vi.waitFor(() => expect(asked).toBeGreaterThan(before));
+      await waitFor(() => expect(asked).toBeGreaterThan(before));
       await settle();
       await world.owner.forget();
       expect(existsSync(join(dir, HELD_FOR_LATER_PLAIN))).toBe(false);
