@@ -587,9 +587,98 @@ const SOUND_ACTION_DEDUP_ONLY = new Set([
   "stop",
   "mute",
   "unmute",
-  "now_playing",
-  "get_volume",
 ]);
+
+const READ_ONLY_DEDUP_EXEMPT_TOOLS = new Set([
+  "read_file",
+  "web_search",
+  "read_web_page",
+  "recall",
+  "find_apps",
+  "ship_status",
+  "calculate",
+  "weather",
+  "find_files",
+  "look_at_screen",
+  "self_check",
+  "listen_to_pc",
+  "notifications",
+  "search_connectors",
+  "ide_context",
+  "browser_tab",
+  "summarize_lecture",
+  "rlm_python_repl",
+  "spawn_scout",
+  "list_files",
+  "get_time",
+]);
+
+const READ_ONLY_SUB_ACTIONS = new Set(["list", "status", "get", "read", "show"]);
+
+const WORKSPACE_MUTATION_TOOLS = new Set([
+  "write_file",
+  "edit_file",
+  "patch_file",
+  "apply_patch",
+  "delete_file",
+  "remove_file",
+  "move_file",
+  "rename_file",
+  "mkdir",
+  "batch_organize",
+  "tidy_storage",
+  "repair_part",
+]);
+
+const DEDUP_FAILED_OUTPUT_RE = /^(?:FAIL(?:\s*\(|\s*:|\b)|FAILED\b)/;
+
+function hasNonEmptyStringParam(params: Record<string, unknown>, key: string): boolean {
+  const value = params[key];
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isReadOnlyToolCallForDedup(
+  lowerTool: string,
+  params: Record<string, unknown>,
+): boolean {
+  if (READ_ONLY_DEDUP_EXEMPT_TOOLS.has(lowerTool)) return true;
+  const action =
+    typeof params["action"] === "string" ? params["action"].trim().toLowerCase() : "";
+  if (lowerTool === "sound") {
+    return action === "now_playing" || action === "get_volume" || action === "status";
+  }
+  if (lowerTool === "agenda") {
+    return action === "" || READ_ONLY_SUB_ACTIONS.has(action);
+  }
+  if (lowerTool === "missions") {
+    if (
+      hasNonEmptyStringParam(params, "stop") ||
+      hasNonEmptyStringParam(params, "resume") ||
+      hasNonEmptyStringParam(params, "pin") ||
+      hasNonEmptyStringParam(params, "note") ||
+      params["unpin"] === true
+    ) {
+      return false;
+    }
+    return action === "" || READ_ONLY_SUB_ACTIONS.has(action);
+  }
+  if (lowerTool === "reminders") {
+    if (hasNonEmptyStringParam(params, "cancel") || hasNonEmptyStringParam(params, "move")) {
+      return false;
+    }
+    return action === "" || READ_ONLY_SUB_ACTIONS.has(action);
+  }
+  if (lowerTool === "windows") {
+    return action === "" || READ_ONLY_SUB_ACTIONS.has(action);
+  }
+  if (lowerTool === "clipboard") {
+    return action === "read" || action === "get";
+  }
+  if (lowerTool === "operate") {
+    return action === "inspect" || action === "list";
+  }
+  return false;
+}
 
 function canonicalizeStableJson(value: unknown): string {
   if (value === null || value === undefined) return "null";
@@ -674,6 +763,7 @@ export function buildToolActionDedupKey(
 ): string | null {
   const lowerTool = toolName.trim().toLowerCase();
   if (!lowerTool) return null;
+  if (isReadOnlyToolCallForDedup(lowerTool, params)) return null;
   if (lowerTool === "sound") {
     const actionArg =
       typeof params["action"] === "string" ? params["action"].trim().toLowerCase() : "";
@@ -682,6 +772,16 @@ export function buildToolActionDedupKey(
     }
     if (actionArg === "set_volume") {
       return `sound:set_volume:${canonicalizeStableJson(params["level"] ?? params["volume"] ?? null)}`;
+    }
+  }
+  if (lowerTool === "run_command") {
+    const rawCommand = typeof params["command"] === "string" ? params["command"].trim() : "";
+    if (rawCommand) {
+      const rawCwd = typeof params["cwd"] === "string" ? params["cwd"].trim() : "";
+      return `run_command:${canonicalizeStableJson({
+        command: rawCommand,
+        ...(rawCwd ? { cwd: rawCwd } : {}),
+      })}`;
     }
   }
   return `${lowerTool}:${canonicalizeStableJson(params)}`;
@@ -1110,16 +1210,26 @@ export async function runSharedToolLoop(
               resultText =
                 typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? "");
               status = "executed";
-              if (
-                dedupKey !== null &&
-                !isDeclinedOrRefusedToolResult(resultText) &&
-                !isDeclinedOrFailedToolExecution({
+              const failedForDedup =
+                isDeclinedOrRefusedToolResult(resultText) ||
+                isDeclinedOrFailedToolExecution({
                   resultText,
                   status,
-                })
-              ) {
-                completedActionCounts.set(dedupKey, alreadyCompleted + 1);
-                lastCompletedActionResult.set(dedupKey, resultText);
+                }) ||
+                DEDUP_FAILED_OUTPUT_RE.test(resultText.trim());
+              if (!failedForDedup) {
+                if (dedupKey !== null) {
+                  completedActionCounts.set(dedupKey, alreadyCompleted + 1);
+                  lastCompletedActionResult.set(dedupKey, resultText);
+                }
+                if (WORKSPACE_MUTATION_TOOLS.has(realName.trim().toLowerCase())) {
+                  for (const key of [...completedActionCounts.keys()]) {
+                    if (key.startsWith("run_command:")) {
+                      completedActionCounts.delete(key);
+                      lastCompletedActionResult.delete(key);
+                    }
+                  }
+                }
               }
             } catch (error) {
               resultText = formatToolError(error);
