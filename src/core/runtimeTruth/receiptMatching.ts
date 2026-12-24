@@ -385,6 +385,15 @@ function receiptMatchesClaimBase(
     if (!receiptMatchesServiceTargets(receipt, claim.targets)) {
       return false;
     }
+  } else if (claim.kind === "git_branch_switch" && claim.targets.length > 0) {
+    const recTargets = new Set((receipt.targets ?? []).map((t) => normalizeTargetToken(t)));
+    const summaryLower = receipt.stateDiffSummary.toLowerCase();
+    const matched = claim.targets.every((rawBranch) => {
+      const branch = normalizeTargetToken(rawBranch);
+      if (!branch) return true;
+      return recTargets.has(branch) || summaryLower.includes(branch);
+    });
+    if (!matched) return false;
   }
   if (claim.kind === "message_send") {
     if (!receiptMatchesRecipients(receipt, claim.recipients)) {
@@ -438,6 +447,21 @@ export function matchClaimAgainstReceipts(
           targets: allMissing.length > 0 ? allMissing : unverifiedTargets,
         },
       };
+    }
+    matching = [...covering];
+  } else if (claim.targets.length > 0 && claim.kind === "git_branch_switch") {
+    const covering = new Set<VerifiedToolReceipt>();
+    const allCovered = claim.targets.every((branch) => {
+      const hits = kindMatched.filter((r) => receiptMatchesClaimBase(r, { ...claim, targets: [branch] }));
+      if (hits.length === 0) return false;
+      for (const hit of hits) covering.add(hit);
+      return true;
+    });
+    if (!allCovered) {
+      const allMissing = claim.targets.filter(
+        (branch) => !kindMatched.some((r) => receiptMatchesClaimBase(r, { ...claim, targets: [branch] })),
+      );
+      return { matched: false, unverifiedClaim: { ...claim, targets: allMissing } };
     }
     matching = [...covering];
   } else if (claim.targets.length > 0 && isServiceClaimKind(claim.kind)) {

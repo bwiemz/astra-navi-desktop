@@ -7,7 +7,7 @@ import {
 import type { AssertionClause } from "./types.ts";
 
 const CLAUSE_PAST_ACTION_VERBS =
-  String.raw`(?:saved|wrote|written|edited|updated|created|patched|modified|deleted|removed|erased|wiped|unlinked|restarted|reloaded|started|stopped|halted|killed|shut\s+down|sent|delivered|dispatched|posted|forwarded|emailed|messaged|texted|dmed|dm'd|slacked|scheduled|built|compiled|ran|executed|deployed|published|released|shipped|installed|committed|pushed|checked|inspected|scanned|managed|got|forgotten|forgot|passed|succeeded|failed|fixed|repaired|resolved|stored|noted|logged|recorded|remembered|cleared)`;
+  String.raw`(?:saved|wrote|written|edited|updated|created|patched|modified|deleted|removed|erased|wiped|unlinked|restarted|reloaded|started|stopped|halted|killed|shut\s+down|sent|delivered|dispatched|posted|forwarded|emailed|messaged|texted|dmed|dm'd|slacked|scheduled|built|compiled|ran|executed|deployed|published|released|shipped|installed|committed|pushed|checked|inspected|scanned|managed|got|forgotten|forgot|passed|succeeded|failed|fixed|repaired|resolved|stored|noted|logged|recorded|remembered|cleared|turned|switched|paused|resumed|un-?paused|skipped|muted|un-?muted|canceled|cancelled|dismissed|enabled|disabled|toggled|adjusted|raised|lowered)`;
 
 const CLAUSE_NOUN_PREDICATE_FOLLOW =
   String.raw`(?:'s\b|'re\b|'ve\b|\s+(?:is|are|was|were|has|have|had|got|did|didn't|doesn't|couldn't|wasn't|weren't|hasn't|haven't|isn't|aren't|passed|failed|failing|succeeded|finished|completed|broke|crashed|ran|saved|written|deleted|removed|sent|restarted|started|stopped|reloaded|deployed|committed|pushed|set|done|went|remains?)\b)`;

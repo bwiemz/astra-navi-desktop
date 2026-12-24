@@ -548,6 +548,11 @@ export function buildActionPreview(
             ? verdict.summary.detail
             : "";
     const scrubbedCommand = scrubCredentialTokens(rawCommand);
+    const rawCwd =
+      typeof rec["cwd"] === "string" && rec["cwd"].trim() ? scrubPreviewText(rec["cwd"], 240) : undefined;
+    const commandPreviewLine = rawCwd
+      ? `(cwd: ${rawCwd})\n$ ${scrubbedCommand}`
+      : `$ ${scrubbedCommand}`;
     const targets = extractCommandTargets(rawCommand);
     const isRemote = toolName === "remote";
     const hasNetEgress =
@@ -567,7 +572,7 @@ export function buildActionPreview(
     );
     const cmdDiff =
       scrubbedSummaryDiff ??
-      (scrubbedCommand ? compareText("", `$ ${scrubbedCommand}`, { context: 0, maxLines: 20 }).text : null);
+      (scrubbedCommand ? compareText("", commandPreviewLine, { context: 0, maxLines: 24 }).text : null);
     if (destructive) {
       const blastRadius = classifyShellBlastRadius(rawCommand, targets);
       const effectiveTargets = targets.length > 0 ? targets : [scrubPreviewText(scrubbedCommand, 160)];
@@ -581,6 +586,7 @@ export function buildActionPreview(
           blastRadius,
           previewPayload: {
             command: scrubPreviewText(scrubbedCommand, 800),
+            ...(rawCwd ? { cwd: rawCwd } : {}),
             snapshotBacked: false,
             ...(undoUnavailable ? { undoUnavailable: true, undoWarning } : {}),
             ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
@@ -612,6 +618,7 @@ export function buildActionPreview(
         blastRadius: isRemote ? "external_recipients" : "single_item",
         previewPayload: {
           command: scrubPreviewText(scrubbedCommand, 800),
+          ...(rawCwd ? { cwd: rawCwd } : {}),
           snapshotBacked: snapshotDeterminable,
           ...(undoUnavailable ? { undoUnavailable: true, undoWarning } : {}),
           ...(verdict.commandRisk ? { commandRisk: verdict.commandRisk } : {}),
@@ -693,10 +700,31 @@ export function buildActionPreview(
     );
   }
 
-  // 2. Local file writes
-  if (toolName === "write_file" || (toolName === "remote" && (action === "write_file" || action === "put"))) {
+  // 2. Local file writes / edits
+  if (
+    toolName === "write_file" ||
+    toolName === "edit_file" ||
+    (toolName === "remote" && (action === "write_file" || action === "put"))
+  ) {
     const path = typeof rec["path"] === "string" ? scrubPreviewText(rec["path"], 240) : "";
-    const content = typeof rec["content"] === "string" ? rec["content"] : "";
+    const oldText =
+      typeof rec["oldContent"] === "string"
+        ? rec["oldContent"]
+        : typeof rec["oldText"] === "string"
+          ? rec["oldText"]
+          : typeof rec["old_string"] === "string"
+            ? rec["old_string"]
+            : "";
+    const content =
+      typeof rec["content"] === "string"
+        ? rec["content"]
+        : typeof rec["newContent"] === "string"
+          ? rec["newContent"]
+          : typeof rec["newText"] === "string"
+            ? rec["newText"]
+            : typeof rec["new_string"] === "string"
+              ? rec["new_string"]
+              : "";
     const isRemote = toolName === "remote";
     const insideWorkspace = Boolean(path && context?.workspace && isInside(path, context.workspace));
     const blastRadius: ActionBlastRadius = isRemote
@@ -705,28 +733,37 @@ export function buildActionPreview(
         ? "workspace"
         : "single_item";
     const byteCount = Buffer.byteLength(content, "utf8");
-    const fallbackDiff =
-      scrubbedSummaryDiff ??
-      (content.length > 0
-        ? compareText("", scrubCredentialTokens(content), { context: 2, maxLines: 40 }).text
-        : null);
+    const computedEditDiff =
+      oldText.length > 0 || content.length > 0
+        ? compareText(
+            scrubCredentialTokens(oldText),
+            scrubCredentialTokens(content),
+            { context: 2, maxLines: 60 },
+          ).text
+        : null;
+    const fallbackDiff = scrubbedSummaryDiff ?? computedEditDiff;
+    const effectiveDiffSummary = scrubbedSummaryDiff
+      ? "Unified line diff against current file"
+      : oldText.length > 0
+        ? "Proposed line diff"
+        : `New/updated content (${byteCount} bytes)`;
     return attachImpactCard(
       toolName,
       {
         irreversible: isRemote,
         actionType: isRemote ? "remote_action" : "file_write",
         targets: path ? [path] : [],
-        summary: `${isRemote ? "Remote file write" : "Write file"}${path ? `: ${path}` : ""} (${content.length} chars)`,
+        summary: `${isRemote ? "Remote file write" : toolName === "edit_file" ? "Edit file" : "Write file"}${path ? `: ${path}` : ""} (${content.length} chars)`,
         blastRadius,
         previewPayload: {
           ...(path ? { path } : {}),
           bytes: byteCount,
-          diff: scrubbedSummaryDiff,
+          diff: fallbackDiff,
           snapshotBacked: !isRemote,
         },
       },
       {
-        actionLabel: isRemote ? "Write remote file" : "Write file",
+        actionLabel: isRemote ? "Write remote file" : toolName === "edit_file" ? "Edit file" : "Write file",
         exactTarget: path || "(unnamed file)",
         snapshotAvailable: !isRemote,
         snapshotBadge: isRemote ? IRREVERSIBLE_BADGE : SNAPSHOT_READY_BADGE,
@@ -734,9 +771,7 @@ export function buildActionPreview(
         byteDelta: byteCount,
         egressClass: isRemote ? "remote_fleet" : "local_only",
         counterfactualDiff: fallbackDiff,
-        counterfactualSummary: scrubbedSummaryDiff
-          ? "Unified line diff against current file"
-          : `New/updated content (${byteCount} bytes)`,
+        counterfactualSummary: effectiveDiffSummary,
       },
     );
   }

@@ -197,6 +197,40 @@ function synthesizeVerifiedActionClauses(receipts: readonly VerifiedToolReceipt[
       continue;
     }
 
+    if (kind === "reminder_cancel") {
+      const count = group.length;
+      clauses.push(`canceled ${count} ${count === 1 ? "reminder" : "reminders"}`);
+      continue;
+    }
+
+    if (kind === "dnd_toggle") {
+      clauses.push("updated Do Not Disturb");
+      continue;
+    }
+
+    if (kind === "git_branch_switch") {
+      const branches = [...new Set(group.flatMap((r) => r.targets ?? []).filter((t) => t && !t.includes(" ")))];
+      clauses.push(
+        branches.length > 0 ? `switched branch (${branches.join(", ")})` : "switched git branch",
+      );
+      continue;
+    }
+
+    if (kind === "media_control") {
+      clauses.push("controlled media playback");
+      continue;
+    }
+
+    if (kind === "audio_volume") {
+      clauses.push("adjusted audio volume");
+      continue;
+    }
+
+    if (kind === "system_setting") {
+      clauses.push("updated system setting");
+      continue;
+    }
+
     if (kind === "note_save") {
       const count = group.length;
       clauses.push(`saved ${count} ${count === 1 ? "note" : "notes"}`);
@@ -348,6 +382,26 @@ function formatSingleUnverifiedClaimDenial(
   }
   if (claim.kind === "reminder_create") {
     return "I did not create a reminder (cannot confirm unverified reminder create).";
+  }
+  if (claim.kind === "reminder_cancel") {
+    return "I did not cancel that reminder (cannot confirm unverified reminder cancel).";
+  }
+  if (claim.kind === "dnd_toggle") {
+    return "I did not change Do Not Disturb (cannot confirm unverified Do Not Disturb toggle).";
+  }
+  if (claim.kind === "git_branch_switch") {
+    return claim.targets.length > 0
+      ? `I did not switch to branch ${claim.targets.join(", ")} (cannot confirm unverified branch switch).`
+      : "I did not switch branches (cannot confirm unverified git branch switch).";
+  }
+  if (claim.kind === "media_control") {
+    return "I did not control media playback (cannot confirm unverified media control).";
+  }
+  if (claim.kind === "audio_volume") {
+    return "I did not adjust the volume (cannot confirm unverified volume change).";
+  }
+  if (claim.kind === "system_setting") {
+    return "I did not change that system setting (cannot confirm unverified setting change).";
   }
   if (claim.kind === "note_save") {
     if (typeof claim.minReceiptCount === "number" && claim.minReceiptCount > 1) {

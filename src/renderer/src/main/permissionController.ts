@@ -205,7 +205,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       if (impact.counterfactualDiffText) {
         permissionPreviewSummary.textContent = impact.counterfactualTitle;
         renderDiffPreview(permissionPreviewBody, impact.counterfactualDiffText);
-        permissionPreview.open = false;
+        permissionPreview.open = true;
         permissionPreview.hidden = false;
       } else {
         permissionPreviewBody.replaceChildren();

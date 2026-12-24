@@ -55,6 +55,18 @@ export interface DurableHtnEnvelopeView {
   readonly irreversibilitySuspendGates: boolean;
 }
 
+export interface DurableHtnApprovalPreview {
+  readonly kind: "file_edit" | "command" | "mixed";
+  readonly targetPaths: readonly string[];
+  readonly command?: string;
+  readonly args?: readonly string[];
+  readonly cwd?: string;
+  readonly exactCommandLine?: string;
+  readonly unifiedDiff?: string;
+  readonly diffSummary?: string;
+  readonly warning?: string;
+}
+
 export interface DurableHtnNodeView {
   readonly nodeId: string;
   readonly seq: number;
@@ -67,6 +79,7 @@ export interface DurableHtnNodeView {
   readonly irreversibleGate: boolean;
   readonly approvalStatus: "none" | "pending" | "approved" | "rejected";
   readonly lastOutputSummary: string | null;
+  readonly approvalPreview?: DurableHtnApprovalPreview | null;
 }
 
 export interface DurableHtnMissionView {
@@ -83,6 +96,7 @@ export interface DurableHtnMissionView {
   readonly envelope: DurableHtnEnvelopeView;
   readonly nodes: readonly DurableHtnNodeView[];
   readonly pendingApprovalNodeId: string | null;
+  readonly pendingApprovalPreview?: DurableHtnApprovalPreview | null;
   readonly idempotencyKeyCount: number;
   readonly sideEffectLedgerCount: number;
   readonly loopBreakerTriggerCount: number;

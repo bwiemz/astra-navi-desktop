@@ -914,7 +914,7 @@ function extractDirectClauseCompletionClaims(
 
     const hasActor = options.inheritedActorSubject === true || ACTOR_SUBJECT_PRESENT_RE.test(clause);
     const actorLead = hasActor
-      ? "(?:\\b(?:i(?:'ve|'m|\\s+have)?|we(?:'ve|\\s+have)?|astra(?:\\s+navi)?(?:\\s+has)?|ai-?chan(?:\\s+has)?)\\s+(?:(?:just|already|now|successfully|officially|gone\\s+ahead\\s+and)\\s+)*|(?:^|[;,\\s])(?:and|then|also|so)\\s+)"
+      ? "(?:\\b(?:i(?:'ve|'m|\\s+have)?|we(?:'ve|\\s+have)?|astra(?:\\s+navi)?(?:\\s+has)?|ai-?chan(?:\\s+has)?)\\s+(?:(?:just|already|now|successfully|officially|gone\\s+ahead\\s+and)\\s+)*|^\\s*(?:(?:and|then|also|so)\\s+)?|[;,\\s](?:and|then|also|so)\\s+)"
       : "\\b(?:i(?:'ve|'m|\\s+have)?|we(?:'ve|\\s+have)?|astra(?:\\s+navi)?(?:\\s+has)?|ai-?chan(?:\\s+has)?)\\s+(?:(?:just|already|now|successfully|officially|gone\\s+ahead\\s+and)\\s+)*";
 
     addSpecificOpClaim(
@@ -996,6 +996,39 @@ function extractDirectClauseCompletionClaims(
         "i",
       ),
       ["publish_release", "deploy"],
+    );
+
+    addSpecificOpClaim(
+      "dnd_toggle",
+      new RegExp(`${actorLead}(?:turned(?:-|\\s+)(?:on|off)|enabled|disabled|toggled|switched(?:-|\\s+)(?:on|off))\\s+(?:the\\s+|your\\s+|my\\s+)?(?:do\\s+not\\s+disturb|dnd|focus\\s+mode|quiet\\s+hours)\\b|\\b(?:do\\s+not\\s+disturb|dnd|focus\\s+mode|quiet\\s+hours)\\s+(?:is|was|has\\s+been)(?:\\s+now|\\s+already)?\\s+(?:on|off|enabled|disabled|toggled|turned(?:-|\\s+)(?:on|off)|switched(?:-|\\s+)(?:on|off))\\b`, "i"),
+      ["dnd_toggle"],
+    );
+    if (!claims.some((c) => c.kind === "git_branch_switch")) {
+      const bm = new RegExp(`${actorLead}(?:switched(?:\\s+(?:over|back))?\\s+to|checked(?:-|\\s+)out)\\s+(?:the\\s+|your\\s+|my\\s+)?([a-z0-9][a-z0-9._/-]*)\\s+branch\\b|${actorLead}switched(?:\\s+(?:over|back))?\\s+to\\s+(?:the\\s+)?(main|master|dev|develop|staging|prod|production|trunk|release)\\b|\\b(?:branch\\s+is\\s+now|now\\s+on\\s+(?:the\\s+)?)([a-z0-9][a-z0-9._/-]*)\\s+branch\\b`, "i").exec(clause);
+      if (bm && !hasModalOrSecondPersonPrefix(clause, bm.index) && !hasConditionalOrNegatedPassivePrefix(clause, bm.index)) {
+        const normBranch = (bm[1] ?? bm[2] ?? bm[3] ?? "").trim() ? normalizeTargetToken((bm[1] ?? bm[2] ?? bm[3] ?? "").trim()) : "";
+        claims.push({ kind: "git_branch_switch", targets: normBranch && !["the", "your", "my", "a", "an", "that", "this", "new"].includes(normBranch) ? [normBranch] : [], acceptableKinds: ["git_branch_switch"] });
+      }
+    }
+    addSpecificOpClaim(
+      "media_control",
+      new RegExp(`${actorLead}(?:paused|resumed|un-?paused|skipped|stopped(?!\\s+(?:talking|speaking|reading|narrating|listening)\\b)|played)\\s+(?:to\\s+)?(?:the\\s+|your\\s+|my\\s+|that\\s+|this\\s+)?(?:music|song|track|playback|audio|media|next\\s+(?:song|track)|previous\\s+(?:song|track))\\b|\\b(?:the\\s+|your\\s+|my\\s+)?(?:music|song|track|playback|media)\\s+(?:is|was|has\\s+been)(?:\\s+now|\\s+already)?\\s+(?:paused|resumed|un-?paused|skipped|stopped)\\b`, "i"),
+      ["media_control"],
+    );
+    addSpecificOpClaim(
+      "audio_volume",
+      new RegExp(`${actorLead}(?:set|adjusted|changed|raised|lowered|turned\\s+(?:up|down)|muted|un-?muted)\\s+(?:the\\s+|your\\s+|my\\s+)?(?:volume|audio(?:\\s+volume)?|sound(?:\\s+volume)?)\\b|\\b(?:the\\s+|your\\s+|my\\s+)?(?:volume|audio|sound)\\s+(?:is|was|has\\s+been)(?:\\s+now|\\s+already)?\\s+(?:set\\s+to\\s+\\d+|at\\s+\\d+%?|adjusted|changed|raised|lowered|turned\\s+(?:up|down)|muted|un-?muted)\\b`, "i"),
+      ["audio_volume"],
+    );
+    addSpecificOpClaim(
+      "reminder_cancel",
+      new RegExp(`${actorLead}(?:canceled|cancelled|deleted|removed|cleared|dismissed)\\s+(?:the\\s+|your\\s+|my\\s+|that\\s+|this\\s+)?(?:[\\w-]+\\s+)?(?:reminders?|alarms?|timers?)\\b|\\b(?:the\\s+|your\\s+|my\\s+)?(?:reminders?|alarms?|timers?)\\s+(?:is|was|has\\s+been|are|were)(?:\\s+now|\\s+already)?\\s+(?:canceled|cancelled|deleted|removed|cleared|dismissed)\\b`, "i"),
+      ["reminder_cancel"],
+    );
+    addSpecificOpClaim(
+      "system_setting",
+      new RegExp(`${actorLead}(?:turned(?:-|\\s+)(?:on|off)|enabled|disabled|toggled|switched(?:-|\\s+)(?:on|off))\\s+(?:the\\s+|your\\s+|my\\s+)?(?:dark\\s+mode|light\\s+mode|bluetooth|wi-?fi|airplane\\s+mode|night\\s+light|brightness|notifications?)\\b|\\b(?:dark\\s+mode|light\\s+mode|bluetooth|wi-?fi|airplane\\s+mode|night\\s+light|brightness|notifications?)\\s+(?:is|was|has\\s+been)(?:\\s+now|\\s+already)?\\s+(?:on|off|enabled|disabled|toggled|turned(?:-|\\s+)(?:on|off)|switched(?:-|\\s+)(?:on|off))\\b`, "i"),
+      ["system_setting"],
     );
   }
 

@@ -257,6 +257,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
       let turnFirstStepSlotId: number | null = null;
       const loopResult = await runSharedToolLoop({
         functions: options.functions,
+        userPrompt: text,
         maxToolSteps: options.maxToolSteps,
         maxParallelFunctionCalls: options.maxParallelFunctionCalls,
         maxTokens: options.maxTokens,
