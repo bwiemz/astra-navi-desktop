@@ -56,6 +56,7 @@ async function initGitRepo(dir: string): Promise<void> {
   await git(["config", "user.name", "Astra Test"], dir);
   await git(["config", "user.email", "astra-test@local"], dir);
   await git(["config", "commit.gpgsign", "false"], dir);
+  await git(["config", "core.autocrlf", "false"], dir);
 }
 
 function makeEd25519Pair(): { privatePem: string; publicPem: string } {
@@ -470,7 +471,9 @@ describe("Wave 3: signed updates, normalized release checksums, worker worktree 
     });
     expect(mergeRes.ok).toBe(true);
     expect(mergeRes.code).toBe("MERGED");
-    expect(await readFile(join(repoDir, "hello.txt"), "utf8")).toBe("after-merge\n");
+    expect((await readFile(join(repoDir, "hello.txt"), "utf8")).replace(/\r\n/g, "\n")).toBe(
+      "after-merge\n",
+    );
     expect(existsSync(orphanMerge.worktreePath)).toBe(false);
     expect(await git(["branch", "--list", "astra/mission-crash-merge-1"], repoDir)).toBe("");
 

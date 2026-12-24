@@ -594,7 +594,10 @@ export class MissionControl {
       const ok = await ws.restoreWorktree(record.worktree).catch(() => false);
       if (ok) restored.push(record.missionId);
     }
-    const discovered = await ws.discoverOrphanedWorktrees().catch(() => []);
+    const discovered =
+      typeof ws.discoverOrphanedWorktrees === "function"
+        ? await ws.discoverOrphanedWorktrees().catch(() => [])
+        : [];
     for (const orphan of discovered) {
       if (missionId !== undefined && orphan.missionId !== missionId) continue;
       if (this.settledPersistedWorktreeIds.has(orphan.missionId)) continue;

@@ -632,7 +632,7 @@ export class MissionWorktreeManager {
           continue;
         }
       } else {
-        const dirMatch = /^(.+)-[0-9a-f]{8}$/i.exec(dirent.name);
+        const dirMatch = dirent.name.match(/^(.+)-[0-9a-f]{8}$/i);
         if (!dirMatch?.[1]) continue;
         try {
           missionId = validateMissionWorktreeId(dirMatch[1]);
