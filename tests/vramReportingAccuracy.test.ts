@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { readLinuxGpuVram } from "../src/core/cardWatch.ts";
+import { parseNvidiaSmiVramOutput, readLinuxGpuVram } from "../src/core/cardWatch.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import {
   createConfigStoreCustomBrainAdapter,
@@ -27,15 +27,16 @@ describe("P2.1 VRAM reporting accuracy", () => {
   it("parses NVML memory.used directly instead of approximating total - free", async () => {
     const dir = await mkdtemp(join(tmpdir(), "astra-vram-nvml-"));
     tempDirs.push(dir);
-    const fakeSmi = join(dir, "nvidia-smi");
-    await writeFile(
-      fakeSmi,
-      `#!/usr/bin/env bash\necho "NVIDIA RTX PRO 4500 Blackwell, 32623, 7270, 24895, 47"\n`,
-      { mode: 0o755 },
-    );
+    const sampleCsv = "NVIDIA RTX PRO 4500 Blackwell, 32623, 7270, 24895, 47\n";
+
+    // Cross-platform pure parser check + injected runner check (works identically on Windows/macOS/Linux).
+    const parsedDirect = parseNvidiaSmiVramOutput(sampleCsv);
+    expect(parsedDirect).not.toBeNull();
+    expect(parsedDirect?.usedVramBytes).toBe(7270 * MIB);
+    expect(parsedDirect?.freeVramBytes).toBe(24895 * MIB);
 
     const snap = await readLinuxGpuVram({
-      nvidiaSmiCommand: fakeSmi,
+      runNvidiaSmi: async () => sampleCsv,
       drmRoot: join(dir, "no-drm"),
     });
     expect(snap).not.toBeNull();
@@ -44,6 +45,17 @@ describe("P2.1 VRAM reporting accuracy", () => {
     expect(snap?.usedVramBytes).toBe(7270 * MIB);
     expect(snap?.freeVramBytes).toBe(24895 * MIB);
     expect(snap?.utilizationPercent).toBe(47);
+
+    if (process.platform !== "win32") {
+      const fakeSmi = join(dir, "nvidia-smi");
+      await writeFile(fakeSmi, `#!/usr/bin/env bash\necho "${sampleCsv.trim()}"\n`, { mode: 0o755 });
+      const spawned = await readLinuxGpuVram({
+        nvidiaSmiCommand: fakeSmi,
+        drmRoot: join(dir, "no-drm"),
+      });
+      expect(spawned?.usedVramBytes).toBe(7270 * MIB);
+      expect(spawned?.freeVramBytes).toBe(24895 * MIB);
+    }
 
     // Confirm parseNvidiaSmiProfileWithUsed parses 7-col output & parseNvidiaSmiProfile stays backward-compatible.
     const parsedWithUsed = parseNvidiaSmiProfileWithUsed(
