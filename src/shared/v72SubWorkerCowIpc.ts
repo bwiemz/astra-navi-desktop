@@ -10,6 +10,8 @@ export const SUBWORKER_COW_IPC_CHANNELS = {
   dispatch: "subworker-cow:dispatch",
   approveApply: "subworker-cow:approve-apply",
   discardWorktree: "subworker-cow:discard-worktree",
+  mergeIsolatedWorktree: "subworker-cow:merge-isolated-worktree",
+  cleanupIsolatedWorktree: "subworker-cow:cleanup-isolated-worktree",
   runCodeAct: "subworker-cow:run-codeact",
   abortAll: "subworker-cow:abort-all",
 } as const;
@@ -120,6 +122,27 @@ export interface SubWorkerAbortTelemetryView {
   readonly elapsedMs: number;
 }
 
+export interface IsolatedWorkerWorktreeView {
+  readonly missionId: string;
+  readonly branch: string;
+  readonly baseBranch: string;
+  readonly repoRoot: string;
+  readonly createdAt: string;
+  readonly hasChanges: boolean;
+  readonly changedFiles: readonly string[];
+  readonly stat: string;
+  readonly unifiedDiff: string;
+  readonly truncated: boolean;
+  readonly diffDigest: string;
+}
+
+export interface SubWorkerCowMergeWorktreeRequest {
+  readonly missionId: string;
+  readonly expectedDiffDigest: string;
+  readonly ownerConfirmed: boolean;
+  readonly commitMessage?: string;
+}
+
 export interface SubWorkerCowSnapshot {
   readonly handsOff: boolean;
   readonly vaultLocked: boolean;
@@ -135,6 +158,7 @@ export interface SubWorkerCowSnapshot {
   readonly wasmtimeVersion: string | null;
   readonly workers: readonly SubWorkerLedgerView[];
   readonly cowProposals: readonly BuildFixProposalView[];
+  readonly isolatedWorktrees?: readonly IsolatedWorkerWorktreeView[];
   readonly codeActRuns: readonly CodeActRunAuditView[];
   readonly lastAbort: SubWorkerAbortTelemetryView | null;
   readonly lastUpdatedAtMs: number;
@@ -184,6 +208,8 @@ export interface SubWorkerCowWorkbenchBridge {
   dispatch(request: SubWorkerCowDispatchRequest): Promise<SubWorkerCowActionResult>;
   approveApply(request: SubWorkerCowApproveApplyRequest): Promise<SubWorkerCowActionResult>;
   discardWorktree(proposalId: string): Promise<SubWorkerCowActionResult>;
+  mergeIsolatedWorktree(request: SubWorkerCowMergeWorktreeRequest): Promise<SubWorkerCowActionResult>;
+  cleanupIsolatedWorktree(missionId: string): Promise<SubWorkerCowActionResult>;
   runCodeAct(request: SubWorkerCowCodeActRequest): Promise<SubWorkerCowActionResult>;
   abortAll(reason?: string): Promise<SubWorkerCowActionResult>;
 }

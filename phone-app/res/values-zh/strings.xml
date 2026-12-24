@@ -159,6 +159,7 @@
     <string name="approval_toast_unreachable">无法连接到 PC 工作站</string>
     <string name="approval_toast_sign_in">请登录后完成此批准</string>
     <string name="approval_toast_stepup_cancelled">已取消验证 — 批准尚未发送，可在工作站页面继续处理</string>
+    <string name="approval_toast_stepup_expired">验证已过期 — 未发送任何操作，请在工作站页面重新处理</string>
     <string name="approval_toast_stepup_failed">未能完成批准 — 该请求仍在工作站页面等待处理</string>
     <string name="offline_queue_for_pc_button">加入 PC 工作站队列</string>
     <string name="offline_queued_for_pc_status">已加入队列 — 重连后将自动发送至 PC 工作站。</string>

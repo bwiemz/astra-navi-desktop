@@ -31,6 +31,7 @@ import {
   BUNDLED_MANIFEST_TIMESTAMP_PUBLIC_KEY_PEM,
   compareRuntimeSemver,
   computeRuntimeManifestSha256,
+  computeTimestampKeyId,
   effectiveManifestFreshness,
   MAX_MANIFEST_LIFETIME_DAYS,
   MAX_MANIFEST_LIFETIME_MS,
@@ -1050,7 +1051,7 @@ export async function countersignRuntimeManifestTimestamp(
       sequenceNumber,
       issuedAt: new Date(nowMs).toISOString(),
       expiresAt: new Date(nowMs + lifetimeMs).toISOString(),
-      keyId: `timestamp-${publicKeyFingerprint(expectedTimestampPublicKeyPem).slice(0, 16)}`,
+      keyId: computeTimestampKeyId(expectedTimestampPublicKeyPem),
     },
     normalizedTimestampKeyPem,
   );

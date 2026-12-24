@@ -580,7 +580,10 @@ export class MissionControl {
     return [...byMission.values()];
   }
 
-  /** Restores active persisted isolated worker worktrees into `isolatedWorkspace` (idempotent). */
+  /**
+   * Restores active persisted isolated worker worktrees into `isolatedWorkspace` and discovers
+   * any crash-orphaned `astra/mission-*` worktrees still present on disk (idempotent).
+   */
   async restorePersistedWorktrees(missionId?: string): Promise<string[]> {
     const ws = this.options.isolatedWorkspace;
     if (!ws) return [];
@@ -591,7 +594,27 @@ export class MissionControl {
       const ok = await ws.restoreWorktree(record.worktree).catch(() => false);
       if (ok) restored.push(record.missionId);
     }
+    const discovered =
+      typeof ws.discoverOrphanedWorktrees === "function"
+        ? await ws.discoverOrphanedWorktrees().catch(() => [])
+        : [];
+    for (const orphan of discovered) {
+      if (missionId !== undefined && orphan.missionId !== missionId) continue;
+      if (this.settledPersistedWorktreeIds.has(orphan.missionId)) continue;
+      if (!restored.includes(orphan.missionId)) {
+        restored.push(orphan.missionId);
+      }
+    }
     return restored;
+  }
+
+  /** Lists active isolated mission worktrees, restoring persisted & crash-orphaned ones first. */
+  async listActiveWorktrees(): Promise<
+    ReturnType<IsolatedWorkspaceManager["listWorktrees"]>
+  > {
+    if (!this.options.isolatedWorkspace) return [];
+    await this.restorePersistedWorktrees();
+    return this.options.isolatedWorkspace.listWorktrees();
   }
 
   private async persistWorktreeState(

@@ -8,6 +8,7 @@ import {
   type SubWorkerCowApproveApplyRequest,
   type SubWorkerCowCodeActRequest,
   type SubWorkerCowDispatchRequest,
+  type SubWorkerCowMergeWorktreeRequest,
   type SubWorkerCowSnapshot,
 } from "../shared/v72SubWorkerCowIpc.ts";
 
@@ -41,6 +42,8 @@ export interface SubWorkerCowIpcController {
   dispatch(rawInput: unknown): Promise<SubWorkerCowActionResult>;
   approveApply(rawInput: unknown): Promise<SubWorkerCowActionResult>;
   discardWorktree(rawProposalId: unknown): Promise<SubWorkerCowActionResult>;
+  mergeIsolatedWorktree(rawInput: unknown): Promise<SubWorkerCowActionResult>;
+  cleanupIsolatedWorktree(rawMissionId: unknown): Promise<SubWorkerCowActionResult>;
   runCodeAct(rawInput: unknown): Promise<SubWorkerCowActionResult>;
   abortAll(rawReason?: unknown): Promise<SubWorkerCowActionResult>;
 }
@@ -65,6 +68,7 @@ function fallbackSnapshot(config: ConfigStore): SubWorkerCowSnapshot {
     wasmtimeVersion: null,
     workers: [],
     cowProposals: [],
+    isolatedWorktrees: [],
     codeActRuns: [],
     lastAbort: null,
     lastUpdatedAtMs: Date.now(),
@@ -187,6 +191,65 @@ export function createSubWorkerCowIpc(deps: SubWorkerCowIpcDeps): SubWorkerCowIp
     };
   };
 
+  const mergeIsolatedWorktree = async (rawInput: unknown): Promise<SubWorkerCowActionResult> => {
+    if (!isPlainRecord(rawInput)) {
+      return {
+        ok: false,
+        code: "INVALID_REQUEST",
+        message: "Invalid isolated worktree merge payload.",
+      };
+    }
+    const request: SubWorkerCowMergeWorktreeRequest = {
+      missionId: typeof rawInput["missionId"] === "string" ? rawInput["missionId"].trim() : "",
+      expectedDiffDigest:
+        typeof rawInput["expectedDiffDigest"] === "string"
+          ? rawInput["expectedDiffDigest"].trim()
+          : "",
+      ownerConfirmed: rawInput["ownerConfirmed"] === true,
+      ...(typeof rawInput["commitMessage"] === "string" && rawInput["commitMessage"].trim()
+        ? { commitMessage: rawInput["commitMessage"].trim() }
+        : {}),
+    };
+    if (!request.missionId) {
+      return { ok: false, code: "INVALID_REQUEST", message: "Missing missionId to merge." };
+    }
+    const ctrl = deps.subWorkerCow?.();
+    if (ctrl) return ctrl.mergeIsolatedWorktree(request);
+    const attached = deps.attachedClient?.();
+    if (attached) {
+      return attached.call<SubWorkerCowActionResult>("subWorkerCow.mergeIsolatedWorktree", {
+        ...request,
+      });
+    }
+    return {
+      ok: false,
+      code: "DAEMON_UNAVAILABLE",
+      message: "Sub-Worker & CoW controller is unavailable.",
+    };
+  };
+
+  const cleanupIsolatedWorktree = async (
+    rawMissionId: unknown,
+  ): Promise<SubWorkerCowActionResult> => {
+    const missionId = typeof rawMissionId === "string" ? rawMissionId.trim() : "";
+    if (!missionId) {
+      return { ok: false, code: "INVALID_REQUEST", message: "Missing missionId to discard." };
+    }
+    const ctrl = deps.subWorkerCow?.();
+    if (ctrl) return ctrl.cleanupIsolatedWorktree(missionId);
+    const attached = deps.attachedClient?.();
+    if (attached) {
+      return attached.call<SubWorkerCowActionResult>("subWorkerCow.cleanupIsolatedWorktree", {
+        missionId,
+      });
+    }
+    return {
+      ok: false,
+      code: "DAEMON_UNAVAILABLE",
+      message: "Sub-Worker & CoW controller is unavailable.",
+    };
+  };
+
   const runCodeAct = async (rawInput: unknown): Promise<SubWorkerCowActionResult> => {
     if (!isPlainRecord(rawInput)) {
       return { ok: false, code: "INVALID_REQUEST", message: "Invalid WASI CodeAct payload." };
@@ -264,6 +327,22 @@ export function createSubWorkerCowIpc(deps: SubWorkerCowIpcDeps): SubWorkerCowIp
       assertDataUnlocked("discarding a CoW build_fix worktree");
       return discardWorktree(rawProposalId);
     });
+    ipcMain.handle(
+      SUBWORKER_COW_IPC_CHANNELS.mergeIsolatedWorktree,
+      (event, rawInput: unknown) => {
+        assertWorkbenchWindow(event);
+        assertDataUnlocked("merging an isolated worker worktree");
+        return mergeIsolatedWorktree(rawInput);
+      },
+    );
+    ipcMain.handle(
+      SUBWORKER_COW_IPC_CHANNELS.cleanupIsolatedWorktree,
+      (event, rawMissionId: unknown) => {
+        assertWorkbenchWindow(event);
+        assertDataUnlocked("discarding an isolated worker worktree");
+        return cleanupIsolatedWorktree(rawMissionId);
+      },
+    );
     ipcMain.handle(SUBWORKER_COW_IPC_CHANNELS.runCodeAct, (event, rawInput: unknown) => {
       assertWorkbenchWindow(event);
       assertDataUnlocked("executing a WASI-0.3 CodeAct script");
@@ -282,6 +361,8 @@ export function createSubWorkerCowIpc(deps: SubWorkerCowIpcDeps): SubWorkerCowIp
     dispatch,
     approveApply,
     discardWorktree,
+    mergeIsolatedWorktree,
+    cleanupIsolatedWorktree,
     runCodeAct,
     abortAll,
   };

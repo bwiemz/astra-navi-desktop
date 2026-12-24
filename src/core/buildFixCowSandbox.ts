@@ -47,6 +47,8 @@ const SAFE_GIT_ARGS: readonly string[] = [
   "core.hooksPath=/dev/null",
   "-c",
   "protocol.ext.allow=never",
+  "-c",
+  "core.quotePath=false",
 ];
 
 const BWRAP_CANDIDATES: readonly string[] = [
@@ -955,21 +957,35 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
 }> {
   const worktreeReal = await realpath(worktreePath);
   const statusRes = await runSafeGit(["status", "--porcelain=v1", "-uall", "-z"], worktreePath);
-  const rawModeRes = await runSafeGit(["diff", "--raw", "--no-renames", "HEAD"], worktreePath);
+  const rawModeRes = await runSafeGit(["diff", "--raw", "--no-renames", "-z", "HEAD"], worktreePath);
   const changedFilesSet = new Set<string>();
   const securityViolations: string[] = [];
   const renamedOrigPaths = new Set<string>();
   const codeByPath = new Map<string, string>();
   const presentStatusPaths = new Set<string>();
 
-  for (const rawLine of rawModeRes.stdout.split("\n")) {
-    const trimmed = rawLine.trim();
-    if (!trimmed.startsWith(":")) continue;
-    // Format: :<oldMode> <newMode> <oldSha> <newSha> <status>\t<path>
-    const [metaPart = "", pathPart = ""] = trimmed.split("\t");
-    const tokens = metaPart.slice(1).split(" ");
-    const oldMode = tokens[0] ?? "";
-    const newMode = tokens[1] ?? "";
+  const parseRawDiffZ = (
+    rawStdout: string,
+  ): Array<{ oldMode: string; newMode: string; status: string; pathPart: string }> => {
+    const out: Array<{ oldMode: string; newMode: string; status: string; pathPart: string }> = [];
+    const tokens = rawStdout.split("\0");
+    for (let i = 0; i < tokens.length; i += 1) {
+      const meta = (tokens[i] ?? "").replace(/^\n+/, "");
+      if (!meta.startsWith(":")) continue;
+      const pathPart = tokens[i + 1] ?? "";
+      i += 1;
+      const parts = meta.slice(1).split(" ");
+      out.push({
+        oldMode: parts[0] ?? "",
+        newMode: parts[1] ?? "",
+        status: parts[4] ?? "",
+        pathPart,
+      });
+    }
+    return out;
+  };
+
+  for (const { oldMode, newMode, pathPart } of parseRawDiffZ(rawModeRes.stdout)) {
     if (oldMode === "120000" || newMode === "120000" || oldMode === "160000" || newMode === "160000") {
       securityViolations.push(
         `Refused symlink/gitlink mode (${oldMode}->${newMode}) in CoW diff for "${pathPart || "unknown"}".`,
@@ -1063,20 +1079,13 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
       await runSafeGit(["add", "--", ...batch], worktreePath, 15_000, idxEnv);
     }
     const cachedRaw = await runSafeGit(
-      ["diff", "--cached", "--raw", "--no-renames", "HEAD"],
+      ["diff", "--cached", "--raw", "--no-renames", "-z", "HEAD"],
       worktreePath,
       15_000,
       idxEnv,
     );
     const rawStatusByPath = new Map<string, { oldMode: string; newMode: string; status: string }>();
-    for (const rawLine of cachedRaw.stdout.split("\n")) {
-      const trimmed = rawLine.trim();
-      if (!trimmed.startsWith(":")) continue;
-      const [metaPart = "", pathPart = ""] = trimmed.split("\t");
-      const tokens = metaPart.slice(1).split(" ");
-      const oldMode = tokens[0] ?? "";
-      const newMode = tokens[1] ?? "";
-      const status = tokens[4] ?? "";
+    for (const { oldMode, newMode, status, pathPart } of parseRawDiffZ(cachedRaw.stdout)) {
       if (oldMode === "120000" || newMode === "120000" || oldMode === "160000" || newMode === "160000") {
         securityViolations.push(
           `Refused symlink/gitlink mode (${oldMode}->${newMode}) in CoW diff for "${pathPart || "unknown"}".`,
@@ -1590,21 +1599,62 @@ export class BuildFixCowRegistry {
         }
       }
 
-      if (liveDiff.textPatch.trim()) {
-        await runSafeGit(["apply", "--whitespace=nowarn", patchFile], proposal.repoRoot);
+      // Snapshot original host state for every touched file so a mid-apply failure rolls back
+      // cleanly instead of leaving partial edits or deletions in the host workspace.
+      const rollbackSnapshots: Array<
+        | { destAbs: string; existed: true; bytes: Buffer; mode: number }
+        | { destAbs: string; existed: false }
+      > = [];
+      for (const relPath of liveDiff.changedFiles) {
+        const safeRel = validateSafeRelativeWorktreePath(relPath);
+        const destAbs = await assertNoSymlinkPathInsideRoot(hostRepoReal, safeRel);
+        const st = await lstat(destAbs).catch(() => null);
+        if (st && st.isFile()) {
+          rollbackSnapshots.push({
+            destAbs,
+            existed: true,
+            bytes: await readFile(destAbs),
+            mode: st.mode & 0o777,
+          });
+        } else if (!st) {
+          rollbackSnapshots.push({ destAbs, existed: false });
+        }
       }
-      for (const { bin, destAbs, srcAbs } of verifiedBinaries) {
-        if (bin.action === "delete") {
-          await rm(destAbs, { force: true });
-          continue;
+
+      try {
+        if (liveDiff.textPatch.trim()) {
+          await runSafeGit(["apply", "--whitespace=nowarn", patchFile], proposal.repoRoot);
         }
-        if (!srcAbs) continue;
-        await mkdir(dirname(destAbs), { recursive: true });
-        const data = await readFile(srcAbs);
-        await writeFileDurably(destAbs, data, bin.mode || 0o644);
-        if (process.platform !== "win32" && bin.mode) {
-          await chmod(destAbs, bin.mode).catch(() => undefined);
+        for (const { bin, destAbs, srcAbs } of verifiedBinaries) {
+          if (bin.action === "delete") {
+            await rm(destAbs, { force: true });
+            continue;
+          }
+          if (!srcAbs) continue;
+          await mkdir(dirname(destAbs), { recursive: true });
+          const data = await readFile(srcAbs);
+          await writeFileDurably(destAbs, data, bin.mode || 0o644);
+          if (process.platform !== "win32" && bin.mode) {
+            await chmod(destAbs, bin.mode).catch(() => undefined);
+          }
         }
+      } catch (applyErr) {
+        for (const snap of rollbackSnapshots) {
+          try {
+            if (snap.existed) {
+              await mkdir(dirname(snap.destAbs), { recursive: true });
+              await writeFileDurably(snap.destAbs, snap.bytes, snap.mode || 0o644);
+              if (process.platform !== "win32" && snap.mode) {
+                await chmod(snap.destAbs, snap.mode).catch(() => undefined);
+              }
+            } else {
+              await rm(snap.destAbs, { force: true });
+            }
+          } catch {
+            // Best-effort rollback of each file; surface the original apply error below.
+          }
+        }
+        throw applyErr;
       }
     } catch (err) {
       return {

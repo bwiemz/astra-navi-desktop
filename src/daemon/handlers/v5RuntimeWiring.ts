@@ -1,4 +1,5 @@
 import { AttentionArbiter } from "../../core/attention.ts";
+import type { MissionControl } from "../../core/missions.ts";
 import type { Brain } from "../../core/brain.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { CausalDryRunner } from "../../core/dryRun.ts";
@@ -133,6 +134,7 @@ export interface V5RuntimeWiringDeps {
   readonly getEngine?: () => LocalEngine | null;
   readonly getManagedLlamaServer?: () => ManagedLlamaServerBackend | null;
   readonly getWorkspaceDir: () => string;
+  readonly getMissions?: () => MissionControl | null;
   readonly isLocked: () => boolean;
   readonly getMemoryStore?: () => MemoryStore | null;
   readonly getMemoryDreamer?: () => MemoryDreamer | null;
@@ -270,6 +272,7 @@ export function createV5RuntimeHandlers(deps: V5RuntimeWiringDeps): V5RuntimeHan
     config: deps.config,
     isLocked: deps.isLocked,
     getWorkspaceDir: deps.getWorkspaceDir,
+    ...(deps.getMissions ? { getMissions: deps.getMissions } : {}),
     getResourceGovernor: deps.getResourceGovernor,
     getExclusionPolicy: deps.getExclusionPolicy,
   });

@@ -159,6 +159,7 @@
     <string name="approval_toast_unreachable">PC ステーションに接続できませんでした</string>
     <string name="approval_toast_sign_in">サインインして承認を完了してください</string>
     <string name="approval_toast_stepup_cancelled">本人確認がキャンセルされました。承認はまだ送信されていません — ステーション画面から回答できます</string>
+    <string name="approval_toast_stepup_expired">本人確認の有効期限が切れました。何も送信されていません — ステーション画面から回答してください</string>
     <string name="approval_toast_stepup_failed">承認を完了できませんでした。ステーション画面に保留のまま残っています</string>
     <string name="offline_queue_for_pc_button">PC ステーション用にキュー</string>
     <string name="offline_queued_for_pc_status">PC ステーション用にキューしました — 再接続時に自動送信されます。</string>

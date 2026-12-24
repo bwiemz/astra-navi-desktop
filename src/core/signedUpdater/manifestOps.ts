@@ -4,6 +4,7 @@ import { withoutSecrets } from "../secrets.ts";
 import {
   DEFAULT_PINNED_MANIFEST_ORIGINS,
   downloadPinnedArtifact,
+  effectiveManifestFreshness,
   selectManifestArtifact,
   stageVerifiedBytesAtomically,
   validatePinnedHttpsUrl,
@@ -349,11 +350,13 @@ export async function runStageManifestUpdate(
     return { ok: false, code: "STAGING_FAILED", reason: stagedWrite.reason };
   }
 
+  const freshness = effectiveManifestFreshness(verified.manifest);
   const stagedRecord: StagedUpdateRecord = {
     version: verified.manifest.appVersion,
     channel: state.channel,
-    sequenceNumber: verified.manifest.sequenceNumber,
-    issuedAt: verified.manifest.issuedAt,
+    sequenceNumber: freshness.sequenceNumber,
+    rootSequenceNumber: verified.manifest.sequenceNumber,
+    issuedAt: freshness.issuedAt,
     artifactId: artifact.id,
     artifactPath: stagedWrite.path,
     sha256: stagedWrite.sha256,

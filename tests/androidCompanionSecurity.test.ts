@@ -753,7 +753,9 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
 
     // QR scanner must keep cameraCaptureInFlight clean (no CameraCaptureProvider inside launchQrScanner)
     const qrStart = main.indexOf("void launchQrScanner()");
-    const qrEnd = main.indexOf("private boolean consumeValidStepUpNonce(", qrStart);
+    expect(qrStart).toBeGreaterThan(-1);
+    const qrEnd = main.indexOf("consumeValidStepUpNonce(", qrStart);
+    expect(qrEnd).toBeGreaterThan(qrStart);
     expect(main.slice(qrStart, qrEnd)).not.toContain("CameraCaptureProvider");
 
     const receiver = await readFile(join(PHONE_JAVA, "ApprovalActionReceiver.java"), "utf8");

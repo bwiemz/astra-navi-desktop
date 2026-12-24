@@ -907,6 +907,8 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
       await self.resourceGovernor?.dispose().catch(() => undefined);
       self.resourceGovernor = null;
       self.customBrainManager = null;
+      self.companionState?.dispose();
+      await self.companionState?.flush().catch(() => undefined);
       self.companionState = null;
       await self.dailyRituals?.flush().catch(() => undefined);
       self.dailyRituals = null;

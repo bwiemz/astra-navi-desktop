@@ -17,6 +17,7 @@ import {
   DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
   compareRuntimeSemver,
   downloadPinnedArtifact,
+  effectiveManifestFreshness,
   stageVerifiedBytesAtomically,
   verifyBytesSha256,
   verifyPinnedBinaryBeforeSpawn,
@@ -1487,14 +1488,16 @@ export async function provisionLlamaGpuPlugin(
 
   let updatedFloor: UpdateFloorState | null = floorState;
   if (options.floorStore && options.recordFloor !== false) {
+    const freshness = effectiveManifestFreshness(verifiedManifest.manifest);
     updatedFloor = await options.floorStore.advanceFloor({
-      sequenceNumber: verifiedManifest.manifest.sequenceNumber,
+      sequenceNumber: freshness.sequenceNumber,
+      rootSequenceNumber: verifiedManifest.manifest.sequenceNumber,
       minInstalledVersion:
         floorState &&
         compareRuntimeSemver(floorState.minInstalledVersion, verifiedManifest.manifest.appVersion) > 0
           ? floorState.minInstalledVersion
           : verifiedManifest.manifest.appVersion,
-      lastManifestIssuedAt: verifiedManifest.manifest.issuedAt,
+      lastManifestIssuedAt: freshness.issuedAt,
     });
   }
 

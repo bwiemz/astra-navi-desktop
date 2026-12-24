@@ -323,7 +323,21 @@ public final class MainActivity extends Activity {
             intent.removeExtra(ApprovalActionReceiver.EXTRA_IS_RECOVERY);
             intent.removeExtra(ApprovalActionReceiver.EXTRA_ALLOW);
             intent.removeExtra(ApprovalActionReceiver.EXTRA_NOTIFY_ID);
-            if (!consumeValidStepUpNonce(nonce, targetId, isRecovery, hasAllow, allow)) {
+            StepUpNonceResult stepUpCheck =
+                    consumeValidStepUpNonce(nonce, targetId, isRecovery, hasAllow, allow);
+            if (stepUpCheck == StepUpNonceResult.EXPIRED) {
+                Log.i("AstraApproval", "Biometric step-up notification expired; nothing sent");
+                NotificationManager nm = getSystemService(NotificationManager.class);
+                if (nm != null) nm.cancel(ApprovalActionReceiver.STEP_UP_NOTIFY_ID);
+                render();
+                Toast.makeText(
+                                this,
+                                R.string.approval_toast_stepup_expired,
+                                Toast.LENGTH_LONG)
+                        .show();
+                return true;
+            }
+            if (stepUpCheck != StepUpNonceResult.VALID) {
                 Log.w("AstraApproval", "Rejected unauthenticated ACTION_BIOMETRIC_STEP_UP intent");
                 return false;
             }
@@ -453,12 +467,20 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private enum StepUpNonceResult {
+        VALID,
+        EXPIRED,
+        INVALID
+    }
+
     /**
      * Verifies and consumes the single-use SecureRandom step-up nonce minted by non-exported
      * ApprovalActionReceiver. Fails closed and immediately clears the stored record on read so
      * third-party apps cannot forge or replay ACTION_BIOMETRIC_STEP_UP on exported MainActivity.
+     * Distinguishes a legitimately signed expired notification (EXPIRED) from unauthenticated
+     * intents (INVALID) only after constant-time nonce and bound-field verification succeeds.
      */
-    private boolean consumeValidStepUpNonce(
+    private StepUpNonceResult consumeValidStepUpNonce(
             String nonce, String targetId, boolean isRecovery, boolean hasAllow, boolean allow) {
         String storedNonce = prefs.getString(ApprovalActionReceiver.KEY_PENDING_STEP_UP_NONCE, null);
         String storedId =
@@ -486,13 +508,18 @@ public final class MainActivity extends Activity {
                 || !hasStoredAllow
                 || allow != storedAllow
                 || !validId
-                || !targetId.equals(storedId)
-                || expiresAt <= System.currentTimeMillis()) {
-            return false;
+                || !targetId.equals(storedId)) {
+            return StepUpNonceResult.INVALID;
         }
-        return MessageDigest.isEqual(
+        if (!MessageDigest.isEqual(
                 nonce.getBytes(StandardCharsets.UTF_8),
-                storedNonce.getBytes(StandardCharsets.UTF_8));
+                storedNonce.getBytes(StandardCharsets.UTF_8))) {
+            return StepUpNonceResult.INVALID;
+        }
+        if (expiresAt <= System.currentTimeMillis()) {
+            return StepUpNonceResult.EXPIRED;
+        }
+        return StepUpNonceResult.VALID;
     }
 
     private boolean noteHandoffIntent(Intent intent) {

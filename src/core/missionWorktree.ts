@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { constants as fsConstants, existsSync } from "node:fs";
-import { lstat, mkdir, realpath, rm } from "node:fs/promises";
+import { lstat, mkdir, readdir, realpath, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { withGitSafetySettings } from "./gitRepoSafety.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
@@ -552,6 +552,139 @@ export class MissionWorktreeManager {
       out.push({ ...entry });
     }
     return out;
+  }
+
+  /**
+   * Scans `<runtimeDir>/git-worktrees` for orphaned `astra/mission-*` git worktrees left behind
+   * after an abrupt crash (before durable outcome persistence completed) and registers them so
+   * they appear in listings, can be diffed/merged, or cleaned up along with their branch and git
+   * worktree entry.
+   */
+  async discoverOrphanedWorktrees(): Promise<MissionWorktreeInfo[]> {
+    const base = join(this.runtimeDir, "git-worktrees");
+    const baseStat = await lstat(base).catch(() => null);
+    if (!baseStat || baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+      return [];
+    }
+    const baseReal = await realpath(base).catch(() => resolve(base));
+    const entries = await readdir(baseReal, { withFileTypes: true }).catch(() => []);
+    const trackedPaths = new Set<string>();
+    for (const wt of this.worktrees.values()) {
+      trackedPaths.add(resolve(wt.worktreePath));
+    }
+
+    const discovered: MissionWorktreeInfo[] = [];
+    for (const dirent of entries) {
+      if (!dirent.isDirectory() || dirent.isSymbolicLink()) continue;
+      const candidateRaw = join(baseReal, dirent.name);
+      const candidateStat = await lstat(candidateRaw).catch(() => null);
+      if (!candidateStat || candidateStat.isSymbolicLink() || !candidateStat.isDirectory()) {
+        continue;
+      }
+      const worktreePath = await realpath(candidateRaw).catch(() => resolve(candidateRaw));
+      if (trackedPaths.has(worktreePath)) continue;
+      if (!existsSync(join(worktreePath, ".git"))) continue;
+
+      let commonDirRaw: string;
+      try {
+        commonDirRaw = (
+          await this.gitExec(["rev-parse", "--git-common-dir"], { cwd: worktreePath })
+        ).stdout.trim();
+      } catch {
+        continue;
+      }
+      if (!commonDirRaw) continue;
+      const commonDirAbs = resolve(worktreePath, commonDirRaw);
+      let repoRootCandidate =
+        basename(commonDirAbs) === ".git" ? dirname(commonDirAbs) : "";
+      if (!repoRootCandidate) {
+        const wtList = await this.gitExec(["worktree", "list", "--porcelain"], {
+          cwd: worktreePath,
+        })
+          .then((r) => r.stdout)
+          .catch(() => "");
+        const firstLine = wtList.split(/\r?\n/).find((line) => line.startsWith("worktree "));
+        if (firstLine) {
+          repoRootCandidate = firstLine.slice("worktree ".length).trim();
+        }
+      }
+      if (!repoRootCandidate || !existsSync(repoRootCandidate)) continue;
+      let repoRoot: string;
+      try {
+        repoRoot = await this.validateRepoPath(repoRootCandidate);
+      } catch {
+        continue;
+      }
+
+      const branchRaw = await this.gitExec(["symbolic-ref", "--quiet", "--short", "HEAD"], {
+        cwd: worktreePath,
+      })
+        .then((res) => res.stdout.trim())
+        .catch(() => "");
+      let branch: string;
+      let missionId: string;
+      if (branchRaw.startsWith("astra/mission-")) {
+        const extracted = branchRaw.slice("astra/mission-".length);
+        try {
+          missionId = validateMissionWorktreeId(extracted);
+          branch = validateGitRefName(branchRaw);
+        } catch {
+          continue;
+        }
+      } else {
+        const dirMatch = dirent.name.match(/^(.+)-[0-9a-f]{8}$/i);
+        if (!dirMatch?.[1]) continue;
+        try {
+          missionId = validateMissionWorktreeId(dirMatch[1]);
+          branch = validateGitRefName(`astra/mission-${missionId}`);
+        } catch {
+          continue;
+        }
+        if (!(await this.isLocalBranch(repoRoot, branch))) continue;
+      }
+      if (this.worktrees.has(missionId)) continue;
+
+      const baseBranch = await this.gitExec(["symbolic-ref", "--quiet", "--short", "HEAD"], {
+        cwd: repoRoot,
+      })
+        .then((res) => res.stdout.trim())
+        .catch(() => "HEAD");
+      let baseCommit = await this.gitExec(
+        baseBranch && baseBranch !== "HEAD"
+          ? ["merge-base", baseBranch, branch]
+          : ["rev-parse", "HEAD"],
+        { cwd: repoRoot },
+      )
+        .then((res) => res.stdout.trim())
+        .catch(() => "");
+      if (!/^[0-9a-f]{40}$/i.test(baseCommit)) {
+        baseCommit = await this.gitExec(["rev-parse", "HEAD"], { cwd: repoRoot })
+          .then((res) => res.stdout.trim())
+          .catch(() => "");
+      }
+      if (!/^[0-9a-f]{40}$/i.test(baseCommit)) continue;
+
+      const createdMs =
+        Number.isFinite(candidateStat.birthtimeMs) && candidateStat.birthtimeMs > 0
+          ? candidateStat.birthtimeMs
+          : candidateStat.mtimeMs;
+      const info: MissionWorktreeInfo = {
+        missionId,
+        repoRoot,
+        worktreePath,
+        branch,
+        baseBranch: baseBranch || "HEAD",
+        baseCommit,
+        createdAt: Number.isFinite(createdMs)
+          ? new Date(createdMs).toISOString()
+          : this.now().toISOString(),
+        state: "active",
+      };
+      this.worktrees.set(missionId, info);
+      trackedPaths.add(worktreePath);
+      discovered.push({ ...info });
+    }
+    return discovered;
   }
 
   /** Re-registers a persisted active worktree after daemon/app restart if its folder still exists, resolving `baseCommit` from git if redacted. */

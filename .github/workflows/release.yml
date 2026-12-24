@@ -1280,6 +1280,10 @@ jobs:
           fi
           while IFS= read -r -d '' file; do
             base="$(basename "${file}")"
+            # GitHub Releases replaces spaces in uploaded asset filenames with dots.
+            # Normalize before computing SHA256SUMS.txt and runtime-manifest.json so every
+            # checksum entry and download URL matches GitHub Releases verbatim.
+            base="${base// /.}"
             if [[ -e "upload/${base}" ]]; then
               existing_sha="$(sha256sum "upload/${base}" | awk '{print $1}')"
               incoming_sha="$(sha256sum "${file}" | awk '{print $1}')"

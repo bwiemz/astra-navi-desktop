@@ -9,6 +9,7 @@ import {
   DEFAULT_PINNED_MANIFEST_ORIGINS,
   DEFAULT_SIGNED_MANIFEST_URL,
   DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
+  effectiveManifestFreshness,
   negotiateCompanionProtocol,
   selectManifestArtifact,
   validatePinnedHttpsUrl,
@@ -841,6 +842,7 @@ export interface CheckSignedRuntimeUpdateOptions {
   pinnedManifestOrigins?: readonly PinnedOriginRule[];
   allowedRedirectOrigins?: readonly string[];
   trustedPublicKeysPem?: readonly string[];
+  trustedTimestampPublicKeysPem?: readonly string[];
   floorStore?: UpdateFloorStore;
   floorState?: UpdateFloorState | null;
   recordFloor?: boolean;
@@ -863,6 +865,9 @@ export interface SignedRuntimeUpdateCheckResult extends UpdateCheckResult {
   manifest?: SignedRuntimeManifest;
   selectedArtifact?: SignedRuntimeArtifact | null;
   companionProtocol?: CompanionProtocolNegotiationResult;
+  /** Advance notice when the root-signed base manifest is >= 150 days old (180-day cap). */
+  rootRenewalWarning?: string;
+  daysUntilRootCap?: number;
   errorCode?: string;
 }
 
@@ -1037,7 +1042,7 @@ export async function checkSignedRuntimeUpdate(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
   try {
-    let fetched = await fetchManifestWithPinnedRedirects(pinnedManifestUrl, controller.signal);
+    const fetched = await fetchManifestWithPinnedRedirects(pinnedManifestUrl, controller.signal);
     if (!fetched.ok) {
       return {
         status: "error",
@@ -1049,50 +1054,102 @@ export async function checkSignedRuntimeUpdate(
       };
     }
     let response = fetched.response;
-    if (response.status === 404 && !options.manifestUrl && allowPrereleases) {
-      await response.body?.cancel().catch(() => undefined);
-      const listResp = await fetchFn(GITHUB_RELEASES_LIST_API, {
-        redirect: "error",
-        headers: {
-          Accept: "application/vnd.github+json",
-          "User-Agent": `AstraNaviDesktop/${options.currentVersion}`,
-        },
-        signal: controller.signal,
-      });
-      if (listResp.ok && (!listResp.url || isPinnedApiResponseUrl(listResp.url))) {
-        const listJson = JSON.parse(await readBoundedText(listResp, MAX_RELEASE_RESPONSE_BYTES)) as unknown;
-        if (Array.isArray(listJson)) {
-          let bestTag: string | null = null;
-          let bestVer = "";
-          for (const item of listJson) {
-            if (!item || typeof item !== "object") continue;
-            const rec = item as Record<string, unknown>;
-            if (rec["draft"] === true) continue;
-            const tag = typeof rec["tag_name"] === "string" ? rec["tag_name"].trim() : "";
-            const ver = tag.replace(/^v/i, "");
-            if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tag) || /^v/i.test(ver) || !parseSemverFull(ver)) {
-              continue;
-            }
-            if (!bestTag || compareSemver(ver, bestVer) > 0) {
-              bestTag = tag;
-              bestVer = ver;
+    let rawBody: string | null = null;
+    let parsedJson: unknown = null;
+
+    if (!options.manifestUrl && allowPrereleases) {
+      let stableVersion: string | null = null;
+      if (response.ok) {
+        rawBody = await readBoundedText(response, MAX_MANIFEST_RESPONSE_BYTES);
+        try {
+          parsedJson = JSON.parse(rawBody);
+          if (
+            parsedJson &&
+            typeof parsedJson === "object" &&
+            typeof (parsedJson as Record<string, unknown>)["appVersion"] === "string"
+          ) {
+            const candidateVer = ((parsedJson as Record<string, unknown>)["appVersion"] as string).trim();
+            if (parseSemverFull(candidateVer)) {
+              stableVersion = candidateVer;
             }
           }
-          if (bestTag) {
-            const fallbackUrl = `${PINNED_RELEASES_BASE}/download/${bestTag}/runtime-manifest.json`;
-            fetched = await fetchManifestWithPinnedRedirects(fallbackUrl, controller.signal);
-            if (!fetched.ok) {
-              return {
-                status: "error",
-                channel,
-                managedChannel,
-                currentVersion: options.currentVersion,
-                errorCode: fetched.errorCode,
-                reason: fetched.reason,
-              };
-            }
-            response = fetched.response;
+        } catch {
+          parsedJson = null;
+        }
+      } else if (response.status === 404) {
+        await response.body?.cancel().catch(() => undefined);
+      }
+
+      if (response.status === 404 || response.ok) {
+        let listResp: Response | null = null;
+        try {
+          listResp = await fetchFn(GITHUB_RELEASES_LIST_API, {
+            redirect: "error",
+            headers: {
+              Accept: "application/vnd.github+json",
+              "User-Agent": `AstraNaviDesktop/${options.currentVersion}`,
+            },
+            signal: controller.signal,
+          });
+        } catch {
+          // If the releases list endpoint is unavailable while `releases/latest` succeeded,
+          // keep the stable manifest response instead of failing the whole check.
+          listResp = null;
+        }
+        if (listResp && listResp.ok && (!listResp.url || isPinnedApiResponseUrl(listResp.url))) {
+          let listJson: unknown = null;
+          try {
+            listJson = JSON.parse(await readBoundedText(listResp, MAX_RELEASE_RESPONSE_BYTES));
+          } catch {
+            listJson = null;
           }
+          if (Array.isArray(listJson)) {
+            let bestTag: string | null = null;
+            let bestVer = "";
+            for (const item of listJson) {
+              if (!item || typeof item !== "object") continue;
+              const rec = item as Record<string, unknown>;
+              if (rec["draft"] === true) continue;
+              const tag = typeof rec["tag_name"] === "string" ? rec["tag_name"].trim() : "";
+              const ver = tag.replace(/^v/i, "");
+              if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tag) || /^v/i.test(ver) || !parseSemverFull(ver)) {
+                continue;
+              }
+              if (!bestTag || compareSemver(ver, bestVer) > 0) {
+                bestTag = tag;
+                bestVer = ver;
+              }
+            }
+            const shouldPreferTag =
+              bestTag !== null &&
+              (response.status === 404 ||
+                stableVersion === null ||
+                compareSemver(bestVer, stableVersion) > 0);
+            if (bestTag && shouldPreferTag) {
+              const fallbackUrl = `${PINNED_RELEASES_BASE}/download/${bestTag}/runtime-manifest.json`;
+              const altFetched = await fetchManifestWithPinnedRedirects(fallbackUrl, controller.signal);
+              if (!altFetched.ok) {
+                if (response.status === 404) {
+                  return {
+                    status: "error",
+                    channel,
+                    managedChannel,
+                    currentVersion: options.currentVersion,
+                    errorCode: altFetched.errorCode,
+                    reason: altFetched.reason,
+                  };
+                }
+              } else if (altFetched.response.ok || response.status === 404) {
+                response = altFetched.response;
+                rawBody = null;
+                parsedJson = null;
+              } else {
+                await altFetched.response.body?.cancel().catch(() => undefined);
+              }
+            }
+          }
+        } else if (listResp) {
+          await listResp.body?.cancel().catch(() => undefined);
         }
       }
     }
@@ -1107,13 +1164,20 @@ export async function checkSignedRuntimeUpdate(
       };
     }
 
-    const rawBody = await readBoundedText(response, MAX_MANIFEST_RESPONSE_BYTES);
-    const parsedJson: unknown = JSON.parse(rawBody);
+    if (rawBody === null) {
+      rawBody = await readBoundedText(response, MAX_MANIFEST_RESPONSE_BYTES);
+    }
+    if (parsedJson === null) {
+      parsedJson = JSON.parse(rawBody);
+    }
 
     const floorState = options.floorStore ? await options.floorStore.load() : (options.floorState ?? null);
     const verified = verifySignedRuntimeManifest(parsedJson, {
       currentVersion: options.currentVersion,
       trustedPublicKeysPem: options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
+      ...(options.trustedTimestampPublicKeysPem
+        ? { trustedTimestampPublicKeysPem: options.trustedTimestampPublicKeysPem }
+        : {}),
       floorState,
       ...(options.nowMs ? { nowMs: options.nowMs } : {}),
     });
@@ -1134,13 +1198,15 @@ export async function checkSignedRuntimeUpdate(
     }
 
     if (options.floorStore && options.recordFloor !== false) {
+      const freshness = effectiveManifestFreshness(verified.manifest);
       await options.floorStore.advanceFloor({
-        sequenceNumber: verified.manifest.sequenceNumber,
+        sequenceNumber: freshness.sequenceNumber,
+        rootSequenceNumber: verified.manifest.sequenceNumber,
         minInstalledVersion:
           floorState && compareSemver(floorState.minInstalledVersion, verified.manifest.appVersion) > 0
             ? floorState.minInstalledVersion
             : verified.manifest.appVersion,
-        lastManifestIssuedAt: verified.manifest.issuedAt,
+        lastManifestIssuedAt: freshness.issuedAt,
       });
     }
 
@@ -1170,6 +1236,13 @@ export async function checkSignedRuntimeUpdate(
           })
         : undefined;
 
+    if (verified.rootRenewalWarning) {
+      console.warn(`[updateCheck] ${verified.rootRenewalWarning}`);
+    }
+    const baseReason = verified.updateAvailable
+      ? `Verified Astra Navi Desktop v${verified.manifest.appVersion} (seq #${verified.manifest.sequenceNumber}) is available.`
+      : `You are running the latest verified release (v${options.currentVersion}, seq #${verified.manifest.sequenceNumber}).`;
+
     return {
       status: verified.updateAvailable ? "update-available" : "up-to-date",
       channel,
@@ -1180,9 +1253,15 @@ export async function checkSignedRuntimeUpdate(
       manifest: verified.manifest,
       selectedArtifact,
       ...(companionProtocol ? { companionProtocol } : {}),
-      reason: verified.updateAvailable
-        ? `Verified Astra Navi Desktop v${verified.manifest.appVersion} (seq #${verified.manifest.sequenceNumber}) is available.`
-        : `You are running the latest verified release (v${options.currentVersion}, seq #${verified.manifest.sequenceNumber}).`,
+      ...(verified.rootRenewalWarning
+        ? {
+            rootRenewalWarning: verified.rootRenewalWarning,
+            daysUntilRootCap: verified.daysUntilRootCap,
+          }
+        : {}),
+      reason: verified.rootRenewalWarning
+        ? `${baseReason} Warning: ${verified.rootRenewalWarning}`
+        : baseReason,
     };
   } catch (error) {
     return {
