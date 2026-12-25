@@ -804,6 +804,9 @@ describe("other browser windows during a look", () => {
     expect(has(native, /MayBeSeenThrough\(hwnd\)\)/)).toBe(true);
     expect(has(script, /minimized = \(.*IsIconic\(\$hwnd\) -or .*IsCloaked\(\$hwnd\)\)/)).toBe(true);
     expect(has(script, /seeThrough = \[WinAiBridge\]::MayBeSeenThrough\(\$hwnd\)/)).toBe(true);
+    // And where the desktop starts: a monitor to the left of the first has places below 0.
+    expect(has(native, /new DesktopLayoutResult\(items\.ToArray\(\), deskW, deskH, deskX, deskY\)/)).toBe(true);
+    expect(has(script, /originX = \$bounds\.X; originY = \$bounds\.Y/)).toBe(true);
   });
 });
 
@@ -923,6 +926,57 @@ describe("windows on another workspace", () => {
       expect(hitTestFromLayout(here, 500, 400)?.app).toBe("KeePassXC");
       expect((await look(here)).masks).toEqual([{ x: 300, y: 200, width: 700, height: 500 }]);
     }
+  });
+
+  it("are found on monitors that are scaled, turned, or left of the first one", async () => {
+    const hypr = (...monitors: object[]): DesktopLayout =>
+      parseHyprlandClientsJson(
+        clients([{ address: "0x1", class: "Code" }]),
+        JSON.stringify(monitors.map((m) => ({ x: 0, y: 0, activeWorkspace: { id: 1, name: "" }, ...m }))),
+      );
+    const size = ({ width, height, originX, originY }: DesktopLayout): unknown[] => [
+      width,
+      height,
+      originX,
+      originY,
+    ];
+    // Hyprland tells a monitor's own pixels, and everything else in scaled ones.
+    const uhd = { width: 3840, height: 2160, scale: 1.5 };
+    expect(size(hypr(uhd))).toEqual([2560, 1440, undefined, undefined]);
+    expect(size(hypr({ ...uhd, transform: 1 }))).toEqual([1440, 2560, undefined, undefined]);
+    expect(size(hypr({ ...uhd, transform: 2 }))).toEqual([2560, 1440, undefined, undefined]);
+    const plain = { width: 1920, height: 1080, scale: 1, transform: 0 };
+    expect(size(hypr(plain, { ...plain, x: 1920 }))).toEqual([3840, 1080, undefined, undefined]);
+    expect(size(hypr(plain, { ...plain, x: -1920 }))).toEqual([3840, 1080, -1920, undefined]);
+    expect(size(hypr(plain, { ...uhd, x: 0, y: -1440 }))).toEqual([2560, 2520, undefined, -1440]);
+    expect(size(hypr())).toEqual([1920, 1080, undefined, undefined]);
+    // Sway tells every size as it is used.
+    const outputs = [{ rect: { x: 0, y: 0, width: 1920, height: 1080 } }];
+    const left = { rect: { x: -1280, y: 0, width: 1280, height: 720 } };
+    expect(size(parseSwayTreeJson("{}", JSON.stringify(outputs)))).toEqual([
+      1920,
+      1080,
+      undefined,
+      undefined,
+    ]);
+    expect(size(parseSwayTreeJson("{}", JSON.stringify([...outputs, left])))).toEqual([
+      3200,
+      1080,
+      -1280,
+      undefined,
+    ]);
+
+    // A window there is on the desktop.
+    const vault: Client = { address: "0x2", class: "KeePassXC", at: [-900, 200], size: [700, 500], workspace: 2 };
+    const beside = parseHyprlandClientsJson(
+      clients([{ address: "0x1", class: "Code" }, vault]),
+      JSON.stringify([
+        { ...plain, x: 0, y: 0, activeWorkspace: { id: 1, name: "" } },
+        { ...plain, x: -1920, y: 0, activeWorkspace: { id: 2, name: "" } },
+      ]),
+    );
+    const { masks } = await look(beside, { wholeScreen: true });
+    expect(masks).toEqual([{ x: -900, y: 200, width: 700, height: 500 }]);
   });
 
   it("picks the one on the screen when several windows fit the words", async () => {

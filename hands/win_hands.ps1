@@ -284,7 +284,7 @@ switch ($VerbName) {
     }
     [void][WinAiBridge]::EnumWindows($cb, [IntPtr]::Zero)
     $bounds = [System.Windows.Forms.SystemInformation]::VirtualScreen
-    @{ windows = $items; width = $bounds.Width; height = $bounds.Height } | ConvertTo-Json -Depth 4 -Compress
+    @{ windows = $items; width = $bounds.Width; height = $bounds.Height; originX = $bounds.X; originY = $bounds.Y } | ConvertTo-Json -Depth 4 -Compress
   }
   "window-at" {
     $pt = New-Object System.Drawing.Point ([int]$payload.x), ([int]$payload.y)

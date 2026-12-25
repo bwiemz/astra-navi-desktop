@@ -785,32 +785,50 @@ function tilingLayer(w: {
   return base + 1 + (w.besideFullScreen ? 0 : w.place);
 }
 
+/** The desktop that monitors make up together. One left of or above the first starts below 0. */
+function desktopOf(
+  monitors: readonly { x: number; y: number; width: number; height: number }[],
+): Pick<DesktopLayout, "width" | "height" | "originX" | "originY" | "edgesKnown"> {
+  const shown = monitors.filter((m) => m.width > 0 && m.height > 0);
+  if (shown.length === 0) return { width: 1920, height: 1080 };
+  const originX = Math.min(0, ...shown.map((m) => m.x));
+  const originY = Math.min(0, ...shown.map((m) => m.y));
+  return {
+    width: Math.max(...shown.map((m) => m.x + m.width)) - originX,
+    height: Math.max(...shown.map((m) => m.y + m.height)) - originY,
+    ...(originX < 0 ? { originX } : {}),
+    ...(originY < 0 ? { originY } : {}),
+    edgesKnown: true,
+  };
+}
+
 /** Parses `hyprctl -j clients` + optional `hyprctl -j monitors` into `DesktopLayout`. */
 export function parseHyprlandClientsJson(
   clientsJson: string,
   monitorsJson?: string,
   activeAddress?: string,
 ): DesktopLayout {
-  let width = 1920;
-  let height = 1080;
+  let desktop = desktopOf([]);
   const visibleWorkspaceIds = new Set<number>();
   if (monitorsJson) {
     try {
       const monitors = JSON.parse(monitorsJson) as unknown;
       if (Array.isArray(monitors)) {
-        let maxX = 0;
-        let maxY = 0;
+        const boxes: { x: number; y: number; width: number; height: number }[] = [];
         for (const m of monitors) {
           if (typeof m !== "object" || m === null) continue;
           const rec = m as Record<string, unknown>;
-          const mx = typeof rec["x"] === "number" ? rec["x"] : 0;
-          const my = typeof rec["y"] === "number" ? rec["y"] : 0;
-          const mw = typeof rec["width"] === "number" ? rec["width"] : 0;
-          const mh = typeof rec["height"] === "number" ? rec["height"] : 0;
-          if (mw > 0 && mh > 0) {
-            maxX = Math.max(maxX, mx + mw);
-            maxY = Math.max(maxY, my + mh);
-          }
+          const told = (key: string): number => (typeof rec[key] === "number" ? rec[key] : 0);
+          // Its size is told in the panel's own pixels, all else (places, windows) scaled and turned.
+          const scale = told("scale") > 0 ? told("scale") : 1;
+          const [w, h] = [told("width") / scale, told("height") / scale];
+          const turned = told("transform") % 2 === 1;
+          boxes.push({
+            x: told("x"),
+            y: told("y"),
+            width: Math.round(turned ? h : w),
+            height: Math.round(turned ? w : h),
+          });
           const activeWs = rec["activeWorkspace"];
           if (activeWs && typeof activeWs === "object") {
             const wsId = (activeWs as Record<string, unknown>)["id"];
@@ -826,10 +844,7 @@ export function parseHyprlandClientsJson(
             }
           }
         }
-        if (maxX > 0 && maxY > 0) {
-          width = maxX;
-          height = maxY;
-        }
+        desktop = desktopOf(boxes);
       }
     } catch {
       // Keep default dimensions.
@@ -840,9 +855,9 @@ export function parseHyprlandClientsJson(
   try {
     parsed = JSON.parse(clientsJson);
   } catch {
-    return { windows: [], width, height };
+    return { windows: [], ...desktop };
   }
-  if (!Array.isArray(parsed)) return { windows: [], width, height };
+  if (!Array.isArray(parsed)) return { windows: [], ...desktop };
 
   const clientWorkspaceId = (c: Record<string, unknown>): number | null => {
     const ws = c["workspace"];
@@ -932,39 +947,33 @@ export function parseHyprlandClientsJson(
   }
   // Hyprland exposes focusHistoryID, not visual z-order (floating windows sit above focused tiled
   // windows): `layer` says what is known.
-  return { windows, width, height, stackingOrderReliable: false };
+  return { windows, ...desktop, stackingOrderReliable: false };
 }
 
 /** Parses `swaymsg -t get_tree` + optional `swaymsg -t get_outputs` into `DesktopLayout`. */
 export function parseSwayTreeJson(treeJson: string, outputsJson?: string): DesktopLayout {
-  let width = 1920;
-  let height = 1080;
+  let desktop = desktopOf([]);
   const visibleWorkspaces = new Set<string>();
   if (outputsJson) {
     try {
       const outputs = JSON.parse(outputsJson) as unknown;
       if (Array.isArray(outputs)) {
-        let maxX = 0;
-        let maxY = 0;
+        const boxes: { x: number; y: number; width: number; height: number }[] = [];
         for (const o of outputs) {
           if (typeof o !== "object" || o === null) continue;
           const shown = (o as Record<string, unknown>)["current_workspace"];
           if (typeof shown === "string") visibleWorkspaces.add(shown);
           const rect = (o as Record<string, unknown>)["rect"] as Record<string, unknown> | undefined;
           if (!rect) continue;
-          const ox = typeof rect["x"] === "number" ? rect["x"] : 0;
-          const oy = typeof rect["y"] === "number" ? rect["y"] : 0;
-          const ow = typeof rect["width"] === "number" ? rect["width"] : 0;
-          const oh = typeof rect["height"] === "number" ? rect["height"] : 0;
-          if (ow > 0 && oh > 0) {
-            maxX = Math.max(maxX, ox + ow);
-            maxY = Math.max(maxY, oy + oh);
-          }
+          const told = (key: string): number => (typeof rect[key] === "number" ? rect[key] : 0);
+          boxes.push({
+            x: told("x"),
+            y: told("y"),
+            width: told("width"),
+            height: told("height"),
+          });
         }
-        if (maxX > 0 && maxY > 0) {
-          width = maxX;
-          height = maxY;
-        }
+        desktop = desktopOf(boxes);
       }
     } catch {
       // Keep default dimensions.
@@ -975,7 +984,7 @@ export function parseSwayTreeJson(treeJson: string, outputsJson?: string): Deskt
   try {
     root = JSON.parse(treeJson);
   } catch {
-    return { windows: [], width, height };
+    return { windows: [], ...desktop };
   }
 
   const windows: WindowDetail[] = [];
@@ -1051,7 +1060,7 @@ export function parseSwayTreeJson(treeJson: string, outputsJson?: string): Deskt
     }
   };
   visit(root, { scratchpad: false, elsewhere: false, besideFullScreen: false, floating: null });
-  return { windows, width, height, stackingOrderReliable: false };
+  return { windows, ...desktop, stackingOrderReliable: false };
 }
 
 /** Parses AT-SPI2 JSON layout output produced by `PYTHON_ATSPI_LAYOUT_SCRIPT`. */
@@ -1493,6 +1502,8 @@ export interface DesktopLayout {
   /** Optional virtual-desktop origin (may be negative on multi-monitor setups; defaults to 0). */
   originX?: number;
   originY?: number;
+  /** The size and origin were told by the monitors, not taken for granted. */
+  edgesKnown?: boolean;
   /**
    * True when `WindowDetail.order` reflects true compositor visual stacking order (e.g. KWin
    * `stackingOrder`, X11 `_NET_CLIENT_LIST_STACKING`, Win32 Z-order, macOS CGWindowList).

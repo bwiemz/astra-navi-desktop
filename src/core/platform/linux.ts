@@ -954,7 +954,11 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
             ? { width: layout.width, height: layout.height }
             : null;
         const { left, top, width, height } = scaleLinuxWindowCrop(
-          window,
+          {
+            ...window,
+            x: window.x - (layout?.originX ?? 0),
+            y: window.y - (layout?.originY ?? 0),
+          },
           { width: imgW, height: imgH },
           desktopSize,
         );
