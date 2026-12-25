@@ -1399,12 +1399,14 @@ export class DurableHtnEngine {
     const repeatedCount = Number((db.prepare("SELECT COUNT(*) AS n FROM node_checkpoints WHERE mission_id = ? AND node_id = ? AND error_hash = ?").get(missionId, nextNode.node_id, errorHash) as { n: number })?.n ?? 0);
 
     if (repeatedCount >= LOOP_BREAKER_THRESHOLD || nextRetries > nextNode.max_retries) {
+      const title = nextNode.title.replace(/ \(fresh start \d+\)$/, "");
+      const attempts = nextRetries === 1 ? "once" : `${nextRetries} times`;
       const refreshed = this.loadMissionRow(missionId);
       if (refreshed.replan_count < MAX_BOUNDED_REPLANS) {
         const nextReplan = refreshed.replan_count + 1;
         const recoveryNodeId = `${nextNode.node_id}-replan-${nextReplan}`;
         db.prepare("UPDATE dag_nodes SET state = 'replan_replaced', retries = ?, last_error_hash = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(
-          nextRetries, errorHash, `Loop breaker triggered (${repeatedCount}x hash ${errorHash.slice(0, 8)}); replaced by ${recoveryNodeId}: ${failDetail}`.slice(0, 400), missionId, nextNode.node_id,
+          nextRetries, errorHash, `Failed ${attempts} and starts over: ${failDetail}`.slice(0, 400), missionId, nextNode.node_id,
         );
         for (const candidate of nodes) {
           const deps = JSON.parse(candidate.depends_on_json) as string[];
@@ -1418,17 +1420,17 @@ export class DurableHtnEngine {
           `INSERT INTO dag_nodes (mission_id, node_id, seq, title, capability, depends_on_json, estimated_duration_ms, state, retries, max_retries, irreversible_gate, approval_status, approval_preview_json, scoped_inputs_json)
            VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?)`,
         ).run(
-          missionId, recoveryNodeId, nextNode.seq, `Bounded replan #${nextReplan}: ${nextNode.title}`, nextNode.capability,
+          missionId, recoveryNodeId, nextNode.seq, `${title} (fresh start ${nextReplan})`, nextNode.capability,
           nextNode.depends_on_json, Math.min(nextNode.estimated_duration_ms, MAX_LEAF_NODE_DURATION_MS), nextNode.max_retries,
           nextNode.irreversible_gate, nextNode.approval_status, nextNode.approval_preview_json ?? null,
           JSON.stringify({ ...(JSON.parse(nextNode.scoped_inputs_json) as Record<string, unknown>), replannedFrom: nextNode.node_id, avoidErrorHash: errorHash }),
         );
         db.prepare("UPDATE missions SET state = 'READY', replan_count = ?, updated_at_ms = ? WHERE mission_id = ?").run(nextReplan, doneAt, missionId);
         await this.persist();
-        return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "loop_breaker_replanned", message: `Loop breaker halted "${nextNode.node_id}" after ${repeatedCount}x hash and scheduled bounded replan "${recoveryNodeId}" (${failDetail}).`, mission: this.buildMissionView(missionId) };
+        return { missionId, state: "READY", executedNodeId: nextNode.node_id, outcome: "loop_breaker_replanned", message: `Step "${title}" failed ${attempts}. I start it over: ${failDetail}`, mission: this.buildMissionView(missionId) };
       }
 
-      const haltMsg = `Loop breaker halted mission cleanly after ${repeatedCount}x hash on "${nextNode.node_id}" (bounded replan cap ${MAX_BOUNDED_REPLANS} reached): ${failDetail}`.slice(0, 400);
+      const haltMsg = `Step "${title}" failed again after ${MAX_BOUNDED_REPLANS} fresh starts, so I stopped: ${failDetail}`.slice(0, 400);
       db.prepare("UPDATE dag_nodes SET state = 'loop_halted', retries = ?, last_error_hash = ?, last_output_summary = ? WHERE mission_id = ? AND node_id = ?").run(nextRetries, errorHash, haltMsg, missionId, nextNode.node_id);
       db.prepare("UPDATE missions SET state = 'HALTED_LOOP_BREAKER', halt_reason = ?, updated_at_ms = ? WHERE mission_id = ?").run(haltMsg, doneAt, missionId);
       await this.persist();

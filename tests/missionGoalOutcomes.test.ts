@@ -2,9 +2,15 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveCowCommandExecutionPlan } from "../src/core/buildFixCowSandbox.ts";
+import { executeConfinedWorkspaceResearch } from "../src/core/durableHtnWorkers.ts";
+import { DurableHtnEngine, type HtnLeafNodeSpec } from "../src/core/durableHtnEngine.ts";
+import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
-import { isSandboxMissing } from "../src/core/missionStaging.ts";
+import { sha256Text } from "../src/core/missionDiff.ts";
+import { rulesAgainstReading } from "../src/core/missionGoalSteps.ts";
+import { isSandboxMissing, stagedChangeState } from "../src/core/missionStaging.ts";
+import { createDisposableWorkspaceRoot } from "./helpers/disposableMissionWorkspace.ts";
 import { git, makeMissionRig, runGoal, type MissionRig, type MissionRigOptions } from "./helpers/missionGoalRun.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -66,6 +72,29 @@ describe("a mission only says it is done when something was done", () => {
     expect(rig.read("a.txt")).toBe("bar\n");
   });
 
+  it("does not call a stored mission done when it only looked and skipped the rest", async () => {
+    const base = createDisposableWorkspaceRoot("astra-stored-");
+    const encryptedStore = new EncryptedStore({ dataDir: base, key: Buffer.alloc(32, 0x42) });
+    const engine = new DurableHtnEngine({ dataDir: base, encryptedStore });
+    const finish = async (nodes: readonly HtnLeafNodeSpec[]): Promise<string> => {
+      const { missionId } = await engine.createMission({ title: "t", goal: "Tidy the project", nodes, approvedByUser: true, maxDurationMs: 3_600_000, maxTokens: 10_000, maxLanCalls: 1, maxRetriesPerNode: 1, allowedWriteRoots: [base] });
+      let state = "";
+      for (let i = 0; i < 6 && !["COMPLETED", "NOTHING_DONE"].includes(state); i += 1) {
+        ({ state } = await engine.stepMission(missionId, (ctx) => ({ ok: true, summary: ctx.nodeTitle, actionSignature: ctx.nodeId, ...(ctx.nodeId === "idle" ? { skipped: true } : {}) })));
+      }
+      return state;
+    };
+    const look: HtnLeafNodeSpec = { nodeId: "look", title: "Look", capability: "read_only_research", estimatedDurationMs: 1_000 };
+    const build: HtnLeafNodeSpec = { nodeId: "idle", title: "Build", capability: "build_fix", dependsOn: ["look"], estimatedDurationMs: 1_000 };
+    try {
+      expect(await finish([look, build])).toBe("NOTHING_DONE");
+      expect(await finish([look])).toBe("COMPLETED");
+      expect(await finish([look, { ...build, nodeId: "run" }])).toBe("COMPLETED");
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it("does not count looking when something else was asked, and says so when it was not", async () => {
     const rig = rigWith({ files: { "a.txt": "foo\n" } });
     const sent = await runGoal(rig, "Check a.txt and email it to Bob");
@@ -124,6 +153,40 @@ describe("every approval card says what will happen", () => {
     expect(cards[0]?.plainSummary).toMatch(/can't show in advance/);
     expect(mission?.state).toBe("COMPLETED");
   }, testLimit(20_000));
+
+  it("is followed by the reason when the step keeps failing, in words the person knows", async () => {
+    const rig = rigWith({ files: { "bad.mjs": "process.exit(3)\n" } });
+    const { mission, cards } = await runGoal(rig, "Run node bad.mjs");
+    expect(cards.length).toBeGreaterThan(0);
+    expect(mission?.state).toBe("HALTED_LOOP_BREAKER");
+    expect(mission?.haltReason).toMatch(/^Step "[^"]*node bad\.mjs" failed again .*so I stopped: .*code 3/);
+    expect(`${mission?.haltReason ?? ""} ${mission?.nodes.map((n) => n.title).join(" ") ?? ""}`).not.toMatch(/node-\d|hash|replan/i);
+  }, testLimit(60_000));
+
+  it("opens no file that the goal says not to read, for a report or while it looks around", async () => {
+    const files = { "a.txt": "zebra one\n", "notes.txt": "zebra private\n" };
+    const refused = rigWith({ files });
+    const { created, mission } = await runGoal(refused, "Don't read notes.txt. Write a summary of it to b.md");
+    expect(created.code).toBe("NEEDS_CLEARER_GOAL");
+    expect(created.message).toContain(`Your goal says "Don't read notes.txt"`);
+    // Only the refusal has a result; the step that reads the file never ran.
+    expect(mission?.nodes.map((n) => [n.capability, n.state, n.lastOutputSummary !== null])).toEqual([
+      ["read_only_research", "pending", false],
+      ["CodeAct", "pending", false],
+      ["ui_verify", "pending", false],
+      ["CodeAct", "failed", true],
+    ]);
+
+    const root = refused.ws;
+    const seen = async (goal: string): Promise<string> => {
+      const ruleFor = rulesAgainstReading(goal);
+      const looked = await executeConfinedWorkspaceResearch({ workspaceRoot: root, query: "zebra", mayRead: (path) => ruleFor(path) === undefined });
+      return JSON.stringify([looked.highlights, looked.receipts, looked.filesScanned]);
+    };
+    expect(await seen("Find zebra. Don't read notes.txt.")).not.toMatch(/private|notes\.txt/);
+    expect(await seen("Find zebra. Don't read notes.txt.")).toContain("zebra one");
+    expect(await seen("Find zebra. Don't change notes.txt.")).toContain("zebra private");
+  });
 
   it("names the part of the goal that will not be done, on the card and at the end", async () => {
     const rig = rigWith({ files: { "a.txt": "foo\n" } });
@@ -298,6 +361,18 @@ describe("a missing sandbox", () => {
     for (const refusal of ['Refused CoW edit through symlink: "a".', 'Refused CoW edit escaping worktree via parent directory: "a".', "test failed", undefined]) {
       expect(isSandboxMissing(refusal)).toBe(false);
     }
+  });
+});
+
+describe("a staged change after Astra was restarted", () => {
+  const expected = { beforeSha256: sha256Text("foo\n"), afterSha256: sha256Text("bar\n") };
+  const state = (now: string | null): string => stagedChangeState(null, { stagedProposalId: "p1" }, expected, now);
+
+  it("is judged by the file alone", () => {
+    expect(state("bar\n")).toBe("applied");
+    expect(state("foo\n")).toBe("lost");
+    expect(state("bar\nmine\n")).toBe("different");
+    expect(state(null)).toBe("different");
   });
 });
 
