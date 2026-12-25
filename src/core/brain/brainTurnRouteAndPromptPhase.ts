@@ -532,7 +532,7 @@ export async function assembleToolsAndPromptPhase(
     }),
     resolveWorkflowRecorder: () => brain.resolveWorkflowRecorder(),
   });
-  const functions = hardenFunctionsForGrammar(
+  const hardened = hardenFunctionsForGrammar(
     wrappedSelectedTools,
     loopGuard,
     undefined,
@@ -548,6 +548,8 @@ export async function assembleToolsAndPromptPhase(
         gateReason: entry.gateReason,
       }),
   );
+  // Outside the loop guard: a job started over from the top is no loop, and is told what is done.
+  const functions = ctx.repeatedCalls.ledger.guard(hardened, ctx.repeatedCalls);
   if (signal.aborted) return { earlyReturn: true };
   ctx.functions = functions;
   brain.offeredNow = Object.keys(functions);

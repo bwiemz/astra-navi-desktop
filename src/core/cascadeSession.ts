@@ -254,6 +254,8 @@ export class CascadeAwareSession implements ChatSessionLike {
         // Downstream already emitted escalated text: never append the primary reply onto it.
         return escalatedPartial.trim() ? escalatedPartial : primaryReply;
       };
+      // The larger model answers the same request once more, with the same tools.
+      options?.repeatedCalls?.ledger?.interrupted();
       try {
         escalatedReply = await target.session.prompt(stitchedPrompt, escalationOptions);
       } catch (error) {
