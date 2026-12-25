@@ -4,21 +4,26 @@ import { commandSteps, type CommandStep } from "../src/core/commandSteps.ts";
 
 const KINDS: readonly CommandStep["kind"][] = ["deed", "work", "look"];
 
+/** A line for a POSIX shell, which is read alike on every system. */
+const posixSteps = (line: string): CommandStep[] => commandSteps(line, false);
+/** A line for cmd.exe, which runs her commands on Windows. */
+const cmdSteps = (line: string): CommandStep[] => commandSteps(line, true);
+
 /** The weightiest kind in a line: one deed makes it a deed. */
-function kindOf(line: string): CommandStep["kind"] {
-  const kinds = commandSteps(line).map((step) => step.kind);
+function kindOf(line: string, stepsOf = posixSteps): CommandStep["kind"] {
+  const kinds = stepsOf(line).map((step) => step.kind);
   return KINDS.find((kind) => kinds.includes(kind)) ?? "look";
 }
 
 /** What a line does, without what only looks. */
-function deeds(line: string): string[] {
-  return commandSteps(line)
+function deeds(line: string, stepsOf = posixSteps): string[] {
+  return stepsOf(line)
     .filter((step) => step.kind !== "look")
     .map(({ folder, does }) => `${folder}|${(JSON.parse(does) as string[]).join(" ").trim()}`);
 }
 
 function needsOf(line: string, program: string): string | undefined {
-  return commandSteps(line).find((step) => step.shown.startsWith(program))?.needs;
+  return posixSteps(line).find((step) => step.shown.startsWith(program))?.needs;
 }
 
 describe("what making a command again does", () => {
@@ -438,7 +443,7 @@ describe("what a command line does", () => {
 
   it("is told by the script when the folder is written another way", () => {
     const told = (line: string): unknown[] =>
-      commandSteps(line)
+      posixSteps(line)
         .filter(({ kind }) => kind !== "look")
         .map(({ folder, deed }) => [folder, deed?.name, [...(deed?.plain ?? [])]]);
     for (const line of ["app/deploy.sh", "cd app && ./deploy.sh", "cd app/src; ../deploy.sh"]) {
@@ -453,7 +458,7 @@ describe("what a command line does", () => {
     const input = (line: string): string | undefined =>
       (
         JSON.parse(
-          commandSteps(line).find((step) => step.shown.startsWith("kubectl"))?.does ?? "[]",
+          posixSteps(line).find((step) => step.shown.startsWith("kubectl"))?.does ?? "[]",
         ) as string[]
       ).at(-1);
     const a = input("cat a.yaml | kubectl apply -f -");
@@ -504,14 +509,14 @@ describe("what a command line clears away and writes", () => {
     ["npm test", [], false],
     ["./deploy.sh", [], false],
   ] as const)("%j clears %j", (line, folders, isSure) => {
-    const clearing = commandSteps(line).filter((step) => step.clears.paths.length > 0);
+    const clearing = posixSteps(line).filter((step) => step.clears.paths.length > 0);
     expect(clearing.flatMap((step) => step.clears.paths)).toEqual(folders);
     expect(clearing.every((step) => step.clears.isCertain)).toBe(clearing.length === 0 || isSure);
   });
 
   it("is the same step for one folder, however it is told", () => {
     const does = (line: string): unknown[] =>
-      commandSteps(line)
+      posixSteps(line)
         .filter((step) => step.kind !== "look")
         .map(({ folder, does }) => ({ folder, does }));
     const app = does("rm -rf app/dist");
@@ -525,12 +530,12 @@ describe("what a command line clears away and writes", () => {
   });
 
   it("tells what is cleared away folder by folder", () => {
-    const [dist, photos] = commandSteps("rm -rf dist photos");
+    const [dist, photos] = posixSteps("rm -rf dist photos");
     expect(dist).toMatchObject({ kind: "work", shown: "rm dist" });
     expect(photos).toMatchObject({ kind: "work", shown: "rm photos" });
     // Too many to keep apart: as one, which is known by all of them.
     const many = Array.from({ length: 300 }, (_, at) => `d${at}/dist`);
-    const all = commandSteps(`rm -rf ${many.join(" ")}`);
+    const all = posixSteps(`rm -rf ${many.join(" ")}`);
     expect(all).toHaveLength(1);
     expect(all[0]?.clears.paths).toHaveLength(300);
   });
@@ -545,7 +550,7 @@ describe("what a command line clears away and writes", () => {
     ["ls > /dev/null 2>&1", [], false],
     ["./deploy.sh", [], false],
   ] as const)("%j writes %j", (line, files, isAnew) => {
-    const last = commandSteps(line).at(-1);
+    const last = posixSteps(line).at(-1);
     expect(last?.writes).toEqual(files);
     expect(last?.writesAnew).toBe(isAnew);
   });
@@ -557,7 +562,7 @@ describe("a command line longer than anyone writes", () => {
 
   it("is read up to a limit, and beyond it for what is a deed by its words", () => {
     const script = many(3_000, (at) => `echo ${at} > f${at} && ./x${at}.sh`);
-    const steps = commandSteps(`${script}\n./deploy.sh`);
+    const steps = posixSteps(`${script}\n./deploy.sh`);
     expect(steps.length).toBeLessThan(500);
     expect(steps.some(({ shown }) => shown.startsWith("./x3.sh"))).toBe(true);
     // Whether that was reached is not known.
@@ -576,9 +581,9 @@ describe("a command line longer than anyone writes", () => {
     ["a long program for awk", `awk '${"print".repeat(20_000)}' a`],
     ["a long program for sed", `sed 's/${"a\\/".repeat(33_000)}/x/;${"p;".repeat(10_000)}e' a`],
   ])("is read in no time: %s", (_what, line) => {
-    commandSteps(line);
+    posixSteps(line);
     const before = process.cpuUsage();
-    for (let round = 0; round < 5; round += 1) commandSteps(line);
+    for (let round = 0; round < 5; round += 1) posixSteps(line);
     const { user, system } = process.cpuUsage(before);
     // About 10 ms each on an idle computer, so this leaves room for a busy one.
     expect((user + system) / 5_000).toBeLessThan(150);
@@ -693,7 +698,7 @@ describe.skipIf(!hasBash)("whether a command was reached, against what bash does
   });
 });
 
-describe("on Windows", () => {
+describe("a line for cmd.exe", () => {
   afterEach(() => vi.restoreAllMocks());
 
   it.each([
@@ -703,20 +708,64 @@ describe("on Windows", () => {
     ["msbuild App.sln", "work"],
     ["rmdir /s /q dist", "work"],
     ["type a.ts", "look"],
+    ["echo a ^& deploy.bat", "look"],
     ["msbuild App.sln /p:Configuration=Release", "work"],
     ["npm test > NUL", "work"],
-    [".\\deploy.ps1", "deed"],
     ["rmdir /s /q photos", "work"],
     ["msbuild App.sln /t:Publish", "deed"],
+    ["npm.cmd run deploy", "deed"],
+    ["py -3 pay.py --to 'Ann'", "deed"],
+    ["set STAGE=prod&& npm run e2e", "deed"],
+    ["if exist dist deploy.bat", "deed"],
+    ['git commit -m "it\'s done" && git push', "deed"],
   ] as const)("%j is %s", (line, kind) => {
-    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
-    expect(kindOf(line)).toBe(kind);
+    expect(kindOf(line, cmdSteps)).toBe(kind);
   });
 
-  it("names a script the same however it is started", () => {
-    vi.spyOn(process, "platform", "get").mockReturnValue("win32");
-    for (const line of ["deploy.bat", ".\\deploy.bat", "cmd /c deploy.bat"]) {
-      expect(deeds(line)).toEqual(["|deploy.bat"]);
-    }
+  it.each([
+    "deploy.bat",
+    ".\\deploy.bat",
+    "cmd /c deploy.bat",
+    "call deploy.bat",
+    'start "" /wait deploy.bat',
+  ])("%j starts the same script", (line) => {
+    expect(deeds(line, cmdSteps)).toEqual(["|deploy.bat"]);
+  });
+
+  it.each([
+    [".\\deploy.ps1", "deploy.ps1"],
+    ["powershell -ExecutionPolicy Bypass -File .\\deploy.ps1", "deploy.ps1"],
+    ['powershell -Command ".\\deploy.ps1"', "deploy.ps1"],
+    // What another shell is given is read as that one does.
+    ["bash -c \"STAGE='live' ./deploy.sh\"", "STAGE=live deploy.sh"],
+    ["ssh host \"bash -c './deploy.sh'\"", "deploy.sh"],
+  ])("%j runs %j", (line, does) => {
+    const [step] = cmdSteps(line);
+    expect(step?.kind).toBe("deed");
+    expect((JSON.parse(step?.does ?? "[]") as string[]).join(" ").trim()).toBe(does);
+  });
+
+  it("takes a setting for what follows it, as a POSIX shell does with an export", () => {
+    const [, live] = cmdSteps('set "STAGE=live" && deploy.bat');
+    expect(live?.shown).toBe("STAGE=live deploy.bat");
+    expect(posixSteps("export STAGE=live && ./deploy.sh")[1]?.shown).toBe("STAGE=live ./deploy.sh");
+  });
+
+  it("clears away and writes what it is told to", () => {
+    expect(cmdSteps("cd app && rmdir /s /q dist").at(-1)?.clears.paths).toEqual(["app/dist"]);
+    const [asked] = cmdSteps("if exist dist rmdir /s /q dist");
+    expect(asked).toMatchObject({ needs: "unknown", clears: { paths: ["dist"] } });
+    expect(cmdSteps("copy /Y a.csv b.csv")[0]).toMatchObject({ writesAnew: true });
+    expect(cmdSteps("copy /Y a.csv b.csv")[0]?.writes).toContain("b.csv");
+  });
+
+  it("is what a line is on Windows, and one for a POSIX shell elsewhere", () => {
+    const quoted = "bash -c 'cd app && npm test'";
+    const platform = vi.spyOn(process, "platform", "get");
+    platform.mockReturnValue("win32");
+    expect(commandSteps(quoted)).toEqual(cmdSteps(quoted));
+    platform.mockReturnValue("linux");
+    expect(commandSteps(quoted)).toEqual(posixSteps(quoted));
+    expect(posixSteps(quoted)).not.toEqual(cmdSteps(quoted));
   });
 });

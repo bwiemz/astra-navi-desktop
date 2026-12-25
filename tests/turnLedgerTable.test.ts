@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClusterTurnLedger } from "../src/core/clusterTurnLedger.ts";
 import { timesAskedForDeed } from "../src/core/repeatRequest.ts";
 
@@ -137,6 +137,18 @@ away pay: away ; ./pay.sh 100 ; > a.md 1 // > a.md 2 ; -./pay.sh 100
 away fix run: away ; python3 app.py // > app.py print(1) ; python3 app.py ; > app.py print(2) ; python3 app.py
 `;
 
+/** The same for cmd.exe, which runs her commands on Windows. The lines above are for a POSIX shell. */
+const IN_CMD = `
+edit run: py app.py ; > app.py print(1) ; py app.py ; > app.py print(2) ; py app.py // py app.py ; npm test
+script again: deploy.bat // > n.md x ; -call deploy.bat
+script by another shell: powershell -File .\\deploy.ps1 // > n.md x ; -powershell -ExecutionPolicy Bypass -File deploy.ps1
+set in front: set STAGE=live&& deploy.bat // -set "STAGE=live" && deploy.bat ; set STAGE=dev&& deploy.bat
+pushed again: git push // > n.md x ; -git push origin main
+clean build: rmdir /s /q out & npm run build // rmdir /s /q out & npm run build
+copy over work: copy a.csv b.csv ; > b.csv 5,6 // -copy a.csv b.csv
+deploy in bash: bash -c "cd app && ./deploy.sh" // > n.md x ; -bash -c "cd './app' && ./deploy.sh"
+`;
+
 type Tool = (args: Record<string, unknown>) => Promise<string>;
 
 let dir: string;
@@ -146,6 +158,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -242,16 +255,25 @@ function lines(table: string): string[] {
   return table.trim().split("\n");
 }
 
+/** Plays a job on a system, whose shell says how the commands in it are read. */
+async function expectAsTold(line: string, platform: "linux" | "win32"): Promise<void> {
+  vi.spyOn(process, "platform", "get").mockReturnValue(platform);
+  const results = await play(line);
+  expect(results.map(({ got }) => got)).toEqual(results.map(({ wanted }) => wanted));
+}
+
 describe("a reply that is not cut off", () => {
   it.each(lines(WITHOUT_A_CUT))("does all it is told: %s", async (line) => {
-    const results = await play(line);
-    expect(results.map(({ got }) => got)).toEqual(results.map(({ wanted }) => wanted));
+    await expectAsTold(line, "linux");
   });
 });
 
 describe("a reply that was cut off", () => {
   it.each(lines(WITH_A_CUT))("does no deed twice, and all else: %s", async (line) => {
-    const results = await play(line);
-    expect(results.map(({ got }) => got)).toEqual(results.map(({ wanted }) => wanted));
+    await expectAsTold(line, "linux");
+  });
+
+  it.each(lines(IN_CMD))("does no deed twice on Windows, and all else: %s", async (line) => {
+    await expectAsTold(line, "win32");
   });
 });

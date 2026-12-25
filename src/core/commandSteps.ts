@@ -3,6 +3,7 @@ import { posix } from "node:path";
 import {
   bareCommand,
   clearedBy,
+  isConditional,
   isOption,
   isScript,
   operands,
@@ -238,6 +239,9 @@ class LineReader {
   private readonly commands: readonly SimpleCommand[];
   private readonly depth: number;
   private readonly reading: Reading;
+  private readonly windows: boolean;
+  /** Set for the rest of the line: "export STAGE=live; ./deploy.sh", "set STAGE=live&& deploy". */
+  private readonly settings: string[] = [];
   private readonly folders = new Map<Subshell | null, string>();
   /** For each command the number of its `&&`/`||` list, and which of the lists hold a `||`. */
   private readonly listOf: number[] = [];
@@ -247,10 +251,16 @@ class LineReader {
   /** Behind a plain `exit`, which ends the line without a failure. */
   private mayHaveEnded = false;
 
-  constructor(commands: readonly SimpleCommand[], depth: number, reading: Reading) {
+  constructor(
+    commands: readonly SimpleCommand[],
+    depth: number,
+    reading: Reading,
+    windows: boolean,
+  ) {
     this.commands = commands;
     this.depth = depth;
     this.reading = reading;
+    this.windows = windows;
     let list = 0;
     for (const { after } of commands) {
       if (LIST_END.test(after)) list += 1;
@@ -288,8 +298,9 @@ class LineReader {
     return all;
   }
 
-  private needsOf({ after, conditional }: SimpleCommand, at: number): CommandStep["needs"] {
+  private needsOf({ after, conditional, words }: SimpleCommand, at: number): CommandStep["needs"] {
     if (conditional || this.mayHaveEnded || after === "||") return "unknown";
+    if (isConditional(words.map((word) => word.text))) return "unknown";
     if (after !== "&&") return this.endsOnFailure ? "success" : "nothing";
     // The end of the line tells about its last list only, and with a `||` in it not even that.
     const list = this.listOf[at] ?? 0;
@@ -309,6 +320,8 @@ class LineReader {
     if (CHANGES_FOLDER.test(first)) {
       const target = args.findLast((arg) => !/^(?:-[LPe@]+|--|\/d)$/i.test(arg)) ?? "~";
       this.folders.set(subshell, folderIn(this.folderOf(subshell), target.replace(/\\/g, "/")));
+    } else if (first === "export" || (this.windows && /^set$/i.test(first))) {
+      this.settings.push(...args.filter((arg) => /^\w+=/.test(arg)));
     } else if (first === "set") {
       if (args.some((arg) => /^-[a-z]*e|^errexit$/.test(arg))) {
         if (subshell === null) this.endsOnFailure = true;
@@ -335,7 +348,11 @@ class LineReader {
     const inputs = command.redirects.filter(({ op }) => op.startsWith("<"));
     const handed = handedScript(own, inputs, piped);
     const words = handed !== null && "file" in handed ? [...own, handed.file] : own;
-    const settings = [...command.assignments.map((word) => word.text), ...ownSettings];
+    const settings = [
+      ...this.settings,
+      ...command.assignments.map((word) => word.text),
+      ...ownSettings,
+    ];
     const [first = "", ...args] = words;
     this.follow(first, args, command.subshell);
     // It takes the place of the shell, which reads no further.
@@ -350,7 +367,9 @@ class LineReader {
         isWholeLine ? inner : inner === "nothing" ? needs : "unknown";
       const start = program === "ssh" ? `//${sshLine(words)?.host}` : folder;
       const inside = (path: string): string => folderIn(start, path);
-      return stepsIn(lines, this.depth + 1, this.reading).map((step) => ({
+      // Read by the shell it is handed to, whichever one reads this line.
+      const windows = program === "cmd" || (this.windows && /^(?:powershell|pwsh)$/.test(program));
+      return stepsIn(lines, this.depth + 1, this.reading, windows).map((step) => ({
         ...step,
         folder: inside(step.folder),
         writes: step.writes.map(inside),
@@ -409,9 +428,9 @@ function removal(step: CommandStep, path: string): CommandStep {
   return { ...step, does: JSON.stringify(["rm", path]), folder: "", clears };
 }
 
-function stepsIn(line: string, depth: number, reading: Reading): CommandStep[] {
-  const scan = scanShell(line);
-  const steps = new LineReader(scan.commands, depth, reading).read();
+function stepsIn(line: string, depth: number, reading: Reading, windows: boolean): CommandStep[] {
+  const scan = scanShell(line, windows);
+  const steps = new LineReader(scan.commands, depth, reading, windows).read();
   if (!scan.unmodelled) return steps;
   // Not understood as a whole: what was recognised in it may be done, and what its words name.
   const maybe = steps.map((step) => ({ ...step, needs: "unknown" as const }));
@@ -454,11 +473,18 @@ function withoutTexts(line: string): string {
   return short + line.slice(from);
 }
 
-/** The commands of a command line, in the order they are written. */
-export function commandSteps(text: string): CommandStep[] {
+/**
+ * The commands of a command line, in the order they are written. `windows`: it is read by cmd.exe,
+ * which her commands run in on Windows (`shell.ts`). A line for a machine that is reached over SSH
+ * is one for a POSIX shell, whatever this computer runs.
+ */
+export function commandSteps(
+  text: string,
+  windows: boolean = process.platform === "win32",
+): CommandStep[] {
   const line = withoutTexts(text.trim());
   const reading = { commandsLeft: MAX_COMMANDS_READ, deedsLeft: MAX_DEEDS_READ };
-  if (line.length <= MAX_CHARS_READ) return stepsIn(line, 0, reading);
+  if (line.length <= MAX_CHARS_READ) return stepsIn(line, 0, reading, windows);
   const last = line.lastIndexOf("\n", MAX_CHARS_READ);
   const end = last < 0 ? MAX_CHARS_READ : last;
   const rest = line.slice(end);
@@ -466,7 +492,7 @@ export function commandSteps(text: string): CommandStep[] {
   const more = parts
     .filter((one) => one.length < MAX_CHARS_READ && mayNameADeed(one))
     .slice(0, MAX_DEEDS_READ)
-    .flatMap((one) => stepsIn(one, 0, { commandsLeft: 0, deedsLeft: 1 }))
+    .flatMap((one) => stepsIn(one, 0, { commandsLeft: 0, deedsLeft: 1 }, windows))
     .map((step) => ({ ...step, needs: "unknown" as const }));
-  return [...stepsIn(line.slice(0, end), 0, reading), ...more];
+  return [...stepsIn(line.slice(0, end), 0, reading, windows), ...more];
 }

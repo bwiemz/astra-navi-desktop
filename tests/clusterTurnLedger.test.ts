@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { TLSSocket } from "node:tls";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ClusterRoutedChatSession } from "../src/core/clusterChatSession.ts";
 import { ClusterFailoverController } from "../src/core/clusterFailover.ts";
 import { ClusterTurnLedger, isReadOnlyClusterToolCall } from "../src/core/clusterTurnLedger.ts";
@@ -32,6 +32,12 @@ async function tempDir(): Promise<string> {
   return dir;
 }
 
+/** Her commands run in cmd.exe on Windows and in a POSIX shell elsewhere, and are read as such. */
+function onSystem(platform: "linux" | "win32"): void {
+  beforeEach(() => void vi.spyOn(process, "platform", "get").mockReturnValue(platform));
+  afterEach(() => void vi.restoreAllMocks());
+}
+
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
@@ -55,6 +61,7 @@ function toolbox(answer: (did: string) => string = (did) => `did ${did}`): {
       "operate",
       "deck_log",
       "missions",
+      "remote",
       "mcp:web.look",
       "mcp:web.press",
     ].map((name) => [
@@ -275,6 +282,8 @@ const failing =
       : `Exit code 0 (success).\ndid ${did}`;
 
 describe("a command in a line that did not get to its end", () => {
+  onSystem("linux");
+
   it.each([
     ["npm run build && ./deploy.sh", "./deploy.sh"],
     ["git add . && git commit -m x && git push", "git push"],
@@ -1021,6 +1030,8 @@ describe("the same script by another path", () => {
 });
 
 describe("the same deed in other words", () => {
+  onSystem("linux");
+
   it.each([
     ["./deploy.sh", "DEBUG=1 ./deploy.sh"],
     ["./deploy.sh", "sudo ./deploy.sh"],
@@ -1055,6 +1066,57 @@ describe("the same deed in other words", () => {
     expect(await call("run_command", sh(other))).toBe(`did ${other}`);
     expect(rules.asked).toEqual([]);
     expect(ran).toEqual([first, other]);
+  });
+});
+
+describe("the same deed in other words, in cmd.exe", () => {
+  onSystem("win32");
+
+  it.each([
+    ["deploy.bat", "call deploy.bat"],
+    ["deploy.bat", "cmd /c .\\deploy.bat"],
+    ["set STAGE=live&& deploy.bat", 'set "STAGE=live" && deploy.bat'],
+    ["powershell -File deploy.ps1", "powershell -ExecutionPolicy Bypass -File .\\deploy.ps1"],
+    ['bash -c "./deploy.sh"', "bash -c \"bash -c './deploy.sh'\""],
+  ])("is it: %s, %s", async (first, again) => {
+    const { ran, call } = await handedOver([["run_command", sh(first)]]);
+    expect(await call("run_command", sh(again))).toMatch(HELD);
+    expect(ran).toEqual([first]);
+  });
+
+  it.each([
+    ["deploy.bat", "set DEBUG=1&& deploy.bat"],
+    ["npm run deploy", "yarn deploy"],
+    ["git push", "git push origin main"],
+  ])("may be it, and is asked about: %s, %s", async (first, again) => {
+    const rules = askingRules(() => false);
+    const { ran, call } = await handedOver([["run_command", sh(first)]], rules);
+    expect(await call("run_command", sh(again))).toMatch(MAY_BE_DONE);
+    expect(rules.asked).toHaveLength(1);
+    expect(ran).toEqual([first]);
+  });
+
+  it.each([
+    ["set TARGET=shop&& deploy.bat", "set TARGET=blog&& deploy.bat"],
+    ["deploy.bat shop", "deploy.bat blog"],
+  ])("is another one: %s, %s", async (first, other) => {
+    const { call } = await handedOver(
+      [["run_command", sh(first)]],
+      askingRules(() => false),
+    );
+    expect(await call("run_command", sh(other))).toBe(`did ${other}`);
+  });
+
+  it("is told by a POSIX shell's reading on a machine that is reached over SSH", async () => {
+    const there = (command: string): Record<string, unknown> => ({
+      action: "run",
+      machine: "box",
+      command,
+    });
+    const { ran, call } = await handedOver([["remote", there("STAGE=live ./deploy.sh")]]);
+    expect(await call("remote", there("bash -c 'STAGE=live ./deploy.sh'"))).toMatch(HELD);
+    expect(await call("remote", there("STAGE=dev ./deploy.sh"))).toMatch(/^did /);
+    expect(ran).toHaveLength(2);
   });
 });
 

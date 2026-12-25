@@ -13,8 +13,12 @@ const STARTERS: ReadonlySet<string> = new Set([
 ]); // prettier-ignore
 /** Start the program named after their own options. */
 const LAUNCHERS: ReadonlySet<string> = new Set([
-  "bunx", "call", "cross-env", "dotenv", "npx", "pnpx", "uvx", "winpty", "xvfb-run",
+  "bunx", "call", "cross-env", "dotenv", "npx", "pnpx", "uvx", "winpty", "wsl", "xvfb-run",
 ]); // prettier-ignore
+/** What "start" of cmd.exe takes in front of the program: a title, and options of its own. */
+const NOT_STARTED = /^$|\s|^\/\w+$/;
+/** What an "if" of cmd.exe asks before the command it is in front of. */
+const CONDITION = /^(?:defined|exist)$/i;
 /** Start the program named after one of their own words. */
 const LAUNCHES_AFTER: Readonly<Record<string, RegExp>> = {
   bun: /^x$/, bundle: /^exec$/, deno: /^(?:run|task)$/, docker: /^(?:exec|run)$/, hatch: /^run$/,
@@ -98,6 +102,11 @@ function fromFirstOperand(args: readonly string[]): readonly string[] {
   return args.slice(at);
 }
 
+/** True for "exist dist rmdir dist", which is what is behind an "if" of cmd.exe. */
+export function isConditional([first = "", second = ""]: readonly string[]): boolean {
+  return CONDITION.test(/^not$/i.test(first) ? second : first);
+}
+
 /** A command without what is written in front of it only to start it. */
 export function bareCommand(words: readonly string[]): {
   /** "NAME=value" settings it is started with. */
@@ -105,7 +114,8 @@ export function bareCommand(words: readonly string[]): {
   readonly words: readonly string[];
 } {
   const settings: string[] = [];
-  let bare = words;
+  const asks = /^not$/i.test(words[0] ?? "") ? 1 : 0;
+  let bare = isConditional(words) ? words.slice(asks + 2) : words;
   for (;;) {
     const program = programName(bare[0] ?? "");
     const spec = STARTERS.has(program) ? WRAPPER_SPECS.get(program) : undefined;
@@ -138,6 +148,7 @@ export function startedBy(words: readonly string[]): readonly string[] {
 
 function startedFirst([first = "", ...args]: readonly string[]): readonly string[] | null {
   const program = programName(first);
+  if (/^start$/i.test(first)) return args.slice(args.findIndex((arg) => !NOT_STARTED.test(arg)));
   if (LAUNCHERS.has(program)) return fromFirstOperand(args);
   if (
     SHELL_INTERPRETER_CMDS.has(program) ||
@@ -146,7 +157,10 @@ function startedFirst([first = "", ...args]: readonly string[]): readonly string
   ) {
     if (args.some((arg) => /^-\w*c$/i.test(arg))) return null;
     // By its path: "bash test" runs a file of that name, not the shell's own `test`.
-    const [script, ...rest] = args.slice(args.findIndex((arg) => !isOption(arg)));
+    const told = args.findIndex((arg) => /^-file$/i.test(arg));
+    const [script, ...rest] = args.slice(
+      told < 0 ? args.findIndex((arg) => !isOption(arg)) : told + 1,
+    );
     if (script === undefined || isOption(script)) return null;
     return [/[\\/]/.test(script) ? script : `./${script}`, ...rest];
   }
@@ -337,13 +351,19 @@ export function writtenBy(words: readonly string[]): {
   readonly isAnew: boolean;
 } {
   const [first = "", ...args] = words;
-  const own = operands(args);
+  const program = programName(first);
+  const isOfWindows = /^(?:copy|move|robocopy|xcopy)$/.test(program);
+  const own = operands(args).filter((word) => !isOfWindows || !/^\/[\w:]+$/.test(word));
   const target = own.at(-1);
-  switch (programName(first)) {
+  switch (program) {
+    case "copy":
     case "cp":
     case "install":
     case "ln":
-    case "mv": {
+    case "move":
+    case "mv":
+    case "robocopy":
+    case "xcopy": {
       if (target === undefined || own.length < 2) break;
       // It is put there, or in there when that is a folder.
       const within = own

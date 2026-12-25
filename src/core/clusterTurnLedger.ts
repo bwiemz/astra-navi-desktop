@@ -114,7 +114,7 @@ function stepsOf(call: Call, place: TurnPlace | null): readonly CommandStep[] {
     if (toolName === TOOLS_DEF.runCommand) return commandSteps(command);
     if (toolName === TOOLS_DEF.remote) {
       const there = `//${String(args["machine"] ?? "")}/`;
-      return commandSteps(command).map((step) => ({
+      return commandSteps(command, false).map((step) => ({
         ...step,
         folder: there + step.folder,
         writes: [],
