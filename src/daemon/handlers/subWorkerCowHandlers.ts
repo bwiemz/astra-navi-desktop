@@ -19,7 +19,7 @@ import {
   SUBWORKER_UI_VERIFY_COMPARTMENT,
   type BuildFixCowProposal,
 } from "../../core/missionSubWorkers.ts";
-import type { MissionControl } from "../../core/missions.ts";
+import { WORKER_RUNNING_REASON, type MissionControl } from "../../core/missions.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
 import { withoutSecrets } from "../../core/secrets.ts";
 import { evaluateWasi03RuntimeCapability } from "../../core/wasi03Streams.ts";
@@ -317,7 +317,11 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     if (missions) {
       const activeWts = await missions.listActiveWorktrees().catch(() => []);
       for (const wt of activeWts) {
-        const diff = await missions.inspectWorktreeDiff(wt.missionId).catch(() => null);
+        let problem = "";
+        const diff = await missions.inspectWorktreeDiff(wt.missionId).catch((error: unknown) => {
+          problem = error instanceof Error ? error.message : String(error);
+          return null;
+        });
         isolatedWorktrees.push({
           missionId: wt.missionId,
           branch: wt.branch,
@@ -330,6 +334,19 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           unifiedDiff: diff?.unifiedDiff ?? "",
           truncated: diff?.truncated ?? false,
           diffDigest: diff?.diffDigest ?? "",
+          worktreePath: wt.worktreePath,
+          running: missions.isWorkerRunning(wt.missionId),
+          ...(diff
+            ? {
+                onOwnBranch: diff.onOwnBranch,
+                actualBranch: diff.actualBranch,
+                worktreeHead: diff.worktreeHead,
+                unshownCommits: diff.unshownCommits,
+                cutFiles: [...diff.cutFiles],
+                unreadableFiles: [...diff.unreadableFiles],
+                ignoredPaths: [...diff.ignoredPaths],
+              }
+            : { problem }),
         });
       }
     }
@@ -689,6 +706,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         expectedDiffDigest:
           typeof params["expectedDiffDigest"] === "string" ? params["expectedDiffDigest"] : "",
         ownerConfirmed: params["ownerConfirmed"] === true,
+        ...(params["mergeInspectedCommit"] === true ? { mergeInspectedCommit: true } : {}),
         ...(typeof params["commitMessage"] === "string"
           ? { commitMessage: params["commitMessage"] }
           : {}),
@@ -754,6 +772,9 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         message: "Missing valid 64-hex expectedDiffDigest for isolated worktree merge.",
       };
     }
+    if (missions.isWorkerRunning(missionId)) {
+      return { ok: false, code: "WORKER_RUNNING", message: WORKER_RUNNING_REASON };
+    }
     await missions.restorePersistedWorktrees(missionId);
     let liveDiff;
     try {
@@ -765,11 +786,17 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         message: error instanceof Error ? error.message : String(error),
       };
     }
-    if (liveDiff.diffDigest.toLowerCase() !== expectedDiffDigest) {
+    const diffChanged: SubWorkerCowActionResult = {
+      ok: false,
+      code: "DIFF_CHANGED",
+      message: "Worktree changed after diff inspection; refresh and review before merging.",
+    };
+    if (liveDiff.diffDigest.toLowerCase() !== expectedDiffDigest) return diffChanged;
+    if (liveDiff.cutFiles.length > 0) {
       return {
         ok: false,
-        code: "DIFF_CHANGED",
-        message: "Worktree changed after diff inspection; refresh and review before merging.",
+        code: "DIFF_TRUNCATED",
+        message: `Nothing was merged: the changes are too long to show here in full. Look at them in ${liveDiff.worktreePath}.`,
       };
     }
     let approvalToken;
@@ -787,16 +814,19 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
         message: error instanceof Error ? error.message : String(error),
       };
     }
+    // The approval looked at the copy once more. It counts only for what the owner saw.
+    if (approvalToken.diffDigest !== expectedDiffDigest) return diffChanged;
     const merged = await missions.mergeWorktree(missionId, {
       approvalToken,
       channel: "pc_local_console",
+      ...(request.mergeInspectedCommit === true ? { mergeInspectedCommit: true } : {}),
       ...(request.commitMessage ? { commitMessage: request.commitMessage } : {}),
     });
     return {
       ok: merged.ok && merged.merged,
       code: merged.merged ? "MERGED" : (merged.blockedBy ?? "MERGE_FAILED").toUpperCase(),
       message: merged.merged
-        ? `Merged isolated worktree ${missionId} into ${merged.baseBranch ?? "base"}${merged.mergeCommit ? ` (${merged.mergeCommit.slice(0, 8)})` : ""}.`
+        ? `Merged isolated worktree ${missionId} into ${merged.baseBranch ?? "base"}${merged.mergeCommit ? ` (${merged.mergeCommit.slice(0, 8)})` : ""}.${merged.keptReason ? ` ${merged.keptReason}` : ""}`
         : (merged.reason ?? `Could not merge isolated worktree ${missionId}.`),
     };
   };

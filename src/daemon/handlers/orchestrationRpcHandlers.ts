@@ -8,6 +8,7 @@ import {
   sealSemanticContextDelta,
   type EncryptedSemanticContextDelta,
 } from "../../core/llamaRpcTunnel.ts";
+import { WORKER_RUNNING_REASON } from "../../core/missions.ts";
 import {
   restorePersistedIsolatedWorkers,
   runIsolatedWriteWorker,
@@ -321,30 +322,41 @@ export function createOrchestrationRpcHandlers(
       }
       const agentQueue =
         deps.getAgentQueue?.() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null;
-      await restorePersistedIsolatedWorkers(agentQueue, missions.getIsolatedWorkspace());
-      await missions.restorePersistedWorktrees(missionId);
-      const liveDiff = await missions.inspectWorktreeDiff(missionId);
-      if (liveDiff.diffDigest.toLowerCase() !== expectedDiffDigest) {
+      if (missions.isWorkerRunning(missionId)) {
         return {
           ok: false,
           merged: false,
           missionId,
-          branch: liveDiff.branch,
-          baseBranch: liveDiff.baseBranch,
-          blockedBy: "diff_changed",
-          reason:
-            "Worktree contents changed since diff inspection; inspect the updated diff and confirm merge again.",
+          blockedBy: "worker_running",
+          reason: WORKER_RUNNING_REASON,
         };
       }
+      await restorePersistedIsolatedWorkers(agentQueue, missions.getIsolatedWorkspace());
+      await missions.restorePersistedWorktrees(missionId);
+      const liveDiff = await missions.inspectWorktreeDiff(missionId);
+      const diffChanged = {
+        ok: false,
+        merged: false,
+        missionId,
+        branch: liveDiff.branch,
+        baseBranch: liveDiff.baseBranch,
+        blockedBy: "diff_changed",
+        reason:
+          "Worktree contents changed since diff inspection; inspect the updated diff and confirm merge again.",
+      };
+      if (liveDiff.diffDigest.toLowerCase() !== expectedDiffDigest) return diffChanged;
       const approvalToken = await missions.issueMergeApproval(missionId, {
         channel: "pc_local_console",
         away: false,
         remote: false,
         handsOff: false,
       });
+      // The approval looked at the copy once more. It counts only for what the owner saw.
+      if (approvalToken.diffDigest !== expectedDiffDigest) return diffChanged;
       return missions.mergeWorktree(missionId, {
         approvalToken,
         channel: "pc_local_console",
+        ...(params["mergeInspectedCommit"] === true ? { mergeInspectedCommit: true } : {}),
         ...(typeof params["commitMessage"] === "string" && params["commitMessage"].trim()
           ? { commitMessage: params["commitMessage"].trim() }
           : {}),

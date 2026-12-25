@@ -132,14 +132,37 @@ export interface IsolatedWorkerWorktreeView {
   readonly changedFiles: readonly string[];
   readonly stat: string;
   readonly unifiedDiff: string;
+  /** True whenever the diff leaves anything out; such a copy cannot be merged from the panel. */
   readonly truncated: boolean;
   readonly diffDigest: string;
+  // A daemon older than the app does not send the fields below.
+  readonly worktreePath?: string;
+  /** The worker's command still runs, so its copy may still change. */
+  readonly running?: boolean;
+  /** False when the worker left its own branch; merging then needs `mergeInspectedCommit`. */
+  readonly onOwnBranch?: boolean;
+  /** The branch the copy is on; null when it is on none. */
+  readonly actualBranch?: string | null;
+  /** The commit the shown changes rest on. */
+  readonly worktreeHead?: string;
+  /** Commits the worker's own branch holds that are not shown, once the worker left it. */
+  readonly unshownCommits?: number;
+  /** Files too long to show in full. */
+  readonly cutFiles?: readonly string[];
+  /** Files a merge could not carry. */
+  readonly unreadableFiles?: readonly string[];
+  /** Files git ignores: never merged, and lost when the copy goes. */
+  readonly ignoredPaths?: readonly string[];
+  /** Why the copy could not be looked at; the other fields are then empty. */
+  readonly problem?: string;
 }
 
 export interface SubWorkerCowMergeWorktreeRequest {
   readonly missionId: string;
   readonly expectedDiffDigest: string;
   readonly ownerConfirmed: boolean;
+  /** Merge exactly what was shown although the worker left its own branch. */
+  readonly mergeInspectedCommit?: boolean;
   readonly commitMessage?: string;
 }
 
