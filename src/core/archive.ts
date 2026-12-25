@@ -760,27 +760,41 @@ export class ConversationArchive {
         );
       }
       // A turn is scored on its words and its vector alone; when it was said is opened
-      // only for the few that are returned.
-      const scored: { row: TurnRow; opened: { said: string; reply: string }; score: number }[] = [];
-      for (const row of rows) {
+      // only for the few that are returned. Its vector already says how much it can score at
+      // most, so the words are opened from the most promising turn down, and not at all once
+      // no turn that is left could be among those returned.
+      const candidates = rows.map((row, place) => {
+        const turnVector = unpackVector(row.vector, this.encryptedStore);
+        const most =
+          vector && turnVector && turnVector.length === vector.length
+            ? dot(vector, turnVector) + SHARED_WORD_BONUS
+            : Infinity;
+        return { row, place, turnVector, most: Number.isNaN(most) ? Infinity : most };
+      });
+      candidates.sort((a, b) => (a.most === b.most ? a.place - b.place : b.most - a.most));
+      let best: { row: TurnRow; place: number; opened: { said: string; reply: string }; score: number }[] =
+        [];
+      for (const { row, place, turnVector, most } of candidates) {
+        const last = best.length >= limit ? best[limit - 1] : undefined;
+        if (most < (last?.score ?? MIN_SCORE)) break;
         const opened = this.openTurnRow(row);
         if (!opened) continue;
         const score = scoreTurn(
           { at: "", ...opened, outside: false },
-          unpackVector(row.vector, this.encryptedStore),
+          turnVector,
           vector,
           words,
           ftsHits.has(row.id),
         );
-        if (score >= MIN_SCORE) scored.push({ row, opened, score });
+        if (!(score >= MIN_SCORE)) continue;
+        best = [...best, { row, place, opened, score }]
+          .sort((a, b) => b.score - a.score || a.place - b.place)
+          .slice(0, limit);
       }
-      return scored
-        .sort((a, b) => b.score - a.score)
-        .slice(0, limit)
-        .map(({ row, opened, score }) => ({
-          turn: { ...this.turnMeta(row), ...opened },
-          score,
-        }));
+      return best.map(({ row, opened, score }) => ({
+        turn: { ...this.turnMeta(row), ...opened },
+        score,
+      }));
     }
 
     const scored: Remembered[] = [];
