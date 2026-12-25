@@ -6,7 +6,8 @@ import { ConfigStore } from "../src/core/config.ts";
 import { buildContextBucket, EpisodicGraph } from "../src/core/episodic.ts";
 import { MemoryStore } from "../src/core/memory.ts";
 import { ApprovalDesk } from "../src/core/missionApproval.ts";
-import { MissionBoard, planMission } from "../src/core/missionPlan.ts";
+import { MissionBoard, planMission, type DurableMission } from "../src/core/missionPlan.ts";
+import { taskStop } from "../src/core/missionWords.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { CompiledSkillStore, synthesizeSkillFromTrajectories } from "../src/core/skillCompiler.ts";
 import { makeOrder, StandingOrders } from "../src/core/standingOrders.ts";
@@ -234,6 +235,13 @@ describe("Mission Control & Memory Inspector backend", () => {
     expect(await board.rollback(mission.id)).toBe(true);
     expect(board.get(mission.id)?.state).toBe("blocked");
     expect(board.get(mission.id)?.steps[0]?.state).toBe("waiting");
+    // What he reads about it: nothing runs by itself, and what makes it go on.
+    expect(taskStop(board.get(mission.id) as DurableMission)).toMatchObject({
+      kind: "paused",
+      sentence: "She is back at the start of step 1 and waits.",
+      suggestion: expect.stringMatching(/^Go on does this step again/),
+      button: "Go on",
+    });
 
     const traces = new TraceKeeper(10);
     traces.add({

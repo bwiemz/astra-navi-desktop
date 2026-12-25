@@ -744,7 +744,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       message: string;
     };
     expect(unavailableRes.ok).toBe(false);
-    expect(unavailableRes.message).toMatch(/unavailable/i);
+    expect(unavailableRes.message).toBe("Her background jobs can't be reached right now.");
   });
 
   it("reaches the running daemon's queue, task runner and workflows when the app hands it none of its own (F17a)", async () => {

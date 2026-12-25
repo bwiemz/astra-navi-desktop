@@ -437,6 +437,14 @@ describe("why a task stands still", () => {
     expect(stopped({ state: "refused", note: "Step 2 … is not allowed: …" })).toMatchObject({
       kind: "trouble",
     });
-    expect(stopped({ state: "interrupted" })).toMatchObject({ name: "Interrupted" });
+    expect(
+      stopped({ state: "interrupted", note: 'She was closed while "Copy" was running, so …' }),
+    ).toMatchObject({ name: "Interrupted", sentence: expect.stringContaining("Astra Navi was closed") });
+    // His own pause in the middle of a step: she was not closed, and nothing went wrong.
+    expect(stopped({ state: "interrupted", note: "Paused from Mission Control." })).toMatchObject({
+      kind: "paused",
+      name: "Paused",
+      sentence: "She was stopped in the middle of this step, so how far it got is not known.",
+    });
   });
 });

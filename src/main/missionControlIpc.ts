@@ -33,7 +33,12 @@ import {
   type DurableMission,
   type MissionBoard,
 } from "../core/missionPlan.ts";
-import { taskStop } from "../core/missionWords.ts";
+import {
+  NO_QUESTION_NOW,
+  TASK_ACTION_WORDS,
+  TASKS_AWAY,
+  taskStop,
+} from "../core/missionWords.ts";
 import { cardFacts } from "../core/questionFacts.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import { exportsDir, herPrivateDirs, replaysDir } from "../core/paths.ts";
@@ -638,6 +643,8 @@ const NOTE_UNPINNED = "She only thinks of this when it fits.";
 const NOTE_FORGOTTEN = "Forgotten.";
 const NOTE_GONE = "This is not there any more.";
 const MEMORY_AWAY = "Her memory can't be reached right now. Try again in a moment.";
+const SCREEN_AWAY = "Her own screen can't be reached right now.";
+const SAVED_TASKS_AWAY = "Her saved tasks can't be reached right now.";
 
 export interface MissionControlSnapshotDeps {
   config: ConfigStore;
@@ -1155,13 +1162,13 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           const inbox =
             deps.missionInbox?.() ?? attachedRuntime?.missionInbox ?? getDefaultMissionInbox();
           const remote = !inbox ? deps.attachedClient?.() : null;
-          if (!inbox && !remote) return { ok: false, message: "Mission Inbox unavailable." };
+          if (!inbox && !remote) return { ok: false, message: TASKS_AWAY };
           const sub = action.slice("inbox:".length);
           const taskId = id === "active" ? undefined : id;
           const runInboxAct = (req: MissionInboxActRequest) => {
             if (inbox) return inbox.act(req, { source: "desktop" });
             if (remote) return remote.actMissionInbox(req);
-            throw new Error("Mission Inbox unavailable.");
+            throw new Error(TASKS_AWAY);
           };
           try {
             if (sub === "where_were_we") {
@@ -1209,24 +1216,24 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         }
         if (typeof action === "string" && action.startsWith("queue:")) {
           const q = resolveQueueMgr();
-          if (!q) return { ok: false, message: "Agent queue unavailable." };
+          if (!q) return { ok: false, message: "Her background jobs can't be reached right now." };
           const sub = action.slice("queue:".length);
           try {
             if (sub === "pause") {
               await q.pause(id);
-              return { ok: true, message: `Paused queue job ${id}.` };
+              return { ok: true, message: "Paused." };
             }
             if (sub === "resume") {
               const job = await q.resume(id);
               const message =
                 job.state === "waiting_approval" && job.note
                   ? job.note
-                  : `Resumed queue job ${id}.`;
+                  : "She goes on.";
               return { ok: true, message };
             }
             if (sub === "cancel") {
               await q.cancel(id);
-              return { ok: true, message: `Cancelled queue job ${id}.` };
+              return { ok: true, message: "Stopped." };
             }
             if (sub === "enqueue" || sub.startsWith("enqueue:")) {
               const prioRaw = sub.startsWith("enqueue:")
@@ -1239,7 +1246,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 title: id,
                 ...(priority !== undefined ? { priority } : {}),
               });
-              return { ok: true, message: `Enqueued job ${job.id}.`, result: job };
+              return { ok: true, message: "She does it on the side.", result: job };
             }
             return { ok: false, message: `Unknown queue action "${sub}".` };
           } catch (error) {
@@ -1248,28 +1255,28 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         }
         if (typeof action === "string" && action.startsWith("workspace:")) {
           const ws = resolveWorkspaceMgr();
-          if (!ws) return { ok: false, message: "Isolated workspace manager unavailable." };
+          if (!ws) return { ok: false, message: SCREEN_AWAY };
           const sub = action.slice("workspace:".length);
           try {
             if (sub === "create") {
-              const created = await ws.create({ name: id });
-              return { ok: true, message: `Created workspace ${created.id}.` };
+              await ws.create({ name: id });
+              return { ok: true, message: "Her own screen is open." };
             }
             if (sub === "watch") {
               await ws.watch(id);
-              return { ok: true, message: `Watching workspace ${id}.` };
+              return { ok: true, message: "You are watching her screen." };
             }
             if (sub === "takeover") {
               await ws.takeover(id);
-              return { ok: true, message: `User takeover active on workspace ${id}.` };
+              return { ok: true, message: "You have her screen now. She waits until you give it back." };
             }
             if (sub === "handback") {
               await ws.handback(id);
-              return { ok: true, message: `Handed back workspace ${id} to agent.` };
+              return { ok: true, message: "She has her screen back." };
             }
             if (sub === "stop") {
               await ws.stop(id);
-              return { ok: true, message: `Stopped workspace ${id}.` };
+              return { ok: true, message: "Her own screen is closed." };
             }
             return { ok: false, message: `Unknown workspace action "${sub}".` };
           } catch (error) {
@@ -1278,7 +1285,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
         }
         if (typeof action === "string" && action.startsWith("workflow:")) {
           const wf = resolveWorkflowRt();
-          if (!wf) return { ok: false, message: "Workflow runner unavailable." };
+          if (!wf) return { ok: false, message: SAVED_TASKS_AWAY };
           const sub = action.slice("workflow:".length);
           try {
             if (sub === "run") {
@@ -1291,21 +1298,21 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               return {
                 ok: Boolean(res?.ok),
                 message: res?.ok
-                  ? `Workflow ${id} completed (llmCalls=${String(res.llmCalls ?? 0)}).`
-                  : (res?.reason ?? `Workflow ${id} failed.`),
+                  ? "Done, exactly as it was saved."
+                  : (res?.reason ?? "The saved task did not get to its end."),
                 result: res,
               };
             }
             if (sub === "cancel") {
-              if (!wf.cancel) return { ok: false, message: "Workflow cancel unavailable." };
+              if (!wf.cancel) return { ok: false, message: SAVED_TASKS_AWAY };
               const { cancelled } = await wf.cancel(id);
               return cancelled.length > 0
-                ? { ok: true, message: `Cancelled the run of workflow ${id}.`, result: cancelled }
-                : { ok: false, message: `Workflow ${id} is not running.` };
+                ? { ok: true, message: "Stopped.", result: cancelled }
+                : { ok: false, message: "This saved task is not running." };
             }
             if (sub === "ratify") {
               if (!wf.ratifyWorkflow) {
-                return { ok: false, message: "Workflow ratification unavailable." };
+                return { ok: false, message: SAVED_TASKS_AWAY };
               }
               const spec = await wf.ratifyWorkflow(id);
               try {
@@ -1313,12 +1320,12 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               } catch {
                 // ignore refresh failure
               }
-              return { ok: true, message: `Ratified workflow ${id}.`, result: spec };
+              return { ok: true, message: "Allowed. She can do this task from now on.", result: spec };
             }
             if (sub === "remove") {
               // Removal deletes the saved task; an older runtime that cannot remove says so.
               if (!wf.removeWorkflow)
-                return { ok: false, message: "Workflow removal unavailable." };
+                return { ok: false, message: SAVED_TASKS_AWAY };
               const removed = await wf.removeWorkflow(id);
               try {
                 cachedWorkflowViews = (await wf.list()).map((w) => ({ ...w }));
@@ -1326,8 +1333,8 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                 // ignore refresh failure
               }
               return removed
-                ? { ok: true, message: `Removed workflow ${id}.` }
-                : { ok: false, message: `No workflow ${id}.` };
+                ? { ok: true, message: "Removed." }
+                : { ok: false, message: "This saved task is not there any more." };
             }
             if (sub === "diff" || sub.startsWith("diff:")) {
               const parts = sub.split(":");
@@ -1344,7 +1351,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               const diff = await wf.diff(id, fromVersion, toVersion);
               return {
                 ok: true,
-                message: `Diffed workflow ${id} v${fromVersion}..v${toVersion}.`,
+                message: "Compared.",
                 result: diff,
               };
             }
@@ -1352,7 +1359,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               const bundleJson = await wf.exportWorkflow(id);
               return {
                 ok: true,
-                message: `Exported signed bundle for ${id}.`,
+                message: "Exported.",
                 result: bundleJson,
               };
             }
@@ -1372,12 +1379,11 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
               action === "cancel" ||
               action === "rollback")
           ) {
-            return await remote.missionAction(id, action).catch((error: unknown) => ({
-              ok: false,
-              message: error instanceof Error ? error.message : String(error),
-            }));
+            return await remote
+              .missionAction(id, action)
+              .catch(() => ({ ok: false, message: TASKS_AWAY }));
           }
-          return { ok: false, message: "Mission board not initialized." };
+          return { ok: false, message: TASKS_AWAY };
         }
 
         switch (action) {
@@ -1385,21 +1391,21 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
             const desk = deps.approvalDesk();
             const card = desk?.allCards().find((c) => c.missionId === id);
             if (!desk || !card) {
-              return { ok: false, message: "No open approval question for this mission." };
+              return { ok: false, message: NO_QUESTION_NOW };
             }
             const ok = desk.answerFromPc(card.id, true);
             return {
               ok,
-              message: ok ? "Approved step from Mission Control." : "Approval card was already answered.",
+              message: TASK_ACTION_WORDS.approve[ok ? "done" : "not"],
             };
           }
           case "pause": {
             const ok = await board.pause(id);
-            return { ok, message: ok ? "Mission paused at checkpoint." : "Mission cannot be paused." };
+            return { ok, message: TASK_ACTION_WORDS.pause[ok ? "done" : "not"] };
           }
           case "resume": {
             const ok = await board.resume(id);
-            return { ok, message: ok ? "Mission resumed." : "Mission is not blocked/paused." };
+            return { ok, message: TASK_ACTION_WORDS.resume[ok ? "done" : "not"] };
           }
           case "cancel": {
             const outcome = await board.cancel(id, { from: "pc" });
@@ -1407,7 +1413,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           }
           case "rollback": {
             const ok = await board.rollback(id);
-            return { ok, message: ok ? "Rolled back to checkpoint." : "Nothing to roll back." };
+            return { ok, message: TASK_ACTION_WORDS.rollback[ok ? "done" : "not"] };
           }
           default:
             return { ok: false, message: "Unknown mission action." };
@@ -1597,9 +1603,9 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       async (event, id: string): Promise<{ ok: boolean; message: string }> => {
         if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
         const orderStore = deps.orders();
-        if (!orderStore) return { ok: false, message: "Standing orders unavailable." };
+        if (!orderStore) return { ok: false, message: "What she watches can't be reached right now." };
         const ok = await orderStore.cancel(id);
-        return { ok, message: ok ? "Standing order cancelled." : "Standing order not found." };
+        return { ok, message: ok ? "She stopped watching this." : "She does not watch this any more." };
       },
     );
 
@@ -1608,14 +1614,14 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
       async (event, id: string, action: "ratify" | "revoke"): Promise<{ ok: boolean; message: string }> => {
         if (!fromMissionControlWindow(event)) return { ok: false, message: "Unauthorized caller." };
         const skillStore = deps.skills();
-        if (!skillStore) return { ok: false, message: "Compiled skills store unavailable." };
+        if (!skillStore) return { ok: false, message: "Her skills can't be reached right now." };
         try {
           if (action === "ratify") {
             const skill = await skillStore.ratify(id);
-            return { ok: true, message: `Ratified skill "${skill.slug}".` };
+            return { ok: true, message: `Allowed: "${skill.slug}".` };
           }
           const skill = await skillStore.revoke(id);
-          return { ok: true, message: `Revoked skill "${skill.slug}".` };
+          return { ok: true, message: `Switched off: "${skill.slug}".` };
         } catch (error) {
           return { ok: false, message: error instanceof Error ? error.message : String(error) };
         }
@@ -1686,7 +1692,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           return { ok: false, message: "Unauthorized caller." };
         }
         const ws = resolveWorkspaceMgr();
-        if (!ws) return { ok: false, message: "Isolated workspace manager unavailable." };
+        if (!ws) return { ok: false, message: SCREEN_AWAY };
         try {
           const frame = await ws.captureFrame(id);
           return { ok: true, frame };
@@ -1717,7 +1723,7 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
           return { ok: false, message: 'Workspace input IPC does not allow source "agent".' };
         }
         const ws = resolveWorkspaceMgr();
-        if (!ws) return { ok: false, message: "Isolated workspace manager unavailable." };
+        if (!ws) return { ok: false, message: SCREEN_AWAY };
         try {
           await ws.sendInput(id, { ...parsedInput.data, source: "user" });
           return { ok: true, message: "Forwarded user takeover input." };
