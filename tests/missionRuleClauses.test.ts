@@ -44,6 +44,9 @@ describe("offline-only as a rule or as a feature", () => {
     "Add the offline-only toggle, and stay in offline-only mode while you do it",
     "Work offline-only",
     "Keep everything offline-only",
+    "Everything offline-only. Fix the tests",
+    "Fix the tests, everything offline-only",
+    "All steps offline-only today. Fix the tests",
     "Make sure you stay offline-only",
     "We are offline-only today. Fix the tests",
     "You are in an offline-only state. Fix the tests",
@@ -122,6 +125,7 @@ describe("offline-only as a rule or as a feature", () => {
     "Check that switching to offline-only mode keeps the notes",
     "Document how sync works in offline-only mode",
     "Update docs/offline-only.md",
+    "Show the user everything offline-only mode stores",
     "Leave offline-only mode and fix the tests",
   ])("leaves the feature alone in: %s", (goal) => {
     expect(commandAllowed(goal, "npm install")).toBe(true);

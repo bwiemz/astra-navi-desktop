@@ -636,6 +636,8 @@ function readModeInClause(site: Site, mode: Mode): PhraseReading {
     if (site.definite && (noun === "act_or_result" || /^(?:work|changes)$/.test(tail[1] ?? "") || (tail.length === 1 && FLAG_NOUNS.has(tail[0] ?? "")))) return "unclear";
     return isJobNoun(noun) && /^(?:use|using|follow|following)$/.test(verb) ? "unclear" : settle("rule");
   }
+  // "Everything offline-only", "all steps offline-only": no verb, and nothing but this job is named.
+  if (noun === "none" && clause.every((w) => w === "all" || namesJob(w))) return settle("rule");
   if (!isVerb(verb)) return tellsOfProduct(clause) ? "mention" : "unclear";
   return readWorkOnMode(site, clause, object, noun, mode, settle);
 }
