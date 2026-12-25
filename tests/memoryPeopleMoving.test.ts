@@ -722,6 +722,7 @@ describe("what she is shown", () => {
       for (const [request, wanted] of [
         ["What was my old address?", "Oslo"],
         ["Where did I live before?", "Oslo"],
+        ["Where was I based before?", "Oslo"],
         ["I need the address I had before moving", "Oslo"],
         ["Where did my parents live before?", "Leeds"],
         ["Where did Jo use to live?", "Lisbon"],
@@ -742,6 +743,10 @@ describe("what she is shown", () => {
         "And before that?",
         "And before Berlin?",
         "What about before Berlin?",
+        "Before that?",
+        "And the one before that?",
+        "What about earlier?",
+        "And previously?",
       ]) {
         expect(await notesFor(request, {}, { saidBefore: home }), request).toContain("in Oslo.");
       }
@@ -863,6 +868,14 @@ describe("a question about someone's past", () => {
     "I moved to Berlin from where?",
     "what's my move history?",
     "timeline of my homes",
+    "Before that?",
+    "And the one before that?",
+    "What about earlier?",
+    "And previously?",
+    "what was it before?",
+    "last home before Berlin?",
+    "Have I always lived in Berlin?",
+    "what's my ex address",
     "all my homes so far",
     "my address last year?",
     "What was the standup day before Friday?",
@@ -906,6 +919,9 @@ describe("a question about someone's past", () => {
     "And before Monday?",
     "And before the meeting?",
     "And before John arrives?",
+    "Earlier today I ate, what now?",
+    "Can we do it earlier?",
+    "The one before that was better",
     "Before Friday, what do I have to finish?",
     "Before lunch, clear my desk",
     "Send it to the address I gave you",
