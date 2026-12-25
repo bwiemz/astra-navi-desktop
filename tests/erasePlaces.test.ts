@@ -90,8 +90,11 @@ async function start(rig: Rig): Promise<AstraDaemon> {
 
 /** The parts of her brain these tests look into. */
 interface Host {
-  readonly deps: { readonly engine: { getHistory(): unknown[] } };
+  readonly deps: {
+    readonly engine: { getHistory(): unknown[]; setHistory(history: unknown[]): void };
+  };
   readonly lastStanceEvaluation: unknown;
+  saveHistory(): Promise<void>;
 }
 
 const present = <T>(value: T | null | undefined): T => {
@@ -875,6 +878,78 @@ describe("which message is his last", () => {
       await brain.saveChain;
       expect(await brain.forgetLastTurn()).toMatchObject({ removed: true, userText: LAST });
       await onlyTheLastIsGone(rig, daemon);
+    },
+    testLimit(60_000),
+  );
+
+  it.each([
+    ["that stayed in the conversation", true],
+    ["that did not come into the conversation", false],
+  ])(
+    "is one her model failed at %s, and the one before it stays with its note",
+    async (_which, stays) => {
+      const { rig, daemon } = await rigged();
+      await say(daemon, OLDER);
+      const memory = present(daemon.getMemoryStore());
+      await memory.save({ kind: "fact", text: "He likes eggs" });
+      await new Promise((later) => setTimeout(later, 5));
+      const { engine } = (present(daemon.getBrain()) as unknown as Host).deps;
+      const before = engine.getHistory();
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+      present(scripts.get(daemon)).onPrompt = () => Promise.reject(new Error("ECONNRESET"));
+      await say(daemon, LAST);
+      const brain = present(daemon.getBrain());
+      if (!stays) {
+        engine.setHistory(before);
+        await (brain as unknown as Host).saveHistory();
+      }
+      expect(await brain.forgetLastTurn()).toMatchObject({
+        removed: true,
+        userText: LAST,
+        forgottenMemories: 0,
+      });
+      expect(memory.all().map(({ text }) => text)).toEqual(["He likes eggs"]);
+      expect(JSON.stringify(engine.getHistory())).toContain("boil an egg");
+      await onlyTheLastIsGone(rig, daemon);
+    },
+    testLimit(60_000),
+  );
+
+  it(
+    "is one she answered without her model, and the same words said before stay",
+    async () => {
+      const { daemon } = await rigged();
+      // Alike only when it is the same text.
+      const seen: string[] = [];
+      const { embedder } = present(daemon.getRecall()) as unknown as {
+        embedder: { embed(texts: string[]): Promise<Float32Array[]> };
+      };
+      embedder.embed = (texts) =>
+        Promise.resolve(
+          texts.map((text) => {
+            if (!seen.includes(text)) seen.push(text);
+            return new Float32Array(64).fill(1, seen.indexOf(text), seen.indexOf(text) + 1);
+          }),
+        );
+      const script = present(scripts.get(daemon));
+      script.onPrompt = async ({ functions }) => {
+        await functions["ship_status"]?.handler({});
+        return "All is well.";
+      };
+      const asks = "How is the ship doing?";
+      await say(daemon, asks);
+      const model = vi.fn(() => Promise.resolve("Noted."));
+      script.onPrompt = model;
+      await say(daemon, OLDER);
+      await new Promise((later) => setTimeout(later, 5));
+      await say(daemon, asks);
+      expect(model).toHaveBeenCalledTimes(1);
+
+      const brain = present(daemon.getBrain());
+      expect(await brain.forgetLastTurn()).toMatchObject({ removed: true, userText: asks });
+      expect(said(daemon)).toEqual([asks, OLDER]);
+      expect(await brain.forgetLastTurn()).toMatchObject({ removed: true, userText: OLDER });
+      expect(said(daemon)).toEqual([asks]);
     },
     testLimit(60_000),
   );

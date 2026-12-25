@@ -171,6 +171,23 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   brain.pickedFor = null;
   brain.savedTaskPicks = [];
   const traceBegan = Date.now();
+  const turnRecordId = randomUUID();
+  // From here on, as a turn can end in many ways before it is finished. (An empty reply tried
+  // again is of the message on record.)
+  if (
+    !message.event &&
+    !message.correction &&
+    !message.emptyRetry &&
+    !turnDryRun &&
+    !isQueueTaskId(turnTaskId)
+  ) {
+    brain.lastTurnRecord = {
+      turnId: turnRecordId,
+      startedAtIso: new Date(traceBegan).toISOString(),
+      userText: message.text,
+      unfinished: true,
+    };
+  }
   const meterBefore = brain.deps.engine.meter();
   brain.replyText = "";
   brain.activeTurnApprovalBudgetPaused = false;
@@ -247,7 +264,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     historyBeforeDryRun: null,
     exchangesBeforeTurn: 0,
     taintBeforeTurn: { outsideText: false, externalOutsideText: false, visualTaint: false },
-    turnRecordId: "",
+    turnRecordId,
     effectiveMessageText: message.text,
     latchOmniAudioTaint: () => undefined,
     activeExclusion: null,
@@ -373,7 +390,6 @@ export async function prepareTurnIngressPhase(
       brain.visualTaint !== null || deps.desktop?.sight?.isVisuallyTainted?.() === true,
     visualTaintSource: brain.visualTaint?.source,
   };
-  ctx.turnRecordId = randomUUID();
   if (turnDryRun) ctx.historyBeforeDryRun = [...deps.engine.getHistory()];
   ctx.effectiveMessageText = message.text;
   // Latched again here: a new conversation may have begun since it was announced, and

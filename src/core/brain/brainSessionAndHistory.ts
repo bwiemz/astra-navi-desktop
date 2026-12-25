@@ -378,16 +378,21 @@ export async function forgetBrainLastTurn(brain: BrainTurnRuntime): Promise<Forg
   }
   const history = brain.deps.engine.getHistory();
   const exchange = hisLastExchange(brain, history);
-  // Not in the conversation when he stopped her before she had begun.
+  const unfinished = record?.unfinished === true;
+  // A message whose turn was not finished may not have come into the conversation: the last one
+  // there is then the one before it.
   const inHistory =
     exchange !== null &&
-    (record?.stopped !== true || ownCharsIn(exchange.text, record.userText) !== undefined);
+    (record === null ||
+      exchange.began === record.startedAtIso ||
+      (exchange.began === undefined &&
+        (!unfinished || ownCharsIn(exchange.text, record.userText) !== undefined)));
   if (!exchange && !record) return { removed: false, userText: null, forgottenMemories: 0 };
   const userText = record?.userText ?? exchange?.words ?? "";
   // One from before `began` was kept with it is known by its words only.
   const since = record?.startedAtIso ?? exchange?.began;
   // Found before anything is changed: while her records can't be read, nothing is.
-  const newest = record?.stopped ? null : (brain.deps.archive?.newest() ?? null);
+  const newest = unfinished ? null : (brain.deps.archive?.newest() ?? null);
   const isIt = (turn: { at: string; said: string }): boolean =>
     since === undefined
       ? sameMessage(turn.said, userText)
@@ -434,7 +439,7 @@ export async function forgetBrainLastTurn(brain: BrainTurnRuntime): Promise<Forg
     inHistory,
     takeOutArchived: archived && (() => archived.remove()),
     // As it was before the message; where that is not known any more, without what came of it.
-    rollBackTo: record !== null && record.stopped !== true ? record.turnId : null,
+    rollBackTo: record !== null && !unfinished ? record.turnId : null,
   });
   state.forgets.push(forget);
   await finishForgets(brain).catch(() => state.saveRetry.schedule());
