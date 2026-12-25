@@ -431,7 +431,7 @@ describe("her page in a window that is the page (fill mode)", () => {
   );
 });
 
-describe("a short window, where the log's message box steps aside for a question", () => {
+describe("a short window, and the log's message box that steps aside for a question", () => {
   const QUESTION: PermissionRequest = {
     id: "perm-short-1",
     title: "Delete the build folder?",
@@ -464,6 +464,9 @@ describe("a short window, where the log's message box steps aside for a question
 
       await ack(companion, crop(760, 820, "bottom"));
       expect(short(companion)).toBe(false);
+      // Above her head the command needs that room in a tall window too, until he has answered.
+      expect(companion.isShown("log-ask")).toBe(false);
+      await brain(companion, { type: "permission-resolved", id: QUESTION.id, allowed: false });
       expect(companion.isShown("log-ask")).toBe(true);
     },
     testLimit(30_000),
@@ -483,6 +486,9 @@ describe("a short window, where the log's message box steps aside for a question
 
       await viewport(companion, { width: 760, height: 820 });
       expect(short(companion)).toBe(false);
+      // Above her head the command needs that room in a tall window too, until he has answered.
+      expect(companion.isShown("log-ask")).toBe(false);
+      await brain(companion, { type: "permission-resolved", id: QUESTION.id, allowed: false });
       expect(companion.isShown("log-ask")).toBe(true);
       await viewport(companion, { width: 760, height: 760 });
       expect(short(companion)).toBe(true);

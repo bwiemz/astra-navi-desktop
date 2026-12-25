@@ -19,7 +19,6 @@ body {
   --over-her: 310px;
   --ask-room: 0px;
   --marks-room: 0px;
-  --badge-room: 0px;
   /* From the window's foot to the foot of her stage: only with her balloon below her (RB45). */
   --foot: 0px;
   font-family: var(--font-body);
@@ -370,7 +369,15 @@ textarea.field:focus-visible,
   background: transparent;
 }
 
-/* The ring she stands on, lit in her mood: the one part of the window that drags it around. */
+/* The ring she stands on, lit in her mood: the one part of the window that drags it around. It
+   comes first in the page, and everything that can stand on it takes its own place out of it. */
+.window-box > :not(.grip, .stage-wrap),
+.stage-wrap > :not(.stage, .stand-in),
+.first-run,
+.popover {
+  -webkit-app-region: no-drag;
+}
+
 .grip {
   position: absolute;
   z-index: -1;
@@ -390,6 +397,15 @@ textarea.field:focus-visible,
   -webkit-app-region: drag;
 }
 
+/* The plate at her feet lies over most of it, all of it with two lines of words: so much more she
+   can always be taken by. */
+.grip::after {
+  content: "";
+  position: absolute;
+  inset: -16px 0 100%;
+  -webkit-app-region: drag;
+}
+
 .grip::before {
   content: "";
   position: absolute;
@@ -398,10 +414,10 @@ textarea.field:focus-visible,
   border-radius: 50%;
 }
 
-/* Her stage is not see-through there, so the ring lies on it. */
+/* Her stage is not see-through there, so the ring lies on it, and under the plate at her feet. */
 body[data-window-mode="solid-docked"] .grip,
 body[data-room="on"] .grip {
-  z-index: auto;
+  z-index: 2;
 }
 
 /* Shown until there is a character. Deliberately not a likeness of anyone. */
@@ -1842,8 +1858,9 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
 }
 
 .permission .permission-body {
-  flex: 0 1 auto;
-  min-height: 0;
+  flex: 0 1000 auto;
+  /* It gives way first; then her plates do, so that some of it can always be read. */
+  min-height: min(3.5rem, calc(var(--window-height, 100vh) * 0.12));
   padding: 0 18px 12px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -2133,41 +2150,6 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
   font-weight: 700;
 }
 
-/* On a short screen, or with large text, there is not room above her head for what he must read
-   before he answers: the question comes down over her, and over whatever stands there. Her
-   window's height, not the viewport's (on Linux the page is taller than her window): the page
-   sets data-window-short at 760px or less. */
-:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
-  .balloon:has(.permission:not([hidden])) {
-  z-index: 7;
-  bottom: calc(56px + var(--badge-room));
-  max-height: calc(var(--window-height, 100vh) - var(--marks-room) - var(--badge-room) - 72px);
-  /* It stands over her: nothing of her shows through the words. */
-  background: var(--bg);
-}
-
-:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
-  .balloon:has(.permission:not([hidden]))::after {
-  display: none;
-}
-
-/* The message box, the running task and the buttons above her head wait until it is answered. */
-:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
-  .window-box:has(.balloon:not([hidden])):has(.permission:not([hidden]))
-  > .ask,
-:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
-  .window-box:has(.balloon:not([hidden])):has(.permission:not([hidden]))
-  :is(.mission-hud-pill, .controls-island) {
-  display: none;
-}
-
-/* That her brain is not on this computer is said all the same, between the question and the plate. */
-:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
-  .window-box:has(.balloon:not([hidden])):has(.permission:not([hidden]))
-  .remote-inference-badge {
-  bottom: 54px;
-}
-
 /* ---------- the conversation so far ---------- */
 
 .log {
@@ -2202,6 +2184,9 @@ body[data-fixed="true"] .log {
 
 .log-title {
   flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   margin: 0;
   font-family: var(--font-display);
   font-size: var(--t-title);
@@ -2413,19 +2398,19 @@ body[data-fixed="true"] .log {
 
 /* A question needs its room more than the list above it does: while one is up, what is live may
    take as much of the panel as it needs, and the list gives way first. */
-.log-live:has(.permission:not([hidden])) {
+body[data-front="question"] .log-live {
   flex: 0 1 auto;
   min-height: 0;
   max-height: none;
 }
 
-.log:has(.permission:not([hidden])) :is(.log-list, .log-empty) {
+body[data-front="question"] :is(.log-list, .log-empty) {
   flex-shrink: 1000;
   min-height: 0;
 }
 
 /* Its padding would hold it open; centred instead, it can shrink away to nothing. */
-.log:has(.permission:not([hidden])) .log-list:empty + .log-empty {
+body[data-front="question"] .log-list:empty + .log-empty {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2433,22 +2418,10 @@ body[data-fixed="true"] .log {
   overflow: hidden;
 }
 
-/* Above her head there is little room: there the list makes way altogether. */
-body[data-fixed="true"] .log:has(.permission:not([hidden])) :is(.log-list, .log-empty, .log-find) {
-  display: none;
-}
-
-/* On a short screen even that is not enough for the command to be read before it is answered:
-   the panel comes down over her, and the message box steps aside until the question is settled. */
-body[data-fixed="true"]:is(
-    [data-window-short="true"],
-    :root:is([data-text="130"], [data-text="150"]) body
-  )
-  .log:has(.permission:not([hidden])) {
-  bottom: 56px;
-}
-
-body[data-fixed="true"][data-window-short="true"] .log:has(.permission:not([hidden])) .log-ask {
+/* Above her head there is little room, and the command is to be read before it is answered: all
+   else in the conversation steps aside until the question is settled. */
+body[data-front="question"][data-fixed="true"]
+  :is(.log-head, .log-find, .log-list, .log-empty, .log-ask) {
   display: none;
 }
 
@@ -2858,7 +2831,9 @@ body:has(:is(.framing-popover, .emote-popover):not([hidden])) .mini-toolbar {
   left: 50%;
   bottom: 8px;
   transform: translateX(-50%);
-  z-index: 3;
+  /* Her Stop is on it: with two lines of large text it reaches up to what a mission does, and
+     lies over that. */
+  z-index: 4;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3537,12 +3512,6 @@ body[data-layout="compact"]:has(.remote-inference-badge:not([hidden])) .controls
   user-select: text;
 }
 
-/* It waits while she asks him something: nothing lies over what he must read. */
-body:not([data-avatar-only="true"]):has(:is(.balloon, .log):not([hidden]) .permission:not([hidden]))
-  .coach-overlay {
-  display: none;
-}
-
 .coach-overlay-head {
   display: flex;
   align-items: baseline;
@@ -3631,23 +3600,28 @@ body[data-balloon-below="true"] .balloon::after {
 
 /* ---------- a question of a connected service (MCP) ---------- */
 
-/* It stands where her balloon does, over whatever is there; on a short screen over her too. */
+/* It stands where her balloon does, over whatever is there; on a short screen over her too, down
+   to the plate at her feet, whose Stop stays in reach. */
 .mcp-elicit {
   position: absolute;
   right: 16px;
   bottom: var(--over-her);
-  z-index: 950;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   width: min(368px, calc(100% - 32px));
-  -webkit-app-region: no-drag;
+  max-height: calc(var(--window-height, 100vh) - var(--over-her) - 16px);
 }
 
 :is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
   .mcp-elicit {
-  bottom: 16px;
+  bottom: 56px;
+  max-height: calc(var(--window-height, 100vh) - 72px);
 }
 
 .mcp-elicit-card {
-  max-height: calc(var(--window-height, 100vh) - var(--over-her) - 16px);
+  flex: 0 1 auto;
+  min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
   display: grid;
@@ -3658,11 +3632,6 @@ body[data-balloon-below="true"] .balloon::after {
   background: var(--surface);
   box-shadow: var(--lift);
   user-select: text;
-}
-
-:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
-  .mcp-elicit-card {
-  max-height: calc(var(--window-height, 100vh) - 32px);
 }
 
 .mcp-elicit-card > * {
@@ -3820,4 +3789,191 @@ body[data-balloon-below="true"] .balloon::after {
   font: inherit;
   font-weight: 700;
   cursor: pointer;
+}
+
+/* ---------- what stands at the front: her question, or a connected app's ---------- */
+
+/*
+  One rule for every size and mode (main/frontOfWindow.ts sets data-front). While she asks, the
+  panel with her question is the top layer of her window, and nothing else floats: the plates that
+  say something he must know, or stop something, stand in the card, in its flow. She stays, and
+  what the page marks data-beside-question: that keeps clear of the card, below it or beside it.
+  Everything else waits, and so does whatever is added to the page later. A question of a
+  connected app stands at the front the same way, and hers waits for it.
+*/
+body[data-front="question"] :is(.balloon, .log),
+body[data-front="dialog"] .mcp-elicit {
+  z-index: 2147483647;
+}
+
+/* Of the two panels that can hold it, only the one that does. */
+body[data-front="question"] :is(.balloon, .log):not(:has(.permission)) {
+  display: none !important;
+}
+
+/* What he reads scrolls; the answers and what frames them cannot, and so grow only as far as they
+   still fit in a window this high. */
+.permission,
+.front-plates {
+  --fits-small: min(var(--t-small), calc(var(--window-height, 100vh) * 0.0455));
+  --fits-body: min(var(--t-body), calc(var(--window-height, 100vh) * 0.0525));
+}
+
+:is(.permission-head, .permission-more, .permission-guard-hint, .permission-choices-toggle) {
+  font-size: var(--fits-small);
+}
+
+.permission-actions .button {
+  font-size: var(--fits-body);
+}
+
+body[data-front="question"] .window-box > :not([data-beside-question]),
+body[data-front="question"] .stage-wrap > :not([data-beside-question]),
+body[data-front="question"] .first-run,
+body[data-front="dialog"] .balloon:has(.permission:not([hidden])),
+body[data-front="dialog"] .permission {
+  display: none !important;
+}
+
+/* What opens there grows from her feet and stops short of the card. */
+body[data-front="question"] .controls-island {
+  top: calc(100% - var(--over-her) + 4px);
+  bottom: auto;
+}
+
+body[data-front="question"] :is(.framing-popover, .emote-popover) {
+  top: auto;
+  bottom: 46px;
+  max-height: calc(var(--over-her) - 54px);
+}
+
+body[data-front="question"] :is(.badges, .whats-on) {
+  max-height: calc(var(--over-her) - 64px);
+}
+
+body[data-front="question"] .badges {
+  overflow: clip;
+  overflow-clip-margin: 6px;
+}
+
+/* Moved elsewhere by hand, the conversation is back in its place while it holds a question. */
+body[data-front="question"] .log {
+  inset: 16px calc(var(--stage-width) + 16px) 16px 16px !important;
+  width: auto !important;
+}
+
+body[data-front="question"][data-fixed="true"] .log {
+  inset: auto 16px var(--over-her) auto !important;
+  width: min(368px, calc(100% - 32px)) !important;
+  max-height: calc(var(--window-height, 100vh) - var(--over-her) - 16px);
+}
+
+/* On a short screen, or with large text, there is not room above her head for what he must read
+   before he answers: the card comes down over her, to just above the plate at her feet, and what
+   stands there waits too. Her window's height, not the viewport's (on Linux the page is taller
+   than her window): the page sets data-window-short at 760px or less. Beside her, in the
+   conversation, or below her feet, it covers nothing of hers (data-question). */
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
+  .window-box[data-question="above"]
+  :is(.balloon, .log) {
+  bottom: 56px !important;
+  max-height: calc(var(--window-height, 100vh) - 72px);
+  /* It stands over her: nothing of her shows through the words. */
+  background: var(--bg);
+}
+
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
+  .window-box[data-question="above"]
+  .balloon::after,
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
+  .window-box[data-question="above"]
+  :is(.controls-island, .framing-popover, .emote-popover, .badges, .whats-on),
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
+  .window-box[data-question]
+  > .ask {
+  display: none !important;
+}
+
+/* Below her feet a small window has less room than the answers need: then it comes up over her. */
+body[data-front="question"][data-balloon-below="true"] .balloon {
+  --below-her: calc(var(--stage-height) + 8px + var(--ask-room));
+  --answers-need: max(15rem, 240px);
+  --from-top: max(16px, min(var(--below-her), calc(var(--window-height, 100vh) - var(--answers-need))));
+  top: var(--from-top);
+  max-height: calc(var(--window-height, 100vh) - var(--from-top) - 16px);
+}
+
+body[data-front="question"][data-balloon-below="true"] .balloon:has(.front-plates > :not([hidden])) {
+  --answers-need: max(18rem, 288px);
+}
+
+/* The plates in a card: lines of it, under one another, and no longer plates. */
+.front-plates {
+  flex: 0 1 auto;
+  display: grid;
+  align-content: start;
+  gap: 4px;
+  /* All of them, or as much as leaves room for the question and its answers; its Stop, or what
+     else stands first, is in view whatever the room. */
+  min-height: 40px;
+  max-height: max(3.75rem, calc(var(--window-height, 100vh) - 26rem));
+  padding: 9px 18px 8px;
+  overflow-y: auto;
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fits-small);
+}
+
+.front-plates:not(:has(> :not([hidden]))) {
+  display: none;
+}
+
+.mcp-elicit > .front-plates {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-l);
+  background: var(--surface);
+  box-shadow: var(--lift);
+}
+
+.front-plates > * {
+  position: static;
+  width: auto;
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  transform: none;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  font-size: inherit;
+  text-align: left;
+}
+
+/* Its Stop stands beside the first line, so it is in view however little of this is. */
+.front-plates > .reflex-hud-overlay {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+}
+
+.front-plates .reflex-hud-badge {
+  flex: 1;
+}
+
+.front-plates .reflex-hud-estop {
+  flex: none;
+  white-space: nowrap;
+}
+
+.front-plates .reflex-hud-metrics {
+  display: none;
+}
+
+.front-plates .mission-hud-controls {
+  flex: none;
+}
+
+/* Its sign stands on the edge the words stand on. */
+.front-plates .mission-hud-toggle {
+  margin-left: -8px;
 }
