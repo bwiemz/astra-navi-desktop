@@ -8,7 +8,7 @@
     <string name="status_ready">ここにいます</string>
     <string name="status_away">PC につながりません</string>
     <string name="status_unpaired">まだ PC とペア設定していません</string>
-    <string name="status_needs_ok">Astra が確認を待っています</string>
+    <string name="status_needs_ok">確認が必要です</string>
     <string name="status_working">%1$s に取り組んでいます</string>
     <string name="status_quiet">静かな時間</string>
     <string name="status_thinking">考えています…</string>
@@ -39,7 +39,7 @@
     <string name="pair_wrong_place">アドレスかフィンガープリントが違います。フィンガープリントは数字と A〜F の 64 文字です。</string>
     <string name="pair_wrong_code">コードが違うか、古くなっています。PC で新しいコードを表示してください。</string>
     <string name="pair_not_kept">ペア設定を安全に保存できなかったため、何も保存していません。もう一度お試しください。</string>
-    <string name="trust_title">これはあなたの PC ですか？</string>
+    <string name="trust_title">あなたの PC ですか？</string>
     <string name="trust_before">リンクが %1$s の PC への接続を求めています。フィンガープリントの末尾はこちらです。</string>
     <string name="trust_after">PC の Astra の「設定」に同じ末尾が表示されているときだけ続けてください。</string>
     <string name="trust_yes">同じです</string>

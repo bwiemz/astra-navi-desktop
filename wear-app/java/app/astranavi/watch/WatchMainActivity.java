@@ -221,9 +221,10 @@ public final class WatchMainActivity extends Activity {
         LinearLayout col = open(Page.HOME, null);
         homeFace = new ImageView(this);
         homeFace.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        col.addView(
-                homeFace,
-                new LinearLayout.LayoutParams(WatchUi.dp(this, 56), WatchUi.dp(this, 56)));
+        // With large text the words and the button need the room more than her face does.
+        boolean large = getResources().getConfiguration().fontScale > 1.3f;
+        int face = WatchUi.dp(this, large ? 32 : 56);
+        col.addView(homeFace, new LinearLayout.LayoutParams(face, face));
         homeLine = WatchUi.live(WatchUi.title(this, ""));
         WatchUi.add(col, homeLine, 3f);
         homeSteps = WatchUi.small(this, "");

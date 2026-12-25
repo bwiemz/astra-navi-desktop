@@ -156,11 +156,12 @@ final class WatchPairing {
     }
 
     private void finished(WatchStationClient.PairResult res) {
-        if (watch.page() != WatchMainActivity.Page.PAIR) return;
+        boolean here = watch.page() == WatchMainActivity.Page.PAIR;
         if (!res.ok) {
-            showManualPairPage(res.detail);
+            if (here) showManualPairPage(res.detail);
             return;
         }
+        if (!here && watch.page() != WatchMainActivity.Page.HOME) return;
         watch.tellOnHome(res.detail);
         watch.refreshStateAsync();
     }

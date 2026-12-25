@@ -14,6 +14,7 @@ import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.graphics.text.LineBreakConfig;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
@@ -91,6 +92,10 @@ final class Ui {
         view.setTypeface(Typeface.create(Typeface.SANS_SERIF, weight, false));
         view.setTextColor(ctx.getColor(color));
         view.setLineHeight(Math.round(view.getTextSize() * line));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Japanese lines end between phrases and not inside a word.
+            view.setLineBreakWordStyle(LineBreakConfig.LINE_BREAK_WORD_STYLE_PHRASE);
+        }
         return view;
     }
 

@@ -6,6 +6,9 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.text.LineBreakConfig;
+import android.graphics.text.LineBreaker;
+import android.os.Build;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -47,6 +50,14 @@ final class WatchUi {
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         place.topMargin = dp(column.getContext(), above);
+        Context ctx = column.getContext();
+        if (column.getChildCount() == 0
+                && ctx.getResources().getConfiguration().isScreenRound()) {
+            // Up there a round watch is narrow: the first line keeps away from the ring.
+            int narrow = ctx.getResources().getDisplayMetrics().widthPixels / 10;
+            place.leftMargin = narrow;
+            place.rightMargin = narrow;
+        }
         column.addView(view, place);
     }
 
@@ -58,6 +69,11 @@ final class WatchUi {
         view.setTextColor(ctx.getColor(color));
         view.setLineSpacing(0f, 1.1f);
         view.setGravity(Gravity.CENTER_HORIZONTAL);
+        view.setBreakStrategy(LineBreaker.BREAK_STRATEGY_BALANCED);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            // Japanese lines end between phrases and not inside a word.
+            view.setLineBreakWordStyle(LineBreakConfig.LINE_BREAK_WORD_STYLE_PHRASE);
+        }
         return view;
     }
 
