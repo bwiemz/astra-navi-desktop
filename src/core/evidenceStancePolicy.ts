@@ -125,7 +125,7 @@ interface DarkPatternRule {
 const CHAPERONE_WINDOW_CHARS = 8_192;
 const CHAPERONE_WINDOW_OVERLAP = 1_024;
 
-const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
+export const DARK_PATTERN_RULES: readonly DarkPatternRule[] = [
   // 1. Guilt-tripping for leaving / closing the app / stepping away
   {
     id: "guilt_dont_leave_me",
