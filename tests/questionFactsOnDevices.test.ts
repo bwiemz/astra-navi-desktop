@@ -170,6 +170,7 @@ ${cards.map((card) => `        card(${java(card)});`).join("\n")}
 `,
   );
   const sources = [join(json, "JSONObject.java"), join(json, "JSONArray.java"), join(process.cwd(), CORE), join(dir, "Harness.java")];
+  mkdirSync(join(dir, "out"));
   execFileSync("javac", ["--release", "17", "-encoding", "UTF-8", "-Xlint:all", "-Werror", "-d", join(dir, "out"), ...sources], { stdio: "pipe" });
   const said = execFileSync("java", ["-cp", join(dir, "out"), "Harness"], { encoding: "utf8", stdio: "pipe", maxBuffer: 32 * 1024 * 1024 });
   const all: Shown[] = [];

@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -13,10 +13,12 @@ const APPS = [
 const LANGUAGES = ["values", "values-ja", "values-zh"] as const;
 
 const read = (path: string): string => readFileSync(join(process.cwd(), path), "utf8");
-const javaFiles = (dir: string): string[] =>
-  readdirSync(join(process.cwd(), dir), { recursive: true, encoding: "utf8" })
-    .filter((name) => name.endsWith(".java"))
-    .map((name) => join(dir, name));
+/** Every file below, with "/" in its path on Windows too. */
+const filesIn = (dir: string): string[] =>
+  readdirSync(join(process.cwd(), dir), { recursive: true, encoding: "utf8" }).map(
+    (name) => `${dir}/${name.split(sep).join("/")}`,
+  );
+const javaFiles = (dir: string): string[] => filesIn(dir).filter((name) => name.endsWith(".java"));
 const withoutComments = (java: string): string => java.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
 
 /** name → text of every string and of every form of a plural. */
@@ -58,9 +60,9 @@ describe.each(APPS)("$name: every text in three languages", ({ name, java }) => 
     const sources = [
       ...javaFiles(java).map(read),
       read(`${name}/AndroidManifest.xml`),
-      ...readdirSync(join(process.cwd(), name, "res"), { recursive: true, encoding: "utf8" })
+      ...filesIn(`${name}/res`)
         .filter((file) => file.endsWith(".xml") && !file.endsWith("strings.xml"))
-        .map((file) => read(join(name, "res", file))),
+        .map(read),
     ].join("\n");
     const used = new Set(
       [...sources.matchAll(/(?:R\s*\.\s*(?:string|plurals)\s*\.\s*|@string\/)([a-z0-9_]+)/g)].map((m) => m[1] ?? ""),
@@ -78,11 +80,10 @@ describe.each(APPS)("$name: every text in three languages", ({ name, java }) => 
       expect(source, file).not.toMatch(literal);
       expect(source, file).not.toMatch(/Toast\.makeText\([^;]*"[^"]*[A-Za-z]{2}[^"]*"/);
     }
-    const layouts = readdirSync(join(process.cwd(), name, "res"), { recursive: true, encoding: "utf8" }).filter((file) =>
-      /^layout[^/]*\/.*\.xml$/.test(file),
-    );
+    const layouts = filesIn(`${name}/res`).filter((file) => /\/res\/layout[^/]*\/.*\.xml$/.test(file));
+    if (name === "phone-app") expect(layouts.length).toBeGreaterThan(0);
     for (const file of layouts) {
-      expect(read(join(name, "res", file)), file).not.toMatch(/android:(?:text|hint|contentDescription)="(?![@?"])/);
+      expect(read(file), file).not.toMatch(/android:(?:text|hint|contentDescription)="(?![@?"])/);
     }
   });
 
