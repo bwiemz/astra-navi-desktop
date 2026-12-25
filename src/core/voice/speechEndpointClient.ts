@@ -693,6 +693,8 @@ export class Apache20StreamingPcmTalker {
     framePacingMs?: number;
     context?: SpeechContext;
     onPcmChunk: (chunk: TalkerPcmChunkEvent) => void;
+    /** What the voice threw, as it was thrown. */
+    onError?: (error: unknown) => void;
   }): Promise<TalkerStreamResult> {
     if (options.signal.aborted || !options.text.trim()) {
       this.drainAudioBuffer();
@@ -867,6 +869,7 @@ export class Apache20StreamingPcmTalker {
       };
     } catch (err) {
       this.drainAudioBuffer();
+      options.onError?.(err);
       const completedAtMs = performance.now();
       return {
         ok: false,

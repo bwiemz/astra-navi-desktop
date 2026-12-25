@@ -1628,8 +1628,9 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
         },
         currentStreamingTtsTier: talkerStreaming.currentStreamingTtsTier,
         emitGatedReplySentence,
-        // Put away after a quiet while, the light voice takes about a second to come back: as long
-        // as the first words of an answer take. In a game it waits until it is really needed.
+        // Put away after a quiet while, the light voice takes about a second to come back. Of that
+        // it saves what passes until the first words are there: nothing for an answer that comes
+        // at once, all of it for one that is thought about. In a game it waits until it is needed.
         wakeVoice: () => {
           const voice = voiceBackend;
           if (!(voice instanceof OnnxVoice) || !voice.supports(deps.config.value.language)) return;

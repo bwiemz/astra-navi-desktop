@@ -84,7 +84,9 @@ const REPLY_STALLED_MS = 10_000;
  * A client that names `replyCodec` is told the format in `started`. An app from before that field
  * decodes sound as what it sends itself: PCM16 at its own rate is right for one that sends PCM16,
  * and a framed client reads the codec on each frame. Raw Opus clients would put PCM16 through
- * their Opus decoder, which is noise at best, so they get the reply's words only.
+ * their Opus decoder, which is noise at best, so they are sent no sound. The words are in
+ * `reply-end` all the same, but the apps that lack the field do not show them there: their user
+ * reads the answer in the conversation.
  */
 function replyFormatFor(
   start: Record<string, unknown>,

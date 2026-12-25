@@ -15,7 +15,12 @@ import type {
   ExpressiveGpuTtsConfig,
   ExpressiveGpuTtsStatus,
 } from "../../shared/nativeVoiceIpc.ts";
-import { HEARD_WHOLE, type SpeechContext, type VoiceBackend } from "./backend.ts";
+import {
+  HEARD_WHOLE,
+  type SpeechContext,
+  type SpokenAudio,
+  type VoiceBackend,
+} from "./backend.ts";
 import {
   ExpressiveGpuTtsBackend,
   selectStreamingTtsTier,
@@ -452,7 +457,7 @@ export class DaemonVoice {
     this.disposed = true;
     if (this.restTimer) clearTimeout(this.restTimer);
     this.restTimer = null;
-    // The clause being spoken ends first: the model is not pulled from under it.
+    this.activeAbort?.abort();
     await this.queue;
     await this.freeEngine();
   }
@@ -547,7 +552,16 @@ export class DaemonVoice {
     const cancelled = (): DaemonVoiceError =>
       new DaemonVoiceError("cancelled", "The request ended before she had finished speaking.");
     if (gen !== this.interruptGeneration || request.signal?.aborted) throw cancelled();
+    const whyEnded = (): DaemonVoiceError =>
+      this.disposed
+        ? new DaemonVoiceError("stopped", "The daemon is stopping, so she cannot speak.")
+        : cancelled();
     const localAbort = new AbortController();
+    // A request that has ended does not wait for its clause: the voice may be stuck on it.
+    const ended = new Promise<never>((_, reject) => {
+      localAbort.signal.addEventListener("abort", () => reject(whyEnded()), { once: true });
+    });
+    ended.catch(() => undefined);
     const onExternalAbort = (): void => localAbort.abort();
     request.signal?.addEventListener("abort", onExternalAbort, { once: true });
     this.activeAbort = localAbort;
@@ -560,6 +574,7 @@ export class DaemonVoice {
     const context: SpeechContext = request.heardAsMade
       ? { soundAheadMs: () => Math.max(0, heardUntil - performance.now()) }
       : HEARD_WHOLE;
+    let clauses: AsyncIterator<SpokenAudio> | null = null;
     try {
       // Clause by clause, so that a request that ended or grew too long stops there.
       const stream =
@@ -570,19 +585,14 @@ export class DaemonVoice {
               yield { chunkIndex: 0, text: plan.text, ...spoken };
             })();
       const goOn = (): void => {
-        if (this.disposed) {
-          throw new DaemonVoiceError("stopped", "The daemon is stopping, so she cannot speak.");
-        }
-        if (
-          gen !== this.interruptGeneration ||
-          localAbort.signal.aborted ||
-          request.signal?.aborted
-        ) {
-          throw cancelled();
-        }
+        if (localAbort.signal.aborted) throw whyEnded();
       };
-      for await (const chunk of stream) {
+      clauses = stream[Symbol.asyncIterator]();
+      for (;;) {
+        const next = await Promise.race([clauses.next(), ended]);
+        if (next.done === true) break;
         goOn();
+        const chunk = next.value;
         if (parts.length === 0) sampleRate = chunk.sampleRate;
         total += chunk.samples.length;
         if (total > maxSamples) {
@@ -610,6 +620,8 @@ export class DaemonVoice {
       }
       return { samples, sampleRate, voice: plan.voice };
     } finally {
+      // Not waited for, as above. A clause still being made is thrown away when it is there.
+      clauses?.return?.().catch(() => undefined);
       request.signal?.removeEventListener("abort", onExternalAbort);
       if (this.activeAbort === localAbort) this.activeAbort = null;
     }

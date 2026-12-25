@@ -28,6 +28,8 @@ interface Given {
   language?: Config["language"];
   game?: boolean;
   loadFails?: boolean;
+  /** The voice is loaded only when this has happened. */
+  loadsAfter?: Promise<void>;
 }
 
 async function quietVoice(given: Given = {}): Promise<{ v: VoiceController; stand: StandInVoice }> {
@@ -46,10 +48,15 @@ async function quietVoice(given: Given = {}): Promise<{ v: VoiceController; stan
     },
   });
   const stand = standInVoice();
-  const loadEngine: typeof stand.loadEngine = (cacheDir) =>
-    given.loadFails
-      ? ((stand.loads += 1), Promise.reject(new Error("the voice model is broken")))
-      : stand.loadEngine(cacheDir);
+  const loadEngine: typeof stand.loadEngine = async (cacheDir) => {
+    if (given.loadFails) {
+      stand.loads += 1;
+      throw new Error("the voice model is broken");
+    }
+    const engine = await stand.loadEngine(cacheDir);
+    await given.loadsAfter;
+    return engine;
+  };
   const v = createVoiceController({
     config,
     mainWindow: () => null,
@@ -94,6 +101,24 @@ describe("her voice wakes when a reply is coming that she will speak", () => {
     await settled();
     expect(stand.loads).toBe(1);
     expect(stand.said.map((clause) => clause.text)).toEqual(["Hi.", "The kettle is on."]);
+  });
+
+  it("does not let a sentence that is already there wait for an unheard one", async () => {
+    let loaded: () => void = () => undefined;
+    const loadsAfter = new Promise<void>((resolve) => {
+      loaded = resolve;
+    });
+    const { v, stand } = await quietVoice({ loadsAfter });
+    v.onBrainEvent(coming());
+    v.onBrainEvent({ type: "text", delta: "The kettle is on. " });
+    await settled();
+    loaded();
+    await vi.waitFor(() => expect(stand.said.at(-1)?.text).toBe("The kettle is on."), WAIT);
+    // That sentence was the trial: the next reply needs none.
+    v.onBrainEvent(coming({ reply: "r2" }));
+    await settled();
+    expect(stand.loads).toBe(1);
+    expect(stand.said.map((clause) => clause.text)).toEqual(["The kettle is on."]);
   });
 
   it("wakes for a typed message only when she speaks every reply", async () => {

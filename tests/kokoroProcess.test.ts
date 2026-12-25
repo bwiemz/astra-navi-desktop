@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { KokoroLoad } from "../src/core/voice/kokoroModel.ts";
 import {
@@ -35,11 +36,37 @@ async function modelFolder(): Promise<string> {
   return dir;
 }
 
-async function standIn(options: { now?: () => number; quantization?: "q8" | "q4" } = {}) {
+/** A program that ends before a word the first `times` it is started, and then is the stand-in. */
+async function endsAtFirst(times: number): Promise<string> {
+  const dir = await modelFolder();
+  const program = join(dir, "host.mjs");
+  await writeFile(
+    program,
+    `import { appendFileSync, readFileSync } from "node:fs";
+     const starts = ${JSON.stringify(join(dir, "starts"))};
+     appendFileSync(starts, "x");
+     if (readFileSync(starts, "utf8").length <= ${times}) process.kill(process.pid, "SIGKILL");
+     else await import(${JSON.stringify(pathToFileURL(STAND_IN).href)});`,
+  );
+  return program;
+}
+
+async function standIn(
+  options: {
+    now?: () => number;
+    quantization?: "q8" | "q4";
+    hostPath?: string;
+    patienceMs?: number;
+  } = {},
+) {
   const cacheDir = await modelFolder();
   const engine = new KokoroProcess(
     { cacheDir, quantization: options.quantization ?? "q8" },
-    { hostPath: STAND_IN, ...(options.now ? { now: options.now } : {}) },
+    {
+      hostPath: options.hostPath ?? STAND_IN,
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.patienceMs !== undefined ? { patienceMs: options.patienceMs } : {}),
+    },
   );
   cleanups.push(() => engine.dispose());
   /** What its processes were asked, in order, without their ids. */
@@ -158,6 +185,52 @@ describe("her voice in a process of its own", () => {
     expect(asked()).toEqual(["load", "say die 9", "load", "say die 9", "load", "say next"]);
   }, 30_000);
 
+  it("says a clause after all when the process ends before it is even there", async () => {
+    const { engine, asked } = await standIn({ hostPath: await endsAtFirst(1) });
+    expect((await engine.generate("hello", VOICE)).audio.length).toBe(5);
+    expect(asked()).toEqual(["load", "say hello"]);
+  }, 30_000);
+
+  it("says so when it does not come up a second time either", async () => {
+    const { engine, asked } = await standIn({ hostPath: await endsAtFirst(2) });
+    await expect(engine.generate("hello", VOICE)).rejects.toThrow(
+      /The process that makes her voice could not be started \((SIGKILL|exit code 1)\)/,
+    );
+    expect(asked()).toEqual([]);
+    expect((await engine.generate("next", VOICE)).audio.length).toBe(4);
+  }, 30_000);
+
+  it("ends a process that is stuck, tries once more, says so, and speaks the next clause", async () => {
+    const { engine, asked } = await standIn({ patienceMs: 1_500 });
+    await engine.start();
+    const pid = engine.pid ?? 0;
+    const stuck = expect(engine.generate("busy 60000", VOICE)).rejects.toThrow(
+      /stopped answering, so it was ended/,
+    );
+    // Asked for again and again meanwhile, it gets no more time for that.
+    const meanwhile = setInterval(() => {
+      engine.generate("later", VOICE).catch(() => undefined);
+    }, 400);
+    const from = performance.now();
+    try {
+      await stuck;
+    } finally {
+      clearInterval(meanwhile);
+    }
+    expect(performance.now() - from).toBeLessThan(15_000);
+    await vi.waitFor(() => expect(isGone(pid)).toBe(true));
+    expect((await engine.generate("next", VOICE)).audio.length).toBe(4);
+    expect(asked().filter((line) => line === "say busy 60000")).toHaveLength(2);
+  }, 40_000);
+
+  it("does not count the time a clause waits for its turn", async () => {
+    const { engine, asked } = await standIn({ patienceMs: 3_000 });
+    await engine.start();
+    const texts = ["busy 900", "busy 901", "busy 902", "busy 903"];
+    await Promise.all(texts.map((text) => engine.generate(text, VOICE)));
+    expect(asked()).toEqual(["load", ...texts.map((text) => `say ${text}`)]);
+  }, 40_000);
+
   it("stops trying for a minute after four deaths in a row, then tries again", async () => {
     let clock = 1_000_000;
     const { engine, asked } = await standIn({ now: () => clock });
@@ -273,6 +346,27 @@ describe("who shares the voice process", () => {
     expect(warn).toHaveBeenCalledWith(
       expect.stringMatching(/could not be started .*Her voice runs inside the app instead/),
     );
+    // The model here is not taken from under a clause: that is finished first.
+    let made = false;
+    const last = engine.generate("Goodbye.", VOICE).then((sound) => {
+      made = true;
+      return sound;
+    });
+    await engine.dispose?.();
+    expect(made).toBe(true);
+    expect((await last).audio.length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("does not move into this process because the first start was cut short", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const cacheDir = await modelFolder();
+    const engine = await loadKokoro(
+      { cacheDir, quantization: "q8", mayDownload: false },
+      { hostPath: await endsAtFirst(1) },
+    );
+    cleanups.push(async () => engine.dispose?.());
+    expect((await engine.generate("Hello.", VOICE)).audio.length).toBe(6);
+    expect(warn).not.toHaveBeenCalled();
   }, 60_000);
 
   it("warms her voice again after its process ended", async () => {

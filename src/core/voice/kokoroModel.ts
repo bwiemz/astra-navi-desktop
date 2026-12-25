@@ -10,6 +10,7 @@ export type KokoroQuantization = "q8" | "q4" | "fp32";
 
 export interface KokoroLikeEngine {
   model?: { dispose?: () => Promise<void> | void };
+  /** Safe while a clause is being made: that clause then fails, or is finished first. */
   dispose?: () => Promise<void> | void;
   /**
    * False while the model is not in memory although the engine is there: its process ended and

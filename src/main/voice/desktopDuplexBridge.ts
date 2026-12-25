@@ -702,6 +702,7 @@ export class DesktopDuplexSpeechChannel {
       const baseTurnId = this.activeTurnId() ?? "desktop-duplex";
       const duplexTurnId = `${baseTurnId}-c${++this.synthSeq}`;
       const pieces: Float32Array[] = [];
+      const failures: unknown[] = [];
       let sampleRate = 24_000;
 
       this.synthesisGeneration += 1;
@@ -716,6 +717,7 @@ export class DesktopDuplexSpeechChannel {
           sampleRate = chunk.sampleRate;
           pieces.push(chunk.samples);
         },
+        onVoiceError: (error) => failures.push(error),
       });
       this.inFlightPromises.add(execPromise);
       try {
@@ -724,9 +726,10 @@ export class DesktopDuplexSpeechChannel {
         if (res.aborted) {
           return { samples: new Float32Array(0), sampleRate };
         }
+        // The voice's own failure goes to `Speaker` as it is, which tells it or asks for the
+        // missing model. The voice has tried as often as it wants to: it is not asked again.
+        if (failures.length > 0) throw failures[0];
         if (pieces.length === 0) {
-          // If the base backend failed (e.g. HelperModelNotDownloadedError), invoke it directly
-          // so `Speaker`'s normal error/download-prompt path fires faithfully.
           if (!res.ok) {
             return base.synthesize(sentence, language);
           }
@@ -775,6 +778,7 @@ export class DesktopDuplexSpeechChannel {
         const baseTurnId = self.activeTurnId() ?? "desktop-duplex";
         const duplexTurnId = `${baseTurnId}-s${++self.synthSeq}`;
         const queue = new AsyncPcmChunkQueue();
+        const failures: unknown[] = [];
 
         self.synthesisGeneration += 1;
         self.activeSyntheses += 1;
@@ -786,6 +790,7 @@ export class DesktopDuplexSpeechChannel {
             language,
             suppressDefaultPlaybackCallback: true,
             onPcmChunk: (ev) => queue.push(ev),
+            onVoiceError: (error) => failures.push(error),
           })
           .then((res) => {
             self.recordCompletedClause(res);
@@ -810,6 +815,8 @@ export class DesktopDuplexSpeechChannel {
             };
           }
           const res = await execPromise;
+          // As above: told as it is, and the voice is not asked again.
+          if (failures.length > 0 && !res.aborted) throw failures[0];
           if (emitted === 0 && !res.aborted && !res.ok && base.synthesizeStream) {
             yield* base.synthesizeStream(sentence, language, prosody, context);
           }
