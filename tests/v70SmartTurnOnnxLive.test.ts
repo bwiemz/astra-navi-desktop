@@ -56,7 +56,7 @@ import {
   HOLD_HESITATION_NOD_TRIGGER_MS,
 } from "../src/shared/gestures.ts";
 import { NATIVE_VOICE_IPC_CHANNELS } from "../src/shared/nativeVoiceIpc.ts";
-import { busySince, fastestBusyMs } from "./helpers/fastestRun.ts";
+import { asFirstRunMs, busySince, fastestBusyMs } from "./helpers/fastestRun.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 const LIVE_SPEECH_CACHE_DIR =
@@ -328,7 +328,7 @@ describe("Phase v7.0 Track 2 — Pinned SmartTurn v3 ONNX Endpointing, Hard SPDX
     const quietEchoRef = new Float32Array(1_600).fill(0.005);
     const loudUserFrame = syntheticSpeechWave(0.1, false);
     const bargeInLimitMs = process.env.CI ? 200 : 50;
-    // At its fastest of a few: the first run is also the one its code is compiled in.
+    // Run again only while it looks slow: a pause of the machine is not the code's.
     for (let run = 0; run < 5 && cancelLatencyMs >= bargeInLimitMs; run += 1) {
       cascade.pushPlaybackReference(quietEchoRef);
       let loopTurned = false;
@@ -337,7 +337,7 @@ describe("Phase v7.0 Track 2 — Pinned SmartTurn v3 ONNX Endpointing, Hard SPDX
       });
       const spent = busySince();
       onBargeIn = () => {
-        cancelLatencyMs = Math.min(cancelLatencyMs, spent());
+        cancelLatencyMs = Math.min(cancelLatencyMs, asFirstRunMs(spent(), run));
         waitedToCancel ||= loopTurned;
       };
       const bargeRes = await cascade.processMicFrame(loudUserFrame, {

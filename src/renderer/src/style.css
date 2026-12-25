@@ -1175,9 +1175,19 @@ body[data-asking="true"] .live-reply {
 }
 
 /* A line ends between words, so an option such as --exclude is not cut after its dashes. */
-.rich code .word {
+.code-box .word {
   display: inline-block;
   max-width: 100%;
+}
+
+/* The same in a sentence: a dash with the letter after it. */
+.rich code .closed {
+  white-space: nowrap;
+}
+
+/* A line of large text does not hold a word this long. */
+:root:is([data-text="130"], [data-text="150"]) .rich code .long {
+  white-space: inherit;
 }
 
 .code-box code {

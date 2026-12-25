@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import {
+  ContextCut,
   estimatePictureTokens,
   estimateWireTokens,
   fitChatHistory,
@@ -533,6 +534,30 @@ describe("universal wire context fit (ManagedLlamaChatSession & OpenAiCompatible
     );
     expect(words + 40 * 25 + 2 + REPLY).toBeLessThanOrEqual(8_192);
     expect(fit.messages.at(-1)).toEqual(messages.at(-1));
+  });
+
+  it("counts a long conversation once for each exchange it drops", () => {
+    // A count goes through all of the talk, so each one more makes his first message wait.
+    const messages: WireContextMessage[] = [
+      { role: "system", content: "You are Astra." },
+      ...Array.from({ length: 300 }, (_, n) => [
+        { role: "user" as const, content: `Question ${n}: ${"and what about it ".repeat(4)}` },
+        { role: "assistant" as const, content: `Answer ${n}: ${"it is much like it ".repeat(6)}` },
+      ]).flat(),
+      { role: "user", content: "and now?" },
+    ];
+    for (const cut of [new ContextCut(), undefined]) {
+      let counts = 0;
+      const fit = fitWireMessagesToContext(messages, [], 8_192, {
+        ...(cut ? { cut } : {}),
+        count: (list, tools) => {
+          counts += 1;
+          return estimateWireTokens(list, tools);
+        },
+      });
+      expect(fit.droppedTurns).toBeGreaterThan(100);
+      expect(counts).toBeLessThanOrEqual(fit.droppedTurns + 10);
+    }
   });
 
   it("returns byte-identical wire messages untouched when already within budget (preserving KV prefix)", () => {

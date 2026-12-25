@@ -84,26 +84,37 @@ const MAY_BREAK_INSIDE = /[-?](?=\S)/;
  * mark that forbids the break would do it too, but it would be copied along with the code.
  */
 function wholeWords(escapedCode: string): string {
-  return escapedCode.replace(/\S+/g, (word) => (MAY_BREAK_INSIDE.test(word) ? whole(word) : word));
+  return escapedCode.replace(/\S+/g, (word) =>
+    MAY_BREAK_INSIDE.test(word) ? `<span class="word">${word}</span>` : word,
+  );
 }
 
-const whole = (escapedWord: string): string => `<span class="word">${escapedWord}</span>`;
-
-/** As many letters of code as a narrow reply holds on one line. */
-const LETTERS_IN_A_LINE = 30;
-/** How a long option begins: `--exclude-from=` */
-const OPTION_NAME = /^-{1,2}[\w-]{1,28}=?/;
+/** What a line could end after, with the letter that would then begin the next one. */
+const BREAK_INSIDE = /[-?]+(?:&[#\w]+;|[^-?])/gu;
+/**
+ * As many letters of code as the shortest line of a reply, in a list inside a list, holds beside a
+ * full stop: with the text at its largest, and at up to 115 %.
+ */
+const FIT_ALWAYS = 21;
+const FIT_USUALLY = 30;
+/** The name of an option: `--exclude-from=` */
+const OPTION_NAME = /^-{1,2}[\w-]{1,18}(?![\w-])=?/;
 
 /**
- * The same for code in a sentence. A word too long for one line goes on to the next like the words
- * around it, since the ground that code stands on cannot follow a box of several lines. Only the
- * name of an option stays whole there.
+ * The same for code in a sentence. The ground that this code stands on cannot follow a box of
+ * several lines, so there is none here: each break inside the word is closed by itself. What does
+ * not fit goes on to the next line at one of its dashes, but never after those an option begins with.
  */
 function wholeWordsInSentence(escapedCode: string): string {
   return escapedCode.replace(/\S+/g, (word) => {
-    if (!MAY_BREAK_INSIDE.test(word)) return word;
     const letters = word.replace(/&[#\w]+;/g, "&").length;
-    return letters <= LETTERS_IN_A_LINE ? whole(word) : word.replace(OPTION_NAME, whole);
+    const name = OPTION_NAME.exec(word)?.[0].length ?? 0;
+    return word.replace(BREAK_INSIDE, (dash, at: number) => {
+      const begins = !/[\p{L}\p{N}]/u.test(word.charAt(at - 1));
+      if (begins || letters <= FIT_ALWAYS) return `<span class="closed">${dash}</span>`;
+      if (at >= name && letters > FIT_USUALLY) return dash;
+      return `<span class="closed long">${dash}</span>`;
+    });
   });
 }
 

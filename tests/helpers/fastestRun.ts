@@ -27,9 +27,22 @@ export function fastestCpuMs(work: () => unknown, budgetMs: number, tries = 5): 
   return fastestBy(byClock(threadCpuMs), work, budgetMs, tries);
 }
 
-/** As `fastestRunMs`, timed by `busyMs`: for budgets of any length, on a busy machine too. */
+/**
+ * As `fastestRunMs`, timed by `busyMs`: for budgets of any length, on a busy machine too. For a
+ * budget that was set for one run: see `asFirstRunMs`.
+ */
 export function fastestBusyMs(work: () => unknown, budgetMs: number, tries = 5): number {
-  return fastestBy(busyMs, work, budgetMs, tries);
+  let run = 0;
+  return fastestBy((once) => asFirstRunMs(busyMs(once), run++), work, budgetMs, tries);
+}
+
+/**
+ * What run number `run` (from 0) says about the first one. By then the code is compiled and the
+ * caches are filled, which takes a third to more than half off, so its time counts double: work
+ * that is too slow must not pass because it was run again.
+ */
+export function asFirstRunMs(ms: number, run: number): number {
+  return run === 0 ? ms : 2 * ms;
 }
 
 /** Windows counts CPU time in clock ticks of about 16 ms, too coarse for a run of a few ms. */
