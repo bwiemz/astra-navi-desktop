@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { lazySchema } from "../../shared/lazySchema.ts";
 import type { EncryptedStore } from "../encryptedStore.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import {
@@ -86,14 +87,14 @@ export class MemoryContractError extends Error {
   }
 }
 
-export const OwnerRuleSchema = z.object({
+export const OwnerRuleSchema = lazySchema(() => z.object({
   id: z.string(),
   text: z.string(),
   createdAt: z.string(),
   updatedAt: z.string(),
   authoredBy: z.literal("owner"),
   immutable: z.literal(true),
-});
+}));
 export type OwnerRule = z.infer<typeof OwnerRuleSchema>;
 
 export interface OwnerRuleAuthority {
@@ -190,7 +191,7 @@ export function parseReviewDecision(raw: Record<string, unknown>): ReviewDecisio
   return 'Choose how to settle it: "keep" (this note stands, the others are set aside), "both" (all stand and are not asked about again) or "edit" (with the corrected "text").';
 }
 
-export const MemorySchema = z.object({
+export const MemorySchema = lazySchema(() => z.object({
   id: z.string(),
   kind: z.enum(MEMORY_KINDS),
   /** The note itself, or for a topic or skill its title. */
@@ -321,7 +322,7 @@ export const MemorySchema = z.object({
   heldForReview: z.boolean().optional(),
   /** ISO timestamp of the last proactive surfacing of this memory (enforces 7-day cooldown, `S-5`). */
   proactiveSurfacedAt: z.string().optional(),
-});
+}));
 export type Memory = z.infer<typeof MemorySchema>;
 
 /** Default ACT-R base-level activation decay exponent (`ln(1 + hits) - λ·ln(1 + ageDays)`, `S-5`). */
@@ -360,7 +361,7 @@ export function isProactiveCooldownActive(
   return nowMs - surfacedMs < windowMs;
 }
 
-export const BiTemporalEdgeSchema = z.object({
+export const BiTemporalEdgeSchema = lazySchema(() => z.object({
   id: z.string(),
   sourceEntity: z.string(),
   relation: z.string(),
@@ -375,15 +376,15 @@ export const BiTemporalEdgeSchema = z.object({
   invalidatedByEpisodeId: z.number().int().nullable(),
   quarantined: z.boolean(),
   weight: z.number(),
-});
+}));
 export type BiTemporalEdge = z.infer<typeof BiTemporalEdgeSchema>;
 
-export const FileSchema = z.object({
+export const FileSchema = lazySchema(() => z.object({
   version: z.literal(1),
   memories: z.array(MemorySchema),
   ownerRules: z.array(OwnerRuleSchema).optional(),
   edges: z.array(BiTemporalEdgeSchema).optional(),
-});
+}));
 export type MemoryFileData = z.infer<typeof FileSchema>;
 
 export const STOP_WORDS: ReadonlySet<string> = new Set(

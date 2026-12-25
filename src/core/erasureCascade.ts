@@ -4,6 +4,7 @@ import { lstat, readdir, readFile, realpath, unlink, writeFile } from "node:fs/p
 import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { CrashHealthStore } from "./crashReport.ts";
 import type { Dreaming3CompartmentManager } from "./dreaming3Compartments.ts";
 import { writeFileDurably } from "./durableFile.ts";
@@ -171,7 +172,7 @@ export interface CowSnapshotAudit {
   readonly advisory: string;
 }
 
-export const CowSnapshotAuditSchema = z.object({
+export const CowSnapshotAuditSchema = lazySchema(() => z.object({
   status: z.enum(["none_detected", "cow_without_snapshots", "cow_snapshots_present", "unknown"]),
   filesystemType: z.string().min(1).max(64),
   mountPoint: z.string().max(1024).nullable(),
@@ -179,9 +180,9 @@ export const CowSnapshotAuditSchema = z.object({
   detectedSnapshots: z.array(z.string().max(512)).max(256),
   invalidationCommands: z.array(z.string().max(512)).max(256),
   advisory: z.string().max(1000),
-});
+}));
 
-export const ErasureCascadeReceiptSchema = z.object({
+export const ErasureCascadeReceiptSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   receiptId: z.string().min(1).max(64),
   executedAt: z.string().min(1).max(64),
@@ -339,14 +340,14 @@ export const ErasureCascadeReceiptSchema = z.object({
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
   signatureB64: z.string().max(256).nullable(),
-});
+}));
 export type ErasureCascadeReceipt = z.infer<typeof ErasureCascadeReceiptSchema>;
 
-const ErasureReceiptLedgerSchema = z.object({
+const ErasureReceiptLedgerSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   receipts: z.array(ErasureCascadeReceiptSchema).max(2_000),
   updatedAt: z.string().min(1).max(64),
-});
+}));
 type ErasureReceiptLedger = z.infer<typeof ErasureReceiptLedgerSchema>;
 
 export interface CowFilesystemProbeInput {

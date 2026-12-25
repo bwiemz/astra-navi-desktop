@@ -4,6 +4,7 @@ import { isIP } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import {
   detectMemoryPoisoning,
@@ -224,7 +225,7 @@ const DEFAULT_CLIO_RAM_BYTES = 384 * 1024 * 1024; // ~384 MiB (< 2.0 GB)
 const DEFAULT_SPATIALLM_VRAM_BYTES = 920 * 1024 * 1024; // ~920 MiB (< 1.5 GB)
 const DEFAULT_SPATIALLM_RAM_BYTES = 640 * 1024 * 1024; // ~640 MiB (< 2.0 GB)
 
-const OrientedBboxSchema = z
+const OrientedBboxSchema = lazySchema(() => z
   .object({
     minX: z.number().finite().min(-250).max(250),
     minY: z.number().finite().min(-250).max(250),
@@ -237,9 +238,9 @@ const OrientedBboxSchema = z
   .refine(
     (b) => b.minX <= b.maxX && b.minY <= b.maxY && b.minZ <= b.maxZ,
     "3D bounding box min coordinates must be <= max coordinates.",
-  );
+  ));
 
-const ObservationInputSchema = z
+const ObservationInputSchema = lazySchema(() => z
   .object({
     id: z
       .string()
@@ -258,7 +259,7 @@ const ObservationInputSchema = z
     engineSource: z.enum(["clio", "spatiallm-qwen-0.5b", "spatial-memory-v8"]).optional(),
     provenanceClass: z.enum(PROVENANCE_CLASSES).optional(),
   })
-  .strict();
+  .strict());
 
 const ROOM_TWIN_SCHEMA_SQL = `
   PRAGMA secure_delete = ON;

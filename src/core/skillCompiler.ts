@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { Embedder } from "./embedder.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
@@ -31,33 +32,33 @@ import { hasUnseen } from "./unseen.ts";
  *   `evolveMacro`) with digest pinning before promoting evolved/compiled desktop macros.
  */
 
-export const SkillParamSchema = z.object({
+export const SkillParamSchema = lazySchema(() => z.object({
   name: z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]*$/),
   type: z.enum(["string", "number", "boolean"]),
   description: z.string().min(1).max(200),
   required: z.boolean(),
   pattern: z.string().max(200).optional(),
   defaultValue: z.union([z.string(), z.number(), z.boolean()]).optional(),
-});
+}));
 export type SkillParam = z.infer<typeof SkillParamSchema>;
 
-export const SkillStepSchema = z.object({
+export const SkillStepSchema = lazySchema(() => z.object({
   tool: z.string().min(1).max(80),
   argsTemplate: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])),
   expectedOutputPattern: z.string().max(240).optional(),
   capability: z.string().min(1).max(80),
-});
+}));
 export type SkillStep = z.infer<typeof SkillStepSchema>;
 
-export const CompiledSkillStatusSchema = z.enum([
+export const CompiledSkillStatusSchema = lazySchema(() => z.enum([
   "proposed",
   "active",
   "needs_recalibration",
   "revoked",
-]);
+]));
 export type CompiledSkillStatus = z.infer<typeof CompiledSkillStatusSchema>;
 
-export const DryRunStepOutcomeSchema = z.object({
+export const DryRunStepOutcomeSchema = lazySchema(() => z.object({
   caseName: z.string().min(1).max(120),
   stepIndex: z.number().int().min(0),
   tool: z.string(),
@@ -67,10 +68,10 @@ export const DryRunStepOutcomeSchema = z.object({
   postConditionMatched: z.boolean(),
   outputSample: z.string().max(400).optional(),
   error: z.string().max(300).optional(),
-});
+}));
 export type DryRunStepOutcome = z.infer<typeof DryRunStepOutcomeSchema>;
 
-export const DryRunValidationReportSchema = z.object({
+export const DryRunValidationReportSchema = lazySchema(() => z.object({
   passed: z.boolean(),
   validatedAt: z.string(),
   skillDigest: z.string(),
@@ -78,10 +79,10 @@ export const DryRunValidationReportSchema = z.object({
   casesPassed: z.number().int().min(0),
   stepOutcomes: z.array(DryRunStepOutcomeSchema),
   failures: z.array(z.string()),
-});
+}));
 export type DryRunValidationReport = z.infer<typeof DryRunValidationReportSchema>;
 
-export const SkillRevisionSchema = z.object({
+export const SkillRevisionSchema = lazySchema(() => z.object({
   version: z.number().int().min(1),
   createdAt: z.string(),
   digest: z.string(),
@@ -89,10 +90,10 @@ export const SkillRevisionSchema = z.object({
   steps: z.array(SkillStepSchema).min(1),
   requiredCapabilities: z.array(z.string()),
   preChecks: z.array(z.record(z.string(), z.unknown())).optional(),
-});
+}));
 export type SkillRevision = z.infer<typeof SkillRevisionSchema>;
 
-export const CompiledSkillSchema = z.object({
+export const CompiledSkillSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(120),
   name: z.string().min(1).max(120),
   slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/),
@@ -149,13 +150,13 @@ export const CompiledSkillSchema = z.object({
       signatureBase64: z.string().min(16).max(512),
     })
     .optional(),
-});
+}));
 export type CompiledSkill = z.infer<typeof CompiledSkillSchema>;
 
-const StoreFileSchema = z.object({
+const StoreFileSchema = lazySchema(() => z.object({
   version: z.literal(1),
   skills: z.array(CompiledSkillSchema),
-});
+}));
 
 export interface ObservedStep {
   tool: string;

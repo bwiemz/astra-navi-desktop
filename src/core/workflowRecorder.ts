@@ -3,6 +3,7 @@ import { existsSync, lstatSync, readdirSync, readFileSync, rmdirSync, rmSync } f
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import { readFileNoFollowSync, type EncryptedStore } from "./encryptedStore.ts";
 import {
@@ -52,7 +53,7 @@ const RANDOM_WORKFLOW_NAME_RE = /^workflow-[0-9a-f]{16}\.enc$/;
  */
 const LEGACY_WORKFLOW_TMP_RE = /\.json\.(?:[0-9a-f]{8}|[0-9a-f]{16})\.tmp$/;
 
-export const WorkflowPreCheckSchema = z.discriminatedUnion("kind", [
+export const WorkflowPreCheckSchema = lazySchema(() => z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("always_pass") }),
   z.object({
     kind: z.literal("file_exists"),
@@ -84,7 +85,7 @@ export const WorkflowPreCheckSchema = z.discriminatedUnion("kind", [
     id: z.string().min(1).max(80),
     description: z.string().max(240).optional(),
   }),
-]);
+]));
 export type WorkflowPreCheck = z.infer<typeof WorkflowPreCheckSchema>;
 
 export const RELATIVE_ANCHOR_RELATIONS = [
@@ -100,27 +101,27 @@ export const RELATIVE_ANCHOR_RELATIONS = [
 export type RelativeAnchorRelation = (typeof RELATIVE_ANCHOR_RELATIONS)[number];
 
 /** Relative anchor cue tying a UI control to a nearby landmark (`O-5` multi-cue selectors). */
-export const RelativeAnchorSchema = z.object({
+export const RelativeAnchorSchema = lazySchema(() => z.object({
   relation: z.enum(RELATIVE_ANCHOR_RELATIONS).default("near"),
   role: z.string().min(1).max(80).optional(),
   name: z.string().min(1).max(200),
   text: z.string().min(1).max(200).optional(),
-});
+}));
 export type RelativeAnchor = z.infer<typeof RelativeAnchorSchema>;
 
 export const OCR_FALLBACK_MATCH_MODES = ["exact", "contains", "case_insensitive"] as const;
 export const OCR_FALLBACK_REGIONS = ["top", "bottom", "left", "right", "center", "any"] as const;
 
 /** Deterministic OCR text fallback cue used only after accessibility cues fail (`O-5`). */
-export const OcrFallbackCueSchema = z.object({
+export const OcrFallbackCueSchema = lazySchema(() => z.object({
   text: z.string().min(1).max(200),
   matchMode: z.enum(OCR_FALLBACK_MATCH_MODES).default("case_insensitive"),
   regionHint: z.enum(OCR_FALLBACK_REGIONS).optional(),
-});
+}));
 export type OcrFallbackCue = z.infer<typeof OcrFallbackCueSchema>;
 
 /** Resilient multi-cue selector schema (`O-5`: `{ role, name, relativeAnchor?, ocrFallback? }`). */
-export const MultiCueSelectorSchema = z.object({
+export const MultiCueSelectorSchema = lazySchema(() => z.object({
   role: z.string().min(1).max(80),
   name: z.string().min(1).max(200),
   relativeAnchor: RelativeAnchorSchema.optional(),
@@ -132,7 +133,7 @@ export const MultiCueSelectorSchema = z.object({
   css: z.string().min(1).max(400).optional(),
   cssSelector: z.string().min(1).max(400).optional(),
   automationId: z.string().min(1).max(200).optional(),
-});
+}));
 export type MultiCueSelector = z.infer<typeof MultiCueSelectorSchema>;
 
 export interface NormalizedMultiCueSelector {
@@ -220,12 +221,12 @@ export function normalizeMultiCueSelector(
   };
 }
 
-export const WorkflowSelectorSchema = z.union([
+export const WorkflowSelectorSchema = lazySchema(() => z.union([
   z.string().min(1).max(400),
   z.record(z.string(), z.unknown()),
-]);
+]));
 
-export const WorkflowStepSchema = z.object({
+export const WorkflowStepSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(80),
   tier: z.enum(["os_api", "connector_mcp", "accessibility", "screenshot"]).default("os_api"),
   tool: z.string().min(1).max(120).optional(),
@@ -237,10 +238,10 @@ export const WorkflowStepSchema = z.object({
   postCheck: WorkflowPreCheckSchema.optional(),
   expectedOutputPattern: z.string().max(240).optional(),
   capability: z.string().min(1).max(80).default("workflow.step"),
-});
+}));
 export type WorkflowStep = z.infer<typeof WorkflowStepSchema>;
 
-export const WorkflowRevisionSchema = z.object({
+export const WorkflowRevisionSchema = lazySchema(() => z.object({
   version: z.number().int().min(1),
   createdAt: z.string(),
   digest: z.string().regex(/^[0-9a-f]{64}$/),
@@ -249,7 +250,7 @@ export const WorkflowRevisionSchema = z.object({
   preChecks: z.array(WorkflowPreCheckSchema),
   steps: z.array(WorkflowStepSchema).min(1),
   requiredCapabilities: z.array(z.string()),
-});
+}));
 export type WorkflowRevision = z.infer<typeof WorkflowRevisionSchema>;
 
 /**
@@ -257,13 +258,13 @@ export type WorkflowRevision = z.infer<typeof WorkflowRevisionSchema>;
  * that approval to the exact steps he saw: `approvedDigest` is the digest at the moment of
  * approval, so any later edit to the steps makes the marker stale and the task not offered.
  */
-export const SavedTaskMarkerSchema = z.object({
+export const SavedTaskMarkerSchema = lazySchema(() => z.object({
   ownMachineOutsideText: z.boolean(),
   approvedAt: z.string(),
   approvedDigest: z.string().regex(/^[0-9a-f]{64}$/),
-});
+}));
 
-export const WorkflowSpecSchema = z.object({
+export const WorkflowSpecSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(2).default(2),
   id: z.string().regex(WORKFLOW_ID_RE),
   slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/),
@@ -293,7 +294,7 @@ export const WorkflowSpecSchema = z.object({
   signature: z.string().max(512).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
-});
+}));
 export type WorkflowSpec = z.infer<typeof WorkflowSpecSchema>;
 
 export interface StartRecordingOptions {
