@@ -133,6 +133,11 @@ export interface RepeatedCallRules {
 
 export interface ChatSessionPromptOptions {
   functions?: ChatSessionModelFunctions;
+  /**
+   * The request in the person's own words. The prompt also carries notes, the time and what is
+   * on screen, and words such as "until" or "three times" in those are nobody's request.
+   */
+  requestWords?: string;
   maxParallelFunctionCalls?: number;
   /** Optional override for the shared tool-step ceiling (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */
   maxToolSteps?: number;

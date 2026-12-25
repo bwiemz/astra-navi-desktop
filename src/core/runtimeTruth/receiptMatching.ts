@@ -294,7 +294,8 @@ export function receiptMatchesClaimKindOnly(
     kinds.includes(claim.kind) ||
     (claim.acceptableKinds?.some((ak) => kinds.includes(ak)) ?? false) ||
     (claim.kind === "command" && (kinds.includes("test_run") || kinds.includes("build_run"))) ||
-    (claim.kind === "file_write" && claim.allowNoteSaveFallback === true && kinds.includes("note_save")) ||
+    (claim.kind === "file_write" && claim.allowNoteSaveFallback === true &&
+      (kinds.includes("note_save") || kinds.includes("reminder_create"))) ||
     (claim.kind === "note_save" &&
       kinds.includes("file_write") &&
       (claim.targets.length > 0 || receiptHasNoteLikePath(receipt)));
@@ -403,7 +404,68 @@ function receiptMatchesClaimBase(
   return true;
 }
 
+/**
+ * True when a call whose effect the check cannot read (a click, a script, a plugin) may be what
+ * did one of these kinds of thing. Then nobody can say that it was not done. The last such call
+ * decides: one that was meant to do exactly this, and failed after it, settles that it was not.
+ */
+export function unreadEffectMayBack(
+  receipts: readonly VerifiedToolReceipt[],
+  kinds: readonly ReceiptActionKind[],
+): boolean {
+  for (let i = receipts.length - 1; i >= 0; i -= 1) {
+    const receipt = receipts[i];
+    if (!receipt || receipt.dryRun === true) continue;
+    const effects = inferReceiptActionKinds(receipt);
+    if (receipt.postConditionStatus === "verified" && receipt.callOutcome === "done") {
+      if (effects.includes("unknown")) return true;
+    } else if (kinds.some((kind) => effects.includes(kind))) {
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * True when the last call meant to do this kind of thing did not, and nothing since has either
+ * looked again or may have done it another way.
+ */
+export function lastAttemptFailed(
+  receipts: readonly VerifiedToolReceipt[],
+  kind: CompletionClaimKind,
+): boolean {
+  const lookedSince = new Set<string>();
+  for (let i = receipts.length - 1; i >= 0; i -= 1) {
+    const receipt = receipts[i];
+    if (!receipt) continue;
+    const effects = inferReceiptActionKinds(receipt);
+    const worked = receipt.postConditionStatus === "verified" && receipt.callOutcome === "done";
+    if (effects.includes(kind)) return !worked && !lookedSince.has(receipt.tool);
+    if (worked && effects.includes("unknown")) return false;
+    // A command that is nothing more than a command only read.
+    if (worked && effects.every((effect) => effect === "read_only" || effect === "command")) {
+      lookedSince.add(receipt.tool);
+    }
+  }
+  return false;
+}
+
 export function matchClaimAgainstReceipts(
+  allReceipts: readonly VerifiedToolReceipt[],
+  claim: ExtractedCompletionClaim,
+): { matched: boolean; unverifiedClaim?: ExtractedCompletionClaim } {
+  const match = matchKnownEffects(allReceipts, claim);
+  if (match.matched) return match;
+  // A count is read off the call that did the work, so a wrong one stays wrong.
+  const countRead =
+    (claim.expectedCounts?.length ?? 0) > 0 &&
+    allReceipts.some((r) => receiptMatchesClaimKindOnly(r, claim));
+  return !countRead && unreadEffectMayBack(allReceipts, [claim.kind, ...(claim.acceptableKinds ?? [])])
+    ? { matched: true }
+    : match;
+}
+
+function matchKnownEffects(
   allReceipts: readonly VerifiedToolReceipt[],
   claim: ExtractedCompletionClaim,
 ): { matched: boolean; unverifiedClaim?: ExtractedCompletionClaim } {

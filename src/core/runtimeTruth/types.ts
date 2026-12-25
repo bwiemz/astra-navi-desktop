@@ -84,7 +84,10 @@ export type ReceiptActionKind =
   | "note_delete"
   | "message_send"
   | "read_only"
-  | "other";
+  /** The effect is known and none of the kinds above names it (a window moved, an app opened, a draft). */
+  | "other"
+  /** The call may have changed something the check cannot read off it (a click, a script, a plugin). */
+  | "unknown";
 
 export interface ReceiptCounts {
   testsRun?: number;
@@ -151,7 +154,7 @@ export interface ClaimWithoutSaveResult {
   readonly reason: string;
 }
 
-export type CompletionClaimKind = Exclude<ReceiptActionKind, "read_only" | "other">;
+export type CompletionClaimKind = Exclude<ReceiptActionKind, "read_only" | "other" | "unknown">;
 
 export type ClaimCountMetric = keyof ReceiptCounts;
 

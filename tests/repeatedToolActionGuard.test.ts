@@ -1,7 +1,11 @@
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
+import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
 import {
   buildToolActionDedupKey,
+  DEFAULT_MAX_TOOL_STEPS,
   extractRequestedRepeatCount,
   runSharedToolLoop,
   type SharedToolCall,
@@ -23,6 +27,51 @@ function makeFunctions(handler: (params: Record<string, unknown>) => Promise<str
       handler: handler as never,
     },
   } as unknown as ChatSessionModelFunctions;
+}
+
+type Script = readonly (readonly [tool: string, params: Record<string, unknown>])[];
+
+/** Plays a fixed list of calls, one per step, against tools that answer with `answer`. */
+async function play(
+  userPrompt: string,
+  script: Script,
+  answer: (tool: string, params: Record<string, unknown>) => string = () => "Done.",
+): Promise<{ ran: string[]; statuses: string[]; results: string[] }> {
+  const ran: string[] = [];
+  const statuses: string[] = [];
+  const results: string[] = [];
+  const functions = Object.fromEntries(
+    [...new Set(script.map(([tool]) => tool))].map((tool) => [
+      tool,
+      {
+        description: tool,
+        params: { type: "object", properties: {} },
+        handler: (params: Record<string, unknown>) => {
+          ran.push(tool);
+          return answer(tool, params);
+        },
+      },
+    ]),
+  ) as unknown as ChatSessionModelFunctions;
+  let step = 0;
+  await runSharedToolLoop({
+    functions,
+    userPrompt,
+    executeStep: async () => {
+      const next = script[step++];
+      return next
+        ? { text: "", toolCalls: [{ id: `c${step}`, wireName: next[0], params: next[1] }] }
+        : { text: "All done.", toolCalls: [] };
+    },
+    appendToolTurn: (_res, execs) => {
+      for (const e of execs) {
+        statuses.push(e.status);
+        results.push(e.resultText);
+      }
+    },
+    appendWrapUpPrompt: () => undefined,
+  });
+  return { ran, statuses, results };
 }
 
 describe("P1.2 pre-execution repeated tool action guard", () => {
@@ -200,153 +249,231 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
     expect(statuses.every((s) => s === "executed")).toBe(true);
   });
 
-  it("allows re-running run_command after a workspace mutation while still deduping consecutive identical commands", async () => {
-    expect(buildToolActionDedupKey("run_command", { command: "npm test", why: "first check" })).toBe(
-      buildToolActionDedupKey("run_command", { command: "npm test", why: "second check" }),
+  it("never skips a command, a connector tool, her hands or another computer, even right away", async () => {
+    const everyday: Script[] = [
+      [
+        ["run_command", { command: "git status --short" }],
+        ["run_command", { command: "git status --short" }],
+      ],
+      [
+        ["mcp:browser.click", { text: "Next" }],
+        ["mcp:browser.click", { text: "Next" }],
+      ],
+      [
+        ["operate", { action: "key", keys: "Tab" }],
+        ["operate", { action: "key", keys: "Tab" }],
+      ],
+      [
+        ["operate", { action: "controls" }],
+        ["operate", { action: "controls" }],
+      ],
+      [
+        ["remote", { action: "run", machine: "nas", command: "uptime" }],
+        ["remote", { action: "run", machine: "nas", command: "uptime" }],
+      ],
+      [
+        ["write_file", { path: "n.txt", content: "A" }],
+        ["write_file", { path: "n.txt", content: "A" }],
+      ],
+      [
+        ["sound", { action: "now_playing" }],
+        ["sound", { action: "now_playing" }],
+      ],
+      [
+        ["phone", { action: "list" }],
+        ["phone", { action: "list" }],
+      ],
+      [
+        ["reminders", {}],
+        ["reminders", {}],
+      ],
+    ];
+    for (const script of everyday) {
+      const { ran, statuses } = await play("do what is needed", script);
+      expect(ran, JSON.stringify(script[0])).toHaveLength(2);
+      expect(statuses).toEqual(["executed", "executed"]);
+      for (const [tool, params] of script) expect(buildToolActionDedupKey(tool, params)).toBeNull();
+    }
+  });
+
+  it("forgets a one-shot action as soon as anything else has run, a look included", async () => {
+    const sequences: Script[] = [
+      [
+        ["sound", { action: "next" }],
+        ["sound", { action: "now_playing" }],
+        ["sound", { action: "next" }],
+      ],
+      [
+        ["sound", { action: "set_volume", level: 80 }],
+        ["sound", { action: "set_volume", level: 30 }],
+        ["sound", { action: "set_volume", level: 80 }],
+      ],
+      [
+        ["sound", { action: "pause" }],
+        ["sound", { action: "play" }],
+        ["sound", { action: "pause" }],
+      ],
+      [
+        ["phone", { action: "ring" }],
+        ["run_command", { command: "sleep 20" }],
+        ["phone", { action: "ring" }],
+      ],
+    ];
+    for (const script of sequences) {
+      const { statuses } = await play("as agreed", script);
+      expect(statuses, JSON.stringify(script)).toEqual(["executed", "executed", "executed"]);
+    }
+  });
+
+  it("skips the immediate repeat of a ring, a message, a reminder and an agenda entry", async () => {
+    const stutters: Script = [
+      ["phone", { action: "ring" }],
+      ["phone", { action: "send_text", text: "On my way" }],
+      ["set_reminder", { text: "tea", in_minutes: 5 }],
+      ["agenda", { action: "add", title: "Dentist", start: "2026-03-02 09:00" }],
+      ["sound", { action: "pause" }],
+    ];
+    for (const call of stutters) {
+      const { ran, statuses } = await play("please", [call, call]);
+      expect(ran, JSON.stringify(call)).toHaveLength(1);
+      expect(statuses).toEqual(["executed", "skipped-duplicate"]);
+    }
+    // The same action with something else to say is another message, not a stutter.
+    const { statuses } = await play("text both", [
+      ["phone", { action: "send_text", text: "On my way" }],
+      ["phone", { action: "send_text", text: "Bring milk" }],
+    ]);
+    expect(statuses).toEqual(["executed", "executed"]);
+  });
+
+  it("tells her that a skipped call did nothing and never hands her the old result", async () => {
+    const { results } = await play(
+      "ring my phone",
+      [
+        ["phone", { action: "ring" }],
+        ["phone", { action: "ring" }],
+      ],
+      () => "The Pixel in the kitchen is ringing.",
     );
-
-    const runResults: string[] = [];
-    const statuses: string[] = [];
-    let stepIdx = 0;
-
-    const tools = {
-      run_command: {
-        description: "Run shell command",
-        params: {
-          type: "object",
-          properties: { command: { type: "string" }, why: { type: "string" } },
-        },
-        handler: (() => {
-          const label = `PASS (2/2) #${runResults.length + 1}`;
-          runResults.push(label);
-          return label;
-        }) as never,
-      },
-      write_file: {
-        description: "Write file",
-        params: {
-          type: "object",
-          properties: { path: { type: "string" }, content: { type: "string" } },
-        },
-        handler: (() => "WROTE") as never,
-      },
-    } as unknown as ChatSessionModelFunctions;
-
-    await runSharedToolLoop({
-      functions: tools,
-      userPrompt: "Run tests, apply fix, and run tests again",
-      executeStep: async () => {
-        stepIdx += 1;
-        if (stepIdx === 1) {
-          return {
-            text: "",
-            toolCalls: [{ id: "rc1", wireName: "run_command", params: { command: "npm test", why: "baseline" } }],
-          };
-        }
-        if (stepIdx === 2) {
-          return {
-            text: "",
-            toolCalls: [{ id: "rc2", wireName: "run_command", params: { command: "npm test", reason: "repeat" } }],
-          };
-        }
-        if (stepIdx === 3) {
-          return {
-            text: "",
-            toolCalls: [{ id: "wf1", wireName: "write_file", params: { path: "fix.ts", content: "ok" } }],
-          };
-        }
-        if (stepIdx === 4) {
-          return {
-            text: "",
-            toolCalls: [{ id: "rc3", wireName: "run_command", params: { command: "npm test", why: "verify" } }],
-          };
-        }
-        return { text: "Verified.", toolCalls: [] };
-      },
-      appendToolTurn: (_res, execs) => {
-        for (const e of execs) statuses.push(e.status);
-      },
-      appendWrapUpPrompt: () => undefined,
-    });
-
-    expect(runResults).toEqual(["PASS (2/2) #1", "PASS (2/2) #2"]);
-    expect(statuses).toEqual(["executed", "skipped-duplicate", "executed", "executed"]);
+    expect(results[0]).toBe("The Pixel in the kitchen is ringing.");
+    expect(results[1]).toMatch(/^Skipped, this call did nothing/);
+    expect(results[1]).not.toContain("Pixel");
   });
 
-  it("keeps discrete playback actions deduplicated even across set_volume", async () => {
-    let nextCalls = 0;
-    let volumeCalls = 0;
-    const statuses: string[] = [];
-    let stepIdx = 0;
-
-    await runSharedToolLoop({
-      functions: makeFunctions((params) => {
-        if (params["action"] === "next") {
-          nextCalls += 1;
-          return `Skipped #${nextCalls}`;
-        }
-        volumeCalls += 1;
-        return `Volume set to ${String(params["level"])}`;
-      }),
-      userPrompt: "Skip to the next song and set volume to 40",
-      executeStep: async () => {
-        stepIdx += 1;
-        if (stepIdx === 1) {
-          return { text: "", toolCalls: [{ id: "n1", wireName: "sound", params: { action: "next" } }] };
-        }
-        if (stepIdx === 2) {
-          return { text: "", toolCalls: [{ id: "v1", wireName: "sound", params: { action: "set_volume", level: 40 } }] };
-        }
-        if (stepIdx === 3) {
-          return { text: "", toolCalls: [{ id: "n2", wireName: "sound", params: { action: "next" } }] };
-        }
-        return { text: "Skipped and set volume.", toolCalls: [] };
-      },
-      appendToolTurn: (_res, execs) => {
-        for (const e of execs) statuses.push(e.status);
-      },
-      appendWrapUpPrompt: () => undefined,
-    });
-
-    expect(nextCalls).toBe(1);
-    expect(volumeCalls).toBe(1);
-    expect(statuses).toEqual(["executed", "executed", "skipped-duplicate"]);
+  it("reads how often he asked for it, with a number or without one", () => {
+    const next = { action: "next" };
+    const counted: [string, number][] = [
+      ["ring my phone three times", 3],
+      ["Skip 3x", 3],
+      ["skip ahead four", 4],
+      ["go back two songs", 2],
+      ["skip a couple of songs", 2],
+      ["skip the next couple", 2],
+      ["salta 3 canciones, 3 veces", 3],
+      ["3曲スキップして", 3],
+      ["次の曲を二回スキップ", 2],
+      ["skip 12 songs", 12],
+    ];
+    for (const [words, times] of counted) {
+      expect(extractRequestedRepeatCount(words, "sound", next), words).toBe(times);
+    }
+    for (const words of [
+      "ring it until I find it",
+      "keep skipping, I will say when",
+      "skip this one and then skip again",
+      "skip a few songs",
+      "ring it over and over",
+    ]) {
+      expect(extractRequestedRepeatCount(words, "sound", next), words).toBe(Infinity);
+    }
+    for (const words of [
+      "skip to the next song",
+      "next song, and set the volume to 5",
+      "skip 30 seconds of this and then the next song",
+      "play that song again",
+      "remind me in a few minutes to call back",
+      "ring my phone at 5",
+    ]) {
+      expect(extractRequestedRepeatCount(words, "sound", next), words).toBe(1);
+    }
   });
 
-  it("does not count FAIL output from run_command as a completed success for dedup", async () => {
-    const outputs: string[] = [];
-    const statuses: string[] = [];
-    let stepIdx = 0;
-
-    const tools = {
-      run_command: {
-        description: "Run shell command",
-        params: { type: "object", properties: { command: { type: "string" } } },
-        handler: (() => {
-          const out = outputs.length === 0 ? "FAIL (1/2)" : "PASS (2/2)";
-          outputs.push(out);
-          return out;
-        }) as never,
-      },
-    } as unknown as ChatSessionModelFunctions;
-
-    await runSharedToolLoop({
-      functions: tools,
-      userPrompt: "Run tests and retry if needed",
-      executeStep: async () => {
-        stepIdx += 1;
-        if (stepIdx <= 3) {
-          return { text: "", toolCalls: [{ id: `t${stepIdx}`, wireName: "run_command", params: { command: "npm test" } }] };
-        }
-        return { text: "Done.", toolCalls: [] };
-      },
-      appendToolTurn: (_res, execs) => {
-        for (const e of execs) statuses.push(e.status);
-      },
-      appendWrapUpPrompt: () => undefined,
+  it("reads the request itself, not the notes and times the prompt carries along", async () => {
+    const ring = (id: string): unknown => ({
+      choices: [
+        {
+          message: {
+            content: "",
+            tool_calls: [
+              { id, type: "function", function: { name: "phone", arguments: '{"action":"ring"}' } },
+            ],
+          },
+        },
+      ],
     });
+    for (const [requestWords, rings] of [
+      ["ring my phone", 1],
+      ["ring my phone twice", 2],
+    ] as const) {
+      let request = 0;
+      const server = http.createServer((req, res) => {
+        req.resume();
+        req.on("end", () => {
+          request += 1;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify(
+              request <= 2 ? ring(`c${request}`) : { choices: [{ message: { content: "Ringing." } }] },
+            ),
+          );
+        });
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const { port } = server.address() as AddressInfo;
+      try {
+        const session = new OpenAiCompatibleSession(
+          {
+            provider: "openai-compatible",
+            preset: "custom",
+            baseUrl: `http://127.0.0.1:${port}/v1`,
+            model: "test",
+            apiKey: "",
+          },
+          "You are Astra Navi.",
+        );
+        let rang = 0;
+        await session.prompt(`${requestWords}\n\nNotes: he works until six and swims three times a week.`, {
+          requestWords,
+          functions: {
+            phone: {
+              description: "Phone",
+              params: { type: "object", properties: { action: { type: "string" } } },
+              handler: () => {
+                rang += 1;
+                return "Ringing.";
+              },
+            },
+          } as unknown as ChatSessionModelFunctions,
+        });
+        expect(rang, requestWords).toBe(rings);
+      } finally {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+    }
+  });
 
-    expect(outputs).toEqual(["FAIL (1/2)", "PASS (2/2)"]);
-    expect(statuses).toEqual(["executed", "executed", "skipped-duplicate"]);
+  it("still ends a model that calls the same tool forever", async () => {
+    for (const call of [
+      ["run_command", { command: "cat build.status" }],
+      ["phone", { action: "ring" }],
+    ] as const) {
+      const { ran, statuses } = await play(
+        "ring until I find it, and watch the build",
+        Array.from({ length: 200 }, () => call),
+      );
+      expect(statuses).toHaveLength(DEFAULT_MAX_TOOL_STEPS);
+      expect(ran.length).toBeLessThanOrEqual(DEFAULT_MAX_TOOL_STEPS);
+    }
   });
 });

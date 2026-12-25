@@ -316,6 +316,7 @@ export async function executePromptStreamPhase(
         }
       },
     },
+    requestWords: brain.requestOwnWords || ctx.effectiveMessageText,
     maxToolSteps: effectiveMaxToolSteps,
     maxParallelFunctionCalls: 1,
     signal: promptController.signal,

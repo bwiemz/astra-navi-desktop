@@ -9,6 +9,7 @@ import {
 } from "./contextFolding.ts";
 import { BUDGET_WRAP_UP_PROMPT } from "./turnBudget.ts";
 import { resolveClosedWorldToolCall, type ClosedWorldToolSchema } from "./runtimeTruth.ts";
+import { TOOL_REPORTED_FAILURE_PATTERN } from "./toolFailureWords.ts";
 
 /**
  * Canonical shared agentic tool loop across every inference backend (OpenAI-compatible,
@@ -224,7 +225,7 @@ export interface SharedToolExecutionRecord {
 export interface SharedToolLoopOptions {
   /** Tool definitions available for this turn. */
   functions?: ChatSessionModelFunctions;
-  /** Optional raw user message for this turn used to allow explicitly requested repeat counts. */
+  /** The request in the person's own words, read for "three times", "until …" and the like. */
   userPrompt?: string;
   /** Opt-out escape hatch for specialized tests that intentionally invoke identical calls repeatedly. */
   disableDuplicateActionGuard?: boolean;
@@ -439,8 +440,10 @@ export function parseToolCallArguments(
 const DECLINED_OR_REFUSED_TOOL_RESULT_RE =
   /^(?:The user said no\b|Not done\.|Refused\b|Closed-world resolver rejected\b)/i;
 
-const FAILED_TOOL_RESULT_RE =
-  /^(?:That failed(?::| at step \d+ of \d+)|Error:|Failed to\b|Could not\b|Stopped before it finished\b|Not saved\b|Not run\b|Exit code \S+ \(failed\)|It was stopped after running too long|No open window matches|That window is gone|Nothing was (?:set|added|removed|listed|closed|changed|copied|pressed|clicked|typed|filled in|sent|scrolled|heard)|That time could not be understood|No player is open|No running mission|Nothing running has the id|No memory has the id|No installed application matches|There is nothing unused|No phone is (?:paired|in reach)|No machine is called|No other machines have been added|No control matches|Several controls match|This program does not describe)/i;
+const FAILED_TOOL_RESULT_RE = new RegExp(
+  String.raw`^(?:${TOOL_REPORTED_FAILURE_PATTERN}|Error:|Failed to\b|Could not\b)`,
+  "i",
+);
 
 const INLINE_TOOL_CALL_MARKUP_RE =
   /<tool_call\b|<\/tool_call>|<function=|<\|\s*tool_call\b|<\|\s*call\s*\|>/i;
@@ -556,16 +559,36 @@ export function formatToolError(error: unknown): string {
 }
 
 /**
- * Runs the canonical multi-step agentic tool loop shared across every inference backend.
+ * The actions whose immediate repeat is a stutter unless he asked for several: each does all it
+ * does the first time, and once more skips a second song, rings again or sends a second message.
+ *
+ * Commands, connector tools, `operate`, other computers, file edits and everything that only
+ * looks are left out on purpose: there the same call again is ordinary work (a status after a
+ * commit, a second Tab, a page after a click).
  */
-const REPEAT_WORD_COUNTS: Readonly<Record<string, number>> = {
-  once: 1,
-  one: 1,
-  twice: 2,
+const ONE_SHOT_ACTIONS: Readonly<Record<string, ReadonlySet<string> | "every call">> = {
+  sound: new Set([
+    "next",
+    "previous",
+    "prev",
+    "play",
+    "pause",
+    "play_pause",
+    "stop",
+    "mute",
+    "unmute",
+    "set_volume",
+  ]),
+  phone: new Set(["ring", "ping", "send_text", "send_link", "send_file"]),
+  agenda: new Set(["add"]),
+  set_reminder: "every call",
+};
+
+const COUNT_WORDS: Readonly<Record<string, number>> = {
   two: 2,
-  couple: 2,
-  thrice: 3,
+  twice: 2,
   three: 3,
+  thrice: 3,
   four: 4,
   five: 5,
   six: 6,
@@ -573,112 +596,36 @@ const REPEAT_WORD_COUNTS: Readonly<Record<string, number>> = {
   eight: 8,
   nine: 9,
   ten: 10,
+  二: 2,
+  两: 2,
+  兩: 2,
+  三: 3,
+  四: 4,
+  五: 5,
+  六: 6,
+  七: 7,
+  八: 8,
+  九: 9,
+  十: 10,
 };
 
-const MAX_REQUESTED_REPEAT_COUNT = 10;
+const COUNT_PATTERN = String.raw`(\d{1,2}|two|three|four|five|six|seven|eight|nine|ten)`;
 
-const SOUND_ACTION_DEDUP_ONLY = new Set([
-  "next",
-  "previous",
-  "prev",
-  "play",
-  "pause",
-  "play_pause",
-  "stop",
-  "mute",
-  "unmute",
-]);
+/** "three times", "3x", "the next two songs", "3 veces", "三回". */
+const COUNTED_REPEAT_RE = new RegExp(
+  String.raw`\b${COUNT_PATTERN}\s*(?:x\b|(?:more\s+)?(?:times|tracks|songs|messages|veces|fois|mal|vezes|volte)\b)|(\d{1,2}|[二两兩三四五六七八九十])\s*(?:回|曲|次|首|번|곡)`,
+  "i",
+);
 
-const READ_ONLY_DEDUP_EXEMPT_TOOLS = new Set([
-  "read_file",
-  "web_search",
-  "read_web_page",
-  "recall",
-  "find_apps",
-  "ship_status",
-  "calculate",
-  "weather",
-  "find_files",
-  "look_at_screen",
-  "self_check",
-  "listen_to_pc",
-  "notifications",
-  "search_connectors",
-  "ide_context",
-  "browser_tab",
-  "summarize_lecture",
-  "rlm_python_repl",
-  "spawn_scout",
-  "list_files",
-  "get_time",
-]);
+/** "skip ahead three", "go back 2": a number of songs with the word left out, never a stretch of time. */
+const COUNTED_SKIP_RE = new RegExp(
+  String.raw`\b(?:skip|jump|advance|forward|ahead|back|next|previous|last)\s+${COUNT_PATTERN}\b(?!\s*(?:s|secs?|seconds?|mins?|minutes?|hours?|%|percent)\b)`,
+  "i",
+);
 
-const READ_ONLY_SUB_ACTIONS = new Set(["list", "status", "get", "read", "show"]);
-
-const WORKSPACE_MUTATION_TOOLS = new Set([
-  "write_file",
-  "edit_file",
-  "patch_file",
-  "apply_patch",
-  "delete_file",
-  "remove_file",
-  "move_file",
-  "rename_file",
-  "mkdir",
-  "batch_organize",
-  "tidy_storage",
-  "repair_part",
-]);
-
-const DEDUP_FAILED_OUTPUT_RE = /^(?:FAIL(?:\s*\(|\s*:|\b)|FAILED\b)/;
-
-function hasNonEmptyStringParam(params: Record<string, unknown>, key: string): boolean {
-  const value = params[key];
-  return typeof value === "string" && value.trim().length > 0;
-}
-
-function isReadOnlyToolCallForDedup(
-  lowerTool: string,
-  params: Record<string, unknown>,
-): boolean {
-  if (READ_ONLY_DEDUP_EXEMPT_TOOLS.has(lowerTool)) return true;
-  const action =
-    typeof params["action"] === "string" ? params["action"].trim().toLowerCase() : "";
-  if (lowerTool === "sound") {
-    return action === "now_playing" || action === "get_volume" || action === "status";
-  }
-  if (lowerTool === "agenda") {
-    return action === "" || READ_ONLY_SUB_ACTIONS.has(action);
-  }
-  if (lowerTool === "missions") {
-    if (
-      hasNonEmptyStringParam(params, "stop") ||
-      hasNonEmptyStringParam(params, "resume") ||
-      hasNonEmptyStringParam(params, "pin") ||
-      hasNonEmptyStringParam(params, "note") ||
-      params["unpin"] === true
-    ) {
-      return false;
-    }
-    return action === "" || READ_ONLY_SUB_ACTIONS.has(action);
-  }
-  if (lowerTool === "reminders") {
-    if (hasNonEmptyStringParam(params, "cancel") || hasNonEmptyStringParam(params, "move")) {
-      return false;
-    }
-    return action === "" || READ_ONLY_SUB_ACTIONS.has(action);
-  }
-  if (lowerTool === "windows") {
-    return action === "" || READ_ONLY_SUB_ACTIONS.has(action);
-  }
-  if (lowerTool === "clipboard") {
-    return action === "read" || action === "get";
-  }
-  if (lowerTool === "operate") {
-    return action === "inspect" || action === "list";
-  }
-  return false;
-}
+/** Asked for as often as it takes, without a number: the step ceiling is then the only limit. */
+const OPEN_ENDED_REPEAT_RE =
+  /\b(?:until|till|repeatedly|over\s+and\s+over|again\s+and\s+again|(?:and|then)\s+(?:[\w']+\s+){0,4}again|keep(?:\s+on)?\s+\w+ing|multiple\s+times|several|a\s+few(?!\s+(?:seconds?|minutes?|hours?|days?|weeks?|months?)\b))\b|まで|何度も|直到|까지/i;
 
 function canonicalizeStableJson(value: unknown): string {
   if (value === null || value === undefined) return "null";
@@ -699,19 +646,14 @@ function canonicalizeStableJson(value: unknown): string {
 }
 
 function parseRepeatCountToken(raw: string | undefined): number | null {
-  if (!raw) return null;
-  const clean = raw.trim().toLowerCase();
-  if (!clean) return null;
-  if (/^\d+$/.test(clean)) {
-    const n = Number.parseInt(clean, 10);
-    return Number.isFinite(n) && n >= 1 ? Math.min(MAX_REQUESTED_REPEAT_COUNT, n) : null;
-  }
-  return REPEAT_WORD_COUNTS[clean] ?? null;
+  const clean = (raw ?? "").trim().toLowerCase();
+  if (/^\d+$/.test(clean)) return Math.max(1, Number.parseInt(clean, 10));
+  return COUNT_WORDS[clean] ?? null;
 }
 
 /**
- * Extracts an explicit repeat count requested by the user for an action in a single turn
- * (e.g. `"skip 3 tracks"`, `"skip two songs"`, `"twice"`, `"3 times"`). Defaults to `1`.
+ * How often in a row the request itself asks for this action ("skip 3 tracks", "twice",
+ * "ring it until I answer"); `Infinity` when it gives no number. Defaults to `1`.
  */
 export function extractRequestedRepeatCount(
   userPrompt: string | undefined,
@@ -720,73 +662,46 @@ export function extractRequestedRepeatCount(
 ): number {
   const prompt = (userPrompt ?? "").trim();
   if (!prompt) return 1;
-  const lowerTool = toolName.trim().toLowerCase();
-  const actionArg =
-    typeof params["action"] === "string" ? params["action"].trim().toLowerCase() : "";
-
-  if (lowerTool === "sound" && (actionArg === "next" || actionArg === "previous" || actionArg === "prev")) {
-    const skipMatch =
-      /\b(?:skip|jump|advance|forward|back|previous|prev)(?:\s+ahead|\s+back)?\s+(?:a\s+couple\s+of|(\d+|two|three|four|five|six|seven|eight|nine|ten))\s+(?:tracks?|songs?|times?)\b/i.exec(
-        prompt,
-      );
-    if (skipMatch) {
-      if (/\ba\s+couple\s+of\b/i.test(skipMatch[0])) return 2;
-      const parsed = parseRepeatCountToken(skipMatch[1]);
-      if (parsed !== null) return parsed;
-    }
+  if (OPEN_ENDED_REPEAT_RE.test(prompt)) return Number.POSITIVE_INFINITY;
+  const counted = COUNTED_REPEAT_RE.exec(prompt);
+  const fromCount = parseRepeatCountToken(counted?.[1] ?? counted?.[2]);
+  if (fromCount !== null) return fromCount;
+  if (
+    toolName.trim().toLowerCase() === "sound" &&
+    /^(?:next|prev(?:ious)?)$/i.test(String(params["action"] ?? "").trim())
+  ) {
+    const fromSkip = parseRepeatCountToken(COUNTED_SKIP_RE.exec(prompt)?.[1]);
+    if (fromSkip !== null) return fromSkip;
   }
-
-  const genericRepeatMatch =
-    /\b(?:repeat|do\s+(?:it|that|this))\s+(twice|thrice|(\d+|two|three|four|five|six|seven|eight|nine|ten)\s+times?)\b/i.exec(
-      prompt,
-    ) ??
-    /\b(twice|thrice)\b/i.exec(prompt) ??
-    /\b(\d+|two|three|four|five|six|seven|eight|nine|ten)\s+times\b/i.exec(prompt);
-  if (genericRepeatMatch) {
-    const tok = genericRepeatMatch[2] ?? genericRepeatMatch[1] ?? "";
-    const firstWord = tok.trim().split(/\s+/)[0];
-    const parsed = parseRepeatCountToken(firstWord);
-    if (parsed !== null) return parsed;
-  }
-
-  return 1;
+  if (/\bthrice\b/i.test(prompt)) return 3;
+  return /\b(?:twice|(?:a|the\s+next)\s+couple)\b/i.test(prompt) ? 2 : 1;
 }
 
 /**
- * Computes a deterministic per-turn deduplication key for a tool call.
- * For `sound`, playback actions deduplicate strictly by `action` (ignoring extraneous
- * stray parameters like `level: 40`), while `set_volume` keys on `(action, level)`.
+ * What makes two calls the same one-shot action, or null for a call that may always be repeated.
+ * Playback counts by its action alone (a stray `level: 40` changes nothing about "next"), the
+ * volume by its level, everything else by all it was given.
  */
 export function buildToolActionDedupKey(
   toolName: string,
   params: Record<string, unknown>,
 ): string | null {
-  const lowerTool = toolName.trim().toLowerCase();
-  if (!lowerTool) return null;
-  if (isReadOnlyToolCallForDedup(lowerTool, params)) return null;
-  if (lowerTool === "sound") {
-    const actionArg =
-      typeof params["action"] === "string" ? params["action"].trim().toLowerCase() : "";
-    if (SOUND_ACTION_DEDUP_ONLY.has(actionArg)) {
-      return `sound:${actionArg}`;
-    }
-    if (actionArg === "set_volume") {
-      return `sound:set_volume:${canonicalizeStableJson(params["level"] ?? params["volume"] ?? null)}`;
-    }
-  }
-  if (lowerTool === "run_command") {
-    const rawCommand = typeof params["command"] === "string" ? params["command"].trim() : "";
-    if (rawCommand) {
-      const rawCwd = typeof params["cwd"] === "string" ? params["cwd"].trim() : "";
-      return `run_command:${canonicalizeStableJson({
-        command: rawCommand,
-        ...(rawCwd ? { cwd: rawCwd } : {}),
-      })}`;
-    }
-  }
-  return `${lowerTool}:${canonicalizeStableJson(params)}`;
+  const tool = toolName.trim().toLowerCase();
+  const oneShot = Object.hasOwn(ONE_SHOT_ACTIONS, tool) ? ONE_SHOT_ACTIONS[tool] : undefined;
+  if (oneShot === undefined) return null;
+  if (oneShot === "every call") return `${tool}:${canonicalizeStableJson(params)}`;
+  const action =
+    typeof params["action"] === "string" ? params["action"].trim().toLowerCase() : "";
+  if (!oneShot.has(action)) return null;
+  if (tool !== "sound") return `${tool}:${canonicalizeStableJson({ ...params, action })}`;
+  return action === "set_volume"
+    ? `sound:set_volume:${canonicalizeStableJson(params["level"] ?? null)}`
+    : `sound:${action}`;
 }
 
+/**
+ * Runs the canonical multi-step agentic tool loop shared across every inference backend.
+ */
 export async function runSharedToolLoop(
   options: SharedToolLoopOptions,
 ): Promise<SharedToolLoopResult> {
@@ -818,8 +733,8 @@ export async function runSharedToolLoop(
     options.maxParamGuardRecoveries >= 0
       ? Math.trunc(options.maxParamGuardRecoveries)
       : DEFAULT_MAX_PARAM_GUARD_RECOVERIES;
-  const completedActionCounts = new Map<string, number>();
-  const lastCompletedActionResult = new Map<string, string>();
+  /** The one-shot action that ran last, forgotten as soon as any other call has run. */
+  let lastOneShot: { key: string; times: number } | null = null;
   const foldTracker = options.contextFolding
     ? (options.contextFolding.tracker ??
       new ContextFoldTracker({
@@ -1175,25 +1090,21 @@ export async function runSharedToolLoop(
         resultText = formatUnknownToolError(realName);
         status = "unknown";
       } else {
-        const dedupKey =
+        const oneShotKey =
           options.disableDuplicateActionGuard === true
             ? null
             : buildToolActionDedupKey(realName, parsedParams);
-        const allowedCount =
-          dedupKey !== null
-            ? extractRequestedRepeatCount(options.userPrompt, realName, parsedParams)
-            : 1;
-        const alreadyCompleted =
-          dedupKey !== null ? (completedActionCounts.get(dedupKey) ?? 0) : 0;
-        if (dedupKey !== null && alreadyCompleted >= allowedCount) {
-          const priorSummary = (lastCompletedActionResult.get(dedupKey) ?? "")
-            .replace(/\s+/g, " ")
-            .trim()
-            .slice(0, 200);
+        const timesInARow: number =
+          oneShotKey !== null && lastOneShot?.key === oneShotKey ? lastOneShot.times : 0;
+        if (
+          timesInARow > 0 &&
+          timesInARow >= extractRequestedRepeatCount(options.userPrompt, realName, parsedParams)
+        ) {
+          // Says that nothing happened and quotes no earlier result: she must not take one for new.
           resultText =
-            `Skipped duplicate action: "${realName}" already succeeded ${alreadyCompleted} time(s) this turn` +
-            `${priorSummary ? ` (prior result: ${priorSummary})` : ""}. ` +
-            "Do not repeat this action again — proceed to the next uncompleted step or finish answering the user.";
+            `Skipped, this call did nothing: the same "${realName}" action already succeeded ` +
+            `${timesInARow} time(s) and nothing else has run since. Go on to the next step or answer. ` +
+            "Only if it was asked for more than once: check how things stand first, then call it again.";
           status = "skipped-duplicate";
         } else {
           const cwCheck = resolveClosedWorldToolCall(
@@ -1205,31 +1116,14 @@ export async function runSharedToolLoop(
             resultText = `Closed-world resolver rejected call (${cwCheck.code}): ${cwCheck.reason}`;
             status = "error";
           } else {
+            if (timesInARow === 0) lastOneShot = null;
             try {
               const rawResult = await fn.handler(parsedParams as never);
               resultText =
                 typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? "");
               status = "executed";
-              const failedForDedup =
-                isDeclinedOrRefusedToolResult(resultText) ||
-                isDeclinedOrFailedToolExecution({
-                  resultText,
-                  status,
-                }) ||
-                DEDUP_FAILED_OUTPUT_RE.test(resultText.trim());
-              if (!failedForDedup) {
-                if (dedupKey !== null) {
-                  completedActionCounts.set(dedupKey, alreadyCompleted + 1);
-                  lastCompletedActionResult.set(dedupKey, resultText);
-                }
-                if (WORKSPACE_MUTATION_TOOLS.has(realName.trim().toLowerCase())) {
-                  for (const key of [...completedActionCounts.keys()]) {
-                    if (key.startsWith("run_command:")) {
-                      completedActionCounts.delete(key);
-                      lastCompletedActionResult.delete(key);
-                    }
-                  }
-                }
+              if (oneShotKey !== null && !isDeclinedOrFailedToolResult(resultText)) {
+                lastOneShot = { key: oneShotKey, times: timesInARow + 1 };
               }
             } catch (error) {
               resultText = formatToolError(error);

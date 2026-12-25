@@ -1,12 +1,13 @@
 import { readFile, stat } from "node:fs/promises";
 import type { LanguageCode } from "./languages.ts";
-import { analyzeSentenceClauses, extractCompletionClaims as extractCompletionClaimsImpl } from "./runtimeTruth/claimExtractor.ts";
+import { analyzeSentenceClauses, assertsDeviceState, extractCompletionClaims as extractCompletionClaimsImpl } from "./runtimeTruth/claimExtractor.ts";
 import {
   detectClaimWithoutRememberSave as detectClaimWithoutRememberSaveImpl,
   MUTATION_VERB_RE,
   normalizeTextForTruthChecks as normalizeTextForTruthChecksImpl,
 } from "./runtimeTruth/claimPatterns.ts";
 import { splitAssertionClauses as splitAssertionClausesImpl } from "./runtimeTruth/clauseSplitter.ts";
+import { DEVICE_ACTION_WORDS } from "./runtimeTruth/deviceActionWords.ts";
 import {
   formatVerifiedReceiptSummary as formatVerifiedReceiptSummaryImpl,
   synthesizeCompletionFromReceipts as synthesizeCompletionFromReceiptsImpl,
@@ -25,6 +26,7 @@ import {
   GUARD_LINES,
   formatClaimLabel,
   inferReceiptActionKinds,
+  lastAttemptFailed,
   matchClaimAgainstReceipts,
 } from "./runtimeTruth/receiptMatching.ts";
 import {
@@ -214,8 +216,25 @@ export class CpuSpanVerifier {
       ...new Set(receipts.map((r) => `${r.tool} [${r.postConditionStatus}]`)),
     ].join(", ");
     let hasFailedSuccessClaim = false;
+    // How a thing is now is no claim, except right after the call that was to make it so failed.
+    const failedChanges = DEVICE_ACTION_WORDS.filter((words) => lastAttemptFailed(receipts, words.kind));
 
     for (const item of sentences) {
+      const falseState = failedChanges.find((words) => assertsDeviceState(item.sentence, words));
+      if (falseState) {
+        const claim: ExtractedCompletionClaim = { kind: falseState.kind, targets: [] };
+        hasFailedSuccessClaim ||= allFailed;
+        unmatchedClaims.push(claim);
+        unmatchedClaimLabels.push(formatClaimLabel(claim));
+        ungroundedSpans.push({
+          sentence: item.sentence,
+          start: item.start,
+          end: item.end,
+          reason: `Reported ${falseState.label} as in effect after the call for it failed.`,
+          kind: "action_claim",
+        });
+        continue;
+      }
       if (!item.verifiable) {
         banterSentenceCount += 1;
         continue;

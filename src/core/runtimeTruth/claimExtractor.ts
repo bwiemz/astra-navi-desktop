@@ -77,6 +77,7 @@ import {
   straightApostrophes,
 } from "./claimPatterns.ts";
 import { splitAssertionClauses } from "./clauseSplitter.ts";
+import { DEVICE_ACTION_WORDS, DEVICE_WORDS_RE, type DeviceActionWords } from "./deviceActionWords.ts";
 import {
   extractClaimDirectoryHints,
   extractRawFileTargetsFromText,
@@ -467,6 +468,15 @@ function canonicalizeCompletionWrappers(
   }
 
   return text;
+}
+
+const compiledBySource = new Map<string, RegExp>();
+
+/** The patterns below are put together per call from one of two leads, so each is compiled once. */
+function compiled(source: string): RegExp {
+  let re = compiledBySource.get(source);
+  if (!re) compiledBySource.set(source, (re = new RegExp(source, "i")));
+  return re;
 }
 
 function extractDirectClauseCompletionClaims(
@@ -899,6 +909,7 @@ function extractDirectClauseCompletionClaims(
       kind: ExtractedCompletionClaim["kind"],
       re: RegExp,
       acceptableKinds?: readonly ExtractedCompletionClaim["kind"][],
+      targets: readonly string[] = [],
     ): void => {
       if (claims.some((c) => c.kind === kind)) return;
       const m = re.exec(clause);
@@ -907,7 +918,7 @@ function extractDirectClauseCompletionClaims(
       if (hasConditionalOrNegatedPassivePrefix(clause, m.index)) return;
       claims.push({
         kind,
-        targets: [],
+        targets: [...targets],
         ...(acceptableKinds ? { acceptableKinds: [...acceptableKinds] } : {}),
       });
     };
@@ -919,117 +930,96 @@ function extractDirectClauseCompletionClaims(
 
     addSpecificOpClaim(
       "calendar_write",
-      new RegExp(
-        `${actorLead}(?:(?:added|put|saved|created|scheduled|booked|moved|rescheduled|updated|canceled|cancelled)\\s+[^.!?;\\n]{0,60}\\b(?:calendar|meeting|appointment|event|invite)\\b|(?:scheduled|booked|rescheduled)\\s+(?:the|your|a|an|that)\\s+[a-z0-9_-]+)|\\b(?:the|your|that)\\s+(?:meeting|appointment|calendar\\s+event|event)\\s+(?:is|was|has\\s+been)\\s+(?:added|scheduled|booked|moved|rescheduled|canceled|cancelled)\\b`,
-        "i",
+      compiled(
+        `${actorLead}(?:(?:added|put|saved|created|scheduled|booked|moved|rescheduled|updated)\\s+[^.!?;\\n]{0,60}\\b(?:calendar|meeting|appointment|event|invite)\\b|(?:scheduled|booked|rescheduled)\\s+(?:the|your|a|an|that)\\s+[a-z0-9_-]+)|\\b(?:the|your|that)\\s+(?:meeting|appointment|calendar\\s+event|event)\\s+(?:is|was|has\\s+been)\\s+(?:added|scheduled|booked|moved|rescheduled)\\b`,
       ),
       ["calendar_write", "reminder_create"],
     );
 
+    // Taking an entry off is not putting one on: only a call that removes something backs it.
+    addSpecificOpClaim(
+      "reminder_cancel",
+      compiled(
+        `${actorLead}(?:cancell?ed|removed|deleted)\\s+(?:[^.!?;\\n]{0,40}\\b(?:meeting|appointment|event|invite)\\b|[^.!?;\\n]{1,60}\\s(?:from|off)\\s+(?:the|your|my)\\s+(?:calendar|agenda|schedule)\\b)|\\b(?:the|your|that)\\s+(?:meeting|appointment|calendar\\s+event|event)\\s+(?:is|was|has\\s+been)\\s+(?:cancell?ed|removed|deleted)\\b`,
+      ),
+      undefined,
+      ["calendar entry"],
+    );
+
     addSpecificOpClaim(
       "form_submit",
-      new RegExp(
+      compiled(
         `${actorLead}(?:submitted\\s+[^.!?;\\n]{0,40}\\b(?:form|application|request|report|ticket|order|pr|pull\\s+request)\\b|(?:filed|opened|closed|merged|approved)\\s+[^.!?;\\n]{0,40}\\b(?:ticket|issue|bug|pr|pull\\s+request|request)\\b)|\\b(?:the|your|that)\\s+(?:form|ticket|issue|bug|pr|pull\\s+request)\\s+(?:is|was|has\\s+been)\\s+(?:submitted|filed|closed|merged|approved)\\b`,
-        "i",
       ),
       ["form_submit"],
     );
 
     addSpecificOpClaim(
       "backup_sync",
-      new RegExp(
+      compiled(
         `${actorLead}(?:backed(?:-|\\s+)up|archived|uploaded|downloaded|synced|synchronized|transferred)\\s+(?:the|your|my|our|that|this|all|a|an|\\d+|\\$|[a-z0-9_./-]+)|\\b(?:the|your|that)\\s+[a-z0-9_.-]+(?:\\s+[a-z0-9_.-]+){0,2}\\s+(?:is|was|has\\s+been)\\s+(?:backed(?:-|\\s+)up|archived|uploaded|downloaded|synced|synchronized|transferred)\\b`,
-        "i",
       ),
       ["backup_sync"],
     );
 
     addSpecificOpClaim(
       "access_change",
-      new RegExp(
+      compiled(
         `${actorLead}(?:(?:granted|revoked|rotated)\\s+[^.!?;\\n]{0,40}\\b(?:access|permission|permissions|token|key|api\\s+key|secret|role|credential|credentials)\\b|locked\\s+(?:the|your)\\s+screen\\b|locked(?:-|\\s+)down\\s+[^.!?;\\n]{0,40}\\b(?:access|permission|permissions|firewall|firewalls|host|server|system|cluster|account|accounts)\\b)|(?<!\\b(?:while|when|if|because|since)\\s+)\\b(?:the|your|that)\\s+(?:access|permission|token|key|api\\s+key|secret|screen)\\s+(?:is\\s+now|was|has\\s+been)\\s+(?:granted|revoked|rotated|locked)\\b`,
-        "i",
       ),
       ["access_change"],
     );
 
     addSpecificOpClaim(
       "package_uninstall",
-      new RegExp(
+      compiled(
         `${actorLead}(?:un-?installed|purged)\\s+[a-z0-9@._/-]+|\\b[a-z0-9@._/-]+\\s+(?:is|was|has\\s+been)\\s+(?:un-?installed|purged)\\b`,
-        "i",
       ),
       ["package_uninstall"],
     );
 
     addSpecificOpClaim(
       "cache_clear",
-      new RegExp(
+      compiled(
         `${actorLead}(?:cleared|flushed|wiped(?:(?:-|\\s+)out)?)\\s+(?:the|your|my|our|all)?\\s*(?:cache|caches|clipboard|history|redis\\s+cache|dns\\s+cache)\\b|\\b(?:the|your)\\s+(?:cache|caches|clipboard|history)\\s+(?:is|was|has\\s+been)\\s+(?:cleared|flushed|wiped(?:(?:-|\\s+)out)?)\\b`,
-        "i",
       ),
       ["cache_clear"],
     );
 
     addSpecificOpClaim(
       "command",
-      new RegExp(
+      compiled(
         `${actorLead}(?:cherry(?:-|\\s+)picked|fast(?:-|\\s+)forwarded|(?:hard|soft|mixed)(?:-|\\s+)reset|un-?staged|checked-out|rebased)\\b|(?<!\\b(?:while|when|if|because|since)\\s+)\\b(?:the|your|that|this)\\s+(?:[a-z0-9_./#-]+\\s+){0,2}(?:branch|commit|repo|repository|head|changes?|files?)\\s+(?:is|was|were|has\\s+been|have\\s+been)\\s+(?:cherry(?:-|\\s+)picked|fast(?:-|\\s+)forwarded|(?:hard|soft|mixed)(?:-|\\s+)reset|un-?staged|checked-out|rebased)\\b`,
-        "i",
       ),
       ["command", "git_commit", "git_push"],
     );
 
     addSpecificOpClaim(
       "form_submit",
-      new RegExp(
+      compiled(
         `${actorLead}(?:auto|squash|rebase|ff|force)(?:-|\\s+)merged\\b|(?<!\\b(?:while|when|if|because|since)\\s+)\\b(?:(?:the|your|that|this)\\s+(?:[a-z0-9_./#-]+\\s+){0,2}(?:pr|pull\\s+request|merge\\s+request|branch)|pr\\s*#?\\d+)\\s+(?:is|was|has\\s+been)\\s+(?:auto|squash|rebase|ff|force)(?:-|\\s+)merged\\b`,
-        "i",
       ),
       ["form_submit", "command"],
     );
 
     addSpecificOpClaim(
       "publish_release",
-      new RegExp(
+      compiled(
         `${actorLead}(?:published|released)\\s+(?:the|your|a|an|that|this|v?\\d|[a-z0-9@._/-]+)|\\b(?:the|your|that)\\s+(?:package|release|build|post|article)\\s+(?:is|was|has\\s+been)\\s+(?:published|released)\\b`,
-        "i",
       ),
       ["publish_release", "deploy"],
     );
 
-    addSpecificOpClaim(
-      "dnd_toggle",
-      new RegExp(`${actorLead}(?:turned(?:-|\\s+)(?:on|off)|enabled|disabled|toggled|switched(?:-|\\s+)(?:on|off))\\s+(?:the\\s+|your\\s+|my\\s+)?(?:do\\s+not\\s+disturb|dnd|focus\\s+mode|quiet\\s+hours)\\b|\\b(?:do\\s+not\\s+disturb|dnd|focus\\s+mode|quiet\\s+hours)\\s+(?:is|was|has\\s+been)(?:\\s+now|\\s+already)?\\s+(?:on|off|enabled|disabled|toggled|turned(?:-|\\s+)(?:on|off)|switched(?:-|\\s+)(?:on|off))\\b`, "i"),
-      ["dnd_toggle"],
-    );
     if (!claims.some((c) => c.kind === "git_branch_switch")) {
-      const bm = new RegExp(`${actorLead}(?:switched(?:\\s+(?:over|back))?\\s+to|checked(?:-|\\s+)out)\\s+(?:the\\s+|your\\s+|my\\s+)?([a-z0-9][a-z0-9._/-]*)\\s+branch\\b|${actorLead}switched(?:\\s+(?:over|back))?\\s+to\\s+(?:the\\s+)?(main|master|dev|develop|staging|prod|production|trunk|release)\\b|\\b(?:branch\\s+is\\s+now|now\\s+on\\s+(?:the\\s+)?)([a-z0-9][a-z0-9._/-]*)\\s+branch\\b`, "i").exec(clause);
+      const bm = compiled(`${actorLead}(?:switched(?:\\s+(?:over|back))?\\s+to|checked(?:-|\\s+)out)\\s+(?:the\\s+|your\\s+|my\\s+)?([a-z0-9][a-z0-9._/-]*)\\s+branch\\b|${actorLead}switched(?:\\s+(?:over|back))?\\s+to\\s+(?:the\\s+)?(main|master|dev|develop|staging|prod|production|trunk|release)\\b|\\b(?:branch\\s+is\\s+now|now\\s+on\\s+(?:the\\s+)?)([a-z0-9][a-z0-9._/-]*)\\s+branch\\b`).exec(clause);
       if (bm && !hasModalOrSecondPersonPrefix(clause, bm.index) && !hasConditionalOrNegatedPassivePrefix(clause, bm.index)) {
         const normBranch = (bm[1] ?? bm[2] ?? bm[3] ?? "").trim() ? normalizeTargetToken((bm[1] ?? bm[2] ?? bm[3] ?? "").trim()) : "";
         claims.push({ kind: "git_branch_switch", targets: normBranch && !["the", "your", "my", "a", "an", "that", "this", "new"].includes(normBranch) ? [normBranch] : [], acceptableKinds: ["git_branch_switch"] });
       }
     }
-    addSpecificOpClaim(
-      "media_control",
-      new RegExp(`${actorLead}(?:paused|resumed|un-?paused|skipped|stopped(?!\\s+(?:talking|speaking|reading|narrating|listening)\\b)|played)\\s+(?:to\\s+)?(?:the\\s+|your\\s+|my\\s+|that\\s+|this\\s+)?(?:music|song|track|playback|audio|media|next\\s+(?:song|track)|previous\\s+(?:song|track))\\b|\\b(?:the\\s+|your\\s+|my\\s+)?(?:music|song|track|playback|media)\\s+(?:is|was|has\\s+been)(?:\\s+now|\\s+already)?\\s+(?:paused|resumed|un-?paused|skipped|stopped)\\b`, "i"),
-      ["media_control"],
-    );
-    addSpecificOpClaim(
-      "audio_volume",
-      new RegExp(`${actorLead}(?:set|adjusted|changed|raised|lowered|turned\\s+(?:up|down)|muted|un-?muted)\\s+(?:the\\s+|your\\s+|my\\s+)?(?:volume|audio(?:\\s+volume)?|sound(?:\\s+volume)?)\\b|\\b(?:the\\s+|your\\s+|my\\s+)?(?:volume|audio|sound)\\s+(?:is|was|has\\s+been)(?:\\s+now|\\s+already)?\\s+(?:set\\s+to\\s+\\d+|at\\s+\\d+%?|adjusted|changed|raised|lowered|turned\\s+(?:up|down)|muted|un-?muted)\\b`, "i"),
-      ["audio_volume"],
-    );
-    addSpecificOpClaim(
-      "reminder_cancel",
-      new RegExp(`${actorLead}(?:canceled|cancelled|deleted|removed|cleared|dismissed)\\s+(?:the\\s+|your\\s+|my\\s+|that\\s+|this\\s+)?(?:[\\w-]+\\s+)?(?:reminders?|alarms?|timers?)\\b|\\b(?:the\\s+|your\\s+|my\\s+)?(?:reminders?|alarms?|timers?)\\s+(?:is|was|has\\s+been|are|were)(?:\\s+now|\\s+already)?\\s+(?:canceled|cancelled|deleted|removed|cleared|dismissed)\\b`, "i"),
-      ["reminder_cancel"],
-    );
-    addSpecificOpClaim(
-      "system_setting",
-      new RegExp(`${actorLead}(?:turned(?:-|\\s+)(?:on|off)|enabled|disabled|toggled|switched(?:-|\\s+)(?:on|off))\\s+(?:the\\s+|your\\s+|my\\s+)?(?:dark\\s+mode|light\\s+mode|bluetooth|wi-?fi|airplane\\s+mode|night\\s+light|brightness|notifications?)\\b|\\b(?:dark\\s+mode|light\\s+mode|bluetooth|wi-?fi|airplane\\s+mode|night\\s+light|brightness|notifications?)\\s+(?:is|was|has\\s+been)(?:\\s+now|\\s+already)?\\s+(?:on|off|enabled|disabled|toggled|turned(?:-|\\s+)(?:on|off)|switched(?:-|\\s+)(?:on|off))\\b`, "i"),
-      ["system_setting"],
-    );
+    for (const words of DEVICE_WORDS_RE.test(clause) ? DEVICE_ACTION_WORDS : []) {
+      addSpecificOpClaim(words.kind, compiled(`${actorLead}${words.did}|${words.was}`), words.backedBy);
+    }
   }
 
   return claims;
@@ -1094,6 +1084,9 @@ function isNonNegatedExecutionClause(clause: string): boolean {
   return false;
 }
 
+/** "…, then un-muted him": what is done to a person is not done to the computer. */
+const DONE_TO_A_PERSON_RE = /^\W*(?:(?:and|then|but|so)\s+)*[\w-]+\s+(?:him\b|her\s*(?:[.,;!?]|$))/i;
+
 export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnalysis {
   const normalized = normalizeTextForTruthChecks(rawSentence);
   const clauses = splitAssertionClauses(normalized);
@@ -1106,11 +1099,21 @@ export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnaly
   const siblingTestCounts: ClaimCountExpectation[] = [];
   let siblingClaimsAllPassed = false;
   const factiveAfterCandidates: AssertionClause[] = [];
+  // "He got up, paused the music and answered the door": a verb without a subject belongs to
+  // whoever the sentence is about.
+  const aboutSomeoneElse = /^\W*(?:he|she|they)\b/i.test(normalized);
 
   for (const clause of clauses) {
     const inheritedActorSubject = seenActorSubject;
     if (ACTOR_SUBJECT_PRESENT_RE.test(clause.text)) {
       seenActorSubject = true;
+    }
+    if (
+      clause.start > 0 &&
+      !seenActorSubject &&
+      (aboutSomeoneElse || DONE_TO_A_PERSON_RE.test(clause.text))
+    ) {
+      continue;
     }
     const positiveExec =
       !clause.isQuestion &&
@@ -1213,6 +1216,18 @@ export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnaly
   }
 
   return { clauses, positiveClauses };
+}
+
+/** True when a clause of the sentence, neither asked nor supposed nor denied, says this state holds. */
+export function assertsDeviceState(rawSentence: string, words: DeviceActionWords): boolean {
+  const state = new RegExp(words.state, "i");
+  return splitAssertionClauses(normalizeTextForTruthChecks(rawSentence)).some(
+    (clause) =>
+      !clause.isQuestion &&
+      !isHypotheticalClause(clause.text) &&
+      !isHonestFailureOrNegation(clause.text) &&
+      matchNotGuardedByPassivePrefix(state, clause.text),
+  );
 }
 
 /**
