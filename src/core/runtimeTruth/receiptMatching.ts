@@ -264,10 +264,10 @@ export function isFileClaimKind(kind: CompletionClaimKind): boolean {
   return kind === "file_write" || kind === "file_delete" || kind === "file_read";
 }
 
-function receiptExecutedForFailedRun(receipt: VerifiedToolReceipt): boolean {
+function receiptExecutedForFailedRun(receipt: VerifiedToolReceipt, allowFailedCall: boolean): boolean {
   if (receipt.dryRun === true) return false;
   // Tests that ran and failed make the whole call a failed one; that they ran, their own count tells.
-  if (receipt.callOutcome === "failed" && (inferReceiptCounts(receipt).testsFailed ?? 0) > 0) return true;
+  if (receipt.callOutcome === "failed" && allowFailedCall) return (inferReceiptCounts(receipt).testsFailed ?? 0) > 0;
   if (receipt.callOutcome !== "done") return false;
   if (receipt.postConditionStatus === "verified") return true;
   if (receipt.postConditionStatus !== "failed") return false;
@@ -290,7 +290,7 @@ export function receiptMatchesClaimKindOnly(
 ): boolean {
   const eligible =
     claim.allowFailedExecution === true
-      ? receiptExecutedForFailedRun(receipt)
+      ? receiptExecutedForFailedRun(receipt, claim.allowFailedCall === true)
       : receipt.postConditionStatus === "verified" &&
         receipt.callOutcome === "done" &&
         receipt.dryRun !== true;
@@ -542,13 +542,15 @@ export function onlyLooked(receipt: VerifiedToolReceipt): boolean {
 }
 
 /**
- * `clause` is where the claim was made. A call of the claimed kind backs it, and so does one whose
- * own words say it.
+ * `clause` is where the claim was made. A call of the claimed kind backs it, and so do calls whose
+ * own words say all that its sentence tells of: "I restarted Jellyfin and updated it" is not backed
+ * by an update of the calendar.
  */
 export function matchClaimAgainstReceipts(
   allReceipts: readonly VerifiedToolReceipt[],
   claim: ExtractedCompletionClaim,
   clause = "",
+  sentenceIsBacked: () => boolean = () => true,
 ): { matched: boolean; unverifiedClaim?: ExtractedCompletionClaim } {
   const match = matchKnownEffects(allReceipts.filter((r) => !wasForAnother(r, claim, clause)), claim);
   if (match.matched) return match;
@@ -562,7 +564,7 @@ export function matchClaimAgainstReceipts(
   const known =
     (saysWhich && allReceipts.some((r) => worked(r) && receiptMatchesClaimKindOnly(r, claim))) ||
     ((claim.states?.length ?? 0) > 0 && setAnotherWay(claim.states ?? [], allReceipts));
-  return !known && backedByItsWords(clause, allReceipts) ? { matched: true } : match;
+  return !known && backedByItsWords(clause, allReceipts) && sentenceIsBacked() ? { matched: true } : match;
 }
 
 /** True when a call set one of these things to something, or was to and failed with nothing after it. */
@@ -574,6 +576,8 @@ function setAnotherWay(states: readonly string[], all: readonly VerifiedToolRece
   return states.some((state) => known.some((meant) => sameThing(meant, state)));
 }
 
+/** What goes to a phone, as against "the text" of a mail. */
+const A_TEXT_RE = /\b(?:a\s+text|texted|sms)\b/i;
 const CALENDAR_TOOL_RE = /calend|^agenda$/i;
 
 /** True for a call of the right kind that was for something else than the clause names. */
@@ -583,12 +587,20 @@ function wasForAnother(receipt: VerifiedToolReceipt, claim: ExtractedCompletionC
     return claim.targets.length > 0 ? receipt.tool === "reminders" : /calend/i.test(receipt.tool);
   }
   if (claim.kind === "reminder_create") return /\bsaved\b/i.test(clause) && CALENDAR_TOOL_RE.test(receipt.tool);
+  if (claim.kind !== "message_send") return false;
+  if (A_TEXT_RE.test(clause) && receipt.words?.of.includes("email") === true) return true;
   // It is told by name which file to send, and sends a text or a link otherwise.
-  if (claim.kind !== "message_send" || receipt.tool !== "phone") return false;
+  if (receipt.tool !== "phone") return false;
   return extractRawFileTargetsFromText(clause).some((file) => receipt.words?.names.includes(file.toLowerCase()) !== true);
 }
 
 const TAKES_OFF_ONE: ReadonlySet<string> = new Set(["reminders", "agenda"]);
+
+/** With one reminder on the list she was shown, taking that one off takes off all. */
+function hadOnlyOne(all: readonly VerifiedToolReceipt[]): boolean {
+  const list = all.find((receipt) => receipt.tool === "reminders" && receipt.looked !== undefined)?.stateDiffSummary;
+  return (list?.match(/\[[\w-]+\]/g) ?? []).length === 1;
+}
 
 /**
  * True when a call that worked was made for a state, or is of the right kind and names the thing
@@ -719,7 +731,7 @@ function matchKnownEffects(
     return { matched: false, unverifiedClaim: claim };
   }
   // A connector may clear several reminders in one call; her own tools take off one each.
-  const oneEach = claim.kind !== "reminder_cancel" || kindMatched.every((r) => TAKES_OFF_ONE.has(r.tool));
+  const oneEach = claim.kind !== "reminder_cancel" || (kindMatched.every((r) => TAKES_OFF_ONE.has(r.tool)) && !hadOnlyOne(allReceipts));
   if (oneEach && typeof claim.minReceiptCount === "number" && claim.minReceiptCount > 1) {
     // When a claim names a subset of targets alongside a plural quantifier (e.g.
     // "I saved both files, including notes.md"), verify BOTH that every named target is

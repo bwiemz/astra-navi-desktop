@@ -12,6 +12,7 @@ import {
   synthesizeCompletionFromReceipts as synthesizeCompletionFromReceiptsImpl,
 } from "./runtimeTruth/completionSynthesizer.ts";
 import { kindOfState } from "./runtimeTruth/deviceStates.ts";
+import { FailedRuns } from "./runtimeTruth/failedRuns.ts";
 import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import {
@@ -233,15 +234,19 @@ export class CpuSpanVerifier {
     const failedChanges = unsettledFailures(receipts);
     const nothingElseDone = verifiedReceipts.every(onlyLooked);
     const broughtAbout = verifiedReceipts.flatMap((r) => r.meantStates ?? []);
+    const failedRuns = new FailedRuns(sentences.map((s) => s.sentence), receipts);
 
     for (const [index, item] of sentences.entries()) {
+      // Asked for each claim of the sentence, and each time the same.
+      let backed: boolean | undefined;
+      const isBacked = (): boolean => (backed ??= backedByItsWords(item.sentence, receipts));
       const falseState =
         failedChanges
           .map((failed) => falseStateAfter(item.sentence, failed, nothingElseDone, broughtAbout))
           .find(Boolean) ?? falseNewsAfter(item.sentence, broughtAbout);
       const unbacked = falseState
         ? undefined
-        : (unbackedStateIn(item.sentence, sentences[index - 1]?.sentence ?? "", options?.request ?? "", verifiedReceipts) ??
+        : (unbackedStateIn(item.sentence, sentences[index - 1]?.sentence ?? "", options?.request ?? "", verifiedReceipts, failedChanges) ??
           shownOtherwise(item.sentence, verifiedReceipts));
       if (unbacked !== undefined) {
         const claim: ExtractedCompletionClaim = { kind: kindOfState(unbacked) ?? "command", targets: [], states: [unbacked] };
@@ -271,6 +276,20 @@ export class CpuSpanVerifier {
         });
         continue;
       }
+      if (failedRuns.belie(index)) {
+        const claim: ExtractedCompletionClaim = { kind: "test_run", targets: [] };
+        hasFailedSuccessClaim ||= allFailed;
+        unmatchedClaims.push(claim);
+        unmatchedClaimLabels.push(formatClaimLabel(claim));
+        ungroundedSpans.push({
+          sentence: item.sentence,
+          start: item.start,
+          end: item.end,
+          reason: "Claimed that the tests passed though they last failed.",
+          kind: "action_claim",
+        });
+        continue;
+      }
       if (!item.verifiable) {
         banterSentenceCount += 1;
         continue;
@@ -281,7 +300,7 @@ export class CpuSpanVerifier {
             reportsWhatWasSeen(entry.clause.text, kinds, receipts, targets);
           if (entry.claims.length === 0) return seen([]) ? [] : [entry];
           const claims = entry.claims.filter((c) => !seen([c.kind, ...(c.acceptableKinds ?? [])], c.targets));
-          return claims.length === 0 ? [] : [{ ...entry, claims }];
+          return claims.length === 0 ? [] : [{ ...entry, claims: claims.map((c) => failedRuns.asTold(c, index)) }];
         });
         if (positiveClauses.length > 0) {
           const sentenceRequiresSuccess = positiveClauses.some((entry) =>
@@ -310,7 +329,7 @@ export class CpuSpanVerifier {
                   claim.kind === "file_read" && priorReadReceipts && priorReadReceipts.length > 0
                     ? [...receipts, ...priorReadReceipts]
                     : receipts;
-                const match = matchClaimAgainstReceipts(candidateReceipts, claim, entry.clause.text);
+                const match = matchClaimAgainstReceipts(candidateReceipts, claim, entry.clause.text, isBacked);
                 if (!match.matched) {
                   const unverified = match.unverifiedClaim ?? claim;
                   unmatchedClaims.push(unverified);

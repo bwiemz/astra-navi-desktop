@@ -214,6 +214,8 @@ export interface ExtractedCompletionClaim {
    * non-dry-run receipt (and exact count match when failure/pass counts are cited).
    */
   allowFailedExecution?: boolean;
+  /** True when a call that failed as a whole counts too: nothing beside the claim tells of success. */
+  allowFailedCall?: boolean;
 }
 
 export interface AssertionClause {

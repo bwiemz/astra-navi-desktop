@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { NOTHING_TO_ACT_ON_RE, TOOL_REPORTED_FAILURE_PATTERN } from "../toolFailureWords.ts";
+import { isFailedToolResult, NOTHING_TO_ACT_ON_RE } from "../toolFailureWords.ts";
 import type { TracedCall } from "../trace.ts";
 import { tellsWhatItDoes, wordsOfCall } from "./callWords.ts";
 import { PLAYERS, statesMeantBy } from "./deviceStates.ts";
@@ -89,10 +89,8 @@ export function verifyCommandPostCondition(
   };
 }
 
-const REPORTED_FAILURE_RE = new RegExp(
-  `^(?:${TOOL_REPORTED_FAILURE_PATTERN}|that failed:|error:|failed to\\b|could not\\b|permission denied|exit code [1-9])`,
-  "i",
-);
+/** What a connector read out is no word on the call: a log may begin with "Error:". */
+const READ_OUT_BY_A_CONNECTOR_RE = /^\[MCP [^\]\n]*\]\n/;
 
 const DRY_RUN_OUTPUT_RE =
   /^\s*(?:\[?dry[- ]?run\b|simulated\s+dry[- ]?run\b)|"dryRun"\s*:\s*true\b/i;
@@ -882,7 +880,8 @@ export function buildToolReceiptsFromCalls(
       assertions.push(...check.assertions);
       postConditionStatus = check.passed ? "verified" : "failed";
     } else if (call.outcome === "done") {
-      const resultFailed = REPORTED_FAILURE_RE.test(call.result.trim());
+      const readOut = evidence.actionKinds.includes("read_only") && READ_OUT_BY_A_CONNECTOR_RE.test(call.result);
+      const resultFailed = !readOut && isFailedToolResult(call.result);
       // `phone` never drafts, and its answer quotes the text he wanted sent.
       const draftOnly =
         evidence.isSendTool && call.tool !== "phone" && DRAFT_ONLY_OUTPUT_RE.test(call.result);

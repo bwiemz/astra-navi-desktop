@@ -1,12 +1,15 @@
 import { isHonestFailureOrNegation, isHypotheticalClause, normalizeTextForTruthChecks } from "./claimPatterns.ts";
 import { splitAssertionClauses } from "./clauseSplitter.ts";
-import { backsState, kindOfState, sameThing, statesSaidToHold, tellsNews, thingOf, thingsNamedIn, thingsShownBy } from "./deviceStates.ts";
+import { areOpposite, backsState, kindOfState, sameThing, statesSaidToHold, tellsNews, thingOf, thingsNamedIn, thingsShownBy } from "./deviceStates.ts";
+import type { UnsettledFailure } from "./receiptMatching.ts";
+import { tellsItWasSoBefore } from "./reports.ts";
 import type { VerifiedToolReceipt } from "./types.ts";
 
 /**
- * "Wi-Fi is off" says how things are. It says that she made it so when it follows "Done", tells
- * news ("is off now", "the song is skipped") or answers the wish for just that. Then it takes a
- * call that brought it about, or one that showed it to her.
+ * "Wi-Fi is off", "the sound is muted": she can know it only from a call that brought it about or
+ * showed it to her. Said in another way ("the music is off") it may be about anything, and takes
+ * such a call when it follows "Done", tells news ("is off now", "the song is skipped") or answers
+ * the wish for just that.
  */
 
 const DONE_WORDS = String.raw`(?:done|okay|ok|sure(?:\s+thing)?|alright|all\s+(?:set|done|right)|got\s+it|sorted|finished|no\s+problem|of\s+course|right\s+away|as\s+(?:you\s+)?(?:asked|wished)|here\s+you\s+go|there(?:\s+(?:you|we)\s+(?:go|are))?)`;
@@ -28,8 +31,36 @@ const ONLY_FOUND_SO_RE = /\b(?:playing|running|connected|disconnected)\b/i;
 /** "When the volume is at 80%, it can hurt": says how things are if they are so. */
 const ONLY_IF_SO_RE = /^\W*(?:when(?:ever)?|once|until|as\s+(?:long|soon)\s+as)\b/i;
 
+const ONLY_ON_A_DEVICE: ReadonlySet<string> = new Set([
+  "wi-fi",
+  "bluetooth",
+  "airplane mode",
+  "do not disturb",
+  "dark mode",
+  "night light",
+]);
+/** Many programs have some of their own, so any call that worked may have shown them. */
+const NOT_ONLY_HERE: ReadonlySet<string> = new Set(["notifications", "firewall"]);
+const SET_BY_SOMEBODY_RE =
+  /\b(?:(?:un-?)?(?:muted|paused)|silenced|(?<!\b(?:music|song|track|playback|sound|audio)\s)stopped|enabled|disabled|(?:turned|switched)\s+o(?:n|ff)|set\s+to|at\s+\d+)\b/i;
+/** "By default", "during takeoff": how it is in general, and not how it is here. */
+const IN_GENERAL_RE = /\b(?:by\s+default|during|(?:in|on|at|for)\s+(?:most|many|some|every|any|airplane|flight))\b/i;
+
+function tellsOfHisDevice(state: string, clause: string, somethingWorked: boolean): boolean {
+  const thing = thingOf(state);
+  if (IN_GENERAL_RE.test(clause)) return false;
+  if (ONLY_ON_A_DEVICE.has(thing)) return true;
+  if (NOT_ONLY_HERE.has(thing) && somethingWorked) return false;
+  return thing !== "brightness" && thing !== "mission" && !/\bplayer\b/i.test(clause) && SET_BY_SOMEBODY_RE.test(clause);
+}
+
 /** The states a sentence claims to have been brought about; `after` is the sentence before it. */
-function statesClaimedIn(sentence: string, after: string, wanted: readonly string[]): string[] {
+function statesClaimedIn(
+  sentence: string,
+  after: string,
+  wanted: readonly string[],
+  somethingWorked: boolean,
+): string[] {
   const opened = OPENS_WITH_DONE_RE.test(sentence) || ONLY_DONE_RE.test(after);
   return splitAssertionClauses(normalizeTextForTruthChecks(sentence)).flatMap(({ text, isQuestion }) => {
     if (isQuestion || isHypotheticalClause(text) || ONLY_IF_SO_RE.test(text) || isHonestFailureOrNegation(text)) return [];
@@ -37,7 +68,10 @@ function statesClaimedIn(sentence: string, after: string, wanted: readonly strin
     return statesSaidToHold(text).filter(
       (state) =>
         kindOfState(state) !== undefined &&
-        (state.endsWith(" skipped") || ((news || wanted.includes(thingOf(state))) && !ONLY_FOUND_SO_RE.test(text) && !/\bstill\b/i.test(text))),
+        (state.endsWith(" skipped") ||
+          ((news || wanted.includes(thingOf(state)) || tellsOfHisDevice(state, text, somethingWorked)) &&
+            !ONLY_FOUND_SO_RE.test(text) &&
+            !/\bstill\b/i.test(text))),
     );
   });
 }
@@ -112,9 +146,19 @@ export function unbackedStateIn(
   after: string,
   request: string,
   verified: readonly VerifiedToolReceipt[],
+  /** The changes that failed: how it was before, it is still, and "already so" where there was nothing to change. */
+  failed: readonly UnsettledFailure[],
 ): string | undefined {
-  return statesClaimedIn(sentence, after, wantsChanged(request)).find(
+  const wasSoBefore = tellsItWasSoBefore(normalizeTextForTruthChecks(sentence));
+  return statesClaimedIn(sentence, after, wantsChanged(request), verified.length > 0).find(
     (state) =>
+      !failed.some(({ receipt, states }) =>
+        states.some(
+          (meant) =>
+            (areOpposite(meant, state) && !LEVEL_VALUE_RE.test(meant) && !LEVEL_VALUE_RE.test(state)) ||
+            (receipt.nothingThere === true && wasSoBefore && backsState(meant, state)),
+        ),
+      ) &&
       !verified.some(
         (receipt) =>
           receipt.meantStates?.some((meant) => backsState(meant, state)) === true ||
