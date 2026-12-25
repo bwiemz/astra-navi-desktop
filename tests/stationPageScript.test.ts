@@ -4165,6 +4165,31 @@ describe("her words on the page", () => {
     expect(page.asked.some((asked) => /evil/.test(asked.path))).toBe(false);
   });
 
+  it("shows the real host whenever the address does not show it plainly", async () => {
+    const { words } = await reply(
+      [
+        "See https://example.org/a?b=1 and HTTPS://Example.org:443/c",
+        "",
+        "https://\u0430pple.com/id",
+        "",
+        "https://apple.com@evil.example/id",
+        "",
+        "[https://apple.com](https://evil.example/)",
+        "",
+        "[\u202egro.knab](https://evil.example/login) for the rest",
+      ].join("\n"),
+    );
+    expect(words.all("to").map((one) => one.textContent)).toEqual([
+      "(xn--pple-43d.com)",
+      "(evil.example)",
+      "(evil.example)",
+      "(evil.example)",
+    ]);
+    // Signs that turn the reading direction stay inside the link and never reach the host.
+    expect(words.all("to").some((one) => /[\u202a-\u202e\u2066-\u2069]/.test(one.textContent))).toBe(false);
+    expect(STATION_STYLE).toMatch(/\.rich a,\s*\.rich \.to \{\s*unicode-bidi: isolate;/);
+  });
+
   it("does not open a link in the app's window, which shows nothing but her page", async () => {
     const copied: string[] = [];
     const page = openPage({
@@ -4736,6 +4761,10 @@ describe("one line above the message box, and the sheets", () => {
     page.byId("sheet-close").click();
     await vi.advanceTimersByTimeAsync(1);
     expect(did).toEqual(["push", "push", "push", "back"]);
+  });
+
+  it("gives every line the height its text needs, however large the phone sets it", () => {
+    expect(STATION_STYLE).not.toMatch(/line-height:\s*[\d.]+px/);
   });
 
   it("greets by the name she uses, and says nothing in its place when there is none", async () => {

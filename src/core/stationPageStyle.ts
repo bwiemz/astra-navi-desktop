@@ -1091,10 +1091,11 @@ b {
   border-radius: var(--r-l);
   text-align: left;
 }
+/* A line between two rows that are there: none above the first one that is shown. */
 .rows > li + li {
   position: relative;
 }
-.rows > li + li::before {
+.rows > li:not([hidden]) ~ li::before {
   content: "";
   position: absolute;
   top: 0;
@@ -1257,7 +1258,7 @@ b {
 
 .track > li {
   position: relative;
-  padding: 0 0 14px 36px;
+  padding: 0 0 14px calc(1.5rem + 12px);
 }
 .track > li:last-child {
   padding-bottom: 0;
@@ -1265,8 +1266,8 @@ b {
 .track > li::before {
   content: "";
   position: absolute;
-  left: 11px;
-  top: 27px;
+  left: calc(0.75rem - 1px);
+  top: calc(1.5rem + 3px);
   bottom: 3px;
   width: 2px;
   border-radius: 1px;
@@ -1281,8 +1282,8 @@ b {
   top: 0;
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 1.5rem;
+  height: 1.5rem;
   border-radius: 50%;
   color: var(--ok);
 }
@@ -1303,7 +1304,7 @@ b {
 }
 .track b {
   display: block;
-  line-height: 24px;
+  line-height: 1.5;
 }
 .track .later b {
   color: var(--text-2);
@@ -1473,6 +1474,12 @@ b {
   padding-left: var(--s-3);
   border-left: 2px solid var(--line-strong);
   color: var(--text-2);
+}
+/* Signs in a link's words that turn the reading direction end with it, and never reach the
+   host that says where it leads. */
+.rich a,
+.rich .to {
+  unicode-bidi: isolate;
 }
 .rich .to {
   color: var(--text-3);

@@ -119,14 +119,14 @@ export const STATION_SCRIPT_RICH_TEXT = String.raw`  // ----- her words: only ev
     made.setAttribute("href", to.href);
     made.setAttribute("target", "_blank");
     made.setAttribute("rel", "noopener noreferrer");
-    if (words && words !== address) {
-      inlineInto(made, words, 5);
-      element.appendChild(made);
-      // Where it really leads: her words for it may say something else.
-      element.appendChild(piece("span", "to", " (" + to.host + ")"));
-    } else {
-      made.textContent = address;
-      element.appendChild(made);
+    var named = Boolean(words) && words !== address;
+    if (named) inlineInto(made, words, 5); else made.textContent = address;
+    element.appendChild(made);
+    // Where it really leads: her words for it may say something else, and so may an address
+    // with a name in front of an @ or with a letter that only looks like the usual one.
+    if (named || address.toLowerCase().indexOf(to.protocol + "//" + to.host) !== 0) {
+      element.appendChild(document.createTextNode(" "));
+      element.appendChild(piece("span", "to", "(" + to.host + ")"));
     }
     // The app's window opens nothing but her page.
     made.addEventListener("click", function (event) {
