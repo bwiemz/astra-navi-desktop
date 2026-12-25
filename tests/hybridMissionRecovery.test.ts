@@ -13,8 +13,10 @@ import {
   MissionInboxStore,
   toHybridRecoverySummary,
 } from "../src/core/missionInbox.ts";
+import { annotateRecoveryProposal } from "../src/core/station/approvalsAndInbox.ts";
 import { Station, type StationApprovalCard } from "../src/core/station.ts";
 import { FRESH_AUTH_MAX_AGE_MS } from "../src/core/stationAccount.ts";
+import type { HybridRecoveryProposal } from "../src/shared/missionInbox.ts";
 import { auditDataDir, textNeedles } from "./helpers/zpDataDir.ts";
 
 interface HttpReply {
@@ -370,6 +372,56 @@ describe("Phase 2 Hybrid Mission Recovery Proposals (MissionInboxStore + Station
     for (const tc of sensitiveCases) {
       expect(isPcOnlyRecoveryProposal(tc), JSON.stringify(tc)).toBe(true);
     }
+  });
+
+  it("tells the phone what another try would do, and lets no command be allowed there that may have been cut", () => {
+    const host = {
+      deps: {} as Parameters<typeof annotateRecoveryProposal>[0]["deps"],
+      knownPcOnlyApprovalIds: new Set<string>(),
+      knownPcOnlyRecoveryIds: new Set<string>(),
+    };
+    const proposal = (
+      command: string,
+      more: Partial<HybridRecoveryProposal> = {},
+    ): HybridRecoveryProposal => ({
+      proposalId: "rec_facts_01",
+      missionId: "m-facts",
+      taskId: "mission:m-facts",
+      stepNumber: 1,
+      totalSteps: 2,
+      failedStepTitle: "Tidy up",
+      failureReason: "It was in use",
+      proposedStepTitle: "Delete the old build",
+      proposedToolName: "run_command",
+      proposedCommandPreview: command,
+      recoveryAttempt: 1,
+      maxAttempts: 2,
+      sensitive: false,
+      pcOnly: false,
+      status: "pending",
+      createdAt: "2026-12-07T18:00:00Z",
+      ...more,
+    });
+    const short = annotateRecoveryProposal(host, proposal("rm -rf ./build"));
+    // The question is the checker's; what she calls the step is only what she says.
+    expect(short.facts?.title).not.toContain("Delete the old build");
+    expect(short.facts?.herWords).toBe("Delete the old build");
+    expect(short.facts?.exact.text).toBe("rm -rf ./build");
+    expect(short.facts?.undo.tone).not.toBe("ok");
+    expect(short.facts?.pcOnly).toBe(false);
+
+    // Exactly as long as what is kept of a command: the end may be missing.
+    const cut = annotateRecoveryProposal(host, proposal(`echo ${"a".repeat(495)}`));
+    expect(cut.proposedCommandPreview).toHaveLength(500);
+    expect(cut.facts?.pcOnly).toBe(true);
+    expect(cut.facts?.pcOnlyReason).toContain("too long to be shown whole");
+    expect(annotateRecoveryProposal(host, proposal(`echo ${"a".repeat(494)}`)).facts?.pcOnly).toBe(
+      false,
+    );
+
+    const kept = annotateRecoveryProposal(host, proposal("npm test", { sensitive: true }));
+    expect(kept.pcOnly).toBe(true);
+    expect(kept.facts?.pcOnly).toBe(true);
   });
 
   it("enforces <=5m fresh biometric step-up, 403 pc-only-approval (decide_recovery & decide), Bearer-only minimal summary, and household member isolation over live HTTPS/SSE", async () => {
