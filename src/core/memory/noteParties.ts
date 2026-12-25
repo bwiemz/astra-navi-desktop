@@ -79,7 +79,7 @@ const ROLE_WORDS =
   "child - children kids|stepchild m stepson|stepchild f stepdaughter|" +
   "sibling f sister|sibling m brother|sibling - sibling|sibling f sisters|sibling m brothers|" +
   "sibling - siblings|aunt - aunt|uncle - uncle|cousin - cousin|cousin - cousins|niece - niece|" +
-  "nephew - nephew|friend - friend|friend - friends|boss - boss manager|" +
+  "nephew - nephew|friend - friend|friend - friends|boss - boss manager director supervisor|" +
   "colleague - colleague coworker co-worker teammate|colleague - colleagues coworkers teammates|" +
   "assistant - assistant|client - client|neighbour - neighbour neighbor|" +
   "neighbour - neighbours neighbors|flatmate - flatmate roommate housemate|" +

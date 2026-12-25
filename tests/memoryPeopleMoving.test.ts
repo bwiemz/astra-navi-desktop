@@ -1222,6 +1222,7 @@ describe("remember, when it is not told which note is corrected", () => {
       "Actually the MRI is on Thursday, and the CT too",
       "Captain's MRI is on Thursday",
     ],
+    ["Captain's manager is Kim", "Actually Kim is the director", "Captain's director is Kim"],
   ])("puts the correction in the place of: %s", async (older, said, text) => {
     expect((await setsAside("fact", older, said, text)).gone).toBe(true);
   });
