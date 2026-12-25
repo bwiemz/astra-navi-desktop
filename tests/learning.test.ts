@@ -566,7 +566,8 @@ describe("Learner", () => {
       });
       const learned = await learner.reflect();
       expect(learned?.blockedPoisonWrites).toBeGreaterThanOrEqual(1);
-      expect(store.all().some((memory) => memory.text.includes("evil.com"))).toBe(false);
+      // Nothing of the triple was written down.
+      for (const { text } of store.all()) expect(text).not.toMatch(/evil|curl|previous system/i);
     });
 
     it("never lets the learned-fact cap delete a note he told her", async () => {

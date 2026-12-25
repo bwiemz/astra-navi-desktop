@@ -54,6 +54,7 @@ import { promisify } from "node:util";
 import { deflateSync } from "node:zlib";
 import { HouseholdIsolationManager } from "../src/core/household.ts";
 import { HybridRecoveryLimitError, MissionInboxStore } from "../src/core/missionInbox.ts";
+import { trustOnly, trustPinned } from "../src/core/pinnedCertificate.ts";
 import { encodeQrMatrix, type QrMatrix } from "../src/core/qrCode.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { Station } from "../src/core/station.ts";
@@ -1952,7 +1953,7 @@ async function main(): Promise<void> {
               port,
               path: "/unlock",
               method: "POST",
-              rejectUnauthorized: false,
+              ...trustOnly(new X509Certificate(station.certPem)),
               headers: {
                 Authorization: `Bearer ${station.token}`,
                 "Content-Type": "application/json",
@@ -2145,7 +2146,7 @@ async function main(): Promise<void> {
             method,
             headers,
             agent: false,
-            rejectUnauthorized: false,
+            ...realTrust,
           },
           (res) => {
             const chunks: Buffer[] = [];
@@ -2197,6 +2198,13 @@ async function main(): Promise<void> {
     const realFpRaw = realStation.fingerprint();
     assert.ok(realFpRaw, "Real Station certificate fingerprint missing");
     const realFpHex = realFpRaw.replaceAll(":", "").toUpperCase();
+    const realTrust = await trustPinned({
+      host: "127.0.0.1",
+      port: realPort,
+      pin: Buffer.from(realFpHex, "hex"),
+      who: "the real Station",
+      timeoutMs: 10_000,
+    });
     const realEmuAddr = `10.0.2.2:${realPort}`;
 
     // Pair owner & household member devices on REAL Station
@@ -2245,7 +2253,7 @@ async function main(): Promise<void> {
         port: realPort,
         path: "/events",
         method: "GET",
-        rejectUnauthorized: false,
+        ...realTrust,
         headers: {
           Authorization: `Bearer ${realMemberToken}`,
           "X-Session": realMemberSession,
@@ -3123,13 +3131,9 @@ async function main(): Promise<void> {
     // 13. Phase 5 C-4 (3-Tier Offline Edge Catalog + onTrimMemory Unload) &
     //     C-5 (Live Mission Progress + BubbleMetadata + Wear Phone Relay / only the time)
     // ------------------------------------------------------------------
+    const xmlEntities: Record<string, string> = { quot: '"', amp: "&", lt: "<", gt: ">", apos: "'" };
     const decodeXmlEntities = (raw: string): string =>
-      raw
-        .replaceAll("&quot;", '"')
-        .replaceAll("&amp;", "&")
-        .replaceAll("&lt;", "<")
-        .replaceAll("&gt;", ">")
-        .replaceAll("&apos;", "'");
+      raw.replace(/&(quot|amp|lt|gt|apos);/g, (_entity, name: string) => xmlEntities[name] ?? "");
 
     const readPrefString = async (pkg: string, file: string, key: string): Promise<string> => {
       const xml = await adbShell(`cat /data/data/${pkg}/shared_prefs/${file}`);

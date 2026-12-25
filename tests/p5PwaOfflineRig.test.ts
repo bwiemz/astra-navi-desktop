@@ -604,7 +604,10 @@ describe("Phase 5 C-6: Station PWA MIT 2D rig canvas compositing, procedural fal
   }) {
     const html = stationPage("nonce-test-123456");
     const win = new Window();
-    win.document.write(html.replace(/<script[\s\S]*?<\/script>/g, ""));
+    // The page without its script, which is run below with stand-ins for what it asks for.
+    const page = new win.DOMParser().parseFromString(html, "text/html");
+    for (const script of page.querySelectorAll("script")) script.remove();
+    win.document.write(`<!doctype html>${page.documentElement.outerHTML}`);
     const doc = win.document;
 
     const drawnSrcs: string[] = [];

@@ -4,6 +4,7 @@ import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { connect as tlsConnect } from "node:tls";
+import { Window } from "happy-dom";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   isAllowedClient,
@@ -527,13 +528,19 @@ describe("the page", () => {
   });
 
   it("keeps its markup free of what the policy would refuse: handlers and styles on elements", () => {
-    const markup = stationPage("abc")
-      .replace(/<style[\s\S]*?<\/style>/, "")
-      .replace(/<script[\s\S]*?<\/script>/, "");
-    expect(markup).toContain("<body");
-    expect(markup).not.toMatch(/\son[a-z]+\s*=/i);
-    expect(markup).not.toMatch(/\sstyle\s*=/i);
-    expect(markup).not.toMatch(/javascript:/i);
+    const { DOMParser } = new Window();
+    const page = new DOMParser().parseFromString(stationPage("abc"), "text/html");
+    const elements = [...page.querySelectorAll("*")];
+    expect(elements.length).toBeGreaterThan(100);
+    expect(page.querySelectorAll("script")).toHaveLength(1);
+    expect(page.querySelectorAll("style")).toHaveLength(1);
+    for (const element of elements) {
+      for (const name of element.getAttributeNames()) {
+        const written = `<${element.tagName} ${name}="${element.getAttribute(name) ?? ""}">`;
+        expect(written).not.toMatch(/^<\S+ (?:on|style=)/i);
+        expect(written).not.toMatch(/javascript:/i);
+      }
+    }
   });
 
   it("keeps the notice one tap away on every view, in full, and says there that it is a local-first AI companion", () => {

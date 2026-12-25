@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { Window } from "happy-dom";
 import { describe, expect, it } from "vitest";
 import { sanitizeExternalOpenUrl } from "../src/main/windowSecurity.ts";
 import { linkHost, renderMarkdown } from "../src/renderer/src/markdown.ts";
@@ -11,6 +12,15 @@ const codeBox = (label: string, code: string): string =>
   `<pre><code>${code.replace(/.*\n|.+$|^$/g, '<span class="line">$&</span>')}</code></pre></div>`;
 /** A word of code in which a line may not end. */
 const word = (written: string): string => `<span class="word">${written}</span>`;
+
+const { document } = new Window();
+/** The HTML read as a browser reads it: elements taken for elements, `&lt;` for a character. */
+function read(html: string) {
+  const box = document.createElement("div");
+  box.innerHTML = html;
+  return box;
+}
+const wordsOf = (html: string): string => read(html).textContent;
 
 describe("renderMarkdown", () => {
   it("escapes markup in the assistant's text", () => {
@@ -262,11 +272,7 @@ describe("renderMarkdown", () => {
   });
 
   it("keeps every backslash of a path, and leaves out those that only guard a mark", () => {
-    const shown = (text: string): string =>
-      renderMarkdown(text)
-        .replace(/<[^>]*>/g, "")
-        .replace(/&#(\d+);/g, (_entity, code: string) => String.fromCharCode(Number(code)))
-        .replaceAll("&quot;", '"');
+    const shown = (text: string): string => wordsOf(renderMarkdown(text));
     for (const path of [
       "Delete C:\\Temp\\*.log and C:\\Users\\me\\_old\\[x]",
       "\\\\server\\share\\_new",
@@ -341,12 +347,7 @@ describe("renderMarkdown", () => {
     expect(
       [...inside.matchAll(/<span class="word">(.*?)<\/span>/g)].map((found) => found[1]),
     ).toEqual(["--exclude", "a-b", "-r", "https://a.example/?q=1"]);
-    expect(
-      inside
-        .replace(/<[^>]*>/g, "")
-        .replaceAll("&#39;", "'")
-        .replaceAll("&quot;", '"'),
-    ).toBe(code);
+    expect(wordsOf(inside)).toBe(code);
   });
 
   it("keeps an option whole in a sentence too, and lets a word too long for a line go on", () => {
@@ -359,13 +360,7 @@ describe("renderMarkdown", () => {
           long && largeText ? dash : dash.replace(/[-?]/g, "\u2011"),
         )
         .split(/(?<=[-?])(?=[^\s?-])/);
-    const letters = (code: string): string =>
-      inside(code)
-        .replace(/<[^>]*>/g, "")
-        .replaceAll("&#39;", "'")
-        .replaceAll("&quot;", '"')
-        .replaceAll("&lt;", "<")
-        .replaceAll("&amp;", "&");
+    const letters = (code: string): string => wordsOf(inside(code));
 
     for (const code of ["tar --exclude='*.raw' -x a-b plain", "what?-now x?'y'", "--b-c-d-e-f-g-h-i-j-k"]) {
       expect(pieces(code, true)).toHaveLength(1);
@@ -499,7 +494,7 @@ describe("renderMarkdown", () => {
       const html = renderMarkdown(text);
       expect(html, text).toContain(`data-href="${x}" title="${x}"`);
       // Nothing of the sentence is lost.
-      expect(html.replace(/<[^>]*>/g, ""), text).toBe(text.replaceAll("*", ""));
+      expect(wordsOf(html), text).toBe(text.replaceAll("*", ""));
     }
     // Marks that belong to an address, or to a name in it, stay.
     for (const address of [
@@ -582,12 +577,21 @@ describe("renderMarkdown", () => {
         "**<b>** _<i>_ `<s>` ~~<u>~~ [<a>](https://e.example/<x>)",
       ].join("\n"),
     );
-    const tags = new Set([...html.matchAll(/<\/?([a-z0-9]+)/g)].map((found) => found[1]));
     const own =
       "p h3 h4 ul ol li a bdi span strong em del code pre blockquote div button table thead tbody tr th td br hr";
-    for (const tag of tags) expect(own.split(" ")).toContain(tag);
-    expect(html.replace(/<[^>]*>/g, "")).not.toMatch(/[<>]/);
-    expect(html).not.toMatch(/<[^>]*\s(?:on\w+|style|src)=/);
+    // As a browser reads it: her own elements, and no attribute that runs, draws or fetches.
+    const elements = [...read(html).querySelectorAll("*")];
+    expect(elements.length).toBeGreaterThan(10);
+    for (const element of elements) {
+      expect(own.split(" ")).toContain(element.tagName.toLowerCase());
+      for (const name of element.getAttributeNames()) {
+        expect(name, element.outerHTML).not.toMatch(/^(?:on|style$|src)/i);
+      }
+    }
+    // And as it is written: what is not a whole tag of hers holds neither "<" nor ">".
+    const between = html.split(/<\/?[a-z][a-z0-9]*(?: [a-z-]+(?:="[^"<>]*")?)*>/);
+    expect(between.length).toBeGreaterThan(20);
+    for (const words of between) expect(words).not.toMatch(/[<>]/);
   });
 
   it("takes no long time over text made to be slow", () => {

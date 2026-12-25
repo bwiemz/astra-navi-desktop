@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
+import { escapeRegExp } from "../src/core/missionPaths.ts";
 import {
   computeReachability,
   isTypeOnlyModule,
@@ -218,11 +219,11 @@ describe("architecture ceilings checked alongside the module graph", () => {
       ).toBe(true);
       expect(existsSync(join(outDir, "preload", "chunks"))).toBe(false);
       const heavyStatic = new RegExp(
-        String.raw`^(?:import\s[^;]*?\bfrom\s*|import\s*|export\s[^;]*?\bfrom\s*)["'](?:${HEAVY_RUNTIMES.map((h) => h.replace(/[/.]/g, "\\$&")).join("|")})(?:/[^"']*)?["']`,
+        String.raw`^(?:import\s[^;]*?\bfrom\s*|import\s*|export\s[^;]*?\bfrom\s*)["'](?:${HEAVY_RUNTIMES.map(escapeRegExp).join("|")})(?:/[^"']*)?["']`,
         "m",
       );
       const heavyRequire = new RegExp(
-        String.raw`^(?:const|let|var)\s[^;]*=\s*require\(\s*["'](?:${HEAVY_RUNTIMES.map((h) => h.replace(/[/.]/g, "\\$&")).join("|")})(?:/[^"']*)?["']\s*\)`,
+        String.raw`^(?:const|let|var)\s[^;]*=\s*require\(\s*["'](?:${HEAVY_RUNTIMES.map(escapeRegExp).join("|")})(?:/[^"']*)?["']\s*\)`,
         "m",
       );
       const bundles = [
