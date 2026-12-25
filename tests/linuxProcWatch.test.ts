@@ -2,10 +2,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import type { OsProcessEvent } from "../src/core/gameWatch.ts";
+import { OS_PROCESS_LOCKOUT_BUDGET_MS, type OsProcessEvent } from "../src/core/gameWatch.ts";
 import { DEFAULT_LINUX_PROC_SCAN_MS, LinuxProcRapidWatcher } from "../src/core/linuxProcWatch.ts";
 
 const LOOKS_PER_SECOND = 1_000 / DEFAULT_LINUX_PROC_SCAN_MS;
+/** With one to spare: a look falls due up to one interval after the change. */
+const LOOKS_WITHIN_BUDGET = OS_PROCESS_LOCKOUT_BUDGET_MS / DEFAULT_LINUX_PROC_SCAN_MS - 1;
 
 /** A `/proc` of our own, with a clock that only moves when the test looks. */
 class FakeProc {
@@ -119,11 +121,11 @@ describe("the Linux process look", () => {
     expect(proc.events).toEqual(["spawn 10 cs2", "spawn 1 dayz"]);
   });
 
-  it("sees an old process become a protected program within a second when it starts nothing", () => {
+  it("sees an old process become a protected program within the lockout budget when it starts nothing", () => {
     proc.start();
     proc.looks(10 * LOOKS_PER_SECOND);
     proc.rename(10, "cs2");
-    proc.looks(LOOKS_PER_SECOND);
+    proc.looks(LOOKS_WITHIN_BUDGET);
     expect(proc.events).toEqual(["spawn 10 cs2"]);
     proc.rename(10, "bash");
     proc.looks(1);
@@ -173,13 +175,35 @@ describe("the Linux process look", () => {
     expect(proc.events).toEqual(["spawn 11 cs2"]);
   });
 
-  it("reads next to nothing while nothing starts", () => {
+  it("keeps to the lockout budget whatever the number of the process", () => {
+    const old = [11, 12, 13, 14, 15];
+    for (const pid of old) proc.task(pid, "bash");
+    proc.start();
+    proc.looks(10 * LOOKS_PER_SECOND);
+    for (const pid of old) proc.rename(pid, "cs2");
+    proc.looks(LOOKS_WITHIN_BUDGET);
+    expect(proc.events.toSorted()).toEqual(old.map((pid) => `spawn ${pid} cs2`));
+  });
+
+  it("keeps to the lockout budget at a slower pace of looking", () => {
+    const slow = new LinuxProcRapidWatcher({ procRoot: proc.root, scanIntervalMs: 125 });
+    const seen: string[] = [];
+    slow.start((event) => seen.push(`${event.kind} ${event.pid}`));
+    clearInterval((slow as unknown as { timer: NodeJS.Timeout }).timer);
+    for (let look = 0; look < 80; look += 1) slow.scanOnce();
+    proc.rename(10, "cs2");
+    slow.scanOnce();
+    expect(seen).toEqual(["spawn 10"]);
+    slow.stop();
+  });
+
+  it("reads each program five times a second while nothing starts", () => {
     for (let pid = 100; pid < 160; pid += 1) proc.task(pid, `app${pid}`);
     proc.start();
     proc.looks(10 * LOOKS_PER_SECOND + 1);
     const reads = countReads(proc.watcher, () => proc.looks(LOOKS_PER_SECOND));
-    // One sweep of the 62 programs a second, and never the kernel's own threads.
-    expect(reads).toBe(62);
+    // The 62 programs, a quarter of them at each look, and never the kernel's own threads.
+    expect(reads).toBe(62 * 5);
   });
 
   it("lists every process at every look where the counter is not there or does not tell the truth", () => {
