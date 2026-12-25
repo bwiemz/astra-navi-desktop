@@ -594,7 +594,8 @@ function findPerson(words: readonly NoteWord[]): FoundPerson | null {
   if (!first.word.endsWith("'s") && !isVerbLike(second?.raw)) return null;
   if (roleAt(0)) return { person: { role: roleAt(0), name: null, of: null }, until: 1 };
   // "Zed is Captain's editor now" opens with a thing of his, not with another person.
-  const name = words.some(({ user }) => user) ? null : nameAt(0);
+  const ofHim = words.some(({ word, user }) => user && word.endsWith("'s"));
+  const name = ofHim ? null : nameAt(0);
   if (name === null) return null;
   const relative = first.word.endsWith("'s") ? roleAt(1) : null;
   if (!relative) return { person: { role: null, name, of: null }, until: 1 };
@@ -851,9 +852,4 @@ export function withRolesOf(a: string, b: string): string {
     if (!role) return raw;
     return inA.find((one) => compareRoles(one.role, role) !== "different")?.word ?? raw;
   });
-}
-
-/** True when two notes plainly open with different people, so neither can correct the other. */
-export function aboutSomeoneElse(a: string, b: string, addressTerms: readonly string[]): boolean {
-  return compareOpenings(a, b, addressTerms) === "someone else";
 }

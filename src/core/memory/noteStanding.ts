@@ -168,7 +168,8 @@ export interface OwnerMessage {
 }
 
 /** "Also, ..." only goes on to something else, so it needs a word before it. */
-const ADDS_TO_IT = /(?<=[\p{L}\p{N}]['’]?\p{L}{0,2}\s)also\b|\b(?:too|as\s+well)\s*(?:[.,;!?]|$)/iu;
+const ADDS_TO_IT =
+  /(?<=[\p{L}\p{N}]['’]?\p{L}{0,2}\s)also\b|\b(?:(?:too|as\s+well)\s*(?:[.,;!?]|$)|as\s+well\s+as\b)/iu;
 const NOT_ONLY = /(?:\bnot|n['’]t)\s+(?:only|just|merely)\b/iu;
 /** "I prefer coffee, my wife does too" adds nothing to what he prefers; "I do, too" is one. */
 const PART_OF_A_SENTENCE = /[,;](?!\s*(?:too|also|as\s+well)\b)|\sand\s/iu;
@@ -207,14 +208,17 @@ export function readOwnerMessage(said: string): OwnerMessage {
   return { denials, deniedOf: deniedOf.slice(0, DENIALS_READ), additions };
 }
 
-const NUMBER_WORDS = wordSet(
+const NUMBERS =
   "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen " +
-    "fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty " +
-    "ninety hundred thousand once twice half",
-);
+  "fifteen sixteen seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty " +
+  "ninety hundred thousand once twice half";
+/** As he writes them and as `contentWords` does. */
+const NUMBER_WORDS: ReadonlySet<string> = new Set([...wordSet(NUMBERS), ...contentWords(NUMBERS)]);
 const isTimeWord = (word: string): boolean => TIME_WORDS.has(word) || TIME_WORDS.has(`${word}s`);
 const isAmount = (word: string): boolean =>
   /\d/.test(word) || NUMBER_WORDS.has(word) || isTimeWord(word) || /^[ap]m$/.test(word);
+/** A day, a month or a year, on each of which he can do the same. */
+const isDate = (word: string): boolean => isTimeWord(word) || /^(?:19|20)\d\d$/.test(word);
 
 /** Verbs that only say someone has, uses or does a thing, or no longer: "drives", "sold". */
 const ENDING =
@@ -377,6 +381,21 @@ function areOfHim(texts: readonly string[], addressTerms: readonly string[]): bo
   });
 }
 
+/** True for "Kim lent him a drill" and "Jo lent him a drill": each opens with another name. */
+function openWithTwo(oldText: string, newText: string, addressTerms: readonly string[]): boolean {
+  const [older, newer] = [oldText, newText].map((text) =>
+    [...contentWords(wordsOf(text)[0] ?? "", addressTerms)].join(" "),
+  );
+  return Boolean(older) && Boolean(newer) && older !== newer;
+}
+
+/** True when both tell that he does the same: "likes Muse" and "likes Blur". */
+function doesAlso(oldText: string, newText: string, addressTerms: readonly string[]): boolean {
+  const [older] = tellingInOrder(oldText, addressTerms);
+  const [newer] = tellingInOrder(newText, addressTerms);
+  return older !== undefined && older === newer && areOfHim([oldText, newText], addressTerms);
+}
+
 /**
  * True when two notes that share nothing but a name say the same but for one word or an amount:
  * "Captain has 16 GB of RAM" and "... 32 GB of RAM", "bought a BMW" and "leased a BMW". Not so
@@ -466,6 +485,22 @@ function namesTheWrongOne(
   );
 }
 
+/**
+ * True when two notes plainly are about different people, or about several and one of them, and
+ * he does not name the older one's as the wrong one.
+ */
+export function isAboutAnother(
+  oldText: string,
+  newText: string,
+  addressTerms: readonly string[],
+  said: OwnerMessage,
+): boolean {
+  return (
+    compareOpenings(oldText, newText, addressTerms) === "someone else" &&
+    !namesTheWrongOne(oldText, newText, addressTerms, said)
+  );
+}
+
 const NOTHING_SAID: OwnerMessage = { denials: [], deniedOf: [], additions: [] };
 const UNRELATED: NoteStanding = {
   someoneElse: false,
@@ -544,8 +579,14 @@ export function standingOf(
     (isAddition &&
       (isAnotherThing ||
         openings === "renamed" ||
-        // "I like Blur too", but he has one age.
-        (!onlyNew.some(isAmount) && areOfHim([oldText, inOldWords], addressTerms)))) ||
+        openWithTwo(oldText, inOldWords, addressTerms) ||
+        // "I also hate Muse" and "I also don't like Muse" add nothing, and he has one age. "Also
+        // on Friday, not on Monday" says itself what was wrong.
+        (!denies &&
+          !saysWhatWasWrong &&
+          onlyNew.length > 0 &&
+          onlyNew.every((word) => !isAmount(word) || isDate(word)) &&
+          doesAlso(oldText, inOldWords, addressTerms)))) ||
     areTwoOfAKind(older, newer, oldWords, newWords, wrong) ||
     (denies &&
       (onAnotherOccasion(oldText, newText) ||

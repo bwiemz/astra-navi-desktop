@@ -7,7 +7,7 @@ import { buildTurnNotesHelper } from "../src/core/brain/brainPromptAssembly.ts";
 import type { Embedder } from "../src/core/embedder.ts";
 import { extractImplicitCorrectionTriple } from "../src/core/learner.ts";
 import { MemoryStore, type Memory } from "../src/core/memory.ts";
-import { aboutSomeoneElse } from "../src/core/memory/noteParties.ts";
+import { compareOpenings } from "../src/core/memory/noteParties.ts";
 import { buildMemorySnapshot } from "../src/core/memory/recall.ts";
 import { describeNoteAge, noteSuccession } from "../src/core/memory/noteSuccession.ts";
 import { TOOLS } from "../src/core/permissions.ts";
@@ -1333,6 +1333,24 @@ describe("remember, when it is not told which note is corrected", () => {
     ],
     ["Captain hates Mondays", "Actually I love Mondays", "Captain loves Mondays"],
     ["Captain subscribed to Spotify", "Actually I cancelled Spotify", "Captain cancelled Spotify"],
+    // "Also" goes with the denial, and adds nothing to the older note.
+    ["Captain eats meat", "I also don't eat meat anymore", "Captain does not eat meat anymore"],
+    ["Captain takes Aspirin", "I also stopped taking Aspirin", "Captain stopped taking Aspirin"],
+    ["Captain likes coffee", "Actually I also hate coffee", "Captain hates coffee"],
+    ["Captain has two cats", "I also have three cats, not two", "Captain has three cats"],
+    [
+      "Captain is allergic to nuts",
+      "I'm also not allergic to nuts",
+      "Captain is not allergic to nuts",
+    ],
+    [
+      "Captain has yoga on Monday",
+      "I also have yoga on Thursday, not on Monday",
+      "Captain has yoga on Thursday",
+    ],
+    ["Captain wakes up at 6", "Actually I also wake up at 7", "Captain wakes up at 7"],
+    ["Ruth owes Captain 20 EUR", "Actually Ruth owes me 30 EUR", "Ruth owes Captain 30 EUR"],
+    ["Ruth owes Captain 20 EUR", "Omar owes me 20 EUR, not Ruth", "Omar owes Captain 20 EUR"],
     // "Too" stands with someone else, or in another sentence.
     ["Captain prefers tea", "Actually I prefer coffee, my wife does too", "Captain prefers coffee"],
     [
@@ -1502,6 +1520,7 @@ describe("remember, when it is not told which note is corrected", () => {
     ],
     ["Jo lives in Bern", "Actually Kim lives in Bern as well", "Kim lives in Bern"],
     ["Tom drives a BMW", "Actually Ben also drives a BMW", "Ben drives a BMW"],
+    ["Kim lent Captain a drill", "Actually Jo lent me a drill as well", "Jo lent Captain a drill"],
     ["Rex is a Beagle", "Actually not only Rex, Max is a Beagle too", "Max is a Beagle"],
     [
       "Captain is allergic to nuts",
@@ -1520,6 +1539,21 @@ describe("remember, when it is not told which note is corrected", () => {
       "Captain visited Kyoto in 2019",
     ],
     ["Captain drinks tea", "Actually I drink coffee as well", "Captain drinks coffee"],
+    [
+      "Captain visited Rome in 2019",
+      "Actually I visited Rome in 2022 as well",
+      "Captain visited Rome in 2022",
+    ],
+    [
+      "Captain plays tennis on Mondays",
+      "Actually I also play tennis on Fridays",
+      "Captain plays tennis on Fridays",
+    ],
+    [
+      "Captain's sister eats fish",
+      "Actually my brother eats fish as well as my sister",
+      "Captain's brother eats fish",
+    ],
     // Whom he names as the wrong one is not whom the older note is about, or not in this matter.
     [
       "Captain's sister lives in Bern",
@@ -1590,6 +1624,7 @@ describe("remember, when it is not told which note is corrected", () => {
       "Captain's brother has three BMWs",
     ],
     ["Captain has 2 Kindles", "Actually the office has 5 Kindles", "The office has 5 Kindles"],
+    ["Ruth owes Captain 10 EUR", "Actually Omar owes me 20 EUR", "Omar owes Captain 20 EUR"],
   ])("leaves the note he did not correct: %s", async (older, said, text) => {
     const { gone, answer } = await setsAside("fact", older, said, text);
     expect(gone).toBe(false);
@@ -1633,33 +1668,41 @@ describe("remember, when it is not told which note is corrected", () => {
     expect(answer).not.toContain("If this corrects it");
   });
 
+  it("asks about the note he names as wrong when her words are not plainly his", async () => {
+    const older = "Captain's husband speaks Greek";
+    const hint = "If this corrects it";
+    const named = "Actually I speak Greek, not my husband";
+    const { gone, answer } = await setsAside("fact", older, named, "Captain speaks Greek");
+    expect(gone).toBe(false);
+    expect(answer).toContain(hint);
+    const other = "Actually I speak Greek, not my boss";
+    expect((await setsAside("fact", older, other, "Captain speaks Greek")).answer).not.toContain(
+      hint,
+    );
+  });
+
   it("tells who a note opens with", () => {
-    const names = ["Captain"];
-    expect(aboutSomeoneElse("Captain lives in Oslo", "Captain's best friend Jo moved", names)).toBe(
+    const aboutSomeoneElse = (...[a, b]: [string, string]): boolean =>
+      compareOpenings(a, b, ["Captain"]) === "someone else";
+    expect(aboutSomeoneElse("Captain lives in Oslo", "Captain's best friend Jo moved")).toBe(true);
+    expect(aboutSomeoneElse("Captain lives in Oslo", "Jo moved to Oslo")).toBe(true);
+    expect(
+      aboutSomeoneElse("Captain's brother is a vet", "Captain's brother's wife is a vet"),
+    ).toBe(true);
+    expect(
+      aboutSomeoneElse("Captain has a sister named Mia", "Captain's sister is named Mira"),
+    ).toBe(false);
+    expect(aboutSomeoneElse("Captain's laptop is a Dell", "Captain sold the laptop")).toBe(false);
+    expect(aboutSomeoneElse("Captain's editor is VS Code", "Zed is Captain's editor now")).toBe(
+      false,
+    );
+    expect(aboutSomeoneElse("Captain's dog is called Rex", "Captain's cat is called Rex")).toBe(
+      false,
+    );
+    expect(aboutSomeoneElse("Captain's dog is called Rex", "Captain's cat hates the vet")).toBe(
       true,
     );
-    expect(aboutSomeoneElse("Captain lives in Oslo", "Jo moved to Oslo", names)).toBe(true);
-    expect(
-      aboutSomeoneElse("Captain's brother is a vet", "Captain's brother's wife is a vet", names),
-    ).toBe(true);
-    expect(
-      aboutSomeoneElse("Captain has a sister named Mia", "Captain's sister is named Mira", names),
-    ).toBe(false);
-    expect(aboutSomeoneElse("Captain's laptop is a Dell", "Captain sold the laptop", names)).toBe(
-      false,
-    );
-    expect(
-      aboutSomeoneElse("Captain's editor is VS Code", "Zed is Captain's editor now", names),
-    ).toBe(false);
-    expect(
-      aboutSomeoneElse("Captain's dog is called Rex", "Captain's cat is called Rex", names),
-    ).toBe(false);
-    expect(
-      aboutSomeoneElse("Captain's dog is called Rex", "Captain's cat hates the vet", names),
-    ).toBe(true);
-    expect(aboutSomeoneElse("艦長は東京に住んでいる", "Captain's friend Jo moved", names)).toBe(
-      false,
-    );
+    expect(aboutSomeoneElse("艦長は東京に住んでいる", "Captain's friend Jo moved")).toBe(false);
   });
 });
 

@@ -27,7 +27,7 @@ import {
   ownerReferencesOldNoteCrossScript,
   RELATED_MEANING,
 } from "../memoryProvenance.ts";
-import { readOwnerMessage, standingOf } from "../memory/noteStanding.ts";
+import { isAboutAnother, readOwnerMessage, standingOf } from "../memory/noteStanding.ts";
 import { describeNoteAge } from "../memory/noteSuccession.ts";
 import { isHistoricalMemoryQuery, namesPast } from "../memory/pastQuestion.ts";
 import { mayDisagree } from "../polarity.ts";
@@ -398,7 +398,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             const seenCandIds = new Set<string>();
             const supersedeCandidates: Memory[] = [];
             const isAboutSomeoneElse = (m: Memory): boolean =>
-              standingOf(m.text, cleanInput.text, addressTerms, ownerMessage).someoneElse;
+              isAboutAnother(m.text, cleanInput.text, addressTerms, ownerMessage);
             for (const entry of closestTop) {
               if (entry.memory.kind === cleanInput.kind && !seenCandIds.has(entry.memory.id)) {
                 seenCandIds.add(entry.memory.id);
@@ -486,7 +486,9 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             }
           }
 
-          const near = offMachine ? null : nearNote(host, cleanInput, closest, addressTerms);
+          const near = offMachine
+            ? null
+            : nearNote(host, cleanInput, closest, addressTerms, ownerMessage);
           const { memory, merged } = await host.memory.save(note);
           const plain = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
           const saved =
