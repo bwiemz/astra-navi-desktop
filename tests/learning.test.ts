@@ -407,6 +407,39 @@ describe("Learner", () => {
     expect(store.all()).toHaveLength(0);
   });
 
+  it("stops, and keeps the journal, when it is settled while the recall model still loads", async () => {
+    let loaded: () => void = () => undefined;
+    let loading: Promise<void> | undefined;
+    const { learner } = makeLearner(() => {
+      loading ??= new Promise<void>((resolve) => {
+        loaded = resolve;
+      });
+      return Promise.resolve("TOPIC: Unreal night lighting\n- Levels look flat");
+    });
+    learner.record(LIGHTING);
+    const embed = embedder.embed.bind(embedder);
+    const comparing = new Promise<void>((resolve) => {
+      embedder.embed = async (texts) => {
+        if (loading) resolve();
+        await loading;
+        return embed(texts);
+      };
+    });
+    const reflecting = learner.reflect();
+    await comparing;
+    await learner.settle();
+    expect(await reflecting).toBeNull();
+    expect(learner.waiting).toBe(1);
+    expect(store.all()).toHaveLength(0);
+
+    // Once it is loaded, the same journal is written up.
+    loaded();
+    expect((await learner.reflect())?.topics.map((memory) => memory.text)).toEqual([
+      "Unreal night lighting",
+    ]);
+    expect(learner.waiting).toBe(0);
+  });
+
   it("does not bother the model with a greeting", async () => {
     const { learner, asked } = makeLearner("NOTHING");
     learner.record(turn("hi"));

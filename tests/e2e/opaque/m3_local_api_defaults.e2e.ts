@@ -13,6 +13,7 @@ import {
   httpRequestRaw,
   openSseClient,
 } from "./helpers/networkDrivers.ts";
+import { settingsPageMarkup } from "../helpers/settingsPageMarkup.ts";
 
 interface LocalApiServerLike {
   readonly baseUrl: string;
@@ -625,7 +626,7 @@ describe("E2E-M2 F13: Safe Listener Defaults & Strictly Read-Only Local API", ()
     expect(findListenerEnabledFlag(defaultCfg, ["wyoming", "wyomingBridge"])).toBe(false);
 
     // M3 requirement: Settings UI exposes opt-in toggle controls for listeners/LAN and keeps all Off by default
-    const settingsHtml = await readFile(resolve(REPO_ROOT, "src/renderer/settings.html"), "utf8");
+    const settingsHtml = await settingsPageMarkup(REPO_ROOT);
     const toggleControls = extractListenerToggleControls(settingsHtml);
     const requiredListenerPatterns: Array<{ id: ListenerToggleId; pattern: RegExp }> = [
       { id: "localApi", pattern: /local[-_ ]?api/i },

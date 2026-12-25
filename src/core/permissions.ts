@@ -11,6 +11,7 @@ import {
   missionToPin,
   missionToResume,
   missionWantsUnpin,
+  onlyReads,
   orderFor,
   orderRequest,
   stringField,
@@ -131,13 +132,19 @@ export async function runsWithoutAsking(
   );
 }
 
-export function toolVerdict(
+export async function toolVerdict(
   toolName: string,
   input: unknown,
   context: PolicyContext,
 ): Promise<Verdict> {
   // One judgement asks the system about each name once (see `withLinkMemo`).
-  return withLinkMemo(() => judgeToolCall(toolName, input, context));
+  const verdict = await withLinkMemo(() => judgeToolCall(toolName, input, context));
+  if (context.alreadyRan === undefined || onlyReads(toolName, input)) return verdict;
+  // Whatever lets the first run through (a grant, "allow for this chat") says nothing about
+  // a second one.
+  return verdict.decision === "ask"
+    ? { ...verdict, reason: `${context.alreadyRan} ${verdict.reason}`, rememberable: false }
+    : { decision: "ask", sensitive: false, reason: context.alreadyRan, rememberable: false };
 }
 
 /**

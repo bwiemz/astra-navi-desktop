@@ -11,7 +11,7 @@ import {
   DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
   UpdateFloorStore,
   downloadPinnedArtifact,
-  effectiveManifestFreshness,
+  manifestFloorEntry,
   selectManifestArtifact,
   stageVerifiedBytesAtomically,
   verifyPinnedBinaryBeforeSpawn,
@@ -954,7 +954,8 @@ export class AutoUpdaterController {
    * 3. Verifies optional delta blockmap SHA-256 when delta metadata is present.
    * 4. Stages atomically via `openNoFollow` + `writeFileDurably` outside `dataDir`.
    * 5. Runs `verifyPinnedBinaryBeforeSpawn` AND OS native signature verification.
-   * 6. Advances `update-floor.enc` monotonically ONLY after dual verification passes.
+   * 6. Records the release in `update-floor.enc` ONLY after dual verification passes; the
+   *    installed version there stays the running one until the staged build itself runs.
    */
   async stageUpdate(
     rawManifest: unknown = this.lastManifest,
@@ -1126,12 +1127,9 @@ export class AutoUpdaterController {
     // Advance sealed anti-rollback floor monotonically once dual verification passes.
     let updatedFloor: UpdateFloorState | null = currentFloor;
     if (this.floorStore) {
-      const freshness = effectiveManifestFreshness(verified.manifest);
       updatedFloor = await this.floorStore.advanceFloor({
-        sequenceNumber: freshness.sequenceNumber,
-        rootSequenceNumber: verified.manifest.sequenceNumber,
-        minInstalledVersion: verified.manifest.appVersion,
-        lastManifestIssuedAt: freshness.issuedAt,
+        ...manifestFloorEntry(verified.manifest),
+        minInstalledVersion: this.options.currentVersion,
       });
     }
 

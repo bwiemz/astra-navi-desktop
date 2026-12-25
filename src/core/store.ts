@@ -3,6 +3,7 @@ import { basename, dirname } from "node:path";
 import { DatabaseSync, type StatementSync, type SQLInputValue } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { detectExistingCiphertextSync } from "./cryptoPrimitives.ts";
+import { noteDatabaseOpenHere } from "./databasesOpenHere.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { EncryptedStore } from "./encryptedStore.ts";
 import { isSealedVector, openVectorBytes, sealVectorBytes } from "./sealedColumns.ts";
@@ -591,6 +592,16 @@ function seconds(ms: number): string {
   return ms < 1000 ? `${ms} ms` : `${Math.round(ms / 1000)} s`;
 }
 
+/** The tables whose rows belong to a note, an edge, an episode or a connector's item. */
+export type OwnedRowsTable =
+  | "memory_facts"
+  | "memory_edges"
+  | "memory_vectors"
+  | "memory_words"
+  | "memory_trigrams"
+  | "connector_words"
+  | "episode_words";
+
 /**
  * Another program (the app, the background service or the `astra` command) held her.db for
  * longer than opening was told to wait for it, most likely while bringing it up to date.
@@ -675,6 +686,7 @@ export class HerStore {
   private readonly encryptedStoreRef: EncryptedStore | null;
   private txDepth = 0;
   private closed = false;
+  private noLongerOpen: (() => void) | null = null;
   private sealedBeforeOpen = false;
   private opened: HerStoreOpened = { stepsRun: 0, sealedRows: false };
   /**
@@ -835,6 +847,7 @@ export class HerStore {
       // cleared out of the file and its side file.
       if (this.vacuumOwed()) this.runOwedVacuum(waitMs, earlier);
       this.db.exec(`PRAGMA busy_timeout = ${WRITE_WAIT_MS}`);
+      if (onDisk) this.noLongerOpen = noteDatabaseOpenHere(file);
       this.encryptedStoreRef?.registerAttachedStore(this);
     } catch (error) {
       this.db.close();
@@ -1027,6 +1040,36 @@ export class HerStore {
   /** The first row a question finds, or undefined. */
   one<Row>(sql: string, ...values: SQLInputValue[]): Row | undefined {
     return this.statement(sql).get(...values) as Row | undefined;
+  }
+
+  /**
+   * Deletes the rows of `table` whose `column` is one of `ids`, in one statement. The word indexes
+   * keep a row's id in a column without an index, so every delete by id reads the whole table:
+   * one a note is the square of the number of notes.
+   */
+  deleteRowsOf(
+    table: OwnedRowsTable,
+    column: "id" | "fact_id" | "episode_id",
+    ids: readonly (string | number)[],
+  ): void {
+    if (ids.length === 0) return;
+    this.run(
+      `DELETE FROM ${table} WHERE ${column} IN (SELECT value FROM json_each(?))`,
+      JSON.stringify(ids),
+    );
+  }
+
+  /**
+   * Another value after any row of the file has changed, by this program or by another one: what
+   * was read under an equal stamp still stands. Null while a transaction is open (its changes can
+   * still be taken back) and once the file is closed: nothing may be kept under a null.
+   */
+  changeStamp(): string | null {
+    if (this.closed || this.txDepth > 0) return null;
+    const now = this.one<{ own: number; others: number }>(
+      "SELECT total_changes() AS own, data_version AS others FROM pragma_data_version",
+    );
+    return now ? `${Number(now.own)}:${Number(now.others)}` : null;
   }
 
   /** Does all of `work` or none of it. */
@@ -1284,6 +1327,7 @@ export class HerStore {
     if (this.closed) return;
     this.closed = true;
     this.encryptedStoreRef?.unregisterAttachedStore(this);
+    this.noLongerOpen?.();
     this.statements.clear();
     try {
       this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");

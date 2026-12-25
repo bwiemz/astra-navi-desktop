@@ -22,6 +22,7 @@
 import { lstat, mkdir } from "node:fs/promises";
 import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../../shared/lazySchema.ts";
 import {
   DEFAULT_ODR_OUTBOUND_SERVER_ID,
   ODR_APP_EXTENSION_NAME,
@@ -133,7 +134,7 @@ const FORBIDDEN_SHELL_COMMANDS = new Set([
 const SECRET_PATTERN_RE =
   /(?:astra_tok_[A-Za-z0-9_-]{8,}|Bearer\s+[A-Za-z0-9._-]{12,}|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----|sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,})/;
 
-const OdrStaticToolSchema = z.object({
+const OdrStaticToolSchema = lazySchema(() => z.object({
   name: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
   description: z.string().min(1).max(300),
   inputSchema: z.record(z.string(), z.unknown()),
@@ -141,9 +142,9 @@ const OdrStaticToolSchema = z.object({
     readOnlyHint: z.literal(true),
     destructiveHint: z.literal(false),
   }),
-});
+}));
 
-export const OdrServerManifestSchema = z
+export const OdrServerManifestSchema = lazySchema(() => z
   .object({
     $schema: z.string().url().optional(),
     manifest_version: z.enum(["0.1", "0.2", "0.3"]),
@@ -271,7 +272,7 @@ export const OdrServerManifestSchema = z
         }
       }
     }
-  });
+  }));
 
 export type OdrServerManifest = z.infer<typeof OdrServerManifestSchema>;
 

@@ -407,6 +407,11 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
       setHardwareHydrationPromise: (p) => {
         self.hardwareHydrationPromise = p;
       },
+      onHardwareMeasured: () => {
+        // "auto" can name its model from now on. Not under a reply or a model already loading.
+        if (self.engine?.isLocalModelLoadingOrLoaded() || self.brain?.isTurnActive()) return;
+        self.registerProvidersFromConfig(self.config.value);
+      },
     });
     const { cachedTotalVramBytes } = hwBoot;
     self.resourceGovernor = hwBoot.resourceGovernor;
@@ -458,6 +463,7 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
     self.openLoops = memBoot.openLoops;
     self.dailyRituals = memBoot.dailyRituals;
     self.stories = memBoot.stories;
+    self.semanticCache = memBoot.semanticCache;
     self.embedder = memBoot.embedder;
     self.recall = memBoot.recall;
     self.recall.setCmiGate(self.v5Handlers.causalGround.getLedger().cmiGate);
@@ -495,6 +501,7 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
       buildWatch: self.buildWatch,
       watchSupervisor: self.watchSupervisor,
       voiceAudio: self.voiceAudio,
+      brainWarmUp: self.brainWarmUp,
       roomTwin: self.v5Handlers.roomTwin,
       getBrain: () => self.brain,
       getEngine: () => self.engine,
@@ -738,6 +745,9 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
       () => undefined,
     );
 
+    // Before anything new is said or written up. Here, as only one daemon has the folder by now.
+    await self.brain?.finishForgetsLeft();
+
     // Started before the background services: the idle dreaming and connectivity timers
     // start only on a started daemon, so with this after them, ones the user turned on in an
     // earlier session never ran after a restart.
@@ -810,6 +820,7 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
     self.episodicOsBusUnsub?.();
     self.episodicOsBusUnsub = null;
     self.lastFocusCompanyActive = false;
+    await self.wordPlaces.stop();
     await self.heldForLater?.stop();
     self.heldForLater = null;
     self.calmFabric?.dispose();
@@ -854,12 +865,16 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
       const talking = self.brain;
       if (talking) {
         const waitMs = self.options.conversationSaveWaitMs ?? CONVERSATION_SAVE_WAIT_MS;
-        if (!(await settledWithin(talking.hold(), waitMs))) {
+        if (!(await settledWithin(talking.hold({ closing: true }), waitMs))) {
           console.warn(
             `[daemon] Her conversation was still being saved after ${waitMs} ms. The rest of her closes now, and her last replies may not be kept.`,
           );
         }
       }
+
+      // Her background jobs from here on, beside the rest: a worker that an earlier run left
+      // behind is only found while the workspaces, one of the subsystems, are still attached.
+      const jobsStopped = self.missions?.stopAll().catch(() => undefined);
 
       // Stop registered subsystems in reverse registration order.
       const reversed = [...self.subsystems.values()].reverse();
@@ -914,6 +929,7 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
       self.dailyRituals = null;
       await self.stories?.store.flush().catch(() => undefined);
       self.stories = null;
+      self.semanticCache = null;
       await self.openLoops?.flush().catch(() => undefined);
       self.openLoops = null;
       self.contextPulse?.dispose();
@@ -942,7 +958,7 @@ export async function stopAstraDaemonWithin(self: DaemonRuntimeHost, timeoutMs: 
       self.tacticalOfficer = null;
       self.initiative?.dispose();
       await self.gameWatch?.stop().catch(() => undefined);
-      await self.missions?.stopAll().catch(() => undefined);
+      await jobsStopped;
       await self.board?.dispose().catch(() => undefined);
       await self.research?.stopAll().catch(() => undefined);
       await self.actions?.flush().catch(() => undefined);

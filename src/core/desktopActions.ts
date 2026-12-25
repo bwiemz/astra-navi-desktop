@@ -252,7 +252,7 @@ export async function arrangeWindows(
 
   // "tile": arrange up to 4 top non-minimized non-own windows into non-overlapping slots.
   const ordered = [...candidates]
-    .sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER))
+    .sort((a, b) => Number(b.active) - Number(a.active) || (b.order ?? -1) - (a.order ?? -1))
     .slice(0, 4);
   const count = ordered.length;
   const halfH = Math.floor(height / 2);

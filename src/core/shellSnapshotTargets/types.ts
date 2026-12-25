@@ -30,14 +30,41 @@ export interface ParsedShellCandidates {
 
 export interface CommandSnapshotTargetPlan {
   determinable: boolean;
-  candidates: { path: string; includeIfMissing: boolean }[];
+  /** In the order the line changes them. */
+  candidates: SnapshotTarget[];
+  /** Parts of the line run at the same time (a pipe), so the order is not certain. */
+  atOnce?: true;
+  /** Every word that may name a file whose contents it puts somewhere. */
+  reads?: string[];
   reason?: string;
 }
+
+/**
+ * How a place is changed; left out, what stands there is written into, through a link too.
+ * `itself`: the name is taken away or something new put in its place, whatever it was.
+ * `link`: that, and what stands there afterwards is a link or a second name of another file.
+ * `move`: that, and what stands there afterwards is what `from` was.
+ * `copyLinks`: what `from` was when that is a link (then the link itself is replaced), and
+ * otherwise written into.
+ */
+export type ChangeWay = "itself" | "link" | "move" | "copyLinks";
 
 /** A path to keep an undo copy of, and whether to note it when it is not there yet. */
 export interface SnapshotTarget {
   path: string;
   includeIfMissing: boolean;
+  way?: ChangeWay;
+  /** The files and folders whose contents are put there. */
+  from?: readonly string[];
+  /** Only read (`< file`): named for its copy, and left as it is. */
+  reads?: true;
+  /** Left as it is when it is there already (`mkdir`). */
+  onlyNew?: true;
+  /**
+   * Afterwards she may not be able to open it any more, nor then to put it back; `folder` when
+   * that is so for a folder only.
+   */
+  locks?: true | "folder";
 }
 
 /** Targets worked out, or why they cannot be. */

@@ -1,5 +1,7 @@
 import type { SettingsBridge, SettingsView } from "../../../shared/settings.ts";
 
+export { ipcErrorText, problemWords } from "./errorWords.ts";
+
 declare global {
   interface Window {
     aichanSettings: SettingsBridge;
@@ -14,23 +16,35 @@ export function element<T extends HTMLElement>(id: string): T {
   return found as T;
 }
 
-/** What a failed call said, without the wrapping Electron puts round a handler's message. */
-export function ipcErrorText(error: unknown, fallback: string): string {
-  if (!(error instanceof Error)) return fallback;
-  return (
-    error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "") || fallback
-  );
-}
-
 const saved = element<HTMLParagraphElement>("saved");
 let savedTimer = 0;
+/** What the button beside the line does while it is there. */
+let help: () => void = () => undefined;
+document.getElementById("saved-again")?.addEventListener("click", () => {
+  saved.classList.remove("on");
+  element("saved-again").hidden = true;
+  help();
+});
 
+/** The one line that says whether a change was saved. It goes by itself; a failure stays longer. */
 export function stamp(text: string, failed = false): void {
   saved.textContent = text;
   saved.classList.toggle("failed", failed);
   saved.classList.add("on");
+  const again = document.getElementById("saved-again");
+  if (again) again.hidden = true;
   window.clearTimeout(savedTimer);
-  savedTimer = window.setTimeout(() => saved.classList.remove("on"), failed ? 6000 : 1600);
+  savedTimer = window.setTimeout(() => saved.classList.remove("on"), failed ? 8000 : 1600);
+}
+
+/** The same with the one button that helps. It stays until it is pressed or something else is said. */
+export function stampProblem(text: string, button: string, press: () => void): void {
+  stamp(text, true);
+  window.clearTimeout(savedTimer);
+  const again = element<HTMLButtonElement>("saved-again");
+  again.textContent = button;
+  again.hidden = false;
+  help = press;
 }
 
 /**
@@ -71,6 +85,28 @@ export function fill(
     select.append(custom);
   }
   select.value = value;
+}
+
+const drawnFrom = new WeakMap<HTMLElement, string>();
+
+/**
+ * Writes a list anew only when `facts`, what it shows, has changed, and then leaves the keyboard
+ * on the button it was on (its `data-keep`): a page is redrawn while somebody uses it.
+ */
+export function drawList(
+  list: HTMLElement,
+  facts: unknown,
+  items: () => readonly HTMLElement[],
+): void {
+  const now = JSON.stringify(facts);
+  if (drawnFrom.get(list) === now) return;
+  drawnFrom.set(list, now);
+  const at = list.querySelector<HTMLElement>("[data-keep]:focus")?.dataset["keep"];
+  list.replaceChildren(...items());
+  if (at === undefined) return;
+  [...list.querySelectorAll<HTMLElement>("[data-keep]")]
+    .find((button) => button.dataset["keep"] === at)
+    ?.focus();
 }
 
 /** Selects a value in a fixed list, adding it when the settings file holds one that is not listed. */

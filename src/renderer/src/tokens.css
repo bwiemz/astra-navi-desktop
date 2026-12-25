@@ -1,0 +1,243 @@
+/* Written by scripts/design-tokens.ts from src/shared/designTokens.ts. Change it there. */
+:root {
+  color-scheme: dark;
+  --bg: #081427;
+  --bg-hi: #0d1f3d;
+  --side: #0b1a33;
+  --surface: #10233f;
+  --surface-2: #18325a;
+  --field: #0b1b34;
+  --glass: rgb(9 21 41 / 95%);
+  --mine: #1c3d6b;
+  --scrim: rgb(2 8 18 / 66%);
+  --line: rgb(150 205 255 / 12%);
+  --line-strong: rgb(150 205 255 / 26%);
+  --field-line: #587aa6;
+  --text: #eaf6ff;
+  --text-2: #adc4e0;
+  --text-3: #8da7c9;
+  --accent: #62e3ff;
+  --accent-fill: #62e3ff;
+  --accent-fill-hi: #8eebff;
+  --accent-ink: #03131f;
+  --accent-soft: rgb(98 227 255 / 13%);
+  --quiet: rgb(118 172 255 / 17%);
+  --quiet-hi: rgb(118 172 255 / 28%);
+  --hers: #ff9bcb;
+  --hers-fill: #ff8ac2;
+  --hers-ink: #2b0618;
+  --hers-soft: rgb(255 138 194 / 15%);
+  --ok: #6cf5c2;
+  --ok-dot: #6cf5c2;
+  --ok-soft: rgb(108 245 194 / 13%);
+  --warn: #ffc873;
+  --warn-dot: #ffc266;
+  --warn-soft: rgb(255 194 102 / 14%);
+  --danger: #ff9384;
+  --danger-soft: rgb(255 110 90 / 16%);
+  --lift: 0 16px 40px rgb(0 6 18 / 50%), 0 2px 8px rgb(0 6 18 / 35%);
+  --lift-small: 0 4px 14px rgb(0 6 18 / 42%);
+  --mood-calm: 98 227 255;
+  --mood-warm: 255 138 194;
+  --mood-think: 127 176 255;
+  --mood-low: 154 168 222;
+  --ring-a: 78%;
+  --glow-a: 30%;
+  --aura-a: 13%;
+  --disc-hi: #27548a;
+  --disc-lo: #10233f;
+  --ring-core: rgb(7 18 37 / 42%);
+  --stars: radial-gradient(circle at 23px 41px, rgb(234 246 255 / 28%) 0 0.6px, transparent 1.2px) 0 0 / 331px 373px, radial-gradient(circle at 148px 12px, rgb(98 227 255 / 22%) 0 0.6px, transparent 1.2px) 0 0 / 331px 373px, radial-gradient(circle at 271px 88px, rgb(234 246 255 / 30%) 0 0.6px, transparent 1.2px) 0 0 / 331px 373px, radial-gradient(circle at 87px 149px, rgb(234 246 255 / 21%) 0 0.6px, transparent 1.2px) 0 0 / 331px 373px, radial-gradient(circle at 214px 201px, rgb(98 227 255 / 26%) 0 0.6px, transparent 1.2px) 0 0 / 331px 373px, radial-gradient(circle at 309px 262px, rgb(234 246 255 / 22%) 0 0.6px, transparent 1.2px) 0 0 / 331px 373px, radial-gradient(circle at 41px 283px, rgb(234 246 255 / 25%) 0 0.6px, transparent 1.2px) 0 0 / 331px 373px, radial-gradient(circle at 166px 331px, rgb(98 227 255 / 28%) 0 0.6px, transparent 1.2px) 0 0 / 331px 373px;
+  --mood: var(--mood-calm);
+  --r-s: 8px;
+  --r-m: 12px;
+  --r-l: 16px;
+  --r-xl: 20px;
+  --r-2xl: 28px;
+  --r-full: 999px;
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --s-10: 40px;
+  --lh-tight: 1.25;
+  --lh-body: 1.5;
+  --fast: 120ms;
+  --calm: 260ms;
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --t-meta: 0.8125rem;
+  --t-small: 0.8125rem;
+  --t-body: 0.9375rem;
+  --t-title: 1.125rem;
+  --t-page: 1.625rem;
+  --font-body: "M PLUS Rounded 1c", "Noto Sans CJK JP", "Noto Sans", system-ui, sans-serif;
+  --font-display: "Chakra Petch", "M PLUS Rounded 1c", "Noto Sans", system-ui, sans-serif;
+  --font-code: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, monospace;
+  --w-body: 500;
+  --w-strong: 700;
+  --w-title: 600;
+  --r-btn: var(--r-m);
+  --tap: 36px;
+  --void: var(--bg);
+  --void-glass: var(--glass);
+  --hull: var(--surface);
+  --hull-hi: var(--surface-2);
+  --hull-line: var(--line);
+  --edge: var(--line-strong);
+  --edge-strong: var(--accent);
+  --starlight: var(--text);
+  --nebula: var(--text-2);
+  --nebula-dim: var(--text-3);
+  --holo: var(--accent);
+  --holo-hi: var(--accent-fill-hi);
+  --holo-ink: var(--accent-ink);
+  --holo-soft: var(--accent-soft);
+  --aurora: var(--hers);
+  --aurora-soft: var(--hers-soft);
+  --beacon: var(--warn);
+  --beacon-soft: var(--warn-soft);
+  --flare: var(--danger);
+  --flare-soft: var(--danger-soft);
+  --signal: var(--ok);
+  --signal-soft: var(--ok-soft);
+  --glow: 0 0 16px rgb(var(--mood) / var(--glow-a));
+  --starfield: var(--stars);
+  --ease-out: var(--ease);
+  --paper: var(--surface);
+  --ink: var(--text);
+  --ink-soft: var(--text-2);
+  --lemon: var(--warn-soft);
+  --blush: var(--hers-soft);
+  --sky: var(--accent-soft);
+  --outline: 1px solid var(--line-strong);
+  --drop: var(--lift-small);
+}
+@media (prefers-color-scheme: light) {
+:root:not([data-theme="dark"]) {
+  color-scheme: light;
+  --bg: #eaf1f9;
+  --bg-hi: #f8fbff;
+  --side: #f2f7fc;
+  --surface: #ffffff;
+  --surface-2: #dfeaf6;
+  --field: #f3f8fd;
+  --glass: rgb(250 253 255 / 97%);
+  --mine: #cbe2f7;
+  --scrim: rgb(16 38 70 / 42%);
+  --line: rgb(18 58 108 / 13%);
+  --line-strong: rgb(18 58 108 / 30%);
+  --field-line: #7488a3;
+  --text: #0c1f38;
+  --text-2: #3c5472;
+  --text-3: #506885;
+  --accent: #076a93;
+  --accent-fill: #0a79a6;
+  --accent-fill-hi: #0b6f98;
+  --accent-ink: #ffffff;
+  --accent-soft: rgb(9 132 168 / 12%);
+  --quiet: rgb(30 90 160 / 11%);
+  --quiet-hi: rgb(30 90 160 / 19%);
+  --hers: #ad2f6c;
+  --hers-fill: #c2417f;
+  --hers-ink: #ffffff;
+  --hers-soft: rgb(230 80 150 / 12%);
+  --ok: #0a6e4c;
+  --ok-dot: #0f9a6c;
+  --ok-soft: rgb(16 160 110 / 13%);
+  --warn: #7d4c00;
+  --warn-dot: #c47600;
+  --warn-soft: rgb(240 165 40 / 20%);
+  --danger: #b0281a;
+  --danger-soft: rgb(215 60 40 / 11%);
+  --lift: 0 16px 40px rgb(24 56 100 / 20%), 0 2px 8px rgb(24 56 100 / 12%);
+  --lift-small: 0 3px 12px rgb(24 56 100 / 15%);
+  --mood-calm: 10 140 180;
+  --mood-warm: 206 74 138;
+  --mood-think: 58 112 205;
+  --mood-low: 100 116 178;
+  --ring-a: 72%;
+  --glow-a: 26%;
+  --aura-a: 18%;
+  --disc-hi: #86bfe4;
+  --disc-lo: #3f7fae;
+  --ring-core: rgb(255 255 255 / 50%);
+  --stars: linear-gradient(transparent, transparent);
+}
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #eaf1f9;
+  --bg-hi: #f8fbff;
+  --side: #f2f7fc;
+  --surface: #ffffff;
+  --surface-2: #dfeaf6;
+  --field: #f3f8fd;
+  --glass: rgb(250 253 255 / 97%);
+  --mine: #cbe2f7;
+  --scrim: rgb(16 38 70 / 42%);
+  --line: rgb(18 58 108 / 13%);
+  --line-strong: rgb(18 58 108 / 30%);
+  --field-line: #7488a3;
+  --text: #0c1f38;
+  --text-2: #3c5472;
+  --text-3: #506885;
+  --accent: #076a93;
+  --accent-fill: #0a79a6;
+  --accent-fill-hi: #0b6f98;
+  --accent-ink: #ffffff;
+  --accent-soft: rgb(9 132 168 / 12%);
+  --quiet: rgb(30 90 160 / 11%);
+  --quiet-hi: rgb(30 90 160 / 19%);
+  --hers: #ad2f6c;
+  --hers-fill: #c2417f;
+  --hers-ink: #ffffff;
+  --hers-soft: rgb(230 80 150 / 12%);
+  --ok: #0a6e4c;
+  --ok-dot: #0f9a6c;
+  --ok-soft: rgb(16 160 110 / 13%);
+  --warn: #7d4c00;
+  --warn-dot: #c47600;
+  --warn-soft: rgb(240 165 40 / 20%);
+  --danger: #b0281a;
+  --danger-soft: rgb(215 60 40 / 11%);
+  --lift: 0 16px 40px rgb(24 56 100 / 20%), 0 2px 8px rgb(24 56 100 / 12%);
+  --lift-small: 0 3px 12px rgb(24 56 100 / 15%);
+  --mood-calm: 10 140 180;
+  --mood-warm: 206 74 138;
+  --mood-think: 58 112 205;
+  --mood-low: 100 116 178;
+  --ring-a: 72%;
+  --glow-a: 26%;
+  --aura-a: 18%;
+  --disc-hi: #86bfe4;
+  --disc-lo: #3f7fae;
+  --ring-core: rgb(255 255 255 / 50%);
+  --stars: linear-gradient(transparent, transparent);
+}
+[data-mood="happy"],
+[data-mood="excited"],
+[data-mood="smug"],
+[data-mood="surprised"],
+[data-mood="listening"] {
+  --mood: var(--mood-warm);
+}
+[data-mood="thinking"] {
+  --mood: var(--mood-think);
+}
+[data-mood="worried"],
+[data-mood="sad"],
+[data-link="lost"] {
+  --mood: var(--mood-low);
+}
+:root[data-text="115"] {
+  font-size: 115%;
+}
+:root[data-text="130"] {
+  font-size: 130%;
+}
+:root[data-text="150"] {
+  font-size: 150%;
+}

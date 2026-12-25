@@ -481,18 +481,18 @@ export function createBridgeOfficerTools(
   return {
     [TOOLS.arrangeWindows]: defineChatSessionFunction({
       description:
-        "Arrange open desktop windows using presets: split-left, split-right, focus, or tile.",
+        "Arrange open desktop windows using a preset.",
       params: {
         type: "object",
         properties: {
           preset: { enum: WINDOW_ARRANGE_PRESETS },
           window: {
             type: "string",
-            description: "Optional words from the primary window's title or app.",
+            description: "Words from the primary window's title or app.",
           },
           secondWindow: {
             type: "string",
-            description: "Optional second window for split-left or split-right.",
+            description: "The other one, for split-left or split-right.",
           },
         },
         required: ["preset"],
@@ -524,18 +524,18 @@ export function createBridgeOfficerTools(
 
     [TOOLS.batchOrganize]: defineChatSessionFunction({
       description:
-        "Organize Downloads or Screenshots into clean category/date subfolders. Always defaults to dryRun: true preview; applying requires SnapshotUndo rollback.",
+        "Organize Downloads or Screenshots into category/date subfolders. Preview it first.",
       params: {
         type: "object",
         properties: {
           scope: { enum: BATCH_ORGANIZE_SCOPES },
           directory: {
             type: "string",
-            description: "Optional explicit folder path (defaults to Downloads or Screenshots).",
+            description: "Folder path, if not the usual one.",
           },
           dryRun: {
             type: "boolean",
-            description: "Defaults to true (preview only). Set false to apply with SnapshotUndo.",
+            description: "Default true: preview only. false applies it and keeps a snapshot to undo it.",
           },
         },
       },
@@ -571,14 +571,14 @@ export function createBridgeOfficerTools(
 
     [TOOLS.clipboardQuickAction]: defineChatSessionFunction({
       description:
-        "Transform clipboard text with summarize, translate, or fix (grammar/spelling) after ExclusionPolicy and secret checks. For plain reading or writing the clipboard, use clipboard instead.",
+        "Summarize, translate, or fix (grammar/spelling) the text on the clipboard. For plain reading or writing it, use clipboard instead.",
       params: {
         type: "object",
         properties: {
           action: { enum: CLIPBOARD_QUICK_ACTIONS },
           targetLanguage: {
             type: "string",
-            description: "Target language when action is translate (default English).",
+            description: "For translate. Default English.",
           },
         },
         required: ["action"],

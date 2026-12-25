@@ -82,6 +82,8 @@ export interface BootHardwareAndEngineContext {
   getIpcServer: () => DaemonIpcServer | null;
   getHardwareHydrationPromise: () => Promise<void> | null;
   setHardwareHydrationPromise: (p: Promise<void> | null) => void;
+  /** This PC has been measured for the first time. */
+  onHardwareMeasured: () => void;
 }
 
 export interface BootHardwareAndEngineResult {
@@ -170,6 +172,7 @@ export async function bootHardwareAndEngine(
     const hydrate = benchmarkFirstLaunchHardware(hwProfilePath)
       .then((res) => {
         ctx.getResourceGovernor()?.setHardwareProfile(res.profile);
+        ctx.onHardwareMeasured();
         ctx.getIpcServer()?.broadcastEvent("presence:changed", {});
       })
       .catch(() => undefined)
@@ -294,6 +297,7 @@ export interface BootCompanionMemoryStoresResult {
   openLoops: OpenLoopTracker;
   dailyRituals: DailyRitualsManager;
   stories: Stories;
+  semanticCache: SemanticCommandCache;
   embedder: LocalEmbedder;
   recall: Recall;
   learner: Learner;
@@ -431,6 +435,7 @@ export async function bootCompanionMemoryStores(
     openLoops,
     dailyRituals,
     stories,
+    semanticCache,
     embedder,
     recall,
     learner,

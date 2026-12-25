@@ -5,7 +5,11 @@ import {
   type MissionInboxActRequest,
   type MissionInboxSnapshot,
 } from "../../shared/missionInbox.ts";
-import { isPcOnlyRecoveryProposal as isPcOnlyRecoveryProposalContent } from "../missionInbox.ts";
+import {
+  isPcOnlyRecoveryProposal as isPcOnlyRecoveryProposalContent,
+  mayBeCutShort,
+} from "../missionInbox.ts";
+import { cardFacts } from "../questionFacts.ts";
 import { isXrHighImpactCommand, type StationContinuityHub } from "../stationContinuityWs.ts";
 import { field, publicView, readJson, Refusal, sendJson, type Tally } from "./httpShared.ts";
 import {
@@ -86,9 +90,22 @@ export function annotateRecoveryProposal(
       host.knownPcOnlyApprovalIds.add(proposal.approvalId);
     }
   }
+  const facts = cardFacts({
+    title: proposal.proposedStepTitle,
+    command: proposal.proposedCommandPreview,
+    pcOnly,
+  });
   return {
     ...proposal,
     pcOnly,
+    // A command that is not shown whole cannot be allowed from the screen that cut it.
+    facts: mayBeCutShort(proposal.proposedCommandPreview)
+      ? {
+          ...facts,
+          pcOnly: true,
+          pcOnlyReason: "The command is too long to be shown whole here.",
+        }
+      : facts,
   };
 }
 

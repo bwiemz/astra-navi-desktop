@@ -38,17 +38,18 @@ import type {
 import type { ResourceGovernor, VramBudgetTierId } from "./resourceGovernor.ts";
 import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
 import { isReadOnlyCommand, runCommand, type CommandResult } from "./shell.ts";
-import { analyzeCommandSnapshotTargets } from "./shellSnapshotTargets.ts";
 import type { ObservedStep, ObservedTrajectory } from "./skillCompiler.ts";
 import type {
   DistillObservationResult,
   PostMissionSkillDistiller,
 } from "./skillEvolution.ts";
-import type { SnapshotUndoManager } from "./snapshotUndo.ts";
+import type { CapturePreChangeRequest, SnapshotUndoManager } from "./snapshotUndo.ts";
+import { planCommandCopies } from "./snapshotUndo/capturePlan.ts";
 import {
   buildMissionVerifiedToolReceipt,
   verifySurfaceActionClaimsSync,
 } from "./unifiedActionVerification.ts";
+import type { WorkerState } from "./worktreeWorkers.ts";
 
 export interface MissionWorktreeSummary {
   worktreePath: string;
@@ -129,7 +130,7 @@ export interface MissionControlOptions {
   isolatedWorkspace?: IsolatedWorkspaceManager;
   /** Optional AgentQueueManager (or lazy getter) whose sealed durable store persists isolated worker worktrees across restarts. */
   isolatedWorkerQueue?: IsolatedWorkerOutcomeQueue | (() => IsolatedWorkerOutcomeQueue | null) | null;
-  /** When true, graceful `stopAll()` leaves unmerged isolated worktrees intact for restart recovery (`handsOff` still wipes all worktrees). */
+  /** When true, graceful `stopAll()` leaves unmerged isolated worktrees intact for restart recovery. The app always sets it. */
   preserveUnmergedWorktreesOnStop?: boolean;
   /** Optional SnapshotUndoManager for SA-7a pre-shell rollback capture. */
   snapshotUndo?: SnapshotUndoManager;
@@ -204,6 +205,11 @@ export interface MissionStartOptions {
 const MISSION_LIMIT_MS = 6 * 60 * 60 * 1000;
 const MAX_RUNNING = 3;
 const KEPT_FINISHED = 20;
+/** Shown to the owner by every way to merge. */
+export const WORKER_RUNNING_REASON =
+  "The worker is still running, so nothing was merged. Wait until it has finished, or stop it, and look at its changes again.";
+/** A stopped job is killed outright after two seconds; past this it is not going to end. */
+const DISCARD_STOP_WAIT_MS = 6_000;
 const NO_SAFE_UNDO_COPY_CODES = new Set(["ESNAPSHOTUNSEALED", "ESNAPSHOTKEYMISSING"]);
 
 function isNonGitRepoError(error: unknown): boolean {
@@ -385,34 +391,17 @@ function runCommandInWorktreeBubblewrap(
   });
 }
 
-function resolveSnapshotPaths(
+/** What is copied before a mission; the whole folder when it is not known what it changes. */
+async function resolveSnapshotPaths(
   command: string,
   cwd: string,
   explicitPaths?: readonly string[],
-): string[] {
-  const rawList: string[] = [];
-  if (explicitPaths && explicitPaths.length > 0) {
-    for (const p of explicitPaths) {
-      if (typeof p === "string" && p.trim()) {
-        rawList.push(isAbsolute(p) ? resolve(p) : resolve(cwd, p));
-      }
-    }
-  } else {
-    const analyzed = analyzeCommandSnapshotTargets(command);
-    if (analyzed.determinable && analyzed.candidates.length > 0) {
-      for (const candidate of analyzed.candidates) {
-        if (candidate.path.trim()) {
-          rawList.push(
-            isAbsolute(candidate.path) ? resolve(candidate.path) : resolve(cwd, candidate.path),
-          );
-        }
-      }
-    }
-  }
-  if (rawList.length === 0) {
-    rawList.push(resolve(cwd));
-  }
-  return [...new Set(rawList)];
+): Promise<Pick<CapturePreChangeRequest, "paths" | "leftOut" | "onlyFolder">> {
+  const named = (explicitPaths ?? []).filter((p) => typeof p === "string" && p.trim() !== "");
+  if (named.length > 0) return { paths: [...new Set(named.map((p) => resolve(cwd, p)))] };
+  const plan = await planCommandCopies(command, { workspace: resolve(cwd) }, null);
+  if ("unknown" in plan) return { paths: [resolve(cwd)], onlyFolder: true };
+  return plan.paths.length > 0 ? plan : { paths: [resolve(cwd)], leftOut: plan.leftOut };
 }
 
 /**
@@ -425,7 +414,8 @@ function resolveSnapshotPaths(
  *   (emitting Phase 4's `snapshot-captured` event) before executing.
  * - Worktree merges NEVER auto-merge and strictly require an explicit `pcOnly` local-console
  *   owner approval token (unconditionally blocked when `away`, `remote`, `handsOff`, or `tainted`).
- * - Abort, `handsOff`, or post-merge teardown cleanly removes the worktree and temp branch.
+ * - "Hands off", an abort and closing the app stop the jobs, but work in a worktree stays until
+ *   the owner merges or discards it (`cleanupWorktree`).
  */
 export class MissionControl {
   private readonly cwd: string;
@@ -857,6 +847,13 @@ export class MissionControl {
       typeof startOptions.missionId === "string" && startOptions.missionId.trim()
         ? startOptions.missionId.trim()
         : randomBytes(3).toString("hex");
+    if (this.missions.get(missionId)?.state === "running") {
+      // A second one under the same name would take the first one's place, and nothing here
+      // could stop that one any more.
+      throw new Error(
+        `Mission "${missionId}" is already running. Wait for it to finish or stop it.`,
+      );
+    }
     const mission: Mission = {
       id: missionId,
       title: title.replace(/\s+/g, " ").trim().slice(0, 120) || "Untitled mission",
@@ -1067,11 +1064,10 @@ export class MissionControl {
       (mission.isolationMode !== "worktree" || startOptions.captureSnapshotWithWorktree === true);
 
     if (needSnapshot && this.options.snapshotUndo) {
-      const targetPaths = resolveSnapshotPaths(command, execCwd, startOptions.snapshotPaths);
       try {
         const rec = await this.options.snapshotUndo.capturePreChange({
           tool: "start_mission",
-          paths: targetPaths,
+          ...(await resolveSnapshotPaths(command, execCwd, startOptions.snapshotPaths)),
           workspace: this.options.workspaceDir ?? execCwd,
           reason: `Pre-shell snapshot for mission "${mission.title}"`,
         });
@@ -1090,8 +1086,8 @@ export class MissionControl {
       } catch (err) {
         const code = (err as { code?: unknown } | null)?.code;
         if (typeof code === "string" && NO_SAFE_UNDO_COPY_CODES.has(code)) {
-          if (mission.worktree && this.options.isolatedWorkspace) {
-            await this.cleanupWorktree(mission.id, { reason: "snapshot-unavailable" }).catch(
+          if (mission.worktree) {
+            await this.removeWorktree(mission.id, { reason: "snapshot-unavailable" }).catch(
               () => undefined,
             );
           }
@@ -1104,9 +1100,7 @@ export class MissionControl {
     }
 
     if (stopper.signal.aborted) {
-      if (mission.worktree && this.options.isolatedWorkspace) {
-        await this.cleanupWorktree(mission.id, { reason: "abort" }).catch(() => undefined);
-      }
+      await this.dropUntouchedWorktree(mission);
       return finish("stopped", "Mission was stopped before execution began.");
     }
 
@@ -1130,11 +1124,21 @@ export class MissionControl {
           mission.worktree?.worktreePath ?? execCwd,
         );
       } else {
-        result = await runCommand(command, {
-          cwd: execCwd,
-          timeoutMs: startOptions.timeoutMs ?? MISSION_LIMIT_MS,
-          signal: stopper.signal,
-        });
+        // What such a command starts can outlive it, and after a crash of the app so can the
+        // command itself. One in bubblewrap ends with the app, and takes all of its own along.
+        const workspace = mission.worktree ? this.options.isolatedWorkspace : undefined;
+        try {
+          result = await runCommand(command, {
+            cwd: execCwd,
+            timeoutMs: startOptions.timeoutMs ?? MISSION_LIMIT_MS,
+            signal: stopper.signal,
+            onStarted: (pid) => {
+              void workspace?.noteWorker(mission.id, pid).catch(() => undefined);
+            },
+          });
+        } finally {
+          await workspace?.workerCommandEnded(mission.id).catch(() => undefined);
+        }
       }
     } catch (error) {
       execError = error;
@@ -1144,18 +1148,7 @@ export class MissionControl {
       await this.options.snapshotUndo.recordPostChange(mission.snapshotId).catch(() => undefined);
     }
 
-    // Abort or handsOff during execution cleans up unmerged isolated worktree automatically.
-    const postSafety = this.options.getSafetyState?.();
-    if (
-      (stopper.signal.aborted || postSafety?.handsOff === true) &&
-      mission.worktree &&
-      !mission.worktree.cleaned &&
-      this.options.isolatedWorkspace
-    ) {
-      await this.cleanupWorktree(mission.id, {
-        reason: postSafety?.handsOff === true ? "handsOff" : "abort",
-      }).catch(() => undefined);
-    }
+    if (stopper.signal.aborted) await this.dropUntouchedWorktree(mission);
 
     if (execError !== null) {
       if (leaseGuard && activeLeaseEpoch !== null) {
@@ -1186,6 +1179,35 @@ export class MissionControl {
     return finish(ok ? "succeeded" : "failed", result?.output ?? "", { executedCommand: true });
   }
 
+  /**
+   * Removes a stopped job's worktree when nothing at all was written in it. One with work in it
+   * waits for the owner. "Hands off" removes nothing: it only stops things.
+   */
+  private async dropUntouchedWorktree(mission: Mission): Promise<void> {
+    if (!mission.worktree || this.options.getSafetyState?.().handsOff === true) return;
+    const left = await this.options.isolatedWorkspace
+      ?.inspectWorktreeDiff(mission.id)
+      .catch(() => null);
+    if (!left || left.hasChanges || left.ignoredPaths.length > 0 || !left.onOwnBranch) return;
+    if (left.looseCommits.length > 0) return;
+    await this.removeWorktree(mission.id, { reason: "abort" }).catch(() => undefined);
+  }
+
+  /**
+   * Whether a mission's worker may still write into its worktree. A mission that is not running
+   * here proves nothing: a crash of the app may have cut its command loose, or the command may
+   * have left something behind.
+   */
+  async workerState(missionId: string): Promise<WorkerState> {
+    if (this.missions.get(missionId)?.state === "running") return "running";
+    await this.restorePersistedWorktrees(missionId);
+    return (await this.options.isolatedWorkspace?.leftoverWorkerState?.(missionId)) ?? "ended";
+  }
+
+  private async isWorkerRunning(missionId: string): Promise<boolean> {
+    return (await this.workerState(missionId)) === "running";
+  }
+
   /** Inspects the diffstat and unified diff of a mission's isolated worktree. */
   async inspectWorktreeDiff(missionId: string): Promise<WorktreeDiffPreview> {
     if (!this.options.isolatedWorkspace) {
@@ -1203,6 +1225,7 @@ export class MissionControl {
     if (!this.options.isolatedWorkspace) {
       throw new Error("IsolatedWorkspaceManager is not configured on MissionControl.");
     }
+    if (await this.isWorkerRunning(missionId)) throw new Error(WORKER_RUNNING_REASON);
     await this.restorePersistedWorktrees(missionId);
     const live = this.getEffectiveSafetyState(missionId);
     return this.options.isolatedWorkspace.issuePcOnlyMergeApproval(missionId, {
@@ -1233,6 +1256,15 @@ export class MissionControl {
         missionId,
         blockedBy: "unknown_worktree",
         reason: "IsolatedWorkspaceManager is not configured on MissionControl.",
+      };
+    }
+    if (await this.isWorkerRunning(missionId)) {
+      return {
+        ok: false,
+        merged: false,
+        missionId,
+        blockedBy: "worker_running",
+        reason: WORKER_RUNNING_REASON,
       };
     }
     await this.restorePersistedWorktrees(missionId);
@@ -1310,8 +1342,49 @@ export class MissionControl {
     return result;
   }
 
-  /** Removes a mission's isolated worktree and deletes its temporary branch. */
+  /**
+   * Discards a mission's isolated worktree on purpose, with all the work in it, and deletes its
+   * temporary branch. A worker still running in it is stopped first.
+   */
   async cleanupWorktree(
+    missionId: string,
+    options: WorktreeCleanupOptions = {},
+  ): Promise<WorktreeCleanupResult> {
+    const isAtWork = async (): Promise<boolean> => {
+      const state = await this.workerState(missionId);
+      return state === "running" || state === "background";
+    };
+    if (await isAtWork()) {
+      this.stop(missionId);
+      const stopped = await this.options.isolatedWorkspace?.stopLeftoverWorker(missionId);
+      if (stopped === "another_app") {
+        return {
+          ok: false,
+          missionId,
+          removedWorktree: false,
+          deletedBranch: false,
+          reason:
+            "Astra is open a second time, and this worker is still at work for that one. Stop it there, or wait until it has finished, then discard the copy.",
+        };
+      }
+      const deadline = Date.now() + DISCARD_STOP_WAIT_MS;
+      while ((await isAtWork()) && Date.now() < deadline) {
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+      }
+      if (await isAtWork()) {
+        return {
+          ok: false,
+          missionId,
+          removedWorktree: false,
+          deletedBranch: false,
+          reason: "The worker did not stop, so its copy was not discarded. Try again in a moment.",
+        };
+      }
+    }
+    return this.removeWorktree(missionId, options);
+  }
+
+  private async removeWorktree(
     missionId: string,
     options: WorktreeCleanupOptions = {},
   ): Promise<WorktreeCleanupResult> {
@@ -1326,26 +1399,18 @@ export class MissionControl {
     }
     await this.restorePersistedWorktrees(missionId);
     const result = await this.options.isolatedWorkspace.cleanupWorktree(missionId, options);
-    const mission = this.missions.get(missionId);
-    if (mission?.worktree) {
-      mission.worktree.cleaned = true;
-    }
     if (result.ok) {
+      const mission = this.missions.get(missionId);
+      if (mission?.worktree) mission.worktree.cleaned = true;
       await this.persistWorktreeState(missionId, "cleaned", "cleaned up");
     }
     return result;
   }
 
-  /** Aborts all running missions and sub-workers synchronously and cleans up all active unmerged worktrees on `handsOff`. */
+  /** Stops all running missions and sub-workers on "Hands off". Work in a worktree is kept. */
   async handleHandsOff(): Promise<void> {
     this.subWorkerPool.abortAll("handsOff");
-    await this.stopAll();
-    if (this.options.isolatedWorkspace) {
-      await this.options.isolatedWorkspace.cleanupAllWorktrees("handsOff");
-      for (const mission of this.missions.values()) {
-        if (mission.worktree) mission.worktree.cleaned = true;
-      }
-    }
+    await this.stopRunning(true);
   }
 
   stop(id: string): boolean {
@@ -1359,19 +1424,43 @@ export class MissionControl {
   }
 
   /**
-   * Stops everything still running, for when the app closes, and waits until the jobs
-   * are really gone (a stubborn one is killed outright after two seconds).
+   * Stops everything still running, for when the app closes or on Hands off, and waits until the
+   * jobs are really gone (a stubborn one is killed outright after two seconds).
    */
   async stopAll(waitMs = 2600): Promise<void> {
     this.subWorkerPool.abortAll("stopAll");
+    await this.stopRunning(this.options.getSafetyState?.().handsOff === true, waitMs);
+    if (this.options.isolatedWorkspace && this.options.preserveUnmergedWorktreesOnStop !== true) {
+      await this.options.isolatedWorkspace.cleanupAllWorktrees("stopAll").catch(() => undefined);
+    }
+  }
+
+  private async stopRunning(handsOff: boolean, waitMs = 2600): Promise<void> {
     for (const stopper of this.stoppers.values()) stopper.abort();
+    const leftStopped = this.stopLeftoverWorkers(handsOff).catch(() => undefined);
     const deadline = Date.now() + waitMs;
     while (this.running > 0 && Date.now() < deadline) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
     }
-    if (this.options.isolatedWorkspace && this.options.preserveUnmergedWorktreesOnStop !== true) {
-      await this.options.isolatedWorkspace.cleanupAllWorktrees("stopAll").catch(() => undefined);
-    }
+    await leftStopped;
+  }
+
+  /**
+   * Stops what earlier commands left at work, which has no stopper here: workers that ran on
+   * after a crash of the app, and what commands that have ended started. A worker of another run
+   * of the app that is still open is no leftover; only Hands off stops that one too.
+   */
+  private async stopLeftoverWorkers(handsOff: boolean): Promise<void> {
+    // Held on to: a closing app detaches it while this is still under way.
+    const workspace = this.options.isolatedWorkspace;
+    if (!workspace) return;
+    await this.restorePersistedWorktrees();
+    await Promise.all(
+      workspace
+        .listWorktrees()
+        .filter((copy) => this.missions.get(copy.missionId)?.state !== "running")
+        .map((copy) => workspace.stopLeftoverWorker(copy.missionId, handsOff).catch(() => undefined)),
+    );
   }
 
   private trim(): void {

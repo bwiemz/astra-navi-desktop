@@ -8,8 +8,8 @@ import {
   dayKey,
   dayLabel,
   mayAnswer,
+  questionFactsOf,
   saidCaption,
-  scrollHint,
   stepAnswer,
   stepAnswered,
   stepAsked,
@@ -23,6 +23,8 @@ import {
   settleWaiting,
   trimOldest,
 } from "../src/renderer/src/conversation.ts";
+import type { PermissionRequest } from "../src/shared/ipc.ts";
+import { SENT, UNDO } from "../src/shared/questionFacts.ts";
 
 /** What the trail shows: each settled step's words and the page's own mark, if it has one. */
 function shown(steps: Step[]): [string, string | null][] {
@@ -366,34 +368,6 @@ describe("the day lines of the log", () => {
   });
 });
 
-describe("a command or a reason longer than its box", () => {
-  it("says nothing when all of it shows", () => {
-    expect(scrollHint(3, { scrollTop: 0, clientHeight: 132, scrollHeight: 132 })).toBeNull();
-    expect(scrollHint(1, { scrollTop: 0, clientHeight: 40, scrollHeight: 40.6 })).toBeNull();
-  });
-
-  it("says in words how many lines there are and that there is more below", () => {
-    expect(scrollHint(30, { scrollTop: 0, clientHeight: 132, scrollHeight: 600 })).toBe(
-      "30 lines. Scroll to read the rest.",
-    );
-    expect(scrollHint(30, { scrollTop: 200, clientHeight: 132, scrollHeight: 600 })).toContain(
-      "Scroll to read the rest",
-    );
-  });
-
-  it("says when the end has been reached", () => {
-    expect(scrollHint(30, { scrollTop: 468, clientHeight: 132, scrollHeight: 600 })).toBe(
-      "30 lines. This is the end.",
-    );
-  });
-
-  it("does not call one long wrapped line 'lines'", () => {
-    expect(scrollHint(1, { scrollTop: 0, clientHeight: 132, scrollHeight: 400 })).toBe(
-      "One long line. Scroll to read the rest.",
-    );
-  });
-});
-
 describe("when an answer to a question counts", () => {
   const base = {
     shownAt: 1000,
@@ -450,6 +424,54 @@ describe("when an answer to a question counts", () => {
     expect(mayAnswer({ ...base, now: 1300, by: "key-on-button", buttonFocusedAt: 1250 })).toBe(
       false,
     );
+  });
+
+  it("takes no yes before the end of the question was on show, whoever gives it", () => {
+    for (const decision of ["allow", "allow-session"] as const) {
+      const pressed = { ...base, now: 5000, pointerDownAt: 4900, decision };
+      expect(mayAnswer({ ...pressed, readAt: null })).toBe(false);
+      expect(
+        mayAnswer({ ...pressed, by: "key-on-button", buttonFocusedAt: 4000, readAt: null }),
+      ).toBe(false);
+      // The first moment counts again from when the end came into view.
+      expect(mayAnswer({ ...pressed, readAt: 4700 })).toBe(false);
+      expect(mayAnswer({ ...pressed, now: 5200, readAt: 4700 })).toBe(false);
+      expect(mayAnswer({ ...pressed, now: 5200, pointerDownAt: 5160, readAt: 4700 })).toBe(true);
+    }
+  });
+
+  it("takes a no whether the question was read or not", () => {
+    const no = { ...base, now: 5000, readAt: null, decision: "deny" as const };
+    expect(mayAnswer({ ...no, pointerDownAt: 4900 })).toBe(true);
+    expect(mayAnswer({ ...no, by: "escape" })).toBe(true);
+    expect(mayAnswer({ ...no, by: "key-on-button", buttonFocusedAt: 4000 })).toBe(true);
+    // And still not in the first moment.
+    expect(mayAnswer({ ...no, now: 1200, pointerDownAt: 1100 })).toBe(false);
+  });
+});
+
+describe("what a question says when it came without facts", () => {
+  const request: PermissionRequest = {
+    id: "q",
+    title: "Run a command?",
+    detail: "Runs in Documents",
+    note: null,
+    sensitive: false,
+    canRemember: false,
+    rawCommand: "rm -r old",
+  };
+
+  it("keeps the checker's own facts when there are some", () => {
+    const facts = questionFactsOf(request);
+    expect(questionFactsOf({ ...request, facts })).toBe(facts);
+  });
+
+  it("shows the whole command and claims nothing it does not know", () => {
+    const facts = questionFactsOf(request);
+    expect(facts.exact).toMatchObject({ kind: "command", text: "rm -r old" });
+    expect(facts.touches.text).toBe("I can't tell.");
+    expect(facts.undo.text).toBe(UNDO.unknown.text);
+    expect(facts.sent.text).toBe(SENT.unknown.text);
   });
 });
 
@@ -613,8 +635,43 @@ describe("the status pill while her work waits for his words", () => {
   it("hands off still outranks held", () => {
     expect(computeStatusPill({ ...BASE, handsOff: true, held: true })).toMatchObject({
       kind: "hands-off",
-      label: "Hands Off",
+      label: "Hands off",
     });
+  });
+});
+
+describe("the plate at her feet while a question waits or her brain is on its way", () => {
+  const BASE = {
+    handsOff: false,
+    busy: true,
+    activityLabel: "Running a command",
+    voiceState: "off",
+    activeJobs: 1,
+    asleep: false,
+    asleepFor: null,
+  } as const;
+
+  it("says first that she waits for him, and offers no Stop beside the question's own buttons", () => {
+    expect(computeStatusPill({ ...BASE, asking: true, handsOff: true, held: true })).toEqual({
+      kind: "asking",
+      label: "Waiting for you",
+      showStop: false,
+    });
+    expect(computeStatusPill({ ...BASE, asking: false }).label).toBe("Running a command");
+  });
+
+  it("says how far her brain is, and that hands are off before that", () => {
+    const quiet = { ...BASE, busy: false, activityLabel: null, activeJobs: 0 };
+    const at = (progress: number | null, stage: "downloading" | "loading" | "ready" = "downloading") =>
+      computeStatusPill({ ...quiet, setup: { stage, progress } });
+    expect(at(0.469)).toEqual({ kind: "setup", label: "Getting ready 46%", showStop: false });
+    expect(at(null).label).toBe("Getting ready");
+    expect(at(null, "loading").label).toBe("Waking up");
+    expect(at(1, "ready").kind).toBe("ready");
+    expect(
+      computeStatusPill({ ...quiet, handsOff: true, setup: { stage: "loading", progress: null } })
+        .kind,
+    ).toBe("hands-off");
   });
 });
 

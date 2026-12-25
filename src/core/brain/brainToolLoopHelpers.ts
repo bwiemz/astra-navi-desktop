@@ -1,4 +1,4 @@
-import type { ChatSessionModelFunctions } from "node-llama-cpp";
+import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp";
 import type { InferenceLocalityView } from "../../shared/ipc.ts";
 import { looksLikeFailedResult } from "../agentTools.ts";
 import { EscalationRefusedError } from "../cascade.ts";
@@ -17,6 +17,7 @@ import {
   findExclusionPolicyViolation,
   type ExclusionPolicy,
 } from "../exclusionPolicy.ts";
+import { ownCharsIn } from "../erasureHiddenNotes.ts";
 import { scrubTextForCloud } from "../hybridPipeline.ts";
 import { withoutSecrets } from "../learner.ts";
 import type { ProvenanceClass } from "../memory.ts";
@@ -649,7 +650,6 @@ export async function syncPostTurnStateHelper(ctx: {
     turnId: string;
     startedAtIso: string;
     userText: string;
-    archived: boolean;
   }) => void;
   turnRecordId: string;
   traceBegan: number;
@@ -695,6 +695,11 @@ export async function syncPostTurnStateHelper(ctx: {
     Boolean(message.outsideText) ||
     visualAfter;
   const visualSource = ctx.visualTaint?.source ?? ctx.taintBeforeTurn.visualTaintSource;
+  const ownCharsOf = (exchange: readonly ChatHistoryItem[]): { ownChars?: number } => {
+    const sent = exchange.find((item) => item.type === "user");
+    const ownChars = sent && ownCharsIn(sent.text, ctx.effectiveMessageText);
+    return ownChars === undefined ? {} : { ownChars };
+  };
   if (afterExchanges.length > expectedBefore) {
     while (liveTaints.length < expectedBefore) {
       liveTaints.push({
@@ -712,6 +717,7 @@ export async function syncPostTurnStateHelper(ctx: {
         externalOutsideText: externalOutsideAfter,
         visualTaint: visualAfter,
         ...(visualSource ? { visualTaintSource: visualSource } : {}),
+        ...ownCharsOf(afterExchanges[i] ?? []),
       });
     }
     if (liveTaints.length > afterExchanges.length) {
@@ -721,7 +727,7 @@ export async function syncPostTurnStateHelper(ctx: {
   } else if (afterExchanges.length > 0 && (outsideAfter || visualAfter)) {
     // Silent trimming occurred (no reliable drop count or turn count shrank/stayed flat):
     // fail closed by marking surviving exchanges tainted so outside text never loses its mark.
-    liveTaints = afterExchanges.map((_, idx) => {
+    liveTaints = afterExchanges.map((exchange, idx) => {
       const prior = liveTaints[idx];
       const markAll = dropped === 0 && afterExchanges.length <= ctx.exchangesBeforeTurn;
       const isNewest = idx === afterExchanges.length - 1;
@@ -736,6 +742,7 @@ export async function syncPostTurnStateHelper(ctx: {
           ...(visualSource ?? prior?.visualTaintSource
             ? { visualTaintSource: visualSource ?? prior?.visualTaintSource }
             : {}),
+          ...(isNewest ? ownCharsOf(exchange) : {}),
         };
       }
       return { ...prior };
@@ -748,15 +755,15 @@ export async function syncPostTurnStateHelper(ctx: {
     ctx.setExchangeTaints(liveTaints);
   }
   if (!message.event && !message.correction) {
+    const began = new Date(ctx.traceBegan).toISOString();
+    const newest = liveTaints.at(-1);
+    if (newest && liveTaints.length === afterExchanges.length) {
+      ctx.setExchangeTaints([...liveTaints.slice(0, -1), { ...newest, began }]);
+    }
     ctx.setLastTurnRecord({
       turnId: ctx.turnRecordId,
-      startedAtIso: new Date(ctx.traceBegan).toISOString(),
+      startedAtIso: began,
       userText: message.text,
-      archived:
-        Boolean(deps.archive) &&
-        deps.config.value.keepConversations &&
-        !falseClaim &&
-        !ctx.turnReadUnsaved,
     });
   }
   ctx.journal(message, falseClaim);

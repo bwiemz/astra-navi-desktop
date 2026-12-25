@@ -3,7 +3,6 @@ import type { MemoryKind } from "../core/memory.ts";
 import type { DreamingReport } from "../core/memoryDreamer.ts";
 import type { MigrationImportReport, MigrationSourceKind } from "../core/migrationImport.ts";
 import type { OpenAiProbeResult } from "../core/openaiBackend.ts";
-import type { QrMatrix } from "../core/qrCode.ts";
 import type { SkillIndexEntry } from "../core/skillMdLoader.ts";
 import type { ShownTrace } from "../core/trace.ts";
 import type { Lesson } from "../core/lessonTypes.ts";
@@ -33,6 +32,7 @@ import type {
   MemoryManagerSnapshot,
   ModelDownloadStatusView,
   OfflineSettingsView,
+  PairingView,
   PolicyAuditSummaryView,
   ProfileBackupActionResult,
   ProfileRestoreActionResult,
@@ -199,17 +199,13 @@ const bridge: SettingsBridge = {
   forgetConversations: () =>
     ipcRenderer.invoke("settings:forget-conversations") as Promise<SettingsView>,
   traces: () => ipcRenderer.invoke("settings:traces") as Promise<ShownTrace[]>,
-  pairDevice: () =>
-    ipcRenderer.invoke("settings:pair-device") as Promise<{
-      code: string;
-      expiresAt: number;
-      pairingUri: string;
-      qrMatrix: QrMatrix;
-    }>,
+  pairDevice: () => ipcRenderer.invoke("settings:pair-device") as Promise<PairingView>,
   pinMission: (id: string | null) =>
     ipcRenderer.invoke("settings:pin-mission", id) as Promise<SettingsView>,
   forgetDevice: (id: string) =>
     ipcRenderer.invoke("settings:forget-device", id) as Promise<SettingsView>,
+  endDeviceTalk: (id: string) =>
+    ipcRenderer.invoke("settings:end-device-talk", id) as Promise<SettingsView>,
   setStationAccount: (username: string, password: string) =>
     ipcRenderer.invoke("settings:set-station-account", { username, password }) as Promise<
       { ok: true; view: SettingsView } | { ok: false; why: string }
@@ -351,6 +347,10 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:allow-recall-model") as Promise<SettingsView>,
   allowHelperModel: (key: string) =>
     ipcRenderer.invoke("settings:allow-helper-model", key) as Promise<SettingsView>,
+  fasterReplies: (change) =>
+    ipcRenderer.invoke("settings:faster-replies", change) as ReturnType<
+      SettingsBridge["fasterReplies"]
+    >,
   runBootstrap: (task) =>
     ipcRenderer.invoke("settings:run-bootstrap", task) as Promise<{
       ok: boolean;

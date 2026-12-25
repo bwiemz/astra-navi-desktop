@@ -54,6 +54,8 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
   // give herself permissions, and the settings can hold a search key.
   /(^|\/)\.local\/share\/(?:astra-navi|ai-chan)(\/|$)/,
   /(^|\/)AppData\/(?:Local|Roaming)\/(?:astra-navi|ai-chan)(\/|$)/i,
+  // Her compiled code, run at her next start as it is found (`COMPILED_CODE_DIR`).
+  /(^|\/)astra-navi-compiled-code(\/|$)/i,
   // macOS Keychain, iMessage, and browser profile stores.
   /(^|\/)Library\/Keychains(\/|$)/i,
   /^\/private\/var\/db\/SystemKeychain(\/|$)/i,

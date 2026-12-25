@@ -1,8 +1,9 @@
 import { join } from "node:path";
-import { app, Notification, protocol, screen, type BaseWindow } from "electron";
+import { app, Notification, protocol, screen, session, type BaseWindow } from "electron";
 import type { ConfigStore } from "../../core/config.ts";
 import type { KeyringSecretBackend } from "../../core/encryptedStore.ts";
 import type { IdeBridgeServer } from "../../core/ideBridge.ts";
+import { compiledCodeFolder } from "../../core/programStart.ts";
 import type { LocalSecretBackendProbe } from "../../core/secrets.ts";
 import { userCacheDir } from "../../core/transientDirs.ts";
 import type { AttachedDaemonClient } from "../../daemon/attachedClient.ts";
@@ -148,6 +149,9 @@ export function createMainAuxState(): MainAuxState {
 }
 
 export function registerAppProtocolSchemes(scheme: string, legacyScheme: string): void {
+  // Chromium may keep the compiled code of her pages where that of her program is kept, and only
+  // then: never in a packaged app. It changes nothing about what a page's CSP allows.
+  const codeCache = compiledCodeFolder() !== null;
   protocol.registerSchemesAsPrivileged([
     {
       scheme,
@@ -157,6 +161,7 @@ export function registerAppProtocolSchemes(scheme: string, legacyScheme: string)
         supportFetchAPI: true,
         corsEnabled: true,
         stream: true,
+        codeCache,
       },
     },
     {
@@ -167,9 +172,16 @@ export function registerAppProtocolSchemes(scheme: string, legacyScheme: string)
         supportFetchAPI: true,
         corsEnabled: true,
         stream: true,
+        codeCache,
       },
     },
   ]);
+}
+
+/** Before the first page is opened: the folder for the code `registerAppProtocolSchemes` allows. */
+export function keepCompiledPages(): void {
+  const folder = compiledCodeFolder();
+  if (folder !== null) session.defaultSession.setCodeCachePath(join(folder, "pages"));
 }
 
 export function createRecentErrorRecorder(maxEntries = 30): {
@@ -500,16 +512,17 @@ export function attachStageWindowAuxEvents(
     event.preventDefault();
     window.hide();
   });
-  window.on("hide", () => {
+  // Her page is not told of these by the browser (it is not throttled in the background, so it
+  // always counts as visible): it stops drawing, and starts again, when it hears it from here.
+  const seenChanged = (): void => {
     ctx.syncMainWebcamStatus();
     ctx.syncDesktopCursorGazeTimer();
     ctx.sendPresence();
-  });
-  window.on("show", () => {
-    ctx.syncMainWebcamStatus();
-    ctx.syncDesktopCursorGazeTimer();
-    ctx.sendPresence();
-  });
+  };
+  window.on("hide", seenChanged);
+  window.on("show", seenChanged);
+  window.on("minimize", seenChanged);
+  window.on("restore", seenChanged);
   window.on("will-move", () => {
     // Only a move by the user, and only on Windows and macOS (KWin reports a drag itself; X11
     // has no such event). He took hold of her mid-visit: with perching off, she stays put.
@@ -517,12 +530,6 @@ export function attachStageWindowAuxEvents(
     if (!perch?.isVisiting()) return;
     if (!perch.getStatus().enabled) perch.noteSavedPosition(window.getBounds());
     ctx.getWorkPresence()?.onPause();
-  });
-  window.on("minimize", () => {
-    ctx.syncDesktopCursorGazeTimer();
-  });
-  window.on("restore", () => {
-    ctx.syncDesktopCursorGazeTimer();
   });
   window.on("closed", () => {
     ctx.onMainWindowClosed(window);

@@ -445,7 +445,7 @@ export function extractTestClaimCounts(
   return counts;
 }
 
-const FILE_DELETE_COUNT_CLAIM_RE = new RegExp(
+export const FILE_DELETE_COUNT_CLAIM_RE = new RegExp(
   String.raw`\b(?:deleted|removed|erased|wiped|unlinked)\s+(?:all\s+)?(?:the\s+|your\s+|my\s+|our\s+|those\s+|these\s+)?(${NUMBER_OR_CARDINAL_PATTERN})\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b|\b(?:all\s+)?(${NUMBER_OR_CARDINAL_PATTERN})\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?${PASSIVE_AUX_OPTIONAL}(?:deleted|removed|erased|wiped|unlinked)\b`,
   "i",
 );
@@ -456,12 +456,12 @@ export function extractFileDeleteClaimCounts(sentence: string): ClaimCountExpect
   return n !== null ? [{ metric: "filesDeleted", value: n }] : [];
 }
 
-const FILE_CREATE_COUNT_CLAIM_RE = new RegExp(
+export const FILE_CREATE_COUNT_CLAIM_RE = new RegExp(
   String.raw`\bcreated\s+(?:all\s+)?(?:the\s+|your\s+|my\s+|our\s+|those\s+|these\s+)?(${NUMBER_OR_CARDINAL_PATTERN})\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b|\b(?:all\s+)?(${NUMBER_OR_CARDINAL_PATTERN})\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?${PASSIVE_AUX_OPTIONAL}created\b`,
   "i",
 );
 
-const FILE_WRITE_COUNT_CLAIM_RE = new RegExp(
+export const FILE_WRITE_COUNT_CLAIM_RE = new RegExp(
   String.raw`\b(?:saved|wrote|written|updated|edited|modified)\s+(?:all\s+)?(?:the\s+|your\s+|my\s+|our\s+|those\s+|these\s+)?(${NUMBER_OR_CARDINAL_PATTERN})\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?\b|\b(?:all\s+)?(${NUMBER_OR_CARDINAL_PATTERN})\s+(?:[a-z][a-z0-9_-]*\s+){0,2}files?${PASSIVE_AUX_OPTIONAL}(?:saved|written|updated|edited|modified)\b`,
   "i",
 );
@@ -494,7 +494,7 @@ const PLURAL_ENTITY_NOUNS =
 const SINGULAR_ENTITY_NOUNS =
   String.raw`(?:file|document|doc|note|memory|service|server|daemon|container|worker|database|db|email|message|reply|text|notification|recipient|reminder|timer|alarm|script|config|backup|package|dependency)`;
 
-const CARDINAL_ENTITY_RE = new RegExp(
+export const CARDINAL_ENTITY_RE = new RegExp(
   String.raw`\b(?:all\s+)?(?:the\s+|your\s+|my\s+|our\s+|those\s+|these\s+)?(${NUMBER_OR_CARDINAL_PATTERN})\s+(?:of\s+(?:the\s+|your\s+|those\s+|these\s+)?)?(?:[a-z][a-z0-9_-]*\s+){0,2}${PLURAL_ENTITY_NOUNS}\b`,
   "i",
 );

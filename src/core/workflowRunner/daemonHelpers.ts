@@ -13,6 +13,7 @@ import {
   isPrivateWindowTitle,
 } from "../privacyDefaults.ts";
 import { isLocalOnlyLocality } from "../providers/types.ts";
+import { cardFacts } from "../questionFacts.ts";
 import { withoutSecrets } from "../secrets.ts";
 import {
   proposeMemoryRepairPatch,
@@ -128,6 +129,7 @@ export async function putStepToUser(
       command: card.command,
       reason: card.reason,
       askedAt: new Date().toISOString(),
+      facts: cardFacts(card),
     },
     card.sensitive,
     card.signal ?? new AbortController().signal,

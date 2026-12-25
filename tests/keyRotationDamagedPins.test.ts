@@ -417,7 +417,7 @@ describe("A key change is all or nothing", () => {
     const keyring = memoryKeyring();
     await makeProfile(dir, { keyring });
     const damagedPins = await damage(dir, PINS);
-    await damage(dir, "journal.enc");
+    await damage(dir, "conversation.enc");
     const before = await sealedFiles(dir);
     const setsBefore = keyring.sets;
 

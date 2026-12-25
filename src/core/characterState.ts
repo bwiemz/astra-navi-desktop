@@ -1,6 +1,7 @@
 import type { Mood } from "../shared/ipc.ts";
 import type { PostureHint } from "./multimodal.ts";
 import type { TracedCall } from "./trace.ts";
+import { listOfWords, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Authoritative Character Behavior State Machine & Verified-Outcome Honesty Engine.
@@ -200,6 +201,11 @@ export interface OutcomeMismatchTelemetryEvent {
 }
 
 export interface OutcomeSpeechHonestyOptions {
+  /**
+   * True for a clause that a call of the turn stands behind by its own words: a script
+   * `send-mail.sh`, a click on "Send". The ledger knows only that such a call ended well.
+   */
+  backed?: (clause: string) => boolean;
   now?: () => string;
   onTelemetry?: (event: OutcomeMismatchTelemetryEvent) => void;
 }
@@ -397,6 +403,9 @@ export function classifyToolOutcome(input: ClassifyToolOutcomeInput): ToolOutcom
       RESULT_CANCELLED_RE.test(resultText)
     ) {
       kind = "cancelled";
+    } else if (tool === "phone" && /^(?:Sent|Shown on)\b/.test(resultText)) {
+      // What was sent is quoted in the answer, so none of its words may be read as an outcome.
+      kind = "verified_complete";
     } else if (
       sentFlag === false ||
       statusRaw === "draft" ||
@@ -1145,7 +1154,7 @@ export function enforceOutcomeSpeechHonesty(
           if (!rule.pattern.test(updated)) continue;
           rule.pattern.lastIndex = 0;
 
-          if (isDeliveryClaimPermitted(rule, updated, summary)) {
+          if (isDeliveryClaimPermitted(rule, updated, summary) || options.backed?.(updated) === true) {
             continue;
           }
 
@@ -1226,6 +1235,9 @@ interface StateModalityPreset {
   buildFallback: (detail?: string) => string;
 }
 
+/** A detail that already ends in a question mark or a full stop gets no second one. */
+const sentence = (detail: string): string => (/[.?!…]$/.test(detail) ? detail : `${detail}.`);
+
 const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
   idle: {
     gaze: { target: "user", weight: 0.35 },
@@ -1266,7 +1278,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Working on task",
     buildFallback: (detail) =>
       detail
-        ? `[Working] Astra is working: ${detail}.`
+        ? `[Working] Astra is working: ${sentence(detail)}`
         : "[Working] Astra is running your task.",
   },
   waiting_approval: {
@@ -1277,7 +1289,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Waiting for your approval",
     buildFallback: (detail) =>
       detail
-        ? `[Approval needed] Action paused for your decision: ${detail}.`
+        ? `[Approval needed] Stopped until you answer: ${sentence(detail)}`
         : "[Approval needed] An action is paused and waiting for your approval.",
   },
   drafted_only: {
@@ -1288,7 +1300,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Draft prepared — not sent yet",
     buildFallback: (detail) =>
       detail
-        ? `[Draft ready] Draft prepared (not sent yet): ${detail}. Review before sending.`
+        ? `[Draft ready] Draft prepared (not sent yet): ${sentence(detail)} Review before sending.`
         : "[Draft ready] Draft prepared (not sent yet). Review before sending.",
   },
   verified_complete: {
@@ -1299,7 +1311,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Completed and verified",
     buildFallback: (detail) =>
       detail
-        ? `[Verified] Confirmed complete: ${detail}.`
+        ? `[Verified] Confirmed complete: ${sentence(detail)}`
         : "[Verified] Action completed and verified.",
   },
   error_alert: {
@@ -1310,7 +1322,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     defaultText: "Needs your attention",
     buildFallback: (detail) =>
       detail
-        ? `[Attention] Issue detected: ${detail}.`
+        ? `[Attention] Issue detected: ${sentence(detail)}`
         : "[Attention] Something needs your attention.",
   },
   recap: {
@@ -1320,7 +1332,7 @@ const STATE_PRESETS: Readonly<Record<CharacterState, StateModalityPreset>> = {
     badge: "[Recap]",
     defaultText: "Catching you up",
     buildFallback: (detail) =>
-      detail ? `[Recap] Summary ready: ${detail}.` : "[Recap] Your recap summary is ready.",
+      detail ? `[Recap] Summary ready: ${sentence(detail)}` : "[Recap] Your recap summary is ready.",
   },
   speaking: {
     gaze: { target: "user", weight: 0.9 },
@@ -1438,6 +1450,21 @@ export class CharacterStateMachine {
       this.listeners.delete(listener);
     };
   }
+
+  /** Her caption and what she last finished. Once it goes she is shown idle, saying nothing. */
+  readonly words: WordsKept = listOfWords<CharacterStateFrame>({
+    all: () => [this.current],
+    // Idle, only the detail is anyone's: the caption is the app's own.
+    words: ({ state, caption, outcomeSummary }) => [
+      state === "idle" ? null : caption.text,
+      caption.detail,
+      ...textsIn(outcomeSummary),
+    ],
+    at: ({ updatedAt }) => updatedAt,
+    remove: () => {
+      this.dispatch({ type: "idle" });
+    },
+  });
 
   setAvatarVisible(visible: boolean): CharacterStateFrame {
     return this.dispatch({ type: "avatar_visibility_changed", avatarVisible: visible });

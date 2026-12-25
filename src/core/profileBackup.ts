@@ -10,6 +10,7 @@ import {
   SELF_CHECKED_SEALED_FILES,
   selfCheckedFileNotice,
 } from "./encryptedStore.ts";
+import { FORGETS_LEFT_SEALED_FILE } from "./brain/forgetsLeft.ts";
 import { HELD_FOR_LATER_FILE } from "./heldForLaterFiles.ts";
 import {
   quarantineLockedDataDir,
@@ -31,6 +32,7 @@ import { PROJECT_WATCH_LEDGER_SEALED_FILE } from "./projectWatchLedger.ts";
 import { CRASH_HEALTH_SEALED_FILE } from "./crashReport.ts";
 import { ERASURE_RECEIPTS_SEALED_FILE } from "./erasureCascade.ts";
 import { WHITEBOX_PROBES_SEALED_FILE } from "./whiteBoxProbes.ts";
+import { WORKER_COPIES_SEALED_FILE } from "./worktreeNotes.ts";
 import { INTERRUPTION_LOG_SEALED_FILE } from "./interruptionTelemetry.ts";
 import { PORTAL_TOKENS_SEALED_FILE } from "./platform/xdgPortal.ts";
 import { PROCEDURAL_SKILLS_DB_FILE } from "./proceduralSkillStore.ts";
@@ -284,6 +286,8 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   new RegExp(`^${PROJECT_KNOWLEDGE_GRAPH_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${CONCIERGE_SDJWT_VAULT_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${COMMITMENTS_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  // What is still to be forgotten: without it a restored conversation would keep that for good.
+  new RegExp(`^${FORGETS_LEFT_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 export function isPatternStateFile(name: string): boolean {
@@ -386,6 +390,8 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   // Machine-local durable job queue & workflow checkpoints (in-flight external action fences and
   // receipts): kept on this computer so restoring a profile never replays local external effects.
   "durable-execution.enc",
+  // What this computer's copies of projects for workers were started from.
+  WORKER_COPIES_SEALED_FILE,
   // Which plain files in this folder are hers (`sealedSince.ts`): this folder's, not the
   // profile's. A restore notes there the plain files an older version's backup brings.
   SEALED_SINCE_FILE,

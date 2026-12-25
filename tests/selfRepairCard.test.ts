@@ -1555,6 +1555,10 @@ describe("the card is live on the Workbench page", () => {
       const shown = page?.queryAll("#panel-missions article.card[data-panel='repairs']")[0];
       return shown === undefined ? "" : (page?.text(shown) ?? "");
     };
+    // With nothing to repair the log is one line of the list, opened by a press.
+    const entry = page.queryAll("#panel-missions .task[data-id='repairs']")[0];
+    if (!entry) throw new Error("the list has no line for her repair log");
+    page.click(entry);
     expect(card()).toContain(EMPTY);
     // What the page read to draw itself once; a repair change reads only the card's snapshot.
     const policyReads = page.calls("studio:policy-snapshot").length;

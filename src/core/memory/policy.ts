@@ -1,10 +1,7 @@
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { hasSpoofedProvenanceBadge } from "../memoryProvenance.ts";
 import { tokenize } from "../memoryText.ts";
-import {
-  normalizeFileUriCandidate,
-  normalizeLeadingEncodedUrlPrefix,
-} from "../privacyDefaults.ts";
+import { normalizeFileUriCandidate, normalizeLeadingEncodedUrlPrefix } from "../privacyDefaults.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { hasUnseen, withoutUnseen } from "../unseen.ts";
 import {
@@ -337,21 +334,23 @@ export function isGraphEdgeExcluded(
   edge: { sourceEntity: string; relation: string; targetEntity: string },
 ): boolean {
   if (!policy) return false;
-  if (
-    policy.isMemoryExcluded({
-      subject: edge.sourceEntity,
-      field: edge.relation,
-      value: edge.targetEntity,
-      tags: [edge.sourceEntity, edge.relation, edge.targetEntity],
-      text: `${edge.sourceEntity} ${edge.relation} ${edge.targetEntity}`,
-    })
-  ) {
-    return true;
-  }
-  return (
-    policy.isExcluded({ path: edge.sourceEntity, url: edge.sourceEntity }) ||
-    policy.isExcluded({ path: edge.relation, url: edge.relation }) ||
-    policy.isExcluded({ path: edge.targetEntity, url: edge.targetEntity })
+  const names = [edge.sourceEntity, edge.relation, edge.targetEntity];
+  // `normalizeEntity` took the capitals of an edge's names, those of a path among them.
+  const lostCase = { lostCase: true };
+  return policy.keptVerdict(
+    edge,
+    names,
+    () =>
+      policy.isMemoryExcluded(
+        {
+          subject: edge.sourceEntity,
+          field: edge.relation,
+          value: edge.targetEntity,
+          tags: names,
+          text: names.join(" "),
+        },
+        lostCase,
+      ) || names.some((name) => policy.isExcluded({ path: name, url: name }, lostCase)),
   );
 }
 
@@ -453,8 +452,106 @@ export function activeSameMemory(
 
 const CJK_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
+/** Scripts written without a space between two words. */
+const UNSPACED =
+  "[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\p{Script=Thai}\\p{Script=Lao}\\p{Script=Khmer}\\p{Script=Myanmar}\\p{Script=Tibetan}]";
+const UNSPACED_RE = new RegExp(UNSPACED, "u");
+
+/** The scripts that do put spaces between words: a letter of another one begins another word. */
+const SPACED_SCRIPTS = [
+  "Latin",
+  "Cyrillic",
+  "Greek",
+  "Arabic",
+  "Hebrew",
+  "Armenian",
+  "Georgian",
+  "Devanagari",
+  "Bengali",
+  "Gurmukhi",
+  "Gujarati",
+  "Tamil",
+  "Telugu",
+  "Kannada",
+  "Malayalam",
+].map((name) => [name, new RegExp(`\\p{Script=${name}}`, "u")] as const);
+
+/**
+ * What makes a longer word of a term when it stands beside `edge`, the term's first or last
+ * character: a digit, or a letter of the same script. "Martenson" is another name; the name is
+ * whole in "Martenさん", "marten.holt@…" and "marten_2024.png".
+ */
+function joinedTo(edge: string): string {
+  const script = SPACED_SCRIPTS.find(([, letter]) => letter.test(edge));
+  return script ? `[\\p{N}\\p{Script=${script[0]}}]` : `(?:\\p{N}|(?!${UNSPACED})\\p{L})`;
+}
+
 function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * How a term and what is searched for it are both written: in lower case, and with an accented
+ * letter as one character ("ü" can also be a "u" and a mark after it, as a file name on a Mac has
+ * it). The Turkish dotted and dotless i are one letter here, as "IBRAHIM" is written with either.
+ */
+function folded(text: string): string {
+  const lower = text.toLowerCase();
+  if (!/[^\0-\x7f]/.test(lower)) return lower;
+  const composed = /[\u0300-\uffff]/.test(lower) ? lower.normalize("NFC") : lower;
+  return composed.replace(/i\u0307|[ıςſ]/g, (sign) =>
+    sign === "ς" ? "σ" : sign === "ſ" ? "s" : "i",
+  );
+}
+
+/** What may stand between two words of a term: "Marten Holt", "Marten_Holt", "marten.holt". */
+const BETWEEN = "(?:[\\s._+·・‐-―-]|%20)";
+/** Two words this long are the same two when written as one: "MartenHolt", but not "a way". */
+const CAN_RUN_TOGETHER = new RegExp(`^(?:\\p{L}{4,}|${UNSPACED}+)$`, "u");
+
+interface CompiledTerm {
+  /** How the term begins, as it stands in any text that holds it. */
+  readonly start: string;
+  /** The whole term, from where its beginning was found. */
+  readonly whole: RegExp;
+}
+
+/**
+ * A term as whole words, for text that is `folded`. Its own words may stand on two lines, be
+ * joined by a sign (a file or a mail address), or be run together. In a script without spaces it
+ * counts anywhere, as nothing sets words apart there.
+ */
+function compileTerm(term: string): CompiledTerm {
+  const parts = folded(term).split(/(\s+|(?<=\p{L})[._-]+(?=\p{L}))/u);
+  const words = parts.filter((_, i) => i % 2 === 0);
+  let source = "";
+  words.forEach((word, i) => {
+    if (i > 0) {
+      const sides = [words[i - 1] ?? "", word];
+      if (!sides.every((side) => /\p{L}/u.test(side))) source += "\\s+";
+      else source += BETWEEN + (sides.every((side) => CAN_RUN_TOGETHER.test(side)) ? "*" : "+");
+    }
+    source += escapeRegExpLiteral(word);
+  });
+  const letters = Array.from(words.join(""));
+  const anywhere = UNSPACED_RE.test(term);
+  const before = anywhere ? "" : `(?<!${joinedTo(letters[0] ?? "")})`;
+  // A mark after it belongs to the letter it is on: "กา" is not in "ก่า".
+  const after = anywhere
+    ? CJK_SCRIPT_RE.test(term)
+      ? ""
+      : "(?!\\p{M})"
+    : `(?!${joinedTo(letters.at(-1) ?? "")})`;
+  return { start: words[0] ?? "", whole: new RegExp(`${before}${source}${after}`, "uy") };
+}
+
+/** Whether `text`, which is `folded`, holds the term. Only where it begins is it looked at closely. */
+function holdsTerm(text: string, { start, whole }: CompiledTerm): boolean {
+  for (let at = text.indexOf(start); at !== -1; at = text.indexOf(start, at + 1)) {
+    whole.lastIndex = at;
+    if (whole.test(text)) return true;
+  }
+  return false;
 }
 
 /**
@@ -466,14 +563,12 @@ export function filterErasureMatchTokens(tokens: readonly string[] | undefined):
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of tokens) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const lowered = trimmed.toLowerCase();
-    const ok =
-      lowered.length >= 3 || (lowered.length >= 2 && CJK_SCRIPT_RE.test(lowered));
-    if (!ok || seen.has(lowered)) continue;
-    seen.add(lowered);
-    out.push(lowered);
+    const token = folded(raw.trim().replace(/\s+/g, " "));
+    if (!token) continue;
+    const ok = token.length >= 3 || (token.length >= 2 && CJK_SCRIPT_RE.test(token));
+    if (!ok || seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
   }
   return out;
 }
@@ -486,44 +581,120 @@ export function filterErasureMatchTokens(tokens: readonly string[] | undefined):
 export function matchesWholeTerm(haystack: string, token: string): boolean {
   const needle = token.trim();
   if (!haystack || !needle) return false;
-  if (CJK_SCRIPT_RE.test(needle)) {
-    return haystack.toLowerCase().includes(needle.toLowerCase());
-  }
-  const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExpLiteral(needle)}(?![\\p{L}\\p{N}_])`, "iu");
-  return re.test(haystack);
+  return holdsTerm(folded(haystack), compileTerm(needle));
+}
+
+export interface ErasureMatcher {
+  readonly tokens: readonly string[];
+  matches(haystack: string): boolean;
+  /** `matches` for text that may be saved JSON: see `savedTextMatches`. */
+  matchesSaved(text: string): boolean;
 }
 
 /**
  * Compiles a batch of filtered erasure tokens once so multi-row scans stay fast.
  */
-export function compileErasureTokenMatcher(
-  tokens: readonly string[] | undefined,
-): { readonly tokens: readonly string[]; matches(haystack: string): boolean } {
+export function compileErasureTokenMatcher(tokens: readonly string[] | undefined): ErasureMatcher {
   const filtered = filterErasureMatchTokens(tokens);
-  if (filtered.length === 0) {
-    return { tokens: filtered, matches: () => false };
-  }
-  const cjkTokens: string[] = [];
-  const wordRegexes: RegExp[] = [];
-  for (const tok of filtered) {
-    if (CJK_SCRIPT_RE.test(tok)) {
-      cjkTokens.push(tok);
-    } else {
-      wordRegexes.push(
-        new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExpLiteral(tok)}(?![\\p{L}\\p{N}_])`, "iu"),
-      );
-    }
-  }
+  const terms = filtered.map(compileTerm);
+  // Its beginning stands in saved JSON as it is, unless JSON writes one of its signs otherwise.
+  const plainStarts = terms.every(({ start }) => !/["\\/\p{Cc}]/u.test(start));
+  const holds = (text: string): boolean => terms.some((term) => holdsTerm(text, term));
   return {
     tokens: filtered,
-    matches(haystack: string): boolean {
-      if (!haystack) return false;
-      if (wordRegexes.some((re) => re.test(haystack))) return true;
-      if (cjkTokens.length > 0) {
-        const lower = haystack.toLowerCase();
-        return cjkTokens.some((tok) => lower.includes(tok));
+    matches: (haystack) => haystack !== "" && terms.length > 0 && holds(folded(haystack)),
+    matchesSaved(saved: string): boolean {
+      if (saved === "" || terms.length === 0) return false;
+      const text = folded(saved);
+      if (holds(text)) return true;
+      if (!text.includes("\\")) return false;
+      // Undoing the escapes costs more than all the rest: only where a term could come of it.
+      const possible =
+        !plainStarts ||
+        /\\u[0-9a-f]{4}/.test(text) ||
+        terms.some(({ start }) => text.includes(start));
+      if (!possible) return false;
+      // JSON kept inside JSON has its escapes escaped again.
+      let plain = saved;
+      for (let layer = 0; layer < 3 && plain.includes("\\"); layer += 1) {
+        plain = withoutJsonEscapes(plain);
+        if (holds(folded(plain))) return true;
       }
       return false;
     },
   };
+}
+
+/**
+ * How much of `token` stands at the end of `text`, for one that was cut off inside it: the length
+ * of the longest beginning of it that is there as a word of its own, or 0.
+ */
+export function cutTermLength(text: string, token: string): number {
+  const said = folded(text);
+  const joined = new RegExp(`${joinedTo(Array.from(token)[0] ?? "")}$`, "u");
+  const anywhere = UNSPACED_RE.test(token);
+  for (let length = token.length - 1; length > 0; length -= 1) {
+    if (!said.endsWith(token.slice(0, length))) continue;
+    if (anywhere || !joined.test(said.slice(0, said.length - length))) return length;
+  }
+  return 0;
+}
+
+/** What a text cut off inside a term has left of it, at its end. */
+export interface CutTerm {
+  readonly length: number;
+  /**
+   * Whether that tells which term it was: at least six letters of it, and past its first word if it
+   * has more ("Marten H", "Theodo"). Less is as good as any other word ("the", "Andrew").
+   */
+  readonly certain: boolean;
+}
+
+/** The beginning of a term that `piece`, a text the app cut off there, ends with; null when none. */
+export function cutTermAt(matcher: ErasureMatcher, piece: string): CutTerm | null {
+  let longest = 0;
+  let certain = false;
+  for (const token of matcher.tokens) {
+    const cjk = CJK_SCRIPT_RE.test(token);
+    const length = cutTermLength(piece, token);
+    if (length < (cjk ? 2 : 3)) continue;
+    longest = Math.max(longest, length);
+    if (length >= (cjk ? 3 : 6) && (cjk || length > token.search(/\s/) + 1)) certain = true;
+  }
+  return longest === 0 ? null : { length: longest, certain };
+}
+
+/**
+ * What an erase leaves of a text the app keeps cut to `max` characters, with "…" after them: null
+ * when it holds a term, or was certainly cut off inside one. When it may only have been, the text
+ * stays without that last piece of a word: "Let me think about the…" says nothing of a Theodore.
+ */
+export function keptTextWithout(matcher: ErasureMatcher, text: string, max: number): string | null {
+  if (matcher.matches(text)) return null;
+  // He can end a sentence with "…" himself: only at that length was it the app.
+  if (text.length !== max + 1 || !text.endsWith("…")) return text;
+  const piece = text.slice(0, -1).normalize("NFC");
+  const cut = cutTermAt(matcher, piece);
+  if (cut === null) return text;
+  return cut.certain ? null : `${piece.slice(0, piece.length - cut.length).trimEnd()}…`;
+}
+
+const JSON_ESCAPE_RE = /\\(?:u([0-9a-f]{4})|(.))/gi;
+
+function withoutJsonEscapes(text: string): string {
+  return text.replace(JSON_ESCAPE_RE, (_all, code: string | undefined, sign: string) => {
+    if (code !== undefined) return String.fromCharCode(Number.parseInt(code, 16));
+    return /[bfnrt]/i.test(sign) ? " " : sign;
+  });
+}
+
+/**
+ * Whether saved JSON holds a term, whatever shape it has (a copy she could not read as a record
+ * included). Its escapes are undone first: in `"\nMarten"` the name follows a line break, not an "n".
+ */
+export function savedTextMatches(
+  matcher: Pick<ErasureMatcher, "matchesSaved">,
+  text: string,
+): boolean {
+  return matcher.matchesSaved(text);
 }

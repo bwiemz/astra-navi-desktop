@@ -219,7 +219,9 @@ final class Phase4VoiceQrTests: XCTestCase {
         let base = try ProtocolFixture.load()
         let creds = try base.credentials(session: "{session}")
 
-        let replyAudio = Data([0x4F, 0x70, 0x75, 0x73, 0x01, 0x02, 0x03, 0x04])
+        let replyAudio = Data([0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04])
+        let unnamedAudio = Data([0x7F, 0x7F])
+        let named = VoiceReplyFormat(codec: .pcm16, sampleRate: 24_000)
         let mockTask = MockVoiceSocketTask()
         let transport = VoiceStreamTransport { _, _, _ in mockTask }
         let client = VoiceStreamClient()
@@ -245,6 +247,9 @@ final class Phase4VoiceQrTests: XCTestCase {
                 try await client.sendEnd()
 
                 await mockTask.push(.message(.string("{\"type\":\"lane\",\"lane\":\"cpu_fast\",\"reason\":\"game_mode\"}")))
+                // This phone sends Opus: sound is played only once the Station said what it is.
+                await mockTask.push(.message(.data(unnamedAudio)))
+                await mockTask.push(.message(.string("{\"type\":\"started\",\"codec\":\"opus\",\"replyCodec\":\"pcm16\",\"replySampleRate\":24000}")))
                 await mockTask.push(.message(.data(replyAudio)))
                 await mockTask.push(.message(.string("{\"type\":\"interrupted\"}")))
                 await mockTask.push(.message(.string("{\"type\":\"reply-end\",\"turnId\":\"turn-1\",\"lane\":\"cpu_fast\"}")))
@@ -254,7 +259,13 @@ final class Phase4VoiceQrTests: XCTestCase {
         }
 
         XCTAssertTrue(events.contains(.laneChanged(lane: "cpu_fast", reason: "game_mode")))
-        XCTAssertTrue(events.contains(.audioChunk(replyAudio)))
+        XCTAssertTrue(events.contains(.replyFormat(named)))
+        let played = events.compactMap { event -> Data? in
+            guard case let .audioChunk(audio, format) = event else { return nil }
+            XCTAssertEqual(format, named)
+            return audio
+        }
+        XCTAssertEqual(played, [replyAudio])
         XCTAssertTrue(events.contains(.interrupted))
         XCTAssertTrue(events.contains(.turnComplete(mood: "happy")))
         XCTAssertTrue(events.contains(.closed(.replaced)))
@@ -271,7 +282,16 @@ final class Phase4VoiceQrTests: XCTestCase {
             VoiceStreamClient.parseServerTextFrame("{\"type\":\"turn_complete\",\"mood\":\"sad\"}"),
             .turnComplete(mood: "sad")
         )
-        XCTAssertTrue(VoiceStreamClient.makeStartFrameJSON(config: VoiceStreamConfig()).contains("\"raw\":true"))
+        let start = VoiceStreamClient.makeStartFrameJSON(config: VoiceStreamConfig())
+        XCTAssertTrue(start.contains("\"raw\":true"))
+        XCTAssertTrue(start.contains("\"replyCodec\":\"pcm16\",\"replySampleRate\":24000"))
+        // A Station from before the field: right for a PCM16 turn, unknown for an Opus one.
+        XCTAssertNil(VoiceStreamClient.parseServerTextFrame("{\"type\":\"started\",\"codec\":\"opus\"}"))
+        XCTAssertNil(VoiceReplyFormat.assumed(for: VoiceStreamConfig()))
+        XCTAssertEqual(
+            VoiceReplyFormat.assumed(for: VoiceStreamConfig(codec: .pcm16, sampleRate: 16_000)),
+            VoiceReplyFormat(codec: .pcm16, sampleRate: 16_000)
+        )
 
         let sent = mockTask.snapshotSent()
         XCTAssertTrue(sent.contains(.data(Data([0xAA, 0xBB, 0xCC, 0xDD]))))

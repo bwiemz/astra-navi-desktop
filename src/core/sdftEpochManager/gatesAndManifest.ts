@@ -232,6 +232,19 @@ export function clearVerifiedBaseModelSha256Cache(): void {
   verifiedBaseModelSha256Cache.clear();
 }
 
+/** Which file a base model path names now: `key` changes whenever the file does, without reading it. */
+export async function baseModelFileIdentity(
+  filePath: string,
+): Promise<{ real: string; key: string }> {
+  const abs = resolve(filePath);
+  const real = await realpath(abs).catch(() => abs);
+  const st = await stat(real, { bigint: true });
+  if (!st.isFile() || st.size <= 0n) {
+    throw new Error(`Base model path "${basename(real)}" is not a non-empty regular file.`);
+  }
+  return { real, key: `${real}|${st.ino}|${st.size}|${st.mtimeNs}|${st.ctimeNs}` };
+}
+
 /**
  * Computes the cryptographic SHA-256 content digest of a base model file on disk via streaming I/O
  * (safe for multi-GB GGUF weights) and caches the result keyed by `(realPath, ino, size, mtimeNs,
@@ -242,13 +255,7 @@ export async function computeVerifiedBaseModelSha256(filePath: string): Promise<
   if (!trimmed || trimmed.includes("\0")) {
     throw new Error("Base model path must be a non-empty string without NUL bytes.");
   }
-  const abs = resolve(trimmed);
-  const real = await realpath(abs).catch(() => abs);
-  const st = await stat(real, { bigint: true });
-  if (!st.isFile() || st.size <= 0n) {
-    throw new Error(`Base model path "${basename(real)}" is not a non-empty regular file.`);
-  }
-  const cacheKey = `${real}|${st.ino.toString()}|${st.size.toString()}|${st.mtimeNs.toString()}|${st.ctimeNs.toString()}`;
+  const { real, key: cacheKey } = await baseModelFileIdentity(trimmed);
   const cached = verifiedBaseModelSha256Cache.get(cacheKey);
   if (cached) {
     verifiedBaseModelSha256Cache.delete(cacheKey);

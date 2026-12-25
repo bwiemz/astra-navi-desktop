@@ -33,6 +33,8 @@ import { dirname, join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { ActionTransactionRunner } from "../src/core/actionTransaction.ts";
 import type { ToolHost } from "../src/core/agentTools.ts";
 import { Brain } from "../src/core/brain.ts";
@@ -85,11 +87,21 @@ const execFileAsync = promisify(execFile);
 
 const toMiB = (bytes: number): number => Number((bytes / (1024 * 1024)).toFixed(2));
 
+/**
+ * V8's collector, also where node was not started with `--expose-gc` (as in the unit tests): what
+ * the run holds on to is only seen once the garbage is gone. Without it the "drift" was mostly
+ * garbage, 102 MiB on a busy machine for a run that keeps 40.
+ */
+function collector(): () => void {
+  if (typeof globalThis.gc === "function") return globalThis.gc as () => void;
+  setFlagsFromString("--expose-gc");
+  return runInNewContext("gc") as () => void;
+}
+
 function forceGc(): void {
-  if (typeof globalThis.gc === "function") {
-    globalThis.gc();
-    globalThis.gc();
-  }
+  const gc = collector();
+  gc();
+  gc();
 }
 
 function activeTimerCount(): number {

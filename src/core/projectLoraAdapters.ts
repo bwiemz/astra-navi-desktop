@@ -4,6 +4,7 @@ import { lstat, mkdir, open, readdir, readFile, unlink } from "node:fs/promises"
 import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import {
@@ -499,7 +500,7 @@ export async function evaluateProjectLoraCanaryRecall(input: {
 
 // ─── Sealed Registry Schema (`project-lora-adapters.enc`) ───────────────────
 
-const ProjectLoraManifestRecordSchema = z
+const ProjectLoraManifestRecordSchema = lazySchema(() => z
   .object({
     adapterId: z.string().min(8).max(64),
     projectScopeId: z.string().min(1).max(96),
@@ -524,11 +525,11 @@ const ProjectLoraManifestRecordSchema = z
     activeInLlamaServer: z.boolean(),
     lastSwapLatencyMs: z.number().min(0).nullable(),
   })
-  .strict();
+  .strict());
 
 export type ProjectLoraManifestRecord = z.infer<typeof ProjectLoraManifestRecordSchema>;
 
-const ProjectLoraShredAuditEntrySchema = z
+const ProjectLoraShredAuditEntrySchema = lazySchema(() => z
   .object({
     shredId: z.string().min(8).max(64),
     projectScopeHashPrefix: z.string().min(8).max(32),
@@ -539,11 +540,11 @@ const ProjectLoraShredAuditEntrySchema = z
     residualFiles: z.number().int().min(0),
     reason: z.string().min(1).max(180),
   })
-  .strict();
+  .strict());
 
 export type ProjectLoraShredAuditEntry = z.infer<typeof ProjectLoraShredAuditEntrySchema>;
 
-const ProjectLoraRegistryDocSchema = z
+const ProjectLoraRegistryDocSchema = lazySchema(() => z
   .object({
     schemaVersion: z.literal(1),
     baseModelMutationPolicy: z.literal(BASE_MODEL_MUTATION_POLICY),
@@ -554,7 +555,7 @@ const ProjectLoraRegistryDocSchema = z
     shredAudit: z.array(ProjectLoraShredAuditEntrySchema).max(200),
     updatedAtMs: z.number().int().min(0),
   })
-  .strict();
+  .strict());
 
 type ProjectLoraRegistryDoc = z.infer<typeof ProjectLoraRegistryDocSchema>;
 

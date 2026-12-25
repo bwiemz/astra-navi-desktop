@@ -9,8 +9,11 @@ import {
   cleanNoToolExamples,
   correctedPairs,
   type TracedCall,
+  traceTools,
+  traceWords,
   type TurnTrace,
 } from "./trace.ts";
+import { allWords, listOfWords, logOfWords, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Turns reply traces (and eval reports) into:
@@ -27,6 +30,8 @@ export interface PreferencePair {
   kind: "preference";
   from: string;
   brain: string;
+  /** When the reply it was made of began; not there in one an older version kept. */
+  at?: string;
   prompt: string;
   offered: string[];
   found: string;
@@ -48,6 +53,8 @@ export interface SftExample {
   id: string;
   text: string;
   spans: [number, number][];
+  /** When the reply it was made of began; not there in one an older version kept. */
+  at?: string;
   meta?: {
     source: "corrected" | "clean";
     from: string;
@@ -727,8 +734,17 @@ export class TrainingSink {
 
     this.previousUserTurn = trace.kind === "user" ? trace : null;
 
-    if (pairsOut.length > 0) this.appendLines(this.pairs, pairsOut);
-    if (sftOut.length > 0) this.appendLines(this.sft, sftOut);
+    const { at } = trace;
+    if (pairsOut.length > 0)
+      this.appendLines(
+        this.pairs,
+        pairsOut.map((row) => ({ ...row, at })),
+      );
+    if (sftOut.length > 0)
+      this.appendLines(
+        this.sft,
+        sftOut.map((row) => ({ ...row, at })),
+      );
   }
 
   /**
@@ -780,4 +796,33 @@ export class TrainingSink {
   whenWritten(): Promise<void> {
     return this.writing;
   }
+
+  readonly words: WordsKept = allWords(
+    listOfWords<TurnTrace>({
+      all: () => (this.previousUserTurn ? [this.previousUserTurn] : []),
+      words: traceWords,
+      tools: traceTools,
+      at: (trace) => trace.at,
+      remove: () => {
+        this.previousUserTurn = null;
+      },
+    }),
+    logOfWords<PreferencePair>(() => this.pairs, {
+      words: (pair) => [
+        pair.prompt,
+        pair.rejected_hallucinated_reply,
+        pair.verified_tool_trajectory?.reply,
+        ...(pair.verified_tool_trajectory?.calls ?? []).flatMap((call) => [
+          call.input,
+          call.result,
+        ]),
+      ],
+      tools: (pair) => (pair.verified_tool_trajectory?.calls ?? []).map((call) => call.tool),
+      at: (pair) => pair.at,
+    }),
+    logOfWords<SftExample>(() => this.sft, {
+      words: (example) => [example.text],
+      at: (example) => example.at,
+    }),
+  );
 }

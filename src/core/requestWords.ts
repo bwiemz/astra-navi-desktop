@@ -40,6 +40,7 @@ export function describeRequest(
         title: "Run this command?",
         detail: stringField(input, "command") ?? "",
         note: stringField(input, "why"),
+        noteIsHers: true,
       };
     case TOOLS.writeFile: {
       const content = stringField(input, "content") ?? "";
@@ -154,6 +155,7 @@ export function describeRequest(
         title: "Start this job in the background?",
         detail: stringField(input, "command") ?? "",
         note: stringField(input, "title"),
+        noteIsHers: true,
       };
     case TOOLS.agenda: {
       const action = stringField(input, "action");
@@ -368,6 +370,7 @@ export function describeRequest(
           title: "Let her do this on another machine?",
           detail: describeRemoteForRecord(input),
           note: step.why ?? null,
+          noteIsHers: true,
         };
       } catch {
         return { title: "Let her work on another machine?", detail: "", note: null };

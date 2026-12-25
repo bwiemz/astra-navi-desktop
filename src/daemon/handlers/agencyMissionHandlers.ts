@@ -19,6 +19,7 @@ import { withoutSecrets } from "../../core/learner.ts";
 import type { McpHub, McpPendingDriftReview, McpServerConfig } from "../../core/mcpClient.ts";
 import type { ApprovalCard, ApprovalDesk } from "../../core/missionApproval.ts";
 import type { MissionInboxStore } from "../../core/missionInbox.ts";
+import { cardFacts } from "../../core/questionFacts.ts";
 import {
   stepKindOf,
   unseenInCommand,
@@ -235,6 +236,7 @@ export function createAgencyMissionHandlers(
       askedAt: new Date().toISOString(),
       sensitive: true,
     };
+    card.facts = cardFacts(card);
     try {
       if (deps.onAskUserStep) {
         const res = await deps.onAskUserStep(card, true, controller.signal);

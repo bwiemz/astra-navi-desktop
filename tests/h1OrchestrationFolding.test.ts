@@ -34,13 +34,15 @@ import {
   type WireContextMessage,
 } from "../src/core/contextFit.ts";
 import {
-  canonicalizeToolSchemasForKvPrefix,
   ContextFoldTracker,
   DEFAULT_PRE_ROT_CONTEXT_TOKENS,
   foldWireSubTrajectories,
+} from "../src/core/contextFolding.ts";
+import {
+  canonicalizeToolSchemasForKvPrefix,
   SessionKvPrefixStabilizer,
   splitStaticSystemPrefix,
-} from "../src/core/contextFolding.ts";
+} from "../src/core/kvPrefix.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
 import {

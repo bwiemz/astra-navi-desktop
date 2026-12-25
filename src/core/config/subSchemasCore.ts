@@ -120,7 +120,8 @@ export const InferenceConfigSchema = z
         kvCacheValuePrecision: z.enum(["f16", "f8_e4m3", "q8_0", "q4_0"]).optional(),
         enableHiddenStateProbe: z.boolean().optional(),
         cpuMoeLayers: z.number().int().min(1).max(256).nullable().default(null),
-        parallelSlots: z.number().int().min(1).max(8).default(1),
+        /** The same as with nothing saved (`DEFAULT_PARALLEL_SLOTS`). */
+        parallelSlots: z.number().int().min(1).max(8).default(2),
         rpcTunnels: z
           .array(
             z.discriminatedUnion("mode", [

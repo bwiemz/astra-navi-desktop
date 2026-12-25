@@ -1,4 +1,5 @@
 import {
+  isFileName,
   normalizeFileUriCandidate,
   normalizeLeadingEncodedUrlPrefix,
 } from "../privacyDefaults.ts";
@@ -240,9 +241,14 @@ export function extractDomainCandidates(text: string): string[] {
   const seen = new Set<string>();
   for (const { candidate, line, candStart, candEnd } of scanDomainCandidateMatches(text)) {
     if (isUrlUserinfoDomainMatch(line, candStart, candEnd)) continue;
-    if (!seen.has(candidate)) {
-      seen.add(candidate);
-      out.push(candidate);
+    // `jan@bank.rs`: what follows is a site, though without the scheme it could be a file.
+    const isMailHost =
+      isEmailAddressDomainMatch(line, candStart, candidate) &&
+      isFileName(candidate.toLowerCase(), candidate);
+    const site = isMailHost ? `https://${candidate}` : candidate;
+    if (!seen.has(site)) {
+      seen.add(site);
+      out.push(site);
     }
   }
   return out;

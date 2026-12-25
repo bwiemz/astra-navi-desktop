@@ -5,6 +5,7 @@ import { stripFoldedBranchMarkup } from "../contextFolding.ts";
 import { computeCostUsd, disclosedKindsForTool } from "../costAudit.ts";
 import { CLAIM_CHECK, checkReply } from "../followThrough.ts";
 import { doneLine } from "../interruptionRecord.ts";
+import { failureWords } from "../failureWords.ts";
 import { withoutSecrets } from "../learner.ts";
 import {
   isLoopbackProbeUrl,
@@ -226,7 +227,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         ...(followUp.correction.lookup ? { lookup: true } : {}),
         ...(followUp.correction.keep ? { keep: true } : {}),
         ...(followUp.correction.hintTool ? { hintTool: followUp.correction.hintTool } : {}),
-        ...keptForFollowUp(message),
+        ...keptForFollowUp(message, brain.tracedCalls),
       });
     }
   }
@@ -238,7 +239,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       correction: true,
       wrapUp: true,
       ...(followUps.some((followUp) => followUp.correction?.keep === true) ? { keep: true } : {}),
-      ...keptForFollowUp(message),
+      ...keptForFollowUp(message, brain.tracedCalls),
     });
   }
 
@@ -354,10 +355,11 @@ export async function runFollowThroughAndRecoveriesPhase(
       correction: true,
       emptyRetry: true,
       emptyRetryHadTools: brain.toolsDone > 0,
-      ...keptForFollowUp(message),
+      ...keptForFollowUp(message, brain.tracedCalls),
     });
   }
 
+  const loopStats = ctx.loopGuard?.stats();
   const maxAutoContinuations = resolveMaxAutoContinuations(deps.maxAutoContinuations);
   const currentContinuationIndex = message.continuationIndex ?? 0;
   const hasQueuedContinuationOrFollowUp =
@@ -381,7 +383,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       stepsExecuted: brain.steps,
       stepLimit: effectiveMaxToolSteps,
       successfulToolCalls: brain.toolsDone,
-      loopGuardBreaks: ctx.loopGuard?.stats().loopBreaks ?? 0,
+      loopGuardBreaks: loopStats ? loopStats.loopBreaks + Number(loopStats.goingInCircles) : 0,
       userDeclined: brain.turnRefused,
       hasPendingFollowUp: hasQueuedContinuationOrFollowUp,
       hasWaitingUserMessage: brain.backlog.some((waiting) => !waiting.event),
@@ -401,7 +403,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       correction: true,
       continuation: true,
       continuationIndex: nextIndex,
-      ...keptForFollowUp(message),
+      ...keptForFollowUp(message, brain.tracedCalls),
     });
   }
 
@@ -509,6 +511,13 @@ export async function runFollowThroughAndRecoveriesPhase(
       activeExclusion: ctx.activeExclusion,
       journal: (msg, fc) => brain.journal(msg, fc),
     });
+  } else if (!message.event && !message.correction && !turnDryRun) {
+    brain.lastTurnRecord = {
+      turnId: ctx.turnRecordId,
+      startedAtIso: new Date(ctx.traceBegan).toISOString(),
+      userText: message.text,
+      stopped: true,
+    };
   }
 
   if (hookCtx && hookPipeline && !signal.aborted) {
@@ -868,7 +877,11 @@ export function handleTurnErrorPhase(
       (error.name === "AbortError" || /\babort(?:ed)?\b/i.test(error.message))
         ? new Error(ctx.paramGuardTrippedReason)
         : error;
-    deps.emit({ type: "error", message: plainTurnError(surfacedError) });
+    deps.emit({
+      type: "error",
+      message: plainTurnError(surfacedError),
+      failure: failureWords(surfacedError),
+    });
     if (offMachine.first === null && offMachine.call === null && mayBeHerBrain(error)) {
       brain.repairHint({ kind: "turn-error", errorClass: classifyError(error) });
     }

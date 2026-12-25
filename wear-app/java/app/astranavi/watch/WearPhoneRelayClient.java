@@ -23,7 +23,7 @@ import org.json.JSONObject;
 /**
  * Companion Bluetooth RFCOMM / local paired-phone relay client for Wear OS Watch Station.
  *
- * Allows the watch to relay ptt, approve/deny (NEVER pcOnly!), decide_recovery (NEVER pcOnly!),
+ * Allows the watch to relay talk, approve/deny (NEVER pcOnly!), decide_recovery (NEVER pcOnly!),
  * and handoff_open requests through the paired Android phone (PhoneWearRelayService) whenever
  * the watch lacks direct Wi-Fi or Tailscale connectivity.
  */
@@ -89,14 +89,14 @@ final class WearPhoneRelayClient {
                 || !HANDOFF_TICKET_ID.matcher(ticketId.trim()).matches()) {
             return record(
                     context,
-                    new RelayAttempt(false, "none", "invalid-ticket", "Invalid handoff ticket", ""));
+                    new RelayAttempt(false, "none", "invalid-ticket", words(context, R.string.problem_other), ""));
         }
         String cleanTicket = ticketId.trim();
         String env = buildEnvelope("handoff_open", cleanTicket, true, false, "", cleanTicket);
         if (env == null) {
             return record(
                     context,
-                    new RelayAttempt(false, "none", "encode-error", "Failed to build relay payload", ""));
+                    new RelayAttempt(false, "none", "encode-error", words(context, R.string.problem_other), ""));
         }
         try {
             Intent phoneIntent = buildPhoneHandoffIntent(cleanTicket);
@@ -104,7 +104,8 @@ final class WearPhoneRelayClient {
                 context.startActivity(phoneIntent);
                 return record(
                         context,
-                        new RelayAttempt(true, "local-phone-intent", "", "Opened on Phone", env));
+                        new RelayAttempt(
+                                true, "local-phone-intent", "", words(context, R.string.go_on_phone_open), env));
             }
         } catch (Exception ignored) {
             // Standalone watch without local phone companion package: fall through to Bluetooth relay.
@@ -112,7 +113,8 @@ final class WearPhoneRelayClient {
         if (trySendBluetoothRfcomm(context, env)) {
             return record(
                     context,
-                    new RelayAttempt(true, "bluetooth-rfcomm", "", "Sent handoff to Phone via Bluetooth", env));
+                    new RelayAttempt(
+                            true, "bluetooth-rfcomm", "", words(context, R.string.go_on_phone_open), env));
         }
         return record(
                 context,
@@ -120,7 +122,7 @@ final class WearPhoneRelayClient {
                         false,
                         "phone-unreachable",
                         "phone-unreachable",
-                        "Paired phone unreachable over Bluetooth — open Astra Navi on your phone to continue.",
+                        words(context, R.string.problem_phone_away),
                         env));
     }
 
@@ -131,15 +133,15 @@ final class WearPhoneRelayClient {
             return record(
                     context,
                     new RelayAttempt(
-                            false, "blocked", "pc-only-approval", "Approve on PC only", ""));
+                            false, "blocked", "pc-only-approval", words(context, R.string.ask_on_pc), ""));
         }
         if (proposalId == null || !PROPOSAL_ID.matcher(proposalId.trim()).matches()) {
             return record(
                     context,
-                    new RelayAttempt(false, "none", "invalid-id", "Invalid proposal id", ""));
+                    new RelayAttempt(false, "none", "invalid-id", words(context, R.string.problem_other), ""));
         }
         String env = buildEnvelope("decide_recovery", proposalId.trim(), allow, pcOnly, "", "");
-        return dispatchEnvelope(context, "decide_recovery", env);
+        return dispatchEnvelope(context, env);
     }
 
     static RelayAttempt relayApproval(
@@ -149,28 +151,39 @@ final class WearPhoneRelayClient {
             return record(
                     context,
                     new RelayAttempt(
-                            false, "blocked", "pc-only-approval", "Approve on PC only", ""));
+                            false, "blocked", "pc-only-approval", words(context, R.string.ask_on_pc), ""));
         }
         if (approvalId == null || !APPROVAL_ID.matcher(approvalId.trim()).matches()) {
             return record(
                     context,
-                    new RelayAttempt(false, "none", "invalid-id", "Invalid approval id", ""));
+                    new RelayAttempt(false, "none", "invalid-id", words(context, R.string.problem_other), ""));
         }
         String op = allow ? "approve" : "deny";
         String env = buildEnvelope(op, approvalId.trim(), allow, pcOnly, "", "");
-        return dispatchEnvelope(context, op, env);
+        return dispatchEnvelope(context, env);
     }
 
-    static RelayAttempt relayPttText(Context context, String text) {
+    /**
+     * Not named "ptt": phone apps up to beta 7 know that, and read neither for which PC the words
+     * are nor whose they are.
+     *
+     * @param pc the PC these words were said to: a phone that belongs to another one refuses them
+     * @param id the one they were sent to the PC with, which may have them without having answered
+     */
+    static RelayAttempt relayPttText(Context context, String text, String pc, String id) {
         if (text == null || text.trim().isEmpty()) {
             return record(
                     context,
-                    new RelayAttempt(false, "none", "empty-text", "Empty PTT prompt", ""));
+                    new RelayAttempt(false, "none", "empty-text", words(context, R.string.problem_other), ""));
         }
         String clipped = text.trim();
         if (clipped.length() > 2000) clipped = clipped.substring(0, 2000);
-        String env = buildEnvelope("ptt", "", false, false, clipped, "");
-        return dispatchEnvelope(context, "ptt", env);
+        String env =
+                meantFor(
+                        pc,
+                        WatchTalk.hash(context),
+                        buildEnvelope("talk", id, false, false, clipped, ""));
+        return dispatchEnvelope(context, env);
     }
 
     /** Relays a non-prose cross-device notification dismissal from Wear OS through the paired phone. */
@@ -178,11 +191,11 @@ final class WearPhoneRelayClient {
         if (notificationId == null || !PROPOSAL_ID.matcher(notificationId.trim()).matches()) {
             return record(
                     context,
-                    new RelayAttempt(false, "none", "invalid-id", "Invalid notification id", ""));
+                    new RelayAttempt(false, "none", "invalid-id", words(context, R.string.problem_other), ""));
         }
         String cleanId = notificationId.trim();
         String env = buildEnvelope("dismiss", cleanId, false, false, "", "");
-        return dispatchEnvelope(context, "dismiss", env);
+        return dispatchEnvelope(context, env);
     }
 
     /** Relays a Wear OS wrist-on presence heartbeat through the paired phone when off-Wi-Fi. */
@@ -198,11 +211,11 @@ final class WearPhoneRelayClient {
                             .put("wristOn", wristOn)
                             .put("sentAt", System.currentTimeMillis())
                             .toString();
-            return dispatchEnvelope(context, "presence", env);
+            return dispatchEnvelope(context, env);
         } catch (Exception ignored) {
             return record(
                     context,
-                    new RelayAttempt(false, "none", "encode-error", "Failed to encode presence", ""));
+                    new RelayAttempt(false, "none", "encode-error", words(context, R.string.problem_other), ""));
         }
     }
 
@@ -236,16 +249,27 @@ final class WearPhoneRelayClient {
         }
     }
 
-    private static RelayAttempt dispatchEnvelope(Context context, String op, String env) {
+    /** The phone passes words on to this PC only, and the PC takes them only from a watch that may talk. */
+    private static String meantFor(String pc, String talkFor, String env) {
+        try {
+            return env == null
+                    ? null
+                    : new JSONObject(env).put("pc", pc).put("talkFor", talkFor).toString();
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static RelayAttempt dispatchEnvelope(Context context, String env) {
         if (env == null) {
             return record(
                     context,
-                    new RelayAttempt(false, "none", "payload-too-large", "Relay cap exceeded", ""));
+                    new RelayAttempt(false, "none", "payload-too-large", words(context, R.string.problem_other), ""));
         }
         if (trySendBluetoothRfcomm(context, env)) {
             return record(
                     context,
-                    new RelayAttempt(true, "bluetooth-rfcomm", "", "Relayed via paired phone", env));
+                    new RelayAttempt(true, "bluetooth-rfcomm", "", "", env));
         }
         return record(
                 context,
@@ -253,8 +277,12 @@ final class WearPhoneRelayClient {
                         false,
                         "bluetooth-unavailable",
                         "phone-bt-offline",
-                        "Phone Bluetooth relay not connected (" + op + ") — open Astra Navi on your paired phone or connect watch to Wi-Fi.",
+                        words(context, R.string.problem_no_answer),
                         env));
+    }
+
+    private static String words(Context context, int id) {
+        return context == null ? "" : context.getString(id);
     }
 
     private static boolean trySendBluetoothRfcomm(Context context, String envelopeJson) {
@@ -298,14 +326,14 @@ final class WearPhoneRelayClient {
 
     /**
      * Strips user prose before storing any relay envelope in plaintext SharedPreferences.
-     * Never persists op="ptt" envelopes or any "text" field to watch_station.xml.
+     * Never persists op="talk" envelopes or any "text" field to watch_station.xml.
      */
     private static String sanitizeEnvelopeForPrefs(String envelopeJson) {
         if (envelopeJson == null || envelopeJson.isEmpty()) return null;
         try {
             JSONObject obj = new JSONObject(envelopeJson);
             String op = obj.optString("op", "");
-            if ("ptt".equals(op)) return null;
+            if ("talk".equals(op)) return null;
             obj.remove("text");
             return obj.toString();
         } catch (Exception ignored) {

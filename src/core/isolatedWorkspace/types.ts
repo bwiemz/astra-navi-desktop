@@ -1,5 +1,5 @@
 import type { WorkspaceIsolationLevel } from "../../shared/windowsAgentPlatform.ts";
-import type { GitExecRunner } from "../missionWorktree.ts";
+import type { GitExecRunner, NoteStore } from "../missionWorktree.ts";
 import type {
   SelectableWorkspaceBackend,
   WorkspaceBackend,
@@ -140,11 +140,13 @@ export interface IsolatedWorkspaceManagerOptions {
   ) => Promise<{ stdout: string; stderr: string }>;
   /** Optional custom git runner for isolated mission worktrees (`SA-7a`). */
   gitExec?: GitExecRunner;
+  /** Where a worker can't write, for what decides what is run on its files; null while locked. */
+  worktreeNotes?: () => NoteStore | null;
   /** Optional HMAC secret for `pcOnly` worktree merge approval tokens (`SA-7a`). */
   worktreeApprovalSecret?: Buffer;
   /** Platform override for cross-platform path validation tests. */
   platform?: NodeJS.Platform;
-  /** When true, `dispose()` leaves unmerged active mission worktrees intact for restart recovery (`cleanupAllWorktrees("handsOff")` still removes all). */
+  /** When true, `dispose()` leaves unmerged active mission worktrees intact for restart recovery. The app always sets it. */
   preservePendingWorktreesOnDispose?: boolean;
   /** Optional persistent absolute directory outside `dataDir` for isolated mission git worktrees (defaults to `runtimeDir`). */
   worktreesDir?: string;

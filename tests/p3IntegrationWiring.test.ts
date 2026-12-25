@@ -10,6 +10,7 @@ import { SemanticContextPulse } from "../src/core/contextPulse.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import { EpisodicGraph } from "../src/core/episodic.ts";
 import { GuidedCoach } from "../src/core/guidedCoach.ts";
+import { DEFAULT_PARALLEL_SLOTS } from "../src/core/llamaServerBackend.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import { HerStore } from "../src/core/store.ts";
@@ -335,6 +336,34 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     );
     expect(llamaAfter.enabled).toBe(true);
     expect(llamaAfter.host).toBe("127.0.0.1");
+    // Saving the switch keeps the slots an unsaved setup runs, and everything it does not show.
+    expect(config.value.inference.managedLlamaServer?.parallelSlots).toBe(DEFAULT_PARALLEL_SLOTS);
+    await config.update({
+      inference: {
+        ...config.value.inference,
+        managedLlamaServer: {
+          enabled: true,
+          modelPath: "",
+          modelId: "",
+          mmprojPath: "",
+          binaryPath: "",
+          port: 0,
+          enableMtp: true,
+          cpuMoeLayers: null,
+          parallelSlots: 4,
+          speculativeMode: "draft-dflash",
+          draftModelPath: "/models/draft.gguf",
+        },
+      },
+    });
+    await invoke("settings:managed-llama-configure", TRUSTED_EVENT, { enabled: false });
+    expect(config.value.inference.managedLlamaServer).toMatchObject({
+      enabled: false,
+      enableMtp: true,
+      parallelSlots: 4,
+      speculativeMode: "draft-dflash",
+      draftModelPath: "/models/draft.gguf",
+    });
 
     await expect(
       invoke("settings:browser-agency-save", TRUSTED_EVENT, {
@@ -1111,15 +1140,14 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     expect(rituals.openLoopsCount).toBe(3);
   });
 
-  it("[MINOR-3 + MINOR-4] enforces uniform parity card grid layout and single-row horizontal Controls Island quick pills", async () => {
+  it("[MINOR-3 + MINOR-4] enforces uniform parity card grid layout and Controls Island quick pills beside each other", async () => {
     const settingsCss = await readFile(join(ROOT, "src", "renderer", "src", "settings.css"), "utf8");
     const stageCss = await readFile(join(ROOT, "src", "renderer", "src", "style.css"), "utf8");
 
     expect(settingsCss).toMatch(/\.mesh-parity-matrix\s*\{[\s\S]*display:\s*grid;/);
     expect(settingsCss).toMatch(/\.mesh-parity-card\s*\{[\s\S]*flex-direction:\s*column;/);
-    expect(stageCss).toMatch(
-      /\.controls-island-pills\s*\{[\s\S]*flex-direction:\s*row;[\s\S]*flex-wrap:\s*nowrap;/,
-    );
+    // One row at the usual text size; at a larger one a pill goes below instead of out of sight.
+    expect(stageCss).toMatch(/\.controls-island-pills\s*\{\s*display:\s*flex;\s*flex-wrap:\s*wrap;/);
     expect(stageCss).toMatch(/\.ci-pill\s*\{[\s\S]*white-space:\s*nowrap;/);
   });
 });

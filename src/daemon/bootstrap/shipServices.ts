@@ -32,6 +32,7 @@ import {
   type DurableMission,
   type MissionRecoveryProposalInput,
   type MissionStep,
+  type StepQuestion,
   type StepResult,
   type StepVerdict,
 } from "../../core/missionPlan.ts";
@@ -46,6 +47,7 @@ import { agendaFile, missionsFile, ordersFile, playLogFile, remindersFile } from
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import { ShmemControlPlane } from "../../core/platform/nativeSubstrate.ts";
 import type { ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
+import { commandQuestionFacts, thinksHere } from "../../core/questionFacts.ts";
 import type { Reach } from "../../core/reach.ts";
 import { ReminderStore } from "../../core/reminders.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
@@ -57,6 +59,7 @@ import { TacticalOfficerController } from "../../core/tacticalOfficer.ts";
 import type { LlamaVisionSidecar } from "../../core/visionSidecar.ts";
 import type { BrainEvent } from "../../shared/ipc.ts";
 import type { AmbientContinuityController } from "../handlers/ambientContinuityHandlers.ts";
+import type { BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import type { CloudCascadeController } from "../handlers/cloudCascadeHandlers.ts";
 import {
   mirrorPendingMissionRecoveryToInbox,
@@ -80,6 +83,7 @@ export interface ShipServicesDeps {
   sequenceGuard: ToolSequenceGuard;
   ambientContinuity: AmbientContinuityController;
   cloudCascade: CloudCascadeController;
+  brainWarmUp: Pick<BrainWarmUp, "hasBeenUsed">;
   evolutionSdft: EvolutionSdftController;
   syncConnectors: SyncConnectorsController;
   v5Handlers: V5RuntimeHandlers;
@@ -151,12 +155,14 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
 
   const episodicGraphForInit = deps.getEpisodicGraph();
   const osEventBusForInit = deps.getOsEventBus();
+  /** A report about her brain or voice is never told through it (self-repair): shown. */
+  const isShownOnly = (targets: readonly string[]): boolean =>
+    targets.some((t) => t === "brain" || t.startsWith("voice:"));
   const initiative = new Initiative({
     deliver: (text, opts) => {
       void (async () => {
         const engine = deps.getEngine();
-        // A report about her brain or voice is never told through it (self-repair): shown.
-        if (opts.targets?.some((t) => t === "brain" || t.startsWith("voice:"))) {
+        if (isShownOnly(opts.targets ?? [])) {
           deps.showNotice(opts.plain);
         } else if (engine && (await engine.isDownloaded())) {
           deps.getBrain()?.announce(text, {
@@ -186,6 +192,20 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
         ? options.initiativeOverrides.brainAwake()
         : (deps.getEngine()?.isLoaded() ?? false),
     showPlainly: (text) => deps.showNotice(text),
+    tellAsleep: (plain, targets, told) => {
+      if (isShownOnly(targets)) return false;
+      const engine = deps.getEngine();
+      // Starting the app loads no model: until he has turned to her, she tells such things in
+      // the app's own words. A brain in memory, or away from this PC, costs nothing to ask.
+      if (deps.brainWarmUp.hasBeenUsed() || !engine || engine.isLoaded()) return false;
+      if (engine.effectiveLocality().leavesMachine) return false;
+      // With no brain on the disk `deliver` has a way of its own to show it.
+      if (engine.answersWithOwnModel() && !engine.hasLocalModelSync()) return false;
+      const brain = deps.getBrain();
+      if (brain?.isTurnActive() !== false) return false;
+      brain.tellInWords(plain, told);
+      return true;
+    },
     raisedBefore: config.value.alertsRaised,
     userAddress: () => config.value.character.userAddress,
     ...(episodicGraphForInit ? { episodic: episodicGraphForInit } : {}),
@@ -221,6 +241,12 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
     },
   });
 
+  /** Her tasks, questions, reminders or watches changed: a window that shows them reads again. */
+  const workChanged = (): void => {
+    uiBridge.onWorkChanged?.();
+    deps.getIpcServer()?.broadcastEvent("work:changed", {});
+  };
+
   // Her lists are sealed like the rest of her (see sealedFile.ts).
   const encryptedStore = deps.getEncryptedStore();
   const sealedWith = encryptedStore ? { encryptedStore } : {};
@@ -232,13 +258,17 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
     initiative.raise({
       kind: "reminder",
       requested: true,
+      plainWhileAsleep: late !== "",
       text: `A reminder is due${late}: "${reminder.text}"`,
       plain: `Reminder${late}: ${reminder.text}`,
     });
     uiBridge.onStageReaction?.("reminder-fired", reminder.text);
     void deps.getReach()?.remindPhone(reminder.text);
   };
-  const reminders = new ReminderStore(remindersFile(dataPath), onReminder, sealedWith);
+  const reminders = new ReminderStore(remindersFile(dataPath), onReminder, {
+    ...sealedWith,
+    onChange: workChanged,
+  });
 
   const shmemPlane =
     deps.getPlatformAdapter()?.nativeSubstrate?.controlPlane?.() ?? new ShmemControlPlane();
@@ -327,6 +357,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       sequenceGuard: deps.getSequenceGuard(),
     }),
     blockCriticalOnBackground: true,
+    onChange: workChanged,
     userAddress: () => config.value.character.userAddress,
     read: (check, signal) =>
       orderReader({ workspace, fleet: deps.getFleet() ?? undefined })(check, signal),
@@ -414,6 +445,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
 
   const approvalDesk = new ApprovalDesk({
     showAtPc: async (card, sensitive, signal) => {
+      workChanged();
       let decision: boolean | null;
       if (uiBridge.onAskUserStep) {
         decision = await uiBridge.onAskUserStep(card, sensitive, signal);
@@ -458,6 +490,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
     },
     gameOn: () => (gameWatch?.current()?.game ?? null) !== null,
     onAnswered: (card, allowed, by) => {
+      workChanged();
       deps.characterState.dispatch({
         type: "approval_resolved",
         id: card.id,
@@ -474,6 +507,26 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       });
     },
   });
+
+  /** Looked up before the question is put; when that fails, the card says it cannot tell. */
+  const factsOfStep = async (question: StepQuestion): Promise<Pick<StepQuestion, "facts">> => {
+    const { step, sensitive, reason } = question;
+    const brain = deps.getBrain();
+    if (!brain || stepKindOf(step) !== "shell") return {};
+    const herBrainIsHere = thinksHere(brain.deps.engine, brain.activeTaskId);
+    return commandQuestionFacts(
+      step.command,
+      { title: "Run this command?", herWords: step.title, sensitive, ruleSays: reason },
+      {
+        policy: { ...brain.standingPolicy(), workspace },
+        ...(step.where === "here" ? {} : { elsewhere: step.whereName }),
+        ...(herBrainIsHere === undefined ? {} : { thinksHere: herBrainIsHere }),
+      },
+    ).then(
+      (facts) => ({ facts }),
+      () => ({}),
+    );
+  };
 
   board = new MissionBoard({
     file: missionsFile(dataPath),
@@ -525,7 +578,8 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       return result;
     },
     proposeRecovery: (ctx, signal) => deps.proposeHybridMissionRecovery(ctx, signal),
-    ask: (question, signal) => approvalDesk.ask(question, signal),
+    ask: async (question, signal) =>
+      approvalDesk.ask({ ...question, ...(await factsOfStep(question)) }, signal),
     gameOn: () => (gameWatch?.current()?.game ?? null) !== null,
     handsOff: () => config.value.handsOff === true,
     gpuBusy: gpuUtilization,
@@ -539,6 +593,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
         void deps.getMissionInbox()?.syncFromMission(pinned).catch(() => undefined);
       }
     },
+    onSaved: workChanged,
     onRecoveryCleared: (missionId, reason) => {
       void deps.getMissionInbox()
         ?.expireRecoveryProposalsForMission(missionId, `mission:${reason}`)
@@ -578,6 +633,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
               requested: false,
               key: alert.key,
               text: `Noticed a problem: ${alert.text}`,
+              plain: alert.text,
             });
           }
         })

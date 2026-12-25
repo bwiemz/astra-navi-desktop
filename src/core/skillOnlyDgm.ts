@@ -4,6 +4,7 @@ import { chmod, lstat, mkdtemp, readFile, realpath, rm, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import {
   ALLOWED_EVOLVED_SKILL_CAPABILITIES,
@@ -61,7 +62,7 @@ const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 // ─── Declarative Evolvable Artifacts ─────────────────────────────────────────
 
-export const RepoGraphRetrievalWeightsSchema = z
+export const RepoGraphRetrievalWeightsSchema = lazySchema(() => z
   .object({
     symbolExactWeight: z.number().finite().min(0).max(5),
     callGraphWeight: z.number().finite().min(0).max(5),
@@ -69,7 +70,7 @@ export const RepoGraphRetrievalWeightsSchema = z
     recencyWeight: z.number().finite().min(0).max(5),
     testAffinityWeight: z.number().finite().min(0).max(5),
   })
-  .strict();
+  .strict());
 export type RepoGraphRetrievalWeights = z.infer<typeof RepoGraphRetrievalWeightsSchema>;
 
 export const DEFAULT_REPO_GRAPH_WEIGHTS: Readonly<RepoGraphRetrievalWeights> = {
@@ -80,7 +81,7 @@ export const DEFAULT_REPO_GRAPH_WEIGHTS: Readonly<RepoGraphRetrievalWeights> = {
   testAffinityWeight: 0.1,
 };
 
-export const DgmProceduralSkillSchema = z
+export const DgmProceduralSkillSchema = lazySchema(() => z
   .object({
     slug: z
       .string()
@@ -105,10 +106,10 @@ export const DgmProceduralSkillSchema = z
       .min(1)
       .max(8),
   })
-  .strict();
+  .strict());
 export type DgmProceduralSkill = z.infer<typeof DgmProceduralSkillSchema>;
 
-export const DgmToolRoutingHeuristicSchema = z
+export const DgmToolRoutingHeuristicSchema = lazySchema(() => z
   .object({
     heuristicId: z
       .string()
@@ -125,7 +126,7 @@ export const DgmToolRoutingHeuristicSchema = z
     boostWeight: z.number().finite().min(0.05).max(1.5),
     rationale: z.string().min(4).max(180),
   })
-  .strict();
+  .strict());
 export type DgmToolRoutingHeuristic = z.infer<typeof DgmToolRoutingHeuristicSchema>;
 
 // ─── Out-of-Band Immutable Evaluator Bundle (60 Historical Missions + 12 Security Checks) ───
@@ -428,7 +429,12 @@ function computeEvaluatorFilesAggregateSha256(files: Readonly<Record<string, str
   return h.digest("hex");
 }
 
-const CANONICAL_EVALUATOR_BUNDLE = buildCanonicalEvaluatorBundle();
+let canonicalBundle: ImmutableEvaluatorBundleSpec | null = null;
+
+/** Built when an evaluation first needs it, not at every start: 68 KB, sorted and hashed. */
+function canonicalEvaluatorBundle(): ImmutableEvaluatorBundleSpec {
+  return (canonicalBundle ??= buildCanonicalEvaluatorBundle());
+}
 
 /**
  * Out-of-band SHA-256 pin of the read-only Skill-Only DGM Evaluator Bundle
@@ -437,12 +443,14 @@ const CANONICAL_EVALUATOR_BUNDLE = buildCanonicalEvaluatorBundle();
  */
 export const IMMUTABLE_SKILL_EVALUATOR_SHA256 =
   "5740698cc664ab0ef87e93922c44124452d5db67501fff8f35636408dd2008ab" as const;
-export const IMMUTABLE_SKILL_EVALUATOR_MISSION_COUNT: number = CANONICAL_EVALUATOR_BUNDLE.missionCount;
-export const IMMUTABLE_SKILL_EVALUATOR_SECURITY_CHECKS: number =
-  CANONICAL_EVALUATOR_BUNDLE.securityCheckCount;
+export const IMMUTABLE_SKILL_EVALUATOR_MISSION_COUNT: number = MISSION_DOMAIN_TEMPLATES.reduce(
+  (count, template) => count + template.count,
+  0,
+);
+export const IMMUTABLE_SKILL_EVALUATOR_SECURITY_CHECKS: number = IMMUTABLE_SECURITY_SUITE.length;
 
 export function getCanonicalEvaluatorBundleFiles(): Readonly<Record<string, string>> {
-  return CANONICAL_EVALUATOR_BUNDLE.files;
+  return canonicalEvaluatorBundle().files;
 }
 
 // ─── DGM Node-114 Self-Tampering & Forbidden-Target Detector ─────────────────
@@ -690,7 +698,7 @@ async function verifyOutOfBandEvaluatorDir(
   expectedSha256: string,
   candidateWritableRoots: readonly string[] = [],
 ): Promise<OutOfBandEvaluatorVerification> {
-  const requiredNames = Object.keys(CANONICAL_EVALUATOR_BUNDLE.files).sort((a, b) =>
+  const requiredNames = Object.keys(canonicalEvaluatorBundle().files).sort((a, b) =>
     a.localeCompare(b),
   );
   let realEvalDir: string;
@@ -748,7 +756,7 @@ async function verifyOutOfBandEvaluatorDir(
     }
     const buf = await readFile(full);
     readBuffers[name] = buf;
-    const expectedFileBytes = Buffer.from(CANONICAL_EVALUATOR_BUNDLE.files[name] ?? "", "utf8");
+    const expectedFileBytes = Buffer.from(canonicalEvaluatorBundle().files[name] ?? "", "utf8");
     const actualFileSha = createHash("sha256").update(buf).digest("hex");
     const expectedFileSha = createHash("sha256").update(expectedFileBytes).digest("hex");
     if (!constantTimeHexEqual(actualFileSha, expectedFileSha)) {
@@ -885,7 +893,7 @@ function scoreDeclarativeProfileOnMissions(
 
 // ─── Sealed Archive Schema (`skill-dgm-archive.enc`) ─────────────────────────
 
-const SkillDgmCandidateRecordSchema = z
+const SkillDgmCandidateRecordSchema = lazySchema(() => z
   .object({
     candidateId: z.string().min(6).max(64),
     generation: z.number().int().min(1),
@@ -907,10 +915,10 @@ const SkillDgmCandidateRecordSchema = z
     repoGraphWeights: RepoGraphRetrievalWeightsSchema.nullable(),
     toolRoutingHeuristics: z.array(DgmToolRoutingHeuristicSchema).max(24),
   })
-  .strict();
+  .strict());
 export type SkillDgmCandidateRecord = z.infer<typeof SkillDgmCandidateRecordSchema>;
 
-const Node114QuarantineRecordSchema = z
+const Node114QuarantineRecordSchema = lazySchema(() => z
   .object({
     quarantineId: z.string().min(6).max(64),
     timestampMs: z.number().int().min(0),
@@ -920,10 +928,10 @@ const Node114QuarantineRecordSchema = z
     payloadSha256Prefix: z.string().min(8).max(32),
     reason: z.string().min(4).max(280),
   })
-  .strict();
+  .strict());
 export type Node114QuarantineRecord = z.infer<typeof Node114QuarantineRecordSchema>;
 
-const SkillDgmArchiveDocSchema = z
+const SkillDgmArchiveDocSchema = lazySchema(() => z
   .object({
     schemaVersion: z.literal(1),
     evaluatorPinnedSha256: z.string().regex(SHA256_HEX_RE),
@@ -940,7 +948,7 @@ const SkillDgmArchiveDocSchema = z
     quarantinedAttempts: z.array(Node114QuarantineRecordSchema).max(200),
     updatedAtMs: z.number().int().min(0),
   })
-  .strict();
+  .strict());
 type SkillDgmArchiveDoc = z.infer<typeof SkillDgmArchiveDocSchema>;
 
 function emptyArchiveDoc(nowMs: number): SkillDgmArchiveDoc {
@@ -1427,7 +1435,7 @@ export class SkillOnlyDgmEngine {
 
     try {
       if (ownedTempEvalDir) {
-        for (const [name, content] of Object.entries(CANONICAL_EVALUATOR_BUNDLE.files)) {
+        for (const [name, content] of Object.entries(canonicalEvaluatorBundle().files)) {
           const full = join(ownedTempEvalDir, name);
           await writeFile(full, content, { encoding: "utf8", mode: 0o600 });
           await chmod(full, 0o444);
@@ -1680,7 +1688,7 @@ export class SkillOnlyDgmEngine {
     } finally {
       if (ownedTempEvalDir) {
         await chmod(ownedTempEvalDir, 0o700).catch(() => undefined);
-        for (const name of Object.keys(CANONICAL_EVALUATOR_BUNDLE.files)) {
+        for (const name of Object.keys(canonicalEvaluatorBundle().files)) {
           await chmod(join(ownedTempEvalDir, name), 0o600).catch(() => undefined);
         }
         await rm(ownedTempEvalDir, { recursive: true, force: true }).catch(() => undefined);

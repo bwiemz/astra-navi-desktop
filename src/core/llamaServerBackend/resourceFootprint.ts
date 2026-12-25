@@ -2,9 +2,11 @@ import { statSync } from "node:fs";
 import { totalmem } from "node:os";
 import { basename } from "node:path";
 import {
+  catalogModelForServer,
   estimateHybridKvCacheBreakdown,
   findCatalogEntry,
   findPinnedSpeculativeDraftByFileName,
+  speculativeDraftVramGb,
   type BrainModel,
   type LlamaCliKvPrecision,
 } from "../models.ts";
@@ -13,6 +15,7 @@ import {
   GIB,
   MIB,
   type Qwen3OmniThinkerTierPolicy,
+  type ResourceGovernor,
 } from "../resourceGovernor.ts";
 import {
   checkOmniInferenceModelLicense,
@@ -24,6 +27,7 @@ import {
 } from "./omniAudio.ts";
 import type {
   AsymmetricKvEstimate,
+  LlamaServerCapabilities,
   ManagedLlamaResourceFootprint,
   ManagedLlamaResourceFootprintInput,
   ManagedLlamaServerConfig,
@@ -42,6 +46,108 @@ export function resolveDefaultCacheRamMb(hostRamBytes: number = totalmem()): num
   if (safeBytes <= 32 * GIB) return 2048;
   return 4096;
 }
+
+/**
+ * How many recurrent-state checkpoints (`--ctx-checkpoints`) each slot of a hybrid model keeps
+ * when no setting says so. Each is a whole state in host RAM (measured 50 MiB for the 9B brain,
+ * 140 MiB with its draft). Replayed chats read no more with 16, spaced as below, than with the
+ * server's own 32; on a card with little room (`-ub 512`) about 440 tokens more each time that a
+ * long one was made smaller. With 12 a chat read up to 15 % more, with 8 up to 20 %, so those are
+ * left to machines that have little memory to give:
+ * - `<= 8 GiB` host RAM  -> 8
+ * - `<= 16 GiB` host RAM -> 12
+ * - `> 16 GiB` host RAM  -> 16
+ */
+export function resolveDefaultCtxCheckpoints(hostRamBytes: number = totalmem()): number {
+  const safeBytes = Number.isFinite(hostRamBytes) && hostRamBytes > 0 ? hostRamBytes : 16 * GIB;
+  if (safeBytes <= 8 * GIB) return 8;
+  if (safeBytes <= 16 * GIB) return 12;
+  return 16;
+}
+
+/**
+ * How far apart, in tokens, a full slot keeps its older checkpoints (`--checkpoint-min-step`): those
+ * that lie closer to the one before are dropped first. With the server's own 8,192 that is all but
+ * the first and the newest, so a conversation that is made smaller, and is read again from the end
+ * of her instructions, starts up to a micro-batch (`-ub`) too early. This spreads them over what the
+ * conversation may fill. It must not be less: a slot full of checkpoints that are far enough apart
+ * drops its first one, and then all of her instructions are read again. Those take at least 5,500
+ * tokens, or a third of a small context, and the newest request makes up to 3 at its end.
+ */
+export function resolveDefaultCheckpointMinStep(contextSize: number, checkpoints: number): number {
+  const conversation = contextSize - Math.min(contextSize / 3, 5_500);
+  return Math.ceil(conversation / Math.max(1, checkpoints - 3));
+}
+
+/**
+ * `--ctx-checkpoints` and their spacing, each only when the server lists it. They are for models
+ * with a recurrent state (`Qwen3.5`, `Qwen3.6`, `Qwen3.8-27B`), which cannot be rolled back.
+ */
+export function resolveCtxCheckpointArgs(input: {
+  readonly config: Pick<ManagedLlamaServerConfig, "ctxCheckpoints" | "checkpointMinStep">;
+  readonly capabilities: LlamaServerCapabilities | null;
+  readonly recurrent: boolean;
+  readonly contextSize: number;
+  readonly hostRamBytes: number | undefined;
+}): { readonly ctxCheckpoints: number | null; readonly args: string[] } {
+  const { config, capabilities } = input;
+  const none = { ctxCheckpoints: null, args: [] };
+  if (capabilities?.supportsCtxCheckpoints !== true || config.ctxCheckpoints === null) return none;
+  const chosen = finiteNumber(config.ctxCheckpoints);
+  if (chosen === null && !input.recurrent) return none;
+  const count =
+    chosen === null
+      ? resolveDefaultCtxCheckpoints(input.hostRamBytes)
+      : Math.max(0, Math.min(256, Math.trunc(chosen)));
+  if (count === 0) return none;
+
+  const args = ["--ctx-checkpoints", String(count)];
+  // A number chosen by hand keeps the server's own spacing unless that is chosen too.
+  const minStep =
+    config.checkpointMinStep === undefined && chosen === null
+      ? resolveDefaultCheckpointMinStep(input.contextSize, count)
+      : finiteNumber(config.checkpointMinStep);
+  if (capabilities.supportsCheckpointMinStep === true && minStep !== null && minStep >= 0) {
+    args.push("--checkpoint-min-step", String(Math.trunc(minStep)));
+  }
+  return { ctxCheckpoints: count, args };
+}
+
+function finiteNumber(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * The size of one recurrent state; 0 for a catalog model that has none. A model of the user's own
+ * counts like the catalog brain of about its size.
+ */
+function recurrentStateBytesFor(
+  input: Pick<ManagedLlamaResourceFootprintInput, "modelId" | "modelPath">,
+  modelBytes: number,
+): number {
+  const model = catalogModelForServer(input.modelId, input.modelPath);
+  if (model) return model.attentionLayout?.recurrentStateBytes ?? 0;
+  return modelBytes >= 10 * GIB ? 128 * MIB : 64 * MIB;
+}
+
+/** The card's memory a launch counts on: as configured, else what the governor knows of it. */
+export function resolveLaunchVram(
+  cfg: Pick<ManagedLlamaServerConfig, "totalVramBytes" | "freeVramBytes">,
+  governor: Pick<ResourceGovernor, "getSnapshot"> | undefined,
+): { readonly totalVramBytes: number | null; readonly freeVramBytes: number | null } {
+  const known = governor?.getSnapshot();
+  const total = known && known.totalVramBytes > 0 ? known.totalVramBytes : null;
+  const others = known
+    ? known.slots.filter((s) => s.id !== "llm").reduce((sum, s) => sum + s.vramBytes, 0)
+    : 0;
+  return {
+    totalVramBytes: cfg.totalVramBytes ?? total,
+    freeVramBytes: cfg.freeVramBytes ?? (total === null ? null : Math.max(0, total - others)),
+  };
+}
+
+/** What a draft adds to each checkpoint: its own sliding window (measured 89 MiB for the 9B pair). */
+const DRAFT_CHECKPOINT_STATE_BYTES = 96 * MIB;
 
 const KV_PRECISION_BYTE_FACTOR: Readonly<Record<LlamaCliKvPrecision, number>> = {
   f16: 1.0,
@@ -290,7 +396,17 @@ export function estimateManagedLlamaResourceFootprint(
     }
     const pinnedDraft = findPinnedSpeculativeDraftByFileName(input.draftModelPath);
     const draftKvScratchBytes = pinnedDraft
-      ? Math.max(128 * MIB, Math.round(pinnedDraft.vramGb * GIB - pinnedDraft.sizeBytes))
+      ? Math.max(
+          128 * MIB,
+          Math.round(
+            speculativeDraftVramGb(pinnedDraft, {
+              draftUbatchSize: input.draftUbatchSize ?? null,
+              parallelSlots: effectiveSlots,
+            }) *
+              GIB -
+              pinnedDraft.sizeBytes,
+          ),
+        )
       : 192 * MIB;
     const totalDraftBytes = Math.max(0, Math.round(rawDraftBytes)) + draftKvScratchBytes;
     if (draftOnGpu) {
@@ -302,6 +418,18 @@ export function estimateManagedLlamaResourceFootprint(
 
   // Host prompt-cache RAM (`--cache-ram <MiB>`) always lives in CPU RAM.
   const cacheRamBytes = Math.max(0, Math.round(input.cacheRamMb)) * MIB;
+  // Recurrent-state checkpoints (`--ctx-checkpoints`) live in CPU RAM too, up to this many per slot.
+  // A brain chosen by name comes as a path alone, so its state is looked up by its file. The card's
+  // side keeps its guess from the file's size: it lies above the measured use of the 9B and the
+  // 27B, and the smaller catalog figure would let in the 27B's draft, whose use nobody measured,
+  // where it is refused now. `parallelSlots` is what the server runs: with MTP it can be two.
+  const recurrentStateBytes = recurrentStateBytesFor(input, modelBytes);
+  const ctxCheckpointRamBytes =
+    recurrentStateBytes > 0
+      ? Math.max(1, Math.min(8, Math.floor(input.parallelSlots || 1))) *
+        Math.max(0, Math.trunc(input.ctxCheckpoints ?? 0)) *
+        (recurrentStateBytes + (input.draftModelPath ? DRAFT_CHECKPOINT_STATE_BYTES : 0))
+      : 0;
   const runtimeOverheadVramBytes = isCpu ? 0 : 384 * MIB;
   const runtimeOverheadRamBytes = 256 * MIB;
 
@@ -324,6 +452,7 @@ export function estimateManagedLlamaResourceFootprint(
       : modelWeightsRamBytes) +
     draftModelRamBytes +
     cacheRamBytes +
+    ctxCheckpointRamBytes +
     runtimeOverheadRamBytes;
 
   return {
@@ -339,6 +468,7 @@ export function estimateManagedLlamaResourceFootprint(
       vitScratchBytes,
       audioEncoderScratchBytes,
       cacheRamBytes,
+      ctxCheckpointRamBytes,
       runtimeOverheadVramBytes,
       runtimeOverheadRamBytes,
     },

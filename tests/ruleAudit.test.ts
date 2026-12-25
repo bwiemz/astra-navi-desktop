@@ -31,6 +31,7 @@ function baseOrder(overrides: Partial<StandingOrder> = {}): StandingOrder {
     baseline: null,
     held: null,
     lastCheckedAt: null,
+    paused: false,
     ...overrides,
   };
 }

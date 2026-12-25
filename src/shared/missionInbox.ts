@@ -1,3 +1,5 @@
+import type { QuestionFacts } from "./questionFacts.ts";
+
 /**
  * Shared types for the unified Mission Inbox across desktop Mission Control,
  * CLI, voice fast-path, and Pocket Astra phone Station.
@@ -70,6 +72,8 @@ export interface HybridRecoveryProposal {
   sensitive: boolean;
   pcOnly: boolean;
   approvalId?: string;
+  /** What the checker says about the proposed step, added for the screen that asks. */
+  facts?: QuestionFacts;
   status: HybridRecoveryStatus;
   createdAt: string;
   resolvedAt?: string;

@@ -331,6 +331,7 @@ export function mountAvatarStudioPanel(
   const sourceInput = makeEl("input");
   sourceInput.type = "text";
   sourceInput.id = "avatar-studio-source-path";
+  sourceInput.setAttribute("aria-label", "Avatar file to look at");
   sourceInput.placeholder = "/path/to/avatar.vrm | .pmx | .glb | rig.json";
   sourceInput.autocomplete = "off";
   const inspectBtn = makeEl("button", "quiet", "Inspect & Auto-Map");

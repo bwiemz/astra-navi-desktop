@@ -210,7 +210,7 @@ export async function evaluateRuleVerdictPartA(
         ...(visualTainted ? { rememberable: false } : {}),
         reason: visualTainted
           ? visualTaintReason(effectiveContext, `writing file "${target}"`)
-          : "This file is outside AI-chan's own folder.",
+          : "This file is outside her own folder.",
         summary: await saveSummary(target, stringField(input, "content") ?? ""),
       };
     }

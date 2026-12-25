@@ -418,6 +418,7 @@ describe("describeRequest", () => {
       title: "Run this command?",
       detail: "pkexec pacman -S vlc",
       note: "Install VLC",
+      noteIsHers: true,
     });
   });
 
@@ -428,6 +429,8 @@ describe("describeRequest", () => {
     });
     expect(summary.detail).toBe("/home/a/x.sh");
     expect(summary.note).toContain("rm -rf ~");
+    // The app's words about the file, not hers.
+    expect(summary.noteIsHers).toBeUndefined();
   });
 
   it("falls back to something readable for tools it has no wording for", () => {

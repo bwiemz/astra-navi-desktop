@@ -683,24 +683,111 @@ export function computeDragPan(
   };
 }
 
+/**
+ * Where she stands on her stage, in CSS pixels of the 280 x 430 stage: every character, whatever
+ * its height in the file, is drawn `bodyHeight` tall with the feet `feet` above the lower edge,
+ * which is the middle of the ring under her.
+ */
+export const STAGE_FRAME = {
+  width: 280,
+  height: 430,
+  bodyHeight: 232,
+  feet: 39,
+  /** Kept free over her head when she is zoomed larger than the stage. */
+  headroom: 12,
+} as const;
+
+const FEET = STAGE_FRAME.feet / STAGE_FRAME.height;
+const HEADROOM = STAGE_FRAME.headroom / STAGE_FRAME.height;
+const BODY = STAGE_FRAME.bodyHeight / STAGE_FRAME.height;
+
+/**
+ * A character's height in the units of its file, whatever those are: an MMD model is about 20 tall,
+ * one in metres 1.7, and a small figure in metres less than 1.
+ */
+export function modelHeight(height: number): number {
+  return Number.isFinite(height) && height > 0 ? height : 20;
+}
+
+/**
+ * What the stage shows, in units of the height it shows at zoom 1, measured up from her feet and
+ * sideways from her middle. Zooming keeps the feet on the ring until her head would leave the
+ * stage; from there on her head stays and the feet go. `body` is her height in these units.
+ */
+function framedView(framing: ModelFraming, body: number): { size: number; bottom: number; centerX: number } {
+  const size = 1 / framing.scale;
+  const standing = -FEET * size;
+  const headShown = body - (1 - HEADROOM) * size;
+  return {
+    size,
+    bottom: Math.max(standing, headShown) - framing.offsetY,
+    centerX: -framing.offsetX,
+  };
+}
+
 /** Computes camera position/target for any bounding box and per-model framing overrides. */
 export function computeFramedCamera(
-  bounds: { centerX: number; centerY: number; height: number },
+  bounds: { centerX: number; centerY: number; height: number; width?: number },
   fovRad: number,
   framing: ModelFraming,
-): { position: [number, number, number]; target: [number, number, number]; maxZ: number } {
+): {
+  position: [number, number, number];
+  target: [number, number, number];
+  minZ: number;
+  maxZ: number;
+} {
   const safeFraming = clampModelFraming(framing);
-  const safeHeight = Math.max(1, Number.isFinite(bounds.height) ? bounds.height : 20);
+  const safeHeight = modelHeight(bounds.height);
   const safeFov = Math.max(0.05, Number.isFinite(fovRad) ? fovRad : (20 * Math.PI) / 180);
-  const baseDistance = (safeHeight * 0.56) / Math.tan(safeFov / 2);
-  const distance = baseDistance / safeFraming.scale;
-  const targetX = (Number.isFinite(bounds.centerX) ? bounds.centerX : 0) - safeFraming.offsetX * safeHeight;
-  const targetY = (Number.isFinite(bounds.centerY) ? bounds.centerY : 10) - safeFraming.offsetY * safeHeight;
+  const safeWidth = bounds.width !== undefined && Number.isFinite(bounds.width) ? bounds.width : 0;
+  // A character wider than the stage at the usual size (wings, a long tail) is drawn smaller.
+  const unit = Math.max(safeHeight / BODY, (safeWidth * STAGE_FRAME.height) / STAGE_FRAME.width);
+  const view = framedView(safeFraming, safeHeight / unit);
+  const feetY = (Number.isFinite(bounds.centerY) ? bounds.centerY : 10) - safeHeight / 2;
+  const targetX = (Number.isFinite(bounds.centerX) ? bounds.centerX : 0) + view.centerX * unit;
+  const targetY = feetY + (view.bottom + view.size / 2) * unit;
+  const distance = (view.size * unit) / 2 / Math.tan(safeFov / 2);
   return {
     position: [targetX, targetY, -distance],
     target: [targetX, targetY, 0],
+    // Well in front of a small character too, whom the camera stands closer to.
+    minZ: Math.min(1, distance / 4),
     maxZ: Math.max(200, distance * 4),
   };
+}
+
+/**
+ * Takes a point of the stage (0 to 1 from the left and the top) to where the same part of her is
+ * with the framing untouched.
+ */
+export function unframedStagePoint(
+  x: number,
+  y: number,
+  framing: Partial<ModelFraming> | null | undefined,
+): { x: number; y: number } {
+  const view = framedView(clampModelFraming(framing), BODY);
+  return {
+    x: 0.5 + view.centerX + (x - 0.5) * view.size,
+    y: 1 - FEET - (view.bottom + (1 - y) * view.size),
+  };
+}
+
+/** How far the top of her head is above the lower edge of the stage, in CSS pixels. */
+export function framedHeadTopPx(framing: Partial<ModelFraming> | null | undefined): number {
+  const view = framedView(clampModelFraming(framing), BODY);
+  return ((BODY - view.bottom) / view.size) * STAGE_FRAME.height;
+}
+
+/** From the top of her head to the underside of what she says, in CSS pixels. */
+const ABOVE_HER_HEAD = 39;
+
+/**
+ * How far above the lower edge of the stage her balloon and the message box start. They keep to
+ * her height, within what leaves room for them and stays in the compact window.
+ */
+export function overHerPx(framing: Partial<ModelFraming> | null | undefined): number {
+  const wanted = Math.round(framedHeadTopPx(framing)) + ABOVE_HER_HEAD;
+  return Math.max(240, Math.min(STAGE_FRAME.height - 10, wanted));
 }
 
 /**

@@ -3,6 +3,7 @@ import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { CompanionStateData } from "../companionState.ts";
 import { LANGUAGES, type LanguageCode } from "../languages.ts";
 import type { UserVocalTone } from "./expressiveAudio.ts";
+import { sayable, takeHints, withLinkTitles, type SpeechHint } from "./settledReply.ts";
 
 /**
  * Turns what the assistant wrote into what she should say: no markup, no code, nothing
@@ -273,31 +274,35 @@ const SYMBOL_WORDS: Record<string, string> = {
  * cleans nothing more out of it (`cleanForSpeech` leaves it as it is), so every word is said.
  */
 export function readExactly(text: string): string {
+  const words = text
+    .replace(URL_RE, (_all, scheme: string, tail: string) => {
+      const { rest, after } = splitUrlEnd(tail);
+      return ` ${scheme} colon slash slash ${rest.replace(/[/.:?=]/g, (c) => ` ${URL_WORDS[c] ?? c} `)}${after} `;
+    })
+    .replace(
+      EXACT_PATH_RE,
+      (_all, file: string, paren?: string, line?: string, column?: string, lineWord?: string) => {
+        const where = spokenLocation(file, Number(paren ?? line ?? lineWord) || undefined);
+        return column === undefined ? where : `${where}, column ${column}`;
+      },
+    )
+    .replace(/::|->|_/g, " ")
+    .replace(/~/g, " tilde ")
+    .replace(/[|<>*#&\\/`]/g, (symbol, at: number, all: string) => {
+      const before = all[at - 1] === "." ? "" : " ";
+      const after = all[at + 1] === "." ? "" : " ";
+      return `${before}${SYMBOL_WORDS[symbol] ?? symbol}${after}`;
+    })
+    .replace(/(^|\s)--(?=\w)/g, "$1dash dash ")
+    .replace(/(^|\s)-(?=\w)/g, "$1dash ")
+    .replace(/\p{Extended_Pictographic}/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    // Speech takes these for its own mood and prosody tags and drops them: break them open.
+    .replace(MOOD_TAG_RE, (tag) => `[ ${tag.slice(1, -1)} ]`)
+    .replace(PROSODY_MARKER_RE, (_tag, inner: string) => `[ ${inner} ]`);
   return (
-    text
-      .replace(URL_RE, (_all, scheme: string, tail: string) => {
-        const { rest, after } = splitUrlEnd(tail);
-        return ` ${scheme} colon slash slash ${rest.replace(/[/.:?=]/g, (c) => ` ${URL_WORDS[c] ?? c} `)}${after} `;
-      })
-      .replace(
-        EXACT_PATH_RE,
-        (_all, file: string, paren?: string, line?: string, column?: string, lineWord?: string) => {
-          const where = spokenLocation(file, Number(paren ?? line ?? lineWord) || undefined);
-          return column === undefined ? where : `${where}, column ${column}`;
-        },
-      )
-      .replace(/::|->|_/g, " ")
-      .replace(/~/g, " tilde ")
-      .replace(/[|<>*#&\\/`]/g, (symbol, at: number, all: string) => {
-        const before = all[at - 1] === "." ? "" : " ";
-        const after = all[at + 1] === "." ? "" : " ";
-        return `${before}${SYMBOL_WORDS[symbol] ?? symbol}${after}`;
-      })
-      .replace(/(^|\s)--(?=\w)/g, "$1dash dash ")
-      .replace(/(^|\s)-(?=\w)/g, "$1dash ")
-      .replace(/\p{Extended_Pictographic}/gu, " ")
-      .replace(/\s+/g, " ")
-      .trim()
+    withoutBlocks(words)
       // A list mark opening a piece of speech is dropped by it: say the mark, or keep its number.
       // Speech cuts a piece at a sentence's end, and also after a colon, comma, semicolon or dash
       // and after full-width punctuation, which needs no space after it.
@@ -306,10 +311,20 @@ export function readExactly(text: string): string {
         (_all, start: string, number?: string, mark?: string) =>
           `${start}${number ?? (mark === "-" ? "dash" : "bullet")} `,
       )
-      // Speech takes these for its own mood and prosody tags and drops them: break them open.
-      .replace(MOOD_TAG_RE, (tag) => `[ ${tag.slice(1, -1)} ]`)
-      .replace(PROSODY_MARKER_RE, (_tag, inner: string) => `[ ${inner} ]`)
   );
+}
+
+/**
+ * Exact text can look like a tag, a tool call or the name of a server's tool, which are taken out
+ * of what she says. No voice says a bracket, so without them all its words are kept.
+ */
+function withoutBlocks(text: string): string {
+  if (sayable(text) === text) return text;
+  return text
+    .replace(/[[\]{}]/g, " ")
+    .replace(/\bmcp:(?=\S)/gi, "$& ")
+    .replace(/\s+/g, " ")
+    .trim();
 }
 
 /**
@@ -328,15 +343,13 @@ function spokenPath(run: string): string {
 }
 
 function cleanMarkupForSpeech(text: string, stripProsody: boolean): string {
-  let out = splitCodeBlocks(text)
-    // Fenced code is never read out; inline code keeps its words.
-    .outside.replace(/`([^`]*)`/g, "$1")
-    .replace(MOOD_TAG_RE, " ");
+  // Fenced code is never read out; inline code keeps its words.
+  const words = splitCodeBlocks(text).outside.replace(/`([^`]*)`/g, "$1");
+  let out = withLinkTitles(words).replace(MOOD_TAG_RE, " ");
   if (stripProsody) {
     out = out.replace(PROSODY_MARKER_RE, " ");
   }
   return out
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1")
     .replace(/https?:\/\/\S+/g, " a link ")
     .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, "")
     .replace(/^#{1,6}\s+/gm, "")
@@ -364,6 +377,8 @@ export interface ProsodyScriptOptions {
 
 export interface ProsodyPlan {
   speakText: string;
+  /** What `[mood:warm]` and its kind asked for; whether it counts is for the talker to say. */
+  hints: SpeechHint[];
   gainScale: number;
   speedScale: number;
   pausesMs: number[];
@@ -379,9 +394,10 @@ export interface ProsodyPlan {
  * spoken text + synchronized avatar cues. Guarantees prosody markers never leak into `speakText`.
  */
 export function parseProsodyScript(
-  text: string,
+  script: string,
   options: ProsodyScriptOptions = {},
 ): ProsodyPlan {
+  const { text, hints } = takeHints(withLinkTitles(script));
   const pausesMs: number[] = [];
   const gestureSet = new Set<Gesture>();
   const cues: ExpressiveCueFrame[] = [];
@@ -534,6 +550,7 @@ export function parseProsodyScript(
 
   return {
     speakText,
+    hints,
     gainScale: Number(gainScale.toFixed(2)),
     speedScale: Number(speedScale.toFixed(3)),
     pausesMs,
@@ -607,6 +624,7 @@ export class SentenceSplitter {
   private pending = "";
   private insideCode = false;
   private emittedFirstClause = false;
+  private cutEarly = false;
 
   constructor(options: SentenceSplitterOptions = {}) {
     this.firstClauseFlush = options.firstClauseFlush === true;
@@ -628,14 +646,41 @@ export class SentenceSplitter {
   push(delta: string): string[] {
     this.pending += delta;
     const sentences: string[] = [];
+    let first = false;
     for (;;) {
-      const cut = this.findBoundary();
+      const { cut, early } = this.findBoundary();
       if (cut === -1) break;
       const sentence = this.pending.slice(0, cut);
       this.pending = this.pending.slice(cut);
       this.collect(sentence, sentences);
+      if (early && sentences.length === 1) first = true;
     }
+    this.cutEarly = first;
     return sentences;
+  }
+
+  /**
+   * Whether the first piece the last `push` gave back was cut out of a sentence to be heard
+   * sooner, so the same sentence goes on after it.
+   */
+  get cutFirstPieceEarly(): boolean {
+    return this.cutEarly;
+  }
+
+  /**
+   * Takes the beginning off a sentence that is still being written, up to where `endOf` says it
+   * ends (-1 for nowhere). Null when there is nothing to take, or when it would tear a link or
+   * code apart, whose markup is only known once it is complete.
+   */
+  takeBeginning(endOf: (written: string) => number): string | null {
+    if (this.insideCode || /[`[]/.test(this.pending)) return null;
+    const cut = endOf(this.pending);
+    if (cut <= 0) return null;
+    const beginning = this.pending.slice(0, cut);
+    this.pending = this.pending.slice(cut);
+    const sentences: string[] = [];
+    this.collect(beginning, sentences);
+    return sentences[0] ?? null;
   }
 
   /** Call at the end of the reply for whatever is left. */
@@ -821,14 +866,14 @@ export class SentenceSplitter {
     return -1;
   }
 
-  private findBoundary(): number {
+  private findBoundary(): { cut: number; early: boolean } {
     const sentCut = this.findSentenceBoundary();
     if (this.firstClauseFlush && !this.emittedFirstClause && !this.insideCode) {
       const clauseLimit = sentCut === -1 ? this.pending.length : sentCut;
       const clauseCut = this.findFirstClauseBoundary(clauseLimit);
-      if (clauseCut !== -1) return clauseCut;
+      if (clauseCut !== -1) return { cut: clauseCut, early: clauseCut !== sentCut };
     }
-    return sentCut;
+    return { cut: sentCut, early: false };
   }
 }
 

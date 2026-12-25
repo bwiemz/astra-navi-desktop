@@ -99,6 +99,8 @@ describe("no unreferenced modules under src/", () => {
     for (const entry of [
       "src/main/index.ts",
       "src/cli/index.ts",
+      "src/entry/main/index.ts",
+      "src/entry/cli/index.ts",
       "src/preload/index.ts",
       "src/preload/settings.ts",
       "src/preload/workbench.ts",

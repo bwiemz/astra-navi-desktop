@@ -11,6 +11,7 @@ import { MORE_OF_THE_FILE, type Fleet, type Machine } from "../fleet.ts";
 import { FILE_TOO_LONG } from "../fleetRules.ts";
 import { withoutSecrets } from "../learner.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../permissions.ts";
+import { requestFacts, thinksHere } from "../questionFacts.ts";
 import { CONVERSATION_SEQUENCE_SESSION } from "../riskRules.ts";
 import { findPart } from "../selfRepair/chatControl.ts";
 import { clipForTrace } from "../trace.ts";
@@ -108,6 +109,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
       ...(deps.weatherAllowedPlaces
         ? { weatherAllowedPlaces: deps.weatherAllowedPlaces() }
         : {}),
+      ...(brain.callAlreadyRan === null ? {} : { alreadyRan: brain.callAlreadyRan }),
       sequenceGuard: brain.sequenceGuard,
       sequenceSession: CONVERSATION_SEQUENCE_SESSION,
       shadowIfc: brain.shadowIfc,
@@ -140,6 +142,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
     archive: deps.config.value.keepConversations ? deps.archive : undefined,
     web: deps.web,
     dryRun: brain.turnDryRun,
+    thinksHere: () => thinksHere(deps.engine, brain.activeTaskId),
     microSandbox: process.platform === "linux" && deps.config.value.tier10.microSandbox === true,
     ...(brain.dryRunner ? { dryRunner: brain.dryRunner } : {}),
     ...(brain.quarantinedReader ? { quarantinedReader: brain.quarantinedReader } : {}),
@@ -170,6 +173,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
             const rec = await undoMgr.capturePreChange({
               tool: req.tool,
               paths: req.paths,
+              ...(req.leftOut ? { leftOut: req.leftOut } : {}),
               reason: req.reason,
               workspace: req.workspace ?? deps.environment.workspace,
             });
@@ -410,7 +414,8 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
     ownerWords: () => brain.ownerWordsThisConversation.map((entry) => entry.words),
     ask: async (request) => {
       const allowed = brain.turnAway ? false : await brain.askUser(request);
-      if (!allowed) brain.turnRefused = true;
+      // A no to a second run says nothing about the rest of the job.
+      if (!allowed && brain.callAlreadyRan === null) brain.turnRefused = true;
       return allowed;
     },
     turnBudget: () => brain.turnBudget ?? undefined,
@@ -536,6 +541,7 @@ export function putBrainPermissionQuestion(
       ...(request.rawCommand !== undefined ? { rawCommand: request.rawCommand } : {}),
       ...(request.toolName !== undefined ? { toolName: request.toolName } : {}),
       ...(request.actionPreview !== undefined ? { actionPreview: request.actionPreview } : {}),
+      facts: request.facts ?? requestFacts(request),
     } as Extract<BrainEvent, { type: "permission" }>["request"];
     brain.deps.emit({
       type: "permission",

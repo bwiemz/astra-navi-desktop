@@ -8,30 +8,42 @@ import type {
 } from "../../../shared/ipc.ts";
 import type { SaidWaiting } from "../conversation.ts";
 import type { Stage } from "../stage.ts";
+import type { FailureWords } from "../../../shared/plainWords.ts";
 import type { UserAttention } from "../userAttention.ts";
 import type { VoiceIO } from "../voice.ts";
+import { giveFocus } from "./giveFocus.ts";
 
 export interface InputAndDropController {
   growInput(): void;
   openAsk(): void;
   closeAsk(): void;
+  /** Opens or folds the examples of what he can ask. */
+  showIdeas(open: boolean): void;
   renderAttachments(): void;
   sendMessage(text: string): void;
+  /** Says it to her as it stands, and leaves alone what he is writing. */
+  say(message: string): void;
   renderChips(): void;
 }
+
+/** Her brain stays awake far longer than this once it is up. */
+const MESSAGE_COMING_EVERY_MS = 30_000;
 
 export function createInputAndDropController(ctx: {
   bridge: AichanBridge;
   askForm: HTMLFormElement;
   askInput: HTMLTextAreaElement;
-  grip: HTMLElement;
+  askAttach: HTMLButtonElement;
+  askFiles: HTMLInputElement;
   attachmentsContainer: HTMLElement;
   chips: HTMLElement;
+  ideasToggle: HTMLButtonElement;
   caution: HTMLElement;
   pendingAttachments: DroppedAttachment[];
   saidWaiting: SaidWaiting;
   userAttention: UserAttention;
   isLogOpen: () => boolean;
+  isBalloonOpen: () => boolean;
   isBusy: () => boolean;
   hasPendingPermission: () => boolean;
   getSenses: () => Senses | null;
@@ -48,14 +60,18 @@ export function createInputAndDropController(ctx: {
   closeLog: () => void;
   answerPermission: (decision: "deny", via: "escape") => void;
   updateLayout: () => void;
+  /** Takes the focus when the box closes and what had it before is gone. */
+  focusAfter: HTMLElement;
 }): InputAndDropController {
   const {
     bridge,
     askForm,
     askInput,
-    grip,
+    askAttach,
+    askFiles,
     attachmentsContainer,
     chips,
+    ideasToggle,
     caution,
     pendingAttachments,
     saidWaiting,
@@ -64,28 +80,49 @@ export function createInputAndDropController(ctx: {
   const sentBefore: string[] = [];
   let recallIndex = -1;
 
+  let measuredWidth = 0;
   function growInput(): void {
+    measuredWidth = askInput.clientWidth;
     askInput.style.height = "auto";
     askInput.style.height = `${Math.min(askInput.scrollHeight, 116)}px`;
     askForm.dataset["typing"] = String(askInput.value.trim() !== "");
     ctx.updateLayout();
   }
 
+  // Her window grows after the box opens: what took two rows may need one then.
+  new ResizeObserver(() => {
+    if (askInput.clientWidth !== measuredWidth) growInput();
+  }).observe(askInput);
+
+  /** What had the focus before he went to the message box. */
+  let openedFrom: Element | null = null;
+
   function openAsk(): void {
-    if (!ctx.isLogOpen()) {
-      askForm.hidden = false;
-      grip.hidden = true;
-    }
+    if (askForm.hidden) openedFrom = document.activeElement;
+    // The examples are for a box that opens by itself, not under something he is reading.
+    if (askForm.hidden) showIdeas(!ctx.isBalloonOpen());
+    askForm.hidden = false;
     growInput();
     askInput.focus();
     ctx.updateLayout();
+    messageComing();
+  }
+
+  let saidComingAt = Number.NEGATIVE_INFINITY;
+  /** Tells the app a message is coming, at most every so often while he types. */
+  function messageComing(): void {
+    const now = performance.now();
+    if (now - saidComingAt < MESSAGE_COMING_EVERY_MS) return;
+    saidComingAt = now;
+    bridge.messageComing?.();
   }
 
   function closeAsk(): void {
     if (ctx.isLogOpen()) return; // in the panel the box is always there
+    const hadFocus = askForm.contains(document.activeElement);
     askForm.hidden = true;
-    grip.hidden = false;
     ctx.updateLayout();
+    if (hadFocus) giveFocus(openedFrom, ctx.focusAfter);
   }
 
   function renderAttachments(): void {
@@ -96,7 +133,7 @@ export function createInputAndDropController(ctx: {
         chip.className = "attachment-chip";
         chip.title = att.path;
         const label = document.createElement("span");
-        label.textContent = `${att.kind === "image" ? "Img:" : "Doc:"} ${att.name}`;
+        label.textContent = att.name;
         const rm = document.createElement("button");
         rm.type = "button";
         rm.className = "attachment-remove";
@@ -124,6 +161,10 @@ export function createInputAndDropController(ctx: {
     recallIndex = -1;
     askInput.value = "";
     growInput();
+    say(message);
+  }
+
+  function say(message: string): void {
     ctx.setHeard(null);
     const typedSeq = ctx.nextTypedSent();
     saidWaiting.here.push({ text: message, at: Date.now(), typed: typedSeq });
@@ -149,6 +190,7 @@ export function createInputAndDropController(ctx: {
     recallIndex = -1;
     growInput();
     userAttention.typed();
+    messageComing();
   });
   askInput.addEventListener("blur", () => userAttention.typingEnded());
 
@@ -177,17 +219,29 @@ export function createInputAndDropController(ctx: {
     }
   });
 
-  /** A suggestion that is sent as it stands, or (ending in a space) put in the box to be finished. */
+  function showIdeas(open: boolean): void {
+    chips.hidden = !open;
+    ideasToggle.setAttribute("aria-expanded", String(open));
+    ctx.updateLayout();
+  }
+  ideasToggle.addEventListener("click", () => showIdeas(chips.hidden !== false));
+
+  /**
+   * What works as things are: the first ones always, the others once what they need is set up.
+   * Each is sent as it stands, or (ending in a space) put in the box to be finished.
+   */
   function renderChips(): void {
+    const now = ctx.getSenses();
+    const machine = now?.handsOff === false ? now.machines[0] : undefined;
     const offered = [
-      "How's the ship?",
+      "How is my PC doing?",
       "What's on my screen?",
-      "Summarize my clipboard",
-      "Check my schedule today",
+      "Explain what I just copied",
       "Remind me in 20 minutes to ",
+      ...(now?.hasCalendar ? ["What's on my schedule today?"] : []),
+      ...(now?.hearingPc ? ["What did they just say?"] : []),
+      ...(machine ? [`How is ${machine} doing?`] : []),
     ];
-    const machine = ctx.getSenses()?.machines[0];
-    if (machine) offered.push(`How is ${machine} doing?`);
     chips.replaceChildren(
       ...offered.map((text) => {
         const chip = document.createElement("button");
@@ -195,6 +249,7 @@ export function createInputAndDropController(ctx: {
         chip.className = "chip";
         chip.textContent = text.endsWith(" ") ? `${text.trim()}…` : text;
         chip.addEventListener("click", () => {
+          showIdeas(false);
           if (text.endsWith(" ")) {
             askInput.value = text;
             growInput();
@@ -209,7 +264,8 @@ export function createInputAndDropController(ctx: {
     );
   }
 
-  // A file dropped on her window puts its path in the message box, ready to be asked about.
+  // A file dropped on her window, chosen or pasted puts its path in the message box, ready to
+  // be asked about. A character or a calendar is taken in at once.
   function carriesFiles(event: DragEvent): boolean {
     return event.dataTransfer?.types.includes("Files") ?? false;
   }
@@ -225,11 +281,31 @@ export function createInputAndDropController(ctx: {
     delete document.body.dataset["dropping"];
     if (!carriesFiles(event)) return;
     event.preventDefault();
-    const paths = [...(event.dataTransfer?.files ?? [])]
+    takeFiles([...(event.dataTransfer?.files ?? [])]);
+  });
+  askAttach.addEventListener("click", () => askFiles.click());
+  askFiles.addEventListener("change", () => {
+    takeFiles([...(askFiles.files ?? [])]);
+    askFiles.value = ""; // the same file can be chosen again
+  });
+  askInput.addEventListener("paste", (event) => {
+    // Copied text comes with a picture of itself from some programs: the text is what counts.
+    const pasted = event.clipboardData;
+    if (!pasted || pasted.files.length === 0 || pasted.types.includes("text/plain")) return;
+    event.preventDefault();
+    if (takeFiles([...pasted.files])) return;
+    caution.textContent = "A copied picture is not a file yet. Save it first, then add it here.";
+    caution.hidden = false;
+    ctx.showBalloon();
+  });
+
+  /** False when none of them is a file on this computer. */
+  function takeFiles(files: readonly File[]): boolean {
+    const paths = files
       .map((file) => bridge.pathForFile(file))
       .filter((path) => path !== "")
       .slice(0, 8);
-    if (paths.length === 0) return;
+    if (paths.length === 0) return false;
     void bridge.handleDroppedFiles(paths).then((res) => {
       for (const att of res.attachments) {
         if (
@@ -246,10 +322,10 @@ export function createInputAndDropController(ctx: {
       }
       const notices: string[] = [];
       if (res.avatarsLoaded.length > 0) {
-        notices.push(`Loaded avatar: ${res.avatarsLoaded.join(", ")}.`);
+        notices.push(`New character: ${res.avatarsLoaded.join(", ")}.`);
       }
       if (res.calendarAdded.length > 0) {
-        notices.push(`Added calendar to agenda: ${res.calendarAdded.join(", ")}.`);
+        notices.push(`Added to your calendar: ${res.calendarAdded.join(", ")}.`);
       }
       if (res.notes.length > 0) {
         notices.push(...res.notes);
@@ -265,11 +341,12 @@ export function createInputAndDropController(ctx: {
       }
     }).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
-      caution.textContent = `Couldn't process dropped files: ${msg}`;
+      caution.textContent = `I couldn't take that file: ${msg}`;
       caution.hidden = false;
       ctx.showBalloon();
     });
-  });
+    return true;
+  }
 
   window.addEventListener("keydown", (event) => {
     if (event.key.toLowerCase() === "l" && event.ctrlKey && !event.shiftKey && !event.altKey) {
@@ -297,18 +374,27 @@ export function createInputAndDropController(ctx: {
     growInput,
     openAsk,
     closeAsk,
+    showIdeas,
     renderAttachments,
     sendMessage,
+    say,
     renderChips,
   };
 }
 
 const MIC_LABELS: Record<VoiceState, string> = {
-  off: "Talk to her by voice",
-  starting: "Getting voice ready (the first time downloads it)",
+  off: "Talk to her",
+  starting: "Turning voice on",
   listening: "Listening. Click to stop",
   hearing: "Hearing you",
-  transcribing: "Working out what you said",
+  transcribing: "Writing down what you said",
+};
+
+const NO_MICROPHONE: FailureWords = {
+  name: "I can't hear you",
+  sentence: "The microphone did not open.",
+  suggestion: "Check that it is plugged in and that Astra Navi may use it, then try again.",
+  button: "Try again",
 };
 
 export interface VoiceUiController {
@@ -329,7 +415,8 @@ export function createVoiceUiController(ctx: {
   setVoiceStateVar: (state: VoiceState) => void;
   updateStatusPill: () => void;
   setHeard: (text: string | null, raw?: string) => void;
-  setReply: (text: string, isError?: boolean) => void;
+  /** Says what went wrong, with the button that helps; what the machine said is folded away. */
+  showFailure: (words: FailureWords, detail: string, act: (() => void) | null) => void;
   markNotReadAloud: (replyId: string) => void;
 }): VoiceUiController {
   const { setListening, micButton, voice, userAttention, saidWaiting } = ctx;
@@ -380,7 +467,7 @@ export function createVoiceUiController(ctx: {
       voice.stopMic();
       setVoiceState("off");
       const reason = error instanceof Error ? error.message : String(error);
-      ctx.setReply(`The microphone could not be opened: ${reason}`, true);
+      ctx.showFailure(NO_MICROPHONE, reason, () => void setVoice(true));
     } finally {
       if (startPromise !== null && micStartPromise === startPromise) {
         micStartPromise = null;
@@ -389,6 +476,13 @@ export function createVoiceUiController(ctx: {
   }
 
   micButton.addEventListener("click", () => void toggleVoice());
+
+  /** What the app says about voice is written for him already; it is shown whole. */
+  function voiceFailure(sentence: string): Parameters<typeof ctx.showFailure> {
+    const off = ctx.getVoiceState() === "off";
+    const words = { name: "Something is wrong with voice", sentence, suggestion: "" };
+    return [{ ...words, button: "Try again" }, "", off ? () => void setVoice(true) : null];
+  }
 
   function onVoiceEvent(event: VoiceEvent): void {
     const stage = ctx.getStage();
@@ -422,7 +516,7 @@ export function createVoiceUiController(ctx: {
               setListening(false);
               setVoiceState("off");
               const reason = error instanceof Error ? error.message : String(error);
-              ctx.setReply(`The microphone could not be opened: ${reason}`, true);
+              ctx.showFailure(NO_MICROPHONE, reason, () => void setVoice(true));
             },
           );
         }
@@ -505,7 +599,7 @@ export function createVoiceUiController(ctx: {
         ctx.markNotReadAloud(event.reply);
         break;
       case "error":
-        ctx.setReply(event.message, true);
+        ctx.showFailure(...voiceFailure(event.message));
         break;
     }
   }

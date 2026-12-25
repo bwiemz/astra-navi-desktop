@@ -29,6 +29,7 @@ import {
   type ToolReceiptsBrainEvent,
 } from "../runtimeTruth.ts";
 import { APPROVAL_BUDGET_WRAP_UP_PROMPT } from "../sharedToolLoop.ts";
+import { awaitsHisWord, isSmallTalk } from "../smallTalk.ts";
 import { stillThinking } from "../stillThinking.ts";
 import {
   buildStreamTruthEvidence,
@@ -36,6 +37,7 @@ import {
   verifyEmittedStreamTail,
   verifyHeldStreamCandidate,
 } from "../streamTruthGate.ts";
+import { HINTS } from "../toolRouter.ts";
 import { resolvePostToolStepTtc, routeTestTimeCompute } from "../ttcRouter.ts";
 import { hasEchoedAppMarker, stripEchoedAppMarkers } from "../voice/speechText.ts";
 import { FIRST_PERSON_WORDS, MAX_REPLY_TOKENS } from "./brainHelpers.ts";
@@ -167,6 +169,7 @@ export async function executePromptStreamPhase(
         getReplyContext: () => brain.replyText,
         spoken: message.spoken === true,
         offeredToolCount: Object.keys(functions).length,
+        request: brain.requestOwnWords || ctx.effectiveMessageText,
         compactGreeting: ctx.compactGreeting,
         maxSpokenProseSentences: MAX_SPOKEN_PROSE_SENTENCES,
         getSpokenSentencesEmitted: () => ctx.spokenProseSentencesEmitted,
@@ -204,6 +207,12 @@ export async function executePromptStreamPhase(
     : brain.pickedOut;
   const matchedDomainToolCount = matchedDomainTools.length;
   const activeTurnOfferedTools = brain.pickedFor ? explicitMatchedTools : Object.keys(functions);
+  const smallTalk =
+    brain.pickedFor === null &&
+    isSmallTalk(ctx.effectiveMessageText) &&
+    !awaitsHisWord(brain.deps.engine.getHistory()) &&
+    !activeTurnOfferedTools.some((name) => HINTS[name]?.words?.test(ctx.effectiveMessageText)) &&
+    !("thinkingLeadsPrompt" in session && session.thinkingLeadsPrompt?.());
   const turnHasImages =
     Boolean(message.seenOnScreen && message.seenOnScreen.length > 0) ||
     Boolean((message as { imagePng?: Buffer | null }).imagePng) ||
@@ -216,6 +225,7 @@ export async function executePromptStreamPhase(
     correction: message.correction === true,
     emptyRetry: message.emptyRetry === true,
     offeredToolNames: activeTurnOfferedTools,
+    smallTalk,
     matchedToolCount: matchedDomainToolCount,
     hasImages: turnHasImages,
     tainted:
@@ -303,6 +313,8 @@ export async function executePromptStreamPhase(
       }
     },
     functions,
+    repeatedCalls: ctx.repeatedCalls,
+    requestWords: brain.requestOwnWords || ctx.effectiveMessageText,
     maxToolSteps: effectiveMaxToolSteps,
     maxParallelFunctionCalls: 1,
     signal: promptController.signal,
@@ -647,9 +659,15 @@ export async function executePromptStreamPhase(
       brain.sessionReadReceipts = brain.sessionReadReceipts.slice(-50);
     }
     brain.evidenceStancePolicy.ingestVerifiedReceipts(turnReceipts, brain.tracedCalls);
+  }
+  ctx.earlierReceipts = signal.aborted
+    ? []
+    : buildToolReceiptsFromCalls(ctx.message.earlierCalls ?? [], undefined, { dryRun: turnDryRun });
+  if (turnReceipts.length > 0 || ctx.earlierReceipts.length > 0) {
     (deps.emit as (ev: BrainEvent | ToolReceiptsBrainEvent) => void)({
       type: "tool-receipts",
       receipts: turnReceipts,
+      ...(ctx.earlierReceipts.length > 0 ? { earlier: ctx.earlierReceipts } : {}),
     });
   }
 }
@@ -713,8 +731,12 @@ export async function verifyAndCommitReplyPhase(
         candidateText,
         preFlushVerifier,
         activeOnnxVerifier,
-        tracedCalls: brain.tracedCalls,
-        turnReceipts,
+        tracedCalls: [...(message.earlierCalls ?? []), ...ctx.heldCalls, ...brain.tracedCalls],
+        turnReceipts: [
+          ...ctx.earlierReceipts,
+          ...buildToolReceiptsFromCalls(ctx.heldCalls, undefined, { dryRun: ctx.turnDryRun }),
+          ...turnReceipts,
+        ],
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
@@ -868,6 +890,7 @@ export async function verifyAndCommitReplyPhase(
         activeOnnxVerifier,
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
+        request: brain.requestOwnWords || ctx.effectiveMessageText,
       });
       if (tailOutcome.preFlushGuarded) ctx.preFlushGuarded = true;
       if (tailOutcome.unmatchedCompletionClaim) ctx.unmatchedCompletionClaim = true;

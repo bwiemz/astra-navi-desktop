@@ -24,6 +24,7 @@ import {
   type Tally,
 } from "./httpShared.ts";
 import type { CompanionStateSnapshot } from "./companionRoutes.ts";
+import { watchTalkEvent } from "./talkPermissions.ts";
 import {
   annotateApprovalCard,
   APP_PASS_MS,
@@ -118,6 +119,34 @@ export function requireSession(
     throw new Refusal(401, SIGN_IN_FIRST, "sign-in");
   }
   return session;
+}
+
+/** What someone talks with: a whole sign-in, or the permission to do only that. */
+export interface TalkPass {
+  readonly is: "session" | "talk";
+  /**
+   * False once a talk permission was taken back. A sign-in counts for what was said under it: the
+   * phone app signs out whenever it leaves the screen.
+   */
+  stillGood(): boolean;
+}
+
+/**
+ * For talking to her, the one thing a watch may do that was allowed to on a signed-in phone (see
+ * talkPermissions.ts). Says which of the two it was: a talk permission opens only the talking.
+ */
+export function requireSessionOrTalk(
+  host: Pick<AuthStreamsHost, "account">,
+  request: IncomingMessage,
+  device: StoredDevice,
+): TalkPass {
+  const { account } = host;
+  const token = sessionIn(request);
+  if (account.exists && account.talk.check(device.id, token)) {
+    return { is: "talk", stillGood: () => account.talk.alive(device.id, token) };
+  }
+  requireSession(host, request, device);
+  return { is: "session", stillGood: () => true };
 }
 
 export function requireFreshAuth(
@@ -337,7 +366,7 @@ export async function handleSignInRoute(
     if (!account.askForReset(device.id)) {
       throw new Refusal(
         429,
-        "A reset has been asked for several times already. Change the password on the PC, in her settings under Devices.",
+        "A reset has been asked for several times already. Change the password on the PC, in her settings under Phone & devices.",
       );
     }
     host.deps.onResetAsked?.(publicView(device));
@@ -440,6 +469,7 @@ export function deliverEventToStreams(host: AuthStreamsHost, event: StationEvent
         event.type === "camera-ready" ||
         event.type === "mission-inbox" ||
         event.type === "handoff-ready" ||
+        event.type === "watch-talk" ||
         event.type === "thread-mirror"
       ) {
         continue;
@@ -491,6 +521,10 @@ export function broadcastEventToTarget(
   }
 }
 
+function hasCharacterPictures(host: AuthStreamsHost): boolean {
+  return Boolean(host.deps.characterPictures?.());
+}
+
 export function openSseStream(
   host: AuthStreamsHost,
   response: ServerResponse,
@@ -522,6 +556,7 @@ export function openSseStream(
     deviceId: device.id,
     session,
     kind,
+    pictures: hasCharacterPictures(host),
     heartbeat: setInterval(() => {
       // An open page is not use of the session. When the session is over (unused for
       // half an hour, half a day old, the password changed), the page is told and
@@ -530,6 +565,10 @@ export function openSseStream(
         writeSseStream(host.streams, stream, { type: "signed-out" });
         closeSseStream(host.streams, stream);
         return;
+      }
+      if (kind === "events" && stream.pictures !== hasCharacterPictures(host)) {
+        stream.pictures = !stream.pictures;
+        writeSseStream(host.streams, stream, { type: "pictures", pictures: stream.pictures });
       }
       if (!response.writableEnded) response.write(": still here\n\n");
     }, HEARTBEAT_MS),
@@ -614,6 +653,8 @@ export function openSseStream(
     device: device.name,
     app: Boolean(host.deps.phoneApp?.()),
     vrmAvailable: snap.vrmAvailable,
+    pictures: stream.pictures,
+    ...(isOwner && host.deps.callsUser ? { calls: host.deps.callsUser() } : {}),
   });
   writeSseStream(host.streams, stream, moodSnapshotFrame);
   let exchanges: { said: string; reply: string; at: string }[] = [];
@@ -661,6 +702,8 @@ export function openSseStream(
   }
   // Active camera-borrow requests targeting this owner device (or any owner device) are replayed immediately.
   if (host.isOwnerDevice(device)) {
+    const talk = watchTalkEvent(host.account.talk, host.getStoredDevices());
+    if (talk.waiting.length + talk.allowed.length > 0) writeSseStream(host.streams, stream, talk);
     for (const camReq of host.pendingCameraRequestsFor(device.id)) {
       writeSseStream(host.streams, stream, {
         type: "camera-request",

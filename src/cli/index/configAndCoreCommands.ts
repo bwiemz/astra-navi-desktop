@@ -4,6 +4,7 @@ import {
   type DataRoutingRule,
   type RoutingMode,
 } from "../../core/dataRoutingPolicy.ts";
+import type { ExclusionRule } from "../../core/exclusionPolicy.ts";
 import {
   aboutSize,
   HELPER_MODEL_KEYS,
@@ -18,6 +19,7 @@ import { engineHoldLine, summaryRow, targetOf } from "../../core/selfRepair/repo
 import { HER_COMMAND_ENV } from "../../core/shell.ts";
 import { resolveLocalIpcPrincipal } from "../../daemon/ipcServer.ts";
 import type { RecallModelStatus } from "../../daemon/runtime.ts";
+import { summarizeExclusionRule } from "../../shared/exclusionRuleSummary.ts";
 import { isCustomModelsSubcommand, runCustomModelsCommand } from "../customModels.ts";
 import {
   parseProviderModelSpec,
@@ -27,6 +29,35 @@ import {
   withStandaloneDaemon,
 } from "./helpers.ts";
 import type { CliCommandContext } from "./types.ts";
+
+interface ExclusionsAnswer {
+  ok: boolean;
+  error?: string;
+  rules?: ExclusionRule[];
+  rule?: ExclusionRule;
+  removed?: boolean;
+}
+
+function settled(answer: ExclusionsAnswer): ExclusionsAnswer {
+  if (!answer.ok && answer.error) throw new Error(answer.error);
+  return answer;
+}
+
+function exclusionRuleLine(rule: ExclusionRule | undefined): string {
+  return rule ? `  ${rule.id}  ${summarizeExclusionRule(rule)}\n` : "";
+}
+
+/** The user's own rules first: the built-in ones hold hundreds of names. */
+function exclusionRulesText(rules: readonly ExclusionRule[]): string {
+  const own = rules.filter((rule) => !rule.locked);
+  const builtIn = rules.filter((rule) => rule.locked);
+  return [
+    "Your rules:\n",
+    ...(own.length > 0 ? own.map(exclusionRuleLine) : ["  none\n"]),
+    "Built in, always on (--json lists every name):\n",
+    ...builtIn.map(exclusionRuleLine),
+  ].join("");
+}
 
 export async function runConfigAndCoreCommand(
   ctx: CliCommandContext,
@@ -589,7 +620,11 @@ export async function runConfigAndCoreCommand(
             return Promise.resolve({ ok: true, rules: p.listRules() });
           },
         );
-        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : exclusionRulesText(settled(result as ExclusionsAnswer).rules ?? []),
+        );
         return 0;
       }
       if (sub === "add") {
@@ -618,7 +653,11 @@ export async function runConfigAndCoreCommand(
             return Promise.resolve({ ok: true, rule, rules: p.listRules() });
           },
         );
-        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        out.write(
+          asJson
+            ? `${JSON.stringify(result, null, 2)}\n`
+            : `Added:\n${exclusionRuleLine(settled(result as ExclusionsAnswer).rule)}`,
+        );
         return 0;
       }
       if (sub === "remove") {
@@ -637,7 +676,10 @@ export async function runConfigAndCoreCommand(
             return Promise.resolve({ ok: removed, removed, rules: p.listRules() });
           },
         );
-        out.write(`${JSON.stringify(result, null, 2)}\n`);
+        if (!asJson && !settled(result as ExclusionsAnswer).removed) {
+          throw new Error(`Exclusion rule "${id}" not found.`);
+        }
+        out.write(asJson ? `${JSON.stringify(result, null, 2)}\n` : `Removed "${id}".\n`);
         return 0;
       }
       throw new Error(`Unknown exclusions subcommand: ${sub}`);

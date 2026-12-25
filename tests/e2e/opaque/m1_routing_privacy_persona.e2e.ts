@@ -20,6 +20,7 @@ import { REPO_ROOT } from "../helpers/contractProbe.ts";
 import { createLoopbackOpenAiServer } from "../helpers/testHttpServer.ts";
 import { runAstraCli } from "./helpers/cliDriver.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
+import { settingsPageMarkup } from "../helpers/settingsPageMarkup.ts";
 
 const activeEnvs: IsolatedE2eEnv[] = [];
 
@@ -1064,10 +1065,7 @@ describe("F03: Opt-In Cloud Routing, Privacy, Persona & Policy Unification", () 
 
   it("[Tier 2][F03] settings.html memory notice does not make contradicted unconditional local-only/plain-JSON claims", async () => {
     await makeIsolatedEnv("f03-settings-html-truth");
-    const settingsHtml = await readFile(
-      resolve(REPO_ROOT, "src/renderer/settings.html"),
-      "utf8",
-    );
+    const settingsHtml = await settingsPageMarkup(REPO_ROOT);
     const secMemMatch = /<section id="sec-memory"[\s\S]*?<\/section>/i.exec(settingsHtml);
     expect(secMemMatch).not.toBeNull();
     const secMem = secMemMatch?.[0] ?? "";

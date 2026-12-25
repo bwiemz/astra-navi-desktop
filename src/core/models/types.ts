@@ -48,6 +48,12 @@ export interface PinnedSpeculativeDraftAsset {
   readonly spdxLicense: AllowedDefaultSpdxLicense;
   /** Approximate total GPU VRAM overhead (weights + draft KV + scratch) in GiB. */
   readonly vramGb: number;
+  /**
+   * The same overhead with the draft's micro-batch held at 128 tokens and at most two slots, in
+   * GiB with a margin. Only for a pair whose real use was measured that way; without it the
+   * larger `vramGb` counts, whatever the server can do.
+   */
+  readonly smallUbatchVramGb?: number;
   /** Minimum total GPU VRAM (GiB) required before auto-enabling this GPU draft asset (never <= 8 GB). */
   readonly minTotalVramGb: number;
   /** Recommended `--spec-draft-n-max` token lookahead for this lossless drafter. */
@@ -67,6 +73,8 @@ export interface ResolvedSpeculativeDraftMatch {
   readonly draftPath: string;
   readonly onDisk: boolean;
   readonly fitsVram: boolean;
+  /** What the draft adds to the card in the launch it was matched for. */
+  readonly draftVramBytes: number;
   readonly requiredFreeVramBytes: number;
   readonly specType: SpeculativeDraftSpecType;
   readonly recommendedDraftMax: number;

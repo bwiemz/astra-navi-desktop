@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
+import { lazySchema } from "../shared/lazySchema.ts";
 import type {
   RoboticsObstacleView,
   RoboticsWorkspaceBoundsView,
@@ -401,31 +402,31 @@ export class RoboticsCbfKernelClient {
   }
 }
 
-export const Vec3Schema = z.tuple([
+export const Vec3Schema = lazySchema(() => z.tuple([
   z.number().finite(),
   z.number().finite(),
   z.number().finite(),
-]);
+]));
 
-export const BoundsSchema = z.object({
+export const BoundsSchema = lazySchema(() => z.object({
   minX: z.number().finite().min(-5).max(5),
   maxX: z.number().finite().min(-5).max(5),
   minY: z.number().finite().min(-5).max(5),
   maxY: z.number().finite().min(-5).max(5),
   minZ: z.number().finite().min(-5).max(5),
   maxZ: z.number().finite().min(-5).max(5),
-});
+}));
 
-export const ObstacleSchema = z.object({
+export const ObstacleSchema = lazySchema(() => z.object({
   id: z.string().min(1).max(64),
   kind: z.enum(["human", "pet", "keepout"]),
   center: Vec3Schema,
   radiusM: z.number().finite().positive().max(2),
   safetyMarginM: z.number().finite().min(0.01).max(1),
   safeRadiusM: z.number().finite().positive().max(3),
-});
+}));
 
-export const PersistedEventSchema = z.object({
+export const PersistedEventSchema = lazySchema(() => z.object({
   eventId: z.string().min(1).max(64),
   timestampMs: z.number().finite(),
   kind: z.enum([
@@ -450,9 +451,9 @@ export const PersistedEventSchema = z.object({
   forceNewtons: z.number().finite().nullable(),
   stepLatencyMs: z.number().finite().nullable(),
   reason: z.string().max(300),
-});
+}));
 
-export const PersistedRoboticsStateSchema = z.object({
+export const PersistedRoboticsStateSchema = lazySchema(() => z.object({
   version: z.literal(1),
   bounds: BoundsSchema,
   obstacles: z.array(ObstacleSchema).max(32),
@@ -474,20 +475,20 @@ export const PersistedRoboticsStateSchema = z.object({
   estopCount: z.number().int().min(0),
   ownerResetCount: z.number().int().min(0),
   recentEvents: z.array(PersistedEventSchema).max(MAX_ROBOTICS_RETAINED_EVENTS),
-});
+}));
 
 export type PersistedRoboticsState = z.infer<typeof PersistedRoboticsStateSchema>;
 
-export const SmolVlaActionStepSchema = z.object({
+export const SmolVlaActionStepSchema = lazySchema(() => z.object({
   velocity: Vec3Schema,
   forceN: Vec3Schema.optional(),
   dtS: z.number().finite().min(0.0001).max(0.05).optional(),
-});
+}));
 
-export const SmolVlaChunkResponseSchema = z.object({
+export const SmolVlaChunkResponseSchema = lazySchema(() => z.object({
   chunkId: z.string().min(1).max(64).optional(),
   actions: z.array(SmolVlaActionStepSchema).min(1).max(256),
-});
+}));
 
 export function isFiniteRoboticsVec3(v: unknown): v is readonly [number, number, number] {
   return (

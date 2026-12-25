@@ -3,7 +3,9 @@ import type { ConfigStore } from "../core/config.ts";
 import type { AttachedDaemonClient } from "../daemon/attachedClient.ts";
 import type { SubWorkerCowController } from "../daemon/handlers/subWorkerCowHandlers.ts";
 import {
+  asGitPrograms,
   SUBWORKER_COW_IPC_CHANNELS,
+  type SubWorkerCowAcceptProgramsRequest,
   type SubWorkerCowActionResult,
   type SubWorkerCowApproveApplyRequest,
   type SubWorkerCowCodeActRequest,
@@ -18,7 +20,9 @@ import {
  *
  * Security Invariants:
  * - Every `ipcMain.handle` validates `assertWorkbenchWindow(event)` (`isAuthorizedSender(event)`).
- * - Every mutating handler (`dispatch`, `approveApply`, `discardWorktree`, `runCodeAct`)
+ * - Every mutating handler (`dispatch`, `approveApply`, `discardWorktree`, `runCodeAct`, and
+ *   those for a worker's copy: `mergeIsolatedWorktree`, `cleanupIsolatedWorktree`,
+ *   `acceptProjectPrograms`)
  *   enforces `assertDataUnlocked(...)` fail-closed before executing.
  * - Read-only `snapshot` and fail-safe `abortAll` remain ALWAYS reachable even while locked.
  * - Routes seamlessly through embedded daemon (`deps.subWorkerCow()`) or attached daemon IPC RPC.
@@ -44,6 +48,7 @@ export interface SubWorkerCowIpcController {
   discardWorktree(rawProposalId: unknown): Promise<SubWorkerCowActionResult>;
   mergeIsolatedWorktree(rawInput: unknown): Promise<SubWorkerCowActionResult>;
   cleanupIsolatedWorktree(rawMissionId: unknown): Promise<SubWorkerCowActionResult>;
+  acceptProjectPrograms(rawInput: unknown): Promise<SubWorkerCowActionResult>;
   runCodeAct(rawInput: unknown): Promise<SubWorkerCowActionResult>;
   abortAll(rawReason?: unknown): Promise<SubWorkerCowActionResult>;
 }
@@ -206,6 +211,8 @@ export function createSubWorkerCowIpc(deps: SubWorkerCowIpcDeps): SubWorkerCowIp
           ? rawInput["expectedDiffDigest"].trim()
           : "",
       ownerConfirmed: rawInput["ownerConfirmed"] === true,
+      ...(rawInput["mergeInspectedCommit"] === true ? { mergeInspectedCommit: true } : {}),
+      ...(rawInput["mergeNotShownInFull"] === true ? { mergeNotShownInFull: true } : {}),
       ...(typeof rawInput["commitMessage"] === "string" && rawInput["commitMessage"].trim()
         ? { commitMessage: rawInput["commitMessage"].trim() }
         : {}),
@@ -241,6 +248,33 @@ export function createSubWorkerCowIpc(deps: SubWorkerCowIpcDeps): SubWorkerCowIp
     if (attached) {
       return attached.call<SubWorkerCowActionResult>("subWorkerCow.cleanupIsolatedWorktree", {
         missionId,
+      });
+    }
+    return {
+      ok: false,
+      code: "DAEMON_UNAVAILABLE",
+      message: "Sub-Worker & CoW controller is unavailable.",
+    };
+  };
+
+  const acceptProjectPrograms = async (rawInput: unknown): Promise<SubWorkerCowActionResult> => {
+    const input = isPlainRecord(rawInput) ? rawInput : {};
+    const missionId = typeof input["missionId"] === "string" ? input["missionId"].trim() : "";
+    const programs = asGitPrograms(input["programs"]);
+    if (!missionId || programs === null) {
+      return { ok: false, code: "INVALID_REQUEST", message: "Missing missionId or programs." };
+    }
+    const request: SubWorkerCowAcceptProgramsRequest = {
+      missionId,
+      programs,
+      ownerConfirmed: input["ownerConfirmed"] === true,
+    };
+    const ctrl = deps.subWorkerCow?.();
+    if (ctrl) return ctrl.acceptProjectPrograms(request);
+    const attached = deps.attachedClient?.();
+    if (attached) {
+      return attached.call<SubWorkerCowActionResult>("subWorkerCow.acceptProjectPrograms", {
+        ...request,
       });
     }
     return {
@@ -343,6 +377,14 @@ export function createSubWorkerCowIpc(deps: SubWorkerCowIpcDeps): SubWorkerCowIp
         return cleanupIsolatedWorktree(rawMissionId);
       },
     );
+    ipcMain.handle(
+      SUBWORKER_COW_IPC_CHANNELS.acceptProjectPrograms,
+      (event, rawInput: unknown) => {
+        assertWorkbenchWindow(event);
+        assertDataUnlocked("accepting the programs of a project's git settings");
+        return acceptProjectPrograms(rawInput);
+      },
+    );
     ipcMain.handle(SUBWORKER_COW_IPC_CHANNELS.runCodeAct, (event, rawInput: unknown) => {
       assertWorkbenchWindow(event);
       assertDataUnlocked("executing a WASI-0.3 CodeAct script");
@@ -363,6 +405,7 @@ export function createSubWorkerCowIpc(deps: SubWorkerCowIpcDeps): SubWorkerCowIp
     discardWorktree,
     mergeIsolatedWorktree,
     cleanupIsolatedWorktree,
+    acceptProjectPrograms,
     runCodeAct,
     abortAll,
   };

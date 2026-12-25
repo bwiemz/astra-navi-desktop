@@ -39,13 +39,34 @@ export type ShellPart =
    */
   | { kind: "unknown"; script?: string; quoted?: boolean };
 
+/** A redirection: its operator without the descriptor (`2>&1` has `>&`), and what it names. */
+export interface Redirect extends ShellWord {
+  op: string;
+  /** What a here document hands over, as written. */
+  body?: string;
+}
+
+/** A `( ... )` or a substitution, and what it stands in: a `cd` inside it ends with it. */
+export interface Subshell {
+  outer: Subshell | null;
+}
+
 export interface SimpleCommand {
   /** `NAME=value` words in front of the command. */
   assignments: ShellWord[];
-  /** The program to run, then its arguments. Empty for a line of assignments only. */
+  /** The program to run, then its arguments. Empty for assignments or redirections only. */
   words: ShellWord[];
   /** Where its redirections point. */
-  redirects: ShellWord[];
+  redirects: Redirect[];
+  /** The operator between it and the command before it (`&&`, `;`, `|` ...); "" for the first. */
+  after: string;
+  /** The innermost subshell it runs in; null for the shell reading the line. */
+  subshell: Subshell | null;
+  /**
+   * True when more than that operator decides whether it runs: `then`, `do`, a `case`, a group
+   * behind `&&` or `||`, a function's body, a substitution.
+   */
+  conditional: boolean;
 }
 
 export interface ShellScan {
@@ -62,6 +83,8 @@ export interface ShellScan {
 /** Where a redirection's text comes from when it is a here document. */
 export interface HereDocument {
   body: string;
+  /** False while its body has not come: the line ends before it. */
+  read: boolean;
   /** The command lines the substitutions in its body run. */
   scripts: string[];
 }
@@ -79,6 +102,9 @@ const MAX_GUESSES = 32;
 const PREFIX_WORDS = new Set([
   "if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "time", "fi", "done",
 ]); // prettier-ignore
+
+/** Of those, the ones whose command runs or not by what came before. */
+const BRANCH_WORDS = new Set(["then", "else", "elif", "do"]);
 
 export const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/s;
 
@@ -241,7 +267,7 @@ class Scanner {
     // A number that is not right before `<` or `>` is an ordinary word.
     this.pos += op.length;
     const heredoc = bare === "<<" || bare === "<<-";
-    const document: HereDocument = { body: "", scripts: [] };
+    const document: HereDocument = { body: "", read: false, scripts: [] };
     this.tokens.push({ kind: "redirect", op: bare, ...(heredoc ? { document } : {}) });
     while (this.peek() === " " || this.peek() === "\t") this.pos += 1;
     if (/[<>]/.test(this.peek()) && this.peek(1) === "(") {
@@ -284,6 +310,7 @@ class Scanner {
       }
       if (!closed && this.pos >= this.src.length && lines.length === 0) return;
       doc.document.body = lines.join("\n");
+      doc.document.read = true;
       if (!doc.quoted) this.expansionsIn(doc.document.body);
       doc.document.scripts = this.scripts.splice(0);
     }
@@ -761,15 +788,22 @@ class Scanner {
     /** Words that are not commands until this word (or an operator) comes. */
     let skipUntil: "do" | "]]" | "in" | "name" | null = null;
     const cases: { inPattern: boolean }[] = [];
+    let after = "";
+    /** Something was read since `after`: a line break right behind an operator is no new one. */
+    let readSince = false;
+    let conditional = this.depth > 0;
+    let subshell: Subshell | null = this.depth > 0 ? { outer: null } : null;
     const finish = (): void => {
-      if (current && (current.words.length > 0 || current.assignments.length > 0)) {
-        this.out.commands.push(current);
-      }
+      if (current) this.out.commands.push(current);
       current = null;
     };
     const command = (): SimpleCommand => {
-      current ??= { assignments: [], words: [], redirects: [] };
+      current ??= { assignments: [], words: [], redirects: [], after, conditional, subshell };
       return current;
+    };
+    /** A group opens: behind `&&` or `||` the operators inside it no longer tell. */
+    const openGroup = (): void => {
+      if (after === "&&" || after === "||") conditional = true;
     };
 
     for (let i = 0; i < this.tokens.length; i += 1) {
@@ -789,10 +823,22 @@ class Scanner {
           current = null;
           i += 1;
           commandPosition = true;
+          conditional = true;
           continue;
         }
         finish();
         commandPosition = true;
+        if (token.op === "(") {
+          openGroup();
+          subshell = { outer: subshell };
+        } else if (token.op === ")") {
+          // The `)` of a `case` pattern opened nothing.
+          if (!caseNow?.inPattern) subshell = subshell?.outer ?? null;
+          readSince = true;
+        } else if (token.op !== "\n" || readSince) {
+          after = token.op;
+          readSince = false;
+        }
         if ((skipUntil === "do" || skipUntil === "]]") && (token.op === ";" || token.op === "\n")) {
           skipUntil = null;
         }
@@ -808,13 +854,16 @@ class Scanner {
       }
       if (token.kind === "redirect") {
         const target = this.tokens[i + 1];
+        readSince = true;
         if (target?.kind === "word") {
-          command().redirects.push(target.word);
+          const body = token.document?.read === true ? { body: token.document.body } : {};
+          command().redirects.push({ ...target.word, op: token.op, ...body });
           i += 1;
         }
         continue;
       }
       const { word } = token;
+      readSince = true;
       // The shell's own words count only unquoted (a quoted case is a program called case).
       const plain = word.dynamic || word.quoted === true ? null : word.text;
       if (skipUntil !== null) {
@@ -846,6 +895,8 @@ class Scanner {
       if (plain === "-p" && previous === "time") continue;
       if (plain !== null && PREFIX_WORDS.has(plain)) {
         previous = plain;
+        if (BRANCH_WORDS.has(plain)) conditional = true;
+        else if (plain === "{") openGroup();
         continue;
       }
       // `coproc NAME { ... }` or `coproc cmd`: which word is the program is not modelled.
@@ -859,10 +910,12 @@ class Scanner {
       }
       if (plain === "for" || plain === "select") {
         skipUntil = "do";
+        conditional = true;
         continue;
       }
       if (plain === "case") {
         cases.push({ inPattern: false });
+        conditional = true;
         skipUntil = "in";
         continue;
       }
@@ -872,6 +925,7 @@ class Scanner {
       }
       if (plain === "function") {
         skipUntil = "name";
+        conditional = true;
         continue;
       }
       command().words.push(word);

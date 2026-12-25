@@ -3,6 +3,13 @@ import type { WorkspaceFrame, WorkspaceInputEvent } from "../core/isolatedWorksp
 import type { Config } from "../core/config.ts";
 import type { MemoryKind } from "../core/memory.ts";
 import type {
+  ActivityPage,
+  EverydayBridge,
+  EverydayResult,
+  OrderList,
+  ReminderList,
+} from "../shared/everyday.ts";
+import type {
   MissionControlAction,
   MissionControlActionResult,
   MissionControlBridge,
@@ -71,6 +78,7 @@ import type {
   ToolCatalogWorkbenchBridge,
 } from "../shared/v70ToolCatalogIpc.ts";
 import type {
+  SubWorkerCowAcceptProgramsRequest,
   SubWorkerCowActionResult,
   SubWorkerCowApproveApplyRequest,
   SubWorkerCowCodeActRequest,
@@ -181,6 +189,24 @@ import type {
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../shared/workbench.ts";
 
 const VALID_TABS = new Set<string>(WORKBENCH_TABS.map((t) => t.id));
+
+const everyday: EverydayBridge = {
+  listReminders: () => ipcRenderer.invoke("everyday:reminders") as Promise<ReminderList>,
+  snoozeReminder: (id, by) =>
+    ipcRenderer.invoke("everyday:reminder-snooze", { id, by }) as Promise<EverydayResult>,
+  deleteReminder: (id) =>
+    ipcRenderer.invoke("everyday:reminder-delete", { id }) as Promise<EverydayResult>,
+  listOrders: () => ipcRenderer.invoke("everyday:orders") as Promise<OrderList>,
+  setOrderPaused: (id, paused) =>
+    ipcRenderer.invoke("everyday:order-pause", { id, paused }) as Promise<EverydayResult>,
+  deleteOrder: (id) =>
+    ipcRenderer.invoke("everyday:order-delete", { id }) as Promise<EverydayResult>,
+  listActivity: (limit) => ipcRenderer.invoke("everyday:activity", limit) as Promise<ActivityPage>,
+  undoActivity: (id) =>
+    ipcRenderer.invoke("everyday:activity-undo", { id }) as Promise<EverydayResult>,
+  answerQuestion: (id, allowed) =>
+    ipcRenderer.invoke("everyday:question-answer", { id, allowed }) as Promise<EverydayResult>,
+};
 
 const missionControl: MissionControlBridge & {
   captureWorkspaceFrame: (
@@ -397,6 +423,11 @@ const subWorkerCow: SubWorkerCowWorkbenchBridge = {
     ipcRenderer.invoke(
       "subworker-cow:cleanup-isolated-worktree",
       missionId,
+    ) as Promise<SubWorkerCowActionResult>,
+  acceptProjectPrograms: (request: SubWorkerCowAcceptProgramsRequest) =>
+    ipcRenderer.invoke(
+      "subworker-cow:accept-project-programs",
+      request,
     ) as Promise<SubWorkerCowActionResult>,
   runCodeAct: (request: SubWorkerCowCodeActRequest) =>
     ipcRenderer.invoke("subworker-cow:run-codeact", request) as Promise<SubWorkerCowActionResult>,
@@ -698,6 +729,7 @@ const roboticsSafety: RoboticsSafetyWorkbenchBridge = {
 };
 
 const workbench: WorkbenchBridge = {
+  everyday,
   missionControl,
   studioTools,
   wave2,
@@ -725,6 +757,11 @@ const workbench: WorkbenchBridge = {
     };
     ipcRenderer.on("workbench:select-tab", listener);
     return () => ipcRenderer.off("workbench:select-tab", listener);
+  },
+  onWorkChanged: (cb: () => void) => {
+    const listener = (): void => cb();
+    ipcRenderer.on("workbench:work-changed", listener);
+    return () => ipcRenderer.off("workbench:work-changed", listener);
   },
   onRepairsChanged: (cb: () => void) => {
     const listener = (): void => cb();

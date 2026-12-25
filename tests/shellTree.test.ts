@@ -80,7 +80,17 @@ describe("how the commands of a line hang together", () => {
     const cat = pipeline?.kind === "pipeline" ? pipeline.stages[0] : undefined;
     expect(cat?.kind === "command" && cat.redirects[0]?.document).toEqual({
       body: "$(ls app)",
+      read: true,
       scripts: ["ls app"],
+    });
+  });
+
+  it("says when a here document's text did not come with the line", () => {
+    const { tree } = parseShell("cat <<EOF", false);
+    expect(tree.kind === "command" && tree.redirects[0]?.document).toEqual({
+      body: "",
+      read: false,
+      scripts: [],
     });
   });
 });
@@ -93,7 +103,9 @@ describe("the folders a loop may be in", () => {
     const paths = reaches.flatMap(({ choices }) =>
       choices.flat().map(({ path, rest }) => (rest.length > 0 ? `*${path}` : path)),
     );
-    return [...new Set(paths)].filter((path) => !path.endsWith("/ls")).sort();
+    // Windows puts the drive in front and turns the slashes round.
+    const plain = paths.map((path) => path.replace(/(?<=^\*?)[A-Z]:/i, "").replaceAll("\\", "/"));
+    return [...new Set(plain)].filter((path) => !path.endsWith("/ls")).sort();
   };
 
   it("are each of them for the first rounds, and then any there may be", () => {

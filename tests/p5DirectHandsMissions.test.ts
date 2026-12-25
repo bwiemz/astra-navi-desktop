@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -777,11 +777,22 @@ describe("SA-7a Missions 2.0 — IsolatedWorkspaceManager git worktrees & Missio
     });
     cleanups.push(() => manager.dispose());
 
-    // Static check: missionWorktree.ts uses execFile("git", ...) ONLY (zero exec/shell interpolation).
-    const wtSrc = readFileSync(join(REPO_ROOT, "src/core/missionWorktree.ts"), "utf8");
-    expect(wtSrc).not.toMatch(/\bexecSync\s*\(|\bexec\s*\(/);
-    expect(wtSrc).not.toMatch(/shell\s*:\s*true/);
-    expect(wtSrc).toContain('execFile(\n      "git"');
+    // Static check: one place starts git, with execFile("git", ...) ONLY (zero exec/shell
+    // interpolation), and nothing else on worktrees starts a program.
+    const core = join(REPO_ROOT, "src/core");
+    const modules = readdirSync(core).filter((name) => /^(?:missionWorktree|worktree\w+)\.ts$/.test(name));
+    expect(modules).toEqual(expect.arrayContaining(["missionWorktree.ts", "worktreeGit.ts"]));
+    for (const name of modules) {
+      const src = readFileSync(join(core, name), "utf8");
+      expect(src, name).not.toMatch(/\bexecSync\s*\(|(?<!this\.)\bexec\s*\(/);
+      expect(src, name).not.toMatch(/shell\s*:\s*true/);
+      const started = src.match(/^import .* from "node:child_process";$/gm) ?? [];
+      expect(started, name).toEqual(
+        name === "worktreeGit.ts" ? ['import { execFile } from "node:child_process";'] : [],
+      );
+      expect(src.match(/\bexecFile\((?!")/g) ?? [], name).toHaveLength(name === "worktreeGit.ts" ? 1 : 0);
+    }
+    expect(readFileSync(join(core, "worktreeGit.ts"), "utf8")).toContain('execFile(\n      "git"');
 
     // Validation rejections: bare repo, non-repo, symlink repo, UNC/network path, bad missionId/baseRef
     await expect(
@@ -1079,13 +1090,18 @@ describe("SA-7a Missions 2.0 — IsolatedWorkspaceManager git worktrees & Missio
     expect(undoRes.ok).toBe(true);
     expect(await readFile(targetFile, "utf8")).toBe("original safe contents\n");
 
-    // C. handleHandsOff() cleans up any active unmerged worktrees immediately!
+    // C. handleHandsOff() stops workers but keeps finished work that waits for review.
     const wt3 = mc.start("Pending unmerged edit", 'printf "temp\\n" > app.txt');
     const wt3Done = await mc.waitForMission(wt3.id);
     const wt3Path = wt3Done?.worktree?.worktreePath;
     if (!wt3Path) throw new Error("Expected worktreePath on isolated mission");
     expect(existsSync(wt3Path)).toBe(true);
     await mc.handleHandsOff();
+    expect(await readFile(join(wt3Path, "app.txt"), "utf8")).toBe("temp\n");
+    expect(mc.get(wt3.id)?.worktree?.cleaned).toBe(false);
+
+    // Discarding it is a step of its own.
+    expect((await mc.cleanupWorktree(wt3.id, { reason: "discard" })).ok).toBe(true);
     expect(existsSync(wt3Path)).toBe(false);
     expect(mc.get(wt3.id)?.worktree?.cleaned).toBe(true);
   });

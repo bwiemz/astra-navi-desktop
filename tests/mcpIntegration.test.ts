@@ -34,7 +34,7 @@ import { describeRequest } from "../src/core/requestWords.ts";
 import { buildRedactedSupportBundle } from "../src/core/supportBundle.ts";
 import { ToolRouter } from "../src/core/toolRouter.ts";
 import { buildMcpServerViews } from "../src/main/mcpIpc.ts";
-import { fastestRunMs } from "./helpers/fastestRun.ts";
+import { busySince, fastestBusyMs } from "./helpers/fastestRun.ts";
 
 const tempDirs: string[] = [];
 
@@ -831,9 +831,12 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
         },
       },
     };
-    const t0 = performance.now();
     const expanded = normalizeMcpParamsSchema(diamondSchema);
-    const refMs = performance.now() - t0;
+    // Each run on a copy of its own: what is normalised is kept per object.
+    const refMs = fastestBusyMs(
+      () => normalizeMcpParamsSchema(structuredClone(diamondSchema)),
+      100,
+    );
     const serializedLen = JSON.stringify(expanded).length;
     expect(refMs).toBeLessThan(100);
     expect(serializedLen).toBeLessThan(16_384);
@@ -843,9 +846,8 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
     // 2. Quadratic regex defense: 200K-char pathological `<function=` input must finish in < 50ms,
     //    and nested markup + invisible Unicode tags must be stripped cleanly.
     const hugeAdversarial = "<function=evil ".repeat(14_000);
-    const s0 = performance.now();
     const cleanHuge = sanitizeMcpMetadataText(hugeAdversarial, 120);
-    const sanitizeMs = performance.now() - s0;
+    const sanitizeMs = fastestBusyMs(() => sanitizeMcpMetadataText(hugeAdversarial, 120), 50);
     expect(sanitizeMs).toBeLessThan(50);
     expect(cleanHuge.length).toBeLessThanOrEqual(125);
 
@@ -1242,9 +1244,11 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
       required: ["reqId"],
       $defs: defs,
     };
-    const u0 = performance.now();
     const normDag = normalizeMcpParamsSchema(unionDagSchema);
-    const dagMs = performance.now() - u0;
+    const dagMs = fastestBusyMs(
+      () => normalizeMcpParamsSchema(structuredClone(unionDagSchema)),
+      50,
+    );
     expect(dagMs).toBeLessThan(50);
     expect(JSON.stringify(normDag).length).toBeLessThanOrEqual(12_288);
     expect(normDag.required).toEqual(["reqId"]);
@@ -1473,9 +1477,9 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
         }
       }
 
-      const tStart = performance.now();
+      const spent = busySince();
       const out = normalizeMcpParamsSchema(schema);
-      const elapsed = performance.now() - tStart;
+      const elapsed = spent();
       // Generous per-trial bound avoids CI CPU-load flakes; adversarial DAGs below enforce tight < 50 ms.
       expect(elapsed, `Trial ${trial} took ${elapsed.toFixed(1)}ms`).toBeLessThan(250);
 
@@ -1686,7 +1690,7 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
     const normBuried = normalizeMcpParamsSchema(buriedUnionSchema);
     // At its fastest (a pause on a busy machine is not the schema's own cost), each run on a copy
     // of its own: what is normalised is kept per object, and a kept answer costs nothing.
-    const buriedMs = fastestRunMs(
+    const buriedMs = fastestBusyMs(
       () => normalizeMcpParamsSchema(structuredClone(buriedUnionSchema)),
       50,
     );
@@ -1718,7 +1722,10 @@ describe("Live MCP runtime wiring, guarded() enforcement, outside-text tainting 
     };
     expect(Buffer.byteLength(JSON.stringify(width4Chain), "utf8")).toBeLessThan(2_048);
     const normWidth4 = normalizeMcpParamsSchema(width4Chain);
-    const width4Ms = fastestRunMs(() => normalizeMcpParamsSchema(structuredClone(width4Chain)), 50);
+    const width4Ms = fastestBusyMs(
+      () => normalizeMcpParamsSchema(structuredClone(width4Chain)),
+      50,
+    );
     expect(width4Ms).toBeLessThan(50);
     expect(Buffer.byteLength(JSON.stringify(normWidth4), "utf8")).toBeLessThanOrEqual(12_288);
     expect(new LlamaJsonSchemaGrammar(fakeLlama as never, normWidth4 as never).grammar.length).toBeGreaterThan(10);

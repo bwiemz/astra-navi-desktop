@@ -1,13 +1,8 @@
 import type { McpServerAddRequest, SettingsView } from "../../../shared/settings.ts";
-import { bridge, element, stamp } from "./dom.ts";
+import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
 
 /** Per-server inline status messages kept while Settings stays open. */
 const serverNotes = new Map<string, string>();
-
-function stripIpcError(error: unknown, fallback: string): string {
-  if (!(error instanceof Error)) return fallback;
-  return error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "") || fallback;
-}
 
 function parseKeyValueLines(
   raw: string,
@@ -132,7 +127,7 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
                 onView(res.view);
                 stamp(server.enabled ? "MCP server disabled" : "MCP server updated");
               })
-              .catch((err: unknown) => say(stripIpcError(err, "Could not update MCP server.")));
+              .catch((err: unknown) => say(ipcErrorText(err, "Could not update MCP server.")));
           },
           "quiet",
         ),
@@ -149,7 +144,7 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
                 );
                 onView(res.view);
               })
-              .catch((err: unknown) => say(stripIpcError(err, "Reconnect failed.")));
+              .catch((err: unknown) => say(ipcErrorText(err, "Reconnect failed.")));
           },
           "quiet",
         ),
@@ -163,7 +158,7 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
                 onView(fresh);
                 stamp("MCP server removed");
               })
-              .catch((err: unknown) => say(stripIpcError(err, "Could not remove MCP server.")));
+              .catch((err: unknown) => say(ipcErrorText(err, "Could not remove MCP server.")));
           },
           "danger",
         ),
@@ -181,7 +176,7 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
             onView(fresh);
             stamp("Saved");
           })
-          .catch((err: unknown) => say(stripIpcError(err, "Could not update permission.")));
+          .catch((err: unknown) => say(ipcErrorText(err, "Could not update permission.")));
       });
       const readOnlyWords = document.createElement("span");
       readOnlyWords.textContent =
@@ -200,7 +195,7 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
             onView(fresh);
             stamp("Saved");
           })
-          .catch((err: unknown) => say(stripIpcError(err, "Could not update routing setting.")));
+          .catch((err: unknown) => say(ipcErrorText(err, "Could not update routing setting.")));
       });
       const alwaysOfferWords = document.createElement("span");
       alwaysOfferWords.textContent =
@@ -236,7 +231,7 @@ export function showMcpServers(view: SettingsView, onView: (fresh: SettingsView)
                 );
                 onView(res.view);
               })
-              .catch((err: unknown) => say(stripIpcError(err, "Could not approve.")));
+              .catch((err: unknown) => say(ipcErrorText(err, "Could not approve.")));
           },
           "danger",
         );
@@ -354,7 +349,7 @@ export function wireMcpSettings(onView: (fresh: SettingsView) => void): void {
         stamp("MCP server added");
       })
       .catch((err: unknown) => {
-        noteEl.textContent = stripIpcError(err, "Could not add MCP server.");
+        noteEl.textContent = ipcErrorText(err, "Could not add MCP server.");
       })
       .finally(() => {
         submitBtn.disabled = false;

@@ -7,6 +7,7 @@ import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { hasUnseen } from "./unseen.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
+import { listOfWords, readIfBusyBefore, type WordsKept } from "./wordsKept.ts";
 import {
   DAY_MS,
   MAX_CALENDAR_BYTES,
@@ -68,6 +69,8 @@ const OwnSchema = z.object({
   /** A moment, or for a whole-day entry the day after its last. */
   end: z.string().nullable().default(null),
   allDay: z.boolean().default(false),
+  /** When it was put on the list. Entries of versions before this field have none. */
+  addedAt: z.string().optional(),
 });
 type OwnEntry = z.infer<typeof OwnSchema>;
 const OwnFile = z.object({ version: z.literal(1), entries: z.array(z.unknown()) });
@@ -457,6 +460,22 @@ export class Agenda {
     return { ...entry, start, end: end !== null && end > start ? end : null };
   }
 
+  /** Her own list. The calendars he pointed her at are his, and are only read. */
+  readonly words: WordsKept = listOfWords<OwnEntry>({
+    ready: async () => {
+      await this.load();
+      await readIfBusyBefore(this.sealed, () => this.readOwn());
+    },
+    all: () => this.own,
+    words: (entry) => [entry.title],
+    at: (entry) => entry.addedAt,
+    remove: (gone) => {
+      this.own = this.own.filter((entry) => !gone.has(entry));
+    },
+    save: () => this.save(),
+    document: () => this.sealed,
+  });
+
   /** Writes her list down. Fails when it could not be written. */
   private save(): Promise<void> {
     const payload = JSON.stringify({ version: 1, entries: this.own }, null, 2);
@@ -515,6 +534,7 @@ export class Agenda {
       start: allDay ? dayText(start) : start.toISOString(),
       end: end ? (allDay ? dayText(end) : end.toISOString()) : null,
       allDay,
+      addedAt: this.now().toISOString(),
     };
     this.own.push(entry);
     try {

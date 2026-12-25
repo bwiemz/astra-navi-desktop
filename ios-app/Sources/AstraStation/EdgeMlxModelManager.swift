@@ -212,8 +212,11 @@ public actor EdgeMlxModelManager {
     public func respondOffline(
         prompt rawPrompt: String,
         appleEngine: AppleFoundationModelEngine? = nil,
-        outbox: OfflineOutboxQueue = .shared
+        outbox: OfflineOutboxQueue = .shared,
+        store: StationCredentialStore = .shared
     ) async -> OfflineBrainResponse {
+        // Thinking of a reply takes a while: what was said now is for the PC of now.
+        let station = await store.paired
         let prompt = rawPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty else {
             return .queuedInOutbox(item: nil, reason: "Prompt is empty.")
@@ -236,32 +239,32 @@ public actor EdgeMlxModelManager {
             if let appleEngine {
                 do {
                     let reply = try await appleEngine.respond(to: prompt)
-                    await enqueueSyncedOfflineTurn(prompt: prompt, reply: reply, outbox: outbox)
+                    await enqueueSyncedOfflineTurn(prompt: prompt, reply: reply, outbox: outbox, for: station)
                     return .replied(reply)
                 } catch {
                     // Fall through to Tier 2 if eligible & loaded, otherwise queue cleanly in Tier 0 outbox.
-                    if let fallbackReply = await tryTier2Generation(prompt: prompt, outbox: outbox) {
+                    if let fallbackReply = await tryTier2Generation(prompt: prompt, outbox: outbox, for: station) {
                         return .replied(fallbackReply)
                     }
-                    let queued = await outbox.enqueue(prompt, kind: .say)
+                    let queued = await outbox.enqueue(prompt, for: station)
                     return .queuedInOutbox(item: queued, reason: error.localizedDescription)
                 }
             }
-            let queued = await outbox.enqueue(prompt, kind: .say)
+            let queued = await outbox.enqueue(prompt, for: station)
             return .queuedInOutbox(item: queued, reason: decision.reason)
 
         case .mlxOpenWeight:
-            if let reply = await tryTier2Generation(prompt: prompt, outbox: outbox) {
+            if let reply = await tryTier2Generation(prompt: prompt, outbox: outbox, for: station) {
                 return .replied(reply)
             }
-            let queued = await outbox.enqueue(prompt, kind: .say)
+            let queued = await outbox.enqueue(prompt, for: station)
             return .queuedInOutbox(
                 item: queued,
                 reason: "Tier 2 model is not currently loaded; queued for paired PC Station."
             )
 
         case .outboxQueueOnly:
-            let queued = await outbox.enqueue(prompt, kind: .say)
+            let queued = await outbox.enqueue(prompt, for: station)
             return .queuedInOutbox(item: queued, reason: decision.reason)
         }
     }
@@ -272,7 +275,8 @@ public actor EdgeMlxModelManager {
 
     private func tryTier2Generation(
         prompt: String,
-        outbox: OfflineOutboxQueue
+        outbox: OfflineOutboxQueue,
+        for station: PairedStation
     ) async -> EdgeInferenceReply? {
         guard let activeModel = loadedModel,
               physicalMemoryProvider() >= OfflineEdgeRouter.minMlxPhysicalMemoryBytes,
@@ -303,7 +307,7 @@ public actor EdgeMlxModelManager {
                 rolledOverContext: contextState.didRollover,
                 estimatedContextTokens: contextState.estimatedTokens
             )
-            await enqueueSyncedOfflineTurn(prompt: prompt, reply: reply, outbox: outbox)
+            await enqueueSyncedOfflineTurn(prompt: prompt, reply: reply, outbox: outbox, for: station)
             return reply
         } catch {
             return nil
@@ -313,7 +317,8 @@ public actor EdgeMlxModelManager {
     private func enqueueSyncedOfflineTurn(
         prompt: String,
         reply: EdgeInferenceReply,
-        outbox: OfflineOutboxQueue
+        outbox: OfflineOutboxQueue,
+        for station: PairedStation
     ) async {
         let formatter = ISO8601DateFormatter()
         let payload = OfflineTurnPayload(
@@ -324,7 +329,7 @@ public actor EdgeMlxModelManager {
             mood: AstraMood.neutral.rawValue,
             model: reply.modelIdentifier
         )
-        _ = await outbox.enqueueOfflineTurn(payload)
+        _ = await outbox.enqueueOfflineTurn(payload, for: station)
     }
 
     private func applyMlxGpuCacheLimit(_ bytes: Int) {

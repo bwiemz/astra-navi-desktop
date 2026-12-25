@@ -54,13 +54,17 @@ function probeCommand(): string {
 const PRELOAD = `
 import { createRequire, syncBuiltinESMExports } from "node:module";
 const require = createRequire(import.meta.url);
+const { EventEmitter } = require("node:events");
 const cp = require("node:child_process");
 const realSpawn = cp.spawn;
 cp.spawn = (command, args, options) => {
   if (Array.isArray(args) && args.includes("--foreground")) {
     const handed = options?.env?.["${PASSPHRASE_ENV}"];
     process.stderr.write("\\nSERVICE_HANDED=" + (handed === undefined ? "nothing" : handed) + "\\n");
-    return { pid: 4242, unref() {} };
+    // No service runs here: this one ends at once, and the command says so instead of waiting.
+    const service = Object.assign(new EventEmitter(), { pid: 4242, unref() {} });
+    setImmediate(() => service.emit("exit", 42, null));
+    return service;
   }
   return realSpawn(command, args, options);
 };
@@ -145,8 +149,8 @@ describe("the passphrase to her data is kept from the programs she starts", () =
 
     // The background service opens her data, so it alone is handed the passphrase back.
     const started = await runCliProcess(["daemon", "start"], env, preload);
-    expect(started.code, started.stderr).toBe(0);
-    expect(started.stdout).toContain("pid=4242");
+    expect(started.code, started.stderr).toBe(1);
+    expect(started.stderr).toContain("it ended with exit code 42");
     expect(started.stderr).toContain(`SERVICE_HANDED=${passphrase}`);
     expect(started.stderr).toContain("IN_OWN_ENV=no");
     expect(started.stderr).toContain("CHILD_SEES=unset");

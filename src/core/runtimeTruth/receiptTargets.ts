@@ -170,7 +170,7 @@ export function extractReceiptRecipientsFromResult(result: string, out: Set<stri
   }
 }
 
-function mapServiceVerbToKind(verb: string): ServiceActionKind {
+export function mapServiceVerbToKind(verb: string): ServiceActionKind {
   switch (verb.trim().toLowerCase()) {
     case "start":
     case "up":

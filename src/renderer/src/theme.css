@@ -1,81 +1,15 @@
 @import "@fontsource/m-plus-rounded-1c/latin-500.css";
+@import "@fontsource/m-plus-rounded-1c/latin-700.css";
 @import "@fontsource/m-plus-rounded-1c/latin-800.css";
 @import "@fontsource/chakra-petch/latin-500.css";
 @import "@fontsource/chakra-petch/latin-600.css";
 @import "@fontsource/chakra-petch/latin-700.css";
+@import "./tokens.css";
 
 /*
-  Astra Navi's look: a navigator's hologram. Deep-space glass for every surface, so text
-  stays readable on any wallpaper; one cyan for structure and the main action; her pink
-  for what is hers (listening, her mood, links); amber to ask for care and red to warn.
-  Every window imports this file, so a colour is changed in one place.
+  What every window shares: the two typefaces, the design tokens (tokens.css, written from
+  src/shared/designTokens.ts) and one scrollbar.
 */
-:root {
-  color-scheme: dark;
-
-  /* Surfaces, darkest to lightest. */
-  --void: #071225;
-  --void-glass: rgb(7 18 37 / 94%);
-  --hull: #0f2140;
-  --hull-hi: #17305a;
-
-  /* Lines. */
-  --hull-line: rgb(120 200 255 / 16%);
-  --edge: rgb(98 227 255 / 30%);
-  --edge-strong: rgb(98 227 255 / 62%);
-
-  /* Text. */
-  --starlight: #eaf6ff;
-  --nebula: #9cb8da;
-  --nebula-dim: #6f8bb0;
-
-  /* Signals. Each has a soft tint for backgrounds behind starlight text. */
-  --holo: #62e3ff;
-  --holo-hi: #8eebff;
-  --holo-ink: #03131f;
-  --holo-soft: rgb(98 227 255 / 14%);
-  --aurora: #ff8ac2;
-  --aurora-soft: rgb(255 138 194 / 16%);
-  --beacon: #ffc266;
-  --beacon-soft: rgb(255 194 102 / 15%);
-  --flare: #ff6b8b;
-  --flare-soft: rgb(255 107 139 / 16%);
-  --signal: #6cf5c2;
-  --signal-soft: rgb(108 245 194 / 14%);
-
-  /* Depth: one lift for floating glass, one glow for what is live. */
-  --lift: 0 12px 32px rgb(0 6 18 / 55%);
-  --lift-small: 0 4px 14px rgb(0 6 18 / 50%);
-  --glow: 0 0 16px rgb(98 227 255 / 40%);
-
-  /* A faint field of stars, for the larger empty backgrounds. */
-  --starfield:
-    radial-gradient(circle at 20% 30%, rgb(234 246 255 / 22%) 0 0.6px, transparent 1.2px) 0 0 / 53px
-      47px,
-    radial-gradient(circle at 70% 60%, rgb(98 227 255 / 18%) 0 0.7px, transparent 1.4px) 0 0 / 71px
-      83px,
-    radial-gradient(circle at 40% 80%, rgb(255 138 194 / 12%) 0 0.6px, transparent 1.2px) 0 0 / 97px
-      89px;
-
-  --font-body: "M PLUS Rounded 1c", "Noto Sans CJK JP", "Noto Sans", system-ui, sans-serif;
-  --font-display: "Chakra Petch", "M PLUS Rounded 1c", "Noto Sans", system-ui, sans-serif;
-  --font-code: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, monospace;
-
-  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
-
-  /*
-    The old comic names, kept pointing at their nearest new meaning so that any rule not
-    yet rewritten still reads on a dark surface. New rules use the names above.
-  */
-  --paper: var(--hull);
-  --ink: var(--starlight);
-  --ink-soft: var(--nebula);
-  --lemon: var(--beacon-soft);
-  --blush: var(--aurora-soft);
-  --sky: var(--holo-soft);
-  --outline: 1px solid var(--edge);
-  --drop: var(--lift-small);
-}
 
 /* One quiet scrollbar for every window: a thin pill on no track, no arrows. */
 ::-webkit-scrollbar {
@@ -91,11 +25,11 @@
 ::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   border-radius: 6px;
-  background: rgb(156 184 218 / 28%) padding-box;
+  background: color-mix(in srgb, var(--text-3) 38%, transparent) padding-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background-color: rgb(156 184 218 / 48%);
+  background-color: color-mix(in srgb, var(--text-3) 62%, transparent);
 }
 
 ::-webkit-scrollbar-button {
