@@ -444,16 +444,17 @@ describe("Talk", () => {
     const talk = phone("TalkScreen");
     inOrder(
       method(talk, "public void answered(String heard, String reply)"),
-      "String said = reply;",
-      "if (said.isEmpty() && state != State.LIVE_SPEAKING)",
-      "heard.isEmpty() ? R.string.ptt_voice_unclear : R.string.ptt_heard_you",
-      "to(State.LIVE_DONE, said);",
+      "if (!reply.isEmpty() || state == State.LIVE_SPEAKING)",
+      "to(State.LIVE_DONE, reply);",
+      "heard.isEmpty()",
+      "to(State.LIVE_QUIET, activity.getString(R.string.ptt_voice_unclear));",
+      "to(State.LIVE_DONE, activity.getString(R.string.ptt_heard_you));",
     );
     // The end of the connection, wanted or not, takes no answer off the screen.
     const stream = method(talk, "public void stream(");
     expect(stream).toContain("if (!keepAnswer()) to(State.READY, activity.getString(R.string.ptt_unreachable));");
     expect(stream).toContain('if (!keepAnswer() && state != State.READY) to(State.READY, "");');
-    inOrder(method(talk, "private boolean keepAnswer()"), "state != State.LIVE_DONE", "to(State.REPLIED, words);");
+    inOrder(method(talk, "private boolean keepAnswer()"), "state != State.LIVE_DONE || words.isEmpty()", "to(State.REPLIED, words);");
   });
 
   it("reads an answer aloud only while the app is on the screen, and Talk is the page that is open", () => {
