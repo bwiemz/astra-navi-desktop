@@ -381,6 +381,10 @@ dialog.sheet[open]:not(.sheet-full) {
   color: var(--warn);
   font-size: var(--t-small);
 }
+.ask-reason {
+  margin-top: var(--s-3);
+  font-size: var(--t-small);
+}
 .her-words {
   margin-top: var(--s-4);
   color: var(--text-2);

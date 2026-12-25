@@ -1040,6 +1040,10 @@ input.switch:disabled {
 .ask-title + .sub {
   margin: -8px 0 var(--s-3);
 }
+.ask-reason {
+  margin-top: var(--s-3);
+  font-size: var(--t-small);
+}
 .ask-care {
   margin-top: var(--s-3);
   color: var(--warn);

@@ -627,6 +627,12 @@ describe("the question card", () => {
     expect(answers).toEqual([true, false]);
   });
 
+  it("says why he is asked, one line each, apart from what she wrote", async () => {
+    const { root } = await card({ herWords: "To make room", reasons: ["It runs git hooks.", "It ran before."] });
+    const reasons = [...root.querySelectorAll(".ask-reason")].map((node) => node.textContent);
+    expect(reasons).toEqual(["It runs git hooks.", "It ran before."]);
+  });
+
   it("shows a command and a change whole, each in its own box", async () => {
     const change = "--- a/config.ts\n+++ b/config.ts\n@@ -1 +1 @@\n-timeout=10\n+timeout=30";
     const { root } = await card(

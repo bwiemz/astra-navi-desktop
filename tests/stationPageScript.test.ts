@@ -1719,12 +1719,13 @@ describe("a mission's step, asked on the station page", () => {
           touches: { text: sly, places: [], count: null },
           exact: { kind: "command", label: sly, text: sly },
           warnings: [sly],
+          reasons: [sly],
           herWords: sly,
         }),
       }),
     });
     const root = theCard(page);
-    for (const name of ["sub", "exact-label", "ask-warnings", "her-words"]) {
+    for (const name of ["sub", "exact-label", "ask-warnings", "ask-reason", "her-words"]) {
       const piece = within(root, name);
       expect(piece.textContent).toContain(sly);
       // Written as one run of text: nothing was made out of it.

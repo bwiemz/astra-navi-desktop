@@ -199,6 +199,10 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     (Array.isArray(facts.warnings) ? facts.warnings : []).forEach(function (words) {
       view.appendChild(piece("p", "ask-warnings", String(words)));
     });
+    // What the app's own rules said stands apart from what she wrote.
+    (Array.isArray(facts.reasons) ? facts.reasons : []).forEach(function (words) {
+      view.appendChild(piece("p", "ask-reason", String(words)));
+    });
     if (facts.herWords) view.appendChild(piece("p", "her-words", "She says: " + String(facts.herWords)));
     root.appendChild(view);
 

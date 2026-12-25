@@ -123,6 +123,7 @@ export function createQuestionCard(
   root.appendChild(factList(facts));
   if (facts.privateData) root.appendChild(el("p", "ask-care", QUESTION_WORDS.privateAtPc));
   for (const warning of facts.warnings) root.appendChild(el("p", "ask-care", warning));
+  for (const reason of facts.reasons ?? []) root.appendChild(el("p", "ask-reason", reason));
 
   for (const exact of [facts.exact, ...(question.alsoExact ? [question.alsoExact] : [])]) {
     if (exact.text === "") continue;
