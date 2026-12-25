@@ -22,6 +22,7 @@ export interface SnapshotDirFileEntry {
   owner?: FileOwner;
   mtimeMs?: number;
   inode?: number;
+  ino?: number;
 }
 
 /** The numbers of the user and the group a file belongs to. */
@@ -46,10 +47,8 @@ export interface OmittedEntry {
   reason: string;
   /** In base64, the path by its bytes, where they are not text (`onDisk`). */
   bytes?: string;
-  /** How it looked before (`looksOf`); null when that is not known. An older record has none. */
-  look?: string | null;
-  /** Whether it looked the same after the change. */
-  unchanged?: boolean;
+  /** Whether the change may have done something to it; left out where that took too long to see. */
+  touched?: boolean;
 }
 
 export interface SnapshotTargetEntry {
@@ -69,12 +68,16 @@ export interface SnapshotTargetEntry {
   mtimeMs?: number;
   /** Set when the same file stands under another name too: what tells the two are still one. */
   inode?: number;
+  /** What tells a file that was written into from another one put in its place. */
+  ino?: number;
   dirManifest?: SnapshotDirFileEntry[];
   dirSubdirs?: string[];
   /** Of each of `dirSubdirs`, in the same order. */
   dirSubdirMarks?: DirectoryInventory["allDirMarks"];
   dirLinks?: SnapshotDirLink[];
   dirOmittedEntries?: OmittedEntry[];
+  /** What the change did to `dirOmittedEntries` has this date (`diskTime`) at least. */
+  changedFrom?: number;
   dirTruncated?: boolean;
   dirPreExistingPaths?: string[];
   dirInventoryTruncated?: boolean;
@@ -104,8 +107,10 @@ export interface SnapshotRecord {
   nativeRef?: string;
   workspace?: string;
   actionSeq?: number;
-  /** Everything is back, or was put back by hand. An undo that did only a part does not set it. */
+  /** Nothing is left that an undo could still put back. */
   undoneAt?: string;
+  /** What is not as before all the same. Left out where everything is. */
+  undoneBut?: LeftAlone[];
   /** What an undo that did only a part has put back. That is his again: a later try leaves it. */
   putBack?: string[];
   /** Of those, what is not as before all the same, and will not be. */
@@ -120,6 +125,8 @@ export interface SnapshotRecord {
   missingFolders?: string[];
   /** Those of `missingFolders` that were there once the change was made. */
   newFolders?: string[];
+  /** Of each of `newFolders`, in the same order. */
+  newFolderMarks?: MarksAfter[];
   targets: SnapshotTargetEntry[];
 }
 
@@ -128,6 +135,11 @@ export interface LeftOut {
   /** Without a name for a private place. */
   path: string;
   reason: string;
+  /**
+   * Left out only in case it was written through a link. It was not where, once the change is
+   * made, a file with one name stands there and no link is on the way to it.
+   */
+  unlessPlain?: true;
 }
 
 export interface CapturePreChangeRequest {
@@ -145,10 +157,18 @@ export interface CapturePreChangeRequest {
 
 /**
  * Why a place is not as before after an undo: it was changed since, there was no copy of it,
- * the same file has another name that keeps the new text, it belongs to someone else now, it is
- * back but keeps the rights it was given since, or it can't be put back safely.
+ * no copy could be kept of how it is now, the same file has another name that keeps the new
+ * text, it belongs to someone else now, it is back but keeps the rights it was given since, or
+ * it can't be put back safely.
  */
-export type LeftWhy = "changed" | "noCopy" | "otherName" | "owner" | "rights" | "unsafe";
+export type LeftWhy =
+  | "changed"
+  | "noCopy"
+  | "noNewCopy"
+  | "otherName"
+  | "owner"
+  | "rights"
+  | "unsafe";
 
 export interface LeftAlone {
   path: string;
@@ -175,7 +195,7 @@ export interface UndoResult {
   partial?: boolean;
   /** Everything there is a copy of is already as it was: nothing had to be put back. */
   unchanged?: true;
-  /** Nothing of it is left to undo, now or by an earlier try. */
+  /** Nothing is left that another try could still put back. */
   finished?: true;
   /** As in `CapturePreChangeRequest`. */
   onlyFolder?: true;
@@ -261,6 +281,7 @@ export interface DirectoryInventory {
     owner: FileOwner;
     mtimeMs: number;
     inode?: number;
+    ino?: number;
   }[];
   allRelPaths: string[];
   allDirRelPaths: string[];

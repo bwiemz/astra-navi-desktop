@@ -3,6 +3,7 @@ import { access, lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { PRIVATE_PLACE } from "../../shared/undoWords.ts";
+import { isNetworkPath } from "../pathIdentity.ts";
 import type { PolicyContext } from "../permissions.ts";
 import { canonical, isPrivatePath, isSensitivePath } from "../riskRules.ts";
 import { analyzeCommandSnapshotTargets, type SnapshotTarget } from "../shellSnapshotTargets.ts";
@@ -30,8 +31,12 @@ export interface CopyPlan {
   whole: boolean;
 }
 
-/** Copies hold more than this; what a question promises stays well inside it. */
-const WHOLE_FITS = { places: 100, bytes: 32 * 1024 * 1024 };
+/**
+ * What a question promises stays well inside what copies hold and a disk has room for: the bytes
+ * that are copied before the change, and those it makes, which an undo copies before it takes
+ * them away.
+ */
+const WHOLE_FITS = { places: 100, copied: 32 * 1024 * 1024, made: 256 * 1024 * 1024 };
 
 const NO_COPY = {
   link: "It is a link, or lies behind one that is not followed; no copy was kept.",
@@ -117,39 +122,52 @@ export async function planCommandCopies(
   if (unseenProgram !== null) {
     return { unknown: `it may run ${unseenProgram}, which can change any file` };
   }
-  const { determinable, candidates, atOnce, reason } = analyzeCommandSnapshotTargets(command);
+  const { determinable, candidates, reason, ...more } = analyzeCommandSnapshotTargets(command);
   return determinable
-    ? planUndoCopies(candidates, policy, atOnce)
+    ? planUndoCopies(candidates, policy, more)
     : { unknown: reason ?? "unknown targets" };
 }
 
-/** `atOnce`: parts of the change run at the same time, so the order of `targets` is not certain. */
+/**
+ * `atOnce`: parts of the change run at the same time, so the order of `targets` is not certain.
+ * `reads`: the files it may read, which tell how much it writes, about.
+ */
 export async function planUndoCopies(
   targets: readonly SnapshotTarget[],
   policy: PolicyContext,
-  atOnce = false,
+  { atOnce = false, reads = [] }: { atOnce?: boolean; reads?: readonly string[] } = {},
 ): Promise<CopyPlan> {
   const home = policy.home ?? homedir();
   const { workspace } = policy;
   const paths = new Set<string>();
   const leftOut = new Map<string, LeftOut>();
   let whole = targets.length > 0;
-  let bytes = 0;
+  let copied = 0;
+  let made = 0;
 
   const leaveOut = (path: string, reason: keyof typeof NO_COPY): void => {
     const name = reason === "private" ? PRIVATE_PLACE : path;
     leftOut.set(name, { path: name, reason: NO_COPY[reason] });
   };
+  const sizeRead = async (text: string): Promise<number> => {
+    if (isNetworkPath(text)) return Infinity;
+    const at = (await placeOf(text, workspace, home)) ?? "";
+    const info = await stat(at).catch(() => null);
+    if (info === null || info.isDirectory() || at === "/dev/null") return 0;
+    return info.isFile() ? info.size : Infinity;
+  };
   /** What an earlier part left at a place, and at or in which places a link may stand by then. */
   const nowAt = new Map<string, Stands>();
   const mayLead = new Set<string>();
   const uncopied = new Set<string>();
+  /** Where something may have gone through a link, and whether the line changes the place again. */
+  const wentThrough = new Map<string, boolean>();
 
   /** What is copied or moved when its turn comes, `through` a link; a folder is looked through. */
   const sourceAt = async (text: string, at: string | null, through: boolean): Promise<Stands> => {
     if (at === null) return "unsure";
-    const made = nowAt.get(at);
-    if (made !== undefined) return made === "folder" ? "unsure" : made;
+    const left = nowAt.get(at);
+    if (left !== undefined) return left === "folder" ? "unsure" : left;
     for (const changed of nowAt.keys()) {
       if (isBelow(changed, at) || isBelow(at, changed)) return "unsure";
     }
@@ -168,7 +186,7 @@ export async function planUndoCopies(
     if (inside.truncated || inside.captureErrors.length > 0 || inside.omittedEntries.length > 0) {
       return "unsure";
     }
-    bytes += inside.files.reduce((sum, file) => sum + file.sizeBytes, 0);
+    made += inside.files.reduce((sum, file) => sum + file.sizeBytes, 0);
     return inside.links.length > 0 ? "links" : "folder";
   };
 
@@ -180,10 +198,14 @@ export async function planUndoCopies(
       leaveOut(text, "unclear");
       continue;
     }
+    for (const place of wentThrough.keys()) {
+      if (place === at || isBelow(at, place)) wentThrough.set(place, true);
+    }
     // What is put at a link may go through it: into the folder it leads to, or over the file.
     const goesThrough = way !== "itself" || from.length > 0;
     if ([...mayLead].some((link) => (link === at ? goesThrough : isBelow(link, at)))) {
       leaveOut(at, "ledElsewhere");
+      if (!wentThrough.has(at)) wentThrough.set(at, atOnce);
     }
     let puts: Stands = "file";
     let movedUncopied = false;
@@ -248,7 +270,7 @@ export async function planUndoCopies(
       leaveOut(at, refusal);
       continue;
     }
-    if (!paths.has(at)) bytes += info?.isFile() ? info.size : 0;
+    if (!paths.has(at)) copied += info?.isFile() ? info.size : 0;
     paths.add(at);
     whole &&=
       (target.locks === undefined || (target.locks === "folder" && stood === "file")) &&
@@ -258,20 +280,25 @@ export async function planUndoCopies(
         (info.isFile() && info.nlink === 1 && canGiveBack(info) && (await mayRead(at)))) &&
       (await folderOpen(at));
   }
+  for (const [place, changedAgain] of wentThrough) {
+    const left = leftOut.get(place);
+    if (left?.reason === NO_COPY.ledElsewhere && !changedAgain) left.unlessPlain = true;
+  }
+  whole &&=
+    leftOut.size === 0 &&
+    paths.size > 0 &&
+    paths.size <= WHOLE_FITS.places &&
+    copied <= WHOLE_FITS.copied;
+  for (const text of whole ? reads : []) made += await sizeRead(text);
   return {
     paths: [...paths],
     leftOut: [...leftOut.values()],
-    whole:
-      whole &&
-      leftOut.size === 0 &&
-      paths.size > 0 &&
-      paths.size <= WHOLE_FITS.places &&
-      bytes <= WHOLE_FITS.bytes,
+    whole: whole && made <= WHOLE_FITS.made,
   };
 }
 
 const FOLDER_LIMITS = {
   maxFilesPerDir: DEFAULT_MAX_FILES,
-  maxTotalBytesPerDir: WHOLE_FITS.bytes,
+  maxTotalBytesPerDir: WHOLE_FITS.made,
   ignoreDirNames: new Set(DEFAULT_IGNORE_DIRS),
 };
