@@ -4,7 +4,7 @@
  */
 
 /** Why a place is not as it was before (`LeftWhy` in the core). */
-type LeftWhy = "changed" | "noCopy" | "otherName" | "owner" | "rights" | "unsafe";
+type LeftWhy = "changed" | "noCopy" | "noNewCopy" | "otherName" | "owner" | "rights" | "unsafe";
 
 /** What the words are made from: an undo's result, as far as they need it. */
 export interface UndoOutcome {
@@ -24,6 +24,7 @@ export const PRIVATE_PLACE = "a private place";
 const LEFT: Record<LeftWhy, string> = {
   changed: "changed again since then",
   noCopy: "there was no copy of it",
+  noNewCopy: "no copy of how it is now could be kept first",
   otherName: "its other name keeps the new text",
   owner: "it belongs to someone else now",
   rights: "it keeps the rights it was given since then",
