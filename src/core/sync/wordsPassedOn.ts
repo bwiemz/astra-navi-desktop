@@ -1,12 +1,6 @@
 import type { PeerStateSyncEngine, SyncRecord } from "../peerSync.ts";
 import type { HerStore } from "../store.ts";
-import {
-  allWords,
-  listOfWords,
-  type Erased,
-  type KeptWords,
-  type WordsKept,
-} from "../wordsKept.ts";
+import { allWords, listOfWords, type KeptWords, type WordsKept } from "../wordsKept.ts";
 import type { MemorySyncBridge } from "./memorySyncBridge.ts";
 import { readSyncMeta, writeSyncMeta } from "./memorySyncBridge/storage.ts";
 import {
@@ -69,7 +63,7 @@ function savedList(
     }
   };
   let entries: Entry[] = [];
-  const list = listOfWords<Entry>({
+  return listOfWords<Entry>({
     all: () => (entries = read()),
     words: (entry) => wordsAt(entry, fields),
     at: (entry) => {
@@ -83,24 +77,22 @@ function savedList(
       bridge()?.readContinuityReplicasAgain();
     },
   });
-  // None of it is part of a message he gave her here, however alike the words are.
-  const elsewhere = ({ since }: Erased): boolean => since !== undefined;
-  return {
-    find: async (erased) => (elsewhere(erased) ? [] : list.find(erased)),
-    drop: async (erased) => (elsewhere(erased) ? { dropped: 0 } : list.drop(erased)),
-  };
 }
 
-/** The records in memory that are sent, or came, with the next exchange. */
+/** The records in memory that go out with the next exchange (`own`), or came with the last. */
 function onTheWay(
   engine: () => PeerStateSyncEngine | null,
   namespaces: readonly string[],
+  own: boolean,
 ): WordsKept {
   return listOfWords<SyncRecord>({
     all: () =>
       engine()
         ?.allRecords(false)
-        .filter((it) => namespaces.includes(it.namespace)) ?? [],
+        .filter(
+          (it) =>
+            namespaces.includes(it.namespace) && (it.originNodeId === engine()?.nodeId) === own,
+        ) ?? [],
     words: ({ namespace, value }) => wordsAt(value, FIELDS_ON_THE_WAY[namespace] ?? []),
     at: ({ updatedAtMs }) => updatedAtMs,
     remove: (gone) => engine()?.letGoOf(gone),
@@ -113,16 +105,34 @@ interface Devices {
   readonly engine: () => PeerStateSyncEngine | null;
 }
 
-/** What talking with her on his other devices left here. */
-export const talkPassedOn = ({ store, bridge, engine }: Devices): WordsKept =>
-  allWords(
-    ...Object.entries(TALK).map(([name, fields]) => savedList(store, bridge, name, fields)),
-    onTheWay(engine, ["companion_state", "open_loop"]),
-  );
+/** What came from another device is no part of a message he gave her here, however alike. */
+function fromElsewhere(list: WordsKept): WordsKept {
+  return {
+    find: async (erased) => (erased.since === undefined ? list.find(erased) : []),
+    drop: async (erased) => (erased.since === undefined ? list.drop(erased) : { dropped: 0 }),
+  };
+}
 
-/** The missions of his other computers, as they are shown here. */
-export const missionsPassedOn = ({ store, bridge, engine }: Devices): WordsKept =>
-  allWords(
-    ...Object.entries(MISSIONS).map(([name, fields]) => savedList(store, bridge, name, fields)),
-    onTheWay(engine, ["mission_inbox"]),
+function passedOn(
+  { store, bridge, engine }: Devices,
+  saved: Readonly<Record<string, readonly string[]>>,
+  namespaces: readonly string[],
+): WordsKept {
+  return allWords(
+    fromElsewhere(
+      allWords(
+        ...Object.entries(saved).map(([name, fields]) => savedList(store, bridge, name, fields)),
+        onTheWay(engine, namespaces, false),
+      ),
+    ),
+    onTheWay(engine, namespaces, true),
   );
+}
+
+/** What talking with her on his other devices left here, and what this one tells them of it. */
+export const talkPassedOn = (devices: Devices): WordsKept =>
+  passedOn(devices, TALK, ["companion_state", "open_loop"]);
+
+/** The missions of his other computers as they are shown here, and this one's shown there. */
+export const missionsPassedOn = (devices: Devices): WordsKept =>
+  passedOn(devices, MISSIONS, ["mission_inbox"]);

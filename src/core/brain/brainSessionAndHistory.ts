@@ -420,7 +420,8 @@ export async function forgetBrainLastTurn(brain: BrainTurnRuntime): Promise<Forg
     since !== undefined
       ? { ...EVERYTHING, since: Date.parse(since), until: askedAtMs }
       : { holds: (text) => sameMessage(text, userText), holdsTool: () => false, until: askedAtMs },
-    PLACES_OF_A_TURN,
+    // What his other devices said is told apart from this message by its time alone.
+    since !== undefined ? [...PLACES_OF_A_TURN, "otherDevices"] : PLACES_OF_A_TURN,
   );
   const waiting = waitingFor(brain);
   state.forgetAsked = waiting.length > 0;
