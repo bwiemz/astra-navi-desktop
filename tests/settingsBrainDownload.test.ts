@@ -184,10 +184,13 @@ describe("Set-up: whether there is room, and what is downloaded", () => {
     const settings = await open({ free: 7.5 * GB, here: new Set() }, { install: "new" });
     settings.setChecked("wiz-early", false);
     expect(settings.text("wiz-disk-status")).toBe("Enough space: 7.5 GB free");
+    expect(settings.text("wiz-size-line")).toBe("5.7 GB, downloaded once from Hugging Face");
     expect(settings.text("wiz-use-recommended")).toBe("Download her brain (5.7 GB)");
     expect(settings.buttonById("wiz-use-recommended").disabled).toBe(false);
 
     settings.setChecked("wiz-early", true);
+    expect(settings.text("wiz-size-line")).toBe("8.4 GB, downloaded once from Hugging Face");
+    expect(settings.text("wiz-use-recommended")).toBe("Download her brain (8.4 GB)");
     expect(settings.text("wiz-disk-status")).toBe(
       "Not enough space for both: 7.5 GB free, they need 8.4 GB",
     );
@@ -207,8 +210,45 @@ describe("Set-up: whether there is room, and what is downloaded", () => {
     expect(settings.input("wiz-early").checked).toBe(true);
     expect(settings.text("wiz-early-text")).toMatch(/^The small brain is here already\./);
     expect(settings.text("wiz-early-row")).not.toMatch(/GB more/);
+    expect(settings.text("wiz-size-line")).toBe("5.7 GB, downloaded once from Hugging Face");
     expect(settings.text("wiz-disk-status")).toBe("Enough space: 7.5 GB free");
     expect(settings.text("wiz-use-recommended")).toBe("Download her brain (5.7 GB)");
+  }, 60_000);
+});
+
+describe("Set-up: before it is known which brain suits this PC", () => {
+  it("names no amount and downloads nothing, unless he chooses a brain himself", async () => {
+    const settings = await open({ free: 50 * GB, here: new Set() });
+    const { invokeHandlers } = settings.electron;
+    const look = invokeHandlers.get("settings:hardware-profile");
+    if (!look) throw new Error("nobody looks at this PC");
+    let answer: () => void = () => undefined;
+    const held = new Promise<void>((go) => {
+      answer = go;
+    });
+    invokeHandlers.set("settings:hardware-profile", async (...args) => {
+      await held;
+      return (await look(...args)) as unknown;
+    });
+    try {
+      settings.click("open-wizard");
+      expect(settings.text("wiz-hw-summary")).toBe("I am looking at your PC.");
+      expect(settings.text("wiz-use-recommended")).toBe("Download her brain");
+      expect(settings.text("wiz-size-line")).toBe("Downloaded once from Hugging Face");
+      expect(settings.buttonById("wiz-use-recommended").disabled).toBe(true);
+
+      settings.query("#wiz-more").setAttribute("open", "");
+      settings.choose("wiz-brain-select", "large");
+      expect(settings.text("wiz-use-recommended")).toMatch(/^Download her brain \(1\d GB\)$/);
+      expect(settings.buttonById("wiz-use-recommended").disabled).toBe(false);
+      settings.choose("wiz-brain-select", "auto");
+      expect(settings.buttonById("wiz-use-recommended").disabled).toBe(true);
+    } finally {
+      answer();
+    }
+    await settings.settle();
+    expect(settings.text("wiz-use-recommended")).toBe("Download her brain (5.7 GB)");
+    expect(settings.buttonById("wiz-use-recommended").disabled).toBe(false);
   }, 60_000);
 });
 

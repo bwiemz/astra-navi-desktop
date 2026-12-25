@@ -37,6 +37,8 @@ const FIRST_TASKS: readonly string[] = [
 
 let latestView: SettingsView | null = null;
 let hardware: HardwareRecommendationView | null = null;
+/** From the first look at this PC until its answer: which brain suits it is not known yet. */
+let looking = false;
 let download: BrainDownload | null = null;
 /** The chosen brain, and the small one that can come before it, on this PC's disk. */
 let space: { readonly chosen: DiskSpaceCheckView; readonly small: DiskSpaceCheckView } | null =
@@ -181,17 +183,12 @@ const bytesOf = (tier: string): number | null =>
 /** Step 1: what is downloaded, how large it is, whether it fits, and what the button does. */
 function showOffer(): void {
   const tier = realTier();
-  const bytes = bytesOf(tier);
-  const size = bytes === null ? "" : gigabytes(bytes);
+  // The amount belongs to one brain: none is named, or fetched, before it is known which one.
+  const unknown = looking && chosenTier() === "auto";
+  const bytes = unknown ? null : bytesOf(tier);
   const coming = download !== null && download.state !== "idle" && download.state !== "ready";
   const here = space?.chosen.alreadyDownloaded === true;
   const smallHere = space?.small.alreadyDownloaded === true;
-
-  element("wiz-size-line").textContent = here
-    ? "It is on this PC already"
-    : size
-      ? `${size}, downloaded once from Hugging Face`
-      : "Downloaded once from Hugging Face";
 
   const smallBytes = bytesOf("small");
   element("wiz-early-row").hidden =
@@ -207,15 +204,22 @@ function showOffer(): void {
       ? ""
       : `A small brain comes first (${gigabytes(smallBytes)} more). I can answer with it while the better one downloads, and change over by myself.`;
 
-  const both = wantsSmallFirst() && !smallHere;
+  const both = (coming ? download?.followedBy != null : wantsSmallFirst()) && !smallHere;
+  // One amount for everything the button downloads, in the line above it and on it.
+  const size = bytes === null ? "" : gigabytes(bytes + (both ? (smallBytes ?? 0) : 0));
+  element("wiz-size-line").textContent = here
+    ? "It is on this PC already"
+    : size
+      ? `${size}, downloaded once from Hugging Face`
+      : "Downloaded once from Hugging Face";
   const fits = showSpace(both);
   const button = element<HTMLButtonElement>("wiz-use-recommended");
   button.hidden = coming;
-  button.disabled = starting || !fits;
+  button.disabled = starting || unknown || !fits;
   button.textContent = here
     ? "Use this brain"
     : size
-      ? `Download her brain (${both && smallBytes !== null && bytes !== null ? gigabytes(bytes + smallBytes) : size})`
+      ? `Download her brain (${size})`
       : "Download her brain";
 }
 
@@ -385,6 +389,8 @@ export function refreshHardwareWizard(): void {
   const summary = element("wiz-hw-summary");
   const details = element("wiz-hw-tech-details");
   summary.textContent = "I am looking at your PC.";
+  looking = hardware === null;
+  showOffer();
   element("wiz-hw-reason").textContent = "";
   void bridge
     .hardwareProfile()
@@ -431,6 +437,7 @@ export function refreshHardwareWizard(): void {
       details.hidden = true;
     })
     .finally(() => {
+      looking = false;
       refreshDiskSpaceWizard();
       refreshHardwareFitWizard();
       showOffer();
@@ -651,7 +658,9 @@ function fillWizard(view: SettingsView): void {
       { value: "auto", label: "Choose for this computer" },
       ...view.brains.map((b) => ({ value: b.id, label: b.label })),
     ],
-    wizardOpen && wizardDirtyFields.has("brain") && prevBrain ? prevBrain : view.brain,
+    wizardOpen && wizardDirtyFields.has("brain") && prevBrain
+      ? prevBrain
+      : (view.brainOnItsWay ?? view.brain),
   );
   const langSelect = element<HTMLSelectElement>("wiz-language");
   const prevLang = langSelect.value;
