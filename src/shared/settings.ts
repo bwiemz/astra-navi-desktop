@@ -1136,13 +1136,8 @@ export interface SettingsBridge {
   forgetConversations(): Promise<SettingsView>;
   /** The records of her last replies, newest first, worded for showing. */
   traces(): Promise<ShownTrace[]>;
-  /** Starts pairing a device: a six-digit code to type on it, plus QR pairing payload, good for five minutes. */
-  pairDevice(): Promise<{
-    code: string;
-    expiresAt: number;
-    pairingUri: string;
-    qrMatrix: QrMatrix;
-  }>;
+  /** Starts pairing a device: a six-digit code to type on it and the QR codes that carry it, good for five minutes. */
+  pairDevice(): Promise<PairingView>;
   /** Pins one mission (or null to unpin) to paired devices from the PC. */
   pinMission(id: string | null): Promise<SettingsView>;
   /** Takes a paired device's access away. */
@@ -1911,6 +1906,18 @@ export interface DiskSpaceCheckView {
   enough: boolean;
   label: string;
   alreadyDownloaded: boolean;
+}
+
+/** One pairing code, as it is typed and as the two QR codes that carry it. */
+export interface PairingView {
+  code: string;
+  expiresAt: number;
+  /** For the Android app: it pins this PC's certificate, which stands in the code. */
+  pairingUri: string;
+  qrMatrix: QrMatrix;
+  /** For an iPhone or any browser: her page, with the code behind the `#`. */
+  browserUrl: string;
+  browserQrMatrix: QrMatrix;
 }
 
 export interface ModelDownloadStatusView {
