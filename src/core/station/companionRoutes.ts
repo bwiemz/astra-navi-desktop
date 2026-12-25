@@ -47,6 +47,7 @@ import {
   readJsonWithLimit,
   Refusal,
   sendJson,
+  type Taken,
   type Tally,
 } from "./httpShared.ts";
 import {
@@ -72,6 +73,8 @@ export interface CompanionRoutesHost {
   readonly continuityHub: StationContinuityHub;
   getHandoffContinuity(): HandoffContinuityManager;
   readonly says: Tally;
+  /** The messages she took, by device and by the id the device gave them. */
+  readonly takenSays: Taken;
   readonly pttWaiters: PttWaiter[];
   readonly fallbackOfflineTurns: OfflinePhoneTurnRecord[];
   readonly fallbackOfflineTurnIds: Set<string>;
@@ -727,9 +730,18 @@ export async function handleSayRoute(
   }
   // Still paired? It could have been removed on the PC while the message was arriving.
   if (!host.getStoredDevices().includes(device)) throw new Refusal(401, NOT_PAIRED);
+  // A device that did not hear the answer sends its message again, with the same id.
+  const given = field(body, "id");
+  const taken =
+    typeof given === "string" && /^[\w-]{8,64}$/.test(given) ? `${device.id} ${given}` : null;
+  if (taken !== null && host.takenSays.has(taken)) {
+    sendJson(response, 202, { ok: true });
+    return;
+  }
   if (!host.deps.onSay(text, publicView(device))) {
     throw new Refusal(429, "She already has a few messages waiting. Give her a moment.");
   }
+  if (taken !== null) host.takenSays.add(taken);
   // Her reply arrives after this, so it lands beneath the message it answers.
   if (host.isOwnerDevice(device)) {
     host.getHandoffContinuity().recordThreadTurn({

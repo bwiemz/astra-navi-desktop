@@ -388,7 +388,12 @@ function openPage(options: {
       page.asked.push(made);
       const answer = page.answers[`${made.method} ${path}`];
       if (!answer) return Promise.reject(new Error(`unexpected request for ${path}`));
-      return Promise.resolve(answered(answer(made)));
+      // An answer that throws is one that got lost: the PC had the request.
+      try {
+        return Promise.resolve(answered(answer(made)));
+      } catch (error) {
+        return Promise.reject(error);
+      }
     }
     if (page.streamRefusal) return Promise.resolve(answered(page.streamRefusal));
     let answer: (response: unknown) => void = () => undefined;
@@ -4834,6 +4839,28 @@ describe("one line above the message box, and the sheets", () => {
     await settle();
     expect(said(page)).toEqual(["first", "second", "third"]);
     expect(page.byId("outbox").hidden).toBe(true);
+  });
+
+  it("sends a message again under the same id when the answer did not arrive", async () => {
+    const page = await openSignedIn();
+    await greeted(page);
+    page.answers["POST /say"] = () => {
+      throw new Error("the connection broke after the PC had it");
+    };
+    page.byId("say").value = "one";
+    page.byId("say-form").fire("submit");
+    await settle();
+    page.answers["POST /say"] = () => ({ status: 202, data: { ok: true } });
+    await vi.advanceTimersByTimeAsync(3000);
+    page.byId("say").value = "one";
+    page.byId("say-form").fire("submit");
+    await settle();
+    const ids = page.asked.filter((asked) => asked.path === "/say").map((asked) => String(asked.body["id"]));
+    expect(ids).toHaveLength(3);
+    for (const id of ids) expect(id).toMatch(/^[\w-]{8,64}$/);
+    expect(ids[1]).toBe(ids[0]);
+    // Written once more by hand, it is another one.
+    expect(ids[2]).not.toBe(ids[0]);
   });
 
   it("pushes no waiting message out for a new one", async () => {

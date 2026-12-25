@@ -797,6 +797,37 @@ describe("talking to her from a device", () => {
     expect(harness.stopped.map((device) => device.id)).toEqual([id]);
   });
 
+  it("takes a message once that is sent again because its answer got lost", async () => {
+    let taking = false;
+    const said: string[] = [];
+    const harness = await startStation({
+      onSay: (text) => {
+        if (taking) said.push(text);
+        return taking;
+      },
+    });
+    const one = await pair(harness, "Phone");
+    const two = await pair(harness, "Tablet");
+    const say = async (token: string, body: Record<string, unknown>): Promise<number> =>
+      (await call(harness.port, "POST", "/say", { token, body })).status;
+    const id = "m5x2k1ab-0f3k9";
+    // Not taken is not remembered.
+    expect(await say(one.token, { text: "hello", id })).toBe(429);
+    taking = true;
+    expect(await say(one.token, { text: "hello", id })).toBe(202);
+    expect(await say(one.token, { text: "hello", id })).toBe(202);
+    expect(said).toEqual(["hello"]);
+    // The same words written again, or by another device, are another message.
+    expect(await say(one.token, { text: "hello", id: `${id}x` })).toBe(202);
+    expect(await say(two.token, { text: "hello", id })).toBe(202);
+    expect(said).toHaveLength(3);
+    // Without an id, or with something that is none, nothing is taken for a repeat.
+    for (const none of [undefined, "", "1", 7, { id }, "a b c d e f g h", "x".repeat(65)]) {
+      expect(await say(two.token, { text: "again", id: none })).toBe(202);
+    }
+    expect(said).toHaveLength(10);
+  });
+
   it("refuses an empty message, one that is too long, and one that is not text", async () => {
     const harness = await startStation();
     const { token } = await pair(harness);

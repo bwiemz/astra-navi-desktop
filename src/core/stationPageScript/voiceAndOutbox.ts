@@ -47,11 +47,15 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     });
     trim();
   }
-  function enqueueOutbox(text) {
+  // The PC knows by it a message whose answer got lost on the way, and takes it once.
+  function messageId() {
+    return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+  }
+  function enqueueOutbox(text, id) {
     var clean = String(text || "").trim();
     if (!clean) return;
     while (outboxItems.length >= MAX_OUTBOX) outboxItems.shift();
-    outboxItems.push({ id: String(Date.now()) + "-" + String(outboxItems.length), text: clean });
+    outboxItems.push({ id: id || messageId(), text: clean });
     saveOutbox();
     renderOutbox();
     toEnd();
@@ -95,7 +99,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
         return;
       }
       var item = outboxItems[0];
-      post("/say", { text: item.text }, true)
+      post("/say", { text: item.text, id: item.id }, true)
         .then(function (result) {
           // Signed out, no longer paired, or no account: about this device, not the message,
           // which waits until it is signed in again.
@@ -795,8 +799,8 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     if (say.value.trim() === text) say.value = "";
     grow();
   }
-  function keepForLater(text) {
-    enqueueOutbox(text);
+  function keepForLater(text, id) {
+    enqueueOutbox(text, id);
     emptyBox(text);
   }
   sayForm.addEventListener("submit", function (event) {
@@ -815,7 +819,8 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     }
     sending = true;
     syncComposer();
-    post("/say", { text: text }, true)
+    var id = messageId();
+    post("/say", { text: text, id: id }, true)
       .then(function (result) {
         if (refused(result.status, result.data)) {
           // Signed out, unpaired, or nothing set yet: what was typed stays in its box.
@@ -823,13 +828,13 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
           emptyBox(text);
           toEnd();
         } else if (result.status >= 500) {
-          keepForLater(text);
+          keepForLater(text, id);
           drainLater();
         } else {
           trouble(result.data.error || "That did not reach her. Try again.");
         }
       })
-      .catch(function () { keepForLater(text); drainLater(); })
+      .catch(function () { keepForLater(text, id); drainLater(); })
       .then(function () { sending = false; syncComposer(); });
   });
 

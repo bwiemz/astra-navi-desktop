@@ -169,6 +169,7 @@ import {
   requireOwnerRoleForHousehold,
   sendJson,
   sessionIn,
+  Taken,
   Tally,
   tidyDeviceName,
 } from "./station/httpShared.ts";
@@ -313,6 +314,7 @@ export class Station {
    */
   private readonly takeovers = new Map<string, TakeoverEntry>();
   private readonly says = new Tally(SAYS_PER_MINUTE, MINUTE_MS);
+  private readonly takenSays = new Taken(500);
   private readonly failedAuth = new Tally(FAILED_AUTH_PER_MINUTE, MINUTE_MS);
   private saveChain: Promise<void> = Promise.resolve();
   /** What a device connecting in the middle of things needs to catch up. */
@@ -481,6 +483,7 @@ export class Station {
       continuityHub: this.continuityHubInstance,
       getHandoffContinuity: () => this.handoffContinuityInstance,
       says: this.says,
+      takenSays: this.takenSays,
       pttWaiters: this.pttWaiters,
       fallbackOfflineTurns: this.fallbackOfflineTurns,
       fallbackOfflineTurnIds: this.fallbackOfflineTurnIds,
