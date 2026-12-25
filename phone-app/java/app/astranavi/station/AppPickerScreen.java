@@ -29,10 +29,13 @@ import java.util.TreeSet;
 final class AppPickerScreen implements ScreenStack.Screen {
     /** Stands in the list of chosen apps when there is none. It is no package name. */
     static final String NONE = "-";
+    /** The chosen apps, kept while every app counts. The forwarding service does not read it. */
+    private static final String KEY_CHOSEN_BEFORE = "notif_chosen_before";
 
     private static final class App {
         final String name;
         final String label;
+        /** Null for one that cannot be opened from the launcher. */
         final ResolveInfo info;
         Drawable picture;
 
@@ -44,7 +47,10 @@ final class AppPickerScreen implements ScreenStack.Screen {
     }
 
     private final MainActivity activity;
-    private List<App> apps;
+    private final Rows rows = new Rows();
+    /** Changes only together with {@link #rows}: a list that is touched in between would crash. */
+    private List<App> apps = new ArrayList<>();
+    private boolean fresh;
     private ListView list;
 
     AppPickerScreen(MainActivity activity) {
@@ -107,9 +113,22 @@ final class AppPickerScreen implements ScreenStack.Screen {
         save(activity, chosen, never);
     }
 
+    /** Every app, or only the chosen ones: those that were chosen last, when there were any. */
     static void hearEvery(MainActivity activity, boolean every) {
+        if (every == everyApp(activity)) return;
         Set<String> chosen = new TreeSet<>();
-        if (!every) chosen.add(NONE);
+        if (every) {
+            activity.prefs
+                    .edit()
+                    .putString(
+                            KEY_CHOSEN_BEFORE,
+                            activity.prefs.getString(CompanionStateStore.KEY_NOTIF_ALLOWLIST, ""))
+                    .apply();
+        } else {
+            chosen = read(activity, KEY_CHOSEN_BEFORE);
+            chosen.removeAll(read(activity, CompanionStateStore.KEY_NOTIF_DENYLIST));
+            if (chosen.isEmpty()) chosen.add(NONE);
+        }
         save(activity, chosen, read(activity, CompanionStateStore.KEY_NOTIF_DENYLIST));
     }
 
@@ -128,7 +147,7 @@ final class AppPickerScreen implements ScreenStack.Screen {
         int edge = Ui.dp(activity, Ui.PAGE_EDGE);
         list.setPadding(edge, 0, edge, edge);
         list.addHeaderView(header(), null, false);
-        list.setAdapter(new Rows());
+        list.setAdapter(rows);
         whole.addView(
                 list, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
         return whole;
@@ -136,13 +155,19 @@ final class AppPickerScreen implements ScreenStack.Screen {
 
     @Override
     public void shown() {
-        if (apps == null) load();
+        if (fresh) return;
+        fresh = true;
+        load();
     }
 
-    /** The pictures of a whole phone's apps are not kept while nobody looks at them. */
+    /**
+     * The pictures of a whole phone's apps are not kept while nobody looks at them. The names stay,
+     * so that the list is whole at once, and are read again when it is back.
+     */
     @Override
     public void hidden() {
-        apps = null;
+        fresh = false;
+        for (App app : apps) app.picture = null;
     }
 
     private View header() {
@@ -189,20 +214,34 @@ final class AppPickerScreen implements ScreenStack.Screen {
                                 }
                                 found.put(name, new App(name, info.loadLabel(phone).toString(), info));
                             }
+                            // One that was switched here stays in the list, so that it can be switched back.
+                            Set<String> switched = read(activity, CompanionStateStore.KEY_NOTIF_DENYLIST);
+                            switched.addAll(read(activity, CompanionStateStore.KEY_NOTIF_ALLOWLIST));
+                            switched.remove(NONE);
+                            for (String name : switched) {
+                                found.computeIfAbsent(name, app -> new App(app, label(phone, app), null));
+                            }
                             List<App> sorted = new ArrayList<>(found.values());
                             Collator order = Collator.getInstance();
                             Collections.sort(sorted, (a, b) -> order.compare(a.label, b.label));
                             activity.root.post(
                                     () -> {
                                         apps = sorted;
-                                        if (activity.alive() && activity.screens.top() == this) {
-                                            activity.screens.redraw();
-                                        }
+                                        rows.notifyDataSetChanged();
                                     });
                         },
                         "astra-apps");
         t.setDaemon(true);
         t.start();
+    }
+
+    /** The app's own name, or its package name when it is gone or Android does not show it. */
+    private static String label(PackageManager phone, String app) {
+        try {
+            return phone.getApplicationInfo(app, 0).loadLabel(phone).toString();
+        } catch (PackageManager.NameNotFoundException hidden) {
+            return app;
+        }
     }
 
     @SuppressWarnings("deprecation")
@@ -214,7 +253,7 @@ final class AppPickerScreen implements ScreenStack.Screen {
     private final class Rows extends BaseAdapter {
         @Override
         public int getCount() {
-            return apps == null ? 0 : apps.size();
+            return apps.size();
         }
 
         @Override
@@ -236,7 +275,11 @@ final class AppPickerScreen implements ScreenStack.Screen {
         public View getView(int at, View old, ViewGroup parent) {
             App app = apps.get(at);
             boolean kept = AstraNotificationListenerService.isAlwaysPrivate(app.name);
-            if (app.picture == null) app.picture = app.info.loadIcon(activity.getPackageManager());
+            if (app.picture == null) {
+                PackageManager phone = activity.getPackageManager();
+                app.picture =
+                        app.info == null ? phone.getDefaultActivityIcon() : app.info.loadIcon(phone);
+            }
             Ui.SwitchRow row =
                     new Ui.SwitchRow(
                             activity,
