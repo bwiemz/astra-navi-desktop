@@ -316,9 +316,16 @@ export class MissionWorktreeManager {
    */
   async createWorktree(options: CreateMissionWorktreeOptions): Promise<MissionWorktreeInfo> {
     const missionId = validateMissionWorktreeId(options.missionId);
-    const existing = this.worktrees.get(missionId);
-    if ((existing && existing.state === "active") || this.beingCreated.has(missionId)) {
-      throw new Error(`An active isolated worktree already exists for mission "${missionId}".`);
+    const earlier = this.worktrees.get(missionId);
+    if (this.beingCreated.has(missionId) || earlier?.state === "active") {
+      const worker = await this.leftoverWorkerState(missionId);
+      const isAtWork =
+        this.beingCreated.has(missionId) || worker === "running" || worker === "background";
+      throw new Error(
+        isAtWork
+          ? `A job named "${missionId}" already exists and is still at work. Wait until it has finished, or give this job another name.`
+          : `A job named "${missionId}" already exists, and its work waits for you in the Workbench. Merge or discard it there and start this job again, or give this job another name. The earlier work is in ${earlier?.worktreePath ?? "its copy"}.`,
+      );
     }
     // Git makes the folder well before this knows its own record of it. A listing that finds
     // the folder meanwhile must leave it alone: it could only guess what it was started from.
@@ -363,6 +370,11 @@ export class MissionWorktreeManager {
       throw new Error("Computed isolated worktree path overlaps repository source tree.");
     }
 
+    if (await this.isLocalBranch(repoRoot, branch)) {
+      throw new Error(
+        `The branch "${branch}" of an earlier job with this name already exists in ${repoRoot}, and may hold work. Give this job another name, or delete that branch with "git branch -D ${branch}" if you don't need it.`,
+      );
+    }
     const { settings, safeToFetch } = await this.records.settingsForNewCopy(repoRoot);
     await this.git.inProject(repoRoot, ["worktree", "add", "-b", branch, worktreePath, baseRef], {
       env: {

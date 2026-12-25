@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { processIsAlive } from "../src/core/cryptoPrimitives.ts";
@@ -9,11 +9,11 @@ import { processStartStamp } from "../src/core/processStamp.ts";
 import { WorktreeWorkers } from "../src/core/worktreeWorkers.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 import { waitFor } from "./helpers/waitFor.ts";
-import { makeRig, removeRigs } from "./helpers/workerCopyRig.ts";
+import { git, makeRig, removeRigs } from "./helpers/workerCopyRig.ts";
 
 /**
- * Two runs of the app on one computer, such as `astra ... --standalone` beside the open app. No
- * model and no sandbox.
+ * Two runs of the app on one computer, such as `astra ... --standalone` beside the open app, and
+ * a job started again under a name that is taken. No model and no sandbox.
  */
 
 const idle: ChildProcess[] = [];
@@ -143,4 +143,45 @@ describe("a worker that another open run of the app started", () => {
     safety.handsOff = false;
     expect(await third.cleanupWorktree("busy")).toMatchObject({ ok: true, removedWorktree: true });
   }, testLimit(60_000));
+});
+
+describe("a job started again under the name of an earlier one", () => {
+  it("says where the earlier work waits, and starts once that is merged or discarded", async () => {
+    const { repo, manager } = await makeRig();
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "fix", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "work.txt"), "work\n");
+    const again = mgr.createWorktree({ missionId: "fix", repoPath: repo });
+    await expect(again).rejects.toThrow(
+      /"fix" already exists, and its work waits for you in the Workbench\. Merge or discard it there and start this job again, or give this job another name\./,
+    );
+    await expect(again).rejects.toThrow(wt.worktreePath);
+    expect(readFileSync(join(wt.worktreePath, "work.txt"), "utf8")).toBe("work\n");
+    expect((await mgr.cleanupWorktree("fix")).ok).toBe(true);
+    expect((await mgr.createWorktree({ missionId: "fix", repoPath: repo })).worktreePath).not.toBe("");
+  }, testLimit(30_000));
+
+  it("says to wait while the earlier one is at work", async () => {
+    const { repo, manager } = await makeRig();
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "fix", repoPath: repo });
+    const worker = await openProgram();
+    await noteFor(wt.worktreePath, worker.pid, process.pid);
+    await expect(mgr.createWorktree({ missionId: "fix", repoPath: repo })).rejects.toThrow(
+      /still at work\. Wait until it has finished/,
+    );
+  }, testLimit(30_000));
+
+  it("keeps a branch of that name that has no copy any more, and says so", async () => {
+    const { repo, manager } = await makeRig();
+    git(repo, "branch", "astra/mission-fix");
+    const mgr = manager();
+    await expect(mgr.createWorktree({ missionId: "fix", repoPath: repo })).rejects.toThrow(
+      /branch "astra\/mission-fix" of an earlier job.*already exists.*git branch -D astra\/mission-fix/s,
+    );
+    expect(git(repo, "branch", "--list", "astra/*")).toContain("astra/mission-fix");
+    expect(readdirSync(join(repo, "..", "copies", "git-worktrees"))).toEqual([]);
+    git(repo, "branch", "-D", "astra/mission-fix");
+    expect((await mgr.createWorktree({ missionId: "fix", repoPath: repo })).state).toBe("active");
+  }, testLimit(30_000));
 });
