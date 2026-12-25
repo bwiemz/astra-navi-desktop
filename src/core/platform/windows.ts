@@ -342,9 +342,29 @@ export interface PersistentWinWorkerOptions {
   ) => ChildProcess;
 }
 
+interface WinWorkerRequest {
+  id: string;
+  verb: string;
+  line: string;
+  /** When its answer stops being of use to anyone, by `Date.now()`. */
+  usefulUntil?: number;
+  resolve: (value: string) => void;
+  reject: (error: Error) => void;
+}
+
+/** Requests that change nothing on the desktop, so they may be sent late or to another helper. */
+const READING_VERBS: ReadonlySet<string> = new Set([
+  "layout",
+  "window-at",
+  "controls",
+  "capture",
+  "clipboard-read",
+  "volume-get",
+]);
+
 /**
  * Keeps a single stdio worker process alive (`win-hands.exe --serve` or `win_hands.ps1 -Serve`)
- * and multiplexes newline-delimited JSON-RPC calls to avoid process spawn overhead on every action.
+ * and sends it newline-delimited JSON-RPC calls, to avoid process spawn overhead on every action.
  */
 export class PersistentWinWorker {
   private readonly command: string;
@@ -359,14 +379,9 @@ export class PersistentWinWorker {
   private disposed = false;
   private seq = 0;
   private lineBuffer = "";
-  private readonly pending = new Map<
-    string,
-    {
-      resolve: (value: string) => void;
-      reject: (error: Error) => void;
-      timer: NodeJS.Timeout;
-    }
-  >();
+  /** The request the helper is working on. It takes one at a time, so the others wait here. */
+  private current: (WinWorkerRequest & { timer: NodeJS.Timeout }) | null = null;
+  private waiting: WinWorkerRequest[] = [];
 
   constructor(options: PersistentWinWorkerOptions) {
     this.command = options.command;
@@ -381,7 +396,10 @@ export class PersistentWinWorker {
 
   private ensureStarted(): ChildProcess {
     if (this.disposed) throw new Error("Persistent Windows worker has been disposed.");
-    if (this.child && !this.child.killed && this.child.exitCode === null) return this.child;
+    if (this.child) {
+      if (!this.child.killed && this.child.exitCode === null) return this.child;
+      this.lose(this.child, "Windows persistent worker is gone.");
+    }
 
     const proc = this.spawnProcess(this.command, this.args, {
       stdio: ["pipe", "pipe", "pipe"],
@@ -389,25 +407,18 @@ export class PersistentWinWorker {
     this.child = proc;
     this.lineBuffer = "";
 
-    const failAll = (reason: string): void => {
-      if (this.child === proc) this.child = null;
-      for (const [id, entry] of this.pending.entries()) {
-        this.pending.delete(id);
-        clearTimeout(entry.timer);
-        entry.reject(new Error(reason));
-      }
-    };
-
     proc.stdin?.on("error", () => undefined);
     proc.stdout?.on("error", () => undefined);
     proc.stderr?.on("error", () => undefined);
     proc.stdout?.setEncoding("utf8");
     proc.stdout?.on("data", (chunk: string) => {
+      if (this.child !== proc) return;
       this.lineBuffer += chunk;
       if (this.lineBuffer.length > this.maxLineBytes) {
         this.lineBuffer = "";
+        this.lose(proc, "Windows persistent worker exceeded maximum response size.");
         proc.kill();
-        failAll("Windows persistent worker exceeded maximum response size.");
+        this.sendNext();
         return;
       }
       for (let nl = this.lineBuffer.indexOf("\n"); nl !== -1; nl = this.lineBuffer.indexOf("\n")) {
@@ -422,15 +433,16 @@ export class PersistentWinWorker {
         }
         this.answeredBy = proc;
         const id = typeof parsed.id === "string" ? parsed.id : String(parsed.id ?? "");
-        const waiter = this.pending.get(id);
-        if (!waiter) continue;
-        this.pending.delete(id);
-        clearTimeout(waiter.timer);
+        const request = this.current;
+        if (!request || request.id !== id) continue;
+        clearTimeout(request.timer);
+        this.current = null;
         if (parsed.ok === true) {
-          waiter.resolve(typeof parsed.data === "string" ? parsed.data : JSON.stringify(parsed.data ?? ""));
+          request.resolve(typeof parsed.data === "string" ? parsed.data : JSON.stringify(parsed.data ?? ""));
         } else {
-          waiter.reject(new Error(typeof parsed.error === "string" ? parsed.error : "Windows worker error."));
+          request.reject(new Error(typeof parsed.error === "string" ? parsed.error : "Windows worker error."));
         }
+        this.sendNext();
       }
     });
 
@@ -441,23 +453,61 @@ export class PersistentWinWorker {
     });
 
     proc.on("error", (err) => {
-      failAll(err.message || "Windows worker failed to start.");
+      this.lose(proc, err.message || "Windows worker failed to start.");
+      this.sendNext();
     });
     proc.on("exit", (code, signal) => {
       const detail = stderrTail.join("").trim();
-      failAll(
+      this.lose(
+        proc,
         detail ||
           `Windows persistent worker exited unexpectedly (${signal ?? `code ${code ?? "unknown"}`}).`,
       );
+      this.sendNext();
     });
 
     return proc;
   }
 
-  call(verb: string, payload: unknown): Promise<string> {
-    const proc = this.ensureStarted();
-    const id = `w-${++this.seq}`;
-    const line = `${JSON.stringify({ id, verb, payload: payload ?? {} })}\n`;
+  /**
+   * The helper is gone: what it was working on has failed. Requests that wait are still sent to
+   * the next one if they only read; a click or a key press belongs to the moment it was asked for.
+   */
+  private lose(proc: ChildProcess, reason: string): void {
+    if (this.child !== proc) return;
+    this.child = null;
+    const failed: WinWorkerRequest[] = [];
+    if (this.current) {
+      clearTimeout(this.current.timer);
+      failed.push(this.current);
+      this.current = null;
+    }
+    failed.push(...this.waiting.filter((request) => !READING_VERBS.has(request.verb)));
+    this.waiting = this.waiting.filter((request) => READING_VERBS.has(request.verb));
+    for (const request of failed) request.reject(new Error(reason));
+  }
+
+  /** Hands the helper the next request, unless it is still working on one. */
+  private sendNext(): void {
+    while (!this.current && !this.disposed) {
+      const request = this.waiting.shift();
+      if (!request) return;
+      if (request.usefulUntil !== undefined && Date.now() >= request.usefulUntil) {
+        request.reject(new Error(`Windows helper was busy too long for ${request.verb}.`));
+        continue;
+      }
+      let proc: ChildProcess;
+      try {
+        proc = this.ensureStarted();
+      } catch (err) {
+        request.reject(err instanceof Error ? err : new Error(String(err)));
+        continue;
+      }
+      this.send(request, proc);
+    }
+  }
+
+  private send(request: WinWorkerRequest, proc: ChildProcess): void {
     // A worker still starting answers its first request late. Timed out at the usual limit, it
     // was killed while starting, and the next request started another: on a busy Windows PC with
     // a fresh profile the script took some 10 s to start, so no request was ever answered.
@@ -465,32 +515,45 @@ export class PersistentWinWorker {
       this.answeredBy === proc
         ? this.requestTimeoutMs
         : this.requestTimeoutMs + this.startAllowanceMs;
-    return new Promise<string>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        proc.kill();
-        if (this.child === proc) this.child = null;
-        reject(new Error(`Windows helper timed out on ${verb}.`));
-      }, timeoutMs);
+    const timer = setTimeout(() => {
+      this.lose(proc, `Windows helper timed out on ${request.verb}.`);
+      proc.kill();
+      this.sendNext();
+    }, timeoutMs);
+    this.current = { ...request, timer };
+    const notSent = (err: Error): void => {
+      if (this.current?.id !== request.id) return;
+      this.lose(proc, err.message);
+      proc.kill();
+      this.sendNext();
+    };
+    try {
+      proc.stdin?.write(request.line, "utf8", (err) => {
+        if (err) notSent(err);
+      });
+    } catch (err) {
+      notSent(err instanceof Error ? err : new Error(String(err)));
+    }
+  }
 
-      this.pending.set(id, { resolve, reject, timer });
-      try {
-        proc.stdin?.write(line, "utf8", (err) => {
-          if (!err) return;
-          const waiter = this.pending.get(id);
-          if (!waiter) return;
-          this.pending.delete(id);
-          clearTimeout(waiter.timer);
-          waiter.reject(err);
-        });
-      } catch (err) {
-        const waiter = this.pending.get(id);
-        if (waiter) {
-          this.pending.delete(id);
-          clearTimeout(waiter.timer);
-        }
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+  /**
+   * Asks the helper. `withinMs` is how long the answer is of use: a request still waiting for its
+   * turn when that has passed is dropped, so that the ones after it do not wait for it as well.
+   */
+  call(verb: string, payload: unknown, withinMs?: number): Promise<string> {
+    this.ensureStarted();
+    const id = `w-${++this.seq}`;
+    const line = `${JSON.stringify({ id, verb, payload: payload ?? {} })}\n`;
+    return new Promise<string>((resolve, reject) => {
+      this.waiting.push({
+        id,
+        verb,
+        line,
+        resolve,
+        reject,
+        ...(withinMs !== undefined ? { usefulUntil: Date.now() + withinMs } : {}),
+      });
+      this.sendNext();
     });
   }
 
@@ -502,11 +565,11 @@ export class PersistentWinWorker {
     this.disposed = true;
     const proc = this.child;
     this.child = null;
-    for (const [id, entry] of this.pending.entries()) {
-      this.pending.delete(id);
-      clearTimeout(entry.timer);
-      entry.reject(new Error("Windows worker disposed."));
-    }
+    if (this.current) clearTimeout(this.current.timer);
+    const left = [...(this.current ? [this.current] : []), ...this.waiting];
+    this.current = null;
+    this.waiting = [];
+    for (const request of left) request.reject(new Error("Windows worker disposed."));
     if (proc && !proc.killed) {
       try {
         proc.stdin?.destroy();
@@ -692,7 +755,7 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
   private readonly scriptPath: string;
   private readonly nativeBinaryPath: string | null;
   private readonly env: NodeJS.ProcessEnv;
-  private readonly runScript: (verb: string, payload: unknown) => Promise<string>;
+  private readonly runScript: (verb: string, payload: unknown, withinMs?: number) => Promise<string>;
   private readonly spawnCaptureProcess?: (
     command: string,
     args: readonly string[],
@@ -832,7 +895,7 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
       });
       this.primaryWorker = nativeWorker;
       this.fallbackWorker = null;
-      this.runScript = (verb, payload) => nativeWorker.call(verb, payload);
+      this.runScript = (verb, payload, withinMs) => nativeWorker.call(verb, payload, withinMs);
     } else {
       const psArgs = [
         "-NoProfile",
@@ -855,7 +918,7 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
       this.workerKind = "powershell";
       this.primaryWorker = psWorker;
       this.fallbackWorker = null;
-      this.runScript = (verb, payload) => {
+      this.runScript = (verb, payload, withinMs) => {
         if (!psWorker) {
           return Promise.reject(
             new Error(
@@ -865,7 +928,7 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
             ),
           );
         }
-        return psWorker.call(verb, payload);
+        return psWorker.call(verb, payload, withinMs);
       };
     }
   }
@@ -932,14 +995,14 @@ export class WindowsPlatformAdapter implements PlatformAdapter {
   };
 
   readonly accessibilityTree: PlatformAdapter["accessibilityTree"] = {
-    controls: async (target, words = "") => {
+    controls: async (target, words = "", withinMs) => {
       if (
         this.antiCheatGuard?.isVirtualHidLocked() ||
         findProtectedGameTarget(target.app, target.title)
       ) {
         this.assertHidAllowed("controls", target.app, target.title);
       }
-      const raw = await this.runScript("controls", { ...target, words });
+      const raw = await this.runScript("controls", { ...target, words }, withinMs);
       const controls = parseUiaControlsJson(raw);
       return { window: target.title, controls, more: 0, text: [] };
     },
