@@ -10,6 +10,8 @@
   <string>app.astranavi.station</string>
   <key>CFBundleInfoDictionaryVersion</key>
   <string>6.0</string>
+  <key>CFBundleDisplayName</key>
+  <string>Astra Navi</string>
   <key>CFBundleName</key>
   <string>Astra Station</string>
   <key>CFBundlePackageType</key>
@@ -38,25 +40,38 @@
     <true/>
   </dict>
   <key>NSLocalNetworkUsageDescription</key>
-  <string>Discover and connect to your Astra Navi Desktop companion on your home Wi-Fi network.</string>
+  <string>Astra lives on your PC. This lets the app find and reach it in your home network.</string>
   <key>NSBonjourServices</key>
   <array>
     <string>_astranavi._tcp</string>
   </array>
   <key>NSFaceIDUsageDescription</key>
-  <string>Unlock your paired Astra Station session using Face ID or Touch ID.</string>
+  <string>Astra opens only for you, and asks again before a decision that matters.</string>
   <key>NSCameraUsageDescription</key>
-  <string>Scan pairing QR codes, capture documents on request, and place Pocket Astra on your desk in AR Desk Mode.</string>
+  <string>To scan the pairing code on your PC, to send her a picture when you choose to, and to show her on your desk.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>Talk to Astra Navi using Push-to-Talk voice input from your iPhone or Apple Watch.</string>
+  <string>So you can talk to Astra. She listens only while you ask her to.</string>
   <key>NSBluetoothAlwaysUsageDescription</key>
-  <string>Detect your paired Astra Navi PC for Home/Away presence and guide Apple Notification Center Service (ANCS) pairing.</string>
+  <string>To see whether your PC is near, if you switch on home and away or notifications on the PC.</string>
   <key>NSLocationWhenInUseUsageDescription</key>
-  <string>Locally hash your home Wi-Fi router BSSID to report Home/Away presence to your paired PC without sharing your location or Wi-Fi name.</string>
+  <string>iOS asks for this to let the app recognise your home Wi-Fi. No location is stored or sent.</string>
   <key>NSSupportsLiveActivities</key>
   <true/>
   <key>NSSupportsLiveActivitiesFrequentUpdates</key>
   <false/>
+  <key>UISupportedInterfaceOrientations</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
+  <key>UISupportedInterfaceOrientations~ipad</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationPortraitUpsideDown</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
   <key>UILaunchScreen</key>
   <dict/>
 </dict>
