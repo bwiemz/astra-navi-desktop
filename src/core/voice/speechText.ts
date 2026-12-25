@@ -650,6 +650,22 @@ export class SentenceSplitter {
     return this.cutEarly;
   }
 
+  /**
+   * Takes the beginning off a sentence that is still being written, up to where `endOf` says it
+   * ends (-1 for nowhere). Null when there is nothing to take, or when it would tear a link or
+   * code apart, whose markup is only known once it is complete.
+   */
+  takeBeginning(endOf: (written: string) => number): string | null {
+    if (this.insideCode || /[`[]/.test(this.pending)) return null;
+    const cut = endOf(this.pending);
+    if (cut <= 0) return null;
+    const beginning = this.pending.slice(0, cut);
+    this.pending = this.pending.slice(cut);
+    const sentences: string[] = [];
+    this.collect(beginning, sentences);
+    return sentences[0] ?? null;
+  }
+
   /** Call at the end of the reply for whatever is left. */
   flush(): string[] {
     const sentences: string[] = [];
