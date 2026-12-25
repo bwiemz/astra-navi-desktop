@@ -334,6 +334,10 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       workspace,
       home: deps.getEnvironment()?.home ?? homedir(),
       privateDirs: deps.herPrivateDirs(),
+      // The same rules the question about a new order was judged by, read anew each time.
+      get exclusionPolicy() {
+        return deps.getMemoryStore()?.getExclusionPolicy() ?? undefined;
+      },
     }),
     onNews: ({ order, text, outside, plain, reason }) => {
       if (reason === "matched") {
