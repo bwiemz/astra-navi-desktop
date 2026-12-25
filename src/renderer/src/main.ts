@@ -358,8 +358,8 @@ let balloonHeld = false;
 let reportedUiOpen: StageUiOpenState | null = null;
 /** The CSS `--stage-height`: her body's box, and her window's height while compact. */
 const STAGE_HEIGHT_PX = 430;
-/** Kept free between the card that offers her a body and her balloon, for the balloon's tail. */
-const ABOVE_FIRST_RUN = 16;
+/** Kept free between the card that offers her a body and what stands above it: her dock fits in. */
+const ABOVE_FIRST_RUN = 40;
 /** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
 let balloonBelowWanted = false;
 /**
@@ -626,7 +626,11 @@ function showFailure(words: FailureWords, detail: string, act: (() => void) | nu
   setReply(words.suggestion ? `${words.sentence}\n\n${words.suggestion}` : words.sentence, true);
   failureButton.textContent = words.button;
   failureButton.hidden = act === null;
-  failureButton.onclick = act;
+  failureButton.removeAttribute("aria-disabled");
+  failureButton.onclick = (event) => {
+    // The second press of a double click means no second go.
+    if (event.detail <= 1 && failureButton.getAttribute("aria-disabled") !== "true") act?.();
+  };
   failureText.textContent = detail;
   failureDetails.hidden = detail === "";
   failureDetails.open = false;
@@ -652,7 +656,15 @@ function helpFor(words: FailureWords, asked: string | null): () => void {
       };
     default:
       // With nothing asked it was her brain that did not start: a message coming starts it.
-      return () => (asked === null ? bridge.messageComing?.() : inputDropCtrl.say(asked));
+      return () => {
+        if (asked === null) {
+          bridge.messageComing?.();
+          return;
+        }
+        // Asked once; the button is back when she answers with nothing, or fails again.
+        failureButton.setAttribute("aria-disabled", "true");
+        inputDropCtrl.say(asked);
+      };
   }
 }
 
@@ -684,6 +696,14 @@ function renderWakeUpGreeting(): void {
   showBalloon();
 }
 
+/** Only she is on show, or everything again; a question that comes back is new under his pointer. */
+function setAvatarOnly(on: boolean): void {
+  avatarOnly = on;
+  updateLayout();
+  updateStatusPill();
+  permissionCtrl.appearedAgain();
+}
+
 function setQuietOneHour(active: boolean): void {
   quietMode = active;
   if (quietTimer !== null) {
@@ -691,20 +711,34 @@ function setQuietOneHour(active: boolean): void {
     quietTimer = null;
   }
   if (active) {
-    avatarOnly = true;
     stage?.setAsleep(true);
     quietTimer = window.setTimeout(() => {
       setQuietOneHour(false);
     }, 60 * 60_000);
   } else {
-    avatarOnly = false;
     stage?.setAsleep(asleep);
   }
   document.body.dataset["quietMode"] = String(active);
   bridge.setQuietForOneHour?.(active);
-  updateLayout();
-  updateStatusPill();
+  setAvatarOnly(active);
 }
+
+/** He reaches for what she says: whatever hides it ends. False when nothing did. */
+function comeOut(): boolean {
+  if (quietMode) {
+    setQuietOneHour(false);
+    return true;
+  }
+  if (!avatarOnly) return false;
+  setAvatarOnly(false);
+  return true;
+}
+
+// The plate says she waits for him: a press on it shows what she asks. Its buttons keep their own.
+statusPill.addEventListener("click", (event) => {
+  if (permissionQueue.length === 0 || (event.target as Element).closest("button")) return;
+  comeOut();
+});
 
 // ---------- the balloon ----------
 
@@ -899,6 +933,8 @@ const permissionCtrl = createPermissionController({
   permissionCount: element("permission-count"),
   permissionFacts: element("permission-facts"),
   permissionWarnings: element("permission-warnings"),
+  permissionReasons: element("permission-reasons"),
+  permissionNoteLabel: element("permission-note-label"),
   permissionExact: element("permission-exact"),
   permissionExactLabel: element("permission-exact-label"),
   permissionWords: element("permission-words"),
@@ -927,6 +963,7 @@ const permissionCtrl = createPermissionController({
   liveScroll,
   logLive,
   askInput,
+  focusAfter: logToggle,
   isLogOpen: () => logOpen,
   liveHasContent,
   getLastTypedAt: () => lastTypedAt,
@@ -1124,6 +1161,7 @@ function clearLive(): void {
 
 function openLog(): void {
   if (logOpen) return;
+  comeOut();
   logOpen = true;
   logToggle.setAttribute("aria-pressed", "true");
   logPanel.hidden = false;
@@ -1162,7 +1200,11 @@ function closeLog(): void {
   updateLayout();
 }
 
-logToggle.addEventListener("click", () => (logOpen ? closeLog() : openLog()));
+logToggle.addEventListener("click", () => {
+  // Open, but hidden by a mode: then he wants to see it.
+  if (logOpen && !comeOut()) closeLog();
+  else openLog();
+});
 element("log-close").addEventListener("click", closeLog);
 element("log-settings").addEventListener("click", () => bridge.openSettings());
 const logSearch = createLogSearch({
@@ -1321,6 +1363,8 @@ function onBrainEvent(event: BrainEvent): void {
         noStepRuns();
         setActivity(null);
         reply.classList.remove("is-streaming");
+        // She is done, and has nothing of his left to answer: it may be pressed again.
+        if (saidWaiting.here.length === 0) failureButton.removeAttribute("aria-disabled");
         finishEntry();
         syncLiveFooterVisibility();
         if (logOpen) {
@@ -1572,16 +1616,13 @@ const stageInteractions = wireStageInteractions({
   isLogOpen: () => logOpen,
   isQuietMode: () => quietMode,
   isAvatarOnly: () => avatarOnly,
+  comeOut,
   isAsking: () => permissionQueue.length > 0,
-  setAvatarOnly: (on) => {
-    avatarOnly = on;
-  },
+  setAvatarOnly,
   setQuietOneHour,
   setVoice,
   openAsk,
   closeAsk,
-  updateLayout,
-  updateStatusPill,
   onFramed: placeOverHer,
   getLoadedModelHash: () => loadedModelHash,
   getLastSilhouettePassThrough: () => lastSilhouettePassThrough,
@@ -1979,7 +2020,11 @@ async function start(): Promise<void> {
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
-  const shownOrGone = new MutationObserver(updateLayout);
+  const shownOrGone = new MutationObserver(() => {
+    // What a connected app asked may have lain over her own question.
+    updateLayout();
+    if (mcpQuestion.hidden) permissionCtrl.appearedAgain();
+  });
   for (const panel of [coachOverlay, mcpQuestion]) {
     shownOrGone.observe(panel, { attributes: true, attributeFilter: ["hidden"] });
   }
