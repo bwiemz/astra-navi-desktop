@@ -1,20 +1,17 @@
 import type { HardwareFitAssessment } from "../../../core/hardwareFit.ts";
 import type { LocalServerDiscoveryResult } from "../../../core/localServerDiscovery.ts";
-import {
-  planHonestVoicePreview,
-  type DiskSpaceCheckView,
-  type HardwareRecommendationView,
-  type HonestVoicePreviewPlan,
-  type SettingsPatch,
-  type SettingsView,
+import type {
+  DiskSpaceCheckView,
+  HardwareRecommendationView,
+  SettingsPatch,
+  SettingsView,
 } from "../../../shared/settings.ts";
+import { planHonestVoicePreview } from "../../../shared/voicePreview.ts";
 import { mountSlotsIn } from "../settingsPanels/index.ts";
 import { fetchBrain, gigabytes, onDownload, showTwoSteps, type BrainDownload } from "./downloads.ts";
 import { bridge, element, fill, ipcErrorText, stamp, stamped } from "./dom.ts";
 import { showHerPicture } from "./herPicture.ts";
 import { renderHelperModels } from "./helperModels.ts";
-
-export { planHonestVoicePreview, type HonestVoicePreviewPlan };
 
 /**
  * Set-up: four steps with one thing to decide in each. It can be left at any time and goes on

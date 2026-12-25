@@ -23,16 +23,13 @@ import {
   computeWakeUpGreetingState,
 } from "../src/renderer/src/conversation.ts";
 import type { VoiceEvent, VoicePlaybackAck } from "../src/shared/ipc.ts";
-import {
-  detectActivePosture,
-  planHonestVoicePreview,
-  POSTURE_PRESETS,
-} from "../src/shared/settings.ts";
+import { detectActivePosture, POSTURE_PRESETS } from "../src/shared/settings.ts";
 import {
   audioToFormantVisemes,
   ScheduledVisemeTimeline,
   textToVisemes,
 } from "../src/shared/visemes.ts";
+import { planHonestVoicePreview } from "../src/shared/voicePreview.ts";
 import { readModuleTree } from "./helpers/readModuleTree.ts";
 import { pointerOnNothing } from "./helpers/pointerOffDesktop.ts";
 
