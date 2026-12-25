@@ -838,6 +838,96 @@ describe("talking to her from a device", () => {
     expect(["a", "b", "c", "d"].filter((key) => taken.has(key))).toEqual(["b", "c", "d"]);
   });
 
+  it("hears a message once on whichever way it comes again: written, spoken, or from the queue", async () => {
+    const said: string[] = [];
+    const heard: ((words: string) => void)[] = [];
+    let clips = 0;
+    const harness = await startStation({
+      onSay: (text) => {
+        said.push(text);
+        return true;
+      },
+      onVoice: () => {
+        clips += 1;
+        return new Promise<string>((resolve) => heard.push(resolve));
+      },
+    });
+    const watch = await pair(harness, "Watch");
+    const phone = await pair(harness, "Phone");
+    // Header, 16 kHz mono, and a tenth of a second of nothing.
+    const wav = Buffer.alloc(44 + 3200);
+    wav.write("RIFF", 0);
+    wav.writeUInt32LE(36 + 3200, 4);
+    wav.write("WAVEfmt ", 8);
+    wav.writeUInt32LE(16, 16);
+    wav.writeUInt16LE(1, 20);
+    wav.writeUInt16LE(1, 22);
+    wav.writeUInt32LE(16_000, 24);
+    wav.writeUInt32LE(32_000, 28);
+    wav.writeUInt16LE(2, 32);
+    wav.writeUInt16LE(16, 34);
+    wav.write("data", 36);
+    wav.writeUInt32LE(3200, 40);
+    const post = (token: string, body: Record<string, unknown>, path = "/api/companion/ptt") =>
+      call(harness.port, "POST", path, { token, body: { waitForReplyMs: 0, ...body } });
+    const speak = (token: string, id: string) =>
+      call(harness.port, "POST", "/api/companion/ptt", {
+        token,
+        raw: wav,
+        headers: { "Content-Type": "audio/wav", "X-Wait-Reply-Ms": "0", "X-Message-Id": id },
+      });
+    const until = async (count: number): Promise<void> => {
+      for (let i = 0; i < 200 && clips < count; i += 1) await new Promise((r) => setTimeout(r, 5));
+      expect(clips).toBe(count);
+    };
+
+    // Written: straight, then through the phone, then from the queue.
+    const id = "6B29FC40-CA47-1067-B31D-00DD010662DA";
+    const first = await post(watch.token, { text: "hello", id });
+    expect([first.status, first.json["transcript"]]).toEqual([202, "hello"]);
+    const again = await post(watch.token, { text: "hello", id });
+    expect([again.status, again.json["status"], again.json["reply"]]).toEqual([202, "accepted", ""]);
+    expect((await post(watch.token, { text: "hello", id }, "/say")).status).toBe(202);
+    expect(said).toEqual(["hello"]);
+    // And the other way round.
+    expect((await post(watch.token, { text: "later", id: `${id}-2` }, "/say")).status).toBe(202);
+    expect((await post(watch.token, { text: "later", id: `${id}-2` })).status).toBe(202);
+    expect(said).toEqual(["hello", "later"]);
+
+    // Spoken: the second one comes while the words of the first are still being made out.
+    const clip = speak(watch.token, `${id}-3`);
+    await until(1);
+    expect((await speak(watch.token, `${id}-3`)).status).toBe(202);
+    const inJson = await post(watch.token, {
+      audioBase64: wav.toString("base64"),
+      mimeType: "audio/wav",
+      id: `${id}-3`,
+    });
+    expect(inJson.status).toBe(202);
+    heard[0]?.("good night");
+    expect((await clip).json["transcript"]).toBe("good night");
+    expect([clips, said]).toEqual([1, ["hello", "later", "good night"]]);
+
+    // What came to nothing was not taken: the next try is heard.
+    const mumbled = speak(watch.token, `${id}-4`);
+    await until(2);
+    heard[1]?.(" ");
+    expect((await mumbled).status).toBe(422);
+    const clearer = speak(watch.token, `${id}-4`);
+    await until(3);
+    heard[2]?.("now clearly");
+    expect((await clearer).status).toBe(202);
+    expect(said.at(-1)).toBe("now clearly");
+
+    // Another device, another message, and an app that gives no id.
+    expect((await post(phone.token, { text: "hello", id })).status).toBe(202);
+    expect((await post(phone.token, { text: "hello", id: `${id}-5` })).status).toBe(202);
+    for (const none of [undefined, 7, "short"]) {
+      expect((await post(phone.token, { text: "hello", id: none })).status).toBe(202);
+    }
+    expect(said).toHaveLength(9);
+  });
+
   it("refuses an empty message, one that is too long, and one that is not text", async () => {
     const harness = await startStation();
     const { token } = await pair(harness);

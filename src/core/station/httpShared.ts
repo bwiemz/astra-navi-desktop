@@ -116,6 +116,10 @@ export class Taken {
       this.keys.delete(oldest);
     }
   }
+
+  delete(key: string): void {
+    this.keys.delete(key);
+  }
 }
 
 /** The plain IPv4 address inside the form a connection reports ("::ffff:192.168.1.5"), or the address as it is. */

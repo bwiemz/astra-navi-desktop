@@ -275,6 +275,14 @@ export function buildCompanionState(
   };
 }
 
+/**
+ * What `host.takenSays` knows a message by. A device that did not hear the answer sends its
+ * message again, with the same id and maybe on another way: written, spoken or from its queue.
+ */
+function messageKey(device: StoredDevice, given: unknown): string | null {
+  return typeof given === "string" && /^[\w-]{8,64}$/.test(given) ? `${device.id} ${given}` : null;
+}
+
 export async function handleCompanionPttRoute(
   host: CompanionRoutesHost,
   request: IncomingMessage,
@@ -289,11 +297,50 @@ export async function handleCompanionPttRoute(
 
   const contentType =
     (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  const body =
+    contentType === "application/json"
+      ? await readJsonWithLimit(request, MAX_PTT_JSON_BYTES)
+      : undefined;
+  const key = messageKey(
+    device,
+    body === undefined ? request.headers["x-message-id"] : field(body, "id"),
+  );
+  if (key === null) return pttTurn(host, request, response, device, contentType, body);
+  if (host.takenSays.has(key)) {
+    const moodSnap = host.moodChannel.snapshot();
+    return sendJson(response, 202, {
+      ok: true,
+      status: "accepted",
+      transcript: "",
+      reply: "",
+      mood: moodSnap.mood,
+      expression: moodSnap.expression,
+      at: new Date(host.now()).toISOString(),
+    });
+  }
+  // Taken before the words are made out, which takes its time: the same ones may come again
+  // meanwhile. What fails is not taken.
+  host.takenSays.add(key);
+  try {
+    await pttTurn(host, request, response, device, contentType, body);
+  } catch (err) {
+    host.takenSays.delete(key);
+    throw err;
+  }
+}
+
+async function pttTurn(
+  host: CompanionRoutesHost,
+  request: IncomingMessage,
+  response: ServerResponse,
+  device: StoredDevice,
+  contentType: string,
+  body: unknown,
+): Promise<void> {
   let transcript: string;
   let waitForReplyMs = 15_000;
 
   if (contentType === "application/json") {
-    const body = await readJsonWithLimit(request, MAX_PTT_JSON_BYTES);
     const rawWait = field(body, "waitForReplyMs");
     if (typeof rawWait === "number" && Number.isFinite(rawWait)) {
       waitForReplyMs = Math.max(0, Math.min(30_000, Math.trunc(rawWait)));
@@ -730,10 +777,7 @@ export async function handleSayRoute(
   }
   // Still paired? It could have been removed on the PC while the message was arriving.
   if (!host.getStoredDevices().includes(device)) throw new Refusal(401, NOT_PAIRED);
-  // A device that did not hear the answer sends its message again, with the same id.
-  const given = field(body, "id");
-  const taken =
-    typeof given === "string" && /^[\w-]{8,64}$/.test(given) ? `${device.id} ${given}` : null;
+  const taken = messageKey(device, field(body, "id"));
   if (taken !== null && host.takenSays.has(taken)) {
     sendJson(response, 202, { ok: true });
     return;
