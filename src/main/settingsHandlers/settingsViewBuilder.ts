@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { daysAboard } from "../../core/clock.ts";
 import { detectExistingCiphertextSync } from "../../core/encryptedStore.ts";
@@ -15,7 +16,7 @@ import {
 } from "../../core/memoryConnectors/index.ts";
 import { BRAIN_MODELS, findCatalogEntry, MOE_WORKSTATION_MODELS } from "../../core/models.ts";
 import { describeInferenceLocality } from "../../core/openaiBackend.ts";
-import { dataDir, modelsDir } from "../../core/paths.ts";
+import { dataDir, modelBundleFile, modelsDir } from "../../core/paths.ts";
 import { getLastMixedRestoreWarning } from "../../core/profileBackup.ts";
 import type { StationAccount } from "../../core/stationAccount.ts";
 import { wakeAliasWarnings } from "../../core/wakeName.ts";
@@ -239,6 +240,8 @@ export function buildSettingsViewSnapshot(
     ].map((model) => ({
       id: model.id,
       label: `${model.label}, about ${model.vramGb} GB of graphics memory`,
+      bytes: model.sizeBytes,
+      vramGb: model.vramGb,
     })),
     language: config.value.language,
     languages: LANGUAGE_CODES.map((code) => ({ code, label: LANGUAGES[code].label })),
@@ -349,6 +352,8 @@ export function buildSettingsViewSnapshot(
       source: config.value.character.source,
       sourceName: config.value.character.sourceName,
       untrusted: config.value.character.untrusted === true,
+      // An imported model that cannot be opened right now still counts as his choice.
+      bundledLook: config.value.characterBundle === null && !existsSync(modelBundleFile()),
       characterBundle: config.value.characterBundle,
       importedPersona: config.value.importedPersona
         ? {

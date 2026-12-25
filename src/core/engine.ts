@@ -860,12 +860,12 @@ export class LocalEngine {
     const checked = classifyInferenceEndpoint(inf.baseUrl);
     if (!checked.ok) {
       throw new Error(
-        `OpenAI-compatible backend is selected, but the server URL is invalid: ${checked.reason} Update Settings → Mind or switch back to Built-in local model.`,
+        `OpenAI-compatible backend is selected, but the server URL is invalid: ${checked.reason} Correct it in Settings → Models & engines or switch back to Built-in local model.`,
       );
     }
     if (!inf.model.trim()) {
       throw new Error(
-        "OpenAI-compatible backend is selected, but no model name is set. Enter a model name in Settings → Mind or switch back to Built-in local model.",
+        "OpenAI-compatible backend is selected, but no model name is set. Enter a model name in Settings → Models & engines or switch back to Built-in local model.",
       );
     }
     return inf;

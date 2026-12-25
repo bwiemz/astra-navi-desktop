@@ -246,7 +246,8 @@ export type HelperModelView = HelperModelStatus;
 
 export interface SettingsView {
   brain: string;
-  brains: { id: string; label: string }[];
+  /** `bytes` is what a download of it fetches; a page made without the app may leave it out. */
+  brains: { id: string; label: string; bytes?: number; vramGb?: number }[];
   language: LanguageCode;
   languages: { code: LanguageCode; label: string }[];
   voiceEngine: "full" | "light";
@@ -798,6 +799,8 @@ export interface CharacterSettingsView {
   source: "default" | "custom" | "bundle" | "card";
   sourceName: string;
   untrusted?: boolean;
+  /** The model that came with the app is the one shown: only she has pictures here. */
+  bundledLook?: boolean;
   characterBundle: string | null;
   /**
    * A persona read from another agent's SOUL.md, shown for the owner to read. None of it is
@@ -1808,7 +1811,7 @@ export interface PosturePresetDefinition {
 export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
   {
     id: "companion",
-    label: "Companion",
+    label: "Just with you",
     summary: "Chat, voice, reminders & 3D avatar — asks before acting, no screen or desktop watchers.",
     patch: {
       handsOff: false,
@@ -1845,7 +1848,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
   },
   {
     id: "desktop-helper",
-    label: "Desktop Helper",
+    label: "Beside you",
     summary: "Sees active window context, hears PC audio & agenda, while still asking before acting.",
     patch: {
       handsOff: false,
@@ -1861,7 +1864,7 @@ export const POSTURE_PRESETS: readonly PosturePresetDefinition[] = [
   },
   {
     id: "full-ship-ai",
-    label: "Full Ship AI",
+    label: "At the controls",
     summary: "Enables UI automation, notification awareness & advanced controls.",
     patch: {
       handsOff: false,
@@ -1989,20 +1992,21 @@ export function planHonestVoicePreview(
   const key = voice.trim().toLowerCase();
   if (designedVoicesReady) {
     return {
-      statusText: `Playing designed voice "${voice}" (active).`,
+      statusText: "This is her voice now.",
       patch: { voice: { engine: "full", design: voice } },
       requiresFullVoice: false,
     };
   }
   if (BUILTIN_ONNX_VOICE_NAMES.has(key)) {
     return {
-      statusText: `Playing "${voice}" sample. Saved for built-in ONNX voice ("${voice}"); install Full Qwen-TTS in Step 3 for the designed clone.`,
+      statusText: "This is her voice now. It works without another download.",
       patch: { voice: { engine: "light", design: voice } },
       requiresFullVoice: false,
     };
   }
   return {
-    statusText: `Previewing "${voice}" sample (requires Full Qwen-TTS in Step 3 — not saved as active; built-in ONNX voice remains selected unless you install Full Voice).`,
+    statusText:
+      "Only a sample: this voice needs \"More voices\" from the small helpers. Her voice stays as it was.",
     patch: null,
     requiresFullVoice: true,
   };

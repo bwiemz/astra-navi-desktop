@@ -249,7 +249,7 @@ export function createSettingsController(deps: SettingsIpcDeps): SettingsControl
       ? ""
       : `, paired ${paired.toLocaleDateString(undefined, { day: "numeric", month: "long" })}`;
     resetAsked = { device: `${name}${since}`, at: new Date().toISOString() };
-    return `"${name}"${since ? ` (${since.slice(2)})` : ""} asked for the sign-in password for your devices to be reset. Nothing has been changed. If that was you, set a new one in Settings under Your other devices. If it was not, remove that device there.`;
+    return `"${name}"${since ? ` (${since.slice(2)})` : ""} asked for the sign-in password for your devices to be reset. Nothing has been changed. If that was you, set a new one in Settings under "Phone & devices". If it was not, remove that device there.`;
   }
 
   function describeBraveUse(): string {
