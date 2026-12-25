@@ -1,4 +1,4 @@
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants as fsConstants, createReadStream, existsSync, realpathSync, statSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -6,10 +6,11 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { writeFileDurably } from "./durableFile.ts";
-import { withGitSafetySettings } from "./gitRepoSafety.ts";
 import { withoutSecrets } from "./secrets.ts";
-import { runGit } from "./worktreeGit.ts";
-import { onDisk, parseIndexEntries, shownPath } from "./worktreeListing.ts";
+import { gitCommand, MAY_FETCH, runGit, WorktreeGit } from "./worktreeGit.ts";
+import { letIndexAge } from "./worktreeIndex.ts";
+import { onDisk, parseFilterNames, parseIndexEntries, shownPath } from "./worktreeListing.ts";
+import { filtersInCopy } from "./worktreeSettings.ts";
 
 /**
  * Phase v7.2 Track 2 — Isolated CoW `git worktree` + OS Micro-Sandbox for `build_fix` Sub-Workers
@@ -41,17 +42,6 @@ export const BUILD_FIX_DEFAULT_MEMORY_MB = 512;
 export const BUILD_FIX_MAX_DIFF_BYTES = 256 * 1024;
 export const BUILD_FIX_MAX_BINARY_FILE_BYTES = 64 * 1024 * 1024;
 export const BUILD_FIX_MAX_OUTPUT_EXCERPT_CHARS = 8_192;
-
-const SAFE_GIT_ARGS: readonly string[] = [
-  "-c",
-  "core.fsmonitor=false",
-  "-c",
-  "core.hooksPath=/dev/null",
-  "-c",
-  "protocol.ext.allow=never",
-  "-c",
-  "core.quotePath=false",
-];
 
 const BWRAP_CANDIDATES: readonly string[] = [
   "/usr/bin/bwrap",
@@ -308,33 +298,15 @@ export function buildMacOsSeatbeltProfile(params: {
   });
 }
 
+const worktreeGit = new WorktreeGit();
+
 function runSafeGit(
   args: readonly string[],
   cwd: string,
   timeoutMs = 15_000,
-  extraEnv?: Record<string, string>,
+  env?: Readonly<Record<string, string>>,
 ): Promise<{ stdout: string; stderr: string }> {
-  return new Promise((resolvePromise, rejectPromise) => {
-    execFile(
-      "git",
-      [...SAFE_GIT_ARGS, ...args],
-      {
-        cwd,
-        env: { ...withGitSafetySettings(process.env), ...(extraEnv ?? {}) },
-        timeout: timeoutMs,
-        maxBuffer: 4 * 1024 * 1024,
-        encoding: "utf8",
-        windowsHide: true,
-      },
-      (err, stdout, stderr) => {
-        if (err) {
-          rejectPromise(new Error(`git ${args[0] ?? ""} failed: ${stderr.trim() || err.message}`));
-          return;
-        }
-        resolvePromise({ stdout, stderr });
-      },
-    );
-  });
+  return runGit(args, { cwd, timeoutMs, ...(env ? { env } : {}) });
 }
 
 const FORBIDDEN_COW_CONTROL_SEGMENTS: ReadonlySet<string> = new Set([
@@ -635,15 +607,8 @@ function sha256FileHex(filePath: string): Promise<string> {
 
 function sha256GitBlobHex(repoDir: string, commitRef: string, relPath: string): Promise<string | null> {
   return new Promise((resolveHash) => {
-    const child = spawn(
-      "git",
-      [...SAFE_GIT_ARGS, "cat-file", "blob", `${commitRef}:${relPath}`],
-      {
-        cwd: repoDir,
-        stdio: ["ignore", "pipe", "pipe"],
-        windowsHide: true,
-      },
-    );
+    const { args, options } = gitCommand(["cat-file", "blob", `${commitRef}:${relPath}`], repoDir);
+    const child = spawn("git", args, { ...options, stdio: ["ignore", "pipe", "ignore"] });
     const hash = createHash("sha256");
     child.stdout?.on("data", (chunk: Buffer) => hash.update(chunk));
     child.once("error", () => resolveHash(null));
@@ -948,7 +913,11 @@ async function runSandboxedCowCommand(params: {
   });
 }
 
-export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
+/** `repoRoot` is the folder of the owner's that the worktree was made from. */
+export async function computeCowUnifiedDiff(
+  worktreePath: string,
+  repoRoot: string,
+): Promise<{
   changedFiles: string[];
   unifiedDiff: string;
   textPatch: string;
@@ -960,8 +929,36 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
   const worktreeReal = await realpath(worktreePath);
   // Never into a submodule's folder: git would run the programs of a repository the worker put there.
   const notInside = "--ignore-submodules=dirty";
-  const statusRes = await runSafeGit(["status", "--porcelain=v1", "-uall", "-z", notInside], worktreePath);
-  const rawModeRes = await runSafeGit(["diff", "--raw", "--no-renames", "-z", notInside, "HEAD"], worktreePath);
+  // The sandbox hides the worktree's own .git, but not on every system. One that leads elsewhere
+  // would have git go by the worker's settings.
+  const repository = await worktreeGit.commonDirOf(repoRoot);
+  if (repository === null || (await worktreeGit.commonDirOf(worktreePath)) !== repository) {
+    return {
+      changedFiles: [],
+      unifiedDiff: "",
+      textPatch: "",
+      binaryEntries: [],
+      diffDigest: sha256Hex(""),
+      truncated: false,
+      securityViolations: [
+        "Refused a CoW worktree whose .git file does not lead to the project it was made from.",
+      ],
+    };
+  }
+  // Nor any program among the worker's files.
+  const filters = await filtersInCopy(worktreeGit, worktreePath, repoRoot);
+  const statusRes = await runSafeGit(
+    ["status", "--porcelain=v1", "-uall", "-z", notInside],
+    worktreePath,
+    15_000,
+    filters.env,
+  );
+  const rawModeRes = await runSafeGit(
+    ["diff", "--raw", "--no-renames", "-z", notInside, "HEAD"],
+    worktreePath,
+    15_000,
+    filters.env,
+  );
   const changedFilesSet = new Set<string>();
   const securityViolations: string[] = [];
   const renamedOrigPaths = new Set<string>();
@@ -1042,6 +1039,20 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
     }
   }
 
+  if (filters.unusable.size > 0) {
+    const files = [...changedFilesSet];
+    const { stdout } = await runGit(["check-attr", "-z", "--stdin", "filter"], {
+      cwd: worktreePath,
+      input: files.map((file) => `${file}\0`).join(""),
+    });
+    for (const [i, filter] of parseFilterNames(stdout).entries()) {
+      if (!filters.unusable.has(filter)) continue;
+      securityViolations.push(
+        `Refused "${files[i]}": it needs the git filter "${filter}", whose program can't run safely on a worker's files.`,
+      );
+    }
+  }
+
   // Inspect EVERY changed/untracked path in the worktree for symlinks at any segment!
   for (const relPath of [...changedFilesSet].sort()) {
     const normalizedRel = relPath.replaceAll("\\", "/");
@@ -1083,7 +1094,7 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
   const binaryEntries: BuildFixBinaryEntry[] = [];
   const tempIndexDir = await mkdtemp(join(tmpdir(), "astra-cow-idx-"));
   const tempIndexPath = join(tempIndexDir, "index");
-  const idxEnv = { GIT_INDEX_FILE: tempIndexPath };
+  const idxEnv = { ...filters.env, GIT_INDEX_FILE: tempIndexPath };
   try {
     await runSafeGit(["read-tree", "HEAD"], worktreePath, 15_000, idxEnv);
     for (let i = 0; i < safeTrackedDeleted.length; i += 64) {
@@ -1184,7 +1195,7 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
     for (let i = 0; i < textPaths.length; i += 64) {
       const batch = textPaths.slice(i, i + 64);
       const batchDiff = await runSafeGit(
-        ["diff", "--cached", "--no-ext-diff", "--no-renames", "HEAD", "--", ...batch],
+        ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--no-renames", "HEAD", "--", ...batch],
         worktreePath,
         15_000,
         idxEnv,
@@ -1284,7 +1295,16 @@ export class BuildFixCowRegistry {
       throw new Error("Refused creating CoW worktree inside the host git repository.");
     }
 
-    await runSafeGit(["worktree", "add", "--detach", worktreePath, baseCommit], gitTop);
+    await runSafeGit(
+      ["worktree", "add", "--detach", worktreePath, baseCommit],
+      gitTop,
+      15_000,
+      MAY_FETCH,
+    );
+    if ((await filtersInCopy(worktreeGit, worktreePath, gitTop)).unusable.size > 0) {
+      const { stdout } = await runSafeGit(["rev-parse", "--git-path", "index"], worktreePath);
+      await letIndexAge(resolve(worktreePath, stdout.trim())).catch(() => undefined);
+    }
 
     const bwrapBinaryPath = resolveBuildFixBwrapBinary(options.bwrapBinaryPath);
     const requireLinuxBwrap = options.requireLinuxBwrap !== false;
@@ -1375,7 +1395,7 @@ export class BuildFixCowRegistry {
         });
       }
 
-      const diff = await computeCowUnifiedDiff(worktreePath);
+      const diff = await computeCowUnifiedDiff(worktreePath, gitTop);
       const sandboxBackend: BuildFixSandboxBackend = testReceipt.sandboxBackend;
 
       const proposal: BuildFixCowProposal = {
@@ -1494,7 +1514,7 @@ export class BuildFixCowRegistry {
     }
 
     // Re-compute live CoW diff to guarantee zero TOCTOU drift between review and apply!
-    const liveDiff = await computeCowUnifiedDiff(proposal.worktreePath);
+    const liveDiff = await computeCowUnifiedDiff(proposal.worktreePath, proposal.repoRoot);
     if (liveDiff.securityViolations.length > 0) {
       await this.cleanupWorktreeFiles(proposal);
       proposal.status = "blocked";

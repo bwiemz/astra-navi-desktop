@@ -958,13 +958,86 @@ describe("the copy a build is repaired in", () => {
     const copy = join(repo, "..", "repair");
     git(repo, "worktree", "add", "-q", "--detach", copy, "HEAD");
     writeFileSync(join(copy, "app.txt"), "hello v2\n");
-    expect(await computeCowUnifiedDiff(copy)).toMatchObject({
+    expect(await computeCowUnifiedDiff(copy, repo)).toMatchObject({
       changedFiles: ["app.txt"],
       securityViolations: [],
     });
     plantRepository(join(copy, "libs", "süb"), trap);
-    const found = await computeCowUnifiedDiff(copy);
+    const found = await computeCowUnifiedDiff(copy, repo);
     expect(found.securityViolations.join("\n")).toContain('in the submodule folder "libs/süb"');
+    expect(trap.ran()).toEqual([]);
+  }, testLimit(30_000));
+
+  it("shows what is in a file, not what a program of the project makes of it", async () => {
+    const { repo } = await makeRig();
+    const trap = makeTrap(dirname(repo));
+    mkdirSync(join(repo, "tools"));
+    writeFileSync(join(repo, "tools", "text.sh"), "echo as text\n");
+    writeFileSync(join(repo, ".gitattributes"), "*.nb diff=nb\n");
+    writeFileSync(join(repo, "a.nb"), "one\n");
+    commitAll(repo, "a way to show a file");
+    git(repo, "config", "diff.nb.textconv", "sh tools/text.sh");
+    git(repo, "config", "diff.nb.command", trap.command("command"));
+    const copy = join(repo, "..", "repair");
+    git(repo, "worktree", "add", "-q", "--detach", copy, "HEAD");
+    writeFileSync(join(copy, "tools", "text.sh"), `${trap.command("text")} </dev/null\n`);
+    writeFileSync(join(copy, "a.nb"), "two\n");
+    const found = await computeCowUnifiedDiff(copy, repo);
+    expect(found.unifiedDiff).toContain("-one\n+two\n");
+    expect(found.securityViolations).toEqual([]);
+    expect(trap.ran()).toEqual([]);
+  }, testLimit(30_000));
+
+  it("is refused, and git not started by its settings, when its .git leads elsewhere", async () => {
+    // Away from the copy, so that the program's own path gives nothing away.
+    const { repo: elsewhere } = await makeRig();
+    const { repo } = await makeRig();
+    const trap = makeTrap(dirname(elsewhere));
+    const copy = join(repo, "..", "repair");
+    git(repo, "worktree", "add", "-q", "--detach", copy, "HEAD");
+    rmSync(join(copy, ".git"));
+    git(copy, "init", "-q");
+    git(copy, "config", "user.name", "W");
+    git(copy, "config", "user.email", "w@local");
+    writeFileSync(join(copy, "a.nb"), "one\n");
+    writeFileSync(join(copy, ".gitattributes"), "*.nb filter=planted\n");
+    commitAll(copy, "the worker's own");
+    plantFilter(copy, trap, "planted");
+    writeFileSync(join(copy, "a.nb"), "two\n");
+    expect(await computeCowUnifiedDiff(copy, repo)).toMatchObject({
+      changedFiles: [],
+      unifiedDiff: "",
+      securityViolations: [expect.stringContaining(".git file does not lead to the project")],
+    });
+    expect(trap.ran()).toEqual([]);
+  }, testLimit(30_000));
+});
+
+describe("the copy a build is repaired in, of a project with a filter", () => {
+  it.each([
+    ["one that reads its input runs as the owner has it", "sh tools/strip.sh", []],
+    ["one that is told a file's name does not run", "sh tools/strip.sh %f", ["a.nb"]],
+  ])("%s", async (_what, command, refused) => {
+    const { repo } = await makeRig("own er's 100%f");
+    const trap = makeTrap(dirname(repo));
+    mkdirSync(join(repo, "tools"));
+    writeFileSync(join(repo, "tools", "strip.sh"), "tr a-z A-Z\n");
+    writeFileSync(join(repo, ".gitattributes"), "*.nb filter=strip\n");
+    writeFileSync(join(repo, "a.nb"), "A\n");
+    commitAll(repo, "a filter in the project");
+    git(repo, "config", "filter.strip.clean", command);
+    git(repo, "config", "filter.strip.smudge", "cat");
+    git(repo, "config", "filter.strip.required", "true");
+    const copy = join(repo, "..", "repair");
+    git(repo, "worktree", "add", "-q", "--detach", copy, "HEAD");
+    writeFileSync(join(copy, "tools", "strip.sh"), `${trap.command("strip")}\n`);
+    writeFileSync(join(copy, "a.nb"), "changed\n");
+    const found = await computeCowUnifiedDiff(copy, repo);
+    expect(found.changedFiles.toSorted()).toEqual(["a.nb", "tools/strip.sh"]);
+    if (refused.length === 0) expect(found.unifiedDiff).toContain("+CHANGED");
+    expect(found.securityViolations).toHaveLength(refused.length);
+    for (const file of refused)
+      expect(found.securityViolations.join("\n")).toMatch(`Refused "${file}": it needs the git filter`);
     expect(trap.ran()).toEqual([]);
   }, testLimit(30_000));
 });

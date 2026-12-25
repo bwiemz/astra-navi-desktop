@@ -317,6 +317,26 @@ export function filtersForCopy(
   return { config: ours, unusable };
 }
 
+/** As `filtersForCopy`, for calls in a copy that go by the project's settings as they are now. */
+export async function filtersInCopy(
+  git: WorktreeGit,
+  copy: string,
+  repoRoot: string,
+): Promise<{ env: Record<string, string>; unusable: ReadonlySet<string> }> {
+  const now = await settingsNow(git, copy);
+  const { config, unusable } = filtersForCopy(now, repoRoot, dirname(copy));
+  const changed = config.filter((setting, i) => setting !== now[i]);
+  const env = asEnvironment([
+    ...changed.map(({ key, value }): [string, string] => [key, value ?? ""]),
+    ...[...unusable].flatMap((filter): Array<[string, string]> => [
+      [`filter.${filter}.clean`, ""],
+      [`filter.${filter}.process`, ""],
+      [`filter.${filter}.required`, "false"],
+    ]),
+  ]);
+  return { env, unusable };
+}
+
 /**
  * The project's own programs for merging a kind of file, to run in the owner's folder as they do
  * when he merges there himself. A program that is part of the project is found there, and not
