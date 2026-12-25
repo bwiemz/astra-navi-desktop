@@ -89,8 +89,10 @@ with the release key (see [Signing on your own machine](#signing-on-your-own-mac
 
 **On a release** (`.github/workflows/release.yml`):
 
-- Job `verify-plugins` runs the same two checks. Both packaging jobs wait for it, so no
-  installer is built around a plugin that does not verify.
+- Job `verify-plugins` runs the same two checks. Every packaging job waits for it, so no
+  installer is built around a plugin that does not verify. For a `v*` tag it first stops the
+  release when `CHANGELOG.md` has no section, or an empty one, for that version: rename
+  `## [Unreleased]` to `## [<version>] - <date>` before tagging.
 - Job `draft-github-release` runs for a `v*` tag only, in the `release` environment. It is
   the only job that is given the key. In order, it:
   1. stops if the secret `PLUGIN_RELEASE_KEY_PEM` is empty;
