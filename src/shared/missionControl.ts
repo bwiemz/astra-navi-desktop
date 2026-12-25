@@ -33,6 +33,16 @@ export interface MissionDagEdge {
   relation: "depends" | "retry-gate" | "wake-gate";
 }
 
+/** Why a task stands still, and the one thing to do about it. */
+export interface TaskStopView {
+  /** `paused`: he stopped it, nothing went wrong. */
+  readonly kind: "paused" | "trouble";
+  readonly name: string;
+  readonly sentence: string;
+  readonly suggestion: string;
+  readonly button: string;
+}
+
 export interface MissionDagView {
   id: string;
   title: string;
@@ -50,6 +60,11 @@ export interface MissionDagView {
   pendingApprovalId: string | null;
   /** The plain facts of that question, for its card. */
   pendingApprovalFacts: QuestionFacts | null;
+  /** The number of the step it is about, from 1. */
+  pendingApprovalStep: number | null;
+  /** High-impact: only the PC may answer, and a yes needs the mouse. */
+  pendingApprovalSensitive: boolean;
+  stop: TaskStopView | null;
   canApprove: boolean;
   canPauseOrCancel: boolean;
   canResume: boolean;
