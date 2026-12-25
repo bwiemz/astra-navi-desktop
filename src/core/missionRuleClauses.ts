@@ -695,6 +695,8 @@ function readWorkOnMode(
   }
   // "Make this a read-only session"; "make it read-only" may be about the last thing named.
   if (BECOME_VERBS.has(verb) && object.length > 0 && object.every((w) => TASK_THINGS.has(w))) return noun === "session" ? settle("rule") : "unclear";
+  // "Audit read-only and write a.md" may say how to look.
+  if (!site.determined && clause.length === 1 && noun === "none" && READ_VERBS.has(verb)) return "unclear";
   if (site.determined || object.length === 0 || noun !== "none") {
     // The phrase is (part of) what the verb acts on. "Write an offline-only review" is either.
     if (noun !== "session" || JOB_VERBS.has(verb) || CHECK_VERBS.has(verb)) return "mention";
@@ -792,7 +794,7 @@ function readNoneSite(site: Site, about: "changes" | "network"): { reading: Phra
     at += 1;
     while (isAdverb(next())) at += 1;
     if (PAST.has(auxiliary)) return settle("mention");
-    if (CALLED_FOR.has(next())) return settle(coversAll(tail.slice(at + 1)) ? "unclear" : "mention");
+    if (CALLED_FOR.has(next())) return settle(about === "changes" || coversAll(tail.slice(at + 1)) ? "unclear" : "mention");
     if (!DONE.has(next())) return settle(DEONTIC.has(auxiliary) && !TOLD.has(next()) ? "unclear" : "mention");
     // "The button does nothing, no changes are written" says what happens, not what to do.
     if (lead.length === 0 && !ordered && !DEONTIC.has(auxiliary) && !ALLOWED.has(next())) return settle("unclear");
@@ -800,7 +802,7 @@ function readNoneSite(site: Site, about: "changes" | "network"): { reading: Phra
   } else {
     while (isAdverb(next()) && !ONLY.has(next())) at += 1;
     if (TOLD.has(next())) return settle("mention");
-    if (CALLED_FOR.has(next())) return settle(coversAll(tail.slice(at + 1)) ? "unclear" : "mention");
+    if (CALLED_FOR.has(next())) return settle(about === "changes" || coversAll(tail.slice(at + 1)) ? "unclear" : "mention");
     if (DONE.has(next())) at += 1;
     // "Use no changes as the default"
     else if (next() === "as") return settle("mention");
@@ -837,8 +839,8 @@ function readNoneSite(site: Site, about: "changes" | "network"): { reading: Phra
   }
   const ahead = lead.slice(0, -1);
   if (TELLS_OF_OTHERS.has(last)) {
-    // "Do a run that makes no changes" may be this very run; "this needs no changes", the owner's wish.
-    const here = frame === "open" ? ahead.length === 0 : /^(?:needs|requires)$/.test(last) && ahead.every((w) => TASK_THINGS.has(w));
+    // "Do a run that makes no changes" may be this very run; "this needs no changes" and "b.ts needs no changes", the owner's wish.
+    const here = frame === "open" ? ahead.length === 0 : /^(?:needs|requires)$/.test(last) && ahead.every((w) => TASK_THINGS.has(w) || isPath(w));
     return settle(here ? "unclear" : "mention");
   }
   const verb = lead[0] ?? "";
@@ -1417,8 +1419,9 @@ function readUnlabelled(sentence: string, before: string): Ban | null {
   if (/^not\s/i.test(clause) && before && readLead(before) === "none") return null;
   const said = plainProhibition(clause);
   if (REMINDER.test(said) || CAUTION.test(said)) return null;
-  // "If a.ts exists do not overwrite it": the comma is missing, and the rule holds only then.
-  if (CONDITION_THEN_NOT.test(said)) return DOUBT;
+  if (TAKES_BACK.test(clause)) return DOUBT;
+  // "If a.ts exists do not overwrite it": the comma is missing, and the rule holds only then. "Do not just fix a.ts" wants more.
+  if (CONDITION_THEN_NOT.test(said) || /^do\s+not\s+(?:only|just|merely|simply)\s/i.test(said)) return DOUBT;
   const left = LEAVE.exec(said);
   if (left) return { acts: [changing(left[1] ?? "")], form: "thing" };
   const plain = plainApostrophes(clause).trim().replace(/^please\s+|,?\s+please$/gi, "");
@@ -1440,6 +1443,8 @@ function readUnlabelled(sentence: string, before: string): Ban | null {
   return { acts, form: lead?.[1] ? "gerund" : lead ? "verb" : "thing" };
 }
 
+/** "Actually, don't": it may take back all that stands before it. */
+const TAKES_BACK = /^(?:(?:actually|no|or|rather|but|and|oh|wait|please)\b[\s,]*)*do(?:n['\u2019]?t|\s+not)(?:\s+do\s+(?:it|that|this|so))?\W*$/i;
 /** "You can't change anything" may be told of a program as well. */
 const CANT_CHANGE = new RegExp(`^(?:you|we)\\s+can(?:not|'t)\\s+(?:edit|modify|change|touch|delete|write)\\s+(?:anything|(?:any\\s+)?files?|${PATH})\\W*$`, "i");
 

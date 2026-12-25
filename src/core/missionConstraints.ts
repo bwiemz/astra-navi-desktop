@@ -434,7 +434,7 @@ function namesOnly(text: string): string[] {
 /** Verbs whose text goes into the file named after "to", whatever other files they name. */
 const PUTS_RE = /^\W*(?:\w+\s+){0,2}?(?:write|save|export|generate|extract|put|store|append|add|insert|copy|list|collect|summari[sz]e)\b/i;
 /** The word a file name hangs on, and the articles between. */
-const HANGS_ON_RE = /(?:^|[\s,])([\w']+)\s+(?:(?:the|a|an|my|our|new|old|whole|entire|existing|generated|file|folder|directory|report)\s+)*["'`]?$/i;
+const HANGS_ON_RE = /(?:^|[\s,])([\w']+)\s+(?:(?:only|just|the|a|an|my|our|new|old|whole|entire|existing|generated|file|folder|directory|report)\s+)*["'`]?$/i;
 const NEXT_IN_LIST_RE = /^["'`/]*\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)(?:the\s+)?["'`]?$/i;
 
 interface Work {
@@ -631,6 +631,8 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
         } else if (item.contrastiveAllowance !== true && mayBeRule(whole)) {
           addUnique(rawClauses, whole);
           addUnique(asked, whole);
+          // "Fix a.ts only, nothing else" still asks for a change of a.ts.
+          for (const path of work.files) addUnique((work.kind === "delete" ? deletes : writes).asked, path);
         } else if (only && (/^(?:please\s+)?only\b/i.test(whole) ? work.open : /^(?:please\s+)?(?:stick|stay|limit|confine|restrict)\b/i.test(whole))) addUnique(asked, whole);
         else if (item.contrastiveAllowance) for (const path of work.files) addUnique(butThese, path);
         else {

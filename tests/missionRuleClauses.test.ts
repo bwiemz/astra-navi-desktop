@@ -357,7 +357,6 @@ describe("no changes as an instruction or as a description", () => {
     "Fix the bug: no changes are saved when I click Save",
     "Add a --dry-run flag that makes no changes",
     "There were no changes last week. Update utils.ts",
-    "No changes needed in a.ts. Fix utils.ts",
     "Verify that no edits were lost, then update utils.ts",
     "I don't want any edits to get lost. Fix utils.ts",
     "The diff shows no changes, find out why and fix it in utils.ts",
@@ -400,6 +399,8 @@ describe("no changes as an instruction or as a description", () => {
     "Explain what utils.ts does, no changes needed",
     "No edits required, just answer",
     "No need to change anything",
+    "No changes needed in a.ts. Fix utils.ts",
+    "a.ts needs no changes. Fix utils.ts",
     "Do a review where no changes are made",
     // A fault or a feature told without a word that marks it as one.
     "The save button does nothing, no changes are written. Fix it",
