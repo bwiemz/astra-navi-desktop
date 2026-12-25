@@ -572,6 +572,7 @@ export class Stage {
       getLoadToken: () => this.loadToken,
       isDisposed: () => this.rt.disposed,
       shouldPausePhysics: () => this.shouldPausePhysics(),
+      isLowPower: () => this.lowPower,
       mountVrmRig: (vrmRig) => this.mountVrmRig(vrmRig),
       mountGlbFallbackRig: (glbRig) => this.mountGlbFallbackRig(glbRig),
       mountMmdResult: (loaded) => {

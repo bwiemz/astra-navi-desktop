@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { AbstractMesh } from "@babylonjs/core/Meshes/abstractMesh";
 import type { MorphTargetManager } from "@babylonjs/core/Morph/morphTargetManager";
 import type { Scene } from "@babylonjs/core/scene";
@@ -5,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadGlbFallbackIntoScene } from "../src/renderer/src/glbFallbackLoader.ts";
 import { shareOneMorphShader } from "../src/renderer/src/stage/morphShader.ts";
 import { loadVrmIntoScene } from "../src/renderer/src/vrmLoader.ts";
-import { createHeadlessStage, PMX_URL, restoreGlobals } from "./helpers/headlessStage.ts";
+import { createHeadlessStage, frames, PMX_URL, restoreGlobals } from "./helpers/headlessStage.ts";
 
 /** Whether the graphics card of the stand-in engine can keep face shapes in a texture (WebGL 2). */
 const card = vi.hoisted(() => ({ storesShapes: false, timesStored: 0 }));
@@ -33,6 +35,22 @@ vi.mock("@babylonjs/core/Engines/engine", async () => {
       made.isReady = true;
       return made;
     }
+    /** As large as the picture it is given, where the stand-in makes every texture the same size. */
+    override createTexture(
+      ...args: Parameters<InstanceType<typeof NullEngine>["createTexture"]>
+    ): ReturnType<InstanceType<typeof NullEngine>["createTexture"]> {
+      const made = super.createTexture(...args);
+      const picture = args[7];
+      if (picture instanceof ArrayBuffer && picture.byteLength > 24) {
+        const png = new DataView(picture);
+        made.width = png.getUint32(16);
+        made.height = png.getUint32(20);
+      } else if (picture !== null && typeof picture === "object" && "width" in picture) {
+        made.width = picture.width;
+        made.height = picture.height;
+      }
+      return made;
+    }
   }
   return { Engine: HeadlessStageEngine };
 });
@@ -45,6 +63,7 @@ vi.mock("babylon-mmd/esm/Runtime/Optimized/mmdWasmInstance", () => ({
 
 interface StageUnderTest {
   loadModel(url: string): Promise<boolean>;
+  setLowPowerMode(on: boolean): void;
   playMotionBytes(bytes: Uint8Array, options: { name: string }): Promise<{ ok: boolean }>;
   stopMotionClip(): void;
   dispose(): void;
@@ -53,12 +72,14 @@ interface StageUnderTest {
 
 afterEach(() => {
   restoreGlobals();
+  vi.unstubAllGlobals();
   card.storesShapes = false;
 });
 
-async function stageWithHer(): Promise<StageUnderTest> {
+async function stageWithHer(lowPower = false): Promise<StageUnderTest> {
   const { stage } = await createHeadlessStage();
   const it = stage as unknown as StageUnderTest;
+  it.setLowPowerMode(lowPower);
   expect(await it.loadModel(PMX_URL)).toBe(true);
   return it;
 }
@@ -202,4 +223,75 @@ describe("one shader for every number of moving face shapes", () => {
     expect(given(52, 1024)).toBe(52);
     expect(() => shareOneMorphShader(null, 1024)).not.toThrow();
   });
+});
+
+describe("her pictures in the low-power mode", () => {
+  const LARGE = "tex_outfit.png";
+
+  /** What of the browser's own options is looked at here. */
+  interface Asked {
+    readonly resizeWidth?: number;
+    readonly resizeHeight?: number;
+  }
+
+  function standInPictures(decodes = true): {
+    asked: string[];
+    sizes: Asked[];
+    closed: number;
+  } {
+    const seen = { asked: [] as string[], sizes: [] as Asked[], closed: 0 };
+    vi.stubGlobal("fetch", (url: string) => {
+      seen.asked.push(url);
+      return Promise.resolve(new Response(readFileSync(fileURLToPath(url))));
+    });
+    vi.stubGlobal("createImageBitmap", (_file: Blob, options: Asked) => {
+      if (!decodes) return Promise.reject(new Error("not a picture"));
+      seen.sizes.push(options);
+      return Promise.resolve({
+        width: options.resizeWidth,
+        height: options.resizeHeight,
+        close: () => (seen.closed += 1),
+      });
+    });
+    return seen;
+  }
+
+  function sizesOf(stage: StageUnderTest): Map<string, number> {
+    return new Map(
+      stage.scene.textures.map((texture) => [
+        texture.name.split("/").at(-1) ?? "",
+        texture.getSize().width,
+      ]),
+    );
+  }
+
+  it("only the ones larger than 1024 are made smaller, once, and nothing is kept of the copy", async () => {
+    const seen = standInPictures();
+    const stage = await stageWithHer(true);
+    expect(seen.asked).toHaveLength(1);
+    expect(seen.asked[0]).toContain(LARGE);
+    expect(seen.sizes).toEqual([
+      expect.objectContaining({ resizeWidth: 1024, resizeHeight: 1024, premultiplyAlpha: "none" }),
+    ]);
+    expect(seen.closed).toBe(1);
+    expect(sizesOf(stage).get(LARGE)).toBe(1024);
+    const texture = stage.scene.textures.find((one) => one.name.endsWith(LARGE));
+    expect(texture?.getInternalTexture()?._buffer).toBeNull();
+    frames(stage as never, 0.1);
+    stage.dispose();
+  }, 60_000);
+
+  it("stay as they are in the usual mode, and when one cannot be made smaller", async () => {
+    const seen = standInPictures();
+    const usual = await stageWithHer(false);
+    expect(seen.asked).toEqual([]);
+    expect(sizesOf(usual).get(LARGE)).toBe(2048);
+    usual.dispose();
+    restoreGlobals();
+
+    standInPictures(false);
+    const failed = await stageWithHer(true);
+    expect(sizesOf(failed).get(LARGE)).toBe(2048);
+    failed.dispose();
+  }, 60_000);
 });

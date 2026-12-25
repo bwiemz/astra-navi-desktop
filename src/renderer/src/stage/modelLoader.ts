@@ -34,6 +34,7 @@ import { loadVrmIntoScene, type LoadedVrmRig } from "../vrmLoader.ts";
 import type { VrmaStageBridge } from "../vrmaStageBridge.ts";
 import { TALK_MORPHS, VRM_VISEME_CANDIDATES } from "./expressions.ts";
 import { shareOneMorphShader } from "./morphShader.ts";
+import { shrinkTextures } from "./smallTextures.ts";
 import type {
   ReachAccess,
   Rig,
@@ -427,6 +428,7 @@ export async function loadMmdRigFromUrl(params: {
   isSuperseded: () => boolean;
   isDisposed: () => boolean;
   shouldPausePhysics: () => boolean;
+  isLowPower: () => boolean;
 }): Promise<{
   rig: Rig;
   mmdMeshes: Mesh[];
@@ -449,11 +451,10 @@ export async function loadMmdRigFromUrl(params: {
   const modelNeedsPhysics = Array.isArray(mmdMeta?.rigidBodies)
     ? mmdMeta.rigidBodies.length > 0
     : true;
-  const mmdRuntime = await physics.ensureMmdRuntime(
-    modelNeedsPhysics,
-    isDisposed,
-    shouldPausePhysics,
-  );
+  const [mmdRuntime] = await Promise.all([
+    physics.ensureMmdRuntime(modelNeedsPhysics, isDisposed, shouldPausePhysics),
+    params.isLowPower() ? shrinkTextures(container.textures) : null,
+  ]);
   if (isSuperseded()) {
     container.dispose();
     return null;
@@ -776,6 +777,8 @@ export interface StageAvatarLoadCallbacks {
   getLoadToken: () => number;
   isDisposed: () => boolean;
   shouldPausePhysics: () => boolean;
+  /** The low-power mode is on: her pictures are loaded smaller. */
+  isLowPower: () => boolean;
   mountVrmRig: (vrmRig: LoadedVrmRig) => void;
   mountGlbFallbackRig: (glbRig: LoadedGlbFallbackRig) => void;
   mountMmdResult: (loaded: {
@@ -947,6 +950,7 @@ export async function loadModelUrlIntoStage(
     isSuperseded: () => token !== host.getLoadToken(),
     isDisposed: host.isDisposed,
     shouldPausePhysics: host.shouldPausePhysics,
+    isLowPower: host.isLowPower,
   });
   if (!loaded) return false;
   host.mountMmdResult(loaded);
