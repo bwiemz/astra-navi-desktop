@@ -11,7 +11,7 @@ import {
   isNegativeClause,
   type MissionNegativeConstraints,
 } from "./missionConstraints.ts";
-import { CONDITION_LEAD_RE, GOAL_HELP, goalClauses, isFiller, isManner, leadsWithVerb, NAMES_LINES_RE, rulesAgainstReading, unreadWords } from "./missionGoalSteps.ts";
+import { CONDITION_LEAD_RE, GOAL_HELP, goalClauses, isFiller, isManner, leadsWithVerb, NAMES_LINES_RE, PEOPLE, rulesAgainstReading, unreadWords } from "./missionGoalSteps.ts";
 import { protectedLinesFor, protectionsFor, takeLineProtections } from "./missionLineProtections.ts";
 import { describeSpans, maskQuotedText, QUOTED, spansInclude, tidyGoal } from "./missionLineRefs.ts";
 import {
@@ -22,7 +22,7 @@ import {
   NAME_CHARS,
   PRONOUN_FILE_REF_RE,
 } from "./missionPaths.ts";
-import { readLead, tellsOfTheProduct } from "./missionRuleClauses.ts";
+import { plainApostrophes, readLead, TELLS_OF_THE_PAST, tellsOfTheProduct } from "./missionRuleClauses.ts";
 import { editLineSpans, parseSurgicalEditFromClause, type SurgicalFileEdit } from "./missionSurgicalEdits.ts";
 
 /**
@@ -242,8 +242,8 @@ interface CommandsInClause {
   readonly around: readonly string[];
 }
 
-const CHECK_LEAD = "(?:\\b(?:run|running|execute|executing|verify|verifying|check|checking|make\\s+sure|ensure|do)\\s+(?:that\\s+)?)?(?:\\b(?:the|all|our|my|full|whole|entire|existing|unit|project(?:['\u2019]s)?)\\s+)*";
-const CHECK_TAIL = "(?:\\s+(?:script|(?:(?:all|still)\\s+)*(?:pass(?:es)?|succeeds?|works?)|(?:is|are)\\s+(?:green|clean|ok|okay|fine))\\b)*";
+const CHECK_LEAD = "(?:\\b(?:(?:re-?)?run|running|execute|executing|start|verify|verifying|check|checking|make\\s+sure|ensure|do|are|is)\\s+(?:that\\s+)?)?(?:\\b(?:the|an?|all|our|my|full|whole|entire|existing|unit|project(?:['\u2019]s)?)\\s+)*";
+const CHECK_TAIL = "(?:\\s+(?:(?:of\\s+|for\\s+)?(?:(?:the|this|my|our|whole)\\s+)*(?:app|project|code(?:base)?|bundle|site|everything)|script|(?:(?:all|still)\\s+)*(?:pass(?:es|ing)?|succeeds?|works?)|(?:is|are)\\s+(?:green|clean|ok|okay|fine))\\b)*";
 /** What a project calls its checks, and the scripts that may stand for each. */
 const PROJECT_CHECKS = (
   [
@@ -251,7 +251,7 @@ const PROJECT_CHECKS = (
     ["lint(?:er|ing)?|eslint", ["lint"]],
     ["tests?(?:\\s+suite)?|vitest", ["test"]],
     ["(?<=\\brun\\s+(?:the\\s+)?)check", ["check", "test"]],
-    ["build\\s+(?:the\\s+)?(?:app|project|bundle)|(?<=\\brun\\s+(?:(?:the|a)\\s+)?)build|compile(?:\\s+(?:the\\s+)?(?:app|project|code))?", ["build"]],
+    ["build|compile", ["build"]],
   ] as const
 ).map(([words, scripts]) => ({ scripts, asked: new RegExp(`${CHECK_LEAD}(?<![\\w./-])(?:${words})\\b(?![./-]?\\w)${CHECK_TAIL}`, "i") }));
 
@@ -311,7 +311,8 @@ function extractCommandsFromClause(
     const around: string[] = [];
     let at = 0;
     for (const [start, end] of [...spans.sort((x, y) => x[0] - y[0]), [clause.length, clause.length] as const]) {
-      const words = unreadWords(clause.slice(at, start).replace(/^\s*to\s+(?:(?:verify|check|test)\s*$)?/i, ""));
+      const between = clause.slice(at, start);
+      const words = unreadWords(between) && unreadWords(between.replace(/^\s*to\s+(?:(?:verify|check|test)\s*$)?/i, ""));
       if (words && !ASKS_HOW_IT_WENT_RE.test(words)) around.push(clause.slice(at, start).trim());
       at = end;
     }
@@ -320,11 +321,12 @@ function extractCommandsFromClause(
   if (spans.length > 0) return { commands, blocked, around: wordsAround() };
 
   // "Run the tests": the project says which command that is.
-  for (const { scripts, asked } of PROJECT_CHECKS) {
+  const checks = PROJECT_CHECKS.flatMap(({ scripts, asked }) => {
     const script = scripts.find((name) => pkgScripts[name]);
     const m = script ? asked.exec(masked) : null;
-    if (script && m) add(script === "test" ? "npm test" : `npm run ${script}`, m.index, m.index + m[0].length);
-  }
+    return script && m ? [{ line: script === "test" ? "npm test" : `npm run ${script}`, at: m.index, end: m.index + m[0].length }] : [];
+  });
+  for (const { line, at, end } of checks.sort((a, b) => a.at - b.at)) add(line, at, end);
   // Any other word means that something else, or less, is wanted: "fix the failing tests".
   return wordsAround().length === 0 ? { commands, blocked, around: [] } : { commands: [], blocked, around: [] };
 }
@@ -346,7 +348,7 @@ const ASKS_HOW_IT_WENT_RE = new RegExp(
       "(?:verify|check|confirm|make\\s+sure|ensure|see)\\s+(?:(?:if|whether|that)\\s+)?(?:it|they|this|everything|all|(?:all\\s+)?(?:the\\s+)?(?:tests?|build|checks?|command))\\s+(?:(?:all|still|both)\\s+)*" +
         "(?:pass|work|succeed|exit|run|finish|complete|build|compile|(?:is|are|was|were)\\s+(?:ok|okay|fine|green|clean|good|successful))",
       "(?:verify|check|confirm|make\\s+sure|ensure|see)\\s+(?:that\\s+)?(?:there\\s+are\\s+)?(?:no\\s+errors?|nothing\\s+(?:fails?|breaks?|broke))\\b",
-      "(?:check|see|show|tell|report|print|give)\\s+(?:me\\s+|back\\s+)?(?:it|if|whether|how|what|the\\s+(?:results?|output|outcome|exit\\s+code))\\b",
+      "(?:(?:check|see|show|tell|report|print|give)\\s+(?:me\\s+|back\\s+)?|send\\s+me\\s+)(?:it|if|whether|how|what|which\\s+(?:ones?\\s+|tests?\\s+)?(?:fail|pass)|the\\s+(?:results?|output|outcome|exit\\s+code))\\b",
       "report\\s+back\\b",
       "(?:must|should|(?:has|have|needs?)\\s+to)\\s+(?:(?:all|still)\\s+)*(?:pass|succeed|work|be\\s+(?:green|clean|ok(?:ay)?))\\b",
     ].join("|") +
@@ -376,6 +378,8 @@ function extractLoopbackHttpIntents(text: string): ExtractedHttpIntent[] {
 }
 
 const DOING_RE = /^\w+ing\b/i;
+/** What he does himself; a yes from him is what a step waits for. */
+const HIS_OWN_DOING_RE = /^(?:i|we)\s+(?!(?:\w+\s+)?(?:approve|confirm|agree|allow|say|said|tell|told)\b)/i;
 /** Puts "Write report after running tests", "Run a before replacing b", "After you run a, replace b" and "Before writing report, run tests" in the order of the work. */
 function reorderTemporalClauses(clauses: readonly string[]): string[] {
   const out: string[] = [];
@@ -384,6 +388,8 @@ function reorderTemporalClauses(clauses: readonly string[]): string[] {
     const next = (clauses[i + 1] ?? "").trim();
     const [, when, other = ""] = /^(before|after|once)\s+(?:you\s+)?(.+)$/is.exec(clause) ?? [];
     if (when && next && !isNegativeClause(next)) {
+      // "Before I commit, run the tests"
+      if (HIS_OWN_DOING_RE.test(other)) continue;
       if (when.toLowerCase() === "before") {
         out.push(next, other);
         i += 1;
@@ -407,8 +413,15 @@ function reorderTemporalClauses(clauses: readonly string[]): string[] {
   return out;
 }
 
-/** "The file has 4 lines" only tells something; "the last line should stay" and "the second one is fine" ask for more. */
-const REMARK_RE = /^(?:(?:and|but|so)\s+)*(?:it|this|that|there|they|we|i|you|(?:the|my|our|a)(?:\s+(?!lines?\b)[\w.-]+){1,3}?|[\w./-]+\.\w+)\s+(?:has|have|is|are|was|were|contains?|holds?|looks?)\b(?!.*\b(?:only|except|should|must|needs?|wants?|instead|rather|first|second|third|last|one|once|until|unless|if|when|before|after|later|tomorrow|changed|cancel\w*|forget|wait|stop|mind|again|also|too|both|same|fine|ok(?:ay)?|correct|right|good|already|to\s+(?:be|stay))\b)/i;
+/** Makes a statement ask for something: "the last line should stay", "the second one is fine", "the error is on line 2". */
+const YET_ASKS =
+  "(?!.*\\b(?:only|except|should|must|needs?|wants?|instead|rather|first|second|third|last|one|once|until|unless|if|when|before|after|later|tomorrow|changed|cancel\\w*|forget|wait|stop|mind|again|also|too|both|same|fine|ok(?:ay)?|correct|right|good|already|more|another|to\\s+(?:be|stay)|(?:on|in|at)\\s+(?:the\\s+)?lines?)\\b)";
+/** "The file has 4 lines", "it's for my daughter", "violets are purple", "my daughter likes purple" only tell something. */
+const REMARK_RE = new RegExp(
+  "^(?:(?:and|but|so)\\s+)*(?:(?:it|this|that|there)['\u2019]s(?!\\s+for\\s+(?!" + `(?:(?:my|our|the|a)\\s+)?(?:[a-z]+\\s+)?${PEOPLE}\\b` + "))|(?:it|this|that|there|they|we|i|you|(?:the|my|our|a)(?:\\s+(?!lines?\\b)[\\w.-]+){1,3}?|[\\w./-]+\\.\\w+|(?!lines?\\b)\\w+(?=\\s+(?:are|were)\\b))\\s+(?:has|have|is|are|was|were|contains?|holds?|looks?)|" +
+    `(?:it|he|she|my(?:\\s+[\\w-]+){1,2})\\s+(?:likes|loves|hates|(?:reads|sounds|works|fits)\\s+\\w+))\\b${YET_ASKS}`,
+  "i",
+);
 
 /** "Leaving the first one", "but keep the last foo", "skip the second" */
 const KEEPS_ONE_RE = /^(?:(?:and|but|while)\s+)*(?:(?:keep|leav|preserv|without)\w*\s.*\b(?:first|second|third|last|\d+(?:st|nd|rd|th))\b|(?:keep|leav)\w*\s+one\b(?!\s+(?:cop|backup|eye))|(?:skip|ignor|spar|exclud|omit|except|not|do\s+not|don['\u2019]?t)\w*\s(?:[\w'\u2019]+\s+){0,3}(?:first|second|third|fourth|last|\d+(?:st|nd|rd|th))(?:\s+(?:one|match|occurrence|instance|time|mention|place))?\W*$)/i;
@@ -420,7 +433,7 @@ function whyUnclear(words: string): string | null {
   const masked = maskQuotedText(words);
   const said = words.slice(0, 160);
   if (KEEPS_ONE_RE.test(masked)) return `I can't follow "${said}": I can change every match, or only the first one. To change another one, name its line, such as "on line 2".`;
-  if (REMARK_RE.test(masked)) return null;
+  if (REMARK_RE.test(masked) || TELLS_OF_THE_PAST.test(plainApostrophes(masked))) return null;
   if (NAMES_LINES_RE.test(masked) && !LEADS_WITH_CHANGING_RE.test(masked)) {
     const number = /\blines?\s+(\d+)/i.exec(masked)?.[1];
     return number
@@ -873,7 +886,9 @@ export function decomposeNaturalLanguageGoal(
       continue;
     }
     if (clause.toLowerCase() === wholeGoal) continue;
-    const unclear = whyUnclear(clause);
+    // "Violets are purple, not blue": the end of what he tells.
+    const goesOn = /^not\s+[\w-]+$/i.test(clause) && goal.includes(`${remarks.at(-1)}, ${clause}`);
+    const unclear = goesOn ? null : whyUnclear(clause);
     if (unclear !== null) refuse(unclear, clause, filesInClause[0]);
     else remarks.push(clause.slice(0, 160));
   }

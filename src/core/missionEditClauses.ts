@@ -112,7 +112,7 @@ const FILE_MENTION_RE = new RegExp(`(?<![/\\\\)*?${NAME_CHARS}])(?:${FILE_PATH_T
 /** "bar only in a.txt" limits the place; "read only in a.txt" does not have to. */
 const LOCATOR_RE =
   /(?:(?<!\b(?:read|write|append|view|with|to|by|into|as|of)[\s-]+)\b(?:only|just|both)\s+)?\b(in|into|inside|within|throughout|across|of|at|on|to|onto|from|for|as|about|with|than)\s+(?:(?:only|just|both|also)\s+)?(?:(?:all\s+of|the\s+(?:whole|entire)|the|my|our|a|an)\s+)?(?:(?:(?:new|existing|text|config(?:uration)?|settings)\s+)?(?:file|document|config|log|report|summary|letter|list|notes?|text|page|script|table|sheet|readme|stylesheet|template|module)\s+(?:named\s+|called\s+|file\s+)?)?$/i;
-const BEHIND_FILE_RE = /^\s+(?:only|too|also|as\s+well)\b(?=\s*(?:$|[,.;:!?)\uE001]|(?:and|to|with|from|on)\b))/i;
+const BEHIND_FILE_RE = /^\s+(?:file|document|(?:file\s+)?(?:only|too|also|as\s+well))\b(?=\s*(?:$|[,.;:!?)\uE001]|(?:and|to|with|from|on)\b))/i;
 const SPARED_RE =
   /(?:\b(?:but|and|while)\s+)?\b(?:except(?:\s+for)?|excluding|not|instead\s+of|rather\s+than|other\s+than|apart\s+from|besides|(?<!\b(?:with|by|to|into)\s+)(?:without\s+(?:changing|touching|modifying|editing|altering)|leav(?:e|ing)|keep(?:ing)?|preserv(?:e|ing)))\s+(?:(?:in|on|for)\s+)?(?:the\s+)?(?:existing\s+)?(?:file\s+)?$/i;
 const SPARED_BEHIND_RE = new RegExp(`^\\s+${KEPT_STATE}`, "i");
@@ -178,6 +178,8 @@ function targetFiles(mentions: readonly FileMention[], masked: string, places: R
   mentions.forEach((mention, i) => {
     const before = mentions[i - 1];
     const listed = before !== undefined && out.some((o) => o.nameStart === before.nameStart) && JOINS_FILES_RE.test(masked.slice(before.end, mention.nameStart));
+    // "In a.log or b.log" leaves open which one is meant.
+    if (listed && /\bor\b/i.test(masked.slice(before.end, mention.nameStart))) return;
     if (listed) out.push({ ...mention, start: before.end });
     else if (places.test(mention.locator)) out.push(mention);
   });
@@ -437,7 +439,7 @@ function takeNewText(step: StepText, start: number, end: number, isLine = false,
   // The new text ends where the place begins: "with bar in a.txt please".
   const placeAt = step.rest.slice(from, end).search(new RegExp(`(?<=[^\\s,${TAKEN}][\\s,]*)${TAKEN}`));
   const to = placeAt < 0 ? end : from + placeAt;
-  const said = step.words(from, to).replace(/^:\s*/, "").replace(/^(?:be|say|read)\s+(?=[\p{Lu}\d])/u, "");
+  const said = step.words(from, to).replace(/^:\s*(?=\S)/, "").replace(/^(?:be|say|read)\s+(?=[\p{Lu}\d])/u, "");
   step.take(from, to);
   // "Set title to Buy now" and "a line with Try again" may mean all of it, "replace Tom with Tim again" hardly.
   const mayEndSo = isLine || (/^\p{Lu}/u.test(said) && !/^\p{Lu}/u.test(old));
@@ -731,7 +733,7 @@ function readWrite(step: StepText, mentions: readonly FileMention[], workspaceRo
   if (given === undefined) {
     const isDocument = /\bdocument(?:ing)?\b/i.test(masked) && !/\b(?:write|create|save|generate|produce|output|export)\b/i.test(masked);
     if (isDocument && !mentions.some((m) => /^(?:to|into|as|in)$/.test(m.locator))) {
-      return refused(`I can't write documentation by myself in a mission. Say the text to write, or which file to report on.`, mentions[0]?.path ?? pronounFile);
+      return refused(NOT_MADE_UP, mentions[0]?.path ?? pronounFile);
     }
     return readReport(step, mentions, workspaceRoot, pronounFile, refused);
   }
@@ -817,18 +819,26 @@ function takeWish(step: StepText, dest: FileMention | undefined, source: FileMen
   return readReportWish(cut(phrase), cut(mask));
 }
 
+/** A report on something is made from the file that holds it, and so is a list of errors. */
+const IS_ABOUT_RE = /\b(?:(?:report|summary|overview|analysis|inventory)\s+(?:of|on|about|for)|errors|warnings|failures|to-?dos)\b/i;
+const NOT_MADE_UP = "I can't make up a text by myself in a mission. Say the text to write, or which file to report on.";
 const TEXT_REPORT_RE = /\.(?:md|txt|log)$/i;
 
 function readReport(step: StepText, mentions: readonly FileMention[], workspaceRoot: string | undefined, pronounFile: string | undefined, refused: Refuse): ClauseEditResult | null {
   const { masked, text } = step;
   const extracts = new RegExp(`\\b(?:${EXTRACT_VERBS})\\b`, "i").test(masked) && !new RegExp(`\\b(?:${WRITE_VERBS})\\b`, "i").test(masked);
-  const dest = destination(mentions, masked);
-  const source = sourceFile(mentions, dest);
+  const into = destination(mentions, masked);
+  const about = sourceFile(mentions, into);
+  // "Write a summary of the errors in a.log" names where from, "write a poem in poem.txt" where to.
+  const isSource = into || extracts || about === undefined || IS_ABOUT_RE.test(masked.slice(0, about.nameStart));
+  if (!isSource && about.locator === "for") return refused(NOT_MADE_UP, about.path);
+  const isPlace = !isSource && /^(?:in|inside|within|on|at)$/.test(about.locator);
+  const [dest, source] = isPlace ? [about, undefined] : [into, about];
   const aboutReport = /\b(?:report|summary|summari[sz]e|notes?|changelog|document|analysis|diagnosis|log)\b/i.test(masked);
   if (extracts && !dest) {
     // "List them in todo.md" names where to, not where from.
-    const into = /\b(?:it|them|that|this|those|these)\s+(?:all\s+)?$/i.test(masked.slice(0, mentions[0]?.start ?? 0)) ? mentions[0]?.path : undefined;
-    return into ? refused(`I need to know which file to read from. For example: Extract errors from build.log into ${into}.`, into) : null;
+    const named = /\b(?:it|them|that|this|those|these)\s+(?:all\s+)?$/i.test(masked.slice(0, mentions[0]?.start ?? 0)) ? mentions[0]?.path : undefined;
+    return named ? refused(`I need to know which file to read from. For example: Extract errors from build.log into ${named}.`, named) : null;
   }
   if (extracts && !source) return pronounFile || mentions.length > 1 ? null : refused(`I need to know which file to read from. For example: Extract version from package.json into report.md.`, dest?.path);
 

@@ -1,6 +1,6 @@
 import { type GoalSegment, isNegativeClause, joinLeaveLists, splitGoalSegmentsDetailed, withoutModeBehind } from "./missionConstraints.ts";
 import { findNumberedReferences, maskQuotedText, NUMBER_SOURCE, QUOTED } from "./missionLineRefs.ts";
-import { KEPT_ANYWAY, KEPT_STATE, KEPT_THINGS } from "./missionRuleClauses.ts";
+import { KEPT_ANYWAY, KEPT_STATE, KEPT_THINGS, ONLY_THAT_ONE } from "./missionRuleClauses.ts";
 import { extractMentionedFiles, FILE_PATH_TOKEN_SOURCE, NAME_CHARS, onOneLine } from "./missionPaths.ts";
 
 /**
@@ -44,7 +44,7 @@ const SAVES_IT_RE = has(
   `^${FILLER}(?:save|write|put|store|record|export|output|copy|append|add|list|collect)\\s+(?:it|them|that|this|those|these|(?:the|its|their|your)\\s+(?:results?|output|values?|summary|report|contents?|findings|list|count|number|total|answer)|what\\s+(?:you\\s+(?:find|found|read|see|saw)|it\\s+says))\\s+(?:all\\s+)?(?:in|to|into|as|under)\\s+(?:a\\s+|the\\s+)?(?:(?:new\\s+)?(?:file|report)\\s+)?(?:named\\s+|called\\s+)?(${FILE})[.\\s]*$`,
 );
 const EXTRACT_LEAD_RE = has(`^${FILLER}(?:extract|pull|get|copy|collect|gather|take|list|find|read)\\b`);
-const LOOKS_AT_RE = has(`^${FILLER}(?:only\\s+)?(?:read|open|inspect|summari[sz]e|analy[sz]e|review|check|look\\s+at|go\\s+through|scan)\\s+(?:(?:only|through|all\\s+of)\\s+)?(?:the\\s+)?(?:file\\s+)?(${FILE})(?:\\s+(?:only|first|carefully))?[.\\s]*$`);
+const LOOKS_AT_RE = has(`^${FILLER}(?:only\\s+)?(?:read|open|inspect|summari[sz]e|analy[sz]e|review|check|look\\s+at|go\\s+through|scan)\\s+(?:(?:only|through|all\\s+of)\\s+)?(?:the\\s+)?(?:file\\s+)?(${FILE})(?:\\s+(?:file|document))?(?:\\s+(?:only|first|carefully))?[.\\s]*$`);
 /** "Edit a.txt and replace x with y", "go to a.txt, find x": where the next step is done. */
 const GOES_TO_RE = has(`^${FILLER}(?:edit|change|modify|update|go\\s+to|switch\\s+to|use|take)\\s+(?:the\\s+)?(?:file\\s+)?(${FILE})$`);
 const LOOKS_FOR_RE = has(`^${FILLER}(?:read|open|inspect|review|check|search|look\\s+(?:at|in|into|through)|go\\s+through|scan)\\s+(?:the\\s+)?(?:file\\s+)?(${FILE})\\s+for\\s+(.+)$`);
@@ -63,6 +63,9 @@ function onlyLines(part: string): string | null {
   const around = `${masked.slice(0, ref.start)}|${masked.slice(ref.end)}`;
   return /^[\s([]*(?:(?:and|but|only|just|on|in|at|the)\s+)*\|\s*(?:only|please)?[\s.)\]]*$/i.test(around) ? part.slice(ref.start, ref.end) : null;
 }
+
+/** "Only change the word blue": says nothing new behind a step that changes that word. */
+const ONLY_WORD_RE = /^(?:(?:only|just)\s+(?:change\s+)?|change\s+(?:only|just)\s+)the\s+(?:word|text)\s+["'`]?([\w-]+)["'`]?[.\s]*$/i;
 
 /** Joins two parts of one step, or returns null when they are two steps. `before` is no rule. */
 function joinParts(before: string, part: string, afterComma: boolean): string | null {
@@ -87,6 +90,8 @@ function joinParts(before: string, part: string, afterComma: boolean): string | 
     if (looksFor?.[1] && looksFor[2]) return `Extract ${looksFor[2]} from ${looksFor[1]} into ${saved[1]}`;
     if (EXTRACT_LEAD_RE.test(before)) return `${before.replace(/^(?:[\s\S]*?)\b(?:find|read|list|get|take)\b/i, "Extract")} into ${saved[1]}`;
   }
+  const onlyWord = ONLY_WORD_RE.exec(part)?.[1];
+  if (onlyWord && has(`^${FILLER}(?:replace|change|swap|turn)\\s+(?:the\\s+word\\s+)?["'\`]?${onlyWord}["'\`]?\\s`).test(before)) return before;
   if (CHANGE_LEAD_RE.test(before) && LIMIT_LEAD_RE.test(part)) return `${before} ${part}`;
   const changed = CHANGES_IT_RE.exec(part);
   const searched = LOOKS_FOR_RE.exec(before);
@@ -147,7 +152,10 @@ function isException(segment: GoalSegment | undefined): boolean {
 }
 
 /** Why a step is wanted, said behind the file, the text or the command it ends with. Anywhere else it may be new text, and with "only" or "line 2" in it a limit. */
-const REASON_BEHIND_RE = has(`^(${FILLER}(?:run|execute)\\s.*?|.*["'\`]|${FILLER}(?:add|append|insert|put|save|write)\\s.*\\.\\w+|.*\\s(?:in|into|inside)\\s+(?:[a-z]+\\s+){0,3}[^\\s,;]+\\.\\w+)\\s+(?:because|since|so\\s+that|to\\s+(?:fix|correct)\\s+(?:the|an?|this|that|my|our)\\s+\\w+$)(?!.*(?:${FILE}|\\b(?:lines?|only|once|first|last|except|unless|if|not)\\b|n['\u2019]t\\b))`, "is");
+/** Whom a change is for, and when it is wanted: no part of a file is called so. */
+export const PEOPLE = "(?:daughter|son|child|kids?|children|wife|husband|partner|mum|mom|mother|dad|father|parents|grand\\w+|family|friends?|boss|teacher|class|team|colleagues?|customers?|clients?|guests?|birthday|wedding|party|trip|holidays?)";
+const REASONS = `because|since|so\\s+that|as\\s+(?:[\\w-]+\\s+){1,3}(?:is|are|was|were)\\b|so\\s+(?:it|that|this|they)\\s+(?:reads?|looks?|sounds?|works?|fits?|is|are)(?:\\s+(?:right|correct|fine|good|well|better|nicer?|clearer|easier|shorter))?[\\s.!]*$|before\\s+i\\s+(?!approve|confirm|agree|allow|say|tell)\\w+|for\\s+(?:my|our|the)\\s+(?:[a-z]+\\s+)?${PEOPLE}(?:['\u2019]s\\s+[a-z]+)?[\\s.!]*$|to\\s+(?:fix|correct|run|build|test|check|lint)\\s+(?:(?:the|an?|this|that|my|our|all)\\s+)*\\w+$`;
+const REASON_BEHIND_RE = has(`^(${FILLER}(?:run|execute)\\s.*?|.*["'\`]|${FILLER}(?:add|append|insert|put|save|write)\\s.*\\.\\w+|.*\\s(?:in|into|inside)\\s+(?:[a-z]+\\s+){0,3}[^\\s,;]+\\.\\w+)\\s+(?:${REASONS})(?!.*(?:${FILE}|\\b(?:lines?|only|once|first|last|except|unless|if|not|nothing|never|no)\\b|n['\u2019]t\\b))`, "is");
 const withoutReason = (step: string): string => {
   const work = REASON_BEHIND_RE.exec(maskQuotedText(step).replaceAll(QUOTED, "'"))?.[1];
   return work === undefined ? step : step.slice(0, work.length);
@@ -222,18 +230,18 @@ const TIME_BEING = "already|automatically|no\\s+matter\\s+what|in\\s+any\\s+case
 /** Said behind a step: how it is asked for, never what it does. */
 const BEHIND_WORDS = [
   "please|kindly|pl[sz]|thx|cheers|many\\s+thanks|thanks?(?:\\s+you)?(?:\\s+(?:a\\s+(?:lot|bunch|million)|(?:so|very)\\s+much|in\\s+advance))?|asap|as\\s+soon\\s+as\\s+possible|for\\s+me",
-  `${TIME_BEING}|carefully|with\\s+care|quickly|immediately|at\\s+once|right\\s+(?:away|now)|now|too|also|as\\s+well|again|instead`,
+  `${TIME_BEING}|carefully|with\\s+care|quickly|immediately|at\\s+once|right\\s+(?:away|now)|now|too|also|as\\s+well|(?:once\\s+)?again|once\\s+more|instead`,
   "if\\s+(?:(?:there\\s+(?:is|are)\\s+)?any|needed|necessary|possible|you\\s+(?:can|have\\s+time|don['\u2019]?t\\s+mind))|when(?:ever)?\\s+(?:possible|you\\s+(?:can|have\\s+(?:time|an?\\s+(?:moment|minute|second))|get\\s+(?:to\\s+it|a\\s+chance)))",
 ].join("|");
 const FILLER_WORDS = [
   BEHIND_WORDS,
-  "good\\s+(?:morning|afternoon|evening|day)|(?:(?:there|it|this|that)(?:['\u2019]?s|\\s+is)\\s+)?(?:no\\s+(?:rush|hurry|pressure|stress)|not\\s+urgent|(?:no|not\\s+an?)\\s+(?:problem|big\\s+deal)(?:\\s+if\\s+it\\s+fails)?)|nothing\\s+(?:fancy|special)|case[- ]sensitive(?:ly)?",
+  "good\\s+(?:morning|afternoon|evening|day)|(?:(?:there|it|this|that)(?:['\u2019]?s|\\s+is)\\s+)?(?:no\\s+(?:rush|hurry|pressure|stress)|not\\s+urgent|(?:no|not\\s+an?)\\s+(?:problem|big\\s+deal)(?:\\s+if\\s+it\\s+fails)?)|nothing\\s+(?:fancy|special|less)|case[- ]sensitive(?:ly)?",
   "no\\s+(?:questions?\\s+asked|(?:(?:further|more)\\s+)?(?:questions?|explanations?|emojis?|typos?|mistakes?|tests?|reports?|summary|backups?|comments?)(?:\\s+(?:needed|necessary|required))?|need\\s+to\\s+(?:run|test|check|verify|explain|ask|wait|hurry)(?:\\s+(?:it|that|this|anything|me|for\\s+me|(?:(?:the|any)\\s+)?tests?))?)",
-  "(?:can|could|would|will)\\s+you|(?:i\\s+(?:want|need|would\\s+like)|i['\u2019]d\\s+like)(?:\\s+you)?\\s+to|let['\u2019]?s|let\\s+us|you\\s+(?:should|must|can|need\\s+to|have\\s+to)|help\\s+me(?:\\s+to)?|go\\s+ahead",
-  "hello|hi|hey|astra|navi|ok(?:ay)?|(?:make|be)\\s+sure\\s+to|remember\\s+to|try\\s+to|ask\\s+me(?:\\s+first|\\s+before\\s+(?:you\\s+)?(?:do|doing|change|changing)\\s+(?:it|that|this|anything))?",
+  "(?:it\\s+would\\s+be\\s+(?:great|nice|good|lovely)\\s+if\\s+)?(?:can|could|would|will|you|we)\\s+(?:you(?:\\s+mind)?|we|could|can)|maybe|perhaps|simply|(?:i\\s+(?:want|need|would\\s+like)|i['\u2019]d\\s+like)(?:\\s+you)?\\s+to|let['\u2019]?s|let\\s+us|you\\s+(?:should|must|can|need\\s+to|have\\s+to)|help\\s+me(?:\\s+to)?|go\\s+ahead",
+  "(?:hello|hi|hey)(?:\\s+there)?|dear|astra|navi|ok(?:ay)?|(?:make|be)\\s+sure\\s+to|remember\\s+to|try\\s+to|ask\\s+me(?:\\s+first|\\s+before\\s+(?:you\\s+)?(?:do|doing|change|changing)\\s+(?:it|that|this|anything))?",
   "step\\s+\\d+|\\d+[.)]|first(?:ly)?|then|next|finally|lastly|just|so|and|but|after(?:wards|\\s+that)|(?:once|when)\\s+(?:that['\u2019]?s|that\\s+is|it['\u2019]?s|it\\s+is)?\\s*done",
   "(?:let\\s+me\\s+know|tell\\s+me|notify\\s+me|report\\s+back)(?:\\s+(?:when|once|if|after|as\\s+soon\\s+as|whether|that)\\s+(?:it|that|this|you|everything|all)\\b[^.\\uE000]*|\\s+the\\s+result)?$",
-  "(?:stop|abort)\\s+(?:(?:if|when|once|as\\s+soon\\s+as)\\s+(?:it|that|this|something|anything|one|a\\s+step)\\s+(?:fails?|breaks?|goes\\s+wrong)|(?:on|at)\\s+(?:the\\s+first\\s+|an?\\s+)?(?:errors?|failures?))|(?:if|when)\\s+(?:it|that|this|something|anything)\\s+(?:fails?|breaks?|goes\\s+wrong)\\s*,?\\s*(?:stop|abort|tell\\s+me|let\\s+me\\s+know)",
+  "(?:stop|abort)\\s+(?:(?:if|when|once|as\\s+soon\\s+as)\\s+(?:it|that|this|something|anything|one|a\\s+step)\\s+(?:fails?|breaks?|goes\\s+wrong)|(?:on|at)\\s+(?:the\\s+first\\s+|an?\\s+)?(?:errors?|failures?))|wait\\s+(?:for\\s+(?:it|them|that)\\s+to\\s+(?:finish|end|complete)|until\\s+(?:it|they|that)(?:['\u2019]s|\\s+is|\\s+are)\\s+(?:done|finished))",
   "(?:make|making)\\s+sure\\s+(?:that\\s+)?(?:it|this|that|everything|all)\\s+(?:(?:still\\s+)?works?|(?:is|looks?)\\s+(?:right|correct|ok(?:ay)?|fine|good|done|saved))",
   "(?:verify|verifying|confirm|confirming|(?:double[- ]?)?check|save)(?=\\W*$|\\s+(?:it|that|them|this|everything|the|my|all)\\b)(?:\\s+(?:it|that|them|this|everything|(?:(?:all|the|my)\\s+)+(?:results?|files?|changes?|contents?|edits?|document|work)))?(?=\\W*$)",
   "(?:there(?:['\u2019]?s|\\s+is)|(?:(?:it|that)\\s+)?has|(?:it|that)(?:['\u2019]?s|\\s+is))\\s+an?\\s+(?:typo|mistake|misspelling|spelling\\s+(?:error|mistake))",
@@ -261,7 +269,7 @@ export function unreadWords(words: string): string {
 
 /** "without changing anything else", "and keep all other lines": true of every step here, because an edit touches nothing but what it names. */
 export const KEPT_ANYWAY_RE = has(
-  `(?:,\\s*)?(?:\\b(?:and|but|while)\\s+)*(?:\\b(?:(?:without|not|never|do\\s+not|don['\u2019]?t)\\s+(?:chang|touch|modify|alter|remov|delet|edit|affect|los)(?:e|ing|ying)?|preserv(?:e|ing)|keep(?:ing)?|leav(?:e|ing))\\s+${KEPT_THINGS}(?:${KEPT_STATE})?|\\b(?:(?:nothing|nowhere)\\s+else|only\\s+that))`,
+  `(?:,\\s*)?(?:\\b(?:and|but|while)\\s+)*(?:\\b(?:(?:without|not|never|do\\s+not|don['\u2019]?t)\\s+(?:chang|touch|modify|alter|remov|delet|edit|affect|los)(?:e|ing|ying)?|preserv(?:e|ing)|keep(?:ing)?|leav(?:e|ing))\\s+${KEPT_THINGS}(?:${KEPT_STATE})?|\\b(?:(?:nothing|nowhere)\\s+else(?:\\s+in\\s+(?:the|that|this)\\s+file)?|${ONLY_THAT_ONE}))`,
   "gi",
 );
 const OTHERS_RE = has(`\\b${KEPT_ANYWAY}\\b`);

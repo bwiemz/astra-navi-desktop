@@ -472,6 +472,96 @@ const kindsOfValues: readonly (readonly [string, Outcome])[] = [
   ["Set MODE to dev & PORT to 4000 in .env", { refused: /more than one change/ }],
 ];
 
+const TESTS: Outcome = { runs: ["npm test"] };
+const BUILD: Outcome = { runs: ["npm run build"] };
+const BUILD_AND_TESTS: Outcome = { runs: ["npm run build", "npm test"] };
+
+/** Checks by the name people have for them; the project says which command that is. */
+const projectChecks: readonly (readonly [string, Outcome])[] = [
+  ["Test the project", TESTS],
+  ["Test everything", TESTS],
+  ["Run a test", TESTS],
+  ["Rerun the tests", TESTS],
+  ["Run the tests once more", TESTS],
+  ["Run the tests of this project", TESTS],
+  ["Run the tests to be sure", TESTS],
+  ["Are the tests passing?", TESTS],
+  ["It would be great if you could run the tests", TESTS],
+  ["Before I commit, run the tests", TESTS],
+  ["I changed something, so run the tests", TESTS],
+  ["Run the tests and tell me which fail", TESTS],
+  ["Run the tests and stop", TESTS],
+  ["Run npm test and wait for it to finish", TESTS],
+  ["Run npm test, and if there are errors tell me", TESTS],
+  ["Run: npm test", TESTS],
+  ["$ npm test", TESTS],
+  ["Use npm test to run the tests", TESTS],
+  ["Do a build", BUILD],
+  ["Verify that the build works", BUILD],
+  ["Run npm run build but not npm test", BUILD],
+  ["Run npm run build instead of npm test", BUILD],
+  ["Build and test the project", BUILD_AND_TESTS],
+  ["Run the build and the tests", BUILD_AND_TESTS],
+  ["First build, then test", BUILD_AND_TESTS],
+  ["Run the tests and the build", { runs: ["npm test", "npm run build"] }],
+  ["Run the tests before you build", { runs: ["npm test", "npm run build"] }],
+  ["Run the tests and fix what fails", { refused: /fix what fails/ }],
+  ["Run the slow tests", { refused: /slow tests/ }],
+  ["Run npm test and send it to Bob", { refused: /send it to Bob/ }],
+  ["Before I approve, run the tests", { refused: /I approve/ }],
+  ["Fix the build", { refused: /Fix the build/ }],
+];
+
+/** What people say around a change without asking for more. */
+const saidAround: readonly (readonly [string, Outcome])[] = [
+  ["Hi there! Please replace milk with bread in notes.txt. Thank you!", TO_BREAD],
+  ["Dear Astra, please replace milk with bread in notes.txt", TO_BREAD],
+  ["Can we replace milk with bread in notes.txt?", TO_BREAD],
+  ["Would you mind replacing milk with bread in notes.txt?", TO_BREAD],
+  ["Could you maybe replace milk with bread in notes.txt?", TO_BREAD],
+  ["Simply replace milk with bread in notes.txt", TO_BREAD],
+  ["Task 1: Replace milk with bread in notes.txt", TO_BREAD],
+  ["Small change please: replace milk with bread in notes.txt", TO_BREAD],
+  ["Replace milk with bread in the notes.txt file", TO_BREAD],
+  ["Replace milk with bread in my list (notes.txt)", TO_BREAD],
+  ["Replace milk with bread in notes.txt \u{1F642}", TO_BREAD],
+  ["Replace milk with bread in notes.txt...", TO_BREAD],
+  ["Replace milk with bread in notes.txt for my daughter", TO_BREAD],
+  ["Replace milk with bread in notes.txt, it's for my daughter", TO_BREAD],
+  ["Replace milk with bread in notes.txt before I print it", TO_BREAD],
+  ['Replace "milk" with "bread" in notes.txt so it reads better', TO_BREAD],
+  ["My daughter likes bread, so replace milk with bread in notes.txt", TO_BREAD],
+  ["Lists are long. Replace milk with bread in notes.txt.", TO_BREAD],
+  ["I haven't edited notes.txt since May. Replace milk with bread in notes.txt.", TO_BREAD],
+  ["Replace milk with bread in notes.txt. Only that word.", TO_BREAD],
+  ["Replace milk with bread in notes.txt. Only change the word milk.", TO_BREAD],
+  ["Replace milk with bread in notes.txt and nothing else in the file", TO_BREAD],
+  ["Replace milk with bread in notes.txt. If something goes wrong, stop.", TO_BREAD],
+  ["Replace milk with bread in notes.txt. Then stop.", TO_BREAD],
+  ["Replace milk with bread in notes.txt. Only change the word Anna.", { refused: /Only change the word Anna/ }],
+  ["Replace Anna with Eva in notes.txt. Only this line.", { refused: /this line/ }],
+  ["Replace Anna with Eva in notes.txt. The error is on line 2.", { refused: /The error is on line 2/ }],
+  ["Replace milk with bread in notes.txt. My boss wants the title in bold.", { refused: /My boss wants/ }],
+  ["Replace milk with bread in notes.txt so it is bold", { refused: /so it is bold/ }],
+  ["Replace milk with bread in notes.txt for the team page", { refused: /for the team page/ }],
+  ["Replace milk with bread in notes.txt for the server", { refused: /for the server/ }],
+  ["Replace milk with bread in notes.txt before I approve it", { refused: /before I approve it/ }],
+  ["Replace milk with bread in notes.txt. Keep a backup.", { refused: /Keep a backup/ }],
+  ["Change line 1 of notes.txt to wait before I go", { files: { "notes.txt": line(1, "wait before I go") } }],
+  ["Replace milk with bread in notes.txt or data.csv", { refused: /or data\.csv/ }],
+];
+
+/** "In a.txt" says where to, so what stands in a.txt is never taken for the text. */
+const textsToWrite: readonly (readonly [string, Outcome])[] = [
+  ["Write a poem in notes.txt", { refused: /Say what to write into "notes\.txt"/ }],
+  ["Write a short text in poem.txt", { refused: /Say what to write into "poem\.txt"/ }],
+  ["Save a list of guests in guests.txt", { refused: /Say what to write into "guests\.txt"/ }],
+  ["Write the date in notes.txt", { refused: /Say what to write into "notes\.txt"/ }],
+  ["Write tests for src/app.ts", { refused: /can't make up a text/ }],
+  ["Create a summary in notes.txt", { refused: /Say what to write into "notes\.txt"/ }],
+  ["Write a report on the errors in app.log", { files: { "mission-report.md": report("app.log", "- ERROR disk full\n- ERROR timeout", "mission-report.md") } }],
+];
+
 export const EVERYDAY_GOALS: Readonly<Record<string, readonly (readonly [string, Outcome])[]>> = {
   edits,
   "places and exclusions": placesAndExclusions,
@@ -486,4 +576,7 @@ export const EVERYDAY_GOALS: Readonly<Record<string, readonly (readonly [string,
   phrasing,
   "every word counts": everyWordCounts,
   "kinds of values": kindsOfValues,
+  "project checks": projectChecks,
+  "said around it": saidAround,
+  "texts to write": textsToWrite,
 };

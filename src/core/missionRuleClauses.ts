@@ -1240,8 +1240,13 @@ export function plainFileRule(clause: string, ordered: boolean): string | null {
   return orders ? `do not ${act} ${names}` : null;
 }
 
-/** "I never touched b.ts", "we haven't changed b.ts since May" */
-export const TELLS_OF_THE_PAST = /^(?:i|we)\s+(?:(?:have|had)(?:\s+(?:not|never|already|just))?|haven't|hadn't|did\s+not|didn't|never)\s+(?!(?:want|need|like|allow|to)\b)\w/i;
+/** What one says to have it kept: "we decided not to touch b.ts", "I didn't ask for that". */
+const MEANT = "(?:want|need|like|allow|mean|sa[iy]|ask|expect|intend|prefer|plan|request|decid|agree|promis|lock|froz|protect|reserv|to\\b)";
+/** "I never touched b.ts", "we haven't changed b.ts since May", "I changed something" */
+export const TELLS_OF_THE_PAST = new RegExp(
+  `^(?:i|we)\\s+(?:(?:(?:have|had)\\s+(?:not|never|already|just)|haven't|hadn't|did\\s+not|didn't)\\s+(?!${MEANT})\\w|(?:(?:have|had|never|just|already)\\s+)?(?!${MEANT})\\w+ed\\b)(?!.*\\b(?:leave|keep|not\\s+to|don't|should|must|only|instead|if|unless|until|more|too|also|again|as\\s+well|first|second|last|lines?)\\b)`,
+  "i",
+);
 
 /** What sets a file apart: "b.ts is taboo", "keep b.ts for Anna". */
 const APART_RE =
@@ -1251,8 +1256,9 @@ const ENDS_THERE_RE = /(?<!\b(?:with|by|to|into) )\b(?:only(?! (?:with|by|to|int
 const BARE_LEAVE_RE = /^(?:so\s+)?(?:leave|leaving|keep|spare|ignore|skip)(?:\s+(?:it|them|that|this))?(?:\s+(?:alone|be|out))?\W*$/i;
 /** "The word Tom has to stay", "be careful with a.ts" */
 const STAYS_RE = /^(?:please )?be (?:very |extra |really )?careful (?:with|about|around)\b|\b(?:must|should|shall|(?:has|have|needs?) to) (?:stay|remain|be kept)(?= (?:in|on|at|as|there|here|where|put)\b|$)/;
-/** What an edit leaves alone by itself. */
-export const KEPT_ANYWAY = "(?:else|others?|only\\s+that|rest|existing|remaining|everything|comments?|formatt?ing|format|order|indentation|whitespace|endings)";
+/** What an edit leaves alone by itself. "Only that word" is the one that the step before it names. */
+export const ONLY_THAT_ONE = "(?:(?:only|just)\\s+(?:change\\s+)?|change\\s+(?:only|just)\\s+)(?:that|this)(?:\\s+(?:one\\s+)?(?:word|text|change|thing))?";
+export const KEPT_ANYWAY = `(?:else|others?|${ONLY_THAT_ONE}|rest|existing|remaining|everything|comments?|formatt?ing|format|order|indentation|whitespace|endings)`;
 /** How something looks that was left alone: "unchanged", "as it is". */
 export const KEPT_STATE = "(?:exactly\\s+)?(?:as\\s+(?:it|they)\\s+(?:is|are|was|were)|as\\s+is|untouched|unchanged|intact|alone|the\\s+same|byte-identical|in\\s+place)\\b";
 /** Words for the rest of a file. With any other word ("the other Anna") it may be about what the step changes. */
@@ -1411,6 +1417,8 @@ const CAUTION =
   /^(?:do\s+not|without)\s+(?:los(?:e|ing)\s+(?:anything|(?:any|the|my)\s+(?:changes|edits))\b|(?:break|mess(?:ing)?\s+up|ruin|corrupt|damag|wreck|destroy|caus|introduc)(?:e|ing)?\s+(?:up\s+)?(?:anything|everything|things?|it|the\s+(?:build|app|repo|code|project)|any\s+(?:bugs?|errors?|issues?|problems?|regressions?))$)/i;
 const CONDITION_THEN_NOT = new RegExp(`^(?:if|when|whenever|unless|once)\\s[^,]*\\s${NOT}\\s+(?:${[...ACT_KINDS.keys()].join("|")})\\b`, "i");
 const REMINDER = /^do\s+not\s+(?:forget|fail|neglect|omit|miss|skip)\b/i;
+/** "Don't forget the capital letters" names no work, only what to look out for. */
+const REMINDS_OF = /^do\s+not\s+(?:forget|neglect|omit|miss)\s+(?:the|my|our|your|any)\s/i;
 
 const LEAVE = new RegExp(`^(?:please\\s+)?(?:while\\s+)?(?:leaving|leave|keeping|keep)\\s+(.+?)\\s+${LEFT_STATE}\\b`, "i");
 /** "b.ts and c.ts untouched": the end of such a list. */
@@ -1478,6 +1486,7 @@ function readUnlabelled(sentence: string, before: string): Ban | null {
     if (tokenize(clause).slice(1).every((t) => !isPath(t.word) && (WORK_THINGS.has(t.word) || DETERMINERS.has(t.word) || t.word === "in"))) return DOUBT;
   }
   const said = plainProhibition(clause);
+  if (REMINDS_OF.test(said)) return DOUBT;
   if (REMINDER.test(said) || CAUTION.test(said)) return null;
   if (TAKES_BACK.test(clause)) return DOUBT;
   // "If a.ts exists do not overwrite it": the comma is missing, and the rule holds only then. "Do not just fix a.ts" wants more.

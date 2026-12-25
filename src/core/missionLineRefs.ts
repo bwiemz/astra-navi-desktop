@@ -83,7 +83,7 @@ const SENTENCE_START = "(?<=^|[.!?;,]\\s|\\n\\s?(?:(?:[-*\u2022]|\\d+[.)])\\s)?)
 const LABEL =
   "(?:(?:my|the|your|our|this|that|it|is|one|an?|another|some|please|most|very|only|new|next|last|general|hard|more|quick|small|little|tiny|simple|easy)\\s+)*" +
   "(?:task|goal|to-?do|job|mission|objective|request|instructions?|notes?|n\\.?b\\.?|p\\.?s\\.?|rules?|constraints?|restrictions?|limits?|conditions?|requirements?|reminder|warning|caution|attention|important(?:ly)?|remember|again|also|(?:i|to)\\s+repeat|things?|ones?|fix|changes?|edits?|favou?r|don['\u2019]?t\\s+forget|do\\s+(?:this|the\\s+following))" +
-  "(?:\\s+(?:for\\s+(?:you|today)|today|is))?";
+  "(?:\\s+(?:for\\s+(?:you|today)|today|is|please|\\d+))*";
 const OPENER =
   "(?:however|by\\s+the\\s+way|btw|oh(?:,?\\s+and)?|as\\s+(?:always|usual|ever)|in\\s+(?:any|every)\\s+case|at\\s+all\\s+times|first\\s+of\\s+all|above\\s+all|(?:most\\s+)?importantly|whatever\\s+(?:you\\s+do|happens)|no\\s+matter\\s+what|also|again|so|additionally|besides|furthermore|moreover)";
 
@@ -108,6 +108,15 @@ const REWRITES: readonly Rewrite[] = [
   ],
   // "Off limits:" and a file on each line below
   [new RegExp(`(?<=:)[^\\S\\n]*\\n((?:\\s*[-*\u2022]\\s+${FILE_PATH_TOKEN_SOURCE}[^\\S\\n]*(?:\\n|$))+)`, "dgi"), (part) => ` ${part(1).trim().split(/\s*\n\s*/).map((line) => line.replace(/^[-*\u2022]\s+/, "")).join(", ")}.\n`],
+  // What every mission does: it ends when a step fails, and says how it ended.
+  [new RegExp(`(?:,?\\s+(?:(?:and|but|then)\\s+)*|(?<=^|\\s))(?:(?:if|when|as\\s+soon\\s+as)\\s+(?:(?:it|that|this|something|anything)\\s+(?:fails?|breaks?|goes\\s+wrong)|there\\s+(?:is|are)\\s+(?:(?:any|an?)\\s+)?(?:errors?|problems?|failures?))\\s*,?\\s*(?:then\\s+)?(?:please\\s+)?(?:stop|abort|tell\\s+me|let\\s+me\\s+know)|(?<=\\b(?:and|then)\\s+)stop(?:\\s+(?:there|here))?(?=[\\s.!]*$))(?=\\s*(?:$|[.;!?]))`, "dgi"), () => ""],
+  // "Run: npm test", "$ npm test", "use npm test to run the tests"
+  [new RegExp(`${SENTENCE_START}(?:(?:please\\s+)?use\\s+|(?:run|command)\\s?:\\s+|\\$\\s+)(?=${RUN_LINE}(?:\\s+to\\s+(?:run|test|build|check|lint)\\b[\\w\\s]*)?\\s*(?:$|[.,;!\\n]))`, "dgi"), () => "Run "],
+  [new RegExp(`,?\\s+(?:(?:(?:but|and)\\s+)?not|instead\\s+of|rather\\s+than)\\s+(?<=\\brun\\s+(?:npm|pnpm|yarn|node|pytest)\\b[^.;\\n]*)(?=${RUN_LINE})`, "dgi"), () => ". Do not run "],
+  // "In my poem (poem.txt)"
+  [new RegExp(`(?<=\\b(?:in|into|inside|of|from)\\s)(?:my|our|the)\\s+(?:file|document|poem|story|letter|list|notes?|text|recipe|essay|diary|script|config|settings|readme)\\s+\\((${FILE_PATH_TOKEN_SOURCE})\\)`, "dgi"), (part) => part(1)],
+  // "... in poem.txt 🙂", "... in poem.txt..."
+  [/(?<=\w\.[a-z]\w{0,7}|\uE000|\b(?:please|thanks|thank\syou)[.!]?)\s*(?:[\p{Extended_Pictographic}\uFE0F\u200D]|\.{2,}|\u2026|(?<=\s)[:;]-?[)D])+(?=\s*(?:$|[\n.!?]))/dgiu, () => ""],
   // "Apart from that, don't touch it"
   [
     new RegExp(`${SENTENCE_START}(?:otherwise|(?:(?:apart|aside)\\s+from|besides|beyond|other\\s+than|except\\s+for)\\s+(?:that|this))\\s?,?\\s+(?:please\\s+)?(?:(?:change|touch|edit|modify|do)\\s+nothing|(?:leave|keep)\\s+(?:it|everything|all|the\\s+file)\\s+(?:alone|untouched|unchanged|as\\s+(?:it\\s+)?is)|(?:do\\s+not|don['\u2019]?t)\\s+(?:change|touch|edit|modify)\\s+(?:it|anything|the\\s+file))(?=\\s*(?:$|[.;,!]))`, "dgi"),

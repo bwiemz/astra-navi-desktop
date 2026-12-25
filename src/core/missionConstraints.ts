@@ -14,6 +14,7 @@ import {
   mayBeRule,
   nameThese,
   namesTheException,
+  ONLY_THAT_ONE,
   opensCondition,
   plainApostrophes,
   plainFileRule,
@@ -138,7 +139,7 @@ const SUB_CLAUSE_RE = new RegExp(
       `(?:and|but|while)\\s+(?:${NOT_TO}|avoid|leav(?:e|ing)|keep(?:ing)?|preserv(?:e|ing)|(?:protect(?:ing)?|spar(?:e|ing)|skip(?:ping)?)(?=\\s+(?:[\\w.-]+/)*[\\w.-]*\\.\\w))\\b`,
       "(?:but\\s+not|(?<=\\.\\w{1,5}\\s)but)\\s+(?:(?:in|on|to)\\s+)?(?:[\\w.-]+/)*[\\w.-]*\\.\\w+(?=\\s*(?:$|[.,;]))",
       `(?<!\\b(?:change|edit|touch|modify|delete|do)\\s+(?:anything|(?:any\\s+)?files?|nothing)\\s)${EXCEPT}\\s+(?=(?:the\\s+)?["'\`]?(?:[\\w.-]+/)*[\\w.-]*\\.\\w)`,
-      "and\\s+(?:(?:make|do|change|touch|edit)\\s+)?(?:nothing\\s+else|no\\s+other)\\b",
+      "and\\s+(?:(?:(?:make|do|change|touch|edit)\\s+)?(?:nothing\\s+else|no\\s+other)|(?:change|touch|edit|fix)\\s+nothing)\\b",
       `but\\s+(?:(?:do\\s+)?(?:${CHANGES})|please)\\b`,
       "and\\s+(?:(?:also|please)\\s+)*(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summari[sz]e|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\\b",
     ].join("|") +
@@ -398,6 +399,7 @@ const AND_MORE_RE = /(?:,|\b(?:or|nor|and))\s+(?:anything|everything|(?:any|all)
 /** "Outside src", "outside the lib folder" */
 const OUTSIDE_FOLDER_RE = /\boutside\s+(?:of\s+)?(?:the\s+)?([\w.-]+)(?:\s+(?:folder|directory))?$/i;
 
+const SAYS_ONLY_THAT_RE = new RegExp(`^${ONLY_THAT_ONE}$`, "i");
 /** "By hand", "more than necessary", "with a new one": a way of doing it, and nothing here sees which way is taken. */
 const HOW_RE = /\s(?:by\s+hand|manually|from\s+scratch|(?:any\s+)?more\s+than|too\s+(?:much|many|heavily)|a\s+lot|(?:un(?:necessari)?|need(?:less)?)\w*ly|with\s+an?\s+(?:new|different|other|fresh|copy|script|tool)\b)/i;
 
@@ -643,7 +645,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
           addUnique(asked, whole);
           // "Fix a.ts only, nothing else" still asks for a change of a.ts.
           for (const path of work.files) addUnique((work.kind === "delete" ? deletes : writes).asked, path);
-        } else if (only && (/^(?:please\s+)?only\b/i.test(whole) ? work.open : /^(?:please\s+)?(?:stick|stay|limit|confine|restrict)\b/i.test(whole))) addUnique(asked, whole);
+        } else if (only && !SAYS_ONLY_THAT_RE.test(whole) && (/^(?:please\s+)?only\b/i.test(whole) ? work.open : /^(?:please\s+)?(?:stick|stay|limit|confine|restrict)\b/i.test(whole))) addUnique(asked, whole);
         else if (item.contrastiveAllowance) for (const path of work.files) addUnique(butThese, path);
         else {
           asksForMore ||= work.open && !isPlace(whole);
