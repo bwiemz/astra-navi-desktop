@@ -1388,7 +1388,7 @@ function extractPlainConstraints(goal: string): MissionNegativeConstraints {
 }
 
 /** "Leave a.ts, b.ts and c.ts untouched" is one clause: the last word says what the first one means. */
-function joinLeaveLists(segments: readonly GoalSegment[]): GoalSegment[] {
+export function joinLeaveLists(segments: readonly GoalSegment[]): GoalSegment[] {
   const out: GoalSegment[] = [];
   let list: GoalSegment | null = null;
   const parts: GoalSegment[] = [];
