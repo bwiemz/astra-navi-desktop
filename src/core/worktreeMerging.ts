@@ -1,20 +1,27 @@
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
-import { lstat, mkdir, readdir, readlink, rm, rmdir } from "node:fs/promises";
+import { lstat, mkdir, readdir, readlink, rm, rmdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { GIT_FILES_TIMEOUT_MS, type WorktreeGit } from "./worktreeGit.ts";
+import { failureOf, GIT_FILES_TIMEOUT_MS, type WorktreeGit } from "./worktreeGit.ts";
+import { lendSharedIndex } from "./worktreeIndex.ts";
 import {
   GITLINK_MODE,
+  onDisk,
   parseRawDiff,
+  quotedLine,
   shortList,
+  shownPath,
   splitNul,
+  splitPaths,
   type ChangedEntry,
+  type GitPath,
 } from "./worktreeListing.ts";
 import type { CopyRecords, OpenCopy } from "./worktreeRecords.ts";
 import {
-  laterFiltersOff,
-  lendSharedIndexes,
+  hooksOff,
+  laterProgramsOff,
   makeOwnRepository,
+  mergeDriversFor,
   withViewDir,
 } from "./worktreeSettings.ts";
 import type { MissionWorktreeInfo } from "./worktreeTypes.ts";
@@ -54,16 +61,20 @@ export type BringOutcome =
   | { kind: "in_the_way"; files: string[] }
   | { kind: "failed"; reason: string };
 
-type Look = (path: string) => Promise<Stats | null>;
+const look = (root: string, path: GitPath): Promise<Stats | null> =>
+  lstat(onDisk(root, path)).catch(() => null);
 
-const look: Look = (path) => lstat(path).catch(() => null);
+const parentOf = (path: GitPath): GitPath => dirname(path) as GitPath;
 
 /** Every file and link under `folder`, as paths from `root`. Empty folders hold nothing to lose. */
-async function filesUnder(root: string, folder: string, out: string[] = []): Promise<string[]> {
-  for (const entry of await readdir(join(root, folder), { withFileTypes: true })) {
+async function filesUnder(root: string, folder: GitPath, out: GitPath[] = []): Promise<GitPath[]> {
+  const options = { withFileTypes: true, encoding: "buffer" } as const;
+  for (const entry of await readdir(onDisk(root, folder), options)) {
     if (out.length >= MAX_NAMED) break;
-    const path = `${folder}/${entry.name}`;
-    if (entry.isDirectory()) await filesUnder(root, path, out);
+    const name = entry.name.toString("latin1");
+    const path = `${folder}/${name}` as GitPath;
+    // A repository's own folder is one thing to its owner.
+    if (entry.isDirectory() && name !== ".git") await filesUnder(root, path, out);
     else out.push(path);
   }
   return out;
@@ -71,51 +82,51 @@ async function filesUnder(root: string, folder: string, out: string[] = []): Pro
 
 /**
  * The files in the owner's folder that a merge would write over although his last commit doesn't
- * have them: untracked and ignored ones, such as `.env`. `changes` are what the merge changes in
- * that commit, and everything git keeps in the folder is taken to be as committed.
+ * have them: untracked and ignored ones, such as `.env`, and all there is in the folder of a
+ * submodule, of which a commit has no more than a number. `changes` are what the merge changes
+ * in that commit, and everything git keeps in the folder is taken to be as committed.
  */
 export async function ownersFilesInTheWay(
   repoRoot: string,
   changes: readonly ChangedEntry[],
 ): Promise<string[]> {
   const removed = new Set(changes.filter(({ status }) => status === "D").map(({ path }) => path));
-  const removedByFoldedName = new Map(
-    [...removed].map((path) => [path.normalize("NFC").toLowerCase(), path]),
-  );
-  const inTheWay = new Set<string>();
+  const folded = (path: GitPath): string => shownPath(path).normalize("NFC").toLowerCase();
+  const removedByFoldedName = new Map([...removed].map((path) => [folded(path), path]));
+  const inTheWay = new Set<GitPath>();
   // Where a system takes `Readme` and `README` for one name, a file found under the new name may
   // be the very one that the merge renames.
-  const isRenamed = async (path: string, found: Stats): Promise<boolean> => {
-    const old = removedByFoldedName.get(path.normalize("NFC").toLowerCase());
+  const isRenamed = async (path: GitPath, found: Stats): Promise<boolean> => {
+    const old = removedByFoldedName.get(folded(path));
     if (old === undefined || old === path) return false;
-    const st = await look(join(repoRoot, old));
+    const st = await look(repoRoot, old);
     return st !== null && st.ino === found.ino && st.dev === found.dev;
   };
   const folders = new Map<string, boolean>();
-  /** Whether `folder` is one, or can be made. A file or link of the owner's there is noted. */
-  const isFree = async (folder: string): Promise<boolean> => {
+  /**
+   * Whether `folder` is there and stays, so that files in it could be in the way. Where there is a
+   * file or link instead, the merge makes the folder: from nothing if it takes that away, and
+   * else that is itself in the way. What a link leads to is not touched.
+   */
+  const isFolder = async (folder: GitPath): Promise<boolean> => {
     if (folder === ".") return true;
     const known = folders.get(folder);
     if (known !== undefined) return known;
-    let free = await isFree(dirname(folder));
-    if (free) {
-      const st = await look(join(repoRoot, folder));
-      if (
-        st !== null &&
-        !st.isDirectory() &&
-        !removed.has(folder) &&
-        !(await isRenamed(folder, st))
-      ) {
+    let found = false;
+    if (await isFolder(parentOf(folder))) {
+      const st = await look(repoRoot, folder);
+      found = st?.isDirectory() === true;
+      if (st && !found && !removed.has(folder) && !(await isRenamed(folder, st))) {
         inTheWay.add(folder);
-        free = false;
       }
     }
-    folders.set(folder, free);
-    return free;
+    folders.set(folder, found);
+    return found;
   };
-  for (const { path, status, newMode } of changes) {
-    if (status !== "A" || !(await isFree(dirname(path)))) continue;
-    const st = await look(join(repoRoot, path));
+  for (const { path, status, oldMode, newMode } of changes) {
+    if (status !== "A" && (oldMode !== GITLINK_MODE || status === "D")) continue;
+    if (!(await isFolder(parentOf(path)))) continue;
+    const st = await look(repoRoot, path);
     if (st === null) continue;
     if (!st.isDirectory()) {
       if (!(await isRenamed(path, st))) inTheWay.add(path);
@@ -125,7 +136,61 @@ export async function ownersFilesInTheWay(
       for (const file of files) if (!removed.has(file)) inTheWay.add(file);
     }
   }
-  return [...inTheWay].sort();
+  return [...inTheWay].map(shownPath).sort();
+}
+
+/** Removes a folder in which there is nothing but empty folders, and adds them all to `taken`. */
+async function takeEmptyFolder(root: string, folder: GitPath, taken: GitPath[]): Promise<void> {
+  const place = onDisk(root, folder);
+  if (!(await look(root, folder))?.isDirectory()) throw new Error("There is something here.");
+  for (const name of await readdir(place, { encoding: "buffer" })) {
+    await takeEmptyFolder(root, `${folder}/${name.toString("latin1")}` as GitPath, taken);
+  }
+  await rmdir(place);
+  taken.push(folder);
+}
+
+/**
+ * Takes away the folders of submodules where a merge puts a file, there or in place of a folder
+ * around them. Git would delete them with all that they hold by then, without a look; here one
+ * that something came into since the last look stays. An empty file holds the place of each until
+ * git is there, so that nothing comes into it any more. Returns the folders to give back when
+ * there is no merge, and what is in the way.
+ */
+async function takeEmptyFolders(
+  repoRoot: string,
+  changes: readonly ChangedEntry[],
+): Promise<{ taken: GitPath[]; inTheWay: string[] }> {
+  const taken: GitPath[] = [];
+  const written = new Set(
+    changes
+      .filter(({ status, newMode }) => status !== "D" && newMode !== GITLINK_MODE)
+      .map(({ path }) => path),
+  );
+  const goesUnder = (path: GitPath): boolean =>
+    path !== "." && (written.has(path) || goesUnder(parentOf(path)));
+  for (const { path, oldMode } of changes) {
+    if (oldMode !== GITLINK_MODE || !goesUnder(path)) continue;
+    if ((await look(repoRoot, path)) === null) continue;
+    try {
+      await takeEmptyFolder(repoRoot, path, taken);
+      await writeFile(onDisk(repoRoot, path), "", { flag: "wx" });
+    } catch {
+      await giveBackFolders(repoRoot, taken);
+      const inTheWay = await ownersFilesInTheWay(repoRoot, changes);
+      return { taken: [], inTheWay: inTheWay.length > 0 ? inTheWay : [shownPath(path)] };
+    }
+  }
+  return { taken, inTheWay: [] };
+}
+
+async function giveBackFolders(repoRoot: string, taken: readonly GitPath[]): Promise<void> {
+  for (const path of taken.toReversed()) {
+    const place = onDisk(repoRoot, path);
+    const st = await look(repoRoot, path);
+    if (st?.isFile() && st.size === 0) await rm(place, { force: true }).catch(() => undefined);
+    await mkdir(place).catch(() => undefined);
+  }
 }
 
 export class CopyMerger {
@@ -173,23 +238,25 @@ export class CopyMerger {
     repoRoot: string,
     settings: OpenCopy["settings"],
   ): Promise<Record<string, string>> {
-    return { ...(await laterFiltersOff(this.git, repoRoot, settings)), GIT_WORK_TREE: repoRoot };
+    return { ...(await laterProgramsOff(this.git, repoRoot, settings)), GIT_WORK_TREE: repoRoot };
   }
 
-  /** The owner's files that differ from his last commit, each as `XY <path>`. */
+  /** The owner's files that differ from his last commit. */
   private async statusOf(
     { repoRoot }: MissionWorktreeInfo,
     settings: OpenCopy["settings"],
-  ): Promise<string[]> {
+  ): Promise<GitPath[]> {
     const { stdout } = await this.git.inProject(
       repoRoot,
       ["status", "--porcelain=v1", "-z", "-uall", "--no-renames", "--ignore-submodules=dirty"],
       {
         env: await this.inFolder(repoRoot, settings),
         timeoutMs: GIT_FILES_TIMEOUT_MS,
+        bytes: true,
       },
     );
-    return splitNul(stdout);
+    // Each is `XY <path>`.
+    return splitNul(stdout).map((line) => line.slice(3) as GitPath);
   }
 
   /** The commit the owner's folder is on, and its branch: null when its HEAD is detached. */
@@ -232,6 +299,8 @@ export class CopyMerger {
         return { kind: "failed", reason };
       }
       if (now.commit !== before) continue;
+      const emptied = await takeEmptyFolders(repoRoot, made.changes);
+      if (emptied.inTheWay.length > 0) return { kind: "in_the_way", files: emptied.inTheWay };
       let failure = `Git reported no error, but "${entry.baseBranch}" did not get the changes.`;
       let said = "";
       try {
@@ -254,10 +323,11 @@ export class CopyMerger {
         );
       } catch (error) {
         failure = error instanceof Error ? error.message : String(error);
-        said = error instanceof Error && typeof error.cause === "string" ? error.cause : failure;
+        said = failureOf(error).stderr;
       }
       const after = await this.git.commitOf(repoRoot, "HEAD");
       if (after === made.commit && after !== before) return { kind: "merged", commit: after };
+      await giveBackFolders(repoRoot, emptied.taken);
       if (after !== before) continue;
       // Git's word for having refused before it wrote anything. What is there then is not git's.
       const isUntouched = /^Aborting$/m.test(said);
@@ -304,7 +374,7 @@ export class CopyMerger {
             before,
             merged,
           ],
-          { timeoutMs: GIT_FILES_TIMEOUT_MS },
+          { timeoutMs: GIT_FILES_TIMEOUT_MS, bytes: true },
         );
         return parseRawDiff(stdout);
       };
@@ -316,17 +386,18 @@ export class CopyMerger {
       const aside = await makeOwnRepository(join(dir, "merge"), {
         objects,
         head: before,
-        settings,
+        settings: { ...settings, config: mergeDriversFor(settings.config, entry.repoRoot) },
         // Only what git keeps is merged; nothing is to be filled in for the owner's folder yet.
         withoutFilters: "all",
         workTree,
         index: join(dir, "index"),
         // The one kind of file that says how others are merged has to be there.
         onlyFiles: ".gitattributes",
+        shallowAs: record.commonDir,
       });
       const run = (args: readonly string[]): Promise<string> =>
         this.git
-          .inOwn(aside, args, { timeoutMs: GIT_FILES_TIMEOUT_MS })
+          .inOwn(aside, args, { timeoutMs: GIT_FILES_TIMEOUT_MS, bytes: true })
           .then(({ stdout }) => stdout);
       await run(["read-tree", "-m", "-u", before]);
       try {
@@ -340,10 +411,12 @@ export class CopyMerger {
           commit,
         ]);
       } catch (error) {
-        const unmerged = splitNul(await run(["ls-files", "-z", "--unmerged"]));
-        const files = [...new Set(unmerged.map((line) => line.slice(line.indexOf("\t") + 1)))];
-        return files.length > 0
-          ? { kind: "conflict", files }
+        const unmerged = splitPaths(await run(["ls-files", "-z", "--unmerged"]));
+        const files = new Set(
+          unmerged.map((line) => shownPath(line.slice(line.indexOf("\t") + 1) as GitPath)),
+        );
+        return files.size > 0
+          ? { kind: "conflict", files: [...files] }
           : { kind: "failed", reason: error instanceof Error ? error.message : String(error) };
       }
       const merged = (await run(["rev-parse", "--verify", "HEAD^{commit}"])).trim();
@@ -363,11 +436,9 @@ export class CopyMerger {
   ): Promise<string[]> {
     const { repoRoot } = entry;
     const byPath = new Map(changes.map((change) => [change.path, change]));
-    const differing = async (): Promise<string[]> =>
-      (await this.statusOf(entry, settings))
-        .map((line) => line.slice(3))
-        .filter((path) => byPath.has(path));
-    const restore: string[] = [];
+    const differing = async (): Promise<GitPath[]> =>
+      (await this.statusOf(entry, settings)).filter((path) => byPath.has(path));
+    const restore: GitPath[] = [];
     for (const path of await differing()) {
       const change = byPath.get(path);
       if (!change || !(await this.isWritten(repoRoot, change, settings))) continue;
@@ -375,10 +446,10 @@ export class CopyMerger {
         restore.push(path);
         continue;
       }
-      await rm(join(repoRoot, path), { force: true });
+      await rm(onDisk(repoRoot, path), { force: true });
       // Only an empty folder goes, and git keeps no empty folders.
-      for (let folder = dirname(path); folder !== "."; folder = dirname(folder)) {
-        const isGone = await rmdir(join(repoRoot, folder)).then(
+      for (let folder = parentOf(path); folder !== "."; folder = parentOf(folder)) {
+        const isGone = await rmdir(onDisk(repoRoot, folder)).then(
           () => true,
           () => false,
         );
@@ -389,12 +460,13 @@ export class CopyMerger {
       await this.git
         .inProject(repoRoot, ["checkout-index", "-z", "--force", "--stdin"], {
           input: restore.map((path) => `${path}\0`).join(""),
+          bytes: true,
           env: await this.inFolder(repoRoot, settings),
           timeoutMs: GIT_FILES_TIMEOUT_MS,
         })
         .catch(() => undefined);
     }
-    return differing();
+    return (await differing()).map(shownPath);
   }
 
   /** Whether a file of the owner's is now just what a merge makes of it; a removed one is gone. */
@@ -403,18 +475,19 @@ export class CopyMerger {
     { path, status, newMode, newObject }: ChangedEntry,
     settings: OpenCopy["settings"],
   ): Promise<boolean> {
-    const file = join(repoRoot, path);
-    const st = await look(file);
+    const st = await look(repoRoot, path);
     // Git takes the old file away first, so none at all is the merge's doing too.
     if (st === null) return status !== "A";
     if (st.isSymbolicLink() || newMode === LINK_MODE) {
       if (!st.isSymbolicLink() || newMode !== LINK_MODE) return false;
-      const target = await readlink(file, { encoding: "buffer" });
+      const target = await readlink(onDisk(repoRoot, path), { encoding: "buffer" });
       const hash = createHash("sha1").update(`blob ${target.length}\0`).update(target);
       return hash.digest("hex") === newObject;
     }
-    if (!st.isFile() || path.includes("\n")) return false;
-    const { stdout } = await this.git.inProject(repoRoot, ["hash-object", "--", path], {
+    if (!st.isFile()) return false;
+    const { stdout } = await this.git.inProject(repoRoot, ["hash-object", "--stdin-paths"], {
+      input: quotedLine(path),
+      bytes: true,
       env: await this.inFolder(repoRoot, settings),
       timeoutMs: GIT_FILES_TIMEOUT_MS,
     });
@@ -437,13 +510,16 @@ export class CopyMerger {
       const { record } = await this.records.open(entry);
       // Git changes nothing when the copy is no longer on the commit that was looked at.
       const move = copy.onOwnBranch ? ["update-ref"] : ["update-ref", "--no-deref"];
-      await this.git.onRecord(record, [...move, "-m", "astra: merged", "HEAD", commit, copy.head]);
+      await this.git.onRecord(record, [...move, "-m", "astra: merged", "HEAD", commit, copy.head], {
+        env: await hooksOff(this.git, record),
+      });
       await withViewDir(entry.worktreePath, async (dir) => {
+        const index = join(record.adminDir, "index");
         const own = await makeOwnRepository(join(dir, "index"), {
           objects: join(record.commonDir, "objects"),
-          index: join(record.adminDir, "index"),
+          index,
         });
-        await lendSharedIndexes(record.adminDir, own);
+        await lendSharedIndex(index, record.adminDir, own);
         await this.git.inOwn(own, ["read-tree", "-i", "-m", commit]);
       });
     } catch {

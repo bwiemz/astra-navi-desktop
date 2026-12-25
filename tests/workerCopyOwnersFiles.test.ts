@@ -16,7 +16,7 @@ import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { MissionWorktreeManager } from "../src/core/missionWorktree.ts";
 import { runGit } from "../src/core/worktreeGit.ts";
-import type { ChangedEntry } from "../src/core/worktreeListing.ts";
+import { gitPath, type ChangedEntry } from "../src/core/worktreeListing.ts";
 import { ownersFilesInTheWay } from "../src/core/worktreeMerging.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 import {
@@ -193,6 +193,137 @@ describe("a file of the owner's where a merge would write", () => {
     testLimit(40_000),
   );
 
+  /** A submodule of which the owner's folder has no repository, but files of his. */
+  function plantSubmodule(repo: string): void {
+    const commit = git(repo, "rev-parse", "HEAD");
+    put(repo, "libs/one.txt", "one\n");
+    git(repo, "add", "libs");
+    git(repo, "update-index", "--add", "--cacheinfo", `160000,${commit},libs/sub`);
+    git(repo, "commit", "-qm", "a submodule");
+    mkdirSync(join(repo, "libs", "sub", "deep"), { recursive: true });
+  }
+  const REPLACED: Array<[string, (copy: string) => void]> = [
+    [
+      "a file in its place",
+      (copy) => {
+        rmSync(join(copy, "libs", "sub"), { recursive: true });
+        put(copy, "libs/sub", "a file\n");
+      },
+    ],
+    [
+      "a file in place of the folder around it",
+      (copy) => {
+        rmSync(join(copy, "libs"), { recursive: true });
+        put(copy, "libs", "a file\n");
+      },
+    ],
+    ...(onWindows
+      ? []
+      : ([
+          [
+            "a link in its place",
+            (copy) => {
+              rmSync(join(copy, "libs", "sub"), { recursive: true });
+              symlinkSync("one.txt", join(copy, "libs", "sub"));
+            },
+          ],
+        ] satisfies Array<[string, (copy: string) => void]>)),
+  ];
+  const replacements = REPLACED.flatMap(([what, replace]) =>
+    BASES.map(([base, moveBase]) => [what, base, replace, moveBase] as const),
+  );
+
+  it.each(replacements)(
+    "is left alone in a submodule's folder when the worker made %s, with the base branch %s",
+    async (_what, _base, replace, moveBase) => {
+      const { repo, manager } = await makeRig();
+      plantSubmodule(repo);
+      put(repo, "libs/sub/.env", "KEY=the only copy\n");
+      put(repo, "libs/sub/deep/draft.txt", "draft\n");
+      expect(git(repo, "status", "--porcelain")).toBe("");
+      const mgr = manager();
+      const wt = await mgr.createWorktree({ missionId: "sub", repoPath: repo });
+      replace(wt.worktreePath);
+      put(wt.worktreePath, "work.txt", "work\n");
+      moveBase(repo);
+      const before = { files: contentOf(repo), head: git(repo, "rev-parse", "HEAD") };
+      expect(await approveAndMerge(mgr, "sub")).toMatchObject({
+        merged: false,
+        blockedBy: "owner_files_in_the_way",
+        reason: expect.stringContaining("libs/sub/.env, libs/sub/deep/draft.txt") as unknown,
+      });
+      expect({ files: contentOf(repo), head: git(repo, "rev-parse", "HEAD") }).toEqual(before);
+
+      rmSync(join(repo, "libs", "sub", ".env"));
+      rmSync(join(repo, "libs", "sub", "deep", "draft.txt"));
+      expect(await approveAndMerge(mgr, "sub")).toMatchObject({ merged: true });
+      expect(existsSync(join(repo, "work.txt"))).toBe(true);
+      expect(git(repo, "status", "--porcelain")).toBe("");
+    },
+    testLimit(40_000),
+  );
+
+  it.each(REPLACED)(
+    "is left alone when it came into a submodule's folder at the last moment: %s",
+    async (_what, replace) => {
+      const { repo, manager } = await makeRig();
+      plantSubmodule(repo);
+      let looks = 0;
+      let when = "";
+      const lost: unknown[] = [];
+      const mgr = manager(
+        hookedGit((stage, args, cwd) => {
+          if (stage !== "before" || cwd !== repo) return;
+          if (args.includes("--symbolic-full-name")) looks += 1;
+          const isNow = when === "after the check" ? looks === 2 : args.includes("--ff-only");
+          if (!isNow) return;
+          looks = 0;
+          try {
+            put(repo, "libs/sub/.env", "KEY=the only copy\n");
+          } catch (error) {
+            // The program that writes it is told so, and nothing is lost without a word.
+            lost.push(error);
+          }
+        }),
+      );
+      const wt = await mgr.createWorktree({ missionId: "late", repoPath: repo });
+      replace(wt.worktreePath);
+      const before = contentOf(repo);
+      looks = 0;
+      when = "after the check";
+      expect(await approveAndMerge(mgr, "late")).toMatchObject({
+        blockedBy: "owner_files_in_the_way",
+        reason: expect.stringContaining("libs/sub/.env") as unknown,
+      });
+      expect(contentOf(repo)).toEqual({ ...before, "libs/sub/.env": "KEY=the only copy\n" });
+      expect(lost).toEqual([]);
+
+      rmSync(join(repo, "libs", "sub", ".env"));
+      when = "as git starts";
+      expect(await approveAndMerge(mgr, "late")).toMatchObject({ merged: true });
+      expect(lost).toHaveLength(1);
+      expect(git(repo, "status", "--porcelain")).toBe("");
+    },
+    testLimit(40_000),
+  );
+
+  it("gives a submodule's empty folder back when git does not merge after all", async () => {
+    const { repo, manager } = await makeRig();
+    plantSubmodule(repo);
+    const mgr = manager((args, options) =>
+      args.includes("--ff-only")
+        ? Promise.reject(new Error("fatal: Unable to create '.git/index.lock': File exists."))
+        : runGit(args, options),
+    );
+    const wt = await mgr.createWorktree({ missionId: "back", repoPath: repo });
+    rmSync(join(wt.worktreePath, "libs", "sub"), { recursive: true });
+    put(wt.worktreePath, "libs/sub", "a file\n");
+    const before = contentOf(repo);
+    expect(await approveAndMerge(mgr, "back")).toMatchObject({ blockedBy: "git_error" });
+    expect(contentOf(repo)).toEqual(before);
+    expect(git(repo, "status", "--porcelain")).toBe("");
+  }, testLimit(30_000));
+
   it("is not touched by a second worker after a first one was merged", async () => {
     const { repo, manager } = await makeRig();
     put(repo, ".gitignore", "local.settings.json\n");
@@ -260,6 +391,28 @@ describe("a file of the owner's where a merge would write", () => {
       "src/b.txt": "b\n",
       "old/now/a-folder.txt": "folder\n",
       lib: "now a file\n",
+    });
+    expect(git(repo, "status", "--porcelain")).toBe("");
+  }, testLimit(30_000));
+
+  it.skipIf(onWindows)("does not stop a merge that makes a real folder of a link to one", async () => {
+    const { repo, manager } = await makeRig();
+    put(repo, "real/x.txt", "x\n");
+    put(repo, "real/deep/y.txt", "y\n");
+    symlinkSync("real", join(repo, "data"));
+    commitAll(repo, "a link");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "link", repoPath: repo });
+    rmSync(join(wt.worktreePath, "data"));
+    put(wt.worktreePath, "data/x.txt", "a copy\n");
+    put(wt.worktreePath, "data/deep/y.txt", "a copy\n");
+    expect(await approveAndMerge(mgr, "link")).toMatchObject({ merged: true });
+    // What the link led to is as it was.
+    expect(contentOf(repo)).toMatchObject({
+      "real/x.txt": "x\n",
+      "real/deep/y.txt": "y\n",
+      "data/x.txt": "a copy\n",
+      "data/deep/y.txt": "a copy\n",
     });
     expect(git(repo, "status", "--porcelain")).toBe("");
   }, testLimit(30_000));
@@ -391,9 +544,15 @@ describe("something that happens in the owner's folder during a merge", () => {
 });
 
 describe("ownersFilesInTheWay", () => {
-  const change = (status: string, path: string, newMode = "100644"): ChangedEntry => ({
+  const change = (
+    status: string,
+    path: string,
+    newMode = "100644",
+    oldMode = "100644",
+  ): ChangedEntry => ({
     status,
-    path,
+    path: gitPath(path),
+    oldMode: status === "A" ? "000000" : oldMode,
     newMode: status === "D" ? "000000" : newMode,
     newObject: "0".repeat(40),
   });
@@ -436,6 +595,19 @@ describe("ownersFilesInTheWay", () => {
         await ownersFilesInTheWay(repo, [change("D", "notes.md"), change("A", "NOTES.md")]),
       ).toEqual(["NOTES.md"]);
     }
+  });
+
+  it("names what is in the folder of a submodule, of which git has no more than a number", async () => {
+    const { repo } = await makeRig();
+    put(repo, "sub/.env", "KEY=1\n");
+    put(repo, "sub/.git/config", "[core]\n");
+    expect(await ownersFilesInTheWay(repo, [change("T", "sub", "100644", "160000")])).toEqual([
+      "sub/.env",
+      "sub/.git",
+    ]);
+    // Its new commit goes nowhere near them, and git leaves the folder when it is taken out.
+    expect(await ownersFilesInTheWay(repo, [change("M", "sub", "160000", "160000")])).toEqual([]);
+    expect(await ownersFilesInTheWay(repo, [change("D", "sub", "", "160000")])).toEqual([]);
   });
 
   it.skipIf(onWindows)("does not take a folder it may not read for an empty one", async () => {
