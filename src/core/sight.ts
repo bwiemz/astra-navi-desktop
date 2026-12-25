@@ -105,6 +105,7 @@ import type {
   CoWorkingWindowCaptureTarget,
   CoWorkingWindowMeta,
   Described,
+  CloseUp,
   ReadPictureOptions,
   Seen,
   SightCaptureHost,
@@ -1348,6 +1349,8 @@ export class Sight {
       windowTitle?: string;
       desktop?: { width: number; height: number; originX?: number; originY?: number };
       maskRects?: readonly { x: number; y: number; width: number; height: number }[];
+      /** Strips of the desktop to be read letter by letter, for `Seen.closeUpWords`. */
+      closeUps?: readonly CloseUp[];
     },
   ): Promise<Seen> {
     return sightLookAtScreen(this.visionHost(), signal, options);
@@ -1361,6 +1364,8 @@ export class Sight {
     excludeRects?: readonly { x: number; y: number; width: number; height: number }[];
     /** Private or excluded windows overlapping this window (in window-local layout units): blacked out before OCR/vision. */
     maskRects?: readonly { x: number; y: number; width: number; height: number }[];
+    /** Strips of the desktop to be read letter by letter, for `Seen.closeUpWords`. */
+    closeUps?: readonly CloseUp[];
     question?: string;
     signal?: AbortSignal;
   }): Promise<SomSeen> {

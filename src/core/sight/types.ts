@@ -63,6 +63,8 @@ export interface Seen {
    * belongs to: never handed to the model.
    */
   words?: readonly SeenWord[];
+  /** The same for the strips given as `ReadPictureOptions.closeUps`, read once more for themselves. */
+  closeUpWords?: readonly SeenWord[];
   /** Which local visual describer produced `description`. */
   visionEngine?: "llama-mmproj" | "florence-2";
   /**
@@ -607,6 +609,18 @@ export interface ReadPictureOptions {
   windowTitle?: string;
   /** The desktop the picture shows, when it is one: `Seen.words` is given in its units. */
   desktop?: { width: number; height: number; originX?: number; originY?: number };
+  /** Strips of that desktop in which every letter counts, as in the address of a browser. */
+  closeUps?: readonly CloseUp[];
+}
+
+/** A strip of the desktop, in its own units, to be read letter by letter. */
+export interface CloseUp {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** `WindowDetail.dpiScale` of the window it belongs to. */
+  dpiScale?: number;
 }
 
 /** Host interface delegated by `Sight` to `sightVision.ts`. */
