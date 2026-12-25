@@ -2845,22 +2845,17 @@ body:has(:is(.framing-popover, .emote-popover):not([hidden])) .mini-toolbar {
   background: var(--glass);
   color: var(--text);
   font-family: var(--font-display);
-  font-size: var(--t-small);
+  /* Two lines of it are 40px, and fit between her ring and the edge of her window. */
+  font-size: min(var(--t-small), 16px);
   font-weight: 600;
   box-shadow: var(--lift-small);
   pointer-events: auto;
 }
 
-/* There is no more room between the two buttons, nor for two lines below her ring: with large text
-   its words grow less. */
-:root[data-text="130"] .status-pill {
-  font-size: calc(var(--t-small) * 0.94);
-}
-
+/* There is no more room between the two buttons. */
 :root[data-text="150"] .status-pill {
   gap: 6px;
   padding: 0 8px;
-  font-size: calc(var(--t-small) * 0.82);
 }
 
 /* The word and its Stop together: "Paused, listening" is the longest that must be read in full. */

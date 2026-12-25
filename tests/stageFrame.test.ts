@@ -72,7 +72,8 @@ describe("where she stands on her stage", () => {
     };
     const ring = px(".grip", "bottom");
     expect(ring + px(".grip", "height") / 2).toBe(STAGE_FRAME.feet);
-    // It grows from its middle: two lines of its words are 40px at every text size.
+    // It grows from its middle, to two lines of its words: 40px at most, whatever the text size.
+    expect(css).toMatch(/\n\.status-pill \{[^}]*font-size: min\(var\(--t-small\), 16px\);/);
     expect(css).toMatch(/\n\.status-pill \{[^}]*transform: translate\(-50%, 50%\);/);
     const middle = px(".status-pill", "bottom");
     expect(middle + 20).toBeLessThan(ring);
