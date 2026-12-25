@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { linkHost, renderMarkdown } from "../src/renderer/src/markdown.ts";
+import { sanitizeExternalOpenUrl } from "../src/main/windowSecurity.ts";
 
 /** A block of code as it is shown: what it is written in and Copy above it. */
 const codeBox = (label: string, code: string): string =>
@@ -369,6 +370,72 @@ describe("renderMarkdown", () => {
         '| <td onload="x"> | b |',
         "|---|---|",
         "| <script>x</script> | </td></table><img src=x onerror=y> |",
+  it("ends a web address in the words where the sentence goes on", () => {
+    const x = "https://a.example/x";
+    for (const text of [
+      `\u201C${x}\u201D`,
+      `\u201E${x}\u201C`,
+      `\u2018${x}\u2019 is it`,
+      `\u00AB${x}\u00BB`,
+      `${x}; then`,
+      `${x}\u2026`,
+      `${x}\u2014it is good`,
+      `${x} \u2013 ok`,
+      `${x}\u2013`,
+      `${x}\u3002\u6B21`,
+      `${x}\u3001\u6B21`,
+      `\uFF08${x}\uFF09`,
+      `\u300C${x}\u300D`,
+      `${x}\u061F`,
+      `**${x}**:`,
+    ]) {
+      const html = renderMarkdown(text);
+      expect(html, text).toContain(`data-href="${x}" title="${x}"`);
+      // Nothing of the sentence is lost.
+      expect(html.replace(/<[^>]*>/g, ""), text).toBe(text.replaceAll("*", ""));
+    }
+    // Marks that belong to an address, or to a name in it, stay.
+    for (const address of [
+      "https://a.example/?a=1;b=2",
+      "https://fr.example/L\u2019Avare",
+      "https://a.example/Bose\u2013Einstein",
+      "https://ja.example/\u30B8\u30E7\u30F3\u30FB\u30EC\u30CE\u30F3",
+    ]) {
+      expect(renderMarkdown(`at ${address}, now`), address).toContain(`data-href="${address}"`);
+    }
+    expect(renderMarkdown("https://a.example/?a=1& b")).toContain(
+      'data-href="https://a.example/?a=1&amp;" ',
+    );
+  });
+
+  it("offers a bare address just when the main process opens it", () => {
+    const opened: string[] = [];
+    for (const host of [
+      "a.example",
+      "localhost.example",
+      "local.example",
+      "router.lan",
+      "nas.LOCAL",
+      "x.internal",
+      "printer.home.arpa",
+      "pc.localdomain",
+      "my.localhost",
+      "\uFF46\uFF4F\uFF4F.local",
+      "metadata.google.internal",
+      "localhost",
+      "10.0.0.1",
+      "169.254.169.254",
+      "0x7f.1",
+      "me@a.example",
+    ]) {
+      const address = `https://${host}/x`;
+      const isOffered = renderMarkdown(`at ${address} now`).includes("<a ");
+      expect(isOffered, address).toBe(sanitizeExternalOpenUrl(address) !== null);
+      if (isOffered) opened.push(host);
+    }
+    expect(opened).toEqual(["a.example", "localhost.example", "local.example"]);
+  });
+
         "```</code></pre><img src=x>",
         "</code></pre><img src=x>",
         "```",
@@ -404,3 +471,5 @@ describe("renderMarkdown", () => {
     expect((used.user + used.system) / 1e6).toBeLessThan(3);
   });
 });
+      `\`\`\`\n${"a".repeat(100_000)} ${"-".repeat(100_000)}`,
+      `https://a.example/${";".repeat(50_000)}x${";&\u2019".repeat(20_000)}`,

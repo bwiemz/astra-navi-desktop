@@ -1,3 +1,5 @@
+import { isHomeHostname } from "../../shared/externalHosts.ts";
+
 /**
  * Just enough Markdown for her replies: paragraphs, headings, lists (inside each other, numbered,
  * with boxes to tick), tables, quotes, fenced code, bold, italics, inline code and links.
@@ -95,9 +97,16 @@ const CODE_SPAN = /(?<!`)(`{1,3})(?!`)([^\n]*?[^`\n])\1(?!`)/g;
 /** `[words](address "title")`, or a picture's `![words](address)`. An address may hold pairs of ( ). */
 const NAMED_LINK =
   /(!?)\[((?:[^[\]\n]|\[[^[\]\n]*\])*)\]\((https?:\/\/(?:[^\s()]|\([^\s()]*\))+)(?:\s+&quot;[^\n]{0,200}?&quot;)?\)/g;
-/** An address on its own, or in < >. Not the one of a named link that was refused above. */
+/**
+ * An address on its own, or in < >. Not the one of a named link that was refused above. It ends at
+ * a blank, a quotation mark, and any punctuation beyond ASCII (a curly quote, a long dash, the full
+ * stop of Chinese): an address has none of its own, but a sentence puts it right beside one. Those
+ * that names are written with, as "L’Avare" and "Bose–Einstein" are, are only left off its end.
+ */
 const BARE_LINK =
-  /(?<!\]\()(?<![\p{L}\p{N}])(&lt;)?(https?:\/\/(?:(?!&(?:lt|gt|quot|#39);)[^\s\uE000])+)(&gt;)?/gu;
+  /(?<!\]\()(?<![\p{L}\p{N}])(&lt;)?(https?:\/\/(?:(?!&(?:lt|gt|quot|#39);|(?![!-~’·・‐‑–])\p{P})[^\s\uE000])+)(&gt;)?/gu;
+/** What after an address belongs to the sentence, and not to the address. */
+const AFTER_ADDRESS = ".,:;!?*_~]’·・‐‑–";
 
 /** How much of an address found in running words is the address: not the full stop after it. */
 function addressLength(written: string): number {
@@ -106,7 +115,7 @@ function addressLength(written: string): number {
   for (; end > 0; end -= 1) {
     const last = written.charAt(end - 1);
     if (last === ")" && unopened > 0) unopened -= 1;
-    else if (!".,:!?*_~]".includes(last)) break;
+    else if (!AFTER_ADDRESS.includes(last) || written.endsWith("&amp;", end)) break;
   }
   return end;
 }
@@ -174,7 +183,8 @@ function renderInline(source: string): string {
     ) => {
       const url = written.slice(0, addressLength(written));
       // Not an address on this computer or in this home: the main process opens none of those.
-      const opens = /^[^@]+\.[a-z][a-z0-9-]+$/.test(writtenHost(url));
+      const opens =
+        /^[^@]+\.[a-z][a-z0-9-]+$/.test(writtenHost(url)) && !isHomeHostname(linkHost(url) ?? "");
       if (!opens || all.startsWith(MARK, at + whole.length)) return whole;
       if (url.replace(DRAWS_NOTHING, "") !== url) return whole;
       const link = linkHtml(url, url, lift);

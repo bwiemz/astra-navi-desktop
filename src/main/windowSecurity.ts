@@ -1,6 +1,7 @@
 import { isIP } from "node:net";
 import type { BrowserWindowConstructorOptions } from "electron";
 import { isPublicIp } from "../core/riskRules.ts";
+import { isHomeHostname } from "../shared/externalHosts.ts";
 
 export type NavigationPolicy =
   | { kind: "deny-all" }
@@ -111,21 +112,6 @@ export function attachNavigationGuards(
 }
 
 const MAX_EXTERNAL_OPEN_URL_CHARS = 8192;
-const BLOCKED_EXTERNAL_HOSTNAMES = new Set([
-  "localhost",
-  "ip6-localhost",
-  "ip6-loopback",
-  "metadata",
-  "metadata.google.internal",
-]);
-const BLOCKED_EXTERNAL_SUFFIXES = [
-  ".localhost",
-  ".local",
-  ".internal",
-  ".lan",
-  ".home.arpa",
-  ".localdomain",
-];
 
 function hasControlChars(text: string): boolean {
   for (let i = 0; i < text.length; i += 1) {
@@ -158,8 +144,7 @@ export function sanitizeExternalOpenUrl(raw: unknown): string | null {
 
   const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/(?<!\.)\.+$/, "").toLowerCase();
   if (!host) return null;
-  if (BLOCKED_EXTERNAL_HOSTNAMES.has(host)) return null;
-  if (BLOCKED_EXTERNAL_SUFFIXES.some((suffix) => host.endsWith(suffix))) return null;
+  if (isHomeHostname(host)) return null;
   if (host === "100.100.100.200" || host === "169.254.169.254") return null;
 
   if (isIP(host) !== 0 && !isPublicIp(host)) {
