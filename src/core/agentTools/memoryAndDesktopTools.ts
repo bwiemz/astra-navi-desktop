@@ -578,7 +578,8 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
           const rawFound = [
             ...new Set([...byMeaning, ...ownerByMeaning, ...byWords, ...ownerByWords]),
           ].slice(0, 8);
-          const queryForSupersede = `${input.query} ${host.currentOwnerMessage?.() ?? ""}`.trim();
+          // Two lines: her words for the search and his request are read as separate sentences.
+          const queryForSupersede = `${input.query}\n${host.currentOwnerMessage?.() ?? ""}`.trim();
           const found = filterSupersededMemories(
             rawFound.map((memory) => ({ memory })),
             host.memory.all(),
