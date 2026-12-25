@@ -401,6 +401,8 @@ describe("the everyday pages' own RPCs", () => {
       expect(page.entries.every((item) => item.undo === undefined)).toBe(true);
       expect(await call("activity.list", { limit: 50 })).toMatchObject({ more: false });
       expect(await rpc({})("activity.list")).toEqual({ ok: false, entries: [], more: false });
+      // What is still being written would keep the folder from being removed.
+      await log.flush();
     });
 
     it("offers undo only where a copy from before is kept, once, and does it", async () => {
