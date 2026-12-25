@@ -23,6 +23,7 @@ import { playTime } from "./gameWatch.ts";
 import type { OsContextEventBus } from "./osEventBus.ts";
 import type { VisualCaptureTarget } from "./riskRules.ts";
 import { toldInWords, type ToldInWords } from "./toldInWords.ts";
+import { listOfWords, takeOut, type WordsKept } from "./wordsKept.ts";
 import type { DetailItem } from "../shared/ipc.ts";
 
 export interface ProactiveDeliveryRecord {
@@ -461,6 +462,9 @@ export class Initiative {
   private heldEdits = 0;
   /** Goes up at every `forgetHeld`, so a drain that took its batch before one can tell. */
   private heldForgets = 0;
+  /** What is being told just now, and which of it was erased before it could be. */
+  private inHand: readonly Queued[] = [];
+  private readonly erasedInHand = new WeakSet<Queued>();
   /** How many `withHeld` calls are under way: only the outermost tells the listeners. */
   private heldDepth = 0;
 
@@ -1092,6 +1096,14 @@ export class Initiative {
     return last ? { ...last } : null;
   }
 
+  /** What she told him by herself of late, which is no part of a turn of his. */
+  readonly words: WordsKept = listOfWords<ProactiveDeliveryRecord>({
+    all: () => this.recentDeliveries,
+    words: ({ summary }) => [summary],
+    at: () => null,
+    remove: (gone) => takeOut(this.recentDeliveries, gone),
+  });
+
   /** Bounded history of recent proactive deliveries. */
   recentProactiveDeliveries(): readonly ProactiveDeliveryRecord[] {
     return this.recentDeliveries.map((entry) => ({ ...entry }));
@@ -1712,6 +1724,48 @@ export class Initiative {
     });
   }
 
+  /**
+   * As `forgetHeld`, for what `goes` says yes to, told nowhere yet: held for later, in the digest,
+   * or waiting for her to be free. A summary that tells several held things goes whole; those of
+   * them that stay are not told by it, so they are held no longer either.
+   */
+  dropHeld(goes: (words: readonly string[], heldAt?: string) => boolean): number {
+    return this.withHeld(() => {
+      const gone = (event: Queued): boolean =>
+        goes(
+          [event.text, event.plain ?? ""],
+          this.heldRecords.get(event.heldIds?.[0] ?? "")?.heldAt,
+        );
+      const untold = [...this.held.filter(gone), ...this.waiting.filter(gone)];
+      const digested =
+        this.arbiter?.dropHeld((item) => goes([item.text, item.plain], item.queuedAt)) ?? [];
+      const inHand = this.inHand.filter(gone);
+      for (const event of inHand) this.erasedInHand.add(event);
+      if (untold.length + digested.length + inHand.length === 0) return 0;
+      this.held.splice(
+        0,
+        this.held.length,
+        ...this.held.filter((event) => !untold.includes(event)),
+      );
+      this.waiting.splice(
+        0,
+        this.waiting.length,
+        ...this.waiting.filter((event) => !untold.includes(event)),
+      );
+      for (const event of untold) {
+        for (const key of keysOf(event)) this.lastRaised.delete(key);
+        for (const id of event.heldIds ?? []) this.heldRecords.delete(id);
+      }
+      for (const id of digested) {
+        for (const key of this.digestMarks.get(id)?.keys ?? []) this.lastRaised.delete(key);
+        this.digestMarks.delete(id);
+        this.heldRecords.delete(id);
+      }
+      this.heldEdits += 1;
+      return untold.length + digested.length + inHand.length;
+    });
+  }
+
   private refundTacticalSlot(event: Queued): void {
     if (event.tacticalBudgetTimestamp !== undefined) {
       const idx = this.recentTacticalDeliveries.lastIndexOf(event.tacticalBudgetTimestamp);
@@ -1743,11 +1797,13 @@ export class Initiative {
         await this.deps.whenFree();
         // Everything that piled up while waiting is told together, not one after another.
         const rawBatch = this.waiting.splice(0);
+        this.inHand = rawBatch;
         // A forget while this batch waits for the desk's reading takes its tellings of held things,
         // and, as in `forgetHeld`, lets go of their told-ledger keys: never told, they may come back.
         const forgetsAtTaking = this.heldForgets;
         const droppedAsForgotten = (event: Queued): boolean => {
-          if (this.heldForgets === forgetsAtTaking || !tellsHeldThings(event)) return false;
+          const forgotten = this.heldForgets !== forgetsAtTaking && tellsHeldThings(event);
+          if (!forgotten && !this.erasedInHand.has(event)) return false;
           for (const key of keysOf(event)) this.lastRaised.delete(key);
           return true;
         };

@@ -42,6 +42,7 @@ import {
   parseDota2GsiPayload,
   ValveGsiServer,
 } from "./tacticalOfficer/valveGsi.ts";
+import { listOfWords, takeOut, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Tactical Officer Controller: coordinates all opt-in, anti-cheat-safe game telemetry
@@ -84,6 +85,13 @@ export class TacticalOfficerController {
   private expiredCalloutsCount = 0;
   private calloutSeq = 0;
   private readonly recentCallouts: TacticalCalloutView[] = [];
+  /** What she called out of late, players' names in it. */
+  readonly words: WordsKept = listOfWords<TacticalCalloutView>({
+    all: () => this.recentCallouts,
+    words: ({ plain }) => [plain],
+    at: () => null,
+    remove: (gone) => takeOut(this.recentCallouts, gone),
+  });
   private readonly statusListeners = new Set<(status: TacticalOfficerStatus) => void>();
 
   constructor(options: TacticalOfficerOptions) {

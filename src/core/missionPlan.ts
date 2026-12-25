@@ -1,14 +1,16 @@
 import { randomBytes } from "node:crypto";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { nextCronTime, parseCron } from "./cron.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { extractMissionConstraints } from "./goalMissionDecomposer.ts";
 import {
+  SEALED_ARTIFACT_PREFIX,
   dropSealedArtifactsImpl,
   readStepArtifactImpl,
   sealPlainArtifactsImpl,
+  sealedArtifactName,
   writeStepArtifactsImpl,
 } from "./missionPlan/artifacts.ts";
 import {
@@ -44,8 +46,16 @@ import type {
   StepResult,
   StepVerdict,
 } from "./missionPlan/types.ts";
-import { SealedDocument } from "./sealedFile.ts";
+import { SealedDocument, isTransientSealedReadError } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import {
+  goes,
+  listOfWords,
+  readIfBusyBefore,
+  textsIn,
+  type Erased,
+  type WordsKept,
+} from "./wordsKept.ts";
 
 /**
  * Missions that outlast a conversation: a goal and a list of steps, written down after
@@ -115,6 +125,28 @@ export {
   unseenInCommand,
 } from "./missionPlan/planningAndViews.ts";
 
+/** What a mission is for, what it does and what came of it, in anyone's words. */
+function wordsOfMission(mission: DurableMission): (string | null)[] {
+  return [
+    mission.title,
+    mission.goal,
+    mission.note,
+    ...(mission.thread ?? []).map((entry) => entry.text),
+    ...mission.steps.flatMap((step) => [
+      step.title,
+      step.command,
+      step.output,
+      ...textsIn(step.toolCall?.args),
+      ...(step.artifacts ?? []).flatMap((artifact) => [artifact.name, artifact.preview]),
+      step.pendingRecovery?.failureReason ?? null,
+      step.pendingRecovery?.rationale ?? null,
+      step.pendingRecovery?.diff ?? null,
+      step.pendingRecovery?.proposed.command ?? null,
+      ...textsIn(step.pendingRecovery?.proposed.toolCall?.args),
+    ]),
+  ];
+}
+
 export class MissionBoard {
   private readonly deps: MissionDeps;
   private missions: DurableMission[] = [];
@@ -142,6 +174,8 @@ export class MissionBoard {
   private disposed = false;
   private loaded = false;
   private loadPromise: Promise<void> | null = null;
+  /** Missions that were erased and whose step outputs may still be on the disk. */
+  private readonly erasedMissions = new Set<string>();
 
   private readonly sealed: SealedDocument | null;
 
@@ -414,6 +448,83 @@ export class MissionBoard {
         this.deps.onSaved?.();
       });
     return this.saveChain;
+  }
+
+  private readonly missionWords = listOfWords<DurableMission>({
+    ready: async () => {
+      await this.ensureLoaded();
+      await readIfBusyBefore(this.sealed, () => this.loadFromDisk());
+    },
+    all: () => this.missions,
+    words: wordsOfMission,
+    tools: (mission) => mission.steps.flatMap((step) => step.toolCall?.tool ?? []),
+    at: (mission) => mission.createdAt,
+    remove: (gone) => {
+      for (const { id } of gone) {
+        this.halt(id);
+        this.erasedMissions.add(id);
+      }
+      this.missions = this.missions.filter((mission) => !gone.has(mission));
+      if ([...gone].some((mission) => mission.pinnedToDevices)) this.notifyPinned();
+    },
+    save: () => this.save(),
+    document: () => this.sealed,
+  });
+
+  /** The missions, and what their steps printed, which is kept in files of its own. */
+  readonly words: WordsKept = {
+    find: async (erased) => {
+      const found = await this.missionWords.find(erased);
+      const { printed } = await this.artifactsHolding(erased);
+      return [...found, ...printed.map(({ text }) => text)];
+    },
+    drop: async (erased) => {
+      const { dropped, unopened = 0 } = await this.missionWords.drop(erased);
+      const { printed, unread } = await this.artifactsHolding(erased);
+      for (const { path } of printed) await rm(path, { force: true });
+      for (const id of this.erasedMissions) {
+        await (this.deps.encryptedStore
+          ? this.dropSealedArtifacts(this.deps.encryptedStore, id)
+          : rm(join(this.artifactsDir(), id), { recursive: true, force: true }));
+        this.erasedMissions.delete(id);
+      }
+      // A step names what it printed by its file: one that is gone is not named any more.
+      const gone = new Set(printed.map(({ name }) => name));
+      for (const mission of this.missions) {
+        for (const step of mission.steps) {
+          if (!step.artifacts) continue;
+          step.artifacts = step.artifacts.filter(
+            ({ file }) => !gone.has(sealedArtifactName(mission.id, file)),
+          );
+        }
+      }
+      if (gone.size > 0) await this.save();
+      const damaged = unopened + unread;
+      return { dropped: dropped + gone.size, ...(damaged > 0 ? { unopened: damaged } : {}) };
+    },
+  };
+
+  /** The sealed step outputs that hold it, and how many do not open. */
+  private async artifactsHolding(
+    erased: Erased,
+  ): Promise<{ printed: { name: string; path: string; text: string }[]; unread: number }> {
+    const enc = this.deps.encryptedStore;
+    const printed: { name: string; path: string; text: string }[] = [];
+    let unread = 0;
+    if (!enc) return { printed, unread };
+    await Promise.allSettled([...this.pendingArtifacts, ...this.pendingCleanups]);
+    for (const name of await readdir(enc.dataDir)) {
+      if (!name.startsWith(SEALED_ARTIFACT_PREFIX) || !name.endsWith(".enc")) continue;
+      const path = join(enc.dataDir, name);
+      try {
+        const text = (await enc.readEncrypted(name)).toString("utf8");
+        if (goes(erased, [text], (await stat(path)).mtimeMs)) printed.push({ name, path, text });
+      } catch (error) {
+        if (isTransientSealedReadError(error)) throw error;
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") unread += 1;
+      }
+    }
+    return { printed, unread };
   }
 
   /** Resolves once everything changed so far has been written down. */

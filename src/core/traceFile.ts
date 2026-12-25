@@ -1,6 +1,7 @@
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedLog } from "./sealedFile.ts";
-import type { TurnTrace } from "./trace.ts";
+import { traceTools, traceWords, type TurnTrace } from "./trace.ts";
+import { logOfWords, type WordsKept } from "./wordsKept.ts";
 
 /**
  * The records of her replies, kept on disk when the user has asked for that: one JSON
@@ -58,4 +59,10 @@ export class TraceFile {
   whenWritten(): Promise<void> {
     return this.log.whenWritten();
   }
+
+  readonly words: WordsKept = logOfWords<TurnTrace>(() => this.log, {
+    words: traceWords,
+    tools: traceTools,
+    at: (trace) => trace.at,
+  });
 }

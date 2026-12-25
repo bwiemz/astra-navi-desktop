@@ -19,6 +19,7 @@ import {
 } from "./privacyDefaults.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { windowsSystemProgram } from "./windowsPrograms.ts";
+import { allWords, listOfWords, takeOut, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Companion Senses: unified phone notification intake, Do-Not-Disturb / Game Mode
@@ -107,6 +108,12 @@ export interface PhoneNotificationRecord {
   queuedDuringDnd: boolean;
   read: boolean;
 }
+
+const wordsOfNotification = ({ app, title, text }: PhoneNotificationRecord): string[] => [
+  app,
+  title,
+  text,
+];
 
 export interface DndSnapshot {
   dndActive: boolean;
@@ -929,6 +936,31 @@ export class CompanionSenses {
       this.delivered.splice(0, this.delivered.length - MAX_DELIVERED);
     }
   }
+
+  /** His phone's notifications, those still held for him too, and what she greeted him back with. */
+  readonly words: WordsKept = allWords(
+    ...[this.queued, this.delivered].map((list) =>
+      listOfWords<PhoneNotificationRecord>({
+        all: () => list,
+        words: wordsOfNotification,
+        at: ({ receivedAt }) => receivedAt,
+        remove: (gone) => takeOut(list, gone),
+      }),
+    ),
+    listOfWords<WelcomeBackBriefing>({
+      all: () => (this.lastWelcomeBack ? [this.lastWelcomeBack] : []),
+      words: ({ summary, eventPrompt, notifications, completedMissions }) => [
+        summary,
+        eventPrompt,
+        ...notifications.flatMap(wordsOfNotification),
+        ...completedMissions,
+      ],
+      at: ({ at }) => at,
+      remove: () => {
+        this.lastWelcomeBack = null;
+      },
+    }),
+  );
 
   queuedNotifications(): PhoneNotificationRecord[] {
     return this.queued.map((entry) => ({ ...entry }));

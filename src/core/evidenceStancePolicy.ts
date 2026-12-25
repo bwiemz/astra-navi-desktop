@@ -7,8 +7,9 @@ import {
 import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { TracedCall } from "./trace.ts";
-import { TurnEvidenceLedger } from "./turnEvidenceLedger.ts";
+import { TurnEvidenceLedger, type TurnEvidenceEntry } from "./turnEvidenceLedger.ts";
 import { withoutUnseen } from "./unseen.ts";
+import { listOfWords, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Phase v5.2 Track 1 — Astra's Evidence-Anchored Stance Policy & AI Chaperone Safety Guard.
@@ -574,6 +575,7 @@ export interface NonReceiptPriorStance {
   readonly assistantReply: string;
   readonly polarity: "recommend_against" | "recommend_for" | "factual" | "neutral";
   readonly topicTokens: readonly string[];
+  readonly recordedAtMs?: number;
 }
 
 export interface NonReceiptStanceEvaluation {
@@ -1178,6 +1180,7 @@ export class EvidenceAnchoredStanceController {
       assistantReply: cleanReply.slice(0, 1_200),
       polarity: inferReplyPolarity(cleanReply),
       topicTokens: extractTopicTokensForStance(`${userPrompt} ${cleanReply}`),
+      recordedAtMs: this.nowMs(),
     });
     if (this.recentStances.length > 16) {
       this.recentStances.shift();
@@ -1308,6 +1311,30 @@ export class EvidenceAnchoredStanceController {
     this.turnLedger.clear();
     this.recentStances.length = 0;
   }
+
+  /** What was said and answered of late, and what she found to be so. */
+  readonly words: WordsKept = listOfWords<
+    NonReceiptPriorStance | EvidenceAnchor | TurnEvidenceEntry
+  >({
+    all: () => [...this.recentStances, ...this.anchors.values(), ...this.turnLedger.listAll()],
+    words: (kept) => {
+      if ("userPrompt" in kept) return [kept.userPrompt, kept.assistantReply];
+      if ("anchorId" in kept) return [kept.claimKey, kept.stanceSummary, kept.canonicalValue];
+      return [kept.artifactPath, kept.excerpt, ...textsIn(kept.keyValues)];
+    },
+    at: (kept) => ("entryId" in kept ? kept.verifiedAtIso : kept.recordedAtMs),
+    remove: (gone) => {
+      this.recentStances.splice(
+        0,
+        this.recentStances.length,
+        ...this.recentStances.filter((stance) => !gone.has(stance)),
+      );
+      for (const [key, anchor] of this.anchors) if (gone.has(anchor)) this.anchors.delete(key);
+      const order = this.anchorOrder.filter((key) => this.anchors.has(key));
+      this.anchorOrder.splice(0, this.anchorOrder.length, ...order);
+      this.turnLedger.drop((entry) => gone.has(entry));
+    },
+  });
 
   /**
    * Evaluates a candidate reply against active evidence anchors under user pushback or new

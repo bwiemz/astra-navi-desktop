@@ -131,6 +131,7 @@ import {
   normalizePositivePixelRect,
   validateCaptureProviderMetadata as validateCaptureProviderMetadataImpl,
 } from "./sight/windowCapture.ts";
+import { listOfWords, takeOut, textsIn, type WordsKept } from "./wordsKept.ts";
 
 export {
   DEFAULT_SAFE_WINDOW_ALLOWLIST,
@@ -894,6 +895,8 @@ export class Sight {
   private lastAuthoritativeWindowDetail: WindowDetail | null = null;
   private authoritativeWindowSeq = 0;
   private coWorkingController: CoWorkingSessionController | null = null;
+  /** The newest things seen in the co-working session, for the page that shows them. */
+  readonly coWorkingSeen: CoWorkingObservation[] = [];
   private visualTaint: VisualTaintState = {
     tainted: false,
     trippedAtMs: null,
@@ -1008,6 +1011,19 @@ export class Sight {
       },
     });
   }
+
+  readonly words: WordsKept = listOfWords<CoWorkingObservation>({
+    all: () => this.coWorkingSeen,
+    words: ({ app, title, text, controls = [], externalEvent }) => [
+      app,
+      title,
+      text,
+      ...controls.flatMap(({ name, value }) => [name, value]),
+      ...textsIn(externalEvent),
+    ],
+    at: ({ atMs }) => atMs,
+    remove: (gone) => takeOut(this.coWorkingSeen, gone),
+  });
 
   /** Lazily initializes and returns the primary `CoWorkingSessionController` on this `Sight`. */
   getCoWorkingController(

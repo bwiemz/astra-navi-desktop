@@ -112,6 +112,8 @@ import type { PolicyContext } from "../core/permissions.ts";
 import type { PeerStateSyncEngine } from "../core/peerSync.ts";
 import type { IdeBridgeRedactionConfig, IdeBridgeServer } from "../core/ideBridge.ts";
 import type { OpenLoopTracker } from "../core/openLoops.ts";
+import { PlaceEraser } from "../core/erasurePlaces.ts";
+import { daemonWordStores } from "./runtime/wordStores.ts";
 import type { OsContextEventBus } from "../core/osEventBus.ts";
 import type { PracticeRuns } from "../core/practiceRun.ts";
 import type { PluginSandbox } from "../core/pluginSandbox.ts";
@@ -134,6 +136,7 @@ import type { XdgDesktopPortalAdapter } from "../core/platform/xdgPortal.ts";
 import type { ProviderAdapter } from "../core/providers/index.ts";
 import { getLastMixedRestoreWarning, type ProfileRestoreMixedStateWarning } from "../core/profileBackup.ts";
 import type { Reach } from "../core/reach.ts";
+import type { SemanticCommandCache } from "../core/semanticCache.ts";
 import { type AccessibilitySwitch } from "../core/accessibilitySwitch.ts";
 import type { Recall } from "../core/recall.ts";
 import type { ReminderStore } from "../core/reminders.ts";
@@ -379,6 +382,7 @@ export class AstraDaemon {
   private openLoops: OpenLoopTracker | null = null;
   private dailyRituals: DailyRitualsManager | null = null;
   private stories: Stories | null = null;
+  private semanticCache: SemanticCommandCache | null = null;
   private ritualsTimer: NodeJS.Timeout | null = null;
   private ideBridgeServer: IdeBridgeServer | null = null;
   private ideBridgeRedaction: IdeBridgeRedactionConfig | null = null;
@@ -523,6 +527,8 @@ export class AstraDaemon {
   readonly awayTraces = new TraceKeeper(20);
   private readonly traceFile: TraceFile;
   private readonly trainingSink: TrainingSink;
+  /** Takes what is erased or forgotten out of every place that keeps words (`shared/wordPlaces.ts`). */
+  readonly wordPlaces: PlaceEraser;
   private readonly pluginLifecycle: PluginLifecycleController;
   private readonly agencyMission: AgencyMissionController;
   private readonly cloudCascade: CloudCascadeController;
@@ -550,6 +556,13 @@ export class AstraDaemon {
     this.config = options.config ?? new ConfigStore(configFile(this.dataPath));
     this.uiBridge = options.uiBridge ?? {};
     this.traceFile = new TraceFile(tracesFile(this.dataPath));
+    this.wordPlaces = new PlaceEraser({
+      dataDir: this.dataPath,
+      stores: () => daemonWordStores(this as unknown as DaemonRuntimeHost),
+      encryptedStore: () => this.encryptedStore,
+      herStore: () => this.store,
+      warn: (message, error) => console.warn(`[daemon] ${message}:`, error),
+    });
     this.trainingSink = new TrainingSink({
       pairsFile: trainingPairsFile(this.dataPath),
       sftFile: distilledSftFile(this.dataPath),

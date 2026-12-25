@@ -1,3 +1,5 @@
+import { KEPT_PLACES, WORD_PLACES, type WordPlace } from "./wordPlaces.ts";
+
 /**
  * Pure, dependency-free summary builder for cryptographic erasure receipts so UI
  * status lines and receipts report ONLY surfaces that actually executed.
@@ -10,9 +12,28 @@ export interface ErasureSurfaceEntryLike {
   readonly uncheckedCopies?: number;
 }
 
+/** What the places of `shared/wordPlaces.ts` came to, by their ids. */
+export interface WordPlacesReportLike {
+  readonly places: readonly {
+    readonly place: string;
+    readonly purgedCount: number;
+    readonly busy?: boolean;
+    readonly uncheckedCopies?: number;
+  }[];
+  readonly kept: readonly string[];
+}
+
 export type ErasureSurfacesMapLike = Readonly<
-  Record<string, ErasureSurfaceEntryLike | undefined>
+  Record<string, (ErasureSurfaceEntryLike & Partial<WordPlacesReportLike>) | undefined>
 >;
+
+const wordPlaces: Readonly<Record<string, WordPlace>> = WORD_PLACES;
+const keptPlaces: Readonly<Record<string, WordPlace & { why: string }>> = KEPT_PLACES;
+
+/** The name of a place of `WORD_PLACES`, as he would say it. */
+export function wordPlaceName(place: string): string {
+  return wordPlaces[place]?.name ?? place;
+}
 
 export interface ErasureReceiptLike {
   readonly receiptId: string;
@@ -66,7 +87,7 @@ export function summarizeExecutedErasureSurfaces(
   }
   const executedSurfaces: string[] = [];
   const skippedSurfaces: string[] = [];
-  const knownKeys = new Set<string>();
+  const knownKeys = new Set<string>(["wordPlaces"]);
 
   for (const [key, label] of SURFACE_LABELS) {
     knownKeys.add(key);
@@ -90,6 +111,10 @@ export function summarizeExecutedErasureSurfaces(
     }
   }
 
+  for (const { place, purgedCount } of surfaces.wordPlaces?.places ?? []) {
+    if (purgedCount > 0) executedSurfaces.push(wordPlaceName(place));
+  }
+
   for (const [key, entry] of Object.entries(surfaces)) {
     if (knownKeys.has(key) || !entry) continue;
     if (entry.executed === true) executedSurfaces.push(key);
@@ -108,21 +133,62 @@ export function summarizeExecutedErasureSurfaces(
  * are none. Erasing again does not help there.
  */
 export function describeUncheckedCopies(surfaces: ErasureSurfacesMapLike): string | null {
-  const where: string[] = [];
-  let count = 0;
-  for (const [key, label] of SURFACE_LABELS) {
-    const unchecked = surfaces[key]?.uncheckedCopies ?? 0;
-    if (unchecked === 0) continue;
-    count += unchecked;
-    where.push(label);
+  const fromTalk: [string, number][] = SURFACE_LABELS.map(([key, label]) => [
+    label,
+    surfaces[key]?.uncheckedCopies ?? 0,
+  ]);
+  const others: [string, number][] = [];
+  for (const { place, uncheckedCopies = 0 } of surfaces.wordPlaces?.places ?? []) {
+    const list = wordPlaces[place]?.fromTalk ? fromTalk : others;
+    list.push([wordPlaceName(place).replace(/^the /, ""), uncheckedCopies]);
   }
-  if (count === 0) return null;
-  const found =
-    count === 1
-      ? `A damaged copy of the ${where.join()} does`
-      : `${count} damaged copies (${where.join(", ")}) do`;
-  return `${found} not open and could not be checked. "Forget all past conversations" deletes ${count === 1 ? "it" : "them"}.`;
+  const told = [
+    damagedCopies(fromTalk, (it) => `"Forget all past conversations" deletes ${it}.`),
+    damagedCopies(
+      others,
+      (it) =>
+        `The files, whose names hold ".unopened-", are in her data folder: delete ${it} there.`,
+    ),
+  ].filter((text) => text !== null);
+  return told.length > 0 ? told.join(" ") : null;
 }
+
+function damagedCopies(
+  places: readonly [string, number][],
+  whatHelps: (it: string) => string,
+): string | null {
+  const where = places.filter(([, unchecked]) => unchecked > 0);
+  const count = where.reduce((sum, [, unchecked]) => sum + unchecked, 0);
+  if (count === 0) return null;
+  const labels = where.map(([label]) => label).join(", ");
+  const found =
+    count === 1 ? `A damaged copy of the ${labels} does` : `${count} damaged copies (${labels}) do`;
+  return `${found} not open and could not be checked. ${whatHelps(count === 1 ? "it" : "them")}`;
+}
+
+/** Names what mentions it and was left alone on purpose, and why; null when nothing does. */
+export function describeKeptPlaces(kept: readonly string[]): string | null {
+  const named = kept.flatMap((id) => keptPlaces[id] ?? []);
+  if (named.length === 0) return null;
+  return `Left alone on purpose, though they mention it: ${named
+    .map(({ name, why }) => `${name} (${why})`)
+    .join("; ")}.`;
+}
+
+/** What the preview counted in the places of `WORD_PLACES`: "2 in reminders, 1 in timers". */
+export function describeWordPlaceCounts(
+  counts: Readonly<Record<string, number | undefined>> = {},
+): string[] {
+  return Object.entries(counts).flatMap(([place, count]) =>
+    count ? [`${count} in ${wordPlaceName(place)}`] : [],
+  );
+}
+
+/** What an erase by words looks for, and where it does not look. */
+export const WHAT_AN_ERASE_LOOKS_FOR =
+  "She looks for exactly these words, in any letter case, also where they are joined to others by signs (marten.holt, Marten_Holt) or run together in a script without spaces. " +
+  "Other forms of a name (an ending, a nickname, another spelling) are not found: erase each of them as well. " +
+  "Your own files, their undo copies and backups you saved yourself are not looked through.";
 
 /** Formats an honest project-erasure status line naming only surfaces that actually ran. */
 export function formatProjectErasureSummary(

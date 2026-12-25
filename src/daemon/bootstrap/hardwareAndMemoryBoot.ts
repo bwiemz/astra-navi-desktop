@@ -297,6 +297,7 @@ export interface BootCompanionMemoryStoresResult {
   openLoops: OpenLoopTracker;
   dailyRituals: DailyRitualsManager;
   stories: Stories;
+  semanticCache: SemanticCommandCache;
   embedder: LocalEmbedder;
   recall: Recall;
   learner: Learner;
@@ -434,6 +435,7 @@ export async function bootCompanionMemoryStores(
     openLoops,
     dailyRituals,
     stories,
+    semanticCache,
     embedder,
     recall,
     learner,

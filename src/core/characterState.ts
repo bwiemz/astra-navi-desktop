@@ -2,6 +2,7 @@ import type { Mood } from "../shared/ipc.ts";
 import type { PostureHint } from "./multimodal.ts";
 import type { VerifiedToolReceipt } from "./runtimeTruth/types.ts";
 import type { TracedCall } from "./trace.ts";
+import { listOfWords, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Authoritative Character Behavior State Machine & Verified-Outcome Honesty Engine.
@@ -1467,6 +1468,21 @@ export class CharacterStateMachine {
       this.listeners.delete(listener);
     };
   }
+
+  /** Her caption and what she last finished. Once it goes she is shown idle, saying nothing. */
+  readonly words: WordsKept = listOfWords<CharacterStateFrame>({
+    all: () => [this.current],
+    // Idle, only the detail is anyone's: the caption is the app's own.
+    words: ({ state, caption, outcomeSummary }) => [
+      state === "idle" ? null : caption.text,
+      caption.detail,
+      ...textsIn(outcomeSummary),
+    ],
+    at: ({ updatedAt }) => updatedAt,
+    remove: () => {
+      this.dispatch({ type: "idle" });
+    },
+  });
 
   setAvatarVisible(visible: boolean): CharacterStateFrame {
     return this.dispatch({ type: "avatar_visibility_changed", avatarVisible: visible });

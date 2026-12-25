@@ -24,6 +24,7 @@ import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince
 import type { HerStore } from "./store.ts";
 import { firstCharacters, hasUnseen, withoutUnseen } from "./unseen.ts";
 import { isReadOnlyCommand } from "./shell.ts";
+import { listOfWords, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Standing orders: "keep an eye on the render folder and tell me when it has 240
@@ -974,6 +975,17 @@ export class StandingOrders {
       this.looking.delete(id);
     }
   }
+
+  readonly words: WordsKept = listOfWords<StandingOrder>({
+    ready: () => this.ensureLoaded(),
+    all: () => this.orders,
+    words: (order) => [order.title, order.value, order.baseline, ...textsIn(order.check)],
+    at: (order) => order.createdAt,
+    remove: (gone) => {
+      this.orders = this.orders.filter((order) => !gone.has(order));
+    },
+    save: () => this.save(),
+  });
 
   private save(): Promise<void> {
     if (this.deps.store) {

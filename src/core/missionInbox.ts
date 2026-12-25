@@ -31,6 +31,7 @@ import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { SnapshotUndoManager, UndoResult } from "./snapshotUndo.ts";
 import { scrubCredentialTokens } from "./supportBundle.ts";
+import { listOfWords, readIfBusyBefore, textsIn, type WordsKept } from "./wordsKept.ts";
 
 export {
   MAX_HYBRID_RECOVERY_ATTEMPTS,
@@ -550,6 +551,43 @@ export class MissionInboxStore {
       });
     return this.writeChain;
   }
+
+  readonly words: WordsKept = listOfWords<MissionInboxItem | HybridRecoveryProposal>({
+    ready: () => readIfBusyBefore(this.sealed, () => this.load()),
+    all: () => [...this.items, ...this.recoveryProposals],
+    words: (entry) =>
+      "proposalId" in entry
+        ? [
+            entry.failedStepTitle,
+            entry.failureReason,
+            entry.proposedStepTitle,
+            entry.proposedCommandPreview,
+            ...textsIn(entry.facts),
+          ]
+        : [
+            entry.title,
+            entry.summary,
+            entry.progress,
+            entry.lastUndoSummary,
+            ...entry.verifiedOutcomes.flatMap((done) => [
+              done.label,
+              done.detail,
+              done.artifactPath,
+            ]),
+            ...entry.draftOutcomes.flatMap((draft) => [draft.label, draft.detail]),
+            ...textsIn(entry.nextDecision),
+          ],
+    at: (entry) => entry.createdAt,
+    remove: (gone) => {
+      this.items = this.items.filter((item) => !gone.has(item));
+      this.recoveryProposals = this.recoveryProposals.filter((proposal) => !gone.has(proposal));
+      this.updatedAt = this.nowIso();
+      this.normalizeBinding();
+      this.emit();
+    },
+    save: () => this.persist(),
+    document: () => this.sealed,
+  });
 
   private normalizeBinding(): void {
     if (

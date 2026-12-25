@@ -42,6 +42,7 @@ import type {
 } from "../../core/memoryDreamer.ts";
 import { MEMORY_OS_SEALED_FILE, MemoryOsStore } from "../../core/memoryOs.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
+import type { WordPlacesSurface } from "../../core/erasurePlaces.ts";
 import type { MigrationImportReport, MigrationSourceKind } from "../../core/migrationImport.ts";
 import {
   buildMissionLeaseRpcHandlers,
@@ -78,7 +79,7 @@ import {
   syncKeyFingerprint,
   type SyncPairingStateSnapshot,
 } from "../../core/sync/syncPairing.ts";
-import type { DaemonRpcHandler } from "../ipcServer.ts";
+import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { createMemoryDreamingMigrationController } from "./memoryDreamingMigration.ts";
 import { buildSyncConnectorsRpcHandlers } from "./syncConnectorsRpc.ts";
 
@@ -129,6 +130,8 @@ export interface SyncConnectorsHandlerDeps {
   getEncryptedStore: () => EncryptedStore | null;
   getEpisodicGraph: () => EpisodicGraph | null;
   getCompanionState?: () => CompanionStateStore | null;
+  wordPlaces?: WordPlacesSurface;
+  getIpcServer?: () => DaemonIpcServer | null;
   getLearner?: () => Learner | null;
   getBrain: () => Brain | null;
   getArchive?: () => ConversationArchive | null;
@@ -976,6 +979,7 @@ export function createSyncConnectorsHandlers(
         brain: deps.getBrain?.() ?? null,
         learner: deps.getLearner?.() ?? null,
         companionState: deps.getCompanionState?.() ?? null,
+        wordPlaces: deps.wordPlaces ?? null,
         encryptedStore: deps.getEncryptedStore?.() ?? null,
       },
     });
@@ -1004,6 +1008,7 @@ export function createSyncConnectorsHandlers(
         brain: deps.getBrain?.() ?? null,
         learner: deps.getLearner?.() ?? null,
         companionState: deps.getCompanionState?.() ?? null,
+        wordPlaces: deps.wordPlaces ?? null,
         encryptedStore: deps.getEncryptedStore?.() ?? null,
         dataDir: deps.dataPath,
       },

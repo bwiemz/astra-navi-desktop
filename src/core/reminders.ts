@@ -5,6 +5,7 @@ import { z } from "zod";
 import { writeFileDurably } from "./durableFile.ts";
 import { KeyUnavailableError, type EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument, isTransientSealedReadError } from "./sealedFile.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 
 const ReminderSchema = z.object({
   id: z.string(),
@@ -556,6 +557,20 @@ export class ReminderStore {
     const wait = Math.max(0, Math.min(next - this.nowMs(), CHECK_EVERY_MS));
     this.timer = setTimeout(() => this.fire(), wait);
   }
+
+  readonly words: WordsKept = listOfWords<Reminder>({
+    ready: () => this.ensureLoaded(),
+    all: () => this.reminders,
+    words: (reminder) => [reminder.text],
+    at: (reminder) => reminder.createdAt,
+    remove: (gone) => {
+      this.reminders = this.reminders.filter((reminder) => !gone.has(reminder));
+      for (const { id } of gone) this.dailyTimes.delete(id);
+      this.schedule();
+    },
+    save: () => this.persist(),
+    document: () => this.sealed,
+  });
 
   /** Saves the list as it is now, after any save already under way, whether or not that failed. */
   private persist(): Promise<void> {

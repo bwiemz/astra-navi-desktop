@@ -677,6 +677,19 @@ export class LocalEngine {
     this.activeTaskContext = kinds !== undefined ? { ...base, dataKinds: kinds } : { ...base };
   }
 
+  /** Takes the paths, addresses and titles `holds` says yes to out of the last task's context. */
+  eraseFromTaskContext(holds: (text: string) => boolean): void {
+    const { paths, urls, titles, ...rest } = this.activeTaskBaseContext;
+    const without = (texts: readonly string[]): string[] => texts.filter((text) => !holds(text));
+    this.activeTaskBaseContext = {
+      ...rest,
+      ...(paths ? { paths: without(paths) } : {}),
+      ...(urls ? { urls: without(urls) } : {}),
+      ...(titles ? { titles: without(titles) } : {}),
+    };
+    this.refreshActiveTaskContext();
+  }
+
   setActiveTask(taskId: string, context: TaskRoutingContext = {}): void {
     const nextTask = taskId.trim() || "default";
     this.activeTaskBaseContext = context;

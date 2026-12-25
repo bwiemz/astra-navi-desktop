@@ -587,6 +587,11 @@ export class PeerStateSyncEngine {
     return includeDeleted ? out : out.filter((r) => !r.deleted);
   }
 
+  /** Forgets these without telling anyone: what is erased by words is no record to be deleted. */
+  letGoOf(gone: ReadonlySet<SyncRecord>): void {
+    for (const [key, record] of this.records) if (gone.has(record)) this.records.delete(key);
+  }
+
   private isSuppressedByErasureWatermark(
     rec: Pick<SyncRecord, "key" | "namespace" | "value" | "updatedAtMs">,
   ): boolean {

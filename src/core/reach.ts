@@ -37,6 +37,7 @@ import {
 } from "./helperModels.ts";
 import { ClipTranscriber } from "./transcriber.ts";
 import { programName, ScreenWatch, type WatchNotice } from "./watch.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Her reach beyond her own window: her hands in other programs, her standing watch on
@@ -641,6 +642,7 @@ export class Reach {
           if (this.exchanges.length > KEPT_EXCHANGES) this.exchanges.shift();
         }
         this.said = "";
+        this.reply = "";
         break;
       default:
         break;
@@ -676,10 +678,38 @@ export class Reach {
     };
   }
 
+  /** The exchanges kept for connecting devices, and the alerts kept for them. */
+  readonly words: WordsKept = listOfWords<Exchange | StationAlert | { away: string }>({
+    all: () => [
+      ...this.exchanges,
+      ...this.alertsList,
+      ...[...this.awaySaid, this.said, this.reply].map((away) => ({ away })),
+    ],
+    words: (kept) => {
+      if ("away" in kept) return [kept.away];
+      return "body" in kept ? [kept.title, kept.body] : [kept.said, kept.reply];
+    },
+    // What waits for an answer, and an alert, is no part of the last exchange.
+    at: (kept) => ("reply" in kept ? kept.at : null),
+    remove: (gone) => {
+      const going = new Set([...gone].flatMap((kept) => ("away" in kept ? [kept.away] : [])));
+      const left = <T>(list: T[], stays: (entry: T) => boolean): void => {
+        list.splice(0, list.length, ...list.filter(stays));
+      };
+      left(this.exchanges, (exchange) => !gone.has(exchange));
+      left(this.alertsList, (alert) => !gone.has(alert));
+      left(this.awaySaid, (said) => !going.has(said));
+      if (going.has(this.said)) this.said = "";
+      if (going.has(this.reply)) this.reply = "";
+    },
+  });
+
   /** Forgets the conversation kept for connecting devices (a new conversation was started). */
   forgetExchanges(): void {
     this.exchanges.length = 0;
     this.awaySaid.length = 0;
+    this.said = "";
+    this.reply = "";
   }
 
   async dispose(): Promise<void> {

@@ -21,6 +21,7 @@ import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 import { storyLine, whenWords } from "./stories.ts";
 import { sameProjectPath } from "./ubtLog.ts";
+import { goes, textsIn, type WordsKept } from "./wordsKept.ts";
 
 /** Sealed filename inside `EncryptedStore`'s data directory. */
 export const STORIES_SEALED_FILE = "stories.enc";
@@ -425,6 +426,31 @@ function copyRecord(record: StoryRecord): StoryRecord {
   return structuredClone(record);
 }
 
+function savedAtOf(entry: Entry): string {
+  if (entry.kind === "story") return entry.record.savedAt;
+  return isRecord(entry.raw) && typeof entry.raw["savedAt"] === "string"
+    ? entry.raw["savedAt"]
+    : "";
+}
+
+/** The texts of a story: his, what the build printed, and the names of project, target and branch. */
+function wordsOfEntry(entry: Entry): string[] {
+  if (entry.kind === "raw") return textsIn(entry.raw);
+  const { goal, fix, hard, steps, evidence, match } = entry.record;
+  return [
+    goal,
+    ...(fix === null ? [] : [fix]),
+    ...hard.items.flatMap((item) => [item.text, ...(item.file === undefined ? [] : [item.file])]),
+    ...steps.map((step) => step.branch),
+    evidence.project,
+    evidence.target,
+    evidence.branch,
+    match.root,
+    match.target,
+    ...match.signatures,
+  ];
+}
+
 export class StoriesStore {
   private readonly doc: SealedDocument;
   private readonly exclusionPolicy: ExclusionPolicy | null;
@@ -735,13 +761,7 @@ export class StoriesStore {
     return this.change(() => {
       const before = this.entries.length;
       this.entries = this.entries.filter((entry) => {
-        const savedAt =
-          entry.kind === "story"
-            ? entry.record.savedAt
-            : isRecord(entry.raw) && typeof entry.raw["savedAt"] === "string"
-              ? entry.raw["savedAt"]
-              : "";
-        const ms = Date.parse(savedAt);
+        const ms = Date.parse(savedAtOf(entry));
         return !(Number.isFinite(ms) && ms >= sinceMs);
       });
       const removed = before - this.entries.length;
@@ -758,6 +778,34 @@ export class StoriesStore {
       return { answer: removed, write: removed > 0 || droppedCallbacks > 0 };
     });
   }
+
+  readonly words: WordsKept = {
+    find: async (erased) => {
+      await this.ensureLoaded();
+      return this.entries
+        .filter((entry) => goes(erased, wordsOfEntry(entry), savedAtOf(entry)))
+        .map((entry) => wordsOfEntry(entry).join(" "));
+    },
+    drop: async (erased) => {
+      await this.ensureLoaded();
+      if (this.doc.hasTransientReadFailure())
+        throw new Error("the saved stories can't be read now");
+      let dropped = 0;
+      if (this.canRead()) {
+        dropped = await this.change(() => {
+          const before = this.entries.length;
+          this.entries = this.entries.filter(
+            (entry) => !goes(erased, wordsOfEntry(entry), savedAtOf(entry)),
+          );
+          const gone = before - this.entries.length;
+          return { answer: gone, write: gone > 0 };
+        });
+      }
+      if (this.doc.movesAsideOnNextWrite) await this.doc.setAside();
+      const aside = await this.doc.dropKeptAside((text) => erased.holds(text));
+      return { dropped: dropped + aside.dropped, unopened: aside.unopened };
+    },
+  };
 
   /** Removes every story, unreadable ones too. False while the file can't be opened. */
   async clear(): Promise<boolean> {

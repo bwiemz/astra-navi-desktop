@@ -481,17 +481,22 @@ export function buildSyncConnectorsRpcHandlers(
       const matchTokens = Array.isArray(params["matchTokens"])
         ? params["matchTokens"].filter((x): x is string => typeof x === "string")
         : [];
-      return executeErasureCascade({
-        targetIds,
-        matchTokens,
-        ...(typeof params["compartmentId"] === "string"
-          ? { compartmentId: params["compartmentId"] }
-          : {}),
-        ...(typeof params["sessionId"] === "string" ? { sessionId: params["sessionId"] } : {}),
-        ...(typeof params["cassetteId"] === "string" ? { cassetteId: params["cassetteId"] } : {}),
-        ...(typeof params["vcrDir"] === "string" ? { vcrDir: params["vcrDir"] } : {}),
-        reason,
-      });
+      try {
+        return await executeErasureCascade({
+          targetIds,
+          matchTokens,
+          ...(typeof params["compartmentId"] === "string"
+            ? { compartmentId: params["compartmentId"] }
+            : {}),
+          ...(typeof params["sessionId"] === "string" ? { sessionId: params["sessionId"] } : {}),
+          ...(typeof params["cassetteId"] === "string" ? { cassetteId: params["cassetteId"] } : {}),
+          ...(typeof params["vcrDir"] === "string" ? { vcrDir: params["vcrDir"] } : {}),
+          reason,
+        });
+      } finally {
+        // An open window reads what was said again: what it shows may hold what was erased.
+        if (matchTokens.length > 0) deps.getIpcServer?.()?.broadcastEvent("chat:forgotten", {});
+      }
     },
     "memory.erasureReceipts": () => listErasureReceipts(),
     "exclusions.list": () => {

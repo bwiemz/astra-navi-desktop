@@ -645,6 +645,22 @@ export class AttentionArbiter {
     });
   }
 
+  /** Takes the items `goes` says yes to out of the digest, untold; answers their ids. */
+  dropHeld(goes: (item: DigestItem) => boolean): string[] {
+    return this.withHeld(() => {
+      const gone = this.digest.filter((item) => goes(item)).map(({ id }) => id);
+      if (gone.length === 0) return gone;
+      this.digest.splice(0, this.digest.length, ...this.digest.filter((d) => !gone.includes(d.id)));
+      for (const id of gone) this.restoredIds.delete(id);
+      if (this.digest.length === 0) {
+        this.cancelPendingAutoFlush();
+        this.pendingReturnFrom = null;
+      }
+      this.heldEdits += 1;
+      return gone;
+    });
+  }
+
   /** Runs `change`, then tells the held listeners once if what `heldState()` reports moved. */
   private withHeld<T>(change: () => T): T {
     const edits = this.heldEdits;

@@ -28,6 +28,7 @@ import {
 } from "./sealedColumns.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
 import type { HerStore } from "./store.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 
 /**
  * Knowing when the user is in a game, and for how long.
@@ -789,6 +790,17 @@ export class GameWatch {
       .filter((session) => Date.parse(session.endedAt) >= oldest)
       .sort((a, b) => Date.parse(a.startedAt) - Date.parse(b.startedAt));
   }
+
+  readonly words: WordsKept = listOfWords<PlaySession | { game: string; since: Date }>({
+    all: () => [...this.sessions, ...(this.playing ? [this.playing] : [])],
+    words: ({ game }) => [game],
+    at: (played) => ("since" in played ? played.since.getTime() : played.startedAt),
+    remove: (gone) => {
+      this.sessions = this.sessions.filter((session) => !gone.has(session));
+      if (this.playing && gone.has(this.playing)) this.playing = null;
+    },
+    save: () => this.save(),
+  });
 
   private save(): Promise<void> {
     this.sessions = this.recent(this.sessions);

@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { KeptPlaceId } from "../shared/wordPlaces.ts";
 import { eraseCompanionSlots, slotHoldsErased, type CompanionSlots } from "./companionState.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { ownerWordsIn, ownWordsHold, withoutNotesHolding } from "./erasureHiddenNotes.ts";
@@ -10,6 +11,8 @@ import {
 } from "./memory/policy.ts";
 import { leftAfterErase, SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import type { PlaceErased, PlacesPreview, WordPlacesSurface } from "./erasurePlaces.ts";
+import type { Erased } from "./wordsKept.ts";
 
 /**
  * Leaf helpers for previewing and purging live/sealed owner surfaces during
@@ -61,6 +64,7 @@ export interface LearnerErasureSurface {
   purgeJournalForErasure(
     matchTokens: readonly string[],
     erasedTexts?: readonly string[],
+    untilMs?: number,
   ): Promise<OwnerWordsPurgeResult>;
 }
 
@@ -72,6 +76,7 @@ export interface CompanionStateErasureSurface {
   purgeForErasure(
     matchTokens: readonly string[],
     erasedTexts?: readonly string[],
+    untilMs?: number,
   ): Promise<LiveSurfacePurgeResult>;
 }
 
@@ -79,6 +84,7 @@ export interface ErasureLiveSurfacesInput {
   readonly brain?: BrainErasureSurface | null;
   readonly learner?: LearnerErasureSurface | null;
   readonly companionState?: CompanionStateErasureSurface | null;
+  readonly wordPlaces?: WordPlacesSurface | null;
   readonly encryptedStore?: EncryptedStore | null;
   readonly dataDir?: string | null;
 }
@@ -87,13 +93,21 @@ export interface ErasureLiveSurfacesPreview {
   readonly conversationExchanges: number;
   readonly journalTurns: number;
   readonly companionEntries: number;
-  readonly excerpts: readonly LiveSurfaceExcerpt[];
+  /** How many go from each place of `WORD_PLACES`. */
+  readonly places: PlacesPreview["counts"];
+  /** What is left alone on purpose and mentions it. */
+  readonly kept: readonly KeptPlaceId[];
+  readonly excerpts: readonly (LiveSurfaceExcerpt | PlacesPreview["excerpts"][number])[];
 }
 
 export interface ErasureLiveSurfacesReport {
   readonly liveConversation?: LiveSurfacePurgeResult;
   readonly journal?: LiveSurfacePurgeResult;
   readonly companionState?: LiveSurfacePurgeResult;
+  readonly wordPlaces?: {
+    readonly places: PlaceErased[];
+    readonly kept: KeptPlaceId[];
+  };
 }
 
 function redactSnippet(text: string): string {
@@ -137,58 +151,106 @@ function nameGivenIn(tool: string): string | undefined {
 export function toolNameHolds(name: string, matcher: ErasureMatcher): boolean {
   const given = nameGivenIn(name);
   if (given === undefined) return false;
-  if (matcher.matches(given)) return true;
+  // An underscore joins the words of a tool's own name: `search_messages` holds no "messages".
+  if (matcher.matches(given.replaceAll("_", "0"))) return true;
   const slug = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
   const calledSo = `-${slug(given.split(/[.:/]/, 1)[0] ?? "")}-`;
-  // Written with its marks apart, "Günther" is `gu-nther`.
+  // Written with its marks apart, "Günther" is `gu-nther`, and "İbrahim" always is `i-brahim`.
   return matcher.tokens.some((token) =>
-    [token, token.normalize("NFD")].some((spelled) => {
+    [token, token.normalize("NFD"), token.replace(/\bi/g, "i-")].some((spelled) => {
       const term = slug(spelled).replace(/^-|-$/g, "");
       return term.length >= 2 && calledSo.includes(`-${term}-`);
     }),
   );
 }
 
-/**
- * Where in a saved item something stands: in what the app itself wrote around it, at the top of
- * what a tool was given or gave back, or further inside that.
- */
-type Place = "item" | "tool" | "data";
+/** What holds one of `tokens`; null when none of them is a term that can be looked for. */
+export function erasedHolding(tokens: readonly string[], until?: number): Erased | null {
+  const matcher = compileErasureTokenMatcher(tokens);
+  if (matcher.tokens.length === 0) return null;
+  return {
+    holds: (text) => matcher.matchesSaved(text),
+    holdsTool: (name) => toolNameHolds(name, matcher),
+    ...(until === undefined ? {} : { until }),
+  };
+}
 
 /**
- * Whether anything in a saved item holds what is erased, but for the app's own names in it. A plain
- * field name is the app's in the item itself, and the tool's at the top of what the tool was given
- * (`{ volume: 11 }`). Any other key is something given: "Anna Berg", or "marten" further inside
- * (`{ people: { marten: 12 } }`).
+ * What the engine writes in an item about the item (its kind, whether a thought was ended, when it
+ * began): never said by anyone, nor shown.
  */
-function itemHolds(
+const ENGINE_FIELDS: ReadonlySet<string> = new Set([
+  "type",
+  "segmentType",
+  "ended",
+  "startTime",
+  "endTime",
+  "startsNewChunk",
+]);
+
+/** Whether a text of the conversation holds what is erased. */
+function textHolds(text: string, matcher: ErasureMatcher): boolean {
+  return matcher.matchesSaved(text.includes("[[") ? text.replace(EXPRESSION_RE, " ") : text);
+}
+
+/**
+ * Whether what a tool was given, or gave back, holds what is erased. At the top of it a plain field
+ * name is the tool's own (`{ volume: 11 }`), and so are `true` and `null` anywhere. Any other key is
+ * something given: "Anna Berg", or "marten" further inside (`{ people: { marten: 12 } }`).
+ */
+function toolDataHolds(
   value: unknown,
   matcher: ErasureMatcher,
-  place: Place = "item",
+  top = true,
   seen = new Set<object>(),
 ): boolean {
-  // What a tool gave back can be JSON itself.
+  if (typeof value === "number") return matcher.matches(String(value));
   if (typeof value === "string") {
-    return savedTextMatches(matcher, value.replace(EXPRESSION_RE, " "));
+    if (!textHolds(value, matcher)) return false;
+    if (!top || !/^\s*[{[]/.test(value)) return true;
+    // JSON it gave back as text is looked at like what it gave back as it is.
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(value);
+    } catch {
+      return true;
+    }
+    return toolDataHolds(parsed, matcher, true, seen);
   }
   if (!value || typeof value !== "object" || seen.has(value)) return false;
   seen.add(value);
-  if (Array.isArray(value)) return value.some((entry) => itemHolds(entry, matcher, place, seen));
+  if (Array.isArray(value)) return value.some((entry) => toolDataHolds(entry, matcher, top, seen));
+  return Object.entries(value).some(
+    ([key, entry]) =>
+      ((!top || !/^[a-z]\w*$/.test(key)) && matcher.matches(key)) ||
+      toolDataHolds(entry, matcher, false, seen),
+  );
+}
+
+/** Whether what was said or shown in a saved item holds what is erased. */
+function itemHolds(value: unknown, matcher: ErasureMatcher): boolean {
+  if (typeof value === "string") return textHolds(value, matcher);
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some((entry) => itemHolds(entry, matcher));
   const rec = value as Record<string, unknown>;
-  const call = place === "item" && rec["type"] === "functionCall";
-  return Object.entries(rec).some(([key, entry]) => {
-    if ((place === "data" || !/^[a-z]\w*$/.test(key)) && matcher.matches(key)) return true;
-    if (call) {
-      if (key === "name") return toolNameHolds(String(entry), matcher);
-      // The app's own words about its own tool; and the call as it was written, which is its name
-      // and what it was given once more.
-      if (key === "description" && nameGivenIn(String(rec["name"])) === undefined) return false;
-      if (key === "rawCall" && rec["params"] !== undefined) return false;
-      if (key === "params" || key === "result") return itemHolds(entry, matcher, "tool", seen);
-    }
-    if (place === "item" && key === "type") return false;
-    return itemHolds(entry, matcher, place === "item" ? "item" : "data", seen);
-  });
+  if (rec["type"] === "functionCall") {
+    const { name, description, params, result, rawCall } = rec;
+    return (
+      toolNameHolds(String(name), matcher) ||
+      // The app's own words about its own tool are nobody's.
+      (nameGivenIn(String(name)) !== undefined && itemHolds(description, matcher)) ||
+      toolDataHolds(params, matcher) ||
+      toolDataHolds(result, matcher) ||
+      // The call as it was written: its name, and what it was given, once more.
+      (params === undefined && toolDataHolds(rawCall, matcher))
+    );
+  }
+  // A thought is there twice: as text, and once more in the engine's own notation (`raw`).
+  const twice = typeof rec["text"] === "string";
+  return Object.entries(rec).some(
+    ([key, entry]) =>
+      !ENGINE_FIELDS.has(key) && !(twice && key === "raw") && itemHolds(entry, matcher),
+  );
 }
 
 type SavedItem = { type?: string; text?: unknown };
@@ -365,12 +427,16 @@ export interface JournalErasure<T> {
   readonly changed: boolean;
 }
 
+/** Turns recorded after `untilMs` stay as they are: they were said after the erase was asked for. */
 export function eraseFromJournal<T extends SavedJournalTurn>(
   turns: readonly T[],
   matcher: ErasureMatcher,
   erasedTexts: readonly string[] = [],
+  untilMs = Number.POSITIVE_INFINITY,
 ): JournalErasure<T> {
-  const left = turns.map((turn) => journalTurnWithout(turn, matcher, erasedTexts));
+  const left = turns.map((turn) =>
+    Date.parse(turn.at ?? "") > untilMs ? turn : journalTurnWithout(turn, matcher, erasedTexts),
+  );
   return {
     kept: left.filter((turn) => turn !== null),
     gone: turns.filter((_, i) => left[i] === null),
@@ -527,6 +593,8 @@ export async function previewLiveErasureSurfaces(
       conversationExchanges: 0,
       journalTurns: 0,
       companionEntries: 0,
+      places: {},
+      kept: [],
       excerpts: [],
     };
   }
@@ -543,11 +611,26 @@ export async function previewLiveErasureSurfaces(
     ? surfaces.companionState.previewForErasure(matcher.tokens, words)
     : (await eraseFromSealedCompanionState(surfaces, matcher, false, words)).preview;
 
-  const excerpts = [...conv.excerpts, ...journal.excerpts, ...companion.excerpts].slice(0, 5);
+  const erased = erasedHolding(matchTokens);
+  const places = erased
+    ? await surfaces.wordPlaces?.preview({ ...erased, messages: words })
+    : undefined;
+
+  const excerpts = [
+    ...conv.excerpts,
+    ...journal.excerpts,
+    ...companion.excerpts,
+    ...(places?.excerpts ?? []).map(({ surface, snippet }) => ({
+      surface,
+      snippet: withoutSecrets(snippet).slice(0, 120),
+    })),
+  ].slice(0, 5);
   return {
     conversationExchanges: conv.count,
     journalTurns: journal.count,
     companionEntries: companion.count,
+    places: places?.counts ?? {},
+    kept: places?.kept ?? [],
     excerpts,
   };
 }
@@ -566,6 +649,7 @@ export async function purgeLiveErasureSurfaces(
     liveConversation?: LiveSurfacePurgeResult;
     journal?: LiveSurfacePurgeResult;
     companionState?: LiveSurfacePurgeResult;
+    wordPlaces?: ErasureLiveSurfacesReport["wordPlaces"];
   } = {};
   const erasedTexts: string[] = [];
   // The report is kept as a receipt, so the words that were erased never go into it.
@@ -604,6 +688,13 @@ export async function purgeLiveErasureSurfaces(
     out.companionState = (
       await eraseFromSealedCompanionState(surfaces, matcher, true, erasedTexts)
     ).purged;
+  }
+
+  const erased = erasedHolding(matchTokens);
+  if (surfaces.wordPlaces && erased) {
+    const places = await surfaces.wordPlaces.erase({ ...erased, messages: erasedTexts });
+    // Looked through last, so that what is named is what is left.
+    out.wordPlaces = { places, kept: await surfaces.wordPlaces.keptHolding(erased) };
   }
 
   return out;

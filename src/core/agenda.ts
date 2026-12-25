@@ -7,6 +7,7 @@ import type { EncryptedStore } from "./encryptedStore.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { hasUnseen } from "./unseen.ts";
 import { isPrivateIpv4 } from "./permissions.ts";
+import { listOfWords, readIfBusyBefore, type WordsKept } from "./wordsKept.ts";
 import {
   DAY_MS,
   MAX_CALENDAR_BYTES,
@@ -456,6 +457,21 @@ export class Agenda {
     const end = entry.end === null ? null : toDay(entry.end);
     return { ...entry, start, end: end !== null && end > start ? end : null };
   }
+
+  /** Her own list. The calendars he pointed her at are his, and are only read. */
+  readonly words: WordsKept = listOfWords<OwnEntry>({
+    ready: async () => {
+      await this.load();
+      await readIfBusyBefore(this.sealed, () => this.readOwn());
+    },
+    all: () => this.own,
+    words: (entry) => [entry.title],
+    remove: (gone) => {
+      this.own = this.own.filter((entry) => !gone.has(entry));
+    },
+    save: () => this.save(),
+    document: () => this.sealed,
+  });
 
   /** Writes her list down. Fails when it could not be written. */
   private save(): Promise<void> {

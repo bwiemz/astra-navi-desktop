@@ -29,6 +29,7 @@ import type {
   PresenceSignals,
   PresenceState,
 } from "./continuity/types.ts";
+import { listOfWords, type WordsKept } from "./wordsKept.ts";
 
 export {
   derivePresence,
@@ -122,6 +123,15 @@ export class SessionContinuityManager {
   continuitySnapshot(nowMs = this.now()): FourDeviceContinuitySnapshot {
     return this.leaseLedger.snapshot(nowMs);
   }
+
+  readonly words: WordsKept = listOfWords<HandoffTicket>({
+    all: () => [...this.tickets.values()],
+    words: (ticket) => [ticket.title, ticket.summary, ticket.missionTitle],
+    at: (ticket) => ticket.createdAt,
+    remove: (gone) => {
+      for (const { id } of gone) this.tickets.delete(id);
+    },
+  });
 
   createHandoff(input: {
     from: "desktop" | "mobile";
