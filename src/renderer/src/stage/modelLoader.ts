@@ -643,16 +643,16 @@ export function computeMeshBounds(
       if (x > right) right = x;
     }
   }
-  if (!Number.isFinite(bottom) || !Number.isFinite(top)) {
+  if (!(top - bottom > 0.01)) {
     bottom = 0;
     top = 20;
     left = -5;
     right = 5;
   }
   return {
-    height: Math.max(1, top - bottom),
+    height: top - bottom,
     centerX: (left + right) / 2,
-    centerY: bottom + Math.max(1, top - bottom) / 2,
+    centerY: (bottom + top) / 2,
     width: Math.max(0, right - left),
   };
 }
