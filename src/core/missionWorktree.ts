@@ -44,6 +44,7 @@ import type {
 import {
   WORKER_NOTE_SUFFIX,
   WorktreeWorkers,
+  type StopAnswer,
   type WorkerState,
 } from "./worktreeWorkers.ts";
 
@@ -1054,9 +1055,9 @@ export class MissionWorktreeManager {
     return entry ? this.workers.leftoverState(entry.worktreePath) : "ended";
   }
 
-  async stopLeftoverWorker(missionId: string): Promise<void> {
+  async stopLeftoverWorker(missionId: string, always = false): Promise<StopAnswer> {
     const entry = this.worktrees.get(missionId);
-    if (entry) await this.workers.stopLeftover(entry.worktreePath);
+    return entry ? this.workers.stopLeftover(entry.worktreePath, always) : "nothing_left";
   }
 
   /**

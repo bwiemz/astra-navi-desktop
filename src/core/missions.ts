@@ -1374,7 +1374,17 @@ export class MissionControl {
     };
     if (await isAtWork()) {
       this.stop(missionId);
-      await this.options.isolatedWorkspace?.stopLeftoverWorker(missionId);
+      const stopped = await this.options.isolatedWorkspace?.stopLeftoverWorker(missionId);
+      if (stopped === "another_app") {
+        return {
+          ok: false,
+          missionId,
+          removedWorktree: false,
+          deletedBranch: false,
+          reason:
+            "Astra is open a second time, and this worker is still at work for that one. Stop it there, or wait until it has finished, then discard the copy.",
+        };
+      }
       const deadline = Date.now() + DISCARD_STOP_WAIT_MS;
       while ((await isAtWork()) && Date.now() < deadline) {
         await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
@@ -1418,7 +1428,7 @@ export class MissionControl {
   /** Stops all running missions and sub-workers on "Hands off". Work in a worktree is kept. */
   async handleHandsOff(): Promise<void> {
     this.subWorkerPool.abortAll("handsOff");
-    await this.stopRunning();
+    await this.stopRunning(true);
   }
 
   stop(id: string): boolean {
@@ -1432,20 +1442,20 @@ export class MissionControl {
   }
 
   /**
-   * Stops everything still running, for when the app closes, and waits until the jobs
-   * are really gone (a stubborn one is killed outright after two seconds).
+   * Stops everything still running, for when the app closes or on Hands off, and waits until the
+   * jobs are really gone (a stubborn one is killed outright after two seconds).
    */
   async stopAll(waitMs = 2600): Promise<void> {
     this.subWorkerPool.abortAll("stopAll");
-    await this.stopRunning(waitMs);
+    await this.stopRunning(this.options.getSafetyState?.().handsOff === true, waitMs);
     if (this.options.isolatedWorkspace && this.options.preserveUnmergedWorktreesOnStop !== true) {
       await this.options.isolatedWorkspace.cleanupAllWorktrees("stopAll").catch(() => undefined);
     }
   }
 
-  private async stopRunning(waitMs = 2600): Promise<void> {
+  private async stopRunning(handsOff: boolean, waitMs = 2600): Promise<void> {
     for (const stopper of this.stoppers.values()) stopper.abort();
-    const leftStopped = this.stopLeftoverWorkers().catch(() => undefined);
+    const leftStopped = this.stopLeftoverWorkers(handsOff).catch(() => undefined);
     const deadline = Date.now() + waitMs;
     while (this.running > 0 && Date.now() < deadline) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
@@ -1455,9 +1465,10 @@ export class MissionControl {
 
   /**
    * Stops what earlier commands left at work, which has no stopper here: workers that ran on
-   * after a crash of the app, and what commands that have ended started.
+   * after a crash of the app, and what commands that have ended started. A worker of another run
+   * of the app that is still open is no leftover; only Hands off stops that one too.
    */
-  private async stopLeftoverWorkers(): Promise<void> {
+  private async stopLeftoverWorkers(handsOff: boolean): Promise<void> {
     // Held on to: a closing app detaches it while this is still under way.
     const workspace = this.options.isolatedWorkspace;
     if (!workspace) return;
@@ -1466,7 +1477,7 @@ export class MissionControl {
       workspace
         .listWorktrees()
         .filter((copy) => this.missions.get(copy.missionId)?.state !== "running")
-        .map((copy) => workspace.stopLeftoverWorker(copy.missionId).catch(() => undefined)),
+        .map((copy) => workspace.stopLeftoverWorker(copy.missionId, handsOff).catch(() => undefined)),
     );
   }
 

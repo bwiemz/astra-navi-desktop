@@ -11,8 +11,30 @@ import { stopLeftCommand } from "./shell.ts";
  */
 export type WorkerState = "running" | "background" | "ended" | "unknown";
 
+/**
+ * What came of stopping what a worker left behind. `another_app`: another run of the app is open
+ * and the worker is its own, so it is left alone.
+ */
+export type StopAnswer = "stopped" | "another_app" | "nothing_left";
+
 /** A file beside a copy's folder, named after it, that goes when the copy goes. */
 export const WORKER_NOTE_SUFFIX = ".worker.json";
+
+/** A process, by its number and when it started: numbers are given out again. */
+interface NotedProcess {
+  pid: number;
+  /** Null until the system has said it, or when it can't. */
+  started: string | null;
+}
+
+function asNotedProcess(value: unknown): NotedProcess | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { pid, started } = value as { pid?: unknown; started?: unknown };
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) return null;
+  return { pid, started: typeof started === "string" ? started : null };
+}
+
+let ownStart: Promise<string | null> | null = null;
 
 /**
  * Notes which process writes in a mission's worktree, so that what is left of a worker is known
@@ -24,13 +46,16 @@ export class WorktreeWorkers {
 
   async note(worktreePath: string, pid: number): Promise<void> {
     const file = `${worktreePath}${WORKER_NOTE_SUFFIX}`;
-    const write = (started: string | null): Promise<void> =>
-      writeFile(file, JSON.stringify({ pid, started }), { mode: 0o600 });
+    const write = (started: string | null, appStarted: string | null): Promise<void> => {
+      const app: NotedProcess = { pid: process.pid, started: appStarted };
+      return writeFile(file, JSON.stringify({ pid, started, app }), { mode: 0o600 });
+    };
     this.started.set(worktreePath, pid);
-    await write(null);
+    await write(null, null);
     // Some systems take a second to answer, and the worker may have ended by then.
-    const started = await processStartStamp(pid);
-    if (started !== null && this.started.get(worktreePath) === pid) await write(started);
+    ownStart ??= processStartStamp(process.pid);
+    const [started, appStarted] = await Promise.all([processStartStamp(pid), ownStart]);
+    if (this.started.get(worktreePath) === pid) await write(started, appStarted);
     if (!this.started.has(worktreePath)) await this.settle(worktreePath, pid);
   }
 
@@ -64,20 +89,35 @@ export class WorktreeWorkers {
     return folders.some((folder) => folder.split("/").includes(copy)) ? "background" : "ended";
   }
 
-  /** What an earlier command left at work in a copy. The note is not trusted. */
-  private async leftover(worktreePath: string): Promise<{ state: WorkerState; pid: number } | null> {
-    let pid: unknown;
-    let started: unknown;
+  private async readNote(
+    worktreePath: string,
+  ): Promise<{ worker: NotedProcess | null; app: NotedProcess | null }> {
     try {
       const text = await readFile(`${worktreePath}${WORKER_NOTE_SUFFIX}`, "utf8");
-      ({ pid, started } = JSON.parse(text) as { pid?: unknown; started?: unknown });
+      const note = JSON.parse(text) as { app?: unknown } | null;
+      return { worker: asNotedProcess(note), app: asNotedProcess(note?.app) };
     } catch {
-      return null;
+      return { worker: null, app: null };
     }
-    if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 1) return null;
+  }
+
+  /** Whether the run of the app that started a copy's worker is another one, and still open. */
+  private async isOfAnotherApp(worktreePath: string): Promise<boolean> {
+    const { app } = await this.readNote(worktreePath);
+    if (app === null || app.pid === process.pid || !processIsAlive(app.pid)) return false;
+    const now = await processStartStamp(app.pid);
+    // In doubt it is: a worker that runs on can still be stopped, a stopped one is lost.
+    return now === null || app.started === null || now === app.started;
+  }
+
+  /** What an earlier command left at work in a copy. The note is not trusted. */
+  private async leftover(worktreePath: string): Promise<{ state: WorkerState; pid: number } | null> {
+    const { worker } = await this.readNote(worktreePath);
+    if (worker === null) return null;
+    const { pid, started } = worker;
     if (processIsAlive(pid)) {
       const now = await processStartStamp(pid);
-      if (now === null || typeof started !== "string") return { state: "unknown", pid };
+      if (now === null || started === null) return { state: "unknown", pid };
       if (now === started) return { state: "running", pid };
       // The number belongs to another program by now, so nothing is left of the worker's group.
     } else {
@@ -92,9 +132,16 @@ export class WorktreeWorkers {
     return (await this.leftover(worktreePath))?.state ?? "ended";
   }
 
-  /** Stops what is left of a worker, if it is certain which processes those are. */
-  async stopLeftover(worktreePath: string): Promise<void> {
+  /**
+   * Stops what is left of a worker, if it is certain which processes those are. The worker of
+   * another run of the app that is still open is no leftover: only `always` stops that too.
+   */
+  async stopLeftover(worktreePath: string, always = false): Promise<StopAnswer> {
     const left = await this.leftover(worktreePath);
-    if (left?.state === "running" || left?.state === "background") await stopLeftCommand(left.pid);
+    if (left === null) return "nothing_left";
+    if (!always && (await this.isOfAnotherApp(worktreePath))) return "another_app";
+    if (left.state !== "running" && left.state !== "background") return "nothing_left";
+    await stopLeftCommand(left.pid);
+    return "stopped";
   }
 }
