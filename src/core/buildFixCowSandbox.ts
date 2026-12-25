@@ -1,13 +1,15 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { accessSync, constants as fsConstants, createReadStream, existsSync, realpathSync, statSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { writeFileDurably } from "./durableFile.ts";
 import { withGitSafetySettings } from "./gitRepoSafety.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { runGit } from "./worktreeGit.ts";
+import { parseIndexEntries } from "./worktreeListing.ts";
 
 /**
  * Phase v7.2 Track 2 — Isolated CoW `git worktree` + OS Micro-Sandbox for `build_fix` Sub-Workers
@@ -956,8 +958,10 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
   securityViolations: string[];
 }> {
   const worktreeReal = await realpath(worktreePath);
-  const statusRes = await runSafeGit(["status", "--porcelain=v1", "-uall", "-z"], worktreePath);
-  const rawModeRes = await runSafeGit(["diff", "--raw", "--no-renames", "-z", "HEAD"], worktreePath);
+  // Never into a submodule's folder: git would run the programs of a repository the worker put there.
+  const notInside = "--ignore-submodules=dirty";
+  const statusRes = await runSafeGit(["status", "--porcelain=v1", "-uall", "-z", notInside], worktreePath);
+  const rawModeRes = await runSafeGit(["diff", "--raw", "--no-renames", "-z", notInside, "HEAD"], worktreePath);
   const changedFilesSet = new Set<string>();
   const securityViolations: string[] = [];
   const renamedOrigPaths = new Set<string>();
@@ -1023,6 +1027,18 @@ export async function computeCowUnifiedDiff(worktreePath: string): Promise<{
     codeByPath.set(relPath, code);
     if (!code.includes("D")) {
       presentStatusPaths.add(relPath);
+    }
+  }
+
+  // The worktree was made with these folders empty, and git was told to say nothing of them.
+  const listed = await runGit(["-c", "core.quotePath=true", "ls-files", "-v", "-s"], {
+    cwd: worktreePath,
+  });
+  for (const { path, nested } of parseIndexEntries(listed.stdout)) {
+    if (!nested) continue;
+    const inside = await readdir(join(worktreePath, path)).catch(() => []);
+    if (inside.length > 0) {
+      securityViolations.push(`Refused files in the submodule folder "${path}" of the CoW worktree.`);
     }
   }
 

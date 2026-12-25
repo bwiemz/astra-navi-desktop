@@ -123,7 +123,7 @@ function isolatedWorktreeNotes(wt: IsolatedWorkerWorktreeView): string[] {
   }
   if (wt.unreadableFiles && wt.unreadableFiles.length > 0) {
     notes.push(
-      `A merge can't carry these files, because they can't be read or are a git repository of their own (a submodule's commits must be pushed first): ${listNames(wt.unreadableFiles)}`,
+      `A merge can't carry these files, because they can't be read, need a filter program that Astra must not run on a worker's files, or are a git repository of their own (a submodule's commits must be pushed first): ${listNames(wt.unreadableFiles)}`,
     );
   }
   if (wt.ignoredPaths && wt.ignoredPaths.length > 0) {
