@@ -161,6 +161,8 @@ export interface ReplayTurnView {
 
 export interface MissionControlSnapshot {
   generatedAt: string;
+  /** Lists her background service did not answer for: they are empty here, and may not be there. */
+  unread?: readonly ("missions" | "memories")[];
   missionInbox?: MissionInboxSnapshot;
   missions: MissionDagView[];
   memories: MemoryInspectorItem[];

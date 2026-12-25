@@ -1120,8 +1120,8 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
             remote.listMissions().catch(() => null),
             localInbox ? Promise.resolve(null) : remote.getMissionInbox().catch(() => null),
             deps.memoryStore() ? Promise.resolve(null) : remoteMemories(),
-          ]).then(([remoteMissions, remoteInbox, memories]) =>
-            buildMissionControlSnapshot(
+          ]).then(([remoteMissions, remoteInbox, memories]) => {
+            const snapshot = buildMissionControlSnapshot(
               deps,
               new Date(),
               cachedWorkflowViews,
@@ -1137,8 +1137,12 @@ export function createMissionControlIpc(deps: MissionControlDeps): MissionContro
                     ...(remoteInbox?.inbox ? { missionInbox: remoteInbox.inbox } : {}),
                   }
                 : undefined,
-            ),
-          );
+            );
+            const unread: ("missions" | "memories")[] = [];
+            if (!remoteMissions) unread.push("missions");
+            if (!memories && !deps.memoryStore()) unread.push("memories");
+            return unread.length > 0 ? { ...snapshot, unread } : snapshot;
+          });
           return withRepairs(remoteSnapshot);
         }
         return withRepairs(buildMissionControlSnapshot(deps, new Date(), cachedWorkflowViews));
