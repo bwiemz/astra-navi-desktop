@@ -99,6 +99,7 @@ import {
   instructStaleSession,
   openChatSession,
   prepareHistoryForNextUserTurn,
+  appendLocalHistory,
   prependRecoveredLocalHistory,
   reasoningHistoryRule,
   setHistory,
@@ -1270,6 +1271,14 @@ export class LocalEngine {
     }
     this.setHistory([...cleanSaved, ...this.getHistory()]);
     return true;
+  }
+
+  /**
+   * Adds to the end of the conversation kept on this PC, never to an isolated off-machine session.
+   * Returns how many items of `getHistory()` come before what was added.
+   */
+  appendLocalHistory(items: readonly ChatHistoryItem[]): number {
+    return appendLocalHistory(this.sessionHost(), items);
   }
 
   /**

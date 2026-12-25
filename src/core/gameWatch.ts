@@ -127,7 +127,8 @@ export function buildOsProcessMonitorSpec(
     platform,
     primaryMechanism:
       "Linux last-pid counter every 50 ms, then the names of the new processes (/proc/<pid>/comm, 0 /mem reads)",
-    fallbackMechanism: "Linux /proc/<pid>/comm directory diff, for all processes every second",
+    fallbackMechanism:
+      "Linux /proc/<pid>/comm of every process every 200 ms, and a /proc directory diff every second",
     budgetMs: OS_PROCESS_LOCKOUT_BUDGET_MS,
     zeroMemoryReads: true,
     zeroKernelDrivers: true,
@@ -156,6 +157,16 @@ export function cleanGameName(name: string): string {
  */
 export function isGameRunning(watch: Pick<GameWatch, "current"> | null | undefined): boolean {
   return (watch?.current() ?? null) !== null;
+}
+
+/**
+ * Whether a game is on, or a protected one was just seen starting: her hands are locked at once
+ * then, long before two looks at the card make it the game being played.
+ */
+export function isGameOnOrStarting(
+  watch: Pick<GameWatch, "current" | "isVirtualHidLocked"> | null | undefined,
+): boolean {
+  return isGameRunning(watch) || watch?.isVirtualHidLocked() === true;
 }
 
 /** A length of time in the words she would use: "45 min", "2 h", "1 h 12 min". */

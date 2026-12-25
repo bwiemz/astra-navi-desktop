@@ -6,13 +6,12 @@ import type { OsProcessEvent, OsProcessEventSource } from "./gameWatch.ts";
 /** Default interval of the Linux process look (zero memory reads; <= 250 ms lockout). */
 export const DEFAULT_LINUX_PROC_SCAN_MS = 50;
 
-/** Every process's name is read again at least this often, whatever the counter says. */
-const FULL_SWEEP_MS = 1_000;
-/** A new process often takes its real name by exec, or by naming itself, within seconds. */
-const YOUNG_MS = 5_000;
-/** For this long after it is first seen its name is read at every look, then every fourth. */
+/** `/proc` is listed this often, whatever the counter says. */
+const LISTING_MS = 1_000;
+/** Every program's name is read again within this time: any may become a game by exec. */
+const NAME_AGAIN_MS = 200;
+/** A new process mostly takes its real name now, so for this long it is read at every look. */
 const NEWBORN_MS = 1_000;
-const YOUNG_LOOK_EVERY = 4;
 /** More new tasks than this in one look, and listing `/proc` is cheaper than asking for each. */
 const MOST_NEW_TASKS = 256;
 /** So many processes the counter never told of, and more than it did, and it is not believed. */
@@ -27,10 +26,9 @@ interface WatchedProcess {
   readonly commPath: string;
   name: string;
   protected: boolean;
-  /** Looks (by number) at which its name was last read, and until which it counts as young. */
+  /** Looks (by number) at which its name was last read, and until which it counts as newborn. */
   lastLook: number;
   newbornUntil: number;
-  youngUntil: number;
   /** The last listing of `/proc` it was in. */
   listing: number;
 }
@@ -45,26 +43,27 @@ interface WatchedProcess {
  * One look costs one small read: the last id the kernel gave out, from `/proc/loadavg`. Ids are
  * given out in order, to threads as well as processes, so what is new since the last look is
  * exactly the ids in between, and only those are read. A name can also change under an id that
- * stays (exec, or a program naming itself), so names are read again:
+ * stays (exec, or a program naming itself), and nothing tells of that, so names are read again:
  *  - at every look while a process is new, and for as long as it is a protected one,
  *  - when a process gains a thread or a child, which a game does as soon as it runs,
- *  - every second for all of them, which also finds whatever the counter did not tell of.
- * Kernel threads can never become a program and are left out. Where there is no counter to
- * believe (a container that answers `/proc/loadavg` itself), `/proc` is listed at every look.
+ *  - every 200 ms for all of them, a part of them at each look.
+ * Kernel threads can never become a program and are left out. `/proc` is listed every second for
+ * whatever the counter did not tell of, and at every look where there is no counter to believe (a
+ * container that answers `/proc/loadavg` itself).
  */
 export class LinuxProcRapidWatcher implements OsProcessEventSource {
   private readonly procRoot: string;
   private readonly scanIntervalMs: number;
   private readonly nowMs: () => number;
-  private readonly sweepEvery: number;
+  private readonly listEvery: number;
+  private readonly nameEvery: number;
   private readonly newbornLooks: number;
-  private readonly youngLooks: number;
   private readonly buffer = Buffer.allocUnsafe(READ_BYTES);
   private timer: NodeJS.Timeout | null = null;
   private onEvent: ((event: OsProcessEvent) => void) | null = null;
   private loadavg: number | null = null;
   private counterBelieved = true;
-  /** New processes the counter told of, and ones only the sweep found. */
+  /** New processes the counter told of, and ones only a listing found. */
   private told = 0;
   private missed = 0;
   /** The last id given out as of the last look; null until one was read. */
@@ -74,9 +73,6 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
   private readonly processes = new Map<number, WatchedProcess>();
   /** Kernel threads, with the last listing each was in. */
   private readonly kernelThreads = new Map<number, number>();
-  private readonly young = new Set<WatchedProcess>();
-  /** Protected processes running now, by id: re-read at every look, so their end is told at once. */
-  private readonly locked = new Map<number, WatchedProcess>();
   /** Ids given out but not there yet at the last look: a task shows up a moment after its id. */
   private pending: number[] = [];
 
@@ -93,9 +89,9 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
       Math.min(125, Math.round(options.scanIntervalMs ?? DEFAULT_LINUX_PROC_SCAN_MS)),
     );
     this.nowMs = options.nowMs ?? (() => performance.now());
-    this.sweepEvery = Math.ceil(FULL_SWEEP_MS / this.scanIntervalMs);
+    this.listEvery = Math.ceil(LISTING_MS / this.scanIntervalMs);
+    this.nameEvery = Math.max(1, Math.floor(NAME_AGAIN_MS / this.scanIntervalMs));
     this.newbornLooks = Math.ceil(NEWBORN_MS / this.scanIntervalMs);
-    this.youngLooks = Math.ceil(YOUNG_MS / this.scanIntervalMs);
   }
 
   start(onEvent: (event: OsProcessEvent) => void): void {
@@ -122,8 +118,6 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
     }
     this.processes.clear();
     this.kernelThreads.clear();
-    this.young.clear();
-    this.locked.clear();
     this.pending = [];
     this.newest = null;
     this.counterBelieved = true;
@@ -141,15 +135,15 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
     const before = this.newest;
     const newest = this.counterBelieved ? this.readNewestId() : null;
     this.newest = newest;
-    const sweepDue = this.look % this.sweepEvery === 1;
 
     if (newest === null || before === null) {
-      this.list(sweepDue || before === null, null);
+      this.list(null);
     } else if (newest < before || newest - before > MOST_NEW_TASKS) {
       // Ids started again from the bottom, or too many are new: any of them may be a new process.
       this.kernelThreads.clear();
-      for (const known of this.processes.values()) this.markYoung(known);
-      this.list(true, null);
+      for (const known of this.processes.values())
+        known.newbornUntil = this.look + this.newbornLooks;
+      this.list(null);
     } else {
       const retry = this.pending;
       this.pending = [];
@@ -157,17 +151,19 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
       for (let pid = before + 1; pid <= newest; pid += 1) {
         if (this.readNewTask(pid, false)) this.told += 1;
       }
-      if (sweepDue) this.list(true, newest);
+      if (this.look % this.listEvery === 1) this.list(newest);
     }
 
-    for (const known of this.young) {
-      if (this.look > known.youngUntil || this.processes.get(known.pid) !== known) {
-        this.young.delete(known);
-      } else if (this.look <= known.newbornUntil || this.look % YOUNG_LOOK_EVERY === 0) {
+    const part = this.look % this.nameEvery;
+    for (const known of this.processes.values()) {
+      if (
+        known.pid % this.nameEvery === part ||
+        known.protected ||
+        this.look <= known.newbornUntil
+      ) {
         this.readName(known);
       }
     }
-    for (const known of this.locked.values()) this.readName(known);
   }
 
   /** The last id the kernel gave out: the last number of `/proc/loadavg`; null when there is none. */
@@ -188,11 +184,11 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
   }
 
   /**
-   * Goes through `/proc`: tells of processes gone, and reads the ones not known yet, or with
-   * `everyName` the name of each. `newest` is the last id the counter gave for this look, or null
-   * when it is not to be judged: a process up to it that is still unknown is one it missed.
+   * Goes through `/proc`: tells of processes gone, and reads the ones not known yet. `newest` is
+   * the last id the counter gave for this look, or null when it is not to be judged: a process up
+   * to it that is still unknown is one it missed.
    */
-  private list(everyName: boolean, newest: number | null): void {
+  private list(newest: number | null): void {
     let entries: string[];
     try {
       entries = readdirSync(this.procRoot);
@@ -212,13 +208,14 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
       const known = this.processes.get(pid);
       if (known) {
         known.listing = this.listing;
-        if (everyName) this.readName(known);
         continue;
       }
       const found = this.readNewTask(pid, true);
-      if (found && newest !== null && pid <= newest && !this.pending.includes(pid)) this.missed += 1;
+      if (found && newest !== null && pid <= newest && !this.pending.includes(pid))
+        this.missed += 1;
     }
-    if (this.missed >= MISSES_BEFORE_DISTRUST && this.missed > this.told) this.counterBelieved = false;
+    if (this.missed >= MISSES_BEFORE_DISTRUST && this.missed > this.told)
+      this.counterBelieved = false;
     for (const known of this.processes.values()) {
       if (known.listing !== this.listing) this.forget(known);
     }
@@ -233,7 +230,7 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
     const known = this.processes.get(pid);
     if (known) {
       // Seen by a listing before the counter told of it, or its number was given out again.
-      this.markYoung(known);
+      known.newbornUntil = this.look + this.newbornLooks;
       this.readName(known);
       return false;
     }
@@ -271,20 +268,12 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
       name: "",
       protected: false,
       lastLook: this.look,
-      newbornUntil: 0,
-      youngUntil: 0,
+      newbornUntil: this.look + this.newbornLooks,
       listing: this.listing,
     };
     this.processes.set(pid, added);
-    this.markYoung(added);
     this.takeName(added, name);
     return true;
-  }
-
-  private markYoung(known: WatchedProcess): void {
-    known.newbornUntil = this.look + this.newbornLooks;
-    known.youngUntil = this.look + this.youngLooks;
-    this.young.add(known);
   }
 
   private readNameNow(pid: number): void {
@@ -307,17 +296,12 @@ export class LinuxProcRapidWatcher implements OsProcessEventSource {
     const isProtected = classifyProtectedGame(name).protected;
     if (isProtected === known.protected) return;
     known.protected = isProtected;
-    if (isProtected) this.locked.set(known.pid, known);
-    else this.locked.delete(known.pid);
     this.tell(isProtected ? "spawn" : "exit", known.pid, isProtected ? name : before);
   }
 
   private forget(known: WatchedProcess): void {
     this.processes.delete(known.pid);
-    this.young.delete(known);
-    if (!known.protected) return;
-    this.locked.delete(known.pid);
-    this.tell("exit", known.pid, known.name);
+    if (known.protected) this.tell("exit", known.pid, known.name);
   }
 
   private tell(kind: "spawn" | "exit", pid: number, name: string): void {

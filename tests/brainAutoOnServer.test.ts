@@ -2,20 +2,29 @@
  * Brain "auto" on the managed llama-server: it stands for a model like the named sizes do, and
  * the server answers for it whenever that model and a server binary are on this PC.
  */
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { brainFileForServer } from "../src/core/brainFile.ts";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { brainFileForServer, checkBrainFile } from "../src/core/brainFile.ts";
 import { ConfigSchema, ConfigStore } from "../src/core/config.ts";
 import type { HardwareProfile } from "../src/core/hardwareTuner.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { BRAIN_MODELS, resolveBrain, type BrainModel } from "../src/core/models.ts";
 import { modelsDir } from "../src/core/paths.ts";
+import type * as PinnedDigest from "../src/core/pinnedDigest.ts";
+import { ensureFileMatchesPin, PinnedDigestMismatchError } from "../src/core/pinnedDigest.ts";
 import {
   createCloudCascadeHandlers,
   type CloudCascadeController,
 } from "../src/daemon/handlers/cloudCascadeHandlers.ts";
+
+// The real one, but for the tests that would have to hash gigabytes.
+vi.mock("../src/core/pinnedDigest.ts", async (actual) => {
+  const real = await actual<typeof PinnedDigest>();
+  return { ...real, ensureFileMatchesPin: vi.fn(real.ensureFileMatchesPin) };
+});
 
 type HandlerDeps = Parameters<typeof createCloudCascadeHandlers>[0];
 type Tier = BrainModel["id"];
@@ -98,10 +107,24 @@ describe("the brain file for the managed server", () => {
   });
 });
 
+describe("one of the app's own brains before it is used", () => {
+  it("is removed when it is not the file pinned for it, and one of his own is left alone", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "astra-brain-check-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const [own, his] = [join(dir, BRAIN_MODELS.small.fileName), join(dir, "mine.gguf")];
+    for (const file of [own, his]) await writeFile(file, "something else");
+    await expect(checkBrainFile(own, dir)).rejects.toThrow(PinnedDigestMismatchError);
+    expect(existsSync(own)).toBe(false);
+    await checkBrainFile(his, dir);
+    expect(existsSync(his)).toBe(true);
+  });
+});
+
 describe("brain auto and the engine that answers", () => {
   async function wired(options: {
     here: readonly Tier[];
     binary?: boolean;
+    modelPath?: string;
     localEngine?: "auto" | "llama-server" | "node-llama-cpp";
     hardware?: HardwareProfile | null;
   }): Promise<{
@@ -118,7 +141,13 @@ describe("brain auto and the engine that answers", () => {
     const { inference } = ConfigSchema.parse({
       inference: {
         localEngine: options.localEngine ?? "auto",
-        managedLlamaServer: options.binary === false ? {} : { binaryPath: binary },
+        managedLlamaServer:
+          options.binary === false
+            ? {}
+            : {
+                binaryPath: binary,
+                ...(options.modelPath ? { modelPath: options.modelPath } : {}),
+              },
       },
     });
     await config.update({ inference });
@@ -136,7 +165,7 @@ describe("brain auto and the engine that answers", () => {
       getResourceGovernor: () => ({
         currentHardware: () => hardware,
         admitDefaultSentinels: () => undefined,
-        getSnapshot: () => null,
+        getSnapshot: () => ({ systemRamBytes: 64 * GIB }),
       }),
       getGameWatch: none,
       getCustomBrainManager: none,
@@ -188,5 +217,41 @@ describe("brain auto and the engine that answers", () => {
     expect(s.answering()).toBe("local-gguf");
     s.measured(pc(16));
     expect(s.answering()).toBe("local-loopback");
+  });
+
+  it("is never the server with a file that is not the pinned one: that one is gone, and the built-in engine takes over", async () => {
+    const s = await wired({ here: ["large"] });
+    vi.mocked(ensureFileMatchesPin).mockImplementationOnce(async (path, digest, label) => {
+      await rm(path);
+      throw new PinnedDigestMismatchError(label, digest, "0".repeat(64), true);
+    });
+    await expect(s.cascade.getManagedLlamaServer()?.ensureStarted()).rejects.toThrow(
+      /does not match the SHA-256/,
+    );
+    expect(vi.mocked(ensureFileMatchesPin)).toHaveBeenLastCalledWith(
+      expect.stringContaining(BRAIN_MODELS.large.fileName),
+      { sha256: BRAIN_MODELS.large.sha256 },
+      BRAIN_MODELS.large.label,
+    );
+    expect(s.answering()).toBe("local-gguf");
+  });
+
+  it("stays the server with the pinned file, and with a file he chose himself, which has no pin", async () => {
+    vi.mocked(ensureFileMatchesPin).mockClear().mockResolvedValue(undefined);
+    cleanups.push(async () => void vi.mocked(ensureFileMatchesPin).mockReset());
+    const pinned = await wired({ here: ["large"] });
+    // The stand-in binary cannot be run, so it is only not started for that reason.
+    await expect(pinned.cascade.getManagedLlamaServer()?.ensureStarted()).rejects.toThrow();
+    expect(ensureFileMatchesPin).toHaveBeenCalledTimes(1);
+    expect(pinned.answering()).toBe("local-loopback");
+
+    const dir = await mkdtemp(join(tmpdir(), "astra-own-brain-"));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const modelPath = join(dir, BRAIN_MODELS.large.fileName);
+    await writeFile(modelPath, "GGUF");
+    const his = await wired({ here: [], modelPath });
+    await expect(his.cascade.getManagedLlamaServer()?.ensureStarted()).rejects.toThrow();
+    expect(ensureFileMatchesPin).toHaveBeenCalledTimes(1);
+    expect(existsSync(modelPath)).toBe(true);
   });
 });

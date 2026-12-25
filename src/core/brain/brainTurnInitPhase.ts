@@ -20,7 +20,7 @@ import {
   type AudioTaintContext,
 } from "../omniAudioInput.ts";
 import { isQueueTaskId } from "../queueTaskId.ts";
-import { CONVERSATION_SEQUENCE_SESSION, sanitizeVisualText } from "../riskRules.ts";
+import { CONVERSATION_SEQUENCE_SESSION } from "../riskRules.ts";
 import { CACHEABLE_SAFE_TOOLS } from "../semanticCache.ts";
 import { staysOnThisPc } from "../theseTwo/markedPrompt.ts";
 import {
@@ -35,6 +35,7 @@ import type {
   TurnRunContext,
 } from "./brainTurnRuntime.ts";
 import type { OffMachineCall, OwnerWordsEntry, QueuedMessage } from "./brainTypes.ts";
+import { readFromOutside, recordTold } from "./plainTelling.ts";
 
 /**
  * Phase 1: Initializes per-turn `Brain` state, owner-word provenance, saved-task latches,
@@ -360,6 +361,10 @@ export async function prepareTurnIngressPhase(
       ? activeCausalGround.hydrateIfPersisted().catch(() => undefined)
       : Promise.resolve(),
   ]);
+  if (brain.toldAsleep.length > 0) {
+    const staysHere = deps.engine.effectiveLocality(turnTaskId).leavesMachine === false;
+    await recordTold(brain, staysHere ? { taskId: turnTaskId, signal } : undefined);
+  }
   ctx.exchangesBeforeTurn = splitHistoryExchanges(deps.engine.getHistory()).exchanges.length;
   ctx.taintBeforeTurn = {
     outsideText: brain.readOutsideText,
@@ -413,19 +418,10 @@ export async function prepareTurnIngressPhase(
     brain.readOutsideText = true;
     brain.nonPulseOutsideText = true;
     brain.nonPulseLanHandoffBlocked = true;
-    // Runs before this turn's off-machine consent is asked for, so it must never leave
-    // the machine: what it reads (a notification, a job's output) is local-only.
-    const q = await brain.quarantinedReader.summarizeUntrusted({
-      source: "notice",
-      sourceRef: "brain.announce",
-      content: message.text,
-      classification: "local-only",
+    ctx.effectiveMessageText = await readFromOutside(brain, message.text, {
       taskId: turnTaskId,
       signal,
     });
-    ctx.effectiveMessageText = q.ok
-      ? q.summary
-      : `[QUARANTINED_DATA source=notice ref=brain.announce] Quarantined extraction failed schema validation (${sanitizeVisualText(q.provenance.error ?? "rejected", 200) || "rejected"}); raw untrusted announcement withheld.`;
   }
   if (signal.aborted) return { earlyReturn: true };
 

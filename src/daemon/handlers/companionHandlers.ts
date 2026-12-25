@@ -38,7 +38,7 @@ import type { MissionControl } from "../../core/missions.ts";
 import type { EffectiveInferenceLocality } from "../../core/openaiBackend.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { deckLogFile } from "../../core/paths.ts";
-import { plainBriefing } from "../../core/plainBriefing.ts";
+import { plainBriefing, type BriefingFacts } from "../../core/plainBriefing.ts";
 import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { ProactiveEmission, ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import type { Reach } from "../../core/reach.ts";
@@ -615,21 +615,26 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       : briefingLines(onToday, now);
     if (agendaToday) parts.push(agendaToday);
     if (lastEntries.length > 0) parts.push(`Latest Deck Log entries:\n${lastEntries.join("\n")}`);
+    const facts: BriefingFacts = {
+      now,
+      address: deps.config.value.character.userAddress,
+      status,
+      alerts: findAlerts(status),
+      updates,
+      reminders: dueToday,
+      agenda: onToday,
+      log: lastEntries,
+    };
+    const outsideText = lastEntries.length > 0 || agendaToday !== "";
     const raised = initiative?.raise({
       kind: "briefing",
       requested: false,
-      outsideText: lastEntries.length > 0 || agendaToday !== "",
+      outsideText,
       text: parts.join("\n\n"),
-      plain: plainBriefing({
-        now,
-        address: deps.config.value.character.userAddress,
-        status,
-        alerts: findAlerts(status),
-        updates,
-        reminders: dueToday,
-        agenda: onToday,
-        log: lastEntries,
-      }),
+      plain: plainBriefing(facts),
+      ...(outsideText
+        ? { known: plainBriefing({ ...facts, agenda: { items: [], unread: [] }, log: [] }) }
+        : {}),
     });
     if (raised) await deps.config.update({ lastBriefingDay: today });
   }

@@ -5,7 +5,6 @@ import { getDefaultWorkspaceWorkflowRuntime } from "../../core/agentQueueCore.ts
 import { AgendaWatch } from "../../core/agendaWatch.ts";
 import type { AntiCheatBoundaryGuard } from "../../core/antiCheatGuard.ts";
 import type { Brain } from "../../core/brain.ts";
-import { tellWrittenWords } from "../../core/brain/plainTelling.ts";
 import type { CalmProactivityFabricHandle } from "../../core/calmProactivityFabric.ts";
 import { gpuUtilization } from "../../core/cardWatch.ts";
 import type { CharacterStateMachine } from "../../core/characterState.ts";
@@ -193,7 +192,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
         ? options.initiativeOverrides.brainAwake()
         : (deps.getEngine()?.isLoaded() ?? false),
     showPlainly: (text) => deps.showNotice(text),
-    tellAsleep: (plain, targets) => {
+    tellAsleep: (plain, targets, told) => {
       if (isShownOnly(targets)) return false;
       const engine = deps.getEngine();
       // Starting the app loads no model: until he has turned to her, she tells such things in
@@ -202,8 +201,9 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       if (engine.effectiveLocality().leavesMachine) return false;
       // With no brain on the disk `deliver` has a way of its own to show it.
       if (engine.answersWithOwnModel() && !engine.hasLocalModelSync()) return false;
-      if (deps.getBrain()?.isTurnActive() !== false) return false;
-      tellWrittenWords(deps.emitBrainEvent, plain);
+      const brain = deps.getBrain();
+      if (brain?.isTurnActive() !== false) return false;
+      brain.tellInWords(plain, told);
       return true;
     },
     raisedBefore: config.value.alertsRaised,

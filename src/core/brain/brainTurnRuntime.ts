@@ -72,6 +72,7 @@ import type { SnapshotUndoManager } from "../snapshotUndo.ts";
 import type { StillThinking } from "../stillThinking.ts";
 import type { InterruptionHold } from "../talkOverHold.ts";
 import type { MarkedTurn } from "../theseTwo/markedPrompt.ts";
+import type { ToldInWords } from "../toldInWords.ts";
 import type { ToolRouter } from "../toolRouter.ts";
 import type { TracedCall, TracedCheck } from "../trace.ts";
 import type { TtcRouteDecision, TurnInferenceTelemetry } from "../ttcRouter.ts";
@@ -198,6 +199,7 @@ export interface BrainTurnRuntime {
   readonly usedMcpOfLate: string[][];
   pickedMcpLastTurn: string[];
   exchangeTaints: TurnTaintProvenance[];
+  toldAsleep: ToldInWords[];
   saidBefore: string | undefined;
   offeredFewer: boolean;
   pickedOut: string[];

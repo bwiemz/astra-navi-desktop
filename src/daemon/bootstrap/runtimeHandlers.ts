@@ -3,6 +3,7 @@ import type { AccessibilitySwitch } from "../../core/accessibilitySwitch.ts";
 import type { ConfigStore } from "../../core/config.ts";
 import type { LocalEmbedder } from "../../core/embedder.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
+import { isGameOnOrStarting } from "../../core/gameWatch.ts";
 import type { IdeBridgeRedactionConfig } from "../../core/ideBridge.ts";
 import type { ImportedSkillRecord } from "../../core/importedSkillRecord.ts";
 import type { McpServerConfig } from "../../core/mcpClient.ts";
@@ -328,7 +329,7 @@ export function createDaemonRuntimeHandlers(
     getServer: () => cloudCascade.getManagedLlamaServer(),
     isTurnActive: () => daemon.getBrain()?.isTurnActive() !== false,
     isBlocked: () => config.value.handsOff || daemon.isLocked() || ctx.isScreenLocked(),
-    isGameRunning: () => (daemon.getGameWatch()?.current()?.game ?? null) !== null,
+    isGameRunning: () => isGameOnOrStarting(daemon.getGameWatch()),
   });
 
   const watchSupervisor = createWatchSupervisorHandlers({
