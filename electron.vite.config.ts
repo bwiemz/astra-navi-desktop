@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { defineConfig } from "electron-vite";
+import { asciiBundle } from "./scripts/ascii-bundle.ts";
 
 /**
  * PostCSS settings given here, so that Vite looks for no PostCSS config file. The project has
@@ -14,6 +15,7 @@ const css = { postcss: {} };
 export default defineConfig({
   main: {
     css,
+    plugins: [asciiBundle()],
     build: {
       outDir: "out",
       emptyOutDir: false,
@@ -28,6 +30,7 @@ export default defineConfig({
           "cli/program": resolve(import.meta.dirname, "src/cli/index.ts"),
         },
         external: ["sharp", "onnxruntime-node", "typescript"],
+        output: { charset: "ascii" },
       },
     },
   },
