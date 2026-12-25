@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **Android app:** New set-up (PCs found on the network, then scanning the code), a page for when the PC is away that tries again by itself, a real chat for when there is no PC, one round button for talking, settings on pages of their own, an app picker instead of typed package names, and all texts in English, Japanese and Chinese. Back now goes one page back instead of leaving the app. Saying yes from a notification needs the phone to be unlocked, and the widget leads to the question instead of answering it.
+- **Android app:** New set-up (PCs found on the network, then scanning the code), a page for when the PC is away that tries again by itself, a real chat for when there is no PC, one round button for talking, written words that wait on the phone when the PC cannot take them, settings on pages of their own, an app picker instead of typed package names, and all texts in English, Japanese and Chinese. Back now goes one page back instead of leaving the app. Saying yes from a notification needs the phone to be unlocked. The widget, and the notification about another way for a mission step, lead to the question instead of answering it.
 - **Watch app:** What waits has a page of its own with the whole command before the answers; a command the watch does not know in full, or that is too long for it, is answered on the phone. All texts in English, Japanese and Chinese.
 
 ### Removed
