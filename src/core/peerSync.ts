@@ -13,6 +13,12 @@ import { type Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { sanitizeHandoff } from "./continuity.ts";
 import {
+  isPinned,
+  shownCertificate,
+  trustOnly,
+  type OneCertificate,
+} from "./pinnedCertificate.ts";
+import {
   isTailscaleMagicDnsHost,
   requestPinnedTailscaleHttps,
   type PinnedTailscaleConnectOptions,
@@ -1203,6 +1209,40 @@ interface RawSyncHttpResponse {
   rawText: string;
 }
 
+/**
+ * TLS trust in the one certificate his pairing named by its fingerprint. The peer is asked to show
+ * it in a handshake nothing is sent in; from then on TLS itself verifies every round against it.
+ */
+async function trustPinnedPeer(
+  host: string,
+  port: number,
+  pin: Buffer,
+  timeoutMs: number,
+): Promise<OneCertificate> {
+  const shown = await shownCertificate({
+    host,
+    port,
+    timeoutMs,
+    refuseAddress: (address) =>
+      address && isPrivateLanHost(address)
+        ? null
+        : new Error(
+            `Refused HTTPS sync target "${host}": it is at the non-LAN address "${address || "unknown"}".`,
+          ),
+  });
+  if (!shown) throw new Error(`Sync peer "${host}:${port}" presented no TLS certificate.`);
+  if (!isPinned(shown, pin)) {
+    throw new Error(`TLS fingerprint mismatch for sync peer "${host}:${port}".`);
+  }
+  const now = Date.now();
+  if (now < Date.parse(shown.validFrom) || now > Date.parse(shown.validTo)) {
+    throw new Error(
+      `The certificate of sync peer "${host}:${port}" is good from ${shown.validFrom} to ${shown.validTo}, which this computer's clock is outside of. Set the clock, or give the peer a new certificate and pair again.`,
+    );
+  }
+  return trustOnly(shown);
+}
+
 async function postSingleLanSyncRound(params: {
   protocol: "http:" | "https:";
   host: string;
@@ -1210,6 +1250,8 @@ async function postSingleLanSyncRound(params: {
   isTailscaleMagicDns: boolean;
   tlsCertSha256?: string;
   expectedPin: Buffer | null;
+  /** What TLS trusts for this peer; always there for `https:` outside a tailnet. */
+  trust: OneCertificate | null;
   body: string;
   timeoutMs: number;
   tailscaleLookupAll?: TailscaleLookupAllFn;
@@ -1279,7 +1321,7 @@ async function postSingleLanSyncRound(params: {
               port: params.port,
               path: "/sync/merge",
               method: "POST",
-              rejectUnauthorized: false,
+              ...params.trust,
               agent: false,
               timeout: params.timeoutMs,
               headers,
@@ -1478,6 +1520,10 @@ export async function syncWithLanPeer(options: {
   }
 
   const timeoutMs = options.timeoutMs ?? 6_000;
+  const trust =
+    expectedPin && !isTailscaleMagicDns
+      ? await trustPinnedPeer(host, options.port, expectedPin, timeoutMs)
+      : null;
   const maxChunkBytes = Math.max(
     MIN_DELTA_CHUNK_BYTES,
     Math.min(DEFAULT_DELTA_CHUNK_BYTES, Math.trunc(options.maxChunkBytes ?? DEFAULT_DELTA_CHUNK_BYTES)),
@@ -1540,6 +1586,7 @@ export async function syncWithLanPeer(options: {
       isTailscaleMagicDns,
       ...(normalizedPin ? { tlsCertSha256: normalizedPin } : {}),
       expectedPin,
+      trust,
       body,
       timeoutMs,
       ...(options.tailscaleLookupAll ? { tailscaleLookupAll: options.tailscaleLookupAll } : {}),

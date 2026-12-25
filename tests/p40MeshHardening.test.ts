@@ -2,11 +2,11 @@ import { createHash, generateKeyPairSync, randomBytes, X509Certificate } from "n
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createHttpsServer, request as httpsRequest } from "node:https";
-import type { AddressInfo } from "node:net";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createServer as createTlsServer } from "node:tls";
-import { afterEach, describe, expect, it } from "vitest";
+import { createServer as createTlsServer, type PeerCertificate } from "node:tls";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { sendFederationEnvelope, signFederationEnvelope } from "../src/core/federation.ts";
 import {
@@ -15,6 +15,7 @@ import {
   PeerStateSyncEngine,
   syncWithLanPeer,
 } from "../src/core/peerSync.ts";
+import { shownCertificate, trustOnly } from "../src/core/pinnedCertificate.ts";
 import { generateSelfSignedCertPem } from "../src/core/selfSignedCert.ts";
 import { classifyCompanionTransport, isAllowedClient, Station } from "../src/core/station.ts";
 import {
@@ -560,6 +561,104 @@ describe("Phase 4.0 H-2: Pre-transmit zero-byte MITM TLS pinning for Federation,
       ok: false,
       code: "missing-or-invalid-tls-pin",
     });
+  });
+
+  it("syncWithLanPeer has TLS verify every round: a certificate exchanged after the first look, one that is out of date, and a name that leads off the LAN get 0 bytes", async () => {
+    const keys = generatePeerKeypair("node-a");
+    const engine = new PeerStateSyncEngine({
+      nodeId: keys.nodeId,
+      sharedSecret: randomBytes(32),
+      privateKeyPem: keys.privateKeyPem,
+      publicKeyPem: keys.publicKeyPem,
+      trustedPeers: { [keys.nodeId]: keys.publicKeyPem },
+    });
+    engine.put("note", "sync", "FROM_A_CONFIDENTIAL");
+    const pinned = generateSelfSignedCertPem({ commonName: "Peer" });
+    const other = generateSelfSignedCertPem({ commonName: "Peer" });
+
+    // The pinned certificate is shown to the first look only, another one to the request.
+    for (const maxVersion of ["TLSv1.2", "TLSv1.3"] as const) {
+      let connections = 0;
+      let received = 0;
+      const server = createTlsServer(
+        { cert: pinned.certPem, key: pinned.keyPem, minVersion: "TLSv1.2", maxVersion },
+        (socket) => {
+          socket.on("data", (chunk: Buffer) => (received += chunk.byteLength));
+          socket.on("error", () => undefined);
+        },
+      );
+      server.on("tlsClientError", () => undefined);
+      server.prependListener("connection", () => {
+        connections += 1;
+        if (connections === 2) {
+          server.setSecureContext({ cert: other.certPem, key: other.keyPem, minVersion: "TLSv1.2", maxVersion });
+        }
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      cleanupCallbacks.push(async () => new Promise((r) => server.close(() => r())));
+      await expect(
+        syncWithLanPeer({
+          engine,
+          protocol: "https:",
+          host: "127.0.0.1",
+          port: (server.address() as AddressInfo).port,
+          tlsCertSha256: certPinHex(pinned.certPem),
+        }),
+      ).rejects.toMatchObject({ code: "DEPTH_ZERO_SELF_SIGNED_CERT" });
+      await new Promise((r) => setTimeout(r, 50));
+      expect({ connections, received }).toEqual({ connections: 2, received: 0 });
+    }
+
+    // The right certificate, on a day it is not good for.
+    const peer = await startRawTlsMitmServer();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 365 * 86_400_000);
+    try {
+      await expect(
+        syncWithLanPeer({
+          engine,
+          protocol: "https:",
+          host: "127.0.0.1",
+          port: peer.port,
+          tlsCertSha256: peer.certPin,
+        }),
+      ).rejects.toThrow(/clock is outside of/);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(peer.getConnectionCount()).toBe(1);
+    expect(peer.getReceivedBytes()).toBe(0);
+  });
+
+  it("shownCertificate reads a certificate without trusting it or sending anything, and trustOnly accepts that one alone", async () => {
+    const server = await startRawTlsMitmServer({ maxVersion: "TLSv1.2" });
+    const at = { host: "127.0.0.1", port: server.port, timeoutMs: 5_000 };
+    const shown = await shownCertificate(at);
+    expect(createHash("sha256").update(shown?.raw ?? "").digest("hex")).toBe(server.certPin);
+    await expect(
+      shownCertificate({ ...at, refuseAddress: (address) => new Error(`not ${address}`) }),
+    ).rejects.toThrow("not 127.0.0.1");
+    await expect(
+      shownCertificate({ ...at, host: "localhost", refuseAddress: () => new Error("not there") }),
+    ).rejects.toThrow("not there");
+    // The refused name was never called: only the first two connections came.
+    expect(server.getConnectionCount()).toBe(2);
+    expect(server.getReceivedBytes()).toBe(0);
+
+    // Nobody answers, and one that takes the call and never speaks TLS.
+    const silent = createNetServer((socket) => socket.on("error", () => undefined).resume());
+    await new Promise<void>((resolve) => silent.listen(0, "127.0.0.1", resolve));
+    const silentPort = (silent.address() as AddressInfo).port;
+    await expect(shownCertificate({ ...at, port: silentPort, timeoutMs: 100 })).rejects.toThrow(/timed out/);
+    await new Promise<void>((resolve) => silent.close(() => resolve()));
+    await expect(shownCertificate({ ...at, port: silentPort })).rejects.toMatchObject({ code: "ECONNREFUSED" });
+
+    const one = new X509Certificate(generateSelfSignedCertPem({ commonName: "same name" }).certPem);
+    const two = new X509Certificate(generateSelfSignedCertPem({ commonName: "same name" }).certPem);
+    const trust = trustOnly(one);
+    const judged = (raw: Buffer) => trust.checkServerIdentity("127.0.0.1", { raw } as PeerCertificate);
+    expect(judged(one.raw)).toBeUndefined();
+    expect(judged(two.raw)).toBeInstanceOf(Error);
+    expect(judged(Buffer.alloc(0))).toBeInstanceOf(Error);
   });
 
   it("SyncPairing postSyncJson & startJoin transmit 0 bytes to a TLS MITM, pair over pinned HTTPS, never downgrade https://, and reject non-loopback http://", async () => {
