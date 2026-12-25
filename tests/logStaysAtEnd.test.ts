@@ -80,6 +80,10 @@ function scrolledTo(top: number): void {
   logList.dispatchEvent(new view.Event("scroll"));
 }
 
+function press(key: string, at: HTMLElement): void {
+  at.dispatchEvent(new view.KeyboardEvent("keydown", { key, bubbles: true }));
+}
+
 const entry = (reply: string): Record<string, unknown> => ({
   at: Date.now(),
   said: "Hi",
@@ -105,6 +109,60 @@ describe("the conversation list", () => {
     for (let more = 0; more < 5; more += 1) nextFrame();
     expect(frames).toEqual([]);
     expect(list.top).toBe(600);
+  });
+
+  it("lets him turn the list up while its end is still being looked for", () => {
+    log.logToEnd();
+    scrolledTo(700);
+    list.height = 1200;
+    log.appendEntry(entry("One"));
+    expect(list.top).toBe(900);
+    logList.dispatchEvent(new view.WheelEvent("wheel", { deltaY: -240 }));
+    nextFrame();
+    scrolledTo(660);
+    nextFrame();
+    expect(list.top).toBe(660);
+    // It is his until he comes back to the end.
+    list.height = 1400;
+    log.appendEntry(entry("Two"));
+    expect(list.top).toBe(660);
+    // Turning it down does not end the search.
+    log.logToEnd();
+    logList.dispatchEvent(new view.WheelEvent("wheel", { deltaY: 240 }));
+    list.height = 1500;
+    nextFrame();
+    expect(list.top).toBe(1200);
+    // The same with the keys, whether the focus is in the list or he only clicked in it.
+    press("PageUp", view.document.body);
+    list.height = 1600;
+    nextFrame();
+    expect(list.top).toBe(1200);
+  });
+
+  it("reaches the end with the End key, though the end moves on the way", () => {
+    log.logToEnd();
+    scrolledTo(700);
+    for (let more = 0; more < 5; more += 1) nextFrame();
+    scrolledTo(0);
+    press("End", view.document.body);
+    // The page goes to where the end was, and the rows that came into view are higher than thought.
+    list.height = 1900;
+    scrolledTo(700);
+    logList.dispatchEvent(new view.Event("scrollend"));
+    expect(list.top).toBe(1600);
+    // End in his message is not for the list, and neither is one pressed long ago.
+    scrolledTo(0);
+    const message = view.document.createElement("textarea");
+    view.document.body.append(message);
+    press("End", message);
+    scrolledTo(200);
+    logList.dispatchEvent(new view.Event("scrollend"));
+    expect(list.top).toBe(200);
+    press("End", view.document.body);
+    logList.dispatchEvent(new view.WheelEvent("wheel", { deltaY: 100 }));
+    scrolledTo(300);
+    logList.dispatchEvent(new view.Event("scrollend"));
+    expect(list.top).toBe(300);
   });
 
   it("stays where he scrolled to when a new exchange is added, and follows at the end", () => {

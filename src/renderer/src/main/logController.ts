@@ -18,6 +18,8 @@ import { marksAskedWithElement, type MarksAskedWith } from "../marksPanel.ts";
 const MAX_LOG_ENTRIES = 160;
 const MAX_UNSPOKEN_REPLIES = 50;
 const MAX_KEPT_CARDS = 50;
+/** Keys that move a list up (the space bar does with Shift). */
+const KEYS_UP = new Set(["ArrowUp", "PageUp", "Home", " "]);
 
 export interface Detail {
   items: DetailItem[];
@@ -396,6 +398,39 @@ export function createLogController(deps: LogControllerDeps): LogController {
     logPinned = true;
     stayAtEnd();
   }
+
+  /** He is about to move the list up: nothing may pull it back to the end under his hand. */
+  function letGo(): void {
+    if (settling !== null) cancelAnimationFrame(settling);
+    settling = null;
+  }
+
+  // Where the end is changes on the way there, as rows come into view, so the key stops short.
+  let wantsEnd = false;
+  logList.addEventListener(
+    "wheel",
+    (event) => {
+      wantsEnd = false;
+      if (event.deltaY < 0) letGo();
+    },
+    { passive: true },
+  );
+  logList.addEventListener("pointerdown", (event) => {
+    wantsEnd = false;
+    const isScrollbar = event.target === logList && event.offsetX >= logList.clientWidth;
+    if (isScrollbar) letGo();
+  });
+  document.addEventListener("keydown", (event) => {
+    // The keys move the list when the focus is in it, and also when he only clicked in it.
+    const at = event.target;
+    const isForList = at === document.body || (at instanceof HTMLElement && logList.contains(at));
+    wantsEnd = isForList && event.key === "End";
+    if (isForList && KEYS_UP.has(event.key)) letGo();
+  });
+  logList.addEventListener("scrollend", () => {
+    if (wantsEnd) logToEnd();
+    wantsEnd = false;
+  });
 
   function logItemKind(item: Element): LogItemKind {
     if (item.classList.contains("log-day")) return { kind: "day" };
