@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PersistentWinWorker } from "../src/core/platform/windows.ts";
 
 /**
@@ -148,14 +148,18 @@ describe("requests that wait for the worker's turn", () => {
     });
     return worker;
   }
-  function start(ms: Readonly<Record<string, number>>, requestTimeoutMs = 5_000) {
+  function start(
+    ms: Readonly<Record<string, number>>,
+    requestTimeoutMs = 5_000,
+    startAllowanceMs = 0,
+  ) {
     const asked: string[] = [];
     let spawned = 0;
     const worker = new PersistentWinWorker({
       command: "win-hands.exe",
       args: ["--serve"],
       requestTimeoutMs,
-      startAllowanceMs: 0,
+      startAllowanceMs,
       spawnProcess: () => {
         spawned += 1;
         return serialWorker(ms, asked) as never;
@@ -208,6 +212,43 @@ describe("requests that wait for the worker's turn", () => {
     } finally {
       worker.dispose();
     }
+  });
+
+  describe("with the real limits", () => {
+    beforeEach(() => void vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] }));
+    afterEach(() => void vi.useRealTimers());
+    /** When each of these requests, asked at once, was answered or failed, in seconds. */
+    async function settledAt(worker: PersistentWinWorker, verbs: readonly string[]) {
+      const start = Date.now();
+      const all = Promise.all(
+        verbs.map((verb) =>
+          worker.call(verb, {}).then(
+            () => ({ ok: true, at: (Date.now() - start) / 1_000 }),
+            () => ({ ok: false, at: (Date.now() - start) / 1_000 }),
+          ),
+        ),
+      );
+      await vi.advanceTimersByTimeAsync(400_000);
+      return await all;
+    }
+
+    it("fail together when each new worker hangs as well", async () => {
+      const { worker, spawned } = start({ controls: 1e9 }, 10_000, 20_000);
+      const settled = await settledAt(worker, Array.from({ length: 8 }, () => "controls"));
+      worker.dispose();
+      // The first has had all the time a starting worker gets; the others share the next one's.
+      expect(settled.map(({ at }) => at)).toEqual([30, ...Array.from({ length: 7 }, () => 40)]);
+      expect(settled.some(({ ok }) => ok)).toBe(false);
+      expect(spawned()).toBe(2);
+    });
+
+    it("are not cut short behind others that are answered in time", async () => {
+      const { worker, spawned } = start({ controls: 9_000 }, 10_000, 20_000);
+      const settled = await settledAt(worker, Array.from({ length: 5 }, () => "controls"));
+      worker.dispose();
+      expect(settled).toEqual([9, 18, 27, 36, 45].map((at) => ({ ok: true, at })));
+      expect(spawned()).toBe(1);
+    });
   });
 
   it("all fail when the worker is disposed", async () => {
