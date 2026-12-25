@@ -95,6 +95,15 @@ export const ConfigSchema = z.object({
    * "standard", "large", "xl", or the full path of any GGUF model file.
    */
   brain: z.string().default("auto"),
+  /**
+   * A better brain he asked for (`tier`) while she thinks with `meanwhile`, kept until it is
+   * here or given up, so that Settings can offer to go on after a restart. It counts only while
+   * `brain` is still `meanwhile`: any other choice of his since then stands.
+   */
+  brainOnItsWay: z
+    .object({ tier: z.string().max(300), meanwhile: z.string().max(4096) })
+    .nullable()
+    .default(null),
   /** How much conversation she can hold in mind at once, in tokens. More uses more memory. */
   contextSize: z.number().int().min(4096).max(131072).default(16384),
   /** How long she may think to herself before answering, in tokens. 0 answers at once. */
