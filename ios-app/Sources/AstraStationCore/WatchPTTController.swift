@@ -60,6 +60,12 @@ public struct PushToTalkResponse: Codable, Equatable, Sendable {
     public var astraMood: AstraMood {
         AstraMood(lossy: mood)
     }
+
+    /// What she answered. Nil while she has not: the PC sends an empty reply then.
+    public var words: String? {
+        let words = reply?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return words.isEmpty ? nil : words
+    }
 }
 
 /// Outcome of a Push-to-Talk turn against `POST /api/companion/ptt`.

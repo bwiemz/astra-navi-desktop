@@ -44,7 +44,13 @@ public final class WatchStationViewModel: ObservableObject {
     @Published public var localQuietMode: Bool {
         didSet { sharedDefaults?.set(localQuietMode, forKey: Self.quietKey) }
     }
-    @Published public var speakRepliesAloud = true
+    @Published public var speakRepliesAloud: Bool {
+        didSet { sharedDefaults?.set(!speakRepliesAloud, forKey: Self.unreadKey) }
+    }
+    /// In the background she says nothing aloud. Her words are on the page.
+    var isInBackground = false {
+        didSet { if isInBackground { stopSpeaking() } }
+    }
     @Published public var quickPrompt = ""
 
     public let audio = WatchAudioBridge()
@@ -52,6 +58,7 @@ public final class WatchStationViewModel: ObservableObject {
     static let pcOnlyWords = "Approve on PC only: this touches something a watch may not decide."
     static let cutShortWords = "The command is too long to show here whole."
     private static let unreachableWords = "Your PC didn't answer."
+    private static let answersThereWords = "She heard you and answers at your PC."
     private static let notPairedWords = "Open Astra on your iPhone and sign in there once."
     private static let isOverWords =
         "Your iPhone is no longer paired with that PC. What you did last may not have reached it."
@@ -66,6 +73,7 @@ public final class WatchStationViewModel: ObservableObject {
     static let handoffPage = "handoff"
     static let statusPage = "status"
     private static let quietKey = "astra_watch_quiet"
+    private static let unreadKey = "astra_watch_answers_not_read"
 
     private let sharedDefaults = UserDefaults(suiteName: CompanionWidgetSnapshot.appGroupSuite)
     private var shownNews: CompanionWidgetSnapshot?
@@ -95,6 +103,7 @@ public final class WatchStationViewModel: ObservableObject {
         self.station = credentialStore.beforeAny
         self.outbox = outbox
         self.localQuietMode = sharedDefaults?.bool(forKey: Self.quietKey) ?? false
+        self.speakRepliesAloud = !(sharedDefaults?.bool(forKey: Self.unreadKey) ?? false)
         #if canImport(WatchKit)
         self.hapticEngine = WatchHapticEngine(driver: WatchKitHapticDriver())
         #else
@@ -781,15 +790,15 @@ public final class WatchStationViewModel: ObservableObject {
         switch outcome {
         case let .replied(response):
             lastTranscript = response.transcript
-            lastReply = response.reply
+            lastReply = response.words ?? Self.answersThereWords
             bannerMessage = nil
-            if speakRepliesAloud, let reply = response.reply {
-                audio.speakReply(reply)
+            if speakRepliesAloud, !isInBackground, let words = response.words {
+                audio.speakReply(words)
             }
             await refresh()
         case let .accepted(response):
             lastTranscript = response.transcript
-            lastReply = response.reply ?? "She heard you and answers at your PC."
+            lastReply = response.words ?? Self.answersThereWords
             bannerMessage = nil
         case .queuedOffline:
             bannerMessage = Self.wordsWaitWords
@@ -966,6 +975,7 @@ public struct WatchStationView: View {
         .onDisappear { model.stopPolling() }
         .onChange(of: scenePhase) { phase in
             if phase == .active { model.startPolling() } else { model.stopPolling() }
+            model.isInBackground = phase == .background
         }
         .onChange(of: model.pages) { pages in
             // The page in front was answered or taken back: what came of it is on the first.

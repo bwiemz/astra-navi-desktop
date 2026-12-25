@@ -233,7 +233,7 @@
           "ok": true,
           "status": "accepted",
           "transcript": "Status check on my build?",
-          "reply": null,
+          "reply": "",
           "mood": "thinking",
           "expression": "thinking",
           "at": "2026-12-06T18:01:00.000Z"

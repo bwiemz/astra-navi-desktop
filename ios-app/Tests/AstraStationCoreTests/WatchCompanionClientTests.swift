@@ -303,6 +303,22 @@ final class WatchCompanionClientTests: XCTestCase {
         }
     }
 
+    /// The PC accepts a question before she has answered it, with an empty reply.
+    func testAnEmptyReplyIsNoAnswerOfHers() throws {
+        let ptt = try XCTUnwrap(try loadWatchFixture()["ptt"] as? [String: Any])
+        let turn = try XCTUnwrap(ptt["textTurn"] as? [String: Any])
+        func words(of name: String, saying reply: String? = nil) throws -> String? {
+            var body = try XCTUnwrap((turn[name] as? [String: Any])?["body"] as? [String: Any])
+            if let reply { body["reply"] = reply }
+            return try JSONDecoder().decode(PushToTalkResponse.self, from: try json(body)).words
+        }
+        XCTAssertEqual(try words(of: "repliedResponse"), "All green! Step 2 of 5 finished two minutes ago.")
+        XCTAssertNil(try words(of: "acceptedResponse"))
+        XCTAssertNil(try words(of: "repliedResponse", saying: " \n"))
+        XCTAssertNil(PushToTalkResponse(ok: true, status: "accepted").words)
+        XCTAssertEqual(try words(of: "acceptedResponse", saying: " Ten minutes.\n"), "Ten minutes.")
+    }
+
     // MARK: - Haptic Alert Engine + DND Respect
 
     func testHapticPatternsMatchFixtureAndRespectDnd() async throws {

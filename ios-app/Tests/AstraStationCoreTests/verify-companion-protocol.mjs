@@ -936,7 +936,14 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       const ptt = watchFixture.endpoints.companionPtt;
       const written = [];
       for (const path of [ptt, ptt, "/say"]) {
-        written.push((await post(path, json, { text, id, waitForReplyMs: 0 })).status);
+        const answered = await post(path, json, { text, id, waitForReplyMs: 0 });
+        written.push(answered.status);
+        // What the apps read as "she has not answered yet".
+        const { status, body } = textTurn.acceptedResponse;
+        if (path === ptt && answered.status === status) {
+          assert.equal(answered.json.status, body.status);
+          assert.equal(answered.json.reply, body.reply);
+        }
       }
       // Her reply belongs to the first one. The others are only told that she has it.
       assert.deepEqual(written, [200, 202, 202]);

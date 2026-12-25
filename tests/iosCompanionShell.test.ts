@@ -434,7 +434,10 @@ describe("the iPhone and iPad app", () => {
   it("makes the id of a message once, with the words, and gives it to every way they go", async () => {
     const view = await watch("WatchStationView.swift");
     for (const [name, ways] of [
-      ["sendTextPushToTalk", ["id: message,", "requestId: message.uuidString,", "id: message, for:"]],
+      [
+        "sendTextPushToTalk",
+        ["id: message,", "requestId: message.uuidString,", "id: message, for:"],
+      ],
       ["sendVoiceClip", ["id: message,", "requestId: message.uuidString,"]],
     ] as const) {
       const body = new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(view)?.[0] ?? "";
@@ -446,6 +449,41 @@ describe("the iPhone and iPad app", () => {
       const sends = body.match(/pttController\.send\w+\(|WatchRelayRequest\(|outbox\.enqueue\(/g);
       expect(sends, name).toHaveLength(ways.length);
     }
+  });
+
+  it("reads her answer aloud on the watch only to somebody who is there and wants it", async () => {
+    const audio = await watch("WatchAudioBridge.swift");
+    const body = (name: string): string =>
+      new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(audio)?.[0] ?? "";
+    // The category of a recording would be heard in Silent Mode.
+    const speak = body("speakReply");
+    const quiet = speak.indexOf("setCategory(.soloAmbient)");
+    expect(quiet).toBeGreaterThan(0);
+    expect(speak.indexOf("synthesizer.speak(")).toBeGreaterThan(quiet);
+    expect(speak).toMatch(/guard [^\n]*!isRecording else/);
+    // He talks: she is quiet before the microphone opens.
+    const record = body("startRecording");
+    expect(record.indexOf("stopSpeaking()")).toBeGreaterThan(0);
+    expect(record.indexOf("setCategory(.playAndRecord")).toBeGreaterThan(
+      record.indexOf("stopSpeaking()"),
+    );
+    expect(body("speakingEnded")).toContain("giveSoundBack()");
+
+    const view = await watch("WatchStationView.swift");
+    expect(view).toContain("didSet { if isInBackground { stopSpeaking() } }");
+    expect(view).toContain("model.isInBackground = phase == .background");
+    expect(view.match(/audio\.speakReply\(/g)).toHaveLength(1);
+    // Turned off, it stays off after the watch app was closed.
+    expect(view).toContain("sharedDefaults?.set(!speakRepliesAloud, forKey: Self.unreadKey)");
+    expect(view).toContain(
+      "self.speakRepliesAloud = !(sharedDefaults?.bool(forKey: Self.unreadKey) ?? false)",
+    );
+    expect(view).toMatch(
+      /if speakRepliesAloud, !isInBackground, let words = response\.words \{\s*audio\.speakReply\(words\)/,
+    );
+    // The PC sends an empty reply while she has not answered: that is not shown as her answer.
+    expect(view.match(/lastReply = response\.words \?\? Self\.answersThereWords/g)).toHaveLength(2);
+    expect(view).not.toMatch(/response\.reply/);
   });
 
   it("does what is tapped on the watch only for the PC whose page was shown", async () => {
@@ -467,7 +505,9 @@ describe("the iPhone and iPad app", () => {
     for (const [, name, given] of tapped) expect(given, name).toMatch(/for: station$/);
     // It is read in the same drawing as the rest: never when the button's work begins.
     expect(pages.match(/model\.station\b/g)).toHaveLength(3);
-    expect(pages.match(/var body: some View \{\n(?: +\/\/[^\n]*\n)* +let station = model\.station\n/g)).toHaveLength(3);
+    expect(
+      pages.match(/var body: some View \{\n(?: +\/\/[^\n]*\n)* +let station = model\.station\n/g),
+    ).toHaveLength(3);
 
     const method = (name: string): string =>
       new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(model)?.[0] ?? "";
@@ -538,7 +578,9 @@ describe("the iPhone and iPad app", () => {
       );
     }
     expect(ask).toMatch(/case \.sent:\s*said\.append\("Sent to Astra\."\)/);
-    expect(ask).toMatch(/case \.waits where flushed\.heldBack == nil:\s*said\.append\("Kept on this phone\./);
+    expect(ask).toMatch(
+      /case \.waits where flushed\.heldBack == nil:\s*said\.append\("Kept on this phone\./,
+    );
     expect(ask).toMatch(/case \.dropped:\s*said\.append\(AstraIntentStationConfig\.droppedWords\)/);
     expect(note).toMatch(/guard told\?\.fate == \.waits else \{\s*return[^\n]*droppedWords/);
     expect(intents).toMatch(/droppedWords = "[^"]*neither sent nor kept\."/);
