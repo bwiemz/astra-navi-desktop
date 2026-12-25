@@ -125,9 +125,11 @@ Every optional helper starts **Off** so nothing downloads behind your back:
 - **Talk by Voice:** Click the **Microphone** button (or say *"Astra"* if you enabled the wake
   word). You can interrupt her naturally mid-sentence — say *"Stop talking and keep going"* to
   silence her voice without canceling a task, or *"Wait, change that to Tuesday"* to steer her.
-- **Quick Controls:** Hover over Astra to see quick toggles for **Push-to-Talk**, **Avatar-Only
-  Mode**, **Quiet 1h / Tuck**, **Click-Through Lock** (so clicks pass through her window), and the
-  instant **Hands-Off Kill Switch** (immediately stops all desktop actions).
+- **Quick Controls:** Point at Astra to see four buttons above her head: **Quiet** (for one hour),
+  **Hands off** (immediately stops all desktop actions), **Settings**, and **More**. Behind **More**
+  are **Only show her**, **Let clicks go through her**, subtitles, her light and her moves.
+- **What can I ask?** The message box shows examples that fit what you have set up. The **+** button
+  adds files; you can also drop them on her or paste them.
 
 ### Everyday Prompts to Try
 
@@ -143,14 +145,17 @@ Every optional helper starts **Off** so nothing downloads behind your back:
 ### Understanding the Ask-First Permission Card & One-Click Undo
 
 Whenever Astra wants to create, edit, or delete a file — or run a system action — she pauses and
-shows a **4-row preview card** before changing anything:
+shows a **question card** before changing anything:
 
 ![Ask-First 4-row safety preview card before saving grocery-list.txt](media/guide-ask-permission.png)
 
-1. **Action & target:** Exactly what she wants to change and where.
-2. **Reversibility:** Whether an instant backup snapshot is ready (so you can click **Undo**).
-3. **Blast radius:** How many files are affected and confirmation that nothing leaves your PC.
-4. **Preview diff:** Expand to inspect the exact lines before clicking **Allow once** or **Don't**.
+1. **What it touches:** Which files or folders, and how many.
+2. **Can it be undone?** Whether she keeps a copy first (so you can click **Undo**).
+3. **Is anything sent?** Whether something leaves your PC, and where to.
+4. **Exactly what will run or change:** The whole text. **Allow once** only works after you have seen
+   its end; **Don't allow** always works.
+
+When she cannot tell one of these, the card says so instead of guessing.
 
 Once you click **Allow once**, Astra completes the task and gives you a one-click **Undo** button
 right above the chat box:
