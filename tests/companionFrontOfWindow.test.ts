@@ -392,7 +392,7 @@ describe("the ring that drags her window", () => {
     }));
     const selectors = (region: string): string[] =>
       rules.filter((rule) => rule.region === region).map((rule) => rule.selector);
-    expect(selectors("drag")).toEqual([".grip", ".grip::after"]);
+    expect(selectors("drag")).toEqual([".grip"]);
     const own = selectors("no-drag").join(", ");
     const grip = companion.byId("grip");
     const controls = companion.queryAll<HTMLElement>(

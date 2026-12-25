@@ -692,7 +692,8 @@ export const STAGE_FRAME = {
   width: 280,
   height: 430,
   bodyHeight: 232,
-  feet: 39,
+  /** On her ring, clear above the plate that says what she is doing (style.css). */
+  feet: 56,
   /** Kept free over her head when she is zoomed larger than the stage. */
   headroom: 12,
 } as const;

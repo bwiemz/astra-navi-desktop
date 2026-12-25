@@ -57,17 +57,35 @@ describe("where she stands on her stage", () => {
   it.each(Object.entries(BODIES))("draws a character %s as tall as any other, with the feet on the ring", (_, body) => {
     const down = onStage(body, DEFAULT_MODEL_FRAMING, body.centerX, feet(body));
     const up = onStage(body, DEFAULT_MODEL_FRAMING, body.centerX, head(body));
-    expect(down.up).toBeCloseTo(39, 5);
+    expect(down.up).toBeCloseTo(56, 5);
     expect(up.up - down.up).toBeCloseTo(232, 5);
     expect(down.x).toBeCloseTo(140, 5);
   });
 
+  it("has her feet in the middle of the ring, and the plate that says what she does below it", async () => {
+    const css = await readFile(join(import.meta.dirname, "../src/renderer/src/style.css"), "utf8");
+    const px = (rule: string, of: string): number => {
+      const body = new RegExp(`\\n${rule.replaceAll(".", "\\.")} \\{([^}]*)\\}`).exec(css)?.[1] ?? "";
+      const value = new RegExp(`\\n {2}${of}: (?:calc\\()?(\\d+)px`).exec(body)?.[1];
+      expect(value, `${of} of ${rule}`).toBeDefined();
+      return Number(value);
+    };
+    const ring = px(".grip", "bottom");
+    expect(ring + px(".grip", "height") / 2).toBe(STAGE_FRAME.feet);
+    // It grows from its middle: two lines of its words are 40px at every text size.
+    expect(css).toMatch(/\n\.status-pill \{[^}]*transform: translate\(-50%, 50%\);/);
+    const middle = px(".status-pill", "bottom");
+    expect(middle + 20).toBeLessThan(ring);
+    expect(middle - 20).toBeGreaterThanOrEqual(0);
+    expect(css).toMatch(/\n\.status-pill-label \{[^}]*-webkit-line-clamp: 2;/);
+  });
+
   it("keeps the feet on the ring while she is made larger or smaller", () => {
     const body = BODIES["17 units tall"] as Body;
-    for (const scale of [0.45, 0.8, 1.3, 1.6]) {
+    for (const scale of [0.45, 0.8, 1.3, 1.5]) {
       const framing = { ...DEFAULT_MODEL_FRAMING, scale };
-      expect(onStage(body, framing, 0, feet(body)).up, `scale ${scale}`).toBeCloseTo(39, 5);
-      expect(framedHeadTopPx(framing), `scale ${scale}`).toBeCloseTo(39 + 232 * scale, 5);
+      expect(onStage(body, framing, 0, feet(body)).up, `scale ${scale}`).toBeCloseTo(56, 5);
+      expect(framedHeadTopPx(framing), `scale ${scale}`).toBeCloseTo(56 + 232 * scale, 5);
     }
   });
 
@@ -94,10 +112,10 @@ describe("where she stands on her stage", () => {
     const winged: Body = { centerX: 0, centerY: 5, height: 10, width: 30 };
     expect(onStage(winged, DEFAULT_MODEL_FRAMING, -15, 5).x).toBeGreaterThanOrEqual(-0.001);
     expect(onStage(winged, DEFAULT_MODEL_FRAMING, 15, 5).x).toBeLessThanOrEqual(280.001);
-    expect(onStage(winged, DEFAULT_MODEL_FRAMING, 0, 0).up).toBeCloseTo(39, 5);
+    expect(onStage(winged, DEFAULT_MODEL_FRAMING, 0, 0).up).toBeCloseTo(56, 5);
     // A character with the arms held out is not: the usual size has room for them.
     const armsOut: Body = { centerX: 0, centerY: 5, height: 10, width: 10.5 };
-    expect(onStage(armsOut, DEFAULT_MODEL_FRAMING, 0, 10).up).toBeCloseTo(39 + 232, 5);
+    expect(onStage(armsOut, DEFAULT_MODEL_FRAMING, 0, 10).up).toBeCloseTo(56 + 232, 5);
   });
 
   it("stands between the camera's two ends, however small the character is", () => {
