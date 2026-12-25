@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { type Document, type HTMLElement, Window } from "happy-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -213,5 +214,17 @@ describe("plainWords", () => {
     );
     expect(plainWords(reply)).toBe("Costs\nOne\ntwo\na, b\n1, 2\nDone: c\nd\nls");
     expect(reply.querySelector(".code-copy")?.textContent).toBe("Copy");
+  });
+});
+
+describe("the caret", () => {
+  const css = readFileSync(new URL("../src/renderer/src/style.css", import.meta.url), "utf8");
+
+  it("stands still for who asked for less motion, wherever it stands", () => {
+    expect(css.match(/animation: [^;]*\bcaret 1s/g)).toEqual([
+      "animation: var(--caret-blinks, caret 1s",
+    ]);
+    const calm = css.slice(css.indexOf("@media (prefers-reduced-motion: reduce)"));
+    expect(calm).toMatch(/^@media[^@]*?\.reply \{\s+--caret-blinks: none;\s+\}/);
   });
 });

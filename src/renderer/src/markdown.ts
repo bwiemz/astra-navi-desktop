@@ -76,6 +76,19 @@ const STRUCK = /(?<![\p{L}\p{N}~])~~(?![\s~])([^~\n]+?)(?<!\s)~~(?!~)/gu;
 const SLANTED = /(?<![\p{L}\p{N}*])\*(?![\s*])([^*\n]+?)(?<!\s)\*(?![\p{L}\p{N}*])/gu;
 const SLANTED_LOW = /(?<=^|[\s([]|&quot;|&#39;)_(?![\s_])([^_\n]+?)(?<!\s)_(?![\p{L}\p{N}_])/gu;
 
+/** A word in which a line could end though it holds no blank: after a dash or a question mark. */
+const MAY_BREAK_INSIDE = /[-?](?=\S)/;
+
+/**
+ * Keeps each word of code on one line, so that `--exclude` never reads as `--` and `exclude`. A
+ * mark that forbids the break would do it too, but it would be copied along with the code.
+ */
+function wholeWords(escapedCode: string): string {
+  return escapedCode.replace(/\S+/g, (word) =>
+    MAY_BREAK_INSIDE.test(word) ? `<span class="word">${word}</span>` : word,
+  );
+}
+
 /** Puts finished markup aside and gives back the mark that stands for it. */
 type Lift = (html: string) => string;
 
@@ -274,7 +287,7 @@ function codeHtml(fence: Fence, lines: readonly string[]): string {
   return (
     `<div class="code-box"><div class="code-head"><span class="code-label">${escapeHtml(fence.language) || "Code"}</span>` +
     `<button type="button" class="code-copy" aria-label="Copy code block">Copy</button></div>` +
-    `<pre><code>${escapeHtml(code.replace(TURNS_TEXT_AROUND, ""))}</code></pre></div>`
+    `<pre><code>${wholeWords(escapeHtml(code.replace(TURNS_TEXT_AROUND, "")))}</code></pre></div>`
   );
 }
 

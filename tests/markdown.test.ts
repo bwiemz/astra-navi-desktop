@@ -8,6 +8,8 @@ const codeBox = (label: string, code: string): string =>
   '<button type="button" class="code-copy" aria-label="Copy code block">Copy</button></div>' +
   `<pre><code>${code}</code></pre></div>`;
 
+/** A word of code in which a line may not end. */
+const word = (written: string): string => `<span class="word">${written}</span>`;
 describe("renderMarkdown", () => {
   it("escapes markup in the assistant's text", () => {
     const html = renderMarkdown('<img src=x onerror="alert(1)"> & <script>');
@@ -217,7 +219,7 @@ describe("renderMarkdown", () => {
 
   it("takes the characters that turn text around out of fenced code too", () => {
     const html = renderMarkdown("```\nrm -rf ‮fdp.txt‬ build ⁦x⁩\n```");
-    expect(html).toBe(codeBox("Code", "rm -rf fdp.txt build x"));
+    expect(html).toBe(codeBox("Code", `rm ${word("-rf")} fdp.txt build x`));
     // Everything else in a fence stays letter for letter.
     expect(renderMarkdown("```\n  a  <b> &amp; **c**\n```")).toBe(
       codeBox("Code", "  a  &lt;b&gt; &amp;amp; **c**"),
@@ -262,7 +264,7 @@ describe("renderMarkdown", () => {
       "<ol><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ol>",
     );
     expect(renderMarkdown("1. a\n   ```sh\n   ls\n     -l\n   ```\n2. b")).toBe(
-      `<ol><li>a${codeBox("sh", "ls\n  -l")}</li><li>b</li></ol>`,
+      `<ol><li>a${codeBox("sh", `ls\n  ${word("-l")}`)}</li><li>b</li></ol>`,
     );
     expect(renderMarkdown("- a\n\n  more\n\n- b\n\nafter")).toBe(
       "<ul><li><p>a</p><p>more</p></li><li>b</li></ul><p>after</p>",
@@ -281,6 +283,21 @@ describe("renderMarkdown", () => {
   });
 
   it("shows a task list's boxes with a word for each", () => {
+  it("keeps an option whole in code, and the code itself letter for letter", () => {
+    const code = "zip --exclude '*.raw' a-b -r \"x\"\n\tcurl https://a.example/?q=1 | tee - x?";
+    const html = renderMarkdown(`\`\`\`sh\n${code}\n\`\`\``);
+    const inside = /<code>(.*)<\/code>/s.exec(html)?.[1] ?? "";
+    expect(
+      [...inside.matchAll(/<span class="word">(.*?)<\/span>/g)].map((found) => found[1]),
+    ).toEqual(["--exclude", "a-b", "-r", "https://a.example/?q=1"]);
+    expect(
+      inside
+        .replace(/<[^>]*>/g, "")
+        .replaceAll("&#39;", "'")
+        .replaceAll("&quot;", '"'),
+    ).toBe(code);
+  });
+
     expect(renderMarkdown("- [ ] buy\n- [x] *cook*\n- [y] no")).toBe(
       '<ul><li class="task"><span class="task-mark" role="img" aria-label="Not done"></span>buy</li>' +
         '<li class="task"><span class="task-mark is-done" role="img" aria-label="Done"></span><em>cook</em></li>' +
