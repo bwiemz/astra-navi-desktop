@@ -11,7 +11,7 @@ import type { CompanionStateData } from "../companionState.ts";
 import { isHelperModelNotDownloaded } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
 import { sayAsFor, type VocabularyEntry } from "../vocabulary.ts";
-import type { ProsodyHints, VoiceBackend } from "./backend.ts";
+import { HEARD_WHOLE, type ProsodyHints, type VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues, type UserVocalTone } from "./expressiveAudio.ts";
 import {
   cleanForSpeech,
@@ -231,6 +231,10 @@ interface QueuedSpeechItem {
   turnId?: string;
   /** Per-utterance deduplication key for first-audible-frame callbacks. */
   utteranceKey: string;
+  /** Its sentence goes on in the next item: it was cut off to be heard sooner. */
+  continues?: true;
+  /** The rest of the sentence the item before it began, so it follows without a pause. */
+  follows?: true;
 }
 
 interface PlaybackTimelineEntry {
@@ -293,6 +297,8 @@ export class Speaker {
   private readonly options: SpeakerOptions;
   private readonly thinkStripper = new ThinkBlockStripper();
   private splitter: SentenceSplitter;
+  /** The last sentence queued was cut early, and its rest has not come yet. */
+  private sentenceOpen = false;
   private dualSegmenter: DualLanguageSegmenter | null;
   private queue: QueuedSpeechItem[] = [];
   private working = false;
@@ -375,6 +381,11 @@ export class Speaker {
    */
   get quiet(): boolean {
     return !this.working && this.queue.length === 0 && this.kept === null;
+  }
+
+  /** Whether more of her speech is on its way: a sentence waits or is being made, and no pause holds it. */
+  get moreComing(): boolean {
+    return this.kept === null && (this.queue.length > 0 || this.synthesising !== null);
   }
 
   /** True from `pauseForBargeIn` until `resume`, `discardRest` or `stop`. */
@@ -496,7 +507,8 @@ export class Speaker {
         this.enqueueDualPairs(pairs, false);
         return;
       }
-      this.enqueue(this.splitter.push(cleanDelta));
+      const sentences = this.splitter.push(cleanDelta);
+      this.enqueue(sentences, this.splitter.cutFirstPieceEarly);
     } finally {
       this.queuedTurnIdOverride = prevOverride;
     }
@@ -518,6 +530,7 @@ export class Speaker {
     }
     if (tail) this.enqueue(this.splitter.push(tail));
     this.enqueue(this.splitter.flush());
+    this.sentenceOpen = false;
   }
 
   /** Speaks one whole piece of text, for example a sample of a newly chosen voice. */
@@ -553,6 +566,7 @@ export class Speaker {
     this.cutShort = false;
     this.thinkStripper.reset();
     this.splitter = this.createSplitter();
+    this.sentenceOpen = false;
     this.dualSegmenter?.reset();
     this.activeUtterance = null;
     this.playbackTimeline = [];
@@ -720,14 +734,18 @@ export class Speaker {
     await this.options.backend.restIfIdle?.();
   }
 
-  /** Queues sentences to speak; while paused they join the kept ones instead. */
-  private enqueue(sentences: string[]): void {
+  /**
+   * Queues sentences to speak; while paused they join the kept ones instead. `firstGoesOn`: the
+   * first of them is only the start of its sentence.
+   */
+  private enqueue(sentences: string[], firstGoesOn = false): void {
     if (sentences.length === 0 || !this.canSpeak) return;
     const lang = this.options.language;
     const into = this.kept ?? this.queue;
     const turnId = this.queuedTurnIdOverride ?? this.currentTurnId ?? undefined;
     const utteranceKey = turnId ? `turn:${turnId}` : this.activeUtteranceKey;
-    for (const sentence of sentences) {
+    for (const [i, sentence] of sentences.entries()) {
+      const continues = firstGoesOn && i === 0;
       into.push({
         spokenText: sentence,
         spokenLanguage: lang,
@@ -735,7 +753,10 @@ export class Speaker {
         ...(this.tagQueued ? { outsideText: true as const } : {}),
         ...(turnId ? { turnId } : {}),
         utteranceKey,
+        ...(continues ? { continues: true as const } : {}),
+        ...(this.sentenceOpen ? { follows: true as const } : {}),
       });
+      this.sentenceOpen = continues;
     }
     this.startWork();
   }
@@ -763,6 +784,12 @@ export class Speaker {
       });
     }
     this.startWork();
+  }
+
+  /** How much of what is made has not been heard yet. */
+  private soundAheadMs(): number {
+    const last = this.playbackTimeline[this.playbackTimeline.length - 1];
+    return last ? Math.max(0, last.startedAtMs + last.durationMs - Date.now()) : 0;
   }
 
   /** Starts working through the queue, unless that is under way or her speech is paused. */
@@ -1011,6 +1038,10 @@ export class Speaker {
               spokenText,
               item.spokenLanguage,
               prosody,
+              {
+                continues: item.continues === true,
+                soundAheadMs: () => this.soundAheadMs(),
+              },
             )) {
               if (generation !== this.generation) break;
               if (chunk.samples.length === 0) continue;
@@ -1021,6 +1052,7 @@ export class Speaker {
               }
               const chunkText = chunk.text?.trim() || spokenText;
               const isFirst = chunkCount === 0;
+              const joined = !isFirst || item.follows === true;
               this.emitAudioChunk({
                 item,
                 samples: chunk.samples,
@@ -1033,8 +1065,8 @@ export class Speaker {
                 leadingPauseMs: isFirst ? effectiveLeadingPause : 0,
                 trailingPauseMs: isFirst ? effectiveTrailingPause : 0,
                 partialPcm: chunk.partialPcm,
-                isStreamingChunk: chunkCount > 0 || chunk.partialPcm === true,
-                gapMs: chunkCount > 0 ? 15 : 120,
+                isStreamingChunk: joined || chunk.partialPcm === true,
+                gapMs: joined ? 15 : 120,
                 gainScale: prosody.gainScale,
                 speedScale: prosody.speedScale,
                 subtitleMeta,
@@ -1056,6 +1088,7 @@ export class Speaker {
                 voiceText,
                 item.spokenLanguage,
                 prosody,
+                { ...HEARD_WHOLE, continues: item.continues === true },
               )) {
                 if (generation !== this.generation) break;
                 if (chunk.samples.length === 0) continue;
@@ -1090,8 +1123,8 @@ export class Speaker {
               gestureHints: prosodyPlan.gestureHints,
               leadingPauseMs: effectiveLeadingPause,
               trailingPauseMs: effectiveTrailingPause,
-              isStreamingChunk: false,
-              gapMs: 120,
+              isStreamingChunk: item.follows === true,
+              gapMs: item.follows === true ? 15 : 120,
               gainScale: prosody.gainScale,
               speedScale: prosody.speedScale,
               subtitleMeta,

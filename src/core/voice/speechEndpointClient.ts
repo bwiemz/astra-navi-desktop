@@ -4,7 +4,8 @@ import type { DuplexVoiceProbeResult } from "../../shared/nativeVoiceIpc.ts";
 import type { LanguageCode } from "../languages.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
-import type { VoiceBackend } from "./backend.ts";
+import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
+import type { SpeechContext, VoiceBackend } from "./backend.ts";
 import { describeVoiceBackendEngine } from "./osSpeechVoice.ts";
 import { floatToPcm16le } from "./pcm16.ts";
 import { findFirstAudibleSampleIndex } from "./speaker.ts";
@@ -48,6 +49,8 @@ export interface TalkerPcmChunkEvent {
   readonly audibleSampleIndex: number;
   readonly emittedAtMs: number;
   readonly source: "http-audio-speech" | "apache2-pcm-cascade";
+  /** The cues the voice already drew from these samples, so nobody draws them again. */
+  readonly cues?: ExpressiveCueFrame[];
 }
 
 export type TalkerUnavailableReason = "NO_REAL_TTS_BACKEND" | "ABORTED" | "SYNTHESIS_ERROR";
@@ -688,6 +691,7 @@ export class Apache20StreamingPcmTalker {
     turnStartedPerfMs: number;
     signal: AbortSignal;
     framePacingMs?: number;
+    context?: SpeechContext;
     onPcmChunk: (chunk: TalkerPcmChunkEvent) => void;
   }): Promise<TalkerStreamResult> {
     if (options.signal.aborted || !options.text.trim()) {
@@ -743,7 +747,7 @@ export class Apache20StreamingPcmTalker {
     let firstAudibleSampleIndex = -1;
     let effectiveRate = this.sampleRate;
 
-    const emitFrame = (samples: Float32Array, sr: number): void => {
+    const emitFrame = (samples: Float32Array, sr: number, cues?: ExpressiveCueFrame[]): void => {
       if (options.signal.aborted || samples.length === 0) return;
       this.pendingFrames.push(samples);
       const active = this.pendingFrames.shift();
@@ -770,6 +774,7 @@ export class Apache20StreamingPcmTalker {
         audibleSampleIndex: localAudibleIdx,
         emittedAtMs,
         source: "apache2-pcm-cascade",
+        ...(cues ? { cues } : {}),
       });
       chunkCount += 1;
       totalSamples += active.length;
@@ -795,16 +800,19 @@ export class Apache20StreamingPcmTalker {
       const pacingMs = Math.max(0, Math.min(25, Math.trunc(options.framePacingMs ?? 0)));
       const lang: LanguageCode = options.language ?? "en";
       if (typeof activeBackend.synthesizeStream === "function") {
-        for await (const chunk of activeBackend.synthesizeStream(options.text, lang, {
-          speedScale: options.prosody.tempo,
-          mood: options.prosody.mood,
-        })) {
+        const prosody = { speedScale: options.prosody.tempo, mood: options.prosody.mood };
+        for await (const chunk of activeBackend.synthesizeStream(
+          options.text,
+          lang,
+          prosody,
+          options.context,
+        )) {
           if (options.signal.aborted) {
             this.drainAudioBuffer();
             break;
           }
           effectiveRate = chunk.sampleRate;
-          emitFrame(chunk.samples, effectiveRate);
+          emitFrame(chunk.samples, effectiveRate, chunk.cues);
           if (pacingMs > 0 && !options.signal.aborted) {
             await waitPacing(pacingMs);
           }

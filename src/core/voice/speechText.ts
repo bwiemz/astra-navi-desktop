@@ -607,6 +607,7 @@ export class SentenceSplitter {
   private pending = "";
   private insideCode = false;
   private emittedFirstClause = false;
+  private cutEarly = false;
 
   constructor(options: SentenceSplitterOptions = {}) {
     this.firstClauseFlush = options.firstClauseFlush === true;
@@ -628,14 +629,25 @@ export class SentenceSplitter {
   push(delta: string): string[] {
     this.pending += delta;
     const sentences: string[] = [];
+    let first = false;
     for (;;) {
-      const cut = this.findBoundary();
+      const { cut, early } = this.findBoundary();
       if (cut === -1) break;
       const sentence = this.pending.slice(0, cut);
       this.pending = this.pending.slice(cut);
       this.collect(sentence, sentences);
+      if (early && sentences.length === 1) first = true;
     }
+    this.cutEarly = first;
     return sentences;
+  }
+
+  /**
+   * Whether the first piece the last `push` gave back was cut out of a sentence to be heard
+   * sooner, so the same sentence goes on after it.
+   */
+  get cutFirstPieceEarly(): boolean {
+    return this.cutEarly;
   }
 
   /** Call at the end of the reply for whatever is left. */
@@ -821,14 +833,14 @@ export class SentenceSplitter {
     return -1;
   }
 
-  private findBoundary(): number {
+  private findBoundary(): { cut: number; early: boolean } {
     const sentCut = this.findSentenceBoundary();
     if (this.firstClauseFlush && !this.emittedFirstClause && !this.insideCode) {
       const clauseLimit = sentCut === -1 ? this.pending.length : sentCut;
       const clauseCut = this.findFirstClauseBoundary(clauseLimit);
-      if (clauseCut !== -1) return clauseCut;
+      if (clauseCut !== -1) return { cut: clauseCut, early: clauseCut !== sentCut };
     }
-    return sentCut;
+    return { cut: sentCut, early: false };
   }
 }
 

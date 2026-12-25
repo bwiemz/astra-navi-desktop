@@ -39,7 +39,7 @@ import {
   type IfcValueLabel,
   type ShadowIfcVerdict,
 } from "../shadowIfc.ts";
-import type { VoiceBackend } from "./backend.ts";
+import type { SpeechContext, VoiceBackend } from "./backend.ts";
 import type { LanguageCode } from "../languages.ts";
 import {
   classifyAmbientSpeakerRisk,
@@ -158,6 +158,11 @@ export interface DuplexTurnExecutionInput {
   readonly voice?: string;
   readonly framePacingMs?: number;
   readonly suppressDefaultPlaybackCallback?: boolean;
+  /**
+   * Set when every item of the stream is a finished text: what the voice may know about it. Each
+   * then goes to a voice of our own uncut, which knows best where it can be said in pieces.
+   */
+  readonly uncut?: SpeechContext;
   readonly fetchImpl?: typeof fetch;
   readonly onPolicyClearedChunk?: (chunk: PolicyClearedTalkerChunk) => void;
   readonly onPcmChunk?: (chunk: TalkerPcmChunkEvent) => void;
@@ -1115,6 +1120,7 @@ export class ThinkerTalkerDuplexCoordinator {
               turnStartedPerfMs,
               signal: controller.signal,
               framePacingMs: input.framePacingMs,
+              ...(input.uncut ? { context: input.uncut } : {}),
               onPcmChunk: handleChunk,
             });
           }
@@ -1127,6 +1133,7 @@ export class ThinkerTalkerDuplexCoordinator {
             turnStartedPerfMs,
             signal: controller.signal,
             framePacingMs: input.framePacingMs,
+            ...(input.uncut ? { context: input.uncut } : {}),
             onPcmChunk: handleChunk,
           });
         }
@@ -1164,7 +1171,16 @@ export class ThinkerTalkerDuplexCoordinator {
         }
 
         // Flush on safe clause boundary outside [...], {...}, <...> so prosody tags and embedded JSON never split mid-token.
-        const splitIdx = findSafeClauseSplitIndex(pendingBuffer, firstAudibleAtMs === null);
+        if (input.uncut && !useHttpSpeech) {
+          const text = pendingBuffer;
+          pendingBuffer = "";
+          await flushSegment(text);
+          continue;
+        }
+        const splitIdx = findSafeClauseSplitIndex(
+          pendingBuffer,
+          !input.uncut && firstAudibleAtMs === null,
+        );
         if (splitIdx > 0) {
           const segment = pendingBuffer.slice(0, splitIdx);
           pendingBuffer = pendingBuffer.slice(splitIdx);

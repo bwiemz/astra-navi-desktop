@@ -14,7 +14,13 @@ import {
   padTrailingSilence,
 } from "../voiceCloneStudio.ts";
 import { isPrivateLanHost } from "../workerMesh.ts";
-import type { ProsodyHints, SpokenAudio, SpokenAudioStreamChunk, VoiceBackend } from "./backend.ts";
+import type {
+  ProsodyHints,
+  SpeechContext,
+  SpokenAudio,
+  SpokenAudioStreamChunk,
+  VoiceBackend,
+} from "./backend.ts";
 import { extractExpressiveCues } from "./expressiveAudio.ts";
 import {
   disposeKokoro,
@@ -23,6 +29,7 @@ import {
   type KokoroQuantization,
 } from "./kokoroModel.ts";
 import { loadKokoro } from "./kokoroProcess.ts";
+import { pauseAfterMs, trimSilence } from "./speechEdges.ts";
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 
 export type { KokoroLikeEngine, KokoroQuantization } from "./kokoroModel.ts";
@@ -130,8 +137,20 @@ function splitFirstClauseEarly(clause: string): string[] {
   return [words.slice(0, 6).join(" "), words.slice(6).join(" ")].filter(Boolean);
 }
 
-/** Splits input text along sentence/clause boundaries for low-latency CPU audio streaming. */
-export function splitStreamingClauses(text: string): string[] {
+/** Every piece takes as long to make as about this many letters more: the silence around it. */
+const LETTERS_PER_CALL = 20;
+/** Room for a piece that takes longer than the ones before it did. */
+const SLOWER_THAN_USUAL = 1.3;
+
+/**
+ * Splits input text along sentence/clause boundaries for low-latency CPU audio streaming. The
+ * start of a long first clause is cut off as well, so sound begins sooner, unless
+ * `firstClauseEarly` is false.
+ */
+export function splitStreamingClauses(
+  text: string,
+  options: { firstClauseEarly?: boolean } = {},
+): string[] {
   const clean = text.replace(/\s+/g, " ").trim();
   if (!clean) return [];
   const raw = clean
@@ -139,6 +158,7 @@ export function splitStreamingClauses(text: string): string[] {
     .map((s) => s.trim())
     .filter(Boolean);
   if (raw.length === 0) return [clean];
+  if (options.firstClauseEarly === false) return raw;
   const first = raw[0];
   if (!first) return raw;
   return [...splitFirstClauseEarly(first), ...raw.slice(1)];
@@ -167,6 +187,8 @@ export class OnnxVoice implements VoiceBackend {
   private readonly onnxPoolSessionId: string;
   private engine: Promise<KokoroLikeEngine> | null = null;
   private synthesizing = false;
+  /** How long a letter takes to make here, smoothed over the last pieces; null before the first. */
+  private msPerLetter: number | null = null;
 
   static sharedCacheSize(): number {
     return SHARED_KOKORO_ENGINES.size;
@@ -308,18 +330,23 @@ export class OnnxVoice implements VoiceBackend {
     sentence: string,
     language: LanguageCode,
     prosody?: ProsodyHints,
+    context?: SpeechContext,
   ): AsyncGenerator<SpokenAudioChunk> {
     if (!this.supports(language)) {
       throw new Error(
         `${this.label} does not bundle voices for "${language}"; route JA/ZH to Qwen3StreamingTtsBackend or FullVoice.`,
       );
     }
-    const clauses = splitStreamingClauses(sentence);
-    if (clauses.length === 0) return;
+    const uncut = splitStreamingClauses(sentence, { firstClauseEarly: false });
+    if (uncut.length === 0) return;
     this.synthesizing = true;
     const pool = this.resolveOnnxPool();
     try {
       const tts = await this.getEngine();
+      // Asked only now: loading takes time, and what she still has to say runs out meanwhile.
+      const clauses = this.runsOutBefore(uncut[0] ?? "", context)
+        ? splitStreamingClauses(sentence)
+        : uncut;
       const runGenerate = async (
         clause: string,
         opts: { voice: string; speed: number },
@@ -341,17 +368,25 @@ export class OnnxVoice implements VoiceBackend {
         const clause = clauses[i];
         if (!clause) continue;
         try {
+          const began = performance.now();
           const audio = await runGenerate(clause, {
             voice: resolved.kokoroVoice,
             speed,
           });
+          this.noteTime(clause, performance.now() - began);
           emitted += 1;
+          const goesOn = i + 1 < clauses.length || context?.continues === true;
+          const samples = trimSilence(
+            audio.audio,
+            audio.sampling_rate,
+            pauseAfterMs(clause, goesOn) / speed,
+          );
           yield {
             chunkIndex: i,
             text: clause,
-            samples: audio.audio,
+            samples,
             sampleRate: audio.sampling_rate,
-            cues: extractExpressiveCues(audio.audio, audio.sampling_rate),
+            cues: extractExpressiveCues(samples, audio.sampling_rate),
           };
         } catch (error) {
           if (error instanceof HelperModelNotDownloadedError) throw error;
@@ -366,6 +401,22 @@ export class OnnxVoice implements VoiceBackend {
     } finally {
       this.synthesizing = false;
     }
+  }
+
+  /**
+   * Whether she would fall silent before the whole of `clause` could be made. Only then is its
+   * start worth cutting off and saying first: a phrase said in two pieces sounds broken.
+   */
+  private runsOutBefore(clause: string, context?: SpeechContext): boolean {
+    if (!context?.soundAheadMs) return true;
+    const perLetter = this.msPerLetter ?? Number.POSITIVE_INFINITY;
+    const needed = (clause.length + LETTERS_PER_CALL) * perLetter * SLOWER_THAN_USUAL;
+    return context.soundAheadMs() < needed;
+  }
+
+  private noteTime(clause: string, tookMs: number): void {
+    const now = tookMs / (clause.length + LETTERS_PER_CALL);
+    this.msPerLetter = this.msPerLetter === null ? now : this.msPerLetter * 0.6 + now * 0.4;
   }
 
   async rest(): Promise<void> {

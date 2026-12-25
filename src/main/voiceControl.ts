@@ -180,6 +180,13 @@ export {
  */
 
 const CONVERSATION_WINDOW_MS = 25_000;
+
+/** How often it is looked at whether her next clause still comes, once playback ran empty. */
+const GAP_LOOK_MS = 125;
+/** A clause that takes longer than this to make is not waited for: she counts as silent. */
+const LONGEST_GAP_MS = 20_000;
+/** How long her voice is still in the room after the last sample played: wireless speakers are late. */
+const ECHO_LINGERS_MS = 250;
 /**
  * With her name required, how long a conversation may run on follow-ups alone. Without a
  * limit, a television talking after one exchange would keep being answered for ever.
@@ -221,6 +228,10 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   let speakThisReply = false;
   let trackTts = false;
   let speakerPlaying = false;
+  /** Her audio was cut off by us, so the window's next "nothing left" is no natural end. */
+  let silenced = false;
+  let gapWatch: ReturnType<typeof setInterval> | null = null;
+  let echoCover: ReturnType<typeof setTimeout> | null = null;
   let conversationOpenUntil = 0;
   let lastNamedAt = 0;
   let replyWasInitiated = false;
@@ -589,6 +600,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
 
   /** Her audio stops now; what she had still to say is not touched (paused or not). */
   function silenceNow(): void {
+    silenced = true;
     cancelVoicedActivityFiller();
     fillerPlayer.setActiveFillerEndMs(0);
     bargeIn.endSpeaking();
@@ -634,6 +646,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     // Also for the rest of this reply: text still arriving after a stop must stay unspoken.
     speakThisReply = false;
     trackTts = false;
+    forgetPlaybackTimers();
     speakerPlaying = false;
     listener?.setGuarded(false);
     // Paused speech goes too; a reply left with words unsaid is reported as not read aloud.
@@ -1419,7 +1432,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       {
         isListening: () => listening,
         isMicMuted: () => micMuted,
-        isSpeakerPlaying: () => speakerPlaying,
+        isSpeakerPlaying: () => speakerPlaying || echoCover !== null,
         incrementAudioBlocks: () => {
           debugAudioBlocks += 1;
         },
@@ -1463,9 +1476,59 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     );
   }
 
+  function forgetPlaybackTimers(): void {
+    if (gapWatch !== null) clearInterval(gapWatch);
+    if (echoCover !== null) clearTimeout(echoCover);
+    gapWatch = null;
+    echoCover = null;
+  }
+
+  /** What tells her own voice from his is put away: nothing of hers is in the room any more. */
+  function endEchoCover(): void {
+    listener?.setGuarded(false);
+    selfEchoDetector.clearAudioRef();
+    legacyAec?.reset();
+    legacyRefRing?.clear();
+    activeAec3?.reset();
+    activeAec3RefRing?.clear();
+  }
+
+  /** The window says her audio began, or that it has nothing left to play. */
   function setSpeakerPlaying(speaking: boolean): void {
+    forgetPlaybackTimers();
+    if (speaking || !speakerPlaying || !speaker?.moreComing) {
+      playbackChanged(speaking);
+      return;
+    }
+    // Playback ran empty while her next clause is being made. She has not finished: for the
+    // echo canceller, the guard and the turn she is still speaking, until nothing more comes.
+    let looks = 0;
+    let quietLooks = 0;
+    gapWatch = setInterval(() => {
+      looks += 1;
+      // Two looks, because a clip handed to the window is no longer coming and not yet playing.
+      quietLooks = speaker?.moreComing ? 0 : quietLooks + 1;
+      if (quietLooks < 2 && looks * GAP_LOOK_MS < LONGEST_GAP_MS) return;
+      forgetPlaybackTimers();
+      playbackChanged(false);
+    }, GAP_LOOK_MS);
+    gapWatch.unref?.();
+  }
+
+  function playbackChanged(speaking: boolean): void {
     speakerPlaying = speaking;
-    listener?.setGuarded(speaking);
+    if (speaking) {
+      silenced = false;
+      listener?.setGuarded(true);
+    } else if (silenced) {
+      endEchoCover();
+    } else {
+      echoCover = setTimeout(() => {
+        echoCover = null;
+        endEchoCover();
+      }, ECHO_LINGERS_MS);
+      echoCover.unref?.();
+    }
     selfEchoDetector.notePlaybackState(speaking, nowMs());
     if (speaking) {
       interruptedForCurrentSpeech = false;
@@ -1475,11 +1538,6 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
       // A drain, often the gap between two sentences: only what already played is closed.
       selfEcho.playbackIdle();
       bargeIn.endSpeaking();
-      selfEchoDetector.clearAudioRef();
-      legacyAec?.reset();
-      legacyRefRing?.clear();
-      activeAec3?.reset();
-      activeAec3RefRing?.clear();
     }
     // The follow-up window starts when she stops talking, not when she started.
     if (!speaking && !replyWasInitiated) {
@@ -1635,6 +1693,7 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
   }
 
   async function dispose(): Promise<void> {
+    forgetPlaybackTimers();
     cancelVoicedActivityFiller();
     holdState.cancelCalledTimer();
     unsubscribeCallHushing?.();
