@@ -69,6 +69,8 @@ const OwnSchema = z.object({
   /** A moment, or for a whole-day entry the day after its last. */
   end: z.string().nullable().default(null),
   allDay: z.boolean().default(false),
+  /** When it was put on the list. Entries of versions before this field have none. */
+  addedAt: z.string().optional(),
 });
 type OwnEntry = z.infer<typeof OwnSchema>;
 const OwnFile = z.object({ version: z.literal(1), entries: z.array(z.unknown()) });
@@ -466,6 +468,7 @@ export class Agenda {
     },
     all: () => this.own,
     words: (entry) => [entry.title],
+    at: (entry) => entry.addedAt,
     remove: (gone) => {
       this.own = this.own.filter((entry) => !gone.has(entry));
     },
@@ -531,6 +534,7 @@ export class Agenda {
       start: allDay ? dayText(start) : start.toISOString(),
       end: end ? (allDay ? dayText(end) : end.toISOString()) : null,
       allDay,
+      addedAt: this.now().toISOString(),
     };
     this.own.push(entry);
     try {

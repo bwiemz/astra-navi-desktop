@@ -246,6 +246,7 @@ export class RoutineWatch {
     ready: () => readIfBusyBefore(this.sealed, () => this.load()),
     all: () => Object.entries(this.data.seen),
     words: ([, { title }]) => [title],
+    at: ([, { at }]) => at[0],
     remove: (gone) => {
       const ids = new Set([...gone].map(([id]) => id));
       this.data.seen = Object.fromEntries(
