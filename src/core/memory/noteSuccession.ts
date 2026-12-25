@@ -68,7 +68,10 @@ const ONLY_THERE =
   /\b(?:at|for|from)\s+(?:(?:his|her|their|my|the)\s+)?(?:work|home|school|office)\b/;
 
 /** Every word the user goes by: the fixed ones, how he is addressed, and a name saved in a note. */
-function namesOfUser(memories: readonly Memory[], userAddress: string | undefined): Set<string> {
+export function namesOfUser(
+  memories: readonly Memory[],
+  userAddress: string | undefined,
+): Set<string> {
   const names = new Set([...USER_WORDS, ...namesIn(userAddress ?? "")]);
   for (const memory of memories) {
     if (memory.subject === "owner" && /^(?:first_|full_|nick)?name$/.test(memory.field ?? "")) {

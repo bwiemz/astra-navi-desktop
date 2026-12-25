@@ -1,3 +1,6 @@
+import { fold, TIME_WORDS } from "./noteParties.ts";
+import { placeKinds } from "./placeNames.ts";
+
 /**
  * Tells a question about someone's past ("Where did I live before Dubai?") from a request that
  * only holds a word like "before" or "old" ("Run the tests before you commit", "Rename the old
@@ -16,6 +19,9 @@ const OWN = String.raw`(?:my|our|his|her|their|captain['’]s|\p{L}+['’]s)`;
 const PERSON = String.raw`(?:i|we|he|she|they|(?:the\s+)?captain|the\s+user)(?![\p{L}'’])`;
 const DID = String.raw`(?:\b(?:did|was|were|had)(?:n['’]?t)?|(?<=\p{L})['’]d)`;
 const YEAR = String.raw`(?:19|20)\d\d`;
+const DAY_OR_MONTH =
+  "(?:(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day|January|February|March|April|May|June|July|" +
+  "August|September|October|November|December|Christmas|Easter)";
 const LIFE_VERBS = "lived|worked|resided|studied|owned|drove|stayed|grew";
 const PAST_ADJECTIVES = "old|older|former|previous|prior|past|earlier|last|first|original";
 /** "My old folder" is a thing on the computer, not a part of anyone's past. */
@@ -25,7 +31,7 @@ const COMPUTER_THINGS =
   "backups?|settings?|scripts?|tests?|changes?|requests?|tasks?|reminders?|questions?|answers?|" +
   "orders?|repl(?:y|ies)|chats?|searches|commands?";
 /** Not "home page" or "address book". */
-const NO_THING_OF_A_COMPUTER = String.raw`(?!['’]?\p{L}|\s+(?:pages?|screens?|director(?:y|ies)|folders?|files?|buttons?|bars?|books?|fields?|forms?|assistant|server|network|row|tab)\b)`;
+const NO_THING_OF_A_COMPUTER = String.raw`(?!['’]?(?!s\b)\p{L}|\s+(?:pages?|screens?|director(?:y|ies)|folders?|files?|buttons?|bars?|books?|fields?|forms?|assistant|server|network|row|tab)\b)`;
 const HOMES =
   "add?ress(?:es)?|homes?|residences?|(?:zip|post(?:al)?)\\s*codes?|houses?|flats?|apartments?|" +
   "streets?|cit(?:y|ies)|towns?|villages?|neighbou?rhoods?|countr(?:y|ies)";
@@ -36,7 +42,20 @@ const ADDRESS_WORDS =
 const PART_OF_A_PAST: readonly RegExp[] = [
   // "I need my previous address for a tax form", "my old street", "my address in 2023".
   new RegExp(
-    String.raw`\b${OWN}\s+(?:${PAST_ADJECTIVES})\s+(?:(?:home|street|postal|work)\s+)?(?:${PARTS_OF_A_LIFE})${NO_THING_OF_A_COMPUTER}`,
+    String.raw`\b${OWN}\s+(?:${PAST_ADJECTIVES})\s+(?:(?:home|street|postal|work|two|three|four|five|few|\d+)\s+)?(?:${PARTS_OF_A_LIFE})${NO_THING_OF_A_COMPUTER}`,
+    "iu",
+  ),
+  // "The address I had before moving", "the city I was in when", "places I've lived".
+  new RegExp(
+    String.raw`\b(?:${HOMES}|places?|jobs?|employers?)\s+(?:that\s+|where\s+|which\s+)?${PERSON}\s+(?:had|was|were|${LIFE_VERBS})(?:\s+(?:living|staying|registered|at|in))?\s+(?:before|until|previously|earlier|back|then|in|when|while|during)\b`,
+    "iu",
+  ),
+  new RegExp(
+    String.raw`\b(?:${HOMES}|places?|jobs?|employers?)\s+(?:that\s+|where\s+|which\s+)?(?:(?:i|we|they)(?:['’]ve|\s+have)|(?:he|she)(?:['’]s|\s+has))\s+(?:ever\s+)?(?:had|${LIFE_VERBS})\b`,
+    "iu",
+  ),
+  new RegExp(
+    String.raw`\b(?:add?ress(?:es)?|homes|residences?|jobs|employers)\s+(?:of|for|from|in|over)\s+the\s+(?:last|past)\s+(?:\p{L}+\s+|\d+\s+)?years\b`,
     "iu",
   ),
   new RegExp(
@@ -80,8 +99,38 @@ const PERSONS_PAST: readonly RegExp[] = [
     String.raw`\b(?:was|were|did)\b[^.?!]{0,40}\b(?:${OWN}|home|address)${NO_THING_OF_A_COMPUTER}[^.?!]{0,40}\b(?:before|previously|formerly|earlier|originally|back\s+then|${YEAR})\b`,
     "iu",
   ),
+  // The same the other way round: "Before Berlin, where was home?"
+  new RegExp(
+    String.raw`\bbefore\s+[^.?!]{1,40}\b(?:was|were)\s+(?:${OWN}\s+)?(?:${HOMES})${NO_THING_OF_A_COMPUTER}`,
+    "iu",
+  ),
+  // "Was Oslo my home?", "Did my address change?", "How many times have I moved?"
+  new RegExp(
+    String.raw`\b(?:was|were)(?:n['’]?t)?\s+(?!(?:it|this|that|there)\b)\p{L}+(?:\s+\p{L}+)?\s+${OWN}\s+(?:${HOMES})${NO_THING_OF_A_COMPUTER}`,
+    "iu",
+  ),
+  new RegExp(
+    String.raw`\b(?:has|did)\s+${OWN}\s+(?:home\s+)?(?:add?ress|home)\s+(?:ever\s+)?changed?\b`,
+    "iu",
+  ),
+  new RegExp(
+    String.raw`\bhow\s+(?:many\s+times|often)\s+(?:have|has|did)\s+${PERSON}\s+(?:already\s+|ever\s+)?(?:moved?|relocated?)\b(?!\s+(?:the|my|his|her|this|that|it|these|those)\b)`,
+    "iu",
+  ),
+  // "Where I was living last year", "my time in Oslo".
+  new RegExp(
+    String.raw`\b(?:where|what|which|who)\b[^.?!]{0,30}\b${PERSON}\s+(?:was|were)\s+(?:living|staying|working|studying|driving)\b`,
+    "iu",
+  ),
+  new RegExp(
+    String.raw`\b(?:[Mm]y|[Oo]ur|[Hh]is|[Hh]er|[Tt]heir|\p{L}+['’]s)\s+(?:time|years?|days|stay|life)\s+in\s+(?!${DAY_OR_MONTH})\p{Lu}`,
+    "u",
+  ),
   // "What did the workstation run before Arch Linux?" asks for what its name took the place of.
-  /\b(?:[Ww]hat|[Ww]hich|[Ww]ho)\b[^.?!]{0,40}\b(?:was|were|did|had)\b[^.?!]{0,60}\bbefore\s+(?!(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day)(?:\p{Lu}|\p{L}+\s*\?)/u,
+  new RegExp(
+    String.raw`\b(?:[Ww]hat|[Ww]hich|[Ww]ho)\b[^.?!]{0,40}\b(?:was|were|did|had)\b[^.?!]{0,60}\bbefore\s+(?!${DAY_OR_MONTH})(?:\p{Lu}|\p{L}+\s*\?)`,
+    "u",
+  ),
   // "Where am I originally from?", "my life before Dubai", "what do you know about my past?"
   new RegExp(
     String.raw`(?<!\p{L})${PERSON}[^.?!]{0,30}\b(?:originally\s+(?:from|come)|from\s+originally)\b`,
@@ -106,9 +155,23 @@ const PERSONS_PAST: readonly RegExp[] = [
     "iu",
   ),
 ];
-/** Said right after an answer, this asks on about the same person: "And before that?" */
+/** "And before that?", "What about before Berlin?": what stands after "before" tells the rest. */
 const BEFORE_THAT =
   /\b(?:and|or|what\s+about|how\s+about|where|what|who)\s+before\s+(?:that|then|this)\s*\?/iu;
+const JUST_BEFORE =
+  /^\W*(?:(?:ok(?:ay)?|so|well)[,\s]+)?(?:and|or|but|what\s+about|how\s+about|where|what|who),?\s+before\s+(\p{L}[^?!,;]*?)[\s.?!]*$/iu;
+
+function asksOn(sentence: string): boolean {
+  if (BEFORE_THAT.test(sentence)) return true;
+  const what = JUST_BEFORE.exec(sentence)?.[1];
+  if (what === undefined) return false;
+  if (/^(?:that|then|this)$/i.test(what)) return true;
+  // "And before Berlin?", but neither "And before lunch?" nor "And before Monday?".
+  const isName = /^\p{Lu}[\p{L}\p{N}.'’-]*(?:\s+\p{Lu}[\p{L}\p{N}.'’-]*)*$/u.test(what);
+  return placeKinds(what).length > 0 || (isName && !what.split(/\s+/).some(isTimeWord));
+}
+
+const isTimeWord = (word: string): boolean => TIME_WORDS.has(fold(word));
 
 const KANA = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const ASKS_JA = /[?？]|(?:か|っけ)[。\s]*$|何|どこ|いつ|誰|だれ|どの|どんな|教えて|覚えて/u;
@@ -132,14 +195,26 @@ function asksAboutPast(sentence: string): boolean {
     }
     return ASKS_ZH.test(sentence) && PERSONS_PAST_ZH.test(sentence) && !ADVICE_ZH.test(sentence);
   }
-  if (BEFORE_THAT.test(sentence)) return true;
+  if (asksOn(sentence)) return true;
   if (PART_OF_A_PAST.some((pattern) => pattern.test(sentence))) return true;
   return ASKS.test(sentence) && PERSONS_PAST.some((pattern) => pattern.test(sentence));
 }
 
+const sentencesOf = (query: string): string[] =>
+  query
+    .split(/(?<=[.!?。？！])\s*|\n+/u)
+    .map((sentence) => sentence.trim())
+    .filter((sentence) => sentence !== "");
+
 /** Returns true when a user query asks about someone's past rather than how things are now. */
 export function isHistoricalMemoryQuery(query: string): boolean {
-  return query
-    .split(/(?<=[.!?。？！])\s*|\n+/u)
-    .some((sentence) => sentence.trim() !== "" && asksAboutPast(sentence.trim()));
+  return sentencesOf(query).some(asksAboutPast);
+}
+
+/**
+ * True for a question that asks on about the one before it, and so leaves out whom and what it
+ * is about: "Where do I live?" "And before that?"
+ */
+export function asksOnAboutPast(query: string): boolean {
+  return sentencesOf(query).some(asksOn);
 }

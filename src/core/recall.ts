@@ -37,8 +37,14 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "./memory.ts";
-import { describeNoteAge, noteSuccession, type NoteAge } from "./memory/noteSuccession.ts";
-import { isHistoricalMemoryQuery } from "./memory/pastQuestion.ts";
+import { asksAboutUser, whoseNote, type WhoseNote } from "./memory/noteParties.ts";
+import {
+  describeNoteAge,
+  namesOfUser,
+  noteSuccession,
+  type NoteAge,
+} from "./memory/noteSuccession.ts";
+import { asksOnAboutPast, isHistoricalMemoryQuery } from "./memory/pastQuestion.ts";
 import { keyedDigest } from "./sealedColumns.ts";
 import { ftsQuery, ftsTrigramQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 import type { VaultRagIndex, VaultSearchHit } from "./vaultRag.ts";
@@ -1381,12 +1387,14 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
 const ASKS_FOR_A_HOME =
   /\b(?:liv(?:e[ds]?|ing)|resid\w+|add?ress(?:es)?|homes?|houses?|flats?|apartments?|streets?|cit(?:y|ies)|towns?|countr(?:y|ies)|(?:zip|post(?:al)?)\s*codes?|moved?|originally|past|life)\b|[住家搬昔]|地址|引っ越|过去|過去/iu;
 const OVERTAKEN_NOTES_SHOWN = 3;
+const WHOSE_FIRST: readonly WhoseNote[] = ["asked for", "his own", "someone else's"];
 
 /**
  * The notes a newer one has overtaken that a question about someone's past asks for. Her
  * standing notes leave them out and a search may miss them, since "my old address" has no word
  * of "Captain lives in Oslo". Old homes answer a question about a home; any other note has to
- * share a word with the question, itself or in the note that overtook it.
+ * share a word with the question, itself or in the note that overtook it. When the question
+ * tells whose past it means, notes about others are left out: "my old address" is his own.
  */
 export function overtakenNotesFor(
   query: string,
@@ -1395,32 +1403,48 @@ export function overtakenNotesFor(
     userAddress?: string;
     exclusionPolicy?: ExclusionPolicy | null;
     skip?: (memory: Memory) => boolean;
+    /** What he said before this, which "And before that?" asks on about. */
+    saidBefore?: string | undefined;
   } = {},
 ): Recalled[] {
   if (!isHistoricalMemoryQuery(query)) return [];
-  const { userAddress, exclusionPolicy, skip } = options;
+  const { userAddress, exclusionPolicy, skip, saidBefore } = options;
+  const inFull = saidBefore && asksOnAboutPast(query) ? `${saidBefore}\n${query}` : query;
+  // "Where did Jo use to live?" asks about no "use" of anything.
+  const question = inFull.replace(/\bused?\s+to\b/gi, " ");
   const order = new Map(allMemories.map((memory, index) => [memory.id, index]));
   const { replacedBy, ages } = noteSuccession(allMemories, allMemories, order, userAddress);
   if (replacedBy.size === 0) return [];
   const byId = new Map(allMemories.map((memory) => [memory.id, memory]));
   const addressTerms = ["Captain", ...(userAddress ? [userAddress] : [])];
   // "My" and "I" are written as marks ("_poss"), which name no subject.
-  const asked = [...contentWords(query, addressTerms)].filter((word) => !word.startsWith("_"));
-  const asksForHome = ASKS_FOR_A_HOME.test(query);
-  return allMemories
-    .flatMap((memory) => {
-      const newerId = replacedBy.get(memory.id);
-      const age = ages.get(memory.id);
-      if (newerId === undefined || !age || skip?.(memory)) return [];
-      if (!isCleanAutoSurfaceMemory(memory) || exclusionPolicy?.isMemoryExcluded(memory)) return [];
-      const told = contentWords(`${memory.text}\n${byId.get(newerId)?.text ?? ""}`, addressTerms);
-      const shared = asked.filter((word) => told.has(word)).length;
-      if (shared === 0 && !(asksForHome && age.outdated === "home")) return [];
-      // "Where did Anna live before Dublin?": the note that holds most of it comes first.
-      return [{ memory, score: shared / Math.max(1, asked.length), age }];
-    })
-    .sort((a, b) => b.score - a.score || b.memory.updatedAt.localeCompare(a.memory.updatedAt))
-    .slice(0, OVERTAKEN_NOTES_SHOWN);
+  const asked = [...contentWords(question, addressTerms)].filter((word) => !word.startsWith("_"));
+  const asksForHome = ASKS_FOR_A_HOME.test(question);
+  const userNames = namesOfUser(allMemories, userAddress);
+  const found = allMemories.flatMap((memory) => {
+    const newerId = replacedBy.get(memory.id);
+    const age = ages.get(memory.id);
+    if (newerId === undefined || !age || skip?.(memory)) return [];
+    if (!isCleanAutoSurfaceMemory(memory) || exclusionPolicy?.isMemoryExcluded(memory)) return [];
+    const told = contentWords(`${memory.text}\n${byId.get(newerId)?.text ?? ""}`, addressTerms);
+    const shared = asked.filter((word) => told.has(word)).length;
+    if (shared === 0 && !(asksForHome && age.outdated === "home")) return [];
+    const whose = whoseNote(memory.text, question, userNames);
+    return [{ whose, hit: { memory, score: shared / Math.max(1, asked.length), age } }];
+  });
+  const isTold =
+    asksAboutUser(question, userNames) || found.some(({ whose }) => whose === "asked for");
+  // "Where did Anna live before Dublin?": the note that holds most of it comes first.
+  return found
+    .filter(({ whose }) => !isTold || whose !== "someone else's")
+    .sort(
+      (a, b) =>
+        WHOSE_FIRST.indexOf(a.whose) - WHOSE_FIRST.indexOf(b.whose) ||
+        b.hit.score - a.hit.score ||
+        b.hit.memory.updatedAt.localeCompare(a.hit.memory.updatedAt),
+    )
+    .slice(0, OVERTAKEN_NOTES_SHOWN)
+    .map(({ hit }) => hit);
 }
 
 /** Writes recalled memories as the short block put after the user's message with out-of-band 6-class badges. */
