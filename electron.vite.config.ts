@@ -21,8 +21,11 @@ export default defineConfig({
       sourcemap: "hidden",
       rollupOptions: {
         input: {
-          "main/index": resolve(import.meta.dirname, "src/main/index.ts"),
-          "cli/index": resolve(import.meta.dirname, "src/cli/index.ts"),
+          // What is started is a few lines that set V8 up and then import the program.
+          "main/index": resolve(import.meta.dirname, "src/entry/main/index.ts"),
+          "main/program": resolve(import.meta.dirname, "src/main/index.ts"),
+          "cli/index": resolve(import.meta.dirname, "src/entry/cli/index.ts"),
+          "cli/program": resolve(import.meta.dirname, "src/cli/index.ts"),
         },
         external: ["sharp", "onnxruntime-node", "typescript"],
       },

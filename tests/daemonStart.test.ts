@@ -181,3 +181,21 @@ describe.each(programs)("the astra program $name", ({ entry, skip }) => {
     120_000,
   );
 });
+
+describe("the built program behind the entry", () => {
+  const part = join(REPO_ROOT, "out", "cli", "program.js");
+
+  // `runsOwnCli` knows her command by its entry's name, so nothing else may run as it.
+  it.skipIf(!existsSync(part) && !hostToolRequired())(
+    "runs no command when it is started itself",
+    async () => {
+      const out = await new Promise<string>((resolve, reject) => {
+        execFile(process.execPath, [part, "--help"], (error, stdout, stderr) =>
+          error ? reject(error) : resolve(stdout + stderr),
+        );
+      });
+      expect(out).toBe("");
+    },
+    testLimit(30_000),
+  );
+});

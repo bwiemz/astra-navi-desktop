@@ -828,9 +828,13 @@ export function installHeadlessDaemonProcessGuards(
   };
 }
 
+/**
+ * True when Node was started on this very file. In a build it is a part that `src/entry/cli`
+ * imports, under a name `runsOwnCli` does not know: there it never runs as a program itself.
+ */
 function isExecutedDirectly(): boolean {
   const entry = process.argv[1];
-  if (!entry) return false;
+  if (!entry || !THIS_FILE.endsWith(".ts")) return false;
   try {
     return realpathSync(entry) === realpathSync(THIS_FILE);
   } catch {
@@ -838,10 +842,13 @@ function isExecutedDirectly(): boolean {
   }
 }
 
-if (isExecutedDirectly()) {
+/** Runs the command this process was started with; its result is the process's exit code. */
+export function runAsProgram(): void {
   // Before anything starts: no command, model server or other program it starts gets her key.
   holdPassphraseOutOfEnvironment();
   void runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });
 }
+
+if (isExecutedDirectly()) runAsProgram();
