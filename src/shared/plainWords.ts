@@ -228,3 +228,34 @@ export const REFUSAL_WORDS: Readonly<
     button: "Start a new conversation",
   },
 };
+
+/** A website that answered, but not with the file she asked it for. */
+export const NOT_SENT_WORDS: FailureWords = {
+  name: "The file was not sent",
+  sentence: "The website answered, but did not send the file.",
+  suggestion: "Wait a while, then try again.",
+  button: TRY_AGAIN,
+};
+
+/** Messages written by a machine for a programmer, and which everyday words stand for them. */
+const MACHINE_WORDS: readonly (readonly [pattern: RegExp, words: FailureWords])[] = [
+  [/\bENOENT\b/, FAILURE_WORDS.enoent],
+  [/\b(?:ENOSPC|EDQUOT)\b|^Insufficient disk space\b/, FILE_WORDS.full],
+  [/\bE(?:ACCES|PERM|ROFS)\b/, FILE_WORDS.refused],
+  [/\bE(?:BUSY|TXTBSY)\b/, FILE_WORDS.busy],
+  [/\bdoes not match the SHA-256\b/, FAILURE_WORDS.digest],
+  [/\b(?:operation|request) was aborted\b|\bAbortError\b/, STOPPED_WORDS],
+  [/\bECONNREFUSED\b/, FAILURE_WORDS.econnrefused],
+  [/\b(?:ETIMEDOUT|UND_ERR_\w*TIMEOUT)\b/, FAILURE_WORDS.timeout],
+  [
+    /\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ENETUNREACH|EHOSTUNREACH)\b|\bfetch failed\b|^(?:terminated|other side closed)$/,
+    NO_NETWORK_WORDS,
+  ],
+  [/\bfailed with HTTP \d{3}\b/, NOT_SENT_WORDS],
+  [/\b(?:Type|Reference|Range|Syntax)Error\b|\bis not a function\b|\bof (?:undefined|null)\b/, FAILURE_WORDS.programming],
+  [/\bE(?:IO|EXIST|MFILE|PIPE)\b/, FAILURE_WORDS.other],
+];
+
+/** The words for such a message; `null` for a sentence that was written to be read. */
+export const machineTextWords = (text: string): FailureWords | null =>
+  MACHINE_WORDS.find(([pattern]) => pattern.test(text))?.[1] ?? null;

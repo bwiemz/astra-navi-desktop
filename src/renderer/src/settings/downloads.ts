@@ -1,9 +1,11 @@
 import {
+  gigabytes,
   NO_BRAIN_DOWNLOAD,
   percentHere,
+  whyItStopped,
   type ModelDownloadStatusView,
 } from "../../../shared/brainDownload.ts";
-import { bridge, element, ipcErrorText, problemWords } from "./dom.ts";
+import { bridge, element, ipcErrorText, machineWords } from "./dom.ts";
 import { arrangeNotices } from "./notices.ts";
 
 /**
@@ -24,10 +26,7 @@ const listeners = new Set<(now: BrainDownload) => void>();
 /** Reads the settings again: which brain she uses, and which one she will change over to. */
 let readAgain: () => void = () => undefined;
 
-export function gigabytes(bytes: number): string {
-  const gb = bytes / 1e9;
-  return `${gb >= 10 ? Math.round(gb) : gb.toFixed(1)} GB`;
-}
+export { gigabytes };
 
 /** Only from a speed that was measured during this download. */
 function timeLeft(seconds: number | null): string {
@@ -49,10 +48,8 @@ function lineOf(now: ModelDownloadStatusView): string {
       return "It is here. She checks that nothing in it was changed.";
     case "paused":
       return `Paused at ${share}. What is here is kept.`;
-    case "error": {
-      const error = new Error(now.error ?? "");
-      return `It stopped at ${share}. ${ipcErrorText(error, problemWords(error)?.sentence ?? "Try again: it goes on where it stopped.")}`;
-    }
+    case "error":
+      return `It stopped at ${share}. ${whyItStopped(now)}`;
     default:
       return [share, timeLeft(now.etaSeconds)].filter(Boolean).join(", ");
   }
@@ -99,6 +96,9 @@ function draw(): void {
     element(title).textContent = titleOf(now);
     element<HTMLProgressElement>(`${part}-bar`).value = now.percent;
     element(`${part}-stats`).textContent = now.line;
+    const machine = now.state === "error" ? machineWords(new Error(now.error ?? "")) : null;
+    element(`${part}-details`).hidden = machine === null;
+    element(`${part}-machine`).textContent = machine ?? "";
     element(`${part}-stop`).hidden = !again;
     const button = element<HTMLButtonElement>(`${part}-toggle`);
     button.hidden = now.state === "ready" || now.state === "verifying";

@@ -3,6 +3,7 @@ import { aboutSize } from "../core/helperModels.ts";
 import {
   BRAIN_DOWNLOAD_ACTIONS,
   percentHere,
+  whyItStopped,
   type BrainDownloadAction,
   type ModelDownloadStatusView,
 } from "../shared/brainDownload.ts";
@@ -33,7 +34,7 @@ function brainDownloadText(now: ModelDownloadStatusView): string {
     case "paused":
       return `Paused. ${share}\n${goOn}`;
     case "error":
-      return `Stopped. ${share}\n${now.error ?? ""}\n${goOn}`;
+      return `Stopped. ${share}\n${whyItStopped(now)}\n${goOn}`;
     case "ready":
       return `${now.label} is here and checked.`;
   }

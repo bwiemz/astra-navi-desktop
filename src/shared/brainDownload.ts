@@ -1,4 +1,4 @@
-import { ACTION_WORDS, type FailureWords } from "./plainWords.ts";
+import { ACTION_WORDS, machineTextWords, type FailureWords } from "./plainWords.ts";
 
 /**
  * The download of her brain as its one owner (`core/engine/brainDownloads.ts`) knows it. The
@@ -59,6 +59,20 @@ export const NO_BRAIN_DOWNLOAD: ModelDownloadStatusView = {
 export function percentHere({ received, total }: { received: number; total: number }): number {
   if (total <= 0) return 0;
   return Math.min(received >= total ? 100 : 99, Math.round((received / total) * 100));
+}
+
+export function gigabytes(bytes: number): string {
+  const gb = bytes / 1e9;
+  return `${gb >= 10 ? Math.round(gb) : gb.toFixed(1)} GB`;
+}
+
+/** Why it stopped by itself, in one sentence. */
+export function whyItStopped(download: ModelDownloadStatusView): string {
+  const { error, freeDiskBytes: free, requiredBytes } = download;
+  if (free !== null && free < requiredBytes) {
+    return `Not enough space: ${gigabytes(free)} free, it needs ${gigabytes(requiredBytes)}.`;
+  }
+  return machineTextWords(error ?? "")?.sentence ?? (error || "It goes on where it stopped.");
 }
 
 /** What her own window shows of it, while it is under way or waits for him. */

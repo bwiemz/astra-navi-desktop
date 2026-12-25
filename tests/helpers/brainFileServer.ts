@@ -23,6 +23,8 @@ export interface BrainFileServer {
   finish(): void;
   /** The connection of every file that is being sent is lost. */
   cut(): void;
+  /** From now on a file arrives with other bytes than its checksum says, or as it should again. */
+  spoil(isSpoilt: boolean): void;
   /** The file, as it has to be on the disk. */
   bytesOf(id: BrainId): Buffer;
   close(): Promise<void>;
@@ -41,6 +43,7 @@ export async function serveBrains({ BRAIN_MODELS }: typeof models): Promise<Brai
   const paths = new Map(ids.map((id) => [new URL(BRAIN_MODELS[id].url).pathname, id]));
   const asked: { id: BrainId; from: number }[] = [];
   const open = new Map<ServerResponse, { bytes: Buffer; at: number }>();
+  let spoilt = false;
 
   const send = (to: ServerResponse, count: number): void => {
     const file = open.get(to);
@@ -74,7 +77,7 @@ export async function serveBrains({ BRAIN_MODELS }: typeof models): Promise<Brai
         ? { "content-range": `bytes ${from}-${bytes.length - 1}/${bytes.length}` }
         : {}),
     });
-    open.set(response, { bytes, at: from });
+    open.set(response, { bytes: spoilt ? Buffer.alloc(bytes.length) : bytes, at: from });
     response.on("close", () => open.delete(response));
     send(response, FIRST_BYTES);
   });
@@ -102,6 +105,9 @@ export async function serveBrains({ BRAIN_MODELS }: typeof models): Promise<Brai
     cut: () => {
       for (const to of open.keys()) to.destroy();
       open.clear();
+    },
+    spoil: (isSpoilt) => {
+      spoilt = isSpoilt;
     },
     bytesOf: (id) => files.get(id) ?? Buffer.alloc(0),
     close: async () => {

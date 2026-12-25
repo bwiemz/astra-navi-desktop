@@ -645,7 +645,7 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     settings.click("hotkey-save");
     await settings.settle();
     expect(settings.stamp()).toMatchObject({
-      text: "Could not register shortcut: Ctrl+Alt+F11. Another app may already be using it.",
+      text: "Your change was not saved: Could not register shortcut: Ctrl+Alt+F11. Another app may already be using it.",
       failed: true,
     });
     expect(settings.text("hotkey-status")).toBe("Not changed.");

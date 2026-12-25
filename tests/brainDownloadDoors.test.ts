@@ -101,7 +101,12 @@ describe("astra models brain", () => {
       });
 
       await cli("resume");
-      await until("downloading");
+      await vi.waitFor(() => expect(files.sending()).toBe(1), 10_000);
+      files.cut();
+      await until("error");
+      expect(await cli()).toContain("The internet or the other computer did not answer.");
+
+      await cli("resume");
       await vi.waitFor(() => expect(files.sending()).toBe(1), 10_000);
       files.finish();
       await until("ready");
