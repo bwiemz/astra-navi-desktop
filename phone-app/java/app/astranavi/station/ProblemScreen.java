@@ -25,6 +25,8 @@ final class ProblemScreen implements ScreenStack.Screen {
     /** Her page has just failed although the PC answered: it is not opened again without a tap. */
     private boolean waits;
     private boolean asking;
+    /** The next question to the PC is set already, for when the network has settled. */
+    private boolean due;
     private boolean onTop;
     private TextView status;
     private Button again;
@@ -131,6 +133,7 @@ final class ProblemScreen implements ScreenStack.Screen {
     @Override
     public void hidden() {
         onTop = false;
+        due = false;
         activity.root.removeCallbacks(knock);
     }
 
@@ -142,6 +145,7 @@ final class ProblemScreen implements ScreenStack.Screen {
     private void knockIn(long ms) {
         activity.root.removeCallbacks(knock);
         activity.root.postDelayed(knock, ms);
+        due = true;
     }
 
     /**
@@ -161,6 +165,7 @@ final class ProblemScreen implements ScreenStack.Screen {
             paint();
         }
         activity.root.removeCallbacks(knock);
+        due = false;
         String token = TokenVault.getToken(activity.prefs, MainActivity.KEY_ALERT_TOKEN);
         Thread t =
                 new Thread(
@@ -184,7 +189,8 @@ final class ProblemScreen implements ScreenStack.Screen {
                                             paint();
                                             status.setText(R.string.unreachable_still);
                                         }
-                                        if (onTop) knockIn(AGAIN_MS);
+                                        // An old answer does not put off what the network brought.
+                                        if (onTop && !due) knockIn(AGAIN_MS);
                                     });
                         },
                         "astra-knock");

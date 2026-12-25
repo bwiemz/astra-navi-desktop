@@ -254,6 +254,8 @@ describe("the phone's screens hold when things happen around them", () => {
     const problem = phone("ProblemScreen");
     expect(problem.match(/showStationThatAnswers\(\)/g)).toHaveLength(1);
     expect(problem).toMatch(/if \(there && onTop && \(byHand \|\| !waits\)\) \{\s*activity\.showStationThatAnswers\(\);/);
+    // The network that comes back is not put off by the answer to a question asked before it.
+    expect(problem).toContain("if (onTop && !due) knockIn(AGAIN_MS);");
     // A PC that was away in between is waited for as before.
     expect(problem).toMatch(/if \(!there && waits\) \{\s*waits = false;/);
     expect(method(phone("MainActivity"), "private void showProblem(")).toContain("boolean waits = pcAnswered && !held;");
