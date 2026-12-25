@@ -19,6 +19,8 @@ import type {
  *    elicitation requests!
  */
 
+const CLICK_NEEDED = "This one needs a click on the button. Enter will not auto-confirm it.";
+
 const ALLOWED_FIELD_TYPES = new Set(["string", "number", "integer", "boolean"]);
 const SAFE_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
 
@@ -100,14 +102,14 @@ export function validateClientFormInputs(
   for (const field of fields) {
     const ctrl = controls.get(field.key);
     if (!ctrl) {
-      if (field.required) return { ok: false, reason: `Missing input for required field "${field.key}".` };
+      if (field.required) return { ok: false, reason: `"${field.title ?? field.key}" is still missing.` };
       continue;
     }
 
     if (field.type === "boolean") {
       if (ctrl.tagName === "SELECT") {
         if (!ctrl.value) {
-          if (field.required) return { ok: false, reason: `Please select a value for "${field.title ?? field.key}".` };
+          if (field.required) return { ok: false, reason: `Please choose something for "${field.title ?? field.key}".` };
           continue;
         }
         content[field.key] = ctrl.value === "true";
@@ -120,7 +122,7 @@ export function validateClientFormInputs(
     const rawVal = ctrl.value;
     if (rawVal.trim() === "") {
       if (field.required) {
-        return { ok: false, reason: `Field "${field.title ?? field.key}" is required.` };
+        return { ok: false, reason: `"${field.title ?? field.key}" is still missing.` };
       }
       continue;
     }
@@ -128,19 +130,19 @@ export function validateClientFormInputs(
     if (field.type === "number" || field.type === "integer") {
       const parsed = Number(rawVal);
       if (!Number.isFinite(parsed)) {
-        return { ok: false, reason: `Field "${field.title ?? field.key}" must be a valid number.` };
+        return { ok: false, reason: `"${field.title ?? field.key}" must be a number.` };
       }
       if (field.type === "integer" && !Number.isInteger(parsed)) {
-        return { ok: false, reason: `Field "${field.title ?? field.key}" must be a whole integer.` };
+        return { ok: false, reason: `"${field.title ?? field.key}" must be a whole number.` };
       }
       if (field.minimum !== undefined && parsed < field.minimum) {
-        return { ok: false, reason: `Field "${field.title ?? field.key}" must be >= ${field.minimum}.` };
+        return { ok: false, reason: `"${field.title ?? field.key}" must be ${field.minimum} or more.` };
       }
       if (field.maximum !== undefined && parsed > field.maximum) {
-        return { ok: false, reason: `Field "${field.title ?? field.key}" must be <= ${field.maximum}.` };
+        return { ok: false, reason: `"${field.title ?? field.key}" must be ${field.maximum} or less.` };
       }
       if (field.enumValues && !field.enumValues.includes(parsed)) {
-        return { ok: false, reason: `Field "${field.title ?? field.key}" must match an allowed option.` };
+        return { ok: false, reason: `"${field.title ?? field.key}" must be one of the choices.` };
       }
       content[field.key] = parsed;
       continue;
@@ -150,17 +152,17 @@ export function validateClientFormInputs(
     if (field.minLength !== undefined && rawVal.length < field.minLength) {
       return {
         ok: false,
-        reason: `Field "${field.title ?? field.key}" must be at least ${field.minLength} character(s).`,
+        reason: `"${field.title ?? field.key}" is too short: ${field.minLength} characters or more.`,
       };
     }
     if (rawVal.length > field.maxLength) {
       return {
         ok: false,
-        reason: `Field "${field.title ?? field.key}" exceeds max length of ${field.maxLength}.`,
+        reason: `"${field.title ?? field.key}" is too long: ${field.maxLength} characters at most.`,
       };
     }
     if (field.enumValues && !field.enumValues.includes(rawVal)) {
-      return { ok: false, reason: `Field "${field.title ?? field.key}" must match an allowed option.` };
+      return { ok: false, reason: `"${field.title ?? field.key}" must be one of the choices.` };
     }
     content[field.key] = rawVal;
   }
@@ -224,7 +226,7 @@ export function mountMcpElicitationModal(
     try {
       const res = await api.respond(payload);
       if (!res.ok) {
-        setError(res.error ?? "Elicitation response was rejected.");
+        setError(res.error ?? "Your answer was not taken. Try again, or don't answer.");
         submitting = false;
         if (approveBtn && activePrompt) approveBtn.disabled = false;
         return;
@@ -237,7 +239,7 @@ export function mountMcpElicitationModal(
         advanceQueue();
       }
     } catch (error) {
-      setError(error instanceof Error ? error.message : "Failed to submit elicitation response.");
+      setError(error instanceof Error ? error.message : "Your answer could not be sent.");
       submitting = false;
       if (approveBtn && activePrompt) approveBtn.disabled = false;
     }
@@ -263,7 +265,7 @@ export function mountMcpElicitationModal(
     }
     const hasSensitive = (activePrompt.sensitiveFields?.length ?? 0) > 0;
     if (hasSensitive && sensitiveConsentBox?.checked !== true) {
-      setError("Explicit consent checkbox is required before submitting sensitive fields.");
+      setError("Tick the box first: this would send something private.");
       return;
     }
     void sendDecision({
@@ -290,9 +292,10 @@ export function mountMcpElicitationModal(
     const card = doc.createElement("div");
     card.className = "mcp-elicit-card mcp-elicit-malformed";
 
-    const heading = doc.createElement("h3");
+    const heading = doc.createElement("h2");
+    heading.id = "mcp-elicit-title";
     heading.className = "mcp-elicit-title";
-    heading.textContent = "Blocked Malformed MCP Elicitation Schema";
+    heading.textContent = "A connected app asked something I can't show you";
 
     const err = doc.createElement("p");
     err.id = "mcp-elicit-error";
@@ -308,7 +311,7 @@ export function mountMcpElicitationModal(
     disabledApprove.id = "mcp-elicit-approve";
     disabledApprove.type = "button";
     disabledApprove.className = "button button-primary";
-    disabledApprove.textContent = "Approve";
+    disabledApprove.textContent = "Send";
     disabledApprove.disabled = true;
     approveBtn = disabledApprove;
 
@@ -316,7 +319,7 @@ export function mountMcpElicitationModal(
     cancelBtn.id = "mcp-elicit-cancel";
     cancelBtn.type = "button";
     cancelBtn.className = "button";
-    cancelBtn.textContent = "Cancel & Reject";
+    cancelBtn.textContent = "Close";
     cancelBtn.addEventListener("click", () => {
       if (activeMalformedId && activeMalformedId !== "malformed") {
         void api.respond({ requestId: activeMalformedId, action: "cancel" }).catch(() => undefined);
@@ -324,7 +327,7 @@ export function mountMcpElicitationModal(
       advanceQueue();
     });
 
-    actions.append(cancelBtn, disabledApprove);
+    actions.append(disabledApprove, cancelBtn);
     card.append(heading, err, actions);
     host.replaceChildren(card);
     host.hidden = false;
@@ -354,22 +357,22 @@ export function mountMcpElicitationModal(
     const header = doc.createElement("div");
     header.className = "mcp-elicit-head";
 
-    const title = doc.createElement("h3");
+    const title = doc.createElement("h2");
     title.id = "mcp-elicit-title";
     title.className = "mcp-elicit-title";
     title.textContent =
       prompt.mode === "url"
-        ? `MCP URL Authorization — ${prompt.serverId}`
-        : `MCP Input Request — ${prompt.serverId}`;
+        ? `${prompt.serverId} wants to open a page`
+        : `${prompt.serverId} has a question`;
 
     const badge = doc.createElement("span");
     badge.id = "mcp-elicit-origin-badge";
-    badge.className = highImpact ? "mcp-elicit-badge mcp-elicit-badge-warn" : "mcp-elicit-badge";
+    badge.className = highImpact ? "mcp-elicit-from" : "mcp-elicit-from quiet";
     badge.textContent =
       prompt.mode === "url" && prompt.banner
         ? `${prompt.serverId} → ${prompt.banner.targetOrigin}`
-        : `Server: ${prompt.serverId}`;
-    header.append(title, badge);
+        : `From the connected app ${prompt.serverId}, not from Astra`;
+    header.append(badge, title);
 
     const msgEl = doc.createElement("p");
     msgEl.id = "mcp-elicit-message";
@@ -393,14 +396,14 @@ export function mountMcpElicitationModal(
         if (!highImpact && prompt.mode === "form") {
           handleApproveClick();
         } else {
-          setError("High-impact or URL elicitation requires an explicit click on Approve (Enter will not auto-confirm).");
+          setError(CLICK_NEEDED);
         }
       }
     });
     formEl.addEventListener("submit", (ev) => {
       ev.preventDefault();
       if (highImpact || prompt.mode === "url") {
-        setError("High-impact or URL elicitation requires an explicit click on Approve (Enter will not auto-confirm).");
+        setError(CLICK_NEEDED);
         return;
       }
       handleApproveClick();
@@ -411,7 +414,7 @@ export function mountMcpElicitationModal(
       originBox.id = "mcp-elicit-url-banner";
       originBox.className = "mcp-elicit-url-banner";
       const bannerTitle = doc.createElement("strong");
-      bannerTitle.textContent = prompt.banner.nonSpoofableHeader;
+      bannerTitle.textContent = `This opens ${prompt.banner.targetOrigin}`;
       const urlLine = doc.createElement("code");
       urlLine.id = "mcp-elicit-verified-url";
       urlLine.textContent = prompt.banner.targetUrl;
@@ -425,7 +428,7 @@ export function mountMcpElicitationModal(
       guardNote.className = "mcp-elicit-guard-note";
       guardNote.textContent =
         prompt.stepUpReason ??
-        "High-impact request: review the verified server & origin carefully and click Approve explicitly (pressing Enter will not auto-confirm).";
+        "Look at the address first. Only go on if you expected this.";
       formEl.append(guardNote);
     }
 
@@ -436,7 +439,7 @@ export function mountMcpElicitationModal(
 
         const labelSpan = doc.createElement("span");
         labelSpan.className = "mcp-elicit-field-label";
-        labelSpan.textContent = `${field.title ?? field.key}${field.required ? " *" : ""}`;
+        labelSpan.textContent = `${field.title ?? field.key}${field.required ? "" : " (optional)"}`;
         row.append(labelSpan);
 
         let control: HTMLInputElement | HTMLSelectElement;
@@ -446,7 +449,7 @@ export function mountMcpElicitationModal(
           select.dataset["fieldKey"] = field.key;
           const blank = doc.createElement("option");
           blank.value = "";
-          blank.textContent = "-- Select --";
+          blank.textContent = "Choose…";
           select.append(blank);
           for (const val of field.enumValues) {
             const opt = doc.createElement("option");
@@ -498,7 +501,7 @@ export function mountMcpElicitationModal(
         sensitiveConsentBox = cb;
         const sensitiveList = prompt.sensitiveFields ?? [];
         const txt = doc.createElement("span");
-        txt.textContent = `I explicitly consent to sending sensitive field(s) [${sensitiveList.join(", ")}] to MCP server "${prompt.serverId}" (Astra never auto-fills vault secrets).`;
+        txt.textContent = `Yes, send this to ${prompt.serverId}: ${sensitiveList.join(", ")}. It is private; Astra never fills it in for you.`;
         consentRow.append(cb, txt);
         formEl.append(consentRow);
       }
@@ -518,7 +521,7 @@ export function mountMcpElicitationModal(
     cancelBtn.id = "mcp-elicit-cancel";
     cancelBtn.type = "button";
     cancelBtn.className = "button";
-    cancelBtn.textContent = "Cancel";
+    cancelBtn.textContent = "Not now";
     cancelBtn.addEventListener("click", () => {
       void sendDecision({ requestId: prompt.requestId, action: "cancel" });
     });
@@ -527,7 +530,7 @@ export function mountMcpElicitationModal(
     declineBtn.id = "mcp-elicit-decline";
     declineBtn.type = "button";
     declineBtn.className = "button";
-    declineBtn.textContent = "Decline";
+    declineBtn.textContent = "Don't answer";
     declineBtn.addEventListener("click", () => {
       void sendDecision({ requestId: prompt.requestId, action: "decline" });
     });
@@ -536,17 +539,17 @@ export function mountMcpElicitationModal(
     appBtn.id = "mcp-elicit-approve";
     appBtn.type = "button";
     appBtn.className = "button button-primary";
-    appBtn.textContent = prompt.mode === "url" ? "Approve & Continue" : "Approve";
+    appBtn.textContent = prompt.mode === "url" ? "Open the page" : "Send";
     appBtn.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" && (highImpact || prompt.mode === "url")) {
         ev.preventDefault();
-        setError("High-impact or URL elicitation requires an explicit click on Approve (Enter will not auto-confirm).");
+        setError(CLICK_NEEDED);
       }
     });
     appBtn.addEventListener("click", () => handleApproveClick());
     approveBtn = appBtn;
 
-    actions.append(cancelBtn, declineBtn, appBtn);
+    actions.append(appBtn, declineBtn, cancelBtn);
     formEl.append(err, actions);
     card.append(header, msgEl, formEl);
     host.replaceChildren(card);

@@ -763,6 +763,18 @@ export function framedHeadTopPx(framing: Partial<ModelFraming> | null | undefine
   return ((BODY - view.bottom) / view.size) * STAGE_FRAME.height;
 }
 
+/** From the top of her head to the underside of what she says, in CSS pixels. */
+const ABOVE_HER_HEAD = 39;
+
+/**
+ * How far above the lower edge of the stage her balloon and the message box start. They keep to
+ * her height, within what leaves room for them and stays in the compact window.
+ */
+export function overHerPx(framing: Partial<ModelFraming> | null | undefined): number {
+  const wanted = Math.round(framedHeadTopPx(framing)) + ABOVE_HER_HEAD;
+  return Math.max(240, Math.min(STAGE_FRAME.height - 10, wanted));
+}
+
 /**
  * True when a reasonable portion (>= 48px wide and tall) of `bounds` intersects
  * at least one active monitor workArea, catching windows stranded on unplugged monitors.

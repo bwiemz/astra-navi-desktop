@@ -30,6 +30,7 @@ import {
 } from "../src/core/stationVoiceStream.ts";
 import { HerStore } from "../src/core/store.ts";
 import { MemorySyncBridge } from "../src/core/sync/memorySyncBridge.ts";
+import { DEFAULT_MODEL_FRAMING, overHerPx } from "../src/shared/spatialStage.ts";
 import {
   decodeOpusFramesTo16kMono,
   wrapRawOpusPacketsInOgg,
@@ -353,7 +354,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
   });
 
   // ---------- BLOCKER-2 ----------
-  it("[BLOCKER-2] lifts .controls-island above #mission-hud-pill via body[data-mission-hud-visible='true'] cleanly", async () => {
+  it("[BLOCKER-2] keeps .controls-island clear of #mission-hud-pill, which leaves nothing behind when it goes", async () => {
     const win = makeDomWindow(`<body>
       <div id="mission-hud-pill" hidden>
         <button id="mission-hud-toggle" type="button"></button>
@@ -380,7 +381,8 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       pauseResumeBtn: doc.getElementById("mission-hud-pause"),
       cancelBtn: doc.getElementById("mission-hud-cancel"),
     });
-    expect(doc.body.dataset["missionHudVisible"]).toBeUndefined();
+    const root = doc.getElementById("mission-hud-pill") as { hidden: boolean } | null;
+    expect(root?.hidden).toBe(true);
 
     ctrl.update({
       missionId: "m-hud-1",
@@ -389,19 +391,23 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       stepIndex: 0,
       totalSteps: 2,
     });
-    expect(doc.body.dataset["missionHudVisible"]).toBe("true");
+    expect(root?.hidden).toBe(false);
 
     ctrl.update({ missionId: "m-hud-1", status: "cancelled" });
-    expect(doc.body.dataset["missionHudVisible"]).toBeUndefined();
+    expect(root?.hidden).toBe(true);
 
     ctrl.update({ missionId: "m-hud-2", status: "paused", activeStepTitle: "Paused step" });
-    expect(doc.body.dataset["missionHudVisible"]).toBe("true");
+    expect(root?.hidden).toBe(false);
     ctrl.unmount();
-    expect(doc.body.dataset["missionHudVisible"]).toBeUndefined();
+    expect(root?.hidden).toBe(true);
 
+    // The buttons stand above her head, whatever her size; the pill stands at her feet.
     const css = readFileSync(join(REPO_ROOT, "src/renderer/src/style.css"), "utf8");
-    expect(css).toContain('body[data-mission-hud-visible="true"] .controls-island');
-    expect(css).toMatch(/body\[data-mission-hud-visible="true"\]\s+\.controls-island\s*\{[^}]*bottom:\s*clamp\(92px/);
+    const above = /\n\.controls-island \{[^}]*bottom: calc\(var\(--over-her\) - (\d+)px\)/.exec(css);
+    const pill = /\n\.mission-hud-pill \{[^}]*bottom: (\d+)px/.exec(css);
+    const smallest = overHerPx({ ...DEFAULT_MODEL_FRAMING, scale: 0.45 });
+    const room = smallest - Number(above?.[1]) - Number(pill?.[1]);
+    expect(room).toBeGreaterThanOrEqual(120);
   });
 
   // ---------- BLOCKER-3 ----------

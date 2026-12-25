@@ -1,0 +1,206 @@
+import type { HTMLButtonElement, HTMLElement } from "happy-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { commandFacts } from "../src/core/questionFacts.ts";
+import type { PermissionRequest } from "../src/shared/ipc.ts";
+import { openCompanionPage, type CompanionPage } from "./helpers/rendererHarness.ts";
+import { testLimit } from "./helpers/testLimit.ts";
+
+vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
+vi.mock("../src/renderer/src/stage.ts", async () =>
+  (await import("./helpers/stageStandIn.ts")).stageStandIn(),
+);
+
+/**
+ * Her question on her real page: the facts and the whole command stand above the answers, a yes
+ * waits until the end of the command was on show, and a no never waits.
+ */
+
+const COMMAND = "gio trash ~/Pictures/doubles/a.jpg ~/Pictures/doubles/b.jpg\nrm -rf ~/Pictures/doubles";
+
+function question(id: string, extra: Partial<PermissionRequest> = {}): PermissionRequest {
+  return {
+    id,
+    title: "Run this command?",
+    detail: COMMAND,
+    note: "To remove the doubles I found.",
+    sensitive: false,
+    canRemember: true,
+    risk: "modify",
+    rawCommand: COMMAND,
+    toolName: "run_command",
+    facts: commandFacts(
+      COMMAND,
+      { startsIn: "/home/sam", home: "/home/sam", platform: "linux" },
+      { title: "Run this command?", herWords: "To remove the doubles I found." },
+    ),
+    ...extra,
+  };
+}
+
+let page: CompanionPage | null = null;
+let now = 1_000_000;
+
+afterEach(async () => {
+  const closing = page;
+  page = null;
+  await closing?.close();
+  vi.restoreAllMocks();
+});
+
+async function open(): Promise<CompanionPage> {
+  const companion = await openCompanionPage({
+    model: { url: "astra-model://model/1/test-character.pmx", hash: "question12345678" },
+    seed: async ({ config }) => {
+      await config.update({ noticeShown: true });
+    },
+  });
+  page = companion;
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  vi.spyOn(companion.window.performance, "now").mockImplementation(() => now);
+  return companion;
+}
+
+/** Where the lower edge of something is on the page: happy-dom lays nothing out by itself. */
+function lowerEdge(companion: CompanionPage, id: string, bottom: number): void {
+  const element = companion.byId(id);
+  element.getBoundingClientRect = () => new companion.window.DOMRect(0, 0, 300, bottom);
+}
+
+async function ask(companion: CompanionPage, request: PermissionRequest): Promise<void> {
+  companion.push("brain:event", { type: "permission", request });
+  await companion.settle();
+}
+
+function press(companion: CompanionPage, id: string): void {
+  const button = companion.byId<HTMLButtonElement>(id);
+  button.dispatchEvent(new companion.window.Event("pointerdown", { bubbles: true }));
+  button.dispatchEvent(new companion.window.MouseEvent("click", { bubbles: true, detail: 1 }));
+}
+
+const answers = (companion: CompanionPage): unknown[][] =>
+  companion.calls("permission:answer").map((call) => call.args);
+
+const facts = (companion: CompanionPage): string[] =>
+  companion
+    .queryAll<HTMLElement>("#permission-facts .fact")
+    .map((row) => `${row.querySelector("dt")?.textContent} ${row.querySelector("dd")?.textContent}`);
+
+describe("her question", { timeout: testLimit(30_000) }, () => {
+  it("shows what it touches, whether it can be undone, what is sent and the whole command", async () => {
+    const companion = await open();
+    await ask(companion, question("q1"));
+    expect(companion.isShown("permission")).toBe(true);
+    const rows = facts(companion);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toMatch(/^What it touches /);
+    expect(rows[1]).toMatch(/^Can it be undone\? /);
+    expect(rows[2]).toMatch(/^Is anything sent\? /);
+    expect(companion.byId("permission-detail").textContent).toBe(COMMAND);
+    expect(companion.text("permission-note")).toBe("To remove the doubles I found.");
+    // Why, once more in the terms of the checker, is one step further.
+    expect(companion.isShown("permission-choices")).toBe(false);
+    expect(companion.isShown("permission-session")).toBe(false);
+    companion.click("permission-choices-toggle");
+    expect(companion.isShown("permission-session")).toBe(true);
+    expect(companion.byId("permission-choices-toggle").getAttribute("aria-expanded")).toBe("true");
+    // The facts are read out with the question.
+    await companion.until(
+      () => (companion.byId("permission-ask").textContent ?? "") !== "",
+      "the question to be announced",
+    );
+    expect(companion.byId("permission-ask").textContent).toContain("Can it be undone");
+  });
+
+  it("takes no yes before the end of the command was on show, and one after it", async () => {
+    const companion = await open();
+    lowerEdge(companion, "permission-body", 300);
+    lowerEdge(companion, "permission-detail", 900);
+    await ask(companion, question("q1"));
+    expect(companion.byId("permission").dataset["read"]).toBe("no");
+    expect(companion.isShown("permission-detail-more")).toBe(true);
+    for (const id of ["permission-allow", "permission-session"]) {
+      expect(companion.byId(id).getAttribute("aria-disabled"), id).toBe("true");
+    }
+    now += 5_000;
+    press(companion, "permission-allow");
+    expect(answers(companion)).toEqual([]);
+
+    // The end scrolls into view: only now does the short wait for a yes begin.
+    lowerEdge(companion, "permission-detail", 299);
+    companion.fire("permission-body", "scroll");
+    expect(companion.byId("permission").dataset["read"]).toBe("yes");
+    expect(companion.isShown("permission-detail-more")).toBe(false);
+    expect(companion.byId("permission-allow").hasAttribute("aria-disabled")).toBe(false);
+    now += 100;
+    press(companion, "permission-allow");
+    expect(answers(companion)).toEqual([]);
+    now += 500;
+    press(companion, "permission-allow");
+    expect(answers(companion)).toEqual([["q1", "allow"]]);
+  });
+
+  it("stays read once it was read, and locks again for the next question", async () => {
+    const companion = await open();
+    await ask(companion, question("q1"));
+    expect(companion.byId("permission").dataset["read"]).toBe("yes");
+    lowerEdge(companion, "permission-body", 300);
+    lowerEdge(companion, "permission-detail", 900);
+    companion.fire("permission-body", "scroll");
+    expect(companion.byId("permission").dataset["read"]).toBe("yes");
+
+    companion.click("permission-choices-toggle");
+    await ask(companion, question("q2"));
+    expect(companion.text("permission-count")).toBe("1 of 2");
+    expect(companion.byId("permission").dataset["read"]).toBe("yes");
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+    await companion.settle();
+    expect(companion.isShown("permission-count")).toBe(false);
+    expect(companion.byId("permission").dataset["read"]).toBe("no");
+    expect(companion.isShown("permission-choices")).toBe(false);
+  });
+
+  it("takes a no at any time, from its button and from Escape", async () => {
+    const companion = await open();
+    lowerEdge(companion, "permission-body", 300);
+    lowerEdge(companion, "permission-detail", 900);
+    await ask(companion, question("q1"));
+    now += 500;
+    press(companion, "permission-deny");
+    expect(answers(companion)).toEqual([["q1", "deny"]]);
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+    await ask(companion, question("q2"));
+    now += 500;
+    companion.press("permission", "Escape");
+    expect(answers(companion).at(-1)).toEqual(["q2", "deny"]);
+  });
+
+  it("says that it does not know when a question comes without facts, and guesses none", async () => {
+    const companion = await open();
+    const bare = question("q1");
+    delete bare.facts;
+    await ask(companion, bare);
+    const rows = facts(companion);
+    expect(rows[1]).toBe("Can it be undone? I can't tell. Treat it as a no.");
+    expect(rows[2]).toBe("Is anything sent? I can't tell. Treat it as a yes.");
+    expect(companion.byId("permission-detail").textContent).toBe(COMMAND);
+  });
+
+  it("shows what would change, unless that only repeats the command", async () => {
+    const companion = await open();
+    const same = `--- a\n+++ b\n@@ -1,0 +1,2 @@\n${COMMAND.split("\n").map((line) => `+$ ${line}`).join("\n")}`;
+    await ask(companion, question("q1", { diff: same }));
+    expect(companion.byId("permission-preview").hidden).toBe(true);
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+    await ask(companion, question("q2", { diff: "--- a\n+++ b\n@@ -1 +1 @@\n-milk\n+bread" }));
+    expect(companion.byId("permission-preview").hidden).toBe(false);
+    expect(companion.byId("permission-preview-body").textContent).toContain("+bread");
+  });
+
+  it("is what the plate at her feet says while it waits, and never a way around it", async () => {
+    const companion = await open();
+    await ask(companion, question("q1"));
+    expect(companion.text("status-pill-label")).toBe("Waiting for you");
+    expect(companion.byId("status-pill").dataset["kind"]).toBe("asking");
+    expect(companion.isShown("status-stop")).toBe(false);
+  });
+});

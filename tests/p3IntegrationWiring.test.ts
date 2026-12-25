@@ -1140,15 +1140,14 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     expect(rituals.openLoopsCount).toBe(3);
   });
 
-  it("[MINOR-3 + MINOR-4] enforces uniform parity card grid layout and single-row horizontal Controls Island quick pills", async () => {
+  it("[MINOR-3 + MINOR-4] enforces uniform parity card grid layout and Controls Island quick pills beside each other", async () => {
     const settingsCss = await readFile(join(ROOT, "src", "renderer", "src", "settings.css"), "utf8");
     const stageCss = await readFile(join(ROOT, "src", "renderer", "src", "style.css"), "utf8");
 
     expect(settingsCss).toMatch(/\.mesh-parity-matrix\s*\{[\s\S]*display:\s*grid;/);
     expect(settingsCss).toMatch(/\.mesh-parity-card\s*\{[\s\S]*flex-direction:\s*column;/);
-    expect(stageCss).toMatch(
-      /\.controls-island-pills\s*\{[\s\S]*flex-direction:\s*row;[\s\S]*flex-wrap:\s*nowrap;/,
-    );
+    // One row at the usual text size; at a larger one a pill goes below instead of out of sight.
+    expect(stageCss).toMatch(/\.controls-island-pills\s*\{\s*display:\s*flex;\s*flex-wrap:\s*wrap;/);
     expect(stageCss).toMatch(/\.ci-pill\s*\{[\s\S]*white-space:\s*nowrap;/);
   });
 });

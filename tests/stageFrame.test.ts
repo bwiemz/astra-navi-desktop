@@ -10,6 +10,7 @@ import {
   computeFramedCamera,
   DEFAULT_MODEL_FRAMING,
   framedHeadTopPx,
+  overHerPx,
   type ModelFraming,
   STAGE_FRAME,
   unframedStagePoint,
@@ -74,6 +75,17 @@ describe("where she stands on her stage", () => {
     expect(onStage(body, framing, 0, head(body)).up).toBeCloseTo(430 - 12, 5);
     expect(framedHeadTopPx(framing)).toBeCloseTo(430 - 12, 5);
     expect(onStage(body, framing, 0, feet(body)).up).toBeLessThan(0);
+  });
+
+  it("starts what she says a little above her head, whatever size she is given", () => {
+    for (const scale of [0.9, 1, 1.3]) {
+      const framing = { ...DEFAULT_MODEL_FRAMING, scale };
+      expect(overHerPx(framing) - framedHeadTopPx(framing), `scale ${scale}`).toBeCloseTo(39, 0);
+    }
+    expect(overHerPx(null)).toBe(overHerPx(DEFAULT_MODEL_FRAMING));
+    // Never so low that the room above her is hers alone, and never out of the compact window.
+    expect(overHerPx({ ...DEFAULT_MODEL_FRAMING, scale: 0.45 })).toBe(240);
+    expect(overHerPx({ ...DEFAULT_MODEL_FRAMING, scale: 2.2 })).toBe(STAGE_FRAME.height - 10);
   });
 
   it("draws a character with wide wings smaller instead of cutting them off", () => {

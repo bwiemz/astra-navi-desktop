@@ -14,7 +14,8 @@ import type {
   WebcamPauseReason,
   WindowLayout,
 } from "../../shared/ipc.ts";
-import { DEFAULT_MODEL_FRAMING, type ModelFraming } from "../../shared/spatialStage.ts";
+import { FAILURE_WORDS, REFUSAL_WORDS, type FailureWords } from "../../shared/plainWords.ts";
+import { DEFAULT_MODEL_FRAMING, overHerPx, type ModelFraming } from "../../shared/spatialStage.ts";
 import {
   type Origin,
   type SaidWaiting,
@@ -77,6 +78,8 @@ import {
   type Detail,
   type EntryInProgress,
 } from "./main/logController.ts";
+import { icon } from "./main/icons.ts";
+import { createLogSearch } from "./main/logSearch.ts";
 import { createPermissionController } from "./main/permissionController.ts";
 import {
   clearContextTaintSafely,
@@ -91,6 +94,7 @@ import { wireStageInteractions } from "./main/stageInteraction.ts";
 import { mountMcpElicitationModal } from "./main/mcpElicitationModal.ts";
 import { mountReflexHudOverlay } from "./main/reflexHudOverlay.ts";
 import { createWebcamPresenceManager } from "./main/webcamPresence.ts";
+import { createWhatsOn } from "./main/whatsOn.ts";
 import {
   createInputAndDropController,
   createVoiceUiController,
@@ -118,6 +122,7 @@ const bridge = window.aichan;
 const balloon = element<HTMLElement>("balloon");
 const live = element<HTMLElement>("live");
 const liveScroll = element<HTMLElement>("live-scroll");
+const hello = element<HTMLElement>("hello");
 const heard = element<HTMLElement>("heard");
 const caution = element<HTMLElement>("caution");
 const reply = element<HTMLElement>("reply");
@@ -133,6 +138,10 @@ const toolReceiptsEl =
 const toolReceiptsHud: ToolReceiptsBadgeController = createToolReceiptsBadgeController(toolReceiptsEl);
 const activity = element<HTMLElement>("activity");
 const activityLabel = element<HTMLElement>("activity-label");
+const failure = element<HTMLElement>("failure");
+const failureButton = element<HTMLButtonElement>("failure-button");
+const failureDetails = element<HTMLDetailsElement>("failure-details");
+const failureText = element<HTMLElement>("failure-text");
 const permissionCard = element<HTMLElement>("permission");
 const permissionTitle = element<HTMLElement>("permission-title");
 const permissionRisk = element<HTMLElement>("permission-risk");
@@ -143,7 +152,6 @@ const permissionPreview = element<HTMLDetailsElement>("permission-preview");
 const permissionPreviewSummary = element<HTMLElement>("permission-preview-summary");
 const permissionPreviewBody = element<HTMLElement>("permission-preview-body");
 const permissionNote = element<HTMLElement>("permission-note");
-const permissionNoteMore = element<HTMLElement>("permission-note-more");
 const permissionGuardHint = element<HTMLElement>("permission-guard-hint");
 const permissionAsk = element<HTMLElement>("permission-ask");
 const replyAloud = element<HTMLElement>("reply-aloud");
@@ -156,9 +164,7 @@ const canvas = element<HTMLCanvasElement>("stage");
 const canvas2d = document.getElementById("stage-2d") as HTMLCanvasElement | null;
 const standIn = element<HTMLElement>("stand-in");
 const firstRun = element<HTMLElement>("first-run");
-const grip = element<HTMLElement>("grip");
 const micButton = element<HTMLButtonElement>("mic");
-const badges = element<HTMLElement>("badges");
 const logPanel = element<HTMLElement>("log");
 const logList = element<HTMLOListElement>("log-list");
 const logLive = element<HTMLElement>("log-live");
@@ -167,6 +173,8 @@ const logToggle = element<HTMLButtonElement>("log-toggle");
 const marksRegion = element<HTMLElement>("marks-panel");
 const marksAnnounce = element<HTMLElement>("marks-announce");
 const liveFooter = element<HTMLElement>("live-footer");
+const liveActions = element<HTMLElement>("live-actions");
+const liveCopy = element<HTMLButtonElement>("live-copy");
 const liveOverflowToggle = document.getElementById("live-overflow-toggle") as HTMLButtonElement | null;
 const liveOverflowMenu = document.getElementById("live-overflow-menu");
 const liveForgetLast = element<HTMLButtonElement>("live-forget-last");
@@ -189,7 +197,6 @@ const wakeupBody = document.getElementById("wakeup-body");
 const wakeupProgress = document.getElementById("wakeup-progress") as HTMLProgressElement | null;
 const wakeupStatus = document.getElementById("wakeup-status");
 const wakeupDismiss = document.getElementById("wakeup-dismiss") as HTMLButtonElement | null;
-const tbPtt = element<HTMLButtonElement>("tb-ptt");
 const tbAvatarOnly = element<HTMLButtonElement>("tb-avatar-only");
 const tbQuietTuck = document.getElementById("tb-quiet-tuck") as HTMLButtonElement | null;
 const tbClickThrough = element<HTMLButtonElement>("tb-click-through");
@@ -204,6 +211,8 @@ const statusPill = element<HTMLElement>("status-pill");
 const statusPillLabel = element<HTMLElement>("status-pill-label");
 const statusStop = element<HTMLButtonElement>("status-stop");
 const windowBoxElement = element<HTMLElement>("window-box");
+const coachOverlay = element<HTMLElement>("coach-overlay");
+const mcpQuestion = element<HTMLElement>("mcp-elicitation-modal");
 
 const IDLE_FACE_RESET_MS = 25_000;
 
@@ -349,6 +358,8 @@ let balloonHeld = false;
 let reportedUiOpen: StageUiOpenState | null = null;
 /** The CSS `--stage-height`: her body's box, and her window's height while compact. */
 const STAGE_HEIGHT_PX = 430;
+/** Kept free between the card that offers her a body and her balloon, for the balloon's tail. */
+const ABOVE_FIRST_RUN = 16;
 /** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
 let balloonBelowWanted = false;
 /**
@@ -397,8 +408,11 @@ function onWindowResize(): void {
 windowBox.onSizeChange(onWindowResize);
 
 function updateLayout(): void {
-  // His marks' panel shows in every mode, and grows her window as the ask box does (R70).
+  if (!standIn.hidden) placeOverHer();
+  // His marks' panel shows in every mode, and grows her window as the ask box does (R70). So do
+  // a guided step and what a connected app asks: they wait for him, whatever else she does.
   const marksUp = !marksRegion.hidden;
+  const waitsForHim = marksUp || !coachOverlay.hidden || !mcpQuestion.hidden;
   // RB52: she always lands at her real home, drawn at the bottom of her window.
   const fold = balloonFoldForWindow({
     folding: foldingHome,
@@ -406,7 +420,7 @@ function updateLayout(): void {
     belowWanted: balloonBelowWanted,
     layout,
     opensWindow:
-      (!avatarOnly && (permissionQueue.length > 0 || !askForm.hidden || logOpen)) || marksUp,
+      (!avatarOnly && (permissionQueue.length > 0 || !askForm.hidden || logOpen)) || waitsForHim,
     balloonOpen: !balloon.hidden,
     workingAway,
   });
@@ -418,25 +432,23 @@ function updateLayout(): void {
     balloonHeld = true;
   }
   // The ask box, the log and his marks' panel are not held back.
-  const away = holdingBalloon() && askForm.hidden && !logOpen && !marksUp;
+  const away = holdingBalloon() && askForm.hidden && !logOpen && !waitsForHim;
   const wanted: WindowLayout =
     avatarOnly || away
-      ? marksUp
+      ? waitsForHim
         ? "balloon"
         : "compact"
       : logOpen && !fixedSize
         ? "log"
-        : logOpen || !balloon.hidden || !askForm.hidden || marksUp
+        : logOpen || !balloon.hidden || !askForm.hidden || waitsForHim
           ? "balloon"
           : "compact";
   document.body.dataset["layout"] = avatarOnly ? "compact" : logOpen ? "log" : wanted;
   document.body.dataset["avatarOnly"] = String(avatarOnly);
-  // The badges move up out of the way of the message box while it floats at her feet.
+  // Her balloon stands on the message box while that floats over her head.
   const floating = !avatarOnly && !askForm.hidden && !logOpen;
-  document.body.style.setProperty(
-    "--ask-clear",
-    floating ? `${askForm.offsetHeight + 24}px` : "0px",
-  );
+  document.body.dataset["asking"] = String(floating);
+  document.body.style.setProperty("--ask-room", floating ? `${askForm.offsetHeight + 8}px` : "0px");
   // Her balloon and the conversation keep clear of his marks' panel, never under it (R70).
   document.body.style.setProperty(
     "--marks-room",
@@ -453,6 +465,14 @@ function updateLayout(): void {
     stageAnchorFor(balloonBelowApplied(), balloonBelowWanted, workingAway),
     balloonBelowApplied() ? "top" : "bottom",
   );
+}
+
+/** What stands over her head keeps to her height, or to the card that offers her a body. */
+function placeOverHer(): void {
+  const herTop = overHerPx(stage?.getFraming());
+  const card = !standIn.hidden && firstRun.offsetHeight > 0;
+  const above = card ? standIn.offsetHeight - firstRun.offsetTop + ABOVE_FIRST_RUN : 0;
+  document.body.style.setProperty("--over-her", `${Math.max(herTop, above)}px`);
 }
 
 /** What he can see open; in avatar-only mode none of them shows (style.css hides them). */
@@ -549,19 +569,22 @@ function updateStatusPill(): void {
   const pill = computeStatusPill({
     handsOff: senses?.handsOff ?? false,
     busy,
-    activityLabel: currentActivityLabel,
+    // Her words name the step in full; the plate has no room for it, and says it is running.
+    activityLabel: stepRuns && (logOpen || !balloon.hidden) ? "Working" : currentActivityLabel,
     voiceState,
     activeJobs: activeJobsCount,
     asleep,
     asleepFor,
     quietMode,
-    quietLabel: "Quiet for 1h",
     held,
+    asking: permissionQueue.length > 0,
+    setup: latestSetupState,
   });
   statusPill.dataset["kind"] = pill.kind;
   statusPillLabel.textContent = pill.label;
+  // A long one is cut on the plate. In a call the title says why she is quiet instead.
+  if (statusPill.dataset["callHushing"] !== "true") statusPill.title = pill.more ?? pill.label;
   statusStop.hidden = !pill.showStop;
-  tbPtt.setAttribute("aria-pressed", String(voiceState !== "off"));
   tbAvatarOnly.setAttribute("aria-pressed", String(avatarOnly));
   tbQuietTuck?.setAttribute("aria-pressed", String(quietMode));
   tbClickThrough.setAttribute("aria-pressed", String(clickThrough));
@@ -596,6 +619,41 @@ function showCaution(message: string): void {
   caution.textContent = message;
   caution.hidden = false;
   showBalloon();
+}
+
+/** What went wrong in plain words, the one button that helps, and the exact text folded away. */
+function showFailure(words: FailureWords, detail: string, act: (() => void) | null): void {
+  setReply(words.suggestion ? `${words.sentence}\n\n${words.suggestion}` : words.sentence, true);
+  failureButton.textContent = words.button;
+  failureButton.hidden = act === null;
+  failureButton.onclick = act;
+  failureText.textContent = detail;
+  failureDetails.hidden = detail === "";
+  failureDetails.open = false;
+  failure.hidden = act === null && detail === "";
+}
+
+/** The button under a failed answer does what it says; `asked` is what she could not answer. */
+function helpFor(words: FailureWords, asked: string | null): () => void {
+  switch (words.button) {
+    case FAILURE_WORDS["too-slow"].button:
+      return () => bridge.openSettings();
+    case REFUSAL_WORDS["too-long"].button:
+      return () => {
+        void bridge
+          .newConversation?.()
+          .then(() => {
+            clearLive();
+            openAsk();
+          })
+          .catch((error: unknown) => {
+            showCaution(error instanceof Error ? error.message : String(error));
+          });
+      };
+    default:
+      // With nothing asked it was her brain that did not start: a message coming starts it.
+      return () => (asked === null ? bridge.messageComing?.() : inputDropCtrl.say(asked));
+  }
 }
 
 function setContextTainted(tainted: boolean): void {
@@ -657,9 +715,10 @@ function liveHasContent(): boolean {
     logCtrl.hasLiveCard() ||
     !heard.hidden ||
     !caution.hidden ||
+    !failure.hidden ||
     !trail.hidden ||
     !permissionCard.hidden ||
-    !activity.hidden ||
+    (logOpen && !activity.hidden) || // beside her, the plate at her feet says it
     contextTainted ||
     (taintContextPill !== null && !taintContextPill.hidden) ||
     (approvalBudgetCard !== null && !approvalBudgetCard.hidden) ||
@@ -672,6 +731,7 @@ function liveHasContent(): boolean {
 function syncLiveFooterVisibility(): void {
   const hasReplyActions = replyText !== "" && !reply.classList.contains("is-error");
   const hasUndoChips = (liveUndoChips?.count() ?? 0) > 0;
+  liveActions.hidden = !hasReplyActions;
   liveFooter.hidden = !hasReplyActions && !hasUndoChips;
 }
 
@@ -693,11 +753,14 @@ function showBalloon(): void {
 function hideBalloon(): void {
   if (permissionQueue.length > 0) return; // a pending question must stay visible
   balloon.hidden = true;
+  if (stepRuns) updateStatusPill(); // the plate names the step now
   updateLayout();
 }
 
 function setReply(text: string, isError = false): void {
   replyText = text;
+  hello.hidden = true;
+  failure.hidden = true;
   if (text) liveIsLogged = false;
   caution.hidden = true; // a caution belongs to the reply it was raised about
   reply.classList.toggle("is-error", isError);
@@ -749,12 +812,10 @@ function queueRender(): void {
 function setActivity(label: string | null): void {
   currentActivityLabel = label;
   activity.hidden = label === null;
-  if (label !== null) {
-    activityLabel.textContent = label;
-    showBalloon();
-  } else if (logOpen) {
-    logLive.hidden = !liveHasContent();
-  }
+  if (label !== null) activityLabel.textContent = label;
+  if (logOpen) logLive.hidden = !liveHasContent();
+  // Nothing said yet: an empty balloon would only stand in the way.
+  else if (!liveHasContent()) hideBalloon();
   updateStatusPill();
   updateLayout();
 }
@@ -764,11 +825,15 @@ function setActivity(label: string | null): void {
 let steps: Step[] = [];
 /** The step of the tool running now, until her brain says how it ended. */
 let runningStep: Step | null = null;
+/** True while that tool runs. Some never say that they ended: her next word ends those. */
+let stepRuns = false;
 
 function stepElement(step: Step): HTMLLIElement {
   const item = document.createElement("li");
   item.className = "step";
   item.dataset["kind"] = step.kind;
+  // Not done yet: a turning ring in place of the tick.
+  if (stepRuns && step === runningStep) item.dataset["runs"] = "true";
   // A tool that did nothing: the page draws a cross in place of the tick.
   if (step.didNotWork === true) item.dataset["ended"] = "didnt-work";
   const label = document.createElement("span");
@@ -804,12 +869,18 @@ function stepsChanged(): void {
 function clearSteps(): void {
   steps = [];
   runningStep = null;
+  stepRuns = false;
+  renderSteps();
+}
+
+function noStepRuns(): void {
+  if (!stepRuns) return;
+  stepRuns = false;
   renderSteps();
 }
 
 // ---------- asking before she changes something ----------
 
-/** How many lines the question's command and its reason have, as written. */
 const permissionCtrl = createPermissionController({
   bridge,
   permissionQueue,
@@ -824,7 +895,15 @@ const permissionCtrl = createPermissionController({
   permissionPreviewSummary,
   permissionPreviewBody,
   permissionNote,
-  permissionNoteMore,
+  permissionBody: element("permission-body"),
+  permissionCount: element("permission-count"),
+  permissionFacts: element("permission-facts"),
+  permissionWarnings: element("permission-warnings"),
+  permissionExact: element("permission-exact"),
+  permissionExactLabel: element("permission-exact-label"),
+  permissionWords: element("permission-words"),
+  permissionChoices: element("permission-choices"),
+  permissionChoicesToggle: element("permission-choices-toggle"),
   permissionGuardHint,
   permissionAsk,
   permissionAllow: element("permission-allow"),
@@ -854,7 +933,10 @@ const permissionCtrl = createPermissionController({
   showBalloon,
   updateLayout,
 });
-const showNextPermission = (): void => permissionCtrl.showNextPermission();
+const showNextPermission = (): void => {
+  permissionCtrl.showNextPermission();
+  updateStatusPill();
+};
 const answerPermission = (
   decision: "allow" | "allow-session" | "deny",
   by: "pointer" | "key-on-button" | "escape",
@@ -870,6 +952,20 @@ element("balloon-close").addEventListener("click", () => {
   hideBalloon();
 });
 element("stop").addEventListener("click", () => bridge.interrupt());
+element("live-reply").addEventListener("click", () => openAsk());
+element("hello-ask").addEventListener("click", () => {
+  openAsk();
+  inputDropCtrl.showIdeas(true);
+});
+liveCopy.addEventListener("click", () => {
+  bridge.copyText(replyText);
+  liveCopy.replaceChildren(icon("check"));
+  liveCopy.setAttribute("aria-label", "Copied");
+  window.setTimeout(() => {
+    liveCopy.replaceChildren(icon("copy"));
+    liveCopy.setAttribute("aria-label", "Copy this reply");
+  }, 1400);
+});
 
 function openLinkIn(container: HTMLElement): void {
   container.addEventListener("click", (event) => {
@@ -970,7 +1066,9 @@ async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
       askInput.setSelectionRange(askInput.value.length, askInput.value.length);
     }
   } catch (err) {
-    showCaution(`Couldn't forget last turn: ${err instanceof Error ? err.message : String(err)}`);
+    showCaution(
+      `I couldn't forget the last message: ${err instanceof Error ? err.message : String(err)}`,
+    );
   } finally {
     forgettingInProgress = false;
   }
@@ -1034,7 +1132,7 @@ function openLog(): void {
   logAsk.append(askForm);
   balloon.hidden = true;
   askForm.hidden = false;
-  grip.hidden = false;
+  inputDropCtrl.showIdeas(true); // they are only on show while the conversation is empty
   // A finished reply is in the list above, so it is not shown twice. Anything else that is
   // up (her reply in progress, a question, the notice) comes along to the foot of the panel.
   if (liveIsLogged && !busy && permissionQueue.length === 0) clearLive();
@@ -1042,6 +1140,7 @@ function openLog(): void {
     setHeard(heardLine(entryInProgress.said, entryInProgress.origin), entryInProgress.raw);
   }
   logLive.hidden = !liveHasContent();
+  updateStatusPill();
   updateLayout();
   relabelDays();
   void loadHistory();
@@ -1052,17 +1151,27 @@ function openLog(): void {
 function closeLog(): void {
   if (!logOpen) return;
   logOpen = false;
+  logSearch.close();
   logToggle.setAttribute("aria-pressed", "false");
   logPanel.hidden = true;
   balloon.append(live);
   windowBoxElement.append(askForm);
   askForm.hidden = true;
   balloon.hidden = !liveHasContent();
+  updateStatusPill();
   updateLayout();
 }
 
 logToggle.addEventListener("click", () => (logOpen ? closeLog() : openLog()));
 element("log-close").addEventListener("click", closeLog);
+element("log-settings").addEventListener("click", () => bridge.openSettings());
+const logSearch = createLogSearch({
+  toggle: element("log-find-toggle"),
+  bar: element("log-find"),
+  input: element("log-find-input"),
+  result: element("log-find-result"),
+  list: logList,
+});
 
 // ---------- typing to her ----------
 
@@ -1073,14 +1182,17 @@ const inputDropCtrl = createInputAndDropController({
   bridge,
   askForm,
   askInput,
-  grip,
+  askAttach: element("ask-attach"),
+  askFiles: element("ask-files"),
   attachmentsContainer,
   chips,
+  ideasToggle: element("ask-ideas-title"),
   caution,
   pendingAttachments,
   saidWaiting,
   userAttention,
   isLogOpen: () => logOpen,
+  isBalloonOpen: () => !balloon.hidden,
   isBusy: () => busy,
   hasPendingPermission: () => permissionQueue.length > 0,
   getSenses: () => senses,
@@ -1110,120 +1222,15 @@ const openAsk = (): void => inputDropCtrl.openAsk();
 const closeAsk = (): void => inputDropCtrl.closeAsk();
 const renderChips = (): void => inputDropCtrl.renderChips();
 
-// ---------- what she is sensing ----------
+// ---------- what is on right now ----------
 
-const BADGES: {
-  kind: string;
-  shows(now: Senses, isAsleep: boolean): boolean;
-  says(now: Senses, asleepFor: string | null): string;
-  icon: string;
-}[] = [
-  {
-    kind: "hands-off",
-    shows: (now) => now.handsOff,
-    says: () => "Hands off the controls: she can talk and look things up, and change nothing.",
-    icon: '<path d="M8 11V6.5a1.5 1.5 0 0 1 3 0V10m0-4.5a1.5 1.5 0 0 1 3 0V10m0-3a1.5 1.5 0 0 1 3 0v6c0 4-2.5 7-6 7-2.6 0-4.3-1.4-5.6-4L4 13.5c-.6-1.2.9-2.4 2-1.4l2 1.9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 4l16 16" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>',
-  },
-  {
-    kind: "watching",
-    shows: (now) => now.watching,
-    says: () => "Keeping an eye on the screen: she knows which window you are in.",
-    icon: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="currentColor"/>',
-  },
-  {
-    kind: "hearing-pc",
-    shows: (now) => now.hearingPc,
-    says: () => "Remembering the last minute and a half of what the PC played.",
-    icon: '<path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.6 7.6 0 0 1 0 11" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
-  },
-  {
-    kind: "live-subtitles",
-    shows: (now) => now.liveSubtitles === true,
-    says: () =>
-      "Live subtitles & translation are on: click-through RAM-only captions (zero audio or captions saved).",
-    icon: '<rect x="2.5" y="5" width="19" height="14" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 10.2a2.2 2.2 0 1 0 0 3.6M16.5 10.2a2.2 2.2 0 1 0 0 3.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
-  },
-  {
-    kind: "webcam-presence",
-    shows: (now) => now.webcamPresence === true && now.hologramMode !== true,
-    says: () =>
-      "Webcam presence is on: local RAM-only head parallax (zero frames saved or uploaded).",
-    icon: '<path d="M3.5 7.5a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1.8l3.5-2.1a.8.8 0 0 1 1.2.7v8.2a.8.8 0 0 1-1.2.7L16.5 14.7v1.8a2 2 0 0 1-2 2h-9a2 2 0 0 1-2-2v-9z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/>',
-  },
-  {
-    kind: "hologram-mode",
-    shows: (now) => now.hologramMode === true,
-    says: () =>
-      "Hologram Mode is on: local RAM-only off-axis 3D camera & eye contact (zero frames or titles saved).",
-    icon: '<path d="M12 3L4 7.5v9L12 21l8-4.5v-9L12 3z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M4 7.5L12 12l8-4.5M12 12v9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>',
-  },
-  {
-    kind: "window-perching",
-    shows: (now) => now.windowPerching === true,
-    says: () =>
-      "Window Perching is on: sitting on the active window's title bar and dodging the cursor (geometry-only in RAM).",
-    icon: '<rect x="3" y="7" width="18" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M3 11h18M9 7V4.5a1.5 1.5 0 0 1 3 0V7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>',
-  },
-  {
-    kind: "station",
-    shows: (now) => now.station.open,
-    says: (now) =>
-      now.station.paired === 0
-        ? "Open to your other devices. None is paired yet."
-        : `Open to your other devices: ${now.station.paired} paired.`,
-    icon: '<rect x="7" y="3" width="10" height="18" rx="2.2" fill="none" stroke="currentColor" stroke-width="1.9"/><path d="M10.5 17.5h3" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
-  },
-  {
-    kind: "waiting-for-name",
-    shows: (now) => now.waitingForName,
-    says: () => "The microphone stays on, waiting for her name.",
-    icon: '<path d="M7.5 20c2.2 1.4 4.6.3 5.2-2.2.5-2 2.8-2.8 3.6-5A6.2 6.2 0 1 0 4.8 10" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.2 10a2.8 2.8 0 0 1 5.6 0c0 1.2-1.3 1.5-1.8 2.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>',
-  },
-  {
-    kind: "do-not-disturb",
-    shows: (now) => now.doNotDisturb,
-    says: () => "Do not disturb: she only speaks first about things you asked to be told.",
-    icon: '<path d="M19.5 14.5A8 8 0 0 1 9.5 4.5a8 8 0 1 0 10 10z" fill="currentColor"/>',
-  },
-  {
-    kind: "asleep",
-    shows: (_now, isAsleep) => isAsleep,
-    says: (_now, forGame) =>
-      forGame
-        ? `Resting: she gave the graphics card back to ${forGame}. She wakes when spoken to.`
-        : "Her brain is put away to free the graphics card. She wakes when spoken to.",
-    icon: '<path d="M5 7h6l-6 7h6M13.5 12h5l-5 6h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
-  },
-];
-
-function renderBadges(): void {
-  const now = senses;
-  if (!now) {
-    badges.replaceChildren();
-    return;
-  }
-  badges.replaceChildren(
-    ...BADGES.filter((badge) => badge.shows(now, asleep)).map((badge) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "badge";
-      button.dataset["kind"] = badge.kind;
-      const words = `${badge.says(now, asleepFor)} Click for Settings.`;
-      button.title = words;
-      button.setAttribute("aria-label", words);
-      // The icons are fixed drawings written above; nothing from outside goes into them.
-      button.innerHTML = `<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true">${badge.icon}</svg>`;
-      if (badge.kind === "station" && now.station.paired > 0) {
-        const count = document.createElement("span");
-        count.className = "badge-count";
-        count.textContent = String(now.station.paired);
-        button.append(count);
-      }
-      button.addEventListener("click", () => bridge.openSettings());
-      return button;
-    }),
-  );
-}
+const whatsOn = createWhatsOn({
+  signs: element("badges"),
+  panel: element("whats-on"),
+  list: element("whats-on-list"),
+  settings: element("whats-on-settings"),
+  openSettings: () => bridge.openSettings(),
+});
 
 function syncWebcamPresence(): void {
   webcamPresence.sync();
@@ -1252,7 +1259,7 @@ function onPresence(presence: Presence): void {
   voice.setHotplugBlockedState({ handsOff: presence.senses.handsOff });
   syncWebcamPresence();
   syncControlsIsland();
-  renderBadges();
+  whatsOn.render(senses, asleep, asleepFor);
   renderChips();
   updateStatusPill();
 }
@@ -1311,12 +1318,18 @@ function onBrainEvent(event: BrainEvent): void {
         replyStartTally.reset();
         labelBeforeWaiting = undefined;
         stage?.resetSpeechChoreography?.();
+        noStepRuns();
         setActivity(null);
         reply.classList.remove("is-streaming");
         finishEntry();
         syncLiveFooterVisibility();
-        if (logOpen) clearLive();
-        else if (!liveHasContent()) hideBalloon();
+        if (logOpen) {
+          // Her answer is in the list above; the button that helps with a failed one stays.
+          const helps = !failure.hidden;
+          clearLive();
+          failure.hidden = !helps;
+          logLive.hidden = !liveHasContent();
+        } else if (!liveHasContent()) hideBalloon();
         window.clearTimeout(faceResetTimer);
         faceResetTimer = window.setTimeout(() => setMood("neutral"), IDLE_FACE_RESET_MS);
       }
@@ -1336,8 +1349,8 @@ function onBrainEvent(event: BrainEvent): void {
           stage?.play("wave");
           voice.playWakeUpChime();
         }
-        const percent = event.progress === null ? "" : ` ${Math.round(event.progress * 100)}%`;
-        setActivity(`Downloading her brain${percent}. This happens once.`);
+        // The card counts how far it is, and so does the plate at her feet.
+        setActivity("Getting ready");
         renderWakeUpGreeting();
       } else if (event.stage === "loading") {
         setActivity("Waking up");
@@ -1369,6 +1382,8 @@ function onBrainEvent(event: BrainEvent): void {
       }
       break;
     case "text":
+      noStepRuns();
+      if (busy && currentActivityLabel !== "Answering") setActivity("Answering");
       replyText += event.delta;
       reply.classList.toggle("is-streaming", busy);
       stage?.setThinking(false);
@@ -1392,6 +1407,7 @@ function onBrainEvent(event: BrainEvent): void {
       // A tool is about to run: it joins the trail, and is what she is doing right now.
       replyStartTally.stepShown();
       runningStep = stepDone(steps, event.label);
+      stepRuns = true;
       stepsChanged();
       setActivity(event.label);
       stage?.applyToolActivityChoreography?.(event.label);
@@ -1399,7 +1415,10 @@ function onBrainEvent(event: BrainEvent): void {
     case "activity-ended":
       // How the tool behind that step ended: one that did nothing is not shown as done.
       if (stepEnded(runningStep, event.ok)) stepsChanged();
+      noStepRuns();
       runningStep = null;
+      // She reads what it gave her.
+      if (busy && labelBeforeWaiting === undefined) setActivity("Thinking");
       replyStartTally.stepEnded(event.ok);
       break;
     case "waiting":
@@ -1476,7 +1495,11 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "error":
       replyStartTally.reset();
-      setReply(`Something went wrong: ${event.message}`, true);
+      showFailure(
+        event.failure ?? FAILURE_WORDS.other,
+        event.message,
+        helpFor(event.failure ?? FAILURE_WORDS.other, entryInProgress?.said ?? null),
+      );
       setMood("worried");
       stage?.applyToolOutcomeChoreography?.("error");
       break;
@@ -1511,12 +1534,11 @@ const voiceUi = createVoiceUiController({
   },
   updateStatusPill,
   setHeard,
-  setReply,
+  showFailure,
   markNotReadAloud,
 });
 const setVoiceState = voiceUi.setVoiceState;
 const setVoice = (on: boolean): Promise<void> => voiceUi.setVoice(on);
-const toggleVoice = (): Promise<void> => voiceUi.toggleVoice();
 const onVoiceEvent = voiceUi.onVoiceEvent;
 
 const stageInteractions = wireStageInteractions({
@@ -1526,11 +1548,13 @@ const stageInteractions = wireStageInteractions({
   canvas2d,
   askForm,
   askInput,
-  tbPtt,
   tbAvatarOnly,
   tbQuietTuck,
   tbClickThrough,
   tbHandsOff,
+  tbSettings: element("tb-settings"),
+  tbMore: element("tb-more"),
+  controlsMore: element("controls-more"),
   statusStop,
   autoFrameBtn,
   framingTuneToggle,
@@ -1548,16 +1572,17 @@ const stageInteractions = wireStageInteractions({
   isLogOpen: () => logOpen,
   isQuietMode: () => quietMode,
   isAvatarOnly: () => avatarOnly,
+  isAsking: () => permissionQueue.length > 0,
   setAvatarOnly: (on) => {
     avatarOnly = on;
   },
   setQuietOneHour,
-  toggleVoice,
   setVoice,
   openAsk,
   closeAsk,
   updateLayout,
   updateStatusPill,
+  onFramed: placeOverHer,
   getLoadedModelHash: () => loadedModelHash,
   getLastSilhouettePassThrough: () => lastSilhouettePassThrough,
   setLastSilhouettePassThrough: (val) => {
@@ -1573,6 +1598,13 @@ const wireEmotePopover = (): void => stageInteractions.wireEmotePopover();
 
 let loadedModelUrl: string | null = null;
 let loadingModelUrl: string | null = null;
+
+const NOT_SHOWN: FailureWords = {
+  name: "I can't show that character",
+  sentence: "I can't show that character.",
+  suggestion: "The file may be damaged, or a part of it may be missing.",
+  button: "Choose another one",
+};
 
 async function applyState(state: AppState): Promise<void> {
   notice = state.modelCredit
@@ -1676,6 +1708,7 @@ async function applyState(state: AppState): Promise<void> {
   firstRun.hidden = state.modelUrl !== null;
   if (!stage) {
     standIn.hidden = false;
+    placeOverHer();
     return;
   }
   if (state.modelUrl === null) {
@@ -1683,6 +1716,7 @@ async function applyState(state: AppState): Promise<void> {
     loadingModelUrl = null;
     stage.clearModel();
     standIn.hidden = false;
+    placeOverHer();
     return;
   }
   if (state.modelUrl === loadedModelUrl || state.modelUrl === loadingModelUrl) return;
@@ -1694,6 +1728,7 @@ async function applyState(state: AppState): Promise<void> {
       if (loadingModelUrl === targetUrl) loadingModelUrl = null;
       loadedModelUrl = targetUrl;
       const framing = stage.setFraming(state.modelFraming ?? DEFAULT_MODEL_FRAMING);
+      placeOverHer();
       syncFramingInputs(framing);
       reportReachGeometry();
       standIn.hidden = true;
@@ -1709,7 +1744,7 @@ async function applyState(state: AppState): Promise<void> {
     console.error(error);
     bridge.reportModelError(message);
     standIn.hidden = false;
-    setReply(`The character model could not be shown: ${message}`, true);
+    showFailure(NOT_SHOWN, message, () => bridge.importModel());
   }
 }
 
@@ -1798,13 +1833,13 @@ function wireAiReportDialog(): void {
     if (inFlight || forgettingInProgress) return;
     const reportKey = buildReportKey();
     if (lastSavedKey && reportKey === lastSavedKey) {
-      if (statusEl) statusEl.textContent = "Already saved locally (edit details to save another report).";
+      if (statusEl) statusEl.textContent = "Already saved. Change something to save another one.";
       return;
     }
     const genAtClick = reportGeneration;
     inFlight = true;
     saveBtn.disabled = true;
-    if (statusEl) statusEl.textContent = "Saving scrubbed report locally…";
+    if (statusEl) statusEl.textContent = "Saving…";
     void bridge
       .reportAiOutput({
         category: categoryEl.value as AiReportCategory,
@@ -1819,7 +1854,7 @@ function wireAiReportDialog(): void {
           lastIssueUrl = res.issueUrl;
           lastSavedKey = buildReportKey();
           if (githubBtn) githubBtn.hidden = false;
-          if (statusEl) statusEl.textContent = `Saved locally: ${res.filePath}`;
+          if (statusEl) statusEl.textContent = `Saved on this PC: ${res.filePath}`;
           detailsEl.value = "";
           // Update key after clearing textarea so a second immediate Save click cannot write a duplicate.
           lastSavedKey = buildReportKey();
@@ -1840,8 +1875,8 @@ function wireAiReportDialog(): void {
 
 async function start(): Promise<void> {
   setVoiceState("off");
-  logToggle.title = "The conversation so far (Ctrl+L)";
-  logToggle.setAttribute("aria-label", "The conversation so far");
+  logToggle.title = "Your conversation (Ctrl+L)";
+  logToggle.setAttribute("aria-label", "Your conversation");
   renderChips();
   bridge.onBrainEvent(onBrainEvent);
   bridge.onVoiceEvent(onVoiceEvent);
@@ -1944,6 +1979,10 @@ async function start(): Promise<void> {
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
+  const shownOrGone = new MutationObserver(updateLayout);
+  for (const panel of [coachOverlay, mcpQuestion]) {
+    shownOrGone.observe(panel, { attributes: true, attributeFilter: ["hidden"] });
+  }
 
   // If 3D could not start at all, the stand-in is all there is to show.
   standIn.hidden = false;
@@ -1985,6 +2024,7 @@ async function start(): Promise<void> {
   await applyState(state);
   // With no model, the card where she will stand says what to do; the notice still gets its turn.
   if (state.showNotice) setReply(state.notice);
+  hello.hidden = !state.showNotice;
   updateLayout();
   if (state.autoListen) void setVoice(true);
 }

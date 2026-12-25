@@ -1,10 +1,11 @@
 @import "./theme.css";
 
 /*
-  Her window: a hologram she projects. What she says appears on a panel of deep-space
-  glass framed by corner brackets, with a beam down to her; the brackets and the beam
-  take the colour of her mood. Under her feet, a glowing orbit ring is the stand that
-  drags the window. Every other control is quiet glass, so the panel is what you see.
+  Her window. She stands on a ring of light over a plate that says in words what she is doing;
+  what she says is one panel of glass above her head, lit along its corners in the colour of her
+  mood. The window is transparent and may lie on any picture, so every word and every button
+  has a ground of its own. Everything is placed from the bottom-right corner: the one point that
+  stays put when the window grows.
 */
 :root {
   --stage-width: 280px;
@@ -13,8 +14,13 @@
 
 /* The size of the text is set here and not on the root, which carries the user's own text size. */
 body {
-  /* Her mood, as the colour of the panel's frame and beam. Cyan when neutral. */
-  --mood-line: rgb(var(--mood));
+  /* From the foot of her stage to the underside of what stands over her head. The page keeps it
+     to her height (main.ts); so are the rooms the message box and his marks take. */
+  --over-her: 310px;
+  --ask-room: 0px;
+  --marks-room: 0px;
+  /* From the window's foot to the foot of her stage: only with her balloon below her (RB45). */
+  --foot: 0px;
   font-family: var(--font-body);
   font-size: var(--t-body);
   font-weight: var(--w-body);
@@ -43,6 +49,8 @@ body {
 .window-box {
   position: absolute;
   inset: 0;
+  /* The ring lies behind her, and still in front of the desktop. */
+  isolation: isolate;
 }
 
 [hidden] {
@@ -62,10 +70,278 @@ body {
   border: 0;
 }
 
+.sprite {
+  position: absolute;
+  width: 0;
+  height: 0;
+}
+
+.icon {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* ---------- what every panel and button shares ---------- */
+
+/* One panel of glass. Her mood lights its corners and fades out along the edges. */
+.panel {
+  border-radius: var(--r-xl);
+  background: var(--glass);
+  box-shadow:
+    var(--lift),
+    inset 0 0 0 1px var(--line-strong);
+}
+
+.panel::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border: 1.5px solid rgb(var(--mood) / 90%);
+  border-radius: inherit;
+  pointer-events: none;
+  mask:
+    radial-gradient(circle at 0 0, black 14px, transparent 60px),
+    radial-gradient(circle at 100% 0, black 14px, transparent 60px),
+    radial-gradient(circle at 0 100%, black 14px, transparent 60px),
+    radial-gradient(circle at 100% 100%, black 14px, transparent 60px);
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s-2);
+  min-height: var(--tap);
+  padding: 5px 16px;
+  border: 1px solid transparent;
+  border-radius: var(--r-btn);
+  background: var(--quiet);
+  color: var(--text);
+  font: inherit;
+  font-family: var(--font-display);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+  cursor: pointer;
+  transition: background var(--fast);
+}
+
+.button:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--quiet-hi);
+}
+
+.button-primary {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+}
+
+.button-primary:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--accent-fill-hi);
+}
+
+.button-plain {
+  background: transparent;
+  color: var(--text-2);
+}
+
+.button-plain:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--quiet);
+  color: var(--text);
+}
+
+.button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.button-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+}
+
+.icon-button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-2);
+  cursor: pointer;
+}
+
+.icon-button:hover,
+.icon-button[aria-expanded="true"],
+.icon-button[aria-pressed="true"] {
+  background: var(--quiet);
+  color: var(--text);
+}
+
+/* A small thing to press within a card: undo, copy a line, an answer. */
+.small-button {
+  min-height: 28px;
+  padding: 2px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-family: var(--font-display);
+  font-size: var(--t-small);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.small-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.field {
+  width: 100%;
+  min-height: var(--tap);
+  padding: 6px 12px;
+  border: 1px solid var(--field-line);
+  border-radius: var(--r-m);
+  background: var(--field);
+  color: var(--text);
+  font: inherit;
+}
+
+.field::placeholder {
+  color: var(--text-3);
+}
+
+.check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-2);
+  font-size: var(--t-small);
+}
+
+.check-row input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  accent-color: var(--accent-fill);
+}
+
+.quiet-status {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+}
+
+.quiet-status:empty {
+  display: none;
+}
+
+/* More to read, folded away: what the machine itself said, what would change. */
+.fold summary {
+  width: fit-content;
+  line-height: 24px; /* a summary that is no longer a list item loses its arrow */
+  color: var(--text-2);
+  font-size: var(--t-small);
+  cursor: pointer;
+  user-select: none;
+}
+
+.fold summary:hover {
+  color: var(--text);
+}
+
+.fold-text {
+  max-height: 9em;
+  margin: 6px 0 0;
+  padding: 8px 12px;
+  overflow: auto;
+  border-radius: var(--r-m);
+  background: var(--bg);
+  color: var(--text-2);
+  font-family: var(--font-code);
+  font-size: var(--t-small);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A small panel of controls over her stage. */
+.popover {
+  position: absolute;
+  z-index: 6;
+  display: grid;
+  gap: var(--s-2);
+  padding: var(--s-3);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-l);
+  background: var(--surface);
+  box-shadow: var(--lift);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.popover-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-weight: 600;
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  min-height: 34px;
+  width: 100%;
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--r-s);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--t-small);
+  text-align: left;
+  cursor: pointer;
+}
+
+.menu-item:hover,
+.menu-item[aria-expanded="true"] {
+  background: var(--quiet);
+}
+
+/* On: said by a tick as well as by the colour. */
+.menu-item[aria-pressed="true"] {
+  color: var(--accent);
+}
+
+.menu-item[aria-pressed="true"]::after {
+  content: "✓";
+  margin-left: auto;
+  font-weight: 700;
+}
+
+button:focus-visible,
+a:focus-visible,
+summary:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea.field:focus-visible,
+[tabindex="0"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* ---------- the character ---------- */
 
-/* Every element is pinned to the bottom-right corner, the one point that stays put
-   when the window grows to make room for the balloon. */
 .stage-wrap {
   position: absolute;
   right: 0;
@@ -90,49 +366,41 @@ body {
   background: transparent;
 }
 
-/* The orbit ring under her feet: the one part of the window that drags it around. */
+/* The ring she stands on, lit in her mood: the one part of the window that drags it around. */
 .grip {
   position: absolute;
-  right: calc(var(--stage-width) / 2 - 66px);
-  bottom: 6px;
-  width: 132px;
-  height: 20px;
-  border: 1.5px solid color-mix(in srgb, var(--accent-fill) 80%, transparent);
+  z-index: -1;
+  right: calc(var(--stage-width) / 2 - 81px);
+  bottom: calc(27px + var(--foot));
+  width: 162px;
+  height: 24px;
+  border: 1.5px solid rgb(var(--mood) / var(--ring-a));
   border-radius: 50%;
-  /* A dark core and outline keep the ring visible on a bright wallpaper too. */
-  background: radial-gradient(
-    ellipse at center,
-    color-mix(in srgb, var(--accent-fill) 34%, transparent),
-    color-mix(in srgb, var(--bg) 55%, transparent) 62%,
-    color-mix(in srgb, var(--bg) 40%, transparent)
-  );
+  /* The dark core keeps the ring visible on a bright picture too. */
+  background: radial-gradient(ellipse at center, rgb(var(--mood) / 34%), var(--ring-core) 70%);
   box-shadow:
-    0 0 0 1px rgb(3 19 31 / 55%),
-    0 0 14px color-mix(in srgb, var(--accent-fill) 38%, transparent),
-    inset 0 0 8px color-mix(in srgb, var(--accent-fill) 32%, transparent);
-  opacity: 0.92;
+    0 0 0 1px var(--ring-core),
+    0 0 18px rgb(var(--mood) / var(--glow-a)),
+    inset 0 0 10px rgb(var(--mood) / var(--glow-a));
   cursor: grab;
   -webkit-app-region: drag;
 }
 
-/* A second, inner orbit. */
 .grip::before {
   content: "";
   position: absolute;
-  inset: 4px 20px;
-  border: 1px solid color-mix(in srgb, var(--accent-fill) 48%, transparent);
+  inset: 20% 15%;
+  border: 1px solid rgb(var(--mood) / 55%);
   border-radius: 50%;
 }
 
-.grip:hover {
-  opacity: 1;
-  box-shadow:
-    0 0 0 1px rgb(3 19 31 / 55%),
-    0 0 20px color-mix(in srgb, var(--accent-fill) 55%, transparent),
-    inset 0 0 10px color-mix(in srgb, var(--accent-fill) 40%, transparent);
+/* Her stage is not see-through there, so the ring lies on it. */
+body[data-window-mode="solid-docked"] .grip,
+body[data-room="on"] .grip {
+  z-index: auto;
 }
 
-/* Shown until a character model has been imported. Deliberately not a likeness of anyone. */
+/* Shown until there is a character. Deliberately not a likeness of anyone. */
 .stand-in {
   position: absolute;
   inset: 0;
@@ -141,51 +409,61 @@ body {
   flex-direction: column;
   align-items: center;
   justify-content: flex-end;
-  gap: 18px;
-  padding-bottom: 76px;
+  gap: 16px;
+  padding-bottom: 46px;
   pointer-events: none;
 }
 
 /* First run: what to do is said right where she will stand. */
 .first-run {
-  width: 236px;
-  padding: 13px 15px 15px;
-  border: 1px solid var(--edge);
-  border-radius: 12px;
-  background: var(--void-glass);
+  width: 264px;
+  padding: 14px 16px 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-xl);
+  background: var(--glass);
   box-shadow: var(--lift);
-  text-align: center;
   pointer-events: auto;
+}
+
+/* What she says and the message box stand above it. Without the room for both it makes way, and
+   is back when they are closed. */
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):has(
+    :is(.balloon, .ask):not([hidden])
+  )
+  .first-run {
+  display: none;
+}
+
+body:has(.stand-in:not([hidden]) > .first-run:not([hidden])) .controls-island {
+  bottom: calc(var(--over-her) - 8px);
 }
 
 .first-run-title {
   margin: 0 0 4px;
   font-family: var(--font-display);
-  font-weight: 700;
-  font-size: 1.12em;
+  font-size: var(--t-title);
+  font-weight: 600;
+  line-height: var(--lh-tight);
 }
 
 .first-run-words {
-  margin: 0 0 11px;
-  font-size: 0.9em;
-  color: var(--nebula);
+  margin: 0 0 12px;
+  font-size: var(--t-small);
+  color: var(--text-2);
 }
 
-/* A small hologram orb stands in for her until there is a model. */
+.first-run .button {
+  width: 100%;
+}
+
 .stand-in-body {
-  width: 132px;
-  height: 132px;
-  border: 1.5px solid color-mix(in srgb, var(--accent-fill) 70%, transparent);
+  flex: none;
+  width: 112px;
+  height: 112px;
+  border: 1.5px solid rgb(var(--mood) / var(--ring-a));
   border-radius: 46% 46% 42% 42%;
-  background: radial-gradient(
-    circle at 50% 38%,
-    color-mix(in srgb, var(--accent-fill-hi) 55%, transparent),
-    color-mix(in srgb, var(--accent-fill) 18%, transparent) 58%,
-    color-mix(in srgb, var(--accent-fill) 6%, transparent)
-  );
-  box-shadow:
-    0 0 26px color-mix(in srgb, var(--accent-fill) 40%, transparent),
-    inset 0 0 18px color-mix(in srgb, var(--accent-fill) 35%, transparent);
+  background: radial-gradient(circle at 50% 38%, var(--disc-hi), var(--disc-lo) 70%);
+  box-shadow: 0 0 26px rgb(var(--mood) / var(--glow-a));
   display: flex;
   justify-content: center;
   align-items: center;
@@ -222,127 +500,55 @@ body {
 /* The two round buttons at her feet: the microphone, and the conversation so far. */
 .corner-button {
   position: absolute;
-  /* They step up out of the way while the message box floats at her feet. */
-  bottom: max(8px, calc(var(--ask-clear, 0px) - 2px));
-  width: 36px;
-  height: 36px;
+  bottom: calc(8px + var(--foot));
+  width: 40px;
+  height: 40px;
   display: grid;
   place-items: center;
   padding: 0;
-  border: 1px solid var(--edge);
+  border: 1px solid var(--line-strong);
   border-radius: 50%;
-  background: var(--void-glass);
-  color: var(--starlight);
+  background: var(--glass);
+  color: var(--text);
   box-shadow: var(--lift-small);
   cursor: pointer;
   transition:
-    border-color 0.12s,
-    color 0.12s,
-    background 0.12s,
-    box-shadow 0.12s;
+    border-color var(--fast),
+    color var(--fast);
 }
 
-/* The microphone: off, listening, and hearing you are three clearly different looks. */
 .mic {
-  right: calc(var(--stage-width) - 46px);
+  right: calc(var(--stage-width) - 48px);
 }
 
 .log-toggle {
-  right: 10px;
+  right: 8px;
 }
 
-.log-toggle:hover,
-.mic:hover {
-  border-color: var(--holo);
-  color: var(--holo);
-}
-
+.corner-button:hover,
 .log-toggle[aria-pressed="true"] {
-  border-color: var(--holo);
-  background: var(--hull);
-  color: var(--holo);
-  box-shadow: var(--lift-small), var(--glow);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
-/* What she is taking in right now, stacked above the microphone. Nothing is drawn for
-   a sense that is off, so an empty strip means she is only waiting to be spoken to. */
-.badges {
-  position: absolute;
-  right: calc(var(--stage-width) - 41px);
-  bottom: max(52px, calc(var(--ask-clear, 0px) + 42px));
-  display: flex;
-  flex-direction: column-reverse;
-  gap: 5px;
-}
-
-.badge {
-  position: relative;
-  width: 26px;
-  height: 26px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 1px solid var(--edge);
-  border-radius: 50%;
-  background: var(--void-glass);
-  color: var(--holo);
-  box-shadow: var(--lift-small);
-  cursor: pointer;
-}
-
-.badge:hover {
-  border-color: var(--holo);
-  background: var(--hull);
-}
-
-.badge[data-kind="hands-off"] {
-  border-color: color-mix(in srgb, var(--danger) 60%, transparent);
-  color: var(--flare);
-}
-
-.badge[data-kind="asleep"] {
-  border-color: var(--hull-line);
-  color: var(--nebula-dim);
-}
-
-.badge-count {
-  position: absolute;
-  top: -6px;
-  right: -6px;
-  min-width: 14px;
-  height: 14px;
-  padding: 0 3px;
-  display: grid;
-  place-items: center;
-  border-radius: 7px;
-  background: var(--aurora);
-  color: var(--holo-ink);
-  font-family: var(--font-display);
-  font-size: 0.5625rem;
-  font-weight: 700;
-  line-height: 1;
-}
-
+/* The microphone: off, starting, listening, and hearing you are clearly different looks; the
+   plate beside it says each of them in words. */
 .mic[data-state="starting"] {
-  border-color: var(--beacon);
-  color: var(--beacon);
+  border-color: var(--warn);
+  color: var(--warn);
   animation: mic-wait 1s ease-in-out infinite;
 }
 
 .mic[data-state="listening"],
-.mic[data-state="transcribing"] {
-  border-color: var(--aurora);
-  background: var(--hull);
-  color: var(--aurora);
+.mic[data-state="transcribing"],
+.mic[data-state="hearing"] {
+  border-color: var(--hers-fill);
+  background: var(--hers-fill);
+  color: var(--hers-ink);
 }
 
 .mic[data-state="hearing"] {
-  border-color: var(--aurora);
-  background: var(--hull);
-  color: var(--aurora);
-  box-shadow:
-    0 0 0 5px color-mix(in srgb, var(--hers-fill) 28%, transparent),
-    0 0 18px color-mix(in srgb, var(--hers-fill) 55%, transparent);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--hers-fill) 40%, transparent);
 }
 
 @keyframes mic-wait {
@@ -351,67 +557,141 @@ body {
   }
 }
 
-/* ---------- the speech balloon ---------- */
+/* What is on right now, stacked above the microphone. Nothing is drawn for a sense that is
+   off, so an empty strip means she is only waiting to be spoken to. */
+.badges {
+  position: absolute;
+  right: calc(var(--stage-width) - 43px);
+  bottom: calc(56px + var(--foot));
+  display: flex;
+  flex-direction: column-reverse;
+  gap: 6px;
+}
 
-/* Her projected panel. It appears with a short rise when she starts to speak. */
+.badges:empty {
+  display: none;
+}
+
+.badge {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 50%;
+  background: var(--glass);
+  color: var(--accent);
+  box-shadow: var(--lift-small);
+  cursor: pointer;
+}
+
+.badge:hover {
+  border-color: var(--accent);
+}
+
+.badge[data-kind="hands-off"] {
+  color: var(--danger);
+}
+
+.badge[data-kind="asleep"],
+.badge[data-kind="do-not-disturb"] {
+  color: var(--text-2);
+}
+
+.badge-count {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--r-full);
+  background: var(--hers-fill);
+  color: var(--hers-ink);
+  font-family: var(--font-display);
+  font-size: var(--t-meta);
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* The same signs in words. */
+.whats-on {
+  right: calc(var(--stage-width) - 264px - 8px);
+  bottom: calc(56px + var(--foot));
+  width: 264px;
+  max-height: calc(var(--stage-height) - 72px);
+}
+
+.whats-on-list {
+  display: grid;
+  gap: var(--s-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--t-small);
+}
+
+.whats-on-list li {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  gap: 2px 10px;
+  color: var(--accent);
+}
+
+.whats-on-list b {
+  font-weight: 700;
+  color: var(--text);
+}
+
+.whats-on-list span {
+  grid-column: 2;
+  color: var(--text-2);
+}
+
+/* ---------- what she says ---------- */
+
 .balloon {
   position: absolute;
-  right: 20px;
-  width: 404px;
-  bottom: calc(var(--stage-height) - 10px);
-  /* Everything above her head, less a margin and his marks' panel: the reply scrolls in this. */
+  right: 16px;
+  z-index: 3;
+  width: min(368px, calc(100% - 32px));
+  bottom: calc(var(--over-her) + var(--ask-room));
+  /* All the room above her head, less his marks' panel: the reply scrolls in this. */
   max-height: calc(
-    var(--window-height, 100vh) - var(--stage-height) - 4px - var(--marks-room, 0px)
+    var(--window-height, 100vh) - var(--over-her) - var(--ask-room) - var(--marks-room) - 16px
   );
   display: flex;
   flex-direction: column;
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-fill) 8%, transparent), transparent 42%), var(--void-glass);
-  border: 1px solid var(--edge);
-  border-radius: 6px;
-  /* The lift, then her mood as a line along the top edge. */
-  box-shadow:
-    var(--lift),
-    inset 0 2px 0 var(--mood-line);
   user-select: text;
-  transform-origin: 70% 100%;
-  animation: project-in 0.24s var(--ease-out);
+  transform-origin: 66% 100%;
+  animation: appear var(--calm) var(--ease);
 }
 
-/* Corner brackets, just outside the glass, in her mood's colour. */
-.balloon::before {
-  content: "";
-  position: absolute;
-  inset: -5px;
-  pointer-events: none;
-  background:
-    linear-gradient(var(--mood-line), var(--mood-line)) top left / 16px 2px,
-    linear-gradient(var(--mood-line), var(--mood-line)) top left / 2px 16px,
-    linear-gradient(var(--mood-line), var(--mood-line)) top right / 16px 2px,
-    linear-gradient(var(--mood-line), var(--mood-line)) top right / 2px 16px,
-    linear-gradient(var(--mood-line), var(--mood-line)) bottom left / 16px 2px,
-    linear-gradient(var(--mood-line), var(--mood-line)) bottom left / 2px 16px,
-    linear-gradient(var(--mood-line), var(--mood-line)) bottom right / 16px 2px,
-    linear-gradient(var(--mood-line), var(--mood-line)) bottom right / 2px 16px;
-  background-repeat: no-repeat;
-  filter: drop-shadow(0 0 3px var(--mood-line));
-}
-
-/* The beam: a fading line from the panel down towards her head, ending in a point of light. */
+/* It is she who says it. */
 .balloon::after {
   content: "";
   position: absolute;
-  right: 118px;
-  bottom: -19px;
-  width: 10px;
-  height: 19px;
+  right: 116px;
+  bottom: -8px;
+  width: 17px;
+  height: 17px;
+  border: 1px solid var(--line-strong);
+  background: var(--glass);
+  clip-path: polygon(100% 0, 100% 100%, 0 100%);
+  transform: rotate(45deg);
   pointer-events: none;
-  background:
-    radial-gradient(circle at 50% calc(100% - 4px), var(--mood-line) 0 2.5px, transparent 3.5px),
-    linear-gradient(var(--mood-line), transparent) 50% 0 / 2px calc(100% - 6px) no-repeat;
-  filter: drop-shadow(0 0 4px var(--mood-line));
 }
 
-@keyframes project-in {
+/* The message box stands between them. */
+body[data-asking="true"] .balloon::after {
+  display: none;
+}
+
+@keyframes appear {
   from {
     opacity: 0;
     transform: translateY(8px) scale(0.985);
@@ -423,8 +703,8 @@ body {
 }
 
 /* What she is saying and doing right now. It sits in the balloon, or at the foot of the
-   conversation panel while that is open; either way the reply scrolls and a question
-   put to the user stays whole underneath it. */
+   conversation panel while that is open; either way the words scroll, and what can be pressed
+   under them stays. */
 .live {
   flex: 1 1 auto;
   min-height: 0;
@@ -436,117 +716,109 @@ body {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  /* The margin keeps the scrollbar clear of the balloon's edge. */
-  margin: 8px 4px 0 0;
-  padding: 8px 12px 12px 16px;
+  overscroll-behavior: contain;
+  /* The margin keeps the scrollbar clear of the lit corners. */
+  margin: 6px 6px 0 0;
+  padding: 10px 10px 12px 18px;
 }
 
-/* One quiet scrollbar for everything that scrolls in her window: a thin pill, no arrows. */
-.live-scroll::-webkit-scrollbar,
-.log-list::-webkit-scrollbar,
-.permission::-webkit-scrollbar,
-.permission-detail::-webkit-scrollbar,
-.permission-note::-webkit-scrollbar,
-.ask-input::-webkit-scrollbar {
-  width: 7px;
-  height: 7px;
+/* The box is open already. */
+body[data-asking="true"] .live-reply {
+  display: none;
 }
 
-.live-scroll::-webkit-scrollbar-thumb,
-.log-list::-webkit-scrollbar-thumb,
-.permission::-webkit-scrollbar-thumb,
-.permission-detail::-webkit-scrollbar-thumb,
-.permission-note::-webkit-scrollbar-thumb,
-.ask-input::-webkit-scrollbar-thumb {
-  border-radius: 4px;
-  background: color-mix(in srgb, var(--text-3) 32%, transparent);
+.live-scroll:not(:has(> :not([hidden]):not(:empty))) {
+  display: none;
 }
 
-.live-scroll::-webkit-scrollbar-thumb:hover,
-.log-list::-webkit-scrollbar-thumb:hover,
-.permission::-webkit-scrollbar-thumb:hover,
-.permission-detail::-webkit-scrollbar-thumb:hover,
-.permission-note::-webkit-scrollbar-thumb:hover {
-  background: var(--nebula);
+.live-scroll:not(:has(> :not([hidden]):not(:empty))) + .live-footer {
+  margin-top: 10px;
 }
 
-.live-scroll:has(> :not([hidden]):not(:empty)) {
-  min-height: 46px;
+/* Room for the button that closes it, in its first line only. */
+.balloon .live-scroll::before {
+  content: "";
+  float: right;
+  width: 28px;
+  height: 26px;
 }
 
-/* While a question is up, her reply is what gives way: it shrinks (and scrolls) long
-   before the question and its buttons lose any room. */
-.live:has(> .permission:not([hidden])) > .live-scroll {
-  flex-shrink: 1000;
-}
-
-.round-button {
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--nebula);
-  font: inherit;
-  font-size: 1.125rem;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.round-button:hover {
-  background: var(--holo-soft);
-  color: var(--holo);
-}
-
-/* The balloon's close button sits on its corner bracket, out of the way of the words. */
 .balloon-close {
   position: absolute;
-  top: -11px;
-  right: -11px;
-  z-index: 1;
-  border: 1px solid var(--edge-strong);
-  background: var(--void);
-  color: var(--starlight);
-  box-shadow: var(--lift-small);
+  top: 10px;
+  right: 10px;
+  z-index: 3;
+  /* What she says scrolls away under it. */
+  background: var(--glass);
 }
 
-/* A question cannot be closed away, so the button is not offered while one is open. */
 .balloon:has(.permission:not([hidden])) .balloon-close {
+  /* A question cannot be closed away. */
   display: none;
+}
+
+/* A question has the whole panel: what she was saying comes back when it is answered. */
+.live:has(> .permission:not([hidden])) > :is(.live-scroll, .live-footer, .activity, .wakeup-card) {
+  display: none;
+}
+
+/* Her first words, on the very first start. */
+.hello {
+  margin-bottom: 14px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.hello-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: var(--t-title);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+}
+
+.hello p {
+  margin: 6px 0 12px;
+}
+
+.hello .hello-about {
+  margin: 14px 0 0;
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+.hello:not([hidden]) ~ .reply {
+  color: var(--text-2);
+  font-size: var(--t-small);
 }
 
 /* What she understood you to say, so a mishearing is visible at a glance. */
 .heard {
   margin: 0 0 8px;
-  padding-bottom: 7px;
-  border-bottom: 1px solid var(--hull-line);
-  color: var(--nebula);
-  font-size: 0.9em;
+  color: var(--text-2);
+  font-size: var(--t-small);
   overflow-wrap: anywhere;
 }
 
 .heard::before {
   content: "You said: ";
-  color: var(--aurora);
+  color: var(--text-3);
 }
 
 /* What the recognizer wrote, shown quietly after the words he taught that replaced it. */
 .heard-raw {
-  color: var(--nebula-dim);
-  font-size: 0.85em;
+  color: var(--text-3);
 }
 
 /* In the conversation panel what was said is a message of its own, as it will be in the list. */
 .log-live .heard {
   align-self: flex-end;
   max-width: 86%;
-  margin: 0 0 10px;
-  padding: 6px 11px 7px;
-  border: 1px solid color-mix(in srgb, var(--hers-fill) 34%, transparent);
-  border-radius: 10px 10px 3px;
-  background: var(--aurora-soft);
-  color: var(--starlight);
+  margin: 0 0 12px;
+  padding: 8px 14px;
+  border-radius: var(--r-l) var(--r-l) var(--s-1);
+  background: var(--mine);
+  color: var(--text);
   font-size: 1em;
   white-space: pre-wrap;
 }
@@ -558,8 +830,6 @@ body {
 .log-live .live-scroll {
   display: flex;
   flex-direction: column;
-  margin-top: 4px;
-  padding-top: 10px;
 }
 
 .reply {
@@ -591,27 +861,23 @@ body {
 
 /* The steps she took for this reply, in the order she took them. */
 .trail {
-  margin: 10px 0 0;
-  padding: 8px 0 0;
-  border-top: 1px solid var(--hull-line);
+  margin: 12px 0 0;
+  padding: 0;
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  color: var(--nebula);
-  font-size: 0.86em;
+  gap: 4px;
+  color: var(--text-2);
+  font-size: var(--t-small);
 }
 
-.reply:empty + .caution[hidden] + .trail,
-.heard[hidden] + .reply:empty + .caution[hidden] + .trail {
+.reply:empty ~ .trail {
   margin-top: 0;
-  padding-top: 0;
-  border-top: 0;
 }
 
 .step {
   display: flex;
-  gap: 6px;
+  gap: 8px;
   overflow-wrap: anywhere;
 }
 
@@ -620,6 +886,23 @@ body {
   flex: none;
   font-weight: 800;
   color: var(--signal);
+}
+
+.step[data-runs="true"]::before {
+  content: "";
+  width: 0.65em;
+  height: 0.65em;
+  margin: 0.4em 0.1em 0;
+  border: 2px solid var(--line-strong);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: step-runs 1.4s linear infinite;
+}
+
+@keyframes step-runs {
+  to {
+    transform: rotate(1turn);
+  }
 }
 
 .step[data-kind="refused"]::before,
@@ -638,13 +921,12 @@ body {
   flex: none;
   align-self: flex-start;
   margin-left: auto;
-  padding: 0 8px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--hull);
-  color: var(--starlight);
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  color: var(--text);
   font-family: var(--font-display);
-  font-size: 0.92em;
   font-weight: 600;
   white-space: nowrap;
   user-select: none;
@@ -735,18 +1017,51 @@ body {
 
 /* When what she said and what actually happened do not match. */
 .caution {
-  margin: 10px 0 0;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
-  border-left: 3px solid var(--flare);
-  border-radius: 6px;
-  background: var(--flare-soft);
-  color: var(--starlight);
-  font-size: 0.92em;
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border-radius: var(--r-m);
+  background: var(--danger-soft);
+  color: var(--text);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
 }
 
-.reply.is-error {
-  color: var(--flare);
+/* Whether what she did was looked at afterwards; the receipts themselves unfold under it. */
+.tool-receipts {
+  margin-top: 8px;
+}
+
+.tool-receipts [data-failed="true"] summary {
+  color: var(--danger);
+}
+
+.tool-receipt-badge {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  color: var(--text-2);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+}
+
+.tool-receipt-status {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Something went wrong: one plain sentence, what to do, and a button that does it. */
+.failure {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.failure .fold {
+  width: 100%;
 }
 
 /*
@@ -757,14 +1072,14 @@ body {
 .detail-card {
   /* The offset parent of what is in it, so the review card can be scrolled to (C1, R62). */
   position: relative;
-  margin: 10px 0 0;
+  margin: 12px 0 0;
   max-height: calc(var(--window-height, 100vh) * 0.4);
   overflow-y: auto;
   overscroll-behavior: contain;
-  border: 1px solid var(--edge);
-  border-radius: 8px;
-  background: var(--void);
-  font-size: 0.86em;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-m);
+  background: var(--bg);
+  font-size: var(--t-small);
 }
 
 .log-her .detail-card {
@@ -850,35 +1165,41 @@ body {
 */
 .marks-panel {
   position: absolute;
-  top: 12px;
-  right: 20px;
-  width: 404px;
+  top: 16px;
+  right: 16px;
+  z-index: 3;
+  width: min(368px, calc(100% - 32px));
 }
 
 /* With the conversation open beside her, the panel heads its column. */
 body[data-layout="log"]:not([data-fixed="true"]) .marks-panel {
-  left: 12px;
-  right: calc(var(--stage-width) + 12px);
+  left: 16px;
+  right: calc(var(--stage-width) + 16px);
   width: auto;
 }
 
 body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   top: auto;
-  bottom: 12px;
+  bottom: 16px;
 }
 
 .marks-card {
-  padding: 8px 10px;
+  padding: 12px 14px;
   /* At most half the room beside her body, so her balloon keeps the rest. */
   max-height: max(120px, calc((var(--window-height, 100vh) - var(--stage-height)) * 0.5));
   overflow-y: auto;
   overscroll-behavior: contain;
-  border: 1px solid var(--edge);
-  border-radius: 8px;
-  background: var(--void);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-l);
+  background: var(--glass);
   box-shadow: var(--lift);
-  font-size: 0.86em;
+  font-size: var(--t-small);
   user-select: text;
+}
+
+/* With nothing else open the whole room above her is its own. */
+body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
+  max-height: calc(var(--window-height, 100vh) - var(--over-her) - 24px);
 }
 
 .marks-notice {
@@ -972,10 +1293,11 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 }
 
 .marks-card button {
-  padding: 1px 9px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--hull);
+  min-height: 28px;
+  padding: 1px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: transparent;
   color: var(--starlight);
   font: inherit;
   font-family: var(--font-display);
@@ -994,7 +1316,7 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 }
 
 .marks-card .marks-forget {
-  padding: 0 7px;
+  padding: 0 10px;
   color: var(--nebula);
 }
 
@@ -1015,9 +1337,9 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   margin: 8px 0 2px;
   padding: 6px 10px;
   border: 1px solid var(--hull-line);
-  border-radius: 8px;
+  border-radius: var(--r-m);
   background: var(--void);
-  font-size: 0.86em;
+  font-size: var(--t-small);
 }
 
 .marks-asked-line {
@@ -1082,7 +1404,7 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   background: var(--signal-soft);
   color: var(--signal);
   font-family: var(--font-display);
-  font-size: 0.6875rem;
+  font-size: var(--t-meta);
   font-weight: 600;
 }
 
@@ -1131,7 +1453,7 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 .detail-saved {
   color: var(--signal);
   font-family: var(--font-display);
-  font-size: 0.6875rem;
+  font-size: var(--t-meta);
   font-weight: 600;
 }
 
@@ -1152,17 +1474,17 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   margin: 0;
   color: var(--holo-hi);
   font-family: var(--font-display);
-  font-size: 0.6875rem;
+  font-size: var(--t-meta);
   font-weight: 600;
 }
 
 .story-review input,
 .story-review textarea {
   width: 100%;
-  padding: 4px 7px;
-  border: 1px solid var(--hull-line);
-  border-radius: 6px;
-  background: var(--hull);
+  padding: 6px 10px;
+  border: 1px solid var(--field-line);
+  border-radius: var(--r-s);
+  background: var(--field);
   color: var(--starlight);
   font: inherit;
 }
@@ -1180,7 +1502,6 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 .story-hint {
   margin: -5px 0 0;
   color: var(--nebula);
-  font-size: 0.92em;
 }
 
 .story-items,
@@ -1249,15 +1570,19 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 
 /* ---------- what she is doing right now ---------- */
 
+/* At the foot of the conversation; beside her the plate at her feet says it. */
 .activity {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 10px 7px 16px;
-  border-top: 1px solid var(--hull-line);
-  color: var(--nebula);
-  font-size: 0.9em;
+  gap: 10px;
+  padding: 6px 10px 6px 18px;
+  color: var(--text-2);
+  font-size: var(--t-small);
   user-select: none;
+}
+
+.balloon .activity {
+  display: none;
 }
 
 #activity-label {
@@ -1277,8 +1602,7 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: var(--aurora);
-  box-shadow: 0 0 5px color-mix(in srgb, var(--hers-fill) 70%, transparent);
+  background: rgb(var(--mood));
   animation: hop 1s ease-in-out infinite;
 }
 
@@ -1299,173 +1623,320 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   }
 }
 
-.activity-stop {
-  border: 1px solid transparent;
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: transparent;
-  color: var(--starlight);
-  font: inherit;
-  font-family: var(--font-display);
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.activity-stop:hover {
-  border-color: color-mix(in srgb, var(--danger) 50%, transparent);
-  background: var(--flare-soft);
-}
-
 /* ---------- asking before she changes something ---------- */
 
-/* Never inside the scrolling part, and never taller than the room there is: the command
-   and the reason each scroll inside a box of their own, so the three buttons are always
-   in the window. Where even that is too much (a very short screen), the card itself
-   scrolls and the buttons stay pinned to its foot. The amber rail says: this waits on you. */
+/* What it touches, whether it can be undone and whether anything is sent come first, then the
+   whole command. That part scrolls as one; the answers stay under it, always in the window. */
 .permission {
-  flex: 0 1 auto;
+  flex: 1 1 auto;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  margin: 0 12px 12px;
-  padding: 11px 12px 0 14px;
-  /* The card has a fixed room: larger, and the buttons take the lines the command needs. */
-  font-size: 0.90625rem;
-  border: 1px solid color-mix(in srgb, var(--warn-dot) 34%, transparent);
-  border-left: 3px solid var(--beacon);
-  border-radius: 6px;
-  /* Solid, so the sticky buttons below can hide what scrolls beneath them. */
-  background: color-mix(in srgb, var(--warn-dot) 6%, var(--surface));
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .permission > * {
   flex: none;
 }
 
-.permission.is-sensitive {
-  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
-  border-left-color: var(--flare);
-  background: color-mix(in srgb, var(--danger) 9%, var(--surface));
-}
-
 .permission-head {
   display: flex;
-  align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
-  margin: 0 0 7px;
-}
-
-/* With larger text the card's room does not hold everything above the buttons, and what is
-   asked for must never be the part below them: it comes right under the title. */
-:root:not([data-text="100"]) .permission-head {
-  order: -2;
-  flex-wrap: wrap;
-}
-
-:root:not([data-text="100"]) .permission > .permission-detail,
-:root:not([data-text="100"]) .permission-detail + .permission-more {
-  order: -1;
-}
-
-.permission-title {
-  font-family: var(--font-display);
-  font-size: 1.05em;
+  gap: 12px;
+  margin: 0;
+  padding: 14px 18px 4px;
+  color: var(--warn);
+  font-size: var(--t-small);
   font-weight: 700;
 }
 
-/* A request that reaches passwords, keys or sign-in data says so in words, not only in colour. */
-.permission-flag {
-  flex: none;
-  padding: 1px 8px;
-  border: 1px solid color-mix(in srgb, var(--danger) 60%, transparent);
-  border-radius: 999px;
-  background: var(--flare-soft);
-  color: var(--danger);
+.permission-count {
+  color: var(--text-2);
+}
+
+.permission .permission-body {
+  flex: 0 1 auto;
+  min-height: 0;
+  padding: 0 18px 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.permission-title {
+  margin: 0 0 12px;
   font-family: var(--font-display);
-  font-size: 0.8em;
+  font-size: var(--t-title);
   font-weight: 600;
+  line-height: var(--lh-tight);
+  overflow-wrap: anywhere;
+}
+
+.facts {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+}
+
+.fact {
+  display: grid;
+  grid-template-columns: 20px 1fr;
+  gap: 0 12px;
+  color: var(--text-2);
+}
+
+.fact .icon {
+  grid-row: 1 / 3;
+  margin-top: 2px;
+}
+
+.fact dt {
+  font-size: var(--t-meta);
+  line-height: 1.35;
+}
+
+.fact dd {
+  margin: 0;
+  color: var(--text);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+/* A colour never says it alone: the words beside it do. */
+.fact[data-tone="ok"] .icon {
+  color: var(--ok);
+}
+
+.fact:is([data-tone="care"], [data-tone="final"]) :is(.icon, dd) {
+  color: var(--warn);
+}
+
+.permission-warnings {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border-radius: var(--r-m);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--t-small);
+  list-style: none;
+}
+
+.permission-exact,
+.permission-words {
+  margin-top: 12px;
+}
+
+.permission-label {
+  margin: 0 0 4px;
+  color: var(--text-2);
+  font-size: var(--t-meta);
 }
 
 .permission .permission-detail {
-  flex: 0 1 auto;
-  /* Two lines at the least. */
-  min-height: 4.5em;
   margin: 0;
-  padding: 7px 9px;
-  max-height: 132px;
-  overflow: auto;
-  border: 1px solid var(--hull-line);
-  border-radius: 6px;
-  background: var(--void);
-  color: var(--starlight);
+  padding: 9px 12px;
+  border-radius: var(--r-m);
+  background: var(--field);
+  color: var(--text);
+  font-size: var(--t-small);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-/* Why she wants to. The model writes this, at any length: it gets about four lines and
-   scrolls inside them, so nothing of it is cut and nothing below it is pushed away. */
-.permission .permission-note {
-  /* Short of room, the reason gives way before the command does, down to two lines. */
-  flex: 0 3 auto;
-  min-height: 3em;
-  max-height: 6.4em;
-  margin: 7px 0 0;
-  overflow-y: auto;
-  color: var(--nebula);
-  font-size: 0.9em;
+/* A path or an address is not cut in the middle while the line below has room for it. */
+.permission-detail .word {
+  display: inline-block;
+  max-width: 100%;
+}
+
+/* Why she wants to. The model writes this, at any length. */
+.permission-note {
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--t-small);
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
 
-.permission-note:empty {
+/* His other answers, and what the machine calls it. */
+.permission-choices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s-2);
+  margin-top: 12px;
+}
+
+.permission-choices > .button {
+  width: 100%;
+}
+
+.permission-foot {
+  display: grid;
+  gap: var(--s-2);
+  padding: 10px 18px 6px;
+  border-top: 1px solid transparent;
+}
+
+.permission[data-read="no"] .permission-foot {
+  border-top-color: var(--line-strong);
+}
+
+.permission-more {
+  justify-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 0 8px;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: var(--t-small);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.permission-guard-hint {
+  margin: 0;
+  color: var(--warn);
+  font-size: var(--t-small);
+  text-align: center;
+}
+
+/* "Don't" stands apart on the left, so a hurried click on the right never lands on it by
+   mistake, nor the other way round. */
+.permission-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--s-2);
+}
+
+/* Not yet: he has not seen the end of what it says. */
+.permission .button[aria-disabled="true"] {
+  border-color: var(--line-strong);
+  background: transparent;
+  color: var(--text-3);
+  cursor: default;
+}
+
+/* What cannot be taken back is not the bright button. */
+.permission[data-undo="final"] #permission-allow:not([aria-disabled="true"]) {
+  border-color: var(--warn);
+  background: transparent;
+  color: var(--warn);
+}
+
+.permission-choices-toggle {
+  justify-self: center;
+  font-size: var(--t-small);
+}
+
+.permission-choices-toggle .icon {
+  width: 18px;
+  height: 18px;
+}
+
+.permission-choices-toggle[aria-expanded="true"] .icon {
+  transform: rotate(180deg);
+}
+
+.permission-marks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.permission-risk,
+.permission-flag {
+  padding: 1px 10px;
+  border-radius: var(--r-full);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--t-meta);
+  font-weight: 700;
+}
+
+.permission-risk[data-risk="read-only"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.permission-risk[data-risk="high-impact"],
+.permission-flag {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.permission-impact-card {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 12px;
+  margin: 0;
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+.permission-impact-card dd {
+  margin: 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.permission-diff {
+  max-height: 150px;
+  margin-top: 6px;
+  padding: 6px 0;
+  overflow: auto;
+  border-radius: var(--r-m);
+  background: var(--bg);
+  font-family: var(--font-code);
+  font-size: var(--t-small);
+  white-space: pre;
+}
+
+.diff-line {
+  padding: 0 10px;
+}
+
+.diff-add {
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.diff-del {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.diff-hunk {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+/* On a short screen, or with large text, there is not room above her head for what he must read
+   before he answers: the question comes down over her, and the message box waits. Her window's
+   height, not the viewport's (on Linux the page is taller than her window): the page sets
+   data-window-short at 760px or less. */
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
+  .balloon:has(.permission:not([hidden])) {
+  bottom: 56px;
+  max-height: calc(var(--window-height, 100vh) - var(--marks-room) - 72px);
+  /* It stands over her: nothing of her shows through the words. */
+  background: var(--bg);
+}
+
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
+  .balloon:has(.permission:not([hidden]))::after {
   display: none;
 }
 
-.permission-detail:focus-visible,
-.permission-note:focus-visible {
-  outline: 2px solid var(--holo);
-  outline-offset: 1px;
-}
-
-/* Says in words that a box holds more than it shows. */
-.permission-more {
-  margin: 2px 0 0;
-  color: var(--beacon);
-  font-size: 0.8em;
-  font-weight: 800;
-  user-select: none;
-}
-
-/* "Don't" stands apart on the left, so a hurried click on the right never lands on it
-   by mistake, nor the other way round. */
-.permission-actions {
-  position: sticky;
-  bottom: 0;
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 7px;
-  /* The card's own colour, so what scrolls under the buttons does not show through. */
-  margin: 0 -4px;
-  padding: 10px 4px 12px;
-  background: inherit;
-}
-
-.permission-actions .button {
-  padding: 5px 12px;
-  font-size: 0.94em;
-}
-
-.permission-actions .button:first-child {
-  margin-right: auto;
-}
-
-/* While she waits on a question, its own buttons are the controls; the line that says
-   what she is doing would only say it a third time. */
-.permission:not([hidden]) ~ .activity {
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):has(
+    .balloon:not([hidden]) .permission:not([hidden])
+  )
+  .window-box
+  > .ask {
   display: none;
 }
 
@@ -1473,61 +1944,69 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
 
 .log {
   position: absolute;
+  z-index: 3;
   /* Below his marks' panel while it is up (R70). */
-  top: calc(12px + var(--marks-room, 0px));
-  bottom: 14px;
-  left: 12px;
-  right: calc(var(--stage-width) + 12px);
+  top: calc(16px + var(--marks-room));
+  bottom: 16px;
+  left: 16px;
+  right: calc(var(--stage-width) + 16px);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--void-glass);
-  border: 1px solid var(--edge);
-  border-radius: 10px;
-  box-shadow: var(--lift);
   user-select: text;
 }
 
 /* Where the window cannot grow sideways, the panel takes the balloon's place above her. */
 body[data-fixed="true"] .log {
   left: auto;
-  right: 20px;
-  width: 404px;
-  bottom: calc(var(--stage-height) - 22px);
+  right: 16px;
+  width: min(368px, calc(100% - 32px));
+  bottom: var(--over-her);
 }
 
 .log-head {
   flex: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  padding: 10px 10px 9px 16px;
-  border-bottom: 1px solid var(--hull-line);
-  background: linear-gradient(90deg, color-mix(in srgb, var(--accent-fill) 12%, transparent), transparent 70%);
+  gap: 4px;
+  padding: 10px 10px 6px 18px;
 }
 
 .log-title {
+  flex: 1;
   margin: 0;
   font-family: var(--font-display);
-  font-size: 1.05em;
-  font-weight: 700;
+  font-size: var(--t-title);
+  font-weight: 600;
+  line-height: var(--lh-tight);
 }
 
-.log-head .round-button {
-  color: var(--starlight);
+.log-find {
+  flex: none;
+  padding: 2px 16px 10px;
+}
+
+.log-find-result {
+  margin: 6px 2px 0;
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+.log-find-result:empty {
+  display: none;
 }
 
 .log-list {
   flex: 1 1 auto;
   min-height: 0;
   margin: 0;
-  padding: 14px 14px 16px;
+  padding: 8px 18px 16px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  background: var(--starfield);
+  gap: 12px;
 }
 
 .log-list:empty {
@@ -1538,9 +2017,8 @@ body[data-fixed="true"] .log {
   flex: 1 1 auto;
   margin: 0;
   padding: 28px 22px;
-  color: var(--nebula);
+  color: var(--text-2);
   text-align: center;
-  background: var(--starfield);
 }
 
 .log-list:not(:empty) + .log-empty,
@@ -1549,27 +2027,25 @@ body[data-fixed="true"] .log {
 }
 
 /* A new day, or the line between earlier sessions and this one. */
-.log-day {
+.log-older,
+.log-history-error {
   align-self: center;
-  margin: 4px 0 2px;
-  padding: 1px 12px;
-  border: 1px solid var(--hull-line);
-  border-radius: 999px;
-  background: var(--void);
-  color: var(--nebula);
-  font-family: var(--font-display);
-  font-size: 0.8em;
-  font-weight: 600;
 }
 
-/* What Captain said: on the right, in her pink, squared at the corner nearest them. */
+.log-day {
+  align-self: center;
+  margin: 6px 0 0;
+  color: var(--text-3);
+  font-size: var(--t-meta);
+}
+
+/* What he said: on the right, in a colour of his own, squared at the corner nearest him. */
 .log-said {
   align-self: flex-end;
   max-width: 86%;
-  padding: 6px 11px 7px;
-  border: 1px solid color-mix(in srgb, var(--hers-fill) 34%, transparent);
-  border-radius: 10px 10px 3px;
-  background: var(--aurora-soft);
+  padding: 8px 14px;
+  border-radius: var(--r-l) var(--r-l) var(--s-1);
+  background: var(--mine);
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
@@ -1577,53 +2053,48 @@ body[data-fixed="true"] .log {
 /* Which of the user's devices it came from. */
 .log-from {
   display: block;
-  color: var(--aurora);
-  font-family: var(--font-display);
-  font-size: 0.8em;
-  font-weight: 600;
+  color: var(--text-2);
+  font-size: var(--t-meta);
 }
 
 /* Something about an exchange that is neither side's words. */
 .log-note {
   align-self: flex-start;
-  padding: 0 0 0 8px;
-  color: var(--nebula);
-  font-size: 0.84em;
+  color: var(--text-2);
+  font-size: var(--t-small);
 }
 
 .log-said.is-event {
-  border-style: dashed;
-  border-color: var(--hull-line);
   background: transparent;
-  color: var(--nebula);
-  font-size: 0.88em;
+  color: var(--text-2);
+  font-size: var(--t-small);
 }
 
 .log-steps {
   align-self: flex-start;
-  max-width: 92%;
+  max-width: 100%;
   margin: 0;
-  padding: 0 0 0 8px;
+  padding: 0;
   list-style: none;
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  color: var(--nebula);
-  font-size: 0.84em;
+  gap: 2px;
+  color: var(--text-2);
+  font-size: var(--t-small);
 }
 
-/* What she said: on the left, cyan-edged glass, squared at the corner nearest her. */
+/* What she said: plain words across the panel, so a table or a command has the room. */
 .log-her {
-  align-self: flex-start;
-  max-width: 94%;
-  padding: 9px 13px 6px;
-  border: 1px solid var(--edge);
-  border-radius: 10px 10px 10px 3px;
-  background: var(--hull);
+  align-self: stretch;
 }
 
 .log-her .caution {
   margin: 8px 0 2px;
+}
+
+.log-list > .log-find-off,
+.log-list > .log-day:last-child {
+  display: none;
 }
 
 /*
@@ -1637,19 +2108,19 @@ body[data-fixed="true"] .log {
   align-items: center;
   gap: 6px;
   margin: 8px 0 0;
-  color: var(--nebula);
-  font-size: 0.8em;
+  color: var(--text-2);
+  font-size: var(--t-small);
 }
 
 .not-read-aloud::before {
-  --unsaid: color-mix(in srgb, var(--nebula-dim) 45%, transparent);
+  --unsaid: color-mix(in srgb, var(--text-3) 45%, transparent);
   content: "";
   flex: none;
   width: 11px;
   height: 9px;
   background:
-    linear-gradient(var(--aurora), var(--aurora)) 0 100% / 2px 4px no-repeat,
-    linear-gradient(var(--aurora), var(--aurora)) 3px 100% / 2px 9px no-repeat,
+    linear-gradient(var(--hers), var(--hers)) 0 100% / 2px 4px no-repeat,
+    linear-gradient(var(--hers), var(--hers)) 3px 100% / 2px 9px no-repeat,
     linear-gradient(var(--unsaid), var(--unsaid)) 6px 100% / 2px 6px no-repeat,
     linear-gradient(var(--unsaid), var(--unsaid)) 9px 100% / 2px 3px no-repeat;
 }
@@ -1659,8 +2130,8 @@ body[data-fixed="true"] .log {
   align-items: center;
   gap: 4px;
   margin-top: 4px;
-  color: var(--nebula-dim);
-  font-size: 0.78em;
+  color: var(--text-3);
+  font-size: var(--t-meta);
   user-select: none;
 }
 
@@ -1669,11 +2140,12 @@ body[data-fixed="true"] .log {
 }
 
 .copy {
-  padding: 0 8px;
+  min-height: 28px;
+  padding: 0 10px;
   border: 0;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: transparent;
-  color: var(--nebula);
+  color: var(--text-2);
   font: inherit;
   font-family: var(--font-display);
   font-weight: 600;
@@ -1681,29 +2153,27 @@ body[data-fixed="true"] .log {
 }
 
 .copy:hover {
-  background: var(--holo-soft);
-  color: var(--holo);
+  background: var(--quiet);
+  color: var(--text);
 }
 
 .log-live {
   flex: none;
-  max-height: 48%;
+  max-height: 60%;
   display: flex;
   flex-direction: column;
-  border-top: 1px solid var(--edge);
-  background: var(--void);
+  border-top: 1px solid var(--line-strong);
 }
 
-/* A question needs its room more than the list above it does: while one is up, what is
-   live may take as much of the panel as it needs, and the list gives way first. */
+/* A question needs its room more than the list above it does: while one is up, what is live may
+   take as much of the panel as it needs, and the list gives way first. */
 .log-live:has(.permission:not([hidden])) {
   flex: 0 1 auto;
   min-height: 0;
   max-height: none;
 }
 
-.log:has(.permission:not([hidden])) .log-list,
-.log:has(.permission:not([hidden])) .log-empty {
+.log:has(.permission:not([hidden])) :is(.log-list, .log-empty) {
   flex-shrink: 1000;
   min-height: 0;
 }
@@ -1718,84 +2188,42 @@ body[data-fixed="true"] .log {
 }
 
 /* Above her head there is little room: there the list makes way altogether. */
-body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-list,
-body[data-fixed="true"] .log:has(.permission:not([hidden])) .log-empty {
+body[data-fixed="true"] .log:has(.permission:not([hidden])) :is(.log-list, .log-empty, .log-find) {
   display: none;
 }
 
-/* On a short screen even that is not enough for the command to be read before it is
-     answered, so the message box steps aside until the question is settled. Her window's
-     height, not the viewport's (on Linux the page is taller than her window): the page sets
-     data-window-short at 760px or less. */
+/* On a short screen even that is not enough for the command to be read before it is answered:
+   the panel comes down over her, and the message box steps aside until the question is settled. */
+body[data-fixed="true"]:is(
+    [data-window-short="true"],
+    :root:is([data-text="130"], [data-text="150"]) body
+  )
+  .log:has(.permission:not([hidden])) {
+  bottom: 56px;
+}
+
 body[data-fixed="true"][data-window-short="true"] .log:has(.permission:not([hidden])) .log-ask {
-  display: none;
-}
-
-/* Suggestions of what to ask are put away while she is the one asking. */
-.log:has(.permission:not([hidden])) .chips {
   display: none;
 }
 
 .log-ask {
   flex: none;
-  padding: 9px 10px 10px;
-  border-top: 1px solid var(--hull-line);
+  padding: 10px 14px 14px;
 }
 
-.log-live:not([hidden]) + .log-ask {
-  border-top: 0;
-  padding-top: 2px;
-}
+/* ---------- the message box ---------- */
 
-/* ---------- buttons and the message box ---------- */
-
-.button {
-  padding: 5px 13px;
-  border: 1px solid var(--edge);
-  border-radius: 8px;
-  background: var(--hull);
-  color: var(--starlight);
-  font: inherit;
-  font-family: var(--font-display);
-  font-weight: 600;
-  cursor: pointer;
-  transition:
-    background 0.12s,
-    border-color 0.12s,
-    box-shadow 0.12s;
-}
-
-.button:hover {
-  border-color: var(--edge-strong);
-  background: var(--hull-hi);
-}
-
-.button:active {
-  transform: translateY(1px);
-}
-
-.button-primary {
-  border-color: var(--holo);
-  background: var(--holo);
-  color: var(--holo-ink);
-}
-
-.button-primary:hover {
-  border-color: var(--holo-hi);
-  background: var(--holo-hi);
-  box-shadow: var(--glow);
-}
-
-/* The message box. It floats over the stand at her feet, or sits at the foot of the
+/* It stands over her head, with what she says above it, or sits at the foot of the
    conversation panel while that is open. */
 .ask {
   position: absolute;
-  right: 20px;
-  width: 404px;
-  bottom: 14px;
+  right: 16px;
+  z-index: 3;
+  width: min(368px, calc(100% - 32px));
+  bottom: var(--over-her);
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 
 .log-ask .ask {
@@ -1806,115 +2234,170 @@ body[data-fixed="true"][data-window-short="true"] .log:has(.permission:not([hidd
 .ask-row {
   display: flex;
   align-items: flex-end;
-  gap: 8px;
-  padding: 6px 6px 6px 16px;
-  background: var(--void-glass);
-  border: 1px solid var(--edge);
-  border-radius: 12px;
+  gap: 4px;
+  padding: 5px;
+  background: var(--glass);
+  border: 1px solid var(--field-line);
+  border-radius: var(--r-xl);
   box-shadow: var(--lift);
-  transition:
-    border-color 0.12s,
-    box-shadow 0.12s;
+  transition: border-color var(--fast);
 }
 
 .log-ask .ask-row {
-  background: var(--hull);
+  background: var(--field);
   box-shadow: none;
+}
+
+.ask-row:focus-within {
+  border-color: var(--accent);
+}
+
+.ask-row .icon-button {
+  width: 36px;
+  height: 36px;
 }
 
 .ask-input {
   flex: 1;
   min-width: 0;
   max-height: 7.6em;
-  padding: 4px 0;
+  padding: calc((36px - 1.5em) / 2) 4px;
   border: 0;
   outline: 0;
   resize: none;
   overflow-y: auto;
   background: transparent;
-  color: var(--starlight);
-  caret-color: var(--holo);
+  color: var(--text);
+  caret-color: var(--accent);
   font: inherit;
 }
 
 .ask-input::placeholder {
-  color: var(--nebula-dim);
-}
-
-.ask-row:focus-within {
-  border-color: var(--holo);
-  box-shadow:
-    var(--lift),
-    0 0 0 3px color-mix(in srgb, var(--accent-fill) 20%, transparent);
-}
-
-.log-ask .ask-row:focus-within {
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-fill) 20%, transparent);
+  color: var(--text-3);
 }
 
 .ask-send {
-  box-shadow: none;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  cursor: pointer;
 }
 
 .ask-send:hover {
-  box-shadow: var(--glow);
+  background: var(--accent-fill-hi);
 }
 
-/* A few things she really does, offered while the box is empty. */
-.chips {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 6px;
+/* Nothing written yet: there is nothing to send. */
+.ask:not([data-typing="true"]):not(:has(.attachment-chip)) .ask-send {
+  background: var(--quiet);
+  color: var(--text-2);
 }
 
-.chips:empty,
-.ask[data-typing="true"] .chips {
+/* Things she really does here, offered while the box is empty and nothing waits for him. */
+.ask-ideas {
+  align-self: flex-start;
+  max-width: 100%;
+  padding: 3px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-xl);
+  background: var(--glass);
+  box-shadow: var(--lift-small);
+}
+
+.ask-ideas:has(> [aria-expanded="true"]) {
+  align-self: stretch;
+  padding: 8px;
+}
+
+.log-ask .ask-ideas {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ask-ideas:not(:has(.chip)),
+.ask[data-typing="true"] .ask-ideas,
+body:has(.permission:not([hidden])) .ask-ideas,
+.ask:has(.attachments:not([hidden])) .ask-ideas,
+.log:has(.log-list:not(:empty)) .ask-ideas {
   display: none;
 }
 
-.chip {
-  padding: 3px 12px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--void-glass);
-  color: var(--starlight);
+.ask-ideas-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-2);
   font: inherit;
-  font-size: 0.88em;
+  font-size: var(--t-small);
   cursor: pointer;
-  box-shadow: var(--lift-small);
-  transition:
-    border-color 0.12s,
-    color 0.12s;
+}
+
+.ask-ideas-title:hover {
+  color: var(--text);
+}
+
+.ask-ideas-title .icon {
+  width: 14px;
+  height: 14px;
+}
+
+.ask-ideas-title[aria-expanded="true"] .icon {
+  transform: rotate(180deg);
+}
+
+.chips {
+  display: grid;
+}
+
+.chip {
+  display: flex;
+  align-items: center;
+  min-height: var(--tap);
+  padding: 4px 10px;
+  border: 0;
+  border-radius: var(--r-m);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 .chip:hover {
-  border-color: var(--holo);
-  color: var(--holo);
+  background: var(--quiet);
 }
 
 /* A file held over the window: the whole window says it can be dropped. */
 body[data-dropping="true"] .stage-wrap::after {
-  content: "Drop it to give her the path";
+  content: "Drop it here and I'll take a look";
   position: absolute;
   inset: 14px;
+  z-index: 7;
   display: grid;
   place-items: center;
-  border: 2px dashed var(--holo);
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--bg) 86%, transparent);
-  color: var(--holo);
+  padding: 20px;
+  border: 2px dashed var(--accent);
+  border-radius: var(--r-xl);
+  background: var(--glass);
+  color: var(--accent);
   font-family: var(--font-display);
-  font-weight: 700;
+  font-weight: 600;
   text-align: center;
   pointer-events: none;
-}
-
-button:focus-visible,
-a:focus-visible,
-.permission-detail:focus-visible {
-  outline: 2px solid var(--holo);
-  outline-offset: 2px;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1922,53 +2405,32 @@ a:focus-visible,
   .stand-in-body,
   .stand-in-body span,
   .activity-dots i,
+  .step[data-runs="true"]::before,
   .reply.is-streaming > :last-child::after,
   .mic[data-state="starting"],
   .status-pill[data-kind="thinking"] .status-dot {
     animation: none;
-  }
-  .button:hover,
-  .button:active {
-    transform: none;
   }
   .controls-island {
     transition: none;
   }
 }
 
-/* ---------- Hover Controls Island (bottom stage-edge rail, clear of head-pat hitbox), framing controls & status pill ---------- */
+/* ---------- the plate at her feet, what is quick to reach, and its panels ---------- */
 
+/* Shown while he points at her or at it: right above her head, clear of where a pat lands. */
 .controls-island {
   position: absolute;
   top: auto;
-  /* Just clear of the status pill, whose height follows the text size. */
-  bottom: clamp(
-    calc(2.25rem + 22px),
-    calc(var(--ask-clear, 0px) + 2.25rem + 8px),
-    calc(var(--stage-height) - 210px)
-  );
+  bottom: calc(var(--over-her) - 36px);
   left: 50%;
-  transform: translateX(-50%) translateY(4px);
-  z-index: 4;
-  width: fit-content;
+  transform: translateX(-50%);
+  z-index: 5;
+  width: max-content;
   max-width: calc(var(--stage-width) - 8px);
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 4px;
   opacity: 0;
   pointer-events: none;
-  transition:
-    opacity 0.16s ease,
-    transform 0.16s ease,
-    bottom 0.16s ease;
-}
-
-/* Lift hover controls island above the active-only Mission HUD pill so neither overlaps
-   while remaining strictly below DEFAULT_TOUCH_HITBOXES.head. */
-body[data-mission-hud-visible="true"] .controls-island {
-  bottom: clamp(92px, calc(var(--ask-clear, 0px) + 78px), calc(var(--stage-height) - 210px));
+  transition: opacity var(--fast);
 }
 
 .controls-island[data-dock-visible="true"],
@@ -1976,7 +2438,6 @@ body[data-mission-hud-visible="true"] .controls-island {
 body[data-framing-open="true"] .controls-island {
   opacity: 1;
   pointer-events: auto;
-  transform: translateX(-50%) translateY(0);
 }
 
 body[data-click-through="true"] .controls-island,
@@ -1986,65 +2447,113 @@ body[data-click-through="true"] .controls-island:focus-within {
   pointer-events: none;
 }
 
-.controls-island-pills {
+.mini-toolbar {
   display: flex;
-  flex-direction: row;
-  flex-wrap: nowrap;
-  align-items: center;
+  flex-wrap: wrap;
   justify-content: center;
-  gap: 3px;
-  max-width: 100%;
-  overflow: visible;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-l);
+  background: var(--surface);
+  box-shadow: var(--lift-small);
 }
 
-.ci-pill {
-  flex: 0 0 auto;
-  min-width: 0;
-  white-space: nowrap;
-  padding: 2px 6px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--void-glass);
-  color: var(--starlight);
+.quick-button {
+  min-height: 28px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-m);
+  background: transparent;
+  color: var(--text);
   font: inherit;
   font-family: var(--font-display);
-  font-size: 0.625rem;
+  font-size: var(--t-small);
   font-weight: 600;
-  line-height: 1.25;
+  white-space: nowrap;
   cursor: pointer;
 }
 
-.ci-pill:hover:not(:disabled) {
-  border-color: var(--holo);
-  color: var(--holo);
+.quick-button:hover,
+.quick-button[aria-expanded="true"] {
+  background: var(--quiet);
 }
 
+.quick-button[aria-pressed="true"] {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+}
+
+#tb-hands-off[aria-pressed="true"] {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* Opens downwards over her, in place of each other. */
+.controls-more,
+.framing-popover,
+.emote-popover {
+  left: 50%;
+  transform: translateX(-50%);
+  width: calc(var(--stage-width) - 16px);
+}
+
+.controls-more {
+  top: calc(100% + 6px);
+  max-height: calc(var(--over-her) - 36px - 6px - 46px);
+  padding: 6px;
+  gap: 0;
+}
+
+/* Neither leaves room for the buttons it came from. */
+body:has(:is(.framing-popover, .emote-popover):not([hidden])) .mini-toolbar {
+  visibility: hidden;
+}
+
+/* Above her: he looks at her while he moves these. */
+.framing-popover {
+  top: 8px;
+  max-height: calc(var(--stage-height) - 60px);
+}
+
+.emote-popover {
+  bottom: 46px;
+  max-height: calc(var(--stage-height) - 60px);
+}
+
+.framing-controls {
+  display: contents;
+}
+
+.controls-island-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 4px 0;
+}
+
+.ci-pill {
+  flex: 1 0 auto;
+  white-space: nowrap;
+  min-height: 28px;
+  padding: 0 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-s);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--t-small);
+  cursor: pointer;
+}
+
+.ci-pill:hover:not(:disabled),
 .ci-pill[aria-pressed="true"] {
-  border-color: var(--holo);
-  background: var(--hull);
-  color: var(--holo);
-}
-
-.ci-pill[data-lighting-mood="warm"] {
-  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
-  color: var(--beacon);
-}
-
-.ci-pill[data-lighting-mood="hologram"] {
-  border-color: var(--holo);
-  color: var(--holo);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--accent-fill) 35%, transparent);
-}
-
-.ci-pill[data-lighting-mood="focus"] {
-  border-color: var(--hull-line);
-  color: var(--nebula);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .ci-pill[data-blocked="true"] {
-  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
-  color: var(--flare);
-  opacity: 0.85;
+  color: var(--text-3);
 }
 
 .ci-pill:disabled {
@@ -2052,216 +2561,109 @@ body[data-click-through="true"] .controls-island:focus-within {
   opacity: 0.6;
 }
 
-.mini-toolbar {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 7px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--void-glass);
-  box-shadow: var(--lift-small);
-}
-
-.mini-tb-btn {
-  width: 26px;
-  height: 26px;
-  display: grid;
-  place-items: center;
-  padding: 0;
-  border: 1px solid var(--hull-line);
-  border-radius: 50%;
-  background: transparent;
-  color: var(--nebula);
-  cursor: pointer;
-}
-
-.mini-tb-btn:hover {
-  border-color: var(--holo);
-  color: var(--holo);
-}
-
-.mini-tb-btn[aria-pressed="true"] {
-  border-color: var(--aurora);
-  background: var(--aurora-soft);
-  color: var(--aurora);
-}
-
-#tb-quiet-tuck[aria-pressed="true"] {
-  border-color: var(--nebula);
-  background: color-mix(in srgb, var(--text-3) 16%, transparent);
-  color: var(--starlight);
-}
-
-#tb-click-through[aria-pressed="true"] {
-  border-color: var(--holo);
-  background: var(--holo-soft);
-  color: var(--holo);
-}
-
-#tb-hands-off[aria-pressed="true"] {
-  border-color: var(--flare);
-  background: var(--flare-soft);
-  color: var(--flare);
-}
-
-.framing-controls {
-  display: inline-flex;
-  gap: 5px;
-}
-
-.framing-btn {
-  padding: 2px 9px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--void-glass);
-  color: var(--starlight);
-  font: inherit;
-  font-family: var(--font-display);
-  font-size: 0.6875rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.framing-btn:hover,
-.framing-btn[aria-expanded="true"] {
-  border-color: var(--holo);
-  color: var(--holo);
-}
-
-.framing-popover {
-  position: absolute;
-  top: auto;
-  bottom: clamp(128px, calc(var(--ask-clear, 0px) + 114px), calc(var(--stage-height) - 140px));
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 6;
-  width: 210px;
-  padding: 10px 12px;
-  border: 1px solid var(--edge);
-  border-radius: 10px;
-  background: var(--void-glass);
-  box-shadow: var(--lift);
-  display: grid;
-  gap: 7px;
-  font-family: var(--font-display);
-  font-size: 0.75rem;
-  font-weight: 600;
-}
-
 .framing-slider {
   display: grid;
-  grid-template-columns: 70px 1fr;
+  grid-template-columns: 6.6em 1fr;
   align-items: center;
-  gap: 6px;
+  gap: var(--s-2);
+  font-size: var(--t-small);
 }
 
 .framing-slider input[type="range"] {
   width: 100%;
-  accent-color: var(--holo);
+  height: 24px;
+  border-radius: var(--r-small);
+  accent-color: var(--accent-fill);
 }
 
-.framing-reset {
-  padding: 3px 9px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--hull);
-  color: var(--starlight);
+.emote-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.emote-btn {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: var(--r-s);
+  background: var(--quiet);
+  color: var(--text);
   font: inherit;
-  font-family: var(--font-display);
-  font-size: 0.71875rem;
-  font-weight: 600;
+  font-size: var(--t-small);
   cursor: pointer;
 }
 
-.framing-reset:hover {
-  border-color: var(--holo);
-  color: var(--holo);
+.emote-btn:hover {
+  background: var(--quiet-hi);
 }
 
+/* What she is doing, in words, always. */
 .status-pill {
   position: absolute;
   left: 50%;
-  bottom: max(32px, calc(var(--ask-clear, 0px) + 18px));
+  bottom: 8px;
   transform: translateX(-50%);
   z-index: 3;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  width: fit-content;
-  max-width: 188px;
-  padding: 2px 10px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--void-glass);
-  color: var(--starlight);
+  gap: 8px;
+  width: max-content;
+  max-width: 180px;
+  min-height: 30px;
+  padding: 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: var(--glass);
+  color: var(--text);
   font-family: var(--font-display);
-  font-size: 0.6875rem;
+  font-size: var(--t-small);
   font-weight: 600;
   box-shadow: var(--lift-small);
   pointer-events: auto;
 }
 
-.status-pill[data-kind="listening"] {
-  border-color: color-mix(in srgb, var(--hers-fill) 60%, transparent);
+/* There is no more room between the two buttons: at the largest text its words grow less. */
+:root[data-text="150"] .status-pill {
+  gap: 6px;
+  padding: 0 8px;
+  font-size: calc(var(--t-small) * 0.82);
 }
 
-.status-pill[data-kind="thinking"] {
-  border-color: var(--holo);
-  box-shadow:
-    var(--lift-small),
-    0 0 10px color-mix(in srgb, var(--accent-fill) 30%, transparent);
-}
-
-.status-pill[data-kind="job"] {
-  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
-}
-
-.status-pill[data-kind="vram-yielded"],
-.status-pill[data-kind="quiet"] {
-  border-color: var(--hull-line);
-  color: var(--nebula);
-}
-
-.status-pill[data-kind="hands-off"] {
-  border-color: color-mix(in srgb, var(--danger) 65%, transparent);
+/* The word and its Stop together: "Paused, listening" is the longest that must be read in full. */
+.status-pill:has(.status-stop:not([hidden])) {
+  gap: 6px;
+  padding: 0 3px 0 10px;
 }
 
 .status-dot {
   flex: none;
-  width: 7px;
-  height: 7px;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  background: var(--signal);
-  box-shadow: 0 0 6px var(--signal);
+  background: var(--ok-dot);
 }
 
 .status-pill[data-kind="thinking"] .status-dot {
-  background: var(--holo);
-  box-shadow: 0 0 6px var(--holo);
+  background: var(--accent-fill);
   animation: mic-wait 1.2s ease-in-out infinite;
 }
 
 .status-pill[data-kind="listening"] .status-dot {
-  background: var(--aurora);
-  box-shadow: 0 0 6px var(--aurora);
+  background: var(--hers-fill);
 }
 
-.status-pill[data-kind="job"] .status-dot {
-  background: var(--beacon);
-  box-shadow: 0 0 6px var(--beacon);
+.status-pill:is([data-kind="job"], [data-kind="asking"], [data-kind="setup"]) .status-dot {
+  background: var(--warn-dot);
 }
 
 .status-pill[data-kind="hands-off"] .status-dot {
-  background: var(--flare);
-  box-shadow: 0 0 6px var(--flare);
+  background: var(--danger);
 }
 
-.status-pill[data-kind="vram-yielded"] .status-dot,
-.status-pill[data-kind="quiet"] .status-dot {
-  background: var(--nebula-dim);
-  box-shadow: none;
+.status-pill:is([data-kind="vram-yielded"], [data-kind="quiet"]) .status-dot {
+  background: var(--text-3);
 }
 
 .status-pill-label {
@@ -2272,226 +2674,126 @@ body[data-click-through="true"] .controls-island:focus-within {
 
 .status-stop {
   flex: none;
-  pointer-events: auto;
-  padding: 0 7px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--hull);
-  color: var(--starlight);
+  min-height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: var(--quiet-hi);
+  color: var(--text);
   font: inherit;
-  font-size: 0.65625rem;
-  font-weight: 600;
   cursor: pointer;
 }
 
+/* In the conversation the line at its foot has the Stop, beside the words it ends. */
+body[data-layout="log"]:has(.log-live .activity:not([hidden])) .status-stop {
+  display: none;
+}
+
+body[data-layout="log"]:has(.log-live .activity:not([hidden])) .status-pill {
+  padding: 0 12px;
+}
+
 .status-stop:hover {
-  border-color: var(--flare);
-  background: var(--flare-soft);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .status-grant-revoke {
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 15px;
-  height: 15px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  margin-right: -7px;
   padding: 0;
-  border: 1px solid color-mix(in srgb, var(--warn-dot) 60%, transparent);
-  border-radius: 999px;
-  background: var(--beacon-soft);
+  border: 0;
+  border-radius: 50%;
+  background: var(--warn-soft);
   cursor: pointer;
 }
 
-.status-grant-revoke[hidden] {
-  display: none;
-}
-
 .status-grant-revoke:hover {
-  border-color: var(--flare);
-  background: var(--flare-soft);
+  background: var(--danger-soft);
 }
 
 .status-grant-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 2px 2px 4px 4px;
-  background: var(--beacon);
+  width: 9px;
+  height: 9px;
+  border-radius: 2px 2px 5px 5px;
+  background: var(--warn-dot);
 }
 
-/* Active-only collapsible Mission Progress HUD pill (ZERO permanent chrome when idle). */
+/* A piece of work with several steps: only while there is one. */
 .mission-hud-pill {
   position: absolute;
   left: 50%;
-  bottom: max(58px, calc(var(--ask-clear, 0px) + 44px));
+  bottom: 54px;
   transform: translateX(-50%);
-  z-index: 5;
-  display: inline-flex;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 5px;
-  max-width: calc(var(--stage-width) - 12px);
-  padding: 3px 9px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--void-glass);
-  color: var(--starlight);
-  font-family: var(--font-display);
-  font-size: 0.65625rem;
-  font-weight: 600;
+  gap: 4px;
+  width: max-content;
+  max-width: calc(var(--stage-width) - 48px);
+  padding: 4px 10px 6px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-l);
+  background: var(--glass);
+  color: var(--text);
+  font-size: var(--t-small);
   box-shadow: var(--lift-small);
   pointer-events: auto;
 }
 
-.mission-hud-pill[hidden] {
-  display: none;
-}
-
-.mission-hud-pill[data-status="paused"] {
-  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
-}
-
-.mission-hud-pill[data-status="completed"] {
-  border-color: color-mix(in srgb, var(--ok-dot) 60%, transparent);
-}
-
 .mission-hud-toggle {
   flex: none;
+  min-width: 28px;
+  min-height: 28px;
   border: 0;
-  padding: 0 2px;
+  border-radius: var(--r-full);
   background: transparent;
-  color: var(--holo);
+  color: var(--accent);
   font: inherit;
   font-weight: 700;
   cursor: pointer;
 }
 
 .mission-hud-step {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  flex: 1 1 0;
+  min-width: 6em;
+  overflow-wrap: anywhere;
 }
 
+/* Below the words, which need the whole width. */
 .mission-hud-controls {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.mission-hud-controls[hidden] {
-  display: none;
+  flex: 1 0 100%;
+  display: flex;
+  gap: 6px;
 }
 
 .mission-hud-btn {
-  padding: 0 7px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--hull);
-  color: var(--starlight);
+  flex: 1;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: var(--quiet);
+  color: var(--text);
   font: inherit;
-  font-size: 0.625rem;
+  font-family: var(--font-display);
   font-weight: 600;
   cursor: pointer;
 }
 
 .mission-hud-btn:hover {
-  border-color: var(--holo);
-  color: var(--holo);
+  background: var(--quiet-hi);
 }
 
-/* ---------- Avatar-Only collapsed mode ---------- */
+/* ---------- only her ---------- */
 
-body[data-avatar-only="true"] .balloon,
-body[data-avatar-only="true"] .log,
-body[data-avatar-only="true"] .ask {
+body[data-avatar-only="true"] :is(.balloon, .log, .ask) {
   display: none !important;
-}
-
-/* ---------- Approval risk badges, diff preview & keyboard guard ---------- */
-
-.permission-risk {
-  flex: none;
-  padding: 1px 8px;
-  border: 1px solid color-mix(in srgb, var(--warn-dot) 60%, transparent);
-  border-radius: 999px;
-  background: var(--beacon-soft);
-  color: var(--beacon);
-  font-family: var(--font-display);
-  font-size: 0.78em;
-  font-weight: 600;
-  margin-left: auto;
-}
-
-.permission-risk[data-risk="read-only"] {
-  border-color: var(--edge-strong);
-  background: var(--holo-soft);
-  color: var(--holo);
-}
-
-.permission-risk[data-risk="modify"] {
-  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
-  background: var(--beacon-soft);
-  color: var(--beacon);
-}
-
-.permission-risk[data-risk="high-impact"] {
-  border-color: color-mix(in srgb, var(--danger) 65%, transparent);
-  background: var(--flare-soft);
-  color: var(--flare);
-}
-
-.permission-preview {
-  margin-top: 7px;
-  border: 1px solid var(--hull-line);
-  border-radius: 6px;
-  background: var(--void);
-  padding: 4px 8px;
-}
-
-.permission-preview summary {
-  cursor: pointer;
-  color: var(--holo);
-  font-family: var(--font-display);
-  font-size: 0.84em;
-  font-weight: 600;
-  user-select: none;
-}
-
-.permission-diff {
-  margin-top: 6px;
-  max-height: 150px;
-  overflow: auto;
-  font-family: var(--font-code);
-  font-size: 0.8em;
-  white-space: pre;
-}
-
-.diff-line {
-  padding: 0 4px;
-}
-
-.diff-add {
-  background: var(--signal-soft);
-  color: var(--ok);
-}
-
-.diff-del {
-  background: var(--flare-soft);
-  color: var(--danger);
-}
-
-.diff-hunk {
-  background: var(--holo-soft);
-  color: var(--holo);
-  font-weight: 700;
-}
-
-.permission-guard-hint {
-  margin: 5px 0 0;
-  font-size: 0.82em;
-  font-weight: 800;
-  color: var(--beacon);
 }
 
 /* ---------- Code block Copy button, attachments & chat turn actions ---------- */
@@ -2517,7 +2819,7 @@ body[data-avatar-only="true"] .ask {
   color: var(--starlight);
   font: inherit;
   font-family: var(--font-display);
-  font-size: 0.6875rem;
+  font-size: var(--t-meta);
   font-weight: 600;
   cursor: pointer;
 }
@@ -2530,256 +2832,124 @@ body[data-avatar-only="true"] .ask {
 .attachments {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
 }
 
 .attachment-chip {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--void-glass);
-  color: var(--starlight);
-  font-size: 0.75rem;
-  font-weight: 800;
+  gap: 4px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 0 4px 0 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: var(--surface);
+  color: var(--text);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
 }
 
 .attachment-remove {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: 0;
+  border-radius: 50%;
   background: transparent;
-  color: var(--nebula);
-  font-weight: 800;
+  color: var(--text-2);
   cursor: pointer;
-  padding: 0 2px;
 }
 
 .attachment-remove:hover {
-  color: var(--flare);
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
+/* Under her words: answer, copy, more. What she changed can be put back from the line above. */
 .live-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: flex-end;
+  flex: none;
+  display: grid;
   gap: 6px;
-  margin-top: 6px;
+  padding: 0 8px 8px;
 }
 
 .live-undo-chips {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-  margin-right: auto;
-}
-
-.live-undo-chips[hidden] {
-  display: none;
+  gap: 6px;
+  padding: 2px 10px;
 }
 
 .live-undo-chip {
-  padding: 1px 9px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--hull);
-  color: var(--starlight);
-  font-family: var(--font-display);
-  font-size: 0.6875rem;
-  font-weight: 600;
+  min-height: 28px;
+  max-width: 100%;
+  padding: 2px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
   cursor: pointer;
-  white-space: nowrap;
 }
 
 .live-undo-chip:hover:not(:disabled) {
-  border-color: var(--holo);
-  color: var(--holo);
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .live-undo-chip[data-state="done"] {
-  border-color: color-mix(in srgb, var(--ok-dot) 55%, transparent);
-  background: var(--signal-soft);
+  border-color: transparent;
+  background: var(--ok-soft);
 }
 
 .live-undo-chip[data-state="error"] {
-  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
-  background: var(--flare-soft);
+  border-color: transparent;
+  background: var(--danger-soft);
 }
 
-.ai-report-dialog {
-  margin-top: 8px;
-  padding: 10px;
-  border: 1px solid var(--edge);
-  border-radius: 8px;
-  background: var(--hull);
-  display: grid;
-  gap: 6px;
-}
-
-.ai-report-dialog[hidden] {
-  display: none;
-}
-
-.ai-report-title {
-  margin: 0;
-  font-family: var(--font-display);
-  font-size: 0.8125rem;
-  font-weight: 700;
-}
-
-.ai-report-note {
-  margin: 0;
-  font-size: 0.6875rem;
-  color: var(--nebula);
-}
-
-.ai-report-dialog select,
-.ai-report-dialog textarea {
-  width: 100%;
-  font: inherit;
-  font-size: 0.75rem;
-  padding: 4px 7px;
-  border: 1px solid var(--hull-line);
-  border-radius: 6px;
-  background: var(--void);
-  color: var(--starlight);
-}
-
-.ai-report-dialog select:focus-visible,
-.ai-report-dialog textarea:focus-visible {
-  outline: 2px solid var(--holo);
-  outline-offset: 1px;
-}
-
-.log-turn-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 6px;
-  margin-top: 4px;
-}
-
-.remote-inference-badge {
-  position: absolute;
-  top: 10px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 12;
-  padding: 3px 10px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--void-glass);
-  font-family: var(--font-display);
-  font-size: 0.6875rem;
-  font-weight: 600;
-  white-space: nowrap;
-  max-width: calc(100% - 24px);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  box-shadow: var(--lift-small);
-  pointer-events: auto;
-}
-
-.remote-inference-badge[hidden] {
-  display: none;
-}
-
-.remote-inference-badge[data-scope="private-lan"] {
-  border-color: color-mix(in srgb, var(--warn-dot) 60%, transparent);
-  color: var(--beacon);
-}
-
-.remote-inference-badge[data-scope="remote-internet"] {
-  border-color: color-mix(in srgb, var(--danger) 65%, transparent);
-  color: var(--flare);
-}
-
-.emote-popover {
-  width: 224px;
-  gap: 8px;
-}
-
-.emote-popover select {
-  width: 100%;
-  font: inherit;
-  font-family: var(--font-body);
-  font-size: 0.75rem;
-  font-weight: 500;
-  padding: 3px 6px;
-  border: 1px solid var(--hull-line);
-  border-radius: 6px;
-  background: var(--void);
-  color: var(--starlight);
-}
-
-.emote-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 5px;
-}
-
-.emote-btn {
-  padding: 4px 6px;
-  border: 1px solid var(--hull-line);
-  border-radius: 6px;
-  background: var(--hull);
-  color: var(--starlight);
-  font: inherit;
-  font-size: 0.71875rem;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.emote-btn:hover {
-  border-color: var(--holo);
-  color: var(--holo);
-}
-
-.emote-motion-row {
-  display: flex;
-  gap: 6px;
-}
-
-.emote-loop-toggle {
+.live-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
-  font-size: 0.71875rem;
-  font-weight: 600;
+  gap: 2px;
 }
 
-.emote-loop-toggle input {
-  accent-color: var(--holo);
+.live-reply {
+  min-height: 32px;
+  margin-right: auto;
+  padding: 4px 12px 4px 10px;
+  color: var(--accent);
+  font-size: var(--t-small);
 }
 
-.emote-status {
-  margin: 0;
-  font-family: var(--font-body);
-  font-size: 0.6875rem;
-  font-weight: 500;
-  color: var(--nebula);
+#live-copy {
+  margin-left: auto;
 }
 
-/* ---------- Subtle ⋯ reply overflow menu, T-1 screen-info pill & Day-1 Wake-Up card ---------- */
+/* The app's own words, not an answer of hers. */
+.live:has(.hello:not([hidden])) .live-actions {
+  display: none;
+}
+
+.live-reply:hover:not(:disabled) {
+  color: var(--accent);
+}
+
+/* In the conversation the message box is right below. */
+.log-live .live-reply {
+  display: none;
+}
+
+.log-live .live-actions {
+  justify-content: flex-end;
+}
 
 .reply-overflow-wrap {
   position: relative;
   display: inline-flex;
-  align-items: center;
-}
-
-.reply-overflow-btn {
-  padding: 0 8px;
-  font-size: 0.875rem;
-  line-height: 1.2;
-  color: var(--text-3);
-}
-
-.reply-overflow-btn:hover,
-.reply-overflow-btn[aria-expanded="true"] {
-  background: var(--holo-soft);
-  color: var(--holo);
 }
 
 .reply-overflow-menu {
@@ -2787,84 +2957,288 @@ body[data-avatar-only="true"] .ask {
   right: 0;
   bottom: calc(100% + 4px);
   z-index: 8;
-  min-width: 152px;
+  width: max-content;
+  min-width: 180px;
   padding: 4px;
-  border: 1px solid var(--edge);
-  border-radius: 8px;
-  background: var(--void);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-m);
+  background: var(--surface);
   box-shadow: var(--lift);
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 2px;
 }
 
 .reply-overflow-menu .copy {
+  width: 100%;
+  min-height: 32px;
+  border-radius: var(--r-s);
   text-align: left;
-  padding: 4px 8px;
-  border-radius: 5px;
-  font-size: 0.75rem;
 }
 
-.taint-context-pill {
+.log-turn-actions {
   display: flex;
+  justify-content: flex-end;
+}
+
+/* In the line with the time and Copy, which is the last one of what she said. */
+.log-her > .log-turn-actions {
+  margin-top: -30px;
+}
+
+.log-her:has(> .log-turn-actions) > .log-meta {
+  padding-right: 34px;
+}
+
+.ai-report-dialog {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 14px;
+  border-radius: var(--r-l);
+  background: var(--surface);
+}
+
+.ai-report-title,
+.ai-report-note {
+  margin: 0;
+}
+
+.ai-report-title {
+  font-family: var(--font-display);
+  font-weight: 600;
+}
+
+.ai-report-note {
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+/* Her brain is not on this computer: said above her head, always. */
+.remote-inference-badge {
+  position: absolute;
+  bottom: calc(var(--over-her) - 32px + var(--foot));
+  right: calc(var(--stage-width) / 2);
+  transform: translateX(50%);
+  z-index: 4;
+  max-width: calc(var(--stage-width) - 24px);
+  padding: 1px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-full);
+  background: var(--glass);
+  color: var(--warn);
+  font-size: var(--t-meta);
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  box-shadow: var(--lift-small);
+  pointer-events: auto;
+}
+
+.remote-inference-badge[data-scope="remote-internet"] {
+  color: var(--danger);
+}
+
+body[data-layout="compact"]:has(.remote-inference-badge:not([hidden])) .controls-island {
+  bottom: var(--over-her);
+}
+
+/* She is using something from outside this talk, and asks more often because of it. */
+.taint-context-pill {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
-  margin: 8px 12px 0;
-  padding: 4px 10px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--holo-soft);
-  color: var(--starlight);
-  font-size: 0.71875rem;
-  font-weight: 800;
+  gap: 4px 10px;
+  margin: 12px 48px 0 18px;
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+.live:has(> .permission:not([hidden])) > .taint-context-pill,
+.log-live .taint-context-pill {
+  margin-right: 18px;
+}
+
+.taint-provenance-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.taint-provenance-toggle:hover {
+  color: var(--text);
+  text-decoration: underline;
 }
 
 .taint-fresh-btn {
-  padding: 1px 8px;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  background: var(--hull);
-  color: var(--starlight);
+  min-height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent);
   font: inherit;
-  font-family: var(--font-display);
-  font-weight: 600;
+  font-weight: 700;
   cursor: pointer;
 }
 
 .taint-fresh-btn:hover {
-  border-color: var(--holo);
-  color: var(--holo);
+  text-decoration: underline;
 }
 
-.wakeup-card {
-  margin: 10px 12px 4px;
-  padding: 11px 13px;
-  border: 1px solid var(--edge);
-  border-radius: 8px;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--accent-fill) 10%, transparent), color-mix(in srgb, var(--hers-fill) 6%, transparent)), var(--hull);
+.taint-provenance-drawer {
+  flex: 0 1 auto;
+  min-height: 0;
+  max-height: 40%;
+  overflow-y: auto;
+  margin: 8px 18px 0;
+  padding: 10px 12px;
+  border-radius: var(--r-m);
+  background: var(--surface);
+  font-size: var(--t-small);
   display: grid;
   gap: 6px;
+}
+
+.taint-provenance-summary {
+  margin: 0;
+  font-weight: 700;
+}
+
+.taint-provenance-mode {
+  margin: 0;
+  color: var(--text-2);
+}
+
+.taint-provenance-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+}
+
+.taint-provenance-item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  overflow-wrap: anywhere;
+}
+
+.taint-provenance-kind {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.taint-provenance-kind[data-kind="webmcp"] {
+  color: var(--warn);
+}
+
+.taint-provenance-meta {
+  color: var(--text-2);
+}
+
+.approval-budget-card {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  padding: 16px 18px;
+}
+
+.approval-budget-title,
+.approval-budget-detail {
+  margin: 0;
+}
+
+.approval-budget-title {
+  margin-right: 32px;
+  color: var(--warn);
+  font-family: var(--font-display);
+  font-size: var(--t-title);
+  font-weight: 600;
+  line-height: var(--lh-tight);
+}
+
+.approval-budget-detail {
+  color: var(--text-2);
+  font-size: var(--t-small);
+}
+
+.approval-budget-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-2);
+}
+
+/* Her brain is on its way: what is happening, how far it is, and that she can already be met. */
+.wakeup-card {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  padding: 16px 18px 8px;
+}
+
+/* It closes by its own button until there is something else to read: closed by the balloon's, it
+   would be back with the next bit that has arrived. */
+.balloon:has(.wakeup-card:not([hidden])):not(:has(.reply:not(:empty))) > .balloon-close {
+  display: none;
 }
 
 .wakeup-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 0.875rem;
-  font-weight: 700;
+  font-size: var(--t-title);
+  font-weight: 600;
+  line-height: var(--lh-tight);
 }
 
 .wakeup-body {
   margin: 0;
-  font-size: 0.75rem;
-  color: var(--nebula);
+  color: var(--text-2);
+  font-size: var(--t-small);
 }
 
 .wakeup-progress {
+  appearance: none;
   width: 100%;
   height: 8px;
-  accent-color: var(--holo);
+  border: 0;
+  border-radius: var(--r-full);
+  background: var(--quiet-hi);
+  overflow: hidden;
+}
+
+.wakeup-progress::-webkit-progress-bar {
+  background: transparent;
+}
+
+.wakeup-progress::-webkit-progress-value {
+  border-radius: var(--r-full);
+  background: var(--accent-fill);
+}
+
+/* No figure to go by yet: a bar that moves, not an empty one. */
+.wakeup-progress:indeterminate {
+  background: linear-gradient(90deg, var(--quiet-hi), var(--accent-fill), var(--quiet-hi)) 0 0 / 200%;
+  animation: wait-bar 1.6s linear infinite;
+}
+
+.wakeup-progress:indeterminate::-webkit-progress-value,
+.wakeup-progress:indeterminate::-webkit-progress-bar {
+  background: transparent;
+}
+
+@keyframes wait-bar {
+  from {
+    background-position: 200% 0;
+  }
 }
 
 .wakeup-foot {
@@ -2872,26 +3246,26 @@ body[data-avatar-only="true"] .ask {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 0.6875rem;
-  color: var(--nebula);
-  font-weight: 800;
+  color: var(--text-2);
+  font-size: var(--t-small);
 }
 
 /* ---------- "Show me how" guide, while she walks you through a program ---------- */
 
 .coach-overlay {
   position: absolute;
-  top: 12px;
-  right: 20px;
+  top: calc(16px + var(--marks-room));
+  right: 16px;
   z-index: 9;
-  width: 404px;
+  width: min(368px, calc(100% - 32px));
+  max-height: calc(var(--window-height, 100vh) - var(--marks-room) - 32px);
+  overflow-y: auto;
   display: grid;
-  gap: 8px;
-  padding: 12px 14px;
-  border: 1px solid var(--edge);
-  border-left: 3px solid var(--holo);
-  border-radius: 6px;
-  background: var(--void-glass);
+  gap: 10px;
+  padding: 14px 18px 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-xl);
+  background: var(--glass);
   box-shadow: var(--lift);
   user-select: text;
 }
@@ -2904,26 +3278,25 @@ body[data-avatar-only="true"] .ask {
 
 .coach-step-counter {
   flex: none;
-  color: var(--holo);
-  font-family: var(--font-display);
-  font-size: 0.85em;
-  font-weight: 600;
+  color: var(--accent);
+  font-size: var(--t-small);
+  font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
 
 .coach-step-title {
   font-family: var(--font-display);
-  font-weight: 700;
+  font-weight: 600;
 }
 
 .coach-step-instruction {
   margin: 0;
-  color: var(--starlight);
 }
 
 .coach-overlay-actions {
   display: flex;
-  gap: 7px;
+  flex-wrap: wrap;
+  gap: var(--s-2);
 }
 
 .coach-overlay-actions .button:last-child {
@@ -2933,196 +3306,163 @@ body[data-avatar-only="true"] .ask {
 /* A practice lesson on the card (phase 9 E1): her line, and its buttons. */
 .coach-practice-say {
   margin: 0;
-  color: var(--holo);
-  font-weight: 600;
+  color: var(--accent);
+  font-weight: 700;
 }
 
 .coach-practice-actions {
   display: flex;
   flex-wrap: wrap;
-  gap: 7px;
+  gap: var(--s-2);
 }
 
 /* ---------- her balloon below her (RB45) ---------- */
 
 /* At a work spot near the top of the screen her grown window cannot fit above her, so her
    balloon opens below her: her body is drawn at the top of the window, which grows downward.
-   What is placed against her body from outside her stage moves up with it; what is inside her
-   stage (the controls island, the pills, the popovers) moves with the stage itself. */
+   What is placed against her body from outside her stage moves up with it (--foot); what is
+   inside her stage (the controls island, the plate, the popovers) moves with the stage itself. */
+body[data-balloon-below="true"] {
+  --foot: calc(var(--window-height, 100vh) - var(--stage-height));
+}
+
 body[data-balloon-below="true"] .stage-wrap {
   top: 0;
   bottom: auto;
 }
 
-body[data-balloon-below="true"] .grip {
-  bottom: calc(6px + var(--window-height, 100vh) - var(--stage-height));
-}
-
-body[data-balloon-below="true"] .corner-button {
-  bottom: calc(
-    max(8px, calc(var(--ask-clear, 0px) - 2px)) + var(--window-height, 100vh) - var(--stage-height)
-  );
-}
-
-body[data-balloon-below="true"] .badges {
-  bottom: calc(
-    max(52px, calc(var(--ask-clear, 0px) + 42px)) + var(--window-height, 100vh) -
-      var(--stage-height)
-  );
-}
-
 body[data-balloon-below="true"] .ask {
-  bottom: calc(14px + var(--window-height, 100vh) - var(--stage-height));
+  bottom: auto;
+  top: calc(var(--stage-height) + 8px);
 }
 
-/* The panel opens just under her feet; its height is still the room beside her body. */
+body[data-balloon-below="true"] .log-ask .ask {
+  top: auto;
+}
+
+/* The panel opens just under her feet, after the message box. */
 body[data-balloon-below="true"] .balloon {
   bottom: auto;
-  top: calc(var(--stage-height) - 10px);
-  transform-origin: 70% 0%;
+  top: calc(var(--stage-height) + 8px + var(--ask-room));
+  max-height: calc(
+    var(--window-height, 100vh) - var(--stage-height) - var(--ask-room) - var(--marks-room) - 24px
+  );
+  transform-origin: 66% 0%;
 }
 
-/* The beam, mirrored: from the panel's top edge up towards her, ending in a point of light. */
 body[data-balloon-below="true"] .balloon::after {
   bottom: auto;
-  top: -19px;
-  background:
-    radial-gradient(circle at 50% 4px, var(--mood-line) 0 2.5px, transparent 3.5px),
-    linear-gradient(transparent, var(--mood-line)) 50% 100% / 2px calc(100% - 6px)
-      no-repeat;
+  top: -8px;
+  clip-path: polygon(0 0, 100% 0, 0 100%);
 }
 
-/* ---------- MCP 2026-07-28 Elicitation Modal (v6.0) ---------- */
-#mcp-elicitation-modal {
-  position: fixed;
-  inset: 0;
+/* ---------- a question of a connected service (MCP) ---------- */
+
+/* It stands where her balloon does, over whatever is there; on a short screen over her too. */
+.mcp-elicit {
+  position: absolute;
+  right: 16px;
+  bottom: var(--over-her);
   z-index: 950;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 16px;
-  background: var(--scrim);
-  backdrop-filter: blur(8px);
+  width: min(368px, calc(100% - 32px));
   -webkit-app-region: no-drag;
 }
 
-#mcp-elicitation-modal[hidden] {
-  display: none;
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
+  .mcp-elicit {
+  bottom: 16px;
 }
 
 .mcp-elicit-card {
-  width: min(440px, 94%);
-  max-height: calc(var(--window-height, 100vh) - 32px);
+  max-height: calc(var(--window-height, 100vh) - var(--over-her) - 16px);
   overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  overscroll-behavior: contain;
+  display: grid;
+  gap: 12px;
   padding: 16px 18px;
-  border-radius: 14px;
-  border: 1px solid var(--edge);
-  background: var(--hull);
-  color: var(--starlight);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-xl);
+  background: var(--surface);
   box-shadow: var(--lift);
+  user-select: text;
 }
 
-.mcp-elicit-card.mcp-elicit-malformed {
-  border-color: var(--flare);
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
+  .mcp-elicit-card {
+  max-height: calc(var(--window-height, 100vh) - 32px);
 }
 
-.mcp-elicit-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
+.mcp-elicit-card > * {
+  margin: 0;
+}
+
+.mcp-elicit-from {
+  color: var(--warn);
+  font-size: var(--t-small);
+  font-weight: 700;
+}
+
+.mcp-elicit-from.quiet {
+  color: var(--text-2);
+  font-weight: 400;
 }
 
 .mcp-elicit-title {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 1.02em;
-  font-weight: 700;
-  color: var(--holo);
+  font-size: var(--t-title);
+  font-weight: 600;
+  line-height: var(--lh-tight);
 }
 
-.mcp-elicit-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--edge);
-  background: var(--void-glass);
-  color: var(--starlight);
-  font-family: var(--font-code);
-  font-size: 0.78em;
-}
-
-.mcp-elicit-badge-warn {
-  border-color: var(--beacon);
-  color: var(--beacon);
-}
-
-.mcp-elicit-message {
-  margin: 0;
-  font-size: 0.92em;
-  line-height: 1.45;
-  color: var(--starlight);
+.mcp-elicit-message,
+.mcp-elicit-url-banner {
+  overflow-wrap: anywhere;
 }
 
 .mcp-elicit-url-banner {
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--holo);
-  background: var(--void-glass);
-  font-size: 0.85em;
-  word-break: break-all;
+  padding: 9px 12px;
+  border-radius: var(--r-m);
+  background: var(--field);
+  font-size: var(--t-small);
 }
 
 .mcp-elicit-guard-note {
-  margin: 0;
-  padding: 8px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--beacon);
-  background: color-mix(in srgb, var(--warn-dot) 12%, transparent);
-  color: var(--beacon);
-  font-size: 0.84em;
-  font-weight: 700;
+  padding: 8px 12px;
+  border-radius: var(--r-m);
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--t-small);
 }
 
 .mcp-elicit-form {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
+  display: grid;
+  gap: 12px;
 }
 
 .mcp-elicit-field {
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: 4px;
 }
 
 .mcp-elicit-field-label {
-  font-family: var(--font-display);
-  font-size: 0.86em;
+  font-size: var(--t-small);
   font-weight: 700;
-  color: var(--starlight);
 }
 
 .mcp-elicit-field-desc {
-  font-size: 0.79em;
-  color: var(--nebula);
+  color: var(--text-2);
+  font-size: var(--t-small);
 }
 
-.mcp-elicit-field input[type="text"],
-.mcp-elicit-field input[type="number"],
-.mcp-elicit-field select {
+.mcp-elicit-field :is(input:not([type="checkbox"]), select) {
   width: 100%;
-  box-sizing: border-box;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--edge);
-  background: var(--void);
-  color: var(--starlight);
+  min-height: var(--tap);
+  padding: 6px 12px;
+  border: 1px solid var(--field-line);
+  border-radius: var(--r-m);
+  background: var(--field);
+  color: var(--text);
   font: inherit;
 }
 
@@ -3130,222 +3470,30 @@ body[data-balloon-below="true"] .balloon::after {
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  font-size: 0.84em;
-  color: var(--beacon);
+  color: var(--warn);
+  font-size: var(--t-small);
 }
 
 .mcp-elicit-error {
-  margin: 0;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--flare);
-  background: var(--flare-soft);
+  padding: 8px 12px;
+  border-radius: var(--r-m);
+  background: var(--danger-soft);
   color: var(--danger);
-  font-size: 0.84em;
+  font-size: var(--t-small);
   font-weight: 700;
-}
-
-.mcp-elicit-error[hidden] {
-  display: none;
 }
 
 .mcp-elicit-actions {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 4px;
+  gap: var(--s-2);
 }
 
-/* Phase v6.1 Track 1: 4-Row ActionPreview Impact Card, Taint Provenance Drawer & Approval Budget Card */
-.taint-provenance-toggle {
-  border: 0;
-  padding: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  font-weight: 700;
-  cursor: pointer;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.mcp-elicit-actions .button {
+  flex: 1 1 auto;
 }
 
-.taint-provenance-toggle:hover,
-.taint-provenance-toggle:focus-visible {
-  text-decoration: underline;
-  outline: none;
-}
-
-.taint-provenance-drawer {
-  margin: 4px 0 8px;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--warn-dot) 35%, transparent);
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
-  color: var(--starlight);
-  font-size: 0.84em;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.taint-provenance-drawer[hidden] {
-  display: none;
-}
-
-.taint-provenance-summary {
-  margin: 0;
-  font-weight: 700;
-  line-height: 1.35;
-}
-
-.taint-provenance-mode {
-  margin: 0;
-  color: var(--nebula);
-  font-size: 0.92em;
-}
-
-.taint-provenance-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.taint-provenance-item {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 6px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
-}
-
-.taint-provenance-kind {
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 0.82em;
-  font-weight: 800;
-  background: var(--surface);
-  color: var(--holo);
-}
-
-.taint-provenance-kind[data-kind="webmcp"] {
-  background: color-mix(in srgb, var(--warn-dot) 20%, transparent);
-  color: var(--beacon);
-}
-
-.taint-provenance-meta {
-  color: var(--nebula);
-  font-size: 0.88em;
-}
-
-.approval-budget-card {
-  margin: 6px 0 8px;
-  padding: 10px 12px;
-  border-radius: 12px;
-  border: 1px solid color-mix(in srgb, var(--warn-dot) 50%, transparent);
-  background: color-mix(in srgb, var(--warn-dot) 12%, var(--bg));
-  color: var(--starlight);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.approval-budget-card[hidden] {
-  display: none;
-}
-
-.approval-budget-title {
-  margin: 0;
-  font-weight: 800;
-  color: var(--beacon);
-}
-
-.approval-budget-detail {
-  margin: 0;
-  font-size: 0.86em;
-  line-height: 1.4;
-  color: var(--nebula);
-}
-
-.approval-budget-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 2px;
-}
-
-.permission-impact-card {
-  margin: 6px 0;
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: 1px solid var(--edge);
-  background: color-mix(in srgb, var(--bg) 70%, transparent);
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 0.84em;
-}
-
-.permission-impact-card[hidden] {
-  display: none;
-}
-
-.permission-impact-row {
-  display: grid;
-  grid-template-columns: 6rem 1fr;
-  align-items: baseline;
-  gap: 8px;
-}
-
-.permission-impact-row dt {
-  margin: 0;
-  font-weight: 700;
-  color: var(--nebula);
-}
-
-.permission-impact-row dd {
-  margin: 0;
-  color: var(--starlight);
-  word-break: break-word;
-}
-
-.permission-impact-badge {
-  display: inline-block;
-  padding: 1px 8px;
-  border-radius: 999px;
-  font-weight: 800;
-  font-size: 0.9em;
-}
-
-.permission-impact-badge[data-tone="snapshot"] {
-  background: color-mix(in srgb, var(--ok-dot) 20%, transparent);
-  color: var(--ok);
-}
-
-.permission-impact-badge[data-tone="irreversible"] {
-  background: var(--danger-soft);
-  color: var(--danger);
-}
-
-.permission-impact-badge[data-tone="read-only"] {
-  background: color-mix(in srgb, var(--accent-fill) 20%, transparent);
-  color: var(--holo);
-}
-
-.permission-impact-badge[data-tone="warning"] {
-  background: color-mix(in srgb, var(--warn-dot) 22%, transparent);
-  color: var(--beacon);
-}
-
-.permission-trust-once {
-  border-color: color-mix(in srgb, var(--accent-fill) 50%, transparent);
-}
+/* ---------- quick reactions while she plays along ---------- */
 
 .reflex-hud-overlay {
   position: absolute;
@@ -3353,27 +3501,21 @@ body[data-balloon-below="true"] .balloon::after {
   right: 8px;
   z-index: 45;
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 4px 8px;
+  max-width: calc(100% - 16px);
   max-height: calc(var(--window-height, 100vh) * 0.25);
-  padding: 4px 8px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent-fill) 45%, transparent);
-  color: var(--starlight);
-  font-size: 0.6875rem;
-  line-height: 1.2;
-  backdrop-filter: blur(8px);
+  padding: 4px 6px 4px 14px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-l);
+  background: var(--glass);
+  color: var(--text);
+  font-size: var(--t-small);
 }
 
-.reflex-hud-overlay[hidden] {
-  display: none;
-}
-
-.reflex-hud-overlay[data-reflex-state="estop"],
-.reflex-hud-overlay[data-reflex-state="anticheat-locked"] {
-  border-color: color-mix(in srgb, var(--danger) 70%, transparent);
-  background: color-mix(in srgb, var(--danger) 14%, var(--bg));
+.reflex-hud-overlay:is([data-reflex-state="estop"], [data-reflex-state="anticheat-locked"]) {
+  border-color: var(--danger);
 }
 
 .reflex-hud-badge {
@@ -3381,17 +3523,18 @@ body[data-balloon-below="true"] .balloon::after {
 }
 
 .reflex-hud-metrics {
-  opacity: 0.9;
+  color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
 
 .reflex-hud-estop {
-  border: 1px solid color-mix(in srgb, var(--danger) 70%, transparent);
-  background: color-mix(in srgb, var(--danger) 24%, transparent);
-  color: var(--text);
-  border-radius: 999px;
-  padding: 2px 7px;
-  font-size: 0.625rem;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font: inherit;
   font-weight: 700;
   cursor: pointer;
 }

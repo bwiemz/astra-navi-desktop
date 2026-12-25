@@ -51,7 +51,7 @@ export interface MissionHudController {
 }
 
 function summarizeMissionStep(event: MissionHudUpdate): string {
-  const step = (event.activeStepTitle ?? event.title ?? "").trim() || "Mission";
+  const step = (event.activeStepTitle ?? event.title ?? "").trim() || "A longer task";
   const stepNum =
     typeof event.stepIndex === "number" && Number.isFinite(event.stepIndex) && event.stepIndex >= 0
       ? Math.trunc(event.stepIndex) + 1
@@ -91,17 +91,6 @@ export function createMissionHudController(
     }
   };
 
-  const syncBodyMissionHudFlag = (next: boolean): void => {
-    const body =
-      elements.root.ownerDocument?.body ?? (typeof document !== "undefined" ? document.body : null);
-    if (!body) return;
-    if (next) {
-      body.dataset["missionHudVisible"] = "true";
-    } else {
-      delete body.dataset["missionHudVisible"];
-    }
-  };
-
   const emitPropActive = (next: boolean): void => {
     if (next === propActive) return;
     propActive = next;
@@ -109,7 +98,6 @@ export function createMissionHudController(
   };
 
   const emitVisible = (next: boolean): void => {
-    syncBodyMissionHudFlag(next);
     if (next === visible) return;
     visible = next;
     options.onVisibilityChange?.(next);
@@ -137,7 +125,7 @@ export function createMissionHudController(
     elements.root.dataset["collapsed"] = String(collapsed);
     elements.toggleBtn.setAttribute("aria-expanded", String(!collapsed));
     elements.toggleBtn.textContent = collapsed ? "▸" : "▾";
-    elements.toggleBtn.title = collapsed ? "Expand mission controls" : "Collapse mission controls";
+    elements.toggleBtn.title = collapsed ? "Show its buttons" : "Hide its buttons";
     elements.stepLabel.textContent = actionError ?? summarizeMissionStep(current);
 
     const isBusy = busyAction !== null;
@@ -152,12 +140,12 @@ export function createMissionHudController(
           : "Pause";
     elements.pauseResumeBtn.setAttribute(
       "aria-label",
-      isPaused ? "Resume active mission" : "Pause active mission",
+      isPaused ? "Resume this task" : "Pause this task",
     );
     elements.cancelBtn.hidden = isCompleted;
     elements.cancelBtn.disabled = isBusy;
     elements.cancelBtn.textContent = busyAction === "cancel" ? "Working…" : "Cancel";
-    elements.cancelBtn.setAttribute("aria-label", "Cancel active mission");
+    elements.cancelBtn.setAttribute("aria-label", "Cancel this task");
 
     emitPropActive(isActiveWork);
     emitVisible(true);
@@ -283,6 +271,7 @@ export function createMissionHudController(
       elements.pauseResumeBtn.removeEventListener("click", onPauseResumeClick);
       elements.cancelBtn.removeEventListener("click", onCancelClick);
       current = null;
+      elements.root.hidden = true;
       emitPropActive(false);
       emitVisible(false);
     },
@@ -389,7 +378,7 @@ export function createLiveUndoChipsController(
         entry.button.disabled = false;
         entry.button.dataset["state"] = "error";
         entry.button.textContent = "Undo failed";
-        entry.button.title = result.message?.trim() || "Could not restore snapshot.";
+        entry.button.title = result.message?.trim() || "It could not be put back.";
       }
       return result;
     } catch (error) {
@@ -433,8 +422,8 @@ export function createLiveUndoChipsController(
     button.textContent = formatUndoChipLabel(normalized);
     const pathPreview = cleanPaths.slice(0, 3).join(", ");
     button.title = pathPreview
-      ? `Restore snapshot before ${normalized.tool}: ${pathPreview}`
-      : `Restore snapshot before ${normalized.tool}`;
+      ? `Put it back as it was: ${pathPreview}`
+      : "Put it back as it was";
     button.setAttribute("aria-label", button.title);
     button.addEventListener("click", () => {
       void undo(snapshotId);
@@ -506,12 +495,12 @@ export function createStatusPillGrantShield(
     button.disabled = busy;
     button.dataset["count"] = String(activeCount);
     const label = lastError
-      ? `Grant revoke failed (${lastError}) — click to retry`
+      ? `That did not work (${lastError}). Click to try again`
       : activeCount === 1
-        ? "1 active scoped permission — click to revoke"
-        : `${activeCount} active scoped permissions — click to revoke all`;
-    button.title = visible ? label : "No active scoped permissions";
-    button.setAttribute("aria-label", visible ? label : "No active scoped permissions");
+        ? "She may do 1 thing without asking. Click to take that back"
+        : `She may do ${activeCount} things without asking. Click to take that back`;
+    button.title = visible ? label : "She may do nothing without asking";
+    button.setAttribute("aria-label", visible ? label : "She may do nothing without asking");
   };
 
   const onClick = (): void => {
@@ -523,7 +512,7 @@ export function createStatusPillGrantShield(
       .then((res) => {
         if (res && typeof res === "object" && res.ok === false) {
           lastError = res.error ?? "unavailable";
-          options.onError?.(`Couldn't revoke active permissions: ${lastError}`);
+          options.onError?.(`I couldn't take back what I may do without asking: ${lastError}`);
           return;
         }
         if (res && typeof res === "object" && typeof res.activeCount === "number") {
@@ -534,7 +523,7 @@ export function createStatusPillGrantShield(
       })
       .catch((err: unknown) => {
         lastError = err instanceof Error ? err.message : String(err);
-        options.onError?.(`Couldn't revoke active permissions: ${lastError}`);
+        options.onError?.(`I couldn't take back what I may do without asking: ${lastError}`);
       })
       .finally(() => {
         busy = false;

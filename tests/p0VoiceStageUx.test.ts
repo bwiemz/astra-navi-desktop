@@ -869,7 +869,7 @@ describe("A-2, A-3a & R-4a: 5-Capsule CPU Hit-Testing, Composed Click-Through, C
         asleepFor: null,
         quietMode: true,
       }).label,
-    ).toBe("Quiet for 1h");
+    ).toBe("Quiet for 1 hour");
 
     const waking = computeWakeUpGreetingState({
       stage: "downloading",
