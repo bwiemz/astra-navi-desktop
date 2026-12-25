@@ -116,6 +116,8 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
       "git log -p": "named docs/taxes",
       "git log -p -2": "named docs/taxes",
       "git log -p -- docs": "named docs/taxes",
+      "git log -p -- ~/ws": "named docs/taxes",
+      "git log -p -- '*.txt'": "named docs/taxes",
       "git log -p --author=t -1 HEAD~1": "named docs/taxes",
       "git show HEAD~1": "named docs/taxes",
       "git show -2": "named docs/taxes",
@@ -130,6 +132,8 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
       // The commits, the files and the names that have nothing to do with it.
       "git log -p -1": "allowed",
       "git log -p app": "allowed",
+      "git log -p -- ~/ws/app": "allowed",
+      "git log -p -- '*.ts'": "allowed",
       "git log -p HEAD~1..HEAD": "allowed",
       "git log -p -- . ':!docs/taxes'": "allowed",
       "git log --stat": "allowed",
@@ -262,6 +266,23 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
     for (const command of lines) await answerTo(command, context);
     expect(readFileSync(victim, "utf8")).toBe("300 pages\n");
   }, 120_000);
+
+  it("is told by its name, also when git could take that for a pattern", async () => {
+    git("init", "-q", "-b", "main");
+    put("taxes [2026]/june.txt", "nothing yet\n");
+    commit("first");
+    put("taxes [2026]/june.txt");
+    put("notes [old]/a.txt", "notes\n");
+    git("add", "-A");
+    for (const rule of ["taxes [2026]/**", "**/taxes*/**"]) {
+      await expectAnswers(rules(rule), {
+        "git diff HEAD -- 'taxes [2026]'": "refused",
+        "git diff --cached 'taxes [2026]/june.txt'": "refused",
+        "git diff HEAD -- 'notes [old]'": "allowed",
+        "git diff HEAD -- 'taxes [0-9]'": "allowed",
+      });
+    }
+  });
 
   it("is left to the rule that says where it is, wherever that is", async () => {
     git("init", "-q", "-b", "main");
