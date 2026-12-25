@@ -1003,8 +1003,8 @@ final class WatchStationClient {
             return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.allow_first));
         }
         byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+        boolean asked = false;
         for (boolean again = false; ; again = true) {
-            boolean asked = false;
             HttpsURLConnection conn = null;
             try {
                 conn = WatchPinnedTls.openPinned(address, fp, "/api/companion/ptt");
@@ -1026,7 +1026,8 @@ final class WatchStationClient {
                     return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.allow_first));
                 }
                 if (status < 200 || status >= 300) {
-                    return new PttResult(false, status, "", "", "neutral", context.getString(R.string.problem_other));
+                    String need = parseField(readErrorBody(conn), "need");
+                    return new PttResult(false, status, "", "", "neutral", context.getString(whyNot(status, need)));
                 }
                 JSONObject json = new JSONObject(readBody(conn));
                 String transcript = json.optString("transcript", "");
@@ -1036,11 +1037,22 @@ final class WatchStationClient {
             } catch (Exception err) {
                 // The PC may have the words and only its answer got lost: asked again, it repeats it.
                 if (asked && !again) continue;
-                return new PttResult(false, 0, "", "", "offline", context.getString(R.string.problem_no_answer));
+                // Written words stay in their field and are the same message when they go again.
+                // Spoken ones are gone, and said once more they would be another one.
+                boolean unsure = asked && body.has("audioBase64");
+                int words = unsure ? R.string.talk_unanswered : R.string.problem_no_answer;
+                return new PttResult(false, 0, "", "", "offline", context.getString(words));
             } finally {
                 if (conn != null) conn.disconnect();
             }
         }
+    }
+
+    /** Why the PC does not take what was said. */
+    private static int whyNot(int status, String need) {
+        if ("speech-model".equals(need)) return R.string.talk_no_model;
+        if (status == 422) return R.string.talk_unclear;
+        return status == 429 ? R.string.talk_too_many : R.string.problem_other;
     }
 
     private static String readBody(HttpsURLConnection conn) throws Exception {

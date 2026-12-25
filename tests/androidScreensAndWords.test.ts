@@ -233,6 +233,44 @@ describe("what a person has written is not lost", () => {
     expect(Number(hangsUp?.replaceAll("_", ""))).toBeGreaterThan(Number(waits?.replaceAll("_", "")));
   });
 
+  it("when it was spoken: what became of a recording is said as it is, and not as an absent PC", () => {
+    const talk = phone("TalkScreen");
+    const ask = method(talk, "private void askAloud(byte[] wav, ForPc pc)");
+    // A PC that says no is there, and one that has the recording may have understood it.
+    inOrder(
+      ask,
+      "if (reply.refused || reply.sent) {",
+      // Typed as well, the same words would be given to her twice.
+      "sayInstead(reply.sent ? R.string.ptt_voice_unanswered : reply.why, reply.refused);",
+      "return;",
+      "markAway(reply.reason)",
+      "OfflineSttBridge.handleOfflinePttWav(",
+      "sayInstead(R.string.ptt_voice_lost, true);",
+    );
+    // The PC first has to make out the words, and then says itself that the answer comes later.
+    const [, waits, hangsUp] = /"waitForReplyMs", ([\d_]+)\),\s*(?:\/\/.*\s*)?([\d_]+),/.exec(ask) ?? [];
+    expect(Number(hangsUp?.replaceAll("_", ""))).toBeGreaterThanOrEqual(2 * Number(waits?.replaceAll("_", "")));
+    inOrder(method(talk, "private Reply post("), "out.write(payload);", "sent = true;", "conn.getResponseCode()");
+    const refused = method(talk, "static Reply refused(int status, String need)");
+    const watch = read(`${APPS[1].java}/WatchStationClient.java`);
+    const onWatch = method(watch, "private static int whyNot(int status, String need)");
+    for (const [why, onPhone, there] of [
+      ['"speech-model".equals(need)', "ptt_voice_no_model", "talk_no_model"],
+      ["status == 422", "ptt_voice_unclear", "talk_unclear"],
+      ["status == 429", "ptt_voice_too_many", "talk_too_many"],
+    ] as const) {
+      inOrder(refused, why, `R.string.${onPhone}`);
+      inOrder(onWatch, why, `R.string.${there}`);
+    }
+    // The watch asks once more. Only for words that would be another message does it say so.
+    inOrder(
+      method(watch, "private static PttResult postPttJson("),
+      "if (asked && !again) continue;",
+      'boolean unsure = asked && body.has("audioBase64");',
+      "unsure ? R.string.talk_unanswered : R.string.problem_no_answer",
+    );
+  });
+
   it("when the same PC has a new address or is the first one, and it never goes to another PC", () => {
     const main = phone("MainActivity");
     // Whose PC it is, the certificate says and not the address.
