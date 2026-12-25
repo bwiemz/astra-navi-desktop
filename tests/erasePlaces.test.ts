@@ -15,8 +15,6 @@ import type { AstraDaemon } from "../src/daemon/runtime.ts";
 import { daemonWordStores } from "../src/daemon/runtime/wordStores.ts";
 import type { DaemonRuntimeHost } from "../src/daemon/runtime/types.ts";
 import {
-  KEPT_PLACES,
-  placeOf,
   WORD_PLACE_IDS,
   WORD_PLACES,
   type WordPlace,
@@ -32,6 +30,8 @@ import { dataKeysOf, makeRig, newDaemon, rpc, scriptModel, type Rig } from "./he
 
 const GONE = "Marten Holt";
 const STAYS = "Anna Berg";
+/** Kept on purpose, in the table of his rules and beside her notes in `memory.enc`. */
+const RULE = `Never mention ${GONE} at dinner.`;
 
 /** The sealed files another program has open: neither read nor written until taken out again. */
 const busy = new Set<string>();
@@ -185,7 +185,7 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
   expect([heard.accepted, published.ok]).toEqual([1, true]);
 }
 
-/** The files and tables of a stopped or running data folder that hold `name`, opened. */
+/** The files and tables of a stopped or running data folder that hold `name` outside of `RULE`. */
 async function whereOnDisk(rig: Rig, name: string): Promise<{ files: string[]; tables: string[] }> {
   const [key] = dataKeysOf(rig);
   const enc = new EncryptedStore({ dataDir: rig.dataDir, key: present(key) });
@@ -197,7 +197,7 @@ async function whereOnDisk(rig: Rig, name: string): Promise<{ files: string[]; t
       (bytes) => bytes.toString("latin1"),
       () => "",
     );
-    if (text.includes(name)) files.push(file.replace(/\.enc$/, ""));
+    if (text.replaceAll(RULE, "").includes(name)) files.push(file.replace(/\.enc$/, ""));
   }
   for (const file of open) busy.add(file);
   const tables: string[] = [];
@@ -211,7 +211,7 @@ async function whereOnDisk(rig: Rig, name: string): Promise<{ files: string[]; t
         const context = typeof cell === "string" ? enc.sealedFieldContext(cell) : undefined;
         return context === undefined ? String(cell) : enc.openSealedField(String(cell), context);
       });
-      if (opened.some((text) => text.includes(name))) tables.push(table);
+      if (opened.some((text) => text.replaceAll(RULE, "").includes(name))) tables.push(table);
     }
   } finally {
     db.close();
@@ -252,7 +252,7 @@ describe("an erase of someone, over the whole of a running daemon", () => {
       await daemon.getTraceFile().whenWritten();
       await daemon.getTrainingSink().whenWritten();
       const memory = present(daemon.getMemoryStore());
-      await memory.addOwnerRule(`Never mention ${GONE} at dinner.`, {
+      await memory.addOwnerRule(RULE, {
         actor: "human_owner",
         ownerConfirmed: true,
       });
@@ -285,10 +285,7 @@ describe("an erase of someone, over the whole of a running daemon", () => {
       expect(await countIn(daemon, STAYS)).toEqual(stood);
       const left = async (): Promise<string[]> => {
         const { files, tables } = await whereOnDisk(rig, GONE);
-        return [
-          ...files.filter((file) => placeOf(KEPT_PLACES, "files", file) === null),
-          ...tables.filter((table) => placeOf(KEPT_PLACES, "tables", table) === null),
-        ];
+        return [...files, ...tables];
       };
       expect(await left()).toEqual([]);
       const { files } = await whereOnDisk(rig, STAYS);
