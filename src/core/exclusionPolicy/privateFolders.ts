@@ -1,4 +1,4 @@
-import { readFile, readdir, stat } from "node:fs/promises";
+import { lstat, readFile, readdir, stat } from "node:fs/promises";
 import { basename, join, sep } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { nameOnAnotherMachineSync } from "../pathIdentity.ts";
@@ -27,6 +27,8 @@ export interface PrivatePlace {
   pattern: string;
   /** Inside a package manager's folder or git's own, where a match is seldom the user's. */
   inDependency: boolean;
+  /** Named by a rule, but not on disk (yet). */
+  absent?: true;
 }
 
 /** A private place told by a name alone. */
@@ -54,6 +56,8 @@ export interface FolderLook {
   followsLinks?: boolean;
   /** Whether a place counts, by its path below the folder. The look ends at the first that does. */
   counts?(below: readonly string[], place: PrivatePlace): boolean;
+  /** True when what is not there now may be by the time the folder is read. */
+  mayAppear?: boolean;
   /** When to stop waiting (`performance.now()` time). */
   until: number;
   /**
@@ -82,7 +86,7 @@ const DEPENDENCY_FOLDERS: ReadonlySet<string> = new Set([
 const GIT_NAME_FOLDERS: ReadonlySet<string> = new Set(["objects", "refs", "logs"]);
 
 const MAX_ENTRIES = 400_000;
-const MAX_PLACES = 200;
+const MAX_PLACES = 5_000;
 const MAX_LINKS = 20_000;
 const READS_AT_ONCE = 8;
 /** The longest one stretch of matching names may hold the event loop. */
@@ -105,6 +109,18 @@ export function isAtOrUnder(path: string, dir: string): boolean {
 export async function isFolder(path: string): Promise<boolean> {
   if (nameOnAnotherMachineSync(path) !== null) return true;
   return (await stat(path).catch(() => null))?.isDirectory() ?? false;
+}
+
+/** Whether there is anything at `path`; also when that cannot be told. */
+export async function isThere(path: string): Promise<boolean> {
+  if (nameOnAnotherMachineSync(path) !== null) return true;
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  }
 }
 
 /** The names on the way from `dir` down to `path`. */

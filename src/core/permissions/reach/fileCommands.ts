@@ -1,7 +1,9 @@
+import { posix } from "node:path";
 import {
   ANY,
   flagNames,
   hasMark,
+  MAX_NAME,
   ReadArgs,
   SEEN,
   STAR,
@@ -138,7 +140,9 @@ const SCRIPT_FIRST: ReadonlyMap<string, readonly string[]> = new Map([
   ["yq", ["from-file"]],
 ]);
 /** Programs that run a script: what a wildcard names is handed to it. */
-const INTERPRETERS: ReadonlySet<string> = flagNames("python python3 node deno bun ruby perl php");
+export const INTERPRETERS: ReadonlySet<string> = flagNames(
+  "python python3 node deno bun ruby perl php",
+);
 /** Programs that hand on what comes in, with no file of their own named. */
 const FILTERS: ReadonlySet<string> = flagNames("cat head tail sort uniq tee grep egrep fgrep rg");
 
@@ -271,7 +275,7 @@ function walked(
       depth === null
         ? [SEEN]
         : depth > 1
-          ? [ANY]
+          ? folders.map((text) => `${text}/${ANY}`)
           : folders.flatMap((text) =>
               depth === 0 ? [text] : [text, `${text}/${STAR}`, `${text}/.${STAR}`],
             ),
@@ -322,7 +326,7 @@ function tar(args: readonly string[]): FileReading {
   for (const item of read.items) {
     if ("operand" in item) operands.push({ text: inFolder(from, item.operand), ...how });
     else if (item.flag === "C" || item.flag === "directory")
-      from = inFolder(from, item.value ?? "");
+      from = from.length > MAX_NAME ? ANY : inFolder(from, item.value ?? "");
     else if (item.flag === "T" || item.flag === "files-from") {
       operands.push({ text: inFolder(from, ANY), ...how });
     }
@@ -448,6 +452,38 @@ function list(args: readonly string[]): FileReading {
   };
 }
 
+/** No more than this is written out of what `printf` makes of its words. */
+const MAX_PRINTED = 20_000;
+
+/** `echo` and `printf`: names that the shell fills in, and the text they print. */
+function said(verb: "echo" | "printf", args: readonly string[]): FileReading {
+  const escapes = verb === "printf" || args.some((arg) => /^-n?e/.test(arg));
+  const words = args.filter((arg) => !/^-[neE]+$/.test(arg));
+  const operands = words
+    .filter((text) => hasMark(text) && !text.includes(ANY))
+    .map((text) => ({ text, lists: false }));
+  const text = verb === "printf" ? formatted(words) : words.join(" ");
+  // `\x74` is a letter it does not show here.
+  if (text === null || (escapes && /\\(?!n)/.test(text))) return { operands, prints: [ANY] };
+  const lines = text.replaceAll("\\n", "\n");
+  return {
+    operands,
+    ...(hasMark(lines) ? {} : { text: lines }),
+    prints: lines.split(/\s+/).filter(Boolean),
+  };
+}
+
+/** What `printf` prints: its first word again and again, until all others are filled in. */
+function formatted([format = "", ...values]: readonly string[]): string | null {
+  if (hasMark(format) || /%[^%sbdiq]/.test(format)) return null;
+  const holes = format.match(/%[sbdiq]/g)?.length ?? 0;
+  const rounds = holes === 0 ? 1 : Math.max(1, Math.ceil(values.length / holes));
+  if (rounds * format.length > MAX_PRINTED) return null;
+  let at = 0;
+  const fill = (_: string, kind: string): string => (kind === "%" ? "%" : (values[at++] ?? ""));
+  return Array.from({ length: rounds }, () => format.replace(/%(.)/gs, fill)).join("");
+}
+
 /** What a program that works on files reads, by its arguments; null for any other program. */
 export function fileReading(
   verb: string,
@@ -476,17 +512,14 @@ export function fileReading(
         .map((text) => ({ text })),
     };
   }
-  if (verb === "echo" || verb === "printf") {
-    const words = args.filter((arg) => !/^-[neE]+$/.test(arg));
-    // `printf` writes its words one after the other; lines apart, each is read for itself.
-    const text = words.join(verb === "printf" ? "\n" : " ").replaceAll("\\n", "\n");
-    return {
-      ...(hasMark(text) ? {} : { text }),
-      operands: words
-        .filter((text) => hasMark(text) && !text.includes(ANY))
-        .map((text) => ({ text, lists: false })),
-      prints: words.flatMap((word) => word.split(/\s+|\\n/)).filter(Boolean),
-    };
+  if (verb === "echo" || verb === "printf") return said(verb, args);
+  if (verb === "dirname" || verb === "basename") {
+    const [name = "", ending = ""] = args.filter((arg) => !arg.startsWith("-"));
+    const part = verb === "dirname" ? posix.dirname(name) : posix.basename(name, ending);
+    return { operands: [], prints: [name.includes(ANY) ? ANY : part] };
+  }
+  if (verb === "realpath" || verb === "readlink") {
+    return { operands: [], prints: args.filter((arg) => !arg.startsWith("-")) };
   }
   if (verb === "tee") return { operands: [], prints: input.names };
   if (verb === "dd") {

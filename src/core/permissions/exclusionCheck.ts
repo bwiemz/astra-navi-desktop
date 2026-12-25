@@ -10,8 +10,17 @@ import {
   splitRawShellChains,
 } from "../riskRules/shellUnwrap.ts";
 import { ExclusionBlockedError } from "./reach/exclusionBlocked.ts";
+import { isTooIntricate } from "./reach/commandReach.ts";
+import { MAX_PATH_LENGTH } from "./reach/operands.ts";
 import { leftOutIn, withoutExcludingPathspecs } from "./reach/pathspecs.ts";
-import { checkCommandReach, stretches, type PrivacyDoubt } from "./reach/privateReach.ts";
+import {
+  checkCommandReach,
+  PATIENCE_MS,
+  ranOutOfTime,
+  stretches,
+  tooIntricate,
+  type PrivacyDoubt,
+} from "./reach/privateReach.ts";
 import { TOOLS_DEF } from "./toolsAndSets.ts";
 import type { PolicyContext } from "./types.ts";
 
@@ -199,12 +208,25 @@ function gitSubcommand(argValues: readonly string[]): string {
   return "";
 }
 
-function expandKnownShellVars(value: string, envVars: ReadonlyMap<string, string>): string {
-  if (envVars.size === 0 || !value.includes("$")) return value;
+/** What the line has given variables, in front of one command and before it. */
+interface ShellVars {
+  get(name: string): string | undefined;
+}
+
+/** What may be an address in a line that is not taken apart: no part of a host name is longer. */
+const ADDRESS_RE = /(?:https?:\/\/|\b(?=[a-z0-9-]{1,63}\.[a-z]))[^\s<>"'`()[\]{}|;,]+/gi;
+/** No path or address is longer: a variable written into itself is not filled in past this. */
+const MAX_EXPANDED = 16_384;
+
+function expandKnownShellVars(value: string, envVars: ShellVars): string {
+  if (!value.includes("$")) return value;
+  let length = value.length;
   return value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (full, braced, bare) => {
     const name = (braced ?? bare) as string;
     const bound = envVars.get(name);
-    return bound !== undefined ? bound : full;
+    if (bound === undefined || length + bound.length > MAX_EXPANDED) return full;
+    length += bound.length;
+    return bound;
   });
 }
 
@@ -275,15 +297,22 @@ function pathVariantsForExclusionCheck(rawToken: string, cwds: readonly string[]
   return [...candidates];
 }
 
+interface CommandRefs {
+  paths: string[];
+  urls: string[];
+  rawBareUrls: string[];
+}
+
 /**
  * The paths and addresses a command line spells out. The folders it goes through without naming
- * what is in them are `commandReach`'s.
+ * what is in them are `commandReach`'s. It stops between any two commands, for others to have
+ * their turn, and may be left there.
  */
-function collectCommandRefs(
+function* collectCommandRefs(
   command: string,
   workspace: string,
   home: string,
-): { paths: string[]; urls: string[]; rawBareUrls: string[] } {
+): Generator<void, CommandRefs> {
   const expandedPaths = new Set<string>();
   const urls = new Set<string>();
   const rawBareUrls = new Set<string>();
@@ -363,13 +392,15 @@ function collectCommandRefs(
     }
   };
 
-  const processCommandTokens = (
+  function* processCommandTokens(
     rawTokenValues: readonly string[],
     cwd: string,
     recordEnv: boolean,
-  ): void => {
+  ): Generator<void, void> {
     if (rawTokenValues.length === 0) return;
-    const localEnv = new Map<string, string>(envVars);
+    /** What is set in front of this one command; it comes before what the line had set. */
+    const own = new Map<string, string>();
+    const localEnv = { get: (name: string) => own.get(name) ?? envVars.get(name) };
     let startIdx = 0;
 
     // Handle standalone or prefix shell variable assignments (`U=https://...; curl $U`, `export U=...`).
@@ -381,7 +412,7 @@ function collectCommandRefs(
         const m = SHELL_VAR_ASSIGN_RE.exec(tok);
         if (m?.[1]) {
           const val = expandKnownShellVars(stripOuterQuotes(m[2] ?? ""), localEnv);
-          localEnv.set(m[1], val);
+          own.set(m[1], val);
           if (recordEnv) envVars.set(m[1], val);
         }
       }
@@ -393,17 +424,17 @@ function collectCommandRefs(
       const m = SHELL_VAR_ASSIGN_RE.exec(tok);
       if (!m?.[1]) break;
       const val = expandKnownShellVars(stripOuterQuotes(m[2] ?? ""), localEnv);
-      localEnv.set(m[1], val);
+      own.set(m[1], val);
       // Persist pure assignments (`U=https://...`) across subsequent segments; inline prefix
       // assignments (`U=https://... curl $U`) stay scoped to this command.
       if (recordEnv && startIdx === rawTokenValues.length - 1) {
-        for (const [k, v] of localEnv.entries()) envVars.set(k, v);
+        for (const [k, v] of own) envVars.set(k, v);
       }
       startIdx += 1;
     }
     if (startIdx >= rawTokenValues.length) {
       if (recordEnv) {
-        for (const [k, v] of localEnv.entries()) envVars.set(k, v);
+        for (const [k, v] of own) envVars.set(k, v);
       }
       return;
     }
@@ -428,6 +459,7 @@ function collectCommandRefs(
       let skipNextAsFlagValue: "none" | "pattern" | "patternFile" | "other" = "none";
 
       for (const rawVal of argValues) {
+        yield;
         const val = rawVal.trim();
         if (!val) continue;
         if (skipNextAsFlagValue !== "none") {
@@ -492,13 +524,15 @@ function collectCommandRefs(
       return;
     }
 
-    effectiveTokens.forEach((val, idx) => {
+    for (const [idx, val] of effectiveTokens.entries()) {
+      yield;
       pushCandidateToken(val, cwd, isNetworkVerb, isScriptNetworkVerb, isFsVerb, idx === 0);
-    });
-  };
+    }
+  }
 
   for (const rawChain of splitRawShellChains(command)) {
     for (const rawSeg of splitRawPipelineStages(rawChain)) {
+      yield;
       const tokens = parseShellTokens(rawSeg, process.platform === "win32");
       if (tokens.length === 0) continue;
       const tokenValues = tokens.map((t) => t.value);
@@ -512,7 +546,9 @@ function collectCommandRefs(
           const nextDir = isAbsolute(expandedDest)
             ? resolve(expandedDest)
             : resolve(segCwd, expandedDest);
-          if (first === "pushd") {
+          if (nextDir.length > MAX_PATH_LENGTH) {
+            // There is no such folder: the shell stays where it is.
+          } else if (first === "pushd") {
             cwdStack.push(nextDir);
           } else {
             cwdStack[cwdStack.length - 1] = nextDir;
@@ -522,13 +558,13 @@ function collectCommandRefs(
         cwdStack.pop();
       }
 
-      processCommandTokens(tokenValues, segCwd, true);
+      yield* processCommandTokens(tokenValues, segCwd, true);
 
       // Unwrap nested wrappers (`sh -c "..."`, `env`, `sudo`, `xargs`, etc.) in the working
       // directory of this segment.
       for (const nestedPipe of extractUnwrappedPipelines(rawSeg)) {
         for (const tokenList of nestedPipe.flat()) {
-          processCommandTokens(
+          yield* processCommandTokens(
             tokenList.map((t) => t.value),
             segCwd,
             false,
@@ -554,6 +590,7 @@ function collectCommandRefs(
         let litMatch: RegExpExecArray | null;
         const inlineLiterals: string[] = [];
         while ((litMatch = INLINE_SCRIPT_STRING_RE.exec(expandedSeg)) !== null) {
+          yield;
           const inner = litMatch[2]?.trim() ?? "";
           if (!inner || isLeftOut(inner)) continue;
           inlineLiterals.push(inner);
@@ -564,6 +601,7 @@ function collectCommandRefs(
           }
         }
         for (let i = 0; i < inlineLiterals.length; i++) {
+          yield;
           let joined = inlineLiterals[i] ?? "";
           for (let j = i + 1; j < inlineLiterals.length && j - i <= 3; j++) {
             const segPart = inlineLiterals[j];
@@ -642,6 +680,36 @@ function collectInputUrlsAndPaths(
   }
 }
 
+/** The longest piece of a command that is read for names in one go, and how much two share. */
+const MAX_PIECE = 16_384;
+const OVERLAP = 4_096;
+
+/** A long command in pieces that overlap, so that no path or address in it is cut in two. */
+function piecesOf(command: string): string[] {
+  const pieces: string[] = [];
+  let at = 0;
+  while (at + MAX_PIECE < command.length) {
+    const end = at + MAX_PIECE;
+    pieces.push(command.slice(at, end));
+    const from = end - OVERLAP;
+    // From the start of a word, unless there is none for longer than any path.
+    const space = command.slice(from, end).search(/\s/);
+    at = space === -1 ? from : from + space;
+  }
+  return [...pieces, command.slice(at)];
+}
+
+/** The command line a tool is given to run, if it is one that runs any. */
+function commandOf(toolName: string, input: unknown): string | null {
+  const runs =
+    toolName === TOOLS_DEF.runCommand ||
+    toolName === TOOLS_DEF.startMission ||
+    toolName === TOOLS_DEF.spawnIsolatedWorker;
+  if (!runs || !input || typeof input !== "object" || Array.isArray(input)) return null;
+  const { command } = input as { command?: unknown };
+  return typeof command === "string" && command.trim() ? command : null;
+}
+
 function assertNotCustomExcludedPath(
   policy: ExclusionPolicy,
   rawOrResolved: string,
@@ -653,6 +721,29 @@ function assertNotCustomExcludedPath(
   ) {
     throw new ExclusionBlockedError("path", extraCheck ?? rawOrResolved);
   }
+}
+
+/**
+ * The doubt about a command that is not looked into to its end, with the first address in it that
+ * is kept private as well: whether it would be opened is then not known either.
+ */
+async function givenUp(
+  policy: ExclusionPolicy,
+  command: string,
+  doubt: PrivacyDoubt,
+  breathe: () => Promise<void>,
+): Promise<PrivacyDoubt> {
+  const seen = new Set<string>();
+  for (const [address] of command.matchAll(ADDRESS_RE)) {
+    if (seen.has(address)) continue;
+    seen.add(address);
+    await breathe();
+    const url = isUrlLike(address) ? address : `https://${address}`;
+    if (!policy.isExcluded({ url })) continue;
+    const notice = `${doubt.notice} It also names "${address.slice(0, 200)}", which your exclusion rules keep private.`;
+    return { ...doubt, notice };
+  }
+  return doubt;
 }
 
 /**
@@ -670,11 +761,14 @@ export async function checkToolCallExclusions(
   toolName: string,
   input: unknown,
   context: PolicyContext,
-  patienceMs?: number,
+  patienceMs = PATIENCE_MS,
 ): Promise<PrivacyDoubt | null> {
   const policy = context.exclusionPolicy;
   if (!policy) return null;
-  let doubt: PrivacyDoubt | null = null;
+  const until = performance.now() + patienceMs;
+  const breathe = stretches();
+  // Without a rule about paths there is nothing to compare any with.
+  const hasPathRules = policy.hasCustomPathRules();
   const home = context.home ?? homedir();
   const workspace = context.workspace || home;
 
@@ -693,17 +787,23 @@ export async function checkToolCallExclusions(
 
   const urls = new Set<string>();
   const paths = new Set<string>();
+  const command = commandOf(toolName, input);
+  if (hasPathRules && command !== null && isTooIntricate(command)) {
+    return givenUp(policy, command, tooIntricate(policy), breathe);
+  }
   collectInputUrlsAndPaths(input, urls, paths);
 
   if (input && typeof input === "object" && !Array.isArray(input)) {
-    const command = (input as Record<string, unknown>)["command"];
-    const read =
-      typeof command === "string"
-        ? { ...input, command: withoutExcludingPathspecs(command) }
-        : input;
+    const given = (input as Record<string, unknown>)["command"];
+    const [line, ...further] =
+      typeof given === "string" ? piecesOf(withoutExcludingPathspecs(given)) : [];
+    const read = line === undefined ? input : { ...input, command: line };
     try {
-      for (const extracted of extractPolicyRequestPaths([read])) {
-        if (extracted.trim()) paths.add(extracted.trim());
+      for (const source of [read, ...further.map((command) => ({ command }))]) {
+        await breathe();
+        for (const extracted of extractPolicyRequestPaths([source])) {
+          if (extracted.trim()) paths.add(extracted.trim());
+        }
       }
     } catch (err) {
       if (err instanceof RequestPathDepthError) {
@@ -722,38 +822,46 @@ export async function checkToolCallExclusions(
     }
   }
 
-  if (
-    (toolName === TOOLS_DEF.runCommand ||
-      toolName === TOOLS_DEF.startMission ||
-      toolName === TOOLS_DEF.spawnIsolatedWorker) &&
-    input &&
-    typeof input === "object" &&
-    !Array.isArray(input)
-  ) {
-    const cmd = (input as Record<string, unknown>)["command"];
-    if (typeof cmd === "string" && cmd.trim()) {
-      const cmdRefs = collectCommandRefs(cmd, workspace, home);
-      for (const u of cmdRefs.urls) urls.add(u);
-      for (const u of cmdRefs.rawBareUrls) urls.add(u);
-      const breathe = stretches();
-      for (const p of cmdRefs.paths) {
-        await breathe();
-        assertNotCustomExcludedPath(policy, p);
+  /** Only a command names so much that it is not all compared in time. */
+  const isLate = (): boolean => command !== null && performance.now() >= until;
+  const commandPaths: string[] = [];
+  if (command !== null) {
+    await breathe();
+    const reading = collectCommandRefs(command, workspace, home);
+    let read = reading.next();
+    for (; !read.done; read = reading.next()) {
+      await breathe();
+      if (hasPathRules && isLate()) {
+        return givenUp(policy, command, ranOutOfTime(policy), breathe);
       }
-      doubt = await checkCommandReach(policy, cmd, resolve(workspace), home, patienceMs);
     }
+    for (const url of [...read.value.urls, ...read.value.rawBareUrls]) urls.add(url);
+    commandPaths.push(...read.value.paths);
   }
 
   for (const url of urls) {
+    await breathe();
     if (policy.isExcluded({ url })) {
       throw new ExclusionBlockedError("url", url);
     }
   }
+  if (!hasPathRules) return null;
 
+  for (const path of commandPaths) {
+    await breathe();
+    if (isLate()) return ranOutOfTime(policy);
+    assertNotCustomExcludedPath(policy, path);
+  }
   for (const rawPath of paths) {
+    await breathe();
+    if (isLate()) return ranOutOfTime(policy);
     assertNotCustomExcludedPath(policy, rawPath);
+    // Nothing on any disk has a longer path, so there is nothing it leads to.
+    if (rawPath.length > MAX_PATH_LENGTH) continue;
     const resolved = await resolvePath(rawPath, context).catch(() => rawPath);
     assertNotCustomExcludedPath(policy, rawPath, resolved);
   }
-  return doubt;
+  if (command === null) return null;
+  await breathe();
+  return checkCommandReach(policy, command, resolve(workspace), home, until);
 }

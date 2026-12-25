@@ -158,11 +158,11 @@ describe("a line made to be costly", () => {
 
   it("says so when it is not read to its end", () => {
     const deep = `${"echo $(".repeat(40)}cat x${")".repeat(40)}`;
-    expect(commandReach(deep, "/tmp", "/root", false).complete).toBe(false);
+    expect(commandReach(deep, "/tmp", "/root", false).unread).toBe("some");
     const long = Array.from({ length: 9_000 }, (_, i) => `cat f${i}`).join("; ");
-    expect(commandReach(long, "/tmp", "/root", false).complete).toBe(false);
+    expect(commandReach(long, "/tmp", "/root", false).unread).toBe("too much");
     const many = Array.from({ length: 900 }, (_, i) => `cat f${i}`).join(" && ");
-    expect(commandReach(many, "/tmp", "/root", false).complete).toBe(true);
-    expect(commandReach("echo $(echo $(cat x))", "/tmp", "/root", false).complete).toBe(true);
+    expect(commandReach(many, "/tmp", "/root", false).unread).toBe("nothing");
+    expect(commandReach("echo $(echo $(cat x))", "/tmp", "/root", false).unread).toBe("nothing");
   });
 });

@@ -1,25 +1,28 @@
-import { existsSync, lstatSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
 import type { FileReading } from "./fileCommands.ts";
-import { areTwo, KeptNames } from "./keptNames.ts";
+import { KeptNames, type Names } from "./keptNames.ts";
 import {
   ANY,
   flagNames,
   hasMark,
   locate,
+  MAX_PATH_LENGTH,
   ReadArgs,
   writtenOut,
   type FlagSpec,
   type GitNames,
+  type GitShown,
   type Operand,
 } from "./operands.ts";
 import {
   folderOf,
+  limitsOf,
   namesOf,
   patternOf,
   readPathspec,
-  type PathPattern,
+  type Limits,
   type Pathspec,
   type PathspecMagic,
 } from "./pathspecs.ts";
@@ -43,6 +46,11 @@ const CHANGE_FLAGS: FlagSpec = {
      find-object ignore-matching-lines exclude glob min-parents max-parents`,
   ),
   complete: new Set(),
+};
+const TOOL_FLAGS: FlagSpec = {
+  ...CHANGE_FLAGS,
+  short: `${CHANGE_FLAGS.short}xt`,
+  long: new Set([...(CHANGE_FLAGS.long ?? []), "extcmd", "tool"]),
 };
 const GREP_FLAGS: FlagSpec = {
   short: "efABCm",
@@ -75,16 +83,33 @@ const PIECE_BY_PIECE: ReadonlySet<string> = flagNames("add checkout restore rese
 const ONLY_PATHS: ReadonlySet<string> = flagNames("add commit status restore");
 /** Subcommands that copy what is in the repository to somewhere the rules may not cover. */
 const COPIES: ReadonlySet<string> = flagNames("fast-export bundle");
+/** Subcommands that show nothing of what is in the files, or only what is asked for above. */
+const SHOWS_NONE: ReadonlySet<string> = flagNames(
+  `add am apply bisect branch bugreport check-attr check-ignore check-mailmap check-ref-format
+   checkout cherry cherry-pick clean clone column commit commit-graph commit-tree config
+   count-objects credential describe fetch fetch-pack fmt-merge-msg for-each-ref for-each-repo fsck
+   gc hash-object help index-pack init init-db interpret-trailers lfs ls-remote ls-tree mailinfo
+   maintenance merge merge-base mktag mktree multi-pack-index mv name-rev notes pack-objects
+   pack-refs patch-id prune prune-packed pull push read-tree rebase reflog refs remote repack
+   replace rerere reset restore rev-list revert rm send-pack shortlog show-branch show-index
+   show-ref sparse-checkout stash status stripspace submodule switch symbolic-ref tag
+   unpack-objects update-index update-ref update-server-info var verify-commit verify-pack
+   verify-tag version worktree write-tree`,
+);
 /** Subcommands that compare or search the files of the work tree, besides what git has kept. */
 const IN_WORK_TREE: ReadonlySet<string> = flagNames(
   "diff difftool diff-files diff-index grep status add commit checkout restore reset stash",
 );
+/** `-C folder`s that are followed one after the other. */
+const MAX_MOVES = 32;
 const MAGIC_FLAG = /^(literal|glob|noglob|icase)-pathspecs$/;
 
 const PATCH_FLAGS = [
   "p", "u", "patch", "U", "unified", "patch-with-stat", "patch-with-raw", "c", "cc", "dd",
-  "remerge-diff", "binary", "L", "check",
+  "remerge-diff", "binary", "L", "diff-merges",
 ]; // prettier-ignore
+/** What takes all of the above back when it comes after them. */
+const NO_PATCH = ["s", "no-patch"];
 /** With one of these and none of the above, only names, sizes and counts are printed. */
 const OUTLINE_FLAGS = [
   "stat", "name-only", "name-status", "numstat", "shortstat", "summary", "dirstat", "cumulative",
@@ -98,8 +123,8 @@ export interface GitSetting {
   home: string;
   /** What a variable of the shell holds (`GIT_DIR`), when the line sets it. */
   variable: (name: string) => string | undefined;
-  /** True when git may have changed what it keeps earlier on the line. */
-  wrote: boolean;
+  /** What may be another way by then: the files, or what git keeps as well. */
+  changed: "nothing" | "files" | "everything";
 }
 
 export interface GitReading extends FileReading {
@@ -107,7 +132,7 @@ export interface GitReading extends FileReading {
 }
 
 /** The top folder of the repository `folder` is in, or `folder` itself outside of one. */
-export function repositoryTop(folder: string): string {
+function repositoryTop(folder: string): string {
   if (nameOnAnotherMachineSync(folder) !== null) return folder;
   for (let at = folder; ; at = dirname(at)) {
     if (existsSync(join(at, ".git"))) return at;
@@ -116,7 +141,7 @@ export function repositoryTop(folder: string): string {
 }
 
 export function gitReading(line: readonly string[], setting: GitSetting): GitReading {
-  const { home, variable, wrote } = setting;
+  const { home, variable, changed } = setting;
   // Git takes `~` for a name like any other: the shell has written it out before.
   const args = line.map((word) => writtenOut(word, home));
   let { folder, loose } = setting;
@@ -133,11 +158,19 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
     }
   }
   let at = 0;
+  let moves = 0;
   for (; at < args.length && (args[at] ?? "").startsWith("-"); at += 1) {
     const read = new ReadArgs(args.slice(at, at + 2), GLOBAL_FLAGS);
     const item = read.items[0];
     if (!item || !("flag" in item)) continue;
     if (item.flag === "C") {
+      moves += 1;
+      if (moves > MAX_MOVES) {
+        // It may end anywhere.
+        ({ folder } = setting);
+        loose = true;
+        continue;
+      }
       const target = locate(item.value ?? "", folder, loose, home);
       folder = target.path;
       loose = target.rest.length > 0;
@@ -156,17 +189,21 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
   };
   const tree = placeOf(workTree);
   const kept = placeOf(gitDir);
-  const own: Repository = { folder, loose, home, top: tree ?? repositoryTop(folder), magic, wrote };
+  const natural =
+    kept === null ? repositoryTop(folder) : basename(kept) === ".git" ? dirname(kept) : kept;
+  // With only the repository named, the folder git runs in is taken for its work tree.
+  const top = tree ?? (kept === null ? natural : folder);
+  const own: Repository = { folder, loose, home, top, magic, changed };
   const readIn = (repository: Repository): GitReading => ({
-    ...new GitCommand(subcommand, rest, repository).reading(),
+    ...new GitCommand(subcommand, rest, repository, args.slice(0, at + 1)).reading(),
     subcommand,
   });
-  if (kept === null) return readIn(own);
-  // Without a work tree named as well, the folder git runs in is taken for it.
-  const here = { ...own, top: tree ?? folder, gitDir: kept };
-  const top = basename(kept) === ".git" ? dirname(kept) : kept;
-  if (tree !== null || top === folder) return readIn(here);
-  const there = readIn({ ...own, folder: top, top });
+  const here = kept === null ? own : { ...own, gitDir: kept };
+  if (natural === top) return readIn(here);
+  // What git keeps has its names from the work tree it was made in. Compared with another one,
+  // any file of it may differ.
+  const compared = changed === "nothing" ? "files" : changed;
+  const there = readIn({ ...own, folder: natural, top: natural, changed: compared });
   if (!IN_WORK_TREE.has(subcommand)) return there;
   return { subcommand, operands: [...there.operands, ...readIn(here).operands] };
 }
@@ -177,16 +214,19 @@ interface Repository {
   home: string;
   top: string;
   magic: ReadonlySet<PathspecMagic>;
-  wrote: boolean;
+  changed: GitSetting["changed"];
   /** Where git keeps what it knows, when the line says so. */
   gitDir?: string;
 }
+
+/** A file or folder as it was in a revision, `word` being the word that says so. */
+type InRevision = Operand & { from: string; word?: string };
 
 /** The words of a command that takes `[<revision>...] [--] [<path>...]`, told apart. */
 interface Words {
   revisions: string[];
   /** The files and folders named in one (`HEAD:taxes/2026.txt`). */
-  files: (Operand & { from: string })[];
+  files: InRevision[];
   specs: string[];
 }
 
@@ -195,17 +235,31 @@ function wordsBefore(read: ReadArgs, skipped: number): string[] {
   return read.operands.slice(skipped, read.operands.length - (read.afterDashes?.length ?? 0));
 }
 
+/** What `git show` makes of a merge unless it is told otherwise. */
+const ONLY_NAMED = ["--no-walk", "--cc"];
+const MODULES = ".gitmodules";
+const MAX_MODULES_BYTES = 64 * 1024;
+
 class GitCommand {
   private readonly subcommand: string;
   private readonly args: readonly string[];
   private readonly at: Repository;
   private readonly kept: KeptNames;
+  private readonly onDiskNow = new Map<string, boolean>();
+  /** The command from `git` on, as it is offered again with something left out. */
+  private readonly line: readonly string[];
 
-  constructor(subcommand: string, args: readonly string[], at: Repository) {
+  constructor(
+    subcommand: string,
+    args: readonly string[],
+    at: Repository,
+    start: readonly string[],
+  ) {
     this.subcommand = subcommand;
     this.args = args;
     this.at = at;
     this.kept = new KeptNames(at);
+    this.line = ["git", ...start, ...args];
   }
 
   reading(): FileReading {
@@ -218,8 +272,7 @@ class GitCommand {
     }
     if (subcommand === "ls-files") {
       const paths = new ReadArgs(args, { short: "xX", long: flagNames("exclude exclude-from") });
-      const specs = paths.operands.map(this.spec).filter((spec) => !spec.excludes);
-      return { operands: [], ...(specs.length > 0 ? { prints: specs.flatMap(namesOf) } : {}) };
+      return { operands: [], prints: this.namesIn(paths.operands) };
     }
     if (subcommand === "grep") return { operands: this.grep() };
     if (subcommand === "archive") {
@@ -246,7 +299,10 @@ class GitCommand {
       const { path: folder, rest } = locate(from, this.at.folder, this.at.loose, this.at.home);
       const source = { ...this.at, folder, top: folder, loose: rest.length > 0 };
       return {
-        operands: [{ ...this.fromHere(from), unsure: true }, new KeptNames(source).all()],
+        operands: [
+          { ...this.fromHere(from), unsure: true },
+          { text: ".", from: folder, shown: anyOfThem(new KeptNames(source).all()) },
+        ],
       };
     }
     if (COPIES.has(subcommand) || (subcommand === "worktree" && args[0] === "add")) {
@@ -266,9 +322,21 @@ class GitCommand {
       return { operands: this.status(new ReadArgs(args, {})) };
     }
     if (SHOW_CHANGES.has(subcommand) || MAY_SHOW_CHANGES.has(subcommand)) {
-      return { operands: this.changes() };
+      const read = new ReadArgs(args, CHANGE_FLAGS);
+      const { specs } = this.words(read);
+      // It names files from the top, wherever it runs.
+      const isHere = this.at.folder === this.at.top || read.has("relative");
+      const prints = read.has("name-only") ? this.namesIn(isHere ? specs : []) : undefined;
+      return { operands: this.changes(), ...(prints ? { prints } : {}) };
     }
-    return { operands: [] };
+    // Any other is a name someone gave to a command (`alias.d = diff`), or to a program.
+    return { operands: subcommand === "" || SHOWS_NONE.has(subcommand) ? [] : this.anythingKept() };
+  }
+
+  /** The files a list of names is about, for what is done with them next. */
+  private namesIn(specs: readonly string[]): string[] {
+    const named = specs.map(this.spec).filter((spec) => !spec.excludes);
+    return named.length === 0 ? [`./${ANY}`] : named.flatMap(namesOf);
   }
 
   /**
@@ -279,14 +347,15 @@ class GitCommand {
     const times = read.count("v", "verbose");
     if (times === 0) return [];
     const isCommit = this.subcommand === "commit";
-    if (times > 1 || (isCommit && read.has("a", "all"))) {
-      return [this.everything(), this.kept.ofWorkTree(undefined, [])];
-    }
-    const staged = this.kept.ofStaged([]);
-    const next = { ...this.everything(), unsure: true };
+    const isAll = times > 1 || (isCommit && read.has("a", "all"));
+    // The paths it is given say what is listed, not what is shown.
+    const limits = this.limits([]);
+    const command = ["git", "diff", isAll ? "HEAD" : "--cached"];
     return [
-      this.at.wrote ? next : { ...next, settledBy: staged.kept ?? [] },
-      staged,
+      ...this.shows(namesOnly(this.kept.ofStaged()), limits, { command }),
+      ...(isAll
+        ? this.shows(namesOnly(this.kept.ofWorkTree()), limits, { command, disk: true })
+        : []),
       ...(isCommit && read.operands.length > 0 ? this.uncommitted(read) : []),
     ];
   }
@@ -295,14 +364,28 @@ class GitCommand {
   private uncommitted(read: ReadArgs): Operand[] {
     return this.eachReading(read, ({ revisions, specs }) => {
       const revision = revisions[0] ?? read.values("s", "source")[0];
-      const names = this.kept.ofWorkTree(revision, specs);
-      return [...this.scope(read, specs, this.kept.onDisk(specs)), names];
+      const limits = this.limits(specs);
+      // `add` is about what is not staged yet.
+      const isAdd = this.subcommand === "add";
+      return [
+        ...(isAdd ? [] : this.shows(namesOnly(this.kept.ofStaged(revision)), limits)),
+        ...this.shows(namesOnly(this.kept.ofWorkTree()), limits, { disk: true }),
+      ];
     });
   }
 
   /** The commits `format-patch` and `range-diff` print. */
-  private patches(read: ReadArgs, words: Words): Operand[] {
-    const { revisions, specs } = words;
+  private patches(read: ReadArgs, { revisions, specs }: Words): Operand[] {
+    const limits = this.limits(specs, read);
+    if (this.subcommand === "range-diff") {
+      const ranges =
+        revisions.length === 3
+          ? [`${revisions[0]}..${revisions[1]}`, `${revisions[0]}..${revisions[2]}`]
+          : revisions;
+      const names = this.kept.ofCommits(read, { revisions: ranges, specs });
+      // It shows only what is different between the two ranges.
+      return this.shows(names && { ...names, sure: false }, limits);
+    }
     // A revision by itself is where the patches begin, unless their number is given.
     const since =
       revisions.length === 1 &&
@@ -311,11 +394,10 @@ class GitCommand {
     const from = since
       ? revisions.map((one) => (one.includes("..") ? one : `${one}..HEAD`))
       : revisions;
-    const names =
-      this.subcommand === "range-diff"
-        ? this.kept.all()
-        : this.kept.ofCommits(read, { revisions: from, specs });
-    return [...this.scope(read, specs, []), names];
+    return this.shows(
+      this.kept.ofCommits(read, { revisions: from, specs }, { how: ["--no-merges"] }),
+      limits,
+    );
   }
 
   /** `diff`, `show`, `log` and the like. */
@@ -323,52 +405,100 @@ class GitCommand {
     const { subcommand } = this;
     // `stash show`, `reflog show`: what follows is what they are asked.
     const inner = /^(?:show|list|expire|exists|delete)$/.exec(this.args[0] ?? "")?.[0] ?? "";
-    const read = new ReadArgs(this.args.slice(inner === "" ? 0 : 1), CHANGE_FLAGS);
-    if (subcommand === "diff" && read.has("no-index")) {
+    const isTool = subcommand === "difftool";
+    const read = new ReadArgs(
+      this.args.slice(inner === "" ? 0 : 1),
+      isTool ? TOOL_FLAGS : CHANGE_FLAGS,
+    );
+    if (isTool && read.has("tool-help")) return [];
+    if (subcommand === "diff" && (read.has("no-index") || this.areFiles(read.operands))) {
       return read.operands.map((text) => ({ text, from: this.at.folder, whole: true }));
     }
     // `stash show` prints a summary only as long as it is told nothing else.
-    const told = read.items.some(
-      (item) => "flag" in item && !/^(?:u|include-untracked|only-untracked)$/.test(item.flag),
-    );
-    const shows =
+    const told =
+      read.afterDashes !== null ||
+      read.items.some(
+        (item) => "flag" in item && !/^(?:u|include-untracked|only-untracked)$/.test(item.flag),
+      );
+    const byItself =
       SHOW_CHANGES.has(subcommand) || (subcommand === "stash" && inner === "show" && told);
-    if (read.has(...PATCH_FLAGS) || (shows && !read.has(...OUTLINE_FLAGS))) {
+    const last = (flags: readonly string[]): number =>
+      read.items.findLastIndex((item) => "flag" in item && flags.includes(item.flag));
+    const patched = last(PATCH_FLAGS);
+    const shows =
+      patched === -1 ? byItself && last(OUTLINE_FLAGS) === -1 : patched > last(NO_PATCH);
+    if (shows) {
       const lines = read.values("L").filter((range) => range.includes(":"));
       if (lines.length > 0) {
         return lines.map((range) => this.fromHere(range.slice(range.lastIndexOf(":") + 1), false));
       }
       return this.eachReading(read, (words) => this.changed(read, words, inner));
     }
-    return this.eachReading(read, ({ files, specs }) => {
-      // Which changes hold a text tells something of what is in them.
-      if (!read.has("S", "G")) return files;
-      return [...files, ...this.scope(read, specs).map((one) => ({ ...one, unsure: true }))];
+    return this.eachReading(read, (words) => {
+      // Which changes hold a text tells something of what is in them, and so do lines at fault.
+      if (!read.has("S", "G", "check")) return nameOnly(words.files);
+      return this.changed(read, words, inner).map((one) => ({ ...one, unsure: true }));
+    });
+  }
+
+  /** Whether `diff` compares these as it does without a repository: two paths, one outside. */
+  private areFiles(words: readonly string[]): boolean {
+    const { folder, loose, home, top } = this.at;
+    // A wildcard may well stand for two.
+    if (words.length !== 2 && !words.some(hasMark)) return false;
+    return words.some((word) => {
+      const way = relative(top, locate(word, folder, loose, home).path);
+      return isAbsolute(way) || /^\.\.(?:[\\/]|$)/.test(way);
     });
   }
 
   /** What is in the changes themselves. */
   private changed(read: ReadArgs, words: Words, inner: string): Operand[] {
-    const { subcommand } = this;
+    const { subcommand, kept } = this;
     const { revisions, files, specs } = words;
     // Of a folder in a revision `show` lists the names; the others go through all of it.
-    const named = subcommand === "show" ? files : files.flatMap((file) => this.allOf(file));
-    const compares = /^diff(?:-index|tool)?$/.test(subcommand);
+    const named =
+      subcommand === "show" ? nameOnly(files) : files.flatMap((file) => this.allOf(file));
+    const isDiff = /^diff/.test(subcommand);
     // One tree is compared with all there is on disk or in the index, even one of a folder.
-    const onDisk = files.length === 1 && compares;
-    if (files.length > 0 && revisions.length + specs.length === 0 && !onDisk) return named;
-    const names =
-      inner === "show" && subcommand === "stash"
-        ? this.kept.ofStash(words)
-        : onDisk && revisions.length === 0
-          ? this.kept.ofIndex(specs)
-          : /^diff/.test(subcommand)
-            ? this.kept.ofDifference(subcommand, read, words)
-            : this.kept.ofCommits(read, words, subcommand, inner);
-    const throughDisk =
-      onDisk || (/^diff(?!-tree)/.test(subcommand) && !areTwo(revisions) && !read.has("stdin"));
-    const all = throughDisk ? this.kept.onDisk(specs) : [];
-    return [...named, ...this.scope(read, specs, all), names];
+    const isCompared = files.length === 1 && isDiff;
+    if (files.length > 0 && revisions.length + specs.length === 0 && !isCompared) return named;
+    const limits = this.limits(specs, read);
+    if (inner === "show" && subcommand === "stash") {
+      const [stash = "stash@{0}"] = revisions;
+      const revision = /^\d+$/.test(stash) ? `stash@{${stash}}` : stash;
+      const untracked = read.has("only-untracked")
+        ? "only"
+        : read.has("u", "include-untracked")
+          ? "too"
+          : "no";
+      const command = ["git", "diff", `${revision}^1`, revision];
+      return [...named, ...this.shows(kept.ofStash(revision, untracked), limits, { command })];
+    }
+    if (isCompared) {
+      return [
+        ...named,
+        ...this.shows({ names: [kept.held()], sure: true }, limits, { disk: true }),
+      ];
+    }
+    if (isDiff) {
+      const disk =
+        subcommand !== "diff-tree" && !areTwo(revisions) && !read.has("cached", "staged");
+      const names = kept.ofDifference(read, revisions, subcommand);
+      return [...named, ...this.shows(names, limits, { disk })];
+    }
+    const how =
+      subcommand === "show"
+        ? { how: ONLY_NAMED, only: true }
+        : inner === "list"
+          ? {
+              how: ["-g", "-m", "--first-parent"],
+              from: revisions.length === 0 ? ["refs/stash"] : [],
+            }
+          : subcommand === "reflog"
+            ? { how: ["-g"] }
+            : {};
+    return [...named, ...this.shows(kept.ofCommits(read, words, how), limits)];
   }
 
   private grep(): Operand[] {
@@ -384,19 +514,16 @@ class GitCommand {
       ({ revisions, files, specs }) => {
         const named = files.flatMap((file) => this.allOf(file));
         if (files.length > 0 && specs.length === 0) return named;
+        const limits = this.limits(specs, null, ".");
+        if (outside && revisions.length === 0) {
+          const operands = this.onDisk(specs, limits);
+          return [...named, ...operands.map((one) => (ignored ? { ...one, ignored } : one))];
+        }
         const names =
           revisions.length > 0
-            ? this.kept.ofTrees(revisions, specs)
-            : read.has("cached")
-              ? this.kept.ofIndex(specs)
-              : null;
-        const all = revisions.length > 0 ? [] : outside ? undefined : this.kept.onDisk(specs);
-        const operands = this.pathspecs(specs, this.fromHere("."), all);
-        return [
-          ...named,
-          ...operands.map((operand) => (ignored ? { ...operand, ignored } : operand)),
-          ...(names ? [names] : []),
-        ];
+            ? this.kept.ofTrees(revisions)
+            : { names: [this.kept.held()], sure: true };
+        return [...named, ...this.shows(names, limits, { disk: revisions.length === 0 })];
       },
       pattern,
     );
@@ -405,32 +532,36 @@ class GitCommand {
   /** `archive <revision> [<path>...]`, the revision itself perhaps being `HEAD:taxes`. */
   private archive(read: ReadArgs): Operand[] {
     const [tree, ...paths] = read.operands;
-    const folder = tree === undefined ? null : this.fileInRevision(tree);
+    if (tree === undefined) return [];
+    const folder = this.fileInRevision(tree);
     if (folder) return this.allOf(folder);
-    if (tree === undefined) return this.pathspecs(paths, this.fromHere("."));
-    const names = this.kept.ofTrees([tree], paths);
-    return [...this.pathspecs(paths, this.fromHere("."), []), names];
+    return this.shows(this.kept.ofTrees([tree]), this.limits(paths, null, "."));
   }
 
   private catFile(): Operand[] {
     const read = new ReadArgs(this.args, { long: flagNames("path") });
     if (read.has("batch", "batch-command")) {
-      return read.has("batch-all-objects") ? [this.everything()] : this.anythingKept();
+      if (!read.has("batch-all-objects")) return this.anythingKept();
+      const everything = { names: this.kept.all(false), sure: true };
+      return this.shows(everything, this.limits([]), { command: null });
     }
     if (read.has("t", "s", "e", "batch-check")) return [];
     // `cat-file -p X` and `cat-file blob X`.
     const object = read.operands.at(-1);
     if (object === undefined) return [];
+    // A commit says who made it, a tree what its files are called.
+    if (/^(?:HEAD|@)(?:[~^@][^:]*)?$/.test(object) && !hasMark(object)) return [];
     const file = this.fileInRevision(object);
-    return file ? [file] : this.anythingKept();
+    return file ? nameOnly([file]) : this.anythingKept();
   }
 
   /** Something git has, and which it is cannot be told. */
   private anythingKept(): Operand[] {
-    return [{ ...this.everything(), unsure: true }, this.kept.all()];
+    return this.shows(null, this.limits([]), { command: null });
   }
 
-  private fileInRevision(word: string): (Operand & { from: string }) | null {
+  /** What a word names in a revision or in the index (`HEAD:taxes/2026.txt`), by its name alone. */
+  private fileInRevision(word: string): InRevision | null {
     const index = /^:(?:[0-3]:)?(?![/!^(])(.+)$/s.exec(word);
     const inRevision = index ? null : /^([^:]+):(.*)$/s.exec(word);
     const path = index?.[1] ?? inRevision?.[2];
@@ -440,17 +571,16 @@ class GitCommand {
       text: path === "" ? "." : path,
       from: here ? this.at.folder : this.at.top,
       repository: this.at.top,
-      lists: true,
-      ...(inRevision ? { kept: this.kept.inFolder(word, path, here) } : {}),
+      ...(inRevision ? { word } : {}),
     };
   }
 
   /** A file named in a revision, or everything in it when it was a folder there. */
-  private allOf({ kept, ...file }: Operand): Operand[] {
-    return [
-      { ...file, whole: true },
-      ...(kept ? [{ text: ".", from: this.at.top, unsure: true, kept }] : []),
-    ];
+  private allOf({ word, ...file }: InRevision): Operand[] {
+    if (word === undefined) return [{ ...file, whole: true }];
+    const now = this.kept.inFolder(word, file.text, file.from !== this.at.top);
+    const names = { names: now, sure: now.length === 1 };
+    return [file, ...this.shows(names, null, { command: null })];
   }
 
   /**
@@ -478,20 +608,86 @@ class GitCommand {
     return words;
   }
 
-  /** What the changes of a command are about; for `all` see `pathspecs`. */
-  private scope(read: ReadArgs, specs: readonly string[], all?: readonly GitNames[]): Operand[] {
+  /** What of the repository a command is about: `none` when no path says so. */
+  private limits(specs: readonly string[], read: ReadArgs | null = null, none = ":/"): Limits {
     // All that the changes hold, once one of them has to do with the paths given.
-    if (read.has("full-diff")) return [this.everything()];
-    return this.pathspecs(specs, this.narrowed(read) ?? this.everything(), all);
-  }
-
-  /** The folder `--relative` keeps to, `--relative=<path>` naming it from the top. */
-  private narrowed(read: ReadArgs): Operand | null {
-    const last = read.items.findLast(
+    if (read?.has("full-diff", "follow")) return limitsOf([], ":/", this.at);
+    const last = read?.items.findLast(
       (item) => "flag" in item && /^(?:no-)?relative$/.test(item.flag),
     );
-    if (!last || !("flag" in last) || last.flag !== "relative") return null;
-    return last.value === null ? this.fromHere(".") : { ...this.everything(), text: last.value };
+    // The folder `--relative` keeps to, `--relative=<path>` naming it from the top.
+    const narrowed =
+      last && "flag" in last && last.flag === "relative"
+        ? last.value === null
+          ? "."
+          : `:(top,literal)${last.value}`
+        : none;
+    return limitsOf(specs, narrowed, this.at);
+  }
+
+  /**
+   * What git shows, as far as it is within `limits`. `disk` for what is on disk, compared with or
+   * searched for what git has; null for what git cannot be asked.
+   */
+  private shows(
+    names: Names | null,
+    limits: Limits | null,
+    how: { command?: readonly string[] | null; disk?: boolean } = {},
+  ): Operand[] {
+    const { loose, changed } = this.at;
+    const { command = this.line, disk = false } = how;
+    if (names?.names.length === 0) return [];
+    const isKnown = names !== null && !loose;
+    const later =
+      changed === "everything" || (changed === "files" && disk && isKnown)
+        ? changed === "everything"
+          ? this.kept.all(true)
+          : [this.kept.held()]
+        : undefined;
+    const now = isKnown ? names.names : this.kept.all(loose);
+    const shown: GitShown = {
+      now,
+      ...(later ? { later } : {}),
+      sure: isKnown && names.sure && changed !== "everything",
+      // Read literally, no path says what to leave out.
+      command: command?.some(hasMark) || this.at.magic.has("literal") ? null : command,
+    };
+    const within = limits ? { limits } : {};
+    return [
+      { ...this.fromTop("."), ...within, shown },
+      // The folder may be in a repository of its own.
+      ...(loose ? [{ ...this.fromHere("."), unsure: true }] : []),
+      ...this.modules().map((text) => ({ ...this.fromTop(text), ...within, unsure: true })),
+    ];
+  }
+
+  /** The folders of the repositories inside this one, which git can be told to go through. */
+  private modules(): string[] {
+    const file = join(this.at.top, MODULES);
+    if (nameOnAnotherMachineSync(file) !== null) return [];
+    const found = lstatSync(file, { throwIfNoEntry: false });
+    if (!found) return [];
+    if (!found.isFile() || found.size > MAX_MODULES_BYTES) return ["."];
+    const text = readFileSync(file, "utf8");
+    return [...text.matchAll(/^\s*path\s*=\s*"?([^"\r\n]+?)"?\s*$/gm)].map(
+      (line) => line[1] ?? ".",
+    );
+  }
+
+  /** What a search that goes past what git has takes in. */
+  private onDisk(specs: readonly string[], limits: Limits): Operand[] {
+    const { folder, top, loose } = this.at;
+    if (loose) return [this.fromHere(".")];
+    const folders = specs.map(this.spec).flatMap((spec) => {
+      if (spec.excludes) return [];
+      const pattern = patternOf(spec, folder, top);
+      return [pattern ? folderOf(pattern) : "."];
+    });
+    const here = relative(top, folder).split(sep).join("/") || ".";
+    return [...new Set(folders.length === 0 ? [here] : folders)].map((text) => ({
+      ...this.fromTop(text),
+      limits,
+    }));
   }
 
   /** The two ends of a range that names a path in one of them (`HEAD~1:app..HEAD:app`). */
@@ -528,60 +724,48 @@ class GitCommand {
   }
 
   private exists(word: string): boolean {
-    if (hasMark(word) || word === "") return false;
+    if (hasMark(word) || word === "" || word.length > MAX_PATH_LENGTH) return false;
+    const known = this.onDiskNow.get(word);
+    if (known !== undefined) return known;
     const { path } = locate(word, this.at.folder, false, this.at.home);
-    if (nameOnAnotherMachineSync(path) !== null) return false;
-    return lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+    const isThere =
+      nameOnAnotherMachineSync(path) === null &&
+      lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+    this.onDiskNow.set(word, isThere);
+    return isThere;
   }
 
   private readonly spec = (word: string): Pathspec => readPathspec(word, this.at.magic);
 
-  /**
-   * `none` is what is meant without any. `all` are the questions whose answers, with those of the
-   * other operands, name every file a pattern takes in; undefined when nothing can say that.
-   */
-  private pathspecs(words: readonly string[], none: Operand, all?: readonly GitNames[]): Operand[] {
-    const { top, folder, loose, wrote } = this.at;
-    const operands: Operand[] = [];
-    const without: PathPattern[] = [];
-    let including = false;
-    for (const word of words) {
-      const spec = this.spec(word);
-      // Where it is from a folder that is not known, or what it is, cannot be told.
-      const pattern = loose && !spec.fromTop ? null : patternOf(spec, folder, top);
-      if (spec.excludes) {
-        // One that is not known up front leaves nothing out.
-        if (pattern) without.push(pattern);
-        continue;
-      }
-      including = true;
-      const compared = spec.wildcards !== "none" || spec.ignoresCase;
-      if (compared && pattern) {
-        // What git says now need not hold any longer by then.
-        const settled = all && !loose && !wrote ? { settledBy: all } : {};
-        operands.push({
-          ...this.everything(),
-          text: folderOf(pattern),
-          only: pattern,
-          ...settled,
-        });
-      }
-      // What the shell itself makes of it are names; so is what git does not take for a pattern.
-      if (!compared || !pattern || hasMark(word)) {
-        const text = spec.path || ".";
-        operands.push(spec.fromTop ? { ...this.everything(), text } : this.fromHere(text));
-      }
-    }
-    if (!including) operands.push(none);
-    return without.length === 0 ? operands : operands.map((operand) => ({ ...operand, without }));
-  }
-
-  private everything(): Operand {
-    return { text: ".", from: this.at.top, whole: true, repository: this.at.top };
+  private fromTop(text: string): Operand {
+    return { text, from: this.at.top, whole: true, repository: this.at.top };
   }
 
   private fromHere(text: string, whole = true): Operand {
     const { folder, loose, top } = this.at;
     return { text, from: folder, whole, repository: top, ...(loose ? { loose } : {}) };
   }
+}
+
+/** What is named in a revision, without all that is in it. */
+function nameOnly(files: readonly InRevision[]): Operand[] {
+  return files.map((file) => {
+    const named: Operand & { word?: string } = { ...file };
+    delete named.word;
+    return named;
+  });
+}
+
+/** What is shown when it may be any of the files that are named. */
+function anyOfThem(now: readonly GitNames[]): GitShown {
+  return { now, sure: false, command: null };
+}
+
+function namesOnly(question: GitNames | null): Names | null {
+  return question && { names: [question], sure: true };
+}
+
+/** Two trees to compare; with one, or none, it is the files on disk or in the index. */
+function areTwo(revisions: readonly string[]): boolean {
+  return revisions.length > 1 || /\.\.|\^[!@-]/.test(revisions[0] ?? "");
 }
