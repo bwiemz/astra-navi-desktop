@@ -373,6 +373,8 @@ const phrasing: readonly (readonly [string, Outcome])[] = [
   ["Make this an offline-only mission. Replace milk with bread in notes.txt.", milk],
   ["Replace milk with bread in notes.txt in offline-only mode", milk],
   ["Replace milk with bread in notes.txt (offline-only)", milk],
+  ["Replace milk with bread in notes.txt, everything offline-only", milk],
+  ["All steps offline-only. Replace milk with bread in notes.txt.", milk],
   ["Replace milk with bread in notes.txt with no network access", milk],
   ["Stay in offline-only mode while you replace milk with bread in notes.txt", milk],
   ["Switch to read-only mode and audit the repo", {}],

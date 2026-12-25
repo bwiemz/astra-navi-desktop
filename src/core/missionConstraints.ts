@@ -110,7 +110,7 @@ const MODE =
   "(?:(?:offline|read)[\\s-]+only(?:\\s+(?:mode|state|pass|session|audit|inspection|check|analysis|review|summary|scan|mission|task|run))?|no\\s+(?:web|network|internet)(?:\\s+(?:search|access|calls?|requests?|connection))?)";
 /** "Switch to read-only mode", "keep this offline-only today", "stay offline": all of it says how to work. */
 const SETS_MODE =
-  "(?:(?:please|strictly|work|working|stay|staying|remain|operate|act|run|proceed|switch|change|go|keep|keeping|treat|make|do|use|using|in|into|to|on|with|under|as|an?|the|this|it|everything|all|be|are|is|we|you|that|sure|whole|session|mission|task|repo|project|workspace)\\s+){0,8}" +
+  "(?:(?:please|strictly|work|working|stay|staying|remain|operate|act|run|proceed|switch|change|go|keep|keeping|treat|make|do|use|using|in|into|to|on|with|under|as|an?|the|this|it|everything|all|be|are|is|we|you|that|sure|whole|session|mission|tasks?|steps|repo|project|workspace)\\s+){0,8}" +
   `(?:${MODE}|(?<=\\b(?:work|stay|remain|keep\\s+(?:it|this|everything))\\s+)offline)(?:\\s+(?:today|now|please|throughout|for\\s+(?:now|this\\s+\\w+)))*`;
 const SETS_MODE_RE = new RegExp(`^${SETS_MODE}$`, "i");
 /** "Offline-only: update a.ts": the rule ends at the colon, and the work starts after it. */
