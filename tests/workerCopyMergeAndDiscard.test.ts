@@ -12,20 +12,12 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
 import { MissionControl, type MissionSafetyState } from "../src/core/missions.ts";
-import {
-  MissionWorktreeManager,
-  type GitExecRunner,
-  type WorktreeDiffPreview,
-  type WorktreeMergeRequest,
-  type WorktreeMergeResult,
-} from "../src/core/missionWorktree.ts";
+import type { WorktreeDiffPreview } from "../src/core/missionWorktree.ts";
 import { runCommand } from "../src/core/shell.ts";
 import { WorktreeWorkers } from "../src/core/worktreeWorkers.ts";
 import { createOrchestrationRpcHandlers } from "../src/daemon/handlers/orchestrationRpcHandlers.ts";
@@ -33,6 +25,16 @@ import { createSubWorkerCowHandlers } from "../src/daemon/handlers/subWorkerCowH
 import type { IsolatedWorkerWorktreeView } from "../src/shared/v72SubWorkerCowIpc.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 import { waitFor } from "./helpers/waitFor.ts";
+import {
+  approveAndMerge,
+  commitAll,
+  git,
+  hookedGit,
+  makeRig,
+  onWindows,
+  removeRigs,
+  tempDirs,
+} from "./helpers/workerCopyRig.ts";
 import { RPC_CTX, startWorkflowDaemon } from "./helpers/workflowDaemonRig.ts";
 
 /**
@@ -40,95 +42,7 @@ import { RPC_CTX, startWorkflowDaemon } from "./helpers/workflowDaemonRig.ts";
  * refused, and what may delete the copy. Real git throughout, no model and no sandbox.
  */
 
-const tempDirs: string[] = [];
-const onWindows = process.platform === "win32";
-
-afterEach(async () => {
-  for (const dir of tempDirs.splice(0)) {
-    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
-  }
-});
-
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync("git", ["-c", "core.quotePath=false", ...args], {
-    cwd,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  }).trimEnd();
-}
-
-function commitAll(cwd: string, message: string): string {
-  git(cwd, "add", "-A");
-  git(cwd, "commit", "-qm", message);
-  return git(cwd, "rev-parse", "HEAD");
-}
-
-interface Rig {
-  repo: string;
-  copies: string;
-  manager(gitExec?: GitExecRunner): MissionWorktreeManager;
-}
-
-async function makeRig(): Promise<Rig> {
-  const root = await mkdtemp(join(tmpdir(), "astra-worker-copy-"));
-  tempDirs.push(root);
-  const repo = join(root, "repo");
-  const copies = join(root, "copies");
-  mkdirSync(repo);
-  mkdirSync(copies);
-  git(repo, "init", "-q", "-b", "main");
-  git(repo, "config", "user.name", "Owner");
-  git(repo, "config", "user.email", "owner@local");
-  git(repo, "config", "core.autocrlf", "false");
-  writeFileSync(join(repo, "app.txt"), "hello v1\n");
-  writeFileSync(join(repo, "old.txt"), "old\n");
-  writeFileSync(join(repo, ".gitignore"), "out/\n");
-  commitAll(repo, "first");
-  return {
-    repo,
-    copies,
-    manager: (gitExec) =>
-      new MissionWorktreeManager({
-        runtimeDir: copies,
-        homeDir: root,
-        ...(gitExec ? { gitExec } : {}),
-      }),
-  };
-}
-
-/** Runs git as the manager would, calling `hook` before and after each command. */
-function hookedGit(
-  hook: (stage: "before" | "after", args: readonly string[], cwd: string) => Promise<void> | void,
-): GitExecRunner {
-  return async (args, options) => {
-    await hook("before", args, options.cwd);
-    let stdout: string;
-    try {
-      stdout = execFileSync("git", ["-c", "core.quotePath=false", ...args], {
-        cwd: options.cwd,
-        encoding: "utf8",
-        env: { ...process.env, ...options.env },
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } finally {
-      await hook("after", args, options.cwd);
-    }
-    return { stdout, stderr: "" };
-  };
-}
-
-async function approveAndMerge(
-  manager: MissionWorktreeManager,
-  id: string,
-  request: WorktreeMergeRequest = {},
-): Promise<WorktreeMergeResult> {
-  const approvalToken = await manager.issuePcOnlyMergeApproval(id, { channel: "pc_local_console" });
-  return manager.mergeWorktreeIntoBase(id, {
-    approvalToken,
-    channel: "pc_local_console",
-    ...request,
-  });
-}
+afterEach(removeRigs);
 
 describe("what a merge of a worker's copy brings in", () => {
   it("merges exactly the files that were shown, whatever their names and kinds", async () => {
