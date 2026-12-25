@@ -4,13 +4,15 @@ import {
   isActiveMemory,
   isHeldForReview,
 } from "../memory.ts";
-import { isAboutAnother, type OwnerMessage } from "../memory/noteStanding.ts";
+import { isAboutAnother, type NewNote, type Standing, standingOf } from "../memory/noteStanding.ts";
 import {
+  ownerReferencesOldNoteCrossScript,
   provenanceMark,
   sharedWordShare,
   SIMILAR_MEANING,
   SIMILAR_SHARE,
 } from "../memoryProvenance.ts";
+import { mayDisagree } from "../polarity.ts";
 import { cutWhole, oneLine } from "../turnBudget.ts";
 import { PLACEHOLDER_REPLACES, SINGLE_FACT_KINDS } from "./constants.ts";
 import type { ToolHost } from "./types.ts";
@@ -76,16 +78,72 @@ export function shownId(id: string): string {
   return cutWhole(oneLine(id).replace(/"/g, "'"), 41, "…");
 }
 
+/** How much two notes must share for one to correct the other. */
+const RELATED_SHARE = 0.45;
+/** A correction is held against this many notes at most. */
+export const MAY_CORRECT = 3;
+
+/** An older note that a new one may correct, and what speaks for it. */
+export interface OldNote {
+  memory: Memory;
+  standing: Exclude<Standing, "both">;
+  /** One denies what the other says. */
+  disagrees: boolean;
+  /** He names in one script what the older note says in another. */
+  crossRef: boolean;
+  sharesWords: boolean;
+}
+
+/**
+ * The older notes that `note` may correct, the likeliest first: the one that has what he says
+ * was wrong, those closest in meaning, then those that share its words. A note that stays true
+ * beside the new one is none of them.
+ */
+export function notesItMayCorrect(
+  host: ToolHost,
+  kind: Memory["kind"],
+  closest: readonly { memory: Memory }[],
+  note: NewNote,
+  ownerMessages: readonly string[],
+): OldNote[] {
+  const { text, addressTerms } = note;
+  const near = closest.map(({ memory }) => memory).filter((memory) => memory.kind === kind);
+  const nearIds = new Set(near.map(({ id }) => id));
+  const others = host.memory
+    .all()
+    .filter(
+      (m) => m.kind === kind && isActiveMemory(m) && !isHeldForReview(m) && !nearIds.has(m.id),
+    );
+  const denied: OldNote[] = [];
+  const found: OldNote[] = [];
+  for (const memory of [...near, ...others]) {
+    const standing = standingOf(memory.text, note);
+    if (standing === "both") continue;
+    const old: OldNote = {
+      memory,
+      standing,
+      disagrees: mayDisagree(text, memory.text),
+      crossRef: ownerReferencesOldNoteCrossScript(memory.text, text, ownerMessages, addressTerms),
+      sharesWords:
+        standing !== "open" || sharedWordShare(memory.text, text, addressTerms) >= RELATED_SHARE,
+    };
+    const isRelated = old.disagrees || old.crossRef || old.sharesWords;
+    if (standing === "denied") denied.push(old);
+    else if (isRelated || nearIds.has(memory.id)) found.push(old);
+    // He may name the wrong one himself, and it can be any of them.
+    if (note.denied.length === 0 && isRelated && found.length >= MAY_CORRECT) break;
+  }
+  return [...denied, ...found];
+}
+
 export function nearNote(
   host: ToolHost,
   input: { kind: Memory["kind"]; text: string },
   closest: { memory: Memory; score: number } | null,
-  addressTerms: readonly string[],
-  said: OwnerMessage,
+  note: NewNote,
 ): Memory | null {
   // Asking whether Jo's news corrects a note about him invites the wrong answer.
-  const aboutAnother = (m: Memory): boolean =>
-    isAboutAnother(m.text, input.text, addressTerms, said);
+  const aboutAnother = (m: Memory): boolean => isAboutAnother(m.text, note);
   const usableSameKind = (m: Memory): boolean =>
     m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m) && !aboutAnother(m);
   if (closest && closest.score >= SIMILAR_MEANING) {
@@ -96,7 +154,7 @@ export function nearNote(
   let bestShare = SIMILAR_SHARE;
   for (const m of host.memory.all()) {
     if (!usableSameKind(m)) continue;
-    const share = sharedWordShare(m.text, input.text, addressTerms);
+    const share = sharedWordShare(m.text, input.text, note.addressTerms);
     if (share >= bestShare) {
       best = m;
       bestShare = share;
@@ -107,7 +165,7 @@ export function nearNote(
   for (const m of host.memory.all()) {
     if (m.kind === input.kind || !SINGLE_FACT_KINDS.has(m.kind)) continue;
     if (!isActiveMemory(m) || isHeldForReview(m) || aboutAnother(m)) continue;
-    const share = sharedWordShare(m.text, input.text, addressTerms);
+    const share = sharedWordShare(m.text, input.text, note.addressTerms);
     if (share >= bestShare) {
       best = m;
       bestShare = share;
