@@ -119,18 +119,27 @@ export function straightApostrophes(text: string): string {
 
 const UNSEEN_TRUTH_RE = /[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF\u00AD]/g;
 const FULLWIDTH_ALNUM_RE = /[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/g;
+/**
+ * How much of a run of blanks within a line the checks read: more than any of their patterns
+ * looks across (120 characters), so that a longer run says nothing else to them. Read whole, a
+ * run costs its square, and a small model that repeats one stopped her for seconds.
+ */
+const BLANKS_READ = 128;
+const LONG_BLANK_RUN_RE = new RegExp(String.raw`[^\S\r\n]{${BLANKS_READ + 1},}`, "g");
 
 /**
  * Strips zero-width/unseen format characters and normalizes fullwidth Latin/digits + smart
  * apostrophes so obfuscated text cannot evade truth checks, while preserving CJK clause
- * punctuation (`，`, `。`, `、`, `！`, `？`, `；`) intact for `splitAssertionClauses`.
+ * punctuation (`，`, `。`, `、`, `！`, `？`, `；`) intact for `splitAssertionClauses`. For the
+ * checks only: what is shown keeps every blank it has.
  */
 export function normalizeTextForTruthChecks(text: string): string {
   return straightApostrophes(
     text
       .replace(UNSEEN_TRUTH_RE, "")
       .replace(FULLWIDTH_ALNUM_RE, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-      .replace(/\u3000/g, " "),
+      .replace(/\u3000/g, " ")
+      .replace(LONG_BLANK_RUN_RE, " ".repeat(BLANKS_READ)),
   );
 }
 
