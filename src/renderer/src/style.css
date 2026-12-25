@@ -211,6 +211,13 @@ body[data-mood="sad"] {
   animation: bob 3.2s ease-in-out infinite;
 }
 
+/* The window is hidden or minimised, though the page itself still counts as visible. */
+.is-out-of-sight *,
+.is-out-of-sight *::before,
+.is-out-of-sight *::after {
+  animation-play-state: paused !important;
+}
+
 .stand-in-body span {
   width: 14px;
   height: 22px;

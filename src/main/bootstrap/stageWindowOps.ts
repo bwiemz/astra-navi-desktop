@@ -500,16 +500,17 @@ export function attachStageWindowAuxEvents(
     event.preventDefault();
     window.hide();
   });
-  window.on("hide", () => {
+  // Her page is not told of these by the browser (it is not throttled in the background, so it
+  // always counts as visible): it stops drawing, and starts again, when it hears it from here.
+  const seenChanged = (): void => {
     ctx.syncMainWebcamStatus();
     ctx.syncDesktopCursorGazeTimer();
     ctx.sendPresence();
-  });
-  window.on("show", () => {
-    ctx.syncMainWebcamStatus();
-    ctx.syncDesktopCursorGazeTimer();
-    ctx.sendPresence();
-  });
+  };
+  window.on("hide", seenChanged);
+  window.on("show", seenChanged);
+  window.on("minimize", seenChanged);
+  window.on("restore", seenChanged);
   window.on("will-move", () => {
     // Only a move by the user, and only on Windows and macOS (KWin reports a drag itself; X11
     // has no such event). He took hold of her mid-visit: with perching off, she stays put.
@@ -517,12 +518,6 @@ export function attachStageWindowAuxEvents(
     if (!perch?.isVisiting()) return;
     if (!perch.getStatus().enabled) perch.noteSavedPosition(window.getBounds());
     ctx.getWorkPresence()?.onPause();
-  });
-  window.on("minimize", () => {
-    ctx.syncDesktopCursorGazeTimer();
-  });
-  window.on("restore", () => {
-    ctx.syncDesktopCursorGazeTimer();
   });
   window.on("closed", () => {
     ctx.onMainWindowClosed(window);

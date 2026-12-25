@@ -1233,6 +1233,7 @@ function onPresence(presence: Presence): void {
   stageVisible = presence.visible;
   webcamPausedReason = presence.webcamPausedReason ?? null;
   stage?.setVisible(presence.visible);
+  document.body.classList.toggle("is-out-of-sight", !presence.visible);
   stage?.setAsleep(presence.asleep || quietMode);
   asleep = presence.asleep;
   asleepFor = presence.asleep ? (presence.asleepFor ?? null) : null;
