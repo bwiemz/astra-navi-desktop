@@ -477,6 +477,29 @@ describe("the iPhone and iPad app", () => {
     expect(home).toMatch(/if isOwner \{\s*lockProblem = ""\s*isUnlocked = true/);
   });
 
+  it("closes what is open when it locks, and pairs or replaces a PC only when it is open", async () => {
+    const home = await app("AstraStationApp.swift");
+    const body = (name: string): string =>
+      new RegExp(`private func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(home)?.[0] ?? "";
+    for (const part of [
+      "nextSheet = nil",
+      "sheet = nil",
+      "pairing.question = nil",
+      "isUnlocked = false",
+    ]) {
+      expect(body("lock"), part).toContain(part);
+    }
+    // iOS draws an alert over the lock and over the cover for the app switcher.
+    expect(home).toContain("private var isOpen: Bool { isUnlocked || !isPaired }");
+    expect(home).toContain("private var mayAsk: Bool { isOpen && currentPhase == .active }");
+    expect(home).toContain("get: { mayAsk && outboxRefusals != nil }");
+    expect(home.match(/isActive: mayAsk\b/g)).toHaveLength(2);
+    expect(home.match(/\.alert\(/g)).toHaveLength(1);
+    for (const name of ["pair", "forgetThisPC"]) {
+      expect(body(name), name).toMatch(/\{\s*guard isOpen else \{ return \}/);
+    }
+  });
+
   it("tells the PC home or away and nothing of a Wi-Fi, and says so at the switch", async () => {
     const [client, reporter, settings, view, readme, privacy] = await Promise.all([
       core("PresenceClient.swift"),

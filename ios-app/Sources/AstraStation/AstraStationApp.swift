@@ -100,13 +100,20 @@ struct StationHomeView: View {
 
     private var isPaired: Bool { pairedURL != nil }
 
+    /// A paired app is open to its owner only: until then nothing is paired, replaced or forgotten.
+    private var isOpen: Bool { isUnlocked || !isPaired }
+
+    /// iOS draws an alert over everything, the lock and the cover for the app switcher too. So
+    /// one is up only while the owner is in front of the open app, and waits otherwise.
+    private var mayAsk: Bool { isOpen && currentPhase == .active }
+
     var body: some View {
         content
             .overlay { appSwitcherCover }
             .modifier(
                 PairingQuestionAlert(
                     pairing: pairing,
-                    isActive: sheet == nil && nextSheet == nil,
+                    isActive: mayAsk && sheet == nil && nextSheet == nil,
                     pairedAddress: isPaired ? stationUrlString : "",
                     pairedPinHex: stationCertSha256,
                     onConfirm: { question in pair(question) }
@@ -115,8 +122,9 @@ struct StationHomeView: View {
             .alert(
                 "Outbox",
                 isPresented: Binding(
-                    get: { outboxRefusals != nil },
-                    set: { shown in if !shown { outboxRefusals = nil } }
+                    get: { mayAsk && outboxRefusals != nil },
+                    // Taken away by the lock it is not read yet: it comes back with the unlocking.
+                    set: { shown in if !shown, mayAsk { outboxRefusals = nil } }
                 )
             ) {
                 Button("OK", role: .cancel) {}
@@ -261,7 +269,7 @@ struct StationHomeView: View {
                 .modifier(
                     PairingQuestionAlert(
                         pairing: pairing,
-                        isActive: true,
+                        isActive: mayAsk,
                         pairedAddress: isPaired ? stationUrlString : "",
                         pairedPinHex: stationCertSha256,
                         onConfirm: { question in pair(question) }
@@ -348,6 +356,7 @@ struct StationHomeView: View {
     // MARK: - pairing and unpairing
 
     private func pair(_ question: StationPairingModel.Question) {
+        guard isOpen else { return }
         let isAnother = StationPin(question.pinHex) != StationPin(stationCertSha256)
         // He switched "home and away" on for the PC of before: the next one is told nothing
         // unless he does so again.
@@ -390,6 +399,7 @@ struct StationHomeView: View {
     }
 
     private func forgetThisPC() {
+        guard isOpen else { return }
         nextSheet = nil
         sheet = nil
         Task { @MainActor in
@@ -580,9 +590,7 @@ struct StationHomeView: View {
             if leftAt == nil { leftAt = Date() }
         case .active:
             if let left = leftAt, isPaired, isUnlocked, Date().timeIntervalSince(left) > Self.locksAfter {
-                nextSheet = nil
-                sheet = nil
-                isUnlocked = false
+                lock()
             }
             leftAt = nil
             page.cameToFront()
@@ -592,6 +600,14 @@ struct StationHomeView: View {
             break
         }
         syncLiveActivity()
+    }
+
+    /// Whatever was open over the page closes, and what was asked is asked no more.
+    private func lock() {
+        nextSheet = nil
+        sheet = nil
+        pairing.question = nil
+        isUnlocked = false
     }
 
     private func countWaiting() {
