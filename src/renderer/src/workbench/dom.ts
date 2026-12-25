@@ -106,6 +106,11 @@ export function setChildren(parent: HTMLElement, next: readonly HTMLElement[]): 
   }
 }
 
+/** Leaves the words alone when they are the same: what he selected in them stays selected. */
+export function setText(node: HTMLElement, text: string): void {
+  if (node.textContent !== text) node.textContent = text;
+}
+
 /** Parts in which he is at work: writing, or about to answer "Forget it?". What draws each anew. */
 const drawnBy = new WeakMap<HTMLElement, () => void>();
 

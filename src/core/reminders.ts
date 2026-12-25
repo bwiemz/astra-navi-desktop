@@ -205,6 +205,7 @@ export class ReminderStore {
   private readonly nowMs: () => number;
   /** Saves one payload; by default the file, sealed or plain. */
   private readonly write: (payload: string) => Promise<void>;
+  private readonly onChange: () => void;
   private reminders: Reminder[] = [];
   private dailyTimes = new Map<string, string>();
   private timer: NodeJS.Timeout | null = null;
@@ -226,6 +227,8 @@ export class ReminderStore {
       now?: () => number;
       /** The save seam, for tests; nothing in src passes it. */
       write?: (payload: string) => Promise<void>;
+      /** The list is another one now: one was set, moved, deleted or said. */
+      onChange?: () => void;
       /** Bounded backoff schedule for retrying transient startup lock errors. */
       loadRetryDelaysMs?: readonly number[];
     } = {},
@@ -236,6 +239,7 @@ export class ReminderStore {
     // Read Date.now at each call, not once here, so a clock faked after construction still counts.
     this.nowMs = options.now ?? (() => Date.now());
     this.write = options.write ?? ((payload) => this.writeFile(payload));
+    this.onChange = options.onChange ?? (() => undefined);
     this.loadRetryDelaysMs = options.loadRetryDelaysMs ?? LOAD_RETRY_DELAYS_MS;
   }
 
@@ -568,8 +572,12 @@ export class ReminderStore {
       null,
       2,
     );
-    this.writeChain = this.writeChain.catch(() => undefined).then(() => this.write(payload));
-    return this.writeChain;
+    const saved = this.writeChain.catch(() => undefined).then(() => this.write(payload));
+    this.writeChain = saved;
+    // Also when it could not be saved: one that is due is gone all the same, and a change that
+    // was taken back may have been seen in between.
+    void saved.then(this.onChange, this.onChange);
+    return saved;
   }
 
   private async writeFile(payload: string): Promise<void> {

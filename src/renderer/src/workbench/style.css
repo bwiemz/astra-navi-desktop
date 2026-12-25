@@ -28,6 +28,8 @@ body {
   font-size: var(--t-body);
   font-weight: var(--w-body);
   line-height: var(--lh-body);
+  /* An address or a name without a break goes on in the next line, never out of its card. */
+  overflow-wrap: anywhere;
 }
 h1,
 h2,
@@ -41,6 +43,9 @@ pre {
   margin: 0;
   padding: 0;
 }
+pre {
+  white-space: pre-wrap;
+}
 ul,
 ol {
   list-style: none;
@@ -51,14 +56,6 @@ h3 {
   font-weight: var(--w-title);
   line-height: var(--lh-tight);
   text-wrap: balance;
-}
-h1,
-h2,
-h3,
-p,
-li,
-dd {
-  overflow-wrap: anywhere;
 }
 strong,
 b {
@@ -143,6 +140,8 @@ button {
   font-size: var(--t-small);
   font-weight: var(--w-strong);
   line-height: 1.25rem;
+  /* Its words stay whole while there is room for them: it is not squeezed by what stands beside. */
+  overflow-wrap: break-word;
   text-align: center;
   cursor: pointer;
   transition: background var(--fast);

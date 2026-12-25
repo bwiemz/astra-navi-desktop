@@ -250,6 +250,6 @@ export interface WorkbenchBridge {
   onSelectTab(cb: (tab: WorkbenchTab) => void): () => void;
   /** Her repair log changed: the Repair log card reads it again. Carries nothing. */
   onRepairsChanged(cb: () => void): () => void;
-  /** A task or a question changed: the page reads them again. Carries nothing. */
+  /** A task, a question, a reminder or a watch changed: the page reads again. Carries nothing. */
   onWorkChanged(cb: () => void): () => void;
 }

@@ -241,6 +241,12 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
     },
   });
 
+  /** Her tasks, questions, reminders or watches changed: a window that shows them reads again. */
+  const workChanged = (): void => {
+    uiBridge.onWorkChanged?.();
+    deps.getIpcServer()?.broadcastEvent("work:changed", {});
+  };
+
   // Her lists are sealed like the rest of her (see sealedFile.ts).
   const encryptedStore = deps.getEncryptedStore();
   const sealedWith = encryptedStore ? { encryptedStore } : {};
@@ -259,7 +265,10 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
     uiBridge.onStageReaction?.("reminder-fired", reminder.text);
     void deps.getReach()?.remindPhone(reminder.text);
   };
-  const reminders = new ReminderStore(remindersFile(dataPath), onReminder, sealedWith);
+  const reminders = new ReminderStore(remindersFile(dataPath), onReminder, {
+    ...sealedWith,
+    onChange: workChanged,
+  });
 
   const shmemPlane =
     deps.getPlatformAdapter()?.nativeSubstrate?.controlPlane?.() ?? new ShmemControlPlane();
@@ -348,6 +357,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       sequenceGuard: deps.getSequenceGuard(),
     }),
     blockCriticalOnBackground: true,
+    onChange: workChanged,
     userAddress: () => config.value.character.userAddress,
     read: (check, signal) =>
       orderReader({ workspace, fleet: deps.getFleet() ?? undefined })(check, signal),
@@ -433,10 +443,6 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
   );
   void missions.restorePersistedWorktrees().catch(() => undefined);
 
-  const workChanged = (): void => {
-    uiBridge.onWorkChanged?.();
-    deps.getIpcServer()?.broadcastEvent("work:changed", {});
-  };
   const approvalDesk = new ApprovalDesk({
     showAtPc: async (card, sensitive, signal) => {
       workChanged();
