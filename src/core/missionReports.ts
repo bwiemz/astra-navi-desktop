@@ -1,8 +1,9 @@
 import { scrubCredentialTokens } from "./credentialScrub.ts";
 import { splitRawLines, stripEol } from "./editableText.ts";
+import { wordsIn } from "./missionPaths.ts";
 import { describeSpans, NUMBER_SOURCE, QUOTED, readCount, readLineScope, spansInclude, TAKEN } from "./missionLineRefs.ts";
 import type { ReportLineKind, ReportLineSelection } from "./missionSurgicalEdits.ts";
-import { findSettings, isIndex, plainKey, readSettings, settingName, settingsFormat, settingsInside, type Setting } from "./settingsText.ts";
+import { findSettings, isIndex, isMarkdown, plainKey, readSettings, settingName, settingsFormat, settingsInside, type Setting } from "./settingsText.ts";
 
 /**
  * Reports a mission writes from a file (`src/core/missionReports.ts`): what the goal asks for, and
@@ -188,7 +189,7 @@ function lookUp(settings: readonly Setting[], wanted: string): { readonly found:
   }
   // "the app version": when nothing in the file is called "app", the top-level version is meant.
   for (const name of names) {
-    const words = name.split(/\s+/);
+    const words = wordsIn(name);
     if (words.length < 2) continue;
     const groups = new Set(settings.flatMap((s) => s.path.slice(0, -1).map(plainKey)));
     if (words.slice(0, -1).some((w) => groups.has(plainKey(w)))) continue;
@@ -301,7 +302,7 @@ function safeLines(lines: readonly string[]): string[] {
     for (const breaks of COLUMN_BREAKS) {
       const names = columnsOf(line, breaks).map(([start, end]) => line.slice(start, end).trim().replace(/^"|"$/g, ""));
       const secret = names.flatMap((name, i) => (ALWAYS_SECRET_RE.test(name) ? [i] : []));
-      if (names.length < 2 || secret.length === 0 || names.some((name) => name.split(/\s+/).length > 3)) continue;
+      if (names.length < 2 || secret.length === 0 || names.some((name) => wordsIn(name).length > 3)) continue;
       table = { breaks, count: names.length, secret };
       return line;
     }
@@ -366,7 +367,7 @@ export function extractValuesFromSourceText(
   const keys = (extractKeys ?? []).map((k) => k.trim()).filter(Boolean);
   const structured = format !== "text" && format !== "code";
   const settings = keys.length > 0 || structured ? readSettings(sourceText, sourcePath) : [];
-  const asReport = GENERATED_REPORT_NAME_RE.test(destPath) || /\.md$/i.test(destPath);
+  const asReport = GENERATED_REPORT_NAME_RE.test(destPath) || isMarkdown(destPath);
   const heading = asReport ? [`# Report: ${destPath}`, "", `Source: ${sourcePath}`, ""] : [];
   const notes: string[] = [];
 

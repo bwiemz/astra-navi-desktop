@@ -309,6 +309,9 @@ function readWith(text: string, syntax: Syntax): CodeValues {
 
 type Written = { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string };
 
+/** A text as it stands between these quotes. */
+export const escapeQuote = (value: string, quote: string): string => value.replace(/\\/g, "\\\\").replaceAll(quote, `\\${quote}`);
+
 /** How a value is written in one of these languages. A text stays in its quotes. */
 export function writeCodeValue(setting: Setting, value: string): Written {
   const { quote, family } = setting;
@@ -322,7 +325,7 @@ export function writeCodeValue(setting: Setting, value: string): Written {
     return value.includes("'") ? { ok: false, error: `I can't write a ' inside the quotes there.` } : { ok: true, text: `'${value}'` };
   }
   if (quote) {
-    const escaped = value.replace(/\\/g, "\\\\").replaceAll(quote, `\\${quote}`);
+    const escaped = escapeQuote(value, quote);
     return { ok: true, text: `${quote}${quote === "`" ? escaped.replaceAll("${", "\\${") : escaped}${quote}` };
   }
   if (family === "batch") return /[&|<>^%"\r\n]/.test(value) ? refused : { ok: true, text: value };

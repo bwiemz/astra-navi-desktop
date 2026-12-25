@@ -70,23 +70,23 @@ const WINDOWS_DRIVE_PATH_RE = /(?:^|[\s"'`(])([A-Za-z]:[\\/][^\s"'`),;!?]+)/;
 const UNC_PATH_RE = /(?:^|[\s"'`(])(\\\\[a-zA-Z0-9_.-]+\\[^\s"'`),;!?]+)/;
 
 export function stripWrappingQuotes(raw: string): string {
-  let s = raw.trim();
-  if (s.length >= 2) {
-    const first = s[0];
-    const last = s[s.length - 1];
-    if ((first === '"' && last === '"') || (first === "'" && last === "'") || (first === "`" && last === "`")) {
-      s = s.slice(1, -1);
-    }
-  }
-  return s;
+  const s = raw.trim();
+  return s.length >= 2 && /["'`]/.test(s[0] ?? "") && s.endsWith(s[0] ?? "") ? s.slice(1, -1) : s;
 }
+
+export const wordsIn = (text: string): string[] => text.split(/\s+/).filter(Boolean);
+/** Line breaks and runs of blanks become one blank. */
+export const onOneLine = (text: string): string => text.replace(/\s+/g, " ");
+
+/** A path with "/" between its names and no "./" before it. */
+export const withSlashes = (raw: string): string => raw.replace(/\\/g, "/").replace(/^\.\//, "");
 
 export function sanitizeRelativeWorkspacePath(raw: string): string | null {
   const trimmed = raw.trim().replace(/^["'`]+/, "").replace(/(?<!["'`])["'`]+$/, "");
   if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("\\") || /^[a-zA-Z]:/.test(trimmed)) {
     return null;
   }
-  const norm = normalize(trimmed).replace(/\\/g, "/").replace(/^\.\//, "");
+  const norm = withSlashes(normalize(trimmed));
   if (!norm || norm === "." || norm === ".." || norm.startsWith("../") || norm.includes("/../")) {
     return null;
   }
@@ -110,14 +110,12 @@ export function normalizePathForMatch(rawPath: string, workspaceRoot?: string): 
   readonly rel: string;
   readonly base: string;
 } {
-  let normalized = rawPath.trim().replace(/\\/g, "/");
+  let normalized = withSlashes(rawPath.trim());
   if (workspaceRoot && isAbsolute(normalized)) {
-    const rel = relative(resolve(workspaceRoot), resolve(normalized)).replace(/\\/g, "/");
-    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) {
-      normalized = rel;
-    }
+    const rel = withSlashes(relative(resolve(workspaceRoot), resolve(normalized)));
+    if (rel && !rel.startsWith("..") && !isAbsolute(rel)) normalized = rel;
   }
-  normalized = normalized.replace(/^\.\//, "").toLowerCase();
+  normalized = withSlashes(normalized).toLowerCase();
   return { rel: normalized, base: basename(normalized) };
 }
 
@@ -128,7 +126,7 @@ export function stripTrailingSlashes(raw: string): string {
 }
 
 /** A path as it is compared: with "/", without "./" before it or a slash behind it, in lower case. */
-export const plainPath = (raw: string): string => stripTrailingSlashes(raw.trim().replace(/\\/g, "/").replace(/^\.\//, "")).toLowerCase();
+export const plainPath = (raw: string): string => stripTrailingSlashes(withSlashes(raw.trim())).toLowerCase();
 
 export const escapeRegExp = (raw: string): string => raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 

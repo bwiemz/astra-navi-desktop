@@ -1,5 +1,6 @@
-import { readCodeValues, writeCodeValue, type CodeFamily } from "./codeSettings.ts";
+import { escapeQuote, readCodeValues, writeCodeValue, type CodeFamily } from "./codeSettings.ts";
 import { lineEnding, splitRawLines } from "./editableText.ts";
+import { withSlashes } from "./missionPaths.ts";
 
 /**
  * Settings in a text file (`src/core/settingsText.ts`): every `key = value` a file holds, with its
@@ -7,7 +8,7 @@ import { lineEnding, splitRawLines } from "./editableText.ts";
  * a report from here and sets values here, so both agree on what a key is.
  */
 
-export type SettingsFormat = "json" | "yaml" | "toml" | "env" | "ini" | "code" | "text";
+type SettingsFormat = "json" | "yaml" | "toml" | "env" | "ini" | "code" | "text";
 
 export interface Setting {
   /** Section or parent keys first, the key itself last. Items of a list appear as "[0]". */
@@ -38,7 +39,7 @@ const FORMAT_BY_EXTENSION: Readonly<Record<string, SettingsFormat>> = {
 };
 
 export function settingsFormat(fileName: string): SettingsFormat {
-  const base = (fileName.replace(/\\/g, "/").split("/").pop() ?? "").toLowerCase();
+  const base = (withSlashes(fileName).split("/").pop() ?? "").toLowerCase();
   if (base === ".env" || base.startsWith(".env.")) return "env";
   const ext = base.includes(".") ? (base.split(".").pop() ?? "") : "";
   return FORMAT_BY_EXTENSION[ext] ?? (ext ? "code" : "text");
@@ -321,6 +322,8 @@ function readYamlSettings(text: string): Setting[] {
   });
 }
 
+export const isMarkdown = (fileName: string): boolean => /\.md$/i.test(fileName);
+
 export function readSettings(text: string, fileName: string): readonly Setting[] {
   const format = settingsFormat(fileName);
   if (format === "code") return readCodeValues(text, fileName).settings;
@@ -328,7 +331,7 @@ export function readSettings(text: string, fileName: string): readonly Setting[]
   if (format === "json") return readJsonSettings(text) ?? readCodeValues(text, fileName).settings;
   if (format === "yaml") return readYamlSettings(text);
   // The first heading of a Markdown file is its title.
-  return readLineSettings(text, format, /\.md$/i.test(fileName));
+  return readLineSettings(text, format, isMarkdown(fileName));
 }
 
 /** Case, spaces, "_", "-", "." and a "$" in front make no difference to what a key is called. */
@@ -352,7 +355,7 @@ export function settingName(setting: Setting): string {
   return setting.path.reduce((all, seg) => (isIndex(seg) || !all ? `${all}${seg}` : `${all}.${seg}`), "");
 }
 
-export interface SettingLookup {
+interface SettingLookup {
   /** The settings that carry the wanted name, those nearest the top of the file's structure only. */
   readonly found: readonly Setting[];
   /** Found under a plural ("names"): every one of them is wanted. */
@@ -408,6 +411,8 @@ const NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const WORD_LITERAL_RE = /^(?:true|false|null)$/;
 /** "007" and "+49123" are read as other numbers, or not at all. */
 const NOT_AS_WRITTEN_RE = /^(?:\+[\d.]|-?0\d)[\d.eE+-]*$/;
+/** Older YAML readers take these for true and false: "country: NO" is false to them. */
+const YAML_SWITCH_RE = /^(?:y|yes|n|no|on|off)$/i;
 
 /**
  * The text that puts `value` where a setting's value stands, in that file's own way of writing it:
@@ -423,17 +428,18 @@ export function writeSettingValue(
   if (format === "code") return writeCodeValue(setting, value);
   if (format === "json") return { ok: true, text: quote === "" && literal ? value : JSON.stringify(value) };
   if (quote === '"') {
-    return { ok: true, text: `"${format === "ini" ? value : value.replace(/\\/g, "\\\\").replaceAll('"', '\\"')}"` };
+    return { ok: true, text: `"${format === "ini" ? value : escapeQuote(value, '"')}"` };
   }
   if (quote === "'") {
     if (!value.includes("'")) return { ok: true, text: `'${value}'` };
     return format === "yaml" ? { ok: true, text: `'${value.replaceAll("'", "''")}'` } : { ok: true, text: JSON.stringify(value) };
   }
+  const isSwitch = /^(?:true|false|null|~)?$/i.test(setting.value) || YAML_SWITCH_RE.test(setting.value);
   switch (format) {
     case "toml":
       return { ok: true, text: literal && value !== "null" ? value : JSON.stringify(value) };
     case "yaml":
-      return { ok: true, text: value === "" || /^(?!-\d+(?:\.\d+)?$)[\s\-?:,[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#|\s$/.test(value) || (NOT_AS_WRITTEN_RE.test(value) && !NOT_AS_WRITTEN_RE.test(setting.value)) ? JSON.stringify(value) : value };
+      return { ok: true, text: value === "" || /^(?!-\d+(?:\.\d+)?$)[\s\-?:,[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#|\s$/.test(value) || (NOT_AS_WRITTEN_RE.test(value) && !NOT_AS_WRITTEN_RE.test(setting.value)) || (YAML_SWITCH_RE.test(value) && !isSwitch) ? JSON.stringify(value) : value };
     case "env":
       return { ok: true, text: /[\s#"'$`]/.test(value) ? JSON.stringify(value) : value };
     default:

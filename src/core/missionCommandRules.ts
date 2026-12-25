@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import type { ConstraintCheckResult, MissionNegativeConstraints } from "./missionConstraints.ts";
-import { escapeRegExp, normalizePathForMatch, pathMatchesForbidden, plainPath, stripWrappingQuotes } from "./missionPaths.ts";
+import { escapeRegExp, normalizePathForMatch, onOneLine, pathMatchesForbidden, plainPath, stripWrappingQuotes, withSlashes, wordsIn } from "./missionPaths.ts";
 import { isReadOnlyCommand } from "./shell.ts";
 import { analyzeCommandSnapshotTargets } from "./shellSnapshotTargets.ts";
 
@@ -39,13 +39,13 @@ function packageManagerFlagTakesValue(manager: string, flag: string): boolean {
 }
 
 export function normalizeCommandToken(raw: string): string {
-  let cmd = stripWrappingQuotes(raw.trim()).replace(/\s+/g, " ").toLowerCase();
+  let cmd = onOneLine(stripWrappingQuotes(raw.trim())).toLowerCase();
   for (let pass = 0; pass < 8; pass += 1) {
     const before = cmd;
     cmd = cmd.replace(/^(?:[a-z_][a-z0-9_]*=\S+\s+)+/, "");
     const tokens = cmd.split(" ").filter(Boolean);
     if (tokens.length === 0) return "";
-    const exe = basename((tokens[0] ?? "").replace(/\\/g, "/")).replace(/\.(?:exe|cmd|bat)$/i, "");
+    const exe = basename(withSlashes(tokens[0] ?? "")).replace(/\.(?:exe|cmd|bat)$/i, "");
     tokens[0] = exe;
     if (
       exe === "env" || exe === "command" || exe === "exec" || exe === "nohup" ||
@@ -319,7 +319,7 @@ function isNetworkInvokingScriptCommand(normSubCmd: string): boolean {
   for (let i = 1; i < tokens.length; i += 1) {
     const rawTok = stripWrappingQuotes(tokens[i] ?? "");
     if (!rawTok || rawTok.startsWith("-")) continue;
-    const base = basename(rawTok.replace(/\\/g, "/"));
+    const base = basename(withSlashes(rawTok));
     if (!SCRIPT_EXT_RE.test(base)) continue;
     const stem = base.replace(SCRIPT_EXT_RE, "");
     if (NETWORK_SCRIPT_STEM_RE.test(stem)) return true;
@@ -498,8 +498,7 @@ function commandWideDeleteThreatensForbidden(
   }
   const rmMatch = /^(?:rm|unlink|rmdir|del|erase|rd|remove-item|shred|trash(?:-put)?|(?:npx\s+(?:-\S+\s+)*)?rimraf|git\s+rm(?!.*\s--cached\b))\s+(.+)$/i.exec(norm);
   if (!rmMatch?.[1]) return null;
-  const rawTokens = rmMatch[1]
-    .split(/\s+/)
+  const rawTokens = wordsIn(rmMatch[1])
     .map((t) => stripWrappingQuotes(t).trim())
     .filter((t) => t.length > 0 && t !== "--" && !t.startsWith("-") && !/^\/[sqf]$/i.test(t));
   // "Do not delete files" names no file, so it holds for each one but those the goal wants gone.
