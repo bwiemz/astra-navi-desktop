@@ -45,6 +45,7 @@ import {
   LlamaRpcTunnelManager,
 } from "../../core/llamaRpcTunnel.ts";
 import {
+  DEFAULT_PARALLEL_SLOTS,
   extractExtendedManagedLlamaConfig,
   ManagedLlamaServerBackend,
   resolveManagedLlamaAutoConfig,
@@ -98,6 +99,7 @@ import {
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { createBuiltInEngineHold } from "./builtInEngineHold.ts";
 import { buildCloudCascadeRpcHandlers } from "./cloudCascadeRpc.ts";
+import { createFasterReplies } from "./fasterReplies.ts";
 import { isValidProviderKind } from "./providerChoices.ts";
 
 /** Whether her notes are found by meaning (the recall model) or by their words only. */
@@ -128,6 +130,8 @@ export interface CloudCascadeHandlerDeps {
   getCloudProfileCard: () => CloudProfileCardStore | null;
   getCustomBrainManager: () => CustomBrainModelManager | null;
   getResourceGovernor: () => ResourceGovernor | null;
+  /** Resolves once the card and the memory were read, or after a short wait. */
+  waitForHardwareProfile?: () => Promise<void>;
   getGameWatch: () => GameWatch | null;
   getRecall: () => Recall | null;
   getMcpHub: () => McpHub | null;
@@ -299,6 +303,7 @@ export function createCloudCascadeHandlers(
   function managedServerChoice(cfg: Config): {
     useManaged: boolean;
     binaryPath: string | null;
+    modelPath: string | null;
   } {
     const managedCfg = cfg.inference.managedLlamaServer;
     const activeBrainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
@@ -317,8 +322,24 @@ export function createCloudCascadeHandlers(
     return {
       useManaged: autoDecision.useManagedLlama && autoDecision.resolvedModelPath !== null,
       binaryPath,
+      modelPath: autoDecision.resolvedModelPath,
     };
   }
+
+  const fasterReplies = createFasterReplies({
+    config: deps.config,
+    dataPath: deps.dataPath,
+    fetchImpl: deps.fetchImpl,
+    serverChoice: managedServerChoice,
+    getServer: () => managedLlamaServer,
+    isStandInActive: () => engineHold.held(),
+    isTurnActive: () => deps.getBrain()?.isTurnActive() === true,
+    isOffline: () => deps.getOfflineCoordinator()?.isOffline() === true,
+    totalVramBytes: async () => {
+      await deps.waitForHardwareProfile?.();
+      return deps.getResourceGovernor()?.getSnapshot().totalVramBytes || null;
+    },
+  });
 
   function registerProvidersFromConfig(cfg: Config): void {
     const modelRouter = deps.getModelRouter();
@@ -379,7 +400,7 @@ export function createCloudCascadeHandlers(
               speculativeMode: cur?.speculativeMode ?? "auto",
               modelsDir: modelsDir(deps.dataPath),
               cpuMoeLayers: cur?.cpuMoeLayers ?? null,
-              parallelSlots: cur?.parallelSlots ?? 2,
+              parallelSlots: cur?.parallelSlots ?? DEFAULT_PARALLEL_SLOTS,
               ...(deps.config.value.inference.executionEngineProfile
                 ? { executionEngineProfile: deps.config.value.inference.executionEngineProfile }
                 : {}),
@@ -1134,6 +1155,7 @@ export function createCloudCascadeHandlers(
       allowRecallModelDownload,
       helperModelStatus,
       allowHelperModelDownload,
+      fasterReplies,
       setForcedOffline,
       runHybrid,
     });
@@ -1147,6 +1169,7 @@ export function createCloudCascadeHandlers(
 
   async function disposeManagedLlamaServer(): Promise<void> {
     engineHold.stopUnloadWait();
+    await fasterReplies.dispose();
     await managedLlamaServer?.dispose().catch(() => undefined);
     managedLlamaServer = null;
     distributedFabric = null;

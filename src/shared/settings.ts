@@ -33,6 +33,7 @@ import type { VocabularyCandidate } from "../core/vocabularyGuards.ts";
 import type { DailyRitualsConfig, ScrapbookEntry } from "../core/dailyRituals.ts";
 import type { DoctorReport } from "../core/doctorFix.ts";
 import type { UpdateCheckResult } from "./distribution.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "./fasterReplies.ts";
 import type { AvatarStudioBridge } from "./avatarStudioIpc.ts";
 import type {
   AnlifeBundleBridge,
@@ -1315,6 +1316,8 @@ export interface SettingsBridge {
   allowRecallModel(): Promise<SettingsView>;
   /** The user's yes to fetching one helper model from Hugging Face; starts the download. */
   allowHelperModel(key: string): Promise<SettingsView>;
+  /** Where "Faster replies" stands, after `change` when one is given; null while she is not running. */
+  fasterReplies(change?: FasterRepliesChange): Promise<FasterRepliesView | null>;
   /** Runs a cross-platform optional setup task and returns updated service statuses. */
   runBootstrap(
     task: "voice" | "ocr" | "launcher" | "browser-bridge" | "all",

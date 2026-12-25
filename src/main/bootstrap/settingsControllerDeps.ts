@@ -45,6 +45,7 @@ import {
   NATIVE_VOICE_IPC_CHANNELS,
   type MicHotplugState,
 } from "../../shared/nativeVoiceIpc.ts";
+import type { FasterRepliesView } from "../../shared/fasterReplies.ts";
 import { createOffTacticalOfficerStatus } from "../../shared/tacticalOfficer.ts";
 import { createOffWindowsAgentPlatformStatus } from "../../shared/windowsAgentPlatform.ts";
 import type { HearingTimeline } from "../hearingTimeline.ts";
@@ -772,6 +773,16 @@ export function buildSettingsControllerDeps(
       }
       await config.update({ helperModels: { ...config.value.helperModels, [key]: true } });
       ctx.syncLiveSubtitles();
+    },
+    fasterReplies: async (change) => {
+      const method = `model.faster.${change?.do ?? "status"}`;
+      const params = change ? { id: change.id } : {};
+      const daemon = ctx.getDaemon();
+      if (daemon) return (await daemon.invokeRpc(method, params)) as FasterRepliesView;
+      const attachedClient = ctx.getAttachedClient();
+      if (attachedClient) return attachedClient.call<FasterRepliesView>(method, params);
+      if (change) throw new Error("AstraDaemon is not running.");
+      return null;
     },
     resourceGovernor: () => ctx.getDaemon()?.getResourceGovernor() ?? null,
     hydrateHardwareProfile: () =>

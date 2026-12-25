@@ -49,7 +49,11 @@ import {
   checkOmniInferenceModelLicense,
   isOmniAudioCapableModel,
 } from "./omniAudio.ts";
-import { resolveDefaultCacheRamMb } from "./resourceFootprint.ts";
+import {
+  estimateManagedLlamaResourceFootprint,
+  resolveDefaultCacheRamMb,
+  resolveDefaultCtxCheckpoints,
+} from "./resourceFootprint.ts";
 import {
   buildStaticBasePrefixSlotFileName,
   canUseStaticBasePrefixCache,
@@ -60,6 +64,7 @@ import {
   hasSafeNonSymlinkDraftPath,
   PERF_ENGINE_DEFAULTS,
   resolveAutoLosslessSpeculativePlan,
+  resolveParallelSlots,
   resolvePrefillBatchAndCacheReuseArgs,
   shouldPreferF16KvForModel,
 } from "./speculativeAndBatch.ts";
@@ -155,6 +160,7 @@ export function parseLlamaServerHelpOutput(
     supportsSpecDraftNMax: kvSpecCaps.supportsSpecDraftNMax,
     supportsSpecDraftNMin: kvSpecCaps.supportsSpecDraftNMin === true,
     supportsSpecDraftPMin: kvSpecCaps.supportsSpecDraftPMin === true,
+    supportsSpecDraftNUbatch: kvSpecCaps.supportsSpecDraftNUbatch === true,
     supportsSpecDraftNgl: kvSpecCaps.supportsSpecDraftNgl === true,
     supportsSpecDraftSampling: kvSpecCaps.supportsSpecDraftSampling === true,
     supportsBatchSize: kvSpecCaps.supportsBatchSize === true,
@@ -431,6 +437,8 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
   eagle3Enabled: boolean;
   activeSpecType: string;
   activeDraftModelPath: string | null;
+  /** `--spec-draft-n-ubatch` passed to the server; null when the draft inherits the main `-ub`. */
+  draftUbatchSize: number | null;
   batchSize: number | null;
   ubatchSize: number | null;
   cacheReuseTokens: number | null;
@@ -670,6 +678,12 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     baseArgs.push("--kv-compress", "expected-attention");
   }
 
+  // `lumine2-streaming` thinks ahead in a second slot, so it never runs with fewer than two.
+  const requestedParallelSlots =
+    activeExecutionEngineProfile === "lumine2-streaming"
+      ? Math.max(2, resolveParallelSlots(cfg.parallelSlots))
+      : resolveParallelSlots(cfg.parallelSlots);
+
   // Track 2 automatic lossless speculative decoding (`speculativeMode: "auto"`):
   // Priority: DFlash/DFlash-2 -> native `draft-mtp` -> verified same-family `-md` -> zero-VRAM `ngram-mod`.
   const autoSpecPlan = isAutoSpecMode
@@ -681,10 +695,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
         contextSize: effectiveContextSize,
         kvKeyPrecision,
         kvValuePrecision,
-        parallelSlots:
-          typeof cfg.parallelSlots === "number" && cfg.parallelSlots >= 1
-            ? Math.min(8, Math.floor(cfg.parallelSlots))
-            : 2,
+        parallelSlots: requestedParallelSlots,
         kvUnified: caps?.supportsKvUnified === true,
         cpuMoeLayers,
         moeTensorOverride: effectiveMoeTensorOverride,
@@ -716,20 +727,24 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
           draftPMin: cfg.specDraftPMin ?? null,
           draftGpuLayers: cfg.draftGpuLayers ?? null,
           draftModelPath: safeDraftModelPath,
+          parallelSlots: requestedParallelSlots,
           capabilities: caps,
         })
       : null;
 
   let effectiveMtpEnabled = mtpResolved.enabled;
   let activeDraftModelPath: string | null = null;
+  let draftUbatchSize: number | null = null;
   if (autoSpecPlan && autoSpecPlan.activeSpecType !== "none" && autoSpecPlan.cliArgs.length > 0) {
     baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-md"), "--spec-draft-model");
     baseArgs.push(...autoSpecPlan.cliArgs);
     effectiveMtpEnabled = autoSpecPlan.mtpEnabled;
     activeDraftModelPath = autoSpecPlan.draftModelPath;
+    draftUbatchSize = autoSpecPlan.draftUbatchSize ?? null;
   } else if (resolvedSpec && resolvedSpec.activeMode !== "none" && resolvedSpec.cliArgs.length > 0) {
     baseArgs = stripCliFlagPair(stripCliFlagPair(baseArgs, "-md"), "--spec-draft-model");
     baseArgs.push(...resolvedSpec.cliArgs);
+    draftUbatchSize = resolvedSpec.draftUbatchSize ?? null;
     activeDraftModelPath =
       resolvedSpec.activeMode === "ngram-mod" || resolvedSpec.activeMode === "ngram-map-k4v"
         ? null
@@ -805,10 +820,39 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     executionEngineLaunchArgOverrides.push("--huginn-loops", "8");
   }
 
+  // Dual-slot isolation (`-np 2` + `--kv-unified` when probed supported and MTP does not force `-np 1`):
+  // Slot 0 holds the persistent conversation KV/DeltaNet prefix; Slot 1 handles stateless vision & decide().
+  const mtpForcesSingleSlot = effectiveMtpEnabled && !mtpAllowsDualSlot;
+  const effectiveParallelSlots = mtpForcesSingleSlot ? 1 : requestedParallelSlots;
+  const kvUnified =
+    !mtpForcesSingleSlot && effectiveParallelSlots >= 2 && caps?.supportsKvUnified === true;
+  const mmprojPath = cfg.mmprojPath?.trim() || null;
+  const brainVramBytes = estimateManagedLlamaResourceFootprint({
+    modelPath: cfg.modelPath,
+    mmprojPath,
+    ...(cfg.modelId !== undefined ? { modelId: cfg.modelId } : {}),
+    gpuLayers,
+    contextSize: effectiveContextSize,
+    kvKeyPrecision,
+    kvValuePrecision,
+    parallelSlots: effectiveParallelSlots,
+    kvUnified,
+    mtpEnabled: effectiveMtpEnabled,
+    draftModelPath: activeDraftModelPath,
+    draftGpuLayers: cfg.draftGpuLayers ?? 99,
+    draftUbatchSize,
+    cpuMoeLayers,
+    moeTensorOverride: effectiveMoeTensorOverride,
+    cacheRamMb: 0,
+  }).vramBytes;
+
   const prefillTuning = resolvePrefillBatchAndCacheReuseArgs({
     capabilities: caps,
     gpuLayers,
     totalVramBytes: input.totalVramBytes ?? cfg.totalVramBytes ?? null,
+    freeVramBytes: input.freeVramBytes ?? cfg.freeVramBytes ?? null,
+    brainVramBytes,
+    readsPictures: mmprojPath !== null,
     cacheRamMb: emitCacheRam ? requestedCacheRamMb : 0,
     modelMeta: resolvedModelMeta,
     modelId: cfg.modelId,
@@ -897,7 +941,6 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
-  const mmprojPath = cfg.mmprojPath?.trim() || null;
   const unifiedVision = mmprojPath !== null;
   if (mmprojPath) {
     args.push("--mmproj", mmprojPath);
@@ -906,20 +949,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
-  // Dual-slot isolation (`-np 2` + `--kv-unified` when probed supported and MTP does not force `-np 1`):
-  // Slot 0 holds the persistent conversation KV/DeltaNet prefix; Slot 1 handles stateless vision & decide().
-  // Under `lumine2-streaming`, enforces `parallelSlots >= 2` (when MTP does not force 1) for concurrent
-  // Second Thought idle speculation and emits explicit `--parallel <N>` + `--warmup`.
-  const mtpForcesSingleSlot = effectiveMtpEnabled && !mtpAllowsDualSlot;
-  const baseParallelSlots = mtpForcesSingleSlot
-    ? 1
-    : typeof cfg.parallelSlots === "number" && cfg.parallelSlots >= 1
-      ? Math.min(8, Math.floor(cfg.parallelSlots))
-      : 2;
-  const effectiveParallelSlots =
-    activeExecutionEngineProfile === "lumine2-streaming" && !mtpForcesSingleSlot
-      ? Math.max(2, baseParallelSlots)
-      : baseParallelSlots;
+  // `lumine2-streaming` emits explicit `--parallel <N>` + `--warmup`.
   if (!mtpForcesSingleSlot) {
     if (activeExecutionEngineProfile === "lumine2-streaming") {
       args.push("--parallel", String(effectiveParallelSlots));
@@ -932,10 +962,6 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     args.push("--warmup");
     executionEngineLaunchArgOverrides.push("--warmup");
   }
-  const kvUnified =
-    !mtpForcesSingleSlot &&
-    effectiveParallelSlots >= 2 &&
-    caps?.supportsKvUnified === true;
   if (kvUnified) {
     args.push("--kv-unified");
     // Critical: with `--kv-unified` + `--cache-ram`, llama-server defaults `--cache-idle-slots` to ON,
@@ -954,7 +980,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
       typeof cfg.ctxCheckpoints === "number" && Number.isFinite(cfg.ctxCheckpoints)
         ? Math.max(0, Math.min(256, Math.trunc(cfg.ctxCheckpoints)))
         : isDeltaNetRecurrentModel(resolvedModelMeta, cfg.modelId)
-          ? 32
+          ? resolveDefaultCtxCheckpoints(input.hostRamBytes)
           : null;
     if (requestedCheckpoints !== null && requestedCheckpoints > 0) {
       args.push("--ctx-checkpoints", String(requestedCheckpoints));
@@ -1121,6 +1147,7 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     eagle3Enabled: resolvedSpec?.activeMode === "eagle3",
     activeSpecType,
     activeDraftModelPath,
+    draftUbatchSize,
     batchSize: prefillTuning.batchSize,
     ubatchSize: prefillTuning.ubatchSize,
     cacheReuseTokens: prefillTuning.cacheReuseTokens,

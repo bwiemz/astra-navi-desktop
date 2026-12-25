@@ -10,6 +10,7 @@ import {
   type SettingsView,
 } from "../../../shared/settings.ts";
 import { bridge, element, fill, ipcErrorText, stamp, stamped } from "./dom.ts";
+import { showFasterReplies } from "./fasterReplies.ts";
 
 export { planHonestVoicePreview, type HonestVoicePreviewPlan };
 
@@ -375,7 +376,10 @@ export function refreshDiskSpaceWizard(): void {
 }
 
 export function renderDownloadProgress(status: ModelDownloadStatusView): void {
+  const justReady = status.state === "ready" && latestDownloadStatus?.state !== "ready";
   latestDownloadStatus = status;
+  // Her brain is here now: the helper that belongs to it can be offered.
+  if (justReady) showFasterReplies();
   const box = element("wiz-download-box");
   const banner = element("download-banner");
   const active =

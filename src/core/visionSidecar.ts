@@ -36,6 +36,7 @@ import {
   terminateSidecarChild,
   waitForSidecarHealth,
 } from "./visionSidecar/sidecarLifecycle.ts";
+import { TurnQueue } from "./visionSidecar/turnQueue.ts";
 import type {
   FindLlamaServerBinaryOptions,
   LlamaVisionServerArgsInput,
@@ -475,6 +476,13 @@ export async function normalizeImageForVision(
   }
 }
 
+interface VisionConnection {
+  readonly baseUrl: string;
+  readonly apiKey: string | null;
+  /** The server takes one request at a time; further ones wait here, not in its queue. */
+  readonly oneSlot: boolean;
+}
+
 export class LlamaVisionSidecar implements VisionDescriber {
   private readonly opts: LlamaVisionSidecarOptions;
   private readonly fetchImpl: typeof fetch;
@@ -482,7 +490,9 @@ export class LlamaVisionSidecar implements VisionDescriber {
   private runningBaseUrl: string | null = null;
   private runningApiKey: string | null = null;
   private runningKey: string | null = null;
-  private starting: Promise<{ baseUrl: string; apiKey: string | null } | null> | null = null;
+  private runningOneSlot = false;
+  private starting: Promise<VisionConnection | null> | null = null;
+  private readonly turns = new TurnQueue();
   private bootAbort: AbortController | null = null;
   private inFlightRequests = 0;
   private inFlightWaiters: (() => void)[] = [];
@@ -690,7 +700,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
 
   private async ensureReady(
     signal?: AbortSignal,
-  ): Promise<{ baseUrl: string; apiKey: string | null } | null> {
+  ): Promise<VisionConnection | null> {
     const enabled = this.opts.enabled ? this.opts.enabled() : true;
     if (!enabled) return null;
 
@@ -698,7 +708,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
     if (rawEndpoint) {
       const checked = validateLoopbackVisionUrl(rawEndpoint);
       if (!checked.ok) return null;
-      return { baseUrl: checked.url.origin, apiKey: null };
+      return { baseUrl: checked.url.origin, apiKey: null, oneSlot: false };
     }
 
     const st = this.status();
@@ -722,12 +732,16 @@ export class LlamaVisionSidecar implements VisionDescriber {
       (!this.opts.gpuBusy?.() || this.runningKey.includes(`${initialKeyPrefix}0\0`))
     ) {
       this.scheduleIdleUnload();
-      return { baseUrl: this.runningBaseUrl, apiKey: this.runningApiKey };
+      return {
+        baseUrl: this.runningBaseUrl,
+        apiKey: this.runningApiKey,
+        oneSlot: this.runningOneSlot,
+      };
     }
 
     if (this.starting) return this.starting;
 
-    const boot = (async (): Promise<{ baseUrl: string; apiKey: string | null } | null> => {
+    const boot = (async (): Promise<VisionConnection | null> => {
       // Capture disposeGeneration BEFORE stopping the previous child so an external dispose()
       // arriving during restart teardown is never lost, and an internal restart never looks like
       // a deliberate shutdown to `describeImage()`.
@@ -752,6 +766,11 @@ export class LlamaVisionSidecar implements VisionDescriber {
         const gpuLayers = await this.chooseGpuLayers(st.modelPath, mmprojPath, st.modelSource);
         if (isDisposed() || signal?.aborted) return null;
 
+        const serverFlags =
+          (await this.opts.probeServerFlags?.(binaryPath).catch(() => null)) ?? null;
+        if (isDisposed() || signal?.aborted) return null;
+        const oneSlot = serverFlags?.parallel === true;
+
         const key = `${binaryPath}\0${st.modelPath}\0${mmprojPath}\0${gpuLayers}${flagSuffix}`;
         const port = await allocateLoopbackPort();
         if (isDisposed() || signal?.aborted) return null;
@@ -767,6 +786,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
           ctxSize: 4096,
           enableMtp,
           cpuMoeLayers: normalizedCpuMoe > 0 ? normalizedCpuMoe : null,
+          serverFlags,
         });
         // Per-spawn local stderr tail so concurrent/restarted processes never clobber each other's diagnostics.
         let stderrTail = "";
@@ -785,6 +805,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
         this.runningBaseUrl = baseUrl;
         this.runningApiKey = apiKey;
         this.runningKey = key;
+        this.runningOneSlot = oneSlot;
         // Continuously drain stderr into a bounded per-process tail buffer so llama-server never stalls on a full OS pipe.
         child.stderr?.setEncoding("utf8");
         child.stderr?.on("data", (chunk: string) => {
@@ -834,7 +855,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
             return null;
           }
           this.scheduleIdleUnload();
-          return { baseUrl, apiKey };
+          return { baseUrl, apiKey, oneSlot };
         } catch (err) {
           if (this.child === child) {
             this.child = null;
@@ -862,6 +883,88 @@ export class LlamaVisionSidecar implements VisionDescriber {
     }
   }
 
+  /**
+   * Asks the server one thing and returns what the model answered, or null when it is no longer
+   * wanted. On a server with one slot it waits for its turn first; the request's own timeout
+   * starts only once it is sent.
+   */
+  private async askServer(
+    conn: VisionConnection,
+    request: {
+      /** Makes the request's body, pictures and all, once it is this request's turn. */
+      readonly payload: () => Promise<Record<string, unknown>>;
+      readonly signal: AbortSignal | undefined;
+      readonly urgent?: boolean;
+      /** Never sent while a game holds the card, also when the game began during the wait. */
+      readonly ambient?: boolean;
+    },
+  ): Promise<{ readonly content: unknown; readonly baseUrl: string } | null> {
+    const { payload, signal } = request;
+    const gen = this.disposeGeneration;
+    if (!conn.oneSlot) return this.sendToServer(conn, payload, signal);
+    const endTurn = await this.turns.take(signal, request.urgent);
+    if (!endTurn) return null;
+    try {
+      if (this.disposeGeneration !== gen || Date.now() < this.backoffUntilMs) return null;
+      if (request.ambient === true && this.opts.gpuBusy?.() === true) {
+        await this.unloadForGameMode();
+        return null;
+      }
+      // The server may have been put away or started anew during the wait.
+      const current = await this.ensureReady(signal);
+      return current ? await this.sendToServer(current, payload, signal) : null;
+    } finally {
+      endTurn();
+    }
+  }
+
+  private async sendToServer(
+    conn: VisionConnection,
+    makePayload: () => Promise<Record<string, unknown>>,
+    signal: AbortSignal | undefined,
+  ): Promise<{ readonly content: unknown; readonly baseUrl: string } | null> {
+    // Hold the in-flight lease across image normalization, the HTTP fetch AND the body reading so
+    // a concurrent internal restart drains this request instead of killing the old child mid-flight.
+    this.inFlightRequests += 1;
+    try {
+      const payload = await makePayload();
+      if (signal?.aborted) return null;
+      const timeoutSignal = AbortSignal.timeout(
+        this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      );
+      const post = (body: Record<string, unknown>): Promise<Response> =>
+        this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(conn.apiKey ? { Authorization: `Bearer ${conn.apiKey}` } : {}),
+          },
+          redirect: "error",
+          body: JSON.stringify(body),
+          signal: signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal,
+        });
+      let res = await post({ ...payload, chat_template_kwargs: { enable_thinking: false } });
+      if (res.status === 400 || res.status === 422) {
+        await res.body?.cancel().catch(() => undefined);
+        res = await post(payload);
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => undefined);
+        throw new Error(`Local vision sidecar HTTP ${res.status}`);
+      }
+      const bodyText = await readBoundedResponseText(res, MAX_VISION_RESPONSE_BYTES);
+      const data = JSON.parse(bodyText) as {
+        choices?: { message?: { content?: unknown } }[];
+      };
+      return { content: data?.choices?.[0]?.message?.content, baseUrl: conn.baseUrl };
+    } finally {
+      this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
+      if (this.inFlightRequests === 0) {
+        for (const waiter of this.inFlightWaiters.splice(0)) waiter();
+      }
+    }
+  }
+
   /** Describes a PNG screenshot (or Set-of-Mark annotated PNG) using the local vision sidecar. */
   async describeImage(imagePng: Buffer, options: VisionDescribeOptions): Promise<string | null> {
     if (Date.now() < this.backoffUntilMs) {
@@ -873,91 +976,44 @@ export class LlamaVisionSidecar implements VisionDescriber {
       const conn = await this.ensureReady(options.signal);
       if (!conn) return null;
 
-      // Hold the in-flight lease across image normalization, HTTP fetch, AND `res.json()` body
-      // reading so a concurrent internal restart drains this request cleanly instead of killing
-      // the old child mid-flight.
-      this.inFlightRequests += 1;
-      let rawContent: unknown;
-      try {
-        const cropped =
-          options.mode === "reflex-action" && options.dirtyRect
-            ? (await extractNativeDpiCrop(imagePng, options.dirtyRect)).png
-            : imagePng;
-        const normalized = await normalizeImageForVision(cropped, {
-          preserveNativeDpi: options.mode === "reflex-action" ? false : options.preserveNativeDpi,
-          maxEdgePx:
-            options.mode === "reflex-action"
-              ? Math.min(options.maxEdgePx ?? REFLEX_ACTION_ROI_MAX_EDGE_PX, REFLEX_ACTION_ROI_MAX_EDGE_PX)
+      const isReflexMode = options.mode === "reflex-action";
+      const answer = await this.askServer(conn, {
+        payload: async () => {
+          const cropped =
+            isReflexMode && options.dirtyRect
+              ? (await extractNativeDpiCrop(imagePng, options.dirtyRect)).png
+              : imagePng;
+          const normalized = await normalizeImageForVision(cropped, {
+            preserveNativeDpi: isReflexMode ? false : options.preserveNativeDpi,
+            maxEdgePx: isReflexMode
+              ? Math.min(
+                  options.maxEdgePx ?? REFLEX_ACTION_ROI_MAX_EDGE_PX,
+                  REFLEX_ACTION_ROI_MAX_EDGE_PX,
+                )
               : options.maxEdgePx,
-        });
-        const messages = buildVisionMessages(normalized.toString("base64"), options);
-        if (options.signal?.aborted) {
-          return null;
-        }
-        const timeoutSignal = AbortSignal.timeout(
-          this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-        );
-        const combinedSignal = options.signal
-          ? AbortSignal.any([options.signal, timeoutSignal])
-          : timeoutSignal;
-
-        const headers: Record<string, string> = {
-          "content-type": "application/json",
-          ...(conn.apiKey ? { Authorization: `Bearer ${conn.apiKey}` } : {}),
-        };
-
-        const isReflexMode = options.mode === "reflex-action";
-        const basePayload = isReflexMode
-          ? {
-              messages,
-              max_tokens: REFLEX_ACTION_MAX_TOKENS,
-              temperature: 0,
-              stream: false,
-              cache_prompt: true,
-              grammar: REFLEX_ACTION_DSL_GBNF,
-            }
-          : {
-              messages,
-              max_tokens: 512,
-              temperature: 0.2,
-              stream: false,
-            };
-        let res = await this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
-          method: "POST",
-          headers,
-          redirect: "error",
-          body: JSON.stringify({
-            ...basePayload,
-            chat_template_kwargs: { enable_thinking: false },
-          }),
-          signal: combinedSignal,
-        });
-        if (res.status === 400 || res.status === 422) {
-          await res.body?.cancel().catch(() => undefined);
-          res = await this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
-            method: "POST",
-            headers,
-            redirect: "error",
-            body: JSON.stringify(basePayload),
-            signal: combinedSignal,
           });
-        }
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => undefined);
-          throw new Error(`Local vision sidecar HTTP ${res.status}`);
-        }
-        const bodyText = await readBoundedResponseText(res, MAX_VISION_RESPONSE_BYTES);
-        const data = JSON.parse(bodyText) as {
-          choices?: { message?: { content?: unknown } }[];
-        };
-        rawContent = data?.choices?.[0]?.message?.content;
-      } finally {
-        this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
-        if (this.inFlightRequests === 0) {
-          for (const waiter of this.inFlightWaiters.splice(0)) waiter();
-        }
-      }
-      const text = extractAssistantMessageText(rawContent);
+          const messages = buildVisionMessages(normalized.toString("base64"), options);
+          return isReflexMode
+            ? {
+                messages,
+                max_tokens: REFLEX_ACTION_MAX_TOKENS,
+                temperature: 0,
+                stream: false,
+                cache_prompt: true,
+                grammar: REFLEX_ACTION_DSL_GBNF,
+              }
+            : {
+                messages,
+                max_tokens: 512,
+                temperature: 0.2,
+                stream: false,
+              };
+        },
+        signal: options.signal,
+        urgent: isReflexMode,
+      });
+      if (!answer) return null;
+      const text = extractAssistantMessageText(answer.content);
       this.resetBackoff();
       this.scheduleIdleUnload();
       const cleaned = sanitizeVisionOutput(text);
@@ -1018,80 +1074,33 @@ export class LlamaVisionSidecar implements VisionDescriber {
       }
 
       const st = this.status();
-      this.inFlightRequests += 1;
-      let rawContent: unknown;
-      try {
-        const encodedFrames = await Promise.all(
-          boundedFrames.map(async (frame) => {
-            const normalized = await normalizeImageForVision(frame.imagePng, { maxEdgePx });
-            return {
-              imageBase64: normalized.toString("base64"),
-              timestampMs: frame.timestampMs,
-              ...(frame.label ? { label: frame.label } : {}),
-              ...(frame.windowTitle ? { windowTitle: frame.windowTitle } : {}),
-              ...(frame.appName ? { appName: frame.appName } : {}),
-            };
-          }),
-        );
-        const messages = buildFrameWindowMessages(encodedFrames, options);
-        if (options.signal?.aborted) {
-          return null;
-        }
-        const timeoutSignal = AbortSignal.timeout(
-          this.opts.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-        );
-        const combinedSignal = options.signal
-          ? AbortSignal.any([options.signal, timeoutSignal])
-          : timeoutSignal;
+      const answer = await this.askServer(conn, {
+        payload: async () => {
+          const encodedFrames = await Promise.all(
+            boundedFrames.map(async (frame) => {
+              const normalized = await normalizeImageForVision(frame.imagePng, { maxEdgePx });
+              return {
+                imageBase64: normalized.toString("base64"),
+                timestampMs: frame.timestampMs,
+                ...(frame.label ? { label: frame.label } : {}),
+                ...(frame.windowTitle ? { windowTitle: frame.windowTitle } : {}),
+                ...(frame.appName ? { appName: frame.appName } : {}),
+              };
+            }),
+          );
+          return {
+            messages: buildFrameWindowMessages(encodedFrames, options),
+            max_tokens: Math.max(128, Math.min(1024, Math.round(options.maxTokens ?? 512))),
+            temperature: 0.1,
+            stream: false,
+          };
+        },
+        signal: options.signal,
+        ambient: options.mode === "ambient",
+      });
+      if (!answer) return null;
 
-        const headers: Record<string, string> = {
-          "content-type": "application/json",
-          ...(conn.apiKey ? { Authorization: `Bearer ${conn.apiKey}` } : {}),
-        };
-        const maxTokens = Math.max(128, Math.min(1024, Math.round(options.maxTokens ?? 512)));
-        const basePayload = {
-          messages,
-          max_tokens: maxTokens,
-          temperature: 0.1,
-          stream: false,
-        };
-        let res = await this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
-          method: "POST",
-          headers,
-          redirect: "error",
-          body: JSON.stringify({
-            ...basePayload,
-            chat_template_kwargs: { enable_thinking: false },
-          }),
-          signal: combinedSignal,
-        });
-        if (res.status === 400 || res.status === 422) {
-          await res.body?.cancel().catch(() => undefined);
-          res = await this.fetchImpl(`${conn.baseUrl}/v1/chat/completions`, {
-            method: "POST",
-            headers,
-            redirect: "error",
-            body: JSON.stringify(basePayload),
-            signal: combinedSignal,
-          });
-        }
-        if (!res.ok) {
-          await res.body?.cancel().catch(() => undefined);
-          throw new Error(`Local vision sidecar HTTP ${res.status}`);
-        }
-        const bodyText = await readBoundedResponseText(res, MAX_VISION_RESPONSE_BYTES);
-        const data = JSON.parse(bodyText) as {
-          choices?: { message?: { content?: unknown } }[];
-        };
-        rawContent = data?.choices?.[0]?.message?.content;
-      } finally {
-        this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
-        if (this.inFlightRequests === 0) {
-          for (const waiter of this.inFlightWaiters.splice(0)) waiter();
-        }
-      }
-
-      const text = extractAssistantMessageText(rawContent);
+      const text = extractAssistantMessageText(answer.content);
       this.resetBackoff();
       this.scheduleIdleUnload();
       const cleaned = sanitizeVisionOutput(text);
@@ -1102,7 +1111,7 @@ export class LlamaVisionSidecar implements VisionDescriber {
         edgePx: maxEdgePx,
         latencyMs: Math.max(1, Math.round(performance.now() - startedMs)),
         modelLabel: st.modelLabel,
-        endpoint: conn.baseUrl,
+        endpoint: answer.baseUrl,
       };
     } catch (err) {
       if (this.disposeGeneration !== genAtStart || err instanceof SidecarDisposedError) {
@@ -1224,6 +1233,10 @@ export class ReflexActionSidecar {
       "1",
       "--cache-prompt",
     ];
+    // One short prefix, always the same: old prompts are never worth keeping in RAM for it.
+    const serverFlags = (await this.opts.probeServerFlags?.(bin).catch(() => null)) ?? null;
+    if (signal?.aborted || this.antiCheatLocked) return null;
+    if (serverFlags?.cacheRam === true) args.push("--cache-ram", "0");
     if (this.opts.mmprojPath && existsSync(this.opts.mmprojPath)) {
       args.push("--mmproj", this.opts.mmprojPath);
       if (gpuLayers === "0") args.push("--no-mmproj-offload");

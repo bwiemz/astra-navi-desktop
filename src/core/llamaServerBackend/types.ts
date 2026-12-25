@@ -335,7 +335,7 @@ export interface ManagedLlamaServerConfig {
   preferExpectedAttention?: boolean;
   /** Optional speculative decoding mode (`"auto" | "none" | "mtp" | "eagle3" | "external_draft" | "ngram-mod" | "ngram-map-k4v" | "draft-simple" | "draft-dflash" | "draft-dflash2" | "draft-mtp,ngram-mod"`). */
   speculativeMode?: SpeculativeDecodingMode;
-  /** Optional `--ctx-checkpoints <N>` override (defaults to `32` on DeltaNet/hybrid-linear models when supported; pass `null` to omit). */
+  /** Optional `--ctx-checkpoints <N>` override (DeltaNet/hybrid-linear models default to 16, less on machines with little RAM; pass `null` to omit). */
   ctxCheckpoints?: number | null;
   /** Optional `--checkpoint-min-step <N>` spacing in tokens when probed supported. */
   checkpointMinStep?: number | null;
@@ -381,6 +381,9 @@ export interface ResolvedManagedLoraSpec {
   scale?: number | null;
 }
 
+/** Slots of the managed server when nothing else is configured, saved or not. */
+export const DEFAULT_PARALLEL_SLOTS = 2;
+
 export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerConfig> = {
   enabled: false,
   modelPath: "",
@@ -391,7 +394,7 @@ export const DEFAULT_MANAGED_LLAMA_SERVER_CONFIG: Readonly<ManagedLlamaServerCon
   enableMtp: false,
   speculativeMode: "auto",
   cpuMoeLayers: null,
-  parallelSlots: 2,
+  parallelSlots: DEFAULT_PARALLEL_SLOTS,
   enableJinja: true,
   enableStaticBasePrefixCache: false,
   controlVectorPath: null,
@@ -586,6 +589,8 @@ export interface LlamaServerCapabilities {
   supportsSpecDraftNMin?: boolean;
   /** Probed `--spec-draft-p-min` / `--draft-p-min` greedy draft probability threshold support. */
   supportsSpecDraftPMin?: boolean;
+  /** Probed `--spec-draft-n-ubatch` support (a micro-batch of the draft's own). */
+  supportsSpecDraftNUbatch?: boolean;
   /** Probed `--spec-draft-ngl` / `-ngld` draft GPU layer offload support. */
   supportsSpecDraftNgl?: boolean;
   /** Probed `--spec-draft-sampling {greedy,probabilistic}` lossless rejection sampling support. */
@@ -655,6 +660,10 @@ export interface ManagedLlamaResourceFootprintInput {
   draftModelBytesOverride?: number;
   /** Draft model GPU layers (`"0"` keeps draft off GPU VRAM). */
   draftGpuLayers?: number | "all" | "auto" | "0" | null;
+  /** `--spec-draft-n-ubatch` of the launch; null or absent when the draft inherits the main `-ub`. */
+  draftUbatchSize?: number | null;
+  /** `--ctx-checkpoints` of the launch: recurrent states kept in host RAM, per slot. */
+  ctxCheckpoints?: number | null;
   /** Active speculative type (e.g. `"draft-mtp"`, `"draft-dflash"`, `"draft-simple"`, `"ngram-mod"`). */
   specType?: string | null;
 }
@@ -673,6 +682,8 @@ export interface ManagedLlamaResourceFootprint {
     /** Working VRAM scratch for audio encoders (e.g. `640 MiB` 12.5 Hz AuT encoder on Qwen3-Omni Thinker). */
     audioEncoderScratchBytes: number;
     cacheRamBytes: number;
+    /** Ceiling of the recurrent-state checkpoints: slots * checkpoints * state size. */
+    ctxCheckpointRamBytes: number;
     runtimeOverheadVramBytes: number;
     runtimeOverheadRamBytes: number;
   };

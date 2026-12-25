@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore, SETTINGS_LOCKED_NOTHING_SAVED } from "../src/core/config.ts";
+import { DEFAULT_PARALLEL_SLOTS } from "../src/core/llamaServerBackend.ts";
 import {
   CONFIG_SEALED_FILE,
   getAtConfigPath,
@@ -261,6 +262,30 @@ describe("ConfigStore on sealed storage", () => {
     expect(storage.value["offline"]).toMatchObject({ autoDetect: false });
     expect(existsSync(file)).toBe(false);
     expect(storage.legacy).toBeNull();
+  });
+
+  it("gives a setup with one slot, which Settings wrote by itself, the two of an unsaved one, once", async () => {
+    const load = async (inference: Record<string, unknown>): Promise<ConfigStore> => {
+      const store = new ConfigStore(await configFile({ inference }));
+      store.useSealedStorage(new MemoryStorage());
+      await store.load();
+      return store;
+    };
+    const slots = (store: ConfigStore): number | undefined =>
+      store.value.inference.managedLlamaServer?.parallelSlots;
+
+    const older = await load({ managedLlamaServer: { enabled: true, parallelSlots: 1 } });
+    expect(older.value.inference.managedLlamaServer).toMatchObject({
+      enabled: true,
+      parallelSlots: 2,
+      singleSlotChosen: true,
+    });
+    // A one from here on was written by the owner, and any other number always was.
+    expect(slots(await load({ managedLlamaServer: { parallelSlots: 1, singleSlotChosen: true } }))).toBe(1);
+    expect(slots(await load({ managedLlamaServer: { parallelSlots: 4 } }))).toBe(4);
+    // Unsaved, or saved without a count, means the same number.
+    expect(slots(await load({ managedLlamaServer: { enabled: true } }))).toBe(DEFAULT_PARALLEL_SLOTS);
+    expect((await load({})).value.inference.managedLlamaServer).toBeUndefined();
   });
 
   it("keeps sealed tokens when config.json is missing or invalid", async () => {

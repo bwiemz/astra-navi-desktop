@@ -42,6 +42,12 @@ export function buildLlamaVisionServerArgs(input: LlamaVisionServerArgsInput): s
     const clamped = Math.min(256, Math.floor(input.cpuMoeLayers));
     args.push("--n-cpu-moe", String(clamped));
   }
+  // Every picture is a new prompt, asked for one at a time (`TurnQueue`). Left to itself the
+  // server opens four slots and keeps up to 8 GiB of old prompts and 32 states a slot for them.
+  // The one slot has the whole `--ctx-size`; two states keep the instructions' prefix reusable.
+  if (input.serverFlags?.parallel === true) args.push("-np", "1");
+  if (input.serverFlags?.cacheRam === true) args.push("--cache-ram", "0");
+  if (input.serverFlags?.ctxCheckpoints === true) args.push("--ctx-checkpoints", "2");
   return args;
 }
 

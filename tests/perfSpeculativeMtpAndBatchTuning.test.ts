@@ -851,7 +851,15 @@ describe("Track 2: Pre-Spawn Draft SHA-256 Enforcement, Modern Binary Discovery 
     });
     expect(plan16.activeSpecType).toBe("draft-dflash");
     expect(plan16.batchSize).toBe(2048);
-    expect(plan16.ubatchSize).toBe(1024);
+    // The plan's 131,072 tokens of context leave this card little; a bigger one keeps 1024.
+    expect(plan16.ubatchSize).toBe(512);
+    expect(
+      recommendModelRunPlan(
+        { ...hw16, totalVramBytes: 32 * GIB, freeVramBytes: 31 * GIB },
+        BRAIN_MODELS.standard,
+        { modelsDir: dir, capabilities: caps },
+      ).ubatchSize,
+    ).toBe(1024);
     expect(plan16.cliArgs).toContain("-b");
     expect(plan16.cliArgs).toContain("-ub");
     expect(plan16.cliArgs).toContain("--spec-draft-sampling");

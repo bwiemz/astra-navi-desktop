@@ -9,7 +9,7 @@ import { bridge, element } from "./dom.ts";
 
 let refreshTimer = 0;
 
-function aboutSize(megabytes: number): string {
+export function aboutSize(megabytes: number): string {
   return megabytes >= 1000 ? `about ${(megabytes / 1000).toFixed(1)} GB` : `about ${megabytes} MB`;
 }
 

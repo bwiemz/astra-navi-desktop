@@ -87,6 +87,7 @@ import type {
   DuplexVoiceStatusView,
 } from "../../shared/nativeVoiceIpc.ts";
 import type { AcousticClassifierStatusView } from "../../shared/phase3SettingsIpc.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "../../shared/fasterReplies.ts";
 import type {
   DreamingStatusView,
   SyncRunResultView,
@@ -117,6 +118,8 @@ export interface SettingsIpcDeps {
   helperModels?(): HelperModelStatus[] | undefined;
   /** The user's yes to fetching one helper model; saves it and starts the download. */
   allowHelperModel?(key: HelperModelKey): Promise<void>;
+  /** "Faster replies", asked of the daemon; null while there is none. */
+  fasterReplies?(change?: FasterRepliesChange): Promise<FasterRepliesView | null>;
   mcpHub?(): McpHub | null;
   visionSidecar?(): LlamaVisionSidecar | null;
   board?(): MissionBoard | null;

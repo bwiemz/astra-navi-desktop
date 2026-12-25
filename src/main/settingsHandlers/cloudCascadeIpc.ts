@@ -13,6 +13,7 @@ import type { LocalEngine } from "../../core/engine.ts";
 import { isHelperModelKey, type HelperModelKey } from "../../core/helperModels.ts";
 import {
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
+  DEFAULT_PARALLEL_SLOTS,
   LOOPBACK_LLAMA_HOST,
   type ManagedLlamaServerBackend,
   type ManagedLlamaServerStatus,
@@ -57,6 +58,7 @@ import {
   type HardwareRecommendProfileRequest,
   type HardwareRecommendProfileResponse,
 } from "../../shared/customBrainIpc.ts";
+import type { FasterRepliesChange, FasterRepliesView } from "../../shared/fasterReplies.ts";
 import type {
   DiskSpaceCheckView,
   ModelDownloadStatusView,
@@ -96,6 +98,7 @@ export interface CloudCascadeIpcDeps {
   engine: () => LocalEngine | null;
   chooseBrain: (choice: string) => void;
   allowHelperModel?: (key: HelperModelKey) => Promise<void>;
+  fasterReplies?: (change?: FasterRepliesChange) => Promise<FasterRepliesView | null>;
   allowRecallModel?: () => Promise<void>;
   visionSidecar?: () => LlamaVisionSidecar | null;
   probeFetch?: typeof fetch;
@@ -170,6 +173,21 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
         });
       }
       return settingsView();
+    },
+  );
+
+  ipcMain.handle(
+    "settings:faster-replies",
+    async (event, raw: unknown): Promise<FasterRepliesView | null> => {
+      assertSettingsWindow(event);
+      if (raw === undefined || raw === null) return (await deps.fasterReplies?.()) ?? null;
+      const change = raw as Partial<Record<keyof FasterRepliesChange, unknown>>;
+      const { id } = change;
+      if ((change.do !== "allow" && change.do !== "remove") || typeof id !== "string" || !id) {
+        throw new Error("That is not something faster replies can do.");
+      }
+      if (!deps.fasterReplies) throw new Error("She is not running yet.");
+      return deps.fasterReplies({ do: change.do, id });
     },
   );
 
@@ -1014,6 +1032,8 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
         inference: {
           ...config.value.inference,
           managedLlamaServer: {
+            // Everything this switch does not show stays as it was saved.
+            ...prev,
             enabled,
             modelPath: prev?.modelPath ?? "",
             modelId: prev?.modelId ?? "",
@@ -1022,7 +1042,8 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
             port: prev?.port ?? 0,
             enableMtp: typeof rec["enableMtp"] === "boolean" ? rec["enableMtp"] : (prev?.enableMtp ?? false),
             cpuMoeLayers: prev?.cpuMoeLayers ?? null,
-            parallelSlots: prev?.parallelSlots ?? 1,
+            parallelSlots: prev?.parallelSlots ?? DEFAULT_PARALLEL_SLOTS,
+            singleSlotChosen: true,
           },
         },
       });

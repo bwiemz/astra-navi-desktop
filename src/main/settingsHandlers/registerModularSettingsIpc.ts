@@ -188,6 +188,7 @@ export function registerModularSettingsIpc(ctx: {
     engine: deps.engine,
     chooseBrain: deps.chooseBrain,
     allowHelperModel: deps.allowHelperModel,
+    fasterReplies: deps.fasterReplies,
     allowRecallModel: deps.allowRecallModel,
     visionSidecar: deps.visionSidecar,
     probeFetch: deps.probeFetch,

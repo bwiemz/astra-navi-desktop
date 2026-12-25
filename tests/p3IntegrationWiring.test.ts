@@ -10,6 +10,7 @@ import { SemanticContextPulse } from "../src/core/contextPulse.ts";
 import { CostAuditLog } from "../src/core/costAudit.ts";
 import { EpisodicGraph } from "../src/core/episodic.ts";
 import { GuidedCoach } from "../src/core/guidedCoach.ts";
+import { DEFAULT_PARALLEL_SLOTS } from "../src/core/llamaServerBackend.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { ResourceGovernor } from "../src/core/resourceGovernor.ts";
 import { HerStore } from "../src/core/store.ts";
@@ -335,6 +336,34 @@ describe("Phase 3 Cross-Track Integration Wiring (Tracks 1, 2, 3, 4, 5)", () => 
     );
     expect(llamaAfter.enabled).toBe(true);
     expect(llamaAfter.host).toBe("127.0.0.1");
+    // Saving the switch keeps the slots an unsaved setup runs, and everything it does not show.
+    expect(config.value.inference.managedLlamaServer?.parallelSlots).toBe(DEFAULT_PARALLEL_SLOTS);
+    await config.update({
+      inference: {
+        ...config.value.inference,
+        managedLlamaServer: {
+          enabled: true,
+          modelPath: "",
+          modelId: "",
+          mmprojPath: "",
+          binaryPath: "",
+          port: 0,
+          enableMtp: true,
+          cpuMoeLayers: null,
+          parallelSlots: 4,
+          speculativeMode: "draft-dflash",
+          draftModelPath: "/models/draft.gguf",
+        },
+      },
+    });
+    await invoke("settings:managed-llama-configure", TRUSTED_EVENT, { enabled: false });
+    expect(config.value.inference.managedLlamaServer).toMatchObject({
+      enabled: false,
+      enableMtp: true,
+      parallelSlots: 4,
+      speculativeMode: "draft-dflash",
+      draftModelPath: "/models/draft.gguf",
+    });
 
     await expect(
       invoke("settings:browser-agency-save", TRUSTED_EVENT, {
