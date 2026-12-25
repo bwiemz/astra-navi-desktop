@@ -46,21 +46,29 @@ function toolbox(answer: (did: string) => string = (did) => `did ${did}`): {
 } {
   const ran: string[] = [];
   const functions = Object.fromEntries(
-    ["run_command", "write_file", "read_file", "sound", "mcp:web.look", "mcp:web.press"].map(
-      (name) => [
-        name,
-        {
-          description: name,
-          params: { type: "object", properties: {}, additionalProperties: true },
-          handler: async (input: Record<string, unknown>) => {
-            const did = String(input["command"] ?? input["path"] ?? input["key"] ?? name);
-            const result = answer(did);
-            ran.push(did);
-            return result;
-          },
+    [
+      "run_command",
+      "write_file",
+      "read_file",
+      "sound",
+      "windows",
+      "operate",
+      "mcp:web.look",
+      "mcp:web.press",
+    ].map((name) => [
+      name,
+      {
+        description: name,
+        params: { type: "object", properties: {}, additionalProperties: true },
+        handler: async (input: Record<string, unknown>) => {
+          const said = ["command", "path", "key", "keys", "text"].map((given) => input[given]);
+          const did = String(said.find((value) => value !== undefined) ?? name);
+          const result = answer(did);
+          ran.push(did);
+          return result;
         },
-      ],
-    ),
+      },
+    ]),
   ) as unknown as ChatSessionModelFunctions;
   const through =
     (from: ChatSessionModelFunctions): Call =>
@@ -101,7 +109,7 @@ async function handedOver(
   const call = through(ledger.guard(functions, rules));
   ledger.answering("cluster");
   for (const [tool, args] of before) await call(tool, args);
-  ledger.answering("local", { peerDropped: true });
+  ledger.answering("local");
   return { ledger, ran, call };
 }
 
@@ -129,7 +137,7 @@ describe("a change made before the hand-over", () => {
     ledger.answering("cluster");
     expect(await call("write_file", { path: "notes.txt", content: "a" })).toMatch(HELD);
     await call("run_command", sh("./notify.sh"));
-    ledger.answering("local", { peerDropped: true });
+    ledger.answering("local");
     for (const command of ["./deploy.sh", "./notify.sh"]) {
       expect(await call("run_command", sh(command))).toMatch(HELD);
     }
@@ -193,7 +201,7 @@ describe("a change made before the hand-over", () => {
     await expect(call("run_command", sh("./broken.sh"))).rejects.toThrow("half done");
     await call("run_command", sh("./refused.sh"));
     await call("run_command", sh("./stopped.sh"));
-    ledger.answering("local", { peerDropped: true });
+    ledger.answering("local");
     delete answers["./refused.sh"];
     delete answers["./stopped.sh"];
 
@@ -217,7 +225,6 @@ describe("a change made before the hand-over", () => {
       expect(await call("run_command", sh("./notify.sh"))).toBe("did ./notify.sh");
       expect(ran).toEqual(["./deploy.sh", "./notify.sh"]);
       // The whole line once more is a wish for a second run, and is asked about as one.
-      expect(await call("run_command", sh(line))).toMatch(HELD);
       expect(await call("run_command", sh(line))).toBe(`did ${line}`);
       expect(rules.asked.splice(0)).toEqual([expect.stringMatching(/already ran once/i)]);
     }
@@ -234,7 +241,7 @@ describe("a change made before the hand-over", () => {
     });
     ledger.answering("cluster");
     await call(INVOKE_TOOL_NAME, press("Buy"));
-    ledger.answering("local", { peerDropped: true });
+    ledger.answering("local");
     expect(await call(INVOKE_TOOL_NAME, press("Buy"))).toMatch(HELD);
     expect(await call("mcp:web.press", { key: "Buy", reason: "again" })).toMatch(HELD);
     await call(INVOKE_TOOL_NAME, press("Cancel"));
@@ -381,7 +388,7 @@ describe("a call that was stopped before it did anything", () => {
     "[DRY-RUN] Simulated run_command",
   ])("does not count as done when it reads %j", async (answer) => {
     let isStopped = true;
-    const { call } = await handedOver(
+    const { ledger, call } = await handedOver(
       [
         ["run_command", sh("./stage.sh")],
         ["run_command", sh("./deploy.sh")],
@@ -391,8 +398,10 @@ describe("a call that was stopped before it did anything", () => {
     );
     isStopped = false;
     expect(await call("run_command", sh("./deploy.sh"))).toBe("did ./deploy.sh");
-    expect(await call("run_command", sh("./deploy.sh"))).toMatch(HELD);
     expect(await call("run_command", sh("./stage.sh"))).toMatch(HELD);
+    // It has run now, which the next model has to know.
+    ledger.answering("cluster");
+    expect(await call("run_command", sh("./deploy.sh"))).toMatch(HELD);
   });
 
   it("does not count as done when the rules say so, however it reads", async () => {
@@ -406,7 +415,7 @@ describe("a call that was stopped before it did anything", () => {
     isStopped = true;
     await call("run_command", sh("./deploy.sh"));
     isStopped = false;
-    ledger.answering("local", { peerDropped: true });
+    ledger.answering("local");
     expect(await call("run_command", sh("./deploy.sh"))).toBe("did ./deploy.sh");
     expect(rules.asked).toEqual([]);
     // Something was done since, so it is asked about at once.
@@ -458,9 +467,9 @@ describe("what runs again without a question", () => {
       expect(await call("run_command", sh("npm test", "again"))).toMatch(HELD);
       await call(tool, args);
       expect(await call("run_command", sh("npm test"))).toBe("did npm test");
-      // The files are the same as at that last run.
-      expect(await call("run_command", sh("npm test"))).toMatch(HELD);
-      expect(ran.filter((did) => did === "npm test")).toHaveLength(2);
+      // That last run was the model's own, which it may repeat as in any other reply.
+      expect(await call("run_command", sh("npm test"))).toBe("did npm test");
+      expect(ran.filter((did) => did === "npm test")).toHaveLength(3);
     },
   );
 
@@ -525,7 +534,7 @@ describe("what runs again without a question", () => {
       const call = through(ledger.guard(functions));
       for (let step = 0; step < 3; step += 1) {
         // With a peer that is switched off, every step asks it first and is then answered here.
-        ledger.answering(by, { peerDropped: by === "local" });
+        ledger.answering(by);
         await call("mcp:web.press", { key: "PageDown" });
       }
       expect(ran).toEqual(["PageDown", "PageDown", "PageDown"]);
@@ -635,6 +644,298 @@ describe("a second run", () => {
     }
     expect(ran).toEqual(["./deploy.sh"]);
   });
+});
+
+const type = (text: string): [string, Record<string, unknown>] => [
+  "operate",
+  { action: "type", window: "New contact", text },
+];
+const key = (keys: string): [string, Record<string, unknown>] => [
+  "operate",
+  { action: "key", window: "New contact", keys },
+];
+
+describe("what the model answering now does for the first time", () => {
+  it.each([
+    ["the keys and texts of a form", [type("Ann"), key("tab"), type("Lee"), key("tab")]],
+    ["the same key several times", [key("page down"), key("page down"), key("enter")]],
+    [
+      "the next song, twice",
+      [
+        ["sound", { action: "next" }],
+        ["sound", { action: "next" }],
+      ],
+    ],
+    [
+      "a script of its own, twice",
+      [
+        ["run_command", sh("./send.sh")],
+        ["run_command", sh("./send.sh")],
+      ],
+    ],
+  ] as [string, [string, Record<string, unknown>][]][])(
+    "is not taken for a repeat: %s",
+    async (_what, calls) => {
+      const rules = askingRules(() => false);
+      const { ran, call } = await handedOver([["run_command", sh("./deploy.sh")]], rules);
+      for (const [tool, args] of [...calls, ...calls]) {
+        expect(await call(tool, args)).not.toMatch(/Not run again/);
+      }
+      expect(ran).toHaveLength(1 + 2 * calls.length);
+      expect(rules.asked).toEqual([]);
+      // What the peer did is still its.
+      expect(await call("run_command", sh("./deploy.sh"))).toMatch(HELD);
+    },
+  );
+
+  it("stays its own when the peer is asked for the next step and gives nothing", async () => {
+    const rules = askingRules(() => false);
+    const { ledger, ran, call } = await handedOver([["run_command", sh("./deploy.sh")]], rules);
+    for (let step = 0; step < 3; step += 1) {
+      ledger.answering("local");
+      await call(...key("enter"));
+    }
+    expect(ran).toEqual(["./deploy.sh", "enter", "enter", "enter"]);
+    expect(rules.asked).toEqual([]);
+  });
+});
+
+describe("a form that was being filled in when the peer dropped out", () => {
+  const before = [type("Ann"), key("tab"), type("Lee")];
+
+  it("is gone on with", async () => {
+    const rules = askingRules(() => false);
+    const { ran, call } = await handedOver(before, rules);
+    for (const [tool, args] of [key("tab"), type("Oslo"), key("tab"), type("555")]) {
+      expect(await call(tool, args)).toMatch(/^did /);
+    }
+    expect(ran.join(" ")).toBe("Ann tab Lee tab Oslo tab 555");
+    expect(rules.asked).toEqual([]);
+  });
+
+  it("is not filled in twice when the model starts it from the top", async () => {
+    const rules = askingRules(() => false);
+    const { ran, call } = await handedOver(before, rules);
+    for (const [tool, args] of before) expect(await call(tool, args)).toMatch(HELD);
+    for (const [tool, args] of [key("tab"), type("Oslo"), key("tab"), type("555")]) {
+      expect(await call(tool, args)).toMatch(/^did /);
+    }
+    expect(ran.join(" ")).toBe("Ann tab Lee tab Oslo tab 555");
+    expect(rules.asked).toEqual([]);
+  });
+
+  it("is told to the next model key by key", async () => {
+    const { ledger } = await handedOver([type("Ann"), key("tab"), type("Lee"), key("tab")]);
+    expect(ledger.handOverNote()?.match(/\btab\b.*->/g)).toHaveLength(2);
+  });
+
+  it("has a key asked about that may send it a second time", async () => {
+    const rules = askingRules(() => false);
+    const { ran, call } = await handedOver(
+      [type("Hi"), key("enter"), ["write_file", { path: "n.txt", content: "x" }]],
+      rules,
+    );
+    await call(...type("Bye"));
+    expect(await call(...key("enter"))).toMatch(/not approved/);
+    expect(rules.asked).toHaveLength(1);
+    expect(ran).toEqual(["Hi", "enter", "n.txt", "Bye"]);
+  });
+});
+
+describe("a call that found nothing to do", () => {
+  it.each([
+    ["sound", { action: "play" }, "No player is open, so there is nothing to control."],
+    ["windows", { action: "focus", window: "Spotify" }, 'No open window matches "Spotify".'],
+    ["operate", { action: "press", name: "Save" }, "That window is gone."],
+    ["operate", { action: "click", name: "Save" }, "Nothing was clicked: say which words."],
+    [
+      "run_command",
+      sh("./deploy.sh"),
+      "That failed: this command was not made, because no undo copy could be kept. Disk full.",
+    ],
+  ] as [string, Record<string, unknown>, string][])(
+    "%s %j is made as if for the first time",
+    async (tool, args, answer) => {
+      let isBefore = true;
+      const rules = askingRules(() => false);
+      const { ledger, call } = await handedOver([[tool, args]], rules, () =>
+        isBefore ? answer : "Done.",
+      );
+      isBefore = false;
+      expect(ledger.handOverNote()).toBeNull();
+      expect(await call(tool, args)).toBe("Done.");
+      expect(rules.asked).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["sound", { action: "next" }, "Done. Now Playing: Nothing Else Matters"],
+    ["windows", { action: "close", window: "Spotify" }, 'Done: close "Spotify" (Spotify).'],
+    // Not Astra's own words, so nothing is read into them.
+    ["mcp:web.press", { key: "Buy" }, "No errors. The order was placed."],
+    ["run_command", sh("./deploy.sh"), "Exit code 1 (failed).\nNothing was left to upload."],
+    ["run_command", sh("./deploy.sh"), "That failed: the connection was closed."],
+  ] as [string, Record<string, unknown>, string][])(
+    "is not one like %s %j, which answered %j",
+    async (tool, args, answer) => {
+      const { ran, call } = await handedOver([[tool, args]], undefined, () => answer);
+      expect(await call(tool, args)).toMatch(HELD);
+      expect(ran).toHaveLength(1);
+    },
+  );
+});
+
+describe("a command that may be only a look, a test or a build", () => {
+  it.each([
+    'curl -s "http://192.168.1.50/relay/0?turn=toggle"',
+    'curl -s "http://localhost:3000/api/order?item=5"',
+    "docker config rm site",
+    "turbo run test deploy",
+    "./test-and-commit.sh",
+    "npm run build:ship",
+  ])("%s does not run twice by itself, and the next model is told of it", async (command) => {
+    const { ledger, ran, call } = await handedOver([["run_command", sh(command)]]);
+    expect(ledger.handOverNote()).toMatch(/ALREADY executed/);
+    await call("write_file", { path: "a.ts", content: "fixed" });
+    expect(await call("run_command", sh(command))).toMatch(HELD);
+    expect(ran).toEqual([command, "a.ts"]);
+  });
+
+  it.each(["curl -s http://localhost:3000/health", "curl -s localhost:3000", "docker config ls"])(
+    "%s is a look",
+    async (command) => {
+      const { ledger, ran, call } = await handedOver([["run_command", sh(command)]]);
+      expect(ledger.handOverNote()).toBeNull();
+      await call("run_command", sh(command));
+      expect(ran).toEqual([command, command]);
+    },
+  );
+
+  it.each([
+    "sh ./gradlew assembleRelease",
+    "./gradlew bundleRelease",
+    "npm run build:release",
+    "make dist",
+    "dotnet publish -c Release",
+    "python setup.py build",
+    "turbo run lint test build",
+    "./test-and-build.sh",
+  ])("%s runs again after a fix, and only then", async (command) => {
+    const { ran, call } = await handedOver([["run_command", sh(command)]]);
+    expect(await call("run_command", sh(command))).toMatch(HELD);
+    await call("write_file", { path: "a.ts", content: "fixed" });
+    expect(await call("run_command", sh(command))).toBe(`did ${command}`);
+    expect(ran).toEqual([command, "a.ts", command]);
+  });
+
+  it("is asked about once, and is then run again after every fix", async () => {
+    const rules = askingRules(() => true);
+    const { ledger, ran, call } = await handedOver(
+      [["run_command", sh("npm run build:ship")]],
+      rules,
+    );
+    for (const content of ["one", "two", "three"]) {
+      await call("write_file", { path: "a.ts", content });
+      expect(await call("run_command", sh("npm run build:ship"))).toBe("did npm run build:ship");
+    }
+    expect(rules.asked).toHaveLength(1);
+    expect(ran.filter((did) => did === "npm run build:ship")).toHaveLength(4);
+    // The yes was given for what one model did.
+    ledger.answering("cluster");
+    expect(await call("run_command", sh("npm run build:ship"))).toMatch(HELD);
+  });
+});
+
+describe("a change that failed before the hand-over", () => {
+  const fix: [string, Record<string, unknown>] = ["write_file", { path: "a.ts", content: "fixed" }];
+
+  it("is asked about at once when something was done about it, and the question says so", async () => {
+    const rules = askingRules(() => true);
+    const answer = (): string => "Exit code 2 (failed).\nmissing name";
+    const { ran, call } = await handedOver(
+      [["run_command", sh("make release")], fix],
+      rules,
+      answer,
+    );
+    await call("run_command", sh("make release"));
+    expect(rules.asked).toHaveLength(1);
+    expect(rules.asked[0]).toMatch(/already ran once in this reply and failed/);
+    expect(ran).toEqual(["make release", "a.ts", "make release"]);
+  });
+
+  it.each([
+    ["it worked", [["run_command", sh("make release")], fix], "Exit code 0 (success)."],
+    ["nothing was done since", [["run_command", sh("make release")]], "Exit code 2 (failed)."],
+  ] as [string, [string, Record<string, unknown>][], string][])(
+    "gives back its result first when %s",
+    async (_when, before, answer) => {
+      const rules = askingRules(() => true);
+      const { ran, call } = await handedOver(before, rules, () => answer);
+      expect(await call("run_command", sh("make release"))).toMatch(HELD);
+      expect(rules.asked).toEqual([]);
+      expect(ran).toHaveLength(before.length);
+    },
+  );
+});
+
+describe("a line the shell could not read", () => {
+  const line = './notify.sh\n./deploy.sh "live';
+
+  it.each([
+    "bash: -c: line 2: unexpected EOF while looking for matching `\"'",
+    "/bin/bash: -c: line 3: syntax error: unexpected end of file",
+    "sh: 2: Syntax error: Unterminated quoted string",
+    "deploy.bat was unexpected at this time.",
+  ])("is not said to have run: %s", async (error) => {
+    const rules = askingRules(() => true);
+    const { ledger, call } = await handedOver([["run_command", sh(line)]], rules, (did) =>
+      did === line ? `Exit code 2 (failed).\n${error}` : `did ${did}`,
+    );
+    expect(ledger.handOverNote()).toMatch(/not all of it may have been run/);
+    expect(await call("run_command", sh("./notify.sh"))).toBe("did ./notify.sh");
+    expect(rules.asked).toEqual([expect.stringMatching(/may have done this already/)]);
+  });
+
+  it("is told from a slip inside the script that ran", async () => {
+    const { call } = await handedOver(
+      [["run_command", sh("./deploy.sh")]],
+      undefined,
+      () => "Exit code 2 (failed).\nuploaded\n./deploy.sh: line 9: syntax error near `fi'",
+    );
+    expect(await call("run_command", sh("./deploy.sh"))).toMatch(HELD);
+  });
+});
+
+describe("the same script by another path", () => {
+  it.each([
+    "$PWD/deploy.sh",
+    "app/../deploy.sh",
+    "eval ./deploy.sh",
+    ". ./deploy.sh",
+    "sh < deploy.sh",
+  ])("%s is known to be it", async (command) => {
+    const { ran, call } = await handedOver([["run_command", sh("./deploy.sh")]]);
+    expect(await call("run_command", sh(command))).toMatch(HELD);
+    expect(ran).toEqual(["./deploy.sh"]);
+  });
+
+  it.each(["/srv/shop/app/deploy.sh", "app/deploy.sh"])("%s may be it", async (command) => {
+    const rules = askingRules(() => false);
+    const { ran, call } = await handedOver([["run_command", sh("cd app && ./deploy.sh")]], rules);
+    expect(await call("run_command", sh(command))).toMatch(MAY_BE_DONE);
+    expect(rules.asked).toHaveLength(1);
+    expect(ran).toHaveLength(1);
+  });
+
+  it.each(["other/deploy.sh", "../deploy.sh", "app/deploy.sh --stage", "app/deploy2.sh"])(
+    "%s is another one",
+    async (command) => {
+      const rules = askingRules(() => false);
+      const { call } = await handedOver([["run_command", sh("cd app && ./deploy.sh")]], rules);
+      expect(await call("run_command", sh(command))).toBe(`did ${command}`);
+      expect(rules.asked).toEqual([]);
+    },
+  );
 });
 
 describe("toolVerdict for a call that already ran", () => {
@@ -886,7 +1187,7 @@ describe("the brain's side of a second run", () => {
         };
         ledger.answering("cluster");
         await write();
-        ledger.answering("local", { peerDropped: true });
+        ledger.answering("local");
         await write();
         await write();
         prompt.say("Done.");
@@ -935,7 +1236,7 @@ describe("the brain's side of a second run", () => {
       };
       ledger.answering("cluster");
       await write(guarded, "notes.txt");
-      ledger.answering("local", { peerDropped: true });
+      ledger.answering("local");
       await write(guarded, "notes.txt");
       await write(guarded, "notes.txt");
       // Outside her folder, so this is a question of its own.
