@@ -27,6 +27,7 @@ import {
   describeRecalledForTurn,
   filterSupersededMemories,
   isHistoricalMemoryQuery,
+  overtakenNotesFor,
 } from "../recall.ts";
 import { isOfferableWorkflow, isSavedTask } from "../savedTasks.ts";
 import { recallProceduralSkillsForPlanning } from "../skillPlanningHook.ts";
@@ -576,6 +577,19 @@ export async function buildTurnNotesHelper(ctx: {
         keys.push(keyOf(item));
         includedIds.add(item.id);
       }
+    }
+  }
+
+  if (historicalQuery && !ctx.options.tainted && allMemories) {
+    const overtaken = overtakenNotesFor(trimmed, allMemories, {
+      userAddress,
+      exclusionPolicy: activeExclusion,
+      skip: (item) => includedIds.has(item.id) || ctx.notesGiven.has(`${item.id}@${item.updatedAt}`),
+    });
+    if (overtaken.length > 0) sections.push(describeRecalled(overtaken, userAddress));
+    for (const { memory: item } of overtaken) {
+      keys.push(`${item.id}@${item.updatedAt}`);
+      includedIds.add(item.id);
     }
   }
 

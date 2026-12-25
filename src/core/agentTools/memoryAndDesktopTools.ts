@@ -30,7 +30,7 @@ import {
 import { describeNoteAge } from "../memory/noteSuccession.ts";
 import { mayDisagree } from "../polarity.ts";
 import { TOOLS } from "../permissions.ts";
-import { filterSupersededMemories } from "../recall.ts";
+import { filterSupersededMemories, overtakenNotesFor } from "../recall.ts";
 import { sanitizeVisualText } from "../riskRules.ts";
 import { verifyMemoryWriteEntailment } from "../runtimeTruth.ts";
 import {
@@ -580,12 +580,21 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
           ].slice(0, 8);
           // Two lines: her words for the search and his request are read as separate sentences.
           const queryForSupersede = `${input.query}\n${host.currentOwnerMessage?.() ?? ""}`.trim();
-          const found = filterSupersededMemories(
-            rawFound.map((memory) => ({ memory })),
-            host.memory.all(),
-            queryForSupersede,
-            host.userAddress?.(),
-          );
+          const userAddress = host.userAddress?.();
+          const saved = host.memory.all();
+          const found = [
+            ...filterSupersededMemories(
+              rawFound.map((memory) => ({ memory })),
+              saved,
+              queryForSupersede,
+              userAddress,
+            ),
+            ...overtakenNotesFor(queryForSupersede, saved, {
+              userAddress,
+              exclusionPolicy: host.exclusionPolicy ?? null,
+              skip: ({ id }) => rawFound.some((memory) => memory.id === id),
+            }),
+          ];
           return found.length > 0
             ? found
                 .map(({ memory, age }) =>

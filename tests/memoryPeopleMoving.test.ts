@@ -484,6 +484,89 @@ describe("what she is shown", () => {
     }
     expect(await notesFor("Where did I live in 2023?")).toContain("Mexico City");
   });
+
+  describe("when no search finds the note", () => {
+    const NOTES: readonly [Memory["kind"], string, string][] = [
+      ["profile", "Captain lives in Oslo.", OLD_DAY],
+      ["profile", "Captain moved to Berlin.", NEW_DAY],
+      ["fact", "Captain uses VS Code as his editor.", OLD_DAY],
+      ["fact", "Captain switched his editor from VS Code to Zed.", NEW_DAY],
+      ["fact", "Captain's sister Anna lives in Paris.", OLD_DAY],
+      ["fact", "Captain's sister Anna moved to Dublin.", NEW_DAY],
+    ];
+    async function notesFor(
+      text: string,
+      options: { tainted?: boolean; leavesMachine?: boolean } = {},
+      extra: { given?: readonly string[]; excluded?: string } = {},
+    ): Promise<string> {
+      const store = await storeWith(NOTES);
+      const all = store.all();
+      const given = all
+        .filter((memory) => extra.given?.includes(memory.text))
+        .map((memory) => `${memory.id}@${memory.updatedAt}`);
+      const ctx = {
+        deps: {
+          recall: { relevant: () => Promise.resolve([]) },
+          memory: { all: () => all },
+          config: { value: { character: { userAddress: "Captain" }, memory: {} } },
+          engine: {},
+        },
+        exclusionPolicy: { isMemoryExcluded: ({ text: note }: Memory) => note === extra.excluded },
+        saidBefore: undefined,
+        notesGiven: new Set(given),
+        text,
+        options,
+      } as unknown as Parameters<typeof buildTurnNotesHelper>[0];
+      return (await buildTurnNotesHelper(ctx))?.text ?? "";
+    }
+
+    it("still gives his old home to a request that needs it, marked as past", async () => {
+      for (const request of [
+        "What was my old address?",
+        "I need my previous address for a tax form",
+        "Can you look up my old address?",
+      ]) {
+        const notes = await notesFor(request);
+        expect(notes, request).toContain(
+          `Captain lives in Oslo. (saved ${OLD_DAY}, the home in it has changed since)`,
+        );
+        expect(notes, request).not.toContain("VS Code");
+      }
+      const editor = await notesFor("Which editor did I use before Zed?");
+      expect(editor).toContain(
+        `Captain uses VS Code as his editor. (saved ${OLD_DAY}, this has changed since)`,
+      );
+      expect(editor).not.toContain("Oslo");
+    });
+
+    it("puts the note about the person he names first", async () => {
+      const notes = await notesFor("Where did Anna live before Dublin?");
+      expect(notes).toContain("Captain's sister Anna lives in Paris.");
+      expect(notes.indexOf("Paris")).toBeLessThan(`${notes}Oslo`.indexOf("Oslo"));
+    });
+
+    it("gives none for how things are now, or for a past none of them is about", async () => {
+      for (const request of [
+        "Where do I live?",
+        "What's my address?",
+        "Which editor do I use?",
+        "Did we win?",
+        "What was my first salary?",
+      ]) {
+        const notes = await notesFor(request);
+        expect(notes, request).not.toMatch(/Oslo|Paris|uses VS Code/);
+      }
+    });
+
+    it("never gives one that is excluded, was given already, or in a turn others can steer", async () => {
+      const home = "Captain lives in Oslo.";
+      const asked = "What was my old address?";
+      expect(await notesFor(asked, {}, { excluded: home })).not.toContain("Oslo");
+      expect(await notesFor(asked, {}, { given: [home] })).not.toContain("Oslo");
+      expect(await notesFor(asked, { tainted: true })).not.toContain("Oslo");
+      expect(await notesFor(asked, { leavesMachine: true })).not.toContain("Oslo");
+    });
+  });
 });
 
 describe("a question about someone's past", () => {
@@ -588,6 +671,62 @@ const wordEmbedder: Embedder = {
     }),
 };
 
+/** What the memory tools need of the app in a turn where he said `said`. */
+function toolHost(memory: MemoryStore, db: HerStore, dir: string, said: string): ToolHost {
+  let steps = 0;
+  return {
+    memory,
+    recall: new Recall(memory, wordEmbedder, db),
+    policy: () => ({ workspace: dir, readOutsideText: false }),
+    ownerWords: () => [said],
+    turnOwnerText: () => said,
+    turnEvidenceText: () => said,
+    currentOwnerMessage: () => said,
+    step: () => (steps += 1),
+    ask: async () => ({ approved: true as const }),
+    learnAddresses: () => undefined,
+    noteOutsideText: () => undefined,
+    noteChange: () => undefined,
+    signal: () => undefined,
+    activity: () => undefined,
+    ran: () => undefined,
+    log: () => undefined,
+  } as unknown as ToolHost;
+}
+
+describe("the recall tool, after he moved", () => {
+  it.each([
+    ["I need my previous address for a tax form", "previous address", true],
+    ["Tell the bank my former address", "address bank", true],
+    ["Where do I live?", "where Captain lives", false],
+    ["Which address is on file?", "address", false],
+  ])("for %s (searching %s) finds the old home: %s", async (said, query, found) => {
+    const dir = await tempDir();
+    const db = new HerStore(join(dir, "her.db"));
+    try {
+      const memory = new MemoryStore(join(dir, "memory.json"), db);
+      await memory.load();
+      for (const [text, day] of [
+        ["Captain lives in Oslo.", OLD_DAY],
+        ["Captain moved to Berlin.", NEW_DAY],
+      ] as const) {
+        const at = `${day}T00:00:00.000Z`;
+        await memory.save({ kind: "fact", text, createdAt: at, updatedAt: at });
+      }
+      const recall = createTools(toolHost(memory, db, dir, said))[TOOLS.recall]?.handler as (
+        input: unknown,
+      ) => Promise<string>;
+      const answer = await recall({ query });
+      if (found) {
+        expect(answer).toMatch(/Captain lives in Oslo\..*the home in it has changed since/);
+        expect(answer.split("Captain lives in Oslo.")).toHaveLength(2);
+      } else expect(answer).not.toContain("Oslo");
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe("remember, when it is not told which note is corrected", () => {
   /** Saves `text` after he said `said`, and tells whether his older note was set aside. */
   async function setsAside(
@@ -607,25 +746,7 @@ describe("remember, when it is not told which note is corrected", () => {
         source: "explicit",
         provenanceClass: "owner_direct",
       });
-      let steps = 0;
-      const host = {
-        memory,
-        recall: new Recall(memory, wordEmbedder, db),
-        policy: () => ({ workspace: dir, readOutsideText: false }),
-        ownerWords: () => [said],
-        turnOwnerText: () => said,
-        turnEvidenceText: () => said,
-        currentOwnerMessage: () => said,
-        step: () => (steps += 1),
-        ask: async () => ({ approved: true as const }),
-        learnAddresses: () => undefined,
-        noteOutsideText: () => undefined,
-        noteChange: () => undefined,
-        signal: () => undefined,
-        activity: () => undefined,
-        ran: () => undefined,
-        log: () => undefined,
-      } as unknown as ToolHost;
+      const host = toolHost(memory, db, dir, said);
       const remember = createTools(host)[TOOLS.remember]?.handler as (
         input: unknown,
       ) => Promise<string>;
