@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { ConfigStore, SETTINGS_LOCKED_NOTHING_SAVED } from "../src/core/config.ts";
+import { ConfigSchema, ConfigStore, SETTINGS_LOCKED_NOTHING_SAVED } from "../src/core/config.ts";
 import { DEFAULT_PARALLEL_SLOTS } from "../src/core/llamaServerBackend.ts";
 import {
   CONFIG_SEALED_FILE,
@@ -275,17 +275,30 @@ describe("ConfigStore on sealed storage", () => {
       store.value.inference.managedLlamaServer?.parallelSlots;
 
     const older = await load({ managedLlamaServer: { enabled: true, parallelSlots: 1 } });
-    expect(older.value.inference.managedLlamaServer).toMatchObject({
-      enabled: true,
-      parallelSlots: 2,
-      singleSlotChosen: true,
-    });
-    // A one from here on was written by the owner, and any other number always was.
-    expect(slots(await load({ managedLlamaServer: { parallelSlots: 1, singleSlotChosen: true } }))).toBe(1);
+    expect(older.value.inference.managedLlamaServer).toMatchObject({ enabled: true, parallelSlots: 2 });
+    // Any other number was always the owner's.
     expect(slots(await load({ managedLlamaServer: { parallelSlots: 4 } }))).toBe(4);
     // Unsaved, or saved without a count, means the same number.
     expect(slots(await load({ managedLlamaServer: { enabled: true } }))).toBe(DEFAULT_PARALLEL_SLOTS);
     expect((await load({})).value.inference.managedLlamaServer).toBeUndefined();
+  });
+
+  it("keeps the first single slot the owner sets on this version, new or updated", async () => {
+    // No settings yet, settings of an older version without the server, and with it.
+    const before = [undefined, {}, { inference: { managedLlamaServer: { enabled: true } } }];
+    for (const content of before) {
+      const file = await configFile(content);
+      const storage = new MemoryStorage();
+      const start = async (): Promise<ConfigStore> => {
+        const store = new ConfigStore(file);
+        store.useSealedStorage(storage);
+        await store.load();
+        return store;
+      };
+      const oneSlot = { inference: { managedLlamaServer: { enabled: true, parallelSlots: 1 } } };
+      await (await start()).update({ inference: ConfigSchema.parse(oneSlot).inference });
+      expect((await start()).value.inference.managedLlamaServer?.parallelSlots).toBe(1);
+    }
   });
 
   it("keeps sealed tokens when config.json is missing or invalid", async () => {

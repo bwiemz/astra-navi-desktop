@@ -1009,6 +1009,23 @@ export function findCatalogEntry(presetId: string): RollingModelEntry | null {
   return ROLLING_MODEL_CATALOG.find((entry) => entry.presetId === presetId) ?? null;
 }
 
+/**
+ * The catalog model a server runs: the one `modelId` names, or the one whose file is loaded. A
+ * brain chosen by name reaches the server as a path alone, and its catalog id is not in the path.
+ */
+export function catalogModelForServer(
+  modelId: string | null | undefined,
+  modelPath: string | null | undefined,
+): BrainModel | null {
+  const named = modelId ? findCatalogEntry(modelId) : null;
+  if (named) return named.model;
+  const fileName = modelPath ? basename(modelPath).toLowerCase() : "";
+  return (
+    ROLLING_MODEL_CATALOG.find((entry) => entry.model.fileName.toLowerCase() === fileName)?.model ??
+    null
+  );
+}
+
 /** Resolves `"auto"`, a tier ID, a rolling catalog `presetId`, or an absolute `.gguf` path. */
 export function resolvePresetChoice(
   choice: BrainChoice,

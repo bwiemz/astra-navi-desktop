@@ -63,7 +63,7 @@ export interface CloudCascadeRpcContext {
   recallModelStatus: () => RecallModelStatus;
   allowRecallModelDownload: (options?: { wait?: boolean }) => Promise<RecallModelStatus>;
   helperModelStatus: () => HelperModelStatus[];
-  fasterReplies: Pick<FasterRepliesController, "buildRpcHandlers" | "removeWithoutBrain">;
+  fasterReplies: Pick<FasterRepliesController, "brainRemoved">;
   allowHelperModelDownload: (
     keys: readonly HelperModelKey[],
     options?: { wait?: boolean },
@@ -183,13 +183,14 @@ export function buildCloudCascadeRpcHandlers(
       const id = typeof params["id"] === "string" ? params["id"].trim() : "";
       if (!id) throw new Error('models.custom.remove requires "id".');
       const wasActive = deps.config.value.customBrain.activeCustomBrainId === id;
+      const brainPath = deps.config.value.customBrain.models.find((m) => m.id === id)?.localPath;
       const result = await customBrainManager.remove(id, {
         deleteFiles: params["deleteFiles"] === true,
       });
       if (result.removed && wasActive) {
         await applyActivatedCustomBrain(null);
       }
-      if (result.deletedFiles) await fasterReplies.removeWithoutBrain();
+      if (result.deletedFiles && brainPath) await fasterReplies.brainRemoved(brainPath);
       const ipcServer = deps.getIpcServer();
       ipcServer?.broadcastEvent("config:changed", { keys: ["customBrain"] });
       ipcServer?.broadcastEvent("presence:changed", {});
@@ -489,7 +490,6 @@ export function buildCloudCascadeRpcHandlers(
       }
       return { models: await allowHelperModelDownload(keys) };
     },
-    ...fasterReplies.buildRpcHandlers(),
     "routing.getPolicy": () => ({
       rules: deps.getDataRoutingPolicy()?.getRules() ?? [],
     }),

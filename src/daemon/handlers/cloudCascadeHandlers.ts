@@ -1172,7 +1172,7 @@ export function createCloudCascadeHandlers(
   }
 
   function buildRpcHandlers(): Record<string, DaemonRpcHandler> {
-    return buildCloudCascadeRpcHandlers({
+    const cascade = buildCloudCascadeRpcHandlers({
       deps,
       getManagedLlamaServer: () => managedLlamaServer,
       getDistributedFabric: () => distributedFabric,
@@ -1190,6 +1190,7 @@ export function createCloudCascadeHandlers(
       setForcedOffline,
       runHybrid,
     });
+    return { ...cascade, ...fasterReplies.buildRpcHandlers() };
   }
 
   /** The server binary the managed server would run now, held or not; null with no server. */

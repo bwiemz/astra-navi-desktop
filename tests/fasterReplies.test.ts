@@ -7,7 +7,7 @@ import { ConfigStore } from "../src/core/config.ts";
 import {
   describeFasterReplies,
   draftForBrain,
-  draftsWithoutBrain,
+  draftLeftBy,
   serverKnowsDraft,
   type FasterRepliesFacts,
 } from "../src/core/fasterReplies.ts";
@@ -126,12 +126,28 @@ describe("what Settings says about it", () => {
   });
 
   it("says how a download goes, and how it failed", () => {
-    expect(say({ download: { percent: 34 } })).toMatchObject({ state: "downloading" });
-    expect(say({ download: { percent: 34 } }).detail).toContain("34 %");
+    const going = say({ download: { draft: DRAFT, percent: 34 } });
+    expect(going).toMatchObject({ state: "downloading", id: DRAFT.id, sizeMb: 766 });
+    expect(going.detail).toMatch(/^Downloading about 766 MB .* 34 % done\.$/);
     expect(say({ download: { failure: "HTTP 503" } })).toMatchObject({
       state: "failed",
       detail: "The download did not finish: HTTP 503",
     });
+  });
+
+  it("shows a download that runs whatever else is so, and says whose it is", () => {
+    const download = { draft: DRAFT, percent: 34 };
+    for (const facts of [
+      { draft: SMALL_DRAFT },
+      { draft: null },
+      { draft: null, server: "other-provider" },
+      { server: "built-in-engine" },
+      { choice: "off" },
+    ] as Partial<FasterRepliesFacts>[]) {
+      const view = say({ ...facts, download });
+      expect(view).toMatchObject({ state: "downloading", id: DRAFT.id, sizeMb: 766, onDisk: false });
+      expect(/of another brain: about 766 MB/.test(view.detail)).toBe(facts.draft !== undefined);
+    }
   });
 });
 
@@ -174,20 +190,41 @@ describe("the helper that belongs to a brain", () => {
     expect(serverKnowsDraft(DRAFT, null)).toBe(false);
   });
 
-  it("is left over once no brain of its kind is here, wherever that brain is kept", () => {
-    const files = new Set([
-      `/m/${DRAFT.fileName}`,
-      `/m/${SMALL_DRAFT.fileName}`,
-      `/m/${BRAIN_MODELS.small.fileName}`,
-      // A general model that other features use is never one of these.
-      "/m/Qwen3.5-0.8B-Q4_K_M.gguf",
-    ]);
-    const left = (elsewhere: string[]): string[] =>
-      draftsWithoutBrain("/m", elsewhere, (path) => files.has(path)).map((asset) => asset.id);
-    expect(left([])).toEqual([DRAFT.id]);
-    files.add("/m/custom/mine/Qwen3.5-9B-Q6_K.gguf");
-    expect(left(["/m/custom/mine/Qwen3.5-9B-Q6_K.gguf"])).toEqual([]);
-    expect(left(["/gone/Qwen3.5-9B-Q6_K.gguf"])).toEqual([DRAFT.id]);
+  it("is left over when its own brain was removed and nothing else uses it", () => {
+    const dir = join("/", "m");
+    const removed = join(dir, "custom", "mine", "Qwen3.5-9B-Q6_K.gguf");
+    const left = (
+      uses: { brains?: string[]; draftPath?: string } = {},
+      files: string[] = [],
+      brain = removed,
+    ): string | undefined =>
+      draftLeftBy(
+        brain,
+        dir,
+        { brains: uses.brains ?? [], draftPath: uses.draftPath ?? "" },
+        (path) => files.includes(path),
+      )?.id;
+    expect(left()).toBe(DRAFT.id);
+    // Brains of another kind use other helpers.
+    expect(left({ brains: ["", "/elsewhere/my-brain.gguf"] })).toBe(DRAFT.id);
+    expect(left({}, [join(dir, BRAIN_MODELS.small.fileName)])).toBe(DRAFT.id);
+    expect(left({ draftPath: join(dir, SMALL_DRAFT.fileName) })).toBe(DRAFT.id);
+    // The settings file may still name the brain whose files are gone.
+    expect(left({ brains: [removed] })).toBe(DRAFT.id);
+
+    // Its catalog brain is here, or is being downloaded again.
+    const catalogBrain = join(dir, BRAIN_MODELS.standard.fileName);
+    expect(left({}, [catalogBrain])).toBeUndefined();
+    expect(left({}, [`${catalogBrain}.part`])).toBeUndefined();
+    // A brain the owner set up counts even while its disk is away.
+    expect(left({ brains: ["/away/Qwen3.5-9B-Q8_0.gguf"] })).toBeUndefined();
+    // So does a helper named by hand, whatever brain it is for.
+    expect(
+      left({ brains: ["/elsewhere/my-brain.gguf"], draftPath: join(dir, DRAFT.fileName) }),
+    ).toBeUndefined();
+    // Removing a brain that has no helper takes none.
+    expect(left({}, [], join(dir, "custom", "x", "my-brain.gguf"))).toBeUndefined();
+    expect(left({}, [], join(dir, "custom", "x", "gemma-4-12b-it-Q4_K_M.gguf"))).toBeUndefined();
   });
 });
 
@@ -200,7 +237,7 @@ interface SetUp {
   /** Lets the running download end: with its file in place, or with an error. */
   end(error?: Error): Promise<void>;
   server: { stopped: number; running: boolean; turns: number };
-  state: { offline: boolean; turn: boolean };
+  state: { offline: boolean; turn: boolean; brain: "small" | "standard" };
 }
 
 async function setUp(
@@ -217,7 +254,7 @@ async function setUp(
   const draftPath = join(dir, DRAFT.fileName);
   const downloads: ResumableDownloadOptions[] = [];
   let finish: ((error?: Error) => void) | null = null;
-  const state = { offline: false, turn: false };
+  const state: SetUp["state"] = { offline: false, turn: false, brain: "standard" };
   const server = { stopped: 0, running: false, turns: 0 };
   const caps = await probeLlamaServerCapabilities("/bin/with-dflash", {
     execFileImpl: () =>
@@ -237,7 +274,11 @@ async function setUp(
   const faster = createFasterReplies({
     config,
     dataPath,
-    serverChoice: () => ({ useManaged: true, binaryPath: "/bin/with-dflash", modelPath: brainPath }),
+    serverChoice: () => ({
+      useManaged: true,
+      binaryPath: "/bin/with-dflash",
+      modelPath: join(dir, BRAIN_MODELS[state.brain].fileName),
+    }),
     getServer: () =>
       ({
         status: () => ({
@@ -346,6 +387,41 @@ describe("the download, after a yes", () => {
   });
 });
 
+describe("a change of brain while a helper is downloaded", () => {
+  it("still shows that download and lets it be stopped, then offers the new brain's", async () => {
+    const { faster, downloads, draftPath, state } = await setUp();
+    await faster.allow(DRAFT.id);
+    await writeFile(`${draftPath}.part`, "half");
+    state.brain = "small";
+    await writeFile(join(draftPath, "..", BRAIN_MODELS.small.fileName), "brain");
+    expect(await faster.status()).toMatchObject({ state: "downloading", id: DRAFT.id });
+    await expect(faster.allow(SMALL_DRAFT.id)).rejects.toThrow(/Stop it, or try again/);
+    expect(downloads).toHaveLength(1);
+
+    expect(await faster.remove(DRAFT.id)).toMatchObject({ state: "offered", id: SMALL_DRAFT.id });
+    expect(downloads[0]?.signal?.aborted).toBe(true);
+    expect(existsSync(`${draftPath}.part`)).toBe(false);
+    expect(await faster.allow(SMALL_DRAFT.id)).toMatchObject({
+      state: "downloading",
+      id: SMALL_DRAFT.id,
+    });
+    expect(downloads[1]?.url).toBe(SMALL_DRAFT.url);
+  });
+
+  it("lets it end, keeps the file, and then offers the new brain's", async () => {
+    const { faster, draftPath, state, end } = await setUp();
+    await faster.allow(DRAFT.id);
+    state.brain = "small";
+    await writeFile(join(draftPath, "..", BRAIN_MODELS.small.fileName), "brain");
+    await end();
+    expect(await faster.status()).toMatchObject({ state: "offered", id: SMALL_DRAFT.id });
+    expect(existsSync(draftPath)).toBe(true);
+    // Only what is shown can be removed: that file is the other brain's.
+    await expect(faster.remove(DRAFT.id)).rejects.toThrow(/brain has changed/);
+    expect(existsSync(draftPath)).toBe(true);
+  });
+});
+
 describe("removing it", () => {
   it("stops a download and deletes what it fetched", async () => {
     const { faster, draftPath, downloads } = await setUp();
@@ -375,16 +451,51 @@ describe("removing it", () => {
     expect(existsSync(verifiedMarkerPath(draftPath))).toBe(false);
   });
 
-  it("goes with its brain, and stays while one of its kind is here", async () => {
-    const { faster, draftPath, dir } = await setUp();
+  it("goes with its own brain only, and stays while something uses it", async () => {
+    const { faster, config, draftPath, dir, state } = await setUp();
+    const smallDraftPath = join(dir, SMALL_DRAFT.fileName);
     await sized(draftPath, DRAFT.sizeBytes);
-    await sized(join(dir, SMALL_DRAFT.fileName), SMALL_DRAFT.sizeBytes);
-    await faster.removeWithoutBrain();
-    expect(existsSync(draftPath)).toBe(true);
-    expect(existsSync(join(dir, SMALL_DRAFT.fileName))).toBe(false);
-    await rm(join(dir, BRAIN_MODELS.standard.fileName));
-    await faster.removeWithoutBrain();
-    expect(existsSync(draftPath)).toBe(false);
+    await sized(smallDraftPath, SMALL_DRAFT.sizeBytes);
+    const here = (): boolean[] => [draftPath, smallDraftPath].map((path) => existsSync(path));
+    const added = (name: string): string => join(dir, "custom", "mine", name);
+    await faster.brainRemoved(added("my-brain.gguf"));
+    await faster.brainRemoved(added("Qwen3.5-9B-Q6_K.gguf"));
+    expect(here()).toEqual([true, true]);
+    await faster.brainRemoved(added("Qwen3.5-4B-Q6_K.gguf"));
+    expect(here()).toEqual([true, false]);
+
+    // Her brain is chosen, though its file is not here at this moment.
+    const brainPath = join(dir, BRAIN_MODELS.standard.fileName);
+    await rm(brainPath);
+    await faster.brainRemoved(added("Qwen3.5-9B-Q6_K.gguf"));
+    expect(here()).toEqual([true, false]);
+
+    // Another is chosen, and the settings file names this helper.
+    state.brain = "small";
+    const nameByHand = (draftModelPath: string): Promise<void> =>
+      config.update({
+        inference: {
+          ...config.value.inference,
+          managedLlamaServer: {
+            enabled: true,
+            modelPath: "/elsewhere/my-brain.gguf",
+            modelId: "",
+            mmprojPath: "",
+            binaryPath: "",
+            port: 0,
+            enableMtp: false,
+            cpuMoeLayers: null,
+            parallelSlots: 2,
+            draftModelPath,
+          },
+        },
+      });
+    await nameByHand(draftPath);
+    await faster.brainRemoved(added("Qwen3.5-9B-Q6_K.gguf"));
+    expect(here()).toEqual([true, false]);
+    await nameByHand("");
+    await faster.brainRemoved(added("Qwen3.5-9B-Q6_K.gguf"));
+    expect(here()).toEqual([false, false]);
   });
 });
 

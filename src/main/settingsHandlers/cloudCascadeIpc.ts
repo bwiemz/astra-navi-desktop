@@ -1043,7 +1043,6 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
             enableMtp: typeof rec["enableMtp"] === "boolean" ? rec["enableMtp"] : (prev?.enableMtp ?? false),
             cpuMoeLayers: prev?.cpuMoeLayers ?? null,
             parallelSlots: prev?.parallelSlots ?? DEFAULT_PARALLEL_SLOTS,
-            singleSlotChosen: true,
           },
         },
       });
