@@ -231,6 +231,18 @@ describe.runIf(process.platform === "linux")("a promised undo", () => {
     }
   });
 
+  it("puts back a folder with names in it that start with dots", async () => {
+    const her = await herTools();
+    for (const name of ["...", "..dots", "..folder/in.txt"]) {
+      await mkdir(join(her.workspace, "sub", "..folder"), { recursive: true });
+      await writeFile(join(her.workspace, "sub", name), "ORIGINAL dots\n");
+    }
+    const before = await everything(her.home);
+    await her.run("rm -r sub");
+    expect(await her.takeBack()).toMatchObject({ ok: true });
+    expect(await everything(her.home)).toEqual(before);
+  });
+
   it("gives a file back the date it had with its text", async () => {
     const her = await herTools();
     const old = new Date("2020-01-02T03:04:05Z");

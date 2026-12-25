@@ -579,10 +579,7 @@ export async function undoRefusal(
         return UNDO_REFUSAL_REASONS.outside;
       }
       // By name only: a link met inside the folder now is the plan's to skip, as above.
-      const back = relative(path, resolve(path, rel));
-      if (back === "" || back.startsWith("..") || isAbsolute(back)) {
-        return UNDO_REFUSAL_REASONS.outside;
-      }
+      if (!isBelow(path, resolve(path, rel))) return UNDO_REFUSAL_REASONS.outside;
     }
   }
   const folders: unknown = record.newFolders ?? [];
