@@ -13,8 +13,20 @@ export interface TurnPlace {
   readonly home: string;
 }
 
-/** How many files are looked at before the answer is "not known": enough for what a build makes. */
+/**
+ * How much may still be looked at for one call before the answer is "not known": the names in the
+ * folders gone through to find where builds put things, and the files in there.
+ */
+export interface LookLeft {
+  names: number;
+  files: number;
+}
+/** Enough for what a build makes. */
 const MOST_LOOKED_AT = 500;
+export function fullLook(): LookLeft {
+  return { names: MOST_LOOKED_AT, files: MOST_LOOKED_AT };
+}
+
 const MOST_NAMED = 3;
 const MOST_CHARS_NAMED = 80;
 /** Where builds put what they make, of which "clean" clears away some or all. */
@@ -87,22 +99,24 @@ class Search {
   readonly found: string[] = [];
   private readonly since: number;
   private readonly place: TurnPlace;
-  private left = MOST_LOOKED_AT;
+  private readonly left: LookLeft;
 
-  constructor(since: number, place: TurnPlace) {
+  constructor(since: number, place: TurnPlace, left: LookLeft) {
     this.since = since;
     this.place = place;
+    this.left = left;
   }
 
   /** False when there is more than is looked at. */
   async through(start: readonly string[]): Promise<boolean> {
+    if (start.length > this.left.files) return false;
     const folders = await this.look(start);
     for (let at = 0; at < folders.length && this.found.length <= MOST_NAMED; at += 1) {
       const folder = folders[at] ?? "";
       const inside: string[] = [];
       let isAll = true;
       for await (const { name } of await opendir(folder)) {
-        isAll = inside.length < this.left;
+        isAll = inside.length < this.left.files;
         if (!isAll) break;
         inside.push(join(folder, name));
       }
@@ -114,7 +128,7 @@ class Search {
 
   /** Looks at these files, and returns the folders among them. */
   private async look(paths: readonly string[]): Promise<string[]> {
-    this.left -= paths.length;
+    this.left.files -= paths.length;
     const looked = await Promise.all(
       paths.map(async (path) => {
         const info = await lstat(path).catch((error: unknown) => {
@@ -138,15 +152,14 @@ class Search {
 }
 
 /** The folders in `folder`, and in the ones right below it, that a build puts things in. */
-async function outputFolders(folder: string): Promise<string[] | null> {
+async function outputFolders(folder: string, look: LookLeft): Promise<string[] | null> {
   const found: string[] = [];
   const below = [folder];
-  let left = MOST_LOOKED_AT;
   for (let at = 0; at < below.length; at += 1) {
     const parent = below[at] ?? folder;
     for await (const entry of await opendir(parent)) {
-      if (left === 0) return null;
-      left -= 1;
+      if (look.names === 0) return null;
+      look.names -= 1;
       if (!entry.isDirectory()) continue;
       const path = join(parent, entry.name);
       if (BUILD_OUTPUT.has(entry.name)) found.push(path);
@@ -171,17 +184,18 @@ export async function madeSince(
   folders: readonly string[],
   since: number,
   place: TurnPlace | null,
+  look: LookLeft = fullLook(),
 ): Promise<MadeSince | null> {
   if (place === null) return null;
   try {
     const start: string[] = [];
     for (const path of folders) {
       const folder = located(path.replace(EVERY, "") || ".", place);
-      const within = folder !== null && EVERY.test(path) ? await outputFolders(folder) : null;
+      const within = folder !== null && EVERY.test(path) ? await outputFolders(folder, look) : null;
       if (folder === null || (EVERY.test(path) && within === null)) return null;
       start.push(...(within ?? [folder]));
     }
-    const search = new Search(since, place);
+    const search = new Search(since, place, look);
     const isAll = await search.through(start);
     if (!isAll && search.found.length === 0) return null;
     return {

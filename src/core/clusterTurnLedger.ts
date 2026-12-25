@@ -11,8 +11,10 @@ import {
 import { isCodeRunTestsToolName } from "./ideBridge.ts";
 import {
   areGone,
+  fullLook,
   madeSince,
   mayBeIn,
+  type LookLeft,
   type MadeSince,
   type TurnPlace,
 } from "./madeSince.ts";
@@ -515,7 +517,11 @@ export class ClusterTurnLedger {
   }
 
   /** What clearing its folders once more would take away; null for nothing made since. */
-  private async lossIn(step: CommandStep, entry: LedgerEntry): Promise<Aftermath | null> {
+  private async lossIn(
+    step: CommandStep,
+    entry: LedgerEntry,
+    look: LookLeft,
+  ): Promise<Aftermath | null> {
     const { clears, surelyClears } = step;
     if (clears.length === 0 || !this.isDoneSince(entry)) return null;
     const since = this.entries.slice(this.entries.indexOf(entry) + 1).flatMap(({ steps }) => steps);
@@ -525,7 +531,7 @@ export class ClusterTurnLedger {
     const isElsewhere =
       makers.every(({ onlyWrites }) => onlyWrites) && !mayBeIn(clears, written, this.place);
     if (isElsewhere && !surelyClears) return null;
-    const made = await madeSince(clears, entry.endedAt, this.place);
+    const made = await madeSince(clears, entry.endedAt, this.place, look);
     if (made !== null) return made.names.length > 0 ? lossOf(step, made) : null;
     // Too much to look through, or not known where.
     return isElsewhere || !surelyClears ? null : lossOf(step, null);
@@ -545,6 +551,7 @@ export class ClusterTurnLedger {
     const ran: CommandStep[] = [];
     const losses: Aftermath[] = [];
     const gone: string[] = [];
+    const look = fullLook();
     let isNew = false;
     for (const step of steps) {
       const last =
@@ -554,7 +561,7 @@ export class ClusterTurnLedger {
         isNew ||= isDeed(step);
         continue;
       }
-      const loss = await this.lossIn(step, last.entry);
+      const loss = await this.lossIn(step, last.entry, look);
       if (loss === null && !isDeed(step)) continue;
       if (loss !== null) losses.push(loss);
       if (isGone) gone.push(...step.writes);

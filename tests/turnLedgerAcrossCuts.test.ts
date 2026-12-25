@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CascadeController, DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.ts";
 import { CascadeAwareSession } from "../src/core/cascadeSession.ts";
 import { ClusterTurnLedger } from "../src/core/clusterTurnLedger.ts";
-import { areGone, madeSince, mayBeIn } from "../src/core/madeSince.ts";
+import { areGone, fullLook, madeSince, mayBeIn } from "../src/core/madeSince.ts";
 import type { ChatSessionLike, RepeatedCallRules } from "../src/core/openaiBackend.ts";
 import type { MissionControl } from "../src/core/missions.ts";
 import { TOOLS } from "../src/core/permissions.ts";
@@ -439,6 +439,19 @@ describe("what is looked at on the disk", () => {
     rmSync(join(dir, "out"), { recursive: true });
     expect((await madeSince(["*"], since, place))?.names).toEqual([join("app", "dist", "a.js")]);
     expect((await madeSince(["nowhere"], since, place))?.names).toEqual([]);
+  });
+
+  it("ends at one limit for everything a single call clears away", async () => {
+    const place = { workspace: dir, home: dir };
+    for (const folder of ["a", "b"]) {
+      for (let at = 0; at < 300; at += 1) put(`${folder}/${at}.js`);
+    }
+    await aMoment();
+    const nothing = { names: [], hasMore: false };
+    const look = fullLook();
+    expect(await madeSince(["a"], Date.now(), place, look)).toEqual(nothing);
+    expect(await madeSince(["b"], Date.now(), place, look)).toBeNull();
+    expect(await madeSince(["b"], Date.now(), place)).toEqual(nothing);
   });
 
   it.each(["$OUT/a", "%TEMP%\\a", "out/*.js", "-", "~other/a"])("is not %s", async (path) => {
