@@ -1,4 +1,5 @@
 import type { EncryptedStore } from "../encryptedStore.ts";
+import type { PrivateFolderOptions } from "./privateFolders.ts";
 
 export interface ExclusionRule {
   id: string;
@@ -41,6 +42,8 @@ export interface ExclusionPolicyOptions {
    */
   encryptedStore?: EncryptedStore | null;
   caseInsensitivePaths?: boolean;
+  /** Limits on looking up on disk what a rule with a wildcard names. */
+  folderSearch?: PrivateFolderOptions;
 }
 
 export interface DomainCandidateMatch {
