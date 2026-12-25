@@ -26,9 +26,10 @@
         android:layout_height="match_parent"
         android:layout_weight="1"
         android:autoSizeMaxTextSize="14sp"
-        android:autoSizeMinTextSize="10sp"
+        android:autoSizeMinTextSize="12dp"
         android:autoSizeStepGranularity="1sp"
         android:autoSizeTextType="uniform"
+        android:ellipsize="end"
         android:gravity="center_vertical"
         android:maxLines="2"
         android:text="@string/widget_talk_label"
@@ -50,4 +51,17 @@
         android:text="@string/widget_talk_button"
         android:textColor="@color/on_sky"
         android:textSize="14sp" />
+
+    <ImageView
+        android:id="@+id/widget_action_mic"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:layout_marginStart="8dp"
+        android:background="@drawable/widget_button_main"
+        android:contentDescription="@string/widget_talk_label"
+        android:padding="12dp"
+        android:scaleType="fitCenter"
+        android:src="@drawable/ic_mic"
+        android:tint="@color/on_sky"
+        android:visibility="gone" />
 </LinearLayout>

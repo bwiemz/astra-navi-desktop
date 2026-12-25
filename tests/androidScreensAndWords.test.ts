@@ -415,6 +415,36 @@ describe("the home screen widget", () => {
   });
 });
 
+describe("the small talk widget", () => {
+  const layout = read("phone-app/res/layout/voice_widget.xml");
+  const provider = withoutComments(read(`${APPS[0].java}/VoiceWidgetProvider.java`));
+  const view = (id: string): string => new RegExp(`<(?:Text|Image)View[^>]*@\\+id/${id}"[^>]*>`).exec(layout)?.[0] ?? "";
+
+  it("ends a line that is too long with an ellipsis, in a size that can be read", () => {
+    const title = view("widget_title");
+    expect(title).toContain('android:ellipsize="end"');
+    expect(title).toContain('android:maxLines="2"');
+    // In dp: with the phone's large type the smallest size would grow until nothing fits.
+    expect(title).toMatch(/autoSizeMinTextSize="1[2-9]dp"/);
+  });
+
+  it("gives the words the room of her face and of the button's word where it is narrow", () => {
+    expect(view("widget_action_mic")).toContain('android:contentDescription="@string/widget_talk_label"');
+    expect(view("widget_action_mic")).toMatch(/layout_width="48dp"\s+android:layout_height="48dp"/);
+    expect(provider).toContain("boolean narrow = width < WITHOUT_LINE_DP + LINE_DP * text;");
+    for (const [id, when] of [
+      ["widget_voice_face", "narrow ? View.GONE : View.VISIBLE"],
+      ["widget_action", "narrow ? View.GONE : View.VISIBLE"],
+      ["widget_action_mic", "narrow ? View.VISIBLE : View.GONE"],
+    ]) {
+      expect(provider, id).toContain(`views.setViewVisibility(R.id.${id}, ${when});`);
+    }
+    // Both buttons start talking, and a widget that is made wider is drawn anew.
+    expect(provider.match(/setOnClickPendingIntent\(R\.id\.widget_action(?:_mic)?, talkPending\)/g)).toHaveLength(2);
+    expect(provider).toContain("public void onAppWidgetOptionsChanged(");
+  });
+});
+
 describe("a page that the person has open", () => {
   it("is not closed by an answer that did not come, or by a second address", () => {
     expect(method(phone("MainActivity"), "SetupScreen setupScreen()")).toContain("screens.find(SetupScreen.class)");
