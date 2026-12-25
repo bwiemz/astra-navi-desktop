@@ -197,9 +197,9 @@ your phone's camera to look at a receipt or textbook?
    [Releases page](https://github.com/bwiemz/astra-navi-desktop/releases), open the app, and scan
    the QR code.
 4. **On iPhone, or in any browser:** Choose **iPhone, or any browser** above the code and scan it with
-   your camera. The browser warns about a certificate it does not know: Astra made it herself, and
-   its fingerprint is shown beside the code. In Safari, **Share → Add to Home Screen** keeps her
-   as an app.
+   your camera. The browser warns about a certificate it does not know: Astra made it herself. Go
+   on only if its SHA-256 fingerprint ends in the characters Settings shows above the code. In
+   Safari, **Share → Add to Home Screen** keeps her as an app.
 5. Choose a name and a password under **Signing in on your phone**; the phone asks for them.
 
 Your phone connects directly to your PC over encrypted local Wi-Fi — no cloud middleman.

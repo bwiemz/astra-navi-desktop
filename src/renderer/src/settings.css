@@ -1389,6 +1389,22 @@ img:not([hidden]) + .look-star {
 
 /* A QR code stays dark on white: phones read it best that way. */
 :is(.pair-qr-svg, .mesh-wizard-qr) svg {
+.pair-print {
+  display: grid;
+  grid-column: 2;
+  justify-items: start;
+  gap: 6px;
+}
+
+.pair-print code {
+  padding: 6px 10px;
+  border-radius: var(--r-s);
+  background: var(--field);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
   display: block;
   width: 200px;
   height: 200px;

@@ -6,7 +6,7 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { HTMLElement, HTMLInputElement } from "happy-dom";
+import type { HTMLButtonElement, HTMLElement, HTMLInputElement } from "happy-dom";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildPairingUri, encodeQrMatrix } from "../src/core/qrCode.ts";
 import type { SettingsBridge } from "../src/shared/settings.ts";
@@ -170,8 +170,16 @@ describe("Settings: the station for your other devices", () => {
 
     // For an iPhone, or any browser: other steps, and the page's own address with the code
     // behind the "#", which a browser sends to nobody. It is the same code, not a second one.
+    // The app checks her certificate itself; in a browser the user has to, so what it must end
+    // in stands in the step that speaks of the warning, not under a fold.
+    expect(settings.isShown("pair-print")).toBe(false);
     settings.click(settings.query('#pair-kind input[value="browser"]'));
-    expect(steps()[1]).toMatch(/does not know her certificate/);
+    expect(settings.isShown("pair-print")).toBe(true);
+    expect(settings.text("pair-print")).toBe(fingerprint.slice(-47));
+    expect(steps()[1]).toContain(
+      `Go on only if it is hers: its SHA-256 fingerprint ends in ${fingerprint.slice(-47)}`,
+    );
+    expect(steps()[1]).toMatch(/If it ends differently, close the page/);
     expect(picture()).toBe(pictureOf(`${address}/#pair=${code}`));
     expect(settings.text("pair-code")).toBe(`${code.slice(0, 3)} ${code.slice(3)}`);
     expect(settings.calls("settings:pair-device")).toHaveLength(1);
@@ -189,6 +197,29 @@ describe("Settings: the station for your other devices", () => {
     expect(settings.text(row(settings, "devices", "Test phone"))).toMatch(
       /^Test phone \(paired .+, (?:not seen yet|last seen .+)\) Remove$/,
     );
+
+    // The page is read again every few seconds: the keyboard stays where it was, also when
+    // the list has changed meanwhile.
+    const remove = (name: string): HTMLButtonElement =>
+      settings.button("Remove", row(settings, "devices", name));
+    remove("Test phone").focus();
+    const untouched = row(settings, "devices", "Test phone");
+    await comeBackToTheWindow(settings);
+    expect(row(settings, "devices", "Test phone")).toBe(untouched);
+    expect(settings.document.activeElement).toBe(remove("Test phone"));
+    expect((await askStation(port, "/pair", { code: "000000", name: "Nobody" })).status).not.toBe(
+      200,
+    );
+    settings.click("pair");
+    await settings.settle();
+    const next = settings.text("pair-code").replace(" ", "");
+    remove("Test phone").focus();
+    expect((await askStation(port, "/pair", { code: next, name: "Tablet" })).status).toBe(200);
+    await comeBackToTheWindow(settings);
+    expect(row(settings, "devices", "Tablet")).toBeDefined();
+    expect(settings.document.activeElement).toBe(remove("Test phone"));
+    settings.click(remove("Tablet"));
+    await settings.settle();
 
     // The firewall command is the page's own text, copied as it stands.
     settings.query<HTMLElement>("#pair-firewall-help").setAttribute("open", "");
