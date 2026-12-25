@@ -16,6 +16,7 @@ import { MemoryOsStore } from "../src/core/memoryOs.ts";
 import type {
   AnlifeBundleBridge,
   ErasureCascadeBridge,
+  ExclusionsBridge,
   MemoryOsBridge,
 } from "../src/shared/v6MountedIpc.ts";
 
@@ -37,6 +38,7 @@ const panelCtrlMod = (await import(
       memoryOs?: MemoryOsBridge;
       erasureCascade?: ErasureCascadeBridge;
       anlifeBundle?: AnlifeBundleBridge;
+      exclusions?: ExclusionsBridge;
     },
     options?: { doc?: Document; autoLoad?: boolean },
   ): { refreshAll(): Promise<void> } | null;
@@ -381,5 +383,38 @@ describe("Memory OS 6-Tier, 7-Surface Erasure & .anlife Settings IPC + UI", () =
       "anlife-status-line Imported",
     );
     expect(doc.getElementById("anlife-status-line")?.textContent).toContain("Imported");
+  });
+
+  it("shows the start of a long built-in list, and every site of the user's own rule", async () => {
+    const doc = new Window().document;
+    const slot = doc.createElement("div");
+    slot.id = "slot-memory-os-privacy";
+    doc.body.appendChild(slot);
+    mountPanelSlot(doc, "slot-memory-os-privacy", MEMORY_OS_PRIVACY_NODES);
+    const sites = Array.from({ length: 30 }, (_, i) => `site${i}.example`);
+    const rule = { apps: [], urls: sites, paths: [], createdAt: "", locked: false, reason: "" };
+    const rules = [
+      { ...rule, id: "banks", locked: true },
+      { ...rule, id: "own" },
+    ];
+    const answer = async () => ({ ok: true as const, rules });
+    const exclusions: ExclusionsBridge = { list: answer, add: answer, remove: answer };
+    const memoryOs = {} as MemoryOsBridge;
+    const erasureCascade = {} as ErasureCascadeBridge;
+    const anlifeBundle = {} as AnlifeBundleBridge;
+    mountMemoryOsPrivacyPanel(
+      { memoryOs, erasureCascade, anlifeBundle, exclusions },
+      { doc, autoLoad: false },
+    );
+    // Adding a rule shows the list anew.
+    (doc.getElementById("exclusion-url-input") as HTMLInputElement).value = "site0.example";
+    (doc.getElementById("exclusion-add-btn") as HTMLButtonElement).click();
+    await vi.waitFor(() => {
+      expect(doc.querySelectorAll("#exclusion-rules-list li")).toHaveLength(2);
+    });
+    const [banks, own] = [...doc.querySelectorAll("#exclusion-rules-list li")];
+    expect(banks?.textContent).toContain("site19.example and 10 more");
+    expect(banks?.textContent).not.toContain("site20.example");
+    expect(own?.textContent).toContain("site29.example");
   });
 });
