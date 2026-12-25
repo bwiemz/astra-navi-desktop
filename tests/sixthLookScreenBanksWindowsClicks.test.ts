@@ -250,6 +250,17 @@ describe("which pages are a bank's", () => {
     "bank.pingan.com",
     "www.psd-nuernberg.de",
     "olui2.fs.ml.com",
+    "netbank.sparnord.dk",
+    "www.nordjyskebank.dk",
+    "www.mysynchrony.com",
+    "mijn.brandnewday.nl",
+    "online.citihandlowy.pl",
+    "www.brubank.com",
+    "www.paragonbank.co.uk",
+    "login.questrade.com",
+    "www.troweprice.com",
+    "www.fintro.be",
+    "www.palatine.fr",
     "bank.example.com",
     "https://bank.md/login",
     "secret.bank.local",
@@ -846,8 +857,149 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
       expect(archived.said).toMatch(/^What is on the screen/);
     });
 
+    describe("with a tab that shows an address for its title", () => {
+      const balance = word("Balance 4,210.55", 9, 124);
+      /** The window's `title`, and what each reader made of the picture, as "text@left,middle". */
+      const judged = async (
+        title: string,
+        words: string,
+        closeUpWords: string,
+      ): Promise<string> => {
+        const placed = (read: string): SeenWord[] => [
+          ...read.split(/ (?=\S+@)/).map((piece) => {
+            const [, text = "", x, y] = /^(.*)@(\d+),(\d+)$/.exec(piece) ?? [];
+            const seen = word(text, Number(x), Number(y));
+            return { ...seen, right: seen.left + text.length * 7.3 };
+          }),
+          balance,
+        ];
+        const window = win({ ...chrome, title: `${title} - Google Chrome` });
+        const { said } = await look(ordered(window), {
+          words: placed(words),
+          closeUpWords: placed(closeUpWords),
+        });
+        if (/^What is on the screen/.test(said)) return "read";
+        return REFUSED.test(said) ? "refused" : UNSURE.test(said) ? "unsure" : said;
+      };
+
+      // As both readers gave them for real Chrome windows, where they lost the buttons of the tabs.
+      it.each([
+        [
+          "Overview",
+          "Overview@46,22 bing.com/seconc@277,23 Cing.com@49,65",
+          "Overview@69,21 5@289,21 bing.com/second@307,21 8@255,21 c@89,64 ing.com@153,65",
+        ],
+        [
+          "Overview",
+          "@@49,20 Overview@73,22 @@287,20 bing.com/second@311,22 +@526,22 ing.com/personal@158,65",
+          "&@@49,20 Overview@73,22 @@287,20 bing.com/second@311,22 ing.com/personal@158,65",
+        ],
+        [
+          "king.com",
+          "king.con@47,22 Cing.con@62,65",
+          "5@51,21 king.com@67,20 c@89,64 ing.com@153,65",
+        ],
+        [
+          "rally.com",
+          "@@49,21 rally.com@73,22 ally.com@159,65",
+          "&@50,21 rally.com@73,22 +@288,23 ally.com@159,65",
+        ],
+        ["ing.com", "ing.com@73,22 ing.com@159,65", "ing.com@73,22 x@253,22 ing.com@159,65"],
+        // The bank's page is called by its own address, or by one that starts it.
+        [
+          "ing.nl - Inloggen",
+          "ing.nl@73,22 - Inloggen@120,22 mijn.ing.nl/login@159,65",
+          "mijn.ing.nl/login@159,65",
+        ],
+        [
+          "ing.nl/inloggen",
+          "ing.nl/inloggen@73,22 ing.nl/inloggen@159,65",
+          "ing.nl/inloggen@159,65",
+        ],
+        // A button of the browser further along the bar is no part of the title.
+        ["ing.nl - Relaunch", "ing.nl@159,65 Relaunch@900,65", "ing.nl@159,65 Relaunch@900,65"],
+      ])("refuses the bank of a window called %s", async (title, words, closeUpWords) => {
+        expect(await judged(title, words, closeUpWords)).toBe("refused");
+      });
+
+      it.each([
+        [
+          "dkb.de - Google Search",
+          "dkb.de - Google Search@47,24 C google.com/search?q=dkb.de@43,66",
+          "dkb.de - Google Search@68,20 8@255,24 c@89,64 google.com/search?q=dkb.de@154,63",
+        ],
+        [
+          "wise.com - Google Search",
+          "@@@49,20 wise.com@73,21 -@135,20 Google@145,21 Search@193,20 +@288,20 google.com/search?q=wise.com@158,65",
+          "&@49,20 wise.com@73,20 -@135,20 Google@145,21 Search@193,20 google.com/search?q=wise.com@158,65",
+        ],
+        [
+          "td.com at DuckDuckGo",
+          "td.com at DuckDuckGo@72,22 +@288,22 duckduckgo.com/?g=td.com@158,65",
+          "td.com at DuckDuckGo@72,22 duckduckgo.com/?q=td.com@158,65",
+        ],
+        [
+          "ing.nl inloggen - Search",
+          "@@@49,20 ing.nl@73,21 inloggen@110,21 -@166,20 Search@176,20 +@288,20 bing.com/search?q=ing.nl+inloggen@159,65",
+          "@@@49,20 ing.nlinloggen@73,21 -@166,20 Search@176,20 bing.com/search?q=ing.nl+inloggen@159,65",
+        ],
+        // One reader has the start of the title only, or a path in pieces.
+        [
+          "revolut.com - Search",
+          "5re@51,23 lut.c@99,23 - Search@147,23 Cbing.com/search?q=revolut.con@49,65",
+          "5@51,21 revolut.com - Search@68,20 c@89,64 bing.com/search?q=revolut.com@155,63",
+        ],
+        [
+          "rabobank.nl at DuckDuckGo",
+          "rabobank.nl at DuckDuck@73,22 duckduckgo.com/?@158,65 =rabobank.nl@294,65",
+          "rabobank.nl at DuckDuck@73,22 duckduckgo.com/?q=rabobank.nl@158,65",
+        ],
+        // Another tab shows the address of a bank for its title.
+        [
+          "Issues",
+          "Issue@47,22 < ing.com/seconc@257,24 >e@55,66 github.com/acme/app@126,65",
+          "5@51,21 Issues@68,20 5@289,21 ing.com/second@303,20 X@253,24 c@89,64 github.com/acme/app@154,63",
+        ],
+        [
+          "News",
+          "New@47,22 dkb.de/secono@279,23 →e@49,66 nos.n@127,65",
+          "5@51,21 News@67,20 dkb.de/second@308,20 8@255,24 nos.nl@155,63",
+        ],
+        // A page that is called like a bank's address, with bookmarks of banks below the bar.
+        [
+          "n26.com",
+          "n26.com@73,22 wikipedia.@194,65 9@274,68 ing.nl@191,102 Rabobank@263,102",
+          "n26.com@73,22 wikipedia.org@194,65 paypal.com@81,102 ing.nl@191,102 Rabobank@263,102",
+        ],
+      ])("reads the ordinary page of a window called %s", async (title, words, closeUpWords) => {
+        expect(await judged(title, words, closeUpWords)).toBe("read");
+      });
+
+      it("takes the bar for no title, though it stands on the first line", async () => {
+        // Tabs at the side, or below: the bar comes first, and a page or a tab may show an address.
+        const bar = "< > C@18,22 ing.nl@159,22 github.com@159,65";
+        for (const title of ["ing.nl", "ing.nl - Inloggen", "github.com"]) {
+          expect(await judged(title, bar, bar), title).toBe("refused");
+        }
+        // Tabs in a column beside it: their titles stand on the lines of the bar and of the page.
+        for (const first of ["Overview", "ing.nl", "ing.nl - Inloggen"]) {
+          const beside = `${first}@44,22 < > C@258,22 ing.nl@399,22 Weather@44,65 github.com@399,65`;
+          expect(await judged(first, beside, beside), first).toBe("refused");
+        }
+      });
+
+      it("says that it is not certain when a letter of the bar is wrong, whatever the tab says", async () => {
+        const words = "king.com@73,22 cch.com/login@159,65";
+        expect(await judged("king.com", words, "king.com@73,22")).toBe("unsure");
+        expect(await judged("king.com", words, words)).toBe("unsure");
+      });
+    });
+
     it("gives nothing out when an address may be a bank's, and does not call it one", async () => {
       for (const [address, bank] of [
+        ["easyweb.tdcom/waw/idp", false],
+        ["app.n26com/account", false],
+        ["secure.bnz.conz/auth", false],
         ["126.cor/account", false],
         ["cch.com/login", false],
         ["bunq.con/home", false],
@@ -1008,6 +1160,42 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
       const vault = win({ app: "KeePassXC", title: "vault", width: 700, height: 500 });
       for (const how of looks("notes.md")) {
         expect((await look(gnome([maximised, vault], monitor), { ...how, words, text })).pictures).toBe(0);
+      }
+    });
+
+    it("takes no two windows of one size for one over the other, unless both are maximised", async () => {
+      const monitor = { width: 1920, height: 1080 };
+      const pair = (width: number, height: number, onlyMonitor = monitor): DesktopLayout =>
+        gnome(
+          [
+            { ...editor, width, height },
+            { ...beside, width, height },
+          ],
+          onlyMonitor,
+        );
+      const text = "notes for today";
+      for (const [width, height] of [
+        [1760, 1000],
+        [1800, 1000],
+        [1900, 960],
+        [1700, 1048],
+      ] as const) {
+        for (const how of looks("notes.md")) {
+          const { said, pictures } = await look(pair(width, height), { ...how, words, text });
+          expect(pictures, `${width}x${height}`).toBe(0);
+          expect(said).toMatch(/may be private: the address could not be checked/);
+        }
+      }
+      // Under the panel alone, with a dock at the left, with one at the bottom, and a small monitor.
+      for (const layout of [
+        pair(1920, 1048),
+        pair(1850, 1048),
+        pair(1920, 970),
+        pair(1296, 736, { width: 1366, height: 768 }),
+      ]) {
+        for (const how of looks("notes.md")) {
+          expect((await look(layout, { ...how, words, text })).said).toContain(text);
+        }
       }
     });
 

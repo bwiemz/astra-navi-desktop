@@ -21,16 +21,39 @@ describe("an address read from a picture", () => {
     ["rakuten-bank.co.p", "rakuten-bank.co.jp"],
     ["online.barclays.co.ul/accounts", "online.barclays.co.uk"],
     ["revolul.com", "revolut.com"],
+    ["capitallone.com/login", "capitalone.com"],
+    ["clientscapitalone.com/login", "clients.capitalone.com"],
   ])("may be a bank's with a letter misread: %s", (read, bank) => {
     expect(isBankPage(bank)).toBe(true);
     expect(isBankPage(read) || mayBeMisreadBankPage(read)).toBe(true);
   });
 
-  it("is a bank's without its dots only when all of it is", () => {
-    for (const read of ["paypalcom", "paypalcom/signin", "wwwingnl/particulier", "N26com"]) {
+  it("is a bank's without its dots only when all of its name is", () => {
+    for (const read of [
+      "paypalcom",
+      "paypalcom/signin",
+      "wwwingnl/particulier",
+      "N26com",
+      "easyweb.tdcom/waw",
+      "https://mijn.ingnl/login",
+      "online.citicom:443/US",
+      "secure.bnz.conz",
+      "app.n26com",
+    ]) {
       expect(isBankPageWithoutDots(read), read).toBe(true);
     }
-    for (const read of ["newsexampleorg", "bank", "banking", "paypal", "githubcom/paypalcom", ""]) {
+    for (const read of [
+      "newsexampleorg",
+      "bank",
+      "banking",
+      "paypal",
+      "githubcom/paypalcom",
+      "github.com/tdcom",
+      "tdcom.example.org",
+      // A bank's page for programmers, with all its dots.
+      "developer.revolut.com",
+      "",
+    ]) {
       expect(isBankPageWithoutDots(read), read).toBe(false);
     }
   });
@@ -44,7 +67,8 @@ describe("an address read from a picture", () => {
     notion.so trello.com figma.com npmjs.com nodejs.org python.org rust-lang.org kernel.org
     nu.nl nos.nl ns.nl bol.com tweakers.net marktplaats.nl hosting.nl training.nl spiegel.de
     bahn.de lemonde.fr sncf.fr corriere.it elpais.com globo.com naver.com daum.net qq.com baidu.com
-    irs.gov nhs.uk gov.uk europa.eu mit.edu localhost example.org a.co wise.example`.split(/\s+/),
+    irs.gov nhs.uk gov.uk europa.eu mit.edu localhost example.org a.co wise.example discovery.com
+    developer.revolut.com press.robinhood.com`.split(/\s+/),
   )("is not held back on an ordinary site: %s", (host) => {
     expect([isBankPageHost(host), mayBeMisreadBankPage(host)]).toEqual([false, false]);
     expect(mayBeMisreadBankPage(`https://www.${host}/a/b?c=paypal.com`)).toBe(false);

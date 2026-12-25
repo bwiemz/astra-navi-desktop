@@ -74,15 +74,18 @@ export function onDesktop(box: ScreenRect, layout: DesktopLayout): ScreenRect | 
 const SAME_SIZE = 4;
 
 /**
- * Whether a window leaves no room beside it: maximised or full-screen on the only monitor there is.
- * That one place is known, though the desktop does not tell where windows stand.
+ * Whether a window is maximised or full-screen on the only monitor there is. That one place is
+ * known, though the desktop does not tell where windows stand. Such a window leaves room for the
+ * panel at the top and for a dock, at the bottom or at a side, and no more: two that are as large,
+ * but not maximised, can still stand apart.
  */
 function fillsTheMonitor(window: WindowDetail, layout: DesktopLayout): boolean {
-  return (
-    layout.oneMonitor === true &&
-    window.width >= layout.width * 0.9 &&
-    window.height >= layout.height * 0.9
-  );
+  if (layout.oneMonitor !== true) return false;
+  const beside = layout.width - window.width;
+  const above = layout.height - window.height;
+  return beside <= SAME_SIZE
+    ? above <= layout.height * 0.12
+    : beside <= layout.width * 0.06 && above <= layout.height * 0.05;
 }
 
 /** All of the desktop and more: where a window may be when its place is not known. */

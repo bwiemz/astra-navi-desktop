@@ -13,8 +13,11 @@ const ALIKE = ["1ijlkf", "1ift7", "0oq", "9gq", "8bh", "368b", "hn", "5s", "2z",
 /** More of them, only for names of four letters and more: the short ones lie too close together. */
 const ALIKE_IN_LONGER = ["ce", "co", "cg", "mn", "lt", "bp"];
 
-/** Names this long have no real neighbours, so any one letter wrong, missing or added counts. */
+/** Names this long have no real neighbours, so any one letter wrong or missing counts. */
 const LONG_NAME = 8;
+
+/** What a cursor or a line beside a letter is read as. */
+const THIN_LETTER_RE = /[ijl1tf]/;
 
 /** Endings that do not exist, and what they were. The last letter is misread most of all. */
 const MISREAD_ENDINGS: Readonly<Record<string, string>> = {
@@ -57,23 +60,34 @@ function pairsOf(groups: readonly string[]): ReadonlySet<string> {
 const PAIRS = pairsOf(ALIKE);
 const PAIRS_IN_LONGER = pairsOf([...ALIKE, ...ALIKE_IN_LONGER]);
 
-/** How two names differ: where they are alike at both ends, and what is left in between. */
-function differenceOf(a: string, b: string): [string, string] {
+/** How two names differ: how far they are alike, and what is left of each between that and their ends. */
+function differenceOf(a: string, b: string): [number, string, string] {
   let start = 0;
   while (start < a.length && a[start] === b[start]) start += 1;
   let end = 0;
   const most = Math.min(a.length, b.length) - start;
   while (end < most && a[a.length - 1 - end] === b[b.length - 1 - end]) end += 1;
-  return [a.slice(start, a.length - end), b.slice(start, b.length - end)];
+  return [start, a.slice(start, a.length - end), b.slice(start, b.length - end)];
+}
+
+/** Whether `read` may have made its letter at `at` up: a thin mark, or one it took twice. */
+function isMadeUp(read: string, at: number): boolean {
+  const letter = read.charAt(at);
+  return (
+    THIN_LETTER_RE.test(letter) ||
+    [read.charAt(at - 1), read.charAt(at + 1)].some(
+      (next) => next === letter || PAIRS_IN_LONGER.has(letter + next),
+    )
+  );
 }
 
 function isOneMisreadingApart(read: string, bank: string, surelyMisread: boolean): boolean {
   if (read === bank || Math.abs(read.length - bank.length) > 1) return false;
-  const [was, is] = differenceOf(read, bank);
+  const [at, was, is] = differenceOf(read, bank);
   if (was.length > 1 || is.length > 1) return false;
   if (was === "." || is === ".") return true;
   const nameLength = bank.indexOf(".");
-  if (nameLength >= LONG_NAME) return true;
+  if (nameLength >= LONG_NAME) return is.length === 1 || isMadeUp(read, at);
   if (was.length !== 1 || is.length !== 1) return false;
   return surelyMisread || (nameLength >= 4 ? PAIRS_IN_LONGER : PAIRS).has(was + is);
 }
@@ -82,10 +96,19 @@ const UNDOTTED_BANKS: ReadonlySet<string> = new Set(
   [...BANK_PAGE_DOMAINS].map((domain) => domain.replaceAll(".", "")),
 );
 
-/** Whether `word`, in the place of an address, is a bank's with none of its dots seen: "paypalcom/a". */
+/**
+ * Whether `word`, in the place of an address, is a bank's with dots of its name not seen:
+ * "paypalcom/a", "login.paypalcom".
+ */
 export function isBankPageWithoutDots(word: string): boolean {
-  const host = word.toLowerCase().split("/")[0] ?? "";
-  return UNDOTTED_BANKS.has(host) || UNDOTTED_BANKS.has(host.replace(STUCK_LABEL_RE, ""));
+  const host = /^(?:https?:\/\/)?([^/?#:]*)/i.exec(word)?.[1]?.toLowerCase() ?? "";
+  const labels = host.split(".");
+  return labels.some((_, i) => {
+    const name = labels.slice(i);
+    if (BANK_PAGE_DOMAINS.has(name.join("."))) return false;
+    const read = name.join("");
+    return UNDOTTED_BANKS.has(read) || UNDOTTED_BANKS.has(read.replace(STUCK_LABEL_RE, ""));
+  });
 }
 
 /** Whether `address`, as a reader made it out, is no bank's but one likely misreading away from one. */
@@ -108,6 +131,9 @@ export function mayBeMisreadBankPage(address: string): boolean {
   const names = labels.map((_, i) => labels.slice(i).join(".")).filter((name) => name.includes("."));
   for (const bank of BANK_PAGE_DOMAINS) {
     if (names.some((name) => isOneMisreadingApart(name, bank, meant !== undefined))) return true;
+    // "clientsexamplebank.com": the dot between the two was not seen.
+    const isStuck = bank.indexOf(".") >= LONG_NAME && host.endsWith(bank);
+    if (isStuck && host.at(-1 - bank.length) !== ".") return true;
   }
   return false;
 }

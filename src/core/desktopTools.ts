@@ -572,9 +572,13 @@ export function createDesktopTools(
                     overlap(front, addressArea(win)) !== null
                   );
                 };
-                /** The top of the screen, where the toolbar of a window of unknown place mostly is. */
-                const topOfScreen = (win: WindowDetail, layout: DesktopLayout): ScreenRect => ({
+                /**
+                 * The top of the screen, where the toolbar of a window of unknown place mostly is:
+                 * below the desktop's own panel, or a little lower.
+                 */
+                const topOfScreen = (win: WindowDetail, layout: DesktopLayout): CloseUp => ({
                   ...addressCloseUp(win),
+                  height: toolbarStrip(win).height,
                   x: layout.originX ?? 0,
                   y: layout.originY ?? 0,
                   width: layout.width,
@@ -586,12 +590,10 @@ export function createDesktopTools(
                 ): { closeUps?: readonly CloseUp[] } => {
                   const [first] = browsers;
                   if (!first) return {};
-                  return {
-                    closeUps: [
-                      ...browsers.map(addressCloseUp),
-                      ...(layout.placesReliable === false ? [topOfScreen(first, layout)] : []),
-                    ],
-                  };
+                  const told = browsers.map(addressCloseUp);
+                  if (layout.placesReliable !== false) return { closeUps: told };
+                  const top = topOfScreen(first, layout);
+                  return { closeUps: [...told.filter((strip) => !isCovered(strip, [top])), top] };
                 };
                 /** What the toolbar of a browser says in a picture (of `target`, or the screen). */
                 const judgeInPicture = (
@@ -609,17 +611,26 @@ export function createDesktopTools(
                     const places = {
                       strip: within(readable, toolbarStrip(win)),
                       address: within(readable, addressCloseUp(win)),
+                      isPlaceKnown: true,
+                      margin: 0,
                     };
                     return judgeToolbar(reads, places, win, isOwnBar, isExcluded);
                   }
                   // It may stand elsewhere than told: at the top of the screen, as most do.
-                  const top = topOfScreen(win, layout);
-                  const atTop = { ...win, x: top.x, width: top.width };
-                  const told = { strip: [toolbarStrip(win)], address: [addressCloseUp(win)] };
-                  const verdicts = [
-                    judgeToolbar(reads, told, win, isOwnBar, isExcluded),
-                    judgeToolbar(reads, { strip: [top], address: [top] }, atTop, isOwnBar, isExcluded),
-                  ];
+                  const beside = Math.max(0, layout.width - win.width);
+                  const margin = beside <= layout.width * 0.06 ? beside : null;
+                  const verdicts = [toolbarStrip(win), topOfScreen(win, layout)].map((box) => {
+                    // Without the window's own buttons, if it is known where they are.
+                    const width = margin === null ? box.width : addressCloseUp(win).width;
+                    const places = {
+                      strip: [box],
+                      address: [{ ...box, width }],
+                      isPlaceKnown: false,
+                      margin,
+                    };
+                    const there = { ...win, x: box.x, width: box.width };
+                    return judgeToolbar(reads, places, there, isOwnBar, isExcluded);
+                  });
                   const order = ["excluded", "unsure", "other"] as const;
                   return order.find((verdict) => verdicts.includes(verdict)) ?? "none";
                 };
