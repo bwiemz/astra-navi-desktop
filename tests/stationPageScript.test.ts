@@ -186,6 +186,8 @@ interface FakeApp {
 interface Page {
   byId(id: string): FakeElement;
   fireOnDocument(type: string): void;
+  /** Puts the page out of sight, or back in front, and says so as a browser does. */
+  setHidden(hidden: boolean): void;
   streams: StreamCall[];
   /** When true, every request fails as it does with the PC switched off. */
   down: boolean;
@@ -275,6 +277,10 @@ function openPage(options: {
     },
     fireOnDocument: (type) => {
       for (const listener of documentListeners.get(type) ?? []) listener({});
+    },
+    setHidden: (hidden) => {
+      fakeDocument.hidden = hidden;
+      page.fireOnDocument("visibilitychange");
     },
     streams: [],
     down: options.down ?? false,
@@ -458,6 +464,121 @@ function openPage(options: {
     fakeFetch,
   );
   return page;
+}
+
+/** A browser that can listen: its microphone, the worklet that cuts the sound, the socket. */
+function fakeMicrophone(): {
+  extras: { navigatorExtras: Record<string, unknown>; windowExtras: Record<string, unknown> };
+  loadedModules: string[];
+  wsSent: unknown[];
+  wsInstances: {
+    url: string;
+    protocols: string[];
+    readyState: number;
+    emit(type: string, ev?: Record<string, unknown>): void;
+  }[];
+  workletPosted: unknown[];
+  workletPort: {
+    onmessage: ((ev: { data: Record<string, unknown> }) => void) | null;
+    postMessage(msg: unknown): void;
+  };
+  /** How many times the microphone was let go. */
+  stoppedTracks(): number;
+} {
+  const loadedModules: string[] = [];
+  const wsSent: unknown[] = [];
+  const wsInstances: FakeWebSocket[] = [];
+  const workletPosted: unknown[] = [];
+  const workletPort: ReturnType<typeof fakeMicrophone>["workletPort"] = {
+    onmessage: null,
+    postMessage: (msg) => void workletPosted.push(msg),
+  };
+  let stopped = 0;
+
+  class FakeAudioContext {
+    sampleRate = 48_000;
+    currentTime = 0;
+    destination = {};
+    audioWorklet = {
+      addModule: (url: string) => {
+        loadedModules.push(url);
+        return Promise.resolve();
+      },
+    };
+    createMediaStreamSource() {
+      return { connect: () => undefined, disconnect: () => undefined };
+    }
+    createBuffer(_channels: number, length: number) {
+      const ch = new Float32Array(length);
+      return { duration: 0.02, getChannelData: () => ch };
+    }
+    createBufferSource() {
+      return {
+        buffer: null,
+        onended: null as (() => void) | null,
+        connect: () => undefined,
+        disconnect: () => undefined,
+        start: () => undefined,
+        stop: () => undefined,
+      };
+    }
+    close() {
+      return Promise.resolve();
+    }
+  }
+
+  class FakeAudioWorkletNode {
+    port = workletPort;
+    connect() {}
+    disconnect() {}
+  }
+
+  class FakeWebSocket {
+    url: string;
+    protocols: string[];
+    readyState = 0;
+    binaryType = "blob";
+    private readonly listeners = new Map<string, Array<(ev: Record<string, unknown>) => void>>();
+    constructor(url: string, protocols: string[]) {
+      this.url = url;
+      this.protocols = protocols;
+      wsInstances.push(this);
+    }
+    addEventListener(type: string, fn: (ev: Record<string, unknown>) => void) {
+      this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
+    }
+    emit(type: string, ev: Record<string, unknown> = {}) {
+      for (const fn of this.listeners.get(type) ?? []) fn(ev);
+    }
+    send(data: unknown) {
+      wsSent.push(data);
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  return {
+    extras: {
+      navigatorExtras: {
+        mediaDevices: {
+          getUserMedia: () =>
+            Promise.resolve({ getTracks: () => [{ stop: () => void (stopped += 1) }] }),
+        },
+      },
+      windowExtras: {
+        AudioContext: FakeAudioContext,
+        AudioWorkletNode: FakeAudioWorkletNode,
+        WebSocket: FakeWebSocket,
+      },
+    },
+    loadedModules,
+    wsSent,
+    wsInstances,
+    workletPosted,
+    workletPort,
+    stoppedTracks: () => stopped,
+  };
 }
 
 /** A paired page whose user has signed in: where everything about the conversation starts. */
@@ -3731,105 +3852,9 @@ describe("the one link to the PC: what it says, what it catches up on, and what 
     expect(html).not.toContain("createScriptProcessor");
     expect(html).toContain("/audio-worklet.js");
 
-    const loadedModules: string[] = [];
-    const wsSent: unknown[] = [];
-    const wsInstances: Array<{
-      url: string;
-      protocols: string[];
-      readyState: number;
-      emit(type: string, ev?: Record<string, unknown>): void;
-    }> = [];
-    const workletPosted: unknown[] = [];
-    const workletPort: {
-      onmessage: ((ev: { data: Record<string, unknown> }) => void) | null;
-      postMessage(msg: unknown): void;
-    } = {
-      onmessage: null,
-      postMessage: (msg: unknown) => {
-        workletPosted.push(msg);
-      },
-    };
-    let stoppedTracks = 0;
-
-    class FakeAudioContext {
-      sampleRate = 48_000;
-      currentTime = 0;
-      destination = {};
-      audioWorklet = {
-        addModule: (url: string) => {
-          loadedModules.push(url);
-          return Promise.resolve();
-        },
-      };
-      createMediaStreamSource() {
-        return { connect: () => undefined, disconnect: () => undefined };
-      }
-      createBuffer(_channels: number, length: number) {
-        const ch = new Float32Array(length);
-        return { duration: 0.02, getChannelData: () => ch };
-      }
-      createBufferSource() {
-        return {
-          buffer: null,
-          onended: null as (() => void) | null,
-          connect: () => undefined,
-          disconnect: () => undefined,
-          start: () => undefined,
-          stop: () => undefined,
-        };
-      }
-      close() {
-        return Promise.resolve();
-      }
-    }
-
-    class FakeAudioWorkletNode {
-      port = workletPort;
-      connect() {}
-      disconnect() {}
-    }
-
-    class FakeWebSocket {
-      url: string;
-      protocols: string[];
-      readyState = 0;
-      binaryType = "blob";
-      private readonly listeners = new Map<string, Array<(ev: Record<string, unknown>) => void>>();
-      constructor(url: string, protocols: string[]) {
-        this.url = url;
-        this.protocols = protocols;
-        wsInstances.push(this);
-      }
-      addEventListener(type: string, fn: (ev: Record<string, unknown>) => void) {
-        this.listeners.set(type, [...(this.listeners.get(type) ?? []), fn]);
-      }
-      emit(type: string, ev: Record<string, unknown> = {}) {
-        for (const fn of this.listeners.get(type) ?? []) fn(ev);
-      }
-      send(data: unknown) {
-        wsSent.push(data);
-      }
-      close() {
-        this.readyState = 3;
-      }
-    }
-
-    const page = openPage({
-      paired: true,
-      navigatorExtras: {
-        mediaDevices: {
-          getUserMedia: () =>
-            Promise.resolve({
-              getTracks: () => [{ stop: () => void (stoppedTracks += 1) }],
-            }),
-        },
-      },
-      windowExtras: {
-        AudioContext: FakeAudioContext,
-        AudioWorkletNode: FakeAudioWorkletNode,
-        WebSocket: FakeWebSocket,
-      },
-    });
+    const mic = fakeMicrophone();
+    const { loadedModules, wsSent, wsInstances, workletPosted, workletPort } = mic;
+    const page = openPage({ paired: true, ...mic.extras });
     page.answers["POST /api/voice/ticket"] = () => ({
       status: 200,
       data: { ok: true, ticket: "ws_ticket_one_time_1234567890" },
@@ -3863,7 +3888,7 @@ describe("the one link to the PC: what it says, what it catches up on, and what 
     page.byId("voice-hold").fire("pointerup");
     await settle();
 
-    expect(stoppedTracks).toBe(1);
+    expect(mic.stoppedTracks()).toBe(1);
     expect(workletPosted).toContainEqual({ type: "stop" });
     expect(typeof wsSent[0]).toBe("string");
     expect(JSON.parse(String(wsSent[0]))).toMatchObject({
@@ -4229,8 +4254,8 @@ describe("talking to her from the page", () => {
     expect(page.byId("activity").textContent).toBe("Listening");
     // The app shows the same on its widget and the watch.
     expect(told).toEqual(["listening"]);
-    await vi.advanceTimersByTimeAsync(65_000);
-    expect(page.byId("hearing-time").textContent).toBe("1:05");
+    await vi.advanceTimersByTimeAsync(45_000);
+    expect(page.byId("hearing-time").textContent).toBe("0:45");
     page.byId("voice-send").click();
     expect(did).toEqual(["start", "stop"]);
     expect(page.byId("hearing").hidden).toBe(true);
@@ -4269,6 +4294,110 @@ describe("talking to her from the page", () => {
     await settle();
     expect(did).toEqual(["start", "cancel", "start", "cancel"]);
     expect(page.byId("hearing").hidden).toBe(true);
+  });
+
+  const lines = (page: Page): string[] =>
+    page.byId("thread").all("trouble").map((one) => one.textContent);
+
+  it("listens for a minute at a time, says so before, and sends what it heard", async () => {
+    const { page, did } = await inApp();
+    page.byId("voice-hold").click();
+    await vi.advanceTimersByTimeAsync(49_000);
+    expect(page.byId("hearing-hint").textContent).toBe("Tap the arrow when you're done.");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(page.byId("hearing-hint").textContent).toContain("10 seconds left");
+    expect(did).toEqual(["start"]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(did).toEqual(["start", "stop"]);
+    expect(page.byId("hearing").hidden).toBe(true);
+    expect(lines(page)).toEqual([expect.stringContaining("a minute at a time")]);
+    // A finger that is still on the button changes nothing when it goes.
+    page.byId("voice-hold").fire("pointerup");
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(did).toEqual(["start", "stop"]);
+    expect(lines(page)).toHaveLength(1);
+  });
+
+  it("stops listening and lets the microphone go when the page is left", async () => {
+    const { page, did } = await inApp();
+    page.setHidden(true);
+    expect(did).toEqual([]);
+    page.setHidden(false);
+    page.byId("voice-hold").click();
+    page.setHidden(true);
+    expect(did).toEqual(["start", "cancel"]);
+    expect(page.byId("hearing").hidden).toBe(true);
+    expect(lines(page)).toEqual([expect.stringContaining("when you left this page")]);
+    page.setHidden(false);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(did).toEqual(["start", "cancel"]);
+    expect(page.asked.some((asked) => asked.path === "/voice")).toBe(false);
+  });
+
+  /** Listening in a browser, with the socket to the PC open. */
+  const inBrowser = async (): Promise<{ page: Page; mic: ReturnType<typeof fakeMicrophone> }> => {
+    const mic = fakeMicrophone();
+    const page = openPage({ paired: true, ...mic.extras });
+    page.answers["POST /api/voice/ticket"] = () => ({ status: 200, data: { ok: true, ticket: "t".repeat(30) } });
+    await settle();
+    await page.signIn();
+    await greeted(page);
+    page.byId("voice-hold").click();
+    await settle();
+    const sock = mic.wsInstances[0];
+    if (!sock) throw new Error("no socket was opened");
+    sock.readyState = 1;
+    sock.emit("open");
+    return { page, mic };
+  };
+  const kinds = (mic: ReturnType<typeof fakeMicrophone>): unknown[] =>
+    mic.wsSent
+      .filter((one): one is string => typeof one === "string")
+      .map((one) => (JSON.parse(one) as Record<string, unknown>)["type"]);
+
+  it("closes the microphone and the stream of a browser when the page is left", async () => {
+    const { page, mic } = await inBrowser();
+    page.setHidden(true);
+    expect(mic.stoppedTracks()).toBe(1);
+    expect(mic.wsInstances[0]?.readyState).toBe(3);
+    // Nothing asks her to answer what was heard.
+    expect(kinds(mic)).toEqual(["start"]);
+  });
+
+  it("ends in one plain sentence when the PC says that the minute is full", async () => {
+    const { page, mic } = await inBrowser();
+    const turnId = (JSON.parse(String(mic.wsSent[0])) as { turnId: string }).turnId;
+    const full = (turn: string): void =>
+      mic.wsInstances[0]?.emit("message", {
+        data: JSON.stringify({
+          type: "error",
+          code: "utterance-too-long",
+          turnId: turn,
+          error: "Voice utterance exceeded maximum streaming buffer.",
+        }),
+      });
+    // One that belongs to what was said before does not end this.
+    full("pwa-before");
+    expect(page.byId("hearing").hidden).toBe(false);
+    for (let frame = 0; frame < 50; frame += 1) full(turnId);
+    expect(page.byId("hearing").hidden).toBe(true);
+    expect(mic.stoppedTracks()).toBe(1);
+    // What fitted in is still hers to answer.
+    expect(kinds(mic)).toEqual(["start", "end"]);
+    expect(lines(page)).toEqual([expect.stringContaining("a minute at a time")]);
+  });
+
+  it("claims to have heard nothing when the microphone was never opened", async () => {
+    const mic = fakeMicrophone();
+    mic.extras.navigatorExtras["mediaDevices"] = { getUserMedia: () => new Promise(() => undefined) };
+    const page = openPage({ paired: true, ...mic.extras });
+    await settle();
+    await page.signIn();
+    await greeted(page);
+    page.byId("voice-hold").click();
+    await vi.advanceTimersByTimeAsync(61_000);
+    expect(page.byId("hearing").hidden).toBe(true);
+    expect(lines(page)).toEqual([expect.stringContaining("The microphone did not open.")]);
   });
 
   it("starts for the app when it can, and says honestly when it did not", async () => {

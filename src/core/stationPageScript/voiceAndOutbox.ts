@@ -359,6 +359,8 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
             } else if (msg.type === "reply-end") {
               setActivity("", "");
               if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
+            } else if (msg.type === "error" && msg.code === "utterance-too-long") {
+              if (msg.turnId === activeVoiceTurnId) minuteIsOver();
             } else if (msg.type === "error") {
               setActivity("", "");
               setVoiceSpeaking(false);
@@ -428,11 +430,33 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       });
   }
   // While she listens the whole foot is hers: what she hears, how long, and the two ways out.
+  // The PC takes one minute of sound at a time (MAX_VOICE_TURN_FRAMES, MAX_VOICE_BYTES).
+  var LISTEN_S = 60;
+  var LISTEN_WARN_S = 10;
   var recordingSince = 0;
   var recordingClock = 0;
   function tellRecording() {
     var seconds = Math.floor((Date.now() - recordingSince) / 1000);
     hearingTime.textContent = Math.floor(seconds / 60) + ":" + two(seconds % 60);
+    if (seconds >= LISTEN_S) minuteIsOver();
+    else if (seconds >= LISTEN_S - LISTEN_WARN_S) {
+      var left = LISTEN_S - seconds;
+      setWords(hearingHint, "She listens for a minute at a time: " + left + (left === 1 ? " second left." : " seconds left."));
+    }
+  }
+  function minuteIsOver() {
+    if (!voiceRecording) return;
+    var heard = canNativeVoice() || webAudio !== null;
+    finishVoice();
+    trouble(heard
+      ? "She listens for a minute at a time. What you said so far is on its way to her."
+      : "The microphone did not open. Tap it again when you want to talk.");
+  }
+  // Out of sight nobody can tap the arrow any more, so nothing goes on listening there.
+  function leftWhileListening() {
+    if (!voiceRecording) return;
+    cancelVoiceCapture();
+    trouble("She stopped listening when you left this page, and nothing of it was used. Say it again when you like.");
   }
   function showLevel(level) {
     wave.style.transform = "scaleY(" + Math.max(0.18, Math.min(1.1, level * 6)).toFixed(2) + ")";
@@ -950,6 +974,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   });
 
   document.addEventListener("visibilitychange", function () {
+    if (document.hidden) leftWhileListening();
     // A phone puts a sleeping page's connection down; pick it up again when looked at.
     if (!document.hidden && token && session && outOfReach) {
       manualReconnect();
