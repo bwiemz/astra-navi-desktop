@@ -299,12 +299,66 @@ describe("where a browser window is", () => {
     expect(addressFromControls([at(50, PAYPAL)], win({ app: "Code" }))).toBeNull();
   });
 
-  it("takes the browser's own bar, not a field of the page with a like name", () => {
-    const controls = [
-      field("Address and search bar", "blog.example.org/wp-admin"),
-      field("Search or type URL", "https://www.paypal.com/donate"),
-    ];
-    expect(addressFromControls(controls, firefox)).toBe("blog.example.org/wp-admin");
+  describe("takes the browser's own bar, not a field of the page with a like name", () => {
+    const at = (y: number, name: string, value: string): Control => ({
+      ...field(name, value),
+      rect: { x: 200, y, width: 900, height: 30 },
+    });
+    const bar = (value: string): Control => at(50, "Address and search bar", value);
+
+    // Chrome on Windows lists the page before its own toolbar.
+    it.each([
+      ["further down", 600],
+      ["just below the toolbar", 118],
+    ])("wherever it is listed: a field %s", (_where, y) => {
+      for (const [there, inPage] of [
+        ["blog.example.org/wp-admin", at(y, "Search or type URL", "https://www.paypal.com/donate")],
+        [PAYPAL, at(y, "Search or type URL", "docs.example.org")],
+        [PAYPAL, at(y, "Search by address or ZIP", "Berlin")],
+        [PAYPAL, at(y, "Search address", "")],
+      ] as const) {
+        expect(addressFromControls([bar(there), inPage], firefox)).toBe(there);
+        expect(addressFromControls([inPage, bar(there)], firefox)).toBe(there);
+      }
+    });
+
+    it("also where controls are told from the window's own corner", () => {
+      const away = win({ ...firefox, x: 700, y: 300, width: 1200, height: 700 });
+      const inPage = at(500, "Search or type URL", "docs.example.org");
+      expect(addressFromControls([inPage, bar(PAYPAL)], away)).toBe(PAYPAL);
+    });
+
+    it("and knows no address where neither place is told and the two differ", async () => {
+      const inPage = field("Search or type URL", "docs.example.org");
+      const own = field("Address and search bar", PAYPAL);
+      expect(addressFromControls([inPage, own], firefox)).toBeNull();
+      expect(addressFromControls([own, { ...inPage, value: PAYPAL }], firefox)).toBe(PAYPAL);
+      // Its toolbar in the picture then tells.
+      for (const [address, refused] of [
+        [PAYPAL, true],
+        ["docs.example.org/a", false],
+      ] as const) {
+        const { said } = await look(ordered(firefox), {
+          controls: () => ({ controls: [inPage, own], text: [] }),
+          words: [word(`< > C ${address}`, 20, 65)],
+        });
+        expect(REFUSED.test(said), address).toBe(refused);
+      }
+    });
+  });
+
+  it("is not told by a field of a program that is no browser: tools for testing and design", async () => {
+    for (const [app, name] of [
+      ["Insomnia", "Request URL field"],
+      ["Postman", "Enter URL or paste text"],
+      ["Figma", "Search or type URL"],
+    ] as const) {
+      const tool = win({ app, title: "Payments", active: true });
+      const controls = [field(name, "https://api-m.paypal.com/v1")];
+      expect(addressFromControls(controls, tool), app).toBeNull();
+      const { said } = await look(ordered(tool), { controls: () => ({ controls, text: [] }) });
+      expect(said, app).not.toMatch(REFUSED);
+    }
   });
 
   it("sees through reader and source views, and reads typed words as no address", () => {
@@ -377,6 +431,44 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
       }
     },
   );
+
+  describe("told row by row, with positions or without", () => {
+    const looked = async (rows: readonly string[]): Promise<string[]> => {
+      const read = [...rows, "Balance $4,210.55", "more text"];
+      const words = read.map((row, i) => word(row, 20, i < rows.length ? 14 + i * 34 : 300 + i * 40));
+      const asLines = await look(ordered(chrome), { text: read.join("\n") });
+      return [(await look(ordered(chrome), { words })).said, asLines.said];
+    };
+    it.each([
+      ["a tab named like a path", ["ING x node.js/express guide x +", "< > C 25 mijn.ing.nl Pd"]],
+      ["a tab named like a page", ["ING x github.com/acme/app x +", "< > C 25 mijn.ing.nl Pd"]],
+      ["a harmless tab above it", ["example.org x +", "< > C 25 mijn.ing.nl Pd", "News Mail"]],
+      ["the mark of an unsafe page", ["x +", "Not secure|bank.example.com/accounts"]],
+      ["a gap in the address", ["x +", "C paypal. com/myaccount/summary"]],
+      ["vertical tabs", ["< C paypal.com/myaccount/summary", "Bookmarks News"]],
+      ["a menu", ["File Edit View History Tools Help", "Summary x +", `< > C ${PAYPAL}`]],
+      [
+        "a title bar and a menu",
+        ["Summary - Mozilla Firefox", "File Edit View Help", "Summary x +", `< > C ${PAYPAL}`],
+      ],
+      [
+        "a title bar, a menu and a warning",
+        ["Accounts", "File Edit View Help", "Accounts x +", "Not secure bank.example.com/accounts"],
+      ],
+    ])("refuses a bank's address beside %s", async (_what, rows) => {
+      for (const said of await looked(rows)) expect(said).toMatch(REFUSED);
+    });
+    it.each([
+      ["tab", ["paypal.com x News x +", "C news.example.org", "News Mail"]],
+      ["bookmark", ["News x +", "C news.example.org", "Mail chase.com Weather"]],
+      ["search", ["paypal.com - Google Search x +", "C google.com/search?q=paypal.com", "News"]],
+      ["file in a tab", ["bank.ts x +", "C localhost:3000/bank", "News Mail"]],
+      ["fourth row", ["News x +", "C news.example.org/today", "News Mail", "C paypal.com"]],
+      ["heading, on a page without an address", ["News", "Today", "Shops", "Where paypal.com works"]],
+    ])("reads a harmless page with a bank's name in a %s", async (_what, rows) => {
+      for (const said of await looked(rows)) expect(said).not.toMatch(REFUSED);
+    });
+  });
 
   it("reads a page that names banks below the toolbar, in its tabs or its bookmarks", async () => {
     const { said } = await look(ordered(chrome), {
