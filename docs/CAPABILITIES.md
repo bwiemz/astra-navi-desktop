@@ -116,7 +116,10 @@ Astra prefers clean, reliable OS interfaces over blind screen clicking (`src/cor
 ### Durable Multi-Hour Missions & Optional Workbench
 - **Durable HTN Missions (`CLM-200`):** Run multi-step background missions backed by SQLite-WAL
   checkpoints, Ed25519-signed scope envelopes, anti-meltdown loop breakers, and `< 800 ms`
-  **WebDreamer/WMA lookahead** that warns before irreversible external actions.
+  **WebDreamer/WMA lookahead** that warns before irreversible external actions. You type the goal in
+  the Workbench under **Missions**, one step per sentence. Each step that changes a file or runs a
+  command shows what it will do and asks first. In a git project a change waits under
+  **Sub-Worker & CoW Diff** until you apply it.
 - **Optional Power-User Workbench (`src/renderer/workbench.html`):** Consolidates **Missions**,
   **Memory Graph**, **Policy Composer**, **Turn X-Ray**, **Audio & AEC**, **Avatar Studio**,
   **Extensions & Sync**, **Browser Tools (WebMCP)**, **Project Timeline**, **Personal Fleet DAG**,

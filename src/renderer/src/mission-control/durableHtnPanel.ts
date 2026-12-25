@@ -1,7 +1,11 @@
 import type {
+  DurableDagNodeState,
   DurableHtnActionResult,
+  DurableHtnApprovalPreview,
+  DurableHtnMissionView,
   DurableHtnSnapshotView,
   DurableHtnWorkbenchBridge,
+  DurableMissionState,
 } from "../../../shared/v83DurableHtnIpc.ts";
 
 /**
@@ -10,6 +14,8 @@ import type {
  *
  * Strictly zero unsafe DOM HTML sinks (`document.createElement` + `textContent` only).
  * Surfaces:
+ * - The goal of a new mission; there is no mission without one
+ * - What each step would do, in plain words, before it is approved
  * - Ed25519-signed Verifiable Mission Envelopes & CoW write roots
  * - Verifiable `<= 15 min` HTN DAG leaf nodes & fresh-context capabilities
  * - `AWAITING_USER_APPROVAL` irreversibility suspend gates (Approve / Reject)
@@ -43,11 +49,106 @@ function formatDurationHours(ms: number): string {
   return `${mins}m`;
 }
 
+const GOAL_INPUT_ID = "dhtn-goal-input";
+
+/** The text in the goal field. The panel is drawn anew on every refresh, also while someone types. */
+const goalField = { text: "", focused: false, from: 0, to: 0 };
+
+let shownGoalInput: HTMLTextAreaElement | null = null;
+
+/** Call before the panel's elements are removed, so that the goal field keeps its text and cursor. */
+export function rememberMissionGoalField(): void {
+  const input = shownGoalInput;
+  if (!input) return;
+  shownGoalInput = null;
+  goalField.text = input.value;
+  goalField.focused = document.activeElement === input;
+  goalField.from = input.selectionStart;
+  goalField.to = input.selectionEnd;
+}
+
+const MISSION_STATE_LABEL: Record<DurableMissionState, string> = {
+  READY: "Ready for the next step",
+  RUNNING: "Working",
+  AWAITING_USER_APPROVAL: "Needs your approval",
+  PAUSED_THERMAL_GAME_MODE: "Paused while you play",
+  WAITING_FOR_APPLY: "Waiting for you to apply a change",
+  COMPLETED: "Done",
+  NOTHING_DONE: "Nothing was done",
+  NEEDS_CLEARER_GOAL: "I need a clearer goal",
+  HALTED_ENVELOPE_BUDGET: "Stopped: limit reached",
+  HALTED_LOOP_BREAKER: "Stopped: a step kept failing",
+  ENVELOPE_VIOLATION_SUSPENDED: "Stopped: not allowed",
+  ABORTED_USER_REJECTED: "Stopped by you",
+};
+
+const STEP_STATE_LABEL: Record<DurableDagNodeState, string> = {
+  pending: "to do",
+  running: "working",
+  awaiting_approval: "needs your approval",
+  completed: "done",
+  skipped: "nothing to do",
+  loop_halted: "stopped",
+  replan_replaced: "planned again",
+  failed: "failed",
+  rejected: "rejected",
+};
+
+function badgeClass(state: DurableMissionState): string {
+  if (state === "COMPLETED") return "badge done";
+  if (state === "AWAITING_USER_APPROVAL" || state === "WAITING_FOR_APPLY" || state === "NEEDS_CLEARER_GOAL") return "badge asking";
+  return state.includes("VIOLATION") || state.includes("HALTED") ? "badge failed" : "badge";
+}
+
+/** What approving the pending step does. Never empty: without a preview it names the step. */
+function approvalCard(m: DurableHtnMissionView): HTMLElement {
+  const step = m.nodes.find((n) => n.nodeId === m.pendingApprovalNodeId);
+  const preview: DurableHtnApprovalPreview = m.pendingApprovalPreview ?? { kind: "other", targetPaths: [], noPreview: true };
+  const box = el("div", "step-item");
+  box.id = `dhtn-approval-preview-${m.missionId}`;
+  box.appendChild(el("strong", "", `Step to approve: ${step?.title ?? m.pendingApprovalNodeId ?? "next step"}`));
+  if (preview.plainSummary) box.appendChild(el("p", "", preview.plainSummary));
+  if (preview.targetPaths.length > 0) box.appendChild(el("div", "muted", `Changes: ${preview.targetPaths.join(", ")}`));
+  if (preview.sourcePaths && preview.sourcePaths.length > 0) {
+    box.appendChild(el("div", "muted", `Reads from: ${preview.sourcePaths.join(", ")}`));
+  }
+  if (preview.exactCommandLine) {
+    if (preview.cwd) box.appendChild(el("div", "muted", `Command, run in ${preview.cwd}:`));
+    const cmdPre = el("pre", "muted", preview.exactCommandLine);
+    cmdPre.id = `dhtn-approval-cmd-${m.missionId}`;
+    box.appendChild(cmdPre);
+  }
+  if (preview.diffSummary) box.appendChild(el("div", "muted", preview.diffSummary));
+  if (preview.unifiedDiff) {
+    const diffWrap = el("pre", "muted");
+    diffWrap.id = `dhtn-approval-diff-${m.missionId}`;
+    for (const line of preview.unifiedDiff.split("\n")) {
+      const kind =
+        line.startsWith("+") && !line.startsWith("+++")
+          ? " diff-add"
+          : line.startsWith("-") && !line.startsWith("---")
+            ? " diff-del"
+            : line.startsWith("@@")
+              ? " diff-hunk"
+              : "";
+      diffWrap.appendChild(el("div", `diff-line${kind}`, line === "" ? " " : line));
+    }
+    box.appendChild(diffWrap);
+  }
+  for (const note of preview.notes ?? []) box.appendChild(el("div", "muted", note));
+  if (preview.warning) box.appendChild(el("div", "muted", preview.warning));
+  if (!preview.exactCommandLine && !preview.unifiedDiff) {
+    box.appendChild(el("p", "muted", "No preview available: I can't show in advance what this step changes. If you are not sure, reject it."));
+  }
+  return box;
+}
+
 export function renderDurableHtnPanel(
   container: HTMLElement,
   snapshot: DurableHtnSnapshotView | null | undefined,
   actions?: DurableHtnPanelActions,
 ): void {
+  rememberMissionGoalField();
   container.replaceChildren();
 
   const root = el("section", "card");
@@ -55,12 +156,12 @@ export function renderDurableHtnPanel(
 
   const header = el("div", "card-header");
   const titleWrap = el("div");
-  titleWrap.appendChild(el("h2", "card-title", "Durable HTN Missions & WebDreamer Lookahead"));
+  titleWrap.appendChild(el("h2", "card-title", "Missions"));
   titleWrap.appendChild(
     el(
       "p",
       "muted",
-      "SQLite-WAL multi-hour HTN DAGs (durable-htn-missions.enc) · Ed25519 Mission Envelopes · < 800 ms advisory WebDreamer/WMA lookahead",
+      "Give Astra a goal in your project. It becomes a list of small steps, and every step that changes a file or runs a command asks you first.",
     ),
   );
   header.appendChild(titleWrap);
@@ -82,18 +183,7 @@ export function renderDurableHtnPanel(
     }
   };
 
-  const createBtn = el("button", "btn-primary", "Sign & Start 4h HTN Mission");
-  createBtn.id = "dhtn-create-mission-btn";
-  createBtn.type = "button";
-  if (actions) {
-    createBtn.addEventListener("click", () => {
-      void runAction(createBtn, () => actions.bridge.createMission({ approvedByUser: true }));
-    });
-  } else {
-    createBtn.disabled = true;
-  }
-
-  const lookaheadBtn = el("button", "", "Test <800ms Lookahead");
+  const lookaheadBtn = el("button", "", "Test risk check");
   lookaheadBtn.id = "dhtn-lookahead-btn";
   lookaheadBtn.type = "button";
   if (actions) {
@@ -104,7 +194,7 @@ export function renderDurableHtnPanel(
     lookaheadBtn.disabled = true;
   }
 
-  const selfTestBtn = el("button", "", "Run Durable Self-Test");
+  const selfTestBtn = el("button", "", "Run self-test");
   selfTestBtn.id = "dhtn-selftest-btn";
   selfTestBtn.type = "button";
   if (actions) {
@@ -115,12 +205,12 @@ export function renderDurableHtnPanel(
     selfTestBtn.disabled = true;
   }
 
-  btnRow.append(createBtn, lookaheadBtn, selfTestBtn);
+  btnRow.append(lookaheadBtn, selfTestBtn);
   header.appendChild(btnRow);
   root.appendChild(header);
 
   if (!snapshot) {
-    root.appendChild(el("p", "muted", "Durable HTN controller snapshot not loaded yet."));
+    root.appendChild(el("p", "muted", "Missions are not loaded yet."));
     container.appendChild(root);
     return;
   }
@@ -129,13 +219,60 @@ export function renderDurableHtnPanel(
     const lockNote = el(
       "p",
       "muted",
-      "Encrypted vault is locked — durable mission envelopes, DAG checkpoints, and lookahead previews are redacted.",
+      "The vault is locked. Unlock it to see and start missions.",
     );
     lockNote.id = "dhtn-locked-notice";
     root.appendChild(lockNote);
     container.appendChild(root);
     return;
   }
+
+  const goalWrap = el("div", "field");
+  const goalLabel = el("label", "", "What should Astra do?");
+  goalLabel.htmlFor = GOAL_INPUT_ID;
+  const goalInput = el("textarea");
+  goalInput.id = GOAL_INPUT_ID;
+  goalInput.rows = 3;
+  goalInput.maxLength = 2_000;
+  goalInput.placeholder = 'For example: Replace "old text" with "new text" in notes.txt. Then run npm test.';
+  goalInput.value = goalField.text;
+  shownGoalInput = goalInput;
+  const createBtn = el("button", "btn-primary", "Start mission");
+  createBtn.id = "dhtn-create-mission-btn";
+  createBtn.type = "button";
+  const canCreate = (): boolean => actions !== undefined && goalInput.value.trim() !== "";
+  createBtn.disabled = !canCreate();
+  goalInput.addEventListener("input", () => {
+    goalField.text = goalInput.value;
+    createBtn.disabled = !canCreate();
+  });
+  if (actions) {
+    createBtn.addEventListener("click", () => {
+      const goal = goalInput.value.trim();
+      if (!goal) return;
+      void runAction(createBtn, async () => {
+        const res = await actions.bridge.createMission({ goal, approvedByUser: true });
+        // The text stays when nothing came of it, to be corrected.
+        const shown = shownGoalInput;
+        if (res.ok && res.code === "MISSION_CREATED" && (shown?.value ?? goalField.text).trim() === goal) {
+          if (shown) shown.value = "";
+          goalField.text = "";
+        }
+        return res;
+      }).then(() => {
+        createBtn.disabled = !canCreate();
+      });
+    });
+  }
+  const goalButtons = el("div", "btn-row");
+  goalButtons.appendChild(createBtn);
+  goalWrap.append(
+    goalLabel,
+    goalInput,
+    el("span", "muted", "Name the files and write one step per sentence. I can replace text, set a value, change or add a line, write a report from a file, and run a command."),
+    goalButtons,
+  );
+  root.appendChild(goalWrap);
 
   // Storage & Audit Summary Strip
   const summaryBar = el("div", "list-row-top");
@@ -213,7 +350,7 @@ export function renderDurableHtnPanel(
       el(
         "p",
         "muted",
-        "No signed multi-hour durable HTN missions yet. Click 'Sign & Start 4h HTN Mission' or 'Run Durable Self-Test' to create an Ed25519-signed envelope.",
+        "No missions yet. Write a goal above and press \"Start mission\".",
       ),
     );
   } else {
@@ -222,91 +359,21 @@ export function renderDurableHtnPanel(
       mCard.id = `dhtn-mission-${m.missionId}`;
 
       const top = el("div", "list-row-top");
-      top.appendChild(el("strong", "", `${m.title} (${m.missionId})`));
-      const stateBadge = el(
-        "span",
-        `badge ${m.state === "COMPLETED" ? "done" : m.state === "AWAITING_USER_APPROVAL" ? "asking" : m.state.includes("VIOLATION") || m.state.includes("HALTED") ? "failed" : ""}`,
-        m.state,
-      );
+      top.appendChild(el("strong", "", m.title));
+      const stateBadge = el("span", badgeClass(m.state), MISSION_STATE_LABEL[m.state] ?? m.state);
       stateBadge.id = `dhtn-mission-state-${m.missionId}`;
       top.appendChild(stateBadge);
       mCard.appendChild(top);
-
-      mCard.appendChild(
-        el(
-          "div",
-          "muted",
-          `Ed25519 Envelope ${m.envelope.signatureVerified ? "VERIFIED" : "INVALID"} (key ${m.envelope.keyId}, sha ${m.envelope.canonicalSha256Prefix}) · ` +
-            `Cap: ${formatDurationHours(m.envelope.maxDurationMs)} / ${m.envelope.maxTokens.toLocaleString()} tok / ${m.envelope.maxRetriesPerNode} retries · ` +
-            `Ledger: ${m.sideEffectLedgerCount} effects, ${m.idempotencyKeyCount} idemp keys, ${m.loopBreakerTriggerCount} loop-breakers`,
-        ),
-      );
-
+      if (m.goal && m.goal !== m.title) mCard.appendChild(el("div", "muted", `Goal: ${m.goal}`));
       if (m.haltReason || m.violationDetail) {
-        mCard.appendChild(
-          el("div", "muted", `Watchdog: ${m.haltReason ?? ""} ${m.violationDetail ?? ""}`.trim()),
-        );
+        mCard.appendChild(el("p", "", [m.haltReason, m.violationDetail].filter(Boolean).join(" ")));
       }
 
-      if (m.state === "AWAITING_USER_APPROVAL" && m.pendingApprovalPreview) {
-        const preview = m.pendingApprovalPreview;
-        const previewBox = el("div", "step-item");
-        previewBox.id = `dhtn-approval-preview-${m.missionId}`;
-        previewBox.appendChild(
-          el(
-            "strong",
-            "",
-            preview.kind === "command"
-              ? "Proposed command before execution"
-              : preview.kind === "file_edit"
-                ? "Proposed file changes before execution"
-                : "Proposed command and file changes before execution",
-          ),
-        );
-        if (preview.targetPaths.length > 0) {
-          previewBox.appendChild(
-            el("div", "muted", `Targets: ${preview.targetPaths.join(", ")}`),
-          );
-        }
-        if (preview.cwd) {
-          previewBox.appendChild(el("div", "muted", `Working directory: ${preview.cwd}`));
-        }
-        if (preview.exactCommandLine) {
-          const cmdPre = el("pre", "muted", preview.exactCommandLine);
-          cmdPre.id = `dhtn-approval-cmd-${m.missionId}`;
-          previewBox.appendChild(cmdPre);
-        }
-        if (preview.diffSummary) {
-          previewBox.appendChild(el("div", "muted", preview.diffSummary));
-        }
-        if (preview.unifiedDiff) {
-          const diffWrap = el("pre", "muted");
-          diffWrap.id = `dhtn-approval-diff-${m.missionId}`;
-          for (const line of preview.unifiedDiff.split("\n")) {
-            const lineDiv = el(
-              "div",
-              line.startsWith("+") && !line.startsWith("+++")
-                ? "diff-line diff-add"
-                : line.startsWith("-") && !line.startsWith("---")
-                  ? "diff-line diff-del"
-                  : line.startsWith("@@")
-                    ? "diff-line diff-hunk"
-                    : "diff-line",
-              line === "" ? " " : line,
-            );
-            diffWrap.appendChild(lineDiv);
-          }
-          previewBox.appendChild(diffWrap);
-        }
-        if (preview.warning) {
-          previewBox.appendChild(el("div", "muted", preview.warning));
-        }
-        mCard.appendChild(previewBox);
-      }
+      if (m.state === "AWAITING_USER_APPROVAL" && m.pendingApprovalNodeId) mCard.appendChild(approvalCard(m));
 
       const mBtns = el("div", "btn-row");
-      if (actions && (m.state === "READY" || m.state === "RUNNING")) {
-        const stepBtn = el("button", "btn-primary", "Step Next Leaf Node");
+      if (actions && (m.state === "READY" || m.state === "RUNNING" || m.state === "WAITING_FOR_APPLY" || m.state === "PAUSED_THERMAL_GAME_MODE")) {
+        const stepBtn = el("button", "btn-primary", m.state === "WAITING_FOR_APPLY" ? "Check again" : "Do the next step");
         stepBtn.id = `dhtn-step-${m.missionId}`;
         stepBtn.type = "button";
         stepBtn.addEventListener("click", () => {
@@ -316,7 +383,7 @@ export function renderDurableHtnPanel(
       }
       if (actions && m.state === "AWAITING_USER_APPROVAL" && m.pendingApprovalNodeId) {
         const gateNodeId = m.pendingApprovalNodeId;
-        const approveBtn = el("button", "btn-ok", `Approve Irreversible Gate (${gateNodeId})`);
+        const approveBtn = el("button", "btn-ok", "Approve this step");
         approveBtn.id = `dhtn-approve-gate-${m.missionId}`;
         approveBtn.type = "button";
         approveBtn.addEventListener("click", () => {
@@ -328,7 +395,7 @@ export function renderDurableHtnPanel(
             }),
           );
         });
-        const rejectBtn = el("button", "btn-danger", "Reject Gate");
+        const rejectBtn = el("button", "btn-danger", "Reject and stop");
         rejectBtn.id = `dhtn-reject-gate-${m.missionId}`;
         rejectBtn.type = "button";
         rejectBtn.addEventListener("click", () => {
@@ -343,7 +410,7 @@ export function renderDurableHtnPanel(
         mBtns.append(approveBtn, rejectBtn);
       }
       if (actions) {
-        const recBtn = el("button", "", "Reconcile CoW Bounds");
+        const recBtn = el("button", "", "Check written files");
         recBtn.id = `dhtn-reconcile-${m.missionId}`;
         recBtn.type = "button";
         recBtn.addEventListener("click", () => {
@@ -353,19 +420,34 @@ export function renderDurableHtnPanel(
       }
       if (mBtns.childElementCount > 0) mCard.appendChild(mBtns);
 
+      const steps = el("ol");
       for (const n of m.nodes) {
-        mCard.appendChild(
-          el(
-            "div",
-            "muted",
-            `  ${n.seq + 1}. [${n.state}] ${n.title} (${n.capability}, <=${Math.round(n.estimatedDurationMs / 60_000)}m${n.irreversibleGate ? `, gate:${n.approvalStatus}` : ""})`,
-          ),
-        );
+        const outcome = n.state === "pending" || !n.lastOutputSummary ? "" : `: ${n.lastOutputSummary.slice(0, 300)}`;
+        steps.appendChild(el("li", "muted", `${n.title} (${STEP_STATE_LABEL[n.state] ?? n.state})${outcome}`));
       }
+      mCard.appendChild(steps);
+
+      const details = el("details");
+      details.appendChild(el("summary", "muted", "Technical details"));
+      details.appendChild(
+        el(
+          "div",
+          "muted",
+          `${m.state} · ${m.missionId} · Ed25519 envelope ${m.envelope.signatureVerified ? "verified" : "INVALID"} (key ${m.envelope.keyId}, sha ${m.envelope.canonicalSha256Prefix}) · ` +
+            `limits: ${formatDurationHours(m.envelope.maxDurationMs)}, ${m.envelope.maxTokens.toLocaleString()} tokens, ${m.envelope.maxRetriesPerNode} retries · ` +
+            `${m.sideEffectLedgerCount} effects, ${m.idempotencyKeyCount} idempotency keys, ${m.loopBreakerTriggerCount} loop-breaker stops`,
+        ),
+      );
+      mCard.appendChild(details);
 
       listWrap.appendChild(mCard);
     }
   }
   root.appendChild(listWrap);
   container.appendChild(root);
+  if (goalField.focused) {
+    goalField.focused = false;
+    goalInput.focus();
+    goalInput.setSelectionRange(goalField.from, goalField.to);
+  }
 }
