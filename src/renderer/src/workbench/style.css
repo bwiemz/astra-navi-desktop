@@ -635,6 +635,14 @@ input.switch:disabled {
   overflow-anchor: auto;
   padding: 2px 28px 32px 32px;
 }
+/* Below the page, so that what he reads does not move when it comes and goes. */
+.wb-away {
+  align-items: center;
+  margin: 0 28px 16px 32px;
+}
+.wb-away p {
+  flex: 1;
+}
 .wb-panel {
   display: grid;
   gap: var(--s-4);
