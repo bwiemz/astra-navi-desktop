@@ -3,6 +3,7 @@ import type { MissionControlAction, MissionDagView } from "../../../shared/missi
 import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
 import { renderAgentQueuePanel, type AgentQueueViewItem } from "./agentQueue.ts";
+import { drawingOf } from "./drawing.ts";
 import { renderDurableHtnPanel, type DurableHtnPanelActions } from "./durableHtnPanel.ts";
 import { renderMissionInboxPanel } from "./missionInbox.ts";
 import { renderWorkflowsPanel, type WorkflowViewItem } from "./workflows.ts";
@@ -85,11 +86,7 @@ function buildDagSvg(mission: MissionDagView): HTMLElement {
   const nodeHeight = 52;
   const gap = 36;
   const width = Math.max(360, mission.nodes.length * (nodeWidth + gap) + 20);
-  const svg = document.createElementNS(svgNs, "svg");
-  svg.setAttribute("width", String(width));
-  svg.setAttribute("height", "82");
-  svg.setAttribute("role", "img");
-  svg.setAttribute("aria-label", `DAG for ${mission.title}`);
+  const svg = drawingOf(width, 82, `DAG for ${mission.title}`);
 
   mission.edges.forEach((edge) => {
     const x1 = 16 + edge.fromStep * (nodeWidth + gap) + nodeWidth;
