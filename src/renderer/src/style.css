@@ -480,6 +480,25 @@ body {
   flex-shrink: 1000;
 }
 
+/* Without anything in it, not even its margins are left: the question takes that room too. */
+.live:has(> .permission:not([hidden])) > .live-scroll:not(:has(> :not([hidden]):not(:empty))) {
+  display: none;
+}
+
+.live > .live-scroll:not(:has(> :not([hidden]):not(:empty))) ~ .permission {
+  margin-top: 12px;
+}
+
+/* With larger text a question needs more room than there is above her: it reaches down into
+   the empty air over her head. */
+:root:not([data-text="100"]) .balloon:has(.permission:not([hidden])) {
+  --reach: calc(var(--stage-height) * 0.21);
+  bottom: calc(var(--stage-height) - 10px - var(--reach));
+  max-height: calc(
+    var(--window-height, 100vh) - var(--stage-height) - 4px - var(--marks-room, 0px) + var(--reach)
+  );
+}
+
 .round-button {
   width: 24px;
   height: 24px;
@@ -1403,6 +1422,11 @@ body[data-balloon-below="true"]:not([data-layout="log"]) .marks-panel {
   color: var(--starlight);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+/* What does not fit is below it here, and gives way first. */
+:root:not([data-text="100"]) .permission .permission-detail {
+  flex-shrink: 0;
 }
 
 /* Why she wants to. The model writes this, at any length: it gets about four lines and
