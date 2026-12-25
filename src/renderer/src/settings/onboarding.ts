@@ -215,6 +215,9 @@ function showOffer(): void {
       ? `${size}, downloaded once from Hugging Face`
       : "Downloaded once from Hugging Face";
   const fits = showSpace(both);
+  // Said only of a download that runs, or that the button starts.
+  const runs = download?.state === "downloading" || download?.state === "verifying";
+  element("wiz-look-line").hidden = !runs && (coming || here || unknown || !fits);
   const button = element<HTMLButtonElement>("wiz-use-recommended");
   button.hidden = coming;
   button.disabled = starting || unknown || !fits;

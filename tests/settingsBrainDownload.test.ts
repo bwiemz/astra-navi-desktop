@@ -266,6 +266,28 @@ describe("Set-up: the last step says whether she can answer", () => {
     expect(settings.text("wiz-ready-line")).toMatch(/^I am ready\./);
   }, 60_000);
 
+  it("says he can look around meanwhile only while something is downloaded, or will be", async () => {
+    const disk: Disk = { free: 50 * GB, here: new Set() };
+    const settings = await open(disk, { install: "new" });
+    await settings.until(() => settings.text("wiz-disk-status") !== "", "the look at the disk");
+    // The button would download it.
+    expect(settings.isShown("wiz-look-line")).toBe(true);
+    settings.push("settings:download-progress", single("standard", "downloading", 0.2));
+    await settings.settle();
+    expect(settings.isShown("wiz-look-line")).toBe(true);
+    settings.push("settings:download-progress", single("standard", "paused", 0.2));
+    await settings.settle();
+    expect(settings.isShown("wiz-look-line")).toBe(false);
+  }, 60_000);
+
+  it("does not talk of a download when her brain is on the PC already", async () => {
+    const disk: Disk = { free: 50 * GB, here: new Set(["standard"]) };
+    const settings = await open(disk, { install: "new" });
+    await settings.until(() => settings.text("wiz-disk-status") !== "", "the look at the disk");
+    expect(settings.text("wiz-disk-status")).toBe("Nothing to download, 50 GB free");
+    expect(settings.text("wiz-step-1")).not.toContain("while it downloads");
+  }, 60_000);
+
   it("can be talked to with the small brain, and is ready once the better one took over", async () => {
     const disk: Disk = { free: 50 * GB, here: new Set(["small"]) };
     const settings = await open(disk, { install: "new", brain: "small" });
