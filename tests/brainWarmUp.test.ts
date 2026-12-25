@@ -125,12 +125,21 @@ describe("a message that seems to be coming", () => {
     expect(readFree).not.toHaveBeenCalled();
   });
 
+  it("keeps a model that is in memory already from being put away, without weighing it again", async () => {
+    const { warm, readFree, signal } = setup({
+      inMemory: true,
+      free: { cardBytes: 0, ramBytes: 0 },
+    });
+    await signal();
+    expect(warm).toHaveBeenCalledTimes(1);
+    expect(readFree).not.toHaveBeenCalled();
+  });
+
   it.each<[string, Partial<World>]>([
     ["his hands-off switch is on, or her data is locked", { blocked: true }],
     ["a game runs", { game: true }],
     ["a reply is being written", { turn: true }],
     ["another model answers him", { ownModel: false }],
-    ["the model is in memory already", { inMemory: true }],
     ["no model is on the disk", { file: null }],
     ["memory is short", { free: { cardBytes: 3 * GB, ramBytes: 5 * GB } }],
     ["the server cannot run", { server: { running: false, available: false } }],

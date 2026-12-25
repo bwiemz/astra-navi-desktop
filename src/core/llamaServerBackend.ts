@@ -1845,6 +1845,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       return { warmed: false, skippedReason: "empty-prompt", elapsedMs: 0 };
     }
     const conn = await this.ensureStarted(options.signal, { forActiveTurn: true });
+    // A server that ran already is about to be used: its idle time begins anew.
+    this.scheduleIdleUnload();
     this.cancelPendingSlot0Prewarm();
     const ctrl = new AbortController();
     this.slot0PrewarmAbort = ctrl;

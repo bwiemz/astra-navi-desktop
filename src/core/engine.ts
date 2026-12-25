@@ -1112,9 +1112,11 @@ export class LocalEngine {
 
   /**
    * Loads her model in this process ahead of a message that seems to be coming, and lets it rest
-   * at once, so it is put away again if none comes. Never downloads. False: it was not loaded.
+   * at once, so it is put away again if none comes. Never downloads. False: it was not loaded;
+   * one at rest already begins its rest anew.
    */
   async warm(): Promise<boolean> {
+    if (this.loaded && this.resting) this.restingNow();
     if (this.loaded || this.loading || this.unloading) return false;
     if (this.disposed || this.refusedForCard || !this.hasLocalModelSync()) return false;
     this.resting = true;

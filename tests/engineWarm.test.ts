@@ -93,6 +93,21 @@ describe("warming the model in this process", () => {
     expect(llm.state.disposed).toBe(1);
   });
 
+  it("begins the idle time anew at every sign of a message", async () => {
+    const minutes = (count: number): number => count * 60_000;
+    const engine = await engineWith({ here: true, idleUnloadMs: minutes(10) });
+    await engine.warm();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    cleanups.push(async () => void vi.useRealTimers());
+    expect(await engine.warm()).toBe(false);
+    await vi.advanceTimersByTimeAsync(minutes(9));
+    await engine.warm();
+    await vi.advanceTimersByTimeAsync(minutes(9));
+    expect(engine.isLocalModelLoaded()).toBe(true);
+    await vi.advanceTimersByTimeAsync(minutes(2));
+    expect(engine.isLocalModelLoaded()).toBe(false);
+  });
+
   it("leaves the countdown to a message that came while it loaded", async () => {
     let open: () => void = () => undefined;
     llm.state.gate = new Promise((resolve) => {

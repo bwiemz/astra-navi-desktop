@@ -92,8 +92,8 @@ export function createBrainWarmUp(deps: BrainWarmUpDeps): BrainWarmUp {
       if (mayLoad()) await server.prewarmSlot0Prefix();
       return;
     }
-    if (engine.isLocalModelLoadingOrLoaded()) return;
-    if ((await hasRoom(engine.localModelFile())) && mayLoad()) await engine.warm();
+    const awake = engine.isLocalModelLoadingOrLoaded();
+    if ((awake || (await hasRoom(engine.localModelFile()))) && mayLoad()) await engine.warm();
   }
 
   function soon(): void {
