@@ -68,7 +68,10 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   // start its job over: what was done in it is not done again unasked.
   const goneOnWith =
     message.correction || message.interruption ? brain.turnAsk?.ledger : undefined;
-  goneOnWith?.interrupted({ byUser: message.interruption === true });
+  goneOnWith?.interrupted({
+    byUser: message.interruption === true,
+    inView: message.interruption !== true,
+  });
   const ledger = goneOnWith ?? new ClusterTurnLedger(deps.environment);
   // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
   // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).

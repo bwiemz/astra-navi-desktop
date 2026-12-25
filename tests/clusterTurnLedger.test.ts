@@ -355,6 +355,32 @@ describe("a command in a line that did not get to its end", () => {
     expect(rules.asked[0]).toMatch(/may have done this already/);
   });
 
+  it.each([
+    ["./gen.sh", "bash: line 1: ./gen.sh: No such file or directory"],
+    ["FAST=1 ./gen.sh --all", "sh: 1: ./gen.sh: not found"],
+    ["ls && gen", "/bin/bash: line 1: gen: command not found"],
+    ["./gen.sh", "bash: line 1: ./gen.sh: Permission denied"],
+    ["bash gen.sh", "bash: gen.sh: No such file or directory"],
+  ])("has done nothing when there was no such program: %s", async (line, said) => {
+    const code = said.endsWith("denied") ? 126 : 127;
+    let isThere = false;
+    const answer = (): string => (isThere ? "made" : `Exit code ${code} (failed).\n${said}\n`);
+    const { call } = await handedOver([["run_command", sh(line)]], undefined, answer);
+    isThere = true;
+    expect(await call("run_command", sh(line))).toBe("made");
+  });
+
+  it.each([
+    ["./gen.sh", "./gen.sh: line 3: jq: command not found"],
+    ["./gen.sh", "bash: line 1: jq: command not found"],
+    ["./notify.sh; ./gen.sh", "bash: line 1: ./gen.sh: No such file or directory"],
+  ])("may have done some of it when it was another one: %s, %s", async (line, said) => {
+    const answer = (): string => `Exit code 127 (failed).\n${said}\n`;
+    const { ran, call } = await handedOver([["run_command", sh(line)]], undefined, answer);
+    expect(await call("run_command", sh(line))).toMatch(/earlier in this turn/);
+    expect(ran).toHaveLength(1);
+  });
+
   it("stays blocked where nobody can be asked, and is not said to have run", async () => {
     const line = "npm run build && ./deploy.sh";
     const { ran, call } = await handedOver([["run_command", sh(line)]], undefined, failing(line));
@@ -593,7 +619,7 @@ describe("a second run", () => {
         ["run_command", sh("node app.js")],
         ["write_file", { path: "app.js", content: "fixed" }],
       ],
-      askingRules(() => true),
+      askingRules(() => false),
     );
     expect(await call("run_command", sh("node app.js"))).toMatch(/from before other things/);
     const newest = await call("write_file", { path: "app.js", content: "fixed" });
@@ -863,13 +889,26 @@ describe("a change that failed before the hand-over", () => {
     expect(ran).toEqual(["make release", "a.ts", "make release"]);
   });
 
-  it.each([
-    ["it worked", [["run_command", sh("make release")], fix], "Exit code 0 (success)."],
-    ["nothing was done since", [["run_command", sh("make release")]], "Exit code 2 (failed)."],
-  ] as [string, [string, Record<string, unknown>][], string][])(
-    "gives back its result first when %s",
-    async (_when, before, answer) => {
+  it("is not said to have failed when it worked, and the fix may have been for it", async () => {
+    const rules = askingRules(() => false);
+    const { ran, call } = await handedOver(
+      [["run_command", sh("make release")], fix],
+      rules,
+      () => "Exit code 0 (success).",
+    );
+    expect(await call("run_command", sh("make release"))).toMatch(/not approved/);
+    expect(rules.asked).toEqual([
+      "This already ran once in this reply. Since then this was done: write_file a.ts. " +
+        "Say yes only if it should run once more.",
+    ]);
+    expect(ran).toEqual(["make release", "a.ts"]);
+  });
+
+  it.each(["Exit code 0 (success).", "Exit code 2 (failed)."])(
+    "gives back its result first when nothing was done since: %s",
+    async (answer) => {
       const rules = askingRules(() => true);
+      const before: [string, Record<string, unknown>][] = [["run_command", sh("make release")]];
       const { ran, call } = await handedOver(before, rules, () => answer);
       expect(await call("run_command", sh("make release"))).toMatch(HELD);
       expect(rules.asked).toEqual([]);

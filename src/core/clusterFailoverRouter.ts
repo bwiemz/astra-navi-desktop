@@ -184,8 +184,9 @@ function recordedExecuteTool(
   ledger: ClusterTurnLedger,
 ): (call: ClusterToolCallRequest) => Promise<unknown> {
   return async (call) => {
+    const beganAt = Date.now();
     const result = await executeTool(call);
-    ledger.record(call.toolName, call.args, result);
+    ledger.record(call.toolName, call.args, result, beganAt);
     return result;
   };
 }
