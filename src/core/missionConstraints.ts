@@ -131,9 +131,9 @@ const SUB_CLAUSE_RE = new RegExp(
   "(?<!\\s)\\s+(?=(?:" +
     [
       `(?:step|phase)\\s+\\d+[:.)]?\\s|\\d{1,2}\\)\\s+(?:${CHANGES}|set|add|run|read|extract)\\b`,
-      `(?:(?:and\\s+)?then|${ORDER_WORDS}|while\\s+(?:leaving|keeping)|with(?=\\s+no\\s+(?:other|further|more)\\s+(?:changes?|edits?|modifications?)\\b)|without|(?<!\\b(?:replace|change|swap)\\s)except|other\\s+than)\\s`,
+      `(?:(?:and\\s+)?then|${ORDER_WORDS}|with(?=\\s+no\\s+(?:other|further|more)\\s+(?:changes?|edits?|modifications?)\\b)|without|(?<!\\b(?:replace|change|swap)\\s)except|other\\s+than)\\s`,
       `(?:and|but)\\s+(?:(?:make|be)\\s+(?:sure|careful)|ensure|take\\s+care|try)\\s+(?:that\\s+)?(?:you\\s+|we\\s+)?(?:not\\s+to|${NOT_TO})\\b`,
-      `(?:and|but)\\s+(?:${NOT_TO}|avoid|leave|keep)\\b`,
+      `(?:and|but|while)\\s+(?:${NOT_TO}|avoid|leav(?:e|ing)|keep(?:ing)?|preserv(?:e|ing)|protect(?:ing)?|spar(?:e|ing)|skip(?:ping)?)\\b(?!\\s+from\\b)`,
       "(?:but\\s+not|(?<=\\.\\w{1,5}\\s)but)\\s+(?:(?:in|on|to)\\s+)?(?:[\\w.-]+/)*[\\w.-]*\\.\\w+(?=\\s*(?:$|[.,;]))",
       "and\\s+(?:(?:make|do|change|touch|edit)\\s+)?(?:nothing\\s+else|no\\s+other)\\b",
       `but\\s+(?:(?:do\\s+)?(?:${CHANGES})|please)\\b`,

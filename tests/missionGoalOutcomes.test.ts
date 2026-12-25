@@ -84,6 +84,13 @@ describe("a mission only says it is done when something was done", () => {
     const publish = await runGoal(rig, "Publish the release");
     expect(publish.cards[0]?.plainSummary).toMatch(/runs nothing and sends nothing/);
     expect(publish.mission?.state).toBe("NOTHING_DONE");
+    // Sending is asked about, and what no step can make for it is named; with a change next to it, the change waits as well.
+    const made = await runGoal(rig, "Open Unity Editor, bake the lightmaps, and deploy to Steam");
+    expect(made.cards[0]?.notes?.join(" ")).toMatch(/can't work inside another program: "Open Unity Editor", "bake the lightmaps"/);
+    expect(made.mission?.state).toBe("NOTHING_DONE");
+    const both = await runGoal(rig, "Bake the lightmaps, replace foo with bar in a.txt, and deploy to Steam");
+    expect([both.cards.length, rig.read("a.txt")]).toEqual([0, "foo\n"]);
+    expect(both.last.message).toMatch(/"Bake the lightmaps".*inside programs/);
     const done = await runGoal(rig, "Replace foo with bar in a.txt");
     expect(done.mission?.state).toBe("COMPLETED");
     expect(rig.read("a.txt")).toBe("bar\n");

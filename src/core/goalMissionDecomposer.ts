@@ -160,7 +160,7 @@ const CACHED_LOCAL_FALLBACK_RE =
   /\bor\s+(?:inspect|read|check)\s+(?:cached\s+|local\s+)?/i;
 
 const UNSUPPORTED_DOMAIN_TASK_RE =
-  /\b(?:blender|sculpt|retopolog|bake\s+(?:4k|normal|lightmap|lighting|texture)|unity\s+editor|unreal\s+editor|blueprints?|maya|zbrush|houdini|steam|deploy\s+to\s+steam|package\s+(?:a\s+)?windows|rig\s+a\s+\d+-bone)\b/i;
+  /\b(?:blender|sculpt|retopolog\w*|bake\s+(?:the\s+)?(?:4k|normal|lightmap|lighting|texture)s?|unity\s+editor|unreal\s+editor|blueprints?|maya|zbrush|houdini|steam|deploy\s+to\s+steam|package\s+(?:a\s+)?windows|rig\s+a\s+\d+-bone)\b/i;
 
 const LOOPBACK_URL_RE =
   /\b(https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{2,5})(\/[^\s"'`<>),;!?]*)?/gi;
@@ -520,6 +520,8 @@ export function decomposeNaturalLanguageGoal(
   const orderedClauses = reorderTemporalClauses(goalClauses(rest, restrictions));
   /** Parts of the goal that only tell something. The card names them, since that is a reading of his words. */
   const remarks: string[] = [];
+  /** Work inside another program, which no step of a mission does. */
+  const elsewhere: string[] = [];
   /** What the steps so far did, for a report on them. */
   const stepsSoFar: string[] = [];
   const forbidden: string[] = [];
@@ -863,7 +865,11 @@ export function decomposeNaturalLanguageGoal(
     }
 
     if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
-    if (clause.toLowerCase() === goal.toLowerCase()) continue;
+    if (needsOtherProgram) {
+      elsewhere.push(clause.slice(0, 160));
+      continue;
+    }
+    if (clause.toLowerCase() === goal.replace(/[\s.!?]+$/, "").toLowerCase()) continue;
     const unclear = whyUnclear(clause);
     if (unclear !== null) refuse(unclear, clause, filesInClause[0]);
     else remarks.push(clause.slice(0, 160));
@@ -908,8 +914,12 @@ export function decomposeNaturalLanguageGoal(
       wish,
     );
   }
-  // Only looking is no result when the goal asked for more than that.
   const isExternal = (n: HtnLeafNodeSpec): boolean => n.scopedInputs?.["phase"] === "external_submit";
+  // Sending something out is still asked about, and that nothing was made for it is said with it.
+  if (elsewhere[0] !== undefined && !(nodes.some(isExternal) && nodes.every((n) => isLooking(n) || isExternal(n)))) {
+    refuse(`I can't do "${elsewhere[0]}": a mission can't work inside programs such as Blender, Unity or Unreal. It can run a command for them, for example: Run blender --background scene.blend. It can also change text files and write reports.`, elsewhere[0]);
+  }
+  // Only looking is no result when the goal asked for more than that.
   if (nodes.length > 0 && nodes.every((n) => isLooking(n) || isExternal(n))) {
     const question = orderedClauses.find((c) => (WANTS_ANSWER_RE.test(c) || ASKS_RE.test(c)) && !isNegativeClause(c));
     if (question !== undefined && !nodes.some(isExternal)) {
@@ -930,9 +940,7 @@ export function decomposeNaturalLanguageGoal(
       ? forbidden.length > 0
         ? `Your goal forbids the only steps I found in it: ${forbidden.map((c) => `"${c.slice(0, 120)}"`).join(", ")}.`
         : "Your goal only says what not to do."
-      : UNSUPPORTED_DOMAIN_TASK_RE.test(goal)
-        ? "I can't work inside programs such as Blender, Unity or Unreal in a mission. I can run a command for them, for example: Run blender --background scene.blend. I can also change text files and write reports."
-        : `I could not turn this into steps. ${GOAL_HELP}`;
+      : `I could not turn this into steps. ${GOAL_HELP}`;
     const withGate = !onlyRestrictions && input.includeIrreversibleSubmitGate === true;
     const query = extractResearchQuery(goal, lastMentionedFiles);
     detectedIntents.push(onlyRestrictions ? "read_only_constraints_honored" : withGate ? "general_workflow" : "needs_clearer_goal");
@@ -956,9 +964,10 @@ export function decomposeNaturalLanguageGoal(
 
   const notDone = {
     ...(remarks.length > 0 ? { remarks } : {}),
+    ...(elsewhere.length > 0 ? { elsewhere } : {}),
     ...(forbidden.length > 0 ? { forbidden } : {}),
   };
-  if (remarks.length + forbidden.length > 0) {
+  if (remarks.length + elsewhere.length + forbidden.length > 0) {
     const at = Math.max(0, nodes.findIndex((n) => n.irreversibleGate === true));
     const carrier = nodes[at];
     if (carrier) nodes[at] = { ...carrier, scopedInputs: { ...(carrier.scopedInputs ?? {}), ...notDone } };

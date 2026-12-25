@@ -1,6 +1,6 @@
 import { type GoalSegment, isNegativeClause, joinLeaveLists, splitGoalSegmentsDetailed, withoutModeBehind } from "./missionConstraints.ts";
 import { findNumberedReferences, maskQuotedText, NUMBER_SOURCE, QUOTED } from "./missionLineRefs.ts";
-import { KEPT_ANYWAY } from "./missionRuleClauses.ts";
+import { KEPT_ANYWAY, KEPT_STATE, KEPT_THINGS } from "./missionRuleClauses.ts";
 import { extractMentionedFiles, FILE_PATH_TOKEN_SOURCE, NAME_CHARS, onOneLine } from "./missionPaths.ts";
 
 /**
@@ -257,10 +257,6 @@ export function unreadWords(words: string): string {
   return /[^\s,;:.!?()-]/.test(maskQuotedText(said).replace(FILLER_RE, " ")) ? said : "";
 }
 
-/** How something looks that was left alone: "unchanged", "as it is". */
-export const KEPT_STATE = "(?:exactly\\s+)?(?:as\\s+(?:it|they)\\s+(?:is|are|was|were)|as\\s+is|untouched|unchanged|intact|alone|the\\s+same|byte-identical|in\\s+place)\\b";
-const KEPT_THINGS =
-  "(?:(?:the|its|their|all|any|every|other|existing|remaining|rest|others?|else|of|it|in|file|and|or|nothing|anything|everything|lines?|text|contents?|comments?|formatting|format|order|indentation|whitespace|endings|settings?|values?|sections?|keys?|entries|INI|JSON|YAML)\\b[\\s,]*)+";
 /** "without changing anything else", "and keep all other lines": true of every step here, because an edit touches nothing but what it names. */
 export const KEPT_ANYWAY_RE = has(
   `(?:,\\s*)?(?:\\b(?:and|but|while)\\s+)*(?:\\b(?:(?:without|not|never|do\\s+not|don['\u2019]?t)\\s+(?:chang|touch|modify|alter|remov|delet|edit|affect|los)(?:e|ing|ying)?|preserv(?:e|ing)|keep(?:ing)?|leav(?:e|ing))\\s+${KEPT_THINGS}(?:${KEPT_STATE})?|\\b(?:(?:nothing|nowhere)\\s+else|only\\s+that))`,

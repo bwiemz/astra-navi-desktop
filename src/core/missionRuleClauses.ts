@@ -1237,8 +1237,13 @@ const BARE_LEAVE_RE = /^(?:so\s+)?(?:leave|leaving|keep|spare|ignore|skip)(?:\s+
 const STAYS_RE = /^(?:please )?be (?:very |extra |really )?careful (?:with|about|around)\b|\b(?:must|should|shall|(?:has|have|needs?) to) (?:stay|remain|be kept)(?= (?:in|on|at|as|there|here|where|put)\b|$)/;
 /** What an edit leaves alone by itself. */
 export const KEPT_ANYWAY = "(?:else|others?|only\\s+that|rest|existing|remaining|everything|comments?|formatt?ing|format|order|indentation|whitespace|endings)";
+/** How something looks that was left alone: "unchanged", "as it is". */
+export const KEPT_STATE = "(?:exactly\\s+)?(?:as\\s+(?:it|they)\\s+(?:is|are|was|were)|as\\s+is|untouched|unchanged|intact|alone|the\\s+same|byte-identical|in\\s+place)\\b";
+/** Words for the rest of a file. With any other word ("the other Anna") it may be about what the step changes. */
+export const KEPT_THINGS =
+  "(?:(?:the|its|their|all|any|every|other|existing|remaining|rest|others?|else|of|it|in|file|and|or|nothing|anything|everything|lines?|text|contents?|comments?|formatting|format|order|indentation|whitespace|endings|settings?|values?|sections?|keys?|entries|INI|JSON|YAML)\\b[\\s,]*)+";
 /** "Keep the greeting", "preserving the style": how a change is to be made. "Keep a backup" and "keep only x" are work. */
-const KEEPS_THINGS_RE = new RegExp(`^(?:(?:and|but|while|please) )*(?:(?:keep|keeping|leave|leaving|preserve|preserving) (?!\\d|it [a-z]+$|.* mode\\b|(?:[a-z]+ ){0,3}${KEPT_ANYWAY}\\b)[a-z]|with (?:minimal|as few|no) [a-z]+(?: [a-z]+)*$)`);
+const KEEPS_THINGS_RE = new RegExp(`^(?:(?:and|but|while|please) )*(?:(?:keep|keeping|leave|leaving|preserve|preserving) (?!\\d|it [a-z]+$|.* (?:mode|[a-z]+-only)\\b|(?=.*\\b${KEPT_ANYWAY}\\b)${KEPT_THINGS}(?:${KEPT_STATE})?$)[a-z]|with (?:minimal|as few|no) [a-z]+(?: [a-z]+)*$)`, "i");
 const KEEPS_WORK_RE = /^(?:(?:and|but|please) )*(?:keep|leave) (?:an?|only|just) /;
 const NOT_TO_CHANGE_RE = /\b(?:not|never|no|n't|nothing|nobody|neither|cannot|avoid|stop|refrain|without|except|but|only|just|rather|instead|permission)\b.*?\b(?:chang|edit|modif|touch|alter|updat|delet|remov|overwr|rewr|renam)\w*/;
 

@@ -46,9 +46,11 @@ export function isSupportingStep(inputs: ScopedInputs): boolean {
 export function partsNotDone(inputs: readonly ScopedInputs[]): string[] {
   const all = (key: string): string => [...new Set(inputs.flatMap((i) => strings(i[key])))].map((t) => `"${t}"`).join(", ");
   const remarks = all("remarks");
+  const elsewhere = all("elsewhere");
   const forbidden = all("forbidden");
   return [
     ...(remarks ? [`I read this as a remark, not as a step: ${remarks}.`] : []),
+    ...(elsewhere ? [`Not done, because a mission can't work inside another program: ${elsewhere}.`] : []),
     ...(forbidden ? [`Not done, because your goal forbids it: ${forbidden}.`] : []),
   ];
 }

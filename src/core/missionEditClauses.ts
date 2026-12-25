@@ -1,7 +1,8 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { scopeFields } from "./missionEditScope.ts";
-import { KEPT_ANYWAY_RE, KEPT_STATE, saysOthersAreKept, unreadWords, withoutBehind } from "./missionGoalSteps.ts";
+import { KEPT_ANYWAY_RE, saysOthersAreKept, unreadWords, withoutBehind } from "./missionGoalSteps.ts";
+import { KEPT_STATE } from "./missionRuleClauses.ts";
 import { describeSpans, LINE_ITSELF, type LineSpan, maskQuotedText, QUOTED, readLineScope, TAKEN } from "./missionLineRefs.ts";
 import {
   BINARY_NON_TEXT_EXT_RE,
