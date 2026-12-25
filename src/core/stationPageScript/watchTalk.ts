@@ -68,7 +68,7 @@ export const STATION_SCRIPT_WATCH_TALK = String.raw`  // ----- letting a watch t
 
   function allowWatch() {
     var name = watchName();
-    var given = { device: watchWhich.value, code: watchCode.value.replace(/\D/g, "") };
+    var given = { device: watchWhich.value, code: digitsIn(watchCode) };
     if (!given.device || watchAllow.disabled) return;
     watchNote.textContent = "";
     watchSaid.textContent = "";

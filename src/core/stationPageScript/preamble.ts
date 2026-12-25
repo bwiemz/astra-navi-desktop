@@ -121,6 +121,9 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
     } catch (e) { /* private browsing: the pairing lasts as long as the page */ }
   }
 
+  // A Japanese or Chinese keyboard may write the digits in full width.
+  function digitsIn(field) { return field.value.normalize("NFKC").replace(/\D/g, ""); }
+
   var token = stored(TOKEN_KEY);
   var myName = stored(NAME_KEY) || "";
   // Who is signed in. Held here and nowhere else: never in storage, a cookie or the

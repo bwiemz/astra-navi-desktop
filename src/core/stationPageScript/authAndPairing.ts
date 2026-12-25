@@ -445,7 +445,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
   // ----- pairing -----
   // The six digits are shown in two groups of three, the way the PC shows them.
   codeBox.addEventListener("input", function () {
-    var digits = codeBox.value.replace(/\D/g, "").slice(0, 6);
+    var digits = digitsIn(codeBox).slice(0, 6);
     codeBox.value = digits.length > 3 ? digits.slice(0, 3) + " " + digits.slice(3) : digits;
     drawCode();
   });
@@ -453,7 +453,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
   var codeCells = codeBox.parentNode && codeBox.parentNode.querySelectorAll
     ? codeBox.parentNode.querySelectorAll("i") : [];
   function drawCode() {
-    var digits = codeBox.value.replace(/\D/g, "");
+    var digits = digitsIn(codeBox);
     for (var at = 0; at < codeCells.length; at += 1) {
       codeCells[at].textContent = digits[at] || "";
       codeCells[at].classList.toggle("next", at === Math.min(digits.length, 5));

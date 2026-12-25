@@ -3718,12 +3718,21 @@ describe("letting a watch talk to her from the page", () => {
     await type(page, " 12 3");
     expect(sent(page)).toEqual([]);
     expect(page.byId("watch-note").textContent).toBe("Type the four digits the watch shows.");
-    await type(page, "12 34");
+    // A Japanese keyboard writes the same digits in full width.
+    await type(page, "１２ ３４");
     expect(sent(page)).toMatchObject([
       { body: { device: "watch-1", code: "1234" }, headers: { "X-Session": SESSION } },
     ]);
     expect(page.byId("watch-said").textContent).toBe("Done. Pixel Watch can talk to her now.");
     expect(page.byId("watch-code").value).toBe("");
+  });
+
+  it("reads the code for pairing in full width as well", async () => {
+    const page = openPage({ paired: false });
+    await settle();
+    page.byId("code").value = "１２３４５６";
+    page.byId("code").fire("input");
+    expect(page.byId("code").value).toBe("123 456");
   });
 
   it("asks who it is when the sign-in is not fresh, and then goes on with the same code", async () => {
