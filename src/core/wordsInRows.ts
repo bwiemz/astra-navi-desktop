@@ -53,9 +53,19 @@ export type Row = Record<string, SQLOutputValue>;
 export const wordsInRow = (row: Row, enc: EncryptedStore | null): string[] =>
   Object.values(row).flatMap((value) => wordsInCell(value, enc));
 
+/** A row with what its sealed `meta` says, and its other columns opened when asked for. */
+export interface OpenedRow {
+  readonly meta: Readonly<Record<string, unknown>>;
+  text(column: string): string;
+}
+
 export interface WordRows {
   readonly table: string;
   readonly key: string;
+  /** Only the rows this says yes to; all of them by default. */
+  readonly where?: (row: OpenedRow) => boolean;
+  /** When what a row holds was put there; when the row was written, by default. */
+  readonly at?: (row: OpenedRow) => unknown;
   /** Tables whose rows belong to a row of `table`: they are looked through, and go, with it. */
   readonly parts?: readonly { readonly table: string; readonly key: string }[];
 }
@@ -78,7 +88,7 @@ export interface RowHolding {
 /** The rows of a table of her.db that hold it, themselves or in a part. */
 export function rowsHolding(
   db: HerStore,
-  { table, key, parts = [] }: WordRows,
+  { table, key, parts = [], where = () => true, at = writtenAt }: WordRows,
   erased: Erased,
 ): RowHolding[] {
   if (!db.isOpen || !db.hasTable(table)) return [];
@@ -94,9 +104,13 @@ export function rowsHolding(
     }
   }
   return db.all<Row>(`SELECT * FROM ${table}`).flatMap((row) => {
+    const opened = openedRow(row, enc);
+    if (!where(opened)) return [];
+    const time = at(opened);
     const id = row[key] ?? null;
     const words = [...wordsInRow(row, enc), ...(inParts.get(id) ?? [])];
-    return goes(erased, words, writtenAt(row, enc)) ? [{ id, words }] : [];
+    const when = typeof time === "string" || typeof time === "number" ? time : null;
+    return goes(erased, words, when) ? [{ id, words }] : [];
   });
 }
 
@@ -128,18 +142,33 @@ export function rowsOfWords(store: () => HerStore | null, rows: WordRows): Words
   };
 }
 
-/** When a row was written, as its sealed `meta` says; null when it does not. */
-function writtenAt(row: Row, enc: EncryptedStore | null): string | number | null {
-  const meta = row["meta"];
-  if (typeof meta !== "string" || meta === "") return null;
+function openedRow(row: Row, enc: EncryptedStore | null): OpenedRow {
+  const text = (column: string): string => {
+    const value = row[column];
+    if (typeof value !== "string") return "";
+    try {
+      const context = enc?.sealedFieldContext(value);
+      return enc && context !== undefined ? enc.openSealedField(value, context) : value;
+    } catch {
+      return "";
+    }
+  };
+  let meta: unknown = null;
   try {
-    const context = enc?.sealedFieldContext(meta);
-    const opened = JSON.parse(
-      enc && context !== undefined ? enc.openSealedField(meta, context) : meta,
-    ) as Record<string, unknown>;
-    const time = opened["at"] ?? opened["createdAt"] ?? opened["timestamp"];
-    return typeof time === "string" || typeof time === "number" ? time : null;
+    meta = JSON.parse(text("meta") || "{}");
   } catch {
-    return null;
+    // Not a value she wrote: nothing is known of when it was.
   }
+  return { meta: (meta ?? {}) as Record<string, unknown>, text };
 }
+
+/** When the newest row of a table was written (ms); NaN when there is none, or it has no time. */
+export function lastWrittenAt(db: HerStore, table: string): number {
+  if (!db.isOpen || !db.hasTable(table)) return Number.NaN;
+  const [row] = db.all<Row>(`SELECT * FROM ${table} ORDER BY rowid DESC LIMIT 1`);
+  const at = row && writtenAt(openedRow(row, db.getEncryptedStore()));
+  return typeof at === "string" ? Date.parse(at) : Number.NaN;
+}
+
+const writtenAt = ({ meta }: OpenedRow): unknown =>
+  meta["at"] ?? meta["createdAt"] ?? meta["timestamp"];

@@ -24,9 +24,10 @@ export const REPORTED_PLACES = {
   conversation: {
     name: "the conversation and past exchanges",
     fromTalk: true,
-    files: ["conversations?"],
+    files: ["conversations?", "forget-later"],
     tables: ["turns", "turn_words"],
   },
+  /** What of these is talk word for word goes with the talk (`wordForWord` below). */
   moments: {
     name: "the moments she kept",
     tables: ["episodes", "episode_contexts", "episode_words", "episode_feedback"],
@@ -72,6 +73,11 @@ export const WORD_PLACES = {
   heldForLater: { name: "what she held for later", fromTalk: true, files: ["held-for-later"] },
   justNow: {
     name: "what she had in mind and showed just now, here and on your other devices",
+    fromTalk: true,
+  },
+  /** Said to her or by her, in `moments` and `memory`, whose other words stay without it. */
+  wordForWord: {
+    name: "the lines of your talks beside her notes and moments",
     fromTalk: true,
   },
   repliesRecord: {

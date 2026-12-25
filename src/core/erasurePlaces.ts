@@ -30,8 +30,14 @@ import {
 import { PRE_RESTORE_SEALED_SUFFIX } from "./snapshotVault.ts";
 import type { HerStore } from "./store.ts";
 import { listPreMigrationBackups } from "./storeMigration.ts";
-import type { Erased, WordsDropped, WordsKept } from "./wordsKept.ts";
-import { holdsOnlyDigests, wordsInRow, wordsInText, type Row } from "./wordsInRows.ts";
+import { EVERYTHING, type Erased, type WordsDropped, type WordsKept } from "./wordsKept.ts";
+import {
+  holdsOnlyDigests,
+  lastWrittenAt,
+  wordsInRow,
+  wordsInText,
+  type Row,
+} from "./wordsInRows.ts";
 
 /** What the cascade asks of the places of `WORD_PLACES` (`PlaceEraser`). */
 export type WordPlacesSurface = Pick<PlaceEraser, "preview" | "erase" | "keptHolding">;
@@ -113,9 +119,13 @@ async function namesIn(folder: string): Promise<string[]> {
   }
 }
 
+/** Her notes: not from talk as a whole, but lines of it can stand beside them. */
+const NOTES_FILE = "memory.enc";
+const LINE_OF_TALK = /"sourceExcerpt"\s*:\s*"/;
+
 /** Whether a file of this name is one she empties; her.db holds many places at once. */
 function isErasedFile(name: string, fromTalkOnly: boolean): boolean {
-  if (name === "her.db") return true;
+  if (name === "her.db" || name === NOTES_FILE) return true;
   const places: Readonly<Record<string, WordPlace>> = { ...REPORTED_PLACES, ...WORD_PLACES };
   const id = placeOf(places, "files", stemOf(name)) ?? placeOf(places, "databases", name);
   return id !== null && (!fromTalkOnly || places[id]?.fromTalk === true);
@@ -126,14 +136,15 @@ function isErasedFile(name: string, fromTalkOnly: boolean): boolean {
  * that did not open and were moved aside. One that holds what is erased is deleted; one that does
  * not open is counted, as it may.
  *
- * @param fromTalkOnly Looks only at copies of what talking with her fills.
+ * @param fromTalkOnly Looks only at copies of what talking with her fills. One of her notes is
+ *   such a copy when a line of a talk stands beside a note, and is never deleted unread.
  */
 export function olderCopies(
   dataDir: string,
   store: () => EncryptedStore | null,
   fromTalkOnly = false,
 ): WordsKept {
-  type Copy = { file: string; read: () => Promise<Buffer | null> };
+  type Copy = { file: string; of?: string; read: () => Promise<Buffer | null> };
   const copies = async (enc: EncryptedStore | null): Promise<Copy[]> => {
     const names = await namesIn(dataDir);
     const found: Copy[] = listPreMigrationBackups(dataDir).map((name) => ({
@@ -151,6 +162,7 @@ export function olderCopies(
       for (const file of await copiesSetAside(dataDir, name)) {
         found.push({
           file,
+          of: name,
           read: async () => {
             const text = await openCopySetAside(file, enc, name);
             return text === null ? null : Buffer.from(text, "utf8");
@@ -166,6 +178,7 @@ export function olderCopies(
         if (name === null || !isErasedFile(name, fromTalkOnly)) continue;
         found.push({
           file: join(folder, kept),
+          of: name,
           read: async () => {
             const bytes = await readPreRestoreBackupFile(enc, folder, name);
             // Kept as it was: a sealed file of hers is still sealed inside.
@@ -182,7 +195,8 @@ export function olderCopies(
     const enc = store();
     const gone: string[] = [];
     let unopened = 0;
-    for (const { file, read } of await copies(enc)) {
+    for (const { file, of, read } of await copies(enc)) {
+      const notes = fromTalkOnly && of === NOTES_FILE;
       let bytes: Buffer | null;
       try {
         bytes = await read();
@@ -190,9 +204,12 @@ export function olderCopies(
         if (error instanceof KeyUnavailableError || isTransientSealedReadError(error)) throw error;
         bytes = null;
       }
-      if (bytes === null && !erased.everything) unopened += 1;
-      else if (bytes === null) gone.push(file);
-      else if (bytesHold(bytes, enc, erased)) gone.push(file);
+      if (bytes === null) {
+        if (erased.everything && !notes) gone.push(file);
+        else unopened += 1;
+      } else if (notes ? LINE_OF_TALK.test(bytes.toString("utf8")) : bytesHold(bytes, enc, erased)) {
+        gone.push(file);
+      }
     }
     return { gone, unopened };
   };
@@ -265,6 +282,17 @@ async function keptPlacesHolding(
   return found;
 }
 
+/** What he has her set up for him, which stays when the message that asked for it goes. */
+const SET_UP_FOR_HIM = [
+  "reminders",
+  "timers",
+  "agenda",
+  "rituals",
+  "orders",
+  "missions",
+  "outbox",
+] as const satisfies readonly WordPlaceId[];
+
 export interface PlaceEraserOptions {
   readonly dataDir: string;
   readonly stores: () => WordStores;
@@ -304,7 +332,7 @@ export class PlaceEraser {
     return { counts, kept: await this.keptHolding(erased), excerpts };
   }
 
-  /** Empties `among` (all of them) of it. */
+  /** Empties `among` (all of them) of it, a busy one as soon as it is free. */
   async erase(
     erased: Erased,
     among: readonly WordPlaceId[] = WORD_PLACE_IDS,
@@ -339,9 +367,31 @@ export class PlaceEraser {
     return places;
   }
 
+  /** Empties one place of it. Throws while its file is busy: trying again is left to the caller. */
+  async empty(place: WordPlaceId, erased: Erased): Promise<void> {
+    await this.options.stores()[place]?.drop(erased);
+  }
+
   keptHolding(erased: Erased): Promise<KeptPlaceId[]> {
     const { dataDir, encryptedStore, herStore } = this.options;
     return keptPlacesHolding(dataDir, encryptedStore(), herStore(), erased);
+  }
+
+  /**
+   * The names of the places left alone on purpose, when his message of that time (ms) goes, in
+   * which something was put since.
+   */
+  async keptSince(since: number): Promise<string[]> {
+    const stores = this.options.stores();
+    const names: string[] = [];
+    for (const place of SET_UP_FOR_HIM) {
+      // One that can't be read had nothing put in it since.
+      const found = await stores[place]?.find({ ...EVERYTHING, since }).catch(() => []);
+      if (found?.length) names.push(WORD_PLACES[place].name);
+    }
+    const db = this.options.herStore();
+    if (db && lastWrittenAt(db, "actions") >= since) names.push(KEPT_PLACES.actions.name);
+    return names;
   }
 
   /** The places an earlier erase still has to empty. */
