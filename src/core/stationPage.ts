@@ -234,7 +234,7 @@ function talkView(): string {
       <div class="her-slot" id="her-slot-start"></div>
       <div class="first-words">
         <h2 id="greeting">Hi, I'm here!</h2>
-        <p>I live on your PC. Ask me anything, or start with one of these.</p>
+        <p id="greeting-words">I live on your PC. Ask me anything, or start with one of these.</p>
       </div>
       <ul class="rows ideas" id="chips" aria-label="Some places to start">
         ${idea("cloud", "What's the weather tomorrow?")}

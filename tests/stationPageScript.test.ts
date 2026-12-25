@@ -1387,6 +1387,26 @@ describe("a mission's step, asked on the station page", () => {
     expect(sent(page, "/approve")).toHaveLength(0);
   });
 
+  it("gives an answer back that a PC fast asleep never took, and claims nothing about it", async () => {
+    const page = await openListening();
+    page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
+    await say(page, { type: "approval", card: card() });
+    page.asleep = true;
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(1);
+    // It may take its time over this one, so it is asked first whether it is there at all.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sent(page, "/manifest.webmanifest")).toHaveLength(1);
+    expect(theCard(page).textContent).not.toContain("did not answer");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(theCard(page).textContent).toContain("Your PC did not answer.");
+    // Nothing is sent again by itself: he decides anew.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sent(page, "/approve")).toHaveLength(1);
+    expect(buttonsOf(theCard(page)).deny.disabled).toBe(false);
+  });
+
   it("shows the whole of a long command, and one question after another", async () => {
     const page = await openListening();
     page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
@@ -2837,26 +2857,6 @@ describe("camera borrow and PC commands on the station page", () => {
     ).toBe(false);
   });
 
-  it("runs PC commands, handles 409 destructive 2-step confirmation with safe text output, and clears on sign-out", async () => {
-    const page = await openListening();
-    page.answers["POST /api/command"] = (asked) => {
-      const rec = (asked.body ?? {}) as Record<string, unknown>;
-      if (rec["command"] === "status") {
-        return {
-          status: 202,
-          data: { ok: true, command: "status", result: { banner: "<img src=x onerror=alert(1)>" } },
-        };
-      }
-      if (rec["command"] === "export_memory" && !rec["approvalToken"]) {
-        return {
-          status: 409,
-          data: {
-            ok: false,
-            confirmationRequired: true,
-            actionDigest: "abcdef0123456789abcdef0123456789",
-            summary: "export_memory (no parameters)",
-            approvalToken: { tokenId: "tok-1", signature: "sig-1" },
-          },
   /** A photo the PC asks for, with its sheet open and its buttons awake. */
   const asked = async (page: Page, requestId: string): Promise<FakeElement> => {
     await say(page, {
@@ -2944,6 +2944,26 @@ describe("camera borrow and PC commands on the station page", () => {
     expect(within(other, "actions").children[1]?.disabled).toBe(false);
   });
 
+  it("runs PC commands, handles 409 destructive 2-step confirmation with safe text output, and clears on sign-out", async () => {
+    const page = await openListening();
+    page.answers["POST /api/command"] = (asked) => {
+      const rec = (asked.body ?? {}) as Record<string, unknown>;
+      if (rec["command"] === "status") {
+        return {
+          status: 202,
+          data: { ok: true, command: "status", result: { banner: "<img src=x onerror=alert(1)>" } },
+        };
+      }
+      if (rec["command"] === "export_memory" && !rec["approvalToken"]) {
+        return {
+          status: 409,
+          data: {
+            ok: false,
+            confirmationRequired: true,
+            actionDigest: "abcdef0123456789abcdef0123456789",
+            summary: "export_memory (no parameters)",
+            approvalToken: { tokenId: "tok-1", signature: "sig-1" },
+          },
         };
       }
       return {
@@ -4162,6 +4182,153 @@ async function greeted(page: Page, ...rest: Record<string, unknown>[]): Promise<
   return stream;
 }
 
+describe("a PC that falls asleep, and neither answers nor refuses", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const awake = async (): Promise<{ page: Page; stream: StreamCall }> => {
+    const page = await openSignedIn();
+    page.answers["POST /active"] = () => ({ status: 200, data: { ok: true } });
+    return { page, stream: await greeted(page) };
+  };
+  const write = (page: Page, text: string): void => {
+    page.byId("say").value = text;
+    page.byId("say-form").fire("submit");
+  };
+  const waiting = (page: Page): string[] =>
+    page
+      .byId("outbox-list")
+      .all("me")
+      .map((one) => one.textContent);
+  const count = (page: Page, path: string): number =>
+    page.asked.filter((asked) => asked.path === path).length;
+
+  it("stays connected for as long as it only says that it is still there", async () => {
+    const { page } = await awake();
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(page.streams).toHaveLength(1);
+    expect(page.byId("link").textContent).toBe("Online");
+    expect(page.byId("offline").hidden).toBe(true);
+    // An open page asks for nothing by itself.
+    expect(count(page, "/manifest.webmanifest")).toBe(0);
+  });
+
+  it("is noticed when two of its signs are missing: asked anew first, and gone when that is not answered", async () => {
+    const { page } = await awake();
+    page.asleep = true;
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(page.streams).toHaveLength(1);
+    expect(page.byId("link").textContent).toBe("Online");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(page.streams).toHaveLength(2);
+    expect(page.streams[0]?.readerCancelled).toBe(true);
+    expect(page.byId("link").textContent).toBe("Connecting");
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(page.byId("offline").hidden).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(page.byId("link").textContent).toBe("Can't reach your PC");
+    expect(page.byId("offline").hidden).toBe(false);
+    expect(page.byId("offline-words").textContent).toBe("Your PC may be off or asleep");
+    // Each further try ends as well, and the next one is made.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(page.streams.length).toBeGreaterThan(4);
+    expect(page.streams.length).toBeLessThan(9);
+    page.asleep = false;
+    page.byId("retry").click();
+    await greeted(page);
+    expect(page.byId("link").textContent).toBe("Online");
+    expect(page.byId("offline").hidden).toBe(true);
+  });
+
+  it("does not hold on to a message: it waits in the talk, and goes out once when the PC is back", async () => {
+    const { page } = await awake();
+    page.asleep = true;
+    write(page, "are you there");
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(waiting(page)).toEqual([]);
+    expect(page.byId("say").value).toBe("are you there");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(waiting(page)).toEqual(["are you there"]);
+    expect(page.byId("say").value).toBe("");
+    expect(page.byId("offline").hidden).toBe(false);
+    expect(page.byId("link").textContent).toBe("Can't reach your PC");
+    write(page, "one more");
+    expect(waiting(page)).toEqual(["are you there", "one more"]);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(count(page, "/say")).toBe(1);
+
+    page.asleep = false;
+    page.byId("retry").click();
+    await greeted(page);
+    await settle();
+    const sent = page.asked.filter((asked) => asked.path === "/say").map((asked) => asked.body);
+    expect(sent.map((body) => body["text"])).toEqual([
+      "are you there",
+      "are you there",
+      "one more",
+    ]);
+    // The PC may have had it before it fell asleep, and knows it by this.
+    expect(sent[1]?.["id"]).toBe(sent[0]?.["id"]);
+    expect(waiting(page)).toEqual([]);
+  });
+
+  it("is not called gone while it still says something: the message is tried again later", async () => {
+    const { page, stream } = await awake();
+    page.asleep = true;
+    write(page, "hello");
+    await vi.advanceTimersByTimeAsync(5000);
+    stream.send({ type: "mood", mood: "happy" });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(waiting(page)).toEqual(["hello"]);
+    expect(page.byId("offline").hidden).toBe(true);
+    expect(page.streams).toHaveLength(1);
+    page.asleep = false;
+    await vi.advanceTimersByTimeAsync(3000);
+    await settle();
+    expect(waiting(page)).toEqual([]);
+    expect(count(page, "/say")).toBe(2);
+  });
+
+  it("waits for something that takes its time while the PC is there", async () => {
+    const { page } = await awake();
+    let done: (reply: Reply) => void = () => undefined;
+    page.answers["POST /api/command"] = () => ({ status: 200, data: {} });
+    page.late["POST /api/command"] = new Promise((resolve) => (done = resolve));
+    page.byId("pc-open").click();
+    await vi.advanceTimersByTimeAsync(55_000);
+    expect(count(page, "/manifest.webmanifest")).toBe(1);
+    expect(page.byId("pc-note").textContent).toBe("Asking your PC");
+    expect(page.byId("link").textContent).toBe("Online");
+    done({ status: 200, data: { result: { uptimeMs: 7_200_000, activeTasks: 0 } } });
+    await settle();
+    expect(page.byId("pc-note").textContent).toBe("");
+    expect(page.byId("pc-facts").textContent).toContain("2 hours");
+  });
+
+  it("is looked for at once when the page comes back in front after a long silence", async () => {
+    const { page } = await awake();
+    page.setHidden(true);
+    // The phone slept as well: its clock went on, its timers did not.
+    vi.setSystemTime(Date.now() + 3_600_000);
+    page.setHidden(false);
+    expect(page.streams).toHaveLength(2);
+    await greeted(page);
+    page.setHidden(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    page.setHidden(false);
+    expect(page.streams).toHaveLength(2);
+  });
+
+  it("says so before signing in too", async () => {
+    const page = openPage({ paired: true });
+    page.asleep = true;
+    await settle();
+    page.byId("account-check").click();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(page.byId("account-note").textContent).toContain("Your PC did not answer.");
+  });
+});
+
 describe("her words on the page", () => {
   const all = (root: FakeElement): FakeElement[] =>
     root.children.flatMap((child) => [child, ...all(child)]);
@@ -4538,6 +4705,116 @@ describe("talking to her from the page", () => {
     expect(lines(page)).toEqual([expect.stringContaining("a minute at a time")]);
   });
 
+  /** Speaks one sentence in a browser and sends it; the PC has it and has not answered yet. */
+  const spoken = async (): Promise<{
+    page: Page;
+    mic: ReturnType<typeof fakeMicrophone>;
+    tell(message: Record<string, unknown>): void;
+    sound(): void;
+  }> => {
+    const { page, mic } = await inBrowser();
+    page.byId("voice-send").click();
+    expect(page.byId("activity").textContent).toBe("Understanding you");
+    const sock = mic.wsInstances[0];
+    return {
+      page,
+      mic,
+      tell: (message) => sock?.emit("message", { data: JSON.stringify(message) }),
+      sound: () => {
+        const chunk = new Uint8Array(2 + 640);
+        chunk[0] = 0x02;
+        sock?.emit("message", { data: chunk.buffer });
+      },
+    };
+  };
+
+  it("says that it did not reach her when the voice connection is lost before anything came of it", async () => {
+    for (const how of ["close", "error"]) {
+      const { page, mic } = await spoken();
+      mic.wsInstances[0]?.emit(how);
+      expect(page.byId("activity").textContent).toBe("");
+      expect(lines(page)).toEqual(["That did not reach her. Say it again."]);
+      // The other connection broke with it: what stands at the end of the talk stays there.
+      page.streams[0]?.end();
+      page.byId("retry").click();
+      await greeted(page, { type: "recent", exchanges: [{ said: "before", reply: "Yes." }] });
+      expect(lines(page)).toEqual(["That did not reach her. Say it again."]);
+      expect(page.byId("thread").lastChild?.textContent).toBe(
+        "That did not reach her. Say it again.",
+      );
+    }
+  });
+
+  it("says nothing of the kind once she has heard it, or when nothing was said", async () => {
+    const heard = await spoken();
+    heard.page.streams[0]?.send({ type: "said", text: "What time is it?", from: "Phone" });
+    await settle();
+    expect(heard.page.byId("activity").textContent).toBe("");
+    heard.mic.wsInstances[0]?.emit("close");
+    expect(lines(heard.page)).toEqual([]);
+
+    const quiet = await inBrowser();
+    quiet.page.byId("voice-cancel").click();
+    quiet.mic.wsInstances[0]?.emit("close");
+    expect(lines(quiet.page)).toEqual([]);
+  });
+
+  it("says when there were no words in it, and only then", async () => {
+    const { page, tell } = await spoken();
+    tell({ type: "reply-end", turnId: "t" });
+    expect(page.byId("activity").textContent).toBe("");
+    expect(lines(page)).toEqual(["That could not be heard. Say it again."]);
+
+    const understood = await spoken();
+    understood.tell({ type: "transcript", turnId: "t", transcript: "Hello" });
+    understood.tell({ type: "reply-end", turnId: "t", transcript: "Hello" });
+    expect(lines(understood.page)).toEqual([]);
+    expect(understood.page.byId("activity").textContent).toBe("");
+  });
+
+  it("shows that she speaks as soon as her voice plays", async () => {
+    const { page, tell, sound } = await spoken();
+    page.streams[0]?.sendTogether([
+      { type: "said", text: "What time is it?", from: "Phone" },
+      { type: "reply-start" },
+      { type: "text", delta: "Ten past nine." },
+      { type: "reply-end" },
+    ]);
+    await settle();
+    sound();
+    expect(page.byId("activity").textContent).toBe("Speaking");
+    expect(page.byId("mark").dataset["state"]).toBe("speaking");
+    tell({ type: "reply-end", turnId: "t", transcript: "What time is it?" });
+    expect(lines(page)).toEqual([]);
+
+    // Also when nothing told before that she understood.
+    const only = await spoken();
+    only.sound();
+    expect(only.page.byId("activity").textContent).toBe("Speaking");
+  });
+
+  it("goes on saying that she thinks after the voice connection has done its part", async () => {
+    const { page, tell } = await spoken();
+    page.streams[0]?.sendTogether([
+      { type: "said", text: "Tell me a story", from: "Phone" },
+      { type: "status", state: "thinking" },
+    ]);
+    await settle();
+    tell({ type: "transcript", turnId: "t", transcript: "Tell me a story" });
+    tell({ type: "reply-end", turnId: "t", transcript: "Tell me a story" });
+    expect(page.byId("activity").textContent).toBe("Thinking");
+  });
+
+  it("tells that spoken words went nowhere when the PC fell asleep", async () => {
+    const { page, mic } = await spoken();
+    page.asleep = true;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(page.byId("offline").hidden).toBe(false);
+    expect(page.byId("activity").textContent).toBe("");
+    expect(mic.wsInstances[0]?.readyState).toBe(3);
+    expect(lines(page)).toEqual(["That did not reach her. Say it again."]);
+  });
+
   it("claims to have heard nothing when the microphone was never opened", async () => {
     const mic = fakeMicrophone();
     mic.extras.navigatorExtras["mediaDevices"] = {
@@ -4895,6 +5172,22 @@ describe("one line above the message box, and the sheets", () => {
     expect(STATION_STYLE).not.toMatch(/line-height:\s*[\d.]+px/);
   });
 
+  it("takes the room for a line above the message box from that line, not from the header or the box", () => {
+    const rule = (selector: string): string =>
+      [...STATION_STYLE.matchAll(/(?:^|\})\s*([^{}]+?)\s*\{([^{}]*)\}/g)]
+        .filter((found) => found[1]?.replace(/\/\*[\s\S]*?\*\//g, "").trim() === selector)
+        .map((found) => found[2])
+        .join("\n");
+    expect(rule(".app")).toContain(
+      "grid-template: min-content minmax(0, 1fr) auto / minmax(0, 1fr);",
+    );
+    expect(rule(".foot")).toContain("flex-direction: column;");
+    expect(rule(".foot")).toContain("min-height: 0;");
+    expect(rule(".strip")).toContain("min-height: 0;");
+    expect(rule(".strip")).toContain("overflow: hidden auto;");
+    expect(rule(".composer")).toContain("flex: none;");
+  });
+
   it("greets by the name she uses, and says nothing in its place when there is none", async () => {
     const page = await openSignedIn();
     await greeted(page, { type: "hello", device: "Phone", calls: "Sam" });
@@ -4902,6 +5195,20 @@ describe("one line above the message box, and the sheets", () => {
     const plain = await openSignedIn();
     await greeted(plain);
     expect(plain.byId("greeting").textContent).toBe("Hi, I'm here!");
+  });
+
+  it("does not say that she is here while her PC cannot be reached", async () => {
+    const page = await openSignedIn();
+    const stream = await greeted(page, { type: "hello", device: "Phone", calls: "Sam" });
+    expect(page.byId("greeting-words").textContent).toContain("Ask me anything");
+    stream.end();
+    await settle();
+    expect(page.byId("greeting").textContent).toBe("Hi Sam, I can't hear you right now.");
+    expect(page.byId("greeting-words").textContent).toContain("it isn't answering");
+    page.byId("retry").click();
+    await greeted(page, { type: "hello", device: "Phone", calls: "Sam" });
+    expect(page.byId("greeting").textContent).toBe("Hi Sam, I'm here!");
+    expect(page.byId("greeting-words").textContent).toContain("Ask me anything");
   });
 
   it("puts a suggestion into the message box, to be finished and sent by hand", async () => {
@@ -4991,6 +5298,52 @@ describe("one line above the message box, and the sheets", () => {
     expect(ids[1]).toBe(ids[0]);
     // Written once more by hand, it is another one.
     expect(ids[2]).not.toBe(ids[0]);
+  });
+
+  it("takes over everything the app kept, also when the list is full, and loses nothing", async () => {
+    const kept = Array.from({ length: 15 }, (_, at) => `web ${at + 1}`);
+    const fromApp = Array.from({ length: 10 }, (_, at) => `native ${at + 1}`);
+    const stored = {
+      "aichan.station.outbox": JSON.stringify(kept.map((text) => ({ id: text, text }))),
+    };
+    const app = fakeApp();
+    let queue = "[]";
+    app.takeNativeOutbox = () => {
+      const taken = queue;
+      queue = "[]";
+      return taken;
+    };
+    const page = openPage({ paired: true, app, stored });
+    page.answers["POST /say"] = () => ({ status: 429, data: { error: "Give her a minute." } });
+    await settle();
+    await page.signIn();
+    queue = JSON.stringify(fromApp);
+    await greeted(page);
+    const waiting = (shown: Page): string[] =>
+      shown
+        .byId("outbox-list")
+        .all("me")
+        .map((one) => one.textContent);
+    expect(waiting(page)).toEqual([...kept, ...fromApp]);
+
+    // Nor when the page is opened again.
+    const again = openPage({
+      paired: true,
+      stored: {
+        "aichan.station.outbox": page.storedEver.get("aichan.station.outbox")?.at(-1) ?? "",
+      },
+    });
+    await settle();
+    await again.signIn();
+    expect(waiting(again)).toEqual([...kept, ...fromApp]);
+    // The box still keeps what is typed on top of that.
+    again.byId("say").value = "one too many";
+    again.byId("say-form").fire("submit");
+    expect(again.byId("say").value).toBe("one too many");
+    expect(waiting(again)).toHaveLength(25);
+    await greeted(again);
+    for (let sent = 0; sent < 25; sent += 1) await settle();
+    expect(said(again)).toEqual([...kept, ...fromApp]);
   });
 
   it("pushes no waiting message out for a new one", async () => {
@@ -5097,19 +5450,3 @@ describe("one line above the message box, and the sheets", () => {
     expect(page.byId("thread").all("trouble")[0]?.textContent).toContain("Give her a minute.");
   });
 });
-  it("takes the room for a line above the message box from that line, not from the header or the box", () => {
-    const rule = (selector: string): string =>
-      [...STATION_STYLE.matchAll(/(?:^|\})\s*([^{}]+?)\s*\{([^{}]*)\}/g)]
-        .filter((found) => found[1]?.replace(/\/\*[\s\S]*?\*\//g, "").trim() === selector)
-        .map((found) => found[2])
-        .join("\n");
-    expect(rule(".app")).toContain(
-      "grid-template: min-content minmax(0, 1fr) auto / minmax(0, 1fr);",
-    );
-    expect(rule(".foot")).toContain("flex-direction: column;");
-    expect(rule(".foot")).toContain("min-height: 0;");
-    expect(rule(".strip")).toContain("min-height: 0;");
-    expect(rule(".strip")).toContain("overflow: hidden auto;");
-    expect(rule(".composer")).toContain("flex: none;");
-  });
-
