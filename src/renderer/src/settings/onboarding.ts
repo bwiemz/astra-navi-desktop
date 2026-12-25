@@ -15,7 +15,7 @@ import {
   voiceSetting,
 } from "../../../shared/voiceNames.ts";
 import { mountSlotsIn } from "../settingsPanels/index.ts";
-import { fetchBrain, gigabytes, onDownload, showTwoSteps, type BrainDownload } from "./downloads.ts";
+import { fetchBrain, gigabytes, onDownload, type BrainDownload } from "./downloads.ts";
 import { bridge, element, fill, ipcErrorText, stamp, stamped } from "./dom.ts";
 import { showHerPicture } from "./herPicture.ts";
 import { renderHelperModels } from "./helperModels.ts";
@@ -29,8 +29,6 @@ const STEPS = 4;
 /** Where he left off, so that opening it again does not start from the beginning. */
 const STEP_STORAGE_KEY = "astra.setup.step";
 
-const BUNDLED_VOICE_NAMES: readonly string[] = ["aria", "bright", "perky"];
-const BUILTIN_ONNX_VOICE_NAMES = new Set(["astra", "bright", "calm", "warm", "crisp", "narrator"]);
 
 /** Things to say to her first. Each works with nothing but her brain. */
 const FIRST_TASKS: readonly string[] = [
@@ -324,7 +322,6 @@ function renderDiscoveredLocalServers(
               return;
             }
             onView(res.view);
-            showTwoSteps(res.twoStage);
             status.textContent = `She uses ${res.boundServer.model} from ${server.label} now.`;
             stamp("Connected");
           })
@@ -589,11 +586,12 @@ function showReady(): void {
     ? "What you say stays on this PC unless you turn on an online service, and I ask before I change your files."
     : "What you say goes to the server you chose, and I ask before I change your files.";
   const state = download?.state ?? "idle";
-  if (download?.talksAlready) {
+  const comes = state === "downloading" || state === "verifying";
+  if (download?.talksAlready && comes) {
     line.textContent = "You can talk to me already. My better brain is still on its way.";
   } else if (!local || canAnswer) {
     line.textContent = "I am ready. Try one of these, or just say hello.";
-  } else if (state === "downloading" || state === "verifying") {
+  } else if (comes) {
     line.textContent = "My brain is still on its way. As soon as it is here, try one of these.";
   } else if (state === "paused" || state === "error") {
     line.textContent = "My brain is not all here yet. Its download waits for you below.";
@@ -818,8 +816,7 @@ function wireSteps(): void {
     fetchButton.disabled = true;
     note.textContent = "";
     void fetchBrain(chosenTier(), wantsSmallFirst())
-      .then(({ view }) => {
-        if (view) onFreshView(view);
+      .then(() => {
         if (here) showWizardStep(wizardStep + 1);
         else note.textContent = "It goes on by itself. Let's do the rest meanwhile.";
       })

@@ -26,12 +26,10 @@ import type {
 } from "../openaiBackend.ts";
 import type { ResourceGovernor, VramBudgetProfileSetting } from "../resourceGovernor.ts";
 import type { TurnHookPipeline } from "../turnHooks.ts";
+import { brainNotHereWords, type ModelDownloadStatusView } from "../../shared/brainDownload.ts";
+import type { FailureWords } from "../../shared/plainWords.ts";
 
 export type NodeLlamaCppModule = typeof NodeLlamaCpp;
-
-/** Why a turn kept on this machine could not run there. */
-export const LOCAL_MODEL_NOT_HERE =
-  "No local model is on this machine, and a turn kept here instead of where it is bound does not download one.";
 
 /** A repair's check that the loaded model answers: a few tokens, nothing from the conversation. */
 export const REPAIR_VERIFY_INSTRUCTIONS = "Answer with one word.";
@@ -43,7 +41,7 @@ export const REPAIR_LOAD_STOPPED =
   "Her brain's reload was stopped: the repair's time for it ran out.";
 /** What a download stopped with a repair's reload says; it is no pause of his. */
 export const REPAIR_DOWNLOAD_STOPPED =
-  "The brain's download stopped when a repair's time for it ran out. It picks up where it left off at the next load.";
+  "The brain's download stopped when a repair's time for it ran out. It picks up where it left off.";
 
 /** While a game is running the card is looked at this often, and only while she rests with the model loaded. */
 export const GAME_CHECK_EVERY_MS = 30_000;
@@ -51,17 +49,6 @@ export const YIELD_AFTER_MS = 60_000;
 export const GIB = 1024 ** 3;
 
 export type EngineStatus =
-  | {
-      stage: "downloading";
-      label: string;
-      received: number;
-      total: number;
-      bytesPerSec?: number;
-      etaSeconds?: number | null;
-      paused?: boolean;
-      error?: string | null;
-      freeDiskBytes?: number | null;
-    }
   | { stage: "loading"; label: string }
   | { stage: "ready"; label: string }
   /** The model has been put away to free its memory. */
@@ -71,17 +58,47 @@ export type EngineStatus =
       /** The game the memory was given back to. */ game?: string;
     };
 
-export interface ModelDownloadState {
-  state: "idle" | "downloading" | "paused" | "verifying" | "ready" | "error";
-  tier: string;
-  label: string;
-  received: number;
-  total: number;
-  bytesPerSec: number;
-  etaSeconds: number | null;
-  freeDiskBytes: number | null;
-  requiredBytes: number;
-  error: string | null;
+/** How the download of her brain stands: the same for her engine, every page and the command line. */
+export type ModelDownloadState = ModelDownloadStatusView;
+
+/** No brain that could answer is on this PC. Nothing is broken, and nothing is fetched for it. */
+export class BrainNotHereError extends Error {
+  override readonly name = "BrainNotHereError";
+  readonly words: FailureWords;
+
+  constructor(download: ModelDownloadState) {
+    const words = brainNotHereWords(download);
+    super(`${words.sentence} ${words.suggestion}`);
+    this.words = words;
+  }
+}
+
+/** The error, or what it came of, when it says that no brain is on this PC. */
+export function brainNotHere(error: unknown): BrainNotHereError | null {
+  if (error instanceof BrainNotHereError) return error;
+  return error instanceof Error && error.cause !== undefined ? brainNotHere(error.cause) : null;
+}
+
+/** A brain he asked for that is not here yet, by the name it is chosen by. */
+export interface BrainWish {
+  readonly tier: BrainChoice;
+  /** The small brain comes first, so that he can talk to her sooner. */
+  readonly sooner: boolean;
+}
+
+/** Keeps the brain he asked for until it is here or given up. */
+export interface BrainWishKeeper {
+  /**
+   * What he asked for, also in an earlier run of the app. `holds` is false once he has chosen
+   * another brain for her: then the file is fetched, and she stays with his choice.
+   */
+  read(): (BrainWish & { readonly holds: boolean }) | null;
+  write(wish: BrainWish | null): Promise<void>;
+  /**
+   * `tier` is here: makes it her brain while the wish holds, at the end of a reply and never in
+   * the middle of one. A better one that is still to come stays asked for.
+   */
+  use(tier: BrainChoice): Promise<void>;
 }
 
 export interface DiskSpaceCheck {
@@ -174,7 +191,10 @@ export interface EngineOptions {
   home?: string;
   userName?: string;
   onStatus(status: EngineStatus): void;
+  /** Told each time the download of her brain gets on, stops, or ends. */
   onDownloadUpdate?(state: ModelDownloadState): void;
+  /** Keeps which brain he is waiting for, and changes over to it. Without it both last this run. */
+  brainWish?: BrainWishKeeper;
 }
 
 export interface ModelContextLoader<M> {

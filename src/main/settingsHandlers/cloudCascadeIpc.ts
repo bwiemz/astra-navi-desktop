@@ -19,7 +19,6 @@ import {
   type ManagedLlamaServerStatus,
 } from "../../core/llamaServerBackend.ts";
 import type { ModelRouter } from "../../core/modelRouter.ts";
-import { BRAIN_MODELS, findCatalogEntry } from "../../core/models.ts";
 import type { OfflineState } from "../../core/offlineCoordinator.ts";
 import { probeOpenAiModels, type OpenAiProbeResult } from "../../core/openaiBackend.ts";
 import { GIB, type ResourceGovernor } from "../../core/resourceGovernor.ts";
@@ -65,7 +64,7 @@ import type {
   OfflineSettingsView,
   SettingsView,
 } from "../../shared/settings.ts";
-import type { TwoPartDownload } from "./onboardingShippingIpc.ts";
+import { brainDownloadDoor } from "../brainDownloadDoor.ts";
 
 /**
  * Resolves the API key to send for `settings:test-inference`: uses the typed key if given,
@@ -97,8 +96,6 @@ export interface CloudCascadeIpcDeps {
   isDataLocked: () => boolean;
   settingsView: () => SettingsView;
   engine: () => LocalEngine | null;
-  chooseBrain: (choice: string) => void;
-  twoPartDownload?: TwoPartDownload;
   allowHelperModel?: (key: HelperModelKey) => Promise<void>;
   fasterReplies?: (change?: FasterRepliesChange) => Promise<FasterRepliesView | null>;
   allowRecallModel?: () => Promise<void>;
@@ -140,26 +137,15 @@ export interface CloudCascadeIpcDeps {
 
 export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
   const { config, assertSettingsWindow, assertDataUnlocked, settingsView } = deps;
+  const askDownload = brainDownloadDoor(deps);
 
   ipcMain.handle(
     "settings:download-brain",
     async (event, tier: unknown): Promise<SettingsView> => {
       assertSettingsWindow(event);
-      if (
-        typeof tier !== "string" ||
-        (tier !== "auto" && !Object.hasOwn(BRAIN_MODELS, tier) && findCatalogEntry(tier) === null)
-      ) {
-        throw new Error("Choose a valid brain tier.");
-      }
+      if (typeof tier !== "string") throw new Error("Choose a valid brain tier.");
       // She keeps the brain she has until this one is here, and then changes over by herself.
-      if (await deps.twoPartDownload?.joinOrMakeWay(tier)) return settingsView();
-      deps.chooseBrain(tier);
-      await config.update({ brain: tier });
-      void deps
-        .engine()
-        ?.startBackgroundDownload(tier)
-        .then(deps.sendDownloadProgress)
-        .catch(() => undefined);
+      deps.sendDownloadProgress(await askDownload("download", { tier }));
       return settingsView();
     },
   );
@@ -221,63 +207,14 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
     },
   );
 
-  ipcMain.handle("settings:download-status", (event): ModelDownloadStatusView => {
-    assertSettingsWindow(event);
-    return (
-      deps.engine()?.downloadState() ?? {
-        state: "idle",
-        tier: config.value.brain,
-        label: config.value.brain,
-        received: 0,
-        total: 0,
-        bytesPerSec: 0,
-        etaSeconds: null,
-        freeDiskBytes: null,
-        requiredBytes: 0,
-        error: null,
-      }
-    );
-  });
-
-  ipcMain.handle("settings:download-pause", (event): ModelDownloadStatusView => {
-    assertSettingsWindow(event);
-    const st = deps.engine()?.pauseDownload() ?? {
-      state: "idle",
-      tier: config.value.brain,
-      label: config.value.brain,
-      received: 0,
-      total: 0,
-      bytesPerSec: 0,
-      etaSeconds: null,
-      freeDiskBytes: null,
-      requiredBytes: 0,
-      error: null,
-    };
-    deps.sendDownloadProgress(st);
-    return st;
-  });
-
-  ipcMain.handle("settings:download-resume", async (event): Promise<ModelDownloadStatusView> => {
-    assertSettingsWindow(event);
-    const engine = deps.engine();
-    if (!engine) {
-      return {
-        state: "idle",
-        tier: config.value.brain,
-        label: config.value.brain,
-        received: 0,
-        total: 0,
-        bytesPerSec: 0,
-        etaSeconds: null,
-        freeDiskBytes: null,
-        requiredBytes: 0,
-        error: null,
-      };
-    }
-    const st = await engine.resumeDownload();
-    deps.sendDownloadProgress(st);
-    return st;
-  });
+  for (const action of ["status", "pause", "resume", "cancel"] as const) {
+    ipcMain.handle(`settings:download-${action}`, async (event): Promise<ModelDownloadStatusView> => {
+      assertSettingsWindow(event);
+      const now = await askDownload(action);
+      if (action !== "status") deps.sendDownloadProgress(now);
+      return now;
+    });
+  }
 
   ipcMain.handle(
     "settings:download-mmproj",

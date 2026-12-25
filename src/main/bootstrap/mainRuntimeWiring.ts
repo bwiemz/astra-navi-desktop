@@ -37,13 +37,15 @@ import { registerMcpElicitationIpc } from "../mcpElicitationIpc.ts";
 import type { ModelFiles } from "../modelFiles.ts";
 import { createReports } from "../reports.ts";
 import { resolveUnifiedDesktopKeyring } from "../safeStorageKeyring.ts";
+import type { ModelDownloadStatusView } from "../../shared/brainDownload.ts";
+import { brainDownloadDoor, pickBrain } from "../brainDownloadDoor.ts";
 import type { DesktopSelfRepair } from "../selfRepairDesktop.ts";
 import type { SettingsController } from "../settingsIpc.ts";
 import type { RegisteredAutoUpdaterHandle } from "../signedUpdater.ts";
 import type { StageWindow } from "../stageWindow.ts";
+import { voiceLabel } from "../../shared/voiceNames.ts";
 import { registerStoriesIpc, type StoriesAccess } from "../storiesIpc.ts";
 import { registerMarksIpc, type TheseTwoDesktop } from "../theseTwoDesktop.ts";
-import { voiceLabel } from "../../shared/voiceNames.ts";
 import { createTrayMenu } from "../tray.ts";
 import type { VoiceController } from "../voiceControl.ts";
 import type { WindowPerchController } from "../windowPerching.ts";
@@ -69,8 +71,7 @@ export function buildEmbeddedDaemonAuxUiBridge(ctx: {
   theseTwo: TheseTwoDesktop;
   aux: MainAuxState;
   getMainWindow: () => BaseWindow | null;
-  getBrainDownloading: () => { label: string; progress: number | null } | null;
-  setBrainDownloading: (dl: { label: string; progress: number | null } | null) => void;
+  noteBrainDownload: (now: ModelDownloadStatusView) => void;
   isScreenLocked: () => boolean;
   getTtsMsThisTurn: () => number;
   sendToWindow: (channel: string, payload?: unknown) => void;
@@ -112,20 +113,7 @@ export function buildEmbeddedDaemonAuxUiBridge(ctx: {
         ctx.rebuildTrayMenu();
       });
     },
-    onDownloadUpdate: (dl) => {
-      ctx.settings.sendDownloadProgress(dl);
-      const wasDownloading = ctx.getBrainDownloading() !== null;
-      if (dl.state === "downloading") {
-        ctx.setBrainDownloading({
-          label: dl.label,
-          progress: dl.total > 0 ? dl.received / dl.total : null,
-        });
-        ctx.sendToWindow("app:state", ctx.appState(false));
-      } else if (wasDownloading) {
-        ctx.setBrainDownloading(null);
-        ctx.sendToWindow("app:state", ctx.appState(false));
-      }
-    },
+    onDownloadUpdate: ctx.noteBrainDownload,
     onShowNotice: ctx.showNotice,
     onStageReaction: (event, detail) => ctx.sendToWindow("stage:reaction", { event, detail }),
     onFocusCompanyMode: (active) => {
@@ -387,7 +375,7 @@ export function createDesktopTrayController(ctx: {
   restartInSafeMode: () => Promise<void>;
   exportSupportBundle: () => Promise<void>;
 }) {
-  return createTrayMenu({
+  const menu = createTrayMenu({
     config: ctx.config,
     windowTitle: ctx.windowTitle,
     mainWindow: ctx.getMainWindow,
@@ -405,7 +393,12 @@ export function createDesktopTrayController(ctx: {
     openSettings: () => ctx.settings.openSettings(),
     openWorkbench: (tab) => ctx.workbench.open(tab),
     sendToWindow: ctx.sendToWindow,
-    chooseBrain: ctx.chooseBrain,
+    chooseBrain: (choice) =>
+      void pickBrain(choice, {
+        engine: () => ctx.getDaemon()?.getEngine() ?? null,
+        chooseBrain: ctx.chooseBrain,
+        rebuildTrayMenu: () => menu.rebuildTrayMenu(),
+      }).catch((error: unknown) => console.error("[tray] The brain was not changed:", error)),
     chooseLanguage: ctx.chooseLanguage,
     chooseVoice: (voiceEngine, design) => ctx.voice.chooseVoice(voiceEngine, design),
     setWatching: (on) => ctx.settings.setWatching(on),
@@ -432,6 +425,7 @@ export function createDesktopTrayController(ctx: {
     restartInSafeMode: ctx.restartInSafeMode,
     exportSupportBundle: ctx.exportSupportBundle,
   });
+  return menu;
 }
 
 export async function registerSupplementalIpcAndKwin(ctx: {
@@ -777,6 +771,10 @@ export function buildDesktopIpcCoreAccessors(ctx: {
     resetTyped: ctx.resetTyped,
     noteTyped: ctx.noteTyped,
     messageComing: () => tellMessageComing(ctx.getDaemon(), ctx.getAttachedClient()),
+    askBrainDownload: brainDownloadDoor({
+      engine: () => ctx.getDaemon()?.getEngine() ?? null,
+      attachedClient: ctx.getAttachedClient,
+    }),
     brain: () => ctx.getDaemon()?.getBrain() ?? null,
     clearFastFollowUps: () => ctx.getDaemon()?.getFastFollowUps()?.clear(),
     archive: () => ctx.getDaemon()?.getArchive() ?? null,

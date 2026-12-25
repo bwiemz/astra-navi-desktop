@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalEngine, type ModelDownloadState } from "../src/core/engine.ts";
+import { failureWords } from "../src/core/failureWords.ts";
 import type * as models from "../src/core/models.ts";
 import {
   BRAIN_MODELS,
@@ -128,11 +129,8 @@ async function makeEngine(
   return { engine, modelPath: join(modelsDir, BRAIN_MODELS.small.fileName) };
 }
 
-async function settled(engine: LocalEngine): Promise<ModelDownloadState> {
-  const internals = engine as unknown as { bgDownloadPromise: Promise<unknown> | null };
-  await internals.bgDownloadPromise;
-  return engine.downloadState();
-}
+const settled = (engine: LocalEngine): Promise<ModelDownloadState> =>
+  engine.brainDownloads.whenEnded();
 
 interface EngineInternals {
   nativeLocalSession(systemPrompt: string): Promise<unknown>;
@@ -162,8 +160,7 @@ describe("the brain download checks its pinned SHA-256 on the engine's own path"
     const { engine, modelPath } = await makeEngine();
 
     await engine.startBackgroundDownload("small");
-    const running = (engine as unknown as { bgDownloadPromise: Promise<ModelDownloadState> })
-      .bgDownloadPromise;
+    const running = settled(engine);
     const deadline = Date.now() + 5000;
     while ((await stat(`${modelPath}.part`).catch(() => null))?.size !== 100_000) {
       if (Date.now() > deadline) throw new Error("the first 100000 bytes never reached .part");
@@ -275,14 +272,15 @@ describe("what stops the download of a brain, and what does not", () => {
     expect(ranges).toEqual([null]);
   });
 
-  it("waits, and did not fail, when another brain is chosen, and goes on from there", async () => {
-    const { engine, modelPath, ranges } = await begun();
-    await engine.setChoice(await ownBrain());
-    expect(await settled(engine)).toMatchObject({ state: "paused", tier: "small", error: null });
-    expect((await stat(`${modelPath}.part`)).size).toBe(FIRST);
+  it("comes on when a brain that is here is chosen meanwhile, and leaves her with that one", async () => {
+    const { engine, ranges } = await begun();
+    const own = await ownBrain();
+    await engine.setChoice(own);
+    expect(engine.downloadState()).toMatchObject({ state: "downloading", tier: "small", uses: own });
 
-    await engine.startBackgroundDownload("small");
-    expect((await settled(engine)).state).toBe("ready");
+    engine.pauseDownload();
+    await engine.resumeDownload();
+    expect(await settled(engine)).toMatchObject({ state: "ready", uses: own });
     expect(ranges).toEqual([null, `bytes=${FIRST}-`]);
   });
 
@@ -294,6 +292,22 @@ describe("what stops the download of a brain, and what does not", () => {
     await goingOn;
     expect((await settled(engine)).state).toBe("paused");
     expect(ranges).toEqual([null]);
+  });
+
+  it("is given up when Cancel was pressed last, and Go on brings nothing back", async () => {
+    const { engine, modelPath, ranges } = await begun();
+    engine.pauseDownload();
+    const goingOn = engine.resumeDownload();
+    expect((await engine.cancelDownload()).state).toBe("idle");
+    await goingOn;
+    expect((await engine.resumeDownload()).state).toBe("idle");
+    expect((await settled(engine)).state).toBe("idle");
+    expect(ranges).toEqual([null]);
+    // What is here is kept for when he wants it after all.
+    expect((await stat(`${modelPath}.part`)).size).toBe(FIRST);
+    await engine.startBackgroundDownload("small");
+    expect((await settled(engine)).state).toBe("ready");
+    expect(ranges).toEqual([null, `bytes=${FIRST}-`]);
   });
 
   it("is one download however often Go on is pressed", async () => {
@@ -312,16 +326,30 @@ describe("what stops the download of a brain, and what does not", () => {
     expect(engine.downloadState().state).toBe("downloading");
   });
 
-  it("is not taken up again by a message that waited for it, once another brain is chosen", async () => {
-    const { engine, ranges } = await begun();
-    const waiting = (engine as unknown as EngineInternals).nativeLocalSession("sys");
-    const ended = expect(waiting).rejects.toThrow("Loading was cancelled.");
-    await vi.waitFor(() => {
-      expect((engine as unknown as { loading: unknown }).loading).not.toBeNull();
-    });
-    await engine.setChoice(await ownBrain());
-    await ended;
-    expect(engine.downloadState()).toMatchObject({ state: "paused", tier: "small" });
-    expect(ranges).toEqual([null]);
-  });
+  it.each(["runs", "is paused", "was given up"] as const)(
+    "answers a message at once, and fetches nothing for it, while the download %s",
+    async (how) => {
+      const { engine, ranges } = await begun();
+      if (how === "is paused") engine.pauseDownload();
+      if (how === "was given up") await engine.cancelDownload();
+      const { state } = engine.downloadState();
+      const error = await (engine as unknown as EngineInternals).nativeLocalSession("sys").then(
+        () => null,
+        (reason: unknown) => reason,
+      );
+      expect(failureWords(error)).toMatchObject(
+        {
+          runs: { sentence: "Her brain is still on its way: 38 % is here.", button: "Try again" },
+          "is paused": {
+            sentence: "Her brain is not all here yet: its download is paused at 38 %.",
+            button: "Go on with the download",
+          },
+          "was given up": { button: "Choose a brain" },
+        }[how],
+      );
+      expect(engine.downloadState().state).toBe(state);
+      expect(ranges).toEqual([null]);
+      expect(stub.loadModelCalls).toBe(0);
+    },
+  );
 });

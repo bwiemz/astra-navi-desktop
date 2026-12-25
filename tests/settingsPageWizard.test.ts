@@ -11,6 +11,7 @@ import type { LocalEngine } from "../src/core/engine.ts";
 import type * as models from "../src/core/models.ts";
 import { BRAIN_MODELS, type BrainModel, type ResolvedModel } from "../src/core/models.ts";
 import type { SettingsController } from "../src/main/settingsIpc.ts";
+import { NO_BRAIN_DOWNLOAD, type ModelDownloadStatusView } from "../src/shared/brainDownload.ts";
 import {
   openSettingsPage,
   TEST_HARDWARE,
@@ -373,29 +374,24 @@ describe("Settings: set-up on a new install", () => {
 
   it("shows both parts of such a download, and says at the end that she can answer already", async () => {
     const settings = await open({ install: "new" });
-    const part = (id: string, phase: string, received: number): Record<string, unknown> => ({
-      artifact: { id, label: id },
-      phase,
-      receivedBytes: received * 1e9,
-      totalBytes: 10e9,
-      etaSeconds: 600,
-    });
-    const push = async (state: string, first: string, received: number): Promise<void> => {
-      settings.push("onboarding:two-stage-progress", {
-        state,
-        error: null,
-        stage1: part("small", first, first === "ready" ? 10 : received),
-        stage2: part("standard", "downloading", first === "ready" ? received : 0),
-      });
+    const push = async (part: Partial<ModelDownloadStatusView>, gb: number): Promise<void> => {
+      settings.push("settings:download-progress", {
+        ...NO_BRAIN_DOWNLOAD,
+        state: "downloading",
+        received: gb * 1e9,
+        total: 10e9,
+        etaSeconds: 600,
+        ...part,
+      } satisfies ModelDownloadStatusView);
       await settings.settle();
     };
-    await push("stage1-downloading", "downloading", 5);
+    await push({ tier: "small", followedBy: "standard" }, 5);
     expect(settings.text("wiz-dl-label")).toBe("Downloading her brain");
     expect(settings.text("wiz-dl-stats")).toBe("50 %, 5.0 GB of 10 GB, about 10 minutes left");
 
-    await push("stage1-ready-stage2-downloading", "ready", 2);
+    await push({ tier: "standard", talksAlready: true, arrived: ["small"] }, 2);
     expect(settings.text("wiz-dl-label")).toBe(
-      "She can talk already. A better brain is on its way",
+      "She can talk already. Another brain is on its way",
     );
     expect(settings.text("wiz-dl-stats")).toBe("20 %, 2.0 GB of 10 GB, about 10 minutes left");
     for (let at = 1; at < 4; at += 1) settings.click("wiz-next");
@@ -431,7 +427,8 @@ describe("Settings: the brain download, with Pause and Go on", () => {
       "the download to be under way",
       20_000,
     );
-    expect(settings.config.value.brain).toBe("small");
+    // She changes over to it once it is here, not before.
+    expect(settings.config.value.brain).toBe("auto");
     expect(settings.text("wiz-hw-reason")).toBe(
       "It goes on by itself. Let's do the rest meanwhile.",
     );

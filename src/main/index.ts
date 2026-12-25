@@ -69,9 +69,11 @@ import {
   DEFAULT_PERCH_TELEMETRY,
   type PerchBackend,
 } from "../shared/windowPerching.ts";
+import type { ComingBrain, ModelDownloadStatusView } from "../shared/brainDownload.ts";
 import { WORK_PRESENCE_CAPABILITY, type StageAnchor } from "../shared/workPresence.ts";
 import { registerAgendaIpc } from "./agendaIpc.ts";
 import { boundedShutdown, relaunchCleanly } from "./codeFixRestart.ts";
+import { brainDownloadTeller } from "./brainDownloadDoor.ts";
 import { registerDesktopIpc } from "./desktopIpc.ts";
 import { DetailJumps, relayBrainEvent } from "./detailJumps.ts";
 import { createHearingTimeline } from "./hearingTimeline.ts";
@@ -294,7 +296,7 @@ let vmcBridge: VmcBridge | null = null;
 let vmcBridgeIpc: VmcBridgeIpcRegistration | null = null;
 let clickThrough = false;
 let silhouettePassThrough = false;
-let brainDownloading: { label: string; progress: number | null } | null = null;
+let brainDownloading: ComingBrain | null = null;
 let canResize = process.env["XDG_SESSION_TYPE"] !== "wayland";
 let heldCorner: HeldCorner | null = null;
 let typedTaken = 0;
@@ -1237,17 +1239,6 @@ function onEngineStatus(status: EngineStatus): void {
     brainAsleepFor = asleepFor;
     sendPresence();
   }
-  const prevDownloading = brainDownloading !== null;
-  if (status.stage === "downloading" && !status.paused && !status.error) {
-    brainDownloading = {
-      label: status.label,
-      progress: status.total > 0 ? status.received / status.total : null,
-    };
-    sendToWindow("app:state", appState(false));
-  } else if (prevDownloading) {
-    brainDownloading = null;
-    sendToWindow("app:state", appState(false));
-  }
   if (status.stage === "resting") {
     void Promise.resolve(voice.speaker()?.restIfQuiet())
       .then(() => voice.releaseIdleMemory())
@@ -1258,10 +1249,15 @@ function onEngineStatus(status: EngineStatus): void {
     type: "setup",
     stage: status.stage,
     label: status.label,
-    progress:
-      status.stage === "downloading" && status.total > 0 ? status.received / status.total : null,
+    progress: null,
   } satisfies BrainEvent);
 }
+
+const noteBrainDownload = brainDownloadTeller({
+  settings, sendToWindow, appState, rebuildTrayMenu: () => rebuildTrayMenu(),
+  getBrainDownloading: () => brainDownloading,
+  setBrainDownloading: (coming) => { brainDownloading = coming; },
+});
 
 function showNotice(text: string): void {
   const message = excerpt(text);
@@ -1501,8 +1497,7 @@ async function main(): Promise<void> {
         ...buildMainEmbeddedAuxUiBridge({
           workChanged: () => workbench.workChanged(),
           config, voice, settings, theseTwo, aux, stageSubsystems,
-          getMainWindow: () => mainWindow, getBrainDownloading: () => brainDownloading,
-          setBrainDownloading: (dl) => { brainDownloading = dl; }, isScreenLocked: () => screenLocked,
+          getMainWindow: () => mainWindow, noteBrainDownload, isScreenLocked: () => screenLocked,
           getTtsMsThisTurn: () => ttsThisTurn, sendToWindow, appState, rebuildTrayMenu: () => rebuildTrayMenu(),
           showNotice, askAboutStep, recordRecentError, interruptBrain, runSelfCheck, handleWorkTarget,
         }),
@@ -1674,7 +1669,7 @@ async function main(): Promise<void> {
       } else {
         handleMainAttachedAuxEvent(ev, {
           config, aux, settings, voice, stageSubsystems, isScreenLocked: () => screenLocked,
-          sendToWindow, sendPresence, repairChanged, refreshAttachedSnapshots,
+          sendToWindow, sendPresence, repairChanged, refreshAttachedSnapshots, noteBrainDownload,
           workChanged: () => workbench.workChanged(),
         });
       }
@@ -1684,6 +1679,10 @@ async function main(): Promise<void> {
       getAttachedClient: () => attachedClient, getAttachedPresence: () => attachedPresence,
       refreshAttachedSnapshots,
     });
+    // An older daemon does not know the call; one that fetches a brain tells of it by itself.
+    void attachedClient
+      .call<ModelDownloadStatusView>("model.brain.status")
+      .then(noteBrainDownload, () => undefined);
     const stopAttachedEvents = unsubscribeAttachedEvents;
     unsubscribeAttachedEvents = () => {
       stopAttachedEvents();

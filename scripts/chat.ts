@@ -62,6 +62,7 @@ import { Reach } from "../src/core/reach.ts";
 import { SearchBudget } from "../src/core/searchBudget.ts";
 import { selfCheck } from "../src/core/selfCheck.ts";
 import { fetchJson, readWebPage } from "../src/core/web.ts";
+import { percentHere } from "../src/shared/brainDownload.ts";
 import type { BrainEvent, PermissionDecision } from "../src/shared/ipc.ts";
 
 const config = new ConfigStore(configFile());
@@ -112,17 +113,27 @@ const engine = new LocalEngine({
   ...(cpuThreads > 0 ? { processorOnly: { threads: cpuThreads } } : {}),
   idleUnloadMs: 0,
   onStatus(status): void {
-    if (status.stage === "downloading") {
-      const percent = Math.floor((status.received / status.total) * 100);
-      if (percent !== lastPercent && percent % 5 === 0) {
-        lastPercent = percent;
-        process.stdout.write(`  · downloading ${status.label}: ${percent}%\n`);
-      }
-    } else if (status.stage !== "resting") {
+    if (status.stage !== "resting") {
       process.stdout.write(`  · ${status.stage}: ${status.label}\n`);
     }
   },
+  onDownloadUpdate(download): void {
+    const percent = percentHere(download);
+    if (download.state === "downloading" && percent !== lastPercent && percent % 5 === 0) {
+      lastPercent = percent;
+      process.stdout.write(`  · downloading ${download.label}: ${percent}%\n`);
+    }
+  },
 });
+// A message never fetches her brain. This script is started to talk to her, so it does, first.
+if (!(await engine.hasLocalModel())) {
+  await engine.startBackgroundDownload();
+  const { error } = await engine.brainDownloads.whenEnded();
+  if (error !== null) {
+    console.error(error);
+    process.exit(1);
+  }
+}
 
 // The same ship services the desktop app has, so reminders and background jobs can be tried here.
 const initiative: Initiative = new Initiative({

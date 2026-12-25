@@ -52,11 +52,13 @@ import { StoriesStore } from "../../core/storiesStore.ts";
 import { StoryOffers, type Stories } from "../../core/storyOffers.ts";
 import { hardwareProfileFile } from "../../core/transientDirs.ts";
 import { createSemanticCacheHook, type TurnHookPipeline } from "../../core/turnHooks.ts";
+import { BRAIN_DOWNLOAD_EVENT } from "../../shared/brainDownload.ts";
 import type { EvolutionSdftController } from "../handlers/evolutionSdftHandlers.ts";
 import type { SyncConnectorsController } from "../handlers/syncConnectorsHandlers.ts";
 import type { V5RuntimeHandlers } from "../handlers/v5RuntimeWiring.ts";
 import type { DaemonIpcServer } from "../ipcServer.ts";
 import type { AstraDaemonOptions, DaemonUiBridge } from "../runtimeTypes.ts";
+import { brainWishInSettings } from "./brainWish.ts";
 
 export interface BootHardwareAndEngineContext {
   dataPath: string;
@@ -78,6 +80,7 @@ export interface BootHardwareAndEngineContext {
   getResourceGovernor: () => ResourceGovernor | null;
   getEncryptedStore: () => EncryptedStore | null;
   getBrain: () => Brain | null;
+  getVisionSidecar: () => { dispose(): Promise<void> } | null;
   getCostAudit: () => CostAuditLog | null;
   getIpcServer: () => DaemonIpcServer | null;
   getHardwareHydrationPromise: () => Promise<void> | null;
@@ -214,7 +217,7 @@ export async function bootHardwareAndEngine(
   modelRouter.setCloudProfileCard(cloudProfileCard);
   modelRouter.setCostAudit(ctx.getCostAudit);
 
-  const engine = new LocalEngine({
+  const engine: LocalEngine = new LocalEngine({
     modelsDir: modelsDir(dataPath),
     choice:
       process.env["ASTRA_NAVI_BRAIN"] ??
@@ -251,14 +254,28 @@ export async function bootHardwareAndEngine(
     userName: environment.userName,
     fetchImpl: options.fetchImpl,
     onStatus: (status) => uiBridge.onEngineStatus?.(status),
-    onDownloadUpdate: (dl) => uiBridge.onDownloadUpdate?.(dl),
+    onDownloadUpdate: (download) => {
+      uiBridge.onDownloadUpdate?.(download);
+      ctx.getIpcServer()?.broadcastEvent(BRAIN_DOWNLOAD_EVENT, download);
+    },
+    brainWish: brainWishInSettings({
+      ...ctx,
+      useBrain: (choice) => engine.setChoice(choice),
+      onSettingsChanged: () =>
+        ctx.getIpcServer()?.broadcastEvent("config:changed", { keys: ["brain", "brainOnItsWay"] }),
+    }),
   });
+  // What he waited for when the app was closed is offered again, paused.
+  void engine.brainDownloads
+    .restore()
+    .catch((error: unknown) => console.error("[engine] A download could not be shown again:", error));
 
   const customBrainManager = new CustomBrainModelManager({
     modelsDir: modelsDir(dataPath),
     config: createConfigStoreCustomBrainAdapter(config),
     resourceGovernor,
     fetchImpl: options.fetchImpl,
+    turn: (signal, run) => engine.brainDownloads.whileOwnModelIsFetched(signal, run),
   });
 
   return {

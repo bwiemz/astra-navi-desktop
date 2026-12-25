@@ -1,3 +1,8 @@
+import {
+  brainNotHereWords,
+  GO_ON_WITH_DOWNLOAD,
+  type ModelDownloadStatusView,
+} from "../../../shared/brainDownload.ts";
 import { FAILURE_WORDS, REFUSAL_WORDS, type FailureWords } from "../../../shared/plainWords.ts";
 
 export interface FailureCardDeps {
@@ -12,6 +17,8 @@ export interface FailureCardDeps {
   startOver(): void;
   /** A message is coming: her brain is started for it. */
   wakeHer(): void;
+  /** Goes on with the download of her brain, and says how it stands then. */
+  goOnWithDownload(): Promise<ModelDownloadStatusView>;
   say(text: string): void;
 }
 
@@ -29,7 +36,7 @@ export function createFailureCard(deps: FailureCardDeps): FailureCard {
 
   const mayTryAgain = (): void => button.removeAttribute("aria-disabled");
 
-  return {
+  const failureCard: FailureCard = {
     show(words, detail, act) {
       deps.setReply(
         words.suggestion ? `${words.sentence}\n\n${words.suggestion}` : words.sentence,
@@ -49,6 +56,18 @@ export function createFailureCard(deps: FailureCardDeps): FailureCard {
     },
     helpFor(words, asked) {
       switch (words.button) {
+        case GO_ON_WITH_DOWNLOAD:
+          // What he asked stays: "Try again" says it once her brain is here.
+          return () => {
+            button.setAttribute("aria-disabled", "true");
+            deps
+              .goOnWithDownload()
+              .then((now) => {
+                const next = brainNotHereWords(now);
+                failureCard.show(next, "", failureCard.helpFor(next, asked));
+              })
+              .catch(mayTryAgain);
+          };
         case FAILURE_WORDS["too-slow"].button:
           return deps.openSettings;
         case REFUSAL_WORDS["too-long"].button:
@@ -68,4 +87,5 @@ export function createFailureCard(deps: FailureCardDeps): FailureCard {
     },
     mayTryAgain,
   };
+  return failureCard;
 }

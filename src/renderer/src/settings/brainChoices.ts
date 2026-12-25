@@ -33,7 +33,7 @@ const facts: Facts = { hardware: null, tooBig: new Set(), here: new Set(), freeB
 let view: SettingsView | null = null;
 let download: BrainDownload | null = null;
 /** The card that was pressed and is not on this PC yet. */
-let wanted: Tier | null = null;
+let wanted: string | null = null;
 /** From the press on the button under the cards until the app has answered. */
 let asking = false;
 
@@ -60,7 +60,7 @@ const comingAs = (id: string): Coming | null =>
   isComing(download) && byName(download.tier) === id ? download : null;
 
 /** What she does by herself once a brain that is coming is here; `null` when she does nothing. */
-function whenItIsHere(id: Tier, coming: Coming): string | null {
+function whenItIsHere(id: string, coming: Coming): string | null {
   const next = byName(view?.brainOnItsWay ?? "");
   if (id === inUse() || id === next)
     return "She changes over to it by herself as soon as it is here.";
@@ -70,11 +70,12 @@ function whenItIsHere(id: Tier, coming: Coming): string | null {
     : null;
 }
 
-/** The brain she is set to use, when it is not on this PC. */
-function missing(): Tier | null {
+/** The brain she is set to use, when it is not on this PC: also one without a card. */
+function missing(): string | null {
   if (view?.inference.provider === "openai-compatible") return null;
-  const id = CHOICES.find((choice) => choice.id === inUse())?.id;
-  return id && facts.freeBytes.has(id) && !facts.here.has(id) ? id : null;
+  const id = inUse();
+  const isOneToFetch = view?.brains.some((brain) => brain.id === id) === true;
+  return isOneToFetch && facts.freeBytes.has(id) && !facts.here.has(id) ? id : null;
 }
 
 /** One of the five things a card can say, and whether it is good news. */
@@ -174,8 +175,11 @@ function drawOffer(): void {
     const bytes = view?.brains.find((brain) => brain.id === asked)?.bytes;
     const space = facts.freeBytes.get(asked);
     const size = bytes ? gigabytes(bytes) : "";
+    const which = CHOICES.some(({ id }) => id === asked)
+      ? "This brain"
+      : "The brain you chose under Technical details";
     note.textContent = [
-      `This brain is not on this PC yet${size ? `. It is ${size}, from Hugging Face` : ""}.`,
+      `${which} is not on this PC yet${size ? `. It is ${size}, from Hugging Face` : ""}.`,
       space
         ? space.enough
           ? `${gigabytes(space.free)} are free.`
@@ -209,7 +213,7 @@ function choose(page: PageContext, id: Tier): void {
   draw();
 }
 
-function lookAtDisk(id: Tier): void {
+function lookAtDisk(id: string): void {
   void bridge
     .checkDiskSpace(id)
     .then((space) => {
@@ -220,6 +224,14 @@ function lookAtDisk(id: Tier): void {
       draw();
     })
     .catch(() => undefined);
+}
+
+const isWithoutCard = (brain: string): boolean =>
+  view?.brains.some(({ id }) => id === brain) === true && !CHOICES.some(({ id }) => id === brain);
+
+function lookAtDisks(): void {
+  CHOICES.forEach(({ id }) => lookAtDisk(id));
+  if (view && isWithoutCard(view.brain)) lookAtDisk(view.brain);
 }
 
 function lookAtPc(): void {
@@ -255,12 +267,6 @@ export function wireBrainChoices(page: PageContext): (now: SettingsView) => void
     // Not `disabled` meanwhile: that would take the keyboard away from the button.
     asking = true;
     void fetchBrain(tier)
-      .then(({ view: fresh }) => {
-        if (!fresh) return;
-        // She keeps the brain she has until this one is here: his choice stays marked.
-        if (byName(fresh.brain) === tier) wanted = null;
-        page.show(fresh);
-      })
       .catch((error: unknown) => {
         element("brain-choice-note").textContent = ipcErrorText(
           error,
@@ -274,13 +280,15 @@ export function wireBrainChoices(page: PageContext): (now: SettingsView) => void
   onDownload((now) => {
     const arrived = download !== null && now.arrived.length > download.arrived.length;
     download = now;
-    if (arrived) CHOICES.forEach(({ id }) => lookAtDisk(id));
+    if (arrived) lookAtDisks();
     draw();
   });
-  CHOICES.forEach(({ id }) => lookAtDisk(id));
+  lookAtDisks();
   lookAtPc();
   return (now) => {
+    const chosenBefore = view?.brain;
     view = now;
+    if (now.brain !== chosenBefore && isWithoutCard(now.brain)) lookAtDisk(now.brain);
     draw();
   };
 }

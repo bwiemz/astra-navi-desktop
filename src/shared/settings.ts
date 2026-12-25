@@ -1,5 +1,6 @@
 import type { HelperModelStatus } from "../core/helperModels.ts";
 import type { Appearance, TextSize } from "./appearance.ts";
+import type { ModelDownloadStatusView } from "./brainDownload.ts";
 import type { AgencyMode } from "./v91CausalGroundIpc.ts";
 import type { LanguageCode } from "../core/languages.ts";
 import type {
@@ -1389,6 +1390,8 @@ export interface SettingsBridge {
   downloadStatus(): Promise<ModelDownloadStatusView>;
   pauseBrainDownload(): Promise<ModelDownloadStatusView>;
   resumeBrainDownload(): Promise<ModelDownloadStatusView>;
+  /** Gives the download up. What is here of it is kept, and nothing goes on by itself. */
+  cancelBrainDownload(): Promise<ModelDownloadStatusView>;
   previewAvatarWindow(): void;
   importAvatarModel(): void;
   onDownloadProgress(listener: (status: ModelDownloadStatusView) => void): void;
@@ -1934,18 +1937,7 @@ export interface PairingView {
   browserQrMatrix: QrMatrix;
 }
 
-export interface ModelDownloadStatusView {
-  state: "idle" | "downloading" | "paused" | "verifying" | "ready" | "error";
-  tier: string;
-  label: string;
-  received: number;
-  total: number;
-  bytesPerSec: number;
-  etaSeconds: number | null;
-  freeDiskBytes: number | null;
-  requiredBytes: number;
-  error: string | null;
-}
+export type { ModelDownloadStatusView };
 
 export type ProfileBackupActionResult =
   | { ok: true; canceled: false; path: string; summary: ProfileBackupSummary }

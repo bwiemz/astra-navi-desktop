@@ -3,6 +3,7 @@ import type { StagePresenceEnums } from "../core/companionState.ts";
 import type { PeripheralCueSignal } from "../core/innerThoughts.ts";
 import type { VerifiedToolReceipt } from "../core/runtimeTruth.ts";
 import type { AvatarEventKind } from "./avatarMotion.ts";
+import type { ComingBrain, ModelDownloadStatusView } from "./brainDownload.ts";
 import type { FailureWords } from "./plainWords.ts";
 import type { QuestionFacts } from "./questionFacts.ts";
 import type { SnapshotCapturedEvent } from "./snapshotUndoEvents.ts";
@@ -459,13 +460,11 @@ export type BrainEvent =
       correction?: boolean;
       reply?: string;
     }
-  /** Getting her language model ready: fetching it the first time, then loading it. */
-  | {
-      type: "setup";
-      stage: "downloading" | "loading" | "ready";
-      label: string;
-      progress: number | null;
-    }
+  /**
+   * Getting her language model ready: fetching it, then loading it. "none": the download was
+   * given up.
+   */
+  | ({ type: "setup"; stage: "downloading" | "loading" | "ready" | "none" } & ComingBrain)
   /**
    * Her reply opens. `cardError`: the items its card holds so far include an error, so the page
    * plays no success nod beside it (G37). Sent only when true; an error noted after this comes
@@ -864,7 +863,7 @@ export interface AppState {
   /** Active inference locality so the UI clearly shows whenever inference leaves this machine. */
   inferenceBackend?: InferenceLocalityView;
   /** Optional Day-1 background brain download state so the avatar greets immediately. */
-  brainDownloading?: { label: string; progress: number | null } | null;
+  brainDownloading?: ComingBrain | null;
 }
 
 /** What she is taking in or held back from right now. Each is shown as a small badge when true. */
@@ -1071,6 +1070,8 @@ export interface AichanBridge {
   send(text: string): void;
   /** The ask box was opened or typed into: her brain may be got ready for what comes. */
   messageComing?(): void;
+  /** His press on "Go on with the download". Says how it stands then. */
+  goOnWithBrainDownload?(): Promise<ModelDownloadStatusView>;
   interrupt(): void;
   answerPermission(id: string, decision: PermissionDecision): void;
   /**

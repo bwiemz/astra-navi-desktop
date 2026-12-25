@@ -96,12 +96,17 @@ export const ConfigSchema = z.object({
    */
   brain: z.string().default("auto"),
   /**
-   * A better brain he asked for (`tier`) while she thinks with `meanwhile`, kept until it is
-   * here or given up, so that Settings can offer to go on after a restart. It counts only while
+   * A brain he asked for (`tier`) while she is set to think with `meanwhile`, kept until it is
+   * here or given up, so that he can go on after a restart. She changes over to it only while
    * `brain` is still `meanwhile`: any other choice of his since then stands. See `brainToCome`.
+   * `sooner` is false when it was asked for alone, without the small brain first.
    */
   brainOnItsWay: z
-    .object({ tier: z.string().max(300), meanwhile: z.string().max(4096) })
+    .object({
+      tier: z.string().max(300),
+      meanwhile: z.string().max(4096),
+      sooner: z.boolean().optional(),
+    })
     .nullable()
     .default(null),
   /** How much conversation she can hold in mind at once, in tokens. More uses more memory. */

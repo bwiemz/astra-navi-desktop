@@ -1,12 +1,9 @@
 import type { HTMLInputElement } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ConfigStore } from "../src/core/config.ts";
 import type { LocalEngine } from "../src/core/engine.ts";
 import { BRAIN_MODELS } from "../src/core/models.ts";
-import {
-  TwoStageOnboardingManager,
-  type TwoStageOnboardingSnapshot,
-} from "../src/core/twoStageOnboarding.ts";
-import type { ModelDownloadStatusView } from "../src/shared/settings.ts";
+import { NO_BRAIN_DOWNLOAD, type ModelDownloadStatusView } from "../src/shared/brainDownload.ts";
 import { GAMING_PC } from "./helpers/gamingPcHardware.ts";
 import {
   openSettingsPage,
@@ -19,10 +16,10 @@ vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).e
 /**
  * What the pages say and offer while her brain is on its way: from the set-up as a small one
  * first and the better one after it, or from the brain page as one file. The disk and the
- * progress are given here; what is really fetched is tested with the two downloaders.
+ * progress are given here; what is really fetched is tested in `brainDownloadStates.test.ts`.
  */
 
-type Tier = "small" | "standard" | "large";
+type Tier = "small" | "standard" | "large" | "xl";
 
 let page: SettingsPage | null = null;
 
@@ -32,18 +29,7 @@ afterEach(async () => {
   await closing?.close();
 });
 
-const idle: ModelDownloadStatusView = {
-  state: "idle",
-  tier: "auto",
-  label: "",
-  received: 0,
-  total: 0,
-  bytesPerSec: 0,
-  etaSeconds: null,
-  freeDiskBytes: null,
-  requiredBytes: 0,
-  error: null,
-};
+const idle: ModelDownloadStatusView = { ...NO_BRAIN_DOWNLOAD, tier: "auto" };
 
 interface Disk {
   free: number;
@@ -51,7 +37,7 @@ interface Disk {
 }
 
 /** An engine that knows this disk, takes notes, and downloads nothing. */
-function engineOn(disk: Disk, asked: string[] = []): LocalEngine {
+function engineOn(disk: Disk, config: ConfigStore, asked: string[] = []): LocalEngine {
   const engine: Pick<
     LocalEngine,
     | "checkDiskSpaceFor"
@@ -59,6 +45,7 @@ function engineOn(disk: Disk, asked: string[] = []): LocalEngine {
     | "startBackgroundDownload"
     | "pauseDownload"
     | "resumeDownload"
+    | "cancelDownload"
   > = {
     checkDiskSpaceFor: (choice) => {
       const tier = choice === undefined || choice === "auto" ? "standard" : (choice as Tier);
@@ -73,9 +60,12 @@ function engineOn(disk: Disk, asked: string[] = []): LocalEngine {
       });
     },
     downloadState: () => idle,
-    startBackgroundDownload: (tier) => {
+    startBackgroundDownload: async (tier) => {
       asked.push(`start ${String(tier)}`);
-      return Promise.resolve(idle);
+      await config.update({
+        brainOnItsWay: { tier: String(tier), meanwhile: config.value.brain },
+      });
+      return idle;
     },
     pauseDownload: () => {
       asked.push("pause");
@@ -83,6 +73,10 @@ function engineOn(disk: Disk, asked: string[] = []): LocalEngine {
     },
     resumeDownload: () => {
       asked.push("resume");
+      return Promise.resolve(idle);
+    },
+    cancelDownload: () => {
+      asked.push("cancel");
       return Promise.resolve(idle);
     },
   };
@@ -104,48 +98,11 @@ async function open(
       }
     },
     deps: ({ config }) => ({
-      engine: () => engineOn(disk, asked),
+      engine: () => engineOn(disk, config, asked),
       chooseBrain: (id) => void config.update({ brain: id }),
     }),
   });
   return page;
-}
-
-type Part = NonNullable<TwoStageOnboardingSnapshot["stage1"]>;
-
-function part(stage: 1 | 2, id: Tier, phase: Part["phase"], share = 0): Part {
-  const { label, fileName, url, sizeBytes, sha256 } = BRAIN_MODELS[id];
-  return {
-    stage,
-    artifact: { id, label, fileName, url, sizeBytes, sha256 },
-    destPath: `/models/${fileName}`,
-    phase,
-    receivedBytes: phase === "ready" ? sizeBytes : Math.round(sizeBytes * share),
-    totalBytes: sizeBytes,
-    resumedFromBytes: 0,
-    bytesPerSec: 0,
-    etaSeconds: null,
-    xetCas: null,
-    verifiedSha256: null,
-    error: null,
-  };
-}
-
-/** The two-part download as it is told while the better brain is at `share`. */
-async function betterOneAt(
-  settings: SettingsPage,
-  state: TwoStageOnboardingSnapshot["state"],
-  phase: Part["phase"],
-  share: number,
-  id: Tier = "standard",
-): Promise<void> {
-  settings.push("onboarding:two-stage-progress", {
-    ...new TwoStageOnboardingManager({ modelsDir: "/models" }).getSnapshot(),
-    state,
-    stage1: part(1, "small", "ready"),
-    stage2: part(2, id, phase, share),
-  } satisfies TwoStageOnboardingSnapshot);
-  await settings.settle();
 }
 
 const single = (
@@ -160,6 +117,22 @@ const single = (
   received: Math.round(BRAIN_MODELS[tier].sizeBytes * share),
   total: BRAIN_MODELS[tier].sizeBytes,
 });
+
+/** The better brain at `share`, while the small one, which came first, answers him already. */
+async function betterOneAt(
+  settings: SettingsPage,
+  state: ModelDownloadStatusView["state"],
+  share: number,
+  id: Tier = "standard",
+): Promise<void> {
+  settings.push("settings:download-progress", {
+    ...single(id, state, share),
+    talksAlready: true,
+    arrived: state === "ready" ? ["small", id] : ["small"],
+    uses: settings.config.value.brain,
+  } satisfies ModelDownloadStatusView);
+  await settings.settle();
+}
 
 const tagOf = (settings: SettingsPage, id: Tier): string =>
   settings
@@ -297,14 +270,14 @@ describe("Set-up: the last step says whether she can answer", () => {
     const disk: Disk = { free: 50 * GB, here: new Set(["small"]) };
     const settings = await open(disk, { install: "new", brain: "small" });
     await toLastStep(settings);
-    await betterOneAt(settings, "stage1-ready-stage2-downloading", "downloading", 0.3);
+    await betterOneAt(settings, "downloading", 0.3);
     expect(settings.text("wiz-ready-line")).toBe(
       "You can talk to me already. My better brain is still on its way.",
     );
 
     disk.here.add("standard");
     await settings.config.update({ brain: "standard" });
-    await betterOneAt(settings, "complete", "ready", 1);
+    await betterOneAt(settings, "ready", 1);
     expect(settings.text("wiz-ready-line")).toBe(
       "I am ready. Try one of these, or just say hello.",
     );
@@ -319,7 +292,7 @@ describe("Settings: a brain that is on its way", () => {
     expect(tagOf(settings, "small")).toBe("2.7 GB download");
 
     disk.here.add("small");
-    await betterOneAt(settings, "stage1-ready-stage2-downloading", "downloading", 0.28);
+    await betterOneAt(settings, "downloading", 0.28);
     expect(tagOf(settings, "standard")).toBe("Downloading 28 %");
     settings.click(card(settings, "standard"));
     await settings.settle();
@@ -332,34 +305,32 @@ describe("Settings: a brain that is on its way", () => {
     // Both are here: the page, left open all the while, reads the disk again.
     disk.here.add("standard");
     await settings.config.update({ brain: "standard" });
-    await betterOneAt(settings, "complete", "ready", 1);
+    await betterOneAt(settings, "ready", 1);
     expect(tagOf(settings, "small")).toBe("On this PC");
     expect(settings.isShown("brain-offer")).toBe(false);
     expect(settings.input("brain-get").disabled).toBe(false);
   }, 60_000);
 
   it("goes on with a download that waits, from the card it belongs to", async () => {
+    const asked: string[] = [];
     const settings = await open(
       { free: 50 * GB, here: new Set(["small"]) },
-      { brain: "small", toCome: "standard" },
+      { brain: "small", toCome: "standard", asked },
     );
-    await betterOneAt(settings, "paused", "paused", 0.28);
+    await betterOneAt(settings, "paused", 0.28);
     expect(tagOf(settings, "standard")).toBe("Paused at 28 %");
     settings.click(card(settings, "standard"));
     await settings.settle();
     expect(settings.text("brain-get")).toBe("Go on");
-    // Refused here, so that nothing is fetched: which download is asked for is what counts.
-    settings.failNext("onboarding:two-stage-resume", "Not in this test.");
     settings.click("brain-get");
     await settings.settle();
-    expect(settings.calls("onboarding:two-stage-resume")).toHaveLength(1);
-    expect(settings.calls("settings:download-brain")).toEqual([]);
+    expect(asked).toEqual(["resume"]);
   }, 60_000);
 
   it("says that she stays with the brain he chose since, and offers the one on its way", async () => {
     const disk: Disk = { free: 50 * GB, here: new Set(["small", "standard"]) };
     const settings = await open(disk, { brain: "small", toCome: "large" });
-    await betterOneAt(settings, "stage1-ready-stage2-downloading", "downloading", 0.2, "large");
+    await betterOneAt(settings, "downloading", 0.2, "large");
     settings.click(card(settings, "standard"));
     await settings.settle();
     expect(settings.config.value.brain).toBe("standard");
@@ -389,8 +360,12 @@ describe("Settings: a brain that is on its way", () => {
     settings.click("brain-get");
     await settings.settle();
     expect(asked).toEqual(["start standard"]);
-    expect(settings.config.value.brain).toBe("standard");
-    settings.push("settings:download-progress", single("standard", "downloading", 0.2));
+    // She keeps the brain she has until this one is here: only then is it the one she uses.
+    expect(settings.config.value.brain).toBe("small");
+    settings.push("settings:download-progress", {
+      ...single("standard", "downloading", 0.2),
+      uses: "small",
+    });
     await settings.settle();
     expect(settings.text("brain-choice-note")).toBe(
       "It is on its way. She changes over to it by herself as soon as it is here.",
@@ -399,12 +374,10 @@ describe("Settings: a brain that is on its way", () => {
 
   it("says what the small one is for while it comes before the better one", async () => {
     const settings = await open({ free: 50 * GB, here: new Set() }, { toCome: "standard" });
-    settings.push("onboarding:two-stage-progress", {
-      ...new TwoStageOnboardingManager({ modelsDir: "/models" }).getSnapshot(),
-      state: "stage1-downloading",
-      stage1: part(1, "small", "downloading", 0.5),
-      stage2: part(2, "standard", "idle"),
-    } satisfies TwoStageOnboardingSnapshot);
+    settings.push("settings:download-progress", {
+      ...single("small", "downloading", 0.5),
+      followedBy: "standard",
+    });
     await settings.settle();
     settings.click(card(settings, "small"));
     await settings.settle();
@@ -426,30 +399,25 @@ describe("Settings: a brain that is on its way", () => {
     );
   }, 60_000);
 
-  it("shows and controls the download that runs, not one that waits behind it", async () => {
+  it("shows the brain that comes in, and the one asked for after it in its place", async () => {
     const asked: string[] = [];
     const settings = await open(
       { free: 50 * GB, here: new Set(["small"]) },
       { brain: "small", asked },
     );
-    await betterOneAt(settings, "paused", "paused", 0.28);
+    await betterOneAt(settings, "paused", 0.28);
     expect(settings.text("banner-dl-stats")).toMatch(/^Paused at 28 %/);
+    expect(settings.isShown("banner-dl-stop")).toBe(true);
 
-    settings.push("settings:download-progress", single("large", "downloading", 0.1));
-    await settings.settle();
+    await betterOneAt(settings, "downloading", 0.1, "large");
     expect(settings.text("banner-dl-stats")).toMatch(/^10 %/);
     expect(tagOf(settings, "large")).toBe("Downloading 10 %");
+    expect(tagOf(settings, "standard")).toBe("Best for this PC");
     expect(settings.text("banner-dl-toggle")).toBe("Pause");
+    expect(settings.isShown("banner-dl-stop")).toBe(false);
     settings.click("banner-dl-toggle");
     await settings.settle();
     expect(asked).toEqual(["pause"]);
-    expect(settings.calls("onboarding:two-stage-resume")).toEqual([]);
-
-    // The one that runs is the two-part one: the engine's, which waits, stays out of the way.
-    settings.push("settings:download-progress", single("large", "paused", 0.1));
-    await betterOneAt(settings, "stage1-ready-stage2-downloading", "downloading", 0.5);
-    expect(settings.text("banner-dl-stats")).toMatch(/^50 %/);
-    expect(tagOf(settings, "standard")).toBe("Downloading 50 %");
   }, 60_000);
 
   it("offers the brain she is set to use when it is not on this PC", async () => {
@@ -459,5 +427,27 @@ describe("Settings: a brain that is on its way", () => {
     settings.click("brain-get");
     await settings.settle();
     expect(asked).toEqual(["start large"]);
+  }, 60_000);
+
+  it("offers such a brain also when it has no card of its own", async () => {
+    const asked: string[] = [];
+    const settings = await open({ free: 90 * GB, here: new Set() }, { brain: "xl", asked });
+    expect(settings.text("brain-choice-note")).toMatch(
+      /^The brain you chose under Technical details is not on this PC yet\. It is \d+ GB,/,
+    );
+    settings.click("brain-get");
+    await settings.settle();
+    expect(asked).toEqual(["start xl"]);
+  }, 60_000);
+
+  it("is given up from the notice above every page, once it waits", async () => {
+    const asked: string[] = [];
+    const settings = await open({ free: 50 * GB, here: new Set() }, { asked });
+    settings.push("settings:download-progress", single("standard", "paused", 0.4));
+    await settings.settle();
+    settings.click("banner-dl-stop");
+    await settings.settle();
+    expect(asked).toEqual(["cancel"]);
+    expect(settings.isShown("download-banner")).toBe(false);
   }, 60_000);
 });

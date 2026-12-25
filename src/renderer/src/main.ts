@@ -14,6 +14,7 @@ import type {
   WindowLayout,
 } from "../../shared/ipc.ts";
 import { describeForgotLast } from "../../shared/erasureSurfaceSummary.ts";
+import type { ModelDownloadStatusView } from "../../shared/brainDownload.ts";
 import { FAILURE_WORDS, type FailureWords } from "../../shared/plainWords.ts";
 import { DEFAULT_MODEL_FRAMING, overHerPx, type ModelFraming } from "../../shared/spatialStage.ts";
 import {
@@ -25,6 +26,7 @@ import {
   settleWaiting,
   takeSaid,
   waitingLabel,
+  type BrainSetup,
 } from "./conversation.ts";
 import { refreshDetailCards, refreshStoryLines } from "./detailCard.ts";
 import {
@@ -192,6 +194,7 @@ const wakeupBody = document.getElementById("wakeup-body");
 const wakeupProgress = document.getElementById("wakeup-progress") as HTMLProgressElement | null;
 const wakeupStatus = document.getElementById("wakeup-status");
 const wakeupDismiss = document.getElementById("wakeup-dismiss") as HTMLButtonElement | null;
+const wakeupGoOn = document.getElementById("wakeup-go-on") as HTMLButtonElement | null;
 const tbAvatarOnly = element<HTMLButtonElement>("tb-avatar-only");
 const tbQuietTuck = document.getElementById("tb-quiet-tuck") as HTMLButtonElement | null;
 const tbClickThrough = element<HTMLButtonElement>("tb-click-through");
@@ -252,11 +255,7 @@ let contextTainted = false;
 let wakeupDismissed = false;
 let wakeupChimePlayed = false;
 let hasReceivedReply = false;
-let latestSetupState: {
-  stage: "downloading" | "loading" | "ready";
-  label?: string;
-  progress: number | null;
-} | null = null;
+let latestSetupState: BrainSetup | null = null;
 let lastSilhouettePassThrough: boolean | null = null;
 let webcamPresenceEnabled = false;
 let hologramModeEnabled = false;
@@ -641,11 +640,45 @@ const failureCard = createFailureCard({
       });
   },
   wakeHer: () => bridge.messageComing?.(),
+  goOnWithDownload,
   say: (text) => inputDropCtrl.say(text),
 });
 
 function setContextTainted(tainted: boolean): void {
   taintProvenance.setBooleanTainted(tainted);
+}
+
+async function goOnWithDownload(): Promise<ModelDownloadStatusView> {
+  if (!bridge.goOnWithBrainDownload) throw new Error("The download cannot be reached from here.");
+  return bridge.goOnWithBrainDownload();
+}
+
+/** How far her brain is, from its download to the moment she can answer. */
+function noteSetup(next: BrainSetup | null): void {
+  latestSetupState = next;
+  const isFirstBrain = next !== null && !next.talksAlready;
+  if (next?.stage === "downloading") {
+    if (isFirstBrain && !next.halted) {
+      if (!wakeupChimePlayed) {
+        wakeupChimePlayed = true;
+        stage?.setMood("happy");
+        stage?.play("wave");
+        voice.playWakeUpChime();
+      }
+      // The card counts how far it is, and so does the plate at her feet.
+      setActivity("Getting ready");
+    } else if (isFirstBrain) setActivity(null);
+  } else if (next?.stage === "loading") {
+    setActivity("Waking up");
+  } else {
+    if (isFirstBrain && !hasReceivedReply && wakeupChimePlayed) {
+      stage?.play("wave");
+      stage?.setMood("happy");
+    }
+    // Woken ahead of a message, she has nothing to do yet.
+    setActivity(busy ? "Thinking" : null);
+  }
+  renderWakeUpGreeting();
 }
 
 function renderWakeUpGreeting(): void {
@@ -669,6 +702,10 @@ function renderWakeUpGreeting(): void {
     }
   }
   if (wakeupStatus) wakeupStatus.textContent = view.statusLine;
+  if (wakeupGoOn) {
+    wakeupGoOn.hidden = view.goOn === undefined;
+    wakeupGoOn.textContent = view.goOn ?? "";
+  }
   showBalloon();
 }
 
@@ -1066,6 +1103,11 @@ liveForgetLast.addEventListener("click", () => {
   void handleForgetLastTurn(false);
 });
 
+wakeupGoOn?.addEventListener("click", () => {
+  void goOnWithDownload().catch((error: unknown) => {
+    showCaution(error instanceof Error ? error.message : String(error));
+  });
+});
 wakeupDismiss?.addEventListener("click", () => {
   wakeupDismissed = true;
   renderWakeUpGreeting();
@@ -1330,34 +1372,7 @@ function onBrainEvent(event: BrainEvent): void {
       updateStatusPill();
       break;
     case "setup":
-      // Zero-wait Avatar-First Day-1 Wake-Up greeting while the local brain downloads or warms up.
-      latestSetupState = {
-        stage: event.stage,
-        label: event.label,
-        progress: event.progress,
-      };
-      if (event.stage === "downloading") {
-        if (!wakeupChimePlayed) {
-          wakeupChimePlayed = true;
-          stage?.setMood("happy");
-          stage?.play("wave");
-          voice.playWakeUpChime();
-        }
-        // The card counts how far it is, and so does the plate at her feet.
-        setActivity("Getting ready");
-        renderWakeUpGreeting();
-      } else if (event.stage === "loading") {
-        setActivity("Waking up");
-        renderWakeUpGreeting();
-      } else {
-        if (!hasReceivedReply && wakeupChimePlayed) {
-          stage?.play("wave");
-          stage?.setMood("happy");
-        }
-        renderWakeUpGreeting();
-        // Woken ahead of a message, she has nothing to do yet.
-        setActivity(busy ? "Thinking" : null);
-      }
+      noteSetup(event.stage === "none" ? null : { ...event, stage: event.stage });
       break;
     case "reply-start":
       hasReceivedReply = true;
@@ -1601,20 +1616,7 @@ async function applyState(state: AppState): Promise<void> {
   webcamPresenceEnabled = state.webcamPresence === true;
   hologramModeEnabled = state.hologramMode === true;
   loadedModelHash = state.modelHash;
-  if (state.brainDownloading) {
-    latestSetupState = {
-      stage: "downloading",
-      label: state.brainDownloading.label,
-      progress: state.brainDownloading.progress,
-    };
-    if (!wakeupChimePlayed) {
-      wakeupChimePlayed = true;
-      stage?.setMood("happy");
-      stage?.play("wave");
-      voice.playWakeUpChime();
-    }
-    renderWakeUpGreeting();
-  }
+  if (state.brainDownloading) noteSetup({ ...state.brainDownloading, stage: "downloading" });
   document.body.dataset["fixed"] = String(fixedSize);
   document.body.dataset["windowMode"] = state.windowMode;
   document.body.dataset["clickThrough"] = state.clickThrough ? "true" : "false";

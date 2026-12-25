@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type { ModelDownloadStatusView } from "../shared/brainDownload.ts";
 import type {
   ActiveWindowDirection,
   AiReportResult,
@@ -69,6 +70,8 @@ const bridge: AichanBridge = {
   ready: () => ipcRenderer.invoke("app:ready") as Promise<AppState>,
   send: (text) => ipcRenderer.send("chat:send", text),
   messageComing: () => ipcRenderer.send("chat:soon"),
+  goOnWithBrainDownload: () =>
+    ipcRenderer.invoke("brain:go-on-with-download") as Promise<ModelDownloadStatusView>,
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
   setLayout: (layout, anchor, drawn) => ipcRenderer.send("window:layout", layout, anchor, drawn),
