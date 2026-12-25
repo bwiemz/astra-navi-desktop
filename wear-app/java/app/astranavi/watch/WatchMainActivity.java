@@ -79,6 +79,8 @@ public final class WatchMainActivity extends Activity {
     private Talk talk = Talk.IDLE;
     /** What she said last, or how something ended. Her own line stands there otherwise. */
     private String said;
+    /** Written and not sent yet: it stays when sending fails or another page opens. */
+    private String draft = "";
     private long lastSeen;
 
     private ImageView homeFace;
@@ -144,9 +146,8 @@ public final class WatchMainActivity extends Activity {
     protected void onStop() {
         // Nobody is recorded while the page cannot be seen.
         if (talk == Talk.LISTENING) {
-            voice.stop();
-            talk = Talk.IDLE;
-            if (page == Page.HOME) updateHome();
+            talkIs(Talk.IDLE);
+            updateHome();
         }
         lastSeen = SystemClock.elapsedRealtime();
         super.onStop();
@@ -165,6 +166,10 @@ public final class WatchMainActivity extends Activity {
      * @param back where Back leads, or null to leave the app
      */
     LinearLayout open(Page next, Runnable back) {
+        // Only her page has the button that ends a recording, so none goes on under another page.
+        if (next != Page.HOME && talk == Talk.LISTENING) talkIs(Talk.IDLE);
+        EditText writing = findViewById(R.id.watch_message);
+        if (writing != null) draft = writing.getText().toString();
         ambientController.rest(frame);
         page = next;
         questionCommand = null;
@@ -338,8 +343,11 @@ public final class WatchMainActivity extends Activity {
                 col, WatchUi.button(this, R.string.back, WatchUi.Level.TEXT, v -> showHome()), 2f);
     }
 
-    private void showWrite(String text) {
+    /** @param more words from outside; they go behind what is written already */
+    private void showWrite(String more) {
         LinearLayout col = open(Page.WRITE, this::showHome);
+        if (draft.trim().isEmpty()) draft = more;
+        else if (!draft.contains(more)) draft = draft + "\n" + more;
         WatchUi.add(col, WatchUi.title(this, getString(R.string.write)), 0f);
         EditText input = WatchUi.field(this, col, R.string.write_label, R.id.watch_message);
         input.setInputType(
@@ -349,7 +357,7 @@ public final class WatchMainActivity extends Activity {
                         | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
         input.setSingleLine(false);
         input.setMaxLines(5);
-        input.setText(text);
+        input.setText(draft);
         WatchUi.add(
                 col,
                 WatchUi.button(
@@ -400,10 +408,6 @@ public final class WatchMainActivity extends Activity {
         if (!ambient) {
             if (page == Page.TIME_ONLY) showHome();
             return;
-        }
-        if (talk == Talk.LISTENING) {
-            voice.stop();
-            talk = Talk.IDLE;
         }
         LinearLayout col = open(Page.TIME_ONLY, this::showHome);
         col.setGravity(Gravity.CENTER);
@@ -577,7 +581,7 @@ public final class WatchMainActivity extends Activity {
         if (allow && (!now.mayAnswer() || readAt == 0L || time - readAt < SETTLE_MS)) return;
         WatchHaptics.vibrateTapConfirm(this);
         said = null;
-        talk = Talk.SENDING;
+        talkIs(Talk.SENDING);
         showHome();
         inBackground(
                 "astra-watch-answer",
@@ -603,7 +607,7 @@ public final class WatchMainActivity extends Activity {
     }
 
     private void answered(WatchQuestion was, boolean allow, WatchStationClient.ApprovalResult res) {
-        talk = Talk.IDLE;
+        doneSending();
         if ("pc-only-approval".equals(res.errorCode)) {
             showQuestion(was.onlyAtPc());
             return;
@@ -749,7 +753,7 @@ public final class WatchMainActivity extends Activity {
         if (talk == Talk.LISTENING) {
             byte[] wav = voice.stop();
             if (wav == null) {
-                talk = Talk.IDLE;
+                talkIs(Talk.IDLE);
                 said = getString(R.string.talk_too_short);
                 updateHome();
                 return;
@@ -784,7 +788,7 @@ public final class WatchMainActivity extends Activity {
         said = null;
         if (voice.start()) {
             WatchHaptics.vibrateTapConfirm(this);
-            talk = Talk.LISTENING;
+            talkIs(Talk.LISTENING);
         } else {
             said = getString(R.string.talk_mic_busy);
         }
@@ -804,8 +808,18 @@ public final class WatchMainActivity extends Activity {
                         direct =
                                 new WatchStationClient.PttResult(true, 200, prompt, "", "", null);
                     }
+                    if (direct.ok) runOnUiThread(() -> sent(prompt));
                     answeredBy(direct);
                 });
+    }
+
+    /** These words have arrived. Others may have been written since. */
+    private void sent(String words) {
+        if (words.equals(draft.trim())) draft = "";
+        EditText writing = findViewById(R.id.watch_message);
+        if (writing != null && words.equals(writing.getText().toString().trim())) {
+            writing.setText("");
+        }
     }
 
     /** Called away from the main thread. Her words are shown and never written to a log. */
@@ -821,13 +835,24 @@ public final class WatchMainActivity extends Activity {
     private void startSending() {
         WatchHaptics.vibrateTapConfirm(this);
         said = null;
-        talk = Talk.SENDING;
+        talkIs(Talk.SENDING);
         if (page == Page.HOME) updateHome();
         else showHome();
     }
 
+    /** What the button does next. The microphone is on for LISTENING and for nothing else. */
+    private void talkIs(Talk next) {
+        if (next != Talk.LISTENING) voice.stop();
+        talk = next;
+    }
+
+    /** An answer that comes while something new is being said does not cut that off. */
+    private void doneSending() {
+        if (talk == Talk.SENDING) talkIs(Talk.IDLE);
+    }
+
     private void finishSending(boolean ok, String words) {
-        talk = Talk.IDLE;
+        doneSending();
         said = words;
         if (ok) WatchHaptics.vibrateMissionComplete(this);
         if (page == Page.HOME) updateHome();

@@ -10,7 +10,8 @@ import app.astranavi.station.llm.OnDeviceLlmEngine;
 
 /**
  * Her PC does not answer, or something that is not her PC does. While it only does not answer,
- * the app keeps asking on its own, quietly, and opens her page as soon as it does.
+ * the app keeps asking on its own, quietly, and opens her page as soon as it does. When the PC
+ * answers and it is her page that does not hold, the next try is the person's.
  */
 final class ProblemScreen implements ScreenStack.Screen {
     private static final long AGAIN_MS = 20_000L;
@@ -21,17 +22,25 @@ final class ProblemScreen implements ScreenStack.Screen {
     private final String at;
     private final boolean stranger;
     private final Runnable knock = () -> ask(false);
+    /** Her page has just failed although the PC answered: it is not opened again without a tap. */
+    private boolean waits;
     private boolean asking;
+    /** The next question to the PC is set already, for when the network has settled. */
+    private boolean due;
     private boolean onTop;
     private TextView status;
     private Button again;
     private Portrait face;
 
-    /** @param stranger something answered at her address without her certificate */
-    ProblemScreen(MainActivity activity, String at, boolean stranger) {
+    /**
+     * @param stranger something answered at her address without her certificate
+     * @param waits the PC had answered, and her page did not hold all the same
+     */
+    ProblemScreen(MainActivity activity, String at, boolean stranger, boolean waits) {
         this.activity = activity;
         this.at = at;
         this.stranger = stranger;
+        this.waits = waits;
     }
 
     @Override
@@ -44,7 +53,10 @@ final class ProblemScreen implements ScreenStack.Screen {
                 new LinearLayout.LayoutParams(Ui.dp(activity, 112), Ui.dp(activity, 112));
         facePlace.topMargin = Ui.dp(activity, 40);
         page.addView(face, facePlace);
-        int title = stranger ? R.string.mismatch_title : R.string.unreachable_title;
+        int title =
+                stranger
+                        ? R.string.mismatch_title
+                        : waits ? R.string.page_closed_title : R.string.unreachable_title;
         TextView heading = Ui.pageTitle(activity, activity.getString(title));
         heading.setGravity(Gravity.CENTER_HORIZONTAL);
         Ui.add(page, heading, 24f);
@@ -53,7 +65,8 @@ final class ProblemScreen implements ScreenStack.Screen {
                         activity,
                         stranger
                                 ? activity.getString(R.string.mismatch_words, at)
-                                : activity.getString(R.string.unreachable_line));
+                                : activity.getString(
+                                        waits ? R.string.page_closed_line : R.string.unreachable_line));
         words.setTextColor(activity.getColor(R.color.soft));
         words.setGravity(Gravity.CENTER_HORIZONTAL);
         Ui.add(page, words, 8f);
@@ -83,17 +96,23 @@ final class ProblemScreen implements ScreenStack.Screen {
         status = Ui.live(Ui.small(activity, ""));
         status.setGravity(Gravity.CENTER_HORIZONTAL);
         Ui.add(page, status, 12f);
-        TextView check = Ui.small(activity, activity.getString(R.string.unreachable_words, at));
-        check.setPadding(Ui.dp(activity, 4), 0, Ui.dp(activity, 4), Ui.dp(activity, 8));
-        LinearLayout inside = Ui.column(activity);
-        inside.addView(check);
-        inside.addView(
+        Button settings =
                 Ui.button(
                         activity,
                         R.string.companion_settings_button,
                         Ui.Level.TEXT,
-                        view -> activity.showCompanionSettings()));
-        Ui.add(page, Ui.fold(activity, R.string.unreachable_check, inside, false), 12f);
+                        view -> activity.showCompanionSettings());
+        if (waits) {
+            // The PC answers: there is nothing to check on it.
+            Ui.add(page, settings, 12f);
+        } else {
+            TextView check = Ui.small(activity, activity.getString(R.string.unreachable_words, at));
+            check.setPadding(Ui.dp(activity, 4), 0, Ui.dp(activity, 4), Ui.dp(activity, 8));
+            LinearLayout inside = Ui.column(activity);
+            inside.addView(check);
+            inside.addView(settings);
+            Ui.add(page, Ui.fold(activity, R.string.unreachable_check, inside, false), 12f);
+        }
         paint();
         return Ui.screen(activity, heading.getText(), null, page, null);
     }
@@ -114,6 +133,7 @@ final class ProblemScreen implements ScreenStack.Screen {
     @Override
     public void hidden() {
         onTop = false;
+        due = false;
         activity.root.removeCallbacks(knock);
     }
 
@@ -125,6 +145,7 @@ final class ProblemScreen implements ScreenStack.Screen {
     private void knockIn(long ms) {
         activity.root.removeCallbacks(knock);
         activity.root.postDelayed(knock, ms);
+        due = true;
     }
 
     /**
@@ -144,6 +165,7 @@ final class ProblemScreen implements ScreenStack.Screen {
             paint();
         }
         activity.root.removeCallbacks(knock);
+        due = false;
         String token = TokenVault.getToken(activity.prefs, MainActivity.KEY_ALERT_TOKEN);
         Thread t =
                 new Thread(
@@ -153,15 +175,22 @@ final class ProblemScreen implements ScreenStack.Screen {
                                     () -> {
                                         if (byHand) asking = false;
                                         if (!activity.alive() || activity.screens.top() != this) return;
-                                        if (there && onTop) {
+                                        if (there && onTop && (byHand || !waits)) {
                                             activity.showStationThatAnswers();
+                                            return;
+                                        }
+                                        if (!there && waits) {
+                                            // The PC is away after all: this is the usual page for that.
+                                            waits = false;
+                                            activity.screens.redraw();
                                             return;
                                         }
                                         if (byHand) {
                                             paint();
                                             status.setText(R.string.unreachable_still);
                                         }
-                                        if (onTop) knockIn(AGAIN_MS);
+                                        // An old answer does not put off what the network brought.
+                                        if (onTop && !due) knockIn(AGAIN_MS);
                                     });
                         },
                         "astra-knock");

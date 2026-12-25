@@ -42,7 +42,8 @@ final class OfflineChatScreen implements ScreenStack.Screen {
     private final List<Said> here = new ArrayList<>();
     /** Only ever put into the field: words from outside are never sent without a tap. */
     private String prefill;
-    private boolean answering;
+    /** What the model is answering at this moment, or null. Its words come into its own bubble. */
+    private Said running;
     private LinearLayout talk;
     private ScrollView scroll;
     private EditText input;
@@ -51,8 +52,15 @@ final class OfflineChatScreen implements ScreenStack.Screen {
 
     OfflineChatScreen(MainActivity activity, String prefill) {
         this.activity = activity;
-        this.prefill = prefill == null ? null : prefill.trim();
+        this.prefill = prefill;
         this.canAnswer = OnDeviceLlmEngine.findModelFile(activity) != null;
+    }
+
+    /** Opened again while it is open: what is typed stays, and what has come meanwhile is shown. */
+    void add(String more) {
+        Ui.putBehind(input, more);
+        fill();
+        toEnd();
     }
 
     @Override
@@ -90,7 +98,7 @@ final class OfflineChatScreen implements ScreenStack.Screen {
         input.setPadding(
                 Ui.dp(activity, 16), Ui.dp(activity, 12), Ui.dp(activity, 60), Ui.dp(activity, 12));
         input.setMinimumHeight(Ui.dp(activity, 52));
-        if (prefill != null && !prefill.isEmpty()) input.setText(prefill);
+        Ui.putBehind(input, prefill);
         prefill = null;
         FrameLayout writing = new FrameLayout(activity);
         writing.addView(
@@ -109,7 +117,7 @@ final class OfflineChatScreen implements ScreenStack.Screen {
                             if (canAnswer) submitOffline();
                             else leaveForPc();
                         });
-        send.setEnabled(!answering);
+        send.setEnabled(running == null);
         FrameLayout.LayoutParams sendPlace =
                 new FrameLayout.LayoutParams(
                         Ui.dp(activity, 48), Ui.dp(activity, 48), Gravity.BOTTOM | Gravity.END);
@@ -185,7 +193,7 @@ final class OfflineChatScreen implements ScreenStack.Screen {
                                             ? activity.getString(R.string.offline_chat_thinking)
                                             : said.her);
             Ui.add(talk, words, 8f);
-            if (answering && said == here.get(here.size() - 1)) live = words;
+            if (said == running) live = words;
         }
         for (int i = 0; i < outbox.size(); i++) {
             talk.addView(mine(outbox.get(i), true));
@@ -325,7 +333,7 @@ final class OfflineChatScreen implements ScreenStack.Screen {
 
     private void submitOffline() {
         final String prompt = typed();
-        if (answering || prompt.isEmpty()) return;
+        if (running != null || prompt.isEmpty()) return;
         input.setText("");
         if (isWhereWereWePrompt(prompt)
                 || prompt.equals(activity.getString(R.string.offline_where_were_we_button))) {
@@ -334,7 +342,7 @@ final class OfflineChatScreen implements ScreenStack.Screen {
         }
         final Said said = new Said(prompt);
         here.add(said);
-        answering = true;
+        running = said;
         send.setEnabled(false);
         fill();
         toEnd();
@@ -379,11 +387,13 @@ final class OfflineChatScreen implements ScreenStack.Screen {
                         + summary.queuedTurnCount);
         activity.root.post(
                 () -> {
-                    answering = false;
+                    running = null;
                     if (!activity.alive()) return;
                     // It is in the store of turns now, and is drawn from there.
                     if (good) here.remove(said);
                     else said.failed = true;
+                    // To try again, or to leave for the PC, without writing it a second time.
+                    if (!good && typed().isEmpty()) input.setText(said.you);
                     if (activity.screens.top() != this) return;
                     send.setEnabled(true);
                     fill();

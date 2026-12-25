@@ -142,6 +142,168 @@ describe("phone settings", () => {
   });
 });
 
+/** The body of the method that begins with these words, up to the brace that closes it. */
+function method(java: string, start: string): string {
+  const from = java.indexOf(start);
+  expect(from, start).toBeGreaterThan(-1);
+  let depth = 0;
+  for (let at = java.indexOf("{", from); at < java.length; at += 1) {
+    if (java[at] === "{") depth += 1;
+    else if (java[at] === "}" && --depth === 0) return java.slice(from, at + 1);
+  }
+  throw new Error(`${start} is not closed`);
+}
+/** Every one of these is there, one after the other. */
+function inOrder(source: string, ...parts: string[]): void {
+  let at = 0;
+  for (const part of parts) {
+    const next = source.indexOf(part, at);
+    expect(next, part).toBeGreaterThan(-1);
+    at = next + part.length;
+  }
+}
+
+const phone = (file: string): string => withoutComments(read(`${APPS[0].java}/${file}.java`));
+
+describe("the microphone is on only while the screen says so", () => {
+  it("on the watch, where one place changes what Talk is doing", () => {
+    const watch = withoutComments(read(`${APPS[1].java}/WatchMainActivity.java`));
+    expect(watch.match(/(?<![\w.])talk = /g)).toHaveLength(2);
+    expect(watch).toContain("private Talk talk = Talk.IDLE;");
+    inOrder(method(watch, "private void talkIs(Talk next)"), "if (next != Talk.LISTENING) voice.stop();", "talk = next;");
+    expect(method(watch, "protected void onStop()")).toContain("talkIs(Talk.IDLE)");
+  });
+
+  it("on the phone, for a recorded message", () => {
+    const talk = phone("TalkScreen");
+    inOrder(
+      method(talk, "private void to(State next, String said)"),
+      "if (state == State.LISTENING && next != State.LISTENING) activity.cancelVoiceNow();",
+      "state = next;",
+    );
+  });
+
+  it("on the phone, for a live conversation that is stopped before it has begun", () => {
+    const client = phone("OpusVoiceStreamClient");
+    // The end and the start meet at one lock, so that neither can slip past the other.
+    const start = method(client, "boolean startMicrophoneCapture()");
+    inOrder(start, "synchronized (audioLock)", "if (ended || !active.get()", ".startRecording()");
+    inOrder(method(client, "void stop()"), "ended = true;", "stopMicrophoneCapture();");
+    inOrder(method(client, "boolean connect("), "if (ended) return false;");
+    // Leaving the screen reaches the connection from the moment it is asked for.
+    const begin = method(phone("OpusStreamCoordinator"), "static void startStream(");
+    inOrder(begin, "activity.stopOpusVoiceStream();", "activity.opusStreamClient = talk.client;", ".start();");
+    inOrder(method(phone("MainActivity"), "void stopOpusVoiceStream()"), "opusStreamClient = null;", "client.stop();");
+    expect(method(phone("TalkScreen"), "public void hidden()")).toContain("activity.stopOpusVoiceStream();");
+  });
+
+  it("and a live conversation can be ended in each of its states", () => {
+    const talk = phone("TalkScreen");
+    const states: string[] = method(talk, "enum State").match(/\b[A-Z][A-Z_]+\b/g) ?? [];
+    const live = states.filter((state) => state.startsWith("LIVE_"));
+    expect(live.length).toBeGreaterThan(4);
+    // The range from the first to the last of them holds all of them and nothing else.
+    expect(states.slice(states.indexOf(live[0] ?? ""))).toEqual(live);
+    expect(talk).toContain(`EnumSet.range(State.${live[0]}, State.${live.at(-1)})`);
+    expect(talk).toContain("end.setVisibility(LIVE.contains(state) ? View.VISIBLE : View.GONE);");
+    expect(method(talk, "private void talkLive()")).not.toMatch(/State\.(?:SENDING|THINKING)/);
+  });
+});
+
+describe("what a person has written is not lost", () => {
+  it("when the PC cannot take it now: every way out of Talk is an answer or the list for the PC", () => {
+    const ask = method(phone("TalkScreen"), "private void askInWriting(String text)");
+    const ways = ask.replaceAll("if (!activity.alive()) return;", "").split("return;");
+    expect(ways.length).toBeGreaterThan(4);
+    for (const way of ways.slice(0, -1)) {
+      expect(way).toMatch(/replied\(reply|activity\.enqueueNativeOutbox\(text\)|leaveForPc\(text\)/);
+    }
+    expect(ways.at(-1)).toContain("State.REPLIED");
+    expect(method(phone("TalkScreen"), "private void leaveForPc(")).toContain("activity.enqueueNativeOutbox(text);");
+    // The PC itself takes eight seconds to say that the answer comes later. Hung up on before
+    // that, it would get the same words twice.
+    const [, waits, hangsUp] = /"waitForReplyMs", ([\d_]+)\), ([\d_]+)\)/.exec(ask) ?? [];
+    expect(Number(hangsUp?.replaceAll("_", ""))).toBeGreaterThan(Number(waits?.replaceAll("_", "")));
+  });
+
+  it("when the watch could not send it", () => {
+    const watch = withoutComments(read(`${APPS[1].java}/WatchMainActivity.java`));
+    expect(method(watch, "private void showWrite(")).toContain("draft");
+    expect(method(watch, "private void sent(")).toContain('draft = "";');
+  });
+
+  it("when the phone is turned, or the same screen is asked for again", () => {
+    const fold = method(phone("Ui"), "static final class Fold");
+    expect(fold).toContain("setId(title);");
+    inOrder(fold, "onSaveInstanceState()", "putBoolean(OPEN, isOpen())", "onRestoreInstanceState(", "getBoolean(OPEN)");
+    const main = phone("MainActivity");
+    for (const [ask, screen] of [["showNativePtt", "TalkScreen"], ["showOfflineChat", "OfflineChatScreen"]]) {
+      inOrder(method(main, `void ${ask}(String words)`), `top instanceof ${screen}`, ".add(words)", `else open(new ${screen}(`);
+    }
+  });
+});
+
+describe("the phone's screens hold when things happen around them", () => {
+  it("listens to the network only once there is a screen to tell", () => {
+    const create = method(phone("MainActivity"), "protected void onCreate(");
+    inOrder(create, "root = ", "screens = new ScreenStack(", "registerPresenceMonitors();");
+    expect(create.match(/registerPresenceMonitors\(\)/g)).toHaveLength(1);
+  });
+
+  it("does not open her page again and again by itself when it is the page that fails", () => {
+    const problem = phone("ProblemScreen");
+    expect(problem.match(/showStationThatAnswers\(\)/g)).toHaveLength(1);
+    expect(problem).toMatch(/if \(there && onTop && \(byHand \|\| !waits\)\) \{\s*activity\.showStationThatAnswers\(\);/);
+    // The network that comes back is not put off by the answer to a question asked before it.
+    expect(problem).toContain("if (onTop && !due) knockIn(AGAIN_MS);");
+    // A PC that was away in between is waited for as before.
+    expect(problem).toMatch(/if \(!there && waits\) \{\s*waits = false;/);
+    expect(method(phone("MainActivity"), "private void showProblem(")).toContain("boolean waits = pcAnswered && !held;");
+  });
+
+  it("never takes the apps out from under the list that shows them", () => {
+    const picker = phone("AppPickerScreen");
+    expect(picker).not.toContain("apps = null");
+    // The field and the one place that fills it, which tells the list at once.
+    expect(picker.match(/(?<![\w.])apps = /g)).toHaveLength(2);
+    expect(picker).toMatch(/apps = sorted;\s*rows\.notifyDataSetChanged\(\);/);
+  });
+
+  it("brings the chosen apps back after 'every app'", () => {
+    const every = method(phone("AppPickerScreen"), "static void hearEvery(");
+    inOrder(every, "if (every)", "KEY_CHOSEN_BEFORE", "else", "read(activity, KEY_CHOSEN_BEFORE)", "chosen.add(NONE)");
+    // Kept for this page alone: what is forwarded is decided by the two lists as before.
+    expect(phone("AstraNotificationListenerService")).not.toMatch(/chosen_before/i);
+  });
+});
+
+describe("the home screen widget", () => {
+  const layout = read("phone-app/res/layout/astra_status_widget.xml");
+  const provider = withoutComments(read(`${APPS[0].java}/AstraStatusWidgetProvider.java`));
+  const dp = (text: string, name: string): number => Number(new RegExp(`android:${name}="(\\d+)dp"`).exec(text)?.[1]);
+
+  it("gives its buttons 48 dp before the words get anything", () => {
+    const [above = "", buttons = ""] = layout.split(/(?=<LinearLayout[^>]*android:layout_height="48dp")/);
+    expect(buttons).toContain("@+id/widget_btn_open");
+    expect(buttons).toContain("@+id/widget_btn_talk");
+    expect(buttons.match(/<TextView[^>]*android:layout_height="match_parent"/g)).toHaveLength(2);
+    expect(buttons.match(/android:autoSizeTextType="uniform"/g)).toHaveLength(2);
+    expect(above).toMatch(/<LinearLayout[^>]*android:layout_height="0dp"\s*android:layout_weight="1"/);
+    expect(above).not.toContain("<Button");
+  });
+
+  it("knows how much of its height the words have", () => {
+    const root = /<LinearLayout[\s\S]*?>/.exec(layout)?.[0] ?? "";
+    const gap = dp(layout.slice(layout.indexOf('android:layout_height="48dp"')), "layout_marginTop");
+    const sum = /ABOVE_AND_BELOW = ([^;]+);/.exec(provider)?.[1]?.split("+").map((part) => Number.parseFloat(part)) ?? [];
+    expect(sum).toEqual([dp(root, "paddingTop"), gap, 48, dp(root, "paddingBottom")]);
+    expect(provider).toContain("public void onAppWidgetOptionsChanged(");
+    // In dp: the phone's large type is counted in already, and must not be counted twice.
+    expect(provider.match(/setTextViewTextSize\(/g)).toHaveLength(2);
+    expect(provider.match(/setTextViewTextSize\([^)]*TypedValue\.COMPLEX_UNIT_DIP/g)).toHaveLength(2);
+  });
+});
+
 describe("questions that decide something", () => {
   it("take no touch that comes through another app's window, on the phone and on the watch", () => {
     const ui = read(`${APPS[0].java}/Ui.java`);

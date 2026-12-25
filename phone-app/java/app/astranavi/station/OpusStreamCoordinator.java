@@ -33,97 +33,112 @@ final class OpusStreamCoordinator {
 
     private OpusStreamCoordinator() {}
 
+    /**
+     * The connection is the app's current one from this moment on, so that stopping it also ends
+     * one that is still being made.
+     */
     static void startStream(MainActivity activity, Watcher watcher) {
-        SharedPreferences prefs = activity.prefs;
-        Thread t = new Thread(() -> connect(activity, prefs, watcher), "astra-opus-connect");
+        Conversation talk = new Conversation(activity, watcher);
+        activity.stopOpusVoiceStream();
+        activity.opusStreamClient = talk.client;
+        Thread t = new Thread(talk::connect, "astra-opus-connect");
         t.setDaemon(true);
         t.start();
     }
 
-    private static void connect(MainActivity activity, SharedPreferences prefs, Watcher watcher) {
-        String at = prefs.getString(MainActivity.KEY_ADDRESS, null);
-        String fp = prefs.getString(MainActivity.KEY_FINGERPRINT, null);
-        String bearer = TokenVault.getToken(prefs, MainActivity.KEY_ALERT_TOKEN);
-        String session = TokenVault.getToken(prefs, MainActivity.KEY_SESSION_TOKEN);
-        if (at == null || fp == null || bearer == null || bearer.isEmpty()) {
-            say(activity, watcher, Stage.NOT_PAIRED);
-            return;
+    private static final class Conversation implements OpusVoiceStreamClient.Listener {
+        private final MainActivity activity;
+        private final Watcher watcher;
+        final OpusVoiceStreamClient client;
+
+        Conversation(MainActivity activity, Watcher watcher) {
+            this.activity = activity;
+            this.watcher = watcher;
+            this.client = new OpusVoiceStreamClient(activity, this);
         }
-        OpusVoiceStreamClient.Capabilities caps =
-                OpusVoiceStreamClient.probeCapabilities(at, fp, bearer, session);
-        if (!caps.reachable) {
-            say(activity, watcher, Stage.UNREACHABLE);
-            return;
+
+        void connect() {
+            SharedPreferences prefs = activity.prefs;
+            String at = prefs.getString(MainActivity.KEY_ADDRESS, null);
+            String fp = prefs.getString(MainActivity.KEY_FINGERPRINT, null);
+            String bearer = TokenVault.getToken(prefs, MainActivity.KEY_ALERT_TOKEN);
+            String session = TokenVault.getToken(prefs, MainActivity.KEY_SESSION_TOKEN);
+            if (at == null || fp == null || bearer == null || bearer.isEmpty()) {
+                over(Stage.NOT_PAIRED);
+                return;
+            }
+            OpusVoiceStreamClient.Capabilities caps =
+                    OpusVoiceStreamClient.probeCapabilities(at, fp, bearer, session);
+            if (!caps.reachable) {
+                over(Stage.UNREACHABLE);
+                return;
+            }
+            if (!caps.supportsOpusWss) {
+                Log.i(
+                        "AstraOpusVoice",
+                        "Station lacks opus-wss-v1 (proto="
+                                + caps.protocolVersion
+                                + "), falling back to HTTP /api/companion/ptt");
+                over(Stage.NOT_OFFERED);
+                return;
+            }
+            client.connect(at, fp, bearer, session, true);
         }
-        if (!caps.supportsOpusWss) {
-            Log.i(
-                    "AstraOpusVoice",
-                    "Station lacks opus-wss-v1 (proto="
-                            + caps.protocolVersion
-                            + "), falling back to HTTP /api/companion/ptt");
-            say(activity, watcher, Stage.NOT_OFFERED);
-            return;
+
+        /** One that was stopped or followed by another has nothing to say any more. */
+        private void say(Stage stage) {
+            activity.root.post(
+                    () -> {
+                        if (!activity.alive() || activity.opusStreamClient != client) return;
+                        watcher.stream(stage);
+                    });
         }
-        OpusVoiceStreamClient client =
-                new OpusVoiceStreamClient(
-                        activity,
-                        new OpusVoiceStreamClient.Listener() {
-                            @Override
-                            public void onConnected(String codec, int sampleRate) {
-                                say(activity, watcher, Stage.LISTENING);
-                            }
 
-                            @Override
-                            public void onLaneChanged(String lane, String reason) {}
+        private void over(Stage stage) {
+            activity.root.post(
+                    () -> {
+                        if (activity.opusStreamClient != client) return;
+                        activity.stopOpusVoiceStream();
+                        if (activity.alive()) watcher.stream(stage);
+                    });
+        }
 
-                            @Override
-                            public void onAudioReplyChunk(int decodedBytes, int frameCount) {
-                                if (frameCount == 1) say(activity, watcher, Stage.SPEAKING);
-                            }
+        @Override
+        public void onConnected(String codec, int sampleRate) {
+            say(Stage.LISTENING);
+        }
 
-                            @Override
-                            public void onInterrupted() {
-                                say(activity, watcher, Stage.INTERRUPTED);
-                            }
+        @Override
+        public void onLaneChanged(String lane, String reason) {}
 
-                            @Override
-                            public void onTurnComplete(String mood) {
-                                say(activity, watcher, Stage.DONE);
-                            }
+        @Override
+        public void onAudioReplyChunk(int decodedBytes, int frameCount) {
+            if (frameCount == 1) say(Stage.SPEAKING);
+        }
 
-                            @Override
-                            public void onFallbackToHttpPtt(String reason) {
-                                ended(activity, watcher, Stage.NOT_OFFERED);
-                            }
+        @Override
+        public void onInterrupted() {
+            say(Stage.INTERRUPTED);
+        }
 
-                            @Override
-                            public void onClosed(int code, String closeKind) {
-                                ended(activity, watcher, Stage.CLOSED);
-                            }
+        @Override
+        public void onTurnComplete(String mood) {
+            say(Stage.DONE);
+        }
 
-                            @Override
-                            public void onError(String reason) {
-                                ended(activity, watcher, Stage.UNREACHABLE);
-                            }
-                        });
-        activity.opusStreamClient = client;
-        boolean ok = client.connect(at, fp, bearer, session, true);
-        if (!ok && activity.opusStreamClient == client) activity.opusStreamClient = null;
-    }
+        @Override
+        public void onFallbackToHttpPtt(String reason) {
+            over(Stage.NOT_OFFERED);
+        }
 
-    private static void say(MainActivity activity, Watcher watcher, Stage stage) {
-        activity.root.post(
-                () -> {
-                    if (activity.alive()) watcher.stream(stage);
-                });
-    }
+        @Override
+        public void onClosed(int code, String closeKind) {
+            over(Stage.CLOSED);
+        }
 
-    private static void ended(MainActivity activity, Watcher watcher, Stage stage) {
-        activity.root.post(
-                () -> {
-                    if (!activity.alive()) return;
-                    activity.opusStreamClient = null;
-                    watcher.stream(stage);
-                });
+        @Override
+        public void onError(String reason) {
+            over(Stage.UNREACHABLE);
+        }
     }
 }

@@ -26,6 +26,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.security.keystore.KeyGenParameterSpec;
@@ -132,6 +133,8 @@ public final class MainActivity extends Activity {
     private static final long OPENING_MS = 15_000L;
     /** The same for a PC that has just answered: then it is only the way to it that is slow. */
     private static final long OPENING_SLOWLY_MS = 60_000L;
+    /** Her page has held when it has been up for this long. */
+    private static final long HELD_MS = 60_000L;
 
     /** Where the key that seals the sign-in key lives: in the phone's own keystore, never in a file. */
     private static final String KEYSTORE = "AndroidKeyStore";
@@ -163,7 +166,9 @@ public final class MainActivity extends Activity {
     /** Takes her page away again when it has not begun to open in time. */
     private final Runnable tooSlow = this::openingFailed;
     private boolean opening;
-    private long patience = OPENING_MS;
+    /** The PC had just answered when her page was last opened. */
+    private boolean pcAnswered;
+    private long openedAt;
     /** The phone's fingerprint or face check, while it is up, so it can be taken down. */
     private CancellationSignal checking;
     /** Ends the check that is up as not passed, telling whoever asked for it; null when none is up. */
@@ -212,7 +217,6 @@ public final class MainActivity extends Activity {
         }
         // A guest mode or a list of people kept on the phone would bind nobody: her PC never hears of it.
         prefs.edit().remove("household_guest_mode_enabled").remove("household_members_v1").apply();
-        registerPresenceMonitors();
         // Her words and the sign-in screen stay out of screenshots, screen recordings and
         // the picture of this app in the list of recent ones.
         if (!prefs.getBoolean(KEY_ALLOW_CAPTURE_DEBUG, false)) {
@@ -228,6 +232,8 @@ public final class MainActivity extends Activity {
         root.addView(own, everywhere());
         screens = new ScreenStack(this, own, this::stackChanged);
         screens.onBack = this::goBack;
+        // Android may answer this at once, on a thread of its own, and the answer goes to a screen.
+        registerPresenceMonitors();
         paintBars();
         noteVoiceIntent(getIntent());
         noteHandoffIntent(getIntent());
@@ -848,11 +854,21 @@ public final class MainActivity extends Activity {
     // ---------------------------------------------------------------- her page
 
     void showStation() {
+        openStation(false);
+    }
+
+    /** Opens her page once the PC has been heard from. */
+    void showStationThatAnswers() {
+        openStation(true);
+    }
+
+    private void openStation(boolean answered) {
         final String at = address();
         if (at == null) {
             showSetup();
             return;
         }
+        pcAnswered = answered;
         dropWeb();
         final String origin = "https://" + at;
         web = new WebView(this);
@@ -1020,18 +1036,11 @@ public final class MainActivity extends Activity {
         } else {
             setupScreen().connecting(at);
         }
-        root.postDelayed(tooSlow, patience);
-        patience = OPENING_MS;
+        root.postDelayed(tooSlow, answered ? OPENING_SLOWLY_MS : OPENING_MS);
         attachPttOverlayIfVisible();
         String code = pendingCode;
         pendingCode = null;
         web.loadUrl(origin + "/" + (code == null ? "" : "#pair=" + code));
-    }
-
-    /** Opens her page once the PC has been heard from. */
-    void showStationThatAnswers() {
-        patience = OPENING_SLOWLY_MS;
-        showStation();
     }
 
     /** Her page has something to show: whatever waited over it goes. */
@@ -1039,6 +1048,7 @@ public final class MainActivity extends Activity {
         root.removeCallbacks(tooSlow);
         if (!opening) return;
         opening = false;
+        openedAt = SystemClock.elapsedRealtime();
         web.clearHistory();
         if (screens.top() instanceof OpeningScreen) screens.clear();
         else stackChanged();
@@ -2666,8 +2676,12 @@ public final class MainActivity extends Activity {
 
     /** Her page goes. What the person has open meanwhile stays open, unless a stranger answered. */
     private void showProblem(String at, boolean stranger) {
+        // A PC that answers and a page that does not hold: opened again by itself, that would go
+        // round and round. It takes the person now, or a PC that has been away in between.
+        boolean held = !opening && SystemClock.elapsedRealtime() - openedAt >= HELD_MS;
+        boolean waits = pcAnswered && !held;
         dropWeb();
-        ProblemScreen problem = new ProblemScreen(this, at, stranger);
+        ProblemScreen problem = new ProblemScreen(this, at, stranger, waits);
         ScreenStack.Screen top = screens.top();
         boolean inUse = top != null && !(top instanceof OpeningScreen) && !(top instanceof ProblemScreen);
         if (inUse && !stranger) screens.base(problem);
@@ -2675,13 +2689,17 @@ public final class MainActivity extends Activity {
     }
 
     /** A chat with the small model on this phone, or a place to leave messages for the PC. */
-    void showOfflineChat(final String autoPrompt) {
+    void showOfflineChat(String words) {
         CompanionStateStore.refreshOfflineCache(this);
-        open(new OfflineChatScreen(this, autoPrompt));
+        ScreenStack.Screen top = screens.top();
+        if (top instanceof OfflineChatScreen) ((OfflineChatScreen) top).add(words);
+        else open(new OfflineChatScreen(this, words));
     }
 
-    void showNativePtt(final String prefillPrompt) {
-        open(new TalkScreen(this, prefillPrompt));
+    void showNativePtt(String words) {
+        ScreenStack.Screen top = screens.top();
+        if (top instanceof TalkScreen) ((TalkScreen) top).add(words);
+        else open(new TalkScreen(this, words));
     }
 
     void showCompanionSettings() {
@@ -2723,14 +2741,9 @@ public final class MainActivity extends Activity {
     }
 
     void stopOpusVoiceStream() {
-        final OpusVoiceStreamClient client = opusStreamClient;
+        OpusVoiceStreamClient client = opusStreamClient;
         opusStreamClient = null;
-        if (client != null) {
-            client.stopMicrophoneCapture();
-            Thread t = new Thread(client::close, "astra-opus-teardown");
-            t.setDaemon(true);
-            t.start();
-        }
+        if (client != null) client.stop();
     }
 
     private void applyPttStateFromBridge(String rawState) {

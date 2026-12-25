@@ -295,7 +295,7 @@ public final class AlertPollerService extends JobService {
                             builder.setContentText(bodyWithNotice)
                                     .setStyle(new Notification.BigTextStyle().bigText(bodyWithNotice));
                         } else {
-                            Notices.addAnswers(this, builder, proposalId, true, notifyId, pi);
+                            Notices.addLook(this, builder, pi);
                         }
                     } else if (!approvalId.isEmpty() && approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
                         if (pcOnly) {
@@ -305,7 +305,7 @@ public final class AlertPollerService extends JobService {
                             builder.setContentText(bodyWithNotice)
                                     .setStyle(new Notification.BigTextStyle().bigText(bodyWithNotice));
                         } else {
-                            Notices.addAnswers(this, builder, approvalId, false, notifyId, pi);
+                            Notices.addAnswers(this, builder, approvalId, notifyId, pi);
                         }
                     }
                     nm.notify(notifyId, builder.build());
@@ -391,8 +391,8 @@ public final class AlertPollerService extends JobService {
     /**
      * Posts a dedicated Android notification when a Phase 2 hybrid mission recovery proposal is
      * pending in GET /api/companion/state (either full recoveryProposals with X-Session or the
-     * Bearer-only non-secret pendingRecoverySummary). Omits remote Approve actions for pcOnly
-     * proposals and displays "Approve on PC only".
+     * Bearer-only non-secret pendingRecoverySummary). It leads to the question and does not answer
+     * it; one that belongs to the PC says so.
      */
     private void maybeNotifyHybridRecovery(SharedPreferences prefs, JSONObject stateJson) {
         NotificationManager nm = getSystemService(NotificationManager.class);
@@ -465,7 +465,8 @@ public final class AlertPollerService extends JobService {
                         .setAutoCancel(true);
 
         if (!pcOnly) {
-            Notices.addAnswers(this, builder, proposalId, true, RECOVERY_NOTIFY_ID, openPi);
+            // The poll is told the title of the other way and not its command: that is on her page.
+            Notices.addLook(this, builder, openPi);
         }
 
         nm.notify(RECOVERY_NOTIFY_ID, builder.build());

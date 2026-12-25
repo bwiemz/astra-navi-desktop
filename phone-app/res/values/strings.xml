@@ -59,6 +59,8 @@
     <string name="unreachable_check">What you can check</string>
     <string name="unreachable_words">The PC at %1$s has to be on, with Astra running and “Use her on my phone” switched on in her Settings. At home, the phone has to be on the same Wi-Fi.</string>
     <string name="unreachable_still">Still no answer from your PC.</string>
+    <string name="page_closed_title">Her page did not open</string>
+    <string name="page_closed_line">Your PC answers, but this phone could not show her page. Closing other apps may help.</string>
     <string name="try_again">Try again</string>
     <string name="start_over">Pair again</string>
     <string name="unpair">Unpair this phone</string>
@@ -122,6 +124,7 @@
     <string name="ptt_no_microphone">Astra needs the microphone to hear you. You can allow it in the phone’s settings.</string>
     <string name="ptt_too_short">That was very short. Hold the button while you speak.</string>
     <string name="ptt_sign_in">Open her page and sign in once, then talk to her here.</string>
+    <string name="ptt_sign_in_written">Open her page and sign in once. What you wrote goes to her then.</string>
     <string name="ptt_not_paired">Pair this phone with your PC first.</string>
     <string name="ptt_unreachable">Your PC does not answer.</string>
     <string name="ptt_heard_you">I heard you. The answer comes on your PC.</string>

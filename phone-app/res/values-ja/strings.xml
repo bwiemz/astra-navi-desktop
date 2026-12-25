@@ -59,6 +59,8 @@
     <string name="unreachable_check">確認できること</string>
     <string name="unreachable_words">%1$s の PC の電源が入っていて Astra が動いていること、「設定」で「スマホで使う」がオンになっていることを確認してください。自宅では同じ Wi-Fi につないでください。</string>
     <string name="unreachable_still">まだ PC から応答がありません。</string>
+    <string name="page_closed_title">Astra のページを開けませんでした</string>
+    <string name="page_closed_line">PC は応答していますが、このスマートフォンで Astra のページを表示できませんでした。ほかのアプリを閉じると開けることがあります。</string>
     <string name="try_again">もう一度試す</string>
     <string name="start_over">もう一度ペア設定する</string>
     <string name="unpair">このスマートフォンのペアを解除</string>
@@ -122,6 +124,7 @@
     <string name="ptt_no_microphone">声を聞くにはマイクの許可が必要です。スマートフォンの設定で許可できます。</string>
     <string name="ptt_too_short">短すぎました。話している間、ボタンを押し続けてください。</string>
     <string name="ptt_sign_in">Astra のページで一度サインインすると、ここで話せます。</string>
+    <string name="ptt_sign_in_written">Astra のページで一度サインインしてください。書いた内容はそのときに届きます。</string>
     <string name="ptt_not_paired">先に PC とペア設定をしてください。</string>
     <string name="ptt_unreachable">PC から応答がありません。</string>
     <string name="ptt_heard_you">聞こえました。返事は PC に届きます。</string>
