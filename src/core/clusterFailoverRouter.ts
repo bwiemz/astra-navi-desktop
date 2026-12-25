@@ -351,7 +351,6 @@ export async function runModelRouterClusterTurn(deps: {
   }
 
   const targetModel = request.modelId?.trim() || peer.modelId?.trim() || "auto";
-  let peerWasAsked = false;
   let negotiatedGroup: string | null = null;
   let serverCertSha256: string | null = null;
   let usedLocalProvider: ProviderKind | null = null;
@@ -372,7 +371,6 @@ export async function runModelRouterClusterTurn(deps: {
     prompt: promptText,
     localModelTier: request.localModelTier ?? "9b",
     clusterStream: async (cb) => {
-      peerWasAsked = true;
       const mergedController = new AbortController();
       const abortMerged = (): void => mergedController.abort();
       cb.signal.addEventListener("abort", abortMerged, { once: true });
@@ -494,7 +492,7 @@ export async function runModelRouterClusterTurn(deps: {
           );
         }
       }
-      ledger.answering("local", { peerDropped: peerWasAsked });
+      ledger.answering("local");
       const fallbackTools =
         request.providerTools && !request.turnLedger
           ? ledger.guard(request.providerTools)
