@@ -230,7 +230,7 @@ export class CopyMerger {
   /** The files of the owner's in the folder that he has changed or added and not committed. */
   async ownChanges(entry: MissionWorktreeInfo): Promise<string[]> {
     const { settings } = await this.records.open(entry);
-    return (await this.statusOf(entry, settings)).map((line) => line.slice("XY ".length));
+    return await this.statusOf(entry, settings);
   }
 
   /** For a call on the owner's files: in this very folder, whatever `core.worktree` says. */
