@@ -19,7 +19,7 @@ import {
 } from "../../core/embedder.ts";
 import type { EncryptedStore } from "../../core/encryptedStore.ts";
 import type { LocalEngine } from "../../core/engine.ts";
-import type { GameWatch } from "../../core/gameWatch.ts";
+import { isGameOnOrStarting, type GameWatch } from "../../core/gameWatch.ts";
 import { downloadHelperModel } from "../../core/helperModelDownload.ts";
 import {
   aboutSize,
@@ -294,7 +294,7 @@ export function createCloudCascadeHandlers(
   ];
 
   function gameRunning(): boolean {
-    return (deps.getGameWatch()?.current()?.game ?? null) !== null;
+    return isGameOnOrStarting(deps.getGameWatch());
   }
 
   function serverBrainFile(cfg: Config): string | null {

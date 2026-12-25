@@ -190,6 +190,36 @@ describe("what she tells by herself before he has turned to her", () => {
   });
 });
 
+describe("a sign of a message as a protected game starts", () => {
+  it("gets no brain ready from the moment the game is known, and does again once it is gone", async () => {
+    const { daemon, engine } = await start();
+    vi.spyOn(engine, "answersWithOwnModel").mockReturnValue(true);
+    vi.spyOn(engine, "isLocalModelLoadingOrLoaded").mockReturnValue(true);
+    const warm = vi.spyOn(engine, "warm").mockResolvedValue(true);
+    const games = daemon.getGameWatch();
+    if (!games) throw new Error("Expected the daemon's game watch");
+    const clock = performance.now.bind(performance);
+    let later = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => clock() + later);
+    const sign = async (): Promise<void> => {
+      later += 60_000;
+      daemon.getBrainWarmUp().soon();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    };
+    const game = { name: "cs2", pid: 4242, source: "injected_hook" } as const;
+
+    games.handleOsProcessEvent({ kind: "spawn", ...game });
+    // The card has not been asked yet, so it is not the game being played.
+    expect(games.current()).toBeNull();
+    await sign();
+    expect(warm).not.toHaveBeenCalled();
+
+    games.handleOsProcessEvent({ kind: "exit", ...game });
+    await sign();
+    expect(warm).toHaveBeenCalledTimes(1);
+  });
+});
+
 /** A conversation as she has it: one line a side. */
 function lines(history: readonly ChatHistoryItem[]): string[] {
   return history.map((item) =>
