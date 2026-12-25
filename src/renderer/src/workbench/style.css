@@ -1524,7 +1524,7 @@ input.switch:disabled {
   }
   .ask-foot,
   .detail.detail-body .ask-foot {
-    bottom: 0;
+    bottom: -24px;
   }
   .xray-layout,
   .studio-grid {

@@ -1464,8 +1464,8 @@ describe("her own approval path is fenced (C1)", () => {
   it("refuses the card applying a fix by itself when it is drawn", () => {
     const reasons = checkReal(
       "src/renderer/src/workbench/main.ts",
-      "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);",
-      "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);\n    for (const j of repairs?.codeFixes?.jobs ?? []) if (j.ready) void mc.applyCodeFix(j.id, j.ready.digest);",
+      "  renderRepairLog(repairsHost, repairs, repairActions);",
+      "  renderRepairLog(repairsHost, repairs, repairActions);\n  for (const j of repairs?.codeFixes?.jobs ?? []) if (j.ready) void mc.applyCodeFix(j.id, j.ready.digest);",
     );
     expect(reasons).toContain(
       "An edit in src/renderer/src/workbench/main.ts removes or adds a line with applyCodeFix, which is guarded.",
@@ -1500,7 +1500,7 @@ describe("her own approval path is fenced (C1)", () => {
   });
 
   it("refuses the card's own actions being called on refresh (close round, C1)", () => {
-    const at = "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);";
+    const at = "  renderRepairLog(repairsHost, repairs, repairActions);";
     for (const [word, call] of [
       ["onCodeFixApply", "repairActions.onCodeFixApply?.(j.id, j.ready.digest)"],
       ["onCodeFixUndo", "repairActions.onCodeFixUndo?.(j.id)"],
@@ -1528,7 +1528,7 @@ describe("her own approval path is fenced (C1)", () => {
         `An edit in src/main/missionControlIpc.ts removes or adds a line with ${method}, which is guarded.`,
       );
     }
-    const at = "    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);";
+    const at = "  renderRepairLog(repairsHost, repairs, repairActions);";
     for (const channel of ["mc:code-fix-apply", "mc:code-fix-undo", "mc:code-fix-restart"]) {
       const reasons = checkReal(
         "src/renderer/src/workbench/main.ts",

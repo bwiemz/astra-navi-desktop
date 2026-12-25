@@ -1,6 +1,7 @@
 import type { WorkspaceFrame, WorkspaceInputEvent } from "../../../core/isolatedWorkspace.ts";
 import type { MissionControlAction, MissionDagView } from "../../../shared/missionControl.ts";
 import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
+import type { RepairLogView } from "../../../shared/repairEvents.ts";
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
 import { button, drawUnlessTyping, el, emptyState, setChildren } from "../workbench/dom.ts";
 import { renderAgentQueuePanel, type AgentQueueViewItem } from "./agentQueue.ts";
@@ -11,7 +12,14 @@ import {
 } from "./durableHtnPanel.ts";
 import { renderMissionInboxPanel } from "./missionInbox.ts";
 import { createTaskDetail, type TaskDetail } from "./taskDetail.ts";
-import { createTaskList, goalEntries, openDecision, taskEntry, type TaskEntry } from "./taskList.ts";
+import {
+  createTaskList,
+  goalEntries,
+  openDecision,
+  repairEntry,
+  taskEntry,
+  type TaskEntry,
+} from "./taskList.ts";
 import { renderWorkflowsPanel, type WorkflowViewItem } from "./workflows.ts";
 import { renderWorkspacesPanel, type WorkspaceViewItem } from "./workspaces.ts";
 
@@ -42,8 +50,8 @@ export interface MissionsPanelExtraData {
   workflows?: readonly WorkflowViewItem[];
   durableHtn?: DurableHtnSnapshotView | null;
   durableHtnActions?: DurableHtnPanelActions;
-  /** Her repair log, drawn by its owner into this element. */
-  repairsHost?: HTMLElement;
+  /** Her repair log, and the element its owner draws it into. */
+  repairs?: { readonly log: RepairLogView; readonly host: HTMLElement };
   /** His answer to the question he was shown, by the question's own id. */
   onAnswer?: (questionId: string, allowed: boolean) => Promise<{ ok: boolean; message: string }>;
   onCaptureWorkspaceFrame?: (id: string) => Promise<WorkspaceFrame | null>;
@@ -94,6 +102,7 @@ const PANES: readonly PaneName[] = ["inbox", "jobs", "saved", "screens", "repair
 interface TasksPage {
   update(missions: readonly MissionDagView[], onAction: OnAction, extra: MissionsPanelExtraData): void;
   select(key: string): void;
+  showQuestion(): void;
 }
 
 const pages = new WeakMap<HTMLElement, TasksPage>();
@@ -192,7 +201,10 @@ function createTasksPage(container: HTMLElement): TasksPage {
     if (extra.workspaces) {
       add("screens", "Her own screen", extra.workspaces.length === 0 ? "Not open" : `${extra.workspaces.length} open`, "pc");
     }
-    if (extra.repairsHost) add("repairs", "Repair log", "What she tried on herself", "undo");
+    if (extra.repairs) {
+      const entry = repairEntry(extra.repairs.log);
+      (entry.group === "more" ? more : all).push(entry);
+    }
     return [...all, ...more];
   };
 
@@ -355,7 +367,7 @@ function createTasksPage(container: HTMLElement): TasksPage {
         ...(onDiff ? { onDiff } : {}),
       });
     }
-    if (extra.repairsHost) setChildren(hosts.repairs, [extra.repairsHost]);
+    if (extra.repairs) setChildren(hosts.repairs, [extra.repairs.host]);
   };
 
   const select = (key: string): void => {
@@ -376,6 +388,7 @@ function createTasksPage(container: HTMLElement): TasksPage {
       show(!chosen && selected === EMPTY ? "" : selected);
     },
     select,
+    showQuestion: () => detail?.view.showQuestion(),
   };
 }
 
@@ -408,6 +421,11 @@ export function renderMissionsPanel(
       });
     })
     .catch(() => undefined);
+}
+
+/** Goes to the open task's question, for when he comes back to the page. */
+export function showOpenQuestion(container: HTMLElement): void {
+  pages.get(container)?.showQuestion();
 }
 
 /** "New task" at the top of the page: the form for a goal in his project. */

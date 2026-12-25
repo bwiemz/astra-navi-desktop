@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MissionDagView } from "../src/shared/missionControl.ts";
 import type { MissionInboxSnapshot } from "../src/shared/missionInbox.ts";
 import { SENT, UNDO, type QuestionFacts } from "../src/shared/questionFacts.ts";
+import type { RepairLogView } from "../src/shared/repairEvents.ts";
 import {
   buttonNamed,
   noteScrolls,
@@ -99,10 +100,17 @@ interface Entry {
 }
 interface ListModule {
   taskEntry(view: MissionDagView, now?: Date): Entry;
-  countQuestions(tasks: readonly MissionDagView[], goals: unknown, inbox: unknown): number;
+  countQuestions(
+    tasks: readonly MissionDagView[],
+    goals: unknown,
+    inbox: unknown,
+    repairs?: RepairLogView,
+  ): number;
+  repairEntry(repairs: RepairLogView): Entry;
   openDecision(inbox: unknown, tasks: readonly MissionDagView[]): { id: string } | null;
 }
 interface PageModule {
+  showOpenQuestion(host: HTMLElementLike): void;
   renderMissionsPanel(
     host: HTMLElementLike,
     tasks: readonly MissionDagView[],
@@ -158,6 +166,41 @@ describe("a task in the list", () => {
     expect(
       taskEntry(task("d", { state: "completed", finishedAt: "2026-12-02T08:00:00.000Z" }), now),
     ).toMatchObject({ group: "finished", sub: "Done, today" });
+  });
+
+  it("brings her repair log up while it needs him or something runs, and leaves it below otherwise", async () => {
+    const { repairEntry, countQuestions } = await rendererModule<ListModule>(
+      "mission-control/taskList.ts",
+    );
+    const log = (patch: Partial<RepairLogView> = {}): RepairLogView => ({
+      enabled: true,
+      safeMode: false,
+      jobs: [],
+      older: 0,
+      ...patch,
+    });
+    const fix = (state: string, off?: string): RepairLogView =>
+      log({
+        codeFixes: { canRestart: true, jobs: [{ state }], ...(off ? { off } : {}) },
+      } as unknown as RepairLogView);
+    expect(repairEntry(log()).group).toBe("more");
+    expect(repairEntry(fix("applied")).group).toBe("more");
+    expect(repairEntry(fix("working")).group).toBe("running");
+    expect(repairEntry(log({ jobs: [{ outcome: "running" }] } as unknown as RepairLogView)).group).toBe(
+      "running",
+    );
+    expect(repairEntry(log({ engineHold: { line: "Her brain's server did not start." } }))).toMatchObject({
+      group: "stopped",
+      sub: "Her brain's server did not start. Her built-in one stands in.",
+    });
+    expect(repairEntry(fix("ready"))).toMatchObject({
+      group: "waiting",
+      sub: "Needs your answer: a fix for her own code",
+    });
+    expect(countQuestions([], null, undefined, fix("ready"))).toBe(1);
+    // Where her code fixes do not run, the card has no button to answer one with.
+    expect(repairEntry(fix("ready", "Not on this PC.")).group).toBe("more");
+    expect(countQuestions([], null, undefined, fix("ready", "Not on this PC."))).toBe(0);
   });
 
   it("counts a question once, though the inbox and the task both carry it", async () => {
@@ -247,6 +290,11 @@ describe("the Tasks page", () => {
     await draw([asking("one"), asking("two")]);
     expect(shownTitle()).toBe("Task one");
     expect(seen, "nor does a question that comes while he reads").toHaveLength(1);
+
+    // Coming back to the page from another one shows it to him.
+    const { showOpenQuestion } = await rendererModule<PageModule>("mission-control/missions.ts");
+    showOpenQuestion(page.root);
+    expect(seen).toHaveLength(2);
   });
 
   it("offers one way to go on with a stopped task", async () => {

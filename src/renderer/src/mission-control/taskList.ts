@@ -1,6 +1,7 @@
 import type { MissionDagView } from "../../../shared/missionControl.ts";
 import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
 import { TASK_STATE_WORDS } from "../../../shared/plainWords.ts";
+import type { RepairLogView } from "../../../shared/repairEvents.ts";
 import type { DurableHtnSnapshotView, DurableMissionState } from "../../../shared/v83DurableHtnIpc.ts";
 import { button, dayWords, el, midSentence, setChildren } from "../workbench/dom.ts";
 import { icon, type IconName } from "../workbench/icons.ts";
@@ -121,6 +122,33 @@ export function goalEntries(goals: DurableHtnSnapshotView | null | undefined): T
   });
 }
 
+/** Code fixes of hers that wait for his OK. Where they do not run, there is no button to answer one. */
+const codeFixesReady = (repairs: RepairLogView | undefined): number =>
+  repairs?.codeFixes?.off === undefined
+    ? (repairs?.codeFixes?.jobs ?? []).filter((job) => job.state === "ready").length
+    : 0;
+
+/** Her repair log as a line: up among what waits or runs while something does, else at the end. */
+export function repairEntry(repairs: RepairLogView): TaskEntry {
+  const line = (group: TaskGroup, sub: string): TaskEntry => ({
+    key: "repairs",
+    group,
+    ...GOAL_LOOK[group],
+    ...(group === "more" ? { icon: "undo" } : {}),
+    title: "Repair log",
+    sub,
+  });
+  if (codeFixesReady(repairs) > 0) return line("waiting", "Needs your answer: a fix for her own code");
+  if (repairs.engineHold) {
+    return line("stopped", "Her brain's server did not start. Her built-in one stands in.");
+  }
+  if (repairs.jobs.some((job) => job.outcome === "running")) return line("running", "Repairing now");
+  if (repairs.codeFixes?.jobs.some((job) => job.state === "working")) {
+    return line("running", "Working on a fix for her own code");
+  }
+  return line("more", "What she tried on herself");
+}
+
 /** The inbox's own question, unless a task on this page already asks the same one. */
 export function openDecision(
   inbox: MissionInboxSnapshot | undefined,
@@ -137,11 +165,13 @@ export function countQuestions(
   tasks: readonly MissionDagView[],
   goals: DurableHtnSnapshotView | null | undefined,
   inbox: MissionInboxSnapshot | undefined,
+  repairs?: RepairLogView,
 ): number {
   return (
     tasks.filter((task) => task.pendingApprovalId !== null).length +
     (goals?.missions ?? []).filter((goal) => goal.state === "AWAITING_USER_APPROVAL").length +
-    (openDecision(inbox, tasks) ? 1 : 0)
+    (openDecision(inbox, tasks) ? 1 : 0) +
+    codeFixesReady(repairs)
   );
 }
 

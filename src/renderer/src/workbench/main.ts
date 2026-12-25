@@ -11,6 +11,7 @@ import {
   extractWorkflowDiffText,
   openNewTask,
   renderMissionsPanel,
+  showOpenQuestion,
 } from "../mission-control/missions.ts";
 import { renderRepairLog, type RepairLogActions } from "../mission-control/repairs.ts";
 import { countQuestions } from "../mission-control/taskList.ts";
@@ -230,6 +231,19 @@ const repairActions: RepairLogActions = {
   },
 };
 
+let repairsDrawn: string | undefined;
+/**
+ * The log is drawn from nothing each time, so only when it changed: a task that moves on must not
+ * take the button from under his pointer. `again` draws it all the same, its buttons fresh.
+ */
+function drawRepairLog(again = false): void {
+  const repairs = lastMc?.repairs;
+  const signature = JSON.stringify(repairs);
+  if (!again && signature === repairsDrawn) return;
+  repairsDrawn = signature;
+  renderRepairLog(repairsHost, repairs, repairActions);
+}
+
 async function refreshRepairLog(): Promise<void> {
   if (readingRepairs || refreshBtn.disabled) {
     repairsChanged = true;
@@ -239,8 +253,12 @@ async function refreshRepairLog(): Promise<void> {
   try {
     const mc = await window.workbench.missionControl.getSnapshot();
     const { repairs } = mc as MissionControlM4Snapshot;
-    if (lastMc) lastMc = { ...lastMc, repairs };
-    renderRepairLog(repairsHost, repairs, repairActions);
+    // Not read at all yet: the first read of the page draws the log with the rest.
+    if (!lastMc) return;
+    lastMc = { ...lastMc, repairs };
+    drawRepairLog(true);
+    drawQuestions();
+    if (activeTab === "missions") drawTasks();
   } catch {
     // The next change, or Refresh, reads it again.
   } finally {
@@ -299,8 +317,7 @@ function drawTasks(): void {
       agentQueue: lastMc.agentQueue,
       workspaces: lastMc.workspaces,
       workflows: lastMc.workflows,
-      // Without a repair log there is nothing to open.
-      ...(lastMc.repairs ? { repairsHost } : {}),
+      ...(lastMc.repairs ? { repairs: { log: lastMc.repairs, host: repairsHost } } : {}),
       onError: setStatus,
       onAnswer: async (questionId, allowed) => {
         const result = await bridge.everyday.answerQuestion(questionId, allowed);
@@ -357,13 +374,18 @@ function drawTasks(): void {
       },
     },
   );
-  renderRepairLog(repairsHost, lastMc.repairs, repairActions);
+  drawRepairLog();
 }
 
 /** The number beside "Tasks" counts questions and nothing else. */
 function drawQuestions(): void {
   if (!lastMc) return;
-  const count = countQuestions(lastMc.missions, lastDurableHtn, lastMc.missionInbox);
+  const count = countQuestions(
+    lastMc.missions,
+    lastDurableHtn,
+    lastMc.missionInbox,
+    lastMc.repairs,
+  );
   questionsEl.hidden = count === 0;
   questionsEl.textContent = String(count);
   questionsEl.setAttribute("aria-label", `${count} ${count === 1 ? "needs" : "need"} your answer`);
@@ -684,6 +706,7 @@ function selectTab(next: WorkbenchTab): void {
   for (const key of Object.keys(panelMap) as WorkbenchTab[]) panelMap[key].hidden = key !== next;
   avatarPanel?.setActive(next === "avatar");
   if (mainEl) mainEl.scrollTop = 0;
+  if (next === "missions") showOpenQuestion(panelMap.missions);
 }
 
 /** One Tab stop per list of pages; the arrow keys go from one to the next. */
