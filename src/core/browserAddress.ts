@@ -1,7 +1,11 @@
 import type { WindowDetail } from "./desktop.ts";
 import type { Control } from "./hands.ts";
 import { groupBoxesIntoLines } from "./ocr.ts";
-import { isBankPageWithoutDots, mayBeMisreadBankPage } from "./misreadAddress.ts";
+import {
+  isBankPageWithoutDots,
+  lacksFirstLetterOf,
+  mayBeMisreadBankPage,
+} from "./misreadAddress.ts";
 import type { CloseUp, SeenWord } from "./sight/types.ts";
 import { withoutBorder, type ScreenRect } from "./windowStacking.ts";
 
@@ -219,6 +223,14 @@ export function addressFromControls(
   ];
   const places = new Set(candidates.flatMap((field) => placeIn(field) ?? []));
   return places.size === 1 ? ([...places][0] ?? null) : null;
+}
+
+/**
+ * Whether `address`, taken from these controls, may only be typed and not gone to: the cursor is
+ * still in its field. A browser takes it out of there when it opens the page.
+ */
+export function mayBeTyped(address: string, controls: readonly Control[]): boolean {
+  return controls.some((control) => control.focused === true && placeIn(control) === address);
 }
 
 /** Where a browser window keeps its tabs, address and bookmarks. */
@@ -490,15 +502,18 @@ const ONE_LINE = 40;
  * The very first row may hold a tab's title instead: then the next one with an address is given as
  * well, or alone if that is sure to be the bar. Empty when no row has one: then its place is not
  * where it should be, or the reader made out no address. A bank's without its dots is given too.
- * `end` is where the bar ends that has a word in it, but no address: what stands below is the page's.
+ * `inBar` tells that the address was in a lower row than that, `tabs` what was seen to be a tab's
+ * title. `end` is where the bar ends that has a word in it, but no address: what stands below is the
+ * page's.
  */
 function addressesByPlace(
   words: readonly SeenWord[],
   toolbar: readonly ScreenRect[],
   win: Pick<WindowDetail, "x" | "width" | "dpiScale">,
-): { found: readonly string[]; end: number } {
+): { found: readonly string[]; inBar: boolean; tabs: readonly string[]; end: number } {
   const start = firstButtonsEnd(win);
   const lines = words.filter((word) => word.bottom - word.top <= ONE_LINE * (win.dpiScale ?? 1));
+  const tabs: string[] = [];
   let inFirstRow: string[] = [];
   let firstIsBar = false;
   let end = Infinity;
@@ -513,7 +528,10 @@ function addressesByPlace(
       const isWarned =
         i > 0 && end === Infinity && part.indexOf(first) - part.indexOf(from) <= WARNING_WORDS;
       if (likeness === 0 && !isWarned) continue;
-      if (row.some((word) => word.left > first.left && TAB_BUTTON_RE.test(word.text))) continue;
+      if (row.some((word) => word.left > first.left && TAB_BUTTON_RE.test(word.text))) {
+        if (i === 0) tabs.push(...addresses.map(({ text }) => text));
+        continue;
+      }
       // In the first row it may be a tab's title, and after the first address a piece of its path:
       // there it can be the name of a file.
       for (const { text } of addresses) {
@@ -531,11 +549,14 @@ function addressesByPlace(
       if (isBankPageWithoutDots(word.text)) found.push(word.text);
     }
     if (found.length === 0) continue;
-    if (i > 0) return { found: isSureBar && !firstIsBar ? found : [...inFirstRow, ...found], end };
+    if (i > 0) {
+      const all = isSureBar && !firstIsBar ? found : [...inFirstRow, ...found];
+      return { found: all, inBar: true, tabs, end };
+    }
     inFirstRow = found;
     firstIsBar = isSureBar;
   }
-  return { found: inFirstRow, end };
+  return { found: inFirstRow, inBar: false, tabs, end };
 }
 
 /**
@@ -573,9 +594,17 @@ export function judgeToolbar(
   isExcluded: Judge,
 ): ToolbarVerdict {
   const byPlace = isOwnToolbar ? reads.map((words) => addressesByPlace(words, address, win)) : [];
+  // A tab's title in one reading, which has the bar below it, is no address in another either.
+  const titles = byPlace.flatMap(({ inBar, tabs }) => (inBar ? tabs : []));
+  const told = byPlace.map(({ found, inBar }) =>
+    inBar ? found : found.filter((one) => !titles.includes(one)),
+  );
+  const whole = told.map((found) =>
+    found.filter((one) => !told.flat().some((other) => lacksFirstLetterOf(one, other))),
+  );
   // Letters are seldom misread into a bank's name, so one reading of it is enough.
-  if (byPlace.some(({ found }) => found.some(isExcluded))) return "excluded";
-  const surest = byPlace.find(({ found }) => found.length > 0)?.found;
+  if (whole.some((found) => found.some(isExcluded))) return "excluded";
+  const surest = whole.find((found) => found.length > 0);
   const mayBeBank = (address: string): boolean =>
     mayBeMisreadBankPage(address) || isBankPageWithoutDots(address);
   if (surest) return surest.some(mayBeBank) ? "unsure" : "other";
