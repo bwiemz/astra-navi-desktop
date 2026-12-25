@@ -21,7 +21,9 @@ const SIGNS: readonly Sign[] = [
     kind: "watching",
     name: "She sees which window you use",
     shows: (now) => now.watching,
-    says: () => "Only its name, so that she can follow what you do.",
+    // src/core/watch.ts: of private, secret and full-screen windows only the program.
+    says: () =>
+      "She follows its name, and reads small ones, like messages, now and then. None of it is saved.",
     icon: '<path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" fill="currentColor"/>',
   },
   {

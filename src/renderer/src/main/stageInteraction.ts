@@ -24,6 +24,7 @@ const INTERACTIVE_UI_IDS = [
   "whats-on",
   "coach-overlay",
   "first-run",
+  "stand-in-body",
   "remote-inference-badge",
   "reflex-hud-overlay",
   "mcp-elicitation-modal",
@@ -60,6 +61,8 @@ export interface StageInteractionDeps {
   isLogOpen: () => boolean;
   isQuietMode: () => boolean;
   isAvatarOnly: () => boolean;
+  /** Ends the modes that hide what she says; false when none was on. */
+  comeOut: () => boolean;
   /** A question of hers waits for his answer. */
   isAsking: () => boolean;
   setAvatarOnly: (on: boolean) => void;
@@ -67,8 +70,6 @@ export interface StageInteractionDeps {
   setVoice: (on: boolean) => Promise<void>;
   openAsk: () => void;
   closeAsk: () => void;
-  updateLayout: () => void;
-  updateStatusPill: () => void;
   /** She has another size or place now: what stands over her head follows. */
   onFramed: () => void;
   getLoadedModelHash: () => string | null;
@@ -193,8 +194,6 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
 
   tbAvatarOnly.addEventListener("click", () => {
     deps.setAvatarOnly(!deps.isAvatarOnly());
-    deps.updateLayout();
-    deps.updateStatusPill();
   });
   tbQuietTuck?.addEventListener("click", () => {
     deps.setQuietOneHour(!deps.isQuietMode());
@@ -430,14 +429,8 @@ export function wireStageInteractions(deps: StageInteractionDeps): StageInteract
       suppressNextStageClick = false;
       return;
     }
-    if (deps.isQuietMode()) deps.setQuietOneHour(false);
-    else if (deps.isAvatarOnly()) {
-      deps.setAvatarOnly(false);
-      deps.updateStatusPill();
-      deps.updateLayout();
-      // What waited is what he came for.
-      if (deps.isAsking()) return;
-    }
+    // What waited while she kept it to herself is what he came for.
+    if (deps.comeOut() && deps.isAsking()) return;
     if (deps.isLogOpen()) askInput.focus();
     else if (askForm.hidden) deps.openAsk();
     else deps.closeAsk();

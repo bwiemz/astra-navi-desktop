@@ -837,7 +837,7 @@ export function questionFactsOf(request: PermissionRequest): QuestionFacts {
   return {
     version: 1,
     title: request.title,
-    herWords: request.note,
+    herWords: null,
     touches: { text: command === null && target ? target : "I can't tell.", places: [], count: null },
     undo: { ...UNDO.unknown, detail: null },
     sent: { ...SENT.unknown, hosts: [] },

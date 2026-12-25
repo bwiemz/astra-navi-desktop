@@ -865,6 +865,8 @@ export interface Senses {
   waitingForName: boolean;
   /** The names of the user's other machines, for a suggestion in the message box. */
   machines: string[];
+  /** A calendar was added, so that she can say what is on it. */
+  hasCalendar?: boolean;
 }
 
 /** What the page needs to know to draw her as little as possible and in the right state. */
@@ -1053,8 +1055,11 @@ export interface AichanBridge {
    * picks the crop of the fixed page.
    */
   setLayout(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
-  /** The most recent exchanges from earlier sessions, oldest first. Empty when none are kept. */
-  history(limit?: number): Promise<PastExchange[]>;
+  /**
+   * The most recent exchanges from earlier sessions, oldest first. Empty when none are kept.
+   * With `before` (the time of an exchange) the latest ones said earlier than that.
+   */
+  history(limit?: number, before?: string): Promise<PastExchange[]>;
   /** Puts text on the clipboard: used by the log's copy control. */
   copyText(text: string): void;
   openSettings(): void;

@@ -71,7 +71,8 @@ const bridge: AichanBridge = {
   interrupt: () => ipcRenderer.send("chat:interrupt"),
   answerPermission: (id, decision) => ipcRenderer.send("permission:answer", id, decision),
   setLayout: (layout, anchor, drawn) => ipcRenderer.send("window:layout", layout, anchor, drawn),
-  history: (limit) => ipcRenderer.invoke("chat:history", limit) as Promise<PastExchange[]>,
+  history: (limit, before) =>
+    ipcRenderer.invoke("chat:history", limit, before) as Promise<PastExchange[]>,
   copyText: (text) => ipcRenderer.send("clipboard:copy", text),
   openSettings: () => ipcRenderer.send("ui:open-settings"),
   importModel: () => ipcRenderer.send("model:import"),

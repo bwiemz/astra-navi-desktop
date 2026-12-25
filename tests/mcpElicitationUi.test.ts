@@ -8,7 +8,7 @@ import {
   type HTMLInputElement,
   type HTMLSelectElement,
 } from "happy-dom";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { McpElicitationController } from "../src/core/mcpElicitation.ts";
 import {
   createMcpElicitationDesktopBroker,
@@ -38,6 +38,27 @@ const modalSpecifier = join(process.cwd(), "src/renderer/src/main/mcpElicitation
 const { mountMcpElicitationModal, validateIncomingElicitationPrompt } = (await import(
   modalSpecifier
 )) as McpElicitationModalModule;
+
+const ACTIONS: Record<string, string> = { approve: "accept", decline: "decline", cancel: "cancel" };
+const BANNER = {
+  serverId: "calendar",
+  targetOrigin: "https://calendar.example",
+  targetHost: "calendar.example",
+  targetUrl: "https://calendar.example/connect",
+  elicitationId: "el-1",
+  nonSpoofableHeader: "calendar",
+};
+
+let now = 1_000_000;
+beforeEach(() => {
+  vi.spyOn(performance, "now").mockImplementation(() => now);
+  return () => vi.restoreAllMocks();
+});
+
+/** Past the first moment, in which a prompt takes no answer. */
+function aMomentLater(): void {
+  now += 500;
+}
 
 function createTestWindowAndBridge() {
   const win = new Window();
@@ -123,6 +144,7 @@ describe("MCP 2026-07-28 Elicitation Desktop IPC Broker & Interactive Modal UI",
     dryRunInput.checked = true;
     regionSelect.value = "eu-west";
 
+    aMomentLater();
     approveBtn.click();
 
     const result = await pendingRpc;
@@ -168,6 +190,7 @@ describe("MCP 2026-07-28 Elicitation Desktop IPC Broker & Interactive Modal UI",
 
     // Invalid out-of-range value is blocked before resolving
     countInput.value = "2";
+    aMomentLater();
     approveBtn.click();
     await Promise.resolve();
 
@@ -251,6 +274,7 @@ describe("MCP 2026-07-28 Elicitation Desktop IPC Broker & Interactive Modal UI",
     );
 
     // Cancel resolves URL prompt cleanly
+    aMomentLater();
     (doc.getElementById("mcp-elicit-cancel") as HTMLButtonElement).click();
     const urlResult = await urlRpc;
     expect(urlResult.ok).toBe(true);
@@ -300,6 +324,7 @@ describe("MCP 2026-07-28 Elicitation Desktop IPC Broker & Interactive Modal UI",
 
     // Explicit consent check + explicit click succeeds
     consentBox.checked = true;
+    aMomentLater();
     (doc.getElementById("mcp-elicit-approve") as HTMLButtonElement).click();
     const sensRes = await sensitiveRpc;
     expect(sensRes.ok).toBe(true);
@@ -351,10 +376,146 @@ describe("MCP 2026-07-28 Elicitation Desktop IPC Broker & Interactive Modal UI",
     expect(doc.getElementById("mcp-elicit-error")?.textContent).toContain("Rejected");
 
     // Cancel clears the fail-closed state
+    aMomentLater();
     (doc.getElementById("mcp-elicit-cancel") as HTMLButtonElement).click();
     await Promise.resolve();
     expect(host.hidden).toBe(true);
 
+    modal?.dispose();
+  });
+
+  const simple = (requestId: string, more: Partial<McpElicitationPendingPrompt> = {}) => ({
+    requestId,
+    serverId: "calendar",
+    mode: "form" as const,
+    message: "Move it?",
+    fields: [
+      { key: "ok", type: "boolean" as const, maxLength: 80, required: false, sensitiveFlagged: false },
+    ],
+    highImpact: false,
+    stepUpRequired: false,
+    createdAtIso: new Date().toISOString(),
+    ...more,
+  });
+
+  function openWithAnswers() {
+    const page = createTestWindowAndBridge();
+    const answers: [string, string][] = [];
+    const modal = mountMcpElicitationModal(
+      {
+        mcpElicitation: {
+          ...page.bridgeApi,
+          respond: (payload) => {
+            answers.push([payload.requestId, payload.action]);
+            return Promise.resolve({ ok: true, requestId: payload.requestId });
+          },
+        },
+      },
+      page.doc,
+    );
+    const button = (name: string) =>
+      page.doc.getElementById(`mcp-elicit-${name}`) as HTMLButtonElement;
+    const goDown = (name: string) =>
+      button(name).dispatchEvent(new page.win.PointerEvent("pointerdown", { bubbles: true }));
+    const letGo = (name: string) =>
+      button(name).dispatchEvent(new page.win.MouseEvent("click", { bubbles: true, detail: 1 }));
+    const enter = (target: HTMLElement, more: { repeat?: boolean } = {}) =>
+      target.dispatchEvent(
+        new page.win.KeyboardEvent("keydown", {
+          key: "Enter",
+          bubbles: true,
+          cancelable: true,
+          ...more,
+        }),
+      );
+    return { ...page, modal, answers, button, goDown, letGo, enter };
+  }
+
+  it("has its no on the left and its yes on the right, as her own question does", () => {
+    const { doc, modal } = openWithAnswers();
+    const order = () => [...doc.querySelectorAll(".mcp-elicit-actions button")].map((b) => b.id);
+    modal?.showPrompt(simple("a"));
+    expect(order()).toEqual(["mcp-elicit-cancel", "mcp-elicit-decline", "mcp-elicit-approve"]);
+    modal?.dispose();
+    modal?.showPrompt(simple("b", { fields: [] }));
+    expect(order()).toEqual(["mcp-elicit-cancel", "mcp-elicit-approve"]);
+    modal?.dispose();
+  });
+
+  it.each(["approve", "decline", "cancel"])(
+    "takes no click on %s that was meant for what lay under it",
+    async (name) => {
+      const { modal, answers, goDown, letGo } = openWithAnswers();
+      for (const mode of [{}, { mode: "url" as const, highImpact: true, banner: BANNER }]) {
+        answers.length = 0;
+        modal?.showPrompt(simple("a", mode));
+        // Down and up in the first moment.
+        now += 100;
+        goDown(name);
+        letGo(name);
+        expect(answers).toEqual([]);
+        // Down in the first moment, held, and let go after it.
+        goDown(name);
+        now += 1_000;
+        letGo(name);
+        expect(answers).toEqual([]);
+        // A click of its own.
+        goDown(name);
+        letGo(name);
+        await Promise.resolve();
+        expect(answers).toEqual([["a", ACTIONS[name]]]);
+        await Promise.resolve();
+      }
+      modal?.dispose();
+    },
+  );
+
+  it("waits again for the prompt after it, so a double click answers only one", async () => {
+    const { modal, answers, goDown, letGo } = openWithAnswers();
+    modal?.showPrompt(simple("a"));
+    modal?.showPrompt(simple("b"));
+    aMomentLater();
+    goDown("approve");
+    letGo("approve");
+    await vi.waitFor(() => expect(modal?.getActivePrompt()?.requestId).toBe("b"));
+    now += 120;
+    goDown("approve");
+    letGo("approve");
+    expect(answers).toEqual([["a", "accept"]]);
+    aMomentLater();
+    goDown("approve");
+    letGo("approve");
+    expect(answers).toEqual([["a", "accept"], ["b", "accept"]]);
+    modal?.dispose();
+  });
+
+  it("takes no key that was on its way as it appeared, nor one held down since", () => {
+    const { doc, modal, answers, enter, button } = openWithAnswers();
+    modal?.showPrompt(simple("a"));
+    const tick = doc.getElementById("mcp-elicit-input-ok") as HTMLElement;
+    enter(tick);
+    aMomentLater();
+    enter(tick, { repeat: true });
+    expect(answers).toEqual([]);
+    // Enter on a button is that button's own, never a yes from the one beside it.
+    enter(button("cancel"));
+    expect(answers).toEqual([]);
+    enter(tick);
+    expect(answers).toEqual([["a", "accept"]]);
+    modal?.dispose();
+  });
+
+  it("gives the focus back to what had it", async () => {
+    const { doc, modal, button } = openWithAnswers();
+    const box = doc.createElement("textarea");
+    doc.body.appendChild(box);
+    box.focus();
+    modal?.showPrompt(simple("a"));
+    expect(doc.activeElement?.id).toBe("mcp-elicit-input-ok");
+    aMomentLater();
+    button("cancel").click();
+    await vi.waitFor(() => expect(modal?.getActivePrompt()).toBeNull());
+    expect(doc.activeElement).toBe(box);
     modal?.dispose();
   });
 });

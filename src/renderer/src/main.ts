@@ -14,21 +14,15 @@ import type {
   WebcamPauseReason,
   WindowLayout,
 } from "../../shared/ipc.ts";
-import { FAILURE_WORDS, REFUSAL_WORDS, type FailureWords } from "../../shared/plainWords.ts";
+import { FAILURE_WORDS, type FailureWords } from "../../shared/plainWords.ts";
 import { DEFAULT_MODEL_FRAMING, overHerPx, type ModelFraming } from "../../shared/spatialStage.ts";
 import {
   type Origin,
   type SaidWaiting,
-  type Step,
   computeStatusPill,
   computeWakeUpGreetingState,
   dropWaiting,
   settleWaiting,
-  stepAnswer,
-  stepAnswered,
-  stepAsked,
-  stepDone,
-  stepEnded,
   takeSaid,
   waitingLabel,
 } from "./conversation.ts";
@@ -77,7 +71,9 @@ import {
   type Detail,
   type EntryInProgress,
 } from "./main/logController.ts";
+import { createFailureCard } from "./main/failureCard.ts";
 import { icon } from "./main/icons.ts";
+import { createLiveSteps } from "./main/liveSteps.ts";
 import { createLogSearch } from "./main/logSearch.ts";
 import { createPermissionController } from "./main/permissionController.ts";
 import {
@@ -139,9 +135,6 @@ const toolReceiptsHud: ToolReceiptsBadgeController = createToolReceiptsBadgeCont
 const activity = element<HTMLElement>("activity");
 const activityLabel = element<HTMLElement>("activity-label");
 const failure = element<HTMLElement>("failure");
-const failureButton = element<HTMLButtonElement>("failure-button");
-const failureDetails = element<HTMLDetailsElement>("failure-details");
-const failureText = element<HTMLElement>("failure-text");
 const permissionCard = element<HTMLElement>("permission");
 const permissionTitle = element<HTMLElement>("permission-title");
 const permissionRisk = element<HTMLElement>("permission-risk");
@@ -358,8 +351,8 @@ let balloonHeld = false;
 let reportedUiOpen: StageUiOpenState | null = null;
 /** The CSS `--stage-height`: her body's box, and her window's height while compact. */
 const STAGE_HEIGHT_PX = 430;
-/** Kept free between the card that offers her a body and her balloon, for the balloon's tail. */
-const ABOVE_FIRST_RUN = 16;
+/** Kept free between the card that offers her a body and what stands above it: her dock fits in. */
+const ABOVE_FIRST_RUN = 40;
 /** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
 let balloonBelowWanted = false;
 /**
@@ -570,7 +563,7 @@ function updateStatusPill(): void {
     handsOff: senses?.handsOff ?? false,
     busy,
     // Her words name the step in full; the plate has no room for it, and says it is running.
-    activityLabel: stepRuns && (logOpen || !balloon.hidden) ? "Working" : currentActivityLabel,
+    activityLabel: liveSteps.runs() && (logOpen || !balloon.hidden) ? "Working" : currentActivityLabel,
     voiceState,
     activeJobs: activeJobsCount,
     asleep,
@@ -621,40 +614,27 @@ function showCaution(message: string): void {
   showBalloon();
 }
 
-/** What went wrong in plain words, the one button that helps, and the exact text folded away. */
-function showFailure(words: FailureWords, detail: string, act: (() => void) | null): void {
-  setReply(words.suggestion ? `${words.sentence}\n\n${words.suggestion}` : words.sentence, true);
-  failureButton.textContent = words.button;
-  failureButton.hidden = act === null;
-  failureButton.onclick = act;
-  failureText.textContent = detail;
-  failureDetails.hidden = detail === "";
-  failureDetails.open = false;
-  failure.hidden = act === null && detail === "";
-}
-
-/** The button under a failed answer does what it says; `asked` is what she could not answer. */
-function helpFor(words: FailureWords, asked: string | null): () => void {
-  switch (words.button) {
-    case FAILURE_WORDS["too-slow"].button:
-      return () => bridge.openSettings();
-    case REFUSAL_WORDS["too-long"].button:
-      return () => {
-        void bridge
-          .newConversation?.()
-          .then(() => {
-            clearLive();
-            openAsk();
-          })
-          .catch((error: unknown) => {
-            showCaution(error instanceof Error ? error.message : String(error));
-          });
-      };
-    default:
-      // With nothing asked it was her brain that did not start: a message coming starts it.
-      return () => (asked === null ? bridge.messageComing?.() : inputDropCtrl.say(asked));
-  }
-}
+const failureCard = createFailureCard({
+  card: failure,
+  button: element("failure-button"),
+  details: element("failure-details"),
+  exactText: element("failure-text"),
+  setReply,
+  openSettings: () => bridge.openSettings(),
+  startOver: () => {
+    void bridge
+      .newConversation?.()
+      .then(() => {
+        clearLive();
+        openAsk();
+      })
+      .catch((error: unknown) => {
+        showCaution(error instanceof Error ? error.message : String(error));
+      });
+  },
+  wakeHer: () => bridge.messageComing?.(),
+  say: (text) => inputDropCtrl.say(text),
+});
 
 function setContextTainted(tainted: boolean): void {
   taintProvenance.setBooleanTainted(tainted);
@@ -684,6 +664,14 @@ function renderWakeUpGreeting(): void {
   showBalloon();
 }
 
+/** Only she is on show, or everything again; a question that comes back is new under his pointer. */
+function setAvatarOnly(on: boolean): void {
+  avatarOnly = on;
+  updateLayout();
+  updateStatusPill();
+  permissionCtrl.appearedAgain();
+}
+
 function setQuietOneHour(active: boolean): void {
   quietMode = active;
   if (quietTimer !== null) {
@@ -691,20 +679,34 @@ function setQuietOneHour(active: boolean): void {
     quietTimer = null;
   }
   if (active) {
-    avatarOnly = true;
     stage?.setAsleep(true);
     quietTimer = window.setTimeout(() => {
       setQuietOneHour(false);
     }, 60 * 60_000);
   } else {
-    avatarOnly = false;
     stage?.setAsleep(asleep);
   }
   document.body.dataset["quietMode"] = String(active);
   bridge.setQuietForOneHour?.(active);
-  updateLayout();
-  updateStatusPill();
+  setAvatarOnly(active);
 }
+
+/** He reaches for what she says: whatever hides it ends. False when nothing did. */
+function comeOut(): boolean {
+  if (quietMode) {
+    setQuietOneHour(false);
+    return true;
+  }
+  if (!avatarOnly) return false;
+  setAvatarOnly(false);
+  return true;
+}
+
+// The plate says she waits for him: a press on it shows what she asks. Its buttons keep their own.
+statusPill.addEventListener("click", (event) => {
+  if (permissionQueue.length === 0 || (event.target as Element).closest("button")) return;
+  comeOut();
+});
 
 // ---------- the balloon ----------
 
@@ -753,7 +755,7 @@ function showBalloon(): void {
 function hideBalloon(): void {
   if (permissionQueue.length > 0) return; // a pending question must stay visible
   balloon.hidden = true;
-  if (stepRuns) updateStatusPill(); // the plate names the step now
+  if (liveSteps.runs()) updateStatusPill(); // the plate names the step now
   updateLayout();
 }
 
@@ -818,64 +820,7 @@ function setActivity(label: string | null): void {
   updateLayout();
 }
 
-// ---------- the steps she takes in a reply ----------
-
-let steps: Step[] = [];
-/** The step of the tool running now, until her brain says how it ended. */
-let runningStep: Step | null = null;
-/** True while that tool runs. Some never say that they ended: her next word ends those. */
-let stepRuns = false;
-
-function stepElement(step: Step): HTMLLIElement {
-  const item = document.createElement("li");
-  item.className = "step";
-  item.dataset["kind"] = step.kind;
-  // Not done yet: a turning ring in place of the tick.
-  if (stepRuns && step === runningStep) item.dataset["runs"] = "true";
-  // A tool that did nothing: the page draws a cross in place of the tick.
-  if (step.didNotWork === true) item.dataset["ended"] = "didnt-work";
-  const label = document.createElement("span");
-  label.className = "step-label";
-  label.textContent = step.label;
-  item.append(label);
-  const answer = stepAnswer(step);
-  if (answer !== null) {
-    // How a question ended is a mark of the page's own: no words in a step can draw one.
-    const mark = document.createElement("span");
-    mark.className = "step-answer";
-    mark.textContent = answer;
-    item.append(mark);
-  }
-  return item;
-}
-
-function renderSteps(): void {
-  // A step she is still asking about is not listed yet: the question itself is on show.
-  const settled = steps.filter((step) => step.kind !== "asking");
-  trail.replaceChildren(...settled.map((step) => stepElement(step)));
-  trail.hidden = settled.length === 0;
-}
-
-/** Draws the trail again after a step was added or changed, and keeps its end in view. */
-function stepsChanged(): void {
-  renderSteps();
-  if (trail.hidden) return;
-  showBalloon();
-  liveScroll.scrollTop = liveScroll.scrollHeight;
-}
-
-function clearSteps(): void {
-  steps = [];
-  runningStep = null;
-  stepRuns = false;
-  renderSteps();
-}
-
-function noStepRuns(): void {
-  if (!stepRuns) return;
-  stepRuns = false;
-  renderSteps();
-}
+const liveSteps = createLiveSteps({ trail, liveScroll, showBalloon });
 
 // ---------- asking before she changes something ----------
 
@@ -897,6 +842,8 @@ const permissionCtrl = createPermissionController({
   permissionCount: element("permission-count"),
   permissionFacts: element("permission-facts"),
   permissionWarnings: element("permission-warnings"),
+  permissionReasons: element("permission-reasons"),
+  permissionNoteLabel: element("permission-note-label"),
   permissionExact: element("permission-exact"),
   permissionExactLabel: element("permission-exact-label"),
   permissionWords: element("permission-words"),
@@ -925,6 +872,7 @@ const permissionCtrl = createPermissionController({
   liveScroll,
   logLive,
   askInput,
+  focusAfter: logToggle,
   isLogOpen: () => logOpen,
   liveHasContent,
   getLastTypedAt: () => lastTypedAt,
@@ -947,6 +895,7 @@ element("balloon-close").addEventListener("click", () => {
     });
     lastProactiveReplyAt = null;
   }
+  if (!hello.hidden) setReply(""); // the greeting is no answer to come back to
   hideBalloon();
 });
 element("stop").addEventListener("click", () => bridge.interrupt());
@@ -1017,14 +966,14 @@ const logCtrl = createLogController({
   reply,
   caution,
   heardAsNote,
-  stepElement,
+  stepElement: liveSteps.element,
   getEntryInProgress: () => entryInProgress,
   setEntryInProgress: (entry) => {
     entryInProgress = entry;
   },
   getLiveReplyId: () => liveReplyId,
   getReplyText: () => replyText,
-  getSteps: () => steps,
+  getSteps: () => liveSteps.all(),
   setLiveIsLogged: (logged) => {
     liveIsLogged = logged;
   },
@@ -1115,7 +1064,7 @@ function clearLive(): void {
   refreshAiReportOnNewReply();
   setReply("");
   setHeard(null);
-  clearSteps();
+  liveSteps.clear();
   toolReceiptsHud.clear();
   dropLiveCard();
   liveReplyId = null;
@@ -1124,6 +1073,7 @@ function clearLive(): void {
 
 function openLog(): void {
   if (logOpen) return;
+  comeOut();
   logOpen = true;
   logToggle.setAttribute("aria-pressed", "true");
   logPanel.hidden = false;
@@ -1162,7 +1112,11 @@ function closeLog(): void {
   updateLayout();
 }
 
-logToggle.addEventListener("click", () => (logOpen ? closeLog() : openLog()));
+logToggle.addEventListener("click", () => {
+  // Open, but hidden by a mode: then he wants to see it.
+  if (logOpen && !comeOut()) closeLog();
+  else openLog();
+});
 element("log-close").addEventListener("click", closeLog);
 element("log-settings").addEventListener("click", () => bridge.openSettings());
 const logSearch = createLogSearch({
@@ -1307,7 +1261,7 @@ function onBrainEvent(event: BrainEvent): void {
         setReply("");
         dropLiveCard();
         liveReplyId = event.reply ?? null;
-        clearSteps();
+        liveSteps.clear();
         if (logOpen) {
           setHeard(heardLine(entryInProgress.said, entryInProgress.origin), entryInProgress.raw);
         }
@@ -1319,9 +1273,11 @@ function onBrainEvent(event: BrainEvent): void {
         replyStartTally.reset();
         labelBeforeWaiting = undefined;
         stage?.resetSpeechChoreography?.();
-        noStepRuns();
+        liveSteps.noneRuns();
         setActivity(null);
         reply.classList.remove("is-streaming");
+        // She is done, and has nothing of his left to answer: it may be pressed again.
+        if (saidWaiting.here.length === 0) failureCard.mayTryAgain();
         finishEntry();
         syncLiveFooterVisibility();
         if (logOpen) {
@@ -1383,7 +1339,7 @@ function onBrainEvent(event: BrainEvent): void {
       }
       break;
     case "text":
-      noStepRuns();
+      liveSteps.noneRuns();
       if (busy && currentActivityLabel !== "Answering") setActivity("Answering");
       replyText += event.delta;
       reply.classList.toggle("is-streaming", busy);
@@ -1406,17 +1362,12 @@ function onBrainEvent(event: BrainEvent): void {
     case "activity":
       // A tool is about to run: it joins the trail, and is what she is doing right now.
       replyStartTally.stepShown();
-      runningStep = stepDone(steps, event.label);
-      stepRuns = true;
-      stepsChanged();
+      liveSteps.started(event.label);
       setActivity(event.label);
       stage?.applyToolActivityChoreography?.(event.label);
       break;
     case "activity-ended":
-      // How the tool behind that step ended: one that did nothing is not shown as done.
-      if (stepEnded(runningStep, event.ok)) stepsChanged();
-      noStepRuns();
-      runningStep = null;
+      liveSteps.ended(event.ok);
       // She reads what it gave her.
       if (busy && labelBeforeWaiting === undefined) setActivity("Thinking");
       replyStartTally.stepEnded(event.ok);
@@ -1435,8 +1386,7 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "permission":
       permissionQueue.push(event.request);
-      // A question is a step of its own, and stays off the trail until it is answered.
-      stepAsked(steps, event.request.id, event.request.title);
+      liveSteps.asked(event.request.id, event.request.title);
       stage?.triggerEventReaction("approval-needed");
       showNextPermission();
       break;
@@ -1444,16 +1394,10 @@ function onBrainEvent(event: BrainEvent): void {
       const index = permissionQueue.findIndex((request) => request.id === event.id);
       const [resolved] = index === -1 ? [] : permissionQueue.splice(index, 1);
       if (resolved) {
-        // How it ended is her brain's word; what was pressed here only tells a no from silence.
-        stepAnswered(
-          steps,
-          resolved.id,
-          event.allowed,
-          answeredPermissions.get(resolved.id),
-          event.reason,
-        );
+        // How it ended is her brain's word.
+        const pressed = answeredPermissions.get(resolved.id);
         answeredPermissions.delete(resolved.id);
-        stepsChanged();
+        liveSteps.answered(resolved.id, event.allowed, pressed, event.reason);
       }
       // His yes is acknowledged with a nod; his no is a step that did nothing.
       replyStartTally.answered(event.allowed);
@@ -1495,10 +1439,10 @@ function onBrainEvent(event: BrainEvent): void {
       break;
     case "error":
       replyStartTally.reset();
-      showFailure(
+      failureCard.show(
         event.failure ?? FAILURE_WORDS.other,
         event.message,
-        helpFor(event.failure ?? FAILURE_WORDS.other, entryInProgress?.said ?? null),
+        failureCard.helpFor(event.failure ?? FAILURE_WORDS.other, entryInProgress?.said ?? null),
       );
       setMood("worried");
       stage?.applyToolOutcomeChoreography?.("error");
@@ -1534,7 +1478,7 @@ const voiceUi = createVoiceUiController({
   },
   updateStatusPill,
   setHeard,
-  showFailure,
+  showFailure: failureCard.show,
   markNotReadAloud,
 });
 const setVoiceState = voiceUi.setVoiceState;
@@ -1572,16 +1516,13 @@ const stageInteractions = wireStageInteractions({
   isLogOpen: () => logOpen,
   isQuietMode: () => quietMode,
   isAvatarOnly: () => avatarOnly,
+  comeOut,
   isAsking: () => permissionQueue.length > 0,
-  setAvatarOnly: (on) => {
-    avatarOnly = on;
-  },
+  setAvatarOnly,
   setQuietOneHour,
   setVoice,
   openAsk,
   closeAsk,
-  updateLayout,
-  updateStatusPill,
   onFramed: placeOverHer,
   getLoadedModelHash: () => loadedModelHash,
   getLastSilhouettePassThrough: () => lastSilhouettePassThrough,
@@ -1744,7 +1685,7 @@ async function applyState(state: AppState): Promise<void> {
     console.error(error);
     bridge.reportModelError(message);
     standIn.hidden = false;
-    showFailure(NOT_SHOWN, message, () => bridge.importModel());
+    failureCard.show(NOT_SHOWN, message, () => bridge.importModel());
   }
 }
 
@@ -1979,7 +1920,11 @@ async function start(): Promise<void> {
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
-  const shownOrGone = new MutationObserver(updateLayout);
+  const shownOrGone = new MutationObserver(() => {
+    // What a connected app asked may have lain over her own question.
+    updateLayout();
+    if (mcpQuestion.hidden) permissionCtrl.appearedAgain();
+  });
   for (const panel of [coachOverlay, mcpQuestion]) {
     shownOrGone.observe(panel, { attributes: true, attributeFilter: ["hidden"] });
   }

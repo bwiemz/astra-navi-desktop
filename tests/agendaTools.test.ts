@@ -1595,6 +1595,9 @@ describe("the agenda's settings", () => {
     expect(agendaIpc).toContain("MAX_CALENDARS");
     expect(agendaIpc.match(/calendars: \[\.\.\.calendars/g)).toHaveLength(1);
     expect(main).toContain("registerAgendaIpc({");
+    // Her window offers "What's on my schedule today?" from the moment there is one.
+    expect(main).toContain("onCalendarsChanged: sendPresence,");
+    expect(agendaIpc.match(/deps\.onCalendarsChanged\?\.\(\);/g)).toHaveLength(2);
 
     const page = await source("src/renderer/settings.html");
     for (const id of [

@@ -738,6 +738,12 @@ describe("A-2, A-3a & R-4a: 5-Capsule CPU Hit-Testing, Composed Click-Through, C
     expect(torsoHit.hit).toBe(true);
     expect(torsoHit.capsule).toBe("torso");
 
+    // Long hair hangs beside her arms, 0.3 of her height from her middle; farther out is nothing.
+    expect(hitTestAvatarCapsules(56, 172, capsules, vp, w, h).capsule).toBe("leftArm");
+    expect(hitTestAvatarCapsules(224, 172, capsules, vp, w, h).capsule).toBe("rightArm");
+    expect(hitTestAvatarCapsules(28, 172, capsules, vp, w, h).hit).toBe(false);
+    expect(hitTestAvatarCapsules(252, 172, capsules, vp, w, h).hit).toBe(false);
+
     // Top-left empty corner must miss cleanly -> pass-through!
     const cornerMiss = hitTestAvatarCapsules(8, 8, capsules, vp, w, h);
     expect(cornerMiss.hit).toBe(false);

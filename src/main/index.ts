@@ -1921,6 +1921,7 @@ async function main(): Promise<void> {
     agenda: () => daemon?.getAgenda() ?? null,
     fromSettingsWindow: settings.fromSettingsWindow,
     settingsView: settings.settingsView,
+    onCalendarsChanged: sendPresence,
   });
   const smokeFirstWindow = !app.isPackaged && process.env["ASTRA_NAVI_SMOKE_FIRST_WINDOW"] === "1";
   const auxCtx = {

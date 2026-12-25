@@ -77,12 +77,19 @@ export function createInputAndDropController(ctx: {
   const sentBefore: string[] = [];
   let recallIndex = -1;
 
+  let measuredWidth = 0;
   function growInput(): void {
+    measuredWidth = askInput.clientWidth;
     askInput.style.height = "auto";
     askInput.style.height = `${Math.min(askInput.scrollHeight, 116)}px`;
     askForm.dataset["typing"] = String(askInput.value.trim() !== "");
     ctx.updateLayout();
   }
+
+  // Her window grows after the box opens: what took two rows may need one then.
+  new ResizeObserver(() => {
+    if (askInput.clientWidth !== measuredWidth) growInput();
+  }).observe(askInput);
 
   function openAsk(): void {
     // The examples are for a box that opens by itself, not under something he is reading.
@@ -210,17 +217,22 @@ export function createInputAndDropController(ctx: {
   }
   ideasToggle.addEventListener("click", () => showIdeas(chips.hidden !== false));
 
-  /** A suggestion that is sent as it stands, or (ending in a space) put in the box to be finished. */
+  /**
+   * What works as things are: the first ones always, the others once what they need is set up.
+   * Each is sent as it stands, or (ending in a space) put in the box to be finished.
+   */
   function renderChips(): void {
+    const now = ctx.getSenses();
+    const machine = now?.handsOff === false ? now.machines[0] : undefined;
     const offered = [
       "How is my PC doing?",
       "What's on my screen?",
       "Explain what I just copied",
-      "What's on my schedule today?",
       "Remind me in 20 minutes to ",
+      ...(now?.hasCalendar ? ["What's on my schedule today?"] : []),
+      ...(now?.hearingPc ? ["What did they just say?"] : []),
+      ...(machine ? [`How is ${machine} doing?`] : []),
     ];
-    const machine = ctx.getSenses()?.machines[0];
-    if (machine) offered.push(`How is ${machine} doing?`);
     chips.replaceChildren(
       ...offered.map((text) => {
         const chip = document.createElement("button");

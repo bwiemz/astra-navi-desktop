@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import type { AgentQueueManager } from "../../core/agentQueue.ts";
 import type { Agenda } from "../../core/agenda.ts";
 import { briefingLines } from "../../core/agendaTools.ts";
-import type { ConversationArchive } from "../../core/archive.ts";
+import { historyBefore, type ConversationArchive } from "../../core/archive.ts";
 import type { Brain } from "../../core/brain.ts";
 import type { CharacterStateMachine } from "../../core/characterState.ts";
 import type { ConfigStore } from "../../core/config.ts";
@@ -686,8 +686,9 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
         }
         const rawLimit = typeof params["limit"] === "number" ? Math.trunc(params["limit"]) : 40;
         const limit = Math.max(1, Math.min(200, Number.isFinite(rawLimit) ? rawLimit : 40));
+        const before = historyBefore(params["before"]);
         return {
-          exchanges: archive.latest(limit).map(({ at, said, reply }) => ({ at, said, reply })),
+          exchanges: archive.latest(limit, before).map(({ at, said, reply }) => ({ at, said, reply })),
         };
       },
       "chat.forgetLast": async () => {
