@@ -1,8 +1,9 @@
-import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
 import type { FileReading } from "./fileCommands.ts";
 import { KeptNames, type Names } from "./keptNames.ts";
+import { lookUp } from "./onDisk.ts";
 import {
   ANY,
   flagNames,
@@ -147,16 +148,6 @@ function repositoryTop(folder: string): string {
   }
 }
 
-/** Whether there surely is no folder at `path`. */
-function isMissing(path: string): boolean {
-  if (nameOnAnotherMachineSync(path) !== null) return false;
-  try {
-    return !(statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false);
-  } catch {
-    return false;
-  }
-}
-
 /** Paths of one line that are looked up for a link that leads into the repository. */
 const MAX_LED_IN = 200;
 
@@ -218,7 +209,7 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
       const target = locate(value, folder, loose, home, true);
       // `nope/..` is nowhere when there is no `nope`: it is looked up as it is written.
       const written = isAbsolute(value) ? value : `${folder}/${value}`;
-      isNowhere ||= !loose && !hasMark(value) && isMissing(written);
+      isNowhere ||= !loose && !hasMark(value) && !["folder", "unknown"].includes(lookUp(written));
       folder = physical(target.path);
       loose = target.rest.length > 0;
     } else if (item.flag === "work-tree") workTree = item.value ?? undefined;
@@ -299,8 +290,20 @@ function wordsBefore(read: ReadArgs, skipped: number): string[] {
 
 /** What `git show` makes of a merge unless it is told otherwise. */
 const ONLY_NAMED = ["--no-walk", "--cc"];
-const MODULES = ".gitmodules";
 const MAX_MODULES_BYTES = 64 * 1024;
+
+/** What says which repositories are inside the one at `top`; null when that cannot be read. */
+function modulesIn(top: string): string | null {
+  const file = join(top, ".gitmodules");
+  if (nameOnAnotherMachineSync(file) !== null) return "";
+  try {
+    const found = lstatSync(file, { throwIfNoEntry: false });
+    if (!found) return "";
+    return found.isFile() && found.size <= MAX_MODULES_BYTES ? readFileSync(file, "utf8") : null;
+  } catch {
+    return null;
+  }
+}
 
 class GitCommand {
   private readonly subcommand: string;
@@ -731,12 +734,8 @@ class GitCommand {
 
   /** The folders of the repositories inside this one, which git can be told to go through. */
   private modules(): string[] {
-    const file = join(this.at.top, MODULES);
-    if (nameOnAnotherMachineSync(file) !== null) return [];
-    const found = lstatSync(file, { throwIfNoEntry: false });
-    if (!found) return [];
-    if (!found.isFile() || found.size > MAX_MODULES_BYTES) return ["."];
-    const text = readFileSync(file, "utf8");
+    const text = modulesIn(this.at.top);
+    if (text === null) return ["."];
     return [...text.matchAll(/^\s*path\s*=\s*"?([^"\r\n]+?)"?\s*$/gm)].map(
       (line) => line[1] ?? ".",
     );
@@ -796,9 +795,8 @@ class GitCommand {
     const known = this.onDiskNow.get(word);
     if (known !== undefined) return known;
     const { path } = locate(word, this.at.folder, false, this.at.home);
-    const isThere =
-      nameOnAnotherMachineSync(path) === null &&
-      lstatSync(path, { throwIfNoEntry: false }) !== undefined;
+    // One in a folder git may not look into is an error to it, whatever it is taken for.
+    const isThere = ["file", "folder"].includes(lookUp(path, false));
     this.onDiskNow.set(word, isThere);
     return isThere;
   }

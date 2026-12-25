@@ -1,6 +1,4 @@
-import { statSync } from "node:fs";
 import { dirname, isAbsolute, parse, posix, relative } from "node:path";
-import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
 import { SHELL_INTERPRETER_CMDS, WRAPPER_SPECS } from "../../riskRules/shared.ts";
 import {
   extractShellInterpreterScript,
@@ -10,6 +8,7 @@ import { parseShell, type ShellRedirect, type ShellTree } from "../../shellTree.
 import type { ShellPart, ShellWord } from "../../shellWords.ts";
 import { fileReading, INTERPRETERS, readsFiles, SEARCHES, type Input } from "./fileCommands.ts";
 import { gitReading } from "./gitCommands.ts";
+import { lookUp } from "./onDisk.ts";
 import {
   ANY,
   BRACE,
@@ -1211,11 +1210,7 @@ class LineReader {
   /** Whether a file is one the line makes before it is used: it did something, and there is none. */
   private mayBeMade(name: string, state: ShellState): boolean {
     if (!state.wrote && state.files.size === 0) return false;
-    return !this.pathsOf(name, state).some(
-      (path) =>
-        nameOnAnotherMachineSync(path) !== null ||
-        statSync(path, { throwIfNoEntry: false }) !== undefined,
-    );
+    return this.pathsOf(name, state).every((path) => lookUp(path) === "nothing");
   }
 
   /** One command with its arguments. */
@@ -1431,10 +1426,8 @@ class LineReader {
     const path = isAbsolute(written) ? written : `${folder}/${written}`;
     const known = this.foldersThere.get(path);
     if (known !== undefined) return known;
-    const found =
-      nameOnAnotherMachineSync(path) !== null
-        ? null
-        : (statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false);
+    const there = lookUp(path);
+    const found = there === "unknown" ? null : there === "folder";
     this.foldersThere.set(path, found);
     return found;
   }

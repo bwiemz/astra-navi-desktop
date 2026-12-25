@@ -1,4 +1,3 @@
-import { lstatSync } from "node:fs";
 import { resolve } from "node:path";
 import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
 import {
@@ -9,6 +8,7 @@ import {
   type GitQuestion,
   type ReadArgs,
 } from "./operands.ts";
+import { lookUp } from "./onDisk.ts";
 import { isExcludingPathspec, type PathspecMagic } from "./pathspecs.ts";
 
 /**
@@ -241,7 +241,7 @@ export class KeptNames {
     const place = resolve(fromHere ? this.at.folder : this.at.top, path || ".");
     if (nameOnAnotherMachineSync(place) !== null) return [];
     // What is a file now is taken to have been one then.
-    if (lstatSync(place, { throwIfNoEntry: false })?.isFile()) return [];
+    if (lookUp(place, false) === "file") return [];
     // For a file git says there is no such tree: it was judged by its name.
     const names = this.names(["diff", ...NAMES, NO_FILES, { revision: word }], []);
     return [{ ...names, from: place, mayFail: true }];
