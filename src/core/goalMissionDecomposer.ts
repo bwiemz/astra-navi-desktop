@@ -648,7 +648,7 @@ export function decomposeNaturalLanguageGoal(
     }
   };
 
-  const wholeGoal = goal.replace(/[\s.!?]+$/, "").toLowerCase();
+  const wholeGoal = goal.replace(/(?<![\s.!?])[\s.!?]+$/, "").toLowerCase();
   for (const clause of orderedClauses) {
     const filesInClause = extractMentionedFiles(clause);
     if (isNegativeClause(clause)) {
