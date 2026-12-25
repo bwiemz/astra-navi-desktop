@@ -923,6 +923,12 @@ export interface ManagedLlamaMultimodalRequest {
   dataClassification?: DataClassification;
 }
 
+/** What decides the slot of a step and the first lines of its prompt. */
+export type StepThinking = Pick<
+  ManagedLlamaSessionPromptOptions,
+  "budgets" | "ttcTier" | "preferredSlotId"
+>;
+
 /** What his next message goes on from; the server can read it before he has sent one. */
 export interface Slot0PrewarmSpec {
   readonly systemPrompt: string;
@@ -930,11 +936,11 @@ export interface Slot0PrewarmSpec {
   readonly modelId?: string;
   /** The conversation so far; none when his message will be the first. */
   readonly history?: readonly WireMessage[];
-  /** What a message of his is sent with that decides its slot and the first lines of the prompt. */
-  readonly options?: Pick<
-    ManagedLlamaSessionPromptOptions,
-    "budgets" | "ttcTier" | "preferredSlotId"
-  >;
+  /** As a message of his is sent. */
+  readonly options?: StepThinking &
+    Pick<ManagedLlamaSessionPromptOptions, "maxTokens" | "preRotCeilingTokens">;
+  /** The size of the context, where the server has said it is another than it was started with. */
+  readonly contextTokens?: number;
 }
 
 export type Slot0PrewarmProvider = () =>

@@ -39,7 +39,7 @@ import {
   scrubMultimodalAudioParts,
 } from "./omniAudio.ts";
 import { chatSlotOf, systemTextOf } from "./chatSlot.ts";
-import { chatStepSlot, newStepMetrics } from "./chatStep.ts";
+import { chatStepSlot, newStepMetrics, thinkingOf } from "./chatStep.ts";
 import { PromptTokens, promptTokensOf } from "./promptTokens.ts";
 import {
   CHAT_SLOT_ID,
@@ -533,20 +533,31 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
               monotonicAppendOnly: stepOptions.monotonicToolPrefix === true,
               preserveToolsOnWrapUp: stepOptions.preserveToolsOnWrapUp === true,
             });
+            const asAsked = {
+              model: this.modelId || conn.modelId,
+              options: stepOptions,
+              forceDisableThinking: forceDisableThinkingForStep,
+            };
             // A step that may use no tool (she tells an event, or sums up) goes on from the same
             // conversation, so it is sent with the same tools, and none may be called.
-            const sentTools =
+            const unused =
               slot0FlushGuard && !req.allowTools && stepOptions.preserveToolsOnWrapUp === true
                 ? chatSlotOf(conn).toolsUnused(
-                    chatStepSlot(slot0FlushGuard, conn, {
-                      model: this.modelId || conn.modelId,
-                      options: stepOptions,
-                      forceDisableThinking: forceDisableThinkingForStep,
-                    }),
+                    chatStepSlot(slot0FlushGuard, conn, asAsked),
                     systemTextOf(stabilized.messages),
                     stabilized.tools,
                   )
-                : stabilized.tools;
+                : { tools: stabilized.tools };
+            // It thinks as the conversation does, unless thinking is what left it without words.
+            const goesOn = unused.thinking && !req.disableThinkingForRecovery;
+            const sentTools = unused.thinking && !goesOn ? [] : unused.tools;
+            const sentStep = goesOn
+              ? {
+                  ...asAsked,
+                  options: { ...stepOptions, ...unused.thinking },
+                  forceDisableThinking: false,
+                }
+              : asAsked;
             const fitted = await buildFittedStep(stabilized.messages, sentTools, shrinkRatio);
             const effectiveMaxTokens =
               parseRetries > 0
@@ -559,14 +570,13 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
               const stepCapture: TokenLogprobEntry[] = [];
               const stepMetrics = newStepMetrics(conn);
               stepRes = await this.backend.runChatStep(conn, {
-                model: this.modelId || conn.modelId,
+                ...sentStep,
                 messages: fitted.messages,
                 tools: sentTools,
                 toolChoice:
                   !req.allowTools && sentTools.length > 0 ? "none" : stabilized.toolChoice,
-                options: { ...stepOptions, maxTokens: effectiveMaxTokens },
+                options: { ...sentStep.options, maxTokens: effectiveMaxTokens },
                 nameMap,
-                forceDisableThinking: forceDisableThinkingForStep,
                 isRecoveryRetry: req.disableThinkingForRecovery,
                 prefixFingerprint: stabilized.prefixFingerprint,
                 captureLogprobs: stepOptions.logprobs === true ? stepCapture : undefined,
@@ -599,7 +609,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 kvStaticPrefixHit: stabilized.staticPrefixHit,
                 kvStepReuseRatio: stabilized.stepReuseRatio,
                 slotId: stepMetrics.slotId,
-                ...(stepOptions.ttcTier ? { ttcTier: stepOptions.ttcTier } : {}),
+                ...(sentStep.options.ttcTier ? { ttcTier: sentStep.options.ttcTier } : {}),
                 enableThinking: stepMetrics.enableThinking,
                 thoughtTokensEmitted,
                 cacheN: srvCacheN,
@@ -627,15 +637,10 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 predictedN > 0 ? predictedN : estimateTextTokens(stepRes.text || "");
               this.lastTools = sentTools;
               if (req.step === 0 && req.allowTools) {
-                const { budgets, ttcTier, preferredSlotId } = stepOptions;
                 this.lastTurn = {
                   toolNames: Object.keys(options.functions ?? {}),
                   tools: sentTools,
-                  options: {
-                    budgets: forceDisableThinkingForStep ? { thoughtTokens: 0 } : budgets,
-                    ttcTier,
-                    preferredSlotId,
-                  },
+                  options: thinkingOf(sentStep),
                 };
               }
               break;
