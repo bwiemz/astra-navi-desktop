@@ -8,8 +8,19 @@ import type { EncryptedStore } from "./encryptedStore.ts";
 import { openNoFollow } from "./noFollowOpen.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
 import { DEFAULT_TRUSTED_PLUGIN_KEYS_PEM } from "./pluginWasmMeta.ts";
+import { compareRuntimeSemver, parseRuntimeSemver } from "./runtimeSemver.ts";
 import { SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
+import {
+  advanceUpdateFloor,
+  findUpdateRollback,
+  UpdateFloorStateSchema,
+  type UpdateFloorState,
+} from "./updateFloor.ts";
+
+export { compareRuntimeSemver, parseRuntimeSemver } from "./runtimeSemver.ts";
+export type { ParsedRuntimeSemver } from "./runtimeSemver.ts";
+export type { UpdateFloorState } from "./updateFloor.ts";
 
 /**
  * Unified Ed25519-signed runtime manifest (`P4-6b`), sealed TUF anti-rollback floor
@@ -107,8 +118,6 @@ const DEFAULT_MAX_SAME_ORIGIN_REDIRECTS = 3;
 
 const HASH_CHUNK_BYTES = 256 * 1024;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
-const SEMVER_RE =
-  /^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export type SignedRuntimeArtifactKind = "app" | "wasmtime" | "llama-server" | "companion";
@@ -183,64 +192,6 @@ export const DEFAULT_PINNED_MANIFEST_ORIGINS: readonly PinnedOriginRule[] = [
     ],
   },
 ];
-
-export interface ParsedRuntimeSemver {
-  major: number;
-  minor: number;
-  patch: number;
-  prerelease: string[];
-}
-
-export function parseRuntimeSemver(version: string): ParsedRuntimeSemver | null {
-  const match = SEMVER_RE.exec(version.trim());
-  if (!match) return null;
-  const prerelease = match[4] ? match[4].split(".") : [];
-  for (const id of prerelease) {
-    if (/^\d+$/.test(id) && id.length > 1 && id.startsWith("0")) {
-      return null;
-    }
-  }
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    prerelease,
-  };
-}
-
-/** SemVer 2.0.0 comparison (prerelease-aware). Returns >0 if `a > b`, <0 if `a < b`, 0 if equal. */
-export function compareRuntimeSemver(a: string, b: string): number {
-  const pa = parseRuntimeSemver(a);
-  const pb = parseRuntimeSemver(b);
-  if (!pa || !pb) return 0;
-  const coreDiff = pa.major - pb.major || pa.minor - pb.minor || pa.patch - pb.patch;
-  if (coreDiff !== 0) return coreDiff;
-
-  const aPre = pa.prerelease;
-  const bPre = pb.prerelease;
-  if (aPre.length === 0 && bPre.length === 0) return 0;
-  if (aPre.length === 0) return 1;
-  if (bPre.length === 0) return -1;
-
-  const len = Math.max(aPre.length, bPre.length);
-  for (let i = 0; i < len; i += 1) {
-    const ai = aPre[i];
-    const bi = bPre[i];
-    if (ai === undefined) return -1;
-    if (bi === undefined) return 1;
-    const aNum = /^\d+$/.test(ai);
-    const bNum = /^\d+$/.test(bi);
-    if (aNum && bNum) {
-      const diff = Number(ai) - Number(bi);
-      if (diff !== 0) return diff;
-    } else if (aNum !== bNum) {
-      return aNum ? -1 : 1;
-    } else if (ai !== bi) {
-      return ai < bi ? -1 : 1;
-    }
-  }
-  return 0;
-}
 
 export function computeSha256Hex(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex").toLowerCase();
@@ -586,26 +537,26 @@ export function effectiveManifestFreshness(
   };
 }
 
-export interface UpdateFloorState {
-  version: 1;
+/** The facts of a verified manifest that the sealed floor compares and stores. */
+export function manifestFloorEntry(
+  manifest: Pick<
+    SignedRuntimeManifest,
+    "sequenceNumber" | "appVersion" | "issuedAt" | "expiresAt" | "timestampAttestation"
+  >,
+): {
+  releaseVersion: string;
+  rootSequenceNumber: number;
   sequenceNumber: number;
-  /** Monotonic floor for the root-signed base manifest `sequenceNumber` (distinct from online timestamp seq). */
-  rootSequenceNumber?: number;
-  minInstalledVersion: string;
   lastManifestIssuedAt: string;
-  updatedAt: string;
+} {
+  const freshness = effectiveManifestFreshness(manifest);
+  return {
+    releaseVersion: manifest.appVersion,
+    rootSequenceNumber: manifest.sequenceNumber,
+    sequenceNumber: freshness.sequenceNumber,
+    lastManifestIssuedAt: freshness.issuedAt,
+  };
 }
-
-const UpdateFloorStateSchema = z.object({
-  version: z.literal(1),
-  sequenceNumber: z.number().int().min(1),
-  rootSequenceNumber: z.number().int().min(1).optional(),
-  minInstalledVersion: z
-    .string()
-    .refine((v) => parseRuntimeSemver(v) !== null, "minInstalledVersion must be valid SemVer"),
-  lastManifestIssuedAt: z.string().min(1).max(64),
-  updatedAt: z.string().min(1).max(64),
-});
 
 export type VerifyManifestFailureCode =
   | "NO_TRUSTED_KEYS"
@@ -663,7 +614,7 @@ export type VerifySignedRuntimeManifestResult =
  * 2. Enforces `expiresAt > issuedAt` and strictly `expiresAt - issuedAt <= 30 days`.
  * 3. Enforces wall-clock freshness (`now < expiresAt`, `issuedAt <= now + skew`).
  * 4. Verifies Ed25519 signature against pinned trusted public keys with domain separation.
- * 5. Enforces SemVer non-downgrade and TUF monotonic `sequenceNumber` anti-rollback floor.
+ * 5. Enforces SemVer non-downgrade and the sealed TUF anti-rollback floor (`updateFloor.ts`).
  */
 export function verifySignedRuntimeManifest(
   rawManifest: unknown,
@@ -996,40 +947,17 @@ export function verifySignedRuntimeManifest(
   }
 
   // Enforce TUF anti-rollback floor persisted in sealed `update-floor.enc`.
-  const floor = options.floorState;
-  if (floor) {
-    if (effectiveSeq < floor.sequenceNumber) {
-      return {
-        ok: false,
-        code: "SEQUENCE_ROLLBACK",
-        reason: `Refused TUF rollback: manifest sequenceNumber ${effectiveSeq} is below sealed floor ${floor.sequenceNumber}.`,
-      };
-    }
-    if (
-      floor.rootSequenceNumber !== undefined &&
-      manifest.sequenceNumber < floor.rootSequenceNumber
-    ) {
-      return {
-        ok: false,
-        code: "SEQUENCE_ROLLBACK",
-        reason: `Refused TUF root-manifest rollback: base sequenceNumber ${manifest.sequenceNumber} is below sealed root floor ${floor.rootSequenceNumber}.`,
-      };
-    }
-    if (compareRuntimeSemver(manifest.appVersion, floor.minInstalledVersion) < 0) {
-      return {
-        ok: false,
-        code: "VERSION_ROLLBACK",
-        reason: `Refused TUF rollback: manifest appVersion v${manifest.appVersion} is below sealed floor v${floor.minInstalledVersion}.`,
-      };
-    }
-    const floorIssuedMs = Date.parse(floor.lastManifestIssuedAt);
-    if (Number.isFinite(floorIssuedMs) && effectiveIssuedAtMs < floorIssuedMs) {
-      return {
-        ok: false,
-        code: "TIMESTAMP_ROLLBACK",
-        reason: `Refused TUF rollback: manifest issuedAt (${effectiveIssuedAt}) precedes sealed floor (${floor.lastManifestIssuedAt}).`,
-      };
-    }
+  if (options.floorState) {
+    const rollback = findUpdateRollback(
+      options.floorState,
+      {
+        version: manifest.appVersion,
+        rootSequenceNumber: manifest.sequenceNumber,
+        freshness: { sequenceNumber: effectiveSeq, issuedAt: effectiveIssuedAt },
+      },
+      options.currentVersion,
+    );
+    if (rollback) return { ok: false, ...rollback };
   }
 
   const rootAgeMs = Math.max(0, now - baseIssuedAtMs);
@@ -1142,116 +1070,64 @@ export class UpdateFloorStore {
   > {
     const floor = await this.load();
     if (!floor) return { ok: true, floor: null };
-    const freshness = effectiveManifestFreshness(manifest);
-
-    if (freshness.sequenceNumber < floor.sequenceNumber) {
-      return {
-        ok: false,
-        code: "SEQUENCE_ROLLBACK",
-        floor,
-        reason: `Refused TUF rollback: sequenceNumber ${freshness.sequenceNumber} < sealed floor ${floor.sequenceNumber}.`,
-      };
-    }
-    if (
-      floor.rootSequenceNumber !== undefined &&
-      manifest.sequenceNumber < floor.rootSequenceNumber
-    ) {
-      return {
-        ok: false,
-        code: "SEQUENCE_ROLLBACK",
-        floor,
-        reason: `Refused TUF root-manifest rollback: base sequenceNumber ${manifest.sequenceNumber} < sealed root floor ${floor.rootSequenceNumber}.`,
-      };
-    }
-    if (compareRuntimeSemver(manifest.appVersion, floor.minInstalledVersion) < 0) {
-      return {
-        ok: false,
-        code: "VERSION_ROLLBACK",
-        floor,
-        reason: `Refused TUF rollback: appVersion v${manifest.appVersion} < sealed floor v${floor.minInstalledVersion}.`,
-      };
-    }
-    const manifestIssuedMs = Date.parse(freshness.issuedAt);
-    const floorIssuedMs = Date.parse(floor.lastManifestIssuedAt);
-    if (
-      Number.isFinite(manifestIssuedMs) &&
-      Number.isFinite(floorIssuedMs) &&
-      manifestIssuedMs < floorIssuedMs
-    ) {
-      return {
-        ok: false,
-        code: "TIMESTAMP_ROLLBACK",
-        floor,
-        reason: `Refused TUF rollback: issuedAt ${freshness.issuedAt} precedes sealed floor ${floor.lastManifestIssuedAt}.`,
-      };
-    }
-    return { ok: true, floor };
+    const entry = manifestFloorEntry(manifest);
+    const rollback = findUpdateRollback(floor, {
+      version: entry.releaseVersion,
+      rootSequenceNumber: entry.rootSequenceNumber,
+      freshness: { sequenceNumber: entry.sequenceNumber, issuedAt: entry.lastManifestIssuedAt },
+    });
+    return rollback ? { ok: false, floor, ...rollback } : { ok: true, floor };
   }
 
   /**
-   * Advances the monotonic TUF anti-rollback floor sealed in `update-floor.enc`.
-   * Strictly refuses any attempt to lower `sequenceNumber`, `minInstalledVersion`, or
-   * `lastManifestIssuedAt` below the existing floor.
+   * Records a verified release in `update-floor.enc`. What was seen only ever moves forward,
+   * whatever the caller passes. `minInstalledVersion` is the version that is installed or
+   * running: a release that was only looked at, or only downloaded, does not belong there.
    */
   async advanceFloor(next: {
     sequenceNumber: number;
-    rootSequenceNumber?: number;
-    minInstalledVersion: string;
+    rootSequenceNumber: number;
+    /** Release the sequence numbers belong to (defaults to `minInstalledVersion`). */
+    releaseVersion?: string;
+    minInstalledVersion?: string;
     lastManifestIssuedAt: string;
+    /** A newer listed release could not be verified, so this one is not the newest there is. */
+    passedOverNewer?: boolean;
   }): Promise<UpdateFloorState> {
     if (!Number.isSafeInteger(next.sequenceNumber) || next.sequenceNumber < 1) {
       throw new Error("Update floor sequenceNumber must be a positive integer.");
     }
-    if (
-      next.rootSequenceNumber !== undefined &&
-      (!Number.isSafeInteger(next.rootSequenceNumber) || next.rootSequenceNumber < 1)
-    ) {
+    if (!Number.isSafeInteger(next.rootSequenceNumber) || next.rootSequenceNumber < 1) {
       throw new Error("Update floor rootSequenceNumber must be a positive integer.");
     }
-    if (!parseRuntimeSemver(next.minInstalledVersion)) {
-      throw new Error("Update floor minInstalledVersion must be valid SemVer.");
+    const releaseVersion = next.releaseVersion ?? next.minInstalledVersion;
+    if (
+      releaseVersion === undefined ||
+      !parseRuntimeSemver(releaseVersion) ||
+      (next.minInstalledVersion !== undefined && !parseRuntimeSemver(next.minInstalledVersion))
+    ) {
+      throw new Error("Update floor releaseVersion and minInstalledVersion must be valid SemVer.");
     }
-    const nextIssuedMs = Date.parse(next.lastManifestIssuedAt);
-    if (!Number.isFinite(nextIssuedMs)) {
+    if (!Number.isFinite(Date.parse(next.lastManifestIssuedAt))) {
       throw new Error("Update floor lastManifestIssuedAt must be a valid ISO timestamp.");
     }
 
-    const existing = await this.load();
-    const effectiveRootSeq =
-      next.rootSequenceNumber ?? existing?.rootSequenceNumber ?? next.sequenceNumber;
-    if (existing) {
-      if (next.sequenceNumber < existing.sequenceNumber) {
-        throw new Error(
-          `Refused lowering sealed update floor sequenceNumber from ${existing.sequenceNumber} to ${next.sequenceNumber}.`,
-        );
-      }
-      if (
-        existing.rootSequenceNumber !== undefined &&
-        effectiveRootSeq < existing.rootSequenceNumber
-      ) {
-        throw new Error(
-          `Refused lowering sealed update floor rootSequenceNumber from ${existing.rootSequenceNumber} to ${effectiveRootSeq}.`,
-        );
-      }
-      if (compareRuntimeSemver(next.minInstalledVersion, existing.minInstalledVersion) < 0) {
-        throw new Error(
-          `Refused lowering sealed update floor version from v${existing.minInstalledVersion} to v${next.minInstalledVersion}.`,
-        );
-      }
-      const existingIssuedMs = Date.parse(existing.lastManifestIssuedAt);
-      if (Number.isFinite(existingIssuedMs) && nextIssuedMs < existingIssuedMs) {
-        throw new Error(
-          `Refused lowering sealed update floor issuedAt from ${existing.lastManifestIssuedAt} to ${next.lastManifestIssuedAt}.`,
-        );
-      }
-    }
-
     const updated: UpdateFloorState = {
-      version: 1,
-      sequenceNumber: next.sequenceNumber,
-      rootSequenceNumber: effectiveRootSeq,
-      minInstalledVersion: next.minInstalledVersion,
-      lastManifestIssuedAt: next.lastManifestIssuedAt,
+      ...advanceUpdateFloor(
+        await this.load(),
+        {
+          version: releaseVersion,
+          rootSequenceNumber: next.rootSequenceNumber,
+          sequenceNumber: next.sequenceNumber,
+          issuedAt: next.lastManifestIssuedAt,
+        },
+        {
+          ...(next.minInstalledVersion !== undefined
+            ? { installedVersion: next.minInstalledVersion }
+            : {}),
+          passedOverNewer: next.passedOverNewer === true,
+        },
+      ),
       updatedAt: new Date(this.nowMs()).toISOString(),
     };
     const serialized = `${JSON.stringify(updated, null, 2)}\n`;
@@ -1276,18 +1152,9 @@ export class UpdateFloorStore {
       return { ...verified, floor };
     }
     if (options.recordFloor !== false) {
-      const freshness = effectiveManifestFreshness(verified.manifest);
       const nextFloor = await this.advanceFloor({
-        sequenceNumber: freshness.sequenceNumber,
-        rootSequenceNumber: verified.manifest.sequenceNumber,
-        minInstalledVersion:
-          options.currentVersion &&
-          compareRuntimeSemver(options.currentVersion, verified.manifest.appVersion) > 0
-            ? options.currentVersion
-            : floor && compareRuntimeSemver(floor.minInstalledVersion, verified.manifest.appVersion) > 0
-              ? floor.minInstalledVersion
-              : verified.manifest.appVersion,
-        lastManifestIssuedAt: freshness.issuedAt,
+        ...manifestFloorEntry(verified.manifest),
+        ...(options.currentVersion ? { minInstalledVersion: options.currentVersion } : {}),
       });
       return { ...verified, floor: nextFloor };
     }
