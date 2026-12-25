@@ -87,7 +87,8 @@ export type SurgicalFileEdit =
       readonly sourcePath?: string;
       readonly extractKeys?: readonly string[];
       readonly extractPattern?: string;
-      readonly select?: ReportLineSelection;
+      /** Several: "the first warning and the last error". */
+      readonly select?: ReportLineSelection | readonly ReportLineSelection[];
       readonly instruction: string;
       readonly keepLines?: readonly LineSpan[];
     };

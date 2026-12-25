@@ -299,6 +299,7 @@ export function readEditSpecs(raw: unknown): EditSpecs {
       const sourcePath = text("sourcePath")?.trim();
       const extractPattern = text("extractPattern")?.trim();
       const select = readSelection(rec["select"]);
+      if (rec["select"] !== undefined && !select) return bad(`which lines go into "${relativePath}"`);
       edits.push({
         op,
         relativePath,
@@ -318,7 +319,15 @@ export function readEditSpecs(raw: unknown): EditSpecs {
   return { ok: true, edits };
 }
 
-function readSelection(raw: unknown): ReportLineSelection | undefined {
+function readSelection(raw: unknown): ReportLineSelection | readonly ReportLineSelection[] | undefined {
+  if (Array.isArray(raw)) {
+    const all = (raw as readonly unknown[]).slice(0, MAX_REPORT_KEYS).map(readOneSelection);
+    return all.length > 0 && all.every((s) => s !== undefined) ? all : undefined;
+  }
+  return readOneSelection(raw);
+}
+
+function readOneSelection(raw: unknown): ReportLineSelection | undefined {
   if (!isRecord(raw) || !Array.isArray(raw["kinds"])) return undefined;
   const kinds = raw["kinds"].filter(isKind);
   if (kinds.length === 0) return undefined;
