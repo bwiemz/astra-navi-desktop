@@ -86,7 +86,7 @@ describe("how the commands of a line hang together", () => {
   });
 
   it("says when a here document's text did not come with the line", () => {
-    const tree = parseShell("cat <<EOF", false);
+    const { tree } = parseShell("cat <<EOF", false);
     expect(tree.kind === "command" && tree.redirects[0]?.document).toEqual({
       body: "",
       read: false,

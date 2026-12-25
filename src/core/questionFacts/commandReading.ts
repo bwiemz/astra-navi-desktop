@@ -123,11 +123,13 @@ const newPart = (): Part => ({ words: [], writes: [], reads: [] });
 
 /** The commands of a line that is nothing but simple commands in a row; null for any other. */
 export function splitLine(command: string): { parts: Part[]; ops: string[] } | null {
+  const { tokens, understood } = shellTokens(command, false);
+  if (!understood) return null;
   const parts: Part[] = [];
   const ops: string[] = [];
   let part = newPart();
   let redirect: string | null = null;
-  for (const token of shellTokens(command, false)) {
+  for (const token of tokens) {
     if (token.kind === "op") {
       if (redirect !== null || !["&&", "||", ";", "\n", "|"].includes(token.op)) return null;
       if (part.words.length > 0) {
