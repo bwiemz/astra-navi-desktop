@@ -166,7 +166,8 @@ export function resolveStageGazeForCharacterState(
 
 /**
  * Builds 5 low-cost world-space proxy capsules covering head, torso, both arms, and lower body
- * (`~0.02 ms` CPU projection, zero synchronous GPU stalls).
+ * (`~0.02 ms` CPU projection, zero synchronous GPU stalls). The arms stand a little outside
+ * hers, so that long hair beside them takes a click too.
  */
 export function buildAvatarProxyCapsules(bounds: {
   centerX: number;
@@ -199,21 +200,21 @@ export function buildAvatarProxyCapsules(bounds: {
     },
     {
       name: "leftArm",
-      ax: cx - h * 0.15,
+      ax: cx - h * 0.21,
       ay: bottom + h * 0.74,
       az: 0,
-      bx: cx - h * 0.27,
-      by: bottom + h * 0.42,
+      bx: cx - h * 0.29,
+      by: bottom + h * 0.36,
       bz: 0,
       radius: h * 0.085,
     },
     {
       name: "rightArm",
-      ax: cx + h * 0.15,
+      ax: cx + h * 0.21,
       ay: bottom + h * 0.74,
       az: 0,
-      bx: cx + h * 0.27,
-      by: bottom + h * 0.42,
+      bx: cx + h * 0.29,
+      by: bottom + h * 0.36,
       bz: 0,
       radius: h * 0.085,
     },
