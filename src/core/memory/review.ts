@@ -989,11 +989,14 @@ export async function purgeForErasureCascadeMutation(
     vacuumed = db.vacuum();
   }
 
-  if (removedMemories > 0 || purgeIds.length > 0) {
+  // An edge can match where no note does: while the file still names it, it is back at the next
+  // start.
+  const fileChanges = removedMemories > 0 || purgeIds.length > 0 || purgedEdgeIds.length > 0;
+  if (fileChanges) {
     dropFromReviews(ctx.memories, purgeIds);
     await ctx.persist();
-    await ctx.purgeBackups();
   }
+  if (fileChanges || plan.matchedTurnIds.length > 0) await ctx.purgeBackups();
 
   return {
     purgedMemoryIds: purgeIds,
