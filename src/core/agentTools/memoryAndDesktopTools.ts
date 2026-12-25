@@ -29,6 +29,7 @@ import {
 } from "../memoryProvenance.ts";
 import { standingOf } from "../memory/noteStanding.ts";
 import { describeNoteAge } from "../memory/noteSuccession.ts";
+import { isHistoricalMemoryQuery, namesPast } from "../memory/pastQuestion.ts";
 import { mayDisagree } from "../polarity.ts";
 import { TOOLS } from "../permissions.ts";
 import { filterSupersededMemories, overtakenNotesFor } from "../recall.ts";
@@ -593,6 +594,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
           // Two lines: her words for the search and his request are read as separate sentences.
           const saidNow = host.currentOwnerMessage?.() ?? "";
           const queryForSupersede = `${input.query}\n${saidNow}`.trim();
+          const past = namesPast(input.query) || isHistoricalMemoryQuery(saidNow);
           const userAddress = host.userAddress?.();
           const saved = host.memory.all();
           const found = [
@@ -601,9 +603,11 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               saved,
               queryForSupersede,
               userAddress,
+              past,
             ),
             ...overtakenNotesFor(queryForSupersede, saved, {
               userAddress,
+              past,
               exclusionPolicy: host.exclusionPolicy ?? null,
               saidBefore: host.ownerWords?.().findLast((said) => said !== saidNow),
               skip: ({ id }) => rawFound.some((memory) => memory.id === id),
