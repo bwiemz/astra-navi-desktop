@@ -10,8 +10,8 @@ import android.content.SharedPreferences;
 import android.util.Log;
 
 /**
- * Periodic JobService polling Station GET /api/companion/state over pinned TLS and triggering
- * distinct Wear OS haptic alerts for approval waiting, urgent notifications, and mission completion.
+ * Looks at the PC every quarter of an hour and tells by the way the watch vibrates what has changed:
+ * a question waits, something urgent arrived, a task is finished.
  */
 public final class WatchPollerService extends JobService {
     private static final String TAG = "AstraWatchPoller";
@@ -84,9 +84,9 @@ public final class WatchPollerService extends JobService {
             Log.i(TAG, "New hybrid recovery proposal waiting on watch: " + curRecoveryId);
             WatchHaptics.vibrateApprovalWaiting(context);
         } else if (state.pendingApprovalsCount > 0
-                && !state.approvalId.isEmpty()
-                && !state.approvalId.equals(prevApproval)) {
-            Log.i(TAG, "New approval waiting on watch: " + state.approvalId);
+                && !state.approval.id.isEmpty()
+                && !state.approval.id.equals(prevApproval)) {
+            Log.i(TAG, "New approval waiting on watch: " + state.approval.id);
             WatchHaptics.vibrateApprovalWaiting(context);
         } else if (!prevMission.isEmpty() && state.activeMissionTitle.isEmpty()) {
             Log.i(TAG, "Mission completed on watch: " + prevMission);
@@ -97,7 +97,7 @@ public final class WatchPollerService extends JobService {
         }
 
         p.edit()
-                .putString(WatchStationClient.KEY_LAST_APPROVAL_ID, state.approvalId)
+                .putString(WatchStationClient.KEY_LAST_APPROVAL_ID, state.approval.id)
                 .putString(WatchStationClient.KEY_LAST_RECOVERY_ID, curRecoveryId)
                 .putString(WatchStationClient.KEY_LAST_MISSION_TITLE, state.activeMissionTitle)
                 .putInt(WatchStationClient.KEY_LAST_UNREAD, state.unreadNotifications)

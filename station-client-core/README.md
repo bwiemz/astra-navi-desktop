@@ -11,3 +11,6 @@ Pure-Java Android-compatible library shared across:
 - **`TokenVault`**: `AndroidKeyStore` AES-256-GCM (`256`-bit key, `12`-byte random IV, `128`-bit auth tag, logical key AAD binding), zero plaintext fallback, transparent legacy plaintext migration.
 - **`PrivateMeshValidator`**: fail-closed validator accepting only private RFC1918, Tailscale CGNAT (`100.64.0.0/10`), Tailscale MagicDNS (`*.ts.net`), ULA IPv6 (`fc00::/7`), or loopback (`127.0.0.1` / `::1`) paired with a 64-hex DER SHA-256 fingerprint. Rejects link-local `169.254.0.0/16` and `fe80::/10`.
 - **`StationWireHelper`**: shared 5-endpoint (`desktop`, `phone`, `watch`, `room_voice_pe`, `xr_hud`) constants, bounded stream reading, and fail-closed `pcOnly` high-impact action classification (`shell`, `file_write`, `credential`, `payment`).
+
+## Also shared
+- **`AstraFace`**: the small drawn face (widgets, notifications, watch), from shapes only: no picture files.

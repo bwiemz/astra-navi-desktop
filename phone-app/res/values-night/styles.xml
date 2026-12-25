@@ -1,12 +1,39 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- The phone is in its dark mode: the colours her page uses then. -->
-    <color name="page">#12152B</color>
-    <color name="card">#252A4D</color>
-    <color name="text">#F4F1E4</color>
-    <color name="soft">#B4B8D6</color>
-    <color name="top">#090B1A</color>
-    <color name="top_text">#FFFDF6</color>
+    <color name="page">#081427</color>
+    <color name="card">#10233F</color>
+    <color name="card_2">#18325A</color>
+    <color name="field">#0B1B34</color>
+    <color name="field_line">#587AA6</color>
+    <color name="line">#1F96CDFF</color>
+    <color name="text">#EAF6FF</color>
+    <color name="soft">#ADC4E0</color>
+    <color name="quietest">#8DA7C9</color>
+    <color name="sky">#62E3FF</color>
+    <color name="sky_text">#62E3FF</color>
+    <color name="on_sky">#03131F</color>
+    <color name="sky_soft">#2162E3FF</color>
+    <color name="quiet_button">#2B76ACFF</color>
+    <color name="blush">#FF8AC2</color>
+    <color name="blush_text">#FF9BCB</color>
+    <color name="sun">#FFC873</color>
+    <color name="sun_soft">#24FFC266</color>
+    <color name="danger">#FF9384</color>
+    <color name="danger_soft">#29FF6E5A</color>
+    <color name="ok">#6CF5C2</color>
+    <color name="mine">#1C3D6B</color>
+    <color name="top">#081427</color>
+    <color name="top_text">#EAF6FF</color>
+    <color name="disc_hi">#27548A</color>
+    <color name="disc_lo">#10233F</color>
+    <color name="mood_calm">#62E3FF</color>
+    <color name="mood_warm">#FF8AC2</color>
+    <color name="mood_think">#7FB0FF</color>
+    <color name="mood_low">#9AA8DE</color>
+    <color name="ripple">#29EAF6FF</color>
+    <color name="scrim">#A8020812</color>
+
     <bool name="night">true</bool>
 
     <!--
@@ -15,10 +42,26 @@
     -->
     <style name="Station" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/page</item>
-        <item name="android:statusBarColor">@color/top</item>
-        <item name="android:navigationBarColor">@color/card</item>
+        <item name="android:colorBackground">@color/page</item>
+        <item name="android:statusBarColor">@color/page</item>
+        <item name="android:navigationBarColor">@color/page</item>
+        <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
-        <item name="android:colorAccent">@color/blush</item>
+        <item name="android:colorAccent">@color/sky_text</item>
+        <item name="android:colorControlHighlight">@color/ripple</item>
         <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/soft</item>
+        <item name="android:textColorHint">@color/quietest</item>
+        <item name="android:textCursorDrawable">@drawable/cursor</item>
+        <item name="android:alertDialogTheme">@style/StationDialog</item>
+    </style>
+
+    <!-- The system's own dialogs, used where a store rule asks for one, in the app's colours. -->
+    <style name="StationDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg</item>
+        <item name="android:colorAccent">@color/sky_text</item>
+        <item name="android:textColorPrimary">@color/text</item>
+        <item name="android:textColorSecondary">@color/soft</item>
+        <item name="android:buttonBarButtonStyle">@style/StationDialogButton</item>
     </style>
 </resources>

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The same balloon and spark in one shape, for launchers that colour icons after the wallpaper. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FF000000"
+        android:fillType="evenOdd"
+        android:pathData="M33,31h42a9,9 0 0 1 9,9v26a9,9 0 0 1 -9,9H55l-13,11v-11h-9a9,9 0 0 1 -9,-9V40a9,9 0 0 1 9,-9z M54,38l4.2,10.3L68.5,52.5l-10.3,4.2L54,67l-4.2,-10.3L39.5,52.5l10.3,-4.2z" />
+</vector>

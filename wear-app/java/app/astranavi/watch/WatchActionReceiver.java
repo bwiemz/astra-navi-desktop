@@ -7,8 +7,8 @@ import android.util.Log;
 import org.json.JSONObject;
 
 /**
- * Non-exported receiver executing one-tap Watch Tile Approve / Deny and PTT dispatches
- * over certificate-pinned TLS with Wear OS haptic feedback.
+ * Sends one answer, message or sign of life over pinned TLS on behalf of this app. Not exported:
+ * no other app can reach it.
  */
 public final class WatchActionReceiver extends BroadcastReceiver {
     private static final String TAG = "AstraWatchAction";
@@ -147,7 +147,7 @@ public final class WatchActionReceiver extends BroadcastReceiver {
                                                             true,
                                                             200,
                                                             text,
-                                                            relay.detail,
+                                                            "",
                                                             "happy",
                                                             null);
                                         }

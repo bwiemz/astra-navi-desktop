@@ -11,13 +11,13 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ShortcutInfo;
 import android.content.pm.ShortcutManager;
-import android.graphics.Color;
 import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.util.Log;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.Locale;
 import org.json.JSONObject;
 
 /**
@@ -82,13 +82,30 @@ final class LiveMissionNotificationHelper {
         }
         int total = Math.max(1, mission.optInt("totalSteps", 1));
         int done = Math.max(0, Math.min(total, mission.optInt("doneSteps", 0)));
-        String status = stateJson.optString("status", "running").trim();
+        String status = phase(context, mission.optString("state", ""));
         String roomLabel = extractActiveRoomLabel(stateJson);
         if (!roomLabel.isEmpty()) {
-            status = status + " · Room: " + roomLabel;
+            status = context.getString(R.string.live_mission_in_room, status, roomLabel);
         }
         return postOrUpdateMissionProgress(
                 context, title, done, total, status, CompanionStateStore.isLiveBubbleEnabled(context));
+    }
+
+    /** How the PC's word for the state of a task reads to a person. */
+    static String phase(Context context, String state) {
+        switch (state.trim().toLowerCase(Locale.ROOT)) {
+            case "awaiting_approval":
+                return context.getString(R.string.phase_waiting);
+            case "planned":
+                return context.getString(R.string.phase_planned);
+            case "blocked":
+            case "cancelled":
+                return context.getString(R.string.phase_stopped);
+            case "completed":
+                return context.getString(R.string.phase_done);
+            default:
+                return context.getString(R.string.phase_working);
+        }
     }
 
     static String extractActiveRoomLabel(JSONObject stateJson) {
@@ -138,7 +155,9 @@ final class LiveMissionNotificationHelper {
                         ? context.getString(R.string.live_mission_fallback_title)
                         : missionTitle.trim();
         String safePhase =
-                phaseText == null || phaseText.trim().isEmpty() ? "Running" : phaseText.trim();
+                phaseText == null || phaseText.trim().isEmpty()
+                        ? context.getString(R.string.phase_working)
+                        : phaseText.trim();
         String body =
                 context.getString(
                         R.string.live_mission_progress_body, safeDone, safeTotal, safePhase);
@@ -154,8 +173,7 @@ final class LiveMissionNotificationHelper {
                         PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         Notification.Builder builder =
-                new Notification.Builder(context, CHANNEL_ID)
-                        .setSmallIcon(R.mipmap.ic_launcher)
+                Notices.builder(context, CHANNEL_ID)
                         .setContentTitle(safeTitle)
                         .setContentText(body)
                         .setContentIntent(openPi)
@@ -166,7 +184,7 @@ final class LiveMissionNotificationHelper {
         boolean progressStyleApplied = false;
         boolean promoted = false;
         if (Build.VERSION.SDK_INT >= 36 && canPostPromotedNotifications(nm)) {
-            progressStyleApplied = applyAndroid16ProgressStyle(builder, safeDone, safeTotal);
+            progressStyleApplied = applyAndroid16ProgressStyle(context, builder, safeDone, safeTotal);
             if (progressStyleApplied) {
                 setRequestPromotedOngoing(builder, true);
                 setShortCriticalText(builder, safeDone + "/" + safeTotal);
@@ -213,7 +231,8 @@ final class LiveMissionNotificationHelper {
 
         Icon avatarIcon =
                 Icon.createWithBitmap(
-                        AstraFaceRenderer.render(AstraFaceRenderer.Expression.FOCUSED_MISSION, 128));
+                        AstraFaceRenderer.render(
+                                context, AstraFaceRenderer.Expression.FOCUSED_MISSION, 128));
         Person astraPerson =
                 new Person.Builder()
                         .setName(context.getString(R.string.app_name))
@@ -263,8 +282,7 @@ final class LiveMissionNotificationHelper {
                         .addMessage(statusBody, System.currentTimeMillis(), astraPerson);
 
         Notification bubbleNotif =
-                new Notification.Builder(context, BUBBLE_CHANNEL_ID)
-                        .setSmallIcon(R.mipmap.ic_launcher)
+                Notices.builder(context, BUBBLE_CHANNEL_ID)
                         .setCategory(Notification.CATEGORY_MESSAGE)
                         .setShortcutId(BUBBLE_SHORTCUT_ID)
                         .setStyle(style)
@@ -292,7 +310,7 @@ final class LiveMissionNotificationHelper {
      * so compilation against android-35/android.jar stays warning-free under -Xlint:all -Werror.
      */
     private static boolean applyAndroid16ProgressStyle(
-            Notification.Builder builder, int doneSteps, int totalSteps) {
+            Context context, Notification.Builder builder, int doneSteps, int totalSteps) {
         try {
             Class<?> styleCls = Class.forName("android.app.Notification$ProgressStyle");
             Class<?> segmentCls = Class.forName("android.app.Notification$ProgressStyle$Segment");
@@ -302,7 +320,7 @@ final class LiveMissionNotificationHelper {
             Constructor<?> segCtor = segmentCls.getDeclaredConstructor(int.class);
             Method segSetColor = segmentCls.getMethod("setColor", int.class);
             Object seg = segCtor.newInstance(totalSteps);
-            segSetColor.invoke(seg, Color.parseColor("#6EA8FE"));
+            segSetColor.invoke(seg, context.getColor(R.color.sky));
 
             Method addSeg = styleCls.getMethod("addProgressSegment", segmentCls);
             addSeg.invoke(progressStyle, seg);
@@ -312,7 +330,7 @@ final class LiveMissionNotificationHelper {
             Method addPt = styleCls.getMethod("addProgressPoint", pointCls);
             for (int step = 1; step <= totalSteps; step++) {
                 Object pt = ptCtor.newInstance(step);
-                ptSetColor.invoke(pt, step <= doneSteps ? Color.parseColor("#34D399") : Color.parseColor("#94A3B8"));
+                ptSetColor.invoke(pt, context.getColor(step <= doneSteps ? R.color.ok : R.color.quietest));
                 addPt.invoke(progressStyle, pt);
             }
 
@@ -369,7 +387,6 @@ final class LiveMissionNotificationHelper {
     }
 
     private static void ensureLiveChannel(Context context, NotificationManager nm) {
-        if (nm.getNotificationChannel(CHANNEL_ID) != null) return;
         NotificationChannel channel =
                 new NotificationChannel(
                         CHANNEL_ID,
@@ -380,7 +397,6 @@ final class LiveMissionNotificationHelper {
     }
 
     private static void ensureBubbleChannel(Context context, NotificationManager nm) {
-        if (nm.getNotificationChannel(BUBBLE_CHANNEL_ID) != null) return;
         NotificationChannel channel =
                 new NotificationChannel(
                         BUBBLE_CHANNEL_ID,

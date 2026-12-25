@@ -1,18 +1,32 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="watch_bg">#090B1A</color>
-    <color name="watch_card">#1B1F3B</color>
-    <color name="watch_sky">#59C8F5</color>
-    <color name="watch_blush">#FF6FA3</color>
-    <color name="watch_sun">#FFE27A</color>
-    <color name="watch_text">#FFFDF6</color>
-    <color name="watch_soft">#B4B8D6</color>
+    <!--
+      The night colours of her page. A watch is always dark, on a ground that is really black,
+      so that the display lights only what is drawn.
+    -->
+    <color name="watch_bg">#000000</color>
+    <color name="watch_card">#10233F</color>
+    <color name="watch_sky">#62E3FF</color>
+    <color name="watch_on_sky">#03131F</color>
+    <color name="watch_blush">#FF8AC2</color>
+    <color name="watch_sun">#FFC873</color>
+    <color name="watch_text">#EAF6FF</color>
+    <color name="watch_soft">#ADC4E0</color>
+    <color name="watch_line">#587AA6</color>
+    <color name="watch_ripple">#33EAF6FF</color>
+    <color name="watch_think">#7FB0FF</color>
+    <color name="watch_low">#9AA8DE</color>
+    <color name="disc_hi">#27548A</color>
+    <color name="disc_lo">#10233F</color>
 
     <style name="WatchStation" parent="@android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/watch_bg</item>
+        <item name="android:colorBackground">@color/watch_bg</item>
         <item name="android:statusBarColor">@color/watch_bg</item>
         <item name="android:navigationBarColor">@color/watch_bg</item>
         <item name="android:colorAccent">@color/watch_sky</item>
         <item name="android:textColorPrimary">@color/watch_text</item>
+        <item name="android:textColorSecondary">@color/watch_soft</item>
+        <item name="android:textColorHint">@color/watch_soft</item>
     </style>
 </resources>

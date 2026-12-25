@@ -4,6 +4,8 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import app.astranavi.station.llm.OnDeviceLlmEngine;
 import java.io.File;
+import java.util.ArrayList;
+import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -87,6 +89,8 @@ final class CompanionStateStore {
             "presence_bg_location_disclosure_accepted";
 
     static final long DEFAULT_PRESENCE_DEBOUNCE_MS = 30_000L;
+    /** Long enough for every app on a full phone: a list cut short would let the rest through. */
+    private static final int MAX_APP_LIST = 32_000;
 
     static final class OfflineContextSummary {
         final String activeObjectiveTitle;
@@ -117,29 +121,22 @@ final class CompanionStateStore {
                     || !pendingHandoffTitle.isEmpty();
         }
 
-        String buildWhereWereWeSummary() {
-            StringBuilder sb = new StringBuilder();
+        /** What the PC last told this phone, in a few plain sentences. */
+        String buildWhereWereWeSummary(Context context) {
+            List<String> parts = new ArrayList<>();
             if (!activeObjectiveTitle.isEmpty()) {
-                sb.append("Active objective: ").append(activeObjectiveTitle).append(".");
+                parts.add(context.getString(R.string.recap_working_on, activeObjectiveTitle));
             }
             if (!pendingRecoveryStep.isEmpty()) {
-                if (sb.length() > 0) sb.append(" ");
-                sb.append("Pending recovery: ").append(pendingRecoveryStep).append(".");
+                parts.add(context.getString(R.string.recap_another_way, pendingRecoveryStep));
             }
             if (!pendingHandoffTitle.isEmpty()) {
-                if (sb.length() > 0) sb.append(" ");
-                sb.append("Pending handoff: ").append(pendingHandoffTitle).append(".");
+                parts.add(context.getString(R.string.recap_left_open, pendingHandoffTitle));
             }
-            if (sb.length() == 0) {
-                sb.append("No active mission cached from PC yet.");
+            if (parts.isEmpty()) {
+                parts.add(context.getString(R.string.offline_mission_context_empty));
             }
-            if (queuedTurnCount > 0) {
-                sb.append(" ")
-                        .append(queuedTurnCount)
-                        .append(queuedTurnCount == 1 ? " offline turn" : " offline turns")
-                        .append(" queued for sync.");
-            }
-            return sb.toString();
+            return String.join("\n", parts);
         }
     }
 
@@ -353,16 +350,6 @@ final class CompanionStateStore {
                 String failedTitle = clip(firstRecovery.optString("failedStepTitle", ""), 120);
                 String proposedTitle = clip(firstRecovery.optString("proposedStepTitle", ""), 120);
                 String stepDetail = !proposedTitle.isEmpty() ? proposedTitle : failedTitle;
-                String recoveryStepLabel =
-                        "Step "
-                                + stepNum
-                                + " ("
-                                + attempt
-                                + "/"
-                                + maxAttempts
-                                + ")"
-                                + (stepDetail.isEmpty() ? "" : (": " + stepDetail))
-                                + (pcOnly ? " · PC-only" : "");
                 ed.putString(
                                 KEY_RECOVERY_PROPOSAL_ID,
                                 clip(firstRecovery.optString("proposalId", ""), 80))
@@ -370,7 +357,7 @@ final class CompanionStateStore {
                         .putInt(KEY_RECOVERY_TOTAL_STEPS, totalSteps)
                         .putString(KEY_RECOVERY_FAILED_TITLE, failedTitle)
                         .putString(KEY_RECOVERY_PROPOSED_TITLE, proposedTitle)
-                        .putString(KEY_PENDING_RECOVERY_STEP, clip(recoveryStepLabel, 140))
+                        .putString(KEY_PENDING_RECOVERY_STEP, stepDetail)
                         .putInt(KEY_RECOVERY_ATTEMPT, attempt)
                         .putInt(KEY_RECOVERY_MAX_ATTEMPTS, maxAttempts)
                         .putBoolean(KEY_RECOVERY_PC_ONLY, pcOnly);
@@ -470,10 +457,6 @@ final class CompanionStateStore {
                 && p.getString(KEY_RECOVERY_PROPOSAL_ID, "").isEmpty()) {
             ed.putString(KEY_RECOVERY_PROPOSAL_ID, clip(proposalId, 80));
         }
-        String step = nonNull(p.getString(KEY_PENDING_RECOVERY_STEP, ""), "");
-        if (!step.isEmpty() && !step.contains("PC-only")) {
-            ed.putString(KEY_PENDING_RECOVERY_STEP, clip(step + " · PC-only", 140));
-        }
         ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis()).apply();
     }
 
@@ -554,22 +537,9 @@ final class CompanionStateStore {
         }
         String recoveryStep = nonNull(p.getString(KEY_PENDING_RECOVERY_STEP, ""), "");
         if (recoveryStep.isEmpty() && p.getInt(KEY_RECOVERY_COUNT, 0) > 0) {
-            int stepNum = Math.max(1, p.getInt(KEY_RECOVERY_STEP_NUMBER, 1));
-            int attempt = Math.max(1, p.getInt(KEY_RECOVERY_ATTEMPT, 1));
-            int max = Math.max(1, p.getInt(KEY_RECOVERY_MAX_ATTEMPTS, 2));
             String proposed = nonNull(p.getString(KEY_RECOVERY_PROPOSED_TITLE, ""), "");
             String failed = nonNull(p.getString(KEY_RECOVERY_FAILED_TITLE, ""), "");
-            String detail = !proposed.isEmpty() ? proposed : failed;
-            recoveryStep =
-                    "Step "
-                            + stepNum
-                            + " ("
-                            + attempt
-                            + "/"
-                            + max
-                            + ")"
-                            + (detail.isEmpty() ? "" : (": " + detail))
-                            + (p.getBoolean(KEY_RECOVERY_PC_ONLY, false) ? " · PC-only" : "");
+            recoveryStep = !proposed.isEmpty() ? proposed : failed;
         }
         String handoffTitle = nonNull(p.getString(KEY_PENDING_HANDOFF_TITLE, ""), "");
         if (handoffTitle.isEmpty()) {
@@ -602,8 +572,8 @@ final class CompanionStateStore {
     static void setNotifForwardConfig(
             Context context, boolean enabled, String allowlistCsv, String denylistCsv) {
         SharedPreferences.Editor ed = prefs(context).edit().putBoolean(KEY_NOTIF_FORWARD_ENABLED, enabled);
-        if (allowlistCsv != null) ed.putString(KEY_NOTIF_ALLOWLIST, clip(allowlistCsv, 1000));
-        if (denylistCsv != null) ed.putString(KEY_NOTIF_DENYLIST, clip(denylistCsv, 1000));
+        if (allowlistCsv != null) ed.putString(KEY_NOTIF_ALLOWLIST, clip(allowlistCsv, MAX_APP_LIST));
+        if (denylistCsv != null) ed.putString(KEY_NOTIF_DENYLIST, clip(denylistCsv, MAX_APP_LIST));
         ed.apply();
     }
 
