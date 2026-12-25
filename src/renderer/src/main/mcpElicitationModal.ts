@@ -224,8 +224,18 @@ export function mountMcpElicitationModal(
       if (!typing) event.preventDefault();
     }
   };
+  /** One press answers one thing: while this lies on top, Escape is for it, wherever the focus is. */
+  const onEscape = (event: KeyboardEvent): void => {
+    if (event.key !== "Escape" || host.hidden) return;
+    // While text is being composed it closes the list of candidates.
+    if (event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat && isMeant()) sayNotNow();
+  };
   host.addEventListener("pointerdown", onPointerDown, true);
   host.addEventListener("keydown", onKeyDown, true);
+  doc.addEventListener("keydown", onEscape, true);
   doc.addEventListener("visibilitychange", justAppeared);
 
   const showCard = (card: HTMLElement): void => {
@@ -298,6 +308,18 @@ export function mountMcpElicitationModal(
     prompt.stepUpRequired === true ||
     (prompt.sensitiveFields?.length ?? 0) > 0;
 
+  /** "Not now", or "Close" for one that can't be shown. */
+  const sayNotNow = (): void => {
+    if (activePrompt) {
+      void sendDecision({ requestId: activePrompt.requestId, action: "cancel" });
+      return;
+    }
+    if (activeMalformedId && activeMalformedId !== "malformed") {
+      void api.respond({ requestId: activeMalformedId, action: "cancel" }).catch(() => undefined);
+    }
+    advanceQueue();
+  };
+
   const handleApproveClick = (): void => {
     if (!activePrompt || submitting) return;
     if (activePrompt.mode === "url") {
@@ -368,11 +390,7 @@ export function mountMcpElicitationModal(
     cancelBtn.className = "button";
     cancelBtn.textContent = "Close";
     cancelBtn.addEventListener("click", (event) => {
-      if (!isMeant(event)) return;
-      if (activeMalformedId && activeMalformedId !== "malformed") {
-        void api.respond({ requestId: activeMalformedId, action: "cancel" }).catch(() => undefined);
-      }
-      advanceQueue();
+      if (isMeant(event)) sayNotNow();
     });
 
     actions.append(cancelBtn, disabledApprove);
@@ -433,11 +451,6 @@ export function mountMcpElicitationModal(
 
     // Keyboard safety: NEVER allow Enter to auto-confirm high-impact or URL-mode requests!
     formEl.addEventListener("keydown", (ev) => {
-      if (ev.key === "Escape") {
-        ev.preventDefault();
-        if (isMeant()) void sendDecision({ requestId: prompt.requestId, action: "cancel" });
-        return;
-      }
       if (ev.key === "Enter") {
         // On a button it presses that button.
         if ((ev.target as Element | null)?.closest("button")) return;
@@ -572,7 +585,7 @@ export function mountMcpElicitationModal(
     cancelBtn.className = "button";
     cancelBtn.textContent = "Not now";
     cancelBtn.addEventListener("click", (event) => {
-      if (isMeant(event)) void sendDecision({ requestId: prompt.requestId, action: "cancel" });
+      if (isMeant(event)) sayNotNow();
     });
 
     const declineBtn = doc.createElement("button");
@@ -655,6 +668,7 @@ export function mountMcpElicitationModal(
       unsubResolved();
       host.removeEventListener("pointerdown", onPointerDown, true);
       host.removeEventListener("keydown", onKeyDown, true);
+      doc.removeEventListener("keydown", onEscape, true);
       doc.removeEventListener("visibilitychange", justAppeared);
       queue.length = 0;
       hideModal();

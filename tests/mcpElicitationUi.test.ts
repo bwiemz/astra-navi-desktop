@@ -7,6 +7,7 @@ import {
   type HTMLFormElement,
   type HTMLInputElement,
   type HTMLSelectElement,
+  type KeyboardEvent as HappyKeyboardEvent,
 } from "happy-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { McpElicitationController } from "../src/core/mcpElicitation.ts";
@@ -502,6 +503,53 @@ describe("MCP 2026-07-28 Elicitation Desktop IPC Broker & Interactive Modal UI",
     expect(answers).toEqual([]);
     enter(tick);
     expect(answers).toEqual([["a", "accept"]]);
+    modal?.dispose();
+  });
+
+  it("answers to Escape wherever the focus is, and what lies under it hears nothing of it", async () => {
+    const { win, doc, modal, answers, button } = openWithAnswers();
+    const under: string[] = [];
+    win.addEventListener("keydown", (event) => under.push((event as HappyKeyboardEvent).key));
+    doc.addEventListener("keydown", () => under.push("document"));
+    const escape = (from: { dispatchEvent(event: Event): unknown }, more: object = {}): void => {
+      const event = new win.KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+        ...more,
+      });
+      from.dispatchEvent(event as unknown as Event);
+    };
+    const body = doc.body as unknown as { dispatchEvent(event: Event): unknown };
+    modal?.showPrompt(simple("a"));
+    // In the first moment, and from a key held down since before, it is not an answer.
+    escape(body);
+    aMomentLater();
+    escape(body, { repeat: true });
+    expect([answers, under]).toEqual([[], []]);
+    escape(body);
+    expect(answers).toEqual([["a", "cancel"]]);
+    // Pressed twice, it still answers one thing.
+    escape(button("cancel") as unknown as typeof body);
+    expect([answers, under]).toEqual([[["a", "cancel"]], []]);
+    await vi.waitFor(() => expect(modal?.getActivePrompt()).toBeNull());
+    escape(body);
+    expect(under).toEqual(["document", "Escape"]);
+    modal?.dispose();
+  });
+
+  it("closes the list of candidates with Escape while he composes a word, and nothing else", () => {
+    const { win, doc, modal, answers } = openWithAnswers();
+    modal?.showPrompt(simple("a"));
+    aMomentLater();
+    const heard: string[] = [];
+    win.addEventListener("keydown", (event) => heard.push((event as HappyKeyboardEvent).key));
+    const field = doc.getElementById("mcp-elicit-input-ok") as HTMLElement;
+    field.dispatchEvent(
+      new win.KeyboardEvent("keydown", { key: "Escape", bubbles: true, isComposing: true }),
+    );
+    expect(answers).toEqual([]);
+    expect(heard).toEqual(["Escape"]);
     modal?.dispose();
   });
 
