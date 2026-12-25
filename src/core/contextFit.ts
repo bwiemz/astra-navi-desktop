@@ -708,15 +708,19 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     while (droppedMessages < sameCut.dropped && lastUserIdx() > first) dropOldest();
   }
 
-  // What a new cut comes down to. Only what is earlier than this turn can be cut for it.
-  const activeTokens = count(
-    [...wire.slice(0, first), ...wire.slice(Math.max(first, lastUserIdx()))],
-    tools,
-  );
-  const cutTo =
-    cut === undefined
-      ? budget
-      : Math.min(budget, activeTokens + Math.max(0, budget - activeTokens) * CUT_TO);
+  // What a new cut comes down to. Only what is earlier than this turn can be cut for it. A message
+  // that alone takes more than a cut frees leads to another cut with the next one in any case, so
+  // for it no more goes than must.
+  const activeStartsAt = Math.max(first, lastUserIdx());
+  const activeTokens = count([...wire.slice(0, first), ...wire.slice(activeStartsAt)], tools);
+  const freed = Math.max(0, budget - activeTokens) * (1 - CUT_TO);
+  const muchSaid =
+    activeStartsAt === wire.length - 1 && activeTokens - count(wire.slice(0, first), tools) > freed;
+  const cutTo = cut === undefined || muchSaid ? budget : budget - freed;
+  const oldestTokens = (): number => {
+    const next = wire.findIndex((m, i) => i > first && m.role === "user");
+    return count(wire, tools) - count([...wire.slice(0, first), ...wire.slice(next)], tools);
+  };
   const cutEnough = (): boolean => count(wire, tools) <= cutTo;
   const rememberCut = (): void => {
     if (!cut) return;
@@ -760,6 +764,8 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
         const soleEarlierTokens = estimateWireTokens(wire.slice(first, curLastUser));
         if (droppedTurns === 0 && soleEarlierTokens <= COMPACTION_NOTICE_FLOOR_TOKENS) break;
       }
+      // A page he pasted, larger than all the cut is to free: it goes when it must.
+      if (cut && fits() && oldestTokens() > freed) break;
       dropOldest();
     }
   }

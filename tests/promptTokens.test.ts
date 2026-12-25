@@ -256,6 +256,55 @@ describe("cutting a conversation that has grown too long", () => {
     );
   });
 
+  describe("with a page pasted that takes much of the window", () => {
+    /** A token is a character here; her instructions take 10,200 of 20,000. */
+    const count = (messages: readonly WireContextMessage[]): number =>
+      messages.reduce(
+        (tokens, { role, content }) =>
+          tokens + (role === "system" ? 10_200 : 5 + withoutDroppedNotice(String(content)).length),
+        0,
+      );
+    /** Says these many characters, one message each, and answers with 200. */
+    function pasted(sizes: readonly number[], cut?: ContextCut): WireContextMessage[][] {
+      const history: WireContextMessage[] = [{ role: "system", content: "You are Astra." }];
+      return sizes.map((size, n) => {
+        history.push({ role: "user", content: `${n}:`.padEnd(size, "w") });
+        const fit = fitWireMessagesToContext(history, [], 20_000, { count, ...(cut ? { cut } : {}) });
+        expect(fit.estimatedTokens).toBeLessThanOrEqual(20_000);
+        history.push({ role: "assistant", content: `${n}:`.padEnd(200, "a") });
+        return fit.messages;
+      });
+    }
+    const said = (messages: WireContextMessage[] | undefined): number[] =>
+      (messages ?? [])
+        .filter((message) => message.role === "user")
+        .map((message) => Number.parseInt(withoutDroppedNotice(String(message.content)), 10));
+    const small = Array<number>(14).fill(100);
+
+    it("sends as much of the talk before it as fits", () => {
+      for (const pages of [[6_500], [4_000, 4_000], [5_000, 5_000]]) {
+        const sizes = [...small, ...pages];
+        expect(said(pasted(sizes, new ContextCut()).at(-1)), String(pages)).toEqual(
+          said(pasted(sizes).at(-1)),
+        );
+      }
+    });
+
+    it("keeps the first page while there is room for both, and cuts for it once", () => {
+      const sent = pasted([...small, 4_000, 4_000, 100, 100, 100, 100], new ContextCut());
+      for (const messages of sent.slice(15)) expect(said(messages)).toContain(14);
+      expect(startedOver(sent.slice(16))).toBe(0);
+    });
+
+    it("still cuts well for a small message, and as seldom", () => {
+      const many = Array.from({ length: 200 }, (_, n) => 20 + ((n * 7_919) % 160));
+      const seldom = startedOver(pasted(many, new ContextCut()));
+      expect(seldom).toBeGreaterThan(3);
+      expect(seldom).toBeLessThanOrEqual(16);
+      expect(startedOver(pasted(many))).toBeGreaterThan(100);
+    });
+  });
+
   it("does not cut another conversation where the last one was cut", () => {
     const cut = new ContextCut();
     talk(40, cut);
