@@ -138,7 +138,8 @@ export const DEVICE_STATE_RE = new RegExp(DEVICE_ACTION_WORDS.map((words) => wor
 export const DEVICE_NEWS_RE = new RegExp(
   String.raw`(?<!\b(?:if|when|once|while|unless|until|whether)\s+(?:(?:the|your)\s+)?)(?:${[
     ...DEVICE_ACTION_WORDS.flatMap((words) => words.news ?? []),
-    String.raw`\byour\s+(?:[\w-]+\s+){0,2}?[\w-]+(?:${PASSIVE_EVENT_AUX}|${IS})cancell?ed\b${NOT_BY_OTHERS}`,
+    // "Your trip was cancelled, that must hurt" is his own news.
+    String.raw`\byour\s+(?:[\w-]+\s+){0,2}?[\w-]+(?:\s+(?:is|are|(?:has|have)(?:\s+\w+)?\s+been)|'s(?:\s+been)?)\s+(?:(?:now|just|already)\s+)?cancell?ed\b${NOT_BY_OTHERS}`,
   ].join("|")})`,
   "i",
 );

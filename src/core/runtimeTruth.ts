@@ -5,6 +5,7 @@ import {
   detectClaimWithoutRememberSave as detectClaimWithoutRememberSaveImpl,
   MUTATION_VERB_RE,
   normalizeTextForTruthChecks as normalizeTextForTruthChecksImpl,
+  tellsOfAChangeByOthers,
 } from "./runtimeTruth/claimPatterns.ts";
 import { splitAssertionClauses as splitAssertionClausesImpl } from "./runtimeTruth/clauseSplitter.ts";
 import {
@@ -212,6 +213,8 @@ export class CpuSpanVerifier {
         const kinds = inferReceiptActionKinds(r);
         return kinds.length > 0 && kinds.every((k) => k === "read_only" || k === "file_read");
       });
+    // A connector shows her what others did: an order in his mail, a ticket that was closed.
+    const readAConnector = verifiedReceipts.some((r) => r.tool.startsWith("mcp:"));
     const executedToolsSummary = [
       ...new Set(receipts.map((r) => `${r.tool} [${r.postConditionStatus}]`)),
     ].join(", ");
@@ -290,7 +293,11 @@ export class CpuSpanVerifier {
                   receipts.length === 0
                     ? "Claimed completed action with zero executed tool receipts."
                     : `Claimed completed action without any verified tool receipt (executed: ${executedToolsSummary}).`;
-              } else if (allVerifiedReadOnly && MUTATION_VERB_RE.test(entry.clause.text)) {
+              } else if (
+                allVerifiedReadOnly &&
+                MUTATION_VERB_RE.test(entry.clause.text) &&
+                !(readAConnector && tellsOfAChangeByOthers(entry.clause.text))
+              ) {
                 genericFailReason ??= `Claimed mutating action when only read-only tool receipts ran (${executedToolsSummary}).`;
               }
             }

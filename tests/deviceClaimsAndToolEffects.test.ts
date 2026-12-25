@@ -524,6 +524,14 @@ describe("how things are, as against what she did", () => {
     kept([ran("nmcli radio wifi", "disabled")], ["Wi-Fi is now off."]);
   });
 
+  it("lets her tell what she read through a connector, and not that she did it", () => {
+    const mail = call("mcp:gmail.search", { q: "order" }, "Your order 12 has been cancelled.");
+    kept([mail], ["Your order has been cancelled.", "Your subscription is cancelled.", "The issue was fixed in 2.1."]);
+    caught([mail], ["I cancelled your order.", "I've fixed the issue.", "Your reminder has been cancelled."]);
+    caught([call("read_file", { path: "a.ts" }, "code")], ["The bug has been fixed."]);
+    kept([], ["Your trip was cancelled, that must hurt."]);
+  });
+
   it("tells what someone else did from what is said to be done", () => {
     kept([], [
       "She opened the file and saved it.",

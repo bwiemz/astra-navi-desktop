@@ -628,6 +628,13 @@ export const MUTATION_VERB_RE = new RegExp(
   "i",
 );
 
+const CHANGED_BY_WHOEVER_RE = new RegExp(`${PASSIVE_AUX_REQUIRED}${MUTATION_VERB_RE.source}`, "i");
+
+/** "Your order has been cancelled": says that it happened, and not that she did it. */
+export function tellsOfAChangeByOthers(clause: string): boolean {
+  return CHANGED_BY_WHOEVER_RE.test(clause) && !ACTOR_SUBJECT_PRESENT_RE.test(clause);
+}
+
 export function matchNotGuardedByPrefix(re: RegExp, sentence: string): boolean {
   const m = re.exec(sentence);
   if (!m) return false;
