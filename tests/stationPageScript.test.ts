@@ -4653,6 +4653,105 @@ describe("one line above the message box, and the sheets", () => {
     expect(page.byId("outbox").hidden).toBe(true);
   });
 
+  const said = (page: Page): unknown[] =>
+    page.asked.filter((asked) => asked.path === "/say").map((asked) => asked.body["text"]);
+
+  it("lets nothing overtake a message that waits", async () => {
+    const page = openPage({
+      paired: true,
+      stored: { "aichan.station.outbox": JSON.stringify([{ id: "1", text: "first" }, { id: "2", text: "second" }]) },
+    });
+    await settle();
+    await page.signIn();
+    const stream = page.streams.at(-1);
+    stream?.open();
+    await settle();
+    stream?.send({ type: "hello", device: "Phone" });
+    // Typed while the two are still on their way out.
+    while (said(page).length === 0) await Promise.resolve();
+    page.byId("say").value = "third";
+    page.byId("say-form").fire("submit");
+    expect(said(page)).toEqual(["first"]);
+    expect(page.byId("say").value).toBe("");
+    await settle();
+    expect(said(page)).toEqual(["first", "second", "third"]);
+    expect(page.byId("outbox").hidden).toBe(true);
+  });
+
+  it("pushes no waiting message out for a new one", async () => {
+    const items = Array.from({ length: 20 }, (_, at) => ({ id: String(at), text: `message ${at}` }));
+    const page = openPage({
+      paired: true,
+      stored: { "aichan.station.outbox": JSON.stringify(items) },
+    });
+    await settle();
+    await page.signIn();
+    const stream = await greeted(page);
+    for (let sent = 0; sent < 20; sent += 1) await settle();
+    expect(said(page)).toHaveLength(20);
+    stream.end();
+    await settle();
+    for (const { text } of [...items, { text: "one too many" }]) {
+      page.byId("say").value = text;
+      page.byId("say-form").fire("submit");
+    }
+    expect(page.byId("outbox-list").all("me").map((one) => one.textContent)).toEqual(
+      items.map((item) => item.text),
+    );
+    expect(page.byId("say").value).toBe("one too many");
+    expect(page.byId("thread").all("trouble")[0]?.textContent).toContain("This one stays in the box.");
+  });
+
+  it("tries again by itself, with growing pauses, what the PC did not take", async () => {
+    const page = await openSignedIn();
+    const stream = await greeted(page);
+    page.answers["POST /say"] = () => ({ status: 500, data: { error: "Something went wrong." } });
+    page.byId("say").value = "one";
+    page.byId("say-form").fire("submit");
+    await settle();
+    expect(page.byId("outbox").hidden).toBe(false);
+    page.answers["POST /say"] = () => ({ status: 429, data: { error: "Give her a moment." } });
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(said(page)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(said(page)).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(5999);
+    expect(said(page)).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(said(page)).toHaveLength(3);
+    // Not a flood, however long it goes on.
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(said(page).length).toBeLessThan(20);
+    expect(page.byId("outbox-list").all("me").map((one) => one.textContent)).toEqual(["one"]);
+
+    // While there is no stream from the PC nothing is tried; the next one starts it again.
+    const tried = said(page).length;
+    page.answers["POST /say"] = () => ({ status: 202, data: { ok: true } });
+    stream.end();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(said(page)).toHaveLength(tried);
+    await greeted(page);
+    expect(said(page)).toHaveLength(tried + 1);
+    expect(page.byId("outbox").hidden).toBe(true);
+  });
+
+  it("sends the next one that waited as soon as she has finished a reply", async () => {
+    const page = await openSignedIn();
+    const stream = await greeted(page);
+    page.answers["POST /say"] = () => ({ status: 503, data: {} });
+    page.byId("say").value = "one";
+    page.byId("say-form").fire("submit");
+    await settle();
+    page.answers["POST /say"] = () => ({ status: 202, data: { ok: true } });
+    stream.send({ type: "reply-end" });
+    await settle();
+    expect(said(page)).toEqual(["one", "one"]);
+    expect(page.byId("outbox").hidden).toBe(true);
+    // Once taken it is not sent again by the clock.
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(said(page)).toHaveLength(2);
+  });
+
   it("takes a message once, however often the arrow is tapped, and keeps what it may not send", async () => {
     const page = await openSignedIn();
     await greeted(page);

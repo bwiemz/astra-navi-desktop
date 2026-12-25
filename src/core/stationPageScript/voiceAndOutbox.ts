@@ -76,8 +76,18 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     if (status === 408 || status === 429 || (status >= 500 && status !== 501)) return "later";
     return "refused";
   }
+  // What the PC did not take now is tried again by itself, after a pause that grows. While
+  // the PC is out of reach nothing is tried: the next stream from it starts this anew.
+  var DRAIN_BASE_MS = 3000, DRAIN_MAX_MS = 60000;
+  var drainWaitMs = DRAIN_BASE_MS, drainTimer = 0;
+  function drainLater() {
+    clearTimeout(drainTimer);
+    drainTimer = setTimeout(drainOutbox, drainWaitMs);
+    drainWaitMs = Math.min(drainWaitMs * 2, DRAIN_MAX_MS);
+  }
   function drainOutbox() {
-    if (drainingOutbox || !token || !session || outboxItems.length === 0) return;
+    if (drainingOutbox || !token || !session || outOfReach || outboxItems.length === 0) return;
+    clearTimeout(drainTimer);
     drainingOutbox = true;
     function sendNext() {
       if (!token || !session || outboxItems.length === 0) {
@@ -96,8 +106,10 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
           var answer = outboxAnswer(result.status);
           if (answer === "later") {
             drainingOutbox = false;
+            drainLater();
             return;
           }
+          drainWaitMs = DRAIN_BASE_MS;
           var at = outboxItems.indexOf(item);
           if (at >= 0) outboxItems.splice(at, 1);
           saveOutbox();
@@ -112,6 +124,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
         })
         .catch(function () {
           drainingOutbox = false;
+          drainLater();
         });
     }
     sendNext();
@@ -766,7 +779,16 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     event.preventDefault();
     var text = say.value.trim();
     if (!text || sending || !token || !session) return;
-    if (outOfReach) { keepForLater(text); return; }
+    // Behind those that still wait: what was written first is said first.
+    if (outOfReach || outboxItems.length > 0) {
+      if (outboxItems.length >= MAX_OUTBOX) {
+        trouble("There is room for " + MAX_OUTBOX + " waiting messages, and it is full. This one stays in the box.");
+        return;
+      }
+      keepForLater(text);
+      drainOutbox();
+      return;
+    }
     sending = true;
     syncComposer();
     post("/say", { text: text }, true)
@@ -778,11 +800,12 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
           toEnd();
         } else if (result.status >= 500) {
           keepForLater(text);
+          drainLater();
         } else {
           trouble(result.data.error || "That did not reach her. Try again.");
         }
       })
-      .catch(function () { keepForLater(text); })
+      .catch(function () { keepForLater(text); drainLater(); })
       .then(function () { sending = false; syncComposer(); });
   });
 

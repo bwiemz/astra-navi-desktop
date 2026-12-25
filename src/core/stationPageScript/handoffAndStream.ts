@@ -242,6 +242,8 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         avatarState.visemeUntil = 0;
         endReply();
         syncPending();
+        // She has room again for a message she could not take before.
+        drainOutbox();
         break;
       case "status":
         clearAtPc();
