@@ -14,6 +14,7 @@ import type {
   WebcamPauseReason,
   WindowLayout,
 } from "../../shared/ipc.ts";
+import { describeForgotLast } from "../../shared/erasureSurfaceSummary.ts";
 import { FAILURE_WORDS, REFUSAL_WORDS, type FailureWords } from "../../shared/plainWords.ts";
 import { DEFAULT_MODEL_FRAMING, overHerPx, type ModelFraming } from "../../shared/spatialStage.ts";
 import {
@@ -1058,12 +1059,9 @@ async function handleForgetLastTurn(putInInput: boolean): Promise<void> {
       logCtrl.removeLatestTurnNodes();
       forgetLive();
     }
-    if (res.waiting) {
-      showCaution(
-        res.waiting.length > 0
-          ? `That message is gone from the conversation. Another program is using where these are kept, so it is still in them until she can take it out: ${res.waiting.join(", ")}.`
-          : "That message is gone everywhere now. Ask again to forget the one before it.",
-      );
+    const told = describeForgotLast(res);
+    if (told !== null) {
+      showCaution(told);
       logLive.hidden = !liveHasContent();
     }
     if (!res.removed) return;

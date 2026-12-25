@@ -1,3 +1,4 @@
+import type { ForgotLastTurn } from "./ipc.ts";
 import { KEPT_PLACES, WORD_PLACES, type WordPlace } from "./wordPlaces.ts";
 
 /**
@@ -164,6 +165,45 @@ function damagedCopies(
   const found =
     count === 1 ? `A damaged copy of the ${labels} does` : `${count} damaged copies (${labels}) do`;
   return `${found} not open and could not be checked. ${whatHelps(count === 1 ? "it" : "them")}`;
+}
+
+/** What he is told before all past conversations are forgotten. */
+export const FORGET_CONVERSATIONS_DETAIL =
+  "The word-for-word record of what you two have said is erased from this computer, with the unfinished matters and what she held for later. Older copies of her data that an update or a restore left are deleted whole. This stays: what she has learned (her notes) and the moments she kept, without the lines of your talks beside them; what you had her set up, such as reminders, the agenda, missions and standing orders; your settings and rules; and the record of what she did and what you allowed. This cannot be undone.";
+
+/** What he is told when copies of her notes could not be looked through for lines of talks. */
+export function describeDamagedNotes(copies: number): string {
+  const [found, it] =
+    copies === 1
+      ? ["A damaged copy of her notes does not open", "it"]
+      : [`${copies} damaged copies of her notes do not open`, "them"];
+  return `${found}, so lines of your talks may still be in ${it}. ${copies === 1 ? "It is" : "They are"} kept, as notes you want back may be in ${it} too. The files, whose names begin with "memory.enc.unopened-", are in her data folder: delete ${it} there if you want ${it} gone.`;
+}
+
+/** What he is told of a "forget that last message"; null when it is simply gone. */
+export function describeForgotLast({
+  removed,
+  kept = [],
+  waiting,
+  endsWithHer,
+}: ForgotLastTurn): string | null {
+  const told: string[] = [];
+  if (waiting && waiting.length > 0) {
+    told.push(
+      `That message is gone from the conversation. Another program is using where these are kept, so it is still in them until she can take it out: ${waiting.join(", ")}.`,
+      endsWithHer
+        ? "Keep Astra Navi open until then: she could not note it for her next start."
+        : "If you close Astra Navi before then, she goes on with it at the next start.",
+    );
+  } else if (waiting) {
+    told.push("That message is gone everywhere now. Ask again to forget the one before it.");
+  } else if (removed && kept.length > 0) {
+    told.push("That message is forgotten.");
+  }
+  if (kept.length > 0) {
+    told.push(`What was added since you said it stays, as you may still want it: ${kept.join(", ")}.`);
+  }
+  return told.length > 0 ? told.join(" ") : null;
 }
 
 /** Names what mentions it and was left alone on purpose, and why; null when nothing does. */

@@ -545,7 +545,7 @@ describe("the daemon, with a file in use or damaged", () => {
         for (const file of files) expect(textOf(enc, file)).not.toContain(NAME);
       }, 10_000);
       expect(files.flatMap((file) => asideCopies(enc.dataDir, file))).toEqual([]);
-      await expect(daemon.forgetPastExchanges()).resolves.toBeUndefined();
+      await expect(daemon.forgetPastExchanges()).resolves.toEqual({ damagedNotes: 0 });
     },
     testLimit(30_000),
   );

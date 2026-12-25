@@ -73,6 +73,7 @@ import {
   StreamingVoiceCascade,
 } from "../../core/voice/streamingVoiceCascade.ts";
 import { installCommunityAnpack } from "../../core/workshopPack.ts";
+import type { ConversationsForgotten } from "../../shared/ipc.ts";
 import type { DaemonIpcServer, DaemonRpcHandler } from "../ipcServer.ts";
 import { createSightCoworkHandlers } from "./sightCoworkHandlers.ts";
 import type { RealtimeReflexController } from "./realtimeReflexHandlers.ts";
@@ -153,7 +154,7 @@ export interface CompanionHandlerDeps {
   /** The saved stories and their offers (C1): read at each call, never kept. */
   getStories?: () => Stories | null;
   getIpcServer: () => DaemonIpcServer | null;
-  forgetPastExchanges: () => Promise<void>;
+  forgetPastExchanges: () => Promise<ConversationsForgotten>;
   briefingDayEnd?: (now: Date) => number;
   formatAgendaBriefing?: (onToday: Awaited<ReturnType<Agenda["between"]>>, now: Date) => string;
 }
@@ -701,12 +702,11 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       },
       "chat.forgetAll": async () => {
         try {
-          await deps.forgetPastExchanges();
+          return { ok: true, ...(await deps.forgetPastExchanges()) };
         } finally {
           // Also when a file still in use is named: what a window shows is forgotten either way.
           deps.getIpcServer()?.broadcastEvent("chat:forgotten", {});
         }
-        return { ok: true };
       },
       "chat.getContextTaint": () => {
         const taint = deps.getBrain()?.getContextTaintState() ?? {

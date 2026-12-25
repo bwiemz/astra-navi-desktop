@@ -18,7 +18,7 @@ import { WORD_PLACE_IDS, WORD_PLACES, type WordPlace } from "../../shared/wordPl
 import type { Reach } from "../../core/reach.ts";
 import { ensureLocalCopyKey } from "../../core/snapshotVault.ts";
 import { VaultRagIndex, type VaultReindexStats } from "../../core/vaultRag.ts";
-import type { BrainEvent } from "../../shared/ipc.ts";
+import type { BrainEvent, ConversationsForgotten } from "../../shared/ipc.ts";
 import { type DaemonRpcContext, type DaemonRpcHandler } from "../ipcServer.ts";
 import { collectDaemonSubsystemHealth } from "../handlers/evolutionSdftHandlers.ts";
 import { buildEverydayRpcHandlers } from "../handlers/everydayRpc.ts";
@@ -343,7 +343,9 @@ const PLACES_FROM_TALK = WORD_PLACE_IDS.filter(
  * keeps the rest from being forgotten: each step is done, and what could not be is then named.
  * Those with an owner running here are written over by it once the file is free.
  */
-export async function forgetDaemonPastExchanges(self: DaemonRuntimeHost): Promise<void> {
+export async function forgetDaemonPastExchanges(
+  self: DaemonRuntimeHost,
+): Promise<ConversationsForgotten> {
     const brain = self.brain;
     if (brain?.isTurnActive()) {
       brain.interrupt();
@@ -398,10 +400,12 @@ export async function forgetDaemonPastExchanges(self: DaemonRuntimeHost): Promis
       const { name } = WORD_PLACES[place];
       if (busy) unfinished.push({ what: name, error: new Error(`${name}: busy`), finishes: true });
     }
-    await step("older copies of all that", () =>
-      olderCopies(self.dataPath, () => self.encryptedStore, true).drop(EVERYTHING),
-    );
-    if (unfinished.length === 0) return;
+    let damagedNotes = 0;
+    await step("older copies of all that", async () => {
+      const copies = olderCopies(self.dataPath, () => self.encryptedStore, true);
+      damagedNotes = (await copies.drop(EVERYTHING)).unopened ?? 0;
+    });
+    if (unfinished.length === 0) return { damagedNotes };
     const names = unfinished.map(({ what }) => what);
     const last = names.pop() ?? "";
     const list = names.length > 0 ? `${names.join(", ")} and ${last}` : last;
