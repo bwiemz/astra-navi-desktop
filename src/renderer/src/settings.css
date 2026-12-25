@@ -790,7 +790,7 @@ form {
 /* Its least width, not its flex basis, counts in how wide the two are together. */
 .row.setting > .backup-actions > select {
   flex: 1 1 auto;
-  min-width: 11rem;
+  min-width: 13rem;
 }
 
 .row.setting > .segments,
