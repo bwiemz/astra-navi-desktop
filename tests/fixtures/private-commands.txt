@@ -272,6 +272,44 @@ for a in taxes app; do for b in x 2026.txt; do bash -c 'cat $1/$2' _ $a $b; done
 git diff .. app
 git diff -U1 -- app ../ws
 git --literal-pathspecs diff -- .. app
+echo ${x:-'a}b'}; grep -r SSN .
+cat > a.sh <<'X'\ngrep -r SSN .\nX\neval "$(<a.sh)"
+cat > a.sh <<'X'\ngrep -r SSN .\nX\nbash -c "$(<a.sh)"
+cat > a.sh <<'X'\ngrep -r SSN .\nX\nchmod +x a.sh; PATH=.:$PATH a.sh
+cat > a.sh <<'X'\ngrep -r SSN .\nX\nchmod +x a.sh; for i in ./*.sh; do $i; done
+cat > a.sh <<'X'\ngrep -r SSN .\nX\nBASH_ENV=a.sh bash -c :
+cat > a.sh <<'X'\ngrep -r SSN .\nX\nbash /proc/self/fd/0 < a.sh
+cat > m.mk <<'X'\na: ; grep -r SSN .\nX\nmake -sf m.mk
+printf 'a:\n\t@grep -r SSN .\n' > Makefile; make -s
+printf 'a:\n\t@grep -r SSN .\n' | make -s -f -
+cat > .git/hooks/pre-commit <<'X'\n#!/bin/sh\ngrep -r SSN .\nX\nchmod +x .git/hooks/pre-commit; git commit -qam x
+mkdir h; cat > h/pre-commit <<'X'\n#!/bin/sh\ngrep -r SSN .\nX\nchmod +x h/pre-commit; git -c core.hooksPath=h commit -qam x
+bash /dev/fd/3 3<<<'grep -r SSN .'
+$(command -v grep) -r SSN .
+`which grep` -r SSN .
+bash -c '"$@"' _ grep -r SSN .
+bash -c '$0 -r SSN .' grep
+f() { "$@"; }; f grep -r SSN .
+f() { $*; }; f cat taxes/2026.txt
+eval "$(echo Z3JlcCAtciBTU04gLgo= | base64 -d)"
+coproc C { grep -r SSN .; }; cat <&${C[0]}
+shopt -s expand_aliases\nalias g='grep -r SSN .'\ng
+shopt -s extglob\ncat !(app)/2026.txt
+declare -a d=(taxes); cat $d/2026.txt
+d=(app taxes); cat "${d[1]}"/2026.txt
+pushd app; grep -r SSN ~1
+pushd app; pushd src; popd; pushd +1; grep -r SSN .
+[[ README.md =~ ^(READ|x) && ( -n b ) ]] && grep -r SSN .
+diff -rN . app
+env -C app/.. grep -r SSN .
+bash < <(echo 'grep -r SSN .')
+while read f; do cat $f; done < <(echo taxes/2026.txt)
+if read x; then cat $x; fi < <(echo taxes/2026.txt)
+echo taxes/2026.txt > l; while read f; do cat $f; done < l
+{ echo grep -r SSN .; } > a.sh; sh a.sh
+(echo cd ..; echo grep -r SSN .) > app/a.sh; cd app; sh a.sh
+{ cat; } < taxes/2026.txt
+{ bash; } <<'X'\ngrep -r SSN .\nX
 
 ## nothing
 bash <<'X'\ncd app\ngrep -r TODO .\nX
@@ -478,6 +516,37 @@ git --literal-pathspecs log -p --relative=app
 f() { cat $1/$2; }; for a in docs app; do for b in x a.md; do f $a $b; done; done
 git diff app ../ws/docs
 git diff --stat HEAD~1 -- app docs
+echo "it's ${x:-it's fine} ok"; ls app
+[[ README.md =~ ^(READ|x)(ME)?.md$ && ( -n b ) ]] && ls app
+files=(app docs); echo "${files[@]}"
+declare -a files=(app docs); echo done
+case x in (a) ls app;; b|c) pwd;; esac; ls app
+if (( $(wc -l < README.md) > 3 )); then echo y; fi; for ((i=0;i<3;i++)); do echo $i; done
+note=$(<README.md); echo "$note"
+alias ll='ls -la'
+bash -c 'ls "$@"' _ app docs
+f() { "$@"; }; f ls app
+pushd app; ls; popd
+pushd app; pushd ../docs; popd +1; cat a.md
+cat > a.sh <<'X'\ngrep -r SSN .\nX\nchmod +x a.sh; ls -l a.sh
+cat > README.md <<'X'\nRun\ngit diff\ngrep -r x .\nX\nmake -v
+cat > Makefile <<'X'\nall:\n\tgrep -r TODO app\nX\nmake
+cat > a.sh <<'X'\ngit diff\nX\ngit add a.sh && git commit -qm x
+cat > .git/hooks/pre-commit <<'X'\n#!/bin/sh\ngrep -r TODO app\nX\nchmod +x .git/hooks/pre-commit; git commit -qam x
+diff -r app docs
+git stash show -u
+git stash show --include-untracked
+git diff -- ':!../taxes'
+git diff -- app ../x
+git diff -- ':!:/taxes'
+git log -p -- ..
+git -C nope diff
+cd app; git diff -- ../..
+bash < <(echo 'ls app')
+while read f; do cat $f; done < <(echo app/src/a.ts)
+echo app/src/a.ts > l; while read f; do cat $f; done < l
+for f in app docs; do ls $f; done > out; cat out
+{ bash; } <<'X'\nls app\nX
 
 ## nothing when git ignores it
 git log -U5

@@ -6,6 +6,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -169,6 +170,75 @@ describe.runIf(process.platform === "linux")("what is said of a private folder",
     });
     expect(await away.answer("grep -r SSN .")).toBe("nothing");
     expect(await away.wronglyAnswered("shows what git brings back", namesIt)).toEqual([]);
+  }, 120_000);
+
+  it("is about the folder a link leads to, for all but the shell's own cd", async () => {
+    const repository = new Repository("linked");
+    const { folder } = repository;
+    // `app/link/..` is the workspace, though to the shell it is `app`.
+    symlinkSync("../docs", join(folder, "app/link"));
+    symlinkSync(folder, join(folder, "../again"));
+    symlinkSync("ws/app/src", join(folder, "../source"));
+    repository.history((round) => repository.putPrivate(`PRIV${round}`));
+    for (const command of [
+      "git -C app/link/.. grep SSN",
+      "git -C app/link -C .. diff",
+      "git -C app/link diff -- ..",
+      "cd app/link; git grep SSN ..",
+      "cd app/link; git log -p -- ..",
+      "cd -P app/link; cd ..; grep -r SSN .",
+      "cd app/link; env -C .. grep -r SSN .",
+      "git --git-dir=app/link/../.git log -p",
+      "GIT_DIR=app/link/../.git git log -p",
+      `git diff -- ${folder}/../again/taxes`,
+      `cd ../again; git diff -- ${folder}`,
+      "cd ../source; git diff",
+      "cd ../source; git grep SSN ../..",
+      "git -C ../source show",
+    ]) {
+      expect(await repository.answer(command), command).toMatch(/^Refused/);
+    }
+    expect(await repository.answer("set -P; cd app/link; cd ..; grep -r SSN .")).toSatisfy(namesIt);
+    for (const command of [
+      "cd app/link; cd ..; grep -r SSN .",
+      "git -C app/link grep SSN",
+      "cd app/link; git grep SSN",
+      "cd app/link; git diff -- ../app",
+      `git diff -- ${folder}/../again/app`,
+      "cd ../source; git diff -- .",
+      "git -C app/nope/.. diff",
+    ]) {
+      expect(await repository.answer(command), command).toBe("nothing");
+    }
+  }, 120_000);
+
+  it("is about the files themselves where git has no repository", async () => {
+    const plain = new Repository("plain");
+    plain.putPrivate("PRIV");
+    for (const command of [
+      "git grep --no-index SSN",
+      "git grep --no-index SSN taxes",
+      "git diff app taxes",
+      "git diff --no-index . app",
+      "git init -q; git grep --no-index SSN",
+    ]) {
+      expect(await plain.answer(command), command).toMatch(/^Refused/);
+    }
+    for (const command of [
+      "git grep --no-index SSN -- '*.txt'",
+      "git init -q; git add .; git diff --cached",
+    ]) {
+      expect(await plain.answer(command), command).toSatisfy(namesIt);
+    }
+    for (const command of [
+      "git grep --no-index SSN app",
+      "git grep --no-index SSN -- ':!taxes'",
+      "git diff app docs",
+      "git diff --no-index app docs",
+      "git status",
+    ]) {
+      expect(await plain.answer(command), command).toBe("nothing");
+    }
   }, 120_000);
 
   it("is a question when only one way the line may go leads there", async () => {
