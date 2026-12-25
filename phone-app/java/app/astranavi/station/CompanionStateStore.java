@@ -459,6 +459,24 @@ final class CompanionStateStore {
         ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis()).apply();
     }
 
+    /** Everything one PC has told this phone, and what it was told: another PC starts afresh. */
+    static void forgetPc(Context context) {
+        SharedPreferences p = prefs(context);
+        SharedPreferences.Editor ed =
+                p.edit()
+                        .remove(KEY_LAST_RECOVERY_NOTIFIED_ID)
+                        .remove(KEY_ACTIVE_OBJECTIVE_TITLE)
+                        .remove(KEY_PENDING_RECOVERY_STEP)
+                        .remove(KEY_QUEUED_TURN_COUNT)
+                        .remove(KEY_PRESENCE_LAST_POSTED)
+                        .remove(KEY_PRESENCE_PENDING_STATE)
+                        .remove(KEY_PRESENCE_PENDING_SINCE);
+        for (String key : p.getAll().keySet()) {
+            if (key.startsWith("state_") || key.startsWith("handoff_")) ed.remove(key);
+        }
+        ed.apply();
+    }
+
     static void updatePendingHandoff(
             Context context, String ticketId, String title, String missionTitle, long expiresAtMs) {
         String effectiveTitle =

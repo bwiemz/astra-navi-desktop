@@ -242,12 +242,15 @@ describe("what a person has written is not lost", () => {
       "ForPc.leave(",
       "remove(KEY_OUTBOX)",
       "OfflineTurnQueue.clearAll(this);",
+      // Nor does the phone go on telling what the other PC was working on.
+      "CompanionStateStore.forgetPc(this);",
       "belongTo(at, print);",
       "} else {",
       "belongTo(at, print);",
     );
     expect(adopt.match(/KEY_OUTBOX/g)).toHaveLength(1);
     expect(adopt.match(/clearAll\(/g)).toHaveLength(1);
+    expect(adopt.match(/forgetPc\(/g)).toHaveLength(1);
     const belong = method(main, "private void belongTo(String at, String print)");
     inOrder(belong, "if (!isPairedWith(at, print)) {", "putString(KEY_FINGERPRINT, print)");
     expect(belong).not.toMatch(/KEY_OUTBOX|clearAll\(/);

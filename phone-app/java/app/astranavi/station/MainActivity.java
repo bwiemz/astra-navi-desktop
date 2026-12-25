@@ -851,8 +851,11 @@ public final class MainActivity extends Activity {
                             prefs.edit().remove(KEY_OUTBOX).apply();
                         }
                         OfflineTurnQueue.clearAll(this);
+                        CompanionStateStore.forgetPc(this);
                         belongTo(at, print);
                     });
+            AstraStatusWidgetProvider.refreshAll(this);
+            VoiceWidgetProvider.refreshAll(this);
         } else {
             belongTo(at, print);
         }
