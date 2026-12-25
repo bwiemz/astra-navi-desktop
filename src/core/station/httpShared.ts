@@ -48,7 +48,9 @@ export type RefusalNeed =
   /** Another code than the one that was typed. */
   | "code"
   /** The watch has to ask once more. */
-  | "ask";
+  | "ask"
+  /** The model that turns speech into words, which only the PC's owner lets her download. */
+  | "speech-model";
 
 /** A refusal with the status it is answered with. Its message is shown on the device. */
 export class Refusal extends Error {
