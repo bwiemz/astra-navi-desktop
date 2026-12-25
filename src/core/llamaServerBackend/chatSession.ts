@@ -80,6 +80,12 @@ export interface ManagedLlamaChatSessionHost {
   endActiveTurn(kind?: "chat" | "stateless"): void;
   runInActiveTurn?<T>(kind: "chat" | "stateless", fn: () => Promise<T>): Promise<T>;
   getContextSize?(): number;
+  /** The slot for a request that is no part of the conversation; see `chatSlot.ts`. */
+  slotForOther?(
+    conn: RunningConnection,
+    messages: readonly WireMessage[],
+    maxTokens: number,
+  ): number;
 }
 
 export class ManagedLlamaChatSession implements ChatSessionLike {
@@ -768,14 +774,9 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
       }
     }
 
-    // Pin stateless claim verification off slot 0 (`cache_prompt: false`, using slot `N-1` when
-    // `>= 3` slots exist so both slot 0 chat and slot 1 isolated thinking KV stay warm).
     const statelessSlot =
-      conn.parallelSlots >= 3
-        ? conn.parallelSlots - 1
-        : conn.parallelSlots >= 2
-          ? STATELESS_SLOT_ID
-          : CHAT_SLOT_ID;
+      this.backend.slotForOther?.(conn, messages, 1024) ??
+      (conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID);
     const runDecide = async (): Promise<{ claimed: { value: number } }> => {
       const res = await this.backend.postChatCompletion(
         conn,

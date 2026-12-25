@@ -814,6 +814,8 @@ export interface RunningConnection {
   supportsAudioInput: boolean;
   parallelSlots: number;
   kvUnified: boolean;
+  /** The size of the server's prompt cache in RAM; 0 or absent when it was started without one. */
+  cacheRamMb?: number;
   jinjaEnabled: boolean;
   reasoningBudget: number | null;
   modelSupportsThinking: boolean;

@@ -72,6 +72,7 @@ import {
   verifyManagedLoraFile,
 } from "./llamaServerBackend/capabilitiesAndArgs.ts";
 import { ManagedLlamaChatSession } from "./llamaServerBackend/chatSession.ts";
+import { chatSlotOf } from "./llamaServerBackend/chatSlot.ts";
 import {
   executeManagedLlamaChatStep,
   postChatCompletionRequest,
@@ -1387,6 +1388,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           supportsAudioInput: built.supportsAudioInput,
           parallelSlots: built.parallelSlots,
           kvUnified: built.kvUnified,
+          cacheRamMb: built.cacheRamMb,
           jinjaEnabled: built.jinjaEnabled,
           reasoningBudget: built.reasoningBudget,
           modelSupportsThinking: built.modelSupportsThinking,
@@ -1693,6 +1695,15 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   /** `ProviderAdapter.complete()` over the managed loopback `llama-server` (pinned to slot 0). */
   async complete(req: ProviderCompletionRequest): Promise<ProviderResponse> {
     return executeManagedComplete(this.completionsAndSlotsHost(), req);
+  }
+
+  /** The slot for a request that is no part of his conversation; see `chatSlot.ts`. */
+  slotForOther(
+    conn: RunningConnection,
+    messages: readonly WireMessage[],
+    maxTokens: number,
+  ): number {
+    return chatSlotOf(conn).forOther(conn, this.slot0FlushGuard, messages, maxTokens);
   }
 
   getContextSize(): number {

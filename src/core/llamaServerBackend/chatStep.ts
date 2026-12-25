@@ -7,6 +7,7 @@ import {
 } from "../contextFolding.ts";
 import { StreamingJsonParamGuard } from "../grammarGuard.ts";
 import type { SpeculativeAcceptanceTracker } from "../kvCompression.ts";
+import { estimateWireTokens } from "../contextFit.ts";
 import { readPromptProgress, type StreamDeadline } from "../llamaStreamDeadline.ts";
 import { fetchLoopbackWithRetry } from "../openaiBackend.ts";
 import {
@@ -14,8 +15,9 @@ import {
   StreamingToolParamGuardError,
   type SharedModelStepResult,
 } from "../sharedToolLoop.ts";
-import type { Slot0ThinkingFlushGuard } from "../ttcRouter.ts";
+import type { Slot0ThinkingFlushGuard, TtcTier } from "../ttcRouter.ts";
 import { parseCbEvalResidualTelemetry } from "../whiteBoxProbes.ts";
+import { chatSlotOf } from "./chatSlot.ts";
 import {
   DEFAULT_LLAMA_REPEAT_LAST_N,
   DEFAULT_LLAMA_REPEAT_PENALTY,
@@ -360,6 +362,36 @@ export async function postChatCompletionRequest(
 }
 
 /**
+ * The slot a step of a conversation goes to: slot 0, except where thinking changes the start of
+ * the prompt, which would make every change of it read the whole prompt again.
+ */
+export function chatStepSlot(
+  guard: Slot0ThinkingFlushGuard,
+  conn: RunningConnection,
+  step: {
+    readonly model: string;
+    readonly enableThinking: boolean;
+    readonly thoughtTokens: number | null;
+    readonly ttcTier?: TtcTier;
+    readonly preferredSlotId?: number;
+  },
+): number {
+  const modelHint = `${conn.modelId} ${conn.modelPath}${step.model ? ` ${step.model}` : ""}`;
+  if (isEffortInSystemPrefixModel(modelHint)) guard.preArmEffortPrefixIsolation();
+  if (conn.parallelSlots >= 2) {
+    if (step.preferredSlotId === 1) return 1;
+    const shiftsSystemPrefix = doesThinkingStepShiftSystemPrefix({
+      modelHint,
+      enableThinking: step.enableThinking,
+      thoughtTokens: step.thoughtTokens,
+      ttcTier: step.ttcTier,
+    });
+    if (shiftsSystemPrefix && guard.snapshot().policy !== "shared-slot0") return 1;
+  }
+  return guard.selectSlotForStep(step.enableThinking, conn.parallelSlots);
+}
+
+/**
  * Executes a single streaming or JSON chat step on slot 0 (`id_slot: 0`, `cache_prompt: true`),
  * honoring `budgets.thoughtTokens` when the model supports thinking, translating `tokenBias` /
  * `FIRST_PERSON_WORDS` via `POST /tokenize` strictly when `enable_thinking === false`, and
@@ -378,23 +410,13 @@ export async function executeManagedLlamaChatStep(
     conn.modelSupportsThinking;
   const modelHint = `${conn.modelId} ${conn.modelPath}${input.model ? ` ${input.model}` : ""}`;
   const modelEmitsThinking = enableThinking || isAlwaysThinkingTemplateModel(modelHint);
-  if (isEffortInSystemPrefixModel(modelHint)) {
-    host.slot0FlushGuard.preArmEffortPrefixIsolation();
-  }
-  const shiftsSystemPrefix = doesThinkingStepShiftSystemPrefix({
-    modelHint,
+  const stepSlotId = chatStepSlot(host.slot0FlushGuard, conn, {
+    model: input.model,
     enableThinking,
     thoughtTokens: requestedThoughtTokens,
     ttcTier: input.options.ttcTier,
+    preferredSlotId: input.options.preferredSlotId,
   });
-  const stepSlotId =
-    input.options.preferredSlotId === 1 && conn.parallelSlots >= 2
-      ? 1
-      : shiftsSystemPrefix &&
-          conn.parallelSlots >= 2 &&
-          host.slot0FlushGuard.snapshot().policy !== "shared-slot0"
-        ? 1
-        : host.slot0FlushGuard.selectSlotForStep(enableThinking, conn.parallelSlots);
   const stepStartedAt = performance.now();
   if (input.captureStepMetrics) {
     input.captureStepMetrics.slotId = stepSlotId;
@@ -412,6 +434,14 @@ export async function executeManagedLlamaChatStep(
       cacheN: timings?.cacheN ?? null,
       promptN: timings?.promptN ?? null,
       prefixFingerprint: input.prefixFingerprint ?? null,
+    });
+    chatSlotOf(conn).noteStep({
+      slotId: stepSlotId,
+      messages: input.messages,
+      tools: input.tools,
+      tokens:
+        (timings?.cacheN ?? 0) + (timings?.promptN ?? 0) + (timings?.predictedN ?? 0) ||
+        estimateWireTokens(input.messages, input.tools),
     });
     let specAcceptanceRate: number | null = null;
     if (

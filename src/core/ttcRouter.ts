@@ -760,6 +760,14 @@ export class Slot0ThinkingFlushGuard {
     return parallelSlots >= 2 ? 1 : 0;
   }
 
+  /**
+   * Something else took slot 0, or the server cleared it to make room, so the next step there
+   * reads everything again whatever its thinking mode is. That says nothing about the template.
+   */
+  noteSlot0Replaced(): void {
+    this.lastSlot0CacheN = null;
+  }
+
   /** Observes a completed step's real server `timings.cache_n` and `prompt_n`. Returns true if slot-0 flushed. */
   observeStep(obs: Slot0FlushObservation): boolean {
     if (obs.slotId !== 0) return false;
