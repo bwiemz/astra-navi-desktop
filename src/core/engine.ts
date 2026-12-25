@@ -81,12 +81,14 @@ import {
 } from "./engine/helpers.ts";
 import {
   brainForRepair,
+  brainToLoad,
   loadLocalModel,
   repairReload,
   repairVerify,
   smallerOnDisk,
   unloadNow,
   watchForGame,
+  type CardMemory,
   type ModelLoaderHost,
 } from "./engine/modelLoader.ts";
 import {
@@ -1106,9 +1108,20 @@ export class LocalEngine {
     return this.boundToLocalModel() && !this.effectiveLocality().leavesMachine;
   }
 
-  /** The file her own model would be loaded from, or null when none is on disk. */
-  localModelFile(): string | null {
-    return this.onDiskBrainCandidates().find((model) => isDownloadedSync(model))?.path ?? null;
+  /**
+   * The file `warm` would load, or null when none is on disk. `card` is the graphics card's memory
+   * as read just now, or null when it cannot be asked: under "auto" it decides between two.
+   */
+  async localModelFile(card: CardMemory | null): Promise<string | null> {
+    if (!this.hasLocalModelSync()) return null;
+    const { brain } = await brainToLoad(this.modelLoaderHost(), {
+      options: this.options,
+      override: this.repairOverride,
+      card,
+      backend: "cpu",
+      mayDownload: false,
+    });
+    return brain.path;
   }
 
   /**

@@ -328,6 +328,7 @@ export function createDaemonRuntimeHandlers(
     isTurnActive: () => daemon.getBrain()?.isTurnActive() !== false,
     isBlocked: () => config.value.handsOff || daemon.isLocked() || ctx.isScreenLocked(),
     isGameRunning: () => isGameOnOrStarting(daemon.getGameWatch()),
+    showNotice: ctx.showNotice,
   });
 
   const watchSupervisor = createWatchSupervisorHandlers({

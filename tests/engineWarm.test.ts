@@ -1,12 +1,22 @@
 /** The model in this process, loaded ahead of a message: only from the disk, and put away again. */
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { LocalEngine } from "../src/core/engine.ts";
+import type { CardMemory } from "../src/core/engine/modelLoader.ts";
+import type { HardwareProfile } from "../src/core/hardwareTuner.ts";
+import { BRAIN_MODELS, type BrainModel } from "../src/core/models.ts";
+import { recordPinVerified } from "../src/core/pinnedDigest.ts";
 
 const llm = vi.hoisted(() => {
-  const state = { loads: 0, disposed: 0, gate: null as Promise<void> | null };
+  const state = {
+    loads: 0,
+    loaded: [] as string[],
+    disposed: 0,
+    gate: null as Promise<void> | null,
+    card: null as { total: number; free: number } | null,
+  };
   class FakeChatSession {
     readonly chatWrapper = null;
     readonly systemPrompt: string;
@@ -29,9 +39,13 @@ const llm = vi.hoisted(() => {
     readonly variation = "stand-in";
   }
   const llama = {
-    gpu: false,
-    async loadModel(): Promise<unknown> {
+    get gpu(): "vulkan" | false {
+      return state.card === null ? false : "vulkan";
+    },
+    getVramState: async () => state.card,
+    async loadModel({ modelPath }: { modelPath: string }): Promise<unknown> {
       state.loads += 1;
+      state.loaded.push(modelPath);
       if (state.gate) await state.gate;
       return {
         flashAttentionSupported: false,
@@ -55,7 +69,7 @@ vi.mock("node-llama-cpp", () => ({
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
-  Object.assign(llm.state, { loads: 0, disposed: 0, gate: null });
+  Object.assign(llm.state, { loads: 0, loaded: [], disposed: 0, gate: null, card: null });
 });
 
 async function engineWith(options: { here: boolean; idleUnloadMs?: number }): Promise<LocalEngine> {
@@ -74,10 +88,49 @@ async function engineWith(options: { here: boolean; idleUnloadMs?: number }): Pr
   return engine;
 }
 
+const GIB = 1024 ** 3;
+
+/** Brain "auto" on a PC with this card, and these of the app's brains on the disk. */
+async function autoEngine(
+  card: CardMemory,
+  here: readonly BrainModel["id"][],
+  gameOnCard?: () => Promise<string | null>,
+): Promise<{ engine: LocalEngine; dir: string }> {
+  const dir = await mkdtemp(join(tmpdir(), "astra-engine-auto-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  for (const tier of here) {
+    const { fileName, sizeBytes, sha256 } = BRAIN_MODELS[tier];
+    // The right size, and no room taken on the disk.
+    const file = await open(join(dir, fileName), "w");
+    await file.truncate(sizeBytes);
+    await file.close();
+    await recordPinVerified(join(dir, fileName), { sha256 });
+  }
+  const profile: HardwareProfile = {
+    gpuName: "Test card",
+    totalVramBytes: card.total,
+    freeVramBytes: card.free,
+    systemRamBytes: 64 * GIB,
+    cpuThreads: 16,
+    activeGameOrRender: false,
+  };
+  const engine = new LocalEngine({
+    modelsDir: dir,
+    choice: "auto",
+    contextSize: 4096,
+    idleUnloadMs: 0,
+    hardwareProfile: async () => profile,
+    ...(gameOnCard ? { gameOnCard } : {}),
+    onStatus: () => undefined,
+  });
+  cleanups.push(() => engine.dispose());
+  return { engine, dir };
+}
+
 describe("warming the model in this process", () => {
   it("loads it once, and the first message finds it there with its own instructions", async () => {
     const engine = await engineWith({ here: true });
-    expect(engine.localModelFile()).toMatch(/brain\.gguf$/);
+    expect(await engine.localModelFile(null)).toMatch(/brain\.gguf$/);
     expect(await engine.warm()).toBe(true);
     expect(engine.isLocalModelLoaded()).toBe(true);
     expect(await engine.warm()).toBe(false);
@@ -127,8 +180,34 @@ describe("warming the model in this process", () => {
 
   it("never fetches one that is not here", async () => {
     const engine = await engineWith({ here: false });
-    expect(engine.localModelFile()).toBeNull();
+    expect(await engine.localModelFile(null)).toBeNull();
     expect(await engine.warm()).toBe(false);
     expect(llm.state.loads).toBe(0);
+  });
+
+  it.each<[string, number, readonly BrainModel["id"][], BrainModel["id"]]>([
+    ["the largest of two that fits a big card", 32, ["standard", "large"], "large"],
+    ["the smaller of two where the card is no bigger", 16, ["standard", "large"], "standard"],
+    ["what is here in place of the one the card is for", 32, ["small", "standard"], "standard"],
+  ])("weighs the file it will load, under auto: %s", async (_what, cardGb, here, expected) => {
+    const card: CardMemory = { total: cardGb * GIB, free: cardGb * GIB };
+    const { engine, dir } = await autoEngine(card, here);
+    const weighed = await engine.localModelFile(card);
+    expect(weighed).toBe(join(dir, BRAIN_MODELS[expected].fileName));
+    // Not known to the engine before it asks the card, so the profile of this PC decides too.
+    expect(await engine.localModelFile(null)).toBe(weighed);
+    llm.state.card = card;
+    await engine.warm();
+    expect(llm.state.loaded).toEqual([weighed]);
+  });
+
+  it("weighs the small brain when a game has the card and there is no room beside it", async () => {
+    const card: CardMemory = { total: 16 * GIB, free: 2 * GIB };
+    const { engine, dir } = await autoEngine(card, ["small", "standard"], async () => "a game");
+    const weighed = await engine.localModelFile(card);
+    expect(weighed).toBe(join(dir, BRAIN_MODELS.small.fileName));
+    llm.state.card = card;
+    await engine.warm();
+    expect(llm.state.loaded).toEqual([weighed]);
   });
 });
