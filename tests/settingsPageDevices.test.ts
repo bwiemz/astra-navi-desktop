@@ -242,6 +242,7 @@ describe("Settings: the station for your other devices", () => {
       name,
       pairedAt: "2026-01-05T10:00:00Z",
       lastSeenAt: null,
+      talksSince: null,
     });
     let devices = [paired("d1", "Test phone")];
     ipcMain.removeHandler("settings:load");
