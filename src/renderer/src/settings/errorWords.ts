@@ -2,6 +2,7 @@ import {
   FAILURE_WORDS,
   FILE_WORDS,
   NO_NETWORK_WORDS,
+  STOPPED_WORDS,
   type FailureWords,
 } from "../../../shared/plainWords.ts";
 
@@ -18,6 +19,7 @@ const MACHINE_WORDS: readonly (readonly [pattern: RegExp, words: FailureWords])[
   [/\bE(?:ACCES|PERM|ROFS)\b/, FILE_WORDS.refused],
   [/\bE(?:BUSY|TXTBSY)\b/, FILE_WORDS.busy],
   [/\bdoes not match the SHA-256\b/, FAILURE_WORDS.digest],
+  [/\b(?:operation|request) was aborted\b|\bAbortError\b/, STOPPED_WORDS],
   [/\bECONNREFUSED\b/, FAILURE_WORDS.econnrefused],
   [/\b(?:ETIMEDOUT|UND_ERR_\w*TIMEOUT)\b/, FAILURE_WORDS.timeout],
   [

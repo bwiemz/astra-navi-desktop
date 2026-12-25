@@ -45,6 +45,7 @@ function createHappyDomSandbox(): DomSandbox {
 function makeMinimalSettingsView(overrides: Partial<SettingsView> = {}): SettingsView {
   return {
     brain: "standard",
+    brainOnItsWay: null,
     brains: [{ id: "standard", label: "Standard (9B)" }],
     language: "en",
     languages: [{ code: "en", label: "English" }],

@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { daysAboard } from "../../core/clock.ts";
+import { brainToCome } from "../../core/config.ts";
 import { detectExistingCiphertextSync } from "../../core/encryptedStore.ts";
 import {
   describeHelperModel,
@@ -225,6 +226,7 @@ export function buildSettingsViewSnapshot(
   const fullVoiceReady = deps.fullVoiceReady();
   return {
     brain: config.value.brain,
+    brainOnItsWay: brainToCome(config.value)?.tier ?? null,
     brains: [
       BRAIN_MODELS.small,
       BRAIN_MODELS.standard,

@@ -34,6 +34,8 @@ let view: SettingsView | null = null;
 let download: BrainDownload | null = null;
 /** The card that was pressed and is not on this PC yet. */
 let wanted: Tier | null = null;
+/** From the press on the button under the cards until the app has answered. */
+let asking = false;
 
 /** "auto" stands for the brain that suits this PC. */
 const byName = (tier: string): string =>
@@ -56,6 +58,17 @@ const isComing = (now: BrainDownload | null): now is Coming =>
 /** The download of this brain, while there is one that is not finished. */
 const comingAs = (id: string): Coming | null =>
   isComing(download) && byName(download.tier) === id ? download : null;
+
+/** What she does by herself once a brain that is coming is here; `null` when she does nothing. */
+function whenItIsHere(id: Tier, coming: Coming): string | null {
+  const next = byName(view?.brainOnItsWay ?? "");
+  if (id === inUse() || id === next)
+    return "She changes over to it by herself as soon as it is here.";
+  // The small one of the two, which is there for the time until the better one is.
+  return next !== "" && coming.followedBy !== null
+    ? "She uses it until the better one is here."
+    : null;
+}
 
 /** The brain she is set to use, when it is not on this PC. */
 function missing(): Tier | null {
@@ -113,6 +126,8 @@ function buildCards(page: PageContext): void {
 
 function draw(): void {
   const chosen = wanted ?? inUse();
+  const button = element<HTMLButtonElement>("brain-get");
+  const atButton = document.activeElement === button;
   for (const { id, about, radio, words, tag } of cards) {
     radio.checked = id === chosen;
     const needs = view?.brains.find((brain) => brain.id === id)?.vramGb;
@@ -124,6 +139,10 @@ function draw(): void {
     tag.hidden = text === "";
   }
   drawOffer();
+  // A button that goes must not leave the keyboard nowhere.
+  if (atButton && (button.hidden || element("brain-offer").hidden)) {
+    cards.find(({ radio }) => radio.checked)?.radio.focus();
+  }
 }
 
 function drawOffer(): void {
@@ -134,15 +153,20 @@ function drawOffer(): void {
   const asked = wanted ?? missing();
   button.hidden = asked === null;
   const coming = asked ? comingAs(asked) : null;
-  if (coming) {
-    // One download is enough: the button here is the one beside it, for a download that waits.
+  if (asked && coming) {
+    // One download is enough: the button goes on with it, or makes this brain the one she uses.
     const waits = coming.state === "paused" || coming.state === "error";
+    const after = whenItIsHere(asked, coming);
     note.textContent = waits
       ? coming.line
-      : "It is on its way. She changes over to it by herself as soon as it is here.";
-    button.hidden = !waits;
+      : `It is on its way. ${after ?? "She stays with the brain she uses now."}`;
+    button.hidden = after !== null && !waits;
     button.disabled = false;
-    button.textContent = coming.state === "error" ? "Try again" : "Go on";
+    button.textContent = !waits
+      ? "Use it when it is here"
+      : coming.state === "error"
+        ? "Try again"
+        : "Go on";
     offer.hidden = false;
     return;
   }
@@ -220,19 +244,22 @@ function lookAtPc(): void {
 
 export function wireBrainChoices(page: PageContext): (now: SettingsView) => void {
   buildCards(page);
-  element<HTMLButtonElement>("brain-get").addEventListener("click", (event) => {
-    const button = event.currentTarget as HTMLButtonElement;
+  element<HTMLButtonElement>("brain-get").addEventListener("click", () => {
     const tier = wanted ?? missing();
-    if (!tier) return;
-    if (comingAs(tier)) {
+    if (!tier || asking) return;
+    const coming = comingAs(tier);
+    if (coming && whenItIsHere(tier, coming) !== null) {
       pauseOrGoOn();
       return;
     }
-    button.disabled = true;
+    // Not `disabled` meanwhile: that would take the keyboard away from the button.
+    asking = true;
     void fetchBrain(tier)
       .then(({ view: fresh }) => {
-        wanted = null;
-        if (fresh) page.show(fresh);
+        if (!fresh) return;
+        // She keeps the brain she has until this one is here: his choice stays marked.
+        if (byName(fresh.brain) === tier) wanted = null;
+        page.show(fresh);
       })
       .catch((error: unknown) => {
         element("brain-choice-note").textContent = ipcErrorText(
@@ -241,7 +268,7 @@ export function wireBrainChoices(page: PageContext): (now: SettingsView) => void
         );
       })
       .finally(() => {
-        button.disabled = false;
+        asking = false;
       });
   });
   onDownload((now) => {

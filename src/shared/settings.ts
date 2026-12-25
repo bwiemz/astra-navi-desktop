@@ -246,6 +246,8 @@ export type HelperModelView = HelperModelStatus;
 
 export interface SettingsView {
   brain: string;
+  /** The brain she changes over to by herself as soon as its download is here, or null. */
+  brainOnItsWay: string | null;
   /** `bytes` is what a download of it fetches; a page made without the app may leave it out. */
   brains: { id: string; label: string; bytes?: number; vramGb?: number }[];
   language: LanguageCode;
