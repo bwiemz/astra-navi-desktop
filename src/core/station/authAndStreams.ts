@@ -337,7 +337,7 @@ export async function handleSignInRoute(
     if (!account.askForReset(device.id)) {
       throw new Refusal(
         429,
-        "A reset has been asked for several times already. Change the password on the PC, in her settings under Devices.",
+        "A reset has been asked for several times already. Change the password on the PC, in her settings under Phone & devices.",
       );
     }
     host.deps.onResetAsked?.(publicView(device));
