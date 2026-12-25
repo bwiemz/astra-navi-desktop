@@ -3,7 +3,7 @@
  * long for it. The estimate by characters is far off for a pasted log or a table of numbers, so
  * the server's own numbers decide, and a cut stays where it is until the window is full again.
  */
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ContextCut,
   estimateWireTokens,
@@ -14,8 +14,8 @@ import {
 } from "../src/core/contextFit.ts";
 import { SessionKvPrefixStabilizer } from "../src/core/kvPrefix.ts";
 import type { ManagedLlamaSessionPromptOptions } from "../src/core/llamaServerBackend.ts";
-import { PromptTokens } from "../src/core/llamaServerBackend/promptTokens.ts";
-import type { WireMessage } from "../src/core/llamaServerBackend/types.ts";
+import { PromptTokens, promptTokensOf } from "../src/core/llamaServerBackend/promptTokens.ts";
+import type { RunningConnection, WireMessage } from "../src/core/llamaServerBackend/types.ts";
 import { serveManaged, type SentChat, type ServerStandIn } from "./helpers/managedServerStandIn.ts";
 
 /** Stands in for a tokenizer: a word is a token, and so is every digit and mark. */
@@ -142,6 +142,63 @@ describe("counting a request", () => {
     expect(await tokens.alone([system, user(words)], tools, 2_000)).toBeGreaterThan(counted + 300);
     const silent = new PromptTokens(async () => null);
     expect(await silent.alone([system, user(words)], [], 2_000)).toBeCloseTo(4 + 800 + around, -1);
+  });
+
+  it("asks a server that does not answer no more for five minutes, and then again", async () => {
+    let asked = 0;
+    let answers = false;
+    const hanging = (async (_url: unknown, init?: RequestInit) => {
+      asked += 1;
+      if (answers) return new Response(JSON.stringify({ tokens: [1, 2, 3] }));
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    }) as typeof fetch;
+    const limit = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const waited = new AbortController();
+      setTimeout(() => waited.abort(new DOMException("too long", "TimeoutError")), 1);
+      return waited.signal;
+    });
+    let at = 1_000;
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => at);
+    try {
+      const conn = { baseUrl: "http://127.0.0.1:19801", apiKey: "x" } as RunningConnection;
+      const tokens = promptTokensOf(conn, hanging);
+      const message = (n: number) => [system, user(`${n}: ${"and so on ".repeat(30)}`)];
+      expect(await tokens.prepare(message(1), [], 10)).toBe(false);
+      expect(asked).toBe(1);
+      at += 4 * 60_000;
+      for (const n of [2, 3, 4]) expect(await tokens.prepare(message(n), [], 10)).toBe(false);
+      expect(asked).toBe(1);
+      at += 61_000;
+      answers = true;
+      expect(await tokens.prepare(message(5), [], 10)).toBe(true);
+      expect(asked).toBe(2);
+      expect(await tokens.prepare(message(6), [], 10)).toBe(true);
+      expect(asked).toBe(3);
+    } finally {
+      limit.mockRestore();
+      clock.mockRestore();
+    }
+  });
+
+  it("asks again at once after a question that his next message stopped", async () => {
+    let asked = 0;
+    const conn = { baseUrl: "http://127.0.0.1:19801", apiKey: "x" } as RunningConnection;
+    const tokens = promptTokensOf(conn, (async (_url: unknown, init?: RequestInit) => {
+      asked += 1;
+      if (asked > 1) return new Response(JSON.stringify({ tokens: [1, 2, 3] }));
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      });
+    }) as typeof fetch);
+    const messages = [system, user("and so on ".repeat(30))];
+    const stop = new AbortController();
+    const waiting = tokens.prepare(messages, [], 10, stop.signal);
+    stop.abort();
+    expect(await waiting).toBe(false);
+    expect(await tokens.prepare(messages, [], 10)).toBe(true);
+    expect(asked).toBe(2);
   });
 
   it("reads how large a refused request was", () => {

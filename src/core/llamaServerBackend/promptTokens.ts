@@ -24,6 +24,8 @@ const MAX_TEXTS = 2_000;
 const MAX_BASES = 4;
 const ASK_AT_ONCE = 8;
 const ASK_TIMEOUT_MS = 2_000;
+/** After a question that was not answered in time, the server is asked no more for this long. */
+const ASK_NO_MORE_FOR_MS = 5 * 60_000;
 /** How much of its beginning tells a shortened text apart; it is always kept (`contextFit.ts`). */
 const HEAD_CHARS = 300;
 
@@ -257,8 +259,9 @@ export class PromptTokens {
 /** Has the running server count. It answers beside a reply it is writing, so it is not waited for long. */
 function countWith(conn: RunningConnection, fetchImpl: typeof fetch): CountText {
   let offered = true;
+  let silentUntil = 0;
   return async (text, signal) => {
-    if (!offered) return null;
+    if (!offered || performance.now() < silentUntil) return null;
     const limit = AbortSignal.timeout(ASK_TIMEOUT_MS);
     try {
       const response = await fetchLoopbackWithRetry(
@@ -286,6 +289,7 @@ function countWith(conn: RunningConnection, fetchImpl: typeof fetch): CountText 
       const { tokens } = (await response.json()) as { tokens?: unknown };
       return Array.isArray(tokens) ? tokens.length : null;
     } catch {
+      if (limit.aborted) silentUntil = performance.now() + ASK_NO_MORE_FOR_MS;
       return null;
     }
   };
