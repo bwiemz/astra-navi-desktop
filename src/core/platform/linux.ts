@@ -12,6 +12,7 @@ import {
   positionsUntrustworthy,
   withoutPositions,
 } from "../a11yScreenRects.ts";
+import { unlessAbsent } from "../absentPrograms.ts";
 import type { AccessibilitySwitch } from "../accessibilitySwitch.ts";
 import { loadSharp } from "../lazySharp.ts";
 import {
@@ -976,7 +977,7 @@ export class LinuxPlatformAdapter implements PlatformAdapter {
     },
     listStreams: async () => {
       try {
-        const { stdout } = await this.runner("pw-dump", [], 5_000);
+        const { stdout } = await unlessAbsent("pw-dump", () => this.runner("pw-dump", [], 5_000));
         return parsePipeWireStreams(stdout);
       } catch {
         return [];

@@ -9,8 +9,10 @@ import {
 } from "../hippoRagPpr.ts";
 import { deriveProvenanceEnvelope, provenanceMark } from "../memoryProvenance.ts";
 import { searchableText, tokenize } from "../memoryText.ts";
+import { withPathCheckMemo } from "../pathCheckMemo.ts";
 import type { HerStore } from "../store.ts";
 import { describeNoteAge, noteSuccession } from "./noteSuccession.ts";
+import { openedEdgesById } from "./openedEdges.ts";
 import {
   detectMemoryPoisoning,
   hasConnectorOrLocalOnlyTag,
@@ -28,7 +30,6 @@ import {
   ACT_R_DECAY_LAMBDA,
   ALWAYS_LOADED,
   computeActrActivation,
-  rowToEdge,
   type AllMemoriesOptions,
   type BeliefLineageEntry,
   type BiTemporalEdge,
@@ -36,7 +37,6 @@ import {
   type EntityGraphHit,
   type Memory,
   type MemoryKind,
-  type SqlEdgeRow,
 } from "./schemas.ts";
 
 /** Filters memories by namespace, validity, quarantine, provenance, trust, locality, and exclusions. */
@@ -46,7 +46,7 @@ export function scopedMemories(
   namespace?: string,
   options: AllMemoriesOptions = {},
 ): Memory[] {
-  return memories.filter((memory) => {
+  const allowed = (memory: Memory): boolean => {
     if (namespace !== undefined && memory.namespace !== namespace) return false;
     if (
       !options.includeInvalidated &&
@@ -80,7 +80,8 @@ export function scopedMemories(
       return false;
     }
     return true;
-  });
+  };
+  return withPathCheckMemo(() => memories.filter(allowed));
 }
 
 /** Word-overlap scores for every active memory that shares a meaningful word with the query. */
@@ -196,6 +197,27 @@ export function queryMemoriesAtTime(
     .sort((a, b) => (b.validFrom ?? b.createdAt).localeCompare(a.validFrom ?? a.createdAt));
 }
 
+/**
+ * Every edge in the order of the sealed note file, whose edges `edges` are: her.db gives them in
+ * the order their rows were last written, and the search below stops after so many of them. Rows
+ * the file does not know come first, where a fresh copy of the table has them.
+ */
+function edgesInOrder(
+  db: HerStore,
+  enc: EncryptedStore | null,
+  edges: readonly BiTemporalEdge[],
+): Readonly<BiTemporalEdge>[] {
+  const left = new Map(openedEdgesById(db, enc));
+  const known: Readonly<BiTemporalEdge>[] = [];
+  for (const { id } of edges) {
+    const opened = left.get(id);
+    if (!opened) continue;
+    known.push(opened.edge);
+    left.delete(id);
+  }
+  return [...[...left.values()].map((opened) => opened.edge), ...known];
+}
+
 /** Returns active (or point-in-time) bi-temporal edges, reading from SQLite v5 when available. */
 export function getGraphEdges(
   db: HerStore | null,
@@ -211,16 +233,8 @@ export function getGraphEdges(
     includeExcluded?: boolean;
   } = {},
 ): BiTemporalEdge[] {
-  const raw: BiTemporalEdge[] = db
-    ? db
-        .all<SqlEdgeRow>(
-          `SELECT id, source_entity, relation, target_entity, fact_id, namespace, meta
-           FROM memory_edges`,
-        )
-        .map((row) => rowToEdge(row, enc))
-    : edges.map((e) => ({ ...e }));
-
-  return raw.filter((edge) => {
+  const raw: readonly Readonly<BiTemporalEdge>[] = db ? edgesInOrder(db, enc, edges) : edges;
+  const wanted = (edge: Readonly<BiTemporalEdge>): boolean => {
     if (options.namespace !== undefined && edge.namespace !== options.namespace) return false;
     if (!options.includeQuarantined && edge.quarantined) return false;
     if (!options.includeOutsideTainted && edge.provenanceClass === "outside_tainted") return false;
@@ -235,7 +249,8 @@ export function getGraphEdges(
     }
     if (!options.includeInvalidated && edge.validUntil !== null) return false;
     return true;
-  });
+  };
+  return withPathCheckMemo(() => raw.filter(wanted)).map((edge) => ({ ...edge }));
 }
 
 /**

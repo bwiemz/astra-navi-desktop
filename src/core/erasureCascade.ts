@@ -21,6 +21,7 @@ import type { InterruptionTelemetryStore } from "./interruptionTelemetry.ts";
 import type { LessonsStore } from "./lessons.ts";
 import type { MemoryStore } from "./memory.ts";
 import { compileErasureTokenMatcher, keptTextHolds } from "./memory/policy.ts";
+import { countVectorRowsOfNotes, deleteRowsOfNotes } from "./memory/storage.ts";
 import { digestErasureIdentifier, type MemoryOsStore } from "./memoryOs.ts";
 import type { PeerStateSyncEngine, SignedErasureTombstone } from "./peerSync.ts";
 import type { ProjectKnowledgeGraphStore } from "./projectKnowledgeGraph.ts";
@@ -1306,33 +1307,18 @@ export async function executeCryptographicErasure(
   if (surfaces.herStore && surfaces.herStore.isOpen) {
     sqliteExecuted = true;
     const db = surfaces.herStore;
-    const hasFacts = db.hasTable("memory_facts");
-    const hasEdges = db.hasTable("memory_edges");
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
-    const hasVectors = db.hasTable("memory_vectors");
     const hasEpisodes = db.hasTable("episodes");
 
     db.together(() => {
-      for (const id of expandedCascadeIds) {
-        if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
-        if (hasEdges) db.run("DELETE FROM memory_edges WHERE fact_id = ? OR id = ?", id, id);
-        if (hasWords) db.run("DELETE FROM memory_words WHERE id = ?", id);
-        if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
-        if (hasVectors) {
-          const row = db.one<{ c: number }>(
-            "SELECT COUNT(*) AS c FROM memory_vectors WHERE id = ?",
-            id,
-          );
-          purgedVectorRows += Number(row?.c ?? 0);
-          db.run("DELETE FROM memory_vectors WHERE id = ?", id);
-        }
-      }
+      const cascadeIds = [...expandedCascadeIds];
+      purgedVectorRows += countVectorRowsOfNotes(db, cascadeIds);
+      deleteRowsOfNotes(db, cascadeIds);
+      if (db.hasTable("memory_edges")) db.deleteRowsOf("memory_edges", "id", cascadeIds);
       if (hasEpisodes && matchTokens.length > 0) {
         const enc = db.getEncryptedStore();
         const hasEpisodeFeedback = db.hasTable("episode_feedback");
         const hasEpisodeContexts = db.hasTable("episode_contexts");
-        const hasEpisodeWords = db.hasTable("episode_words");
+        const matchedEpisodeIds: number[] = [];
         const episodeMatcher = compileErasureTokenMatcher(matchTokens);
         if (episodeMatcher.tokens.length > 0) {
           const rows = db.all<{ id: number; summary: string }>("SELECT id, summary FROM episodes");
@@ -1349,6 +1335,7 @@ export async function executeCryptographicErasure(
               plainSummary = row.summary;
             }
             if (plainSummary && episodeMatcher.matches(plainSummary)) {
+              matchedEpisodeIds.push(row.id);
               db.run("DELETE FROM episodes WHERE id = ?", row.id);
               if (hasEpisodeFeedback) {
                 db.run("DELETE FROM episode_feedback WHERE episode_id = ?", row.id);
@@ -1356,10 +1343,10 @@ export async function executeCryptographicErasure(
               if (hasEpisodeContexts) {
                 db.run("DELETE FROM episode_contexts WHERE episode_id = ?", row.id);
               }
-              if (hasEpisodeWords) {
-                db.run("DELETE FROM episode_words WHERE episode_id = ?", row.id);
-              }
             }
+          }
+          if (db.hasTable("episode_words")) {
+            db.deleteRowsOf("episode_words", "episode_id", matchedEpisodeIds);
           }
         }
       }

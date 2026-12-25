@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -25,6 +25,7 @@ import {
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "../sealedSince.ts";
 import { resolveDefaultEncryptedStoreOptions } from "../secrets.ts";
 import type { HerStore } from "../store.ts";
+import { forgetOpenedEdges } from "./openedEdges.ts";
 import {
   detectMemoryPoisoning,
   inferProvenanceClass,
@@ -372,19 +373,308 @@ function applyLeftoverImport(
   );
 }
 
-/** Synchronizes in-memory facts, edges, owner rules, and FTS5 trigram/word indexes to SQLite v5. */
+/**
+ * Goes up when a note or an edge is made into rows in another way than by `tokenize` and
+ * `searchableText`, whose own changes show in what `rowDigest` is made of.
+ */
+const ROW_FORM = 1;
+
+/** The digest kept in a row's sealed `meta`: what the row was made of, and what was stored for it. */
+function rowDigest(parts: readonly unknown[]): string {
+  return createHash("sha256").update(JSON.stringify([ROW_FORM, ...parts])).digest("base64");
+}
+
+/** The `meta` of a row, or null when it cannot be read (damaged, or not this row's). */
+function readableMeta(
+  enc: EncryptedStore | null,
+  table: "memory_facts" | "memory_edges",
+  id: string,
+  stored: string,
+): RowMeta | null {
+  try {
+    return openRequiredMeta(enc, table, [id], stored);
+  } catch {
+    return null;
+  }
+}
+
+interface FactCells {
+  subject: string;
+  field: string;
+  value: string;
+  text: string;
+  quarantine_reason: string | null;
+}
+
+/** What the word index and the trigram index hold for a note; null: no row. */
+interface FactIndexRows {
+  words: string | null;
+  trigrams: string | null;
+}
+
+/** A note as it goes into `memory_facts` and the two indexes, before anything of it is sealed. */
+interface FactForm {
+  cells: FactCells;
+  meta: Record<string, unknown>;
+  /** The text the indexes are made of and its words, or null for a note no search may find. */
+  indexed: { raw: string; words: string[] } | null;
+}
+
+function factForm(memory: Memory): FactForm {
+  const raw = isActiveMemory(memory) ? searchableText(memory) : null;
+  return {
+    cells: {
+      subject: memory.subject ?? "",
+      field: memory.field ?? "",
+      value: memory.value ?? "",
+      text: memory.text,
+      quarantine_reason: memory.quarantineReason ?? null,
+    },
+    // Its kind, where it came from, when it held and whether it is set aside are kept
+    // together in the row's sealed `meta`: only the id is readable in the row.
+    meta: {
+      kind: memory.kind,
+      namespace: memory.namespace ?? "",
+      provenanceClass: inferProvenanceClass(memory),
+      sourceTurnId: memory.sourceTurnId ?? null,
+      episodeId: null,
+      validFrom: memory.validFrom ?? memory.createdAt,
+      validUntil: memory.validUntil ?? null,
+      ingestedAt: memory.ingestedAt ?? memory.createdAt,
+      invalidatedByEpisodeId: memory.invalidatedByEpisodeId ?? null,
+      quarantined: memory.quarantined ? 1 : 0,
+      confidence: 1.0,
+      hits: memory.hits,
+    },
+    indexed: raw === null ? null : { raw, words: tokenize(raw) },
+  };
+}
+
+function factDigest(form: FactForm, stored: FactCells, index: FactIndexRows): string {
+  const cells = (from: FactCells): (string | null)[] => [
+    from.subject,
+    from.field,
+    from.value,
+    from.text,
+    from.quarantine_reason,
+  ];
+  return rowDigest([cells(form.cells), form.indexed, cells(stored), index.words, index.trigrams]);
+}
+
+function writeFactRow(
+  db: HerStore,
+  enc: EncryptedStore | null,
+  memory: Memory,
+  form: FactForm,
+  hasWords: boolean,
+  hasTrigrams: boolean,
+): void {
+  const sealed = (text: string, column: string): string =>
+    enc && text ? enc.sealField(text, `fact:${memory.id}:${column}`) : text;
+  const { cells, indexed } = form;
+  const stored: FactCells = {
+    subject: sealed(cells.subject, "subject"),
+    field: sealed(cells.field, "field"),
+    value: sealed(cells.value, "value"),
+    text: enc ? enc.sealField(cells.text, `fact:${memory.id}:text`) : cells.text,
+    quarantine_reason:
+      cells.quarantine_reason === null
+        ? null
+        : sealed(cells.quarantine_reason, "quarantine_reason"),
+  };
+  const index: FactIndexRows = { words: null, trigrams: null };
+  if (indexed && hasWords) {
+    const words = enc
+      ? indexed.words
+          .map((t) => enc.blindToken(t))
+          .filter(Boolean)
+          .join(" ")
+      : `${indexed.raw} ${indexed.words.join(" ")}`.trim();
+    index.words = words || null;
+  }
+  if (indexed && hasTrigrams && !enc) index.trigrams = indexed.raw.trim() || null;
+  db.run(
+    `INSERT OR REPLACE INTO memory_facts (id, subject, field, value, text, quarantine_reason, meta)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    memory.id,
+    stored.subject,
+    stored.field,
+    stored.value,
+    stored.text,
+    stored.quarantine_reason,
+    sealMeta(enc, "memory_facts", [memory.id], {
+      ...form.meta,
+      rowDigest: factDigest(form, stored, index),
+    }),
+  );
+  if (index.words !== null) {
+    db.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", memory.id, index.words);
+  }
+  if (index.trigrams !== null) {
+    db.run("INSERT INTO memory_trigrams (id, words) VALUES (?, ?)", memory.id, index.trigrams);
+  }
+}
+
+/** Writes the rows of `memories`, and what the two indexes hold for them. */
+export function upsertFactRows(
+  db: HerStore,
+  enc: EncryptedStore | null,
+  memories: readonly Memory[],
+): void {
+  if (memories.length === 0) return;
+  const hasWords = db.hasTable("memory_words");
+  const hasTrigrams = db.hasTable("memory_trigrams");
+  const ids = memories.map((memory) => memory.id);
+  if (hasWords) db.deleteRowsOf("memory_words", "id", ids);
+  if (hasTrigrams) db.deleteRowsOf("memory_trigrams", "id", ids);
+  for (const memory of memories) {
+    writeFactRow(db, enc, memory, factForm(memory), hasWords, hasTrigrams);
+  }
+}
+
+/** What an index holds for each note: null for one it has more than one row of. */
+function indexRowsById(
+  db: HerStore,
+  table: "memory_words" | "memory_trigrams",
+): Map<string, string | null> {
+  const rows = new Map<string, string | null>();
+  for (const row of db.all<{ id: string; words: string }>(`SELECT id, words FROM ${table}`)) {
+    rows.set(row.id, rows.has(row.id) ? null : row.words);
+  }
+  return rows;
+}
+
+/** The notes whose rows are not, to the letter, what `upsertFactRows` once wrote for them. */
+function factsToWrite(
+  db: HerStore,
+  enc: EncryptedStore | null,
+  memories: readonly Memory[],
+): Memory[] {
+  const rows = new Map(
+    db
+      .all<FactCells & { id: string; meta: string }>(
+        "SELECT id, subject, field, value, text, quarantine_reason, meta FROM memory_facts",
+      )
+      .map((row) => [row.id, row]),
+  );
+  const words = db.hasTable("memory_words") ? indexRowsById(db, "memory_words") : null;
+  const trigrams = db.hasTable("memory_trigrams") ? indexRowsById(db, "memory_trigrams") : null;
+  return memories.filter((memory) => {
+    const row = rows.get(memory.id);
+    const wordsRow = words?.get(memory.id);
+    const trigramsRow = trigrams?.get(memory.id);
+    if (!row || wordsRow === null || trigramsRow === null) return true;
+    const meta = readableMeta(enc, "memory_facts", memory.id, row.meta);
+    if (!meta) return true;
+    const form = factForm(memory);
+    const digest = factDigest(form, row, {
+      words: wordsRow ?? null,
+      trigrams: trigramsRow ?? null,
+    });
+    return JSON.stringify(meta) !== JSON.stringify({ ...form.meta, rowDigest: digest });
+  });
+}
+
+interface EdgeCells {
+  source_entity: string;
+  relation: string;
+  target_entity: string;
+  fact_id: string | null;
+  namespace: string;
+}
+
+function edgeMeta(edge: BiTemporalEdge, stored: EdgeCells): Record<string, unknown> {
+  return {
+    provenanceClass: edge.provenanceClass,
+    sourceTurnId: edge.sourceTurnId,
+    validFrom: edge.validFrom,
+    validUntil: edge.validUntil,
+    ingestedAt: edge.ingestedAt,
+    invalidatedByEpisodeId: edge.invalidatedByEpisodeId,
+    quarantined: edge.quarantined ? 1 : 0,
+    weight: edge.weight,
+    rowDigest: rowDigest([
+      [edge.sourceEntity, edge.relation, edge.targetEntity, edge.factId, edge.namespace],
+      [
+        stored.source_entity,
+        stored.relation,
+        stored.target_entity,
+        stored.fact_id,
+        stored.namespace,
+      ],
+    ]),
+  };
+}
+
+export function upsertEdgeRow(
+  db: HerStore,
+  enc: EncryptedStore | null,
+  edge: BiTemporalEdge,
+): void {
+  const sealed = (text: string, column: string): string =>
+    enc ? enc.sealField(text, `edge:${edge.id}:${column}`) : text;
+  const stored: EdgeCells = {
+    source_entity: sealed(edge.sourceEntity, "source"),
+    relation: sealed(edge.relation, "relation"),
+    target_entity: sealed(edge.targetEntity, "target"),
+    fact_id: edge.factId,
+    namespace: edge.namespace ? sealed(edge.namespace, "namespace") : edge.namespace,
+  };
+  db.run(
+    `INSERT OR REPLACE INTO memory_edges (
+      id, source_entity, relation, target_entity, fact_id, namespace, meta
+    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    edge.id,
+    stored.source_entity,
+    stored.relation,
+    stored.target_entity,
+    stored.fact_id,
+    stored.namespace,
+    sealMeta(enc, "memory_edges", [edge.id], edgeMeta(edge, stored)),
+  );
+}
+
+/** The edges whose row is not, to the letter, what `upsertEdgeRow` once wrote for it. */
+function edgesToWrite(
+  db: HerStore,
+  enc: EncryptedStore | null,
+  edges: readonly BiTemporalEdge[],
+): BiTemporalEdge[] {
+  const rows = new Map(
+    db
+      .all<EdgeCells & { id: string; meta: string }>(
+        "SELECT id, source_entity, relation, target_entity, fact_id, namespace, meta FROM memory_edges",
+      )
+      .map((row) => [row.id, row]),
+  );
+  return edges.filter((edge) => {
+    const row = rows.get(edge.id);
+    const meta = row ? readableMeta(enc, "memory_edges", edge.id, row.meta) : null;
+    return !row || !meta || JSON.stringify(meta) !== JSON.stringify(edgeMeta(edge, row));
+  });
+}
+
+/**
+ * Brings the rows of facts, edges, owner rules and the two search indexes in her.db to what the
+ * sealed note file says. A row that already is what would be written is left as it is, so a
+ * start costs a read of the rows and not a new seal of every one; a row that is missing, of an
+ * older version, damaged or changed by anything else is written again.
+ */
 export function syncMemoryStoreToDb(ctx: MemoryStoreContext): void {
   const db = ctx.graphDb();
   if (!db) return;
-  const hasTrigrams = db.hasTable("memory_trigrams");
-  const hasWords = db.hasTable("memory_words");
   const hasOwnerRules = db.hasTable("owner_rules");
 
+  /** One row an id: should the file name one twice, the last stands. */
+  const lastOfEach = <Item extends { id: string }>(items: readonly Item[]): Item[] => [
+    ...new Map(items.map((item) => [item.id, item])).values(),
+  ];
+  const memories = lastOfEach(ctx.memories);
+  const edges = lastOfEach(ctx.edges);
+
   db.together(() => {
-    for (const memory of ctx.memories) {
-      upsertFactRow(db, ctx.encryptedStore, memory, hasWords, hasTrigrams);
-    }
-    for (const edge of ctx.edges) {
+    upsertFactRows(db, ctx.encryptedStore, factsToWrite(db, ctx.encryptedStore, memories));
+    for (const edge of edgesToWrite(db, ctx.encryptedStore, edges)) {
       upsertEdgeRow(db, ctx.encryptedStore, edge);
     }
     if (hasOwnerRules) {
@@ -403,132 +693,10 @@ export function syncMemoryStoreToDb(ctx: MemoryStoreContext): void {
   });
 }
 
-export function upsertFactRow(
-  db: HerStore,
-  enc: EncryptedStore | null,
-  memory: Memory,
-  hasWords: boolean,
-  hasTrigrams: boolean,
-): void {
-  const provenance = inferProvenanceClass(memory);
-  const storedSubject =
-    enc && memory.subject
-      ? enc.sealField(memory.subject, `fact:${memory.id}:subject`)
-      : (memory.subject ?? "");
-  const storedField =
-    enc && memory.field
-      ? enc.sealField(memory.field, `fact:${memory.id}:field`)
-      : (memory.field ?? "");
-  const storedValue =
-    enc && memory.value
-      ? enc.sealField(memory.value, `fact:${memory.id}:value`)
-      : (memory.value ?? "");
-  const storedText = enc ? enc.sealField(memory.text, `fact:${memory.id}:text`) : memory.text;
-  const storedQuarantineReason =
-    enc && memory.quarantineReason
-      ? enc.sealField(memory.quarantineReason, `fact:${memory.id}:quarantine_reason`)
-      : (memory.quarantineReason ?? null);
-  // Its kind, where it came from, when it held and whether it is set aside are kept
-  // together in the row's sealed `meta`: only the id is readable in the row.
-  db.run(
-    `INSERT OR REPLACE INTO memory_facts (id, subject, field, value, text, quarantine_reason, meta)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    memory.id,
-    storedSubject,
-    storedField,
-    storedValue,
-    storedText,
-    storedQuarantineReason,
-    sealMeta(enc, "memory_facts", [memory.id], {
-      kind: memory.kind,
-      namespace: memory.namespace ?? "",
-      provenanceClass: provenance,
-      sourceTurnId: memory.sourceTurnId ?? null,
-      episodeId: null,
-      validFrom: memory.validFrom ?? memory.createdAt,
-      validUntil: memory.validUntil ?? null,
-      ingestedAt: memory.ingestedAt ?? memory.createdAt,
-      invalidatedByEpisodeId: memory.invalidatedByEpisodeId ?? null,
-      quarantined: memory.quarantined ? 1 : 0,
-      confidence: 1.0,
-      hits: memory.hits,
-    }),
-  );
-  const active = isActiveMemory(memory);
-  if (hasWords) {
-    db.run("DELETE FROM memory_words WHERE id = ?", memory.id);
-    if (active) {
-      const raw = searchableText(memory);
-      const ftsWords = enc
-        ? tokenize(raw)
-            .map((t) => enc.blindToken(t))
-            .filter(Boolean)
-            .join(" ")
-        : `${raw} ${tokenize(raw).join(" ")}`.trim();
-      if (ftsWords)
-        db.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", memory.id, ftsWords);
-    }
-  }
-  if (hasTrigrams) {
-    db.run("DELETE FROM memory_trigrams WHERE id = ?", memory.id);
-    if (active && !enc) {
-      const raw = searchableText(memory).trim();
-      if (raw) db.run("INSERT INTO memory_trigrams (id, words) VALUES (?, ?)", memory.id, raw);
-    }
-  }
-}
-
-export function upsertEdgeRow(
-  db: HerStore,
-  enc: EncryptedStore | null,
-  edge: BiTemporalEdge,
-): void {
-  const storedSource = enc
-    ? enc.sealField(edge.sourceEntity, `edge:${edge.id}:source`)
-    : edge.sourceEntity;
-  const storedRelation = enc
-    ? enc.sealField(edge.relation, `edge:${edge.id}:relation`)
-    : edge.relation;
-  const storedTarget = enc
-    ? enc.sealField(edge.targetEntity, `edge:${edge.id}:target`)
-    : edge.targetEntity;
-  const storedNamespace =
-    enc && edge.namespace
-      ? enc.sealField(edge.namespace, `edge:${edge.id}:namespace`)
-      : edge.namespace;
-  db.run(
-    `INSERT OR REPLACE INTO memory_edges (
-      id, source_entity, relation, target_entity, fact_id, namespace, meta
-    ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    edge.id,
-    storedSource,
-    storedRelation,
-    storedTarget,
-    edge.factId,
-    storedNamespace,
-    sealMeta(enc, "memory_edges", [edge.id], {
-      provenanceClass: edge.provenanceClass,
-      sourceTurnId: edge.sourceTurnId,
-      validFrom: edge.validFrom,
-      validUntil: edge.validUntil,
-      ingestedAt: edge.ingestedAt,
-      invalidatedByEpisodeId: edge.invalidatedByEpisodeId,
-      quarantined: edge.quarantined ? 1 : 0,
-      weight: edge.weight,
-    }),
-  );
-}
-
 export function syncSingleMemoryToDb(ctx: MemoryStoreContext, memory: Memory): void {
   const db = ctx.graphDb();
   if (!db) return;
-  upsertFactRow(
-    db,
-    ctx.encryptedStore,
-    memory,
-    db.hasTable("memory_words"),
-    db.hasTable("memory_trigrams"),
-  );
+  upsertFactRows(db, ctx.encryptedStore, [memory]);
 }
 
 /** The store rows of a reopened note; inside the caller's transaction. */
@@ -537,11 +705,28 @@ export function writeReopenedToDb(
   enc: EncryptedStore | null,
   reopened: ReopenedNote,
 ): void {
-  const hasWords = db.hasTable("memory_words");
-  const hasTrigrams = db.hasTable("memory_trigrams");
-  upsertFactRow(db, enc, reopened.memory, hasWords, hasTrigrams);
-  if (reopened.cause) upsertFactRow(db, enc, reopened.cause, hasWords, hasTrigrams);
+  upsertFactRows(db, enc, [reopened.memory, ...(reopened.cause ? [reopened.cause] : [])]);
   for (const edge of reopened.edges) upsertEdgeRow(db, enc, edge);
+}
+
+/** Every row her.db has of the notes `ids`: fact, edges, vectors and both search indexes. */
+export function deleteRowsOfNotes(db: HerStore, ids: readonly string[]): void {
+  if (db.hasTable("memory_facts")) db.deleteRowsOf("memory_facts", "id", ids);
+  if (db.hasTable("memory_edges")) db.deleteRowsOf("memory_edges", "fact_id", ids);
+  forgetOpenedEdges(db);
+  if (db.hasTable("memory_words")) db.deleteRowsOf("memory_words", "id", ids);
+  if (db.hasTable("memory_trigrams")) db.deleteRowsOf("memory_trigrams", "id", ids);
+  if (db.hasTable("memory_vectors")) db.deleteRowsOf("memory_vectors", "id", ids);
+}
+
+/** How many vectors her.db has of the notes `ids`: an erasure says how many it took out. */
+export function countVectorRowsOfNotes(db: HerStore, ids: readonly string[]): number {
+  if (ids.length === 0 || !db.hasTable("memory_vectors")) return 0;
+  const row = db.one<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM memory_vectors WHERE id IN (SELECT value FROM json_each(?))",
+    JSON.stringify(ids),
+  );
+  return Number(row?.c ?? 0);
 }
 
 /** `reopened`: notes brought back by the same step, written in the deletion's transaction. */
@@ -553,21 +738,10 @@ export function deleteFactsFromDb(
   if (ids.length === 0) return;
   const db = ctx.db && ctx.db.isOpen ? ctx.db : null;
   if (!db) return;
-  const hasFacts = db.hasTable("memory_facts");
-  const hasEdges = db.hasTable("memory_edges");
-  const hasWords = db.hasTable("memory_words");
-  const hasTrigrams = db.hasTable("memory_trigrams");
-  const hasVectors = db.hasTable("memory_vectors");
   const graph = reopened.length > 0 ? ctx.graphDb() : null;
   db.together(() => {
     if (graph) for (const note of reopened) writeReopenedToDb(graph, ctx.encryptedStore, note);
-    for (const id of ids) {
-      if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
-      if (hasEdges) db.run("DELETE FROM memory_edges WHERE fact_id = ?", id);
-      if (hasWords) db.run("DELETE FROM memory_words WHERE id = ?", id);
-      if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
-      if (hasVectors) db.run("DELETE FROM memory_vectors WHERE id = ?", id);
-    }
+    deleteRowsOfNotes(db, ids);
   });
   db.vacuum();
 }

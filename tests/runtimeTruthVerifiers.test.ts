@@ -35,6 +35,7 @@ import { runSharedToolLoop } from "../src/core/sharedToolLoop.ts";
 import { verifySurfaceActionClaimsSync } from "../src/core/unifiedActionVerification.ts";
 import type { TracedCall } from "../src/core/trace.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
+import { measureGrowth, superLinear } from "./helpers/growth.ts";
 
 describe("Closed-World Tool & MCP Resolver (H1–H5 / M1–M5)", () => {
   const registry: Record<string, ClosedWorldToolSchema> = {
@@ -4072,5 +4073,46 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
     ]) {
       expect(verifier.verifySync(execClaim, []).verified, `CpuSpanVerifier must catch scoped re-run: ${execClaim}`).toBe(false);
     }
+  });
+});
+
+describe("a small model that repeats blanks without end", () => {
+  const long = " ".repeat(5_000);
+
+  it("is checked in time that grows with the reply, not with its square", () => {
+    const growths = [
+      measureGrowth(
+        "a claim with blanks in it",
+        (n) => `I saved${" ".repeat(n)}the file.`,
+        (reply) => classifyVerifiableSentences(reply),
+        { small: 1_000, large: 4_000 },
+      ),
+      measureGrowth(
+        "no claim, blanks at the end",
+        (n) => `Here it is${" ".repeat(n)}`,
+        (reply) => classifyVerifiableSentences(reply),
+        { small: 1_000, large: 4_000 },
+      ),
+    ];
+    expect(superLinear(growths)).toEqual([]);
+  });
+
+  it("is told the same as with one blank, and its text is left as it is", () => {
+    const verifier = new CpuSpanVerifier();
+    for (const said of ["I saved~the file.", "I~deleted your notes.", "All 14 tests~passed."]) {
+      expect(verifier.verifySync(said.replace("~", " "), []).verified, said).toBe(false);
+      expect(verifier.verifySync(said.replace("~", long), []).verified, said).toBe(false);
+    }
+    for (const said of ["I have not~saved the file.", "Shall I~save the file?"]) {
+      expect(verifier.verifySync(said.replace("~", " "), []).verified, said).toBe(true);
+      expect(verifier.verifySync(said.replace("~", long), []).verified, said).toBe(true);
+    }
+    const reply = `I saved${long}the file. Good night.`;
+    expect(classifyVerifiableSentences(reply)[0]).toMatchObject({
+      sentence: `I saved${long}the file.`,
+      start: 0,
+      end: long.length + 16,
+      kind: "action_claim",
+    });
   });
 });

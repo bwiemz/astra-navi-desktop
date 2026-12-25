@@ -337,21 +337,23 @@ export function isGraphEdgeExcluded(
   edge: { sourceEntity: string; relation: string; targetEntity: string },
 ): boolean {
   if (!policy) return false;
-  if (
-    policy.isMemoryExcluded({
-      subject: edge.sourceEntity,
-      field: edge.relation,
-      value: edge.targetEntity,
-      tags: [edge.sourceEntity, edge.relation, edge.targetEntity],
-      text: `${edge.sourceEntity} ${edge.relation} ${edge.targetEntity}`,
-    })
-  ) {
-    return true;
-  }
-  return (
-    policy.isExcluded({ path: edge.sourceEntity, url: edge.sourceEntity }) ||
-    policy.isExcluded({ path: edge.relation, url: edge.relation }) ||
-    policy.isExcluded({ path: edge.targetEntity, url: edge.targetEntity })
+  const names = [edge.sourceEntity, edge.relation, edge.targetEntity];
+  // `normalizeEntity` took the capitals of an edge's names, those of a path among them.
+  const lostCase = { lostCase: true };
+  return policy.keptVerdict(
+    edge,
+    names,
+    () =>
+      policy.isMemoryExcluded(
+        {
+          subject: edge.sourceEntity,
+          field: edge.relation,
+          value: edge.targetEntity,
+          tags: names,
+          text: names.join(" "),
+        },
+        lostCase,
+      ) || names.some((name) => policy.isExcluded({ path: name, url: name }, lostCase)),
   );
 }
 

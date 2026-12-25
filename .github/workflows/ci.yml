@@ -47,9 +47,9 @@ jobs:
       # python3-dbus + python3-gi run the live BlueZ/ANCS D-Bus tests (tests/p6AncsAmbient.test.ts,
       # probed by tests/helpers/pythonDbus.ts) and python3-yaml the release.yml structure checks;
       # in Linux CI they fail rather than skip without them, while local machines skip cleanly.
-      # libglib2.0-bin gives gdbus, which her screen-lock reading runs on Linux; the test of that
-      # reading against a stand-in screen saver fails rather than skips in CI without it
-      # (tests/linuxScreenLockPoll.test.ts).
+      # libglib2.0-bin gives gdbus, which she starts on Linux where she cannot connect to the
+      # session bus herself. Her screen-lock reading is tested against a stand-in screen saver on
+      # a bus of the test's own (tests/linuxScreenLockPoll.test.ts).
       - name: Install Linux test CLI tools
         run: |
           sudo apt-get update
