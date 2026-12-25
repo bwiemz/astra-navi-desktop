@@ -524,6 +524,12 @@ export function createVoiceController(deps: VoiceControllerDeps): VoiceControlle
     if (process.env["AI_CHAN_DEBUG"] && out.type !== "audio") {
       console.log("[voice]", JSON.stringify(out));
     }
+    if (
+      out.type === "addressed" ||
+      (out.type === "state" && out.state === "hearing" && out.forHer === true)
+    ) {
+      deps.onSpeechForHer?.();
+    }
     deps.sendToWindow("voice:event", out);
   }
 

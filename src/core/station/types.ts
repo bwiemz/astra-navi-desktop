@@ -271,6 +271,8 @@ export interface StationDeps {
   /** A message typed or spoken on another device. */
   /** Returning false means the message was not taken (she is too busy); the device is told so. */
   onSay(text: string, device: PairedDevice, options?: StationSayOptions): boolean;
+  /** Its user is writing or saying a message to her now. */
+  onTyping?(device: PairedDevice): void;
   onStop(device: PairedDevice): void;
   /** The last few exchanges, shown when a device connects. */
   recent?(): { said: string; reply: string; at: string }[];

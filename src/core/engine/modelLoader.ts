@@ -15,6 +15,7 @@ import {
 } from "../models.ts";
 import type { OpenAiCompatibleSession } from "../openaiBackend.ts";
 import { ensureFileMatchesPin } from "../pinnedDigest.ts";
+import { calmGcForModel } from "./externalMemoryGc.ts";
 import {
   afterLookingForGame,
   isFile,
@@ -181,8 +182,12 @@ export async function unloadNow(host: ModelLoaderHost, forGame?: string): Promis
   }
   host.setLoaded(null);
   if (!loaded.stale) loaded.session.dispose();
-  await loaded.context.dispose();
-  await loaded.model.dispose();
+  try {
+    await loaded.context.dispose();
+    await loaded.model.dispose();
+  } finally {
+    loaded.releaseGc?.();
+  }
   const options = host.getOptions();
   await options.resourceGovernor?.releaseSlot("llm");
   host.setRestedForGame(forGame !== undefined);
@@ -303,7 +308,6 @@ export async function brainForRepair(host: ModelLoaderHost): Promise<ResolvedMod
     chosen,
     modelsDir: options.modelsDir,
     totalVramBytes: host.getLastTotalVramBytes(),
-    customBrains: options.customBrains?.(),
   });
   return onDisk ?? chosen;
 }
@@ -323,7 +327,6 @@ export async function smallerOnDisk(host: ModelLoaderHost): Promise<ResolvedMode
     chosen: current,
     modelsDir: options.modelsDir,
     totalVramBytes: host.getLastTotalVramBytes(),
-    customBrains: options.customBrains?.(),
     isDownloadedFn: async (model) =>
       (model.download?.sizeBytes ?? Infinity) < currentBytes && (await isDownloaded(model)),
   });
@@ -440,7 +443,6 @@ export async function loadLocalModel(
       chosen,
       modelsDir: options.modelsDir,
       totalVramBytes: card?.total ?? host.getLastTotalVramBytes() ?? null,
-      customBrains: options.customBrains?.(),
     });
     if (onDiskAuto) chosen = onDiskAuto;
   }
@@ -574,6 +576,11 @@ export async function loadLocalModel(
   const checkCpuWeights = await cpuWeightCheckFor(llamaMod, llama, chosen.path, {
     freeVramBytes: card?.free ?? null,
   });
+  const fileBytes = await stat(chosen.path).then(
+    (s) => s.size,
+    () => null,
+  );
+  const releaseGc = calmGcForModel(fileBytes ?? 0);
   const { model, context, cpuFallback, flashAttentionFallback } =
     await loadModelAndContextWithFallback(llama, {
       modelPath: chosen.path,
@@ -589,6 +596,9 @@ export async function loadLocalModel(
         ? { vulkanFlashAttentionSupported: vulkanFaSupported }
         : {}),
       ...(stop ? { signal: stop } : {}),
+    }).catch((error: unknown) => {
+      releaseGc();
+      throw error;
     });
   if (cpuFallback) {
     console.warn(
@@ -596,9 +606,7 @@ export async function loadLocalModel(
     );
     chosen = { ...chosen, label: `${chosen.label}, CPU offload (VRAM busy)` };
   }
-  const estimatedBytes =
-    chosen.download?.sizeBytes ??
-    (await stat(chosen.path).then((s) => s.size).catch(() => 4 * GIB));
+  const estimatedBytes = chosen.download?.sizeBytes ?? fileBytes ?? 4 * GIB;
   options.resourceGovernor?.registerSlot({
     id: "llm",
     kind: "llm",
@@ -636,6 +644,7 @@ export async function loadLocalModel(
     workAround: override !== null,
     model,
     context,
+    releaseGc,
     sequence,
     session,
     label: chosen.label,

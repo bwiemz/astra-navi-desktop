@@ -632,6 +632,17 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- offline que
     say.style.overflowY = nextHeight > 160 ? "auto" : "hidden";
   }
   say.addEventListener("input", grow);
+  // A message is coming, so the PC can get her brain ready. Said at most once a minute.
+  var TYPING_EVERY_MS = 60000;
+  var saidTypingAt = 0;
+  function messageComing() {
+    if (!token || !session || Date.now() - saidTypingAt < TYPING_EVERY_MS) return;
+    saidTypingAt = Date.now();
+    post("/active", { typing: true }, true)
+      .catch(function () { /* the message itself says so when she cannot be reached */ });
+  }
+  say.addEventListener("input", messageComing);
+  voiceHold.addEventListener("pointerdown", messageComing);
   say.addEventListener("keydown", function (event) {
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
       event.preventDefault();

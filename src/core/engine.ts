@@ -1100,6 +1100,36 @@ export class LocalEngine {
     return this.conversationBinding(id)?.provider === "local-llama";
   }
 
+  /** Whether his next message is answered by her own model on this PC, and none from elsewhere. */
+  answersWithOwnModel(): boolean {
+    return this.boundToLocalModel() && !this.effectiveLocality().leavesMachine;
+  }
+
+  /** The file her own model would be loaded from, or null when none is on disk. */
+  localModelFile(): string | null {
+    return this.onDiskBrainCandidates().find((model) => isDownloadedSync(model))?.path ?? null;
+  }
+
+  /**
+   * Loads her model in this process ahead of a message that seems to be coming, and lets it rest
+   * at once, so it is put away again if none comes. Never downloads. False: it was not loaded;
+   * one at rest already begins its rest anew.
+   */
+  async warm(): Promise<boolean> {
+    if (this.loaded && this.resting) this.restingNow();
+    if (this.loaded || this.loading || this.unloading) return false;
+    if (this.disposed || this.refusedForCard || !this.hasLocalModelSync()) return false;
+    this.resting = true;
+    const load = this.loadNoting(null, false).finally(() => {
+      this.loading = null;
+    });
+    this.loading = load;
+    await load;
+    // A message that came meanwhile has taken it over, and its own end starts the countdown.
+    if (this.resting) this.restingNow();
+    return true;
+  }
+
   /** Whether the chosen OpenAI-compatible inference server is on this computer (loopback). */
   private inferenceServerIsHere(): boolean {
     const remote = this.activeRemoteConfig();

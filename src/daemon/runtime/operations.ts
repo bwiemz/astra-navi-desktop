@@ -611,6 +611,7 @@ export function startDaemonShipServices(self: DaemonRuntimeHost, workspace: stri
       sequenceGuard: self.sequenceGuard,
       ambientContinuity: self.ambientContinuity,
       cloudCascade: self.cloudCascade,
+      brainWarmUp: self.brainWarmUp,
       evolutionSdft: self.evolutionSdft,
       syncConnectors: self.syncConnectors,
       v5Handlers: self.v5Handlers,
@@ -665,6 +666,9 @@ export function startDaemonShipServices(self: DaemonRuntimeHost, workspace: stri
   }
 
 export function emitDaemonBrainEvent(self: DaemonRuntimeHost, event: BrainEvent): void {
+    if (event.type === "status" && event.state === "thinking" && !event.initiated) {
+      self.brainWarmUp.noteTurn();
+    }
     self.uiBridge.onBrainEvent?.(event);
     for (const listener of self.brainEventListeners) {
       try {
@@ -935,6 +939,7 @@ export function buildDaemonCoreRpcHandlersFromSelf(self: DaemonRuntimeHost, extr
       getPracticeRuns: () => self.getPracticeRuns(),
       companion: self.companion,
       chatHold: self.chatHold,
+      brainWarmUp: self.brainWarmUp,
       watchSupervisor: self.watchSupervisor,
       cloudCascade: self.cloudCascade,
       agencyMission: self.agencyMission,

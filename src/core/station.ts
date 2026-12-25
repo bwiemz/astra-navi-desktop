@@ -156,6 +156,7 @@ import {
   answerFailure,
   classifyCompanionTransport,
   enforceMinCompanionProtocolVersion,
+  field,
   isAllowedClient as isAllowedClientImpl,
   isOwnerDeviceForHousehold,
   namesAnAddress,
@@ -1652,7 +1653,9 @@ export class Station {
       // The page says its user is there (a tap, a key): that is use, as a request is.
       const device = authenticateDevice(this.authStreamsHost, request, address);
       requireSession(this.authStreamsHost, request, device);
-      await readJson(request);
+      if (field(await readJson(request), "typing") === true) {
+        this.deps.onTyping?.(publicView(device));
+      }
       return sendJson(response, 200, { ok: true });
     }
     if (route === "GET /events" || route === "POST /say" || route === "POST /stop") {

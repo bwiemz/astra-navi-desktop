@@ -138,6 +138,7 @@ import type { lessonOutcomeDeps } from "../handlers/lessonsHandlers.ts";
 import type { CloudCascadeController, RecallModelStatus } from "../handlers/cloudCascadeHandlers.ts";
 import type { TheseTwoWiring } from "../theseTwoWiring.ts";
 import type { WatchSupervisorHandlers } from "../handlers/watchSupervisorHandlers.ts";
+import type { BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import type { ChatHoldController } from "../handlers/chatHoldHandlers.ts";
 import type { CompanionController } from "../handlers/companionHandlers.ts";
 import type { ConfigRecoveryController } from "../handlers/configRecoveryHandlers.ts";
@@ -342,6 +343,7 @@ export interface DaemonRuntimeHost {
   readonly syncConnectors: SyncConnectorsController;
   readonly companion: CompanionController;
   readonly chatHold: ChatHoldController;
+  readonly brainWarmUp: BrainWarmUp;
   readonly watchSupervisor: WatchSupervisorHandlers;
   readonly voiceAudio: VoiceAudioController;
   readonly v5Handlers: V5RuntimeHandlers;

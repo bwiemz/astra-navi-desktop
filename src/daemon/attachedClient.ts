@@ -811,6 +811,11 @@ export class AttachedDaemonClient {
     return this.call("chat.send", payload, onEvent);
   }
 
+  /** A message seems to be coming: her daemon may get her brain ready. */
+  messageComing(): Promise<{ ok: boolean }> {
+    return this.call("chat.soon");
+  }
+
   interruptChat(): Promise<{ ok: boolean }> {
     return this.call("chat.interrupt");
   }

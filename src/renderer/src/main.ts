@@ -1348,7 +1348,8 @@ function onBrainEvent(event: BrainEvent): void {
           stage?.setMood("happy");
         }
         renderWakeUpGreeting();
-        if (busy) setActivity("Thinking");
+        // Woken ahead of a message, she has nothing to do yet.
+        setActivity(busy ? "Thinking" : null);
       }
       break;
     case "reply-start":

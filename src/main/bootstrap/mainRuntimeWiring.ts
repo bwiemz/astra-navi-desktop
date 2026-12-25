@@ -724,6 +724,7 @@ export function buildVoiceExtraDeps(ctx: {
     }),
     getActiveBrainModelId: () =>
       ctx.config.value.inference.managedLlamaServer?.modelId || ctx.config.value.brain,
+    onSpeechForHer: () => tellMessageComing(ctx.getDaemon(), ctx.getAttachedClient()),
     fastFollowUps: () => ctx.getDaemon()?.getFastFollowUps() ?? null,
     clearAttachedFollowUps: () => {
       void ctx.getAttachedClient()?.clearFollowUps().catch(() => undefined);
@@ -750,6 +751,16 @@ export function buildVoiceExtraDeps(ctx: {
   };
 }
 
+/** He is about to say something to her: whichever daemon answers may get her brain ready. */
+export function tellMessageComing(
+  daemon: Pick<AstraDaemon, "getBrainWarmUp"> | null,
+  attached: Pick<AttachedDaemonClient, "messageComing"> | null,
+): void {
+  // An older daemon does not know the call, and one gone away is told of elsewhere.
+  if (attached) void attached.messageComing().catch(() => undefined);
+  else daemon?.getBrainWarmUp().soon();
+}
+
 export function buildDesktopIpcCoreAccessors(ctx: {
   getDaemon: () => AstraDaemon | null;
   getAttachedClient: () => AttachedDaemonClient | null;
@@ -762,6 +773,7 @@ export function buildDesktopIpcCoreAccessors(ctx: {
   return {
     resetTyped: ctx.resetTyped,
     noteTyped: ctx.noteTyped,
+    messageComing: () => tellMessageComing(ctx.getDaemon(), ctx.getAttachedClient()),
     brain: () => ctx.getDaemon()?.getBrain() ?? null,
     clearFastFollowUps: () => ctx.getDaemon()?.getFastFollowUps()?.clear(),
     archive: () => ctx.getDaemon()?.getArchive() ?? null,

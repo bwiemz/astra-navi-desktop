@@ -79,12 +79,14 @@ export interface ReachDeps {
   /** Where the built phone app is, if it has been built: phone-app/build/astra-navi.apk. */
   phoneAppFile?: string;
   /**
-   * Something she saw while watching is worth telling. `seen` names the window when the
-   * text was read off a picture of it.
+   * Something she saw while watching is worth telling; `plain` is the same for his own eyes.
+   * `seen` names the window when the text was read off a picture of it.
    */
-  onNotice(text: string, seen?: VisualCaptureTarget): void;
+  onNotice(text: string, plain: string, seen?: VisualCaptureTarget): void;
   /** A message typed or spoken on another device. False when it could not be taken. */
   onAwayMessage(text: string, device: PairedDevice, options?: StationSayOptions): boolean;
+  /** A message is being written, or said, on another device. */
+  onAwayTyping?(): void;
   onAwayStop(): void;
   /** A problem the user should hear about, in plain words. */
   onProblem(message: string): void;
@@ -386,6 +388,7 @@ export class Reach {
       onNotice: (notice) =>
         deps.onNotice(
           describeNotice(notice, deps.config.value.character.userAddress),
+          `A small window in ${programName(notice.app)} looks like trouble. It reads: "${notice.line}"`,
           notice.readOffScreen
             ? { source: "front_window", app: notice.app, title: notice.title }
             : undefined,
@@ -495,6 +498,7 @@ export class Reach {
         if (taken) this.awaySaid.push(text);
         return taken;
       },
+      onTyping: () => this.deps.onAwayTyping?.(),
       onStop: () => this.deps.onAwayStop(),
       phoneApp: () => builtPhoneApp(this.deps.phoneAppFile),
       recent: () => [...this.exchanges],

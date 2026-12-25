@@ -205,6 +205,7 @@ import {
 } from "./handlers/evolutionSdftHandlers.ts";
 import type { P6AmbientAndAncsSubsystems } from "../core/ambientPresence.ts";
 import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
+import type { BrainWarmUp } from "./handlers/brainWarmUp.ts";
 import type { BuildWatchHandlers } from "./handlers/buildWatchHandlers.ts";
 import { lessonOutcomeDeps, practiceRunsFor } from "./handlers/lessonsHandlers.ts";
 import type { CloudCascadeController, RecallModelStatus } from "./handlers/cloudCascadeHandlers.ts";
@@ -527,6 +528,7 @@ export class AstraDaemon {
   private readonly syncConnectors: SyncConnectorsController;
   private readonly companion: CompanionController;
   private readonly chatHold: ChatHoldController;
+  private readonly brainWarmUp: BrainWarmUp;
   private readonly watchSupervisor: WatchSupervisorHandlers;
   private readonly voiceAudio: VoiceAudioController;
   private readonly v5Handlers: V5RuntimeHandlers;
@@ -596,6 +598,7 @@ export class AstraDaemon {
     this.syncConnectors = handlers.syncConnectors;
     this.companion = handlers.companion;
     this.chatHold = handlers.chatHold;
+    this.brainWarmUp = handlers.brainWarmUp;
     this.watchSupervisor = handlers.watchSupervisor;
     this.voiceAudio = handlers.voiceAudio;
     this.v5Handlers = handlers.v5Handlers;
@@ -791,6 +794,9 @@ export class AstraDaemon {
       readPersistedPrivacyChoices(this.config).sessionLocalOnlyLocked === true ||
       this.engine?.isSessionLocalOnly() === true
     );
+  }
+  getBrainWarmUp(): BrainWarmUp {
+    return this.brainWarmUp;
   }
   getBuildWatchHandlers(): BuildWatchHandlers {
     return this.buildWatch;

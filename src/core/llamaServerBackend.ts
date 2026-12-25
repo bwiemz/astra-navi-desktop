@@ -47,7 +47,6 @@ import {
   type ProviderResponse,
 } from "./providers/types.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
-import { tryComputeVerifiedBaseModelSha256 } from "./sdftEpochManager.ts";
 import type { SharedModelStepResult } from "./sharedToolLoop.ts";
 import {
   Slot0ThinkingFlushGuard,
@@ -88,6 +87,7 @@ import {
   type CompletionsAndSlotsHost,
 } from "./llamaServerBackend/completionsAndSlots.ts";
 import {
+  baseModelForLora,
   hotSwapLlamaServerLoraAdapter,
   hotUnloadLlamaServerLoraAdapters,
   type LoraHotSwapResult,
@@ -911,8 +911,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       throw new Error(`Configured mmproj file does not exist: ${mmprojPath}`);
     }
 
-    // Compute verified content SHA-256 of the active base model GGUF (cached sub-ms by stat key).
-    const activeBaseModelSha256 = await tryComputeVerifiedBaseModelSha256(modelPath);
+    const { modelFile, activeBaseModelSha256, resolveActiveLora } = await baseModelForLora(cfg, this.opts);
 
     // Resolve and cryptographically verify any active SDFT LoRA GGUF adapter before computing desiredKey.
     let resolvedLoraPath: string | null = null;
@@ -924,9 +923,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     let candidateBaseModelSha256 = cfg.loraBaseModelSha256?.trim().toLowerCase() || null;
     let candidateBaseModelId: string | null = null;
     let candidateRequiresBaseBinding = Boolean(candidateBaseModelSha256);
-    if (!candidateLoraPath && this.opts.resolveActiveLora) {
+    if (!candidateLoraPath && resolveActiveLora) {
       try {
-        const resolved = await this.opts.resolveActiveLora({
+        const resolved = await resolveActiveLora({
           modelPath,
           ...(cfg.modelId?.trim() ? { modelId: cfg.modelId.trim() } : {}),
           baseModelSha256: activeBaseModelSha256,
@@ -1004,7 +1003,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const baseDesiredKey = JSON.stringify({
       binaryPath,
       modelPath,
-      modelSha256: activeBaseModelSha256,
+      modelFile,
       mmprojPath,
       loraPath: resolvedLoraPath,
       loraSha256: resolvedLoraSha256,
@@ -1857,6 +1856,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       return { warmed: false, skippedReason: "empty-prompt", elapsedMs: 0 };
     }
     const conn = await this.ensureStarted(options.signal, { forActiveTurn: true });
+    // A server that ran already is about to be used: its idle time begins anew.
+    this.scheduleIdleUnload();
     this.cancelPendingSlot0Prewarm();
     const ctrl = new AbortController();
     this.slot0PrewarmAbort = ctrl;

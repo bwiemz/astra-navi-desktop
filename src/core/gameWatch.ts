@@ -1,7 +1,6 @@
 import { withoutUnseen } from "./unseen.ts";
-import { readdirSync, readFileSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import { z } from "zod";
 import {
@@ -15,6 +14,7 @@ import {
 import { gameOnCard } from "./cardWatch.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { writeFileDurably } from "./durableFile.ts";
+import { LinuxProcRapidWatcher } from "./linuxProcWatch.ts";
 import type { PlatformAdapter } from "./platform/adapter.ts";
 import type { ShmemControlPlane } from "./platform/nativeSubstrate.ts";
 import {
@@ -68,8 +68,6 @@ const FileSchema = z.object({
 export const LOOK_EVERY_MS = 30_000;
 /** Hard Phase `v7.5` upper bound for OS-event anti-cheat lockout (ms). */
 export const OS_PROCESS_LOCKOUT_BUDGET_MS = 250;
-/** Default rapid Linux `/proc/<pid>/comm` scan interval (zero memory reads; <= 250 ms lockout). */
-export const DEFAULT_LINUX_PROC_SCAN_MS = 50;
 
 export type OsProcessEventSourceKind =
   | "linux_proc_watcher"
@@ -127,113 +125,15 @@ export function buildOsProcessMonitorSpec(
   }
   return {
     platform,
-    primaryMechanism: "Linux /proc/<pid>/comm rapid event watcher (50 ms) + netlink CN_IDX_PROC PROC_EVENT_EXEC",
-    fallbackMechanism: "Linux /proc/<pid>/comm directory diff (read-only process names, 0 /mem reads)",
+    primaryMechanism:
+      "Linux last-pid counter every 50 ms, then the names of the new processes (/proc/<pid>/comm, 0 /mem reads)",
+    fallbackMechanism: "Linux /proc/<pid>/comm directory diff, for all processes every second",
     budgetMs: OS_PROCESS_LOCKOUT_BUDGET_MS,
     zeroMemoryReads: true,
     zeroKernelDrivers: true,
   };
 }
 
-/**
- * Rapid event-driven Linux `/proc/<pid>/comm` watcher detecting protected anti-cheat process
- * creation in `<= 250 ms` (typically `20–60 ms`).
- *
- * Strictly Anti-Cheat Safe: reads ONLY numeric `/proc/<pid>/comm` process names — NEVER
- * touches `/proc/<pid>/mem`, `/maps`, `/pagemap`, `/environ`, or `ptrace`.
- */
-export class LinuxProcRapidWatcher implements OsProcessEventSource {
-  private readonly procRoot: string;
-  private readonly scanIntervalMs: number;
-  private readonly nowMs: () => number;
-  private timer: NodeJS.Timeout | null = null;
-  private readonly seenProtected = new Map<number, string>();
-  private onEvent: ((event: OsProcessEvent) => void) | null = null;
-
-  constructor(
-    options: {
-      procRoot?: string;
-      scanIntervalMs?: number;
-      nowMs?: () => number;
-    } = {},
-  ) {
-    this.procRoot = options.procRoot ?? "/proc";
-    this.scanIntervalMs = Math.max(10, Math.min(125, Math.round(options.scanIntervalMs ?? DEFAULT_LINUX_PROC_SCAN_MS)));
-    this.nowMs = options.nowMs ?? (() => performance.now());
-  }
-
-  start(onEvent: (event: OsProcessEvent) => void): void {
-    this.onEvent = onEvent;
-    if (this.timer) return;
-    this.scanOnce();
-    this.timer = setInterval(() => this.scanOnce(), this.scanIntervalMs);
-    this.timer.unref();
-  }
-
-  stop(): void {
-    if (this.timer) {
-      clearInterval(this.timer);
-      this.timer = null;
-    }
-    this.seenProtected.clear();
-    this.onEvent = null;
-  }
-
-  /** Performs one read-only `/proc/<pid>/comm` sweep and emits spawn/exit deltas for protected processes. */
-  scanOnce(): void {
-    const listener = this.onEvent;
-    if (!listener) return;
-    let entries: string[];
-    try {
-      entries = readdirSync(this.procRoot);
-    } catch {
-      return;
-    }
-
-    const currentProtected = new Map<number, string>();
-    for (const entry of entries) {
-      if (!/^\d+$/.test(entry)) continue;
-      const pid = Number.parseInt(entry, 10);
-      if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-      let comm: string;
-      try {
-        comm = readFileSync(join(this.procRoot, entry, "comm"), "utf8").trim();
-      } catch {
-        continue;
-      }
-      if (!comm) continue;
-      if (classifyProtectedGame(comm).protected) {
-        currentProtected.set(pid, comm);
-      }
-    }
-
-    const detectedAtMs = this.nowMs();
-    for (const [pid, name] of currentProtected) {
-      if (!this.seenProtected.has(pid)) {
-        this.seenProtected.set(pid, name);
-        listener({
-          kind: "spawn",
-          name,
-          pid,
-          source: "linux_proc_watcher",
-          detectedAtMs,
-        });
-      }
-    }
-    for (const [pid, name] of [...this.seenProtected.entries()]) {
-      if (!currentProtected.has(pid)) {
-        this.seenProtected.delete(pid);
-        listener({
-          kind: "exit",
-          name,
-          pid,
-          source: "linux_proc_watcher",
-          detectedAtMs,
-        });
-      }
-    }
-  }
-}
 /** How many looks in a row make a game started, or ended. */
 const LOOKS_TO_BELIEVE = 2;
 const KEEP_MS = 60 * 24 * 60 * 60 * 1000;

@@ -234,6 +234,8 @@ export interface Loaded {
   workAround: boolean;
   model: LlamaModel;
   context: LlamaContext;
+  /** To be called once the model is out of memory; see `calmGcForModel`. */
+  releaseGc?: () => void;
   /** The conversation's place in the model's working memory. A session is built on it. */
   sequence: LlamaContextSequence;
   session: LlamaChatSession;

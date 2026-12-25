@@ -65,6 +65,8 @@ export interface DesktopIpcDeps {
   isLocked?(): boolean;
   resetTyped(): void;
   noteTyped(): void;
+  /** A message seems to be coming: her brain may be got ready for it. */
+  messageComing?(): void;
   brain(): Brain | null;
   archive(): ConversationArchive | null;
   agenda?(): Agenda | null;
@@ -180,6 +182,9 @@ export function registerDesktopIpc(deps: DesktopIpcDeps): void {
         console.warn("[attached-daemon] chat.send failed:", error);
       });
     }
+  });
+  ipcMain.on("chat:soon", (event) => {
+    if (fromMainWindow(event)) deps.messageComing?.();
   });
   ipcMain.on("chat:interrupt", (event) => {
     if (!fromMainWindow(event)) return;

@@ -22,6 +22,7 @@ import type { CloudCascadeController } from "../handlers/cloudCascadeHandlers.ts
 import type { CompanionController } from "../handlers/companionHandlers.ts";
 import type { ConfigRecoveryController } from "../handlers/configRecoveryHandlers.ts";
 import type { EvolutionSdftController } from "../handlers/evolutionSdftHandlers.ts";
+import type { BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import { createLessonsHandlers } from "../handlers/lessonsHandlers.ts";
 import { buildMarksRpcHandlers } from "../handlers/marksHandlers.ts";
 import type { PluginLifecycleController } from "../handlers/pluginLifecycleHandlers.ts";
@@ -156,6 +157,7 @@ export interface CoreRpcHandlerDeps {
   getPracticeRuns: () => PracticeRuns | null;
   companion: CompanionController;
   chatHold: ChatHoldController;
+  brainWarmUp: BrainWarmUp;
   watchSupervisor: WatchSupervisorHandlers;
   cloudCascade: CloudCascadeController;
   agencyMission: AgencyMissionController;
@@ -224,6 +226,7 @@ export function buildDaemonCoreRpcHandlers(
     ...(deps.extraHandlers ?? {}),
     ...deps.companion.buildRpcHandlers(),
     ...deps.chatHold.buildRpcHandlers(),
+    ...deps.brainWarmUp.buildRpcHandlers(),
     ...deps.watchSupervisor.buildRpcHandlers(),
     ...deps.cloudCascade.buildRpcHandlers(),
     ...deps.agencyMission.buildRpcHandlers(),

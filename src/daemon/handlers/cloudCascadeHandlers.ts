@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import type { Brain, TurnModelOverride } from "../../core/brain.ts";
+import { brainFileForServer } from "../../core/brainFile.ts";
 import type { CascadeEscalationTarget } from "../../core/cascade.ts";
 import type { CloudProfileCardStore } from "../../core/cloudProfileCard.ts";
 import type { Config, ConfigStore } from "../../core/config.ts";
@@ -296,6 +297,20 @@ export function createCloudCascadeHandlers(
     "/usr/lib/ollama",
   ];
 
+  function gameRunning(): boolean {
+    return (deps.getGameWatch()?.current()?.game ?? null) !== null;
+  }
+
+  function serverBrainFile(cfg: Config): string | null {
+    return brainFileForServer({
+      choice: cfg.brain,
+      modelsDir: modelsDir(deps.dataPath),
+      hardware: deps.getResourceGovernor()?.currentHardware() ?? null,
+      vramBudget: cfg.hardware.vramBudgetProfile,
+      gameRunning: gameRunning(),
+    });
+  }
+
   /**
    * Whether these settings put her replies on the managed server, and the binary it would run:
    * found the way the server finds its own, so the hold fingerprints the file that is started.
@@ -306,16 +321,12 @@ export function createCloudCascadeHandlers(
     modelPath: string | null;
   } {
     const managedCfg = cfg.inference.managedLlamaServer;
-    const activeBrainMeta = BRAIN_MODELS[cfg.brain as keyof typeof BRAIN_MODELS];
-    const autoBrainModelPath = activeBrainMeta
-      ? join(modelsDir(deps.dataPath), activeBrainMeta.fileName)
-      : null;
     const binaryPath = findLlamaServerBinary(managedCfg?.binaryPath, extraManagedBinDirs);
     const autoDecision = resolveManagedLlamaAutoConfig({
       localEngine: cfg.inference.localEngine,
       managedEnabled: managedCfg?.enabled,
       configuredModelPath: managedCfg?.modelPath,
-      activeBrainModelPath: autoBrainModelPath,
+      activeBrainModelPath: serverBrainFile(cfg),
       configuredBinaryPath: managedCfg?.binaryPath,
       discoveredBinaryPath: binaryPath,
     });
@@ -376,11 +387,8 @@ export function createCloudCascadeHandlers(
           config: () => {
             const cur = deps.config.value.inference.managedLlamaServer;
             const localEngine = deps.config.value.inference.localEngine;
-            const curBrainMeta = BRAIN_MODELS[deps.config.value.brain as keyof typeof BRAIN_MODELS];
-            const fallbackPath = curBrainMeta
-              ? join(modelsDir(deps.dataPath), curBrainMeta.fileName)
-              : "";
-            const effectiveModelPath = (cur?.modelPath ?? "").trim() || fallbackPath;
+            const effectiveModelPath =
+              (cur?.modelPath ?? "").trim() || (serverBrainFile(deps.config.value) ?? "");
             const enabled =
               localEngine === "node-llama-cpp"
                 ? false
@@ -425,6 +433,17 @@ export function createCloudCascadeHandlers(
               dataDir: deps.dataPath,
             };
           },
+          hasActiveLora: async () => {
+            try {
+              const project = await deps.getProjectLoraAdapters?.()?.getStatusSnapshot();
+              if (project && project.adapters.length > 0) return true;
+              const epoch = await getSdftEpochManager().checkActiveEpochForBaseModel({});
+              return epoch.storedActiveEpochId !== null;
+            } catch {
+              // Locked, or unreadable: `resolveActiveLora` finds none either.
+              return false;
+            }
+          },
           resolveActiveLora: async (ctx) => {
             try {
               const projectLora = deps.getProjectLoraAdapters?.();
@@ -453,7 +472,7 @@ export function createCloudCascadeHandlers(
           dataDir: deps.dataPath,
           ...(rpcTunnelManager ? { rpcTunnelManager } : {}),
           ...(resourceGovernor ? { resourceGovernor } : {}),
-          gpuBusy: () => (deps.getGameWatch()?.current()?.game ?? null) !== null,
+          gpuBusy: gameRunning,
           slot0PrewarmProvider: () => deps.getBrain()?.buildPrewarmPrefixSpec() ?? null,
           fetchImpl: deps.fetchImpl,
         });
