@@ -5,7 +5,14 @@ import type { FolderLook, PrivatePlace } from "../../exclusionPolicy/privateFold
 import { commandReach, type Lookup } from "./commandReach.ts";
 import { ExclusionBlockedError } from "./exclusionBlocked.ts";
 import { findKeptPrivate } from "./keptFiles.ts";
-import { ANY, MAX_PATH_LENGTH, takingOf, type GitNames, type GitShown } from "./operands.ts";
+import {
+  ANY,
+  MAX_PATH_LENGTH,
+  takingOf,
+  type GitLine,
+  type GitNames,
+  type GitShown,
+} from "./operands.ts";
 
 /** How long one command is looked into, git and the disk included, before she asks instead. */
 export const PATIENCE_MS = 1_000;
@@ -243,38 +250,39 @@ async function shownByGit(
       return said.answer === "private" ? { ...said, sure: false } : said;
     }
   }
-  // Where there is no repository, only the files on disk can be shown, also when the line is
-  // about to make one of them.
-  if (said === "no repository" && !shown.later) return onDisk(policy, lookup, wait);
+  if (said === "no repository") {
+    if (shown.elsewhere === "nothing") return { answer: "no" };
+    const isKnown = shown.elsewhere === "files" && !unsure;
+    return onDisk(policy, { ...lookup, ...(isKnown ? {} : { unsure: true }) }, wait);
+  }
   // Git could not say. What is on disk may be all there is, or nothing git ever saw.
   const seen = await onDisk(policy, { ...lookup, unsure: true }, wait);
-  if (seen.answer === "private" || said === "no repository") return seen;
-  return { answer: "unknown", folder };
+  return seen.answer === "private" ? seen : { answer: "unknown", folder };
 }
 
 const MOST_LEFT_OUT = 12;
 
 /** The same command with the private places left out, as it can be given in a shell. */
 function withoutPrivate(
-  command: readonly string[],
+  { folder, words }: GitLine,
   specs: readonly string[] | null,
 ): string | null {
   if (specs === null || specs.length > MOST_LEFT_OUT || specs.includes(":(top)")) return null;
   const quote = process.platform === "win32" ? '"' : "'";
-  const words = command.map((word) =>
-    /^[\w@%+=:,./-]+$/.test(word)
+  const line = [...(folder === "" ? [] : ["cd", folder, "&&"]), ...words].map((word) =>
+    /^(?:[\w@%+=:,./-]+|&&)$/.test(word)
       ? word
       : `${quote}${quote === "'" ? word.replaceAll("'", `'\\''`) : word}${quote}`,
   );
   const without = specs.map((spec) => `${quote}${spec.replace(":(top", ":(top,exclude")}${quote}`);
-  return [...words, ...without].join(" ");
+  return [...line, ...without].join(" ");
 }
 
 type Taken = "yes" | "maybe" | "no";
 
 /** Tells whether what is looked up takes in a place, by the names on the way to it. */
 function takenBy(
-  { path, rest, whole, lists, maxDepth, repository, limits }: Lookup,
+  { path, rest, whole, lists, maxDepth, repository, limits, skips }: Lookup,
   ignoresCase: boolean,
 ): (below: readonly string[], place: PrivatePlace) => Taken {
   /** The way from the top of the repository; null when it is outside of that. */
@@ -290,9 +298,14 @@ function takenBy(
     ) {
       return "no";
     }
+    const written = place.written.split("/").slice(-below.length);
+    // What the line names itself is not left out, and by its name only a folder is.
+    const passed =
+      below.length === 0 ? [] : written.slice(rest.length, place.folder ? undefined : -1);
+    if (skips && passed.some((name) => skips.includes(name))) return "no";
     let fits: Taken = "yes";
     if (limits && fromTop !== null) {
-      const names = below.length === 0 ? [] : place.written.split("/").slice(-below.length);
+      const names = below.length === 0 ? [] : written;
       fits = limits.takes([fromTop, ...names].filter(Boolean).join("/"), place.folder);
     } else if (limits) fits = "maybe";
     if (below.length === 0 || fits === "no") return fits;

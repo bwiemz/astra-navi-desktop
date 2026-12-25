@@ -41,6 +41,18 @@ export function mayAct(args: readonly string[]): boolean {
   );
 }
 
+/** The program a word names, without its folder. */
+export function verbOf(word: string): string {
+  return (
+    word
+      .replace(/^.*[\\/]/, "")
+      // `@grep`, in a makefile or for cmd.exe: the line itself is not printed.
+      .replace(/^[-@+]+(?=\w)/, "")
+      .replace(/\.(?:exe|cmd|bat|com|ps1)$/i, "")
+      .toLowerCase()
+  );
+}
+
 function runsPrograms(verb: string): boolean {
   return (
     verb === "git" ||
@@ -50,8 +62,49 @@ function runsPrograms(verb: string): boolean {
   );
 }
 
+/** What may stand before a command: other shell words, a variable, or how an editor is told. */
+const BEFORE_COMMAND =
+  /^(?:[\s"'`(+!@>%$-]|\\!|(?:if|then|else|while|until|do|time)\s|\.?(?:shell|system)\s|[A-Za-z_]\w*=[^\s"'`;]*\s)+/;
+/** Shell commands that say where the ones after them run. */
+const MOVING: ReadonlySet<string> = new Set(["cd", "pushd", "popd", "chdir"]);
+
+/** Whether part of a line reads like a call of a program, and not like `file = open(x)`. */
+function isCall(part: string): boolean {
+  const [name = "", next = ""] = part.replace(BEFORE_COMMAND, "").trimEnd().split(/\s+/, 2);
+  if (/^[-+*/%|&^.?]?=|^[(:,)\]}]/.test(next)) return false;
+  const verb = verbOf(name);
+  return MOVING.has(verb) || runsPrograms(verb);
+}
+
+function hasCall(line: string): boolean {
+  return line.split(/&&|\|\||[;|]/).some(isCall);
+}
+
+/**
+ * The lines of a text of any kind that read like commands: all of them together, as a `cd` in one
+ * counts for the next, and each by itself, as the text may well leave some of them out.
+ */
+export function commandLinesIn(text: string): string[] {
+  const lines = text
+    .split("\n")
+    .filter(hasCall)
+    .map((line) => line.replace(BEFORE_COMMAND, "").trimEnd());
+  return lines.length > 1 ? [...new Set([lines.join("\n"), ...lines])] : lines;
+}
+
+/** The texts in quotes that read like that: what a program in another language may have run. */
+export function commandLinesQuotedIn(text: string): string[] {
+  const quoted = [...text.matchAll(QUOTED)].map((match) => match[2] ?? "");
+  return quoted.filter((one) => /\s/.test(one) && hasCall(one));
+}
+
 export function namedInScript(verb: string, script: string): NamedInScript {
-  const named: NamedInScript = { paths: [], folders: [], lines: [], commands: [] };
+  const named: NamedInScript = {
+    paths: [],
+    folders: [],
+    lines: [...commandLinesIn(script), ...commandLinesQuotedIn(script)],
+    commands: [],
+  };
   if (WALKING_HERE.test(script)) named.folders.push(".");
   /** The words that follow the name of a program, up to the end of the call. */
   let command: string[] | null = null;
@@ -66,7 +119,6 @@ export function namedInScript(verb: string, script: string): NamedInScript {
     // `open(F, "<notes.txt")`
     const path = text.replace(/^[<>+\s]+/, "");
     if (/\s/.test(path)) {
-      if (runsPrograms(path.split(/\s/, 1)[0] ?? "")) named.lines.push(text);
       if (!/[\\/]/.test(path)) continue;
     } else if (runsPrograms(path)) {
       command = [path];

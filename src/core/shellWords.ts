@@ -26,7 +26,10 @@ export interface ShellWord {
 /** A piece of a word: plain text, or one of the things the shell replaces as the line runs. */
 export type ShellPart =
   | { kind: "text"; text: string }
-  /** `$NAME`, `${NAME}`, `$1`, `$@`; outside quotes its value is split into words again. */
+  /**
+   * `$NAME`, `${NAME}`, `$1`, `$@`, `$0`; outside quotes its value is split into words again.
+   * `${BASH_SOURCE[0]}`, the file a script is in, is `BASH_SOURCE`.
+   */
   | { kind: "variable"; name: string; quoted: boolean }
   /** `*`, `?`, `[` or an opening brace the shell acts on. */
   | { kind: "wildcard" | "brace"; text: string }
@@ -651,12 +654,13 @@ class Scanner {
       );
       const inner = this.balanced("{", "}", quoted && !isPattern);
       this.expansionsIn(inner);
+      const name = inner === "BASH_SOURCE[0]" ? "BASH_SOURCE" : inner;
       return {
         text: `\${${inner}}`,
         dynamic: true,
         parts: [
-          /^(?:[A-Za-z_][A-Za-z0-9_]*|[1-9@*])$/.test(inner)
-            ? { kind: "variable", name: inner, quoted }
+          /^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*])$/.test(name)
+            ? { kind: "variable", name, quoted }
             : { kind: "unknown" },
         ],
       };
@@ -676,7 +680,7 @@ class Scanner {
         text: `$${name[0]}`,
         dynamic: true,
         parts: [
-          /^[A-Za-z_1-9@*]/.test(name[0])
+          /^[A-Za-z_0-9@*]/.test(name[0])
             ? { kind: "variable", name: name[0], quoted }
             : { kind: "unknown" },
         ],

@@ -1,6 +1,4 @@
-import { statSync } from "node:fs";
-import { dirname, isAbsolute, parse, posix, relative } from "node:path";
-import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
+import { basename, dirname, isAbsolute, parse, posix, relative } from "node:path";
 import { SHELL_INTERPRETER_CMDS, WRAPPER_SPECS } from "../../riskRules/shared.ts";
 import {
   extractShellInterpreterScript,
@@ -8,8 +6,16 @@ import {
 } from "../../riskRules/shellUnwrap.ts";
 import { parseShell, type ShellRedirect, type ShellTree } from "../../shellTree.ts";
 import type { ShellPart, ShellWord } from "../../shellWords.ts";
-import { fileReading, INTERPRETERS, readsFiles, SEARCHES, type Input } from "./fileCommands.ts";
+import {
+  fileReading,
+  INTERPRETERS,
+  readsFiles,
+  SEARCHES,
+  type Input,
+  withoutLeftOut,
+} from "./fileCommands.ts";
 import { gitReading } from "./gitCommands.ts";
+import { lookUp } from "./onDisk.ts";
 import {
   ANY,
   BRACE,
@@ -27,7 +33,14 @@ import {
   type Target,
 } from "./operands.ts";
 import { isExcludingPathspec } from "./pathspecs.ts";
-import { mayAct, namedInScript, runsScripts } from "./scripts.ts";
+import {
+  commandLinesIn,
+  commandLinesQuotedIn,
+  mayAct,
+  namedInScript,
+  runsScripts,
+  verbOf,
+} from "./scripts.ts";
 
 /**
  * What a command line reads that it does not spell out: folders gone through as a whole, files a
@@ -124,26 +137,51 @@ const MOST_LINES = 1_000;
 /** Rounds of a loop that are followed one by one before any number of them is allowed for. */
 const MAX_ROUNDS = 3;
 /**
- * What may be worked out for one line, counted in characters put together, each of which takes
- * about a quarter of a microsecond. It is worked out in one go, so this keeps that to a few
- * hundredths of a second and a few megabytes; what takes more is not followed, however short the
- * line is (`X=$X$X$X; ...`).
+ * What may be worked out for one line, counted in characters put together one by one, each of
+ * which takes about a quarter of a microsecond. It is worked out in one go, so this keeps that to
+ * a few hundredths of a second and a few megabytes; what takes more is not followed, however short
+ * the line is (`X=$X$X$X; ...`).
  */
-const MOST_WORK = 200_000;
+const MOST_WORK = 150_000;
+/** What each character of a text costs that is only looked through or put to another. */
+const PER_CHARACTER = 1 / 4;
 /** What following one command and looking one thing up costs, in the same measure. */
 const PER_COMMAND = 50;
 const PER_GIT_COMMAND = 400;
-const PER_LOOKUP = 45;
-/**
- * Files in a language of their own, or in none: what a program that is not known may run of what
- * the line writes is in another (a makefile, a hook, a list of commands).
- */
-const NO_SHELL_TEXT =
-  /\.(?:md|mdx|rst|html?|xml|svg|s?css|less|[cm]?[jt]sx?|vue|svelte|jsonc?|json5|ya?ml|toml|lock|csv|tsv|sql|py|pyi|rb|go|rs|java|kts?|swift|cs|[ch]pp|cc|[ch]|m|php|lua|dart|ipynb)$/i;
+const PER_LOOKUP = 25;
+/** What each name of a file costs before it is known whether that one was named already. */
+const PER_NAME = 25;
+/** Files that hold no program, whatever is written in them. */
+const NO_PROGRAM = /\.(?:md|mdx|rst|html?|xml|svg|s?css|less|csv|tsv|lock|ipynb)$/i;
+/** Files in another language than the shell's: what they have one run is on lines of its own. */
+const OTHER_LANGUAGE =
+  /\.(?:[cm]?[jt]sx?|vue|svelte|jsonc?|json5|ya?ml|toml|sql|py|pyi|rb|pl|pm|go|rs|java|kts?|swift|cs|[ch]pp|cc|[ch]|m|php|lua|dart)$/i;
 /** Where the programs are that git runs by itself. */
 const HOOKS = /[\\/](?:\.git|\.husky|[^\\/]*hooks)[\\/]/i;
-/** Pieces of text on the line that are read as scripts when it runs one that is not known. */
-const MAX_TEXTS = 64;
+/** What a shell runs before anything else (`~/.bashrc`). */
+const STARTUP = /[\\/]\.(?:bash|z|k|mk)?(?:rc|env|profile|login|_profile|_login|_aliases)$/i;
+/** Flags with a file that a shell runs when it starts. */
+const STARTS_WITH = /^--(?:rcfile|init-file)$/;
+/** Files that are what a program prints to, or is fed with, and not files of their own. */
+const PRINTS_ON = /^\/(?:dev\/(?:std(?:out|err)|fd\/\d+|tty)|proc\/self\/fd\/\d+)$/;
+/** Flags by which programs that only read or copy files are told of another to start. */
+const STARTING =
+  /^--(?:filter|(?:use-)?compress-program|to-command|checkpoint-action|(?:info|new-volume)-script|rsh|rsync-path|pre|pager|unzip-command)$/;
+const STARTING_BY: ReadonlyMap<string, string> = new Map([
+  ["rsync", "-e"],
+  ["scp", "-S"],
+  ["tar", "-I"],
+  ["zip", "-TT"],
+]);
+/** `--exec` of `--exec=./s.sh`. */
+const flagOf = (arg: string): string => /^(--[\w-]+)=/.exec(arg)?.[1] ?? "";
+/** What git is told to run by a flag or a setting, and the subcommands that are told by a word. */
+const GIT_TOLD = /^(?:-c|-x|--extcmd|--exec|--config-env|--upload-pack|--receive-pack)$/;
+const GIT_RUNNING: ReadonlySet<string> = new Set([
+  "bisect", "config", "difftool", "filter-branch", "mergetool", "submodule",
+]); // prettier-ignore
+/** What git does with a text it is fed that is a message, and nothing else. */
+const GIT_MESSAGES: ReadonlySet<string> = new Set(["commit", "merge", "notes", "tag"]);
 
 const DECLARING: ReadonlySet<string> = new Set([
   "export",
@@ -187,6 +225,10 @@ const GIT_LOOKING: ReadonlySet<string> = new Set([
 const MAKING: ReadonlySet<string> = new Set([
   "tar", "gtar", "bsdtar", "cp", "mv", "scp", "rsync", "7z", "7za", "fd", "fdfind", ...INTERPRETERS,
 ]); // prettier-ignore
+/** Programs that take what they are told to another machine. */
+const SENDING: ReadonlySet<string> = new Set(["ssh", "curl", "wget", "gh", "glab"]);
+/** Flags whose value is meant for people (`npm version -m "..."`). */
+const MESSAGE_FLAG = /^-(?:m|-(?:message|title|body|notes|description|comment|text))$/;
 /** Commands that change no files, besides the ones that only read them. */
 const LOOKING: ReadonlySet<string> = new Set([
   "echo", "printf", "pwd", "test", "[", "[[", "which", "type", "date", "whoami", "uname", "sleep",
@@ -209,6 +251,9 @@ export function isTooIntricate(command: string): boolean {
     command.length > LONGEST_COMMAND || countWords(command) > MOST_WORDS || signs() > MOST_SIGNS
   );
 }
+
+/** Thrown where a line takes more to follow than is allowed for one; it stays in this file. */
+class TooMuch extends Error {}
 
 export function commandReach(
   command: string,
@@ -233,8 +278,13 @@ export function commandReach(
     looseGlobs: false,
     functions: new Map(),
   };
-  reader.script(withoutMarks(command), start);
-  reader.neverCalled();
+  try {
+    reader.script(withoutMarks(command), start);
+    reader.neverCalled();
+  } catch (error) {
+    if (!(error instanceof TooMuch)) throw error;
+    reader.unread = "too much";
+  }
   return { reaches: reader.reaches, unread: reader.unread };
 }
 
@@ -286,37 +336,6 @@ function eitherFile(a: ShellState["files"], b: ShellState["files"]): ShellState[
   return files;
 }
 
-/** What is known when the shell may be in either of two states. */
-function either(a: ShellState | null, b: ShellState | null): ShellState | null {
-  if (!a || !b || a === b) return a ?? b;
-  const variables = new Map(a.variables);
-  const undecided = new Set([...a.undecided, ...b.undecided]);
-  for (const name of new Set([...a.variables.keys(), ...b.variables.keys()])) {
-    const [one, other] = [a.variables.get(name) ?? [ANY], b.variables.get(name) ?? [ANY]];
-    if (one === other) continue;
-    const values = union(one, other);
-    variables.set(name, values.length > MAX_VALUES ? [ANY] : values);
-    if (values.length > Math.min(one.length, other.length)) undecided.add(name);
-  }
-  return {
-    ...a,
-    folders: allFolders(a.folders, b.folders),
-    before: a.before && b.before ? allFolders(a.before, b.before) : (a.before ?? b.before),
-    stack: a.stack.length >= b.stack.length ? a.stack : b.stack,
-    variables,
-    undecided,
-    files: a.files === b.files ? a.files : eitherFile(a.files, b.files),
-    made: a.made === b.made ? a.made : new Set([...a.made, ...b.made]),
-    wrote: a.wrote || b.wrote,
-    removed: a.removed || b.removed,
-    gitWrote: a.gitWrote || b.gitWrote,
-    stopsOnFailure: a.stopsOnFailure && b.stopsOnFailure,
-    looseGlobs: a.looseGlobs || b.looseGlobs,
-    functions:
-      a.functions === b.functions ? a.functions : new Map([...a.functions, ...b.functions]),
-  };
-}
-
 /** Whether a round of a loop left the shell as it was, for the next one. */
 function isSettled(before: ShellState, after: ShellState): boolean {
   return (
@@ -339,15 +358,11 @@ function afterManyRounds(before: ShellState, after: ShellState): ShellState {
   return { ...after, variables, folders: before.folders === folders ? folders : widened(folders) };
 }
 
-/** The state after a command whose success is not asked about. */
-function settled({ yes, no, expect }: Outcome): ShellState | null {
-  if (expect === "yes" && yes) return yes;
-  if (expect === "no" && no) return no;
-  return either(yes, no);
-}
-
 /** `$1` and what comes after it, by name. */
 const GIVEN = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "@", "*"];
+
+/** `>(...)`: a file to the command it is given to, and what is written there is fed to its own. */
+const isWrittenTo = ({ text, dynamic }: ShellWord): boolean => dynamic && text.startsWith(">(");
 
 /** Commands of which an argument is itself a command. */
 function runsLines(verb: string): boolean {
@@ -358,17 +373,6 @@ const isSet = ({ kind, ...part }: ShellPart): boolean =>
   kind === "wildcard" && "text" in part && part.text === "[";
 
 const unique = (values: readonly string[]): string[] => [...new Set(values)];
-
-function verbOf(word: string): string {
-  return (
-    word
-      .replace(/^.*[\\/]/, "")
-      // `@grep`, in a makefile or for cmd.exe: the line itself is not printed.
-      .replace(/^[-@+]+(?=\w)/, "")
-      .replace(/\.(?:exe|cmd|bat|com|ps1)$/i, "")
-      .toLowerCase()
-  );
-}
 
 class LineReader {
   readonly reaches: Reach[] = [];
@@ -386,10 +390,15 @@ class LineReader {
   private readonly outputs = new Map<string, Said>();
   /** What `<(...)` gives to read, by the name its place is held with. */
   private readonly streams: Said[] = [];
-  /** What the line has in it that could be a script: here documents and what it echoes. */
-  private readonly texts = new Set<string>();
-  /** Those a program may have run, with the folders it did so in. */
-  private readonly guessedAt = new Set<string>();
+  /**
+   * What programs were fed and may have put anywhere, a file they made included; true for a text
+   * that may be the shell's own language as a whole.
+   */
+  private readonly kept = new Map<string, boolean>();
+  /** Texts that something may have run, with the folders it did so in. */
+  private readonly guessedAt = new Map<string, Set<string>>();
+  /** True while one of those is followed: what it starts may run the others too, but once is enough. */
+  private isReading = false;
   /** Above 0 while something is followed that the line need not run. */
   private guessing = 0;
   /** What is followed has only one of the values it is followed with. */
@@ -410,12 +419,61 @@ class LineReader {
     this.windows = windows;
   }
 
-  /** Takes `work` from what is left for this line; false when that was not enough. */
-  private spend(work: number): boolean {
+  /** Takes `work` from what is left for this line, and gives the line up when that is not enough. */
+  private readonly spend = (work: number): void => {
     this.workLeft -= work;
-    if (this.workLeft >= 0) return true;
-    this.unread = "too much";
-    return false;
+    if (this.workLeft < 0) throw new TooMuch();
+  };
+
+  /** What is known when the shell may be in either of two states. */
+  private either(a: ShellState | null, b: ShellState | null): ShellState | null {
+    if (!a || !b || a === b) return a ?? b;
+    let { variables, undecided } = a;
+    if (variables !== b.variables || undecided !== b.undecided) {
+      this.spend(a.variables.size + b.variables.size + a.undecided.size + b.undecided.size);
+      const [merged, unsure] = [new Map(variables), new Set([...undecided, ...b.undecided])];
+      for (const name of new Set([...a.variables.keys(), ...b.variables.keys()])) {
+        const [one, other] = [a.variables.get(name) ?? [ANY], b.variables.get(name) ?? [ANY]];
+        if (one === other) continue;
+        const values = union(one, other);
+        this.spend(values.length);
+        merged.set(name, values.length > MAX_VALUES ? [ANY] : values);
+        if (values.length > Math.min(one.length, other.length)) unsure.add(name);
+      }
+      [variables, undecided] = [merged, unsure];
+    }
+    const folders = (one: readonly Folder[], other: readonly Folder[]): readonly Folder[] => {
+      if (one === other) return one;
+      this.spend(one.length * other.length);
+      return allFolders(one, other);
+    };
+    if (a.files !== b.files) this.spend(a.files.size + b.files.size);
+    if (a.made !== b.made) this.spend(a.made.size + b.made.size);
+    if (a.functions !== b.functions) this.spend(a.functions.size + b.functions.size);
+    return {
+      ...a,
+      folders: folders(a.folders, b.folders),
+      before: a.before && b.before ? folders(a.before, b.before) : (a.before ?? b.before),
+      stack: a.stack.length >= b.stack.length ? a.stack : b.stack,
+      variables,
+      undecided,
+      files: a.files === b.files ? a.files : eitherFile(a.files, b.files),
+      made: a.made === b.made ? a.made : new Set([...a.made, ...b.made]),
+      wrote: a.wrote || b.wrote,
+      removed: a.removed || b.removed,
+      gitWrote: a.gitWrote || b.gitWrote,
+      stopsOnFailure: a.stopsOnFailure && b.stopsOnFailure,
+      looseGlobs: a.looseGlobs || b.looseGlobs,
+      functions:
+        a.functions === b.functions ? a.functions : new Map([...a.functions, ...b.functions]),
+    };
+  }
+
+  /** The state after a command whose success is not asked about. */
+  private settled({ yes, no, expect }: Outcome): ShellState | null {
+    if (expect === "yes" && yes) return yes;
+    if (expect === "no" && no) return no;
+    return this.either(yes, no);
   }
 
   /** The line runs something that is not worked out. */
@@ -435,7 +493,7 @@ class LineReader {
     const known = this.trees.get(line);
     if (known) return known;
     // Taking a line apart costs little for its length, and more for each of its words.
-    if (!this.spend(line.length / 4 + countWords(line) * 5)) return { kind: "list", items: [] };
+    this.spend(line.length * PER_CHARACTER + countWords(line) * 5);
     const { tree, understood } = parseShell(line, this.windows);
     if (!understood) this.missed();
     this.trees.set(line, tree);
@@ -508,7 +566,7 @@ class LineReader {
         ? this.frames.find(({ kind }) => kind === "function")
         : loops[Math.max(0, loops.length - count)];
     if (!frame) return null;
-    frame.left = either(frame.left, state);
+    frame.left = this.either(frame.left, state);
     return { yes: null, no: null };
   }
 
@@ -526,8 +584,8 @@ class LineReader {
     this.running.delete(body);
     const back = (after: ShellState | null): ShellState | null =>
       after && this.given(after, null, state.variables);
-    const yes = back(either(result.yes, left));
-    const no = result.no === result.yes ? yes : back(either(result.no, left));
+    const yes = back(this.either(result.yes, left));
+    const no = result.no === result.yes ? yes : back(this.either(result.no, left));
     return { yes, no, ...(result.expect && !left ? { expect: result.expect } : {}) };
   }
 
@@ -537,7 +595,7 @@ class LineReader {
     args: readonly string[] | null,
     before: ShellState["variables"] = new Map(),
   ): ShellState {
-    if (!this.spend(state.variables.size)) return state;
+    this.spend(state.variables.size);
     const variables = new Map(state.variables);
     for (const name of GIVEN) {
       const values =
@@ -577,7 +635,7 @@ class LineReader {
             : more === ""
               ? text
               : `${text}\n${more}`;
-      if (text !== undefined && !this.spend(text.length)) text = undefined;
+      this.spend((text?.length ?? 0) * PER_CHARACTER);
       return left;
     });
     this.prints(names.length > MAX_VALUES ? [ANY] : names, text, some);
@@ -585,10 +643,6 @@ class LineReader {
   }
 
   private run(tree: ShellTree, state: ShellState): Outcome {
-    if (this.workLeft <= 0) {
-      this.unread = "too much";
-      return same(state);
-    }
     const outcome = this.follow(tree, state);
     const ends = state.stopsOnFailure && !this.asking && ENDS_ON_FAILURE.has(tree.kind);
     return ends ? { ...outcome, no: null } : outcome;
@@ -638,7 +692,7 @@ class LineReader {
         let after = state;
         for (const stage of tree.stages) {
           this.printed = UNKNOWN;
-          const left = settled(this.apart(() => this.run(stage, { ...after, input })));
+          const left = this.settled(this.apart(() => this.run(stage, { ...after, input })));
           if (left) after = this.keepDeeds(after, left);
           input = this.asInput(this.printed);
         }
@@ -647,7 +701,7 @@ class LineReader {
       case "list":
         return this.list(tree, state);
       case "subshell": {
-        const left = settled(this.apart(() => this.run(tree.body, state)));
+        const left = this.settled(this.apart(() => this.run(tree.body, state)));
         return same(left ? this.keepDeeds(state, left) : state);
       }
       case "redirected":
@@ -665,7 +719,10 @@ class LineReader {
             : same(skipped);
           if (asked.expect === "yes") return then;
           if (asked.expect === "no") return otherwise;
-          return { yes: either(then.yes, otherwise.yes), no: either(then.no, otherwise.no) };
+          return {
+            yes: this.either(then.yes, otherwise.yes),
+            no: this.either(then.no, otherwise.no),
+          };
         });
       case "loop":
         return this.loop(tree, state);
@@ -673,7 +730,7 @@ class LineReader {
         return this.inTurn((one) => {
           let after: ShellState | null = state;
           for (const branch of tree.branches) {
-            after = either(after, settled(one(() => this.run(branch, state))));
+            after = this.either(after, this.settled(one(() => this.run(branch, state))));
           }
           return same(after ?? state);
         });
@@ -688,7 +745,7 @@ class LineReader {
   private andThen(left: Outcome, tree: ShellTree, state: ShellState): Outcome {
     const right = this.unless(left.expect === "no", tree, left.yes ?? left.no ?? state);
     if (left.yes === null || left.expect === "no") return { ...left, expect: "no" };
-    const no = left.expect === "yes" ? right.no : either(left.no, right.no);
+    const no = left.expect === "yes" ? right.no : this.either(left.no, right.no);
     const expect = left.expect === "yes" || right.expect === "no" ? right.expect : undefined;
     return { yes: right.yes, no, ...(expect ? { expect } : {}) };
   }
@@ -698,7 +755,7 @@ class LineReader {
     if (left.no === null || left.expect === "yes") return { ...left, expect: "yes" };
     // When the left side is expected to fail and the right one ends the line, what comes after
     // runs only if the left side did succeed.
-    const yes = left.expect === "no" ? (right.yes ?? left.yes) : either(left.yes, right.yes);
+    const yes = left.expect === "no" ? (right.yes ?? left.yes) : this.either(left.yes, right.yes);
     const expect = left.expect === "no" || right.expect === "yes" ? right.expect : undefined;
     return { yes, no: right.no, ...(expect ? { expect } : {}) };
   }
@@ -724,13 +781,13 @@ class LineReader {
     for (const { tree: item, background } of tree.items) {
       // To cmd.exe `&` is only a separator.
       if (background && !this.windows) {
-        const left = settled(this.apart(() => one(() => this.run(item, now))));
+        const left = this.settled(this.apart(() => one(() => this.run(item, now))));
         now = left ? this.keepDeeds(now, left) : now;
         last = same(now);
         continue;
       }
       last = one(() => this.run(item, now));
-      const next = settled(last);
+      const next = this.settled(last);
       if (next === null) ended = true;
       else now = next;
     }
@@ -743,12 +800,11 @@ class LineReader {
       this.scriptsOf(tree.values, state);
       const values = this.expandAll(tree.values, state);
       this.add(state, this.namedPaths(values, false));
-      start = this.withVariable(
-        state,
-        tree.variable,
-        tree.values.length === 0 ? [ANY] : values,
-        tree.values.some((word) => this.hasOneOf(word, state)),
-      );
+      const isOne = tree.values.some((word) => this.hasOneOf(word, state));
+      const { variable } = tree;
+      start = this.withVariables(state, (set) => {
+        set(variable, tree.values.length === 0 ? [ANY] : values, isOne);
+      });
     }
     const { condition } = tree;
     /** How the shell is once the loop is over. */
@@ -758,15 +814,15 @@ class LineReader {
         const asked = condition
           ? one(() => this.asked(() => this.run(condition, now)))
           : { ...same(now), no: now };
-        after = either(after, asked.no);
+        after = this.either(after, asked.no);
         const from = asked.yes ?? asked.no ?? now;
         const { result, left } = this.within("loop", () =>
           one(() => this.unless(asked.expect === "no", tree.body, from)),
         );
         // `continue` goes on from where it is, `break` leaves the loop there.
-        after = either(after, left);
+        after = this.either(after, left);
         if (asked.expect === "no" && asked.no) return now;
-        return either(now, either(settled(result), left)) ?? now;
+        return this.either(now, this.either(this.settled(result), left)) ?? now;
       };
       let now = start;
       // Each time round starts from where the one before left off, until that changes nothing.
@@ -774,7 +830,7 @@ class LineReader {
         const next = round(now);
         if (isSettled(now, next)) return same(after ?? next);
         now = rounds >= MAX_ROUNDS ? afterManyRounds(now, next) : next;
-        if (rounds > MAX_ROUNDS) return same(either(after, condition ? null : now) ?? now);
+        if (rounds > MAX_ROUNDS) return same(this.either(after, condition ? null : now) ?? now);
       }
     });
   }
@@ -784,9 +840,19 @@ class LineReader {
   /** Runs the command lines in a word's substitutions; what they print is the word's value. */
   private scriptsOf(words: readonly ShellWord[], state: ShellState): void {
     for (const word of words) {
+      if (isWrittenTo(word)) continue;
       for (const script of word.scripts ?? []) {
         this.outputs.set(script, this.script(script, { ...state, input: NO_INPUT }));
       }
+    }
+  }
+
+  /** Runs those that are given something to read (`> >(bash)`), which is what was printed. */
+  private feeds(words: readonly ShellWord[], state: ShellState): void {
+    for (const { scripts = [] } of words.filter(isWrittenTo)) {
+      const { printed } = this;
+      for (const script of scripts) this.script(script, { ...state, input: this.asInput(printed) });
+      this.printed = printed;
     }
   }
 
@@ -812,28 +878,24 @@ class LineReader {
 
   /** What is fed to a command as it stands on the line. */
   private fed(text: string): Input {
-    this.noteText(text);
     // Which names a `$` in it stands for is known only once it is run.
     return this.asInput(/[$`]/.test(text) ? { names: [ANY], text } : this.spelledOut(text));
   }
 
   /** A text with the names that are in it. */
   private spelledOut(text: string): Said {
-    if (!this.spend(text.length)) return { names: [ANY], text };
+    this.spend(text.length * PER_CHARACTER);
     const words = text.split(/\s+/).filter(Boolean);
     return { names: words.length > MAX_VALUES ? [ANY] : words, text };
   }
 
   /** What is read line by line. */
   private linesIn({ names, text }: Input): readonly string[] {
-    if (text === undefined || !this.spend(text.length)) return names;
+    if (text === undefined) return names;
+    this.spend(text.length * PER_CHARACTER);
     const lines = text.split("\n").map((line) => line.trim());
     const said = unique(lines).filter(Boolean);
     return said.length > MAX_VALUES ? [ANY] : said;
-  }
-
-  private noteText(text: string): void {
-    if (this.guessing === 0 && this.texts.size < MAX_TEXTS && text !== "") this.texts.add(text);
   }
 
   private valueOf(name: string, state: ShellState): readonly string[] {
@@ -904,7 +966,7 @@ class LineReader {
           : next.reduce((sum, value) => sum + value.length, 0) * made.length;
       // What was put together so far is written out again for each of several values.
       const again = next.length === 1 ? 0 : made.reduce((sum, value) => sum + value.length, 0);
-      if (!this.spend(made.length + length + again * next.length)) return [ANY];
+      this.spend(made.length + length + again * next.length);
       const [start = ""] = made;
       made =
         made.length === 1 && next.length === 1
@@ -921,14 +983,14 @@ class LineReader {
     if (given !== null) return [given];
     const quotedEmpty = word.text === "" && word.quoted === true;
     const budget = { left: MAX_VALUES * 2 };
-    const spend = (work: number): boolean => this.spend(work);
     return this.values(word, state).map((made) => {
       const written = made.split(SPLIT).flatMap((value) => {
         if (!value.includes(BRACE)) return [value];
         // Each brace that is written out writes all of the word again.
-        return spend(value.length) ? braces(value, budget, spend) : [ANY];
+        this.spend(value.length);
+        return braces(value, budget, this.spend);
       });
-      spend(written.length);
+      this.spend(written.length);
       return unique(written).filter((value) => value !== "" || quotedEmpty);
     });
   }
@@ -939,7 +1001,7 @@ class LineReader {
     if (parts.length !== 1 || part?.kind !== "variable" || !/^[@*]$/.test(part.name)) return null;
     if (state.undecided.has(part.name)) return null;
     const all = this.valueOf(part.name, state);
-    if (!this.spend(all.reduce((sum, value) => sum + value.length, all.length))) return [ANY];
+    this.spend(all.reduce((sum, value) => sum + value.length, all.length));
     if (part.quoted) return part.name === "@" ? [...all] : [all.join(" ")];
     return all.flatMap((value) => this.takenApart(value, state).split(SPLIT)).filter(Boolean);
   }
@@ -1003,7 +1065,9 @@ class LineReader {
       const files = this.expandAll([target], local);
       const reads = op.startsWith("<");
       if (reads) input = this.asInput(this.contentsOf(files, local));
-      else if (op.includes(">")) written.push(...files.filter((text) => !hasMark(text)));
+      else if (op.includes(">")) {
+        written.push(...files.filter((text) => !hasMark(text) && !PRINTS_ON.test(text)));
+      }
       // Some file was written, and which one is not known.
       if (op.includes(">") && files.some(hasMark)) local = this.wrote(local);
       // Where output goes is looked at only when the line says it.
@@ -1029,6 +1093,7 @@ class LineReader {
       written,
     } = this.withOneOf(isOne, () => this.opened(redirects, state));
     const outcome = this.run(body, { ...from, input });
+    this.feeds(targets, from);
     const { text } = this.printed;
     if (written.length > 0) this.printed = NOTHING;
     const back = (after: ShellState | null): ShellState | null =>
@@ -1043,8 +1108,7 @@ class LineReader {
   }
 
   private follows(node: Extract<ShellTree, { kind: "command" }>, state: ShellState): Outcome {
-    let local = state;
-    for (const word of node.assignments) local = this.assign(word, local);
+    let local = this.assigned(node.assignments, state);
     this.prints([]);
     if (node.words.length === 0 && node.redirects.length === 0) return same(local);
 
@@ -1055,13 +1119,18 @@ class LineReader {
     const args = words.flatMap((choices) => choices.flat());
     this.printed = SILENT.has(verbOf(args[0] ?? "")) || args.length === 0 ? NOTHING : UNKNOWN;
     const outcome = this.command(words, args, { ...local, input });
+    this.feeds([...node.words, ...node.redirects.map(({ target }) => target)], local);
     const { text } = this.printed;
     if (written.length > 0) this.printed = NOTHING;
+    // `exec < list`: from here on everything reads that.
+    const isForAll = args.length === 1 && args[0] === "exec" && node.redirects.length > 0;
+    if (isForAll) this.keep(input.text);
     // Values set in front of a command, and its input, are gone after it.
     const back = (after: ShellState | null): ShellState | null =>
       after && {
         ...after,
-        input: state.input,
+        // Which of the files it opened that is, and how far it was read by then, is not looked at.
+        input: isForAll && input !== state.input ? this.asInput(UNKNOWN) : state.input,
         files: this.withFiles(after, written, args.length === 0 ? null : (text ?? null)),
         ...(after.variables === local.variables
           ? { variables: state.variables, undecided: state.undecided }
@@ -1092,7 +1161,7 @@ class LineReader {
     return this.inTurn((one) => {
       let after: ShellState | null = null;
       for (let at = 0; at < Math.min(lines, MOST_LINES); at += 1) {
-        if (!this.spend(args.length)) break;
+        this.spend(args.length);
         // Each choice of one word with each of the others.
         let left = at;
         const line = words.flatMap((choices) => {
@@ -1100,7 +1169,7 @@ class LineReader {
           left = Math.floor(left / Math.max(1, choices.length));
           return choice ?? [];
         });
-        after = either(after, settled(one(() => run(line))));
+        after = this.either(after, this.settled(one(() => run(line))));
       }
       return same(after ?? state);
     });
@@ -1112,12 +1181,13 @@ class LineReader {
     names: readonly string[],
     text: string | null,
   ): ShellState["files"] {
-    if (names.length === 0 || !this.spend(state.files.size)) return state.files;
-    if (text !== null) this.noteText(text);
+    if (names.length === 0) return state.files;
+    this.spend(state.files.size + names.length * PER_LOOKUP);
     const files = new Map(state.files);
     for (const name of names) {
       for (const path of this.pathsOf(name, state)) {
         const before = files.get(path);
+        if (before && text) this.spend((before.length + text.length) * PER_CHARACTER);
         // What was in it may still be: it is not looked at which of the two it is.
         files.set(path, before && text !== null ? `${before}\n${text}` : text);
       }
@@ -1139,7 +1209,8 @@ class LineReader {
     const texts = names.map((name) => this.contentOf(name, state) ?? null);
     if (texts.length === 0 || texts.some((text) => text === null)) return UNKNOWN;
     const length = texts.reduce((sum, text) => sum + (text?.length ?? 0), 0);
-    return this.spend(length) ? this.spelledOut(texts.join("\n")) : UNKNOWN;
+    this.spend(length * PER_CHARACTER);
+    return this.spelledOut(texts.join("\n"));
   }
 
   /** What `<(...)` gives to read, by the name its place is held with. */
@@ -1163,59 +1234,74 @@ class LineReader {
         : null;
   }
 
-  private assign(word: ShellWord, state: ShellState): ShellState {
-    const name = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+)?=/.exec(word.text);
-    if (!name?.[1]) return state;
-    this.spend(state.variables.size);
-    if (name[2] || name[3]) return this.withVariable(state, name[1], [ANY]);
-    const skip = name[0].length;
-    const values = this.values(word, state).map((value) =>
-      value.slice(skip).replaceAll(SPLIT, " "),
-    );
-    return this.withVariable(state, name[1], values, this.hasOneOf(word, state));
+  /** The shell after `NAME=value ...`, of which each may be made of those before it. */
+  private assigned(words: readonly ShellWord[], state: ShellState): ShellState {
+    if (words.length === 0) return state;
+    return this.withVariables(state, (set, sofar) => {
+      for (const word of words) {
+        const name = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+)?=/.exec(word.text);
+        if (!name?.[1]) continue;
+        const skip = name[0].length;
+        const values =
+          name[2] || name[3]
+            ? [ANY]
+            : this.values(word, sofar).map((value) => value.slice(skip).replaceAll(SPLIT, " "));
+        set(name[1], values, !name[2] && !name[3] && this.hasOneOf(word, sofar));
+      }
+    });
   }
 
-  private withVariable(
+  /** The shell with other variables; `change` is given it to look at as they are set. */
+  private withVariables(
     state: ShellState,
-    name: string,
-    values: readonly string[],
-    isUndecided = false,
+    change: (
+      set: (name: string, values: readonly string[], isUndecided?: boolean) => void,
+      sofar: ShellState,
+    ) => void,
   ): ShellState {
-    // Every bash started from here on runs that file first.
-    if (name === "BASH_ENV" && values.some((value) => value !== "")) this.runsUnknown(state);
-    const kept =
-      values.length > MAX_VALUES || !this.spend(state.variables.size + 1) ? [ANY] : values;
-    let { undecided } = state;
-    if (undecided.has(name) !== isUndecided) {
-      const others = [...undecided].filter((other) => other !== name);
-      undecided = new Set(isUndecided ? [...others, name] : others);
-    }
-    return { ...state, variables: new Map(state.variables).set(name, kept), undecided };
+    this.spend(state.variables.size + state.undecided.size);
+    const variables = new Map(state.variables);
+    const undecided = new Set(state.undecided);
+    const after = { ...state, variables, undecided };
+    change((name, values, isUndecided = false) => {
+      this.spend(1 + values.length);
+      // Every bash started from here on runs that file first.
+      if (name === "BASH_ENV" && values.some((value) => value !== "")) this.runsUnknown(after);
+      variables.set(name, values.length > MAX_VALUES ? [ANY] : values);
+      if (isUndecided) undecided.add(name);
+      else undecided.delete(name);
+    }, after);
+    return after;
   }
 
   /** `source FILE`: its commands run in this shell. */
   private sources(name: string, state: ShellState): Outcome {
     const text = this.contentOf(name, state);
-    this.acted ||= typeof text !== "string";
     if (text === undefined) {
-      this.add(state, this.namedPaths([name], true));
-      if (this.mayBeMade(name, state)) this.runsUnknown(state);
+      this.runsFile(name, [name], state);
+      this.acted = true;
       return same(state);
     }
-    if (text !== null) return this.run(this.parsed(text), state);
+    if (text !== null) {
+      const inside = this.withVariables(state, (set) => set("BASH_SOURCE", [ANY]));
+      return this.run(this.parsed(text), inside);
+    }
     this.runsUnknown(state);
     // It may have gone anywhere since.
     return same({ ...state, folders: [{ path: this.workspace, loose: true }] });
   }
 
+  /** A shell runs a file that the line did not write itself, as far as that was seen. */
+  private runsFile(name: string, args: readonly string[], state: ShellState): void {
+    this.add(state, this.namedPaths(args, true));
+    if (this.mayBeMade(name, state)) this.runsUnknown(state);
+    else this.mayRun(state, args);
+  }
+
   /** Whether a file is one the line makes before it is used: it did something, and there is none. */
   private mayBeMade(name: string, state: ShellState): boolean {
-    if (!state.wrote && state.files.size === 0) return false;
-    return !this.pathsOf(name, state).some(
-      (path) =>
-        nameOnAnotherMachineSync(path) !== null ||
-        statSync(path, { throwIfNoEntry: false }) !== undefined,
-    );
+    if (!this.acted && state.files.size === 0) return false;
+    return this.pathsOf(name, state).every((path) => lookUp(path) === "nothing");
   }
 
   /** One command with its arguments. */
@@ -1232,7 +1318,7 @@ class LineReader {
       }
       // A script the line has written before.
       const script = /[\\/]/.test(name) ? this.contentOf(name, state) : undefined;
-      if (script !== undefined) return this.runsText(script, state);
+      if (script !== undefined) return this.runsText(script, this.asScript(state, name, rest));
       // `$(which grep)`, `"$x"`: the program itself is not known.
       if (hasMark(verb)) this.runsUnknown(state);
       return (
@@ -1243,6 +1329,13 @@ class LineReader {
     } finally {
       this.depth -= 1;
     }
+  }
+
+  /** The shell a script starts in, which knows its own name and what it is given. */
+  private asScript(state: ShellState, name: string, args: readonly string[]): ShellState {
+    return this.withVariables(this.given(state, args), (set) => {
+      for (const variable of ["0", "BASH_SOURCE"]) set(variable, [name]);
+    });
   }
 
   /** A shell of its own runs `text`; null when it is not known what that is. */
@@ -1261,24 +1354,68 @@ class LineReader {
   private runsUnknown(state: ShellState): void {
     this.missed();
     this.acted = true;
-    if (this.guessing > 0) return;
-    this.guess(() => {
-      for (const text of this.texts) this.script(text, state);
-    });
+    this.mayRun(state);
     this.printed = UNKNOWN;
   }
 
-  /** A program may run what the line has written into a file, by itself or by the file's name. */
-  private mayRunWritten(state: ShellState, isIt: (path: string) => boolean): void {
-    if (this.guessing > 0) return;
-    const { printed } = this;
+  /** A program was fed with a text and may have put it anywhere. */
+  private keep(text: string | undefined, isShell = true): void {
+    if (text) this.kept.set(text, isShell || (this.kept.get(text) ?? false));
+  }
+
+  /**
+   * A program runs that may start any other. What the line itself has for it to run are the texts
+   * that programs were fed, and the files it writes: all that may hold a program, and the ones
+   * `words` name. What such a text reads the line then may read.
+   */
+  private mayRun(state: ShellState, words: readonly string[] = []): void {
+    if (this.isReading || (this.kept.size === 0 && state.files.size === 0)) return;
+    const isNamed = this.namedBy(words, state);
+    this.mayRunFiles(state, (path) => !NO_PROGRAM.test(path) || isNamed(path));
+    for (const [text, isShell] of this.kept) this.mayRunText(text, state, isShell);
+  }
+
+  /** The same for the files that `isIt` says yes to, and nothing else. */
+  private mayRunFiles(state: ShellState, isIt: (path: string) => boolean): void {
+    if (this.isReading) return;
+    this.spend(state.files.size);
     for (const [path, text] of state.files) {
-      if (text === null || !isIt(path)) continue;
-      const key = JSON.stringify([text, state.folders]);
-      if (!this.spend(key.length) || this.guessedAt.has(key)) continue;
-      this.guessedAt.add(key);
-      this.guess(() => this.script(text, state));
+      if (text !== null && isIt(path)) this.mayRunText(text, state, !OTHER_LANGUAGE.test(path));
     }
+  }
+
+  /** Whether the name of a file is in one of `words`, or in a variable a program is given. */
+  private namedBy(words: readonly string[], state: ShellState): (path: string) => boolean {
+    if (state.files.size === 0) return () => false;
+    const said = [...words, ...[...state.variables.values()].flat()].join("\n");
+    this.spend(state.variables.size + (said.length * state.files.size) / 16);
+    return (path) => said.includes(basename(path));
+  }
+
+  /**
+   * Something may run `text`, or lines of it. It is followed as a whole when it may be in the
+   * shell's own language: that of another only looks like commands here and there.
+   */
+  private mayRunText(text: string, state: ShellState, isShell: boolean): void {
+    if (this.isReading || text === "") return;
+    const folders = JSON.stringify([state.folders, isShell]);
+    const known = this.guessedAt.get(text) ?? new Set<string>();
+    if (known.has(folders)) return;
+    this.guessedAt.set(text, known.add(folders));
+    this.spend(folders.length + text.length / 2);
+    const { printed } = this;
+    this.isReading = true;
+    const start = { ...state, input: NO_INPUT };
+    const program = verbOf(/^#!\s*(?:\S*\/env\s+)?(\S+)/.exec(text)?.[1] ?? "");
+    const lines = commandLinesIn(text);
+    this.guess(() => {
+      if (INTERPRETERS.has(program)) this.readScript(program, text, start);
+      const whole = isShell ? [text] : [];
+      // The scripts of a package.json are what is run by their names.
+      const quoted = /^\s*\{/.test(text) ? commandLinesQuotedIn(text) : [];
+      for (const line of new Set([...whole, ...lines, ...quoted])) this.script(line, start);
+    });
+    this.isReading = false;
     this.printed = printed;
   }
 
@@ -1334,23 +1471,33 @@ class LineReader {
     // Outside of a loop or function they only say so.
     if (LEAVING.has(verb)) return this.leave(verb, args[0], state) ?? same(state);
     if (DECLARING.has(verb)) {
-      let after = state;
-      for (const arg of args) {
-        const set = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$/s.exec(arg);
-        if (set?.[1]) after = this.withVariable(after, set[1], [set[2] ? ANY : (set[3] ?? "")]);
-      }
-      return same(after);
+      return same(
+        this.withVariables(state, (set) => {
+          for (const arg of args) {
+            const [, name, adds, value = ""] =
+              /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$/s.exec(arg) ?? [];
+            if (name) set(name, [adds ? ANY : value]);
+          }
+        }),
+      );
     }
     if (verb === "unset") {
-      return same(args.reduce((after, name) => this.withVariable(after, name, [""]), state));
+      return same(
+        this.withVariables(state, (set) => {
+          for (const name of args) set(name, [""]);
+        }),
+      );
     }
     if (verb === "read" || verb === "mapfile" || verb === "readarray") {
       const names = args.filter((arg) => /^[A-Za-z_]\w*$/.test(arg));
       const values =
         names.length > 1 && !state.input.names.includes(SEEN) ? [ANY] : this.linesIn(state.input);
       const { some } = state.input;
+      this.keep(state.input.text);
       return same(
-        names.reduce((after, name) => this.withVariable(after, name, values, some), state),
+        this.withVariables(state, (set) => {
+          for (const name of names) set(name, values, some);
+        }),
       );
     }
     if (verb === "set") {
@@ -1406,7 +1553,7 @@ class LineReader {
     const expect =
       there === next.length && !state.removed
         ? "yes"
-        : missing === next.length && !state.wrote
+        : missing === next.length && !state.wrote && !this.acted
           ? "no"
           : undefined;
     return {
@@ -1431,10 +1578,9 @@ class LineReader {
     const path = isAbsolute(written) ? written : `${folder}/${written}`;
     const known = this.foldersThere.get(path);
     if (known !== undefined) return known;
-    const found =
-      nameOnAnotherMachineSync(path) !== null
-        ? null
-        : (statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false);
+    this.spend(PER_LOOKUP);
+    const there = lookUp(path);
+    const found = there === "unknown" ? null : there === "folder";
     this.foldersThere.set(path, found);
     return found;
   }
@@ -1448,6 +1594,12 @@ class LineReader {
     }
     const tokens = args.map((value) => ({ value, wasQuoted: false }));
     if (SHELL_INTERPRETER_CMDS.has(verb)) {
+      // Files it reads by itself when it starts, and those it is told to (`--init-file s.sh`).
+      const told = args.filter(
+        (arg, i) => STARTS_WITH.test(args[i - 1] ?? "") || /^--.*=/.test(arg),
+      );
+      const isTold = this.namedBy(told, state);
+      this.mayRunFiles(state, (path) => STARTUP.test(path) || isTold(path));
       const line = extractShellInterpreterScript(verb, tokens);
       if (line !== null) {
         // What follows the line is `$0`, `$1` and so on to it.
@@ -1457,9 +1609,11 @@ class LineReader {
       const file = scriptFile(args.slice(1));
       if (file === null) return this.runsInput(state);
       const text = this.contentOf(file, state);
-      if (text !== undefined) return this.runsText(text, state);
-      this.add(state, this.namedPaths(args, true));
-      if (this.mayBeMade(file, state)) this.runsUnknown(state);
+      if (text !== undefined) {
+        const after = args.slice(args.indexOf(file, 1) + 1);
+        return this.runsText(text, this.asScript(state, file, after));
+      }
+      this.runsFile(file, args, state);
       return same(this.wrote(state));
     }
     const spec = WRAPPER_SPECS.get(verb);
@@ -1484,22 +1638,22 @@ class LineReader {
     }
     const outcome = this.invoke(words, this.startedIn(verb, own, state));
     if (verb === "command" || verb === "builtin" || verb === "time") return outcome;
-    const after = settled(outcome);
+    const after = this.settled(outcome);
     return same(after ? this.keepDeeds(state, after) : state);
   }
 
   /** `env -C folder`, `sudo --chdir=folder`: the command starts there. */
   private startedIn(verb: string, own: readonly string[], state: ShellState): ShellState {
     const letter = verb === "env" ? "-C" : verb === "sudo" ? "-D" : null;
+    let folder: string | null = null;
     for (const [index, arg] of own.entries()) {
       const long = /^--chdir(?:=(.*))?$/s.exec(arg);
       const isShort = letter !== null && arg.startsWith(letter);
       if (!long && !isShort) continue;
-      const written = long ? long[1] : arg.slice(2);
-      const { yes } = this.changeFolder([written || (own[index + 1] ?? "")], state, true);
-      return yes ?? state;
+      // Of several the last one counts, from the folder the shell is in.
+      folder = (long ? long[1] : arg.slice(2)) || (own[index + 1] ?? "");
     }
-    return state;
+    return folder === null ? state : (this.changeFolder([folder], state, true).yes ?? state);
   }
 
   private xargs(own: readonly string[], words: readonly string[], state: ShellState): Outcome {
@@ -1513,11 +1667,18 @@ class LineReader {
       if (replace) token = replace[1] || (arg === "-I" ? (own[index + 1] ?? null) : "{}");
     }
     const quiet = { ...state, input: NO_INPUT };
+    // With `-d` or `-0` the names it is given are not told apart by blanks.
+    const isWhole = own.some((arg) => /^(?:-[a-zA-Z]*0$|-d|--null|--delim)/.test(arg));
+    if (isWhole && !fromFile) names = this.linesIn(state.input);
+    // Of what a shell is given only the first is its script, and that may be any of them.
+    if (!token && runsLines(verbOf(words[0] ?? ""))) {
+      return this.forEachName([...words, ANY], ANY, names, quiet);
+    }
     if (token) {
       if (!fromFile) names = this.linesIn(state.input);
       return this.forEachName(words, token, names, quiet);
     }
-    const after = settled(this.invoke([...words, ...names], quiet));
+    const after = this.settled(this.invoke([...words, ...names], quiet));
     return same(after ? this.keepDeeds(state, after) : state);
   }
 
@@ -1533,8 +1694,8 @@ class LineReader {
     const holes = parts.reduce((sum, one) => sum + one.length - 1, 0);
     const length = words.reduce((sum, word) => sum + word.length, 0);
     for (const name of holes === 0 ? names.slice(0, 1) : names) {
-      if (!this.spend(length + holes * name.length)) break;
-      const after = settled(
+      this.spend(length + holes * name.length);
+      const after = this.settled(
         this.invoke(
           parts.map((one) => one.join(name)),
           now,
@@ -1551,17 +1712,26 @@ class LineReader {
       this.prints(this.valueOf("PWD", { ...state, variables: new Map() }));
       return same(state);
     }
+    if (verb === "dirname" && rest.length === 1 && !/^-|[\n\\]/.test(rest[0] ?? "")) {
+      const [name = ""] = rest;
+      const folder = hasMark(name) ? ANY : posix.dirname(name);
+      this.prints([folder], hasMark(name) ? undefined : `${folder}\n`);
+      return same(state);
+    }
     if (verb === "git") {
-      if (!this.spend(PER_GIT_COMMAND * state.folders.length)) return same(this.wrote(state));
+      this.spend(PER_GIT_COMMAND * state.folders.length);
       const changed = state.gitWrote ? "everything" : state.wrote ? "files" : "nothing";
       const variable = (name: string): string | undefined => state.variables.get(name)?.[0];
+      const { home, workspace, spend } = this;
       const readings = state.folders.map(({ path, loose }) =>
-        gitReading(rest, { folder: path, loose, home: this.home, variable, changed }),
+        gitReading(rest, { folder: path, loose, workspace, home, variable, changed, spend }),
       );
       const named = this.namedPaths(
         rest.filter((word) => !isExcludingPathspec(word)),
         false,
       );
+      const isNew = readings.some((one) => one.isNew && one.operands.length > 0);
+      if (isNew && this.acted) this.missed();
       this.addChoices(
         state.folders.map((_, index) => [...(readings[index]?.operands ?? []), ...named]),
         state,
@@ -1569,9 +1739,18 @@ class LineReader {
       const only = readings.length === 1 ? readings[0] : undefined;
       this.prints(only?.prints ?? [ANY]);
       const subcommand = readings[0]?.subcommand ?? "";
-      if (GIT_LOOKING.has(subcommand)) return same(state);
-      const isTold = rest.some((arg) => /hookspath/i.test(arg));
-      this.mayRunWritten(state, (path) => isTold || HOOKS.test(path));
+      const told = GIT_RUNNING.has(subcommand)
+        ? rest
+        : rest.filter((arg, i) => GIT_TOLD.test(rest[i - 1] ?? "") || GIT_TOLD.test(flagOf(arg)));
+      this.gitRuns(subcommand, rest, told, state);
+      if (GIT_LOOKING.has(subcommand)) {
+        this.mayRunFiles(state, this.namedBy(told, state));
+        return same(state);
+      }
+      if (!GIT_MESSAGES.has(subcommand)) this.keep(state.input.text);
+      const isNamed = this.namedBy(told, state);
+      const isTold = told.some((arg) => /hookspath/i.test(arg));
+      this.mayRunFiles(state, (path) => isTold || HOOKS.test(path) || isNamed(path));
       const removed = state.removed || rest.some((arg) => GIT_REMOVING.has(arg));
       return same({ ...this.wrote(state), removed, gitWrote: true });
     }
@@ -1584,7 +1763,9 @@ class LineReader {
     const operands = reading?.operands ?? [];
     if (verb === "find") this.findRuns(rest, state);
     if (!SEARCHES.has(verb) && !NAMES_ONLY.has(verb)) {
-      operands.push(...this.namedPaths(args, readsFiles(verb)));
+      // The program itself is a file of its own only where it is written as a path.
+      operands.push(...this.namedPaths(args.slice(0, 1), false));
+      operands.push(...this.namedPaths(withoutLeftOut(verb, rest), readsFiles(verb)));
     }
     // What a link leads to is read by whatever goes through it.
     if (verb === "ln") operands.push(...linked(rest));
@@ -1595,23 +1776,30 @@ class LineReader {
     }
     this.add(state, operands);
     if (runsScripts(verb)) this.scripted(verb, rest, state);
-    else if (!reading && !LOOKING.has(verb) && !SILENT.has(verb) && input.text !== undefined) {
-      // It may well be a shell somewhere that is fed with it (`ssh host <<EOF`).
-      const { text } = input;
-      this.guess(() => this.script(text, state));
-    }
     const looks = LOOKING.has(verb) || (reading !== null && !REMOVING.has(verb));
-    if (!looks && !HANDLING.has(verb)) {
-      this.mayRunWritten(state, (path) => !NO_SHELL_TEXT.test(path));
+    const isScript = INTERPRETERS.has(verb) || (runsScripts(verb) && mayAct(rest));
+    if (isScript || !(looks || HANDLING.has(verb))) {
+      // It may do anything with what it is fed or told (`busybox sh <<EOF`, `watch "..."`).
+      if (!isScript && input.text) this.mayRunText(input.text, state, true);
+      for (const [i, arg] of isScript || SENDING.has(verb) ? [] : rest.entries()) {
+        const isMessage = MESSAGE_FLAG.test(rest[i - 1] ?? "") || arg.startsWith("-");
+        if (/\s/.test(arg) && !isMessage) this.mayRunText(arg, state, false);
+      }
+      this.mayRun(state, rest);
+    } else if (this.startsOther(verb, rest, state)) {
+      if (input.text) this.mayRunText(input.text, state, true);
+      this.mayRun(state, rest);
     }
+    // What goes on whole is followed from there: into a file, a pipe or a variable.
+    if (this.printed.text !== input.text) this.keep(input.text, !INTERPRETERS.has(verb));
     let { files, made } = state;
     if (verb === "tee") {
       const names = rest.filter((arg) => !arg.startsWith("-"));
       files = this.withFiles(state, names, input.text ?? null);
     }
     if (verb === "mkdir" || verb === "md") {
+      this.spend(made.size + rest.length * PER_LOOKUP);
       made = new Set([...made, ...rest.flatMap((text) => this.pathsOf(text, state))]);
-      this.spend(made.size);
     }
     if (looks) {
       this.acted ||= MAKING.has(verb) || (runsScripts(verb) && mayAct(rest));
@@ -1619,6 +1807,40 @@ class LineReader {
     }
     const removed = state.removed || REMOVING.has(verb);
     return same({ ...this.wrote(state), made, removed });
+  }
+
+  /** What git is told to run by itself (`bisect run`, `rebase --exec`, `-c alias.x='!...'`). */
+  private gitRuns(
+    subcommand: string,
+    args: readonly string[],
+    told: readonly string[],
+    state: ShellState,
+  ): void {
+    const { printed } = this;
+    this.guess(() => {
+      for (const text of told) {
+        for (const line of commandLinesIn(text.replace(/^[\w.-]+=/, ""))) this.script(line, state);
+      }
+      const at = args.findIndex((arg) => arg === "run" || arg === "foreach");
+      if (!GIT_RUNNING.has(subcommand) || at === -1) return;
+      const words = args.slice(at + 1).filter((arg, i) => i > 0 || !arg.startsWith("-"));
+      if (subcommand === "submodule") this.script(words.join(" "), state);
+      else this.invoke(words, state);
+    });
+    this.printed = printed;
+  }
+
+  /** Whether a flag names a program to start that is a shell, or a file the line writes. */
+  private startsOther(verb: string, args: readonly string[], state: ShellState): boolean {
+    return args.some((arg, i) => {
+      const [, flag = args[i - 1] ?? "", value = arg] = /^(--?[\w-]+)=(.*)$/s.exec(arg) ?? [];
+      if (!STARTING.test(flag) && STARTING_BY.get(verb) !== flag) return false;
+      const word = value.replace(/^exec=/, "").split(/\s/, 1)[0] ?? "";
+      return (
+        SHELL_INTERPRETER_CMDS.has(verbOf(word)) ||
+        (/\w/.test(word) && !word.startsWith("/dev/") && this.contentOf(word, state) !== undefined)
+      );
+    });
   }
 
   private wrote(state: ShellState): ShellState {
@@ -1643,24 +1865,29 @@ class LineReader {
   /** A script handed to a program that runs it: on its line, in what it is fed, or in a file. */
   private scripted(verb: string, args: readonly string[], state: ShellState): void {
     const file = args.find((arg) => !arg.startsWith("-"));
+    // To `sed 's/a/b/'` what it is fed is only text.
+    const isFed = INTERPRETERS.has(verb) || mayAct(args);
     const texts = [
       ...args,
-      state.input.text ?? "",
+      (isFed ? state.input.text : null) ?? "",
       (file === undefined ? null : this.contentOf(file, state)) ?? "",
     ];
-    for (const text of new Set(texts)) {
-      if (text === "" || !this.spend(text.length)) continue;
-      const { paths, folders, lines, commands } = namedInScript(verb, text);
-      this.add(state, this.namedPaths(paths, false));
-      this.guess(() => {
-        this.add(
-          state,
-          folders.map((name) => ({ text: name, whole: true })),
-        );
-        for (const line of lines) this.script(line, state);
-        for (const command of commands) this.invoke(command, state);
-      });
-    }
+    for (const text of new Set(texts)) this.readScript(verb, text, state);
+  }
+
+  private readScript(verb: string, text: string, state: ShellState): void {
+    if (text === "") return;
+    this.spend(text.length);
+    const { paths, folders, lines, commands } = namedInScript(verb, text);
+    this.add(state, this.namedPaths(paths, false));
+    this.guess(() => {
+      this.add(
+        state,
+        folders.map((name) => ({ text: name, whole: true })),
+      );
+      for (const line of lines) this.script(line, state);
+      for (const command of commands) this.invoke(command, state);
+    });
   }
 
   /** The commands `find` runs on what it finds. */
@@ -1697,7 +1924,7 @@ class LineReader {
   }
 
   private lookup(operand: Operand, folder: Folder): Lookup {
-    const { text, from, loose, ...how } = operand;
+    const { text, from, loose, whole, ...how } = operand;
     // What has a folder of its own to start from is git's.
     const target =
       from === undefined
@@ -1706,6 +1933,7 @@ class LineReader {
     return {
       ...target,
       ...how,
+      ...(whole ? { whole } : {}),
       ...(this.guessing > 0 || this.isUndecided ? { unsure: true } : {}),
     };
   }
@@ -1719,13 +1947,13 @@ class LineReader {
 
   /** What is read in each of the folders the shell may be in. */
   private addChoices(operands: readonly (readonly Operand[])[], state: ShellState): void {
-    const all = operands.flat();
-    if (all.length === 0) return;
-    const length = all.reduce((sum, { text }) => sum + text.length, 0);
-    if (!this.spend(length + all.length * PER_LOOKUP)) return;
+    if (operands.every((own) => own.length === 0)) return;
     const choices = state.folders.map((folder, index) => {
       const lookups = new Map<string, Lookup>();
-      for (const operand of operands[index] ?? []) {
+      const own = operands[index] ?? [];
+      const length = own.reduce((sum, { text }) => sum + text.length, 0);
+      this.spend(length * PER_CHARACTER + own.length * PER_NAME);
+      for (const operand of own) {
         const lookup = this.lookup(operand, folder);
         if (lookup.rest.some((name) => name.includes(SEEN))) continue;
         lookups.set(JSON.stringify(lookup), {
@@ -1733,6 +1961,8 @@ class LineReader {
           ...(this.acted ? { mayAppear: true } : {}),
         });
       }
+      // Of one file named twice, what is on disk is looked up once.
+      this.spend(lookups.size * PER_LOOKUP);
       return [...lookups.values()];
     });
     if (choices.every((lookups) => lookups.length === 0)) return;
@@ -1779,16 +2009,13 @@ function withLast(state: ShellState, last: Outcome): Outcome {
 }
 
 /** `{a,b}` written out; what cannot be, or is too much, is any text. */
-function braces(
-  word: string,
-  budget: { left: number },
-  spend: (work: number) => boolean,
-): string[] {
+function braces(word: string, budget: { left: number }, spend: (work: number) => void): string[] {
   const open = word.indexOf(BRACE);
   if (open === -1) return [word];
   const before = word.slice(0, open);
   budget.left -= 1;
-  if (budget.left < 0 || !spend(word.length)) return [before + ANY];
+  if (budget.left < 0) return [before + ANY];
+  spend(word.length);
   const choices: string[] = [];
   let depth = 0;
   let start = open + 1;

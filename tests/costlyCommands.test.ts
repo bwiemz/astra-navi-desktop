@@ -115,6 +115,37 @@ describe("a line that takes too much to look into", () => {
     expect(await doubtAbout(`echo ${"word ".repeat(500)}`)).toBeNull();
   });
 
+  it("may set, ask for or name thousands of variables", async () => {
+    const names = Array.from({ length: 8_000 }, (_, i) => `V${i}`);
+    for (const line of [
+      `export ${names.join("=a ")}=a`,
+      `${names.join("=a ")}=a; ls`,
+      `${names.join("=a ")}=a ls`,
+      `unset ${names.join(" ")}`,
+      `read -r ${names.join(" ")} < list`,
+      `f() { local ${names.join("=a ")}=a; }; f`,
+    ]) {
+      expect(commandReach(line, workspace, home).unread, line.slice(0, 40)).not.toBe("too much");
+      expect((await doubtAbout(line))?.notice ?? "", line.slice(0, 40)).not.toMatch(/intricate/);
+    }
+  });
+
+  it("is given up on whatever it has many of", async () => {
+    const some = (size: number, make: (i: number) => string): string =>
+      Array.from({ length: size }, (_, i) => make(i)).join(" ");
+    for (const line of [
+      `git log ${some(9_000, (i) => `v${i}`)}`,
+      `git diff ${some(9_000, (i) => `':!d${i}'`)}`,
+      `mkdir ${some(9_000, (i) => `d${i}`)}`,
+      `cp ${some(9_000, (i) => `d${i}`)} x`,
+    ]) {
+      const { user, system } = process.cpuUsage();
+      expect((await doubtAbout(line))?.notice, line.slice(0, 40)).toMatch(/keeps private\.$/);
+      const used = process.cpuUsage({ user, system });
+      expect((used.user + used.system) / 1e6, line.slice(0, 40)).toBeLessThan(3);
+    }
+  });
+
   it("does not keep anything else from having its turn", async () => {
     let turns = 0;
     const counting = setInterval(() => (turns += 1), 0);

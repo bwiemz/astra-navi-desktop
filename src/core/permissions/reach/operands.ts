@@ -57,6 +57,8 @@ export interface Operand {
   repository?: string;
   /** The files the repository is told to ignore are read as well. */
   ignored?: boolean;
+  /** Names of folders that are left out with all that is in them, wherever below it they are. */
+  skips?: readonly string[];
   /** Of what is below it, only this is read (`'*.txt'`, `:!taxes`). */
   limits?: Limits;
   /** What git shows: it is git that knows which files that is, whatever is on disk. */
@@ -87,6 +89,13 @@ export interface GitNames extends GitQuestion {
   mayFail?: boolean;
 }
 
+/** A git command as it can be given by itself. */
+export interface GitLine {
+  /** Where to go first, from the folder a command starts in; empty when it is that one. */
+  folder: string;
+  words: readonly string[];
+}
+
 /** What a git command shows, by the names git has for the files. */
 export interface GitShown {
   /** Which files it shows with everything as it is now: those that one of these names. */
@@ -98,8 +107,13 @@ export interface GitShown {
   later?: readonly GitNames[];
   /** False when `now` may name more than is shown. */
   sure: boolean;
-  /** The command, to be given again with what it is to leave out; null when it takes no paths. */
-  command: readonly string[] | null;
+  /**
+   * What it shows where there is no repository: nothing, the files on disk that it is given, or
+   * what is not known, as the line may make one first.
+   */
+  elsewhere: "nothing" | "files" | "unknown";
+  /** To be given again with what it is to leave out; null when it takes no paths. */
+  command: GitLine | null;
 }
 
 /** An operand on disk: a folder or file that is known, then the names still to be matched. */

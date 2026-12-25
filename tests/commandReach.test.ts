@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import {
   runsWithoutAsking,
@@ -11,12 +11,19 @@ import {
   type PolicyContext,
   type Verdict,
 } from "../src/core/permissions.ts";
+import type * as PrivateReach from "../src/core/permissions/reach/privateReach.ts";
 
 /**
  * A command can read a private folder without naming it: by searching the folder it is in, by
  * printing the repository's changes, or from a folder it moved to. Each line here is judged by
  * the real rules, against a repository with a private `taxes` folder in it.
  */
+
+/** What is said of each line, not how soon: many are judged at once, and on busy machines. */
+vi.mock("../src/core/permissions/reach/privateReach.ts", async (original) => ({
+  ...(await original<typeof PrivateReach>()),
+  PATIENCE_MS: 60_000,
+}));
 
 const SECRET = "SSN-478-22-9911";
 /** Windows words a line differently; what bash does is checked where bash is the shell. */

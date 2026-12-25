@@ -11,6 +11,7 @@ import {
 } from "../riskRules/shellUnwrap.ts";
 import { ExclusionBlockedError } from "./reach/exclusionBlocked.ts";
 import { isTooIntricate } from "./reach/commandReach.ts";
+import { withoutLeftOut } from "./reach/fileCommands.ts";
 import { MAX_PATH_LENGTH } from "./reach/operands.ts";
 import { leftOutIn, withoutExcludingPathspecs } from "./reach/pathspecs.ts";
 import {
@@ -407,6 +408,7 @@ function* collectCommandRefs(
     const firstRaw = normalizeCliVerb(rawTokenValues[0] ?? "");
     if (SHELL_VAR_DECL_VERBS.has(firstRaw)) {
       for (let i = 1; i < rawTokenValues.length; i += 1) {
+        yield;
         const tok = rawTokenValues[i] ?? "";
         if (tok.startsWith("-")) continue;
         const m = SHELL_VAR_ASSIGN_RE.exec(tok);
@@ -420,6 +422,7 @@ function* collectCommandRefs(
     }
 
     while (startIdx < rawTokenValues.length) {
+      yield;
       const tok = rawTokenValues[startIdx] ?? "";
       const m = SHELL_VAR_ASSIGN_RE.exec(tok);
       if (!m?.[1]) break;
@@ -524,7 +527,7 @@ function* collectCommandRefs(
       return;
     }
 
-    for (const [idx, val] of effectiveTokens.entries()) {
+    for (const [idx, val] of withoutLeftOut(verb, effectiveTokens).entries()) {
       yield;
       pushCandidateToken(val, cwd, isNetworkVerb, isScriptNetworkVerb, isFsVerb, idx === 0);
     }
