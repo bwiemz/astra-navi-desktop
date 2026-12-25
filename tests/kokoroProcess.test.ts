@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process";
+import { fork, spawn, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -134,6 +135,72 @@ describe("her voice in a process of its own", () => {
     await expect(
       loadKokoro({ cacheDir, quantization: "q8", mayDownload: false }),
     ).rejects.toThrow(/does not match its pinned digest, and downloading \S+ has not been allowed/);
+  }, 60_000);
+
+  it.each(["app", "bare"])(
+    "ends without a word when the program that uses it is killed in the middle of a clause (%s)",
+    async (how) => {
+      const cacheDir = await modelFolder();
+      const owner = spawn(
+        process.execPath,
+        [join(import.meta.dirname, "helpers", "dyingVoiceOwner.ts"), cacheDir, how],
+        { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_NO_WARNINGS: "1" } },
+      );
+      let told = "";
+      let complained = 0;
+      owner.stdout.on("data", (chunk: Buffer) => (told += chunk.toString()));
+      owner.stderr.on("data", (chunk: Buffer) => (complained += chunk.length));
+      await once(owner, "exit");
+      const killedAt = performance.now();
+      // The voice process holds the same stderr: it closes once neither of the two is left.
+      await once(owner.stderr, "close");
+      const outlivedMs = performance.now() - killedAt;
+      const { pid, clauseMs } = JSON.parse(told) as { pid: number; clauseMs: number };
+      await vi.waitFor(() => expect(isGone(pid)).toBe(true), { timeout: 10_000 });
+      expect(complained).toBe(0);
+      if (how === "app" && existsSync("/usr/bin/setpriv")) {
+        // Left to itself it would first have made the rest of the clause.
+        expect(outlivedMs).toBeLessThan(clauseMs / 4);
+      }
+    },
+    60_000,
+  );
+
+  it("goes on speaking when nobody reads its complaints, and says in a line why it ends", async () => {
+    const cacheDir = await modelFolder();
+    const pin = await putTinyKokoro(cacheDir);
+    const start = async (): Promise<{ host: ChildProcess; ask: (m: unknown) => Promise<unknown> }> => {
+      const host = fork(kokoroHostPath(), [], {
+        serialization: "advanced",
+        execArgv: [],
+        env: voiceProcessEnv(),
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
+      });
+      cleanups.push(async () => void host.kill("SIGKILL"));
+      await once(host, "message");
+      const ask = async (message: unknown): Promise<unknown> => {
+        host.send(message as object);
+        return ((await once(host, "message")) as unknown[])[0];
+      };
+      await ask({ id: 1, kind: "load", load: { cacheDir, quantization: "q8", pin } });
+      return { host, ask };
+    };
+    const deaf = await start();
+    deaf.host.stderr?.destroy();
+    for (const id of [2, 3]) {
+      const said = await deaf.ask({ id, kind: "say", text: "Hello.", voice: "af_heart" });
+      expect(said).toMatchObject({ id, ok: true });
+    }
+
+    // A message that is none is a mistake nothing catches, with the whole model library loaded.
+    const { host } = await start();
+    let complained = "";
+    host.stderr?.on("data", (chunk: Buffer) => (complained += chunk.toString()));
+    host.send(null as unknown as object);
+    const [code, signal] = (await once(host, "close")) as [number | null, string | null];
+    expect([code, signal]).toEqual(process.platform === "win32" ? [1, null] : [null, "SIGKILL"]);
+    expect(complained).toMatch(/^Her voice process ends: TypeError/);
+    expect(complained.length).toBeLessThan(3_000);
   }, 60_000);
 
   it("leaves this process free while a clause is made", async () => {
