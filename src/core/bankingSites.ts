@@ -27,7 +27,8 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     flatex.de nequi.com.co transferwise.com ibkr.com fidelity.co.uk alipay.com skrill.com
     neteller.com payoneer.com trading212.com etoro.com saxobank.com hl.co.uk ajbell.co.uk
     freetrade.io webull.com wealthfront.com betterment.com crypto.com bitstamp.net gemini.com
-    bitvavo.com bybit.com kucoin.com holvi.com naranjax.com uala.com.ar`,
+    bitvavo.com bybit.com kucoin.com holvi.com naranjax.com uala.com.ar
+    questrade.com troweprice.com`,
   unitedStates: `
     jpmorgan.com truist.com regions.com key.com 53.com huntington.com mtb.com citizensbank.com
     citizensbankonline.com bmo.com bmoharris.com firstcitizens.com svb.com santanderbank.com
@@ -38,7 +39,7 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     wellsfargoadvisors.com merrilledge.com mymerrill.com morganstanley.com tdameritrade.com bbt.com
     suntrust.com bofa.com bofaml.com citibankonline.com citidirect.com hsbcinnovationbanking.com
     fs.ml.com golden1.com secu.org websterbank.com associatedbank.com arvest.com oldnational.com
-    umb.com bokfinancial.com bankofoklahoma.com hsbc.bm`,
+    umb.com bokfinancial.com bankofoklahoma.com hsbc.bm mysynchrony.com`,
   canada: `
     rbc.com rbcroyalbank.com royalbank.com td.com tdcanadatrust.com scotiabank.com scotiaonline.com
     cibc.com bnc.ca nbc.ca desjardins.com tangerine.ca simplii.com eqbank.ca hsbc.ca atb.com
@@ -60,7 +61,7 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     bancopopular.com.co bancocajasocial.com bn.com.pe bancogalicia.com.ar santanderrio.com.ar
     bancociudad.com.ar bancopatagonia.com.ar supervielle.com.ar hsbc.com.ar bncr.fi.cr bancobcr.com
     santandernet.com.br pagbank.com.br pagseguro.uol.com.br neon.com.br banesco.com
-    mercantilbanco.com`,
+    mercantilbanco.com brubank.com`,
   unitedKingdomAndIreland: `
     barclays barclaycard.co.uk hsbc.co.uk lloydsbank.com lloydsbank.co.uk halifax.co.uk
     halifax-online.co.uk bankofscotland.co.uk natwest.com rbs.co.uk rbs.com ulsterbank.co.uk
@@ -72,7 +73,7 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     barclays.net hsbcnet.com hsbcprivatebank.com rbsdigital.com ulsterbankanytimebanking.co.uk
     ulsterbankanytimebanking.ie triodos.co.uk cahoot.com smile.co.uk cbonline.co.uk ybonline.co.uk
     365online.com open24.ie ptsb.ie danskebank.ie capitalone.co.uk
-    tide.co mettle.co.uk`,
+    tide.co mettle.co.uk paragonbank.co.uk`,
   germanyAustriaSwitzerland: `
     sparkasse.de berliner-sparkasse.de haspa.de sskm.de ksk-koeln.de sparkasse-koelnbonn.de
     frankfurter-sparkasse.de naspa.de sparkasse-hannover.de sparkasse-nuernberg.de ospa.de dkb.de
@@ -97,14 +98,14 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     knab.nl vanlanschotkempen.com nibc.nl kbc.be kbc.com kbcbrussels.be cbc.be belfius.be
     belfius.com bnpparibasfortis.be bnpparibasfortis.com argenta.be crelan.be beobank.be
     keytradebank.be hellobank.be bil.com bcee.lu spuerkeess.lu bgl.lu openbank.nl icscards.nl
-    deutschebank.be nagelmackers.be medirect.be vdk.be axabank.be sns.nl`,
+    deutschebank.be nagelmackers.be medirect.be vdk.be axabank.be sns.nl brandnewday.nl fintro.be`,
   france: `
     bnpparibas bnpparibas.com bnpparibas.fr bnpparibas.net credit-agricole.fr credit-agricole.com
     ca-cib.com societegenerale.fr societegenerale.com sg.fr creditmutuel.fr creditmutuel.com cic.fr
     caisse-epargne.fr banquepopulaire.fr bpce.fr labanquepostale.fr lcl.fr boursorama.com
     boursobank.com hellobank.fr fortuneo.fr monabanq.com ing.fr hsbc.fr ccf.fr axabanque.fr
     bforbank.com nickel.eu qonto.com shine.fr credit-cooperatif.coop natixis.com banque-france.fr
-    credit-du-nord.fr cmb.fr cmso.com bred.fr orangebank.fr`,
+    credit-du-nord.fr cmb.fr cmso.com bred.fr orangebank.fr palatine.fr`,
   spainAndPortugal: `
     santander.com bancosantander.es openbank.es openbank.com bbva.com bbva.es caixabank.es
     caixabank.com lacaixa.es imagin.com bancsabadell.com bancosabadell.com bankinter.com
@@ -133,7 +134,8 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     bankid.no bankid.com landsbankinn.is islandsbanki.is arionbanki.is lhv.ee luminor.ee luminor.lt
     luminor.lv citadele.lv citadele.lt sb.lt cooppank.ee danskebank.lt danskebank.lv seb.dk seb.fi
     seb.no seb.de handelsbanken.dk handelsbanken.fi banknorwegian.no banknorwegian.se
-    banknorwegian.dk banknorwegian.fi vestjyskbank.dk resursbank.se artea.lt`,
+    banknorwegian.dk banknorwegian.fi vestjyskbank.dk resursbank.se artea.lt sparnord.dk
+    nordjyskebank.dk`,
   centralAndEasternEurope: `
     mbank.pl pkobp.pl ipko.pl inteligo.pl pekao.com.pl pekao24.pl santander.pl ing.pl millennium.pl
     millenniumbank.pl bnpparibas.pl aliorbank.pl credit-agricole.pl nestbank.pl velobank.pl
@@ -149,7 +151,7 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     citibankonline.pl unicreditbanking.net unicreditbank.sk unicreditbank.si unicreditbank.ba
     unicreditbank.rs creditas.cz primabanka.sk granitbank.hu homebank.ro 24banking.ro
     raiffeisenonline.ro intesasanpaolobank.ro dskdirect.bg pochtabank.ru mkb.ru sensebank.ua
-    pumb.ua ukrsibbank.com otpbank.com.ua`,
+    pumb.ua ukrsibbank.com otpbank.com.ua citihandlowy.pl`,
   turkeyMiddleEastAndAfrica: `
     ziraatbank.com.tr isbank.com.tr garantibbva.com.tr garantibbva.com garanti.com.tr akbank.com
     yapikredi.com.tr halkbank.com.tr vakifbank.com.tr qnb.com.tr qnbfinansbank.com denizbank.com
