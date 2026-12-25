@@ -206,6 +206,7 @@ export function createSubWorkerCowIpc(deps: SubWorkerCowIpcDeps): SubWorkerCowIp
           ? rawInput["expectedDiffDigest"].trim()
           : "",
       ownerConfirmed: rawInput["ownerConfirmed"] === true,
+      ...(rawInput["mergeInspectedCommit"] === true ? { mergeInspectedCommit: true } : {}),
       ...(typeof rawInput["commitMessage"] === "string" && rawInput["commitMessage"].trim()
         ? { commitMessage: rawInput["commitMessage"].trim() }
         : {}),

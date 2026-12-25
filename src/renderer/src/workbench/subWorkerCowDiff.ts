@@ -1,6 +1,7 @@
 import type {
   BuildFixProposalView,
   CodeActRunAuditView,
+  IsolatedWorkerWorktreeView,
   SubWorkerCowSnapshot,
   SubWorkerCowWorkbenchBridge,
   SubWorkerLedgerView,
@@ -58,15 +59,195 @@ function badgeClassForCodeActRun(run: CodeActRunAuditView): string {
   return "badge critical";
 }
 
+interface SubWorkerCowPanelOps {
+  subWorkerCow: SubWorkerCowWorkbenchBridge;
+  setStatus(msg: string): void;
+  refresh(): Promise<void>;
+}
+
+const MAX_NAMES_SHOWN = 20;
+
+function listNames(names: readonly string[]): string {
+  const shown = names.slice(0, MAX_NAMES_SHOWN).join(", ");
+  const more = names.length - MAX_NAMES_SHOWN;
+  return more > 0 ? `${shown} and ${more} more` : shown;
+}
+
+function isolatedWorktreeBadge(wt: IsolatedWorkerWorktreeView): readonly [string, string] {
+  if (wt.running) return ["badge running", "STILL RUNNING"];
+  if (wt.problem) return ["badge critical", "CAN'T BE READ"];
+  return wt.hasChanges ? ["badge warn", "PENDING MERGE"] : ["badge", "NO CHANGES"];
+}
+
+/** What the owner should know before merging or discarding, one line each. */
+function isolatedWorktreeNotes(wt: IsolatedWorkerWorktreeView): string[] {
+  const notes: string[] = [];
+  if (wt.running) {
+    notes.push("The worker is still running. You can merge its changes once it has finished.");
+  }
+  if (wt.problem) notes.push(`This copy can't be read: ${wt.problem}`);
+  if (wt.onOwnBranch === false) {
+    notes.push(
+      wt.actualBranch
+        ? `The worker left its own branch and worked on "${wt.actualBranch}". A merge brings in exactly what is shown here. The branch "${wt.actualBranch}" stays in your repository either way.`
+        : "The worker left its own branch and worked without one. A merge brings in exactly what is shown here. If you do nothing, the copy is kept.",
+    );
+    if (wt.unshownCommits) {
+      notes.push(`Commits left on its own branch "${wt.branch}", not shown here: ${wt.unshownCommits}`);
+    }
+  }
+  if (wt.cutFiles && wt.cutFiles.length > 0) {
+    notes.push(
+      `Too long to show in full: ${listNames(wt.cutFiles)}. ${wt.worktreePath ? `Look at them in ${wt.worktreePath}` : "Look at them in the copy"}.`,
+    );
+  }
+  if (wt.unreadableFiles && wt.unreadableFiles.length > 0) {
+    notes.push(
+      `A merge can't carry these files, because they can't be read or are a git repository of their own: ${listNames(wt.unreadableFiles)}`,
+    );
+  }
+  if (wt.ignoredPaths && wt.ignoredPaths.length > 0) {
+    notes.push(`Ignored by git, so never merged: ${listNames(wt.ignoredPaths)}`);
+  }
+  return notes;
+}
+
+function isolatedMergeLabel(wt: IsolatedWorkerWorktreeView): string {
+  if (wt.running) return "Worker Still Running";
+  if (!wt.diffDigest) return "Can't Be Merged";
+  if (wt.truncated) return "Truncated Diff (Review Locally)";
+  if (!wt.hasChanges) return "Nothing to Merge";
+  return wt.onOwnBranch === false ? "Merge What Is Shown (PC-Only)" : "Approve & Merge (PC-Only)";
+}
+
+/** The question asked once before a copy is deleted: it names what would be lost. */
+function isolatedDiscardQuestion(wt: IsolatedWorkerWorktreeView): string {
+  const parts = ["Discard this copy for good?"];
+  if (wt.running) parts.push("Its worker is still running and will be stopped.");
+  if (wt.problem) {
+    parts.push("It can't be read, so what you would lose is not known.");
+  } else if (wt.changedFiles.length > 0) {
+    parts.push(`You will lose the changes to: ${listNames(wt.changedFiles)}.`);
+  } else if (wt.hasChanges) {
+    parts.push("You will lose its commits. They change no files.");
+  } else {
+    parts.push("It holds no changes to your project.");
+  }
+  if (wt.unshownCommits) {
+    parts.push(`Commits on "${wt.branch}" that are not shown here go too: ${wt.unshownCommits}.`);
+  }
+  if (wt.ignoredPaths && wt.ignoredPaths.length > 0) {
+    parts.push(`Files git ignores go too: ${listNames(wt.ignoredPaths)}.`);
+  }
+  if (wt.onOwnBranch === false && wt.actualBranch) {
+    parts.push(`What was committed on "${wt.actualBranch}" stays on that branch.`);
+  }
+  return parts.join(" ");
+}
+
+function renderIsolatedWorktree(
+  wt: IsolatedWorkerWorktreeView,
+  snapshot: SubWorkerCowSnapshot,
+  ops: SubWorkerCowPanelOps,
+): HTMLElement {
+  const row = el("div", "list-row stack");
+  row.dataset["isolatedMissionId"] = wt.missionId;
+  const head = el("div", "row-between");
+  head.append(
+    el("strong", undefined, `${wt.missionId} (${wt.branch} -> ${wt.baseBranch})`),
+    el("span", ...isolatedWorktreeBadge(wt)),
+  );
+  row.append(head);
+
+  const meta = el("div", "btn-row");
+  meta.append(
+    el("span", "badge mono", `Digest: ${wt.diffDigest ? `${wt.diffDigest.slice(0, 16)}…` : "none"}`),
+    el("span", "badge", `Files: ${wt.changedFiles.join(", ") || "none"}`),
+  );
+  row.append(meta);
+  for (const note of isolatedWorktreeNotes(wt)) row.append(el("div", "muted", note));
+
+  const diffPre = el("pre", "code-box");
+  diffPre.textContent = wt.unifiedDiff || wt.stat || "(no changes recorded)";
+  row.append(diffPre);
+
+  const run = async (
+    button: HTMLButtonElement,
+    action: () => Promise<{ readonly message: string }>,
+  ): Promise<void> => {
+    button.disabled = true;
+    try {
+      const res = await action();
+      ops.setStatus(res.message);
+      await ops.refresh();
+    } catch (error) {
+      ops.setStatus(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const actions = el("div", "btn-row");
+  const mergeBtn = el("button", "btn-primary", isolatedMergeLabel(wt));
+  mergeBtn.type = "button";
+  mergeBtn.dataset["isolatedMerge"] = wt.missionId;
+  mergeBtn.disabled =
+    snapshot.vaultLocked ||
+    snapshot.handsOff ||
+    wt.running === true ||
+    !wt.diffDigest ||
+    wt.truncated ||
+    !wt.hasChanges;
+  mergeBtn.addEventListener("click", () => {
+    void run(mergeBtn, () =>
+      ops.subWorkerCow.mergeIsolatedWorktree({
+        missionId: wt.missionId,
+        expectedDiffDigest: wt.diffDigest,
+        ownerConfirmed: true,
+        ...(wt.onOwnBranch === false ? { mergeInspectedCommit: true } : {}),
+      }),
+    );
+  });
+
+  const cleanupBtn = el("button", "btn-danger", "Discard Worktree");
+  cleanupBtn.type = "button";
+  cleanupBtn.dataset["isolatedCleanup"] = wt.missionId;
+  cleanupBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
+  actions.append(mergeBtn, cleanupBtn);
+
+  const confirmBox = el("div", "stack");
+  confirmBox.setAttribute("role", "group");
+  confirmBox.setAttribute("aria-label", `Discard ${wt.missionId}`);
+  const confirmBtn = el("button", "btn-danger", "Discard for Good");
+  confirmBtn.type = "button";
+  confirmBtn.dataset["isolatedCleanupConfirm"] = wt.missionId;
+  const keepBtn = el("button", undefined, "Keep It");
+  keepBtn.type = "button";
+  keepBtn.dataset["isolatedCleanupKeep"] = wt.missionId;
+  const confirmRow = el("div", "btn-row");
+  confirmRow.append(confirmBtn, keepBtn);
+  confirmBox.append(el("div", undefined, isolatedDiscardQuestion(wt)), confirmRow);
+
+  // The question takes the place of the buttons, so there is one thing to answer at a time.
+  cleanupBtn.addEventListener("click", () => {
+    actions.replaceWith(confirmBox);
+    keepBtn.focus();
+  });
+  keepBtn.addEventListener("click", () => {
+    confirmBox.replaceWith(actions);
+    cleanupBtn.focus();
+  });
+  confirmBtn.addEventListener("click", () => {
+    void run(confirmBtn, () => ops.subWorkerCow.cleanupIsolatedWorktree(wt.missionId));
+  });
+
+  row.append(actions);
+  return row;
+}
+
 export function renderWorkbenchSubWorkerCowDiffPanel(
   container: HTMLElement,
   snapshot: SubWorkerCowSnapshot,
   uiState: SubWorkerCowUiState,
-  ops: {
-    subWorkerCow: SubWorkerCowWorkbenchBridge;
-    setStatus(msg: string): void;
-    refresh(): Promise<void>;
-  },
+  ops: SubWorkerCowPanelOps,
 ): void {
   const wrap = el("div", "stack");
   wrap.id = "subworker-cow-root";
@@ -311,7 +492,7 @@ export function renderWorkbenchSubWorkerCowDiffPanel(
     el(
       "p",
       "muted",
-      "Finished or crash-recovered isolated worker branches stay separate from your base branch until you inspect the diff and explicitly approve a local PC-only merge or discard the worktree.",
+      "Each worker changes its own copy of your project. The copy stays here, also after a crash or Hands off, until you merge it or discard it. Merging works only on this PC.",
     ),
   );
   const isolatedList = el("div", "stack");
@@ -323,69 +504,7 @@ export function renderWorkbenchSubWorkerCowDiffPanel(
     );
   } else {
     for (const wt of isolatedWorktrees) {
-      const row = el("div", "list-row stack");
-      row.dataset["isolatedMissionId"] = wt.missionId;
-      const head = el("div", "row-between");
-      head.append(
-        el("strong", undefined, `${wt.missionId} (${wt.branch} -> ${wt.baseBranch})`),
-        el("span", wt.hasChanges ? "badge warn" : "badge", wt.hasChanges ? "PENDING MERGE" : "NO CHANGES"),
-      );
-      row.append(head);
-
-      const meta = el("div", "btn-row");
-      meta.append(
-        el("span", "badge mono", `Digest: ${wt.diffDigest ? `${wt.diffDigest.slice(0, 16)}…` : "none"}`),
-        el("span", "badge", `Files: ${wt.changedFiles.join(", ") || "none"}`),
-      );
-      row.append(meta);
-
-      const diffPre = el("pre", "code-box");
-      diffPre.textContent = wt.unifiedDiff || wt.stat || "(no changes recorded)";
-      row.append(diffPre);
-
-      const actions = el("div", "btn-row");
-      const mergeBtn = el(
-        "button",
-        "btn-primary",
-        wt.truncated ? "Truncated Diff (Review Locally)" : "Approve & Merge (PC-Only)",
-      );
-      mergeBtn.type = "button";
-      mergeBtn.dataset["isolatedMerge"] = wt.missionId;
-      mergeBtn.disabled =
-        snapshot.vaultLocked || snapshot.handsOff || !wt.diffDigest || wt.truncated;
-      mergeBtn.addEventListener("click", async () => {
-        mergeBtn.disabled = true;
-        try {
-          const res = await ops.subWorkerCow.mergeIsolatedWorktree({
-            missionId: wt.missionId,
-            expectedDiffDigest: wt.diffDigest,
-            ownerConfirmed: true,
-          });
-          ops.setStatus(res.message);
-          await ops.refresh();
-        } catch (error) {
-          ops.setStatus(error instanceof Error ? error.message : String(error));
-        }
-      });
-
-      const cleanupBtn = el("button", "btn-danger", "Discard Worktree");
-      cleanupBtn.type = "button";
-      cleanupBtn.dataset["isolatedCleanup"] = wt.missionId;
-      cleanupBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
-      cleanupBtn.addEventListener("click", async () => {
-        cleanupBtn.disabled = true;
-        try {
-          const res = await ops.subWorkerCow.cleanupIsolatedWorktree(wt.missionId);
-          ops.setStatus(res.message);
-          await ops.refresh();
-        } catch (error) {
-          ops.setStatus(error instanceof Error ? error.message : String(error));
-        }
-      });
-
-      actions.append(mergeBtn, cleanupBtn);
-      row.append(actions);
-      isolatedList.append(row);
+      isolatedList.append(renderIsolatedWorktree(wt, snapshot, ops));
     }
   }
   isolatedCard.append(isolatedList);
