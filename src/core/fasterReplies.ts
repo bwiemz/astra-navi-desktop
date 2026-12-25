@@ -2,7 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { aboutSize } from "./helperModels.ts";
-import type { LlamaServerCapabilities } from "./llamaServerBackend/types.ts";
+import type { LlamaServerCapabilities, UnusedDraft } from "./llamaServerBackend/types.ts";
 import {
   BRAIN_MODELS,
   MOE_WORKSTATION_MODELS,
@@ -60,6 +60,8 @@ export interface FasterRepliesFacts {
   readonly neededVramGb: number | null;
   readonly fitsCard: boolean;
   readonly totalVramBytes: number | null;
+  /** The launcher runs a helper from the folder the brains are in (`draftMayRunFrom`). */
+  readonly folderAllowed: boolean;
   /** The server on this computer knows this kind of helper. */
   readonly serverKnowsDraft: boolean;
   /** What the settings file says: left to her, switched off, or set by hand. */
@@ -69,6 +71,8 @@ export interface FasterRepliesFacts {
     readonly specType: string | null;
     readonly draftPath: string | null;
   } | null;
+  /** Why this helper was left out when her brain last started; null when nothing is known. */
+  readonly unused: UnusedDraft["why"] | null;
   /** The download that runs, also one for a brain she had before, or how this helper's failed. */
   readonly download:
     | { readonly draft: PinnedSpeculativeDraftAsset; readonly percent: number }
@@ -140,14 +144,14 @@ export function serverKnowsDraft(
   draft: Pick<PinnedSpeculativeDraftAsset, "specType">,
   caps: LlamaServerCapabilities | null,
 ): boolean {
-  if (!caps?.probed || !caps.supportsSpecType) return false;
+  if (!caps?.probed || !caps.supportsSpecType || caps.supportsSpecDraftModel === false) return false;
   switch (draft.specType) {
     case "draft-dflash":
       return caps.supportsDflash === true;
     case "draft-dflash2":
       return caps.supportsDflash2 === true || caps.supportsDflash === true;
     case "draft-mtp":
-      return caps.supportsMtp === true && caps.supportsSpecDraftModel !== false;
+      return caps.supportsMtp === true;
     default:
       return false;
   }
@@ -265,18 +269,26 @@ export function describeFasterReplies(facts: FasterRepliesFacts): FasterRepliesS
         : `Off: for this brain it needs ${needed}. This one has ${Math.round(facts.totalVramBytes / GIB)} GB.`,
     );
   }
+  if (!facts.folderAllowed) {
+    return off(
+      "Off: her brains are kept in a folder that is a link or on another computer, and she runs a helper model only from a plain folder on this one.",
+    );
+  }
+  // Also when its file is gone: fetched again, it would not be used either.
+  if (facts.unused === "no-help") {
+    return off(
+      "Off: too few of the words it wrote ahead were right to make her faster, so she put it aside. She tries it again after the app is restarted or the settings of her brain are changed.",
+    );
+  }
 
   if (facts.draftOnDisk) {
     if (facts.running?.draftPath && basename(facts.running.draftPath) === draft.fileName) {
       return { ...base, state: "on", detail: `On. ${WHAT_IT_DOES}` };
     }
-    return {
-      ...base,
-      state: "ready",
-      detail: facts.running
-        ? "Downloaded, but not in use: her brain started before it was here, or the graphics card had too little room. She tries again the next time her brain starts."
-        : "Downloaded. She uses it the next time her brain starts.",
-    };
+    if (facts.unused === "damaged") {
+      return off("Off: its file is damaged, so it is not used. Remove it, then download it again.");
+    }
+    return { ...base, state: "ready", detail: whyNotYet(facts) };
   }
 
   const failure = download?.failure ?? null;
@@ -292,6 +304,17 @@ export function describeFasterReplies(facts: FasterRepliesFacts): FasterRepliesS
       ...(blocked === null ? [] : [blocked]),
     ].join(" "),
   };
+}
+
+/** Why a helper that is here, whole and allowed is not in use at this moment. */
+function whyNotYet({ running, unused }: FasterRepliesFacts): string {
+  if (unused === "no-room") {
+    return "Downloaded, but not in use: the graphics card had too little free memory for it when her brain last started. She tries again the next time her brain starts.";
+  }
+  if (!running) return "Downloaded. She uses it the next time her brain starts.";
+  return unused === "processor"
+    ? "Downloaded, but not in use now: her brain runs without the graphics card. She uses it once her brain is back on the card."
+    : "Downloaded, but not in use yet: her brain started without it. She uses it the next time her brain starts.";
 }
 
 /** What stops a download now, though the owner may say yes to it later. */

@@ -440,6 +440,8 @@ export interface ManagedLlamaServerStatus {
   eagle3Enabled?: boolean;
   activeSpecType?: string;
   activeDraftModelPath?: string | null;
+  /** The draft that lay ready and is not in use since the last start, with the reason. */
+  unusedDraft?: UnusedDraft | null;
   batchSize?: number | null;
   ubatchSize?: number | null;
   cacheReuseTokens?: number | null;
@@ -456,6 +458,19 @@ export interface ManagedLlamaServerStatus {
   aotWarmupMs?: number | null;
   aotWarmupError?: string | null;
   lastError: string | null;
+}
+
+export interface UnusedDraft {
+  readonly draftPath: string;
+  /**
+   * - `no-help`: too few of its words were right. It stays off while the settings are the same.
+   * - `damaged`: it does not have the SHA-256 it should have.
+   * - `no-room`: too little of the card's memory was free.
+   * - `processor`: the model runs without the card.
+   */
+  readonly why: "no-help" | "damaged" | "no-room" | "processor";
+  /** When the file was last written, to tell it from one fetched since; null when it is gone. */
+  readonly writtenAtMs: number | null;
 }
 
 export type ManagedLlamaSpawnFn = (

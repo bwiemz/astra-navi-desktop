@@ -15,6 +15,7 @@ import {
   GIB,
   MIB,
   type Qwen3OmniThinkerTierPolicy,
+  type ResourceGovernor,
 } from "../resourceGovernor.ts";
 import {
   checkOmniInferenceModelLicense,
@@ -73,6 +74,22 @@ function recurrentStateBytesFor(
   const model = catalogModelForServer(input.modelId, input.modelPath);
   if (model) return model.attentionLayout?.recurrentStateBytes ?? 0;
   return modelBytes >= 10 * GIB ? 128 * MIB : 64 * MIB;
+}
+
+/** The card's memory a launch counts on: as configured, else what the governor knows of it. */
+export function resolveLaunchVram(
+  cfg: Pick<ManagedLlamaServerConfig, "totalVramBytes" | "freeVramBytes">,
+  governor: Pick<ResourceGovernor, "getSnapshot"> | undefined,
+): { readonly totalVramBytes: number | null; readonly freeVramBytes: number | null } {
+  const known = governor?.getSnapshot();
+  const total = known && known.totalVramBytes > 0 ? known.totalVramBytes : null;
+  const others = known
+    ? known.slots.filter((s) => s.id !== "llm").reduce((sum, s) => sum + s.vramBytes, 0)
+    : 0;
+  return {
+    totalVramBytes: cfg.totalVramBytes ?? total,
+    freeVramBytes: cfg.freeVramBytes ?? (total === null ? null : Math.max(0, total - others)),
+  };
 }
 
 /** What a draft adds to each checkpoint: its own sliding window (measured 89 MiB for the 9B pair). */
