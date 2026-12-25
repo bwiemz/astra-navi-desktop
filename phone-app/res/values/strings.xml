@@ -59,6 +59,8 @@
     <string name="unreachable_check">What you can check</string>
     <string name="unreachable_words">The PC at %1$s has to be on, with Astra running and “Use her on my phone” switched on in her Settings. At home, the phone has to be on the same Wi-Fi.</string>
     <string name="unreachable_still">Still no answer from your PC.</string>
+    <string name="page_closed_title">Her page did not open</string>
+    <string name="page_closed_line">Your PC answers, but this phone could not show her page. Closing other apps may help.</string>
     <string name="try_again">Try again</string>
     <string name="start_over">Pair again</string>
     <string name="unpair">Unpair this phone</string>
