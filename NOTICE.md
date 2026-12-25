@@ -3,7 +3,7 @@
 ## Codebase & Bundled Character License
 
 - **Core Codebase & Evaluation Suite:** Licensed under the **MIT License** ([LICENSE](LICENSE)). Open-core, local-first, and independent.
-- **Bundled Original 3D Character (`Astra Navi`):** Compiled model and textures located in [`assets/models/ai-navigator/`](assets/models/ai-navigator/LICENSE.txt), excluded from the MIT code license under an **All-Rights-Reserved Bundled-App Asset License** (unmodified redistribution permitted solely as the default bundled character inside Astra Navi Desktop; the source `.blend` rig is not part of this repository).
+- **Bundled Original 3D Character (`Astra Navi`):** Compiled model and textures located in [`assets/models/ai-navigator/`](assets/models/ai-navigator/LICENSE.txt), and still pictures rendered from it in `assets/models/ai-navigator-pictures/` under the same license file, excluded from the MIT code license under an **All-Rights-Reserved Bundled-App Asset License** (unmodified redistribution permitted solely as the default bundled character inside Astra Navi Desktop; the source `.blend` rig is not part of this repository).
 
 ## Bring-Your-Own VRM, MMD & 2D Sprite Models
 
