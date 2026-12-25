@@ -604,6 +604,18 @@ export class ConfigStore {
         ...(bwrapOk ? {} : { tier10: { ...this.current.tier10, microSandbox: false } }),
       });
     }
+    // ONE-TIME: an older version wrote a single slot whenever the managed server was switched in
+    // Settings, which offers no slot count, while an unsaved setup ran two. It goes to two once;
+    // a one written into the file later is kept.
+    const managed = this.current.inference.managedLlamaServer;
+    if (managed && managed.singleSlotChosen !== true && managed.parallelSlots === 1) {
+      await this.update({
+        inference: {
+          ...this.current.inference,
+          managedLlamaServer: { ...managed, parallelSlots: 2, singleSlotChosen: true },
+        },
+      });
+    }
     // ONE-TIME: retired Claude 4.5 model IDs in pre-existing configs upgrade once to 4.6.
     // A subsequent explicit edit by the user is preserved untouched.
     const anthropicCfg = this.current.providers.anthropic;

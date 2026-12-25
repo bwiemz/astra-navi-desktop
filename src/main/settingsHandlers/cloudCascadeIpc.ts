@@ -13,6 +13,7 @@ import type { LocalEngine } from "../../core/engine.ts";
 import { isHelperModelKey, type HelperModelKey } from "../../core/helperModels.ts";
 import {
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
+  DEFAULT_PARALLEL_SLOTS,
   LOOPBACK_LLAMA_HOST,
   type ManagedLlamaServerBackend,
   type ManagedLlamaServerStatus,
@@ -1014,6 +1015,8 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
         inference: {
           ...config.value.inference,
           managedLlamaServer: {
+            // Everything this switch does not show stays as it was saved.
+            ...prev,
             enabled,
             modelPath: prev?.modelPath ?? "",
             modelId: prev?.modelId ?? "",
@@ -1022,7 +1025,8 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
             port: prev?.port ?? 0,
             enableMtp: typeof rec["enableMtp"] === "boolean" ? rec["enableMtp"] : (prev?.enableMtp ?? false),
             cpuMoeLayers: prev?.cpuMoeLayers ?? null,
-            parallelSlots: prev?.parallelSlots ?? 1,
+            parallelSlots: prev?.parallelSlots ?? DEFAULT_PARALLEL_SLOTS,
+            singleSlotChosen: true,
           },
         },
       });

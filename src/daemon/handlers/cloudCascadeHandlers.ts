@@ -45,6 +45,7 @@ import {
   LlamaRpcTunnelManager,
 } from "../../core/llamaRpcTunnel.ts";
 import {
+  DEFAULT_PARALLEL_SLOTS,
   extractExtendedManagedLlamaConfig,
   ManagedLlamaServerBackend,
   resolveManagedLlamaAutoConfig,
@@ -379,7 +380,7 @@ export function createCloudCascadeHandlers(
               speculativeMode: cur?.speculativeMode ?? "auto",
               modelsDir: modelsDir(deps.dataPath),
               cpuMoeLayers: cur?.cpuMoeLayers ?? null,
-              parallelSlots: cur?.parallelSlots ?? 2,
+              parallelSlots: cur?.parallelSlots ?? DEFAULT_PARALLEL_SLOTS,
               ...(deps.config.value.inference.executionEngineProfile
                 ? { executionEngineProfile: deps.config.value.inference.executionEngineProfile }
                 : {}),
