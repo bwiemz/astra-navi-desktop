@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { ClusterTurnLedger } from "../clusterTurnLedger.ts";
 import {
   canClearContextPulseTaintForNextTurn,
   evaluateContextPulseTurnPolicy,
@@ -23,12 +24,14 @@ import { isQueueTaskId } from "../queueTaskId.ts";
 import { CONVERSATION_SEQUENCE_SESSION } from "../riskRules.ts";
 import { CACHEABLE_SAFE_TOOLS } from "../semanticCache.ts";
 import { staysOnThisPc } from "../theseTwo/markedPrompt.ts";
+import type { TracedCall } from "../trace.ts";
 import {
   isDeterministicReadOnlyCacheDispatch,
   type TurnHookContext,
 } from "../turnHooks.ts";
 import { splitHistoryExchanges } from "./brainHelpers.ts";
 import { tryConsumeBrainSecondThoughtHit } from "./brainExecutionEngine.ts";
+import { repeatedCallRules } from "./brainTurnSupport.ts";
 import type {
   BrainTurnRuntime,
   PhaseOutcome,
@@ -62,6 +65,12 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     brain.answerIsHis = !message.event && !isQueueTaskId(message.taskId);
   }
   brain.currentMessage = message;
+  // A follow-up of hers and an edit he cut in with go on with the turn before, where the model may
+  // start its job over: what was done in it is not done again unasked.
+  const goneOnWith =
+    message.correction || message.interruption ? brain.turnAsk?.ledger : undefined;
+  goneOnWith?.interrupted({ byUser: message.interruption === true });
+  const ledger = goneOnWith ?? new ClusterTurnLedger(deps.environment);
   // Only his words: what he heard her say as he cut in, what he pointed at and a dropped
   // file's text ride along with them, and a job "carry on" starts keeps and shows them (R19).
   // Words heard over her read-out may be her own voice: none of his (G26).
@@ -75,6 +84,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
       readUnsaved: false,
       readLocalOnly: false,
       readOutside: false,
+      ledger,
     };
     // A call cut off in an answer before belongs to that answer, not this one.
     brain.cutCall = null;
@@ -225,6 +235,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
   const turnProvenance = new Set<ProvenanceClass>();
   const turnDataKinds = new Set<string>(["prompt"]);
 
+  const heldCalls: TracedCall[] = [];
   return {
     message,
     interrupted,
@@ -273,6 +284,8 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     hookPipeline: null,
     hookCtx: null,
     routedOfferedOverride: undefined,
+    repeatedCalls: repeatedCallRules(brain, ledger, heldCalls),
+    heldCalls,
     activeLocality: null,
     marksKept: { off: false },
     keepMarksOff: () => undefined,

@@ -12,6 +12,7 @@ import type { ToolHost } from "../agentTools.ts";
 import type { AgentSpecMonitor } from "../agentSpecMonitor.ts";
 import type { CapabilityGrantStore } from "../capabilityGrants.ts";
 import type { ClockTeller } from "../clock.ts";
+import type { ClusterTurnLedger } from "../clusterTurnLedger.ts";
 import type { CoActTierSelection, PostActionHealthReport } from "../coactRouter.ts";
 import type { ConformalAbstentionDecision } from "../conformalCalibration.ts";
 import type { SemanticContextPulseAside } from "../contextPulse.ts";
@@ -41,7 +42,7 @@ import type { ModelCallPurpose } from "../modelCallGate.ts";
 import type { MoodStream } from "../moodStream.ts";
 import type { OfflineCoordinator } from "../offlineCoordinator.ts";
 import type { AudioTaintContext } from "../omniAudioInput.ts";
-import type { InferenceScope } from "../openaiBackend.ts";
+import type { InferenceScope, RepeatedCallRules } from "../openaiBackend.ts";
 import type { Abilities, PromptProfileTier } from "../persona.ts";
 import type {
   ActionPreview,
@@ -107,6 +108,8 @@ export interface BrainTurnAsk {
   readUnsaved: boolean;
   readLocalOnly: boolean;
   readOutside: boolean;
+  /** What was done for it: it goes along into every follow-up of hers and every edit of his. */
+  ledger: ClusterTurnLedger;
 }
 
 export interface BrainPendingOffer {
@@ -529,6 +532,10 @@ export interface TurnRunContext {
   hookPipeline: TurnHookPipeline | null;
   hookCtx: TurnHookContext | null;
   routedOfferedOverride: string[] | undefined;
+  /** Hold back what this turn did before it was cut off. */
+  repeatedCalls: RepeatedCallRules & { readonly ledger: ClusterTurnLedger };
+  /** The calls held back in this segment that were made in one before: she may say they are done. */
+  readonly heldCalls: TracedCall[];
 
   // Populated in authorizeRouteAndOpenSessionPhase:
   activeLocality: InferenceLocalityView | null;

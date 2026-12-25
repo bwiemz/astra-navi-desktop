@@ -312,29 +312,7 @@ export async function executePromptStreamPhase(
       }
     },
     functions,
-    repeatedCalls: {
-      onlyLooks: (toolName) => deps.mcp?.isReadOnlyTool(toolName) === true,
-      // The rules that judge the call read this, so that no earlier yes covers it. One call
-      // runs at a time (`maxParallelFunctionCalls`).
-      askFirst: async (reason, run) => {
-        brain.callAlreadyRan = reason;
-        try {
-          return await run();
-        } finally {
-          brain.callAlreadyRan = null;
-        }
-      },
-      watchCall: () => {
-        const before = brain.tracedCalls.length;
-        return () => {
-          const calls = brain.tracedCalls.slice(before);
-          return (
-            calls.length > 0 &&
-            calls.every((call) => call.gate === "refused" || call.gate === "ask-declined")
-          );
-        };
-      },
-    },
+    repeatedCalls: ctx.repeatedCalls,
     requestWords: brain.requestOwnWords || ctx.effectiveMessageText,
     maxToolSteps: effectiveMaxToolSteps,
     maxParallelFunctionCalls: 1,
@@ -752,8 +730,12 @@ export async function verifyAndCommitReplyPhase(
         candidateText,
         preFlushVerifier,
         activeOnnxVerifier,
-        tracedCalls: [...(message.earlierCalls ?? []), ...brain.tracedCalls],
-        turnReceipts: [...ctx.earlierReceipts, ...turnReceipts],
+        tracedCalls: [...(message.earlierCalls ?? []), ...ctx.heldCalls, ...brain.tracedCalls],
+        turnReceipts: [
+          ...ctx.earlierReceipts,
+          ...buildToolReceiptsFromCalls(ctx.heldCalls, undefined, { dryRun: ctx.turnDryRun }),
+          ...turnReceipts,
+        ],
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,

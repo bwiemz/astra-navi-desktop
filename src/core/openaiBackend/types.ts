@@ -2,6 +2,7 @@ import type {
   ChatHistoryItem,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
+import type { ClusterTurnLedger } from "../clusterTurnLedger.ts";
 import type { OmniAudioTransportEnvelope, Slot0PrewarmSpec } from "../llamaServerBackend.ts";
 import type { AudioTaintContext } from "../omniAudioInput.ts";
 import type { InferenceProvider, OpenAiServerPreset } from "../../shared/openaiPresets.ts";
@@ -117,9 +118,17 @@ export type BeforeModelStepHook = (
   ctx: BeforeModelStepContext,
 ) => Promise<BeforeModelStepResult | undefined> | Promise<void> | BeforeModelStepResult | undefined;
 
+/** A call that was not made, because it had been made before in this turn. */
+export interface HeldCall {
+  readonly toolName: string;
+  readonly args: Record<string, unknown>;
+  /** What came of it then, and when; null where that is not certain, or not all of it was done. */
+  readonly made: { readonly result: string; readonly endedAt: number } | null;
+}
+
 /**
- * What the caller knows about its tools, for a session whose model can change partway through
- * a reply (a Home Cluster peer that drops out) and which then holds back calls that already ran.
+ * What the caller knows about its tools and its user, for holding back calls that already ran
+ * when a job is cut off and gone on with (see `ClusterTurnLedger`).
  */
 export interface RepeatedCallRules {
   /** True for a tool that changes nothing, going by what its own server declares about it. */
@@ -134,6 +143,16 @@ export interface RepeatedCallRules {
    * a rule, a safety check or the user stopped it before it did anything.
    */
   watchCall(): () => boolean;
+  /** Told of a call that was held back, which is a step of the reply like any other. */
+  onHeld?(call: HeldCall): void;
+  /** False where nobody is there to be asked (`askFirst`); told by default that somebody is. */
+  canAsk?(): boolean;
+  /**
+   * What was done in this turn so far, for a caller that keeps it over several prompts. Its
+   * functions already go through it (`ClusterTurnLedger.guard`); the session only tells it when
+   * another model takes over.
+   */
+  readonly ledger?: ClusterTurnLedger;
 }
 
 export interface ChatSessionPromptOptions {

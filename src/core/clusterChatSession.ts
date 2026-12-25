@@ -191,11 +191,14 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
     let completedNormally = false;
     let promptError: unknown = null;
     let currentStepStreamedText = "";
-    // One for the whole reply: what ran in any step, on either computer, is held here.
-    const turnLedger = new ClusterTurnLedger();
-    const guardedFunctions = options?.functions
-      ? turnLedger.guard(options.functions, options.repeatedCalls)
-      : undefined;
+    // One for the whole turn: what ran in any step, on either computer, is held here. A caller
+    // that spreads the turn over several prompts keeps it, and its functions go through it already.
+    const kept = options?.repeatedCalls?.ledger;
+    const turnLedger = kept ?? new ClusterTurnLedger();
+    const guardedFunctions =
+      options?.functions && !kept
+        ? turnLedger.guard(options.functions, options.repeatedCalls)
+        : options?.functions;
     const wrappedOnTextChunk = (delta: string): void => {
       if (delta) currentStepStreamedText += delta;
       options?.onTextChunk?.(delta);

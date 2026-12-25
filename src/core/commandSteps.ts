@@ -2,9 +2,11 @@ import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import {
   bareCommand,
+  clearedBy,
   commandKind,
   commonName,
   programName,
+  REMOVES,
   SYSTEM_FOLDER,
   type CommandKind,
 } from "./commandKinds.ts";
@@ -31,9 +33,32 @@ export interface CommandStep {
    * "unknown": how the line ended does not tell.
    */
   readonly needs: "nothing" | "success" | "unknown";
+  /**
+   * The files it writes, seen from the folder the line starts in, and whether that is all it does
+   * ("echo x > a.txt"): where none of them is there any more, doing it again undoes nothing.
+   */
+  readonly writes: readonly string[];
+  readonly onlyWrites: boolean;
+  /**
+   * What it clears away ("rm -rf dist"), seen the same way. One that ends in "*" stands for every
+   * folder in there that a build makes ("make clean"). A build only may do that.
+   */
+  readonly clears: readonly string[];
+  readonly surelyClears: boolean;
+  /** The line is longer than what is read of it: it may do more than what its steps say. */
+  readonly isUnread: boolean;
   /** The command as a message names it. */
   readonly shown: string;
 }
+
+/** What most steps have in common: they write no file and clear away nothing that is known. */
+export const PLAIN_STEP = {
+  writes: [],
+  onlyWrites: false,
+  clears: [],
+  surelyClears: false,
+  isUnread: false,
+} as const satisfies Partial<CommandStep>;
 
 /** What the commands of a pipeline so far hand to the next one. */
 interface Piped {
@@ -45,6 +70,24 @@ interface Piped {
 }
 
 const NOTHING_PIPED: Piped = { input: "", file: null, works: false };
+
+/**
+ * How much of one line is read: more than anyone types, and little enough that reading it holds
+ * nothing up. What is longer counts as one change, which may do any of what was not read.
+ */
+const MAX_CHARS_READ = 32_768;
+const MAX_COMMANDS_READ = 200;
+const MAX_WORDS_READ = 1_000;
+/** How much of a line too long to be read is kept to name it by. */
+const MAX_CHARS_SHOWN = 500;
+/** No system opens a longer path, so one is not worked out: where it leads is not known. */
+const MAX_PATH_CHARS = 4_096;
+
+/** What is still to be read of a line, with all the lines inside it ("bash -c '...'"). */
+interface Reading {
+  commandsLeft: number;
+  isCut: boolean;
+}
 
 /** How deep "bash -c '...'" is read. */
 const MAX_NESTED_LINES = 3;
@@ -58,9 +101,13 @@ const NO_FILE = /^(?:\/dev\/(?:null|stderr|stdout|tty)|\$null|nul)$/i;
 const THIS_FOLDER = /^(?:\$PWD|\$\{PWD\}|\$\(pwd\)|%CD%)(?=[\\/])/;
 const TEMPORARY = /^(?:\/tmp\/|\/var\/tmp\/|\$\{?TMPDIR\b|%TE?MP%)/i;
 
-function digest(text: string): string {
+/** Stands for a text wherever only its being the same one matters. */
+export function digest(text: string): string {
   return createHash("sha256").update(text).digest("base64");
 }
+
+/** Where "cd -" leads: no one can tell from the line. */
+const UNKNOWN_FOLDER = "-";
 
 /** True for a folder that does not say where it is seen from the one the line starts in. */
 export function isAbsoluteFolder(folder: string): boolean {
@@ -69,6 +116,7 @@ export function isAbsoluteFolder(folder: string): boolean {
 
 function folderIn(outer: string, inner: string): string {
   if (inner === "") return outer;
+  if (outer.length + inner.length > MAX_PATH_CHARS) return UNKNOWN_FOLDER;
   const whole = isAbsoluteFolder(inner) ? inner : posix.join(outer, inner);
   const short = posix.normalize(whole).replace(/(?<=.)\/$/, "");
   return short === "." ? "" : short;
@@ -76,7 +124,7 @@ function folderIn(outer: string, inner: string): string {
 
 /** The word that names a program, written one way however its path is. */
 function programWord(word: string): string {
-  if (!/[\\/]/.test(word)) return commonName(word);
+  if (!/[\\/]/.test(word) || word.length > MAX_PATH_CHARS) return commonName(word);
   const path = posix.normalize(word.replace(THIS_FOLDER, ".").replace(/\\/g, "/"));
   return SYSTEM_FOLDER.test(path) ? commonName(posix.basename(path)) : path;
 }
@@ -152,6 +200,7 @@ function shownFile(command: SimpleCommand): string | null {
 class LineReader {
   private readonly commands: readonly SimpleCommand[];
   private readonly depth: number;
+  private readonly reading: Reading;
   private readonly folders = new Map<Subshell | null, string>();
   /** For each command the number of its `&&`/`||` list, and which of the lists hold a `||`. */
   private readonly listOf: number[] = [];
@@ -161,9 +210,10 @@ class LineReader {
   /** Behind a plain `exit`, which ends the line without a failure. */
   private mayHaveEnded = false;
 
-  constructor(commands: readonly SimpleCommand[], depth: number) {
+  constructor(commands: readonly SimpleCommand[], depth: number, reading: Reading) {
     this.commands = commands;
     this.depth = depth;
+    this.reading = reading;
     let list = 0;
     for (const { after } of commands) {
       if (LIST_END.test(after)) list += 1;
@@ -177,15 +227,22 @@ class LineReader {
     let needs: CommandStep["needs"] = "nothing";
     let pipeline = NOTHING_PIPED;
     for (const [at, command] of this.commands.entries()) {
+      if (this.reading.commandsLeft === 0) {
+        this.reading.isCut = true;
+        break;
+      }
+      this.reading.commandsLeft -= 1;
       const isPiped = PIPE.test(command.after);
       const piped = isPiped ? pipeline : NOTHING_PIPED;
       if (!isPiped || command.conditional) needs = this.needsOf(command, at);
       const steps = this.stepsOf(command, needs, piped);
-      pipeline = {
-        file: isPiped ? null : shownFile(command),
-        input: digest([piped.input, ...steps.map((step) => step.does)].join("\n")),
-        works: piped.works || steps.some((step) => step.kind !== "look"),
-      };
+      if (PIPE.test(this.commands[at + 1]?.after ?? "")) {
+        pipeline = {
+          file: isPiped ? null : shownFile(command),
+          input: digest([piped.input, ...steps.map((step) => step.does)].join("\n")),
+          works: piped.works || steps.some((step) => step.kind !== "look"),
+        };
+      }
       for (const step of steps) all.push(step);
     }
     return all;
@@ -230,6 +287,10 @@ class LineReader {
     needs: CommandStep["needs"],
     piped: Piped,
   ): CommandStep[] {
+    if (command.words.length > MAX_WORDS_READ) {
+      this.reading.isCut = true;
+      return [];
+    }
     const folder = this.folderOf(command.subshell);
     const { settings: ownSettings, words: own } = bareCommand(
       command.words.map((word) => word.text),
@@ -251,17 +312,20 @@ class LineReader {
       const isWholeLine = this.commands.length === 1;
       const outer = (inner: CommandStep["needs"]): CommandStep["needs"] =>
         isWholeLine ? inner : inner === "nothing" ? needs : "unknown";
-      return stepsIn(script, this.depth + 1).map((step) => ({
+      const isHere = folder === "";
+      return stepsIn(script, this.depth + 1, this.reading).map((step) => ({
         ...step,
         folder: folderIn(folder, step.folder),
         file: { ...step.file, folder: folderIn(folder, step.file.folder) },
+        writes: isHere ? step.writes : step.writes.map((file) => folderIn(folder, file)),
+        clears: isHere ? step.clears : step.clears.map((cleared) => folderIn(folder, cleared)),
         needs: outer(step.needs),
       }));
     }
 
     const named = fromItsScript(program, words);
     const files = outputFiles(command);
-    const ownKind = this.kindOf(program, named, args, files, piped);
+    const ownKind = this.kindOf(program, named, settings, files, piped);
     // A look that is written to a file changes that file. What a check or a script prints on the
     // way may be kept beside the code, and is no other deed for it.
     const writes = files.length > 0 && (ownKind === "look" || !files.every(isScratchFile));
@@ -274,50 +338,97 @@ class LineReader {
     const given = inputs.filter(({ text }) => !NO_FILE.test(text));
     const fromFiles = given.map(({ op, text, body }) => `${op}${body ?? text}`).join("\n");
     const reads = inputs.length === 0 ? piped.input : fromFiles && digest(fromFiles);
-    return [
-      {
-        kind,
-        does: JSON.stringify([...settings, started, ...rest]),
-        folder,
-        file: {
-          does: JSON.stringify([...settings, posix.basename(started), ...rest]),
-          folder: inFolder,
-        },
-        input: handed === null ? reads : "",
-        needs,
-        shown: [...settings, ...words].join(" "),
+    const located = (path: string): string => folderIn(folder, path.replace(/\\/g, "/"));
+    const { paths, isCertain: surelyClears } = clearedBy(named);
+    const cleared =
+      surelyClears || kind === "again" ? paths.map((path) => located(path) || ".") : [];
+    const step: CommandStep = {
+      ...PLAIN_STEP,
+      kind,
+      does: JSON.stringify([...settings, started, ...rest]),
+      folder,
+      file: {
+        does: JSON.stringify([...settings, posix.basename(started), ...rest]),
+        folder: inFolder,
       },
-    ];
+      input: handed === null ? reads : "",
+      needs,
+      writes: files.map(located),
+      onlyWrites: ownKind === "look" && files.length > 0,
+      clears: cleared,
+      surelyClears,
+      shown: [...settings, ...words].join(" "),
+    };
+    const others = cleared.length - 1;
+    if (!REMOVES.test(program) || others < 0 || others > this.reading.commandsLeft) return [step];
+    this.reading.commandsLeft -= others;
+    // "rm -r a/dist" and "cd a && rm -rf ./dist b/out" both clear away "a/dist", however it is told.
+    return cleared.map((path) => ({
+      ...step,
+      kind: writes ? "change" : commandKind(["rm", path]),
+      does: JSON.stringify(["rm", path]),
+      folder: "",
+      file: {
+        does: JSON.stringify(["rm", posix.basename(path)]),
+        folder: folderIn("", posix.dirname(path)),
+      },
+      clears: [path],
+      shown: cleared.length > 1 ? `${first} ${path}` : step.shown,
+    }));
   }
 
   /** The kind of the command itself; `files` gets the ones it names as its output. */
   private kindOf(
     program: string,
     words: readonly string[],
-    args: readonly string[],
+    settings: readonly string[],
     files: string[],
     piped: Piped,
   ): CommandKind {
-    if (program !== "tee") return commandKind(words);
-    files.push(...args.filter((arg) => !arg.startsWith("-")));
+    if (program !== "tee") return commandKind(words, settings);
+    files.push(...words.slice(1).filter((arg) => !arg.startsWith("-")));
     // It keeps what a check or a script says; behind nothing but looks it writes a file.
     return piped.works ? "again" : "look";
   }
 }
 
-function stepsIn(line: string, depth: number): CommandStep[] {
-  const scan = scanShell(line);
-  const steps = new LineReader(scan.commands, depth).read();
-  if (!scan.unmodelled) return steps;
-  // Not understood as a whole: it is a change of its own, and may do what was recognised in it.
-  const whole = { kind: "change", folder: "", input: "", needs: "nothing" } as const;
+/** A line that is not understood, or not read, as a whole: a change of its own. */
+function asOneChange(line: string, isUnread: boolean): CommandStep {
+  const does = isUnread ? digest(line) : line;
+  return {
+    ...PLAIN_STEP,
+    kind: "change",
+    does,
+    folder: "",
+    file: { does, folder: "" },
+    input: "",
+    needs: "nothing",
+    isUnread,
+    shown: isUnread ? line.slice(0, MAX_CHARS_SHOWN) : line,
+  };
+}
+
+/** The line as a whole, and what was recognised in it, which it may do. */
+function whole(line: string, isUnread: boolean, steps: readonly CommandStep[]): CommandStep[] {
   return [
-    { ...whole, does: line, file: { does: line, folder: "" }, shown: line },
+    asOneChange(line, isUnread),
     ...steps.map((step) => ({ ...step, needs: "unknown" as const })),
   ];
 }
 
+function stepsIn(line: string, depth: number, reading: Reading): CommandStep[] {
+  const scan = scanShell(line);
+  const steps = new LineReader(scan.commands, depth, reading).read();
+  return scan.unmodelled ? whole(line, false, steps) : steps;
+}
+
 /** The commands of a command line, in the order they are written. */
-export function commandSteps(line: string): CommandStep[] {
-  return stepsIn(line.trim(), 0);
+export function commandSteps(text: string): CommandStep[] {
+  const line = text.trim();
+  const reading: Reading = {
+    commandsLeft: MAX_COMMANDS_READ,
+    isCut: line.length > MAX_CHARS_READ,
+  };
+  const steps = stepsIn(line.slice(0, MAX_CHARS_READ), 0, reading);
+  return reading.isCut ? whole(line, true, steps) : steps;
 }
