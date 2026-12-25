@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { join, posix, resolve, sep } from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { isBankPageHost } from "./bankingSites.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import { nameOnAnotherMachineSync } from "./pathIdentity.ts";
 import {
@@ -142,7 +143,8 @@ export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
     apps: [],
     urls: [...CANONICAL_BANKING_DOMAINS],
     paths: [],
-    reason: "Banking and financial sites are permanently excluded.",
+    reason:
+      "Banking and financial sites are permanently excluded. In a browser, the pages of over a thousand more banks are not looked at either.",
     locked: true,
     createdAt: "1970-01-01T00:00:00.000Z",
   },
@@ -477,21 +479,27 @@ export class ExclusionPolicy {
     return null;
   }
 
-  private matchesUrl(rawUrl: string, includeLocked = true, lostCase = false): boolean {
+  private matchesUrl(
+    rawUrl: string,
+    includeLocked = true,
+    lostCase = false,
+    isBankHost = isBankingHostname,
+  ): boolean {
     return matchesExcludedUrl(rawUrl, {
       rules: includeLocked
         ? [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]
         : this.customRules,
       urlRegExpsFor: (glob) => this.urlRegExpsFor(glob),
       matchesPath: (rawPath) => this.matchesPath(rawPath, includeLocked, lostCase),
-      includeLockedBanking: includeLocked,
+      isBankHost: includeLocked ? isBankHost : null,
     });
   }
 
-  private matchesTitle(title: string, includeLocked = true): boolean {
+  private matchesTitle(title: string, includeLocked = true, notABank = false): boolean {
     const clean = title.trim();
     if (!clean) return false;
-    if (includeLocked && (isPrivateWindowTitle(clean) || isBankingWindowTitle(clean))) return true;
+    if (includeLocked && isPrivateWindowTitle(clean)) return true;
+    if (includeLocked && !notABank && isBankingWindowTitle(clean)) return true;
     const decoded = safePercentDecode(clean).trim();
     const variants = decoded && decoded !== clean ? [clean, decoded] : [clean];
     const rules = includeLocked
@@ -518,9 +526,17 @@ export class ExclusionPolicy {
   isExcluded(target: ExclusionTarget, options: { lostCase?: boolean } = {}): boolean {
     const lostCase = options.lostCase === true;
     if (target.app !== undefined && this.matchesApp(target.app, true)) return true;
-    if (target.title !== undefined && this.matchesTitle(target.title, true)) return true;
+    if (target.title !== undefined && this.matchesTitle(target.title, true, target.notABank)) {
+      return true;
+    }
     if (target.path !== undefined && this.matchesPath(target.path, true, lostCase)) return true;
     if (target.url !== undefined && this.matchesUrl(target.url, true, lostCase)) return true;
+    if (
+      target.browserAt !== undefined &&
+      this.matchesUrl(target.browserAt, true, lostCase, isBankPageHost)
+    ) {
+      return true;
+    }
     return false;
   }
 
@@ -531,6 +547,7 @@ export class ExclusionPolicy {
     if (target.title !== undefined && this.matchesTitle(target.title, false)) return true;
     if (target.path !== undefined && this.matchesPath(target.path, false)) return true;
     if (target.url !== undefined && this.matchesUrl(target.url, false)) return true;
+    if (target.browserAt !== undefined && this.matchesUrl(target.browserAt, false)) return true;
     return false;
   }
 

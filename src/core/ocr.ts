@@ -69,6 +69,10 @@ const ESTIMATED_OCR_CUDA_VRAM_BYTES = 160 * MIB;
 const DET_MAX_SIDE = 960;
 const REC_HEIGHT = 48;
 const REC_MAX_WIDTH = 640;
+/** The same for a strip in which every letter counts: a long address is not squeezed. */
+const REC_MAX_WIDTH_CLOSE_UP = 2560;
+/** As many pixels as a whole screen has at `DET_MAX_SIDE`, twice over. */
+const DET_MAX_CLOSE_UP_PIXELS = 2 * DET_MAX_SIDE * 540;
 
 const SHORT_UI_WORDS = new Set([
   "ok",
@@ -513,6 +517,11 @@ export interface RecognizeOptions {
   background?: boolean;
   imageSize?: { width: number; height: number };
   cropTopStrip?: boolean;
+  /**
+   * For a strip of a picture in which every letter counts, as in an address: Tesseract is given it
+   * enlarged so many times, PP-OCR in full size. The boxes are told in the pixels of the strip.
+   */
+  enlarge?: number;
 }
 
 export class FastOcr {
@@ -647,7 +656,7 @@ export class FastOcr {
         if (onnx) {
           const leased = this.resourceGovernor?.onnxPool.acquire(ONNX_POOL_OCR_ID) ?? false;
           try {
-            const boxes = await this.runOnnx(onnx, input, origW, origH, options.signal);
+            const boxes = await this.runOnnx(onnx, input, origW, origH, options);
             return {
               boxes,
               text: boxesToText(boxes),
@@ -681,9 +690,16 @@ export class FastOcr {
     input: string | Buffer,
     origW: number,
     origH: number,
-    signal?: AbortSignal,
+    { signal, enlarge }: RecognizeOptions,
   ): Promise<OcrBox[]> {
-    const scale = Math.min(1, DET_MAX_SIDE / Math.max(origW, origH));
+    const closeUp = enlarge !== undefined;
+    const maxRecWidth = closeUp ? REC_MAX_WIDTH_CLOSE_UP : REC_MAX_WIDTH;
+    const scale = Math.min(
+      1,
+      closeUp
+        ? Math.sqrt(DET_MAX_CLOSE_UP_PIXELS / (origW * origH))
+        : DET_MAX_SIDE / Math.max(origW, origH),
+    );
     const detW = Math.max(32, Math.round((origW * scale) / 32) * 32);
     const detH = Math.max(32, Math.round((origH * scale) / 32) * 32);
     const sharp = await loadSharp();
@@ -731,7 +747,7 @@ export class FastOcr {
       cropH: number,
       height: number,
     ) => {
-      const recW = Math.min(REC_MAX_WIDTH, Math.max(16, Math.round((cropW / cropH) * height)));
+      const recW = Math.min(maxRecWidth, Math.max(16, Math.round((cropW / cropH) * height)));
       const { data: rgbCrop } = await sharp(sourceBuf)
         .extract({ left, top, width: cropW, height: cropH })
         .resize(recW, height, { fit: "fill" })
@@ -815,7 +831,32 @@ export class FastOcr {
       );
     };
 
+    /** The top of the picture, enlarged; the boxes are told in its own pixels. */
+    const readEnlarged = async (height: number, times: number, psm: string): Promise<OcrBox[]> => {
+      const file = join(tmpdir(), `aichan-strip-${randomBytes(6).toString("hex")}.png`);
+      tempFiles.push(file);
+      const sharp = await loadSharp();
+      const width = Math.round(origW * times);
+      const enlargedHeight = Math.round(height * times);
+      const enlarged = await sharp(input)
+        .extract({ left: 0, top: 0, width: origW, height })
+        .resize(width, enlargedHeight, { fit: "fill" })
+        .png()
+        .toBuffer();
+      await writeFile(file, enlarged, { mode: 0o600 });
+      const tsv = await runTsv(file, psm).catch(() => "");
+      return parseTsvBoxes(tsv, { width, height: enlargedHeight }).map((box) => ({
+        ...box,
+        left: Math.round(box.left / times),
+        top: Math.round(box.top / times),
+        right: Math.round(box.right / times),
+        bottom: Math.round(box.bottom / times),
+      }));
+    };
+
     try {
+      if (options.enlarge !== undefined) return await readEnlarged(origH, options.enlarge, "11");
+
       let mainFile: string;
       if (typeof input === "string") {
         mainFile = input;
@@ -834,29 +875,7 @@ export class FastOcr {
       const stripHeight = Math.min(72, Math.round(origH * 0.14));
       if (stripHeight < 12) return mainBoxes;
 
-      const stripFile = join(tmpdir(), `aichan-strip-${randomBytes(6).toString("hex")}.png`);
-      tempFiles.push(stripFile);
-      const sharp = await loadSharp();
-      const stripBuf = await sharp(input)
-        .extract({ left: 0, top: 0, width: origW, height: stripHeight })
-        .resize(origW * 2, stripHeight * 2)
-        .png()
-        .toBuffer();
-      await writeFile(stripFile, stripBuf, { mode: 0o600 });
-
-      const stripTsv = await runTsv(stripFile, "6").catch(() => "");
-      const scaledStrip = parseTsvBoxes(stripTsv, {
-        width: origW * 2,
-        height: stripHeight * 2,
-      }).map((box) => ({
-        ...box,
-        left: Math.round(box.left / 2),
-        top: Math.round(box.top / 2),
-        right: Math.round(box.right / 2),
-        bottom: Math.round(box.bottom / 2),
-      }));
-
-      return mergeMenuBarBoxes(mainBoxes, scaledStrip);
+      return mergeMenuBarBoxes(mainBoxes, await readEnlarged(stripHeight, 2, "6"));
     } finally {
       await Promise.allSettled(tempFiles.map((file) => rm(file, { force: true })));
     }

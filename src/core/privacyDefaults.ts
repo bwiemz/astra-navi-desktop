@@ -2,11 +2,11 @@
  * Canonical privacy defaults shared across `DataRoutingPolicy`, `ExclusionPolicy`,
  * `ScreenWatch`, `NoticeWatch`, `SpatialContextBinder`, `operateRules`, `multimodal`,
  * and `ruleAudit`. The lists of private apps, private-window titles and banking sites
- * (those in `bankingSites.ts`) live here only; `tests/privacyListsAgree.test.ts` fails
- * when a consumer decides differently from `isPrivateAppName`, `isPrivateWindowTitle`,
- * `isBankingWindowTitle` or `isBankingUrl`.
+ * live here only; `tests/privacyListsAgree.test.ts` fails when a consumer decides
+ * differently from `isPrivateAppName`, `isPrivateWindowTitle`, `isBankingWindowTitle`
+ * or `isBankingUrl`. Those judge text that mentions a site. Whether a browser that is at an
+ * address shows a bank is another question, with a longer list: `isBankPage` in `bankingSites.ts`.
  */
-import { BANKING_SITE_DOMAINS } from "./bankingSites.ts";
 
 /** Matched as substrings, in a program's name and in any text. */
 export const CANONICAL_PASSWORD_MANAGER_APPS: readonly string[] = [
@@ -160,51 +160,88 @@ export const CANONICAL_BANKING_WINDOW_TITLE_RE = new RegExp(
   "i",
 );
 
-/** Known banking and money sites; each covers its subdomains (`bankingSites.ts` holds the list). */
-export const CANONICAL_BANKING_DOMAINS: readonly string[] = BANKING_SITE_DOMAINS;
-
-const BANKING_DOMAIN_SET: ReadonlySet<string> = new Set(CANONICAL_BANKING_DOMAINS);
-const BANKING_DOMAIN_MAX_LABELS = Math.max(
-  ...CANONICAL_BANKING_DOMAINS.map((domain) => domain.split(".").length),
-);
+export const CANONICAL_BANKING_DOMAINS: readonly string[] = [
+  "bankofamerica.com",
+  "chase.com",
+  "wellsfargo.com",
+  "citibank.com",
+  "citi.com",
+  "capitalone.com",
+  "usbank.com",
+  "pnc.com",
+  "tdbank.com",
+  "schwab.com",
+  "fidelity.com",
+  "vanguard.com",
+  "etrade.com",
+  "paypal.com",
+  "venmo.com",
+  "wise.com",
+  "revolut.com",
+  "monzo.com",
+  "ally.com",
+  "americanexpress.com",
+  "discover.com",
+  "hsbc.com",
+  "barclays.co.uk",
+  "barclays.com",
+  "interactivebrokers.com",
+  "robinhood.com",
+  "coinbase.com",
+  "kraken.com",
+  "mint.intuit.com",
+  "turbotax.intuit.com",
+  "quickbooks.intuit.com",
+  "ledger.com",
+  "trezor.io",
+];
 
 /**
  * Strict hostname-label regex blocking banking/financial hostnames (e.g. `bank.example.com`,
  * `mail.bank.com`, `secret.bank.local`) without false-positives on unrelated domains
- * like `portal.example.org:8443` or `docs.astranavi.local`. The local savings and
- * cooperative banks of the German-speaking countries (`sparkasse-bochum.de`, `vrbank-*.de`) are
- * too many to list.
+ * like `portal.example.org:8443` or `docs.astranavi.local`.
  */
 export const CANONICAL_BANKING_HOST_LABEL_RE =
-  /(?:^|[.-])(?:e-?|net|online|internet)?(?:bank|banking)(?:[.-]|$)|(?:^|[.-])(?:creditunion|(?:kreis|stadt)?sparkasse|volksbank|vrbank|raiffeisenbank)(?:[.-]|$)/i;
+  /(?:^|[.-])(?:bank|banking|ebanking|netbank|creditunion)(?:[.-]|$)/i;
 
-/** Banks that hold no money: `food-bank.org`, `question-bank.example`, `image-bank.example`. */
-const NOT_MONEY_BANK_RE =
-  /(?:^|[.-])(?:blood|bone|clothing|data|diaper|egg|exam|eye|food|gene|idea|image|item|job|memory|milk|organ|photo|piggy|power|question|quiz|seed|sperm|test|time|tissue|tool|toy|video|word)-banks?(?=[.-]|$)/gi;
-
-/**
- * File endings that no site can have, as they are not top-level domains: `bank.ts` in a tab
- * strip or a sentence is a file.
- */
+/** File endings that no site can have, as they are not top-level domains: `bank.ts` is a file. */
 const FILE_ONLY_ENDINGS: ReadonlySet<string> = new Set(
-  `7z apk astro avif bak bash bat bib bmp bz2 c cfg cjs class cmd conf cpp css csv cts cxx dart
-  db deb dll doc docx dylib ejs env epub exe flac fs gif go gql gradle graphql gz h heic hpp htm html
-  ico ini ipynb iso jar java jpeg jpg js json json5 jsonc jsonl jsx kt kts less lock log lua m4a mdx
-  mjs mkv mp3 mp4 mts ods odp odt ogg opus otf parquet patch pdf php png ppt pptx proto ps1 psd
-  r rar rb rpm rst rtf sass scala scss sln sql sqlite sqlite3 sum svelte svg swift tar tex tgz tif
-  tiff toml ts tsv tsx ttf txt vb vue wasm wav webm webmanifest webp woff woff2 xls xlsm xlsx xml xsd
-  xz yaml yml zsh zst`.split(/\s+/),
+  `7z adoc apk asm asp aspx astro avif bak bash bat bib bin bmp bz2 c cairo cbl cfg cgi cjs class clj
+  cljs cmd cob conf cpp crdownload cs cshtml csproj css csv cts cxx dart dat db deb dll dmg dockerfile
+  doc docx dylib edn ejs elm eml env epub erl ex exe exs flac fs fsx gif go gql gradle graphql groovy
+  gz h hcl heic hpp hs htm html ico ics ini ipa ipynb iso jar java jl jpeg jpg js json json5 jsonc
+  jsonl jsp jsx key kt kts less lnk lock log lua m4a mdx mjs mkv move mp3 mp4 msg mt940 mts nim
+  numbers ods odp odt ofx ogg old onnx opus orig otf out pages parquet part pas patch pdf php pkl plist
+  png ppt pptx prisma proto ps1 psd psm1 qbo qif r rar razor rb rej resx rpm rst rtf rtfd sass scala
+  scss sln sol sql sqlite sqlite3 sum svelte svg swift swp tar tex tfvars tgz tif tiff tmp toml torrent
+  ts tsv tsx ttf txt vb vbs vcf vue vy wasm wav webm webmanifest webp woff woff2 xaml xls xlsm xlsx
+  xml xsd xz yaml yml zig zsh zst`.split(/\s+/),
 );
 
-/** `bank.py` or `banking.md`: endings that are both a kind of file and a real top-level domain. */
-const FILE_OR_SITE_NAME_RE = /^[^.]+\.(?:cc|md|mov|py|rs|sh|zip)$/;
+/**
+ * `bank.py`, `banking.md` or `bank.spec.rs`: endings that are both a kind of file and a real
+ * top-level domain.
+ */
+const FILE_OR_SITE_NAME_RE =
+  /^(?:[^.]+\.)(?:(?:bench|conf|config|d|e2e|example|fixture|min|mock|spec|stub|test|tests|unit)\.)?(?:cc|md|mov|py|rs|sh|tf|zip)$/;
+
+/**
+ * True for the name of a file, as far as a name alone tells: `host` as picked out of `text`. With a
+ * scheme or a path after it, it is an address, whatever it ends in.
+ */
+export function isFileName(host: string, text: string): boolean {
+  const clean = text.trim().toLowerCase();
+  if (/^[a-z][a-z0-9+.-]*:\/\//.test(clean)) return false;
+  if (FILE_ONLY_ENDINGS.has(host.slice(host.lastIndexOf(".") + 1))) return true;
+  return FILE_OR_SITE_NAME_RE.test(host) && clean === host;
+}
 
 /**
  * `host` without the dots at its end. In place of `replace(/(?<!\.)\.+$/, "")`, which is tried from each
  * dot of a run that does not reach the end, and so costs the square of the run: a URL's host is
  * outside text, and can hold thousands.
  */
-function trimTrailingDotsLocal(host: string): string {
+export function trimTrailingDots(host: string): string {
   let end = host.length;
   while (end > 0 && host[end - 1] === ".") end -= 1;
   return end === host.length ? host : host.slice(0, end);
@@ -270,7 +307,7 @@ const PUBLIC_NON_BANKING_SUBDOMAIN_LABELS = new Set([
   "ir",
 ]);
 
-function isPublicNonBankingSubdomainOf(host: string, bankingDomain: string): boolean {
+export function isPublicNonBankingSubdomainOf(host: string, bankingDomain: string): boolean {
   if (!host.endsWith(`.${bankingDomain}`)) return false;
   const prefix = host.slice(0, -(bankingDomain.length + 1));
   if (!prefix) return false;
@@ -288,23 +325,14 @@ function isPublicNonBankingSubdomainOf(host: string, bankingDomain: string): boo
  * there alone, with no scheme or path, may be a file (`bank.py`) rather than an address.
  */
 export function isBankingHostname(rawHost: string, text = ""): boolean {
-  const host = trimTrailingDotsLocal(rawHost.trim().toLowerCase());
-  if (!host) return false;
-  if (FILE_ONLY_ENDINGS.has(host.slice(host.lastIndexOf(".") + 1))) return false;
-  const maybeFile = FILE_OR_SITE_NAME_RE.test(host) && text.trim().toLowerCase() === host;
-  if (!maybeFile && CANONICAL_BANKING_HOST_LABEL_RE.test(host.replace(NOT_MONEY_BANK_RE, ""))) {
-    return true;
-  }
-  // Only the last few labels can be a listed name, however many a hostile host holds.
-  let start = host.length;
-  for (let labels = 0; labels < BANKING_DOMAIN_MAX_LABELS && start > 0; labels += 1) {
-    const dot = host.lastIndexOf(".", start - 2);
-    start = dot + 1;
-    const domain = host.slice(start);
-    if (BANKING_DOMAIN_SET.has(domain)) return !isPublicNonBankingSubdomainOf(host, domain);
-    if (dot < 0) break;
-  }
-  return false;
+  const host = trimTrailingDots(rawHost.trim().toLowerCase());
+  if (!host || isFileName(host, text)) return false;
+  if (CANONICAL_BANKING_HOST_LABEL_RE.test(host)) return true;
+  return CANONICAL_BANKING_DOMAINS.some((domain) => {
+    if (host === domain) return true;
+    if (!host.endsWith(`.${domain}`)) return false;
+    return !isPublicNonBankingSubdomainOf(host, domain);
+  });
 }
 
 const HEX_BYTE_STICKY_RE = /%[0-9A-Fa-f]{2}/y;
@@ -520,7 +548,7 @@ function parseHostnameCandidate(candidate: string): string | null {
     if (atIdx >= 0) {
       hostRaw = hostWithAt.slice(atIdx + 1);
     }
-    const host = trimTrailingDotsLocal(safePercentDecodeLocal(hostRaw).toLowerCase());
+    const host = trimTrailingDots(safePercentDecodeLocal(hostRaw).toLowerCase());
     return host && !/[\s/\\?#]/.test(host) ? host : null;
   } catch {
     const afterScheme = (
@@ -545,7 +573,7 @@ function parseHostnameCandidate(candidate: string): string | null {
     const hostPortMatch = hostPort.startsWith("[")
       ? /^(\[[^\]]+\])(?::\d+\.*)?$/.exec(hostPort)
       : /^([^:]+?)(?::\d+\.*)?$/.exec(hostPort);
-    const host = trimTrailingDotsLocal((hostPortMatch?.[1] ?? hostPort).toLowerCase());
+    const host = trimTrailingDots((hostPortMatch?.[1] ?? hostPort).toLowerCase());
     return host && !/[\s/\\?#]/.test(host) ? host : null;
   }
 }

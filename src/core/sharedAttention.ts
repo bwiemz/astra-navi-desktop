@@ -14,6 +14,7 @@ import {
   type SharedAttentionState,
 } from "../shared/sharedAttention.ts";
 import { computeActiveWindowDirection, type ScreenRect } from "../shared/hologramCamera.ts";
+import { isBankPage } from "./bankingSites.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import type { DesktopLayout, WindowDetail } from "./desktop.ts";
 import { writeFileDurably } from "./durableFile.ts";
@@ -27,7 +28,6 @@ import {
 import { plainText } from "./notices.ts";
 import {
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
-  isBankingUrl,
   isBankingWindowTitle,
   isPrivateAppName,
   isPrivateWindowTitle,
@@ -632,7 +632,7 @@ export class SharedAttention {
     if (input.app || input.title) {
       if (isPrivate({ app: input.app ?? "", title: input.title ?? "" }, skip)) return true;
     }
-    if (input.url && isBankingUrl(input.url)) return true;
+    if (input.url && isBankPage(input.url)) return true;
     return false;
   }
 
