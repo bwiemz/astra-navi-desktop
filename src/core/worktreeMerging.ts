@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
-import { lstat, mkdir, readdir, readlink, rm, rmdir } from "node:fs/promises";
+import { lstat, mkdir, readdir, readlink, rm, rmdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { failureOf, GIT_FILES_TIMEOUT_MS, type WorktreeGit } from "./worktreeGit.ts";
 import { lendSharedIndex } from "./worktreeIndex.ts";
@@ -72,7 +72,8 @@ async function filesUnder(root: string, folder: GitPath, out: GitPath[] = []): P
     if (out.length >= MAX_NAMED) break;
     const name = entry.name.toString("latin1");
     const path = `${folder}/${name}` as GitPath;
-    if (entry.isDirectory()) await filesUnder(root, path, out);
+    // A repository's own folder is one thing to its owner.
+    if (entry.isDirectory() && name !== ".git") await filesUnder(root, path, out);
     else out.push(path);
   }
   return out;
@@ -80,8 +81,9 @@ async function filesUnder(root: string, folder: GitPath, out: GitPath[] = []): P
 
 /**
  * The files in the owner's folder that a merge would write over although his last commit doesn't
- * have them: untracked and ignored ones, such as `.env`. `changes` are what the merge changes in
- * that commit, and everything git keeps in the folder is taken to be as committed.
+ * have them: untracked and ignored ones, such as `.env`, and all there is in the folder of a
+ * submodule, of which a commit has no more than a number. `changes` are what the merge changes
+ * in that commit, and everything git keeps in the folder is taken to be as committed.
  */
 export async function ownersFilesInTheWay(
   repoRoot: string,
@@ -100,30 +102,29 @@ export async function ownersFilesInTheWay(
     return st !== null && st.ino === found.ino && st.dev === found.dev;
   };
   const folders = new Map<string, boolean>();
-  /** Whether `folder` is one, or can be made. A file or link of the owner's there is noted. */
-  const isFree = async (folder: GitPath): Promise<boolean> => {
+  /**
+   * Whether `folder` is there and stays, so that files in it could be in the way. Where there is a
+   * file or link instead, the merge makes the folder: from nothing if it takes that away, and
+   * else that is itself in the way. What a link leads to is not touched.
+   */
+  const isFolder = async (folder: GitPath): Promise<boolean> => {
     if (folder === ".") return true;
     const known = folders.get(folder);
     if (known !== undefined) return known;
-    let free = await isFree(parentOf(folder));
-    if (free) {
+    let found = false;
+    if (await isFolder(parentOf(folder))) {
       const st = await look(repoRoot, folder);
-      if (
-        st !== null &&
-        !st.isDirectory() &&
-        !removed.has(folder) &&
-        !(await isRenamed(folder, st))
-      ) {
+      found = st?.isDirectory() === true;
+      if (st && !found && !removed.has(folder) && !(await isRenamed(folder, st))) {
         inTheWay.add(folder);
-        free = false;
       }
     }
-    folders.set(folder, free);
-    return free;
+    folders.set(folder, found);
+    return found;
   };
-  for (const { path, status, newMode } of changes) {
-    if (status !== "A") continue;
-    if (!(await isFree(parentOf(path)))) continue;
+  for (const { path, status, oldMode, newMode } of changes) {
+    if (status !== "A" && (oldMode !== GITLINK_MODE || status === "D")) continue;
+    if (!(await isFolder(parentOf(path)))) continue;
     const st = await look(repoRoot, path);
     if (st === null) continue;
     if (!st.isDirectory()) {
@@ -135,6 +136,60 @@ export async function ownersFilesInTheWay(
     }
   }
   return [...inTheWay].map(shownPath).sort();
+}
+
+/** Removes a folder in which there is nothing but empty folders, and adds them all to `taken`. */
+async function takeEmptyFolder(root: string, folder: GitPath, taken: GitPath[]): Promise<void> {
+  const place = onDisk(root, folder);
+  if (!(await look(root, folder))?.isDirectory()) throw new Error("There is something here.");
+  for (const name of await readdir(place, { encoding: "buffer" })) {
+    await takeEmptyFolder(root, `${folder}/${name.toString("latin1")}` as GitPath, taken);
+  }
+  await rmdir(place);
+  taken.push(folder);
+}
+
+/**
+ * Takes away the folders of submodules where a merge puts a file, there or in place of a folder
+ * around them. Git would delete them with all that they hold by then, without a look; here one
+ * that something came into since the last look stays. An empty file holds the place of each until
+ * git is there, so that nothing comes into it any more. Returns the folders to give back when
+ * there is no merge, and what is in the way.
+ */
+async function takeEmptyFolders(
+  repoRoot: string,
+  changes: readonly ChangedEntry[],
+): Promise<{ taken: GitPath[]; inTheWay: string[] }> {
+  const taken: GitPath[] = [];
+  const written = new Set(
+    changes
+      .filter(({ status, newMode }) => status !== "D" && newMode !== GITLINK_MODE)
+      .map(({ path }) => path),
+  );
+  const goesUnder = (path: GitPath): boolean =>
+    path !== "." && (written.has(path) || goesUnder(parentOf(path)));
+  for (const { path, oldMode } of changes) {
+    if (oldMode !== GITLINK_MODE || !goesUnder(path)) continue;
+    if ((await look(repoRoot, path)) === null) continue;
+    try {
+      await takeEmptyFolder(repoRoot, path, taken);
+      await writeFile(onDisk(repoRoot, path), "", { flag: "wx" });
+    } catch {
+      await giveBackFolders(repoRoot, taken);
+      const inTheWay = await ownersFilesInTheWay(repoRoot, changes);
+      return { taken: [], inTheWay: inTheWay.length > 0 ? inTheWay : [shownPath(path)] };
+    }
+  }
+  return { taken, inTheWay: [] };
+}
+
+async function giveBackFolders(repoRoot: string, taken: readonly GitPath[]): Promise<void> {
+  for (const path of taken.toReversed()) {
+    const place = onDisk(repoRoot, path);
+    const st = await look(repoRoot, path);
+    if (st?.isFile() && st.size === 0) await rm(place, { force: true }).catch(() => undefined);
+    await mkdir(place).catch(() => undefined);
+  }
 }
 
 export class CopyMerger {
@@ -243,6 +298,8 @@ export class CopyMerger {
         return { kind: "failed", reason };
       }
       if (now.commit !== before) continue;
+      const emptied = await takeEmptyFolders(repoRoot, made.changes);
+      if (emptied.inTheWay.length > 0) return { kind: "in_the_way", files: emptied.inTheWay };
       let failure = `Git reported no error, but "${entry.baseBranch}" did not get the changes.`;
       let said = "";
       try {
@@ -269,6 +326,7 @@ export class CopyMerger {
       }
       const after = await this.git.commitOf(repoRoot, "HEAD");
       if (after === made.commit && after !== before) return { kind: "merged", commit: after };
+      await giveBackFolders(repoRoot, emptied.taken);
       if (after !== before) continue;
       // Git's word for having refused before it wrote anything. What is there then is not git's.
       const isUntouched = /^Aborting$/m.test(said);
