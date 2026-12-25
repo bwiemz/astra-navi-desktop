@@ -38,6 +38,7 @@ import type {
   CloudCascadeHandlerDeps,
   RecallModelStatus,
 } from "./cloudCascadeHandlers.ts";
+import type { FasterRepliesController } from "./fasterReplies.ts";
 import {
   isValidOpenAiPreset,
   isValidProviderKind,
@@ -62,6 +63,7 @@ export interface CloudCascadeRpcContext {
   recallModelStatus: () => RecallModelStatus;
   allowRecallModelDownload: (options?: { wait?: boolean }) => Promise<RecallModelStatus>;
   helperModelStatus: () => HelperModelStatus[];
+  fasterReplies: Pick<FasterRepliesController, "buildRpcHandlers" | "removeWithoutBrain">;
   allowHelperModelDownload: (
     keys: readonly HelperModelKey[],
     options?: { wait?: boolean },
@@ -87,6 +89,7 @@ export function buildCloudCascadeRpcHandlers(
     allowRecallModelDownload,
     helperModelStatus,
     allowHelperModelDownload,
+    fasterReplies,
     setForcedOffline,
     runHybrid,
   } = ctx;
@@ -186,6 +189,7 @@ export function buildCloudCascadeRpcHandlers(
       if (result.removed && wasActive) {
         await applyActivatedCustomBrain(null);
       }
+      if (result.deletedFiles) await fasterReplies.removeWithoutBrain();
       const ipcServer = deps.getIpcServer();
       ipcServer?.broadcastEvent("config:changed", { keys: ["customBrain"] });
       ipcServer?.broadcastEvent("presence:changed", {});
@@ -485,6 +489,7 @@ export function buildCloudCascadeRpcHandlers(
       }
       return { models: await allowHelperModelDownload(keys) };
     },
+    ...fasterReplies.buildRpcHandlers(),
     "routing.getPolicy": () => ({
       rules: deps.getDataRoutingPolicy()?.getRules() ?? [],
     }),

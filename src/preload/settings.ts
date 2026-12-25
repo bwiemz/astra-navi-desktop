@@ -351,6 +351,10 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:allow-recall-model") as Promise<SettingsView>,
   allowHelperModel: (key: string) =>
     ipcRenderer.invoke("settings:allow-helper-model", key) as Promise<SettingsView>,
+  fasterReplies: (change) =>
+    ipcRenderer.invoke("settings:faster-replies", change) as ReturnType<
+      SettingsBridge["fasterReplies"]
+    >,
   runBootstrap: (task) =>
     ipcRenderer.invoke("settings:run-bootstrap", task) as Promise<{
       ok: boolean;

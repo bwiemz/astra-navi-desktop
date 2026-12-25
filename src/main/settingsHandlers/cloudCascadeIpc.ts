@@ -60,6 +60,8 @@ import {
 } from "../../shared/customBrainIpc.ts";
 import type {
   DiskSpaceCheckView,
+  FasterRepliesChange,
+  FasterRepliesView,
   ModelDownloadStatusView,
   OfflineSettingsView,
   SettingsView,
@@ -97,6 +99,7 @@ export interface CloudCascadeIpcDeps {
   engine: () => LocalEngine | null;
   chooseBrain: (choice: string) => void;
   allowHelperModel?: (key: HelperModelKey) => Promise<void>;
+  fasterReplies?: (change?: FasterRepliesChange) => Promise<FasterRepliesView | null>;
   allowRecallModel?: () => Promise<void>;
   visionSidecar?: () => LlamaVisionSidecar | null;
   probeFetch?: typeof fetch;
@@ -171,6 +174,21 @@ export function registerCloudCascadeIpc(deps: CloudCascadeIpcDeps): void {
         });
       }
       return settingsView();
+    },
+  );
+
+  ipcMain.handle(
+    "settings:faster-replies",
+    async (event, raw: unknown): Promise<FasterRepliesView | null> => {
+      assertSettingsWindow(event);
+      if (raw === undefined || raw === null) return (await deps.fasterReplies?.()) ?? null;
+      const change = raw as Partial<Record<keyof FasterRepliesChange, unknown>>;
+      const { id } = change;
+      if ((change.do !== "allow" && change.do !== "remove") || typeof id !== "string" || !id) {
+        throw new Error("That is not something faster replies can do.");
+      }
+      if (!deps.fasterReplies) throw new Error("She is not running yet.");
+      return deps.fasterReplies({ do: change.do, id });
     },
   );
 

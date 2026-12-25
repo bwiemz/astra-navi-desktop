@@ -1,0 +1,283 @@
+import { existsSync, statSync } from "node:fs";
+import { rm } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { aboutSize } from "./helperModels.ts";
+import type { LlamaServerCapabilities } from "./llamaServerBackend/types.ts";
+import {
+  BRAIN_MODELS,
+  MOE_WORKSTATION_MODELS,
+  PINNED_SPECULATIVE_DRAFT_ASSETS,
+  resolveSpeculativeDraftForModel,
+  ROLLING_MODEL_CATALOG,
+  type PinnedSpeculativeDraftAsset,
+} from "./models.ts";
+import { verifiedMarkerPath } from "./pinnedDigest.ts";
+
+/**
+ * "Faster replies": the small helper model (a pinned speculative draft) that belongs to a brain.
+ * It writes ahead and the brain checks every word, so what she says stays the same. This module
+ * says where that stands in plain words; `daemon/handlers/fasterReplies.ts` carries it out.
+ */
+
+/** The kinds made for one brain. The small general models other features share are not offered. */
+const OWN_DRAFT_KINDS = ["draft-dflash", "draft-dflash2", "draft-mtp"] as const;
+
+const GIB = 1024 ** 3;
+
+export type FasterRepliesState = "on" | "ready" | "offered" | "downloading" | "failed" | "off";
+
+/** What Settings and `model.faster.status` show. */
+export interface FasterRepliesStatus {
+  readonly state: FasterRepliesState;
+  /** What is so and, when her replies are not faster, why. */
+  readonly detail: string;
+  /** The helper this is about, which a yes or a removal names; null when there is none. */
+  readonly id: string | null;
+  /** Size of the download, and of the file once it is here. */
+  readonly sizeMb: number | null;
+  /** Why the download cannot start now; null when it can. */
+  readonly blocked: string | null;
+  /** Its file is on this computer. */
+  readonly onDisk: boolean;
+}
+
+/** Whether her own llama-server writes her replies, or what does. */
+export type FasterRepliesServer =
+  | "own-server"
+  | "other-provider"
+  | "built-in-engine"
+  | "no-program"
+  | "unnamed-brain"
+  | "added-brain"
+  | "no-brain-file"
+  | "stand-in";
+
+export interface FasterRepliesFacts {
+  readonly server: FasterRepliesServer;
+  readonly draft: PinnedSpeculativeDraftAsset | null;
+  readonly draftOnDisk: boolean;
+  /** The card's memory the brain and its helper need, in GiB (`draftForBrain`). */
+  readonly neededVramGb: number | null;
+  readonly fitsCard: boolean;
+  readonly totalVramBytes: number | null;
+  /** The server on this computer knows this kind of helper. */
+  readonly serverKnowsDraft: boolean;
+  /** What the settings file says: left to her, switched off, or set by hand. */
+  readonly choice: "auto" | "off" | "own";
+  /** The server as it runs now; null while it does not. */
+  readonly running: {
+    readonly specType: string | null;
+    readonly draftPath: string | null;
+  } | null;
+  readonly download: { readonly percent: number } | { readonly failure: string } | null;
+  readonly handsOff: boolean;
+  readonly offline: boolean;
+  /** Free disk space where the brains are kept, and what the download needs with some to spare. */
+  readonly disk: { readonly availableBytes: number; readonly requiredBytes: number };
+}
+
+export interface DraftForBrain {
+  readonly draft: PinnedSpeculativeDraftAsset;
+  readonly path: string;
+  readonly onDisk: boolean;
+  /** The card passes the helper's own floor; a card of 8 GB or less never does. */
+  readonly fitsCard: boolean;
+  readonly neededVramGb: number;
+}
+
+/** Whether the pinned file is here in its full size. Its digest is checked before it is run. */
+function wholeFileHere(path: string): boolean {
+  const pinned = PINNED_SPECULATIVE_DRAFT_ASSETS.find((a) => a.fileName === basename(path));
+  try {
+    return statSync(path).size === pinned?.sizeBytes;
+  } catch {
+    return false;
+  }
+}
+
+/** The helper made for the brain in `brainPath`, or null when there is none. */
+export function draftForBrain(
+  brainPath: string,
+  modelsDir: string,
+  totalVramBytes: number | null,
+  fileExists: (path: string) => boolean = wholeFileHere,
+): DraftForBrain | null {
+  const fileName = basename(brainPath);
+  const match = resolveSpeculativeDraftForModel(fileName, modelsDir, null, {
+    totalVramBytes,
+    requireOnDisk: false,
+    allowedSpecTypes: OWN_DRAFT_KINDS,
+    fileExists,
+  });
+  if (!match) return null;
+  const brainVramGb = brainModels().find((model) => model.fileName === fileName)?.vramGb ?? 0;
+  return {
+    draft: match.asset,
+    path: match.draftPath,
+    onDisk: match.onDisk,
+    fitsCard: totalVramBytes !== null && match.fitsVram,
+    neededVramGb: Math.max(
+      match.asset.minTotalVramGb,
+      Math.ceil(brainVramGb + match.asset.vramGb + 1),
+    ),
+  };
+}
+
+function brainModels(): { readonly fileName: string; readonly vramGb: number }[] {
+  return [
+    ...Object.values(BRAIN_MODELS),
+    ...Object.values(MOE_WORKSTATION_MODELS),
+    ...ROLLING_MODEL_CATALOG.map((entry) => entry.model),
+  ];
+}
+
+/** Whether the server's `--help` lists this kind of helper. */
+export function serverKnowsDraft(
+  draft: Pick<PinnedSpeculativeDraftAsset, "specType">,
+  caps: LlamaServerCapabilities | null,
+): boolean {
+  if (!caps?.probed || !caps.supportsSpecType) return false;
+  switch (draft.specType) {
+    case "draft-dflash":
+      return caps.supportsDflash === true;
+    case "draft-dflash2":
+      return caps.supportsDflash2 === true || caps.supportsDflash === true;
+    case "draft-mtp":
+      return caps.supportsMtp === true && caps.supportsSpecDraftModel !== false;
+    default:
+      return false;
+  }
+}
+
+/**
+ * The helpers in `modelsDir` whose brain is no longer on this computer. `otherBrains` are the
+ * brain files kept elsewhere (added by the owner).
+ */
+export function draftsWithoutBrain(
+  modelsDir: string,
+  otherBrains: readonly string[],
+  fileExists: (path: string) => boolean = existsSync,
+): PinnedSpeculativeDraftAsset[] {
+  const here = [
+    ...brainModels().map((model) => join(modelsDir, model.fileName)),
+    ...otherBrains.filter((path) => path !== ""),
+  ].filter(fileExists);
+  const wanted = new Set(here.map((path) => draftForBrain(path, modelsDir, null)?.draft.id));
+  return PINNED_SPECULATIVE_DRAFT_ASSETS.filter(
+    (asset) =>
+      (OWN_DRAFT_KINDS as readonly string[]).includes(asset.specType) &&
+      !wanted.has(asset.id) &&
+      fileExists(join(modelsDir, asset.fileName)),
+  );
+}
+
+/** Deletes a helper's file with what was kept beside it (its check, a part of a download). */
+export async function deleteDraftFile(path: string): Promise<void> {
+  for (const file of [path, verifiedMarkerPath(path), `${path}.part`]) {
+    await rm(file, { force: true });
+  }
+}
+
+function megabytes(bytes: number): number {
+  return Math.round(bytes / 1_000_000);
+}
+
+const WHAT_IT_DOES =
+  "A small helper model writes ahead and her brain checks every word, so her answers stay the same and come faster.";
+
+const NOT_HER_SERVER: Readonly<Record<Exclude<FasterRepliesServer, "own-server">, string>> = {
+  "other-provider": "Off: her replies come from another server, which sets its own speed.",
+  "built-in-engine":
+    "Off: her brain runs on the built-in engine, which cannot do this. It needs the llama-server engine.",
+  "no-program": "Off: this needs the llama-server program, and there is none on this computer.",
+  "unnamed-brain":
+    'Off: this works with a brain you pick by name, not with "Choose for this computer".',
+  "added-brain": "Off: a brain you added yourself runs on the built-in engine, which cannot do this.",
+  "no-brain-file": "Off: her brain is not downloaded yet.",
+  "stand-in": "Off for now: the built-in engine stands in for llama-server.",
+};
+
+export function describeFasterReplies(facts: FasterRepliesFacts): FasterRepliesStatus {
+  const { draft } = facts;
+  const base = {
+    id: draft?.id ?? null,
+    sizeMb: draft ? megabytes(draft.sizeBytes) : null,
+    blocked: null,
+    onDisk: facts.draftOnDisk,
+  };
+  const off = (detail: string): FasterRepliesStatus => ({ ...base, state: "off", detail });
+
+  if (facts.server !== "own-server") return off(NOT_HER_SERVER[facts.server]);
+  const runs = facts.running?.specType ?? "none";
+  if (facts.choice === "off") return off("Off: it is switched off in the settings file.");
+  if (facts.choice === "own") {
+    return runs === "none"
+      ? off("Off: the settings file chooses a helper by hand, and it is not in use now.")
+      : { ...base, state: "on", detail: "On, the way the settings file sets it." };
+  }
+  if (!draft) {
+    return runs.includes("draft-mtp")
+      ? {
+          ...base,
+          state: "on",
+          detail: "On: this brain writes ahead by itself, so there is nothing to download.",
+        }
+      : off("Off: there is no helper model for this brain.");
+  }
+  if (!facts.serverKnowsDraft) {
+    return off("Off: the llama-server program on this computer is too old for this.");
+  }
+  if (!facts.fitsCard) {
+    const needed = `a graphics card with at least ${facts.neededVramGb} GB of memory`;
+    return off(
+      facts.totalVramBytes === null
+        ? `Off: for this brain it needs ${needed}, and none was found.`
+        : `Off: for this brain it needs ${needed}. This one has ${Math.round(facts.totalVramBytes / GIB)} GB.`,
+    );
+  }
+
+  const size = `${aboutSize(megabytes(draft.sizeBytes))} from Hugging Face`;
+  if (facts.download && "percent" in facts.download) {
+    return {
+      ...base,
+      state: "downloading",
+      detail: `Downloading ${size}: ${facts.download.percent} % done.`,
+    };
+  }
+  if (facts.draftOnDisk) {
+    if (facts.running?.draftPath && basename(facts.running.draftPath) === draft.fileName) {
+      return { ...base, state: "on", detail: `On. ${WHAT_IT_DOES}` };
+    }
+    return {
+      ...base,
+      state: "ready",
+      detail: facts.running
+        ? "Downloaded, but not in use: her brain started before it was here, or the graphics card had too little room. She tries again the next time her brain starts."
+        : "Downloaded. She uses it the next time her brain starts.",
+    };
+  }
+
+  const failure = facts.download && "failure" in facts.download ? facts.download.failure : null;
+  const blocked = whyNotNow(facts);
+  return {
+    ...base,
+    state: failure === null ? "offered" : "failed",
+    blocked,
+    detail: [
+      failure === null
+        ? `${WHAT_IT_DOES} It needs a one-time download of ${size}. Nothing is fetched until you say yes.`
+        : `The download did not finish: ${failure}`,
+      ...(blocked === null ? [] : [blocked]),
+    ].join(" "),
+  };
+}
+
+/** What stops a download now, though the owner may say yes to it later. */
+function whyNotNow(facts: FasterRepliesFacts): string | null {
+  if (facts.handsOff) return "Hands-Off is on, so nothing is downloaded now.";
+  if (facts.offline) return "She is offline, so nothing can be downloaded now.";
+  const { availableBytes, requiredBytes } = facts.disk;
+  return availableBytes < requiredBytes
+    ? `There is too little free disk space: it needs ${aboutSize(megabytes(requiredBytes))}, and ${aboutSize(megabytes(availableBytes))} is free.`
+    : null;
+}

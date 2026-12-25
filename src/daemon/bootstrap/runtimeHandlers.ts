@@ -213,6 +213,7 @@ export function createDaemonRuntimeHandlers(
     getCloudProfileCard: () => daemon.getCloudProfileCard(),
     getCustomBrainManager: () => daemon.getCustomBrainManager(),
     getResourceGovernor: () => daemon.getResourceGovernor(),
+    waitForHardwareProfile: () => daemon.waitForHardwareProfile(),
     getGameWatch: () => daemon.getGameWatch(),
     getRecall: () => daemon.getRecall(),
     getMcpHub: () => daemon.getMcpHub(),

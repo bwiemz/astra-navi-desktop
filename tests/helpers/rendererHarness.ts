@@ -37,6 +37,7 @@ import type {
   Presence,
   WebcamPresenceStatus,
 } from "../../src/shared/ipc.ts";
+import type { FasterRepliesView } from "../../src/shared/settings.ts";
 import type { StageCropState } from "../../src/shared/stageCrop.ts";
 import type { WorkbenchTab } from "../../src/shared/workbench.ts";
 import {
@@ -1327,6 +1328,11 @@ async function daemonBackedDeps(
     allowHelperModel: async (key) => {
       await daemon.allowHelperModelDownload([key]);
     },
+    fasterReplies: async (change) =>
+      (await daemon.invokeRpc(
+        `model.faster.${change?.do ?? "status"}`,
+        change ? { id: change.id } : {},
+      )) as FasterRepliesView,
     encryptedStore: () => daemon.getEncryptedStore() ?? null,
     onMemoryChanged: () => {
       daemon.getBrain()?.markInstructionsDirty();

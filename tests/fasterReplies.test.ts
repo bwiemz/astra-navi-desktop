@@ -1,0 +1,447 @@
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { ConfigStore } from "../src/core/config.ts";
+import {
+  describeFasterReplies,
+  draftForBrain,
+  draftsWithoutBrain,
+  serverKnowsDraft,
+  type FasterRepliesFacts,
+} from "../src/core/fasterReplies.ts";
+import { probeLlamaServerCapabilities } from "../src/core/llamaServerBackend.ts";
+import type { ManagedLlamaServerBackend } from "../src/core/llamaServerBackend.ts";
+import type { downloadModelResumable, ResumableDownloadOptions } from "../src/core/modelBundle.ts";
+import { BRAIN_MODELS, PINNED_SPECULATIVE_DRAFT_ASSETS } from "../src/core/models.ts";
+import { verifiedMarkerPath } from "../src/core/pinnedDigest.ts";
+import {
+  createFasterReplies,
+  type FasterRepliesController,
+  type FasterRepliesDeps,
+} from "../src/daemon/handlers/fasterReplies.ts";
+import { AstraDaemon } from "../src/daemon/runtime.ts";
+
+/**
+ * "Faster replies": the small model that writes ahead for her brain is offered only where it can
+ * work, fetched only after a yes that names it, and removed with its brain. The model files are
+ * empty ones of the pinned size, and nothing here reaches the network.
+ */
+
+const GIB = 1024 ** 3;
+
+function pinned(id: string): (typeof PINNED_SPECULATIVE_DRAFT_ASSETS)[number] {
+  const asset = PINNED_SPECULATIVE_DRAFT_ASSETS.find((entry) => entry.id === id);
+  if (!asset) throw new Error(`no draft ${id}`);
+  return asset;
+}
+const DRAFT = pinned("dflash-qwen3.5-9b");
+const SMALL_DRAFT = pinned("dflash-qwen3.5-4b");
+
+const cleanups: (() => Promise<unknown>)[] = [];
+afterEach(async () => {
+  for (const clean of cleanups.splice(0).reverse()) await clean();
+});
+
+async function tempDir(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "astra-faster-"));
+  cleanups.push(() => rm(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function sized(path: string, bytes: number): Promise<void> {
+  await writeFile(path, "");
+  await truncate(path, bytes);
+}
+
+const FACTS: FasterRepliesFacts = {
+  server: "own-server",
+  draft: DRAFT,
+  draftOnDisk: false,
+  neededVramGb: 12,
+  fitsCard: true,
+  totalVramBytes: 16 * GIB,
+  serverKnowsDraft: true,
+  choice: "auto",
+  running: null,
+  download: null,
+  handsOff: false,
+  offline: false,
+  disk: { availableBytes: 50e9, requiredBytes: DRAFT.sizeBytes * 1.1 },
+};
+
+describe("what Settings says about it", () => {
+  const say = (facts: Partial<FasterRepliesFacts>): ReturnType<typeof describeFasterReplies> =>
+    describeFasterReplies({ ...FACTS, ...facts });
+
+  it("offers it with its size and says that nothing is fetched yet", () => {
+    const offered = say({});
+    expect(offered).toMatchObject({ state: "offered", id: DRAFT.id, sizeMb: 766, blocked: null });
+    expect(offered.detail).toContain("about 766 MB from Hugging Face");
+    expect(offered.detail).toContain("Nothing is fetched until you say yes.");
+  });
+
+  it("says why it is off, and offers nothing then", () => {
+    const reasons: [Partial<FasterRepliesFacts>, RegExp][] = [
+      [{ server: "no-program" }, /llama-server program/],
+      [{ server: "built-in-engine" }, /built-in engine/],
+      [{ server: "other-provider" }, /another server/],
+      [{ server: "unnamed-brain" }, /pick by name/],
+      [{ server: "no-brain-file" }, /not downloaded yet/],
+      [{ server: "stand-in" }, /stands in/],
+      [{ draft: null }, /no helper model for this brain/],
+      [{ serverKnowsDraft: false }, /too old/],
+      [{ choice: "off" }, /settings file/],
+      [{ fitsCard: false, totalVramBytes: 8 * GIB }, /at least 12 GB.*This one has 8 GB/],
+      [{ fitsCard: false, totalVramBytes: null }, /none was found/],
+    ];
+    for (const [facts, reason] of reasons) {
+      const view = say(facts);
+      expect(view.state).toBe("off");
+      expect(view.detail).toMatch(reason);
+    }
+  });
+
+  it("keeps the offer but not the button while something else stands in the way", () => {
+    expect(say({ handsOff: true })).toMatchObject({ state: "offered" });
+    expect(say({ handsOff: true }).blocked).toMatch(/Hands-Off/);
+    expect(say({ offline: true }).blocked).toMatch(/offline/);
+    expect(say({ disk: { availableBytes: 3e8, requiredBytes: 8.4e8 } }).blocked).toMatch(
+      /too little free disk space.*840 MB.*300 MB/,
+    );
+  });
+
+  it("tells a helper in use from one that is only here", () => {
+    const here = { draftOnDisk: true };
+    const inUse = { specType: "draft-dflash", draftPath: `/m/${DRAFT.fileName}` };
+    expect(say({ ...here, running: inUse }).state).toBe("on");
+    expect(say({ ...here, running: { specType: "ngram-mod", draftPath: null } })).toMatchObject({
+      state: "ready",
+      detail: expect.stringMatching(/not in use/) as string,
+    });
+    expect(say(here).detail).toMatch(/next time her brain starts/);
+    // A brain that writes ahead by itself needs none.
+    expect(say({ draft: null, running: { specType: "draft-mtp", draftPath: null } }).state).toBe("on");
+  });
+
+  it("says how a download goes, and how it failed", () => {
+    expect(say({ download: { percent: 34 } })).toMatchObject({ state: "downloading" });
+    expect(say({ download: { percent: 34 } }).detail).toContain("34 %");
+    expect(say({ download: { failure: "HTTP 503" } })).toMatchObject({
+      state: "failed",
+      detail: "The download did not finish: HTTP 503",
+    });
+  });
+});
+
+describe("the helper that belongs to a brain", () => {
+  it("needs the card its own floor names, and never fits one of 8 GB", async () => {
+    const dir = await tempDir();
+    const fits = (brain: "small" | "standard" | "large", gib: number | null): boolean | undefined =>
+      draftForBrain(BRAIN_MODELS[brain].fileName, dir, gib === null ? null : gib * GIB)?.fitsCard;
+    expect(fits("standard", 12)).toBe(true);
+    expect(fits("standard", 10)).toBe(false);
+    expect(fits("small", 10)).toBe(true);
+    expect(fits("small", 8)).toBe(false);
+    expect(fits("standard", 8)).toBe(false);
+    expect(fits("large", 16)).toBe(false);
+    // No card, or one that could not be read: not a guess in its favour.
+    expect(fits("standard", null)).toBe(false);
+    expect(draftForBrain("gemma-4-12b-it-Q4_K_M.gguf", dir, 24 * GIB)).toBeNull();
+  });
+
+  it("counts as here only in its full size", async () => {
+    const dir = await tempDir();
+    const onDisk = (): boolean | undefined =>
+      draftForBrain(BRAIN_MODELS.standard.fileName, dir, 16 * GIB)?.onDisk;
+    expect(onDisk()).toBe(false);
+    await sized(join(dir, DRAFT.fileName), DRAFT.sizeBytes - 1);
+    expect(onDisk()).toBe(false);
+    await sized(join(dir, DRAFT.fileName), DRAFT.sizeBytes);
+    expect(onDisk()).toBe(true);
+  });
+
+  it("needs a server whose --help lists its kind, not one that did not answer", async () => {
+    const caps = (help: string): ReturnType<typeof probeLlamaServerCapabilities> =>
+      probeLlamaServerCapabilities(`/bin/${help.length}`, {
+        execFileImpl: () => Promise.resolve({ stdout: help, stderr: "" }),
+      });
+    const lists = "--host H\n--spec-type none|draft-mtp|draft-dflash\n-md, --model-draft F\n";
+    expect(serverKnowsDraft(DRAFT, await caps(lists))).toBe(true);
+    expect(serverKnowsDraft(DRAFT, await caps("--host H\n--spec-type none|draft-mtp\n"))).toBe(false);
+    expect(serverKnowsDraft(DRAFT, await caps("broken"))).toBe(false);
+    expect(serverKnowsDraft(DRAFT, null)).toBe(false);
+  });
+
+  it("is left over once no brain of its kind is here, wherever that brain is kept", () => {
+    const files = new Set([
+      `/m/${DRAFT.fileName}`,
+      `/m/${SMALL_DRAFT.fileName}`,
+      `/m/${BRAIN_MODELS.small.fileName}`,
+      // A general model that other features use is never one of these.
+      "/m/Qwen3.5-0.8B-Q4_K_M.gguf",
+    ]);
+    const left = (elsewhere: string[]): string[] =>
+      draftsWithoutBrain("/m", elsewhere, (path) => files.has(path)).map((asset) => asset.id);
+    expect(left([])).toEqual([DRAFT.id]);
+    files.add("/m/custom/mine/Qwen3.5-9B-Q6_K.gguf");
+    expect(left(["/m/custom/mine/Qwen3.5-9B-Q6_K.gguf"])).toEqual([]);
+    expect(left(["/gone/Qwen3.5-9B-Q6_K.gguf"])).toEqual([DRAFT.id]);
+  });
+});
+
+interface SetUp {
+  faster: FasterRepliesController;
+  config: ConfigStore;
+  draftPath: string;
+  dir: string;
+  downloads: ResumableDownloadOptions[];
+  /** Lets the running download end: with its file in place, or with an error. */
+  end(error?: Error): Promise<void>;
+  server: { stopped: number; running: boolean; turns: number };
+  state: { offline: boolean; turn: boolean };
+}
+
+async function setUp(
+  options: { vramGib?: number | null; brainHere?: boolean; deps?: Partial<FasterRepliesDeps> } = {},
+): Promise<SetUp> {
+  const dataPath = await tempDir();
+  const dir = join(dataPath, "models");
+  await mkdir(dir, { recursive: true });
+  const brainPath = join(dir, BRAIN_MODELS.standard.fileName);
+  if (options.brainHere !== false) await writeFile(brainPath, "brain");
+  const config = new ConfigStore(join(dataPath, "config.json"));
+  await config.load();
+  await config.update({ brain: "standard" });
+  const draftPath = join(dir, DRAFT.fileName);
+  const downloads: ResumableDownloadOptions[] = [];
+  let finish: ((error?: Error) => void) | null = null;
+  const state = { offline: false, turn: false };
+  const server = { stopped: 0, running: false, turns: 0 };
+  const caps = await probeLlamaServerCapabilities("/bin/with-dflash", {
+    execFileImpl: () =>
+      Promise.resolve({ stdout: "--host H\n--spec-type draft-dflash\n", stderr: "" }),
+  });
+  const download: typeof downloadModelResumable = async (request) => {
+    downloads.push(request);
+    await new Promise<void>((resolve, reject) => {
+      finish = (error) => (error ? reject(error) : resolve());
+      request.signal?.addEventListener("abort", () =>
+        reject(new DOMException("This operation was aborted", "AbortError")),
+      );
+    });
+    await sized(request.destPath, request.expectedSizeBytes ?? 0);
+    return { path: request.destPath, bytes: request.expectedSizeBytes ?? 0, resumed: false };
+  };
+  const faster = createFasterReplies({
+    config,
+    dataPath,
+    serverChoice: () => ({ useManaged: true, binaryPath: "/bin/with-dflash", modelPath: brainPath }),
+    getServer: () =>
+      ({
+        status: () => ({
+          running: server.running,
+          activeSpecType: server.running ? "draft-dflash" : "none",
+          activeDraftModelPath: server.running ? draftPath : null,
+          activeTurns: server.turns,
+        }),
+        stop: () => {
+          server.stopped += 1;
+          server.running = false;
+          return Promise.resolve();
+        },
+      }) as unknown as ManagedLlamaServerBackend,
+    isStandInActive: () => false,
+    isTurnActive: () => state.turn,
+    isOffline: () => state.offline,
+    totalVramBytes: () =>
+      Promise.resolve(options.vramGib === null ? null : (options.vramGib ?? 16) * GIB),
+    probeCapabilities: () => Promise.resolve(caps),
+    download,
+    ...options.deps,
+  });
+  cleanups.push(() => faster.dispose());
+  const end = async (error?: Error): Promise<void> => {
+    finish?.(error);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  };
+  return { faster, config, draftPath, dir, downloads, end, server, state };
+}
+
+describe("the download, after a yes", () => {
+  it("starts only then, for the pinned file, and is used at the next start", async () => {
+    const { faster, downloads, end, draftPath } = await setUp();
+    expect(await faster.status()).toMatchObject({ state: "offered", id: DRAFT.id });
+    await faster.status();
+    expect(downloads).toEqual([]);
+
+    expect(await faster.allow(DRAFT.id)).toMatchObject({ state: "downloading", id: DRAFT.id });
+    // A second press does not start a second one.
+    await faster.allow(DRAFT.id);
+    expect(downloads).toHaveLength(1);
+    expect(downloads[0]).toMatchObject({
+      url: DRAFT.url,
+      destPath: draftPath,
+      expectedSha256: DRAFT.sha256,
+      expectedSizeBytes: DRAFT.sizeBytes,
+    });
+    expect(downloads[0]?.skipDiskCheck).toBeUndefined();
+    downloads[0]?.onProgress?.({ received: DRAFT.sizeBytes / 2, total: DRAFT.sizeBytes });
+    expect((await faster.status()).detail).toContain("50 %");
+    await end();
+    expect(await faster.status()).toMatchObject({ state: "ready", onDisk: true });
+  });
+
+  it("is refused for another helper than the one shown, and where it could not work", async () => {
+    const { faster, downloads } = await setUp();
+    await expect(faster.allow(SMALL_DRAFT.id)).rejects.toThrow(/brain has changed/);
+    for (const options of [{ vramGib: 8 }, { vramGib: null }, { brainHere: false }]) {
+      const other = await setUp(options);
+      await expect(other.faster.allow(DRAFT.id)).rejects.toThrow(/^Off: /);
+      expect(other.downloads).toEqual([]);
+    }
+    expect(downloads).toEqual([]);
+  });
+
+  it("does not start with Hands-Off on, offline or without room, and stops when they begin", async () => {
+    const { faster, config, state, downloads } = await setUp();
+    await config.update({ handsOff: true });
+    await expect(faster.allow(DRAFT.id)).rejects.toThrow(/Hands-Off/);
+    await config.update({ handsOff: false });
+    state.offline = true;
+    await expect(faster.allow(DRAFT.id)).rejects.toThrow(/offline/);
+    state.offline = false;
+    expect(downloads).toEqual([]);
+
+    await faster.allow(DRAFT.id);
+    await config.update({ handsOff: true });
+    downloads[0]?.onProgress?.({ received: 1, total: DRAFT.sizeBytes });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await faster.status()).toMatchObject({
+      state: "failed",
+      detail: expect.stringMatching(/Hands-Off was switched on/) as string,
+    });
+    await config.update({ handsOff: false });
+    // The next yes goes on from what was fetched.
+    expect((await faster.allow(DRAFT.id)).state).toBe("downloading");
+    expect(downloads[1]?.cleanupPartialOnAbort).toBeUndefined();
+  });
+
+  it("keeps nothing that does not match the pinned SHA-256", async () => {
+    const asked: string[] = [];
+    const { faster, draftPath } = await setUp({
+      deps: {
+        download: undefined,
+        fetchImpl: (input) => {
+          asked.push(input instanceof Request ? input.url : String(input));
+          return Promise.resolve(new Response("not the model", { status: 200 }));
+        },
+      },
+    });
+    const ended = await faster.allow(DRAFT.id, { wait: true });
+    expect(ended.state).toBe("failed");
+    expect(asked).toEqual([DRAFT.url]);
+    expect(existsSync(draftPath)).toBe(false);
+  });
+});
+
+describe("removing it", () => {
+  it("stops a download and deletes what it fetched", async () => {
+    const { faster, draftPath, downloads } = await setUp();
+    await faster.allow(DRAFT.id);
+    await writeFile(`${draftPath}.part`, "half");
+    expect(await faster.remove(DRAFT.id)).toMatchObject({ state: "offered", onDisk: false });
+    expect(downloads[0]?.signal?.aborted).toBe(true);
+    expect(existsSync(`${draftPath}.part`)).toBe(false);
+  });
+
+  it("puts a server that uses it to sleep first, but not in the middle of an answer", async () => {
+    const { faster, draftPath, server, state } = await setUp();
+    await sized(draftPath, DRAFT.sizeBytes);
+    await writeFile(verifiedMarkerPath(draftPath), "{}");
+    server.running = true;
+    expect((await faster.status()).state).toBe("on");
+    state.turn = true;
+    await expect(faster.remove(DRAFT.id)).rejects.toThrow(/answering right now/);
+    state.turn = false;
+    server.turns = 1;
+    await expect(faster.remove(DRAFT.id)).rejects.toThrow(/answering right now/);
+    expect(existsSync(draftPath)).toBe(true);
+    server.turns = 0;
+    expect((await faster.remove(DRAFT.id)).state).toBe("offered");
+    expect(server.stopped).toBe(1);
+    expect(existsSync(draftPath)).toBe(false);
+    expect(existsSync(verifiedMarkerPath(draftPath))).toBe(false);
+  });
+
+  it("goes with its brain, and stays while one of its kind is here", async () => {
+    const { faster, draftPath, dir } = await setUp();
+    await sized(draftPath, DRAFT.sizeBytes);
+    await sized(join(dir, SMALL_DRAFT.fileName), SMALL_DRAFT.sizeBytes);
+    await faster.removeWithoutBrain();
+    expect(existsSync(draftPath)).toBe(true);
+    expect(existsSync(join(dir, SMALL_DRAFT.fileName))).toBe(false);
+    await rm(join(dir, BRAIN_MODELS.standard.fileName));
+    await faster.removeWithoutBrain();
+    expect(existsSync(draftPath)).toBe(false);
+  });
+});
+
+describe("in the daemon", () => {
+  it("answers its RPC calls, fetches nothing by them, and deletes a helper with an added brain's files", async () => {
+    const dataPath = await tempDir();
+    const asked: string[] = [];
+    const daemon = new AstraDaemon({
+      dataDirOverride: dataPath,
+      encryptionPassphrase: "faster-replies",
+      startIpcServer: false,
+      skipBackgroundTimers: true,
+      fetchImpl: (input: string | URL | Request) => {
+        asked.push(input instanceof Request ? input.url : String(input));
+        return Promise.reject(new Error("test: no network"));
+      },
+    });
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    const status = (await daemon.invokeRpc("model.faster.status")) as { state: string };
+    expect(status.state).toBe("off");
+    await expect(daemon.invokeRpc("model.faster.allow", {})).rejects.toThrow(/needs "id"/);
+    await expect(daemon.invokeRpc("model.faster.allow", { id: DRAFT.id })).rejects.toThrow();
+    await expect(daemon.invokeRpc("model.faster.remove", { id: DRAFT.id })).rejects.toThrow();
+    expect(asked).toEqual([]);
+
+    const dir = join(dataPath, "models");
+    const mine = join(dir, "custom", "mine");
+    await mkdir(mine, { recursive: true });
+    const added = join(mine, "Qwen3.5-9B-Q6_K.gguf");
+    await writeFile(added, "brain");
+    await sized(join(dir, DRAFT.fileName), DRAFT.sizeBytes);
+    const config = daemon.getConfigStore();
+    const register = (): Promise<unknown> =>
+      config.update({
+        customBrain: {
+          activeCustomBrainId: null,
+          models: [
+            {
+              id: "mine",
+              label: "Mine",
+              kind: "huggingface-gguf",
+              localPath: added,
+              shardCount: 1,
+              sizeBytes: 5,
+              userVerifiedSha256: false,
+              addedAt: new Date(0).toISOString(),
+            },
+          ],
+        },
+      });
+    await register();
+    await daemon.invokeRpc("models.custom.remove", { id: "mine", deleteFiles: false });
+    expect(existsSync(join(dir, DRAFT.fileName))).toBe(true);
+    await register();
+    await daemon.invokeRpc("models.custom.remove", { id: "mine", deleteFiles: true });
+    expect(existsSync(added)).toBe(false);
+    expect(existsSync(join(dir, DRAFT.fileName))).toBe(false);
+  }, 60_000);
+});
