@@ -76,15 +76,17 @@ export async function toolsForTurn(
   const every = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
 
   const count = Object.keys(every).length;
-  if (count > 0 && !ahead) {
-    brain.deferredCatalog.syncFromFunctions(every, { mcpHub: deps.mcp ?? null });
-  }
   const mode = deps.config.value.deferredToolCatalog ?? "auto";
   const deferred =
     !message.event &&
     !only &&
     ((mode === "on" && count > DEFERRED_TOOL_ACTIVATION_THRESHOLD) ||
       (mode === "auto" && count >= DEFERRED_TOOL_AUTO_THRESHOLD));
+  if (count > 0 && !ahead) {
+    // The catalogue is needed in a turn that holds tools back; else whoever reads it has it.
+    brain.uncataloguedTools = deferred ? null : every;
+    if (deferred) brain.deferredCatalog.syncFromFunctions(every, { mcpHub: deps.mcp ?? null });
+  }
   const fitted = deferred
     ? brain.deferredCatalog.buildTier0Functions(every, {
         host,

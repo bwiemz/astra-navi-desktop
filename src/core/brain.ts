@@ -437,6 +437,7 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ readonly agentSpecMonitor = new AgentSpecMonitor();
   /** @internal */ readonly approvalBudget = new ApprovalBudgetCircuitBreaker();
   /** @internal */ readonly deferredCatalog = new DeferredToolCatalog();
+  /** @internal */ uncataloguedTools: ChatSessionModelFunctions | null = null;
   /** @internal */ lastEmittedBudgetTripGen = 0;
   /** @internal */ activeTurnApprovalBudgetPaused = false;
   /** @internal */ readonly evidenceStancePolicy = new EvidenceAnchoredStanceController();
@@ -1049,7 +1050,11 @@ export class Brain implements BrainTurnRuntime {
     return this.shadowIfc;
   }
 
+  /** Up to date with her last turn, whether or not that turn held tools back. */
   getDeferredToolCatalog(): DeferredToolCatalog {
+    const tools = this.uncataloguedTools;
+    this.uncataloguedTools = null;
+    if (tools) this.deferredCatalog.syncFromFunctions(tools, { mcpHub: this.deps.mcp ?? null });
     return this.deferredCatalog;
   }
 

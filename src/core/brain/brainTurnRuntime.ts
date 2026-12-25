@@ -278,6 +278,8 @@ export interface BrainTurnRuntime {
   readonly agentSpecMonitor: AgentSpecMonitor;
   readonly approvalBudget: ApprovalBudgetCircuitBreaker;
   readonly deferredCatalog: DeferredToolCatalog;
+  /** Tools of the last turn which the catalogue has not taken up: it does when it is read. */
+  uncataloguedTools: ChatSessionModelFunctions | null;
   lastEmittedBudgetTripGen: number;
   activeTurnApprovalBudgetPaused: boolean;
   readonly evidenceStancePolicy: EvidenceAnchoredStanceController;
