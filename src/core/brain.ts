@@ -183,14 +183,11 @@ import {
   type FittingToolsState,
 } from "./brain/brainPromptAssembly.ts";
 import {
-  authorizeBrainOffMachine,
   clearBrainContextTaintWithExcision,
   forgetBrainLastTurn,
   getBrainHistoryMutationVersion,
-  getBrainTaintLineageSnapshot,
   finishBrainSaves,
   holdBrainForWords,
-  issueBrainSingleTargetDeclassification,
   loadBrainHistory,
   loadBrainSavedConversationOnce,
   previewBrainConversationErasure,
@@ -204,12 +201,15 @@ import {
 import { createSkillAndWorkflowToolsHelper } from "./brain/brainSkillDispatchHelpers.ts";
 import {
   attachBrainSafetyServices,
+  authorizeBrainOffMachine,
   createBrainMoodStream,
   getBrainContextTaintState,
   getBrainGrantIssuanceContext,
   getBrainSessionPrivacyState,
+  getBrainTaintLineageSnapshot,
   getBrainTaintSnapshot,
   grantBrainCapability,
+  issueBrainSingleTargetDeclassification,
   latchBrainComingIn,
   latchBrainScreenSeen,
   latchBrainTaint,
