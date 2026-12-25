@@ -710,12 +710,16 @@ export async function verifyAndCommitReplyPhase(
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         candidateText: `${held.escalatedSentencePrefix ?? ""}${candidateText}`,
       });
+      const earlierCalls = message.earlierCalls ?? [];
       const gateOutcome = await verifyHeldStreamCandidate({
         candidateText,
         preFlushVerifier,
         activeOnnxVerifier,
-        tracedCalls: brain.tracedCalls,
-        turnReceipts,
+        tracedCalls: [...earlierCalls, ...brain.tracedCalls],
+        turnReceipts: [
+          ...buildToolReceiptsFromCalls(earlierCalls, undefined, { dryRun: ctx.turnDryRun }),
+          ...turnReceipts,
+        ],
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,

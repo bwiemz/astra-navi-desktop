@@ -386,6 +386,11 @@ export interface QueuedMessage {
   lookup?: boolean;
   /** A second attempt at something she said she had kept for him, with no `remember` behind it. */
   keep?: boolean;
+  /**
+   * What already ran for this request, before this second go at it. Her claims are held to these
+   * calls too: a message sent then is sent, and a switch that failed then has not moved.
+   */
+  earlierCalls?: readonly TracedCall[];
   /** When follow-through already identified the exact tool to call on a correction retry. */
   hintTool?: string;
   /** Bounded 1-shot recovery turn after a normal user turn produced no visible text. */

@@ -377,9 +377,11 @@ export function offersNoTools(message: QueuedMessage): boolean {
  * What a message the brain queues to follow this one (a correction, the wrap-up, an empty
  * reply's retry, a continuation) keeps of it: its task and ticket, one-off model, consent and
  * dry-run choice, and words heard over her read-out, so the follow-up offers no tools either.
+ * `ran` are the calls of the turn it follows.
  */
 export function keptForFollowUp(
   message: QueuedMessage,
+  ran: readonly TracedCall[],
 ): Pick<
   QueuedMessage,
   | "taskId"
@@ -391,8 +393,11 @@ export function keptForFollowUp(
   | "dryRun"
   | "overReadOut"
   | "showsCards"
+  | "earlierCalls"
 > {
+  const earlierCalls = [...(message.earlierCalls ?? []), ...ran];
   return {
+    ...(earlierCalls.length > 0 ? { earlierCalls } : {}),
     ...(message.taskId !== undefined ? { taskId: message.taskId } : {}),
     ...(message.ticket ? { ticket: message.ticket } : {}),
     ...(message.modelOverride ? { modelOverride: message.modelOverride } : {}),
