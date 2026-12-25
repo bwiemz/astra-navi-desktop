@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CompanionStateStore } from "../src/core/companionState.ts";
 import { ownCharsIn, ownerWordsIn, withoutNotesHolding } from "../src/core/erasureHiddenNotes.ts";
 import { eraseFromConversation, journalTurnWithout } from "../src/core/erasureLiveSurfaces.ts";
@@ -387,6 +387,83 @@ describe("a text the app keeps, cut to a length", () => {
     [`${"word ".repeat(40)}and Marten H`, NAME],
   ])("stays as it is otherwise: %s, erasing %s", (text, term) => {
     expect(without(term, text)).toBe(text);
+  });
+});
+
+describe("a name joined to other signs", () => {
+  it.each([
+    ["Martenさんは糖尿病です", "Marten"],
+    ["ได้คุยกับสมชายเมื่อวาน", "สมชาย"],
+    ["IBRAHIM called", "İbrahim"],
+    ["İBRAHİM called", "ibrahim"],
+    ["Ask ΝΙΚΟΣ", "Νίκος".normalize("NFD").replace(/\u0301/g, "")],
+    ["open C:/faces/Marten_Holt.png", NAME],
+    ["write to marten.holt@example.com", NAME],
+    ["see /people/marten-holt", NAME],
+    ["see /people/Marten%20Holt", NAME],
+    ["#MartenHolt is trending", NAME],
+    ["Marten2024.png and marten_2024.png", "2024.png"],
+  ])("is found: %s, erasing %s", (said, term) => {
+    expect(matchesWholeTerm(said, term)).toBe(true);
+    expect(erase(exchange(said), term)).toMatchObject({ said: [], count: 1 });
+  });
+
+  it.each([
+    ["Martenson called", "Marten"],
+    ["Marten Holtz called", NAME],
+    ["smarten Holt up", NAME],
+    ["a martensite sword", "Marten"],
+    ["Marten2 is a robot", "Marten"],
+    // Words this short are not one name when written as one.
+    ["always on the way", "al ways"],
+    // An inflected form is another word to her: the preview says what she looks for.
+    ["Позвони Мартену", "Мартен"],
+    // Another vowel on the last letter: another word.
+    ["ก่า", "ก"],
+  ])("is not found in another word: %s, erasing %s", (said, term) => {
+    expect(matchesWholeTerm(said, term)).toBe(false);
+    expect(erase(exchange(said), term)).toMatchObject({ said: [said], count: 0 });
+  });
+});
+
+describe("what the engine writes about an item", () => {
+  const reply = [
+    { type: "segment", segmentType: "thought", text: "Boil them.", ended: true, raw: "<thought>" },
+    { type: "segment", segmentType: "comment", text: "On it.", ended: true, startTime: "2026" },
+    { type: "functionCall", name: "get_volume", params: {}, result: '{"ok":true,"volume":null}' },
+    "Ten minutes.",
+  ];
+  const items = [
+    { type: "user", text: "How do I boil an egg?" },
+    { type: "model", response: reply },
+  ];
+  const count = (term: string): number =>
+    eraseFromConversation(items, null, compileErasureTokenMatcher([term])).count;
+
+  it("is nobody's word", () => {
+    for (const word of ["thought", "comment", "segment", "true", "null", "ok", "2026", "model"]) {
+      expect([word, count(word)]).toEqual([word, 0]);
+    }
+  });
+
+  it("does not hide what was thought, said or shown", () => {
+    for (const word of ["boil them", "on it", "ten minutes"]) {
+      expect([word, count(word)]).toEqual([word, 1]);
+    }
+  });
+});
+
+describe("a term in a very large saved text", () => {
+  it("is looked for without undoing the escapes of a text it cannot be in", () => {
+    const matcher = compileErasureTokenMatcher([NAME]);
+    const page = JSON.stringify({ page: 'He said "no" and left.\n'.repeat(40_000) });
+    const replaced = vi.spyOn(String.prototype, "replace");
+    expect(matcher.matchesSaved(page)).toBe(false);
+    expect(replaced.mock.contexts.filter((text) => String(text).length > 100_000)).toEqual([]);
+    replaced.mockRestore();
+    // The name after a line break that JSON writes as "\n", at the very end.
+    expect(matcher.matchesSaved(`${page.slice(0, -2)}\\nMarten\\nHolt"}`)).toBe(true);
+    expect(matcher.matchesSaved(`${page.slice(0, -2)}\\nMarten\\nHoltz"}`)).toBe(false);
   });
 });
 
