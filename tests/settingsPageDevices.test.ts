@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import type { HTMLButtonElement, HTMLElement, HTMLInputElement } from "happy-dom";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildPairingUri, encodeQrMatrix } from "../src/core/qrCode.ts";
-import type { SettingsBridge } from "../src/shared/settings.ts";
+import type { SettingsBridge, StationView } from "../src/shared/settings.ts";
 import {
   loopbackStationReach,
   openSettingsPage,
@@ -198,29 +198,6 @@ describe("Settings: the station for your other devices", () => {
       /^Test phone \(paired .+, (?:not seen yet|last seen .+)\) Remove$/,
     );
 
-    // The page is read again every few seconds: the keyboard stays where it was, also when
-    // the list has changed meanwhile.
-    const remove = (name: string): HTMLButtonElement =>
-      settings.button("Remove", row(settings, "devices", name));
-    remove("Test phone").focus();
-    const untouched = row(settings, "devices", "Test phone");
-    await comeBackToTheWindow(settings);
-    expect(row(settings, "devices", "Test phone")).toBe(untouched);
-    expect(settings.document.activeElement).toBe(remove("Test phone"));
-    expect((await askStation(port, "/pair", { code: "000000", name: "Nobody" })).status).not.toBe(
-      200,
-    );
-    settings.click("pair");
-    await settings.settle();
-    const next = settings.text("pair-code").replace(" ", "");
-    remove("Test phone").focus();
-    expect((await askStation(port, "/pair", { code: next, name: "Tablet" })).status).toBe(200);
-    await comeBackToTheWindow(settings);
-    expect(row(settings, "devices", "Tablet")).toBeDefined();
-    expect(settings.document.activeElement).toBe(remove("Test phone"));
-    settings.click(remove("Tablet"));
-    await settings.settle();
-
     // The firewall command is the page's own text, copied as it stands.
     settings.query<HTMLElement>("#pair-firewall-help").setAttribute("open", "");
     expect(settings.text("pair-firewall-cmd")).toContain(String(view.station.port));
@@ -254,6 +231,41 @@ describe("Settings: the station for your other devices", () => {
     expect(settings.text("pair-code")).toBe("");
     await expect(askStation(port, "/pair", { code, name: "Late phone" })).rejects.toThrow();
     expect(settings.strayErrors).toEqual([]);
+  }, 60_000);
+
+  it("leaves the keyboard on a device's button while the list is read again, and when it grows", async () => {
+    const settings = await open();
+    const { ipcMain } = await import("electron");
+    const paired = (id: string, name: string): StationView["devices"][number] => ({
+      id,
+      name,
+      pairedAt: "2026-01-05T10:00:00Z",
+      lastSeenAt: null,
+    });
+    let devices = [paired("d1", "Test phone")];
+    ipcMain.removeHandler("settings:load");
+    ipcMain.handle("settings:load", () => {
+      const view = settings.controller.settingsView();
+      return { ...view, station: { ...view.station, on: true, devices } };
+    });
+    await comeBackToTheWindow(settings);
+    const remove = (name: string): HTMLButtonElement =>
+      settings.button("Remove", row(settings, "devices", name));
+    const first = remove("Test phone");
+    first.focus();
+    await comeBackToTheWindow(settings);
+    expect(remove("Test phone")).toBe(first);
+    expect(settings.document.activeElement).toBe(first);
+
+    devices = [paired("d0", "Tablet"), ...devices];
+    await comeBackToTheWindow(settings);
+    expect(row(settings, "devices", "Tablet")).toBeDefined();
+    expect(settings.document.activeElement).toBe(remove("Test phone"));
+
+    // Its own device gone, the keyboard is not put on another one's button.
+    devices = [paired("d0", "Tablet")];
+    await comeBackToTheWindow(settings);
+    expect(settings.document.activeElement).not.toBe(remove("Tablet"));
   }, 60_000);
 
   it("asks for a pairing code only while the station is open", async () => {

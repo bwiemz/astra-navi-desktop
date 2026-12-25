@@ -1,6 +1,7 @@
 import type { QrMatrix } from "../../../core/qrCode.ts";
 import { TASK_STATE_WORDS } from "../../../shared/plainWords.ts";
 import type { PairingView, SettingsView } from "../../../shared/settings.ts";
+import { buildPanelNode, type PanelNode } from "../settingsPanels/domBuilder.ts";
 import { bridge, drawList, element, ipcErrorText, redrawFromSaved, stamp } from "./dom.ts";
 
 /** True while the name field holds something the user typed and has not saved. */
@@ -26,6 +27,22 @@ const STEPS: Readonly<Record<PairKind, readonly [string, string, string]>> = {
     "Sign in with your name and password.",
   ],
 };
+
+/** Under the second step for a browser: the app checks her certificate by itself. */
+const HER_PRINT: PanelNode = [
+  "div",
+  { id: "pair-print-box", class: "pair-print", hidden: "" },
+  [
+    ["code", { id: "pair-print" }],
+    [
+      "span",
+      { class: "why" },
+      [
+        'To see it on an iPhone, tap Show Details and view the certificate. In other browsers, tap "Not secure" beside the address. If it ends differently, close the page: something else has answered.',
+      ],
+    ],
+  ],
+];
 
 const CAPTIONS: Readonly<Record<PairKind, string>> = {
   android: "Scan this in the Astra app, or type the number.",
@@ -269,6 +286,7 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
 }
 
 export function wireDevices(onView: (fresh: SettingsView) => void): void {
+  element("pair-step-2").after(buildPanelNode(document, HER_PRINT));
   element<HTMLInputElement>("signin-name").addEventListener("input", () => {
     signInNameTouched = true;
   });

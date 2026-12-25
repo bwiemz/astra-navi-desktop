@@ -135,18 +135,12 @@
           <p id="page-intro"></p>
         </header>
 
-        <div class="notices">
+        <div id="notices" class="notices">
           <div id="page-problem" class="banner strip strip-care" role="alert" hidden>
             <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-warn" /></svg>
-            <div class="strip-words">
-              <strong>This page could not be shown as it should</strong>
-              <p id="page-problem-why" class="why"></p>
-            </div>
+            <div class="strip-words"><strong>This page could not be shown as it should</strong><p id="page-problem-why" class="why"></p></div>
             <button id="page-problem-again" type="button">Try again</button>
           </div>
-        </div>
-
-        <div id="notices" class="notices">
           <div id="encryption-recovery-banner" class="banner strip strip-care" role="alert" hidden>
             <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-lock" /></svg>
             <div class="strip-words">
@@ -599,17 +593,7 @@
               </span>
               <ol id="pair-steps" class="steps">
                 <li><span id="pair-step-1"></span></li>
-                <li>
-                  <span id="pair-step-2"></span>
-                  <div id="pair-print-box" class="pair-print" hidden>
-                    <code id="pair-print"></code>
-                    <span class="why"
-                      >To see it on an iPhone, tap Show Details and view the certificate. In other
-                      browsers, tap "Not secure" beside the address. If it ends differently, close
-                      the page: something else has answered.</span
-                    >
-                  </div>
-                </li>
+                <li><span id="pair-step-2"></span></li>
                 <li><span id="pair-step-3"></span></li>
               </ol>
               <button id="pair" type="button">Show a pairing code</button>

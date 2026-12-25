@@ -21,7 +21,7 @@ import {
 } from "./settings/dom.ts";
 import { wireDownloads } from "./settings/downloads.ts";
 import { onPerch, onSubtitles, onWebcam, showLiveStatus } from "./settings/liveStatus.ts";
-import { showNotices, wireNotices } from "./settings/notices.ts";
+import { arrangeNotices, showNotices, wireNotices } from "./settings/notices.ts";
 import { showOnboarding, wireOnboarding } from "./settings/onboarding.ts";
 import {
   buildDeveloper,
@@ -91,9 +91,11 @@ function attempt(id: ControlCenterTabId, work: () => void): void {
 function showFaults(): void {
   const fault = inSight.find((id) => faults.has(id));
   element("page-problem").hidden = fault === undefined;
-  if (fault === undefined) return;
-  const why = ipcErrorText(faults.get(fault), FAILURE_WORDS.programming.sentence);
-  element("page-problem-why").textContent = why;
+  if (fault !== undefined) {
+    const why = ipcErrorText(faults.get(fault), FAILURE_WORDS.programming.sentence);
+    element("page-problem-why").textContent = why;
+  }
+  arrangeNotices();
 }
 
 /** Puts the app's settings on every page that was opened. */
