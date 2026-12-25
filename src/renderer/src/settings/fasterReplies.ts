@@ -12,6 +12,8 @@ const LOOK_AGAIN_MS = 4000;
 let refreshTimer = 0;
 /** Only the newest answer is shown: an older one may come after it. */
 let asked = 0;
+/** What the button asks for as it is labelled now. */
+let onPress: FasterRepliesChange | null = null;
 
 function offer(view: FasterRepliesView): { label: string; do: FasterRepliesChange["do"] } | null {
   if (view.id === null) return null;
@@ -40,11 +42,7 @@ function render(view: FasterRepliesView | null): void {
   button.hidden = next === null;
   button.disabled = false;
   button.textContent = next?.label ?? "";
-  button.onclick = () => {
-    if (!next || view.id === null) return;
-    button.disabled = true;
-    ask({ do: next.do, id: view.id });
-  };
+  onPress = next && view.id !== null ? { do: next.do, id: view.id } : null;
 }
 
 function ask(change?: FasterRepliesChange): void {
@@ -64,6 +62,15 @@ function ask(change?: FasterRepliesChange): void {
       element("faster-replies-detail").textContent = ipcErrorText(error, "That did not work.");
       element<HTMLButtonElement>("faster-replies-change").disabled = false;
     });
+}
+
+export function wireFasterReplies(): void {
+  const button = element<HTMLButtonElement>("faster-replies-change");
+  button.addEventListener("click", () => {
+    if (!onPress) return;
+    button.disabled = true;
+    ask(onPress);
+  });
 }
 
 /** Asks where it stands and shows it. */

@@ -74,7 +74,7 @@ import {
   type DreamingJournalPanelHandle,
 } from "./settings/dreamingJournalPanel.ts";
 import { showSyncPairing, wireSyncPairing } from "./settings/syncPairing.ts";
-import { showFasterReplies } from "./settings/fasterReplies.ts";
+import { showFasterReplies, wireFasterReplies } from "./settings/fasterReplies.ts";
 import { showHelperModels } from "./settings/helperModels.ts";
 import { showInferenceBackend, wireInferenceBackend } from "./settings/inference.ts";
 import { showCustomBrainModels, wireCustomBrainModels } from "./settings/customBrainModels.ts";
@@ -821,6 +821,7 @@ wireConnectors(show);
 wireMemoryManager(show);
 wireSyncPairing(show, save);
 wireInferenceBackend(save);
+wireFasterReplies();
 wireCustomBrainModels(show, save);
 wireFleet(show);
 wireTraces();
