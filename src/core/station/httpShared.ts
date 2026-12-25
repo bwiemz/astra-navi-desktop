@@ -39,6 +39,17 @@ export function exceedsJsonDepth(value: unknown, limit = MAX_JSON_DEPTH, depth =
   return false;
 }
 
+/** What would help, for the device to act on: a name and password on the PC, a sign-in, and so on. */
+export type RefusalNeed =
+  | "account"
+  | "sign-in"
+  | "password"
+  | "fresh-biometric"
+  /** Another code than the one that was typed. */
+  | "code"
+  /** The watch has to ask once more. */
+  | "ask";
+
 /** A refusal with the status it is answered with. Its message is shown on the device. */
 export class Refusal extends Error {
   readonly status: number;
@@ -46,13 +57,13 @@ export class Refusal extends Error {
    * What the device has to do first, for the page to show the right thing: set an
    * account at the PC, sign in, type the password, or complete fresh biometric step-up.
    */
-  readonly need: "account" | "sign-in" | "password" | "fresh-biometric" | null;
+  readonly need: RefusalNeed | null;
   readonly extra?: Record<string, unknown>;
 
   constructor(
     status: number,
     message: string,
-    need: "account" | "sign-in" | "password" | "fresh-biometric" | null = null,
+    need: RefusalNeed | null = null,
     extra?: Record<string, unknown>,
   ) {
     super(message);

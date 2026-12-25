@@ -133,7 +133,32 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
           })
           .catch((error: unknown) => stamp(ipcErrorText(error, "Not removed"), true));
       });
-      item.append(name, remove);
+      item.append(name);
+      if (device.talksSince !== null) {
+        name.append(
+          document.createElement("br"),
+          `May talk to her since ${new Date(device.talksSince).toLocaleString([], {
+            weekday: "long",
+            hour: "2-digit",
+            minute: "2-digit",
+          })}. You allowed that on your phone.`,
+        );
+        const end = document.createElement("button");
+        end.type = "button";
+        end.className = "quiet";
+        end.textContent = "End talking";
+        end.addEventListener("click", () => {
+          void bridge
+            .endDeviceTalk(device.id)
+            .then((fresh) => {
+              onView(fresh);
+              stamp("Ended");
+            })
+            .catch((error: unknown) => stamp(ipcErrorText(error, "Not ended"), true));
+        });
+        item.append(end);
+      }
+      item.append(remove);
       return item;
     }),
   );

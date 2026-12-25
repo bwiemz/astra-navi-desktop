@@ -94,6 +94,8 @@ export interface ReachDeps {
   onStationChanged?(): void;
   /** Whoever holds a paired device asked for the sign-in password to be reset. Nothing was changed. */
   onResetAsked?(device: PairedDevice): void;
+  /** A watch may talk to her from now on; the owner said so on the phone `by`. */
+  onTalkAllowed?(watch: PairedDevice, by: PairedDevice): void;
   /** Questions about mission steps that a signed-in device may answer; see the station. */
   approvals?: StationDeps["approvals"];
   /** Single mission explicitly pinned at the PC for signed-in devices to follow and steer. */
@@ -510,6 +512,7 @@ export class Reach {
       onVoice: (samples) => this.transcribe(samples),
       onDevicesChanged: () => this.deps.onStationChanged?.(),
       onResetAsked: (device) => this.deps.onResetAsked?.(device),
+      onTalkAllowed: (watch, by) => this.deps.onTalkAllowed?.(watch, by),
       ...(this.deps.approvals ? { approvals: this.deps.approvals } : {}),
       ...(this.deps.pinnedMission ? { pinnedMission: this.deps.pinnedMission } : {}),
       ...(this.deps.missionInbox ? { missionInbox: this.deps.missionInbox } : {}),

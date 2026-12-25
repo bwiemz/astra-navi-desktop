@@ -1646,6 +1646,16 @@ dialog.sheet[open]:not(.sheet-full) {
   display: grid;
   gap: var(--s-2);
 }
+.watch-code {
+  font-size: var(--t-title);
+  letter-spacing: 0.3em;
+}
+.watch-row {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  padding: 8px 16px;
+}
 .steer {
   display: flex;
   flex-wrap: wrap;

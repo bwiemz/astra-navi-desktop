@@ -83,7 +83,7 @@ export const STATION_SCRIPT_SHEETS = String.raw`  // ----- sheets -----
 
   [
     "sheet", "ask-sheet", "camera-sheet", "stepup-sheet", "task-sheet", "handoff-sheet", "more-sheet",
-    "her-sheet", "away-sheet", "pc-sheet", "privacy-sheet", "about-sheet", "ar-overlay"
+    "her-sheet", "away-sheet", "pc-sheet", "privacy-sheet", "about-sheet", "watch-sheet", "ar-overlay"
   ].forEach(function (id) {
     var box = byId(id);
     // The browser tells of a closing later than it happens. By then the sheet may be open
@@ -124,6 +124,7 @@ export const STATION_SCRIPT_SHEETS = String.raw`  // ----- sheets -----
       asking.length > 0 || atPc ? "ask" :
       Object.keys(cameraCards).length > 0 ? "camera" :
       outOfReach ? "offline" :
+      watches && watches.waiting.length > 0 ? "watch" :
       pendingHandoff ? "handoff" :
       running ? "task" :
       appWanted() && !appHintAway && stored(APP_KEY) !== "later" ? "app" : "";
@@ -143,6 +144,8 @@ export const STATION_SCRIPT_SHEETS = String.raw`  // ----- sheets -----
       setWords(byId("task-strip-title"), running.title);
       setWords(byId("task-strip-sub"), running.words);
     }
+    if (wanted === "watch") setWords(byId("watch-strip-title"), watches.waiting[0].name + " wants to talk to her");
+    byId("watch-strip").hidden = wanted !== "watch";
     byId("ask-strip").hidden = wanted !== "ask";
     byId("camera-strip").hidden = wanted !== "camera";
     offline.hidden = wanted !== "offline";

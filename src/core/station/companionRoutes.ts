@@ -57,6 +57,8 @@ import {
   MAX_REPLY_KEPT_CHARS,
   MAX_SAY_CHARS,
   NOT_PAIRED,
+  SIGN_IN_FIRST,
+  WATCH_MAY_NOT_TALK,
   type CompanionMeshStatus,
   type CompanionRequestContext,
   type PttWaiter,
@@ -65,6 +67,8 @@ import {
   type StationEvent,
   type StoredDevice,
 } from "./types.ts";
+import type { TalkPass } from "./authAndStreams.ts";
+import type { TalkPermissions } from "./talkPermissions.ts";
 
 export interface CompanionRoutesHost {
   readonly deps: StationDeps;
@@ -73,6 +77,7 @@ export interface CompanionRoutesHost {
   readonly continuityHub: StationContinuityHub;
   getHandoffContinuity(): HandoffContinuityManager;
   readonly says: Tally;
+  readonly talk: Pick<TalkPermissions, "carries">;
   /** The messages she took, by device and by the id the device gave them. */
   readonly takenSays: Taken;
   readonly pttWaiters: PttWaiter[];
@@ -280,6 +285,8 @@ export async function handleCompanionPttRoute(
   request: IncomingMessage,
   response: ServerResponse,
   device: StoredDevice,
+  /** With only a talk permission, words are talk and never one of the quick commands. */
+  pass: TalkPass,
 ): Promise<void> {
   const now = host.now();
   if (host.says.over(device.id, now)) {
@@ -291,6 +298,8 @@ export async function handleCompanionPttRoute(
     (request.headers["content-type"] ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
   let transcript: string;
   let waitForReplyMs = 15_000;
+  /** Set by a phone that passes on what was said to a watch: whose words they are. */
+  let talkFor: unknown;
 
   if (contentType === "application/json") {
     const body = await readJsonWithLimit(request, MAX_PTT_JSON_BYTES);
@@ -298,6 +307,7 @@ export async function handleCompanionPttRoute(
     if (typeof rawWait === "number" && Number.isFinite(rawWait)) {
       waitForReplyMs = Math.max(0, Math.min(30_000, Math.trunc(rawWait)));
     }
+    talkFor = field(body, "talkFor");
     const rawText = field(body, "text");
     const rawAudio = field(body, "audioBase64");
     if (typeof rawText === "string" && rawText.trim().length > 0) {
@@ -350,9 +360,16 @@ export async function handleCompanionPttRoute(
     throw new Refusal(422, "I could not make out any words in that push-to-talk request.");
   }
   if (!host.getStoredDevices().includes(device)) throw new Refusal(401, NOT_PAIRED);
+  // It took a while to hear the words, and the permission may have been taken back meanwhile.
+  if (!pass.stillGood()) throw new Refusal(401, SIGN_IN_FIRST, "sign-in");
+  // The phone's sign-in does not stand in for the watch's permission. No 401: the phone's is good.
+  if (talkFor !== undefined && !host.talk.carries(String(talkFor))) {
+    throw new Refusal(403, WATCH_MAY_NOT_TALK, "ask");
+  }
 
   const view = publicView(device);
-  if (host.deps.onFastVoiceCommand && host.isOwnerDevice(device)) {
+  const talkOnly = pass.is === "talk" || talkFor !== undefined;
+  if (!talkOnly && host.deps.onFastVoiceCommand && host.isOwnerDevice(device)) {
     const fast = await host.deps.onFastVoiceCommand({
       transcript,
       device: view,

@@ -169,6 +169,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         renderMissionInbox(null);
         renderPinned(null);
         showHandoffBanner(null);
+        showWatches(null);
         myName = String(message.device || "");
         keep(NAME_KEY, myName);
         callsMe = String(message.calls || "").trim();
@@ -324,6 +325,9 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
       case "handoff-ready":
         showHandoffBanner(message.ticket || null);
         break;
+      case "watch-talk":
+        showWatches(message);
+        break;
       case "thread-mirror":
         mirrorSeen += 1;
         if (message.pinnedMission) renderPinned(message.pinnedMission);
@@ -363,6 +367,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
     renderMissionInbox(null);
     renderPinned(null);
     clearHandoffState();
+    showWatches(null);
     clearMeshStatus();
     clearStepUpState();
     clearTracesView();

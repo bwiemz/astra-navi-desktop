@@ -830,6 +830,7 @@ class LiveCompanionStation {
         vrmAvailable: false,
         vrmUrl: null,
         authenticatedSession: authedSession,
+        mayTalk: authedSession,
         protocolVersion: 4,
         minCompanionProtocolVersion: 1,
         capabilities: ["opus-wss-v1", "mtls-pinned", "qr-pair-mesh", "revoke-everywhere-v1"],
@@ -1642,6 +1643,8 @@ async function main(): Promise<void> {
       fingerprint: station.fingerprintHex,
       token: station.token,
       session_token: station.session,
+      // As if its owner had allowed it to talk to her.
+      talk_token: station.session,
     });
     await adb(["logcat", "-c"]);
 

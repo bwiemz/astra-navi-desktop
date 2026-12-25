@@ -61,6 +61,7 @@ function askStation(
   port: number,
   path: string,
   body: unknown,
+  headers: Record<string, string> = {},
 ): Promise<{ status: number; json: Record<string, unknown> }> {
   return new Promise((resolve, reject) => {
     const payload = JSON.stringify(body);
@@ -74,7 +75,7 @@ function askStation(
         // same); the request never leaves 127.0.0.1.
         rejectUnauthorized: false,
         agent: false,
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...headers },
       },
       (response) => {
         const chunks: Buffer[] = [];
@@ -192,6 +193,67 @@ describe("Settings: the station for your other devices", () => {
     expect(settings.text("pair-code")).toBe("");
     await expect(askStation(port, "/pair", { code, name: "Late phone" })).rejects.toThrow();
     expect(settings.strayErrors).toEqual([]);
+  }, 60_000);
+
+  it("says which watch may talk to her since when, and ends that without removing the watch", async () => {
+    const settings = await stationPage();
+    settings.setChecked("station", true);
+    await settings.until(() => settings.stamp().text === "Saved", "the station to open", 30_000);
+    const port = Number(new URL(settings.controller.settingsView().station.addresses[0] ?? "").port);
+    const bridge = settings.electron.exposed.get("aichanSettings") as SettingsBridge;
+    const pair = async (name: string): Promise<{ Authorization: string }> => {
+      const { code } = await bridge.pairDevice();
+      const { json } = await askStation(port, "/pair", { code, name });
+      return { Authorization: `Bearer ${String(json["token"])}` };
+    };
+    const watch = await pair("Test watch");
+    const phone = await pair("Test phone");
+    settings.fill("signin-name", "captain");
+    settings.fill("signin-password", "correct horse battery");
+    settings.fill("signin-again", "correct horse battery");
+    settings.click(submitButton(settings.byId("signin-form")));
+    await settings.until(() => settings.text("signin-note") !== "", "the account", 30_000);
+    await comeBackToTheWindow(settings);
+    expect(row(settings, "devices", "Test watch").textContent).not.toContain("May talk");
+
+    const signedIn = await askStation(
+      port,
+      "/sign-in",
+      { username: "captain", password: "correct horse battery" },
+      phone,
+    );
+    const asked = await askStation(port, "/api/watch/talk/ask", {}, watch);
+    const id = settings.controller.settingsView().station.devices.find(
+      ({ name }) => name === "Test watch",
+    )?.id;
+    const allowed = await askStation(
+      port,
+      "/api/watch/talk/allow",
+      { device: id, code: asked.json["code"] },
+      { ...phone, "X-Session": String(signedIn.json["session"]) },
+    );
+    expect(allowed.status).toBe(200);
+    const got = await askStation(port, "/api/watch/talk/collect", { ask: asked.json["ask"] }, watch);
+    const talk = { ...watch, "X-Session": String(got.json["session"]) };
+    // Taken, without waiting for her answer.
+    const say = { text: "hello", waitForReplyMs: 0 };
+    expect((await askStation(port, "/api/companion/ptt", say, talk)).status).toBe(202);
+
+    await comeBackToTheWindow(settings);
+    expect(settings.text(row(settings, "devices", "Test watch"))).toMatch(
+      /May talk to her since .+\. You allowed that on your phone\. End talking Remove$/,
+    );
+    expect(row(settings, "devices", "Test phone").textContent).not.toContain("May talk");
+
+    settings.failNext("settings:end-device-talk", "The station is busy.");
+    settings.click(settings.button("End talking", row(settings, "devices", "Test watch")));
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: "The station is busy.", failed: true });
+    settings.click(settings.button("End talking", row(settings, "devices", "Test watch")));
+    await settings.settle();
+    expect(settings.stamp().text).toBe("Ended");
+    expect(row(settings, "devices", "Test watch").textContent).not.toContain("May talk");
+    expect((await askStation(port, "/api/companion/ptt", say, talk)).status).toBe(401);
   }, 60_000);
 
   it("asks for a pairing code only while the station is open", async () => {

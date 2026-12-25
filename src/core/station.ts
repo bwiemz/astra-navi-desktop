@@ -99,6 +99,7 @@ import {
   openSseStream,
   requireFreshAuth,
   requireSession,
+  requireSessionOrTalk,
   writeSseStream,
   type AuthStreamsHost,
   type PairingWindow,
@@ -195,6 +196,11 @@ import {
   SAYS_PER_MINUTE,
   STATION_DEVICES_FILE,
   STATION_TLS_FILE,
+  TALK_ASKS_PER_HOUR,
+  TALK_ASKS_PER_MINUTE,
+  TALK_COLLECTS_PER_MINUTE,
+  TALK_ROUTES,
+  TALK_YESES_PER_MINUTE,
   type CameraUploadWaitResult,
   type CameraWaiter,
   type CompanionMeshStatus,
@@ -218,6 +224,8 @@ import {
   type TakeoverEntry,
   type VoiceTicketEntry,
 } from "./station/types.ts";
+import { watchTalkEvent, type TalkAllowed } from "./station/talkPermissions.ts";
+import { handleWatchTalkRoute, type WatchTalkHost } from "./station/watchTalk.ts";
 
 export const isAllowedClient = isAllowedClientImpl;
 
@@ -361,6 +369,7 @@ export class Station {
   private readonly commandCameraHost: CommandCameraHost;
   private readonly handoffHost: HandoffContinuityHost;
   private readonly authStreamsHost: AuthStreamsHost;
+  private readonly watchTalkHost: WatchTalkHost;
 
   constructor(deps: StationDeps) {
     this.deps = deps;
@@ -485,6 +494,7 @@ export class Station {
       says: this.says,
       takenSays: this.takenSays,
       pttWaiters: this.pttWaiters,
+      talk: this.account.talk,
       fallbackOfflineTurns: this.fallbackOfflineTurns,
       fallbackOfflineTurnIds: this.fallbackOfflineTurnIds,
       getLastStatus: () => this.lastStatus,
@@ -547,6 +557,21 @@ export class Station {
         this.companionState(includePrivate, isOwner, context),
       pendingQueuedApprovalCards: () => this.continuityHubInstance.pendingApprovalCards(),
       pendingCameraRequestsFor: (deviceId) => this.pendingCameraRequestsFor(deviceId),
+    };
+    this.watchTalkHost = {
+      deps: this.deps,
+      account: this.account,
+      asksAMinute: new Tally(TALK_ASKS_PER_MINUTE, MINUTE_MS),
+      asksAnHour: new Tally(TALK_ASKS_PER_HOUR, 60 * MINUTE_MS),
+      collects: new Tally(TALK_COLLECTS_PER_MINUTE, MINUTE_MS),
+      yeses: new Tally(TALK_YESES_PER_MINUTE, MINUTE_MS),
+      now: () => this.now(),
+      getStoredDevices: () => this.stored,
+      requireOwnerRole: (device) => requireOwnerRoleForHousehold(device, this.deps.household),
+    };
+    this.account.talk.onChanged = () => {
+      this.broadcastToTarget(watchTalkEvent(this.account.talk, this.stored), undefined, true);
+      this.deps.onDevicesChanged?.();
     };
     this.handoffHost = {
       deps: this.deps,
@@ -1044,6 +1069,16 @@ export class Station {
     return this.stored.map(publicView);
   }
 
+  /** The devices that may talk to her without a sign-in of their own (a watch; see talkPermissions.ts). */
+  talkAllowed(): TalkAllowed[] {
+    return this.account.talk.allowed();
+  }
+
+  /** Ends that for one device, at the PC. True when it might talk until now. */
+  endTalk(deviceId: string): boolean {
+    return this.account.talk.end(deviceId);
+  }
+
   /** Assigns optional household role, user id, or per-device certificate pin and persists it. */
   async setDeviceIdentity(
     deviceId: string,
@@ -1400,17 +1435,17 @@ export class Station {
       const isOwner = isOwnerDeviceForHousehold(device, this.deps.household);
       const hasSession = this.account.alive(device.id, sessionIn(request));
       const includePrivate = hasSession && isOwner;
-      return sendJson(
-        response,
-        200,
-        this.companionState(includePrivate, isOwner, {
+      return sendJson(response, 200, {
+        ...this.companionState(includePrivate, isOwner, {
           callerAddress: address,
           localAddress: request.socket.localAddress,
           hostHeader: request.headers.host,
           tlsEncrypted: Boolean((request.socket as Partial<TLSSocket>).encrypted),
           clientCertPinned: Boolean(device.certSha256),
         }),
-      );
+        // A device that may only talk sees no more than any paired one.
+        mayTalk: hasSession || this.account.talk.alive(device.id, sessionIn(request)),
+      });
     }
     if (route === "POST /api/voice/ticket") {
       enforceMinCompanionProtocolVersion(request);
@@ -1436,8 +1471,12 @@ export class Station {
     }
     if (route === "POST /api/companion/ptt") {
       const device = authenticateDevice(this.authStreamsHost, request, address);
-      requireSession(this.authStreamsHost, request, device);
-      return handleCompanionPttRoute(this.companionHost, request, response, device);
+      const pass = requireSessionOrTalk(this.authStreamsHost, request, device);
+      return handleCompanionPttRoute(this.companionHost, request, response, device, pass);
+    }
+    if (TALK_ROUTES.has(route)) {
+      const device = authenticateDevice(this.authStreamsHost, request, address);
+      return handleWatchTalkRoute(this.watchTalkHost, route, request, response, device);
     }
     if (route === "GET /api/companion/dnd") {
       authenticateDevice(this.authStreamsHost, request, address);

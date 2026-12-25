@@ -210,6 +210,8 @@ const bridge: SettingsBridge = {
     ipcRenderer.invoke("settings:pin-mission", id) as Promise<SettingsView>,
   forgetDevice: (id: string) =>
     ipcRenderer.invoke("settings:forget-device", id) as Promise<SettingsView>,
+  endDeviceTalk: (id: string) =>
+    ipcRenderer.invoke("settings:end-device-talk", id) as Promise<SettingsView>,
   setStationAccount: (username: string, password: string) =>
     ipcRenderer.invoke("settings:set-station-account", { username, password }) as Promise<
       { ok: true; view: SettingsView } | { ok: false; why: string }

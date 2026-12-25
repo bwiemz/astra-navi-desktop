@@ -3538,6 +3538,178 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
   });
 });
 
+describe("letting a watch talk to her from the page", () => {
+  const WATCH = { id: "watch-1", name: "Pixel Watch", seconds: 300 };
+  const OTHER = { id: "watch-2", name: "Old watch", seconds: 300 };
+
+  async function signedIn(app?: FakeApp): Promise<{ page: Page; stream: StreamCall }> {
+    const page = openPage({ paired: true, ...(app ? { app } : {}) });
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("expected a stream");
+    stream.open();
+    await settle();
+    stream.send({ type: "hello", device: "Pixel 9", app: true });
+    await settle();
+    return { page, stream };
+  }
+  const tell = async (stream: StreamCall, waiting: unknown[], allowed: unknown[]): Promise<void> => {
+    stream.send({ type: "watch-talk", waiting, allowed });
+    await settle();
+  };
+  const type = async (page: Page, code: string): Promise<void> => {
+    page.byId("watch-code").value = code;
+    page.byId("watch-form").fire("submit");
+    await settle();
+  };
+  const sent = (page: Page): Asked[] =>
+    page.asked.filter(({ path }) => path.startsWith("/api/watch/"));
+
+  it("names the watch that asks, and sends the code typed for it with the session", async () => {
+    const { page, stream } = await signedIn();
+    expect(page.byId("watch-strip").hidden).toBe(true);
+    await tell(stream, [WATCH], []);
+    expect(page.byId("watch-strip").hidden).toBe(false);
+    expect(page.byId("watch-strip-title").textContent).toBe("Pixel Watch wants to talk to her");
+    page.byId("watch-strip-open").click();
+    expect(page.byId("watch-sheet").open).toBe(true);
+    expect(page.byId("watch-asks").textContent).toBe("Pixel Watch wants to talk to her");
+    expect(page.byId("watch-how").hidden).toBe(true);
+    // Only one asks: there is nothing to choose.
+    expect(page.byId("watch-which-box").hidden).toBe(true);
+
+    page.answers["POST /api/watch/talk/allow"] = () => ({
+      status: 200,
+      data: { ok: true, name: "Pixel Watch" },
+    });
+    await type(page, " 12 3");
+    expect(sent(page)).toEqual([]);
+    expect(page.byId("watch-note").textContent).toBe("Type the four digits the watch shows.");
+    await type(page, "12 34");
+    expect(sent(page)).toMatchObject([
+      { body: { device: "watch-1", code: "1234" }, headers: { "X-Session": SESSION } },
+    ]);
+    expect(page.byId("watch-said").textContent).toBe("Done. Pixel Watch can talk to her now.");
+    expect(page.byId("watch-code").value).toBe("");
+  });
+
+  it("asks who it is when the sign-in is not fresh, and then goes on with the same code", async () => {
+    const { page, stream } = await signedIn();
+    let prompts = 0;
+    (page.window as Record<string, unknown>)["AstraAndroid"] = {
+      requestBiometricStepUp: () => {
+        prompts += 1;
+      },
+    };
+    let tries = 0;
+    page.answers["POST /api/watch/talk/allow"] = () => {
+      tries += 1;
+      return tries === 1
+        ? { status: 401, data: { need: "fresh-biometric", error: "Fresh verification required." } }
+        : { status: 200, data: { ok: true, name: "Pixel Watch" } };
+    };
+    await tell(stream, [WATCH], []);
+    await type(page, "1234");
+    expect([tries, prompts]).toEqual([1, 1]);
+    expect(page.byId("watch-said").textContent).toBe("");
+    const bridge = (page.window as Record<string, unknown>)["AstraStationBridge"] as {
+      onBiometricStepUpKey(key: string): void;
+    };
+    bridge.onBiometricStepUpKey(KEY);
+    await settle();
+    expect(sent(page).map(({ body }) => body)).toEqual([
+      { device: "watch-1", code: "1234" },
+      { device: "watch-1", code: "1234" },
+    ]);
+    expect(page.byId("watch-said").textContent).toBe("Done. Pixel Watch can talk to her now.");
+  });
+
+  it("says why when the PC refuses the code, or cannot be reached", async () => {
+    const { page, stream } = await signedIn();
+    page.answers["POST /api/watch/talk/allow"] = () => ({
+      status: 403,
+      data: { need: "code", error: "That is not the code on the watch." },
+    });
+    await tell(stream, [WATCH], []);
+    await type(page, "9999");
+    expect(page.byId("watch-note").textContent).toBe("That is not the code on the watch.");
+    expect(page.byId("watch-code").value).toBe("");
+    expect(page.byId("watch-allow").disabled).toBe(false);
+    page.down = true;
+    await type(page, "1234");
+    expect(page.byId("watch-note").textContent).not.toBe("That is not the code on the watch.");
+    expect(page.byId("watch-note").textContent).not.toBe("");
+    // The code is right as far as anybody knows: it stays for the next try.
+    expect(page.byId("watch-code").value).toBe("1234");
+  });
+
+  it("sends the code for the watch that is chosen, and never one typed for another", async () => {
+    const { page, stream } = await signedIn();
+    page.answers["POST /api/watch/talk/allow"] = () => ({ status: 200, data: { ok: true } });
+    await tell(stream, [WATCH, OTHER], []);
+    expect(page.byId("watch-which-box").hidden).toBe(false);
+    page.byId("watch-code").value = "1234";
+    page.byId("watch-which").value = OTHER.id;
+    page.byId("watch-which").fire("change");
+    expect(page.byId("watch-code").value).toBe("");
+    expect(page.byId("watch-asks").textContent).toBe("Old watch wants to talk to her");
+    page.byId("watch-code").value = "56";
+    // The one that was chosen is gone: what was typed for it does not go to the other.
+    await tell(stream, [WATCH], []);
+    expect(page.byId("watch-code").value).toBe("");
+    await type(page, "1234");
+    expect(sent(page).map(({ body }) => body["device"])).toEqual(["watch-1"]);
+  });
+
+  it("lists the watches that may talk, and ends one when asked to", async () => {
+    const { page, stream } = await signedIn();
+    await tell(stream, [], [{ id: "watch-1", name: "<b>Pixel</b> Watch", since: 1 }]);
+    expect(page.byId("watch-strip").hidden).toBe(true);
+    expect(page.byId("watch-form").hidden).toBe(true);
+    expect(page.byId("watch-group").hidden).toBe(false);
+    expect(page.byId("watch-list").textContent).toContain("<b>Pixel</b> Watch");
+    page.answers["POST /api/watch/talk/end"] = () => ({ status: 200, data: { ok: true } });
+    page.byId("watch-list").all("btn")[0]?.click();
+    await settle();
+    expect(sent(page).map(({ path, body }) => [path, body])).toEqual([
+      ["/api/watch/talk/end", { device: "watch-1" }],
+    ]);
+    await tell(stream, [], []);
+    expect(page.byId("watch-list").children).toHaveLength(0);
+    expect(page.byId("watch-how").hidden).toBe(false);
+  });
+
+  it("forgets it all when the question runs out, the stream starts anew, or the session ends", async () => {
+    vi.useFakeTimers();
+    try {
+      const { page, stream } = await signedIn();
+      await tell(stream, [WATCH], []);
+      vi.advanceTimersByTime(300_000);
+      expect(page.byId("watch-strip").hidden).toBe(true);
+      expect(page.byId("watch-form").hidden).toBe(true);
+
+      await tell(stream, [WATCH], [OTHER]);
+      stream.send({ type: "hello", device: "Pixel 9", app: true });
+      await settle();
+      expect(page.byId("watch-strip").hidden).toBe(true);
+      expect(page.byId("watch-list").children).toHaveLength(0);
+
+      await tell(stream, [WATCH], [OTHER]);
+      page.byId("watch-code").value = "12";
+      stream.send({ type: "locked" });
+      stream.end();
+      await settle();
+      page.byId("sign-out").click();
+      await settle();
+      expect(page.byId("watch-strip").hidden).toBe(true);
+      expect(page.byId("watch-list").children).toHaveLength(0);
+      expect(page.byId("watch-code").value).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("the one link to the PC: what it says, what it catches up on, and what stays on the PC", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());

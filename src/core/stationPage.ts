@@ -66,6 +66,8 @@ const ICONS = {
   unlink:
     '<path d="M10 7L12 5a4.2 4.2 0 0 1 6 6l-2 2M14 17l-2 2a4.2 4.2 0 0 1-6-6l2-2M4 4l16 16"/>',
   up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
+  watch:
+    '<rect x="6.5" y="6.5" width="11" height="11" rx="3.5"/><path d="M9 6.5l.6-3h4.8l.6 3M9 17.5l.6 3h4.8l.6-3M12 9.8V12l1.5 1"/>',
   update: '<path d="M12 4v10.5M7.5 10.5L12 15l4.5-4.5"/><path d="M5 19.5h14"/>',
   warn: '<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10.5v4M12 17h.01"/>',
   x: '<path d="M6 6l12 12M18 6L6 18"/>',
@@ -256,6 +258,7 @@ function talkView(): string {
     ${strip("ask-strip", "ask", '<b id="ask-strip-title" role="status"></b>', sub("", "ask-strip-sub"), '<button type="button" class="btn btn-ask" id="ask-open">Answer</button>', " strip-ask")}
     ${strip("camera-strip", "camera", '<b role="status">Your PC would like one photo</b>', sub("", "camera-strip-sub"), '<button type="button" class="btn" id="camera-open">Look</button>')}
     ${strip("offline", "offline", '<b id="offline-words" role="status"></b>', '<span class="sub">Messages go out by themselves when it\'s back. <span id="offline-count" aria-hidden="true"></span></span>', '<button type="button" class="btn" id="retry">Try now</button>', " strip-care")}
+    ${strip("watch-strip", "watch", '<b id="watch-strip-title" role="status"></b>', sub("Type its code here to allow it."), '<button type="button" class="btn" id="watch-strip-open">Open</button>')}
     ${strip("handoff-banner", "pc", '<b id="handoff-banner-title" role="status"></b>', sub("", "handoff-banner-meta"), `<button type="button" class="btn" id="handoff-claim">Go on</button><button type="button" class="icon-btn" id="handoff-dismiss" aria-label="Not now">${icon("x")}</button>`)}
     ${strip("task-strip", "tasks", '<b id="task-strip-title"></b>', sub("", "task-strip-sub"), '<button type="button" class="btn" id="task-open">Show</button>')}
     ${strip("app-hint", "phone", "<b>There is an app for this phone</b>", sub("It opens straight to her."), `<button type="button" class="btn" id="app-hint-open">Get it</button><button type="button" class="icon-btn" id="app-hint-later" aria-label="Not now">${icon("x")}</button>`)}
@@ -455,6 +458,9 @@ function settingsSheet(): string {
       <li>${goRow("away-open", "home", "Use her away from home")}</li>
       <li id="companion-app-section" hidden>${goRow("companion-settings-open", "phone", "This phone", sub("What she may notice here, and the app itself"), "", " hidden")}</li>
     </ul></div>
+    <div class="group" id="watch-group" hidden><h3>Your watch</h3><ul class="rows">
+      <li>${goRow("watch-open", "watch", "Let my watch talk to her", sub("", "watch-sub"))}</li>
+    </ul></div>
     <div class="group"><h3>Your PC</h3><ul class="rows">
       <li>${goRow("pc-open", "pc", "How is my PC?")}</li>
       <li>${goRow("tasks-open", "tasks", QUESTION_WORDS.runningTasks, "", '<span class="row-value" id="tasks-count"></span>')}</li>
@@ -492,6 +498,24 @@ function wordsSheets(): string {
 <dialog class="sheet" id="pc-sheet" aria-labelledby="pc-title">
   ${sheetHead("How is my PC?", "pc-title", "Back to settings")}
   <div class="sheet-body" tabindex="0"><p class="note" id="pc-note" role="status"></p><dl class="facts" id="pc-facts"></dl></div>
+  <div></div>
+</dialog>
+<dialog class="sheet" id="watch-sheet" aria-labelledby="watch-title">
+  ${sheetHead("Let my watch talk to her", "watch-title", "Back")}
+  <div class="sheet-body" tabindex="0">
+    <p id="watch-how">On your watch, open Astra and tap <b>Show the code</b>. You can type it here then.</p>
+    <form class="choice-form" id="watch-form" hidden>
+      <h3 id="watch-asks"></h3>
+      <label id="watch-which-box" hidden><span class="sub">Which one?</span><select class="input" id="watch-which"></select></label>
+      <label for="watch-code"><span class="sub">The four digits on the watch</span></label>
+      <input class="input watch-code" id="watch-code" inputmode="numeric" autocomplete="off" maxlength="6" aria-describedby="watch-note" enterkeyhint="go">
+      <p class="problem" id="watch-note" role="alert"></p>
+      <button type="submit" class="btn btn-main btn-wide" id="watch-allow">Allow talking</button>
+      <p class="note">The watch can then send her what you say and show her answer, and nothing else. It ends by itself after 12 hours without a word, or after a week.</p>
+    </form>
+    <ul class="rows" id="watch-list"></ul>
+    <p class="note" id="watch-said" role="status"></p>
+  </div>
   <div></div>
 </dialog>
 <dialog class="sheet" id="privacy-sheet" aria-labelledby="privacy-title">
