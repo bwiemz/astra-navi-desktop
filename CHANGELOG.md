@@ -21,6 +21,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Phone page:** New from the ground up. The conversation fills the screen and the message box is always there; one line above it says what needs you, and everything else is a sheet: settings, running tasks, her own page. Replies show headings, lists, tables and code with a Copy button. Tap to talk, or hold as before; she listens for a minute at a time, and no longer than you stay on the page. Messages written while the PC is away stand in the conversation as waiting, each with a way to take it back. They are sent in the order they were written and tried again by themselves when the PC is busy, and your PC takes each of them once, also when the connection breaks before its answer arrives. In a browser they belong to your PC's address, as the pairing does; the Android app keeps them when that changes. On a tablet or a wide window her question stands beside the conversation.
 - **Questions on the phone:** One at a time, with what the step touches, whether it can be undone and whether anything is sent, as the PC's checker found it, and the whole command. **Allow once** works only after the end of the command has been on the screen. **Later** puts a question away without answering it. What only the PC may answer has no answer buttons here. Another try after a failed step is asked in the same way.
 - **Phone page, lighter:** It is sent once and compressed, about a sixth of the bytes of before, listens to one stream instead of two, and draws nothing while nothing changes.
+- **iPhone and iPad app:** Set-up, waiting and settings screens of its own in the same look, and plain words for everything iOS asks for. It finds out by itself whether you are home and tells your PC only "home" or "away". What you say while the PC is away waits, is sent once, and goes only to the PC it was meant for; Siri says what became of your words.
+- **Faster replies:** Her model reads much less again: a long talk is made shorter seldom and in one go, the parts that do not change stay in front, and the start of your next message is read ahead when you are about to write. In a test of 40 turns against a stand-in server it had to read about 6,200 tokens again instead of 31,300, and the first message after the warm-up 84 instead of about 10,400. Small talk is answered without thinking it over. How much you gain depends on your model and your card.
+- **A small model that helps the large one:** Brain & speed offers it where it fits, and says whether it is in use, how large it is and why not when it is off.
+- **Less memory and less work at rest:** Her voice runs in a process of its own that gives its memory back after use. Her browser and the subtitles window close when they are not used, large pictures of her are loaded smaller in the low-power mode, and nothing is drawn while her window is minimised. The watch for protected games costs about a third.
+- **Large memories:** With 5,000 notes the start and each reply take a small part of the work they took before.
+- **Her voice:** Every place that speaks for her (window, phone, satellites, a live conversation) takes the same words from the same reader: tool calls, code and her private marks are never spoken, whatever way the text arrives, and the first sentence is heard while the rest is being made.
 
 ### Fixed
 
@@ -40,10 +46,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Phone page:** Each thing she does was applied twice, so "Looking up the weather" turned into "She is thinking" at once. A slow answer from the PC no longer wipes the talk that was just handed over from it. Talking for longer than a minute no longer fills the conversation with error messages: what was said up to then is sent, with one sentence about it.
 - **Phone page, PC asleep:** A PC that falls asleep or loses its connection without a word is noticed: after 10 seconds when something was sent to it, after about a minute otherwise. The message moves to those that wait and goes out by itself, once, when the PC is back. Messages that wait no longer push each other out of the list.
 - **Talking and photos on the phone page:** It says when what you said did not reach her, when no words could be made out, and when she has no room for more messages. "Speaking" shows from the first sound. What became of a photo stays on the screen for a moment instead of closing at once.
-
-### Fixed
-
 - **Downloading her brain:** Cancel and Pause hold when they are pressed right after Go on, so nothing is fetched behind his back. A download goes on while her model is let go, for example when the language is changed, and choosing another brain pauses it instead of showing a failure.
+- **Tasks:** A goal is read word by word. A rule in it ("only a.ts", "leave b.ts alone", "do not send anything") is kept or asked about, never dropped, and a step that was not understood is not done. What a merge of a worker's copy brings in is shown before it happens, hidden and very long files included.
+- **Work on another PC:** When a Home Cluster PC drops out in the middle of a turn, nothing that already ran there is done a second time without asking.
+- **Notes that changed:** A correction reaches the note it corrects, and an older note is set aside only where you plainly said that it is over. Asked about the past, she finds the older one again.
+- **What she says she did:** A sentence about something done or changed is kept only where a tool really did it; more true sentences about earlier work get through.
+- **Looking at the screen:** The address of the page is read more reliably, so pages on the private list (banks, sign-in) are left out in more browsers, window sizes and languages, and fewer harmless pages are.
+- **Private folders:** A command that would reach a private folder in a roundabout way (a link, a wildcard, a setting of a program) is seen, and one that plainly leaves it out may run.
+- **Damaged or busy files:** A file of hers that cannot be read is set aside with a copy, and she goes on; a save that did not work says so.
 
 ### Removed
 
