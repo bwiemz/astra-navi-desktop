@@ -1207,6 +1207,7 @@ export class MissionControl {
       ?.inspectWorktreeDiff(mission.id)
       .catch(() => null);
     if (!left || left.hasChanges || left.ignoredPaths.length > 0 || !left.onOwnBranch) return;
+    if (left.looseCommits.length > 0) return;
     await this.removeWorktree(mission.id, { reason: "abort" }).catch(() => undefined);
   }
 

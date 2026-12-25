@@ -67,13 +67,33 @@ export function readSections(
   return { leftOut, calledBinary };
 }
 
-/** False when a file has a NUL near its start, which is how git knows a binary file. */
+/** Whether bytes that begin with a UTF-16 mark go on as text. Windows PowerShell's `>` writes such. */
+function isUtf16Text(bytes: Buffer): boolean {
+  const littleEndian = bytes[0] === 0xff && bytes[1] === 0xfe;
+  if (!littleEndian && !(bytes[0] === 0xfe && bytes[1] === 0xff)) return false;
+  // The last unit may be cut in half, and so may the last pair of them.
+  const whole = Buffer.from(bytes.subarray(2, bytes.length - (bytes.length % 2)));
+  const text = (littleEndian ? whole : whole.swap16()).toString("utf16le").slice(0, -1);
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0;
+    const control = code < 0x20 && !(code >= 0x07 && code <= 0x0d) && code !== 0x1b;
+    // Data has those, and halves of a pair without the other half.
+    if (control || (code >= 0xd800 && code <= 0xdfff)) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether a person could read a file as text. Git knows a binary file by a NUL near its start,
+ * and so takes text in UTF-16 for one as well.
+ */
 export async function readsAsText(file: string): Promise<boolean> {
   const handle = await openNoFollow(file, fsConstants.O_RDONLY);
   try {
     const bytes = Buffer.alloc(GIT_BINARY_CHECK_BYTES);
     const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-    return !bytes.subarray(0, bytesRead).includes(0);
+    const read = bytes.subarray(0, bytesRead);
+    return !read.includes(0) || isUtf16Text(read);
   } finally {
     await handle.close().catch(() => undefined);
   }

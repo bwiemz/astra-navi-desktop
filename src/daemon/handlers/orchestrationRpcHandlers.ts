@@ -357,6 +357,7 @@ export function createOrchestrationRpcHandlers(
         approvalToken,
         channel: "pc_local_console",
         ...(params["mergeInspectedCommit"] === true ? { mergeInspectedCommit: true } : {}),
+        ...(params["mergeNotShownInFull"] === true ? { mergeNotShownInFull: true } : {}),
         ...(typeof params["commitMessage"] === "string" && params["commitMessage"].trim()
           ? { commitMessage: params["commitMessage"].trim() }
           : {}),

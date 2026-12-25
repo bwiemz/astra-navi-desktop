@@ -74,6 +74,10 @@ function listNames(names: readonly string[], total = names.length): string {
   return more > 0 ? `${shown} and ${more} more` : shown;
 }
 
+function listCommits(commits: readonly string[]): string {
+  return listNames(commits.map((commit) => commit.slice(0, 12)));
+}
+
 function isolatedWorktreeBadge(wt: IsolatedWorkerWorktreeView): readonly [string, string] {
   if (wt.running) return ["badge running", "STILL RUNNING"];
   if (wt.problem) return ["badge critical", "CAN'T BE READ"];
@@ -107,6 +111,11 @@ function isolatedWorktreeNotes(wt: IsolatedWorkerWorktreeView): string[] {
       notes.push(`Commits left on its own branch "${wt.branch}", not shown here: ${wt.unshownCommits}`);
     }
   }
+  if (wt.looseCommits && wt.looseCommits.length > 0) {
+    notes.push(
+      `The worker left commits here that are on no branch, not shown and not merged: ${listCommits(wt.looseCommits)}. A merge keeps the copy because of them. To keep one yourself, run "git branch <name> <commit>" in ${wt.repoRoot}.`,
+    );
+  }
   if (wt.cutFiles && wt.cutFiles.length > 0) {
     notes.push(
       `Not shown in full: ${listNames(wt.cutFiles)}. ${wt.worktreePath ? `Look at them in ${wt.worktreePath}` : "Look at them in the copy"}.`,
@@ -118,19 +127,37 @@ function isolatedWorktreeNotes(wt: IsolatedWorkerWorktreeView): string[] {
     );
   }
   if (wt.ignoredPaths && wt.ignoredPaths.length > 0) {
+    const staysAfterMerge = wt.backgroundRunning || (wt.looseCommits?.length ?? 0) > 0;
     notes.push(
-      `Ignored by git, so not merged, and deleted with this copy after a merge: ${listNames(wt.ignoredPaths, wt.ignoredCount)}`,
+      `Ignored by git, so not merged${staysAfterMerge ? "" : ", and deleted with this copy after a merge"}: ${listNames(wt.ignoredPaths, wt.ignoredCount)}`,
     );
   }
   return notes;
 }
 
+/** The diff is cut, and that is all that is wrong: the owner may take the files as they are. */
+function isOnlyCut(wt: IsolatedWorkerWorktreeView): boolean {
+  return (wt.cutFiles?.length ?? 0) > 0 && !wt.unreadableFiles?.length;
+}
+
 function isolatedMergeLabel(wt: IsolatedWorkerWorktreeView): string {
   if (wt.running) return "Worker Still Running";
   if (!wt.diffDigest) return "Can't Be Merged";
+  if (isOnlyCut(wt)) return "Merge Without Seeing All…";
   if (wt.truncated) return "Truncated Diff (Review Locally)";
   if (!wt.hasChanges) return "Nothing to Merge";
   return wt.onOwnBranch === false ? "Merge What Is Shown (PC-Only)" : "Approve & Merge (PC-Only)";
+}
+
+/** The question asked once before changes are merged that the diff does not show in full. */
+function isolatedUnseenQuestion(wt: IsolatedWorkerWorktreeView): string {
+  return [
+    `Not shown in full: ${listNames(wt.cutFiles ?? [])}.`,
+    wt.worktreePath ? `You can look at them in ${wt.worktreePath} first.` : "",
+    `Merge everything into "${wt.baseBranch}" as it is?`,
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /** The question asked once before a copy is deleted: it names what would be lost. */
@@ -152,6 +179,9 @@ function isolatedDiscardQuestion(wt: IsolatedWorkerWorktreeView): string {
   }
   if (wt.unshownCommits) {
     parts.push(`Commits on "${wt.branch}" that are not shown here go too: ${wt.unshownCommits}.`);
+  }
+  if (wt.looseCommits && wt.looseCommits.length > 0) {
+    parts.push(`Commits that are on no branch go too: ${listCommits(wt.looseCommits)}.`);
   }
   if (wt.ignoredPaths && wt.ignoredPaths.length > 0) {
     parts.push(`Files git ignores go too: ${listNames(wt.ignoredPaths, wt.ignoredCount)}.`);
@@ -211,18 +241,19 @@ function renderIsolatedWorktree(
     snapshot.handsOff ||
     wt.running === true ||
     !wt.diffDigest ||
-    wt.truncated ||
+    (wt.truncated && !isOnlyCut(wt)) ||
     !wt.hasChanges;
-  mergeBtn.addEventListener("click", () => {
-    void run(mergeBtn, () =>
+  const merge = (button: HTMLButtonElement): void => {
+    void run(button, () =>
       ops.subWorkerCow.mergeIsolatedWorktree({
         missionId: wt.missionId,
         expectedDiffDigest: wt.diffDigest,
         ownerConfirmed: true,
         ...(wt.onOwnBranch === false ? { mergeInspectedCommit: true } : {}),
+        ...(isOnlyCut(wt) ? { mergeNotShownInFull: true } : {}),
       }),
     );
-  });
+  };
 
   const cleanupBtn = el("button", "btn-danger", "Discard Worktree");
   cleanupBtn.type = "button";
@@ -230,30 +261,47 @@ function renderIsolatedWorktree(
   cleanupBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
   actions.append(mergeBtn, cleanupBtn);
 
-  const confirmBox = el("div", "stack");
-  confirmBox.setAttribute("role", "group");
-  confirmBox.setAttribute("aria-label", `Discard ${wt.missionId}`);
-  const confirmBtn = el("button", "btn-danger", "Discard for Good");
-  confirmBtn.type = "button";
-  confirmBtn.dataset["isolatedCleanupConfirm"] = wt.missionId;
-  const keepBtn = el("button", undefined, "Keep It");
-  keepBtn.type = "button";
-  keepBtn.dataset["isolatedCleanupKeep"] = wt.missionId;
-  const confirmRow = el("div", "btn-row");
-  confirmRow.append(confirmBtn, keepBtn);
-  confirmBox.append(el("div", undefined, isolatedDiscardQuestion(wt)), confirmRow);
+  /** Asks in place of the buttons, so there is one thing to answer at a time. */
+  const ask = (
+    opener: HTMLButtonElement,
+    what: "Merge" | "Cleanup",
+    text: { readonly question: string; readonly yes: string; readonly no: string },
+    act: (button: HTMLButtonElement) => void,
+  ): void => {
+    const box = el("div", "stack");
+    box.setAttribute("role", "group");
+    box.setAttribute("aria-label", text.question);
+    const yesBtn = el("button", what === "Merge" ? "btn-primary" : "btn-danger", text.yes);
+    yesBtn.type = "button";
+    yesBtn.dataset[`isolated${what}Confirm`] = wt.missionId;
+    const noBtn = el("button", undefined, text.no);
+    noBtn.type = "button";
+    noBtn.dataset[`isolated${what}Keep`] = wt.missionId;
+    const answers = el("div", "btn-row");
+    answers.append(yesBtn, noBtn);
+    box.append(el("div", undefined, text.question), answers);
+    yesBtn.addEventListener("click", () => act(yesBtn));
+    noBtn.addEventListener("click", () => {
+      box.replaceWith(actions);
+      opener.focus();
+    });
+    actions.replaceWith(box);
+    noBtn.focus();
+  };
 
-  // The question takes the place of the buttons, so there is one thing to answer at a time.
+  mergeBtn.addEventListener("click", () => {
+    if (!isOnlyCut(wt)) {
+      merge(mergeBtn);
+      return;
+    }
+    const question = isolatedUnseenQuestion(wt);
+    ask(mergeBtn, "Merge", { question, yes: "Merge It As It Is", no: "Go Back" }, merge);
+  });
   cleanupBtn.addEventListener("click", () => {
-    actions.replaceWith(confirmBox);
-    keepBtn.focus();
-  });
-  keepBtn.addEventListener("click", () => {
-    confirmBox.replaceWith(actions);
-    cleanupBtn.focus();
-  });
-  confirmBtn.addEventListener("click", () => {
-    void run(confirmBtn, () => ops.subWorkerCow.cleanupIsolatedWorktree(wt.missionId));
+    const question = isolatedDiscardQuestion(wt);
+    ask(cleanupBtn, "Cleanup", { question, yes: "Discard for Good", no: "Keep It" }, (button) => {
+      void run(button, () => ops.subWorkerCow.cleanupIsolatedWorktree(wt.missionId));
+    });
   });
 
   row.append(actions);
