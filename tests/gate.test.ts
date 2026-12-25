@@ -179,6 +179,41 @@ describe("the gate: a no stands for the rest of the reply", () => {
     expect(seen.ran).toEqual([]);
   });
 
+  it("takes a no to a second run for that alone, and not for the steps still to be done", async () => {
+    const { host, seen } = rig({ allow: (_title, note) => !note?.includes("Twice?") });
+    let isRepeat = true;
+    const policy = host.policy();
+    host.policy = () => (isRepeat ? { ...policy, alreadyRan: "Twice?" } : policy);
+    const command = guarded<{ command: string }>(
+      host,
+      TOOLS.runCommand,
+      () => "x",
+      () => Promise.resolve("ok"),
+    );
+    expect(await command({ command: "./deploy.sh" })).toMatch(/^The user said no/);
+    expect(await command({ command: "./deploy.sh" })).toMatch(/already said no to exactly this/);
+    expect(seen.asked).toHaveLength(1);
+    isRepeat = false;
+    expect(await command({ command: "./notify.sh" })).toBe("ok");
+    expect(seen.asked).toHaveLength(2);
+  });
+
+  it("still stops asking after several noes to second runs", async () => {
+    const { host, seen } = rig({ allow: () => false });
+    const policy = host.policy();
+    host.policy = () => ({ ...policy, alreadyRan: "Twice?" });
+    const command = guarded<{ command: string }>(
+      host,
+      TOOLS.runCommand,
+      () => "x",
+      () => Promise.resolve("ok"),
+    );
+    for (const name of ["a", "b", "c"]) await command({ command: `./${name}.sh` });
+    expect(await command({ command: "./d.sh" })).toMatch(/said no several times/);
+    expect(seen.asked).toHaveLength(3);
+    expect(seen.ran).toEqual([]);
+  });
+
   it("still asks about a different kind of thing after a no", async () => {
     const { host, seen } = rig({ allow: () => false });
     const command = guarded<{ command: string }>(

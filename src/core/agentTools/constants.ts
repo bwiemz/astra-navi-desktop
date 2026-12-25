@@ -91,6 +91,7 @@ function ledgerOf(host: ToolHost): ReplyLedger {
   if (!ledger) {
     ledger = {
       declined: new Set(),
+      declinedRepeats: new Set(),
       declinedAWay: false,
       searches: 0,
       lastCall: "",

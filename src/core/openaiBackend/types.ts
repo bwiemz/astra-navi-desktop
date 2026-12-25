@@ -129,6 +129,11 @@ export interface RepeatedCallRules {
    * whatever they allowed before. `reason` is what they are told.
    */
   askFirst(reason: string, run: () => Promise<unknown>): Promise<unknown>;
+  /**
+   * Called before a call is run. The function it returns tells, once the call is over, whether
+   * a rule, a safety check or the user stopped it before it did anything.
+   */
+  watchCall(): () => boolean;
 }
 
 export interface ChatSessionPromptOptions {
