@@ -688,10 +688,14 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     for (let i = lastUserIdx() - 1; i > first; i -= 1) if (wire[i]?.role === "user") return i;
     return first;
   };
-  const dropOldest = (): void => {
+  const oldestEnd = (): number => {
     const curLastUser = lastUserIdx();
     let groupEnd = first + 1;
     while (groupEnd < curLastUser && wire[groupEnd]?.role !== "user") groupEnd += 1;
+    return groupEnd;
+  };
+  const dropOldest = (): void => {
+    const groupEnd = oldestEnd();
     wire.splice(first, groupEnd - first);
     droppedMessages += groupEnd - first;
     droppedTurns += 1;
@@ -717,10 +721,6 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   const muchSaid =
     activeStartsAt === wire.length - 1 && activeTokens - count(wire.slice(0, first), tools) > freed;
   const cutTo = cut === undefined || muchSaid ? budget : budget - freed;
-  const oldestTokens = (): number => {
-    const next = wire.findIndex((m, i) => i > first && m.role === "user");
-    return count(wire, tools) - count([...wire.slice(0, first), ...wire.slice(next)], tools);
-  };
   const cutEnough = (): boolean => count(wire, tools) <= cutTo;
   const rememberCut = (): void => {
     if (!cut) return;
@@ -755,18 +755,22 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   // compaction notice itself — e.g. a full-tool follow-through retry near the schema floor,
   // including a single Turn 0 with `[ship's clock]`/`[form]` or one short tool call on 16K+).
   const COMPACTION_NOTICE_FLOOR_TOKENS = budget >= 8_192 ? 220 : 92;
-  if (!fits()) {
-    while (!cutEnough()) {
+  // Counting goes through the whole conversation, so it is done once for each exchange dropped.
+  let tokens = count(wire, tools);
+  if (tokens > budget) {
+    while (tokens > cutTo) {
       const curLastUser = lastUserIdx();
       if (curLastUser <= first) break;
       if (lastExchangeStart() === first) {
-        if (fits()) break;
+        if (tokens <= budget) break;
         const soleEarlierTokens = estimateWireTokens(wire.slice(first, curLastUser));
         if (droppedTurns === 0 && soleEarlierTokens <= COMPACTION_NOTICE_FLOOR_TOKENS) break;
       }
+      const without = count([...wire.slice(0, first), ...wire.slice(oldestEnd())], tools);
       // A page he pasted, larger than all the cut is to free: it goes when it must.
-      if (cut && fits() && oldestTokens() > freed) break;
+      if (cut && tokens <= budget && tokens - without > freed) break;
       dropOldest();
+      tokens = without;
     }
   }
   rememberCut();
