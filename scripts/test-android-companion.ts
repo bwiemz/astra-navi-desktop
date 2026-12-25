@@ -355,6 +355,7 @@ class LiveCompanionStation {
     id: string;
     title: string;
     summary: string;
+    command?: string;
     pcOnly?: boolean;
     sensitive?: boolean;
   }[] = [];
