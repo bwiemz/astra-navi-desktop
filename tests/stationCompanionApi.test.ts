@@ -17,6 +17,7 @@ import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { classifyCompanionTransport, Station } from "../src/core/station.ts";
 import { HerStore } from "../src/core/store.ts";
 import { MemorySyncBridge } from "../src/core/sync/memorySyncBridge.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 interface HttpReply {
   status: number;
@@ -70,7 +71,7 @@ function call(
         method,
         path,
         headers,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -132,7 +133,7 @@ function openSse(
         "X-Session": session,
         Accept: "text/event-stream",
       },
-      rejectUnauthorized: false,
+      ...trustedOn(port),
     },
     (res) => {
       resolveStatus(res.statusCode ?? 0);
@@ -297,6 +298,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     });
 
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");
@@ -583,6 +585,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     });
 
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");
@@ -852,6 +855,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     });
 
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");
@@ -1088,6 +1092,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
       onStop: () => undefined,
     });
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");
@@ -1212,6 +1217,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
       onStop: () => undefined,
     });
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Station address missing");

@@ -13,6 +13,7 @@ import {
 } from "../src/core/station/characterPictures.ts";
 import { HEARTBEAT_MS } from "../src/core/station/types.ts";
 import { stationPage } from "../src/core/stationPage.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 /**
  * Still pictures of the bundled Astra Navi go to a device that is paired and signed in, while
@@ -51,6 +52,7 @@ beforeAll(async () => {
     },
   });
   await station.start();
+  await trustStation(station);
   port = Number(new URL(station.addresses()[0] ?? "").port);
   await station.setAccount(NAME, PASSWORD);
 });
@@ -83,7 +85,7 @@ function call(
         port,
         path,
         method: options.method ?? "GET",
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers: {
           ...(payload ? { "Content-Type": "application/json" } : {}),
@@ -144,7 +146,7 @@ function events(
         host: "127.0.0.1",
         port,
         path: "/events",
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers,
       },

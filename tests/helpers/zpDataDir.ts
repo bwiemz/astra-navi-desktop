@@ -6,7 +6,6 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { TLSSocket } from "node:tls";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import type { ChatHistoryItem } from "node-llama-cpp";
@@ -27,6 +26,7 @@ import { DaemonIpcClient } from "../../src/daemon/ipcServer.ts";
 import { AstraDaemon, type HearingTranscriber } from "../../src/daemon/runtime.ts";
 import { isMadeBeside } from "./madeBeside.ts";
 import { ACCOUNT_NAME, ACCOUNT_PASSWORD, canaryNeedles, useEverything } from "./sealedKeysRig.ts";
+import { trustFingerprint } from "./stationTrust.ts";
 
 /**
  * What the "nothing readable under the data folder" tests share: a daemon on a temporary
@@ -130,16 +130,17 @@ export function newDaemon(rig: Rig, options: { ipc?: boolean } = {}): AstraDaemo
 }
 
 /**
- * One HTTPS request to the Station on this computer, as a paired phone makes it. The
- * certificate is self-signed, so it is checked against the fingerprint the Station shows.
+ * One HTTPS request to the Station on this computer, as a paired phone makes it: only the
+ * certificate with the fingerprint the Station gives is trusted.
  */
-function askStation(
+async function askStation(
   port: number,
   fingerprint: string,
   path: string,
   headers: Record<string, string>,
   body: unknown,
 ): Promise<{ status: number; json: Record<string, unknown> }> {
+  const trust = await trustFingerprint(port, fingerprint);
   return new Promise((resolvePromise, reject) => {
     const payload = JSON.stringify(body);
     const outgoing = request(
@@ -148,17 +149,11 @@ function askStation(
         port,
         method: "POST",
         path,
-        rejectUnauthorized: false,
+        ...trust,
         agent: false,
         headers: { ...headers, "Content-Type": "application/json" },
       },
       (response) => {
-        const served = (response.socket as TLSSocket).getPeerCertificate().fingerprint256;
-        if (served !== fingerprint) {
-          reject(new Error(`The Station served another certificate: ${served}`));
-          response.destroy();
-          return;
-        }
         const chunks: Buffer[] = [];
         response.on("data", (chunk: Buffer) => chunks.push(chunk));
         response.on("end", () => {

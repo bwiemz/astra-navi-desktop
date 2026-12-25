@@ -17,6 +17,7 @@ import { annotateRecoveryProposal } from "../src/core/station/approvalsAndInbox.
 import { Station, type StationApprovalCard } from "../src/core/station.ts";
 import { FRESH_AUTH_MAX_AGE_MS } from "../src/core/stationAccount.ts";
 import type { HybridRecoveryProposal } from "../src/shared/missionInbox.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 import { auditDataDir, textNeedles } from "./helpers/zpDataDir.ts";
 
 interface HttpReply {
@@ -63,7 +64,7 @@ function httpsCall(
         method,
         path,
         headers,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -118,7 +119,7 @@ function openSse(
         "X-Session": session,
         Accept: "text/event-stream",
       },
-      rejectUnauthorized: false,
+      ...trustedOn(port),
     },
     (res) => {
       resolveStatus(res.statusCode ?? 0);
@@ -485,6 +486,7 @@ describe("Phase 2 Hybrid Mission Recovery Proposals (MissionInboxStore + Station
     });
 
     await station.start();
+    await trustStation(station);
     await station.setAccount("captain", "correct horse battery");
     const addr = station.addresses()[0];
     if (!addr) throw new Error("Missing station address");

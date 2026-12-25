@@ -45,6 +45,7 @@ import {
   type PrivateMeshPairingCreateRequest,
   type PrivateMeshPairingCreateResult,
 } from "../src/shared/tailscaleMesh.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const SAMPLE_2D_RIG_DIR = join(ROOT, "assets", "models", "sample-2d-rig");
@@ -79,7 +80,7 @@ function httpsGet(
         port,
         method,
         path,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers: {
           Host: `127.0.0.1:${port}`,
@@ -117,6 +118,7 @@ async function startTestStation(): Promise<{ station: Station; port: number }> {
     onStop: () => undefined,
   });
   await station.start();
+  await trustStation(station);
   cleanups.push(async () => {
     await station.stop();
     await rm(dir, { recursive: true, force: true });

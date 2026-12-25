@@ -2,9 +2,9 @@ import { createHash, timingSafeEqual, X509Certificate } from "node:crypto";
 import { connect, type PeerCertificate, type TLSSocket } from "node:tls";
 
 /**
- * Trust in one certificate that is known only by its fingerprint: a device of his that made its
- * certificate itself, so that no authority vouches for it. The certificate is first read off the
- * device in a handshake nothing is sent in (`shownCertificate`) and compared with the pin; every
+ * Trust in one certificate that is known only by its fingerprint: that of a device which made it
+ * itself, so that no authority vouches for it. It is first read off the device in a handshake
+ * nothing is sent in (`shownCertificate`) and compared with the pin (`trustPinned`); every
  * connection after that is one TLS itself verifies against exactly that certificate (`trustOnly`).
  */
 
@@ -21,7 +21,7 @@ function sha256(der: Uint8Array): Buffer {
 }
 
 /** Whether `certificate` is the one whose DER bytes have this SHA-256. */
-export function isPinned(certificate: X509Certificate, pin: Buffer): boolean {
+function isPinned(certificate: X509Certificate, pin: Buffer): boolean {
   const actual = sha256(certificate.raw);
   return actual.length === pin.length && timingSafeEqual(actual, pin);
 }
@@ -87,4 +87,30 @@ export function shownCertificate(options: {
       finish(read ? (refuseAddress?.(read.address) ?? null) : error);
     });
   });
+}
+
+/**
+ * What a TLS client is given to talk to the device whose certificate has the SHA-256 `pin`, or an
+ * error that names the device as `who`. A certificate that is out of date is refused here, with
+ * the reason, instead of by TLS with a code.
+ */
+export async function trustPinned(options: {
+  host: string;
+  port: number;
+  pin: Buffer;
+  who: string;
+  timeoutMs: number;
+  refuseAddress?: (address: string) => Error | null;
+}): Promise<OneCertificate> {
+  const { pin, who } = options;
+  const shown = await shownCertificate(options);
+  if (!shown) throw new Error(`No TLS certificate was shown by ${who}.`);
+  if (!isPinned(shown, pin)) throw new Error(`TLS fingerprint mismatch for ${who}.`);
+  const now = Date.now();
+  if (now < Date.parse(shown.validFrom) || now > Date.parse(shown.validTo)) {
+    throw new Error(
+      `The certificate of ${who} is good from ${shown.validFrom} to ${shown.validTo}, which this computer's clock is outside of. Set the clock, or give the device a new certificate and pair again.`,
+    );
+  }
+  return trustOnly(shown);
 }

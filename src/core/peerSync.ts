@@ -12,12 +12,7 @@ import { request as httpsRequest } from "node:https";
 import { type Socket } from "node:net";
 import type { TLSSocket } from "node:tls";
 import { sanitizeHandoff } from "./continuity.ts";
-import {
-  isPinned,
-  shownCertificate,
-  trustOnly,
-  type OneCertificate,
-} from "./pinnedCertificate.ts";
+import { trustPinned, type OneCertificate } from "./pinnedCertificate.ts";
 import {
   isTailscaleMagicDnsHost,
   requestPinnedTailscaleHttps,
@@ -1209,40 +1204,6 @@ interface RawSyncHttpResponse {
   rawText: string;
 }
 
-/**
- * TLS trust in the one certificate his pairing named by its fingerprint. The peer is asked to show
- * it in a handshake nothing is sent in; from then on TLS itself verifies every round against it.
- */
-async function trustPinnedPeer(
-  host: string,
-  port: number,
-  pin: Buffer,
-  timeoutMs: number,
-): Promise<OneCertificate> {
-  const shown = await shownCertificate({
-    host,
-    port,
-    timeoutMs,
-    refuseAddress: (address) =>
-      address && isPrivateLanHost(address)
-        ? null
-        : new Error(
-            `Refused HTTPS sync target "${host}": it is at the non-LAN address "${address || "unknown"}".`,
-          ),
-  });
-  if (!shown) throw new Error(`Sync peer "${host}:${port}" presented no TLS certificate.`);
-  if (!isPinned(shown, pin)) {
-    throw new Error(`TLS fingerprint mismatch for sync peer "${host}:${port}".`);
-  }
-  const now = Date.now();
-  if (now < Date.parse(shown.validFrom) || now > Date.parse(shown.validTo)) {
-    throw new Error(
-      `The certificate of sync peer "${host}:${port}" is good from ${shown.validFrom} to ${shown.validTo}, which this computer's clock is outside of. Set the clock, or give the peer a new certificate and pair again.`,
-    );
-  }
-  return trustOnly(shown);
-}
-
 async function postSingleLanSyncRound(params: {
   protocol: "http:" | "https:";
   host: string;
@@ -1520,9 +1481,23 @@ export async function syncWithLanPeer(options: {
   }
 
   const timeoutMs = options.timeoutMs ?? 6_000;
+  // Nothing is sent before the peer has shown the pinned certificate; TLS then verifies every
+  // round against it.
   const trust =
     expectedPin && !isTailscaleMagicDns
-      ? await trustPinnedPeer(host, options.port, expectedPin, timeoutMs)
+      ? await trustPinned({
+          host,
+          port: options.port,
+          pin: expectedPin,
+          who: `sync peer "${host}:${options.port}"`,
+          timeoutMs,
+          refuseAddress: (address) =>
+            isPrivateLanHost(address)
+              ? null
+              : new Error(
+                  `Refused HTTPS sync target "${host}": it is at the non-LAN address "${address || "unknown"}".`,
+                ),
+        })
       : null;
   const maxChunkBytes = Math.max(
     MIN_DELTA_CHUNK_BYTES,

@@ -45,6 +45,7 @@ import { NATIVE_VOICE_IPC_CHANNELS } from "../src/shared/nativeVoiceIpc.ts";
 import type { SettingsBridge, SettingsView } from "../src/shared/settings.ts";
 import { readModuleTreeSync } from "./helpers/readModuleTree.ts";
 import { openSettingsPage } from "./helpers/rendererHarness.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -110,7 +111,7 @@ function httpsCall(
         port,
         method,
         path,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers: {
           Host: `127.0.0.1:${port}`,
@@ -165,7 +166,7 @@ function connectVoiceWs(opts: {
     const socket = tlsConnect({
       host: "127.0.0.1",
       port: opts.port,
-      rejectUnauthorized: false,
+      ...trustedOn(opts.port),
     });
     let upgraded = false;
     let headBuf = Buffer.alloc(0);
@@ -712,6 +713,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       passwordCost: 1 << 14,
     });
     await station.start();
+    await trustStation(station);
     cleanups.push(async () => station.stop());
     const port = Number(new URL(station.addresses()[0] ?? "").port);
     expect(port).toBeGreaterThan(0);
@@ -991,6 +993,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       synthesizeVoiceReply: async () => [Buffer.from([0xaa, 0xbb, 0xcc, 0xdd])],
     });
     await station.start();
+    await trustStation(station);
     cleanups.push(async () => station.stop());
     const port = Number(new URL(station.addresses()[0] ?? "").port);
     expect(port).toBeGreaterThan(0);
@@ -1250,6 +1253,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       },
     });
     await station.start();
+    await trustStation(station);
     cleanups.push(async () => station.stop());
 
     const res = await station.revokeDeviceEverywhere("phone-1", { reason: "lost" });

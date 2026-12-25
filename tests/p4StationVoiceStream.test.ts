@@ -31,6 +31,7 @@ import {
   VOICE_WS_TICKET_PREFIX,
   WsFrameDecoder,
 } from "../src/core/stationVoiceStream.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -74,7 +75,7 @@ function httpsCall(
         port,
         method,
         path,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         ...(opts.cert ? { cert: opts.cert } : {}),
         ...(opts.key ? { key: opts.key } : {}),
@@ -148,7 +149,7 @@ function openTestWss(opts: {
     const socket = tlsConnect({
       host: "127.0.0.1",
       port: opts.port,
-      rejectUnauthorized: false,
+      ...trustedOn(opts.port),
       ...(opts.cert ? { cert: opts.cert } : {}),
       ...(opts.key ? { key: opts.key } : {}),
     });
@@ -384,7 +385,7 @@ function openSse(
         port,
         method: "GET",
         path,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers: {
           Host: `127.0.0.1:${port}`,
@@ -439,6 +440,7 @@ async function setupStation(opts?: {
     voiceStreamHeartbeatMs: opts?.voiceStreamHeartbeatMs,
   });
   await station.start();
+  await trustStation(station);
   cleanups.push(() => station.stop());
   await station.setAccount("captain", "correct horse battery staple");
 

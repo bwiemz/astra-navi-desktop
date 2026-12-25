@@ -23,6 +23,7 @@ import { stationPage } from "../src/core/stationPage.ts";
 import type { PinnedMissionView } from "../src/core/missionPlan.ts";
 import type { ShownTrace } from "../src/core/trace.ts";
 import { UNOFFICIAL_NOTICE } from "../src/shared/ipc.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 
 let root = "";
 /** A certificate made once, by the real openssl, and copied into each test's folder. */
@@ -64,6 +65,7 @@ async function startStation(overrides: Partial<StationDeps> = {}): Promise<Harne
   });
   await station.start();
   open.push(station);
+  await trustStation(station);
   const port = Number(new URL(station.addresses()[0] ?? "").port);
   return { station, dir, port, said, stopped, clock };
 }
@@ -95,7 +97,7 @@ function call(
         port,
         method,
         path,
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers: {
           ...(payload === undefined ? {} : { "Content-Type": "application/json" }),
@@ -167,7 +169,7 @@ async function sayBurst(
   const lanes = sent.map(
     (numbers) =>
       new Promise<number[]>((resolve, reject) => {
-        const socket = tlsConnect({ host: "127.0.0.1", port, rejectUnauthorized: false });
+        const socket = tlsConnect({ host: "127.0.0.1", port, ...trustedOn(port) });
         const chunks: Buffer[] = [];
         socket.on("data", (chunk: Buffer) => chunks.push(chunk));
         socket.on("error", reject);
@@ -205,7 +207,7 @@ function uploadByHand(
   bodyBytes: number,
 ): Promise<Upload> {
   return new Promise((resolve) => {
-    const socket = tlsConnect({ host: "127.0.0.1", port, rejectUnauthorized: false });
+    const socket = tlsConnect({ host: "127.0.0.1", port, ...trustedOn(port) });
     const chunks: Buffer[] = [];
     let error: NodeJS.ErrnoException | null = null;
     let bytesWritten = 0;
@@ -297,7 +299,7 @@ function listen(port: number, token: string): Stream {
       port,
       method: "GET",
       path: "/events",
-      rejectUnauthorized: false,
+      ...trustedOn(port),
       agent: false,
       headers: {
         Authorization: `Bearer ${token}`,
@@ -1026,7 +1028,7 @@ describe("talking to her from a device", () => {
       call(harness.port, "POST", "/api/companion/ptt", { token, raw: wav, headers });
 
     // The watch loses its Wi-Fi half way: no more of it comes, and nobody hangs up.
-    const dead = tlsConnect({ host: "127.0.0.1", port: harness.port, rejectUnauthorized: false });
+    const dead = tlsConnect({ host: "127.0.0.1", port: harness.port, ...trustedOn(harness.port) });
     let answer = "";
     dead.on("data", (chunk: Buffer) => (answer += chunk.toString("latin1")));
     dead.on("error", () => undefined);

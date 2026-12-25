@@ -19,6 +19,7 @@ import {
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
 import { findSshTools, requireSshd, shouldRunRealSsh } from "./helpers/sshd.ts";
+import { trustedOn, trustStation } from "./helpers/stationTrust.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -72,9 +73,7 @@ function askStation(
         port,
         method: "POST",
         path,
-        // The station's certificate is one it made for itself (tests/station.test.ts does the
-        // same); the request never leaves 127.0.0.1.
-        rejectUnauthorized: false,
+        ...trustedOn(port),
         agent: false,
         headers: { "Content-Type": "application/json", ...headers },
       },
@@ -95,6 +94,14 @@ function askStation(
     outgoing.on("error", reject);
     outgoing.end(payload);
   });
+}
+
+/** Trusts the certificate whose fingerprint the page gives, and says the station's port. */
+async function trustShownStation(settings: SettingsPage): Promise<number> {
+  const { addresses, fingerprint } = settings.controller.settingsView().station;
+  const port = Number(new URL(addresses[0] ?? "").port);
+  await trustStation({ port, fingerprint: () => fingerprint ?? null });
+  return port;
 }
 
 describe("Settings: the station for your other devices", () => {
@@ -186,7 +193,7 @@ describe("Settings: the station for your other devices", () => {
     expect(settings.calls("settings:pair-device")).toHaveLength(1);
 
     // A phone types the code it was shown: it is paired, and listed when the window is back.
-    const port = Number(new URL(address).port);
+    const port = await trustShownStation(settings);
     const paired = await askStation(port, "/pair", { code, name: "Test phone" });
     expect(paired.status).toBe(200);
     await comeBackToTheWindow(settings);
@@ -230,7 +237,7 @@ describe("Settings: the station for your other devices", () => {
     expect(settings.text("station-note")).toBe("Off. Nothing outside this PC can reach her.");
     expect(settings.isShown("station-pairing")).toBe(false);
     expect(settings.text("pair-code")).toBe("");
-    await expect(askStation(port, "/pair", { code, name: "Late phone" })).rejects.toThrow();
+    await expect(askStation(port, "/pair", { code, name: "Late phone" })).rejects.toMatchObject({ code: "ECONNREFUSED" });
     expect(settings.strayErrors).toEqual([]);
   }, 60_000);
 
@@ -274,7 +281,7 @@ describe("Settings: the station for your other devices", () => {
     const settings = await stationPage();
     settings.setChecked("station", true);
     await settings.until(() => settings.stamp().text === "Saved", "the station to open", 30_000);
-    const port = Number(new URL(settings.controller.settingsView().station.addresses[0] ?? "").port);
+    const port = await trustShownStation(settings);
     const bridge = settings.electron.exposed.get("aichanSettings") as SettingsBridge;
     const pair = async (name: string): Promise<{ Authorization: string }> => {
       const { code } = await bridge.pairDevice();
