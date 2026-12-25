@@ -5,6 +5,8 @@ import { describeSpans, mergeSpans, spansInclude, type LineSpan } from "./missio
 import { escapeRegExp } from "./missionPaths.ts";
 import {
   findSettings,
+  isIndex,
+  isMarkdown,
   plainKey,
   readSettings,
   settingName,
@@ -47,7 +49,8 @@ export type SurgicalFileEdit =
       readonly find: string;
       readonly replace: string;
       readonly contextKey?: string;
-      readonly all?: boolean;
+      /** Only the first match, not every one. */
+      readonly first?: boolean;
       /** `find` is a whole value: "from 30 to 60" leaves 300 alone. */
       readonly whole?: boolean;
       /** `find` may be the name of a setting, whose value is then replaced: "change timeout to 60". */
@@ -171,8 +174,10 @@ class EditableLines {
   readonly notes: string[];
   private readonly keep: readonly LineSpan[];
   private readonly starts: readonly number[];
+  private readonly firstOnly: boolean;
 
-  constructor(text: string, name: string, spans: readonly LineSpan[], keep: readonly LineSpan[], notes: string[]) {
+  constructor(text: string, name: string, spans: readonly LineSpan[], keep: readonly LineSpan[], notes: string[], firstOnly: boolean) {
+    this.firstOnly = firstOnly;
     this.text = text;
     this.name = name;
     this.spans = spans;
@@ -214,6 +219,13 @@ class EditableLines {
     });
   }
 
+  /** The text with something else in these places, which are in the order of the text. */
+  put(spots: readonly Occurrence[], replacement: string): string {
+    const others = this.firstOnly ? spots.length - 1 : 0;
+    if (others > 0) this.notes.push(`Only the first match changes. ${others} more ${others === 1 ? "stays as it is" : "stay as they are"}.`);
+    return splice(this.text, others > 0 ? spots.slice(0, 1) : spots, replacement);
+  }
+
   /** " on line 2 of", " in": where the edit looks. */
   get where(): string {
     return this.spans.length > 0 ? `on ${describeSpans(this.spans)} of "${this.name}"` : `in "${this.name}"`;
@@ -240,7 +252,8 @@ function setValue(lines: EditableLines, key: string | undefined, value: string):
   const { text, name } = lines;
   const settings = readSettings(text, name);
   const scoped = settings.filter((s) => lines.allowed(s.line));
-  const found = key === undefined ? scoped.filter((s) => s.kind === "value") : findSettings(scoped, key).found;
+  // A list stands for its entries: "tags" is one setting, whatever it holds.
+  const found = key === undefined ? scoped.filter((s) => s.kind === "value") : findSettings(scoped, key).found.filter((s) => !isIndex(s.path.at(-1) ?? ""));
   if (key === undefined && found.length === 0) refuse(`There is no single "name = value" ${lines.where}; file left untouched.`);
   if (found.length === 0 && key !== undefined) {
     // "Port 22" and "version 1.0.0 is out": a name with its value right behind it.
@@ -329,14 +342,14 @@ function replaceWhole(lines: EditableLines, find: string, replacement: string, c
       // A bare value is written the way the file needs it; a unit or quotes around it stay.
       if (only && scoped.length === 1 && only.kind === "value" && only.value === find && only.quote === "" && !code) return writeValue(text, name, all, only, replacement);
       const spots = scoped.flatMap((s) => occurrences(text, find, true, s.start, s.end));
-      if (spots.length > 0) return splice(text, spots, replacement);
+      if (spots.length > 0) return lines.put(spots, replacement);
       const now = scoped.filter((s) => s.kind === "value").slice(0, 3).map((s) => `${quoted(s.value)} on line ${s.line}`).join(", ");
       refuse(`"${contextKey}" is ${now || "something else"} in "${name}", not ${quoted(find)}; file left untouched.`);
     }
     const word = new RegExp(`(?<!\\w)${escapeRegExp(contextKey)}(?!\\w)`, "i");
     const mentioned = new Set(splitRawLines(text).flatMap((line, i) => (word.test(line) ? [i + 1] : [])));
     const spots = lines.inScope(occurrences(text, find, true)).filter((s) => mentioned.has(lines.lineAt(s.start)));
-    if (spots.length > 0) return splice(text, spots, replacement);
+    if (spots.length > 0) return lines.put(spots, replacement);
     if (mentioned.size > 0) {
       refuse(`${quoted(find)} was not found next to "${contextKey}" ${lines.where}; file left untouched.`);
     }
@@ -356,7 +369,7 @@ function replaceWhole(lines: EditableLines, find: string, replacement: string, c
   if (contextKey !== undefined && spots.length > 1) {
     refuse(`"${contextKey}" is not in "${name}", and ${quoted(find)} is there ${spots.length} times; say which line you mean. File left untouched.`);
   }
-  return splice(text, spots, replacement);
+  return lines.put(spots, replacement);
 }
 
 /** Every match that is a word of its own; the inside of longer words only where there is no such match. */
@@ -374,7 +387,7 @@ function replaceLiteral(lines: EditableLines, find: string, replacement: string,
   if (words.length === 0) {
     // "http" to "https" leaves an "https" that is there already.
     const at = replacement.indexOf(find);
-    return splice(text, at < 0 ? spots : spots.filter((s) => !text.startsWith(replacement, s.start - at)), replacement);
+    return lines.put(at < 0 ? spots : spots.filter((s) => !text.startsWith(replacement, s.start - at)), replacement);
   }
   // Both lists are in the order of the text.
   let at = 0;
@@ -383,13 +396,13 @@ function replaceLiteral(lines: EditableLines, find: string, replacement: string,
     return (words[at]?.start ?? Infinity) >= s.end;
   });
   if (inside.length > 0) lines.notes.push(`${quoted(find)} is also part of a longer word ${lines.linesOf(inside)}. That stays as it is.`);
-  return splice(text, words, replacement);
+  return lines.put(words, replacement);
 }
 
 /** "Change X to Y": X is a setting's name in a settings file, or with a new value; else it is text. */
 function changeTo(lines: EditableLines, find: string, replacement: string, contextKey: string | undefined): string {
   const format = settingsFormat(lines.name);
-  const isTitle = /^title$/i.test(find) && /\.md$/i.test(lines.name);
+  const isTitle = /^title$/i.test(find) && isMarkdown(lines.name);
   const nameFirst = (format !== "text" && format !== "code") || isTitle || looksLikeValue(replacement);
   const number = startsWithNumber(find);
   const literal = lines.inScope(occurrences(lines.text, find, number)).length > 0;
@@ -419,7 +432,7 @@ function applyEdit(existing: string | null, edit: SurgicalFileEdit, notes: strin
     return `${existing}${lineEnding(lines[lines.length - 1] ?? "") ? "" : eol}${added}`;
   }
   if (existing === null) return refuse(`"${name}" does not exist, so there is nothing in it to change.`);
-  const lines = new EditableLines(existing, name, editLineSpans(edit), edit.keepLines ?? [], notes);
+  const lines = new EditableLines(existing, name, editLineSpans(edit), edit.keepLines ?? [], notes, edit.op === "replace_text" && edit.first === true);
   if (edit.op === "set_value") {
     const next = setValue(lines, edit.key, edit.value);
     if (next !== null) return next;

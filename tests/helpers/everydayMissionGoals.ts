@@ -26,6 +26,7 @@ export interface Outcome {
 
 const swap = (from: string, to: string): Change => (text) => text.replaceAll(from, to);
 const line = (nr: number, to: string): Change => (text) => text.split("\n").map((l, i) => (i === nr - 1 ? to : l)).join("\n");
+const FIRST_ANNA = { files: { "notes.txt": (text: string) => text.replace("Anna", "Eva") } };
 const add = (text: string): Change => (before) => `${before}${text}\n`;
 const is = (text: string): Change => () => text;
 const report = (source: string, lines: string, name = "report.md"): Change => is(`# Report: ${name}\n\nSource: ${source}\n\n${lines}\n`);
@@ -51,6 +52,17 @@ const edits: readonly (readonly [string, Outcome])[] = [
   ['Replace the entire line 2 in notes.txt with "Call Ben"', { files: { "notes.txt": line(2, "Call Ben") } }],
   ['Replace the first and second line of notes.txt with "Call Ben"', { refused: /one line a new text at a time, not lines 1-2/ }],
   ["Replace every Anna with Eva in notes.txt", { files: { "notes.txt": swap("Anna", "Eva") } }],
+  ["Replace Anna with Eva in notes.txt, but leave the first one", { refused: /leave the first one/ }],
+  ["Replace Anna with Eva in notes.txt once", FIRST_ANNA],
+  ["Replace Anna with Eva in notes.txt, but only the first one", FIRST_ANNA],
+  ['Replace the first "Anna" with "Eva" in notes.txt', FIRST_ANNA],
+  ["Replace the first occurrence of Anna with Eva in notes.txt", FIRST_ANNA],
+  ["Replace Anna with Eva once in notes.txt", FIRST_ANNA],
+  ["Replace Anna with pick the first one in notes.txt", { files: { "notes.txt": swap("Anna", "pick the first one") } }],
+  ["Replace Anna with exactly once in notes.txt", { refused: /"exactly once"/ }],
+  ["Replace Anna with Eva (only the first one) in notes.txt", { refused: /only the first one/ }],
+  ['Replace every "Anna" with "Eva" once in notes.txt', { refused: /only the first match/ }],
+  ['Replace the second "Anna" with "Eva" in notes.txt', { refused: /name its line/ }],
   ["Replace all occurrences of Anna with Eva in notes.txt", { files: { "notes.txt": swap("Anna", "Eva") } }],
   ["Replace Anna with Eva everywhere in notes.txt", { files: { "notes.txt": swap("Anna", "Eva") } }],
   ["Replace the word milk with the word bread in notes.txt", { files: { "notes.txt": swap("milk", "bread") } }],
@@ -121,6 +133,7 @@ const additions: readonly (readonly [string, Outcome])[] = [
   ['Append "Read this (do not edit the file)" to notes.txt', { files: { "notes.txt": add("Read this (do not edit the file)") } }],
   ['Append "Note: do not touch - *never* change it" to notes.txt', { files: { "notes.txt": add("Note: do not touch - *never* change it") } }],
   ['Append "Feed the cat" to notes.txt', { files: { "notes.txt": add("Feed the cat") } }],
+  ['Append "Feed the cat" once to notes.txt', { files: { "notes.txt": add("Feed the cat") } }],
   ["Append Feed the cat to notes.txt", { files: { "notes.txt": add("Feed the cat") } }],
   ['Add the line "Feed the cat" to notes.txt', { files: { "notes.txt": add("Feed the cat") } }],
   ['Add "Feed the cat" to the end of notes.txt', { files: { "notes.txt": add("Feed the cat") } }],
@@ -185,6 +198,9 @@ const settings: readonly (readonly [string, Outcome])[] = [
   ["Set replicas to 3 in app.yaml", { files: { "app.yaml": swap("replicas: 2", "replicas: 3") } }],
   ["Set debug to true in app.yaml", { files: { "app.yaml": swap("debug: false", "debug: true") } }],
   ["Set the name to shop in app.yaml", { files: { "app.yaml": swap("name: demo", "name: shop") } }],
+  ["Set the name to NO in app.yaml", { files: { "app.yaml": swap("name: demo", 'name: "NO"') } }],
+  ["Set debug to on in app.yaml", { files: { "app.yaml": swap("debug: false", "debug: on") } }],
+  ["Set port=9090 host=example.com in config.ini", { refused: /more than one change/ }],
   ["Set colour to red in config.ini", { refused: /colour/ }],
   ["Set port to 9090", { refused: /Name the file/ }],
   ["Set port and host in config.ini", { refused: /config\.ini/ }],
@@ -211,7 +227,8 @@ const reports: readonly (readonly [string, Outcome])[] = [
   ["Extract colour from package.json into report.md", { refused: /colour/ }],
   ["Extract version from missing.json into report.md", { refused: /missing\.json/ }],
   ["Write a report about the project to report.md", { refused: /report\.md/ }],
-    ["Compare README.md with docs/guide.md and write the differences to report.md", { refused: /report\.md|docs\/guide\.md/ }],
+  ["Read README.md only and write a summary to report.md", { files: { "report.md": README_REPORT } }],
+  ["Compare README.md with docs/guide.md and write the differences to report.md", { refused: /report\.md|docs\/guide\.md/ }],
 ];
 
 const commands: readonly (readonly [string, Outcome])[] = [
@@ -235,12 +252,24 @@ const commands: readonly (readonly [string, Outcome])[] = [
   ["Run npm test and save the output to out.txt", { refused: /what a command prints/ }],
   ["Run the thing", { refused: /command/ }],
   ["Run rm -rf build", { refused: /rm -rf build/ }],
+  ["Run npm test && npm run build", { runs: ["npm test", "npm run build"] }],
+  ["Run npm test | tee out.txt", { refused: /can't run "Run npm test \| tee out\.txt"\..*one program per step/ }],
+  ["If npm test passes, run npm run build", { runs: ["npm test", "npm run build"] }],
+  ["Run npm test and if it passes run npm run build", { runs: ["npm test", "npm run build"] }],
+  ["Run npm test and if it fails run npm run build", { refused: /if it fails/ }],
+  ["Run npm test. If it passes, run npm run build, otherwise run npm run lint.", { refused: /otherwise/ }],
+  ["Run npm test and if it fails tell me", { runs: ["npm test"] }],
+  ["Run npm test and stop if it fails", { runs: ["npm test"] }],
   ["Do not run npm test. Run npm run build.", { runs: ["npm run build"] }],
   ["Run npm test. Do not run npm test.", { refused: /Do not run npm test/ }],
 ];
 
 const severalSteps: readonly (readonly [string, Outcome])[] = [
   ["Replace milk with bread in notes.txt and run npm test", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
+  ["After you replace milk with bread in notes.txt, run npm test.", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
+  ["Before you run npm test, replace milk with bread in notes.txt.", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
+  ["First in notes.txt, replace milk with bread, and then run npm test.", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
+  ["In notes.txt, replace milk with bread and also run npm test", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
   ["Replace milk with bread in notes.txt, then run npm test.", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
   ["Run npm test and then replace milk with bread in notes.txt", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
   ["1. Replace milk with bread in notes.txt\n2. Set port to 9090 in config.ini", { files: { "notes.txt": swap("milk", "bread"), "config.ini": swap("8080", "9090") } }],
@@ -252,9 +281,12 @@ const severalSteps: readonly (readonly [string, Outcome])[] = [
   ["Replace milk with bread in notes.txt and email the result to Anna", { files: { "notes.txt": swap("milk", "bread") } }],
   ["Set version to 2.0.0 in package.json, run npm test and push", { files: { "package.json": swap("1.2.3", "2.0.0") }, runs: ["npm test"] }],
   ["Replace milk with bread in notes.txt and make it nicer", { refused: /make it nicer/ }],
+  ["Replace milk with bread in notes.txt; Anna with Eva in data.csv", { refused: /Anna with Eva in data\.csv/ }],
+  ["Replace milk with bread in notes.txt. README.md: Demo -> Shop", { refused: /README\.md: Demo/ }],
+  ["Run npm test and only then replace milk with bread in notes.txt", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
   ["Run npm test, npm run lint and npm run build", { runs: ["npm test", "npm run lint", "npm run build"] }],
   ["Replace milk with bread in notes.txt. npm test must pass.", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
-  ["Replace milk with bread in notes.txt and if it works append Done to notes.txt", { refused: /if it works/ }],
+  ["Replace milk with bread in notes.txt and if it works append Done to notes.txt", { files: { "notes.txt": (t) => add("Done")(swap("milk", "bread")(t)) } }],
   ["Replace Anna with Eva in notes.txt and also in data.csv", { files: { "notes.txt": swap("Anna", "Eva"), "data.csv": swap("Anna", "Eva") } }],
   ["Before you replace milk with bread in notes.txt, run npm test", { files: { "notes.txt": swap("milk", "bread") }, runs: ["npm test"] }],
   ["Read notes.txt and replace milk with bread", { files: { "notes.txt": swap("milk", "bread") } }],
@@ -286,17 +318,27 @@ const rulesBesideWork: readonly (readonly [string, Outcome])[] = [
   ["Do not edit anything except notes.txt. Replace Ben with Bob in data.csv.", { refused: /Do not edit anything except notes\.txt/ }],
   ["Never edit package.json. Set version to 2.0.0 in package.json.", { refused: /Never edit package\.json/ }],
   ["Work offline. Replace milk with bread in notes.txt.", { files: { "notes.txt": swap("milk", "bread") } }],
+  ["Replace milk with bread in notes.txt. Stick to notes.txt.", { files: { "notes.txt": swap("milk", "bread") } }],
+  ["Protect notes.txt. Replace milk with bread in notes.txt.", { refused: /Protect notes\.txt/ }],
 ];
 
 const milk: Outcome = { files: { "notes.txt": swap("milk", "bread") } };
 /** What people say around the step itself: who asks, why, how, and in which mode. */
 const phrasing: readonly (readonly [string, Outcome])[] = [
+  ["Replace milk with bread in notes.txt Do not touch README.md", milk],
+  ["Replace milk with bread in notes.txt dont touch README.md", milk],
+  ['Replace "milk" with "bread" in notes.txt No network access', milk],
+  ["In notes.txt, replace milk with bread Do not touch README.md", { refused: /In notes\.txt/ }],
+  ["Run node scripts/check.mjs Do not touch README.md", { runs: ["node scripts/check.mjs"] }],
   ["Task: replace milk with bread in notes.txt", milk],
   ["Goal: Replace milk with bread in notes.txt", milk],
   ["Update notes.txt: replace milk with bread", milk],
   ["Fix the typo in notes.txt: replace milk with bread", milk],
   ["Quickly replace milk with bread in notes.txt", milk],
   ["Replace milk with bread in notes.txt as soon as possible", milk],
+  ["Replace milk with bread in notes.txt right now, with care", milk],
+  ["Replace milk with bread globally in notes.txt", milk],
+  ["Replace milk with globally in notes.txt", { files: { "notes.txt": swap("milk", "globally") } }],
   ["Replace milk with bread in notes.txt because we ran out of it", milk],
   ["Replace milk with bread in notes.txt to fix the typo", milk],
   ["Replace milk with bread in notes.txt so that the list is right", milk],

@@ -11,7 +11,7 @@ import {
   isNegativeClause,
   type MissionNegativeConstraints,
 } from "./missionConstraints.ts";
-import { CONDITION_LEAD_RE, GOAL_HELP, goalClauses, isFiller, isManner, leadsWithVerb, rulesAgainstReading, unreadWords } from "./missionGoalSteps.ts";
+import { CONDITION_LEAD_RE, GOAL_HELP, goalClauses, isFiller, isManner, leadsWithVerb, NAMES_LINES_RE, rulesAgainstReading, unreadWords } from "./missionGoalSteps.ts";
 import { protectedLinesFor, protectionsFor, takeLineProtections } from "./missionLineProtections.ts";
 import { describeSpans, maskQuotedText, QUOTED, spansInclude, tidyGoal } from "./missionLineRefs.ts";
 import {
@@ -230,7 +230,7 @@ const RUNNER_RE = new RegExp(
 );
 /** Where the sentence goes on behind a command that is not in quotes. */
 const SENTENCE_WORD =
-  "(?:and|or|then|if|before|after|but|while|unless|when|until|so|to|for|in|on|at|with|without|from|into|as|which|that|it|please|again|now|first|once|twice|because|except|every|today|tomorrow|later|instead|also|too|here|there|locally|only|quickly|slowly|carefully|afterwards?|finally|immediately|yourself|\\w+\\s+times)(?=[\\s.,;:!?]|$)";
+  "(?:do\\s+not|don['\u2019]?t|never|and|or|then|if|before|after|but|while|unless|when|until|so|to|for|in|on|at|with|without|from|into|as|which|that|it|please|again|now|first|once|twice|because|except|every|today|tomorrow|later|instead|also|too|here|there|locally|only|quickly|slowly|carefully|afterwards?|finally|immediately|yourself|\\w+\\s+times)(?=[\\s.,;:!?]|$)";
 const ARGUMENT_RE = new RegExp(`\\s+(?!${SENTENCE_WORD})((?:[^\\s"'\`,]|"[^"\\n]*"|'[^'\\n]*')+)`, "iy");
 /** These take a word behind them for an argument only where it looks like one: "npm test quickly" does not. */
 const TAKES_FLAGS_RE = /^(?:npm|pnpm|yarn|pytest|git|dotnet)\b/i;
@@ -374,17 +374,24 @@ function extractLoopbackHttpIntents(text: string): ExtractedHttpIntent[] {
   return out.slice(0, 3);
 }
 
-/** Puts "Write report after running tests", "Run a before replacing b" and "Before writing report, run tests" in the order of the work. */
+const DOING_RE = /^\w+ing\b/i;
+/** Puts "Write report after running tests", "Run a before replacing b", "After you run a, replace b" and "Before writing report, run tests" in the order of the work. */
 function reorderTemporalClauses(clauses: readonly string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < clauses.length; i += 1) {
     const clause = clauses[i] ?? "";
     const next = (clauses[i + 1] ?? "").trim();
-    const deferred = /^before\s+(?:you\s+)?(.+)$/is.exec(clause)?.[1]?.trim();
-    if (deferred && next && !isNegativeClause(next)) {
-      out.push(next, deferred);
-      i += 1;
-      continue;
+    const [, when, other = ""] = /^(before|after|once)\s+(?:you\s+)?(.+)$/is.exec(clause) ?? [];
+    if (when && next && !isNegativeClause(next)) {
+      if (when.toLowerCase() === "before") {
+        out.push(next, other);
+        i += 1;
+        continue;
+      }
+      if (leadsWithVerb(other) || DOING_RE.test(other)) {
+        out.push(other);
+        continue;
+      }
     }
     const m = /^(.+?)\s+(after|before)\s+(?!that\b)(.+)$/is.exec(maskQuotedText(clause));
     const first = clause.slice(0, (m?.[1] ?? "").length).trim();
@@ -392,7 +399,7 @@ function reorderTemporalClauses(clauses: readonly string[]): string[] {
     // "Run npm test before you commit"
     const own = /^(?:you|we|i)\s+(.+)$/is.exec(behind)?.[1];
     const second = own !== undefined && leadsWithVerb(own) ? own : behind;
-    const areSteps = second === own || /^\w+ing\b/i.test(second) || COMMAND_INTENT_RE.test(second) || WRITE_OR_EDIT_INTENT_RE.test(second) || RESEARCH_INTENT_RE.test(second);
+    const areSteps = second === own || DOING_RE.test(second) || COMMAND_INTENT_RE.test(second) || WRITE_OR_EDIT_INTENT_RE.test(second) || RESEARCH_INTENT_RE.test(second);
     if (!m || !areSteps || isFiller(clause)) out.push(clause);
     else out.push(...(m[2]?.toLowerCase() === "after" ? [second, first] : [first, second]));
   }
@@ -404,13 +411,15 @@ const FRAGMENT_RE = /^(?:(?:in|on|at|for|from|with|by|of|to|into|within|inside|o
 /** "The file has 4 lines" only tells something; "the last line should stay" does not. */
 const REMARK_RE = /^(?:(?:and|but|so)\s+)*(?:it|this|that|there|they|we|i|you|(?:the|my|our|a)(?:\s+(?!lines?\b)[\w.-]+){1,3}?|[\w./-]+\.\w+)\s+(?:has|have|is|are|was|were|contains?|holds?|needs?|looks?)\b/i;
 
-const NAMES_LINES_RE = /\blines?\b/i;
+/** "Leaving the first one", "but keep the last foo" */
+const KEEPS_ONE_RE = /^(?:(?:and|but|while)\s+)*(?:keep|leav|preserv|without)\w*\s.*\b(?:first|second|third|last|\d+(?:st|nd|rd|th))\b/i;
 
 /** Why a part of a goal that became no step stops the rest of it, or null when it is a wish or remark of its own. */
-function whyUnclear(words: string): string | null {
+function whyUnclear(words: string, namesFile: boolean): string | null {
   const masked = maskQuotedText(words);
   const said = words.slice(0, 160);
-  if (REMARK_RE.test(masked)) return null;
+  if (KEEPS_ONE_RE.test(masked)) return `I can't follow "${said}": I can change every match, or only the first one. To change another one, name its line, such as "on line 2".`;
+  if (isManner(words) || REMARK_RE.test(masked)) return null;
   const isChange = LEADS_WITH_CHANGING_RE.test(masked);
   if (NAMES_LINES_RE.test(masked) && !isChange) {
     const number = /\blines?\s+(\d+)/i.exec(masked)?.[1];
@@ -418,7 +427,7 @@ function whyUnclear(words: string): string | null {
       ? `I could not tell what "${said}" asks for. To change only that line, write "on line ${number}"; to keep it as it is, write "leave line ${number} alone".`
       : `I could not tell which lines "${said}" means. Write the line number, such as "on line 2" or "on lines 2-4".`;
   }
-  const isPart = (FRAGMENT_RE.test(masked) && !leadsWithVerb(masked)) || /\b(?:too|either|as\s+well)$/i.test(words) || (isChange && NAMES_LINES_RE.test(masked));
+  const isPart = ((namesFile || FRAGMENT_RE.test(masked)) && !leadsWithVerb(masked)) || /\b(?:too|either|as\s+well)$/i.test(words) || (isChange && NAMES_LINES_RE.test(masked));
   return isPart ? `I could not turn "${said}" into a step. ${GOAL_HELP}` : null;
 }
 
@@ -859,7 +868,7 @@ export function decomposeNaturalLanguageGoal(
 
     if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
     if (clause.toLowerCase() === goal.toLowerCase()) continue;
-    const unclear = isManner(clause) ? null : whyUnclear(clause);
+    const unclear = whyUnclear(clause, filesInClause.length > 0);
     if (unclear !== null) refuse(unclear, clause, filesInClause[0]);
     else leftOut.push(clause.slice(0, 160));
   }
@@ -889,8 +898,15 @@ export function decomposeNaturalLanguageGoal(
     const rule = rules.find((c) => file !== undefined && c.toLowerCase().includes(file)) ?? rules[0] ?? (constraints.readOnly ? "read-only" : "");
     // The rest of his sentence may hold an exception: "do not edit anything except a.ts".
     const from = Math.max(0, goal.indexOf(rule));
-    const said = goal.startsWith(rule, from) ? rule + (/^(?:[^.!?\n;]|\.(?=\w))*/.exec(goal.slice(from + rule.length))?.[0] ?? "") : rule;
-    refuse(said ? `Your goal says "${said.slice(0, 160)}", which forbids "${wish}". Leave out the one you don't want.` : `Your goal leaves out what "${wish}" would change. Leave one of the two out.`, wish);
+    const said = rule && goal.startsWith(rule, from) ? rule + (/^(?:[^.!?\n;]|\.(?=\w))*/.exec(goal.slice(from + rule.length))?.[0] ?? "") : rule;
+    refuse(
+      said
+        ? `Your goal says "${said.slice(0, 160)}", which forbids "${wish}". Leave out the one you don't want.`
+        : DANGEROUS_SHELL_CHAIN_RE.test(wish)
+          ? `I can't run "${wish}". A mission runs one program per step, without pipes, redirects or other signs of the shell, and never sudo, curl, wget or rm -rf. Write one step for each program, for example: Run npm test. Run npm run build.`
+          : `Your goal leaves out what "${wish}" would change. Leave one of the two out.`,
+      wish,
+    );
   }
   // Only looking is no result when the goal asked for more than that.
   const isExternal = (n: HtnLeafNodeSpec): boolean => n.scopedInputs?.["phase"] === "external_submit";

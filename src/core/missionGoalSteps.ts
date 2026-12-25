@@ -1,6 +1,6 @@
 import { type GoalSegment, isNegativeClause, joinLeaveLists, splitGoalSegmentsDetailed, withoutModeBehind } from "./missionConstraints.ts";
 import { findNumberedReferences, maskQuotedText, NUMBER_SOURCE, QUOTED } from "./missionLineRefs.ts";
-import { extractMentionedFiles, FILE_PATH_TOKEN_SOURCE, NAME_CHARS } from "./missionPaths.ts";
+import { extractMentionedFiles, FILE_PATH_TOKEN_SOURCE, NAME_CHARS, onOneLine } from "./missionPaths.ts";
 
 /**
  * The steps of a goal, one clause each (`src/core/missionGoalSteps.ts`).
@@ -18,22 +18,24 @@ const FILE = `["'\`]?(?:${FILE_PATH_TOKEN_SOURCE}|(?:[${NAME_CHARS}]+/)*\\.[a-zA
 const has = (source: string, flags = "i"): RegExp => new RegExp(source, flags);
 
 const FILLER = "(?:(?:and|then|also|please|now|next|finally|first|just|afterwards|so)\\s+)*";
-const PLACE_ONLY_RE = has(`^${FILLER}(?:only\\s+)?(?:on|in|at|inside|within)\\s+(?:the\\s+)?(?:file\\s+)?(?:${FILE}|(?:[\\w-]+\\s+){0,3}lines?\\b)`);
+/** "First, in b.txt": matches only what stands before the place. */
+const PLACE_ONLY_RE = has(`^${FILLER}(?=(?:only\\s+)?(?:on|in|at|inside|within)\\s+(?:the\\s+)?(?:file\\s+)?(?:${FILE}|(?:[\\w-]+\\s+){0,3}lines?\\b))`);
 const CHANGE_LEAD_RE = has(`^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make|fix)\\b`);
 const ANY_VERB_LEAD_RE = has(
   `^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make|fix|write|create|save|generate|produce|output|record|document|export|put|store|append|add|insert|delete|remove|erase|drop|clear|move|copy|sort|extract|pull|get|collect|gather|take|list|read|open|show|find|search|inspect|check|verify|audit|scan|review|analy[sz]e|summari[sz]e|count|run|execute|test|build|compile|lint|publish|deploy|release|submit|send|push|merge|commit|email|do|don't|don\u2019t|never|keep|leave|preserve|stop|wait|install|start)\\b`,
 );
 /** "If it works", "only when it is there": when to do a step. */
 export const CONDITION_LEAD_RE = has(`^${FILLER}(?:only\\s+(?:if|when)|unless|if|when|whenever|once|until|in\\s+case|provided|assuming|as\\s+(?:soon|long)\\s+as|should)\\b`);
-const LIMIT_LEAD_RE = has(`^${FILLER}(?:only|except|unless|if|when|apart\\s+from|other\\s+than)\\b`);
+const LIMIT_LEAD_RE = has(`^${FILLER}(?:only|except|unless|if|when|apart\\s+from|other\\s+than|once(?=[\\s.]*$)|the\\s+(?:very\\s+)?first\\s+(?:one|match|occurrence|instance))\\b`);
 export const leadsWithVerb = (text: string): boolean => ANY_VERB_LEAD_RE.test(text);
 const LISTS_THINGS_RE = has(`^${FILLER}(?:write|create|save|generate|produce|output|record|export|put|store|extract|pull|get|collect|gather|copy|take|list)\\b`);
 const TAKES_TEXT_RE = has(`^${FILLER}(?:write|save|append|add|put|replace|change|set|update)\\b`);
 const ENDS_IN_LINES_RE = has(`\\blines?\\s+(?:${NUMBER_SOURCE}|\\d+\\s*-\\s*\\d+)(?:\\s*,\\s*(?:\\d+))*$`);
 const STARTS_WITH_NUMBERS_RE = has(`^(?:and\\s+)?(?:lines?\\s+)?(?:\\d+|${NUMBER_SOURCE})\\b`);
 const FILES_ONLY_RE = has(`^(?:and\\s+)?(?:in\\s+)?${FILE}(?:\\s*(?:,|and|&)\\s*(?:and\\s+)?${FILE})*[.\\s]*$`);
-const FROM_FILE_ONLY_RE = has(`^${FILLER}from\\s+(?:the\\s+)?(?:file\\s+)?${FILE}$`);
+const FROM_FILE_ONLY_RE = has(`^${FILLER}(?=from\\s+(?:the\\s+)?(?:file\\s+)?${FILE}$)`);
 const NAMES_A_FILE_RE = has(FILE);
+export const NAMES_LINES_RE = /\blines?\b/i;
 /** "in b.txt" + "not a.txt" */
 const NOT_THESE_FILES_RE = has(`^(?:(?:and|but)\\s+)?not\\s+(?:in\\s+|to\\s+|on\\s+)?${FILE}(?:\\s*(?:,|and|or|&)\\s*(?:(?:and|or|in)\\s+)*${FILE})*[.\\s]*$`);
 
@@ -41,7 +43,7 @@ const SAVES_IT_RE = has(
   `^${FILLER}(?:save|write|put|store|record|export|output|copy|append|add|list|collect)\\s+(?:it|them|that|this|those|these|(?:the|its|their|your)\\s+(?:results?|output|values?|summary|report|contents?|findings|list|count|number|total|answer)|what\\s+(?:you\\s+(?:find|found|read|see|saw)|it\\s+says))\\s+(?:all\\s+)?(?:in|to|into|as|under)\\s+(?:a\\s+|the\\s+)?(?:(?:new\\s+)?(?:file|report)\\s+)?(?:named\\s+|called\\s+)?(${FILE})[.\\s]*$`,
 );
 const EXTRACT_LEAD_RE = has(`^${FILLER}(?:extract|pull|get|copy|collect|gather|take|list|find|read)\\b`);
-const LOOKS_AT_RE = has(`^${FILLER}(?:read|open|inspect|summari[sz]e|analy[sz]e|review|check|look\\s+at|go\\s+through|scan)\\s+(?:the\\s+)?(?:file\\s+)?(${FILE})[.\\s]*$`);
+const LOOKS_AT_RE = has(`^${FILLER}(?:only\\s+)?(?:read|open|inspect|summari[sz]e|analy[sz]e|review|check|look\\s+at|go\\s+through|scan)\\s+(?:(?:only|through|all\\s+of)\\s+)?(?:the\\s+)?(?:file\\s+)?(${FILE})(?:\\s+(?:only|first|carefully))?[.\\s]*$`);
 const LOOKS_FOR_RE = has(`^${FILLER}(?:read|open|inspect|review|check|search|look\\s+(?:at|in|into|through)|go\\s+through|scan)\\s+(?:the\\s+)?(?:file\\s+)?(${FILE})\\s+for\\s+(.+)$`);
 const COUNTS_RE = has(`^${FILLER}(?:count|add\\s+up)\\s+(.+)$`);
 const WRITES_ABOUT_IT_RE = has(`^${FILLER}(?:write|create|save|generate|make|produce)\\b`);
@@ -71,11 +73,12 @@ function joinParts(before: string, part: string, afterComma: boolean): string | 
   const lines = EDIT_LEAD_RE.test(before) ? onlyLines(part) : null;
   if (lines !== null) return `${withoutStop(before)} on ${lines}`;
   const mask = maskQuotedText(before);
-  if (PLACE_ONLY_RE.test(before) && !/\b(?:to|with|from)\b/i.test(mask) && CHANGE_LEAD_RE.test(part)) {
+  const from = EXTRACT_LEAD_RE.test(part) ? FROM_FILE_ONLY_RE.exec(before) : null;
+  const place = from ?? (CHANGE_LEAD_RE.test(part) && !/\b(?:to|with|from)\b/i.test(mask) ? PLACE_ONLY_RE.exec(before) : null);
+  if (place) {
     // Two places for one change would be a contradiction, so both parts stay as they are.
-    return NAMES_A_FILE_RE.test(before) && NAMES_A_FILE_RE.test(part) ? null : `${part} ${before}`;
+    return !from && NAMES_A_FILE_RE.test(before) && NAMES_A_FILE_RE.test(part) ? null : `${part} ${before.slice(place[0].length)}`;
   }
-  if (FROM_FILE_ONLY_RE.test(before) && EXTRACT_LEAD_RE.test(part)) return `${part} ${before}`;
   const saved = SAVES_IT_RE.exec(part);
   if (saved?.[1] && NAMES_A_FILE_RE.test(before)) {
     const looked = LOOKS_AT_RE.exec(before);
@@ -124,7 +127,7 @@ function splitBehindPlace(text: string): string[] {
   for (const m of mask.matchAll(STEP_BEHIND_PLACE_RE)) {
     const end = m.index + m[0].length;
     const tail = mask.slice(end);
-    if (!NAMES_A_FILE_RE.test(tail) && !/\blines?\b/i.test(tail)) return [text.slice(0, end - (m[1]?.length ?? 0)), text.slice(end)];
+    if (!NAMES_A_FILE_RE.test(tail) && !NAMES_LINES_RE.test(tail)) return [text.slice(0, end - (m[1]?.length ?? 0)), text.slice(end)];
   }
   return [text];
 }
@@ -221,9 +224,10 @@ const FILLER_WORDS = [
   "please|kindly|thanks?(?:\\s+you)?|cheers|hello|hi|hey|astra|navi|ok(?:ay)?|for\\s+me|(?:make|be)\\s+sure\\s+to|remember\\s+to|try\\s+to|ask\\s+me(?:\\s+first|\\s+before\\s+(?:you\\s+)?(?:do|doing|change|changing)\\s+(?:it|that|this|anything))?",
   "step\\s+\\d+|\\d+[.)]|first(?:ly)?|then|next|now|finally|lastly|also|too|as\\s+well|again|instead|just|so|and|but|after(?:wards|\\s+that)|(?:once|when)\\s+(?:that['\u2019]?s|that\\s+is|it['\u2019]?s|it\\s+is)?\\s*done",
   "(?:let\\s+me\\s+know|tell\\s+me|notify\\s+me|report\\s+back)(?:\\s+(?:when|once|if|after|as\\s+soon\\s+as|whether|that)\\s+(?:it|that|this|you|everything|all)\\b[^.\\uE000]*|\\s+the\\s+result)?$",
+  "(?:stop|abort)\\s+(?:(?:if|when|once|as\\s+soon\\s+as)\\s+(?:it|that|this|something|anything|one|a\\s+step)\\s+(?:fails?|breaks?|goes\\s+wrong)|(?:on|at)\\s+(?:the\\s+first\\s+|an?\\s+)?(?:errors?|failures?))|(?:if|when)\\s+(?:it|that|this|something|anything)\\s+(?:fails?|breaks?|goes\\s+wrong)\\s*,?\\s*(?:stop|abort|tell\\s+me|let\\s+me\\s+know)",
   "(?:verify|verifying|confirm|confirming|(?:double[- ]?)?check|save)(?=\\W*$|\\s+(?:it|that|them|this|everything|the|my|all)\\b)(?:\\s+(?:it|that|them|this|everything|(?:(?:all|the|my)\\s+)+(?:results?|files?|changes?|contents?|edits?|document|work)))?(?=\\W*$)",
   "(?:there(?:['\u2019]?s|\\s+is)|(?:(?:it|that)\\s+)?has|(?:it|that)(?:['\u2019]?s|\\s+is))\\s+an?\\s+(?:typo|mistake|misspelling|spelling\\s+(?:error|mistake))",
-  "carefully|quickly|immediately|right\\s+away|asap|as\\s+soon\\s+as\\s+possible|today|be\\s+careful|(?:(?:do\\s+not|don['\u2019]?t|not\\s+to|without)\\s+break(?:ing)?\\s+anything)|(?:start|begin)\\s+(?:by|with)|that(?:['\u2019]?s|\\s+is)\\s+(?:it|all)(?:\\s+i\\s+(?:need|want))?|nothing\\s+more|asking\\s+me",
+  "carefully|with\\s+care|quickly|immediately|at\\s+once|right\\s+(?:away|now)|asap|as\\s+soon\\s+as\\s+possible|today|be\\s+careful|(?:(?:do\\s+not|don['\u2019]?t|not\\s+to|without)\\s+break(?:ing)?\\s+anything)|(?:start|begin)\\s+(?:by|with)|that(?:['\u2019]?s|\\s+is)\\s+(?:it|all)(?:\\s+i\\s+(?:need|want))?|nothing\\s+more|asking\\s+me",
   "(?:in|inside|within|from)\\s+(?:this|the|my|our)\\s+(?:(?:current|project|whole)\\s+)?(?:folder|directory|workspace|project|repo(?:sitory)?)(?:\\s+(?:root|folder|directory))?",
   "for\\s+(?:the|our|my|this)\\s+(?:(?:next|new|upcoming)\\s+)?(?:release|version|launch|demo|build|review|deploy(?:ment)?|meeting)",
 ].join("|");
@@ -231,7 +235,7 @@ const FILLER_RE = has(`(?<![\\w'\u2019./-])(?:${FILLER_WORDS})(?![\\w'\u2019/-])
 
 /** What is left of some words without filler and punctuation, "" when that is nothing. */
 export function unreadWords(words: string): string {
-  const said = words.replace(/\s+/g, " ").replace(/^[\s,;:.!?()-]+|[\s,;:.!?(-]+$/g, "");
+  const said = onOneLine(words).replace(/^[\s,;:.!?()-]+|[\s,;:.!?(-]+$/g, "");
   return /[^\s,;:.!?()-]/.test(maskQuotedText(said).replace(FILLER_RE, " ")) ? said : "";
 }
 

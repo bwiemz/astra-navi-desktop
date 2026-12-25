@@ -29,7 +29,7 @@ const CLOSING_QUOTE: Readonly<Record<string, string>> = {
  * for one inside the text ("say "hi"", 'don't'); a single quote with no better match is an
  * apostrophe.
  */
-export function closingQuoteIndex(text: string, open: number): number {
+function closingQuoteIndex(text: string, open: number): number {
   const opening = text[open] ?? "";
   const closing = CLOSING_QUOTE[opening];
   if (closing === undefined) return -1;
@@ -67,6 +67,8 @@ export function maskQuotedText(text: string): string {
 /** How a restriction begins, and a step. */
 const RULE_LEAD = "(?:please\\s+)?(?:do\\s+not|don['\u2019]?t|never|without|avoid|leave|(?:under|on|at)\\s+no|no\\s+(?:other|further|more|network|internet|web|commands?|changes|edits))(?![a-z\\d])";
 const STEP_LEAD = "(?:please\\s+)?(?:replace|change|set|add|append|write|swap|rename|update|insert|turn|delete|remove|create|extract|read|run|execute)\\b";
+const RUN_LINE = "(?:(?:npm|pnpm|yarn)\\s+(?:test|run\\s+[\\w:-]+)|node\\s+[\\w./-]+\\.[cm]?[jt]s|pytest)(?![\\w/])";
+const WORKS = "(?:works?|worked|pass(?:es|ed)?|succeed(?:s|ed)?|(?:is|are|was|were|has|have)\\s+(?:ok(?:ay)?|fine|green|successful|done|finished|passed|worked|succeeded))";
 const SENTENCE_START = "(?<=^|[.!?;,]\\s|\\n\\s?(?:(?:[-*\u2022]|\\d+[.)])\\s)?)";
 /** What a part of a goal is called: "Task", "one more thing", "important". */
 const LABEL =
@@ -87,7 +89,12 @@ const REWRITES: readonly Rewrite[] = [
   // "Fix d.ts (do not touch a.ts)", "fix d.ts - do not touch a.ts", "**do not** touch a.ts"
   [new RegExp(`\\s*(?:\\(((?:${RULE_LEAD}|(?:stay|work)\\s+offline)[^()]*)\\)|\\[(${RULE_LEAD}[^[\\]]*)\\])`, "dgi"), (part) => `. ${part(1)}${part(2)}. `],
   [new RegExp(`(?<=\\S) -{1,2} (?=${RULE_LEAD})`, "dgi"), () => ". "],
+  // "... in a.txt Do not touch b.txt": the full stop that was forgotten.
+  [new RegExp("(?<=\\w\\.[a-z]\\w{0,7}|\uE000|\\btests?(?=\\s+(?-i:[A-Z])))\\s+(?=(?:please\\s+)?(?:(?-i:Do\\s+not|Don['\u2019]?t|Never|Leave|No\\s+[a-z])|(?:do\\s+not|don['\u2019]?t|never)\\s+(?:touch|change|edit|modify|alter|delete|remove|rename|overwrite|run|install|download|commit|push)\\b))", "dgi"), () => ". "],
   [new RegExp(`(?<![\\w*/.])([*_]{1,3})(${RULE_LEAD}[^*_\\n]*)\\1(?:(\\s)(?=(?-i:[A-Z]))|(?![\\w/]))`, "dgi"), (part) => `${part(2)}${part(3) && ". "}`],
+  // A step that fails ends the mission, so "if npm test passes, ..." and "... and if it works, ..." are the order of the steps.
+  [new RegExp(`${SENTENCE_START}(?:only\\s+)?(?:if|once|when|after)\\s+(${RUN_LINE})\\s+${WORKS}\\s*,?\\s*(?:then\\s+)?(?=${STEP_LEAD})`, "dgi"), (part) => `Run ${part(1)}, then `],
+  [new RegExp(`(?<=\\S)(?:[.,;]?\\s+(?:(?:and|but|then)\\s+)*(?:(?:only\\s+)?(?:if|once|when|after)\\s+(?:it|that|this|they)\\s+(?:all\\s+)?${WORKS}|on\\s+success|only\\s+then)\\s*,?\\s*(?:then\\s+)?(?=${STEP_LEAD})|\\s*&&\\s*(?=${RUN_LINE}))`, "dgi"), () => ", then "],
   // "Task: replace x with y", "important: do not touch a.ts", "however, do not touch a.ts"
   [new RegExp(`${SENTENCE_START}(?:${LABEL}\\s?:\\s+(?:[-*\u2022]\\s+)?|${OPENER}\\s?,?\\s+)+(?=${RULE_LEAD}|${STEP_LEAD})`, "dgi"), () => ""],
   // "Change only a.txt: replace x with y"
@@ -219,7 +226,7 @@ export function findNumberedReferences(masked: string): FoundReference[] {
   return found.sort((a, b) => a.start - b.start);
 }
 
-export interface LineScope {
+interface LineScope {
   /** Lines the edit is limited to; none means the whole file. */
   readonly spans: readonly LineSpan[];
   /** Where in the clause they are named, as offsets, in order. */
@@ -252,7 +259,7 @@ const WHOLE_FILE_LINES_RE = /\b(?:on|in|at|across|throughout)\s+(?:each|every|an
 const UNNUMBERED_LINE_RE =
   /\b(?:on|in|at|from|after|before|above|below|under|to)\s+(?!line\s+with\b)(?:(?!(?:and|with|to|in|on|at|of|for|from)\b)[\w'-]+\s+){0,4}?lines?\b(?!\s*[=:])/gi;
 /** "the last line" and the like, as the thing that is changed. */
-export const LINE_WITHOUT_NUMBER_RE =
+const LINE_WITHOUT_NUMBER_RE =
   /\b(?:last|final|bottom|top|next|previous|middle|penultimate|empty|blank|right|wrong|appropriate|relevant)(?:\s+(?!line)[\w'-]+)?\s+lines?\b(?!\s*[=:])/i;
 
 /** Places in a text that have a number but are no lines of the file. */

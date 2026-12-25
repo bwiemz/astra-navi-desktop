@@ -10,6 +10,7 @@ import {
   NAME_CHARS,
   PRONOUN_FILE_REF_RE,
   sanitizeRelativeWorkspacePath,
+  wordsIn,
 } from "./missionPaths.ts";
 import { GENERATED_REPORT_NAME_RE, MAX_REPORT_KEYS, readReportWish, type ReportWish } from "./missionReports.ts";
 import type { SurgicalFileEdit } from "./missionSurgicalEdits.ts";
@@ -58,6 +59,8 @@ class StepText {
   rest: string;
   /** Names files to be left alone. */
   spares = false;
+  /** Asks for the first match, not for every one. */
+  first = false;
 
   constructor(text: string) {
     this.text = text;
@@ -281,9 +284,19 @@ function aboutLeftOver(words: string, file: string, inContext = words): string {
 
 const LIMITS_PLACE_RE = /^(?:only|just|in|on|at|from|under|near|before|after|above|below|between|around|within|inside|until|up\s+to|onwards?|and\s+(?:below|above|after|everything))\b/i;
 
+const IT_APPEARS = "(?:\\s+(?:it|that|this|the\\s+(?:word|text))\\s+(?:appears?|occurs?|stands?|shows?\\s+up|is(?:\\s+(?:found|used))?))?";
 /** "Everywhere it appears" is what a change of text does anyway. */
-const EVERYWHERE_RE =
-  /(?<!\b(?:to|with|by|into|as)\s+)\b(?:everywhere|throughout|wherever|(?:in|at)\s+(?:all|every)\s+(?:places?|occurrences?))\b(?:\s+(?:it|that|this|the\s+(?:word|text))\s+(?:appears?|occurs?|stands?|shows?\s+up|is(?:\s+(?:found|used))?))?/i;
+const EVERYWHERE_RE = new RegExp(`(?<!\\b(?:to|with|by|into|as)\\s+)\\b(?:everywhere|globally|throughout|wherever|(?:in|at)\\s+(?:all|every)\\s+(?:places?|occurrences?))\\b${IT_APPEARS}`, "i");
+/** "Exactly once" and "at once" are texts of their own. */
+const ONCE = `(?<!\\b(?:to|with|by|into|as|at|than|exactly|least|most|not|only|just|and|but)\\s+)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?once\\b(?!\\s+(?!please\\b)[^\\s${TAKEN}])`;
+const ONCE_RE = new RegExp(ONCE, "i");
+/** "The first one" only behind a file, a line or a quoted text: "with pick the first one" is a text. */
+const FIRST_ONLY_RE = new RegExp(
+  `${ONCE}|(?<=[${TAKEN}${QUOTED}][\\s,(]*)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?(?:(?:in|at)\\s+)?the\\s+(?:very\\s+)?first\\s+(?:one|match|occurrence|instance|time)\\b(?!\\s+of\\b)${IT_APPEARS}(?:\\s+only)?`,
+  "i",
+);
+/** "The first occurrence of foo", 'the first "foo"' */
+const FIRST_OF_RE = new RegExp(`(?:\\b(?:only|just)\\s+)?\\bthe\\s+(?:very\\s+)?first\\s+(?:(?:occurrence|instance|match|mention)\\s+of\\s+(?=\\S)|(?=${QUOTED}))`, "i");
 const SECTION_RE = /\b(?:in|under|of|within|inside)\s+(?:the\s+)?(?:\[([\w .-]+)\]|([\w.-]+))\s+(?:section|block|group)\b/i;
 
 const UPDATES_RE = /\bupdat(?:e|ing)\b/i;
@@ -311,6 +324,8 @@ function readChange(step: StepText, mentions: readonly FileMention[], pronounFil
   }
   const everywhere = EVERYWHERE_RE.exec(step.rest);
   if (everywhere) step.take(everywhere.index, everywhere.index + everywhere[0].length);
+  const once = FIRST_ONLY_RE.exec(step.rest);
+  if (once) step.take(once.index, once.index + once[0].length);
   const section = SECTION_RE.exec(step.rest);
   if (section) step.take(section.index, section.index + section[0].length);
 
@@ -335,7 +350,12 @@ function readChange(step: StepText, mentions: readonly FileMention[], pronounFil
   const op = edits[0]?.op;
   if (everywhere && op !== "replace_text") return refused(aboutLeftOver(everywhere[0], files[0] ?? ""), files[0]);
   if (section && !spec.inSection) return refused(aboutLeftOver(section[0], files[0] ?? ""), files[0]);
-  return found(edits);
+  if (!once && !step.first) return found(edits);
+  if (op === "set_value") return refused(`I can't follow "${once?.[0] ?? "first"}": a setting has one value. If it is part of the value, put the value in quotes.`, files[0]);
+  if (op !== "replace_text" || edits.length > 1 || everywhere || /\b(?:all|every|each|any)\b/i.test(masked)) {
+    return refused(`I can change only the first match when a step is about one text in one file and doesn't ask for every match as well. ${EXAMPLE}`, files[0]);
+  }
+  return found(edits.map((edit) => ({ ...edit, first: true })));
 }
 
 const found = (edits: readonly SurgicalFileEdit[], readSourceFirst?: string): ClauseEditResult => ({
@@ -349,7 +369,7 @@ function unreadableName(masked: string): string | null {
   const name = new RegExp(`(?:^|\\s)((?:\\S+\\s+)?\\S*[)\\]*?][^\\s)\\]]*\\.(?:${FILE_EXT_PATTERN}))(?=$|[\\s,;:!?.])`, "i").exec(masked)?.[1];
   if (!name) return null;
   return /[*?]/.test(name)
-    ? `I can only change files you name one by one, not "${name.split(/\s+/).pop() ?? name}".`
+    ? `I can only change files you name one by one, not "${wordsIn(name).pop() ?? name}".`
     : `Put file names with spaces or brackets in quotes, such as "${name}".`;
 }
 
@@ -362,7 +382,8 @@ const DESCRIBING_RE = new RegExp(`^${DESCRIBING}(?!of\\s)(?=\\S)`, "i");
 const DESCRIBING_NEW_RE = new RegExp(`^${DESCRIBING}(?=${QUOTED}|\\S+\\s*$)`, "i");
 const BEHIND_TEXT_RE = /\s+(?:please|instead|now|too|also|again|as\s+well|for\s+me)$/i;
 
-/** "the first foo": a change is made to every match, so a chosen one can't be honoured. */
+const ONE_OF_MANY = 'I can change every match, or only the first one: Replace the first "old text" with "new text" in notes.txt. To change another one, name its line.';
+/** "the second foo", "the last foo" */
 const ONE_OF_MANY_RE = /\b(?:first|second|third|fourth|last|next|final|\d+(?:st|nd|rd|th))\b/i;
 
 /**
@@ -370,13 +391,13 @@ const ONE_OF_MANY_RE = /\b(?:first|second|third|fourth|last|next|final|\d+(?:st|
  * Case counts: "Alice in Wonderland" is a title, "bar in the header" may be a place.
  */
 const MAY_BE_PLACE_RE = new RegExp(
-  "^(?:be|say|read)\\s|\\s(?:" +
+  "^(?:be|say|read)\\s|\\s\\(?(?:[Dd]o\\s+not\\b|[Dd]on['\u2019]?t\\b|Never\\b|No\\s+[a-z]|" +
     [
       "[Bb]ecause|since|to\\s+(?:fix|correct)\\s+(?:the|an?|this|that)\\b|[Ee]verywhere|[Aa]nywhere|[Ww]herever|[Tt]hroughout|[Ee]xcept|[Oo]nly|[Uu]nless|if|when|whenever|while|until|but|without|just",
       "(?:in|on|at|inside|within|under|near|from|before|after|above|below|between|around|as|by)\\s+[a-z\\d\\[(\"/~.]",
       "(?:for|of)\\s+(?:the|this|that|each|every|all|any|its)\\b",
       "to\\s+the\\s+(?:end|top|bottom|start|beginning)",
-      "\\(?(?:case[\\s-]?(?:in)?sensitive|ignoring|matching|whole\\s+words?)",
+      "(?:case[\\s-]?(?:in)?sensitive|ignoring|matching|whole\\s+words?)",
       "(?:first|last|once|twice|today|tomorrow|later|carefully|quickly|immediately|asap|right\\s+away)$",
     ].join("|") +
     ")",
@@ -388,7 +409,7 @@ const SECOND_CHANGE_RE = /(?:[,;&]|\band\b)\s*(?:\S+\s+){0,4}?\S*(?:\s(?:to|into
 
 const unescaped = (text: string): string => text.replace(/\\(["'`])/g, "$1");
 const askForQuotes = (text: string, words: string): Words => ({
-  reason: `I can't tell whether "${words}" belongs to the new text. If it does, put the new text in quotes: "${text}". If not, name the place by its line number, such as "on line 2", or leave it out.`,
+  reason: `I can't tell whether "${words}" belongs to the new text. If it does, put the new text in quotes: "${text}". If not, put only "${text.slice(0, -words.length).trim()}" in quotes, and name a place by its line number, such as "on line 2".`,
 });
 
 /** The quoted text at the start of a span, taken out of the step; null when it does not start with one. */
@@ -429,11 +450,14 @@ function takeNewText(step: StepText, start: number, end: number): Words {
 
 /** Reads the text a change looks for. All of the span has to be that text or words that describe it. */
 function readOldText(step: StepText, start: number, end: number): Words {
+  const first = FIRST_OF_RE.exec(step.rest.slice(start, end));
+  if (first) step.take(start + first.index, start + first.index + first[0].length);
+  step.first ||= first !== null;
   const spot = step.rest.slice(start, end);
   const run = new RegExp(`${QUOTED}+`).exec(spot);
   if (run) {
     const around = `${spot.slice(0, run.index)}${QUOTED}${spot.slice(run.index + run[0].length)}`.replaceAll(TAKEN, " ").trim();
-    if (ONE_OF_MANY_RE.test(around)) return { reason: `I change every match, not a chosen one. To change one of them, name its line. ${EXAMPLE}` };
+    if (ONE_OF_MANY_RE.test(around)) return { reason: ONE_OF_MANY };
     const described = around.replace(ALL_OF_RE, "").replace(DESCRIBING_RE, "").replace(/^the\s+/i, "").replace(/\s+(?:token|text|string|words?|phrase|value|setting|key|variable)$/i, "");
     if (described !== QUOTED) return { reason: aboutLeftOver(unreadWords(described.replace(QUOTED, " ")) || described, "notes.txt") };
     return { text: unescaped(step.text.slice(start + run.index + 1, start + run.index + run[0].length - 1)), quoted: true };
@@ -441,7 +465,7 @@ function readOldText(step: StepText, start: number, end: number): Words {
   const said = step.words(start, end);
   if (new RegExp(`\\S[\\s,]*${TAKEN}[${TAKEN}\\s,]*[^\\s,${TAKEN}]`).test(spot.trim()) && !new RegExp(`^${TAKEN}`).test(spot.trim())) return { reason: "" };
   if (ONE_OF_MANY_RE.test(said) && /\b(?:occurrences?|instances?|match(?:es)?|mentions?)\b|^(?:(?:only|just)\s+)?the\s+(?:very\s+)?(?:first|second|third|fourth|last|next|final|\d)/i.test(said)) {
-    return { reason: `I change every match, not a chosen one. To change one of them, name its line. ${EXAMPLE}` };
+    return { reason: ONE_OF_MANY };
   }
   const text = said.replace(ALL_OF_RE, "");
   const plain = text.replace(DESCRIBING_RE, "").trim();
@@ -455,8 +479,7 @@ const KEY_FILLERS = new Set([
 
 /** The setting named before "from 30 to 60"; null when the words there are no name. */
 function contextKeyOf(words: string): string | null {
-  const names = words
-    .split(/\s+/)
+  const names = wordsIn(words)
     .map((t) => t.replace(/^["'`(]+|["'`),;:]+$/g, ""))
     .filter((t) => t && !KEY_FILLERS.has(t.toLowerCase()));
   return names.length <= 4 && names.every((t) => /^[\w.:-]+$/.test(t)) ? names.join(" ") : null;
@@ -576,6 +599,8 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
   if (m === change && old.text.includes("=")) {
     return { edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
   }
+  // "Set port=90 host=x"
+  if (m === assign && !next.quoted && /\s[\w.]+=/.test(next.text)) return why({ reason: SEVERAL_CHANGES });
   const verb = (m[1] ?? "").toLowerCase();
   const said = old.quoted ? old.text : settingWords(old.text);
   if (m === assign || /^sett?/.test(verb) || old.named || section !== undefined || (!old.quoted && said !== old.text)) {
@@ -630,6 +655,7 @@ function readAddition(step: StepText, mentions: readonly FileMention[], pronounF
   const verb = new RegExp(`\\b(${ADD_VERBS}|write|writing|put|putting)\\b\\s*(?:${TAKEN}[${TAKEN}\\s]*:?\\s*)?`, "i").exec(step.rest);
   const start = (verb?.index ?? 0) + (verb?.[0].length ?? 0);
   const quote = step.rest.indexOf(QUOTED);
+  if (quote >= 0) step.takeMatch(ONCE_RE);
   let content: string;
   if (quote >= 0) {
     const lead = new RegExp(`${ADDED_LEAD}$`, "i").exec(step.rest.slice(start, quote).replaceAll(TAKEN, " "));

@@ -263,7 +263,7 @@ export function readEditSpecs(raw: unknown): EditSpecs {
         find,
         replace,
         ...(contextKey ? { contextKey } : {}),
-        ...(rec["all"] === true ? { all: true } : {}),
+        ...(rec["first"] === true ? { first: true } : {}),
         ...(rec["whole"] === true ? { whole: true } : {}),
         ...(rec["orSetting"] === true ? { orSetting: true } : {}),
         ...lines,
