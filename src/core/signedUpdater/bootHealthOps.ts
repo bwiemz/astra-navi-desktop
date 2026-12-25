@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { withoutSecrets } from "../secrets.ts";
-import { compareRuntimeSemver, parseRuntimeSemver, type UpdateFloorStore } from "../signedRuntimeManifest.ts";
+import { parseRuntimeSemver, type UpdateFloorStore } from "../signedRuntimeManifest.ts";
 import { MAX_BLOCKED_VERSIONS, MAX_ROLLBACK_HISTORY } from "./schemas.ts";
 import type {
   BootCrashCheckOutcome,
@@ -230,15 +230,10 @@ export async function runMarkBootHealthy(
 ): Promise<SignedUpdaterStatus> {
   const pending = state.pendingActivation;
   if (pending) {
-    const existingFloor = await ctx.floorStore.load();
-    const nextMinVersion =
-      existingFloor && compareRuntimeSemver(existingFloor.minInstalledVersion, pending.version) > 0
-        ? existingFloor.minInstalledVersion
-        : pending.version;
     await ctx.floorStore.advanceFloor({
       sequenceNumber: pending.sequenceNumber,
       rootSequenceNumber: pending.rootSequenceNumber ?? pending.sequenceNumber,
-      minInstalledVersion: nextMinVersion,
+      minInstalledVersion: pending.version,
       lastManifestIssuedAt: pending.issuedAt,
     });
   }

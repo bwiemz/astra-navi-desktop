@@ -9,7 +9,8 @@ import {
   DEFAULT_PINNED_MANIFEST_ORIGINS,
   DEFAULT_SIGNED_MANIFEST_URL,
   DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
-  effectiveManifestFreshness,
+  MAX_ROOT_MANIFEST_AGE_MS,
+  manifestFloorEntry,
   negotiateCompanionProtocol,
   selectManifestArtifact,
   validatePinnedHttpsUrl,
@@ -22,6 +23,7 @@ import {
   type SignedRuntimePlatform,
   type UpdateFloorState,
   type UpdateFloorStore,
+  type VerifySignedRuntimeManifestResult,
 } from "./signedRuntimeManifest.ts";
 
 export type { UpdateCheckResult };
@@ -881,11 +883,96 @@ function normalizeRuntimeArch(arch: string): SignedRuntimeArch | null {
   return null;
 }
 
+/** Newest non-draft release, pre-releases included, named by GitHub's releases list. */
+interface ListedRelease {
+  tag: string;
+  version: string;
+}
+
+async function fetchNewestListedRelease(
+  fetchFn: typeof fetch,
+  currentVersion: string,
+  signal: AbortSignal,
+): Promise<{ ok: true; newest: ListedRelease | null } | { ok: false }> {
+  let list: unknown;
+  try {
+    const response = await fetchFn(GITHUB_RELEASES_LIST_API, {
+      redirect: "error",
+      headers: {
+        Accept: "application/vnd.github+json",
+        "User-Agent": `AstraNaviDesktop/${currentVersion}`,
+      },
+      signal,
+    });
+    if (!response.ok || (response.url && !isPinnedApiResponseUrl(response.url))) {
+      await response.body?.cancel().catch(() => undefined);
+      return { ok: false };
+    }
+    list = JSON.parse(await readBoundedText(response, MAX_RELEASE_RESPONSE_BYTES));
+  } catch {
+    return { ok: false };
+  }
+  if (!Array.isArray(list)) return { ok: false };
+  let newest: ListedRelease | null = null;
+  for (const item of list) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (rec["draft"] === true) continue;
+    const tag = typeof rec["tag_name"] === "string" ? rec["tag_name"].trim() : "";
+    const version = tag.replace(/^v/i, "");
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tag) || /^v/i.test(version) || !parseSemverFull(version)) {
+      continue;
+    }
+    if (!newest || compareSemver(version, newest.version) > 0) newest = { tag, version };
+  }
+  return { ok: true, newest };
+}
+
+function declaredAppVersion(manifest: unknown): string | null {
+  if (!manifest || typeof manifest !== "object") return null;
+  const version = (manifest as Record<string, unknown>)["appVersion"];
+  return typeof version === "string" && parseSemverFull(version.trim()) ? version.trim() : null;
+}
+
+type CandidateFailure = { ok: false; errorCode: string; reason: string };
+
+/** Why a release is passed over, in words for the person who pressed the button. */
+function plainSkipReason(failure: CandidateFailure): string {
+  switch (failure.errorCode) {
+    case "HTTP_ERROR":
+      return "its signed update information could not be downloaded";
+    case "MANIFEST_EXPIRED":
+      return "its signed update information has expired";
+    case "SIGNATURE_FAILED":
+      return "its signature could not be verified";
+    case "SEQUENCE_ROLLBACK":
+    case "TIMESTAMP_ROLLBACK":
+      return "it was signed before a release that this app has already seen";
+    default:
+      return "its signed update information could not be used";
+  }
+}
+
+function rootAgeNotice(manifest: SignedRuntimeManifest, daysLeft: number): string {
+  const lastDay = new Date(Date.parse(manifest.issuedAt) + MAX_ROOT_MANIFEST_AGE_MS)
+    .toISOString()
+    .slice(0, 10);
+  return (
+    `The signature on v${manifest.appVersion} is getting old. After ${lastDay} (${daysLeft} ` +
+    `${daysLeft === 1 ? "day" : "days"} from now) this app can no longer check for updates until ` +
+    "a newer version is published. The installed app keeps working."
+  );
+}
+
 /**
  * Fetches and verifies the unified Ed25519-signed `SignedRuntimeManifest` over a pinned
  * HTTPS origin with redirects blocked, enforcing the `<= 30 days` validity window, sealed
  * TUF anti-rollback floor (`update-floor.enc`), and managed distribution channel opt-out
  * (`flatpak`, `msix`, `steam`, `itch`, `homebrew`, `deb`, `rpm`, `aur`).
+ *
+ * Someone on a pre-release is offered the newest listed release that verifies: when a newer
+ * one than the latest stable release cannot be verified, the stable release is still offered
+ * and `notices` says what was passed over.
  */
 export async function checkSignedRuntimeUpdate(
   options: CheckSignedRuntimeUpdateOptions,
@@ -1042,171 +1129,134 @@ export async function checkSignedRuntimeUpdate(
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
   try {
-    const fetched = await fetchManifestWithPinnedRedirects(pinnedManifestUrl, controller.signal);
-    if (!fetched.ok) {
-      return {
-        status: "error",
-        channel,
-        managedChannel,
-        currentVersion: options.currentVersion,
-        errorCode: fetched.errorCode,
-        reason: fetched.reason,
-      };
-    }
-    let response = fetched.response;
-    let rawBody: string | null = null;
-    let parsedJson: unknown = null;
-
-    if (!options.manifestUrl && allowPrereleases) {
-      let stableVersion: string | null = null;
-      if (response.ok) {
-        rawBody = await readBoundedText(response, MAX_MANIFEST_RESPONSE_BYTES);
-        try {
-          parsedJson = JSON.parse(rawBody);
-          if (
-            parsedJson &&
-            typeof parsedJson === "object" &&
-            typeof (parsedJson as Record<string, unknown>)["appVersion"] === "string"
-          ) {
-            const candidateVer = ((parsedJson as Record<string, unknown>)["appVersion"] as string).trim();
-            if (parseSemverFull(candidateVer)) {
-              stableVersion = candidateVer;
-            }
-          }
-        } catch {
-          parsedJson = null;
-        }
-      } else if (response.status === 404) {
-        await response.body?.cancel().catch(() => undefined);
-      }
-
-      if (response.status === 404 || response.ok) {
-        let listResp: Response | null = null;
-        try {
-          listResp = await fetchFn(GITHUB_RELEASES_LIST_API, {
-            redirect: "error",
-            headers: {
-              Accept: "application/vnd.github+json",
-              "User-Agent": `AstraNaviDesktop/${options.currentVersion}`,
-            },
-            signal: controller.signal,
-          });
-        } catch {
-          // If the releases list endpoint is unavailable while `releases/latest` succeeded,
-          // keep the stable manifest response instead of failing the whole check.
-          listResp = null;
-        }
-        if (listResp && listResp.ok && (!listResp.url || isPinnedApiResponseUrl(listResp.url))) {
-          let listJson: unknown = null;
-          try {
-            listJson = JSON.parse(await readBoundedText(listResp, MAX_RELEASE_RESPONSE_BYTES));
-          } catch {
-            listJson = null;
-          }
-          if (Array.isArray(listJson)) {
-            let bestTag: string | null = null;
-            let bestVer = "";
-            for (const item of listJson) {
-              if (!item || typeof item !== "object") continue;
-              const rec = item as Record<string, unknown>;
-              if (rec["draft"] === true) continue;
-              const tag = typeof rec["tag_name"] === "string" ? rec["tag_name"].trim() : "";
-              const ver = tag.replace(/^v/i, "");
-              if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(tag) || /^v/i.test(ver) || !parseSemverFull(ver)) {
-                continue;
-              }
-              if (!bestTag || compareSemver(ver, bestVer) > 0) {
-                bestTag = tag;
-                bestVer = ver;
-              }
-            }
-            const shouldPreferTag =
-              bestTag !== null &&
-              (response.status === 404 ||
-                stableVersion === null ||
-                compareSemver(bestVer, stableVersion) > 0);
-            if (bestTag && shouldPreferTag) {
-              const fallbackUrl = `${PINNED_RELEASES_BASE}/download/${bestTag}/runtime-manifest.json`;
-              const altFetched = await fetchManifestWithPinnedRedirects(fallbackUrl, controller.signal);
-              if (!altFetched.ok) {
-                if (response.status === 404) {
-                  return {
-                    status: "error",
-                    channel,
-                    managedChannel,
-                    currentVersion: options.currentVersion,
-                    errorCode: altFetched.errorCode,
-                    reason: altFetched.reason,
-                  };
-                }
-              } else if (altFetched.response.ok || response.status === 404) {
-                response = altFetched.response;
-                rawBody = null;
-                parsedJson = null;
-              } else {
-                await altFetched.response.body?.cancel().catch(() => undefined);
-              }
-            }
-          }
-        } else if (listResp) {
-          await listResp.body?.cancel().catch(() => undefined);
-        }
-      }
-    }
-    if (!response.ok) {
-      return {
-        status: "error",
-        channel,
-        managedChannel,
-        currentVersion: options.currentVersion,
-        errorCode: "HTTP_ERROR",
-        reason: `Signed runtime manifest endpoint returned HTTP ${response.status}.`,
-      };
-    }
-
-    if (rawBody === null) {
-      rawBody = await readBoundedText(response, MAX_MANIFEST_RESPONSE_BYTES);
-    }
-    if (parsedJson === null) {
-      parsedJson = JSON.parse(rawBody);
-    }
-
-    const floorState = options.floorStore ? await options.floorStore.load() : (options.floorState ?? null);
-    const verified = verifySignedRuntimeManifest(parsedJson, {
+    const failed = (failure: CandidateFailure): SignedRuntimeUpdateCheckResult => ({
+      status: "error",
+      channel,
+      managedChannel,
       currentVersion: options.currentVersion,
-      trustedPublicKeysPem: options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
-      ...(options.trustedTimestampPublicKeysPem
-        ? { trustedTimestampPublicKeysPem: options.trustedTimestampPublicKeysPem }
-        : {}),
-      floorState,
-      ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+      errorCode: failure.errorCode,
+      reason: failure.reason,
     });
+    const readManifest = async (response: Response): Promise<{ ok: true; json: unknown } | CandidateFailure> => {
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        return {
+          ok: false,
+          errorCode: "HTTP_ERROR",
+          reason: `Signed runtime manifest endpoint returned HTTP ${response.status}.`,
+        };
+      }
+      try {
+        return { ok: true, json: JSON.parse(await readBoundedText(response, MAX_MANIFEST_RESPONSE_BYTES)) };
+      } catch (error) {
+        return {
+          ok: false,
+          errorCode: "NETWORK_OR_PARSE_ERROR",
+          reason: error instanceof Error ? error.message : String(error),
+        };
+      }
+    };
 
-    if (!verified.ok) {
-      const reason =
-        verified.code === "MANIFEST_EXPIRED"
-          ? `${verified.reason} Refusing automatic update until a freshly signed manifest is published.`
-          : verified.reason;
-      return {
-        status: "error",
-        channel,
-        managedChannel,
-        currentVersion: options.currentVersion,
-        errorCode: verified.code,
-        reason,
-      };
+    const fetched = await fetchManifestWithPinnedRedirects(pinnedManifestUrl, controller.signal);
+    if (!fetched.ok) return failed(fetched);
+    const latestFound = fetched.response.ok || fetched.response.status === 404;
+    const latest = await readManifest(fetched.response);
+
+    const notices: string[] = [];
+    let listUnreadable = false;
+    let newer: ListedRelease | null = null;
+    if (!options.manifestUrl && allowPrereleases && latestFound) {
+      const listed = await fetchNewestListedRelease(fetchFn, options.currentVersion, controller.signal);
+      listUnreadable = !listed.ok;
+      if (listed.ok && listed.newest) {
+        const latestVersion = latest.ok ? declaredAppVersion(latest.json) : null;
+        if (latestVersion === null || compareSemver(listed.newest.version, latestVersion) > 0) {
+          newer = listed.newest;
+        }
+      }
     }
+
+    // An unreadable floor stops the check: without it nothing shows that a release is not old.
+    const floorState = options.floorStore ? await options.floorStore.load() : (options.floorState ?? null);
+    const verifyCandidate = (
+      json: unknown,
+    ): Extract<VerifySignedRuntimeManifestResult, { ok: true }> | CandidateFailure => {
+      const result = verifySignedRuntimeManifest(json, {
+        currentVersion: options.currentVersion,
+        trustedPublicKeysPem: options.trustedPublicKeysPem ?? DEFAULT_TRUSTED_MANIFEST_PUBLIC_KEYS_PEM,
+        ...(options.trustedTimestampPublicKeysPem
+          ? { trustedTimestampPublicKeysPem: options.trustedTimestampPublicKeysPem }
+          : {}),
+        floorState,
+        ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+      });
+      if (result.ok) return result;
+      return {
+        ok: false,
+        errorCode: result.code,
+        reason:
+          result.code === "MANIFEST_EXPIRED"
+            ? `${result.reason} Refusing automatic update until a freshly signed manifest is published.`
+            : result.reason,
+      };
+    };
+    const checkListedRelease = async (
+      release: ListedRelease,
+    ): Promise<ReturnType<typeof verifyCandidate>> => {
+      try {
+        const got = await fetchManifestWithPinnedRedirects(
+          `${PINNED_RELEASES_BASE}/download/${release.tag}/runtime-manifest.json`,
+          controller.signal,
+        );
+        const manifest = got.ok ? await readManifest(got.response) : got;
+        if (!manifest.ok) return manifest;
+        const checked = verifyCandidate(manifest.json);
+        if (checked.ok && compareSemver(checked.manifest.appVersion, release.version) !== 0) {
+          return {
+            ok: false,
+            errorCode: "VERSION_MISMATCH",
+            reason: `Refused manifest for v${checked.manifest.appVersion} published under release ${release.tag}.`,
+          };
+        }
+        return checked;
+      } catch (error) {
+        return {
+          ok: false,
+          errorCode: "NETWORK_OR_PARSE_ERROR",
+          reason: error instanceof Error ? error.message : String(error),
+        };
+      }
+    };
+
+    let verified = newer ? await checkListedRelease(newer) : latest.ok ? verifyCandidate(latest.json) : latest;
+    let passedOverNewer = false;
+    if (!verified.ok && newer) {
+      const fallback = latest.ok ? verifyCandidate(latest.json) : latest;
+      if (!fallback.ok) return failed(verified);
+      notices.push(`The newer release v${newer.version} is not offered because ${plainSkipReason(verified)}.`);
+      passedOverNewer = true;
+      verified = fallback;
+    }
+    if (listUnreadable) {
+      const couldNotRead = "GitHub's list of releases could not be read, so newer test releases were not checked.";
+      // Without the list, no stable release or only an older one means that a newer release may
+      // well exist among the pre-releases.
+      if (!verified.ok && (verified.errorCode === "VERSION_ROLLBACK" || verified.errorCode === "HTTP_ERROR")) {
+        return failed({
+          ok: false,
+          errorCode: "RELEASE_LIST_UNAVAILABLE",
+          reason: `${couldNotRead} Try again in a few minutes.`,
+        });
+      }
+      notices.push(couldNotRead);
+    }
+    if (!verified.ok) return failed(verified);
 
     if (options.floorStore && options.recordFloor !== false) {
-      const freshness = effectiveManifestFreshness(verified.manifest);
       await options.floorStore.advanceFloor({
-        sequenceNumber: freshness.sequenceNumber,
-        rootSequenceNumber: verified.manifest.sequenceNumber,
-        minInstalledVersion:
-          floorState && compareSemver(floorState.minInstalledVersion, verified.manifest.appVersion) > 0
-            ? floorState.minInstalledVersion
-            : verified.manifest.appVersion,
-        lastManifestIssuedAt: freshness.issuedAt,
+        ...manifestFloorEntry(verified.manifest),
+        minInstalledVersion: options.currentVersion,
+        passedOverNewer,
       });
     }
 
@@ -1238,6 +1288,7 @@ export async function checkSignedRuntimeUpdate(
 
     if (verified.rootRenewalWarning) {
       console.warn(`[updateCheck] ${verified.rootRenewalWarning}`);
+      notices.push(rootAgeNotice(verified.manifest, verified.daysUntilRootCap ?? 0));
     }
     const baseReason = verified.updateAvailable
       ? `Verified Astra Navi Desktop v${verified.manifest.appVersion} (seq #${verified.manifest.sequenceNumber}) is available.`
@@ -1259,6 +1310,7 @@ export async function checkSignedRuntimeUpdate(
             daysUntilRootCap: verified.daysUntilRootCap,
           }
         : {}),
+      ...(notices.length > 0 ? { notices } : {}),
       reason: verified.rootRenewalWarning
         ? `${baseReason} Warning: ${verified.rootRenewalWarning}`
         : baseReason,

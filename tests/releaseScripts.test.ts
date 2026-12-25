@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -8,6 +8,7 @@ import { z } from "zod";
 import {
   extractReleaseNotes,
   MAX_RELEASE_NOTES_CHARS,
+  parseChangelogSections,
 } from "../scripts/extract-release-notes.mjs";
 import { buildEffectiveElectronBuilderConfig } from "../scripts/package-release.ts";
 import { pythonImportsGate } from "./helpers/pythonDbus.ts";
@@ -113,6 +114,29 @@ describe("release asset, legal, community & workflow completeness", () => {
     expect(job).toMatch(/\n {4}environment: manifest-renewal\n/);
     expect(job).toContain("npm ci --ignore-scripts");
     expect(job).not.toMatch(/npm (?:ci|install)\s*\n/);
+    // From day 150 the job stays green, so the warning has to be seen somewhere: on the run's
+    // page and in an issue, opened by a job that holds no key.
+    const verifyStep = stepsOf(job).find((step) => step.includes("verify-runtime-manifest"));
+    expect(verifyStep).toContain("--warnings-file renew-work/root-age-warnings.txt");
+    expect(verifyStep).toContain("GITHUB_STEP_SUMMARY");
+    expect(verifyStep).toContain("GITHUB_OUTPUT");
+    const ageJob = jobOf(renew, "notify-root-signature-age");
+    expect(ageJob).toContain("needs.renew-runtime-manifest.outputs.root_age_warnings != ''");
+    expect(ageJob).toContain("issues: write");
+    expect(ageJob).toContain("GH_REPO: ${{ github.repository }}");
+    expect(ageJob).not.toContain("environment:");
+    expect(ageJob).not.toContain(SECRET);
+
+    // The app looks for the exact asset name, and "file#label" in gh changes only the label.
+    const releasing = readFileSync(join(ROOT, "docs", "RELEASING.md"), "utf8");
+    const uploads = releasing.match(/^gh release upload .*$/gm) ?? [];
+    expect(uploads).toContain("gh release upload <tag> runtime-manifest.json --clobber");
+    for (const upload of uploads) expect(upload).not.toContain("#");
+    expectInOrder(releasing, [
+      "mv runtime-manifest.renewed.json runtime-manifest.json",
+      "gh release upload <tag> runtime-manifest.json --clobber",
+    ]);
+
     // Never interpolate workflow inputs directly inside shell run scripts.
     for (const line of job.split("\n")) {
       if (!line.trim().startsWith("INPUT_")) {
@@ -477,14 +501,30 @@ describe("release asset, legal, community & workflow completeness", () => {
       "https://github.com/bwiemz/astra-navi-desktop/blob/v1.0.0-beta.3/CHANGELOG.md",
     );
 
-    // Fallback when no exact tag section exists: selects latest non-Unreleased section.
-    const fallback = extractReleaseNotes({
-      changelogText: changelog,
-      tag: "v9.9.9-nonexistent",
-      repo: "bwiemz/astra-navi-desktop",
-    });
-    expect(fallback.matchedSection).toBe("1.0.0-beta.7");
-    expect(fallback.notes.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
+    // A tag without its own section is an error: notes of another version would mislead.
+    expect(() =>
+      extractReleaseNotes({ changelogText: changelog, tag: "v9.9.9-nonexistent" }),
+    ).toThrow(/no "## \[9\.9\.9-nonexistent\]" section.*\[Unreleased\]/);
+    for (const empty of ["", "### Added\n\n### Fixed\n"]) {
+      expect(() =>
+        extractReleaseNotes({
+          changelogText: `# Changelog\n\n## [2.0.0]\n\n${empty}\n## [1.0.0]\n\nOld.\n`,
+          tag: "v2.0.0",
+        }),
+      ).toThrow(/an empty "## \[2\.0\.0\]" section/);
+    }
+    // Every version that has a section still gets its own notes, however short.
+    for (const { label } of parseChangelogSections(changelog)) {
+      if (label === "Unreleased") continue;
+      expect(extractReleaseNotes({ changelogText: changelog, tag: `v${label}` }).matchedSection).toBe(label);
+    }
+    expect(
+      extractReleaseNotes({ changelogText: "## [2.0.0]\n\nFixes.\n", tag: "V2.0.0" }).notes,
+    ).toContain("Fixes.");
+    // Without a tag, the latest released section is used.
+    const latest = extractReleaseNotes({ changelogText: changelog });
+    expect(latest.matchedSection).toBe("1.0.0-beta.7");
+    expect(latest.notes.length).toBeLessThanOrEqual(MAX_RELEASE_NOTES_CHARS);
 
     // Hard-cap oversized synthetic changelog (200,000 chars) to <= 120,000 chars.
     const hugeBody = `${"A".repeat(100)}\n`.repeat(2_000);
@@ -521,6 +561,25 @@ describe("release asset, legal, community & workflow completeness", () => {
       const written = readFileSync(outPath, "utf8");
       expect(written).toBe(beta5.notes);
 
+      // The release stops on a missing section, and no notes are written.
+      const missingOut = join(tmp, "missing-notes.md");
+      const missing = spawnSync(
+        process.execPath,
+        [
+          join(ROOT, "scripts", "extract-release-notes.mjs"),
+          "--tag",
+          "v9.9.9",
+          "--changelog",
+          join(ROOT, "CHANGELOG.md"),
+          "--out",
+          missingOut,
+        ],
+        { cwd: ROOT, encoding: "utf8", timeout: 15_000 },
+      );
+      expect(missing.status).toBe(1);
+      expect(missing.stderr).toContain("[9.9.9]");
+      expect(existsSync(missingOut)).toBe(false);
+
       const hugePath = join(tmp, "HUGE_CHANGELOG.md");
       const hugeOut = join(tmp, "huge-notes.md");
       writeFileSync(hugePath, hugeChangelog, "utf8");
@@ -542,6 +601,15 @@ describe("release asset, legal, community & workflow completeness", () => {
       expect(writtenHuge).toContain("## [2.0.0]");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+
+    // The missing section is found before anything is built, for a version tag only.
+    const firstJob = jobOf(workflow("release.yml"), "verify-plugins");
+    const notesStep = stepsOf(firstJob).find((step) => step.includes("extract-release-notes.mjs"));
+    expect(notesStep).toContain("if: startsWith(github.ref, 'refs/tags/v')");
+    expect(notesStep).toContain('--tag "${GITHUB_REF_NAME}"');
+    for (const job of ["package-linux", "package-windows", "package-macos"]) {
+      expect(jobOf(workflow("release.yml"), job)).toMatch(/needs: \[[^\]]*verify-plugins/);
     }
 
     // Workflow source check: release.yml uses extract-release-notes and --notes-file release-notes.md

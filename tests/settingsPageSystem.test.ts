@@ -695,6 +695,30 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     expect(settings.buttonById("check-updates").disabled).toBe(false);
   });
 
+  it("shows what the update check has to add after its result, and nothing when there is nothing", async () => {
+    let notices: string[] | undefined = [
+      "The newer release v1.1.0-beta.1 is not offered because its signature could not be verified.",
+      "The signature on v1.0.0 is getting old.",
+    ];
+    const settings = await open({
+      deps: () => ({
+        checkSignedUpdates: async () => ({
+          status: "up-to-date",
+          channel: "standalone",
+          currentVersion: "1.0.0",
+          ...(notices ? { notices } : {}),
+        }),
+      }),
+    });
+    settings.click("check-updates");
+    await settings.settle();
+    expect(settings.text("update-status")).toBe(`Up to date (v1.0.0). ${notices.join(" ")}`);
+    notices = undefined;
+    settings.click("check-updates");
+    await settings.settle();
+    expect(settings.text("update-status")).toBe("Up to date (v1.0.0).");
+  });
+
   it("shows the Safe Mode notice with its reason and takes it down from Resume", async () => {
     let active = true;
     let cleared = 0;
