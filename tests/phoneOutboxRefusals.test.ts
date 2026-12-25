@@ -226,12 +226,19 @@ describe("the iOS offline outbox and what the station answers", () => {
       /static let shared = StationCredentialStore\(secrets: KeychainSecretStore\(\)\)/,
     );
     expect(store).toMatch(/private var session: String\?/);
-    // The session is never handed to the secret store: only the device token is, and the
-    // fingerprint of the PC it is for.
+    // The session is never handed to the secret store: only the device token is, in one item
+    // with the fingerprint of the PC it is for.
     expect([...store.matchAll(/secrets\.write\(([^)]*)\)/g)].map((write) => write[1])).toEqual([
-      "token, for: Self.deviceTokenName",
-      "owner.hex, for: Self.tokenOwnerName",
+      "kept.text, for: Self.deviceTokenName",
     ]);
+    expect(store).toMatch(/let kept = KeptDeviceToken\(token: token, owner: owner\)/);
+    // Changed in place: with a removal first, a write that fails would lose the token before.
+    const write =
+      /func write\(_ value: String, for name: String\) -> Bool \{[\s\S]*?\n {4}\}\n/.exec(
+        secrets,
+      )?.[0];
+    expect(write).toMatch(/SecItemUpdate\([\s\S]*Self\.content\(value\)[\s\S]*SecItemAdd\(/);
+    expect(write).not.toContain("SecItemDelete");
   });
 
   it("tells the user what was refused, and why the rest waits: in the Siri answer and in the app", async () => {

@@ -16,7 +16,7 @@ Two ways to use Astra Station from an iPhone, iPad, or Apple Watch on your home 
 
    **`AstraStationCore`** (`Sources/AstraStationCore/`) is cross-platform companion logic (Foundation, Security, CryptoKit only — zero UIKit/SwiftUI/WebKit/AVFoundation/WidgetKit/ActivityKit/FoundationModels/AppIntents), shared across iOS 16+, watchOS 9+, and macOS 13+ (for `swift test`):
    - `StationPin.swift`, `PinnedSessionDelegate.swift` — SHA-256 leaf-certificate pinning (full 64-hex DER digest). Rejects mismatches and redirects fail-closed with no fallback to system trust.
-   - `StationCredentials.swift`, `StationCredentialStore.swift`, `SecretStore.swift` — private-LAN / Tailscale / WireGuard HTTPS address validation, Keychain-only device token (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, kept with the fingerprint of the PC that gave it and given out for that PC only), in-memory-only sign-in session (`X-Session`).
+   - `StationCredentials.swift`, `StationCredentialStore.swift`, `SecretStore.swift` — private-LAN / Tailscale / WireGuard HTTPS address validation, Keychain-only device token (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, in one item with the fingerprint of the PC that gave it, and given out for that PC only), in-memory-only sign-in session (`X-Session`).
    - `StationPageBridge.swift` — main-frame-only `WKWebView` sign-in session hand-over script.
    - `StationCompanionBridge.swift` — puts the device token back into the paired Station's page at document start (that origin only), and lets the page open the app's settings.
    - `StationPairing.swift`, `StationReconnect.swift` — reads pairing codes (private addresses and full fingerprints only), hands a code in once over the pinned certificate, and says how long to wait before the next try.

@@ -199,7 +199,40 @@ final class StationPairingTests: XCTestCase {
         // Something that is not a token changes nothing.
         let refused = await store.adopt(address: address, pin: pin, deviceToken: "no")
         XCTAssertFalse(refused)
-        XCTAssertEqual(secrets.read(StationCredentialStore.deviceTokenName), token)
+        XCTAssertEqual(StationCredentialStore.deviceToken(for: pin, in: secrets), token)
+    }
+
+    func testAReplacementThatCantBeKeptLeavesThePairingAsItWas() async throws {
+        let fixture = try ProtocolFixture.load()
+        let own = try XCTUnwrap(StationPin(fixture.certificateSha256))
+        let secrets = FullSecretStore()
+        let store = StationCredentialStore(secrets: secrets)
+        await store.setStation(address: fixture.address, pinHex: fixture.certificateSha256)
+        await store.take(StationPageBridge.HandOver(session: fixture.session, deviceToken: fixture.deviceToken))
+        let before = await store.credentials()
+        let number = await store.pairingNumber
+        secrets.isFull = true
+
+        let address = try XCTUnwrap(StationAddress("https://10.0.0.7:8443/"))
+        let other = try XCTUnwrap(StationPin(fixture.anotherSha256))
+        let token = String(repeating: "n", count: 43)
+        let adopted = await store.adopt(address: address, pin: other, deviceToken: token)
+        XCTAssertFalse(adopted)
+        let after = await store.credentials()
+        XCTAssertNotNil(before?.session)
+        XCTAssertEqual(after, before)
+        let sameNumber = await store.pairingNumber
+        XCTAssertEqual(sameNumber, number)
+
+        // The next launch, with the PC before still in the settings: it gets its own token.
+        let suite = "astra-station-tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(own.hex, forKey: LegacyStationToken.pairedPinKey)
+        secrets.isFull = false
+        LegacyStationToken.moveOut(of: defaults, into: secrets)
+        XCTAssertEqual(StationCredentialStore.deviceToken(for: own, in: secrets), fixture.deviceToken)
+        XCTAssertNil(StationCredentialStore.deviceToken(for: other, in: secrets))
     }
 
     func testThePagesTokenIsKeptBeforeAnybodySignsIn() async throws {
@@ -274,5 +307,37 @@ final class StationPairingTests: XCTestCase {
         XCTAssertFalse(wish.take(at: now.addingTimeInterval(31)))
         wish.ask(at: now)
         XCTAssertFalse(wish.take(at: now.addingTimeInterval(TalkRequest.lifetime + 1)))
+    }
+}
+
+/// Reads and removes like the others; takes nothing new while it is full.
+private final class FullSecretStore: SecretStore, @unchecked Sendable {
+    private let inner = InMemorySecretStore()
+    private let lock = NSLock()
+    private var full = false
+
+    var isFull: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return full
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            full = newValue
+        }
+    }
+
+    func read(_ name: String) -> String? {
+        inner.read(name)
+    }
+
+    func write(_ value: String, for name: String) -> Bool {
+        isFull ? false : inner.write(value, for: name)
+    }
+
+    func remove(_ name: String) -> Bool {
+        inner.remove(name)
     }
 }
