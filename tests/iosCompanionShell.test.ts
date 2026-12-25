@@ -19,6 +19,8 @@ const swift = (target: string, file: string): Promise<string> =>
 const core = (file: string): Promise<string> => swift("AstraStationCore", file);
 const app = (file: string): Promise<string> => swift("AstraStation", file);
 const watch = (file: string): Promise<string> => swift("AstraWatchStation", file);
+const filesOf = async (target: string): Promise<string[]> =>
+  (await readdir(join(IOS, "Sources", target))).filter((name) => name.endsWith(".swift"));
 
 /** The text of the multi-line string literal that follows `opening`, with its parts filled in. */
 function lift(source: string, opening: string, parts: Record<string, string>): string {
@@ -255,9 +257,60 @@ describe("the iPhone and iPad app", () => {
       expect(forget, part).toContain(part);
     }
     // The watch takes an empty address, and another PC, as the end of the pairing.
-    expect(await watch("WatchStationView.swift")).toMatch(
-      /if await StationCredentialStore\.shared\.follow\(address: address, pinHex: pinHex\) \{\s*await OfflineOutboxQueue\.shared\.removeAll\(\)/,
+    const pairing = await core("WatchPairing.swift");
+    expect(pairing).toMatch(
+      /isOver = await store\.follow\(address: address, pinHex: pinHex\)\s*if isOver \{\s*await outbox\.removeAll\(\)/,
     );
+    expect(pairing).toContain('public static let none = [addressKey: "", pinKey: ""]');
+  });
+
+  it("tells the watch about a new or ended pairing at once, and the watch follows", async () => {
+    const home = await app("AstraStationApp.swift");
+    const body = (name: string): string =>
+      new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(home)?.[0] ?? "";
+    // Replaced, forgotten in the settings, forgotten on the page, and once more at a start.
+    expect(body("pair")).toMatch(/pageNumber \+= 1[\s\S]*tellTheWatch\(\)/);
+    expect(body("tellTheWatch")).toContain(
+      "PhoneWatchRelay.shared.pushPairing(address: address, pin: pin)",
+    );
+    expect(body("start")).toContain("tellTheWatch()");
+    // iOS takes a context only while the session with the watch is open: said later then.
+    expect(body("tellWhatIsUntold")).toMatch(
+      /guard session\.activationState == \.activated else \{ return \}[\s\S]*untold = nil/,
+    );
+    expect(home).toMatch(/activationDidCompleteWith activationState[^{]*\{\s*tellWhatIsUntold\(\)/);
+    // The way in to a PC travels in the live message only, never in the context iOS keeps.
+    expect(home.match(/updateApplicationContext\(/g)).toHaveLength(1);
+    expect(body("tellWhatIsUntold")).toContain("try? session.updateApplicationContext(context)");
+    expect(await core("WatchPairing.swift")).toContain(
+      "return [addressKey: text, pinKey: pin.hex]",
+    );
+
+    const view = await watch("WatchStationView.swift");
+    const taken = view.slice(view.indexOf("private func applyContext("));
+    expect(taken).toMatch(
+      /await before\?\.value\s*if await news\.apply\(to: \.shared, outbox: \.shared\) \{ WatchFaceNews\.forget\(\) \}[\s\S]*post\(name: \.astraPairingWasSaid/,
+    );
+    expect(view).toMatch(
+      /publisher\(for: \.astraPairingWasSaid\)\) \{ _ in\s*Task \{ await model\.pairingWasSaid\(\) \}/,
+    );
+    const follow =
+      /private func followPairing\(\) async \{[\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
+    expect(follow).toContain("forgetWhatThePCSaid()");
+    const forget =
+      /private func forgetWhatThePCSaid\(\) \{[\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
+    for (const part of [
+      "state = nil",
+      "pendingHandoff = nil",
+      "claimedHandoffSummary = nil",
+      "lastTranscript = nil",
+      "lastReply = nil",
+      'quickPrompt = ""',
+      "if audio.isRecording { _ = audio.stopRecording() }",
+      "audio.stopSpeaking()",
+    ]) {
+      expect(forget, part).toContain(part);
+    }
   });
 
   it("treats a pairing that ends on the page as one that ends in the settings", async () => {
@@ -265,6 +318,7 @@ describe("the iPhone and iPad app", () => {
     const said = /private func pageSaid\([\s\S]*?\n {4}\}\n/.exec(home)?.[0] ?? "";
     const unpaired = said.slice(said.indexOf("case .unpaired:"));
     expect(unpaired).toContain("dropWhatThePCSaid()");
+    expect(unpaired).toContain("await outbox.removeAll()");
     expect(unpaired).toContain("PhoneWatchRelay.shared.pushForget()");
     const drop = /private func dropWhatThePCSaid\(\) \{[\s\S]*?\n {4}\}\n/.exec(home)?.[0] ?? "";
     for (const part of [
@@ -285,39 +339,101 @@ describe("the iPhone and iPad app", () => {
     );
   });
 
-  it("takes no answer of a PC that is no longer the paired one", async () => {
-    // Everything that asks the PC and keeps or shows the answer reads the number of the pairing
-    // before it asks, and compares it after the answer.
-    const places: [string, string, RegExp, string][] = [
-      ["AstraStation", "CompanionContinuityModel.swift", /await client\.\w+\(/, "store"],
-      ["AstraStation", "PresenceReporter.swift", /await client\.\w+\(/, "credentialStore"],
-      ["AstraStation", "AstraStationApp.swift", /await client\.fetchCompanionState\(/, "store"],
-      ["AstraStation", "AstraAppIntents.swift", /await client\.fetchCompanionState\(/, "store"],
+  it("binds what is asked, answered and kept to one pairing", async () => {
+    // Nothing the app or the watch sends or keeps goes through the store itself, which would
+    // give it to whichever PC is paired by then.
+    const places: [string, string[]][] = [
+      ["AstraStation", await filesOf("AstraStation")],
+      ["AstraWatchStation", await filesOf("AstraWatchStation")],
+    ];
+    let kept = 0;
+    for (const [target, files] of places) {
+      for (const file of files) {
+        const source = await swift(target, file);
+        expect(source, file).not.toMatch(
+          /using: (?:StationCredentialStore\.shared|credentialStore|store)\s*[,)]/,
+        );
+        expect(source, file).not.toMatch(/fallbackOutbox: (?!nil)/);
+        for (const [call] of source.matchAll(
+          /await (?:\w+|OfflineOutboxQueue\.shared)\.enqueue\w*\([^\n]*/g,
+        )) {
+          expect(call, file).toContain("for: station)");
+          kept += 1;
+        }
+      }
+    }
+    expect(kept).toBeGreaterThan(6);
+
+    // Whoever shows an answer, keeps it or goes on with it asks again after it whether the
+    // pairing is still the same.
+    const askers: [string, string, RegExp, RegExp][] = [
+      [
+        "AstraStation",
+        "CompanionContinuityModel.swift",
+        /await client\.\w+\(/g,
+        /await station\.isCurrent/g,
+      ],
+      [
+        "AstraStation",
+        "PresenceReporter.swift",
+        /await client\.report\(/g,
+        /await station\.isCurrent/g,
+      ],
+      [
+        "AstraStation",
+        "AstraStationApp.swift",
+        /await (?:client|queue)\.\w+\([^\n]*using:/g,
+        /await station\.isCurrent/g,
+      ],
+      [
+        "AstraStation",
+        "AstraAppIntents.swift",
+        /await client\.\w+\(/g,
+        /await station\.isCurrent/g,
+      ],
       [
         "AstraWatchStation",
         "WatchStationView.swift",
-        /await approvalClient\.fetchCompanionState\(/,
-        "credentialStore",
+        /await (?:(?:approvalClient|pttController)\.\w+|outbox\.(?:enqueue\w*|flush)|relay)\(/g,
+        /await (?:station\.isCurrent|goesOn\(station\))/g,
       ],
     ];
-    for (const [target, file, asks, store] of places) {
+    const lastOf = (body: string, what: RegExp): number =>
+      Math.max(-1, ...[...body.matchAll(what)].map((found) => found.index));
+    for (const [target, file, asks, compares] of askers) {
       const functions = [
         ...(await swift(target, file)).matchAll(/^ {4}(?:\w+ )*func (\w+)\([\s\S]*?\n {4}\}\n/gm),
-      ].filter(([body]) => asks.test(body));
+      ].filter(([body]) => lastOf(body, asks) >= 0);
       expect(functions.length, file).toBeGreaterThan(0);
       for (const [body, name] of functions) {
-        const before = body.indexOf(`let pairing = await ${store}.pairingNumber`);
-        const asked = body.search(asks);
-        const after = body.lastIndexOf(`await ${store}.pairingNumber == pairing`);
-        expect(before, `${file} ${name}`).toBeGreaterThanOrEqual(0);
-        expect(before, `${file} ${name}`).toBeLessThan(asked);
-        expect(after, `${file} ${name}`).toBeGreaterThan(asked);
+        expect(lastOf(body, compares), `${file} ${name}`).toBeGreaterThan(lastOf(body, asks));
       }
     }
+
+    // On the watch the PC is the one that was paired when he pressed, and the phone is told
+    // which one that is.
+    const view = await watch("WatchStationView.swift");
+    for (const name of [
+      "claimHandoff",
+      "decide",
+      "decideRecovery",
+      "sendTextPushToTalk",
+      "sendVoiceClip",
+      "flushOutbox",
+    ]) {
+      const body = new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(view)?.[0] ?? "";
+      const taken = body.indexOf("let station = self.station");
+      expect(taken, name).toBeGreaterThan(0);
+      expect(taken, name).toBeLessThan(body.indexOf("await "));
+    }
+    const requests = [...view.matchAll(/WatchRelayRequest\(\s*action:[\s\S]*?\n/g)];
+    expect(requests.length).toBe(6);
+    expect(view.match(/station: station\.pin\?\.hex/g)).toHaveLength(requests.length);
+    expect(view.match(/\.sendRelayRequest\(/g)).toHaveLength(1);
     // The watch is told a PC and its token from one reading, never one with the other's.
     const home = await app("AstraStationApp.swift");
     expect(home).toMatch(
-      /if let credentials = await store\.credentials\(\) \{\s*PhoneWatchRelay\.shared\.push\(credentials\)/,
+      /if let credentials = await station\.credentials\(\) \{\s*PhoneWatchRelay\.shared\.push\(credentials\)/,
     );
     expect(home).toMatch(/func push\(_ credentials: StationCredentials\)/);
   });
@@ -439,6 +555,7 @@ describe("questions of hers on a phone and a watch", () => {
     // Each thing a person can do says first on which page it is done.
     expect([...view.matchAll(/ begin\(on: ([^)]+)\)/g)].map((use) => use[1])).toEqual([
       "question.id",
+      "Self.talkPage",
       "Self.handoffPage",
       "Self.talkPage",
       "Self.talkPage",

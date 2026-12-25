@@ -1,0 +1,435 @@
+import Foundation
+import XCTest
+@testable import AstraStationCore
+
+/// What is said, answered or approved for one PC never reaches another, also when the pairing
+/// changes while it is on its way: on the phone, on the watch, and between the two.
+final class PairedStationTests: XCTestCase {
+    private var files: [URL] = []
+
+    override func tearDown() {
+        for file in files { removeQueueFile(file) }
+        files = []
+        StationStub.play([])
+        super.tearDown()
+    }
+
+    private func newFile() -> URL {
+        let file = temporaryQueueFile()
+        files.append(file)
+        return file
+    }
+
+    /// Two PCs, and a store paired with the first, where somebody is signed in.
+    private struct Setup {
+        let fixture: ProtocolFixture
+        let store: StationCredentialStore
+        let firstPin: StationPin
+        let secondPin: StationPin
+        let secondAddress: StationAddress
+        let secondToken = String(repeating: "o", count: 43)
+
+        init(backoff: Backoff = Backoff(delays: [0], sleep: { _ in })) async throws {
+            fixture = try ProtocolFixture.load()
+            store = StationCredentialStore(secrets: InMemorySecretStore(), backoff: backoff)
+            firstPin = try XCTUnwrap(StationPin(fixture.certificateSha256))
+            secondPin = try XCTUnwrap(StationPin(fixture.anotherSha256))
+            secondAddress = try XCTUnwrap(StationAddress("https://192.168.1.77:47821/"))
+            await pairFirst()
+        }
+
+        func pairFirst() async {
+            await store.setStation(address: fixture.address, pinHex: fixture.certificateSha256)
+            await store.take(StationPageBridge.HandOver(session: fixture.session, deviceToken: fixture.deviceToken))
+        }
+
+        func pairSecond() async {
+            _ = await store.adopt(address: secondAddress, pin: secondPin, deviceToken: secondToken)
+            await store.take(StationPageBridge.HandOver(session: fixture.newerSession, deviceToken: secondToken))
+        }
+    }
+
+    private let approvalId = "approvalCardId_0000012345"
+    private let turn = OfflineTurnPayload(id: "turn-1", said: "Hello", reply: "Hi", at: "2026-01-01T00:00:00.000Z")
+
+    // MARK: - one pairing
+
+    func testAPairingGivesItsOwnPCAsLongAsItLasts() async throws {
+        let setup = try await Setup()
+        let first = await setup.store.paired
+        XCTAssertEqual(first.pin, setup.firstPin)
+        let itsOwn = await first.credentials()
+        XCTAssertEqual(itsOwn?.pin, setup.firstPin)
+        XCTAssertEqual(itsOwn?.session, setup.fixture.session)
+
+        // Signing in anew and another address of the same PC are the same pairing.
+        await setup.store.setStation(address: "https://10.0.0.7:47821/", pinHex: setup.fixture.certificateSha256)
+        await first.take(StationPageBridge.HandOver(
+            session: setup.fixture.newerSession, deviceToken: setup.fixture.deviceToken
+        ))
+        let stillIts = await first.credentials()
+        XCTAssertEqual(stillIts?.session, setup.fixture.newerSession)
+        let goesOn = await first.isCurrent
+        XCTAssertTrue(goesOn)
+
+        await setup.pairSecond()
+        let isCurrent = await first.isCurrent
+        let nothing = await first.credentials()
+        XCTAssertFalse(isCurrent)
+        XCTAssertNil(nothing)
+        // What the first PC still says signs nobody in at the second.
+        await first.take(StationPageBridge.HandOver(session: setup.fixture.session, deviceToken: setup.secondToken))
+        let second = await setup.store.paired
+        let ofSecond = await second.credentials()
+        XCTAssertEqual(ofSecond?.pin, setup.secondPin)
+        XCTAssertEqual(ofSecond?.session, setup.fixture.newerSession)
+        XCTAssertTrue(second.isLater(than: first))
+        XCTAssertFalse(first.isLater(than: second))
+        XCTAssertFalse(second.isLater(than: second))
+    }
+
+    func testAPairingThatWasForgottenDoesNotComeBackWithTheSamePC() async throws {
+        let setup = try await Setup()
+        let before = await setup.store.paired
+        await setup.store.forget()
+        let forgotten = await before.credentials()
+        XCTAssertNil(forgotten)
+        await setup.pairFirst()
+        let isCurrent = await before.isCurrent
+        let nothing = await before.credentials()
+        XCTAssertFalse(isCurrent)
+        XCTAssertNil(nothing)
+        let anew = await setup.store.paired.credentials()
+        XCTAssertEqual(anew?.pin, setup.firstPin)
+    }
+
+    func testASignInThatIsWaitedForIsNotTheNextPCs() async throws {
+        let whileWaiting = Happening()
+        let setup = try await Setup(backoff: Backoff(delays: [0.5, 1], sleep: { _ in await whileWaiting.happen() }))
+        let first = await setup.store.paired
+        let refused = try unwrapped(await first.credentials())
+        await whileWaiting.set { await setup.pairSecond() }
+        let renewed = await first.renew(after: refused)
+        XCTAssertNil(renewed)
+        // The same wait does yield the newer sign-in at the same PC.
+        let second = await setup.store.paired
+        let refusedToo = try unwrapped(await second.credentials())
+        await whileWaiting.set {
+            await setup.store.take(
+                StationPageBridge.HandOver(session: setup.fixture.session, deviceToken: setup.secondToken)
+            )
+        }
+        let fresh = await second.renew(after: refusedToo)
+        XCTAssertEqual(fresh?.session, setup.fixture.session)
+        XCTAssertEqual(fresh?.pin, setup.secondPin)
+    }
+
+    // MARK: - the queue
+
+    func testWhatIsKeptWaitsForThePCItWasSaidTo() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let first = await setup.store.paired
+
+        let said = await queue.enqueue("For the first PC.", for: first)
+        let answered = await queue.enqueueApproval(id: approvalId, allow: true, title: "Its step", for: first)
+        let talked = await queue.enqueueOfflineTurn(turn, for: first)
+        for item in [said, answered, talked] {
+            XCTAssertEqual(item?.station, setup.firstPin.hex)
+        }
+        let waiting = await queue.list()
+        XCTAssertEqual(waiting, [said, answered, talked].compactMap { $0 })
+
+        StationStub.play([
+            .http(status: 200, body: Data("{\"ok\":true,\"syncedTurnIds\":[\"turn-1\"]}".utf8)),
+            .http(status: 202, body: Data("{\"ok\":true}".utf8)),
+            .http(status: 200, body: Data("{\"ok\":true}".utf8)),
+        ])
+        _ = await WatchApprovalClient().flushOfflineTurns(from: queue, using: first, transport: .stubbed())
+        let result = await queue.flush(using: first, transport: .stubbed())
+        XCTAssertEqual(result.sent, 2)
+        let paths = StationStub.requests().map { $0.request.url?.path }
+        XCTAssertEqual(paths, ["/api/sync/offline-turns", "/say", "/api/companion/approve"])
+        let left = await queue.list()
+        XCTAssertTrue(left.isEmpty)
+    }
+
+    func testNothingIsKeptForAPairingThatIsOver() async throws {
+        let setup = try await Setup()
+        let file = newFile()
+        let queue = OfflineOutboxQueue(fileURL: file)
+        let first = await setup.store.paired
+        // The end of the pairing empties the queue, and the answer that never came is kept after.
+        await setup.pairSecond()
+        await queue.removeAll()
+
+        let said = await queue.enqueue("For the first PC.", for: first)
+        let answered = await queue.enqueueApproval(id: approvalId, allow: true, title: "Its step", for: first)
+        let talked = await queue.enqueueOfflineTurn(turn, for: first)
+        XCTAssertNil(said)
+        XCTAssertNil(answered)
+        XCTAssertNil(talked)
+        let left = await queue.list()
+        XCTAssertTrue(left.isEmpty)
+        let nextStart = await OfflineOutboxQueue(fileURL: file).list()
+        XCTAssertTrue(nextStart.isEmpty)
+    }
+
+    func testWhatMissedTheEndOfAPairingIsDroppedAndNeverSentToTheNextPC() async throws {
+        let setup = try await Setup()
+        let file = newFile()
+        let queue = OfflineOutboxQueue(fileURL: file)
+        let first = await setup.store.paired
+        _ = await queue.enqueue("For the first PC.", for: first)
+        _ = await queue.enqueueOfflineTurn(turn, for: first)
+        // Said before any PC was paired: it waits for whichever comes.
+        _ = await queue.enqueue("For anyone.")
+        await setup.pairSecond()
+
+        StationStub.play([.http(status: 202, body: Data("{\"ok\":true}".utf8))])
+        let second = await setup.store.paired
+        let synced = await WatchApprovalClient().flushOfflineTurns(from: queue, using: second, transport: .stubbed())
+        XCTAssertEqual(synced, .empty)
+        let result = await queue.flush(using: second, transport: .stubbed())
+        XCTAssertEqual(result.sent, 1)
+        XCTAssertEqual(StationStub.requests().map { jsonObject($0.body) }, [["text": "For anyone."] as NSDictionary])
+        let nextStart = await OfflineOutboxQueue(fileURL: file).list()
+        XCTAssertTrue(nextStart.isEmpty)
+    }
+
+    func testAQueueOfAnEarlierBuildIsStillRead() async throws {
+        let file = newFile()
+        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let kept = """
+        [{"id":"6B29FC40-CA47-1067-B31D-00DD010662DA","kind":"say","text":"From before","createdAt":0}]
+        """
+        try Data(kept.utf8).write(to: file)
+        let items = await OfflineOutboxQueue(fileURL: file).list()
+        XCTAssertEqual(items.map(\.text), ["From before"])
+        XCTAssertEqual(items.map(\.station), [nil])
+    }
+
+    func testARequestThatFailsAfterThePairingEndedIsNotKept() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let first = try unwrapped(await setup.store.credentials())
+        await setup.pairSecond()
+        let second = try unwrapped(await setup.store.credentials())
+
+        // The first PC is asked, doesn't answer, and by then the phone has the second one.
+        StationStub.play([.failure(.timedOut), .failure(.timedOut)])
+        let said = await WatchPTTController().sendText(
+            "For the first PC.",
+            using: ChangingSource([first, second]),
+            transport: .stubbed(),
+            fallbackOutbox: queue
+        )
+        guard case .unreachable = said else { return XCTFail("Expected .unreachable, got \(said)") }
+        let answered = await WatchApprovalClient().submitApproval(
+            id: approvalId,
+            allow: true,
+            using: ChangingSource([first, second]),
+            transport: .stubbed(),
+            fallbackOutbox: queue
+        )
+        guard case .unreachable = answered else { return XCTFail("Expected .unreachable, got \(answered)") }
+        XCTAssertEqual(StationStub.requests().map { $0.request.url?.host }, [first, first].map { $0.address.host })
+        let left = await queue.list()
+        XCTAssertTrue(left.isEmpty)
+
+        // While the pairing goes on they are kept, for that PC.
+        StationStub.play([.failure(.timedOut)])
+        _ = await WatchPTTController().sendText(
+            "For the first PC.",
+            using: StubSource(current: first),
+            transport: .stubbed(),
+            fallbackOutbox: queue
+        )
+        let kept = await queue.list()
+        XCTAssertEqual(kept.map(\.text), ["For the first PC."])
+        XCTAssertEqual(kept.map(\.station), [setup.firstPin.hex])
+    }
+
+    // MARK: - the watch follows
+
+    func testTheWatchFollowsThePhoneBeforeAnybodySignsIn() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let first = await setup.store.paired
+        _ = await queue.enqueue("For the first PC.", for: first)
+
+        // The same PC, said once more: nothing is over.
+        let firstAddress = try XCTUnwrap(StationAddress(setup.fixture.address))
+        let same = try XCTUnwrap(WatchPairing.context(address: firstAddress, pin: setup.firstPin))
+        let isOverForTheSame = await WatchPairing(same).apply(to: setup.store, outbox: queue)
+        XCTAssertFalse(isOverForTheSame)
+        let kept = await queue.list().count
+        XCTAssertEqual(kept, 1)
+        let goesOn = await first.isCurrent
+        XCTAssertTrue(goesOn)
+
+        // Another one, with nothing but its address and fingerprint.
+        let other = try XCTUnwrap(WatchPairing.context(address: setup.secondAddress, pin: setup.secondPin))
+        XCTAssertEqual(Set(other.keys), [WatchPairing.addressKey, WatchPairing.pinKey])
+        let isOver = await WatchPairing(other).apply(to: setup.store, outbox: queue)
+        XCTAssertTrue(isOver)
+        let left = await queue.list()
+        XCTAssertTrue(left.isEmpty)
+        let isCurrent = await first.isCurrent
+        XCTAssertFalse(isCurrent)
+        let noWayIn = await setup.store.credentials()
+        XCTAssertNil(noWayIn)
+        let now = await setup.store.paired
+        XCTAssertEqual(now.pin, setup.secondPin)
+
+        // The sign-in there comes later, in a live message.
+        let signIn = other.merging(["session": setup.fixture.newerSession, "token": setup.secondToken]) { $1 }
+        let isOverAgain = await WatchPairing(signIn).apply(to: setup.store, outbox: queue)
+        XCTAssertFalse(isOverAgain)
+        let ofSecond = await now.credentials()
+        XCTAssertEqual(ofSecond?.session, setup.fixture.newerSession)
+
+        // The phone was unpaired.
+        _ = await queue.enqueue("For the second PC.", for: now)
+        let isOverForGood = await WatchPairing(WatchPairing.none).apply(to: setup.store, outbox: queue)
+        XCTAssertTrue(isOverForGood)
+        let nothing = await setup.store.credentials()
+        XCTAssertNil(nothing)
+        let empty = await queue.list()
+        XCTAssertTrue(empty.isEmpty)
+    }
+
+    func testAWatchThatDidNotHearOfTheEndDropsWhatWaitsForAnotherPC() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let first = await setup.store.paired
+        _ = await queue.enqueue("For the first PC.", for: first)
+        _ = await queue.enqueue("For anyone.")
+
+        // Started anew with nothing in its Keychain: only the item says which PC it is for.
+        let store = StationCredentialStore(secrets: InMemorySecretStore())
+        let other = try XCTUnwrap(WatchPairing.context(address: setup.secondAddress, pin: setup.secondPin))
+        await WatchPairing(other).apply(to: store, outbox: queue)
+        let left = await queue.list().map(\.text)
+        XCTAssertEqual(left, ["For anyone."])
+    }
+
+    func testWhatIsNoWordOnThePairingChangesNothing() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let first = await setup.store.paired
+        _ = await queue.enqueue("For the first PC.", for: first)
+        let odd: [[String: Any]] = [
+            [:],
+            [WatchPairing.addressKey: ""],
+            [WatchPairing.pinKey: ""],
+            [WatchPairing.addressKey: 7, WatchPairing.pinKey: 7],
+        ]
+        for said in odd {
+            let isOver = await WatchPairing(said).apply(to: setup.store, outbox: queue)
+            XCTAssertFalse(isOver)
+        }
+        let goesOn = await first.isCurrent
+        XCTAssertTrue(goesOn)
+        let kept = await queue.list().count
+        XCTAssertEqual(kept, 1)
+    }
+
+    // MARK: - the phone does it for the watch
+
+    func testARelayedRequestNamesItsPC() throws {
+        let station = String(repeating: "ab", count: 32)
+        let named: [WatchRelayRequest] = [
+            WatchRelayRequest(requestId: "r", action: .ptt, station: station, text: "Hello"),
+            WatchRelayRequest(requestId: "r", action: .approve, station: station, approvalId: approvalId, allow: true),
+            WatchRelayRequest(requestId: "r", action: .deny, station: station, approvalId: approvalId, allow: false),
+            WatchRelayRequest(requestId: "r", action: .decideRecovery, station: station, proposalId: "p", allow: true),
+            WatchRelayRequest(requestId: "r", action: .handoffClaim, station: station, ticketId: "t"),
+            WatchRelayRequest(requestId: "r", action: .status, station: station),
+            // A watch that knows no PC yet may still ask how things stand.
+            WatchRelayRequest(requestId: "r", action: .status),
+        ]
+        for request in named {
+            let data = try WatchRelayCodec.encodeRequest(request).get()
+            XCTAssertEqual(try WatchRelayCodec.decodeRequest(from: data).get(), request)
+        }
+        // From a watch app that is older than the phone's, or with something else in its place.
+        for action in ["ptt", "approve", "deny", "decideRecovery", "handoffClaim"] {
+            for place in ["", "\"station\":\"\",", "\"station\":\"short\","] {
+                let said = """
+                {"requestId":"r","action":"\(action)",\(place)"text":"Hello","approvalId":"\(approvalId)","proposalId":"p","ticketId":"t","allow":true}
+                """
+                guard case .failure(.invalidRequest) = WatchRelayCodec.decodeRequest(from: Data(said.utf8)) else {
+                    return XCTFail("\(action) was taken without a PC")
+                }
+            }
+        }
+    }
+
+    func testThePhoneDoesNothingThatIsForAnotherPC() async throws {
+        let setup = try await Setup()
+        let executor = WatchRelayExecutor()
+        let forFirst = WatchRelayRequest(
+            requestId: "r", action: .ptt, station: setup.firstPin.hex, text: "For the first PC."
+        )
+        let answer = Data("{\"ok\":true,\"status\":\"replied\",\"reply\":\"Yes\"}".utf8)
+        StationStub.play([.http(status: 200, body: answer)])
+        let done = await executor.execute(forFirst, using: await setup.store.paired, transport: .stubbed())
+        XCTAssertEqual(done.pttResponse?.reply, "Yes")
+
+        // The phone has the second PC now; the watch has not heard of it.
+        let before = await setup.store.paired
+        await setup.pairSecond()
+        let now = await setup.store.paired
+        StationStub.play([])
+        let requests = [
+            forFirst,
+            WatchRelayRequest(
+                requestId: "r", action: .approve, station: setup.firstPin.hex, approvalId: approvalId, allow: true
+            ),
+            WatchRelayRequest(requestId: "r", action: .status, station: setup.firstPin.hex),
+        ]
+        for request in requests {
+            let refused = await executor.execute(request, using: now, transport: .stubbed())
+            XCTAssertFalse(refused.ok)
+            XCTAssertEqual(refused.statusCode, 409)
+            XCTAssertEqual(refused.errorCode, WatchRelayExecutor.otherStationErrorCode)
+        }
+        // It was taken a moment before the pairing changed.
+        let late = await executor.execute(forFirst, using: before, transport: .stubbed())
+        XCTAssertFalse(late.ok)
+        XCTAssertTrue(StationStub.requests().isEmpty)
+    }
+}
+
+/// Something that happens while something else is waited for, once.
+private actor Happening {
+    private var what: (@Sendable () async -> Void)?
+
+    func set(_ what: @escaping @Sendable () async -> Void) {
+        self.what = what
+    }
+
+    func happen() async {
+        let now = what
+        what = nil
+        await now?()
+    }
+}
+
+/// Gives another PC from the second time on.
+private actor ChangingSource: StationSessionSource {
+    private var next: [StationCredentials]
+
+    init(_ inOrder: [StationCredentials]) {
+        next = inOrder
+    }
+
+    func credentials() -> StationCredentials? {
+        next.count > 1 ? next.removeFirst() : next.first
+    }
+
+    func renew(after rejected: StationCredentials) -> StationCredentials? {
+        nil
+    }
+}

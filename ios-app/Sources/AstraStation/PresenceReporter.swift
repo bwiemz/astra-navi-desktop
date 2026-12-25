@@ -148,16 +148,16 @@ public final class PresenceReporter: NSObject, ObservableObject {
         immediate: Bool = false
     ) async {
         let deviceName = UIDevice.current.name
-        let pairing = await credentialStore.pairingNumber
+        let station = await credentialStore.paired
         let outcome = await client.report(
             state: state,
             source: source,
             deviceName: deviceName,
             bssidHash: bssidHash ?? lastObservedBssidHash,
             immediate: immediate ? true : nil,
-            using: credentialStore
+            using: station
         )
-        guard await credentialStore.pairingNumber == pairing else { return }
+        guard await station.isCurrent else { return }
 
         switch outcome {
         case let .reported(response):
