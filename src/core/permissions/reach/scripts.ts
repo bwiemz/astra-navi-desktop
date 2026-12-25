@@ -24,7 +24,9 @@ const MAX_WORDS = 24;
 const QUOTED = /(["'`])((?:(?!\1)[^\\\r\n]|\\.){1,320})\1/g;
 /** What goes through the folder it is given, or through the one the script runs in. */
 const WALKING = /(?:walk|dir|glob|path|tree|find|files)\w*\(\s*$/i;
-const WALKING_HERE = /(?:walk|dir|glob|tree|find|files)\w*\(\s*\)/i;
+const WALKING_HERE = /walk|dir|glob|tree|find|files/i;
+/** A call without arguments, looked for from the first letter of its name alone. */
+const CALLS = /(?<!\w)(\w+)\(\s*\)/g;
 
 /** Programs whose arguments or input are a script. */
 export function runsScripts(verb: string): boolean {
@@ -36,7 +38,7 @@ export function mayAct(args: readonly string[]): boolean {
   return args.some(
     (arg) =>
       /^-(?:f|-file)/.test(arg) ||
-      /\bsystem\b|\bgetline\b|(?<!\|)\|(?!\|)|\bprint[^;}]*>/.test(arg) ||
+      /\bsystem\b|\bgetline\b|(?<!\|)\|(?!\|)|\bprint(?:(?!\bprint)[^;}])*>/.test(arg) ||
       /(?:^|[\s;{}!/$\d])[ewW](?:\s|$)|[/|,#:@][gpImM\d]*e[gpImM\d]*(?:[\s;}]|$)/.test(arg),
   );
 }
@@ -105,7 +107,11 @@ export function namedInScript(verb: string, script: string): NamedInScript {
     lines: [...commandLinesIn(script), ...commandLinesQuotedIn(script)],
     commands: [],
   };
-  if (WALKING_HERE.test(script)) named.folders.push(".");
+  for (const [, name = ""] of script.matchAll(CALLS)) {
+    if (!WALKING_HERE.test(name)) continue;
+    named.folders.push(".");
+    break;
+  }
   /** The words that follow the name of a program, up to the end of the call. */
   let command: string[] | null = null;
   let end = 0;

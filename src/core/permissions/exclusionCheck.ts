@@ -4,10 +4,11 @@ import { extractPolicyRequestPaths, RequestPathDepthError } from "../capabilityG
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import { resolvePath } from "../riskRules.ts";
 import {
-  extractUnwrappedPipelines,
   parseShellTokens,
+  ScriptBudget,
   splitRawPipelineStages,
   splitRawShellChains,
+  unwrappedPipelines,
 } from "../riskRules/shellUnwrap.ts";
 import { ExclusionBlockedError } from "./reach/exclusionBlocked.ts";
 import { isTooIntricate } from "./reach/commandReach.ts";
@@ -261,7 +262,8 @@ function stripRedirectionOperators(raw: string): string[] {
   const out: string[] = [];
   const trimmed = raw.trim();
   if (!trimmed) return out;
-  const inlineParts = trimmed.split(/(?:\d*>>?|\d*<<<?|\d*<>)/g);
+  // A number is looked at from its first digit alone: from each of them, a long one takes its square.
+  const inlineParts = trimmed.split(/(?<!\d)\d*(?:>>?|<<<?|<>)/g);
   for (const part of inlineParts) {
     const cleaned = part.replace(REDIR_SPLIT_RE, "").trim();
     if (cleaned) out.push(cleaned);
@@ -299,6 +301,8 @@ function pathVariantsForExclusionCheck(rawToken: string, cwds: readonly string[]
 }
 
 interface CommandRefs {
+  /** False when it has more scripts within scripts than are followed. */
+  complete: boolean;
   paths: string[];
   urls: string[];
   rawBareUrls: string[];
@@ -321,6 +325,7 @@ function* collectCommandRefs(
   const cwdStack: string[] = [resolve(workspace)];
   const currentCwd = (): string => cwdStack[cwdStack.length - 1] ?? resolve(workspace);
   const isLeftOut = leftOutIn(command);
+  const budget = new ScriptBudget();
 
   const addPathCandidate = (rawPath: string, cwd: string, isFsArg: boolean): void => {
     const clean = rawPath.trim();
@@ -564,14 +569,16 @@ function* collectCommandRefs(
       yield* processCommandTokens(tokenValues, segCwd, true);
 
       // Unwrap nested wrappers (`sh -c "..."`, `env`, `sudo`, `xargs`, etc.) in the working
-      // directory of this segment.
-      for (const nestedPipe of extractUnwrappedPipelines(rawSeg)) {
+      // directory of this segment. Each script is met again in what the ones around it hold.
+      const seen = new Set([tokenValues.join("\0")]);
+      for (const nestedPipe of unwrappedPipelines(rawSeg, budget)) {
+        yield;
         for (const tokenList of nestedPipe.flat()) {
-          yield* processCommandTokens(
-            tokenList.map((t) => t.value),
-            segCwd,
-            false,
-          );
+          const values = tokenList.map((t) => t.value);
+          const key = values.join("\0");
+          if (seen.has(key)) continue;
+          seen.add(key);
+          yield* processCommandTokens(values, segCwd, false);
         }
       }
 
@@ -629,6 +636,7 @@ function* collectCommandRefs(
   }
 
   return {
+    complete: budget.left > 0,
     paths: [...expandedPaths],
     urls: [...urls],
     rawBareUrls: [...rawBareUrls],
@@ -828,6 +836,7 @@ export async function checkToolCallExclusions(
   /** Only a command names so much that it is not all compared in time. */
   const isLate = (): boolean => command !== null && performance.now() >= until;
   const commandPaths: string[] = [];
+  let isRead = true;
   if (command !== null) {
     await breathe();
     const reading = collectCommandRefs(command, workspace, home);
@@ -838,6 +847,7 @@ export async function checkToolCallExclusions(
         return givenUp(policy, command, ranOutOfTime(policy), breathe);
       }
     }
+    isRead = read.value.complete;
     for (const url of [...read.value.urls, ...read.value.rawBareUrls]) urls.add(url);
     commandPaths.push(...read.value.paths);
   }
@@ -866,5 +876,6 @@ export async function checkToolCallExclusions(
   }
   if (command === null) return null;
   await breathe();
-  return checkCommandReach(policy, command, resolve(workspace), home, until);
+  const doubt = await checkCommandReach(policy, command, resolve(workspace), home, until);
+  return doubt ?? (isRead ? null : tooIntricate(policy));
 }

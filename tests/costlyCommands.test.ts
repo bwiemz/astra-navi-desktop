@@ -155,6 +155,33 @@ describe("a line that takes too much to look into", () => {
     expect(turns).toBeGreaterThan(5);
   });
 
+  it("is read once, however its parts are repeated or put within each other", async () => {
+    for (const line of [
+      `${"eval ".repeat(15)}cat docs/api.md`,
+      `echo ${"1".repeat(120_000)}`,
+      `python3 -c "${"walkdir".repeat(17_000)}"`,
+      `awk '${"print.".repeat(19_000)}' docs/a.md`,
+    ]) {
+      const { user, system } = process.cpuUsage();
+      expect(await doubtAbout(line), line.slice(0, 40)).toBeNull();
+      const used = process.cpuUsage({ user, system });
+      expect((used.user + used.system) / 1e6, line.slice(0, 40)).toBeLessThan(1);
+    }
+  });
+
+  it("is followed into scripts within scripts, or put to the user", async () => {
+    for (const depth of [1, 3, 15]) {
+      const refused = doubtAbout(`${"eval ".repeat(depth)}cat taxes/2026.txt`);
+      await expect(refused, `${depth}`).rejects.toMatchObject({ code: "EXCLUSION_BLOCKED" });
+    }
+    for (const depth of [17, 40, 9_900]) {
+      const before = process.memoryUsage().heapUsed;
+      const doubt = await doubtAbout(`${"eval ".repeat(depth)}cat docs/api.md`);
+      expect(doubt?.notice, `${depth}`).toMatch(/"taxes\/\*\*" keeps private\.$/);
+      expect(process.memoryUsage().heapUsed - before, `${depth}`).toBeLessThan(300e6);
+    }
+  });
+
   it("may well be long when it is simple", async () => {
     const text = "All sorts of words.\n".repeat(1_500);
     await expect(
