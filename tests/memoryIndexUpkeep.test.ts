@@ -231,6 +231,29 @@ describe.each([
   });
 });
 
+describe("a change of her key", () => {
+  it("leaves one row an active note in the word index, and finds what it found", async () => {
+    await withNotes(true);
+    let home = await start(true);
+    for (let i = 0; i < 40; i += 1) await home.memory.save(note(`n${i}`, `garden number${i}`));
+    await home.memory.forget("n7");
+    const garden = await found(home, "garden");
+    const before = home.db.all("SELECT id FROM memory_words ORDER BY id");
+    expect(home.memory.getEdges()).toHaveLength(1);
+    await home.enc?.rotateKey(PASSPHRASE);
+    expect(home.db.all("SELECT id FROM memory_words ORDER BY id")).toEqual(before);
+    expect(await found(home, "garden")).toEqual(garden);
+    expect(home.memory.getEdges().map((edge) => edge.targetEntity)).toEqual(["genmaicha"]);
+    stop(home);
+
+    home = await start(true);
+    expect(home.db.all("SELECT id FROM memory_words ORDER BY id")).toEqual(before);
+    expect(await found(home, "garden")).toEqual(garden);
+    expect(await found(home, "number7")).not.toContain("n7");
+    expect(home.memory.getEdges().map((edge) => edge.targetEntity)).toEqual(["genmaicha"]);
+  });
+});
+
 describe("edges kept between questions", () => {
   it("are what the note file says after a start, not what somebody wrote into the row", async () => {
     await withNotes(false);
