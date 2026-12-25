@@ -1,5 +1,6 @@
 import {
   fold,
+  isReported,
   maybeTheUser,
   partiesBefore,
   SOMEONE,
@@ -32,14 +33,20 @@ const HOME_WORDS = wordSet(
 
 /** The move or change may be undone, unreal, or only for part of the time. */
 const UNSETTLED =
-  /\b(?:temporar(?:y|ily)|briefly|until|for\s+now|holidays?|vacation|(?:work|business|road|day)\s+trip|visiting|on\s+a\s+visit|conference|returned|(?:came|went|is|was|then|later|and)\s+back|back\s+again|originally|at\s+first|(?:years|decades|long)\s+ago|as\s+an?\s+(?:child|kid|baby|teen\w*|student|boy|girl)|when\s+\p{L}+\s+(?:was|were)|\d0s|eighties|nineties|used\s+to|might|maybe|perhaps|if|but|instead|never|almost|nearly|not|during|weekdays?|weekends|on\s+the\s+weekend|part[\s-]time|(?:most|half|part)\s+of\s+(?:the|his|her|their|my))\b|\bfor\s+(?:a|an|the|one|two|three|four|five|six|some|several|a\s+few|a\s+couple\s+of|\d+)\s+(?:\p{L}+\s+)?(?:days?|nights?|weeks?|weekend|months?|summer|winter|spring|autumn|fall|semester|term|years?)\b/iu;
+  /\b(?:temporar(?:y|ily)|briefly|until|for\s+now|holidays?|vacation|trips?|visiting|on\s+a\s+visit|conference|returned|(?:came|went|is|was|then|later|and)\s+back|back\s+again|originally|at\s+first|(?:years|decades|long)\s+ago|as\s+an?\s+(?:child|kid|baby|teen\w*|student|boy|girl)|when\s+\p{L}+\s+(?:was|were)|\d0s|eighties|nineties|used\s+to|might|maybe|perhaps|if|but|instead|never|almost|nearly|not|during|weekdays?|weekends|on\s+the\s+weekend|part[\s-]time|(?:most|half|part)\s+of\s+(?:the|his|her|their|my))\b|\bfor\s+(?:a|an|the|one|two|three|four|five|six|some|several|a\s+few|a\s+couple\s+of|\d+)\s+(?:\p{L}+\s+)?(?:days?|nights?|weeks?|weekend|months?|summer|winter|spring|autumn|fall|semester|term|years?|bit|while)\b|(?:\p{L}|\d)-(?:day|week|month)\b/iu;
+/**
+ * Words with which a note goes on to say that the move or change did not last. "Back" may also
+ * be a back that hurts; then both notes stay for nothing, which does no harm.
+ */
+const TAKEN_BACK =
+  /\b(?:back|returned|home\s+again|(?:go|goes|went|gone)\s+home|fell\s+(?:through|apart)|(?:did|has|had|have|does|do)(?:n['’]t|\s+not)\s+(?:work|last|happen|go|stay|like)\w*|call(?:ed|s)\s+(?:it\s+|the\s+\p{L}+\s+)?off|cancell?ed|chang(?:ed|es)\s+(?:his|her|their|my|our)\s+minds?|moved\s+(?:home|on|out|away|again)|left(?=\s*(?:$|[.,;!)]|again|it\b|there\b|soon|after|since))|memories|regret(?:s|ted)?|no\s+longer|any\s?more|after\s+all)\b|(?:^|[.!?;]\s+)(?:but|however|unfortunately|sadly)\b/iu;
 
 /** Words of a life told from its start, or of a made-up one: the move in it may be long past. */
 const LIFE_STORY =
   /\b(?:born|had\s+(?:moved|relocated)|gr[eo]w(?:ing)?\s+up|raised|childhood|young(?:er)?|aged?|teens?|teenage\w*|(?:early|mid|late|his|her|their|my|our)[\s-]+(?:twenties|thirties|forties|fifties|sixties)|school|college|uni(?:versity)?|stud(?:y|ies|ied|ying|ents?)|graduat\w+|degree|apprentice\w*|intern(?:ship)?|ex|war|army|military|first|once|story|novel|film|movie|games?|dream\w*|imagin\w+)\b/i;
 /** Words of a stay that ends, or of a roof for the time being: his home may be elsewhere. */
 const STAY =
-  /\b(?:while|guests?|semesters?|sabbatical|gap\s+year|exchange|erasmus|program(?:me)?|sublet\w*|hotels?|hostels?|airbnb|renovat\w*|refurbish\w*|projects?|assignment|secondment|placement|second\s+(?:home|flat|house))\b/i;
+  /\b(?:while|guests?|semesters?|sabbatical|gap\s+year|exchange|erasmus|program(?:me)?|sublet\w*|hotels?|hostels?|airbnb|renovat\w*|refurbish\w*|projects?|assignment|secondment|placement|burn(?:ed|t)\s+down|flood(?:ed)?|second\s+(?:home|flat|house))\b/i;
 const WITH_PARENTS =
   /\b(?:parents?|mother|father|mum|mom|dad|grand(?:parents|mother|father|ma|pa))\b/i;
 
@@ -83,7 +90,7 @@ const COMPANY = part(
 );
 const PURPOSE = part(
   String.raw`(?:for|to\s+(?:start|join|take))\s+(?:${HIS}\s+)?(?:new\s+)?(?:work|love|job|position|role)` +
-    String.raw`(?:\s+(?:at|with)\s+[\p{L}\p{M}'’.-]+)?|to\s+(?:be|live|work|join)\b.*`,
+    String.raw`(?:\s+(?:at|with)\s+[\p{L}\p{M}'’.-]+)?|to\s+(?:be|live|join|work\s+(?:at|for|with|as|in))\b.*`,
 );
 const FROM_PLACE = part(String.raw`from\s+(?:the\s+)?${NAME}(?:,\s*${NAME})?`, "u");
 const PART_OF_TOWN = new RegExp(String.raw`^\(${NAME}\)`, "u");
@@ -259,7 +266,19 @@ function latestYear(sentence: string, savedMs: number): number | null {
   return years.length > 0 ? Math.max(...years) : null;
 }
 
-function readHomes(sentence: string, savedMs: number, userNames: ReadonlySet<string>): HomeClaim[] {
+interface Around {
+  /** Reads the rest of the note after this sentence. */
+  after: () => string;
+  /** True once an earlier sentence began to give someone's words. */
+  reported: boolean;
+}
+
+function readHomes(
+  sentence: string,
+  { after, reported }: Around,
+  savedMs: number,
+  userNames: ReadonlySet<string>,
+): HomeClaim[] {
   const matches = sentence.matchAll(HOME_CLAIM);
   let match = matches.next().value;
   // Most sentences with "lives" or "moved" name no place; the rest is only read for those that do.
@@ -278,7 +297,7 @@ function readHomes(sentence: string, savedMs: number, userNames: ReadonlySet<str
     const before = upToVerb.replace(NO_LONGER, "");
     end = match.index + match[0].length;
     const tail = sentence.slice(end);
-    const named = partiesBefore(before, userNames, parties.length > 0);
+    const named = partiesBefore(before, userNames, { goesOn: parties.length > 0, reported });
     if (named.length > 0) parties = named;
     if (parties.length === 0) parties = [SOMEONE];
     const himself = how.trim() === "" ? null : MOVED_HIMSELF.exec(how);
@@ -301,6 +320,7 @@ function readHomes(sentence: string, savedMs: number, userNames: ReadonlySet<str
     } else if (/\b(?:now|currently|presently)\s*$/i.test(before) || /^\s*,?\s*now\b/i.test(rest)) {
       tense = "now";
     } else tense = "lives";
+    const isNews = tense === "moved" || tense === "now";
     const kindsFound: readonly PlaceKind[] =
       kinds.length > 0 ? kinds : inCountry || tense !== "moved" ? ["city"] : [];
     const left = himself?.groups?.["from"] ?? (moved ? LEFT_AFTER.exec(rest)?.[1] : undefined);
@@ -313,7 +333,10 @@ function readHomes(sentence: string, savedMs: number, userNames: ReadonlySet<str
           !LIFE_STORY.test(rest)
         : // His mother may move at any time; that he moved with her is long ago.
           !(lifeStory || (withParents && parties.some(({ words }) => words.size === 0)))) &&
+      !(isNews && TAKEN_BACK.test(`${tail} ${after()}`)) &&
       (himself !== null || how.trim() === "") &&
+      // "Moved to Florence's" is into her flat.
+      !/['’]s\.?$/u.test(run) &&
       // "now lives at Oak Avenue 3" may be a street of the same city.
       where === "in" &&
       (known || kinds.length === 0) &&
@@ -346,6 +369,7 @@ function readHomes(sentence: string, savedMs: number, userNames: ReadonlySet<str
 
 function readChange(
   sentence: string,
+  { after, reported }: Around,
   savedMs: number,
   userNames: ReadonlySet<string>,
 ): Change | null {
@@ -361,7 +385,7 @@ function readChange(
   if (/^(?:moved|relocated)$/i.test(verb) && changed.size === 0 && aboutPlaces) return null;
   const before = sentence.slice(0, match.index);
   const tail = sentence.slice(match.index + match[0].length);
-  const parties = partiesBefore(before, userNames);
+  const parties = partiesBefore(before, userNames, { reported });
   const byUser = parties.length > 0 && parties.every((party) => party === THE_USER);
   // "switched browsers" tells what Chrome is; "switched the workstation" which thing it was on.
   const isSort =
@@ -381,6 +405,7 @@ function readChange(
     plain:
       !parties.some(maybeTheUser) &&
       !UNSETTLED.test(sentence) &&
+      !TAKEN_BACK.test(`${tail} ${after()}`) &&
       (endsHere || limits.size > 0) &&
       !holdsPhrase(`${before} ${tail}`, from),
     year: latestYear(sentence, savedMs),
@@ -408,10 +433,17 @@ export function readNote(memory: Memory, userNames: ReadonlySet<string>): NoteRe
   if (!mayState(memory.text)) return { ...basics, homes: [], change: null, besidesHomes: true };
   let homes: HomeClaim[] = [];
   let change: Change | null = null;
-  for (const sentence of sentencesOf(memory.text)) {
-    if (!mayState(sentence)) continue;
-    if (homes.length <= MAX_HOMES) homes.push(...readHomes(sentence, savedMs, userNames));
-    change ??= readChange(sentence, savedMs, userNames);
+  let reported = false;
+  const sentences = sentencesOf(memory.text);
+  for (const [index, sentence] of sentences.entries()) {
+    if (mayState(sentence)) {
+      const around = { after: () => sentences.slice(index + 1).join(" "), reported };
+      if (homes.length <= MAX_HOMES) {
+        homes.push(...readHomes(sentence, around, savedMs, userNames));
+      }
+      change ??= readChange(sentence, around, savedMs, userNames);
+    }
+    reported ||= isReported(sentence, userNames);
   }
   if (homes.length > MAX_HOMES) {
     homes = homes.slice(0, MAX_HOMES).map((claim) => ({ ...claim, plain: false }));
