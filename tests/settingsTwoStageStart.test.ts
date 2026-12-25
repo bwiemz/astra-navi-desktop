@@ -100,13 +100,20 @@ describe("Set-up: a small brain first, the better one after it", () => {
       finishReply = done;
     });
     page = await openSettingsPage({
+      seed: ({ config }) => config.update({ brainOnItsWay: { tier: "standard", meanwhile: "auto" } }),
       deps: () => ({ chooseBrain: (id) => chosen.push(id), whenBrainIdle: () => speaking }),
     });
+    const { config } = page;
     const activate = seen.options?.onActivateModel;
     if (!activate) throw new Error("the downloader was not told what to do with a ready brain");
 
     await activate(ready(1, "small"), { isHotSwap: false, waitedForTurnId: null });
     expect(chosen).toEqual(["small"]);
+    // Written down, so that a start after this one knows that a better one is still to come.
+    expect(config.value).toMatchObject({
+      brain: "small",
+      brainOnItsWay: { tier: "standard", meanwhile: "small" },
+    });
 
     const swap = Promise.resolve(
       activate(ready(2, "standard"), { isHotSwap: true, waitedForTurnId: null }),
@@ -116,6 +123,108 @@ describe("Set-up: a small brain first, the better one after it", () => {
     finishReply();
     await swap;
     expect(chosen).toEqual(["small", "standard"]);
+    expect(config.value).toMatchObject({ brain: "standard", brainOnItsWay: null });
+  }, 60_000);
+
+  it("writes down what he asked for, and leaves his brain alone when he chose another one since", async () => {
+    const chosen: string[] = [];
+    const settings = await openSettingsPage({
+      install: "new",
+      hardwareProfile: GAMING_PC,
+      deps: () => ({ chooseBrain: (id) => chosen.push(id) }),
+    });
+    page = settings;
+    settings.setChecked("wiz-early", true);
+    settings.click("wiz-use-recommended");
+    await settings.settle();
+    expect(settings.config.value.brainOnItsWay).toEqual({ tier: "standard", meanwhile: "auto" });
+
+    await settings.config.update({ brain: "large" });
+    const activate = seen.options?.onActivateModel;
+    await activate?.(ready(1, "small"), { isHotSwap: false, waitedForTurnId: null });
+    await activate?.(ready(2, "standard"), { isHotSwap: true, waitedForTurnId: null });
+    expect(chosen).toEqual([]);
+    expect(settings.config.value).toMatchObject({ brain: "large", brainOnItsWay: null });
+  }, 60_000);
+
+  it("offers what was unfinished when the app was closed, and fetches it only when he goes on", async () => {
+    const settings = await openSettingsPage({
+      hardwareProfile: GAMING_PC,
+      seed: ({ config }) =>
+        config.update({
+          brain: "small",
+          brainOnItsWay: { tier: "standard", meanwhile: "small" },
+        }),
+    });
+    page = settings;
+    expect(settings.isShown("download-banner")).toBe(true);
+    expect(settings.text("banner-dl-stats")).toMatch(/^Paused at 0 %, 0\.0 GB of 5\.7 GB/);
+    expect(seen.started).toEqual([]);
+    settings.click("banner-dl-toggle");
+    await settings.settle();
+    expect(seen.started).toHaveLength(1);
+    expect(seen.started[0]?.stage2Artifact).toMatchObject({
+      id: "standard",
+      sha256: BRAIN_MODELS.standard.sha256,
+    });
+  }, 60_000);
+
+  it("offers nothing again when he has given it up, or chosen another brain since", async () => {
+    const settings = await openSettingsPage({
+      hardwareProfile: GAMING_PC,
+      seed: ({ config }) =>
+        config.update({
+          brain: "large",
+          brainOnItsWay: { tier: "standard", meanwhile: "small" },
+        }),
+    });
+    page = settings;
+    expect(settings.isShown("download-banner")).toBe(false);
+    await settings.close();
+
+    const again = await openSettingsPage({
+      hardwareProfile: GAMING_PC,
+      seed: ({ config }) =>
+        config.update({
+          brain: "small",
+          brainOnItsWay: { tier: "standard", meanwhile: "small" },
+        }),
+    });
+    page = again;
+    again.click("banner-dl-stop");
+    await again.settle();
+    expect(seen.cancelled).toBe(1);
+    expect(again.config.value.brainOnItsWay).toBeNull();
+    expect(again.isShown("download-banner")).toBe(false);
+  }, 60_000);
+
+  it("goes on with this download when that brain is asked for alone, and makes way for any other", async () => {
+    const chosen: string[] = [];
+    const settings = await openSettingsPage({
+      hardwareProfile: GAMING_PC,
+      seed: ({ config }) =>
+        config.update({
+          brain: "small",
+          brainOnItsWay: { tier: "standard", meanwhile: "small" },
+        }),
+      deps: () => ({ chooseBrain: (id) => chosen.push(id) }),
+    });
+    page = settings;
+    const choose = async (id: string): Promise<void> => {
+      settings.click(settings.query(`#brain-choices input[value="${id}"]`));
+      await settings.settle();
+      settings.click("brain-get");
+      await settings.settle();
+    };
+    await choose("standard");
+    expect(seen.started).toHaveLength(1);
+    expect(chosen).toEqual([]);
+    expect(settings.config.value.brain).toBe("small");
+
+    await choose("large");
+    expect(seen.cancelled).toBe(1);
+    expect(chosen).toEqual(["large"]);
+    expect(settings.config.value).toMatchObject({ brain: "large", brainOnItsWay: null });
   }, 60_000);
 
   it("can be given up for good once it is paused", async () => {

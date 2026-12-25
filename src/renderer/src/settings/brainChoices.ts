@@ -1,5 +1,11 @@
 import type { HardwareRecommendationView, SettingsView } from "../../../shared/settings.ts";
-import { fetchBrain, gigabytes, onDownload, type BrainDownload } from "./downloads.ts";
+import {
+  fetchBrain,
+  gigabytes,
+  onDownload,
+  pauseOrGoOn,
+  type BrainDownload,
+} from "./downloads.ts";
 import { bridge, element, ipcErrorText } from "./dom.ts";
 import type { PageContext } from "./pageContext.ts";
 
@@ -29,21 +35,39 @@ let download: BrainDownload | null = null;
 /** The card that was pressed and is not on this PC yet. */
 let wanted: Tier | null = null;
 
-function inUse(): string {
-  const brain = view?.brain ?? "";
-  return brain === "auto" ? (facts.hardware?.recommendedTier ?? "") : brain;
-}
+/** "auto" stands for the brain that suits this PC. */
+const byName = (tier: string): string =>
+  tier === "auto" ? (facts.hardware?.recommendedTier ?? "") : tier;
 
-const coming = (id: string): boolean =>
-  download !== null &&
-  download.tier === id &&
-  (download.state === "downloading" ||
-    download.state === "verifying" ||
-    download.state === "paused");
+const inUse = (): string => byName(view?.brain ?? "");
+
+const COMING_WORDS = {
+  downloading: "Downloading",
+  verifying: "Checking",
+  paused: "Paused at",
+  error: "Stopped at",
+} as const;
+
+type Coming = BrainDownload & { readonly state: keyof typeof COMING_WORDS };
+
+const isComing = (now: BrainDownload | null): now is Coming =>
+  now !== null && now.state in COMING_WORDS;
+
+/** The download of this brain, while there is one that is not finished. */
+const comingAs = (id: string): Coming | null =>
+  isComing(download) && byName(download.tier) === id ? download : null;
+
+/** The brain she is set to use, when it is not on this PC. */
+function missing(): Tier | null {
+  if (view?.inference.provider === "openai-compatible") return null;
+  const id = CHOICES.find((choice) => choice.id === inUse())?.id;
+  return id && facts.freeBytes.has(id) && !facts.here.has(id) ? id : null;
+}
 
 /** One of the five things a card can say, and whether it is good news. */
 function tagOf(id: Tier): readonly [text: string, good: boolean] | null {
-  if (coming(id) && download) return [`Downloading ${download.percent} %`, false];
+  const coming = comingAs(id);
+  if (coming) return [`${COMING_WORDS[coming.state]} ${coming.percent} %`, false];
   if (facts.tooBig.has(id)) return ["Too big for this PC", false];
   if (facts.hardware?.recommendedTier === id) return ["Best for this PC", true];
   if (facts.here.has(id)) return id === inUse() ? null : ["On this PC", true];
@@ -107,10 +131,24 @@ function drawOffer(): void {
   const note = element("brain-choice-note");
   const button = element<HTMLButtonElement>("brain-get");
   const other = view?.brains.find((brain) => brain.id === view?.brain);
-  button.hidden = wanted === null;
-  if (wanted) {
-    const bytes = view?.brains.find((brain) => brain.id === wanted)?.bytes;
-    const space = facts.freeBytes.get(wanted);
+  const asked = wanted ?? missing();
+  button.hidden = asked === null;
+  const coming = asked ? comingAs(asked) : null;
+  if (coming) {
+    // One download is enough: the button here is the one beside it, for a download that waits.
+    const waits = coming.state === "paused" || coming.state === "error";
+    note.textContent = waits
+      ? coming.line
+      : "It is on its way. She changes over to it by herself as soon as it is here.";
+    button.hidden = !waits;
+    button.disabled = false;
+    button.textContent = coming.state === "error" ? "Try again" : "Go on";
+    offer.hidden = false;
+    return;
+  }
+  if (asked) {
+    const bytes = view?.brains.find((brain) => brain.id === asked)?.bytes;
+    const space = facts.freeBytes.get(asked);
     const size = bytes ? gigabytes(bytes) : "";
     note.textContent = [
       `This brain is not on this PC yet${size ? `. It is ${size}, from Hugging Face` : ""}.`,
@@ -136,6 +174,7 @@ function drawOffer(): void {
 }
 
 function choose(page: PageContext, id: Tier): void {
+  lookAtDisk(id);
   if (facts.here.has(id) || id === inUse()) {
     wanted = null;
     if (id === inUse()) draw();
@@ -146,7 +185,20 @@ function choose(page: PageContext, id: Tier): void {
   draw();
 }
 
-function look(): void {
+function lookAtDisk(id: Tier): void {
+  void bridge
+    .checkDiskSpace(id)
+    .then((space) => {
+      if (space.alreadyDownloaded) facts.here.add(id);
+      else facts.here.delete(id);
+      facts.freeBytes.set(id, { free: space.availableBytes, enough: space.enough });
+      if (wanted === id && space.alreadyDownloaded) wanted = null;
+      draw();
+    })
+    .catch(() => undefined);
+}
+
+function lookAtPc(): void {
   void bridge
     .hardwareProfile()
     .then((hardware) => {
@@ -155,15 +207,6 @@ function look(): void {
     })
     .catch(() => undefined);
   for (const { id } of CHOICES) {
-    void bridge
-      .checkDiskSpace(id)
-      .then((space) => {
-        if (space.alreadyDownloaded) facts.here.add(id);
-        else facts.here.delete(id);
-        facts.freeBytes.set(id, { free: space.availableBytes, enough: space.enough });
-        draw();
-      })
-      .catch(() => undefined);
     void bridge.onboardingShipping
       ?.assessHardwareFit(id)
       .then((fit) => {
@@ -179,8 +222,12 @@ export function wireBrainChoices(page: PageContext): (now: SettingsView) => void
   buildCards(page);
   element<HTMLButtonElement>("brain-get").addEventListener("click", (event) => {
     const button = event.currentTarget as HTMLButtonElement;
-    const tier = wanted;
+    const tier = wanted ?? missing();
     if (!tier) return;
+    if (comingAs(tier)) {
+      pauseOrGoOn();
+      return;
+    }
     button.disabled = true;
     void fetchBrain(tier)
       .then(({ view: fresh }) => {
@@ -198,12 +245,13 @@ export function wireBrainChoices(page: PageContext): (now: SettingsView) => void
       });
   });
   onDownload((now) => {
-    const arrived = now.state === "ready" && download !== null && download.state !== "ready";
+    const arrived = download !== null && now.arrived.length > download.arrived.length;
     download = now;
-    if (arrived) facts.here.add(now.tier);
+    if (arrived) CHOICES.forEach(({ id }) => lookAtDisk(id));
     draw();
   });
-  look();
+  CHOICES.forEach(({ id }) => lookAtDisk(id));
+  lookAtPc();
   return (now) => {
     view = now;
     draw();

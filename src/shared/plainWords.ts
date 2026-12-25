@@ -161,6 +161,28 @@ export const FAILURE_WORDS: Readonly<Record<ErrorClass, FailureWords>> = {
   },
 };
 
+/** A file that could not be written or read, where the computer says why. */
+export const FILE_WORDS = {
+  full: {
+    name: "The disk is full",
+    sentence: "There is no space left on the disk.",
+    suggestion: "Delete something you no longer need, then try again.",
+    button: TRY_AGAIN,
+  },
+  refused: {
+    name: "Not allowed",
+    sentence: "This PC does not let her use one of her files.",
+    suggestion: "Check who may read and write her folder, then try again.",
+    button: TRY_AGAIN,
+  },
+  busy: {
+    name: "The file is in use",
+    sentence: "Another program is using one of her files.",
+    suggestion: "Close it, or wait a moment, then try again.",
+    button: TRY_AGAIN,
+  },
+} as const satisfies Readonly<Record<string, FailureWords>>;
+
 /** A download, a check for updates or an online service that could not be reached. */
 export const NO_NETWORK_WORDS: FailureWords = {
   name: "No connection",

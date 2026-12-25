@@ -694,6 +694,14 @@ h3 {
   padding: 10px 0;
 }
 
+/* A field asks for the width of twenty letters, which in large text is more than a small
+   window has: nothing in a row may be wider than the row. */
+.row > *,
+form {
+  min-width: 0;
+  max-width: 100%;
+}
+
 .what {
   line-height: 1.35;
 }
@@ -856,6 +864,7 @@ details > summary:focus-visible {
 
 .fold-in {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   padding: 2px 0 6px;
 }
 
@@ -1380,6 +1389,22 @@ img:not([hidden]) + .look-star {
   font-weight: var(--w-strong);
 }
 
+.pair-print {
+  display: grid;
+  grid-column: 2;
+  justify-items: start;
+  gap: 6px;
+}
+
+.pair-print code {
+  padding: 6px 10px;
+  border-radius: var(--r-s);
+  background: var(--field);
+  font-size: var(--t-small);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
 .pair-qr {
   display: flex;
   flex-wrap: wrap;
@@ -1501,6 +1526,7 @@ img:not([hidden]) + .look-star {
 .mesh-wizard,
 .sync-banner {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 
@@ -1519,6 +1545,11 @@ img:not([hidden]) + .look-star {
   background: var(--quiet);
 }
 
+/* A table keeps its columns: where the page is too narrow for them it is pushed sideways. */
+.mcp-card:has(> .mcp-table) {
+  overflow-x: auto;
+}
+
 /* The tint is see-through: a second one on top would take the contrast from a badge in it. */
 .mcp-card .mcp-card {
   background: none;
@@ -1527,6 +1558,7 @@ img:not([hidden]) + .look-star {
 .mcp-list,
 .mcp-tool-list {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
 }
 

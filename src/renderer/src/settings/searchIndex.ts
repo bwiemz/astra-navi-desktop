@@ -176,9 +176,21 @@ export function buildSearchIndex(): SearchEntry[] {
   return [...entries.values()];
 }
 
+/** The ids in each slot, read once: `PANEL_SLOTS` never changes. */
+const slotIds = new Map<string, ReadonlySet<string>>();
+
+function idsIn(slotId: string): ReadonlySet<string> {
+  let ids = slotIds.get(slotId);
+  if (!ids) {
+    const text = JSON.stringify(PANEL_SLOTS[slotId] ?? []);
+    ids = new Set([...text.matchAll(/"id":"([^"]+)"/g)].map(([, id]) => id ?? ""));
+    slotIds.set(slotId, ids);
+  }
+  return ids;
+}
+
 const waitsIn = (slot: HTMLElement, id: string): boolean =>
-  slot.getAttribute("data-panel-mounted") !== "true" &&
-  JSON.stringify(PANEL_SLOTS[slot.id] ?? []).includes(`"id":"${id}"`);
+  slot.getAttribute("data-panel-mounted") !== "true" && idsIn(slot.id).has(id);
 
 const rootsIn = (slot: HTMLElement): string[] =>
   Object.keys(SCRIPT_BUILT).filter((root) => waitsIn(slot, root));

@@ -6,10 +6,10 @@ import { createConnection, createServer } from "node:net";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import type { HTMLElement, HTMLInputElement } from "happy-dom";
+import type { HTMLButtonElement, HTMLElement, HTMLInputElement } from "happy-dom";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildPairingUri, encodeQrMatrix } from "../src/core/qrCode.ts";
-import type { SettingsBridge } from "../src/shared/settings.ts";
+import type { SettingsBridge, StationView } from "../src/shared/settings.ts";
 import {
   loopbackStationReach,
   openSettingsPage,
@@ -170,8 +170,16 @@ describe("Settings: the station for your other devices", () => {
 
     // For an iPhone, or any browser: other steps, and the page's own address with the code
     // behind the "#", which a browser sends to nobody. It is the same code, not a second one.
+    // The app checks her certificate itself; in a browser the user has to, so what it must end
+    // in stands in the step that speaks of the warning, not under a fold.
+    expect(settings.isShown("pair-print")).toBe(false);
     settings.click(settings.query('#pair-kind input[value="browser"]'));
-    expect(steps()[1]).toMatch(/does not know her certificate/);
+    expect(settings.isShown("pair-print")).toBe(true);
+    expect(settings.text("pair-print")).toBe(fingerprint.slice(-47));
+    expect(steps()[1]).toContain(
+      `Go on only if it is hers: its SHA-256 fingerprint ends in ${fingerprint.slice(-47)}`,
+    );
+    expect(steps()[1]).toMatch(/If it ends differently, close the page/);
     expect(picture()).toBe(pictureOf(`${address}/#pair=${code}`));
     expect(settings.text("pair-code")).toBe(`${code.slice(0, 3)} ${code.slice(3)}`);
     expect(settings.calls("settings:pair-device")).toHaveLength(1);
@@ -223,6 +231,41 @@ describe("Settings: the station for your other devices", () => {
     expect(settings.text("pair-code")).toBe("");
     await expect(askStation(port, "/pair", { code, name: "Late phone" })).rejects.toThrow();
     expect(settings.strayErrors).toEqual([]);
+  }, 60_000);
+
+  it("leaves the keyboard on a device's button while the list is read again, and when it grows", async () => {
+    const settings = await open();
+    const { ipcMain } = await import("electron");
+    const paired = (id: string, name: string): StationView["devices"][number] => ({
+      id,
+      name,
+      pairedAt: "2026-01-05T10:00:00Z",
+      lastSeenAt: null,
+    });
+    let devices = [paired("d1", "Test phone")];
+    ipcMain.removeHandler("settings:load");
+    ipcMain.handle("settings:load", () => {
+      const view = settings.controller.settingsView();
+      return { ...view, station: { ...view.station, on: true, devices } };
+    });
+    await comeBackToTheWindow(settings);
+    const remove = (name: string): HTMLButtonElement =>
+      settings.button("Remove", row(settings, "devices", name));
+    const first = remove("Test phone");
+    first.focus();
+    await comeBackToTheWindow(settings);
+    expect(remove("Test phone")).toBe(first);
+    expect(settings.document.activeElement).toBe(first);
+
+    devices = [paired("d0", "Tablet"), ...devices];
+    await comeBackToTheWindow(settings);
+    expect(row(settings, "devices", "Tablet")).toBeDefined();
+    expect(settings.document.activeElement).toBe(remove("Test phone"));
+
+    // Its own device gone, the keyboard is not put on another one's button.
+    devices = [paired("d0", "Tablet")];
+    await comeBackToTheWindow(settings);
+    expect(settings.document.activeElement).not.toBe(remove("Tablet"));
   }, 60_000);
 
   it("asks for a pairing code only while the station is open", async () => {

@@ -727,7 +727,7 @@ export const WRONG_CODE = "That code is wrong or has expired.";
 export const NOT_PAIRED = "This device is not paired with her.";
 export const TOO_MANY_TRIES = "Too many tries. Wait a minute.";
 export const NO_ACCOUNT =
-  "No name and password have been set for her station yet. Set them on the PC, in her settings under Devices.";
+  "No name and password have been set for her station yet. Set them on the PC, in her settings under Phone & devices.";
 export const SIGN_IN_FIRST = "Sign in first.";
 export const WRONG_SIGN_IN = "That name or password is not right.";
 export const WRONG_UNLOCK = "This device has to sign in with the password.";

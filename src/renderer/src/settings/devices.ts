@@ -1,7 +1,8 @@
 import type { QrMatrix } from "../../../core/qrCode.ts";
 import { TASK_STATE_WORDS } from "../../../shared/plainWords.ts";
 import type { PairingView, SettingsView } from "../../../shared/settings.ts";
-import { bridge, element, ipcErrorText, redrawFromSaved, stamp } from "./dom.ts";
+import { buildPanelNode, type PanelNode } from "../settingsPanels/domBuilder.ts";
+import { bridge, drawList, element, ipcErrorText, redrawFromSaved, stamp } from "./dom.ts";
 
 /** True while the name field holds something the user typed and has not saved. */
 let signInNameTouched = false;
@@ -22,10 +23,26 @@ const STEPS: Readonly<Record<PairKind, readonly [string, string, string]>> = {
   ],
   browser: [
     "Show the code here and point the phone's camera at it, or scan it in any browser.",
-    "The browser does not know her certificate and warns you. Choose Details (or Advanced), then visit the page anyway.",
+    "The browser warns you, because she made her certificate herself, on this PC. Go on only if it is hers: its SHA-256 fingerprint ends in",
     "Sign in with your name and password.",
   ],
 };
+
+/** Under the second step for a browser: the app checks her certificate by itself. */
+const HER_PRINT: PanelNode = [
+  "div",
+  { id: "pair-print-box", class: "pair-print", hidden: "" },
+  [
+    ["code", { id: "pair-print" }],
+    [
+      "span",
+      { class: "why" },
+      [
+        'To see it on an iPhone, tap Show Details and view the certificate. In other browsers, tap "Not secure" beside the address. If it ends differently, close the page: something else has answered.',
+      ],
+    ],
+  ],
+];
 
 const CAPTIONS: Readonly<Record<PairKind, string>> = {
   android: "Scan this in the Astra app, or type the number.",
@@ -44,6 +61,7 @@ function drawPairing(): void {
   STEPS[kind].forEach((step, at) => {
     element(`pair-step-${at + 1}`).textContent = step;
   });
+  element("pair-print-box").hidden = kind !== "browser";
   element("pair-qr").hidden = shown === null;
   element("pair").textContent = shown ? "Show a new code" : "Show a pairing code";
   if (!shown) {
@@ -183,15 +201,17 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
       : "Off. Nothing outside this PC can reach her.";
   element("pair-address").textContent =
     `Open ${station.addresses.join(" or ")} in the browser of the other device, https:// included, and type the code.`;
+  const print = station.fingerprint?.slice(-47) ?? "?";
+  element("pair-print").textContent = print;
   element("pair-fingerprint").textContent =
-    `Its browser will warn that it does not know the certificate: she made it herself, on this PC. It is hers if its SHA-256 fingerprint ends in ${station.fingerprint?.slice(-47) ?? "?"}.`;
+    `Its browser will warn that it does not know the certificate: she made it herself, on this PC. It is hers if its SHA-256 fingerprint ends in ${print}.`;
   element("station-pairing").hidden = !open;
   element("pair-needs-signin").hidden = view.stationAccount.set;
   if (!open) forgetCode();
   else noticeNewDevice(station.devices);
   element("station-devices").hidden = station.devices.length === 0;
-  element("devices").replaceChildren(
-    ...station.devices.map((device) => {
+  drawList(element("devices"), station.devices, () =>
+    station.devices.map((device) => {
       const item = document.createElement("li");
       const name = document.createElement("span");
       const paired = new Date(device.pairedAt);
@@ -204,6 +224,7 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
       const remove = document.createElement("button");
       remove.type = "button";
       remove.className = "danger";
+      remove.dataset["keep"] = device.id;
       remove.textContent = "Remove";
       remove.addEventListener("click", () => {
         void bridge
@@ -224,13 +245,14 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
   element("pinned-mission-note").textContent = pinnedMission
     ? `Your phone can follow "${pinnedMission.title}" (${pinnedMission.done} of ${pinnedMission.total} steps done). It does not see your conversations or your screen.`
     : "None is shown on your phone.";
-  element("pinned-missions").replaceChildren(
-    ...openMissions.map((mission) => {
+  drawList(element("pinned-missions"), openMissions, () =>
+    openMissions.map((mission) => {
       const item = document.createElement("li");
       const label = document.createElement("span");
       label.textContent = `${mission.title} (${TASK_STATE_WORDS[mission.state as keyof typeof TASK_STATE_WORDS]?.name ?? mission.state})`;
       const button = document.createElement("button");
       button.type = "button";
+      button.dataset["keep"] = mission.id;
       if (mission.pinned) {
         button.className = "quiet";
         button.textContent = "Stop showing";
@@ -264,6 +286,7 @@ export function showStation(view: SettingsView, onView: (fresh: SettingsView) =>
 }
 
 export function wireDevices(onView: (fresh: SettingsView) => void): void {
+  element("pair-step-2").after(buildPanelNode(document, HER_PRINT));
   element<HTMLInputElement>("signin-name").addEventListener("input", () => {
     signInNameTouched = true;
   });
