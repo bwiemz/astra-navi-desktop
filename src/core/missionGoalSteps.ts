@@ -1,5 +1,6 @@
 import { type GoalSegment, isNegativeClause, joinLeaveLists, splitGoalSegmentsDetailed, withoutModeBehind } from "./missionConstraints.ts";
 import { findNumberedReferences, maskQuotedText, NUMBER_SOURCE, QUOTED } from "./missionLineRefs.ts";
+import { KEPT_ANYWAY } from "./missionRuleClauses.ts";
 import { extractMentionedFiles, FILE_PATH_TOKEN_SOURCE, NAME_CHARS, onOneLine } from "./missionPaths.ts";
 
 /**
@@ -26,7 +27,7 @@ const ANY_VERB_LEAD_RE = has(
 );
 /** "If it works", "only when it is there": when to do a step. */
 export const CONDITION_LEAD_RE = has(`^${FILLER}(?:only\\s+(?:if|when)|unless|if|when|whenever|once|until|in\\s+case|provided|assuming|as\\s+(?:soon|long)\\s+as|should)\\b`);
-const LIMIT_LEAD_RE = has(`^${FILLER}(?:only|except|unless|if|when|apart\\s+from|other\\s+than|once(?=[\\s.]*$)|the\\s+(?:very\\s+)?first\\s+(?:one|match|occurrence|instance))\\b`);
+const LIMIT_LEAD_RE = has(`^${FILLER}(?:only|except|unless|if|when|apart\\s+from|other\\s+than|once(?=[\\s.]*$)|(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance)|(?:all|every\\s+one|each)\\s+of\\s+them|everywhere|throughout|wherever|(?:in|at)\\s+(?:all|every)\\s+(?:places?|occurrences?))\\b`);
 export const leadsWithVerb = (text: string): boolean => ANY_VERB_LEAD_RE.test(text);
 const LISTS_THINGS_RE = has(`^${FILLER}(?:write|create|save|generate|produce|output|record|export|put|store|extract|pull|get|collect|gather|copy|take|list)\\b`);
 const TAKES_TEXT_RE = has(`^${FILLER}(?:write|save|append|add|put|replace|change|set|update)\\b`);
@@ -44,13 +45,15 @@ const SAVES_IT_RE = has(
 );
 const EXTRACT_LEAD_RE = has(`^${FILLER}(?:extract|pull|get|copy|collect|gather|take|list|find|read)\\b`);
 const LOOKS_AT_RE = has(`^${FILLER}(?:only\\s+)?(?:read|open|inspect|summari[sz]e|analy[sz]e|review|check|look\\s+at|go\\s+through|scan)\\s+(?:(?:only|through|all\\s+of)\\s+)?(?:the\\s+)?(?:file\\s+)?(${FILE})(?:\\s+(?:only|first|carefully))?[.\\s]*$`);
+/** "Edit a.txt and replace x with y", "go to a.txt, find x": where the next step is done. */
+const GOES_TO_RE = has(`^${FILLER}(?:edit|change|modify|update|go\\s+to|switch\\s+to|use|take)\\s+(?:the\\s+)?(?:file\\s+)?(${FILE})$`);
 const LOOKS_FOR_RE = has(`^${FILLER}(?:read|open|inspect|review|check|search|look\\s+(?:at|in|into|through)|go\\s+through|scan)\\s+(?:the\\s+)?(?:file\\s+)?(${FILE})\\s+for\\s+(.+)$`);
 const COUNTS_RE = has(`^${FILLER}(?:count|add\\s+up)\\s+(.+)$`);
 const WRITES_ABOUT_IT_RE = has(`^${FILLER}(?:write|create|save|generate|make|produce)\\b`);
 const SUMMARIZES_INTO_RE = has(`^${FILLER}summari[sz]e\\s+((?:(?:the\\s+)?contents?\\s+of\\s+)?(?:the\\s+file\\s+)?${FILE}|it|its\\s+contents?|this|that|the\\s+(?:file|contents?))\\s+(?:in|into|to|as|and\\s+(?:save|write|put|store)\\s+(?:it|that|this|the\\s+summary)\\s+(?:in|into|to|as))\\s+(?:a\\s+|the\\s+)?(?:(?:new\\s+)?(?:file|report)\\s+)?(?:named\\s+|called\\s+)?(${FILE})[.\\s]*$`);
 const SUMMARY_OF_IT_RE = /\b(?:summary|report|overview)\s+(?:of|about|on|from)\s+(it|its\s+contents?|this|that|the\s+(?:file|contents?))\b(?!\s+(?:of|in)\b)/i;
 const FINDS_RE = has(`^${FILLER}(?:find|locate|look\\s+for|search\\s+for)\\s+(?:all\\s+|every\\s+|each\\s+)?(?:the\\s+)?(?:occurrences?\\s+of\\s+|(?:word|text)\\s+)?(.+?)(\\s+(?:in|on|inside|within)\\s+.+)?$`);
-const CHANGES_IT_RE = has(`^(${FILLER}(?:replace|change|swap|turn|rename)\\s+)(?:it|them|that|this|those|these|each(?:\\s+of\\s+them)?|all\\s+of\\s+them)(\\s+(?:with|by|to|into)\\s+.+)$`);
+const CHANGES_IT_RE = has(`^(${FILLER}(?:replace|change|swap|turn|rename)\\s+)(?:(?:it|them|that|this|those|these|each(?:\\s+of\\s+them)?|(?:all|both)(?:\\s+of\\s+them)?)\\s+)?((?:with|by|to|into)\\s+.+)$`);
 
 const EDIT_LEAD_RE = has(`^${FILLER}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|make|append|add|insert)\\b`);
 
@@ -90,9 +93,10 @@ function joinParts(before: string, part: string, afterComma: boolean): string | 
     if (EXTRACT_LEAD_RE.test(before)) return `${before.replace(/^(?:[\s\S]*?)\b(?:find|read|list|get|take)\b/i, "Extract")} into ${saved[1]}`;
   }
   if (CHANGE_LEAD_RE.test(before) && LIMIT_LEAD_RE.test(part)) return `${before} ${part}`;
-  const found = FINDS_RE.exec(before);
   const changed = CHANGES_IT_RE.exec(part);
-  if (found?.[1] && changed) return `${changed[1] ?? ""}${found[1]}${changed[2] ?? ""}${NAMES_A_FILE_RE.test(part) ? "" : (found[2] ?? "")}`;
+  const searched = LOOKS_FOR_RE.exec(before);
+  const [, text, foundIn = ""] = FINDS_RE.exec(before) ?? ["", searched?.[2], ` in ${searched?.[1] ?? ""}`];
+  if (text && changed) return `${changed[1] ?? ""}${text} ${changed[2] ?? ""}${NAMES_A_FILE_RE.test(part) ? "" : foundIn}`;
   if (!afterComma || ANY_VERB_LEAD_RE.test(part)) return null;
   if (ENDS_IN_LINES_RE.test(mask) && STARTS_WITH_NUMBERS_RE.test(part)) return `${before}, ${part}`;
   if (FILES_ONLY_RE.test(part) && NAMES_A_FILE_RE.test(before)) return `${before}, ${part}`;
@@ -192,9 +196,12 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
     }
     // "read a.txt and write a summary to b.md": the second step says nothing about where from.
     const looked = joinable && previous !== undefined ? LOOKS_AT_RE.exec(previous) : null;
+    const goesTo = joinable && previous !== undefined ? GOES_TO_RE.exec(previous) : null;
     // "open config.ini and change the port to 9000": so does this one, about where.
-    if (looked?.[1] && CHANGE_LEAD_RE.test(text) && !NAMES_A_FILE_RE.test(text) && !/\b(?:files?|everywhere|folders?|project|it|them)\b/i.test(maskQuotedText(text))) {
-      out.push(`${withoutStop(text)} in ${looked[1]}`);
+    const place = goesTo?.[1] ?? looked?.[1];
+    if (place && (CHANGE_LEAD_RE.test(text) || FINDS_RE.test(text)) && !NAMES_A_FILE_RE.test(text) && !/\b(?:files?|everywhere|folders?|project|it|them)\b/i.test(maskQuotedText(text))) {
+      if (goesTo) out.pop();
+      out.push(`${withoutStop(text)} in ${place}`);
       joinable = true;
       continue;
     }
@@ -219,19 +226,40 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
  * order, saves and checks each change, and says how it ended. Only these may stand in a step
  * without being part of what it does; for any other word the step is refused.
  */
+const TIME_BEING = "already|automatically|no\\s+matter\\s+what|in\\s+any\\s+case|to\\s+be\\s+(?:safe|sure)|from\\s+now\\s+on|for\\s+(?:now|the\\s+(?:time\\s+being|moment))|temporarily|permanently|just\\s+in\\s+case|as\\s+(?:usual|always|before|discussed|agreed|planned|mentioned|requested|said)|like\\s+(?:before|always|usual|last\\s+time)";
+/** Said behind a step: how it is asked for, never what it does. */
+const BEHIND_WORDS = [
+  "please|kindly|pl[sz]|thx|cheers|many\\s+thanks|thanks?(?:\\s+you)?(?:\\s+(?:a\\s+(?:lot|bunch|million)|(?:so|very)\\s+much|in\\s+advance))?|asap|as\\s+soon\\s+as\\s+possible|for\\s+me",
+  `${TIME_BEING}|carefully|with\\s+care|quickly|immediately|at\\s+once|right\\s+(?:away|now)|now|too|also|as\\s+well|again|instead`,
+  "if\\s+(?:needed|necessary|possible|you\\s+(?:can|have\\s+time|don['\u2019]?t\\s+mind))|when(?:ever)?\\s+(?:possible|you\\s+(?:can|have\\s+(?:time|an?\\s+(?:moment|minute|second))|get\\s+(?:to\\s+it|a\\s+chance)))",
+].join("|");
 const FILLER_WORDS = [
+  BEHIND_WORDS,
+  "good\\s+(?:morning|afternoon|evening|day)|(?:(?:there|it|this|that)(?:['\u2019]?s|\\s+is)\\s+)?(?:no\\s+(?:rush|hurry|pressure|stress|problem)|not\\s+(?:urgent|a\\s+big\\s+deal))|nothing\\s+(?:fancy|special)|case[- ]sensitive(?:ly)?",
+  "no\\s+(?:questions?\\s+asked|(?:(?:further|more)\\s+)?(?:questions?|explanations?|emojis?|typos?|mistakes?|tests?|reports?|summary|backups?|comments?)(?:\\s+(?:needed|necessary|required))?|need\\s+to\\s+(?:run|test|check|verify|explain|ask|wait|hurry)(?:\\s+(?:it|that|this|anything|me|for\\s+me))?|problem\\s+if\\s+it\\s+fails)",
   "(?:can|could|would|will)\\s+you|(?:i\\s+(?:want|need|would\\s+like)|i['\u2019]d\\s+like)(?:\\s+you)?\\s+to|let['\u2019]?s|let\\s+us|you\\s+(?:should|must|can|need\\s+to|have\\s+to)|help\\s+me(?:\\s+to)?|go\\s+ahead",
-  "please|kindly|thanks?(?:\\s+you)?|cheers|hello|hi|hey|astra|navi|ok(?:ay)?|for\\s+me|(?:make|be)\\s+sure\\s+to|remember\\s+to|try\\s+to|ask\\s+me(?:\\s+first|\\s+before\\s+(?:you\\s+)?(?:do|doing|change|changing)\\s+(?:it|that|this|anything))?",
-  "step\\s+\\d+|\\d+[.)]|first(?:ly)?|then|next|now|finally|lastly|also|too|as\\s+well|again|instead|just|so|and|but|after(?:wards|\\s+that)|(?:once|when)\\s+(?:that['\u2019]?s|that\\s+is|it['\u2019]?s|it\\s+is)?\\s*done",
+  "hello|hi|hey|astra|navi|ok(?:ay)?|(?:make|be)\\s+sure\\s+to|remember\\s+to|try\\s+to|ask\\s+me(?:\\s+first|\\s+before\\s+(?:you\\s+)?(?:do|doing|change|changing)\\s+(?:it|that|this|anything))?",
+  "step\\s+\\d+|\\d+[.)]|first(?:ly)?|then|next|finally|lastly|just|so|and|but|after(?:wards|\\s+that)|(?:once|when)\\s+(?:that['\u2019]?s|that\\s+is|it['\u2019]?s|it\\s+is)?\\s*done",
   "(?:let\\s+me\\s+know|tell\\s+me|notify\\s+me|report\\s+back)(?:\\s+(?:when|once|if|after|as\\s+soon\\s+as|whether|that)\\s+(?:it|that|this|you|everything|all)\\b[^.\\uE000]*|\\s+the\\s+result)?$",
   "(?:stop|abort)\\s+(?:(?:if|when|once|as\\s+soon\\s+as)\\s+(?:it|that|this|something|anything|one|a\\s+step)\\s+(?:fails?|breaks?|goes\\s+wrong)|(?:on|at)\\s+(?:the\\s+first\\s+|an?\\s+)?(?:errors?|failures?))|(?:if|when)\\s+(?:it|that|this|something|anything)\\s+(?:fails?|breaks?|goes\\s+wrong)\\s*,?\\s*(?:stop|abort|tell\\s+me|let\\s+me\\s+know)",
+  "(?:make|making)\\s+sure\\s+(?:that\\s+)?(?:it|this|that|everything|all)\\s+(?:(?:still\\s+)?works?|(?:is|looks?)\\s+(?:right|correct|ok(?:ay)?|fine|good|done|saved))",
   "(?:verify|verifying|confirm|confirming|(?:double[- ]?)?check|save)(?=\\W*$|\\s+(?:it|that|them|this|everything|the|my|all)\\b)(?:\\s+(?:it|that|them|this|everything|(?:(?:all|the|my)\\s+)+(?:results?|files?|changes?|contents?|edits?|document|work)))?(?=\\W*$)",
   "(?:there(?:['\u2019]?s|\\s+is)|(?:(?:it|that)\\s+)?has|(?:it|that)(?:['\u2019]?s|\\s+is))\\s+an?\\s+(?:typo|mistake|misspelling|spelling\\s+(?:error|mistake))",
-  "carefully|with\\s+care|quickly|immediately|at\\s+once|right\\s+(?:away|now)|asap|as\\s+soon\\s+as\\s+possible|today|be\\s+careful|(?:(?:do\\s+not|don['\u2019]?t|not\\s+to|without)\\s+break(?:ing)?\\s+anything)|(?:start|begin)\\s+(?:by|with)|that(?:['\u2019]?s|\\s+is)\\s+(?:it|all)(?:\\s+i\\s+(?:need|want))?|nothing\\s+more|asking\\s+me",
+  "today|(?:be\\s+(?:careful|quick|brief)|(?:keep|make)\\s+it\\s+(?:short|simple|brief|quick|clean|tidy)|wait\\s+for\\s+my\\s+(?:ok(?:ay)?|yes|approval|go(?:-ahead)?))|(?:(?:do\\s+not|don['\u2019]?t|not\\s+to|without)\\s+break(?:ing)?\\s+anything)|(?:start|begin)\\s+(?:by|with)|that(?:['\u2019]?s|\\s+is)\\s+(?:it|all)(?:\\s+i\\s+(?:need|want))?|nothing\\s+more|asking\\s+me",
   "(?:in|inside|within|from)\\s+(?:this|the|my|our)\\s+(?:(?:current|project|whole)\\s+)?(?:folder|directory|workspace|project|repo(?:sitory)?)(?:\\s+(?:root|folder|directory))?",
   "for\\s+(?:the|our|my|this)\\s+(?:(?:next|new|upcoming)\\s+)?(?:release|version|launch|demo|build|review|deploy(?:ment)?|meeting)",
 ].join("|");
 const FILLER_RE = has(`(?<![\\w'\u2019./-])(?:${FILLER_WORDS})(?![\\w'\u2019/-])`, "gi");
+
+const BEHIND_RE = has(`^([^]*?\\S)[\\s,;(-]+(?:${BEHIND_WORDS})[\\s.,;:!?)]*$`);
+/** A new text without what is said behind the step. "Please" and the like go in any letter case, for the rest a capital makes it text. */
+export function withoutBehind(text: string, onlyPolite = false): string {
+  const [, before] = BEHIND_RE.exec(text) ?? [];
+  if (before === undefined) return text;
+  const behind = text.slice(before.length).replace(/^[\s,;(-]+/, "");
+  const isPolite = /^(?:please|pl[sz]|thx|asap)\b/i.test(behind);
+  return isPolite || (!onlyPolite && !/^\p{Lu}/u.test(behind)) ? withoutBehind(before.replace(/[\s,;]+$/, ""), onlyPolite) : text;
+}
 
 /** What is left of some words without filler and punctuation, "" when that is nothing. */
 export function unreadWords(words: string): string {
@@ -248,9 +276,10 @@ export const KEPT_ANYWAY_RE = has(
   `(?:,\\s*)?(?:\\b(?:and|but|while)\\s+)*(?:\\b(?:(?:without|not|never|do\\s+not|don['\u2019]?t)\\s+(?:chang|touch|modify|alter|remov|delet|edit|affect|los)(?:e|ing|ying)?|preserv(?:e|ing)|keep(?:ing)?|leav(?:e|ing))\\s+${KEPT_THINGS}(?:${KEPT_STATE})?|\\b(?:nothing\\s+else|only\\s+that))`,
   "gi",
 );
+const OTHERS_RE = has(`\\b${KEPT_ANYWAY}\\b`);
 /** Whether such words are about the rest of a file, and not about what the step changes. */
 export const saysOthersAreKept = (words: string): boolean =>
-  /\b(?:else|others?|only\s+that|rest|existing|remaining|everything|comments?|formatt?ing|format|order|indentation|whitespace|endings)\b/i.test(words);
+  OTHERS_RE.test(words);
 
 const MANNER_LEAD_RE = has(
   `^${FILLER}(?:while\\s+|whilst\\s+)?(?:make\\s+sure|making\\s+sure|ensur(?:e|ing)|without|keep(?:ing)?\\s+(?!an?\\b)|leav(?:e|ing)|preserv(?:e|ing)|with\\s+(?:no|minimal)|so\\s+that|(?:be\\s+)?careful(?:ly)?)\\b`,

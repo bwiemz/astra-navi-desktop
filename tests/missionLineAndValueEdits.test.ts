@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { decodeTextFile } from "../src/core/editableText.ts";
 import { computeSurgicalDiffSummary } from "../src/core/missionDiff.ts";
+import { cannotDoReason } from "../src/core/durableHtnApproval.ts";
 import { goalOnFile as result } from "./helpers/missionGoalText.ts";
 
 describe("setting a value", () => {
@@ -107,7 +108,7 @@ describe("which lines an edit is about", () => {
   it("asks where the first match is not clearly what is meant", () => {
     const text = "foo\nfoo and foo\n";
     expect(result('Replace the last "foo" with "bar" in demo.txt', "demo.txt", text)).toMatch(/^REFUSED .*only the first one/);
-    expect(result("Replace foo with do it at once in demo.txt", "demo.txt", text)).toMatch(/^REFUSED .*whether "at once" belongs to the new text/);
+    expect(result("Replace foo with do it at once in demo.txt", "demo.txt", text)).toMatch(/^REFUSED .*whether "it at once" belongs to the new text/);
     expect(result("Set greeting to hello once in a.ini", "a.ini", "greeting=hi\n")).toMatch(/^REFUSED .*put the value in quotes/);
     expect(result('Replace "foo" with "bar" once on each line of demo.txt', "demo.txt", text)).toMatch(/^REFUSED \S/);
     expect(result("Replace foo with exactly once in demo.txt", "demo.txt", text)).toMatch(/^REFUSED .*"exactly once"/);
@@ -117,18 +118,18 @@ describe("which lines an edit is about", () => {
 
 describe("words around an edit", () => {
   const edits = (goal: string): unknown[] => decomposeNaturalLanguageGoal({ goal }).nodes.filter((n) => n.capability === "CodeAct").map((n) => (n.scopedInputs?.["edits"] as unknown[])[0]);
-  const leftOut = (goal: string): unknown => decomposeNaturalLanguageGoal({ goal }).nodes.find((n) => n.scopedInputs?.["leftOut"])?.scopedInputs?.["leftOut"];
+  const question = (goal: string): string | undefined => decomposeNaturalLanguageGoal({ goal }).nodes.map((n) => cannotDoReason(n.scopedInputs ?? {})).find((reason) => reason !== null) ?? undefined;
 
-  it.each(["please", "for the release", "and book a flight", "and make sure nothing else changes"])("never become part of the new text: %s", (words) => {
+  it.each(["please", "for the release", "and make sure nothing else changes"])("never become part of the new text: %s", (words) => {
     expect(edits(`Replace foo with bar in a.txt ${words}`)).toEqual([expect.objectContaining({ find: "foo", replace: "bar" })]);
     expect(edits(`Append END to a.txt ${words}`)).toEqual([expect.objectContaining({ op: "append", content: "END" })]);
   });
 
-  it("are named when they ask for something that will not be done, and only then", () => {
-    expect(leftOut("Replace foo with bar in a.txt and book a flight")).toEqual(["book a flight"]);
-    expect(leftOut('Append "x" to a.txt and keep a backup')).toEqual(["keep a backup"]);
+  it("are quoted in a question when they ask for something that no step does, and only then", () => {
+    expect(question("Replace foo with bar in a.txt and book a flight")).toContain('"book a flight"');
+    expect(question('Append "x" to a.txt and keep a backup')).toContain('"keep a backup"');
     for (const words of ["please", "and verify it", "and keep the comments", "without changing anything else"]) {
-      expect(leftOut(`Replace foo with bar in a.txt ${words}`), words).toBeUndefined();
+      expect(question(`Replace foo with bar in a.txt ${words}`), words).toBeUndefined();
     }
   });
 

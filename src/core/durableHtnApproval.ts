@@ -45,10 +45,10 @@ export function isSupportingStep(inputs: ScopedInputs): boolean {
 /** The parts of a goal that became no step, in words for the person. */
 export function partsNotDone(inputs: readonly ScopedInputs[]): string[] {
   const all = (key: string): string => [...new Set(inputs.flatMap((i) => strings(i[key])))].map((t) => `"${t}"`).join(", ");
-  const leftOut = all("leftOut");
+  const remarks = all("remarks");
   const forbidden = all("forbidden");
   return [
-    ...(leftOut ? [`Not done, because I could not turn it into a step: ${leftOut}.`] : []),
+    ...(remarks ? [`I read this as a remark, not as a step: ${remarks}.`] : []),
     ...(forbidden ? [`Not done, because your goal forbids it: ${forbidden}.`] : []),
   ];
 }

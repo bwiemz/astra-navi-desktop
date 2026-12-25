@@ -96,8 +96,8 @@ const EXCEPTION_LEAD_RE = /^(?:except(?:\s+for)?|other\s+than)\b/i;
 const CHANGES = "edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix|save";
 const BUT_DO_RE = new RegExp(`^but\\s+(?:do\\s+|please\\s+)?(?:${CHANGES})\\b`, "i");
 /** Words that join a step to the one before it, or number it. */
-const ORDER_WORDS = "after\\s+that|next|subsequently|finally|lastly";
-const NUMBER_WORDS = "second|third|fourth|fifth|sixth|seventh";
+const ORDER_WORDS = "after\\s+that|next(?!\\s+(?:week|month|year|day|line|one)\\b|(?-i:(?<=next)\\s+[A-Z]))|subsequently|finally|lastly";
+const NUMBER_WORDS = "(?:second|third|fourth|fifth|sixth|seventh)(?!\\s+(?:one|match|occurrence|instance|time|line)\\b)";
 
 const NEG_NETWORK_RE =
   /\b(?:search\s+(?:the\s+)?web|web\s+search|look\s+up\b[^.;]*\bonline|fetch\s+(?:any\s+)?urls?|access\s+(?:the\s+)?(?:web|internet|network)|go\s+online|(?:use|using|touch|connect(?:ing)?\s+to)\s+(?:the\s+)?(?:web|internet|network)(?=\s*(?:$|[.,;]|(?:or|and|nor|for|while|please|at)\b))|network\s+(?:calls?|requests?|access)|online\s+(?:search|lookup)|make\s+(?:any\s+)?network\s+requests?)\b/i;
@@ -131,7 +131,7 @@ const SUB_CLAUSE_RE = new RegExp(
   "(?<!\\s)\\s+(?=(?:" +
     [
       `(?:step|phase)\\s+\\d+[:.)]?\\s|\\d{1,2}\\)\\s+(?:${CHANGES}|set|add|run|read|extract)\\b`,
-      `(?:(?:and\\s+)?then|${ORDER_WORDS}|while\\s+(?:leaving|keeping)|without|(?<!\\b(?:replace|change|swap)\\s)except|other\\s+than)\\s`,
+      `(?:(?:and\\s+)?then|${ORDER_WORDS}|while\\s+(?:leaving|keeping)|with(?=\\s+no\\s+(?:other|further|more)\\s+(?:changes?|edits?|modifications?)\\b)|without|(?<!\\b(?:replace|change|swap)\\s)except|other\\s+than)\\s`,
       `(?:and|but)\\s+(?:(?:make|be)\\s+(?:sure|careful)|ensure|take\\s+care|try)\\s+(?:that\\s+)?(?:you\\s+|we\\s+)?(?:not\\s+to|${NOT_TO})\\b`,
       `(?:and|but)\\s+(?:${NOT_TO}|avoid|leave|keep)\\b`,
       "(?:but\\s+not|(?<=\\.\\w{1,5}\\s)but)\\s+(?:(?:in|on|to)\\s+)?(?:[\\w.-]+/)*[\\w.-]*\\.\\w+(?=\\s*(?:$|[.,;]))",

@@ -1,10 +1,11 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { scopeFields } from "./missionEditScope.ts";
-import { KEPT_ANYWAY_RE, KEPT_STATE, saysOthersAreKept, unreadWords } from "./missionGoalSteps.ts";
+import { KEPT_ANYWAY_RE, KEPT_STATE, saysOthersAreKept, unreadWords, withoutBehind } from "./missionGoalSteps.ts";
 import { describeSpans, LINE_ITSELF, type LineSpan, maskQuotedText, QUOTED, readLineScope, TAKEN } from "./missionLineRefs.ts";
 import {
   BINARY_NON_TEXT_EXT_RE,
+  extractMentionedFiles,
   FILE_EXT_PATTERN,
   FILE_PATH_TOKEN_SOURCE,
   NAME_CHARS,
@@ -104,7 +105,7 @@ const DOT_FILE_SOURCE = `(?:[${NAME_CHARS}]+/)*\\.[a-zA-Z][\\w-]+(?:\\.[a-zA-Z][
 const FILE_MENTION_RE = new RegExp(`(?<![/\\\\)*?${NAME_CHARS}])(?:${FILE_PATH_TOKEN_SOURCE}|${DOT_FILE_SOURCE})(?=$|[\\s"'\`),;:!?\u201D\u2019]|\\.(?=$|[\\s"'\`),;:!?]))`, "gi");
 /** "bar only in a.txt" limits the place; "read only in a.txt" does not have to. */
 const LOCATOR_RE =
-  /(?:(?<!\b(?:read|write|append|view|with|to|by|into|as|of)[\s-]+)\b(?:only|just|both|also|again)\s+)?\b(in|into|inside|within|throughout|across|of|at|on|to|onto|from|for|as|about|with|than)\s+(?:(?:only|just|both|also)\s+)?(?:(?:all\s+of|the\s+(?:whole|entire)|the|my|our|a|an)\s+)?(?:(?:(?:new|existing|text|config(?:uration)?|settings)\s+)?(?:file|document|config|log|report|summary)\s+(?:named\s+|called\s+|file\s+)?)?$/i;
+  /(?:(?<!\b(?:read|write|append|view|with|to|by|into|as|of)[\s-]+)\b(?:only|just|both|also|again)\s+)?\b(in|into|inside|within|throughout|across|of|at|on|to|onto|from|for|as|about|with|than)\s+(?:(?:only|just|both|also)\s+)?(?:(?:all\s+of|the\s+(?:whole|entire)|the|my|our|a|an)\s+)?(?:(?:(?:new|existing|text|config(?:uration)?|settings)\s+)?(?:file|document|config|log|report|summary|letter|list|notes?|text|page|script|table|sheet|readme|stylesheet|template|module)\s+(?:named\s+|called\s+|file\s+)?)?$/i;
 const BEHIND_FILE_RE = /^\s+(?:only|too|also|as\s+well)\b(?=\s*(?:$|[,.;:!?)\uE001]|(?:and|to|with|from|on)\b))/i;
 const SPARED_RE =
   /(?:\b(?:but|and|while)\s+)?\b(?:except(?:\s+for)?|excluding|not|instead\s+of|rather\s+than|other\s+than|apart\s+from|besides|(?:without\s+(?:changing|touching|modifying|editing|altering)|leav(?:e|ing)|keep(?:ing)?|preserv(?:e|ing)))\s+(?:(?:in|on|for)\s+)?(?:the\s+)?(?:existing\s+)?(?:file\s+)?$/i;
@@ -286,13 +287,13 @@ const LIMITS_PLACE_RE = /^(?:only|just|in|on|at|from|under|near|before|after|abo
 
 const IT_APPEARS = "(?:\\s+(?:it|that|this|the\\s+(?:word|text))\\s+(?:appears?|occurs?|stands?|shows?\\s+up|is(?:\\s+(?:found|used))?))?";
 /** "Everywhere it appears" is what a change of text does anyway. */
-const EVERYWHERE_RE = new RegExp(`(?<!\\b(?:to|with|by|into|as)\\s+)\\b(?:everywhere|globally|throughout|wherever|(?:in|at)\\s+(?:all|every)\\s+(?:places?|occurrences?))\\b${IT_APPEARS}`, "i");
+const EVERYWHERE_RE = new RegExp(`(?<!\\b(?:to|with|by|into|as)\\s+)\\b(?:everywhere|globally|throughout|wherever|(?:in|at)\\s+(?:all|every)\\s+(?:places?|occurrences?)|(?:all|every\\s+one|each)\\s+of\\s+them)\\b${IT_APPEARS}`, "i");
 /** "Exactly once" and "at once" are texts of their own. */
 const ONCE = `(?<!\\b(?:to|with|by|into|as|at|than|exactly|least|most|not|only|just|and|but)\\s+)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?once\\b(?!\\s+(?!please\\b)[^\\s${TAKEN}])`;
 const ONCE_RE = new RegExp(ONCE, "i");
 /** "The first one" only behind a file, a line or a quoted text: "with pick the first one" is a text. */
 const FIRST_ONLY_RE = new RegExp(
-  `${ONCE}|(?<=[${TAKEN}${QUOTED}][\\s,(]*)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?(?:(?:in|at)\\s+)?the\\s+(?:very\\s+)?first\\s+(?:one|match|occurrence|instance|time)\\b(?!\\s+of\\b)${IT_APPEARS}(?:\\s+only)?`,
+  `${ONCE}|(?<=[${TAKEN}${QUOTED}][\\s,(]*)(?:(?:and|but)\\s+)?(?:(?:only|just)\\s+)?(?:(?:in|at)\\s+)?(?:the\\s+)?(?:very\\s+)?first\\s+(?:one|match|occurrence|instance|time)\\b(?!\\s+of\\b)${IT_APPEARS}(?:\\s+only)?`,
   "i",
 );
 /** "The first occurrence of foo", 'the first "foo"' */
@@ -380,32 +381,23 @@ const ALL_OF_RE = /^(?:(?:only|just)\s+)?(?:(?:all|every|each|any)\s+)?(?:(?:the
 const DESCRIBING_RE = new RegExp(`^${DESCRIBING}(?!of\\s)(?=\\S)`, "i");
 /** "the word bar" is bar; "the text of the header" is not a text. */
 const DESCRIBING_NEW_RE = new RegExp(`^${DESCRIBING}(?=${QUOTED}|\\S+\\s*$)`, "i");
-const BEHIND_TEXT_RE = /\s+(?:please|instead|now|too|also|again|as\s+well|for\s+me)$/i;
-
 const ONE_OF_MANY = 'I can change every match, or only the first one: Replace the first "old text" with "new text" in notes.txt. To change another one, name its line.';
 /** "the second foo", "the last foo" */
 const ONE_OF_MANY_RE = /\b(?:first|second|third|fourth|last|next|final|\d+(?:st|nd|rd|th))\b/i;
 
 /**
- * Words that may be part of a text without quotes as well as say where, when or how to change it.
- * Case counts: "Alice in Wonderland" is a title, "bar in the header" may be a place.
+ * Words behind the first one of a text without quotes that may as well say where, when, how or why
+ * to change it: "Tim for the summer", "Tim (was Tom)". A capital, a digit or a sign there is text,
+ * and so is what joins two of them: "Rock and Roll".
  */
-const MAY_BE_PLACE_RE = new RegExp(
-  "^(?:be|say|read)\\s|\\s\\(?(?:[Dd]o\\s+not\\b|[Dd]on['\u2019]?t\\b|Never\\b|No\\s+[a-z]|" +
-    [
-      "[Bb]ecause|since|to\\s+(?:fix|correct)\\s+(?:the|an?|this|that)\\b|[Ee]verywhere|[Aa]nywhere|[Ww]herever|[Tt]hroughout|[Ee]xcept|[Oo]nly|[Uu]nless|if|when|whenever|while|until|but|without|just",
-      "(?:in|on|at|inside|within|under|near|from|before|after|above|below|between|around|as|by)\\s+[a-z\\d\\[(\"/~.]",
-      "(?:for|of)\\s+(?:the|this|that|each|every|all|any|its)\\b",
-      "to\\s+the\\s+(?:end|top|bottom|start|beginning)",
-      "(?:case[\\s-]?(?:in)?sensitive|ignoring|matching|whole\\s+words?)",
-      "(?:first|last|once|twice|today|tomorrow|later|carefully|quickly|immediately|asap|right\\s+away)$",
-    ].join("|") +
-    ")",
-);
+const MAY_BE_ELSE_RE = /\s(?!(?:and|of|the)(?:\s+the)?\s+\p{Lu})[\p{Ll}("'`]/u;
+/** The same for a text that fills a line, which may have such words: only what limits a step counts. */
+const LIMITS_STEP_RE =
+  /\s\(?(?:[Bb]ecause|since|[Ee]verywhere|[Aa]nywhere|[Ww]herever|[Tt]hroughout|[Ee]xcept|[Oo]nly|[Uu]nless|if|when|whenever|while|until|but|without|just|instead|(?:[Dd]o\s+not|[Dd]on['\u2019]?t|Never|No)\s+[a-z]|(?:in|on|at|inside|within|under|near|from|before|after|above|below|between|around|to)\s+(?:the|this|that|an?|all|every|each|its|lines?)\b|(?:first|last|once|twice|today|tomorrow|later)$)/;
 /** "the current date" describes a text instead of giving it. */
-const DESCRIBES_RE = /^(?:the|an?|some|my|our|its|their|this|that|today(?:'s)?|tomorrow(?:'s)?|current|latest)\s+[a-z]/;
+const DESCRIBES_RE = /^(?:(?:the|an?|some|any|more|my|our|its|their|this|that|today(?:'s)?|tomorrow(?:'s)?|current|latest)\s+\p{Ll}|(?:it|them|this|that|these|those|something|whatever)$)/u;
 /** "9000 and host to example.com", "bar and qux with quux": a second change inside the new text of the first. */
-const SECOND_CHANGE_RE = /(?:[,;&]|\band\b)\s*(?:\S+\s+){0,4}?\S*(?:\s(?:to|into|with|by)\s|\s*(?:->|=>|\u2192|\u21D2|:?=)\s*)\s*\S/i;
+const SECOND_CHANGE_RE = /(?:[,;&]|\band\b)\s*(?:\S+\s+){0,4}?\S*(?:\s(?:to|into|with|by)\s|\s*(?:->|=>|\u2192|\u21D2|:?=)\s*)\s*\S|\s[\w.]+=\S/i;
 
 const unescaped = (text: string): string => text.replace(/\\(["'`])/g, "$1");
 const askForQuotes = (text: string, words: string): Words => ({
@@ -421,8 +413,12 @@ function takeQuoted(step: StepText, start: number, end: number): string | null {
   return unescaped(step.text.slice(from + 1, start + run[0].length - 1));
 }
 
-/** Takes the text that a change puts in, from the start of a span. Whatever stands behind it stays in the step. */
-function takeNewText(step: StepText, start: number, end: number): Words {
+/**
+ * Takes the text that a change puts in, from the start of a span. Whatever stands behind it stays in
+ * the step. Without quotes it is one word, or words that can be nothing else than text: those of the
+ * `old` text among them. `isLine` says that a whole line is meant, where more words are usual.
+ */
+function takeNewText(step: StepText, start: number, end: number, isLine = false, old = ""): Words {
   const lead = DESCRIBING_NEW_RE.exec(step.rest.slice(start, end).replace(new RegExp(`${TAKEN}[^]*$`), ""))?.[0].length ?? 0;
   if (lead > 0) step.take(start, start + lead);
   const quoted = takeQuoted(step, start + lead, end);
@@ -431,22 +427,24 @@ function takeNewText(step: StepText, start: number, end: number): Words {
   // The new text ends where the place begins: "with bar in a.txt please".
   const placeAt = step.rest.slice(from, end).search(new RegExp(`(?<=[^\\s,${TAKEN}][\\s,]*)${TAKEN}`));
   const to = placeAt < 0 ? end : from + placeAt;
-  let text = step.words(from, to).replace(/^:\s*/, "");
+  const said = step.words(from, to).replace(/^:\s*/, "").replace(/^(?:be|say|read)\s+(?=[\p{Lu}\d])/u, "");
   step.take(from, to);
-  for (let was = ""; was !== text; ) {
-    was = text;
-    text = text.replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, "").replace(BEHIND_TEXT_RE, "").trim();
-  }
+  const text = withoutBehind(said.replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, ""), isLine).replace(/(?<=[\w)\]%][^\s]*)[.;,!]+$/, "").trim();
   if (/^(?:nothing|an?\s+empty\s+(?:string|text))$/i.test(text)) return { text: "", quoted: true };
   if (!text) return { reason: "" };
   if (SECOND_CHANGE_RE.test(text)) return { reason: SEVERAL_CHANGES };
-  const place = MAY_BE_PLACE_RE.exec(text);
-  const name = place && unreadableName(text);
+  const known = wordsIn(old);
+  const behind = withoutBehind(text).length;
+  const rest = isLine ? text : text.replace(/\s(\S+)/g, (all, word: string) => (known.includes(word) ? all.toUpperCase() : all));
+  const else_ = (isLine ? LIMITS_STEP_RE : MAY_BE_ELSE_RE).exec(rest)?.index ?? (isLine && behind < text.length ? behind : extractMentionedFiles(text).some((name) => name !== text) ? 0 : -1);
+  const name = else_ < 0 ? null : unreadableName(text);
   if (name) return { reason: name };
-  if (place) return askForQuotes(text, text.slice(place.index).trim());
   if (DESCRIBES_RE.test(text)) return { reason: `I can only put in a text as you write it, and "${text}" may describe one. Write the text itself, in quotes: "${text}".` };
-  return { text, quoted: false };
+  return else_ < 0 ? { text, quoted: false } : askForQuotes(said, said.slice(else_).trim());
 }
+
+/** "Replace it with x", "replace all with x": a text said before, or none. */
+const POINTS_BACK_RE = /^(?:(?:all|both|each|every\s+one|one|any)(?:\s+of\s+(?:it|them|these|those))?|it|them|that|this|these|those|everything|the\s+(?:same|other)(?:\s+one)?)$/i;
 
 /** Reads the text a change looks for. All of the span has to be that text or words that describe it. */
 function readOldText(step: StepText, start: number, end: number): Words {
@@ -469,6 +467,7 @@ function readOldText(step: StepText, start: number, end: number): Words {
   }
   const text = said.replace(ALL_OF_RE, "");
   const plain = text.replace(DESCRIBING_RE, "").trim();
+  if (POINTS_BACK_RE.test(said.trim())) return { reason: `I can't tell which text "${said.trim()}" stands for. ${EXAMPLE}` };
   return { text: plain, quoted: false, named: plain === text.trim() && /^the\s+\S/i.test(text) };
 }
 
@@ -528,17 +527,17 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
   };
   const group = (m: RegExpExecArray, i: number): readonly [number, number] => (m.indices?.[i] ?? [0, 0]) as readonly [number, number];
   /** Takes the verb, the old text and the word between; then the new text. */
-  const readNew = (m: RegExpExecArray, i: number): Words => {
+  const readNew = (m: RegExpExecArray, i: number, isLine = false, old = ""): Words => {
     const [start, end] = group(m, i);
     step.take(m.index, start);
     if (m.index + m[0].length > end) step.take(end, m.index + m[0].length);
-    return takeNewText(step, start, end);
+    return takeNewText(step, start, end, isLine, old);
   };
 
   // "Change line 2 to x": the whole line gets a new text.
   const wholeLine = spans.length > 0 ? WHOLE_LINE_RE.exec(rest) : null;
   if (wholeLine) {
-    const next = readNew(wholeLine, 2);
+    const next = readNew(wholeLine, 2, true);
     if ("reason" in next) return why(next);
     const [span] = spans;
     if (spans.length !== 1 || !span || span[0] !== span[1]) {
@@ -583,7 +582,7 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
   if (swap) {
     const old = readOldText(step, ...group(swap, 2));
     if (!("reason" in old) && !old.quoted && SECOND_CHANGE_RE.test(old.text)) return why({ reason: SEVERAL_CHANGES });
-    const next = readNew(swap, 3);
+    const next = readNew(swap, 3, false, "text" in old ? old.text : "");
     if ("reason" in old || "reason" in next || !old.text) return why(old, next);
     return { edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
   }
@@ -594,13 +593,11 @@ function readChangeWords(step: StepText, spans: readonly LineSpan[], section: st
   const m = change && (!assign || (change[2] ?? "").includes("=") || change.index < assign.index) ? change : assign;
   if (!m) return unclear;
   const old = readOldText(step, ...group(m, 2));
-  const next = readNew(m, 3);
+  const next = readNew(m, 3, false, "text" in old ? old.text : "");
   if ("reason" in old || "reason" in next || !old.text) return why(old, next);
   if (m === change && old.text.includes("=")) {
     return { edit: (relativePath) => ({ op: "replace_text", relativePath, find: old.text, replace: next.text, ...lines }) };
   }
-  // "Set port=90 host=x"
-  if (m === assign && !next.quoted && /\s[\w.]+=/.test(next.text)) return why({ reason: SEVERAL_CHANGES });
   const verb = (m[1] ?? "").toLowerCase();
   const said = old.quoted ? old.text : settingWords(old.text);
   if (m === assign || /^sett?/.test(verb) || old.named || section !== undefined || (!old.quoted && said !== old.text)) {
@@ -656,6 +653,8 @@ function readAddition(step: StepText, mentions: readonly FileMention[], pronounF
   const start = (verb?.index ?? 0) + (verb?.[0].length ?? 0);
   const quote = step.rest.indexOf(QUOTED);
   if (quote >= 0) step.takeMatch(ONCE_RE);
+  const addsAFile = (file: string): ClauseEditResult =>
+    refused(`I can add text you give me to a file, not what is in "${file}". To put that into a file of its own, write: Extract last error from ${file} into report.md.`, target);
   let content: string;
   if (quote >= 0) {
     const lead = new RegExp(`${ADDED_LEAD}$`, "i").exec(step.rest.slice(start, quote).replaceAll(TAKEN, " "));
@@ -666,7 +665,7 @@ function readAddition(step: StepText, mentions: readonly FileMention[], pronounF
   } else {
     const source = mentions.find((m) => !files.includes(m.path) && /^(?:from|of|in)$/.test(m.locator));
     if (source) {
-      return refused(`I can add text you give me to a file, not what is in "${source.path}". To put that into a file of its own, write: Extract last error from ${source.path} into report.md.`, target);
+      return addsAFile(source.path);
     }
     const colon = /:\s+([^\n]+)$/.exec(step.rest);
     const lead = new RegExp(`^${ADDED_LEAD}`, "i").exec(step.rest.slice(start))?.[0].length ?? 0;
@@ -674,8 +673,9 @@ function readAddition(step: StepText, mentions: readonly FileMention[], pronounF
     const from = colon ? colon.index + colon[0].length - (colon[1] ?? "").length : start + lead;
     step.take(verb?.index ?? 0, start + lead);
     if (colon) step.take(colon.index, from);
-    const said = takeNewText(step, from, step.rest.length);
+    const said = takeNewText(step, from, step.rest.length, true);
     if ("reason" in said && said.reason) return refused(said.reason, target);
+    if ("text" in said && extractMentionedFiles(said.text)[0] === said.text) return addsAFile(said.text);
     // "Add tests to a.txt" describes, "append END to a.txt" says.
     content = "text" in said && (colon !== null || isLine || /^[\w.-]+\s*=\s*\S+$/.test(said.text)) ? said.text : "";
   }
@@ -708,7 +708,7 @@ function takeContent(step: StepText, mentions: readonly FileMention[], targets: 
   if (!words || /\s(?:from|of)\s+\S+\.\w/i.test(names.slice(words.index))) return undefined;
   const start = words.index + words[0].length;
   for (const t of targets) step.take(t.start, t.end);
-  const said = takeNewText(step, start, step.rest.length);
+  const said = takeNewText(step, start, step.rest.length, true);
   if ("reason" in said) return said.reason ? said : undefined;
   step.take(words.index, start);
   return said;

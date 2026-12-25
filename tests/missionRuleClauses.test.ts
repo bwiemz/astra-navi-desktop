@@ -644,7 +644,7 @@ describe("a rule under a label, behind an opening word or in marks of its own", 
       expect(holds(goal), goal).toBe(true);
       const inputs = decomposeNaturalLanguageGoal({ goal }).nodes.map((n) => n.scopedInputs ?? {});
       expect(inputs.some((i) => Array.isArray(i["edits"])), goal).toBe(true);
-      expect(inputs.flatMap((i) => [i["leftOut"], i["reason"], (i["editIntent"] as { reason?: string } | undefined)?.reason]).filter(Boolean), goal).toEqual([]);
+      expect(inputs.flatMap((i) => [i["remarks"], i["reason"], (i["editIntent"] as { reason?: string } | undefined)?.reason]).filter(Boolean), goal).toEqual([]);
     }
   });
 

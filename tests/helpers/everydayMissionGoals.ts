@@ -58,7 +58,7 @@ const edits: readonly (readonly [string, Outcome])[] = [
   ['Replace the first "Anna" with "Eva" in notes.txt', FIRST_ANNA],
   ["Replace the first occurrence of Anna with Eva in notes.txt", FIRST_ANNA],
   ["Replace Anna with Eva once in notes.txt", FIRST_ANNA],
-  ["Replace Anna with pick the first one in notes.txt", { files: { "notes.txt": swap("Anna", "pick the first one") } }],
+  ["Replace Anna with pick the first one in notes.txt", { refused: /"pick the first one"/ }],
   ["Replace Anna with exactly once in notes.txt", { refused: /"exactly once"/ }],
   ["Replace Anna with Eva (only the first one) in notes.txt", { refused: /only the first one/ }],
   ['Replace every "Anna" with "Eva" once in notes.txt', { refused: /only the first match/ }],

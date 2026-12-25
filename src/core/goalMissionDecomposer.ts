@@ -406,29 +406,27 @@ function reorderTemporalClauses(clauses: readonly string[]): string[] {
   return out;
 }
 
-/** Words that belong to another step and ask for nothing by themselves: "docs too", "same for b.txt", "in production", "twice". */
-const FRAGMENT_RE = /^(?:(?:in|on|at|for|from|with|by|of|to|into|within|inside|outside|under|near|around|during|via|per|as|like|the|an?|my|our|its|all|every|each|any|only|just|also|both|same|(?:do\s+)?the\s+same|plus|likewise|except|not|no|never|and|or|\d+)\b|\S+\s*$|["'`\uE000])/i;
-/** "The file has 4 lines" only tells something; "the last line should stay" does not. */
-const REMARK_RE = /^(?:(?:and|but|so)\s+)*(?:it|this|that|there|they|we|i|you|(?:the|my|our|a)(?:\s+(?!lines?\b)[\w.-]+){1,3}?|[\w./-]+\.\w+)\s+(?:has|have|is|are|was|were|contains?|holds?|needs?|looks?)\b/i;
+/** "The file has 4 lines" only tells something; "the last line should stay" and "the second one is fine" ask for more. */
+const REMARK_RE = /^(?:(?:and|but|so)\s+)*(?:it|this|that|there|they|we|i|you|(?:the|my|our|a)(?:\s+(?!lines?\b)[\w.-]+){1,3}?|[\w./-]+\.\w+)\s+(?:has|have|is|are|was|were|contains?|holds?|looks?)\b(?!.*\b(?:only|except|should|must|needs?|wants?|instead|rather|first|second|third|last|one|once|until|unless|if|when|before|after|later|tomorrow|changed|cancel\w*|forget|wait|stop|mind|again|also|too|both|same|fine|ok(?:ay)?|correct|right|good|already|to\s+(?:be|stay))\b)/i;
 
-/** "Leaving the first one", "but keep the last foo" */
-const KEEPS_ONE_RE = /^(?:(?:and|but|while)\s+)*(?:keep|leav|preserv|without)\w*\s.*\b(?:first|second|third|last|\d+(?:st|nd|rd|th))\b/i;
+/** "Leaving the first one", "but keep the last foo", "skip the second" */
+const KEEPS_ONE_RE = /^(?:(?:and|but|while)\s+)*(?:(?:keep|leav|preserv|without)\w*\s.*\b(?:first|second|third|last|\d+(?:st|nd|rd|th))\b|(?:skip|ignor|spar|exclud|omit|except|not|do\s+not|don['\u2019]?t)\w*\s(?:[\w'\u2019]+\s+){0,3}(?:first|second|third|fourth|last|\d+(?:st|nd|rd|th))(?:\s+(?:one|match|occurrence|instance|time|mention|place))?\W*$)/i;
+/** What takes the goal back: "Never mind.", "wait, forget that" */
+const TAKES_BACK_RE = /^(?:(?:actually|and|but|no|oh|sorry|wait|hm+|please)\b\s*,?\s*)*(?:never\s*mind|(?:forget|cancel|scratch|undo|stop|skip|drop)(?:\s+(?:about\s+)?(?:it|that|this|all|everything|the\s+(?:whole\s+)?(?:goal|mission|thing)))?|(?:do\s+not|don['\u2019]?t)(?:\s+(?:do\s+(?:it|that|this|anything)|bother|start))?)\W*$/i;
 
-/** Why a part of a goal that became no step stops the rest of it, or null when it is a wish or remark of its own. */
-function whyUnclear(words: string, namesFile: boolean): string | null {
+/** Why a part of a goal that became no step stops the rest of it, or null when it only tells something. */
+function whyUnclear(words: string): string | null {
   const masked = maskQuotedText(words);
   const said = words.slice(0, 160);
   if (KEEPS_ONE_RE.test(masked)) return `I can't follow "${said}": I can change every match, or only the first one. To change another one, name its line, such as "on line 2".`;
-  if (isManner(words) || REMARK_RE.test(masked)) return null;
-  const isChange = LEADS_WITH_CHANGING_RE.test(masked);
-  if (NAMES_LINES_RE.test(masked) && !isChange) {
+  if (REMARK_RE.test(masked)) return null;
+  if (NAMES_LINES_RE.test(masked) && !LEADS_WITH_CHANGING_RE.test(masked)) {
     const number = /\blines?\s+(\d+)/i.exec(masked)?.[1];
     return number
       ? `I could not tell what "${said}" asks for. To change only that line, write "on line ${number}"; to keep it as it is, write "leave line ${number} alone".`
       : `I could not tell which lines "${said}" means. Write the line number, such as "on line 2" or "on lines 2-4".`;
   }
-  const isPart = ((namesFile || FRAGMENT_RE.test(masked)) && !leadsWithVerb(masked)) || /\b(?:too|either|as\s+well)$/i.test(words) || (isChange && NAMES_LINES_RE.test(masked));
-  return isPart ? `I could not turn "${said}" into a step. ${GOAL_HELP}` : null;
+  return `I could not turn "${said}" into a step. ${GOAL_HELP}`;
 }
 
 /** "If a.txt contains x", "tomorrow at 9", "every day": a mission does its steps at once, in their order. */
@@ -521,10 +519,8 @@ export function decomposeNaturalLanguageGoal(
   const hasNegatives = hasAnyNegativeConstraint(constraints) || constraints.unparsedNegativeClauses.length > 0;
   const restrictions = new Set<string>(constraints.rawClauses.map((c) => c.toLowerCase()));
   const orderedClauses = reorderTemporalClauses(goalClauses(rest, restrictions));
-  /** Parts of the goal that become no step. The card and the end of the mission say so. */
-  const leftOut: string[] = [];
-  /** The first step that wants something run without saying what. */
-  let withoutCommand: string | undefined;
+  /** Parts of the goal that only tell something. The card names them, since that is a reading of his words. */
+  const remarks: string[] = [];
   /** What the steps so far did, for a report on them. */
   const stepsSoFar: string[] = [];
   const forbidden: string[] = [];
@@ -658,7 +654,7 @@ export function decomposeNaturalLanguageGoal(
       continue;
     }
     if (tellsOfTheProduct(clause)) {
-      leftOut.push(clause.slice(0, 160));
+      remarks.push(clause.slice(0, 160));
       continue;
     }
 
@@ -795,7 +791,11 @@ export function decomposeNaturalLanguageGoal(
         );
         continue;
       }
-      leftOut.push(...wishes.map((words) => words.slice(0, 160)));
+      const [wish] = wishes;
+      if (wish !== undefined) {
+        refuse(`I could not turn "${wish.slice(0, 160)}" into a step. ${GOAL_HELP}`, wish);
+        continue;
+      }
       for (const cmd of cmdRes.commands) {
         stepsSoFar.push(`${cmd} ran without an error`);
         detectedIntents.push(`run_command:${cmd}`);
@@ -845,8 +845,7 @@ export function decomposeNaturalLanguageGoal(
     }
 
     if (WANTS_COMMAND_RE.test(clause) && !UNSUPPORTED_DOMAIN_TASK_RE.test(clause) && !constraints.forbidAllCommands) {
-      withoutCommand ??= clause;
-      leftOut.push(clause.slice(0, 160));
+      refuse(`I found no command that a mission can run for "${clause.slice(0, 160)}". Name one, for example: Run npm test.`, clause);
       continue;
     }
 
@@ -868,9 +867,9 @@ export function decomposeNaturalLanguageGoal(
 
     if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
     if (clause.toLowerCase() === goal.toLowerCase()) continue;
-    const unclear = whyUnclear(clause, filesInClause.length > 0);
+    const unclear = whyUnclear(clause);
     if (unclear !== null) refuse(unclear, clause, filesInClause[0]);
-    else leftOut.push(clause.slice(0, 160));
+    else remarks.push(clause.slice(0, 160));
   }
 
   const isEdit = (n: HtnLeafNodeSpec): boolean => Array.isArray(n.scopedInputs?.["edits"]);
@@ -878,6 +877,10 @@ export function decomposeNaturalLanguageGoal(
   if (vagueRule !== undefined && nodes.some(isEdit)) {
     refuse(`I need the number of the line in "${vagueRule.slice(0, 160)}", such as "leave line 3 alone".`, vagueRule);
   }
+  const keepsOne = constraints.unparsedNegativeClauses.find((c) => KEEPS_ONE_RE.test(maskQuotedText(c)) && !NAMES_LINES_RE.test(c));
+  if (keepsOne !== undefined && nodes.some(isEdit)) refuse(whyUnclear(keepsOne) ?? "", keepsOne);
+  const takenBack = [...orderedClauses, ...constraints.rawClauses, ...constraints.unparsedNegativeClauses].find((c) => TAKES_BACK_RE.test(c));
+  if (takenBack !== undefined && nodes.length > 0) refuse(`Your goal says "${takenBack.slice(0, 160)}", so I left everything alone. Write a new goal with only what should happen.`, takenBack);
   const isLooking = (n: HtnLeafNodeSpec): boolean => n.scopedInputs?.["phase"] === "scope_audit";
   const filesRead = nodes.flatMap((n) => [
     ...(isLooking(n) && n.scopedInputs?.["supporting"] !== true ? extractMentionedFiles(String(n.scopedInputs?.["query"] ?? "")) : []),
@@ -910,9 +913,7 @@ export function decomposeNaturalLanguageGoal(
   }
   // Only looking is no result when the goal asked for more than that.
   const isExternal = (n: HtnLeafNodeSpec): boolean => n.scopedInputs?.["phase"] === "external_submit";
-  if (withoutCommand !== undefined && nodes.every((n) => isLooking(n))) {
-    refuse(`I found no command that a mission can run for "${withoutCommand.slice(0, 160)}". Name one, for example: Run npm test.`, withoutCommand);
-  } else if (nodes.length > 0 && nodes.every((n) => isLooking(n) || isExternal(n))) {
+  if (nodes.length > 0 && nodes.every((n) => isLooking(n) || isExternal(n))) {
     const question = orderedClauses.find((c) => (WANTS_ANSWER_RE.test(c) || ASKS_RE.test(c)) && !isNegativeClause(c));
     if (question !== undefined && !nodes.some(isExternal)) {
       const example = [...lastMentionedFiles, ...extractMentionedFiles(goal)].find((file) => ruleAgainstReading(file) === undefined);
@@ -920,14 +921,14 @@ export function decomposeNaturalLanguageGoal(
         `A mission changes files, runs commands and writes reports; it has no place to answer "${question.slice(0, 160)}". Ask me in the chat, or have the answer written down, for example: Write a summary of ${example ?? "README.md"} to report.md.`,
         question,
       );
-    } else if (leftOut[0] !== undefined && !nodes.some(isExternal)) {
-      refuse(`I could not turn "${leftOut[0]}" into a step. ${GOAL_HELP}`, leftOut[0]);
+    } else if (remarks[0] !== undefined && !nodes.some(isExternal)) {
+      refuse(`I could not turn "${remarks[0]}" into a step. ${GOAL_HELP}`, remarks[0]);
     }
   }
 
   // No step at all: say so, instead of asking to approve steps that would do nothing.
   if (nodes.length === 0) {
-    const onlyRestrictions = leftOut.length === 0 && (forbidden.length > 0 || hasNegatives || detectedIntents.some((i) => i.startsWith("blocked_")));
+    const onlyRestrictions = remarks.length === 0 && (forbidden.length > 0 || hasNegatives || detectedIntents.some((i) => i.startsWith("blocked_")));
     const reason = onlyRestrictions
       ? forbidden.length > 0
         ? `Your goal forbids the only steps I found in it: ${forbidden.map((c) => `"${c.slice(0, 120)}"`).join(", ")}.`
@@ -957,10 +958,10 @@ export function decomposeNaturalLanguageGoal(
   if (input.includeIrreversibleSubmitGate === true && !constraints.readOnly) addExternalGate();
 
   const notDone = {
-    ...(leftOut.length > 0 ? { leftOut } : {}),
+    ...(remarks.length > 0 ? { remarks } : {}),
     ...(forbidden.length > 0 ? { forbidden } : {}),
   };
-  if (leftOut.length + forbidden.length > 0) {
+  if (remarks.length + forbidden.length > 0) {
     const at = Math.max(0, nodes.findIndex((n) => n.irreversibleGate === true));
     const carrier = nodes[at];
     if (carrier) nodes[at] = { ...carrier, scopedInputs: { ...(carrier.scopedInputs ?? {}), ...notDone } };

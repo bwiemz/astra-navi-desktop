@@ -72,8 +72,8 @@ const WORKS = "(?:works?|worked|pass(?:es|ed)?|succeed(?:s|ed)?|(?:is|are|was|we
 const SENTENCE_START = "(?<=^|[.!?;,]\\s|\\n\\s?(?:(?:[-*\u2022]|\\d+[.)])\\s)?)";
 /** What a part of a goal is called: "Task", "one more thing", "important". */
 const LABEL =
-  "(?:(?:my|the|your|our|this|that|it|is|one|an?|another|some|please|most|very|only|new|next|last|general|hard|more)\\s+)*" +
-  "(?:task|goal|to-?do|job|mission|objective|request|instructions?|notes?|n\\.?b\\.?|p\\.?s\\.?|rules?|constraints?|restrictions?|limits?|conditions?|requirements?|reminder|warning|caution|attention|important(?:ly)?|remember|again|also|(?:i|to)\\s+repeat|thing|don['\u2019]?t\\s+forget|do\\s+(?:this|the\\s+following))" +
+  "(?:(?:my|the|your|our|this|that|it|is|one|an?|another|some|please|most|very|only|new|next|last|general|hard|more|quick|small|little|tiny|simple|easy)\\s+)*" +
+  "(?:task|goal|to-?do|job|mission|objective|request|instructions?|notes?|n\\.?b\\.?|p\\.?s\\.?|rules?|constraints?|restrictions?|limits?|conditions?|requirements?|reminder|warning|caution|attention|important(?:ly)?|remember|again|also|(?:i|to)\\s+repeat|things?|ones?|fix|changes?|edits?|favou?r|don['\u2019]?t\\s+forget|do\\s+(?:this|the\\s+following))" +
   "(?:\\s+(?:for\\s+(?:you|today)|today|is))?";
 const OPENER =
   "(?:however|by\\s+the\\s+way|btw|oh(?:,?\\s+and)?|as\\s+(?:always|usual|ever)|in\\s+(?:any|every)\\s+case|at\\s+all\\s+times|first\\s+of\\s+all|above\\s+all|(?:most\\s+)?importantly|whatever\\s+(?:you\\s+do|happens)|no\\s+matter\\s+what|also|again|so|additionally|besides|furthermore|moreover)";

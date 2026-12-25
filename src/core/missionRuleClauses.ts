@@ -1231,6 +1231,13 @@ const APART_RE =
 /** "Fix only a.ts", "fix a.ts and that's it"; "just fix a.ts" says no more than "fix a.ts". */
 const ENDS_THERE_RE = /\b(?:only|(?<!^)just|alone|exclusively|solely|nothing (?:more|else)|that(?:'s| is) (?:it|all))\b/;
 const BARE_LEAVE_RE = /^(?:so\s+)?(?:leave|leaving|keep|spare|ignore|skip)(?:\s+(?:it|them|that|this))?(?:\s+(?:alone|be|out))?\W*$/i;
+/** "The word Tom has to stay", "be careful with a.ts" */
+const STAYS_RE = /^(?:please )?be (?:very |extra |really )?careful (?:with|about|around)\b|\b(?:must|should|shall|(?:has|have|needs?) to) (?:stay|remain|be kept)(?= (?:in|on|at|as|there|here|where|put)\b|$)/;
+/** What an edit leaves alone by itself. */
+export const KEPT_ANYWAY = "(?:else|others?|only\\s+that|rest|existing|remaining|everything|comments?|formatt?ing|format|order|indentation|whitespace|endings)";
+/** "Keep the greeting", "preserving the style": how a change is to be made. "Keep a backup" and "keep only x" are work. */
+const KEEPS_THINGS_RE = new RegExp(`^(?:(?:and|but|while|please) )*(?:(?:keep|keeping|leave|leaving|preserve|preserving) (?!\\d|it [a-z]+$|.* mode\\b|(?:[a-z]+ ){0,3}${KEPT_ANYWAY}\\b)[a-z]|with (?:minimal|as few|no) [a-z]+(?: [a-z]+)*$)`);
+const KEEPS_WORK_RE = /^(?:(?:and|but|please) )*(?:keep|leave) (?:an?|only|just) /;
 const NOT_TO_CHANGE_RE = /\b(?:not|never|no|n't|nothing|nobody|neither|cannot|avoid|stop|refrain|without|except|but|only|just|rather|instead|permission)\b.*?\b(?:chang|edit|modif|touch|alter|updat|delet|remov|overwr|rewr|renam)\w*/;
 
 /**
@@ -1240,6 +1247,9 @@ const NOT_TO_CHANGE_RE = /\b(?:not|never|no|n't|nothing|nobody|neither|cannot|av
  */
 export function mayBeRule(clause: string): boolean {
   const said = tokenize(plainApostrophes(clause).replace(QUOTED, (quoted) => (isPath(quoted.slice(1, -1)) ? quoted : "")));
+  const all = said.map((t) => t.word).join(" ");
+  if (KEEPS_WORK_RE.test(all)) return false;
+  if (STAYS_RE.test(all) || KEEPS_THINGS_RE.test(all)) return true;
   const name = said.findIndex((t) => isPath(t.word));
   if (name < 0) return BARE_LEAVE_RE.test(clause.trim());
   // "Bug: cannot delete files in a.ts": `readBan` has judged the label.
@@ -1263,7 +1273,7 @@ const HANDS_OFF = new RegExp(
   `^(?:(?:off[- ]limits|hands\\s+off|(?:stay|keep)\\s+(?:away\\s+from|out\\s+of|off))\\s*:?\\s+(?=(.+))|(?:protect|preserve|not(?:\\s+(?:in|on|to))?)\\s+(?=(${PATH}(?:\\s*(?:,|and|or|&)\\s*${PATH})*)\\W*$))`,
   "i",
 );
-const NOTHING_ELSE = /^(?:and\s+)?(?:(?:only\s+)?(?:chang|touch|edit|modify|alter|updat|fix|mak|do)(?:e|ing)?\s+|just\s+|with\s+)?(?:nothing\s+else|no\s+other\s+files?|no\s+(?:other|further|more|additional|extra)\s+(?:changes?|edits?|modifications?))\W*$/i;
+const NOTHING_ELSE = /^(?:and\s+)?(?:(?:only\s+)?(?:chang|touch|edit|modify|alter|updat|fix|mak|do)(?:e|ing)?\s+|just\s+|with\s+)?(?:nothing\s+else|no\s+other\s+files?|no\s+(?:other|further|more|additional|extra)\s+(?:changes?|edits?|modifications?))\W*$|^(?:and\s+)?(?:nothing\s+else\s+(?:changes|(?:is|gets|may|must|should|can|has\s+to)\s+(?:(?:be|get)\s+)?(?:chang(?:ed?|ing)|touched|edited|modified))|(?:everything\s+else|(?:all\s+)?the\s+rest)\s+(?:(?:must|should|has\s+to)\s+)?(?:stays?|remains?))\W*$/i;
 
 /**
  * The same prohibition in its plainest form, "do not ..." or "without ...", whatever leads up to it:

@@ -105,7 +105,7 @@ describe("a place that is read, or refused, but never dropped", () => {
   it("leaves no crumbs of a rule on the card", () => {
     for (const rule of ["(but not line 3)", "- not on line 3", "but only on lines 2 and 3"]) {
       const { nodes } = decomposeNaturalLanguageGoal({ goal: `Replace foo with bar in demo.txt ${rule}` });
-      expect(nodes.some((n) => n.scopedInputs?.["leftOut"] !== undefined), rule).toBe(false);
+      expect(nodes.some((n) => n.scopedInputs?.["remarks"] !== undefined), rule).toBe(false);
     }
   });
 

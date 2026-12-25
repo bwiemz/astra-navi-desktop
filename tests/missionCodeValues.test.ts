@@ -16,7 +16,7 @@ describe("setting a value in code, scripts, styles and markup", () => {
     ["Set port to 9000 in Program.cs", "Program.cs", 'int port = 8080; string host = "x";\n', 'int port = 9000; string host = "x";\n'],
     ["Set PORT to 9000 in start.sh", "start.sh", "#!/bin/sh\nPORT=8080 node server.js --verbose\n", "#!/bin/sh\nPORT=9000 node server.js --verbose\n"],
     ["Set PORT to 9000 in run.sh", "run.sh", "docker run -e PORT=8080 -p 8080:8080 image\n", "docker run -e PORT=9000 -p 8080:8080 image\n"],
-    ["Set NAME to other app in run.bat", "run.bat", "set NAME=my app\r\nnode x\r\n", "set NAME=other app\r\nnode x\r\n"],
+    ["Set NAME to \"other app\" in run.bat", "run.bat", "set NAME=my app\r\nnode x\r\n", "set NAME=other app\r\nnode x\r\n"],
     ["Set max to 20 on line 1 of a.html", "a.html", '<input max="10" value="5">\n', '<input max="20" value="5">\n'],
     ["Set version to 2 in app.xml", "app.xml", '<app version="1" name="x">\n</app>\n', '<app version="2" name="x">\n</app>\n'],
     ["Set port to 9000 in a.html", "a.html", '<p class="port">port</p>\n<script>const port = 8080; run();</script>\n', '<p class="port">port</p>\n<script>const port = 9000; run();</script>\n'],

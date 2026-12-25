@@ -2,6 +2,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveCowCommandExecutionPlan } from "../src/core/buildFixCowSandbox.ts";
+import { cannotDoReason } from "../src/core/durableHtnApproval.ts";
 import { executeConfinedWorkspaceResearch } from "../src/core/durableHtnWorkers.ts";
 import { DurableHtnEngine, type HtnLeafNodeSpec } from "../src/core/durableHtnEngine.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
@@ -203,12 +204,18 @@ describe("every approval card says what will happen", () => {
     expect(await seen("Find zebra. Don't change notes.txt.")).toContain("zebra private");
   });
 
-  it("names the part of the goal that will not be done, on the card and at the end", async () => {
+  it("asks about a part of the goal that is no step, before anything is changed", async () => {
     const rig = rigWith({ files: { "a.txt": "foo\n" } });
     const { cards, mission } = await runGoal(rig, "Replace foo with bar in a.txt and book a flight");
-    expect(cards[0]?.notes?.join(" ")).toContain("book a flight");
-    expect(mission?.state).toBe("COMPLETED");
-    expect(mission?.haltReason).toContain("book a flight");
+    expect([cards, mission?.state, rig.read("a.txt")]).toEqual([[], "NEEDS_CLEARER_GOAL", "foo\n"]);
+    expect(mission?.haltReason).toContain('"book a flight"');
+  });
+
+  it("names a sentence that it took for a remark", async () => {
+    const rig = rigWith({ files: { "a.txt": "foo\n" } });
+    const { cards } = await runGoal(rig, "Replace foo with bar in a.txt. The file has 1 line.");
+    expect(cards[0]?.notes).toEqual(['I read this as a remark, not as a step: "The file has 1 line".']);
+    expect(rig.read("a.txt")).toBe("bar\n");
   });
 
   it("says that the edit keeps a rule about lines, and that a command may break a rule about files", async () => {
@@ -226,21 +233,22 @@ describe("every approval card says what will happen", () => {
 });
 
 describe("the words behind a command", () => {
-  const plan = (goal: string): { commands: unknown[]; leftOut: unknown; steps: number } => {
+  const plan = (goal: string): { commands: unknown[]; asks: string | undefined; steps: number } => {
     const { nodes } = decomposeNaturalLanguageGoal({ goal });
     return {
       commands: nodes.flatMap((n) => n.scopedInputs?.["command"] ?? []),
-      leftOut: nodes.find((n) => n.scopedInputs?.["leftOut"])?.scopedInputs?.["leftOut"],
+      asks: nodes.map((n) => cannotDoReason(n.scopedInputs ?? {})).find((reason) => reason !== null) ?? undefined,
       steps: nodes.length,
     };
   };
 
   it.each([
-    ["Run npm run lint and fix errors", "npm run lint", "fix errors"],
-    ["Run npm test and commit", "npm test", "commit"],
-    ["Run npm test and make sure port is 9000", "npm test", "make sure port is 9000"],
-  ])("are named when no step covers them: %s", (goal, command, leftOut) => {
-    expect(plan(goal)).toEqual({ commands: [command], leftOut: [leftOut], steps: 1 });
+    ["Run npm run lint and fix errors", "fix errors"],
+    ["Run npm test and commit", "commit"],
+    ["Run npm test before you commit", "commit"],
+    ["Run npm test and make sure port is 9000", "make sure port is 9000"],
+  ])("stop the goal when no step covers them: %s", (goal, words) => {
+    expect(plan(goal).asks).toContain(`"${words}"`);
   });
 
   it.each([
@@ -250,16 +258,16 @@ describe("the words behind a command", () => {
     "Run npm test and tell me the result",
     "Run npm test, please",
   ])("are no missing step when they ask how it went: %s", (goal) => {
-    expect(plan(goal)).toEqual({ commands: ["npm test"], leftOut: undefined, steps: 1 });
+    expect(plan(goal)).toEqual({ commands: ["npm test"], asks: undefined, steps: 1 });
   });
 
   it("stay part of the command, or become the next step, when they are that", () => {
-    expect(plan("Run npm run build --prod")).toEqual({ commands: ["npm run build --prod"], leftOut: undefined, steps: 1 });
-    expect(plan("Run `node a.mjs --name one and two`")).toEqual({ commands: ["node a.mjs --name one and two"], leftOut: undefined, steps: 1 });
-    expect(plan('Run node a.mjs --name "one and two"')).toEqual({ commands: ['node a.mjs --name "one and two"'], leftOut: undefined, steps: 1 });
-    expect(plan("Run npm test and then npm run lint")).toEqual({ commands: ["npm test", "npm run lint"], leftOut: undefined, steps: 2 });
-    expect(plan("Run npm test, then search for TODO in src")).toEqual({ commands: ["npm test"], leftOut: undefined, steps: 2 });
-    expect(plan("Run npm test and set port to 9000 in config.ini")).toMatchObject({ commands: ["npm test"], leftOut: undefined });
+    expect(plan("Run npm run build --prod")).toEqual({ commands: ["npm run build --prod"], asks: undefined, steps: 1 });
+    expect(plan("Run `node a.mjs --name one and two`")).toEqual({ commands: ["node a.mjs --name one and two"], asks: undefined, steps: 1 });
+    expect(plan('Run node a.mjs --name "one and two"')).toEqual({ commands: ['node a.mjs --name "one and two"'], asks: undefined, steps: 1 });
+    expect(plan("Run npm test and then npm run lint")).toEqual({ commands: ["npm test", "npm run lint"], asks: undefined, steps: 2 });
+    expect(plan("Run npm test, then search for TODO in src")).toEqual({ commands: ["npm test"], asks: undefined, steps: 2 });
+    expect(plan("Run npm test and set port to 9000 in config.ini")).toMatchObject({ commands: ["npm test"], asks: undefined });
   });
 });
 
@@ -273,11 +281,6 @@ describe("words behind a command that may be its arguments or a condition", () =
     const { nodes } = decomposeNaturalLanguageGoal({ goal });
     expect(nodes.flatMap((n) => n.scopedInputs?.["command"] ?? [])).toEqual([]);
     expect(nodes.map((n) => (n.scopedInputs?.["editIntent"] as { reason?: string } | undefined)?.reason).join(" ")).toContain(`"${words}"`);
-  });
-
-  it("are a step of their own when they are one", () => {
-    const { nodes } = decomposeNaturalLanguageGoal({ goal: "Run npm test before you commit" });
-    expect(nodes.map((n) => [n.scopedInputs?.["command"], n.scopedInputs?.["leftOut"]])).toEqual([["npm test", ["commit"]]]);
   });
 });
 
