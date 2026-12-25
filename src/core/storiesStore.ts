@@ -464,6 +464,8 @@ export class StoriesStore {
   /** The load under way, shared by every caller: two loads never race each other. */
   private loading: Promise<void> | null = null;
   private writeChain: Promise<void> = Promise.resolve();
+  /** The file still has stories that an erase took out of memory. */
+  private unsaved = false;
 
   constructor(plainFile: string, options: StoriesStoreOptions = {}) {
     this.doc = new SealedDocument(plainFile, options.encryptedStore ?? null, STORIES_SEALED_FILE);
@@ -581,18 +583,28 @@ export class StoriesStore {
    * then. When its own write fails, the store is put back as it was just before it, so memory
    * never holds what the file doesn't, and the same call asked again really writes; the failure
    * goes to the caller. A change that answers `write: false` writes nothing.
+   *
+   * @param erases What it takes out he asked her to erase, so that stays out of memory though its
+   *   write fails; the next write takes it out of the file.
    */
-  private change<T>(apply: () => { answer: T; write: boolean }): Promise<T> {
+  private change<T>(
+    apply: () => { answer: T; write: boolean },
+    erases = false,
+  ): Promise<T> {
     const step = this.writeChain
       .catch(() => undefined)
       .then(async (): Promise<T> => {
         const before = structuredClone(this.entries);
         try {
           const { answer, write } = apply();
-          if (write) await this.doc.write(this.serialize());
+          if (write) {
+            await this.doc.write(this.serialize());
+            this.unsaved = false;
+          }
           return answer;
         } catch (error) {
-          this.entries = before;
+          if (erases) this.unsaved = true;
+          else this.entries = before;
           throw error;
         }
       });
@@ -798,8 +810,8 @@ export class StoriesStore {
             (entry) => !goes(erased, wordsOfEntry(entry), savedAtOf(entry)),
           );
           const gone = before - this.entries.length;
-          return { answer: gone, write: gone > 0 };
-        });
+          return { answer: gone, write: gone > 0 || this.unsaved };
+        }, true);
       }
       if (this.doc.movesAsideOnNextWrite) await this.doc.setAside();
       const aside = await this.doc.dropKeptAside((text) => erased.holds(text));

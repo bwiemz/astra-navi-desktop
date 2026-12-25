@@ -860,11 +860,13 @@ export function createSyncConnectorsHandlers(
     const enc = deps.getEncryptedStore();
     if (!enc) return;
     // Catch-up sync & sealed hydration on startup/unlock ONLY when persisted records or
-    // memory-os.enc already exist (virgin cold-boot writes zero files, preserving CLM-60).
-    if (memoryStore.allHistory().length > 0) {
+    // memory-os.enc already exist (virgin cold-boot writes zero files, preserving CLM-60). With no
+    // note left the file is looked through as well: she may have closed before it lost the last.
+    if (
+      memoryStore.allHistory().length > 0 ||
+      existsSync(join(enc.dataDir, MEMORY_OS_SEALED_FILE))
+    ) {
       await scheduleMemoryOsSync(memoryStore);
-    } else if (existsSync(join(enc.dataDir, MEMORY_OS_SEALED_FILE))) {
-      await getMemoryOs().load();
     }
   }
 

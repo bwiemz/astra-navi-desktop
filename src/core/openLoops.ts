@@ -1035,6 +1035,7 @@ export class OpenLoopTracker {
       this.state.updatedAt = this.now().toISOString();
     },
     save: () => this.persist(this.state),
+    unsaved: () => this.unsavedRollback,
     document: () => this.doc,
   });
 
