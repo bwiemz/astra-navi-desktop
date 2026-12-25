@@ -23,6 +23,7 @@ import type { TapProofTicketGate, VHarnessTurnHandle } from "../vharnessKernel.t
 import type { PageLink, SearchResult } from "../web.ts";
 import type { ToolPresence } from "../workPresenceHost.ts";
 import type { DetailItem } from "../../shared/ipc.ts";
+import type { QuestionFacts } from "../../shared/questionFacts.ts";
 
 export interface ReplyLedger {
   /** The questions the user answered no to, as they were shown. */
@@ -186,6 +187,8 @@ export interface ToolHost {
   nobodyToAskReply?: string;
   /** Whether this question was closed because the user spoke over it, not because they said no. */
   wasSpokenOver?(request: object): boolean;
+  /** Whether her brain runs on this PC, so that what a tool finds stays here; undefined when not known. */
+  thinksHere?(): boolean | undefined;
   /** Asks the user to approve one action. Resolves to true when they allow it. */
   ask(
     request: RequestSummary & {
@@ -194,6 +197,7 @@ export interface ToolHost {
       risk?: PermissionRiskLevel;
       toolName?: string;
       actionPreview?: ActionPreview;
+      facts?: QuestionFacts;
     },
   ): Promise<boolean>;
   /** Called when the deterministic per-turn / per-episode approval budget trips so the loop halts cleanly. */

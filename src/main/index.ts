@@ -61,6 +61,7 @@ import {
   resizeAboutCorner,
   resizeAboutTopRight,
 } from "../shared/ipc.ts";
+import type { QuestionFacts } from "../shared/questionFacts.ts";
 import { computeMultiMonitorDock, type DockEdge } from "../shared/spatialStage.ts";
 import { stageModeFor, type StageDrawnSide } from "../shared/stageCrop.ts";
 import {
@@ -84,6 +85,7 @@ import {
   LinuxInputRegionController,
 } from "./linuxInputRegion.ts";
 import { startsAtLogin } from "./loginStart.ts";
+import { createPageLook } from "./pageLook.ts";
 import { mainCoachCardState, registerPracticeCardIpc } from "./practiceCardIpc.ts";
 import { applyScreenLockAtStart, type ScreenLockAtStart } from "./screenLockAtStart.ts";
 import {
@@ -582,6 +584,7 @@ function sendStageCrop(): void {
 let commandLineImportStore: EncryptedStore | null = null;
 
 const stageCrashRecovery = new StageRendererRecoveryGuard();
+const pageLook = createPageLook(config, APP_ORIGIN);
 const modelFiles = createMainModelFiles({
   scheme: SCHEME,
   appOrigin: APP_ORIGIN,
@@ -591,6 +594,7 @@ const modelFiles = createMainModelFiles({
   getCommandLineImportStore: () => commandLineImportStore,
   sendToWindow,
   appState,
+  pageLook: pageLook.look,
 });
 const { loadModelBundle, packIntoBundle, registerProtocol, importModel, importModelFile, removeModel } =
   modelFiles;
@@ -717,7 +721,7 @@ function createWindow(options?: { showOnReady?: WindowShowBehavior }): BaseWindo
         ...defaultPosition(size),
         frame: solidDocked,
         transparent: !solidDocked,
-        backgroundColor: solidDocked ? "#141824" : "#00000000",
+        backgroundColor: solidDocked ? pageLook.ground() : "#00000000",
         hasShadow: solidDocked,
         resizable: solidDocked,
         maximizable: false,
@@ -1083,7 +1087,7 @@ const settings = createSettingsController({
       setLockedEncryptionError: (err) => { lockedEncryptionError = err; },
       setQuitting: (q) => { quitting = q; }, isFullscreenGameActive: () => fullscreenGameActive,
       chooseBrain, chooseLean, chooseLanguage, setHandsOff, forgetConversations,
-      showLearned, showActions, showSelfCheck, runSelfCheck, applyHotkeys, applyStageOptions, showWindow,
+      showLearned, showActions, showSelfCheck, runSelfCheck, applyHotkeys, applyStageOptions, pageLook, showWindow,
       importModel, getEffectivePerchStatus, loadAndBindCharacterBundle, loadModelBundle, interruptBrain,
       appState, sendPresence, sendToWindow, rebuildTrayMenu: () => rebuildTrayMenu(),
     }),
@@ -1107,6 +1111,7 @@ const workbench = createWorkbenchController({
     appOrigin: APP_ORIGIN, config, getDaemon: () => daemon, getAttachedClient: () => attachedClient,
     getLockedEncryptionError: () => lockedEncryptionError, readRepairListRpc,
   }),
+  pageLook,
   relaunchApp: () =>
     relaunchCleanly(() => {
       quitting = true;
@@ -1341,7 +1346,7 @@ async function setHandsOff(off: boolean): Promise<void> {
 }
 
 async function askAboutStep(
-  card: { mission: string; step: number; steps: number; title: string; where: string; command: string; reason: string },
+  card: { mission: string; step: number; steps: number; title: string; where: string; command: string; reason: string; facts?: QuestionFacts },
   sensitive: boolean,
   signal: AbortSignal,
 ): Promise<boolean | null> {

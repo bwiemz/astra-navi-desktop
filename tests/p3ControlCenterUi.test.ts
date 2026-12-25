@@ -131,6 +131,8 @@ function makeMinimalSettingsView(overrides: Partial<SettingsView> = {}): Setting
     canAskPassword: false,
     onboardingComplete: true,
     advancedSettings: false,
+    appearance: "dark",
+    textSize: 100,
     windowMode: "floating",
     lowPowerStage: false,
     stageFullFrameRate: false,

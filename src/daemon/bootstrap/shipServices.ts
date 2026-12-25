@@ -33,6 +33,7 @@ import {
   type DurableMission,
   type MissionRecoveryProposalInput,
   type MissionStep,
+  type StepQuestion,
   type StepResult,
   type StepVerdict,
 } from "../../core/missionPlan.ts";
@@ -47,6 +48,7 @@ import { agendaFile, missionsFile, ordersFile, playLogFile, remindersFile } from
 import type { PlatformAdapter } from "../../core/platform/adapter.ts";
 import { ShmemControlPlane } from "../../core/platform/nativeSubstrate.ts";
 import type { ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
+import { commandQuestionFacts, thinksHere } from "../../core/questionFacts.ts";
 import type { Reach } from "../../core/reach.ts";
 import { ReminderStore } from "../../core/reminders.ts";
 import type { ResourceGovernor } from "../../core/resourceGovernor.ts";
@@ -494,6 +496,26 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
     },
   });
 
+  /** Looked up before the question is put; when that fails, the card says it cannot tell. */
+  const factsOfStep = async (question: StepQuestion): Promise<Pick<StepQuestion, "facts">> => {
+    const { step, sensitive } = question;
+    const brain = deps.getBrain();
+    if (!brain || stepKindOf(step) !== "shell") return {};
+    const herBrainIsHere = thinksHere(brain.deps.engine, brain.activeTaskId);
+    return commandQuestionFacts(
+      step.command,
+      { title: "Run this command?", herWords: step.title, sensitive },
+      {
+        policy: { ...brain.standingPolicy(), workspace },
+        ...(step.where === "here" ? {} : { elsewhere: step.whereName }),
+        ...(herBrainIsHere === undefined ? {} : { thinksHere: herBrainIsHere }),
+      },
+    ).then(
+      (facts) => ({ facts }),
+      () => ({}),
+    );
+  };
+
   board = new MissionBoard({
     file: missionsFile(dataPath),
     ...sealedWith,
@@ -544,7 +566,8 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
       return result;
     },
     proposeRecovery: (ctx, signal) => deps.proposeHybridMissionRecovery(ctx, signal),
-    ask: (question, signal) => approvalDesk.ask(question, signal),
+    ask: async (question, signal) =>
+      approvalDesk.ask({ ...question, ...(await factsOfStep(question)) }, signal),
     gameOn: () => (gameWatch?.current()?.game ?? null) !== null,
     handsOff: () => config.value.handsOff === true,
     gpuBusy: gpuUtilization,

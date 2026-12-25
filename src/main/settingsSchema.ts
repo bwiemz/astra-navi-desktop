@@ -4,6 +4,7 @@ import { isLoopbackProbeUrl } from "../core/llamaHiddenStateProbe.ts";
 import { LANGUAGE_CODES } from "../core/languages.ts";
 import { isStrictLoopbackHost, validateListenerBindHost } from "../core/listenerSecurity.ts";
 import { BRAIN_MODELS, findCatalogEntry } from "../core/models.ts";
+import { APPEARANCES, TEXT_SIZES } from "../shared/appearance.ts";
 import { ALL_OPENAI_SERVER_PRESET_IDS } from "../shared/openaiPresets.ts";
 
 /**
@@ -118,6 +119,8 @@ export const SettingsPatchSchema = z
     pingPhone: z.boolean(),
     onboardingComplete: z.boolean(),
     advancedSettings: z.boolean(),
+    appearance: z.enum(APPEARANCES),
+    textSize: z.literal(TEXT_SIZES),
     windowMode: z.enum(["floating", "solid-docked"]),
     lowPowerStage: z.boolean(),
     stageFullFrameRate: z.boolean(),

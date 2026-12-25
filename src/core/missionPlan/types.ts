@@ -1,3 +1,4 @@
+import type { QuestionFacts } from "../../shared/questionFacts.ts";
 import type { EncryptedStore } from "../encryptedStore.ts";
 
 /**
@@ -284,6 +285,8 @@ export interface StepQuestion {
   step: MissionStep;
   sensitive: boolean;
   reason: string;
+  /** Worked out before the question is put; without them the card says it cannot tell. */
+  facts?: QuestionFacts;
 }
 
 export interface MissionDeps {

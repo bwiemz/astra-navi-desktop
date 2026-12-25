@@ -3,6 +3,8 @@ import type { StagePresenceEnums } from "../core/companionState.ts";
 import type { PeripheralCueSignal } from "../core/innerThoughts.ts";
 import type { VerifiedToolReceipt } from "../core/runtimeTruth.ts";
 import type { AvatarEventKind } from "./avatarMotion.ts";
+import type { FailureWords } from "./plainWords.ts";
+import type { QuestionFacts } from "./questionFacts.ts";
 import type { SnapshotCapturedEvent } from "./snapshotUndoEvents.ts";
 import type { McpElicitationBridge } from "./v6MountedIpc.ts";
 import type { ApprovalPreviewBridge } from "./v61IfcWebMcpIpc.ts";
@@ -266,6 +268,8 @@ export interface PermissionRequest {
   toolName?: string;
   /** Enriched 4-row impact & counterfactual dry-run preview (`F6.4` + `v6.1`). */
   actionPreview?: ActionPreview;
+  /** The checker's plain facts: what it touches, whether it can be undone, what is sent. */
+  facts?: QuestionFacts;
 }
 
 /** One error word for word, shown in a card under her reply. Desktop main strips `openPath` and `root`. */
@@ -499,7 +503,8 @@ export type BrainEvent =
   | { type: "hold"; state: "settled"; how: HoldEnd }
   /** Deterministic per-turn / per-episode approval budget tripped (`v6.1`). */
   | { type: "approval-budget-paused"; summary: ApprovalBudgetSnapshot }
-  | { type: "error"; message: string };
+  /** `failure`: the same in everyday words, with the one thing to do about it. */
+  | { type: "error"; message: string; failure?: FailureWords };
 
 export type VoiceState = "off" | "starting" | "listening" | "hearing" | "transcribing";
 

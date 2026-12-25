@@ -96,6 +96,7 @@ import type {
 import type { TacticalOfficerStatus } from "../../shared/tacticalOfficer.ts";
 import type { WindowsAgentPlatformStatus } from "../../shared/windowsAgentPlatform.ts";
 import type { HearingTimeline } from "../hearingTimeline.ts";
+import type { PageLookController } from "../pageLook.ts";
 import type { StoriesAccess } from "./storiesIpc.ts";
 
 export interface SettingsIpcDeps {
@@ -155,6 +156,8 @@ export interface SettingsIpcDeps {
   /** Optional override for Settings "Check for Updates" (defaults to Ed25519 SignedRuntimeManifest verification). */
   checkSignedUpdates?(): Promise<UpdateCheckResult>;
   applyHotkeys?(): { failed: string[] };
+  /** Appearance and text size: the ground of a new window, and telling the open pages. */
+  pageLook?: Pick<PageLookController, "ground" | "apply">;
   applyStageOptions?(): void;
   getStageEmbodimentConfig?(): StageEmbodimentConfig;
   getNeuralAnimationStatus?(): StageNeuralAnimationTelemetry;

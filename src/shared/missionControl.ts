@@ -4,6 +4,7 @@ import type { ReplayReport } from "../core/replay.ts";
 import type { RuleAuditFinding, RuleAuditSeverity } from "../core/ruleAudit.ts";
 import type { CompiledSkillStatus } from "../core/skillCompiler.ts";
 import type { MissionInboxSnapshot } from "./missionInbox.ts";
+import type { QuestionFacts } from "./questionFacts.ts";
 import type { RepairLogView } from "./repairEvents.ts";
 
 /**
@@ -47,6 +48,8 @@ export interface MissionDagView {
   edges: MissionDagEdge[];
   thread: MissionThreadEntry[];
   pendingApprovalId: string | null;
+  /** The plain facts of that question, for its card. */
+  pendingApprovalFacts: QuestionFacts | null;
   canApprove: boolean;
   canPauseOrCancel: boolean;
   canResume: boolean;

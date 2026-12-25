@@ -2,6 +2,7 @@ import { constants as fsConstants, existsSync } from "node:fs";
 import { chmod, lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { z } from "zod";
+import { APPEARANCES, DEFAULT_PAGE_LOOK, TEXT_SIZES } from "../shared/appearance.ts";
 import { assertDataDirWritable } from "./dataDirFreeze.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import { collectConfigSecrets, mergeConfigSecrets } from "./configSecrets.ts";
@@ -227,6 +228,10 @@ export const ConfigSchema = z.object({
   importedPersona: ImportedPersonaConfigSchema,
   /** Desktop presentation mode: transparent always-on-top overlay or solid opaque docked window. */
   windowMode: z.enum(["floating", "solid-docked"]).default("floating"),
+  /** Dark, light, or as the computer is set. Dark for everyone who has not chosen. */
+  appearance: z.enum(APPEARANCES).default(DEFAULT_PAGE_LOOK.appearance),
+  /** Size of the text in the desktop windows, in percent. */
+  textSize: z.literal(TEXT_SIZES).default(DEFAULT_PAGE_LOOK.textSize),
   /** Caps 3D stage FPS and resolution scaling for battery-conscious laptops. */
   lowPowerStage: z.boolean().default(false),
   /**

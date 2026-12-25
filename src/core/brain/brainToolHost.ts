@@ -11,6 +11,7 @@ import { MORE_OF_THE_FILE, type Fleet, type Machine } from "../fleet.ts";
 import { FILE_TOO_LONG } from "../fleetRules.ts";
 import { withoutSecrets } from "../learner.ts";
 import { LOCAL_ONLY_RESULT_TOOLS, TOOLS } from "../permissions.ts";
+import { requestFacts, thinksHere } from "../questionFacts.ts";
 import { CONVERSATION_SEQUENCE_SESSION } from "../riskRules.ts";
 import { findPart } from "../selfRepair/chatControl.ts";
 import { clipForTrace } from "../trace.ts";
@@ -141,6 +142,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
     archive: deps.config.value.keepConversations ? deps.archive : undefined,
     web: deps.web,
     dryRun: brain.turnDryRun,
+    thinksHere: () => thinksHere(deps.engine, brain.activeTaskId),
     microSandbox: process.platform === "linux" && deps.config.value.tier10.microSandbox === true,
     ...(brain.dryRunner ? { dryRunner: brain.dryRunner } : {}),
     ...(brain.quarantinedReader ? { quarantinedReader: brain.quarantinedReader } : {}),
@@ -537,6 +539,7 @@ export function putBrainPermissionQuestion(
       ...(request.rawCommand !== undefined ? { rawCommand: request.rawCommand } : {}),
       ...(request.toolName !== undefined ? { toolName: request.toolName } : {}),
       ...(request.actionPreview !== undefined ? { actionPreview: request.actionPreview } : {}),
+      facts: request.facts ?? requestFacts(request),
     } as Extract<BrainEvent, { type: "permission" }>["request"];
     brain.deps.emit({
       type: "permission",

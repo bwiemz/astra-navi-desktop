@@ -1,4 +1,5 @@
 import type { HelperModelStatus } from "../core/helperModels.ts";
+import type { Appearance, TextSize } from "./appearance.ts";
 import type { AgencyMode } from "./v91CausalGroundIpc.ts";
 import type { LanguageCode } from "../core/languages.ts";
 import type {
@@ -352,6 +353,9 @@ export interface SettingsView {
   } | null;
   /** Whether Advanced power-user controls are shown in Settings. */
   advancedSettings: boolean;
+  /** Appearance of every desktop window, and the size of its text in percent. */
+  appearance: Appearance;
+  textSize: TextSize;
   windowMode: "floating" | "solid-docked";
   lowPowerStage: boolean;
   /** Average frame pacing for the stage: its full rate on any refresh rate (off by default). */
@@ -994,6 +998,8 @@ export interface SettingsPatch {
   pingPhone?: boolean;
   onboardingComplete?: boolean;
   advancedSettings?: boolean;
+  appearance?: Appearance;
+  textSize?: TextSize;
   windowMode?: "floating" | "solid-docked";
   lowPowerStage?: boolean;
   stageFullFrameRate?: boolean;

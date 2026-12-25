@@ -13,6 +13,7 @@ import type {
   DesktopDaemonHandle,
 } from "../../daemon/attachedClient.ts";
 import type { AstraDaemon } from "../../daemon/runtime.ts";
+import type { PageLook } from "../../shared/appearance.ts";
 import type { AppState } from "../../shared/ipc.ts";
 import type { WorkTargetReply } from "../../shared/workPresence.ts";
 import {
@@ -59,6 +60,7 @@ export function createMainModelFiles(input: {
   getCommandLineImportStore: () => EncryptedStore | null;
   sendToWindow: (channel: string, payload?: unknown) => void;
   appState: (showNotice: boolean) => AppState;
+  pageLook: () => PageLook;
 }): MainModelFiles {
   const bundledRoot = resolveBundledRoot(app.getAppPath());
   return createModelFiles({
@@ -69,6 +71,7 @@ export function createMainModelFiles(input: {
     bundledRoot,
     sendToWindow: input.sendToWindow,
     appState: input.appState,
+    pageLook: input.pageLook,
     onImportedStandaloneModel: async () => {
       if (input.config.value.characterBundle) {
         await input.config.update({ characterBundle: null }).catch((error: unknown) => {

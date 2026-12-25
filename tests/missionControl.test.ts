@@ -288,6 +288,18 @@ describe("Mission Control & Memory Inspector backend", () => {
     expect(snap.standingOrders).toHaveLength(1);
     expect(snap.compiledSkills[0]?.status).toBe("revoked");
     expect(snap.recentTurns).toHaveLength(1);
+    expect(snap.missions[0]).toMatchObject({ pendingApprovalId: null, pendingApprovalFacts: null });
+
+    const step = mission.steps[0];
+    if (!step) throw new Error("no step");
+    const stop = new AbortController();
+    const question = { mission, index: 0, step, sensitive: false, reason: "It asks." };
+    const answer = desk.ask(question, stop.signal).catch(() => null);
+    expect(buildMissionControlSnapshot(deps).missions[0]?.pendingApprovalFacts?.exact.text).toBe(
+      step.command,
+    );
+    stop.abort();
+    await answer;
 
     const controller = createWorkbenchController(deps);
     controller.registerIpc();

@@ -1,19 +1,11 @@
 @import "../theme.css";
 
-/* The workbench's own names, pointed at Astra Navi's holographic tokens (theme.css). */
+/* The workbench's own names, pointed at the design tokens. */
 :root {
-  color-scheme: dark;
-  --bg: var(--void);
-  --surface: var(--hull);
-  --surface-alt: #040b18;
-  --border: rgb(120 200 255 / 20%);
-  --text: var(--starlight);
-  --muted: var(--nebula);
-  --accent: var(--holo);
-  --ok: var(--signal);
-  --warn: var(--beacon);
-  --danger: var(--flare);
-  --pinned: #c4a8ff;
+  --surface-alt: var(--field);
+  --border: var(--line-strong);
+  --muted: var(--text-2);
+  --pinned: var(--accent);
 }
 
 * {
@@ -25,7 +17,7 @@ body {
   font-family: var(--font-body);
   background: var(--starfield), var(--bg);
   color: var(--text);
-  font-size: 13px;
+  font-size: 0.8125rem;
   line-height: 1.45;
 }
 
@@ -53,12 +45,12 @@ body {
 
 .wb-brand strong {
   font-family: var(--font-display);
-  font-size: 15px;
+  font-size: 0.9375rem;
   font-weight: 700;
 }
 
 .wb-brand span {
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--muted);
 }
 
@@ -95,12 +87,12 @@ body {
 
 .wb-nav-title {
   font-family: var(--font-display);
-  font-size: 13.5px;
+  font-size: 0.84375rem;
   font-weight: 600;
 }
 
 .wb-nav-desc {
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--muted);
 }
 
@@ -123,7 +115,7 @@ body {
 .wb-header h1 {
   margin: 0;
   font-family: var(--font-display);
-  font-size: 17px;
+  font-size: 1.0625rem;
   font-weight: 700;
 }
 
@@ -131,7 +123,7 @@ body {
 .wb-status {
   margin: 2px 0 0;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 0.75rem;
   min-width: 0;
   max-width: 42vw;
   overflow-wrap: anywhere;
@@ -159,7 +151,7 @@ body {
 }
 
 .card {
-  background: linear-gradient(180deg, rgb(98 227 255 / 5%), transparent 40%), var(--surface);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent-fill) 5%, transparent), transparent 40%), var(--surface);
   border: 1px solid var(--border);
   border-radius: 10px;
   padding: 14px;
@@ -178,7 +170,7 @@ body {
 .card h2 {
   margin: 0 0 8px;
   font-family: var(--font-display);
-  font-size: 14.5px;
+  font-size: 0.90625rem;
   font-weight: 700;
 }
 
@@ -193,7 +185,7 @@ body {
   padding: 2px 8px;
   border-radius: 999px;
   font-family: var(--font-display);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 600;
   background: var(--hull-hi);
   color: var(--text);
@@ -233,7 +225,7 @@ body {
 }
 
 .badge.pinned {
-  background: rgb(196 168 255 / 18%);
+  background: var(--accent-soft);
   color: var(--pinned);
 }
 
@@ -257,7 +249,7 @@ button {
   border-radius: 7px;
   padding: 6px 10px;
   font-family: var(--font-display);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 600;
   cursor: pointer;
 }
@@ -295,13 +287,13 @@ button.btn-primary:hover:not(:disabled) {
 
 button.btn-ok {
   background: var(--signal-soft);
-  border-color: rgb(108 245 194 / 60%);
+  border-color: color-mix(in srgb, var(--ok-dot) 60%, transparent);
   color: var(--signal);
 }
 
 button.btn-danger {
   background: var(--flare-soft);
-  border-color: rgb(255 107 139 / 65%);
+  border-color: color-mix(in srgb, var(--danger) 65%, transparent);
   color: var(--flare);
 }
 
@@ -316,7 +308,7 @@ textarea {
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 6px 9px;
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 input[type="checkbox"] {
@@ -395,13 +387,13 @@ pre.code-box,
 .mono,
 .mono-readout {
   font-family: var(--font-code);
-  font-size: 11px;
+  font-size: 0.6875rem;
 }
 
 pre.code-box {
   margin: 6px 0 0;
   padding: 8px;
-  background: #040b18;
+  background: var(--field);
   border: 1px solid var(--hull-line);
   border-radius: 6px;
   white-space: pre-wrap;
@@ -425,7 +417,7 @@ pre.code-box {
 .field label {
   display: flex;
   justify-content: space-between;
-  font-size: 12px;
+  font-size: 0.75rem;
 }
 
 .field.full {
@@ -477,7 +469,7 @@ pre.code-box {
   background: var(--holo);
 }
 .seg-llm {
-  background: #c4a8ff;
+  background: var(--accent);
 }
 .seg-tools {
   background: var(--beacon);
@@ -513,7 +505,7 @@ pre.code-box {
   width: 100%;
   border-radius: 8px;
   border: 1px solid var(--border);
-  background: #040b18;
+  background: var(--field);
 }
 
 .mono-readout {

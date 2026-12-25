@@ -677,6 +677,26 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     expect(stageTold).toBe(1);
   });
 
+  it("shows Dark at 100 % until something else is chosen, saves both and tells the open windows", async () => {
+    let told = 0;
+    const settings = await open({
+      deps: () => ({ pageLook: { ground: () => "#04121e", apply: () => (told += 1) } }),
+    });
+    expect(settings.select("appearance").value).toBe("dark");
+    expect(settings.select("textSize").value).toBe("100");
+    settings.choose("appearance", "light");
+    await settings.settle();
+    settings.choose("textSize", "130");
+    await settings.settle();
+    expect(settings.stamp().text).toBe("Saved");
+    expect(settings.config.value).toMatchObject({ appearance: "light", textSize: 130 });
+    expect(await settings.savedConfig()).toMatchObject({ appearance: "light", textSize: 130 });
+    expect(told).toBe(2);
+    settings.choose("windowMode", "solid-docked");
+    await settings.settle();
+    expect(told).toBe(2);
+  });
+
   it("checks for updates at GitHub Releases only, and says so when it cannot be reached", async () => {
     const settings = await open();
     settings.click("check-updates");
