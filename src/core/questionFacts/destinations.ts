@@ -1,3 +1,4 @@
+import { cmdSegments } from "../shellSnapshotTargets.ts";
 import type { ShellWord } from "../shellWords.ts";
 import { hasUnseen } from "../unseen.ts";
 import { readPart, splitLine } from "./commandReading.ts";
@@ -84,6 +85,25 @@ export function destinationsOf(command: string): Destinations {
     if (kind !== "look" || writes.length > 0) untouched = false;
   }
   return found;
+}
+
+/**
+ * The same for a line that cmd.exe may be the one to read: there `'` does not quote, `\"` ends
+ * a quote, and `&` starts another command. Only one single command whose addresses are the same
+ * by both readings settles where it goes.
+ */
+export function destinationsInCmd(command: string): Destinations {
+  const nowhere: Destinations = { hosts: [], only: false };
+  const segments = cmdSegments(command);
+  const parts = hasUnseen(command) ? null : splitLine(command)?.parts;
+  const [segment] = segments ?? [];
+  const [part] = parts ?? [];
+  if (segments?.length !== 1 || parts?.length !== 1 || !segment || !part) return nowhere;
+  const there = fetchedBy(segment.words.map((text) => ({ text, dynamic: false })));
+  const here = fetchedBy(part.words);
+  return there !== null && here !== null && there.hosts.join() === here.hosts.join()
+    ? { hosts: here.hosts, only: here.only && there.only }
+    : nowhere;
 }
 
 /** Null when it is another program, or when any word of it is not understood. */
