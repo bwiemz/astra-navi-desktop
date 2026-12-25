@@ -162,7 +162,9 @@ export const FAILURE_WORDS: Readonly<Record<ErrorClass, FailureWords>> = {
 };
 
 /** Refusals that `classifyError` puts in a wider class, but where trying again does not help. */
-export const REFUSAL_WORDS: Readonly<Record<GraphicsCardNeed | "offline", FailureWords>> = {
+export const REFUSAL_WORDS: Readonly<
+  Record<GraphicsCardNeed | "offline" | "too-long", FailureWords>
+> = {
   "no-gpu": {
     name: "No graphics card she can use",
     sentence: "Her brain needs a graphics card, and this PC has none that works for it.",
@@ -180,5 +182,11 @@ export const REFUSAL_WORDS: Readonly<Record<GraphicsCardNeed | "offline", Failur
     sentence: "She needs a file from the internet, but downloads are turned off for it.",
     suggestion: "Let her go online for this download, then try again.",
     button: TRY_AGAIN,
+  },
+  "too-long": {
+    name: "Too much at once",
+    sentence: "That was more than she can keep in mind at once.",
+    suggestion: "Ask again with less in it, or start a new conversation.",
+    button: "Start a new conversation",
   },
 };

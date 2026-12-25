@@ -5,6 +5,7 @@ import { stripFoldedBranchMarkup } from "../contextFolding.ts";
 import { computeCostUsd, disclosedKindsForTool } from "../costAudit.ts";
 import { CLAIM_CHECK, checkReply } from "../followThrough.ts";
 import { doneLine } from "../interruptionRecord.ts";
+import { failureWords } from "../failureWords.ts";
 import { withoutSecrets } from "../learner.ts";
 import {
   isLoopbackProbeUrl,
@@ -868,7 +869,11 @@ export function handleTurnErrorPhase(
       (error.name === "AbortError" || /\babort(?:ed)?\b/i.test(error.message))
         ? new Error(ctx.paramGuardTrippedReason)
         : error;
-    deps.emit({ type: "error", message: plainTurnError(surfacedError) });
+    deps.emit({
+      type: "error",
+      message: plainTurnError(surfacedError),
+      failure: failureWords(surfacedError),
+    });
     if (offMachine.first === null && offMachine.call === null && mayBeHerBrain(error)) {
       brain.repairHint({ kind: "turn-error", errorClass: classifyError(error) });
     }

@@ -64,6 +64,14 @@ describe("the plain words of states, actions and failures", () => {
     expect(failureWords(error)).toBe(FAILURE_WORDS[kind]);
   });
 
+  it("does not say to try again where that cannot help", () => {
+    const long = new Error(
+      "request (9000 tokens) exceeds the available context size (8192 tokens)",
+    );
+    expect(failureWords(long)).toBe(REFUSAL_WORDS["too-long"]);
+    expect(failureWords(long).button).not.toBe(ACTION_WORDS.tryAgain);
+  });
+
   it("has words for anything at all", () => {
     for (const odd of [undefined, null, "text", 7, {}, new Error("")]) {
       expect(failureWords(odd).sentence).not.toBe("");
