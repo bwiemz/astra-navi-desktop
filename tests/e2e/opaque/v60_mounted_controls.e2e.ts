@@ -604,6 +604,8 @@ describe("Phase v6.0 Track 2 Live Electron Mounted Controls E2E", () => {
             true;
           (doc.getElementById("mcp-elicit-input-env") as unknown as HTMLSelectElement).value =
             "staging";
+          // A prompt takes no answer in its first moment.
+          await pause(500);
           (doc.getElementById("mcp-elicit-approve") as unknown as HTMLButtonElement).click();
           const formRes = await formRpcPromise;
           expect(formRes.ok).toBe(true);
@@ -643,6 +645,8 @@ describe("Phase v6.0 Track 2 Live Electron Mounted Controls E2E", () => {
           expect(doc.getElementById("mcp-elicit-error")?.textContent).toContain(
             "Enter will not auto-confirm",
           );
+          // A prompt takes no answer in its first moment.
+          await pause(500);
           (doc.getElementById("mcp-elicit-cancel") as unknown as HTMLButtonElement).click();
           const urlRes = await urlRpcPromise;
           expect(urlRes.ok).toBe(true);

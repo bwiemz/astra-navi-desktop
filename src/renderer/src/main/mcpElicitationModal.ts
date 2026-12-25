@@ -17,9 +17,14 @@ import type {
  * 4. Fails closed on malformed/unsupported schemas (disables Approve, surfaces error, Cancel only).
  * 5. Keyboard-safe submit: pressing `Enter` NEVER auto-confirms high-impact or URL-mode
  *    elicitation requests!
+ * 6. Nothing counts in the first moment after a prompt appears, by pointer or key: it comes up by
+ *    itself, over what he was about to press.
  */
 
 const CLICK_NEEDED = "This one needs a click on the button. Enter will not auto-confirm it.";
+
+/** As long as her own question waits (PERMISSION_CLICK_GUARD_MS). */
+const FIRST_MOMENT_MS = 450;
 
 const ALLOWED_FIELD_TYPES = new Set(["string", "number", "integer", "boolean"]);
 const SAFE_KEY_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}$/;
@@ -190,8 +195,48 @@ export function mountMcpElicitationModal(
   let errorEl: HTMLElement | null = null;
   let approveBtn: HTMLButtonElement | null = null;
   let submitting = false;
+  let shownAt = 0;
+  let pointerDownAt: number | null = null;
+  /** What had the focus before the first prompt came up. */
+  let focusBefore: Element | null = null;
+
+  /** Measures the first moment again: something new is on show. */
+  const justAppeared = (): void => {
+    shownAt = performance.now();
+    pointerDownAt = null;
+  };
+
+  /** Whether he can have meant this prompt. A pointer must also have gone down on it since. */
+  const isMeant = (click?: MouseEvent): boolean => {
+    const ready = shownAt + FIRST_MOMENT_MS;
+    if (performance.now() < ready) return false;
+    if (click === undefined || click.detail === 0) return true;
+    return pointerDownAt !== null && pointerDownAt >= ready;
+  };
+
+  const onPointerDown = (): void => {
+    pointerDownAt = performance.now();
+  };
+  /** A key held down since before this prompt answers nothing either. */
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (event.repeat && (event.key === "Enter" || event.key === " ")) {
+      const typing = event.key === " " && (event.target as Element | null)?.tagName === "INPUT";
+      if (!typing) event.preventDefault();
+    }
+  };
+  host.addEventListener("pointerdown", onPointerDown, true);
+  host.addEventListener("keydown", onKeyDown, true);
+  doc.addEventListener("visibilitychange", justAppeared);
+
+  const showCard = (card: HTMLElement): void => {
+    if (host.hidden) focusBefore = doc.activeElement;
+    host.replaceChildren(card);
+    host.hidden = false;
+    justAppeared();
+  };
 
   const hideModal = (): void => {
+    const hadFocus = host.contains(doc.activeElement) || doc.activeElement === doc.body;
     activePrompt = null;
     activeMalformedId = null;
     controls = new Map();
@@ -201,6 +246,8 @@ export function mountMcpElicitationModal(
     submitting = false;
     host.hidden = true;
     host.replaceChildren();
+    if (hadFocus && focusBefore?.isConnected) (focusBefore as HTMLElement).focus?.();
+    focusBefore = null;
   };
 
   const advanceQueue = (): void => {
@@ -320,17 +367,17 @@ export function mountMcpElicitationModal(
     cancelBtn.type = "button";
     cancelBtn.className = "button";
     cancelBtn.textContent = "Close";
-    cancelBtn.addEventListener("click", () => {
+    cancelBtn.addEventListener("click", (event) => {
+      if (!isMeant(event)) return;
       if (activeMalformedId && activeMalformedId !== "malformed") {
         void api.respond({ requestId: activeMalformedId, action: "cancel" }).catch(() => undefined);
       }
       advanceQueue();
     });
 
-    actions.append(disabledApprove, cancelBtn);
+    actions.append(cancelBtn, disabledApprove);
     card.append(heading, err, actions);
-    host.replaceChildren(card);
-    host.hidden = false;
+    showCard(card);
   };
 
   const renderPrompt = (rawPrompt: McpElicitationPendingPrompt): void => {
@@ -388,13 +435,15 @@ export function mountMcpElicitationModal(
     formEl.addEventListener("keydown", (ev) => {
       if (ev.key === "Escape") {
         ev.preventDefault();
-        void sendDecision({ requestId: prompt.requestId, action: "cancel" });
+        if (isMeant()) void sendDecision({ requestId: prompt.requestId, action: "cancel" });
         return;
       }
       if (ev.key === "Enter") {
+        // On a button it presses that button.
+        if ((ev.target as Element | null)?.closest("button")) return;
         ev.preventDefault();
         if (!highImpact && prompt.mode === "form") {
-          handleApproveClick();
+          if (!ev.repeat && isMeant()) handleApproveClick();
         } else {
           setError(CLICK_NEEDED);
         }
@@ -406,7 +455,7 @@ export function mountMcpElicitationModal(
         setError(CLICK_NEEDED);
         return;
       }
-      handleApproveClick();
+      if (isMeant()) handleApproveClick();
     });
 
     if (prompt.mode === "url" && prompt.banner) {
@@ -522,8 +571,8 @@ export function mountMcpElicitationModal(
     cancelBtn.type = "button";
     cancelBtn.className = "button";
     cancelBtn.textContent = "Not now";
-    cancelBtn.addEventListener("click", () => {
-      void sendDecision({ requestId: prompt.requestId, action: "cancel" });
+    cancelBtn.addEventListener("click", (event) => {
+      if (isMeant(event)) void sendDecision({ requestId: prompt.requestId, action: "cancel" });
     });
 
     const declineBtn = doc.createElement("button");
@@ -531,8 +580,8 @@ export function mountMcpElicitationModal(
     declineBtn.type = "button";
     declineBtn.className = "button";
     declineBtn.textContent = "Don't answer";
-    declineBtn.addEventListener("click", () => {
-      void sendDecision({ requestId: prompt.requestId, action: "decline" });
+    declineBtn.addEventListener("click", (event) => {
+      if (isMeant(event)) void sendDecision({ requestId: prompt.requestId, action: "decline" });
     });
 
     const appBtn = doc.createElement("button");
@@ -546,14 +595,16 @@ export function mountMcpElicitationModal(
         setError(CLICK_NEEDED);
       }
     });
-    appBtn.addEventListener("click", () => handleApproveClick());
+    appBtn.addEventListener("click", (event) => {
+      if (isMeant(event)) handleApproveClick();
+    });
     approveBtn = appBtn;
 
-    actions.append(appBtn, declineBtn, cancelBtn);
+    // As on her own question: no on the left, yes on the right.
+    actions.append(cancelBtn, declineBtn, appBtn);
     formEl.append(err, actions);
     card.append(header, msgEl, formEl);
-    host.replaceChildren(card);
-    host.hidden = false;
+    showCard(card);
 
     // Focus Cancel on high-impact prompts so stray keystrokes can NEVER confirm!
     if (highImpact) {
@@ -602,6 +653,9 @@ export function mountMcpElicitationModal(
     dispose: () => {
       unsubPrompt();
       unsubResolved();
+      host.removeEventListener("pointerdown", onPointerDown, true);
+      host.removeEventListener("keydown", onKeyDown, true);
+      doc.removeEventListener("visibilitychange", justAppeared);
       queue.length = 0;
       hideModal();
     },
