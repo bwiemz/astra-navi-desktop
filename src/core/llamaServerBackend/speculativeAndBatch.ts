@@ -336,7 +336,7 @@ export function resolveParallelSlots(configured: number | null | undefined): num
  * where there is plenty. Shared by the launcher and the hardware tuner.
  */
 export function resolveGpuUbatchSize(input: {
-  readonly totalVramBytes: number | null | undefined;
+  readonly totalVramBytes?: number | null | undefined;
   readonly freeVramBytes?: number | null;
   /** What the brain itself is estimated to take; without it only the card's size decides. */
   readonly brainVramBytes?: number | null;
