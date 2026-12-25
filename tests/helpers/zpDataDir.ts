@@ -225,7 +225,8 @@ export function scriptModel(daemon: AstraDaemon): { onPrompt(prompt: Prompted): 
   } satisfies Partial<Record<keyof LocalEngine, unknown>>);
   // Her quarantined reader summarises what a file says with a session of its own.
   Object.assign(engine as unknown as Record<string, unknown>, {
-    nativeLocalSession: () =>
+    inMemory: () => Promise.resolve({}),
+    apartLocalSession: () =>
       Promise.resolve({
         prompt: () =>
           Promise.resolve(
@@ -237,6 +238,7 @@ export function scriptModel(daemon: AstraDaemon): { onPrompt(prompt: Prompted): 
           ),
         setChatHistory: () => undefined,
         getChatHistory: () => [],
+        dispose: () => undefined,
       }),
   });
   return script;
