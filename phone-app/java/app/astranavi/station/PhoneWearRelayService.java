@@ -27,7 +27,7 @@ import org.json.JSONObject;
 
 /**
  * Non-exported local companion relay service allowing a paired Wear OS watch to forward
- * ptt, approve, deny, decide_recovery, handoff_open, and status requests through the paired
+ * talk, approve, deny, decide_recovery, handoff_open, and status requests through the paired
  * Android phone over Bluetooth RFCOMM / companion channel when the watch lacks direct Wi-Fi
  * or Tailscale connectivity.
  *
@@ -320,12 +320,14 @@ public final class PhoneWearRelayService extends Service {
                             buildRecoveryJson(targetId, allow)));
         }
 
-        if ("ptt".equals(op)) {
+        // Named "ptt" up to beta 7, where a phone passed words on without asking for whom and for
+        // which PC. By the new name such a phone refuses them, and this one refuses the old name.
+        if ("talk".equals(op)) {
             String text = env.optString("text", "").trim();
             if (text.isEmpty() || text.length() > 2000) {
                 return recordResult(
                         context,
-                        new RelayResult(false, 400, op, requestId, "invalid-text", "Invalid PTT prompt"));
+                        new RelayResult(false, 400, op, requestId, "invalid-text", "Invalid words"));
             }
             // This phone's sign-in is not enough: the PC asks whether the watch may talk.
             String talkFor = env.optString("talkFor", "");
@@ -348,7 +350,7 @@ public final class PhoneWearRelayService extends Service {
                             requestId,
                             "",
                             false,
-                            buildPttJson(targetId, text, talkFor)));
+                            buildTalkJson(targetId, text, talkFor)));
         }
 
         return recordResult(
@@ -619,14 +621,15 @@ public final class PhoneWearRelayService extends Service {
     }
 
     /** @param id the watch's own for these words: they may have reached the PC without this phone */
-    private static String buildPttJson(String id, String text, String talkFor) {
+    private static String buildTalkJson(String id, String text, String talkFor) {
         try {
-            // Talk, and never one of the commands a signed-in phone may say.
+            // Talk, and never one of the commands a signed-in phone may say. The watch is told
+            // only that she has the words, so there is no answer to wait for.
             return new JSONObject()
                     .put("id", id)
                     .put("text", text)
                     .put("talkFor", talkFor)
-                    .put("waitForReplyMs", 8_000)
+                    .put("waitForReplyMs", 0)
                     .toString();
         } catch (Exception ignored) {
             return null;
