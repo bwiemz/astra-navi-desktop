@@ -565,6 +565,51 @@ describe("Tactical Officer — Multi-Game Telemetry & Between-Fights Initiative"
     initiative.dispose();
   });
 
+  it.each([
+    ["while her brain sleeps", true, "told-asleep"],
+    ["when she tells it herself", false, "voice-deliver"],
+  ])("records a callout as delivered %s", async (_when, asleep, reason) => {
+    const told: string[] = [];
+    const spoken: string[] = [];
+    const initiative = new Initiative({
+      deliver: (_text, opts) => {
+        spoken.push(opts.plain ?? "");
+      },
+      tellAsleep: (plain) => {
+        if (asleep) told.push(plain);
+        return asleep;
+      },
+      whenFree: async () => undefined,
+      doNotDisturb: () => false,
+    });
+    const controller = new TacticalOfficerController({
+      initiative,
+      handsOff: () => false,
+      doNotDisturb: () => false,
+    });
+    try {
+      await controller.applyConfig({ ...DEFAULT_TACTICAL_OFFICER_CONFIG, enabled: true });
+      const plain = "The build is green.";
+      initiative.raise({ kind: "alert", text: plain, plain, requested: false });
+      initiative.raiseTacticalCallout({
+        text: "Fuel is low.",
+        plain: "Fuel is low.",
+        tactical: { game: "elite-dangerous", category: "fuel", priority: "normal" },
+      });
+      await waitForCondition(() => told.length + spoken.length > 0);
+      expect((asleep ? told : spoken).join("\n")).toContain("Fuel is low.");
+      await waitForCondition(() => controller.getStatus().deliveredCalloutsCount > 0);
+      // The other notice is no callout, however it was told.
+      expect(controller.getStatus()).toMatchObject({
+        deliveredCalloutsCount: 1,
+        recentCallouts: [{ plain: "Fuel is low.", action: "delivered", reason }],
+      });
+    } finally {
+      await controller.stop();
+      initiative.dispose();
+    }
+  });
+
   it("watches real Elite Dangerous Status.json and rotating Journal.*.log files, decodes Flags/Flags2, suppresses combat chatter, and blocks symlink/memory escapes", async () => {
     const journalDir = join(tempDir, "elite-journals");
     await mkdir(journalDir, { recursive: true });

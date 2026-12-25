@@ -17,6 +17,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { Brain } from "../src/core/brain.ts";
 import { ConfigStore } from "../src/core/config.ts";
 import {
+  estimatePictureTokens,
   estimateWireTokens,
   fitChatHistory,
   fitWireMessagesToContext,
@@ -472,6 +473,67 @@ describe("universal wire context fit (ManagedLlamaChatSession & OpenAiCompatible
       },
     },
   ];
+
+  /** The beginning of a PNG of this size, as a data URL. */
+  const pngOf = (width: number, height: number): string => {
+    const header = Buffer.from("89504e470d0a1a0a0000000d494844520000000000000000", "hex");
+    header.writeUInt32BE(width, 16);
+    header.writeUInt32BE(height, 20);
+    return `data:image/png;base64,${Buffer.concat([header, Buffer.alloc(99)]).toString("base64")}`;
+  };
+
+  it("counts a picture by its size in pixels, as the vision models she comes with read it", () => {
+    // A token for each 32 by 32 pixels, two for the marks around it, 4,096 at most.
+    expect(estimatePictureTokens(pngOf(1_920, 1_080))).toBe(60 * 34 + 2);
+    expect(estimatePictureTokens(pngOf(2_560, 1_440))).toBe(80 * 45 + 2);
+    expect(estimatePictureTokens(pngOf(3_840, 2_160))).toBe(4_096 + 2);
+    expect(estimatePictureTokens(pngOf(2 ** 31, 2 ** 31))).toBe(4_096 + 2);
+    // Never less than a screen of 1,280 by 800 takes in the model that reads the finest.
+    const least = Math.ceil(1_280 / 28) * Math.ceil(800 / 28) + 2;
+    for (const url of [
+      pngOf(1_280, 800),
+      pngOf(16, 16),
+      pngOf(0, 0),
+      "data:image/jpeg;base64,/9j/4AAQSkZJRg",
+      "data:image/png;base64,iVBORw0KGgo",
+      "data:image/png;base64,iVBORw0KGgo!!!!!!!!!!!!!!!!!!!!!!!!!",
+      "",
+    ]) {
+      expect(estimatePictureTokens(url), url.slice(0, 60)).toBeGreaterThanOrEqual(least);
+      expect(estimatePictureTokens(url), url.slice(0, 60)).toBeLessThan(1_400);
+    }
+  });
+
+  it("leaves room for the reply beside a picture in a window of 8,192", () => {
+    const talk: WireContextMessage[] = Array.from({ length: 30 }, (_, n) => [
+      { role: "user" as const, content: `Question ${n}: ${"and what about it ".repeat(14)}` },
+      { role: "assistant" as const, content: `Answer ${n}: ${"it is much like it ".repeat(14)}` },
+    ]).flat();
+    const question = "what is on my screen?";
+    const messages: WireContextMessage[] = [
+      { role: "system", content: "You are Astra." },
+      ...talk,
+      {
+        role: "user",
+        content: [
+          { type: "text", text: question },
+          { type: "image_url", image_url: { url: pngOf(1_280, 800) } },
+        ],
+      },
+    ];
+    const REPLY = 2_048;
+    const fit = fitWireMessagesToContext(messages, [], 8_192 - REPLY);
+    expect(fit.droppedTurns).toBeGreaterThan(0);
+    // The words by the estimate, and the picture for what the server reads of it.
+    const words = estimateWireTokens(
+      fit.messages.map((message, at, all) =>
+        at === all.length - 1 ? { role: "user", content: question } : message,
+      ),
+      [],
+    );
+    expect(words + 40 * 25 + 2 + REPLY).toBeLessThanOrEqual(8_192);
+    expect(fit.messages.at(-1)).toEqual(messages.at(-1));
+  });
 
   it("returns byte-identical wire messages untouched when already within budget (preserving KV prefix)", () => {
     const messages: WireContextMessage[] = [

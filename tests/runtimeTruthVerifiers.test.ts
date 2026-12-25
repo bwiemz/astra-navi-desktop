@@ -35,6 +35,7 @@ import { runSharedToolLoop } from "../src/core/sharedToolLoop.ts";
 import { verifySurfaceActionClaimsSync } from "../src/core/unifiedActionVerification.ts";
 import type { TracedCall } from "../src/core/trace.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
+import { fastestBusyMs } from "./helpers/fastestRun.ts";
 import { measureGrowth, superLinear } from "./helpers/growth.ts";
 
 describe("Closed-World Tool & MCP Resolver (H1–H5 / M1–M5)", () => {
@@ -2043,9 +2044,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       `I saved the note ${" - ".repeat(4000)}couldn't send.`,
       `I saved the note${", word".repeat(4000)}?`,
     ]) {
-      const t0 = performance.now();
-      verifier.verifySync(longInput, []);
-      expect(performance.now() - t0).toBeLessThan(250);
+      expect(fastestBusyMs(() => verifier.verifySync(longInput, []), 250)).toBeLessThan(250);
     }
 
     // 8. Relative vs absolute path & home-relative `~/notes.md` exactness + multi-file receipts
@@ -2455,9 +2454,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       `The ${"very ".repeat(2000)}note's saved.`,
       `I ran ${"all ".repeat(2000)}the tests and 4 failed.`,
     ]) {
-      const t0 = performance.now();
-      verifier.verifySync(longInput, []);
-      expect(performance.now() - t0).toBeLessThan(250);
+      expect(fastestBusyMs(() => verifier.verifySync(longInput, []), 250)).toBeLessThan(250);
     }
   });
 
@@ -3269,9 +3266,7 @@ describe("Write-Time Memory Entailment Gate & Retrieval Abstention Sentinel", ()
       `Your ${"important ".repeat(1000)}changes have been saved.`,
       `I ran 12 tests ${"and deployed ".repeat(600)}the app.`,
     ]) {
-      const t0 = performance.now();
-      verifier.verifySync(longInput, []);
-      expect(performance.now() - t0).toBeLessThan(250);
+      expect(fastestBusyMs(() => verifier.verifySync(longInput, []), 250)).toBeLessThan(250);
     }
   });
 

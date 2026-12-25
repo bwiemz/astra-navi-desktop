@@ -10,7 +10,7 @@
  * be answered from a cache on its second run (time a fresh copy of its input each run).
  */
 export function fastestRunMs(work: () => unknown, budgetMs: number, tries = 5): number {
-  return fastestBy(() => performance.now(), work, budgetMs, tries);
+  return fastestBy(byClock(() => performance.now()), work, budgetMs, tries);
 }
 
 /**
@@ -24,7 +24,41 @@ export function fastestRunMs(work: () => unknown, budgetMs: number, tries = 5): 
  * Windows counts thread time in clock ticks of about 16 ms: give it budgets well above that.
  */
 export function fastestCpuMs(work: () => unknown, budgetMs: number, tries = 5): number {
-  return fastestBy(threadCpuMs, work, budgetMs, tries);
+  return fastestBy(byClock(threadCpuMs), work, budgetMs, tries);
+}
+
+/** As `fastestRunMs`, timed by `busyMs`: for budgets of any length, on a busy machine too. */
+export function fastestBusyMs(work: () => unknown, budgetMs: number, tries = 5): number {
+  return fastestBy(busyMs, work, budgetMs, tries);
+}
+
+/** Windows counts CPU time in clock ticks of about 16 ms, too coarse for a run of a few ms. */
+export const CPU_TIME_IS_FINE = process.platform !== "win32";
+
+/**
+ * How long one run of `work` kept this thread busy, in ms: the smaller of its wall-clock time and
+ * of the CPU time the process used meanwhile. The first also counts waiting for a core, the second
+ * the process's other threads (garbage collection, compiling); neither is ever less than the work
+ * itself took, so work that is too slow still measures too slow. (The thread's own CPU time would
+ * be the exact thing, but Linux brings it up to date only every few ms and reads 0 for a short
+ * run.) On Windows it is the wall-clock time.
+ */
+export function busyMs(work: () => unknown): number {
+  const spent = busySince();
+  work();
+  return spent();
+}
+
+/** Starts such a measurement; what it gives says how long the thread has been busy since. */
+export function busySince(): () => number {
+  const cpu = process.cpuUsage();
+  const started = performance.now();
+  return () => {
+    const wallMs = performance.now() - started;
+    if (!CPU_TIME_IS_FINE) return wallMs;
+    const { user, system } = process.cpuUsage(cpu);
+    return Math.min(wallMs, (user + system) / 1000);
+  };
 }
 
 /** The CPU time this thread has used, user and system, in ms. */
@@ -33,17 +67,23 @@ export function threadCpuMs(): number {
   return (user + system) / 1000;
 }
 
+function byClock(clock: () => number): (work: () => unknown) => number {
+  return (work) => {
+    const started = clock();
+    work();
+    return clock() - started;
+  };
+}
+
 function fastestBy(
-  clock: () => number,
+  time: (work: () => unknown) => number,
   work: () => unknown,
   budgetMs: number,
   tries: number,
 ): number {
   let fastest = Number.POSITIVE_INFINITY;
   for (let run = 0; run < tries && fastest >= budgetMs; run += 1) {
-    const started = clock();
-    work();
-    fastest = Math.min(fastest, clock() - started);
+    fastest = Math.min(fastest, time(work));
   }
   return fastest;
 }

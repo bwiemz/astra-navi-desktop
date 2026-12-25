@@ -1,5 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { fastestCpuMs, fastestRunMs, threadCpuMs } from "./helpers/fastestRun.ts";
+import {
+  CPU_TIME_IS_FINE,
+  fastestBusyMs,
+  fastestCpuMs,
+  fastestRunMs,
+  threadCpuMs,
+} from "./helpers/fastestRun.ts";
 
 /** Holds the thread for `ms`, as slow work does. */
 function busyFor(ms: number): void {
@@ -18,6 +24,19 @@ function blockedFor(ms: number): void {
 function cpuFor(ms: number): void {
   const until = threadCpuMs() + ms;
   while (threadCpuMs() < until) {
+    // working
+  }
+}
+
+/** As `cpuFor`, by the CPU time of the process, which is read finely enough for a few ms. */
+function cpuTimeOfProcess(ms: number): void {
+  const now = (): number => {
+    if (!CPU_TIME_IS_FINE) return performance.now();
+    const { user, system } = process.cpuUsage();
+    return (user + system) / 1000;
+  };
+  const until = now() + ms;
+  while (now() < until) {
     // working
   }
 }
@@ -68,5 +87,32 @@ describe("timing work by the CPU it uses", () => {
     }, 5);
     expect(ms).toBeGreaterThanOrEqual(30);
     expect(runs).toBe(5);
+  });
+});
+
+describe("timing work by how long it kept the thread busy", () => {
+  it.runIf(CPU_TIME_IS_FINE)("does not count time the thread spent waiting", () => {
+    let runs = 0;
+    const ms = fastestBusyMs(() => {
+      runs += 1;
+      blockedFor(60);
+    }, 15);
+    expect(ms).toBeLessThan(15);
+    expect(runs).toBe(1);
+  });
+
+  it("finds work that is only a little too slow every time, down to a few ms", () => {
+    for (const [took, budget] of [
+      [30, 15],
+      [6, 5],
+    ] as const) {
+      let runs = 0;
+      const ms = fastestBusyMs(() => {
+        runs += 1;
+        cpuTimeOfProcess(took);
+      }, budget);
+      expect(ms).toBeGreaterThanOrEqual(took * 0.99);
+      expect(runs).toBe(5);
+    }
   });
 });

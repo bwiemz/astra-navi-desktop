@@ -1176,7 +1176,7 @@ body[data-asking="true"] .live-reply {
 }
 
 /* A line ends between words, so an option such as --exclude is not cut after its dashes. */
-.code-box .word {
+.rich code .word {
   display: inline-block;
   max-width: 100%;
 }

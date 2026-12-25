@@ -339,6 +339,8 @@ export async function makeRoomInHistoryHelper(ctx: {
   waitForPendingSave?: () => Promise<void>;
   getHistoryMutationVersion?: () => number;
   saveHistory: () => Promise<void>;
+  /** The tools his next message will be offered. */
+  toolsOfNext?: () => Promise<ChatSessionModelFunctions>;
 }): Promise<void> {
   const { engine } = ctx.deps;
   const activeLocality =
@@ -463,9 +465,9 @@ export async function makeRoomInHistoryHelper(ctx: {
       }
       break;
     }
-    // Made smaller just now, or cut to fit when his next message comes, the conversation has to be
-    // read again from there: now, not when he writes.
-    await engine.readAhead?.(stop.signal);
+    // Made smaller just now, cut to fit when his next message comes, or sent with other tools then,
+    // the conversation has to be read again from there: now, not when he writes.
+    await engine.readAhead?.(stop.signal, ctx.toolsOfNext);
   } catch (error) {
     console.warn("[brain] could not make room in the conversation:", error);
   } finally {

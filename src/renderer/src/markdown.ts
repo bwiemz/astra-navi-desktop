@@ -84,9 +84,27 @@ const MAY_BREAK_INSIDE = /[-?](?=\S)/;
  * mark that forbids the break would do it too, but it would be copied along with the code.
  */
 function wholeWords(escapedCode: string): string {
-  return escapedCode.replace(/\S+/g, (word) =>
-    MAY_BREAK_INSIDE.test(word) ? `<span class="word">${word}</span>` : word,
-  );
+  return escapedCode.replace(/\S+/g, (word) => (MAY_BREAK_INSIDE.test(word) ? whole(word) : word));
+}
+
+const whole = (escapedWord: string): string => `<span class="word">${escapedWord}</span>`;
+
+/** As many letters of code as a narrow reply holds on one line. */
+const LETTERS_IN_A_LINE = 30;
+/** How a long option begins: `--exclude-from=` */
+const OPTION_NAME = /^-{1,2}[\w-]{1,28}=?/;
+
+/**
+ * The same for code in a sentence. A word too long for one line goes on to the next like the words
+ * around it, since the ground that code stands on cannot follow a box of several lines. Only the
+ * name of an option stays whole there.
+ */
+function wholeWordsInSentence(escapedCode: string): string {
+  return escapedCode.replace(/\S+/g, (word) => {
+    if (!MAY_BREAK_INSIDE.test(word)) return word;
+    const letters = word.replace(/&[#\w]+;/g, "&").length;
+    return letters <= LETTERS_IN_A_LINE ? whole(word) : word.replace(OPTION_NAME, whole);
+  });
 }
 
 /** Puts finished markup aside and gives back the mark that stands for it. */
@@ -197,7 +215,7 @@ function renderInline(source: string): string {
     .replaceAll(MARK, "")
     .replace(TURNS_TEXT_AROUND, "")
     .replace(CODE_SPAN, (_match, _ticks: string, code: string) =>
-      lift(`<code>${/^ .* $/.test(code) ? code.slice(1, -1) : code}</code>`),
+      lift(`<code>${wholeWordsInSentence(/^ .* $/.test(code) ? code.slice(1, -1) : code)}</code>`),
     );
   text = text.replace(
     NAMED_LINK,
