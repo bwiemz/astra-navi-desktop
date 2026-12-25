@@ -158,10 +158,7 @@ async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): 
   const folder = basename(path) || path;
   const guessed = unsure === true || rest.some((name) => name.includes(ANY));
   // In a private folder, or one itself: whatever is read there is private.
-  if (
-    policy.isCustomExcluded({ path }) ||
-    policy.isCustomExcluded({ path: `${path}${sep}__astra_excl_probe__` })
-  ) {
+  if (policy.isCustomExcludedPlace(path)) {
     return { answer: "private", sure: !guessed, place: folder, pattern: null, folder };
   }
   if (shown) return shownByGit(policy, lookup, shown, wait);

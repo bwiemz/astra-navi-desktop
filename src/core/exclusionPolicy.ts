@@ -412,8 +412,8 @@ export class ExclusionPolicy {
     return this.pathRuleFor(rawPath, includeLocked) !== null;
   }
 
-  /** The pattern of the first rule that names `rawPath`. */
-  private pathRuleFor(rawPath: string, includeLocked: boolean): string | null {
+  /** The pattern of the first rule that names `rawPath`; with `within` also what is in it. */
+  private pathRuleFor(rawPath: string, includeLocked: boolean, within = false): string | null {
     const trimmed = rawPath.trim();
     if (!trimmed) return null;
     const candidates = new Set<string>([trimmed]);
@@ -442,6 +442,7 @@ export class ExclusionPolicy {
         const posixDirect = normalizePosix(posix.normalize(expanded), this.caseInsensitivePaths);
         if (!pathVariants.includes(posixDirect)) pathVariants.push(posixDirect);
       }
+      if (within) pathVariants.push(...pathVariants.map((p) => `${p}/__astra_excl_probe__`));
       for (const rule of rules) {
         for (const glob of rule.paths) {
           for (const re of this.pathRegExpsFor(glob)) {
@@ -504,6 +505,11 @@ export class ExclusionPolicy {
     if (target.path !== undefined && this.matchesPath(target.path, false)) return true;
     if (target.url !== undefined && this.matchesUrl(target.url, false)) return true;
     return false;
+  }
+
+  /** Whether the user's own rules keep `path` private, or all that is in it. */
+  isCustomExcludedPlace(path: string): boolean {
+    return this.hasCustomPathRules() && this.pathRuleFor(path, false, true) !== null;
   }
 
   /** Whether paths that differ only in upper and lower case are the same to the rules. */
