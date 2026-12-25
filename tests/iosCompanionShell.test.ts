@@ -395,7 +395,7 @@ describe("the iPhone and iPad app", () => {
         "AstraWatchStation",
         "WatchStationView.swift",
         /await (?:(?:approvalClient|pttController)\.\w+|outbox\.(?:enqueue\w*|flush)|relay)\(/g,
-        /await (?:station\.isCurrent|goesOn\(station\))/g,
+        /await (?:goesOn|lasts)\(station\)/g,
       ],
     ];
     const lastOf = (body: string, what: RegExp): number =>
@@ -410,22 +410,11 @@ describe("the iPhone and iPad app", () => {
       }
     }
 
-    // On the watch the PC is the one that was paired when he pressed, and the phone is told
-    // which one that is.
+    // On the watch the phone is told which PC it is for.
     const view = await watch("WatchStationView.swift");
-    for (const name of [
-      "claimHandoff",
-      "decide",
-      "decideRecovery",
-      "sendTextPushToTalk",
-      "sendVoiceClip",
-      "flushOutbox",
-    ]) {
-      const body = new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(view)?.[0] ?? "";
-      const taken = body.indexOf("let station = self.station");
-      expect(taken, name).toBeGreaterThan(0);
-      expect(taken, name).toBeLessThan(body.indexOf("await "));
-    }
+    const clip = /func sendVoiceClip\([\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
+    expect(clip.indexOf("let station = self.station")).toBeGreaterThan(0);
+    expect(clip.indexOf("let station = self.station")).toBeLessThan(clip.indexOf("await "));
     const requests = [...view.matchAll(/WatchRelayRequest\(\s*action:[\s\S]*?\n/g)];
     expect(requests.length).toBe(6);
     expect(view.match(/station: station\.pin\?\.hex/g)).toHaveLength(requests.length);
@@ -436,6 +425,53 @@ describe("the iPhone and iPad app", () => {
       /if let credentials = await station\.credentials\(\) \{\s*PhoneWatchRelay\.shared\.push\(credentials\)/,
     );
     expect(home).toMatch(/func push\(_ credentials: StationCredentials\)/);
+  });
+
+  it("does what is tapped on the watch only for the PC whose page was shown", async () => {
+    const view = await watch("WatchStationView.swift");
+    // The work of a button starts a moment after the finger. Whatever a page has done takes the
+    // pairing the page was drawn with, and asks about it before anything else.
+    const model = view.slice(0, view.indexOf("enum WatchFaceNews"));
+    const pages = view.slice(view.indexOf("public struct WatchStationView: View"));
+    const tapped = [...pages.matchAll(/Task \{ await model\.(\w+)\(([^\n]*)\) \}/g)].filter(
+      ([, name]) => name !== "pairingWasSaid",
+    );
+    expect(tapped.map(([, name]) => name).sort()).toEqual([
+      "answer",
+      "claimHandoff",
+      "flushOutbox",
+      "sendTextPushToTalk",
+      "toggleVoicePushToTalk",
+    ]);
+    for (const [, name, given] of tapped) expect(given, name).toMatch(/for: station$/);
+    // It is read in the same drawing as the rest: never when the button's work begins.
+    expect(pages.match(/model\.station\b/g)).toHaveLength(3);
+    expect(pages.match(/var body: some View \{\n(?: +\/\/[^\n]*\n)* +let station = model\.station\n/g)).toHaveLength(3);
+
+    const method = (name: string): string =>
+      new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(model)?.[0] ?? "";
+    for (const name of [
+      "claimHandoff",
+      "decide",
+      "decideRecovery",
+      "toggleVoicePushToTalk",
+      "sendTextPushToTalk",
+      "flushOutbox",
+    ]) {
+      const body = method(name);
+      expect(body, name).toMatch(/for (?:shown|station): PairedStation/);
+      expect(body.slice(body.indexOf("await ")), name).toMatch(
+        /^await isStillMeant\(for: (?:shown|station)\)/,
+      );
+    }
+    for (const name of ["claimHandoff", "decide", "decideRecovery"]) {
+      expect(method(name), name).not.toContain("self.station");
+    }
+    expect(method("answer").match(/for: station\)/g)).toHaveLength(2);
+    expect(method("lasts")).toContain("isCurrent && !self.station.isLater(than: station)");
+    // What was dropped is not passed off as done.
+    expect(method("isStillMeant")).toContain("bannerMessage = Self.notSentWords");
+    expect(view).toMatch(/notSentWords = "[^"]*Nothing was sent\."/);
   });
 
   it("sends what waits when it can, and promises no more than that", async () => {
