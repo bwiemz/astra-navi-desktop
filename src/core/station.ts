@@ -328,6 +328,8 @@ export class Station {
   /** What a device connecting in the middle of things needs to catch up. */
   private lastStatus: "idle" | "thinking" = "idle";
   private replySoFar: string | null = null;
+  /** The message that reply answers; see `broadcast`. */
+  private replyTo: string | null | undefined = undefined;
   private mdnsHandle: MdnsAdvertiserHandle | null = null;
   private readonly defaultCrossDevice: CrossDeviceDispatcher;
   private readonly defaultContinuity: SessionContinuityManager;
@@ -498,7 +500,7 @@ export class Station {
       fallbackOfflineTurns: this.fallbackOfflineTurns,
       fallbackOfflineTurnIds: this.fallbackOfflineTurnIds,
       getLastStatus: () => this.lastStatus,
-      getReplySoFar: () => this.replySoFar,
+      replySoFarTo: (said) => this.replySoFarTo(said),
       getStoredDevices: () => this.stored,
       fingerprint: () => this.fingerprint(),
       isRunning: () => this.running,
@@ -1026,7 +1028,10 @@ export class Station {
     this.unbindCompanionListeners();
     for (const waiter of this.pttWaiters.splice(0)) {
       clearTimeout(waiter.timer);
-      waiter.resolve({ reply: this.replySoFar ?? "", mood: this.moodStateChannel.snapshot().mood });
+      waiter.resolve({
+        reply: this.replySoFarTo(waiter.said),
+        mood: this.moodStateChannel.snapshot().mood,
+      });
     }
     this.account.signEveryoneOut();
     for (const stream of [...this.streams]) closeSseStream(this.streams, stream);
@@ -1259,8 +1264,11 @@ export class Station {
     this.broadcast({ type: "alert", alert });
   }
 
-  /** Sends something that happened to every connected device. */
-  broadcast(event: StationEvent): void {
+  /**
+   * Sends something that happened to every connected device. `answersTo` is the message her reply
+   * answers: null when nobody's, left out when that is not known and the oldest one is meant.
+   */
+  broadcast(event: StationEvent, answersTo?: string | null): void {
     if (event.type === "mood") {
       this.moodStateChannel.update(event.mood, event.postureHint);
       return;
@@ -1268,8 +1276,10 @@ export class Station {
     if (event.type === "status") {
       this.lastStatus = event.state;
       if (event.state === "idle") this.replySoFar = null;
-    } else if (event.type === "reply-start") this.replySoFar = "";
-    else if (event.type === "reply-end") {
+    } else if (event.type === "reply-start") {
+      this.replySoFar = "";
+      this.replyTo = answersTo;
+    } else if (event.type === "reply-end") {
       const completed = this.replySoFar ?? "";
       this.replySoFar = null;
       if (completed.trim()) {
@@ -1281,17 +1291,23 @@ export class Station {
           emit: false,
         });
       }
-      if (this.pttWaiters.length > 0) {
-        const waiter = this.pttWaiters.shift();
-        if (waiter) {
-          clearTimeout(waiter.timer);
-          waiter.resolve({ reply: completed, mood: this.moodStateChannel.snapshot().mood });
-        }
+      const waiter = this.pttWaiters.findIndex(({ said }) => this.isReplyTo(said));
+      for (const { timer, resolve } of waiter < 0 ? [] : this.pttWaiters.splice(waiter, 1)) {
+        clearTimeout(timer);
+        resolve({ reply: completed, mood: this.moodStateChannel.snapshot().mood });
       }
     } else if (event.type === "text" && this.replySoFar !== null) {
       this.replySoFar = (this.replySoFar + event.delta).slice(-MAX_REPLY_KEPT_CHARS);
     }
     deliverEventToStreams(this.authStreamsHost, event);
+  }
+
+  private isReplyTo(said: string): boolean {
+    return this.replyTo === undefined || this.replyTo === said;
+  }
+
+  private replySoFarTo(said: string): string {
+    return (this.isReplyTo(said) ? this.replySoFar : null) ?? "";
   }
 
   private broadcastToTarget(event: StationEvent, targetDeviceId?: string, ownerOnly = false): void {

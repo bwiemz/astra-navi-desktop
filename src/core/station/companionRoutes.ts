@@ -84,7 +84,8 @@ export interface CompanionRoutesHost {
   readonly fallbackOfflineTurns: OfflinePhoneTurnRecord[];
   readonly fallbackOfflineTurnIds: Set<string>;
   getLastStatus(): "idle" | "thinking";
-  getReplySoFar(): string | null;
+  /** What she has answered so far to this message. */
+  replySoFarTo(said: string): string;
   getStoredDevices(): StoredDevice[];
   fingerprint(): string | null;
   isRunning(): boolean;
@@ -421,13 +422,14 @@ export async function handleCompanionPttRoute(
     waitForReplyMs > 0
       ? new Promise<{ reply: string; mood: Mood; timedOut: boolean }>((resolve) => {
           const entry: PttWaiter = {
+            said: transcript,
             resolve: (result: { reply: string; mood: Mood }) =>
               resolve({ ...result, timedOut: false }),
             timer: setTimeout(() => {
               const idx = host.pttWaiters.indexOf(entry);
               if (idx >= 0) host.pttWaiters.splice(idx, 1);
               resolve({
-                reply: host.getReplySoFar() ?? "",
+                reply: host.replySoFarTo(transcript),
                 mood: host.moodChannel.snapshot().mood,
                 timedOut: true,
               });

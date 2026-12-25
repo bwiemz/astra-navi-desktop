@@ -663,6 +663,8 @@ export interface CameraWaiter {
 }
 
 export interface PttWaiter {
+  /** What was said: only the answer to that is for whoever waits here. */
+  said: string;
   resolve: (res: { reply: string; mood: Mood }) => void;
   timer: NodeJS.Timeout;
 }
