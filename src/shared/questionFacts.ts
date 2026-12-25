@@ -55,6 +55,12 @@ export interface QuestionFacts {
   privateData: boolean;
   /** What makes the text below easy to misread. */
   warnings: string[];
+  /**
+   * Why he is asked at all: what the app's own rules said, one line each. Never what she wrote.
+   * Missing where nobody put it here: a daemon of an older version, a card that says it beside
+   * the facts.
+   */
+  reasons?: string[];
 }
 
 type UndoWords = Omit<UndoFact, "detail"> & { detail?: string };

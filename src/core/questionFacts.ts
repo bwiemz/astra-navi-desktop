@@ -103,6 +103,7 @@ export function commandFacts(
   const where = place.elsewhere;
   const removal = where === undefined ? removalOf(reading, found.look) : null;
   const warnings = warningsFor(command, count);
+  if (COMMAND_GAP.test(command.trim())) warnings.push(LARGE_GAP);
   if (odd.includes("some")) {
     warnings.push("A file here has a name that works as an option, so the command may do more.");
   }
@@ -171,10 +172,35 @@ function warningsFor(text: string, commands: number | null): string[] {
     );
   }
   if (commands !== null && commands > 1) warnings.push(`This is ${commands} commands in one.`);
-  if (/\n[ \t]*\n|[ \t]{16,}/.test(text.trim())) {
-    warnings.push("There is a large gap in it. Read on to the very end.");
-  }
   return warnings;
+}
+
+const LARGE_GAP = "There is a large gap in it. Read on to the very end.";
+const COMMAND_GAP = /\n[ \t]*\n|[ \t]{16,}/;
+/**
+ * In a text that is no command a blank line or a deep indent is nothing special: a gap is what
+ * could pass for the end of it. In a comparison an empty line still has its mark.
+ */
+const TEXT_GAP = /(?:^[-+ ]?[ \t]*\n){3}|(?<![ \t])[ \t]{40,}\S/m;
+
+/** `parts` as they came, without the empty lines the app puts between them. */
+function textWarnings(parts: readonly string[]): string[] {
+  const warnings = warningsFor(parts.join("\n"), null);
+  if (parts.some((part) => TEXT_GAP.test(part.trim()))) warnings.push(LARGE_GAP);
+  return warnings;
+}
+
+/**
+ * What the app itself said about a question. Each is made one line, so that a name or a text of
+ * hers inside it cannot pass for a line of the app's own.
+ */
+function inOneLine(reasons: readonly (string | null | undefined)[]): string[] {
+  const lines = reasons.map((text) =>
+    writtenOut(text ?? "")
+      .replace(/\s+/g, " ")
+      .trim(),
+  );
+  return [...new Set(lines.filter((line) => line !== ""))];
 }
 
 function herWords(text: string | null | undefined): string | null {
@@ -484,6 +510,10 @@ export interface ToolQuestion {
   diff?: string | null;
   sensitive: boolean;
   preview: ActionPreview;
+  /** Her own reason, where the call has it elsewhere than a command does. */
+  herWords?: string | null;
+  /** What the app's rules said. */
+  reasons?: readonly (string | null | undefined)[];
 }
 
 export interface ToolSurroundings {
@@ -518,10 +548,11 @@ export async function toolQuestionFacts(
   around: ToolSurroundings,
 ): Promise<QuestionFacts> {
   const { toolName, input } = question;
+  const reasons = inOneLine(question.reasons ?? []);
   const remoteRun = toolName === TOOLS.remote && field(input, "action") === "run";
   if (toolName === TOOLS.runCommand || toolName === TOOLS.startMission || remoteRun) {
     const elsewhere = remoteRun ? field(input, "machine") || "your other PC" : undefined;
-    return commandQuestionFacts(
+    const facts = await commandQuestionFacts(
       field(input, "command"),
       {
         title: question.title,
@@ -538,6 +569,7 @@ export async function toolQuestionFacts(
         ...(toolName === TOOLS.runCommand ? {} : { copiesKept: undefined }),
       },
     );
+    return { ...facts, reasons };
   }
   const { policy } = around;
   const home = policy.home ?? homedir();
@@ -560,7 +592,11 @@ export async function toolQuestionFacts(
         )
       : null;
   const [seen] = there?.picks.values() ?? [];
-  const text = wholeRequest(question);
+  const parts = wholeRequest(question);
+  const text =
+    toolName === TOOLS.writeFile
+      ? writtenOut(parts.join("\n\n")).trimEnd()
+      : writtenOut(parts.join("\n"));
   return {
     version: 1,
     title:
@@ -571,7 +607,7 @@ export async function toolQuestionFacts(
           : seen.kind === "file"
             ? `Replace ${quoted(basename(path))} with a new version?`
             : question.title,
-    herWords: null,
+    herWords: herWords(question.herWords),
     touches: {
       text:
         path !== null
@@ -592,7 +628,8 @@ export async function toolQuestionFacts(
       pcOnly: true,
       pcOnlyReason: QUESTION_WORDS.chatAtPc,
     }),
-    warnings: warningsFor(text, null),
+    warnings: textWarnings(parts),
+    reasons,
   };
 }
 
@@ -601,13 +638,13 @@ function oneLine(text: string): string {
   return line.length > 160 ? `${line.slice(0, 159)}…` : line;
 }
 
-/** Everything the call was given: the file's change, or each value by its name. */
-function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string {
+/** Everything the call was given: the file and its change, or each value by its name. */
+function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string[] {
   if (toolName === TOOLS.writeFile) {
     // A comparison that was cut short, or not made, is replaced by the whole new text.
     const whole =
       diff && !/^(?:… \(\d+ more lines|\(too long)/m.test(diff) ? diff : field(input, "content");
-    return writtenOut(`${detail}\n\n${whole}`).trimEnd();
+    return [detail, whole];
   }
   const values = typeof input === "object" && input !== null ? Object.entries(input) : [];
   const rest = values
@@ -616,7 +653,7 @@ function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string {
     )
     .map(([name, value]) => `${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
     .map(scrubCredentialTokens);
-  return writtenOut([detail, ...rest].filter((line) => line !== "").join("\n"));
+  return [detail, ...rest].filter((line) => line !== "");
 }
 
 async function toolUndo(
@@ -777,9 +814,12 @@ export function requestFacts(request: {
   toolName?: string;
   diff?: string | null;
   actionPreview?: ActionPreview;
+  /** What the app said on top of `note`, which is in the text itself. */
+  reasons?: readonly (string | null | undefined)[];
 }): QuestionFacts {
   const { title, detail, note, sensitive, actionPreview: preview } = request;
-  const text = writtenOut([detail, note, request.diff].filter(Boolean).join("\n\n"));
+  const parts = [detail, note ?? "", request.diff ?? ""].filter((part) => part !== "");
+  const text = writtenOut(parts.join("\n\n"));
   const egress = preview?.impactCard?.egressClass;
   const hosts = hostsIn(text);
   return {
@@ -799,7 +839,8 @@ export function requestFacts(request: {
         ? { kind: "none", label: QUESTION_WORDS.exactChange, text: "" }
         : { kind: "change", label: QUESTION_WORDS.exactChange, text },
     ...standing({ title, sensitive, pcOnly: true, pcOnlyReason: QUESTION_WORDS.chatAtPc }),
-    warnings: warningsFor(text, null),
+    warnings: textWarnings(parts),
+    reasons: inOneLine(request.reasons ?? []),
   };
 }
 
@@ -829,6 +870,9 @@ export function cardFacts(card: {
       ...(card.sensitive === undefined ? {} : { sensitive: card.sensitive }),
       ...(card.pcOnly === undefined ? {} : { pcOnly: card.pcOnly }),
     }),
-    warnings: warningsFor(card.command, null),
+    warnings: [
+      ...warningsFor(card.command, null),
+      ...(COMMAND_GAP.test(card.command.trim()) ? [LARGE_GAP] : []),
+    ],
   };
 }

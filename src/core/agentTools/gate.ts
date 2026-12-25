@@ -36,6 +36,7 @@ import {
   DEFAULT_SAFE_WINDOW_ALLOWLIST,
   isWindowAllowlisted,
   sanitizeVisualText,
+  SENSITIVE_REASON,
   type VisualCaptureTarget,
 } from "../riskRules.ts";
 import { verifyShellCommandPreExec } from "../runtimeTruth.ts";
@@ -74,6 +75,8 @@ import {
 } from "./constants.ts";
 import type { ToolHost } from "./types.ts";
 
+const WHOLE_SYSTEM = "It reaches beyond your files, to the whole system.";
+
 /** The plain facts beside a question. They only inform: failing to work them out stops nothing. */
 async function factsOf(
   host: ToolHost,
@@ -82,18 +85,28 @@ async function factsOf(
   summary: RequestSummary,
   verdict: Extract<Verdict, { decision: "ask" }>,
   preview: ActionPreview,
+  serviceHints: readonly string[],
 ): Promise<QuestionFacts> {
+  const { note, noteIsHers } = summary;
   const question = {
     title: summary.title,
     detail: String(summary.detail),
     diff: summary.diff ?? null,
     sensitive: verdict.sensitive,
     toolName,
+    reasons: [
+      preview.irreversible && preview.blastRadius === "system_wide" ? WHOLE_SYSTEM : null,
+      ...serviceHints,
+      // The new text of a file stands whole on the card, so only its size is said here.
+      noteIsHers ? null : toolName === TOOLS.writeFile ? note?.replace(/ It starts:\n[^]*$/, "") : note,
+      // The card says it by itself of everything private.
+      verdict.sensitive && verdict.reason === SENSITIVE_REASON ? null : verdict.reason,
+    ],
   };
   const policy = host.policy();
   const thinksHere = host.thinksHere?.();
   return toolQuestionFacts(
-    { ...question, input, preview },
+    { ...question, input, preview, herWords: noteIsHers ? note : null },
     {
       policy: host.exclusionPolicy ? { ...policy, exclusionPolicy: host.exclusionPolicy } : policy,
       ...(host.snapshotBeforeChange
@@ -107,7 +120,7 @@ async function factsOf(
       ...(thinksHere === undefined ? {} : { thinksHere }),
       boxed: host.microSandbox === true,
     },
-  ).catch(() => requestFacts({ ...question, note: summary.note, actionPreview: preview }));
+  ).catch(() => requestFacts({ ...question, note, actionPreview: preview }));
 }
 
 /**
@@ -568,10 +581,9 @@ export function gate<Input>(
         const previewNote = actionPreview.irreversible
           ? `[IRREVERSIBLE: ${actionPreview.actionType}, blastRadius=${actionPreview.blastRadius}] ${actionPreview.summary}`
           : null;
+        const serviceHints = carePreExec?.affectedServiceHints ?? [];
         const careHintsNote =
-          carePreExec && carePreExec.affectedServiceHints.length > 0
-            ? `[CARE SERVICE WARNING] ${carePreExec.affectedServiceHints.join(" ")}`
-            : null;
+          serviceHints.length > 0 ? `[CARE SERVICE WARNING] ${serviceHints.join(" ")}` : null;
         const question = {
           ...summary,
           note:
@@ -597,7 +609,19 @@ export function gate<Input>(
               toolName === TOOLS.lookAtScreen ||
               (toolName === TOOLS.clipboard && summary.title.startsWith("Let her read"))),
           // With nobody to ask, the question is never seen.
-          ...(host.nobodyToAsk ? {} : { facts: await factsOf(host, toolName, input, summary, verdict, actionPreview) }),
+          ...(host.nobodyToAsk
+            ? {}
+            : {
+                facts: await factsOf(
+                  host,
+                  toolName,
+                  input,
+                  summary,
+                  verdict,
+                  actionPreview,
+                  serviceHints,
+                ),
+              }),
         };
         const allowed = await host.ask(question);
         if (!allowed && !host.nobodyToAsk && host.wasSpokenOver?.(question)) {
