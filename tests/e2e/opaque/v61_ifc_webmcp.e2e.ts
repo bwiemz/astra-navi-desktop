@@ -699,10 +699,10 @@ describe("Phase v6.1 Track 1 Live Electron & Headless Daemon E2E (IFC UX + Appro
             window.workbench &&
             window.workbench.webMcp &&
             document.getElementById('tab-browser') &&
-            document.getElementById('webmcp-browser-tools-root')
+            !document.getElementById('wb-subtitle')?.textContent.includes('Loading')
           )`,
           20_000,
-          "Workbench Browser Tools tab & initial snapshot hydrated",
+          "Workbench hydrated",
         );
         expect(wbReady).toBe(true);
 

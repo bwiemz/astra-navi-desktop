@@ -491,7 +491,8 @@ describe("Phase v7.0 Track 2 Dual-Mode E2E: Settings SmartTurn v3 & Workbench To
             window.workbench &&
             window.workbench.toolCatalog &&
             document.getElementById('tab-tool-catalog') &&
-            document.getElementById('panel-tool-catalog')
+            document.getElementById('panel-tool-catalog') &&
+            !document.getElementById('wb-subtitle')?.textContent.includes('Loading')
           )`,
           20_000,
           "Workbench Tool Catalog & Search tab available",
