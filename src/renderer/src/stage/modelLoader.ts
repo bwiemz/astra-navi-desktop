@@ -1,6 +1,7 @@
 import { VertexBuffer } from "@babylonjs/core/Buffers/buffer";
 import { LoadAssetContainerAsync } from "@babylonjs/core/Loading/sceneLoader";
 import type { Material } from "@babylonjs/core/Materials/material";
+import type { BaseTexture } from "@babylonjs/core/Materials/Textures/baseTexture";
 import { Matrix, Quaternion, Vector3 } from "@babylonjs/core/Maths/math.vector";
 import type { Mesh } from "@babylonjs/core/Meshes/mesh";
 import { TransformNode } from "@babylonjs/core/Meshes/transformNode";
@@ -34,7 +35,7 @@ import { loadVrmIntoScene, type LoadedVrmRig } from "../vrmLoader.ts";
 import type { VrmaStageBridge } from "../vrmaStageBridge.ts";
 import { TALK_MORPHS, VRM_VISEME_CANDIDATES } from "./expressions.ts";
 import { shareOneMorphShader } from "./morphShader.ts";
-import { shrinkTextures } from "./smallTextures.ts";
+import { sizeTextures } from "./smallTextures.ts";
 import type {
   ReachAccess,
   Rig,
@@ -433,6 +434,7 @@ export async function loadMmdRigFromUrl(params: {
   rig: Rig;
   mmdMeshes: Mesh[];
   mmdMaterials: Material[];
+  pictures: readonly BaseTexture[];
   boneCount: number;
   morphNames: ReadonlySet<string>;
 } | null> {
@@ -453,7 +455,7 @@ export async function loadMmdRigFromUrl(params: {
     : true;
   const [mmdRuntime] = await Promise.all([
     physics.ensureMmdRuntime(modelNeedsPhysics, isDisposed, shouldPausePhysics),
-    params.isLowPower() ? shrinkTextures(container.textures) : null,
+    sizeTextures(container.textures, params.isLowPower),
   ]);
   if (isSuperseded()) {
     container.dispose();
@@ -587,6 +589,7 @@ export async function loadMmdRigFromUrl(params: {
     rig,
     mmdMeshes,
     mmdMaterials,
+    pictures: container.textures,
     boneCount: model.runtimeBones.length,
     morphNames,
   };
@@ -777,7 +780,7 @@ export interface StageAvatarLoadCallbacks {
   getLoadToken: () => number;
   isDisposed: () => boolean;
   shouldPausePhysics: () => boolean;
-  /** The low-power mode is on: her pictures are loaded smaller. */
+  /** The low-power mode is on: her pictures are smaller. */
   isLowPower: () => boolean;
   mountVrmRig: (vrmRig: LoadedVrmRig) => void;
   mountGlbFallbackRig: (glbRig: LoadedGlbFallbackRig) => void;
@@ -785,6 +788,7 @@ export interface StageAvatarLoadCallbacks {
     rig: Rig;
     mmdMeshes: Mesh[];
     mmdMaterials: Material[];
+    pictures: readonly BaseTexture[];
     boneCount: number;
     morphNames: ReadonlySet<string>;
   }) => void;

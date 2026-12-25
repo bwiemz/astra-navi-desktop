@@ -7,6 +7,7 @@ import { FreeCamera } from "@babylonjs/core/Cameras/freeCamera";
 import type { AbstractEngine } from "@babylonjs/core/Engines/abstractEngine";
 import { DirectionalLight } from "@babylonjs/core/Lights/directionalLight";
 import { HemisphericLight } from "@babylonjs/core/Lights/hemisphericLight";
+import type { BaseTexture } from "@babylonjs/core/Materials/Textures/baseTexture";
 import { Color3, Color4 } from "@babylonjs/core/Maths/math.color";
 import { Vector3 } from "@babylonjs/core/Maths/math.vector";
 import type { TransformNode } from "@babylonjs/core/Meshes/transformNode";
@@ -179,6 +180,7 @@ import {
   type StageAvatarLoadCallbacks,
 } from "./stage/modelLoader.ts";
 import { StageNeuralOculesicsController } from "./stage/neuralAndOculesics.ts";
+import { sizeTextures } from "./stage/smallTextures.ts";
 import { buildStageDebugSnapshotInfo, StageTelemetryStore } from "./stage/telemetry.ts";
 import type {
   PmxExpressionKind,
@@ -347,6 +349,8 @@ export class Stage {
   private framesDrawn = 0;
   private countedSince = 0;
   private lowPower = false;
+  /** The pictures on her. */
+  private pictures: readonly BaseTexture[] = [];
   private solidBackdrop = false;
   private focusCompanySaved: { idlePreset: IdleLoopPreset; fpsCap: StageFpsCap } | null = null;
   private readonly fpsLimiter = new StrictFrameRateLimiter({ cap: 60 });
@@ -583,6 +587,8 @@ export class Stage {
         this.mmdAnimeShader.setRimLightScale(this.framing.rimLight);
         this.mmdAnimeShader.setSuppressedByHologram(this.cortanaHologram.isEnabled());
         this.cortanaHologram.attachToMaterials(loaded.mmdMaterials);
+        this.pictures = loaded.pictures;
+        this.syncPictureSizes();
         this.syncPhysicsPauseState();
         console.info(
           `Model loaded: ${loaded.boneCount} bones, ${loaded.morphNames.size} morphs, physics ${this.physics.hasPhysics ? "on" : "off"}.`,
@@ -1094,7 +1100,11 @@ export class Stage {
     this.lowPower = on;
     this.fpsLimiter.setLowPower(on);
     this.syncHardwareScalingLevel(false);
+    this.syncPictureSizes();
     this.stir();
+  }
+  private syncPictureSizes(): void {
+    void sizeTextures(this.pictures, () => this.lowPower);
   }
   setFullFrameRate(on: boolean): void {
     const pacing = on === true ? "average" : "strict";
@@ -1702,6 +1712,7 @@ export class Stage {
     this.loadToken += 1;
     const rig = this.rig;
     this.rig = null;
+    this.pictures = [];
     this.yield2d.setCanvasVisibilityForMode(this.gpuYieldedTo2D);
     if (!rig) return;
     if (rig.kind === "mmd" && rig.mmdModel) {
