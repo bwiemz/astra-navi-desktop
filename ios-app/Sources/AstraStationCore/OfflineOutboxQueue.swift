@@ -283,6 +283,8 @@ public actor OfflineOutboxQueue {
     public struct FlushResult: Equatable, Sendable {
         public var sent: Int = 0
         public var refused: [Refusal] = []
+        /// The items that were delivered.
+        var sentIds: Set<UUID> = []
         /// What the station said when it turned this device away (not signed in, no account,
         /// no longer paired): everything is still queued, and this is what to do about it.
         public var heldBack: String?
@@ -425,6 +427,7 @@ public actor OfflineOutboxQueue {
                 case .sent:
                     remove(id: item.id)
                     result.sent += 1
+                    result.sentIds.insert(item.id)
                 case .later:
                     if http.statusCode == 401 || need != nil {
                         result.heldBack = Self.refusalReason(from: data, status: http.statusCode)
@@ -441,6 +444,36 @@ public actor OfflineOutboxQueue {
             }
         }
         return result
+    }
+
+    /// What became of one message. The queue may have sent, refused or held back others with it.
+    public enum Fate: Equatable, Sendable {
+        case sent
+        /// It is in the queue still.
+        case waits
+        /// The station refused it for good; the flush says why.
+        case refused
+        /// Neither sent nor kept: the pairing it was meant for is over.
+        case dropped
+    }
+
+    /// Keeps words for the PC they were said to, sends what waits when `sending`, and tells what
+    /// became of these words. For a place like Siri, where that answer is all the person gets.
+    /// Nil when there are no words.
+    public func tell(
+        _ words: String,
+        sending: Bool = true,
+        for station: PairedStation,
+        transport: StationTransport = .pinned
+    ) async -> (fate: Fate, flushed: FlushResult)? {
+        guard !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard let item = await enqueue(words, for: station) else { return (.dropped, FlushResult()) }
+        let flushed = sending ? await flush(using: station, transport: transport) : FlushResult()
+        if flushed.sentIds.contains(item.id) { return (.sent, flushed) }
+        if flushed.refused.contains(where: { $0.item.id == item.id }) { return (.refused, flushed) }
+        // The pairing ends a moment before the queue is emptied for it.
+        let lasts = await station.isCurrent
+        return (lasts && items.contains(where: { $0.id == item.id }) ? .waits : .dropped, flushed)
     }
 
     public static func isPrivateLanURL(_ url: URL) -> Bool {

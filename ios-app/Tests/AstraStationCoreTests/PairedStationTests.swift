@@ -197,6 +197,61 @@ final class PairedStationTests: XCTestCase {
         XCTAssertTrue(nextStart.isEmpty)
     }
 
+    func testItIsToldWhatBecameOfTheseWordsAndNotOfOthers() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let first = await setup.store.paired
+        let accepted = StationStub.Answer.http(status: 202, body: Data("{\"ok\":true}".utf8))
+        let tooLong = StationStub.Answer.http(status: 400, body: Data("{\"error\":\"Too long.\"}".utf8))
+
+        let nothing = await queue.tell("  ", for: first, transport: .stubbed())
+        XCTAssertNil(nothing)
+
+        StationStub.play([.failure(.timedOut)])
+        let kept = await queue.tell("One.", for: first, transport: .stubbed())
+        XCTAssertEqual(kept?.fate, .waits)
+        let note = await queue.tell("Two.", sending: false, for: first, transport: .stubbed())
+        XCTAssertEqual(note?.fate, .waits)
+        XCTAssertEqual(StationStub.requests().count, 1)
+
+        // An older one gets through and this one does not, and the other way round.
+        StationStub.play([accepted, accepted, .failure(.timedOut)])
+        let behind = await queue.tell("Three.", for: first, transport: .stubbed())
+        XCTAssertEqual(behind?.fate, .waits)
+        XCTAssertEqual(behind?.flushed.sent, 2)
+        StationStub.play([tooLong, accepted])
+        let sent = await queue.tell("Four.", for: first, transport: .stubbed())
+        XCTAssertEqual(sent?.fate, .sent)
+        XCTAssertEqual(sent?.flushed.refused.map(\.item.text), ["Three."])
+        StationStub.play([tooLong])
+        let refused = await queue.tell("Five.", for: first, transport: .stubbed())
+        XCTAssertEqual(refused?.fate, .refused)
+        let left = await queue.list()
+        XCTAssertTrue(left.isEmpty)
+    }
+
+    func testWordsForAPairingThatEndsMeanwhileAreNotCalledKept() async throws {
+        for isEmptiedAtOnce in [true, false] {
+            let whileWaiting = Happening()
+            let setup = try await Setup(backoff: Backoff(delays: [0.5], sleep: { _ in await whileWaiting.happen() }))
+            let queue = OfflineOutboxQueue(fileURL: newFile())
+            let first = await setup.store.paired
+            // Its answer asks for a newer sign-in, and in that wait the phone gets another PC.
+            await whileWaiting.set {
+                await setup.pairSecond()
+                if isEmptiedAtOnce { await queue.removeAll() }
+            }
+            StationStub.play([.http(status: 401, body: Data("{\"error\":\"Sign in.\",\"need\":\"sign-in\"}".utf8))])
+            let told = await queue.tell("For the first PC.", for: first, transport: .stubbed())
+            XCTAssertEqual(StationStub.requests().count, 1)
+            XCTAssertEqual(told?.fate, .dropped)
+
+            // Said when it was over already.
+            let late = await queue.tell("For the first PC.", sending: false, for: first, transport: .stubbed())
+            XCTAssertEqual(late?.fate, .dropped)
+        }
+    }
+
     func testAQueueOfAnEarlierBuildIsStillRead() async throws {
         let file = newFile()
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)

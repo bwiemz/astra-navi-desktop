@@ -359,7 +359,7 @@ describe("the iPhone and iPad app", () => {
         );
         expect(source, file).not.toMatch(/fallbackOutbox: (?!nil)/);
         for (const [call] of source.matchAll(
-          /await (?:\w+|OfflineOutboxQueue\.shared)\.enqueue\w*\([^\n]*/g,
+          /await (?:\w+|OfflineOutboxQueue\.shared)\.(?:enqueue\w*|tell)\([^\n]*/g,
         )) {
           expect(call, file).toContain("for: station)");
           kept += 1;
@@ -505,6 +505,26 @@ describe("the iPhone and iPad app", () => {
       expect(promises.length).toBeGreaterThan(0);
       for (const promise of promises) expect(promise).toMatch(/you are signed in/);
     }
+  });
+
+  it("has Siri say what became of the words, and only on an unlocked phone", async () => {
+    const intents = await app("AstraAppIntents.swift");
+    const intent = (name: string): string =>
+      new RegExp(`struct ${name}[\\s\\S]*?\\n\\}\\n`).exec(intents)?.[0] ?? "";
+    const [ask, note] = [intent("AskAstraIntent"), intent("QuickVoiceNoteIntent")];
+    for (const source of [ask, note]) {
+      expect(source).toMatch(/OfflineOutboxQueue\.shared\.tell\(/);
+      expect(source).not.toContain(".enqueue(");
+      // The queue's file and the Keychain are closed while the phone is locked.
+      expect(source).toContain(
+        "static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }",
+      );
+    }
+    expect(ask).toMatch(/case \.sent:\s*said\.append\("Sent to Astra\."\)/);
+    expect(ask).toMatch(/case \.waits where flushed\.heldBack == nil:\s*said\.append\("Kept on this phone\./);
+    expect(ask).toMatch(/case \.dropped:\s*said\.append\(AstraIntentStationConfig\.droppedWords\)/);
+    expect(note).toMatch(/guard told\?\.fate == \.waits else \{\s*return[^\n]*droppedWords/);
+    expect(intents).toMatch(/droppedWords = "[^"]*neither sent nor kept\."/);
   });
 
   it("covers what it shows in the app switcher and locks again after a while", async () => {
