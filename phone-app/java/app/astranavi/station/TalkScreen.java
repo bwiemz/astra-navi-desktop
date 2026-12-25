@@ -15,6 +15,8 @@ import android.widget.TextView;
 import app.astranavi.station.llm.OnDeviceLlmEngine;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.EnumSet;
+import java.util.Set;
 import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
 
@@ -33,15 +35,24 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         SENDING,
         THINKING,
         REPLIED,
+        /** The live connection is being made. */
+        LIVE_OPENING,
         LIVE_LISTENING,
+        /** What was said is with the PC, and she has not begun to answer. */
+        LIVE_WAITING,
         LIVE_SPEAKING,
         LIVE_DONE
     }
 
+    /** All of them can be ended by hand, however long the PC takes. */
+    private static final Set<State> LIVE =
+            EnumSet.range(State.LIVE_OPENING, State.LIVE_DONE);
+    private static final Set<State> BUSY =
+            EnumSet.of(State.SENDING, State.THINKING, State.LIVE_OPENING, State.LIVE_WAITING);
+
     private final MainActivity activity;
     private State state = State.READY;
     private boolean live;
-    private boolean typing;
     /** What is said under the state: her words, or what went wrong. */
     private String words = "";
     private String prefill;
@@ -53,32 +64,46 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
     private ImageButton button;
     private Button end;
     private Ui.Field written;
+    private Ui.Fold writing;
     private Button sendWritten;
 
     TalkScreen(MainActivity activity, String prefill) {
         this.activity = activity;
         // Only ever put into the field: words from outside are never sent without a tap.
         this.prefill = prefill == null ? "" : prefill.trim();
-        this.typing = !this.prefill.isEmpty();
+    }
+
+    /** More words from outside while this is open: they go behind what is written already. */
+    void add(String more) {
+        if (Ui.putBehind(written.input, more)) writing.open(true);
     }
 
     @Override
     public View draw() {
         Configuration now = activity.getResources().getConfiguration();
-        boolean low = now.screenHeightDp < 520;
+        boolean low = now.screenHeightDp < 600;
         LinearLayout page = Ui.column(activity);
-        page.setGravity(Gravity.CENTER_HORIZONTAL);
+        // On its side the phone has no height for her face and the words under it.
+        boolean beside = now.screenHeightDp < 420;
+        int middle = beside ? Gravity.START : Gravity.CENTER_HORIZONTAL;
+        LinearLayout top = Ui.column(activity);
+        top.setOrientation(beside ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        top.setGravity(beside ? Gravity.CENTER_VERTICAL : Gravity.CENTER_HORIZONTAL);
         face = new Portrait(activity);
         int size = Ui.dp(activity, low ? 88 : 168);
         LinearLayout.LayoutParams facePlace = new LinearLayout.LayoutParams(size, size);
         facePlace.topMargin = Ui.dp(activity, low ? 0 : 20);
-        page.addView(face, facePlace);
+        facePlace.setMarginEnd(Ui.dp(activity, beside ? 20 : 0));
+        top.addView(face, facePlace);
+        LinearLayout says = Ui.column(activity);
         stateLine = Ui.live(Ui.title(activity, ""));
-        stateLine.setGravity(Gravity.CENTER_HORIZONTAL);
-        Ui.add(page, stateLine, 16f);
+        stateLine.setGravity(middle);
+        Ui.add(says, stateLine, beside ? 0f : 16f);
         wordsLine = Ui.live(Ui.body(activity, ""));
-        wordsLine.setGravity(Gravity.CENTER_HORIZONTAL);
-        Ui.add(page, wordsLine, 8f);
+        wordsLine.setGravity(middle);
+        Ui.add(says, wordsLine, 8f);
+        top.addView(says, Ui.wide());
+        page.addView(top, Ui.wide());
 
         written =
                 new Ui.Field(
@@ -90,7 +115,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                                 | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         written.input.setMaxLines(4);
-        if (!prefill.isEmpty()) written.input.setText(prefill);
+        boolean typing = Ui.putBehind(written.input, prefill);
         prefill = "";
         LinearLayout inside = Ui.column(activity);
         inside.setPadding(Ui.dp(activity, 4), 0, Ui.dp(activity, 4), Ui.dp(activity, 8));
@@ -98,7 +123,8 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         sendWritten =
                 Ui.button(activity, R.string.ptt_send_button, Ui.Level.QUIET, view -> sendWritten());
         Ui.add(inside, sendWritten, 8f);
-        Ui.add(page, Ui.fold(activity, R.string.talk_type_instead, inside, typing), 16f);
+        writing = Ui.fold(activity, R.string.talk_type_instead, inside, typing);
+        Ui.add(page, writing, 16f);
         LinearLayout how = Ui.rows(activity);
         how.addView(
                 Ui.switchRow(
@@ -148,8 +174,10 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         button.setOnTouchListener(this::touched);
         LinearLayout.LayoutParams place =
                 new LinearLayout.LayoutParams(Ui.dp(activity, size), Ui.dp(activity, size));
-        place.topMargin = Ui.dp(activity, 12);
-        foot.addView(button, place);
+        LinearLayout act = Ui.column(activity);
+        act.setOrientation(low ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        act.setGravity(Gravity.CENTER);
+        act.addView(button, place);
         end =
                 Ui.button(
                         activity,
@@ -159,16 +187,19 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                             activity.stopOpusVoiceStream();
                             to(State.READY, "");
                         });
-        foot.addView(
+        act.addView(
                 end,
                 new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        Ui.add(foot, act, 12f);
         return foot;
     }
 
     // ------------------------------------------------------------------------- what is shown
 
     private void to(State next, String said) {
+        // The recorder belongs to LISTENING alone: whatever comes next turns it off.
+        if (state == State.LISTENING && next != State.LISTENING) activity.cancelVoiceNow();
         state = next;
         words = said == null ? "" : said;
         if (activity.screens.top() == this && button != null) paint();
@@ -186,12 +217,18 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 below = R.string.ptt_stop_voice_button;
                 break;
             case SENDING:
+            case LIVE_OPENING:
                 line = R.string.ptt_state_sending;
                 mood = Portrait.Mood.THINKING;
                 below = 0;
                 break;
             case THINKING:
                 line = R.string.ptt_state_offline_fallback;
+                mood = Portrait.Mood.THINKING;
+                below = 0;
+                break;
+            case LIVE_WAITING:
+                line = R.string.status_thinking;
                 mood = Portrait.Mood.THINKING;
                 below = 0;
                 break;
@@ -217,7 +254,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         face.show(mood);
         wordsLine.setText(words);
         wordsLine.setVisibility(words.isEmpty() ? View.GONE : View.VISIBLE);
-        boolean busy = state == State.SENDING || state == State.THINKING;
+        boolean busy = BUSY.contains(state);
         boolean stop =
                 state == State.LISTENING
                         || state == State.LIVE_LISTENING
@@ -235,12 +272,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 busy ? R.color.quietest : R.color.on_sky);
         button.setEnabled(!busy);
         sendWritten.setEnabled(!busy);
-        end.setVisibility(
-                state == State.LIVE_LISTENING
-                                || state == State.LIVE_SPEAKING
-                                || state == State.LIVE_DONE
-                        ? View.VISIBLE
-                        : View.GONE);
+        end.setVisibility(LIVE.contains(state) ? View.VISIBLE : View.GONE);
     }
 
     // --------------------------------------------------------------------------- the button
@@ -316,7 +348,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         if (existing != null && existing.isActive()) {
             if (existing.isCapturing()) {
                 // The microphone goes off, and the connection stays open for what she answers.
-                to(State.SENDING, "");
+                to(State.LIVE_WAITING, "");
                 run(
                         () -> {
                             existing.stopMicrophoneCapture();
@@ -334,8 +366,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             to(State.READY, activity.getString(R.string.ptt_no_microphone));
             return;
         }
-        activity.stopOpusVoiceStream();
-        to(State.SENDING, "");
+        to(State.LIVE_OPENING, "");
         OpusStreamCoordinator.startStream(activity, this);
     }
 
@@ -393,18 +424,20 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
 
     private void sendWritten() {
         String text = written.value();
-        if (text.isEmpty() || state == State.SENDING || state == State.THINKING) return;
+        if (text.isEmpty() || BUSY.contains(state)) return;
+        activity.stopOpusVoiceStream();
         written.input.setText("");
-        typing = true;
         to(State.SENDING, "");
         Log.i(TAG, "PTT state=sending source=native promptLen=" + text.length());
         run(() -> askInWriting(text), "astra-native-ptt-text");
     }
 
+    /** Words that cannot be answered now are not lost: they wait on this phone and go out later. */
     private void askInWriting(String text) {
         Reply reply;
         try {
-            reply = post(new JSONObject().put("text", text).put("waitForReplyMs", 8_000), 8_000);
+            // The PC takes up to eight seconds, and then says itself that the answer comes later.
+            reply = post(new JSONObject().put("text", text).put("waitForReplyMs", 8_000), 10_000);
         } catch (Exception err) {
             reply = Reply.failed(err.getClass().getSimpleName());
         }
@@ -413,19 +446,14 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             return;
         }
         if (activity.address() != null && reply.needsSignIn && isThere()) {
-            show(State.READY, activity.getString(R.string.ptt_sign_in));
+            // Her page takes what waits here with it as soon as the person has signed in.
+            activity.enqueueNativeOutbox(text);
+            show(State.READY, activity.getString(R.string.ptt_sign_in_written));
             return;
         }
         markAway(reply.reason);
         if (OnDeviceLlmEngine.findModelFile(activity) == null) {
-            activity.root.post(
-                    () -> {
-                        if (!activity.alive()) return;
-                        // What was written still goes to the PC, later, and can be taken back there.
-                        activity.enqueueNativeOutbox(text);
-                        to(State.READY, "");
-                        if (activity.screens.top() == this) activity.showOfflineChat(null);
-                    });
+            leaveForPc(text);
             return;
         }
         show(State.THINKING, activity.getString(R.string.offline_chat_thinking));
@@ -455,13 +483,26 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                         + (good ? res.reply.length() : 0)
                         + " queued="
                         + queued);
+        if (!good) {
+            leaveForPc(text);
+            return;
+        }
         activity.root.post(
                 () -> {
                     if (!activity.alive()) return;
-                    to(
-                            good ? State.REPLIED : State.READY,
-                            good ? res.reply : activity.getString(R.string.offline_failed));
-                    if (good) activity.pttSpeechHelper.speakIfAllowed(activity, res.reply);
+                    to(State.REPLIED, res.reply);
+                    activity.pttSpeechHelper.speakIfAllowed(activity, res.reply);
+                });
+    }
+
+    /** Keeps the words for the PC and opens the screen that shows them and can take them back. */
+    private void leaveForPc(String text) {
+        activity.enqueueNativeOutbox(text);
+        activity.root.post(
+                () -> {
+                    if (!activity.alive()) return;
+                    to(State.READY, "");
+                    if (activity.screens.top() == this) activity.showOfflineChat(null);
                 });
     }
 
@@ -510,9 +551,8 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                         activity.pttSpeechHelper.speakIfAllowed(activity, heard.reply);
                         return;
                     }
-                    typing = true;
                     to(State.READY, activity.getString(R.string.ptt_voice_lost));
-                    if (activity.screens.top() == this) activity.screens.redraw();
+                    writing.open(true);
                 });
     }
 

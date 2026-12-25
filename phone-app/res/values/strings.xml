@@ -124,6 +124,7 @@
     <string name="ptt_no_microphone">Astra needs the microphone to hear you. You can allow it in the phone’s settings.</string>
     <string name="ptt_too_short">That was very short. Hold the button while you speak.</string>
     <string name="ptt_sign_in">Open her page and sign in once, then talk to her here.</string>
+    <string name="ptt_sign_in_written">Open her page and sign in once. What you wrote goes to her then.</string>
     <string name="ptt_not_paired">Pair this phone with your PC first.</string>
     <string name="ptt_unreachable">Your PC does not answer.</string>
     <string name="ptt_heard_you">I heard you. The answer comes on your PC.</string>

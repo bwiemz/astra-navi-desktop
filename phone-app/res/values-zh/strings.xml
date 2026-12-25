@@ -124,6 +124,7 @@
     <string name="ptt_no_microphone">Astra 需要麦克风才能听到你。可在手机设置中允许。</string>
     <string name="ptt_too_short">太短了。说话时请按住按钮。</string>
     <string name="ptt_sign_in">请先打开她的页面登录一次，然后就能在这里说话。</string>
+    <string name="ptt_sign_in_written">请打开她的页面登录一次，你写的内容会在那时发给她。</string>
     <string name="ptt_not_paired">请先将手机与电脑配对。</string>
     <string name="ptt_unreachable">电脑没有回应。</string>
     <string name="ptt_heard_you">我听到了，回答会出现在电脑上。</string>

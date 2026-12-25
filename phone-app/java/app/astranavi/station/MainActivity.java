@@ -2689,13 +2689,17 @@ public final class MainActivity extends Activity {
     }
 
     /** A chat with the small model on this phone, or a place to leave messages for the PC. */
-    void showOfflineChat(final String autoPrompt) {
+    void showOfflineChat(String words) {
         CompanionStateStore.refreshOfflineCache(this);
-        open(new OfflineChatScreen(this, autoPrompt));
+        ScreenStack.Screen top = screens.top();
+        if (top instanceof OfflineChatScreen) ((OfflineChatScreen) top).add(words);
+        else open(new OfflineChatScreen(this, words));
     }
 
-    void showNativePtt(final String prefillPrompt) {
-        open(new TalkScreen(this, prefillPrompt));
+    void showNativePtt(String words) {
+        ScreenStack.Screen top = screens.top();
+        if (top instanceof TalkScreen) ((TalkScreen) top).add(words);
+        else open(new TalkScreen(this, words));
     }
 
     void showCompanionSettings() {

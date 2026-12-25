@@ -124,6 +124,7 @@
     <string name="ptt_no_microphone">声を聞くにはマイクの許可が必要です。スマートフォンの設定で許可できます。</string>
     <string name="ptt_too_short">短すぎました。話している間、ボタンを押し続けてください。</string>
     <string name="ptt_sign_in">Astra のページで一度サインインすると、ここで話せます。</string>
+    <string name="ptt_sign_in_written">Astra のページで一度サインインしてください。書いた内容はそのときに届きます。</string>
     <string name="ptt_not_paired">先に PC とペア設定をしてください。</string>
     <string name="ptt_unreachable">PC から応答がありません。</string>
     <string name="ptt_heard_you">聞こえました。返事は PC に届きます。</string>

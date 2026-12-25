@@ -17,6 +17,7 @@ import android.graphics.drawable.StateListDrawable;
 import android.graphics.text.LineBreakConfig;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Parcelable;
 import android.text.InputType;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
@@ -511,6 +512,16 @@ final class Ui {
         }
     }
 
+    /** Adds words from outside to what stands in a field already. False when there was nothing to add. */
+    static boolean putBehind(EditText field, String more) {
+        String extra = more == null ? "" : more.trim();
+        String now = field.getText().toString();
+        if (extra.isEmpty() || now.contains(extra)) return false;
+        field.setText(now.trim().isEmpty() ? extra : now + "\n" + extra);
+        field.setSelection(field.length());
+        return true;
+    }
+
     private static Drawable fieldGround(Context ctx, boolean wrong) {
         StateListDrawable ground = new StateListDrawable();
         ground.addState(
@@ -676,37 +687,67 @@ final class Ui {
     }
 
     /** A line that opens and closes what is under it: for what most people never need. */
-    static LinearLayout fold(Context ctx, int title, View inside, boolean open) {
-        LinearLayout whole = column(ctx);
-        LinearLayout head = new LinearLayout(ctx);
-        head.setGravity(Gravity.CENTER_VERTICAL);
-        head.setMinimumHeight(dp(ctx, 48));
-        head.setPadding(dp(ctx, 4), dp(ctx, 8), dp(ctx, 4), dp(ctx, 8));
-        head.setBackground(pressed(ctx, null, 12f));
-        TextView name = text(ctx, ctx.getString(title), 14f, 600, R.color.sky_text, 1.35f);
-        head.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        ImageView arrow = icon(ctx, R.drawable.ic_down, R.color.sky_text);
-        head.addView(arrow, square(ctx, 20f, 8f, 0f));
-        whole.addView(head, wide());
-        whole.addView(inside, wide());
-        Runnable show =
-                () -> {
-                    boolean now = inside.getVisibility() == View.VISIBLE;
-                    arrow.setRotation(now ? 180f : 0f);
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        head.setStateDescription(
-                                ctx.getString(now ? R.string.state_open : R.string.state_closed));
-                    }
-                };
-        inside.setVisibility(open ? View.VISIBLE : View.GONE);
-        show.run();
-        head.setOnClickListener(
-                view -> {
-                    inside.setVisibility(inside.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
-                    show.run();
-                });
-        head.setAccessibilityDelegate(new Role(Button.class.getName(), null));
-        return whole;
+    static Fold fold(Context ctx, int title, View inside, boolean open) {
+        return new Fold(ctx, title, inside, open);
+    }
+
+    static final class Fold extends LinearLayout {
+        private static final String OPEN = "open";
+
+        private final View inside;
+        private final View head;
+        private final ImageView arrow;
+
+        private Fold(Context ctx, int title, View inside, boolean open) {
+            super(ctx);
+            this.inside = inside;
+            setOrientation(VERTICAL);
+            // Android keeps the state only of views with an id; of each title a screen has one.
+            setId(title);
+            LinearLayout line = new LinearLayout(ctx);
+            line.setGravity(Gravity.CENTER_VERTICAL);
+            line.setMinimumHeight(dp(ctx, 48));
+            line.setPadding(dp(ctx, 4), dp(ctx, 8), dp(ctx, 4), dp(ctx, 8));
+            line.setBackground(pressed(ctx, null, 12f));
+            TextView name = text(ctx, ctx.getString(title), 14f, 600, R.color.sky_text, 1.35f);
+            line.addView(name, new LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f));
+            arrow = icon(ctx, R.drawable.ic_down, R.color.sky_text);
+            line.addView(arrow, square(ctx, 20f, 8f, 0f));
+            line.setOnClickListener(view -> open(!isOpen()));
+            line.setAccessibilityDelegate(new Role(Button.class.getName(), null));
+            head = line;
+            addView(line, wide());
+            addView(inside, wide());
+            open(open);
+        }
+
+        private boolean isOpen() {
+            return inside.getVisibility() == VISIBLE;
+        }
+
+        void open(boolean open) {
+            inside.setVisibility(open ? VISIBLE : GONE);
+            arrow.setRotation(open ? 180f : 0f);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                head.setStateDescription(
+                        getContext().getString(open ? R.string.state_open : R.string.state_closed));
+            }
+        }
+
+        /** What is open stays open when the screen is drawn again, with what is being typed in it. */
+        @Override
+        protected Parcelable onSaveInstanceState() {
+            super.onSaveInstanceState();
+            Bundle state = new Bundle();
+            state.putBoolean(OPEN, isOpen());
+            return state;
+        }
+
+        @Override
+        protected void onRestoreInstanceState(Parcelable state) {
+            super.onRestoreInstanceState(BaseSavedState.EMPTY_STATE);
+            if (state instanceof Bundle) open(((Bundle) state).getBoolean(OPEN));
+        }
     }
 
     // ------------------------------------------------------------------------------ screens
