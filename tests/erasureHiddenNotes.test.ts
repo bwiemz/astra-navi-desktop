@@ -6,7 +6,11 @@ import { CompanionStateStore } from "../src/core/companionState.ts";
 import { ownCharsIn, ownerWordsIn, withoutNotesHolding } from "../src/core/erasureHiddenNotes.ts";
 import { eraseFromConversation, journalTurnHolds } from "../src/core/erasureLiveSurfaces.ts";
 import { buildInterruptionRecord } from "../src/core/interruptionRecord.ts";
-import { compileErasureTokenMatcher, keptTextHolds } from "../src/core/memory/policy.ts";
+import {
+  compileErasureTokenMatcher,
+  keptTextHolds,
+  matchesWholeTerm,
+} from "../src/core/memory/policy.ts";
 import { SavedTaskJournal } from "../src/core/savedTaskJournal.ts";
 
 const CLOCK = "[ship's clock] Tuesday 24 December 2026, 09:05 (morning)";
@@ -250,6 +254,7 @@ describe("the name of a tool in a saved exchange", () => {
     ["workflow:friday-letter-marten", "Marten"],
     ["workflow:letter-to-marten-holt", NAME],
     ["workflow:letter-to-g-nther", "Günther"],
+    ["workflow:letter-to-gu-nther", "Günther"],
     ["skill:call-anna", "Anna"],
     ["mcp:marten-holt.search", "Holt"],
     ["mcp:marten_holt.search", NAME],
@@ -276,6 +281,64 @@ describe("the name of a tool in a saved exchange", () => {
     );
     expect(holds("mcp:crm.list", NAME, { result: { [NAME]: "diabetic" } })).toBe(true);
     expect(holds("mcp:crm.list", "volume", { result: { volume: 11 } })).toBe(false);
+  });
+
+  it("finds a name that is a key in what the call was given or gave back", () => {
+    for (const given of [
+      { people: { Marten: 12, Anna: 3 } },
+      { people: { marten: 12 } },
+      { groups: [{ members: { Marten: true } }] },
+      { Marten: 12 },
+    ]) {
+      expect(holds("mcp:ledger.balances", "Marten", { params: given })).toBe(true);
+      expect(holds("mcp:ledger.balances", "Marten", { result: given })).toBe(true);
+      expect(holds("mcp:ledger.balances", "Martha", { params: given })).toBe(false);
+    }
+  });
+
+  it("does not take the name of a parameter for one, however the call was written", () => {
+    const search = {
+      name: "find_notes",
+      description: "Finds notes. A page may hold more than max of them.",
+      params: { page: 2, max: 5, text: "eggs" },
+      rawCall: ['find_notes{"page": 2, "max": 5, "text": "eggs"}'],
+    };
+    for (const name of ["Page", "Max", "May", "find_notes"]) {
+      expect(holds(search.name, name, search)).toBe(false);
+    }
+    expect(holds(search.name, "eggs", search)).toBe(true);
+    // What a server that he set up says of its own tool can name whom he set it up for.
+    expect(holds("mcp:crm.search", NAME, { description: `Searches the notes of ${NAME}` })).toBe(
+      true,
+    );
+  });
+});
+
+describe("a name with an accent, which can be written as one character or two", () => {
+  const [one, two] = ["Günther", "Gu\u0308nther"];
+  it("is found either way", () => {
+    for (const [said, term] of [
+      [one, two],
+      [two, one],
+      [two, two],
+      ["G\u00DCNTHER", two],
+      ["\u0130brahim", "\u0130brahim"],
+      ["か\u3099く", "がく"],
+    ] as const) {
+      expect(matchesWholeTerm(`Call ${said} tomorrow`, term)).toBe(true);
+      expect(erase(exchange(`Call ${said} tomorrow`), term)).toMatchObject({ said: [], count: 1 });
+    }
+  });
+
+  it("is still another name than one without it, or a part of one", () => {
+    for (const [said, term] of [
+      ["Gunther", one],
+      [two, "Gunther"],
+      [two, "nther"],
+      [`${two}sson`, one],
+    ] as const) {
+      expect(matchesWholeTerm(`Call ${said} tomorrow`, term)).toBe(false);
+    }
   });
 });
 

@@ -457,10 +457,23 @@ function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** A term as whole words. Its own words may stand on two lines, or have two spaces between them. */
+/**
+ * How a term and what is searched for it are both written: in lower case, and with an accented
+ * letter as one character ("ü" can also be a "u" and a mark after it, as a file name on a Mac has it).
+ */
+function folded(text: string): string {
+  return text.toLowerCase().normalize("NFC");
+}
+
+/**
+ * A term as whole words, for text that is `folded`. Its own words may stand on two lines, or have
+ * two spaces between them. A CJK term counts anywhere, as nothing sets words apart there.
+ */
 function wholeTermRegExp(term: string): RegExp {
-  const words = escapeRegExpLiteral(term).replace(/\s+/g, "\\s+");
-  return new RegExp(`(?<![\\p{L}\\p{N}_])${words}(?![\\p{L}\\p{N}_])`, "iu");
+  const words = escapeRegExpLiteral(folded(term)).replace(/\s+/g, "\\s+");
+  return CJK_SCRIPT_RE.test(term)
+    ? new RegExp(words, "iu")
+    : new RegExp(`(?<![\\p{L}\\p{N}_])${words}(?![\\p{L}\\p{N}_])`, "iu");
 }
 
 /**
@@ -472,14 +485,12 @@ export function filterErasureMatchTokens(tokens: readonly string[] | undefined):
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of tokens) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const lowered = trimmed.toLowerCase();
-    const ok =
-      lowered.length >= 3 || (lowered.length >= 2 && CJK_SCRIPT_RE.test(lowered));
-    if (!ok || seen.has(lowered)) continue;
-    seen.add(lowered);
-    out.push(lowered);
+    const token = folded(raw.trim().replace(/\s+/g, " "));
+    if (!token) continue;
+    const ok = token.length >= 3 || (token.length >= 2 && CJK_SCRIPT_RE.test(token));
+    if (!ok || seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
   }
   return out;
 }
@@ -492,41 +503,26 @@ export function filterErasureMatchTokens(tokens: readonly string[] | undefined):
 export function matchesWholeTerm(haystack: string, token: string): boolean {
   const needle = token.trim();
   if (!haystack || !needle) return false;
-  if (CJK_SCRIPT_RE.test(needle)) {
-    return haystack.toLowerCase().includes(needle.toLowerCase());
-  }
-  return wholeTermRegExp(needle).test(haystack);
+  return wholeTermRegExp(needle).test(folded(haystack));
+}
+
+export interface ErasureMatcher {
+  readonly tokens: readonly string[];
+  matches(haystack: string): boolean;
 }
 
 /**
  * Compiles a batch of filtered erasure tokens once so multi-row scans stay fast.
  */
-export function compileErasureTokenMatcher(
-  tokens: readonly string[] | undefined,
-): { readonly tokens: readonly string[]; matches(haystack: string): boolean } {
+export function compileErasureTokenMatcher(tokens: readonly string[] | undefined): ErasureMatcher {
   const filtered = filterErasureMatchTokens(tokens);
-  if (filtered.length === 0) {
-    return { tokens: filtered, matches: () => false };
-  }
-  const cjkTokens: string[] = [];
-  const wordRegexes: RegExp[] = [];
-  for (const tok of filtered) {
-    if (CJK_SCRIPT_RE.test(tok)) {
-      cjkTokens.push(tok);
-    } else {
-      wordRegexes.push(wholeTermRegExp(tok));
-    }
-  }
+  const terms = filtered.map(wholeTermRegExp);
   return {
     tokens: filtered,
     matches(haystack: string): boolean {
-      if (!haystack) return false;
-      if (wordRegexes.some((re) => re.test(haystack))) return true;
-      if (cjkTokens.length > 0) {
-        const lower = haystack.toLowerCase();
-        return cjkTokens.some((tok) => lower.includes(tok));
-      }
-      return false;
+      if (!haystack || terms.length === 0) return false;
+      const text = folded(haystack);
+      return terms.some((term) => term.test(text));
     },
   };
 }
@@ -574,11 +570,9 @@ const JSON_ESCAPE_RE = /\\(?:u([0-9a-f]{4})|(.))/gi;
  * Whether saved JSON holds a term, whatever shape it has (a copy she could not read as a record
  * included). Its escapes are undone first: in `"\nMarten"` the name follows a line break, not an "n".
  */
-export function savedTextMatches(
-  matcher: { matches(haystack: string): boolean },
-  text: string,
-): boolean {
+export function savedTextMatches(matcher: Pick<ErasureMatcher, "matches">, text: string): boolean {
   if (matcher.matches(text)) return true;
+  if (!text.includes("\\")) return false;
   const plain = text.replace(JSON_ESCAPE_RE, (_all, code: string | undefined, sign: string) => {
     if (code !== undefined) return String.fromCharCode(Number.parseInt(code, 16));
     return /[bfnrt]/i.test(sign) ? " " : sign;

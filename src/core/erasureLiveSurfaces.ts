@@ -110,17 +110,13 @@ function splitGenericExchanges<T extends { type?: string }>(
   return { leading, exchanges };
 }
 
-const HISTORY_NODE_TYPES = new Set([
-  "user",
-  "model",
-  "system",
-  "functionCall",
-  "segment",
-  "thought",
-]);
-
 /** Her expression in a reply (`[[happy]]`): a direction to the app, never something said. */
 const EXPRESSION_RE = /\[\[[a-z]{1,20}\]\]/gi;
+
+/** The part of a tool's name that is not the app's: what follows the prefix, if it has one. */
+function nameGivenIn(tool: string): string | undefined {
+  return /^[a-z0-9]+:(.+)$/is.exec(tool)?.[1];
+}
 
 /**
  * Whether the name of a tool holds what is erased. The app's own tools have plain names, which
@@ -128,35 +124,59 @@ const EXPRESSION_RE = /\[\[[a-z]{1,20}\]\]/gi;
  * is named after what he called it, written as a slug: "Letter to Günther" is `letter-to-g-nther`.
  */
 export function toolNameHolds(name: string, matcher: ErasureMatcher): boolean {
-  const given = /^[a-z0-9]+:(.+)$/is.exec(name)?.[1];
+  const given = nameGivenIn(name);
   if (given === undefined) return false;
   if (matcher.matches(given)) return true;
   const slug = (text: string): string => text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
   const calledSo = `-${slug(given.split(/[.:/]/, 1)[0] ?? "")}-`;
-  return matcher.tokens.some((token) => {
-    const term = slug(token).replace(/^-|-$/g, "");
-    return term.length >= 2 && calledSo.includes(`-${term}-`);
-  });
+  // Written with its marks apart, "Günther" is `gu-nther`.
+  return matcher.tokens.some((token) =>
+    [token, token.normalize("NFD")].some((spelled) => {
+      const term = slug(spelled).replace(/^-|-$/g, "");
+      return term.length >= 2 && calledSo.includes(`-${term}-`);
+    }),
+  );
 }
 
-/** Whether anything in a saved item holds what is erased, but for the app's own names in it. */
-function itemHolds(value: unknown, matcher: ErasureMatcher, seen = new Set<object>()): boolean {
+/**
+ * Where in a saved item something stands: in what the app itself wrote around it, at the top of
+ * what a tool was given or gave back, or further inside that.
+ */
+type Place = "item" | "tool" | "data";
+
+/**
+ * Whether anything in a saved item holds what is erased, but for the app's own names in it. A plain
+ * field name is the app's in the item itself, and the tool's at the top of what the tool was given
+ * (`{ volume: 11 }`). Any other key is something given: "Anna Berg", or "marten" further inside
+ * (`{ people: { marten: 12 } }`).
+ */
+function itemHolds(
+  value: unknown,
+  matcher: ErasureMatcher,
+  place: Place = "item",
+  seen = new Set<object>(),
+): boolean {
   // What a tool gave back can be JSON itself.
   if (typeof value === "string") {
     return savedTextMatches(matcher, value.replace(EXPRESSION_RE, " "));
   }
   if (!value || typeof value !== "object" || seen.has(value)) return false;
   seen.add(value);
-  if (Array.isArray(value)) return value.some((entry) => itemHolds(entry, matcher, seen));
+  if (Array.isArray(value)) return value.some((entry) => itemHolds(entry, matcher, place, seen));
   const rec = value as Record<string, unknown>;
+  const call = place === "item" && rec["type"] === "functionCall";
   return Object.entries(rec).some(([key, entry]) => {
-    // A plain field name is the app's or a tool's; any other key is something given ("Anna Berg").
-    if (!/^[a-z]\w*$/i.test(key) && matcher.matches(key)) return true;
-    if (typeof entry === "string") {
-      if (key === "type" && HISTORY_NODE_TYPES.has(entry)) return false;
-      if (key === "name" && rec["type"] === "functionCall") return toolNameHolds(entry, matcher);
+    if ((place === "data" || !/^[a-z]\w*$/.test(key)) && matcher.matches(key)) return true;
+    if (call) {
+      if (key === "name") return toolNameHolds(String(entry), matcher);
+      // The app's own words about its own tool; and the call as it was written, which is its name
+      // and what it was given once more.
+      if (key === "description" && nameGivenIn(String(rec["name"])) === undefined) return false;
+      if (key === "rawCall" && rec["params"] !== undefined) return false;
+      if (key === "params" || key === "result") return itemHolds(entry, matcher, "tool", seen);
     }
-    return itemHolds(entry, matcher, seen);
+    if (place === "item" && key === "type") return false;
+    return itemHolds(entry, matcher, place === "item" ? "item" : "data", seen);
   });
 }
 
