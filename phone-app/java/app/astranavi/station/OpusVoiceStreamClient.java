@@ -140,6 +140,8 @@ final class OpusVoiceStreamClient {
     private final Object sendLock = new Object();
     private final Object audioLock = new Object();
     private final AtomicBoolean active = new AtomicBoolean(false);
+    /** Set once, when it is ended: a connection that is still being made then opens nothing. */
+    private volatile boolean ended;
     private final AtomicBoolean captureRunning = new AtomicBoolean(false);
     private final AtomicBoolean bargeInSent = new AtomicBoolean(false);
     private final AtomicInteger sentFrames = new AtomicInteger(0);
@@ -255,6 +257,7 @@ final class OpusVoiceStreamClient {
      * Connects to the paired Station's {@code wss://<address>/api/voice/stream} over pinned TLS,
      * initializes 20 ms Opus codec (or PCM16 fallback) and {@link AudioTrack}, sends the JSON
      * {@code start} frame, and begins reading server frames on a dedicated daemon thread.
+     * One object is one connection: after {@link #stop} or {@link #close} it makes no other.
      */
     boolean connect(
             String address,
@@ -262,7 +265,7 @@ final class OpusVoiceStreamClient {
             String bearerToken,
             String sessionToken,
             boolean startLiveMic) {
-        close();
+        if (ended) return false;
         if (bearerToken == null || bearerToken.trim().isEmpty()) {
             notifyError("missing-bearer-token");
             return false;
@@ -284,6 +287,11 @@ final class OpusVoiceStreamClient {
             this.socket = sslSocket;
             this.socketOut = out;
             this.active.set(true);
+            if (ended) {
+                // Ended while the PC was still being reached, before there was anything to close.
+                close();
+                return false;
+            }
             this.bargeInSent.set(false);
             this.sentFrames.set(0);
             this.receivedAudioFrames.set(0);
@@ -375,11 +383,17 @@ final class OpusVoiceStreamClient {
                 }
             }
             synchronized (audioLock) {
+                if (ended || !active.get()) {
+                    // Ended while the microphone was being opened: nothing would turn it off again.
+                    recorder.release();
+                    if (createdAec != null) createdAec.release();
+                    return false;
+                }
                 this.audioRecord = recorder;
                 this.aec = createdAec;
+                captureRunning.set(true);
+                recorder.startRecording();
             }
-            captureRunning.set(true);
-            recorder.startRecording();
             Log.i(
                     TAG,
                     "Mic capture started sampleRate="
@@ -416,10 +430,10 @@ final class OpusVoiceStreamClient {
     }
 
     void stopMicrophoneCapture() {
-        captureRunning.set(false);
         AudioRecord rec;
         AcousticEchoCanceler echo;
         synchronized (audioLock) {
+            captureRunning.set(false);
             rec = this.audioRecord;
             echo = this.aec;
             this.audioRecord = null;
@@ -527,8 +541,18 @@ final class OpusVoiceStreamClient {
         }
     }
 
+    /** Ends it from the main thread: the microphone is off when this returns, the rest follows. */
+    void stop() {
+        ended = true;
+        stopMicrophoneCapture();
+        Thread t = new Thread(this::close, "astra-opus-teardown");
+        t.setDaemon(true);
+        t.start();
+    }
+
     /** Cleanly closes the WebSocket, releases codecs, AudioRecord, AEC, AudioTrack, and BT route. */
     void close() {
+        ended = true;
         boolean wasActive = active.getAndSet(false);
         stopMicrophoneCapture();
         SSLSocket s = this.socket;
@@ -831,6 +855,8 @@ final class OpusVoiceStreamClient {
                     }
                 }
             }
+            // The PC went without a closing frame.
+            if (active.get()) notifyError("connection-lost");
         } catch (IOException err) {
             if (active.get()) {
                 Log.w(TAG, "Voice WS read loop ended err=" + err.getClass().getSimpleName());

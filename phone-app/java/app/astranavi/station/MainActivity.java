@@ -2737,14 +2737,9 @@ public final class MainActivity extends Activity {
     }
 
     void stopOpusVoiceStream() {
-        final OpusVoiceStreamClient client = opusStreamClient;
+        OpusVoiceStreamClient client = opusStreamClient;
         opusStreamClient = null;
-        if (client != null) {
-            client.stopMicrophoneCapture();
-            Thread t = new Thread(client::close, "astra-opus-teardown");
-            t.setDaemon(true);
-            t.start();
-        }
+        if (client != null) client.stop();
     }
 
     private void applyPttStateFromBridge(String rawState) {
