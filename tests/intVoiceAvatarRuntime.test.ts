@@ -1577,6 +1577,16 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
       await vi.waitFor(() => expect(spokenTexts.join(" ")).toContain("notes.md"));
       expect(controller.getUtteranceBusTelemetry().emissions).toBeGreaterThan(emissionsBeforeVerified);
 
+      // 3b. Her second go at the same request may still speak of what ran in the first.
+      const beforeSecondGo = spokenTexts.length;
+      controller.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+      controller.onBrainEvent({ type: "tool-receipts", receipts: [], earlier: receipts });
+      controller.onBrainEvent({ type: "text", delta: "I saved notes.md, as you asked." });
+      controller.onBrainEvent({ type: "status", state: "idle" });
+      await vi.waitFor(() =>
+        expect(spokenTexts.slice(beforeSecondGo).join(" ")).toContain("I saved notes.md, as you asked."),
+      );
+
       // 4. Barge-in during active speech triggers bus.triggerBargeIn, scrubs PCM ring, and increments telemetry!
       const bargeInsBefore = controller.getUtteranceBusTelemetry().bargeIns;
       controller.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });

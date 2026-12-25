@@ -744,6 +744,14 @@ describe("words with nothing behind them, when her own second look would let the
     expect(sent.prompts).toHaveLength(2);
     expect(said(sent.events)).toContain("sent message to phone");
     expect(said(sent.events)).not.toContain("I emailed Bob");
+    // What is spoken is checked on its own, against the receipts it is told of.
+    const told = sent.events.filter(
+      (e): e is Extract<BrainEvent, { type: "tool-receipts" }> => e.type === "tool-receipts",
+    );
+    expect(told.map((e) => [e.receipts.map((r) => r.tool), e.earlier?.map((r) => r.tool)])).toEqual([
+      [["phone"], undefined],
+      [[], ["phone"]],
+    ]);
     await sent.brain.dispose();
   });
 

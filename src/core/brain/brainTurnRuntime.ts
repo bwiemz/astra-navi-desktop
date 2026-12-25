@@ -574,6 +574,8 @@ export interface TurnRunContext {
   probeEscalated: boolean;
   whiteBoxProbeEvent: WhiteBoxTurnProbeEventView | null;
   turnReceipts: VerifiedToolReceipt[];
+  /** Receipts of `message.earlierCalls`, for a second go at the same request. */
+  earlierReceipts: VerifiedToolReceipt[];
 
   // Populated in verifyAndCommitReplyPhase:
   preFlushCaution: string | null;

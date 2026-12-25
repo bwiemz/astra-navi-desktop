@@ -198,7 +198,7 @@ export function handleVoiceBrainEvent(ctx: BrainEventSpeechContext, event: Brain
       break;
     case "tool-receipts": {
       const turnId = ctx.ensureActiveVoiceBusTurn();
-      for (const verified of event.receipts) {
+      for (const verified of [...(event.earlier ?? []), ...event.receipts]) {
         utteranceBus.registerReceipt(
           buildToolExecutionReceiptFromVerified({
             turnId,

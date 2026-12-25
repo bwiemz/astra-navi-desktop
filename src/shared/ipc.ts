@@ -484,7 +484,12 @@ export type BrainEvent =
   /** Something she said does not match what actually happened; shown beneath her reply. */
   | { type: "caution"; message: string }
   /** Structured SHA-256 verified tool receipts decoupled from free-form LLM prose (H1.2). */
-  | { type: "tool-receipts"; receipts: VerifiedToolReceipt[] }
+  | {
+      type: "tool-receipts";
+      receipts: VerifiedToolReceipt[];
+      /** What ran before this second go at the same request, shown already: only her words are held to it. */
+      earlier?: VerifiedToolReceipt[];
+    }
   /**
    * What her tools read word for word in reply `reply` (its `status: thinking` id), for the card
    * under it: at most 5 items, errors first; `more` counts the rest. Sent once, before `reply-end`.

@@ -648,9 +648,15 @@ export async function executePromptStreamPhase(
       brain.sessionReadReceipts = brain.sessionReadReceipts.slice(-50);
     }
     brain.evidenceStancePolicy.ingestVerifiedReceipts(turnReceipts, brain.tracedCalls);
+  }
+  ctx.earlierReceipts = signal.aborted
+    ? []
+    : buildToolReceiptsFromCalls(ctx.message.earlierCalls ?? [], undefined, { dryRun: turnDryRun });
+  if (turnReceipts.length > 0 || ctx.earlierReceipts.length > 0) {
     (deps.emit as (ev: BrainEvent | ToolReceiptsBrainEvent) => void)({
       type: "tool-receipts",
       receipts: turnReceipts,
+      ...(ctx.earlierReceipts.length > 0 ? { earlier: ctx.earlierReceipts } : {}),
     });
   }
 }
@@ -710,16 +716,12 @@ export async function verifyAndCommitReplyPhase(
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
         candidateText: `${held.escalatedSentencePrefix ?? ""}${candidateText}`,
       });
-      const earlierCalls = message.earlierCalls ?? [];
       const gateOutcome = await verifyHeldStreamCandidate({
         candidateText,
         preFlushVerifier,
         activeOnnxVerifier,
-        tracedCalls: [...earlierCalls, ...brain.tracedCalls],
-        turnReceipts: [
-          ...buildToolReceiptsFromCalls(earlierCalls, undefined, { dryRun: ctx.turnDryRun }),
-          ...turnReceipts,
-        ],
+        tracedCalls: [...(message.earlierCalls ?? []), ...brain.tracedCalls],
+        turnReceipts: [...ctx.earlierReceipts, ...turnReceipts],
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
         userMessage: brain.requestOwnWords || ctx.effectiveMessageText,
