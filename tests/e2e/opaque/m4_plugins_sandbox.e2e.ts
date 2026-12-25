@@ -27,6 +27,7 @@ import { startIsolatedDaemon } from "./helpers/daemonDriver.ts";
 import { requireBwrap } from "../../helpers/bwrap.ts";
 import { sealedConfigOnDisk } from "../../helpers/sealedConfig.ts";
 import { createIsolatedE2eEnv, type IsolatedE2eEnv } from "./helpers/envIsolation.ts";
+import { settingsPageMarkup } from "../helpers/settingsPageMarkup.ts";
 
 const BUNDLED_PLUGIN_IDS = [
   "coding-companion",
@@ -348,7 +349,6 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
     const claimsPath = resolve(REPO_ROOT, "docs", "CLAIMS.md");
     const wave2PanelPath = resolve(REPO_ROOT, "src", "renderer", "src", "workbench", "wave2Panel.ts");
     const studioToolsPath = resolve(REPO_ROOT, "src", "shared", "studioTools.ts");
-    const settingsHtmlPath = resolve(REPO_ROOT, "src", "renderer", "settings.html");
 
     expect(existsSync(readmePath)).toBe(true);
     expect(existsSync(securityPath)).toBe(true);
@@ -359,7 +359,7 @@ describe("F16: Linux-Only bwrap Plugin Sandbox, Decoupled Build & Signing", () =
     const claims = existsSync(claimsPath) ? await readFile(claimsPath, "utf8") : "";
     const wave2Panel = existsSync(wave2PanelPath) ? await readFile(wave2PanelPath, "utf8") : "";
     const studioTools = existsSync(studioToolsPath) ? await readFile(studioToolsPath, "utf8") : "";
-    const settingsHtml = existsSync(settingsHtmlPath) ? await readFile(settingsHtmlPath, "utf8") : "";
+    const settingsHtml = await settingsPageMarkup(REPO_ROOT);
 
     const findPositiveWorkerThreadsPlatformClaims = (content: string): string[] => {
       const workerThreadsRe = /\bworker_threads\b/gi;
