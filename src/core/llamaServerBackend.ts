@@ -104,6 +104,7 @@ import {
 import {
   estimateManagedLlamaResourceFootprint,
   resolveDefaultCacheRamMb,
+  resolveLaunchVram,
   resolveQwen3OmniThinkerLaunchPlan as resolveQwen3OmniThinkerLaunchPlanImpl,
 } from "./llamaServerBackend/resourceFootprint.ts";
 import {
@@ -116,8 +117,10 @@ import {
   type Slot0PrewarmHost,
 } from "./llamaServerBackend/slotPrewarm.ts";
 import {
+  draftLeftOut,
   resolveAndVerifyPreSpawnDraft,
   resolveParallelSlots,
+  unusedDraft,
 } from "./llamaServerBackend/speculativeAndBatch.ts";
 import {
   evaluateUnifiedEnginePromotionGate as evaluateUnifiedEnginePromotionGateImpl,
@@ -152,6 +155,7 @@ import {
   type Slot0PrewarmProvider,
   type Slot0PrewarmResult,
   type Slot0PrewarmSpec,
+  type UnusedDraft,
   type WordLogitBias,
 } from "./llamaServerBackend/types.ts";
 import { redactToken } from "./llamaServerBackend/wireAndThinking.ts";
@@ -377,6 +381,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private executionEngineProfileOverride: ExecutionEngineProfileId | null = null;
   private runningBaseKey: string | null = null;
   private specAutoDisabledBaseKey: string | null = null;
+  private unusedDraft: UnusedDraft | null = null;
   private lastError: string | null = null;
   private disposeGeneration = 0;
 
@@ -574,6 +579,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       eagle3Enabled: this.runningEagle3Enabled,
       activeSpecType: this.conn?.activeSpecType ?? this.runningActiveSpecType,
       activeDraftModelPath: this.conn?.activeDraftModelPath ?? this.runningActiveDraftModelPath,
+      unusedDraft: this.unusedDraft,
       batchSize: this.conn?.batchSize ?? this.runningBatchSize,
       ubatchSize: this.conn?.ubatchSize ?? this.runningUbatchSize,
       cacheReuseTokens: this.conn?.cacheReuseTokens ?? this.runningCacheReuseTokens,
@@ -1154,22 +1160,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           : await probeLlamaServerBuildNumber(binaryPath);
       }
 
-      if (this.specAutoDisabledBaseKey !== baseDesiredKey) {
-        this.specAutoDisabledBaseKey = null;
-      }
+      if (this.specAutoDisabledBaseKey !== baseDesiredKey) this.specAutoDisabledBaseKey = null;
       const effectiveSpecMode = specDisabledForConfig ? ("none" as const) : cfg.speculativeMode;
-      const govSnap = this.opts.resourceGovernor?.getSnapshot() ?? null;
-      const totalVramBytes =
-        cfg.totalVramBytes ??
-        (govSnap && govSnap.totalVramBytes > 0 ? govSnap.totalVramBytes : null);
-      const nonLlmVram = govSnap
-        ? govSnap.slots.filter((s) => s.id !== "llm").reduce((sum, s) => sum + s.vramBytes, 0)
-        : 0;
-      const freeVramBytes =
-        cfg.freeVramBytes ??
-        (govSnap && govSnap.totalVramBytes > 0
-          ? Math.max(0, govSnap.totalVramBytes - nonLlmVram)
-          : null);
+      const { totalVramBytes, freeVramBytes } = resolveLaunchVram(cfg, this.opts.resourceGovernor);
       const modelsDir = cfg.modelsDir?.trim() || dirname(modelPath);
       const catalogMeta =
         (cfg.modelId ? findCatalogEntry(cfg.modelId)?.model : null) ??
@@ -1195,9 +1188,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         ...(cfg.mtpDraftTokens !== undefined ? { draftTokens: cfg.mtpDraftTokens } : {}),
       });
       const draftRejectReason = draftCheck.rejectReason;
-      if (draftRejectReason) {
-        this.lastError = draftRejectReason;
-      }
+      if (draftRejectReason) this.lastError = draftRejectReason;
 
       if (cfg.controlVectorPath?.trim()) {
         const cvPath = cfg.controlVectorPath.trim();
@@ -1256,6 +1247,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         rpcTunnelManager: this.opts.rpcTunnelManager ?? null,
         handsOff: this.isEffectiveHandsOff(),
       });
+      // Off because it did not help, it stays off, and so does that reason.
+      if (!specDisabledForConfig) this.unusedDraft = draftLeftOut(draftCheck, built.activeDraftModelPath);
 
       let stderrTail = "";
       let spawnError: Error | null = null;
@@ -1577,7 +1570,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       now: this.now,
       getRunningBaseKey: () => this.runningBaseKey,
       setSpecAutoDisabledBaseKey: (key: string) => {
+        if (this.specAutoDisabledBaseKey === key) return;
         this.specAutoDisabledBaseKey = key;
+        this.unusedDraft = unusedDraft(this.runningActiveDraftModelPath, "no-help");
       },
       currentConfig: () => this.currentConfig(),
       newStreamDeadline: () => this.newStreamDeadline(),

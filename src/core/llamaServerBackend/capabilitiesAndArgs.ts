@@ -51,8 +51,8 @@ import {
 } from "./omniAudio.ts";
 import {
   estimateManagedLlamaResourceFootprint,
+  resolveCtxCheckpointArgs,
   resolveDefaultCacheRamMb,
-  resolveDefaultCtxCheckpoints,
 } from "./resourceFootprint.ts";
 import {
   buildStaticBasePrefixSlotFileName,
@@ -972,29 +972,14 @@ export function buildManagedLlamaServerArgs(input: ManagedLlamaServerArgsInput):
     }
   }
 
-  // Recurrent-state context checkpointing (`--ctx-checkpoints`) for hybrid-linear Gated DeltaNet
-  // models (`Qwen3.5`, `Qwen3.6`, `Qwen3.8-27B`) when probed supported by `llama-server`.
-  let ctxCheckpoints: number | null = null;
-  if (caps?.supportsCtxCheckpoints === true && cfg.ctxCheckpoints !== null) {
-    const requestedCheckpoints =
-      typeof cfg.ctxCheckpoints === "number" && Number.isFinite(cfg.ctxCheckpoints)
-        ? Math.max(0, Math.min(256, Math.trunc(cfg.ctxCheckpoints)))
-        : isDeltaNetRecurrentModel(resolvedModelMeta, cfg.modelId)
-          ? resolveDefaultCtxCheckpoints(input.hostRamBytes)
-          : null;
-    if (requestedCheckpoints !== null && requestedCheckpoints > 0) {
-      args.push("--ctx-checkpoints", String(requestedCheckpoints));
-      ctxCheckpoints = requestedCheckpoints;
-      if (
-        caps.supportsCheckpointMinStep === true &&
-        typeof cfg.checkpointMinStep === "number" &&
-        Number.isFinite(cfg.checkpointMinStep) &&
-        cfg.checkpointMinStep >= 0
-      ) {
-        args.push("--checkpoint-min-step", String(Math.trunc(cfg.checkpointMinStep)));
-      }
-    }
-  }
+  const { ctxCheckpoints, args: checkpointArgs } = resolveCtxCheckpointArgs({
+    config: cfg,
+    capabilities: caps,
+    recurrent: isDeltaNetRecurrentModel(resolvedModelMeta, cfg.modelId),
+    contextSize: effectiveContextSize,
+    hostRamBytes: input.hostRamBytes,
+  });
+  args.push(...checkpointArgs);
 
   // Thinking & template parity: emit `--jinja` and `--reasoning-budget 256` when probed supported.
   const modelSupportsThinking =
