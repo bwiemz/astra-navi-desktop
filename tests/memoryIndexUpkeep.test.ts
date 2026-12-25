@@ -1,14 +1,17 @@
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ConversationArchive } from "../src/core/archive.ts";
 import type { Embedder } from "../src/core/embedder.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import { MemoryStore, type Memory } from "../src/core/memory.ts";
 import { Recall } from "../src/core/recall.ts";
-import { HerStore } from "../src/core/store.ts";
+import { keyedDigest } from "../src/core/sealedColumns.ts";
+import { HerStore, packVector } from "../src/core/store.ts";
 
 /**
  * her.db mirrors the sealed note file: a row a note and an edge, and two search indexes. A start
@@ -78,6 +81,12 @@ function rowsOf(db: HerStore): Record<string, unknown[]> {
   return Object.fromEntries(
     Object.entries(ROWS).map(([table, sql]) => [table, db.hasTable(table) ? db.all(sql) : []]),
   );
+}
+
+async function noteFile({ enc }: Home): Promise<string> {
+  return enc
+    ? enc.readEncryptedSync("memory.enc").toString("utf8")
+    : await readFile(join(dir, "memory.json"), "utf8");
 }
 
 /** What the word index gives for a word, straight from the table. */
@@ -251,6 +260,111 @@ describe.each([
     const again = await start(sealed);
     expect(again.memory.getEdges()).toEqual([]);
     expect(rowsOf(again.db)["memory_edges"]).toEqual([]);
+  });
+
+  it.each([
+    { by: "a word", criteria: { matchTokens: ["weller"] } },
+    { by: "its area", criteria: { compartmentId: "doctors" } },
+  ])("stay gone where $by takes out an edge and no note", async ({ criteria }) => {
+    await withNotes(sealed);
+    const home = await start(sealed);
+    await home.memory.addGraphEdge({
+      sourceEntity: "Sam",
+      relation: "sees",
+      targetEntity: "Doctor Weller",
+      namespace: "doctors",
+      provenanceClass: "owner_direct",
+    });
+    const targets = ({ memory }: Home) => memory.getEdges().map((edge) => edge.targetEntity);
+    expect(targets(home)).toEqual(["genmaicha", "doctor weller"]);
+    const backup = join(dir, "pre-migration.memory.1.enc");
+    await writeFile(backup, "older data");
+
+    await home.memory.purgeForErasureCascade(criteria);
+    expect(targets(home)).toEqual(["genmaicha"]);
+    expect(await noteFile(home)).not.toContain("weller");
+    expect(existsSync(backup)).toBe(false);
+    stop(home);
+    const again = await start(sealed);
+    expect(targets(again)).toEqual(["genmaicha"]);
+    expect(rowsOf(again.db)["memory_edges"]).toHaveLength(1);
+    expect(again.memory.all().map((each) => each.id)).toContain("tea");
+  });
+
+  /** Rows of a note and an edge that the note file, put back as it was, does not name. */
+  async function withStrays(): Promise<Record<string, unknown[]>> {
+    await withNotes(sealed);
+    const file = join(dir, sealed ? "memory.enc" : "memory.json");
+    const spare = await readFile(file);
+    const home = await start(sealed);
+    const before = rowsOf(home.db);
+    await home.memory.save(note("stray", "Doctor Weller called"));
+    home.db.run(
+      "INSERT INTO memory_vectors (id, kind, hash, vector) VALUES ('stray', 'passage', ?, ?)",
+      home.enc ? keyedDigest(home.enc, "memory-vector", "stray") : "stray",
+      packVector(new Float32Array([1, 0]), home.enc),
+    );
+    await home.memory.addGraphEdge({
+      sourceEntity: "Sam",
+      relation: "sees",
+      targetEntity: "Doctor Weller",
+      provenanceClass: "owner_direct",
+    });
+    stop(home);
+    await writeFile(file, spare);
+    return before;
+  }
+
+  it("go where the note file does not name them, and the others stay as they are", async () => {
+    const before = await withStrays();
+    const home = await start(sealed);
+    expect(rowsOf(home.db)).toEqual(before);
+    expect(home.db.all("SELECT id FROM memory_vectors WHERE id = 'stray'")).toEqual([]);
+    expect(home.memory.getEdges().map((edge) => edge.targetEntity)).toEqual(["genmaicha"]);
+    expect(await found(home, "genmaicha")).toContain("tea");
+  });
+
+  it("stay where there is no note file, or one that cannot be read", async () => {
+    await withStrays();
+    const file = join(dir, sealed ? "memory.enc" : "memory.json");
+    const ids = (): unknown[] => {
+      const raw = new DatabaseSync(join(dir, "her.db"), { readOnly: true });
+      try {
+        return raw.prepare("SELECT id FROM memory_facts ORDER BY id").all();
+      } finally {
+        raw.close();
+      }
+    };
+    const all = ids();
+    expect(all).toHaveLength(NOTES.length + 1);
+    await writeFile(file, "damaged");
+    await expect(start(sealed)).rejects.toThrow();
+    expect(ids()).toEqual(all);
+    await unlink(file);
+    stop(await start(sealed));
+    expect(ids()).toEqual(all);
+  });
+});
+
+describe("an erasure by a word that only a talk holds", () => {
+  it("reaches the copies kept from migrations, and leaves them where nothing matches", async () => {
+    await withNotes(true);
+    const { db, memory } = await start(true);
+    const talks = new ConversationArchive(join(dir, "turns.jsonl"), NO_MODEL, 100, db);
+    await talks.add({
+      at: "2026-01-01T00:00:00.000Z",
+      said: "When does Doctor Weller open?",
+      reply: "At nine.",
+      outside: false,
+    });
+    expect(db.all("SELECT id FROM turns")).toHaveLength(1);
+    const backup = join(dir, "pre-migration.memory.1.enc");
+    await writeFile(backup, "older data");
+    await memory.purgeForErasureCascade({ matchTokens: ["nobody"] });
+    expect(existsSync(backup)).toBe(true);
+    await memory.purgeForErasureCascade({ matchTokens: ["weller"] });
+    expect(db.all("SELECT id FROM turns")).toEqual([]);
+    expect(existsSync(backup)).toBe(false);
   });
 });
 
