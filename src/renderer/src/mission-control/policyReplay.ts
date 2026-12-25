@@ -8,7 +8,7 @@ import { button, el, onPress, pagedList } from "../workbench/dom.ts";
 
 export interface PolicyReplayHandlers {
   onVerifyPolicies(): Promise<PolicyConflictGraph>;
-  onSkillAction(id: string, action: "ratify" | "revoke"): Promise<void>;
+  onSkillAction(id: string, action: "ratify" | "revoke"): Promise<unknown>;
   onRunReplay(bundlePath?: string): Promise<ReplayInspectResult>;
 }
 
@@ -223,6 +223,6 @@ export function renderPolicyReplayPanel(
     }
     return row;
   };
-  replayCard.appendChild(pagedList(container, turns, drawTurn, "rows", 20));
+  replayCard.appendChild(pagedList(container, turns, { key: (turn) => turn.id, draw: drawTurn, size: 20 }));
   container.appendChild(replayCard);
 }

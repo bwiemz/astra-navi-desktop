@@ -169,14 +169,18 @@ const sentence = (error: unknown): string =>
     "",
   );
 
-/** One thing he asked for: what came of it in words, then the page read again. */
-async function act(work: () => Promise<{ ok: boolean; message: string }>): Promise<void> {
+/** One thing he asked for: what came of it in words, then the page read again. False if it failed. */
+async function act(work: () => Promise<{ ok: boolean; message: string }>): Promise<boolean> {
+  let ok = false;
   try {
-    setStatus((await work()).message);
+    const result = await work();
+    ok = result.ok;
+    setStatus(result.message);
   } catch (error) {
     setStatus(sentence(error));
   }
   await refresh();
+  return ok;
 }
 
 // Her repair log changed: only its card is drawn again, so nothing he is doing elsewhere on the
@@ -276,7 +280,7 @@ function afterRepairRead(): void {
 window.workbench.onRepairsChanged(() => void refreshRepairLog());
 
 /** Saves an exported task as a file, or puts it on the clipboard where that can't be done. */
-async function saveExport(id: string, bundle: string, message: string): Promise<void> {
+async function saveExport(id: string, bundle: string, message: string): Promise<string> {
   try {
     const url = URL.createObjectURL(new Blob([bundle], { type: "application/json" }));
     const link = document.createElement("a");
@@ -284,13 +288,13 @@ async function saveExport(id: string, bundle: string, message: string): Promise<
     link.download = `workflow-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}.bundle.json`;
     link.click();
     URL.revokeObjectURL(url);
-    setStatus(`${message} It is in your downloads.`);
+    return `${message} It is in your downloads.`;
   } catch {
     try {
       await navigator.clipboard.writeText(bundle);
-      setStatus(`${message} It is on your clipboard.`);
+      return `${message} It is on your clipboard.`;
     } catch {
-      setStatus("The task could not be saved as a file.");
+      return "The task could not be saved as a file.";
     }
   }
 }
@@ -300,18 +304,14 @@ function drawTasks(): void {
   renderMissionsPanel(
     panelMap.missions,
     lastMc.missions,
-    async (id, action) => {
-      try {
+    (id, action) =>
+      act(async () => {
         const res = await bridge.missionControl.actMission(id, action);
-        setStatus(res.message);
-        if (String(action) === "workflow:export" && res.ok && typeof res.result === "string") {
-          await saveExport(id, res.result, res.message);
+        if (String(action) !== "workflow:export" || !res.ok || typeof res.result !== "string") {
+          return res;
         }
-      } catch (error) {
-        setStatus(sentence(error));
-      }
-      await refresh();
-    },
+        return { ok: true, message: await saveExport(id, res.result, res.message) };
+      }),
     {
       missionInbox: lastMc.missionInbox,
       agentQueue: lastMc.agentQueue,

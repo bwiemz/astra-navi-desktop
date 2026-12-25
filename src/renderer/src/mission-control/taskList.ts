@@ -3,7 +3,7 @@ import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
 import { TASK_STATE_WORDS } from "../../../shared/plainWords.ts";
 import type { RepairLogView } from "../../../shared/repairEvents.ts";
 import type { DurableHtnSnapshotView, DurableMissionState } from "../../../shared/v83DurableHtnIpc.ts";
-import { button, dayWords, el, midSentence, setChildren } from "../workbench/dom.ts";
+import { button, dayWords, el, keepPlace, midSentence, setChildren } from "../workbench/dom.ts";
 import { icon, type IconName } from "../workbench/icons.ts";
 import { MISSION_STATE_LABEL } from "./durableHtnPanel.ts";
 
@@ -202,7 +202,7 @@ export function createTaskList(onSelect: (key: string) => void): TaskList {
     if (!kept) {
       const node = el("button", "task");
       node.type = "button";
-      node.dataset.key = entry.key;
+      node.dataset.id = entry.key;
       node.addEventListener("click", () => onSelect(entry.key));
       kept = { node, signature: "" };
       lines.set(entry.key, kept);
@@ -260,7 +260,7 @@ export function createTaskList(onSelect: (key: string) => void): TaskList {
       next.push(more);
     }
     for (const key of lines.keys()) if (!keep.has(key)) lines.delete(key);
-    setChildren(root, next);
+    keepPlace(root, () => setChildren(root, next));
   };
   return { root, update };
 }

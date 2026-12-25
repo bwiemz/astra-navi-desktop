@@ -5,6 +5,7 @@ import { SENT, UNDO, type QuestionFacts } from "../src/shared/questionFacts.ts";
 import type { RepairLogView } from "../src/shared/repairEvents.ts";
 import {
   buttonNamed,
+  layOutRows,
   noteScrolls,
   openTestPage,
   rendererModule,
@@ -297,21 +298,108 @@ describe("the Tasks page", () => {
     expect(seen).toHaveLength(2);
   });
 
-  it("offers one way to go on with a stopped task", async () => {
+  it("offers to go back wherever that does something, and says what it does", async () => {
     const labels = (): (string | null)[] =>
       [...page.root.querySelectorAll(".task-pane .detail:not([hidden]) .detail-foot button")].map(
         (node) => node.textContent,
       );
     const both = { canResume: true, canRollback: true, canPauseOrCancel: true, state: "blocked" } as const;
+    const back = "Back to the start of this step";
     await draw([task("stopped", both, ["done", "failed", "waiting"])]);
+    expect(labels()).toEqual(["Go on", back, "Stop task"]);
+    const title = buttonNamed(page.root, back).getAttribute("title");
+    expect(title).toContain("nothing runs until you press Go on");
+    expect(title).toContain("stays as it is");
+
+    // Paused before the step began, she is at its start already.
+    await draw([task("paused", both, ["done", "waiting"])]);
     expect(labels()).toEqual(["Go on", "Stop task"]);
 
-    // With every step done, doing the last one again is something else than going on.
     await draw([task("over", both, ["done", "done"])]);
-    expect(labels()).toEqual(["Go on", "Do the last step again", "Stop task"]);
+    expect(labels()).toEqual(["Go on", "Go back one step", "Stop task"]);
 
     await draw([task("busy", { canRollback: true }, ["done", "running"])]);
-    expect(labels()).toEqual(["Pause", "Start this step over", "Stop task"]);
+    expect(labels()).toEqual(["Pause", back, "Stop task"]);
+
+    // What he stopped for good is not taken up again from here.
+    await draw([
+      task("gone", { state: "cancelled", canRollback: true, canPauseOrCancel: false }, ["done", "interrupted"]),
+    ]);
+    expect(labels()).toEqual([]);
+  });
+
+  it("keeps his question about stopping a task while the task moves on, and drops it when it is over", async () => {
+    const acted: string[] = [];
+    const act = async (_id: string, action: string): Promise<void> => void acted.push(action);
+    const foot = (): HTMLElementLike | null =>
+      page.root.querySelector(".task-pane .detail:not([hidden]) .detail-foot");
+    await draw([task("one", {}, ["running", "waiting"])], {}, act);
+    buttonNamed(page.root, "Stop task").click();
+    const asked = foot()?.querySelector(".confirm");
+    expect(page.win.document.activeElement?.textContent).toBe("Keep going");
+    await draw([task("one", { canResume: true, state: "blocked" }, ["done", "failed"])], {}, act);
+    expect(foot()?.querySelector(".confirm")).toBe(asked);
+    expect(page.win.document.activeElement?.textContent).toBe("Keep going");
+    (page.win.document.activeElement as unknown as HTMLElementLike).click();
+    expect(foot()?.querySelector(".confirm")).toBeNull();
+    expect(buttonNamed(page.root, "Go on"), "what changed meanwhile").toBeTruthy();
+    expect(acted).toEqual([]);
+
+    buttonNamed(page.root, "Stop task").click();
+    await draw([task("one", { state: "completed", canPauseOrCancel: false }, ["done", "done"])], {}, act);
+    expect(foot()?.querySelector(".confirm")).toBeNull();
+    expect(foot()?.hidden).toBe(true);
+    expect(page.win.document.activeElement, "the keyboard is not lost").not.toBe(page.win.document.body);
+  });
+
+  it("gives him the same buttons while a task moves on, so that a press is not lost", async () => {
+    await draw([task("one", {}, ["running", "waiting", "waiting"])]);
+    const stop = buttonNamed(page.root, "Stop task");
+    stop.focus();
+    await draw([task("one", { canRollback: true }, ["done", "running", "waiting"])]);
+    expect(buttonNamed(page.root, "Stop task")).toBe(stop);
+    expect(page.win.document.activeElement).toBe(stop);
+  });
+
+  it("keeps the line under his pointer where it is when a question comes in above it", async () => {
+    const many = Array.from({ length: 30 }, (_, at) => task(`t${at}`));
+    page.root.className = "wb-main";
+    await draw(many);
+    const list = page.root.querySelector(".task-list");
+    const line = [...page.root.querySelectorAll(".task")][12];
+    if (!list || !line) throw new Error("no list");
+    const rows = layOutRows(page, list, ".task");
+    list.scrollTop = 400;
+    rows.pointAt(line);
+    await draw([asking("new"), ...many]);
+    expect([...page.root.querySelectorAll(".task")][13]).toBe(line);
+    expect(rows.top(line)).toBe(200);
+  });
+
+  it("keeps the words of a new background job while her jobs move on, and when it was not taken", async () => {
+    const job = (state: string) => ({
+      id: "j1", title: "Index the photos", task: "x", priority: 1, state, status: state,
+      createdAt: "2026-12-01T10:00:00.000Z", startedAt: null, finishedAt: null,
+    });
+    let ok = false;
+    const act = async (): Promise<boolean> => ok;
+    await draw([], { agentQueue: [job("queued")] }, act as never);
+    [...page.root.querySelectorAll(".task")].find((node) => node.textContent?.includes("Background jobs"))?.click();
+    const field = page.root.querySelector("input[aria-label='New background job title']");
+    if (!field) throw new Error("no field");
+    field.value = "Sort the invoices";
+    page.root.querySelector(".task")?.focus();
+    await draw([], { agentQueue: [job("running")] }, act as never);
+    expect(page.root.querySelector("[data-pane='jobs']")?.textContent).toContain("1 working");
+    expect(field.isConnected).toBe(true);
+    expect(field.value).toBe("Sort the invoices");
+    buttonNamed(page.root, "Add job").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(field.value).toBe("Sort the invoices");
+    ok = true;
+    buttonNamed(page.root, "Add job").click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(field.value).toBe("");
   });
 
   it("goes to the next thing when the task he looked at is gone", async () => {

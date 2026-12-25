@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { MemoryInspectorItem } from "../src/shared/missionControl.ts";
 import type {
   ActivityEntry,
@@ -10,6 +10,7 @@ import type {
 import { activityWords } from "../src/shared/activityWords.ts";
 import {
   buttonNamed,
+  layOutRows,
   openTestPage,
   rendererModule,
   type HTMLElementLike,
@@ -54,19 +55,20 @@ interface MemoryModule {
     memories: readonly MemoryInspectorItem[],
     episodes: readonly unknown[],
     thresholds: readonly unknown[],
-    handlers: Record<string, (...args: never[]) => Promise<void>>,
+    handlers: Record<string, (...args: never[]) => Promise<unknown>>,
   ): void;
 }
 
 describe("the Memory page", () => {
-  const open = async (first: readonly MemoryInspectorItem[]) => {
+  const open = async (first: readonly MemoryInspectorItem[], ok = true) => {
     const { renderMemoryPanel, FORGET_NOTE_WORDS } =
       await rendererModule<MemoryModule>("mission-control/memory.ts");
     const calls: unknown[][] = [];
     const record =
       (name: string) =>
-      async (...args: unknown[]): Promise<void> => {
+      async (...args: unknown[]): Promise<boolean> => {
         calls.push([name, ...args]);
+        return ok;
       };
     const handlers = {
       onUpsertMemory: record("upsert"),
@@ -96,6 +98,8 @@ describe("the Memory page", () => {
     expect(calls).toEqual([]);
     expect(first.textContent).toContain(forgetWords);
     expect(forgetWords).toMatch(/can't be brought back/);
+    expect(forgetWords, "what forgetting does not reach").toMatch(/backup file you saved/);
+    expect(forgetWords).toMatch(/before you restored one/);
     expect(active()?.textContent, "the harmless answer has the keyboard").toBe("Keep it");
     active()?.dispatchEvent(new page.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     expect(first.querySelector(".confirm")).toBeNull();
@@ -117,7 +121,7 @@ describe("the Memory page", () => {
     expect(active()?.closest("[data-id]")?.dataset["id"]).toBe("b");
   });
 
-  it("corrects a note in place, and a live update does not take his words", async () => {
+  it("keeps a correction until he saves or cancels it, whatever changes meanwhile", async () => {
     const { calls, draw } = await open([note("a"), note("b")]);
     const [first] = rows();
     if (!first) throw new Error("no row");
@@ -126,22 +130,96 @@ describe("the Memory page", () => {
     if (!field) throw new Error("no field");
     expect(active()).toBe(field);
     typed(field, "Better words");
-    draw([note("a"), note("b"), note("c")]);
+
+    // He looks something up elsewhere on the page, and she learns something meanwhile.
+    page.root.querySelector("input")?.focus();
+    draw([note("c", { updatedAt: "2026-12-05" }), note("a", { hits: 4 }), note("b")]);
+    expect(rows().map((row) => row.dataset["id"])).toEqual(["c", "a", "b"]);
+    expect(rows()[1]).toBe(first);
     expect(field.isConnected).toBe(true);
     expect(field.value).toBe("Better words");
+    // Not even a search that does not find it, or the note being gone, takes his words.
+    const search = page.root.querySelector("input");
+    if (!search) throw new Error("no search");
+    typed(search, "nothing like this");
+    expect(field.isConnected).toBe(true);
+    typed(search, "");
+    draw([note("b")]);
+    expect(field.isConnected).toBe(true);
+    draw([note("a"), note("b")]);
+
     buttonNamed(first, "Save").click();
     await settled();
     expect(calls).toEqual([["upsert", { id: "a", kind: "fact", text: "Better words" }]]);
+    draw([note("a", { text: "Better words" }), note("b")]);
+    expect(rows()[0]?.textContent).toContain("Better words");
+    expect(page.root.querySelector("textarea[aria-label='Correct this note']")).toBeNull();
+    expect(active()?.textContent, "the keyboard is back where he was").toBe("Correct");
+  });
 
-    // Once he has left the field, the page catches up.
-    vi.useFakeTimers();
-    try {
-      field.blur();
-      vi.advanceTimersByTime(400);
-      expect(rows()).toHaveLength(3);
-    } finally {
-      vi.useRealTimers();
-    }
+  it("leaves his words in the field when they could not be saved", async () => {
+    await open([note("a")], false);
+    const [first] = rows();
+    if (!first) throw new Error("no row");
+    buttonNamed(first, "Correct").click();
+    const field = first.querySelector("textarea");
+    if (!field) throw new Error("no field");
+    typed(field, "Better words");
+    buttonNamed(first, "Save").click();
+    await settled();
+    expect(field.isConnected).toBe(true);
+    expect(field.value).toBe("Better words");
+
+    buttonNamed(page.root, "Add a note").click();
+    const added = page.root.querySelector(".add-note textarea");
+    if (!added) throw new Error("no field for a new one");
+    typed(added, "I like tea");
+    buttonNamed(page.root, "Remember this").click();
+    await settled();
+    expect(added.value).toBe("I like tea");
+  });
+
+  it("does not take the question away under his hand, and draws what came once he answered", async () => {
+    const { calls, draw } = await open([note("a"), note("b")]);
+    const [first] = rows();
+    if (!first) throw new Error("no row");
+    buttonNamed(first, "Forget").click();
+    draw([note("c", { updatedAt: "2026-12-05" }), note("a", { hits: 9 }), note("b")]);
+    expect(first.isConnected).toBe(true);
+    expect(active()?.textContent, "the harmless answer still has the keyboard").toBe("Keep it");
+    buttonNamed(first, "Forget it").click();
+    await settled();
+    expect(calls).toEqual([["forget", "a"]]);
+    draw([note("c", { updatedAt: "2026-12-05" }), note("b")]);
+    expect(rows().map((row) => row.dataset["id"])).toEqual(["c", "b"]);
+  });
+
+  it("keeps the note under his pointer where it is when a newer one comes in above", async () => {
+    const all = Array.from({ length: 30 }, (_, at) =>
+      note(`n${String(at).padStart(2, "0")}`, { updatedAt: `2026-11-${30 - at}` }),
+    );
+    page.root.className = "wb-main";
+    const { draw } = await open(all);
+    const rowsOnScreen = layOutRows(page, page.root, ".note");
+    page.root.scrollTop = 500;
+    const pointed = rows()[12];
+    if (!pointed) throw new Error("no row");
+    rowsOnScreen.pointAt(pointed);
+    expect(rowsOnScreen.top(pointed)).toBe(100);
+    draw([note("new", { updatedAt: "2026-12-09" }), ...all]);
+    expect(rows()[13], "the same element, moved nowhere").toBe(pointed);
+    expect(rowsOnScreen.top(pointed)).toBe(100);
+    expect(page.root.scrollTop).toBe(550);
+
+    // The note itself went up: the page stays with its neighbour and does not run after it.
+    draw([note("n12", { updatedAt: "2026-12-10" }), note("new", { updatedAt: "2026-12-09" }), ...all.filter(({ id }) => id !== "n12")]);
+    expect(page.root.scrollTop).toBe(600);
+
+    // Pointing at nothing, he keeps the place that the browser keeps for him.
+    rowsOnScreen.pointAt(null);
+    active()?.blur();
+    draw(all);
+    expect(page.root.scrollTop).toBe(600);
   });
 
   it("refuses an empty correction in words and sends nothing", async () => {
@@ -249,7 +327,7 @@ describe("the Automations page", () => {
   it("snoozes and deletes a reminder, asking first only for what is gone", async () => {
     const { lists, calls, said, reloads } = await open();
     lists.update(reminders, orders);
-    expect(row("r2").textContent).toContain("Every day at");
+    expect(row("r2").textContent).toContain("Every day, next");
     buttonNamed(row("r1"), "1 hour later").click();
     await settled();
     expect(calls).toEqual([["snooze", "r1", "1h"]]);
@@ -263,6 +341,35 @@ describe("the Automations page", () => {
     yes?.click();
     await settled();
     expect(calls[1]).toEqual(["delete", "r2"]);
+  });
+
+  it("says at what time a daily one comes, also while it is put off once", async () => {
+    const { lists } = await open();
+    const daily = (dueAt: string): ReminderList => ({
+      ok: true,
+      reminders: [{ id: "r2", text: "Water the plants", dueAt, daily: true, usualTime: "18:00" }],
+    });
+    const at = (hour: number, minute: number): string =>
+      new Date(2126, 11, 1, hour, minute).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+    lists.update(daily(new Date(2126, 11, 1, 18, 0).toISOString()), orders);
+    expect(row("r2").textContent).toContain(`Every day at ${at(18, 0)}, next`);
+    lists.update(daily(new Date(2126, 11, 1, 18, 10).toISOString()), orders);
+    expect(row("r2").textContent).toContain(`Every day at ${at(18, 0)}, next`);
+    expect(row("r2").textContent).toContain(at(18, 10));
+  });
+
+  it("keeps the question about a reminder while the list changes around it", async () => {
+    const { lists, calls } = await open();
+    lists.update(reminders, orders);
+    const asked = row("r1");
+    buttonNamed(asked, "Delete").click();
+    lists.update({ ok: true, reminders: [...reminders.reminders].reverse() }, orders);
+    expect(row("r1")).toBe(asked);
+    expect(asked.querySelector(".confirm")).not.toBeNull();
+    expect(active()?.textContent).toBe("Keep it");
+    active()?.click();
+    expect(asked.querySelector(".confirm")).toBeNull();
+    expect(calls).toEqual([]);
   });
 
   it("reads each watch as a sentence, pauses it and lets it go on", async () => {
@@ -303,7 +410,7 @@ interface ActivityModule {
   createActivityView(
     host: HTMLElementLike,
     handlers: Record<string, unknown>,
-  ): { expert: HTMLElementLike; reload(): Promise<void> };
+  ): { expert: HTMLElementLike; reload(): Promise<void>; renew(): Promise<void> };
 }
 
 describe("the Activity page", () => {
@@ -395,6 +502,141 @@ describe("the Activity page", () => {
     await settled();
     expect(asked).toEqual([100, 200]);
     expect(rows()).toHaveLength(200);
+  });
+});
+
+describe("a list that is drawn again", () => {
+  interface DomModule {
+    setChildren(parent: HTMLElementLike, next: readonly HTMLElementLike[]): void;
+  }
+  it("moves only what is out of place, so that nothing open or focused in the rest is disturbed", async () => {
+    const { setChildren } = await rendererModule<DomModule>("workbench/dom.ts");
+    const make = (name: string): HTMLElementLike => {
+      const node = page.win.document.createElement("button");
+      node.textContent = name;
+      return node as unknown as HTMLElementLike;
+    };
+    const [a, b, c, d, fresh] = ["a", "b", "c", "d", "new"].map(make) as [
+      HTMLElementLike, HTMLElementLike, HTMLElementLike, HTMLElementLike, HTMLElementLike,
+    ];
+    const put: string[] = [];
+    const parent = page.root as unknown as { insertBefore(node: HTMLElementLike, at: unknown): unknown };
+    const insertBefore = parent.insertBefore.bind(parent);
+    parent.insertBefore = (node, at) => {
+      put.push(node.textContent ?? "");
+      return insertBefore(node, at);
+    };
+    const now = (): string => [...page.root.querySelectorAll("button")].map((node) => node.textContent).join("");
+    setChildren(page.root, [a, b, c, d]);
+    expect(now()).toBe("abcd");
+    put.length = 0;
+    c.focus();
+
+    setChildren(page.root, [a, b, c, d]);
+    setChildren(page.root, [fresh, a, b, c, d]);
+    expect(put, "one came in on top").toEqual(["new"]);
+    setChildren(page.root, [fresh, b, c, d]);
+    expect(put, "one is gone").toEqual(["new"]);
+    setChildren(page.root, [b, c, d, fresh]);
+    expect(put, "one went down").toEqual(["new", "new"]);
+    expect(now()).toBe("bcdnew");
+    expect(active()).toBe(c);
+    setChildren(page.root, [d, c, b]);
+    expect(now()).toBe("dcb");
+    expect(active(), "also when it had to move itself").toBe(c);
+  });
+});
+
+describe("searching her record", () => {
+  const all = Array.from({ length: 2_000 }, (_, at): ActivityEntry => ({
+    key: String(2_000 - at),
+    at: new Date(Date.UTC(2026, 11, 1) - at * 60_000).toISOString(),
+    tool: "run_command",
+    detail: at === 1_500 ? "tar -xf holiday.tar" : `ls folder-${at}`,
+    outcome: at === 1_700 ? "failed" : "done",
+    asked: false,
+    by: "her",
+  }));
+  const open = async () => {
+    const { createActivityView } = await rendererModule<ActivityModule>("workbench/activity.ts");
+    const state = { all, asked: [] as number[], away: false, answers: [] as (() => void)[], slow: false };
+    const view = createActivityView(page.root, {
+      everyday: {
+        listActivity: async (limit: number) => {
+          state.asked.push(limit);
+          if (state.slow) await new Promise<void>((answer) => state.answers.push(answer));
+          if (state.away) throw new Error("gone");
+          return { ok: true, entries: state.all.slice(0, limit), more: state.all.length > limit };
+        },
+        undoActivity: async () => ({ ok: true, message: "Put back." }),
+      },
+      setStatus: () => undefined,
+    });
+    await view.reload();
+    const search = page.root.querySelector("input");
+    if (!search) throw new Error("no search");
+    return { view, state, search };
+  };
+  const rows = (): HTMLElementLike[] => [...page.root.querySelectorAll(".activity")];
+
+  it("goes through all of it, and says that it is looking until it did", async () => {
+    const { state, search } = await open();
+    state.slow = true;
+    typed(search, "holiday");
+    expect(page.root.textContent).toContain("Looking through everything she did");
+    expect(page.root.textContent).not.toContain("Nothing found");
+    state.answers.shift()?.();
+    await settled();
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]?.textContent).toContain("holiday.tar");
+    typed(search, "no such thing");
+    expect(page.root.textContent).toContain("Nothing found");
+    expect(state.asked, "read once, however much he types").toEqual([100, 3_000]);
+
+    typed(search, "");
+    expect(rows(), "not two thousand rows at once").toHaveLength(100);
+    buttonNamed(page.root, "Show earlier").click();
+    expect(rows()).toHaveLength(200);
+  });
+
+  it("filters all of it too", async () => {
+    await open();
+    const choose = page.root.querySelector("select");
+    if (!choose) throw new Error("no filter");
+    choose.value = "problem";
+    choose.dispatchEvent(new page.win.Event("change", { bubbles: true }));
+    await settled();
+    expect(rows()).toHaveLength(1);
+  });
+
+  it("does not call nothing found what it could not read", async () => {
+    const { state, search } = await open();
+    state.away = true;
+    typed(search, "holiday");
+    await settled();
+    expect(page.root.textContent).toContain("Not found among the newest");
+    expect(page.root.textContent).not.toContain("Nothing found");
+    state.away = false;
+    buttonNamed(page.root, "Try again").click();
+    await settled();
+    expect(rows()).toHaveLength(1);
+  });
+
+  it("reads only the newest after something new, and shows it with the rest", async () => {
+    const { view, state, search } = await open();
+    typed(search, "folder-1");
+    await settled();
+    const [first] = rows();
+    state.all = [{ ...all[0], key: "2001", at: new Date(Date.UTC(2026, 11, 2)).toISOString(), detail: "ls folder-1-new" } as ActivityEntry, ...all];
+    await view.renew();
+    expect(state.asked).toEqual([100, 3_000, 100]);
+    expect(rows()[0]?.textContent).toContain("folder-1-new");
+    expect(rows()[1]).toBe(first);
+    // Her service is away for a moment: what he found stays.
+    state.away = true;
+    await view.renew();
+    await view.reload();
+    expect(rows()[1]).toBe(first);
   });
 });
 

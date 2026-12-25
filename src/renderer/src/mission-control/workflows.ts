@@ -12,14 +12,14 @@ export interface WorkflowViewItem {
 }
 
 export interface WorkflowsPanelHandlers {
-  onRun(id: string): Promise<void>;
+  onRun(id: string): Promise<unknown>;
   /** Stops the run started here: the step running is stopped and no later step runs. */
-  onCancel?(id: string): Promise<void>;
-  onRatify?(id: string): Promise<void>;
+  onCancel?(id: string): Promise<unknown>;
+  onRatify?(id: string): Promise<unknown>;
   /** Deletes the saved task; the button asks for a second click first. */
-  onRemove?(id: string): Promise<void>;
+  onRemove?(id: string): Promise<unknown>;
   onDiff?(id: string, fromVersion: number, toVersion: number): Promise<string | null>;
-  onExport(id: string): Promise<void>;
+  onExport(id: string): Promise<unknown>;
 }
 
 const STATUS_WORDS: Record<string, string> = {

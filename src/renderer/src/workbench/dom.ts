@@ -84,81 +84,220 @@ export function problemState(
 }
 
 /**
- * Puts these children in `parent`, and touches it only when they are not there already: what is
- * open, focused or scrolled in a child that stays is not disturbed by a live update.
+ * Puts these children in `parent`, in this order, and moves only what is out of place: what is
+ * open, focused, scrolled or pointed at in a child that stays is not disturbed by a live update.
  */
 export function setChildren(parent: HTMLElement, next: readonly HTMLElement[]): void {
-  const now = Array.from(parent.children);
-  if (now.length === next.length && next.every((node, at) => node === now[at])) return;
   const focused = document.activeElement as HTMLElement | null;
-  parent.replaceChildren(...next);
-  if (
-    focused &&
-    focused !== document.activeElement &&
-    next.some((node) => node.contains(focused))
-  ) {
+  const wanted = new Set<Element>(next);
+  for (const node of Array.from(parent.children)) if (!wanted.has(node)) node.remove();
+  let at = parent.firstElementChild;
+  for (const node of next) {
+    if (at !== null && at !== node && at.nextElementSibling === node) {
+      // The one in between went further down: it is taken out, and all that follow stay.
+      at.remove();
+      at = node;
+    }
+    if (at === node) at = node.nextElementSibling;
+    else parent.insertBefore(node, at);
+  }
+  if (focused && focused !== document.activeElement && parent.contains(focused)) {
     focused.focus({ preventScroll: true });
   }
 }
 
+/** Parts in which he is at work: writing, or about to answer "Forget it?". What draws each anew. */
+const drawnBy = new WeakMap<HTMLElement, () => void>();
+
+/** No live update draws this part again until `release`. */
+export function hold(part: HTMLElement): void {
+  part.dataset.held = "yes";
+}
+/** He is done here: what came meanwhile is shown now. */
+export function release(part: HTMLElement): void {
+  if (part.dataset.held === undefined) return;
+  delete part.dataset.held;
+  for (let node: HTMLElement | null = part; node; node = node.parentElement) drawnBy.get(node)?.();
+}
+export function onRelease(part: HTMLElement, draw: () => void): void {
+  drawnBy.set(part, draw);
+}
+export function isHeld(part: HTMLElement): boolean {
+  return part.dataset.held !== undefined || part.querySelector("[data-held]") !== null;
+}
+
+interface PagedList {
+  update(items: readonly unknown[], look: RowLook<never>): HTMLElement;
+  startOver(): void;
+}
+const lists = new WeakMap<HTMLElement, PagedList>();
+
+export interface RowLook<T> {
+  /** What tells one row from the others; no two rows may have the same. */
+  readonly key: (item: T) => string;
+  readonly draw: (item: T) => HTMLElement;
+  /** What stands there when there is no row at all. */
+  readonly empty?: () => HTMLElement;
+  readonly className?: string;
+  /** Rows drawn at first, and with each "Show more". */
+  readonly size?: number;
+}
+
+function createPagedList(first: RowLook<never>): PagedList {
+  const root = el("div", "paged");
+  const list = el("div", first.className ?? "rows");
+  const more = button("", "btn btn-plain more-rows");
+  const size = first.size ?? 60;
+  const rows = new Map<string, { signature: string; node: HTMLElement }>();
+  let items: readonly unknown[] = [];
+  let look = first as unknown as RowLook<unknown>;
+  let shown = size;
+
+  const rowFor = (item: unknown): HTMLElement => {
+    const key = look.key(item);
+    const signature = JSON.stringify(item);
+    const kept = rows.get(key);
+    if (kept && (kept.signature === signature || isHeld(kept.node))) return kept.node;
+    const node = look.draw(item);
+    node.dataset.id = key;
+    rows.set(key, { signature, node });
+    return node;
+  };
+  const draw = (): void => {
+    const before = Array.from(list.children) as HTMLElement[];
+    const next = items.slice(0, shown).map(rowFor);
+    const drawn = new Set(next);
+    before.forEach((node, at) => {
+      if (drawn.has(node) || !isHeld(node)) return;
+      next.splice(Math.min(at, next.length), 0, node);
+      drawn.add(node);
+    });
+    setChildren(list, next);
+    for (const [key, { node }] of rows) if (!drawn.has(node)) rows.delete(key);
+    more.hidden = shown >= items.length;
+    more.textContent = `Show more (${items.length - shown} left)`;
+    setChildren(root, next.length === 0 && look.empty ? [look.empty()] : [list, more]);
+  };
+  onRelease(root, () => keepPlace(root, draw));
+  more.addEventListener("click", () => {
+    const next = items[shown];
+    shown += size;
+    draw();
+    // The button may be gone now: the keyboard goes on at the first new row.
+    if (!more.hidden || next === undefined) return;
+    const row = rowFor(next);
+    row.tabIndex = -1;
+    row.focus({ preventScroll: true });
+  });
+  return {
+    update(next, nextLook) {
+      items = next;
+      look = nextLook as unknown as RowLook<unknown>;
+      draw();
+      return root;
+    },
+    startOver() {
+      shown = size;
+    },
+  };
+}
+
 /**
- * A long list in parts: thousands of rows drawn at once are slow, and nobody reads them at once.
- * How far he opened it is kept on `owner`, which stays when the list is drawn anew.
+ * The list of `owner`, in parts: thousands of rows drawn at once are slow, and nobody reads them
+ * at once. Its rows stay the same elements from one live update to the next: only a row that says
+ * something new is drawn again, and one in which he is at work stays as it is, also when the
+ * thing it is about is gone meanwhile.
  */
 export function pagedList<T>(
   owner: HTMLElement,
   items: readonly T[],
-  draw: (item: T) => HTMLElement,
-  className = "rows",
-  size = 60,
+  look: RowLook<T>,
 ): HTMLElement {
-  const wrap = el("div", "paged");
-  const list = el("div", className);
-  wrap.appendChild(list);
-  let drawn = 0;
-  const more = button("", "btn btn-plain more-rows");
-  const show = (upTo: number): HTMLElement | null => {
-    const next = items.slice(drawn, upTo).map(draw);
-    list.append(...next);
-    drawn += next.length;
-    more.hidden = drawn >= items.length;
-    more.textContent = `Show more (${items.length - drawn} left)`;
-    return next[0] ?? null;
-  };
-  show(Math.max(size, Number(owner.dataset.shown) || 0));
-  if (drawn < items.length) wrap.appendChild(more);
-  more.addEventListener("click", () => {
-    const first = show(drawn + size);
-    owner.dataset.shown = String(drawn);
-    // The button may be gone now: the keyboard goes on at the first new row.
-    if (more.hidden && first) {
-      first.tabIndex = -1;
-      first.focus({ preventScroll: true });
-    }
+  let list = lists.get(owner);
+  if (!list) {
+    list = createPagedList(look as unknown as RowLook<never>);
+    lists.set(owner, list);
+  }
+  return list.update(items, look as unknown as RowLook<never>);
+}
+/** Back to the first part, for when he asks for something else. */
+export function firstPart(owner: HTMLElement): void {
+  lists.get(owner)?.startOver();
+}
+
+const rowsIn = (host: HTMLElement): HTMLElement[] =>
+  Array.from(host.querySelectorAll<HTMLElement>("[data-id]"));
+
+/** Rows looked at around the one he points at, for one that kept its place. */
+const NEIGHBOURS = 10;
+
+/**
+ * Notes where the row under his pointer is on the screen, or the one that has the keyboard, and
+ * gives what scrolls it back there: a press must hit the row he aimed at, also when something new
+ * came in above it. A row that changed its own place is not followed; its neighbour is.
+ */
+function noteRowPlace(host: HTMLElement, before: readonly HTMLElement[], focused: number): () => void {
+  const pointed = before.findIndex((row) => row.matches(":hover"));
+  const from = pointed >= 0 ? pointed : focused;
+  const row = before[from];
+  const view = host.closest(".wb-main")?.getBoundingClientRect();
+  if (!row || !view) return () => undefined;
+  const place = row.getBoundingClientRect();
+  if (place.bottom < view.top || place.top > view.bottom) return () => undefined;
+  const ids = before.map((node) => node.dataset.id);
+  const near: { at: number; top: number }[] = [];
+  before.forEach((node, at) => {
+    if (Math.abs(at - from) <= NEIGHBOURS) near.push({ at, top: node.getBoundingClientRect().top });
   });
-  return wrap;
+  near.sort((a, b) => Math.abs(a.at - from) - Math.abs(b.at - from));
+  return () => {
+    const after = rowsIn(host);
+    const idsAfter = after.map((node) => node.dataset.id);
+    for (const { at, top } of near) {
+      const now = idsAfter.indexOf(ids[at]);
+      const stayed = after[now];
+      if (!stayed) continue;
+      if (ids[at + 1] !== idsAfter[now + 1] && ids[at - 1] !== idsAfter[now - 1]) continue;
+      for (const scroller of [host.closest(".task-list"), host.closest(".wb-main")]) {
+        const moved = stayed.getBoundingClientRect().top - top;
+        if (scroller && Math.abs(moved) >= 1) scroller.scrollTop += moved;
+      }
+      return;
+    }
+  };
 }
 
 /**
- * Draws the rows of `host` anew and puts the keyboard back where it was: on the same button of the
- * same row, or of the one that took its place. Rows carry their id in `data-id`.
+ * Draws `host` anew and leaves him where he is: the row he points at stays under the pointer, and
+ * the keyboard goes back to the same button, of the same row or of the one that took its place.
+ * Rows carry their id in `data-id`.
  */
 export function keepPlace(host: HTMLElement, draw: () => void): void {
   const active = document.activeElement as HTMLElement | null;
-  const row = active && host.contains(active) ? active.closest<HTMLElement>("[data-id]") : null;
-  if (!active || !row) {
-    draw();
+  const inside = active !== null && host.contains(active);
+  const rows = rowsIn(host);
+  const at = inside ? rows.findIndex((row) => row.contains(active)) : -1;
+  const row = rows[at];
+  const place = Array.from(row?.querySelectorAll("button") ?? []).indexOf(active as HTMLButtonElement);
+  const label = active?.textContent;
+  const putBack = noteRowPlace(host, rows, at);
+  draw();
+  putBack();
+  if (!inside || document.activeElement === active) return;
+  if (active.isConnected) {
+    active.focus({ preventScroll: true });
     return;
   }
-  const rowsNow = (): HTMLElement[] => Array.from(host.querySelectorAll<HTMLElement>("[data-id]"));
-  const at = rowsNow().indexOf(row);
-  const label = active.textContent;
-  draw();
-  if (row.isConnected) return;
-  const rows = rowsNow();
-  const next = rows.find((entry) => entry.dataset.id === row.dataset.id) ?? rows[Math.min(at, rows.length - 1)];
+  const now = rowsIn(host);
+  const next = row
+    ? (now.find((entry) => entry.dataset.id === row.dataset.id) ?? now[Math.min(at, now.length - 1)])
+    : host;
   const buttons = Array.from(next?.querySelectorAll("button") ?? []);
-  (buttons.find((node) => node.textContent === label) ?? buttons[0])?.focus({ preventScroll: true });
+  const same =
+    (active.id ? buttons.find((node) => node.id === active.id) : undefined) ??
+    buttons.find((node) => node.textContent === label) ??
+    (row ? (buttons[place] ?? buttons[0]) : undefined);
+  same?.focus({ preventScroll: true });
 }
 
 const waitingDraws = new WeakMap<HTMLElement, () => void>();
@@ -179,44 +318,51 @@ export function drawUnlessTyping(host: HTMLElement, draw: () => void): void {
     draw();
     return;
   }
-  if (!waitingDraws.has(host)) {
-    active.addEventListener(
-      "blur",
-      () => {
-        // After the press that took the focus away, which may be on a button in here.
-        setTimeout(() => {
-          const latest = waitingDraws.get(host);
-          if (latest) drawUnlessTyping(host, latest);
-        }, 300);
-      },
-      { once: true },
-    );
-  }
+  const waits = waitingDraws.has(host);
   waitingDraws.set(host, draw);
+  if (waits) return;
+  active.addEventListener(
+    "blur",
+    () => {
+      // After the press that took the focus away, which may be on a button in here.
+      setTimeout(() => {
+        const latest = waitingDraws.get(host);
+        if (!latest) return;
+        // A field also says "blur" when another window comes to the front, and keeps its place:
+        // then this waits for the next one.
+        waitingDraws.delete(host);
+        drawUnlessTyping(host, latest);
+      }, 300);
+    },
+    { once: true },
+  );
 }
 
 /**
  * Asks once more in place, where he is looking, before something that cannot be taken back.
- * The question takes the row's place; Escape or "Keep it" puts everything back.
+ * The question stays in `host` until he answers it, whatever live updates arrive; Escape or
+ * "Keep it" puts everything back. The answer takes the question away without him, for when
+ * there is nothing left to ask about.
  */
 export function confirmInPlace(
   opener: HTMLButtonElement,
   host: HTMLElement,
-  question: { words: string; yes: string; no?: string },
+  question: { words: string; yes: string; no?: string; /** What it is about. */ about: string },
   work: () => Promise<unknown>,
-): void {
-  if (host.dataset.asking === "yes") return;
-  host.dataset.asking = "yes";
+): () => void {
+  if (isHeld(host)) return () => undefined;
+  hold(host);
   const box = el("div", "confirm");
   box.setAttribute("role", "group");
-  box.setAttribute("aria-label", question.yes);
+  box.setAttribute("aria-label", `${question.yes}: ${question.about.slice(0, 80)}`);
   const no = button(question.no ?? "Keep it");
   const yes = button(question.yes, "btn btn-final");
   const close = (): void => {
-    delete host.dataset.asking;
+    if (!box.isConnected) return;
     box.remove();
     opener.setAttribute("aria-expanded", "false");
     if (opener.isConnected) opener.focus({ preventScroll: true });
+    release(host);
   };
   no.addEventListener("click", close);
   box.addEventListener("keydown", (event) => {
@@ -226,7 +372,7 @@ export function confirmInPlace(
   });
   onPress(yes, async () => {
     await work();
-    if (box.isConnected) close();
+    close();
   });
   const actions = el("div", "actions");
   actions.append(no, yes);
@@ -235,6 +381,7 @@ export function confirmInPlace(
   host.appendChild(box);
   no.focus({ preventScroll: true });
   box.scrollIntoView?.({ block: "nearest" });
+  return close;
 }
 
 const DAY = 86_400_000;

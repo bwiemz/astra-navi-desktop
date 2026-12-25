@@ -11,6 +11,12 @@ import { registerWorkspaceWorkflowSubsystem, WorkflowRunner } from "../src/core/
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
 import { useScriptedLocalModel } from "./helpers/scriptedLocalModel.ts";
+import {
+  buttonNamed,
+  openTestPage,
+  type HTMLElementLike,
+  type TestPage,
+} from "./helpers/workbenchDom.ts";
 import { testDoubleDriver } from "./helpers/workspaceTestDouble.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
@@ -33,76 +39,20 @@ async function makeTempDir(prefix: string): Promise<string> {
   return dir;
 }
 
-class FakeElement {
-  readonly tagName: string;
-  className = "";
-  textContent = "";
-  dataset: Record<string, string> = {};
-  children: FakeElement[] = [];
-  listeners = new Map<string, ((ev: unknown) => void)[]>();
-  attributes = new Map<string, string>();
-  src = "";
-  alt = "";
-  width = 0;
-  tabIndex = -1;
-  type = "";
-  value = "";
-  placeholder = "";
-  min = "";
-  max = "";
-  disabled = false;
-  hidden = false;
-  style: Record<string, string> = {};
-
-  constructor(tagName: string) {
-    this.tagName = tagName.toLowerCase();
-  }
-
-  get childElementCount(): number {
-    return this.children.length;
-  }
-
-  appendChild(child: FakeElement): FakeElement {
-    this.children.push(child);
-    return child;
-  }
-
-  append(...nodes: FakeElement[]): void {
-    this.children.push(...nodes);
-  }
-
-  replaceChildren(...nodes: FakeElement[]): void {
-    this.children = [...nodes];
-  }
-
-  setAttribute(name: string, val: string): void {
-    this.attributes.set(name, val);
-  }
-
-  addEventListener(type: string, fn: (ev: unknown) => void): void {
-    const list = this.listeners.get(type) ?? [];
-    list.push(fn);
-    this.listeners.set(type, list);
-  }
-
-  scrollIntoView(): void {}
-  getBoundingClientRect(): { left: number; top: number; width: number; height: number } {
-    return { left: 0, top: 0, width: 640, height: 360 };
-  }
-
-  findAll(predicate: (el: FakeElement) => boolean): FakeElement[] {
-    const out: FakeElement[] = [];
-    if (predicate(this)) out.push(this);
-    for (const child of this.children) {
-      out.push(...child.findAll(predicate));
-    }
-    return out;
-  }
+/** A document of its own for one test; it goes away with the test. */
+function openPage(): TestPage {
+  const page = openTestPage();
+  cleanups.push(() => page.close());
+  return page;
 }
+const newRoot = (page: TestPage): HTMLElementLike => {
+  const root = page.win.document.createElement("div");
+  page.win.document.body.appendChild(root);
+  return root as unknown as HTMLElementLike;
+};
 
 afterEach(async () => {
   ipcHandlers.clear();
-  delete (globalThis as Record<string, unknown>)["document"];
   while (cleanups.length > 0) {
     const fn = cleanups.pop();
     if (fn) await fn();
@@ -246,29 +196,27 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
   });
 
   it("renders Agent Queue, Virtual Workspaces (with PNG preview & takeover input), and Workflows DOM panels", async () => {
-    (globalThis as Record<string, unknown>)["document"] = {
-      createElement: (tag: string) => new FakeElement(tag),
-    };
+    const page = openPage();
 
     const queueModPath = "../src/renderer/src/mission-control/agentQueue.ts";
     const wsModPath = "../src/renderer/src/mission-control/workspaces.ts";
     const wfModPath = "../src/renderer/src/mission-control/workflows.ts";
     const { renderAgentQueuePanel } = (await import(queueModPath)) as {
-      renderAgentQueuePanel: (container: FakeElement, jobs: unknown[], handlers: unknown) => void;
+      renderAgentQueuePanel: (container: HTMLElementLike, jobs: unknown[], handlers: unknown) => void;
     };
     const { renderWorkspacesPanel } = (await import(wsModPath)) as {
       renderWorkspacesPanel: (
-        container: FakeElement,
+        container: HTMLElementLike,
         workspaces: unknown[],
         handlers: unknown,
         frames?: Record<string, unknown>,
       ) => void;
     };
     const { renderWorkflowsPanel } = (await import(wfModPath)) as {
-      renderWorkflowsPanel: (container: FakeElement, workflows: unknown[], handlers: unknown) => void;
+      renderWorkflowsPanel: (container: HTMLElementLike, workflows: unknown[], handlers: unknown) => void;
     };
 
-    const queueRoot = new FakeElement("div");
+    const queueRoot = newRoot(page);
     const pausedIds: string[] = [];
     renderAgentQueuePanel(
       queueRoot,
@@ -293,31 +241,23 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
         onCancel: async () => undefined,
       },
     );
-    const pauseBtn = queueRoot.findAll(
-      (el) => el.tagName === "button" && el.textContent === "Pause",
-    )[0];
-    expect(pauseBtn).toBeDefined();
-    pauseBtn?.listeners.get("click")?.forEach((fn) => fn({}));
+    buttonNamed(queueRoot, "Pause").click();
     expect(pausedIds).toEqual(["q1"]);
-    expect(queueRoot.findAll((el) => el.className === "card-title")[0]?.textContent).toBe(
-      "Background jobs",
-    );
-    const formRoot = new FakeElement("div");
+    expect(queueRoot.querySelector(".card-title")?.textContent).toBe("Background jobs");
+    const formRoot = newRoot(page);
     renderAgentQueuePanel(formRoot, [], {
       onPause: async () => undefined,
       onResume: async () => undefined,
       onCancel: async () => undefined,
       onEnqueue: async () => undefined,
     });
-    const jobInput = formRoot.findAll((el) => el.tagName === "input" && el.type === "text")[0];
-    expect(jobInput?.placeholder).toBe("New background job...");
-    expect(jobInput?.attributes.get("aria-label")).toBe("New background job title");
-    expect(formRoot.findAll((el) => el.tagName === "button")[0]?.textContent).toBe("Add job");
-    expect(
-      formRoot.findAll((el) => el.attributes.get("aria-label") === "Job priority"),
-    ).toHaveLength(1);
+    const jobInput = formRoot.querySelector("input[type='text']");
+    expect(jobInput?.getAttribute("placeholder")).toBe("New background job...");
+    expect(jobInput?.getAttribute("aria-label")).toBe("New background job title");
+    expect(formRoot.querySelector("button")?.textContent).toBe("Add job");
+    expect(formRoot.querySelectorAll("[aria-label='Job priority']")).toHaveLength(1);
 
-    const wsRoot = new FakeElement("div");
+    const wsRoot = newRoot(page);
     const sentInputs: unknown[] = [];
     renderWorkspacesPanel(
       wsRoot,
@@ -354,12 +294,16 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
         },
       },
     );
-    const imgEl = wsRoot.findAll((el) => el.tagName === "img")[0];
-    expect(imgEl?.src).toBe("data:image/png;base64,iVBORw0KGgo=");
-    imgEl?.listeners.get("click")?.forEach((fn) => fn({ clientX: 320, clientY: 180 }));
+    const imgEl = wsRoot.querySelector("img");
+    if (!imgEl) throw new Error("no picture of her screen");
+    expect(imgEl.getAttribute("src")).toBe("data:image/png;base64,iVBORw0KGgo=");
+    Object.assign(imgEl, {
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 360 }),
+    });
+    imgEl.dispatchEvent(new page.win.MouseEvent("click", { clientX: 320, clientY: 180 }));
     expect(sentInputs).toHaveLength(1);
 
-    const wfRoot = new FakeElement("div");
+    const wfRoot = newRoot(page);
     const runIds: string[] = [];
     renderWorkflowsPanel(
       wfRoot,
@@ -383,22 +327,15 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
         onExport: async () => undefined,
       },
     );
-    const runBtn = wfRoot.findAll(
-      (el) => el.tagName === "button" && el.textContent === "Run it now",
-    )[0];
-    runBtn?.listeners.get("click")?.forEach((fn) => fn({}));
+    buttonNamed(wfRoot, "Run it now").click();
     expect(runIds).toEqual(["wf-1"]);
   });
 
   it("hydrates M4 panels from window.workbench.missionControl and dispatches multiplexed actions once without double-dispatch", async () => {
-    (globalThis as Record<string, unknown>)["document"] = {
-      createElement: (tag: string) => new FakeElement(tag),
-      createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
-    };
-
+    const page = openPage();
     const actMissionSpy = vi.fn(async () => ({ ok: true, message: "ok" }));
     const onActionCalls: { id: string; action: string }[] = [];
-    (globalThis as Record<string, unknown>)["window"] = {
+    Object.assign(page.win, {
       workbench: {
         missionControl: {
           getSnapshot: async () => ({
@@ -444,20 +381,17 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
           actMission: actMissionSpy,
         },
       },
-    };
-    cleanups.push(async () => {
-      delete (globalThis as Record<string, unknown>)["window"];
     });
 
     const missionsModPath = "../src/renderer/src/mission-control/missions.ts";
     const { renderMissionsPanel } = (await import(missionsModPath)) as {
       renderMissionsPanel: (
-        container: FakeElement,
+        container: HTMLElementLike,
         missions: unknown[],
         onAction: (id: string, action: string) => Promise<void>,
       ) => void;
     };
-    const root = new FakeElement("div");
+    const root = newRoot(page);
     renderMissionsPanel(
       root,
       [],
@@ -467,13 +401,8 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     );
     await new Promise((r) => setTimeout(r, 20));
 
-    const pauseBtn = root.findAll((el) => el.tagName === "button" && el.textContent === "Pause")[0];
-    const runBtn = root.findAll((el) => el.tagName === "button" && el.textContent === "Run it now")[0];
-    expect(pauseBtn).toBeDefined();
-    expect(runBtn).toBeDefined();
-
-    pauseBtn?.listeners.get("click")?.forEach((fn) => fn({}));
-    runBtn?.listeners.get("click")?.forEach((fn) => fn({}));
+    buttonNamed(root, "Pause").click();
+    buttonNamed(root, "Run it now").click();
     await vi.waitFor(() => {
       expect(onActionCalls).toEqual([
         { id: "q-wb", action: "queue:pause" },
@@ -621,13 +550,11 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
     expect(jobs.find((j) => j.id === "q-prio-1")?.priority).toBe(7);
 
     // workflows.ts renders "Ratify" button when status === "proposed"
-    (globalThis as Record<string, unknown>)["document"] = {
-      createElement: (tag: string) => new FakeElement(tag),
-    };
+    const page = openPage();
     const wfModPath = "../src/renderer/src/mission-control/workflows.ts";
     const { renderWorkflowsPanel } = (await import(wfModPath)) as {
       renderWorkflowsPanel: (
-        container: FakeElement,
+        container: HTMLElementLike,
         workflows: unknown[],
         actions: {
           onRun: (id: string) => Promise<void>;
@@ -637,7 +564,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
         },
       ) => void;
     };
-    const wfRoot = new FakeElement("div");
+    const wfRoot = newRoot(page);
     const ratifiedIds: string[] = [];
     renderWorkflowsPanel(
       wfRoot,
@@ -662,11 +589,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
         onExport: async () => undefined,
       },
     );
-    const ratifyBtn = wfRoot.findAll(
-      (el) => el.tagName === "button" && el.textContent === "Allow this task",
-    )[0];
-    expect(ratifyBtn).toBeDefined();
-    ratifyBtn?.listeners.get("click")?.forEach((fn) => fn({}));
+    buttonNamed(wfRoot, "Allow this task").click();
     expect(ratifiedIds).toEqual(["wf-prop-ui"]);
   });
 
@@ -1041,15 +964,11 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
   }, testLimit(30_000));
 
   it("renders Policy Replay panel with Ratification-Gated Compiled Skills copy instead of Preview Only (F16d/F17f)", async () => {
-    (globalThis as Record<string, unknown>)["document"] = {
-      createElement: (tag: string) => new FakeElement(tag),
-      createElementNS: (_ns: string, tag: string) => new FakeElement(tag),
-    };
-
+    const page = openPage();
     const policyReplayPath = "../src/renderer/src/mission-control/policyReplay.ts";
     const { renderPolicyReplayPanel } = (await import(policyReplayPath)) as {
       renderPolicyReplayPanel: (
-        container: FakeElement,
+        container: HTMLElementLike,
         policyGraph: {
           ok: boolean;
           counts: { critical: number; warning: number; info: number };
@@ -1067,7 +986,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       ) => void;
     };
 
-    const root = new FakeElement("div");
+    const root = newRoot(page);
     renderPolicyReplayPanel(
       root,
       {
@@ -1101,9 +1020,7 @@ describe("Mission Control M4 IPC & Dashboard Panels", () => {
       },
     );
 
-    const collectText = (el: FakeElement): string =>
-      [el.textContent, ...el.children.map((c) => collectText(c))].join("\n");
-    const text = collectText(root);
+    const text = root.textContent;
     expect(text).toContain("Compiled Skills (1)");
     expect(text).toContain("Ratification-Gated");
     expect(text).toContain("skill:<slug>");
