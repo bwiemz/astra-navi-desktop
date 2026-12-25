@@ -221,7 +221,18 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       try { voicePlaybackSources[i].disconnect(); } catch (e) { /* ignore */ }
     }
     voicePlaybackSources = [];
+    allWasHeard();
+  }
+  // She is still speaking as long as something that has come can be heard.
+  function noMoreToCome() {
+    if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
+  }
+  // An audio context that is left open keeps the phone's loudspeaker awake.
+  function allWasHeard() {
+    var ctx = voicePlaybackCtx;
+    voicePlaybackCtx = null;
     voicePlaybackNextAt = 0;
+    if (ctx) { try { ctx.close(); } catch (e) { /* ignore */ } }
     setVoiceSpeaking(false);
   }
   var NOT_HEARD = "That could not be heard. Say it again.";
@@ -245,7 +256,8 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     if (turnHeard()) trouble("That did not reach her. Say it again.");
   }
   function playVoiceReplyChunk(arrayBuffer) {
-    if (!arrayBuffer || arrayBuffer.byteLength <= 2) return;
+    if (voiceReplyDropped || !arrayBuffer || arrayBuffer.byteLength <= 2) return;
+    if (document.hidden) { interruptVoiceReply(); return; }
     turnHeard();
     setVoiceSpeaking(true);
     var AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -273,7 +285,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
         bufferSource.onended = function () {
           var idx = voicePlaybackSources.indexOf(bufferSource);
           if (idx >= 0) voicePlaybackSources.splice(idx, 1);
-          if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
+          if (idx >= 0 && voicePlaybackSources.length === 0) allWasHeard();
         };
         bufferSource.start(startAt);
       }
@@ -308,6 +320,8 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     }
   }
   function interruptVoiceReply() {
+    // Some of it may be on its way still.
+    voiceReplyDropped = true;
     stopVoicePlayback();
     turnHeard();
     if (voiceWs && voiceWs.readyState === 1) {
@@ -393,6 +407,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
             try { msg = JSON.parse(data); } catch (e) { return; }
             if (!msg || typeof msg !== "object") return;
             if (msg.type === "started") {
+              voiceReplyDropped = false;
               if (msg.replySampleRate > 0) voiceReplyRate = msg.replySampleRate;
             } else if (msg.type === "transcript") {
               turnHeard();
@@ -402,12 +417,12 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
             } else if (msg.type === "reply-end") {
               // The end of it with no words in between: there were none she could make out.
               if (turnHeard() && !msg.transcript && !msg.reply) trouble(NOT_HEARD);
-              if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
+              noMoreToCome();
             } else if (msg.type === "error" && msg.code === "utterance-too-long") {
               if (msg.turnId === activeVoiceTurnId) minuteIsOver();
             } else if (msg.type === "error") {
               turnHeard();
-              setVoiceSpeaking(false);
+              noMoreToCome();
               trouble(msg.error || "She could not hear you. Try again.");
             }
             return;
@@ -423,7 +438,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
         });
         sock.addEventListener("close", function () {
           if (voiceWs !== sock) return;
-          setVoiceSpeaking(false);
+          noMoreToCome();
           voiceSocketGone();
         });
         // One that never opened: what was said goes another way. One that was open had it.
@@ -489,8 +504,10 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       ? "She listens for a minute at a time. What you said so far is on its way to her."
       : "The microphone did not open. Tap it again when you want to talk.");
   }
-  // Out of sight nobody can tap the arrow any more, so nothing goes on listening there.
-  function leftWhileListening() {
+  // Out of sight nobody can tap the arrow any more, so nothing goes on listening there. Nor does
+  // she talk on to nobody: her words are in the conversation.
+  function leftWhileTalking() {
+    if (voiceSpeaking) interruptVoiceReply();
     if (!voiceRecording) return;
     cancelVoiceCapture();
     trouble("She stopped listening when you left this page, and nothing of it was used. Say it again when you like.");
@@ -1012,7 +1029,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   });
 
   document.addEventListener("visibilitychange", function () {
-    if (document.hidden) leftWhileListening();
+    if (document.hidden) leftWhileTalking();
     // A phone puts a sleeping page's connection down; pick it up again when looked at.
     // Nobody noticed that it was gone when the phone slept too: long silence says so.
     if (!document.hidden && token && session && (outOfReach ||

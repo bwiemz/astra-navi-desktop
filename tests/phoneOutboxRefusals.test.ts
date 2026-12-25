@@ -245,7 +245,12 @@ describe("the iOS offline outbox and what the station answers", () => {
     const swift = await core("OfflineOutboxQueue.swift");
     expect(swift).toMatch(/\[refusalSummary, heldBack\.map \{ "Still queued: /);
     const intents = await app("AstraAppIntents.swift");
-    expect(intents).toMatch(/let flushed = await outbox\.flush\(using: station\)/);
+    expect(intents).toMatch(
+      /let \(fate, flushed\) = await OfflineOutboxQueue\.shared\.tell\(prompt, for: station\)/,
+    );
+    expect(swift).toMatch(
+      /let flushed = sending \? await flush\(using: station, transport: transport\)/,
+    );
     expect(intents).toMatch(/let station = await AstraIntentStationConfig\.paired\(\)/);
     expect(intents).toMatch(/return await StationCredentialStore\.shared\.paired\n/);
     expect(intents).toMatch(/flushed\.notice/);

@@ -34,6 +34,44 @@ final class OfflineOutboxQueueTests: XCTestCase {
 
     // MARK: - the rule
 
+    /// iOS starts the app for the watch while the phone is locked, and the same process goes on
+    /// once it is unlocked. A folder stands in for the file that can't be read.
+    func testWhatCouldNotBeReadWhileTheDeviceWasLockedIsNotLost() async throws {
+        let file = temporaryQueueFile()
+        defer { removeQueueFile(file) }
+        _ = await OfflineOutboxQueue(fileURL: file).enqueue("Before.")
+        let kept = try Data(contentsOf: file)
+        let manager = FileManager.default
+        func lock() throws {
+            try? manager.removeItem(at: file)
+            try manager.createDirectory(at: file, withIntermediateDirectories: true)
+        }
+        func unlock() throws {
+            try manager.removeItem(at: file)
+            try kept.write(to: file)
+        }
+
+        try lock()
+        let queue = OfflineOutboxQueue(fileURL: file)
+        let unread = await queue.list()
+        XCTAssertTrue(unread.isEmpty)
+        _ = await queue.enqueue("Meanwhile.")
+        try unlock()
+        let all = await queue.list().map(\.text)
+        XCTAssertEqual(all, ["Before.", "Meanwhile."])
+        let nextStart = await OfflineOutboxQueue(fileURL: file).list().map(\.text)
+        XCTAssertEqual(nextStart, ["Before.", "Meanwhile."])
+
+        // The pairing ends meanwhile: nothing of it comes back.
+        try lock()
+        let ended = OfflineOutboxQueue(fileURL: file)
+        await ended.removeAll()
+        XCTAssertFalse(manager.fileExists(atPath: file.path))
+        try kept.write(to: file)
+        let left = await ended.list()
+        XCTAssertTrue(left.isEmpty)
+    }
+
     func testEveryAnswerMeansWhatTheSharedFixtureSaysItMeans() throws {
         let fixture = try ProtocolFixture.load()
         XCTAssertGreaterThanOrEqual(fixture.rows.count, 20)
@@ -69,6 +107,7 @@ final class OfflineOutboxQueueTests: XCTestCase {
             let queued = await queue.enqueue(
                 item.text,
                 kind: item.kind,
+                id: item.id,
                 commandName: item.commandName,
                 commandArgs: item.commandArgs
             )
@@ -407,7 +446,7 @@ final class OfflineOutboxQueueTests: XCTestCase {
         XCTAssertEqual(done.sent, 2)
         XCTAssertEqual(StationStub.requests().count, 2)
         let bodies = StationStub.requests().map { jsonObject($0.body) }
-        XCTAssertEqual(bodies, [["text": "first"] as NSDictionary, ["text": "second"] as NSDictionary])
+        XCTAssertEqual(bodies.map { $0?["text"] as? String }, ["first", "second"])
     }
 }
 

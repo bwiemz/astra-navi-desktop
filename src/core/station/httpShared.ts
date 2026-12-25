@@ -122,11 +122,19 @@ export class Taken<T> {
     this.limit = limit;
   }
 
-  /** `take` ends when the message is taken, and throws when it is not: then it may come again. */
-  once(id: unknown, take: () => Promise<T>): Promise<T> {
+  /**
+   * `take` ends when the message is taken, and throws when it is not: then it may come again. A
+   * copy that comes meanwhile waits for that, and is taken itself when nothing came of the first.
+   */
+  async once(id: unknown, take: () => Promise<T>): Promise<T> {
     if (typeof id !== "string" || !MESSAGE_ID.test(id)) return take();
-    const known = this.byId.get(id);
-    if (known) return known;
+    for (let known = this.byId.get(id); known; known = this.byId.get(id)) {
+      try {
+        return await known;
+      } catch {
+        // Not taken, and no longer kept.
+      }
+    }
     const taking = take();
     this.byId.set(id, taking);
     taking.catch(() => {

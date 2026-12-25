@@ -378,6 +378,7 @@ export async function handleCompanionPttRoute(
     if (typeof waitHeader === "string" && /^\d{1,5}$/.test(waitHeader.trim())) {
       waitForReplyMs = Math.max(0, Math.min(30_000, Number(waitHeader.trim())));
     }
+    id = request.headers["x-message-id"];
     const raw = await readBinary(request, MAX_VOICE_BYTES);
     words = async () =>
       heard(

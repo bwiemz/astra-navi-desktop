@@ -655,6 +655,9 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
     public let queuedNotifications: Int
     public let presenceState: PresenceState
     public let updatedAt: Date
+    /// On the watch: the certificate fingerprint of the PC all of this is from. Public pairing
+    /// metadata, never a secret.
+    public var station: String?
 
     enum CodingKeys: String, CodingKey {
         case mood
@@ -676,6 +679,7 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
         case queuedNotifications
         case presenceState
         case updatedAt
+        case station
     }
 
     public init(
@@ -789,6 +793,7 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
         queuedNotifications = try c.decodeIfPresent(Int.self, forKey: .queuedNotifications) ?? 0
         presenceState = try c.decodeIfPresent(PresenceState.self, forKey: .presenceState) ?? .unknown
         updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        station = try c.decodeIfPresent(String.self, forKey: .station)
     }
 
     /// Reads the last non-secret widget snapshot from the given `UserDefaults` suite.
@@ -803,7 +808,7 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
 
     /// The same news with another time.
     public func at(_ date: Date) -> CompanionWidgetSnapshot {
-        CompanionWidgetSnapshot(
+        var same = CompanionWidgetSnapshot(
             mood: mood,
             displayStatus: displayStatus,
             activeMissionTitle: activeMissionTitle,
@@ -824,6 +829,8 @@ public struct CompanionWidgetSnapshot: Codable, Equatable, Sendable {
             presenceState: presenceState,
             updatedAt: date
         )
+        same.station = station
+        return same
     }
 
     /// Whether a widget has something else to show than for `other`. The system allows a widget

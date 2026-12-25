@@ -27,6 +27,8 @@ Every sensitive permission is **opt-in** and off by default unless you explicitl
 
 The iPhone app (`ios-app/`, not in a store) has its own Home/Away switch, also off by default. It compares the Wi-Fi's router with your home one on the phone and sends your PC only `"home"` or `"away"`, the time, whether Wi-Fi or Bluetooth showed it, and the phone's name: no Wi-Fi name, no router and no hash of one.
 
+What you write or say in the iPhone app and on the Apple Watch goes to your paired PC only, from the watch also by way of your iPhone. When you use Siri or dictation, Apple turns your speech into words under its own terms. Each message carries a random number (what you say on the page in the iPhone app does not), so that the PC takes it once when it has to be sent again; the PC keeps the last few hundred of them in its memory until Astra closes, and they say nothing about you. The microphone is on only while you talk to her. The watch reads her answers aloud with its own voice, on the watch.
+
 ## 3. Data Storage, Security & Deletion
 
 - Pairing tokens and session credentials are encrypted at rest inside **Android KeyStore (AES-256-GCM)** with `android:allowBackup="false"` (no Android cloud backup) and `android:usesCleartextTraffic="false"` (no unencrypted HTTP).

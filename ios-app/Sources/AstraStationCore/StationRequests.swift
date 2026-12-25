@@ -30,6 +30,12 @@ public enum StationRequests {
     public static let handoffThreadPath = "/api/handoff/thread"
     public static let missionInboxPath = "/api/mission/inbox"
     public static let missionInboxActPath = "/api/mission/inbox/act"
+    /// The PC takes a message with the same id once. It is made when the words are written or
+    /// spoken, and stays with them on every way and every try: straight, through the iPhone, from
+    /// the queue. An answer that is lost on its way then never has her hear them twice.
+    public static let messageIdKey = "id"
+    /// The same beside a body that is not JSON.
+    public static let messageIdHeader = "X-Message-Id"
     public static let timeout: TimeInterval = 8
     /// Longer timeout for Push-to-Talk turns that wait for Astra's reply (`waitForReplyMs`).
     public static let pttTimeout: TimeInterval = 25
@@ -54,7 +60,7 @@ public enum StationRequests {
     public static func body(for item: OfflineOutboxQueue.OutboxItem) -> [String: Any] {
         switch item.kind {
         case .say, .note:
-            return ["text": item.text]
+            return ["text": item.text, messageIdKey: item.id.uuidString]
         case .command:
             return [
                 "command": item.commandName ?? item.text,

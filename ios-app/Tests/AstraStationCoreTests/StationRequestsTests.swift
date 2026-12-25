@@ -110,13 +110,12 @@ final class StationRequestsTests: XCTestCase {
         XCTAssertNil(unsigned.session)
     }
 
-    func testWhatIsSaidGoesToSayAsItsText() throws {
+    func testWhatIsSaidGoesToSayAsItsTextWithItsId() throws {
         let fixture = try ProtocolFixture.load()
         let credentials = try fixture.credentials(session: "{session}")
         for kind in [OfflineOutboxQueue.EntryKind.say, .note] {
-            let request = try XCTUnwrap(
-                StationRequests.request(sending: item("Water the plants.", kind: kind), with: credentials)
-            )
+            let said = item("Water the plants.", kind: kind)
+            let request = try XCTUnwrap(StationRequests.request(sending: said, with: credentials))
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(request.url?.absoluteString, "https://127.0.0.1:47821/say")
             XCTAssertEqual(
@@ -130,7 +129,7 @@ final class StationRequestsTests: XCTestCase {
             XCTAssertEqual(request.timeoutInterval, 8)
             XCTAssertEqual(
                 jsonObject(try XCTUnwrap(request.httpBody)),
-                ["text": "Water the plants."] as NSDictionary
+                ["text": "Water the plants.", "id": said.id.uuidString] as NSDictionary
             )
         }
     }
