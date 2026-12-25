@@ -14,6 +14,7 @@ import {
   ReadArgs,
   writtenOut,
   type FlagSpec,
+  type GitLine,
   type GitNames,
   type GitShown,
   type Operand,
@@ -124,6 +125,8 @@ export interface GitSetting {
   folder: string;
   /** True when the shell may be in a folder below that one. */
   loose: boolean;
+  /** The folder a command starts in. */
+  workspace: string;
   home: string;
   /** What a variable of the shell holds (`GIT_DIR`), when the line sets it. */
   variable: (name: string) => string | undefined;
@@ -239,8 +242,13 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
   const top = tree ?? (kept === null ? natural : folder);
   const rest = args.slice(at + 1).map(ledInto(top));
   const own: Repository = { folder, loose, home, top, magic, changed };
+  const way = relative(setting.workspace, setting.folder);
+  // What the shell's variables say is not on the line, and nothing goes to another drive.
+  const isTold = variable("GIT_DIR") !== undefined || variable("GIT_WORK_TREE") !== undefined;
+  const words = ["git", ...args.slice(0, at)];
+  const start = isTold || isAbsolute(way) || words.some(hasMark) ? null : { folder: way, words };
   const readIn = (repository: Repository): GitReading => ({
-    ...new GitCommand(subcommand, rest, repository, args.slice(0, at + 1)).reading(),
+    ...new GitCommand(subcommand, rest, repository, start).reading(),
     subcommand,
   });
   const here = kept === null ? own : { ...own, gitDir: kept };
@@ -311,20 +319,15 @@ class GitCommand {
   private readonly at: Repository;
   private readonly kept: KeptNames;
   private readonly onDiskNow = new Map<string, boolean>();
-  /** The command from `git` on, as it is offered again with something left out. */
-  private readonly line: readonly string[];
+  /** The words in front of the subcommand; null when they do not say it all. */
+  private readonly start: GitLine | null;
 
-  constructor(
-    subcommand: string,
-    args: readonly string[],
-    at: Repository,
-    start: readonly string[],
-  ) {
+  constructor(subcommand: string, args: readonly string[], at: Repository, start: GitLine | null) {
     this.subcommand = subcommand;
     this.args = args;
     this.at = at;
     this.kept = new KeptNames(at);
-    this.line = ["git", ...start, ...args];
+    this.start = start;
   }
 
   reading(): FileReading {
@@ -360,13 +363,14 @@ class GitCommand {
     if (subcommand === "clone") {
       const from = new ReadArgs(args, { short: "bouc", long: flagNames("branch depth origin") })
         .operands[0];
-      if (from === undefined || from.includes(":")) return { operands: [] };
-      const { path: folder, rest } = locate(from, this.at.folder, this.at.loose, this.at.home);
-      const source = { ...this.at, folder, top: folder, loose: rest.length > 0 };
+      const source = from?.replace(/^file:\/\//, "");
+      if (source === undefined || source.includes(":")) return { operands: [] };
+      const { path: folder, rest } = locate(source, this.at.folder, this.at.loose, this.at.home);
+      const cloned = { ...this.at, folder, top: folder, loose: rest.length > 0 };
       return {
         operands: [
-          { ...this.fromHere(from), unsure: true },
-          { text: ".", from: folder, shown: anyOfThem(new KeptNames(source).all()) },
+          { ...this.fromHere(source), unsure: true },
+          { text: ".", from: folder, shown: anyOfThem(new KeptNames(cloned).all()) },
         ],
       };
     }
@@ -511,6 +515,7 @@ class GitCommand {
     const { folder, loose, home, top } = this.at;
     // A wildcard may well stand for two.
     if (words.length !== 2 && !words.some(hasMark)) return false;
+    if (words.some((word) => this.isOnlySpec(word))) return false;
     const depth = relative(top, folder).split(sep).filter(Boolean).length;
     return words.some((word) => {
       if (isOutside(relative(top, locate(word, folder, loose, home).path))) return true;
@@ -521,6 +526,13 @@ class GitCommand {
         return left < 0;
       });
     });
+  }
+
+  /** Whether a word is a pathspec and no file (`:(exclude)taxes`), which stops such a comparison. */
+  private isOnlySpec(word: string): boolean {
+    const { folder, loose, home } = this.at;
+    if (!word.startsWith(":") || loose || hasMark(word)) return false;
+    return lookUp(locate(word, folder, loose, home).path, false) === "nothing";
   }
 
   /** What is in the changes themselves. */
@@ -543,7 +555,7 @@ class GitCommand {
         : read.has("u", "include-untracked")
           ? "too"
           : "no";
-      const command = ["git", "diff", `${revision}^1`, revision];
+      const command = ["diff", `${revision}^1`, revision];
       return [...named, ...this.shows(kept.ofStash(revision, untracked), limits, { command })];
     }
     if (isCompared) {
@@ -556,7 +568,12 @@ class GitCommand {
       const disk =
         subcommand !== "diff-tree" && !areTwo(revisions) && !read.has("cached", "staged");
       const names = kept.ofDifference(read, revisions, subcommand);
-      return [...named, ...this.shows(names, limits, { disk })];
+      const areFiles =
+        subcommand === "diff" &&
+        revisions.length === 0 &&
+        specs.length === 2 &&
+        !specs.some((spec) => this.isOnlySpec(spec));
+      return [...named, ...this.shows(names, limits, { disk, areFiles })];
     }
     const how =
       subcommand === "show"
@@ -569,7 +586,10 @@ class GitCommand {
           : subcommand === "reflog"
             ? { how: ["-g"] }
             : {};
-    return [...named, ...this.shows(kept.ofCommits(read, words, how), limits)];
+    // `stash list` takes no paths, and to these two it is the commits that a path chooses.
+    const takesPaths = inner !== "list" && !read.has("full-diff", "follow");
+    const names = kept.ofCommits(read, words, how);
+    return [...named, ...this.shows(names, limits, takesPaths ? {} : { command: null })];
   }
 
   private grep(): Operand[] {
@@ -698,15 +718,16 @@ class GitCommand {
 
   /**
    * What git shows, as far as it is within `limits`. `disk` for what is on disk, compared with or
-   * searched for what git has; null for what git cannot be asked.
+   * searched for what git has; `areFiles` for two paths that are compared as they are on disk where
+   * there is no repository; null for what git cannot be asked.
    */
   private shows(
     names: Names | null,
     limits: Limits | null,
-    how: { command?: readonly string[] | null; disk?: boolean } = {},
+    how: { command?: readonly string[] | null; disk?: boolean; areFiles?: boolean } = {},
   ): Operand[] {
     const { loose, changed } = this.at;
-    const { command = this.line, disk = false } = how;
+    const { command = [this.subcommand, ...this.args], disk = false, areFiles = false } = how;
     if (names?.names.length === 0) return [];
     const isKnown = names !== null && !loose;
     const later =
@@ -720,8 +741,12 @@ class GitCommand {
       now,
       ...(later ? { later } : {}),
       sure: isKnown && names.sure && changed !== "everything",
+      elsewhere: changed === "everything" ? "unknown" : areFiles ? "files" : "nothing",
       // Read literally, no path says what to leave out.
-      command: command?.some(hasMark) || this.at.magic.has("literal") ? null : command,
+      command:
+        !command || !this.start || command.some(hasMark) || this.at.magic.has("literal")
+          ? null
+          : { ...this.start, words: [...this.start.words, ...command] },
     };
     const within = limits ? { limits } : {};
     return [
@@ -824,7 +849,7 @@ function nameOnly(files: readonly InRevision[]): Operand[] {
 
 /** What is shown when it may be any of the files that are named. */
 function anyOfThem(now: readonly GitNames[]): GitShown {
-  return { now, sure: false, command: null };
+  return { now, sure: false, elsewhere: "nothing", command: null };
 }
 
 function namesOnly(question: GitNames | null): Names | null {

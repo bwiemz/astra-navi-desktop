@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
@@ -38,6 +39,12 @@ function policy(path: string, options: ExclusionPolicyOptions = {}): ExclusionPo
   const made = new ExclusionPolicy({ home, workspace, ...options });
   made.addRule({ paths: [path], urls: [], apps: [] });
   return made;
+}
+
+function commitAll(): void {
+  const who = ["-c", "user.email=t@example.com", "-c", "user.name=t"];
+  execFileSync("git", ["add", "."], { cwd: workspace });
+  execFileSync("git", [...who, "commit", "-qm", "all"], { cwd: workspace });
 }
 
 const later = (): number => performance.now() + 60_000;
@@ -250,10 +257,12 @@ describe.skipIf(!onPosix)("a command over a whole project, with a rule such as *
       });
     }
     // Git shows nothing of a folder it is told to ignore.
-    folder(".git");
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
     writeFileSync(join(workspace, ".gitignore"), "node_modules/\n");
     expect(await judge("git diff", policy("**/taxes/**"))).toEqual({ decision: "allow" });
-    folder("mine", "taxes");
+    writeFileSync(join(folder("mine", "taxes"), "2026.txt"), "x\n");
+    commitAll();
+    writeFileSync(join(workspace, "mine", "taxes", "2026.txt"), "y\n");
     for (const command of WHOLE) {
       await expect(judge(command, policy("**/taxes/**")), command).rejects.toThrow(
         'includes excluded path "**/taxes/**"',

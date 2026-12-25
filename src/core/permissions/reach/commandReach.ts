@@ -1555,8 +1555,9 @@ class LineReader {
       if (!this.spend(PER_GIT_COMMAND * state.folders.length)) return same(this.wrote(state));
       const changed = state.gitWrote ? "everything" : state.wrote ? "files" : "nothing";
       const variable = (name: string): string | undefined => state.variables.get(name)?.[0];
+      const { home, workspace } = this;
       const readings = state.folders.map(({ path, loose }) =>
-        gitReading(rest, { folder: path, loose, home: this.home, variable, changed }),
+        gitReading(rest, { folder: path, loose, workspace, home, variable, changed }),
       );
       const named = this.namedPaths(
         rest.filter((word) => !isExcludingPathspec(word)),
