@@ -131,7 +131,7 @@ describe("the two switches, from the settings page to the engine", () => {
     // never the kind of rest that cuts her off
     expect(handler).not.toMatch(/speaker\(\)\?\.rest\(\)|speaker\(\)\?\.stop\(\)/);
     expect(main).toContain("{ asleepFor: brainAsleepFor }");
-    const page = await source("src/renderer/src/main.ts");
+    const page = await source("src/renderer/src/main/whatsOn.ts");
     expect(page).toContain("Resting: she gave the graphics card back to ${forGame}.");
   });
 });

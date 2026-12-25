@@ -5,6 +5,8 @@ import type {
   PermissionRiskLevel,
   VoiceState,
 } from "../../shared/ipc.ts";
+import { ACTION_WORDS, QUESTION_WORDS } from "../../shared/plainWords.ts";
+import { SENT, UNDO, type QuestionFacts } from "../../shared/questionFacts.ts";
 
 /**
  * The parts of her window's conversation view that are plain reckoning, kept apart from
@@ -376,41 +378,34 @@ export class Latest {
 
 // ---------- an approval question ----------
 
-/**
- * Says, in words, that a box holds more than it shows. Null when all of it is on show.
- * `lines` is how many lines the text has as written (a long line wraps into several).
- */
-export function scrollHint(
-  lines: number,
-  box: { scrollTop: number; clientHeight: number; scrollHeight: number },
-): string | null {
-  if (box.scrollHeight <= box.clientHeight + 1) return null;
-  const size = lines > 1 ? `${lines} lines` : "One long line";
-  const atEnd = box.scrollTop + box.clientHeight >= box.scrollHeight - 2;
-  if (atEnd) return `${size}. This is the end.`;
-  return `${size}. Scroll to read the rest.`;
-}
-
-/**
- * Whether a click or a key press may answer the question on show.
- *
- * Nothing counts in the first moment after a question appears: a click or key meant for
- * the one before it must not land on this one. A key press on a button only counts when
- * the button was reached after the question appeared, so Space or Enter on a button
- * that happened to hold the focus already can never answer it. And a pointer click only
- * counts when the button was pressed down after that first moment: a button held down
- * since the question before, and let go on this one, answers nothing.
- */
 export interface StatusPillState {
-  kind: "ready" | "listening" | "thinking" | "job" | "vram-yielded" | "quiet" | "hands-off";
+  /** `asking`: she waits for his answer; `setup`: her brain is on its way or loading. */
+  kind:
+    | "ready"
+    | "listening"
+    | "thinking"
+    | "asking"
+    | "setup"
+    | "job"
+    | "vram-yielded"
+    | "quiet"
+    | "hands-off";
+  /** Short enough for the plate between the two buttons. */
   label: string;
+  /** What the plate has no room for: said when he points at it. */
+  more?: string;
   showStop: boolean;
 }
 
 /** How the status line words a long read of her brain's: "Still thinking (45%)". */
 export function waitingLabel(label: string, progress: number | null): string {
   if (progress === null || !Number.isFinite(progress)) return label;
-  return `${label} (${Math.floor(Math.min(1, Math.max(0, progress)) * 100)}%)`;
+  return `${label} (${percentOf(progress)}%)`;
+}
+
+/** Whole percent, never ahead of the work. */
+function percentOf(progress: number): number {
+  return Math.floor(Math.min(1, Math.max(0, progress)) * 100);
 }
 
 /** Computes the always-visible avatar status pill from runtime senses, voice, and brain state. */
@@ -424,19 +419,39 @@ export function computeStatusPill(input: {
   asleepFor: string | null;
   /** True while the user activated 1-click "Quiet 1h / Tuck" from the Controls Island. */
   quietMode?: boolean;
-  quietLabel?: string | null;
   /** True while her work waits for his words; she stays busy all the while. */
   held?: boolean;
+  /** True while a question of hers waits for his answer. */
+  asking?: boolean;
+  /** Her brain while it is not ready yet: being downloaded, or loading. */
+  setup?: { stage: "downloading" | "loading" | "ready"; progress: number | null } | null;
 }): StatusPillState {
+  if (input.asking === true) {
+    // Its own buttons are the way to end it.
+    return { kind: "asking", label: "Waiting for you", showStop: false };
+  }
   if (input.handsOff) {
     return {
       kind: "hands-off",
-      label: "Hands Off",
+      label: "Hands off",
       showStop: input.busy || input.voiceState !== "off",
     };
   }
   if (input.held === true) {
     return { kind: "listening", label: "Paused, listening", showStop: true };
+  }
+  if (input.setup && input.setup.stage !== "ready") {
+    const { stage, progress } = input.setup;
+    return {
+      kind: "setup",
+      label:
+        stage === "loading"
+          ? "Waking up"
+          : progress !== null && Number.isFinite(progress)
+            ? `Getting ready ${percentOf(progress)}%`
+            : "Getting ready",
+      showStop: input.busy,
+    };
   }
   if (input.busy) {
     return {
@@ -450,32 +465,31 @@ export function computeStatusPill(input: {
       input.voiceState === "hearing"
         ? "Hearing you"
         : input.voiceState === "transcribing"
-          ? "Transcribing"
+          ? "Writing it down"
           : input.voiceState === "starting"
-            ? "Starting mic"
+            ? "Turning voice on"
             : "Listening";
     return { kind: "listening", label, showStop: true };
   }
   if (input.activeJobs > 0) {
     return {
       kind: "job",
-      label: input.activeJobs === 1 ? "Background job" : `${input.activeJobs} background jobs`,
+      label: input.activeJobs === 1 ? "1 task running" : `${input.activeJobs} tasks running`,
       showStop: false,
     };
   }
   if (input.quietMode) {
     return {
       kind: "quiet",
-      label: input.quietLabel?.trim() || "Quiet for 1h",
+      label: "Quiet for 1 hour",
       showStop: false,
     };
   }
   if (input.asleep) {
     return {
       kind: "vram-yielded",
-      label: input.asleepFor
-        ? `Resting while you play (${input.asleepFor})`
-        : "Resting while you play",
+      label: "Resting while you play",
+      ...(input.asleepFor ? { more: `Resting while you play (${input.asleepFor})` } : {}),
       showStop: false,
     };
   }
@@ -492,8 +506,8 @@ export interface WakeUpGreetingView {
 }
 
 /**
- * Computes the zero-wait Avatar-First Day-1 Wake-Up greeting state while the local brain
- * downloads or warms up in the background (`R-4a`).
+ * What the card above her says while her brain is downloaded or loads (`R-4a`). It is the only
+ * place beside the plate at her feet that says so; it goes once he hides it or she has answered.
  */
 export function computeWakeUpGreetingState(
   setup: {
@@ -515,36 +529,34 @@ export function computeWakeUpGreetingState(
   }
   if (setup.stage === "downloading") {
     const pct =
-      setup.progress !== null && Number.isFinite(setup.progress)
-        ? Math.max(0, Math.min(100, Math.round(setup.progress * 100)))
-        : null;
-    const modelLabel = setup.label?.trim() || "local brain";
+      setup.progress !== null && Number.isFinite(setup.progress) ? percentOf(setup.progress) : null;
+    const part = setup.label?.trim() || "My brain";
     return {
       visible: true,
       stage: "downloading",
-      title: "Hi! I'm waking up…",
-      body: "Getting my local brain ready on your PC. You can pat my head, try emotes, or explore voices while it finishes.",
+      title: "Hi! I'm getting ready",
+      body: "My brain is on its way to your PC. This happens once, and you can write to me when it is here.",
       progressPercent: pct,
-      statusLine: pct !== null ? `Downloading ${modelLabel} · ${pct}%` : `Downloading ${modelLabel}…`,
+      statusLine: pct !== null ? `${part}: ${pct}%` : part,
     };
   }
   if (setup.stage === "loading") {
     return {
       visible: true,
       stage: "loading",
-      title: "Almost awake…",
-      body: "Loading my local brain into memory — I'll be ready to chat in just a moment.",
-      progressPercent: 100,
-      statusLine: "Warming up local brain…",
+      title: "I'm waking up",
+      body: "Just a moment, then we can talk.",
+      progressPercent: null,
+      statusLine: "",
     };
   }
   return {
     visible: true,
     stage: "ready",
     title: "I'm awake!",
-    body: "Ready whenever you are — click me to type or press the mic to talk.",
+    body: "Click me to write to me, or press the microphone to talk.",
     progressPercent: 100,
-    statusLine: "Local brain ready",
+    statusLine: "",
   };
 }
 
@@ -601,6 +613,19 @@ export function computeComposedIgnoreMouseEvents(
   return { ignore: true, forward: true, reason: "empty-space" };
 }
 
+/**
+ * Whether a click or a key press may answer the question on show.
+ *
+ * Nothing counts in the first moment after a question appears: a click or key meant for
+ * the one before it must not land on this one. A key press on a button only counts when
+ * the button was reached after the question appeared, so Space or Enter on a button
+ * that happened to hold the focus already can never answer it. And a pointer click only
+ * counts when the button was pressed down after that first moment: a button held down
+ * since the question before, and let go on this one, answers nothing.
+ *
+ * A yes also needs the whole question to have been on show: until the end of the command was
+ * in view no yes counts, and the first moment is measured again from then on. A no always may.
+ */
 export function mayAnswer(attempt: {
   now: number;
   shownAt: number;
@@ -622,8 +647,15 @@ export function mayAnswer(attempt: {
   inputFocused?: boolean;
   /** Optional keyboard key name when `by === "key-on-button"`. */
   key?: string;
+  /** When the end of the question came into view; null while it has not. Absent: at once. */
+  readAt?: number | null;
 }): boolean {
-  if (attempt.now - attempt.shownAt < attempt.guardMs) return false;
+  let ready = attempt.shownAt;
+  if (attempt.by !== "escape" && attempt.decision !== "deny" && attempt.readAt !== undefined) {
+    if (attempt.readAt === null) return false;
+    ready = Math.max(ready, attempt.readAt);
+  }
+  if (attempt.now - ready < attempt.guardMs) return false;
   if (attempt.by === "escape") return true;
   if (attempt.by === "key-on-button") {
     if (attempt.buttonFocusedAt === null || attempt.buttonFocusedAt < attempt.shownAt) {
@@ -645,9 +677,7 @@ export function mayAnswer(attempt: {
     }
     return true;
   }
-  return (
-    attempt.pointerDownAt !== null && attempt.pointerDownAt >= attempt.shownAt + attempt.guardMs
-  );
+  return attempt.pointerDownAt !== null && attempt.pointerDownAt >= ready + attempt.guardMs;
 }
 
 // ---------- v6.1 4-Row ActionPreview Impact Card & Approval Budget Pause Card ----------
@@ -672,7 +702,7 @@ export interface ActionImpactCardView {
   } | null;
 }
 
-const TRUST_TARGET_ONCE_LABEL = "Trust this exact target once (expires in 2m / 1 use)";
+const TRUST_TARGET_ONCE_LABEL = ACTION_WORDS.trustExactly;
 
 /**
  * Projects any `PermissionRequest` (with or without a full backend `ActionPreview`) into a
@@ -794,6 +824,35 @@ export function formatActionImpactCard(request: PermissionRequest): ActionImpact
   };
 }
 
+/**
+ * What a question says about itself. One that came without the checker's facts (a daemon of an
+ * older version put it) gets none guessed: what is not known is said to be, and counts as the
+ * worse of the two.
+ */
+export function questionFactsOf(request: PermissionRequest): QuestionFacts {
+  if (request.facts) return request.facts;
+  const target = (request.detail.split("\n")[0] ?? "").trim();
+  const command = request.rawCommand ?? null;
+  const text = command ?? request.detail;
+  return {
+    version: 1,
+    title: request.title,
+    herWords: request.note,
+    touches: { text: command === null && target ? target : "I can't tell.", places: [], count: null },
+    undo: { ...UNDO.unknown, detail: null },
+    sent: { ...SENT.unknown, hosts: [] },
+    exact: {
+      kind: text.trim() === "" ? "none" : command === null ? "change" : "command",
+      label: command === null ? QUESTION_WORDS.exactChange : QUESTION_WORDS.exactCommand,
+      text,
+    },
+    pcOnly: true,
+    pcOnlyReason: null,
+    privateData: request.sensitive,
+    warnings: [],
+  };
+}
+
 export interface ApprovalBudgetPauseCardView {
   readonly title: string;
   readonly detail: string;
@@ -808,14 +867,12 @@ export interface ApprovalBudgetPauseCardView {
 export function formatApprovalBudgetPauseCard(
   summary: ApprovalBudgetSnapshot,
 ): ApprovalBudgetPauseCardView {
-  const title =
-    summary.pausedMessage?.trim() ||
-    "Paused: untrusted external content triggered too many action requests";
+  const title = "I stopped asking";
   const turnCounter = `${summary.turnEscalations}/${summary.maxPerTurn} this turn`;
   const episodeCounter = `${summary.episodeEscalations}/${summary.maxPerEpisode} this episode`;
   const detail =
-    `Stopped automatically after ${turnCounter} (${episodeCounter}) so external content cannot spam confirmations. ` +
-    "Untrusted tool output cannot reset this safeguard — start a fresh topic or send a new message when you are ready.";
+    "Something I read from outside led to one question after another, so I ran nothing more. " +
+    "Nothing from outside can undo this. Start a fresh topic, or send me a message when you are ready.";
   return {
     title,
     detail,

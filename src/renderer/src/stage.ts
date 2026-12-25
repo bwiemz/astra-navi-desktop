@@ -171,6 +171,7 @@ import {
   buildGlbFallbackRig,
   buildVrmRig,
   computeMeshBounds,
+  MMD_CULLING_MARGIN,
   loadAvatarBytesIntoStage,
   loadModelUrlIntoStage,
   playMotionClipBytes,
@@ -578,7 +579,7 @@ export class Stage {
       mountMmdResult: (loaded) => {
         this.rig = loaded.rig;
         this.yield2d.setCanvasVisibilityForMode(this.gpuYieldedTo2D);
-        this.frameMeshes(loaded.mmdMeshes);
+        this.frameMeshes(loaded.mmdMeshes, MMD_CULLING_MARGIN);
         this.mmdAnimeShader.attachToMaterials(loaded.mmdMaterials);
         this.mmdAnimeShader.setRimLightScale(this.framing.rimLight);
         this.mmdAnimeShader.setSuppressedByHologram(this.cortanaHologram.isEnabled());
@@ -1891,8 +1892,8 @@ export class Stage {
     this.stir();
   }
 
-  private frameMeshes(parts: readonly StageMeshBoundSource[]): void {
-    this.rt.baseBounds = computeMeshBounds(parts);
+  private frameMeshes(parts: readonly StageMeshBoundSource[], margin = 0): void {
+    this.rt.baseBounds = computeMeshBounds(parts, margin);
     this.cortanaHologram.syncBounds(this.rt.baseBounds);
     this.applyFraming();
   }

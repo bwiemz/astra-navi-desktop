@@ -2,10 +2,10 @@ import type { Gesture } from "../../shared/gestures.ts";
 import type { Mood } from "../../shared/ipc.ts";
 import {
   computeMultiMonitorDock,
-  DEFAULT_MODEL_FRAMING,
   type DisplayWorkArea,
   type DockEdge,
   type ModelFraming,
+  unframedStagePoint,
 } from "../../shared/spatialStage.ts";
 
 export * from "../../shared/spatialStage.ts";
@@ -421,9 +421,9 @@ export interface TouchHitboxConfig {
 }
 
 export const DEFAULT_TOUCH_HITBOXES: Readonly<TouchHitboxConfig> = {
-  head: { xMin: 0.24, xMax: 0.76, yMin: 0.05, yMax: 0.28 },
-  cheek: { xMin: 0.28, xMax: 0.72, yMin: 0.28, yMax: 0.39 },
-  torso: { xMin: 0.2, xMax: 0.8, yMin: 0.39, yMax: 0.8 },
+  head: { xMin: 0.33, xMax: 0.67, yMin: 0.365, yMax: 0.45 },
+  cheek: { xMin: 0.36, xMax: 0.64, yMin: 0.45, yMax: 0.51 },
+  torso: { xMin: 0.32, xMax: 0.68, yMin: 0.51, yMax: 0.76 },
 };
 
 export interface TouchAudioCue {
@@ -513,12 +513,7 @@ export class TactileTouchController {
   /** Hit-tests normalized `[0..1]` canvas coordinates, compensating for framing zoom & pan. */
   hitTest(normX: number, normY: number, framing?: Partial<ModelFraming>): TouchRegion {
     if (!Number.isFinite(normX) || !Number.isFinite(normY)) return "none";
-    const scale = clamp(finiteOr(framing?.scale, DEFAULT_MODEL_FRAMING.scale), 0.45, 2.2);
-    const offsetX = clamp(finiteOr(framing?.offsetX, DEFAULT_MODEL_FRAMING.offsetX), -0.6, 0.6);
-    const offsetY = clamp(finiteOr(framing?.offsetY, DEFAULT_MODEL_FRAMING.offsetY), -0.6, 0.6);
-    // Map viewport coords into model-normalized coords centered at (0.5, 0.5).
-    const mx = (normX - 0.5 - offsetX * 0.5) / scale + 0.5;
-    const my = (normY - 0.5 + offsetY * 0.5) / scale + 0.5;
+    const { x: mx, y: my } = unframedStagePoint(normX, normY, framing);
 
     if (inBox(mx, my, this.hitboxes.head)) return "head";
     if (inBox(mx, my, this.hitboxes.cheek)) return "cheek";

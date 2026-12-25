@@ -221,6 +221,8 @@ export interface StageBounds {
   centerX: number;
   centerY: number;
   height: number;
+  /** Left to right as the file poses her; absent where nothing was measured. */
+  width?: number;
 }
 
 export interface StageAudioCueSmoothed {

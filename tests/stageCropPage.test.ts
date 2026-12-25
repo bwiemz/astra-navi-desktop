@@ -112,6 +112,8 @@ async function brain(companion: CompanionPage, event: BrainEvent): Promise<void>
 }
 
 const THINKING: BrainEvent = { type: "status", state: "thinking", spoken: false, initiated: false };
+/** What opens her balloon: that she thinks is said by the plate at her feet. */
+const STEP: BrainEvent = { type: "activity", label: "Opening the folder" };
 
 function windowBox(companion: CompanionPage): HTMLElement {
   return companion.byId("window-box");
@@ -194,6 +196,7 @@ describe("her page in a window that shows a crop of it", () => {
 
       // Her balloon grows her window at home; then it closes and her window shrinks again.
       await brain(companion, THINKING);
+      await brain(companion, STEP);
       expect(lastAsked(companion)).toEqual(["balloon", "bottom", "bottom"]);
       expect(bodyAt(companion)).toEqual(BODY_PLACE);
       await main.answer();
@@ -271,6 +274,7 @@ describe("her page in a window that shows a crop of it", () => {
       const main = stageWindow(companion, home);
 
       await brain(companion, THINKING);
+      await brain(companion, STEP);
       expect(lastAsked(companion)).toEqual(["balloon", "bottom", "bottom"]);
       await main.answer();
       companion.click("balloon-close");
@@ -280,6 +284,7 @@ describe("her page in a window that shows a crop of it", () => {
 
       await presence(companion, cue("travel", BELOW));
       await brain(companion, THINKING);
+      await brain(companion, STEP);
       await presence(companion, cue("done"));
       // Grown with her body drawn at the top of her window.
       expect(lastAsked(companion)).toEqual(["balloon", "top", "top"]);

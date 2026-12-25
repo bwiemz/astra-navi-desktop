@@ -974,6 +974,6 @@ describe("Phase 5 Unified QA Regression Suite (Blockers 1-7 & Minors 1-8)", () =
     expect(settingsCss).toContain("#wiz-brain-select");
 
     const styleCss = await readFile(join(ROOT, "src", "renderer", "src", "style.css"), "utf8");
-    expect(styleCss).toContain("bottom: calc(var(--stage-height) - 10px);");
+    expect(styleCss).toContain("bottom: calc(var(--over-her) + var(--ask-room));");
   });
 });

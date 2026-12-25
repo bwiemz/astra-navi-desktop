@@ -14,8 +14,11 @@ import { detailCard } from "../detailCard.ts";
 import { herItem } from "../logEntry.ts";
 import { renderMarkdown } from "../markdown.ts";
 import { marksAskedWithElement, type MarksAskedWith } from "../marksPanel.ts";
+import { icon } from "./icons.ts";
 
 const MAX_LOG_ENTRIES = 160;
+/** What the list starts with; the rest of what it can hold comes when he asks for it. */
+const FIRST_HISTORY = 40;
 const MAX_UNSPOKEN_REPLIES = 50;
 const MAX_KEPT_CARDS = 50;
 /** Keys that move a list up (the space bar does with Shift). */
@@ -263,11 +266,12 @@ export function createLogController(deps: LogControllerDeps): LogController {
     wrap.className = "reply-overflow-wrap";
     const toggle = document.createElement("button");
     toggle.type = "button";
-    toggle.className = "copy reply-overflow-btn";
-    toggle.textContent = "⋯";
+    toggle.className = "icon-button";
+    toggle.append(icon("dots"));
     toggle.setAttribute("aria-haspopup", "menu");
     toggle.setAttribute("aria-expanded", "false");
-    toggle.setAttribute("aria-label", "Turn actions");
+    toggle.setAttribute("aria-label", "More for the last message");
+    toggle.title = "More for the last message";
     const menu = document.createElement("div");
     menu.className = "reply-overflow-menu";
     menu.setAttribute("role", "menu");
@@ -303,18 +307,18 @@ export function createLogController(deps: LogControllerDeps): LogController {
     });
     const editResend = document.createElement("button");
     editResend.type = "button";
-    editResend.className = "copy";
+    editResend.className = "menu-item";
     editResend.setAttribute("role", "menuitem");
-    editResend.textContent = "Edit & Resend";
+    editResend.textContent = "Edit and send again";
     editResend.addEventListener("click", () => {
       closeMenu();
       void deps.onForgetLastTurn(true);
     });
     const forgetBtn = document.createElement("button");
     forgetBtn.type = "button";
-    forgetBtn.className = "copy";
+    forgetBtn.className = "menu-item";
     forgetBtn.setAttribute("role", "menuitem");
-    forgetBtn.textContent = "Forget Last Turn";
+    forgetBtn.textContent = "Forget the last message";
     forgetBtn.addEventListener("click", () => {
       closeMenu();
       void deps.onForgetLastTurn(false);
@@ -462,14 +466,14 @@ export function createLogController(deps: LogControllerDeps): LogController {
     logList.querySelector(".log-history-error")?.remove();
     let past: PastExchange[];
     try {
-      past = await bridge.history();
+      past = await bridge.history(FIRST_HISTORY);
     } catch (error) {
       console.error(error);
       if (historyAsked.isLatest(ticket)) {
         historyLoaded = false;
         const errItem = logItem("log-history-error");
         errItem.setAttribute("role", "alert");
-        errItem.textContent = "Couldn't load earlier conversation.";
+        errItem.textContent = "What you said earlier could not be loaded.";
         logList.prepend(errItem);
       }
       return;
@@ -482,17 +486,10 @@ export function createLogController(deps: LogControllerDeps): LogController {
     logList.replaceChildren();
     lastDayKey = "";
     entriesShown = 0;
+    if (past.length >= FIRST_HISTORY) logList.append(olderRow(Date.parse(earlier[0]?.at ?? "")));
     let lastPastNodes: HTMLLIElement[] = [];
     for (const exchange of earlier) {
-      lastPastNodes = entryElements({
-        at: Date.parse(exchange.at),
-        said: exchange.said,
-        origin: { kind: "here" },
-        reply: exchange.reply,
-        steps: [],
-        caution: null,
-        isError: false,
-      });
+      lastPastNodes = pastElements(exchange);
       logList.append(...lastPastNodes);
       entriesShown += 1;
     }
@@ -508,6 +505,57 @@ export function createLogController(deps: LogControllerDeps): LogController {
     lastDayKey = sessionEntries.length > 0 ? sessionLastDay : dayKey(Date.now());
     relabelDays();
     logToEnd();
+  }
+
+  function pastElements(exchange: PastExchange): HTMLLIElement[] {
+    return entryElements({
+      at: Date.parse(exchange.at),
+      said: exchange.said,
+      origin: { kind: "here" },
+      reply: exchange.reply,
+      steps: [],
+      caution: null,
+      isError: false,
+    });
+  }
+
+  /** The button above the oldest exchange on show, while there may be older ones. */
+  function olderRow(oldestShown: number): HTMLLIElement {
+    const row = logItem("log-older");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "button button-plain";
+    button.textContent = "Show older messages";
+    button.addEventListener("click", () => {
+      button.disabled = true;
+      void showOlder(row, oldestShown).catch((error: unknown) => {
+        console.error(error);
+        button.disabled = false;
+        button.textContent = "That did not work. Try again";
+      });
+    });
+    row.append(button);
+    return row;
+  }
+
+  async function showOlder(row: HTMLLIElement, oldestShown: number): Promise<void> {
+    const past = await bridge.history(MAX_LOG_ENTRIES);
+    if (!row.isConnected) return; // the list was drawn afresh, or forgotten, meanwhile
+    const room = Math.max(0, MAX_LOG_ENTRIES - entriesShown);
+    const older = past.filter((exchange) => Date.parse(exchange.at) < oldestShown);
+    const newestDay = lastDayKey;
+    lastDayKey = "";
+    const nodes = older.slice(Math.max(0, older.length - room)).flatMap(pastElements);
+    // Its day goes on in the rows that were there already: their own line would say it twice.
+    const next = row.nextElementSibling;
+    const sameDay = next instanceof HTMLElement && next.dataset["day"] === lastDayKey;
+    if (nodes.length > 0 && sameDay && next.classList.contains("log-day")) next.remove();
+    entriesShown += nodes.filter((node) => node.classList.contains("log-said")).length;
+    lastDayKey = newestDay;
+    const fromEnd = logList.scrollHeight - logList.scrollTop;
+    row.replaceWith(...nodes);
+    relabelDays();
+    logList.scrollTop = logList.scrollHeight - fromEnd; // what he was reading stays where it is
   }
 
   function resetLogState(): void {
@@ -571,6 +619,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
     while (cursor) {
       if (
         cursor.classList.contains("log-day") ||
+        cursor.classList.contains("log-older") ||
         cursor.classList.contains("log-history-error")
       ) {
         cursor = cursor.previousElementSibling;

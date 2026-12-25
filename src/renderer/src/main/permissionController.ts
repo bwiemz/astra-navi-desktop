@@ -4,20 +4,28 @@ import type {
   PermissionRequest,
   PermissionRiskLevel,
 } from "../../../shared/ipc.ts";
+import { ACTION_WORDS, QUESTION_WORDS } from "../../../shared/plainWords.ts";
+import { questionFactRows, type FactRow, type QuestionFacts } from "../../../shared/questionFacts.ts";
 import {
   formatActionImpactCard,
   formatApprovalBudgetPauseCard,
   mayAnswer,
-  scrollHint,
+  questionFactsOf,
 } from "../conversation.ts";
+import { icon } from "./icons.ts";
 
 const PERMISSION_CLICK_GUARD_MS = 450;
 
 const RISK_LABELS: Record<PermissionRiskLevel, string> = {
-  "read-only": "Read-Only",
-  modify: "Modify",
-  "high-impact": "High-Impact",
+  "read-only": "Only looks",
+  modify: "Changes something",
+  "high-impact": "High impact",
 };
+
+const CLICK_NEEDED = "This one needs a click on the button. Escape means no.";
+
+/** Beyond this many characters its words are not kept whole one by one: the page would slow down. */
+const WHOLE_WORDS_UP_TO = 6_000;
 
 export interface PermissionControllerDeps {
   bridge: AichanBridge;
@@ -33,7 +41,16 @@ export interface PermissionControllerDeps {
   permissionPreviewSummary: HTMLElement;
   permissionPreviewBody: HTMLElement;
   permissionNote: HTMLElement;
-  permissionNoteMore: HTMLElement;
+  /** What scrolls: the title, the facts, the whole text. */
+  permissionBody?: HTMLElement | null;
+  permissionCount?: HTMLElement | null;
+  permissionFacts?: HTMLElement | null;
+  permissionWarnings?: HTMLElement | null;
+  permissionExact?: HTMLElement | null;
+  permissionExactLabel?: HTMLElement | null;
+  permissionWords?: HTMLElement | null;
+  permissionChoices?: HTMLElement | null;
+  permissionChoicesToggle?: HTMLButtonElement | null;
   permissionGuardHint: HTMLElement;
   permissionAsk: HTMLElement;
   permissionAllow: HTMLElement;
@@ -61,7 +78,6 @@ export interface PermissionControllerDeps {
 }
 
 export interface PermissionController {
-  updatePermissionHints(): void;
   showNextPermission(): void;
   showApprovalBudgetPaused(summary: ApprovalBudgetSnapshot): void;
   clearApprovalBudgetPaused(): void;
@@ -90,6 +106,53 @@ function renderDiffPreview(body: HTMLElement, text: string): void {
   );
 }
 
+/** What a question touches, whether it can be undone, whether anything is sent: one line each. */
+function factElement(row: FactRow, facts: QuestionFacts): HTMLElement {
+  const line = document.createElement("div");
+  line.className = "fact";
+  line.dataset["fact"] = row.id;
+  line.dataset["tone"] = row.tone;
+  const label = document.createElement("dt");
+  label.textContent = row.label;
+  const answer = document.createElement("dd");
+  answer.textContent = row.text;
+  if (row.id === "undo" && facts.undo.detail) answer.title = facts.undo.detail;
+  const drawing =
+    row.id === "sent" ? (facts.sent.answer === "no" ? "sent" : "cloud") : row.id;
+  line.append(icon(drawing), label, answer);
+  return line;
+}
+
+/** Puts the text in as it is; a path or an address goes to the next line whole while it fits there. */
+function renderExact(box: HTMLElement, text: string): void {
+  if (text.length > WHOLE_WORDS_UP_TO) {
+    box.textContent = text;
+    return;
+  }
+  box.replaceChildren(
+    ...text
+      .split(/(\s+)/)
+      .filter((part) => part !== "")
+      .map((part) => {
+        if (/^\s/.test(part)) return document.createTextNode(part);
+        const word = document.createElement("span");
+        word.className = "word";
+        word.textContent = part;
+        return word;
+      }),
+  );
+}
+
+/** Whether a preview only repeats the words he reads above it, as the one of a command does. */
+function saysTheSame(diff: string, exact: string): boolean {
+  if (diff.trim() === exact.trim()) return true;
+  const lines = diff.split("\n").filter((line) => !/^(?:@@|\+\+\+|---)/.test(line));
+  return (
+    lines.every((line) => line.startsWith("+")) &&
+    lines.map((line) => line.slice(1).replace(/^\$ /, "")).join("\n").trim() === exact.trim()
+  );
+}
+
 export function createPermissionController(deps: PermissionControllerDeps): PermissionController {
   const {
     bridge,
@@ -105,7 +168,14 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     permissionPreviewSummary,
     permissionPreviewBody,
     permissionNote,
-    permissionNoteMore,
+    permissionCount,
+    permissionFacts,
+    permissionWarnings,
+    permissionExact,
+    permissionExactLabel,
+    permissionWords,
+    permissionChoices,
+    permissionChoicesToggle,
     permissionGuardHint,
     permissionAsk,
     permissionAllow,
@@ -125,34 +195,60 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     logLive,
     askInput,
   } = deps;
+  const permissionBody = deps.permissionBody ?? permissionCard;
+  const yesButtons = [permissionAllow, permissionSession, permissionTrustOnce ?? null];
+  const answerButtons = [...yesButtons, permissionDeny];
 
   let shownPermissionId: string | null = null;
   let permissionShownAt = 0;
   let permissionButtonFocusedAt: number | null = null;
   let permissionPointerDownAt: number | null = null;
   let lastPermissionKey: string | undefined;
-  let permissionLines = { detail: 0, note: 0 };
+  /** When the end of the question on show came into view; null while it has not. */
+  let permissionReadAt: number | null = null;
   let activeDeclassification: { toolName: string; exactTarget: string; ttlMs: 120_000 } | null =
     null;
   let declassifyInFlight = false;
 
-  function updatePermissionHints(): void {
-    if (permissionCard.hidden) return;
-    const boxes = [
-      [permissionDetail, permissionDetailMore, permissionLines.detail],
-      [permissionNote, permissionNoteMore, permissionLines.note],
-    ] as const;
-    for (const [box, more, lines] of boxes) {
-      const hint = scrollHint(lines, box);
-      more.hidden = hint === null;
-      if (hint !== null && more.textContent !== hint) more.textContent = hint;
+  /** A yes needs the whole question to have been on show; what was seen once stays seen. */
+  function setRead(at: number | null): void {
+    permissionReadAt = at;
+    permissionCard.dataset["read"] = at === null ? "no" : "yes";
+    permissionDetailMore.hidden = at !== null;
+    for (const button of yesButtons) {
+      if (at === null) button?.setAttribute("aria-disabled", "true");
+      else button?.removeAttribute("aria-disabled");
     }
   }
 
-  permissionDetail.addEventListener("scroll", updatePermissionHints, { passive: true });
-  permissionNote.addEventListener("scroll", updatePermissionHints, { passive: true });
-  new ResizeObserver(updatePermissionHints).observe(permissionDetail);
-  new ResizeObserver(updatePermissionHints).observe(permissionNote);
+  function lookForTheEnd(): void {
+    if (permissionReadAt !== null || shownPermissionId === null) return;
+    // Laid out is not shown: her window may be hidden, or the card in a panel that is.
+    if (document.visibilityState === "hidden" || permissionCard.checkVisibility?.() === false) return;
+    const end = permissionExact?.hidden === true ? permissionTitle : permissionDetail;
+    const seenDownTo = permissionBody.getBoundingClientRect().bottom;
+    if (end.getBoundingClientRect().bottom <= seenDownTo + 1) setRead(performance.now());
+  }
+
+  permissionBody.addEventListener("scroll", lookForTheEnd, { passive: true });
+  document.addEventListener("visibilitychange", lookForTheEnd);
+  new ResizeObserver(lookForTheEnd).observe(permissionBody);
+  permissionDetailMore.addEventListener("click", () => {
+    permissionBody.scrollBy({
+      top: Math.max(40, permissionBody.clientHeight * 0.85),
+      behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
+    });
+  });
+
+  function setChoicesOpen(open: boolean): void {
+    if (!permissionChoices) return;
+    permissionChoices.hidden = !open;
+    permissionChoicesToggle?.setAttribute("aria-expanded", String(open));
+    if (open) permissionChoices.scrollIntoView?.({ block: "nearest" });
+  }
+  permissionChoicesToggle?.addEventListener("click", () =>
+    setChoicesOpen(permissionChoices?.hidden === true),
+  );
 
   function showNextPermission(): void {
     const request = permissionQueue[0];
@@ -160,6 +256,10 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     const isNew = request !== undefined && request.id !== shownPermissionId;
     if (isNew) permissionShownAt = performance.now();
     shownPermissionId = request?.id ?? null;
+    if (permissionCount) {
+      permissionCount.hidden = permissionQueue.length < 2;
+      permissionCount.textContent = `1 of ${permissionQueue.length}`;
+    }
     if (isNew || !request) {
       const focused = document.activeElement;
       if (focused instanceof HTMLElement && permissionCard.contains(focused)) focused.blur();
@@ -178,7 +278,28 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     if (request && isNew) {
       const risk: PermissionRiskLevel = request.risk ?? (request.sensitive ? "high-impact" : "modify");
       const impact = formatActionImpactCard(request);
-      permissionTitle.textContent = request.title;
+      const facts = questionFactsOf(request);
+      setRead(null);
+      setChoicesOpen(false);
+      permissionCard.dataset["undo"] = facts.undo.tone;
+      permissionTitle.textContent = facts.title;
+      permissionFacts?.replaceChildren(
+        ...questionFactRows(facts).map((row) => factElement(row, facts)),
+      );
+      if (permissionWarnings) {
+        const warnings = [
+          ...(facts.privateData ? [QUESTION_WORDS.privateAtPc] : []),
+          ...facts.warnings,
+        ];
+        permissionWarnings.hidden = warnings.length === 0;
+        permissionWarnings.replaceChildren(
+          ...warnings.map((words) => {
+            const line = document.createElement("li");
+            line.textContent = words;
+            return line;
+          }),
+        );
+      }
       permissionRisk.dataset["risk"] = risk;
       permissionRisk.textContent = RISK_LABELS[risk];
 
@@ -198,12 +319,15 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
         permissionImpactBlastRadius.textContent = impact.blastRadiusSummary;
       }
 
-      permissionDetail.textContent = request.detail;
-      permissionDetail.scrollTop = 0;
-      permissionNote.textContent = request.note ?? "";
-      permissionNote.scrollTop = 0;
-      if (impact.counterfactualDiffText) {
-        permissionPreviewSummary.textContent = impact.counterfactualTitle;
+      renderExact(permissionDetail, facts.exact.text);
+      if (permissionExact) permissionExact.hidden = facts.exact.text === "";
+      if (permissionExactLabel) permissionExactLabel.textContent = facts.exact.label;
+      const herWords = facts.herWords ?? request.note ?? "";
+      permissionNote.textContent = herWords;
+      if (permissionWords) permissionWords.hidden = herWords === "";
+      permissionBody.scrollTop = 0;
+      if (impact.counterfactualDiffText && !saysTheSame(impact.counterfactualDiffText, facts.exact.text)) {
+        permissionPreviewSummary.textContent = ACTION_WORDS.whatWouldChange;
         renderDiffPreview(permissionPreviewBody, impact.counterfactualDiffText);
         permissionPreview.open = true;
         permissionPreview.hidden = false;
@@ -232,19 +356,18 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       } else if (permissionTrustOnce) {
         permissionTrustOnce.hidden = true;
       }
-      permissionLines = {
-        detail: request.detail.split("\n").length,
-        note: (request.note ?? "").split("\n").length,
-      };
       permissionCard.classList.toggle("is-sensitive", request.sensitive);
       permissionFlag.hidden = !request.sensitive;
       permissionSession.hidden = !request.canRemember;
-      const firstLine = request.detail.split("\n")[0] ?? "";
-      const rest = permissionLines.detail - 1;
-      const asking =
-        `She is asking before she acts (${RISK_LABELS[risk]}). ${request.title} ${firstLine.slice(0, 300)}` +
-        `${rest > 0 ? ` (and ${rest} more ${rest === 1 ? "line" : "lines"})` : ""}. ` +
-        "Answer with the buttons in her window, or press Escape for no.";
+      const [firstLine = "", ...rest] = facts.exact.text.split("\n");
+      const more =
+        rest.length === 0 ? "" : ` (and ${rest.length} more ${rest.length === 1 ? "line" : "lines"})`;
+      const asking = [
+        `${QUESTION_WORDS.heading}. ${facts.title}`,
+        ...questionFactRows(facts).map((row) => `${row.label.replace(/\?$/, "")}: ${row.text}`),
+        ...(firstLine === "" ? [] : [`${facts.exact.label}: ${firstLine.slice(0, 300)}${more}`]),
+        "Answer with the buttons in her window, or press Escape for no.",
+      ].join("\n");
       window.setTimeout(() => {
         if (shownPermissionId === request.id) permissionAsk.textContent = asking;
       }, 60);
@@ -257,7 +380,9 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       if (document.activeElement === document.body) askInput.focus();
     }
     deps.updateLayout();
-    updatePermissionHints();
+    lookForTheEnd();
+    // Her window grows for the question after this: what is in view is looked at again then.
+    if (request && isNew) window.requestAnimationFrame(lookForTheEnd);
   }
 
   function answerPermission(
@@ -279,12 +404,12 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       decision,
       lastTypedAt: deps.getLastTypedAt(),
       inputFocused: document.activeElement === askInput,
+      readAt: permissionReadAt,
       ...(key ? { key } : {}),
     });
     if (!counts) {
       if (by === "key-on-button" && risk === "high-impact" && decision !== "deny") {
-        permissionGuardHint.textContent =
-          "High-impact action: click the button to confirm, or press Esc to deny.";
+        permissionGuardHint.textContent = CLICK_NEEDED;
         permissionGuardHint.hidden = false;
       }
       return;
@@ -293,11 +418,15 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     bridge.answerPermission(request.id, decision);
   }
 
+  function isAnswerButton(target: EventTarget | null): boolean {
+    return answerButtons.some((button) => button !== null && button.contains(target as Node | null));
+  }
+
   permissionCard.addEventListener("focusin", (event) => {
-    if (event.target instanceof HTMLButtonElement) permissionButtonFocusedAt = performance.now();
+    if (isAnswerButton(event.target)) permissionButtonFocusedAt = performance.now();
   });
   permissionCard.addEventListener("keydown", (event) => {
-    if (event.target instanceof HTMLButtonElement && (event.key === "Enter" || event.key === " ")) {
+    if (isAnswerButton(event.target) && (event.key === "Enter" || event.key === " ")) {
       lastPermissionKey = event.key;
       window.setTimeout(() => {
         if (lastPermissionKey === event.key) lastPermissionKey = undefined;
@@ -305,7 +434,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     }
   });
   permissionCard.addEventListener("pointerdown", (event) => {
-    if (event.target instanceof Element && event.target.closest("button")) {
+    if (isAnswerButton(event.target)) {
       permissionPointerDownAt = performance.now();
     }
   });
@@ -341,12 +470,12 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       decision: "allow",
       lastTypedAt: deps.getLastTypedAt(),
       inputFocused: document.activeElement === askInput,
+      readAt: permissionReadAt,
       ...(key ? { key } : {}),
     });
     if (!counts) {
       if (by === "key-on-button" && risk === "high-impact") {
-        permissionGuardHint.textContent =
-          "High-impact action: click the button to confirm, or press Esc to deny.";
+        permissionGuardHint.textContent = CLICK_NEEDED;
         permissionGuardHint.hidden = false;
       }
       return;
@@ -365,11 +494,11 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
         if (res.ok) {
           answeredPermissions.set(request.id, "allow");
           permissionGuardHint.textContent =
-            "Trusted this exact target once (expires in 2m / 1 use). Session taint remains active for all other targets.";
+            "Trusted exactly this, once, for 2 minutes. Everything else is still asked.";
           permissionGuardHint.hidden = false;
         } else {
           permissionGuardHint.textContent =
-            res.error ?? "Could not issue single-target trust for this action.";
+            res.error ?? "That could not be trusted. Allow it once instead, or say no.";
           permissionGuardHint.hidden = false;
           permissionTrustOnce.disabled = false;
         }
@@ -389,7 +518,10 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     if (!approvalBudgetCard) return;
     const view = formatApprovalBudgetPauseCard(summary);
     if (approvalBudgetTitle) approvalBudgetTitle.textContent = view.title;
-    if (approvalBudgetDetail) approvalBudgetDetail.textContent = view.detail;
+    if (approvalBudgetDetail) {
+      approvalBudgetDetail.textContent = view.detail;
+      approvalBudgetDetail.title = `${view.turnCounter}, ${view.episodeCounter}`;
+    }
     approvalBudgetCard.dataset["turnEscalations"] = String(summary.turnEscalations);
     approvalBudgetCard.dataset["episodeEscalations"] = String(summary.episodeEscalations);
     approvalBudgetCard.hidden = false;
@@ -414,7 +546,6 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
   });
 
   return {
-    updatePermissionHints,
     showNextPermission,
     showApprovalBudgetPaused,
     clearApprovalBudgetPaused,

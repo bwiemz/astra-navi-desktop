@@ -15,6 +15,7 @@ import {
 } from "../src/renderer/src/avatarAnimator.ts";
 import { DEFAULT_TOUCH_HITBOXES } from "../src/renderer/src/spatialStage.ts";
 import type { LayeredSpriteRigManifest } from "../src/shared/avatar2d.ts";
+import { framedHeadTopPx, overHerPx, STAGE_FRAME } from "../src/shared/spatialStage.ts";
 import { DEFAULT_PERCH_TELEMETRY } from "../src/shared/windowPerching.ts";
 
 const { bulletWasmInitSpy } = vi.hoisted(() => ({
@@ -99,15 +100,6 @@ interface ControlsIslandModuleLike {
   CI_PILL_LIGHTING_ID: string;
   CI_PILL_SUBTITLES_ID: string;
   CONTROLS_ISLAND_IDLE_HIDE_MS: number;
-  computeControlsIslandDockRect(
-    stageWidth?: number,
-    stageHeight?: number,
-    askClearPx?: number,
-  ): { x: number; y: number; width: number; height: number };
-  rectsOverlap(
-    a: { x: number; y: number; width: number; height: number },
-    b: { x: number; y: number; width: number; height: number },
-  ): boolean;
   mountControlsIslandQuickPills(
     container: unknown,
     options?: { hoverTarget?: unknown; idleHideMs?: number },
@@ -589,26 +581,23 @@ describe("Phase 4 Track 4 — Living Embodiment, Zero-Clutter Stage UX & Grounde
     expect(Math.abs(stepped.saccadeYawDeg)).toBeGreaterThan(0.5);
   });
 
-  it("2. relocates Controls Island clear of DEFAULT_TOUCH_HITBOXES.head with 0px horizontal overflow and 1.5s idle auto-hide", async () => {
+  it("2. relocates Controls Island clear of DEFAULT_TOUCH_HITBOXES.head at any height, and hides it after 1.5s", async () => {
     const ci = await importControlsIslandModule();
-    const stageW = 280;
-    const stageH = 430;
-    const headRect = {
-      x: DEFAULT_TOUCH_HITBOXES.head.xMin * stageW,
-      y: DEFAULT_TOUCH_HITBOXES.head.yMin * stageH,
-      width: (DEFAULT_TOUCH_HITBOXES.head.xMax - DEFAULT_TOUCH_HITBOXES.head.xMin) * stageW,
-      height: (DEFAULT_TOUCH_HITBOXES.head.yMax - DEFAULT_TOUCH_HITBOXES.head.yMin) * stageH,
-    };
+    const headTop = DEFAULT_TOUCH_HITBOXES.head.yMin * STAGE_FRAME.height;
 
-    for (const askClearPx of [0, 56, 120, 200]) {
-      const dock = ci.computeControlsIslandDockRect(stageW, stageH, askClearPx);
-      expect(ci.rectsOverlap(dock, headRect), `askClearPx=${askClearPx}`).toBe(false);
-      expect(dock.x).toBeGreaterThanOrEqual(0);
-      expect(dock.x + dock.width).toBeLessThanOrEqual(stageW);
+    // It hangs under the line her balloon and the message box start at, whatever her height,
+    // and ends above her head, where a pat lands.
+    const styleCss = readFileSync(resolve(ROOT, "src/renderer/src/style.css"), "utf8");
+    expect(styleCss).toMatch(/\.controls-island\s*\{[^}]*bottom:\s*calc\(var\(--over-her\) - 36px\)/s);
+    expect(styleCss).toMatch(/\.ask\s*\{[^}]*bottom:\s*var\(--over-her\)/s);
+    expect(STAGE_FRAME.height - (overHerPx(null) - 36)).toBeLessThanOrEqual(headTop);
+    for (const scale of [0.6, 0.8, 1, 1.2]) {
+      expect(overHerPx({ scale }) - 36, `scale ${scale}`).toBeGreaterThanOrEqual(
+        Math.floor(framedHeadTopPx({ scale })),
+      );
+      expect(overHerPx({ scale }), `scale ${scale}`).toBeLessThanOrEqual(STAGE_FRAME.height);
     }
 
-    // CSS also relocates .controls-island off the top head zone
-    const styleCss = readFileSync(resolve(ROOT, "src/renderer/src/style.css"), "utf8");
     expect(styleCss).toMatch(/\.controls-island\s*\{[^}]*top:\s*auto/s);
     expect(styleCss).toMatch(/\.controls-island\[data-dock-visible="true"\]/);
 

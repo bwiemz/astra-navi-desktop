@@ -440,7 +440,12 @@ export async function loadMmdRigFromUrl(params: {
   const container = await LoadAssetContainerAsync(url, scene, {
     pluginExtension: cleanUrl.endsWith(".pmd") ? ".pmd" : ".pmx",
     // Passed explicitly: without a builder the loader produces meshes with no materials.
-    pluginOptions: { mmdmodel: { materialBuilder: new MmdStandardMaterialBuilder() } },
+    pluginOptions: {
+      mmdmodel: {
+        materialBuilder: new MmdStandardMaterialBuilder(),
+        boundingBoxMargin: MMD_CULLING_MARGIN,
+      },
+    },
   });
   if (isSuperseded()) {
     container.dispose();
@@ -592,8 +597,20 @@ export async function loadMmdRigFromUrl(params: {
   };
 }
 
-/** Computes world-space framing bounds from mesh bounding boxes with vertex-buffer fallback. */
-export function computeMeshBounds(parts: readonly StageMeshBoundSource[]): StageBounds {
+/**
+ * Units the MMD loader adds to every side of a mesh's box, so hair and skirts that physics swings
+ * outside the file's pose are not culled. The box is that much larger than the character.
+ */
+export const MMD_CULLING_MARGIN = 10;
+
+/**
+ * Computes world-space framing bounds from mesh bounding boxes with vertex-buffer fallback.
+ * `margin` is what the loader added to the boxes and is taken off again.
+ */
+export function computeMeshBounds(
+  parts: readonly StageMeshBoundSource[],
+  margin = 0,
+): StageBounds {
   let bottom = Infinity;
   let top = -Infinity;
   let left = Infinity;
@@ -612,10 +629,10 @@ export function computeMeshBounds(parts: readonly StageMeshBoundSource[]): Stage
           Number.isFinite(max.y) &&
           max.y - min.y > 1e-4
         ) {
-          if (min.y < bottom) bottom = min.y;
-          if (max.y > top) top = max.y;
-          if (min.x < left) left = min.x;
-          if (max.x > right) right = max.x;
+          bottom = Math.min(bottom, min.y + margin);
+          top = Math.max(top, max.y - margin);
+          left = Math.min(left, min.x + margin);
+          right = Math.max(right, max.x - margin);
           continue;
         }
       }
@@ -643,6 +660,7 @@ export function computeMeshBounds(parts: readonly StageMeshBoundSource[]): Stage
     height: Math.max(1, top - bottom),
     centerX: (left + right) / 2,
     centerY: bottom + Math.max(1, top - bottom) / 2,
+    width: Math.max(0, right - left),
   };
 }
 

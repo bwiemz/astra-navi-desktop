@@ -21,16 +21,19 @@ import {
 const ROOT = join(import.meta.dirname, "..");
 const read = (path: string): string => readFileSync(join(ROOT, path), "utf8");
 
-/** Lays colours over each other, the first on top, down to an opaque ground. */
-function layered(names: readonly ThemedTokenName[], theme: Theme): Rgba {
-  const [top, ...below] = names.map((name) => parseTokenColour(THEMED_TOKENS[name][theme]));
-  if (!top) throw new Error("no colour given");
-  const over = (above: Rgba, under: Rgba): Rgba => ({
+function over(above: Rgba, under: Rgba): Rgba {
+  return {
     r: above.r * above.a + under.r * (1 - above.a),
     g: above.g * above.a + under.g * (1 - above.a),
     b: above.b * above.a + under.b * (1 - above.a),
     a: 1,
-  });
+  };
+}
+
+/** Lays colours over each other, the first on top, down to an opaque ground. */
+function layered(names: readonly ThemedTokenName[], theme: Theme): Rgba {
+  const [top, ...below] = names.map((name) => parseTokenColour(THEMED_TOKENS[name][theme]));
+  if (!top) throw new Error("no colour given");
   const ground = below.length === 0 ? top : over(top, layered(names.slice(1), theme));
   if (ground.a !== 1) throw new Error(`${names.join(" over ")} is see-through`);
   return ground;
@@ -48,9 +51,11 @@ function contrast(
   ground: readonly ThemedTokenName[],
   theme: Theme,
 ): number {
-  const [low, high] = [layered([front, ...ground], theme), layered(ground, theme)]
-    .map(luminance)
-    .sort((a, b) => a - b);
+  return ratio(layered([front, ...ground], theme), layered(ground, theme));
+}
+
+function ratio(one: Rgba, other: Rgba): number {
+  const [low, high] = [one, other].map(luminance).sort((a, b) => a - b);
   return ((high ?? 0) + 0.05) / ((low ?? 0) + 0.05);
 }
 
@@ -249,6 +254,22 @@ describe("design tokens: contrast", () => {
         contrast(front, ground, theme),
         `${front} on ${ground.join(" over ")}`,
       ).toBeGreaterThanOrEqual(3);
+    }
+  });
+
+  // Her window is see-through: his desktop picture is the ground under the glass.
+  it.each(THEMES)("keeps her words readable on glass over a black and a white picture (%s)", (theme) => {
+    const glass = parseTokenColour(THEMED_TOKENS.glass[theme]);
+    for (const value of [0, 255]) {
+      const ground = over(glass, { r: value, g: value, b: value, a: 1 });
+      for (const name of ["text", "text-2", "text-3", "accent", "ok", "warn", "danger"] as const) {
+        const front = over(parseTokenColour(THEMED_TOKENS[name][theme]), ground);
+        expect(ratio(front, ground), `${name} over ${value}`).toBeGreaterThanOrEqual(4.5);
+      }
+      for (const name of ["field-line", "ok-dot", "warn-dot", "accent-fill"] as const) {
+        const front = over(parseTokenColour(THEMED_TOKENS[name][theme]), ground);
+        expect(ratio(front, ground), `${name} over ${value}`).toBeGreaterThanOrEqual(3);
+      }
     }
   });
 

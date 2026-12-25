@@ -179,7 +179,7 @@ describe("Audit 2 Wave 3 — Packaging, iOS Entitlements, Voice/Mic Sync, Daemon
     let stopCalls = 0;
     let failNextStart = false;
     const listeners = new Map<string, () => void>();
-    const replies: Array<{ text: string; isError: boolean }> = [];
+    const failures: Array<{ sentence: string; detail: string }> = [];
     const listeningCalls: boolean[] = [];
 
     const { createVoiceUiController } = (await import(
@@ -238,7 +238,8 @@ describe("Audit 2 Wave 3 — Packaging, iOS Entitlements, Voice/Mic Sync, Daemon
       },
       updateStatusPill: () => undefined,
       setHeard: () => undefined,
-      setReply: (text: string, isError = false) => replies.push({ text, isError }),
+      showFailure: (words: { sentence: string }, detail: string) =>
+        failures.push({ sentence: words.sentence, detail }),
       markNotReadAloud: () => undefined,
     });
 
@@ -269,7 +270,9 @@ describe("Audit 2 Wave 3 — Packaging, iOS Entitlements, Voice/Mic Sync, Daemon
     await vi.waitFor(() => expect(voiceState).toBe("off"));
     expect(micOn).toBe(false);
     expect(listeningCalls.at(-1)).toBe(false);
-    expect(replies.some((r) => r.isError && /device busy/i.test(r.text))).toBe(true);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.sentence).toMatch(/microphone/i);
+    expect(failures[0]?.detail).toMatch(/device busy/i);
   });
 
   it("3.5: daemon voiceAudioHandlers speaks ordinary action sentences audibly while standalone ReceiptBoundUtteranceBus stays fail-closed", async () => {

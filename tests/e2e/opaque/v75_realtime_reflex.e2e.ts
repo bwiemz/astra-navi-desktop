@@ -508,7 +508,7 @@ describe("Phase v7.5 Track 2 Dual-Mode E2E: Settings Real-Time Reflex & Input + 
           10_000,
           "Stage HUD overlay E-STOP display",
         );
-        expect(String(stageHudState)).toContain("E-STOP ACTIVE");
+        expect(String(stageHudState)).toContain("She leaves the mouse and the keys alone");
 
         // Reset E-Stop and confirm recovery
         await settingsCdp.eval("document.getElementById('reflex-clear-estop-btn').click()");

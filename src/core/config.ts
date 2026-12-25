@@ -260,6 +260,8 @@ export const ConfigSchema = z.object({
   goWhereSheWorks: z.boolean().default(true),
   /** Per-model camera zoom/offset and lighting/outline framing keyed by model hash. */
   avatarFraming: AvatarFramingConfigSchema,
+  /** The saved framings are measured from the ring she stands on. Absent: from an older version. */
+  avatarFramingFromRing: z.boolean().optional(),
   /** "These two" (8A): marking two things he selected. Nothing here is ever turned on by her. */
   theseTwo: TheseTwoConfigSchema,
   /** Global desktop shortcuts (Electron Accelerator format, empty = unbound). */
@@ -393,6 +395,7 @@ function newConfig(): Config {
       ...defaults.providers,
       anthropic: { ...defaults.providers.anthropic, claude45Migrated: true },
     },
+    avatarFramingFromRing: true,
   };
 }
 
@@ -623,6 +626,20 @@ export class ConfigStore {
         ...(managed?.parallelSlots === 1
           ? { inference: { ...inference, managedLlamaServer: { ...managed, parallelSlots: 2 } } }
           : {}),
+      });
+    }
+    // ONE-TIME: an older version measured a character's size and place from the middle of its
+    // stage. Those numbers would put her beside the ring now, so she stands on it once; her light
+    // and outline stay, and what is saved later is kept.
+    if (this.current.avatarFramingFromRing !== true) {
+      await this.update({
+        avatarFramingFromRing: true,
+        avatarFraming: Object.fromEntries(
+          Object.entries(this.current.avatarFraming).map(([model, framing]) => [
+            model,
+            { ...framing, scale: 1, offsetX: 0, offsetY: 0 },
+          ]),
+        ),
       });
     }
     // ONE-TIME: retired Claude 4.5 model IDs in pre-existing configs upgrade once to 4.6.
