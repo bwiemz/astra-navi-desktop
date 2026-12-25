@@ -110,6 +110,40 @@ describe("counting a request", () => {
     expect(silent.fixed([system], [])).toBeNull();
   });
 
+  it("counts the words beside a picture as it counts others", async () => {
+    const { tokens, asked } = counter();
+    const words = "what is this and that ".repeat(40);
+    const picture: WireMessage = {
+      role: "user",
+      content: [
+        { type: "text", text: words },
+        { type: "image_url", image_url: { url: "data:image/jpeg;base64,AAAA" } },
+      ],
+    };
+    const alone = tokens.count([system, { role: "user", content: [picture.content?.[1] as never] }], []);
+    await tokens.prepare([system, picture], [], 10);
+    expect(asked).toContain(words);
+    expect(tokens.count([system, picture], [])).toBe(alone + 200);
+  });
+
+  it("says the most a request can come to that goes on from nothing read before", async () => {
+    const { tokens, asked } = counter();
+    const words = "one two three ".repeat(200);
+    const around = 32 + 2 * 5;
+    // At a token for every byte it fits, so nobody is asked.
+    expect(await tokens.alone([system, user(words)], [], 3_000)).toBe(14 + 2_800 + around);
+    expect(asked).toEqual([]);
+    const counted = await tokens.alone([system, user(words)], [], 2_000);
+    expect(asked).toEqual([words]);
+    expect(counted).toBeGreaterThanOrEqual(600 + around);
+    expect(counted).toBeLessThan(600 + around + 14);
+    // Tools go by the estimate, which is above what they come to.
+    const tools = [{ type: "function", function: { name: "read_file" } }];
+    expect(await tokens.alone([system, user(words)], tools, 2_000)).toBeGreaterThan(counted + 300);
+    const silent = new PromptTokens(async () => null);
+    expect(await silent.alone([system, user(words)], [], 2_000)).toBeCloseTo(4 + 800 + around, -1);
+  });
+
   it("reads how large a refused request was", () => {
     const refusal = "returned HTTP 400: request (17795 tokens) exceeds the available context size (16384 tokens)";
     expect(parseReportedRequestTokens(new Error(refusal))).toBe(17_795);

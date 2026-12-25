@@ -39,6 +39,7 @@ import {
 import { chatSlotOf, systemTextOf } from "./chatSlot.ts";
 import { chatStepSlot, newStepMetrics, thinkingOf } from "./chatStep.ts";
 import { ESTIMATED_SHARE, fitRequest, mostOfRequest } from "./fitRequest.ts";
+import { slotForOther } from "./otherSlot.ts";
 import { PromptTokens, promptTokensOf } from "./promptTokens.ts";
 import {
   CHAT_SLOT_ID,
@@ -821,13 +822,21 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
       }
     }
 
-    const { slot0FlushGuard } = this.backend;
-    const statelessSlot = slot0FlushGuard
-      ? chatSlotOf(conn).forOther(conn, slot0FlushGuard, messages, 1024)
-      : conn.parallelSlots >= 2
-        ? STATELESS_SLOT_ID
-        : CHAT_SLOT_ID;
+    const { slot0FlushGuard, fetchImpl } = this.backend;
     const runDecide = async (): Promise<{ claimed: { value: number } }> => {
+      const statelessSlot =
+        slot0FlushGuard && fetchImpl
+          ? await slotForOther(
+              { slot0FlushGuard, fetchImpl },
+              conn,
+              messages,
+              1024,
+              [],
+              extra?.signal,
+            )
+          : conn.parallelSlots >= 2
+            ? STATELESS_SLOT_ID
+            : CHAT_SLOT_ID;
       const res = await this.backend.postChatCompletion(
         conn,
         {
