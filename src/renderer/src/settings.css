@@ -1519,6 +1519,11 @@ img:not([hidden]) + .look-star {
   background: var(--quiet);
 }
 
+/* The tint is see-through: a second one on top would take the contrast from a badge in it. */
+.mcp-card .mcp-card {
+  background: none;
+}
+
 .mcp-list,
 .mcp-tool-list {
   display: grid;
