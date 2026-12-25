@@ -351,6 +351,31 @@ describe("first set-up", () => {
   });
 });
 
+describe("Talk", () => {
+  it("offers holding the button only where holding it does something", () => {
+    const talk = phone("TalkScreen");
+    expect(method(talk, "private boolean touched(")).toContain("if (live || !button.isEnabled()) return false;");
+    const paint = method(talk, "private void paint()");
+    expect(paint).toContain("int start = live ? R.string.ptt_live_start_button : R.string.ptt_hold_voice_button;");
+    expect(paint.match(/ptt_hold_voice_button/g)).toHaveLength(1);
+    expect(paint.match(/below = start;/g)).toHaveLength(2);
+    expect(texts(read("phone-app/res/values/strings.xml")).get("ptt_live_start_button")).not.toMatch(/hold/i);
+  });
+
+  it("reads an answer aloud only while the app is on the screen, and Talk is the page that is open", () => {
+    const talk = phone("TalkScreen");
+    expect(talk.match(/speakIfAllowed\(/g)).toHaveLength(1);
+    expect(method(talk, "private void readAloud(String reply)")).toContain("if (activity.screens.top() == this)");
+    const helper = phone("PttSpeechHelper");
+    expect(helper).toContain("private boolean inFront;");
+    inOrder(method(helper, "boolean speakIfAllowed("), "if (!inFront) {", "return false;", "dispatchLocked(clean);", "pendingUtterance = clean;");
+    inOrder(method(helper, "void setInFront(boolean on)"), "inFront = on;", "if (!on) stop();");
+    const main = phone("MainActivity");
+    expect(method(main, "protected void onStart()")).toContain("pttSpeechHelper.setInFront(true);");
+    expect(method(main, "protected void onStop()")).toContain("pttSpeechHelper.setInFront(false);");
+  });
+});
+
 describe("the home screen widget", () => {
   const layout = read("phone-app/res/layout/astra_status_widget.xml");
   const provider = withoutComments(read(`${APPS[0].java}/AstraStatusWidgetProvider.java`));

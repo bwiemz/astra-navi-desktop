@@ -747,7 +747,7 @@ public final class MainActivity extends Activity {
         denyPendingWebPermission();
         cancelVoiceNow();
         stopOpusVoiceStream();
-        pttSpeechHelper.stop();
+        pttSpeechHelper.setInFront(false);
         endCheck();
         // Returning from the system camera intent for a single scoped borrow must keep the
         // signed-in session alive just long enough to upload that frame; any other exit locks.
@@ -763,6 +763,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        pttSpeechHelper.setInFront(true);
         PhoneWearRelayService.startBluetoothRelayListener(getApplicationContext());
         if (wasAway && web != null) {
             web.evaluateJavascript("window.astraNaviShown && window.astraNaviShown()", null);

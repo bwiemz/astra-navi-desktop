@@ -107,6 +107,7 @@
     <string name="ptt_open_button">Astra と話す</string>
     <string name="ptt_open_sub">丸いボタンを押し続けるか、タップで開始</string>
     <string name="ptt_hold_voice_button">押し続けて話すか、タップで開始</string>
+    <string name="ptt_live_start_button">タップで開始</string>
     <string name="ptt_stop_voice_button">話し終えたらタップ</string>
     <string name="ptt_input_hint">メッセージ</string>
     <string name="ptt_send_button">送信</string>

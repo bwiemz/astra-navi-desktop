@@ -107,6 +107,7 @@
     <string name="ptt_open_button">Talk to her</string>
     <string name="ptt_open_sub">One round button: hold it, or tap to start</string>
     <string name="ptt_hold_voice_button">Hold to talk, or tap to start</string>
+    <string name="ptt_live_start_button">Tap to start</string>
     <string name="ptt_stop_voice_button">Tap when you’re done</string>
     <string name="ptt_input_hint">Your message</string>
     <string name="ptt_send_button">Send</string>
