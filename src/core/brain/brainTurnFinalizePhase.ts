@@ -358,6 +358,7 @@ export async function runFollowThroughAndRecoveriesPhase(
     });
   }
 
+  const loopStats = ctx.loopGuard?.stats();
   const maxAutoContinuations = resolveMaxAutoContinuations(deps.maxAutoContinuations);
   const currentContinuationIndex = message.continuationIndex ?? 0;
   const hasQueuedContinuationOrFollowUp =
@@ -381,7 +382,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       stepsExecuted: brain.steps,
       stepLimit: effectiveMaxToolSteps,
       successfulToolCalls: brain.toolsDone,
-      loopGuardBreaks: ctx.loopGuard?.stats().loopBreaks ?? 0,
+      loopGuardBreaks: loopStats ? loopStats.loopBreaks + Number(loopStats.goingInCircles) : 0,
       userDeclined: brain.turnRefused,
       hasPendingFollowUp: hasQueuedContinuationOrFollowUp,
       hasWaitingUserMessage: brain.backlog.some((waiting) => !waiting.event),

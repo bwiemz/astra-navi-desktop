@@ -22,6 +22,7 @@ import { AWAY_MARK, EVENT_MARK, formLine, VOICE_MARK } from "../persona.ts";
 import { TOOLS } from "../permissions.ts";
 import type { ProviderKind, ProviderLocality } from "../providers/types.ts";
 import { isQueueTaskId } from "../queueTaskId.ts";
+import { extractRequestedRepeatCount } from "../repeatRequest.ts";
 import { hasWorkedOnOwnMachine } from "../savedTasks.ts";
 import { resolveMaxToolSteps } from "../sharedToolLoop.ts";
 import {
@@ -423,7 +424,11 @@ export async function assembleToolsAndPromptPhase(
   const everyTool = deps.lab?.tools ? deps.lab.tools(usual, host) : usual;
   ctx.everyTool = everyTool;
 
-  const loopGuard = new ToolLoopGuard({ maxCallsPerTurn: effectiveMaxToolSteps });
+  const loopGuard = new ToolLoopGuard({
+    maxCallsPerTurn: effectiveMaxToolSteps,
+    timesAskedFor: (tool, args) =>
+      extractRequestedRepeatCount(brain.requestOwnWords || ctx.effectiveMessageText, tool, args),
+  });
   ctx.loopGuard = loopGuard;
   const totalToolCount = Object.keys(everyTool).length;
   if (totalToolCount > 0) {
