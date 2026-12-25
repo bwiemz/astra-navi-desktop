@@ -260,7 +260,12 @@ export function buildEverydayRpcHandlers(
       if (!(NOTE_KINDS as readonly string[]).includes(kind)) {
         return { ok: false, message: "That did not work. Try again." };
       }
-      const saved = await memory.save({ kind: kind as MemoryKind, text: words });
+      const saved = await memory.save({
+        kind: kind as MemoryKind,
+        text: words,
+        source: "user-edited",
+        reason: "Added directly by you.",
+      });
       deps.notesChanged();
       return { ok: true, message: saved.merged ? ALREADY_KNOWN : REMEMBERED };
     },

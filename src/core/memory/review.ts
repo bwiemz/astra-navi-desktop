@@ -5,6 +5,7 @@ import {
   type ArchivedErasures,
 } from "../archivedTurns.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
+import { withoutExcerpt, withoutWhatWasMade } from "./madeOf.ts";
 import {
   compileErasureTokenMatcher,
   inferProvenanceClass,
@@ -963,8 +964,9 @@ export async function purgeForErasureCascadeMutation(
   }
 
   // An edge can match where no note does: while the file still names it, it is back at the next
-  // start.
-  const fileChanges = removedMemories > 0 || purgeIds.length > 0 || purgedEdgeIds.length > 0;
+  // start. So is a note that an earlier try, or a forget, took out of memory only.
+  const fileChanges =
+    removedMemories > 0 || purgeIds.length > 0 || purgedEdgeIds.length > 0 || ctx.unsaved;
   if (fileChanges) {
     dropFromReviews(ctx.memories, purgeIds);
     await ctx.persist();
@@ -1016,7 +1018,33 @@ function restoreSetAsideByCut(
   return reopened;
 }
 
-/** Removes memories newly created on or after `sinceIso` and returns their IDs. */
+/**
+ * Before notes are taken back that had taken the place of others by themselves ("editor: Zed"
+ * after "editor: VS Code"): those hold again. In memory only, as `restoreSetAsideByCut`.
+ */
+function restoreSupersededBy(ctx: MemoryStoreContext, drop: ReadonlySet<string>): ReopenedNote[] {
+  const reopened: ReopenedNote[] = [];
+  for (const memory of ctx.memories) {
+    const closedAt = memory.validUntil ?? null;
+    if (closedAt === null || memory.setAside || drop.has(memory.id)) continue;
+    if (!memory.supersededById || !drop.has(memory.supersededById)) continue;
+    memory.validUntil = null;
+    memory.invalidatedByEpisodeId = null;
+    delete memory.supersededById;
+    const edges = ctx.edges.filter((e) => e.factId === memory.id && e.validUntil === closedAt);
+    for (const edge of edges) {
+      edge.validUntil = null;
+      edge.invalidatedByEpisodeId = null;
+    }
+    reopened.push({ memory, cause: undefined, edges });
+  }
+  return reopened;
+}
+
+/**
+ * Takes out of her notes what was made of a message said between `sinceIso` and `untilMs`, and
+ * returns the ids of those that went or lost some of it.
+ */
 export async function forgetCreatedSinceMutation(
   ctx: MemoryStoreContext,
   sinceIso: string,
@@ -1025,13 +1053,14 @@ export async function forgetCreatedSinceMutation(
   ctx.assertWritable();
   const cutoff = Date.parse(sinceIso);
   if (!Number.isFinite(cutoff)) return [];
-  const removedIds = ctx.memories
-    .filter((mem) => {
-      const createdMs = Date.parse(mem.createdAt);
-      return createdMs >= cutoff && createdMs <= untilMs;
-    })
-    .map((mem) => mem.id);
-  if (removedIds.length === 0) {
+  const removedIds: string[] = [];
+  const changedIds: string[] = [];
+  for (const mem of ctx.memories) {
+    const left = withoutWhatWasMade(mem, cutoff, untilMs);
+    if (left === "gone") removedIds.push(mem.id);
+    else if (left === "less") changedIds.push(mem.id);
+  }
+  if (removedIds.length === 0 && changedIds.length === 0) {
     // An earlier try took them out of memory and could not save that.
     if (ctx.unsavedForget) await saveForgotten(ctx);
     return [];
@@ -1039,23 +1068,54 @@ export async function forgetCreatedSinceMutation(
   const drop = new Set(removedIds);
   // The restore and the drop happen together, with no wait between them: a save or a forget
   // made meanwhile is neither lost nor undone, and no write has both notes standing.
-  const reopened = restoreSetAsideByCut(ctx, drop, cutoff);
+  const reopened = [
+    ...restoreSetAsideByCut(ctx, drop, cutoff),
+    ...restoreSupersededBy(ctx, drop),
+  ];
   ctx.memories = ctx.memories.filter((m) => !drop.has(m.id));
   ctx.edges = ctx.edges.filter((e) => e.factId === null || !drop.has(e.factId));
   dropFromReviews(ctx.memories, removedIds);
   ctx.unsavedForget = {
     ids: [...(ctx.unsavedForget?.ids ?? []), ...removedIds],
+    changed: [...(ctx.unsavedForget?.changed ?? []), ...changedIds],
     reopened: [...(ctx.unsavedForget?.reopened ?? []), ...reopened],
   };
   await saveForgotten(ctx);
-  return removedIds;
+  return [...removedIds, ...changedIds];
+}
+
+/**
+ * Takes the lines of talk said until then off her notes, which otherwise stay as they are, and
+ * returns them.
+ */
+export async function forgetExcerptsMutation(
+  ctx: MemoryStoreContext,
+  untilMs: number,
+): Promise<string[]> {
+  ctx.assertWritable();
+  const taken: string[] = [];
+  const changed: string[] = [];
+  for (const note of ctx.memories) {
+    const excerpt = withoutExcerpt(note, untilMs);
+    if (excerpt === null) continue;
+    taken.push(excerpt);
+    changed.push(note.id);
+  }
+  if (changed.length > 0) {
+    const { ids = [], changed: before = [], reopened = [] } = ctx.unsavedForget ?? {};
+    ctx.unsavedForget = { ids, changed: [...before, ...changed], reopened };
+  }
+  if (ctx.unsavedForget) await saveForgotten(ctx);
+  return taken;
 }
 
 async function saveForgotten(ctx: MemoryStoreContext): Promise<void> {
-  const { ids = [], reopened = [] } = ctx.unsavedForget ?? {};
-  deleteFactsFromDb(ctx, ids, reopened);
+  const { ids = [], changed = [], reopened = [] } = ctx.unsavedForget ?? {};
+  const less = ctx.memories.filter((note) => changed.includes(note.id));
+  deleteFactsFromDb(ctx, ids, reopened, less);
   await ctx.releaseOrphanedHolds();
   await ctx.persist();
+  if (ctx.unsaved) throw new Error("The second copy of her notes is in use by another program.");
   await ctx.purgeBackups();
   ctx.unsavedForget = null;
 }

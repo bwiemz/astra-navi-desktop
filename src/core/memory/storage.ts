@@ -769,18 +769,23 @@ export function countVectorRowsOfNotes(db: HerStore, ids: readonly string[]): nu
   return Number(row?.c ?? 0);
 }
 
-/** `reopened`: notes brought back by the same step, written in the deletion's transaction. */
+/**
+ * `reopened` are notes brought back by the same step, `less` ones that lost some of their words:
+ * both are written in the deletion's transaction.
+ */
 export function deleteFactsFromDb(
   ctx: MemoryStoreContext,
   ids: readonly string[],
   reopened: readonly ReopenedNote[] = [],
+  less: readonly Memory[] = [],
 ): void {
-  if (ids.length === 0) return;
+  if (ids.length === 0 && less.length === 0) return;
   const db = ctx.db && ctx.db.isOpen ? ctx.db : null;
   if (!db) return;
-  const graph = reopened.length > 0 ? ctx.graphDb() : null;
+  const graph = reopened.length + less.length > 0 ? ctx.graphDb() : null;
   db.together(() => {
     if (graph) for (const note of reopened) writeReopenedToDb(graph, ctx.encryptedStore, note);
+    if (graph) upsertFactRows(graph, ctx.encryptedStore, less);
     deleteRowsOfNotes(db, ids);
   });
   db.vacuum();

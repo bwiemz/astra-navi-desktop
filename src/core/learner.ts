@@ -24,11 +24,12 @@ import {
   type MemoryStore,
   type ProvenanceClass,
 } from "./memory.ts";
-import { HER_NAMES } from "./memoryProvenance.ts";
+import { addressTermsFor, HER_NAMES } from "./memoryProvenance.ts";
 import { TOOLS } from "./permissions.ts";
 import { mayDisagree } from "./polarity.ts";
 import { onlyNew, type Recall } from "./recall.ts";
 import { withoutSecrets } from "./secrets.ts";
+import { turnsBehind } from "./turnsBehind.ts";
 
 export { withoutSecrets } from "./secrets.ts";
 
@@ -864,8 +865,18 @@ export class Learner {
   ): Promise<Learned | null> {
     try {
       const said = cleanBatch.map((turn) => turn.said).join(" ");
-      const sourceTurnId = cleanBatch.find((t) => t.turnId)?.turnId;
       const userAddress = this.deps.userAddress?.();
+      const turnsOf = turnsBehind(cleanBatch, addressTermsFor(userAddress ?? ""));
+      const behind = (text: string): string[] => turnsOf(text).map((turn) => turn.at);
+      /** Where a note with this text comes from: the first message it is made of. */
+      const sourceOf = (text: string): { sourceTurnId?: string; sourceExcerpt: string } => {
+        const turns = turnsOf(text);
+        const turnId = turns.find((turn) => turn.turnId)?.turnId;
+        return {
+          ...(turnId ? { sourceTurnId: turnId } : {}),
+          sourceExcerpt: (turns[0]?.said ?? "").slice(0, 200),
+        };
+      };
       const instructions = replaceInternalCaptain(INSTRUCTIONS, userAddress);
       const answer = await this.deps.ask(
         instructions,
@@ -901,6 +912,10 @@ export class Learner {
         const checked = ExtractedTripleSchema.safeParse(triple);
         if (!checked.success) return "fallback";
         const valid = checked.data;
+        const written =
+          valid.text ?? fallbackPlainText ?? `${valid.subject} ${valid.field}: ${valid.value}`;
+        const source = turnsOf(`${written} ${valid.value}`);
+        const sourceTurnId = source.find((turn) => turn.turnId)?.turnId;
         const slotKey = `${normalizeEntity(valid.subject)}:${normalizeField(valid.field)}`;
         // What he told her is not overwritten by her reading: a differing value goes to his
         // review list as a held note (still checked for poison by `save`), not into the bin.
@@ -912,7 +927,7 @@ export class Learner {
             await this.deps.memory.holdConflictingGuess(
               {
                 kind: valid.kind,
-                text: valid.text ?? fallbackPlainText ?? `${valid.subject} ${valid.field}: ${valid.value}`,
+                text: written,
                 subject: valid.subject,
                 field: valid.field,
                 value: valid.value,
@@ -924,6 +939,7 @@ export class Learner {
                 reason: "Learned structured preference update after a quiet pause in conversation.",
                 validFrom: learned.when,
                 ...(sourceTurnId ? { sourceTurnId } : {}),
+                behind: () => source.map((turn) => turn.at),
               },
               holder.id,
             );
@@ -954,9 +970,10 @@ export class Learner {
               reason: "Learned structured preference update after a quiet pause in conversation.",
               source_event: {
                 ...(sourceTurnId ? { turnId: sourceTurnId } : {}),
-                at: learned.when,
+                at: source.at(-1)?.at ?? learned.when,
                 summary: `Learned ${valid.subject}.${valid.field} = ${valid.value}`,
               },
+              behind: () => source.map((turn) => turn.at),
             },
             { ...(this.deps.episodic ? { episodic: this.deps.episodic } : {}) },
           );
@@ -992,9 +1009,9 @@ export class Learner {
               provenanceClass: "agent_inferred",
               autonomous: true,
               enforcePoisonCheck: true,
-              ...(sourceTurnId ? { sourceTurnId } : {}),
               reason: "Picked up automatically after a quiet pause in conversation.",
-              sourceExcerpt: said.slice(0, 200),
+              ...sourceOf(triple.text),
+              behind,
             });
             if (!merged) learned.facts.push(memory);
           } catch (error) {
@@ -1044,9 +1061,9 @@ export class Learner {
             provenanceClass: "agent_inferred",
             autonomous: true,
             enforcePoisonCheck: true,
-            ...(sourceTurnId ? { sourceTurnId } : {}),
             reason: "Picked up automatically after a quiet pause in conversation.",
-            sourceExcerpt: said.slice(0, 200),
+            ...sourceOf(text),
+            behind,
           });
           if (!merged) learned.facts.push(memory);
         } catch (error) {
@@ -1075,9 +1092,9 @@ export class Learner {
             source: "learned",
             provenanceClass: "agent_inferred",
             autonomous: true,
-            ...(sourceTurnId ? { sourceTurnId } : {}),
             reason: "Summarized automatically as a recurring topic after a quiet pause.",
-            sourceExcerpt: said.slice(0, 200),
+            ...sourceOf([topic.title, ...points].join("\n")),
+            behind,
           });
           learned.topics.push(memory);
         } catch (error) {
@@ -1099,9 +1116,9 @@ export class Learner {
             source: "learned",
             provenanceClass: "agent_inferred",
             autonomous: true,
-            ...(sourceTurnId ? { sourceTurnId } : {}),
             reason: "Recorded automatically from tool steps that succeeded in conversation.",
-            sourceExcerpt: said.slice(0, 200),
+            ...sourceOf([task.title, ...steps].join("\n")),
+            behind,
           });
           learned.skills.push(memory);
         } catch (error) {

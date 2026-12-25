@@ -13,6 +13,7 @@ import {
 } from "./hippoRagPpr.ts";
 import { searchableText, tokenize } from "./memoryText.ts";
 import { sealMeta } from "./sealedColumns.ts";
+import { isTransientSealedReadError } from "./sealedFile.ts";
 import type { HerStore } from "./store.ts";
 import {
   addGraphEdgeMutation,
@@ -63,6 +64,7 @@ import {
 import {
   flagForReviewMutation,
   forgetCreatedSinceMutation,
+  forgetExcerptsMutation,
   forgetIdsMutation,
   forgetMemoryMutation,
   invalidateFactMutation,
@@ -118,6 +120,7 @@ import {
   type MemoryKind,
   type MemorySource,
   type MemoryStoreContext,
+  type MessagesBehind,
   type MemoryStoreOptions,
   type MutationSourceEvent,
   type OwnerRule,
@@ -239,6 +242,7 @@ export class MemoryStore {
   private writeChain: Promise<void> = Promise.resolve();
   /** The last write of `writeChain` while it has not begun: later changes go into it. */
   private waitingWrite: Promise<void> | null = null;
+  private unsaved = false;
   private readonly listeners: (() => void)[] = [];
   private readonly afterPersistListeners: (() => Promise<void> | void)[] = [];
   private loaded = false;
@@ -300,6 +304,9 @@ export class MemoryStore {
       },
       set edges(value) {
         store.edges = value;
+      },
+      get unsaved() {
+        return store.unsaved;
       },
       get loaded() {
         return store.loaded;
@@ -886,6 +893,8 @@ export class MemoryStore {
       readOutsideText?: boolean;
       ownerConfirmed?: boolean;
       autonomous?: boolean;
+      /** See `SaveInput.behind`. */
+      behind?: MessagesBehind;
     } = {},
   ): Promise<{ memory: Memory; created: boolean }> {
     return learnMemoryMutation(this.host, kind, title, points, options);
@@ -964,9 +973,17 @@ export class MemoryStore {
     return purgeForErasureCascadeMutation(this.host, criteria);
   }
 
-  /** Removes memories newly created on or after `sinceIso` and returns their IDs. */
+  /**
+   * Takes out of her notes what was made of a message said between `sinceIso` and `untilMs`, and
+   * returns the ids of those that went or lost some of it.
+   */
   async forgetCreatedSince(sinceIso: string, untilMs?: number): Promise<string[]> {
     return forgetCreatedSinceMutation(this.host, sinceIso, untilMs);
+  }
+
+  /** Takes the lines of talk said until then off her notes, and returns them. The notes stay. */
+  async forgetExcerpts(untilMs = Number.POSITIVE_INFINITY): Promise<string[]> {
+    return forgetExcerptsMutation(this.host, untilMs);
   }
 
   /** Search by shared words over active trusted memories only. */
@@ -1061,6 +1078,7 @@ export class MemoryStore {
   }
 
   private async writeFile(): Promise<void> {
+    this.unsaved = true;
     const content = {
       version: 1,
       memories: this.memories,
@@ -1082,12 +1100,15 @@ export class MemoryStore {
       await writeFileDurably(this.file, payload);
       this.loaded = true;
     }
+    let isMirrorBusy = false;
     for (const hook of [...this.afterPersistListeners]) {
       try {
         await hook();
-      } catch {
+      } catch (error) {
         // Secondary mirrors must never fail primary MemoryStore persistence.
+        isMirrorBusy ||= isTransientSealedReadError(error);
       }
     }
+    this.unsaved = isMirrorBusy;
   }
 }

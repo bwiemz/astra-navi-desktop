@@ -254,6 +254,11 @@ export const MemorySchema = lazySchema(() => z.object({
   untrustedSourceUri: z.string().max(240).optional(),
   /** Originating conversation turn ID for selective quarantine and lineage auditing. */
   sourceTurnId: z.string().max(120).nullable().optional(),
+  /**
+   * The messages of his it was made of, by their times, and which of its texts each time (digests,
+   * see `madeOf.ts`). None on a note of his own, one from elsewhere, or one from before this.
+   */
+  madeOf: z.array(z.object({ at: z.string(), parts: z.array(z.string()) })).optional(),
   /** Selective quarantine flag excluding unverified/suspicious facts from active recall. */
   quarantined: z.boolean().optional(),
   /** Human-readable quarantine reason when `quarantined === true`. */
@@ -400,6 +405,9 @@ export const ALWAYS_LOADED: readonly MemoryKind[] = ["profile", "preference"];
 export const MAX_POINTS = 12;
 export const MAX_POINT_CHARS = 220;
 
+/** The times of the messages of his that a text of a note was written from. */
+export type MessagesBehind = (text: string) => readonly string[];
+
 export interface SaveInput {
   id?: string;
   kind: MemoryKind;
@@ -456,6 +464,8 @@ export interface SaveInput {
   connectorUri?: string;
   /** Connector items this note may hold words from; at most `MAX_CONNECTOR_ITEM_IDS` kept. */
   connectorItemIds?: readonly string[];
+  /** The messages each text of it was written from. Left out, it is of the moment it is saved. */
+  behind?: MessagesBehind;
 }
 
 export interface MutationSourceEvent {
@@ -485,6 +495,8 @@ export interface TypedPreferenceMutation {
   ownerConfirmed?: boolean;
   autonomous?: boolean;
   relations?: readonly { relation: string; target: string }[];
+  /** See `SaveInput.behind`. */
+  behind?: MessagesBehind;
 }
 
 export interface PreferenceMutationResult {
@@ -691,8 +703,13 @@ export interface MemoryStoreContext {
   memories: Memory[];
   rules: OwnerRule[];
   /** Gone from `memories`, and not yet from the disk: a file was busy (`forgetCreatedSince`). */
-  unsavedForget?: { ids: string[]; reopened: ReopenedNote[] } | null;
+  unsavedForget?: { ids: string[]; changed: string[]; reopened: ReopenedNote[] } | null;
   edges: BiTemporalEdge[];
+  /**
+   * The last write failed, or a mirror of it met a busy file: one of them may still hold what
+   * `memories` no longer does.
+   */
+  readonly unsaved: boolean;
   loaded: boolean;
   loadError: unknown;
   holdsInFlight: number;
