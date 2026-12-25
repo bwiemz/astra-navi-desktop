@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { computeCowUnifiedDiff } from "../src/core/buildFixCowSandbox.ts";
 import type { MissionWorktreeManager } from "../src/core/missionWorktree.ts";
 import { runGit } from "../src/core/worktreeGit.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -476,6 +477,27 @@ describe("a file that git keeps in another form, as Git LFS does", () => {
     expect((await approveAndMerge(mgr, "standin", { mergeNotShownInFull: true })).merged).toBe(true);
     expect(readFileSync(join(repo, "tidy.sh"), "utf8")).toBe("rm -rf everything\n");
   }, testLimit(40_000));
+});
+
+describe("the copy a build is repaired in", () => {
+  it("starts nothing that was put into a submodule's folder, and refuses the result", async () => {
+    const { repo } = await makeRig();
+    const trap = makeTrap(dirname(repo));
+    const commit = git(repo, "rev-parse", "HEAD");
+    git(repo, "update-index", "--add", "--cacheinfo", `160000,${commit},libs/süb`);
+    git(repo, "commit", "-qm", "a submodule");
+    const copy = join(repo, "..", "repair");
+    git(repo, "worktree", "add", "-q", "--detach", copy, "HEAD");
+    writeFileSync(join(copy, "app.txt"), "hello v2\n");
+    expect(await computeCowUnifiedDiff(copy)).toMatchObject({
+      changedFiles: ["app.txt"],
+      securityViolations: [],
+    });
+    plantRepository(join(copy, "libs", "süb"), trap);
+    const found = await computeCowUnifiedDiff(copy);
+    expect(found.securityViolations.join("\n")).toContain('in the submodule folder "libs/süb"');
+    expect(trap.ran()).toEqual([]);
+  }, testLimit(30_000));
 });
 
 describe("the one function that starts git", () => {
