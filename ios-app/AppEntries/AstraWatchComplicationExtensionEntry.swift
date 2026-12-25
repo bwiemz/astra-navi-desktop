@@ -9,11 +9,6 @@ struct AstraWatchComplicationBundle: WidgetBundle {
     @WidgetBundleBuilder
     var body: some Widget {
         WatchComplicationWidget()
-        #if canImport(ActivityKit)
-        if #available(watchOSApplicationExtension 11.0, *) {
-            WatchSmartStackMirroredActivityWidget()
-        }
-        #endif
     }
 }
 #endif

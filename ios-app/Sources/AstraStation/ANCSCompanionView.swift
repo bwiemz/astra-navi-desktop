@@ -14,7 +14,7 @@ public final class ANCSBluetoothMonitor: NSObject, ObservableObject {
         public let rssi: Int
     }
 
-    @Published public private(set) var radioStatus = "Checking Bluetooth…"
+    @Published public private(set) var radioStatus = "Checking Bluetooth"
     @Published public private(set) var isPoweredOn = false
     @Published public private(set) var discoveredPCs: [DiscoveredPC] = []
 
@@ -54,23 +54,23 @@ extension ANCSBluetoothMonitor: CBCentralManagerDelegate {
             switch state {
             case .poweredOn:
                 self.isPoweredOn = true
-                self.radioStatus = "Bluetooth Ready (scanning for Astra PC ANCS)"
+                self.radioStatus = "Looking for your PC"
                 self.beginScan()
             case .poweredOff:
                 self.isPoweredOn = false
-                self.radioStatus = "Bluetooth is turned off in iOS Settings"
+                self.radioStatus = "Bluetooth is off. Switch it on in the iPhone's Settings."
             case .unauthorized:
                 self.isPoweredOn = false
-                self.radioStatus = "Bluetooth permission denied — allow in iOS Settings"
+                self.radioStatus = "Astra may not use Bluetooth. Allow it in the iPhone's Settings."
             case .unsupported:
                 self.isPoweredOn = false
-                self.radioStatus = "Bluetooth LE unavailable on this device"
+                self.radioStatus = "This device has no Bluetooth that fits."
             case .resetting:
                 self.isPoweredOn = false
-                self.radioStatus = "Bluetooth resetting…"
+                self.radioStatus = "Bluetooth is starting again"
             default:
                 self.isPoweredOn = false
-                self.radioStatus = "Checking Bluetooth…"
+                self.radioStatus = "Checking Bluetooth"
             }
         }
     }
@@ -83,7 +83,7 @@ extension ANCSBluetoothMonitor: CBCentralManagerDelegate {
     ) {
         let entry = DiscoveredPC(
             id: peripheral.identifier,
-            name: peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? "Astra Navi PC",
+            name: peripheral.name ?? (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? "Your PC",
             rssi: RSSI.intValue
         )
         Task { @MainActor [weak self] in
@@ -97,89 +97,61 @@ extension ANCSBluetoothMonitor: CBCentralManagerDelegate {
     }
 }
 
-/// iOS Bluetooth ANCS Companion Status & Pairing Guide.
-///
-/// Explains why iOS blocks third-party apps from reading notifications directly and guides the
-/// user to pair with Astra Navi Desktop's ANCS peripheral (`src/core/ancs.ts`) so iOS forwards
-/// notifications natively into the same Do-Not-Disturb / Game Mode pipeline.
-public struct ANCSCompanionView: View {
+/// How this phone's notifications get to the PC: iOS hands them over itself, over Bluetooth
+/// (`src/core/ancs.ts`). This screen shows the steps and whether the PC is near.
+struct ANCSCompanionView: View {
     @StateObject private var monitor = ANCSBluetoothMonitor()
-    public let onClose: () -> Void
+    private let onClose: () -> Void
 
-    public init(onClose: @escaping () -> Void = {}) {
+    init(onClose: @escaping () -> Void = {}) {
         self.onClose = onClose
     }
 
-    public var body: some View {
-        NavigationView {
-            List {
-                Section("Bluetooth ANCS Status") {
-                    HStack(spacing: 10) {
-                        Image(systemName: monitor.isPoweredOn ? "dot.radiowaves.left.and.right" : "bolt.horizontal.circle")
-                            .foregroundStyle(monitor.isPoweredOn ? Color.blue : Color.orange)
-                        Text(monitor.radioStatus)
-                            .font(.subheadline)
-                    }
-
-                    if monitor.discoveredPCs.isEmpty {
-                        Text("No Astra PC ANCS peripheral detected nearby yet. Make sure ANCS is enabled in Astra Navi Desktop.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(monitor.discoveredPCs) { pc in
-                            HStack {
-                                Image(systemName: "desktopcomputer")
-                                Text(pc.name)
-                                Spacer()
-                                Text("\(pc.rssi) dBm")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-
-                    Button {
-                        if let url = URL(string: UIApplication.openSettingsURLString) {
-                            UIApplication.shared.open(url)
-                        }
-                    } label: {
-                        Label("Open iOS Settings", systemImage: "gear")
+    var body: some View {
+        AstraSheet(title: "Notifications on the PC", onClose: onClose) {
+            AstraCard {
+                Text("iOS hands this phone's notifications to your PC itself, over Bluetooth. They go to your PC only, never over the internet, and Astra holds them back while you play or don't want to be disturbed.")
+                    .font(AstraType.body)
+                    .foregroundStyle(Color.astraText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            AstraCard {
+                step(1, "On your PC, open Settings, then Phone & devices, and switch on notifications from the iPhone.")
+                step(2, "On this iPhone, open Settings, then Bluetooth, choose your PC and compare the number both show.")
+                step(3, "Tap the i next to your PC there and switch on Share System Notifications.")
+                Button("Open Settings") {
+                    if let url = URL(string: UIApplication.openSettingsURLString) {
+                        UIApplication.shared.open(url)
                     }
                 }
-
-                Section("How iOS Notification Forwarding Works") {
-                    Text(ANCSProtocol.privacyExplanation)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-
-                    ForEach(ANCSProtocol.pairingSteps) { step in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("\(step.id). \(step.title)")
-                                .font(.subheadline.weight(.semibold))
-                            Text(step.detail)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 2)
+                .buttonStyle(.astraQuiet)
+            }
+            AstraCard {
+                AstraHeading(text: "Is the PC near?")
+                if monitor.discoveredPCs.isEmpty {
+                    AstraNote(text: monitor.radioStatus, tone: monitor.isPoweredOn ? .plain : .care)
+                } else {
+                    ForEach(monitor.discoveredPCs) { pc in
+                        AstraNote(text: "\(pc.name) is near.", tone: .good)
                     }
-                }
-
-                Section("ANCS BLE Profile (Local Only)") {
-                    LabeledContent("Service UUID", value: ANCSProtocol.serviceUUID)
-                        .font(.caption2.monospaced())
-                    LabeledContent("Notification Source", value: ANCSProtocol.notificationSourceUUID)
-                        .font(.caption2.monospaced())
                 }
             }
-            .navigationTitle("iOS Notifications (ANCS)")
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: onClose)
-                }
-            }
-            .onAppear { monitor.startScanning() }
-            .onDisappear { monitor.stopScanning() }
         }
+        .onAppear { monitor.startScanning() }
+        .onDisappear { monitor.stopScanning() }
+    }
+
+    private func step(_ number: Int, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text("\(number)")
+                .font(AstraType.bodyStrong)
+                .foregroundStyle(Color.astraAccent)
+            Text(text)
+                .font(AstraType.body)
+                .foregroundStyle(Color.astraText)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 #endif

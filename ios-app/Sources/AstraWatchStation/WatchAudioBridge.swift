@@ -13,6 +13,8 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
     @Published public private(set) var isRecording = false
     @Published public private(set) var isSpeaking = false
     @Published public private(set) var lastError: String?
+    /// Called when a recording reached its longest time and ended by itself.
+    public var onTimeUp: (@MainActor () -> Void)?
 
     private var recorder: AVAudioRecorder?
     private var recordingURL: URL?
@@ -20,6 +22,7 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
 
     public override init() {
         super.init()
+        synthesizer.delegate = self
     }
 
     public func requestMicrophonePermission() async -> Bool {
@@ -35,7 +38,7 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
         guard !isRecording else { return true }
         let allowed = await requestMicrophonePermission()
         guard allowed else {
-            lastError = "Microphone permission denied on Apple Watch."
+            lastError = "Astra may not use the microphone. Allow it in the watch's Settings."
             return false
         }
 
@@ -55,10 +58,12 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
                 AVLinearPCMIsFloatKey: false,
             ]
             let rec = try AVAudioRecorder(url: fileURL, settings: settings)
+            rec.delegate = self
             rec.prepareToRecord()
             // Cap recording duration at 60 seconds (~1.92 MiB at 16 kHz mono 16-bit PCM).
             guard rec.record(forDuration: 60.0) else {
-                lastError = "Could not start Apple Watch microphone."
+                lastError = "The microphone didn't start. Try again."
+                giveSoundBack()
                 return false
             }
             recorder = rec
@@ -67,7 +72,8 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
             lastError = nil
             return true
         } catch {
-            lastError = error.localizedDescription
+            lastError = "The microphone didn't start. Try again."
+            giveSoundBack()
             return false
         }
     }
@@ -81,6 +87,7 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
         rec.stop()
         recorder = nil
         isRecording = false
+        giveSoundBack()
 
         guard let url = recordingURL else { return nil }
         recordingURL = nil
@@ -90,7 +97,7 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
               !data.isEmpty,
               data.count <= StationRequests.maxVoiceBytes
         else {
-            lastError = "Recording empty or exceeded 2 MiB limit."
+            lastError = "Nothing was heard. Try again."
             return nil
         }
         return data
@@ -112,6 +119,32 @@ public final class WatchAudioBridge: NSObject, ObservableObject {
     public func stopSpeaking() {
         synthesizer.stopSpeaking(at: .immediate)
         isSpeaking = false
+    }
+
+    /// Music that was turned down for the recording comes back.
+    private func giveSoundBack() {
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    private func recordingEnded(_ which: ObjectIdentifier) {
+        guard isRecording, let recorder, ObjectIdentifier(recorder) == which else { return }
+        onTimeUp?()
+    }
+}
+
+extension WatchAudioBridge: AVAudioRecorderDelegate {
+    nonisolated public func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
+        let which = ObjectIdentifier(recorder)
+        Task { @MainActor [weak self] in self?.recordingEnded(which) }
+    }
+}
+
+extension WatchAudioBridge: AVSpeechSynthesizerDelegate {
+    nonisolated public func speechSynthesizer(
+        _ synthesizer: AVSpeechSynthesizer,
+        didFinish utterance: AVSpeechUtterance
+    ) {
+        Task { @MainActor [weak self] in self?.isSpeaking = false }
     }
 }
 #endif
