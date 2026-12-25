@@ -30,6 +30,10 @@ const MOVES_NOT_SAVES: Readonly<Record<string, { count: number; why: string }>> 
   },
   "src/core/keyRecovery.ts": { count: 2, why: "key files set aside for a recovery, and put back" },
   "src/core/mcpLockfile.ts": { count: 1, why: "a lockfile that does not open is set aside" },
+  "src/core/missionWorktree.ts": {
+    count: 1,
+    why: "the index of a finished look is kept beside the working copy; it is used only while the app remembers that look, and without it the next look reads everything again",
+  },
   "src/core/profileBackup.ts": {
     count: 5,
     why: "folders and files moved aside for a restore, and put back (interrupted-restore rollback now uses durable writeAtomicPrivate; moving a failed restore journal aside still uses rename)",
