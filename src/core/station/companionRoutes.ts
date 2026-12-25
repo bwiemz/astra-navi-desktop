@@ -13,6 +13,7 @@ import {
 import { redactDataImageUris, type ContinuityEndpoint } from "../continuity.ts";
 import { sanitizeFederationPayload, type FederationEnvelope } from "../federation.ts";
 import type { HandoffContinuityManager } from "../handoffContinuity.ts";
+import { isHelperModelNotDownloaded } from "../helperModels.ts";
 import { detectMemoryPoisoning } from "../memory.ts";
 import { toHybridRecoverySummary } from "../missionInbox.ts";
 import {
@@ -334,8 +335,6 @@ export async function handleCompanionPttRoute(
   let talkFor: unknown;
 
   const { onVoice } = host.deps;
-  const heard = async (samples: Float32Array): Promise<string> =>
-    (await onVoice?.(samples, publicView(device)))?.replace(/\s+/g, " ") ?? "";
   if (contentType === "application/json") {
     const body = await readJsonWithLimit(request, MAX_PTT_JSON_BYTES);
     const rawWait = field(body, "waitForReplyMs");
@@ -350,7 +349,7 @@ export async function handleCompanionPttRoute(
       words = () => Promise.resolve(rawText);
     } else if (typeof rawAudio === "string" && rawAudio.trim().length > 0) {
       if (!onVoice) {
-        throw new Refusal(503, "Voice notes are not available right now.");
+        throw new Refusal(503, NO_VOICE);
       }
       const cleaned = rawAudio.replace(/\s+/g, "");
       if (!/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned) || cleaned.length % 4 === 1) {
@@ -362,7 +361,9 @@ export async function handleCompanionPttRoute(
       }
       const mimeType = String(field(body, "mimeType") ?? "audio/wav").toLowerCase();
       words = async () =>
-        heard(
+        inWords(
+          onVoice,
+          device,
           await decodeAudioTo16kMono(audioBytes, mimeType).catch((err: unknown) => {
             throw new Refusal(400, err instanceof Error ? err.message : "Could not decode audio.");
           }),
@@ -372,7 +373,7 @@ export async function handleCompanionPttRoute(
     }
   } else if (contentType.startsWith("audio/")) {
     if (!onVoice) {
-      throw new Refusal(503, "Voice notes are not available right now.");
+      throw new Refusal(503, NO_VOICE);
     }
     const waitHeader = request.headers["x-wait-reply-ms"];
     if (typeof waitHeader === "string" && /^\d{1,5}$/.test(waitHeader.trim())) {
@@ -381,7 +382,9 @@ export async function handleCompanionPttRoute(
     id = request.headers["x-message-id"];
     const raw = await readBinary(request, MAX_VOICE_BYTES);
     words = async () =>
-      heard(
+      inWords(
+        onVoice,
+        device,
         await decodeAudioTo16kMono(raw, contentType).catch((err: unknown) => {
           const message = err instanceof Error ? err.message : "Could not decode that voice note.";
           throw new Refusal(/ffmpeg|Send voice notes as WAV/i.test(message) ? 415 : 400, message);
@@ -402,6 +405,7 @@ export async function handleCompanionPttRoute(
   // Asked of a message that comes again too: what became of the first is not told to just anybody.
   mayStillTalk();
   const { from, told } = await host.takenSays.once(id, async () => {
+    const began = performance.now();
     const transcript = (await words()).trim().slice(0, MAX_SAY_CHARS);
     if (!transcript) {
       throw new Refusal(422, "I could not make out any words in that push-to-talk request.");
@@ -409,7 +413,9 @@ export async function handleCompanionPttRoute(
     // It took a while to hear the words, and the permission may have been taken back meanwhile.
     mayStillTalk();
     const talkOnly = pass.is === "talk" || talkFor !== undefined;
-    return giveToHer(host, device, transcript, waitForReplyMs, talkOnly);
+    // The device counts from when it sent this, so making out the words is part of its wait.
+    const left = Math.max(0, waitForReplyMs - (performance.now() - began));
+    return giveToHer(host, device, transcript, left, talkOnly);
   });
   // Sent again by another device, she has it: the answer is for the one that asked first.
   const { status, body } = from === device.id ? await told : accepted(host, "");
@@ -825,15 +831,36 @@ export async function handleSayRoute(
   sendJson(response, 202, { ok: true });
 }
 
+const NO_VOICE = "Voice notes are not available right now.";
+
+/** Spoken words in writing, for the two ways a recording comes in. */
+async function inWords(
+  onVoice: NonNullable<StationDeps["onVoice"]>,
+  device: StoredDevice,
+  samples: Float32Array,
+): Promise<string> {
+  const heard = await onVoice(samples, publicView(device)).catch((error: unknown) => {
+    // The recogniser is fetched only once the user allows it at the PC; never from here.
+    if (isHelperModelNotDownloaded(error)) {
+      throw new Refusal(
+        503,
+        'Voice notes need a speech model that has not been downloaded to the PC yet. It can be allowed at the PC, in Settings under "Helper models". You can still type.',
+        "speech-model",
+      );
+    }
+    throw error;
+  });
+  return heard.replace(/\s+/g, " ").trim();
+}
+
 export async function handleVoiceRoute(
   host: CompanionRoutesHost,
   request: IncomingMessage,
   response: ServerResponse,
   device: StoredDevice,
 ): Promise<void> {
-  if (!host.deps.onVoice) {
-    throw new Refusal(503, "Voice notes are not available right now.");
-  }
+  const { onVoice } = host.deps;
+  if (!onVoice) throw new Refusal(503, NO_VOICE);
   const now = host.now();
   if (host.says.over(device.id, now)) {
     throw new Refusal(429, "That is a lot of messages. Give her a minute.");
@@ -854,17 +881,7 @@ export async function handleVoiceRoute(
     throw new Refusal(status, message);
   }
   if (!host.getStoredDevices().includes(device)) throw new Refusal(401, NOT_PAIRED);
-  const heard = await host.deps.onVoice(samples, publicView(device)).catch((error: unknown) => {
-    // The recogniser is fetched only once the user allows it at the PC; never from here.
-    if (error instanceof Error && error.name === "HelperModelNotDownloadedError") {
-      throw new Refusal(
-        503,
-        'Voice notes need a speech model that has not been downloaded to the PC yet. It can be allowed at the PC, in Settings under "Helper models". You can still type.',
-      );
-    }
-    throw error;
-  });
-  const transcribed = heard.replace(/\s+/g, " ").trim();
+  const transcribed = await inWords(onVoice, device, samples);
   if (!transcribed) {
     throw new Refusal(422, "I could not make out any words in that voice note.");
   }

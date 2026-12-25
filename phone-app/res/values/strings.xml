@@ -132,6 +132,11 @@
     <string name="ptt_not_paired">Pair this phone with your PC first.</string>
     <string name="ptt_unreachable">Your PC does not answer.</string>
     <string name="ptt_heard_you">I heard you. The answer comes on your PC.</string>
+    <string name="ptt_voice_no_model">Your PC can’t turn speech into words yet. Allow the model for it there, in Settings under “Helper models”, or type instead.</string>
+    <string name="ptt_voice_unclear">I couldn’t make out any words. Say it once more, or type it.</string>
+    <string name="ptt_voice_too_many">That was a lot at once. Give me a minute.</string>
+    <string name="ptt_voice_failed">That did not work. Try again, or type it.</string>
+    <string name="ptt_voice_unanswered">Your PC may have heard this, but no answer came. Look there before you say it again.</string>
     <string name="ptt_voice_lost">Your PC is away, and this phone can’t turn speech into words. Type it instead.</string>
     <string name="companion_settings_title">This phone</string>
     <string name="companion_settings_button">Settings of this phone</string>

@@ -45,7 +45,8 @@ function call(
   headers: Record<string, string> = {},
 ): Promise<Reply> {
   const [method = "GET", path = "/"] = route.split(" ");
-  const payload = method === "POST" ? JSON.stringify(body ?? {}) : null;
+  const payload =
+    method !== "POST" ? null : Buffer.isBuffer(body) ? body : JSON.stringify(body ?? {});
   return new Promise((resolve, reject) => {
     const req = httpsRequest(
       {
@@ -446,6 +447,63 @@ describe("a watch that is allowed to talk to her", () => {
     }
     expect(written).toHaveLength(1);
     expect(r.heard).toEqual(["add milk to my list"]);
+  });
+
+  it("is answered in the time it asked for, although making out the words is part of that", async () => {
+    const heard: string[] = [];
+    const r = await rig({
+      onVoice: () => new Promise((resolve) => setTimeout(() => resolve("water the plants"), 700)),
+      onPtt: undefined,
+      onSay: (text) => {
+        heard.push(text);
+        setTimeout(() => {
+          r.station.broadcast({ type: "reply-start" }, text);
+          r.station.broadcast({ type: "text", delta: "Done." });
+          r.station.broadcast({ type: "reply-end" });
+        }, 100);
+        return true;
+      },
+    });
+    const session = await letIn(r);
+    const speak = (waitForReplyMs: number): Promise<Reply> =>
+      call(
+        r.port,
+        "POST /api/companion/ptt",
+        { token: r.watch.token, session },
+        { audioBase64: wav().toString("base64"), mimeType: "audio/wav", waitForReplyMs },
+      );
+    // The time was over with the words made out: she has them, and nobody waits for the answer.
+    expect(await speak(600)).toMatchObject({
+      status: 202,
+      json: { status: "accepted", transcript: "water the plants", reply: "" },
+    });
+    // With time left the answer still comes back.
+    expect(await speak(20_000)).toMatchObject({ status: 200, json: { reply: "Done." } });
+    expect(heard).toEqual(["water the plants", "water the plants"]);
+  });
+
+  it("is told what is missing when the PC has no model yet that turns speech into words", async () => {
+    let error = Object.assign(new Error("Not here."), { name: "HelperModelNotDownloadedError" });
+    const r = await rig({ onVoice: () => Promise.reject(error) });
+    const session = await letIn(r);
+    const recording = wav();
+    const inJson = { audioBase64: recording.toString("base64"), mimeType: "audio/wav" };
+    const pass = { token: r.watch.token, session };
+    const refusal = {
+      status: 503,
+      json: { need: "speech-model", error: expect.stringContaining('Settings under "Helper models"') },
+    };
+    expect(await call(r.port, "POST /api/companion/ptt", pass, inJson)).toMatchObject(refusal);
+    // The page's own way for a recording says the same.
+    expect(
+      await call(r.port, "POST /voice", r.phone, recording, { "Content-Type": "audio/wav" }),
+    ).toMatchObject(refusal);
+    expect(r.heard).toEqual([]);
+    // Anything else that fails there is not passed off as that.
+    error = new Error("broken");
+    const other = await call(r.port, "POST /api/companion/ptt", pass, inJson);
+    expect(other).toMatchObject({ status: 500 });
+    expect(other.json).not.toHaveProperty("need");
   });
 
   it("is not heard any more when that ends while its words are being written down", async () => {

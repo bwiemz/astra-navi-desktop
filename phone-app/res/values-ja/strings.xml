@@ -132,6 +132,11 @@
     <string name="ptt_not_paired">先に PC とペア設定をしてください。</string>
     <string name="ptt_unreachable">PC から応答がありません。</string>
     <string name="ptt_heard_you">聞こえました。返事は PC に届きます。</string>
+    <string name="ptt_voice_no_model">PC はまだ音声を文字にできません。PC の「設定」の「Helper models」でモデルを許可するか、文字で入力してください。</string>
+    <string name="ptt_voice_unclear">言葉を聞き取れませんでした。もう一度話すか、文字で入力してください。</string>
+    <string name="ptt_voice_too_many">続けてたくさん届きました。1 分ほど待ってください。</string>
+    <string name="ptt_voice_failed">うまくいきませんでした。もう一度試すか、文字で入力してください。</string>
+    <string name="ptt_voice_unanswered">PC には届いたかもしれませんが、返事がありませんでした。もう一度話す前に、PC を確認してください。</string>
     <string name="ptt_voice_lost">PC につながらず、このスマートフォンだけでは音声を文字にできません。文字で入力してください。</string>
     <string name="companion_settings_title">このスマートフォン</string>
     <string name="companion_settings_button">このスマートフォンの設定</string>

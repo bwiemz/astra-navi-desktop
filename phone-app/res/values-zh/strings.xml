@@ -132,6 +132,11 @@
     <string name="ptt_not_paired">请先将手机与电脑配对。</string>
     <string name="ptt_unreachable">电脑没有回应。</string>
     <string name="ptt_heard_you">我听到了，回答会出现在电脑上。</string>
+    <string name="ptt_voice_no_model">电脑还不能把语音转成文字。请在电脑“设置”的“Helper models”里允许所需的模型，或改用文字输入。</string>
+    <string name="ptt_voice_unclear">我没有听清任何字。请再说一遍，或改用文字输入。</string>
+    <string name="ptt_voice_too_many">一下子太多了，请等我一分钟。</string>
+    <string name="ptt_voice_failed">没有成功。请重试，或改用文字输入。</string>
+    <string name="ptt_voice_unanswered">电脑可能已经听到了，但没有收到回答。再说一遍之前，请先看看电脑。</string>
     <string name="ptt_voice_lost">电脑不在，这部手机无法把语音转成文字。请改用文字输入。</string>
     <string name="companion_settings_title">这部手机</string>
     <string name="companion_settings_button">这部手机的设置</string>

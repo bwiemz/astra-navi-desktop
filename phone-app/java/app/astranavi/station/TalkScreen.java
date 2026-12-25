@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.EnumSet;
 import java.util.Set;
 import javax.net.ssl.HttpsURLConnection;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
@@ -453,7 +454,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             // The PC takes up to eight seconds, and then says itself that the answer comes later.
             answer = post(body.put("waitForReplyMs", 8_000), 10_000, pc);
         } catch (Exception err) {
-            answer = Reply.failed(err.getClass().getSimpleName());
+            answer = Reply.failed(err.getClass().getSimpleName(), false);
         }
         final Reply reply = answer;
         if (!pc.still()) return;
@@ -466,6 +467,11 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             if (pc.whileStill(() -> Outbox.keep(activity.prefs, message))) {
                 show(State.READY, activity.getString(R.string.ptt_sign_in_written));
             }
+            return;
+        }
+        if (reply.refused) {
+            // It is there and does not take the words now. This phone has nothing to add to that.
+            leaveForPc(message, pc);
             return;
         }
         if (!pc.whileStill(() -> markAway(reply.reason))) return;
@@ -546,11 +552,12 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                             new JSONObject()
                                     .put("audioBase64", Base64.encodeToString(wav, Base64.NO_WRAP))
                                     .put("mimeType", "audio/wav")
-                                    .put("waitForReplyMs", 8_000),
-                            10_000,
+                                    .put("waitForReplyMs", 12_000),
+                            // Making out the words is part of that wait, and may take longer.
+                            25_000,
                             pc);
         } catch (Exception ignored) {
-            answer = Reply.failed("encode-error");
+            answer = Reply.failed("encode-error", false);
         }
         final Reply reply = answer;
         if (!pc.still()) return;
@@ -560,6 +567,10 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         }
         if (activity.address() != null && reply.needsSignIn && isThere()) {
             show(State.READY, activity.getString(R.string.ptt_sign_in));
+            return;
+        }
+        if (reply.refused || reply.sent) {
+            sayInstead(reply.sent ? R.string.ptt_voice_unanswered : reply.why, reply.refused);
             return;
         }
         if (!pc.whileStill(() -> markAway(reply.reason))) return;
@@ -573,17 +584,25 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                         + heard.handledByNative
                         + " replyLen="
                         + heard.reply.length());
-        final boolean good = heard.handledByNative && !heard.reply.isEmpty();
+        if (!heard.handledByNative || heard.reply.isEmpty()) {
+            sayInstead(R.string.ptt_voice_lost, true);
+            return;
+        }
         activity.root.post(
                 () -> {
                     if (!activity.alive()) return;
-                    if (good) {
-                        to(State.REPLIED, heard.reply);
-                        readAloud(heard.reply);
-                        return;
-                    }
-                    to(State.READY, activity.getString(R.string.ptt_voice_lost));
-                    writing.open(true);
+                    to(State.REPLIED, heard.reply);
+                    readAloud(heard.reply);
+                });
+    }
+
+    /** @param typing whether to offer the field: not when the PC may have the words already */
+    private void sayInstead(int why, boolean typing) {
+        activity.root.post(
+                () -> {
+                    if (!activity.alive()) return;
+                    to(State.READY, activity.getString(why));
+                    if (typing) writing.open(true);
                 });
     }
 
@@ -640,17 +659,61 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         final String mood;
         final String reason;
         final boolean needsSignIn;
+        /** The PC is there and said no, for another reason than a missing sign-in. */
+        final boolean refused;
+        /** What to say of a recording when it is refused. */
+        final int why;
+        /** All of it went out and nothing came back: she may have the words. */
+        final boolean sent;
 
-        private Reply(boolean ok, String words, String mood, String reason, boolean needsSignIn) {
+        private Reply(
+                boolean ok,
+                String words,
+                String mood,
+                String reason,
+                boolean needsSignIn,
+                int why,
+                boolean sent) {
             this.ok = ok;
             this.words = words;
             this.mood = mood;
             this.reason = reason;
             this.needsSignIn = needsSignIn;
+            this.refused = why != 0;
+            this.why = why;
+            this.sent = sent;
         }
 
-        static Reply failed(String reason) {
-            return new Reply(false, "", "", reason, false);
+        static Reply answer(String words, String mood) {
+            return new Reply(true, words, mood, "ok", false, 0, false);
+        }
+
+        static Reply signIn(String reason) {
+            return new Reply(false, "", "", reason, true, 0, false);
+        }
+
+        static Reply refused(int status, String need) {
+            int why =
+                    "speech-model".equals(need)
+                            ? R.string.ptt_voice_no_model
+                            : status == 422
+                                    ? R.string.ptt_voice_unclear
+                                    : status == 429
+                                            ? R.string.ptt_voice_too_many
+                                            : R.string.ptt_voice_failed;
+            return new Reply(false, "", "", "http-" + status, false, why, false);
+        }
+
+        static Reply failed(String reason, boolean sent) {
+            return new Reply(false, "", "", reason, false, 0, sent);
+        }
+    }
+
+    private static String whatWouldHelp(HttpsURLConnection conn) {
+        try {
+            return new JSONObject(StationUiKit.readStreamFully(conn.getErrorStream())).optString("need");
+        } catch (JSONException saysNothing) {
+            return "";
         }
     }
 
@@ -675,8 +738,9 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 || bearer.isEmpty()
                 || session == null
                 || !MainActivity.UNLOCK_KEY.matcher(session).matches()) {
-            return new Reply(false, "", "", "unpaired-or-no-session", true);
+            return Reply.signIn("unpaired-or-no-session");
         }
+        boolean sent = false;
         HttpsURLConnection conn = null;
         try {
             conn = PinnedTls.openPinned(at, fp, "/api/companion/ptt");
@@ -693,21 +757,19 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             try (OutputStream out = conn.getOutputStream()) {
                 out.write(payload);
             }
+            sent = true;
             int status = conn.getResponseCode();
             if (status >= 200 && status < 300) {
                 JSONObject json =
                         new JSONObject(StationUiKit.readStreamFully(conn.getInputStream()));
                 String mood = json.optString("mood", "").trim();
-                return new Reply(
-                        true,
-                        json.optString("reply", "").trim(),
-                        mood.isEmpty() ? "happy" : mood,
-                        "ok",
-                        false);
+                return Reply.answer(
+                        json.optString("reply", "").trim(), mood.isEmpty() ? "happy" : mood);
             }
-            return new Reply(false, "", "", "http-" + status, status == 401);
+            if (status == 401) return Reply.signIn("http-401");
+            return Reply.refused(status, whatWouldHelp(conn));
         } catch (Exception err) {
-            return Reply.failed(err.getClass().getSimpleName());
+            return Reply.failed(err.getClass().getSimpleName(), sent);
         } finally {
             if (conn != null) conn.disconnect();
         }

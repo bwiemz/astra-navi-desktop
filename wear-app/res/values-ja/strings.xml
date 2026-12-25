@@ -21,6 +21,10 @@
     <string name="talk_too_short">短すぎました。話し終えてから、もう一度タップしてください。</string>
     <string name="talk_no_microphone">声を聞くにはマイクの許可が必要です。ウォッチの設定で許可できます。</string>
     <string name="talk_mic_busy">いまマイクを使えません。文字で送れます。</string>
+    <string name="talk_no_model">PC はまだ音声を文字にできません。文字で送るか、PC の「設定」の「Helper models」でモデルを許可してください。</string>
+    <string name="talk_unclear">言葉を聞き取れませんでした。もう一度話してください。</string>
+    <string name="talk_too_many">続けてたくさん届きました。1 分ほど待ってください。</string>
+    <string name="talk_unanswered">PC には届いたかもしれませんが、返事がありませんでした。もう一度話す前に、PC を確認してください。</string>
     <string name="allow_first">まずスマートフォンの Astra で、会話を許可してください。</string>
     <string name="allow_show_code">コードを表示</string>
     <string name="allow_type">スマートフォンの Astra で入力してください</string>
