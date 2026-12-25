@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
 import { extractRequestedRepeatCount } from "../src/core/repeatRequest.ts";
-import { harmlessToRepeat, sameCallKey } from "../src/core/repeatLimit.ts";
+import { RepeatLimit, sameCallKey } from "../src/core/repeatLimit.ts";
 import {
   DEFAULT_MAX_TOOL_STEPS,
   runSharedToolLoop,
@@ -179,10 +179,11 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
   });
 
   it("exempts read-only observational tools and read-only sub-actions from deduplication", async () => {
-    expect(harmlessToRepeat("look_at_screen", {})).toBe("looks");
-    expect(harmlessToRepeat("read_file", { path: "notes.txt" })).toBe("looks");
-    expect(harmlessToRepeat("sound", { action: "get_volume" })).toBe("looks");
-    expect(harmlessToRepeat("windows", { action: "list" })).toBe("looks");
+    const repeats = new RepeatLimit(() => 1);
+    expect(repeats.harmless("look_at_screen", {})).toBe("looks");
+    expect(repeats.harmless("read_file", { path: "notes.txt" })).toBe("looks");
+    expect(repeats.harmless("sound", { action: "get_volume" })).toBe("looks");
+    expect(repeats.harmless("windows", { action: "list" })).toBe("looks");
 
     let screenCalls = 0;
     let readCalls = 0;

@@ -601,8 +601,10 @@ export interface TurnRunContext {
   earlierReceipts: VerifiedToolReceipt[];
 
   // Populated in verifyAndCommitReplyPhase:
-  preFlushCaution: string | null;
-  zeroToolSpanCaution: string | null;
+  /** Why a check changed her words, or would have: for the log. */
+  guardReason: string | null;
+  /** What she has to add to words that are out already. */
+  honestNote: string | null;
   preFlushGuarded: boolean;
   verifiedMutated: boolean;
   spokenSanitized: boolean;
@@ -612,7 +614,6 @@ export interface TurnRunContext {
 
   // Populated in runFollowThroughAndRecoveriesPhase:
   followUps: BrainFollowUpEntry[];
-  emittedPreFlushCaution: boolean;
   falseClaim: boolean;
   wrapUp: boolean;
 }

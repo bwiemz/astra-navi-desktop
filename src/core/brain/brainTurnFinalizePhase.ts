@@ -43,6 +43,11 @@ import type {
   TurnRunContext,
 } from "./brainTurnRuntime.ts";
 
+/** Why a check stepped in, without the brackets that name his files and quote what tools answered. */
+function reasonForTheLog(reason: string): string {
+  return reason.replace(/^(Runtime truth guard: [^(]*)\([^]*$/, "$1").trim();
+}
+
 /**
  * Phase 8: Executes follow-through checks, outcome-honesty hooks, wrap-up / empty-reply /
  * folded-branch / auto-continuation scheduling, save-task offers, tool-recency updates,
@@ -125,13 +130,8 @@ export async function runFollowThroughAndRecoveriesPhase(
       });
   ctx.followUps = followUps;
 
-  if (
-    ctx.preFlushCaution &&
-    !signal.aborted &&
-    !followUps.some((f) => f.notice !== undefined || f.correction !== undefined)
-  ) {
-    deps.emit({ type: "caution", message: ctx.preFlushCaution });
-    ctx.emittedPreFlushCaution = true;
+  if (ctx.guardReason !== null && !signal.aborted) {
+    console.warn(`[brain] her reply did not hold up against the turn: ${reasonForTheLog(ctx.guardReason)}`);
   }
 
   let falseClaim = checkFalseClaim || ctx.preFlushGuarded;
@@ -151,7 +151,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         brain.replyText = afterPlan.guardedReplyText;
         falseClaim = true;
       }
-      if (afterPlan.cautionNotice && !ctx.emittedPreFlushCaution && !ctx.preFlushCaution) {
+      if (afterPlan.cautionNotice && ctx.guardReason === null) {
         deps.emit({ type: "caution", message: afterPlan.cautionNotice });
       }
     }
@@ -185,7 +185,7 @@ export async function runFollowThroughAndRecoveriesPhase(
       brain.replyText = decision.guardedReplyText;
       falseClaim = true;
     }
-    if (decision.cautionNotice && !ctx.emittedPreFlushCaution && !ctx.preFlushCaution) {
+    if (decision.cautionNotice && ctx.guardReason === null) {
       deps.emit({ type: "caution", message: decision.cautionNotice });
     }
   }
@@ -244,6 +244,16 @@ export async function runFollowThroughAndRecoveriesPhase(
   }
 
   if (
+    ctx.honestNote !== null &&
+    !signal.aborted &&
+    !followUps.some((f) => f.notice !== undefined || f.correction !== undefined)
+  ) {
+    brain.moodStream.push(`\n\n${ctx.honestNote}`);
+    brain.moodStream.flush();
+    ctx.verifiedMutated = true;
+  }
+
+  if (
     !signal.aborted &&
     (ctx.verifiedMutated || ctx.spokenSanitized) &&
     brain.replyText.trim().length > 0 &&
@@ -261,15 +271,6 @@ export async function runFollowThroughAndRecoveriesPhase(
       };
       deps.engine.setHistory(updated);
     }
-  }
-  if (
-    ctx.zeroToolSpanCaution &&
-    !ctx.preFlushCaution &&
-    !signal.aborted &&
-    !followUps.some((f) => f.notice !== undefined || f.correction !== undefined)
-  ) {
-    deps.emit({ type: "caution", message: ctx.zeroToolSpanCaution });
-    ctx.preFlushCaution = ctx.zeroToolSpanCaution;
   }
   if (!signal.aborted && message.event && !message.correction) {
     brain.moodStream.flush();
@@ -575,9 +576,7 @@ export async function runFollowThroughAndRecoveriesPhase(
         if (conformalDecision.action === "abstain" || conformalDecision.action === "hedge") {
           brain.replyText = hookCtx.replyText;
           falseClaim = hookCtx.falseClaim;
-          if (!ctx.emittedPreFlushCaution && !ctx.preFlushCaution) {
-            deps.emit({ type: "caution", message: conformalDecision.reason });
-          }
+          console.warn(`[brain] her reply was not sure enough: ${conformalDecision.reason}`);
         }
       }
       if (probeEval) {

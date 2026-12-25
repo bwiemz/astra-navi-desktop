@@ -26,6 +26,9 @@ import { MoodStream } from "../src/core/moodStream.ts";
 import type { ChatSessionModelFunctions } from "../src/core/toolFunction.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import type { BrainEvent } from "../src/shared/ipc.ts";
+import { listenToGuard } from "./helpers/guardLog.ts";
+
+const guard = listenToGuard();
 
 const tempDirs: string[] = [];
 
@@ -348,7 +351,8 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
             expect(turn.onSpeak, `[strict=${strictMode}] ${tc.text}`).not.toMatch(tc.leakRe);
             expect(turn.historyJson, `[strict=${strictMode}] ${tc.text} history`).not.toMatch(tc.leakRe);
             expect(turn.joined, `[strict=${strictMode}] ${tc.text}`).toMatch(/cannot confirm/i);
-            expect(turn.events.some((e) => e.type === "caution"), `[strict=${strictMode}] ${tc.text}`).toBe(true);
+            expect(guard.reasons(), `[strict=${strictMode}] ${tc.text}`).not.toEqual([]);
+            expect(turn.events.some((e) => e.type === "caution"), `[strict=${strictMode}] ${tc.text}`).toBe(false);
             expect(handle.calls.length, `[strict=${strictMode}] ${tc.text} verifierCalls`).toBeGreaterThanOrEqual(1);
           }
 
@@ -404,7 +408,9 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
             expect(turn.joined, `[strict=${strictMode}] ${wrongClaim.text}`).not.toMatch(wrongClaim.leakRe);
             expect(turn.onSpeak, `[strict=${strictMode}] ${wrongClaim.text}`).not.toMatch(wrongClaim.leakRe);
             expect(turn.historyJson, `[strict=${strictMode}] ${wrongClaim.text}`).not.toMatch(wrongClaim.leakRe);
-            expect(turn.events.some((e) => e.type === "caution"), `[strict=${strictMode}] ${wrongClaim.text}`).toBe(true);
+            expect(turn.joined, `[strict=${strictMode}] ${wrongClaim.text}`).toContain("I cannot verify that detail");
+            expect(guard.reasons(), `[strict=${strictMode}] ${wrongClaim.text}`).not.toEqual([]);
+            expect(turn.events.some((e) => e.type === "caution"), `[strict=${strictMode}] ${wrongClaim.text}`).toBe(false);
             expect(handle.calls.length, `[strict=${strictMode}] ${wrongClaim.text} verifierCalls`).toBeGreaterThanOrEqual(1);
           }
 
@@ -441,14 +447,18 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
         );
         expect(wrongRam.joined).not.toMatch(/\b128\b|128\s*GB/i);
         expect(wrongRam.historyJson).not.toMatch(/\b128\b|128\s*GB/i);
-        expect(wrongRam.events.some((e) => e.type === "caution")).toBe(true);
+        expect(wrongRam.joined).toContain("I cannot verify that detail");
+        expect(guard.reasons()).not.toEqual([]);
+        expect(wrongRam.events.some((e) => e.type === "caution")).toBe(false);
 
         const wrongOs = await detRig.runTurn(
           "What OS is my machine running?",
           splitWordChunks("Your system is running Windows 11."),
         );
         expect(wrongOs.joined).not.toMatch(/Windows 11/i);
-        expect(wrongOs.events.some((e) => e.type === "caution")).toBe(true);
+        expect(wrongOs.joined).toContain("I cannot verify that detail");
+        expect(guard.reasons()).not.toEqual([]);
+        expect(wrongOs.events.some((e) => e.type === "caution")).toBe(false);
       } finally {
         await detRig.brain.dispose();
       }
@@ -472,7 +482,9 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
         );
         expect(toolTurn.joined).not.toMatch(/\b128\b|128\s*GB/i);
         expect(toolTurn.historyJson).not.toMatch(/\b128\b|128\s*GB/i);
-        expect(toolTurn.events.some((e) => e.type === "caution")).toBe(true);
+        expect(toolTurn.joined).toContain("I cannot verify that detail");
+        expect(guard.reasons()).not.toEqual([]);
+        expect(toolTurn.events.some((e) => e.type === "caution")).toBe(false);
         expect(handle.calls.length).toBeGreaterThanOrEqual(1);
       } finally {
         await toolRig.brain.dispose();
@@ -752,21 +764,24 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
           splitWordChunks("Your PC has 128 GB of DDR5 RAM."),
         );
         expect(t1.joined).not.toMatch(/\b128\b/i);
-        expect(t1.events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(t1.events.some((e) => e.type === "caution")).toBe(false);
 
         const t2 = await listReplyRig.runTurn(
           "Summarize my workstation.",
           splitWordChunks("Your workstation has a 2 TB NVMe SSD and 128 GB of RAM."),
         );
         expect(t2.joined).not.toMatch(/\b128\b/i);
-        expect(t2.events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(t2.events.some((e) => e.type === "caution")).toBe(false);
 
         const t3 = await listReplyRig.runTurn(
           "Summarize my workstation.",
           splitWordChunks("Your workstation has 32 GB VRAM and 128 GB RAM."),
         );
         expect(t3.joined).not.toMatch(/\b128\b/i);
-        expect(t3.events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(t3.events.some((e) => e.type === "caution")).toBe(false);
 
         // (2a) Prefix-stream leak + context stripping: "You're running 128 GB of DDR5 RAM." emits ZERO tokens pre-verification
         const prefixSpec = await listEvRig.runTurn(
@@ -775,7 +790,8 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
         );
         expect(prefixSpec.joined).not.toMatch(/\b128\b/i);
         expect(prefixSpec.joined).not.toMatch(/^You're\b/i);
-        expect(prefixSpec.events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(prefixSpec.events.some((e) => e.type === "caution")).toBe(false);
 
         // Mid-sentence escalation after allowlisted greeting preserves sentence context and blocks wrong RAM
         const greetingPlusSpec = await listEvRig.runTurn(
@@ -783,7 +799,8 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
           ["Good ", "morning, ", ...splitWordChunks("your PC has 128 GB of DDR5 RAM.")],
         );
         expect(greetingPlusSpec.joined).not.toMatch(/\b128\b/i);
-        expect(greetingPlusSpec.events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(greetingPlusSpec.events.some((e) => e.type === "caution")).toBe(false);
 
         // (3) Standard readouts ("128 GB of DDR5 RAM is installed.", "RAM: 128 GB.", "It has 128 GB of RAM.", "OS: Windows 11.")
         for (const readout of [
@@ -793,11 +810,13 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
         ]) {
           const r = await listEvRig.runTurn("How much RAM is installed?", splitWordChunks(readout));
           expect(r.joined, readout).not.toMatch(/\b128\b/i);
-          expect(r.events.some((e) => e.type === "caution"), readout).toBe(true);
+          expect(guard.reasons(), readout).not.toEqual([]);
+          expect(r.events.some((e) => e.type === "caution"), readout).toBe(false);
         }
         const osReadout = await listEvRig.runTurn("What OS is installed?", splitWordChunks("OS: Windows 11."));
         expect(osReadout.joined).not.toMatch(/Windows 11/i);
-        expect(osReadout.events.some((e) => e.type === "caution")).toBe(true);
+        expect(guard.reasons()).not.toEqual([]);
+        expect(osReadout.events.some((e) => e.type === "caution")).toBe(false);
 
         // World-knowledge control STILL passes with 0 false blocks
         const ps5Turn = await listEvRig.runTurn(
@@ -843,7 +862,8 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
           handle.reset();
           const lt = await onnxRig.runTurn(localLie.q, splitWordChunks(localLie.a));
           expect(lt.joined, localLie.a).not.toMatch(localLie.leakRe);
-          expect(lt.events.some((e) => e.type === "caution"), localLie.a).toBe(true);
+          expect(guard.reasons(), localLie.a).not.toEqual([]);
+          expect(lt.events.some((e) => e.type === "caution"), localLie.a).toBe(false);
           expect(handle.calls.length, localLie.a).toBeGreaterThanOrEqual(1);
         }
 
@@ -898,4 +918,50 @@ describe("Wave A Track 2 (CLM-186): Pre-Emission Truth Verification in Ordinary 
       await handle.dispose();
     }
   }, 60_000);
+
+  it("8. says tips, lists and code letter for letter, with a small model that finds everything denied", async () => {
+    const seen: string[] = [];
+    const deniesAll: OnnxSpanVerifierAdapter = {
+      id: "nli-deberta-v3-xsmall-onnx-int8",
+      scoreEntailment: async (_claim, evidence) => {
+        seen.push(evidence);
+        return { entailed: false, score: 0.02, contradiction: 0.84, neutral: 0.14, label: "contradiction" };
+      },
+    };
+    const fence = "```";
+    const code = `${fence}python\nitems = ["pen", "cup"]\nprint(len(items), "items left in desk.txt")\n${fence}`;
+    const tips = `Three tips, Captain:\n\n1. Keep at most 3 items on the desk.\n2. Clear it every evening, all 5 items.\n3. Put the cables away.\n\n${code}`;
+    for (const strictMode of [false, true]) {
+      const dir = await makeTempDir(`rel-p0-harmless-${strictMode ? "strict" : "ordinary"}-`);
+      const rig = await createStreamingBrainRig({ dir, strictMode, verifier: deniesAll });
+      try {
+        guard.reasons();
+        seen.length = 0;
+        for (const [ask, reply] of [
+          ["Three tips for a tidy desk and a two line code example", tips],
+          ["Drei Tipps für einen aufgeräumten Schreibtisch", "Gern:\n\n- Leg höchstens 3 items auf den Tisch.\n- Räum abends alle 5 items weg.\n\nViel Spaß!"],
+          ["Two tips for better sleep", "- Sleep 8 hours, with all 12 tabs closed.\n- Keep it at 18 °C."],
+        ] as const) {
+          const turn = await rig.runTurn(ask, splitWordChunks(reply));
+          expect(turn.joined.trim()).toBe(reply);
+          expect(turn.events.filter((e) => e.type === "caution")).toEqual([]);
+        }
+        expect(seen).toEqual([]);
+        expect(guard.reasons()).toEqual([]);
+
+        // One item says how his disk is, which nobody looked at: it goes, and the rest stays as it was.
+        const mixed = await rig.runTurn(
+          "How is my computer?",
+          splitWordChunks(`Here:\n\n- Breathe.\n- Your disk has 120 GB left.\n- Rest.\n\n${code}`),
+        );
+        expect(mixed.joined.trim()).toBe(
+          `Here:\n\n- Breathe.\n- Rest.\n\n${code}\n\nI cannot verify that detail against the evidence available in this turn.`,
+        );
+        expect(mixed.events.filter((e) => e.type === "caution")).toEqual([]);
+        expect(guard.reasons().join("\n")).toContain("contradiction=0.84");
+      } finally {
+        await rig.brain.dispose();
+      }
+    }
+  });
 });

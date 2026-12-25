@@ -170,12 +170,17 @@ export type ServiceActionKind = "service_start" | "service_stop" | "service_rest
 
 // ─── 4. VeriScore Claim Filter & CPU Span Verifier Types ────────────────────────
 
+/** Inside a block between ```: a line of a program, or a command, words or what something printed. */
+export type CodePlace = "program" | "printed";
+
 export interface ClassifiedSentence {
   sentence: string;
   start: number;
   end: number;
   verifiable: boolean;
   kind: "action_claim" | "factual_claim" | "banter_or_question";
+  /** Set for a line in a block of code. A line of a program says nothing she claims. */
+  place?: CodePlace;
 }
 
 export interface ClaimWithoutSaveResult {
@@ -250,6 +255,9 @@ export interface SpanVerificationResult {
   verifiedClaimCount: number;
   banterSentenceCount: number;
   guardedReply?: string;
+  /** The sentence of `guardedReply` that says what is not so, in her words. */
+  honestNote?: string;
+  /** Why the check stepped in, with names of tools and models and with scores: for the log and the tests. */
   cautionNotice?: string;
   /** Structured unverified/mismatched completion claims extracted during verification (`Part C`). */
   unmatchedClaims?: ExtractedCompletionClaim[];
@@ -321,6 +329,8 @@ export interface SynthesizedCompletionOptions {
   unverifiedLabels?: readonly string[];
   /** Optional honest non-claim sentences preserved before the synthesized completion. */
   preservedPrefix?: string;
+  /** What he sees of the reply already, before `preservedPrefix`. */
+  shownBefore?: string;
 }
 
 export interface SynthesizedCompletionResult {

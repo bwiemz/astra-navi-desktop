@@ -696,7 +696,8 @@ describe("words with nothing behind them, when her own second look would let the
       .join("");
     expect(allEmittedText).not.toContain("I saved the summary to notes.md");
     expect(allEmittedText).not.toContain("stopped the nginx service");
-    expect(events.some((e) => e.type === "caution")).toBe(true);
+    expect(allEmittedText).toMatch(/cannot confirm/i);
+    expect(events.some((e) => e.type === "caution")).toBe(false);
     await brain.dispose();
   });
 
