@@ -146,6 +146,11 @@ describe.runIf(process.platform === "linux")("what is said of a private folder",
     const heading = "nothing when git ignores it";
     expect(await repository.wronglyAnswered(heading, saysNothing)).toEqual([]);
     expect(await repository.answer("grep -r SSN .")).toMatch(/^Refused/);
+    // With a path outside of the repository it compares what is on disk.
+    for (const paths of ["app ../ws", "-U1 -- .. app"]) {
+      expect(await repository.answer(`git diff ${paths}`), paths).toMatch(/^Refused/);
+    }
+    expect(await repository.answer("git diff app docs/../app")).toBe("nothing");
   }, 120_000);
 
   it("is nothing for a folder that is not there, unless the line may bring it back", async () => {

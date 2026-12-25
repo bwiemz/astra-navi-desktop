@@ -1095,9 +1095,8 @@ class LineReader {
       values.length > MAX_VALUES || !this.spend(state.variables.size + 1) ? [ANY] : values;
     let { undecided } = state;
     if (undecided.has(name) !== isUndecided) {
-      undecided = new Set(undecided);
-      if (isUndecided) undecided.add(name);
-      else undecided.delete(name);
+      const others = [...undecided].filter((other) => other !== name);
+      undecided = new Set(isUndecided ? [...others, name] : others);
     }
     return { ...state, variables: new Map(state.variables).set(name, kept), undecided };
   }

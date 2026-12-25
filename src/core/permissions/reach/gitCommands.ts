@@ -446,9 +446,16 @@ class GitCommand {
     const { folder, loose, home, top } = this.at;
     // A wildcard may well stand for two.
     if (words.length !== 2 && !words.some(hasMark)) return false;
+    const isAbove = (way: string): boolean => isAbsolute(way) || /^\.\.(?:[\\/]|$)/.test(way);
+    const depth = relative(top, folder).split(sep).filter(Boolean).length;
     return words.some((word) => {
-      const way = relative(top, locate(word, folder, loose, home).path);
-      return isAbsolute(way) || /^\.\.(?:[\\/]|$)/.test(way);
+      if (isAbove(relative(top, locate(word, folder, loose, home).path))) return true;
+      // `../ws` is outside as well, though it leads back in: git goes by what is written.
+      let left = isAbsolute(word) ? Infinity : depth;
+      return word.split("/").some((name) => {
+        if (name !== "" && name !== ".") left += name === ".." ? -1 : 1;
+        return left < 0;
+      });
     });
   }
 
