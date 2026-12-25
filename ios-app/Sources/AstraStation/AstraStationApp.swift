@@ -103,6 +103,7 @@ struct StationHomeView: View {
                     pairing: pairing,
                     isActive: sheet == nil && nextSheet == nil,
                     pairedAddress: isPaired ? stationUrlString : "",
+                    pairedPinHex: stationCertSha256,
                     onConfirm: { question in pair(question) }
                 )
             )
@@ -257,6 +258,7 @@ struct StationHomeView: View {
                         pairing: pairing,
                         isActive: true,
                         pairedAddress: isPaired ? stationUrlString : "",
+                        pairedPinHex: stationCertSha256,
                         onConfirm: { question in pair(question) }
                     )
                 )
@@ -348,6 +350,7 @@ struct StationHomeView: View {
                 return
             }
             if StationPin(paired.pinHex) != StationPin(stationCertSha256) { dropWhatThePCSaid() }
+            countWaiting()
             hint = nil
             stationCertSha256 = paired.pinHex
             stationUrlString = paired.addressText
@@ -366,10 +369,7 @@ struct StationHomeView: View {
             await BiometricStepUpManager.shared.purgeUnlockKey()
             await StationCredentialStore.shared.forget()
             await StationCredentialStore.shared.setStation(address: "", pinHex: "")
-            for item in await outbox.list() {
-                await outbox.remove(id: item.id)
-            }
-            await outbox.removeOfflineTurns(ids: Set(outbox.pendingOfflineTurns().map(\.id)))
+            await outbox.removeAll()
             presence.enabled = false
             dropWhatThePCSaid()
             pairing.startOver()

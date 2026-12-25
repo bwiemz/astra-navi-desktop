@@ -175,6 +175,13 @@ public actor OfflineOutboxQueue {
         persist()
     }
 
+    /// The PC all this was meant for is no longer the paired one: nothing of it goes to another.
+    public func removeAll() {
+        guard !items.isEmpty else { return }
+        items.removeAll()
+        persist()
+    }
+
     /// One queued item the station refused for good, with what it said.
     public struct Refusal: Equatable, Sendable {
         public let item: OutboxItem

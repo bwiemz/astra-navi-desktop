@@ -104,10 +104,25 @@ public final class InMemorySecretStore: SecretStore, @unchecked Sendable {
 
 /// The device token an earlier build may have left in `UserDefaults`, which is not a place
 /// for a secret: moved into the secret store once, and the plain copy removed either way.
+///
+/// Earlier builds did not write down whose the token is. They knew one PC, whose fingerprint
+/// is still in `UserDefaults`. Where that is gone (the app was deleted in between), the token
+/// has no owner and is given to nobody.
 public enum LegacyStationToken {
     public static let defaultsKey = "astra_station_token"
+    static let pairedPinKey = "astra_station_cert_sha256"
 
     public static func moveOut(of defaults: UserDefaults, into secrets: any SecretStore) {
+        movePlainToken(of: defaults, into: secrets)
+        if secrets.read(StationCredentialStore.deviceTokenName) != nil,
+           secrets.read(StationCredentialStore.tokenOwnerName) == nil,
+           let pin = StationPin(defaults.string(forKey: pairedPinKey) ?? "")
+        {
+            secrets.write(pin.hex, for: StationCredentialStore.tokenOwnerName)
+        }
+    }
+
+    private static func movePlainToken(of defaults: UserDefaults, into secrets: any SecretStore) {
         guard let plain = defaults.string(forKey: defaultsKey) else { return }
         if StationSecretShape.isDeviceToken(plain),
            secrets.read(StationCredentialStore.deviceTokenName) == nil

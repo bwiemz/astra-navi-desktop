@@ -177,6 +177,26 @@ final class OfflineOutboxQueueTests: XCTestCase {
         XCTAssertTrue(StationStub.requests().isEmpty)
     }
 
+    func testNothingMeantForOnePCIsLeftForTheNext() async throws {
+        let file = temporaryQueueFile()
+        files.append(file)
+        let queue = OfflineOutboxQueue(fileURL: file)
+        _ = await queue.enqueue("For the first PC only.")
+        _ = await queue.enqueueApproval(id: "approval-0123456789", allow: true)
+        _ = await queue.enqueueOfflineTurn(
+            OfflineTurnPayload(id: "turn-1", said: "Hello", reply: "Hi", at: "2026-01-01T00:00:00.000Z")
+        )
+        let before = await queue.list().count
+        XCTAssertEqual(before, 3)
+
+        await queue.removeAll()
+        let left = await queue.list()
+        XCTAssertTrue(left.isEmpty)
+        // Also not in the file the next start reads.
+        let nextStart = await OfflineOutboxQueue(fileURL: file).list()
+        XCTAssertTrue(nextStart.isEmpty)
+    }
+
     // MARK: - answers a real Station was not made to give in the desktop test
 
     func testNoAnswerAtAllKeepsEverything() async throws {

@@ -30,6 +30,13 @@ final class StationPairingModel: ObservableObject {
             case let .typed(paired): return "\(paired.addressText) \(paired.pinHex)"
             }
         }
+
+        var pinHex: String {
+            switch self {
+            case let .link(link): return link.pin.hex
+            case let .typed(paired): return paired.pinHex
+            }
+        }
     }
 
     @Published var question: Question?
@@ -38,10 +45,16 @@ final class StationPairingModel: ObservableObject {
 
     private let client: StationPairingClient
     private let store: StationCredentialStore
+    private let outbox: OfflineOutboxQueue
 
-    init(client: StationPairingClient = StationPairingClient(), store: StationCredentialStore = .shared) {
+    init(
+        client: StationPairingClient = StationPairingClient(),
+        store: StationCredentialStore = .shared,
+        outbox: OfflineOutboxQueue = .shared
+    ) {
         self.client = client
         self.store = store
+        self.outbox = outbox
     }
 
     func clearNotice() {
@@ -115,6 +128,7 @@ final class StationPairingModel: ObservableObject {
                     )
                     return nil
                 }
+                await dropMessages(for: current, unlessItIs: link.pin)
                 return Paired(addressText: link.addressText, pinHex: link.pin.hex, mesh: link.mesh)
             case let .refused(words):
                 notice = AstraNotice(text: words, tone: .trouble)
@@ -133,14 +147,22 @@ final class StationPairingModel: ObservableObject {
                 notice = Self.notice(for: found)
                 return nil
             }
-            // A token belongs to one PC. The next one never gets to see it.
-            if let current, current != pin {
+            // The token and the unlock key belong to one PC. Unless the app knows that this is the
+            // one, they go: the Keychain keeps both when the app is deleted, its settings not.
+            if current != pin {
                 await BiometricStepUpManager.shared.purgeUnlockKey()
                 await store.forget()
             }
+            await dropMessages(for: current, unlessItIs: pin)
             await store.setStation(address: paired.addressText, pinHex: paired.pinHex)
             return paired
         }
+    }
+
+    /// Messages wait for the PC that was paired when they were kept. Those from before the
+    /// first pairing wait for whichever comes.
+    private func dropMessages(for before: StationPin?, unlessItIs now: StationPin) async {
+        if let before, before != now { await outbox.removeAll() }
     }
 
     /// Everything about the last try is over: the PC was unpaired.
