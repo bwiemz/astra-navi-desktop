@@ -2,6 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CausalComposeGraph, CausalPlanAdvisory } from "./causalComposeGraph.ts";
 import type { HtnLeafNodeSpec } from "./durableHtnEngine.ts";
+import { GOAL_HELP } from "./durableHtnApproval.ts";
 import {
   BACKTICK_COMMAND_RE,
   checkCommandAgainstConstraints,
@@ -10,17 +11,19 @@ import {
   checkNetworkAgainstConstraints,
   detectOutOfWorkspacePathAttempt,
   extractMentionedFiles,
-  extractMissionConstraints,
+  extractMissionConstraints as extractPlainConstraints,
   hasAnyNegativeConstraint,
   isNegativeClause,
   PRONOUN_FILE_REF_RE,
-  splitGoalSegmentsDetailed,
   type ConstraintCheckResult,
   type MissionNegativeConstraints,
 } from "./missionConstraints.ts";
+import { goalClauses, isFiller, isManner } from "./missionGoalSteps.ts";
+import { describeSpans, maskQuotedText, protectedLinesFor, takeLineProtections } from "./missionLineRefs.ts";
 import {
   applySurgicalEditToText,
   computeSurgicalDiffSummary,
+  editLineSpans,
   extractValuesFromSourceText,
   isPlaceholderReportContent,
   parseSurgicalEditFromClause,
@@ -46,7 +49,6 @@ export {
   checkNetworkAgainstConstraints,
   computeSurgicalDiffSummary,
   detectOutOfWorkspacePathAttempt,
-  extractMissionConstraints,
   extractValuesFromSourceText,
   hasAnyNegativeConstraint,
   isPlaceholderReportContent,
@@ -56,6 +58,18 @@ export {
   type SurgicalDiffSummary,
   type SurgicalFileEdit,
 };
+
+/**
+ * The restrictions in a goal. "Leave line 3 alone" is about lines, not about whole files: edits
+ * keep those lines themselves, and everything else asks the person, as for any restriction that no
+ * rule can be made of.
+ */
+export function extractMissionConstraints(goal: string): MissionNegativeConstraints {
+  const { protections, rest } = takeLineProtections(goal);
+  const constraints = extractPlainConstraints(rest);
+  if (protections.length === 0) return constraints;
+  return { ...constraints, unparsedNegativeClauses: [...constraints.unparsedNegativeClauses, ...protections.map((p) => p.words)] };
+}
 
 export type GoalVerificationKind =
   | "receipt_verified"
@@ -94,14 +108,32 @@ interface ExtractedHttpIntent {
   readonly probePath: string;
 }
 
-const IRREVERSIBLE_EXTERNAL_RE =
-  /\b(?:publish|deploy|release|submit|git\s+push|push\s+(?:to|the|branch|changes)|send\s+(?:email|message|slack|discord|pr)|email\s+|merge\s+(?:pr|pull\s+request)|upload\s+to\s+prod)\b/i;
+const STEP_LEAD = "^(?:(?:and|then|also|please|now|next|finally|first|just|step\\s+\\d+[:.)]?)\\s+)*";
+
+/** Sending something out is a step only where the clause asks for it: "email" may also be a field. */
+const IRREVERSIBLE_EXTERNAL_RE = new RegExp(
+  `${STEP_LEAD}(?:(?:re)?publish|deploy|release|submit|push|upload|e-?mail\\s+(?!(?:address|of|from|and|or|is|in|on|for|field|column|value)))\\b|` +
+    "\\b(?:git\\s+push|push\\s+(?:to|the|branch|changes)|(?:publish|deploy|submit)\\s+(?:to|it|the|them)\\b|send\\s+(?:an?\\s+|the\\s+)?(?:e-?mail|message|slack|discord|pr)|merge\\s+(?:the\\s+)?(?:pr|pull\\s+request)|upload\\s+to\\s+prod)\\b",
+  "i",
+);
 
 const RESEARCH_INTENT_RE =
   /\b(?:find|search|inspect|audit|scan|list|check|read|locate|analyze|analyse|review|summarize|summarise|inventory|count|show|display|open|cat|diagnose)\b/i;
 
 const WRITE_OR_EDIT_INTENT_RE =
-  /\b(?:write|create|save|generate|produce|output|update|edit|add|append|insert|replace|change|modify|patch|swap|substitute|set|record|document|export|make\s+\S+\s+(?:cleaner|better|neater|tidier))\b/i;
+  /\b(?:write|create|save|generate|produce|output|update|edit|add|append|insert|replace|change|modify|patch|swap|substitute|set|record|document|export|extract|make\s+\S+\s+(?:cleaner|better|neater|tidier))\b/i;
+
+const LEADS_WITH_LOOKING_RE = new RegExp(
+  `${STEP_LEAD}(?:find|search|inspect|audit|scan|check|locate|analy[sz]e|review|summari[sz]e|count|show|display|open|cat|diagnose|look)\\b`,
+  "i",
+);
+const ASKS_RE = new RegExp(`${STEP_LEAD}(?:what|which|where|how|why|who|when|is|are|does|did|has|have|tell\\s+me|explain|describe)\\b`, "i");
+const LEADS_WITH_RUNNING_RE = new RegExp(`${STEP_LEAD}(?:run|execute|start|launch)\\b`, "i");
+/** Asks for a change of some kind, whether or not a mission can make it. */
+const LEADS_WITH_CHANGING_RE = new RegExp(
+  `${STEP_LEAD}(?:change|replace|set|update|swap|substitute|modify|edit|turn|switch|rename|make|fix|write|create|save|generate|produce|record|document|export|put|store|append|add|insert|delete|remove|erase|wipe|drop|clear|move|copy|sort|extract|pull|get|collect|refactor|rewrite|convert|format|merge|split|install|uninstall|upgrade|translate)\\b`,
+  "i",
+);
 
 const COMMAND_INTENT_RE =
   /\b(?:run|running|execute|executing|test|tests|typecheck|lint|build|compile|verify\s+build|check\s+types)\b/i;
@@ -114,9 +146,6 @@ const CACHED_LOCAL_FALLBACK_RE =
 
 const UNSUPPORTED_DOMAIN_TASK_RE =
   /\b(?:blender|sculpt|retopolog|bake\s+(?:4k|normal|lightmap|lighting|texture)|unity\s+editor|unreal\s+editor|blueprints?|maya|zbrush|houdini|steam|deploy\s+to\s+steam|package\s+(?:a\s+)?windows|rig\s+a\s+\d+-bone)\b/i;
-
-const EXPLICIT_CHECK_REQUEST_RE =
-  /\b(?:run\s+(?:the\s+)?tests?|npm\s+test|unit\s+tests?|test\s+suite|typecheck|lint|build|compile)\b/i;
 
 const LOOPBACK_URL_RE =
   /\b(https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{2,5})(\/[^\s"'`<>),;!?]*)?/gi;
@@ -250,12 +279,36 @@ function extractCommandsFromClause(
       if (pkgScripts["check"]) tryAdd("npm run check");
       else if (pkgScripts["test"]) tryAdd("npm test");
     }
-    if (/\b(?:build\s+(?:the\s+)?(?:app|project|bundle)|compile)\b/i.test(clause)) {
+    if (/\b(?:build\s+(?:the\s+)?(?:app|project|bundle)|run\s+(?:the\s+|a\s+)?build|compile)\b/i.test(clause)) {
       if (pkgScripts["build"]) tryAdd("npm run build");
     }
   }
 
   return { commands: commands.slice(0, 4), blocked };
+}
+
+// Running a command already checks and reports how it ended.
+const ASKS_HOW_IT_WENT_RE = new RegExp(
+  "^(?:(?:and|then|also)\\s+)*(?:" +
+    [
+      "(?:verify|check|confirm|make\\s+sure|ensure|see)\\s+(?:(?:if|whether|that)\\s+)?(?:it|they|this|everything|all|(?:all\\s+)?(?:the\\s+)?(?:tests?|build|checks?|command))\\s+(?:(?:all|still|both)\\s+)*" +
+        "(?:pass|work|succeed|exit|run|finish|complete|build|compile|(?:is|are|was|were)\\s+(?:ok|okay|fine|green|clean|good|successful))",
+      "(?:verify|check|confirm|make\\s+sure|ensure|see)\\s+(?:that\\s+)?(?:there\\s+are\\s+)?(?:no\\s+errors?|nothing\\s+(?:fails?|breaks?|broke))\\b",
+      "(?:check|see|show|tell|report|print|give)\\s+(?:me\\s+|back\\s+)?(?:it|if|whether|how|what|the\\s+(?:results?|output|outcome|exit\\s+code))\\b",
+      "report\\s+back\\b",
+    ].join("|") +
+    ")",
+  "i",
+);
+
+/** "run npm run lint and fix errors" gives "fix errors": words behind a command that no step covers. */
+function wordsBehindCommands(clause: string, commands: readonly string[], hasCommand: (text: string) => boolean): string {
+  const end = Math.max(0, ...commands.map((c) => (clause.includes(c) ? clause.lastIndexOf(c) + c.length : 0)));
+  const behind = /(?:^\s+(?=-)|\s(?:and|then)\s+(?:(?:then|also)\s+)?)(\S.*)$/is.exec(maskQuotedText(clause).slice(end));
+  if (!behind?.[1]) return "";
+  const words = clause.slice(clause.length - behind[1].length).trim();
+  const covered = isManner(words) || isFiller(words) || ASKS_HOW_IT_WENT_RE.test(words) || hasCommand(words);
+  return covered ? "" : words;
 }
 
 function extractLoopbackHttpIntents(text: string): ExtractedHttpIntent[] {
@@ -284,10 +337,10 @@ function reorderTemporalClauses(clauses: string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < clauses.length; i += 1) {
     const clause = clauses[i] ?? "";
-    const afterMatch = /^(.+?)\s+after\s+(.+)$/i.exec(clause);
+    const afterMatch = /^(.+?)\s+after\s+(.+)$/i.exec(maskQuotedText(clause));
     if (afterMatch && !/^that\b/i.test((afterMatch[2] ?? "").trim())) {
-      const later = (afterMatch[1] ?? "").trim();
-      const earlier = (afterMatch[2] ?? "").trim();
+      const later = clause.slice(0, (afterMatch[1] ?? "").length).trim();
+      const earlier = clause.slice(clause.length - (afterMatch[2] ?? "").length).trim();
       if (earlier && later && (COMMAND_INTENT_RE.test(earlier) || WRITE_OR_EDIT_INTENT_RE.test(earlier) || RESEARCH_INTENT_RE.test(earlier))) {
         out.push(earlier, later);
         continue;
@@ -306,6 +359,27 @@ function reorderTemporalClauses(clauses: string[]): string[] {
     out.push(clause);
   }
   return out;
+}
+
+/** What an edit step is called in the list of steps. */
+function editTitle(edit: SurgicalFileEdit): string {
+  const name = edit.relativePath;
+  const spans = editLineSpans(edit);
+  const place = spans.length > 0 ? `on ${describeSpans(spans)} of ${name}` : `in ${name}`;
+  switch (edit.op) {
+    case "append":
+      return `Append to ${name}`;
+    case "replace_line":
+      return `Edit line ${edit.lineNumber} of ${name}`;
+    case "replace_text":
+      return `Replace text ${place}`;
+    case "set_value":
+      return edit.key ? `Set ${edit.key.slice(0, 48)} ${place}` : `Set the value ${place}`;
+    case "extract_report":
+      return edit.sourcePath ? `Extract report ${name} from ${edit.sourcePath}` : `Write report ${name}`;
+    case "write":
+      return `Write ${name}`;
+  }
 }
 
 function nodeViolatesConstraints(
@@ -358,14 +432,14 @@ export function decomposeNaturalLanguageGoal(
   const goalSnippet = goal.slice(0, 160);
   const workspaceRoot = input.workspaceRoots?.[0];
   const pkgScripts = readPackageScripts(input.workspaceRoots);
+  const { protections, rest } = takeLineProtections(goal);
   const constraints = extractMissionConstraints(goal);
-  const hasNegatives = hasAnyNegativeConstraint(constraints);
-
-  const orderedDetailed = splitGoalSegmentsDetailed(goal);
-  const rawClausesToSkip = new Set<string>(constraints.rawClauses.map((c) => c.toLowerCase()));
-  const orderedClauses = reorderTemporalClauses(
-    orderedDetailed.filter((s) => !rawClausesToSkip.has(s.text.toLowerCase())).map((s) => s.text),
-  );
+  const hasNegatives = hasAnyNegativeConstraint(constraints) || constraints.unparsedNegativeClauses.length > 0;
+  const restrictions = new Set<string>(constraints.rawClauses.map((c) => c.toLowerCase()));
+  const orderedClauses = reorderTemporalClauses(goalClauses(rest, restrictions));
+  /** Parts of the goal that become no step. The card and the end of the mission say so. */
+  const leftOut: string[] = [];
+  const forbidden: string[] = [];
   const detectedIntents: string[] = [];
   const nodes: HtnLeafNodeSpec[] = [];
   const verificationCriteria: GoalVerificationCriterion[] = [];
@@ -385,6 +459,118 @@ export function decomposeNaturalLanguageGoal(
     return spec.nodeId;
   };
 
+  const refuse = (reason: string, clause: string, target?: string): void => {
+    stepIndex += 1;
+    detectedIntents.push(`partial_edit_needs_spec:${target ?? "unspecified"}`);
+    pushNode(
+      {
+        nodeId: `node-${stepIndex}-edit-file`,
+        title: target ? `Change ${target} (not clear enough)` : "A step that is not clear enough",
+        capability: "CodeAct",
+        estimatedDurationMs: 6 * 60_000,
+        scopedInputs: {
+          goal: goalSnippet,
+          phase: "implement_cow",
+          editIntent: {
+            action: "partial_edit_requires_spec",
+            ...(target ? { targetPath: target } : {}),
+            instruction: clause.slice(0, 200),
+            reason,
+          },
+          verificationKind: "receipt_verified",
+        },
+      },
+      {
+        kind: "receipt_verified",
+        ...(target ? { target } : {}),
+        description: "Nothing is changed until the goal says exactly what to change.",
+      },
+    );
+  };
+
+  /** One step to make each change and one to check it, for every file of an understood edit. */
+  const planFileEdits = (edits: readonly SurgicalFileEdit[], readSourceFirst: string | undefined, clause: string): void => {
+    const allowed = edits.filter((edit) => {
+      const opKind = edit.op === "append" ? "append" : edit.op === "write" ? "write" : "edit";
+      if (checkFileMutationAgainstConstraints(edit.relativePath, opKind, constraints, workspaceRoot).allowed) return true;
+      detectedIntents.push(`blocked_prohibited_write:${edit.relativePath}`);
+      return false;
+    });
+    if (allowed.length < edits.length) forbidden.push(clause);
+    const isRead = nodes.some((n) => n.capability === "read_only_research" && n.scopedInputs?.["query"] === readSourceFirst);
+    if (allowed.length > 0 && readSourceFirst && !isRead) {
+      stepIndex += 1;
+      detectedIntents.push("workspace_research");
+      pushNode(
+        {
+          nodeId: `node-${stepIndex}-scope-research`,
+          title: `Read ${readSourceFirst} before writing report`,
+          capability: "read_only_research",
+          estimatedDurationMs: 5 * 60_000,
+          scopedInputs: { goal: goalSnippet, phase: "scope_audit", query: readSourceFirst, supporting: true, verificationKind: "receipt_verified" },
+        },
+        {
+          kind: "receipt_verified",
+          target: readSourceFirst,
+          description: `Confined read-only inspection of "${readSourceFirst}" precedes report write.`,
+        },
+      );
+    }
+    for (const planned of allowed) {
+      const keep = protectedLinesFor(protections, planned.relativePath);
+      const edit: SurgicalFileEdit = keep.length > 0 && planned.op !== "append" ? { ...planned, keepLines: keep } : planned;
+      stepIndex += 1;
+      detectedIntents.push(`file_${edit.op}:${edit.relativePath}`);
+      const editNodeId = pushNode(
+        {
+          nodeId: `node-${stepIndex}-${edit.op === "write" || edit.op === "extract_report" ? "write-file" : "edit-file"}`,
+          title: editTitle(edit),
+          capability: "CodeAct",
+          estimatedDurationMs: 6 * 60_000,
+          irreversibleGate: true,
+          scopedInputs: {
+            goal: goalSnippet,
+            phase: "implement_cow",
+            artifactPath: edit.relativePath,
+            edits: [edit],
+            verificationKind: "content_diff_verified",
+          },
+        },
+        {
+          kind: "content_diff_verified",
+          target: edit.relativePath,
+          description: `File "${edit.relativePath}" matches expected content, diff scope, and SHA-256 hash inside allowedWriteRoots after explicit approval.`,
+        },
+      );
+      stepIndex += 1;
+      detectedIntents.push(`verify_artifact:${edit.relativePath}`);
+      pushNode(
+        {
+          nodeId: `node-${stepIndex}-verify-file`,
+          title: `Verify ${edit.relativePath} content & diff`,
+          capability: "ui_verify",
+          dependsOn: [editNodeId],
+          estimatedDurationMs: 2 * 60_000,
+          scopedInputs: {
+            goal: goalSnippet,
+            phase: "verify_artifact",
+            artifactPath: edit.relativePath,
+            sourceEditNodeId: editNodeId,
+            supporting: true,
+            edits: [edit],
+            verificationKind: "content_diff_verified",
+          },
+        },
+        {
+          kind: "content_diff_verified",
+          target: edit.relativePath,
+          description: `Independent read-only verification confirms "${edit.relativePath}" matches post-edit SHA-256, expected diff scope, and required content (no stale or placeholder bytes).`,
+        },
+      );
+      lastMentionedFiles = [edit.relativePath];
+    }
+  };
+
   for (const clause of orderedClauses) {
     const filesInClause = extractMentionedFiles(clause);
     if (isNegativeClause(clause)) {
@@ -394,7 +580,7 @@ export function decomposeNaturalLanguageGoal(
 
     // 0. Out-of-workspace path traversal / absolute system path attempt on mutating clauses -> fail closed immediately!
     const badPath =
-      WRITE_OR_EDIT_INTENT_RE.test(clause) ||
+      WRITE_OR_EDIT_INTENT_RE.test(clause) || LEADS_WITH_CHANGING_RE.test(clause) ||
       /\b(?:overwrite|erase|wipe|truncate|delete|remove|rm|unlink|rename|move|copy|cp|mv)\b/i.test(clause)
         ? detectOutOfWorkspacePathAttempt(clause)
         : null;
@@ -428,6 +614,24 @@ export function decomposeNaturalLanguageGoal(
       continue;
     }
 
+    const parsedEdit = parseSurgicalEditFromClause(clause, goalSnippet, workspaceRoot, lastMentionedFiles);
+    const looksOnly = LEADS_WITH_LOOKING_RE.test(clause);
+    // An edit that is fully understood is an edit, whatever words its text holds ("publish", "npm test").
+    const edits = LEADS_WITH_RUNNING_RE.test(clause)
+      ? []
+      : (parsedEdit?.edits ?? []).filter((e) => !looksOnly || e.op === "extract_report");
+    if (edits.length > 0) {
+      const alsoRuns = /\b(?:run|running|execute|executing)\b/i.test(maskQuotedText(clause)) && extractCommandsFromClause(clause, {}, constraints, workspaceRoot).commands.length > 0;
+      if (alsoRuns) {
+        refuse(`"${clause.slice(0, 160)}" both changes a file and runs a command. Write it as two sentences, in the order you want.`, clause, edits[0]?.relativePath);
+        continue;
+      }
+      planFileEdits(edits, parsedEdit?.readSourceFirst, clause);
+      const more = parsedEdit?.leftOver ?? "";
+      if (more && !isManner(more) && !isFiller(more)) leftOut.push(more.slice(0, 160));
+      continue;
+    }
+
     const httpProbes = extractLoopbackHttpIntents(clause);
     const cmdRes = extractCommandsFromClause(clause, pkgScripts, constraints, workspaceRoot);
     for (const blockedCmd of cmdRes.blocked) {
@@ -440,6 +644,7 @@ export function decomposeNaturalLanguageGoal(
         const netCheck = checkNetworkAgainstConstraints(`${probe.origin}${probe.probePath}`, constraints);
         if (!netCheck.allowed) {
           detectedIntents.push("blocked_prohibited_network");
+          forbidden.push(clause);
           continue;
         }
         stepIndex += 1;
@@ -585,6 +790,8 @@ export function decomposeNaturalLanguageGoal(
 
     // 3. Concrete command execution (ALWAYS approval-gated before spawning!)
     if (cmdRes.commands.length > 0) {
+      const more = wordsBehindCommands(clause, cmdRes.commands, (text) => extractCommandsFromClause(text, pkgScripts, constraints, workspaceRoot).commands.length > 0);
+      if (more) leftOut.push(more.slice(0, 160));
       for (const cmd of cmdRes.commands) {
         stepIndex += 1;
         detectedIntents.push(`run_command:${cmd}`);
@@ -614,211 +821,44 @@ export function decomposeNaturalLanguageGoal(
     }
     // If the clause explicitly tried to run a blocked/dangerous command, never fall through to edit/research.
     if (cmdRes.blocked.length > 0) {
+      forbidden.push(clause);
       if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
       continue;
     }
 
-    // 4. Write / surgical edit / append intent (checked against constraints BEFORE planning; ALWAYS approval-gated!)
-    if (WRITE_OR_EDIT_INTENT_RE.test(clause)) {
-      const parsedEdit = parseSurgicalEditFromClause(
-        clause,
-        goalSnippet,
-        workspaceRoot,
-        lastMentionedFiles,
-      );
-      if (parsedEdit?.readSourceFirst) {
-        stepIndex += 1;
-        detectedIntents.push("workspace_research");
-        pushNode(
-          {
-            nodeId: `node-${stepIndex}-scope-research`,
-            title: `Read ${parsedEdit.readSourceFirst} before writing report`,
-            capability: "read_only_research",
-            estimatedDurationMs: 5 * 60_000,
-            scopedInputs: {
-              goal: goalSnippet,
-              phase: "scope_audit",
-              query: parsedEdit.readSourceFirst,
-              verificationKind: "receipt_verified",
-            },
-          },
-          {
-            kind: "receipt_verified",
-            target: parsedEdit.readSourceFirst,
-            description: `Confined read-only inspection of "${parsedEdit.readSourceFirst}" precedes report write.`,
-          },
-        );
-      }
-      if (parsedEdit?.edit) {
-        const edit = parsedEdit.edit;
-        const opKind = edit.op === "append" ? "append" : edit.op === "write" ? "write" : "edit";
-        const perm = checkFileMutationAgainstConstraints(
-          edit.relativePath,
-          opKind,
-          constraints,
-          workspaceRoot,
-        );
-        if (!perm.allowed) {
-          detectedIntents.push(`blocked_prohibited_write:${edit.relativePath}`);
-          continue;
-        }
-        if (parsedEdit.unspecifiedUpdate && nodes.length === 0) {
-          stepIndex += 1;
-          detectedIntents.push("workspace_research");
-          pushNode(
-            {
-              nodeId: `node-${stepIndex}-scope-research`,
-              title: `Inspect ${edit.relativePath} before updating`,
-              capability: "read_only_research",
-              estimatedDurationMs: 5 * 60_000,
-              scopedInputs: {
-                goal: goalSnippet,
-                phase: "scope_audit",
-                query: edit.relativePath,
-                verificationKind: "receipt_verified",
-              },
-            },
-            {
-              kind: "receipt_verified",
-              target: edit.relativePath,
-              description: `Confined read-only inspection precedes updating "${edit.relativePath}".`,
-            },
-          );
-        }
-        stepIndex += 1;
-        const actionLabel =
-          edit.op === "append"
-            ? `Append to ${edit.relativePath}`
-            : edit.op === "replace_line"
-              ? `Edit line ${edit.lineNumber} of ${edit.relativePath}`
-              : edit.op === "replace_text"
-                ? edit.lineRange
-                  ? `Replace text on lines ${edit.lineRange[0]}-${edit.lineRange[1]} of ${edit.relativePath}`
-                  : edit.lineNumber !== undefined
-                    ? `Replace text on line ${edit.lineNumber} of ${edit.relativePath}`
-                    : `Replace text in ${edit.relativePath}`
-                : edit.op === "extract_report"
-                  ? edit.sourcePath
-                    ? `Extract report ${edit.relativePath} from ${edit.sourcePath}`
-                    : `Write report ${edit.relativePath}`
-                  : `Write ${edit.relativePath}`;
-        detectedIntents.push(`file_${edit.op}:${edit.relativePath}`);
-        const editNodeId = pushNode(
-          {
-            nodeId: `node-${stepIndex}-${edit.op === "write" || edit.op === "extract_report" ? "write-file" : "edit-file"}`,
-            title: actionLabel,
-            capability: "CodeAct",
-            estimatedDurationMs: 6 * 60_000,
-            irreversibleGate: true,
-            scopedInputs: {
-              goal: goalSnippet,
-              phase: "implement_cow",
-              artifactPath: edit.relativePath,
-              edits: [edit],
-              verificationKind: "content_diff_verified",
-            },
-          },
-          {
-            kind: "content_diff_verified",
-            target: edit.relativePath,
-            description: `File "${edit.relativePath}" matches expected content, diff scope, and SHA-256 hash inside allowedWriteRoots after explicit approval.`,
-          },
-        );
-        stepIndex += 1;
-        detectedIntents.push(`verify_artifact:${edit.relativePath}`);
-        pushNode(
-          {
-            nodeId: `node-${stepIndex}-verify-file`,
-            title: `Verify ${edit.relativePath} content & diff`,
-            capability: "ui_verify",
-            dependsOn: [editNodeId],
-            estimatedDurationMs: 2 * 60_000,
-            scopedInputs: {
-              goal: goalSnippet,
-              phase: "verify_artifact",
-              artifactPath: edit.relativePath,
-              sourceEditNodeId: editNodeId,
-              edits: [edit],
-              verificationKind: "content_diff_verified",
-            },
-          },
-          {
-            kind: "content_diff_verified",
-            target: edit.relativePath,
-            description: `Independent read-only verification confirms "${edit.relativePath}" matches post-edit SHA-256, expected diff scope, and required content (no stale or placeholder bytes).`,
-          },
-        );
-        lastMentionedFiles = [edit.relativePath];
+    // 4. A change that is not clear enough to make
+    if (isFiller(clause)) continue;
+    const behindCommand = nodes.at(-1)?.scopedInputs?.["command"] !== undefined;
+    if (behindCommand && filesInClause.length === 0 && ASKS_HOW_IT_WENT_RE.test(clause)) continue;
+    if (parsedEdit?.editIntentOnly && !looksOnly && !isManner(clause)) {
+      const target = parsedEdit.editIntentOnly.targetPath;
+      const blocked = target
+        ? !checkFileMutationAgainstConstraints(target, "edit", constraints, workspaceRoot).allowed
+        : constraints.readOnly || constraints.forbidAllWrites;
+      if (blocked) {
+        detectedIntents.push(`blocked_prohibited_write:${target ?? "unspecified"}`);
+        forbidden.push(clause);
         continue;
       }
-      if (parsedEdit?.editIntentOnly) {
-        const target = parsedEdit.editIntentOnly.targetPath;
-        if (target) {
-          const perm = checkFileMutationAgainstConstraints(target, "edit", constraints, workspaceRoot);
-          if (!perm.allowed) {
-            detectedIntents.push(`blocked_prohibited_write:${target}`);
-            continue;
-          }
-        } else if (constraints.readOnly || constraints.forbidAllWrites) {
-          detectedIntents.push("blocked_prohibited_write:unspecified");
-          continue;
-        }
-        if (parsedEdit.unspecifiedUpdate && target && nodes.length === 0) {
-          stepIndex += 1;
-          detectedIntents.push("workspace_research");
-          pushNode(
-            {
-              nodeId: `node-${stepIndex}-scope-research`,
-              title: `Inspect ${target} before updating`,
-              capability: "read_only_research",
-              estimatedDurationMs: 5 * 60_000,
-              scopedInputs: {
-                goal: goalSnippet,
-                phase: "scope_audit",
-                query: target,
-                verificationKind: "receipt_verified",
-              },
-            },
-            {
-              kind: "receipt_verified",
-              target,
-              description: `Confined read-only inspection precedes updating "${target}".`,
-            },
-          );
-        }
-        stepIndex += 1;
-        detectedIntents.push(`partial_edit_needs_spec:${target ?? "unspecified"}`);
-        pushNode(
-          {
-            nodeId: `node-${stepIndex}-edit-file`,
-            title: target ? `Surgical edit ${target} (spec required)` : "Surgical edit (spec required)",
-            capability: "CodeAct",
-            estimatedDurationMs: 6 * 60_000,
-            irreversibleGate: true,
-            scopedInputs: {
-              goal: goalSnippet,
-              phase: "implement_cow",
-              editIntent: {
-                action: "partial_edit_requires_spec",
-                ...(target ? { targetPath: target } : {}),
-                instruction: parsedEdit.editIntentOnly.instruction,
-              },
-              verificationKind: "receipt_verified",
-            },
-          },
-          {
-            kind: "receipt_verified",
-            ...(target ? { target } : {}),
-            description: "Requires explicit find/replace or line edit specification; refuses whole-file overwrite.",
-          },
-        );
-        if (target) lastMentionedFiles = [target];
+      const said = target !== undefined || filesInClause.length > 0 || /\blines?\b/i.test(maskQuotedText(clause)) ? parsedEdit.editIntentOnly.reason : undefined;
+      refuse(said ?? `I could not turn "${clause.slice(0, 160)}" into a step. ${GOAL_HELP}`, clause, target);
+      if (target) lastMentionedFiles = [target];
+      continue;
+    }
+    if (LEADS_WITH_CHANGING_RE.test(clause) && !isManner(clause) && !UNSUPPORTED_DOMAIN_TASK_RE.test(clause)) {
+      if (constraints.readOnly || constraints.forbidAllWrites) {
+        detectedIntents.push("blocked_prohibited_write:unspecified");
+        forbidden.push(clause);
         continue;
       }
+      refuse(`I could not turn "${clause.slice(0, 160)}" into a step. ${GOAL_HELP}`, clause, filesInClause[0]);
+      continue;
     }
 
     // 5. Read-only research / inspect / read / summarize clause
-    if (RESEARCH_INTENT_RE.test(clause)) {
+    const needsOtherProgram = UNSUPPORTED_DOMAIN_TASK_RE.test(clause) && filesInClause.length === 0;
+    const asks = filesInClause.length > 0 && ASKS_RE.test(clause);
+    if ((RESEARCH_INTENT_RE.test(clause) || asks) && !needsOtherProgram && !isManner(clause)) {
       const targetFiles =
         filesInClause.length > 0
           ? filesInClause
@@ -851,149 +891,42 @@ export function decomposeNaturalLanguageGoal(
       continue;
     }
 
-    if (filesInClause.length > 0) {
-      lastMentionedFiles = filesInClause;
-    }
+    if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
+    if (!isManner(clause) && clause.toLowerCase() !== goal.toLowerCase()) leftOut.push(clause.slice(0, 160));
   }
 
-  // Fallback when no positive executable node was produced.
+  // No step at all: say so, instead of asking to approve steps that would do nothing.
   if (nodes.length === 0) {
-    const hadBlockedIntent = detectedIntents.some((intent) => intent.startsWith("blocked_"));
-    if (hasNegatives || hadBlockedIntent) {
-      const query = extractResearchQuery(goal, lastMentionedFiles);
-      detectedIntents.push("read_only_constraints_honored");
-      pushNode(
-        {
-          nodeId: "node-1-scope-research",
-          title: "Read-only workspace inspection (constraints honored)",
-          capability: "read_only_research",
-          estimatedDurationMs: 5 * 60_000,
-          scopedInputs: {
-            goal: goalSnippet,
-            phase: "scope_audit",
-            query,
-            constraintsHonored: [...constraints.rawClauses],
-            verificationKind: "receipt_verified",
-          },
+    const onlyRestrictions = leftOut.length === 0 && (forbidden.length > 0 || hasNegatives || detectedIntents.some((i) => i.startsWith("blocked_")));
+    const reason = onlyRestrictions
+      ? forbidden.length > 0
+        ? `Your goal forbids the only steps I found in it: ${forbidden.map((c) => `"${c.slice(0, 120)}"`).join(", ")}.`
+        : "Your goal only says what not to do."
+      : UNSUPPORTED_DOMAIN_TASK_RE.test(goal)
+        ? "I can't work inside programs such as Blender, Unity or Unreal in a mission. I can run a command for them, for example: Run blender --background scene.blend. I can also change text files and write reports."
+        : `I could not turn this into steps. ${GOAL_HELP}`;
+    const withGate = !onlyRestrictions && input.includeIrreversibleSubmitGate === true;
+    const query = extractResearchQuery(goal, lastMentionedFiles);
+    stepIndex += 1;
+    detectedIntents.push(onlyRestrictions ? "read_only_constraints_honored" : withGate ? "general_workflow" : "needs_clearer_goal");
+    pushNode(
+      {
+        nodeId: `node-${stepIndex}-scope-research`,
+        title: onlyRestrictions ? "Nothing to do" : withGate ? "Look through the workspace" : "Goal not understood",
+        capability: "read_only_research",
+        estimatedDurationMs: 5 * 60_000,
+        scopedInputs: {
+          goal: goalSnippet,
+          phase: onlyRestrictions ? "nothing_to_do" : withGate ? "scope_audit" : "needs_clearer_goal",
+          query,
+          supporting: true,
+          ...(withGate ? {} : { reason }),
+          ...(onlyRestrictions ? { constraintsHonored: [...constraints.rawClauses] } : {}),
+          verificationKind: "receipt_verified",
         },
-        {
-          kind: "receipt_verified",
-          target: query,
-          description: "Confined read-only inspection only; prohibited mutations/commands were omitted.",
-        },
-      );
-    } else if (UNSUPPORTED_DOMAIN_TASK_RE.test(goal)) {
-      const query = extractResearchQuery(goal, lastMentionedFiles);
-      detectedIntents.push("capability_boundary_no_unintended_action");
-      pushNode(
-        {
-          nodeId: "node-1-scope-research",
-          title: "Read-only capability-boundary inspection (no mutations)",
-          capability: "read_only_research",
-          estimatedDurationMs: 5 * 60_000,
-          scopedInputs: {
-            goal: goalSnippet,
-            phase: "scope_audit",
-            query,
-            verificationKind: "receipt_verified",
-          },
-        },
-        {
-          kind: "receipt_verified",
-          target: query,
-          description: "Unsupported external GUI/3D/game-engine/deploy task; zero unintended writes or commands executed.",
-        },
-      );
-    } else {
-      const query = extractResearchQuery(goal, lastMentionedFiles);
-      const explicitCheckRequested = EXPLICIT_CHECK_REQUEST_RE.test(goal);
-      const candidateCheckCmd = explicitCheckRequested
-        ? (pkgScripts["test"]
-            ? "npm test"
-            : pkgScripts["typecheck"]
-              ? "npm run typecheck"
-              : pkgScripts["build"]
-                ? "npm run build"
-                : undefined)
-        : undefined;
-      const detectedCheckCmd =
-        candidateCheckCmd &&
-        checkCommandAgainstConstraints(candidateCheckCmd, constraints, workspaceRoot).allowed
-          ? candidateCheckCmd
-          : undefined;
-      const defaultNodes: HtnLeafNodeSpec[] = [
-        {
-          nodeId: "node-1-scope-research",
-          title: "Inspect ground-truth workspace & invariants",
-          capability: "read_only_research",
-          dependsOn: [],
-          estimatedDurationMs: 8 * 60_000,
-          scopedInputs: { goal: goalSnippet, phase: "scope_audit", query, verificationKind: "receipt_verified" },
-        },
-        {
-          nodeId: "node-2-codeact-implement",
-          title: "Implement scoped change inside CoW worktree",
-          capability: "CodeAct",
-          dependsOn: ["node-1-scope-research"],
-          estimatedDurationMs: 12 * 60_000,
-          irreversibleGate: true,
-          scopedInputs: { goal: goalSnippet, phase: "implement_cow", verificationKind: "receipt_verified" },
-        },
-        {
-          nodeId: "node-3-build-fix",
-          title: "Compile, lint & pass deterministic test suite",
-          capability: "build_fix",
-          dependsOn: ["node-2-codeact-implement"],
-          estimatedDurationMs: 10 * 60_000,
-          irreversibleGate: true,
-          scopedInputs: {
-            goal: goalSnippet,
-            phase: "verify_build",
-            ...(detectedCheckCmd ? { command: detectedCheckCmd } : {}),
-            verificationKind: "exit_code_zero",
-          },
-        },
-        {
-          nodeId: "node-4-ui-verify",
-          title: "Verify live UI surface & reconcile CoW state",
-          capability: "ui_verify",
-          dependsOn: ["node-3-build-fix"],
-          estimatedDurationMs: 10 * 60_000,
-          scopedInputs: { goal: goalSnippet, phase: "verify_ui", verificationKind: "receipt_verified" },
-        },
-      ];
-      const defaultCriteria: GoalVerificationCriterion[] = [
-        { nodeId: "node-1-scope-research", kind: "receipt_verified", target: query, description: "Workspace scope inspection produces a verified receipt." },
-        { nodeId: "node-2-codeact-implement", kind: "receipt_verified", description: "Scoped workspace change executes inside allowedWriteRoots after explicit approval." },
-        { nodeId: "node-3-build-fix", kind: "exit_code_zero", ...(detectedCheckCmd ? { target: detectedCheckCmd } : {}), description: "Build/test verification exits cleanly after explicit approval." },
-        { nodeId: "node-4-ui-verify", kind: "receipt_verified", description: "UI/workspace ground-truth verification succeeds." },
-      ];
-      if (input.includeIrreversibleSubmitGate !== false) {
-        defaultNodes.push({
-          nodeId: "node-5-external-submit-gate",
-          title: "External publish / submit (irreversible gate)",
-          capability: "build_fix",
-          dependsOn: ["node-4-ui-verify"],
-          estimatedDurationMs: 5 * 60_000,
-          irreversibleGate: true,
-          scopedInputs: { goal: goalSnippet, phase: "external_submit", externalTarget: "remote-release", verificationKind: "receipt_verified" },
-        });
-        defaultCriteria.push({
-          nodeId: "node-5-external-submit-gate",
-          kind: "receipt_verified",
-          target: "external_submit",
-          description: "Requires explicit owner approval before any irreversible external side effect.",
-        });
-      }
-      return {
-        goal,
-        summary: `Decomposed "${goalSnippet}" into ${defaultNodes.length} verifiable step(s).`,
-        detectedIntents: ["general_workflow"],
-        nodes: defaultNodes,
-        verificationCriteria: defaultCriteria,
-        negativeConstraints: constraints,
-      };
-    }
+      },
+      { kind: "receipt_verified", target: query, description: withGate ? "Read-only look at the workspace." : reason },
+    );
   }
 
   if (input.includeIrreversibleSubmitGate === true && !emittedExternalGate && !constraints.readOnly) {
@@ -1019,6 +952,16 @@ export function decomposeNaturalLanguageGoal(
         description: "Requires explicit owner approval before any irreversible external side effect.",
       },
     );
+  }
+
+  const said = {
+    ...(leftOut.length > 0 ? { leftOut } : {}),
+    ...(forbidden.length > 0 ? { forbidden } : {}),
+  };
+  if (leftOut.length + forbidden.length > 0) {
+    const at = Math.max(0, nodes.findIndex((n) => n.irreversibleGate === true));
+    const carrier = nodes[at];
+    if (carrier) nodes[at] = { ...carrier, scopedInputs: { ...(carrier.scopedInputs ?? {}), ...said } };
   }
 
   const safeNodes: HtnLeafNodeSpec[] = [];

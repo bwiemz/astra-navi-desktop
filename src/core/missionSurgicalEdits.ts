@@ -1,46 +1,79 @@
-import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { lineEnding, lineNumberAt, lineStartOffsets, splitRawLines, stripEol } from "./editableText.ts";
+import { describeSpans, mergeSpans, spansInclude, type LineSpan } from "./missionLineRefs.ts";
 import {
-  BINARY_NON_TEXT_EXT_RE,
-  extractMentionedFiles,
-  FILE_PATH_TOKEN_SOURCE,
-  PRONOUN_FILE_REF_RE,
-  sanitizeRelativeWorkspacePath,
-  stripWrappingQuotes,
-} from "./missionConstraints.ts";
+  findSettings,
+  plainKey,
+  readSettings,
+  settingName,
+  settingsFormat,
+  writeSettingValue,
+  type Setting,
+} from "./settingsText.ts";
 
 /**
- * Surgical Partial-Edit Parsing & Byte-Exact Application (`src/core/missionSurgicalEdits.ts`).
+ * Byte-exact application of a single edit (`src/core/missionSurgicalEdits.ts`).
  *
- * Preserves every untouched line and line ending (LF/CRLF) byte-for-byte, supports contextual
- * single-line key matching (`contextKey`), refuses to overwrite binary assets or existing
- * source/config files without explicit full content, and separates read-source files from
- * report output destinations (`"Generate a report from Saved/Logs/MyGame.log"`).
+ * Every line the edit does not name keeps its bytes, line ending included. An edit that cannot be
+ * done exactly as written is refused with the reason; it never lands on another line instead.
  */
+
+export { computeSurgicalDiffSummary, type SurgicalDiffSummary } from "./missionDiff.ts";
+export { parseSurgicalEditFromClause, type ClauseEditResult } from "./missionEditClauses.ts";
+export { extractValuesFromSourceText, isPlaceholderReportContent, type ExtractReportResult } from "./missionReports.ts";
+
+/** The lines an edit is limited to, and those it must leave alone. */
+export interface EditLines {
+  readonly lineNumber?: number;
+  readonly lineRange?: readonly [number, number];
+  /** Several separate lines or ranges. */
+  readonly lineSpans?: readonly LineSpan[];
+  /** Lines the person said not to change. */
+  readonly keepLines?: readonly LineSpan[];
+}
+
+export type ReportLineKind = "lines" | "errors" | "warnings" | "failures";
+
+/** Which lines of a source go into a report, when no key was asked for. */
+export interface ReportLineSelection {
+  readonly kinds: readonly ReportLineKind[];
+  readonly end?: "first" | "last";
+  readonly count?: number;
+  readonly spans?: readonly LineSpan[];
+}
 
 export type SurgicalFileEdit =
   | {
       readonly op: "write";
       readonly relativePath: string;
       readonly content: string;
+      readonly keepLines?: readonly LineSpan[];
     }
-  | {
+  | ({
       readonly op: "replace_text";
       readonly relativePath: string;
       readonly find: string;
       readonly replace: string;
       readonly contextKey?: string;
-      readonly lineNumber?: number;
-      readonly lineRange?: readonly [number, number];
       readonly all?: boolean;
-    }
+      /** `find` is a whole value: "from 30 to 60" leaves 300 alone. */
+      readonly whole?: boolean;
+      /** `find` may be the name of a setting, whose value is then replaced: "change timeout to 60". */
+      readonly orSetting?: boolean;
+    } & EditLines)
+  | ({
+      readonly op: "set_value";
+      readonly relativePath: string;
+      /** Absent for "the value on line 2". */
+      readonly key?: string;
+      readonly value: string;
+    } & EditLines)
   | {
       readonly op: "replace_line";
       readonly relativePath: string;
       readonly lineNumber: number;
       readonly content: string;
       readonly expectedOld?: string;
+      readonly keepLines?: readonly LineSpan[];
     }
   | {
       readonly op: "append";
@@ -53,896 +86,325 @@ export type SurgicalFileEdit =
       readonly sourcePath?: string;
       readonly extractKeys?: readonly string[];
       readonly extractPattern?: string;
+      readonly select?: ReportLineSelection;
       readonly instruction: string;
+      readonly keepLines?: readonly LineSpan[];
     };
 
-export interface SurgicalDiffSummary {
-  readonly beforeSha256: string | null;
-  readonly afterSha256: string;
-  readonly changedLineNumbers: readonly number[];
-  readonly beforeLineCount: number;
-  readonly afterLineCount: number;
-  readonly unifiedDiff: string;
-  readonly untouchedLinesPreserved: boolean;
-}
-
-export type ExtractReportResult =
-  | {
-      readonly ok: true;
-      readonly content: string;
-      readonly extractedEntries: readonly { readonly key: string; readonly value: string }[];
-      readonly requiredSubstrings: readonly string[];
-    }
+export type AppliedEdit =
+  | { readonly ok: true; readonly nextContent: string; readonly changed: boolean }
   | { readonly ok: false; readonly error: string };
 
-const MAX_UNIFIED_DIFF_CHARS = 4_000;
-const PLACEHOLDER_REPORT_BOILERPLATE_RE =
-  /^\s*#\s*Mission\s+(?:Report|Output)\b[\s\S]*?(?:^Objective:\s|^Goal:\s|^Status:\s*Generated by verified mission plan\.?$)|Status:\s*Generated by verified mission plan\./im;
-
-function sha256Text(text: string): string {
-  return createHash("sha256").update(text, "utf8").digest("hex");
+/** The lines an edit is limited to; none for the whole file. */
+export function editLineSpans(edit: SurgicalFileEdit): readonly LineSpan[] {
+  if (edit.op === "replace_line") return [[edit.lineNumber, edit.lineNumber]];
+  if (edit.op !== "replace_text" && edit.op !== "set_value") return [];
+  if (edit.lineSpans && edit.lineSpans.length > 0) return mergeSpans(edit.lineSpans);
+  if (edit.lineRange) return [edit.lineRange];
+  return edit.lineNumber !== undefined ? [[edit.lineNumber, edit.lineNumber]] : [];
 }
 
-function splitRawLines(text: string): string[] {
-  return text.match(/[^\r\n]*\r?\n|[^\r\n]+/g) ?? [];
-}
-
-function stripEol(line: string): string {
-  if (line.endsWith("\r\n")) return line.slice(0, -2);
-  if (line.endsWith("\n") || line.endsWith("\r")) return line.slice(0, -1);
-  return line;
-}
-
-/** Returns true when content matches legacy placeholder mission boilerplate rather than real data. */
-export function isPlaceholderReportContent(text: string): boolean {
-  return PLACEHOLDER_REPORT_BOILERPLATE_RE.test(text);
-}
-
-/**
- * Computes exact SHA-256 hashes, 1-indexed changed line numbers, and a bounded unified diff
- * between `before` (null for new files) and `after`.
- */
-export function computeSurgicalDiffSummary(
-  before: string | null,
-  after: string,
-  relativePath: string,
-): SurgicalDiffSummary {
-  const beforeLines = before === null ? [] : splitRawLines(before);
-  const afterLines = splitRawLines(after);
-  const maxLen = Math.max(beforeLines.length, afterLines.length);
-  const changedLineNumbers: number[] = [];
-  for (let i = 0; i < maxLen; i += 1) {
-    if ((beforeLines[i] ?? "") !== (afterLines[i] ?? "")) {
-      changedLineNumbers.push(i + 1);
-    }
-  }
-  const changedSet = new Set(changedLineNumbers);
-  let untouchedLinesPreserved = true;
-  for (let i = 0; i < maxLen; i += 1) {
-    const ln = i + 1;
-    if (!changedSet.has(ln) && (beforeLines[i] ?? "") !== (afterLines[i] ?? "")) {
-      untouchedLinesPreserved = false;
-      break;
-    }
-  }
-
-  let unifiedDiff: string;
-  if (changedLineNumbers.length === 0) {
-    unifiedDiff = `--- a/${relativePath}\n+++ b/${relativePath}\n(no changes)`;
-  } else {
-    const parts: string[] = [`--- a/${relativePath}`, `+++ b/${relativePath}`];
-    // Group contiguous changed regions with 1 line of context.
-    const regions: Array<[number, number]> = [];
-    for (const ln of changedLineNumbers) {
-      const start = Math.max(1, ln - 1);
-      const end = Math.min(Math.max(1, maxLen), ln + 1);
-      const prev = regions[regions.length - 1];
-      if (prev && start <= prev[1] + 1) {
-        prev[1] = Math.max(prev[1], end);
-      } else {
-        regions.push([start, end]);
-      }
-    }
-    for (const [start, end] of regions) {
-      const oldCount = Math.max(0, Math.min(beforeLines.length, end) - start + 1);
-      const newCount = Math.max(0, Math.min(afterLines.length, end) - start + 1);
-      parts.push(`@@ -${start},${oldCount} +${start},${newCount} @@`);
-      for (let ln = start; ln <= end; ln += 1) {
-        const bRaw = beforeLines[ln - 1];
-        const aRaw = afterLines[ln - 1];
-        if (bRaw === aRaw && bRaw !== undefined) {
-          parts.push(` ${stripEol(bRaw)}`);
-        } else {
-          if (bRaw !== undefined) parts.push(`-${stripEol(bRaw)}`);
-          if (aRaw !== undefined) parts.push(`+${stripEol(aRaw)}`);
-        }
-      }
-    }
-    const joined = parts.join("\n");
-    unifiedDiff =
-      joined.length > MAX_UNIFIED_DIFF_CHARS
-        ? `${joined.slice(0, MAX_UNIFIED_DIFF_CHARS - 20)}\n... (diff truncated)`
-        : joined;
-  }
-
-  return {
-    beforeSha256: before === null ? null : sha256Text(before),
-    afterSha256: sha256Text(after),
-    changedLineNumbers,
-    beforeLineCount: beforeLines.length,
-    afterLineCount: afterLines.length,
-    unifiedDiff,
-    untouchedLinesPreserved,
-  };
-}
-
-function lookupJsonKey(
-  root: unknown,
-  rawKey: string,
-): string | undefined {
-  const key = rawKey.trim();
-  if (!key || root === null || typeof root !== "object") return undefined;
-  if (key.includes(".")) {
-    let cur: unknown = root;
-    for (const seg of key.split(".")) {
-      if (cur === null || typeof cur !== "object" || Array.isArray(cur)) {
-        cur = undefined;
-        break;
-      }
-      const rec = cur as Record<string, unknown>;
-      if (seg in rec) {
-        cur = rec[seg];
-      } else {
-        const ci = Object.keys(rec).find((k) => k.toLowerCase() === seg.toLowerCase());
-        cur = ci !== undefined ? rec[ci] : undefined;
-      }
-    }
-    if (cur !== undefined && cur !== null) {
-      return typeof cur === "string" || typeof cur === "number" || typeof cur === "boolean"
-        ? String(cur)
-        : JSON.stringify(cur);
-    }
-  }
-  const keyLower = key.toLowerCase();
-  const queue: unknown[] = [root];
-  const seen = new Set<object>();
-  while (queue.length > 0) {
-    const node = queue.shift();
-    if (!node || typeof node !== "object") continue;
-    if (seen.has(node)) continue;
-    seen.add(node);
-    if (Array.isArray(node)) {
-      for (const item of node) queue.push(item);
-      continue;
-    }
-    const rec = node as Record<string, unknown>;
-    if (key in rec && rec[key] !== undefined && rec[key] !== null) {
-      const val = rec[key];
-      return typeof val === "string" || typeof val === "number" || typeof val === "boolean"
-        ? String(val)
-        : JSON.stringify(val);
-    }
-    const ci = Object.keys(rec).find((k) => k.toLowerCase() === keyLower);
-    if (ci !== undefined && rec[ci] !== undefined && rec[ci] !== null) {
-      const val = rec[ci];
-      return typeof val === "string" || typeof val === "number" || typeof val === "boolean"
-        ? String(val)
-        : JSON.stringify(val);
-    }
-    for (const v of Object.values(rec)) {
-      if (v && typeof v === "object") queue.push(v);
-    }
-  }
-  return undefined;
+/** The scope fields for a set of lines: a single line and a single range keep their own fields. */
+export function scopeFields(spans: readonly LineSpan[]): EditLines {
+  const only = spans.length === 1 ? spans[0] : undefined;
+  if (only) return only[0] === only[1] ? { lineNumber: only[0] } : { lineRange: only };
+  return spans.length > 1 ? { lineSpans: spans } : {};
 }
 
 function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-function lookupTextKey(sourceText: string, rawKey: string): string | undefined {
-  const key = rawKey.trim();
-  if (!key) return undefined;
-  const lineRe = new RegExp(
-    `^[\\t ]*(?:export\\s+)?["'\`]?${escapeRegExp(key)}["'\`]?[\\t ]*[:=][\\t ]*(.+?)[\\t ]*$`,
-    "im",
-  );
-  const m = lineRe.exec(sourceText);
-  if (m?.[1]) {
-    return stripWrappingQuotes(m[1].replace(/,\s*$/, "").trim());
-  }
-  return undefined;
-}
+const quoted = (text: string): string => `"${text.length > 80 ? `${text.slice(0, 80)}...` : text}"`;
 
 /**
- * Deterministically extracts requested values (or substantive log/text summary lines)
- * from a real source file. Fails closed if explicit keys/patterns are absent.
+ * Matches a whole value. A number may carry a unit or a ".0" ("12" in "12px", "600" in "600.0f"),
+ * but is never part of a longer number, and a word is never part of a longer word.
  */
-export function extractValuesFromSourceText(
-  sourceText: string,
-  sourcePath: string,
-  destPath: string,
-  extractKeys?: readonly string[],
-  extractPattern?: string,
-): ExtractReportResult {
-  const keys = (extractKeys ?? []).map((k) => k.trim()).filter(Boolean);
-  const entries: Array<{ key: string; value: string }> = [];
-
-  if (keys.length > 0) {
-    let parsedJson: unknown = undefined;
-    const trimmed = sourceText.trim();
-    if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-      try {
-        parsedJson = JSON.parse(trimmed);
-      } catch {
-        parsedJson = undefined;
-      }
-    }
-    for (const key of keys) {
-      const found =
-        (parsedJson !== undefined ? lookupJsonKey(parsedJson, key) : undefined) ??
-        lookupTextKey(sourceText, key);
-      if (found !== undefined && found.trim().length > 0) {
-        entries.push({ key, value: found.trim() });
-      }
-    }
-    if (entries.length === 0) {
-      return {
-        ok: false,
-        error: `Could not extract requested key(s) [${keys.join(", ")}] from "${sourcePath}"; refused to write a placeholder report.`,
-      };
-    }
-    const requiredSubstrings = entries.map((e) => e.value);
-    const lines = [
-      `# Report: ${destPath}`,
-      "",
-      `Source: ${sourcePath}`,
-      "",
-      ...entries.map((e) => `- ${e.key}: ${e.value}`),
-      "",
-    ];
-    return {
-      ok: true,
-      content: lines.join("\n"),
-      extractedEntries: entries,
-      requiredSubstrings,
-    };
-  }
-
-  if (extractPattern && extractPattern.trim().length > 0) {
-    const pat = extractPattern.trim();
-    const matchedLines = sourceText
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l.includes(pat));
-    if (matchedLines.length === 0) {
-      return {
-        ok: false,
-        error: `Pattern "${pat.slice(0, 80)}" not found in "${sourcePath}"; refused to write a placeholder report.`,
-      };
-    }
-    const sample = matchedLines.slice(0, 20);
-    return {
-      ok: true,
-      content: [`# Report: ${destPath}`, "", `Source: ${sourcePath}`, "", ...sample.map((l) => `- ${l}`), ""].join("\n"),
-      extractedEntries: sample.map((v, i) => ({ key: `match_${i + 1}`, value: v })),
-      requiredSubstrings: sample.slice(0, 5),
-    };
-  }
-
-  const nonEmptyLines = sourceText
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  if (nonEmptyLines.length === 0) {
-    return {
-      ok: false,
-      error: `Source file "${sourcePath}" is empty; refused to write a placeholder report.`,
-    };
-  }
-  const highlighted = nonEmptyLines.filter((l) =>
-    /\b(?:error|warn(?:ing)?|fail(?:ed|ure)?|critical|fatal|ok|pass(?:ed)?|exit|build|version|summary|result|total|count|status)\b/i.test(l),
-  );
-  const selected = (highlighted.length > 0 ? highlighted : nonEmptyLines).slice(0, 30);
-  const firstSelected = selected[0] ?? "";
-  return {
-    ok: true,
-    content: [
-      `# Report: ${destPath}`,
-      "",
-      `Source: ${sourcePath}`,
-      `Lines scanned: ${nonEmptyLines.length}`,
-      "",
-      ...selected.map((l) => `- ${l.slice(0, 300)}`),
-      "",
-    ].join("\n"),
-    extractedEntries: selected.map((v, i) => ({ key: `line_${i + 1}`, value: v.slice(0, 160) })),
-    requiredSubstrings: firstSelected ? [firstSelected.slice(0, 120)] : [],
-  };
+function wholeValue(find: string): RegExp {
+  const startsNumber = /^[+-]?\d/.test(find);
+  const before = startsNumber ? "(?<!\\d|\\.|[A-Za-z_](?<!\\bv))(?<!(?:^|[^\\w])-)" : /^\w/.test(find) ? "(?<!\\w)" : "";
+  const after = /^[+-]?\d+(?:\.\d+)?$/.test(find)
+    ? "(?!\\d)(?!\\.(?!0+(?![\\d.]))\\d)"
+    : /\d$/.test(find)
+      ? "(?!\\w|\\.\\d)"
+      : /\w$/.test(find)
+        ? "(?!\\w)"
+        : "";
+  return new RegExp(`${before}${escapeRegExp(find)}${after}`, "g");
 }
 
-export interface ClauseEditResult {
-  readonly edit?: SurgicalFileEdit;
-  readonly editIntentOnly?: { readonly targetPath?: string; readonly instruction: string };
-  readonly unspecifiedUpdate?: boolean;
-  readonly readSourceFirst?: string;
+interface Occurrence {
+  readonly start: number;
+  readonly end: number;
 }
 
-const CONTEXT_FILLER_WORDS = new Set([
-  "only", "the", "a", "an", "one", "value", "setting", "line", "version", "field",
-  "property", "parameter", "param", "key", "entry", "token", "text", "string", "number",
-  "flag", "in", "of", "on", "inside", "within", "for", "from", "to",
-]);
-
-const GENERATED_REPORT_NAME_RE =
-  /(?:^|\/)(?:mission-report|report|summary|notes?|changelog|audit-report|research-summary|ue-build-report|unity-audit-report|final-report)[^/]*\.(?:md|txt)$/i;
-
-/**
- * Applies a surgical file edit preserving every untouched line and line ending byte-for-byte.
- * Never fabricates or clobbers content when a target pattern, contextKey, or line is missing.
- */
-export function applySurgicalEditToText(
-  existing: string | null,
-  edit: SurgicalFileEdit,
-): { readonly ok: true; readonly nextContent: string; readonly changed: boolean } | { readonly ok: false; readonly error: string } {
-  if (edit.op === "write") {
-    return { ok: true, nextContent: edit.content, changed: existing !== edit.content };
+function occurrences(text: string, find: string, whole: boolean, from = 0, to = text.length): Occurrence[] {
+  const out: Occurrence[] = [];
+  if (whole) {
+    for (const m of text.slice(from, to).matchAll(wholeValue(find))) {
+      out.push({ start: from + m.index, end: from + m.index + m[0].length });
+    }
+    return out;
   }
+  for (let at = text.indexOf(find, from); at >= 0 && at + find.length <= to; at = text.indexOf(find, at + find.length)) {
+    out.push({ start: at, end: at + find.length });
+  }
+  return out;
+}
+
+function splice(text: string, spots: readonly Occurrence[], replacement: string): string {
+  let out = "";
+  let at = 0;
+  for (const spot of [...spots].sort((a, b) => a.start - b.start)) {
+    if (spot.start < at) continue;
+    out += text.slice(at, spot.start) + replacement;
+    at = spot.end;
+  }
+  return out + text.slice(at);
+}
+
+/** A value a setting would have, as opposed to a word in a sentence. */
+function looksLikeValue(text: string): boolean {
+  return /^(?:[+-]?\d|v\d)[\w.%:/-]*$/.test(text) || /^(?:true|false|on|off|yes|no|null|none|enabled|disabled)$/i.test(text);
+}
+
+class EditRefused extends Error {}
+
+function refuse(message: string): never {
+  throw new EditRefused(message);
+}
+
+/** One file's text with the lines an edit may touch. */
+class EditableLines {
+  readonly text: string;
+  readonly name: string;
+  readonly spans: readonly LineSpan[];
+  private readonly keep: readonly LineSpan[];
+  private readonly starts: readonly number[];
+
+  constructor(text: string, name: string, spans: readonly LineSpan[], keep: readonly LineSpan[]) {
+    this.text = text;
+    this.name = name;
+    this.spans = spans;
+    this.keep = keep;
+    this.starts = lineStartOffsets(text);
+    for (const [from, to] of spans) {
+      if (!Number.isInteger(from) || !Number.isInteger(to) || from < 1 || to < from) refuse(`Lines are counted from 1.`);
+      if (from > this.starts.length || to > this.starts.length) {
+        refuse(
+          `${describeSpans(spans)} is out of range for "${name}", which has ${this.starts.length} line${this.starts.length === 1 ? "" : "s"}; file left untouched.`.replace(/^l/, "L"),
+        );
+      }
+    }
+    if (spans.length > 0 && spans.every(([from, to]) => this.allKept(from, to))) {
+      refuse(`You asked me to change ${describeSpans(spans)} of "${name}" and also to leave it alone; file left untouched.`);
+    }
+  }
+
+  private allKept(from: number, to: number): boolean {
+    for (let line = from; line <= to; line += 1) if (!spansInclude(this.keep, line)) return false;
+    return true;
+  }
+
+  allowed(line: number): boolean {
+    return (this.spans.length === 0 || spansInclude(this.spans, line)) && !spansInclude(this.keep, line);
+  }
+
+  lineAt(offset: number): number {
+    return lineNumberAt(this.starts, offset);
+  }
+
+  inScope(spots: readonly Occurrence[]): Occurrence[] {
+    return spots.filter((s) => {
+      for (let line = this.lineAt(s.start); line <= this.lineAt(Math.max(s.start, s.end - 1)); line += 1) {
+        if (!this.allowed(line)) return false;
+      }
+      return true;
+    });
+  }
+
+  /** " on line 2 of", " in": where the edit looks. */
+  get where(): string {
+    return this.spans.length > 0 ? `on ${describeSpans(this.spans)} of "${this.name}"` : `in "${this.name}"`;
+  }
+
+  elsewhere(lines: readonly number[]): string {
+    const outside = [...new Set(lines)].filter((l) => !this.allowed(l));
+    if (outside.length === 0) return "";
+    const shown = mergeSpans(outside.slice(0, 5).map((l) => [l, l] as const));
+    return ` It is on ${describeSpans(shown)}${outside.length > 5 ? " and more" : ""}, which this edit leaves alone.`;
+  }
+}
+
+function settingLines(settings: readonly Setting[]): string {
+  return settings.slice(0, 6).map((s) => `${settingName(s)} (line ${s.line})`).join(", ");
+}
+
+/** Sets the value of one setting. Returns null when the file has no setting of that name. */
+function setValue(lines: EditableLines, key: string | undefined, value: string): string | null {
+  const { text, name } = lines;
+  const settings = readSettings(text, name);
+  const scoped = settings.filter((s) => lines.allowed(s.line));
+  const found = key === undefined ? scoped.filter((s) => s.kind === "value") : findSettings(scoped, key).found;
+  if (key === undefined && found.length === 0) refuse(`There is no single "name = value" ${lines.where}; file left untouched.`);
+  if (found.length === 0 && key !== undefined) {
+    // "Port 22" and "version 1.0.0 is out": a name with its value right behind it.
+    const words = key.trim().split(/[\s_-]+/).map(escapeRegExp).join("[ \\t_-]+");
+    const spaced = looksLikeValue(value)
+      ? [...text.matchAll(new RegExp(`(?<![\\w.-])${words}[ \\t]+(v?\\d[\\w.]*(?<!\\.))`, "gi"))].map((m) => ({
+          start: m.index + m[0].length - (m[1] ?? "").length,
+          end: m.index + m[0].length,
+        }))
+      : [];
+    const spots = lines.inScope(spaced);
+    if (spots.length > 1) {
+      refuse(`"${key}" stands on ${describeSpans(mergeSpans(spots.map((s) => [lines.lineAt(s.start), lines.lineAt(s.start)] as const)))} of "${name}"; say which line you mean.`);
+    }
+    return spots.length === 1 ? splice(text, spots, value) : null;
+  }
+  if (found.length > 1) {
+    refuse(`There are several ${key === undefined ? "values" : `"${key}" settings`} ${lines.where}: ${settingLines(found)}. Say which one, by its line or its section; file left untouched.`);
+  }
+  const setting = found[0];
+  if (!setting) return null;
+  if (setting.kind !== "value") {
+    refuse(`"${settingName(setting)}" on line ${setting.line} of "${name}" holds more than one value, so I can't set it to a single one; file left untouched.`);
+  }
+  const written = writeSettingValue(setting, value, settingsFormat(name));
+  if (!written.ok) return refuse(`${written.error} File left untouched.`);
+  // "key:" without a value yet: YAML needs the space.
+  return splice(text, [setting], text[setting.start - 1] === ":" && settingsFormat(name) === "yaml" ? ` ${written.text}` : written.text);
+}
+
+/** "from 30 to 60", where the words before may name the setting that holds the 30. */
+function replaceWhole(lines: EditableLines, find: string, replacement: string, contextKey: string | undefined): string {
+  const { text, name } = lines;
+  const settings = readSettings(text, name).filter((s) => s.kind !== "group");
+  const within = (s: Setting): Occurrence[] => occurrences(text, find, true, s.start, s.end);
+  const key = contextKey === undefined ? undefined : plainKey(contextKey);
+  if (key !== undefined && contextKey !== undefined) {
+    const named = settings.filter((s) => plainKey(s.path[s.path.length - 1] ?? "") === key || findSettings([s], contextKey).found.length > 0);
+    const scoped = named.filter((s) => lines.allowed(s.line));
+    if (scoped.length > 0) {
+      const spots = scoped.flatMap(within);
+      if (spots.length > 0) return splice(text, spots, replacement);
+      const now = scoped.filter((s) => s.kind === "value").slice(0, 3).map((s) => `${quoted(s.value)} on line ${s.line}`).join(", ");
+      refuse(`"${contextKey}" is ${now || "something else"} in "${name}", not ${quoted(find)}; file left untouched.`);
+    }
+    const word = new RegExp(`(?<!\\w)${escapeRegExp(contextKey)}(?!\\w)`, "i");
+    const mentioned = splitRawLines(text).flatMap((line, i) => (word.test(line) ? [i + 1] : []));
+    const spots = lines.inScope(occurrences(text, find, true)).filter((s) => mentioned.includes(lines.lineAt(s.start)));
+    if (spots.length > 0) return splice(text, spots, replacement);
+    if (mentioned.length > 0) {
+      refuse(`${quoted(find)} was not found next to "${contextKey}" ${lines.where}; file left untouched.`);
+    }
+  }
+  const hits = occurrences(text, find, true);
+  // A comment such as "; was 80" behind the value stays as it is.
+  const spots = lines.inScope(hits).filter((spot) => {
+    const line = lines.lineAt(spot.start);
+    const holders = settings.filter((s) => s.line === line && within(s).length > 0);
+    return holders.length === 0 || holders.some((s) => spot.start >= s.start && spot.end <= s.end);
+  });
+  if (spots.length === 0) {
+    const inWords = occurrences(text, find, false).some((s) => lines.allowed(lines.lineAt(s.start)));
+    refuse(
+      `Text ${quoted(find)} was not found ${lines.where}${inWords ? " as a value of its own, only inside something longer" : ""}; file left untouched.${lines.elsewhere(hits.map((s) => lines.lineAt(s.start)))}`,
+    );
+  }
+  if (contextKey !== undefined && spots.length > 1) {
+    refuse(`"${contextKey}" is not in "${name}", and ${quoted(find)} is there ${spots.length} times; say which line you mean. File left untouched.`);
+  }
+  return splice(text, spots, replacement);
+}
+
+function replaceLiteral(lines: EditableLines, find: string, replacement: string, contextKey: string | undefined): string {
+  const { text } = lines;
+  const hits = occurrences(text, find, false);
+  const raw = contextKey ? splitRawLines(text) : [];
+  const spots = lines.inScope(hits).filter((s) => !contextKey || (raw[lines.lineAt(s.start) - 1] ?? "").includes(contextKey));
+  if (spots.length === 0) {
+    refuse(
+      `Text ${quoted(find)}${contextKey ? ` next to ${quoted(contextKey)}` : ""} was not found ${lines.where}; file left untouched.${lines.elsewhere(hits.map((s) => lines.lineAt(s.start)))}`,
+    );
+  }
+  return splice(text, spots, replacement);
+}
+
+/** "Change X to Y": X is a setting's name in a settings file, or with a new value; else it is text. */
+function changeTo(lines: EditableLines, find: string, replacement: string, contextKey: string | undefined): string {
+  const format = settingsFormat(lines.name);
+  const isTitle = /^title$/i.test(find) && /\.md$/i.test(lines.name);
+  const nameFirst = (format !== "text" && format !== "code") || isTitle || looksLikeValue(replacement);
+  const number = /^[+-]?\d/.test(find);
+  const literal = lines.inScope(occurrences(lines.text, find, number)).length > 0;
+  if (!nameFirst && literal) return replaceLiteral(lines, find, replacement, contextKey);
+  const set = setValue(lines, find, replacement);
+  if (set !== null) return set;
+  return number ? replaceWhole(lines, find, replacement, contextKey) : replaceLiteral(lines, find, replacement, contextKey);
+}
+
+function applyEdit(existing: string | null, edit: SurgicalFileEdit): string {
+  const name = edit.relativePath;
+  if (edit.op === "write") return edit.content;
   if (edit.op === "extract_report") {
-    return {
-      ok: false,
-      error: `Report extraction for "${edit.relativePath}" requires reading source/execution context before writing.`,
-    };
+    return refuse(`The report "${name}" needs its source to be read first.`);
+  }
+  if (edit.op === "append") {
+    if (existing === null || existing.length === 0) return /[\r\n]$/.test(edit.content) ? edit.content : `${edit.content}\n`;
+    const lines = splitRawLines(existing);
+    const eol = lineEnding(lines[0] ?? "") || "\n";
+    const added = /[\r\n]$/.test(edit.content) ? edit.content : `${edit.content}${eol}`;
+    return `${existing}${lineEnding(lines[lines.length - 1] ?? "") ? "" : eol}${added}`;
+  }
+  if (existing === null) return refuse(`"${name}" does not exist, so there is nothing in it to change.`);
+  const lines = new EditableLines(existing, name, editLineSpans(edit), edit.keepLines ?? []);
+  if (edit.op === "set_value") {
+    const next = setValue(lines, edit.key, edit.value);
+    if (next !== null) return next;
+    const other = readSettings(existing, name);
+    const outside = findSettings(other, edit.key ?? "").found.map((s) => s.line);
+    const hint = outside.length > 0 ? "" : ` To change text, write: Replace "old text" with "new text" in ${name}.`;
+    return refuse(`I found no setting called "${edit.key ?? ""}" ${lines.where}; file left untouched.${lines.elsewhere(outside)}${hint}`);
   }
   if (edit.op === "replace_text") {
-    if (existing === null) {
-      return { ok: false, error: `Cannot replace text in missing file "${edit.relativePath}".` };
+    if (!edit.find) return refuse(`Refused an empty text to look for in "${name}".`);
+    if (edit.orSetting) return changeTo(lines, edit.find, edit.replace, edit.contextKey);
+    return edit.whole
+      ? replaceWhole(lines, edit.find, edit.replace, edit.contextKey)
+      : replaceLiteral(lines, edit.find, edit.replace, edit.contextKey);
+  }
+  const raw = splitRawLines(existing);
+  const line = raw[edit.lineNumber - 1] ?? "";
+  const body = stripEol(line);
+  if (edit.expectedOld !== undefined && body !== edit.expectedOld) return replaceWhole(lines, edit.expectedOld, edit.content, undefined);
+  raw[edit.lineNumber - 1] = `${edit.content}${lineEnding(line)}`;
+  return raw.join("");
+}
+
+/** The first line `keep` names whose text would not survive, 0 when all do. */
+export function firstBrokenLine(before: string | null, after: string, keep: readonly LineSpan[]): number {
+  if (keep.length === 0 || before === null) return 0;
+  const was = splitRawLines(before);
+  const will = splitRawLines(after);
+  for (const [from, to] of keep) {
+    for (let line = from; line <= Math.min(to, was.length); line += 1) {
+      if (stripEol(was[line - 1] ?? "") !== stripEol(will[line - 1] ?? "")) return line;
     }
-    if (!edit.find) {
-      return { ok: false, error: `Refused empty find pattern for replace_text on "${edit.relativePath}".` };
-    }
-    if (edit.lineNumber !== undefined || edit.lineRange !== undefined) {
-      const tokens = splitRawLines(existing);
-      const startLine = edit.lineRange ? edit.lineRange[0] : (edit.lineNumber ?? 1);
-      const endLine = edit.lineRange ? edit.lineRange[1] : (edit.lineNumber ?? startLine);
-      if (
-        !Number.isInteger(startLine) ||
-        !Number.isInteger(endLine) ||
-        startLine < 1 ||
-        endLine < startLine ||
-        startLine > tokens.length ||
-        (edit.lineNumber !== undefined && edit.lineNumber > tokens.length)
-      ) {
-        const rangeLabel = edit.lineRange ? `lines ${startLine}-${endLine}` : `line ${startLine}`;
-        return {
-          ok: false,
-          error: `Requested ${rangeLabel} out of range for "${edit.relativePath}" (${tokens.length} line(s)); file left untouched.`,
-        };
-      }
-      const clampedEnd = Math.min(endLine, tokens.length);
-      let matchedAny = false;
-      const nextTokens = tokens.map((rawLine, idx) => {
-        const lineNo = idx + 1;
-        if (lineNo < startLine || lineNo > clampedEnd) return rawLine;
-        if (matchedAny && !edit.all) return rawLine;
-        if (edit.contextKey && edit.contextKey.trim().length > 0 && !rawLine.includes(edit.contextKey)) {
-          return rawLine;
-        }
-        if (rawLine.includes(edit.find)) {
-          matchedAny = true;
-          return edit.all
-            ? rawLine.split(edit.find).join(edit.replace)
-            : rawLine.replace(edit.find, () => edit.replace);
-        }
-        return rawLine;
-      });
-      if (!matchedAny) {
-        const rangeLabel = edit.lineRange ? `lines ${startLine}-${endLine}` : `line ${startLine}`;
-        return {
-          ok: false,
-          error: `Target text "${edit.find.slice(0, 80)}" not found on ${rangeLabel} of "${edit.relativePath}"; file left untouched.`,
-        };
-      }
-      const nextContent = nextTokens.join("");
-      return { ok: true, nextContent, changed: nextContent !== existing };
-    }
-    if (edit.contextKey && edit.contextKey.trim().length > 0) {
-      const ctxKey = edit.contextKey;
-      const tokens = existing.match(/[^\r\n]*\r?\n|[^\r\n]+/g) ?? [];
-      let matchedAny = false;
-      const nextTokens = tokens.map((rawLine) => {
-        if (matchedAny && !edit.all) return rawLine;
-        if (rawLine.includes(ctxKey) && rawLine.includes(edit.find)) {
-          matchedAny = true;
-          return edit.all
-            ? rawLine.split(edit.find).join(edit.replace)
-            : rawLine.replace(edit.find, () => edit.replace);
-        }
-        return rawLine;
-      });
-      if (!matchedAny) {
-        return {
-          ok: false,
-          error: `Target text "${edit.find.slice(0, 80)}" near "${ctxKey.slice(0, 80)}" not found in "${edit.relativePath}"; file left untouched.`,
-        };
-      }
-      const nextContent = nextTokens.join("");
-      return { ok: true, nextContent, changed: nextContent !== existing };
-    }
-    if (!existing.includes(edit.find)) {
-      return {
-        ok: false,
-        error: `Target text "${edit.find.slice(0, 80)}" not found in "${edit.relativePath}"; file left untouched.`,
-      };
-    }
-    const nextContent = edit.all
-      ? existing.split(edit.find).join(edit.replace)
-      : existing.replace(edit.find, () => edit.replace);
+  }
+  return 0;
+}
+
+/** Applies one edit to a file's text (null when the file does not exist). */
+export function applySurgicalEditToText(existing: string | null, edit: SurgicalFileEdit): AppliedEdit {
+  try {
+    const nextContent = applyEdit(existing, edit);
+    const broken = "keepLines" in edit ? firstBrokenLine(existing, nextContent, edit.keepLines ?? []) : 0;
+    if (broken > 0) refuse(`This would change line ${broken} of "${edit.relativePath}", which you asked me to leave alone; file left untouched.`);
     return { ok: true, nextContent, changed: nextContent !== existing };
+  } catch (err) {
+    if (err instanceof EditRefused) return { ok: false, error: err.message };
+    throw err;
   }
-  if (edit.op === "replace_line") {
-    if (existing === null) {
-      return { ok: false, error: `Cannot replace line ${edit.lineNumber} in missing file "${edit.relativePath}".` };
-    }
-    if (!Number.isInteger(edit.lineNumber) || edit.lineNumber < 1) {
-      return { ok: false, error: `Invalid line number ${String(edit.lineNumber)} for "${edit.relativePath}".` };
-    }
-    const tokens = existing.match(/[^\r\n]*\r?\n|[^\r\n]+/g) ?? [];
-    if (edit.lineNumber > tokens.length) {
-      return {
-        ok: false,
-        error: `Line ${edit.lineNumber} out of range for "${edit.relativePath}" (${tokens.length} line(s)); file left untouched.`,
-      };
-    }
-    const rawLine = tokens[edit.lineNumber - 1] ?? "";
-    const eol = rawLine.endsWith("\r\n") ? "\r\n" : rawLine.endsWith("\n") ? "\n" : "";
-    const body = rawLine.slice(0, rawLine.length - eol.length);
-    let nextBody = edit.content;
-    if (edit.expectedOld !== undefined) {
-      if (body === edit.expectedOld) {
-        nextBody = edit.content;
-      } else if (body.includes(edit.expectedOld)) {
-        nextBody = body.replace(edit.expectedOld, () => edit.content);
-      } else {
-        return {
-          ok: false,
-          error: `Line ${edit.lineNumber} of "${edit.relativePath}" did not contain expected "${edit.expectedOld.slice(0, 80)}"; file left untouched.`,
-        };
-      }
-    }
-    tokens[edit.lineNumber - 1] = `${nextBody}${eol}`;
-    const nextContent = tokens.join("");
-    return { ok: true, nextContent, changed: nextContent !== existing };
-  }
-  // edit.op === "append"
-  if (existing === null || existing.length === 0) {
-    const nextContent = edit.content.endsWith("\n") || edit.content.endsWith("\r\n")
-      ? edit.content
-      : `${edit.content}\n`;
-    return { ok: true, nextContent, changed: true };
-  }
-  const eol = existing.includes("\r\n") ? "\r\n" : "\n";
-  const prefix = existing.endsWith("\n") ? existing : `${existing}${eol}`;
-  const suffix = edit.content.endsWith("\n") || edit.content.endsWith("\r\n")
-    ? edit.content
-    : `${edit.content}${eol}`;
-  return { ok: true, nextContent: `${prefix}${suffix}`, changed: true };
-}
-
-function extractContextKeyBeforeFrom(clause: string, find: string): string | undefined {
-  const m = /\b(?:change|changing|update|updating|set|setting|modify|modifying|edit|editing)\s+(.+?)\s+from\b/i.exec(clause);
-  if (!m?.[1]) return undefined;
-  const rawTokens = m[1]
-    .replace(new RegExp(`(^|[\\s"'\`(])${FILE_PATH_TOKEN_SOURCE}(?=$|[\\s"'\`),;:!?]|\\.(?=$|[\\s"'\`),;:!?]))`, "gi"), "$1 ")
-    .split(/\s+/)
-    // Anchored negative lookbehind guarantees linear time (tests/hostTrailingDotsLinear.test.ts).
-    .map((t) => stripWrappingQuotes(t.replace(/(?<![.,;:!?])[,;:]+$/, "").trim()))
-    .filter(Boolean);
-  const meaningful = rawTokens.filter((tok) => {
-    const lower = tok.toLowerCase();
-    return tok.length >= 2 && !CONTEXT_FILLER_WORDS.has(lower) && !tok.includes("=");
-  });
-  const candidate = meaningful[meaningful.length - 1];
-  if (!candidate) return undefined;
-  if (find.includes(candidate)) return undefined;
-  if (/^[a-zA-Z0-9_.:-]+$/.test(candidate)) return candidate;
-  return undefined;
-}
-
-const REPORT_KEY_STOPWORDS = new Set([
-  "the", "a", "an", "value", "values", "extracted", "actual", "exact", "latest", "current",
-  "content", "contents", "field", "fields", "key", "keys", "entry", "entries", "data",
-  "info", "information", "detail", "details", "result", "results", "output", "text",
-  "line", "lines", "file", "log", "logs", "report", "summary", "note", "notes",
-  "from", "into", "to", "of", "for", "about", "with", "containing", "including",
-  "extract", "pull", "read", "copy", "put", "write", "create", "generate", "save",
-  "and", "or", "in", "on", "at", "that", "this", "its", "their", "matching",
-]);
-
-function extractExplicitLineScope(clause: string): {
-  readonly lineNumber?: number;
-  readonly lineRange?: readonly [number, number];
-} {
-  const rangeMatch = /\blines\s+(\d+)\s*(?:-|–|—|to|through)\s*(\d+)\b/i.exec(clause);
-  if (rangeMatch?.[1] && rangeMatch[2]) {
-    const a = Number.parseInt(rangeMatch[1], 10);
-    const b = Number.parseInt(rangeMatch[2], 10);
-    if (Number.isInteger(a) && Number.isInteger(b) && a >= 1 && b >= 1) {
-      return { lineRange: a <= b ? [a, b] : [b, a] };
-    }
-  }
-  const singleMatch = /\bline\s+(\d+)\b/i.exec(clause);
-  if (singleMatch?.[1]) {
-    const n = Number.parseInt(singleMatch[1], 10);
-    if (Number.isInteger(n) && n >= 1) {
-      return { lineNumber: n };
-    }
-  }
-  return {};
-}
-
-function extractReportKeysFromClause(
-  clause: string,
-  sourceFileRaw: string | null,
-  destFile: string | null,
-): string[] {
-  const excludedLower = new Set<string>();
-  if (sourceFileRaw) {
-    excludedLower.add(sourceFileRaw.toLowerCase());
-    excludedLower.add((sourceFileRaw.split("/").pop() ?? "").toLowerCase());
-  }
-  if (destFile) {
-    excludedLower.add(destFile.toLowerCase());
-    excludedLower.add((destFile.split("/").pop() ?? "").toLowerCase());
-  }
-  const patterns: readonly RegExp[] = [
-    /\bextract(?:ing)?\s+(.+?)\s+from\b/i,
-    /\b(?:containing|including|with)\s+(?:the\s+)?(?:value(?:s)?\s+of\s+)?(.+?)\s+from\b/i,
-  ];
-  const found: string[] = [];
-  for (const re of patterns) {
-    const m = re.exec(clause);
-    if (!m?.[1]) continue;
-    const rawSegment = m[1].trim();
-    const quoted = [...rawSegment.matchAll(/["'`]([A-Za-z0-9_.-]{1,64})["'`]/g)].map((q) => q[1] ?? "");
-    const parts = quoted.length > 0 ? quoted : rawSegment.split(/\s*(?:,|\band\b|&)\s*/i);
-    for (const part of parts) {
-      const cleanedTokens = part
-        .trim()
-        .split(/\s+/)
-        .map((t) => stripWrappingQuotes(t.replace(/(?<![,;:])[,;:]+$/, "").trim()))
-        .filter((t) => {
-          if (!t || !/^[A-Za-z0-9_.-]{2,64}$/.test(t)) return false;
-          const low = t.toLowerCase();
-          return !REPORT_KEY_STOPWORDS.has(low) && !excludedLower.has(low);
-        });
-      for (const tok of cleanedTokens) {
-        if (!found.includes(tok)) found.push(tok);
-      }
-    }
-    if (found.length > 0) break;
-  }
-  return found.slice(0, 8);
-}
-
-export function parseSurgicalEditFromClause(
-  clause: string,
-  goalSnippet: string,
-  workspaceRoot: string | undefined,
-  lastMentionedFiles: readonly string[],
-): ClauseEditResult | null {
-  const filesInClause = extractMentionedFiles(clause);
-  const resolvedFile =
-    filesInClause[0] ?? (PRONOUN_FILE_REF_RE.test(clause) ? lastMentionedFiles[0] : undefined);
-  const lineScope = extractExplicitLineScope(clause);
-  const hasLineScope = lineScope.lineNumber !== undefined || lineScope.lineRange !== undefined;
-
-  // 1. Line N explicit update: "Update demo.txt line 2 from X to Y"
-  const lineFromToRe = new RegExp(
-    `(?:(?:${FILE_PATH_TOKEN_SOURCE})\\s+)?line\\s+(\\d+)(?:\\s+(?:in|of)\\s+(?:${FILE_PATH_TOKEN_SOURCE}))?\\s+from\\s+["'\`]?([^"'\`\\n]+?)["'\`]?\\s+to\\s+["'\`]?([^"'\`\\n]+?)["'\`]?(?=\\s+(?:in|of)\\s+${FILE_PATH_TOKEN_SOURCE}|\\s+(?:and|while|without|preserving|preserve|leaving)\\b|$)`,
-    "i",
-  );
-  const lineFromTo = lineFromToRe.exec(clause);
-  if (lineFromTo && resolvedFile) {
-    const lineNumber = Number.parseInt(lineFromTo[1] ?? "", 10);
-    const expectedOld = stripWrappingQuotes(lineFromTo[2] ?? "");
-    const content = stripWrappingQuotes(lineFromTo[3] ?? "");
-    if (Number.isInteger(lineNumber) && lineNumber >= 1 && expectedOld && content) {
-      return {
-        edit: { op: "replace_line", relativePath: resolvedFile, lineNumber, expectedOld, content },
-      };
-    }
-  }
-
-  // 1b. Line-scoped replace/swap/substitute: "Replace foo with bar on line 2 of demo.txt"
-  //     or "On line 2 of demo.txt, replace foo with bar"
-  if (hasLineScope && resolvedFile) {
-    const scopedReplaceRe =
-      /\b(?:replace|replacing|swap|swapping|substitute|substituting)\s+(?:(?:the\s+)?(?:token|text|string|value|word)\s+)?(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s"'\n]+))\s+with\s+(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s"'\n]+))/i;
-    const scopedReplace = scopedReplaceRe.exec(clause);
-    if (scopedReplace) {
-      const find =
-        scopedReplace[1] ?? scopedReplace[2] ?? scopedReplace[3] ?? scopedReplace[4] ?? "";
-      const replace =
-        scopedReplace[5] ?? scopedReplace[6] ?? scopedReplace[7] ?? scopedReplace[8] ?? "";
-      if (find && find.toLowerCase() !== "line" && replace !== undefined) {
-        return {
-          edit: {
-            op: "replace_text",
-            relativePath: resolvedFile,
-            find,
-            replace,
-            ...lineScope,
-          },
-        };
-      }
-    }
-    // 1c. Line-scoped "change/update/modify/set <old> to <new> on line 2 of demo.txt"
-    const scopedChangeToRe =
-      /\b(?:change|changing|update|updating|modify|modifying|set|setting)\s+(?:(?:the\s+)?(?:token|text|string|value|word)\s+)?(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s"'\n]+))\s+to\s+(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s"'\n]+))/i;
-    const scopedChangeTo = scopedChangeToRe.exec(clause);
-    if (scopedChangeTo) {
-      const find =
-        scopedChangeTo[1] ?? scopedChangeTo[2] ?? scopedChangeTo[3] ?? scopedChangeTo[4] ?? "";
-      const replace =
-        scopedChangeTo[5] ?? scopedChangeTo[6] ?? scopedChangeTo[7] ?? scopedChangeTo[8] ?? "";
-      if (find && find.toLowerCase() !== "line" && replace) {
-        return {
-          edit: {
-            op: "replace_text",
-            relativePath: resolvedFile,
-            find,
-            replace,
-            ...lineScope,
-          },
-        };
-      }
-    }
-  }
-
-  // 2. "Set/Change/Update line N in <file> to <content>"
-  const lineToRe = new RegExp(
-    `\\b(?:set|setting|change|changing|update|updating|replace|replacing)\\s+line\\s+(\\d+)(?:\\s+(?:in|of)\\s+["'\`]?(${FILE_PATH_TOKEN_SOURCE})["'\`]?)?\\s+(?:to|with)\\s+["'\`]?([^"'\`\\n]+?)["'\`]?(?=\\s+(?:in|of)\\s+${FILE_PATH_TOKEN_SOURCE}|\\s+(?:and|while|without|preserving|preserve|leaving)\\b|$)`,
-    "i",
-  );
-  const lineTo = lineToRe.exec(clause);
-  if (lineTo && (lineTo[2] || resolvedFile)) {
-    const lineNumber = Number.parseInt(lineTo[1] ?? "", 10);
-    const rel = sanitizeRelativeWorkspacePath(lineTo[2] ?? resolvedFile ?? "");
-    const content = stripWrappingQuotes(lineTo[3] ?? "");
-    if (rel && Number.isInteger(lineNumber) && lineNumber >= 1 && content) {
-      return { edit: { op: "replace_line", relativePath: rel, lineNumber, content } };
-    }
-  }
-
-  // 3. Parenthesized or colon arrow mapping: "(MODE=staging -> MODE=verified)"
-  const arrowRe = /\(\s*([^()\n]+?)\s*(?:->|→)\s*([^()\n]+?)\s*\)|:\s*([^\s"'`\n]+(?:=[^\s"'`\n]*)?)\s*(?:->|→)\s*([^\s"'`\n]+(?:=[^\s"'`\n]*)?)/;
-  const arrow = arrowRe.exec(clause);
-  if (arrow && resolvedFile && /\b(?:change|changing|replace|replacing|update|updating|edit|editing|modify|modifying|set|setting|swap|swapping|patch|patching)\b/i.test(clause)) {
-    const find = stripWrappingQuotes((arrow[1] ?? arrow[3] ?? "").trim());
-    const replace = stripWrappingQuotes((arrow[2] ?? arrow[4] ?? "").trim());
-    if (find && replace) {
-      return { edit: { op: "replace_text", relativePath: resolvedFile, find, replace, ...lineScope } };
-    }
-  }
-
-  // 4. "Replace [token|text] <old> with <new> [in <file>]"
-  const replaceWithRe =
-    /\b(?:replace|replacing|swap|swapping|substitute|substituting)\s+(?:(?:the\s+)?(?:token|text|string|value|word|line)\s+)?(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s"'\n]+))\s+with\s+(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s"'\n]+))/i;
-  const replaceWith = replaceWithRe.exec(clause);
-  if (replaceWith && resolvedFile) {
-    const find = replaceWith[1] ?? replaceWith[2] ?? replaceWith[3] ?? replaceWith[4] ?? "";
-    const replace = replaceWith[5] ?? replaceWith[6] ?? replaceWith[7] ?? replaceWith[8] ?? "";
-    if (find && replace !== undefined) {
-      return { edit: { op: "replace_text", relativePath: resolvedFile, find, replace, ...lineScope } };
-    }
-  }
-
-  // 5a. Spaced or tight key=value replacement: "Change moveSpeed = 5f to moveSpeed = 8f in ..."
-  const kvSpacedToRe =
-    /\b(?:change|changing|update|updating|set|setting|modify|modifying)\s+(?:only\s+)?([a-zA-Z0-9_.-]+\s*=\s*[^\s"'`\n,;]+)\s+to\s+([a-zA-Z0-9_.-]+\s*=\s*[^\s"'`\n,;]+)/i;
-  const kvSpaced = kvSpacedToRe.exec(clause);
-  if (kvSpaced && resolvedFile) {
-    const find = (kvSpaced[1] ?? "").trim();
-    const replace = (kvSpaced[2] ?? "").trim();
-    if (find && replace) {
-      return { edit: { op: "replace_text", relativePath: resolvedFile, find, replace, ...lineScope } };
-    }
-  }
-
-  // 5b. Contextual "Change/Update <key> from <old> to <new> in <file>"
-  const fromToRe =
-    /\bfrom\s+(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s"'\n]+))\s+to\s+(?:"([^"\n]+)"|'([^'\n]+)'|`([^`\n]+)`|([^\s"'\n]+))/i;
-  const fromTo = fromToRe.exec(clause);
-  if (fromTo && resolvedFile && /\b(?:change|changing|update|updating|edit|editing|modify|modifying|replace|replacing|set|setting|patch|patching)\b/i.test(clause)) {
-    const find = fromTo[1] ?? fromTo[2] ?? fromTo[3] ?? fromTo[4] ?? "";
-    const replace = fromTo[5] ?? fromTo[6] ?? fromTo[7] ?? fromTo[8] ?? "";
-    if (find && replace) {
-      const contextKey = extractContextKeyBeforeFrom(clause, find);
-      return {
-        edit: {
-          op: "replace_text",
-          relativePath: resolvedFile,
-          find,
-          replace,
-          ...(contextKey ? { contextKey } : {}),
-          ...lineScope,
-        },
-      };
-    }
-  }
-
-  // 6. "Append [one line] [<content>] to <file>" / "Add line <content> to <file>"
-  if (/\b(?:append|appending|add\s+(?:a|one)\s+line)\b/i.test(clause) && resolvedFile) {
-    const quotedContent = /["'`]([^"'`\n]{1,400})["'`]/.exec(clause)?.[1];
-    const colonContent = /:\s*([^\n]{1,400})$/.exec(clause)?.[1]?.trim();
-    const content = quotedContent ?? colonContent ?? `Appended entry: ${goalSnippet}`;
-    return { edit: { op: "append", relativePath: resolvedFile, content } };
-  }
-
-  // 7. Explicit full-file write/create/save/generate/produce/output/record/document/export (clobber-safe!)
-  if (/\b(?:write|writing|create|creating|save|saving|generate|generating|produce|output|record|document|export)\b/i.test(clause)) {
-    const explicitContentMatch =
-      /\b(?:with(?:\s+content|\s+text)?|containing|saying)\s+["']([^"'\n]{1,400})["']/i.exec(clause);
-    const explicitContent = explicitContentMatch?.[1]?.trim();
-
-    const destMatch =
-      new RegExp(`\\b(?:to|into|as)\\s+["'\`]?(${FILE_PATH_TOKEN_SOURCE})["'\`]?`, "i").exec(clause) ??
-      new RegExp(
-        `\\b(?:write|writing|create|creating|save|saving|generate|generating|produce|output|export)\\s+(?:a\\s+|an\\s+|the\\s+)?(?:(?:report|summary|file|notes?|changelog|manifest|log)\\s+)?(?:to\\s+|into\\s+|as\\s+)?["'\`]?(${FILE_PATH_TOKEN_SOURCE})["'\`]?`,
-        "i",
-      ).exec(clause);
-    const sourceMatch = new RegExp(`\\b(?:of|from|about|for)\\s+["'\`]?(${FILE_PATH_TOKEN_SOURCE})["'\`]?`, "i").exec(clause);
-    const destFileRaw = destMatch?.[1] ? sanitizeRelativeWorkspacePath(destMatch[1]) : null;
-    const sourceFileRaw = sourceMatch?.[1] ? sanitizeRelativeWorkspacePath(sourceMatch[1]) : null;
-    const isDocumentVerb = /\bdocument\b/i.test(clause) && !/\b(?:write|create|save|generate|produce|output|export)\b/i.test(clause);
-
-    // "Document Assets/Scripts/PlayerController.cs" must NEVER overwrite the code file!
-    if (isDocumentVerb && !explicitContent && (!destFileRaw || destFileRaw === sourceFileRaw)) {
-      return {
-        editIntentOnly: {
-          ...(resolvedFile ? { targetPath: resolvedFile } : {}),
-          instruction: clause.slice(0, 200),
-        },
-      };
-    }
-
-    // "Generate a report from Saved/Logs/MyGame.log" / "Write a summary of demo.txt"
-    // Source file is READ and extracted into mission-report.md — NEVER clobber the source file
-    // and NEVER synthesize placeholder Objective boilerplate!
-    if (
-      sourceFileRaw &&
-      (!destFileRaw || destFileRaw.toLowerCase() === sourceFileRaw.toLowerCase()) &&
-      /\b(?:report|summary|note|changelog|document|analysis|diagnosis|log)\b/i.test(clause)
-    ) {
-      const extractKeys = extractReportKeysFromClause(clause, sourceFileRaw, "mission-report.md");
-      return {
-        readSourceFirst: sourceFileRaw,
-        edit: explicitContent
-          ? { op: "write", relativePath: "mission-report.md", content: explicitContent }
-          : {
-              op: "extract_report",
-              relativePath: "mission-report.md",
-              sourcePath: sourceFileRaw,
-              ...(extractKeys.length > 0 ? { extractKeys } : {}),
-              instruction: clause.slice(0, 400),
-            },
-      };
-    }
-
-    const destFile = destFileRaw ?? (sourceFileRaw ? null : resolvedFile ?? null);
-    if (destFile) {
-      // Never synthesize text writes into binary 3D/media/engine assets.
-      if (BINARY_NON_TEXT_EXT_RE.test(destFile)) {
-        return {
-          editIntentOnly: {
-            targetPath: destFile,
-            instruction: clause.slice(0, 200),
-          },
-        };
-      }
-      // Never silently overwrite an existing non-report code/config file with generated output.
-      if (
-        !explicitContent &&
-        workspaceRoot &&
-        existsSync(join(workspaceRoot, destFile)) &&
-        !GENERATED_REPORT_NAME_RE.test(destFile)
-      ) {
-        return {
-          unspecifiedUpdate: true,
-          editIntentOnly: {
-            targetPath: destFile,
-            instruction: clause.slice(0, 200),
-          },
-        };
-      }
-      if (explicitContent !== undefined) {
-        return {
-          ...(sourceFileRaw && sourceFileRaw.toLowerCase() !== destFile.toLowerCase()
-            ? { readSourceFirst: sourceFileRaw }
-            : {}),
-          edit: { op: "write", relativePath: destFile, content: explicitContent },
-        };
-      }
-      if (sourceFileRaw && sourceFileRaw.toLowerCase() !== destFile.toLowerCase()) {
-        const extractKeys = extractReportKeysFromClause(clause, sourceFileRaw, destFile);
-        return {
-          readSourceFirst: sourceFileRaw,
-          edit: {
-            op: "extract_report",
-            relativePath: destFile,
-            sourcePath: sourceFileRaw,
-            ...(extractKeys.length > 0 ? { extractKeys } : {}),
-            instruction: clause.slice(0, 400),
-          },
-        };
-      }
-      if (GENERATED_REPORT_NAME_RE.test(destFile)) {
-        return {
-          edit: {
-            op: "extract_report",
-            relativePath: destFile,
-            instruction: clause.slice(0, 400),
-          },
-        };
-      }
-      return {
-        unspecifiedUpdate: true,
-        editIntentOnly: {
-          targetPath: destFile,
-          instruction: clause.slice(0, 200),
-        },
-      };
-    }
-    if (/\b(?:report|summary|note|changelog|document|log)\b/i.test(clause)) {
-      const defaultReport = "mission-report.md";
-      const extractKeys = extractReportKeysFromClause(clause, sourceFileRaw, defaultReport);
-      return {
-        ...(sourceFileRaw ? { readSourceFirst: sourceFileRaw } : {}),
-        edit: explicitContent
-          ? { op: "write", relativePath: defaultReport, content: explicitContent }
-          : {
-              op: "extract_report",
-              relativePath: defaultReport,
-              ...(sourceFileRaw ? { sourcePath: sourceFileRaw } : {}),
-              ...(extractKeys.length > 0 ? { extractKeys } : {}),
-              instruction: clause.slice(0, 400),
-            },
-      };
-    }
-    return null;
-  }
-
-  // 8. "Update <file>" with no find/replace and no explicit content -> NEVER synthesize fake overwrite/append!
-  if (/\b(?:update|updating)\b/i.test(clause) && resolvedFile) {
-    const explicitContent =
-      /\b(?:with(?:\s+content|\s+text)?|containing|saying)\s+["']([^"'\n]{1,400})["']/i.exec(clause)?.[1]?.trim();
-    if (explicitContent) {
-      if (BINARY_NON_TEXT_EXT_RE.test(resolvedFile)) {
-        return {
-          editIntentOnly: { targetPath: resolvedFile, instruction: clause.slice(0, 200) },
-        };
-      }
-      return { edit: { op: "write", relativePath: resolvedFile, content: explicitContent } };
-    }
-    return {
-      unspecifiedUpdate: true,
-      editIntentOnly: {
-        targetPath: resolvedFile,
-        instruction: clause.slice(0, 200),
-      },
-    };
-  }
-
-  // 9. Partial edit / replace intent WITHOUT explicit find/replace spec -> NEVER overwrite the whole file!
-  if (/\b(?:replace|replacing|change|changing|modify|modifying|patch|patching|swap|swapping|substitute|substituting|edit|editing|make\s+.*\s+(?:cleaner|better|neater|tidier))\b/i.test(clause)) {
-    return {
-      editIntentOnly: {
-        ...(resolvedFile ? { targetPath: resolvedFile } : {}),
-        instruction: clause.slice(0, 200),
-      },
-    };
-  }
-
-  return null;
 }

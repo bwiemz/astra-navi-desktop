@@ -3,7 +3,7 @@ import type { MissionControlAction, MissionDagView } from "../../../shared/missi
 import type { MissionInboxSnapshot } from "../../../shared/missionInbox.ts";
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
 import { renderAgentQueuePanel, type AgentQueueViewItem } from "./agentQueue.ts";
-import { renderDurableHtnPanel, type DurableHtnPanelActions } from "./durableHtnPanel.ts";
+import { rememberMissionGoalField, renderDurableHtnPanel, type DurableHtnPanelActions } from "./durableHtnPanel.ts";
 import { renderMissionInboxPanel } from "./missionInbox.ts";
 import { renderWorkflowsPanel, type WorkflowViewItem } from "./workflows.ts";
 import { renderWorkspacesPanel, type WorkspaceViewItem } from "./workspaces.ts";
@@ -155,6 +155,7 @@ export function renderMissionsPanel(
   onAction: (id: string, action: MissionControlAction) => Promise<void>,
   extra?: MissionsPanelExtraData,
 ): void {
+  rememberMissionGoalField();
   container.replaceChildren();
   const durableHtnHost = el("div");
   container.appendChild(durableHtnHost);

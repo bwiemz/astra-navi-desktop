@@ -1,6 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { ConfigStore } from "../../core/config.ts";
+import { GOAL_HELP } from "../../core/durableHtnApproval.ts";
 import {
   DURABLE_HTN_SEALED_FILE,
   DurableHtnEngine,
@@ -76,6 +77,15 @@ export interface DurableHtnController {
   runChaosSelfTest(): Promise<DurableHtnActionResult>;
   releaseLockedCaches(): void;
   buildRpcHandlers(): Record<string, DaemonRpcHandler>;
+}
+
+/** The longest goal a mission takes. A longer one is refused, as cutting it would drop steps. */
+const MAX_GOAL_CHARS = 2_000;
+
+/** The start of the goal, cut at a word. */
+function titleFromGoal(goal: string): string {
+  const line = goal.replace(/\s+/g, " ");
+  return line.length <= 80 ? line : `${line.slice(0, 80).replace(/\s+\S*$/, "")}...`;
 }
 
 function str(val: unknown, maxLen = 240): string {
@@ -203,13 +213,22 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
     request?: DurableHtnCreateMissionRequest,
   ): Promise<DurableHtnActionResult> => {
     if (deps.isLocked()) return lockedResult();
+    const goal = str(request?.goal, Number.MAX_SAFE_INTEGER);
+    if (!goal) {
+      return { ok: false, code: "GOAL_REQUIRED", message: `Say what the mission should do. ${GOAL_HELP}`, snapshot: await getSnapshot() };
+    }
+    if (goal.length > MAX_GOAL_CHARS) {
+      return {
+        ok: false,
+        code: "GOAL_TOO_LONG",
+        message: `The goal has ${goal.length.toLocaleString("en-US")} characters; ${MAX_GOAL_CHARS.toLocaleString("en-US")} is the most a mission takes. Split it into several missions.`,
+        snapshot: await getSnapshot(),
+      };
+    }
     try {
       const eng = getEngine();
       const workspace = deps.getWorkspaceDir();
-      const title = str(request?.title, 180) || "Multi-Hour Durable Refactor & Verification Mission";
-      const goal =
-        str(request?.goal, 2_000) ||
-        "Decompose 2-4h engineering objective into verifiable <=15m fresh-context leaf nodes with Ed25519 CoW envelope bounds and irreversibility suspend gate.";
+      const title = str(request?.title, 180) || titleFromGoal(goal);
       const maxDurationMs =
         typeof request?.maxDurationMs === "number" && Number.isFinite(request.maxDurationMs)
           ? Math.min(MAX_DURABLE_MISSION_DURATION_MS, Math.max(60_000, Math.trunc(request.maxDurationMs)))
@@ -241,10 +260,14 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
           ? { includeIrreversibleSubmitGate: request.includeIrreversibleSubmitGate }
           : {}),
       });
+      const ended = await eng.closeIfNothingCanRun(mission.missionId);
+      const steps = mission.nodes.length;
       return {
         ok: true,
-        code: "MISSION_CREATED",
-        message: `Signed Ed25519 Mission Envelope (${mission.envelope.keyId}) & persisted ${mission.nodes.length} verifiable HTN leaf nodes in ${DURABLE_HTN_SEALED_FILE}.`,
+        code: ended ? ended.outcome.toUpperCase() : "MISSION_CREATED",
+        message: ended
+          ? ended.message
+          : `Mission created with ${steps} step${steps === 1 ? "" : "s"}. I ask before each step that changes a file or runs a command.`,
         missionId: mission.missionId,
         snapshot: await getSnapshot(),
       };
@@ -311,8 +334,8 @@ export function createDurableHtnHandlers(deps: DurableHtnHandlerDeps): DurableHt
         code: decision === "approve" ? "GATE_APPROVED" : "GATE_REJECTED",
         message:
           decision === "approve"
-            ? `Approved irreversible suspend gate "${nodeId}" — mission "${mission.missionId}" resumed to READY.`
-            : `Rejected irreversible suspend gate "${nodeId}" — mission "${mission.missionId}" cleanly aborted.`,
+            ? "Approved. The step runs when the mission goes on."
+            : "Rejected. The mission is stopped, and this step was not done.",
         missionId: mission.missionId,
         snapshot: await getSnapshot(),
       };

@@ -203,6 +203,8 @@ async function driveMissionWithPreExecChecks(
 
     if (
       res.code === "MISSION_COMPLETED" ||
+      res.code === "NOTHING_DONE" ||
+      res.code === "NEEDS_CLEARER_GOAL" ||
       res.code === "NO_READY_NODE" ||
       res.code === "ENVELOPE_VIOLATION_SUSPENDED" ||
       !res.ok
@@ -297,7 +299,7 @@ describe("Real AstraDaemon disposable-workspace mission safety, approval orderin
       const id = created.missionId ?? "";
 
       const run = await driveMissionWithPreExecChecks(h, id);
-      expect(run.last.code).toBe("MISSION_COMPLETED");
+      expect(run.last.code).toBe("NOTHING_DONE");
       expect(run.approvals.length).toBe(0);
       expect(existsSync(join(h.wsDir, "test-ran.log"))).toBe(false);
       expect((await h.reconcileMission(id)).ok).toBe(true);
