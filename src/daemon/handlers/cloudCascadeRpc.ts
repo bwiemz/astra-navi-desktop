@@ -36,8 +36,8 @@ import type { DaemonRpcHandler } from "../ipcServer.ts";
 import type {
   CloudCascadeController,
   CloudCascadeHandlerDeps,
-  RecallModelStatus,
 } from "./cloudCascadeHandlers.ts";
+import type { RecallModelStatus } from "./helperModelDownloads.ts";
 import type { FasterRepliesController } from "./fasterReplies.ts";
 import {
   isValidOpenAiPreset,

@@ -135,7 +135,8 @@ import type { AmbientContinuityController } from "../handlers/ambientContinuityH
 import type { EvolutionSdftController } from "../handlers/evolutionSdftHandlers.ts";
 import type { BuildWatchHandlers } from "../handlers/buildWatchHandlers.ts";
 import type { lessonOutcomeDeps } from "../handlers/lessonsHandlers.ts";
-import type { CloudCascadeController, RecallModelStatus } from "../handlers/cloudCascadeHandlers.ts";
+import type { CloudCascadeController } from "../handlers/cloudCascadeHandlers.ts";
+import type { RecallModelStatus } from "../handlers/helperModelDownloads.ts";
 import type { TheseTwoWiring } from "../theseTwoWiring.ts";
 import type { WatchSupervisorHandlers } from "../handlers/watchSupervisorHandlers.ts";
 import type { BrainWarmUp } from "../handlers/brainWarmUp.ts";

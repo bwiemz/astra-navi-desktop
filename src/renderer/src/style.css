@@ -2762,7 +2762,7 @@ body:has(:is(.framing-popover, .emote-popover):not([hidden])) .mini-toolbar {
 .framing-slider input[type="range"] {
   width: 100%;
   height: 24px;
-  border-radius: var(--r-small);
+  border-radius: var(--r-s);
   accent-color: var(--accent-fill);
 }
 

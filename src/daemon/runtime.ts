@@ -208,7 +208,8 @@ import type { AsyncLongBuildTracker } from "../core/unrealBuildWatch.ts";
 import type { BrainWarmUp } from "./handlers/brainWarmUp.ts";
 import type { BuildWatchHandlers } from "./handlers/buildWatchHandlers.ts";
 import { lessonOutcomeDeps, practiceRunsFor } from "./handlers/lessonsHandlers.ts";
-import type { CloudCascadeController, RecallModelStatus } from "./handlers/cloudCascadeHandlers.ts";
+import type { CloudCascadeController } from "./handlers/cloudCascadeHandlers.ts";
+import type { RecallModelStatus } from "./handlers/helperModelDownloads.ts";
 import type { TheseTwoWiring } from "./theseTwoWiring.ts";
 import type { WatchSupervisorHandlers } from "./handlers/watchSupervisorHandlers.ts";
 import type {

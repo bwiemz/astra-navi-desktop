@@ -19,7 +19,7 @@ import type { BrainEvent } from "../../shared/ipc.ts";
 import { type DaemonRpcContext, type DaemonRpcHandler } from "../ipcServer.ts";
 import { collectDaemonSubsystemHealth } from "../handlers/evolutionSdftHandlers.ts";
 import { buildEverydayRpcHandlers } from "../handlers/everydayRpc.ts";
-import type { RecallModelStatus } from "../handlers/cloudCascadeHandlers.ts";
+import type { RecallModelStatus } from "../handlers/helperModelDownloads.ts";
 import type { ChatSendInput, ChatSendResult } from "../handlers/chatHoldHandlers.ts";
 
 import { settledWithin } from "../abortableWaits.ts";
