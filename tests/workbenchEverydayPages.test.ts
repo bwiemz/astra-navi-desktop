@@ -523,6 +523,18 @@ describe("the Activity page", () => {
     expect(rows()[0]?.querySelector("button")).toBeNull();
   });
 
+  it("still offers the rest of what was taken back only in part", async () => {
+    const undo = { id: "snap-a", state: "partly" as const };
+    const { undone } = await open(() => ({ ok: true, entries: [entry("a", { undo })], more: false }));
+    const [row] = rows();
+    if (!row) throw new Error("no row");
+    expect(row.textContent).toContain("Taken back in part");
+    buttonNamed(row, "Undo").click();
+    buttonNamed(row, "Undo it").click();
+    await settled();
+    expect(undone).toEqual(["snap-a"]);
+  });
+
   it("keeps the rows that did not change while new ones arrive", async () => {
     let entries = [entry("b")];
     const { view } = await open(() => ({ ok: true, entries, more: false }));

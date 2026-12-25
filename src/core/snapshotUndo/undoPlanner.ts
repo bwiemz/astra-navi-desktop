@@ -1,5 +1,4 @@
 import type { Stats } from "node:fs";
-import { readlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve } from "node:path";
 import { isDarwinRootSystemSymlink, isInside } from "../riskRules.ts";
 import {
@@ -8,18 +7,23 @@ import {
   hasAncestorSymlink,
   hasAnySymlinkInDir,
   hasSymlinkComponent,
+  linkTextAt,
   lstatSafe,
+  marksSetSince,
   MAX_INVENTORY_ENTRIES,
   modeOf,
+  onDisk,
   pathNames,
   sameMarks,
   sha256File,
 } from "./helpers.ts";
 import type {
   InventoryDefaults,
+  FileOwner,
   LeftAlone,
   LeftWhy,
   MarksAfter,
+  OmittedEntry,
   PlannedUndoOp,
   SnapshotRecord,
   SnapshotTargetEntry,
@@ -38,13 +42,26 @@ export interface UndoPlanResult {
 
 /** Whether the link at `path` still leads where `text` says, as it is written. */
 async function stillLeadsTo(path: string, text: string | undefined): Promise<boolean> {
-  return text !== undefined && (await readlink(path).catch(() => null)) === text;
+  return text !== undefined && (await linkTextAt(path)) === text;
 }
 
 /** How `relPath` in the folder was left by the action, as far as the record says. */
 function marksAfterIn(target: SnapshotTargetEntry, relPath: string): MarksAfter {
   const after = target.dirAfterMarks ?? {};
   return (Object.hasOwn(after, relPath) ? after[relPath] : undefined) ?? {};
+}
+
+/**
+ * Whether the file at `path` is still as she left it: its text, and who may open it. Rights he
+ * gave it since are as much his as words he wrote into it.
+ */
+async function stillHers(path: string, hash: string, after: MarksAfter): Promise<boolean> {
+  const { stat } = await lstatSafe(path);
+  return (
+    stat?.isFile() === true &&
+    !marksSetSince(stat, after) &&
+    (await sha256File(path).catch(() => null)) === hash
+  );
 }
 
 /** False when a file with one name is now a second name of another file (`ln -f`). */
@@ -96,11 +113,21 @@ async function newFolderNow(
   for (const relPath of now.allRelPaths) {
     const after = Object.hasOwn(files, relPath) ? files[relPath] : undefined;
     if (after === undefined) changed(relPath, "created");
-    else if ((await sha256File(join(path, relPath)).catch(() => null)) !== after) {
+    else if (!(await stillHers(join(path, relPath), after, marksAfterIn(target, relPath)))) {
       changed(relPath, "modified");
     }
   }
-  for (const relPath of now.allDirRelPaths) if (!dirs.includes(relPath)) changed(relPath, "created");
+  const foldersAfter = new Set(dirs);
+  for (const relPath of now.allDirRelPaths) {
+    if (!foldersAfter.has(relPath)) changed(relPath, "created");
+  }
+  for (const relPath of ["", ...dirs]) {
+    const { stat } = await lstatSafe(join(path, relPath));
+    const after = relPath === "" ? target : marksAfterIn(target, relPath);
+    if (stat?.isDirectory() && marksSetSince(stat, after)) {
+      changed(relPath, "closed or opened to others");
+    }
+  }
   for (const { relPath, text } of now.links) {
     if (linkTexts.get(relPath) !== text) changed(relPath, "created");
   }
@@ -137,6 +164,8 @@ export async function planUndoOperations(
   const preUndoPathSet = new Set<string>();
   const blockedPaths = new Set<string>();
   const deferredMissingDirSkips: { target: string; left: LeftAlone[] }[] = [];
+  /** Put back by an earlier try: whatever became of it since is his. */
+  const putBack = new Set(record.putBack ?? []);
   const addPreUndoPath = (p: string): void => {
     if (!preUndoPathSet.has(p)) {
       preUndoPathSet.add(p);
@@ -168,9 +197,10 @@ export async function planUndoOperations(
    * file, its date back if need be. What he set since stays.
    */
   const planMarks = (path: string, was: FileMarks, now: Stats, after: MarksAfter = {}): void => {
+    if (putBack.has(path)) return;
     const same = sameMarks(now, was);
-    if (!same && after.modeAfter !== undefined && modeOf(now) !== after.modeAfter) {
-      noteConflict(path, "Its mode was changed after the action; left as it is.");
+    if (!same && marksSetSince(now, after)) {
+      noteConflict(path, "Its mode or its owner was changed after the action; left as it is.");
       return;
     }
     const dated =
@@ -205,8 +235,22 @@ export async function planUndoOperations(
     }
   };
 
+  /** The rights he gave a file since, which it keeps when its text is put back; told of too. */
+  const rightsSince = (
+    path: string,
+    was: FileMarks,
+    now: Stats | null,
+    after: MarksAfter,
+  ): { mode: number; owner: FileOwner } | undefined => {
+    if (!now?.isFile() || sameMarks(now, was) || !marksSetSince(now, after)) return undefined;
+    pushUniqueSkip(path, "It keeps the rights it was given after the action.", "rights");
+    return { mode: modeOf(now), owner: [now.uid, now.gid] };
+  };
+
   // Planning & conflict-detection pass (no live disk mutations yet).
   for (const target of record.targets) {
+    // Of a folder, each thing in it is asked about on its own.
+    if (target.kind !== "directory" && putBack.has(target.path)) continue;
     if (target.kind === "missing") {
       if (await hasAncestorSymlink(target.path, record.workspace)) {
         pushUniqueSkip(target.path, "Target path traverses a symbolic link; refused removal.");
@@ -260,8 +304,7 @@ export async function planUndoOperations(
           );
           continue;
         }
-        const liveHash = await sha256File(target.path).catch(() => null);
-        if (liveHash !== target.sha256After) {
+        if (!(await stillHers(target.path, target.sha256After, target))) {
           recordConflict(
             target.path,
             "Target file was modified externally after the action; refusing destructive removal.",
@@ -365,6 +408,8 @@ export async function planUndoOperations(
             recordConflict(
               target.path,
               "Target file was modified externally after the action (hash mismatch); refusing overwrite.",
+              // Closed to her by the action itself (`chmod 000`), it says nothing of a change.
+              target.sha256After && liveHash !== null ? "changed" : "unsafe",
             );
             continue;
           }
@@ -428,8 +473,7 @@ export async function planUndoOperations(
               dirConflict = true;
               continue;
             }
-            const liveHash = await sha256File(absPath).catch(() => null);
-            if (liveHash !== afterHash) {
+            if (!(await stillHers(absPath, afterHash, marksAfterIn(target, relPath)))) {
               recordSubConflictIfNew(
                 absPath,
                 "File inside replacement directory was modified externally after the action; preserved without deletion.",
@@ -498,8 +542,14 @@ export async function planUndoOperations(
         }
       }
       noteOtherName(target.path, target.inode, cur);
+      const rights = rightsSince(target.path, target, cur, target);
       addPreUndoPath(target.path);
-      plannedOps.push({ kind: "restore-file", target, curIsDir: Boolean(cur?.isDirectory()) });
+      plannedOps.push({
+        kind: "restore-file",
+        target,
+        curIsDir: Boolean(cur?.isDirectory()),
+        ...(rights ? { rights } : {}),
+      });
       continue;
     }
 
@@ -530,7 +580,13 @@ export async function planUndoOperations(
         addBlockedPath(target.path);
         continue;
       }
-      if (target.postRecorded) {
+      const back = putBack.has(target.path);
+      if (back) {
+        if (dirInfo && !dirInfo.isDirectory()) {
+          recordConflict(target.path, "The folder that was put back is something else now.");
+          continue;
+        }
+      } else if (target.postRecorded) {
         if (target.kindAfter === "missing" && dirInfo) {
           recordConflict(
             target.path,
@@ -546,10 +602,7 @@ export async function planUndoOperations(
           continue;
         }
         if (target.kindAfter === "file") {
-          const liveHash = dirInfo?.isFile()
-            ? await sha256File(target.path).catch(() => null)
-            : null;
-          if (!dirInfo?.isFile() || !target.sha256After || liveHash !== target.sha256After) {
+          if (!target.sha256After || !(await stillHers(target.path, target.sha256After, target))) {
             recordConflict(
               target.path,
               "Target path was modified externally after the action; refusing overwrite.",
@@ -567,9 +620,9 @@ export async function planUndoOperations(
       }
 
       const removeNonDir = Boolean(dirInfo && !dirInfo.isDirectory());
-      const mkdirNeeded = !dirInfo || !dirInfo.isDirectory();
+      const mkdirNeeded = !back && !dirInfo?.isDirectory();
       if (dirInfo && !mkdirNeeded) planMarks(target.path, target, dirInfo, target);
-      else planFolderMarks(target.path, target);
+      else if (!back) planFolderMarks(target.path, target);
       if (removeNonDir) {
         addPreUndoPath(target.path);
       }
@@ -582,21 +635,24 @@ export async function planUndoOperations(
         });
       }
 
-      // Report entries that were omitted from capture (symlinks, ignored dirs such as .git / node_modules)
-      // ONLY when they are actually missing/lost on disk during undo.
+      // What was left out of the copy (`.git`, `node_modules`, a pipe) is told of when it is gone
+      // now, or when the action changed it. An older record only says that it was there.
       for (const omitted of target.dirOmittedEntries ?? []) {
-        const { stat: curOmitted } = removeNonDir
-          ? { stat: null }
-          : await lstatSafe(omitted.path);
-        if (!curOmitted) {
-          hadLostOmittedEntries = true;
-          pushUniqueSkip(omitted.path, omitted.reason, "noCopy");
-        }
+        const there = !removeNonDir && (await lstatSafe(onDisk(omitted))).stat !== null;
+        if (there && (omitted.look === undefined || omitted.unchanged === true)) continue;
+        hadLostOmittedEntries = true;
+        pushUniqueSkip(
+          omitted.path,
+          there ? "It may have been changed, and no copy of it was kept." : omitted.reason,
+          "noCopy",
+        );
       }
-      const omittedBefore = new Set((target.dirOmittedEntries ?? []).map((entry) => entry.path));
-      for (const path of target.dirAfterOmitted ?? []) {
-        if (!removeNonDir && !omittedBefore.has(path) && (await lstatSafe(path)).stat) {
-          pushUniqueSkip(path, "It is new since the action, and never looked into.");
+      const place = (entry: OmittedEntry): string => entry.bytes ?? entry.path;
+      const omittedBefore = new Set((target.dirOmittedEntries ?? []).map(place));
+      for (const entry of target.dirAfterOmitted ?? []) {
+        if (removeNonDir || omittedBefore.has(place(entry))) continue;
+        if ((await lstatSafe(onDisk(entry))).stat) {
+          pushUniqueSkip(entry.path, "It is new since the action, and never looked into.");
         }
       }
 
@@ -633,6 +689,7 @@ export async function planUndoOperations(
         for (const relPath of curInv.allRelPaths) {
           if (!knownPreExisting.has(relPath)) {
             const absPath = join(target.path, relPath);
+            if (putBack.has(absPath)) continue;
             if (target.postRecorded) {
               const afterHash =
                 target.dirAfterHashes && Object.hasOwn(target.dirAfterHashes, relPath)
@@ -646,8 +703,7 @@ export async function planUndoOperations(
                 );
                 continue;
               }
-              const liveHash = await sha256File(absPath).catch(() => null);
-              if (liveHash !== afterHash) {
+              if (!(await stillHers(absPath, afterHash, marksAfterIn(target, relPath)))) {
                 recordConflict(
                   absPath,
                   "File created during action was modified externally afterward; preserved without deletion.",
@@ -676,6 +732,7 @@ export async function planUndoOperations(
             continue;
           }
           const absPath = join(target.path, relPath);
+          if (putBack.has(absPath)) continue;
           if (linksAfter.get(relPath) !== text) {
             recordConflict(
               absPath,
@@ -693,12 +750,16 @@ export async function planUndoOperations(
         for (const relPath of target.dirLinks ? curInv.allDirRelPaths : []) {
           if (foldersBefore.has(relPath) || knownPreExisting.has(relPath)) continue;
           const absPath = join(target.path, relPath);
+          if (putBack.has(absPath)) continue;
+          const { stat: folder } = await lstatSafe(absPath);
           if (linksBefore.has(relPath) || !foldersAfter.has(relPath)) {
             noteConflict(
               absPath,
               "Folder was created after the action; preserved without deletion.",
               target.postRecorded ? "changed" : "unsafe",
             );
+          } else if (folder && marksSetSince(folder, marksAfterIn(target, relPath))) {
+            noteConflict(absPath, "Folder was changed after the action; preserved.");
           } else {
             // Only once it is empty: what he put into it since is never taken away with it.
             const holds = [...curInv.allRelPaths, ...curInv.links.map((link) => link.relPath)];
@@ -711,6 +772,7 @@ export async function planUndoOperations(
       // Put back the links that are gone, or that a file she made stands in place of.
       for (const { relPath, text } of target.dirLinks ?? []) {
         const absPath = join(target.path, relPath);
+        if (putBack.has(absPath)) continue;
         // In place of the folder stands something else: nothing of it is there, and nothing is
         // looked up through a link that is there instead.
         const { stat: cur, error: curErr }: { stat: Stats | null; error?: string } = removeNonDir
@@ -739,6 +801,7 @@ export async function planUndoOperations(
       // Plan restoration for all files captured in dirManifest.
       for (const item of target.dirManifest ?? []) {
         const dstPath = join(target.path, item.relPath);
+        if (putBack.has(dstPath)) continue;
         if (!removeNonDir && (await hasSymlinkComponent(target.path, item.relPath))) {
           pushUniqueSkip(
             dstPath,
@@ -860,8 +923,7 @@ export async function planUndoOperations(
                   dirConflict = true;
                   continue;
                 }
-                const liveHash = await sha256File(absPath).catch(() => null);
-                if (liveHash !== subAfterHash) {
+                if (!(await stillHers(absPath, subAfterHash, marksAfterIn(target, parentRel)))) {
                   recordSubConflictIfNew(
                     absPath,
                     "File inside replacement directory was modified externally after the action; preserved without deletion.",
@@ -945,6 +1007,7 @@ export async function planUndoOperations(
           }
         }
         noteOtherName(dstPath, item.inode, cur);
+        const rights = rightsSince(dstPath, item, cur, marksAfterIn(target, item.relPath));
         if (!removeNonDir) {
           addPreUndoPath(dstPath);
         }
@@ -954,14 +1017,14 @@ export async function planUndoOperations(
           item,
           dstPath,
           curIsDir: Boolean(cur?.isDirectory()),
+          ...(rights ? { rights } : {}),
         });
       }
 
       // Plan restoration of captured subdirectories (including empty folders) after
       // dirManifest so post-action file<->dir replacements are already resolved safely.
       for (const [index, relSubdir] of (target.dirSubdirs ?? []).entries()) {
-        const mode = target.dirSubdirModes?.[index] ?? -1;
-        const was: FileMarks = { mode: mode < 0 ? null : mode };
+        const was: FileMarks = target.dirSubdirMarks?.[index] ?? { mode: null };
         if (
           !relSubdir ||
           relSubdir.includes("\0") ||
@@ -971,6 +1034,7 @@ export async function planUndoOperations(
           continue;
         }
         const subAbs = join(target.path, relSubdir);
+        if (putBack.has(subAbs)) continue;
         if (!isInside(subAbs, target.path)) continue;
         const resSub = resolve(subAbs);
         if (

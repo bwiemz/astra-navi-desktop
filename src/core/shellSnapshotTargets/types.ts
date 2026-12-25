@@ -58,8 +58,11 @@ export interface SnapshotTarget {
   reads?: true;
   /** Left as it is when it is there already (`mkdir`). */
   onlyNew?: true;
-  /** Afterwards she may not be able to open it any more, nor then to put it back. */
-  locks?: true;
+  /**
+   * Afterwards she may not be able to open it any more, nor then to put it back; `folder` when
+   * that is so for a folder only.
+   */
+  locks?: true | "folder";
 }
 
 /** Targets worked out, or why they cannot be. */

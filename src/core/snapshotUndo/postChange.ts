@@ -1,9 +1,10 @@
 import type { Stats } from "node:fs";
-import { readlink } from "node:fs/promises";
 import { join } from "node:path";
 import { canonical } from "../riskRules.ts";
 import {
   collectDirectoryInventory,
+  linkTextAt,
+  looksOf,
   lstatSafe,
   MAX_INVENTORY_ENTRIES,
   modeOf,
@@ -12,6 +13,7 @@ import {
 import type {
   InventoryDefaults,
   MarksAfter,
+  OmittedEntry,
   SnapshotDirLink,
   SnapshotRecord,
   SnapshotTargetEntry,
@@ -28,7 +30,7 @@ export async function captureDirAfterState(
   dirAfterHashes: Record<string, string>;
   dirAfterDirs: string[];
   dirAfterLinks: SnapshotDirLink[];
-  dirAfterOmitted: string[];
+  dirAfterOmitted: OmittedEntry[];
   dirAfterMarks: Record<string, MarksAfter>;
   dirInventoryTruncated: boolean;
   captureErrors: { path: string; reason: string }[];
@@ -63,10 +65,15 @@ export async function captureDirAfterState(
       partial = true;
     }
   }
+  const copied = (before.dirManifest ?? []).map((entry) => entry.relPath);
+  const filesBefore = new Set([...copied, ...(before.dirPreExistingPaths ?? [])]);
+  const foldersBefore = new Set(before.dirSubdirs ?? []);
   const dirAfterMarks: Record<string, MarksAfter> = {};
   for (const relPath of [
-    ...(before.dirManifest ?? []).map((entry) => entry.relPath),
-    ...(before.dirSubdirs ?? []),
+    ...copied,
+    ...foldersBefore,
+    ...inv.allRelPaths.filter((path) => !filesBefore.has(path)),
+    ...inv.allDirRelPaths.filter((path) => !foldersBefore.has(path)),
   ]) {
     const { stat } = await lstatSafe(join(dirPath, relPath));
     if (stat && !stat.isSymbolicLink()) dirAfterMarks[relPath] = marksAfter(stat);
@@ -76,7 +83,7 @@ export async function captureDirAfterState(
     dirAfterHashes,
     dirAfterDirs: inv.allDirRelPaths,
     dirAfterLinks: inv.links,
-    dirAfterOmitted: inv.omittedEntries.map((entry) => entry.path),
+    dirAfterOmitted: inv.omittedEntries,
     dirInventoryTruncated,
     captureErrors: nextErrors,
     partial,
@@ -85,13 +92,25 @@ export async function captureDirAfterState(
 
 const marksAfter = (stat: Stats): MarksAfter => ({
   modeAfter: modeOf(stat),
+  ownerAfter: [stat.uid, stat.gid],
   mtimeMsAfter: stat.mtimeMs,
 });
 
-/** Where the link at `path` leads, as it is written; nothing when it can't be read. */
-async function linkTextAt(path: string): Promise<{ linkAfter?: string }> {
-  const text = await readlink(path).catch(() => null);
+async function linkAfter(path: string): Promise<{ linkAfter?: string }> {
+  const text = await linkTextAt(path);
   return text === null ? {} : { linkAfter: text };
+}
+
+/** Notes of what was left out of the copy whether the change did nothing to it. */
+async function lookAgain(target: SnapshotTargetEntry): Promise<Partial<SnapshotTargetEntry>> {
+  if (!target.dirOmittedEntries) return {};
+  const looks = await looksOf(target.dirOmittedEntries);
+  return {
+    dirOmittedEntries: target.dirOmittedEntries.map((entry, at) => ({
+      ...entry,
+      unchanged: typeof entry.look === "string" && entry.look === looks[at],
+    })),
+  };
 }
 
 export interface RecordPostChangeDeps {
@@ -107,7 +126,7 @@ export async function recordPostChangeImpl(
 ): Promise<SnapshotRecord | null> {
     const record = await deps.readRecord();
       if (!record) return null;
-      if (record.undoneAt) return null;
+      if (record.undoneAt || record.putBack) return null;
 
       const snapshotRootCanonical = await canonical(deps.snapshotRoot);
       let partial = Boolean(record.partial);
@@ -141,7 +160,7 @@ export async function recordPostChangeImpl(
               postRecorded: true,
               kindAfter: "symlink",
               sha256After: null,
-              ...(await linkTextAt(target.path)),
+              ...(await linkAfter(target.path)),
             });
           } else if (st.isDirectory()) {
             const dirAfter = await captureDirAfterState(
@@ -158,6 +177,7 @@ export async function recordPostChangeImpl(
               postRecorded: true,
               kindAfter: "directory",
               sha256After: null,
+              ...marksAfter(st),
               dirAfterHashes: dirAfter.dirAfterHashes,
               dirAfterDirs: dirAfter.dirAfterDirs,
               dirAfterLinks: dirAfter.dirAfterLinks,
@@ -220,7 +240,7 @@ export async function recordPostChangeImpl(
             postRecorded: true,
             kindAfter: "symlink",
             sha256After: null,
-            ...(await linkTextAt(target.path)),
+            ...(await linkAfter(target.path)),
           });
           continue;
         }
@@ -244,6 +264,7 @@ export async function recordPostChangeImpl(
             postRecorded: true,
             kindAfter: "file",
             sha256After: hash,
+            ...marksAfter(dirSt),
             ...(nextErrors.length > 0 ? { captureErrors: nextErrors } : {}),
           });
           continue;
@@ -263,6 +284,7 @@ export async function recordPostChangeImpl(
           postRecorded: true,
           kindAfter: "directory",
           ...marksAfter(dirSt),
+          ...(await lookAgain(target)),
           dirAfterHashes: dirAfter.dirAfterHashes,
           dirAfterDirs: dirAfter.dirAfterDirs,
           dirAfterLinks: dirAfter.dirAfterLinks,

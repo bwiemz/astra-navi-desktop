@@ -26,9 +26,9 @@ export class SnapshotTargets {
     if (!target.path) return true;
     if (/[\r\n]/.test(target.path)) return false;
     const key = JSON.stringify(target);
-    if (this.seen.has(key)) return true;
     // Named again after a link may have come to stand there, it is another place.
     if (target.way !== undefined && target.way !== "itself") this.seen.clear();
+    else if (this.seen.has(key)) return true;
     this.seen.add(key);
     this.candidates.push(target);
     return true;

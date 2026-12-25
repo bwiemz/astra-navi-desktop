@@ -420,7 +420,7 @@ describe("a file an undo puts back (restore-file)", () => {
     // The temporary name is made from a random id: here that id is known, and a link waits at
     // the name made from it, as one would where the name could be guessed.
     hooks.uuid = "0f0e0d0c-0b0a-4908-8706-050403020100";
-    const taken = `${file}.astra-undo-${process.pid}.${hooks.uuid}.tmp`;
+    const taken = join(workspace, `.astra-undo-${hooks.uuid}.tmp`);
     const { untouched } = await plantDecoyLink(taken, dir);
 
     const outcome = await manager.undo(record.snapshotId);

@@ -30,22 +30,30 @@ const CANT_TELL = "I can't tell. Treat it as a no.";
 
 const folders: string[] = [];
 afterEach(async () => {
-  while (folders.length > 0) await rm(folders.pop() ?? "", { recursive: true, force: true });
+  for (let folder = folders.pop(); folder !== undefined; folder = folders.pop()) {
+    // Nothing is taken out of a folder that is closed, not even by its owner.
+    if (process.platform === "linux") execFileSync("chmod", ["-R", "u+rwX", folder]);
+    await rm(folder, { recursive: true, force: true });
+  }
 });
 
-/** Every name under `root` with its mode and its contents, or where it leads. */
+/** A file system lets root into everything, whatever a mode says. */
+const ORDINARY_USER = process.getuid?.() !== 0;
+
+/** Every name under `root`, byte for byte, with its mode and its contents, or where it leads. */
 async function everything(root: string, at = ""): Promise<Record<string, string>> {
   const found: Record<string, string> = {};
-  for (const name of await readdir(join(root, at))) {
+  const onDisk = (rel: string): Buffer => Buffer.from(rel === "" ? "" : `/${rel}`, "latin1");
+  for (const name of await readdir(Buffer.concat([Buffer.from(root), onDisk(at)]), "latin1")) {
     const rel = at === "" ? name : `${at}/${name}`;
-    const path = join(root, rel);
+    const path = Buffer.concat([Buffer.from(root), onDisk(rel)]);
     const info = await lstat(path);
     const mode = (info.mode & 0o7777).toString(8);
     if (info.isSymbolicLink()) found[rel] = `-> ${await readlink(path)}`;
     else if (info.isDirectory()) {
       found[rel] = `folder ${mode}`;
       Object.assign(found, await everything(root, rel));
-    } else found[rel] = `${mode} ${await readFile(path, "utf8")}`;
+    } else found[rel] = `${mode} ${info.isFile() ? await readFile(path, "utf8") : "special"}`;
   }
   return found;
 }
@@ -144,6 +152,21 @@ async function herTools(): Promise<{
   };
 }
 
+const LONG_NAME = `${"n".repeat(251)}.txt`;
+
+/** A folder as it comes from a disc: nothing can be put into it or taken out. */
+async function discIn(workspace: string): Promise<void> {
+  const inner = join(workspace, "disc", "photos");
+  await mkdir(inner, { recursive: true });
+  await writeFile(join(inner, "one.jpg"), "photo\n");
+  await chmod(inner, 0o555);
+  await chmod(join(workspace, "disc"), 0o555);
+}
+
+/** The path in `folder` of a name that is not text: `caf\xe9.txt`, as old programs wrote it. */
+const notText = (folder: string): Buffer =>
+  Buffer.concat([Buffer.from(join(folder, "caf")), Buffer.from([0xe9]), Buffer.from(".txt")]);
+
 describe.runIf(process.platform === "linux")("a promised undo", () => {
   it.each([
     ["a plain file", "echo new > a.txt"],
@@ -171,8 +194,13 @@ describe.runIf(process.platform === "linux")("a promised undo", () => {
     ["a mode", "chmod 600 a.txt"],
     ["a file behind a link to its folder", "cp a.txt to-notes/far.txt"],
     ["two changes of one place", "echo new > a.txt && chmod 600 a.txt"],
+    ["a file with as long a name as there can be", `echo new > ${LONG_NAME}`],
+    ["a new folder with folders in it that are closed to writing", "cp -r disc fresh"],
+    ["a mode of a file and not of a folder that she makes", "cp a.txt fresh && chmod 600 fresh"],
   ])("takes back %s", async (_what, command) => {
     const her = await herTools();
+    await writeFile(join(her.workspace, LONG_NAME), "ORIGINAL long\n");
+    await discIn(her.workspace);
     for (const name of ["tax%202025.txt", "%7E", "a%2Fb", "end.txt ", "%61.txt"]) {
       await writeFile(join(her.workspace, name), `ORIGINAL ${name}\n`);
     }
@@ -203,6 +231,42 @@ describe.runIf(process.platform === "linux")("a promised undo", () => {
     }
   });
 
+  it("puts back a folder with names in it that start with dots", async () => {
+    const her = await herTools();
+    for (const name of ["...", "..dots", "..folder/in.txt"]) {
+      await mkdir(join(her.workspace, "sub", "..folder"), { recursive: true });
+      await writeFile(join(her.workspace, "sub", name), "ORIGINAL dots\n");
+    }
+    const before = await everything(her.home);
+    await her.run("rm -r sub");
+    expect(await her.takeBack()).toMatchObject({ ok: true });
+    expect(await everything(her.home)).toEqual(before);
+  });
+
+  it("gives a file back the date it had with its text", async () => {
+    const her = await herTools();
+    const old = new Date("2020-01-02T03:04:05Z");
+    const places = [join(her.workspace, "a.txt"), join(her.workspace, "sub", "in.txt")];
+    for (const place of places) await utimes(place, old, old);
+    await her.run("echo new > a.txt && cp a.txt sub/in.txt && cp -r sub/deep sub/fresh");
+    expect(await her.takeBack()).toMatchObject({ ok: true });
+    for (const place of places) expect((await lstat(place)).mtime).toEqual(old);
+    await her.run("rm -r sub");
+    expect(await her.takeBack()).toMatchObject({ ok: true });
+    expect((await lstat(join(her.workspace, "sub", "in.txt"))).mtime).toEqual(old);
+  });
+
+  it.runIf(!ORDINARY_USER)("gives a folder and all in it back to the one it belonged to", async () => {
+    const her = await herTools();
+    const places = ["", "in.txt", "deep", "deep/d.txt"].map((name) => join(her.workspace, "sub", name));
+    const owners = (): Promise<number[]> =>
+      Promise.all(places.map(async (place) => (await lstat(place)).uid));
+    await her.run("chown -R 1234 sub");
+    expect(await owners()).toEqual([1234, 1234, 1234, 1234]);
+    expect(await her.takeBack()).toMatchObject({ ok: true });
+    expect(await owners()).toEqual([0, 0, 0, 0]);
+  });
+
   it("takes the folders away again that a new file needed", async () => {
     const her = await herTools();
     const before = await everything(her.home);
@@ -213,10 +277,12 @@ describe.runIf(process.platform === "linux")("a promised undo", () => {
 
   it("can itself be taken back, links and new folders too", async () => {
     const her = await herTools();
+    await discIn(her.workspace);
     for (const command of [
       "ln -sf b.txt a.txt",
       "cp -r sub fresh && ln -s ../a.txt fresh/up",
       "mkdir -p fresh/one",
+      "cp -r disc fresh",
     ]) {
       const before = await everything(her.workspace);
       await her.run(command);
@@ -225,6 +291,8 @@ describe.runIf(process.platform === "linux")("a promised undo", () => {
       expect(await everything(her.workspace)).toEqual(before);
       expect(await her.undo.undo(result.preUndoSnapshotId ?? "")).toMatchObject({ ok: true });
       expect(await everything(her.workspace)).toEqual(after);
+      execFileSync("chmod", ["-R", "u+rwX", her.workspace]);
+      execFileSync("chmod", ["-R", "u-w", join(her.workspace, "disc")]);
       await rm(join(her.workspace, "fresh"), { recursive: true, force: true });
       await rm(join(her.workspace, "a.txt"));
       await writeFile(join(her.workspace, "a.txt"), "ORIGINAL a.txt\n");
@@ -246,8 +314,16 @@ describe.runIf(process.platform === "linux")("no promise is made", () => {
     ["a quoted ~", "echo new > '~/far.txt'"],
     ["a private place", "echo new > .env"],
     ["the ways of cp that keep an old copy", "cp -b b.txt a.txt"],
+    ["what may go behind a link that the line makes", "ln -s sub fresh && cp --remove-destination b.txt fresh"],
+    ["a link put behind another that the line makes", "ln -s sub fresh ; touch b.txt ; ln -s sub fresh"],
+    ["a copied folder with a name in it that is not text", "cp -r odd fresh"],
+    ["a new folder that is closed to her afterwards", "mkdir fresh && cp a.txt fresh && chmod 600 fresh"],
+    ["a new folder with a folder in it that npm fills", "cp -r project fresh"],
   ])("for %s", async (_what, command) => {
     const her = await herTools();
+    await mkdir(join(her.workspace, "odd"));
+    await writeFile(notText(join(her.workspace, "odd")), "ORIGINAL odd\n");
+    await mkdir(join(her.workspace, "project", "node_modules"), { recursive: true });
     await link(join(her.home, "notes", "far.txt"), join(her.workspace, "twin.txt"));
     await mkdir(join(her.workspace, "linked"));
     await symlink(join(her.home, "notes"), join(her.workspace, "linked", "way"));
@@ -256,16 +332,32 @@ describe.runIf(process.platform === "linux")("no promise is made", () => {
       // Something reads it, or the command would wait for ever.
       spawn("cat", [join(her.workspace, "pipe")], { stdio: "ignore", timeout: 10_000 });
     }
+    const before = await everything(her.home);
     expect(await her.promised(command)).toBe(CANT_TELL);
     await her.run(command);
     expect(her.card()?.undo.text).toBe(CANT_TELL);
     if (command.endsWith("pipe")) return;
     // And whatever is undone all the same, it is said how far.
     if (her.copy() === "") return;
-    const before = await everything(her.home);
     const result = await her.takeBack();
-    if (result.ok) expect(await everything(her.home)).not.toEqual(before);
+    if (result.ok) expect(await everything(her.home)).toEqual(before);
     else expect(result.skippedPaths.length > 0 || result.partial === true).toBe(true);
+  });
+
+  it.runIf(ORDINARY_USER)("for a file she may put another in place of, but not read", async () => {
+    for (const command of [
+      "cp -f a.txt shut.txt",
+      "cp --remove-destination a.txt shut.txt",
+      "ln -sf a.txt shut.txt",
+      "mv a.txt shut.txt",
+    ]) {
+      const her = await herTools();
+      await writeFile(join(her.workspace, "shut.txt"), "MINE\n");
+      await chmod(join(her.workspace, "shut.txt"), 0o000);
+      expect(await her.promised(command)).not.toBe(COPY);
+      await her.run(command);
+      expect(await her.takeBack()).toMatchObject({ ok: false });
+    }
   });
 
   it("names a place no copy was kept of as not put back", async () => {
@@ -285,6 +377,81 @@ describe.runIf(process.platform === "linux")("no promise is made", () => {
     );
   });
 
+  it("tells of what went behind a link that the command made first", async () => {
+    for (const command of [
+      "ln -s sub fresh && mv b.txt fresh",
+      "ln -s sub fresh ; touch b.txt ; ln -s sub fresh",
+    ]) {
+      const her = await herTools();
+      expect(await her.promised(command)).not.toBe(COPY);
+      await her.run(command);
+      const result = await her.takeBack();
+      expect(result).toMatchObject({
+        ok: false,
+        skippedPaths: [{ path: join(her.workspace, "fresh"), why: "noCopy" }],
+      });
+      expect(undoWords([result])).toMatch(/^Only partly undone: \d put back\. Not as before: "fresh"/);
+    }
+  });
+
+  it("tells of what no copy is kept of in a folder only when it was changed", async () => {
+    const her = await herTools();
+    const project = join(her.workspace, "project");
+    const names = [".git", "node_modules"].map((name) => join(project, name));
+    for (const place of [...names, join(her.workspace, "new", "node_modules")]) {
+      await mkdir(place, { recursive: true });
+      await writeFile(join(place, "text"), place.includes("new") ? "NEW\n" : "OLD\n");
+    }
+    await writeFile(join(project, "a.txt"), "ORIGINAL project\n");
+    const before = await everything(her.home);
+
+    // Of the same length and with the same date, which cp gives it: it is still seen.
+    await her.run("cp -rp new/node_modules project");
+    const nothing = await her.takeBack();
+    expect(nothing).toMatchObject({ ok: false, restoredPaths: [], removedPaths: [] });
+    expect(nothing.unchanged).toBeUndefined();
+    expect(undoWords([nothing])).toBe(
+      'Nothing was undone. Not as before: "node_modules" (there was no copy of it).',
+    );
+    await writeFile(join(project, "node_modules", "text"), "OLD\n");
+
+    await her.run("chmod -R 700 project");
+    const some = await her.takeBack();
+    expect(some.ok).toBe(false);
+    expect(some.skippedPaths.map(({ path, why }) => [path, why])).toEqual(
+      names.map((path) => [path, "noCopy"]),
+    );
+    expect(undoWords([some])).toMatch(/^Only partly undone: \d put back\. Not as before: "\.git" /);
+    for (const name of names) {
+      await chmod(name, 0o755);
+      await chmod(join(name, "text"), 0o644);
+    }
+    expect(await everything(her.home)).toEqual(before);
+
+    await her.run("cp a.txt b.txt project");
+    expect(await her.takeBack()).toMatchObject({ ok: true });
+    expect(await everything(her.home)).toEqual(before);
+  });
+
+  it("tells of a file it can't copy because its name is not text", async () => {
+    const her = await herTools();
+    const odd = join(her.workspace, "odd");
+    await mkdir(odd);
+    await writeFile(notText(odd), "MINE\n");
+    await writeFile(join(odd, "plain.txt"), "ORIGINAL plain\n");
+    const before = await everything(her.home);
+
+    await her.run("cp a.txt b.txt odd");
+    expect(await her.takeBack()).toMatchObject({ ok: true });
+    expect(await everything(her.home)).toEqual(before);
+
+    await her.run("rm -r odd");
+    const result = await her.takeBack();
+    expect(result).toMatchObject({ ok: false, skippedPaths: [{ why: "noCopy" }] });
+    expect(await readFile(join(odd, "plain.txt"), "utf8")).toBe("ORIGINAL plain\n");
+    expect(undoWords([result])).toMatch(/^Only partly undone: \d put back\. Not as before: "caf/);
+  });
+
   it("says that the other name of a file keeps the new text", async () => {
     const her = await herTools();
     const far = join(her.home, "notes", "far.txt");
@@ -295,6 +462,9 @@ describe.runIf(process.platform === "linux")("no promise is made", () => {
     expect(await readFile(join(her.workspace, "twin.txt"), "utf8")).toBe("ORIGINAL far\n");
     expect(await readFile(far, "utf8")).toBe("new\n");
     expect(result.skippedPaths).toMatchObject([{ why: "otherName" }]);
+    // That stays so, however often it is tried, and is never passed over in silence.
+    const again = await her.takeBack();
+    expect(again).toMatchObject({ ok: false, restoredPaths: [], skippedPaths: result.skippedPaths });
   });
 });
 
@@ -392,6 +562,116 @@ describe.runIf(process.platform === "linux")("what changed since is his", () => 
     await her.run("touch a.txt");
     expect(await her.takeBack()).toMatchObject({ ok: true });
     expect((await lstat(at)).mtime).toEqual(old);
+  });
+});
+
+describe.runIf(process.platform === "linux")("the rights he gave since are his", () => {
+  it("puts the text back into a file and leaves it its rights, and says so", async () => {
+    const her = await herTools();
+    const places = [join(her.workspace, "a.txt"), join(her.workspace, "sub", "in.txt")];
+    for (const [at, command] of [
+      [places[0] ?? "", "echo new > a.txt"],
+      [places[1] ?? "", "chmod -R g+w sub && echo new > sub/in.txt"],
+    ] as const) {
+      const text = await readFile(at, "utf8");
+      await her.run(command);
+      await chmod(at, 0o600);
+      const result = await her.takeBack();
+      expect(await readFile(at, "utf8")).toBe(text);
+      expect((await lstat(at)).mode & 0o777).toBe(0o600);
+      expect(result).toMatchObject({ ok: false, skippedPaths: [{ path: at, why: "rights" }] });
+      expect(undoWords([result])).toMatch(
+        /^Only partly undone: \d put back\. Not as before: "\w+\.txt" \(it keeps the rights it was given since then\)\.$/,
+      );
+    }
+  });
+
+  it("says nothing of rights that are again as they were before", async () => {
+    const her = await herTools();
+    await her.run("echo new > a.txt && chmod 600 a.txt");
+    await chmod(join(her.workspace, "a.txt"), 0o644);
+    expect(await her.takeBack()).toMatchObject({ ok: true });
+  });
+
+  it("does not take away what she made once he has given it other rights", async () => {
+    const her = await herTools();
+    await her.run("cp a.txt fresh.sh");
+    await chmod(join(her.workspace, "fresh.sh"), 0o755);
+    expect(await her.takeBack()).toMatchObject({ ok: false, removedPaths: [] });
+
+    await her.run("cp -r sub fresh");
+    await chmod(join(her.workspace, "fresh", "deep"), 0o700);
+    const kept = await everything(her.home);
+    const result = await her.takeBack();
+    expect(result).toMatchObject({ ok: false, removedPaths: [], skippedPaths: [{ why: "changed" }] });
+    expect(await everything(her.home)).toEqual(kept);
+  });
+
+  it("leaves a folder closed that it opened to take something out, when it stays", async () => {
+    const her = await herTools();
+    await discIn(her.workspace);
+    await her.run("cp -r disc fresh");
+    const inner = join(her.workspace, "fresh", "photos");
+    const record = await her.undo.getSnapshot(her.copy());
+    expect(record?.targets[0]?.dirAfterDirs).toEqual(["photos"]);
+    const manager = her.undo as unknown as {
+      removeEmptyFolder: (folder: string, skipped: { path: string }[]) => Promise<boolean>;
+    };
+    vi.spyOn(manager, "removeEmptyFolder").mockImplementation((path, skipped) => {
+      skipped.push({ path });
+      return Promise.resolve(false);
+    });
+    expect(await her.takeBack()).toMatchObject({ ok: false });
+    expect((await lstat(inner)).mode & 0o777).toBe(0o555);
+    expect((await lstat(join(inner, ".."))).mode & 0o777).toBe(0o555);
+  });
+});
+
+describe.runIf(process.platform === "linux")("an undo that did only a part", () => {
+  it("can be finished later, and leaves alone what it put back before", async () => {
+    const her = await herTools();
+    const [a, b] = [join(her.workspace, "a.txt"), join(her.workspace, "b.txt")];
+    const fresh = join(her.workspace, "fresh");
+    await her.run("cp b.txt a.txt && echo new > b.txt && mkdir fresh");
+    await writeFile(b, "MINE\n");
+    const first = await her.takeBack();
+    expect(first).toMatchObject({ ok: false, restoredPaths: [a], removedPaths: [fresh] });
+    expect(first.skippedPaths).toMatchObject([{ path: b, why: "changed" }]);
+    expect(first.finished).toBeUndefined();
+
+    // What came back is his to change, and to have a folder of the same name again.
+    await writeFile(a, "MINE TOO\n");
+    await mkdir(fresh);
+    expect(await her.takeBack()).toMatchObject({ ok: false, skippedPaths: [{ path: b }] });
+    await writeFile(b, "new\n");
+    expect(await her.takeBack()).toMatchObject({ ok: true, finished: true, restoredPaths: [b] });
+    expect(await readFile(a, "utf8")).toBe("MINE TOO\n");
+    expect(await readFile(b, "utf8")).toBe("ORIGINAL b.txt\n");
+    expect((await lstat(fresh)).isDirectory()).toBe(true);
+    expect(await her.takeBack()).toMatchObject({ ok: false, stopped: "already" });
+  });
+
+  it("is finished once he put the rest back himself, in a folder too", async () => {
+    const her = await herTools();
+    const deep = join(her.workspace, "sub", "deep", "d.txt");
+    await her.run("cp a.txt b.txt sub && cp a.txt sub/in.txt && cp a.txt sub/deep/d.txt");
+    await writeFile(deep, "MINE\n");
+    expect(await her.takeBack()).toMatchObject({ ok: false, skippedPaths: [{ path: deep }] });
+    await writeFile(deep, "ORIGINAL sub/deep/d.txt\n");
+    expect(await her.takeBack()).toMatchObject({ ok: false, unchanged: true, finished: true });
+    expect(await her.takeBack()).toMatchObject({ stopped: "already" });
+  });
+
+  it("does not make a folder again that it had put back and he took away", async () => {
+    const her = await herTools();
+    const sub = join(her.workspace, "sub");
+    await her.run("rm -r sub && echo new > a.txt");
+    await writeFile(join(her.workspace, "a.txt"), "MINE\n");
+    expect(await her.takeBack()).toMatchObject({ ok: false, skippedPaths: [{ why: "changed" }] });
+    expect((await lstat(sub)).isDirectory()).toBe(true);
+    await rm(sub, { recursive: true });
+    await her.takeBack();
+    await expect(lstat(sub)).rejects.toThrow("ENOENT");
   });
 });
 

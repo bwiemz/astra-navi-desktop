@@ -1,6 +1,12 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
-import { constants as fsConstants, type Stats } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  constants as fsConstants,
+  lstat as lstatCallback,
+  readdir as readdirCallback,
+  type PathLike,
+  type Stats,
+} from "node:fs";
 import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import { writeFileDurably } from "../durableFile.ts";
@@ -22,6 +28,8 @@ import type {
   DirectoryInventory,
   FileOwner,
   InventoryDefaults,
+  MarksAfter,
+  OmittedEntry,
   SnapshotDirFileEntry,
   SnapshotDirLink,
   SnapshotExecFn,
@@ -130,7 +138,7 @@ export function extractTmutilDate(nativeRef: string | undefined): string | null 
   return match?.[1] ?? null;
 }
 
-export async function lstatSafe(targetPath: string): Promise<{ stat: Stats | null; error?: string }> {
+export async function lstatSafe(targetPath: PathLike): Promise<{ stat: Stats | null; error?: string }> {
   try {
     return { stat: await lstat(targetPath) };
   } catch (err) {
@@ -312,6 +320,14 @@ export function marksOf(info: Stats): {
     mtimeMs: info.mtimeMs,
     ...(info.isFile() && info.nlink > 1 ? { inode: info.ino } : {}),
   };
+}
+
+/** Whether someone gave it another mode or owner after the action, as far as a record says. */
+export function marksSetSince(now: Stats, { modeAfter, ownerAfter }: MarksAfter): boolean {
+  return (
+    (modeAfter !== undefined && modeOf(now) !== modeAfter) ||
+    (ownerAfter !== undefined && (now.uid !== ownerAfter[0] || now.gid !== ownerAfter[1]))
+  );
 }
 
 /** Whether `info` still has the mode and the owner in `marks`, as far as a record holds them. */
@@ -563,10 +579,7 @@ export async function undoRefusal(
         return UNDO_REFUSAL_REASONS.outside;
       }
       // By name only: a link met inside the folder now is the plan's to skip, as above.
-      const back = relative(path, resolve(path, rel));
-      if (back === "" || back.startsWith("..") || isAbsolute(back)) {
-        return UNDO_REFUSAL_REASONS.outside;
-      }
+      if (!isBelow(path, resolve(path, rel))) return UNDO_REFUSAL_REASONS.outside;
     }
   }
   const folders: unknown = record.newFolders ?? [];
@@ -583,6 +596,14 @@ export async function undoRefusal(
     if (isBroadPath(folder, deps.home)) return UNDO_REFUSAL_REASONS.broad;
   }
   return null;
+}
+
+/**
+ * The name something is made under before it takes the place of `path`: in the same folder, and
+ * short whatever the name of `path` is, which may be as long as a name can be.
+ */
+export function undoTempPath(path: string): string {
+  return join(dirname(path), `.astra-undo-${randomUUID()}.tmp`);
 }
 
 /** Whether `path` is written as a place in `folder`, and is not that folder itself. */
@@ -629,6 +650,105 @@ export async function copyWithCow(
   return { usedReflink: false, usedApfsClone: false };
 }
 
+/** Where the link at `path` leads, as it is written; null when none is there or it is not text. */
+export async function linkTextAt(path: string): Promise<string | null> {
+  const bytes = await readlink(path, { encoding: "buffer" }).catch(() => null);
+  const text = bytes?.toString("utf8") ?? null;
+  return text !== null && bytes?.equals(Buffer.from(text)) === true ? text : null;
+}
+
+/** Off Windows a name is any bytes. One that is not text is not found by the text it reads as. */
+const NOT_TEXT = "\ufffd";
+
+/** The path to look up on the disk. */
+export const onDisk = ({ path, bytes }: OmittedEntry): string | Buffer =>
+  bytes === undefined ? path : Buffer.from(bytes, "base64");
+
+/**
+ * The names in `folder` that are not text, each as an entry that is left out of a copy; with
+ * them a name that is what one of them reads as, since the two are not told apart by a string.
+ */
+async function entriesNotText(folder: string): Promise<OmittedEntry[]> {
+  const names = await readdir(folder, { encoding: "buffer" });
+  const isText = (name: Buffer): boolean => name.equals(Buffer.from(name.toString("utf8")));
+  const read = new Set(names.filter((name) => !isText(name)).map((name) => name.toString("utf8")));
+  return names
+    .filter((name) => read.has(name.toString("utf8")))
+    .map((name) => ({
+      path: join(folder, name.toString("utf8")),
+      reason: "Its name is not text; it was omitted.",
+      bytes: Buffer.concat([Buffer.from(folder + sep), name]).toString("base64"),
+    }));
+}
+
+/** More than this left out of one folder is not looked through: it takes about 12 µs for each. */
+const MAX_LOOKED_AT = 50_000;
+
+/**
+ * How each of them and everything in it looks without a file being opened: another text once any
+ * of it was changed, by the date of its last change if by nothing else. Null from where on it is
+ * too much.
+ */
+export async function looksOf(entries: readonly OmittedEntry[]): Promise<(string | null)[]> {
+  const room = { left: MAX_LOOKED_AT };
+  const looks: (string | null)[] = [];
+  for (const entry of entries) looks.push(await lookOf(onDisk(entry), room));
+  return looks;
+}
+
+async function lookOf(place: string | Buffer, room: { left: number }): Promise<string | null> {
+  room.left -= 1;
+  if (room.left < 0) return null;
+  // Names are taken byte for byte. Windows has none that are not text, and finds a long path
+  // only by a string.
+  const byBytes = sep === "/";
+  const encoding = byBytes ? "latin1" : "utf8";
+  const found = (path: string): PathLike => (byBytes ? Buffer.from(path, encoding) : path);
+  const lookAt = (paths: readonly string[]): Promise<(Stats | null)[]> =>
+    new Promise((resolvePromise) => {
+      const infos: (Stats | null)[] = paths.map(() => null);
+      let waiting = paths.length;
+      if (waiting === 0) resolvePromise(infos);
+      paths.forEach((path, index) => {
+        lstatCallback(found(path), (error, info) => {
+          if (!error) infos[index] = info;
+          waiting -= 1;
+          if (waiting === 0) resolvePromise(infos);
+        });
+      });
+    });
+  const namesIn = (folder: string): Promise<string[] | null> =>
+    new Promise((resolvePromise) => {
+      readdirCallback(found(folder), { encoding }, (error, names) => {
+        resolvePromise(error ? null : names.sort());
+      });
+    });
+
+  const hash = createHash("sha256");
+  const add = (name: string, info: Stats | null): void => {
+    const { mode, uid, gid, size, ino, mtimeMs, ctimeMs } = info ?? {};
+    hash.update(`${name}\0${[mode, uid, gid, size, ino, mtimeMs, ctimeMs].join(" ")}\n`);
+  };
+  const top = Buffer.from(place).toString(encoding);
+  const [info = null] = await lookAt([top]);
+  add("", info);
+  const folders = info?.isDirectory() ? [top] : [];
+  for (let at = 0; at < folders.length; at += 1) {
+    const folder = folders[at] ?? "";
+    const names = await namesIn(folder);
+    // Closed to her now, and as closed when it is looked at again.
+    hash.update(names === null ? "-" : `${names.length}:`);
+    const paths = (names ?? []).map((name) => folder + sep + name);
+    room.left -= paths.length;
+    if (room.left < 0) return null;
+    for (const [index, inside] of (await lookAt(paths)).entries()) {
+      add(names?.[index] ?? "", inside);
+      if (inside?.isDirectory()) folders.push(paths[index] ?? "");
+    }
+  }
+  return hash.digest("hex");
+}
+
 export async function collectDirectoryInventory(
   dirPath: string,
   snapshotRootCanonical: string,
@@ -647,9 +767,9 @@ export async function collectDirectoryInventory(
   const links: SnapshotDirLink[] = [];
   const allRelPaths: string[] = [];
   const allDirRelPaths: string[] = [];
-  const allDirModes: number[] = [];
+  const allDirMarks: DirectoryInventory["allDirMarks"] = [];
   const captureErrors: { path: string; reason: string }[] = [];
-  const omittedEntries: { path: string; reason: string }[] = [];
+  const omittedEntries: OmittedEntry[] = [];
   const queue: string[] = [""];
   let totalBytes = 0;
   let truncated = false;
@@ -662,6 +782,12 @@ export async function collectDirectoryInventory(
     let entries;
     try {
       entries = await readdir(absDir, { withFileTypes: true });
+      if (entries.some((entry) => entry.name.includes(NOT_TEXT))) {
+        const left = await entriesNotText(absDir);
+        omittedEntries.push(...left);
+        const paths = new Set(left.map((entry) => entry.path));
+        entries = entries.filter((entry) => !paths.has(join(absDir, entry.name)));
+      }
     } catch (err) {
       captureErrors.push({
         path: absDir,
@@ -676,7 +802,7 @@ export async function collectDirectoryInventory(
       const abs = join(absDir, entry.name);
       const rel = relDir === "" ? entry.name : posix.join(relDir, entry.name);
       if (entry.isSymbolicLink()) {
-        const text = await readlink(abs).catch(() => null);
+        const text = await linkTextAt(abs);
         if (text !== null) links.push({ relPath: rel, text });
         else omittedEntries.push({ path: abs, reason: "Symbolic link could not be read." });
         continue;
@@ -698,7 +824,7 @@ export async function collectDirectoryInventory(
         }
         allDirRelPaths.push(rel);
         const { stat: folder } = await lstatSafe(abs);
-        allDirModes.push(folder ? modeOf(folder) : -1);
+        allDirMarks.push(folder && { mode: modeOf(folder), owner: [folder.uid, folder.gid] });
         queue.push(rel);
       } else if (entry.isFile()) {
         if (allRelPaths.length >= maxInventory) {
@@ -740,7 +866,7 @@ export async function collectDirectoryInventory(
     files,
     allRelPaths,
     allDirRelPaths,
-    allDirModes,
+    allDirMarks,
     links,
     truncated,
     inventoryTruncated,

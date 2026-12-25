@@ -43,13 +43,14 @@ export interface ActivityView {
 }
 
 const TONE_ICON: Record<ActivityTone, IconName> = { ok: "check", calm: "x", problem: "warn" };
+const TAKEN_BACK = { possible: "", partly: "Taken back in part", undone: "Taken back" } as const;
 /** Longer details are cut to this until he asks for the rest. */
 const DETAIL_CHARS = 160;
 
 type Filter = "all" | "undo" | "asked" | "problem";
 const FILTERS: Record<Filter, { words: string; keep: (entry: ActivityEntry) => boolean }> = {
   all: { words: "Everything", keep: () => true },
-  undo: { words: "What I can undo", keep: (entry) => entry.undo?.state === "possible" },
+  undo: { words: "What I can undo", keep: ({ undo }) => undo !== undefined && undo.state !== "undone" },
   asked: { words: "What I was asked about", keep: (entry) => entry.asked },
   problem: { words: "What did not work", keep: (entry) => entry.outcome === "failed" },
 };
@@ -119,10 +120,11 @@ export function createActivityView(container: HTMLElement, handlers: ActivityHan
     body.appendChild(el("b", "", words.title));
     if (entry.detail) body.appendChild(detailText(entry.detail));
     if (words.result) body.appendChild(el("p", "sub", words.result));
-    if (entry.undo?.state === "undone") body.appendChild(el("p", "sub", "Taken back"));
+    const took = TAKEN_BACK[entry.undo?.state ?? "possible"];
+    if (took) body.appendChild(el("p", "sub", took));
     node.append(time, mark, body);
     const { undo } = entry;
-    if (undo?.state === "possible") {
+    if (undo && undo.state !== "undone") {
       const back = button("Undo", "btn", "undo");
       back.setAttribute("aria-label", `Undo: ${words.title}, ${entry.detail.slice(0, 80)}`);
       back.addEventListener("click", () =>

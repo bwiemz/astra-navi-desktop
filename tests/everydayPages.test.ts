@@ -456,6 +456,19 @@ describe("the everyday pages' own RPCs", () => {
       });
       expect(await readFile(file, "utf8")).toBe("after");
       expect(await readFile(other, "utf8")).toBe("his");
+      // The rest of it is still there to be undone, and it is not called taken back.
+      expect(await call("activity.list")).toMatchObject({
+        entries: expect.arrayContaining([
+          expect.objectContaining({ detail: "tidy", undo: { id: snapshotId, state: "partly" } }),
+        ]),
+      });
+      await writeFile(other, "changed");
+      expect(await call("activity.undo", { id: snapshotId })).toEqual({
+        ok: false,
+        message:
+          'Only partly undone: 1 put back. Not as before: "link" (there was no copy of it).',
+      });
+      expect(await readFile(other, "utf8")).toBe("before");
     });
 
     it("undoes nothing that is not on her record", async () => {

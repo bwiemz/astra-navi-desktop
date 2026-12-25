@@ -64,7 +64,8 @@ export interface OrderList {
 export const ACTIVITY_PAGE = 100;
 export const MAX_ACTIVITY = 3_000;
 
-export type ActivityUndoState = "possible" | "undone";
+/** `partly`: some of it is back, and the rest can be tried again. */
+export type ActivityUndoState = "possible" | "partly" | "undone";
 
 export interface ActivityEntry {
   readonly key: string;

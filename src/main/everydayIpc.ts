@@ -70,7 +70,9 @@ const activity = z.object({
       asked: z.boolean(),
       by: z.enum(["her", "research", "mission", "user", "system"]),
       dryRun: z.boolean().optional(),
-      undo: z.object({ id: z.string(), state: z.enum(["possible", "undone"]) }).optional(),
+      undo: z
+        .object({ id: z.string(), state: z.enum(["possible", "partly", "undone"]) })
+        .optional(),
     }),
   ),
 });

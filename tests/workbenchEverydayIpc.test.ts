@@ -86,6 +86,21 @@ describe("the everyday pages' channels", () => {
     expect(calls).toEqual([]);
   });
 
+  it("lets her record through with every state an undo can be in", async () => {
+    const entries = (["possible", "partly", "undone"] as const).map((state) => ({
+      key: state,
+      at: "2026-12-01T10:00:00.000Z",
+      tool: "write_file",
+      detail: "a.txt",
+      outcome: "done",
+      asked: true,
+      by: "her",
+      undo: { id: `snap-${state}`, state },
+    }));
+    answer = () => ({ ok: true, entries, more: false });
+    expect(await ask("everyday:activity", 60)).toEqual({ ok: true, entries, more: false });
+  });
+
   it("says so when she does not answer, or answers something else, instead of showing an empty list as true", async () => {
     answer = () => {
       throw new Error("gone");

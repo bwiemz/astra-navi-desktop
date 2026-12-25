@@ -29,6 +29,7 @@ export type FileOwner = readonly [uid: number, gid: number];
 
 export interface MarksAfter {
   modeAfter?: number;
+  ownerAfter?: FileOwner;
   mtimeMsAfter?: number;
 }
 
@@ -36,6 +37,19 @@ export interface MarksAfter {
 export interface SnapshotDirLink {
   relPath: string;
   text: string;
+}
+
+/** What a copied folder holds that is not copied: `.git`, a pipe, a name that is not text. */
+export interface OmittedEntry {
+  /** As it is shown. */
+  path: string;
+  reason: string;
+  /** In base64, the path by its bytes, where they are not text (`onDisk`). */
+  bytes?: string;
+  /** How it looked before (`looksOf`); null when that is not known. An older record has none. */
+  look?: string | null;
+  /** Whether it looked the same after the change. */
+  unchanged?: boolean;
 }
 
 export interface SnapshotTargetEntry {
@@ -57,10 +71,10 @@ export interface SnapshotTargetEntry {
   inode?: number;
   dirManifest?: SnapshotDirFileEntry[];
   dirSubdirs?: string[];
-  /** The mode of each of `dirSubdirs`, in the same order. */
-  dirSubdirModes?: number[];
+  /** Of each of `dirSubdirs`, in the same order. */
+  dirSubdirMarks?: DirectoryInventory["allDirMarks"];
   dirLinks?: SnapshotDirLink[];
-  dirOmittedEntries?: { path: string; reason: string }[];
+  dirOmittedEntries?: OmittedEntry[];
   dirTruncated?: boolean;
   dirPreExistingPaths?: string[];
   dirInventoryTruncated?: boolean;
@@ -69,13 +83,14 @@ export interface SnapshotTargetEntry {
   sha256After?: string | null;
   linkAfter?: string;
   modeAfter?: number;
+  ownerAfter?: FileOwner;
   mtimeMsAfter?: number;
   dirAfterHashes?: Record<string, string>;
   dirAfterDirs?: string[];
   dirAfterLinks?: SnapshotDirLink[];
   /** What the folder held afterwards that is never looked into (`.git`, a pipe). */
-  dirAfterOmitted?: string[];
-  /** The mode and the date afterwards of what was in the folder before as well. */
+  dirAfterOmitted?: OmittedEntry[];
+  /** Afterwards, of what there is a copy of and of what was new. */
   dirAfterMarks?: Record<string, MarksAfter>;
   captureErrors?: { path: string; reason: string }[];
 }
@@ -89,7 +104,12 @@ export interface SnapshotRecord {
   nativeRef?: string;
   workspace?: string;
   actionSeq?: number;
+  /** Everything is back, or was put back by hand. An undo that did only a part does not set it. */
   undoneAt?: string;
+  /** What an undo that did only a part has put back. That is his again: a later try leaves it. */
+  putBack?: string[];
+  /** Of those, what is not as before all the same, and will not be. */
+  putBackBut?: LeftAlone[];
   postChangeRecordedAt?: string;
   partial?: boolean;
   preUndoSnapshotId?: string;
@@ -125,10 +145,10 @@ export interface CapturePreChangeRequest {
 
 /**
  * Why a place is not as before after an undo: it was changed since, there was no copy of it,
- * the same file has another name that keeps the new text, it belongs to someone else now, or
- * it can't be put back safely.
+ * the same file has another name that keeps the new text, it belongs to someone else now, it is
+ * back but keeps the rights it was given since, or it can't be put back safely.
  */
-export type LeftWhy = "changed" | "noCopy" | "otherName" | "owner" | "unsafe";
+export type LeftWhy = "changed" | "noCopy" | "otherName" | "owner" | "rights" | "unsafe";
 
 export interface LeftAlone {
   path: string;
@@ -155,6 +175,8 @@ export interface UndoResult {
   partial?: boolean;
   /** Everything there is a copy of is already as it was: nothing had to be put back. */
   unchanged?: true;
+  /** Nothing of it is left to undo, now or by an earlier try. */
+  finished?: true;
   /** As in `CapturePreChangeRequest`. */
   onlyFolder?: true;
   /** Nothing was touched: it had been undone before, or no copy of the present could be kept. */
@@ -242,13 +264,13 @@ export interface DirectoryInventory {
   }[];
   allRelPaths: string[];
   allDirRelPaths: string[];
-  /** The mode of each of `allDirRelPaths`, in the same order; -1 when it could not be read. */
-  allDirModes: number[];
+  /** Of each of `allDirRelPaths`, in the same order; null when they could not be read. */
+  allDirMarks: ({ mode: number; owner: FileOwner } | null)[];
   links: SnapshotDirLink[];
   truncated: boolean;
   inventoryTruncated: boolean;
   captureErrors: { path: string; reason: string }[];
-  omittedEntries: { path: string; reason: string }[];
+  omittedEntries: OmittedEntry[];
 }
 
 export type PlannedUndoOp =
@@ -266,7 +288,13 @@ export type PlannedUndoOp =
       owner?: FileOwner;
       mtimeMs?: number;
     }
-  | { kind: "restore-file"; target: SnapshotTargetEntry; curIsDir: boolean }
+  | {
+      kind: "restore-file";
+      target: SnapshotTargetEntry;
+      curIsDir: boolean;
+      /** Those he gave it since, which it keeps. */
+      rights?: { mode: number; owner: FileOwner };
+    }
   | { kind: "prepare-dir"; path: string; removeNonDir: boolean; mkdirNeeded: boolean }
   | {
       kind: "restore-dir-item";
@@ -274,4 +302,5 @@ export type PlannedUndoOp =
       item: SnapshotDirFileEntry;
       dstPath: string;
       curIsDir: boolean;
+      rights?: { mode: number; owner: FileOwner };
     };
