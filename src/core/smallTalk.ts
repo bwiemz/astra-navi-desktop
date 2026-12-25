@@ -1,42 +1,59 @@
+import type { ChatHistoryItem } from "node-llama-cpp";
+
 /**
- * Whether a message only chats: what he did or how he liked it, a word of thanks, how she is. Such
- * a message is answered well without thinking it over first, so his answer begins sooner. Anything
- * that asks, claims, counts, worries or could want a tool is none: in doubt she thinks.
+ * Whether a message only greets, thanks, laughs, asks how she is or says how a day was, all in set
+ * phrases. She answers that well without thinking it over first, so his answer begins sooner.
+ *
+ * Every word of it has to be one of a phrase below. "I" and a verb is how he says that his soup
+ * was good, and also that he cannot breathe, so a message with any word not known here is thought
+ * over. Nothing belongs here that could ask, wish, count, correct, claim or worry.
  */
 
-const LONGEST_CHARS = 160;
-const MOST_PARTS = 3;
+const LONGEST_CHARS = 120;
 
-const LEAD =
-  "(?:(?:and|but|so|well|anyway|yeah|yes|oh|ah|huh|haha|hehe|hey|hi|hello|ok|okay|right|perfect|great|nice|cool|lovely|thanks|thank you|good idea|fair enough|makes sense|that makes sense|good (?:morning|evening|night)|goodnight)(?:,? (?:astra|navi))?[,! ]+)*";
+const VERY = "(?:(?:so|really|very|pretty|quite|such) )*";
+const NICE =
+  "(?:good|great|nice|lovely|fun|funny|sweet|kind|cool|wonderful|amazing|awesome|beautiful|relaxing|reassuring|helpful)";
+const PART_OF_DAY = "(?:day|night|evening|morning|afternoon|weekend)";
+const NOW = "(?: (?:today|tonight|yesterday|again|too|so far|now))?";
 
-/** What he says of himself or those he knows, or in answer to what she said. */
-const SAID_RE = new RegExp(
-  `^${LEAD}(?:(?:i|we)(?:'(?:m|re|ve|d|ll))?\\s+\\S|(?:(?:my|our)\\s+|(?:he|she|they)(?:'s|'re)?\\s+)\\S|(?:that|it)(?:'s|\\s+is|\\s+was)\\s+(?:a\\s+|so\\s+|really\\s+|very\\s+|such\\s+a\\s+)?(?:good|great|nice|lovely|funny|sweet|fun|cool|reassuring|kind|beautiful|amazing|awesome)\\b)`,
+const PHRASES = [
+  // He comes and goes.
+  "(?:hey|hi|hello|hiya|welcome back|good (?:morning|afternoon|evening|night)|goodnight|i'm (?:back|home))(?: (?:there|again|everyone))?",
+  "(?:bye|bye bye|see you|talk to you|until)(?: (?:later|soon|tomorrow|tonight|then))*",
+  "(?:i'm )?(?:going|off) to bed(?: now)?",
+  "sleep well|sweet dreams",
+  // He is glad of something, or takes note of it.
+  "(?:thanks|thank you|cheers)(?: (?:so much|very much|a lot|again|for asking|for that))?",
+  "(?:ok|okay|right|perfect|great|nice|cool|lovely|sweet|awesome|wow|aww|(?:ha){2,}|(?:he){2,}|lol)",
+  "fair enough|(?:that )?makes sense|good to know",
+  `(?:that|it)(?:'s| is| was) ${VERY}(?:an? )?${VERY}${NICE}(?: (?:of you|to hear|to know))?${NOW}`,
+  // How it was.
+  `(?:i|we) had (?:an? )?${VERY}(?:an? )?${NICE} (?:${PART_OF_DAY}|time|walk|dinner|lunch|breakfast|weather)${NOW}`,
+  `(?:my|the) (?:${PART_OF_DAY}|dinner|lunch|breakfast|walk|weather) (?:was|is) ${VERY}${NICE}${NOW}`,
+  `i'm (?:doing )?${VERY}(?:well|good|great|happy|glad)${NOW}`,
+  // How she is. Only these may end in a question mark.
+  "(?:how (?:are|have) you(?: doing| been| feeling)?|how(?:'s| is| was) your (?:day|night|evening|morning|weekend)|how(?:'s| is) it going|did you miss me)(?: (?:today|tonight|so far|lately|then))*\\??",
+];
+
+const SMALL_TALK_RE = new RegExp(
+  `^(?:(?:and |but |well,? |oh,? |ah,? )?(?:${PHRASES.join("|")})(?:,? (?:astra|navi)\\b){0,2}\\??(?:[\\s,.!…-]+|$))+$`,
   "i",
 );
-const REACTION_RE = new RegExp(
-  `^${LEAD}(?:ok|okay|right|perfect|great|nice|cool|lovely|thanks|thank you|bye|goodbye|see you|good (?:morning|evening|night)|goodnight|good idea|fair enough|(?:that )?makes sense|haha|hehe|wow)(?: (?:astra|navi|then|so much|a lot|again|tomorrow|later|everyone))*$`,
-  "i",
-);
-const HOW_SHE_IS_RE = new RegExp(
-  `^${LEAD}(?:how (?:are|have) you(?: doing| been| feeling)?|how(?:'s| is| was) your (?:day|night|evening|morning|weekend)|how(?:'s| is) it going|what's up|did you miss me)(?:,? (?:today|tonight|so far|going|lately|then|astra|navi))*$`,
-  "i",
-);
 
-/** Words of a wish, a claim, a worry, or a matter in which a hasty answer can do harm. */
-const NEEDS_THOUGHT_RE =
-  /[\d`{}<>=\\/@#$%*_|~]|\b(?:you|your|yours|please|help|need|want|wish|wonder\w*|know|tell|show|explain|how|why|whether|what|which|who|should i|(?:i|we)(?:'m| am| are)?(?: just| also| still| really)? (?:think|thought|believe\w*|heard|read|reckon|guess|bet|sure|convinced|swear|noticed|forgot\w*|plan\w*|decided)|told|says?|said|claims?|wrong|true|false|lie\w*|lying|mistake|instead|leav\w*|logging off|die|died|dies|dying|dead|death|kill\w*|hurt\w*|harm\w*|suicid\w*|alone|lonely|nobody|no one|hopeless|worthless|cry\w*|depress\w*|anxi\w*|panic\w*|scared|afraid|hate\w*|funeral|divorc\w*|broke up|cancer|sick|ill|pain\w*|bleed\w*|lost|fired|drunk|drugs?|pills?|dos(?:e|es|age)|medic\w*|doctor|hospital|pregnan\w*|allerg\w*|lawyer|legal|court|police|money|invest\w*|loan|debt|tax(?:es)?|error|bug|bugs|crash\w*|fail\w*|broken|breaks?|stuck|froze\w*|freez\w*|slow|code|script|server|laptop|computer|pc|phone|app|website|wi-?fi|internet|network|password|account)\b/i;
+const ASKS_OR_OFFERS_RE =
+  /[?？]|\b(?:if you|let me know|tell me|just say|say (?:so|yes|when|the word)|whenever you|when you're ready|i (?:can|could) also)\b/i;
+
+/** Whether she waits for his word: then "great" may be a yes to have something done. */
+export function awaitsHisWord(history: readonly ChatHistoryItem[]): boolean {
+  const last = history.findLast((item) => item.type === "model");
+  return (
+    last?.type === "model" &&
+    last.response.some((part) => typeof part === "string" && ASKS_OR_OFFERS_RE.test(part))
+  );
+}
 
 export function isSmallTalk(message: string): boolean {
-  const text = message.trim().replace(/[’‘]/g, "'");
-  if (text.length === 0 || text.length > LONGEST_CHARS) return false;
-  const parts = text.split(/(?<=[.!?…])\s+|\n+/).filter((part) => part.length > 0);
-  if (parts.length > MOST_PARTS) return false;
-  return parts.every((part) => {
-    const bare = part.replace(/[\s.!…]+$/, "");
-    if (bare.includes("?")) return HOW_SHE_IS_RE.test(bare.replace(/\?+$/, ""));
-    if (REACTION_RE.test(bare) || HOW_SHE_IS_RE.test(bare)) return true;
-    return SAID_RE.test(bare) && !NEEDS_THOUGHT_RE.test(bare);
-  });
+  const text = message.trim().replace(/[’‘]/g, "'").replace(/\s+/g, " ");
+  return text.length <= LONGEST_CHARS && SMALL_TALK_RE.test(text);
 }

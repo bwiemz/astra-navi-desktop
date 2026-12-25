@@ -208,7 +208,7 @@ describe("reading the start of a message that is about to come", () => {
   });
 
   it("reads it again once, when a request of another kind took its place", async () => {
-    const { backend, sent } = await onServer({ cacheRamMb: 0 });
+    const { backend, sent } = await onServer({ server: { cacheRamMb: 0 } });
     await backend.prewarmSlot0Prefix();
     expect((await backend.prewarmSlot0Prefix()).skippedReason).toBe("already-warm");
     expect(sent).toHaveLength(1);
