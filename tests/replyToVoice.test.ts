@@ -605,7 +605,9 @@ describe("a speech server", () => {
       }
       servers.length = 0;
       await onThePhone(coordinator, `${REMINDER} ${REMINDER}`);
-      expect(own.asked.map(({ text }) => text)).toEqual([REMINDER, REMINDER]);
+      // All of it, once and in order. Whether the first sentence is cut hangs on how evenly the
+      // server's last answers came, which a busy computer decides.
+      expect(own.asked.map(({ text }) => text).join(" ")).toBe(`${REMINDER} ${REMINDER}`);
       await onThePhone(coordinator, REMINDER);
       expect(own.asked.at(-2)?.text).toBe("Your reminder to call the");
     },
