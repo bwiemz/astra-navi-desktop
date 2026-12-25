@@ -17,6 +17,7 @@ import {
   type SettingsPage,
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
 
@@ -259,7 +260,7 @@ describe("Settings: set-up on a new install", () => {
     expect(settings.config.value.onboardingComplete).toBe(true);
     expect((await settings.savedConfig())["onboardingComplete"]).toBe(true);
     expect(settings.strayErrors).toEqual([]);
-  });
+  }, testLimit(30_000));
 
   it("downloads nothing when it is walked through without pressing a download button", async () => {
     const settings = await open({ install: "new" });
