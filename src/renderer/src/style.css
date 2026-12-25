@@ -854,7 +854,7 @@ body[data-asking="true"] .live-reply {
 */
 .reply.is-streaming
   :is(
-    :is(p, h3, h4, pre > code):last-child,
+    :is(p, h3, h4, .line):last-child,
     li:last-child:not(:has(> :is(p, h3, h4, ul, ol, blockquote, div, hr))),
     td:not(:empty):not(:has(~ :not(:empty)))
   ):not(.is-streaming :not(:last-child) *)::after,
@@ -1169,6 +1169,8 @@ body[data-asking="true"] .live-reply {
 /* Long lines go on below, so nothing of a command is out of sight at the side. */
 .code-box pre {
   padding: 3px 11px 9px;
+  /* Lines as far apart as those of her words, though the letters are smaller. */
+  line-height: 1.5em;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
@@ -1180,9 +1182,15 @@ body[data-asking="true"] .live-reply {
 }
 
 .code-box code {
+  display: block;
   padding: 0;
   background: none;
   color: var(--starlight);
+}
+
+/* A box of its own for each line, so that a word that arrives lays out one line and not all. */
+.code-box .line {
+  display: block;
 }
 
 /* When what she said and what actually happened do not match. */
