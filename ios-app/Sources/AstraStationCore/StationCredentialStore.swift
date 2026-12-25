@@ -54,14 +54,37 @@ public actor StationCredentialStore: StationSessionSource {
             session = nil
             return
         }
-        if secrets.read(Self.deviceTokenName) != token {
-            guard secrets.write(token, for: Self.deviceTokenName) else {
-                // Without the token the session is no use: stay signed out.
-                session = nil
-                return
-            }
+        guard keep(token) else {
+            // Without the token the session is no use: stay signed out.
+            session = nil
+            return
         }
         session = newSession
+    }
+
+    /// The page is paired with `token`, before anybody has signed in. A session opened under
+    /// another token is over.
+    @discardableResult
+    public func takeDeviceToken(_ token: String) -> Bool {
+        guard StationSecretShape.isDeviceToken(token) else { return false }
+        if secrets.read(Self.deviceTokenName) != token { session = nil }
+        return keep(token)
+    }
+
+    /// A PC accepted this phone's pairing code and gave it `deviceToken`: from here on that
+    /// is the paired PC. Whatever was kept for the one before it is replaced or dropped.
+    /// False, and nothing changed, when a part is not what it should be.
+    public func adopt(address newAddress: StationAddress, pin newPin: StationPin, deviceToken: String) -> Bool {
+        guard StationSecretShape.isDeviceToken(deviceToken), keep(deviceToken) else { return false }
+        address = newAddress
+        pin = newPin
+        session = nil
+        return true
+    }
+
+    private func keep(_ token: String) -> Bool {
+        if secrets.read(Self.deviceTokenName) == token { return true }
+        return secrets.write(token, for: Self.deviceTokenName)
     }
 
     /// Forgets the pairing: the device token and whatever session there was.

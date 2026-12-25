@@ -134,6 +134,16 @@ public struct HybridRecoveryProposal: Codable, Identifiable, Equatable, Sendable
             && recoveryAttempt <= min(maxAttempts, Self.hardMaxAttempts)
     }
 
+    /// The longest preview the PC sends (`MAX_PREVIEW_CHARS` in `src/core/missionInbox.ts`). It
+    /// cuts a longer one there without saying so.
+    public static let previewLimit = 500
+
+    /// True when the command may go on after what is shown. Nobody can agree to what they
+    /// can't read, so such a step is answered at the PC.
+    public var mayBeCutShort: Bool {
+        proposedCommandPreview.utf16.count >= Self.previewLimit
+    }
+
     /// Clamped display cap (`1...2`).
     public var boundedMaxAttempts: Int {
         max(1, min(maxAttempts, Self.hardMaxAttempts))
@@ -713,6 +723,9 @@ public actor HybridRecoveryClient {
         }
         if proposal.effectivePcOnly {
             return .failure(.pcOnlyApproval(reason: HybridRecoveryProposal.pcOnlyDefaultReason))
+        }
+        if allow, proposal.mayBeCutShort {
+            return .failure(.pcOnlyApproval(reason: "The command is too long to be shown here whole."))
         }
         return await decideRecovery(
             proposalId: proposal.proposalId,
