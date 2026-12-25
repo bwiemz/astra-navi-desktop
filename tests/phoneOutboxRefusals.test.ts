@@ -257,6 +257,11 @@ describe("the iOS offline outbox and what the station answers", () => {
     expect(station).toMatch(/Text\(outboxRefusals \?\? ""\)/);
     // What is queued goes out when the page's user has signed in, under that session.
     expect(station).toMatch(/onSignedIn: \{ sendQueued\(\) \}/);
+    // By itself the app says only what is refused for good: that somebody has to sign in is the
+    // page's to say, and an alert for it would come back with every try.
+    expect(station).toMatch(
+      /saysWhatHoldsItBack \? flushed\.notice : flushed\.refusalSummary\s*if let notice = words/,
+    );
     // One queue in the app: two copies over one file would overwrite each other.
     for (const source of [intents, station]) {
       expect(source).not.toMatch(/OfflineOutboxQueue\(\)/);

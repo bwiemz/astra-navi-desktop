@@ -38,7 +38,7 @@ public struct AstraStationIntents: AppIntentsPackage {}
 public struct AskAstraIntent: AppIntent {
     public static var title: LocalizedStringResource = "Ask Astra Navi"
     public static var description = IntentDescription(
-        "Sends her a message over your own PC, or keeps it until your PC can be reached."
+        "Sends her a message over your own PC, or keeps it on this phone until Astra is open here and your PC answers."
     )
 
     @Parameter(title: "Prompt")
@@ -68,7 +68,7 @@ public struct AskAstraIntent: AppIntent {
             return .result(dialog: "\(message)")
         }
         if saved != nil {
-            return .result(dialog: "Kept on this phone. It goes out when your PC can be reached.")
+            return .result(dialog: "Kept on this phone. Open Astra once your PC is back: it goes out when you are signed in.")
         }
         return .result(dialog: "Say what Astra should hear.")
     }

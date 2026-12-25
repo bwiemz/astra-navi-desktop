@@ -322,6 +322,35 @@ describe("the iPhone and iPad app", () => {
     expect(home).toMatch(/func push\(_ credentials: StationCredentials\)/);
   });
 
+  it("sends what waits when it can, and promises no more than that", async () => {
+    const home = await app("AstraStationApp.swift");
+    const body = (name: string): string =>
+      new RegExp(`private func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(home)?.[0] ?? "";
+    // The app comes to the front, its owner unlocks it, the page is there again.
+    for (const moment of ["sceneChanged", "unlocked"]) {
+      expect(body(moment), moment).toContain("sendWaiting()");
+    }
+    expect(body("pageChanged")).toMatch(/case \.ready:\s*(?:\/\/[^\n]*\s*)*sendWaiting\(\)/);
+    // Only for the phone's owner, in front of the app, and only under a sign-in.
+    const send = body("sendWaiting");
+    expect(send).toContain("guard isPaired, isUnlocked, currentPhase == .active else { return }");
+    expect(send).toContain("credentials()?.session != nil");
+    expect(body("sendOutbox")).toMatch(/flushed\.heldBack == nil[\s\S]*tryAgainLater\(\)/);
+
+    // Without a sign-in nothing goes out, and none survives a restart: each promise says so.
+    const states = await app("StationStateViews.swift");
+    const intents = await app("AstraAppIntents.swift");
+    const ask = /struct AskAstraIntent[\s\S]*?\n\}\n/.exec(intents)?.[0] ?? "";
+    const settings = await app("CompanionSettingsView.swift");
+    for (const source of [states, ask, settings]) {
+      const promises = [...source.matchAll(/"([^"]*\b(?:go|goes) out\b[^"]*)"/g)].map(
+        (found) => found[1],
+      );
+      expect(promises.length).toBeGreaterThan(0);
+      for (const promise of promises) expect(promise).toMatch(/you are signed in/);
+    }
+  });
+
   it("covers what it shows in the app switcher and locks again after a while", async () => {
     const home = await app("AstraStationApp.swift");
     expect(home.match(/\.overlay \{ appSwitcherCover \}/g)).toHaveLength(2);

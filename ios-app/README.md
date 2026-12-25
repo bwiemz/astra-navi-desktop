@@ -8,11 +8,11 @@ Two ways to use Astra Station from an iPhone, iPad, or Apple Watch on your home 
 
 2. **Native SwiftUI Package (`ios-app/Sources/`) & XcodeGen App Spec (`ios-app/project.yml`):**
 
-   *Set-up:* on the PC open **Settings → Phone** and let it show the pairing code, then scan it in the app. The app asks before it pairs, checks the PC's certificate against the code, and hands the one-time code in itself. Address and fingerprint can be typed in as well, with a button that tests the connection. The pairing is kept in the Keychain and survives a restart; you still sign in with your password each time.
+   *Set-up:* on the PC open **Settings**, choose **Phone & devices** and press **Show a pairing code**, then scan it in the app. The app asks before it pairs, checks the PC's certificate against the code, and hands the one-time code in itself. Address and fingerprint can be typed in as well, with a button that tests the connection. The pairing is kept in the Keychain and survives a restart; you still sign in with your password each time.
 
-   *Settings:* the Station page's own settings open the app's (**This phone**). Technical details are folded away there, and **Forget this PC** removes the pairing, the waiting messages and what the widgets show from this phone and its watch. Pairing with another PC does the same with the one before.
+   *Settings:* the Station page's own settings open the app's (**This phone**). Technical details are folded away there, and **Unpair this phone** removes the pairing, the waiting messages and what the widgets show from this phone and its watch. Pairing with another PC does the same with the one before. **Forget this pairing** on the page does too, but keeps the waiting messages for that PC.
 
-   *When the PC can't be reached* the app says so, says why, and tries again by itself after 5, 10, 20 and then every 30 seconds, and as soon as the network is back. It locks after 5 minutes in the background and is covered in the app switcher.
+   *When the PC can't be reached* the app says so, says why, and tries again by itself after 5, 10, 20 and then every 30 seconds, and as soon as the network is back. Messages kept on the phone go out while the app is open, unlocked and somebody is signed in; after a restart that takes a new sign-in. It locks after 5 minutes in the background and is covered in the app switcher.
 
    **`AstraStationCore`** (`Sources/AstraStationCore/`) is cross-platform companion logic (Foundation, Security, CryptoKit only — zero UIKit/SwiftUI/WebKit/AVFoundation/WidgetKit/ActivityKit/FoundationModels/AppIntents), shared across iOS 16+, watchOS 9+, and macOS 13+ (for `swift test`):
    - `StationPin.swift`, `PinnedSessionDelegate.swift` — SHA-256 leaf-certificate pinning (full 64-hex DER digest). Rejects mismatches and redirects fail-closed with no fallback to system trust.

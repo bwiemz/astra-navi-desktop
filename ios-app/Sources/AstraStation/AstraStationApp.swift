@@ -46,6 +46,8 @@ struct StationHomeView: View {
     private static let locksAfter: TimeInterval = 5 * 60
 
     @Environment(\.scenePhase) private var scenePhase
+    /// The same, for what runs later: a closure keeps the environment of when it was made.
+    @State private var currentPhase: ScenePhase = .inactive
     @StateObject private var presence = PresenceReporter()
     @StateObject private var page = StationPageModel()
     @StateObject private var pairing = StationPairingModel()
@@ -76,6 +78,9 @@ struct StationHomeView: View {
     /// kept them all for later: said here.
     @State private var outboxRefusals: String?
     @State private var waitingMessages = 0
+    /// The next try to send what waits, and how many in a row didn't get through.
+    @State private var nextTry: Task<Void, Never>?
+    @State private var failedTries = 0
     @State private var hint: String?
     @State private var voice: StationCompanionBridge.VoiceState = .idle
     @State private var liveMood: AstraMood = .neutral
@@ -396,6 +401,9 @@ struct StationHomeView: View {
     /// What the app, the widget and the lock screen know of a PC goes with it. What was asked
     /// for before and is answered later is dropped by whoever asked (`pairingNumber`).
     private func dropWhatThePCSaid() {
+        nextTry?.cancel()
+        nextTry = nil
+        failedTries = 0
         outboxRefusals = nil
         continuity.forget()
         presence.forgetAnswers()
@@ -486,7 +494,8 @@ struct StationHomeView: View {
     private func pageChanged() {
         switch page.phase {
         case .ready:
-            break
+            // The PC answers.
+            sendWaiting()
         case .loading, .unreachable:
             if voice != .idle {
                 voice = .idle
@@ -532,6 +541,7 @@ struct StationHomeView: View {
     // MARK: - the app comes and goes
 
     private func start() async {
+        if currentPhase == .inactive { currentPhase = scenePhase }
         syncNonSecretPairingToAppGroup()
         await StationCredentialStore.shared.setStation(address: stationUrlString, pinHex: stationCertSha256)
         if isPaired, presence.enabled { presence.start() }
@@ -540,6 +550,7 @@ struct StationHomeView: View {
     }
 
     private func sceneChanged(to phase: ScenePhase) {
+        currentPhase = phase
         switch phase {
         case .background:
             if leftAt == nil { leftAt = Date() }
@@ -552,6 +563,7 @@ struct StationHomeView: View {
             leftAt = nil
             page.cameToFront()
             talkIfAsked()
+            sendWaiting()
         default:
             break
         }
@@ -567,7 +579,7 @@ struct StationHomeView: View {
     private func syncLiveActivity() {
         #if canImport(ActivityKit)
         if #available(iOS 16.2, *) {
-            let phase = scenePhase
+            let phase = currentPhase
             let isTalking = voice != .idle && phase != .background
             let mission = self.mission
             let mood = liveMood
@@ -595,7 +607,7 @@ struct StationHomeView: View {
         Task { @MainActor in
             let store = StationCredentialStore.shared
             let pairing = await store.pairingNumber
-            await sendOutbox()
+            await sendOutbox(saysWhatHoldsItBack: true)
             guard await store.pairingNumber == pairing else { return }
 
             let pendingCard = await continuity.refreshPending()
@@ -621,7 +633,26 @@ struct StationHomeView: View {
         }
     }
 
-    private func sendOutbox() async {
+    /// Sends what waits as soon as it can: somebody is signed in, the phone's owner is in front
+    /// of the app, and the PC answers. While it doesn't, the app tries again by itself.
+    private func sendWaiting() {
+        nextTry?.cancel()
+        nextTry = nil
+        guard isPaired, isUnlocked, currentPhase == .active else { return }
+        Task { @MainActor in
+            let waiting = await outbox.list()
+            guard !waiting.isEmpty,
+                  await StationCredentialStore.shared.credentials()?.session != nil
+            else {
+                return
+            }
+            // The person asked for nothing now. That they have to sign in again is the page's
+            // to say, and what waits is sent then.
+            await sendOutbox(saysWhatHoldsItBack: false)
+        }
+    }
+
+    private func sendOutbox(saysWhatHoldsItBack: Bool) async {
         let store = StationCredentialStore.shared
         let queue = outbox
         let pairing = await store.pairingNumber
@@ -631,8 +662,27 @@ struct StationHomeView: View {
         let left = await queue.list().count
         waitingMessages = left
         guard await store.pairingNumber == pairing else { return }
-        if let notice = flushed.notice {
+        let words = saysWhatHoldsItBack ? flushed.notice : flushed.refusalSummary
+        if let notice = words {
             outboxRefusals = notice
+        }
+        // Held back for a sign-in or an account: trying again soon would change nothing.
+        guard left > 0, flushed.heldBack == nil else {
+            failedTries = 0
+            return
+        }
+        failedTries += 1
+        tryAgainLater()
+    }
+
+    private func tryAgainLater() {
+        nextTry?.cancel()
+        let seconds = StationReconnect.wait(afterFailures: failedTries)
+        nextTry = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(seconds) * 1_000_000_000)
+            guard !Task.isCancelled else { return }
+            nextTry = nil
+            sendWaiting()
         }
     }
 
@@ -676,6 +726,7 @@ struct StationHomeView: View {
             readHeldLink()
         }
         talkIfAsked()
+        sendWaiting()
     }
 }
 
