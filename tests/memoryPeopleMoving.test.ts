@@ -1196,6 +1196,32 @@ describe("remember, when it is not told which note is corrected", () => {
       "My dentist isn't Dr. Berg, it's Dr. Holm",
       "Captain's dentist is Dr. Holm",
     ],
+    // He had named the wrong thing.
+    [
+      "Captain's dishwasher is broken",
+      "Actually the washing machine is broken",
+      "Captain's washing machine is broken",
+    ],
+    [
+      "Captain's couch is from IKEA",
+      "Actually the sofa is from IKEA",
+      "Captain's sofa is from IKEA",
+    ],
+    [
+      "Captain's party is in Paris",
+      "Actually the wedding is in Paris",
+      "Captain's wedding is in Paris",
+    ],
+    [
+      "Captain's meeting is on Tuesday",
+      "Actually the workshop is on Tuesday",
+      "Captain's workshop is on Tuesday",
+    ],
+    [
+      "Captain's MRI is on Tuesday",
+      "Actually the MRI is on Thursday, and the CT too",
+      "Captain's MRI is on Thursday",
+    ],
   ])("puts the correction in the place of: %s", async (older, said, text) => {
     expect((await setsAside("fact", older, said, text)).gone).toBe(true);
   });
@@ -1335,6 +1361,22 @@ describe("remember, when it is not told which note is corrected", () => {
       "One of Captain's kids is not allergic to nuts",
     ],
     ["Captain and Mia eat meat", "Actually Mia doesn't eat meat", "Mia does not eat meat"],
+    // He says himself that both hold.
+    [
+      "Captain's oven is a Bosch",
+      "Actually the dishwasher is a Bosch too",
+      "Captain's dishwasher is a Bosch",
+    ],
+    [
+      "Captain's dentist appointment is on Friday",
+      "Actually the doctor appointment is also on Friday",
+      "Captain's doctor appointment is on Friday",
+    ],
+    [
+      "Captain's oven is a Bosch",
+      "Actually the dishwasher is a Bosch, not a Miele",
+      "Captain's dishwasher is a Bosch",
+    ],
   ])("leaves the note he did not correct: %s", async (older, said, text) => {
     const { gone, answer } = await setsAside("fact", older, said, text);
     expect(gone).toBe(false);

@@ -122,15 +122,24 @@ const LEAD_IN = /^\W*(?:(?:no|actually|sorry|oh|wait|hey|well|and|but|so)\b\W*)+
 /** Whoever denies more in one message is not putting one note right; it may be a pasted text. */
 const DENIALS_READ = 20;
 
-/** Reads what a message of his denies, once for all the notes it is held against. */
-export function readDenyingSentences(said: string): DenyingSentence[] {
-  const found: DenyingSentence[] = [];
+/** What matters in his own message for telling which older note he puts right. */
+export interface OwnerMessage {
+  denials: readonly DenyingSentence[];
+  /** "My fridge is a Samsung too": what he said of the other thing still holds. */
+  addsToIt: boolean;
+}
+
+const ADDS_TO_IT = /\balso\b|\b(?:too|as\s+well)\s*(?:[.,;!?]|$)/iu;
+
+/** Reads his message once for all the notes it is held against. */
+export function readOwnerMessage(said: string): OwnerMessage {
+  const denials: DenyingSentence[] = [];
   for (const sentence of sentencesOf(said)) {
     const { denied } = readDenials(sentence);
-    if (denied.length > 0) found.push({ sentence: sentence.replace(LEAD_IN, ""), denied });
-    if (found.length === DENIALS_READ) break;
+    if (denied.length > 0) denials.push({ sentence: sentence.replace(LEAD_IN, ""), denied });
+    if (denials.length === DENIALS_READ) break;
   }
-  return found;
+  return { denials, addsToIt: ADDS_TO_IT.test(said) };
 }
 
 const NUMBER_WORDS = wordSet(
@@ -203,6 +212,23 @@ function areTwoOfAKind(
   return besides(oldWords, older) !== besides(newWords, newer);
 }
 
+/** The same said of two things: "his Kindle is in the car" and "his wallet is in the car". */
+function saySameOfTwo(
+  older: FirstThing,
+  newer: FirstThing,
+  oldWords: ReadonlySet<string>,
+  newWords: ReadonlySet<string>,
+): boolean {
+  if (!older.determined || !newer.determined) return false;
+  if ([...older.words].some((word) => newer.words.has(word))) return false;
+  const rest = [...oldWords].filter((word) => !older.words.has(word));
+  return (
+    rest.length > 0 &&
+    rest.every((word) => newWords.has(word) && !newer.words.has(word)) &&
+    [...newWords].every((word) => newer.words.has(word) || oldWords.has(word))
+  );
+}
+
 /** A text without some of its words, for telling whether two say the same but for those. */
 function without(text: string, words: ReadonlySet<string>): string {
   return wordsOf(text)
@@ -273,14 +299,14 @@ const UNRELATED: NoteStanding = {
 /**
  * Compares an older note with a new one. Words in common are not enough: "Captain's friend Jo
  * moved to Berlin" is about someone else than "Captain lives in Berlin", and a denial speaks
- * only against a note that says the same thing. `said` is what his own message denies: when he
- * says what was wrong ("not Tuesday"), the note that says so is the one he means.
+ * only against a note that says the same thing. `said` is his own message: when he says what was
+ * wrong ("not Tuesday"), the note that says so is the one he means.
  */
 export function standingOf(
   oldText: string,
   newText: string,
   addressTerms: readonly string[],
-  said: readonly DenyingSentence[] = [],
+  said: OwnerMessage = { denials: [], addsToIt: false },
 ): NoteStanding {
   const openings = compareOpenings(oldText, newText, addressTerms);
   if (openings === "someone else") {
@@ -297,7 +323,7 @@ export function standingOf(
   const isOfThisNote = ({ sentence }: DenyingSentence): boolean =>
     compareOpenings(oldText, sentence, addressTerms) !== "someone else";
   const isDenied = (words: ReadonlySet<string>): boolean => changed.some((word) => words.has(word));
-  const deniesIt = said.filter((one) => one.denied.some(isDenied) && isOfThisNote(one));
+  const deniesIt = said.denials.filter((one) => one.denied.some(isDenied) && isOfThisNote(one));
   const denials = [...deniesIt.flatMap(({ denied }) => denied), ...inNote.denied];
   const wrong = new Set(denials.flatMap((words) => [...words]));
   const saysWhatWasWrong = changed.some((word) => wrong.has(word));
@@ -321,7 +347,13 @@ export function standingOf(
   const newSaysMore = saysMore(inOldWords, oldText, addressTerms);
   // "Uses Firefox at home" and "does not use Firefox at work" can both hold, and so can what is
   // said of "the main server" and "the backup server".
+  const isAnotherThing =
+    older.determined &&
+    newer.determined &&
+    [...older.words].some((word) => !newer.words.has(word)) &&
+    [...newer.words].some((word) => !older.words.has(word));
   const elsewhere =
+    (said.addsToIt && isAnotherThing) ||
     areTwoOfAKind(older, newer, oldWords, newWords, wrong) ||
     (denies &&
       (onAnotherOccasion(oldText, newText) ||
@@ -331,18 +363,24 @@ export function standingOf(
   // "Not St. Mary's" corrects no note that only tells the day, nor "not Monday" one with a place.
   const isOtherDetail = (): boolean => {
     if (saysWhatWasWrong || changed.length === 0) return false;
-    const denied = [...said.filter(isOfThisNote).flatMap((one) => one.denied), ...inNote.denied];
+    const denied = [
+      ...said.denials.filter(isOfThisNote).flatMap((one) => one.denied),
+      ...inNote.denied,
+    ];
     const others = denied.flatMap((words) => [...words]);
     if (others.length === 0) return false;
     return changed.every(isAmount)
       ? !others.some(isAmount)
       : !changed.some(isAmount) && others.every(isAmount);
   };
+  const deniesNothing = said.denials.length === 0 && inNote.denied.length === 0;
   const isSameThing =
     openings === "renamed"
       ? // "My dentist is Kim, not Jo" denies Jo, and so not that Kim is his boss.
-        said.length === 0 && inNote.denied.length === 0
+        deniesNothing
       : shared.length > 0 ||
+        // "Actually the sofa is from IKEA": he had named the wrong thing.
+        (deniesNothing && saySameOfTwo(older, newer, oldWords, newWords)) ||
         sharesNamedThing(
           inBoth.filter((word) => names.has(word)),
           older,

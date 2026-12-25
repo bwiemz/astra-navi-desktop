@@ -27,7 +27,7 @@ import {
   ownerReferencesOldNoteCrossScript,
   RELATED_MEANING,
 } from "../memoryProvenance.ts";
-import { readDenyingSentences, standingOf } from "../memory/noteStanding.ts";
+import { readOwnerMessage, standingOf } from "../memory/noteStanding.ts";
 import { describeNoteAge } from "../memory/noteSuccession.ts";
 import { isHistoricalMemoryQuery, namesPast } from "../memory/pastQuestion.ts";
 import { mayDisagree } from "../polarity.ts";
@@ -98,7 +98,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
           const latestOwnerNorm = normalizeProvenanceText(
             ownerMessages[ownerMessages.length - 1] ?? host.turnOwnerText?.() ?? "",
           );
-          const denials = readDenyingSentences(latestOwnerNorm);
+          const ownerMessage = readOwnerMessage(latestOwnerNorm);
           // Strip bare leading/trailing prompt-echoed `[OWNER:told]` / `[ASTRA:inferred]` ONLY on
           // strictly untainted live owner turns where the owner never wrote a provenance badge and
           // the text carries no directives/URLs. All tainted, spoofed, or directive writes stay intact
@@ -163,7 +163,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                 cand.text,
                 cleanInput.text,
                 addressTerms,
-                denials,
+                ownerMessage,
               );
               if (standing.someoneElse) continue;
               const crossRef = ownerReferencesOldNoteCrossScript(
@@ -412,7 +412,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                 m.text,
                 cleanInput.text,
                 addressTerms,
-                denials,
+                ownerMessage,
               );
               if (standing.someoneElse) continue;
               const crossRel = ownerReferencesOldNoteCrossScript(
@@ -433,7 +433,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                 cand.text,
                 cleanInput.text,
                 addressTerms,
-                denials,
+                ownerMessage,
               );
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
