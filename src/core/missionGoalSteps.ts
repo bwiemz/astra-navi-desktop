@@ -186,7 +186,7 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
       continue;
     }
     restricted = false;
-    const joined = joinable && previous !== undefined && (took || !isNegativeClause(previous)) ? joinParts(previous, text, segment.afterComma) : null;
+    const joined: string | null = joinable && previous !== undefined && (took || !isNegativeClause(previous)) ? joinParts(previous, text, segment.afterComma) : null;
     took = joined !== null;
     if (joined !== null) {
       out[out.length - 1] = joined;
