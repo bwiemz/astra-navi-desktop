@@ -212,17 +212,22 @@ describe("the microphone is on only while the screen says so", () => {
 
 describe("what a person has written is not lost", () => {
   it("when the PC cannot take it now: every way out of Talk is an answer or the list for the PC", () => {
-    const ask = method(phone("TalkScreen"), "private void askInWriting(String text)");
+    const ask = method(phone("TalkScreen"), "private void askInWriting(String text, ForPc pc)");
     const ways = ask.replaceAll("if (!activity.alive()) return;", "").split("return;");
     expect(ways.length).toBeGreaterThan(4);
     for (const way of ways.slice(0, -1)) {
-      expect(way).toMatch(/replied\(reply|activity\.enqueueNativeOutbox\(text\)|leaveForPc\(text\)/);
+      // The one other way out: the phone went to another PC meanwhile, and these words stay behind.
+      expect(way).toMatch(
+        /replied\(reply|activity\.enqueueNativeOutbox\(text\)|leaveForPc\(text, pc\)|if \(!pc\.(?:still\(\)\) |whileStill\([^{]*\) *\{?\s*)$/,
+      );
     }
     expect(ways.at(-1)).toContain("State.REPLIED");
-    expect(method(phone("TalkScreen"), "private void leaveForPc(")).toContain("activity.enqueueNativeOutbox(text);");
+    expect(method(phone("TalkScreen"), "private void leaveForPc(")).toContain(
+      "if (!pc.whileStill(() -> activity.enqueueNativeOutbox(text))) return;",
+    );
     // The PC itself takes eight seconds to say that the answer comes later. Hung up on before
     // that, it would get the same words twice.
-    const [, waits, hangsUp] = /"waitForReplyMs", ([\d_]+)\), ([\d_]+)\)/.exec(ask) ?? [];
+    const [, waits, hangsUp] = /"waitForReplyMs", ([\d_]+)\), ([\d_]+), pc\)/.exec(ask) ?? [];
     expect(Number(hangsUp?.replaceAll("_", ""))).toBeGreaterThan(Number(waits?.replaceAll("_", "")));
   });
 
@@ -233,14 +238,19 @@ describe("what a person has written is not lost", () => {
     const adopt = method(main, "void adopt(String at, String print, String code)");
     inOrder(
       adopt,
-      "boolean other = belongsToAnother(print);",
-      "if (!isPairedWith(at, print)) {",
-      "if (other) forget.remove(KEY_OUTBOX);",
-      "if (other) OfflineTurnQueue.clearAll(this);",
-      "putString(KEY_FINGERPRINT, print)",
+      "if (belongsToAnother(print)) {",
+      "ForPc.leave(",
+      "remove(KEY_OUTBOX)",
+      "OfflineTurnQueue.clearAll(this);",
+      "belongTo(at, print);",
+      "} else {",
+      "belongTo(at, print);",
     );
     expect(adopt.match(/KEY_OUTBOX/g)).toHaveLength(1);
     expect(adopt.match(/clearAll\(/g)).toHaveLength(1);
+    const belong = method(main, "private void belongTo(String at, String print)");
+    inOrder(belong, "if (!isPairedWith(at, print)) {", "putString(KEY_FINGERPRINT, print)");
+    expect(belong).not.toMatch(/KEY_OUTBOX|clearAll\(/);
     // Both ways of asking say so before the yes, with the number.
     const pairing = phone("PairingFlow");
     for (const question of ["void ask(int before,", "void confirmMeshPairing("]) {
@@ -343,7 +353,9 @@ describe("first set-up", () => {
       method(phone("PairingFlow"), "void typeInstead()"),
       "top instanceof ConnectionScreens.Away",
       "getString(MainActivity.KEY_FINGERPRINT, null) == null",
-      "activity.setupScreen().type();",
+      "SetupScreen setup = activity.setupScreen();",
+      "while (activity.screens.top() != setup) activity.screens.back();",
+      "setup.type();",
       "new ConnectionScreens.Away(activity)",
     );
     inOrder(method(phone("SetupScreen"), "void type()"), "ways.open(true);", "Ui.type(address.input);");
@@ -400,6 +412,20 @@ describe("the home screen widget", () => {
     // In dp: the phone's large type is counted in already, and must not be counted twice.
     expect(provider.match(/setTextViewTextSize\(/g)).toHaveLength(2);
     expect(provider.match(/setTextViewTextSize\([^)]*TypedValue\.COMPLEX_UNIT_DIP/g)).toHaveLength(2);
+  });
+});
+
+describe("a page that the person has open", () => {
+  it("is not closed by an answer that did not come, or by a second address", () => {
+    expect(method(phone("MainActivity"), "SetupScreen setupScreen()")).toContain("screens.find(SetupScreen.class)");
+    const setup = phone("SetupScreen");
+    expect(setup).toContain("if (!at.equals(connecting)) activity.connectUnpinned(at);");
+    expect(setup).toContain("if (activity.screens.top() == this) activity.screens.redraw();");
+    expect(setup.match(/activity\.screens\.redraw\(\)/g)).toHaveLength(1);
+  });
+
+  it("does not go on saying that it listens after it was left", () => {
+    expect(method(phone("TalkScreen"), "public void hidden()")).toContain("to(State.READY, \"\")");
   });
 });
 

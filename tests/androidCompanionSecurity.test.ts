@@ -765,6 +765,29 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(handleIntentBody).not.toMatch(/\b(?:answer|sendTextPttAsync|startListening|claimHandoffOnWatch)\(/);
   });
 
+  it("keeps and sends the phone's words only while it belongs to the PC they were given for", async () => {
+    const main = await phoneFile("MainActivity");
+    // Both ways to leave a PC take away what waits, in one step that nothing comes in between of.
+    for (const way of ["void adopt(", "void startOver("]) {
+      const start = main.indexOf(way);
+      expect(start, way).toBeGreaterThan(-1);
+      const body = main.slice(main.indexOf("ForPc.leave(", start), main.indexOf("OfflineTurnQueue.clearAll(this);", start));
+      expect(body, way).toContain("synchronized (outboxLock) {");
+    }
+    expect(main.match(/OfflineTurnQueue\.clearAll\(/g)).toHaveLength(2);
+    // Every place that keeps words after an answer did not come asks first whose they are.
+    const talk = await phoneFile("TalkScreen");
+    expect(talk.match(/(?<!pc\.whileStill\(\(\) -> )activity\.enqueueNativeOutbox\(/g)).toBeNull();
+    expect(talk.match(/activity\.enqueueNativeOutbox\(/g)).toHaveLength(2);
+    for (const file of ["TalkScreen", "OfflineChatScreen", "OfflineSttBridge"]) {
+      const source = await phoneFile(file);
+      for (const kept of source.matchAll(/OfflineTurnQueue\.enqueue\(/g)) {
+        expect(source.slice(kept.index - 80, kept.index), file).toMatch(/pc\.whileStill\(\s*\(\) ->\s*$/);
+      }
+    }
+    expect(await phoneFile("PairingFlow")).toContain("if (other && ForPc.underway() > 0) {");
+  });
+
   it("supports LAN station QR pairing, full-res CameraCaptureProvider, decoupled device token, approval feedback, and offline outbox fallback", async () => {
     const manifest = await readFile(join(PHONE_DIR, "AndroidManifest.xml"), "utf8");
     expect(manifest).toMatch(

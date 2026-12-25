@@ -342,16 +342,17 @@ final class OfflineChatScreen implements ScreenStack.Screen {
         }
         final Said said = new Said(prompt);
         here.add(said);
+        final ForPc pc = ForPc.message();
         running = said;
         send.setEnabled(false);
         fill();
         toEnd();
-        Thread t = new Thread(() -> answer(said), "astra-offline-chat");
+        Thread t = new Thread(() -> answer(said, pc), "astra-offline-chat");
         t.setDaemon(true);
         t.start();
     }
 
-    private void answer(Said said) {
+    private void answer(Said said, ForPc pc) {
         OnDeviceLlmEngine.ReplyResult res =
                 OnDeviceLlmEngine.generateOfflineReply(
                         activity,
@@ -365,8 +366,12 @@ final class OfflineChatScreen implements ScreenStack.Screen {
                                         }));
         final boolean good = res.ok && !res.reply.isEmpty();
         if (good) {
-            OfflineTurnQueue.enqueue(activity, said.you, res.reply, "offline", res.modelName);
+            pc.whileStill(
+                    () ->
+                            OfflineTurnQueue.enqueue(
+                                    activity, said.you, res.reply, "offline", res.modelName));
         }
+        pc.arrived();
         final CompanionStateStore.OfflineContextSummary summary =
                 CompanionStateStore.refreshOfflineCache(activity);
         AstraStatusWidgetProvider.refreshAll(activity);

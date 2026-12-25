@@ -844,28 +844,37 @@ public final class MainActivity extends Activity {
     void adopt(String at, String print, String code) {
         // What waits here was written for the PC with this certificate, wherever that PC is now. It
         // goes to no other one; written before there was any, it is for the first.
-        boolean other = belongsToAnother(print);
+        if (belongsToAnother(print)) {
+            ForPc.leave(
+                    () -> {
+                        synchronized (outboxLock) {
+                            prefs.edit().remove(KEY_OUTBOX).apply();
+                        }
+                        OfflineTurnQueue.clearAll(this);
+                        belongTo(at, print);
+                    });
+        } else {
+            belongTo(at, print);
+        }
+        pendingCode = code;
+        showStation();
+    }
+
+    private void belongTo(String at, String print) {
         // A sign-in key was made for one PC. Pointed at another, or at another certificate,
         // the app must not hold it out: the new page could ask for it.
         if (!isPairedWith(at, print)) {
             forgetUnlock();
             AlertPollerService.cancel(this);
-            synchronized (outboxLock) {
-                TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
-                TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
-                SharedPreferences.Editor forget =
-                        prefs.edit()
-                                .remove(KEY_ALERT_ENABLED)
-                                .remove(KEY_FRESH_AUTH_AT)
-                                .remove(KEY_LAST_ALERT_ID);
-                if (other) forget.remove(KEY_OUTBOX);
-                forget.apply();
-            }
+            TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
+            TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
+            prefs.edit()
+                    .remove(KEY_ALERT_ENABLED)
+                    .remove(KEY_FRESH_AUTH_AT)
+                    .remove(KEY_LAST_ALERT_ID)
+                    .apply();
         }
-        if (other) OfflineTurnQueue.clearAll(this);
         prefs.edit().putString(KEY_ADDRESS, at).putString(KEY_FINGERPRINT, print).apply();
-        pendingCode = code;
-        showStation();
     }
 
     // ---------------------------------------------------------------- her page
@@ -2648,10 +2657,13 @@ public final class MainActivity extends Activity {
         forgetUnlock();
         AlertPollerService.cancel(this);
         PresenceMonitorService.cancel(this);
-        synchronized (outboxLock) {
-            prefs.edit().clear().apply();
-        }
-        OfflineTurnQueue.clearAll(this);
+        ForPc.leave(
+                () -> {
+                    synchronized (outboxLock) {
+                        prefs.edit().clear().apply();
+                    }
+                    OfflineTurnQueue.clearAll(this);
+                });
         WebStorage.getInstance().deleteAllData();
         AstraStatusWidgetProvider.refreshAll(this);
         VoiceWidgetProvider.refreshAll(this);
@@ -2665,9 +2677,10 @@ public final class MainActivity extends Activity {
         setupScreen().connecting(null);
     }
 
+    /** The set-up page. One that is open stays where it is, with whatever is open on top of it. */
     SetupScreen setupScreen() {
-        ScreenStack.Screen top = screens.top();
-        if (top instanceof SetupScreen) return (SetupScreen) top;
+        SetupScreen open = screens.find(SetupScreen.class);
+        if (open != null) return open;
         SetupScreen setup = new SetupScreen(this);
         screens.reset(setup);
         return setup;

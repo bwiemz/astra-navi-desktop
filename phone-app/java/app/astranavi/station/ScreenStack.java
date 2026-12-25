@@ -80,6 +80,14 @@ final class ScreenStack {
         return entry == null ? null : entry.screen;
     }
 
+    /** The open screen of this kind, on top or further down, or null. */
+    <T extends Screen> T find(Class<T> kind) {
+        for (Entry entry : entries) {
+            if (kind.isInstance(entry.screen)) return kind.cast(entry.screen);
+        }
+        return null;
+    }
+
     /** Puts a screen on top. The one below it keeps its place. */
     void push(Screen screen) {
         leave();

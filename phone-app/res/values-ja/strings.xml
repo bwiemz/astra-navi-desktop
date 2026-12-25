@@ -297,6 +297,7 @@
     <plurals name="messages_lost">
         <item quantity="other">その PC あてに送信待ちの %1$d 件は消えます。</item>
     </plurals>
+    <string name="message_underway">いま送信中のメッセージがあります。このまま届かなければ消えます。</string>
     <plurals name="messages_waiting">
         <item quantity="other">%1$d 件が待っています</item>
     </plurals>

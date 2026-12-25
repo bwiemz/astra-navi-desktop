@@ -161,7 +161,9 @@ final class PairingFlow {
         if (top instanceof ConnectionScreens.Away) {
             ((ConnectionScreens.Away) top).type();
         } else if (activity.prefs.getString(MainActivity.KEY_FINGERPRINT, null) == null) {
-            activity.setupScreen().type();
+            SetupScreen setup = activity.setupScreen();
+            while (activity.screens.top() != setup) activity.screens.back();
+            setup.type();
         } else {
             ConnectionScreens.Away away = new ConnectionScreens.Away(activity);
             activity.screens.push(away);
@@ -244,6 +246,9 @@ final class PairingFlow {
         if (waiting > 0) {
             int then = other ? R.plurals.messages_lost : R.plurals.messages_kept;
             words += "\n" + activity.getResources().getQuantityString(then, waiting, waiting);
+        }
+        if (other && ForPc.underway() > 0) {
+            words += "\n" + activity.getString(R.string.message_underway);
         }
         Ui.add(sheet, Ui.notice(activity, other ? Ui.Tone.WARN : Ui.Tone.PLAIN, words), 12f);
     }

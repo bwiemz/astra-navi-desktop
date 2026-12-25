@@ -300,6 +300,7 @@
         <item quantity="one">%1$d message that still waits here for it is lost.</item>
         <item quantity="other">%1$d messages that still wait here for it are lost.</item>
     </plurals>
+    <string name="message_underway">A message is still on its way there. If it does not arrive now, it is lost.</string>
     <plurals name="messages_waiting">
         <item quantity="one">%1$d message is waiting</item>
         <item quantity="other">%1$d messages are waiting</item>

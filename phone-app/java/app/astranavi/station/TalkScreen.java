@@ -416,10 +416,8 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         activity.cancelVoiceNow();
         activity.stopOpusVoiceStream();
         activity.pttSpeechHelper.stop();
-        if (state != State.SENDING && state != State.THINKING) {
-            state = State.READY;
-            words = "";
-        }
+        // Drawn now: when the app comes back to the front this screen is not drawn anew.
+        if (state != State.SENDING && state != State.THINKING) to(State.READY, "");
     }
 
     // ---------------------------------------------------------------------------- what is sent
@@ -431,31 +429,46 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         written.input.setText("");
         to(State.SENDING, "");
         Log.i(TAG, "PTT state=sending source=native promptLen=" + text.length());
-        run(() -> askInWriting(text), "astra-native-ptt-text");
+        ForPc pc = ForPc.message();
+        run(() -> settle(pc, () -> askInWriting(text, pc)), "astra-native-ptt-text");
+    }
+
+    /** Asks, and then either way nothing of it is under way any more. */
+    private void settle(ForPc pc, Runnable ask) {
+        try {
+            ask.run();
+        } finally {
+            pc.arrived();
+        }
+        // This phone went to another PC: neither the words nor the answer have a place here now.
+        if (!pc.still()) show(State.READY, "");
     }
 
     /** Words that cannot be answered now are not lost: they wait on this phone and go out later. */
-    private void askInWriting(String text) {
-        Reply reply;
+    private void askInWriting(String text, ForPc pc) {
+        Reply answer;
         try {
             // The PC takes up to eight seconds, and then says itself that the answer comes later.
-            reply = post(new JSONObject().put("text", text).put("waitForReplyMs", 8_000), 10_000);
+            answer = post(new JSONObject().put("text", text).put("waitForReplyMs", 8_000), 10_000, pc);
         } catch (Exception err) {
-            reply = Reply.failed(err.getClass().getSimpleName());
+            answer = Reply.failed(err.getClass().getSimpleName());
         }
+        final Reply reply = answer;
+        if (!pc.still()) return;
         if (reply.ok) {
             replied(reply, "station");
             return;
         }
         if (activity.address() != null && reply.needsSignIn && isThere()) {
             // Her page takes what waits here with it as soon as the person has signed in.
-            activity.enqueueNativeOutbox(text);
-            show(State.READY, activity.getString(R.string.ptt_sign_in_written));
+            if (pc.whileStill(() -> activity.enqueueNativeOutbox(text))) {
+                show(State.READY, activity.getString(R.string.ptt_sign_in_written));
+            }
             return;
         }
-        markAway(reply.reason);
+        if (!pc.whileStill(() -> markAway(reply.reason))) return;
         if (OnDeviceLlmEngine.findModelFile(activity) == null) {
-            leaveForPc(text);
+            leaveForPc(text, pc);
             return;
         }
         show(State.THINKING, activity.getString(R.string.offline_chat_thinking));
@@ -467,7 +480,12 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                         partial -> show(State.THINKING, partial));
         final boolean good = res.ok && !res.reply.isEmpty();
         if (good) {
-            OfflineTurnQueue.enqueue(activity, text, res.reply, "offline", res.modelName);
+            if (!pc.whileStill(
+                    () ->
+                            OfflineTurnQueue.enqueue(
+                                    activity, text, res.reply, "offline", res.modelName))) {
+                return;
+            }
             refreshWidgets();
         }
         int queued = CompanionStateStore.refreshOfflineCache(activity).queuedTurnCount;
@@ -486,7 +504,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                         + " queued="
                         + queued);
         if (!good) {
-            leaveForPc(text);
+            leaveForPc(text, pc);
             return;
         }
         activity.root.post(
@@ -498,8 +516,8 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
     }
 
     /** Keeps the words for the PC and opens the screen that shows them and can take them back. */
-    private void leaveForPc(String text) {
-        activity.enqueueNativeOutbox(text);
+    private void leaveForPc(String text, ForPc pc) {
+        if (!pc.whileStill(() -> activity.enqueueNativeOutbox(text))) return;
         activity.root.post(
                 () -> {
                     if (!activity.alive()) return;
@@ -511,22 +529,26 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
     private void sendVoice(byte[] wav) {
         to(State.SENDING, "");
         Log.i(TAG, "PTT state=sending source=native-audio bytes=" + wav.length);
-        run(() -> askAloud(wav), "astra-native-ptt-audio");
+        ForPc pc = ForPc.message();
+        run(() -> settle(pc, () -> askAloud(wav, pc)), "astra-native-ptt-audio");
     }
 
-    private void askAloud(byte[] wav) {
-        Reply reply;
+    private void askAloud(byte[] wav, ForPc pc) {
+        Reply answer;
         try {
-            reply =
+            answer =
                     post(
                             new JSONObject()
                                     .put("audioBase64", Base64.encodeToString(wav, Base64.NO_WRAP))
                                     .put("mimeType", "audio/wav")
                                     .put("waitForReplyMs", 8_000),
-                            10_000);
+                            10_000,
+                            pc);
         } catch (Exception ignored) {
-            reply = Reply.failed("encode-error");
+            answer = Reply.failed("encode-error");
         }
+        final Reply reply = answer;
+        if (!pc.still()) return;
         if (reply.ok) {
             replied(reply, "native-audio");
             return;
@@ -535,8 +557,10 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             show(State.READY, activity.getString(R.string.ptt_sign_in));
             return;
         }
-        markAway(reply.reason);
-        OfflineSttBridge.OfflineAudioResult heard = OfflineSttBridge.handleOfflinePttWav(activity, wav);
+        if (!pc.whileStill(() -> markAway(reply.reason))) return;
+        OfflineSttBridge.OfflineAudioResult heard =
+                OfflineSttBridge.handleOfflinePttWav(activity, wav, pc);
+        if (!pc.still()) return;
         refreshWidgets();
         Log.i(
                 TAG,
@@ -626,11 +650,20 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
     }
 
     /** Asks her over the pinned connection, as the person who is signed in. Not on the main thread. */
-    private Reply post(JSONObject body, int readTimeoutMs) {
-        String at = activity.address();
-        String fp = activity.prefs.getString(MainActivity.KEY_FINGERPRINT, null);
-        String bearer = TokenVault.getToken(activity.prefs, MainActivity.KEY_ALERT_TOKEN);
-        String session = TokenVault.getToken(activity.prefs, MainActivity.KEY_SESSION_TOKEN);
+    private Reply post(JSONObject body, int readTimeoutMs, ForPc pc) {
+        // All four of one PC: its address with another one's token would go to the wrong place.
+        String[] pass = new String[4];
+        pc.whileStill(
+                () -> {
+                    pass[0] = activity.address();
+                    pass[1] = activity.prefs.getString(MainActivity.KEY_FINGERPRINT, null);
+                    pass[2] = TokenVault.getToken(activity.prefs, MainActivity.KEY_ALERT_TOKEN);
+                    pass[3] = TokenVault.getToken(activity.prefs, MainActivity.KEY_SESSION_TOKEN);
+                });
+        String at = pass[0];
+        String fp = pass[1];
+        String bearer = pass[2];
+        String session = pass[3];
         if (at == null
                 || fp == null
                 || bearer == null
