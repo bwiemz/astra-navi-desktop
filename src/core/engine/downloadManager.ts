@@ -1,6 +1,11 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import type { Llama } from "node-llama-cpp";
-import { computeDownloadStats, downloadModelResumable, probeDiskSpace } from "../modelBundle.ts";
+import {
+  computeDownloadStats,
+  downloadModelResumable,
+  probeDiskSpace,
+  resolveResumablePartPath,
+} from "../modelBundle.ts";
 import { isDownloaded, resolveBrain, type BrainChoice, type ResolvedModel } from "../models.ts";
 import type { DiskSpaceCheck, EngineOptions, ModelDownloadState } from "./shared.ts";
 
@@ -63,7 +68,7 @@ export async function resolveModelForSetup(
   return resolveBrain(target, options.modelsDir, totalVram, options.customBrains?.());
 }
 
-/** Checks free disk space vs required download size (including 10% headroom). */
+/** Checks free disk space vs what is still to be downloaded (including 10% headroom). */
 export async function checkDiskSpaceFor(
   host: DownloadManagerHost,
   choice?: BrainChoice,
@@ -72,7 +77,11 @@ export async function checkDiskSpaceFor(
   const target = choice ?? options.choice;
   const chosen = await resolveModelForSetup(host, target);
   const alreadyDownloaded = await isDownloaded(chosen);
-  const needed = alreadyDownloaded ? 0 : chosen.download?.sizeBytes ?? 0;
+  const kept = await stat(resolveResumablePartPath(chosen.path)).then(
+    (part) => part.size,
+    () => 0,
+  );
+  const needed = alreadyDownloaded ? 0 : Math.max(0, (chosen.download?.sizeBytes ?? 0) - kept);
   const disk = await probeDiskSpace(options.modelsDir, needed);
   return {
     availableBytes: disk.availableBytes,
