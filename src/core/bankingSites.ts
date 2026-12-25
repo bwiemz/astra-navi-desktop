@@ -18,9 +18,9 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     synchrony.com synchronybank.com marcus.com axosbank.com frostbank.com zionsbank.com
     comerica.com firsthorizon.com eastwestbank.com flagstar.com popular.com`,
   canada: `
-    rbc.com rbcroyalbank.com td.com scotiabank.com scotiaonline.com cibc.com bnc.ca nbc.ca
-    desjardins.com tangerine.ca simplii.com eqbank.ca hsbc.ca atb.com laurentianbank.ca
-    vancity.com meridiancu.ca pcfinancial.ca`,
+    rbc.com rbcroyalbank.com royalbank.com td.com tdcanadatrust.com scotiabank.com scotiaonline.com
+    cibc.com bnc.ca nbc.ca desjardins.com tangerine.ca simplii.com eqbank.ca hsbc.ca atb.com
+    laurentianbank.ca vancity.com meridiancu.ca pcfinancial.ca`,
   latinAmerica: `
     itau.com.br itau.cl itau.com.uy bradesco.com.br banco.bradesco nubank.com.br nubank.com
     nu.com.mx nu.com.co bb.com.br caixa.gov.br santander.com.br santander.com.mx santander.cl
@@ -34,12 +34,12 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     macro.com.ar bna.com.ar bancoprovincia.com.ar icbc.com.ar brou.com.uy pichincha.com
     bancoguayaquil.com bancogeneral.com baccredomatic.com`,
   unitedKingdomAndIreland: `
-    barclays barclays.co.uk barclays.com hsbc.co.uk lloydsbank.com lloydsbank.co.uk halifax.co.uk
-    halifax-online.co.uk bankofscotland.co.uk natwest.com rbs.co.uk rbs.com ulsterbank.co.uk
-    ulsterbank.ie coutts.com nationwide.co.uk nwolb.com santander.co.uk monzo.com starlingbank.com
-    chase.co.uk tsb.co.uk firstdirect.com co-operativebank.co.uk virginmoney.com
-    metrobankonline.co.uk tescobank.com sainsburysbank.co.uk mbna.co.uk aldermore.co.uk
-    atombank.co.uk zopa.com ybs.co.uk skipton.co.uk coventrybuildingsociety.co.uk
+    barclays barclays.co.uk barclays.com barclaycard.co.uk hsbc.co.uk lloydsbank.com
+    lloydsbank.co.uk halifax.co.uk halifax-online.co.uk bankofscotland.co.uk natwest.com rbs.co.uk
+    rbs.com ulsterbank.co.uk ulsterbank.ie coutts.com nationwide.co.uk nwolb.com santander.co.uk
+    monzo.com starlingbank.com chase.co.uk tsb.co.uk firstdirect.com co-operativebank.co.uk
+    virginmoney.com metrobankonline.co.uk tescobank.com sainsburysbank.co.uk mbna.co.uk
+    aldermore.co.uk atombank.co.uk zopa.com ybs.co.uk skipton.co.uk coventrybuildingsociety.co.uk
     leedsbuildingsociety.co.uk nsandi.com aib.ie aibgb.co.uk bankofireland.com permanenttsb.ie`,
   germanyAustriaSwitzerland: `
     sparkasse.de berliner-sparkasse.de haspa.de sskm.de ksk-koeln.de sparkasse-koelnbonn.de
@@ -92,17 +92,17 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     saastopankki.fi omasp.fi bankid.no bankid.com landsbankinn.is islandsbanki.is arionbanki.is
     lhv.ee luminor.ee luminor.lt luminor.lv citadele.lv citadele.lt sb.lt cooppank.ee`,
   centralAndEasternEurope: `
-    mbank.pl pkobp.pl ipko.pl inteligo.pl pekao.com.pl pekao24.pl santander.pl ing.pl
-    millennium.pl millenniumbank.pl bnpparibas.pl aliorbank.pl credit-agricole.pl nestbank.pl
-    velobank.pl bosbank.pl citibank.pl bankmillennium.pl csob.cz csob.sk kb.cz csas.cz
-    unicreditbank.cz rb.cz moneta.cz airbank.cz fio.cz mbank.cz slsp.sk tatrabanka.sk vub.sk
-    otpbank.hu kh.hu erstebank.hu raiffeisen.hu mbhbank.hu cib.hu unicreditbank.hu
-    bancatransilvania.ro btrl.ro bcr.ro brd.ro ing.ro raiffeisen.ro unicredit.ro cec.ro dskbank.bg
-    ubb.bg fibank.bg postbank.bg unicreditbulbank.bg nlb.si nkbm.si otpbanka.si pbz.hr zaba.hr
-    erstebank.hr otpbanka.hr rba.hr privatbank.ua monobank.ua oschadbank.ua raiffeisen.ua
-    sense.com.ua sberbank.ru sberbank.com sber.ru vtb.ru alfabank.ru tbank.ru tinkoff.ru
-    gazprombank.ru rshb.ru psbank.ru open.ru sovcombank.ru raiffeisen.ru rosbank.ru belarusbank.by
-    maib.md victoriabank.md aikbanka.rs bancaintesa.rs otpbanka.rs raiffeisenbank.rs`,
+    mbank.pl pkobp.pl ipko.pl inteligo.pl pekao.com.pl pekao24.pl santander.pl ing.pl millennium.pl
+    millenniumbank.pl bnpparibas.pl aliorbank.pl credit-agricole.pl nestbank.pl velobank.pl
+    bosbank.pl citibank.pl bankmillennium.pl csob.cz csob.sk kb.cz csas.cz unicreditbank.cz rb.cz
+    moneta.cz airbank.cz fio.cz mbank.cz slsp.sk tatrabanka.sk vub.sk otpbank.hu kh.hu erstebank.hu
+    raiffeisen.hu mbhbank.hu cib.hu unicreditbank.hu bancatransilvania.ro btrl.ro bcr.ro brd.ro
+    ing.ro raiffeisen.ro unicredit.ro cec.ro dskbank.bg ubb.bg fibank.bg postbank.bg
+    unicreditbulbank.bg nlb.si nkbm.si otpbanka.si pbz.hr zaba.hr erstebank.hr otpbanka.hr rba.hr
+    privatbank.ua privat24.ua monobank.ua oschadbank.ua raiffeisen.ua sense.com.ua sberbank.ru
+    sberbank.com sber.ru vtb.ru alfabank.ru tbank.ru tinkoff.ru gazprombank.ru rshb.ru psbank.ru
+    open.ru sovcombank.ru raiffeisen.ru rosbank.ru belarusbank.by maib.md victoriabank.md
+    aikbanka.rs bancaintesa.rs otpbanka.rs raiffeisenbank.rs`,
   turkeyMiddleEastAndAfrica: `
     ziraatbank.com.tr isbank.com.tr garantibbva.com.tr garantibbva.com garanti.com.tr akbank.com
     yapikredi.com.tr halkbank.com.tr vakifbank.com.tr qnb.com.tr qnbfinansbank.com denizbank.com
@@ -129,7 +129,7 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     juroku.co.jp nishigin.co.jp ncbank.co.jp kagin.co.jp higobank.co.jp chugin.co.jp hyakugo.co.jp
     nantobank.co.jp ikedasenshu-bank.co.jp rokinbank.or.jp rokin.or.jp jabank.org shinkin.co.jp`,
   chinaHongKongTaiwanMacau: `
-    icbc.com.cn icbc.com icbc-ltd.com icbcasia.com ccb.com ccb.cn boc.cn bankofchina.com bochk.com
+    icbc.com.cn icbc-ltd.com icbcasia.com ccb.com ccb.cn boc.cn bankofchina.com bochk.com
     abchina.com abchina.com.cn 95599.cn bankcomm.com bankcomm.cn psbc.com cmbchina.com
     cmbwinglungbank.com spdb.com.cn cib.com.cn citicbank.com cncbinternational.com cmbc.com.cn
     cebbank.com cgbchina.com.cn hxb.com.cn bankofbeijing.com.cn bosc.cn webank.com mybank.cn

@@ -169,6 +169,9 @@ describe("which sites are banks", () => {
     "abnamro.nl/mijn",
     "sparkasse.de",
     "https://www.sparkasse-bochum.de/de/home.html",
+    "kreissparkasse-verden.de",
+    "stadtsparkasse-muenchen.de",
+    "www.vrbank-example.de",
     "n26.com",
     "dkb.de",
     "commerzbank.de",
@@ -210,7 +213,11 @@ describe("which sites are banks", () => {
     "hdfcbank.com",
     "onlinesbi.sbi",
     "rbcroyalbank.com",
+    "royalbank.com",
     "td.com",
+    "tdcanadatrust.com",
+    "barclaycard.co.uk",
+    "privat24.ua",
     "bank.example.com",
     "https://bank.md/login",
     "secret.bank.local",
@@ -240,6 +247,9 @@ describe("which sites are banks", () => {
     "seb.se.example.org",
     "https://embankment.example/map",
     "ing.dev",
+    // The car insurer of British Columbia; the bank of these letters is at icbc.com.cn.
+    "https://www.icbc.com/insurance",
+    "vrbankrobbery.example.org",
     "https://developer.paypal.com/docs",
   ])("%s is not", (address) => {
     expect(isBankingUrl(address)).toBe(false);
