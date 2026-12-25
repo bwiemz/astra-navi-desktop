@@ -19,6 +19,7 @@ import {
   AMBIENT_AUDIO_UNTRUSTED,
   DualHeadOmniPartitionController,
   PARTIAL_TOOL_MARKER_HELD,
+  TOOL_MARKER_HELD,
   type AcousticBackchannelResult,
   type OmniAudioTagRecord,
 } from "../dualHeadOmniPartition.ts";
@@ -1266,6 +1267,11 @@ export class ThinkerTalkerDuplexCoordinator {
           this.strippedControlArtifactsCount += 1;
         }
         if (refused) {
+          // What she wrote before the call had been released; a barrier that was closed from
+          // elsewhere holds back the sentence that was not finished by then.
+          if (reason === TOOL_MARKER_HELD) {
+            for (const sentence of splitter.flush()) await sayFinished(sentence);
+          }
           splitter.reset();
           callersText = "";
         } else if (!dropped) await takeText(text);

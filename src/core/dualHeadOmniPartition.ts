@@ -49,6 +49,8 @@ export const AMBIENT_AUDIO_UNTRUSTED = "AMBIENT_AUDIO_UNTRUSTED" as const;
 export const OWNER_VERIFIED_SPEECH = "OWNER_VERIFIED_SPEECH" as const;
 export const DUAL_HEAD_TOOL_CALL_MARKER = "<|tool_call|>" as const;
 export const DUAL_HEAD_BACKCHANNEL_TARGET_MS = 200 as const;
+/** Why a chunk is refused in which a tool-call mark stands. */
+export const TOOL_MARKER_HELD = "PREMATURE_AUDIO_HELD_FOR_TOOL_POLICY_WATERMARK" as const;
 /**
  * Why a chunk that may end in the beginning of a tool-call mark is refused. Whoever reads the
  * whole text ahead of its voice (settledReply.ts) already knows whether it is one.
@@ -684,7 +686,7 @@ export class DualHeadOmniPartitionController {
       return {
         allowed: false,
         held: true,
-        reason: "PREMATURE_AUDIO_HELD_FOR_TOOL_POLICY_WATERMARK",
+        reason: TOOL_MARKER_HELD,
         barrierState: barrier.state,
         watermarkId: null,
       };

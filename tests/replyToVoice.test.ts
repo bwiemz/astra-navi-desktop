@@ -303,6 +303,13 @@ describe("what a voice is asked to say", () => {
     expect(asked.map(({ text }) => text)).toEqual(["Sure."]);
   });
 
+  it("all of a sentence that leads to such a call, though it has no end", async () => {
+    const { asked, backend } = clipVoice({ soundMs: 500 });
+    const coordinator = new ThinkerTalkerDuplexCoordinator({ voiceBackend: backend });
+    await onThePhone(coordinator, "Sure. Let me look <tool_call>{}</tool_call> It is open.");
+    expect(asked.map(({ text }) => text)).toEqual(["Sure.", "Let me look"]);
+  });
+
   it("no markup, on the phone as on the desktop", async () => {
     const { asked, backend } = clipVoice({ soundMs: 2_000 });
     const coordinator = new ThinkerTalkerDuplexCoordinator({ voiceBackend: backend });
