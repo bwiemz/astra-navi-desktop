@@ -21,6 +21,12 @@ import type { MemoryRefTarget } from "./types.ts";
 const crossSlashVariantsMemo = new PureStringMemo<readonly string[]>(2048, 4096);
 const memoryPathRefsMemo = new PureStringMemo<readonly MemoryRefTarget[]>(2048, 4096);
 
+/** Lets go of the texts they were asked for. */
+export function forgetTextsCheckedForRefs(): void {
+  crossSlashVariantsMemo.clear();
+  memoryPathRefsMemo.clear();
+}
+
 export function getCrossSlashAtPlusVariants(rawPath: string): string[] {
   return [...crossSlashVariantsMemo.get(rawPath, () => computeCrossSlashAtPlusVariants(rawPath))];
 }
