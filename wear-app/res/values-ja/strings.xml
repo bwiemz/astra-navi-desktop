@@ -7,7 +7,7 @@
     <string name="looking">PC を探しています…</string>
     <string name="status_ready">ここにいます</string>
     <string name="status_away">PC につながりません</string>
-    <string name="status_unpaired">まだ PC とペア設定していません</string>
+    <string name="status_unpaired">まだペア設定がありません</string>
     <string name="status_needs_ok">確認が必要です</string>
     <string name="status_working">%1$s に取り組んでいます</string>
     <string name="status_quiet">静かな時間</string>

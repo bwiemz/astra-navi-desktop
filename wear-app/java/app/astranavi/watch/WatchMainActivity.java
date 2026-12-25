@@ -571,6 +571,7 @@ public final class WatchMainActivity extends Activity {
 
     private void answer(boolean allow) {
         WatchQuestion now = question;
+        noteHowFarRead();
         long time = SystemClock.uptimeMillis();
         if (time - shownAt < SETTLE_MS) return;
         if (allow && (!now.mayAnswer() || readAt == 0L || time - readAt < SETTLE_MS)) return;
