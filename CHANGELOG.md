@@ -43,7 +43,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **Downloading her brain:** Cancel and Pause hold when they are pressed right after Go on, so nothing is fetched behind his back. A download goes on while her model is let go, for example when the language is changed, and choosing another brain pauses it instead of showing a failure.
+- **Downloading her brain:** One brain is downloaded at a time, and only after you pressed Download or Go on. A message, a restart of the app, the end of a game or a retry never starts one, and what you paused is still paused at the next start. Set-up, the brain page, her window and `astra models brain` show the same state and the same buttons. The brain she has answers until the new one is here and checked. While none is here, a message gets one sentence at once: how far the download is, and the button that helps. Choosing another brain leaves a download as it is.
+- **Settings:** A change that could not be saved says so in one sentence, with **Try again** and the technical words folded away. Sentences that send you to a place in Settings name the page and the group where the control is. The search takes "push-to-talk" and "push to talk" as the same, and the keyboard lands on the setting you chose.
+- **Her voice:** It has one name in set-up, in Settings, in the tray and in her self-check, and it is the voice you hear. Set-up offers only voices that can speak on this PC; the others can be heard as samples beside "More voices". When a voice cannot speak your language, set-up and Settings say so in the same words.
 
 ### Removed
 
