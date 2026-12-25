@@ -74,6 +74,12 @@ function makeEd25519Keypair(): { publicKeyPem: string; privateKeyPem: string } {
   };
 }
 
+/** A name that was not there before is taken away again: a page opened later puts its own. */
+function restoreDocument(before: unknown): void {
+  if (before === undefined) Reflect.deleteProperty(globalThis, "document");
+  else (globalThis as { document?: unknown }).document = before;
+}
+
 function makeDomWindow(html: string): Window {
   const win = new Window();
   win.document.documentElement.innerHTML = html;
@@ -597,7 +603,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       });
       expect(token.value).toBe("");
     } finally {
-      (globalThis as { document?: unknown }).document = prevDoc;
+      restoreDocument(prevDoc);
     }
 
     const settingsIpcSrc = readFileSync(join(REPO_ROOT, "src/main/settingsIpc.ts"), "utf8");
@@ -802,7 +808,7 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
       revokeBtn?.click();
       expect(revoked).toEqual(["dev-pixel-9"]);
     } finally {
-      (globalThis as { document?: unknown }).document = prevDoc;
+      restoreDocument(prevDoc);
     }
   });
 
