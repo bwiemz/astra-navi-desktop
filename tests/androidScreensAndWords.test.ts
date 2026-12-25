@@ -271,6 +271,14 @@ describe("what a person has written is not lost", () => {
     );
   });
 
+  it("when many turns with the phone's own model wait: only those the PC has make room", () => {
+    const add = method(phone("OfflineTurnQueue"), "static Turn enqueue(");
+    inOrder(add, "all.add(turn);", "all.size() - MAX_TURNS", "if (!oldest.next().synced) continue;", "oldest.remove();");
+    expect(add.match(/remove\(/g)).toHaveLength(1);
+    // The number under the talk counts also those too far back to be shown.
+    expect(phone("OfflineChatScreen")).toContain("int waiting = OfflineTurnQueue.pendingCount(activity);");
+  });
+
   it("when the same PC has a new address or is the first one, and it never goes to another PC", () => {
     const main = phone("MainActivity");
     // Whose PC it is, the certificate says and not the address.
@@ -426,6 +434,25 @@ describe("Talk", () => {
     expect(paint.match(/ptt_hold_voice_button/g)).toHaveLength(1);
     expect(paint.match(/below = start;/g)).toHaveLength(2);
     expect(texts(read("phone-app/res/values/strings.xml")).get("ptt_live_start_button")).not.toMatch(/hold/i);
+  });
+
+  it("shows what she said in a live conversation as soon as the PC sends it, and keeps it afterwards", () => {
+    const client = phone("OpusVoiceStreamClient");
+    inOrder(client, '"reply-end".equals(type)', "listener.onTurnComplete(", 'obj.optString("transcript", "")', 'obj.optString("reply", "")');
+    expect(method(phone("OpusStreamCoordinator"), "public void onTurnComplete(")).toContain("watcher.answered(heard, reply)");
+    const talk = phone("TalkScreen");
+    inOrder(
+      method(talk, "public void answered(String heard, String reply)"),
+      "String said = reply;",
+      "if (said.isEmpty() && state != State.LIVE_SPEAKING)",
+      "heard.isEmpty() ? R.string.ptt_voice_unclear : R.string.ptt_heard_you",
+      "to(State.LIVE_DONE, said);",
+    );
+    // The end of the connection, wanted or not, takes no answer off the screen.
+    const stream = method(talk, "public void stream(");
+    expect(stream).toContain("if (!keepAnswer()) to(State.READY, activity.getString(R.string.ptt_unreachable));");
+    expect(stream).toContain('if (!keepAnswer() && state != State.READY) to(State.READY, "");');
+    inOrder(method(talk, "private boolean keepAnswer()"), "state != State.LIVE_DONE", "to(State.REPLIED, words);");
   });
 
   it("reads an answer aloud only while the app is on the screen, and Talk is the page that is open", () => {
