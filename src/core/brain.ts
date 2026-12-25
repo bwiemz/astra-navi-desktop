@@ -187,6 +187,7 @@ import {
   forgetBrainLastTurn,
   getBrainHistoryMutationVersion,
   getBrainTaintLineageSnapshot,
+  finishBrainSaves,
   holdBrainForWords,
   issueBrainSingleTargetDeclassification,
   loadBrainHistory,
@@ -1306,7 +1307,7 @@ export class Brain implements BrainTurnRuntime {
     return clearBrainContextTaintWithExcision(this);
   }
 
-  async newConversation(options: { keepLoaded?: boolean } = {}): Promise<void> {
+  async newConversation(options: { keepLoaded?: boolean; forgetSaved?: boolean } = {}): Promise<void> {
     return resetBrainNewConversation(this, options);
   }
 
@@ -1372,7 +1373,7 @@ export class Brain implements BrainTurnRuntime {
     await this.whenIdle();
     this.revokeAllSessionGrants();
     await this.costAudit?.flush().catch(() => undefined);
-    await this.saveChain.catch(() => undefined);
+    await finishBrainSaves(this);
     await this.deps.learner?.dispose();
     await this.deps.engine.dispose();
   }

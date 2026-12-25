@@ -535,6 +535,11 @@ export interface TurnTaintProvenance {
   visualTaint: boolean;
   visualTaintSource?: string;
   compactedSummary?: boolean;
+  /**
+   * How much of the exchange's user message is the owner's own words (and the mark before them);
+   * the app's notes follow. An erase tells the two apart by it. Absent when that is not known.
+   */
+  ownChars?: number;
 }
 
 /** Result returned by `Brain.clearContextTaintWithExcision()` (`T-1`). */

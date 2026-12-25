@@ -25,6 +25,7 @@ import { buildWorktreeBubblewrapArgsForTest } from "../src/core/missions.ts";
 import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
 import { toolVerdict, type PolicyContext } from "../src/core/permissions.ts";
 import { Recall } from "../src/core/recall.ts";
+import { SavedTaskJournal } from "../src/core/savedTaskJournal.ts";
 import { evaluateShadowToolCall, ShadowIfcTracker } from "../src/core/shadowIfc.ts";
 import { maskBlackRectsOnPng, scaleHiDpiWindowCrop } from "../src/core/sight.ts";
 import { HerStore } from "../src/core/store.ts";
@@ -477,6 +478,17 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
       visualTaint: null,
       sessionReadLocalOnly: false,
       turnsBegun: 0,
+      savedTasks: new SavedTaskJournal(),
+      ownerWordsThisConversation: [
+        { words: `Hello about ${CANARY}`, turn: 1 },
+        { words: "Keep this unrelated turn", turn: 2 },
+      ],
+      lastTurnOwnWords: null,
+      requestOwnWords: "",
+      saidBefore: undefined,
+      lastTurnRecord: null,
+      pendingOffer: null,
+      turnAsk: null,
       held: false,
       saveChain: Promise.resolve(),
       hold: async () => undefined,
@@ -530,6 +542,9 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
     expect(execRes.receipt.surfaces.companionState?.purgedCount).toBeGreaterThanOrEqual(1);
     expect(JSON.stringify(liveHistory)).not.toContain(CANARY);
     expect(JSON.stringify(liveHistory)).toContain("Keep this unrelated turn");
+    expect(brainRuntime.ownerWordsThisConversation.map((entry) => entry.words)).toEqual([
+      "Keep this unrelated turn",
+    ]);
     const decryptedConv = (await convDoc.read()) ?? "";
     expect(decryptedConv).not.toContain(CANARY);
     expect(decryptedConv).toContain("Keep this unrelated turn");
