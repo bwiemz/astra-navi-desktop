@@ -17,6 +17,7 @@ import {
   type SynonymyEdge,
 } from "./hippoRagPpr.ts";
 import { runMemR3Controller } from "./memR3Controller.ts";
+import { withPathCheckMemo } from "./pathCheckMemo.ts";
 import type { MemoryConnectorManager, MemoryConnectorRecord } from "./memoryConnectors/index.ts";
 import {
   ACT_R_DECAY_LAMBDA,
@@ -315,6 +316,16 @@ interface Stored {
   vector: Float32Array;
 }
 
+interface TextDigest {
+  text: string;
+  /** The digest of an empty text: another one means that the key of the digests has changed. */
+  keyMark: string;
+  hash: string;
+}
+
+/** On a large store, how many notes that share a word with the question are looked at. */
+const MAX_WORD_HITS = 96;
+
 /** `RecallModelNotDownloadedError`, told by name so this file need not load the model library. */
 function isRecallModelNotDownloaded(error: unknown): boolean {
   return error instanceof Error && error.name === "RecallModelNotDownloadedError";
@@ -340,6 +351,11 @@ export class Recall {
   private readonly passages = new Map<string, Stored>();
   /** Each memory's first line as a statement, for telling whether two notes say the same thing. */
   private readonly statements = new Map<string, Stored>();
+  /** The digest last worked out for each note. Weak: the text in it goes when the note does. */
+  private readonly digests = {
+    passage: new WeakMap<Memory, TextDigest>(),
+    statement: new WeakMap<Memory, TextDigest>(),
+  };
   /** Phase v7.1 contiguous 8x-unrolled Float32 ANN index mirroring `passages` (< 2 ms at 5,000 notes). */
   private readonly passageVectorIndex = new FlatVectorIndex();
   /** Phase v7.1 sealed SQLite HippoRAG-2 index (`memory_os_notes`, `entity_edges`, `synonymy_edges`). */
@@ -407,11 +423,9 @@ export class Recall {
     if (!db) return;
     const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      for (const id of ids) {
-        db.run("DELETE FROM memory_vectors WHERE id = ?", id);
-        db.run("DELETE FROM memory_words WHERE id = ?", id);
-        if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
-      }
+      db.deleteRowsOf("memory_vectors", "id", ids);
+      db.deleteRowsOf("memory_words", "id", ids);
+      if (hasTrigrams) db.deleteRowsOf("memory_trigrams", "id", ids);
     });
     db.settle();
   }
@@ -461,9 +475,14 @@ export class Recall {
     }
 
     const stale: { id: string; text: string; hash: string; active: boolean }[] = [];
+    const keyMark = hashOf("", vectorKey);
+    const digests = this.digests[cacheKind];
     for (const memory of memories) {
       const text = textOf(memory);
-      const hash = hashOf(text, vectorKey);
+      const known = digests.get(memory);
+      const hash =
+        known?.text === text && known.keyMark === keyMark ? known.hash : hashOf(text, vectorKey);
+      if (hash !== known?.hash) digests.set(memory, { text, keyMark, hash });
       if (cache.get(memory.id)?.hash !== hash) {
         stale.push({ id: memory.id, text, hash, active: isActiveMemory(memory) });
       }
@@ -504,13 +523,9 @@ export class Recall {
             db.run("DELETE FROM memory_vectors WHERE id = ? AND kind = ?", id, cacheKind);
           }
           if (cacheKind === "passage") {
-            for (const id of new Set([...vectorOrphans, ...ftsWordOrphans])) {
-              db.run("DELETE FROM memory_words WHERE id = ?", id);
-            }
+            db.deleteRowsOf("memory_words", "id", [...vectorOrphans, ...ftsWordOrphans]);
             if (hasTrigrams) {
-              for (const id of new Set([...vectorOrphans, ...ftsTriOrphans])) {
-                db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
-              }
+              db.deleteRowsOf("memory_trigrams", "id", [...vectorOrphans, ...ftsTriOrphans]);
             }
           }
         });
@@ -519,9 +534,10 @@ export class Recall {
       if (stale.length > 0 && cacheKind === "passage") {
         const enc = this.store.getEncryptedStore() ?? db.getEncryptedStore();
         db.together(() => {
+          const staleIds = stale.map((entry) => entry.id);
+          db.deleteRowsOf("memory_words", "id", staleIds);
+          if (hasTrigrams) db.deleteRowsOf("memory_trigrams", "id", staleIds);
           for (const entry of stale) {
-            db.run("DELETE FROM memory_words WHERE id = ?", entry.id);
-            if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", entry.id);
             if (!entry.active) continue;
             const ftsWords = enc
               ? tokenize(entry.text)
@@ -655,33 +671,35 @@ export class Recall {
     const skip = new Set<MemoryKind>(options.skipKinds ?? []);
     const activeExclusion =
       options.exclusionPolicy ?? this.exclusionPolicy ?? this.store.getExclusionPolicy();
-    const historyPool = this.store.allHistory(options.namespace);
-    const rawPool: readonly Memory[] = options.asOf
-      ? this.store.queryAtTime(options.asOf, {
-          namespace: options.namespace,
-          includeQuarantined: options.includeQuarantined,
-          includeOutsideTainted: options.includeOutsideTainted,
-        })
-      : this.store.all(options.namespace, {
-          includeInvalidated: options.includeInvalidated,
-          includeQuarantined: options.includeQuarantined,
-          includeOutsideTainted: options.includeOutsideTainted,
-          includeUntrusted: options.includeOutsideTainted,
-          includeLocalOnly: options.includeOutsideTainted,
-        });
     const refNowMs = options.nowMs ?? Date.now();
     const cooldownDays = options.proactiveCooldownDays ?? PROACTIVE_SURFACE_COOLDOWN_DAYS;
-    const pool = rawPool.filter(
-      (m) =>
-        !skip.has(m.kind) &&
-        m.heldForReview !== true &&
-        (options.includeQuarantined === true || m.quarantined !== true) &&
-        (options.includeOutsideTainted === true ||
-          !isUntrustedOrLocalOnlyMemory({ ...m, quarantined: false })) &&
-        (options.respectProactiveCooldown !== true ||
-          !isProactiveCooldownActive(m, refNowMs, cooldownDays)) &&
-        !activeExclusion?.isMemoryExcluded(m),
-    );
+    const historyPool = this.store.allHistory(options.namespace);
+    const pool = withPathCheckMemo(() => {
+      const rawPool: readonly Memory[] = options.asOf
+        ? this.store.queryAtTime(options.asOf, {
+            namespace: options.namespace,
+            includeQuarantined: options.includeQuarantined,
+            includeOutsideTainted: options.includeOutsideTainted,
+          })
+        : this.store.all(options.namespace, {
+            includeInvalidated: options.includeInvalidated,
+            includeQuarantined: options.includeQuarantined,
+            includeOutsideTainted: options.includeOutsideTainted,
+            includeUntrusted: options.includeOutsideTainted,
+            includeLocalOnly: options.includeOutsideTainted,
+          });
+      return rawPool.filter(
+        (m) =>
+          !skip.has(m.kind) &&
+          m.heldForReview !== true &&
+          (options.includeQuarantined === true || m.quarantined !== true) &&
+          (options.includeOutsideTainted === true ||
+            !isUntrustedOrLocalOnlyMemory({ ...m, quarantined: false })) &&
+          (options.respectProactiveCooldown !== true ||
+            !isProactiveCooldownActive(m, refNowMs, cooldownDays)) &&
+          !activeExclusion?.isMemoryExcluded(m),
+      );
+    });
     const filteredOutCount = Math.max(0, historyPool.length - pool.length);
     const poolIds = new Set(pool.map((m) => m.id));
     const channelsUsed: string[] = ["temporal"];
@@ -707,6 +725,51 @@ export class Recall {
 
     // Channel 1: dense semantic embeddings (`multilingual-e5-small`).
     const queryVector = await this.questionVector(query, pool, options.patienceMs);
+    // Nothing in it waits or writes a file: a path the exclusion rules look up on disk is looked
+    // up once for all of it.
+    return withPathCheckMemo(() =>
+      this.rankPool(query, options, {
+        pool,
+        poolIds,
+        filteredOutCount,
+        channelsUsed,
+        queryVector,
+        limit,
+        refNowMs,
+      }),
+    );
+  }
+
+  /**
+   * The first `limit` of `ids` in the order of the notes. The index gives them in the order its
+   * rows were last written: cut off there, one question would find other notes after a note was
+   * used again, or after the index was made anew.
+   */
+  private inNoteOrder(ids: readonly string[], limit: number): string[] {
+    const wanted = new Set(ids);
+    const first: string[] = [];
+    for (const { id } of this.store.allHistory()) {
+      if (first.length >= limit) break;
+      if (wanted.has(id)) first.push(id);
+    }
+    return first;
+  }
+
+  /** The part of `hybridSearch` after the question's own vector: scores `pool` and picks from it. */
+  private rankPool(
+    query: string,
+    options: RelevantOptions,
+    question: {
+      pool: readonly Memory[];
+      poolIds: ReadonlySet<string>;
+      filteredOutCount: number;
+      channelsUsed: string[];
+      queryVector: Float32Array | undefined;
+      limit: number;
+      refNowMs: number;
+    },
+  ): HybridRecallResult {
+    const { pool, poolIds, filteredOutCount, channelsUsed, queryVector, limit, refNowMs } = question;
     const semanticAvailable = queryVector !== undefined;
     if (semanticAvailable) channelsUsed.push("embeddings");
 
@@ -750,31 +813,28 @@ export class Recall {
           : queryTokens;
         const matchExpr = ftsQuery(ftsTokens);
         if (matchExpr && this.db.hasTable("memory_words")) {
-          const rows = this.db.all<{ id: string }>(
-            largeCorpus
-              ? "SELECT id FROM memory_words WHERE memory_words MATCH ? LIMIT 96"
-              : "SELECT id FROM memory_words WHERE memory_words MATCH ?",
-            matchExpr,
-          );
+          const found = this.db
+            .all<{ id: string }>("SELECT id FROM memory_words WHERE memory_words MATCH ?", matchExpr)
+            .map((row) => row.id);
           usedFtsFastPath = largeCorpus;
-          for (const row of rows) {
-            if (!poolIds.has(row.id)) continue;
-            lexicalScores.set(row.id, Math.max(lexicalScores.get(row.id) ?? 0, 0.7));
+          for (const id of this.inNoteOrder(found, largeCorpus ? MAX_WORD_HITS : Infinity)) {
+            if (!poolIds.has(id)) continue;
+            lexicalScores.set(id, Math.max(lexicalScores.get(id) ?? 0, 0.7));
           }
         }
         const triExpr = enc ? null : ftsTrigramQuery(trigramTerms);
         if (triExpr && this.db.hasTable("memory_trigrams")) {
-          const rows = this.db.all<{ id: string }>(
-            largeCorpus
-              ? "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ? LIMIT 96"
-              : "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ?",
-            triExpr,
-          );
-          for (const row of rows) {
-            if (!poolIds.has(row.id)) continue;
-            const mem = poolById.get(row.id);
+          const found = this.db
+            .all<{ id: string }>(
+              "SELECT id FROM memory_trigrams WHERE memory_trigrams MATCH ?",
+              triExpr,
+            )
+            .map((row) => row.id);
+          for (const id of this.inNoteOrder(found, largeCorpus ? MAX_WORD_HITS : Infinity)) {
+            if (!poolIds.has(id)) continue;
+            const mem = poolById.get(id);
             const overlap = mem ? trigramOverlapScore(trigramTerms, searchableText(mem)) : 0.6;
-            trigramScores.set(row.id, Math.max(0.5, overlap));
+            trigramScores.set(id, Math.max(0.5, overlap));
           }
         }
       }
