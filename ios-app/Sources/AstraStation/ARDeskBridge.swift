@@ -246,9 +246,7 @@ private struct ARDeskRealityView: UIViewRepresentable {
         let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
         view.addGestureRecognizer(tap)
         context.coordinator.arView = view
-        context.coordinator.onPlaced = {
-            DispatchQueue.main.async { placed = true }
-        }
+        context.coordinator.onPlaced = { placed = true }
         return view
     }
 
