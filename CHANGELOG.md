@@ -7,7 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
-- **Workbench:** Four everyday pages in plain words: Tasks (each one says how it stands, a stopped one why and what to do, and her question sits in the step it is about, with the same rules as everywhere else), Memory (read, correct and forget in place), Automations and Activity (what she did, newest first, with undo where a copy from before is kept). The 19 expert tools are folded away under Lab, each with one line on what it is for. A live update no longer takes the page away from under you.
+- **Workbench:** Four everyday pages in plain words: Tasks (each one says how it stands, a stopped one why and what to do, and her question sits in the step it is about, with the same rules as everywhere else), Memory (read, correct and forget in place), Automations and Activity (what she did, newest first, with undo where a copy from before is kept). The 19 expert tools are folded away under Lab, each with one line on what it is for. A live update no longer takes the page, the line you point at or what you are writing away from under you, and when her background service does not answer, the page says so and keeps what it had.
 - **Automations:** Coming reminders in a list, to put off by 10 minutes, an hour or a day, or to delete. What she keeps watch on reads as a sentence and can be paused; a paused one still ends with its week.
 - **Subtitles and coach:** In the look of the rest of the app, on a ground that is readable over anything, and they follow the text size. The coach's card says how to stop.
 - **Memory:** Correcting or forgetting a note also reaches the talk that is going on, and works while the app is attached to her background service.
