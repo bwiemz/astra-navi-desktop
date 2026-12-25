@@ -5,6 +5,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Android app:** New set-up (PCs found on the network, then scanning the code), a page for when the PC is away that tries again by itself, a real chat for when there is no PC, one round button for talking, settings on pages of their own, an app picker instead of typed package names, and all texts in English, Japanese and Chinese. Back now goes one page back instead of leaving the app. Saying yes from a notification needs the phone to be unlocked, and the widget leads to the question instead of answering it.
+- **Watch app:** What waits has a page of its own with the whole command before the answers; a command the watch does not know in full, or that is too long for it, is answered on the phone. All texts in English, Japanese and Chinese.
+
+### Removed
+
+- **Watch app:** The Wear OS tile and the watch face complication. Neither could show anything on a real watch without androidx libraries that this app does not have. The tile in the watch's quick settings stays.
+- **Android app:** The household switch that changed nothing on the PC. The page now says where to set it.
+
 ## [1.0.0-beta.7] - 2026-12-23
 
 Seventh public beta delivering **Roadmap v9**, local inference speedups, the complete **modular source architecture split** (`0` files over 2,000 LOC), **two-key TUF signed manifest renewal**, **Google Play API 36 Android App Bundle publishing**, and broad desktop, cluster, worker, reminder, and CI reliability improvements.

@@ -1006,17 +1006,19 @@ describe("Phase 4 Unified QA Regression Suite (9 P1 Blockers + 7 Minors)", () =>
     expect(decodedFrameCount).toBe(2);
     ws.socket.end(encodeWsFrame(0x8, Buffer.alloc(0)));
 
-    // Static checks on Android MainActivity.java & Reach forwarding
-    const mainJava = readFileSync(
-      join(REPO_ROOT, "phone-app/java/app/astranavi/station/MainActivity.java"),
+    // Static checks on the Android talk screen & Reach forwarding
+    const talkJava = readFileSync(
+      join(REPO_ROOT, "phone-app/java/app/astranavi/station/TalkScreen.java"),
       "utf8",
     );
-    const clickStart = mainJava.indexOf("opusStreamBtn.setOnClickListener(");
-    const clickBlock = mainJava.slice(clickStart, clickStart + 1800);
+    const clickStart = talkJava.indexOf("private void talkLive()");
+    expect(clickStart).toBeGreaterThan(-1);
+    const clickBlock = talkJava.slice(clickStart, talkJava.indexOf("\n    }\n", clickStart));
     expect(clickBlock).toContain("existing.isCapturing()");
     expect(clickBlock).toContain("existing.sendEndOfSpeech()");
-    expect(clickBlock).toContain("ptt_stream_disconnect_button");
-    expect(clickBlock).not.toMatch(/sendEndOfSpeech\(\);\s*existing\.close\(\);/);
+    expect(clickBlock).not.toMatch(/existing\.(?:close|disconnect)\(/);
+    // Hanging up is a button of its own next to the round one.
+    expect(talkJava).toContain("R.string.ptt_stream_disconnect_button");
 
     const reachSrc = readFileSync(join(REPO_ROOT, "src/core/reach.ts"), "utf8");
     expect(reachSrc).toContain("onVoiceStreamTurn");

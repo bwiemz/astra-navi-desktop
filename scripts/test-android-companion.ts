@@ -18,7 +18,7 @@
  *      - Runs `svc wifi disable` on the emulator -> verifies real Wi-Fi drop triggers `away` + PC lock,
  *      - Runs `svc wifi enable` on the emulator -> verifies real Wi-Fi return triggers `home` + welcome-back!
  *   5. Home-Screen Widget (`AstraStatusWidgetProvider`):
- *      - Renders live Astra face + "Mission running: ..." + "Approval waiting (1)" states
+ *      - Renders live Astra face with what she works on and with a question that waits
  *        (verifies widget provider & captures visual screenshots!).
  *   6. Pocket Astra WebView Avatar + AR Desk Mode (`MainActivity`):
  *      - Opens live pinned Station WebView with hardware-accelerated Canvas 2D Astra avatar &
@@ -32,8 +32,8 @@
  *      - Physically RESTARTS Station on the same port/cert,
  *      - Triggers sync and verifies the offline turn lands in `POST /api/sync/offline-turns`!
  *   8. Wear OS Watch Station (`app.astranavi.watch`):
- *      - Verifies one-tap Approve and Deny against live Station `POST /api/companion/approve`,
- *      - Verifies Push-to-Talk (`POST /api/companion/ptt`) returns Astra's reply on the watch face,
+ *      - Verifies a yes under the whole command, and a no, against live Station `POST /api/companion/approve`,
+ *      - Verifies that a message (`POST /api/companion/ptt`) brings Astra's reply to her page on the watch,
  *      - Verifies Wear OS Haptic waveforms (`WatchHaptics` + `dumpsys vibrator_manager` / logcat),
  *      - Captures Watch Station screenshot!
  *
@@ -43,7 +43,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, randomBytes, X509Certificate } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createServer, request as httpsRequest, type Server } from "node:https";
@@ -95,6 +95,32 @@ async function dumpUiXml(): Promise<string> {
   }
 }
 
+/** What the app itself shows for a key, so that a new wording cannot leave this script behind. */
+function appWords(app: "phone-app" | "wear-app", key: string, ...values: (string | number)[]): string {
+  const xml = readFileSync(join(ROOT, app, "res", "values", "strings.xml"), "utf8");
+  const raw = new RegExp(`<string name="${key}">([^<]*)</string>`).exec(xml)?.[1];
+  assert.ok(raw !== undefined, `${app} has no text named ${key}`);
+  return unescapeXml(raw)
+    .replaceAll("\\n", "\n")
+    .replaceAll("\\'", "'")
+    .replace(/%(\d)\$[sd]/g, (_all, at: string) => String(values[Number(at) - 1]));
+}
+const phoneWords = (key: string, ...values: (string | number)[]): string => appWords("phone-app", key, ...values);
+const watchWords = (key: string, ...values: (string | number)[]): string => appWords("wear-app", key, ...values);
+
+function exactly(words: string): RegExp {
+  return new RegExp(`^${words.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
+}
+
+function unescapeXml(value: string): string {
+  return value
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&apos;", "'")
+    .replaceAll("&amp;", "&");
+}
+
 async function tapUiText(labelPattern: RegExp): Promise<boolean> {
   const dump = await dumpUiXml();
   const nodeRe = /<node\b[^>]*>/g;
@@ -104,8 +130,8 @@ async function tapUiText(labelPattern: RegExp): Promise<boolean> {
     const node = m[0];
     const textMatch = node.match(/text="([^"]*)"/);
     const descMatch = node.match(/content-desc="([^"]*)"/);
-    const label = `${textMatch?.[1] ?? ""} ${descMatch?.[1] ?? ""}`.trim();
-    if (!label || !labelPattern.test(label)) continue;
+    const labels = [textMatch?.[1] ?? "", descMatch?.[1] ?? ""].map((l) => unescapeXml(l).trim());
+    if (!labels.some((l) => l && labelPattern.test(l))) continue;
     const bounds = node.match(/bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"/);
     if (!bounds) continue;
     const x = Math.round((Number(bounds[1]) + Number(bounds[3])) / 2);
@@ -131,6 +157,12 @@ async function captureScreen(outPath: string): Promise<number> {
   assert.ok(stdout.length > 1000, `Screenshot ${outPath} was unexpectedly small (${stdout.length} bytes)`);
   await writeFile(outPath, stdout);
   return stdout.length;
+}
+
+function assertNoWatchAnswers(ui: string, about: string): void {
+  for (const key of ["ask_allow", "ask_refuse"]) {
+    assert.equal(ui.includes(`text="${watchWords(key)}"`), false, `The watch MUST NOT offer ${key} for ${about}`);
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -1458,26 +1490,27 @@ async function main(): Promise<void> {
     await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
     await sleep(1800);
     let homeUi = await dumpUiXml();
-    if (!homeUi.includes("Nightly Backup Verification") && !homeUi.includes("Mission running")) {
+    if (!homeUi.includes("Nightly Backup Verification")) {
       // Pixel Launcher sometimes places newly pinned 4x2 widgets on the next Home page
       await adbShell("input swipe 900 1200 150 1200 250");
       await sleep(1200);
       homeUi = await dumpUiXml();
     }
     assert.ok(
-      homeUi.includes("Nightly Backup Verification") || homeUi.includes("Mission running"),
-      `Expected live Home-Screen Widget to display 'Mission running: Nightly Backup Verification'`,
+      homeUi.includes("Nightly Backup Verification"),
+      "Expected the live home-screen widget to name 'Nightly Backup Verification'",
     );
     const widgetMissionShot = join(screenshotsDir, "03-widget-mission-running.png");
     await captureScreen(widgetMissionShot);
     screenshots.widgetMission = widgetMissionShot;
 
-    // Now switch Station to "Approval waiting (1)" -> refresh live widget -> capture screenshot!
+    // Now a question waits -> refresh live widget -> capture screenshot!
     station.pendingApprovals = [
       {
         id: "approvalCompanion001",
         title: "Approve production deploy?",
         summary: "Push release build to home server",
+        command: "./deploy.sh --to home-server",
       },
     ];
     station.mood = "worried";
@@ -1485,7 +1518,7 @@ async function main(): Promise<void> {
     await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
     await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Approval waiting (1)") ? ui : null;
+      return ui.includes(phoneWords("status_needs_ok")) ? ui : null;
     }, 10_000);
     await sleep(800);
     const widgetApprovalShot = join(screenshotsDir, "04-widget-approval-waiting.png");
@@ -1536,13 +1569,13 @@ async function main(): Promise<void> {
     await adb(["logcat", "-c"]);
 
     // Launch Pocket Astra Offline Mode with a prefilled prompt while Station is DOWN,
-    // then physically tap "Ask Offline Astra" (intents never auto-submit prompts!).
+    // then physically tap Send (intents never auto-submit prompts!).
     await adbShell(
       `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.OFFLINE_CHAT --es ${PHONE_PKG}.OFFLINE_PROMPT "What is the capital of France?"`,
     );
     await sleep(1200);
-    const tappedOfflineSend = await tapUiText(/^Ask Offline Astra$/i);
-    assert.ok(tappedOfflineSend, "Expected to tap 'Ask Offline Astra' button in Offline Mode UI");
+    const tappedOfflineSend = await tapUiText(exactly(phoneWords("offline_chat_send")));
+    assert.ok(tappedOfflineSend, "Expected to tap Send in the chat on this phone");
 
     // Wait for REAL on-device GGUF Transformer inference to complete!
     const offlineLogLine = await waitFor(async () => {
@@ -1646,14 +1679,19 @@ async function main(): Promise<void> {
       false,
       "Raw plaintext watch session token must NEVER appear in watch_station.xml after sealing",
     );
-    await sleep(1000);
+    await waitFor(async () => {
+      const ui = unescapeXml(await dumpUiXml());
+      return ui.includes("./deploy.sh --to home-server") ? ui : null;
+    }, 10_000);
+    // The watch takes no yes in the first moments after the command came into view.
+    await sleep(1800);
     const watchApprovalShot = join(screenshotsDir, "06-wear-watch-approval.png");
     await captureScreen(watchApprovalShot);
     screenshots.watchApproval = watchApprovalShot;
 
-    // Physically tap one-tap Approve right on the Watch Station UI -> POST /api/companion/approve
-    const tappedWatchApprove = await tapUiText(/^Approve$/i);
-    assert.ok(tappedWatchApprove, "Expected to tap Approve button on Watch Station UI");
+    // Physically tap Allow once under the whole command -> POST /api/companion/approve
+    const tappedWatchApprove = await tapUiText(exactly(watchWords("ask_allow")));
+    assert.ok(tappedWatchApprove, "Expected to tap Allow once under the command on the watch");
     const approvedFromWatch = await waitFor(
       () =>
         station.approvalsAnswered.find(
@@ -1661,9 +1699,9 @@ async function main(): Promise<void> {
         ) ?? null,
       10_000,
     );
-    assert.ok(approvedFromWatch, "Watch one-tap Approve did not reach live Station");
+    assert.ok(approvedFromWatch, "The yes from the watch did not reach the live Station");
 
-    // Also verify one-tap Deny
+    // Also verify a no
     station.pendingApprovals = [
       { id: "approvalCompanion002", title: "Delete old logs?", summary: "Purge archive" },
     ];
@@ -1677,16 +1715,16 @@ async function main(): Promise<void> {
         ) ?? null,
       10_000,
     );
-    assert.ok(deniedFromWatch, "Watch one-tap Deny did not reach live Station");
+    assert.ok(deniedFromWatch, "The no from the watch did not reach the live Station");
 
-    // Push-to-Talk from Wear OS Watch Station -> prefill prompt, physically tap "Send Text PTT",
+    // Writing to her from the watch -> prefill the words, physically tap Send,
     // verify POST /api/companion/ptt + updated happy face & reply on watch face!
     await adbShell(
       `am start -n ${WATCH_PKG}/.WatchMainActivity --es ${WATCH_PKG}.PTT_TEXT "Status report from wrist"`,
     );
     await sleep(1000);
-    const tappedWatchPtt = await tapUiText(/^Send Text PTT$/i);
-    assert.ok(tappedWatchPtt, "Expected to tap 'Send Text PTT' button on Watch Station UI");
+    const tappedWatchPtt = await tapUiText(exactly(watchWords("write_send")));
+    assert.ok(tappedWatchPtt, "Expected to tap Send on the watch");
     const pttEntry = await waitFor(
       () =>
         station.pttRequests.find((p) => p.text?.includes("Status report from wrist")) ?? null,
@@ -1720,9 +1758,9 @@ async function main(): Promise<void> {
       assert.ok(rejectedWatchDeepLink, `Expected WatchPinnedTls deep-link rejection for ${badWatchUri}`);
       const watchUiCheck = await dumpUiXml();
       assert.equal(
-        watchUiCheck.includes("Pair Watch Station?"),
+        watchUiCheck.includes(watchWords("trust_title")),
         false,
-        `Disallowed link-local URI ${badWatchUri} must NOT prompt trust dialog`,
+        `Disallowed link-local URI ${badWatchUri} must NOT open the page that asks for trust`,
       );
     }
     // Also verify WatchPinnedTls.openPinned itself rejects 169.254.169.254 fail-closed on action dispatch
@@ -1780,11 +1818,11 @@ async function main(): Promise<void> {
     await waitFor(() => (station.handoffPollCount > handoffPollsBefore ? true : null), 10_000);
     const notifDump = await waitFor(async () => {
       const dump = await adbShell("dumpsys notification --noredact");
-      return dump.includes("Continue with Astra") ? dump : null;
+      return dump.includes(phoneWords("handoff_notif_title")) ? dump : null;
     }, 10_000);
     assert.ok(
-      notifDump.includes("Continue with Astra"),
-      "Expected 'Continue with Astra' handoff notification in dumpsys notification",
+      notifDump.includes(phoneWords("handoff_notif_title")),
+      "Expected the handoff notification in dumpsys notification",
     );
     assert.ok(
       notifDump.includes("Nightly Backup Verification"),
@@ -1812,7 +1850,7 @@ async function main(): Promise<void> {
     await captureScreen(handoffShot);
     screenshots.handoffClaimed = handoffShot;
 
-    // Wear OS handoff: pending ticket -> distinct handoff_ready haptic -> 1-tap Continue on Watch
+    // Wear OS handoff: pending ticket -> distinct handoff_ready haptic -> one tap goes on on the watch
     const watchHandoffId = "hoff_watch_e2e_002";
     station.pendingHandoff = {
       id: watchHandoffId,
@@ -1833,8 +1871,8 @@ async function main(): Promise<void> {
     }, 10_000);
     assert.ok(watchHandoffHaptic, "Expected WatchHaptics handoff_ready waveform trigger");
     await sleep(800);
-    const tappedWatchContinue = await tapUiText(/^Continue on Watch$/i);
-    assert.ok(tappedWatchContinue, "Expected to tap 'Continue on Watch' button on Watch Station UI");
+    const tappedWatchContinue = await tapUiText(exactly(watchWords("go_on_here")));
+    assert.ok(tappedWatchContinue, "Expected to tap the button that goes on on the watch");
     await waitFor(() => (station.claimedHandoffs.includes(watchHandoffId) ? true : null), 10_000);
 
     // ------------------------------------------------------------------
@@ -1863,10 +1901,10 @@ async function main(): Promise<void> {
     await waitFor(() => (station.staleBiometricRejections >= 1 ? true : null), 10_000);
     const stepUpNotif = await waitFor(async () => {
       const dump = await adbShell("dumpsys notification --noredact");
-      return dump.includes("Verify with biometrics to approve") ? dump : null;
+      return dump.includes(phoneWords("biometric_stepup_notif_body")) ? dump : null;
     }, 10_000);
     assert.ok(
-      stepUpNotif.includes("Verify with biometrics to approve"),
+      stepUpNotif.includes(phoneWords("biometric_stepup_notif_body")),
       "Expected tap-to-verify biometric step-up notification after 401 fresh-biometric",
     );
     const prefsAfterStale = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
@@ -1978,27 +2016,22 @@ async function main(): Promise<void> {
     await waitFor(() => (station.pcOnlyRejections >= 1 ? true : null), 10_000);
     const pcOnlyNotif = await waitFor(async () => {
       const dump = await adbShell("dumpsys notification --noredact");
-      return dump.includes("Approve on PC only") ? dump : null;
+      return dump.includes(phoneWords("approval_pc_only_title")) ? dump : null;
     }, 10_000);
-    assert.ok(pcOnlyNotif.includes("Approve on PC only"));
+    assert.ok(pcOnlyNotif.includes(phoneWords("approval_pc_only_title")));
     assert.equal(
       station.approvalsAnswered.some((a) => a.id === pcOnlyApprovalId),
       false,
       "PC-only approval must NEVER be approved remotely",
     );
 
-    // Wear OS displays "Approve on PC only" with Approve disabled + WatchActionReceiver gets 403
+    // The watch says that this is answered at the PC and has no answers + WatchActionReceiver gets 403
     await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
     const watchPcOnlyUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Approve on PC only") ? ui : null;
+      return ui.includes(watchWords("ask_on_pc")) ? ui : null;
     }, 10_000);
-    assert.ok(watchPcOnlyUi.includes("Approve on PC only"));
-    assert.equal(
-      watchPcOnlyUi.includes('text="Approve"'),
-      false,
-      "Wear OS MUST disable/hide one-tap Approve button for pcOnly approvals",
-    );
+    assertNoWatchAnswers(watchPcOnlyUi, "a question that only the PC may answer");
     const pcOnlyBeforeWatch = station.pcOnlyRejections;
     await adbShell(
       `am broadcast -n ${WATCH_PKG}/.WatchActionReceiver -a ${WATCH_PKG}.ACTION_APPROVE --es approval_id ${pcOnlyApprovalId} --ez allow true`,
@@ -2014,10 +2047,10 @@ async function main(): Promise<void> {
     );
     const unpinnedUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Private Mesh link rejected") ? ui : null;
+      return ui.includes(phoneWords("mesh_rejected_title")) ? ui : null;
     }, 10_000);
     assert.ok(
-      unpinnedUi.includes("Private Mesh link rejected"),
+      unpinnedUi.includes(phoneWords("mesh_rejected_title")),
       "Unpinned Tailscale deep link must display explicit fail-closed rejection",
     );
     const prefsAfterUnpinned = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
@@ -2030,7 +2063,7 @@ async function main(): Promise<void> {
       false,
       "Unpinned Tailscale address must NEVER be saved to station.xml",
     );
-    await tapUiText(/^Cancel$/i);
+    await tapUiText(exactly(phoneWords("close")));
     await sleep(400);
 
     // 9b. Malformed fingerprint, link-local 169.254.169.254, mesh=tailscale+RFC1918, and long-lived token MUST fail closed!
@@ -2046,10 +2079,10 @@ async function main(): Promise<void> {
       );
       const badUi = await waitFor(async () => {
         const ui = await dumpUiXml();
-        return ui.includes("Private Mesh link rejected") ? ui : null;
+        return ui.includes(phoneWords("mesh_rejected_title")) ? ui : null;
       }, 10_000);
-      assert.ok(badUi.includes("Private Mesh link rejected"), `Expected rejection for ${badMeshUri}`);
-      await tapUiText(/^Cancel$/i);
+      assert.ok(badUi.includes(phoneWords("mesh_rejected_title")), `Expected rejection for ${badMeshUri}`);
+      await tapUiText(exactly(phoneWords("close")));
       await sleep(350);
     }
 
@@ -2061,9 +2094,9 @@ async function main(): Promise<void> {
     );
     const confirmUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Trust Private Mesh Station?") ? ui : null;
+      return ui.includes(phoneWords("mesh_confirm_title")) ? ui : null;
     }, 10_000);
-    assert.ok(confirmUi.includes("Trust Private Mesh Station?"));
+    assert.ok(confirmUi.includes(phoneWords("mesh_confirm_title")));
     assert.ok(confirmUi.includes("WireGuard"));
     // Verify NOT silently overwritten before user taps confirm!
     const prefsBeforeConfirm = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
@@ -2076,8 +2109,8 @@ async function main(): Promise<void> {
     await captureScreen(meshConfirmShot);
     screenshots.meshConfirm = meshConfirmShot;
 
-    const tappedTrustMesh = await tapUiText(/^Trust (&|&amp;) Verify Mesh$/i);
-    assert.ok(tappedTrustMesh, "Expected to tap 'Trust & Verify Mesh' confirmation button");
+    const tappedTrustMesh = await tapUiText(exactly(phoneWords("mesh_confirm_yes")));
+    assert.ok(tappedTrustMesh, "Expected to tap Connect in the pairing question");
     await waitFor(async () => {
       const xml = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
       return xml.includes('name="mesh_type">wireguard</string>') ? xml : null;
@@ -2313,13 +2346,13 @@ async function main(): Promise<void> {
           : null;
       }, 10_000, 300);
 
-      // Trigger Android AlertPollerService -> posts "Step 2 failed; approve revised step? (Attempt 1/2)"!
+      // Trigger Android AlertPollerService -> posts what she wants to do instead
       await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
       const recPhoneNotif = await waitFor(async () => {
         const dump = await adbShell("dumpsys notification --noredact");
-        return dump.includes("Step 2 failed; approve revised step?") ? dump : null;
+        return dump.includes(phoneWords("recovery_notif_title")) ? dump : null;
       }, 12_000);
-      assert.ok(recPhoneNotif.includes("Step 2 failed; approve revised step? (Attempt 1/2)"));
+      assert.ok(recPhoneNotif.includes("Retry integration tests on port 4175"));
 
       // Launch Wear OS WatchMainActivity -> fires approval_waiting haptic & displays recovery card!
       await adb(["logcat", "-c"]);
@@ -2330,10 +2363,10 @@ async function main(): Promise<void> {
       }, 10_000);
       const watchRecUi = await waitFor(async () => {
         const ui = await dumpUiXml();
-        return ui.includes("Step 2 failed — Revised step (1/2)") ? ui : null;
+        return ui.includes(watchWords("recovery_step", 2, 1, 2)) ? ui : null;
       }, 10_000);
-      assert.ok(watchRecUi.includes("Step 2 failed — Revised step (1/2)"));
-      assert.ok(watchRecUi.includes('text="Approve"'));
+      assert.ok(unescapeXml(watchRecUi).includes("npm run test:int -- --port 4175"));
+      assert.ok(watchRecUi.includes(`text="${watchWords("ask_allow")}"`));
       const watchRecShot = join(screenshotsDir, "10-wear-hybrid-recovery.png");
       await captureScreen(watchRecShot);
       screenshots.wearHybridRecovery = watchRecShot;
@@ -2468,18 +2501,17 @@ async function main(): Promise<void> {
       assert.equal(pcOnlyAct.status, 403);
       assert.equal(pcOnlyAct.json["error"], "pc-only-approval");
 
-      // Android AlertPollerService posts pcOnly notification omitting remote Approve & showing "Approve on PC only"
+      // Android AlertPollerService posts the notification without answers and says where to answer
       await adbShell(`cmd jobscheduler run -f ${PHONE_PKG} 47821`);
       const phonePcOnlyDump = await waitFor(async () => {
         const dump = await adbShell("dumpsys notification --noredact");
-        return dump.includes("Step 3 failed; approve revised step? (Attempt 1/2)") &&
-          dump.includes("Approve on PC only")
+        return dump.includes("Run mission_resume with signing key check") &&
+          dump.includes(phoneWords("approval_pc_only_badge"))
           ? dump
           : null;
       }, 12_000);
-      assert.ok(phonePcOnlyDump.includes("Approve on PC only"));
       // Verify the recovery notification record (id=47893) omits remote Approve action!
-      const recBlockIdx = phonePcOnlyDump.indexOf("Step 3 failed; approve revised step? (Attempt 1/2)");
+      const recBlockIdx = phonePcOnlyDump.indexOf("Run mission_resume with signing key check");
       const recBlock =
         recBlockIdx >= 0
           ? phonePcOnlyDump.slice(Math.max(0, recBlockIdx - 600), recBlockIdx + 1200)
@@ -2501,20 +2533,15 @@ async function main(): Promise<void> {
         "PC-only recovery proposal MUST remain pending after remote attempt",
       );
 
-      // Wear OS shows "Step 3 failed — Revised step (1/2)" + "Approve on PC only" with Approve button HIDDEN!
+      // The watch shows the other way she found, says that the PC answers it, and has no answers
       await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
       const watchPcOnlyRecUi = await waitFor(async () => {
         const ui = await dumpUiXml();
-        return ui.includes("Step 3 failed — Revised step (1/2)") && ui.includes("Approve on PC only")
+        return ui.includes(watchWords("recovery_step", 3, 1, 2)) && ui.includes(watchWords("ask_on_pc"))
           ? ui
           : null;
       }, 10_000);
-      assert.ok(watchPcOnlyRecUi.includes("Approve on PC only"));
-      assert.equal(
-        watchPcOnlyRecUi.includes('text="Approve"'),
-        false,
-        "Wear OS MUST hide Approve button for pcOnly hybrid recovery proposals",
-      );
+      assertNoWatchAnswers(watchPcOnlyRecUi, "another way that only the PC may allow");
       const watchPcOnlyRecShot = join(screenshotsDir, "11-wear-hybrid-recovery-pconly.png");
       await captureScreen(watchPcOnlyRecShot);
       screenshots.wearHybridRecoveryPcOnly = watchPcOnlyRecShot;
@@ -2540,8 +2567,7 @@ async function main(): Promise<void> {
     //     - Android 15 Native PTT Reply Banner + Opt-in DND/Mute TTS Guard +
     //       Mid-PTT Automatic Fallback to Real SmolLM2-135M + Cached Mission Context +
     //       Instant "Where were we?" + Automatic Reconnect Sync via PresenceMonitorService
-    //     - Wear OS Low-Bit OLED Ambient / Quick-Glance Mode + Dynamic Tile States
-    //       ("Step 2 (1/2)", "PC-only", "Continue", "Ready", "Offline")
+    //     - The watch: only the time on black, one page per question, and what its tile knows
     // ------------------------------------------------------------------
     station.activeMission = {
       id: "mission-p3-polish",
@@ -2609,7 +2635,7 @@ async function main(): Promise<void> {
     const cachedPrefsXml = await waitFor(async () => {
       const xml = await adbShell(`cat /data/data/${PHONE_PKG}/shared_prefs/station.xml`);
       return xml.includes("Phase 3 Polish Verification") &&
-        xml.includes("Step 2 (1/2): Rebuild signed Wear APK") &&
+        xml.includes("Rebuild signed Wear APK") &&
         xml.includes("PC locked — continue polish") &&
         xml.includes('name="offline_model_ready" value="true"')
         ? xml
@@ -2623,17 +2649,17 @@ async function main(): Promise<void> {
       `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.NATIVE_PTT --es ${PHONE_PKG}.PTT_PROMPT "Check station status"`,
     );
     await sleep(1000);
-    const tappedOnlinePtt = await tapUiText(/^Send PTT$/i);
-    assert.ok(tappedOnlinePtt, "Expected to tap 'Send PTT' button in Native PTT UI");
+    const tappedOnlinePtt = await tapUiText(exactly(phoneWords("ptt_send_button")));
+    assert.ok(tappedOnlinePtt, "Expected to tap Send on the page for talking");
     await waitFor(
       () => station.pttRequests.find((p) => p.text?.includes("Check station status")) ?? null,
       10_000,
     );
     const pttOnlineUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Replied") && ui.includes("all systems green") ? ui : null;
+      return ui.includes(phoneWords("ptt_state_replied")) && ui.includes("all systems green") ? ui : null;
     }, 10_000);
-    assert.ok(pttOnlineUi.includes("Replied"));
+    assert.ok(pttOnlineUi.includes(phoneWords("ptt_state_replied")));
     const onlinePttLogs = await adb(["logcat", "-d", "-s", "AstraPtt:I", "AstraPttSpeech:I"]);
     assert.ok(onlinePttLogs.includes("PTT state=sending"), "Expected PTT state=sending log");
     assert.ok(
@@ -2657,8 +2683,8 @@ async function main(): Promise<void> {
       `am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.NATIVE_PTT --es ${PHONE_PKG}.PTT_PROMPT "What is the capital of Japan?"`,
     );
     await sleep(1000);
-    const tappedFallbackPtt = await tapUiText(/^Send PTT$/i);
-    assert.ok(tappedFallbackPtt, "Expected to tap 'Send PTT' for offline PTT fallback");
+    const tappedFallbackPtt = await tapUiText(exactly(phoneWords("ptt_send_button")));
+    assert.ok(tappedFallbackPtt, "Expected to tap Send while the PC is away");
 
     const pttFallbackLog = await waitFor(async () => {
       const logs = await adb(["logcat", "-d", "-s", "AstraPtt:I"]);
@@ -2673,12 +2699,9 @@ async function main(): Promise<void> {
 
     const pttFallbackUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Station unreachable — switched to Offline Astra") &&
-        ui.includes("Offline Mode Ready (SmolLM2-135M) — 1 turn queued for sync")
-        ? ui
-        : null;
+      return ui.includes(phoneWords("ptt_state_replied")) ? ui : null;
     }, 10_000);
-    assert.ok(pttFallbackUi.includes("Station unreachable — switched to Offline Astra"));
+    assert.ok(pttFallbackUi.includes(phoneWords("ptt_state_replied")));
     const pttFallbackShot = join(screenshotsDir, "12-android-ptt-offline-fallback.png");
     await captureScreen(pttFallbackShot);
     screenshots.androidPttOfflineFallback = pttFallbackShot;
@@ -2710,22 +2733,18 @@ async function main(): Promise<void> {
     await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.OFFLINE_CHAT`);
     const offlineContextUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Offline Mode Ready (SmolLM2-135M) — 1 turn queued for sync") &&
-        ui.includes("Phase 3 Polish Verification") &&
-        ui.includes("Step 2 (1/2): Rebuild signed Wear APK") &&
-        ui.includes("PC locked — continue polish")
-        ? ui
-        : null;
+      return ui.includes(phoneWords("offline_mode_ready_banner")) ? ui : null;
     }, 10_000);
-    assert.ok(offlineContextUi.includes("Phase 3 Polish Verification"));
+    assert.ok(/\b1 message is not on your PC yet\b/.test(offlineContextUi));
 
-    const tappedWhereWereWe = await tapUiText(/^Where were we\?$/i);
-    assert.ok(tappedWhereWereWe, "Expected to tap instant 'Where were we?' button in Offline Mode");
+    const tappedWhereWereWe = await tapUiText(exactly(phoneWords("offline_where_were_we_button")));
+    assert.ok(tappedWhereWereWe, "Expected to tap 'Where were we?' in the chat on this phone");
     const recapUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Active objective: Phase 3 Polish Verification") ? ui : null;
+      return ui.includes(phoneWords("recap_working_on", "Phase 3 Polish Verification")) ? ui : null;
     }, 8_000);
-    assert.ok(recapUi.includes("Active objective: Phase 3 Polish Verification"));
+    assert.ok(recapUi.includes(phoneWords("recap_another_way", "Rebuild signed Wear APK")));
+    assert.ok(recapUi.includes(phoneWords("recap_left_open", "PC locked — continue polish")));
     const offlineContextShot = join(screenshotsDir, "13-android-offline-mission-context.png");
     await captureScreen(offlineContextShot);
     screenshots.androidOfflineMissionContext = offlineContextShot;
@@ -2746,7 +2765,7 @@ async function main(): Promise<void> {
       return xml.includes('name="offline_queued_turn_count" value="0"') ? xml : null;
     }, 8_000);
 
-    // 11e. Wear OS Low-Bit OLED Ambient Mode + Quick-Glance Pill + Dynamic Tile States
+    // 11e. The watch: only the time on black, then one page per question, and what its tile knows
     await writeSharedPrefs(WATCH_PKG, "watch_station.xml", {
       address: emuAddr,
       fingerprint: station.fingerprintHex,
@@ -2754,7 +2773,7 @@ async function main(): Promise<void> {
       session_token: station.session,
     });
 
-    // State 1: Recovery Step 2 (1/2) in OLED Ambient / Quick-Glance Mode
+    // State 1: something waits while only the time is shown
     station.pendingHandoff = null;
     station.pendingApprovals = [];
     station.pendingRecovery = {
@@ -2774,24 +2793,25 @@ async function main(): Promise<void> {
     );
     const wearAmbientRecUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Step 2 (1/2)") && ui.includes("1 pending") && ui.includes("Wake")
-        ? ui
-        : null;
+      return ui.includes(watchWords("only_time_tap")) ? ui : null;
     }, 10_000);
+    for (const key of ["talk", "write", "ask_allow", "ask_refuse"]) {
+      assert.equal(wearAmbientRecUi.includes(`text="${watchWords(key)}"`), false, `Only the time: no ${key}`);
+    }
     assert.equal(
-      wearAmbientRecUi.includes("Send Text PTT"),
+      wearAmbientRecUi.includes("Rebuild signed Wear APK"),
       false,
-      "Ambient OLED mode must hide interactive PTT clutter",
+      "What waits must not stand on a display that is always on",
     );
     const wearAmbientShot = join(screenshotsDir, "14-wear-ambient-recovery.png");
     await captureScreen(wearAmbientShot);
     screenshots.wearAmbientRecovery = wearAmbientShot;
-    const watchPrefsRec = await adbShell(`cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`);
-    assert.ok(watchPrefsRec.includes('name="tile_subtitle">Step 2 (1/2)</string>'));
-    assert.ok(watchPrefsRec.includes('name="tile_action">recovery</string>'));
-    assert.ok(watchPrefsRec.includes('name="watch_ambient_mode" value="true"'));
+    await waitFor(async () => {
+      const xml = await adbShell(`cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`);
+      return xml.includes('name="tile_action">recovery</string>') ? xml : null;
+    }, 10_000);
 
-    // State 2: PC-only Recovery ("PC-only", Approve strictly hidden!)
+    // State 2: another way that only the PC may allow: no answers on the watch
     station.pendingRecovery = {
       proposalId: "rec_wear_p3_pconly",
       missionId: "mission-p3-polish",
@@ -2810,20 +2830,15 @@ async function main(): Promise<void> {
     );
     const wearPcOnlyGlanceUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("PC-only") && ui.includes("Approve on PC only") ? ui : null;
+      return ui.includes(watchWords("ask_on_pc")) ? ui : null;
     }, 10_000);
-    assert.equal(
-      wearPcOnlyGlanceUi.includes('text="Approve"'),
-      false,
-      "Wear OS MUST keep Approve strictly hidden for pcOnly recovery",
-    );
+    assertNoWatchAnswers(wearPcOnlyGlanceUi, "another way that only the PC may allow");
     const watchPrefsPcOnly = await adbShell(
       `cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`,
     );
-    assert.ok(watchPrefsPcOnly.includes('name="tile_subtitle">PC-only</string>'));
     assert.ok(watchPrefsPcOnly.includes('name="tile_action">pconly</string>'));
 
-    // State 3: Handoff Ready ("Handoff ready" + Tile "Continue")
+    // State 3: something can go on on the watch
     station.pendingRecovery = null;
     station.pendingHandoff = {
       id: "hoff_wear_p3_tile",
@@ -2836,46 +2851,40 @@ async function main(): Promise<void> {
       createdAt: Date.now(),
       expiresAt: Date.now() + 5 * 60_000,
     };
+    // Afresh: a page that was just open says first how its question ended.
+    await adbShell(`am force-stop ${WATCH_PKG}`);
     await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
     const wearHandoffGlanceUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Handoff ready") && ui.includes("Continue on Watch") ? ui : null;
+      return ui.includes(watchWords("go_on_here")) ? ui : null;
     }, 10_000);
-    assert.ok(wearHandoffGlanceUi.includes("Handoff ready"));
+    assert.ok(wearHandoffGlanceUi.includes("Phase 3 Polish Verification"));
     const wearHandoffGlanceShot = join(screenshotsDir, "15-wear-quick-glance-handoff.png");
     await captureScreen(wearHandoffGlanceShot);
     screenshots.wearQuickGlanceHandoff = wearHandoffGlanceShot;
     const watchPrefsHandoff = await adbShell(
       `cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`,
     );
-    assert.ok(watchPrefsHandoff.includes('name="tile_label">Continue</string>'));
-    assert.ok(watchPrefsHandoff.includes('name="tile_subtitle">Continue</string>'));
     assert.ok(watchPrefsHandoff.includes('name="tile_action">handoff</string>'));
 
-    // State 4: Ready ("Ready" + Tile "ptt")
+    // State 4: nothing waits
     station.pendingHandoff = null;
     station.activeMission = null;
     await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
     const watchPrefsReady = await waitFor(async () => {
       const xml = await adbShell(`cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`);
-      return xml.includes('name="tile_subtitle">Ready</string>') &&
-        xml.includes('name="tile_action">ptt</string>')
-        ? xml
-        : null;
+      return xml.includes('name="tile_action">ptt</string>') ? xml : null;
     }, 10_000);
-    assert.ok(watchPrefsReady.includes('name="tile_subtitle">Ready</string>'));
+    assert.equal(watchPrefsReady.includes('name="glance_expression">OFFLINE</string>'), false);
 
-    // State 5: Offline ("Offline" quick-glance state when Station stops)
+    // State 5: the PC is away
     await station.stop();
     await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
     const watchPrefsOffline = await waitFor(async () => {
       const xml = await adbShell(`cat /data/data/${WATCH_PKG}/shared_prefs/watch_station.xml`);
-      return xml.includes('name="tile_subtitle">Offline</string>') &&
-        xml.includes('name="glance_status">Offline</string>')
-        ? xml
-        : null;
+      return xml.includes('name="glance_expression">OFFLINE</string>') ? xml : null;
     }, 10_000);
-    assert.ok(watchPrefsOffline.includes('name="glance_status">Offline</string>'));
+    assert.ok(watchPrefsOffline.includes('name="tile_action">ptt</string>'));
 
     // ------------------------------------------------------------------
     // 12. Phase 4 C-1 (20ms Opus wss:// Voice + Barge-In) & C-2 (PureQrDecoder + Pinned /pair + VPN Hint)
@@ -2895,11 +2904,13 @@ async function main(): Promise<void> {
     const wsConnsBeforeWrongPin = station.voiceWsConnections;
     await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.NATIVE_PTT`);
     await sleep(1000);
-    const tappedOpusWrongPin = await tapUiText(/^Start 20ms Opus Voice Stream$/i);
-    assert.ok(tappedOpusWrongPin, "Expected to tap 'Start 20ms Opus Voice Stream' (wrong-pin test)");
+    // The switch for a live conversation, then the one round button.
+    assert.ok(await tapUiText(exactly(phoneWords("ptt_live_label"))), "Expected to switch to a live conversation (wrong-pin test)");
+    const tappedOpusWrongPin = await tapUiText(exactly(phoneWords("ptt_hold_voice_button")));
+    assert.ok(tappedOpusWrongPin, "Expected to tap the round button (wrong-pin test)");
     await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Pinned TLS check failed") || ui.includes("Station unreachable")
+      return ui.includes(phoneWords("ptt_unreachable")) || ui.includes(phoneWords("ptt_live_not_offered"))
         ? ui
         : null;
     }, 10_000);
@@ -2922,8 +2933,9 @@ async function main(): Promise<void> {
     await adb(["logcat", "-c"]);
     await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.NATIVE_PTT`);
     await sleep(1000);
-    const tappedOpusStart = await tapUiText(/^Start 20ms Opus Voice Stream$/i);
-    assert.ok(tappedOpusStart, "Expected to tap 'Start 20ms Opus Voice Stream' button");
+    assert.ok(await tapUiText(exactly(phoneWords("ptt_live_label"))), "Expected to switch to a live conversation");
+    const tappedOpusStart = await tapUiText(exactly(phoneWords("ptt_hold_voice_button")));
+    assert.ok(tappedOpusStart, "Expected to tap the round button for a live conversation");
 
     await waitFor(
       () =>
@@ -2946,14 +2958,16 @@ async function main(): Promise<void> {
     assert.ok(opusRecvLog.includes("Connected pinned wss voice stream"));
 
     // Physically trigger barge-in interrupt!
-    const tappedBargeIn = await tapUiText(/^Interrupt \(Barge-In\)$/i);
-    assert.ok(tappedBargeIn, "Expected to tap 'Interrupt (Barge-In)' button");
+    await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes(phoneWords("ptt_barge_in_button")) ? ui : null;
+    }, 10_000);
+    const tappedBargeIn = await tapUiText(exactly(phoneWords("ptt_barge_in_button")));
+    assert.ok(tappedBargeIn, "Expected to interrupt her with the round button");
     await waitFor(() => (station.voiceWsInterruptsReceived >= 1 ? true : null), 10_000);
     const bargeUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Interrupted (barge-in)") || ui.includes("Barge-in confirmed by Station.")
-        ? ui
-        : null;
+      return ui.includes(phoneWords("ptt_state_interrupted")) ? ui : null;
     }, 10_000);
     assert.ok(bargeUi);
     const opusStreamShot = join(screenshotsDir, "16-android-opus-voice-stream.png");
@@ -2961,8 +2975,8 @@ async function main(): Promise<void> {
     screenshots.androidOpusVoiceStream = opusStreamShot;
 
     // First tap stops mic capture + sends end-of-speech while keeping socket open for reply audio + reply-end!
-    const tappedEndTurn = await tapUiText(/^Stop Opus Stream$/i);
-    assert.ok(tappedEndTurn, "Expected to tap 'Stop Opus Stream' to send end-of-speech");
+    const tappedEndTurn = await tapUiText(exactly(phoneWords("ptt_stop_voice_button")));
+    assert.ok(tappedEndTurn, "Expected to tap the round button to say that the turn is over");
     await waitFor(
       () =>
         station.voiceWsEndFramesReceived >= 1 && station.voiceWsPostEndAudioRepliesSent >= 1
@@ -2972,13 +2986,13 @@ async function main(): Promise<void> {
     );
     const repliedUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Replied") || ui.includes("Turn complete") ? ui : null;
+      return ui.includes(phoneWords("ptt_state_replied")) ? ui : null;
     }, 10_000);
     assert.ok(repliedUi, "Expected Android UI to complete turn and receive reply-end before disconnect");
 
-    // Second tap explicitly disconnects the pinned wss:// voice stream cleanly.
-    const tappedDisconnect = await tapUiText(/^Disconnect Opus Stream$/i);
-    assert.ok(tappedDisconnect, "Expected to tap 'Disconnect Opus Stream' to close socket");
+    // A button of its own ends the conversation and closes the pinned wss:// stream.
+    const tappedDisconnect = await tapUiText(exactly(phoneWords("ptt_stream_disconnect_button")));
+    assert.ok(tappedDisconnect, "Expected to tap End to close the socket");
     await sleep(600);
 
     const opusAllLogs = await adb(["logcat", "-d", "-s", "AstraOpusVoice:I", "AstraOpusVoice:W", "AstraPtt:I"]);
@@ -3016,10 +3030,10 @@ async function main(): Promise<void> {
     );
     const badQrUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Private Mesh link rejected") ? ui : null;
+      return ui.includes(phoneWords("mesh_rejected_title")) ? ui : null;
     }, 10_000);
-    assert.ok(badQrUi.includes("Private Mesh link rejected"));
-    await tapUiText(/^Cancel$/i);
+    assert.ok(badQrUi.includes(phoneWords("mesh_rejected_title")));
+    await tapUiText(exactly(phoneWords("close")));
     await sleep(400);
 
     // 12b-2. Valid 64-hex pinned pair-mesh QR (rendered via encodeQrMatrix) -> PureQrDecoder ->
@@ -3047,15 +3061,15 @@ async function main(): Promise<void> {
 
     const qrConfirmUi = await waitFor(async () => {
       const ui = await dumpUiXml();
-      return ui.includes("Trust Private Mesh Station?") && ui.includes("WireGuard") ? ui : null;
+      return ui.includes(phoneWords("mesh_confirm_title")) && ui.includes("WireGuard") ? ui : null;
     }, 10_000);
-    assert.ok(qrConfirmUi.includes("Trust Private Mesh Station?"));
+    assert.ok(qrConfirmUi.includes(phoneWords("mesh_confirm_title")));
     const qrConfirmShot = join(screenshotsDir, "17-android-qr-mesh-confirm.png");
     await captureScreen(qrConfirmShot);
     screenshots.androidQrMeshConfirm = qrConfirmShot;
 
-    const tappedQrTrust = await tapUiText(/^Trust (&|&amp;) Verify Mesh$/i);
-    assert.ok(tappedQrTrust, "Expected to tap 'Trust & Verify Mesh' after QR scan");
+    const tappedQrTrust = await tapUiText(exactly(phoneWords("mesh_confirm_yes")));
+    assert.ok(tappedQrTrust, "Expected to tap Connect after the QR scan");
 
     const pairedDev = await waitFor(
       () => station.pairedDevices.find((d) => d.code === qrPairCode) ?? null,
@@ -3081,33 +3095,31 @@ async function main(): Promise<void> {
       "Raw paired device bearer token must NEVER appear in station.xml after sealing",
     );
 
-    // 12b-3. Passive Tailscale VPN hint + Scan Desktop QR button in Setup/Settings
+    // 12b-3. Settings -> Connection -> away from home: the scan button and the passive VPN hint
     await adbShell(`am start -n ${PHONE_PKG}/.MainActivity -a ${PHONE_PKG}.COMPANION_SETTINGS`);
     await sleep(1000);
-    // Scroll down to Private Mesh section
-    await adbShell("input swipe 540 1800 540 400 300");
+    assert.ok(await tapUiText(exactly(phoneWords("connection_title"))), "Expected the row for the connection");
     await sleep(500);
-    await adbShell("input swipe 540 1800 540 400 300");
-    await sleep(600);
-    const settingsUi = await dumpUiXml();
-    assert.ok(
-      settingsUi.includes("Scan Desktop QR"),
-      "Companion Settings Private Mesh section must expose 'Scan Desktop QR' button",
-    );
-    // Toggle Tailscale checkbox if currently WireGuard so passive Tailscale VPN hint appears
-    if (!settingsUi.includes("Connect Tailscale on this phone before scanning")) {
-      await tapUiText(/Tailscale mesh/i);
+    assert.ok(await tapUiText(exactly(phoneWords("mesh_section_title"))), "Expected the row for use away from home");
+    await sleep(500);
+    const awayUi = await dumpUiXml();
+    assert.ok(awayUi.includes(phoneWords("mesh_scan_qr_button")), "The page must offer to scan the code");
+    // The hint is about Tailscale: open what is typed by hand and choose it if WireGuard is set.
+    if (!awayUi.includes(phoneWords("mesh_vpn_hint"))) {
+      await tapUiText(exactly(phoneWords("away_by_hand")));
+      await sleep(500);
+      await tapUiText(exactly(phoneWords("mesh_type_tailscale")));
       await sleep(500);
     }
     const vpnHintUi = await dumpUiXml();
     assert.ok(
-      vpnHintUi.includes("Connect Tailscale on this phone before scanning"),
+      vpnHintUi.includes(phoneWords("mesh_vpn_hint")),
       "Expected passive local VPN hint when Tailscale is selected without active VPN",
     );
 
     // ------------------------------------------------------------------
     // 13. Phase 5 C-4 (3-Tier Offline Edge Catalog + onTrimMemory Unload) &
-    //     C-5 (Live Mission Progress + BubbleMetadata + Wear Phone Relay / Complication / Ambient)
+    //     C-5 (Live Mission Progress + BubbleMetadata + Wear Phone Relay / only the time)
     // ------------------------------------------------------------------
     const decodeXmlEntities = (raw: string): string =>
       raw
@@ -3185,7 +3197,7 @@ async function main(): Promise<void> {
     const liveNotifDump = await waitFor(async () => {
       const dump = await adbShell("dumpsys notification --noredact");
       return dump.includes("Phase 5 Edge OS Verification") &&
-        dump.includes("Step 2 of 4") &&
+        dump.includes("2 of 4 steps done") &&
         dump.includes("astra_mission_bubble")
         ? dump
         : null;
@@ -3199,7 +3211,7 @@ async function main(): Promise<void> {
       "app.astranavi.station MUST NEVER start any FOREGROUND_SERVICE",
     );
 
-    // 13c. Wear OS Complication (SHORT_TEXT + RANGED_VALUE), ProtoLayout v1.2, Hardware Ambient Burn-In Shift, & Phone Relay!
+    // 13c. The watch: only the time and back, and going on on the phone through the relay
     station.pendingRecovery = {
       proposalId: "rec_p5_relay_benign",
       missionId: "mission-p5-live",
@@ -3229,97 +3241,32 @@ async function main(): Promise<void> {
       token: station.token,
       session_token: station.session,
     });
-    await adbShell(`am start -n ${WATCH_PKG}/.WatchMainActivity`);
-    const watchCompRaw = await waitFor(async () => {
-      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "last_complication_json");
-      if (!val.startsWith("{")) return null;
-      try {
-        const parsed = JSON.parse(val) as {
-          shortText?: { type?: string };
-          rangedValue?: { type?: string; shortText?: string };
-        };
-        return parsed.shortText?.type === "SHORT_TEXT" &&
-          parsed.rangedValue?.type === "RANGED_VALUE" &&
-          parsed.rangedValue?.shortText === "2/4"
-          ? val
-          : null;
-      } catch {
-        return null;
-      }
-    }, 12_000);
-    const watchComp = JSON.parse(watchCompRaw) as {
-      shortText: { type: string; shortText: string };
-      rangedValue: { type: string; value: number; max: number; fraction: number };
-    };
-    assert.equal(watchComp.shortText.type, "SHORT_TEXT");
-    assert.equal(watchComp.rangedValue.type, "RANGED_VALUE");
-    assert.equal(watchComp.rangedValue.value, 2);
-    assert.equal(watchComp.rangedValue.max, 4);
-    assert.equal(watchComp.rangedValue.fraction, 0.5);
-
-    const watchProtoRaw = await readPrefString(WATCH_PKG, "watch_station.xml", "last_protolayout_json");
-    const watchProto = JSON.parse(watchProtoRaw) as {
-      protoLayout: { schemaVersion: string; layoutType: string; actionSlots: Array<{ action: string }> };
-    };
-    assert.equal(watchProto.protoLayout.schemaVersion, "1.2");
-    assert.equal(watchProto.protoLayout.layoutType, "EdgeContentLayout");
-
-    // Ambient burn-in protection shift cycle + reset on wake
+    // Only the time: black, and nothing of what waits. Then back to her page.
     await adbShell(
       `am start -n ${WATCH_PKG}/.WatchMainActivity -a ${WATCH_PKG}.SET_AMBIENT --ez ${WATCH_PKG}.AMBIENT_MODE true`,
     );
-    const ambEnterRaw = await waitFor(async () => {
-      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "ambient_state_json");
-      return val.includes('"isAmbient":true') ? val : null;
+    const onlyTimeUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes(watchWords("only_time_tap")) ? ui : null;
     }, 10_000);
-    const ambEnter = JSON.parse(ambEnterRaw) as {
-      isAmbient: boolean;
-      backgroundHex: string;
-      burnInProtection: boolean;
-      burnInShiftX: number;
-      burnInShiftY: number;
-      tickCount: number;
-    };
-    assert.equal(ambEnter.isAmbient, true);
-    assert.equal(ambEnter.backgroundHex, "#000000");
-    assert.equal(ambEnter.burnInProtection, true);
-    assert.ok(ambEnter.burnInShiftX !== 0 || ambEnter.burnInShiftY !== 0);
-
-    await adbShell(
-      `am start -n ${WATCH_PKG}/.WatchMainActivity -a ${WATCH_PKG}.SET_AMBIENT --ez ${WATCH_PKG}.AMBIENT_MODE true --ez ${WATCH_PKG}.AMBIENT_TICK true`,
-    );
-    const ambTickRaw = await waitFor(async () => {
-      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "ambient_state_json");
-      if (!val.startsWith("{")) return null;
-      const parsed = JSON.parse(val) as { tickCount: number };
-      return parsed.tickCount > ambEnter.tickCount ? val : null;
-    }, 10_000);
-    const ambTick = JSON.parse(ambTickRaw) as {
-      burnInShiftX: number;
-      burnInShiftY: number;
-      tickCount: number;
-    };
-    assert.ok(
-      ambTick.burnInShiftX !== ambEnter.burnInShiftX || ambTick.burnInShiftY !== ambEnter.burnInShiftY,
-      "Ambient tick must advance OLED burn-in shift coordinates",
-    );
-
-    // Wake watch -> burn-in shift resets to (0, 0)
+    assertNoWatchAnswers(onlyTimeUi, "the page with only the time");
     await adbShell(
       `am start -n ${WATCH_PKG}/.WatchMainActivity -a ${WATCH_PKG}.SET_AMBIENT --ez ${WATCH_PKG}.AMBIENT_MODE false`,
     );
-    const ambWakeRaw = await waitFor(async () => {
-      const val = await readPrefString(WATCH_PKG, "watch_station.xml", "ambient_state_json");
-      return val.includes('"isAmbient":false') ? val : null;
+    // Without a command the watch says where to read it, and Later leads on to the handoff.
+    const noCommandUi = await waitFor(async () => {
+      const ui = await dumpUiXml();
+      return ui.includes(watchWords("ask_on_phone")) ? ui : null;
     }, 10_000);
-    const ambWake = JSON.parse(ambWakeRaw) as { burnInShiftX: number; burnInShiftY: number };
-    assert.equal(ambWake.burnInShiftX, 0);
-    assert.equal(ambWake.burnInShiftY, 0);
+    assertNoWatchAnswers(noCommandUi, "a question whose command is not known here");
+    assert.ok(await tapUiText(exactly(watchWords("later"))), "Expected to put the question off");
+    await sleep(600);
+    assert.ok(await tapUiText(exactly(watchWords("go_on"))), "Expected the handoff on her page");
+    await sleep(600);
 
     // Handoff open routed cleanly through WearPhoneRelayClient -> MainActivity (zero crash!)
-    await sleep(600);
-    const tappedContinuePhone = await tapUiText(/^Continue on Phone$/i);
-    assert.ok(tappedContinuePhone, "Expected to tap 'Continue on Phone' on Watch");
+    const tappedContinuePhone = await tapUiText(exactly(watchWords("go_on_phone")));
+    assert.ok(tappedContinuePhone, "Expected to tap the button that goes on on the phone");
     const handoffRelayStatus = await waitFor(async () => {
       const val = await readPrefString(WATCH_PKG, "watch_station.xml", "wear_last_relay_status");
       return val === "local-phone-intent" ? val : null;
@@ -3463,11 +3410,10 @@ async function main(): Promise<void> {
               androidMidPttOfflineFallbackReply: pttFallbackTurn.reply,
               androidOfflineCachedMissionContextAndInstantRecap: true,
               androidPresenceReconnectAutoSyncedTurnId: pttSyncedTurn.id,
-              wearAmbientOledRecoveryTile: "Step 2 (1/2)",
-              wearPcOnlyTileAndApproveHidden: "PC-only",
-              wearHandoffTile: "Continue",
-              wearReadyTile: "Ready",
-              wearOfflineGlance: "Offline",
+              watchOnlyTimeHidesWhatWaits: true,
+              watchPcOnlyHasNoAnswers: true,
+              watchTileActions: ["recovery", "pconly", "handoff", "ptt"],
+              watchTileKnowsPcIsAway: true,
             },
             p40H2MobileSecurityLiveVerified: {
               phoneTokenVaultSealedZeroPlaintext: true,
@@ -3501,16 +3447,6 @@ async function main(): Promise<void> {
               liveMissionProgressPosted: true,
               liveBubbleMetadataShortcutPosted: true,
               zeroForegroundServices: true,
-              wearComplicationShortAndRanged: {
-                shortText: watchComp.shortText.shortText,
-                rangedValue: `${watchComp.rangedValue.value}/${watchComp.rangedValue.max}`,
-              },
-              wearProtoLayoutSchema: `${watchProto.protoLayout.schemaVersion}:${watchProto.protoLayout.layoutType}`,
-              wearAmbientBurnInShiftedAndReset: {
-                enterShift: [ambEnter.burnInShiftX, ambEnter.burnInShiftY],
-                tickShift: [ambTick.burnInShiftX, ambTick.burnInShiftY],
-                wakeShift: [ambWake.burnInShiftX, ambWake.burnInShiftY],
-              },
               wearPhoneRelayHandoffOpened: handoffRelayStatus,
               wearPhoneRelayBenignRecoveryRelayed: relayedDecision.proposalId,
               wearPhoneRelayPcOnlyRefusedBothSides: true,

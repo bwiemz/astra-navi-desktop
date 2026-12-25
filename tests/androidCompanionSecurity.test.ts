@@ -22,6 +22,39 @@ const PHONE_JAVA = join(PHONE_DIR, "java", "app", "astranavi", "station");
 const WEAR_DIR = join(process.cwd(), "wear-app");
 const WEAR_JAVA = join(WEAR_DIR, "java", "app", "astranavi", "watch");
 
+/** The native screens are files of their own next to MainActivity: each rule is checked where it lives. */
+const phoneFile = (name: string): Promise<string> => readFile(join(PHONE_JAVA, `${name}.java`), "utf8");
+const watchFile = (name: string): Promise<string> => readFile(join(WEAR_JAVA, `${name}.java`), "utf8");
+
+/** One method of a Java file, from its declaration to the closing brace at the same depth. */
+function javaMethod(source: string, declaration: string): string {
+  const start = source.indexOf(declaration);
+  expect(start, declaration).toBeGreaterThan(-1);
+  const end = source.indexOf("\n    }\n", start);
+  expect(end, declaration).toBeGreaterThan(start);
+  return source.slice(start, end);
+}
+
+/** On the watch the answers are only made for a question that may be answered there. */
+function expectAnswersOnlyWhereAllowed(main: string, question: string): void {
+  const page = javaMethod(main, "private void showQuestion(");
+  const guard = page.indexOf("if (next.mayAnswer() && fits) {");
+  const otherwise = page.indexOf("} else {", guard);
+  expect(guard).toBeGreaterThan(-1);
+  expect(otherwise).toBeGreaterThan(guard);
+  for (const button of ["answer(true)", "answer(false)", "R.string.ask_allow,", "R.string.ask_refuse,"]) {
+    expect(main.split(button).length, `${button} is offered once`).toBe(2);
+    expect(page.indexOf(button), button).toBeGreaterThan(guard);
+    expect(page.indexOf(button), button).toBeLessThan(otherwise);
+  }
+  const send = javaMethod(main, "private void answer(boolean allow)");
+  expect(send).toContain("if (allow && (!now.mayAnswer() || readAt == 0L || time - readAt < SETTLE_MS)) return;");
+  expect(send).toContain("if (time - shownAt < SETTLE_MS) return;");
+  expect(send.indexOf("submitApproval")).toBeGreaterThan(send.lastIndexOf("return;"));
+  const may = javaMethod(question, "boolean mayAnswer()");
+  expect(may).toContain("if (pcOnly || id.isEmpty() || command.trim().isEmpty()) return false;");
+}
+
 describe("Android Companion & Wear OS Watch Station security and architecture invariants", () => {
   it("registers opt-in NotificationListenerService, PresenceMonitorService, and AstraStatusWidgetProvider securely", async () => {
     const manifest = await readFile(join(PHONE_DIR, "AndroidManifest.xml"), "utf8");
@@ -90,12 +123,15 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(setupSh).toContain('fetch_checked "${offline_model_url}"');
   });
 
-  it("builds Wear OS Watch Station with pinned TLS, Tile provider, haptics, and safe intent handling", async () => {
+  it("builds the watch app with pinned TLS, haptics and safe intent handling, and offers no tile or complication it cannot fill", async () => {
     const manifest = await readFile(join(WEAR_DIR, "AndroidManifest.xml"), "utf8");
     expect(manifest).toContain('package="app.astranavi.watch"');
     expect(manifest).toContain('android:allowBackup="false"');
     expect(manifest).toContain('android:usesCleartextTraffic="false"');
-    expect(manifest).toContain("androidx.wear.tiles.action.BIND_TILE_PROVIDER");
+    // A Wear OS tile and a watch face complication need the androidx libraries, which this app does
+    // not have: without them the system finds an empty tile. Nothing may announce one.
+    expect(manifest).not.toMatch(/BIND_TILE_PROVIDER|BIND_COMPLICATION_PROVIDER|SUPPORTED_TYPES/);
+    expect((await readdir(WEAR_JAVA)).filter((f) => /ProtoLayout|Complication|WatchTileService/.test(f))).toEqual([]);
     expect(manifest).toContain("android.permission.VIBRATE");
     expect(manifest).toMatch(/<receiver[^>]*android:name="\.WatchActionReceiver"[^>]*android:exported="false"/s);
 
@@ -107,10 +143,25 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(client).toContain('WatchPinnedTls.openPinned(address, fp, "/api/companion/approve")');
     expect(client).toContain('WatchPinnedTls.openPinned(address, fp, "/api/companion/ptt")');
 
-    const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
-    expect(watchMain).toContain("AlertDialog.Builder");
-    expect(watchMain).toContain(".remove(WatchStationClient.KEY_TOKEN)");
-    expect(watchMain).toContain(".remove(WatchStationClient.KEY_SESSION)");
+    // A link that any app can send only opens the page that asks: the address and the keys change
+    // behind the button of that page.
+    const watchPairing = await watchFile("WatchPairing");
+    const openLink = javaMethod(watchPairing, "void openLink(");
+    expect(openLink).toContain("WatchPinnedTls.isHomeAddress(at)");
+    expect(openLink).toContain("showTrustPage(at, fp,");
+    expect(openLink).not.toMatch(/putString|performPairingAsync|clearToken/);
+    const trustPage = javaMethod(watchPairing, "private void showTrustPage(");
+    const yes = trustPage.indexOf("R.string.trust_yes");
+    expect(trustPage.indexOf("tail")).toBeLessThan(yes);
+    for (const change of [
+      "performPairingAsync(",
+      ".putString(WatchStationClient.KEY_ADDRESS, at)",
+      ".remove(WatchStationClient.KEY_TOKEN)",
+      ".remove(WatchStationClient.KEY_SESSION)",
+    ]) {
+      expect(trustPage.indexOf(change), change).toBeGreaterThan(yes);
+    }
+    expect(await watchFile("WatchMainActivity")).toContain("setFilterTouchesWhenObscured(true)");
 
     const watchAction = await readFile(join(WEAR_JAVA, "WatchActionReceiver.java"), "utf8");
     expect(watchAction).not.toContain("+ res.reply");
@@ -183,12 +234,16 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(main).toContain("window.AstraStationBridge.onBiometricStepUpKey");
     expect(main).toContain("KEY_FRESH_AUTH_AT");
     expect(main).toContain('PinnedTls.openPinned(at, fp, "/unlock")');
-    expect(main).toContain("confirmMeshPairing");
-    expect(main).toContain("showMeshRejectedDialog");
+    const pairing = await phoneFile("PairingFlow");
+    expect(pairing).toContain("confirmMeshPairing");
+    expect(pairing).toContain("showMeshRejectedDialog");
 
-    const widget = await readFile(join(PHONE_JAVA, "AstraStatusWidgetProvider.java"), "utf8");
-    expect(widget).toContain("!snapshot.pendingApprovalPcOnly");
-    expect(widget).toContain("Approve on PC only");
+    const widget = await phoneFile("AstraStatusWidgetProvider");
+    expect(widget).toContain("snapshot.pendingApprovalPcOnly");
+    expect(widget).toContain("R.string.approval_pc_only_badge");
+    // The widget leads to the question. Nothing on the home screen says yes or no to it.
+    expect(widget).not.toContain("EXTRA_ALLOW");
+    expect(widget).not.toContain("ApprovalActionReceiver");
 
     const watchHaptics = await readFile(join(WEAR_JAVA, "WatchHaptics.java"), "utf8");
     expect(watchHaptics).toContain("handoff_ready");
@@ -204,10 +259,11 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(watchPoller).toContain("fetchPendingHandoff");
     expect(watchPoller).toContain("vibrateHandoffReady");
 
-    const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
+    const watchMain = await watchFile("WatchMainActivity");
     expect(watchMain).toContain("claimHandoffOnWatch");
-    expect(watchMain).toContain("approvalPcOnly");
+    expect(watchMain).toContain("onlyAtPc()");
     expect(watchMain).toContain("pc-only-approval");
+    expect(await watchFile("WatchQuestion")).toContain("state.approval.pcOnly");
   });
 
   it("enforces Phase 2 Hybrid Recovery UX, decide_recovery step-up, and pcOnly Approve hiding on Android & Wear OS", async () => {
@@ -215,8 +271,9 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(poller).toContain("maybeNotifyHybridRecovery");
     expect(poller).toContain("RECOVERY_NOTIFY_ID");
     expect(poller).toContain("R.string.recovery_notif_title");
-    expect(poller).toContain("EXTRA_PROPOSAL_ID");
-    expect(poller).toContain("EXTRA_IS_RECOVERY");
+    const notices = await phoneFile("Notices");
+    expect(notices).toContain("EXTRA_PROPOSAL_ID");
+    expect(notices).toContain("EXTRA_IS_RECOVERY");
 
     const receiver = await readFile(join(PHONE_JAVA, "ApprovalActionReceiver.java"), "utf8");
     expect(receiver).toContain('"/api/mission/inbox/act"');
@@ -240,10 +297,10 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(watchPoller).toContain("KEY_LAST_RECOVERY_ID");
     expect(watchPoller).toContain("vibrateApprovalWaiting");
 
-    const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
+    const watchMain = await watchFile("WatchMainActivity");
     expect(watchMain).toContain("R.string.recovery_card_header");
     expect(watchMain).toContain("submitRecoveryDecision");
-    expect(watchMain).toContain("recoveryApproveBtn.setVisibility(View.GONE)");
+    expectAnswersOnlyWhereAllowed(watchMain, await watchFile("WatchQuestion"));
   });
 
   it("isolates AlertPollerService per-jobId workers/connections, serializes polls, and never marks offline on job cancellation", async () => {
@@ -291,14 +348,20 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(main).toContain("R.string.ptt_state_sending");
     expect(main).toContain("R.string.ptt_state_replied");
     expect(main).toContain("R.string.ptt_state_offline_fallback");
-    expect(main).toContain("OnDeviceLlmEngine.generateOfflineReply");
-    expect(main).toContain("OfflineTurnQueue.enqueue");
-    expect(main).toContain("R.string.offline_where_were_we_button");
-    expect(main).toContain("R.string.offline_mode_ready_banner");
+    const talk = await phoneFile("TalkScreen");
+    const offlineChat = await phoneFile("OfflineChatScreen");
+    for (const [name, src] of [["TalkScreen", talk], ["OfflineChatScreen", offlineChat]] as const) {
+      expect(src, name).toContain("OnDeviceLlmEngine.generateOfflineReply");
+      expect(src, name).toContain("OfflineTurnQueue.enqueue");
+    }
+    expect(offlineChat).toContain("R.string.offline_where_were_we_button");
+    expect(offlineChat).toContain("R.string.offline_mode_ready_banner");
     expect(main).not.toContain("root.post(submitOffline)");
-    expect(main).not.toMatch(
-      /Log\.[a-z]\([^;]*\+\s*(?:reply|finalReply|stationReply|res\.reply)(?!\.length\(\))/,
-    );
+    for (const file of (await readdir(PHONE_JAVA)).filter((f) => f.endsWith(".java"))) {
+      expect(await readFile(join(PHONE_JAVA, file), "utf8"), file).not.toMatch(
+        /Log\.[a-z]\([^;]*\+\s*(?:reply\w*|finalReply|stationReply|res\.reply)(?!\w|(?:\.\w+)*\.length\(\))/,
+      );
+    }
 
     const presence = await readFile(join(PHONE_JAVA, "PresenceMonitorService.java"), "utf8");
     expect(presence).toContain("OfflineSyncManager.syncNowBlocking");
@@ -309,39 +372,36 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(poller).toContain("CompanionStateStore.refreshOfflineCache");
   });
 
-  it("enforces Phase 3 Wear OS OLED ambient mode, quick-glance pill, dynamic tiles, and pcOnly Approve hiding", async () => {
-    const face = await readFile(join(WEAR_JAVA, "WatchFaceRenderer.java"), "utf8");
-    expect(face).toContain("render(Expression expr, int sizePx, boolean ambientMode)");
-    expect(face).toContain("renderAmbient");
+  it("shows the watch's own page in plain words, keeps facts and no words for its tile, and never logs her answers", async () => {
+    const face = await watchFile("WatchFaceRenderer");
+    expect(face).toContain("AstraFace.draw(");
     expect(face).toContain("renderQuickGlanceIcon");
-    expect(face).toContain("Color.BLACK");
+    expect(await phoneFile("AstraFaceRenderer")).toContain("AstraFace.draw(");
 
-    const watchStore = await readFile(join(WEAR_JAVA, "WatchStateStore.java"), "utf8");
-    expect(watchStore).toContain("computeGlance");
-    expect(watchStore).toContain('"PC-only"');
-    expect(watchStore).toContain('"Handoff ready"');
-    expect(watchStore).toContain('"Offline"');
-    expect(watchStore).toContain('"Continue"');
-    expect(watchStore).toContain('"Ready"');
+    const store = await watchFile("WatchStateStore");
+    expect(store).toContain("computeGlance");
+    for (const word of ["status_away", "status_ready", "status_needs_ok", "ask_on_pc", "recovery_card_header", "go_on"]) {
+      expect(store).toContain(`R.string.${word}`);
+    }
+    expect(store.replace(/\/\*[\s\S]*?\*\//g, "")).not.toMatch(/"[A-Z][a-z]+[ "]/);
 
-    const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
-    expect(watchMain).toContain("public void setAmbientMode(boolean ambient)");
-    expect(watchMain).toContain("quickGlancePill");
-    expect(watchMain).toContain("EXTRA_TILE_ACTION");
-    expect(watchMain).toContain("recoveryApproveBtn.setVisibility(View.GONE)");
-    expect(watchMain).toContain("approveBtn.setVisibility(View.GONE)");
-    expect(watchMain).not.toContain("+ res.reply");
+    const main = await watchFile("WatchMainActivity");
+    expect(main).toContain("public void setAmbientMode(boolean ambient)");
+    expect(main).toContain("TextClock");
+    expect(main).toContain("ambientController.move(frame)");
+    expect(await readFile(join(WEAR_DIR, "res", "values", "styles.xml"), "utf8")).toContain(
+      '<color name="watch_bg">#000000</color>',
+    );
+    expect(main).toContain("EXTRA_TILE_ACTION");
+    expectAnswersOnlyWhereAllowed(main, await watchFile("WatchQuestion"));
+    expect(main).not.toContain("+ res.reply");
+    expect(await watchFile("WatchStationClient")).not.toMatch(/putString\([^)]*reply/i);
 
-    const watchTile = await readFile(join(WEAR_JAVA, "AstraWatchTileService.java"), "utf8");
-    expect(watchTile).toContain("WatchStateStore.saveGlance");
-    expect(watchTile).toContain('"quickGlanceStatus"');
-    expect(watchTile).toContain('"primaryAction"');
-    expect(watchTile).toContain("if (!recoveryPcOnly)");
-
-    const quickTile = await readFile(join(WEAR_JAVA, "WatchQuickTileService.java"), "utf8");
+    const quickTile = await watchFile("WatchQuickTileService");
     expect(quickTile).toContain("WatchStateStore.readCachedGlance");
-    expect(quickTile).toContain("tile.setLabel(glance.tileLabel)");
-    expect(quickTile).toContain("tile.setSubtitle(glance.tileSubtitle)");
+    expect(quickTile).toContain("tile.setLabel(");
+    expect(quickTile).toContain("glance.words(this)");
+    expect(quickTile).toContain("tile.setSubtitle(words)");
     expect(quickTile).toContain("tile.setIcon(");
     expect(quickTile).toContain("buildLaunchIntent");
   });
@@ -424,8 +484,9 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
 
     const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
     expect(watchMain).toContain("WatchTokenVault.getToken(watchPrefs, WatchStationClient.KEY_TOKEN)");
-    expect(watchMain).toContain("WatchTokenVault.clearToken(p, WatchStationClient.KEY_TOKEN)");
-    expect(watchMain).toContain("WatchTokenVault.clearToken(p, WatchStationClient.KEY_SESSION)");
+    const watchPairing = await watchFile("WatchPairing");
+    expect(watchPairing).toContain("WatchTokenVault.clearToken(p, WatchStationClient.KEY_TOKEN)");
+    expect(watchPairing).toContain("WatchTokenVault.clearToken(p, WatchStationClient.KEY_SESSION)");
   });
 
   it("blocks 169.254.0.0/16 and fe80::/10 link-local addresses in WatchPinnedTls and PrivateMeshValidator", async () => {
@@ -537,14 +598,16 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(meshVal).toContain("isActiveVpnTransport(");
 
     const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
-    expect(main).toContain("PrivateMeshValidator.parsePairMeshDeepLink(");
     expect(main).toContain("OpusVoiceStreamClient");
-    expect(main).toContain("triggerBargeIn");
-    expect(main).toContain('PinnedTls.openPinned(');
-    expect(main).toContain('"/pair"');
-    expect(main).toContain("TokenVault.putToken(");
-    expect(main).toContain("R.string.mesh_vpn_hint");
-    expect(main).toContain("R.string.mesh_scan_qr_button");
+    expect(main).toContain("PinnedTls.openPinned(");
+    expect(await phoneFile("TalkScreen")).toContain("triggerBargeIn");
+    const pairing = await phoneFile("PairingFlow");
+    expect(pairing).toContain("PrivateMeshValidator.parsePairMeshDeepLink(");
+    expect(pairing).toContain("PinnedTls.openPinned(");
+    expect(pairing).toContain('"/pair"');
+    expect(pairing).toContain("TokenVault.putToken(");
+    expect(pairing).toContain("R.string.mesh_vpn_hint");
+    expect(await phoneFile("SetupScreen")).toContain("R.string.mesh_scan_qr_button");
   });
 
   it("enforces Phase 5 C-4 Apache-2.0/MIT 3-tier edge catalog, SELinux W^X boundary, onTrimMemory unload, and 16 KB ELF native builder", async () => {
@@ -587,9 +650,9 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
     expect(main).toContain("public void onTrimMemory(int level)");
     expect(main).toContain("EdgeRuntimeBridge.unloadForMemoryPressure(level)");
-    expect(main).toContain("OfflineSttBridge.handleOfflinePttWav(");
-    // MainActivity.java modularized down meaningfully from ~5,133 LOC
-    expect(main.split("\n").length).toBeLessThan(4300);
+    expect(await phoneFile("TalkScreen")).toContain("OfflineSttBridge.handleOfflinePttWav(");
+    // The activity holds her page and the bridge; the native screens are files of their own.
+    expect(main.split("\n").length).toBeLessThan(3000);
 
     const cpp = await readFile(join(PHONE_DIR, "native", "astra_edge_jni.cpp"), "utf8");
     expect(cpp).toContain("Java_app_astranavi_station_EdgeRuntimeBridge_nativeAbiInfo");
@@ -628,7 +691,7 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     testLimit(NATIVE_CHECK_TEST_MS),
   );
 
-  it("enforces Phase 5 C-5 Android 16 Live Updates, opt-in BubbleMetadata, Wear ProtoLayout/Complication/Ambient, and Phone Relay pcOnly refusal", async () => {
+  it("enforces Phase 5 C-5 Android 16 Live Updates, opt-in BubbleMetadata, and Phone Relay pcOnly refusal", async () => {
     const manifest = await readFile(join(PHONE_DIR, "AndroidManifest.xml"), "utf8");
     expect(manifest).toContain("android.permission.POST_PROMOTED_NOTIFICATIONS");
     expect(manifest).toContain('android:name=".AstraBubbleActivity"');
@@ -666,8 +729,6 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(phoneRelay).not.toContain("startForeground(");
 
     const wearManifest = await readFile(join(WEAR_DIR, "AndroidManifest.xml"), "utf8");
-    expect(wearManifest).toContain('android:name=".WatchComplicationProvider"');
-    expect(wearManifest).toContain("SHORT_TEXT,RANGED_VALUE");
     expect(wearManifest).not.toContain("FOREGROUND_SERVICE");
 
     const wearRelay = await readFile(join(WEAR_JAVA, "WearPhoneRelayClient.java"), "utf8");
@@ -683,8 +744,6 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
 
     const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
     expect(watchMain).toContain("WearPhoneRelayClient.openHandoffOnPhone(");
-    expect(watchMain).toContain("WatchAmbientController");
-    expect(watchMain).toContain("WatchComplicationProvider.buildComplicationSnapshot(");
     // Exported WatchMainActivity MUST NEVER auto-relay approvals/recoveries from incoming intents
     expect(watchMain).not.toContain("ACTION_RELAY_RECOVERY");
     const handleIntentStart = watchMain.indexOf("private void handleIntent(");
@@ -695,26 +754,7 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(handleIntentBody).not.toContain("WearPhoneRelayClient.relayRecoveryDecision(");
     expect(handleIntentBody).not.toContain("WearPhoneRelayClient.relayApproval(");
     expect(handleIntentBody).not.toContain("WearPhoneRelayClient.relayPttText(");
-
-    const watchTile = await readFile(join(WEAR_JAVA, "AstraWatchTileService.java"), "utf8");
-    expect(watchTile).toContain('"protoLayout"');
-    expect(watchTile).toContain('"PrimaryLayout"');
-    expect(watchTile).toContain('"EdgeContentLayout"');
-    expect(watchTile).toContain('"actionSlots"');
-
-    const watchComp = await readFile(join(WEAR_JAVA, "WatchComplicationProvider.java"), "utf8");
-    expect(watchComp).toContain('TYPE_SHORT_TEXT = "SHORT_TEXT"');
-    expect(watchComp).toContain('TYPE_RANGED_VALUE = "RANGED_VALUE"');
-
-    const watchAmb = await readFile(join(WEAR_JAVA, "WatchAmbientController.java"), "utf8");
-    expect(watchAmb).toContain("Color.BLACK");
-    expect(watchAmb).toContain("SHIFT_X_CYCLE");
-    expect(watchAmb).toContain("buildOngoingActivityMetadata");
-
-    const protoReadme = await readFile(join(WEAR_DIR, "protolayout", "README.md"), "utf8");
-    const protoGradle = await readFile(join(WEAR_DIR, "protolayout", "build.gradle.kts"), "utf8");
-    expect(protoReadme).toContain("ProtoLayout");
-    expect(protoGradle).toContain("protolayout-material3");
+    expect(handleIntentBody).not.toMatch(/\b(?:answer|sendTextPttAsync|startListening|claimHandoffOnWatch)\(/);
   });
 
   it("supports LAN station QR pairing, full-res CameraCaptureProvider, decoupled device token, approval feedback, and offline outbox fallback", async () => {
@@ -732,16 +772,17 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(provider).toContain("deleteQuietly(");
 
     const main = await readFile(join(PHONE_JAVA, "MainActivity.java"), "utf8");
-    expect(main).toContain("handleStationUri(scanned)");
+    expect(await phoneFile("PairingFlow")).toContain("handleStationUri(scanned, true)");
     expect(main).toContain("MediaStore.EXTRA_OUTPUT");
     expect(main).toContain("FLAG_GRANT_WRITE_URI_PERMISSION");
     expect(main).toContain("CameraCaptureProvider.decodeAndCompressForUpload(");
     expect(main).toContain("public void setDeviceToken(");
     expect(main).toContain("private void setDeviceTokenNow(");
     expect(main).toContain("R.string.approval_toast_sign_in");
-    expect(main).toContain("R.string.offline_queue_for_pc_button");
-    expect(main).toMatch(/R\.string\s*\.offline_model_missing_queue_hint/);
-    expect(main.split("\n").length).toBeLessThan(4300);
+    const offlineChat = await phoneFile("OfflineChatScreen");
+    expect(offlineChat).toContain("R.string.offline_queue_for_pc_button");
+    expect(offlineChat).toMatch(/R\.string\s*\.offline_model_missing_queue_hint/);
+    expect(main.split("\n").length).toBeLessThan(3000);
 
     // Disabling background alerts must not wipe KEY_ALERT_TOKEN needed by Presence/OfflineSync
     const alertFnStart = main.indexOf("private void setAlertPollingNow(");

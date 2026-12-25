@@ -341,6 +341,10 @@ describe("Audit 2 Wave 3 — Packaging, iOS Entitlements, Voice/Mic Sync, Daemon
       join(ROOT, "wear-app/java/app/astranavi/watch/WatchMainActivity.java"),
       "utf8",
     );
+    const watchPairing = await readFile(
+      join(ROOT, "wear-app/java/app/astranavi/watch/WatchPairing.java"),
+      "utf8",
+    );
     const watchManifest = await readFile(join(ROOT, "wear-app/AndroidManifest.xml"), "utf8");
     const xrClient = await readFile(
       join(ROOT, "xr-app/src/main/java/app/astranavi/xr/XrStationClient.java"),
@@ -356,8 +360,9 @@ describe("Audit 2 Wave 3 — Packaging, iOS Entitlements, Voice/Mic Sync, Daemon
     expect(watchClient).toContain("static PairResult pairWithCode(");
     expect(watchClient).toContain("WatchTokenVault.putToken(p, KEY_TOKEN, token)");
     expect(watchClient).not.toMatch(/\.putString\(\s*(?:WatchStationClient\.)?(?:KEY_TOKEN|KEY_SESSION)\b/);
-    expect(watchMain).toContain("WatchStationClient.pairWithCode(");
-    expect(watchMain).toContain("showManualPairDialog()");
+    expect(watchPairing).toContain("WatchStationClient.pairWithCode(");
+    expect(watchPairing).toContain("void showManualPairPage(");
+    expect(watchMain).toContain("pairing.showManualPairPage(null)");
     expect(watchManifest).toContain('android:host="pair-mesh" android:scheme="astranavi-watch"');
 
     expect(xrClient).toContain("public static PairRequest parsePairingUri(");
