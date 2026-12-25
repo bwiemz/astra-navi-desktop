@@ -355,7 +355,7 @@ export class CoWorkingSessionController {
       policy.isExcluded({
         app: meta.app,
         title: meta.title,
-        ...(meta.url ? { url: meta.url } : {}),
+        ...(meta.url ? { browserAt: meta.url } : {}),
         ...(meta.path ? { path: meta.path } : {}),
       })
     ) {
@@ -367,7 +367,7 @@ export class CoWorkingSessionController {
         policy.isExcluded({
           app,
           title: meta.title,
-          ...(meta.url ? { url: meta.url } : {}),
+          ...(meta.url ? { browserAt: meta.url } : {}),
           ...(meta.path ? { path: meta.path } : {}),
         })
       ) {
@@ -380,7 +380,7 @@ export class CoWorkingSessionController {
         policy.isExcluded({
           app: meta.app,
           title,
-          ...(meta.url ? { url: meta.url } : {}),
+          ...(meta.url ? { browserAt: meta.url } : {}),
           ...(meta.path ? { path: meta.path } : {}),
         })
       ) {
@@ -763,7 +763,7 @@ export class CoWorkingSessionController {
         ...(event.app ? { app: event.app } : {}),
         ...(event.title ? { title: event.title } : {}),
         ...(event.path ? { path: event.path } : {}),
-        ...(event.url ? { url: event.url } : {}),
+        ...(event.url ? { browserAt: event.url } : {}),
       });
     if (isExcluded) {
       this.capturesSuppressedByPrivacy += 1;

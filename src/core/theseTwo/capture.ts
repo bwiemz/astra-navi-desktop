@@ -337,7 +337,7 @@ export async function capture(
   const target: ExclusionTarget = {
     app: fg.app,
     title: fg.title,
-    ...(fg.url === undefined ? {} : { url: fg.url }),
+    ...(fg.url === undefined ? {} : { browserAt: fg.url }),
     ...(fg.path === undefined ? {} : { path: fg.path }),
   };
   const excluded = (): CaptureOutcome => {

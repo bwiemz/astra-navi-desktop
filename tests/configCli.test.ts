@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../src/cli/index.ts";
 import { MASKED_SECRET } from "../src/core/configSecrets.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import { CANONICAL_BANKING_DOMAINS } from "../src/core/privacyDefaults.ts";
 import { noteRestoredPlainFiles } from "../src/core/sealedSince.ts";
 import { DaemonIpcClient } from "../src/daemon/ipcServer.ts";
 import { AstraDaemon } from "../src/daemon/runtime.ts";
@@ -378,12 +379,13 @@ describe("astra exclusions", () => {
     expect(out).toMatch(/Built in, always on.*\n(?:.*\n)*.*chase\.com.* and \d+ more/);
 
     const all = JSON.parse((await cli(["exclusions", "list", "--json"])).out) as {
-      rules: { id: string; urls: string[]; locked: boolean }[];
+      rules: { id: string; urls: string[]; locked: boolean; reason?: string }[];
     };
     const own = all.rules.find((rule) => !rule.locked);
     expect(own?.urls).toEqual(["diary.example.org"]);
-    expect(all.rules.find((rule) => rule.id === "locked-default-banking-sites")?.urls.length)
-      .toBeGreaterThan(300);
+    const banks = all.rules.find((rule) => rule.id === "locked-default-banking-sites");
+    expect(banks?.urls).toEqual([...CANONICAL_BANKING_DOMAINS]);
+    expect(banks?.reason).toMatch(/In a browser, the pages of over a thousand more banks/);
 
     const id = own?.id ?? "";
     expect(lines[1]).toContain(id);

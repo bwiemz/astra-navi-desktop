@@ -11,6 +11,7 @@ import { unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { z } from "zod";
+import { isBankPage } from "../bankingSites.ts";
 import { renameReplacing, syncFolder, tempPathBeside, writeFlushedFile } from "../durableFile.ts";
 import type { Embedder } from "../embedder.ts";
 import type { EncryptedStore } from "../encryptedStore.ts";
@@ -26,7 +27,6 @@ import type { MemoryOsStore } from "../memoryOs.ts";
 import { openNoFollow } from "../noFollowOpen.ts";
 import {
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
-  isBankingUrl,
   isBankingWindowTitle,
   isPrivateAppName,
   isPrivateWindowTitle,
@@ -659,7 +659,7 @@ export class ScreenTimelineConnector {
     if (CANONICAL_SENSITIVE_WINDOW_TITLE_RE.test(title) || isPrivate({ app, title }, [])) {
       return { allowed: false, reason: "sensitive_title" };
     }
-    if (input.url && isBankingUrl(input.url)) {
+    if (input.url && isBankPage(input.url)) {
       return { allowed: false, reason: "banking_url" };
     }
     if (
@@ -1856,7 +1856,7 @@ export class ScreenTimelineConnector {
     if (
       !app ||
       isPrivate({ app, title }, []) ||
-      (entry.url && isBankingUrl(entry.url)) ||
+      (entry.url && isBankPage(entry.url)) ||
       this.isEntryExcluded({
         app,
         title,
