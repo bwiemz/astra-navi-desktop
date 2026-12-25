@@ -1022,6 +1022,42 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
       }
     });
 
+    it("takes no two windows of one size for one over the other, unless both are maximised", async () => {
+      const monitor = { width: 1920, height: 1080 };
+      const pair = (width: number, height: number, onlyMonitor = monitor): DesktopLayout =>
+        gnome(
+          [
+            { ...editor, width, height },
+            { ...beside, width, height },
+          ],
+          onlyMonitor,
+        );
+      const text = "notes for today";
+      for (const [width, height] of [
+        [1760, 1000],
+        [1800, 1000],
+        [1900, 960],
+        [1700, 1048],
+      ] as const) {
+        for (const how of looks("notes.md")) {
+          const { said, pictures } = await look(pair(width, height), { ...how, words, text });
+          expect(pictures, `${width}x${height}`).toBe(0);
+          expect(said).toMatch(/may be private: the address could not be checked/);
+        }
+      }
+      // Under the panel alone, with a dock at the left, with one at the bottom, and a small monitor.
+      for (const layout of [
+        pair(1920, 1048),
+        pair(1850, 1048),
+        pair(1920, 970),
+        pair(1296, 736, { width: 1366, height: 768 }),
+      ]) {
+        for (const how of looks("notes.md")) {
+          expect((await look(layout, { ...how, words, text })).said).toContain(text);
+        }
+      }
+    });
+
     it("looks at the only window there is while her own is in use", async () => {
       const hers = win({ app: "astra-navi", title: "Astra", active: true, width: 400, height: 600 });
       const page = [word("< > C news.example.org/a * :", 20, 65), word("notes for today", 20, 300)];
