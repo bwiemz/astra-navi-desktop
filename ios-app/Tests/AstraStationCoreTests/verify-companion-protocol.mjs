@@ -934,19 +934,20 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       const before = heardTexts.length;
       const { text, id } = textTurn.request.body;
       const ptt = watchFixture.endpoints.companionPtt;
+      const other = { ...json, Authorization: `Bearer ${memberToken}`, "X-Session": memberSession };
       const written = [];
-      for (const path of [ptt, ptt, "/say"]) {
-        const answered = await post(path, json, { text, id, waitForReplyMs: 0 });
-        written.push(answered.status);
-        // What the apps read as "she has not answered yet".
-        const { status, body } = textTurn.acceptedResponse;
-        if (path === ptt && answered.status === status) {
-          assert.equal(answered.json.status, body.status);
-          assert.equal(answered.json.reply, body.reply);
-        }
+      for (const [path, headers] of [[ptt, json], [ptt, json], [ptt, other], ["/say", json]]) {
+        written.push(await post(path, headers, { text, id, waitForReplyMs: 0 }));
       }
-      // Her reply belongs to the first one. The others are only told that she has it.
-      assert.deepEqual(written, [200, 202, 202]);
+      assert.deepEqual(written.map(({ status }) => status), [200, 200, 202, 202]);
+      // The device whose answer got lost is given it again.
+      assert.equal(written[1].json.reply, written[0].json.reply);
+      assert.notEqual(written[0].json.reply, "");
+      // Another one is only told that she has it, as the apps read "she has not answered yet".
+      const accepted = textTurn.acceptedResponse;
+      assert.equal(written[2].status, accepted.status);
+      assert.equal(written[2].json.status, accepted.body.status);
+      assert.equal(written[2].json.reply, accepted.body.reply);
       assert.deepEqual(heardTexts.slice(before), [text]);
 
       const clip = { ...signedIn, "Content-Type": "audio/wav", "X-Wait-Reply-Ms": "0" };
@@ -955,7 +956,7 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       for (let i = 0; i < 2; i += 1) {
         spoken.push((await post(ptt, clip, buildMinimal16kMonoWav(120))).status);
       }
-      assert.deepEqual(spoken, [200, 202]);
+      assert.deepEqual(spoken, [200, 200]);
       assert.equal(heardTexts.length, before + 2);
       // Said again by the person, it is another message.
       await post("/say", json, { text, id: "5AD0C0DE-0000-4000-8000-0000000A0003" });
