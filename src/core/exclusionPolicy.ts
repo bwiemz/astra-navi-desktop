@@ -158,6 +158,28 @@ interface RulePlace {
 
 const LOCKED_RULE_IDS = new Set(LOCKED_DEFAULT_EXCLUSION_RULES.map((r) => r.id));
 
+/** What of a note the rules look at. `id`: it is a stored one, asked about again and again. */
+interface MemoryToCheck {
+  id?: string;
+  sourceUri?: string;
+  sourceExcerpt?: string;
+  tags?: readonly string[];
+  text?: string;
+  points?: readonly string[];
+  reason?: string;
+  value?: string;
+  subject?: string;
+  field?: string;
+}
+
+interface KeptVerdict {
+  rulesVersion: number;
+  fields: readonly (string | undefined)[];
+  /** Every path looked up on disk for the answer, and where it led. */
+  paths: ReadonlyMap<string, string>;
+  excluded: boolean;
+}
+
 /**
  * Unified declarative exclusion policy enforced pre-ingestion and retroactively at retrieval
  * across `ScreenWatch`, `VaultRagIndex`, `MemoryStore`, `Recall`, and all `MemoryConnectors`.
@@ -169,6 +191,11 @@ export class ExclusionPolicy {
   private readonly encryptedStore: EncryptedStore | null;
   private readonly caseInsensitivePaths: boolean;
   private readonly customRules: ExclusionRule[] = [];
+  private rulesVersion = 0;
+  /** Weak: what is kept of a note or an edge goes with it. */
+  private readonly verdicts = new WeakMap<object, KeptVerdict>();
+  /** The paths looked up so far for the verdict being worked out, when it is to be kept. */
+  private pathsLookedUp: Map<string, string> | null = null;
   private readonly compiledPathRegexes = new Map<string, RegExp[]>();
   private readonly compiledUrlRegexes = new Map<string, RegExp[]>();
   private readonly changeListeners = new Set<() => void>();
@@ -261,19 +288,20 @@ export class ExclusionPolicy {
     persistExclusions(this.persistenceContext(), this.customRules);
   }
 
-  private pathRegExpsFor(glob: string): RegExp[] {
-    let regexes = this.compiledPathRegexes.get(glob);
+  private pathRegExpsFor(glob: string, ignoreCase = this.caseInsensitivePaths): RegExp[] {
+    const key = ignoreCase === this.caseInsensitivePaths ? glob : `any case\0${glob}`;
+    let regexes = this.compiledPathRegexes.get(key);
     if (!regexes) {
-      const primary = globToRegExp(glob, this.home, this.workspace, this.caseInsensitivePaths);
+      const primary = globToRegExp(glob, this.home, this.workspace, ignoreCase);
       regexes = [primary];
       const realized = realizeGlobPrefix(glob, this.home, this.workspace);
       if (realized) {
-        const secondary = globToRegExp(realized, this.home, this.workspace, this.caseInsensitivePaths);
+        const secondary = globToRegExp(realized, this.home, this.workspace, ignoreCase);
         if (secondary.source !== primary.source) {
           regexes.push(secondary);
         }
       }
-      this.compiledPathRegexes.set(glob, regexes);
+      this.compiledPathRegexes.set(key, regexes);
     }
     return regexes;
   }
@@ -299,6 +327,7 @@ export class ExclusionPolicy {
   }
 
   private changed(): void {
+    this.rulesVersion += 1;
     this.folders = null;
     this.knownRulePlaces = null;
     for (const listener of [...this.changeListeners]) {
@@ -389,7 +418,7 @@ export class ExclusionPolicy {
     return false;
   }
 
-  private matchesPath(rawPath: string, includeLocked = true): boolean {
+  private matchesPath(rawPath: string, includeLocked = true, lostCase = false): boolean {
     const trimmed = rawPath.trim();
     if (!trimmed) return false;
     const candidates = new Set<string>([trimmed]);
@@ -405,22 +434,24 @@ export class ExclusionPolicy {
         }
       }
     }
+    const ignoreCase = lostCase || this.caseInsensitivePaths;
     const rules = includeLocked
       ? [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]
       : this.customRules;
     for (const candidate of candidates) {
       const expanded = decodeAndNormalizePathInput(candidate, this.home);
       const { logical, real } = canonicalSync(candidate, this.home, this.workspace);
-      const normLogical = normalizePosix(logical, this.caseInsensitivePaths);
-      const normReal = normalizePosix(real, this.caseInsensitivePaths);
+      this.pathsLookedUp?.set(candidate, real);
+      const normLogical = normalizePosix(logical, ignoreCase);
+      const normReal = normalizePosix(real, ignoreCase);
       const pathVariants = [normLogical, normReal];
       if (process.platform === "win32" && expanded.startsWith("/")) {
-        const posixDirect = normalizePosix(posix.normalize(expanded), this.caseInsensitivePaths);
+        const posixDirect = normalizePosix(posix.normalize(expanded), ignoreCase);
         if (!pathVariants.includes(posixDirect)) pathVariants.push(posixDirect);
       }
       for (const rule of rules) {
         for (const glob of rule.paths) {
-          for (const re of this.pathRegExpsFor(glob)) {
+          for (const re of this.pathRegExpsFor(glob, ignoreCase)) {
             if (pathVariants.some((p) => re.test(p))) {
               return true;
             }
@@ -431,13 +462,13 @@ export class ExclusionPolicy {
     return false;
   }
 
-  private matchesUrl(rawUrl: string, includeLocked = true): boolean {
+  private matchesUrl(rawUrl: string, includeLocked = true, lostCase = false): boolean {
     return matchesExcludedUrl(rawUrl, {
       rules: includeLocked
         ? [...LOCKED_DEFAULT_EXCLUSION_RULES, ...this.customRules]
         : this.customRules,
       urlRegExpsFor: (glob) => this.urlRegExpsFor(glob),
-      matchesPath: (rawPath) => this.matchesPath(rawPath, includeLocked),
+      matchesPath: (rawPath) => this.matchesPath(rawPath, includeLocked, lostCase),
       includeLockedBanking: includeLocked,
     });
   }
@@ -463,12 +494,18 @@ export class ExclusionPolicy {
     return false;
   }
 
-  /** Evaluates whether an app, URL, window title, or file path is excluded by locked or user rules. */
-  isExcluded(target: ExclusionTarget): boolean {
+  /**
+   * Evaluates whether an app, URL, window title, or file path is excluded by locked or user rules.
+   * With `lostCase` the target is a name kept in small letters, which says nothing about the
+   * capitals the path had: rules about paths are then matched in any case, on Linux too, so that
+   * `~/Private/**` still hides it. That can hide a file of a folder named the same but for case.
+   */
+  isExcluded(target: ExclusionTarget, options: { lostCase?: boolean } = {}): boolean {
+    const lostCase = options.lostCase === true;
     if (target.app !== undefined && this.matchesApp(target.app, true)) return true;
     if (target.title !== undefined && this.matchesTitle(target.title, true)) return true;
-    if (target.path !== undefined && this.matchesPath(target.path, true)) return true;
-    if (target.url !== undefined && this.matchesUrl(target.url, true)) return true;
+    if (target.path !== undefined && this.matchesPath(target.path, true, lostCase)) return true;
+    if (target.url !== undefined && this.matchesUrl(target.url, true, lostCase)) return true;
     return false;
   }
 
@@ -639,39 +676,103 @@ export class ExclusionPolicy {
     );
   }
 
-  /** Evaluates whether a stored memory / connector record references an excluded app, URL, or path. */
-  isMemoryExcluded(memory: {
-    sourceUri?: string;
-    sourceExcerpt?: string;
-    tags?: readonly string[];
-    text?: string;
-    points?: readonly string[];
-    reason?: string;
-    value?: string;
-    subject?: string;
-    field?: string;
-  }): boolean {
+  /**
+   * `decide()` about `subject`, a stored note or edge: worked out again only once one of its
+   * `fields` has changed, a rule was added or removed, or a path looked up for the answer leads
+   * somewhere else (a link made, moved or gone since). Nothing else enters into a decision, so a
+   * kept one is what `decide()` would say now. Each question asks about every note several times.
+   */
+  keptVerdict(
+    subject: object,
+    fields: readonly (string | undefined)[],
+    decide: () => boolean,
+  ): boolean {
+    const kept = this.verdicts.get(subject);
+    if (
+      kept !== undefined &&
+      kept.rulesVersion === this.rulesVersion &&
+      kept.fields.length === fields.length &&
+      kept.fields.every((value, index) => value === fields[index]) &&
+      this.leadWhereTheyDid(kept.paths)
+    ) {
+      return kept.excluded;
+    }
+    this.verdicts.delete(subject);
+    const outer = this.pathsLookedUp;
+    const paths = new Map<string, string>();
+    this.pathsLookedUp = paths;
+    try {
+      const excluded = decide();
+      this.verdicts.set(subject, { rulesVersion: this.rulesVersion, fields, paths, excluded });
+      return excluded;
+    } finally {
+      this.pathsLookedUp = outer;
+      if (outer) for (const [path, real] of paths) outer.set(path, real);
+    }
+  }
+
+  private leadWhereTheyDid(paths: ReadonlyMap<string, string>): boolean {
+    for (const [path, real] of paths) {
+      if (canonicalSync(path, this.home, this.workspace).real !== real) return false;
+    }
+    return true;
+  }
+
+  /**
+   * Evaluates whether a stored memory / connector record references an excluded app, URL, or path.
+   * `lostCase`: every field of it is kept in small letters (see `isExcluded`).
+   */
+  isMemoryExcluded(memory: MemoryToCheck, options: { lostCase?: boolean } = {}): boolean {
+    const lostCase = options.lostCase === true;
+    if (memory.id === undefined) return this.decideMemoryExcluded(memory, lostCase);
+    const tags = memory.tags ?? [];
+    return this.keptVerdict(
+      memory,
+      [
+        lostCase ? "lost case" : undefined,
+        memory.sourceUri,
+        memory.sourceExcerpt,
+        memory.text,
+        memory.reason,
+        memory.value,
+        memory.subject,
+        memory.field,
+        // Where the tags end and the points begin.
+        String(tags.length),
+        ...tags,
+        ...(memory.points ?? []),
+      ],
+      () => this.decideMemoryExcluded(memory, lostCase),
+    );
+  }
+
+  private decideMemoryExcluded(memory: MemoryToCheck, lostCase: boolean): boolean {
+    const excluded = (target: ExclusionTarget, inSmallLetters = lostCase): boolean =>
+      this.isExcluded(target, { lostCase: inSmallLetters });
+    /** A tag that is a path, a URL or an app keeps its capitals; any other is kept in small letters. */
+    const keepsItsCase = (tag: string): boolean =>
+      /^\s*(?:app|url|path|uri):/i.test(tag) || isFileOrUrlToken(tag.trim()) !== null;
     const checkUrlRules = this.hasUrlRules();
     if (memory.sourceUri) {
       const kind = isFileOrUrlToken(memory.sourceUri);
-      if (kind === "url" && this.isExcluded({ url: memory.sourceUri })) return true;
-      if (kind === "path" && this.isExcluded({ path: memory.sourceUri })) return true;
-      if (kind === null && this.isExcluded({ path: memory.sourceUri, url: memory.sourceUri })) {
+      if (kind === "url" && excluded({ url: memory.sourceUri })) return true;
+      if (kind === "path" && excluded({ path: memory.sourceUri })) return true;
+      if (kind === null && excluded({ path: memory.sourceUri, url: memory.sourceUri })) {
         return true;
       }
     }
     if (memory.sourceExcerpt) {
       const kind = isFileOrUrlToken(memory.sourceExcerpt);
-      if (kind === "url" && this.isExcluded({ url: memory.sourceExcerpt })) return true;
-      if (kind === "path" && this.isExcluded({ path: memory.sourceExcerpt })) return true;
+      if (kind === "url" && excluded({ url: memory.sourceExcerpt })) return true;
+      if (kind === "path" && excluded({ path: memory.sourceExcerpt })) return true;
       for (const { ref, isUrlField } of extractMemoryPathRefs({
         sourceExcerpt: memory.sourceExcerpt,
       })) {
-        if (isUrlField && this.isExcluded({ url: ref })) return true;
+        if (isUrlField && excluded({ url: ref })) return true;
         if (!isUrlField) {
-          if (this.isExcluded({ path: ref })) return true;
+          if (excluded({ path: ref })) return true;
           const urlCand = extractUrlCandidateFromRef(ref);
-          if (urlCand && this.isExcluded({ url: urlCand })) return true;
+          if (urlCand && excluded({ url: urlCand })) return true;
         }
       }
     }
@@ -683,69 +784,76 @@ export class ExclusionPolicy {
       for (const tag of tagVariants) {
         const lower = tag.toLowerCase();
         if (lower.startsWith("app:")) {
-          if (this.isExcluded({ app: tag.slice(4) })) return true;
+          if (excluded({ app: tag.slice(4) })) return true;
           continue;
         }
         if (lower.startsWith("url:")) {
-          if (this.isExcluded({ url: tag.slice(4) })) return true;
+          if (excluded({ url: tag.slice(4) })) return true;
           continue;
         }
         if (lower.startsWith("path:")) {
-          if (this.isExcluded({ path: tag.slice(5) })) return true;
+          if (excluded({ path: tag.slice(5) })) return true;
           continue;
         }
         if (lower.startsWith("uri:")) {
           const payload = tag.slice(4);
           const uriKind = isFileOrUrlToken(payload);
-          if (uriKind === "url" && this.isExcluded({ url: payload })) return true;
-          if (uriKind === "path" && this.isExcluded({ path: payload })) return true;
-          if (uriKind === null && this.isExcluded({ path: payload, url: payload })) return true;
+          if (uriKind === "url" && excluded({ url: payload })) return true;
+          if (uriKind === "path" && excluded({ path: payload })) return true;
+          if (uriKind === null && excluded({ path: payload, url: payload })) return true;
           continue;
         }
         if (lower.startsWith("title:")) {
           const payload = tag.slice(6).trim();
-          if (payload && this.isExcluded({ title: payload })) return true;
+          if (payload && excluded({ title: payload })) return true;
         }
-        if (this.isExcluded({ title: tag })) return true;
+        if (excluded({ title: tag })) return true;
         const kind = isFileOrUrlToken(tag);
-        if (kind === "url" && this.isExcluded({ url: tag })) return true;
-        if (kind === "path" && this.isExcluded({ path: tag })) return true;
+        if (kind === "url" && excluded({ url: tag })) return true;
+        if (kind === "path" && excluded({ path: tag })) return true;
         if (checkUrlRules) {
           for (const domainCandidate of extractDomainCandidates(tag)) {
-            if (this.isExcluded({ url: domainCandidate })) return true;
+            if (excluded({ url: domainCandidate })) return true;
           }
         }
       }
     }
-    for (const { ref, isUrlField } of extractMemoryPathRefs({ tags: memory.tags })) {
-      if (isUrlField && this.isExcluded({ url: ref })) return true;
-      if (!isUrlField) {
-        if (this.isExcluded({ path: ref })) return true;
-        const urlCand = extractUrlCandidateFromRef(ref);
-        if (urlCand && this.isExcluded({ url: urlCand })) return true;
+    for (const [tags, inSmallLetters] of [
+      [(memory.tags ?? []).filter(keepsItsCase), lostCase],
+      [(memory.tags ?? []).filter((tag) => !keepsItsCase(tag)), true],
+    ] as const) {
+      if (tags.length === 0) continue;
+      for (const { ref, isUrlField } of extractMemoryPathRefs({ tags })) {
+        if (isUrlField && excluded({ url: ref }, inSmallLetters)) return true;
+        if (!isUrlField) {
+          if (excluded({ path: ref }, inSmallLetters)) return true;
+          const urlCand = extractUrlCandidateFromRef(ref);
+          if (urlCand && excluded({ url: urlCand }, inSmallLetters)) return true;
+        }
       }
     }
     const rawExcerptTrimmed = memory.sourceExcerpt?.trim() ?? "";
-    for (const fieldText of [
-      memory.text,
-      ...(memory.points ?? []),
-      memory.reason,
-      memory.value,
-      memory.subject,
-      memory.field,
-      memory.sourceExcerpt,
-    ]) {
+    for (const [fieldText, inSmallLetters] of [
+      [memory.text, lostCase],
+      ...(memory.points ?? []).map((point) => [point, lostCase] as const),
+      [memory.reason, lostCase],
+      [memory.value, lostCase],
+      // Who or what a note is about is kept in small letters.
+      [memory.subject, true],
+      [memory.field, true],
+      [memory.sourceExcerpt, lostCase],
+    ] as const) {
       const trimmed = fieldText?.trim();
       if (!trimmed) continue;
       const decoded = safePercentDecode(trimmed);
       for (const variant of decoded !== trimmed ? [trimmed, decoded] : [trimmed]) {
-        if (this.isExcluded({ title: variant })) return true;
+        if (excluded({ title: variant })) return true;
         const kind = isFileOrUrlToken(variant);
-        if (kind === "url" && this.isExcluded({ url: variant })) return true;
-        if (kind === "path" && this.isExcluded({ path: variant })) return true;
+        if (kind === "url" && excluded({ url: variant }, inSmallLetters)) return true;
+        if (kind === "path" && excluded({ path: variant }, inSmallLetters)) return true;
         if (checkUrlRules) {
           for (const domainCandidate of extractDomainCandidates(variant)) {
-            if (this.isExcluded({ url: domainCandidate })) return true;
+            if (excluded({ url: domainCandidate })) return true;
           }
         }
       }
@@ -753,14 +861,14 @@ export class ExclusionPolicy {
       const refs = extractMemoryPathRefs({ sourceExcerpt: trimmed });
       for (const { ref, isUrlField } of refs) {
         if (isUrlField) {
-          if (this.isExcluded({ url: ref })) return true;
+          if (excluded({ url: ref }, inSmallLetters)) return true;
         } else {
           const urlCand = extractUrlCandidateFromRef(ref);
-          if (urlCand && this.isExcluded({ url: urlCand })) return true;
+          if (urlCand && excluded({ url: urlCand }, inSmallLetters)) return true;
         }
       }
       for (const { ref, isUrlField } of refs) {
-        if (!isUrlField && this.isExcluded({ path: ref })) return true;
+        if (!isUrlField && excluded({ path: ref }, inSmallLetters)) return true;
       }
     }
     return false;
