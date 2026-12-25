@@ -2,20 +2,17 @@ import type { ChatHistoryItem } from "node-llama-cpp";
 import {
   estimateTextTokens,
   estimateWireTokens,
-  fitWireMessagesToContext,
   isWireContextOverflowError,
   parseReportedContextLimit,
   parseReportedRequestTokens,
-  type WireContextFitResult,
 } from "../contextFit.ts";
 import {
   ContextFoldTracker,
   DEFAULT_PRE_ROT_CONTEXT_TOKENS,
   foldWireSubTrajectories,
-  SessionKvPrefixStabilizer,
   type ContextFoldStats,
-  type KvPrefixMetrics,
 } from "../contextFolding.ts";
+import { SessionKvPrefixStabilizer, type KvPrefixMetrics } from "../kvPrefix.ts";
 import {
   withScrubbedOmniAudioPayload,
   type OmniAudioInputPayload,
@@ -40,7 +37,8 @@ import {
   scrubMultimodalAudioParts,
 } from "./omniAudio.ts";
 import { chatSlotOf, systemTextOf } from "./chatSlot.ts";
-import { chatStepSlot, newStepMetrics } from "./chatStep.ts";
+import { chatStepSlot, newStepMetrics, thinkingOf } from "./chatStep.ts";
+import { ESTIMATED_SHARE, fitRequest, mostOfRequest } from "./fitRequest.ts";
 import { PromptTokens, promptTokensOf } from "./promptTokens.ts";
 import {
   CHAT_SLOT_ID,
@@ -93,9 +91,6 @@ export interface ManagedLlamaChatSessionHost {
   readonly slot0FlushGuard?: Slot0ThinkingFlushGuard;
   readonly fetchImpl?: typeof fetch;
 }
-
-/** How much of the context a request and the reply may take together while it is estimated. */
-const ESTIMATED_SHARE = 0.95;
 
 export class ManagedLlamaChatSession implements ChatSessionLike {
   readonly supportsWordLogitBias = true;
@@ -162,7 +157,8 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
       this.systemPrompt = sys.text;
     }
     this.history = items.filter((item) => item.type !== "system");
-    this.kvPrefixStabilizer.reset();
+    if (this.history.length > 0) this.kvPrefixStabilizer.forgetMessages();
+    else this.kvPrefixStabilizer.reset();
   }
 
   meter(): {
@@ -172,6 +168,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     size: number;
     kept: number;
     fixed?: number;
+    most?: number;
   } {
     const nameMap = toolNamesOf([], this.history);
     const wire = historyToWireMessages(this.systemPrompt, this.history, nameMap);
@@ -188,19 +185,38 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
       held,
       size,
       kept: 0,
-      ...(fixed === null ? {} : { fixed }),
+      ...(fixed === null
+        ? {}
+        : {
+            fixed,
+            most: mostOfRequest(
+              { contextTokens: size, replyTokens: this.lastTurn?.options.maxTokens },
+              true,
+            ),
+          }),
     };
   }
 
   startOfNext(): Slot0PrewarmSpec | null {
     const last = this.lastTurn;
     if (!last || this.history.length === 0) return null;
+    const nameMap = toolNamesOf(last.toolNames, this.history);
+    // What is put in place of his message is left out again: only what stands before it counts.
+    const { messages } = this.kvPrefixStabilizer.preview({
+      messages: [
+        ...historyToWireMessages(this.systemPrompt, this.history, nameMap),
+        { role: "user", content: "." },
+      ],
+      tools: [],
+      allowTools: false,
+    });
     return {
-      systemPrompt: this.systemPrompt,
+      systemPrompt: systemTextOf(messages),
       tools: last.tools,
       modelId: this.modelId,
-      history: historyToWireMessages("", this.history, toolNamesOf(last.toolNames, this.history)),
+      history: messages.slice(systemTextOf(messages) ? 1 : 0, -1),
       options: last.options,
+      ...(this.learnedContextTokens === null ? {} : { contextTokens: this.learnedContextTokens }),
     };
   }
 
@@ -438,87 +454,6 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
             req.disableThinkingForRecovery ||
             (stepThinkingOverride !== null && stepThinkingOverride.enableThinking === false);
           const rawActiveTools = req.allowTools ? tools : [];
-          const requestedMaxTokens = stepOptions.maxTokens ?? 4096;
-
-          const resolveContextBudget = (): number =>
-            this.learnedContextTokens ?? Math.max(2_048, conn.contextSize);
-
-          const buildFittedStep = async (
-            sourceMessages: readonly WireMessage[],
-            activeToolsForStep: readonly unknown[],
-            shrinkRatio: number,
-          ): Promise<{
-            messages: WireMessage[];
-            trimmed: boolean;
-            droppedTurns: number;
-            estimatedTokens: number;
-            effectiveMaxTokens: number;
-            knownCtx: number;
-            folded: boolean;
-            foldTokensSaved: number;
-          }> => {
-            const knownCtx = resolveContextBudget();
-            const mostWith = (share: number, forReply: number): number =>
-              Math.max(
-                1_024,
-                Math.floor(knownCtx * share) -
-                  Math.min(requestedMaxTokens, Math.max(1_024, Math.floor(knownCtx * forReply))),
-              );
-            const estimated = mostWith(shrinkRatio, 0.15);
-            const counted = await promptTokens.prepare(
-              sourceMessages,
-              activeToolsForStep,
-              estimated,
-              options.signal,
-            );
-            // Once the server counts, all that is not kept for the reply can be used.
-            const targetInput =
-              counted &&
-              shrinkRatio === ESTIMATED_SHARE &&
-              promptTokens.fixed(sourceMessages, activeToolsForStep) !== null
-                ? mostWith(1, 0.13)
-                : estimated;
-            const fitTo = (most: number): WireContextFitResult<WireMessage> =>
-              fitWireMessagesToContext(sourceMessages, activeToolsForStep, most, {
-                preRotCeilingTokens:
-                  stepOptions.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS,
-                enableContextFolding: true,
-                count: (list, offered) => promptTokens.count(list as WireMessage[], offered),
-                cut: promptTokens.cut,
-              });
-            let fit = fitTo(targetInput);
-            // A text cut short is judged by the density of the whole until the server has counted
-            // what is left of it. If that is not enough, the next cut makes up for the rest.
-            for (let round = 0, over = 0; fit.trimmed && round < 3; round += 1) {
-              await promptTokens.prepare(
-                fit.messages,
-                activeToolsForStep,
-                targetInput,
-                options.signal,
-              );
-              const tokens = promptTokens.count(fit.messages, activeToolsForStep);
-              if (tokens <= targetInput) break;
-              if (round > 0) over += tokens - targetInput;
-              fit = fitTo(targetInput - over);
-            }
-            const estimatedTokens = promptTokens.count(fit.messages, activeToolsForStep);
-            const headroom = Math.max(512, knownCtx - estimatedTokens - 256);
-            const effectiveMaxTokens = Math.max(
-              512,
-              Math.min(requestedMaxTokens, Math.floor(headroom)),
-            );
-            return {
-              messages: fit.messages,
-              trimmed: fit.trimmed,
-              droppedTurns: fit.droppedTurns,
-              estimatedTokens,
-              effectiveMaxTokens,
-              knownCtx,
-              folded: fit.folded === true,
-              foldTokensSaved: fit.foldTokensSaved ?? 0,
-            };
-          };
-
           let attemptSource: readonly WireMessage[] = req.foldedBranchEchoRecovery
             ? buildFoldEchoRecoveryWire(wire)
             : wire;
@@ -534,21 +469,43 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
               monotonicAppendOnly: stepOptions.monotonicToolPrefix === true,
               preserveToolsOnWrapUp: stepOptions.preserveToolsOnWrapUp === true,
             });
+            const asAsked = {
+              model: this.modelId || conn.modelId,
+              options: stepOptions,
+              forceDisableThinking: forceDisableThinkingForStep,
+            };
             // A step that may use no tool (she tells an event, or sums up) goes on from the same
             // conversation, so it is sent with the same tools, and none may be called.
-            const sentTools =
+            const unused =
               slot0FlushGuard && !req.allowTools && stepOptions.preserveToolsOnWrapUp === true
                 ? chatSlotOf(conn).toolsUnused(
-                    chatStepSlot(slot0FlushGuard, conn, {
-                      model: this.modelId || conn.modelId,
-                      options: stepOptions,
-                      forceDisableThinking: forceDisableThinkingForStep,
-                    }),
+                    chatStepSlot(slot0FlushGuard, conn, asAsked),
                     systemTextOf(stabilized.messages),
                     stabilized.tools,
                   )
-                : stabilized.tools;
-            const fitted = await buildFittedStep(stabilized.messages, sentTools, shrinkRatio);
+                : { tools: stabilized.tools };
+            // It thinks as the conversation does, unless thinking is what left it without words.
+            const goesOn = unused.thinking && !req.disableThinkingForRecovery;
+            const sentTools = unused.thinking && !goesOn ? [] : unused.tools;
+            const sentStep = goesOn
+              ? {
+                  ...asAsked,
+                  options: { ...stepOptions, ...unused.thinking },
+                  forceDisableThinking: false,
+                }
+              : asAsked;
+            const fitted = await fitRequest(
+              promptTokens,
+              stabilized.messages,
+              sentTools,
+              {
+                contextTokens: this.learnedContextTokens ?? Math.max(2_048, conn.contextSize),
+                replyTokens: stepOptions.maxTokens,
+                preRotCeilingTokens: stepOptions.preRotCeilingTokens,
+                share: shrinkRatio,
+              },
+              options.signal,
+            );
             const effectiveMaxTokens =
               parseRetries > 0
                 ? Math.max(
@@ -560,14 +517,13 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
               const stepCapture: TokenLogprobEntry[] = [];
               const stepMetrics = newStepMetrics(conn);
               stepRes = await this.backend.runChatStep(conn, {
-                model: this.modelId || conn.modelId,
+                ...sentStep,
                 messages: fitted.messages,
                 tools: sentTools,
                 toolChoice:
                   !req.allowTools && sentTools.length > 0 ? "none" : stabilized.toolChoice,
-                options: { ...stepOptions, maxTokens: effectiveMaxTokens },
+                options: { ...sentStep.options, maxTokens: effectiveMaxTokens },
                 nameMap,
-                forceDisableThinking: forceDisableThinkingForStep,
                 isRecoveryRetry: req.disableThinkingForRecovery,
                 prefixFingerprint: stabilized.prefixFingerprint,
                 captureLogprobs: stepOptions.logprobs === true ? stepCapture : undefined,
@@ -600,7 +556,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 kvStaticPrefixHit: stabilized.staticPrefixHit,
                 kvStepReuseRatio: stabilized.stepReuseRatio,
                 slotId: stepMetrics.slotId,
-                ...(stepOptions.ttcTier ? { ttcTier: stepOptions.ttcTier } : {}),
+                ...(sentStep.options.ttcTier ? { ttcTier: sentStep.options.ttcTier } : {}),
                 enableThinking: stepMetrics.enableThinking,
                 thoughtTokensEmitted,
                 cacheN: srvCacheN,
@@ -628,14 +584,13 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
                 predictedN > 0 ? predictedN : estimateTextTokens(stepRes.text || "");
               this.lastTools = sentTools;
               if (req.step === 0 && req.allowTools) {
-                const { budgets, ttcTier, preferredSlotId } = stepOptions;
                 this.lastTurn = {
                   toolNames: Object.keys(options.functions ?? {}),
                   tools: sentTools,
                   options: {
-                    budgets: forceDisableThinkingForStep ? { thoughtTokens: 0 } : budgets,
-                    ttcTier,
-                    preferredSlotId,
+                    ...thinkingOf(sentStep),
+                    maxTokens: stepOptions.maxTokens,
+                    preRotCeilingTokens: stepOptions.preRotCeilingTokens,
                   },
                 };
               }

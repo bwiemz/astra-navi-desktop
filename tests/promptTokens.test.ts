@@ -12,6 +12,7 @@ import {
   withoutDroppedNotice,
   type WireContextMessage,
 } from "../src/core/contextFit.ts";
+import { SessionKvPrefixStabilizer } from "../src/core/kvPrefix.ts";
 import type { ManagedLlamaSessionPromptOptions } from "../src/core/llamaServerBackend.ts";
 import { PromptTokens } from "../src/core/llamaServerBackend/promptTokens.ts";
 import type { WireMessage } from "../src/core/llamaServerBackend/types.ts";
@@ -76,6 +77,25 @@ describe("counting a request", () => {
     expect(tokens.count([system, user("hi")], [])).toBeLessThan(100);
     expect(tokens.fixed([system], [])).toBeNull();
     expect(tokens.fixed([{ role: "system", content: "Another." }], tools)).toBeNull();
+  });
+
+  it("knows by its last count what instructions and tools come to when a tool is added", () => {
+    const { tokens } = counter();
+    const tool = (n: number) => ({
+      type: "function",
+      function: { name: `tool_${n}`, description: "Looks something up in the notes. ".repeat(20) },
+    });
+    const tools = Array.from({ length: 20 }, (_, n) => tool(n));
+    const estimated = estimateWireTokens([system], tools);
+    tokens.note([system, user("hi")], tools, Math.round(estimated * 0.8) + 6);
+    // Said beside a long talk, whose own estimate is off, the next number changes nothing.
+    tokens.note([system, user("0123456789".repeat(400))], tools, Math.round(estimated * 0.8) + 4_005);
+    const more = [...tools, tool(20)];
+    expect(tokens.fixed([system], more)).toBeNull();
+    const added = estimateWireTokens([system], more) - estimated;
+    expect(tokens.count([system], more)).toBeCloseTo((estimated + added) * 0.8, -1);
+    // A request without tools is another kind of text.
+    expect(tokens.count([system], [])).toBe(Math.ceil(estimateWireTokens([system], [])));
   });
 
   it("goes by characters while the server cannot say, and learns nothing from a picture", async () => {
@@ -191,6 +211,126 @@ describe("cutting a conversation that has grown too long", () => {
       { cut },
     ).messages;
     expect(later.slice(0, sent.length)).toEqual(sent);
+  });
+
+  it("leaves what it is told to free, and the cut then holds for the message that fills it", () => {
+    const history = [
+      { role: "system" as const, content: "You are Astra." },
+      ...Array.from({ length: 12 }, (_, n) => turn(n)).flat(),
+    ];
+    const size = estimateWireTokens(history);
+    const cut = new ContextCut();
+    const fits = fitWireMessagesToContext(history, [], size + 50, { cut });
+    expect(fits.trimmed).toBe(false);
+    const ahead = fitWireMessagesToContext(
+      [...history, { role: "user", content: "." }],
+      [],
+      size + 50,
+      { cut, spare: 200 },
+    );
+    expect(ahead.droppedTurns).toBeGreaterThan(0);
+    expect(ahead.estimatedTokens).toBeLessThanOrEqual(size + 50 - 200);
+    const his: WireContextMessage = { role: "user", content: "word ".repeat(120) };
+    const sent = fitWireMessagesToContext([...history, his], [], size + 50, { cut });
+    expect(sent.messages.slice(0, -1)).toEqual(ahead.messages.slice(0, -1));
+  });
+
+  it("folds finished tool work again that was folded once, and nothing more for one message", () => {
+    const step = (id: string, letter: string): WireContextMessage[] => [
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id, type: "function", function: { name: "read_file", arguments: "{}" } }],
+      },
+      { role: "tool", tool_call_id: id, content: `${letter} `.repeat(900) },
+    ];
+    const work = (n: number): WireContextMessage[] => [
+      { role: "user", content: `Compare the files of ${n}` },
+      ...["a", "b", "c"].flatMap((letter) => step(`${letter}${n}`, letter)),
+      { role: "assistant", content: `They differ in ${n} lines.` },
+    ];
+    const history: WireContextMessage[] = [
+      { role: "system", content: "You are Astra." },
+      ...[1, 2, 3].flatMap(work),
+    ];
+    const options = { enableContextFolding: true, cut: new ContextCut() };
+    const ask = (question: string, most: number) =>
+      fitWireMessagesToContext([...history, { role: "user", content: question }], [], most, options);
+    const all = estimateWireTokens(history);
+    const folded = ask("Which is longest?", Math.floor(all * 0.8));
+    expect(folded.folded).toBe(true);
+    // With room for all of it, what the server has read of it still stays as it was sent.
+    const later = ask("And which is shortest?", all * 4);
+    expect(later.messages.slice(0, -1)).toEqual(folded.messages.slice(0, -1));
+    history[1] = { role: "user", content: "Compare other files" };
+    expect(ask("And which is shortest?", all * 4).folded).toBeUndefined();
+  });
+
+  it("lets the turn he is in take more before it is cut, once nothing earlier is left", () => {
+    const page = "word ".repeat(1_300);
+    const messages: WireContextMessage[] = [
+      { role: "system", content: "You are Astra." },
+      ...turn(1),
+      { role: "user", content: page },
+    ];
+    const strict = fitWireMessagesToContext(messages, [], 1_800);
+    expect(String(strict.messages.at(-1)?.content)).toContain("cut to fit the context window");
+    const kind = fitWireMessagesToContext(messages, [], 1_800, { mostForTurn: 2_000 });
+    expect(kind.messages.at(-1)?.content).toContain(page);
+    expect(kind.droppedTurns).toBe(1);
+    expect(kind.budget).toBe(2_000);
+    // Never for what was said earlier.
+    const short = [...messages.slice(0, 3), ...turn(2), ...turn(3), { role: "user", content: "ok" }];
+    const full = estimateWireTokens(short as WireContextMessage[]);
+    const cut = fitWireMessagesToContext(short as WireContextMessage[], [], 1_024, { mostForTurn: 9_000 });
+    expect(full).toBeLessThan(1_024);
+    expect(cut.trimmed).toBe(false);
+  });
+});
+
+describe("the order of the tools", () => {
+  const tool = (name: string) => ({ type: "function" as const, function: { name, parameters: {} } });
+  const stabilizer = () => new SessionKvPrefixStabilizer<ReturnType<typeof tool>>();
+  const names = (tools: readonly ReturnType<typeof tool>[]) => tools.map((t) => t.function.name);
+  const request = (offered: string[], text = "hi") => ({
+    messages: [system, user(text)],
+    tools: offered.map(tool),
+    allowTools: true,
+    monotonicAppendOnly: true,
+  });
+
+  it("stays when the messages are rewritten, for those still offered", () => {
+    const one = stabilizer();
+    one.stabilize(request(["b", "c", "d"]));
+    one.stabilize(request(["a", "b", "c", "d"]));
+    one.forgetMessages();
+    expect(names(one.stabilize(request(["a", "b", "c", "e"])).tools)).toEqual(["b", "c", "a", "e"]);
+    one.reset();
+    expect(names(one.stabilize(request(["a", "b", "c", "e"])).tools)).toEqual(["a", "b", "c", "e"]);
+  });
+
+  it("is not changed by a look at what would be sent", () => {
+    const one = stabilizer();
+    const clock = (time: string): WireMessage => ({
+      role: "system",
+      content: `You are Astra.\nCurrent time: ${time}`,
+    });
+    const said = [user("hi"), reply("Hello.")];
+    const first = one.stabilize({ ...request(["b"]), messages: [clock("10:00"), user("hi")] });
+    const before = one.getMetrics();
+    const look = one.preview({
+      ...request(["a", "b"]),
+      messages: [clock("10:05"), ...said, user(".")],
+    });
+    // His first message still carries the time it was sent with, as it will when he writes.
+    expect(look.messages.slice(0, 2)).toEqual(first.messages);
+    expect(one.getMetrics()).toEqual(before);
+    const next = one.stabilize({
+      ...request(["b"]),
+      messages: [clock("10:07"), ...said, user("and?")],
+    });
+    expect(next.messages.slice(0, -1)).toEqual(look.messages.slice(0, -1));
+    expect(names(next.tools)).toEqual(["b"]);
   });
 });
 

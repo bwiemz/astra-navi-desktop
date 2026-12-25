@@ -34,24 +34,24 @@ export interface ServerStandIn {
 const HELP =
   "-c --ctx-size -np --parallel -kvu --kv-unified --no-cache-idle-slots --cache-ram --jinja --reasoning-budget --ctx-checkpoints";
 
+export interface StandInOptions {
+  modelId?: string;
+  contextSize?: number;
+  answer?: (body: SentChat) => Record<string, unknown>;
+  count?: (body: SentChat) => number;
+  /** What /tokenize counts for a text; without it the server has no such address. */
+  countText?: (text: string) => number;
+  /** Waited for before a chat request is answered. */
+  before?: (body: SentChat, signal: AbortSignal | undefined) => Promise<void>;
+  cacheRamMb?: number;
+  server?: Partial<ManagedLlamaServerBackendOptions>;
+}
+
 /**
  * The managed backend over a server that answers every chat request at once. It says what each
  * came to (`count`, 11,000 tokens when not given) and refuses what is over the context.
  */
-export async function serveManaged(
-  options: {
-    modelId?: string;
-    contextSize?: number;
-    answer?: (body: SentChat) => Record<string, unknown>;
-    count?: (body: SentChat) => number;
-    /** What /tokenize counts for a text; without it the server has no such address. */
-    countText?: (text: string) => number;
-    /** Waited for before a chat request is answered. */
-    before?: (body: SentChat, signal: AbortSignal | undefined) => Promise<void>;
-    cacheRamMb?: number;
-    server?: Partial<ManagedLlamaServerBackendOptions>;
-  } = {},
-): Promise<ServerStandIn> {
+export async function serveManaged(options: StandInOptions = {}): Promise<ServerStandIn> {
   const { modelId = "Qwen3.5-9B-Q4_K_M", contextSize = 16_384 } = options;
   const dir = await mkdtemp(join(tmpdir(), "astra-managed-server-"));
   const modelPath = join(dir, `${modelId}.gguf`);

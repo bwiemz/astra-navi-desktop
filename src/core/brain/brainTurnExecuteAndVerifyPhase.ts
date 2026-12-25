@@ -29,7 +29,7 @@ import {
   type ToolReceiptsBrainEvent,
 } from "../runtimeTruth.ts";
 import { APPROVAL_BUDGET_WRAP_UP_PROMPT } from "../sharedToolLoop.ts";
-import { isSmallTalk } from "../smallTalk.ts";
+import { awaitsHisWord, isSmallTalk } from "../smallTalk.ts";
 import { stillThinking } from "../stillThinking.ts";
 import {
   buildStreamTruthEvidence,
@@ -209,6 +209,7 @@ export async function executePromptStreamPhase(
   const smallTalk =
     brain.pickedFor === null &&
     isSmallTalk(ctx.effectiveMessageText) &&
+    !awaitsHisWord(brain.deps.engine.getHistory()) &&
     !activeTurnOfferedTools.some((name) => HINTS[name]?.words?.test(ctx.effectiveMessageText)) &&
     !("thinkingLeadsPrompt" in session && session.thinkingLeadsPrompt?.());
   const turnHasImages =

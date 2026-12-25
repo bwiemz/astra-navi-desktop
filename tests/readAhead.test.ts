@@ -45,12 +45,27 @@ const start = ({ id_slot, tools, messages }: SentChat) => ({
   before: messages.slice(0, -1),
 });
 
+/** Says three things, and has the first two put in one line, as a summary does. */
+async function talkedAndShortened(
+  session: ChatSessionLike,
+  options: ManagedLlamaSessionPromptOptions,
+): Promise<void> {
+  for (const words of ["hello", "how are you?", "why?"]) await session.prompt(words, options);
+  const [system, ...talk] = session.getChatHistory();
+  const earlier: ChatHistoryItem[] = [
+    { type: "user", text: "[earlier] He said hello." },
+    { type: "model", response: ["(carrying on from there)"] },
+  ];
+  session.setChatHistory([...(system ? [system] : []), ...earlier, ...talk.slice(-2)]);
+}
+
 describe("reading the conversation ahead", () => {
   it("sends just what his next message goes on from, and asks for no reply", async () => {
     const { backend, sent } = await serve();
     const session = chat(backend);
-    await session.prompt("hello", { functions });
+    await talkedAndShortened(session, { functions });
     const history = session.getChatHistory();
+    sent.splice(0, 2);
     expect(await session.readAhead?.()).toBe(true);
     const ahead = sent[1];
     expect(ahead?.max_tokens).toBe(1);
@@ -64,11 +79,58 @@ describe("reading the conversation ahead", () => {
     const modelId = "Qwen4-35B-A3B-IQ4_XS";
     const { backend, sent } = await serve({ modelId });
     const session = chat(backend, modelId);
-    await session.prompt("why?", { ...thinking, functions });
+    await talkedAndShortened(session, { ...thinking, functions });
     await session.readAhead?.();
     await session.prompt("and why that?", { ...thinking, functions });
-    expect(sent.map((body) => body.id_slot)).toEqual([1, 1, 1]);
-    expect(sent[1] && start(sent[1])).toEqual(sent[2] && start(sent[2]));
+    expect(sent.map((body) => body.id_slot)).toEqual([1, 1, 1, 1, 1]);
+    expect(sent[3] && start(sent[3])).toEqual(sent[4] && start(sent[4]));
+  });
+
+  it("asks for nothing when the server has read it all with his last message", async () => {
+    const { backend, sent } = await serve();
+    const session = chat(backend);
+    await session.prompt("hello", { functions });
+    expect(await session.readAhead?.()).toBe(true);
+    await session.prompt("how are you?", { functions });
+    expect(await session.readAhead?.()).toBe(true);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("cuts a conversation that is getting too long before his message comes, and there", async () => {
+    // A token to a word: her instructions take 12,000 of 16,384, and the reply is kept 2,129.
+    const words = (body: Pick<SentChat, "messages">): number =>
+      body.messages.reduce((sum, m) => sum + 5 + String(m.content ?? "").split(/\s+/).length, 0);
+    const { backend, sent, refused } = await serve({
+      count: words,
+      countText: (text) => text.split(/\s+/).length,
+      answer: () => ({ message: { content: "It is so. ".repeat(40) } }),
+    });
+    const session = backend.createSession({
+      taskId: "chat",
+      modelId: "Qwen3.5-9B-Q4_K_M",
+      systemPrompt: "You are Astra ".repeat(4_000).trim(),
+    });
+    let read = 0;
+    let startedOver = 0;
+    for (let n = 0; n < 30; n += 1) {
+      const from = sent.length;
+      await session.prompt(`Question ${n}? ${"word ".repeat(80)}`, { functions });
+      const before = sent[from - 1];
+      const now = sent[from];
+      if (before?.max_tokens === 1) {
+        read += 1;
+        expect(now && start(now)).toEqual(start(before));
+      } else if (before && now) {
+        const kept = now.messages.slice(0, before.messages.length);
+        if (JSON.stringify(kept) !== JSON.stringify(before.messages)) startedOver += 1;
+      }
+      await session.readAhead?.();
+    }
+    expect(refused).toEqual([]);
+    expect(Math.max(...sent.map(words))).toBeLessThanOrEqual(16_384 - 2_129);
+    expect(startedOver).toBe(0);
+    expect(read).toBeGreaterThan(1);
+    expect(read).toBeLessThan(12);
   });
 
   it("has nothing to read before he has said anything", async () => {
@@ -84,12 +146,12 @@ describe("reading the conversation ahead", () => {
       server: { isHandsOff: () => off, gpuBusy: () => game },
     });
     const session = chat(backend);
-    await session.prompt("hello", { functions });
+    await talkedAndShortened(session, { functions });
     if (why === "hands off") off = true;
     else if (why === "a game") game = true;
     else await backend.stop();
     expect(await session.readAhead?.()).toBe(false);
-    expect(sent).toHaveLength(1);
+    expect(sent).toHaveLength(3);
     expect(starts()).toBe(1);
   });
 
@@ -107,11 +169,11 @@ describe("reading the conversation ahead", () => {
       },
     });
     const session = chat(backend);
-    await session.prompt("hello", { functions });
+    await talkedAndShortened(session, { functions });
     backend.beginActiveTurn("chat");
     expect(await session.readAhead?.()).toBe(false);
     backend.endActiveTurn("chat");
-    expect(sent).toHaveLength(1);
+    expect(sent).toHaveLength(3);
 
     const ahead = session.readAhead?.();
     while (given === undefined) await new Promise((resolve) => setTimeout(resolve, 1));
@@ -208,7 +270,7 @@ describe("reading the start of a message that is about to come", () => {
   });
 
   it("reads it again once, when a request of another kind took its place", async () => {
-    const { backend, sent } = await onServer({ cacheRamMb: 0 });
+    const { backend, sent } = await onServer({ server: { cacheRamMb: 0 } });
     await backend.prewarmSlot0Prefix();
     expect((await backend.prewarmSlot0Prefix()).skippedReason).toBe("already-warm");
     expect(sent).toHaveLength(1);
@@ -242,9 +304,14 @@ describe("reading the start of a message that is about to come", () => {
       { type: "user" as const, text: "And what about that one? ".repeat(20) },
       { type: "model" as const, response: ["It is much like the other. ".repeat(20)] },
     ]).flat();
-    const { backend, sent } = await onServer({ saved: long });
+    const { backend, sent, say } = await onServer({ saved: long });
     await backend.prewarmSlot0Prefix();
-    expect(sent[0]?.messages.map((message) => message.role)).toEqual(["system", "user"]);
+    // What her instructions and tools come to is known once they are read, and then where to cut.
+    expect(sent.map((body) => body.messages.length > 2)).toEqual([false, true]);
+    expect(sent[1]?.messages.length).toBeLessThan(long.length / 2);
+    expect(sent[1]?.messages.at(-2)?.content).toContain("It is much like the other.");
+    await say("How was your day?");
+    expect(sent[1] && start(sent[1])).toEqual(sent[2] && start(sent[2]));
   });
 });
 
@@ -254,7 +321,7 @@ describe("making room in the conversation", () => {
     { type: "model", response: [`Answer ${n}: ${"It is much like the other. ".repeat(20)}`] },
   ]).flat();
 
-  async function makeRoom(meter: { held: number; fixed?: number }) {
+  async function makeRoom(meter: { held: number; fixed?: number; most?: number }) {
     const done: string[] = [];
     let kept: ChatHistoryItem[] = history;
     let stop: AbortSignal | undefined;
@@ -307,8 +374,12 @@ describe("making room in the conversation", () => {
   });
 
   it("goes by what the server counted, and leaves alone what has room", async () => {
-    expect((await makeRoom({ held: 12_400, fixed: 10_376 })).done).toEqual([]);
+    // Left as it is, it is still looked at for a cut that his next message would need.
+    expect((await makeRoom({ held: 12_400, fixed: 10_376 })).done).toEqual(["read ahead"]);
     // Without its count the same conversation is estimated at a good 3,500 tokens.
     expect((await makeRoom({ held: 14_000 })).done).toContain("rewritten");
+    // A request may take so little that a summary would be cut off again.
+    const tight = { held: 14_000, fixed: 10_376, most: 11_000 };
+    expect((await makeRoom(tight)).done).toEqual(["read ahead"]);
   });
 });

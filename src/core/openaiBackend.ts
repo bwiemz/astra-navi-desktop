@@ -13,10 +13,9 @@ import {
   ContextFoldTracker,
   DEFAULT_PRE_ROT_CONTEXT_TOKENS,
   foldWireSubTrajectories,
-  SessionKvPrefixStabilizer,
   type ContextFoldStats,
-  type KvPrefixMetrics,
 } from "./contextFolding.ts";
+import { SessionKvPrefixStabilizer, type KvPrefixMetrics } from "./kvPrefix.ts";
 import { sameOriginRedirectsOnly } from "./sameOriginFetch.ts";
 import {
   DEFAULT_MAX_TOOL_STEPS,

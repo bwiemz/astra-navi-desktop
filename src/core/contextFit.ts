@@ -297,6 +297,8 @@ export interface WireContextFitResult<T extends WireContextMessage = WireContext
   trimmed: boolean;
   droppedTurns: number;
   estimatedTokens: number;
+  /** What it was made to fit into. */
+  budget: number;
   /** True when Stage 0 pre-rot Context Folding compressed completed sub-trajectories. */
   folded?: boolean;
   foldedBranches?: number;
@@ -312,6 +314,10 @@ export interface WireContextFitOptions {
   count?: (messages: readonly WireContextMessage[], tools: readonly unknown[]) => number;
   /** Where the conversation was cut before, so that it is cut there again; written to. */
   cut?: ContextCut;
+  /** The most the turn he is in may take, where it alone is over the limit for a request. */
+  mostForTurn?: number;
+  /** Tokens to leave free in it. What is folded and what is not does not depend on them. */
+  spare?: number;
 }
 
 /** How far a conversation was cut, in messages after the instructions, and which conversation. */
@@ -319,6 +325,14 @@ interface CutMade {
   readonly dropped: number;
   readonly shortened: number;
   /** Tells whether the messages up to there are still the same. */
+  readonly of: string;
+}
+
+/** Which finished tool work was folded, by where it begins among the messages. */
+interface FoldsMade {
+  readonly starts: readonly number[];
+  readonly end: number;
+  /** Tells whether the messages up to the last of it are still the same. */
   readonly of: string;
 }
 
@@ -331,6 +345,7 @@ interface CutMade {
  */
 export class ContextCut {
   made: CutMade | null = null;
+  folds: FoldsMade | null = null;
 }
 
 /** The share of the room for earlier exchanges that a cut leaves filled. */
@@ -554,7 +569,9 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   maxInputTokens: number,
   options?: WireContextFitOptions,
 ): WireContextFitResult<T> {
-  const budget = Math.max(1_024, Math.floor(maxInputTokens));
+  const most = Math.max(1_024, Math.floor(maxInputTokens));
+  let budget = Math.max(1_024, most - Math.floor(options?.spare ?? 0));
+  const cut = options?.cut;
   const preRotCeiling = options?.preRotCeilingTokens ?? DEFAULT_PRE_ROT_CONTEXT_TOKENS;
   const count = options?.count ?? estimateWireTokens;
   const initialTokens = count(messages, tools);
@@ -570,13 +587,28 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   let foldTokensSaved = 0;
 
   if (shouldAttemptFold) {
+    const before = cut?.folds ?? null;
     const foldRes = foldWireSubTrajectories(messages, {
       preRotCeilingTokens: preRotCeiling,
-      maxInputTokens: budget,
+      maxInputTokens: most,
       tools,
       forceFold: initialTokens > budget,
+      foldAgain:
+        before !== null && digestOf(messages.slice(0, before.end)) === before.of
+          ? before.starts
+          : [],
     });
     if (foldRes.folded) {
+      if (cut) {
+        const starts = foldRes.foldedBranches.map((branch) => branch.startedAtStep);
+        const last = foldRes.foldedBranches.at(-1);
+        const end = 1 + (last?.foldedAtStep ?? last?.startedAtStep ?? -1);
+        cut.folds = {
+          starts,
+          end,
+          of: digestOf(messages.slice(0, end)),
+        };
+      }
       workingMessages = foldRes.messages;
       folded = true;
       foldedBranches = foldRes.branchesFolded;
@@ -585,7 +617,6 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
   }
 
   const first = workingMessages[0]?.role === "system" ? 1 : 0;
-  const cut = options?.cut;
   const before = cut?.made ?? null;
   const sameCut =
     before !== null &&
@@ -603,6 +634,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
       trimmed: folded,
       droppedTurns: 0,
       estimatedTokens: afterFoldTokens,
+      budget,
       ...(folded ? { folded, foldedBranches, foldTokensSaved } : {}),
     };
   }
@@ -616,6 +648,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     trimmed,
     droppedTurns,
     estimatedTokens: count(wire, tools),
+    budget,
     ...(folded ? { folded, foldedBranches, foldTokensSaved } : {}),
   });
 
@@ -726,6 +759,8 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
       } as T);
     }
   }
+  // Nothing earlier is left to cut.
+  budget = Math.max(budget, Math.floor(options?.mostForTurn ?? 0));
   if (fits()) {
     return finishFit();
   }
@@ -784,6 +819,7 @@ export function fitWireMessagesToContext<T extends WireContextMessage>(
     trimmed,
     droppedTurns,
     estimatedTokens: count(wire, tools),
+    budget,
     ...(folded ? { folded, foldedBranches, foldTokensSaved } : {}),
   };
 }

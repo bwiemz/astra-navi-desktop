@@ -81,6 +81,11 @@ export class PromptTokens {
   private readonly texts = new Map<string, number>();
   /** Tokens per character of the long texts counted, by how they begin. */
   private readonly density = new Map<string, number>();
+  /**
+   * What the estimate for instructions and tools is off by, from the request with least besides
+   * them. It serves until the server has counted the next ones, as when one more tool is offered.
+   */
+  private fixedPart: { readonly scale: number; readonly besides: number } | null = null;
   /** Where the conversation is cut when it no longer fits. */
   readonly cut = new ContextCut();
   private readonly toolKeys = new WeakMap<readonly unknown[], string>();
@@ -94,6 +99,12 @@ export class PromptTokens {
     // A picture or a recording is counted by the server alone, and is gone from the next request.
     if (total <= 0 || messages.some((message) => Array.isArray(message.content))) return false;
     remember(this.bases, this.fixedKey(messages, tools), { total, messages }, MAX_BASES);
+    const instructions = instructionsOf(messages);
+    const fixed = this.count(instructions, tools);
+    const besides = total - fixed;
+    if (tools.length > 0 && fixed > 0 && besides <= (this.fixedPart?.besides ?? Infinity)) {
+      this.fixedPart = { scale: fixed / estimateWireTokens(instructions, tools), besides };
+    }
     return true;
   }
 
@@ -156,12 +167,13 @@ export class PromptTokens {
     return true;
   }
 
-  /** The last request with these instructions and tools; before one, an estimate of just those. */
+  /** The last request with these instructions and tools; before one, what just those may come to. */
   private baseOf(messages: readonly WireMessage[], tools: readonly unknown[]): Base {
     const known = this.bases.get(this.fixedKey(messages, tools));
     if (known) return known;
     const instructions = instructionsOf(messages);
-    return { total: estimateWireTokens(instructions, tools), messages: instructions };
+    const scale = tools.length > 0 ? (this.fixedPart?.scale ?? 1) : 1;
+    return { total: estimateWireTokens(instructions, tools) * scale, messages: instructions };
   }
 
   private fixedKey(messages: readonly WireMessage[], tools: readonly unknown[]): string {

@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { Window, type HTMLButtonElement, type HTMLElement } from "happy-dom";
 import { defineChatSessionFunction } from "node-llama-cpp";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { SessionKvPrefixStabilizer } from "../src/core/contextFolding.ts";
+import { SessionKvPrefixStabilizer } from "../src/core/kvPrefix.ts";
 import {
   probeKvAndSpeculativeCapabilities,
   resolveSpeculativeDecodingArgs,

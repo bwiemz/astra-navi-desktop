@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import type { Brain, BrainDeps } from "../../src/core/brain.ts";
 import type { ChatSessionLike } from "../../src/core/openaiBackend.ts";
-import { serveManaged, type ServerStandIn } from "./managedServerStandIn.ts";
+import { serveManaged, type ServerStandIn, type StandInOptions } from "./managedServerStandIn.ts";
 import { scriptedBrain } from "./scriptedBrain.ts";
 
 type ConfigChange = Parameters<Awaited<ReturnType<typeof scriptedBrain>>["config"]["update"]>[0];
@@ -39,7 +39,8 @@ export async function brainOnServer(
     /** The conversation of last time, as her disk would hold it. */
     saved?: ChatHistoryItem[];
     deps?: Partial<BrainDeps>;
-    cacheRamMb?: number;
+    /** How the server behaves. */
+    server?: Omit<StandInOptions, "modelId" | "server">;
     config?: ConfigChange;
   } = {},
 ): Promise<BrainOnServer> {
@@ -47,7 +48,7 @@ export async function brainOnServer(
   let brain: Brain | null = null;
   const server = await serveManaged({
     modelId,
-    cacheRamMb: options.cacheRamMb,
+    ...options.server,
     server: { slot0PrewarmProvider: async () => (await brain?.buildPrewarmPrefixSpec()) ?? null },
   });
   let session: ChatSessionLike | null = null;

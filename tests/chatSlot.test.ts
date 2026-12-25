@@ -207,16 +207,40 @@ describe("a turn that offers no tools, such as telling an event", () => {
     expect(sent.map((body) => body.tools !== undefined)).toEqual([false, true, false, false]);
   });
 
-  it("sends none in the other slot of a model that names its effort first", async () => {
+  it("goes on in the other slot, thinking as much, with a model that names its effort first", async () => {
     const effort = "Qwen4-35B-A3B-IQ4_XS";
     const { backend, sent } = await serve(effort);
     const thinking = { budgets: { thoughtTokens: 256 } } as ManagedLlamaSessionPromptOptions;
     const session = chat(backend, effort);
     await session.prompt("why?", { ...telling, ...thinking, functions });
     await chat(backend, effort).prompt("[event] Done.", telling);
-    // The tools would not fit there beside the conversation, also when the session knows them.
     await session.prompt("[event] And that.", telling);
-    expect(sent.map((body) => body.id_slot)).toEqual([1, 0, 0]);
-    expect(sent.map((body) => body.tools !== undefined)).toEqual([true, false, false]);
+    // Another system text shares nothing with it, and what it holds is left alone.
+    await backend
+      .createSession({ taskId: "w", modelId: effort, systemPrompt: "You write summaries." })
+      .prompt("go", telling);
+    expect(sent.map((body) => body.id_slot)).toEqual([1, 1, 1, 0]);
+    expect(sent.map((body) => body.tools !== undefined)).toEqual([true, true, true, false]);
+    expect(sent.slice(0, 3).map((body) => body.tool_choice)).toEqual([undefined, "none", "none"]);
+    const effortOf = (body: SentChat) => body["chat_template_kwargs"];
+    expect(sent.slice(0, 3).map(effortOf)).toEqual(
+      Array(3).fill({ reasoning_effort: "high" }),
+    );
+  });
+
+  it("does not think again where thinking left it without words", async () => {
+    const effort = "Qwen4-35B-A3B-IQ4_XS";
+    let answers = 0;
+    const { backend, sent } = await serve(effort, () =>
+      (answers += 1) === 2
+        ? { finish_reason: "length", message: { content: "", reasoning_content: "Hm. ".repeat(40) } }
+        : {},
+    );
+    const thinking = { budgets: { thoughtTokens: 256 } } as ManagedLlamaSessionPromptOptions;
+    await chat(backend, effort).prompt("why?", { ...telling, ...thinking, functions });
+    await chat(backend, effort).prompt("[event] Done.", telling);
+    const thinks = sent.map((body) => body["chat_template_kwargs"]);
+    expect(thinks.length).toBeGreaterThan(2);
+    expect(thinks.at(-1)).toMatchObject({ enable_thinking: false });
   });
 });
