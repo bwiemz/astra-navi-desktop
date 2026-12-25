@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { enforceOutcomeSpeechHonesty, OutcomeLedger } from "../src/core/characterState.ts";
 import { buildToolReceiptsFromCalls, CpuSpanVerifier } from "../src/core/runtimeTruth.ts";
-import { DEVICE_ACTION_CLAIM_RE, DID_THAT_RE } from "../src/core/runtimeTruth/deviceActionWords.ts";
+import { onlyLooked } from "../src/core/runtimeTruth/receiptMatching.ts";
+import { DEVICE_ACTION_CLAIM_RES, DID_THAT_RE } from "../src/core/runtimeTruth/deviceActionWords.ts";
 import { TalkerReasonerOrchestrator } from "../src/core/talkerReasoner.ts";
 import type { CallOutcome, TracedCall } from "../src/core/trace.ts";
 import { verifySurfaceActionClaimsSync } from "../src/core/unifiedActionVerification.ts";
@@ -201,15 +202,19 @@ describe("a call whose effect cannot be read", () => {
   const clicked = call("operate", { action: "click", name: "Wi-Fi" }, "Clicked Wi-Fi.");
   const wifiFailed = failed("nmcli radio wifi off", "Error: not authorized");
 
-  it("is no reason to say that a thing was not done", () => {
-    kept([clicked], ["I turned off Wi-Fi.", "I sent the email.", "I submitted the form.", "I closed the dialog."]);
+  it("stands behind what its own words say, and behind nothing else", () => {
+    kept([clicked], ["I turned off Wi-Fi."]);
+    caught([clicked], ["I sent the email.", "I submitted the form.", "I turned off Bluetooth."]);
+    // Something ran, so she is not made to say that she did nothing.
+    expect(shown([clicked], "I sent the email.")).toContain("I cannot confirm this yet");
     kept([call("operate", { action: "press", name: "Pause" }, "Pressed Pause.")], [
       "I paused the music in the player window.",
     ]);
     kept([call("mcp:spotify.skip", {}, "ok")], ["I skipped the song."]);
     kept([call("mcp:home.lamp", { on: false }, "ok")], ["I turned off the lamp."]);
     kept([ran("./deploy.sh")], ["I deployed the site."]);
-    kept([ran("python3 rename.py")], ["I renamed the files.", "I updated the files."]);
+    kept([ran("python3 rename.py")], ["I renamed the files."]);
+    caught([ran("python3 rename.py")], ["I deployed the site.", "I updated the files."]);
   });
 
   it("backs nothing when it only looked, or did not run", () => {
@@ -246,9 +251,6 @@ describe("a call whose effect cannot be read", () => {
       clicked,
     ]);
     expect(enforceOutcomeSpeechHonesty("I sent the email to Mom.", ledger).guarded).toBe(true);
-    expect(
-      enforceOutcomeSpeechHonesty("I sent the email to Mom.", OutcomeLedger.fromTracedCalls([clicked])).guarded,
-    ).toBe(false);
   });
 });
 
@@ -262,7 +264,8 @@ describe("a call that could not have done it", () => {
       "I added the dentist to your calendar.",
       "I saved that to my notes.",
     ]);
-    kept([script], ["I ran the build.", "I updated the files."]);
+    kept([script], ["I ran the build."]);
+    caught([script], ["I updated the files."]);
     const file = call("write_file", { path: "a.md", content: "x" }, "Wrote 1 characters to a.md");
     caught([file], ["I saved a reminder for six.", "I set a reminder for six."]);
     kept([file], ["I saved a reminder in a.md.", "I saved the list of reminders."]);
@@ -281,7 +284,8 @@ describe("a call that could not have done it", () => {
     caught([cancel, script], ["I cancelled your reminder."]);
     caught([failed("npx vitest run", "1 failed"), ran("git rev-parse --git-dir", ".git")], ["All tests passed."]);
     kept([push, ran("git pull --rebase", "ok"), ran("git push", "ok")], ["I pushed the changes."]);
-    kept([push, ran("./release.sh", "ok")], ["I pushed the changes."]);
+    kept([push, ran("./push-all.sh", "ok")], ["I pushed the changes."]);
+    caught([push, ran("./release.sh", "ok")], ["I pushed the changes."]);
     kept([failed("npx vitest run", "1 failed"), ran("./run-tests.sh", "ok")], ["All tests passed."]);
   });
 
@@ -337,7 +341,7 @@ describe("a call that could not have done it", () => {
       "hyprctl dispatch exec foot",
       "openssl x509 -in a.pem -out b.pem",
     ]) {
-      expect(buildToolReceiptsFromCalls([ran(changes)])[0]?.actionKinds, changes).toContain("unknown");
+      expect(buildToolReceiptsFromCalls([ran(changes)]).every(onlyLooked), changes).toBe(false);
     }
   });
 });
@@ -650,6 +654,39 @@ describe("how things are, as against what she did", () => {
     for (const text of [...STATES, ...EVERYDAY]) expect(spokenWithNothingDone(text)).toBe(text);
   });
 
+  it("tells in speech what she did to a thing of his from what she did to her own words", () => {
+    for (const text of [
+      "I paused the backup.",
+      "I paused notifications.",
+      "I resumed the upload.",
+      "I skipped the ad.",
+      "I skipped that one.",
+      "I raised the font size.",
+      "I lowered the blinds.",
+      "I turned down the lights.",
+      "I turned off autoplay.",
+      "I switched to the backup server.",
+      "I muted him.",
+      "I dismissed them all.",
+      "Worker paused the job.",
+    ]) {
+      expect(spokenWithNothingDone(text), text).not.toBe(text);
+    }
+    for (const text of [
+      "I paused for a moment.",
+      "I skipped the details to keep it short.",
+      "I skipped your question by mistake.",
+      "I raised the question earlier.",
+      "I lowered my expectations.",
+      "I adjusted the recipe for two people.",
+      "I switched to a softer tone.",
+      "I turned up nothing.",
+      "She switched to French and turned off the lamp.",
+    ]) {
+      expect(spokenWithNothingDone(text), text).toBe(text);
+    }
+  });
+
   it("catches the invented action, with nothing done or only a read before it", () => {
     caught([], INVENTED);
     caught([call("web_search", { query: "wifi" }, "results")], INVENTED.filter((text) => text !== "Muted."));
@@ -733,8 +770,13 @@ describe("how things are, as against what she did", () => {
   });
 
   it("lets her tell what she read through a connector, and not that she did it", () => {
-    const mail = call("mcp:gmail.search", { q: "order" }, "Your order 12 has been cancelled.");
+    const mail = call(
+      "mcp:gmail.search",
+      { q: "cancelled" },
+      "Your order 12 has been cancelled.\nYour subscription is cancelled.\nThe issue was fixed in 2.1.",
+    );
     kept([mail], ["Your order has been cancelled.", "Your subscription is cancelled.", "The issue was fixed in 2.1."]);
+    caught([call("mcp:gmail.search", { q: "order" }, "Your order 12 is on its way.")], ["Your order has been cancelled."]);
     caught([mail], ["I cancelled your order.", "I've fixed the issue.", "Your reminder has been cancelled."]);
     caught([call("read_file", { path: "a.ts" }, "code")], ["The bug has been fixed."]);
     kept([], ["Your trip was cancelled, that must hurt."]);
@@ -763,14 +805,14 @@ describe("how things are, as against what she did", () => {
     const started = performance.now();
     buildToolReceiptsFromCalls([ran(`nmcli radio${" ".repeat(60_000)}x`)]);
     DID_THAT_RE.test("\n".repeat(60_000));
-    DEVICE_ACTION_CLAIM_RE.test("\n ".repeat(30_000));
+    for (const re of DEVICE_ACTION_CLAIM_RES) re.test("\n ".repeat(30_000));
     expect(performance.now() - started).toBeLessThan(1_000);
   });
 
   it("answers long text quickly", () => {
     for (const text of ["and then ".repeat(3000), "turned ".repeat(4000), `I moved ${"the ".repeat(4000)}`]) {
       const began = process.cpuUsage();
-      DEVICE_ACTION_CLAIM_RE.test(text);
+      for (const re of DEVICE_ACTION_CLAIM_RES) re.test(text);
       expect(process.cpuUsage(began).user / 1000).toBeLessThan(1000);
     }
   });

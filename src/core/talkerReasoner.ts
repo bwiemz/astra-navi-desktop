@@ -22,6 +22,7 @@ import {
   type UtteranceChunkInput,
   type UtteranceEmissionDecision,
 } from "./receiptUtteranceBus.ts";
+import { backedByItsWords } from "./runtimeTruth/receiptMatching.ts";
 import type { Tier1SentinelPlane } from "./sentinelPlane.ts";
 import { ToolSequenceGuard } from "./riskRules/sequenceGuard.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -33,7 +34,6 @@ import {
   MAX_TURN_LEDGERS,
   classifyAudioTaintRestrictedAction,
   containsAffirmativeActionClaim,
-  containsUnseenChange,
   findBannedModel,
   hashDelegatedToolInput,
 } from "./talkerReasoner/helpers.ts";
@@ -1156,10 +1156,7 @@ export class TalkerReasonerOrchestrator {
    */
   verifySpokenReply(turnId: string, candidateReply: string): OutcomeSpeechHonestyResult {
     const ledger = this.turnLedgers.get(turnId) ?? new OutcomeLedger();
-    if (
-      ledger.isEmpty() &&
-      (containsAffirmativeActionClaim(candidateReply) || containsUnseenChange(candidateReply))
-    ) {
+    if (ledger.isEmpty() && containsAffirmativeActionClaim(candidateReply)) {
       const guardedReply =
         "I haven't executed or verified that action yet — no tool receipt is recorded in this turn.";
       return {
@@ -1171,7 +1168,10 @@ export class TalkerReasonerOrchestrator {
         telemetry: null,
       };
     }
-    const base = enforceOutcomeSpeechHonesty(candidateReply, ledger);
+    const turnReceipts = this.utteranceBus.getTurnVerifiedToolReceipts(turnId);
+    const base = enforceOutcomeSpeechHonesty(candidateReply, ledger, {
+      backed: (clause) => backedByItsWords(clause, turnReceipts),
+    });
     if (base.guarded) return base;
     // Also guard third-person/subject-agnostic claims when ledger has ZERO verified_sent/verified_complete records
     const summary = ledger.summarize();
@@ -1190,24 +1190,22 @@ export class TalkerReasonerOrchestrator {
         telemetry: null,
       };
     }
-    const turnReceipts = this.utteranceBus.getTurnVerifiedToolReceipts(turnId);
-    if (turnReceipts.length > 0 || containsAffirmativeActionClaim(base.replyText)) {
-      const unified = verifySurfaceActionClaimsSync({
-        surface: "voice",
-        text: base.replyText,
-        receipts: turnReceipts,
-        outcomeLedger: ledger,
-      });
-      if (!unified.verified) {
-        return {
-          guarded: true,
-          replyText: unified.text,
-          originalReplyText: candidateReply,
-          recommendedState: summary.recommendedState,
-          cautionNotice: unified.reason,
-          telemetry: base.telemetry,
-        };
-      }
+    // Asked even with nothing done: "Done, Wi-Fi is off" is a claim without a word for a deed.
+    const unified = verifySurfaceActionClaimsSync({
+      surface: "voice",
+      text: base.replyText,
+      receipts: turnReceipts,
+      outcomeLedger: ledger,
+    });
+    if (!unified.verified) {
+      return {
+        guarded: true,
+        replyText: unified.text,
+        originalReplyText: candidateReply,
+        recommendedState: summary.recommendedState,
+        cautionNotice: unified.reason,
+        telemetry: base.telemetry,
+      };
     }
     const chaperone = evaluateAiChaperoneReply(base.replyText, { requestedMirrorGain: 0 });
     if (chaperone.blocked) {

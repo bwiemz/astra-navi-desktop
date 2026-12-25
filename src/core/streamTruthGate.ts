@@ -33,8 +33,10 @@ import {
   type OnnxSpanVerifierAdapter,
   type VerifiedToolReceipt,
 } from "./runtimeTruth.ts";
+import { withoutLongBlanks } from "./runtimeTruth/claimPatterns.ts";
 import { DEVICE_STATE_RE, DID_THAT_RE } from "./runtimeTruth/deviceActionWords.ts";
 import { statesSaidToHold } from "./runtimeTruth/deviceStates.ts";
+import { backedByItsWords } from "./runtimeTruth/receiptMatching.ts";
 import type { TracedCall } from "./trace.ts";
 import {
   globalUnifiedActionVerificationAudit,
@@ -501,6 +503,8 @@ export function shouldHoldSentenceForTruthVerification(
     readonly hasTurnEvidence: boolean;
     readonly spoken?: boolean;
     readonly offeredToolCount?: number;
+    /** What he asked for, which tells a report ("Wi-Fi is off") from the claim that it was done. */
+    readonly request?: string;
   },
 ): boolean {
   // On typed turns, hold speculative in-progress action narration until the tool executes so
@@ -514,7 +518,8 @@ export function shouldHoldSentenceForTruthVerification(
   if (!options.spoken && options.offeredToolCount === 0 && onlySaysSheWill(sentence)) {
     return true;
   }
-  if (!options.preFlushVerifier.verifySync(sentence, [], { priorReadReceipts: options.priorReadReceipts }).verified) {
+  const { priorReadReceipts, request } = options;
+  if (!options.preFlushVerifier.verifySync(sentence, [], { priorReadReceipts, request }).verified) {
     return true;
   }
   const classified = classifyVerifiableSentences(sentence);
@@ -552,6 +557,7 @@ export interface StreamPreEmitGateOptions {
   readonly getReplyContext: () => string;
   readonly spoken: boolean;
   readonly offeredToolCount?: number;
+  readonly request?: string;
   readonly compactGreeting: boolean;
   readonly maxSpokenProseSentences: number;
   readonly getSpokenSentencesEmitted: () => number;
@@ -581,6 +587,7 @@ export function createStreamPreEmitSentenceGate(
         hasTurnEvidence: options.hasTurnEvidence,
         spoken: options.spoken,
         offeredToolCount: options.offeredToolCount,
+        request: options.request,
       })
     ) {
       return false;
@@ -632,6 +639,13 @@ export interface HeldStreamVerificationResult {
 export async function verifyHeldStreamCandidate(
   input: HeldStreamVerificationInput,
 ): Promise<HeldStreamVerificationResult> {
+  const candidateText = withoutLongBlanks(input.candidateText);
+  const result = await verifyCandidate({ ...input, candidateText });
+  // What she says stays as she wrote it where nothing is wrong with it.
+  return result.candidateText === candidateText ? { ...result, candidateText: input.candidateText } : result;
+}
+
+async function verifyCandidate(input: HeldStreamVerificationInput): Promise<HeldStreamVerificationResult> {
   let candidateText = input.candidateText;
   let preFlushGuarded = false;
   let verifiedMutated = false;
@@ -701,6 +715,7 @@ export async function verifyHeldStreamCandidate(
       lastVerifiedReadOnlyReceiptIdx.set(r.tool, i);
     }
   }
+  const request = input.userMessage;
   const effectiveTurnReceipts = sanitizedReceipts.receipts.filter(
     (r, idx) =>
       !(
@@ -712,10 +727,12 @@ export async function verifyHeldStreamCandidate(
 
   if (effectiveTracedCalls.length > 0) {
     const preLedger = OutcomeLedger.fromTracedCalls(effectiveTracedCalls);
-    const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger);
+    const outcomeGuard = enforceOutcomeSpeechHonesty(candidateText, preLedger, {
+      backed: (clause) => backedByItsWords(clause, effectiveTurnReceipts),
+    });
     const spanCheck = input.activeOnnxVerifier
-      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify)
-      : input.preFlushVerifier.verifySync(fullCandidateForContext, effectiveTurnReceipts);
+      ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, effectiveTurnReceipts, evidenceForVerify, { request })
+      : input.preFlushVerifier.verifySync(fullCandidateForContext, effectiveTurnReceipts, { request });
     verifierCalls += spanCheck.verifierCalls ?? 0;
 
     if (outcomeGuard.guarded) {
@@ -730,7 +747,7 @@ export async function verifyHeldStreamCandidate(
       verifiedMutated = true;
       const hasActionSpan = spanCheck.ungroundedSpans.some((u) => u.kind !== "factual_claim");
       if (hasActionSpan) unmatchedCompletionClaim = true;
-      if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, effectiveTurnReceipts).verified) {
+      if (!outcomeGuard.guarded || !input.preFlushVerifier.verifySync(candidateText, effectiveTurnReceipts, { request }).verified) {
         const hasVerifiedReceipt = sanitizedReceipts.verifiedReceipts.length > 0;
         const replacementReply =
           hasActionSpan && hasVerifiedReceipt
@@ -778,9 +795,11 @@ export async function verifyHeldStreamCandidate(
     const zeroSpan = input.activeOnnxVerifier
       ? await input.preFlushVerifier.verifyAsync(fullCandidateForContext, [], evidenceForVerify, {
           priorReadReceipts: input.priorReadReceipts,
+          request,
         })
       : input.preFlushVerifier.verifySync(fullCandidateForContext, [], {
           priorReadReceipts: input.priorReadReceipts,
+          request,
         });
     verifierCalls += zeroSpan.verifierCalls ?? 0;
 
@@ -865,6 +884,7 @@ export async function verifyEmittedStreamTail(input: {
   readonly activeOnnxVerifier?: OnnxSpanVerifierAdapter | null;
   readonly priorReadReceipts: readonly VerifiedToolReceipt[];
   readonly evidenceText: string;
+  readonly request?: string;
 }): Promise<EmittedTailVerificationResult> {
   if (input.replyText.trim().length === 0) {
     return {
@@ -874,13 +894,10 @@ export async function verifyEmittedStreamTail(input: {
       verifierCalls: 0,
     };
   }
+  const { priorReadReceipts, request } = input;
   const zeroSpan = input.activeOnnxVerifier
-    ? await input.preFlushVerifier.verifyAsync(input.replyText, [], input.evidenceText, {
-        priorReadReceipts: input.priorReadReceipts,
-      })
-    : input.preFlushVerifier.verifySync(input.replyText, [], {
-        priorReadReceipts: input.priorReadReceipts,
-      });
+    ? await input.preFlushVerifier.verifyAsync(input.replyText, [], input.evidenceText, { priorReadReceipts, request })
+    : input.preFlushVerifier.verifySync(input.replyText, [], { priorReadReceipts, request });
   if (!zeroSpan.verified) {
     globalUnifiedActionVerificationAudit.record({
       surface: "chat",

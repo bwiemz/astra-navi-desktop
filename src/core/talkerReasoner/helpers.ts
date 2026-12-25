@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { REJECTED_OMNI_AUDIO_MODELS } from "../omniAudioInput.ts";
-import { DEVICE_ACTION_CLAIM_RE, DEVICE_NEWS_RE } from "../runtimeTruth/deviceActionWords.ts";
+import { DEVICE_ACTION_CLAIM_RES, ONLY_ONE_WORD_RE } from "../runtimeTruth/deviceActionWords.ts";
 
 export const MAX_CONSUMED_TOKEN_IDS = 1_024;
 export const MAX_TURN_LEDGERS = 32;
@@ -89,30 +89,27 @@ const ACTION_CLAIM_VERBS = String.raw`(?:sent|emailed|messaged|texted|deployed|p
 const COMPANION_SUBJECT = String.raw`(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?)`;
 const ADVERB_CHAIN = String.raw`(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*`;
 
-const UNVERIFIED_ACTION_CLAIM_RE = new RegExp(
-  [
-    // First-person or third-person companion subject + action verb ("I sent...", "Astra sent...", "AI-chan deleted...")
-    String.raw`\b${COMPANION_SUBJECT}\s+${ADVERB_CHAIN}${ACTION_CLAIM_VERBS}\b`,
-    // Passive / object-subject ("the PR is merged", "it's been deployed", "the file was deleted")
-    String.raw`\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+)?\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already)?)\s+${ACTION_CLAIM_VERBS}\b`,
-    // Bare / subject-agnostic completion lead-ins ("Done — saved...", "All sent", "Sent the email", "Deleted the file")
-    String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?${ADVERB_CHAIN}(?:all\s+sent|${ACTION_CLAIM_VERBS})\b`,
-    DEVICE_ACTION_CLAIM_RE.source,
-  ].join("|"),
-  "i",
-);
+const UNVERIFIED_ACTION_CLAIM_RES: readonly RegExp[] = [
+  new RegExp(
+    [
+      // First-person or third-person companion subject + action verb ("I sent...", "Astra sent...", "AI-chan deleted...")
+      String.raw`\b${COMPANION_SUBJECT}\s+${ADVERB_CHAIN}${ACTION_CLAIM_VERBS}\b`,
+      // Passive / object-subject ("the PR is merged", "it's been deployed", "the file was deleted")
+      String.raw`\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+)?\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already)?)\s+${ACTION_CLAIM_VERBS}\b`,
+      // Bare / subject-agnostic completion lead-ins ("Done — saved...", "All sent", "Sent the email", "Deleted the file")
+      String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?${ADVERB_CHAIN}(?:all\s+sent|${ACTION_CLAIM_VERBS})\b`,
+    ].join("|"),
+    "i",
+  ),
+  ...DEVICE_ACTION_CLAIM_RES,
+];
 
 /** Returns true when `text` makes an affirmative (non-negated, non-question) action-completion claim. */
 export function containsAffirmativeActionClaim(text: string): boolean {
-  return affirms(text, UNVERIFIED_ACTION_CLAIM_RE);
+  return affirms(text, UNVERIFIED_ACTION_CLAIM_RES) || ONLY_ONE_WORD_RE.test(text);
 }
 
-/** The same for a turn in which nothing ran: then she cannot have seen that "Wi-Fi is now off" either. */
-export function containsUnseenChange(text: string): boolean {
-  return affirms(text, DEVICE_NEWS_RE);
-}
-
-function affirms(text: string, claimRe: RegExp): boolean {
+function affirms(text: string, claimRes: readonly RegExp[]): boolean {
   const clean = text.trim();
   if (!clean) return false;
   const clauses = clean.split(/(?<=[.!?\n;])\s+|\s+—\s+/);
@@ -120,7 +117,7 @@ function affirms(text: string, claimRe: RegExp): boolean {
     const c = clause.trim();
     if (!c) continue;
     if (NEGATED_OR_CONDITIONAL_CLAIM_RE.test(c)) continue;
-    if (claimRe.test(c)) return true;
+    if (claimRes.some((re) => re.test(c))) return true;
   }
-  return !NEGATED_OR_CONDITIONAL_CLAIM_RE.test(clean) && claimRe.test(clean);
+  return !NEGATED_OR_CONDITIONAL_CLAIM_RE.test(clean) && claimRes.some((re) => re.test(clean));
 }

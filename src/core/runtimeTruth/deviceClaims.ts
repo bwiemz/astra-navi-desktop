@@ -1,5 +1,5 @@
 import { extractClaimMinCardinality } from "./claimEntities.ts";
-import { DEVICE_ACTION_WORDS, DEVICE_WORDS_RE, type DeviceActionWords } from "./deviceActionWords.ts";
+import { DEVICE_ACTION_WORDS, DEVICE_WORDS_RES, type DeviceActionWords } from "./deviceActionWords.ts";
 import { kindOfState, statesSaidToBeMade } from "./deviceStates.ts";
 import type { ExtractedCompletionClaim } from "./types.ts";
 
@@ -15,7 +15,7 @@ export function addDeviceClaims(
   clause: string,
   addWhereSaid: (words: DeviceActionWords) => void,
 ): void {
-  if (!DEVICE_WORDS_RE.test(clause)) return;
+  if (!DEVICE_WORDS_RES.some((re) => re.test(clause))) return;
   const before = claims.length;
   for (const words of DEVICE_ACTION_WORDS) addWhereSaid(words);
   if (claims.length > before) addStatesSaidToBeMade(claims, clause);

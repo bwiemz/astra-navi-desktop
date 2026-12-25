@@ -1,5 +1,5 @@
 import { ACTOR_SUBJECT_PRESENT_RE, normalizeTextForTruthChecks } from "./claimPatterns.ts";
-import { thingsInCommand, thingsNamedIn } from "./deviceStates.ts";
+import { thingsNamedIn, thingsShownBy } from "./deviceStates.ts";
 import type { ReceiptActionKind, VerifiedToolReceipt } from "./types.ts";
 
 /**
@@ -55,14 +55,23 @@ const LONGEST_ANSWER = 20_000;
 
 const MOST_WORDS = 300;
 
-/** What a text says has happened, and the words of the lines that say so: what it happened to. */
-export function eventsToldIn(text: string): { told: string[]; about: string[] } {
+/** What these show can be about anything on the computer, so their answer has to name it. */
+const SHOWS_ANYTHING: ReadonlySet<string> = new Set(["look_at_screen", "notifications", "ship_status"]);
+/** Tools that list what he has planned: every line of their answer names something. */
+const LISTS_HIS_DAY_RE = /^(?:reminders|agenda)$|^mcp.*(?:calendar|agenda|event|booking|reserv|remind|to-?do|task)/i;
+
+/**
+ * What the answer of a tool says has happened, and the words of the lines that say so: what it
+ * happened to.
+ */
+export function eventsToldIn(text: string, tool = ""): { told: string[]; about: string[] } {
+  const showsAnything = SHOWS_ANYTHING.has(tool.toLowerCase()) || LISTS_HIS_DAY_RE.test(tool);
   const told = new Set<string>();
   const about = new Set<string>();
   for (const line of text.slice(0, LONGEST_ANSWER).split("\n")) {
     const plain = line.replace(/_/g, " ").replace(NOT_SO_RE, " ");
     const here = EVENTS.filter(([, re]) => re.test(plain));
-    if (here.length === 0) continue;
+    if (here.length === 0 && !showsAnything) continue;
     for (const [name] of here) told.add(name);
     for (const word of line.toLowerCase().match(/[\p{L}\d][\p{L}\d._@-]*/gu) ?? []) {
       if (about.size < MOST_WORDS) about.add(word.replace(/(?:\.service|[.:,])$/, ""));
@@ -101,8 +110,6 @@ const LASTING: ReadonlySet<ReceiptActionKind> = new Set([
 const OWN_REMINDER_RE = /\b(?:reminders?|alarms?|timers?)\b/i;
 const HER_MISSION_RE = /\bmissions?\b/i;
 const MISSION_RE = /\b(?:missions?|jobs?|research)\b/i;
-/** What these show can be about anything on the computer. */
-const SHOWS_ANYTHING: ReadonlySet<string> = new Set(["look_at_screen", "notifications", "ship_status"]);
 const ABOUT_HIS_DAY: ReadonlySet<ReceiptActionKind> = new Set(["reminder_create", "reminder_cancel", "calendar_write"]);
 const HEARD: ReadonlySet<ReceiptActionKind> = new Set(["media_control", "audio_volume"]);
 
@@ -117,11 +124,17 @@ function lookedAt(
   if (SHOWS_ANYTHING.has(tool)) return true;
   if (tool === "missions") return MISSION_RE.test(clause);
   if (HER_MISSION_RE.test(clause)) return false;
-  if (tool === "reminders" || tool === "agenda") return kinds.some((kind) => ABOUT_HIS_DAY.has(kind));
+  if (tool === "reminders" || tool === "agenda") {
+    // His agenda does not list the reminders she keeps.
+    if (tool === "agenda" && OWN_REMINDER_RE.test(clause)) return isTold(["reminder", "alarm", "timer"], receipt.looked?.about ?? []);
+    return kinds.some((kind) => ABOUT_HIS_DAY.has(kind));
+  }
   if (tool === "sound") return kinds.some((kind) => HEARD.has(kind));
   if (tool === "run_command" || tool === "remote") {
+    // Her reminders are not where a command could show them.
+    if (OWN_REMINDER_RE.test(clause)) return false;
     const things = thingsNamedIn(clause);
-    const shown = things.length > 0 ? thingsInCommand(receipt.targets?.join("\n") ?? "") : [];
+    const shown = things.length > 0 ? thingsShownBy(receipt.targets?.join("\n") ?? "") : [];
     // A look at Wi-Fi tells nothing of Bluetooth.
     if (things.length > 0 && shown.length > 0) return things.every((thing) => shown.includes(thing));
     return targets.length > 0 || kinds.some((kind) => receipt.namedKinds?.includes(kind) === true);
@@ -130,9 +143,33 @@ function lookedAt(
   return tool.startsWith("mcp:") && (!OWN_REMINDER_RE.test(clause) || /remind|to-?do|task|alarm/.test(tool));
 }
 
+/** "Your reminder" in "your reminder is set for three": what a clause tells of. */
+function subjectOf(clause: string): string[] {
+  const [subject = ""] = clause.toLowerCase().split(SAYS_HOW_IT_IS_RE);
+  return (subject.match(/[\p{L}\d][\p{L}\d._-]+/gu) ?? []).filter((word) => !/^(?:the|your|this|that|and|but|okay|done|now)$/.test(word));
+}
+
+/** What a list of his day calls each line of it, whatever it says there. */
+const A_PLAN_RE = /^(?:meetings?|appointments?|events?|reminders?|alarms?|timers?|calls?|slots?|day|week|today|tomorrow|tonight|next|first|last|morning|afternoon|evening)$/;
+
+function isTold(words: readonly string[], about: readonly string[]): boolean {
+  return words.some((word) => about.some((shown) => shown === word || `${shown}s` === word || shown === `${word}s`));
+}
+
 /** True when a look was at the things a clause names, or its answer tells of them. */
-function showsThese(receipt: VerifiedToolReceipt, targets: readonly string[]): boolean {
-  if (SHOWS_ANYTHING.has(receipt.tool.toLowerCase())) return true;
+function showsThese(
+  receipt: VerifiedToolReceipt,
+  targets: readonly string[],
+  clause: string,
+  kinds: readonly ReceiptActionKind[],
+): boolean {
+  const about = receipt.looked?.about ?? [];
+  if (SHOWS_ANYTHING.has(receipt.tool.toLowerCase())) return isTold(subjectOf(clause), about);
+  if (kinds.includes("calendar_write")) {
+    // "Your table is booked" is told by a list with the table in it, and by no other.
+    const which = subjectOf(clause).filter((word) => !A_PLAN_RE.test(word));
+    if (which.length > 0 && !isTold(which, about)) return false;
+  }
   const command = receipt.targets?.join(" ").toLowerCase() ?? "";
   return targets.every(
     (target) =>
@@ -164,7 +201,7 @@ export function reportsWhatWasSeen(
     OWN_REMINDER_RE.test(clause) ||
     HER_MISSION_RE.test(clause);
   return receipts.some((receipt) => {
-    if (!receipt.looked || !showsThese(receipt, targets)) return false;
+    if (!receipt.looked || !showsThese(receipt, targets, clause, kinds)) return false;
     const there = lookedAt(receipt, clause, kinds, targets);
     if (needsLook && !there) return false;
     if (lasts && there && (receipt.looked.found || NOTHING_THERE_RE.test(clause))) return true;

@@ -1,6 +1,5 @@
 import type { Mood } from "../shared/ipc.ts";
 import type { PostureHint } from "./multimodal.ts";
-import type { VerifiedToolReceipt } from "./runtimeTruth/types.ts";
 import type { TracedCall } from "./trace.ts";
 import { listOfWords, textsIn, type WordsKept } from "./wordsKept.ts";
 
@@ -202,6 +201,11 @@ export interface OutcomeMismatchTelemetryEvent {
 }
 
 export interface OutcomeSpeechHonestyOptions {
+  /**
+   * True for a clause that a call of the turn stands behind by its own words: a script
+   * `send-mail.sh`, a click on "Send". The ledger knows only that such a call ended well.
+   */
+  backed?: (clause: string) => boolean;
   now?: () => string;
   onTelemetry?: (event: OutcomeMismatchTelemetryEvent) => void;
 }
@@ -224,9 +228,6 @@ const SEND_TOOL_RE =
   /(?:^|[_.:-])(?:send|deliver|dispatch|post|publish|submit|deploy|reply_email|send_email|send_message|send_sms|post_message)(?:$|[_.:-])|send_(?:email|mail|message|sms|reply|chat)|post_(?:message|update)|deploy_|publish_|submit_/i;
 
 const DEPLOY_TOOL_RE = /(?:deploy|release|rollout|push_prod|publish_release)/i;
-/** Calls that end well without saying what came of them. */
-const EFFECT_NOT_REPORTED_TOOLS: ReadonlySet<string> = new Set(["operate", "run_command", "remote"]);
-
 const MESSAGE_TOOL_RE = /(?:mail|email|gmail|message|sms|slack|discord|chat|reply|inbox|draft|phone)/i;
 const FILE_TOOL_RE = /(?:write_file|edit_file|save_file|create_file|patch|tidy_storage|deck_log)/i;
 const CODE_TOOL_RE = /(?:code_|test|build|compile|lint|git_|pr_|pull_request)/i;
@@ -360,13 +361,6 @@ function cleanSingleLine(text: string, maxLen = 140): string {
   return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
-/** What a receipt that checked out stands for in the ledger: a message that went out, or work done. */
-export function outcomeOfVerifiedReceipt(
-  receipt: Pick<VerifiedToolReceipt, "actionKinds">,
-): "verified_sent" | "verified_complete" {
-  return receipt.actionKinds?.includes("message_send") ? "verified_sent" : "verified_complete";
-}
-
 /**
  * Classifies a real tool execution & result into a typed `ToolOutcomeRecord`.
  * Conservative by design: never promotes a draft, queued item, or unverified output
@@ -411,7 +405,7 @@ export function classifyToolOutcome(input: ClassifyToolOutcomeInput): ToolOutcom
       kind = "cancelled";
     } else if (tool === "phone" && /^(?:Sent|Shown on)\b/.test(resultText)) {
       // What was sent is quoted in the answer, so none of its words may be read as an outcome.
-      kind = "verified_sent";
+      kind = "verified_complete";
     } else if (
       sentFlag === false ||
       statusRaw === "draft" ||
@@ -973,19 +967,7 @@ function isDeliveryClaimPermitted(
   const allVerified = [...verifiedMatching, ...verifiedDeploy];
 
   if (allVerified.length === 0) {
-    // A click on "Send" or a script may have sent it, and neither reports so. Whether the call
-    // that ran could have is for the check of its receipt; here only a send tool that ended some
-    // other way settles that it was not sent.
-    const settled = [
-      ...summary.drafted,
-      ...summary.failed,
-      ...summary.cancelled,
-      ...summary.executedUnverified,
-    ].some(
-      (r) =>
-        SEND_TOOL_RE.test(r.tool) || (r.domain !== "other" && rule.allowedDomains.includes(r.domain)),
-    );
-    return !settled && summary.verifiedComplete.some((r) => EFFECT_NOT_REPORTED_TOOLS.has(r.tool));
+    return false;
   }
 
   // If the same turn ALSO drafted something in this domain, check whether the clause specifically
@@ -1172,7 +1154,7 @@ export function enforceOutcomeSpeechHonesty(
           if (!rule.pattern.test(updated)) continue;
           rule.pattern.lastIndex = 0;
 
-          if (isDeliveryClaimPermitted(rule, updated, summary)) {
+          if (isDeliveryClaimPermitted(rule, updated, summary) || options.backed?.(updated) === true) {
             continue;
           }
 

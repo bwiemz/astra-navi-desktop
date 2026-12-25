@@ -3,7 +3,8 @@ import type { ReceiptActionKind } from "./types.ts";
 /**
  * What a call whose effect cannot be read may have been about, by its own words: the script is
  * called `sync-notes.sh`, the button "Send", the plugin `spotify`. One table for every such call.
- * It is only asked where "cannot tell" is not enough to keep a claim (see `unreadEffectMayBack`).
+ * It backs no claim. It tells whether a later call was another try of one that failed, and what a
+ * look was at.
  */
 const EVENT_WORDS = String.raw`cal|g?calendars?|caldav|khal|gcalcli|events?|meetings?|appointments?|agenda|schedul\w*|invit\w+`;
 const REMINDER_WORDS = String.raw`remind\w*|alarms?|timers?|to ?dos?|tasks?|alerts?|notify|cron\w*|at \d+`;

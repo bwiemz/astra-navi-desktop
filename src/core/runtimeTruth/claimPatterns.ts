@@ -201,6 +201,11 @@ const FULLWIDTH_ALNUM_RE = /[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A]/g;
 const BLANKS_READ = 128;
 const LONG_BLANK_RUN_RE = new RegExp(String.raw`[^\S\r\n]{${BLANKS_READ + 1},}`, "g");
 
+/** What the checks read of a text: every word of it, and no more of a long run of blanks than they look across. */
+export function withoutLongBlanks(text: string): string {
+  return text.replace(LONG_BLANK_RUN_RE, " ".repeat(BLANKS_READ));
+}
+
 /**
  * Strips zero-width/unseen format characters and normalizes fullwidth Latin/digits + smart
  * apostrophes so obfuscated text cannot evade truth checks, while preserving CJK clause
@@ -209,11 +214,12 @@ const LONG_BLANK_RUN_RE = new RegExp(String.raw`[^\S\r\n]{${BLANKS_READ + 1},}`,
  */
 export function normalizeTextForTruthChecks(text: string): string {
   return straightApostrophes(
-    text
-      .replace(UNSEEN_TRUTH_RE, "")
-      .replace(FULLWIDTH_ALNUM_RE, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
-      .replace(/\u3000/g, " ")
-      .replace(LONG_BLANK_RUN_RE, " ".repeat(BLANKS_READ)),
+    withoutLongBlanks(
+      text
+        .replace(UNSEEN_TRUTH_RE, "")
+        .replace(FULLWIDTH_ALNUM_RE, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0))
+        .replace(/\u3000/g, " "),
+    ),
   );
 }
 
@@ -717,13 +723,6 @@ export const MUTATION_VERB_RE = new RegExp(
   String.raw`\b(?:saved|wrote|written|edited|created|updated|deleted|removed|restarted|started|stopped|reloaded|sent|delivered|dispatched|forwarded|emailed|messaged|deployed|published|released|shipped|installed|uninstalled|reinstalled|upgraded|downgraded|migrated|committed|pushed|built|compiled|scheduled|forgotten|forgot|added|moved|rescheduled|shifted|postponed|canceled|cancelled|dismissed|booked|submitted|filed|filled(?:-|\s+)(?:out|in)|fixed|repaired|resolved|patched|put|placed|copied|duplicated|renamed|made|applied|implemented|reverted|undid|undone|rolled(?:-|\s+)back|uploaded|downloaded|backed(?:-|\s+)up|archived|extracted|unzipped|zipped|synced|configured|reconfigured|enabled|disabled|masked|unmasked|terminated|toggled|turned(?:-|\s+)(?:on|off|up|down)|switched(?:\s+(?:to|on|off|over|back))?|paused|resumed|un-?paused|skipped|muted|un-?muted|adjusted|raised|lowered|cleared|emptied|flushed|reset|wiped|purged|merged|approved|closed|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
   "i",
 );
-
-const CHANGED_BY_WHOEVER_RE = new RegExp(`${PASSIVE_AUX_REQUIRED}${MUTATION_VERB_RE.source}`, "i");
-
-/** "Your order has been cancelled": says that it happened, and not that she did it. */
-export function tellsOfAChangeByOthers(clause: string): boolean {
-  return CHANGED_BY_WHOEVER_RE.test(clause) && !ACTOR_SUBJECT_PRESENT_RE.test(clause);
-}
 
 export function matchNotGuardedByPrefix(re: RegExp, sentence: string): boolean {
   const m = re.exec(sentence);

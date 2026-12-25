@@ -5,13 +5,13 @@ import {
   detectClaimWithoutRememberSave as detectClaimWithoutRememberSaveImpl,
   MUTATION_VERB_RE,
   normalizeTextForTruthChecks as normalizeTextForTruthChecksImpl,
-  tellsOfAChangeByOthers,
 } from "./runtimeTruth/claimPatterns.ts";
 import { splitAssertionClauses as splitAssertionClausesImpl } from "./runtimeTruth/clauseSplitter.ts";
 import {
   formatVerifiedReceiptSummary as formatVerifiedReceiptSummaryImpl,
   synthesizeCompletionFromReceipts as synthesizeCompletionFromReceiptsImpl,
 } from "./runtimeTruth/completionSynthesizer.ts";
+import { kindOfState } from "./runtimeTruth/deviceStates.ts";
 import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import {
@@ -26,6 +26,7 @@ import {
 } from "./runtimeTruth/receiptEvidence.ts";
 import {
   GUARD_LINES,
+  backedByItsWords,
   formatClaimLabel,
   inferReceiptActionKinds,
   matchClaimAgainstReceipts,
@@ -41,6 +42,7 @@ import {
   isZeroToolActionCandidateSentence as isZeroToolActionCandidateSentenceImpl,
   selectRelevantEvidenceForClaim as selectRelevantEvidenceForClaimImpl,
 } from "./runtimeTruth/sentenceClassifier.ts";
+import { shownOtherwise, unbackedStateIn } from "./runtimeTruth/stateClaims.ts";
 import {
   resolveClosedWorldToolCall as resolveClosedWorldToolCallImpl,
   verifyShellCommandPreExec as verifyShellCommandPreExecImpl,
@@ -173,6 +175,12 @@ export async function verifyFileWritePostCondition(input: {
 
 // ─── 4. Zero-VRAM CPU Span Verifier ─────────────────────────────────────────────
 
+export interface SpanCheckOptions {
+  priorReadReceipts?: readonly VerifiedToolReceipt[];
+  /** What he asked for: "Wi-Fi is off" after "turn off the Wi-Fi" says that she did it. */
+  request?: string;
+}
+
 /**
  * Zero-VRAM CPU Span Verifier enforcing evidence-matched "No Receipt, No Claim" against turn
  * `VerifiedToolReceipt`s without flagging companion banter or warmth (`P0-1`/`P0-2`).
@@ -194,7 +202,7 @@ export class CpuSpanVerifier {
   verifySync(
     reply: string,
     receipts: readonly VerifiedToolReceipt[],
-    options?: { priorReadReceipts?: readonly VerifiedToolReceipt[] },
+    options?: SpanCheckOptions,
   ): SpanVerificationResult {
     const started = performance.now();
     const priorReadReceipts = options?.priorReadReceipts;
@@ -214,10 +222,9 @@ export class CpuSpanVerifier {
       verifiedReceipts.length > 0 &&
       verifiedReceipts.every((r) => {
         const kinds = inferReceiptActionKinds(r);
-        return kinds.includes("read_only") || (kinds.length > 0 && kinds.every((k) => k === "file_read"));
+        // What was done to her own list of reminders is known, and is no change to anything else.
+        return kinds.includes("read_only") || r.tool === "reminders" || (kinds.length > 0 && kinds.every((k) => k === "file_read"));
       });
-    // A connector shows her what others did: an order in his mail, a ticket that was closed.
-    const readAConnector = verifiedReceipts.some((r) => r.tool.startsWith("mcp:"));
     const executedToolsSummary = [
       ...new Set(receipts.map((r) => `${r.tool} [${r.postConditionStatus}]`)),
     ].join(", ");
@@ -227,11 +234,29 @@ export class CpuSpanVerifier {
     const nothingElseDone = verifiedReceipts.every(onlyLooked);
     const broughtAbout = verifiedReceipts.flatMap((r) => r.meantStates ?? []);
 
-    for (const item of sentences) {
+    for (const [index, item] of sentences.entries()) {
       const falseState =
         failedChanges
           .map((failed) => falseStateAfter(item.sentence, failed, nothingElseDone, broughtAbout))
           .find(Boolean) ?? falseNewsAfter(item.sentence, broughtAbout);
+      const unbacked = falseState
+        ? undefined
+        : (unbackedStateIn(item.sentence, sentences[index - 1]?.sentence ?? "", options?.request ?? "", verifiedReceipts) ??
+          shownOtherwise(item.sentence, verifiedReceipts));
+      if (unbacked !== undefined) {
+        const claim: ExtractedCompletionClaim = { kind: kindOfState(unbacked) ?? "command", targets: [], states: [unbacked] };
+        hasFailedSuccessClaim ||= allFailed;
+        unmatchedClaims.push(claim);
+        unmatchedClaimLabels.push(formatClaimLabel(claim));
+        ungroundedSpans.push({
+          sentence: item.sentence,
+          start: item.start,
+          end: item.end,
+          reason: `Reported ${unbacked} as done though no call brought it about or showed it.`,
+          kind: "action_claim",
+        });
+        continue;
+      }
       if (falseState) {
         const claim: ExtractedCompletionClaim = { kind: falseState.kind, targets: [] };
         hasFailedSuccessClaim ||= allFailed;
@@ -285,7 +310,7 @@ export class CpuSpanVerifier {
                   claim.kind === "file_read" && priorReadReceipts && priorReadReceipts.length > 0
                     ? [...receipts, ...priorReadReceipts]
                     : receipts;
-                const match = matchClaimAgainstReceipts(candidateReceipts, claim);
+                const match = matchClaimAgainstReceipts(candidateReceipts, claim, entry.clause.text);
                 if (!match.matched) {
                   const unverified = match.unverifiedClaim ?? claim;
                   unmatchedClaims.push(unverified);
@@ -308,7 +333,7 @@ export class CpuSpanVerifier {
               } else if (
                 allVerifiedReadOnly &&
                 MUTATION_VERB_RE.test(entry.clause.text) &&
-                !(readAConnector && tellsOfAChangeByOthers(entry.clause.text))
+                !backedByItsWords(entry.clause.text, verifiedReceipts)
               ) {
                 genericFailReason ??= `Claimed mutating action when only read-only tool receipts ran (${executedToolsSummary}).`;
               }
@@ -409,7 +434,7 @@ export class CpuSpanVerifier {
     reply: string,
     receipts: readonly VerifiedToolReceipt[],
     evidenceText?: string,
-    options?: { priorReadReceipts?: readonly VerifiedToolReceipt[] },
+    options?: SpanCheckOptions,
   ): Promise<SpanVerificationResult> {
     const base = this.verifySync(reply, receipts, options);
     const trimmedEvidence = evidenceText?.trim() ?? "";
