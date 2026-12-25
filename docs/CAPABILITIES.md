@@ -18,7 +18,7 @@ claim is mapped to exact code and proving tests in [docs/CLAIMS.md](CLAIMS.md).
   drop your own **VRM 1.0** (VRoid Studio), **MMD** (`.pmx`/`.pmd`), or **2D layered sprite**
   character, plus `.vrma`/`.vmd` motion clips, rim lighting, outline weight, and framing presets.
 - **How to use it:** Hover over Astra for **Emotes**, **Tune**, **Auto-Frame**, **Avatar-Only**,
-  and **Click-Through Lock**, or open **Settings → Companion** / **Workbench → Avatar Studio**.
+  and **Click-Through Lock**, or open **Settings → Astra → Avatar studio** / **Workbench → Avatar Studio**.
 
 ### Natural Interruptible Full-Duplex Voice
 - **What it does:** Talk hands-free with local wake word (`"Astra"`), local speech recognition
@@ -29,7 +29,7 @@ claim is mapped to exact code and proving tests in [docs/CLAIMS.md](CLAIMS.md).
   active work (*"Stop talking and keep going"* silences speech while keeping a job running;
   *"Cancel the job if it fails"* sets a condition instead of aborting early).
 - **How to use it:** Click the **Microphone** icon on the stage or enable hands-free listening in
-  **Settings → Companion → Her voice and ears**.
+  **Settings → Voice**.
 
 ### Spatial Presence: Hologram Mode, Window Perching & Live Subtitles
 - **Window Perching *(opt-in)*:** Lets Astra perch on top of your active window's title bar, ride
@@ -64,7 +64,7 @@ claim is mapped to exact code and proving tests in [docs/CLAIMS.md](CLAIMS.md).
   `[EXTERNAL:untrusted]`) so external web pages or emails can never silently overwrite your rules.
 - **Bi-Temporal Project Timeline & Graph:** Tracks what is true *now* vs. what *used* to be true
   across coding projects and build targets without stale history displacing current facts.
-- **How to use it:** Open **Settings → Memory & Files** to search, pin, edit, inspect **"Why?"**
+- **How to use it:** Open **Settings → Memory** to search, pin, edit, inspect **"Why?"**
   provenance, export (`astra.memory.v1` JSON-LD / YAML / Markdown), or forget anything permanently.
 
 ### Opt-In Memory Connectors & RAM-Only Screen Timeline
@@ -201,7 +201,7 @@ Astra prefers clean, reliable OS interfaces over blind screen clicking (`src/cor
   vault unlock key into two-level **SLIP-0039** mnemonic recovery shards verified to restore the
   actual encrypted vault with zero cloud escrow.
 - **Healthy Companion Boundaries (`CLM-201`):** Open-core flourishing guards and encrypted local
-  usage-health pacing in **Settings → Well-Being & Boundaries** prevent emotionally manipulative,
+  usage-health pacing in **Settings → Advanced → Rules & checks** prevent emotionally manipulative,
   guilt-tripping, or sycophantic behavior while respecting your autonomy.
 
 ---
