@@ -46,7 +46,6 @@ import {
   nearNote,
   notesItMayCorrect,
   type OldNote,
-  MAY_CORRECT,
   replacesId,
   shownId,
   storedNoteId,
@@ -136,10 +135,17 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               ? []
               : await host.recall.closestTopK(cleanInput.text, [cleanInput.kind], 3);
           const newNote = readNewNote(cleanInput.text, addressTerms, latestOwnerNorm);
-          // The notes his words may correct, the likeliest first. Only asked for where one is
-          // needed: every note of the kind is read for it.
-          const mayCorrect = (): OldNote[] =>
-            notesItMayCorrect(host, cleanInput.kind, closestTop, newNote, ownerMessages);
+          // The notes his words may correct, the likeliest first, looked for only where one is
+          // needed.
+          let candidates: readonly OldNote[] | undefined;
+          const mayCorrect = (): readonly OldNote[] =>
+            (candidates ??= notesItMayCorrect(
+              host,
+              cleanInput.kind,
+              closestTop,
+              newNote,
+              ownerMessages,
+            ));
           let implicitOld: Memory | undefined;
           if (
             old === undefined &&
@@ -368,7 +374,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
           ) {
             let targetToSupersede: Memory | null = null;
             const isCorrection = unknown !== undefined || ownerCorrectionCue;
-            for (const candidate of mayCorrect().slice(0, MAY_CORRECT)) {
+            for (const candidate of mayCorrect()) {
               const { memory: cand, crossRef } = candidate;
               const isDenied = candidate.standing === "denied" || candidate.disagrees;
               if (!isCorrection && !isDenied && !crossRef) continue;
