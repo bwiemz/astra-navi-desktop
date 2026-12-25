@@ -222,6 +222,7 @@ export function scriptModel(daemon: AstraDaemon): { onPrompt(prompt: Prompted): 
     sideQuestion: () => Promise.resolve(null),
     brainInfo: () =>
       Promise.resolve({ label: "Standard 9B", fileName: null, onDisk: true, loaded: true }),
+    isDownloaded: () => Promise.resolve(true),
   } satisfies Partial<Record<keyof LocalEngine, unknown>>);
   // Her quarantined reader summarises what a file says with a session of its own.
   Object.assign(engine as unknown as Record<string, unknown>, {
