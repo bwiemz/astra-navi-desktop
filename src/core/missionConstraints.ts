@@ -1,9 +1,23 @@
 import { basename, isAbsolute, normalize, relative, resolve } from "node:path";
+import {
+  guardsExistingWork,
+  namesTheException,
+  opensCondition,
+  opensInstruction,
+  readModeClause,
+  readNoChangesClause,
+  readNoNetworkClause,
+  readWriteScope,
+  SUBJECT_LED_NOT,
+  type PhraseReading,
+  type WriteScope,
+} from "./missionRuleClauses.ts";
 
 /**
  * Mission Negative-Constraint Extraction & Fail-Closed Enforcement (`src/core/missionConstraints.ts`).
  *
- * Strictly zero internal mission imports (leaf module of the mission decomposition stack).
+ * Imports only `missionRuleClauses.ts`, which tells a rule ("make no changes") from a mention
+ * ("when no changes are pending"). Nothing else of the mission stack is imported here.
  * Extracts explicit negative constraints (`do not edit/modify/overwrite/rename/delete/touch`,
  * `do not run`, `without running`, `leave ... untouched`, `read-only`, `offline only`, `no web`,
  * `no network`, `never ...`) strictly from the trusted signed mission goal (never from file
@@ -36,6 +50,8 @@ export interface GoalSegment {
   readonly text: string;
   readonly commaContinuation: boolean;
   readonly contrastiveAllowance?: boolean;
+  /** The clause came after a comma, whatever it says; "If ..., make no changes" is one. */
+  readonly afterComma?: boolean;
 }
 
 export const FILE_EXT_PATTERN =
@@ -58,27 +74,8 @@ export const BACKTICK_COMMAND_RE = /`([^`\n]{2,240})`/g;
 
 export const PRONOUN_FILE_REF_RE = /\b(?:it|its|that\s+file|this\s+file|the\s+file|them|those\s+files)\b/i;
 
-const NO_WRITES_GOAL_RE = /\bno\s+(?:edits?|writes?|modifications?|changes?)\b/i;
-
-const NO_WRITES_PRESERVATION_RE =
-  /\bno\s+(?:edits?|writes?|modifications?|changes?)\s+(?:are|were|get|got|will\s+be|can\s+be|should\s+be|go|being)\s+(?:lost|dropped|discarded|overwritten|erased|wiped|reverted|undone|missing|forgotten)\b/gi;
-
-function isNoWritesExecutionGoal(goal: string): boolean {
-  const withoutPreservation = goal.replace(NO_WRITES_PRESERVATION_RE, " ");
-  return NO_WRITES_GOAL_RE.test(withoutPreservation);
-}
-
 const DOUBLE_NEGATIVE_REMINDER_RE =
   /^(?:please\s+)?(?:do\s+not|don't|dont|never|must\s+not|mustn't|should\s+not|shouldn't)\s+(?:forget|fail|neglect|omit|miss|skip)\b/i;
-
-const READ_ONLY_FEATURE_VERB_RE =
-  /\b(?:add|adding|implement|implementing|create|creating|build|building|support|supporting|enable|enabling|introduce|introducing|design|designing|test|testing|document|documenting|fix|fixing|expose|exposing|toggle|toggling|wire|wiring|render|rendering)\s+(?:a\s+|an\s+|the\s+|optional\s+|new\s+)?read[\s-]+only\b/gi;
-
-const READ_ONLY_EXEC_CONTEXT_RE =
-  /\b(?:in|as|strictly|keep(?:\s+this|\s+it)?|stay(?:\s+in)?|operate(?:\s+in)?|run(?:\s+in)?)\s+(?:a\s+)?read[\s-]+only\b|\bread[\s-]+only\s+(?:audit|inspection|check|pass|mission|task|analysis|review|summary|scan|session|run)\b|\(\s*read[\s-]+only\s*\)|^read[\s-]+only\b|,\s*read[\s-]+only\b|read[\s-]+only\s*:/i;
-
-const READ_ONLY_FEATURE_NOUN_RE =
-  /\bread[\s-]+only\s+(?:mode|view|viewer|toggle|switch|flag|option|button|state|badge|indicator|ui|panel|screen|tab|field|property|attribute|role|user|account|permission|endpoint|api|preview)\b/gi;
 
 const ADVERBIAL_READ_ONLY_RE =
   /\bread\s+only\s+(?:the|a|an|this|that|these|those|my|our|your|its|their|from|lines?|first|last|top|bottom|next|previous|part|section|header|footer|rows?|cols?|columns?|entries|items?|fields?|keys?|bytes?|chars?|characters?|words?|paragraphs?|pages?|snippets?|excerpts?|samples?|records?|what|when|if|\d+)\b/gi;
@@ -87,41 +84,14 @@ function stripAdverbialReadOnly(text: string): string {
   return text.replace(ADVERBIAL_READ_ONLY_RE, " ");
 }
 
-function isReadOnlyExecutionGoal(goal: string): boolean {
-  const withoutAdverbial = stripAdverbialReadOnly(goal);
-  if (!/\bread[\s-]+only\b/i.test(withoutAdverbial)) return false;
-  if (READ_ONLY_EXEC_CONTEXT_RE.test(withoutAdverbial.trim())) return true;
-  const withoutFeatureVerbs = withoutAdverbial.replace(READ_ONLY_FEATURE_VERB_RE, " ");
-  const withoutFeatureNouns = withoutFeatureVerbs.replace(READ_ONLY_FEATURE_NOUN_RE, " ");
-  return /\bread[\s-]+only\b/i.test(withoutFeatureNouns);
-}
-
-const NO_NETWORK_FEATURE_CONTEXT_RE =
-  /\b(?:handle|handles|handling|simulate|simulating|detect|detecting|test|testing|show|showing|display|displaying|add|adding|support|supporting|fix|fixing|mock|mocking|explain|explaining|document|documenting|when(?:\s+there\s+is|\s+the\s+user\s+has|\s+a\s+device\s+has|\s+it\s+has)?|if(?:\s+there\s+is|\s+the\s+user\s+has)?|about|for)\s+(?:an?\s+|the\s+)?(?:no\s+(?:web|network|internet)(?:\s+(?:search|access|calls?|requests?|connection|connectivity|mode))?|offline[\s-]+only)\b/gi;
-
-const OFFLINE_ONLY_EXEC_CONTEXT_RE =
-  /\b(?:in|as|strictly|keep(?:\s+this|\s+it)?|stay(?:\s+in)?|operate(?:\s+in)?|run(?:\s+in)?)\s+(?:an?\s+)?offline[\s-]+only\b|\boffline[\s-]+only\s+(?:audit|inspection|check|pass|mission|task|analysis|review|summary|scan|session|run)\b|\(\s*offline[\s-]+only\s*\)|^offline[\s-]+only\b|,\s*offline[\s-]+only\b|offline[\s-]+only\s*:/i;
-
-const NO_NETWORK_FEATURE_NOUN_RE =
-  /\bno\s+(?:web|network|internet)(?:\s+(?:access|connection|connectivity))?\s+(?:error|banner|message|screen|state|mode|indicator|warning|dialog|handling|case|fallback|scenario|simulation|page|ui)\b|\boffline[\s-]+only\s+(?:mode|view|toggle|switch|flag|option|state|behavior|behaviour|banner|indicator|ui|panel|screen|fallback|handling|feature|path|flow)\b/gi;
-
-function isNoNetworkExecutionGoal(goal: string): boolean {
-  if (!OFFLINE_OR_NO_NETWORK_GOAL_RE.test(goal)) return false;
-  if (OFFLINE_ONLY_EXEC_CONTEXT_RE.test(goal.trim())) return true;
-  const withoutFeatures = goal
-    .replace(NO_NETWORK_FEATURE_CONTEXT_RE, " ")
-    .replace(NO_NETWORK_FEATURE_NOUN_RE, " ");
-  return OFFLINE_OR_NO_NETWORK_GOAL_RE.test(withoutFeatures);
-}
-
 const GENERIC_CAUTION_CLAUSE_RE =
-  /^(?:please\s+)?(?:(?:do\s+not|don't|dont|never|must\s+not|mustn't|should\s+not|shouldn't|avoid)\s+(?:break|breaking|mess\s+up|messing\s+up|ruin|ruining|corrupt|corrupting|damage|damaging|wreck|wrecking|destroy|destroying|cause|causing|introduce|introducing)\s+(?:anything|everything|things?|it|the\s+build|the\s+app|the\s+repo|the\s+code|the\s+project|any\s+(?:bugs?|errors?|issues?|problems?|regressions?))|(?:be\s+careful\s+not\s+to\s+(?:break|mess\s+up)\s+(?:anything|things?|it)))$/i;
+  /^(?:please\s+)?(?:(?:do\s+not|don't|dont|never|must\s+not|mustn't|should\s+not|shouldn't|avoid|without)\s+(?:break|breaking|mess\s+up|messing\s+up|ruin|ruining|corrupt|corrupting|damage|damaging|wreck|wrecking|destroy|destroying|cause|causing|introduce|introducing)\s+(?:anything|everything|things?|it|the\s+build|the\s+app|the\s+repo|the\s+code|the\s+project|any\s+(?:bugs?|errors?|issues?|problems?|regressions?))|(?:be\s+careful\s+not\s+to\s+(?:break|mess\s+up)\s+(?:anything|things?|it)))$/i;
 
 const CONTRASTIVE_ALLOW_LEAD_RE =
   /^(?:but\s+(?:do\s+)?(?:edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix|save|please\s+(?:edit|modify|update|write|create|patch|change|touch|replace|append|insert|rename|fix))|except(?:\s+for)?|other\s+than)\b/i;
 
 function isGenericCautionClause(clause: string): boolean {
-  return GENERIC_CAUTION_CLAUSE_RE.test(clause.trim());
+  return GENERIC_CAUTION_CLAUSE_RE.test(clause.trim()) || guardsExistingWork(clause);
 }
 
 const FOLDER_STOPWORDS = new Set([
@@ -154,8 +124,12 @@ const OFFLINE_OR_NO_NETWORK_GOAL_RE =
 const NEG_NETWORK_RE =
   /\b(?:search\s+(?:the\s+)?web|web\s+search|look\s+up\b[^.;]*\bonline|fetch\s+(?:any\s+)?urls?|access\s+(?:the\s+)?(?:web|internet|network)|go\s+online|network\s+(?:calls?|requests?|access)|online\s+(?:search|lookup)|make\s+(?:any\s+)?network\s+requests?)\b/i;
 
-const NEGATIVE_LEAD_RE =
-  /^(?:please\s+)?(?:do\s+not|don't|dont|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|never|without|avoid|refuse\s+to|skip)\b/i;
+/** "You must not" needs an act of the job after it: "you should not see two dialogs" is a fault. */
+const NEGATIVE_LEAD_RE = new RegExp(
+  "^(?:please\\s+)?(?:do\\s+not|don't|dont|must\\s+not|mustn't|should\\s+not|shouldn't|cannot|can't|never|without|avoid|refuse\\s+to|skip)\\b" +
+    `|^(?:please\\s+)?(?:${SUBJECT_LED_NOT})\\s+(?=(?:any|edit|modify|overwrite|write|change|update|touch|alter|replace|rename|create|make|delete|remove|run|execute|start|install|push|commit|use|access|go)\\b)`,
+  "i",
+);
 
 const LEAVE_UNTOUCHED_RE =
   /^(?:please\s+)?(?:while\s+)?(?:leaving|leave|keeping|keep)\s+(.+?)\s+(?:untouched|unchanged|unmodified|alone|intact|as[\s-]+is|byte[\s-]+identical)\b/i;
@@ -165,6 +139,14 @@ const PRESERVE_PARTIAL_RE =
 
 const NEG_WRITE_VERB_RE =
   /\b(?:edit|editing|modify|modifying|overwrite|overwriting|write|writing|change|changing|update|updating|touch|touching|alter|altering|patch|patching|replace|replacing|append|appending|insert|inserting|rename|renaming|save|saving|create|creating|make\s+changes|any\s+changes|modifications?|edits?|writes?)\b/i;
+
+/** "changes" and "edits" as things: whether they are banned is read by `readNoChangesClause`. */
+const WRITE_NOUNS_RE =
+  /\b(?:(?:any|no|the|my|your|our|their|these|those|all|other|more|further|local|existing|unsaved|uncommitted)\s+)*(?:changes|edits|modifications?|writes)\b/gi;
+
+/** The verbs of "do not edit, rename or overwrite <object>", so that what is left is the object. */
+const PROHIBITED_VERBS_RE =
+  /^(?:(?:or|nor|and|ever|just|directly|\w+ly)\s+|[,/]\s*|(?:edit|modify|overwrit|writ|chang|updat|touch|alter|patch|replac|append|insert|renam|sav|creat|delet|remov)(?:e|ing|ying)?\b\s*)+/i;
 
 const NEG_DELETE_VERB_RE =
   /\b(?:delete|deleting|remove|removing|unlink|unlinking|erase|erasing|wipe|wiping|purge|purging|drop|dropping|touch|touching|rm)\b/i;
@@ -177,6 +159,10 @@ const ALL_FILES_QUANTIFIER_RE =
 
 const ALL_COMMANDS_QUANTIFIER_RE =
   /\b(?:any|all)\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?|tasks?)\b|\bno\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?)\b/i;
+
+/** "Offline-only: update a.ts": the rule ends at the colon, and the work starts after it. */
+const RULE_HEADER_RE =
+  /^(?:(?:please|strictly|work|stay|remain|operate|use|in|an?|the|with|make)\s+){0,4}(?:(?:offline|read)[\s-]+only(?:\s+(?:mode|state|pass|session|audit|inspection|check|analysis|review|summary|scan|mission|task|run))?|no\s+(?:(?:web|network|internet)(?:\s+(?:search|access|calls?|requests?|connection))?|edits?|writes?|changes?|modifications?))$/i;
 
 const TEMPORAL_OR_POSITIVE_START_RE =
   /^(?:step\s+\d|phase\s+\d|\d+[.)]\s|and\s+then\b|then\b|after\s+that\b|next\b|subsequently\b|finally\b|lastly\b|second\b|third\b|fourth\b|fifth\b|sixth\b|seventh\b|but\b|while\b|read\b|inspect\b|summarize\b|summarise\b|audit\b|scan\b|find\b|search\b|list\b|check\b|run\b|execute\b|test\b|build\b|lint\b|typecheck\b|verify\b|append\b|insert\b|replace\b|change\b|update\b|create\b|write\b|save\b|generate\b|export\b|document\b|publish\b|deploy\b|release\b|send\b|merge\b)/i;
@@ -369,6 +355,23 @@ export function extractMentionedFiles(text: string): string[] {
   return out;
 }
 
+/** Flags whose next word is their value, so it is neither a subcommand nor a package. */
+const PM_VALUE_FLAGS = new Set([
+  "--prefix", "--dir", "--cwd", "--workspace", "--filter", "--package", "--registry", "--cache", "--userconfig", "--globalconfig",
+  "--loglevel", "--omit", "--include", "--tag", "--otp", "--save-prefix", "--install-strategy", "--message", "--preid",
+  "--tag-version-prefix", "-c", "-m",
+]);
+
+/**
+ * Commands are compared in lower case, so `-C <folder>` is `-c` here. `-w` names a workspace to npm
+ * and npx (`npm install -w packages/api`); to pnpm and yarn it only says "in the workspace root"
+ * (`pnpm add -w lodash`), and what follows is a package.
+ */
+function packageManagerFlagTakesValue(manager: string, flag: string): boolean {
+  if (flag === "-w") return manager === "npm" || manager === "npx";
+  return PM_VALUE_FLAGS.has(flag);
+}
+
 export function normalizeCommandToken(raw: string): string {
   let cmd = stripWrappingQuotes(raw.trim()).replace(/\s+/g, " ").toLowerCase();
   for (let pass = 0; pass < 8; pass += 1) {
@@ -403,13 +406,13 @@ export function normalizeCommandToken(raw: string): string {
     }
     if (exe === "npm" || exe === "npx" || exe === "pnpm" || exe === "yarn") {
       const kept = [exe];
-      let i = 1;
+      // `yarn workspace api add x` is `yarn add x` in packages/api.
+      let i = exe === "yarn" && tokens[1] === "workspace" && tokens.length > 3 ? 3 : 1;
       while (i < tokens.length) {
         const tok = tokens[i] ?? "";
         if (tok === "--") { kept.push(...tokens.slice(i)); break; }
         if (tok.startsWith("-") && kept.length === 1) {
-          const takesArg = !tok.includes("=") && /^--(?:prefix|dir|cwd|workspace|workspaces|filter|package|loglevel|cache|userconfig|registry)$|^-[cpw]$/.test(tok);
-          i += takesArg ? 2 : 1;
+          i += packageManagerFlagTakesValue(exe, tok) || (tok === "-p" && exe === "npx") || (tok === "-f" && exe === "pnpm") ? 2 : 1;
           continue;
         }
         kept.push(...tokens.slice(i));
@@ -480,7 +483,28 @@ function extractCommandSubstitutions(input: string): string[] {
   return found;
 }
 
-const SHELL_CONTROL_LEAD_RE = /^(?:do|then|else|elif|if|while|until|!)\s+/i;
+const SHELL_CONTROL_LEAD_RE = /^(?:do|then|else|elif|if|while|until|!|time(?:\s+-p)?)\s+/i;
+
+/** `f() { npm test`, `function f { npm test`: the body runs when `f` does. */
+const SHELL_FUNCTION_LEAD_RE = /^(?:function\s+[\w-]+\s*(?:\(\s*\)\s*)?|[\w-]+\s*\(\s*\)\s*)(?=[{(])(?:\{\s+)?/;
+
+/** `case $x in a) npm test`, and `b) npm test` for the next branch. */
+const SHELL_CASE_BRANCH_RE = /^(?:case\s+.+?\s+in\s+\(?)?[^()'"]*\)\s*(?=\S)/;
+
+/** `xargs -n1 npm install` runs `npm install <what it was given>`. */
+function commandRunByXargs(part: string): string | null {
+  const lead = /^(?:\/[\w./-]*\/)?xargs\s+/i.exec(part);
+  if (!lead) return null;
+  let rest = part.slice(lead[0].length);
+  let placed = false;
+  for (let flag = /^-\S+\s+/.exec(rest); flag; flag = /^-\S+\s+/.exec(rest)) {
+    const name = flag[0].trim();
+    if (/^(?:-[Ii]|--replace)/.test(name)) placed = true;
+    rest = rest.slice(flag[0].length);
+    if (/^-[InPLdsaE]$/.test(name)) rest = rest.replace(/^\S+\s*/, "");
+  }
+  return rest ? (placed ? rest : `${rest} {}`) : null;
+}
 
 function unwrapShellGrouping(part: string): string | null {
   let trimmed = part.trim();
@@ -593,7 +617,9 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
           i += 1;
           continue;
         }
-        if (ch === ";" || ch === "|" || ch === "\n") {
+        // `npm test & git pull` is two commands; `2>&1` and `&>log` are one redirection each.
+        const background = ch === "&" && prev !== ">" && prev !== "<" && next !== ">";
+        if (ch === ";" || ch === "|" || ch === "\n" || background) {
           if (buf.trim()) parts.push(buf.trim());
           buf = "";
           continue;
@@ -611,6 +637,13 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
     if (controlStripped && controlStripped !== part) {
       expanded.push(...splitShellSubCommands(controlStripped, depth + 1));
     }
+    for (const inner of [
+      part.replace(SHELL_FUNCTION_LEAD_RE, ""),
+      part.replace(SHELL_CASE_BRANCH_RE, ""),
+      commandRunByXargs(part) ?? part,
+    ]) {
+      if (inner && inner !== part) expanded.push(...splitShellSubCommands(inner, depth + 1));
+    }
     const groupedInner = unwrapShellGrouping(part);
     if (groupedInner) {
       expanded.push(...splitShellSubCommands(groupedInner, depth + 1));
@@ -618,11 +651,16 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
     for (const subCmd of extractCommandSubstitutions(part)) {
       expanded.push(...splitShellSubCommands(subCmd, depth + 1));
     }
+    // `sudo sh -c '...'`, `timeout 60 bash -c '...'`: read past whatever only starts the shell.
     const wrappedMatch =
       /^(?:\/[\w./-]*\/)?(?:sh|bash|zsh|dash)\s+-[a-z]*c\s+(.+)$/i.exec(part) ??
+      /^(?:sh|bash|zsh|dash)\s+-[a-z]*c\s+(.+)$/.exec(normalizeCommandToken(part)) ??
       /^(?:cmd(?:\.exe)?\s+\/c|powershell(?:\.exe)?\s+(?:-\w+\s+)*-command)\s+(.+)$/i.exec(part);
     if (wrappedMatch?.[1]) {
-      expanded.push(...splitShellSubCommands(stripWrappingQuotes(wrappedMatch[1]), depth + 1));
+      // What follows the quoted script (`> log`, `< list`, its arguments) is not part of it.
+      const quoted = /^(?:'([^']*)'|"((?:[^"\\]|\\.)*)")(?=\s)/.exec(wrappedMatch[1]);
+      const script = quoted ? (quoted[1] ?? quoted[2] ?? "") : stripWrappingQuotes(wrappedMatch[1]);
+      expanded.push(...splitShellSubCommands(script, depth + 1));
     }
     // Unwrap `bash Build.sh`, `sh ./Build.sh`, `pwsh -File Build.ps1` so forbidden script names match.
     const shellScriptMatch =
@@ -657,7 +695,9 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
   return expanded;
 }
 
+/** `splitRe` matches one run of whitespace and what must follow it, so each run is tried once. */
 function splitOutsideQuotesAndParens(input: string, splitRe: RegExp): string[] {
+  const here = new RegExp(splitRe.source, `${splitRe.flags.replace(/[gy]/g, "")}y`);
   const result: string[] = [];
   let start = 0;
   let inSingle = false;
@@ -685,10 +725,10 @@ function splitOutsideQuotesAndParens(input: string, splitRe: RegExp): string[] {
     else if (!inSingle && !inDouble && !inBacktick) {
       if (ch === "(") parenDepth += 1;
       else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
-      else if (parenDepth === 0 && /\s/.test(ch)) {
-        const tail = input.slice(i);
-        const m = splitRe.exec(tail);
-        if (m && m.index === 0) {
+      else if (parenDepth === 0 && /\s/.test(ch) && !/\s/.test(prev)) {
+        here.lastIndex = i;
+        const m = here.exec(input);
+        if (m) {
           const left = input.slice(start, i).trim();
           if (left) result.push(left);
           start = i + m[0].length;
@@ -750,6 +790,7 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
         }
         if (ch === "-" && next === ">") { flush(false); i += 1; continue; }
         if (ch === "," && (next === " " || next === "\t" || next === "")) { flush(true); continue; }
+        if (ch === ":" && /\s/.test(next) && RULE_HEADER_RE.test(buf.trim())) { flush(false); continue; }
         if (ch === "." && (next === "" || /\s/.test(next))) {
           const trimmedBuf = buf.trim();
           if (/^\d+$/.test(trimmedBuf) || /\b(?:e\.g|i\.e)$/i.test(trimmedBuf)) { buf = ""; nextIsCommaCont = false; continue; }
@@ -786,6 +827,7 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
           text: piece,
           commaContinuation: !breaksContinuity,
           ...(contrastiveAllowance ? { contrastiveAllowance: true } : {}),
+          ...(idx === 0 && seg.commaContinuation ? { afterComma: true } : {}),
         });
       }
     });
@@ -793,23 +835,25 @@ export function splitGoalSegmentsDetailed(goal: string): GoalSegment[] {
   return out;
 }
 
+/** "No changes ...", "make no changes ..." */
+const NO_CHANGES_LEAD_RE = /^(?:please\s+)?(?:(?:make|making|do|perform|apply|introduce|with)\s+)?(?:absolutely\s+|strictly\s+)?(?:no|zero)\s+\w+/i;
+
 export function isNegativeClause(clause: string): boolean {
   const trimmed = clause.trim();
   if (DOUBLE_NEGATIVE_REMINDER_RE.test(trimmed)) return false;
   if (/^read\s+only\b/i.test(trimmed) && !/^read\s+only\b/i.test(stripAdverbialReadOnly(trimmed))) {
     return false;
   }
-  const withoutPreservation = trimmed.replace(NO_WRITES_PRESERVATION_RE, " ").trim();
-  return (
-    NEGATIVE_LEAD_RE.test(trimmed) ||
-    LEAVE_UNTOUCHED_RE.test(trimmed) ||
-    /^read[\s-]+only\b/i.test(trimmed) ||
-    /^offline[\s-]+only\b/i.test(trimmed) ||
-    /^no\s+(?:edits?|writes?|changes?|modifications?|scripts?|commands?|deletes?|deletions?|web|network|internet|curl|wget|blender|unity|unreal)\b/i.test(
-      withoutPreservation,
-    )
-  );
+  if (NEGATIVE_LEAD_RE.test(trimmed) || LEAVE_UNTOUCHED_RE.test(trimmed)) return true;
+  if (/^(?:offline|read)[\s-]+only\b/i.test(trimmed)) {
+    return isRuleOrUnclear(readModeClause(trimmed, /^read/i.test(trimmed) ? "read" : "offline"));
+  }
+  if (/^no\s+(?:web|network|internet)\b/i.test(trimmed)) return isRuleOrUnclear(readNoNetworkClause(trimmed));
+  if (/^no\s+(?:scripts?|commands?|deletes?|deletions?|curl|wget|blender|unity|unreal)\b/i.test(trimmed)) return true;
+  return NO_CHANGES_LEAD_RE.test(trimmed) && isRuleOrUnclear(readNoChangesClause(trimmed)?.reading ?? null);
 }
+
+const isRuleOrUnclear = (reading: PhraseReading | null): boolean => reading === "rule" || reading === "unclear";
 
 function addUnique(target: string[], value: string): void {
   const clean = value.trim();
@@ -817,6 +861,9 @@ function addUnique(target: string[], value: string): void {
   const key = clean.toLowerCase();
   if (!target.some((v) => v.toLowerCase() === key)) target.push(clean);
 }
+
+const RUN_VERB_RE =
+  /^(?:run|running|execute|executing|exec|invoke|invoking|launch|launching|start|starting|spawn|spawning|trigger|triggering)\s+/i;
 
 function extractForbiddenCommandPhrases(clause: string): {
   commands: string[];
@@ -839,14 +886,15 @@ function extractForbiddenCommandPhrases(clause: string): {
   }
 
   const body = clause
-    .replace(/^(?:please\s+)?(?:do\s+not|don't|dont|must\s+not|mustn't|should\s+not|shouldn't|cannot|can't|never|without|avoid|refuse\s+to|skip|no)\s+/i, "")
-    .replace(/^(?:run|running|execute|executing|exec|invoke|invoking|launch|launching|start|starting|spawn|spawning|trigger|triggering)\s+/i, "")
+    .replace(NEGATIVE_LEAD_RE, "")
+    .replace(/^\s*(?:(?:please\s+)?no\s+)?/i, "")
+    .replace(RUN_VERB_RE, "")
     .trim();
 
   const cmdCandidates = body.split(/\s+(?:or|nor|and)\s+/i);
   for (const rawCand of cmdCandidates) {
     // Anchored negative lookbehind guarantees linear time (tests/hostTrailingDotsLinear.test.ts).
-    const clean = stripWrappingQuotes(rawCand.replace(/(?<![.,;:!?])[.,;:!?]+$/, "").trim());
+    const clean = stripWrappingQuotes(rawCand.replace(RUN_VERB_RE, "").replace(/(?<![.,;:!?])[.,;:!?]+$/, "").trim());
     if (!clean) continue;
     const lower = clean.toLowerCase();
     if (/^(?:any\s+)?(?:tests?|test\s+suite|unit\s+tests?|vitest|pytest|jest|mocha)$/.test(lower)) {
@@ -898,12 +946,60 @@ function extractForbiddenCommandPhrases(clause: string): {
   return { commands, kinds, forbidAll };
 }
 
+/** "Offline-only", "read-only" and "no network access", each read from its own clause. */
+interface ModeRules {
+  readonly readOnly: boolean;
+  readonly noNetwork: boolean;
+  /** Clauses that may set one of these rules; only the owner can say. */
+  readonly unclear: readonly string[];
+}
+
+/** "Without asking me first", "until I approve": the owner wants to be asked, not to be refused. */
+const ASKS_FIRST_RE =
+  /^(?:without|unless|until|before)\s+(?:first\s+)?(?:asking|checking|confirming|telling|my|approval|permission|confirmation|i|we)\b/i;
+
+/**
+ * "If the tests pass, make no changes" sets a rule for one case, and "no changes without asking me"
+ * for as long as nobody was asked, so neither can hold for the whole mission.
+ */
+function isConditional(segments: readonly GoalSegment[], index: number): boolean {
+  if (ASKS_FIRST_RE.test(segments[index + 1]?.text ?? "")) return true;
+  return segments[index]?.afterComma === true && opensCondition(segments[index - 1]?.text ?? "");
+}
+
+function readModeRules(segments: readonly GoalSegment[]): ModeRules {
+  let readOnly = false;
+  let noNetwork = false;
+  const unclearReadOnly: string[] = [];
+  const unclearNetwork: string[] = [];
+  segments.forEach(({ text }, index) => {
+    const conditional = isConditional(segments, index);
+    const settle = (reading: PhraseReading | null): PhraseReading | null =>
+      reading === "rule" && conditional ? "unclear" : reading;
+    const read = settle(readModeClause(stripAdverbialReadOnly(text), "read"));
+    if (read === "rule") readOnly = true;
+    if (read === "unclear") unclearReadOnly.push(text);
+    for (const reading of [settle(readModeClause(text, "offline")), settle(readNoNetworkClause(text))]) {
+      if (reading === "rule") noNetwork = true;
+      if (reading === "unclear") unclearNetwork.push(text);
+    }
+  });
+  // A rule stated plainly elsewhere already covers what an unclear clause might have meant.
+  return {
+    readOnly,
+    noNetwork,
+    unclear: readOnly ? [] : [...unclearReadOnly, ...(noNetwork ? [] : unclearNetwork)],
+  };
+}
+
 /**
  * Extracts explicit negative constraints / prohibitions strictly from the trusted mission goal
  * (NEVER from read file contents or untrusted tool outputs).
  */
 export function extractMissionConstraints(goal: string): MissionNegativeConstraints {
-  const detailedSegments = splitGoalSegmentsDetailed(goal);
+  // Quotes around the whole goal are only how it was passed in; inside it they mark quoted text.
+  const unquoted = stripWrappingQuotes(goal);
+  const detailedSegments = splitGoalSegmentsDetailed(/["'`]/.test(unquoted) ? goal : unquoted);
   const rawClauses: string[] = [];
   const unparsedNegativeClauses: string[] = [];
   const forbiddenWritePaths: string[] = [];
@@ -912,28 +1008,31 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   const forbiddenCommands: string[] = [];
   const forbiddenCommandKinds: string[] = [];
 
-  const noWritesGoal = isNoWritesExecutionGoal(goal);
-  const readOnlyGoal = isReadOnlyExecutionGoal(goal);
-  const noNetworkGoal = isNoNetworkExecutionGoal(goal);
-  let readOnly = readOnlyGoal || noWritesGoal;
+  const modes = readModeRules(detailedSegments);
+  let readOnly = modes.readOnly;
   let forbidAllWrites = readOnly;
   let forbidAllDeletes = readOnly;
-  let forbidAllCommands = false;
-  let forbidNetwork = noNetworkGoal;
+  let forbidAllCommands = readOnly;
+  let forbidNetwork = readOnly || modes.noNetwork;
   let preserveExistingLines = false;
 
-  if (readOnlyGoal) {
-    readOnly = true;
+  if (modes.readOnly) addUnique(rawClauses, "read-only");
+  if (modes.noNetwork) addUnique(forbiddenCommandKinds, "network");
+  for (const clause of modes.unclear) addUnique(unparsedNegativeClauses, clause);
+
+  /** Limits on a part no path names ("the public API"): asked about, unless what may change is listed. */
+  const unnamedLimits: string[] = [];
+  /** Files the work itself names, outside every prohibition. */
+  const workFiles: string[] = [];
+
+  /** Commands cannot be held to "everything but these files", so the owner is asked as well. */
+  const allowOnly = (files: readonly string[], clause: string): void => {
+    addUnique(unparsedNegativeClauses, clause);
+    if (files.length === 0) return;
     forbidAllWrites = true;
     forbidAllDeletes = true;
-    forbidAllCommands = true;
-    forbidNetwork = true;
-    addUnique(rawClauses, "read-only");
-  }
-  if (noNetworkGoal) {
-    forbidNetwork = true;
-    addUnique(forbiddenCommandKinds, "network");
-  }
+    for (const f of files) addUnique(allowedWritePaths, f);
+  };
 
   let lastMentionedFiles: string[] = [];
   let hasActiveNeg: boolean = false;
@@ -941,56 +1040,104 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   let activeNegDel: boolean = false;
   let activeNegCmd: boolean = false;
   let activeNegProtectDelete: boolean = false;
+  let activeNegHasObject: boolean = false;
+  const endActiveNeg = (): void => {
+    hasActiveNeg = false;
+    activeNegWrite = false;
+    activeNegDel = false;
+    activeNegCmd = false;
+    activeNegProtectDelete = false;
+    activeNegHasObject = false;
+  };
 
   for (let i = 0; i < detailedSegments.length; i += 1) {
     const item = detailedSegments[i];
     if (!item) continue;
-    const seg = item.text;
+    const whole = item.text;
+    // "No network access while updating a.ts": the work named after "while" is not prohibited.
+    const seg = /^(?:(?:offline|read)[\s-]+only|no\s+(?:web|network|internet))\b/i.test(whole)
+      ? (whole.split(/\s+while\s+/i)[0] ?? whole)
+      : whole;
     const isSelfNeg: boolean = isNegativeClause(seg);
+    const noChanges = readNoChangesClause(seg);
     const mentioned = isSelfNeg
       ? extractMentionedTargets(seg, true)
       : extractMentionedTargets(seg, false);
     // A brand-new `do not ...` clause resets flags inherited from a prior comma-separated negative clause.
-    const inheritsNeg: boolean = hasActiveNeg && item.commaContinuation && !isSelfNeg;
+    const inheritsNeg: boolean =
+      hasActiveNeg &&
+      item.commaContinuation &&
+      !isSelfNeg &&
+      noChanges === null &&
+      !(activeNegHasObject && opensNewWork(detailedSegments, i));
     const inheritedWrite: boolean = inheritsNeg && activeNegWrite;
     const inheritedDel: boolean = inheritsNeg && activeNegDel;
     const inheritedCmd: boolean = inheritsNeg && activeNegCmd;
     const inheritedProtectDelete: boolean = inheritsNeg && activeNegProtectDelete;
 
+    let noChangesPaths: string[] = [];
+    if (noChanges !== null && noChanges.reading !== "mention") {
+      const named = extractMentionedTargets(noChanges.object, true);
+      const scope = readWriteScope(noChanges.object);
+      if (noChanges.reading === "unclear") {
+        addUnique(unparsedNegativeClauses, whole);
+      } else if (noChanges.outside) {
+        allowOnly(named, whole);
+      } else if (named.length > 0 || (scope === "earlier_files" && lastMentionedFiles.length > 0)) {
+        noChangesPaths = named.length > 0 ? named : lastMentionedFiles;
+        for (const f of noChangesPaths) {
+          addUnique(forbiddenWritePaths, f);
+          addUnique(forbiddenDeletePaths, f);
+        }
+      } else if (scope === "unclear") {
+        addUnique(unnamedLimits, whole);
+      } else if (scope !== "outcome") {
+        const carvedOut =
+          detailedSegments[i + 1]?.contrastiveAllowance === true &&
+          extractMentionedTargets(detailedSegments[i + 1]?.text ?? "").length > 0;
+        if (isConditional(detailedSegments, i)) {
+          addUnique(unparsedNegativeClauses, whole);
+        } else {
+          forbidAllWrites = true;
+          forbidAllDeletes = true;
+          if (carvedOut) addUnique(unparsedNegativeClauses, whole);
+          else if (!NEGATIVE_LEAD_RE.test(seg)) readOnly = true;
+        }
+      }
+    }
+
     if (!isSelfNeg && !inheritsNeg) {
-      hasActiveNeg = false;
-      activeNegWrite = false;
-      activeNegDel = false;
-      activeNegCmd = false;
-      activeNegProtectDelete = false;
+      endActiveNeg();
+      if (noChangesPaths.length > 0) {
+        // "... with no changes to a.ts, b.ts or c.ts": the list goes on after the comma.
+        hasActiveNeg = true;
+        activeNegWrite = true;
+        activeNegProtectDelete = true;
+        activeNegHasObject = true;
+      }
       if (item.contrastiveAllowance && mentioned.length > 0) {
         for (const f of mentioned) addUnique(allowedWritePaths, f);
       }
       if (PRESERVE_PARTIAL_RE.test(seg)) preserveExistingLines = true;
       if (mentioned.length > 0) lastMentionedFiles = mentioned;
+      for (const f of mentioned) {
+        if (!item.contrastiveAllowance && !noChangesPaths.includes(f)) addUnique(workFiles, f);
+      }
       continue;
     }
 
     if (!inheritsNeg && isGenericCautionClause(seg)) {
-      hasActiveNeg = false;
-      activeNegWrite = false;
-      activeNegDel = false;
-      activeNegCmd = false;
-      activeNegProtectDelete = false;
+      endActiveNeg();
       continue;
     }
 
-    addUnique(rawClauses, seg);
+    addUnique(rawClauses, whole);
     const beforeState = `${forbidAllWrites}|${forbidAllDeletes}|${forbidAllCommands}|${forbidNetwork}|${forbiddenWritePaths.length}|${forbiddenDeletePaths.length}|${forbiddenCommands.length}|${forbiddenCommandKinds.length}`;
 
     // Partial-edit preservation ("without removing existing lines") must NOT ban editing the target file.
     if (!inheritsNeg && mentioned.length === 0 && PRESERVE_PARTIAL_RE.test(seg) && !ALL_FILES_QUANTIFIER_RE.test(seg)) {
       preserveExistingLines = true;
-      hasActiveNeg = false;
-      activeNegWrite = false;
-      activeNegDel = false;
-      activeNegCmd = false;
-      activeNegProtectDelete = false;
+      endActiveNeg();
       continue;
     }
 
@@ -1030,11 +1177,13 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
       continue;
     }
 
-    const segWrite = NEG_WRITE_VERB_RE.test(seg) || /^no\s+(?:edits?|writes?|changes?|modifications?)\b/i.test(seg);
-    const segDelete = NEG_DELETE_VERB_RE.test(seg) || /^no\s+(?:deletes?|deletions?)\b/i.test(seg);
-    const segProtectDelete = /\b(?:edit|editing|modify|modifying|overwrite|overwriting|touch|touching|alter|altering|replace|replacing|change|changing|update|updating|rename|renaming)\b/i.test(seg);
+    // "Changes" as a thing is settled above; what is left are the acts the clause prohibits.
+    const acts = seg.replace(WRITE_NOUNS_RE, " ");
+    const segWrite = NEG_WRITE_VERB_RE.test(acts);
+    const segDelete = NEG_DELETE_VERB_RE.test(acts) || /^no\s+(?:deletes?|deletions?)\b/i.test(seg);
+    const segProtectDelete = /\b(?:edit|editing|modify|modifying|overwrite|overwriting|touch|touching|alter|altering|replace|replacing|change|changing|update|updating|rename|renaming)\b/i.test(acts);
     const segCmd =
-      NEG_COMMAND_VERB_RE.test(seg) ||
+      NEG_COMMAND_VERB_RE.test(acts) ||
       /^no\s+(?:local\s+|shell\s+|external\s+|npm\s+)?(?:scripts?|commands?|curl|wget|blender|unity|unreal)\b/i.test(seg) ||
       /\b(?:npm\s+test|git\s+reset|npm\s+run|blender|unity|unrealbuildtool|ubt|unrealeditor(?:-cmd)?|build\.sh|curl|wget|dotnet\s+(?:build|test))\b/i.test(seg);
 
@@ -1043,10 +1192,23 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     const negCmd: boolean = segCmd || inheritedCmd;
     const protectDelete: boolean = segProtectDelete || inheritedProtectDelete;
     hasActiveNeg = true;
-    activeNegWrite = negWrite;
+    activeNegWrite = negWrite || noChangesPaths.length > 0;
     activeNegDel = negDelete;
     activeNegCmd = negCmd;
-    activeNegProtectDelete = protectDelete;
+    activeNegProtectDelete = protectDelete || noChangesPaths.length > 0;
+
+    const prohibited = acts.replace(NEGATIVE_LEAD_RE, "").trim();
+    const object = prohibited.replace(PROHIBITED_VERBS_RE, "");
+    // "Do not let the script edit files": what is prohibited is not the edit itself.
+    const buried = object === prohibited && object !== "";
+    activeNegHasObject = object !== "";
+    const scope: WriteScope = !buried ? readWriteScope(object) : ALL_FILES_QUANTIFIER_RE.test(acts) ? "all" : "unclear";
+
+    if (segWrite && namesTheException(object)) {
+      allowOnly(extractMentionedTargets(object, true), whole);
+      endActiveNeg();
+      continue;
+    }
 
     let targetFiles = mentioned;
     if (targetFiles.length === 0) {
@@ -1060,20 +1222,42 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
         }
       }
     }
-    if (targetFiles.length === 0 && PRONOUN_FILE_REF_RE.test(seg) && lastMentionedFiles.length > 0) {
+    // "Do not change it" is about the file; "do not change its behaviour" is not.
+    if (
+      targetFiles.length === 0 &&
+      PRONOUN_FILE_REF_RE.test(seg) &&
+      lastMentionedFiles.length > 0 &&
+      (!segWrite || buried || scope === "all" || scope === "earlier_files")
+    ) {
       targetFiles = lastMentionedFiles;
     }
 
+    // A limit on an outcome ("without changing behaviour") is for the work to meet, not for a gate.
+    let settledWithoutBan = noChanges !== null;
     if (negWrite) {
+      const writesOnly = !negCmd && !negDelete && !NEG_NETWORK_RE.test(seg);
       if (targetFiles.length > 0) {
         for (const f of targetFiles) {
           addUnique(forbiddenWritePaths, f);
           if (protectDelete) addUnique(forbiddenDeletePaths, f);
         }
-      } else if (ALL_FILES_QUANTIFIER_RE.test(seg) || /^no\s+(?:edits?|writes?|changes?|modifications?)\b/i.test(seg)) {
-        forbidAllWrites = true;
-      } else if (!negCmd && !negDelete && !NEG_NETWORK_RE.test(seg)) {
-        forbidAllWrites = true;
+      } else if (!segWrite) {
+        // Carried over a comma: another item ("..., the lockfile") or the next instruction.
+        if (opensInstruction(seg)) endActiveNeg();
+        else if (writesOnly) addUnique(unnamedLimits, whole);
+      } else if (scope === "outcome") {
+        settledWithoutBan = true;
+      } else if (scope === "unclear") {
+        if (writesOnly || !buried) addUnique(unnamedLimits, whole);
+      } else if (!object && listGoesOn(detailedSegments[i + 1])) {
+        // "Do not edit, rename or delete the tests": the object comes with the last verb.
+        settledWithoutBan = true;
+      } else if (ALL_FILES_QUANTIFIER_RE.test(seg) || writesOnly) {
+        if (isConditional(detailedSegments, i)) addUnique(unparsedNegativeClauses, whole);
+        else {
+          forbidAllWrites = true;
+          if (segProtectDelete) forbidAllDeletes = true;
+        }
       }
     }
     if (negDelete) {
@@ -1097,11 +1281,24 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     if (
       isSelfNeg &&
       afterState === beforeState &&
+      !settledWithoutBan &&
+      !unnamedLimits.includes(whole) &&
       !/^read[\s-]+only\b/i.test(seg) &&
       !/^offline[\s-]+only\b/i.test(seg) &&
       !OFFLINE_OR_NO_NETWORK_GOAL_RE.test(seg)
     ) {
       addUnique(unparsedNegativeClauses, seg);
+    }
+  }
+
+  if (unnamedLimits.length > 0) {
+    // "Don't change the API, but edit server.ts" names what may change, so the rest may not.
+    if (allowedWritePaths.length > 0) {
+      forbidAllWrites = true;
+      for (const f of workFiles) addUnique(allowedWritePaths, f);
+    }
+    if (allowedWritePaths.length === 0 || workFiles.length > 0) {
+      for (const clause of unnamedLimits) addUnique(unparsedNegativeClauses, clause);
     }
   }
 
@@ -1120,6 +1317,27 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     rawClauses,
     unparsedNegativeClauses,
   };
+}
+
+/**
+ * "Don't touch a.ts, fix b.ts": the second clause is work to do. In "do not edit a.ts, move b.ts, or
+ * delete c.ts" it is one more prohibited act, which the closing "or" tells.
+ */
+function opensNewWork(segments: readonly GoalSegment[], index: number): boolean {
+  const text = segments[index]?.text ?? "";
+  if (/\b(?:or|nor)\b/i.test(text) || !/\s/.test(text) || !opensInstruction(text)) return false;
+  for (let j = index + 1; segments[j]?.commaContinuation; j += 1) {
+    if (/^(?:or|nor)\b/i.test(segments[j]?.text ?? "")) return false;
+  }
+  return true;
+}
+
+/** The next clause carries on a list of prohibited acts: "..., rename or delete the tests". */
+function listGoesOn(next: GoalSegment | undefined): boolean {
+  if (!next?.commaContinuation) return false;
+  const text = next.text.replace(/^(?:or|nor|and)\s+/i, "");
+  const object = text.replace(PROHIBITED_VERBS_RE, "");
+  return object !== text && object.length > 0;
 }
 
 export function hasAnyNegativeConstraint(constraints: MissionNegativeConstraints): boolean {
@@ -1238,23 +1456,6 @@ function isNetworkInvokingScriptCommand(normSubCmd: string): boolean {
   return false;
 }
 
-const PM_VALUE_FLAGS = new Set([
-  "--prefix",
-  "--dir",
-  "--cwd",
-  "--workspace",
-  "--filter",
-  "--registry",
-  "--cache",
-  "--userconfig",
-  "--loglevel",
-  "--omit",
-  "--include",
-  "--tag",
-  "--otp",
-  "-C",
-]);
-
 function hasPackageManagerPositionalArgs(normSubCmd: string): boolean {
   const tokens = normSubCmd.split(" ").filter(Boolean);
   let i = 2; // skip `<pm> <subcommand>`
@@ -1262,8 +1463,7 @@ function hasPackageManagerPositionalArgs(normSubCmd: string): boolean {
     const tok = tokens[i] ?? "";
     if (tok === "--") return i + 1 < tokens.length;
     if (tok.startsWith("-")) {
-      const takesArg = !tok.includes("=") && PM_VALUE_FLAGS.has(tok);
-      i += takesArg ? 2 : 1;
+      i += packageManagerFlagTakesValue(tokens[0] ?? "", tok) ? 2 : 1;
       continue;
     }
     return true;
@@ -1300,7 +1500,12 @@ function implicitPathsMutatedByPackageManager(normSubCmd: string): string[] {
     return [];
   }
   if (/^yarn\s+version\b/.test(normSubCmd)) {
-    if (hasPackageManagerPositionalArgs(normSubCmd) || /\s--new-version\b/.test(normSubCmd)) {
+    // `yarn version check` only looks; `yarn version --patch` and `yarn version patch` both write.
+    if (/^yarn\s+version\s+check\b/.test(normSubCmd)) return [];
+    if (
+      hasPackageManagerPositionalArgs(normSubCmd) ||
+      /\s--(?:new-version|major|minor|patch|premajor|preminor|prepatch|prerelease)\b/.test(normSubCmd)
+    ) {
       return ["package.json", "yarn.lock"];
     }
     return [];

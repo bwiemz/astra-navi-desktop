@@ -482,8 +482,10 @@ describe("Wave 2 hardening: exclusions, erasure hidden notes & busy journal, Hyp
       ).allowed,
     ).toBe(false);
 
-    // 2. `npm install -w lodash` and `npm version patch` blocked under "Do not edit package.json".
-    expect(checkCommandAgainstConstraints("npm install -w lodash", noEditPkg).allowed).toBe(false);
+    // 2. `-w` names a workspace to npm and the workspace root to pnpm, so only pnpm adds `lodash`
+    //    here; `npm version patch` writes package.json, and plain `npm version` prints.
+    expect(checkCommandAgainstConstraints("npm install -w lodash", noEditPkg).allowed).toBe(true);
+    expect(checkCommandAgainstConstraints("pnpm add -w lodash", noEditPkg).allowed).toBe(false);
     expect(checkCommandAgainstConstraints("npm version patch", noEditPkg).allowed).toBe(false);
     expect(checkCommandAgainstConstraints("npm version", noEditPkg).allowed).toBe(true);
 
