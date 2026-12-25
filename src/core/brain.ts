@@ -274,7 +274,7 @@ import {
   type TurnTaintProvenance,
   type UntracedRun,
 } from "./brain/brainTypes.ts";
-import { startOfNextMessage } from "./brain/turnTools.ts";
+import { startOfNextMessage, toolsOfNextMessage } from "./brain/turnTools.ts";
 import type { VHarnessTurnHandle } from "./vharnessKernel.ts";
 import {
   buildTurnEvidenceTextHelper,
@@ -1761,6 +1761,7 @@ export class Brain implements BrainTurnRuntime {
         this.getHistoryDocument().hasTransientReadFailure() ? waitForBrainPendingSave(this) : Promise.resolve(),
       getHistoryMutationVersion: () => getBrainHistoryMutationVersion(this),
       saveHistory: () => this.saveHistory(),
+      toolsOfNext: () => toolsOfNextMessage(this),
     });
   }
 

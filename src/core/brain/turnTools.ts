@@ -4,7 +4,7 @@ import {
   DEFERRED_TOOL_ACTIVATION_THRESHOLD,
   DEFERRED_TOOL_AUTO_THRESHOLD,
 } from "../deferredToolCatalog.ts";
-import type { ToolLoopGuard } from "../grammarGuard.ts";
+import { hardenFunctionsForGrammar, type ToolLoopGuard } from "../grammarGuard.ts";
 import type { Slot0PrewarmSpec } from "../llamaServerBackend.ts";
 import { createMcpTools } from "../mcpTools.ts";
 import type { ProvenanceClass } from "../memory.ts";
@@ -126,17 +126,12 @@ export async function toolsForTurn(
 }
 
 /**
- * What his next message goes on from, for the server to read before he has sent it. It changes
- * nothing of hers: the tools are chosen as for a message that asks for none in particular.
+ * The tools of a message that has not come yet and is taken to ask for none in particular.
+ * Choosing them changes nothing of hers.
  */
-export async function startOfNextMessage(brain: BrainTurnRuntime): Promise<Slot0PrewarmSpec | null> {
-  const { engine, config, maxToolSteps } = brain.deps;
-  const locality =
-    engine.effectiveLocality?.(brain.activeTaskId) ?? engine.inferenceLocality?.();
-  if (config.value.handsOff || locality?.leavesMachine) return null;
-  await brain.loadSavedConversationOnce();
-  const open = brain.instructionsDirty ? null : engine.startOfNext?.();
-  if (open) return open;
+async function toolsAhead(
+  brain: BrainTurnRuntime,
+): Promise<{ selected: ChatSessionModelFunctions; ahead: FittingToolsState }> {
   const ahead: FittingToolsState = {
     offeredFewer: false,
     pickedOut: [],
@@ -145,15 +140,38 @@ export async function startOfNextMessage(brain: BrainTurnRuntime): Promise<Slot0
     router: brain.router,
   };
   const { selected } = await toolsForTurn(brain, {
-    host: brain.toolHost(resolveMaxToolSteps(maxToolSteps)),
+    host: brain.toolHost(resolveMaxToolSteps(brain.deps.maxToolSteps)),
     message: { text: "", spoken: false, event: false },
     taskId: "default",
     signal: new AbortController().signal,
     dataKinds: new Set(),
     provenance: new Set(),
     clipboardCheck: () => null,
+    offeredToSave: brain.saveOfferPending,
     ahead,
   });
+  return { selected, ahead };
+}
+
+/** As a session is given them for his next message, to read ahead of it. */
+export async function toolsOfNextMessage(
+  brain: BrainTurnRuntime,
+): Promise<ChatSessionModelFunctions> {
+  return hardenFunctionsForGrammar((await toolsAhead(brain)).selected);
+}
+
+/** What his next message goes on from, for the server to read before he has sent it. */
+export async function startOfNextMessage(brain: BrainTurnRuntime): Promise<Slot0PrewarmSpec | null> {
+  const { engine, config } = brain.deps;
+  const locality =
+    engine.effectiveLocality?.(brain.activeTaskId) ?? engine.inferenceLocality?.();
+  if (config.value.handsOff || locality?.leavesMachine) return null;
+  await brain.loadSavedConversationOnce();
+  const { selected, ahead } = await toolsAhead(brain);
+  const open = brain.instructionsDirty
+    ? null
+    : engine.startOfNext?.(hardenFunctionsForGrammar(selected));
+  if (open) return open;
   const thinking = routeTestTimeCompute({
     text: "",
     offeredToolNames: ahead.pickedFor ? [] : Object.keys(selected),

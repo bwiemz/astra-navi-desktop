@@ -213,10 +213,14 @@ export interface ChatSessionLike {
   /**
    * Has the model read the conversation as it now stands, so that his next message finds it
    * read. Only while nothing else runs, and only on this machine. False when it was not done.
+   * `toolsOfNext` gives the tools that message will be offered; without it, those of the last.
    */
-  readAhead?(signal?: AbortSignal): Promise<boolean>;
+  readAhead?(
+    signal?: AbortSignal,
+    toolsOfNext?: () => Promise<ChatSessionModelFunctions>,
+  ): Promise<boolean>;
   /** What his next message goes on from here; null before the first, which the brain knows. */
-  startOfNext?(): Slot0PrewarmSpec | null;
+  startOfNext?(toolsOfNext?: ChatSessionModelFunctions): Slot0PrewarmSpec | null;
   /** Whether the prompt of this model begins with how much it is to think, so that a change of it changes all. */
   thinkingLeadsPrompt?(): boolean;
   decide(

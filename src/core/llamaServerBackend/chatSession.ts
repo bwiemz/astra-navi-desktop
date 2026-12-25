@@ -198,22 +198,25 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     };
   }
 
-  startOfNext(): Slot0PrewarmSpec | null {
+  startOfNext(toolsOfNext?: ChatSessionPromptOptions["functions"]): Slot0PrewarmSpec | null {
     const last = this.lastTurn;
     if (!last || this.history.length === 0) return null;
-    const nameMap = toolNamesOf(last.toolNames, this.history);
+    const toolNames = toolsOfNext ? Object.keys(toolsOfNext) : last.toolNames;
+    const nameMap = toolNamesOf(toolNames, this.history);
     // What is put in place of his message is left out again: only what stands before it counts.
-    const { messages } = this.kvPrefixStabilizer.preview({
+    const { messages, tools } = this.kvPrefixStabilizer.preview({
       messages: [
         ...historyToWireMessages(this.systemPrompt, this.history, nameMap),
         { role: "user", content: "." },
       ],
-      tools: [],
-      allowTools: false,
+      tools: convertFunctionsToOpenAiTools(toolsOfNext, nameMap),
+      allowTools: toolsOfNext !== undefined,
+      // As a message of his is sent: a tool once offered stays.
+      monotonicAppendOnly: true,
     });
     return {
       systemPrompt: systemTextOf(messages),
-      tools: last.tools,
+      tools: toolsOfNext ? tools : last.tools,
       modelId: this.modelId,
       history: messages.slice(systemTextOf(messages) ? 1 : 0, -1),
       options: last.options,
@@ -226,9 +229,13 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
     return isEffortInSystemPrefixModel(`${status?.modelId ?? this.modelId} ${status?.modelPath ?? ""}`);
   }
 
-  async readAhead(signal?: AbortSignal): Promise<boolean> {
-    const start = this.startOfNext();
-    return start !== null && ((await this.backend.readAhead?.(start, signal)) ?? false);
+  async readAhead(
+    signal?: AbortSignal,
+    toolsOfNext?: () => Promise<NonNullable<ChatSessionPromptOptions["functions"]>>,
+  ): Promise<boolean> {
+    if (!this.lastTurn || !this.backend.readAhead) return false;
+    const start = this.startOfNext(await toolsOfNext?.());
+    return start !== null && (await this.backend.readAhead(start, signal));
   }
 
   async prompt(text: string, options: ManagedLlamaSessionPromptOptions = {}): Promise<string> {

@@ -399,9 +399,9 @@ export function gateSessionSteps(
     dispose: () => session.dispose(),
     ...(session.meter ? { meter: () => session.meter?.() ?? null } : {}),
     ...(session.readAhead
-      ? { readAhead: async (signal) => (await session.readAhead?.(signal)) ?? false }
+      ? { readAhead: async (signal, tools) => (await session.readAhead?.(signal, tools)) ?? false }
       : {}),
-    ...(session.startOfNext ? { startOfNext: () => session.startOfNext?.() ?? null } : {}),
+    ...(session.startOfNext ? { startOfNext: (tools) => session.startOfNext?.(tools) ?? null } : {}),
     ...(session.thinkingLeadsPrompt
       ? { thinkingLeadsPrompt: () => session.thinkingLeadsPrompt?.() ?? false }
       : {}),

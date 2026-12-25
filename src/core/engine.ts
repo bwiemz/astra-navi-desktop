@@ -1517,13 +1517,17 @@ export class LocalEngine {
   }
 
   /** See `ChatSessionLike.readAhead`. */
-  async readAhead(signal?: AbortSignal): Promise<boolean> {
-    return (await this.servedSession()?.readAhead?.(signal)) ?? false;
+  async readAhead(
+    ...asked: Parameters<NonNullable<ChatSessionLike["readAhead"]>>
+  ): Promise<boolean> {
+    return (await this.servedSession()?.readAhead?.(...asked)) ?? false;
   }
 
   /** See `ChatSessionLike.startOfNext`. */
-  startOfNext(): ReturnType<NonNullable<ChatSessionLike["startOfNext"]>> {
-    return this.servedSession()?.startOfNext?.() ?? null;
+  startOfNext(
+    toolsOfNext?: ChatSessionModelFunctions,
+  ): ReturnType<NonNullable<ChatSessionLike["startOfNext"]>> {
+    return this.servedSession()?.startOfNext?.(toolsOfNext) ?? null;
   }
 
   /** How many tokens a text comes to for the model in memory, or null when there is none. */
