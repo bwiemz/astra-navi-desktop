@@ -185,6 +185,7 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   var voiceReplyRate = 16000;
   var voicePlaybackNextAt = 0;
   var voicePlaybackSources = [];
+  var voiceReplyDropped = false; // he does not want to hear the rest of this one
 
   function piece(tag, name, text) {
     var made = document.createElement(tag);
@@ -252,8 +253,8 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
     var words = lost ? "" :
       voiceRecording ? "Listening" :
       waitingForUser() ? "Waiting for you" :
-      activity.dataset.kind ? activity.dataset.words || "" :
-      voiceSpeaking ? "Speaking" : "";
+      voiceSpeaking ? "Speaking" :
+      activity.dataset.kind ? activity.dataset.words || "" : "";
     if (activity.textContent !== words) {
       activity.textContent = words;
       if (words) tell("Astra: " + words);
@@ -262,8 +263,8 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
     mark.dataset.state = lost ? "away" :
       voiceRecording ? "listening" :
       waitingForUser() ? "here" :
-      activity.dataset.kind ? "thinking" :
-      voiceSpeaking ? "speaking" : "here";
+      voiceSpeaking ? "speaking" :
+      activity.dataset.kind ? "thinking" : "here";
     body.dataset.mood = voiceRecording ? "listening" : avatarState.mood;
     syncHer();
   }

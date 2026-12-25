@@ -489,6 +489,10 @@ function fakeMicrophone(): {
   };
   /** How many times the microphone was let go. */
   stoppedTracks(): number;
+  /** Every piece of her voice given to the loudspeaker: at what rate, and whether it was cut off. */
+  sounds: { rate: number; stopped: boolean; end(): void }[];
+  /** How many audio contexts are open. */
+  openContexts(): number;
 } {
   const loadedModules: string[] = [];
   const wsSent: unknown[] = [];
@@ -499,8 +503,13 @@ function fakeMicrophone(): {
     postMessage: (msg) => void workletPosted.push(msg),
   };
   let stopped = 0;
+  let contexts = 0;
+  const sounds: ReturnType<typeof fakeMicrophone>["sounds"] = [];
 
   class FakeAudioContext {
+    constructor() {
+      contexts += 1;
+    }
     sampleRate = 48_000;
     currentTime = 0;
     destination = {};
@@ -513,21 +522,31 @@ function fakeMicrophone(): {
     createMediaStreamSource() {
       return { connect: () => undefined, disconnect: () => undefined };
     }
-    createBuffer(_channels: number, length: number) {
+    createBuffer(_channels: number, length: number, rate: number) {
       const ch = new Float32Array(length);
-      return { duration: 0.02, getChannelData: () => ch };
+      return { duration: length / rate, rate, getChannelData: () => ch };
     }
     createBufferSource() {
-      return {
-        buffer: null,
+      const source = {
+        buffer: null as { rate: number } | null,
         onended: null as (() => void) | null,
         connect: () => undefined,
         disconnect: () => undefined,
-        start: () => undefined,
-        stop: () => undefined,
+        start: () => {
+          const sound = {
+            rate: source.buffer?.rate ?? 0,
+            stopped: false,
+            end: () => source.onended?.(),
+          };
+          source.stop = () => void (sound.stopped = true);
+          sounds.push(sound);
+        },
+        stop: (): void => undefined,
       };
+      return source;
     }
     close() {
+      contexts -= 1;
       return Promise.resolve();
     }
   }
@@ -583,6 +602,8 @@ function fakeMicrophone(): {
     workletPosted,
     workletPort,
     stoppedTracks: () => stopped,
+    sounds,
+    openContexts: () => contexts,
   };
 }
 
@@ -4400,6 +4421,107 @@ describe("talking to her from the page", () => {
     expect(mic.wsInstances[0]?.readyState).toBe(3);
     // Nothing asks her to answer what was heard.
     expect(kinds(mic)).toEqual(["start"]);
+  });
+
+  /** He has said something, and the PC has begun to answer aloud. */
+  const answering = async (): Promise<{
+    page: Page;
+    mic: ReturnType<typeof fakeMicrophone>;
+    tell(message: Record<string, unknown>): void;
+    speak(pieces?: number): void;
+    speaks(): boolean;
+  }> => {
+    const { page, mic } = await inBrowser();
+    const tell = (message: Record<string, unknown>): void =>
+      mic.wsInstances[0]?.emit("message", { data: JSON.stringify(message) });
+    const speak = (pieces = 1): void => {
+      for (let i = 0; i < pieces; i += 1) {
+        const frame = new Uint8Array(2 + 960);
+        frame.set([0x02, i]);
+        mic.wsInstances[0]?.emit("message", { data: frame.buffer });
+      }
+    };
+    tell({ type: "started", replyCodec: "pcm16", replySampleRate: 24_000 });
+    page.byId("voice-send").click();
+    await settle();
+    speak(3);
+    return { page, mic, tell, speak, speaks: () => !page.byId("voice-interrupt").hidden };
+  };
+
+  it("plays her voice as what the PC says it is, and lets go of the loudspeaker after it", async () => {
+    const { page, mic, tell, speaks } = await answering();
+    expect(JSON.parse(String(mic.wsSent[0]))).toMatchObject({
+      replyCodec: "pcm16",
+      replySampleRate: 24_000,
+    });
+    expect(mic.sounds.map((sound) => sound.rate)).toEqual([24_000, 24_000, 24_000]);
+    expect([speaks(), page.byId("activity").textContent, mic.openContexts()]).toEqual([
+      true,
+      "Speaking",
+      1,
+    ]);
+    // All of it has arrived, but not all of it is heard.
+    tell({ type: "reply-end", reply: "Ten minutes." });
+    mic.sounds[0]?.end();
+    mic.sounds[1]?.end();
+    expect([speaks(), mic.openContexts()]).toEqual([true, 1]);
+    mic.sounds[2]?.end();
+    expect([speaks(), mic.openContexts()]).toEqual([false, 0]);
+    expect(mic.sounds.some((sound) => sound.stopped)).toBe(false);
+    expect(kinds(mic)).toEqual(["start", "end"]);
+  });
+
+  it("stops her voice when the page is left, and does not take it up again", async () => {
+    const { page, mic, speak, speaks } = await answering();
+    page.setHidden(true);
+    expect(mic.sounds.every((sound) => sound.stopped)).toBe(true);
+    expect([speaks(), mic.openContexts()]).toEqual([false, 0]);
+    // The PC makes no more of it, and nothing was being said by him that could be lost.
+    expect(kinds(mic)).toEqual(["start", "end", "interrupt"]);
+    expect(lines(page)).toEqual([]);
+    page.setHidden(false);
+    speak(2);
+    expect(mic.sounds).toHaveLength(3);
+    expect(speaks()).toBe(false);
+  });
+
+  it("says nothing aloud to a page that was left before she answered", async () => {
+    const { page, mic, tell, speak, speaks } = await answering();
+    for (const sound of mic.sounds) sound.end();
+    page.byId("voice-hold").click();
+    await settle();
+    tell({ type: "started", replyCodec: "pcm16", replySampleRate: 24_000 });
+    page.byId("voice-send").click();
+    await settle();
+    page.setHidden(true);
+    // What he said is still hers to answer: only the sound of it is not wanted.
+    expect(kinds(mic).slice(2)).toEqual(["start", "end"]);
+    speak(4);
+    expect(kinds(mic).slice(2)).toEqual(["start", "end", "interrupt"]);
+    page.setHidden(false);
+    speak(2);
+    expect([mic.sounds.length, speaks(), mic.openContexts()]).toEqual([3, false, 0]);
+  });
+
+  it("drops what is on its way of a reply he talks into, and plays the next one", async () => {
+    const { page, mic, tell, speak, speaks } = await answering();
+    page.byId("voice-interrupt").click();
+    speak(2);
+    expect([mic.sounds.length, speaks()]).toEqual([3, false]);
+    page.byId("voice-hold").click();
+    await settle();
+    speak(1);
+    tell({ type: "interrupted" });
+    expect(mic.sounds).toHaveLength(3);
+    tell({ type: "started", replyCodec: "pcm16", replySampleRate: 16_000 });
+    page.byId("voice-send").click();
+    await settle();
+    speak(2);
+    expect(mic.sounds.slice(3).map((sound) => [sound.rate, sound.stopped])).toEqual([
+      [16_000, false],
+      [16_000, false],
+    ]);
+    expect(speaks()).toBe(true);
   });
 
   it("ends in one plain sentence when the PC says that the minute is full", async () => {
