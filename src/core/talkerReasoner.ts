@@ -33,6 +33,7 @@ import {
   MAX_TURN_LEDGERS,
   classifyAudioTaintRestrictedAction,
   containsAffirmativeActionClaim,
+  containsUnseenChange,
   findBannedModel,
   hashDelegatedToolInput,
 } from "./talkerReasoner/helpers.ts";
@@ -1155,7 +1156,10 @@ export class TalkerReasonerOrchestrator {
    */
   verifySpokenReply(turnId: string, candidateReply: string): OutcomeSpeechHonestyResult {
     const ledger = this.turnLedgers.get(turnId) ?? new OutcomeLedger();
-    if (ledger.isEmpty() && containsAffirmativeActionClaim(candidateReply)) {
+    if (
+      ledger.isEmpty() &&
+      (containsAffirmativeActionClaim(candidateReply) || containsUnseenChange(candidateReply))
+    ) {
       const guardedReply =
         "I haven't executed or verified that action yet — no tool receipt is recorded in this turn.";
       return {

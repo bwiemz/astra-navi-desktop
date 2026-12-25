@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { REJECTED_OMNI_AUDIO_MODELS } from "../omniAudioInput.ts";
-import { DEVICE_ACTION_CLAIM_RE } from "../runtimeTruth/deviceActionWords.ts";
+import { DEVICE_ACTION_CLAIM_RE, DEVICE_NEWS_RE } from "../runtimeTruth/deviceActionWords.ts";
 
 export const MAX_CONSUMED_TOKEN_IDS = 1_024;
 export const MAX_TURN_LEDGERS = 32;
@@ -104,6 +104,15 @@ const UNVERIFIED_ACTION_CLAIM_RE = new RegExp(
 
 /** Returns true when `text` makes an affirmative (non-negated, non-question) action-completion claim. */
 export function containsAffirmativeActionClaim(text: string): boolean {
+  return affirms(text, UNVERIFIED_ACTION_CLAIM_RE);
+}
+
+/** The same for a turn in which nothing ran: then she cannot have seen that "Wi-Fi is now off" either. */
+export function containsUnseenChange(text: string): boolean {
+  return affirms(text, DEVICE_NEWS_RE);
+}
+
+function affirms(text: string, claimRe: RegExp): boolean {
   const clean = text.trim();
   if (!clean) return false;
   const clauses = clean.split(/(?<=[.!?\n;])\s+|\s+—\s+/);
@@ -111,7 +120,7 @@ export function containsAffirmativeActionClaim(text: string): boolean {
     const c = clause.trim();
     if (!c) continue;
     if (NEGATED_OR_CONDITIONAL_CLAIM_RE.test(c)) continue;
-    if (UNVERIFIED_ACTION_CLAIM_RE.test(c)) return true;
+    if (claimRe.test(c)) return true;
   }
-  return !NEGATED_OR_CONDITIONAL_CLAIM_RE.test(clean) && UNVERIFIED_ACTION_CLAIM_RE.test(clean);
+  return !NEGATED_OR_CONDITIONAL_CLAIM_RE.test(clean) && claimRe.test(clean);
 }
