@@ -1743,6 +1743,13 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
   list-style: none;
 }
 
+.permission-reasons[data-tone="care"] {
+  padding: 8px 12px;
+  border-radius: var(--r-m);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
 .permission-exact,
 .permission-words {
   margin-top: 12px;

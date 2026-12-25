@@ -93,6 +93,7 @@ async function factsOf(
     detail: String(summary.detail),
     diff: summary.diff ?? null,
     sensitive: verdict.sensitive,
+    ruleSays: verdict.reason,
     toolName,
     reasons: [
       preview.irreversible && preview.blastRadius === "system_wide" ? WHOLE_SYSTEM : null,
@@ -100,7 +101,7 @@ async function factsOf(
       // The new text of a file stands whole on the card, so only its size is said here.
       noteIsHers ? null : toolName === TOOLS.writeFile ? note?.replace(/ It starts:\n[^]*$/, "") : note,
       // The card says it by itself of everything private.
-      verdict.sensitive && verdict.reason === SENSITIVE_REASON ? null : verdict.reason,
+      verdict.reason.replace(SENSITIVE_REASON, ""),
     ],
   };
   const policy = host.policy();

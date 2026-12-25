@@ -19,6 +19,7 @@ import {
   isBroadPath,
   isPrivatePath,
   isSensitivePath,
+  SENSITIVE_REASON,
   type ActionPreview,
 } from "./riskRules.ts";
 import { analyzeCommandSnapshotTargets } from "./shellSnapshotTargets.ts";
@@ -75,7 +76,10 @@ export interface QuestionAbout {
   /** The question the app itself puts when nothing better is certain. */
   title: string;
   herWords?: string | null;
+  /** The rules ask with care, for whatever reason: only the PC may answer. */
   sensitive?: boolean;
+  /** Why the rules ask. Only this tells a place with passwords or keys from the other reasons. */
+  ruleSays?: string;
   pcOnly?: boolean;
   pcOnlyReason?: string | null;
 }
@@ -137,8 +141,8 @@ function standing(about: QuestionAbout): {
   pcOnlyReason: string | null;
   privateData: boolean;
 } {
-  const privateData = about.sensitive === true;
-  const pcOnly = privateData || about.pcOnly === true;
+  const privateData = about.ruleSays?.includes(SENSITIVE_REASON) === true;
+  const pcOnly = privateData || about.sensitive === true || about.pcOnly === true;
   return {
     pcOnly,
     pcOnlyReason: !pcOnly
@@ -509,10 +513,12 @@ export interface ToolQuestion {
   /** What changes in a file, when that was worked out. */
   diff?: string | null;
   sensitive: boolean;
+  /** Why the rules ask. */
+  ruleSays?: string;
   preview: ActionPreview;
   /** Her own reason, where the call has it elsewhere than a command does. */
   herWords?: string | null;
-  /** What the app's rules said. */
+  /** What the app itself said, on top of what the facts say. */
   reasons?: readonly (string | null | undefined)[];
 }
 
@@ -558,6 +564,7 @@ export async function toolQuestionFacts(
         title: question.title,
         herWords: field(input, toolName === TOOLS.startMission ? "title" : "why"),
         sensitive: question.sensitive,
+        ...(question.ruleSays === undefined ? {} : { ruleSays: question.ruleSays }),
         pcOnly: true,
         pcOnlyReason: QUESTION_WORDS.chatAtPc,
       },
@@ -625,6 +632,7 @@ export async function toolQuestionFacts(
     ...standing({
       title: question.title,
       sensitive: question.sensitive,
+      ...(question.ruleSays === undefined ? {} : { ruleSays: question.ruleSays }),
       pcOnly: true,
       pcOnlyReason: QUESTION_WORDS.chatAtPc,
     }),
@@ -811,6 +819,8 @@ export function requestFacts(request: {
   detail: string;
   note?: string | null;
   sensitive: boolean;
+  /** Why the rules ask. */
+  ruleSays?: string;
   toolName?: string;
   diff?: string | null;
   actionPreview?: ActionPreview;
@@ -838,7 +848,13 @@ export function requestFacts(request: {
       text === ""
         ? { kind: "none", label: QUESTION_WORDS.exactChange, text: "" }
         : { kind: "change", label: QUESTION_WORDS.exactChange, text },
-    ...standing({ title, sensitive, pcOnly: true, pcOnlyReason: QUESTION_WORDS.chatAtPc }),
+    ...standing({
+      title,
+      sensitive,
+      ...(request.ruleSays === undefined ? {} : { ruleSays: request.ruleSays }),
+      pcOnly: true,
+      pcOnlyReason: QUESTION_WORDS.chatAtPc,
+    }),
     warnings: textWarnings(parts),
     reasons: reasonLines(request.reasons ?? []),
   };
@@ -853,6 +869,8 @@ export function cardFacts(card: {
   command: string;
   elsewhere?: string;
   sensitive?: boolean;
+  /** Why the rules ask. */
+  reason?: string;
   pcOnly?: boolean;
 }): QuestionFacts {
   const hosts = hostsIn(card.command);
@@ -868,6 +886,7 @@ export function cardFacts(card: {
     ...standing({
       title: card.title,
       ...(card.sensitive === undefined ? {} : { sensitive: card.sensitive }),
+      ...(card.reason === undefined ? {} : { ruleSays: card.reason }),
       ...(card.pcOnly === undefined ? {} : { pcOnly: card.pcOnly }),
     }),
     warnings: [

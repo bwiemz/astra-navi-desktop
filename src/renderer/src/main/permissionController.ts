@@ -343,12 +343,15 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       permissionFacts?.replaceChildren(
         ...questionFactRows(facts).map((row) => factElement(row, facts)),
       );
-      fillList(permissionWarnings, [
+      const warnings = [
         ...(facts.privateData ? [QUESTION_WORDS.privateAtPc] : []),
         ...facts.warnings,
-      ]);
+      ];
+      fillList(permissionWarnings, warnings);
       const reasons = facts.reasons ?? [];
       fillList(permissionReasons, reasons);
+      // The rules ask about these with care: what they said is no side note then.
+      if (permissionReasons) permissionReasons.dataset["tone"] = request.sensitive ? "care" : "plain";
       permissionRisk.dataset["risk"] = risk;
       permissionRisk.textContent = RISK_LABELS[risk];
 
@@ -410,8 +413,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       } else if (permissionTrustOnce) {
         permissionTrustOnce.hidden = true;
       }
-      permissionCard.classList.toggle("is-sensitive", request.sensitive);
-      permissionFlag.hidden = !request.sensitive;
+      permissionFlag.hidden = !facts.privateData;
       permissionSession.hidden = !request.canRemember;
       const [firstLine = "", ...rest] = facts.exact.text.split("\n");
       const more =
@@ -419,6 +421,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       const asking = [
         `${QUESTION_WORDS.heading}. ${facts.title}`,
         ...questionFactRows(facts).map((row) => `${row.label.replace(/\?$/, "")}: ${row.text}`),
+        ...warnings,
         ...reasons,
         ...(firstLine === "" ? [] : [`${facts.exact.label}: ${firstLine.slice(0, 300)}${more}`]),
         "Answer with the buttons in her window, or press Escape for no.",

@@ -125,6 +125,7 @@ export function annotateApprovalCard(
       title: card.title,
       command: card.command,
       ...(card.sensitive === undefined ? {} : { sensitive: card.sensitive }),
+      reason: card.reason,
       ...(isThisPc(card.where) ? {} : { elsewhere: card.where }),
     });
   return {

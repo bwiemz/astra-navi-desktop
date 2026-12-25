@@ -848,7 +848,8 @@ export function questionFactsOf(request: PermissionRequest): QuestionFacts {
     },
     pcOnly: true,
     pcOnlyReason: null,
-    privateData: request.sensitive,
+    // `note` says why it is asked; `sensitive` alone does not tell a private place from a risky one.
+    privateData: false,
     warnings: [],
   };
 }

@@ -235,6 +235,35 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     );
   });
 
+  it("speaks of passwords only for a private place, and says the rules' own reason loudly", async () => {
+    const companion = await open();
+    const PRIVATE = "It touches a place where passwords or keys are kept.";
+    const base = question("q1");
+    const known = base.facts as NonNullable<typeof base.facts>;
+    const reason = "This changes git's settings. Allow it only if you asked for it.";
+    await ask(companion, {
+      ...base,
+      sensitive: true,
+      facts: { ...known, pcOnly: true, reasons: [reason] },
+    });
+    expect(companion.text("permission")).not.toContain(PRIVATE);
+    expect(companion.text("permission-reasons")).toBe(reason);
+    expect(companion.byId("permission-reasons").dataset["tone"]).toBe("care");
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+
+    await ask(companion, {
+      ...base,
+      id: "q2",
+      sensitive: true,
+      facts: { ...known, pcOnly: true, privateData: true },
+    });
+    expect(companion.text("permission-warnings")).toContain(PRIVATE);
+    companion.push("brain:event", { type: "permission-resolved", id: "q2", allowed: false });
+
+    await ask(companion, { ...base, id: "q3", facts: { ...known, reasons: ["It changes a file."] } });
+    expect(companion.byId("permission-reasons").dataset["tone"]).toBe("plain");
+  });
+
   it("is shown by a press on the plate or the conversation button while only she is on show", async () => {
     for (const button of ["status-pill", "log-toggle"]) {
       for (const mode of ["tb-avatar-only", "tb-quiet-tuck"]) {
