@@ -11,6 +11,7 @@ import {
 import {
   isLeadVerb,
   LEFT_AS_IS,
+  mayBeRule,
   namesTheException,
   opensCondition,
   plainApostrophes,
@@ -58,6 +59,8 @@ export interface MissionNegativeConstraints {
   /** The ban on all changes speaks of code only, so build output and logs may be deleted. */
   readonly onlyCode?: boolean;
   readonly forbiddenCommands: readonly string[];
+  /** What a ban on commands leaves out: "do not run anything but npm test". */
+  readonly allowedCommands?: readonly string[];
   readonly forbiddenCommandKinds: readonly string[];
   readonly preserveExistingLines: boolean;
   readonly rawClauses: readonly string[];
@@ -73,8 +76,8 @@ export interface ConstraintCheckResult {
 export interface GoalSegment {
   readonly text: string;
   readonly contrastiveAllowance?: boolean;
-  /** "Except ..." or "other than ..." led it: an exception to what stands before. */
-  readonly exception?: boolean;
+  /** The "except" or "other than" that led it: an exception to what stands before. */
+  readonly exception?: string;
   /** The clause came after a comma, whatever it says; "If ..., make no changes" is one. */
   readonly afterComma?: boolean;
   /** "Then", "but" or "next" led it, so it is no item of a list that was going on. */
@@ -131,7 +134,7 @@ const SUB_CLAUSE_RE = new RegExp(
       `(?:(?:and\\s+)?then|${ORDER_WORDS}|while\\s+(?:leaving|keeping)|without|(?<!\\b(?:replace|change|swap)\\s)except|other\\s+than)\\s`,
       `(?:and|but)\\s+(?:(?:make|be)\\s+(?:sure|careful)|ensure|take\\s+care|try)\\s+(?:that\\s+)?(?:you\\s+|we\\s+)?(?:not\\s+to|${NOT_TO})\\b`,
       `(?:and|but)\\s+(?:${NOT_TO}|avoid|leave|keep)\\b`,
-      "but\\s+not\\s+(?:(?:in|on|to)\\s+)?(?:[\\w.-]+/)*[\\w.-]*\\.\\w+(?=\\s*(?:$|[.,;]))",
+      "(?:but\\s+not|(?<=\\.\\w{1,5}\\s)but)\\s+(?:(?:in|on|to)\\s+)?(?:[\\w.-]+/)*[\\w.-]*\\.\\w+(?=\\s*(?:$|[.,;]))",
       "and\\s+(?:(?:make|do|change|touch|edit)\\s+)?(?:nothing\\s+else|no\\s+other)\\b",
       `but\\s+(?:(?:do\\s+)?(?:${CHANGES})|please)\\b`,
       "and\\s+(?:(?:also|please)\\s+)*(?:run|execute|write|create|save|generate|produce|output|update|edit|append|insert|replace|change|modify|patch|swap|set|delete|remove|verify|inspect|read|audit|scan|summari[sz]e|check|test|build|lint|typecheck|document|publish|deploy|release|push|send|merge)\\b",
@@ -196,7 +199,7 @@ export function splitGoalSegmentsDetailed(said: string): GoalSegment[] {
   return rawSegments.flatMap((seg) =>
     splitOutsideGroups(seg.text, SUB_CLAUSE_RE).flatMap(splitBehindMode).flatMap((piece, idx): GoalSegment[] => {
       const text = piece.replace(NUMBERED_LEAD_RE, "").replace(JOINT_LEAD_RE, "").replace(/^[:,-]+\s*/, "").trim();
-      const exception = EXCEPTION_LEAD_RE.test(piece);
+      const exception = EXCEPTION_LEAD_RE.exec(piece)?.[0];
       const flags = {
         ...(exception || BUT_DO_RE.test(piece) ? { contrastiveAllowance: true } : {}),
         ...(exception ? { exception } : {}),
@@ -262,14 +265,19 @@ const KIND_WORDS: readonly (readonly [RegExp, string, string])[] = [
 ];
 
 /** The commands in what follows "do not run": "npm test or the linter", "any scripts". */
-function extractForbiddenCommandPhrases(said: string): { commands: string[]; kinds: string[]; forbidAll: boolean } {
+function extractForbiddenCommandPhrases(said: string): { commands: string[]; kinds: string[]; forbidAll: boolean; others: boolean } {
   const commands: string[] = [];
   const kinds: string[] = [];
   let forbidAll = false;
+  let others = false;
   for (const quoted of said.matchAll(BACKTICK_COMMAND_RE)) if (quoted[1]?.trim()) addUnique(commands, normalizeCommandToken(quoted[1]));
   for (const part of said.split(/\s+(?:or|nor|and)\s+/i)) {
     // Anchored negative lookbehind guarantees linear time (tests/hostTrailingDotsLinear.test.ts).
     const clean = stripWrappingQuotes(part.replace(RUN_VERB_RE, "").replace(/(?<![.,;:!?])[.,;:!?]+$/, "").trim()).replace(/^(?:(?:any|all|the)\s+)+/i, "");
+    if (/^(?:(?:other|further|more)\s+(?:commands?|scripts?|programs?)|(?:anything|commands?|scripts?)\s+else)\b/i.test(clean)) {
+      others = true;
+      continue;
+    }
     if (/^(?:anything|(?:(?:local|shell|external|npm)\s+)?(?:scripts?|commands?|tasks?))\b/i.test(clean)) {
       forbidAll = true;
       addUnique(kinds, "scripts");
@@ -286,7 +294,7 @@ function extractForbiddenCommandPhrases(said: string): { commands: string[]; kin
       if (kind) addUnique(kinds, kind);
     }
   }
-  return { commands, kinds, forbidAll };
+  return { commands, kinds, forbidAll, others };
 }
 
 /** "Without asking me first", "until I approve": the owner wants to be asked, not to be refused. */
@@ -301,6 +309,9 @@ function isConditional(segments: readonly GoalSegment[], index: number): boolean
   if (ASKS_FIRST_RE.test(segments[index + 1]?.text ?? "")) return true;
   return segments[index]?.afterComma === true && opensCondition(segments[index - 1]?.text ?? "");
 }
+
+/** "In demo mode, ...": holds there, and this work may be there or not. */
+const SOMEWHERE_ELSE_RE = /^(?:in|on)\s(?!(?:this|the|my|all)\b)(?!.*[./])/i;
 
 /** "Offline-only", "read-only" and "no network access", each read from its own clause. */
 interface ModeRules {
@@ -319,7 +330,7 @@ function readModeRules(segments: readonly GoalSegment[]): ModeRules {
   let opening = "";
   segments.forEach(({ text, afterComma }, index) => {
     if (!afterComma) opening = "";
-    const conditional = isConditional(segments, index);
+    const conditional = isConditional(segments, index) || SOMEWHERE_ELSE_RE.test(opening);
     const settle = (reading: PhraseReading | null): PhraseReading | null =>
       reading === "rule" && conditional ? "unclear" : reading;
     const read = settle(readModeClause(stripAdverbialReadOnly(text), "read", opening));
@@ -393,11 +404,15 @@ function readBannedThing(object: string, exceptions: readonly string[] | null): 
     return { scope: paths.length > 0 ? "all_but" : "unclear", paths };
   }
   const first = paths[0];
+  // "The .ts files in src/" are only some of each.
+  if (paths.some((path) => /^\.\w+$/.test(path)) && /\.\w+["'`]?\s+files?\s+(?:in|under|inside|of)\b/i.test(object)) return { scope: "unclear", paths: [] };
   if (first !== undefined) {
     const part = readPartOf(object.slice(0, Math.max(0, object.indexOf(first))), !/\.\w+$/.test(first));
     return part === null ? { scope: "files", paths } : { scope: part, paths: [] };
   }
   if (exceptions !== null) return { scope: exceptions.length > 0 ? "all_but" : "unclear", paths: exceptions };
+  // What an edit does not name it leaves alone anyway.
+  if (/\belse\s+(?:in|on)\s+(?:it|there|(?:the|that|this)\s+file)$/i.test(object)) return { scope: "outcome", paths: [] };
   if (ELSE_RE.test(object)) return { scope: "others", paths: [] };
   const scope = readWriteScope(object);
   return { scope: scope === "all" && /\b(?:code|sources?)\b/i.test(object) ? "code" : scope, paths: [] };
@@ -485,6 +500,11 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
   const deletes = nothingHeld();
   const forbiddenCommands: string[] = [];
   const forbiddenCommandKinds: string[] = [];
+  const allowedCommands: string[] = [];
+  /** What the goal has run itself, and the ban on all "other" commands. */
+  const askedCommands: string[] = [];
+  let runsMore = false;
+  let otherCommands: string | undefined;
   let forbidAllCommands = modes.readOnly !== undefined;
   let forbidNetwork = modes.readOnly !== undefined || modes.noNetwork !== undefined;
   let preserveExistingLines = false;
@@ -521,12 +541,21 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
 
   /** Holds one act. "open": nothing here can hold it. "limit": it is about a part that no path names. "part": only a ban on every write holds it. */
   const hold = (act: ProhibitedAct, words: string, exceptions: readonly string[] | null, conditional: boolean): "held" | "limit" | "part" | "open" => {
+    // "Do not edit it by hand" bans a way of doing it, and nothing here sees which way is taken.
+    if (/\s(?:by\s+hand|manually)\b/i.test(act.object)) return "open";
     if (act.kind === "command") {
+      const left = /\b(?:but|except(?:\s+for)?|other\s+than|besides|apart\s+from)\s+(.+)$/i.exec(words)?.[1];
+      if (left !== undefined) {
+        const { commands } = extractForbiddenCommandPhrases(left);
+        for (const command of commands) addUnique(allowedCommands, command);
+        if (commands.length === 0) return "open";
+      }
       const found = extractForbiddenCommandPhrases(act.object);
       forbidAllCommands ||= found.forbidAll;
+      if (found.others) otherCommands ??= words;
       for (const command of found.commands) addUnique(forbiddenCommands, command);
       for (const kind of found.kinds) addUnique(forbiddenCommandKinds, kind);
-      return found.forbidAll || found.commands.length + found.kinds.length > 0 ? "held" : "open";
+      return found.forbidAll || found.others || found.commands.length + found.kinds.length > 0 ? "held" : "open";
     }
     if (act.kind === "other") return "open";
     // "Without removing any functionality while deleting old.ts": the rule ends at "while".
@@ -576,6 +605,12 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
         const only = ONLY_THESE_RE.exec(whole);
         const onlyThese = namesOnly(only?.[1] ?? "");
         let work = workIn(whole);
+        const run = /\b(?:run|execute|launch|start)\s+(.+)$/i.exec(whole)?.[1];
+        if (run !== undefined) {
+          const { commands } = extractForbiddenCommandPhrases(run);
+          runsMore ||= commands.length === 0;
+          for (const command of commands) addUnique(askedCommands, command);
+        }
         // "In a.ts, replace x with y"; "fix a.ts, b.ts and c.ts"
         if (work.open && item.afterComma && isPlace(before)) work = { ...work, files: namesOnly(behindFirstWord(before)), open: false };
         else if (names.length > 0 && item.afterComma && lastWork) work = { ...lastWork, files: names };
@@ -590,6 +625,9 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
             held.bans.push({ words: whole, scope: "all" });
             for (const path of onlyThese) addUnique(held.excepted, path);
           }
+        } else if (item.contrastiveAllowance !== true && mayBeRule(whole)) {
+          addUnique(rawClauses, whole);
+          addUnique(asked, whole);
         } else if (only && (/^(?:please\s+)?only\b/i.test(whole) ? work.open : /^(?:please\s+)?(?:stick|stay|limit|confine|restrict)\b/i.test(whole))) addUnique(asked, whole);
         else if (item.contrastiveAllowance) for (const path of work.files) addUnique(butThese, path);
         else {
@@ -613,7 +651,9 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     addUnique(rawClauses, whole);
     if (ban === null) continue;
     const network = NEG_NETWORK_RE.test(seg);
-    if (network) {
+    // "Except example.com" and "in demo mode" leave some of it allowed, and no gate can tell which.
+    if (network && (segments[i + 1]?.exception || SOMEWHERE_ELSE_RE.test(circumstance || before))) addUnique(asked, whole);
+    else if (network) {
       forbidNetwork = true;
       addUnique(forbiddenCommandKinds, "network");
     }
@@ -662,6 +702,11 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     if (butThese.length > 0) writes.bans.push({ words: unnamedLimits[0] ?? "", scope: "others" });
     if (butThese.length === 0 || writes.asked.length > 0) for (const clause of unnamedLimits) addUnique(asked, clause);
   }
+  if (otherCommands !== undefined && runsMore) addUnique(asked, otherCommands);
+  else if (otherCommands !== undefined) {
+    forbidAllCommands = true;
+    for (const command of askedCommands) addUnique(allowedCommands, command);
+  }
   for (const path of butThese) addUnique(writes.excepted, path);
   const writing = settleBans(writes, asksForMore);
   const deleting = settleBans(deletes, asksForMore);
@@ -671,7 +716,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     readOnly: modes.readOnly !== undefined,
     forbidAllWrites: writing.all,
     forbidAllDeletes: deleting.all,
-    ...([...writes.bans, ...deletes.bans].every((ban) => ban.scope === "code") && writing.all ? { onlyCode: true } : {}),
+    ...([...writes.bans, ...deletes.bans].every((ban) => ban.scope === "code") && (writing.all || deleting.all) ? { onlyCode: true } : {}),
     forbidAllCommands,
     forbidNetwork,
     forbiddenWritePaths: writes.paths,
@@ -679,6 +724,7 @@ export function extractMissionConstraints(goal: string): MissionNegativeConstrai
     forbiddenDeletePaths: deletes.paths,
     ...(deleting.allowed.length > 0 ? { allowedDeletePaths: deleting.allowed } : {}),
     forbiddenCommands,
+    ...(allowedCommands.length > 0 ? { allowedCommands } : {}),
     forbiddenCommandKinds,
     preserveExistingLines,
     rawClauses,
@@ -700,6 +746,14 @@ export function joinLeaveLists(segments: readonly GoalSegment[]): GoalSegment[] 
   };
   for (const segment of segments) {
     const last = parts.at(-1) ?? out.at(-1);
+    // "No file other than a.ts may be changed" says who may only behind the exception.
+    // And "do anything but touch a.ts" forbids behind the "but".
+    const joined = `${last?.text ?? ""} ${segment.exception ?? "but"} ${segment.text}`;
+    if (segment.contrastiveAllowance && last && readBan(last.text) === null && readLead(last.text) === "none" && readBan(joined) !== null) {
+      (parts.length > 0 ? parts : out).pop();
+      out.push({ ...last, text: joined });
+      continue;
+    }
     if (segment.afterComma && !segment.sequenced && last !== undefined) {
       const sentence = `${last.text}, ${segment.text}`;
       if (splitCircumstance(sentence).clause === segment.text && (readBan(sentence) !== null || tellsOfTheProduct(sentence))) {

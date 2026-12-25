@@ -1001,11 +1001,13 @@ export function readPartOf(before: string, isFolder: boolean): WriteScope | null
   if (said.some((w) => MANNER.has(w))) return "outcome";
   const joint = said.filter((w) => !DETERMINERS.has(w) && !/^files?$/.test(w)).at(-1) ?? "";
   if (!/^(?:of|in|inside|within|from|for)$/.test(joint)) return null;
-  const named = contentOf(said).filter((w) => !WHOLE_WORKSPACE.has(w) && !INSIDE_A_FILE.has(w) && !TASK_THINGS.has(w));
+  const content = contentOf(said);
+  // What an edit does not name it leaves alone anyway.
+  if (!isFolder && /^(?:rest|remainder|other|others|else|remaining)$/.test(content.find((w) => !WHOLE_WORKSPACE.has(w)) ?? "")) return "outcome";
+  const named = content.filter((w) => !WHOLE_WORKSPACE.has(w) && !INSIDE_A_FILE.has(w) && !TASK_THINGS.has(w));
   const last = named.at(-1);
   if (last === undefined || (isFolder && joint !== "of" && !OUTCOMES.has(last))) return null;
-  // What an edit does not name it leaves alone anyway.
-  return OUTCOMES.has(last) || /^(?:rest|remainder|other|others|else|remaining)$/.test(named[0] ?? "") ? "outcome" : "unclear";
+  return OUTCOMES.has(last) ? "outcome" : "unclear";
 }
 
 const forms = (list: string): string[] =>
@@ -1075,8 +1077,10 @@ export function prohibitedActs(text: string): ProhibitedAct[] {
   let object = "";
   return acts
     .reverse()
-    .map(({ word, kind, from, to }): ProhibitedAct => {
+    .map(({ word, kind: named, from, to }): ProhibitedAct => {
       object = spelled.slice(from, to).trim() || object;
+      // "Do not rename anything in a.ts" is about the names in it, which nothing here sees.
+      const kind = word.startsWith("renam") && /^(?:any\w*|things?|names?)\s(?:\w+\s)?(?:in|inside|within)\s\S*\.\w+\W*$/i.test(object) ? "other" : named;
       return { kind, deletions: ANY_CHANGE.has(word) ? "all" : LOSES_THE_FILE.has(word) ? "unasked" : "kept", object };
     })
     .reverse();
@@ -1131,8 +1135,8 @@ export function readAfterProhibition(clause: string, form: ProhibitionForm, clos
 const LABELLED = /^([^:"'`\n]{1,80}):\s+([^\s"'`].*)$/s;
 /** Comes before a rule without changing it: "make sure (that) you", "it is important that you", "I ask you". */
 const RULE_OPENING =
-  /^(?:please\s+)?(?:(?:make|be)\s+(?:very\s+)?(?:sure|certain|careful)|ensure|take\s+care|remember|note|try|(?:keep|bear)\s+in\s+mind|it(?:'s|\s+is)\s+(?:very\s+|really\s+|absolutely\s+)?(?:important|essential|critical|crucial|vital|imperative|necessary)|i(?:'d|\s+would)?\s+(?:want|need|ask|request|insist|prefer|like))\s+(?:that\s+)?(?:(?:you|we)\s+(?=\S))?/i;
-const NOT = "(?:(?:under\\s+no\\s+circumstances|on\\s+no\\s+account|at\\s+no\\s+(?:time|point))(?:\\s+(?:should|may|must|can|do)\\s+(?:you|we))?|do\\s+not|don't|dont|never|must\\s+not|mustn't|should\\s+not|shouldn't|may\\s+not)";
+  /^(?:please\s+)?(?:(?:make|be)\s+(?:very\s+)?(?:sure|certain|careful)|see\s+to\s+it|ensure|take\s+care|remember|note|try|(?:keep|bear)\s+in\s+mind|it(?:'s|\s+is)\s+(?:very\s+|really\s+|absolutely\s+)?(?:important|essential|critical|crucial|vital|imperative|necessary)|i(?:'d|\s+would)?\s+(?:want|need|ask|request|insist|prefer|like))\s+(?:that\s+)?(?:(?:you|we)\s+(?=\S))?/i;
+const NOT = "(?:do\\s+(?:any|every)thing\\s+(?:but|except)|(?:under\\s+no\\s+circumstances|on\\s+no\\s+account|at\\s+no\\s+(?:time|point))(?:\\s+(?:should|may|must|can|do)\\s+(?:you|we))?|do\\s+not|don't|dont|never|must\\s+not|mustn't|should\\s+not|shouldn't|may\\s+not)";
 /** Every way to say "do not", up to the act. "You must not" needs an act of the job: "you should not see two dialogs" is a fault. */
 const NEGATION = new RegExp(
   `^(?:${NOT}|cannot|can't|not\\s+to|refuse\\s+to|(?:you|we)(?:'re|\\s+are)\\s+not\\s+(?:(?:allowed|permitted|supposed)\\s+)?to` +
@@ -1155,11 +1159,102 @@ const PASSIVE = new RegExp(
 );
 const NOT_ALLOWED = /allowed|permitted|wanted|welcome|ok|acceptable|forbidden|prohibited|banned|limits/i;
 const PATH = "[\"'`]?(?:[\\w.-]+/)*[\\w-]*\\.?[\\w-]+(?:\\.\\w+|/)[\"'`]?";
-/** "a.ts and b.ts must not be changed", "a.ts is off limits" */
-const PATHS_NOT = new RegExp(
-  `^((?:the\\s+file\\s+)?${PATH}(?:\\s*(?:,|and|or|nor|,\\s*and)\\s*${PATH})*)\\s+(?:(?:(?:must|should|may|shall|can|is\\s+to|are\\s+to)\\s*(?:not|never|n't)|can't)\\s+${DONE_TO}|(?:is|are)\\s+(?:off[- ]limits|not\\s+to\\s+${DONE_TO}))\\s*$`,
-  "i",
+/**
+ * What each word adds to a rule about named files. A clause that holds any other word is not read
+ * here, so nothing it says beside the names is passed over.
+ */
+const FILE_RULE_WORDS: ReadonlyMap<string, string> = new Map(
+  Object.entries({
+    write: "change changes changed changing edit edits edited editing modify modified modifying modification modifications touch touched touching alter altered altering update updated updating",
+    delete: "delete deleted deleting deletion deletions remove removed removing",
+    not: "not never no none nothing neither nobody cannot can't don't dont won't mustn't shouldn't shan't avoid avoiding refrain stop forbidden prohibited banned hands limits scope bounds",
+    only: "only just solely exclusively limit limited restrict restricted confine confined stick",
+    except: "except but than besides apart aside outside beyond exception",
+    all: "anything everything file files all any other others",
+    rest: "rest remainder else",
+    hold: "leave leaves leaving let keep keeps keeping stay stays staying remain remains remaining",
+    state: "untouched unchanged unmodified alone intact same left safe",
+    apart: "spare ignore exclude omit skip freeze",
+    tells: "does doesn't did didn't isn't aren't",
+    may: "allowed permitted permission supposed may must should shall can could will",
+    "": "do you we i you're we're it it's its this that that's these they there is are am be being get getting was were has have a an the and or nor of to in into within inside on for by from at ever single " +
+      "either whatsoever circumstances under account means case point time want need would i'd like prefer rather dare off out put as way with yourself your my our work kindly please astra anyone everyone , ( )",
+  }).flatMap(([role, list]) => [...words(list)].map((word) => [word, role] as const)),
 );
+const JOINS_NAMES = words("and or nor , the file files either");
+const STILL_A_NAME = words("for from of the to in file files");
+
+/**
+ * What a clause that names files and says nothing else rules about them, in one plain form: "only
+ * a.ts may change" and "leave all files but a.ts alone" are the same rule. Null when any word stays
+ * unread, or when it only tells what is.
+ */
+function plainFileRule(clause: string, ordered: boolean): string | null {
+  const said = tokenize(clause);
+  const isName = (t: Token): boolean => isPath(t.word);
+  const first = said.findIndex(isName);
+  const last = said.findLastIndex(isName);
+  if (first < 0 || !said.slice(first, last).every((t) => isName(t) || JOINS_NAMES.has(t.word))) return null;
+  const around = said.filter((t, i) => (i < first || i > last) && !(t.word === "all" && said[i - 1]?.word === "at"));
+  const roles = around.map((t) => FILE_RULE_WORDS.get(t.word));
+  if (roles.includes(undefined)) return null;
+  const has = (role: string): boolean => roles.includes(role);
+  const says = (list: string): boolean => around.some((t) => words(list).has(t.word));
+  const names = clause.slice(said[first]?.start, said[last]?.end);
+  const nots = roles.filter((role) => role === "not").length;
+  const act = has("delete") ? "delete" : says("change changes changed changing edit edits edited editing") ? "change" : "touch";
+  if (nots > 1 || (has("delete") && has("write")) || (has("tells") && !ordered && !says("rather prefer"))) return null;
+  const keeps = has("hold") && (has("state") || says("leave as out be"));
+  const isAll = has("all") || says("nothing none nobody");
+  if (has("except")) {
+    // The names have to be what is left out, not what is meant: "do not change b.ts but a.ts".
+    const at = said.findLastIndex((t, i) => i < first && FILE_RULE_WORDS.get(t.word) === "except");
+    const leavesOut = at >= 0 && said.slice(at + 1, first).every((t) => STILL_A_NAME.has(t.word)) && !has("only") && !has("rest");
+    return leavesOut && isAll && (nots === 1) !== keeps ? `do not ${act} anything except ${names}` : null;
+  }
+  if (has("rest")) {
+    const of = said.slice(0, first).filter((t) => !DETERMINERS.has(t.word) && !/^files?$/.test(t.word)).at(-1)?.word ?? "";
+    return /^(?:of|in|to)$/.test(of) && (nots === 1 || keeps) ? `do not change the rest of ${names}` : null;
+  }
+  const within = has("write") ? says("in within inside to") : says("stay") && says("in within inside");
+  if (nots === 0 && (has("only") ? !has("hold") && !has("state") && !says("anything everything all any other") : (has("hold") || has("all")) && !has("state") && within && !has("may"))) return `do not ${act} anything except ${names}`;
+  // "a.ts is not changed" tells what is; "make sure a.ts is not changed" and "a.ts is not to be changed" order it.
+  const told = says("is are was were has") && !ordered && !has("may") && !says("to forbidden prohibited banned limits scope bounds");
+  if (has("only") || told || (isAll && !/\b(?:anything|nothing|any)\s.*\b(?:in|of|to)\s/i.test(clause.slice(0, said[first]?.start)))) return null;
+  const orders = nots === 1 ? has("write") || has("delete") || says("hands limits scope bounds") || around.length === 1 : keeps || has("apart") || (ordered && has("state"));
+  return orders ? `do not ${act} ${names}` : null;
+}
+
+/** What sets a file apart: "b.ts is taboo", "keep b.ts for Anna". */
+const APART_RE =
+  /\b(?:untouchable|sacred|taboo|no-go|final|frozen|locked|protected|off[- ]limits|read[- ]only|forbidden|prohibited|banned|hands|leave|leaving|keep|spare|ignore|exclude|omit|skip|freeze)\b/;
+/** "Fix only a.ts", "fix a.ts and that's it"; "just fix a.ts" says no more than "fix a.ts". */
+const ENDS_THERE_RE = /\b(?:only|(?<!^)just|alone|exclusively|solely|nothing (?:more|else)|that(?:'s| is) (?:it|all))\b/;
+const BARE_LEAVE_RE = /^(?:so\s+)?(?:leave|leaving|keep|spare|ignore|skip)(?:\s+(?:it|them|that|this))?(?:\s+(?:alone|be|out))?\W*$/i;
+const NOT_TO_CHANGE_RE = /\b(?:not|never|no|n't|nothing|nobody|neither|cannot|avoid|stop|refrain|without|except|but|only|just|rather|instead|permission)\b.*?\b(?:chang|edit|modif|touch|alter|updat|delet|remov|overwr|rewr|renam)\w*/;
+
+/**
+ * Whether a clause no reader above understood still sounds like a limit on files: "b.ts is taboo",
+ * "do anything but touch b.ts", "so leave it". Such a clause is asked about. "Fix a.ts" with more
+ * behind it is work, and "b.ts does not compile" tells of a fault.
+ */
+export function mayBeRule(clause: string): boolean {
+  const said = tokenize(plainApostrophes(clause).replace(QUOTED, (quoted) => (isPath(quoted.slice(1, -1)) ? quoted : "")));
+  const name = said.findIndex((t) => isPath(t.word));
+  if (name < 0) return BARE_LEAVE_RE.test(clause.trim());
+  // "Bug: cannot delete files in a.ts": `readBan` has judged the label.
+  if (said.slice(0, name).some((t) => t.word === ":")) return false;
+  // What names a file says nothing itself: "docs/offline-only.md".
+  const around = said.filter((t) => !isPath(t.word)).map((t) => t.word);
+  const unread = around.filter((w) => !FILLERS.has(w) && !FILE_RULE_WORDS.has(w));
+  const words = around.join(" ");
+  const lead = readLead(clause);
+  if (lead === "none") {
+    if (unread.length > 3 || /\b(?:does|did|doesn't|didn't|was|were|wasn't|weren't|need\w*|necessary)\b/.test(words)) return false;
+    return APART_RE.test(words) || NOT_TO_CHANGE_RE.test(words) || (unread.length === 0 && /\b(?:only|alone|solely|exclusively|stays?|remains?)\b/.test(words));
+  }
+  return lead !== "look" && unread.length <= 1 && ENDS_THERE_RE.test(words);
+}
 
 const LEFT_STATE = "(?:untouched|unchanged|unmodified|alone|intact|the\\s+same|as[\\s-]+is|(?:as|the\\s+way)\\s+(?:it|they)\\s+(?:is|are|was|were)|byte[\\s-]+identical)";
 /** "a.ts must stay unchanged", "off limits: a.ts", "change nothing else": prohibitions without a "not". */
@@ -1182,18 +1277,18 @@ function plainProhibition(clause: string): string {
   // "Make sure you can't edit it offline" is about what the product lets people do.
   if (opening && /^can(?:not|'t)\s/i.test(rest)) return clause;
   if (WITHOUT.test(rest)) return spellOutActs(rest.replace(WITHOUT, "without "));
+  const files = plainFileRule(rest, opening !== "");
+  if (files !== null && (!(NEGATION.test(rest) || LEAVE.test(rest)) || /\s(?:except|the\srest\sof)\s/.test(files))) return files;
   const wanted = WANTED_SO.exec(rest);
   if (wanted) return `do not ${STEMS.get((wanted[2] ?? "").toLowerCase()) ?? "change"} ${wanted[1] ?? "anything"}${rest.slice(wanted[0].length)}`;
   if (NOTHING_ELSE.test(rest)) return "do not change anything else";
   const kept = MUST_STAY.exec(rest) ?? HANDS_OFF.exec(rest);
   if (kept) return `do not change ${kept[1] ?? kept[2] ?? ""}`;
-  const paths = PATHS_NOT.exec(rest);
-  if (paths) return `do not ${STEMS.get((paths[2] ?? paths[3] ?? "").toLowerCase()) ?? "change"} ${paths[1] ?? ""}`;
   const subject = readSubject(rest);
   if (subject !== null && typeof subject === "object") return subject.ban;
   const nothing = NOTHING.exec(rest);
   if (nothing && ACT_KINDS.has((nothing[1] ?? "").toLowerCase())) return `do not ${nothing[1] ?? ""} anything${nothing[2] ?? ""}`;
-  return NEGATION.test(rest) ? spellOutActs(rest.replace(NEGATION, "do not ")) : clause;
+  return NEGATION.test(rest) ? spellOutActs(rest.replace(NEGATION, "do not ")) : LEAVE.test(rest) ? rest : clause;
 }
 
 /** "Change nothing", "delete nothing in docs/" */
@@ -1268,7 +1363,7 @@ export const LEFT_AS_IS = new RegExp(`^(?!(?:leave|keep)\\b)[^,]*\\s${LEFT_STATE
 
 /** Programs that are named without a verb: "no curl", "do not use blender". */
 const PROGRAM = "(?:npm\\s+test|git\\s+reset|npm\\s+run|blender|unity|unrealbuildtool|ubt|unrealeditor(?:-cmd)?|build\\.sh|curl|wget|dotnet\\s+(?:build|test))";
-const NO_THINGS = new RegExp(`^(?:please\\s+)?no\\s+(?:(deletes?|deletions?)|(?=(?:(?:local|shell|external|npm)\\s+)?(?:scripts?|commands?)\\b|${PROGRAM}\\b))(.*)$`, "i");
+const NO_THINGS = new RegExp(`^(?:please\\s+)?no\\s+(?:(deletes?|deletions?)|(?=(?:(?:local|shell|external|npm|other|further|more)\\s+)?(?:scripts?|commands?)\\b|${PROGRAM}\\b))(.*)$`, "i");
 /** "No commits", "no new files": acts that nothing here can see. */
 const NO_ACTS = /^no\s+(?:(?:git\s+)?commits?|push(?:es|ing)?|deploy(?:s|ments?|ing)|releases?|installs?|installing|downloads?|uploads?|renames?|renaming|new\s+(?:files?|dependencies|packages))$/i;
 /** "Report only", "just an analysis": whether that rules out changes, only the owner can say. */
@@ -1308,6 +1403,8 @@ export function readBan(sentence: string, before = ""): Ban | null {
 function readUnlabelled(sentence: string, before: string): Ban | null {
   const { circumstance, clause } = splitCircumstance(sentence);
   const opening = circumstance || before;
+  // "The error is in b.ts, not in a.ts"
+  if (/^not\s/i.test(clause) && before && readLead(before) === "none") return null;
   const said = plainProhibition(clause);
   if (REMINDER.test(said) || CAUTION.test(said)) return null;
   // "If a.ts exists do not overwrite it": the comma is missing, and the rule holds only then.

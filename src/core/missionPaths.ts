@@ -43,7 +43,7 @@ const FOLDER_STOPWORDS = new Set([
   "each", "every", "some", "no", "one", "two",
 ]);
 
-const DOTFILE_PATH_RE = new RegExp(`(?:^|[\\s"'\`(])((?:[${NAME_CHARS}]+/)*\\.[a-zA-Z][${NAME_CHARS}]{0,60})(?=$|[\\s"'\`),;:!?])`, "g");
+const DOTFILE_PATH_RE = new RegExp(`(?:^|[\\s"'\`(])\\*?((?:[${NAME_CHARS}]+/)*\\.[a-zA-Z][${NAME_CHARS}]{0,60})(?=$|[\\s"'\`),;:!?])`, "g");
 
 const FOLDER_PATH_SOURCE = `[${NAME_CHARS}]+(?:/[${NAME_CHARS}]+)*`;
 
@@ -140,6 +140,8 @@ export function pathMatchesForbidden(
   for (const rawForbidden of forbiddenList) {
     const f = plainPath(rawForbidden);
     if (!f) continue;
+    // ".md files" are all with that ending; ".env" is one of them.
+    if (/^\.[^/]+$/.test(f) && base.endsWith(f)) return rawForbidden;
     if (rel === f || rel.endsWith(`/${f}`) || rel.startsWith(`${f}/`)) return rawForbidden;
     if (!f.includes("/") && (base === f || rel.includes(`/${f}/`))) return rawForbidden;
   }

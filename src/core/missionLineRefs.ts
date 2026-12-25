@@ -89,6 +89,14 @@ const REWRITES: readonly Rewrite[] = [
   // "Fix d.ts (do not touch a.ts)", "fix d.ts - do not touch a.ts", "**do not** touch a.ts"
   [new RegExp(`\\s*(?:\\(((?:${RULE_LEAD}|(?:stay|work)\\s+offline)[^()]*)\\)|\\[(${RULE_LEAD}[^[\\]]*)\\])`, "dgi"), (part) => `. ${part(1)}${part(2)}. `],
   [new RegExp(`(?<=\\S) -{1,2} (?=${RULE_LEAD})`, "dgi"), () => ". "],
+  [/\bw\/o(?=\s)/dgi, () => "without"],
+  // "Apart from that, don't touch it"
+  [
+    new RegExp(`${SENTENCE_START}(?:otherwise|(?:(?:apart|aside)\\s+from|besides|beyond|other\\s+than|except\\s+for)\\s+(?:that|this))\\s?,?\\s+(?:please\\s+)?(?:(?:change|touch|edit|modify|do)\\s+nothing|(?:leave|keep)\\s+(?:it|everything|all|the\\s+file)\\s+(?:alone|untouched|unchanged|as\\s+(?:it\\s+)?is)|(?:do\\s+not|don['\u2019]?t)\\s+(?:change|touch|edit|modify)\\s+(?:it|anything|the\\s+file))(?=\\s*(?:$|[.;,!]))`, "dgi"),
+    () => "change nothing else",
+  ],
+  // "Fix a.ts rather than b.ts": the second one is not to be changed.
+  [new RegExp(`\\s+(?:instead\\s+of|rather\\s+than)\\s+(?=(?:the\\s+file\\s+)?${FILE_PATH_TOKEN_SOURCE}\\s*(?:$|[.;!?](?:\\s|$)))`, "dgi"), () => ". Do not change "],
   // "... in a.txt Do not touch b.txt": the full stop that was forgotten.
   [new RegExp("(?<=\\w\\.[a-z]\\w{0,7}|\uE000|\\btests?(?=\\s+(?-i:[A-Z])))\\s+(?=(?:please\\s+)?(?:(?-i:Do\\s+not|Don['\u2019]?t|Never|Leave|No\\s+[a-z])|(?:do\\s+not|don['\u2019]?t|never)\\s+(?:touch|change|edit|modify|alter|delete|remove|rename|overwrite|run|install|download|commit|push)\\b))", "dgi"), () => ". "],
   [new RegExp(`(?<![\\w*/.])([*_]{1,3})(${RULE_LEAD}[^*_\\n]*)\\1(?:(\\s)(?=(?-i:[A-Z]))|(?![\\w/]))`, "dgi"), (part) => `${part(2)}${part(3) && ". "}`],

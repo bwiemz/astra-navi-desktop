@@ -458,6 +458,12 @@ function writeAgainstBan(command: string, constraints: MissionNegativeConstraint
   return plan.candidates.find(({ path }) => !acts.some((act) => isLeftOutOfBan(path, act, constraints, workspaceRoot)))?.path;
 }
 
+/** Whether a ban on commands leaves this one out by name. More behind the name may only be plain arguments. */
+function isAllowedCommand(sub: string, { allowedCommands = [] }: MissionNegativeConstraints): boolean {
+  const said = normalizeCommandToken(sub);
+  return allowedCommands.some((name) => said === name || (said.startsWith(`${name} `) && /^[\w\s./:=-]*$/.test(said.slice(name.length))));
+}
+
 /** Commands that say by themselves what they do; a script, a shell or a make target may do anything. */
 const SAYS_WHAT_IT_DOES_RE = /^(?:git|(?:npm|pnpm|yarn|bun)\s+(?!run\b|exec\b|x\b|dlx\b|tst\b|test)|(?:npm|pnpm|yarn|bun)\s+run\s+(?:build|lint|typecheck|test)\b)/;
 
@@ -471,7 +477,7 @@ export function rulesOpenForCommand(command: string, constraints: MissionNegativ
   const onFiles = forbidAllWrites || forbidAllDeletes;
   if (!(onFiles || forbidNetwork || forbiddenCommandKinds.length > 0) || isReadOnlyCommand(command)) return [];
   const isOpen = (sub: string): boolean => {
-    if (isReadOnlyCommand(sub)) return false;
+    if (isReadOnlyCommand(sub) || (!onFiles && !forbidNetwork && isAllowedCommand(sub, constraints))) return false;
     const written = writeAgainstBan(sub, constraints);
     if (written !== null) return onFiles && written !== undefined;
     return onFiles || forbidNetwork || !SAYS_WHAT_IT_DOES_RE.test(normalizeCommandToken(sub));
@@ -512,7 +518,7 @@ function commandWideDeleteThreatensForbidden(
     for (const forbidden of forbiddenPaths) {
       const f = plainPath(forbidden);
       // Deleting a parent folder of a protected path (e.g. `rm -rf src` when `src/app.ts` is protected).
-      if (f && (f === tok || f.startsWith(`${tok}/`) || glob?.test(f) || (!tok.includes("/") && glob?.test(basename(f))))) return forbidden;
+      if (f && (pathMatchesForbidden(tok, [f]) !== null || f.startsWith(`${tok}/`) || glob?.test(f) || (!tok.includes("/") && glob?.test(basename(f))))) return forbidden;
     }
   }
   return null;
@@ -530,10 +536,11 @@ export function checkCommandAgainstConstraints(
   const refused = (why: string): ConstraintCheckResult => ({ allowed: false, code: "PROHIBITED_BY_MISSION_CONSTRAINT", reason: `Refused command "${trimmed}": ${why}.` });
   const said = constraints.rawClauses.join("; ");
 
-  if (constraints.readOnly || constraints.forbidAllCommands) return refused(`mission goal prohibits running scripts/commands (${said || "read-only"})`);
+  const subs = splitShellSubCommands(trimmed);
+  if (constraints.readOnly || (constraints.forbidAllCommands && !subs.every((sub) => isAllowedCommand(sub, constraints)))) return refused(`mission goal prohibits running scripts/commands (${said || "read-only"})`);
 
   const forbiddenPaths = [...constraints.forbiddenWritePaths, ...constraints.forbiddenDeletePaths];
-  for (const sub of splitShellSubCommands(trimmed)) {
+  for (const sub of subs) {
     const normSub = normalizeCommandToken(sub);
     for (const forbiddenCmd of constraints.forbiddenCommands) {
       const normForb = normalizeCommandToken(forbiddenCmd);
@@ -545,7 +552,7 @@ export function checkCommandAgainstConstraints(
       }
     }
     if (constraints.forbidNetwork && matchesCommandKind(normSub, "network")) return refused(`mission goal prohibits network access (${said || "offline/no-network"})`);
-    const kind = constraints.forbiddenCommandKinds.find((k) => matchesCommandKind(normSub, k));
+    const kind = isAllowedCommand(sub, constraints) ? undefined : constraints.forbiddenCommandKinds.find((k) => matchesCommandKind(normSub, k));
     if (kind !== undefined) return refused(`matches prohibited command category "${kind}" in mission constraints`);
     const wideDeleteHit = commandWideDeleteThreatensForbidden(sub, forbiddenPaths, constraints);
     if (wideDeleteHit) return refused(`${wideDeleteHit} threatens prohibited path(s) in mission constraints`);
