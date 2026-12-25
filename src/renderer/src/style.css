@@ -739,12 +739,9 @@ body[data-asking="true"] .live-reply {
   margin-top: 10px;
 }
 
-/* Room for the button that closes it, in its first line only. */
-.balloon .live-scroll::before {
-  content: "";
-  float: right;
-  width: 28px;
-  height: 26px;
+/* A column of its own for the button that closes it: what scrolls never runs under that. */
+.balloon .live-scroll {
+  padding-right: 38px;
 }
 
 .balloon-close {
@@ -752,8 +749,6 @@ body[data-asking="true"] .live-reply {
   top: 10px;
   right: 10px;
   z-index: 3;
-  /* What she says scrolls away under it. */
-  background: var(--glass);
 }
 
 .balloon:has(.permission:not([hidden])) .balloon-close {
