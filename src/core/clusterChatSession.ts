@@ -249,6 +249,7 @@ export class ClusterRoutedChatSession implements ChatSessionLike {
     try {
       const loopResult = await runSharedToolLoop({
         functions: dedupedFunctions,
+        userPrompt: options?.requestWords ?? text,
         maxTokens: options?.maxTokens,
         signal: options?.signal,
         modelResponseParts,
