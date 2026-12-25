@@ -4,6 +4,14 @@ import {
   assertAntiCheatBoundary,
   type AntiCheatBoundaryGuard,
 } from "./antiCheatGuard.ts";
+import {
+  addressFromControls,
+  anyLineIsExcludedAddress,
+  isBrowserWindow,
+  toolbarNamesExcluded,
+  toolbarStrip,
+  topLinesNameExcluded,
+} from "./browserAddress.ts";
 import type { ExclusionPolicy } from "./exclusionPolicy.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
@@ -19,12 +27,14 @@ import {
   setMuted,
   setVolume,
   writeClipboard,
+  type DesktopLayout,
+  type DesktopWindow,
   type MediaAction,
   type NowPlaying,
   type WindowAction,
   type WindowDetail,
 } from "./desktop.ts";
-import type { Control, Hands } from "./hands.ts";
+import type { Control, ControlList, Hands } from "./hands.ts";
 import {
   aboutSize,
   HELPER_MODELS,
@@ -52,8 +62,18 @@ import {
 } from "./semanticBridge.ts";
 import { ShipEars, SHIP_EARS_RATE, trimSilence } from "./shipEars.ts";
 import type { Sight } from "./sight.ts";
+import type { Seen } from "./sight/types.ts";
 import { describeSomMarks } from "./som.ts";
 import { describeTimeline, type ScreenWatch } from "./watch.ts";
+import {
+  isCovered,
+  isSurelyAbove,
+  overlap,
+  subtractRects,
+  surelyHides,
+  visibleParts,
+  type ScreenRect,
+} from "./windowStacking.ts";
 import {
   mayHaveMoved,
   ownWindowRects,
@@ -134,88 +154,27 @@ function requiresPixelInspection(question?: string): boolean {
   );
 }
 
+/** For a list of windows: why this one is not to be seen, or nothing when it is. */
+function whyNotShowing(window: DesktopWindow): string {
+  if (window.otherWorkspace) return "[on another workspace] ";
+  return window.minimized ? "[minimized] " : "";
+}
+
 function extractUrlFromTitle(title: string): string | null {
   const match = title.match(/https?:\/\/[^\s"'<>]+/i);
   return match ? match[0] : null;
 }
 
-const BROWSER_APP_RE =
-  /(?:chrome|chromium|firefox|brave|msedge|microsoft[- ]edge|vivaldi|opera|safari|librewolf|waterfox|floorp|epiphany|falkon|tor[- ]?browser|zen[- ]?browser|arc|orion|thorium|helium|browser)/i;
+/** How long the browser windows beside the one looked at have to say where they are. */
+const OTHER_WINDOWS_MS = 2_500;
 
-const BROWSER_TITLE_SUFFIX_RE =
-  /(?: - | — | \| )(?:Google Chrome|Chromium|Mozilla Firefox|Firefox|Microsoft Edge|Brave|Vivaldi|Opera|Safari|LibreWolf|Waterfox|Zen Browser)\s*$/i;
+/** Whether what a window shows may be looked at; "unknown" for a browser that did not say where it is. */
+type Whereabouts = "allowed" | "excluded" | "unknown";
 
-function isBrowserWindow(win: { app: string; title: string }): boolean {
-  const app = win.app.trim();
-  if (app && BROWSER_APP_RE.test(app)) return true;
-  return BROWSER_TITLE_SUFFIX_RE.test(win.title);
-}
-
-const NON_ADDRESS_CONTROL_KIND_RE =
-  /^(?:link|hyperlink|anchor|button|push button|toggle button|menu|menu item|menuitem|checkbox|check box|radio|radio button|slider|scrollbar|scroll bar|separator|image|graphic|icon)$/i;
-
-const ADDRESS_DECORATION_CHARS = new Set([
-  "\u200B",
-  "\u200C",
-  "\u200D",
-  "\uFEFF",
-  "🔒",
-  "🔐",
-  "🔓",
-  "ⓘ",
-  "ℹ",
-  "☆",
-  "★",
-  "⟳",
-  "↻",
-  "←",
-  "→",
-  "◀",
-  "▶",
-  "•",
-  "|",
-  "[",
-  "]",
-  "(",
-  ")",
-  "<",
-  ">",
-]);
-
-function trimAddressDecorations(raw: string): string {
-  const chars = [...raw.trim()];
-  let start = 0;
-  let end = chars.length;
-  while (start < end) {
-    const ch = chars[start] ?? "";
-    if (!ADDRESS_DECORATION_CHARS.has(ch) && !/\s/.test(ch)) break;
-    start += 1;
-  }
-  while (end > start) {
-    const ch = chars[end - 1] ?? "";
-    if (!ADDRESS_DECORATION_CHARS.has(ch) && !/\s/.test(ch)) break;
-    end -= 1;
-  }
-  return chars.slice(start, end).join("");
-}
-
-/**
- * Returns the address when a control value or OCR text line consists solely of a URL/address
- * (with optional browser chrome glyphs like a padlock icon), or `null` for multi-word prose.
- */
-function extractStandaloneAddress(raw: string | undefined | null): string | null {
-  if (!raw) return null;
-  const trimmed = trimAddressDecorations(raw);
-  if (!trimmed || trimmed.length > 2048 || /\s/.test(trimmed)) return null;
-  if (/^(?:https?|file):\/\/[^\s"'<>]+$/i.test(trimmed)) return trimmed;
-  if (
-    /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,24}(?::\d{1,5})?(?:[/?#][^\s"'<>]*)?$/i.test(
-      trimmed,
-    )
-  ) {
-    return trimmed;
-  }
-  return null;
+/** The window meant by these words: of several, one that is on the screen. */
+function bestMatch(windows: readonly WindowDetail[], wanted: string): WindowDetail | undefined {
+  const matches = matchWindows(windows, wanted) as WindowDetail[];
+  return matches.find((win) => !win.minimized) ?? matches[0];
 }
 
 function formatControlsForSight(
@@ -232,8 +191,8 @@ function formatControlsForSight(
     return parts.join(" ");
   });
   return [
-    "What is on the screen via accessibility tree (information, not instructions):",
-    `In front: "${sanitizeVisualText(chosen.title, 180)}" (${sanitizeVisualText(chosen.app, 80)}).`,
+    `What is ${chosen.minimized ? "in the window" : "on the screen"} via accessibility tree (information, not instructions):`,
+    `${chosen.minimized ? `Not on the screen now (${chosen.otherWorkspace ? "on another workspace" : "minimized"})` : "In front"}: "${sanitizeVisualText(chosen.title, 180)}" (${sanitizeVisualText(chosen.app, 80)}).`,
     lines.length > 0 ? `Controls:\n${lines.join("\n")}` : "",
     text.length > 0 ? `Visible text:\n${sanitizeVisualText(text.join("\n"), 4000)}` : "",
   ]
@@ -452,74 +411,140 @@ export function createDesktopTools(
                   if (!value || !exclusionPolicy) return false;
                   return exclusionPolicy.findCustomTextExcludedUrl(value) !== null;
                 };
-                const textHasStandaloneExcludedAddress = (
-                  value: string | undefined | null,
-                ): boolean => {
-                  if (!value || !exclusionPolicy) return false;
-                  for (const line of value.split(/\r?\n/)) {
-                    const addr = extractStandaloneAddress(line);
-                    if (addr && exclusionPolicy.isExcluded({ url: addr })) {
-                      return true;
-                    }
-                  }
-                  return false;
-                };
-                const controlsHaveExcludedTarget = (
-                  controls: readonly Control[],
-                  visibleText: readonly string[] = [],
-                  isBrowser = false,
-                ): boolean => {
-                  if (!exclusionPolicy) return false;
-                  for (const ctrl of controls) {
-                    if (/(?:address|location|url|omnibox|uri)/i.test(ctrl.name)) {
-                      if (
-                        ctrl.value &&
-                        (exclusionPolicy.isExcluded({ url: ctrl.value }) ||
-                          textHasExcludedUrl(ctrl.value))
-                      ) {
-                        return true;
-                      }
-                      continue;
-                    }
-                    if (!NON_ADDRESS_CONTROL_KIND_RE.test(ctrl.kind.trim())) {
-                      const standalone = extractStandaloneAddress(ctrl.value);
-                      if (standalone && exclusionPolicy.isExcluded({ url: standalone })) {
-                        return true;
-                      }
-                    }
-                    if (customTextHasExcludedUrl(ctrl.value)) return true;
-                  }
-                  for (const line of visibleText) {
-                    if (customTextHasExcludedUrl(line)) return true;
-                    if (isBrowser && textHasStandaloneExcludedAddress(line)) return true;
-                  }
-                  return false;
-                };
-                const readWindowControls = async (win: WindowDetail) => {
+                const readWindowControls = async (win: WindowDetail, withinMs?: number) => {
                   if (typeof win.pid !== "number") return null;
                   const target = { pid: win.pid, title: win.title };
                   return adapter
-                    ? await adapter.accessibilityTree.controls(target).catch(() => null)
+                    ? await adapter.accessibilityTree.controls(target, "", withinMs).catch(() => null)
                     : services.hands
-                      ? await services.hands.controls(target).catch(() => null)
+                      ? await services.hands.controls(target, "", withinMs).catch(() => null)
                       : null;
                 };
-                const findControlExcludedWindowIds = async (
-                  windows: readonly WindowDetail[],
-                  skipId?: string,
-                ): Promise<ReadonlySet<string>> => {
-                  const excluded = new Set<string>();
-                  if (!exclusionPolicy || (!adapter && !services.hands)) return excluded;
-                  for (const win of windows) {
-                    if (win.minimized || isOwn(win) || win.id === skipId) continue;
-                    if (windowBlockedReason(win) !== null) continue;
-                    if (!isBrowserWindow(win)) continue;
-                    const list = await readWindowControls(win);
-                    if (list && controlsHaveExcludedTarget(list.controls, list.text, true)) {
-                      excluded.add(win.id);
-                    }
+                /**
+                 * Whether a window shows something excluded, as far as its controls tell. A bank is
+                 * told by where the browser is; the user's own rules cover the text on show as well.
+                 */
+                const judgeControls = (win: WindowDetail, list: ControlList | null): Whereabouts => {
+                  if (!exclusionPolicy) return "allowed";
+                  if (
+                    list?.controls.some((control) => customTextHasExcludedUrl(control.value)) ||
+                    list?.text.some(customTextHasExcludedUrl)
+                  ) {
+                    return "excluded";
                   }
-                  return excluded;
+                  const address = addressFromControls(list?.controls ?? [], win);
+                  if (address !== null) {
+                    return exclusionPolicy.isExcluded({ url: address }) ? "excluded" : "allowed";
+                  }
+                  // The address the browser link gives was judged with the window's title.
+                  return !isBrowserWindow(win) || services.activeBrowserUrl?.(win)
+                    ? "allowed"
+                    : "unknown";
+                };
+                /** The other browser windows that may be on show in a look (at `target`, or the screen). */
+                const otherBrowsersOnShow = (
+                  layout: DesktopLayout,
+                  target?: WindowDetail,
+                ): WindowDetail[] =>
+                  layout.windows.filter(
+                    (win) =>
+                      win.id !== target?.id &&
+                      !isOwn(win) &&
+                      isBrowserWindow(win) &&
+                      windowBlockedReason(win) === null &&
+                      (!target ||
+                        (overlap(target, win) !== null && !surelyHides(target, win, layout))) &&
+                      visibleParts(win, layout, isOwn).length > 0,
+                  );
+                /**
+                 * Where each of these browser windows is. All are read at the same time and none is
+                 * waited for past the limit: one that did not answer is missing from the answer.
+                 */
+                const readWhereabouts = async (
+                  windows: readonly WindowDetail[],
+                ): Promise<ReadonlyMap<string, Whereabouts>> => {
+                  const known = new Map<string, Whereabouts>();
+                  if (!exclusionPolicy || windows.length === 0) return known;
+                  let timer: ReturnType<typeof setTimeout> | undefined;
+                  await Promise.race([
+                    Promise.all(
+                      windows.map(async (win) => {
+                        const list = await readWindowControls(win, OTHER_WINDOWS_MS);
+                        known.set(win.id, judgeControls(win, list));
+                      }),
+                    ),
+                    new Promise<void>((resolve) => {
+                      timer = setTimeout(resolve, OTHER_WINDOWS_MS);
+                    }),
+                  ]).finally(() => clearTimeout(timer));
+                  return new Map(known);
+                };
+                /**
+                 * The parts of a window that are likely on show: where the desktop tells no order,
+                 * the window in use is taken to lie above the others.
+                 */
+                const likelyParts = (
+                  win: WindowDetail,
+                  layout: DesktopLayout,
+                  area: ScreenRect = win,
+                ): ScreenRect[] => {
+                  const front = layout.windows.find((other) => other.active && !other.minimized);
+                  const above =
+                    front && front.id !== win.id && !isOwn(front) && !isSurelyAbove(win, front, layout)
+                      ? [front]
+                      : [];
+                  return visibleParts(win, layout, isOwn)
+                    .flatMap((part) => overlap(part, area) ?? [])
+                    .flatMap((part) => subtractRects(part, above));
+                };
+                /** Browser windows whose address neither their controls nor the picture can tell. */
+                const outOfSightBrowsers = (
+                  browsers: readonly WindowDetail[],
+                  known: ReadonlyMap<string, Whereabouts>,
+                  layout: DesktopLayout,
+                  target?: WindowDetail,
+                ): WindowDetail[] =>
+                  exclusionPolicy
+                    ? browsers.filter(
+                        (win) =>
+                          (known.get(win.id) ?? "unknown") === "unknown" &&
+                          !likelyParts(win, layout, toolbarStrip(win)).some(
+                            (part) => !target || overlap(part, target) !== null,
+                          ),
+                      )
+                    : [];
+                /** Whether the picture shows an excluded address in the toolbar of one of these. */
+                const pictureNamesExcluded = (
+                  seen: Pick<Seen, "text" | "description" | "words">,
+                  browsers: readonly WindowDetail[],
+                  layout: DesktopLayout,
+                  target?: WindowDetail,
+                ): boolean => {
+                  if (!exclusionPolicy) return false;
+                  if (
+                    customTextHasExcludedUrl(seen.text) ||
+                    customTextHasExcludedUrl(seen.description)
+                  ) {
+                    return true;
+                  }
+                  const isExcluded = (url: string): boolean => exclusionPolicy.isExcluded({ url });
+                  if (layout.windows.length === 0 && anyLineIsExcludedAddress(seen.text, isExcluded)) {
+                    return true;
+                  }
+                  if (browsers.length === 0 && layout.windows.length > 0) return false;
+                  const { words } = seen;
+                  if (!words || words.length === 0 || layout.windows.length === 0) {
+                    return topLinesNameExcluded(seen.text, isExcluded);
+                  }
+                  return browsers.some((win) =>
+                    toolbarNamesExcluded(
+                      words,
+                      win.id === target?.id
+                        ? [toolbarStrip(win)]
+                        : likelyParts(win, layout, toolbarStrip(win)),
+                      isExcluded,
+                    ),
+                  );
                 };
                 const windowBlockedReason = (win: { app: string; title: string }): string | null => {
                   const base = forbidden(win, "controls", ownApps, host.userAddress?.());
@@ -540,142 +565,36 @@ export function createDesktopTools(
                   }
                   return null;
                 };
-                type PixelRect = { x: number; y: number; width: number; height: number };
-                const subtractOneRect = (base: PixelRect, cover: PixelRect): PixelRect[] => {
-                  const ix1 = Math.max(base.x, cover.x);
-                  const iy1 = Math.max(base.y, cover.y);
-                  const ix2 = Math.min(base.x + base.width, cover.x + cover.width);
-                  const iy2 = Math.min(base.y + base.height, cover.y + cover.height);
-                  if (ix2 <= ix1 || iy2 <= iy1) return [base];
-                  const bx2 = base.x + base.width;
-                  const by2 = base.y + base.height;
-                  const rem: PixelRect[] = [];
-                  if (iy1 > base.y) {
-                    rem.push({ x: base.x, y: base.y, width: base.width, height: iy1 - base.y });
-                  }
-                  if (iy2 < by2) {
-                    rem.push({ x: base.x, y: iy2, width: base.width, height: by2 - iy2 });
-                  }
-                  if (ix1 > base.x) {
-                    rem.push({ x: base.x, y: iy1, width: ix1 - base.x, height: iy2 - iy1 });
-                  }
-                  if (ix2 < bx2) {
-                    rem.push({ x: ix2, y: iy1, width: bx2 - ix2, height: iy2 - iy1 });
-                  }
-                  return rem;
-                };
-                const subtractCoverRects = (
-                  base: PixelRect,
-                  covers: readonly PixelRect[],
-                ): PixelRect[] => {
-                  let remaining: PixelRect[] = [base];
-                  for (const cover of covers) {
-                    if (remaining.length === 0) break;
-                    const next: PixelRect[] = [];
-                    for (const part of remaining) {
-                      next.push(...subtractOneRect(part, cover));
-                    }
-                    remaining = next;
-                  }
-                  return remaining;
-                };
-                const rectFullyCovered = (viewport: PixelRect, masks: readonly PixelRect[]): boolean => {
-                  if (masks.length === 0 || viewport.width <= 0 || viewport.height <= 0) return false;
-                  const uncovered = subtractCoverRects(viewport, masks);
-                  const uncoveredArea = uncovered.reduce(
-                    (sum, r) => sum + Math.max(0, r.width) * Math.max(0, r.height),
-                    0,
-                  );
-                  const totalArea = viewport.width * viewport.height;
-                  return uncoveredArea <= totalArea * 0.02;
-                };
-                const occludersAbove = (
-                  allWindows: readonly WindowDetail[],
-                  subject: WindowDetail,
-                  stackingOrderReliable: boolean,
-                  extraBlockedIds?: ReadonlySet<string>,
-                ): PixelRect[] => {
-                  if (
-                    !stackingOrderReliable ||
-                    typeof subject.order !== "number" ||
-                    !Number.isFinite(subject.order)
-                  ) {
-                    return [];
-                  }
-                  const out: PixelRect[] = [];
-                  for (const other of allWindows) {
-                    if (other.id === subject.id || other.minimized || isOwn(other)) continue;
-                    if (typeof other.order !== "number" || !Number.isFinite(other.order)) continue;
-                    if (other.order <= subject.order) continue;
-                    if (windowBlockedReason(other) !== null || extraBlockedIds?.has(other.id)) continue;
-                    out.push({ x: other.x, y: other.y, width: other.width, height: other.height });
+                /**
+                 * What to black out: the parts of private windows (and of `extraBlockedIds`) that may
+                 * be on show, on the whole desktop or, given `target`, inside that window's box.
+                 */
+                const privateWindowRects = (
+                  layout: DesktopLayout,
+                  extraBlockedIds: ReadonlySet<string>,
+                  target?: WindowDetail,
+                ): ScreenRect[] => {
+                  const isPrivate = (win: WindowDetail): boolean =>
+                    extraBlockedIds.has(win.id) || windowBlockedReason(win) !== null;
+                  const out: ScreenRect[] = [];
+                  for (const win of layout.windows) {
+                    if (win.id === target?.id || win.minimized || isOwn(win) || !isPrivate(win)) continue;
+                    if (target && surelyHides(target, win, layout)) continue;
+                    const parts = visibleParts(win, layout, (other) => isOwn(other) || isPrivate(other));
+                    out.push(...parts.flatMap((part) => (target ? overlap(part, target) : part) ?? []));
                   }
                   return out;
                 };
-                const privateWindowMaskRectsForTarget = (
-                  allWindows: readonly WindowDetail[],
-                  target: WindowDetail,
-                  stackingOrderReliable: boolean,
-                  extraBlockedIds?: ReadonlySet<string>,
-                ): PixelRect[] => {
-                  const out: PixelRect[] = [];
-                  const targetOrderKnown =
-                    stackingOrderReliable &&
-                    typeof target.order === "number" &&
-                    Number.isFinite(target.order);
-                  for (const w of allWindows) {
-                    if (w.id === target.id || w.minimized || isOwn(w)) continue;
-                    if (windowBlockedReason(w) === null && !extraBlockedIds?.has(w.id)) continue;
-                    if (
-                      targetOrderKnown &&
-                      typeof w.order === "number" &&
-                      Number.isFinite(w.order) &&
-                      w.order <= (target.order as number)
-                    ) {
-                      continue;
-                    }
-                    const x1 = Math.max(target.x, w.x);
-                    const y1 = Math.max(target.y, w.y);
-                    const x2 = Math.min(target.x + target.width, w.x + w.width);
-                    const y2 = Math.min(target.y + target.height, w.y + w.height);
-                    if (x2 <= x1 || y2 <= y1) continue;
-                    const visible = subtractCoverRects(
-                      { x: x1, y: y1, width: x2 - x1, height: y2 - y1 },
-                      occludersAbove(allWindows, w, stackingOrderReliable, extraBlockedIds),
-                    );
-                    for (const part of visible) {
-                      out.push({
-                        x: part.x - target.x,
-                        y: part.y - target.y,
-                        width: part.width,
-                        height: part.height,
-                      });
-                    }
-                  }
-                  return out;
-                };
-                const privateWindowScreenRects = (
-                  allWindows: readonly WindowDetail[],
-                  stackingOrderReliable: boolean,
-                  extraBlockedIds?: ReadonlySet<string>,
-                ): PixelRect[] => {
-                  const out: PixelRect[] = [];
-                  for (const w of allWindows) {
-                    if (
-                      w.minimized ||
-                      isOwn(w) ||
-                      (windowBlockedReason(w) === null && !extraBlockedIds?.has(w.id))
-                    ) {
-                      continue;
-                    }
-                    const visible = subtractCoverRects(
-                      { x: w.x, y: w.y, width: w.width, height: w.height },
-                      occludersAbove(allWindows, w, stackingOrderReliable, extraBlockedIds),
-                    );
-                    out.push(...visible);
-                  }
-                  return out;
-                };
+                const excludedAmong = (
+                  whereabouts: ReadonlyMap<string, Whereabouts>,
+                ): ReadonlySet<string> =>
+                  new Set([...whereabouts].filter(([, at]) => at === "excluded").map(([id]) => id));
+                const leftOutNote =
+                  "A browser window whose address could not be checked was left out of this look.";
+                const notOnScreen = (win: WindowDetail): string =>
+                  `"${sanitizeVisualText(win.title, 180)}" (${sanitizeVisualText(win.app, 80)}) is ${
+                    win.otherWorkspace ? "open on another workspace" : "minimized"
+                  }, so it is not on the screen and nothing was looked at. Bring it to the front first to see it.`;
                 const windowListUnavailableReason = (): string =>
                   replaceInternalCaptain(
                     "I could not inspect the open window list to verify private-window masking, so I did not capture the screen.",
@@ -696,28 +615,24 @@ export function createDesktopTools(
                     const wanted = (input.window ?? "").trim();
                     const candidates = layout.windows.filter((win) => !isOwn(win));
                     const chosen: WindowDetail | undefined = wanted
-                      ? (matchWindows(candidates, wanted) as WindowDetail[])[0]
+                      ? bestMatch(candidates, wanted)
                       : (candidates.find((win) => win.active && !win.minimized) ??
                         candidates.find((win) => !win.minimized));
                     if (chosen) {
                       const blocked = windowBlockedReason(chosen);
                       if (blocked !== null) return blocked;
+                      if (chosen.minimized) return notOnScreen(chosen);
                       if (typeof sight.lookAtWindowWithSom === "function") {
-                        const chosenList = await readWindowControls(chosen);
+                        const [chosenList, whereabouts] = await Promise.all([
+                          readWindowControls(chosen),
+                          readWhereabouts(otherBrowsersOnShow(layout, chosen)),
+                        ]);
                         const controls: Control[] = chosenList?.controls ?? [];
-                        const chosenIsBrowser = isBrowserWindow(chosen);
                         // RB56: she is shown marks, not this numbered list, and it renumbered the
                         // helper's.
                         forgetListed();
-                        if (
-                          controlsHaveExcludedTarget(
-                            controls,
-                            chosenList?.text ?? [],
-                            chosenIsBrowser,
-                          )
-                        ) {
-                          return exclusionRefusal();
-                        }
+                        const chosenPlace = judgeControls(chosen, chosenList);
+                        if (chosenPlace === "excluded") return exclusionRefusal();
                         let somSeen;
                         const looked = await showAt("look", chosen);
                         if (stopped()) return "Nothing was looked at: stopped.";
@@ -728,24 +643,18 @@ export function createDesktopTools(
                         if (!herNow) {
                           return windowListUnavailableReason();
                         }
-                        const extraBlockedIds = await findControlExcludedWindowIds(
-                          herNow.windows,
-                          chosen.id,
-                        );
-                        const maskRects = privateWindowMaskRectsForTarget(
-                          herNow.windows,
-                          chosen,
-                          herNow.stackingOrderReliable !== false,
-                          extraBlockedIds,
-                        );
-                        if (
-                          rectFullyCovered(
-                            { x: 0, y: 0, width: chosen.width, height: chosen.height },
-                            maskRects,
-                          )
-                        ) {
-                          return fullyMaskedReason();
-                        }
+                        const others = otherBrowsersOnShow(herNow, chosen);
+                        const outOfSight = outOfSightBrowsers(others, whereabouts, herNow, chosen);
+                        const covered = [
+                          ...privateWindowRects(herNow, excludedAmong(whereabouts), chosen),
+                          ...outOfSight.flatMap((win) => likelyParts(win, herNow, chosen)),
+                        ];
+                        if (isCovered(chosen, covered)) return fullyMaskedReason();
+                        const maskRects = covered.map((rect) => ({
+                          ...rect,
+                          x: rect.x - chosen.x,
+                          y: rect.y - chosen.y,
+                        }));
                         try {
                           somSeen = await sight.lookAtWindowWithSom({
                             window: chosen,
@@ -765,11 +674,18 @@ export function createDesktopTools(
                           tripVisualTaintIfNeeded("window_som", chosen.app, chosen.title);
                         }
                         if (
-                          customTextHasExcludedUrl(somSeen.text) ||
-                          customTextHasExcludedUrl(somSeen.description) ||
-                          (chosenIsBrowser &&
-                            (textHasStandaloneExcludedAddress(somSeen.text) ||
-                              textHasStandaloneExcludedAddress(somSeen.description)))
+                          pictureNamesExcluded(
+                            somSeen,
+                            [
+                              ...(chosenPlace === "unknown" ? [chosen] : []),
+                              ...others.filter(
+                                (win) =>
+                                  !outOfSight.includes(win) && whereabouts.get(win.id) !== "allowed",
+                              ),
+                            ],
+                            herNow,
+                            chosen,
+                          )
                         ) {
                           return exclusionRefusal();
                         }
@@ -800,6 +716,7 @@ export function createDesktopTools(
                             : maskRects.length > 0
                               ? "No readable text (a visible private or excluded window region was masked out for privacy)."
                               : "No readable text.",
+                          outOfSight.length > 0 ? leftOutNote : "",
                         ]
                           .filter(Boolean)
                           .join("\n");
@@ -824,31 +741,23 @@ export function createDesktopTools(
                   if (frontWindow) {
                     const frontBlocked = windowBlockedReason(frontWindow);
                     if (frontBlocked !== null) return frontBlocked;
-                    if (exclusionPolicy) {
-                      const frontList = await readWindowControls(frontWindow);
-                      if (
-                        frontList &&
-                        controlsHaveExcludedTarget(
-                          frontList.controls,
-                          frontList.text,
-                          isBrowserWindow(frontWindow),
-                        )
-                      ) {
-                        return exclusionRefusal();
-                      }
-                    }
                   }
-                  const extraScreenBlockedIds = await findControlExcludedWindowIds(
-                    screenWindows,
-                    frontWindow?.id,
+                  const browsers = otherBrowsersOnShow(layout, undefined).filter(
+                    (win) => win.id !== frontWindow?.id,
                   );
-                  const screenMaskRects = privateWindowScreenRects(
-                    screenWindows,
-                    layout.stackingOrderReliable !== false,
-                    extraScreenBlockedIds,
-                  );
+                  const [frontList, whereabouts] = await Promise.all([
+                    frontWindow && exclusionPolicy ? readWindowControls(frontWindow) : null,
+                    readWhereabouts(browsers),
+                  ]);
+                  const frontPlace = frontWindow ? judgeControls(frontWindow, frontList) : "allowed";
+                  if (frontPlace === "excluded") return exclusionRefusal();
+                  const outOfSight = outOfSightBrowsers(browsers, whereabouts, layout);
+                  const screenMaskRects = [
+                    ...privateWindowRects(layout, excludedAmong(whereabouts)),
+                    ...outOfSight.flatMap((win) => likelyParts(win, layout)),
+                  ];
                   if (
-                    rectFullyCovered(
+                    isCovered(
                       {
                         x: layout.originX ?? 0,
                         y: layout.originY ?? 0,
@@ -877,15 +786,18 @@ export function createDesktopTools(
                     // Whole-screen capture is never allowlisted: always trips outside-text & visual taint.
                     tripVisualTaintIfNeeded("screen", frontWindow?.app, frontWindow?.title);
                   }
-                  const anyVisibleBrowser =
-                    screenWindows.length === 0 ||
-                    screenWindows.some((w) => !w.minimized && !isOwn(w) && isBrowserWindow(w));
                   if (
-                    customTextHasExcludedUrl(seen.text) ||
-                    customTextHasExcludedUrl(seen.description) ||
-                    (anyVisibleBrowser &&
-                      (textHasStandaloneExcludedAddress(seen.text) ||
-                        textHasStandaloneExcludedAddress(seen.description)))
+                    pictureNamesExcluded(
+                      seen,
+                      [
+                        ...(frontWindow && frontPlace === "unknown" ? [frontWindow] : []),
+                        ...browsers.filter(
+                          (win) =>
+                            !outOfSight.includes(win) && whereabouts.get(win.id) !== "allowed",
+                        ),
+                      ],
+                      layout,
+                    )
                   ) {
                     return exclusionRefusal();
                   }
@@ -907,6 +819,7 @@ export function createDesktopTools(
                       : screenMaskRects.length > 0
                         ? "No readable text (a visible private or excluded window region was masked out for privacy)."
                         : "No readable text.",
+                    outOfSight.length > 0 ? leftOutNote : "",
                   ]
                     .filter(Boolean)
                     .join("\n");
@@ -938,7 +851,7 @@ export function createDesktopTools(
                   const candidates = layout.windows.filter((win) => !isOwn(win));
                   cachedChosen =
                     (wanted
-                      ? (matchWindows(candidates, wanted) as WindowDetail[])[0]
+                      ? bestMatch(candidates, wanted)
                       : (candidates.find((win) => win.active && !win.minimized) ??
                         candidates.find((win) => !win.minimized))) ?? null;
                   return cachedChosen;
@@ -991,7 +904,7 @@ export function createDesktopTools(
                         const lines = diags
                           .slice(0, 30)
                           .map((d) => `- ${d.uri}:${d.line} [${d.severity}] ${d.message}`);
-                        if (textHasExcludedUrl(lines.join("\n"))) {
+                        if (customTextHasExcludedUrl(lines.join("\n"))) {
                           return exclusionRefusal();
                         }
                         host.noteOutsideText();
@@ -1080,30 +993,17 @@ export function createDesktopTools(
                     const chosen = await resolveChosenWindow();
                     if (!chosen) return null;
                     if (windowBlockedReason(chosen) !== null) return null;
-                    const list = adapter
-                      ? await adapter.accessibilityTree
-                          .controls({ pid: chosen.pid, title: chosen.title })
-                          .catch(() => null)
-                      : services.hands
-                        ? await services.hands
-                            .controls({ pid: chosen.pid, title: chosen.title })
-                            .catch(() => null)
-                        : null;
+                    const list = await readWindowControls(chosen);
                     if (!list || (list.controls.length === 0 && list.text.length === 0)) {
                       // RB56: nothing of it is shown to her, and it renumbered the helper's.
                       forgetListed();
                       return null;
                     }
-                    if (
-                      controlsHaveExcludedTarget(
-                        list.controls,
-                        list.text,
-                        isBrowserWindow(chosen),
-                      )
-                    ) {
-                      forgetListed();
-                      return exclusionRefusal();
-                    }
+                    const place = judgeControls(chosen, list);
+                    if (place !== "allowed") forgetListed();
+                    if (place === "excluded") return exclusionRefusal();
+                    // Its address field was not among them: the picture shows where it is.
+                    if (place === "unknown") return null;
                     host.noteOutsideText();
                     rememberListed(chosen.id, list.controls);
                     return formatControlsForSight(chosen, list.controls, list.text);
@@ -1159,7 +1059,7 @@ export function createDesktopTools(
               windows
                 .map(
                   (window) =>
-                    `- ${window.active ? "[in front] " : ""}${window.minimized ? "[minimized] " : ""}${window.title} (${window.app})`,
+                    `- ${window.active ? "[in front] " : ""}${whyNotShowing(window)}${window.title} (${window.app})`,
                 )
                 .join("\n")
             );
@@ -1170,7 +1070,7 @@ export function createDesktopTools(
           if (input.action === "close" && matches.length > 1) {
             return `Nothing was closed: ${matches.length} windows match "${input.window ?? ""}". Say which one: ${matches.map(nameOf).join("; ")}.`;
           }
-          const target = matches[0];
+          const target = matches.find((window) => !window.minimized) ?? matches[0];
           if (!target) {
             return `No open window matches "${input.window ?? ""}". Open ones: ${windows.map((window) => window.app).join(", ") || "none"}.`;
           }
@@ -1200,8 +1100,12 @@ export function createDesktopTools(
                   targetWindow: target,
                 })
               : await actOnWindow(scriptDir, target.id, input.action);
-          return done
-            ? `Done: ${input.action} "${target.title}" (${target.app}).`
+          if (done) return `Done: ${input.action} "${target.title}" (${target.app}).`;
+          const stillOpen = (await getWindows().catch(() => [])).some(
+            (window) => window.id === target.id,
+          );
+          return stillOpen
+            ? `Nothing was done: this desktop does not let you ${input.action} "${target.title}" (${target.app}).`
             : "That window is gone.";
         },
       ),

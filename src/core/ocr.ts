@@ -363,12 +363,15 @@ export function ctcGreedyDecode(
   };
 }
 
-function groupBoxesIntoLines(boxes: readonly OcrBox[]): OcrBox[][] {
+/** Puts boxes that stand side by side into rows, top to bottom, each from left to right. */
+export function groupBoxesIntoLines<
+  T extends Pick<OcrBox, "left" | "top" | "right" | "bottom">,
+>(boxes: readonly T[]): T[][] {
   if (boxes.length === 0) return [];
   const sorted = [...boxes].sort(
     (a, b) => (a.top + a.bottom) / 2 - (b.top + b.bottom) / 2 || a.left - b.left,
   );
-  const rows: { midY: number; height: number; boxes: OcrBox[] }[] = [];
+  const rows: { midY: number; height: number; boxes: T[] }[] = [];
   for (const box of sorted) {
     const midY = (box.top + box.bottom) / 2;
     const h = Math.max(8, box.bottom - box.top);
