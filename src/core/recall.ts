@@ -38,7 +38,7 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "./memory.ts";
-import { asksAboutUser, whoseNote, type WhoseNote } from "./memory/noteParties.ts";
+import { asksAboutUser, whoseNote, type WhoseNote } from "./memory/noteSubject.ts";
 import {
   describeNoteAge,
   namesOfUser,

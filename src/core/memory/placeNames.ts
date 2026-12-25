@@ -79,8 +79,22 @@ const CITIES =
   "Toulouse|Trento|Trier|Trieste|Tripoli|Tromso|Trondheim|Tucson|Tunis|Turin|Turku|Uppsala|Utrecht|" +
   "Valencia|Valletta|Vancouver|Venice|Verona|Vienna|Vilnius|Warsaw|Washington|Washington DC|" +
   "Waterloo|Wellington|Wiesbaden|Winnipeg|Wolfsburg|Wroclaw|Wuhan|Wuppertal|Wurzburg|Yerevan|" +
-  "Yokohama|York|Zagreb|Zaragoza|Zurich|Geneve|Goteborg|Koln|Kobenhavn|Lisboa|Milano|Munchen|" +
-  "Napoli|Nurnberg|Roma|Torino|Venezia|Warszawa|Wien|Praha";
+  "Yokohama|York|Zagreb|Zaragoza|Zurich";
+
+/** What some of them are called at home, so that "München" and "Munich" are one place. */
+const NAMES_AT_HOME: ReadonlyMap<string, string> = new Map(
+  (
+    "geneve geneva|goteborg gothenburg|koln cologne|kobenhavn copenhagen|lisboa lisbon|" +
+    "milano milan|munchen munich|napoli naples|nurnberg nuremberg|roma rome|torino turin|" +
+    "venezia venice|warszawa warsaw|wien vienna|praha prague"
+  )
+    .split("|")
+    .map((pair): [string, string] => {
+      const [atHome = "", name = ""] = pair.split(" ");
+      return [atHome, name];
+    }),
+);
+const AT_HOME = new RegExp(String.raw`\b(?:${[...NAMES_AT_HOME.keys()].join("|")})\b`, "g");
 
 /** Both a city and a country, or a city that carries its region's name: it may stand for either. */
 const CITY_STATES = "Hong Kong|Luxembourg|Macau|Monaco|San Marino|Singapore|Quebec";
@@ -95,12 +109,15 @@ export function foldPlace(name: string): string {
     .replace(/ł/g, "l")
     .replace(/ß/g, "ss")
     .replace(/æ/g, "ae")
-    .replace(/['’]s$/, "")
+    .replace(/['’]s$|\./g, "")
+    .replace(AT_HOME, (name) => NAMES_AT_HOME.get(name) ?? name)
     .replace(/\s+/g, " ")
     .trim();
 }
 
-const setOf = (names: string): ReadonlySet<string> => new Set(names.split("|").map(foldPlace));
+/** The lists are plain letters: folding each name in full would cost more than all else here. */
+const setOf = (names: string): ReadonlySet<string> =>
+  new Set(names.toLowerCase().replaceAll(".", "").split("|"));
 const REGION_NAMES = setOf(REGIONS);
 const CITY_NAMES = setOf(`${CITIES}|${CITY_STATES}`);
 
