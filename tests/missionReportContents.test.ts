@@ -44,6 +44,12 @@ describe("a value in a report", () => {
     ["The PIN for the door is 4711.", "The PIN for the door is [hidden]."],
     ["the door code is 4711", "the door code is [hidden]"],
     ["seed phrase: apple river stone", "seed phrase: [hidden]"],
+    ["wifi password - purple horse", "wifi password - [hidden]"],
+    ["API key \u2013 Blue42Sky", "API key \u2013 [hidden]"],
+    ["PIN - 4711", "PIN - [hidden]"],
+    ["pin code 4711", "pin code [hidden]"],
+    ["login: tom, Hunter2!", "login: tom, [hidden]"],
+    ["Password | Hunter2!", "Password | [hidden]"],
   ])("is hidden however the line says that it is one: %s", async (line, shown) => {
     expect(await found("Write a summary of notes.txt to report.md", { "notes.txt": `first\n${line}\n` })).toEqual(["- first", `- ${shown}`]);
   });
@@ -60,6 +66,7 @@ describe("a value in a report", () => {
   it.each([
     "the password for the shop is unchanged", "username / password required", "Login via https://example.com/login", "user guide / chapter2",
     "account number: 12345", "login count: 1,200", "token count is 4096", "pass: 12, led_pin: 4", "2024 was the secret year", "API key is required for this",
+    "Password - required for the shop", "The secret - as always - is patience", "pin 4711 connectors", "Name | Password",
   ])("is shown in a line that only speaks of one: %s", async (line) => {
     expect(await found("Write a summary of notes.txt to report.md", { "notes.txt": `first\n${line}\n` })).toEqual(["- first", `- ${line}`]);
   });

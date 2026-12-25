@@ -260,18 +260,18 @@ const SECRET_NAME = `(?:${PASSWORD}|pin(?:[\\s-]?code)?|secret|(?:api|access|doo
 const OF_WHAT = "(?:\\s*\\([^()]{1,40}\\)|\\s+(?:for|of|to|on|at|f\u00FCr|von|zum?r?)(?:\\s+[\\p{L}\\p{N}'\u2019-]+){1,4}?)?";
 const SECRET_VALUE = "([\"'`]?)([^\\s\"'`]{4,})";
 /** "The password for the wifi is x" */
-const SECRET_SAID_RE = new RegExp(`\\b(${SECRET_NAME}${OF_WHAT}(?:\\s+(?:is|was|ist|lautet)\\s*:?\\s+|\\s*(?:[:=]|->|\u2192)\\s*))${SECRET_VALUE}`, "giu");
+const SECRET_SAID_RE = new RegExp(`\\b(${SECRET_NAME}${OF_WHAT}(?:\\s+(?:(?:is|was|ist|lautet)\\s*:?|[-\u2013\u2014])\\s+|\\s*(?:[:=]|->|\u2192)\\s*))${SECRET_VALUE}`, "giu");
 /** "x is the password for the wifi" */
 const SECRET_FIRST_RE = new RegExp(
   `(?<![^\\s"'\`])()${SECRET_VALUE}(?=["'\`]?\\s+(?:is|was|as|ist)\\s+(?:the|my|our|your|a|das|die|der|mein\\p{L}*|unser\\p{L}*)\\s+(?:[\\p{L}\\p{N}-]+\\s+)?${SECRET_NAME}(?!\\s+(?!(?:for|of|to|on|at)\\b)\\p{L})\\b)`,
   "giu",
 );
 /** "login ann / x", "pass x": hidden only when x looks like nothing but a password. */
-const LOGIN_RE = new RegExp(`\\b((?:pass|${PASSWORD}|(?:log[\\s-]?in|credentials?|creds|username)${OF_WHAT}\\s*:?\\s+[^\\s/|,:]+)(?:\\s*[/|:]\\s*|\\s+))${SECRET_VALUE}`, "giu");
+const LOGIN_RE = new RegExp(`\\b((?:pass|${PASSWORD}|(?:log[\\s-]?in|credentials?|creds|username)${OF_WHAT}\\s*:?\\s+[^\\s/|,:]+)(?:\\s*(?:[/|:,]|\\s-\\s)\\s*|\\s+))${SECRET_VALUE}`, "giu");
 /** The words of a seed phrase are ordinary ones, so all of the line behind the name belongs to it. */
 const SEED_RE = /\b((?:seed|recovery|backup)\s+(?:phrase|words|key)s?\s*(?:\s(?:is|are|was|were)\s|[:=])\s*)\S.*/iu;
 /** "password = correct horse battery": when the start of a value is hidden, the rest belongs to it. */
-const HIDDEN_START_RE = new RegExp(`^([\\s>*#-]*(?:[\\p{L}\\p{N}_-]+\\s+){0,3}${PASSWORD}\\s*[:=]\\s*)\\[hidden\\]\\s.*`, "iu");
+const HIDDEN_START_RE = new RegExp(`^([\\s>*#-]*(?:[\\p{L}\\p{N}_-]+\\s+){0,3}${PASSWORD}\\s*(?:[:=]|\\s[-\u2013\u2014]\\s)\\s*)\\[hidden\\]\\s.*`, "iu");
 /** "The password is required": what may stand there and is no password. */
 const NO_PASSWORD_RE =
   /^(?:not|still|always|never|also|only|then|that|what|with|under|from|required|requested|needed|necessary|missing|optional|empty|blank|wrong|correct|incorrect|valid|invalid|known|unknown|changed|unchanged|reset|stored|saved|sent|kept|hidden|encrypted|hashed|expired|same|different|case|safe|secure|strong|weak|long|short|shown|asked|checked|used|being|written|given|shared|ready|here|there|below|above|important|secret|private|erforderlich|n\u00F6tig|falsch|richtig|nicht|noch)$/iu;
@@ -293,7 +293,7 @@ function safeLine(text: string): string {
       .replace(SECRET_SAID_RE, hide)
       .replace(SECRET_FIRST_RE, hide)
       .replace(LOGIN_RE, hideOdd)
-      .replace(/\b(PIN\s+)(\d{4,8})\b/g, `$1${HIDDEN}`)
+      .replace(/\b((?:PIN|[Pp]in[\s-]?[Cc]ode)\s+)(\d{4,8})\b/g, `$1${HIDDEN}`)
       .replace(SEED_RE, `$1${HIDDEN}`)
       .replace(HIDDEN_START_RE, `$1${HIDDEN}`);
   let out = "";
@@ -347,7 +347,7 @@ function safeLines(lines: readonly string[]): string[] {
       const secret = names.flatMap((name, i) => (ALWAYS_SECRET_RE.test(name) ? [i] : []));
       if (names.length < 2 || secret.length === 0 || names.some((name) => wordsIn(name).length > 3)) continue;
       table = { breaks, count: names.length, secret };
-      return line;
+      return safeLine(line);
     }
     const isBelow = below === "line" || (below === "word" && /^\S{4,}$/.test(line));
     const names = SECRET_BELOW_RE.exec(line);
