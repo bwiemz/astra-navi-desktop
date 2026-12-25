@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { extractMentionedFiles, extractMissionConstraints } from "../src/core/missionConstraints.ts";
+import { applySurgicalEditToText } from "../src/core/missionSurgicalEdits.ts";
 import { goalOnFile, goalResult } from "./helpers/missionGoalText.ts";
 
 const leftOut = (goal: string): unknown => decomposeNaturalLanguageGoal({ goal }).nodes.find((n) => n.scopedInputs?.["leftOut"])?.scopedInputs?.["leftOut"];
@@ -83,6 +84,37 @@ describe("the names of files", () => {
     ["Replace foo with bar in *.txt", /one by one, not "\*\.txt"/],
   ])("are never cut to a part that also is a name: %s", (goal, reason) => {
     expect(goalResult(goal, { ".txt": "foo\n" })).toMatch(reason);
+  });
+});
+
+describe("the text a change looks for", () => {
+  it.each([
+    ["http://a https://b", "http with https", "https://a https://b"],
+    ["Ann Anna Annual", "Ann with Eva", "Eva Anna Annual"],
+    ["80 180 80px", "80 with 90", "90 180 90px"],
+    ["f\u00FCr f\u00FCrs", "f\u00FCr with for", "for f\u00FCrs"],
+    ["port port_max", '"port" with "PORT"', "PORT port_max"],
+  ])("is a word of its own where there is one: %s", (before, change, after) => {
+    expect(goalOnFile(`Replace ${change} in a.txt`, "a.txt", `${before}\n`)).toBe(`${after}\n`);
+  });
+
+  it("may be the inside of longer words where it stands nowhere else, except in the new text itself", () => {
+    expect(goalOnFile("Replace foo with bar in a.txt", "a.txt", "fooBar food\n")).toBe("barBar bard\n");
+    expect(goalOnFile("Replace colour with colours in a.txt", "a.txt", "colours colourful\n")).toBe("colours coloursful\n");
+  });
+
+  it("is named on the card where it stays inside a longer word", () => {
+    const edit = { op: "replace_text", relativePath: "a.txt", find: "foo", replace: "bar" } as const;
+    expect(applySurgicalEditToText("foo\nfood\n", edit)).toMatchObject({ nextContent: "bar\nfood\n", notes: ['"foo" is also part of a longer word on line 2. That stays as it is.'] });
+    expect(applySurgicalEditToText("foo\nfoo\n", edit)).toEqual({ ok: true, nextContent: "bar\nbar\n", changed: true });
+  });
+
+  it("may be the name of a value in code: that gets the value, or the question which of the two is meant", () => {
+    const code = 'export const host = "localhost";\n';
+    expect(goalOnFile("Change host to example.com in a.ts", "a.ts", code)).toBe('export const host = "example.com";\n');
+    expect(goalOnFile("Change host to origin in a.ts", "a.ts", code)).toMatch(/^REFUSED .*new value, write: Set host.*change the name, write: Replace "host"/);
+    expect(goalOnFile('Replace "host" with "origin" in a.ts', "a.ts", code)).toBe('export const origin = "localhost";\n');
+    expect(goalOnFile("Change load to fetch in a.ts", "a.ts", "function load() {}\nload();\n")).toBe("function fetch() {}\nfetch();\n");
   });
 });
 

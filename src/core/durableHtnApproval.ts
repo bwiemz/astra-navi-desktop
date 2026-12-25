@@ -64,11 +64,11 @@ export interface StepForApproval {
 }
 
 /** The plan for a step's file edits; null when it has none. */
-export function planStepEdits(inputs: ScopedInputs, files: MissionFiles, earlierSteps: Readonly<Record<string, string>>): EditPlan | null {
+export function planStepEdits(inputs: ScopedInputs, files: MissionFiles): EditPlan | null {
   const raw = inputs["edits"];
   if (!Array.isArray(raw) || raw.length === 0) return null;
   const specs = readEditSpecs(raw);
-  return specs.ok ? planEdits(specs.edits, files, earlierSteps) : specs;
+  return specs.ok ? planEdits(specs.edits, files) : specs;
 }
 
 export function alreadyDoneReason(unchanged: readonly string[]): string {
@@ -115,7 +115,6 @@ export function prepareStepApproval(
   context: {
     readonly files: MissionFiles;
     readonly root: string;
-    readonly earlierSteps: Readonly<Record<string, string>>;
     readonly extraNotes?: readonly string[];
   },
 ): PreparedApproval {
@@ -154,7 +153,7 @@ export function prepareStepApproval(
     );
   }
 
-  const plan = planStepEdits(inputs, context.files, context.earlierSteps);
+  const plan = planStepEdits(inputs, context.files);
   if (plan && !plan.ok) return { kind: "not_possible", reason: plan.error };
   const changes = plan?.changes ?? [];
   if (plan && changes.length === 0 && commandLine === undefined) {

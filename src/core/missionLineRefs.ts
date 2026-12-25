@@ -1,4 +1,4 @@
-import { FILE_PATH_TOKEN_SOURCE } from "./missionConstraints.ts";
+import { FILE_PATH_TOKEN_SOURCE } from "./missionPaths.ts";
 
 /**
  * Line numbers in a mission goal (`src/core/missionLineRefs.ts`).
@@ -33,18 +33,22 @@ export function closingQuoteIndex(text: string, open: number): number {
   const opening = text[open] ?? "";
   const closing = CLOSING_QUOTE[opening];
   if (closing === undefined) return -1;
+  const single = opening === "'" || opening === "\u2018";
   let firstCandidate = -1;
-  for (let i = open + 1; i < text.length && text[i] !== "\n"; i += 1) {
+  for (let i = open + 1; i < text.length; i += 1) {
+    // A text in double quotes may have several lines; an apostrophe must not swallow the next one.
+    if (text[i] === "\n" && (single || firstCandidate >= 0)) break;
     if (text[i] !== closing || text[i - 1] === "\\") continue;
     const next = text[i + 1];
     if (next === undefined || /[\s)\]},.;:!?]/.test(next)) return i;
     if (firstCandidate < 0) firstCandidate = i;
   }
-  return opening === "'" || opening === "\u2018" ? -1 : firstCandidate;
+  return single ? -1 : firstCandidate;
 }
 
 /** The text with everything in quotes, quotes included, replaced by `QUOTED`. */
 export function maskQuotedText(text: string): string {
+  if (!/["'`\u201C\u2018]/.test(text)) return text;
   let out = "";
   for (let i = 0; i < text.length; i += 1) {
     const prev = text[i - 1];
@@ -59,6 +63,54 @@ export function maskQuotedText(text: string): string {
   }
   return out;
 }
+
+/** How a restriction begins, and a step. */
+const RULE_LEAD = "(?:please\\s+)?(?:do\\s+not|don['\u2019]?t|never|without|avoid|leave|(?:under|on|at)\\s+no|no\\s+(?:other|further|more|network|internet|web|commands?|changes|edits))(?![a-z\\d])";
+const STEP_LEAD = "(?:please\\s+)?(?:replace|change|set|add|append|write|swap|rename|update|insert|turn|delete|remove|create|extract|read|run|execute)\\b";
+const SENTENCE_START = "(?<=^|[.!?;,]\\s|\\n\\s?(?:(?:[-*\u2022]|\\d+[.)])\\s)?)";
+/** What a part of a goal is called: "Task", "one more thing", "important". */
+const LABEL =
+  "(?:(?:my|the|your|our|this|that|it|is|one|an?|another|some|please|most|very|only|new|next|last|general|hard|more)\\s+)*" +
+  "(?:task|goal|to-?do|job|mission|objective|request|instructions?|notes?|n\\.?b\\.?|p\\.?s\\.?|rules?|constraints?|restrictions?|limits?|conditions?|requirements?|reminder|warning|caution|attention|important(?:ly)?|remember|again|also|(?:i|to)\\s+repeat|thing|don['\u2019]?t\\s+forget|do\\s+(?:this|the\\s+following))" +
+  "(?:\\s+(?:for\\s+(?:you|today)|today|is))?";
+const OPENER =
+  "(?:however|by\\s+the\\s+way|btw|oh(?:,?\\s+and)?|as\\s+(?:always|usual|ever)|in\\s+(?:any|every)\\s+case|at\\s+all\\s+times|first\\s+of\\s+all|above\\s+all|(?:most\\s+)?importantly|whatever\\s+(?:you\\s+do|happens)|no\\s+matter\\s+what|also|again|so|additionally|besides|furthermore|moreover)";
+
+type Rewrite = readonly [match: RegExp, put: (part: (group: number) => string) => string];
+/**
+ * What says nothing by itself is taken out, and what holds a sentence of its own becomes one. All of
+ * it is looked for outside quotes only: what is written or searched for stays as it is.
+ */
+const REWRITES: readonly Rewrite[] = [
+  [/(?<!\s)\s{2,}|\t/dg, (part) => (part(0).includes("\n") ? "\n" : " ")],
+  [/(?<=\d)\s?[\u2013\u2014]\s?(?=\d)/dg, () => "-"],
+  // "Fix d.ts (do not touch a.ts)", "fix d.ts - do not touch a.ts", "**do not** touch a.ts"
+  [new RegExp(`\\s*(?:\\(((?:${RULE_LEAD}|(?:stay|work)\\s+offline)[^()]*)\\)|\\[(${RULE_LEAD}[^[\\]]*)\\])`, "dgi"), (part) => `. ${part(1)}${part(2)}. `],
+  [new RegExp(`(?<=\\S) -{1,2} (?=${RULE_LEAD})`, "dgi"), () => ". "],
+  [new RegExp(`(?<![\\w*/.])([*_]{1,3})(${RULE_LEAD}[^*_\\n]*)\\1(?:(\\s)(?=(?-i:[A-Z]))|(?![\\w/]))`, "dgi"), (part) => `${part(2)}${part(3) && ". "}`],
+  // "Task: replace x with y", "important: do not touch a.ts", "however, do not touch a.ts"
+  [new RegExp(`${SENTENCE_START}(?:${LABEL}\\s?:\\s+(?:[-*\u2022]\\s+)?|${OPENER}\\s?,?\\s+)+(?=${RULE_LEAD}|${STEP_LEAD})`, "dgi"), () => ""],
+  // "Change only a.txt: replace x with y"
+  [/^((?:please\s+)?(?:only\s+(?:edit|change|modify|touch|update)|(?:edit|change|modify|touch|update)\s+only)\s+[\w./\uE000-]+):\s+(?=\S)/dgim, (part) => `${part(1)}. `],
+  // "Update a.txt: replace x with y", "fix the typo in a.txt: ..."
+  [
+    new RegExp(`^(?:please\\s+)?(?:update|edit|change|modify|fix|correct)\\s+(?:(?:the|an?|this)\\s+(?:typos?|mistakes?|errors?|names?|text|spelling|wording)\\s+in\\s+)?(?:the\\s+file\\s+)?(${FILE_PATH_TOKEN_SOURCE}|\uE000+):\\s+(?=${STEP_LEAD})`, "dgim"),
+    (part) => `In ${part(1)}, `,
+  ],
+];
+
+function rewrite(text: string, [match, put]: Rewrite): string {
+  let out = "";
+  let at = 0;
+  for (const m of maskQuotedText(text).matchAll(match)) {
+    out += text.slice(at, m.index) + put((group) => text.slice(...(m.indices?.[group] ?? [0, 0])));
+    at = m.index + m[0].length;
+  }
+  return out + text.slice(at);
+}
+
+/** A goal as whatever reads it starts from it, so that all of it agrees on the parts. */
+export const tidyGoal = (goal: string): string => REWRITES.reduce(rewrite, goal.replace(/\r\n?/g, "\n").trim()).trim();
 
 const NUMBER_WORDS = [
   "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
@@ -120,28 +172,32 @@ export function findNumberedReferences(masked: string): FoundReference[] {
   for (const m of masked.matchAll(FIRST_LINES_RE)) {
     add(m.index, m.index + m[0].length, [[1, readCount(m[1] ?? "")]]);
   }
+  let listedUntil = 0;
   for (const m of masked.matchAll(NUMBERED_START_RE)) {
+    if (m.index < listedUntil) continue;
     const plural = /^lines/i.test(m[0]);
-    const fromLead = /\b(?:from|between)\s+(?:the\s+)?$/i.test(masked.slice(0, m.index));
+    const lead = masked.slice(Math.max(0, m.index - 20), m.index);
+    const fromLead = /\b(?:from|between)\s+(?:the\s+)?$/i.test(lead);
     const spans: LineSpan[] = [];
     let last = readCount(m[1] ?? "");
     spans.push([last, last]);
     let end = m.index + m[0].length;
     let either = false;
     let next: RegExpExecArray | null;
-    while ((next = NEXT_NUMBER_RE.exec(masked.slice(end))) !== null) {
+    while ((next = NEXT_NUMBER_RE.exec(masked.slice(end, end + 60))) !== null) {
       const joiner = (next[1] ?? "").trim().toLowerCase();
       const isRange = /^(?:-|\u2013|\u2014|\.\.|to|through|thru|until|till)$/.test(joiner);
       // "Change line 2 to 5" gives line 2 a new text; "lines 2 to 5" is four lines.
       if (/^[a-z]/.test(joiner) && isRange && !plural && !fromLead && !next[2]) break;
       const value = readCount(next[3] ?? "");
-      const between = joiner === "and" && /\bbetween\s+(?:the\s+)?$/i.test(masked.slice(0, m.index));
+      const between = joiner === "and" && /\bbetween\s+(?:the\s+)?$/i.test(lead);
       if (isRange || between) spans[spans.length - 1] = spanOf(last, value);
       else spans.push([value, value]);
       if (joiner.endsWith("or")) either = true;
       last = value;
       end += next[0].length;
     }
+    listedUntil = end;
     const text = masked.slice(m.index, end);
     add(m.index, end, spans, either ? `"${text}" leaves open which line you mean.` : undefined);
   }
@@ -174,18 +230,25 @@ export interface LineScope {
   readonly rest: string;
 }
 
+/** "On line 2 instead of line 3", "on line 2, not on line 3": named to be told apart. */
+const CONTRAST_RE = /(?:\b(?:but|and)\s+)?\b(?:instead\s+of|rather\s+than|not)\s+(?:(?:on|in|at)\s+)?(?:the\s+)?$/i;
 const RELATION_BEFORE_RE =
   /\b(above|below|after|before|under|underneath|over|following|preceding|past|beyond|until|till|up\s+to|down\s+to|starting\s+(?:at|from|on|with)|since|near|around|next\s+to|close\s+to|except(?:\s+(?:for|on|in))?|besides|apart\s+from|other\s+than)\s+(?:the\s+)?$/i;
 const RELATION_AFTER_RE =
   /^\s+(onwards?|and\s+(?:below|above|after|before|up|down|later|onwards?|following)|or\s+(?:later|earlier|below|above|so)|(?:to|until|till|through)\s+(?:the\s+)?(?:end|last|bottom))\b/i;
 const LOCATED_BEFORE_RE = /\b(?:on|in|at|of|from|for|within|inside|between|across|only|just)\s+(?:only\s+|just\s+)?(?:the\s+)?$/i;
-const EDITED_BEFORE_RE =
-  /(?:^|\b(?:and|then|please|also|to|now|just)\s+|[,:;]\s*)(?:please\s+)?(?:set|setting|change|changing|update|updating|replace|replacing|modify|modifying|edit|editing|make|rewrite|swap|switch|turn|overwrite)\s+(?:only\s+|just\s+)?(?:the\s+)?(?:text\s+(?:on|of|in)\s+)?$/i;
+/** Between the verb and the line it gives a new text: "replace the whole text of line 2". */
+export const LINE_ITSELF = "(?:(?:only|just|the|all|whole|entire|full|existing|current|text|contents?|words?|of|on|in)\\s+)*";
+const EDITED_BEFORE_RE = new RegExp(
+  "(?:^|\\b(?:and|then|please|also|to|now|just)\\s+|[,:;]\\s*)(?:please\\s+)?" +
+    `(?:set|setting|change|changing|update|updating|replace|replacing|modify|modifying|edit|editing|make|rewrite|swap|switch|turn|overwrite)\\s+${LINE_ITSELF}$`,
+  "i",
+);
 /** After these words comes the new text: "replace line 2 with line two". */
 const CONTENT_BEFORE_RE = /(?:\b(?:with|to|as|by|into|say|says|saying|read|reads|reading|be)|[=:(])\s*$/i;
 const ADDS_TO_LINE_RE = /\b(?:add|append|insert|attach|prepend|move|put|copy)\b[^\n]*\bto\s+(?:the\s+)?$/i;
 
-const WHOLE_FILE_LINES_RE = /\b(?:on|in|at|across|from)\s+(?:each|every|any|all)(?:\s+(?:of\s+)?the)?(?:\s+single)?\s+lines?\b/gi;
+const WHOLE_FILE_LINES_RE = /\b(?:on|in|at|across|throughout)\s+(?:each|every|any|all)(?:\s+(?:of\s+)?the)?(?:\s+single)?\s+lines?\b/gi;
 const UNNUMBERED_LINE_RE =
   /\b(?:on|in|at|from|after|before|above|below|under|to)\s+(?!line\s+with\b)(?:(?!(?:and|with|to|in|on|at|of|for|from)\b)[\w'-]+\s+){0,4}?lines?\b(?!\s*[=:])/gi;
 /** "the last line" and the like, as the thing that is changed. */
@@ -198,6 +261,8 @@ const OTHER_PLACE_RE = new RegExp(
   `\\b(?:on|in|at|from|of)\\s+(?:only\\s+)?(?:the\\s+)?(?:${OTHER_PLACES}\\s*#?${NUMBER_SOURCE}|(?:${ORDINAL_SOURCE}|last|final|next|previous|middle)\\s+${OTHER_PLACES}\\b)`,
   "i",
 );
+
+const AFTER_FILE_RE = new RegExp(`${FILE_PATH_TOKEN_SOURCE},?\\s+(?:on\\s+|at\\s+)?(?:the\\s+)?$`, "i");
 
 function blank(text: string, start: number, end: number): string {
   return text.slice(0, start) + TAKEN.repeat(end - start) + text.slice(end);
@@ -213,24 +278,38 @@ export function readLineScope(masked: string): LineScope {
   let rest = masked;
   let problem: string | undefined;
   let previousEnd = -1;
+  let contrasted: string | undefined;
   for (const ref of findNumberedReferences(masked)) {
-    const before = masked.slice(0, ref.start);
+    // What a reference hangs on stands right before it.
+    const from = Math.max(0, ref.start - 200);
+    const before = masked.slice(from, ref.start);
     const words = masked.slice(ref.start, ref.end);
+    const contrast = CONTRAST_RE.exec(before);
+    if (contrast) {
+      contrasted ??= masked.slice(from + contrast.index, ref.end);
+      rest = blank(rest, from + contrast.index, ref.end);
+      continue;
+    }
+    const isOpenStart = /\bfrom\s+(?:the\s+)?$/i.test(before) && ref.spans.length === 1 && ref.spans[0]?.[0] === ref.spans[0]?.[1];
+    if (isOpenStart) {
+      problem ??= `I can't tell where "from ${words}" ends.`;
+      continue;
+    }
     const relation = RELATION_BEFORE_RE.exec(before)?.[1] ?? RELATION_AFTER_RE.exec(masked.slice(ref.end))?.[1];
-    if (relation !== undefined || ADDS_TO_LINE_RE.test(before)) {
+    if (relation !== undefined || ADDS_TO_LINE_RE.test(masked.slice(0, ref.start))) {
       problem ??= `I can work on the lines you number, not on "${`${relation && RELATION_BEFORE_RE.test(before) ? `${relation} ` : ""}${words}${relation && !RELATION_BEFORE_RE.test(before) ? ` ${relation}` : ""}`.trim()}".`;
       continue;
     }
     const joined = previousEnd >= 0 && /^[\s,]*(?:and|&|,)?\s*(?:on\s+|in\s+)?(?:the\s+)?$/i.test(masked.slice(previousEnd, ref.start));
-    const afterFile = words.startsWith(":") || new RegExp(`${FILE_PATH_TOKEN_SOURCE},?\\s+(?:on\\s+|at\\s+)?(?:the\\s+)?$`, "i").test(before);
+    const afterFile = words.startsWith(":") || AFTER_FILE_RE.test(before);
     const edited = EDITED_BEFORE_RE.test(before) || before.trim() === "";
     // "(line 3)": nothing but a place in brackets.
     const opening = /\(\s*(?:(?:only|just|on|in|at)\s+)*(?:the\s+)?$/i.exec(before);
     const closing = opening && /^\s*(?:only\s*)?\)/i.exec(masked.slice(ref.end));
     if (opening && closing && !ref.problem) {
       spans.push(...ref.spans);
-      places.push([opening.index, ref.end + closing[0].length]);
-      rest = blank(rest, opening.index, ref.end + closing[0].length);
+      places.push([from + opening.index, ref.end + closing[0].length]);
+      rest = blank(rest, from + opening.index, ref.end + closing[0].length);
       previousEnd = ref.end + closing[0].length;
       continue;
     }
@@ -250,10 +329,12 @@ export function readLineScope(masked: string): LineScope {
       /(?:(?<!\b(?:read|write|append|view|with|to|by|into|as|=|:)\s*)\b(?:only|just)\s+)?(?:\b(?:on|in|at|of|from|for|within|inside|between|across)\s+)?(?:(?:only|just)\s+)?(?:the\s+)?$/i.exec(before)?.[0].length ?? 0;
     // "Change line 2 to x": the line itself is what is changed, so the verb keeps its object.
     const start = edited && !LOCATED_BEFORE_RE.test(before) ? ref.start : ref.start - lead;
-    rest = blank(rest, start, ref.end);
-    places.push([start, ref.end]);
-    previousEnd = ref.end;
+    const end = ref.end + (/^\s+only\b/i.exec(masked.slice(ref.end))?.[0].length ?? 0);
+    rest = blank(rest, start, end);
+    places.push([start, end]);
+    previousEnd = end;
   }
+  if (contrasted !== undefined && spans.length === 0) problem ??= `I need the lines to change, not only "${contrasted.trim()}".`;
   for (const m of rest.matchAll(WHOLE_FILE_LINES_RE)) rest = blank(rest, m.index, m.index + m[0].length);
   const unnumbered = [...rest.matchAll(UNNUMBERED_LINE_RE)].find((m) => !/\bin\s+line$/i.test(m[0]) || /^\s+\w/.test(rest.slice(m.index + 7)) === false);
   if (unnumbered && !/^to\b/i.test(unnumbered[0])) {

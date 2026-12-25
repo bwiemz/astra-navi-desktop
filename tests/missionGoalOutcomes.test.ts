@@ -53,6 +53,21 @@ describe("a mission only says it is done when something was done", () => {
     },
   );
 
+  it.each([
+    ["Do not change anything. Explain a.txt.", /ask me in the chat/i],
+    ["Do not edit anything except a.txt. Replace foo with bar in b.txt.", /Do not edit anything except a\.txt.*forbids.*Replace foo with bar in b\.txt/],
+    ["Delete a.txt and nothing else", /can't delete/],
+    ["Do not delete any files. Delete a.txt.", /can't delete/],
+  ])("asks about a step beside a rule that rules it out, and does not halt over it: %s", async (goal, reason) => {
+    const rig = rigWith({ files: { "a.txt": "foo\n", "b.txt": "foo\n" } });
+    const { created, mission, cards } = await runGoal(rig, goal);
+    expect(created.code).toBe("NEEDS_CLEARER_GOAL");
+    expect(created.message).toMatch(reason);
+    expect(mission?.state).toBe("NEEDS_CLEARER_GOAL");
+    expect(cards).toEqual([]);
+    expect([rig.read("a.txt"), rig.read("b.txt")]).toEqual(["foo\n", "foo\n"]);
+  });
+
   it("does no step of a goal when a later one can't be done", async () => {
     const rig = rigWith({ files: { "a.txt": "foo\n" } });
     const { mission, cards } = await runGoal(rig, "Replace foo with bar in a.txt. Delete line 3 of a.txt.");
@@ -224,7 +239,6 @@ describe("the words behind a command", () => {
     ["Run npm run lint and fix errors", "npm run lint", "fix errors"],
     ["Run npm test and commit", "npm test", "commit"],
     ["Run npm test and make sure port is 9000", "npm test", "make sure port is 9000"],
-    ["Run npm run build --prod", "npm run build", "--prod"],
   ])("are named when no step covers them: %s", (goal, command, leftOut) => {
     expect(plan(goal)).toEqual({ commands: [command], leftOut: [leftOut], steps: 1 });
   });
@@ -240,9 +254,30 @@ describe("the words behind a command", () => {
   });
 
   it("stay part of the command, or become the next step, when they are that", () => {
-    expect(plan("Run node a.mjs --name one and two")).toEqual({ commands: ["node a.mjs --name one and two"], leftOut: undefined, steps: 1 });
+    expect(plan("Run npm run build --prod")).toEqual({ commands: ["npm run build --prod"], leftOut: undefined, steps: 1 });
+    expect(plan("Run `node a.mjs --name one and two`")).toEqual({ commands: ["node a.mjs --name one and two"], leftOut: undefined, steps: 1 });
+    expect(plan('Run node a.mjs --name "one and two"')).toEqual({ commands: ['node a.mjs --name "one and two"'], leftOut: undefined, steps: 1 });
+    expect(plan("Run npm test and then npm run lint")).toEqual({ commands: ["npm test", "npm run lint"], leftOut: undefined, steps: 2 });
     expect(plan("Run npm test, then search for TODO in src")).toEqual({ commands: ["npm test"], leftOut: undefined, steps: 2 });
     expect(plan("Run npm test and set port to 9000 in config.ini")).toMatchObject({ commands: ["npm test"], leftOut: undefined });
+  });
+});
+
+describe("words behind a command that may be its arguments or a condition", () => {
+  it.each([
+    ["Run node a.mjs --name one and two", "and two"],
+    ["Run npm test if the build works", "if the build works"],
+    ["Run npm test after lunch", "after lunch"],
+    ["Run npm test every morning", "every morning"],
+  ])("are quoted, and nothing runs: %s", (goal, words) => {
+    const { nodes } = decomposeNaturalLanguageGoal({ goal });
+    expect(nodes.flatMap((n) => n.scopedInputs?.["command"] ?? [])).toEqual([]);
+    expect(nodes.map((n) => (n.scopedInputs?.["editIntent"] as { reason?: string } | undefined)?.reason).join(" ")).toContain(`"${words}"`);
+  });
+
+  it("are a step of their own when they are one", () => {
+    const { nodes } = decomposeNaturalLanguageGoal({ goal: "Run npm test before you commit" });
+    expect(nodes.map((n) => [n.scopedInputs?.["command"], n.scopedInputs?.["leftOut"]])).toEqual([["npm test", ["commit"]]]);
   });
 });
 

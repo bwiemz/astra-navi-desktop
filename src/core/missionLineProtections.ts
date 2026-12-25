@@ -1,5 +1,5 @@
-import { FILE_PATH_TOKEN_SOURCE } from "./missionConstraints.ts";
-import { findNumberedReferences, maskQuotedText, mergeSpans, type FoundReference, type LineSpan } from "./missionLineRefs.ts";
+import { FILE_PATH_TOKEN_SOURCE } from "./missionPaths.ts";
+import { findNumberedReferences, maskQuotedText, mergeSpans, tidyGoal, type FoundReference, type LineSpan } from "./missionLineRefs.ts";
 
 /**
  * Lines a goal says not to change (`src/core/missionLineProtections.ts`).
@@ -159,10 +159,13 @@ function withoutLines(goal: string, lead: { readonly text: string; readonly nega
   return others.some((i) => i.action) ? text : `${text}${tail}`;
 }
 
+/** A part of the goal as it is quoted back. */
+const ownWords = (part: string): string => part.replace(/^[\s,;]+/, "").trim();
+
 const lineProtections = (goal: string, lead: string, tail: string, list: ItemList): LineProtection[] =>
   list.items.flatMap((item) =>
     item.ref
-      ? [{ spans: mergeSpans(item.ref.spans), ...(item.file ? { file: item.file } : {}), words: `${lead}${goal.slice(item.start, item.end)}${tail}`.replace(/\s+/g, " ").replace(/^[\s,;]+/, "").trim() }]
+      ? [{ spans: mergeSpans(item.ref.spans), ...(item.file ? { file: item.file } : {}), words: ownWords(`${lead}${goal.slice(item.start, item.end)}${tail}`.replace(/\s+/g, " ")) }]
       : [],
   );
 
@@ -261,7 +264,7 @@ function onlyPhrase(goal: string, masked: string, ref: FoundReference): Phrase |
       // "Change every line but line 3" wants the others changed: there, line 3 is what stays.
       const but = BUT_RE.exec(before);
       const isWhole = (/^[,;]/.test(lead[1] ?? "") || /(?:^|[.,;:!?\n])\s*$/.test(before.slice(0, start))) && END_RE.test(masked.slice(end));
-      if (isWhole) return { start, end, protections: [{ spans: mergeSpans(ref.spans), ...(file ? { file } : {}), words: goal.slice(start, end).replace(/^[\s,;]+/, "").trim() }], left: "" };
+      if (isWhole) return { start, end, protections: [{ spans: mergeSpans(ref.spans), ...(file ? { file } : {}), words: ownWords(goal.slice(start, end)) }], left: "" };
       const words = goal.slice(but?.index ?? 0, end).trim();
       return but ? { start: but.index, end, protections: [{ spans: mergeSpans(ref.spans), ...(file ? { file } : {}), words }], left: file ? ` in ${file}` : "" } : null;
     }
@@ -275,7 +278,7 @@ function onlyPhrase(goal: string, masked: string, ref: FoundReference): Phrase |
     next = to + 1;
   }
   others.push([next, NO_LAST_LINE]);
-  const words = goal.slice(start, end).replace(/^[\s,;]+/, "").trim();
+  const words = ownWords(goal.slice(start, end));
   const inFile = file ?? every?.[6];
   return {
     start,
@@ -302,7 +305,7 @@ function spellOutLines(goal: string): string {
  * line named together with folders and files is protected like them, wherever it stands in the list.
  */
 export function takeLineProtections(raw: string): GoalWithoutLineProtections {
-  const goal = spellOutLines(raw);
+  const goal = spellOutLines(tidyGoal(raw));
   const masked = maskQuotedText(goal);
   const refs = findNumberedReferences(masked);
   const phrases: Phrase[] = [];

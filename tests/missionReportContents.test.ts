@@ -39,6 +39,12 @@ describe("a value in a report", () => {
     expect(await found("Write a summary of notes.txt to report.md", { "notes.txt": notes })).toEqual(["- the password is required", "- a secret garden tour", "- tokens used: 500"]);
   });
 
+  it("is hidden on every line of a private key", async () => {
+    const note = "Our key\n-----BEGIN PRIVATE KEY-----\ns3cr3tvalue1\nabcdefghijkl\n-----END PRIVATE KEY-----\nthanks\n";
+    expect(await found("Write lines 3-4 of note.txt to report.md", { "note.txt": note })).toMatch(/^NEEDS_CLEARER_GOAL There is no text I can write down on lines 3-4 of "note.txt"/);
+    expect(await found("Write lines 5-6 of note.txt to report.md", { "note.txt": note })).toEqual(["- thanks"]);
+  });
+
   it("is not looked up when it is one", async () => {
     expect(await found("Create report.md with alice from team.ini", { "team.ini": "[passwords]\nalice = hunter2correct\n" })).toMatch(/^NEEDS_CLEARER_GOAL .*secret/);
     expect(await found("Create report.md with alice from team.ini", { "team.ini": "[birthdays]\nalice = May\n" })).toEqual(["- birthdays.alice: May"]);

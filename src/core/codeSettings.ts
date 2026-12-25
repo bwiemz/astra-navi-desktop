@@ -1,4 +1,5 @@
 import { lineNumberAt, lineStartOffsets } from "./editableText.ts";
+import { escapeRegExp } from "./missionPaths.ts";
 import type { Setting } from "./settingsText.ts";
 
 /**
@@ -86,7 +87,7 @@ function maskCode(text: string, syntax: Syntax): Masked {
     }
     return currentEnd;
   };
-  const special = new RegExp(["[\"'`]", ...[...syntax.line, ...syntax.block.map(([open]) => open)].map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))].join("|"), "g");
+  const special = new RegExp(["[\"'`]", ...[...syntax.line, ...syntax.block.map(([open]) => open)].map(escapeRegExp)].join("|"), "g");
   for (;;) {
     special.lastIndex = at;
     const next = special.exec(text)?.index;

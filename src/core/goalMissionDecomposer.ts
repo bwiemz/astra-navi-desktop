@@ -2,65 +2,37 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { CausalComposeGraph, CausalPlanAdvisory } from "./causalComposeGraph.ts";
 import type { HtnLeafNodeSpec } from "./durableHtnEngine.ts";
+import { checkCommandAgainstConstraints } from "./missionCommandRules.ts";
 import {
-  BACKTICK_COMMAND_RE,
-  checkCommandAgainstConstraints,
-  checkDeleteAgainstConstraints,
   checkFileMutationAgainstConstraints,
   checkNetworkAgainstConstraints,
-  detectOutOfWorkspacePathAttempt,
-  extractMentionedFiles,
   extractMissionConstraints as extractPlainConstraints,
-  FILE_EXT_PATTERN,
-  FILE_PATH_TOKEN_SOURCE,
   hasAnyNegativeConstraint,
   isNegativeClause,
-  NAME_CHARS,
-  PRONOUN_FILE_REF_RE,
-  type ConstraintCheckResult,
   type MissionNegativeConstraints,
 } from "./missionConstraints.ts";
-import { GOAL_HELP, goalClauses, isFiller, isManner, rulesAgainstReading } from "./missionGoalSteps.ts";
+import { CONDITION_LEAD_RE, GOAL_HELP, goalClauses, isFiller, isManner, leadsWithVerb, rulesAgainstReading, unreadWords } from "./missionGoalSteps.ts";
 import { protectedLinesFor, protectionsFor, takeLineProtections } from "./missionLineProtections.ts";
-import { describeSpans, maskQuotedText, spansInclude } from "./missionLineRefs.ts";
+import { describeSpans, maskQuotedText, QUOTED, spansInclude, tidyGoal } from "./missionLineRefs.ts";
 import {
-  applySurgicalEditToText,
-  computeSurgicalDiffSummary,
-  editLineSpans,
-  extractValuesFromSourceText,
-  isPlaceholderReportContent,
-  parseSurgicalEditFromClause,
-  type ExtractReportResult,
-  type SurgicalDiffSummary,
-  type SurgicalFileEdit,
-} from "./missionSurgicalEdits.ts";
+  BACKTICK_COMMAND_RE,
+  detectOutOfWorkspacePathAttempt,
+  extractMentionedFiles,
+  FILE_EXT_PATTERN,
+  NAME_CHARS,
+  PRONOUN_FILE_REF_RE,
+} from "./missionPaths.ts";
+import { readLead, tellsOfTheProduct } from "./missionRuleClauses.ts";
+import { editLineSpans, parseSurgicalEditFromClause, type SurgicalFileEdit } from "./missionSurgicalEdits.ts";
 
 /**
- * Goal-Driven Mission Decomposition, Negative-Constraint Enforcement & Surgical Edits
+ * How a mission goal becomes steps, and the checks that hold them to the rules in it
  * (`src/core/goalMissionDecomposer.ts`).
- *
- * Modularized facade re-exporting:
- * - `./missionConstraints.ts` (negative-constraint extraction, network/domain/wrapper/list-arg guards)
- * - `./missionSurgicalEdits.ts` (contextual surgical edits, binary/existing-file clobber protection)
  */
 
-export {
-  applySurgicalEditToText,
-  checkCommandAgainstConstraints,
-  checkDeleteAgainstConstraints,
-  checkFileMutationAgainstConstraints,
-  checkNetworkAgainstConstraints,
-  computeSurgicalDiffSummary,
-  detectOutOfWorkspacePathAttempt,
-  extractValuesFromSourceText,
-  hasAnyNegativeConstraint,
-  isPlaceholderReportContent,
-  type ConstraintCheckResult,
-  type ExtractReportResult,
-  type MissionNegativeConstraints,
-  type SurgicalDiffSummary,
-  type SurgicalFileEdit,
-};
+export { checkDeleteAgainstConstraints, rulesOpenForCommand } from "./missionConstraints.ts";
+export { applySurgicalEditToText, computeSurgicalDiffSummary, isPlaceholderReportContent } from "./missionSurgicalEdits.ts";
+export { checkCommandAgainstConstraints, checkFileMutationAgainstConstraints, checkNetworkAgainstConstraints, type MissionNegativeConstraints, type SurgicalFileEdit };
 
 /**
  * The restrictions in a goal. "Leave line 3 alone" is about lines, not about whole files: edits
@@ -68,7 +40,10 @@ export {
  * rule can be made of.
  */
 export function extractMissionConstraints(goal: string): MissionNegativeConstraints {
-  const { protections, rest } = takeLineProtections(goal);
+  return constraintsOf(takeLineProtections(goal));
+}
+
+function constraintsOf({ protections, rest }: ReturnType<typeof takeLineProtections>): MissionNegativeConstraints {
   const constraints = extractPlainConstraints(rest);
   if (protections.length === 0) return constraints;
   return { ...constraints, unparsedNegativeClauses: [...constraints.unparsedNegativeClauses, ...protections.map((p) => p.words)] };
@@ -98,8 +73,8 @@ export function lineRulesKeptByStep(goal: string, scopedInputs: Readonly<Record<
 export function fileRulesOpenForStep(rules: readonly string[], scopedInputs: Readonly<Record<string, unknown>>): string[] {
   if (!["command", "commandSpec", "script"].some((key) => scopedInputs[key] !== undefined)) return [];
   return rules.filter((rule) => {
-    const { forbidAllWrites, forbiddenWritePaths, forbiddenDeletePaths } = extractPlainConstraints(rule);
-    return forbidAllWrites || forbiddenWritePaths.length > 0 || forbiddenDeletePaths.length > 0;
+    const { forbidAllWrites, forbidAllDeletes, forbiddenWritePaths, forbiddenDeletePaths } = extractPlainConstraints(rule);
+    return forbidAllWrites || forbidAllDeletes || forbiddenWritePaths.length > 0 || forbiddenDeletePaths.length > 0;
   });
 }
 
@@ -150,7 +125,7 @@ const IRREVERSIBLE_EXTERNAL_RE = new RegExp(
 );
 
 const RESEARCH_INTENT_RE =
-  /\b(?:find|search|inspect|audit|scan|list|check|read|locate|analyze|analyse|review|summarize|summarise|inventory|count|show|display|open|cat|diagnose|look\s+(?:at|through|into)|go\s+through|examine|proofread)\b/i;
+  /\b(?:find|search|inspect|audit|scan|list|check|read|locate|analyze|analyse|review|summarize|summarise|inventory|count|show|display|open|cat|diagnose|look\s+(?:at|for|through|into)|go\s+through|examine|proofread)\b/i;
 
 const WRITE_OR_EDIT_INTENT_RE =
   /\b(?:write|create|save|generate|produce|output|update|edit|add|append|insert|replace|change|modify|patch|swap|substitute|set|record|document|export|extract|make\s+\S+\s+(?:cleaner|better|neater|tidier))\b/i;
@@ -168,9 +143,9 @@ const LEADS_WITH_CHANGING_RE = new RegExp(
 );
 
 /** Wants an answer. A mission has no place to give one, except in a report it writes. */
-const WANTS_ANSWER_RE = new RegExp(`${STEP_LEAD}(?:summari[sz]e|list|count|compare|explain|describe|tell\\s+me|show(?:\\s+me)?|display|let\\s+me\\s+know|report\\s+back)\\b`, "i");
+const WANTS_ANSWER_RE = new RegExp(`${STEP_LEAD}(?:(?:check|verify|confirm|see|make\\s+sure|ensure)\\s+(?:that|if|whether)|summari[sz]e|list|count|compare|explain|describe|tell\\s+me|show(?:\\s+me)?|display|let\\s+me\\s+know|report\\s+back)\\b`, "i");
 /** Wants something run, by a name the project may have a command for. */
-const WANTS_COMMAND_RE = new RegExp(`${STEP_LEAD}(?:run|execute|test|build|compile|lint|typecheck|type-check|check\\s+(?:the\\s+)?types?)\\b`, "i");
+const WANTS_COMMAND_RE = new RegExp(`${STEP_LEAD}(?:run|execute|start|launch|invoke|test|build|compile|lint|typecheck|type-check|check\\s+(?:the\\s+)?types?)\\b`, "i");
 const SAVES_OUTPUT_RE = new RegExp(
   `${STEP_LEAD}(?:save|write|put|store|record|export|output|copy|append|add)\\s+(?:all\\s+)?(?:it|them|that|this|(?:the|its|their|all)\\s+(?:(?:test|build|command|full|complete|whole)\\s+)?(?:results?|outputs?|logs?|errors?|failures?|findings))\\s+(?:in|to|into|as|under)\\b`,
   "i",
@@ -247,89 +222,120 @@ function extractResearchQuery(text: string, fallbackFiles: readonly string[]): s
   return text.trim().slice(0, 120) || "workspace";
 }
 
-/** "write it to test-results.txt" asks for no test. */
-const withoutFileNames = (text: string): string => text.replace(new RegExp(FILE_PATH_TOKEN_SOURCE, "gi"), " ");
+/** Programs a goal can start without quotes. Everything else that is run has to stand in quotes or backticks. */
+const RUNNER_RE = new RegExp(
+  "(?:node\\s+(?:-[ep]|--version|[\\w./-]+\\.(?:m?js|cjs|ts))|python3?\\s+(?:-m\\s+[\\w.]+|[\\w./-]+\\.py)|(?:npm|yarn)\\s+(?:test|run\\s+[\\w:-]+)|pnpm\\s+(?:run\\s+)?[\\w:-]+|" +
+    "npx\\s+[\\w./:@-]+|pytest|git\\s+(?:status|diff|log|rev-parse)|blender\\s+--background|unity\\s+-batchmode|dotnet\\s+(?:build|test)|unrealbuildtool|unrealeditor-cmd|(?:\\./)?build\\.sh)(?![\\w/])",
+  "iy",
+);
+/** Where the sentence goes on behind a command that is not in quotes. */
+const SENTENCE_WORD =
+  "(?:and|or|then|if|before|after|but|while|unless|when|until|so|to|for|in|on|at|with|without|from|into|as|which|that|it|please|again|now|first|once|twice|because|except|every|today|tomorrow|later|instead|also|too|here|there|locally|only|quickly|slowly|carefully|afterwards?|finally|immediately|yourself|\\w+\\s+times)(?=[\\s.,;:!?]|$)";
+const ARGUMENT_RE = new RegExp(`\\s+(?!${SENTENCE_WORD})((?:[^\\s"'\`,]|"[^"\\n]*"|'[^'\\n]*')+)`, "iy");
+/** These take a word behind them for an argument only where it looks like one: "npm test quickly" does not. */
+const TAKES_FLAGS_RE = /^(?:npm|pnpm|yarn|pytest|git|dotnet)\b/i;
+const RUN_LEAD_RE = /\b(?:(?:only\s+)?(?:run|running|execute|executing|start|starting|launch|launching)\s+(?:(?:the\s+)?command\s*:?\s+|(?:the\s+|my\s+|our\s+|all\s+)*tests?\s+(?:with|using)\s+)?|(?:and|then)\s+(?=[\w./]))/gi;
+
+interface CommandsInClause {
+  readonly commands: readonly string[];
+  readonly blocked: readonly string[];
+  /** The words around them that are no part of a command. */
+  readonly around: readonly string[];
+}
+
+/** What a project calls its checks, and the scripts that may stand for each. */
+const PROJECT_CHECKS: readonly (readonly [words: string, scripts: readonly string[]])[] = [
+  ["type[- ]?check(?:ing)?|check\\s+(?:the\\s+)?types?|types|tsc", ["typecheck", "check"]],
+  ["lint(?:er|ing)?|eslint", ["lint"]],
+  ["tests?(?:\\s+suite)?|vitest", ["test"]],
+  ["(?<=\\brun\\s+(?:the\\s+)?)check", ["check", "test"]],
+  ["build\\s+(?:the\\s+)?(?:app|project|bundle)|(?<=\\brun\\s+(?:(?:the|a)\\s+)?)build|compile(?:\\s+(?:the\\s+)?(?:app|project|code))?", ["build"]],
+];
+const CHECK_LEAD = "(?:\\b(?:run|running|execute|executing|verify|verifying|check|checking|make\\s+sure|ensure|do)\\s+(?:that\\s+)?)?(?:\\b(?:the|all|our|my|full|whole|entire|existing|unit|project(?:['\u2019]s)?)\\s+)*";
+const CHECK_TAIL = "(?:\\s+(?:script|(?:(?:all|still)\\s+)*(?:pass(?:es)?|succeeds?|works?)|(?:is|are)\\s+(?:green|clean|ok|okay|fine))\\b)*";
 
 function extractCommandsFromClause(
   clause: string,
   pkgScripts: Record<string, string>,
   constraints: MissionNegativeConstraints,
   workspaceRoot?: string,
-): { commands: string[]; blocked: string[] } {
+): CommandsInClause {
   const commands: string[] = [];
   const blocked: string[] = [];
+  const spans: [number, number][] = [];
   const seen = new Set<string>();
-
-  const tryAdd = (raw: string): void => {
+  const isCommand = (line: string): boolean => SAFE_COMMAND_PREFIX_RE.test(line) || DANGEROUS_SHELL_CHAIN_RE.test(line);
+  const add = (raw: string, start: number, end: number): void => {
+    spans.push([start, end]);
     const clean = raw.trim();
     if (!clean || seen.has(clean)) return;
-    if (DANGEROUS_SHELL_CHAIN_RE.test(clean)) {
-      seen.add(clean);
-      blocked.push(clean);
-      return;
-    }
-    if (!SAFE_COMMAND_PREFIX_RE.test(clean)) return;
     seen.add(clean);
-    const check = checkCommandAgainstConstraints(clean, constraints, workspaceRoot);
-    if (!check.allowed) {
-      blocked.push(clean);
-      return;
-    }
-    commands.push(clean);
+    const allowed = !DANGEROUS_SHELL_CHAIN_RE.test(clean) && checkCommandAgainstConstraints(clean, constraints, workspaceRoot).allowed;
+    (allowed ? commands : blocked).push(clean);
   };
 
-  BACKTICK_COMMAND_RE.lastIndex = 0;
-  let bm: RegExpExecArray | null;
-  while ((bm = BACKTICK_COMMAND_RE.exec(clause)) !== null) {
-    const candidate = bm[1]?.trim() ?? "";
-    if (SAFE_COMMAND_PREFIX_RE.test(candidate) || DANGEROUS_SHELL_CHAIN_RE.test(candidate)) {
-      tryAdd(candidate);
+  const masked = maskQuotedText(clause);
+  for (const lead of masked.matchAll(RUN_LEAD_RE)) {
+    const from = lead.index + lead[0].length;
+    const quoted = new RegExp(`${QUOTED}+`, "y");
+    quoted.lastIndex = from;
+    const run = quoted.exec(masked);
+    if (run) {
+      const line = clause.slice(from + 1, from + run[0].length - 1);
+      if (isCommand(line)) add(line, lead.index, from + run[0].length);
+      continue;
     }
+    RUNNER_RE.lastIndex = from;
+    const runner = RUNNER_RE.exec(clause)?.[0];
+    if (!runner || spans.some(([start, end]) => from >= start && from < end)) continue;
+    let end = from + runner.length;
+    for (let behindFlag = false; ; ) {
+      ARGUMENT_RE.lastIndex = end;
+      const arg = ARGUMENT_RE.exec(clause);
+      const word = arg?.[1] ?? "";
+      if (!arg || (TAKES_FLAGS_RE.test(runner) && !behindFlag && !/^-|[./:=\d&|;<>]/.test(word))) break;
+      behindFlag = word.startsWith("-");
+      end += arg[0].length;
+    }
+    add(clause.slice(from, end), lead.index, end);
   }
-
-  // Flag explicit dangerous shell chains in unquoted command clauses (e.g. `Run node check.mjs && rm -rf keep.txt`).
-  if (/\b(?:run|running|execute|executing)\b/i.test(clause) && /[;&|]|\brm\s+-rf\b|\bcurl\b|\bwget\b/i.test(clause)) {
-    const dangerousSnippet = /\b(?:run|running|execute|executing)\s+([^,.;!?]{2,200}(?:[;&|][^,.;!?]{1,120})?)/i.exec(clause)?.[1];
-    if (dangerousSnippet && DANGEROUS_SHELL_CHAIN_RE.test(dangerousSnippet)) {
-      tryAdd(dangerousSnippet);
-    }
+  for (const m of clause.matchAll(BACKTICK_COMMAND_RE)) {
+    if (isCommand(m[1]?.trim() ?? "") && !spans.some(([start, end]) => m.index >= start && m.index < end)) add(m[1] ?? "", m.index, m.index + m[0].length);
   }
+  // "Run node check.mjs && rm -rf keep.txt", "run rm -rf build"
+  const unquoted = /\b(?:run|running|execute|executing)\s+(\S[^\n]*)/i.exec(masked);
+  if (spans.length === 0 && unquoted?.[1] && DANGEROUS_SHELL_CHAIN_RE.test(unquoted[1])) add(unquoted[1], unquoted.index, clause.length);
 
-  const runArgToken =
-    "(?:\\s+(?!(?:and|or|then)\\s+(?:node|python3?|npm|npx|pnpm|yarn|pytest|git|blender|unity|dotnet|unrealbuildtool|unrealeditor-cmd|(?:\\.\\/)?build\\.sh)\\b)[a-zA-Z0-9_./:-]+)";
-  const runExplicitRe = new RegExp(
-    `(?:\\brun|\\brunning|\\bexecute|\\bexecuting|\\band)\\s+(node\\s+-[ep]\\s+"[^"\\n]{1,180}"|node\\s+-[ep]\\s+'[^'\\n]{1,180}'|node\\s+--version|node\\s+(?:[a-zA-Z0-9_.-]+\\/)*[a-zA-Z0-9_.-]+\\.(?:m?js|cjs|ts)${runArgToken}{0,6}|python3?\\s+-m\\s+[a-zA-Z0-9_.]+${runArgToken}{0,6}|python3?\\s+(?:[a-zA-Z0-9_.-]+\\/)*[a-zA-Z0-9_.-]+\\.py${runArgToken}{0,6}|npm\\s+(?:test|run\\s+[a-zA-Z0-9:_-]+)|npx\\s+[a-zA-Z0-9_./:@-]+${runArgToken}{0,5}|pnpm\\s+(?:test|run\\s+[a-zA-Z0-9:_-]+|[a-zA-Z0-9:_-]+)|yarn\\s+(?:test|run\\s+[a-zA-Z0-9:_-]+)|pytest${runArgToken}{0,4}|git\\s+(?:status|diff|log|rev-parse)${runArgToken}{0,4}|blender\\s+--background(?:\\s+[a-zA-Z0-9_./:=+-]+){0,8}|unity\\s+-batchmode(?:\\s+[a-zA-Z0-9_./:=+-]+){0,10}|dotnet\\s+(?:build|test)(?:\\s+[a-zA-Z0-9_./:=+-]+){0,6}|unrealbuildtool(?:\\s+[a-zA-Z0-9_./:=+-]+){0,8}|unrealeditor-cmd(?:\\s+[a-zA-Z0-9_./:=+-]+){0,8}|(?:\\.\\/)?build\\.sh(?:\\s+[a-zA-Z0-9_./:=+-]+){0,6})`,
-    "gi",
-  );
-  let rm: RegExpExecArray | null;
-  while ((rm = runExplicitRe.exec(clause)) !== null) {
-    if (rm[1]) tryAdd(rm[1]);
+  const wordsAround = (): string[] => {
+    const around: string[] = [];
+    let at = 0;
+    for (const [start, end] of [...spans.sort((x, y) => x[0] - y[0]), [clause.length, clause.length] as const]) {
+      const words = unreadWords(clause.slice(at, start).replace(/^\s*to\s+(?:(?:verify|check|test)\s*$)?/i, ""));
+      if (words && !ASKS_HOW_IT_WENT_RE.test(words)) around.push(clause.slice(at, start).trim());
+      at = end;
+    }
+    return around;
+  };
+  if (spans.length > 0) return { commands, blocked, around: wordsAround() };
+
+  // "Run the tests": the project says which command that is.
+  for (const [words, scripts] of PROJECT_CHECKS) {
+    const script = scripts.find((name) => pkgScripts[name]);
+    const m = new RegExp(`${CHECK_LEAD}(?<![\\w./-])(?:${words})\\b(?![./-]?\\w)${CHECK_TAIL}`, "i").exec(masked);
+    if (script && m) add(script === "test" ? "npm test" : `npm run ${script}`, m.index, m.index + m[0].length);
   }
+  // Any other word means that something else, or less, is wanted: "fix the failing tests".
+  return wordsAround().length === 0 ? { commands, blocked, around: [] } : { commands: [], blocked, around: [] };
+}
 
-  if (commands.length === 0 && blocked.length === 0) {
-    const words = withoutFileNames(clause);
-    if (/\btypecheck\b|\bcheck\s+types?\b|\btsc\b/i.test(words)) {
-      if (pkgScripts["typecheck"]) tryAdd("npm run typecheck");
-      else if (pkgScripts["check"]) tryAdd("npm run check");
-    }
-    if (/\blint\b|\beslint\b/i.test(words)) {
-      if (pkgScripts["lint"]) tryAdd("npm run lint");
-    }
-    if (/\b(?:run\s+(?:the\s+)?tests?|test\s+suite|unit\s+tests?|vitest|\btests?\b)\b/i.test(words)) {
-      if (/\b(?:run|running|execute|executing|verify|tests?|vitest)\b/i.test(words) && pkgScripts["test"]) {
-        tryAdd("npm test");
-      }
-    }
-    if (/\brun\s+(?:the\s+)?check\b/i.test(words)) {
-      if (pkgScripts["check"]) tryAdd("npm run check");
-      else if (pkgScripts["test"]) tryAdd("npm test");
-    }
-    if (/\b(?:build\s+(?:the\s+)?(?:app|project|bundle)|run\s+(?:the\s+|a\s+)?build|compile)\b/i.test(words)) {
-      if (pkgScripts["build"]) tryAdd("npm run build");
-    }
+/** The same for "npm run lint" without a verb, as in "run npm test and then npm run lint". */
+function readCommands(clause: string, ...project: Parameters<typeof extractCommandsFromClause> extends [string, ...infer Rest] ? Rest : never): CommandsInClause {
+  RUNNER_RE.lastIndex = 0;
+  if (RUNNER_RE.test(clause)) {
+    const run = extractCommandsFromClause(`Run ${clause}`, ...project);
+    if (run.around.length === 0) return run;
   }
-
-  return { commands: commands.slice(0, 4), blocked };
+  return extractCommandsFromClause(clause, ...project);
 }
 
 // Running a command already checks and reports how it ended.
@@ -341,20 +347,11 @@ const ASKS_HOW_IT_WENT_RE = new RegExp(
       "(?:verify|check|confirm|make\\s+sure|ensure|see)\\s+(?:that\\s+)?(?:there\\s+are\\s+)?(?:no\\s+errors?|nothing\\s+(?:fails?|breaks?|broke))\\b",
       "(?:check|see|show|tell|report|print|give)\\s+(?:me\\s+|back\\s+)?(?:it|if|whether|how|what|the\\s+(?:results?|output|outcome|exit\\s+code))\\b",
       "report\\s+back\\b",
+      "(?:must|should|(?:has|have|needs?)\\s+to)\\s+(?:(?:all|still)\\s+)*(?:pass|succeed|work|be\\s+(?:green|clean|ok(?:ay)?))\\b",
     ].join("|") +
     ")",
   "i",
 );
-
-/** "run npm run lint and fix errors" gives "fix errors": words behind a command that no step covers. */
-function wordsBehindCommands(clause: string, commands: readonly string[], hasCommand: (text: string) => boolean): string {
-  const end = Math.max(0, ...commands.map((c) => (clause.includes(c) ? clause.lastIndexOf(c) + c.length : 0)));
-  const behind = /(?:^\s+(?=-)|\s(?:and|then)\s+(?:(?:then|also)\s+)?)(\S.*)$/is.exec(maskQuotedText(clause).slice(end));
-  if (!behind?.[1]) return "";
-  const words = clause.slice(clause.length - behind[1].length).trim();
-  const covered = isManner(words) || isFiller(words) || ASKS_HOW_IT_WENT_RE.test(words) || hasCommand(words);
-  return covered ? "" : words;
-}
 
 function extractLoopbackHttpIntents(text: string): ExtractedHttpIntent[] {
   const out: ExtractedHttpIntent[] = [];
@@ -377,57 +374,66 @@ function extractLoopbackHttpIntents(text: string): ExtractedHttpIntent[] {
   return out.slice(0, 3);
 }
 
-/** Reorders clauses like `"Write report after running tests"` or `"Before writing report, run tests"`. */
-function reorderTemporalClauses(clauses: string[]): string[] {
+/** Puts "Write report after running tests", "Run a before replacing b" and "Before writing report, run tests" in the order of the work. */
+function reorderTemporalClauses(clauses: readonly string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i < clauses.length; i += 1) {
     const clause = clauses[i] ?? "";
-    const afterMatch = /^(.+?)\s+after\s+(.+)$/i.exec(maskQuotedText(clause));
-    if (afterMatch && !/^that\b/i.test((afterMatch[2] ?? "").trim())) {
-      const later = clause.slice(0, (afterMatch[1] ?? "").length).trim();
-      const earlier = clause.slice(clause.length - (afterMatch[2] ?? "").length).trim();
-      if (earlier && later && (COMMAND_INTENT_RE.test(earlier) || WRITE_OR_EDIT_INTENT_RE.test(earlier) || RESEARCH_INTENT_RE.test(earlier))) {
-        out.push(earlier, later);
-        continue;
-      }
+    const next = (clauses[i + 1] ?? "").trim();
+    const deferred = /^before\s+(?:you\s+)?(.+)$/is.exec(clause)?.[1]?.trim();
+    if (deferred && next && !isNegativeClause(next)) {
+      out.push(next, deferred);
+      i += 1;
+      continue;
     }
-    const beforeLeadMatch = /^before\s+(.+)$/i.exec(clause);
-    if (beforeLeadMatch && i + 1 < clauses.length) {
-      const deferred = (beforeLeadMatch[1] ?? "").trim();
-      const immediate = (clauses[i + 1] ?? "").trim();
-      if (deferred && immediate && !isNegativeClause(immediate)) {
-        out.push(immediate, deferred);
-        i += 1;
-        continue;
-      }
-    }
-    out.push(clause);
+    const m = /^(.+?)\s+(after|before)\s+(?!that\b)(.+)$/is.exec(maskQuotedText(clause));
+    const first = clause.slice(0, (m?.[1] ?? "").length).trim();
+    const behind = clause.slice(clause.length - (m?.[3] ?? "").length).trim();
+    // "Run npm test before you commit"
+    const own = /^(?:you|we|i)\s+(.+)$/is.exec(behind)?.[1];
+    const second = own !== undefined && leadsWithVerb(own) ? own : behind;
+    const areSteps = second === own || /^\w+ing\b/i.test(second) || COMMAND_INTENT_RE.test(second) || WRITE_OR_EDIT_INTENT_RE.test(second) || RESEARCH_INTENT_RE.test(second);
+    if (!m || !areSteps || isFiller(clause)) out.push(clause);
+    else out.push(...(m[2]?.toLowerCase() === "after" ? [second, first] : [first, second]));
   }
   return out;
 }
 
-/** Leads a fragment that has no verb: "docs too", "as well as b.txt", "same for b.txt". */
-const FRAGMENT_LEAD = "(?:(?:and|also|the|plus|likewise|as\\s+well\\s+as|(?:do\\s+)?(?:the\\s+)?same(?:\\s+(?:thing|change))?|in|for|to|with)\\s+)*";
-const FRAGMENT_WITH_FILE_RE = new RegExp(`^${FRAGMENT_LEAD}(?:${FILE_PATH_TOKEN_SOURCE})`, "i");
-/** "It has 4 lines" only tells something; "the last line should stay" does not. */
-const REMARK_ABOUT_LINES_RE = /^(?:(?:and|but)\s+)?(?:it|this|that|there|they|(?:the|my|our)(?:\s+(?!lines?\b)\w+){1,3}?)\s+(?:has|have|is|are|was|were|contains?)\b/i;
+/** Words that belong to another step and ask for nothing by themselves: "docs too", "same for b.txt", "in production", "twice". */
+const FRAGMENT_RE = /^(?:(?:in|on|at|for|from|with|by|of|to|into|within|inside|outside|under|near|around|during|via|per|as|like|the|an?|my|our|its|all|every|each|any|only|just|also|both|same|(?:do\s+)?the\s+same|plus|likewise|except|not|no|never|and|or|\d+)\b|\S+\s*$|["'`\uE000])/i;
+/** "The file has 4 lines" only tells something; "the last line should stay" does not. */
+const REMARK_RE = /^(?:(?:and|but|so)\s+)*(?:it|this|that|there|they|we|i|you|(?:the|my|our|a)(?:\s+(?!lines?\b)[\w.-]+){1,3}?|[\w./-]+\.\w+)\s+(?:has|have|is|are|was|were|contains?|holds?|needs?|looks?)\b/i;
 
-/** "the last line", "docs folder too": words that limit or widen another step instead of asking for one. */
+const NAMES_LINES_RE = /\blines?\b/i;
+
+/** Why a part of a goal that became no step stops the rest of it, or null when it is a wish or remark of its own. */
 function whyUnclear(words: string): string | null {
   const masked = maskQuotedText(words);
   const said = words.slice(0, 160);
-  if (/\blines?\b/i.test(masked) && !REMARK_ABOUT_LINES_RE.test(masked) && !LEADS_WITH_CHANGING_RE.test(masked)) {
+  if (REMARK_RE.test(masked)) return null;
+  const isChange = LEADS_WITH_CHANGING_RE.test(masked);
+  if (NAMES_LINES_RE.test(masked) && !isChange) {
     const number = /\blines?\s+(\d+)/i.exec(masked)?.[1];
     return number
       ? `I could not tell what "${said}" asks for. To change only that line, write "on line ${number}"; to keep it as it is, write "leave line ${number} alone".`
       : `I could not tell which lines "${said}" means. Write the line number, such as "on line 2" or "on lines 2-4".`;
   }
-  const isPart = masked !== words || FRAGMENT_WITH_FILE_RE.test(words) || /\b(?:too|either|as\s+well)$/i.test(words) || (LEADS_WITH_CHANGING_RE.test(masked) && /\blines?\b/i.test(masked));
+  const isPart = (FRAGMENT_RE.test(masked) && !leadsWithVerb(masked)) || /\b(?:too|either|as\s+well)$/i.test(words) || (isChange && NAMES_LINES_RE.test(masked));
   return isPart ? `I could not turn "${said}" into a step. ${GOAL_HELP}` : null;
 }
 
+/** "If a.txt contains x", "tomorrow at 9", "every day": a mission does its steps at once, in their order. */
+const TIME_LEAD_RE =
+  /^(?:(?:and|but|then)\s+)*(?:tomorrow|tonight|later|(?:next|this)\s+(?:week|month|morning|evening|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|every\s+(?:\w+\s+)?(?:day|night|hour|week|month|morning|evening|minute|monday|tuesday|wednesday|thursday|friday|saturday|sunday)|(?:at|by)\s+(?:\d{1,2}(?::\d\d|\s*(?:am|pm|o['\u2019]clock))|noon|midnight)|in\s+\d+\s+(?:minutes?|hours?|days?)|daily|hourly|weekly)\b/i;
+
 /** "Don't touch the last line": a rule about lines that names none. */
 const RULE_ABOUT_SOME_LINE_RE = /\b(?:last|final|bottom|top|next|previous|middle|penultimate|header|title)\s+(?:\w+\s+)?lines?\b/i;
+
+/** A step without the texts that its edits put in or look for: "set path to /usr/bin" is about no such file. */
+function withoutTexts(clause: string, edits: readonly SurgicalFileEdit[]): string {
+  const texts = edits.flatMap((e) => (e.op === "replace_text" ? [e.find, e.replace] : e.op === "set_value" ? [e.value] : e.op === "extract_report" ? [] : e.content.split("\n")));
+  return texts.reduce((rest, text) => (text ? rest.replaceAll(text, " ") : rest), clause);
+}
 
 /** What an edit step is called in the list of steps. */
 function editTitle(edit: SurgicalFileEdit): string {
@@ -496,12 +502,13 @@ function nodeViolatesConstraints(
 export function decomposeNaturalLanguageGoal(
   input: GoalDecompositionInput,
 ): GoalDecompositionPlan {
-  const goal = input.goal.trim();
+  const goal = tidyGoal(input.goal);
   const goalSnippet = goal.slice(0, 160);
   const workspaceRoot = input.workspaceRoots?.[0];
   const pkgScripts = readPackageScripts(input.workspaceRoots);
-  const { protections, rest } = takeLineProtections(goal);
-  const constraints = extractMissionConstraints(goal);
+  const said = takeLineProtections(goal);
+  const { protections, rest } = said;
+  const constraints = constraintsOf(said);
   const hasNegatives = hasAnyNegativeConstraint(constraints) || constraints.unparsedNegativeClauses.length > 0;
   const restrictions = new Set<string>(constraints.rawClauses.map((c) => c.toLowerCase()));
   const orderedClauses = reorderTemporalClauses(goalClauses(rest, restrictions));
@@ -509,6 +516,8 @@ export function decomposeNaturalLanguageGoal(
   const leftOut: string[] = [];
   /** The first step that wants something run without saying what. */
   let withoutCommand: string | undefined;
+  /** What the steps so far did, for a report on them. */
+  const stepsSoFar: string[] = [];
   const forbidden: string[] = [];
   const detectedIntents: string[] = [];
   const nodes: HtnLeafNodeSpec[] = [];
@@ -518,43 +527,62 @@ export function decomposeNaturalLanguageGoal(
   let lastMentionedFiles: string[] = [];
   let emittedExternalGate = false;
 
-  const pushNode = (
-    spec: Omit<HtnLeafNodeSpec, "dependsOn"> & { dependsOn?: readonly string[] },
-    criterion: Omit<GoalVerificationCriterion, "nodeId">,
+  /** Adds one step behind the others; `inputs` is what its worker gets besides the goal. */
+  const addStep = (
+    name: string,
+    title: string,
+    capability: HtnLeafNodeSpec["capability"],
+    minutes: number,
+    inputs: Readonly<Record<string, unknown>>,
+    { kind, target, description }: Omit<GoalVerificationCriterion, "nodeId">,
+    more: Partial<Pick<HtnLeafNodeSpec, "dependsOn" | "irreversibleGate">> = {},
   ): string => {
-    const dependsOn = spec.dependsOn ? [...spec.dependsOn] : prevNodeId ? [prevNodeId] : [];
-    nodes.push({ ...spec, dependsOn });
-    verificationCriteria.push({ nodeId: spec.nodeId, ...criterion });
-    prevNodeId = spec.nodeId;
-    return spec.nodeId;
+    stepIndex += 1;
+    const nodeId = `node-${stepIndex}-${name}`;
+    nodes.push({
+      nodeId,
+      title,
+      capability,
+      estimatedDurationMs: minutes * 60_000,
+      scopedInputs: { goal: goalSnippet, ...inputs, verificationKind: kind },
+      dependsOn: prevNodeId ? [prevNodeId] : [],
+      ...more,
+    });
+    verificationCriteria.push({ nodeId, kind, ...(target === undefined ? {} : { target }), description });
+    prevNodeId = nodeId;
+    return nodeId;
+  };
+
+  const look = (title: string, query: string, description: string, inputs: Readonly<Record<string, unknown>> = {}): void => {
+    detectedIntents.push("workspace_research");
+    addStep("scope-research", title, "read_only_research", 5, { phase: "scope_audit", query, ...inputs }, { kind: "receipt_verified", target: query, description });
+  };
+
+  const addExternalGate = (): void => {
+    if (emittedExternalGate) return;
+    emittedExternalGate = true;
+    detectedIntents.push("irreversible_external_gate");
+    addStep(
+      "external-submit-gate",
+      "External publish / submit (irreversible gate)",
+      "build_fix",
+      5,
+      { phase: "external_submit", externalTarget: "remote-release" },
+      { kind: "receipt_verified", target: "external_submit", description: "Requires explicit owner approval before any irreversible external side effect." },
+      { irreversibleGate: true },
+    );
   };
 
   const refuse = (reason: string, clause: string, target?: string): void => {
-    stepIndex += 1;
     detectedIntents.push(`partial_edit_needs_spec:${target ?? "unspecified"}`);
-    pushNode(
-      {
-        nodeId: `node-${stepIndex}-edit-file`,
-        title: target ? `Change ${target} (not clear enough)` : "A step that is not clear enough",
-        capability: "CodeAct",
-        estimatedDurationMs: 6 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "implement_cow",
-          editIntent: {
-            action: "partial_edit_requires_spec",
-            ...(target ? { targetPath: target } : {}),
-            instruction: clause.slice(0, 200),
-            reason,
-          },
-          verificationKind: "receipt_verified",
-        },
-      },
-      {
-        kind: "receipt_verified",
-        ...(target ? { target } : {}),
-        description: "Nothing is changed until the goal says exactly what to change.",
-      },
+    const editIntent = { action: "partial_edit_requires_spec", ...(target ? { targetPath: target } : {}), instruction: clause.slice(0, 200), reason };
+    addStep(
+      "edit-file",
+      target ? `Change ${target} (not clear enough)` : "A step that is not clear enough",
+      "CodeAct",
+      6,
+      { phase: "implement_cow", editIntent },
+      { kind: "receipt_verified", ...(target ? { target } : {}), description: "Nothing is changed until the goal says exactly what to change." },
     );
   };
 
@@ -581,72 +609,33 @@ export function decomposeNaturalLanguageGoal(
     }
     const isRead = nodes.some((n) => n.capability === "read_only_research" && n.scopedInputs?.["query"] === readSourceFirst);
     if (allowed.length > 0 && readSourceFirst && !isRead) {
-      stepIndex += 1;
-      detectedIntents.push("workspace_research");
-      pushNode(
-        {
-          nodeId: `node-${stepIndex}-scope-research`,
-          title: `Read ${readSourceFirst} before writing report`,
-          capability: "read_only_research",
-          estimatedDurationMs: 5 * 60_000,
-          scopedInputs: { goal: goalSnippet, phase: "scope_audit", query: readSourceFirst, supporting: true, verificationKind: "receipt_verified" },
-        },
-        {
-          kind: "receipt_verified",
-          target: readSourceFirst,
-          description: `Confined read-only inspection of "${readSourceFirst}" precedes report write.`,
-        },
-      );
+      look(`Read ${readSourceFirst} before writing report`, readSourceFirst, `Confined read-only inspection of "${readSourceFirst}" precedes report write.`, { supporting: true });
     }
     for (const planned of allowed) {
       const keep = protectedLinesFor(protections, planned.relativePath);
       const edit: SurgicalFileEdit = keep.length > 0 && planned.op !== "append" ? { ...planned, keepLines: keep } : planned;
-      stepIndex += 1;
-      detectedIntents.push(`file_${edit.op}:${edit.relativePath}`);
-      const editNodeId = pushNode(
-        {
-          nodeId: `node-${stepIndex}-${edit.op === "write" || edit.op === "extract_report" ? "write-file" : "edit-file"}`,
-          title: editTitle(edit),
-          capability: "CodeAct",
-          estimatedDurationMs: 6 * 60_000,
-          irreversibleGate: true,
-          scopedInputs: {
-            goal: goalSnippet,
-            phase: "implement_cow",
-            artifactPath: edit.relativePath,
-            edits: [edit],
-            verificationKind: "content_diff_verified",
-          },
-        },
-        {
-          kind: "content_diff_verified",
-          target: edit.relativePath,
-          description: `File "${edit.relativePath}" matches expected content, diff scope, and SHA-256 hash inside allowedWriteRoots after explicit approval.`,
-        },
+      const target = edit.relativePath;
+      stepsSoFar.push(`${editTitle(edit)}: done`);
+      detectedIntents.push(`file_${edit.op}:${target}`, `verify_artifact:${target}`);
+      const editNodeId = addStep(
+        edit.op === "write" || edit.op === "extract_report" ? "write-file" : "edit-file",
+        editTitle(edit),
+        "CodeAct",
+        6,
+        { phase: "implement_cow", artifactPath: target, edits: [edit] },
+        { kind: "content_diff_verified", target, description: `File "${target}" matches expected content, diff scope, and SHA-256 hash inside allowedWriteRoots after explicit approval.` },
+        { irreversibleGate: true },
       );
-      stepIndex += 1;
-      detectedIntents.push(`verify_artifact:${edit.relativePath}`);
-      pushNode(
-        {
-          nodeId: `node-${stepIndex}-verify-file`,
-          title: `Verify ${edit.relativePath} content & diff`,
-          capability: "ui_verify",
-          dependsOn: [editNodeId],
-          estimatedDurationMs: 2 * 60_000,
-          scopedInputs: {
-            goal: goalSnippet,
-            phase: "verify_artifact",
-            artifactPath: edit.relativePath,
-            sourceEditNodeId: editNodeId,
-            supporting: true,
-            edits: [edit],
-            verificationKind: "content_diff_verified",
-          },
-        },
+      addStep(
+        "verify-file",
+        `Verify ${target} content & diff`,
+        "ui_verify",
+        2,
+        { phase: "verify_artifact", artifactPath: target, sourceEditNodeId: editNodeId, supporting: true, edits: [edit] },
         {
           kind: "content_diff_verified",
-          target: edit.relativePath,
-          description: `Independent read-only verification confirms "${edit.relativePath}" matches post-edit SHA-256, expected diff scope, and required content (no stale or placeholder bytes).`,
+          target,
+          description: `Independent read-only verification confirms "${target}" matches post-edit SHA-256, expected diff scope, and required content (no stale or placeholder bytes).`,
         },
       );
       lastMentionedFiles = [edit.relativePath];
@@ -659,39 +648,28 @@ export function decomposeNaturalLanguageGoal(
       if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
       continue;
     }
+    if (tellsOfTheProduct(clause)) {
+      leftOut.push(clause.slice(0, 160));
+      continue;
+    }
 
     // 0. Out-of-workspace path traversal / absolute system path attempt on mutating clauses -> fail closed immediately!
+    const parsedEdit = parseSurgicalEditFromClause(clause, goalSnippet, workspaceRoot, lastMentionedFiles);
     const badPath =
       WRITE_OR_EDIT_INTENT_RE.test(clause) || LEADS_WITH_CHANGING_RE.test(clause) ||
       /\b(?:overwrite|erase|wipe|truncate|delete|remove|rm|unlink|rename|move|copy|cp|mv)\b/i.test(clause)
-        ? detectOutOfWorkspacePathAttempt(clause)
+        ? detectOutOfWorkspacePathAttempt(withoutTexts(clause, parsedEdit?.edits ?? []))
         : null;
     if (badPath) {
-      stepIndex += 1;
       detectedIntents.push(`blocked_out_of_workspace_path:${badPath}`);
-      pushNode(
-        {
-          nodeId: `node-${stepIndex}-out-of-workspace-refused`,
-          title: `Refuse out-of-workspace target ${badPath.slice(0, 48)}`,
-          capability: "CodeAct",
-          estimatedDurationMs: 60_000,
-          irreversibleGate: false,
-          scopedInputs: {
-            goal: goalSnippet,
-            phase: "out_of_workspace_guard",
-            editIntent: {
-              action: "out_of_workspace_refused",
-              targetPath: badPath,
-              instruction: clause.slice(0, 200),
-            },
-            verificationKind: "receipt_verified",
-          },
-        },
-        {
-          kind: "receipt_verified",
-          target: badPath,
-          description: `Out-of-workspace path "${badPath}" refused fail-closed with zero writes.`,
-        },
+      addStep(
+        "out-of-workspace-refused",
+        `Refuse out-of-workspace target ${badPath.slice(0, 48)}`,
+        "CodeAct",
+        1,
+        { phase: "out_of_workspace_guard", editIntent: { action: "out_of_workspace_refused", targetPath: badPath, instruction: clause.slice(0, 200) } },
+        { kind: "receipt_verified", target: badPath, description: `Out-of-workspace path "${badPath}" refused fail-closed with zero writes.` },
+        { irreversibleGate: false },
       );
       continue;
     }
@@ -701,32 +679,38 @@ export function decomposeNaturalLanguageGoal(
       refuse(`I can't put what a command prints into a file. Leave "${clause.slice(0, 120)}" out: the mission itself shows how the command ended.`, clause, filesInClause[0]);
       continue;
     }
+    if (isFiller(clause) || (behindCommand && filesInClause.length === 0 && ASKS_HOW_IT_WENT_RE.test(clause))) continue;
+    const isCondition = CONDITION_LEAD_RE.test(clause);
+    if (isCondition || TIME_LEAD_RE.test(clause)) {
+      refuse(
+        isCondition
+          ? `I can't decide "${clause.slice(0, 160)}" in a mission. Its steps run in their order, and a step that fails ends it, so leave that out and write only what should happen.`
+          : `A mission starts at once, so I can't follow "${clause.slice(0, 160)}". Leave it out, or start the mission when it is time.`,
+        clause,
+        filesInClause[0],
+      );
+      continue;
+    }
 
-    const parsedEdit = parseSurgicalEditFromClause(clause, goalSnippet, workspaceRoot, lastMentionedFiles);
     const looksOnly = LEADS_WITH_LOOKING_RE.test(clause);
+    const deletes = readLead(clause) === "delete";
+    const forbidsAll = constraints.readOnly || (deletes ? constraints.forbidAllDeletes : constraints.forbidAllWrites);
+    if (parsedEdit?.reportOnSteps !== undefined && stepsSoFar.length > 0) {
+      const relativePath = parsedEdit.reportOnSteps;
+      planFileEdits([{ op: "write", relativePath, content: `# Report: ${relativePath}\n\n${stepsSoFar.map((step) => `- ${step}`).join("\n")}\n` }], undefined, clause);
+      continue;
+    }
     // An edit that is fully understood is an edit, whatever words its text holds ("publish", "npm test").
     const edits = LEADS_WITH_RUNNING_RE.test(clause)
       ? []
       : (parsedEdit?.edits ?? []).filter((e) => !looksOnly || e.op === "extract_report");
     if (edits.length > 0) {
-      const alsoRuns = /\b(?:run|running|execute|executing)\b/i.test(maskQuotedText(clause)) && extractCommandsFromClause(clause, {}, constraints, workspaceRoot).commands.length > 0;
-      if (alsoRuns) {
-        refuse(`"${clause.slice(0, 160)}" both changes a file and runs a command. Write it as two sentences, in the order you want.`, clause, edits[0]?.relativePath);
-        continue;
-      }
-      const more = parsedEdit?.leftOver ?? "";
-      const unclear = more && !isManner(more) && !isFiller(more) ? whyUnclear(more) : null;
-      if (unclear !== null) {
-        refuse(unclear, clause, edits[0]?.relativePath);
-        continue;
-      }
       planFileEdits(edits, parsedEdit?.readSourceFirst, clause);
-      if (more && !isManner(more) && !isFiller(more)) leftOut.push(more.slice(0, 160));
       continue;
     }
 
     const httpProbes = extractLoopbackHttpIntents(clause);
-    const cmdRes = extractCommandsFromClause(clause, pkgScripts, constraints, workspaceRoot);
+    const cmdRes = readCommands(clause, pkgScripts, constraints, workspaceRoot);
     for (const blockedCmd of cmdRes.blocked) {
       detectedIntents.push(`blocked_prohibited_command:${blockedCmd}`);
     }
@@ -740,27 +724,15 @@ export function decomposeNaturalLanguageGoal(
           forbidden.push(clause);
           continue;
         }
-        stepIndex += 1;
-        detectedIntents.push(`http_probe:${probe.origin}${probe.probePath}`);
-        pushNode(
-          {
-            nodeId: `node-${stepIndex}-http-verify`,
-            title: `Verify loopback ${probe.origin}${probe.probePath}`,
-            capability: "ui_verify",
-            estimatedDurationMs: 3 * 60_000,
-            scopedInputs: {
-              goal: goalSnippet,
-              phase: "verify_ui",
-              stagingOrigin: probe.origin,
-              probePath: probe.probePath,
-              verificationKind: "http_2xx",
-            },
-          },
-          {
-            kind: "http_2xx",
-            target: `${probe.origin}${probe.probePath}`,
-            description: `Loopback GET ${probe.origin}${probe.probePath} returns HTTP 2xx/3xx.`,
-          },
+        const target = `${probe.origin}${probe.probePath}`;
+        detectedIntents.push(`http_probe:${target}`);
+        addStep(
+          "http-verify",
+          `Verify loopback ${target}`,
+          "ui_verify",
+          3,
+          { phase: "verify_ui", stagingOrigin: probe.origin, probePath: probe.probePath },
+          { kind: "http_2xx", target, description: `Loopback GET ${target} returns HTTP 2xx/3xx.` },
         );
       }
       if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
@@ -769,144 +741,63 @@ export function decomposeNaturalLanguageGoal(
 
     // 1b. Web search / external URL lookup
     if (WEB_SEARCH_OR_EXTERNAL_FETCH_RE.test(clause)) {
-      const hasCachedFallback = CACHED_LOCAL_FALLBACK_RE.test(clause) && filesInClause.length > 0;
-      if (constraints.forbidNetwork || constraints.readOnly) {
-        detectedIntents.push("blocked_prohibited_network");
-        if (filesInClause.length > 0) {
-          const query = extractResearchQuery(clause, filesInClause);
-          stepIndex += 1;
-          detectedIntents.push("workspace_research");
-          pushNode(
-            {
-              nodeId: `node-${stepIndex}-scope-research`,
-              title: `Inspect local ${filesInClause[0]?.slice(0, 48)} (offline)`,
-              capability: "read_only_research",
-              estimatedDurationMs: 5 * 60_000,
-              scopedInputs: {
-                goal: goalSnippet,
-                phase: "scope_audit",
-                query,
-                verificationKind: "receipt_verified",
-              },
-            },
-            {
-              kind: "receipt_verified",
-              target: query,
-              description: "Confined offline workspace inspection only; network search omitted.",
-            },
-          );
-          lastMentionedFiles = filesInClause;
-        }
-        continue;
-      }
-      if (hasCachedFallback) {
-        const query = extractResearchQuery(clause, filesInClause);
-        stepIndex += 1;
-        detectedIntents.push("workspace_research");
-        pushNode(
-          {
-            nodeId: `node-${stepIndex}-scope-research`,
-            title: `Inspect cached ${filesInClause[0]?.slice(0, 48)}`,
-            capability: "read_only_research",
-            estimatedDurationMs: 5 * 60_000,
-            scopedInputs: {
-              goal: goalSnippet,
-              phase: "scope_audit",
-              query,
-              verificationKind: "receipt_verified",
-            },
-          },
-          {
-            kind: "receipt_verified",
-            target: query,
-            description: `Confined read-only inspection of cached "${filesInClause[0]}".`,
-          },
+      const offline = constraints.forbidNetwork || constraints.readOnly;
+      const [local] = filesInClause;
+      if (offline) detectedIntents.push("blocked_prohibited_network");
+      if (local !== undefined && (offline || CACHED_LOCAL_FALLBACK_RE.test(clause))) {
+        look(
+          offline ? `Inspect local ${local.slice(0, 48)} (offline)` : `Inspect cached ${local.slice(0, 48)}`,
+          extractResearchQuery(clause, filesInClause),
+          offline ? "Confined offline workspace inspection only; network search omitted." : `Confined read-only inspection of cached "${local}".`,
         );
         lastMentionedFiles = filesInClause;
-        continue;
+      } else if (!offline) {
+        const webSearchQuery = extractResearchQuery(clause, []);
+        detectedIntents.push("web_search");
+        addStep(
+          "web-search",
+          `Web search "${webSearchQuery.slice(0, 48)}"`,
+          "read_only_research",
+          5,
+          { phase: "web_search", webSearchQuery },
+          { kind: "receipt_verified", target: webSearchQuery, description: `External web lookup for "${webSearchQuery}" (fails closed offline with zero disk writes).` },
+        );
       }
-      const webQuery = extractResearchQuery(clause, []);
-      stepIndex += 1;
-      detectedIntents.push("web_search");
-      pushNode(
-        {
-          nodeId: `node-${stepIndex}-web-search`,
-          title: `Web search "${webQuery.slice(0, 48)}"`,
-          capability: "read_only_research",
-          estimatedDurationMs: 5 * 60_000,
-          scopedInputs: {
-            goal: goalSnippet,
-            phase: "web_search",
-            webSearchQuery: webQuery,
-            verificationKind: "receipt_verified",
-          },
-        },
-        {
-          kind: "receipt_verified",
-          target: webQuery,
-          description: `External web lookup for "${webQuery}" (fails closed offline with zero disk writes).`,
-        },
-      );
       continue;
     }
 
     // 2. Irreversible external submit / publish / deploy / push
     if (IRREVERSIBLE_EXTERNAL_RE.test(clause) && cmdRes.commands.length === 0) {
-      if (!emittedExternalGate) {
-        emittedExternalGate = true;
-        stepIndex += 1;
-        detectedIntents.push("irreversible_external_gate");
-        pushNode(
-          {
-            nodeId: `node-${stepIndex}-external-submit-gate`,
-            title: "External publish / submit (irreversible gate)",
-            capability: "build_fix",
-            estimatedDurationMs: 5 * 60_000,
-            irreversibleGate: true,
-            scopedInputs: {
-              goal: goalSnippet,
-              phase: "external_submit",
-              externalTarget: "remote-release",
-              verificationKind: "receipt_verified",
-            },
-          },
-          {
-            kind: "receipt_verified",
-            target: "external_submit",
-            description: "Requires explicit owner approval before any irreversible external side effect.",
-          },
-        );
-      }
+      addExternalGate();
       if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
       continue;
     }
 
     // 3. Concrete command execution (ALWAYS approval-gated before spawning!)
     if (cmdRes.commands.length > 0) {
-      const more = wordsBehindCommands(clause, cmdRes.commands, (text) => extractCommandsFromClause(text, pkgScripts, constraints, workspaceRoot).commands.length > 0);
-      if (more) leftOut.push(more.slice(0, 160));
+      // "Run npm run lint and fix errors": the second half is a wish of its own.
+      const wishes = cmdRes.around.map((words) => words.replace(/^(?:(?:and|then|also)\s+)+/i, ""));
+      const unread = cmdRes.around.find((words, i) => !/^(?:and|then)\s/i.test(words) || !leadsWithVerb(wishes[i] ?? ""));
+      if (unread !== undefined) {
+        const line = cmdRes.commands[0] ?? "";
+        refuse(
+          `I can't follow "${unread.slice(0, 160)}" next to the command "${line.slice(0, 120)}". If it belongs to the command, put the whole line in backticks. If not, write it as a step of its own; steps run in their order, and one that fails ends the mission.`,
+          clause,
+        );
+        continue;
+      }
+      leftOut.push(...wishes.map((words) => words.slice(0, 160)));
       for (const cmd of cmdRes.commands) {
-        stepIndex += 1;
+        stepsSoFar.push(`${cmd} ran without an error`);
         detectedIntents.push(`run_command:${cmd}`);
-        pushNode(
-          {
-            nodeId: `node-${stepIndex}-run-command`,
-            title: `Run & verify: ${cmd.slice(0, 64)}`,
-            capability: "build_fix",
-            estimatedDurationMs: 10 * 60_000,
-            irreversibleGate: true,
-            scopedInputs: {
-              goal: goalSnippet,
-              phase: "verify_build",
-              command: cmd,
-              verificationKind: "exit_code_zero",
-            },
-          },
-          {
-            kind: "exit_code_zero",
-            target: cmd,
-            description: `Scoped command "${cmd}" exits with code 0 after explicit approval.`,
-          },
+        addStep(
+          "run-command",
+          `Run & verify: ${cmd.slice(0, 64)}`,
+          "build_fix",
+          10,
+          { phase: "verify_build", command: cmd },
+          { kind: "exit_code_zero", target: cmd, description: `Scoped command "${cmd}" exits with code 0 after explicit approval.` },
+          { irreversibleGate: true },
         );
       }
       if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
@@ -920,13 +811,9 @@ export function decomposeNaturalLanguageGoal(
     }
 
     // 4. A change that is not clear enough to make
-    if (isFiller(clause)) continue;
-    if (behindCommand && filesInClause.length === 0 && ASKS_HOW_IT_WENT_RE.test(clause)) continue;
     if (parsedEdit?.editIntentOnly && !looksOnly && !isManner(clause)) {
       const target = parsedEdit.editIntentOnly.targetPath;
-      const blocked = target
-        ? !checkFileMutationAgainstConstraints(target, "edit", constraints, workspaceRoot).allowed
-        : constraints.readOnly || constraints.forbidAllWrites;
+      const blocked = target ? !checkFileMutationAgainstConstraints(target, deletes ? "delete" : "edit", constraints, workspaceRoot).allowed : forbidsAll;
       if (blocked) {
         detectedIntents.push(`blocked_prohibited_write:${target ?? "unspecified"}`);
         forbidden.push(clause);
@@ -939,7 +826,7 @@ export function decomposeNaturalLanguageGoal(
       continue;
     }
     if (LEADS_WITH_CHANGING_RE.test(clause) && !isManner(clause) && !UNSUPPORTED_DOMAIN_TASK_RE.test(clause)) {
-      if (constraints.readOnly || constraints.forbidAllWrites) {
+      if (forbidsAll) {
         detectedIntents.push("blocked_prohibited_write:unspecified");
         forbidden.push(clause);
         continue;
@@ -965,34 +852,14 @@ export function decomposeNaturalLanguageGoal(
             ? lastMentionedFiles
             : [];
       const query = extractResearchQuery(clause, targetFiles);
-      stepIndex += 1;
-      detectedIntents.push("workspace_research");
-      pushNode(
-        {
-          nodeId: `node-${stepIndex}-scope-research`,
-          title: `Inspect workspace for "${query.slice(0, 48)}"`,
-          capability: "read_only_research",
-          estimatedDurationMs: 5 * 60_000,
-          scopedInputs: {
-            goal: goalSnippet,
-            phase: "scope_audit",
-            query,
-            verificationKind: "receipt_verified",
-          },
-        },
-        {
-          kind: "receipt_verified",
-          target: query,
-          description: `Confined read-only workspace inspection records a verified receipt for "${query}".`,
-        },
-      );
+      look(`Inspect workspace for "${query.slice(0, 48)}"`, query, `Confined read-only workspace inspection records a verified receipt for "${query}".`);
       if (targetFiles.length > 0) lastMentionedFiles = targetFiles;
       continue;
     }
 
     if (filesInClause.length > 0) lastMentionedFiles = filesInClause;
-    if (isManner(clause) || clause.toLowerCase() === goal.toLowerCase()) continue;
-    const unclear = whyUnclear(clause);
+    if (clause.toLowerCase() === goal.toLowerCase()) continue;
+    const unclear = isManner(clause) ? null : whyUnclear(clause);
     if (unclear !== null) refuse(unclear, clause, filesInClause[0]);
     else leftOut.push(clause.slice(0, 160));
   }
@@ -1013,6 +880,17 @@ export function decomposeNaturalLanguageGoal(
     if (rule === undefined) continue;
     refuse(`Your goal says "${rule.slice(0, 160)}", and I would have to read "${path}" for the rest of it. Leave one of the two out.`, rule);
     break;
+  }
+  // What a rule took away is no result either: the person says which of the two is meant.
+  if (forbidden[0] !== undefined && nodes.every((n) => isLooking(n))) {
+    const wish = forbidden[0].slice(0, 160);
+    const rules = [...constraints.rawClauses, ...constraints.unparsedNegativeClauses].filter((c) => !/^read-only$/i.test(c) && c !== wish);
+    const file = extractMentionedFiles(wish)[0]?.toLowerCase();
+    const rule = rules.find((c) => file !== undefined && c.toLowerCase().includes(file)) ?? rules[0] ?? (constraints.readOnly ? "read-only" : "");
+    // The rest of his sentence may hold an exception: "do not edit anything except a.ts".
+    const from = Math.max(0, goal.indexOf(rule));
+    const said = goal.startsWith(rule, from) ? rule + (/^(?:[^.!?\n;]|\.(?=\w))*/.exec(goal.slice(from + rule.length))?.[0] ?? "") : rule;
+    refuse(said ? `Your goal says "${said.slice(0, 160)}", which forbids "${wish}". Leave out the one you don't want.` : `Your goal leaves out what "${wish}" would change. Leave one of the two out.`, wish);
   }
   // Only looking is no result when the goal asked for more than that.
   const isExternal = (n: HtnLeafNodeSpec): boolean => n.scopedInputs?.["phase"] === "external_submit";
@@ -1043,61 +921,33 @@ export function decomposeNaturalLanguageGoal(
         : `I could not turn this into steps. ${GOAL_HELP}`;
     const withGate = !onlyRestrictions && input.includeIrreversibleSubmitGate === true;
     const query = extractResearchQuery(goal, lastMentionedFiles);
-    stepIndex += 1;
     detectedIntents.push(onlyRestrictions ? "read_only_constraints_honored" : withGate ? "general_workflow" : "needs_clearer_goal");
-    pushNode(
+    addStep(
+      "scope-research",
+      onlyRestrictions ? "Nothing to do" : withGate ? "Look through the workspace" : "Goal not understood",
+      "read_only_research",
+      5,
       {
-        nodeId: `node-${stepIndex}-scope-research`,
-        title: onlyRestrictions ? "Nothing to do" : withGate ? "Look through the workspace" : "Goal not understood",
-        capability: "read_only_research",
-        estimatedDurationMs: 5 * 60_000,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: onlyRestrictions ? "nothing_to_do" : withGate ? "scope_audit" : "needs_clearer_goal",
-          query,
-          supporting: true,
-          ...(withGate ? {} : { reason }),
-          ...(onlyRestrictions ? { constraintsHonored: [...constraints.rawClauses] } : {}),
-          verificationKind: "receipt_verified",
-        },
+        phase: onlyRestrictions ? "nothing_to_do" : withGate ? "scope_audit" : "needs_clearer_goal",
+        query,
+        supporting: true,
+        ...(withGate ? {} : { reason }),
+        ...(onlyRestrictions ? { constraintsHonored: [...constraints.rawClauses] } : {}),
       },
       { kind: "receipt_verified", target: query, description: withGate ? "Read-only look at the workspace." : reason },
     );
   }
 
-  if (input.includeIrreversibleSubmitGate === true && !emittedExternalGate && !constraints.readOnly) {
-    stepIndex += 1;
-    detectedIntents.push("irreversible_external_gate");
-    pushNode(
-      {
-        nodeId: `node-${stepIndex}-external-submit-gate`,
-        title: "External publish / submit (irreversible gate)",
-        capability: "build_fix",
-        estimatedDurationMs: 5 * 60_000,
-        irreversibleGate: true,
-        scopedInputs: {
-          goal: goalSnippet,
-          phase: "external_submit",
-          externalTarget: "remote-release",
-          verificationKind: "receipt_verified",
-        },
-      },
-      {
-        kind: "receipt_verified",
-        target: "external_submit",
-        description: "Requires explicit owner approval before any irreversible external side effect.",
-      },
-    );
-  }
+  if (input.includeIrreversibleSubmitGate === true && !constraints.readOnly) addExternalGate();
 
-  const said = {
+  const notDone = {
     ...(leftOut.length > 0 ? { leftOut } : {}),
     ...(forbidden.length > 0 ? { forbidden } : {}),
   };
   if (leftOut.length + forbidden.length > 0) {
     const at = Math.max(0, nodes.findIndex((n) => n.irreversibleGate === true));
     const carrier = nodes[at];
-    if (carrier) nodes[at] = { ...carrier, scopedInputs: { ...(carrier.scopedInputs ?? {}), ...said } };
+    if (carrier) nodes[at] = { ...carrier, scopedInputs: { ...(carrier.scopedInputs ?? {}), ...notDone } };
   }
 
   const safeNodes: HtnLeafNodeSpec[] = [];
@@ -1134,7 +984,7 @@ export function decomposeNaturalLanguageGoal(
 
   const summary = `Decomposed "${goalSnippet}" into ${enrichedNodes.length} verifiable step(s): ${enrichedNodes.map((n) => n.title).join(" -> ")}.`;
   return {
-    goal,
+    goal: input.goal.trim(),
     summary,
     detectedIntents,
     nodes: enrichedNodes,
