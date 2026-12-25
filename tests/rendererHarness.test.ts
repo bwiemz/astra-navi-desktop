@@ -95,7 +95,7 @@ describe("the renderer harness keeps a page to itself", () => {
     // for this section on Linux, and pushed a page test past 60 s on a busy Windows PC.
     const styles = vi.spyOn(settings.window, "getComputedStyle");
     try {
-      expect(settings.section("sec-memory").text()).toContain("Sync");
+      expect(settings.section("sec-memory").text()).toContain("Tell her something to remember");
       expect(styles.mock.calls.length).toBeGreaterThan(0);
       expect(styles.mock.calls.length).toBeLessThanOrEqual(chain + inside);
     } finally {

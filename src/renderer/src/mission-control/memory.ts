@@ -7,13 +7,15 @@ import type {
 import {
   button,
   confirmInPlace,
-  drawUnlessTyping,
   el,
   emptyState,
+  firstPart,
   fold,
+  hold,
   keepPlace,
   onPress,
   pagedList,
+  release,
   setChildren,
   whenWords,
 } from "../workbench/dom.ts";
@@ -21,10 +23,11 @@ import {
 /** The Memory page: what she knows about him, to read, correct and forget where it stands. */
 
 export interface MemoryPanelHandlers {
-  onUpsertMemory(input: { id?: string; kind: MemoryKind; text: string }): Promise<void>;
-  onPinMemory(id: string, pinned: boolean): Promise<void>;
-  onDeleteMemory(id: string): Promise<void>;
-  onDeleteEpisode(id: number): Promise<void>;
+  /** False when it could not be saved: then his words stay in the field. */
+  onUpsertMemory(input: { id?: string; kind: MemoryKind; text: string }): Promise<boolean>;
+  onPinMemory(id: string, pinned: boolean): Promise<unknown>;
+  onDeleteMemory(id: string): Promise<unknown>;
+  onDeleteEpisode(id: number): Promise<unknown>;
 }
 
 const KIND_WORDS: Record<MemoryKind, string> = {
@@ -41,7 +44,7 @@ const OWN_KINDS = ["profile", "preference", "project", "fact", "episode"] as con
 
 /** Exactly what is gone and what is not: nothing else may be promised here. */
 export const FORGET_NOTE_WORDS =
-  "She forgets this for good: the note, its older versions, what it was linked to, and its copies in her backups. It can't be brought back. What you said in the chat stays there until you clear the chat.";
+  "She forgets this for good: the note, its older versions and what it was linked to. It can't be brought back. It can still be in a backup file you saved, and in the copy she keeps from before you restored one. What you said in the chat stays there until you clear the chat.";
 const FORGET_EVENT_WORDS = "She forgets this moment for good. It can't be brought back.";
 
 interface MemoryData {
@@ -130,6 +133,7 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
   count.setAttribute("role", "status");
   const notes = el("div");
   const eventsHost = el("section", "group");
+  const eventsTitle = el("h2", "", "Moments she noticed");
   const expert = fold("Technical details");
   const expertBody = el("div", "tech-body");
   expert.appendChild(expertBody);
@@ -146,14 +150,13 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
   onPress(saveNew, async () => {
     const text = filled(newText);
     if (text === null || !data) return;
-    await data.handlers.onUpsertMemory({ kind: newKind.value as MemoryKind, text });
+    if (!(await data.handlers.onUpsertMemory({ kind: newKind.value as MemoryKind, text }))) return;
     newText.value = "";
     openAdd(false);
   });
 
   const noteRow = (note: MemoryInspectorItem): HTMLElement => {
     const row = el("article", "row note");
-    row.dataset.id = note.id;
     const words = el("div", "row-words");
     words.append(
       el("p", "note-text", note.text),
@@ -168,8 +171,11 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
     }
     onPress(pin, async () => data?.handlers.onPinMemory(note.id, !note.pinned));
     forget.addEventListener("click", () =>
-      confirmInPlace(forget, row, { words: FORGET_NOTE_WORDS, yes: "Forget it" }, async () =>
-        data?.handlers.onDeleteMemory(note.id),
+      confirmInPlace(
+        forget,
+        row,
+        { words: FORGET_NOTE_WORDS, yes: "Forget it", about: note.text },
+        async () => data?.handlers.onDeleteMemory(note.id),
       ),
     );
     edit.addEventListener("click", () => {
@@ -183,6 +189,7 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
       const back = (): void => {
         row.replaceChildren(words, actions);
         edit.focus({ preventScroll: true });
+        release(row);
       };
       cancel.addEventListener("click", back);
       box.addEventListener("keydown", (event) => {
@@ -191,9 +198,10 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
       onPress(save, async () => {
         const text = filled(field);
         if (text === null) return;
-        await data?.handlers.onUpsertMemory({ id: note.id, kind: note.kind, text });
-        // A correction that could not be saved leaves his words in the field.
+        if (await data?.handlers.onUpsertMemory({ id: note.id, kind: note.kind, text })) back();
       });
+      // Until he saves or cancels: whatever she learns meanwhile, his words stay in the field.
+      hold(row);
       row.replaceChildren(box);
       field.focus();
     });
@@ -209,14 +217,16 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
 
   const eventRow = (event: EpisodeInspectorItem): HTMLElement => {
     const row = el("article", "row");
-    row.dataset.id = `event-${event.id}`;
     const words = el("div", "row-words");
     words.append(el("p", "note-text", event.summary), el("p", "sub", whenWords(event.at)));
     const forget = button("Forget", "btn btn-danger");
     forget.setAttribute("aria-label", `Forget: ${event.summary.slice(0, 80)}`);
     forget.addEventListener("click", () =>
-      confirmInPlace(forget, row, { words: FORGET_EVENT_WORDS, yes: "Forget it" }, async () =>
-        data?.handlers.onDeleteEpisode(event.id),
+      confirmInPlace(
+        forget,
+        row,
+        { words: FORGET_EVENT_WORDS, yes: "Forget it", about: event.summary },
+        async () => data?.handlers.onDeleteEpisode(event.id),
       ),
     );
     const actions = el("div", "row-actions");
@@ -251,19 +261,19 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
             ? "1 note"
             : `${memories.length} notes`;
     count.hidden = memories.length === 0;
-    if (memories.length === 0) {
-      setChildren(notes, [
-        emptyState(
-          "star",
-          "She has no notes yet",
-          'She remembers what matters while you talk. You can also tell her: "Remember that I take my coffee without sugar", or add a note here.',
-        ),
-      ]);
-    } else if (found.length === 0) {
-      setChildren(notes, [emptyState("ask", "Nothing found", "Try another word, or show everything.")]);
-    } else {
-      setChildren(notes, [pagedList(notes, found, noteRow)]);
-    }
+    const noteList = pagedList(notes, found, {
+      key: (note) => note.id,
+      draw: noteRow,
+      empty: () =>
+        memories.length === 0
+          ? emptyState(
+              "star",
+              "She has no notes yet",
+              'She remembers what matters while you talk. You can also tell her: "Remember that I take my coffee without sugar", or add a note here.',
+            )
+          : emptyState("ask", "Nothing found", "Try another word, or show everything."),
+    });
+    setChildren(notes, [noteList]);
 
     const events = episodes.filter(
       (event) =>
@@ -272,13 +282,13 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
         event.contextBucket.toLowerCase().includes(asked) ||
         event.activeApp.toLowerCase().includes(asked),
     );
-    eventsHost.hidden = events.length === 0;
-    if (events.length > 0) {
-      eventsHost.replaceChildren(
-        el("h2", "", "Moments she noticed"),
-        pagedList(eventsHost, events, eventRow, "rows", 10),
-      );
-    }
+    const eventList = pagedList(eventsHost, events, {
+      key: (event) => `event-${event.id}`,
+      draw: eventRow,
+      size: 10,
+    });
+    setChildren(eventsHost, [eventsTitle, eventList]);
+    eventsHost.hidden = eventList.querySelector("[data-id]") === null;
 
     expert.hidden = thresholds.length === 0;
     expertBody.replaceChildren(
@@ -295,12 +305,12 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
 
   search.addEventListener("input", () => {
     query = search.value;
-    delete notes.dataset.shown;
+    firstPart(notes);
     draw();
   });
   filterSelect.addEventListener("change", () => {
     filter = filterSelect.value;
-    delete notes.dataset.shown;
+    firstPart(notes);
     draw();
   });
 
@@ -310,7 +320,7 @@ function createMemoryPage(container: HTMLElement): MemoryPage {
       const signature = JSON.stringify([next.memories, next.episodes, next.thresholds]);
       if (signature === drawn) return;
       drawn = signature;
-      drawUnlessTyping(notes, () => keepPlace(page, draw));
+      keepPlace(page, draw);
     },
   };
 }

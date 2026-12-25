@@ -1426,6 +1426,8 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
   allMemories: readonly Memory[],
   query: string,
   userAddress?: string,
+  /** Whether the past is asked about, when `query` itself does not tell. */
+  past: boolean = isHistoricalMemoryQuery(query),
 ): (T & { age?: NoteAge })[] {
   if (hits.length === 0) return [];
   const order = new Map(allMemories.map((memory, index) => [memory.id, index]));
@@ -1435,7 +1437,6 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
     order,
     userAddress,
   );
-  const past = isHistoricalMemoryQuery(query);
   return hits
     .filter((hit) => past || !replacedBy.has(hit.memory.id))
     .map((hit) => {
@@ -1465,9 +1466,11 @@ export function overtakenNotesFor(
     skip?: (memory: Memory) => boolean;
     /** What he said before this, which "And before that?" asks on about. */
     saidBefore?: string | undefined;
+    /** Whether the past is asked about, when `query` itself does not tell. */
+    past?: boolean;
   } = {},
 ): Recalled[] {
-  if (!isHistoricalMemoryQuery(query)) return [];
+  if (!(options.past ?? isHistoricalMemoryQuery(query))) return [];
   const { userAddress, exclusionPolicy, skip, saidBefore } = options;
   const inFull = saidBefore && asksOnAboutPast(query) ? `${saidBefore}\n${query}` : query;
   // "Where did Jo use to live?" asks about no "use" of anything.

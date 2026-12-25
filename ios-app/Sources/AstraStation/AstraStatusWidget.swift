@@ -58,20 +58,20 @@ public struct AstraStatusWidgetProvider: TimelineProvider {
                 await StationCredentialStore.shared.setStation(address: address, pinHex: pinHex)
             }
 
+            let station = await StationCredentialStore.shared.paired
             let client = WatchApprovalClient()
-            let outcome = await client.fetchCompanionState(
-                requireSession: false,
-                using: StationCredentialStore.shared
-            )
+            let outcome = await client.fetchCompanionState(requireSession: false, using: station)
             let pendingHandoff: PendingHandoffCard?
-            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: StationCredentialStore.shared) {
+            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: station) {
                 pendingHandoff = handoffResp.pending
             } else {
                 pendingHandoff = nil
             }
 
             let snapshot: CompanionWidgetSnapshot
-            if case let .ok(state) = outcome {
+            // The app may have another PC by now. This runs beside it and learns it from here only.
+            let isStill = (defaults.string(forKey: "astra_station_cert_sha256") ?? "") == pinHex
+            if case let .ok(state) = outcome, isStill {
                 snapshot = CompanionWidgetSnapshot(from: state, pendingHandoff: pendingHandoff)
                 snapshot.save()
             } else {

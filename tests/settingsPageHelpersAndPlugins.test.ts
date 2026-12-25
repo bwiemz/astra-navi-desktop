@@ -46,13 +46,13 @@ describe("Settings: helper models", () => {
       settings.query<HTMLElement>('#helper-models-list > [data-helper-model="vad"]');
 
     expect(settings.text(row())).toContain("Silero VAD");
-    expect(settings.text(row())).toContain("Nothing is fetched until you allow it.");
+    expect(settings.text(row())).toContain("Until you allow this one download, she cannot listen");
     expect(Object.values(settings.config.value.helperModels)).not.toContain(true);
     expect(fromHub()).toEqual([]);
 
     const allow = row().querySelector("button");
     if (!allow) throw new Error("the model's row has no button");
-    expect(allow.textContent).toMatch(/^Allow download \(about [\d.]+ MB from Hugging Face\)$/);
+    expect(allow.textContent).toMatch(/^Allow download \([\d.]+ MB\)$/);
     settings.click(allow);
     await settings.until(
       () => settings.text("helper-models-note") === "Silero VAD: download allowed.",

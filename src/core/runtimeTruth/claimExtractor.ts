@@ -79,7 +79,8 @@ import {
   straightApostrophes,
 } from "./claimPatterns.ts";
 import { splitAssertionClauses } from "./clauseSplitter.ts";
-import { DEVICE_ACTION_WORDS, DEVICE_WORDS_RE, PUSHED_BACK_RE } from "./deviceActionWords.ts";
+import { PUSHED_BACK_RE } from "./deviceActionWords.ts";
+import { addDeviceClaims } from "./deviceClaims.ts";
 import {
   extractClaimDirectoryHints,
   extractRawFileTargetsFromText,
@@ -1027,9 +1028,9 @@ function extractDirectClauseCompletionClaims(
         claims.push({ kind: "git_branch_switch", targets: normBranch && !["the", "your", "my", "a", "an", "that", "this", "new"].includes(normBranch) ? [normBranch] : [], acceptableKinds: ["git_branch_switch"] });
       }
     }
-    for (const words of DEVICE_WORDS_RE.test(clause) ? DEVICE_ACTION_WORDS : []) {
-      addSpecificOpClaim(words.kind, compiled(`${actorLead}${words.did}|${words.was}`), words.backedBy);
-    }
+    addDeviceClaims(claims, clause, (words) => {
+      addSpecificOpClaim(words.kind, compiled(`${actorLead}(?:${words.did})|${words.was}`), words.backedBy);
+    });
   }
 
   return claims;
@@ -1217,6 +1218,9 @@ export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnaly
           !existing.some((c) => c.metric === "testsFailed" && c.value > 0)
         ) {
           delete claim.allowFailedExecution;
+        } else if (existing.some((c) => c.metric === "testsFailed" && c.value > 0)) {
+          // "40 tests passed, 2 failed" claims no run without a failure.
+          claim.allowFailedExecution = true;
         }
       }
     }

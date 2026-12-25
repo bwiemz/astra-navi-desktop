@@ -27,7 +27,9 @@ import {
   ownerReferencesOldNoteCrossScript,
   RELATED_MEANING,
 } from "../memoryProvenance.ts";
+import { readOwnerMessage, standingOf } from "../memory/noteStanding.ts";
 import { describeNoteAge } from "../memory/noteSuccession.ts";
+import { isHistoricalMemoryQuery, namesPast } from "../memory/pastQuestion.ts";
 import { mayDisagree } from "../polarity.ts";
 import { TOOLS } from "../permissions.ts";
 import { filterSupersededMemories, overtakenNotesFor } from "../recall.ts";
@@ -45,7 +47,6 @@ import {
   nearNote,
   replacesId,
   shownId,
-  standingOf,
   storedNoteId,
 } from "./memoryHelpers.ts";
 import type { ToolHost } from "./types.ts";
@@ -97,6 +98,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
           const latestOwnerNorm = normalizeProvenanceText(
             ownerMessages[ownerMessages.length - 1] ?? host.turnOwnerText?.() ?? "",
           );
+          const ownerMessage = readOwnerMessage(latestOwnerNorm);
           // Strip bare leading/trailing prompt-echoed `[OWNER:told]` / `[ASTRA:inferred]` ONLY on
           // strictly untainted live owner turns where the owner never wrote a provenance badge and
           // the text carries no directives/URLs. All tainted, spoofed, or directive writes stay intact
@@ -157,7 +159,12 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               orderedPool.push(m);
             }
             for (const cand of orderedPool) {
-              const standing = standingOf(cand.text, cleanInput.text, addressTerms);
+              const standing = standingOf(
+                cand.text,
+                cleanInput.text,
+                addressTerms,
+                ownerMessage,
+              );
               if (standing.someoneElse) continue;
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
@@ -401,7 +408,12 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             for (const m of sameKindActive) {
               if (supersedeCandidates.length >= 3) break;
               if (seenCandIds.has(m.id)) continue;
-              const standing = standingOf(m.text, cleanInput.text, addressTerms);
+              const standing = standingOf(
+                m.text,
+                cleanInput.text,
+                addressTerms,
+                ownerMessage,
+              );
               if (standing.someoneElse) continue;
               const crossRel = ownerReferencesOldNoteCrossScript(
                 m.text,
@@ -417,7 +429,12 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
 
             let targetToSupersede: Memory | null = null;
             for (const cand of supersedeCandidates.slice(0, 3)) {
-              const standing = standingOf(cand.text, cleanInput.text, addressTerms);
+              const standing = standingOf(
+                cand.text,
+                cleanInput.text,
+                addressTerms,
+                ownerMessage,
+              );
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
                 cleanInput.text,
@@ -426,8 +443,9 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               );
               const polarityDiff =
                 standing.denied || (crossRef && mayDisagree(cleanInput.text, cand.text));
-              const shouldCheckContradiction =
-                unknown !== undefined || ownerCorrectionCue || polarityDiff || crossRef;
+              const isCorrection =
+                unknown !== undefined || ownerCorrectionCue || standing.corrected;
+              const shouldCheckContradiction = isCorrection || polarityDiff || crossRef;
               if (!shouldCheckContradiction) continue;
 
               let contradicts = polarityDiff || (crossRef && ownerCorrectionCue);
@@ -440,11 +458,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                   allowNli: verifier.isNliOnDisk(),
                 });
                 contradicts = verdict.related && verdict.contradicts;
-              } else if (
-                !contradicts &&
-                (ownerCorrectionCue || unknown !== undefined) &&
-                standing.sameMatter
-              ) {
+              } else if (!contradicts && isCorrection && standing.sameMatter) {
                 contradicts = true;
               }
               if (contradicts) {
@@ -581,6 +595,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
           // Two lines: her words for the search and his request are read as separate sentences.
           const saidNow = host.currentOwnerMessage?.() ?? "";
           const queryForSupersede = `${input.query}\n${saidNow}`.trim();
+          const past = namesPast(input.query) || isHistoricalMemoryQuery(saidNow);
           const userAddress = host.userAddress?.();
           const saved = host.memory.all();
           const found = [
@@ -589,9 +604,11 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               saved,
               queryForSupersede,
               userAddress,
+              past,
             ),
             ...overtakenNotesFor(queryForSupersede, saved, {
               userAddress,
+              past,
               exclusionPolicy: host.exclusionPolicy ?? null,
               saidBefore: host.ownerWords?.().findLast((said) => said !== saidNow),
               skip: ({ id }) => rawFound.some((memory) => memory.id === id),

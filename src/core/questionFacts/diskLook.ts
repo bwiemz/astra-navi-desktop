@@ -24,16 +24,18 @@ export interface Whereabouts {
   linked: boolean;
 }
 
-export type SeenPick = (
-  | { kind: "names"; names: string[]; anyFolder: boolean }
-  /** `shared`: the same file stands under another name as well, wherever that is. */
-  | { kind: "file"; shared: boolean }
-  | { kind: "folder"; files: number | null }
-  | { kind: "missing" }
-  /** Neither a file nor a folder: a device, a pipe, a socket. What goes in comes out elsewhere. */
-  | { kind: "other" }
-  | { kind: "unknown" }
-) & { at: Whereabouts | null };
+export type SeenPick =
+  /** `folders`: those of the names that go with everything in them, and how many files that is. */
+  (
+    | { kind: "names"; names: string[]; folders: ReadonlyMap<string, number | null> }
+    /** `shared`: the same file stands under another name as well, wherever that is. */
+    | { kind: "file"; shared: boolean }
+    | { kind: "folder"; files: number | null }
+    | { kind: "missing" }
+    /** Neither a file nor a folder: a device, a pipe, a socket. What goes in comes out elsewhere. */
+    | { kind: "other" }
+    | { kind: "unknown" }
+  ) & { at: Whereabouts | null };
 
 export interface DiskLook {
   picks: ReadonlyMap<Pick, SeenPick>;
@@ -42,6 +44,8 @@ export interface DiskLook {
   /** The system's own names for the user's folder and for hers. */
   home: string;
   workspace: string | null;
+  /** Where the programs of the line are found, behind every link; null when not looked up. */
+  programPlaces: readonly string[] | null;
 }
 
 export interface LookLimits {
@@ -49,11 +53,19 @@ export interface LookLimits {
   entries?: number;
 }
 
+/** The folders that programs are found in, null when not known, and those a line runs by name. */
+interface Programs {
+  folders: readonly string[] | null;
+  names: readonly string[];
+}
+
 export interface LookAround {
   home: string;
   workspace: string | null;
   /** Whether a place may be looked at at all. */
   mayLook: (path: string) => boolean;
+  /** Looked for when given. */
+  programs?: Programs;
   limits?: LookLimits | undefined;
 }
 
@@ -95,6 +107,9 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
   const disks = new Map<string, Promise<boolean>>();
   const roots = { home: around.home, workspace: around.workspace };
   let onOwnDisks = true;
+  let programPlaces: string[] | null = null;
+  // Where everything lies comes first: it is worth more than how many files are in it.
+  const counts: (() => Promise<void>)[] = [];
 
   const whereIs = (typed: string, real: string): Whereabouts => {
     const linked = ![[typed, typed], [around.home, roots.home], [around.workspace, roots.workspace]]
@@ -118,7 +133,15 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
     const inside = deed.folders && deed.kind !== "write" && deed.kind !== "look";
     if (!mayLook(real)) return { kind: "unknown", at: whereIs(typed, real) };
     if (pick.pattern !== null) {
-      return { ...(await namesIn(real, pick.pattern, inside, budget)), at: whereIs(typed, real) };
+      const names = await namesIn(real, pick.pattern, inside, budget);
+      if (names.kind === "names") {
+        for (const name of names.folders.keys()) {
+          const folder = join(real, name);
+          if (!mayLook(folder)) continue;
+          counts.push(async () => void names.folders.set(name, await filesUnder(folder, budget)));
+        }
+      }
+      return { ...names, at: whereIs(typed, real) };
     }
     let info = await entryAt(real);
     // `rm -r link/` empties the folder behind the link, and `mv a link` moves into it.
@@ -139,7 +162,9 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
     if (info === null) return { kind: "unknown", at };
     if (info === "missing") return { kind: "missing", at };
     if (info.isDirectory()) {
-      return { kind: "folder", files: inside ? await filesUnder(real, budget) : null, at };
+      const folder: SeenPick = { kind: "folder", files: null, at };
+      if (inside) counts.push(async () => void (folder.files = await filesUnder(real, budget)));
+      return folder;
     }
     // What is removed or replaced is only its name, whatever it is.
     return info.isFile() || deed.itself
@@ -172,6 +197,23 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
         onOwnDisks = (await known) && onOwnDisks;
       }
     }
+    if (around.programs?.folders) programPlaces = await lookForPrograms(around.programs);
+    for (const count of counts) await count();
+  };
+
+  const lookForPrograms = async ({ folders, names }: Programs): Promise<string[] | null> => {
+    const places = new Set<string>();
+    for (const folder of folders ?? []) {
+      if (performance.now() > budget.until) return null;
+      const real = mayLook(folder) ? await canonical(folder) : null;
+      places.add(real ?? folder);
+      if (real === null) continue;
+      for (const program of names.map((name) => join(real, name))) {
+        // What a link in the folder leads to is the program just as well.
+        if (isLink(await entryAt(program))) places.add(await canonical(program));
+      }
+    }
+    return [...places];
   };
   // A sleeping disk or a lost network folder must not hold the question back.
   let timer: NodeJS.Timeout | undefined;
@@ -181,8 +223,8 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
   const outcome = await Promise.race([withLinkMemo(look).catch(() => "late" as const), late]);
   clearTimeout(timer);
   return outcome === "late"
-    ? { picks: new Map(picks), onOwnDisks: false, ...roots }
-    : { picks, onOwnDisks: onOwnDisks && process.platform === "linux", ...roots };
+    ? { picks: new Map(picks), onOwnDisks: false, ...roots, programPlaces: null }
+    : { picks, onOwnDisks: onOwnDisks && process.platform === "linux", ...roots, programPlaces };
 }
 
 interface Budget {
@@ -200,7 +242,8 @@ const isLink = (entry: Entry): boolean =>
 const isFolder = (entry: Entry): boolean =>
   entry !== null && entry !== "missing" && entry.isDirectory();
 
-type Names = { kind: "names"; names: string[]; anyFolder: boolean } | { kind: "unknown" };
+type Names =
+  { kind: "names"; names: string[]; folders: Map<string, number | null> } | { kind: "unknown" };
 
 async function namesIn(
   folder: string,
@@ -209,7 +252,7 @@ async function namesIn(
   budget: Budget,
 ): Promise<Names> {
   const names: string[] = [];
-  let anyFolder = false;
+  const folders = new Map<string, number | null>();
   try {
     for await (const entry of await opendir(folder)) {
       budget.left -= 1;
@@ -218,14 +261,14 @@ async function namesIn(
       // Without the option for it, `rm` leaves folders where they are.
       if (entry.isDirectory()) {
         if (!inside) continue;
-        anyFolder = true;
+        folders.set(entry.name, null);
       }
       names.push(entry.name);
     }
   } catch {
     return { kind: "unknown" };
   }
-  return { kind: "names", names, anyFolder };
+  return { kind: "names", names, folders };
 }
 
 async function filesUnder(folder: string, budget: Budget): Promise<number | null> {

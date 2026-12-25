@@ -32,6 +32,7 @@ const LOOKERS = wordSet(`
   nmcli rfkill bluetoothctl gsettings dconf brightnessctl blueutil timedatectl localectl hostnamectl powerprofilesctl
   xrandr networksetup defaults reg xfconf-query pactl wpctl pamixer amixer playerctl mpc dunstctl makoctl
   sw_vers system_profiler mdfind mdls ioreg
+  vainfo umask ulimit stty tput atq kreadconfig5 kreadconfig6 speedtest-cli hyperfine
   tasklist ipconfig systeminfo ver vol where findstr fc driverquery gci gps gsv gcm gc select measure ft fl
 `);
 
@@ -97,8 +98,26 @@ const LOOKS_WHEN: ReadonlyMap<string, RegExp> = new Map([
   ["ruff", /^(?:check\b(?![\s\S]*--fix)|format\b[\s\S]*--(?:check|diff))/],
   ["prettier", /^(?![\s\S]*(?:--write|\s-w\b|^-w\b))/],
   ["black", /--(?:check|diff)\b/],
+  ["npm", /^(?:(?:audit|run|run-script)(?:\s+(?!fix\b)-\S+)*$|why\b|explain\b)/],
+  ["yarn", /^why\b/],
+  ["pnpm", /^(?:why|audit(?![\s\S]*--fix))\b/],
+  ["gh", /^(?:\w+\s+watch\b|api\b(?![\s\S]*\s(?:-[XfF]|--(?:method|field|raw-field|input)\b)))/],
+  ["loginctl", /^(?:$|(?:list|show)-|(?:session|user|seat)-status\b)/],
+  ["schtasks", /^\/query\b/i],
+  ["hyprctl", /^(?:-\S+\s+)*(?:clients|monitors|workspaces|devices|binds|active\w+|version|layers)\b/],
+  ["swaymsg", /^(?:-\S+\s+)*-t\s+["']?get_/],
+  ["kscreen-doctor", /^(?:-o|--outputs|-j|--json)\b/],
+  ["qdbus", /^\S*$/],
+  ["at", /^-l\b/],
+  ["openssl", /^(?=[\s\S]*\s-noout\b)(?:x509|req|crl|rsa|pkey|ec)\b(?![\s\S]*\s-out\b)/],
+  ["iw", /^(?:dev|list|phy|reg\s+get)(?:\s+\S+\s+(?:link|info|scan|station\s+dump))?$/],
+  ["route", /^(?:-\w+|print)?$/],
+  ["code", /^--(?:list-extensions|status)\b/],
   ["terraform", /^(?:plan|validate|output|show|state\s+(?:list|show))\b/],
 ]);
+
+/** Of the programs above, those that also look with a plain word: `npm ls`, `gh pr view 12`. */
+const SAYS_IT_IN_A_WORD: ReadonlySet<string> = wordSet("npm yarn pnpm gh");
 
 /** Programs read the way a sibling is. */
 const SAME_AS: ReadonlyMap<string, string> = new Map([
@@ -106,6 +125,8 @@ const SAME_AS: ReadonlyMap<string, string> = new Map([
   ["py", "python"],
   ["mariadb", "mysql"],
   ["duckdb", "sqlite3"],
+  ["qdbus6", "qdbus"],
+  ["codium", "code"],
 ]);
 
 /** "docker ps", "gh pr view 12", "npm outdated": a word after the program says that it looks. */
@@ -149,6 +170,10 @@ export function onlyLooks(command: string, windows?: boolean): boolean {
   const program = (first.split(/[\\/]/).at(-1) ?? "").replace(/\.exe$/i, "").toLowerCase();
   if (program === "" || VERSION_OR_HELP_RE.test(args)) return true;
   const looksWhen = LOOKS_WHEN.get(SAME_AS.get(program) ?? program);
-  if (looksWhen ? looksWhen.test(args) : LOOKERS.has(program) || LOOKING_WORD_RE.test(args)) return true;
+  if (looksWhen?.test(args)) return true;
+  // For these their own form is the whole of it; the others may still say in a word that they look.
+  if (!looksWhen || SAYS_IT_IN_A_WORD.has(program)) {
+    if (LOOKERS.has(program) || LOOKING_WORD_RE.test(args)) return true;
+  }
   return isReadOnlyCommand(command, windows);
 }

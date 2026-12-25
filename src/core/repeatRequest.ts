@@ -21,7 +21,7 @@ const ASKED_FOR_BY: Readonly<Record<string, Asked>> = {
 
 /** What he calls each action when he asks for it. */
 const CALLED: Readonly<Record<Asked, RegExp>> = {
-  next: /\b(?:skip|next|forward|advance|jump|ahead|salta|siguiente|saute|passe|suivant|nächst|weiter)|überspring|スキップ|次|飛ば|跳|下一|切歌|건너|다음|넘/iu,
+  next: /\b(?:skip|next|forward|advance|jump|ahead|salta|siguiente|saute|passe|suivant|nächst|weiter)|überspring|スキップ|次|飛ば|跳|下一|切歌|건너|다음|넘|пропусти|следующ|дальше|pomiń|następn/iu,
   previous:
     /\b(?:back|previous|last|rewind|anterior|zurück|vorig)|précédent|戻|前の|上一|이전/iu,
   ring: /\b(?:ring|ping|call|buzz|beep|sonar|suena|sonner|sonne|klingel)|läute|鳴ら|响|響|울/iu,
@@ -34,39 +34,49 @@ const ANOTHER_TASK_RE =
 
 /** "…, and once more", "… do it twice", "…, three times": goes on about what was named before. */
 const GOES_ON_RE =
-  /\b(?:it|that|this|them|one|ones|again|more|another|both|twice|thrice|double|times|stop|keep\s+going)\b|^\s*(?:until|till)\b/i;
+  /\b(?:it|that|this|them|one|ones|again|more|another|both|twice|thrice|double|times|stop|keep\s+going)\b|^\s*(?:until|till|bis|hasta\s+que)\b|^\s*jusqu/i;
 
 const COUNT_WORDS: ReadonlyMap<string, number> = new Map(
   [
-    "two dos deux zwei dois duas due 二 两 兩 두",
-    "three tres trois drei três tre 三 세",
-    "four cuatro quatre vier quatro quattro 四 네",
-    "five cinco cinq fünf cinque 五 다섯",
+    "two dos deux zwei dois duas due 二 两 兩 두 два две dwa dwie",
+    "three tres trois drei três tre 三 세 три trzy",
+    "four cuatro quatre vier quatro quattro 四 네 четыре cztery",
+    "five cinco cinq fünf cinque 五 다섯 пять pięć",
     "six seis sechs sei 六 여섯",
     "seven siete sept sieben 七 일곱",
     "eight ocho huit acht 八 여덟",
     "nine nueve neuf neun 九 아홉",
     "ten diez dix zehn 十 열",
-  ].flatMap((words, index) => words.split(" ").map((word): [string, number] => [word, index + 2])),
+    "eleven once onze elf",
+    "twelve doce douze zwölf",
+  ]
+    .flatMap((words, index) => words.split(" ").map((word): [string, number] => [word, index + 2]))
+    // "Once" is English far more often than it is Spanish for eleven.
+    .filter(([word]) => word !== "once")
+    .concat([
+      ["half a dozen", 6],
+      ["dozen", 12],
+      ["fifteen", 15],
+    ]),
 );
 
 const COUNT_WORD = [...COUNT_WORDS.keys()].join("|");
 const COUNT = String.raw`(?<![\p{L}\p{N}.])(\d{1,2}|${COUNT_WORD})`;
 const TIMES = String.raw`(?:times|veces|fois|mal|vezes|volte)`;
-const SONGS = String.raw`(?:tracks?|songs?|canciones|temas|chansons|morceaux|titres|lieder|titel|faixas|músicas|brani|canzoni)`;
+const SONGS = String.raw`(?:tracks?|songs?|canciones|temas|chansons|morceaux|titres|lieder|titel|faixas|músicas|brani|canzoni|песни|песен|трека|треков|piosenki|piosenek|utwory)`;
 const SPAN = String.raw`(?:s|secs?|seconds?|mins?|minutes?|hours?|days?|weeks?|months?|%|percent)`;
 /** "Three times a day" says how often he does it, not how often she should. */
 const NOT_A_HABIT = String.raw`(?!\s+(?:(?:a|per|each|every|al|por|par|am|pro)\s+(?:day|week|month|year|hour|night|día|dia|semana|jour|semaine|mois|tag|woche|monat)|daily|weekly|täglich))`;
 
-/** "Three times", "3x", "zweimal", "two more songs", "三回", "두 번". */
+/** "Three times", "3x", "x3", "zweimal", "two more songs", "三回", "두 번"; not "number 2 of ten songs". */
 const COUNTED_RE = new RegExp(
-  String.raw`${COUNT}\s*(?:x|(?:more\s+|weitere\s+)?(?:${TIMES}|${SONGS}|messages|texts))(?![\p{L}\p{N}])${NOT_A_HABIT}|(?<!\d)(\d{1,2}|${COUNT_WORD})\s*(?:回|曲|次|首|つ|번|곡)`,
+  String.raw`(?<!\bof\s+)${COUNT}\s*(?:[x×]|(?:more\s+|weitere\s+)?(?:${TIMES}|${SONGS}|messages|texts))(?![\p{L}\p{N}])${NOT_A_HABIT}|(?<!\d)(\d{1,2}|${COUNT_WORD})\s*(?:回|曲|次|首|つ|번|곡)|(?<![\p{L}\p{N}])[x×]\s*(\d{1,2})(?![\p{L}\p{N}])`,
   "iu",
 );
 
 /** "Skip ahead three", "these two": songs with the word left out, never a stretch of time. */
 const COUNTED_SONGS_RE = new RegExp(
-  String.raw`(?<!\p{L})(?:skip|jump|advance|forward|ahead|back|next|previous|last|these|those)\s+${COUNT}(?![\p{L}\p{N}])(?!\s*${SPAN}(?!\p{L}))`,
+  String.raw`(?<!\p{L})(?:skip|jump|advance|forward|ahead|back|next|previous|last|these|those)\s+(?:by\s+)?${COUNT}(?![\p{L}\p{N}])(?!\s*${SPAN}(?!\p{L}))`,
   "iu",
 );
 
@@ -88,6 +98,25 @@ const A_FEW_SONGS_RE = new RegExp(String.raw`\b(?:several|a\s+few)\b(?!\s+(?:mor
 const UNTIL_RE = /\b(?:until|till|bis|hasta\s+que)\b|\bjusqu|まで(?!に)|直到|까지/i;
 const ONCE_MORE_RE = /\b(?:again|once\s+more|one\s+more|another)\b|もう一/i;
 
+/** "And the next two" are two more than the one named before. */
+const BESIDES_THAT_ONE_RE = /\bmore\b|^\s*(?:also\s+)?the\s+(?:next|following)\b/i;
+
+/** "I've heard it three times", "I keep hearing it": what he tells is no request. */
+const HE_TELLS_RE =
+  /\bI(?:\s*'ve|\s+have(?!\s+to\b)|\s+keep|\s+kept|\s+(?:just\s+|already\s+)?(?:heard|called|rang|played|skipped|sent|texted|listened))\b[\s\S]*|\b(?:don't|do\s+not)\s+want\b[\s\S]*/i;
+
+/** "Skip, skip, skip": said three times over, wanted three times. */
+const SAID_AGAIN_RE = /(?<!\p{L})(\p{L}{3,})(?:[^\p{L}\p{N}]+\1)+(?!\p{L})/giu;
+
+function timesSaid(request: string, called: RegExp): number {
+  return Math.max(
+    1,
+    ...[...request.matchAll(SAID_AGAIN_RE)]
+      .filter(([, word]) => word !== undefined && called.test(word))
+      .map(([run]) => run.split(/[^\p{L}\p{N}]+/u).length),
+  );
+}
+
 const CLAUSE_END_RE =
   /[,;:.!?、。，；！？\n]+|(?<!\b(?:again|over))\s+(?:and|then|but|y|luego|et|puis|und|dann)\s+/iu;
 
@@ -96,7 +125,7 @@ function withoutArguments(request: string, params: Record<string, unknown>): str
   let rest = request.replace(/[^\S\n]+/g, " ");
   for (const [name, value] of Object.entries(params)) {
     if (name === "action" || typeof value !== "string") continue;
-    const given = value.trim();
+    const given = value.trim().replace(/’/g, "'");
     if (given.length < 2 || given.length > rest.length) continue;
     rest = rest.replace(new RegExp(given.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu"), " ");
   }
@@ -104,7 +133,7 @@ function withoutArguments(request: string, params: Record<string, unknown>): str
 }
 
 function countIn(match: RegExpExecArray | null): number {
-  const raw = (match?.[1] ?? match?.[2] ?? "").toLowerCase();
+  const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").toLowerCase();
   return /^\d+$/.test(raw) ? Math.max(1, Number.parseInt(raw, 10)) : (COUNT_WORDS.get(raw) ?? 1);
 }
 
@@ -114,8 +143,10 @@ export function extractRequestedRepeatCount(
   toolName: string,
   params: Record<string, unknown>,
 ): number {
-  const clauses = withoutArguments(userPrompt ?? "", params)
+  const request = withoutArguments((userPrompt ?? "").replace(/’/g, "'"), params);
+  const clauses = request
     .split(CLAUSE_END_RE)
+    .map((clause) => clause.replace(HE_TELLS_RE, " "))
     .filter((clause) => clause.trim().length > 0);
   const action = typeof params["action"] === "string" ? params["action"].trim() : "";
   const asked = ASKED_FOR_BY[`${toolName.trim()} ${action}`.toLowerCase()];
@@ -124,7 +155,7 @@ export function extractRequestedRepeatCount(
   const named = called !== undefined && clauses.some((clause) => called.test(clause));
   const songs = asked === "next" || asked === "previous";
 
-  let count = 1;
+  let count = called ? timesSaid(request, called) : 1;
   let askedBefore = false;
   for (const clause of clauses) {
     const names = named ? called.test(clause) : true;
@@ -141,11 +172,11 @@ export function extractRequestedRepeatCount(
       return Number.POSITIVE_INFINITY;
     }
     // "Next song, then two more songs" makes three.
-    const already = askedBefore && /\bmore\b/i.test(clause) ? 1 : 0;
+    const already = askedBefore && BESIDES_THAT_ONE_RE.test(clause) ? 1 : 0;
     count = Math.max(
       count,
       countIn(COUNTED_RE.exec(clause)) + already,
-      songs ? countIn(COUNTED_SONGS_RE.exec(clause)) : 1,
+      songs ? countIn(COUNTED_SONGS_RE.exec(clause)) + already : 1,
       /\bthrice\b/i.test(clause) ? 3 : 1,
       TWO_RE.test(clause) || (askedBefore && AND_THE_NEXT_RE.test(clause)) ? 2 : 1,
     );

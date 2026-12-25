@@ -63,6 +63,15 @@ describe("the look of the Workbench", () => {
     expect(CSS).toMatch(/\[hidden\]\s*\{\s*display:\s*none !important;/);
   });
 
+  it("lets a long word break instead of pushing a card wider than its place", () => {
+    const coach = read("src/renderer/src/coach.css");
+    for (const [css, card] of [[CSS, ".detail"], [coach, ".coach-step-card"]] as const) {
+      const rule = css.split(`\n${card} {`)[1]?.split("}")[0];
+      expect(rule, card).toContain("grid-template-columns: minmax(0, 1fr);");
+    }
+    expect(CSS).toMatch(/h1,\s*h2,\s*h3[^{]*\{[^}]*overflow-wrap: anywhere/);
+  });
+
   it("sets no text under 13 pixels and keeps still when asked", () => {
     const sizes = [...CSS.matchAll(/font-size:\s*([\d.]+)(rem|px)/g)].map(
       (match) => Number(match[1]) * (match[2] === "rem" ? 16 : 1),

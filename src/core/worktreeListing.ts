@@ -37,6 +37,45 @@ export function parseRawDiff(raw: string): ChangedEntry[] {
   return out;
 }
 
+/** Undoes git's quoting of a file name (`core.quotePath`): `"caf\\303\\251\\t.txt"`. */
+function unquoted(name: string): string {
+  if (!name.startsWith('"')) return name;
+  const escapes: Record<string, string> = { a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
+  const bytes = name
+    .slice(1, -1)
+    .replace(/\\([0-7]{3}|.)/g, (_, code: string) =>
+      code.length === 3 ? String.fromCharCode(Number.parseInt(code, 8)) : (escapes[code] ?? code),
+    );
+  return Buffer.from(bytes, "latin1").toString("utf8");
+}
+
+/** An entry of an index for a nested git repository, or one that git was told to pass over. */
+export interface IndexEntry {
+  /** The name as git printed it, which survives whatever bytes it is made of. */
+  quoted: string;
+  path: string;
+  object: string;
+  nested: boolean;
+  assumeUnchanged: boolean;
+  skipWorktree: boolean;
+}
+
+/** Picks those entries out of what `git -c core.quotePath=true ls-files -v -s` prints. */
+export function parseIndexEntries(listed: string): IndexEntry[] {
+  const out: IndexEntry[] = [];
+  // `<tag> <mode> <sha> <stage>` TAB `<path>`; the tag is an S for "skip", small for "assume".
+  for (const [, tag = "", mode = "", object = "", quoted = ""] of listed.matchAll(
+    /^(\S) (\d+) ([0-9a-f]+) \d\t(.*)$/gm,
+  )) {
+    const nested = mode === GITLINK_MODE;
+    const assumeUnchanged = /[a-z]/.test(tag);
+    const skipWorktree = /s/i.test(tag);
+    if (!nested && !assumeUnchanged && !skipWorktree) continue;
+    out.push({ quoted, path: unquoted(quoted), object, nested, assumeUnchanged, skipWorktree });
+  }
+  return out;
+}
+
 /**
  * Which files the start of a diff leaves out, wholly or in part, and which it calls binary
  * instead of showing them. The files come in the order of the raw listing, each under its own

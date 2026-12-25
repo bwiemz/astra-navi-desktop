@@ -20,20 +20,21 @@ export function planHonestVoicePreview(
   const key = voice.trim().toLowerCase();
   if (designedVoicesReady) {
     return {
-      statusText: `Playing designed voice "${voice}" (active).`,
+      statusText: "This is her voice now.",
       patch: { voice: { engine: "full", design: voice } },
       requiresFullVoice: false,
     };
   }
   if (BUILTIN_ONNX_VOICE_NAMES.has(key)) {
     return {
-      statusText: `Playing "${voice}" sample. Saved for built-in ONNX voice ("${voice}"); install Full Qwen-TTS in Step 3 for the designed clone.`,
+      statusText: "This is her voice now. It works without another download.",
       patch: { voice: { engine: "light", design: voice } },
       requiresFullVoice: false,
     };
   }
   return {
-    statusText: `Previewing "${voice}" sample (requires Full Qwen-TTS in Step 3 — not saved as active; built-in ONNX voice remains selected unless you install Full Voice).`,
+    statusText:
+      "Only a sample: this voice needs \"More voices\" from the small helpers. Her voice stays as it was.",
     patch: null,
     requiresFullVoice: true,
   };

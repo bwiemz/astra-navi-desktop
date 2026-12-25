@@ -10,22 +10,26 @@ Two ways to use Astra Station from an iPhone, iPad, or Apple Watch on your home 
 
    *Set-up:* on the PC open **Settings**, choose **Phone & devices** and press **Show a pairing code**, then scan it in the app. The app asks before it pairs, checks the PC's certificate against the code, and hands the one-time code in itself. Address and fingerprint can be typed in as well, with a button that tests the connection. The pairing is kept in the Keychain and survives a restart; you still sign in with your password each time.
 
-   *Settings:* the Station page's own settings open the app's (**This phone**). Technical details are folded away there, and **Unpair this phone** removes the pairing, the waiting messages and what the widgets show from this phone and its watch. Pairing with another PC does the same with the one before. **Forget this pairing** on the page does too, but keeps the waiting messages for that PC.
+   *Settings:* the Station page's own settings open the app's (**This phone**). Technical details are folded away there, and **Unpair this phone** removes the pairing, the waiting messages and what the widgets show from this phone and its watch. Pairing with another PC and **Forget this pairing** on the page do the same. What was said, answered or allowed for one PC is never sent to another, also when the pairing changes while it is on its way: it is dropped, on the phone and on the watch.
 
-   *When the PC can't be reached* the app says so, says why, and tries again by itself after 5, 10, 20 and then every 30 seconds, and as soon as the network is back. Messages kept on the phone go out while the app is open, unlocked and somebody is signed in; after a restart that takes a new sign-in. It locks after 5 minutes in the background and is covered in the app switcher.
+   *Home and away* is off until switched on, and off again after pairing with another PC. The PC is then told **home** or **away**, when, whether Wi-Fi or Bluetooth showed it, and the phone's name; a report you send by hand also asks to count at once. Without a home Wi-Fi chosen, any Wi-Fi counts as home. With **This Wi-Fi is my home** the phone keeps a hash of that router and compares it itself: nothing about any router or Wi-Fi is sent, at home or elsewhere, and when iOS doesn't name the router nothing is sent at all. iOS names it only with the `wifi-info` entitlement and the exact location allowed, which the app asks for at that button. A PC that still gets a router's hash from another or an older app neither keeps it nor gives it out.
+
+   *When the PC can't be reached* the app says so, says why, and tries again by itself after 5, 10, 20 and then every 30 seconds, and as soon as the network is back. Messages kept on the phone go out while the app is open, unlocked and somebody is signed in; after a restart that takes a new sign-in. It locks after 5 minutes in the background and is covered in the app switcher. Locking closes the settings and any question that is open; a message about something you wrote waits until the app is unlocked. Once a PC is paired, pairing another one and unpairing need the app unlocked.
 
    **`AstraStationCore`** (`Sources/AstraStationCore/`) is cross-platform companion logic (Foundation, Security, CryptoKit only — zero UIKit/SwiftUI/WebKit/AVFoundation/WidgetKit/ActivityKit/FoundationModels/AppIntents), shared across iOS 16+, watchOS 9+, and macOS 13+ (for `swift test`):
    - `StationPin.swift`, `PinnedSessionDelegate.swift` — SHA-256 leaf-certificate pinning (full 64-hex DER digest). Rejects mismatches and redirects fail-closed with no fallback to system trust.
    - `StationCredentials.swift`, `StationCredentialStore.swift`, `SecretStore.swift` — private-LAN / Tailscale / WireGuard HTTPS address validation, Keychain-only device token (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, in one item with the fingerprint of the PC that gave it, and given out for that PC only), in-memory-only sign-in session (`X-Session`).
+   - `PairedStation.swift` — one pairing, by the number the credential store gives it. Whatever is sent, renewed or kept is asked of it, and it gives nothing once the pairing is over.
+   - `WatchPairing.swift` — what the phone tells its watch about the pairing, and how the watch follows it: at once, before anybody signs in.
    - `StationPageBridge.swift` — main-frame-only `WKWebView` sign-in session hand-over script.
    - `StationCompanionBridge.swift` — puts the device token back into the paired Station's page at document start (that origin only), and lets the page open the app's settings.
    - `StationPairing.swift`, `StationReconnect.swift` — reads pairing codes (private addresses and full fingerprints only), hands a code in once over the pinned certificate, and says how long to wait before the next try.
    - `WatchQuestion.swift` — where a question may be answered: on the watch, on the phone when its command needs more than two watch pages, or only at the PC.
    - `StationRequests.swift` — typed builders for `/say`, `/api/command`, `/api/companion/state`, `/api/companion/approve`, `/api/companion/ptt` (JSON & binary `audio/wav` with 2 MiB cap), `/api/companion/dnd`, `/api/voice/stream`, `/api/phone/presence`, `/api/sync/offline-turns`, `/api/handoff/*`, and `/api/mission/inbox/*` over `StationTransport.pinned`.
-   - `OfflineOutboxQueue.swift` — disk-backed capped offline outbox supporting `.say`, `.command`, `.note`, deduplicated `.approval` decisions, and deduplicated `.offlineTurn` sync batches with renew-once `401` handling.
+   - `OfflineOutboxQueue.swift` — disk-backed capped offline outbox supporting `.say`, `.command`, `.note`, deduplicated `.approval` decisions, and deduplicated `.offlineTurn` sync batches with renew-once `401` handling. Every item names the PC it is for and is dropped for any other.
    - `OfflineEdgeRouter.swift` — **3-tier iOS offline brain router** (`EdgeModelCatalog` with 100% Apache-2.0 / MIT `qwen3.5-0.8b`, `qwen3.5-2b`, `gemma-4-e2b`, explicitly rejecting `Qwen2.5-Omni-3B` & `Gemma 3n`), hardware RAM/thermal/battery tier selector (`>= 7.5 GB` / `>= 8 GB` RAM gate for Tier 2, Tier 0 outbox fallback on 6 GB iPhones), streaming SHA-256 weight verification, and deterministic `ContextWindowRollover` enforcing Apple `FoundationModels`'s 4,096-token context ceiling.
    - `AstraLiveActivityPolicy.swift` — pure-Foundation state machine enforcing honest local-first Live Activity scoping (`voiceCall`, `missionActive`, `dockedMonitoring`, and timestamped `snapshotSuspended` whenever backgrounded without an active `AVAudioSession`).
-   - `WatchRelayProtocol.swift` — typed bidirectional WatchConnectivity proxy envelope (`WatchRelayRequest`: `status | ptt | approve | deny | decideRecovery | handoffClaim`, `WatchRelayResponse`), fail-closed `pcOnly` refusal, `<= 64 KiB` payload cap, secret-free log redaction, and pinned-TLS `WatchRelayExecutor`.
+   - `WatchRelayProtocol.swift` — typed bidirectional WatchConnectivity proxy envelope (`WatchRelayRequest`: `status | ptt | approve | deny | decideRecovery | handoffClaim`, `WatchRelayResponse`), fail-closed `pcOnly` refusal, the fingerprint of the PC a request is for (the phone does nothing when it is paired with another one), `<= 64 KiB` payload cap, secret-free log redaction, and pinned-TLS `WatchRelayExecutor`.
    - `CompanionModels.swift`, `WatchApprovalClient.swift`, `WatchPTTController.swift`, `WatchHapticEngine.swift`, `PresenceClient.swift`, `ANCSGuideModel.swift`, `HandoffContinuityClient.swift`, `HybridRecoveryClient.swift`, `BiometricStepUpPolicy.swift`, `PrivateMeshValidator.swift`, `VoiceStreamClient.swift`.
 
    **`AstraStation`** (`Sources/AstraStation/`, `#if os(iOS)`):
@@ -45,7 +49,7 @@ Two ways to use Astra Station from an iPhone, iPad, or Apple Watch on your home 
 
    **XcodeGen App & Extension Entrypoints (`ios-app/AppEntries/`, `ios-app/Entitlements/`, `ios-app/project.yml`):**
    - Kept outside `Sources/` so SwiftPM `.library` builds (`swift build`, `swift test`, `xcodebuild -scheme AstraStation`) stay clean and never emit conflicting `@main` symbols.
-   - `Entitlements/AstraStationApp.entitlements` declares `group.app.astranavi.station` and `com.apple.developer.kernel.increased-memory-limit` (for `>= 8 GB` Tier 2 MLX headroom).
+   - `Entitlements/AstraStationApp.entitlements` declares `group.app.astranavi.station`, `com.apple.developer.kernel.increased-memory-limit` (for `>= 8 GB` Tier 2 MLX headroom) and `com.apple.developer.networking.wifi-info` (so that the phone can tell its home router from others).
 
 ## Building & Testing on macOS
 
@@ -73,13 +77,13 @@ open AstraStation.xcodeproj
 
 1. **TestFlight / Apple Developer Program (Recommended for Personal & Family Devices):**
    - Open `AstraStation.xcodeproj`, set `DEVELOPMENT_TEAM` to your Apple Developer Team ID across `AstraStationApp`, `AstraStatusWidgetExtension`, `AstraWatchApp`, and `AstraWatchWidgetExtension`.
-   - Keep `group.app.astranavi.station` enabled on all targets and `com.apple.developer.kernel.increased-memory-limit` enabled on `AstraStationApp` (requires a paid Apple Developer profile for `increased-memory-limit` provisioning).
+   - Keep `group.app.astranavi.station` enabled on all targets, and `com.apple.developer.kernel.increased-memory-limit` and `com.apple.developer.networking.wifi-info` on `AstraStationApp` (both require a paid Apple Developer profile).
    - Archive (`Product -> Archive`) and upload to App Store Connect / Internal TestFlight for 90-day builds across your iPhone, iPad, and paired Apple Watch without cables.
 
 2. **AltStore / SideStore (Free Personal Apple ID Sideloading — No Paid Developer Account):**
-   - Generate `AstraStation.xcodeproj` with `xcodegen generate`, export an unsigned or ad-hoc `.ipa` of `AstraStationApp` (removing or disabling `AstraWatchApp` / `com.apple.developer.kernel.increased-memory-limit` if your free Apple ID hits the 3-App-ID or paid-entitlement limit).
+   - Generate `AstraStation.xcodeproj` with `xcodegen generate`, export an unsigned or ad-hoc `.ipa` of `AstraStationApp` (removing `com.apple.developer.kernel.increased-memory-limit` and `com.apple.developer.networking.wifi-info`, which a free Apple ID can't sign, and disabling `AstraWatchApp` if you hit the 3-App-ID limit).
    - Install via **AltStore** (Mac/Windows AltServer over Wi-Fi) or **SideStore** (on-device Wi-Fi/WireGuard refresh every 7 days).
-   - Note: Free Apple ID signing profiles automatically rewrite App Group IDs to include your Team prefix and do not grant `com.apple.developer.kernel.increased-memory-limit`; Tier 1 (`FoundationModels` on iOS 26+) and Tier 0 (offline outbox) continue working with zero increased-memory entitlement, while Tier 2 MLX recommends `qwen3.5-0.8b` under free-profile memory caps.
+   - Note: Free Apple ID signing profiles automatically rewrite App Group IDs to include your Team prefix and do not grant the two entitlements above. Without `wifi-info`, **This Wi-Fi is my home** can't read the router, so any Wi-Fi counts as home. Tier 1 (`FoundationModels` on iOS 26+) and Tier 0 (offline outbox) continue working with zero increased-memory entitlement, while Tier 2 MLX recommends `qwen3.5-0.8b` under free-profile memory caps.
 
 ## What Is Verified on Linux vs. macOS CI
 

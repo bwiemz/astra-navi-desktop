@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { HTMLDetailsElement } from "happy-dom";
+import type { HTMLDetailsElement, HTMLInputElement } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SETTINGS_LOCKED_NOTHING_SAVED } from "../src/core/config.ts";
 import type { KeyringSecretBackend } from "../src/core/encryptedStore.ts";
@@ -108,25 +108,23 @@ describe("Settings: profile backup and restore", () => {
     const target = join(await tempDir("astra-renderer-backup-"), "mine.anprof");
 
     settings.click("export-profile");
-    expect(settings.text("passphrase-dialog-title")).toBe("Encrypt Profile Backup (.anprof)");
+    expect(settings.text("passphrase-dialog-title")).toBe("Password for the backup");
     expect(settings.isShown("profile-passphrase-confirm-wrap")).toBe(true);
     await answerPassphrase(settings, "   ", "   ");
-    expect(settings.text("profile-passphrase-error")).toBe(
-      "Passphrase cannot be empty or whitespace-only.",
-    );
+    expect(settings.text("profile-passphrase-error")).toBe("Type a password first.");
     await answerPassphrase(settings, "fake-backup-passphrase", "fake-backup-passphrasf");
-    expect(settings.text("profile-passphrase-error")).toBe("Passphrases do not match.");
+    expect(settings.text("profile-passphrase-error")).toBe("The two passwords are not the same.");
     expect(settings.isShown("profile-passphrase-dialog")).toBe(true);
     settings.click("profile-passphrase-cancel");
     await settings.settle();
     expect(settings.isShown("profile-passphrase-dialog")).toBe(false);
-    expect(settings.text("profile-status")).toBe("Export canceled.");
+    expect(settings.text("profile-status")).toBe("No backup was made.");
     expect(settings.calls("settings:export-profile")).toEqual([]);
 
     // The passphrase given, the file dialog closed without choosing: still nothing written.
     settings.click("export-profile");
     await answerPassphrase(settings, "fake-backup-passphrase", "fake-backup-passphrase");
-    expect(settings.text("profile-status")).toBe("Export canceled.");
+    expect(settings.text("profile-status")).toBe("No backup was made.");
     expect(settings.electron.dialog.calls.at(-1)).toMatchObject({
       kind: "save",
       options: { filters: [{ extensions: ["anprof"] }] },
@@ -145,11 +143,9 @@ describe("Settings: profile backup and restore", () => {
     settings.electron.dialog.save.push({ canceled: false, filePath: target });
     settings.click("export-profile");
     await answerPassphrase(settings, "fake-backup-passphrase", "fake-backup-passphrase");
-    await settings.until(() => settings.stamp().text === "Exported profile", "the export");
+    await settings.until(() => settings.stamp().text === "Backup made", "the export");
     expect(settings.text("profile-status")).toMatch(
-      new RegExp(
-        `^Exported \\d+ files \\(\\d+ B, AES-256-GCM \\+ SHA-256 verified\\): ${literally(target)}`,
-      ),
+      new RegExp(`^Backup made and checked: ${literally(target)}`),
     );
     expect(statSync(target).size).toBeGreaterThan(100);
     // Sealed: the settings inside cannot be read from the file.
@@ -165,11 +161,11 @@ describe("Settings: profile backup and restore", () => {
     // A wrong passphrase: said on the page, nothing replaced, no question asked.
     settings.electron.dialog.open.push({ canceled: false, filePaths: [target] });
     settings.click("import-profile");
-    expect(settings.text("passphrase-dialog-title")).toBe("Decrypt Profile Backup (.anprof)");
+    expect(settings.text("passphrase-dialog-title")).toBe("Password of the backup");
     expect(settings.isShown("profile-passphrase-confirm-wrap")).toBe(false);
     await answerPassphrase(settings, "not-the-passphrase");
     await settings.until(
-      () => settings.text("profile-status").startsWith("Restore failed:"),
+      () => settings.text("profile-status").startsWith("Not restored:"),
       "the refusal",
     );
     expect((await settingsFile()).doNotDisturb).toBe(false);
@@ -179,7 +175,7 @@ describe("Settings: profile backup and restore", () => {
     settings.click("import-profile");
     await answerPassphrase(settings, "fake-backup-passphrase");
     await settings.until(
-      () => settings.text("profile-status") === "Restore canceled.",
+      () => settings.text("profile-status") === "Nothing was restored.",
       "the restore to be called off",
     );
     expect(settings.electron.dialog.calls.at(-1)).toMatchObject({
@@ -195,7 +191,7 @@ describe("Settings: profile backup and restore", () => {
     settings.click("import-profile");
     await answerPassphrase(settings, "fake-backup-passphrase");
     await settings.until(
-      () => /^Restored \d+ files\. Restarting…$/.test(settings.text("profile-status")),
+      () => settings.text("profile-status").startsWith("Restored. She restarts now."),
       "the restore",
     );
     expect((await settingsFile()).doNotDisturb).toBe(true);
@@ -209,13 +205,13 @@ describe("Settings: profile backup and restore", () => {
     settings.failNext("settings:export-profile", "The backup service is busy.");
     settings.click("export-profile");
     await answerPassphrase(settings, "fake-backup-passphrase", "fake-backup-passphrase");
-    expect(settings.text("profile-status")).toBe("Export failed: The backup service is busy.");
+    expect(settings.text("profile-status")).toBe("No backup was made: The backup service is busy.");
     expect(settings.buttonById("export-profile").disabled).toBe(false);
 
     settings.failNext("settings:import-profile", "The backup service is busy.");
     settings.click("import-profile");
     await answerPassphrase(settings, "fake-backup-passphrase");
-    expect(settings.text("profile-status")).toBe("Restore failed: The backup service is busy.");
+    expect(settings.text("profile-status")).toBe("Not restored: The backup service is busy.");
     expect(settings.buttonById("import-profile").disabled).toBe(false);
   });
 });
@@ -236,7 +232,7 @@ describe("Settings: the recovery key and the recovery passphrase", () => {
 
     settings.click("enc-pending-ack");
     await settings.settle();
-    expect(settings.stamp().text).toBe("Recovery key saved");
+    expect(settings.stamp().text).toBe("Kept");
     expect(settings.isShown("recovery-key-pending-banner")).toBe(false);
     expect(settings.text("enc-pending-key-value")).toBe("");
     expect(settings.controller.settingsView().encryption?.recoveryKeyPending).not.toBe(true);
@@ -245,7 +241,7 @@ describe("Settings: the recovery key and the recovery passphrase", () => {
 
   it("makes a new recovery key from the button, hides it, and keeps it only once confirmed", async () => {
     const settings = await open({ daemon: true });
-    expect(settings.text("enc-status-badge")).toBe("Passphrase · Active");
+    expect(settings.text("enc-status-badge")).toBe("Opens with your password");
     expect(settings.isShown("enc-recovery-key-box")).toBe(false);
 
     settings.click("enc-reveal-key");
@@ -266,37 +262,33 @@ describe("Settings: the recovery key and the recovery passphrase", () => {
 
     settings.click("enc-recovery-key-ack");
     await settings.settle();
-    expect(settings.stamp()).toMatchObject({ text: "Recovery key saved", failed: false });
+    expect(settings.stamp()).toMatchObject({ text: "Kept", failed: false });
     expect(settings.isShown("enc-recovery-key-box")).toBe(false);
     expect(settings.isShown("recovery-key-pending-banner")).toBe(false);
   });
 
   it("saves a recovery passphrase where the OS keyring holds the key, and refuses an empty one", async () => {
     const settings = await open({ daemon: keyringDaemon() });
-    expect(settings.text("enc-status-badge")).toBe("OS Keyring (safeStorage) · Active");
+    expect(settings.text("enc-status-badge")).toBe("Opens with this PC");
     const form = settings.byId("enc-set-passphrase-form");
 
     settings.fill("enc-recovery-passphrase", "   ");
     settings.click(submitButton(form));
     await settings.settle();
-    expect(settings.text("enc-passphrase-status")).toBe(
-      "Recovery passphrase cannot be empty or whitespace-only.",
-    );
+    expect(settings.text("enc-passphrase-status")).toBe("Type a password first.");
     expect(settings.calls("settings:set-recovery-passphrase")).toEqual([]);
 
     settings.fill("enc-recovery-passphrase", "fake recovery passphrase 0000");
     settings.click(submitButton(form));
     await settings.until(
-      () => settings.stamp().text === "Recovery passphrase saved",
+      () => settings.stamp().text === "Password saved",
       "the passphrase to be saved",
     );
     expect(settings.text("enc-passphrase-status")).toBe(
-      "Recovery passphrase saved in recovery-envelope.json (0600).",
+      "Saved. It opens her memories if this PC's own key is ever lost.",
     );
     expect(settings.input("enc-recovery-passphrase").value).toBe("");
-    expect(settings.text("enc-status-badge")).toBe(
-      "OS Keyring (safeStorage) · Recovery Passphrase Set",
-    );
+    expect(settings.text("enc-status-badge")).toBe("Opens with this PC or your recovery password");
     const envelope = join(settings.dataDir, "recovery-envelope.json");
     expect(readFileSync(envelope, "utf8")).not.toContain("fake recovery passphrase 0000");
     expectModeSync(envelope, 0o600);
@@ -343,12 +335,17 @@ describe("Settings: the recovery key and the recovery passphrase", () => {
     settings.fill("enc-recovery-passphrase", "fake recovery passphrase 0000");
     settings.click(submitButton(settings.byId("enc-set-passphrase-form")));
     await settings.settle();
-    expect(settings.text("enc-passphrase-status")).toBe("Failed: The key store is busy.");
+    expect(settings.text("enc-passphrase-status")).toBe("Not saved: The key store is busy.");
     expect(existsSync(join(settings.dataDir, "recovery-envelope.json"))).toBe(false);
 
     expect(settings.strayErrors).toEqual([]);
   });
 });
+
+/** "Other ways in", in the notice for locked memories. */
+function openOtherWays(settings: SettingsPage): void {
+  settings.query("#enc-more").setAttribute("open", "");
+}
 
 describe("Settings: the panel shown while encrypted storage is locked", () => {
   /** A data folder that holds sealed files nobody here can open. */
@@ -380,8 +377,15 @@ describe("Settings: the panel shown while encrypted storage is locked", () => {
   it("says why it is locked, refuses a wrong credential, and moves the locked files aside only for RESET", async () => {
     const { settings, lockedDir } = await lockedPage();
     expect(settings.isShown("encryption-recovery-banner")).toBe(true);
-    expect(settings.text("enc-lock-reason")).toBe("The OS keyring did not open.");
-    expect(settings.text("enc-lock-files")).toBe("Preserved files: memory.json.enc");
+    expect(settings.text("enc-lock-reason")).toBe(
+      "She cannot open what she wrote down, so she starts with nothing in mind. Nothing is lost.",
+    );
+    // The other ways in, with what the machine said, are one press further.
+    expect(settings.isShown("enc-recovery-secret")).toBe(false);
+    openOtherWays(settings);
+    expect(settings.text("enc-lock-files")).toBe(
+      "The OS keyring did not open. Kept as they are: memory.json.enc.",
+    );
     expect(settings.text("enc-status-badge")).toBe("Locked");
     expect(settings.buttonById("enc-reveal-key").disabled).toBe(true);
 
@@ -395,14 +399,14 @@ describe("Settings: the panel shown while encrypted storage is locked", () => {
     settings.click(submitButton(form));
     await settings.settle();
     expect(settings.text("enc-recovery-status")).toBe(
-      "Enter your recovery passphrase or ANRK1-… recovery key.",
+      "Type your recovery password or the key (ANRK1-…) first.",
     );
     expect(settings.calls("settings:recover-encryption")).toEqual([]);
     settings.choose("enc-recovery-kind", "key");
     settings.fill("enc-recovery-secret", "ANRK1-not-a-real-key");
     settings.click(submitButton(form));
     await settings.until(
-      () => settings.text("enc-recovery-status").startsWith("Recovery failed:"),
+      () => settings.text("enc-recovery-status").startsWith("Still locked:"),
       "the refusal",
     );
     expect(settings.calls("settings:recover-encryption").at(-1)?.args).toEqual([
@@ -416,16 +420,14 @@ describe("Settings: the panel shown while encrypted storage is locked", () => {
     settings.fill("enc-quarantine-confirm", "reset");
     settings.click("enc-quarantine-submit");
     await settings.settle();
-    expect(settings.text("enc-recovery-status")).toBe(
-      'Type "RESET" exactly to confirm moving locked files.',
-    );
+    expect(settings.text("enc-recovery-status")).toBe("Type RESET first. Nothing was moved.");
     expect(settings.calls("settings:quarantine-locked-data")).toEqual([]);
     expect(existsSync(join(lockedDir, "memory.json.enc"))).toBe(true);
 
     settings.fill("enc-quarantine-confirm", "RESET");
     settings.click("enc-quarantine-submit");
     await settings.until(
-      () => settings.text("enc-recovery-status").startsWith("Moved 1 file(s) to "),
+      () => settings.text("enc-recovery-status").startsWith("1 file(s) set aside in "),
       "the files to be moved",
     );
     expect(existsSync(join(lockedDir, "memory.json.enc"))).toBe(false);
@@ -468,7 +470,8 @@ describe("Settings: the panel shown while encrypted storage is locked", () => {
 
     // The page says her data is locked, and shows the defaults, not what she has sealed.
     expect(settings.isShown("encryption-recovery-banner")).toBe(true);
-    expect(settings.text("enc-lock-reason")).toMatch(/passphrase/i);
+    settings.query("#enc-more").setAttribute("open", "");
+    expect(settings.text("enc-lock-files")).toMatch(/passphrase/i);
     expect(settings.input("doNotDisturb").checked).toBe(false);
     expect(settings.input("char-userAddress").value).not.toContain("CanaryLockedPageAddress");
     expect(settings.document.body.textContent).not.toContain("CanaryLockedPageAddress");
@@ -498,13 +501,12 @@ describe("Settings: the panel shown while encrypted storage is locked", () => {
     expect(settings.text("enc-recovery-status")).toBe("The keyring service stopped.");
     expect(settings.buttonById("enc-retry-unlock").disabled).toBe(false);
 
+    openOtherWays(settings);
     settings.failNext("settings:recover-encryption", "The keyring service stopped.");
     settings.fill("enc-recovery-secret", "a fake recovery passphrase");
     settings.click(submitButton(settings.byId("enc-recovery-form")));
     await settings.settle();
-    expect(settings.text("enc-recovery-status")).toBe(
-      "Recovery failed: The keyring service stopped.",
-    );
+    expect(settings.text("enc-recovery-status")).toBe("Still locked: The keyring service stopped.");
     // What was typed is not left in the box after a failure either.
     expect(settings.input("enc-recovery-secret").value).toBe("");
 
@@ -543,31 +545,30 @@ describe("Settings: working offline", () => {
     });
     const coordinator = settings.daemon?.getOfflineCoordinator();
     if (!coordinator) throw new Error("expected the offline coordinator");
-    expect(settings.text("offline-status")).toBe("Online · Normal");
+    expect(settings.text("offline-status")).toBe("Online");
     expect(settings.input("offlineForced").checked).toBe(false);
 
     settings.setChecked("offlineForced", true);
     await settings.settle();
     expect(settings.stamp().text).toBe("Saved");
-    expect(settings.text("offline-status")).toBe("Forced Offline (Reduced)");
+    expect(settings.text("offline-status")).toBe("Offline, as you chose");
     expect(settings.config.value.offline.forced).toBe(true);
     expect((await settings.savedConfig())["offline"]).toMatchObject({ forced: true });
     expect(coordinator.getState().mode).toBe("offline_reduced");
 
-    settings.click("offline-replay-btn");
-    await settings.settle();
-    expect(settings.stamp().text).toBe("Skipped outbox replay while offline");
+    // Nothing waits to be sent, so there is nothing to press.
+    expect(settings.buttonById("offline-replay-btn").disabled).toBe(true);
 
     settings.setChecked("offlineForced", false);
     await settings.settle();
-    expect(settings.text("offline-status")).toBe("Online · Normal");
+    expect(settings.text("offline-status")).toBe("Online");
     expect(settings.config.value.offline.forced).toBe(false);
     expect(coordinator.getState().mode).toBe("normal");
 
     settings.click("offline-check-btn");
     await settings.settle();
     expect(settings.stamp()).toMatchObject({
-      text: "Connectivity verified (online)",
+      text: "The internet answers",
       failed: false,
     });
 
@@ -576,10 +577,10 @@ describe("Settings: working offline", () => {
     settings.click("offline-check-btn");
     await settings.settle();
     expect(settings.stamp()).toMatchObject({
-      text: "Could not reach the network; still online (auto-detect is off)",
+      text: "The internet did not answer. She still counts as online, because she may not notice it by herself.",
       failed: true,
     });
-    expect(settings.text("offline-status")).toBe("Online · Normal");
+    expect(settings.text("offline-status")).toBe("Online");
 
     // Told to act on it: the same check now puts her in reduced mode.
     settings.setChecked("offlineAutoDetect", true);
@@ -587,17 +588,24 @@ describe("Settings: working offline", () => {
     expect(settings.config.value.offline.autoDetect).toBe(true);
     settings.click("offline-check-btn");
     await settings.settle();
-    expect(settings.stamp().text).toBe("Offline reduced mode active");
-    expect(settings.text("offline-status")).toBe("Offline · Reduced");
+    expect(settings.stamp().text).toBe("She is offline");
+    expect(settings.text("offline-status")).toBe("Offline");
     expect(coordinator.getState().mode).toBe("offline_reduced");
 
     reachable = true;
     settings.click("offline-check-btn");
     await settings.settle();
-    expect(settings.text("offline-status")).toBe("Online · Normal");
+    expect(settings.text("offline-status")).toBe("Online");
+
+    // Something that could not be done waits: said beside the state, and kept while offline.
+    await coordinator.enqueueDeferredJob({ kind: "web_request", payload: {} });
+    settings.setChecked("offlineForced", true);
+    await settings.settle();
+    expect(settings.text("offline-status")).toBe("Offline, as you chose, 1 waiting");
     settings.click("offline-replay-btn");
     await settings.settle();
-    expect(settings.stamp().text).toBe("Replayed 0 queued job(s) (0 remaining)");
+    expect(settings.stamp().text).toBe("She is offline: it still waits");
+    expect(coordinator.getState().queuedJobs).toBe(1);
     expect(settings.refusedRequests).toEqual([]);
   });
 });
@@ -619,7 +627,7 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     settings.fill("hotkey-summon", "Ctrl+Alt+F10");
     settings.click("hotkey-save");
     await settings.settle();
-    expect(settings.text("hotkey-status")).toBe("Active.");
+    expect(settings.text("hotkey-status")).toBe("They work now.");
     expect(settings.stamp()).toMatchObject({ text: "Saved", failed: false });
     expect(settings.config.value.hotkeys).toEqual({
       pushToTalk: "Ctrl+Alt+F9",
@@ -640,8 +648,7 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
       text: "Could not register shortcut: Ctrl+Alt+F11. Another app may already be using it.",
       failed: true,
     });
-    expect(settings.text("hotkey-status")).not.toBe("Active.");
-    expect(settings.text("hotkey-status")).toBe("Not applied.");
+    expect(settings.text("hotkey-status")).toBe("Not changed.");
 
     refuse = [];
     for (const id of ["hotkey-ptt", "hotkey-summon", "hotkey-click", "hotkey-mark"]) {
@@ -649,7 +656,7 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     }
     settings.click("hotkey-save");
     await settings.settle();
-    expect(settings.text("hotkey-status")).toBe("All global hotkeys cleared.");
+    expect(settings.text("hotkey-status")).toBe("She has no shortcuts now.");
     expect(settings.config.value.hotkeys).toEqual({
       pushToTalk: "",
       summonHide: "",
@@ -682,11 +689,18 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     const settings = await open({
       deps: () => ({ pageLook: { ground: () => "#04121e", apply: () => (told += 1) } }),
     });
-    expect(settings.select("appearance").value).toBe("dark");
-    expect(settings.select("textSize").value).toBe("100");
-    settings.choose("appearance", "light");
+    const choice = (group: string, value: string): HTMLInputElement =>
+      settings.query<HTMLInputElement>(`#${group} input[value="${value}"]`);
+    const look = (name: string): string | null =>
+      settings.document.documentElement.getAttribute(name);
+    expect(choice("appearance", "dark").checked).toBe(true);
+    expect(choice("textSize", "100").checked).toBe(true);
+    settings.click(choice("appearance", "light"));
+    // This page wears it at once, before the answer is back.
+    expect(look("data-theme")).toBe("light");
     await settings.settle();
-    settings.choose("textSize", "130");
+    settings.click(choice("textSize", "130"));
+    expect(look("data-text")).toBe("130");
     await settings.settle();
     expect(settings.stamp().text).toBe("Saved");
     expect(settings.config.value).toMatchObject({ appearance: "light", textSize: 130 });
@@ -695,12 +709,20 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     settings.choose("windowMode", "solid-docked");
     await settings.settle();
     expect(told).toBe(2);
+
+    // Refused: the page goes back to the look that is saved.
+    settings.failNext("settings:save", "The settings file is read-only.");
+    settings.click(choice("appearance", "dark"));
+    await settings.settle();
+    expect(settings.stamp().failed).toBe(true);
+    expect(look("data-theme")).toBe("light");
+    expect(choice("appearance", "light").checked).toBe(true);
   });
 
   it("checks for updates at GitHub Releases only, and says so when it cannot be reached", async () => {
     const settings = await open();
     settings.click("check-updates");
-    expect(settings.text("update-status")).toBe("Checking GitHub Releases…");
+    expect(settings.text("update-status")).toBe("Looking for a new version on GitHub.");
     expect(settings.buttonById("check-updates").disabled).toBe(true);
     await settings.settle();
     // The harness keeps tests on this computer, so the one request made was refused.
@@ -710,7 +732,7 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     expect(reqUrl.pathname).toBe(
       "/bwiemz/astra-navi-desktop/releases/latest/download/runtime-manifest.json",
     );
-    expect(settings.text("update-status")).not.toBe("Checking GitHub Releases…");
+    expect(settings.text("update-status")).not.toBe("Looking for a new version on GitHub.");
     expect(settings.text("update-status")).toMatch(/fetch failed|Could not/i);
     expect(settings.buttonById("check-updates").disabled).toBe(false);
   });
@@ -732,11 +754,13 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     });
     settings.click("check-updates");
     await settings.settle();
-    expect(settings.text("update-status")).toBe(`Up to date (v1.0.0). ${notices.join(" ")}`);
+    expect(settings.text("update-status")).toBe(
+      `This is the newest version (1.0.0). ${notices.join(" ")}`,
+    );
     notices = undefined;
     settings.click("check-updates");
     await settings.settle();
-    expect(settings.text("update-status")).toBe("Up to date (v1.0.0).");
+    expect(settings.text("update-status")).toBe("This is the newest version (1.0.0).");
   });
 
   it("shows the Safe Mode notice with its reason and takes it down from Resume", async () => {
@@ -763,12 +787,15 @@ describe("Settings: shortcuts, the window, updates and Safe Mode", () => {
     settings.failNext("settings:clear-safe-mode", "The start-up record is locked.");
     settings.click("clear-safe-mode");
     await settings.settle();
-    expect(settings.stamp()).toMatchObject({ text: "Could not clear safe mode.", failed: true });
+    expect(settings.stamp()).toMatchObject({
+      text: "The start-up record is locked.",
+      failed: true,
+    });
     expect(settings.isShown("safe-mode-banner")).toBe(true);
 
     settings.click("clear-safe-mode");
     await settings.settle();
-    expect(settings.stamp()).toMatchObject({ text: "Safe mode cleared", failed: false });
+    expect(settings.stamp()).toMatchObject({ text: "Back to normal", failed: false });
     expect(settings.isShown("safe-mode-banner")).toBe(false);
     expect(cleared).toBe(1);
   });

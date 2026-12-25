@@ -69,7 +69,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
     signBox.hidden = false;
     offerUnlock(false);
     signProblem.textContent = words || "";
-    ask("GET", "/account", null, true)
+    ask("GET", "/account", null, true, "at-once")
       .then(function (result) {
         hideOfflineShellBanner();
         // Someone signed in, or the app locked, while the answer was on its way.
@@ -289,7 +289,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
 
   byId("account-check").addEventListener("click", function () {
     accountNote.textContent = "";
-    ask("GET", "/account", null, true)
+    ask("GET", "/account", null, true, "at-once")
       .then(function (result) {
         if (result.status === 401) { unpaired(NOT_PAIRED); return; }
         if (result.status === 200 && result.data.set) { showSignIn(result.data, ""); return; }

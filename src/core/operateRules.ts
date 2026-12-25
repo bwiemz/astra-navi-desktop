@@ -1,3 +1,4 @@
+import { isBankPage } from "./bankingSites.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import type { WindowDetail } from "./desktop.ts";
 import { matchWindows } from "./desktop.ts";
@@ -6,7 +7,6 @@ import type { PolicyContext, Verdict } from "./permissions.ts";
 import {
   CANONICAL_PASSWORD_MANAGER_APPS,
   CANONICAL_SENSITIVE_WINDOW_TITLE_RE,
-  isBankingUrl,
   isBankingWindowTitle,
   isPrivateWindowTitle,
 } from "./privacyDefaults.ts";
@@ -128,7 +128,7 @@ export function isCalmKey(keys: string): boolean {
 
 /** Why she may not work in this window, or null when she may. */
 export function forbidden(
-  window: Pick<WindowDetail, "app" | "title">,
+  window: Pick<WindowDetail, "app" | "title"> & { notABank?: boolean },
   action: OperateAction,
   ownApps: readonly string[],
   userAddress?: string,
@@ -584,9 +584,9 @@ export function isSignInOrAuthUrl(rawUrl: string): boolean {
   return SIGNIN_OR_AUTH_PATH_RE.test(decodedPath) || SIGNIN_OR_AUTH_PATH_RE.test(parsed.pathname);
 }
 
-/** True when a URL points to a banking or financial origin (delegating to canonical `privacyDefaults`). */
+/** True for the address of a browser tab, or one to be opened in it, that is a bank's or financial. */
 export function isBankingOrFinancialOrigin(rawUrl: string): boolean {
-  if (isBankingUrl(rawUrl)) return true;
+  if (isBankPage(rawUrl)) return true;
   try {
     const parsed = new URL(rawUrl.trim());
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");

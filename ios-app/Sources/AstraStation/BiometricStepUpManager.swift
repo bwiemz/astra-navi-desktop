@@ -191,18 +191,17 @@ public final class BiometricStepUpManager: ObservableObject {
     /// `StationCredentialStore` on success and purges revoked keys from Keychain on `401`.
     public func performStepUpRefresh(
         reason: String = "Verify with Face ID or Touch ID to refresh Astra Station approval access.",
-        using store: StationCredentialStore = .shared,
+        using station: PairedStation,
         transport: StationTransport = .pinned
     ) async -> BiometricStepUpOutcome {
         let keyResult = await retrieveUnlockKeyWithBiometrics(reason: reason)
         switch keyResult {
         case let .success(key):
-            let giver = await store.credentials()?.pin
             return await policy.refreshFreshAuth(
                 unlockKey: key,
-                using: store,
+                using: station,
                 onSessionUpdated: { handOver in
-                    await store.take(handOver, from: giver)
+                    await station.take(handOver)
                 },
                 transport: transport
             )

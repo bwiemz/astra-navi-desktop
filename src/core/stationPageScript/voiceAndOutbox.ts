@@ -7,7 +7,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       if (Array.isArray(parsed)) {
         outboxItems = parsed.filter(function (entry) {
           return entry && typeof entry.text === "string" && entry.text.trim().length > 0;
-        }).slice(0, MAX_OUTBOX);
+        });
       } else {
         outboxItems = [];
       }
@@ -51,10 +51,11 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   function messageId() {
     return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
   }
+  // MAX_OUTBOX is for what is typed, where the box keeps what does not fit. Whatever comes
+  // here is held nowhere else, so it is always taken and nothing is dropped for it.
   function enqueueOutbox(text, id) {
     var clean = String(text || "").trim();
     if (!clean) return;
-    while (outboxItems.length >= MAX_OUTBOX) outboxItems.shift();
     outboxItems.push({ id: id || messageId(), text: clean });
     saveOutbox();
     renderOutbox();
@@ -99,7 +100,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
         return;
       }
       var item = outboxItems[0];
-      post("/say", { text: item.text, id: item.id }, true)
+      post("/say", { text: item.text, id: item.id }, true, "at-once")
         .then(function (result) {
           // Signed out, no longer paired, or no account: about this device, not the message,
           // which waits until it is signed in again.
@@ -207,8 +208,29 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     voicePlaybackNextAt = 0;
     setVoiceSpeaking(false);
   }
+  var NOT_HEARD = "That could not be heard. Say it again.";
+  // What was spoken last is with the PC, and nothing has come of it yet.
+  var awaitedTurn = "";
+  function awaitTurn(turnId) {
+    // A second one ends the first on the PC.
+    turnLost();
+    awaitedTurn = turnId;
+    setActivity("thinking", "Understanding you");
+    setTimeout(function () { if (awaitedTurn === turnId) lookForHer(); }, ANSWER_MS);
+  }
+  // Something has come of it. True when that was still open.
+  function turnHeard() {
+    if (!awaitedTurn) return false;
+    awaitedTurn = "";
+    if (!replying) setActivity("", "");
+    return true;
+  }
+  function turnLost() {
+    if (turnHeard()) trouble("That did not reach her. Say it again.");
+  }
   function playVoiceReplyChunk(arrayBuffer) {
     if (!arrayBuffer || arrayBuffer.byteLength <= 2) return;
+    turnHeard();
     setVoiceSpeaking(true);
     var AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
@@ -247,6 +269,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     voiceWsConnecting = false;
     voiceWsReady = false;
     voiceWsQueue = [];
+    turnLost();
     if (sock) {
       try { sock.close(1000, "client-close"); } catch (e) { /* ignore */ }
     }
@@ -270,7 +293,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   }
   function interruptVoiceReply() {
     stopVoicePlayback();
-    setActivity("", "");
+    turnHeard();
     if (voiceWs && voiceWs.readyState === 1) {
       try {
         voiceWs.send(JSON.stringify({
@@ -355,18 +378,19 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
             if (!msg || typeof msg !== "object") return;
             if (msg.type === "started") {
               if (msg.replySampleRate > 0) voiceReplyRate = msg.replySampleRate;
-            } else if (msg.type === "lane" && msg.lane === "cpu_fast") {
-              setActivity("thinking", "Thinking");
+            } else if (msg.type === "transcript") {
+              turnHeard();
             } else if (msg.type === "interrupted") {
               stopVoicePlayback();
-              setActivity("", "");
+              turnHeard();
             } else if (msg.type === "reply-end") {
-              setActivity("", "");
+              // The end of it with no words in between: there were none she could make out.
+              if (turnHeard() && !msg.transcript && !msg.reply) trouble(NOT_HEARD);
               if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
             } else if (msg.type === "error" && msg.code === "utterance-too-long") {
               if (msg.turnId === activeVoiceTurnId) minuteIsOver();
             } else if (msg.type === "error") {
-              setActivity("", "");
+              turnHeard();
               setVoiceSpeaking(false);
               trouble(msg.error || "She could not hear you. Try again.");
             }
@@ -379,21 +403,18 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
           }
         });
         sock.addEventListener("error", function () {
-          if (voiceWs !== sock) return;
-          var hadReady = voiceWsReady;
-          closeVoiceWs();
-          if (!hadReady && onFallback) onFallback();
+          if (voiceWs === sock) voiceSocketGone();
         });
         sock.addEventListener("close", function () {
           if (voiceWs !== sock) return;
-          var hadReady = voiceWsReady;
-          voiceWs = null;
-          voiceWsConnecting = false;
-          voiceWsReady = false;
-          voiceWsQueue = [];
           setVoiceSpeaking(false);
-          if (!hadReady && onFallback) onFallback();
+          voiceSocketGone();
         });
+        // One that never opened: what was said goes another way. One that was open had it.
+        function voiceSocketGone() {
+          if (!voiceWsReady && onFallback) onFallback();
+          closeVoiceWs();
+        }
       })
       .catch(function () {
         voiceWsConnecting = false;
@@ -403,8 +424,9 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   }
   function sendVoiceBytes(bytes, contentType) {
     if (!token || !session || !bytes || !bytes.length) return;
+    if (outOfReach) { trouble("That did not reach her. " + NO_ANSWER); return; }
     setActivity("thinking", "Understanding you");
-    fetch("/voice", {
+    request("/voice", {
       method: "POST",
       headers: {
         Authorization: "Bearer " + token,
@@ -413,12 +435,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       },
       cache: "no-store",
       body: bytes
-    })
-      .then(function (response) {
-        return response.json().catch(function () { return {}; }).then(function (data) {
-          return { status: response.status, data: data || {} };
-        });
-      })
+    }, "upload")
       .then(function (result) {
         setActivity("", "");
         if (refused(result.status, result.data)) return;
@@ -540,14 +557,16 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     }
     if (active.useWs && (voiceWs || voiceWsConnecting)) {
       active.endedOnWs = true;
-      setActivity("thinking", "Understanding you");
+      awaitTurn(active.turnId);
       sendVoiceWsPayload(JSON.stringify({ type: "end", turnId: active.turnId }));
       return;
     }
-    if (active.int16Chunks && active.int16Chunks.length > 0 && !active.fallbackSent) {
-      active.fallbackSent = true;
-      sendVoiceBytes(encodePcm16Int16Wav(active.int16Chunks, active.sampleRate), "audio/wav");
-    }
+    sendRecorded(active);
+  }
+  // The way without the voice connection: all of it in one piece.
+  function sendRecorded(state) {
+    if (state.int16Chunks.length === 0) trouble(NOT_HEARD);
+    else sendVoiceBytes(encodePcm16Int16Wav(state.int16Chunks, state.sampleRate), "audio/wav");
   }
   function cancelVoiceCapture() {
     stopVoicePlayback();
@@ -566,7 +585,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       for (var i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
       sendVoiceBytes(bytes, "audio/wav");
     } catch (e) {
-      trouble("That could not be heard. Say it again.");
+      trouble(NOT_HEARD);
     }
   };
   window.astraNaviVoiceError = window.aiChanVoiceError = function (msg) {
@@ -671,17 +690,13 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
             sampleRate: targetRate,
             useWs: canStreamWs,
             endedOnWs: false,
-            fallbackSent: false,
             int16Chunks: []
           };
           webAudio = state;
           if (canStreamWs) {
             openVoiceStreamSocket(turnId, targetRate, function () {
               state.useWs = false;
-              if (state.endedOnWs && !state.fallbackSent && state.int16Chunks.length > 0) {
-                state.fallbackSent = true;
-                sendVoiceBytes(encodePcm16Int16Wav(state.int16Chunks, state.sampleRate), "audio/wav");
-              }
+              if (state.endedOnWs && turnHeard()) sendRecorded(state);
             });
           }
           ctx.audioWorklet.addModule("/audio-worklet.js")
@@ -751,14 +766,15 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
         if (ev && ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
       recorder.onstop = function () {
-        if (!state.shouldSend || chunks.length === 0) return;
+        if (!state.shouldSend) return;
+        if (chunks.length === 0) { trouble(NOT_HEARD); return; }
         var mimeType = (chunks[0] && chunks[0].type) || recorder.mimeType || "audio/webm";
         var blob = new Blob(chunks, { type: mimeType });
         if (typeof blob.arrayBuffer === "function") {
           blob.arrayBuffer().then(function (buf) {
             sendVoiceBytes(new Uint8Array(buf), mimeType);
           }).catch(function () {
-            trouble("That could not be heard. Say it again.");
+            trouble(NOT_HEARD);
           });
         }
       };
@@ -820,7 +836,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     sending = true;
     syncComposer();
     var id = messageId();
-    post("/say", { text: text, id: id }, true)
+    post("/say", { text: text, id: id }, true, "at-once")
       .then(function (result) {
         if (refused(result.status, result.data)) {
           // Signed out, unpaired, or nothing set yet: what was typed stays in its box.
@@ -981,7 +997,9 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   document.addEventListener("visibilitychange", function () {
     if (document.hidden) leftWhileListening();
     // A phone puts a sleeping page's connection down; pick it up again when looked at.
-    if (!document.hidden && token && session && outOfReach) {
+    // Nobody noticed that it was gone when the phone slept too: long silence says so.
+    if (!document.hidden && token && session && (outOfReach ||
+      (eventsState === "live" && Date.now() - heardAt > QUIET_MS))) {
       manualReconnect();
     }
     // Back in front after the app locked: the same as the app saying so itself.

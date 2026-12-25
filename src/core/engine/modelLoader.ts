@@ -332,27 +332,38 @@ export async function smallerOnDisk(host: ModelLoaderHost): Promise<ResolvedMode
   });
 }
 
-export async function loadLocalModel(
-  host: ModelLoaderHost,
-  systemPrompt: string | null,
-  mayDownload = true,
-  stop?: AbortSignal,
-): Promise<Loaded> {
-  const options = host.getOptions();
-  // Read before the first wait, so what is loading is known while it loads.
-  const override = host.getRepairOverride();
-  host.setLoadingWorkAround(override !== null);
-  host.setRestedForGame(false);
-  const llamaMod = await host.loadNodeLlamaCpp();
-  let llama = host.getLlama();
-  if (!llama) {
-    llama = options.processorOnly
-      ? await llamaMod.getLlama({ gpu: false, maxThreads: options.processorOnly.threads })
-      : await llamaMod.getLlama();
-    host.setLlama(llama);
-  }
-  const card = llama.gpu === false ? null : await llama.getVramState();
-  if (card) host.setLastTotalVramBytes(card.total);
+/** The graphics card's memory, in bytes. */
+export interface CardMemory {
+  total: number;
+  free: number;
+}
+
+/** What `loadLocalModel` loads, and how. */
+interface BrainToLoad {
+  brain: ResolvedModel;
+  contextSize: number;
+  lean: boolean;
+  computeBackend: ComputeBackend;
+  vulkanFlashAttentionSupported: boolean | undefined;
+}
+
+/**
+ * Which brain a load with these settings takes, whether or not it is here. Without `mayDownload`
+ * it is one that is here, or this throws. Loads nothing.
+ */
+export async function brainToLoad(
+  host: Pick<ModelLoaderHost, "getLastTotalVramBytes" | "onDiskBrainCandidates">,
+  input: {
+    options: EngineOptions;
+    /** A repair's work-around, in the place of his choice. */
+    override: ResolvedModel | null;
+    /** Null without one, or where it was not asked. */
+    card: CardMemory | null;
+    backend: ComputeBackend;
+    mayDownload: boolean;
+  },
+): Promise<BrainToLoad> {
+  const { options, override, card, mayDownload } = input;
   // A repair's work-around takes the place of his choice, and of the tier chosen for it below.
   let chosen =
     override ??
@@ -365,14 +376,7 @@ export async function loadLocalModel(
   let effectiveContextSize = options.contextSize;
   let effectiveLean = Boolean(options.lean);
 
-  let detectedBackend: ComputeBackend =
-    llama.gpu === "cuda"
-      ? "cuda"
-      : llama.gpu === "vulkan"
-        ? "vulkan"
-        : llama.gpu === "metal"
-          ? "metal"
-          : "cpu";
+  let detectedBackend = input.backend;
   let vulkanFaSupported = options.vulkanFlashAttentionSupported;
 
   if (options.hardwareProfile) {
@@ -431,11 +435,6 @@ export async function loadLocalModel(
     }
   }
 
-  const bgDownload = host.getBgDownloadPromise();
-  if (bgDownload) {
-    await bgDownload.catch(() => undefined);
-  }
-
   // Under "auto", never trigger an unprompted multi-GB download when a compatible local brain
   // (27B / 9B / 4B) is already downloaded on disk and fits the card's VRAM.
   if (options.choice === "auto" && !(await isDownloaded(chosen))) {
@@ -459,6 +458,56 @@ export async function loadLocalModel(
     if (!onDisk) throw new Error(LOCAL_MODEL_NOT_HERE);
     chosen = onDisk;
   }
+
+  return {
+    brain: chosen,
+    contextSize: effectiveContextSize,
+    lean: effectiveLean,
+    computeBackend: detectedBackend,
+    vulkanFlashAttentionSupported: vulkanFaSupported,
+  };
+}
+
+export async function loadLocalModel(
+  host: ModelLoaderHost,
+  systemPrompt: string | null,
+  mayDownload = true,
+  stop?: AbortSignal,
+): Promise<Loaded> {
+  const options = host.getOptions();
+  // Read before the first wait, so what is loading is known while it loads.
+  const override = host.getRepairOverride();
+  host.setLoadingWorkAround(override !== null);
+  host.setRestedForGame(false);
+  const llamaMod = await host.loadNodeLlamaCpp();
+  let llama = host.getLlama();
+  if (!llama) {
+    llama = options.processorOnly
+      ? await llamaMod.getLlama({ gpu: false, maxThreads: options.processorOnly.threads })
+      : await llamaMod.getLlama();
+    host.setLlama(llama);
+  }
+  const card = llama.gpu === false ? null : await llama.getVramState();
+  if (card) host.setLastTotalVramBytes(card.total);
+  const bgDownload = host.getBgDownloadPromise();
+  if (bgDownload) {
+    await bgDownload.catch(() => undefined);
+  }
+
+  const {
+    brain,
+    contextSize: effectiveContextSize,
+    lean: effectiveLean,
+    computeBackend: detectedBackend,
+    vulkanFlashAttentionSupported: vulkanFaSupported,
+  } = await brainToLoad(host, {
+    options,
+    override,
+    card,
+    backend: llama.gpu === false ? "cpu" : llama.gpu,
+    mayDownload,
+  });
+  let chosen = brain;
 
   if (!(await isDownloaded(chosen))) {
     if (!chosen.download) throw new Error(`The model file ${chosen.path} does not exist.`);

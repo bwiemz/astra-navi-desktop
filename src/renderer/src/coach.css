@@ -113,6 +113,8 @@ p {
   position: fixed;
   z-index: 3;
   display: grid;
+  /* A long window title or word gets the card's width and no more. */
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--s-2);
   width: 25rem;
   max-width: calc(100vw - 32px);

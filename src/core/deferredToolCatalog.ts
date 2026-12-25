@@ -1255,7 +1255,7 @@ export class DeferredToolCatalog {
       }
       result = await guardedRunner(parsedArgs);
       const failed = result.startsWith("That failed:") || result.startsWith("Not done");
-      sec.loopGuard?.recordOutcome(name, parsedArgs, { ok: !failed });
+      sec.loopGuard?.recordOutcome(name, parsedArgs, { ok: !failed, result });
       return result;
     } catch (error) {
       sec.loopGuard?.recordOutcome(name, parsedArgs, { ok: false });

@@ -73,6 +73,17 @@ function changeText(pre: HTMLElement, text: string): void {
 }
 
 /**
+ * True for a mark that is on the screen in its whole width: it is as wide as the command above
+ * it, so where its end is cut off, the end of a line of the command is cut off too.
+ */
+function wholeWidth({ isIntersecting, intersectionRect, boundingClientRect }: IntersectionObserverEntry): boolean {
+  const { width } = boundingClientRect;
+  return isIntersecting && width > 1 && intersectionRect.width >= width - 1;
+}
+/** Told again each time more of it shows, so that a wider window counts too. */
+const EACH_TENTH = Array.from({ length: 11 }, (_, at) => at / 10);
+
+/**
  * Calls `then` once `mark` has been on the screen. What is folded away or scrolled out of its box
  * has not been. Only a page that is never laid out has no way to tell, and nobody reads there.
  */
@@ -81,11 +92,14 @@ function whenSeen(mark: HTMLElement, then: () => void): void {
     then();
     return;
   }
-  const watch = new IntersectionObserver((entries) => {
-    if (!entries.some((entry) => entry.isIntersecting)) return;
-    watch.disconnect();
-    then();
-  });
+  const watch = new IntersectionObserver(
+    (entries) => {
+      if (!entries.some(wholeWidth)) return;
+      watch.disconnect();
+      then();
+    },
+    { threshold: EACH_TENTH },
+  );
   watch.observe(mark);
 }
 

@@ -317,6 +317,7 @@ export function beginTurnPhase(brain: BrainTurnRuntime, message: QueuedMessage):
     probeEscalated: false,
     whiteBoxProbeEvent: null,
     turnReceipts: [],
+    earlierReceipts: [],
     preFlushCaution: null,
     zeroToolSpanCaution: null,
     preFlushGuarded: false,

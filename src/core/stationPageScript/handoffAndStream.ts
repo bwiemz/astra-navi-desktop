@@ -173,7 +173,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         myName = String(message.device || "");
         keep(NAME_KEY, myName);
         callsMe = String(message.calls || "").trim();
-        byId("greeting").textContent = callsMe ? "Hi " + callsMe + ", I'm here!" : "Hi, I'm here!";
+        syncGreeting();
         appOnOffer = message.app === true;
         if (typeof message.vrmAvailable === "boolean") avatarState.vrmAvailable = message.vrmAvailable;
         // The talk so far follows at once. Only then is it known where she is seen, and so
@@ -201,8 +201,14 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         applyCompanionSnapshot(message);
         break;
       case "recent":
-        // The talk starts again from what the PC remembers of it.
+        // The talk starts again from what the PC remembers of it. What went wrong here
+        // since the last word is not known to the PC, and stays at the end.
         endReply();
+        if (pending.parentNode === thread) thread.removeChild(pending);
+        var unsaid = [];
+        while (thread.lastChild && thread.lastChild.classList.contains("trouble")) {
+          unsaid.unshift(thread.removeChild(thread.lastChild));
+        }
         thread.textContent = "";
         lastSaidAt = 0;
         (message.exchanges || []).forEach(function (exchange) {
@@ -210,6 +216,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
           if (exchange.said) addSaid(String(exchange.said), "", when);
           if (exchange.reply) offerReplyTools(add("hers", String(exchange.reply), { when: when }), String(exchange.reply));
         });
+        unsaid.forEach(function (item) { thread.appendChild(item); });
         trim();
         setPictures(picturesOffered);
         syncPending();
@@ -219,7 +226,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         addSaid(String(message.text || ""), String(message.from || ""));
         // What was just sent from here is always shown; what another device said does
         // not pull the thread away from someone reading further up.
-        if (!message.from || String(message.from) === myName) toEnd();
+        if (!message.from || String(message.from) === myName) { turnHeard(); toEnd(); }
         break;
       case "reply-start":
         endReply();
@@ -309,7 +316,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         break;
       case "camera-gone":
       case "camera-ready":
-        removeCameraCard(String(message.requestId || ""));
+        cameraOver(String(message.requestId || ""));
         break;
       case "command-progress":
         if (message.command) {
@@ -348,9 +355,77 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
     syncStrip();
   }
 
+  // ----- a PC that goes quiet -----
+  // One that falls asleep ends nothing and refuses nothing: it is only not heard any more.
+  // Awake, it says something at least every 25 seconds (HEARTBEAT_MS). Missing that twice is
+  // reason enough to ask anew, and no answer to that means it is gone.
+  var QUIET_MS = 60000;
+  var ANSWER_MS = 10000;
+  var heardAt = 0;        // when anything last came from the PC
+  var quietTimer = 0;
+  function expectHer(withinMs) {
+    clearTimeout(quietTimer);
+    quietTimer = setTimeout(function () {
+      if (eventsState === "live") connect(); else wentQuiet();
+    }, withinMs);
+  }
+
+  // Whatever still waits for an answer has none to come, and is told so.
+  var unanswered = [];
+  function wentQuiet() {
+    dropStream();
+    closeVoiceWs();
+    later();
+    unanswered.slice().forEach(function (giveUp) { giveUp(); });
+  }
+
+  // Asks the PC for something. No answer after a few seconds: to what it answers "at-once",
+  // it is gone. Behind an "upload" nothing is asked, which could take as long on a slow
+  // connection; the stream tells there. Behind anything else it is asked if it is there.
+  function request(path, asked, pace) {
+    var askedAt = Date.now();
+    var stop = typeof AbortController === "function" ? new AbortController() : null;
+    if (stop) asked.signal = stop.signal;
+    return new Promise(function (done, fail) {
+      function over() {
+        clearTimeout(timer);
+        var at = unanswered.indexOf(giveUp);
+        if (at !== -1) unanswered.splice(at, 1);
+      }
+      function giveUp() {
+        over();
+        fail(new Error("no answer"));
+        if (stop) stop.abort();
+      }
+      var timer = setTimeout(function () {
+        var heard = heardAt > askedAt;
+        if (pace !== "at-once") { if (!heard && pace !== "upload") lookForHer(); }
+        else if (heard) giveUp();
+        else wentQuiet();
+      }, ANSWER_MS);
+      unanswered.push(giveUp);
+      fetch(path, asked)
+        .then(function (response) {
+          return response.json().catch(function () { return {}; }).then(function (data) {
+            heardAt = Date.now();
+            over();
+            done({ status: response.status, data: data || {} });
+          });
+        })
+        .catch(function (error) { over(); fail(error); });
+    });
+  }
+
+  function lookForHer() {
+    return request("/manifest.webmanifest", { cache: "no-store" }, "at-once")
+      .then(function (result) { return result.status === 200; })
+      .catch(function () { return false; });
+  }
+
   // ----- the link to the PC: one stream, and never more than one -----
   function dropStream() {
     attempt += 1;
+    clearTimeout(quietTimer);
     if (streamStop) { try { streamStop.abort(); } catch (e) { /* nothing left to stop */ } }
     streamStop = null;
     if (reader) reader.cancel().catch(function () { /* already closed */ });
@@ -396,8 +471,18 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
     problem.textContent = words || "";
   }
 
+  // What she says while there is no talk yet.
+  function syncGreeting() {
+    setWords(byId("greeting"), (callsMe ? "Hi " + callsMe + ", " : "Hi, ") +
+      (outOfReach ? "I can't hear you right now." : "I'm here!"));
+    setWords(byId("greeting-words"), outOfReach
+      ? "I live on your PC, and it isn't answering. Write to me anyway: I'll read it once it's back."
+      : "I live on your PC. Ask me anything, or start with one of these.");
+  }
+
   function setOutOfReach(on) {
     outOfReach = on;
+    syncGreeting();
     // Said once, for a screen reader too, however often it is tried again.
     setWords(offlineWords, on ? "Your PC may be off or asleep" : "");
     if (!on) offlineCount.textContent = "";
@@ -417,6 +502,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
 
   function later() {
     if (!token || !session) return;
+    clearTimeout(quietTimer);
     eventsState = "lost";
     retryFailures += 1;
     setOutOfReach(true);
@@ -450,6 +536,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
       cache: "no-store",
     };
     if (streamStop) asked.signal = streamStop.signal;
+    expectHer(ANSWER_MS);
     fetch("/events", asked).then(function (response) {
       if (mine !== attempt) {
         if (response.body) response.body.cancel().catch(function () { /* already closed */ });
@@ -466,6 +553,8 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
       retryMs = RETRY_BASE_MS;
       retryFailures = 0;
       eventsState = "live";
+      heardAt = Date.now();
+      expectHer(QUIET_MS);
       setOutOfReach(false);
       syncConnectionBadge();
       var own = response.body.getReader();
@@ -476,6 +565,8 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         return own.read().then(function (part) {
           if (mine !== attempt) return;
           if (part.done) { later(); return; }
+          heardAt = Date.now();
+          expectHer(QUIET_MS);
           buffer += decoder.decode(part.value, { stream: true });
           var cut;
           while ((cut = buffer.indexOf("\n\n")) !== -1) {
@@ -507,9 +598,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
       enter("");
       return;
     }
-    fetch("/manifest.webmanifest", { cache: "no-store" })
-      .then(function (res) { if (res && res.ok) hideOfflineShellBanner(); })
-      .catch(showOfflineShellBanner);
+    lookForHer().then(function (there) { if (there) hideOfflineShellBanner(); else showOfflineShellBanner(); });
   }
   byId("retry").addEventListener("click", manualReconnect);
   byId("offline-shell-retry").addEventListener("click", manualReconnect);
@@ -525,19 +614,14 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
     });
   }
 
-  function ask(method, path, body, withToken) {
+  function ask(method, path, body, withToken, pace) {
     var headers = {};
     if (method === "POST") headers["Content-Type"] = "application/json";
     if (withToken) headers.Authorization = "Bearer " + token;
     if (withToken && session) headers["X-Session"] = session;
     var asked = { method: method, headers: headers, cache: "no-store" };
     if (method === "POST") asked.body = JSON.stringify(body);
-    return fetch(path, asked)
-      .then(function (response) {
-        return response.json().catch(function () { return {}; }).then(function (data) {
-          return { status: response.status, data: data || {} };
-        });
-      });
+    return request(path, asked, pace);
   }
-  function post(path, body, withToken) { return ask("POST", path, body, withToken); }
+  function post(path, body, withToken, pace) { return ask("POST", path, body, withToken, pace); }
 `;

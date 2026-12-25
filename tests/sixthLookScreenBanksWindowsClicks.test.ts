@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { ToolHost } from "../src/core/agentTools.ts";
+import { isBankPage } from "../src/core/bankingSites.ts";
 import {
   addressFromControls,
   isBrowserWindow,
@@ -26,8 +27,7 @@ import { createDesktopTools } from "../src/core/desktopTools.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import type { Control } from "../src/core/hands.ts";
 import { parseWin32WindowsJson } from "../src/core/platform/windows.ts";
-import { isBankingUrl } from "../src/core/privacyDefaults.ts";
-import type { SeenWord } from "../src/core/sight/types.ts";
+import type { CloseUp, SeenWord } from "../src/core/sight/types.ts";
 import { testLimit } from "./helpers/testLimit.ts";
 
 /**
@@ -98,40 +98,46 @@ interface LookOptions {
   delayMs?: number | Readonly<Record<string, number>>;
   text?: string;
   words?: SeenWord[];
+  /** What the reader made of the toolbar when it read that once more, letter by letter. */
+  closeUpWords?: SeenWord[];
   /** Without the window reader every look is at the whole screen. */
   wholeScreen?: boolean;
   window?: string;
 }
 
-async function look(
-  layout: DesktopLayout,
-  o: LookOptions = {},
-): Promise<{ said: string; masks: unknown; read: string[]; atOnce: number; pictures: number }> {
+interface Looked {
+  said: string;
+  masks: unknown;
+  read: string[];
+  atOnce: number;
+  pictures: number;
+  /** The strips the reader was told to read letter by letter. */
+  closeUps: readonly CloseUp[];
+}
+
+async function look(layout: DesktopLayout, o: LookOptions = {}): Promise<Looked> {
   const read: string[] = [];
   let reading = 0;
   let atOnce = 0;
   const pictures: unknown[] = [];
+  const closeUps: CloseUp[] = [];
   const seen = {
     description: "",
     text: o.text ?? "ordinary text on the page",
     ...(o.words ? { words: o.words } : {}),
+    ...(o.closeUpWords ? { closeUpWords: o.closeUpWords } : {}),
     marks: [],
     ocrMs: 1,
     engine: "tesseract",
   };
+  const take = (options: { maskRects?: unknown; closeUps?: readonly CloseUp[] }) => {
+    pictures.push(options.maskRects ?? null);
+    closeUps.push(...(options.closeUps ?? []));
+    return seen;
+  };
   const sight = {
-    lookAtScreen: async (_signal: unknown, options: { maskRects?: unknown }) => {
-      pictures.push(options.maskRects ?? null);
-      return seen;
-    },
-    ...(o.wholeScreen
-      ? {}
-      : {
-          lookAtWindowWithSom: async (options: { maskRects?: unknown }) => {
-            pictures.push(options.maskRects ?? null);
-            return seen;
-          },
-        }),
+    lookAtScreen: async (_signal: unknown, options: object) => take(options),
+    ...(o.wholeScreen ? {} : { lookAtWindowWithSom: async (options: object) => take(options) }),
   };
   const tools = createDesktopTools(toolHost(), {
     exclusionPolicy: policy,
@@ -155,7 +161,7 @@ async function look(
   const said = String(
     await tools["look_at_screen"]?.handler?.((o.window ? { window: o.window } : {}) as never),
   );
-  return { said, masks: pictures[0] ?? null, read, atOnce, pictures: pictures.length };
+  return { said, masks: pictures[0] ?? null, read, atOnce, pictures: pictures.length, closeUps };
 }
 
 function toolHost(): ToolHost {
@@ -174,7 +180,7 @@ function toolHost(): ToolHost {
   };
 }
 
-describe("which sites are banks", () => {
+describe("which pages are a bank's", () => {
   it.each([
     "https://mijn.ing.nl/banking/overzicht",
     "www.rabobank.nl",
@@ -219,11 +225,15 @@ describe("which sites are banks", () => {
     "itau.com.br",
     "banco.bradesco",
     "nubank.com.br",
-    "www2.bancobrasil.bb.com.br",
+    "www2.bancobrasil.com.br",
     "icbc.com.cn",
     "ccb.com",
+    "ibsbjstar.ccb.com.cn",
     "hdfcbank.com",
     "onlinesbi.sbi",
+    "www2.hsbcnet.com",
+    "hsbc.de",
+    "fnc.asbbank.co.nz",
     "rbcroyalbank.com",
     "royalbank.com",
     "td.com",
@@ -235,8 +245,8 @@ describe("which sites are banks", () => {
     "secret.bank.local",
     "accounts.first.bank",
   ])("%s is one", (address) => {
-    expect(isBankingUrl(address)).toBe(true);
-    expect(policy.isExcluded({ url: address })).toBe(true);
+    expect(isBankPage(address)).toBe(true);
+    expect(policy.isExcluded({ browserAt: address })).toBe(true);
   });
 
   it.each([
@@ -248,10 +258,18 @@ describe("which sites are banks", () => {
     "bank-account.service.ts",
     "question-bank.xlsx",
     "piggy-bank.tsx",
+    "Bank.cs",
+    "bank.spec.py",
+    "bank.tf",
     // Banks that hold no money.
     "https://food-bank.org/donate",
     "blood-bank.org",
     "databank.worldbank.org",
+    "left-bank.fr",
+    "south-bank.london",
+    "west-bank.org",
+    "phrase-bank.com",
+    "bank-holidays.co.uk",
     // Names that only end or begin like a bank's.
     "programming.nl",
     "https://www.hosting.nl/plans",
@@ -264,8 +282,8 @@ describe("which sites are banks", () => {
     "vrbankrobbery.example.org",
     "https://developer.paypal.com/docs",
   ])("%s is not", (address) => {
-    expect(isBankingUrl(address)).toBe(false);
-    expect(policy.isExcluded({ url: address })).toBe(false);
+    expect(isBankPage(address)).toBe(false);
+    expect(policy.isExcluded({ browserAt: address })).toBe(false);
   });
 });
 
@@ -648,6 +666,169 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
     });
   });
 
+  // The round arrow and the marks beside it, as the reader gives them from a real Chrome.
+  it.each(["C", "CG", "CC", "Cc", "CE", "(C", "C@", "og"])(
+    "takes the reload button for no word when it is read as %s",
+    async (icon) => {
+      const bar = (address: string): SeenWord[] => [
+        word("Summary", 73, 20),
+        word("¢ >", 18, 64),
+        word(icon, 88, 64),
+        word("2%", 131, 64),
+        word(address, 159, 64),
+        word("Pd ® :", 1801, 64),
+      ];
+      const page = [
+        word("Compare revolut.com and n26.com", 13, 105),
+        word("https://www.paypal.com/donate", 13, 130),
+        word("wise.com 12.00", 13, 155),
+      ];
+      for (const address of ["github.com/acme/app", "docs.google.com/spreadsheets/d/1/edit?gid=0#gid=0"]) {
+        const { said } = await look(ordered(chrome), { words: [...bar(address), ...page] });
+        expect(said, address).toMatch(/^What is on the screen/);
+      }
+      const bank = await look(ordered(chrome), { words: [...bar("mijn.ing.nl/banking"), ...page] });
+      expect(bank.said).toMatch(REFUSED);
+    },
+  );
+
+  it("reads a page of this computer or of the browser itself that names banks", async () => {
+    const page = [word("Compare revolut.com and n26.com", 13, 105), word("paypal.com", 13, 130)];
+    for (const address of [
+      "localhost:3000/accounts",
+      "192.168.1.20:8080/shop",
+      "chrome://settings/payments",
+      "file:///home/jo/bank.html",
+    ]) {
+      const words = [word("(A &", 85, 64), word(address, 159, 64), ...page];
+      const { said } = await look(ordered(chrome), { words });
+      expect(said, address).toMatch(/^What is on the screen/);
+    }
+    const reader = [word("C &", 85, 64), word("about:reader?url=https%3A%2F%2Fpaypal.com%2Fa", 159, 64)];
+    expect((await look(ordered(chrome), { words: reader })).said).toMatch(REFUSED);
+  });
+
+  it("takes what stands in the address bar for a site, though a tab of that name is a file", async () => {
+    const rows = (tab: string, address: string): SeenWord[] => [
+      word(tab, 73, 20),
+      word("¢ > C", 18, 64),
+      word(address, 159, 64),
+    ];
+    const bank = { controls: [field("Address and search bar", "bank.md")], text: [] };
+    expect((await look(ordered(chrome), { controls: () => bank })).said).toMatch(REFUSED);
+    expect((await look(ordered(chrome), { words: rows("Home", "bank.md") })).said).toMatch(REFUSED);
+    const file = await look(ordered(chrome), { words: rows("bank.md", "github.com/acme/app") });
+    expect(file.said).toMatch(/^What is on the screen/);
+    // A long address may be read in pieces, and the last of them name a file.
+    const inPieces = [...rows("Home", "docs.example.org/"), word("read", 350, 64), word("~bank.ts", 700, 64)];
+    expect((await look(ordered(chrome), { words: inPieces })).said).toMatch(/^What is on the screen/);
+  });
+
+  it("knows the bar whose dots were not seen, and takes no line of the page for it", async () => {
+    const rows = (address: string): SeenWord[] => [
+      word("Overview", 37, 13),
+      word("<>", 17, 55),
+      word("CG", 85, 55),
+      word("8", 132, 55),
+      word(address, 157, 56),
+      word("Compare", 61, 113),
+      word("paypal.com", 158, 113),
+      word("and", 281, 113),
+      word("wise.com", 324, 113),
+    ];
+    const news = await look(ordered(chrome), { words: rows("newsexampleorg") });
+    expect(news.said).toMatch(/^What is on the screen/);
+    const bank = await look(ordered(chrome), { words: rows("wwwingnl/particulier") });
+    expect(bank.said).toMatch(/could not be read for certain/);
+    // The bar that tells nothing but a warning is still one.
+    const warned = rows("").filter((seen) => seen.top < 50);
+    const warning = [...warned, word("Dangerous", 157, 56), word("paypal.com", 250, 56)];
+    expect((await look(ordered(chrome), { words: warning })).said).toMatch(REFUSED);
+  });
+
+  describe("read once more, letter by letter", () => {
+    const bar = (address: string): SeenWord[] => [
+      word("Summary", 73, 20),
+      word("¢ > C", 18, 64),
+      word(address, 159, 64),
+      word("Balance 4,210.55", 13, 105),
+    ];
+    const UNSURE = /could not be read for certain, so what the picture shows is not told/;
+
+    it("is asked for when the controls do not tell the address, and only there", async () => {
+      const at = (value: string) => () => ({
+        controls: [field("Address and search bar", value)],
+        text: [],
+      });
+      const editor = win({ app: "Code", title: "notes.md", active: true, width: 960 });
+      const beside = win({ ...chrome, active: false, x: 960, width: 960, dpiScale: 1.5 });
+      const words = [word("< > C example.org/weather", 980, 65)];
+      const strip = { x: 960, y: 0, width: 960, height: 210, dpiScale: 1.5 };
+      for (const wholeScreen of [false, true]) {
+        const own = await look(ordered(chrome), { words, wholeScreen });
+        expect(own.closeUps).toEqual([{ x: 0, y: 0, width: 1280, height: 140, dpiScale: 1 }]);
+        const told = await look(ordered(chrome), { wholeScreen, controls: at("example.org/a") });
+        expect([told.pictures, told.closeUps]).toEqual([1, []]);
+        const alone = await look(ordered(editor), { wholeScreen });
+        expect([alone.pictures, alone.closeUps]).toEqual([1, []]);
+      }
+      const both = await look(ordered(editor, beside), { words, wholeScreen: true });
+      expect(both.closeUps).toEqual([strip]);
+      // GNOME does not tell places: most windows are at the top of the screen.
+      const gnome = parseAtspiWindowsJson(JSON.stringify({ windows: [win({ ...chrome, y: 300 })] }));
+      expect((await look(gnome, { words })).closeUps.map(({ y }) => y)).toEqual([300, 0]);
+    });
+
+    it("counts before the first reading, which gets more letters wrong", async () => {
+      const harmless = await look(ordered(chrome), {
+        words: bar("ups.con/track"),
+        closeUpWords: bar("ups.com/track"),
+      });
+      expect(harmless.said).toMatch(/^What is on the screen/);
+      const bank = await look(ordered(chrome), {
+        words: bar("mijning.ni/banking"),
+        closeUpWords: bar("mijn.ing.nl/banking"),
+      });
+      expect(bank.said).toMatch(REFUSED);
+      // A bank's name is not read by chance: either reading of it is enough.
+      const slash = await look(ordered(chrome), {
+        words: bar("online.nordea.fi/accounts"),
+        closeUpWords: bar("online.nordea.example"),
+      });
+      expect(slash.said).toMatch(REFUSED);
+    });
+
+    it("gives nothing out when an address may be a bank's, and does not call it one", async () => {
+      for (const [address, bank] of [
+        ["126.cor/account", false],
+        ["cch.com/login", false],
+        ["bunq.con/home", false],
+        ["wwwcommbank.com.au/netbank", false],
+        ["online.nordea.fifaccounts", false],
+        ["n26.com/account", true],
+      ] as const) {
+        for (const wholeScreen of [false, true]) {
+          for (const o of [{ closeUpWords: bar(address) }, { words: bar(address) }]) {
+            const { said } = await look(ordered(chrome), { words: bar("no address"), ...o, wholeScreen });
+            expect(said, address).toMatch(bank ? REFUSED : UNSURE);
+            expect(said, address).not.toContain("4,210.55");
+            if (!bank) expect(said, address).not.toMatch(REFUSED);
+          }
+        }
+        const asLines = await look(ordered(chrome), { text: `< > C ${address}\nBalance 4,210.55` });
+        expect(asLines.said, address).toMatch(bank ? REFUSED : UNSURE);
+      }
+    });
+
+    it("takes the page's own first lines for no toolbar, however alike they look", async () => {
+      const page = [word("126.cor", 13, 105), word("https://cch.com/a", 13, 130)];
+      for (const o of [{ words: [...bar("example.org/a"), ...page] }, { closeUpWords: [...bar("example.org/a"), ...page] }]) {
+        const { said } = await look(ordered(chrome), { words: bar("example.org/a"), ...o });
+        expect(said).toMatch(/^What is on the screen/);
+      }
+    });
+  });
+
   it("reads a page that names banks below the toolbar, in its tabs or its bookmarks", async () => {
     const { said } = await look(ordered(chrome), {
       text: "a page",
@@ -704,6 +885,47 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
         expect(said).not.toMatch(REFUSED);
         expect(pictures).toBe(1);
       }
+    });
+
+    it("does not tell what else is on the screen when such a browser may be there", async () => {
+      const words = [word("File Edit View", 20, 20), word("notes for today", 20, 200)];
+      const screen = { words, text: "notes for today\nBalance 4,210.55", wholeScreen: true };
+      const { said } = await look(layout, screen);
+      expect(said).toMatch(/In front: "notes\.md"/);
+      expect(said).toMatch(/a window of google-chrome may be on the screen, the address could not be checked/);
+      expect(said).toMatch(/minimizes it/);
+      expect(said).not.toMatch(/4,210\.55|notes for today/);
+
+      // Once the address is known, or that window is minimized, all is told again.
+      const at = (value: string) => () => ({
+        controls: [field("Address and search bar", value)],
+        text: [],
+      });
+      const told = await look(layout, { ...screen, controls: at("example.org/a") });
+      expect(told.said).toContain("notes for today");
+      const minimized = [editor, { ...behind, minimized: true }];
+      const away = parseAtspiWindowsJson(JSON.stringify({ windows: minimized }));
+      expect((await look(away, screen)).said).toContain("notes for today");
+    });
+
+    it("reads the browser in use by the address in the picture, if it can be only that one's", async () => {
+      const front = win({ ...chrome, title: "News - Google Chrome" });
+      const other = win({ ...front, id: "2", title: "Mail - Google Chrome", active: false });
+      const of = (...windows: WindowDetail[]): DesktopLayout =>
+        parseAtspiWindowsJson(JSON.stringify({ windows }));
+      const text = "the story of the day";
+      const words = [word("< > C news.example.org/a * :", 20, 65), word(text, 20, 300)];
+      const screen = { words, text, wholeScreen: true };
+      expect((await look(of(front), screen)).said).toContain(text);
+      const controls = (title: string) =>
+        title.startsWith("Mail")
+          ? { controls: [field("Address and search bar", "news.example.org/a")], text: [] }
+          : null;
+      const both = await look(of(front, other), { ...screen, controls });
+      expect(both.said).toMatch(/could not be checked/);
+      expect(both.said).not.toContain(text);
+      const none = await look(of(front), { ...screen, words: [word(text, 20, 300)] });
+      expect(none.said).not.toContain(text);
     });
 
     it("finds the address of a browser beside it, though the reader joins the two rows", async () => {
@@ -826,6 +1048,97 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
     expect((await lines("(5) paypal.com\nBalance $900")).said).toMatch(REFUSED);
     const article = `Donations\nGo to paypal.com and press the button.\n${"text\n".repeat(5)}${PAYPAL}`;
     expect((await lines(article)).said).not.toMatch(REFUSED);
+  });
+});
+
+describe("a look answered by a connected app's own tool", () => {
+  const answer = async (text: string): Promise<string> => {
+    const own = new ExclusionPolicy({ home: join(dir, "own"), workspace: dir });
+    own.addRule({ urls: ["intranet.example.org"], reason: "mine" });
+    const window = win({ app: "excel", title: "Suppliers.xlsx", active: true });
+    const tools = createDesktopTools(toolHost(), {
+      exclusionPolicy: own,
+      ownApps: ["astra-navi"],
+      scriptDir: dir,
+      sight: {} as never,
+      adapter: { windowManager: { layout: async () => ordered(window) } } as never,
+      mcpBridge: {
+        resolveTool: () => "mcp__sheets__read",
+        execute: async () => ({ content: [{ type: "text", text }] }),
+      } as never,
+    });
+    return String(await tools["look_at_screen"]?.handler?.({} as never));
+  };
+
+  it("is text that mentions sites: the short list and the user's own rules decide", async () => {
+    for (const text of [
+      "A2 Santander | santander.com | 12.00",
+      "const api = 'https://api.santander.com/v1';",
+      "src/bank.ts",
+    ]) {
+      expect(await answer(text)).toContain(text);
+    }
+    for (const text of [
+      "A2 Wise | wise.com | 12.00",
+      "Jan: the PayPal link is https://www.paypal.com/donate",
+      "See https://intranet.example.org/pay",
+    ]) {
+      expect(await answer(text), text).toMatch(REFUSED);
+    }
+  });
+});
+
+describe("the title of a page", () => {
+  const PRIVATE = /That window is private/;
+  const titled = (title: string, o: Partial<WindowDetail> = {}): WindowDetail =>
+    win({ app: "google-chrome", title: `${title} - Google Chrome`, active: true, ...o });
+  const at = (value: string) => () => ({
+    controls: [field("Address and search bar", value)],
+    text: [],
+  });
+
+  it.each([
+    ["How to open a bank account - YouTube", "youtube.com/watch?v=1"],
+    ["Chase Bank - Wikipedia", "en.wikipedia.org/wiki/Chase_Bank"],
+    ["Online banking security tips | Which?", "which.co.uk/tips"],
+  ])("does not make it a bank's when the address is another: %s", async (title, address) => {
+    for (const wholeScreen of [false, true]) {
+      const known = await look(ordered(titled(title)), { controls: at(address), wholeScreen });
+      expect(known.said).toMatch(/^What is on the screen/);
+      const bank = await look(ordered(titled(title)), { controls: at(PAYPAL), wholeScreen });
+      expect([bank.pictures, bank.said]).toEqual([0, expect.stringMatching(REFUSED)]);
+      // Nothing but the title tells where the browser is.
+      const unknown = await look(ordered(titled(title)), { wholeScreen });
+      expect([unknown.pictures, unknown.said]).toEqual([0, expect.stringMatching(PRIVATE)]);
+    }
+  });
+
+  it("counts for the browser beside the window looked at only while its address is not known", async () => {
+    const code = win({ app: "Code", title: "notes.md", active: true, width: 960 });
+    const beside = titled("How to open a bank account", { active: false, x: 960, width: 960 });
+    const layout = ordered(code, beside);
+    const masked = [{ x: 960, y: 0, width: 960, height: 1080 }];
+    const masks = async (address?: string): Promise<unknown> => {
+      const controls = (title: string) =>
+        address && title === beside.title ? at(address)() : null;
+      const seen = await look(layout, { wholeScreen: true, controls });
+      expect(seen.pictures).toBe(1);
+      return seen.masks;
+    };
+    expect(await masks("youtube.com/watch?v=1")).toBeNull();
+    expect(await masks()).toEqual(masked);
+    expect(await masks(PAYPAL)).toEqual(masked);
+  });
+
+  it("keeps private windows and those with a password in them closed, whatever the address", async () => {
+    for (const window of [
+      win({ app: "firefox", title: "Banking tips - Private Browsing", active: true }),
+      titled("Enter your password - bank account"),
+      win({ app: "Banking", title: "bank account", active: true }),
+    ]) {
+      const { said, pictures } = await look(ordered(window), { controls: at("example.org/a") });
+      expect([pictures, said], window.title).toEqual([0, expect.stringMatching(PRIVATE)]);
+    }
   });
 });
 

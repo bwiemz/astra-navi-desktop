@@ -29,6 +29,7 @@ import {
   DEFAULT_PARALLEL_SLOTS,
   type LlamaServerCapabilities,
   type ManagedLlamaServerConfig,
+  type UnusedDraft,
 } from "./types.ts";
 
 const GIB = 1024 ** 3;
@@ -130,6 +131,16 @@ export function hasSafeNonSymlinkDraftPath(
   return true;
 }
 
+/** Whether a draft may be run from this path; the file need not be there yet. */
+export function draftMayRunFrom(path: string): boolean {
+  return hasSafeDraftPathText(path) && hasSafeNonSymlinkDraftPath(path, false);
+}
+
+/** An absolute `.gguf` path on this computer: no network share, `..` or control characters. */
+function hasSafeDraftPathText(path: string): boolean {
+  return isSafeDraftModelGgufPath(path) && !path.startsWith("\\\\") && !path.startsWith("//");
+}
+
 async function draftMarkerMatches(filePath: string, expectedHex: string): Promise<boolean> {
   try {
     const [raw, info] = await Promise.all([
@@ -183,7 +194,7 @@ export async function verifyManagedDraftModelFile(
   },
 ): Promise<DraftModelVerificationResult> {
   const trimmed = rawPath.trim();
-  if (!isSafeDraftModelGgufPath(trimmed) || trimmed.startsWith("\\\\") || trimmed.startsWith("//")) {
+  if (!hasSafeDraftPathText(trimmed)) {
     return {
       ok: false,
       code: "INVALID_PATH",
@@ -894,6 +905,30 @@ export interface PreSpawnDraftResolution {
   readonly verifiedDraftRecommendedMax: number | null;
   readonly verifiedDraftRecommendedPMin: number | null;
   readonly rejectReason: string | null;
+  /** The draft that lies ready for the model and is left out. */
+  readonly unused: UnusedDraft | null;
+}
+
+/** Notes why the draft at `draftPath` is not in use; null without a path. */
+export function unusedDraft(
+  draftPath: string | null,
+  why: UnusedDraft["why"],
+): UnusedDraft | null {
+  if (draftPath === null) return null;
+  const writtenAtMs = statSync(draftPath, { throwIfNoEntry: false })?.mtimeMs ?? null;
+  return { draftPath, why, writtenAtMs };
+}
+
+/**
+ * What the launch that came of `check` leaves out. A server that knows the draft's kind is started
+ * without a checked one only when the whole plan does not fit the card.
+ */
+export function draftLeftOut(
+  check: PreSpawnDraftResolution,
+  activeDraftModelPath: string | null,
+): UnusedDraft | null {
+  if (check.unused || activeDraftModelPath !== null) return check.unused;
+  return unusedDraft(check.verifiedDraftModelPath, "no-room");
 }
 
 /**
@@ -922,6 +957,7 @@ export async function resolveAndVerifyPreSpawnDraft(input: {
     verifiedDraftRecommendedMax: null,
     verifiedDraftRecommendedPMin: null,
     rejectReason: null,
+    unused: null,
   };
   if (input.effectiveSpecMode === "none" || input.specDisabledForConfig) {
     return empty;
@@ -935,40 +971,49 @@ export async function resolveAndVerifyPreSpawnDraft(input: {
       return { ...empty, rejectReason: check.reason };
     }
     return {
+      ...empty,
       verifiedDraftModelPath: check.resolvedPath,
       verifiedDraftSpecType: check.pinnedSpecType,
       verifiedDraftRecommendedMax: check.recommendedDraftMax,
       verifiedDraftRecommendedPMin: check.recommendedDraftPMin,
-      rejectReason: null,
     };
   }
-  if (input.effectiveSpecMode === "auto" && input.desiredGpuLayers !== "0") {
+  if (input.effectiveSpecMode === "auto") {
     const matched = resolveSpeculativeDraftForModel(
       input.targetModelMeta,
       input.modelsDir,
       input.freeVramBytes,
       {
         totalVramBytes: input.totalVramBytes,
-        requireOnDisk: true,
+        // Also one that does not fit: Settings says so.
+        requireOnDisk: false,
         launchShape: (asset) => pinnedDraftLaunchShape(asset, input),
       },
     );
-    if (matched && matched.onDisk && matched.fitsVram) {
-      const check = await verifyManagedDraftModelFile(matched.draftPath, {
-        expectedSha256: matched.expectedSha256,
-        requirePin: true,
-      });
-      if (!check.ok) {
-        return { ...empty, rejectReason: check.reason };
-      }
+    if (!matched?.onDisk) return empty;
+    const leaveOut = (why: UnusedDraft["why"]): PreSpawnDraftResolution => ({
+      ...empty,
+      unused: unusedDraft(matched.draftPath, why),
+    });
+    if (input.desiredGpuLayers === "0") return leaveOut("processor");
+    if (!matched.fitsVram) return leaveOut("no-room");
+    const check = await verifyManagedDraftModelFile(matched.draftPath, {
+      expectedSha256: matched.expectedSha256,
+      requirePin: true,
+    });
+    if (!check.ok) {
       return {
-        verifiedDraftModelPath: check.resolvedPath,
-        verifiedDraftSpecType: matched.specType,
-        verifiedDraftRecommendedMax: matched.recommendedDraftMax,
-        verifiedDraftRecommendedPMin: matched.recommendedDraftPMin ?? null,
-        rejectReason: null,
+        ...(check.code === "SHA256_MISMATCH" ? leaveOut("damaged") : empty),
+        rejectReason: check.reason,
       };
     }
+    return {
+      ...empty,
+      verifiedDraftModelPath: check.resolvedPath,
+      verifiedDraftSpecType: matched.specType,
+      verifiedDraftRecommendedMax: matched.recommendedDraftMax,
+      verifiedDraftRecommendedPMin: matched.recommendedDraftPMin ?? null,
+    };
   }
   return empty;
 }

@@ -65,7 +65,7 @@ import {
   type WorkspaceAvailability,
   type WorkspaceHostProbe,
 } from "./workspaceBackendSelect.ts";
-import type { WorkerState } from "./worktreeWorkers.ts";
+import type { StopAnswer, WorkerState } from "./worktreeWorkers.ts";
 
 export {
   MissionWorktreeManager,
@@ -677,8 +677,9 @@ export class IsolatedWorkspaceManager {
     return this.gitWorktrees.leftoverWorkerState(missionId);
   }
 
-  async stopLeftoverWorker(missionId: string): Promise<void> {
-    return this.gitWorktrees.stopLeftoverWorker(missionId);
+  /** Leaves the worker of another run of the app that is still open, unless it is `always`. */
+  async stopLeftoverWorker(missionId: string, always = false): Promise<StopAnswer> {
+    return this.gitWorktrees.stopLeftoverWorker(missionId, always);
   }
 
   /** Deletes all mission worktrees with the work in them. Not for "Hands off", which keeps them. */

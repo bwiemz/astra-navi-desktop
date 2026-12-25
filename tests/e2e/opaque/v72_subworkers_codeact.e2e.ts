@@ -475,23 +475,22 @@ describe("Phase v7.2 Track 2 Dual-Mode E2E: Workbench Sub-Worker & CoW Diff + WA
       const wbCdp = await LoopbackCdpClient.connect(wbWs);
 
       try {
-        // CRITICAL: Wait for full Workbench ESM hydration (`subworker-cow-root` populated by initial refresh())
-        // BEFORE clicking `#tab-subworkers`!
+        // `workbench/main.ts` attaches the tab click listeners before it names the page. A page is
+        // read when it is opened, not before.
         await wbCdp.waitFor<boolean>(
           `Boolean(
             window.workbench &&
             window.workbench.subWorkerCow &&
             document.getElementById('tab-subworkers') &&
-            document.getElementById('subworker-cow-root') &&
-            document.getElementById('subworker-abort-all-btn')
+            !document.getElementById('wb-subtitle')?.textContent.includes('Loading')
           )`,
           25_000,
-          "Workbench ESM hydrated and Sub-Worker & CoW Diff panel mounted",
+          "Workbench ESM hydrated",
         );
 
         await wbCdp.eval(`document.getElementById('tab-subworkers').click()`);
         await wbCdp.waitFor<boolean>(
-          `!document.getElementById('panel-subworkers').hidden && document.getElementById('wb-title')?.textContent === 'Helpers' && Boolean(document.getElementById('subworker-vram-decode-badge'))`,
+          `!document.getElementById('panel-subworkers').hidden && document.getElementById('wb-title')?.textContent === 'Helpers' && Boolean(document.getElementById('subworker-cow-root') && document.getElementById('subworker-abort-all-btn') && document.getElementById('subworker-vram-decode-badge'))`,
           15_000,
           "Sub-Worker & CoW Diff tab active",
         );

@@ -60,8 +60,8 @@ function idsLookedUpInSource(): Map<string, string> {
     for (const list of source.matchAll(/for \(const id of \[([^\]]+)\]\)/g)) {
       for (const match of (list[1] ?? "").matchAll(/"([^"]+)"/g)) found.set(match[1] ?? "", name);
     }
-    // The helper models' list and note, drawn in two places: render("…-list", "…-note", …).
-    for (const match of source.matchAll(/\brender\(\s*"([\w-]+)",\s*"([\w-]+)"/g)) {
+    // The helper models' list and note, drawn in two places: renderHelperModels("…-list", …).
+    for (const match of source.matchAll(/\brenderHelperModels\(\s*"([\w-]+)",\s*"([\w-]+)"/g)) {
       found.set(match[1] ?? "", name);
       found.set(match[2] ?? "", name);
     }
@@ -79,6 +79,10 @@ function buttonIsWired(button: Element): boolean {
 describe("the Settings page's controls and the scripts behind them", () => {
   beforeAll(async () => {
     page = await openSettingsPage();
+    // Set-up is wired when it is first opened.
+    page.click("open-wizard");
+    await page.settle();
+    page.click("wiz-skip");
     // The passphrase dialog listens only while it is asking: bring it up as Export does.
     page.click("export-profile");
   });
@@ -167,10 +171,6 @@ describe("the Settings page's controls and the scripts behind them", () => {
 });
 
 describe("Helper models and Plugin connections, drawn from a running daemon", () => {
-  /** The two scripts that draw these sections, as the files they are. */
-  const SECTION_SOURCES = ["helperModels.ts", "pluginConnections.ts"].map(
-    (name) => `src/renderer/src/settings/${name}`,
-  );
 
   beforeAll(async () => {
     page = await openSettingsPage({ daemon: true });
@@ -178,6 +178,8 @@ describe("Helper models and Plugin connections, drawn from a running daemon", ()
       () => page.queryAll("#plugins-list > li").length > 0,
       "the plugins to be listed",
     );
+    page.click("open-wizard");
+    await page.settle();
   }, 60_000);
 
   afterAll(async () => {
@@ -194,7 +196,7 @@ describe("Helper models and Plugin connections, drawn from a running daemon", ()
         // None is on this computer and none is allowed: each has its one button.
         const buttons = [...row.querySelectorAll("button")];
         expect(buttons, `${list} ${row.dataset["helperModel"]}`).toHaveLength(1);
-        expect(buttons[0]?.textContent, list).toMatch(/^Allow download \(about [\d.]+ (MB|GB) /);
+        expect(buttons[0]?.textContent, list).toMatch(/^Allow download \([\d.]+ (?:MB|GB)\)$/);
         expect(buttons.every(buttonIsWired), `${list} ${row.dataset["helperModel"]}`).toBe(true);
       }
     }
@@ -229,8 +231,8 @@ describe("Helper models and Plugin connections, drawn from a running daemon", ()
   });
 
   it("finds every id the two sections look up, and answers every call they make while loading", () => {
-    const lookedUp = [...idsLookedUpInSource()].filter(([, file]) =>
-      SECTION_SOURCES.includes(file),
+    const lookedUp = [...idsLookedUpInSource()].filter(
+      ([id, file]) => id.includes("helper-models") || file.endsWith("/pluginConnections.ts"),
     );
     expect(lookedUp.map(([id]) => id).sort()).toEqual([
       "helper-models-list",

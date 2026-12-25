@@ -122,7 +122,7 @@ export const STATION_SCRIPT_SHEETS = String.raw`  // ----- sheets -----
     var asking = waitingCards();
     var wanted =
       asking.length > 0 || atPc ? "ask" :
-      Object.keys(cameraCards).length > 0 ? "camera" :
+      openPhotos().length > 0 ? "camera" :
       outOfReach ? "offline" :
       watches && watches.waiting.length > 0 ? "watch" :
       pendingHandoff ? "handoff" :

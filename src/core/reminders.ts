@@ -417,13 +417,27 @@ export class ReminderStore {
     return reminder;
   }
 
+  /** The time of day a daily one is set for, "HH:MM": one that was put off comes back to it. */
+  usualTime(id: string): string | undefined {
+    return this.dailyTimes.get(id);
+  }
+
+  /** Throws when that cannot be saved: then the reminder is still there, and still said. */
   async cancel(id: string): Promise<boolean> {
     await this.ensureLoaded();
-    const before = this.reminders.length;
-    this.reminders = this.reminders.filter((reminder) => reminder.id !== id);
-    if (this.reminders.length === before) return false;
+    const reminder = this.reminders.find((other) => other.id === id);
+    if (!reminder) return false;
+    const usual = this.dailyTimes.get(id);
+    this.reminders = this.reminders.filter((other) => other !== reminder);
     this.dailyTimes.delete(id);
-    await this.persist();
+    try {
+      await this.persist();
+    } catch (error) {
+      this.reminders.push(reminder);
+      if (usual !== undefined) this.dailyTimes.set(id, usual);
+      this.schedule();
+      throw error;
+    }
     this.schedule();
     return true;
   }

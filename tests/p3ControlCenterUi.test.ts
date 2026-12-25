@@ -388,14 +388,17 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
     const tabsMod = (await import(
       /* @vite-ignore */ join(ROOT, "src/renderer/src/settings/controlCenterTabs.ts")
     )) as {
-      CONTROL_CENTER_TABS: readonly { id: string; mountAnchors: readonly string[] }[];
+      resolveTabForSection: (sectionId: string) => string | null;
     };
-    const byId = new Map(tabsMod.CONTROL_CENTER_TABS.map((t) => [t.id, t.mountAnchors]));
-    expect(byId.get("brain")).toContain("cloud-cascade-root");
-    expect(byId.get("safety")).toContain("agency-controls-root");
-    expect(byId.get("memory")).toContain("scrapbook-timeline-root");
-    expect(byId.get("developer")).toContain("turn-xray-root");
-    expect(byId.get("developer")).toContain("doctor-status-root");
+    const { document: page } = new Window();
+    page.documentElement.innerHTML = SETTINGS_HTML;
+    const pageOf = (anchor: string): string | null =>
+      tabsMod.resolveTabForSection(page.getElementById(anchor)?.closest("main > .panel")?.id ?? "");
+    expect(pageOf("cloud-cascade-root")).toBe("engine");
+    expect(pageOf("agency-controls-root")).toBe("rules");
+    expect(pageOf("scrapbook-timeline-root")).toBe("memory");
+    expect(pageOf("turn-xray-root")).toBe("developer");
+    expect(pageOf("doctor-status-root")).toBe("developer");
   });
 
   it("contains zero unsafe HTML sinks across every Phase 3 Settings UI module", () => {
@@ -404,7 +407,6 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
       "src/renderer/src/settings/agencyControlsPanel.ts",
       "src/renderer/src/settings/scrapbookTimelinePanel.ts",
       "src/renderer/src/settings/turnXrayPanel.ts",
-      "src/renderer/src/settings/phase3Panels.ts",
     ];
     const forbidden = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|document\.write)\b/;
     for (const rel of files) {
@@ -1397,16 +1399,18 @@ describe("Phase 3 Control Center UIs — anchors, DOM safety, panels, and lock/o
     expect(activeSettingsPage.byId("turn-xray-root").querySelector('[data-panel="turn-xray"]')).not.toBeNull();
     expect(activeSettingsPage.byId("cc-p3-doctor-fix-btn")).not.toBeNull();
 
-    // Tab switching shows each anchor under its designated Control Center tab
-    activeSettingsPage.click("cc-tab-brain");
+    // Each panel is on its own page: the everyday ones, and those under Advanced
+    activeSettingsPage.setChecked("advancedSettings", true);
+    activeSettingsPage.click("cc-tab-engine");
     expect(activeSettingsPage.isShown("cloud-cascade-root")).toBe(true);
     expect(activeSettingsPage.isShown("agency-controls-root")).toBe(false);
 
-    activeSettingsPage.click("cc-tab-safety");
+    activeSettingsPage.click("cc-tab-rules");
     expect(activeSettingsPage.isShown("agency-controls-root")).toBe(true);
     expect(activeSettingsPage.isShown("scrapbook-timeline-root")).toBe(false);
 
     activeSettingsPage.click("cc-tab-memory");
+    activeSettingsPage.query("#scrapbook").setAttribute("open", "");
     expect(activeSettingsPage.isShown("scrapbook-timeline-root")).toBe(true);
     expect(activeSettingsPage.isShown("cloud-cascade-root")).toBe(false);
   }, testLimit(20_000));

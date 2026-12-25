@@ -77,14 +77,14 @@ describe("Settings: her notes, from the page", () => {
     const memory = settings.memory;
     if (!memory) throw new Error("expected the notes store");
     expect(settings.text("memory-list")).toContain("Nothing remembered yet.");
-    expect(settings.text("notes")).toBe("0 notes so far.");
+    expect(settings.text("notes")).toBe("0 notes so far");
 
     settings.setChecked("memory-add-pin", false);
     await addNote(settings, "The boiler is serviced every March", "fact");
     expect(settings.stamp()).toMatchObject({ text: "Memory saved", failed: false });
     expect(shownNotes(settings)).toEqual(["The boiler is serviced every March"]);
     expect(settings.input("memory-add-text").value).toBe("");
-    expect(settings.text("notes")).toBe("1 note so far.");
+    expect(settings.text("notes")).toBe("1 note so far");
     const saved = memory.all();
     expect(saved.map((note) => [note.kind, note.text, note.source])).toEqual([
       ["fact", "The boiler is serviced every March", "user-edited"],
@@ -131,7 +131,7 @@ describe("Settings: her notes, from the page", () => {
     await settings.settle();
     expect(settings.stamp().text).toBe("Memory forgotten");
     expect(settings.text("memory-list")).toContain("Nothing remembered yet.");
-    expect(settings.text("notes")).toBe("0 notes so far.");
+    expect(settings.text("notes")).toBe("0 notes so far");
     expect(memory.all()).toEqual([]);
   });
 
@@ -333,10 +333,10 @@ describe("Settings: her notes, from the page", () => {
     expect(stale.disabled).toBe(false);
   });
 
-  it("writes her notes out as a Markdown page from Export Markdown and opens it", async () => {
+  it("writes her notes out as a Markdown page from Open as text and opens it", async () => {
     const settings = await open();
     await addNote(settings, "The allotment gate code is 2580");
-    settings.click(settings.button("Export Markdown", "sec-memory"));
+    settings.click(settings.button("Open as text", "sec-memory"));
     await settings.until(() => settings.electron.shell.opened.length > 0, "the page to be opened");
 
     expect(settings.calls("settings:open").map((call) => call.args)).toEqual([["learned"]]);
@@ -369,7 +369,7 @@ describe("Settings: past conversations and the recall model, on a running daemon
       outside: false,
     });
     await comeBackToTheWindow(settings);
-    expect(settings.text("exchanges")).toBe("2 exchanges kept, on this computer only.");
+    expect(settings.text("exchanges")).toBe("2 exchanges kept, on this PC only.");
 
     // A call that fails is said, not dropped.
     settings.failNext("settings:forget-conversations", "The archive is locked.");
@@ -386,13 +386,13 @@ describe("Settings: past conversations and the recall model, on a running daemon
       options: { message: "Forget all 2 past exchanges?", buttons: ["Forget them", "Cancel"] },
     });
     expect(archive.count).toBe(2);
-    expect(settings.text("exchanges")).toBe("2 exchanges kept, on this computer only.");
+    expect(settings.text("exchanges")).toBe("2 exchanges kept, on this PC only.");
 
     settings.electron.dialog.message.push({ response: 0 });
     settings.click("forget");
     await settings.settle();
     expect(archive.count).toBe(0);
-    expect(settings.text("exchanges")).toBe("0 exchanges kept, on this computer only.");
+    expect(settings.text("exchanges")).toBe("0 exchanges kept, on this PC only.");
     expect(settings.buttonById("forget").disabled).toBe(true);
   });
 
@@ -419,7 +419,7 @@ describe("Settings: past conversations and the recall model, on a running daemon
     const fromHub = (): string[] =>
       settings.refusedRequests.filter((url) => /huggingface\.co|hf\.co/.test(url));
     expect(settings.text("recall-model-status")).toBe(
-      "Not downloaded · notes are found by their words only. Nothing is fetched until you allow it.",
+      "She finds notes by their words only. Nothing is downloaded from Hugging Face until you press the button.",
     );
     expect(settings.isShown("recall-model-download")).toBe(true);
     expect(settings.config.value.helperModels.recall).toBe(false);
@@ -427,7 +427,7 @@ describe("Settings: past conversations and the recall model, on a running daemon
 
     settings.click("recall-model-download");
     await settings.settle();
-    expect(settings.stamp().text).toBe("Downloading the recall model");
+    expect(settings.stamp().text).toBe("Downloading it");
     expect(settings.config.value.helperModels.recall).toBe(true);
     expect((await settings.savedConfig())["helperModels"]).toMatchObject({ recall: true });
     await settings.until(() => fromHub().length > 0, "the download to be asked for", 20_000);
@@ -438,7 +438,7 @@ describe("Settings: past conversations and the recall model, on a running daemon
     await settings.until(
       async () => {
         await comeBackToTheWindow(settings);
-        return settings.text("recall-model-status").startsWith("Could not load it (");
+        return settings.text("recall-model-status").startsWith("It could not be loaded,");
       },
       "the failed download to be said",
       20_000,

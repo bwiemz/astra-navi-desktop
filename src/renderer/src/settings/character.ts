@@ -1,10 +1,6 @@
 import type { SettingsPatch, SettingsView } from "../../../shared/settings.ts";
-import { bridge, element, stamp } from "./dom.ts";
-
-function stripIpcError(error: unknown, fallback: string): string {
-  if (!(error instanceof Error)) return fallback;
-  return error.message.replace(/^Error invoking remote method '[^']+': (?:Error: )?/, "") || fallback;
-}
+import { bridge, element, ipcErrorText, stamp } from "./dom.ts";
+import { chooseSegment, onSegment } from "./segments.ts";
 
 function parseTraits(raw: string): string[] {
   return raw
@@ -14,14 +10,10 @@ function parseTraits(raw: string): string[] {
     .slice(0, 8);
 }
 
-function formatMiB(bytes: number): string {
-  return `${Math.round(bytes / (1024 * 1024))} MB`;
-}
-
 function describeCharacterSource(view: SettingsView["character"]): { label: string; tone: "ok" | "off" } {
   const display = view.displayName.trim() || "Astra Navi";
   if (view.source === "bundle") {
-    const bundleLabel = view.sourceName ? `Bundle: ${view.sourceName}` : "Character bundle";
+    const bundleLabel = view.sourceName ? `File: ${view.sourceName}` : "Character file";
     return { label: `${display} · ${bundleLabel}`, tone: "ok" };
   }
   if (view.source === "card") {
@@ -30,14 +22,14 @@ function describeCharacterSource(view: SettingsView["character"]): { label: stri
   }
   if (view.source === "custom") {
     return {
-      label: view.untrusted ? `${display} · Untrusted import` : `${display} · Custom`,
+      label: view.untrusted ? `${display} · From outside, not trusted` : `${display} · Changed by you`,
       tone: "ok",
     };
   }
-  return { label: "Built-in Astra Navi", tone: "off" };
+  return { label: "The built-in Astra", tone: "off" };
 }
 
-export function showCharacterAndVision(view: SettingsView): void {
+export function showCharacter(view: SettingsView): void {
   const char = view.character;
   const sourceBadge = element("char-source");
   const sourceInfo = describeCharacterSource(char);
@@ -62,83 +54,10 @@ export function showCharacterAndVision(view: SettingsView): void {
   const bio = element<HTMLTextAreaElement>("char-bio");
   if (document.activeElement !== bio) bio.value = char.bio;
 
-  const agencyModeEl = element<HTMLSelectElement>("companion-agencyMode");
-  if (document.activeElement !== agencyModeEl) {
-    agencyModeEl.value = view.companion?.agencyMode ?? "copilot";
-  }
-
-  // A SOUL.md persona held from an import: shown as plain text, never put into the fields.
-  const held = char.importedPersona;
-  element("char-imported").hidden = held === null;
-  element("char-imported-text").textContent = held
-    ? [
-        `From ${held.from}, ${held.importedAt.slice(0, 10)}`,
-        `Name: ${held.displayName}`,
-        ...(held.userAddress !== undefined ? [`Calls you: ${held.userAddress}`] : []),
-        ...(held.greetingStyle ? [`Greeting: ${held.greetingStyle}`] : []),
-        ...held.traits.map((trait) => `- ${trait}`),
-        ...(held.bio ? [`Background: ${held.bio}`] : []),
-      ].join("\n")
-    : "";
-
-  // Native vision sidecar section (inside #sec-senses)
-  const vision = view.vision;
-  element<HTMLInputElement>("nativeVision").checked = vision.nativeVision;
-
-  const groundingTierEl = document.getElementById("groundingTier") as HTMLSelectElement | null;
-  if (groundingTierEl && document.activeElement !== groundingTierEl) {
-    groundingTierEl.value = vision.groundingTier ?? "brain-mmproj-2pass";
-  }
-
-  const serverPath = element<HTMLInputElement>("llamaServerPath");
-  if (document.activeElement !== serverPath) serverPath.value = vision.llamaServerPath;
-
-  const endpoint = element<HTMLInputElement>("visionEndpoint");
-  if (document.activeElement !== endpoint) endpoint.value = vision.visionEndpoint;
-
-  const badge = element("vision-badge");
-  if (!vision.nativeVision) {
-    badge.textContent = "Disabled (Florence-2 fallback)";
-    badge.className = "mcp-badge mcp-badge-off";
-  } else if (vision.available) {
-    badge.textContent =
-      vision.mode === "loopback-endpoint"
-        ? "Ready · Loopback endpoint"
-        : "Ready · Managed llama-server";
-    badge.className = "mcp-badge mcp-badge-ok";
-  } else {
-    badge.textContent = "Fallback · Florence-2 + OCR";
-    badge.className = "mcp-badge mcp-badge-off";
-  }
-
-  element("vision-status").textContent = vision.reason;
-
-  const dlBtn = element<HTMLButtonElement>("vision-download-mmproj");
-  const wantsUpgrade =
-    vision.nativeVision &&
-    vision.upgradeAvailable === true &&
-    vision.upgradeLabel !== null &&
-    vision.upgradeLabel !== undefined &&
-    vision.mode !== "loopback-endpoint";
-  const canDownloadMmproj =
-    vision.nativeVision &&
-    vision.mode !== "loopback-endpoint" &&
-    (wantsUpgrade || (!vision.mmprojReady && vision.mmprojFileName !== null));
-  dlBtn.hidden = !canDownloadMmproj;
-  if (wantsUpgrade && vision.upgradeLabel) {
-    const sizeText =
-      vision.upgradeBytes !== null && vision.upgradeBytes !== undefined
-        ? ` (${formatMiB(vision.upgradeBytes)})`
-        : "";
-    dlBtn.textContent = `Switch to ${vision.upgradeLabel}${sizeText}`;
-  } else if (canDownloadMmproj && vision.mmprojFileName) {
-    const sizeText =
-      vision.mmprojSizeBytes !== null ? ` (${formatMiB(vision.mmprojSizeBytes)})` : "";
-    dlBtn.textContent = `Download ${vision.mmprojFileName}${sizeText}`;
-  }
+  chooseSegment("companion-agencyMode", view.companion?.agencyMode ?? "copilot");
 }
 
-export function wireCharacterAndVision(
+export function wireCharacter(
   onView: (fresh: SettingsView) => void,
   save: (patch: SettingsPatch) => Promise<boolean>,
 ): void {
@@ -174,36 +93,39 @@ export function wireCharacterAndVision(
     const input = event.target as HTMLTextAreaElement;
     saveCharacterField({ bio: input.value.trim() });
   });
-  element<HTMLSelectElement>("companion-agencyMode").addEventListener("change", (event) => {
-    const select = event.target as HTMLSelectElement;
-    const mode = select.value;
+  onSegment("companion-agencyMode", (mode) => {
     if (mode === "delegate" || mode === "copilot" || mode === "socratic_mentor") {
       charStatus.textContent = "";
       void save({ companion: { agencyMode: mode } });
     }
   });
 
+  element<HTMLButtonElement>("char-import-model").addEventListener("click", () => {
+    charStatus.textContent = "Choose a 3D model. She changes as soon as it is read.";
+    bridge.importAvatarModel();
+  });
+
   const importBtn = element<HTMLButtonElement>("char-import-card");
   importBtn.addEventListener("click", () => {
     importBtn.disabled = true;
-    charStatus.textContent = "Choose a Persona Card (.json or .png)…";
+    charStatus.textContent = "Choose a card (.json or .png).";
     void bridge
       .importPersonaCard()
       .then((res) => {
         if (res.ok) {
           onView(res.view);
-          charStatus.textContent = `Imported persona card "${res.name}".`;
-          stamp("Persona imported");
+          charStatus.textContent = `She is now "${res.name}".`;
+          stamp("Card read");
         } else if (res.canceled) {
           charStatus.textContent = "";
         } else {
-          charStatus.textContent = res.error ?? "Could not import persona card.";
-          stamp("Persona import failed", true);
+          charStatus.textContent = res.error ?? "The card could not be read.";
+          stamp("The card was not read", true);
         }
       })
       .catch((error: unknown) => {
-        charStatus.textContent = stripIpcError(error, "Could not import persona card.");
-        stamp("Persona import failed", true);
+        charStatus.textContent = ipcErrorText(error, "The card could not be read.");
+        stamp("The card was not read", true);
       })
       .finally(() => {
         importBtn.disabled = false;
@@ -213,33 +135,28 @@ export function wireCharacterAndVision(
   const bundleBtn = element<HTMLButtonElement>("char-load-bundle");
   bundleBtn.addEventListener("click", () => {
     bundleBtn.disabled = true;
-    charStatus.textContent = "Choose an Astra Character Bundle (.bundle)…";
+    charStatus.textContent = "Choose a character file (.bundle).";
     void bridge
       .loadCharacterBundle()
       .then((res) => {
         if (res.ok) {
           onView(res.view);
-          charStatus.textContent = `Loaded character bundle "${res.name}" (avatar, persona, and voice bound).`;
-          stamp("Character bundle loaded");
+          charStatus.textContent = `She is now "${res.name}": look, words and voice.`;
+          stamp("Character loaded");
         } else if (res.canceled) {
           charStatus.textContent = "";
         } else {
-          charStatus.textContent = res.error ?? "Could not load character bundle.";
-          stamp("Bundle load failed", true);
+          charStatus.textContent = res.error ?? "The character file could not be read.";
+          stamp("The character file was not read", true);
         }
       })
       .catch((error: unknown) => {
-        charStatus.textContent = stripIpcError(error, "Could not load character bundle.");
-        stamp("Bundle load failed", true);
+        charStatus.textContent = ipcErrorText(error, "The character file could not be read.");
+        stamp("The character file was not read", true);
       })
       .finally(() => {
         bundleBtn.disabled = false;
       });
-  });
-
-  element<HTMLButtonElement>("char-imported-discard").addEventListener("click", () => {
-    charStatus.textContent = "";
-    void save({ discardImportedPersona: true });
   });
 
   const resetBtn = element<HTMLButtonElement>("char-reset");
@@ -249,151 +166,15 @@ export function wireCharacterAndVision(
       .resetCharacter()
       .then((fresh) => {
         onView(fresh);
-        charStatus.textContent = "Reset to built-in Astra Navi defaults.";
-        stamp("Character reset");
+        charStatus.textContent = "She is the built-in Astra again.";
+        stamp("Reset");
       })
       .catch((error: unknown) => {
-        charStatus.textContent = stripIpcError(error, "Could not reset character.");
-        stamp("Reset failed", true);
+        charStatus.textContent = ipcErrorText(error, "She could not be reset.");
+        stamp("Not reset", true);
       })
       .finally(() => {
         resetBtn.disabled = false;
-      });
-  });
-
-  const refreshSkillsList = (): void => {
-    const list = element("skills-list");
-    void bridge
-      .listSkills()
-      .then((skills) => {
-        if (skills.length === 0) {
-          const li = document.createElement("li");
-          const msg = document.createElement("span");
-          msg.className = "why";
-          msg.textContent = "No SKILL.md skills discovered.";
-          li.append(msg);
-          list.replaceChildren(li);
-          return;
-        }
-        list.replaceChildren(
-          ...skills.map((s) => {
-            const li = document.createElement("li");
-            const badge = s.quarantined
-              ? "Quarantined"
-              : s.untrusted
-                ? "Untrusted import"
-                : "Local";
-            li.textContent = `${s.name} [${badge}] — ${s.description}`;
-            return li;
-          }),
-        );
-      })
-      .catch(() => undefined);
-  };
-
-  refreshSkillsList();
-
-  const migStatus = element("migration-status");
-  const migPreviewBtn = element<HTMLButtonElement>("migration-preview-btn");
-  const migApplyBtn = element<HTMLButtonElement>("migration-apply-btn");
-  const readMigrationInput = () => {
-    const from = element<HTMLSelectElement>("migration-from").value as "openclaw" | "hermes";
-    const src = element<HTMLInputElement>("migration-source-dir").value.trim();
-    return { from, ...(src ? { sourceDir: src } : {}) };
-  };
-
-  migPreviewBtn.addEventListener("click", () => {
-    migPreviewBtn.disabled = true;
-    migStatus.textContent = "Scanning source folder (dry run)…";
-    void bridge
-      .previewMigration(readMigrationInput())
-      .then((res) => {
-        if (res.ok) {
-          const r = res.report;
-          migStatus.textContent = `Preview (${r.from}): ${r.importedSkills.length} clean skill(s), ${r.blockedSkills.length} blocked, ${r.importedMemories.length} memory candidate(s), ${r.importedMcpServers.length} MCP server(s).`;
-        } else {
-          migStatus.textContent = res.error;
-        }
-      })
-      .catch((err: unknown) => {
-        migStatus.textContent = stripIpcError(err, "Migration preview failed.");
-      })
-      .finally(() => {
-        migPreviewBtn.disabled = false;
-      });
-  });
-
-  migApplyBtn.addEventListener("click", () => {
-    migApplyBtn.disabled = true;
-    migStatus.textContent = "Importing safe skills & staging migration…";
-    void bridge
-      .applyMigration(readMigrationInput())
-      .then((res) => {
-        if (res.ok) {
-          onView(res.view);
-          refreshSkillsList();
-          const { importedSkills, skippedSkills, targetDir } = res.report;
-          // A skill of the same name already in her folder is never written over: say so,
-          // so a second import does not read as one that did nothing for no reason.
-          const skipped =
-            skippedSkills.length > 0
-              ? ` ${skippedSkills.length} skipped: one of that name is in her folder already, never written over (${skippedSkills.map((skill) => skill.name).join(", ")}).`
-              : "";
-          migStatus.textContent = `Imported ${importedSkills.length} untrusted skill(s) into ${targetDir}.${skipped}`;
-          stamp("Migration imported");
-        } else {
-          migStatus.textContent = res.error;
-          stamp("Migration failed", true);
-        }
-      })
-      .catch((err: unknown) => {
-        migStatus.textContent = stripIpcError(err, "Migration import failed.");
-      })
-      .finally(() => {
-        migApplyBtn.disabled = false;
-      });
-  });
-
-  // Native vision controls
-  element<HTMLInputElement>("nativeVision").addEventListener("change", (event) => {
-    void save({ nativeVision: (event.target as HTMLInputElement).checked });
-  });
-  const groundingTierSelect = document.getElementById("groundingTier") as HTMLSelectElement | null;
-  groundingTierSelect?.addEventListener("change", (event) => {
-    const tier = (event.target as HTMLSelectElement).value as
-      | "brain-mmproj-2pass"
-      | "gta1-7b"
-      | "ui-tars-1.5-7b";
-    void save({ groundingTier: tier });
-  });
-  element<HTMLInputElement>("llamaServerPath").addEventListener("change", (event) => {
-    void save({ llamaServerPath: (event.target as HTMLInputElement).value.trim() });
-  });
-  element<HTMLInputElement>("visionEndpoint").addEventListener("change", (event) => {
-    void save({ visionEndpoint: (event.target as HTMLInputElement).value.trim() });
-  });
-
-  const dlMmprojBtn = element<HTMLButtonElement>("vision-download-mmproj");
-  dlMmprojBtn.addEventListener("click", () => {
-    dlMmprojBtn.disabled = true;
-    element("vision-status").textContent = "Downloading vision projector (mmproj)…";
-    void bridge
-      .downloadVisionMmproj()
-      .then((res) => {
-        onView(res.view);
-        if (res.ok) {
-          stamp("Vision projector ready");
-        } else {
-          element("vision-status").textContent = res.error;
-          stamp("Download failed", true);
-        }
-      })
-      .catch((error: unknown) => {
-        element("vision-status").textContent = stripIpcError(error, "Could not download vision projector.");
-        stamp("Download failed", true);
-      })
-      .finally(() => {
-        dlMmprojBtn.disabled = false;
       });
   });
 }

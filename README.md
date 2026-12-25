@@ -63,20 +63,20 @@ walkthrough in **[Getting Started](docs/GETTING_STARTED.md)**.
 
 The first time you open Astra Navi, a short 4-step wizard walks you through setup:
 
-1. **Pick Your AI Brain:** Astra checks your computer and recommends a local brain size in plain
-   English. Click **Download & Prepare Brain** (pausable and resumable anytime), use **Quick-Start
-   Download** to begin chatting in under a minute while the full brain finishes in the background,
-   or connect Ollama or LM Studio if you already use them.
-2. **Choose Character & Voice:** Keep the built-in **Astra Navi** 3D companion or import your own
-   avatar, pick your language, and preview voices.
-3. **Optional Hands-Free Voice & Helpers:** Extra helpers (wake word, hearing, voice, screen
-   description, memory search) stay **Off** until you choose to enable them.
-4. **Safety & Ready Check:** Astra runs a quick built-in policy audit to verify your local-first
-   privacy defaults before launching.
+1. **A brain:** Astra looks at your computer and suggests one local brain, with its size and the
+   free space on your disk. Nothing is downloaded until you press the button; you can pause and go
+   on anytime, let a small brain come first so that she can answer sooner, or connect Ollama or LM
+   Studio if you already use them.
+2. **Her look:** Keep the built-in **Astra Navi** 3D companion or bring your own character, and say
+   what she should call you.
+3. **Her voice:** Pick your language and a voice. Listening for her name and every small helper
+   model stay **Off** until you allow them.
+4. **Ready:** Astra checks her own safety rules and offers three things to try first.
 
-Right after setup, you can switch comfort modes anytime on the **Settings** page under **Quick
-Posture Presets**: **Companion** (chat & voice only), **Desktop Helper** (+ screen & calendar), or
-**Full Ship AI** (+ desktop tools and background missions).
+You can leave set-up at any step and go on later: **Run set-up again** in Settings opens it where
+you left it. How much she may do is one choice under **Settings → Privacy & safety**: **Just with
+you** (chat & voice only), **Beside you** (+ the screen and what your PC plays), or **At the
+controls** (+ notifications and working in your programs).
 
 ### 3. Say Hello!
 
@@ -110,7 +110,7 @@ in **Settings** — they stay completely **Off by default**.
 
 ## Privacy & Safety, Explained Simply
 
-- **Your memories belong to you:** Open **Settings → Memory & Files** anytime to read, edit, pin,
+- **Your memories belong to you:** Open **Settings → Memory** anytime to read, edit, pin,
   export, or delete anything Astra remembers — including one-click **Forget Last Turn**.
 - **Locked on your drive:** Your notes, chats, and settings are encrypted locally on your computer
   and unlocked by your OS keyring or passphrase, with printable recovery options when switching
@@ -163,7 +163,7 @@ Every topic has its own dedicated page:
 Astra Navi Desktop is open-source (**MIT license** for code; see [LICENSE](LICENSE) and
 [NOTICE.md](NOTICE.md) for the bundled **Astra Navi** v3.0.0 avatar license). Local storage seals
 user state at rest with AES-256-GCM (`EncryptedStore`, Live (M2)), and offline CI verifies
-**<!-- counts:unit -->1,035<!-- /counts -->** unit test files and
+**<!-- counts:unit -->1,036<!-- /counts -->** unit test files and
 **<!-- counts:e2e -->116<!-- /counts -->** end-to-end security and runtime files.
 
 To run from source, use the `astra` terminal CLI, or contribute code, see

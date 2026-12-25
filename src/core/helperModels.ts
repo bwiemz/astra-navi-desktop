@@ -163,8 +163,8 @@ export const HELPER_MODELS: Readonly<Record<HelperModelKey, HelperModelSpec>> = 
     spdxLicense: NLI_DEBERTA_V3_XSMALL_PIN.spdxLicense,
     onnxSha256: NLI_DEBERTA_V3_XSMALL_PIN.onnx.sha256,
     onnxBytes: NLI_DEBERTA_V3_XSMALL_PIN.onnx.size,
-    purpose: "verifies reply spans on CPU against tool receipts and turn evidence",
-    without: "she verifies claims with deterministic receipt and lexical checks only",
+    purpose: "checks what she says against what her tools returned",
+    without: "she compares her answers with her tools' results word by word only",
     files: [
       NLI_DEBERTA_V3_XSMALL_PIN.config.filePath,
       NLI_DEBERTA_V3_XSMALL_PIN.tokenizer.filePath,

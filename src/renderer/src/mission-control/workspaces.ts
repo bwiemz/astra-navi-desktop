@@ -22,11 +22,11 @@ export interface WorkspaceViewItem {
 }
 
 export interface WorkspacesPanelHandlers {
-  onCreate?(name: string): Promise<void>;
-  onWatch(id: string): Promise<void>;
-  onTakeover(id: string): Promise<void>;
-  onHandback(id: string): Promise<void>;
-  onStop(id: string): Promise<void>;
+  onCreate?(name: string): Promise<unknown>;
+  onWatch(id: string): Promise<unknown>;
+  onTakeover(id: string): Promise<unknown>;
+  onHandback(id: string): Promise<unknown>;
+  onStop(id: string): Promise<unknown>;
   onCaptureFrame?(id: string): Promise<WorkspaceFrame | null>;
   onSendInput?(id: string, event: WorkspaceInputEvent): Promise<void>;
   onError?(message: string): void;
@@ -98,7 +98,7 @@ export function renderWorkspacesPanel(
       el("p", "muted", [ws.backend, ws.display, ws.waylandDisplay].filter(Boolean).join(" · ")),
     );
 
-    const runWsAction = (btn: HTMLButtonElement, fn: () => Promise<void>): void => {
+    const runWsAction = (btn: HTMLButtonElement, fn: () => Promise<unknown>): void => {
       btn.disabled = true;
       void Promise.resolve(fn())
         .catch((err: unknown) => {

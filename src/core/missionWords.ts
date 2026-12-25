@@ -8,6 +8,22 @@ const DISK_FULL = /no space left|disk (?:is )?full|not enough (?:disk )?space|EN
 const NOT_ALLOWED = /permission denied|EACCES|EPERM|operation not permitted/i;
 const NOT_FOUND = /no such file or directory|command not found|cannot find|not recognized as/i;
 
+/** What came of the buttons of a task, for the status line: here and in the background service. */
+export const TASK_ACTION_WORDS = {
+  approve: { done: "Allowed once.", not: "This question was answered already." },
+  pause: { done: "Paused. What is done so far stays.", not: "She is not working on this, so there is nothing to pause." },
+  resume: { done: "She goes on.", not: "This task does not stand still, so nothing was changed." },
+  rollback: {
+    done: "She went back and waits. Nothing runs until you press Go on.",
+    not: "There is nothing to go back to.",
+  },
+} as const;
+export const TASKS_AWAY = "Her tasks can't be reached right now. Try again in a moment.";
+export const NO_QUESTION_NOW = "This task asks nothing right now.";
+
+/** What `MissionBoard.rollback` notes on a task that he took back to the start of a step. */
+const WENT_BACK = /^Rolled back to step (\d+) checkpoint\.$/;
+
 /**
  * Why a task stands still, in one sentence, and what to do about it. Null while it runs, waits
  * for an answer or is over. The program's own words are not in it: they stay with the step.
@@ -29,6 +45,16 @@ export function taskStop(
         button: "Go on",
       };
     }
+    const backAt = WENT_BACK.exec(mission.note ?? "")?.[1];
+    if (backAt !== undefined) {
+      return {
+        kind: "paused",
+        name: "Paused",
+        sentence: `She is back at the start of step ${backAt} and waits.`,
+        suggestion: "Go on does this step again. What it changed before stays as it is.",
+        button: "Go on",
+      };
+    }
     const saving = /could not be saved|saving mission state failed/i.test(mission.note ?? "");
     return {
       kind: saving ? "trouble" : "paused",
@@ -39,10 +65,13 @@ export function taskStop(
     };
   }
   if (step.state === "interrupted") {
+    const note = mission.note ?? "";
+    const paused = note.startsWith("Paused");
+    const who = note.startsWith("She was closed") ? "Astra Navi was closed" : "She was stopped";
     return {
-      kind: "trouble",
-      name: "Interrupted",
-      sentence: "Astra Navi was closed in the middle of this step, so how far it got is not known.",
+      kind: paused ? "paused" : "trouble",
+      name: paused ? "Paused" : "Interrupted",
+      sentence: `${who} in the middle of this step, so how far it got is not known.`,
       suggestion: "Look at what is there first. Try again does the step once more.",
       button: "Try again",
     };

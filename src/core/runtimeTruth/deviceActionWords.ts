@@ -50,14 +50,19 @@ function switched(kind: CompletionClaimKind, label: string, object: string): Dev
   };
 }
 
-const MEDIA = String.raw`(?:music|song|track|playback|audio|media)`;
+const MEDIA = String.raw`(?:(?:next|previous|last|current|first|second|other)\s+)?(?:music|song|track|playback|audio|media)`;
 const MEDIA_VERB = String.raw`(?:paused|resumed|un-?paused|skipped|stopped|played)`;
 const VOLUME = String.raw`(?:volume|audio(?:\s+volume)?|sound(?:\s+volume)?)`;
 const VOLUME_VERB = String.raw`(?:set\s+to\s+\d+|adjusted|changed|raised|lowered|turned\s+(?:up|down|off)|muted|un-?muted)`;
-const REMINDER = String.raw`(?:reminders?|alarms?|timers?)`;
+/** "The reminder text", "the reminder feature": something else that is named after it. */
+const REMINDER = String.raw`(?:reminders?|alarms?|timers?)(?!\s+(?:texts?|files?|code|features?|functions?|modules?|components?|sections?|pages?|templates?|tests?|class|script)\b)`;
 const MOVED = String.raw`(?:moved|rescheduled|postponed|snoozed|pushed\s+back)`;
+/** "The dentist", "3 pm": what stands before the word reminder, and never "the note about the reminder". */
+const WHICH_ONE = String.raw`(?:(?!(?:about|with|for|from|of|in|on|to|and|or|that)\b)[\w:'-]+\s+){0,3}?`;
 const CANCELLED = String.raw`(?:cancell?ed|deleted|removed|cleared|dismissed)`;
 const SWITCHED_OFF = String.raw`(?:(?:turned|switched)(?:-|\s+)off|disabled)`;
+const ONE_MISSION = String.raw`(?:an?\s+|${DETERMINER})(?:(?!\w+ing\b)[\w-]+\s+){0,2}?missions?`;
+const MISSION_ENDED = String.raw`(?:stopped|cancell?ed|ended|aborted|halted|paused)`;
 
 /** "It", "both", "all of them": what a short answer calls the thing he just named. */
 const IT = String.raw`(?:(?:both|all)\s+of\s+(?:them|it|those|these)|it|that|this|them|these|those|both|everything)`;
@@ -98,7 +103,7 @@ export const DEVICE_ACTION_WORDS: readonly DeviceActionWords[] = [
   {
     kind: "media_control",
     label: "media playback control",
-    did: String.raw`${MEDIA_VERB}\s+(?:to\s+)?${DETERMINER}(?:(?:next|previous|last|current)\s+)?${MEDIA}\b`,
+    did: String.raw`${MEDIA_VERB}\s+(?:to\s+)?${DETERMINER}${MEDIA}\b`,
     was: String.raw`\b(?:music|song|track|playback|media)${PASSIVE_EVENT_AUX}(?:paused|resumed|un-?paused|skipped|stopped)\b${NOT_BY_OTHERS}`,
     state: String.raw`\b(?:music|song|track|playback|media)${IS}(?:paused|un-?paused|skipped|stopped)\b`,
   },
@@ -113,7 +118,7 @@ export const DEVICE_ACTION_WORDS: readonly DeviceActionWords[] = [
   {
     kind: "reminder_cancel",
     label: "reminder cancel",
-    did: String.raw`(?:(?:${CANCELLED}|${SWITCHED_OFF})\s+${DETERMINER}(?:[\w-]+\s+)?${REMINDER}|(?:turned|switched)\s+${DETERMINER}(?:[\w-]+\s+)?${REMINDER}\s+off)\b`,
+    did: String.raw`(?:(?:${CANCELLED}|${SWITCHED_OFF})\s+${DETERMINER}${WHICH_ONE}${REMINDER}|(?:turned|switched)\s+${DETERMINER}${WHICH_ONE}${REMINDER}\s+off)\b`,
     // A reminder is only ever cancelled by someone cancelling it, so here "is cancelled" is an event.
     was: String.raw`\b${REMINDER}(?:(?:${PASSIVE_EVENT_AUX}|${IS}(?:already\s+)?)${CANCELLED}|${PASSIVE_EVENT_AUX}${SWITCHED_OFF})\b${NOT_BY_OTHERS}`,
     state: String.raw`\b${REMINDER}${IS}gone\b`,
@@ -122,9 +127,24 @@ export const DEVICE_ACTION_WORDS: readonly DeviceActionWords[] = [
     kind: "reminder_create",
     label: "reminder change",
     backedBy: ["calendar_write"],
-    did: String.raw`(?:${MOVED}\s+${DETERMINER}(?:[\w-]+\s+)?${REMINDER}\b|${PUSHED_BACK})`,
+    did: String.raw`(?:${MOVED}\s+${DETERMINER}${WHICH_ONE}${REMINDER}\b|${PUSHED_BACK})`,
     was: String.raw`\b${REMINDER}(?:${PASSIVE_EVENT_AUX}|${IS}(?:already\s+)?)${MOVED}\b${NOT_BY_OTHERS}`,
     state: String.raw`\b${REMINDER}${IS}now\s+(?:set\s+)?(?:for|at)\b`,
+  },
+  {
+    kind: "service_stop",
+    label: "mission stop",
+    did: String.raw`${MISSION_ENDED}\s+${ONE_MISSION}\b`,
+    // An answer may tell of one that ended long ago; that is no claim about this turn.
+    was: String.raw`\bmission(?!\s+\w+\s+already\b)${PASSIVE_EVENT_AUX}${MISSION_ENDED}\b(?!\s+(?:earlier|before|yesterday|last)\b)${NOT_BY_OTHERS}`,
+    state: String.raw`\bmission${IS}${MISSION_ENDED}\b`,
+  },
+  {
+    kind: "service_start",
+    label: "mission start",
+    did: String.raw`(?:started|launched|resumed|restarted)\s+${ONE_MISSION}\b`,
+    was: String.raw`\bmission${PASSIVE_EVENT_AUX}resumed\b${NOT_BY_OTHERS}`,
+    state: String.raw`\bmission${IS}(?:running|resumed)\b`,
   },
 ];
 
@@ -147,11 +167,14 @@ export const DEVICE_NEWS_RE = new RegExp(
 /** "I", "we", "Astra" and "AI-chan" with the words that may stand before the verb. */
 export const SHE_DID_LEAD = String.raw`\b(?:i(?:'ve|\s+have)?|we(?:'ve|\s+have)?|astra(?:\s+navi)?(?:'s|\s+has)?|ai-?chan(?:'s|\s+has)?)\s+(?:(?:just|already|now|also|successfully|officially|gone\s+ahead\s+and)\s+)*`;
 
+/** Stops at each line end, so that a row of empty lines is read once and not once for each line. */
+const SENTENCE_START = String.raw`(?:^|[.!?;\n])[^\S\n]*`;
+
 /**
  * A sentence that opens with the verb ("Done, paused the music."). "Set the volume to 40%" alone
  * reads the same as advice, so `set` counts only after "Done".
  */
-const SENTENCE_LEAD = String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|okay|ok|sure|all\s+set|all\s+done|finished|completed)\s*[-—–:,.!]\s*|(?!set\b))(?:(?:just|already|now|successfully)\s+)*`;
+const SENTENCE_LEAD = String.raw`${SENTENCE_START}(?:(?:done|okay|ok|sure|all\s+set|all\s+done|finished|completed)\s*[-—–:,.!]\s*|(?!set\b))(?:(?:just|already|now|successfully)\s+)*`;
 
 /** "Deleted reminders cannot be restored": there the verb describes the thing and claims nothing. */
 const NOT_A_DESCRIPTION = String.raw`(?!\s+(?:is|are|was|were|can|can't|cannot|could|will|won't|would|do|does|don't|doesn't|stay|stays|remain|remains)\b)`;
@@ -176,7 +199,7 @@ const SHE_DID_OTHER = String.raw`(?:${SWITCHED}\s+(?:the|your|my|our|that|this|a
 const DID_IT = String.raw`(?:(?:cancell?ed|dismissed|snoozed|skipped|paused|resumed|un-?paused|muted|un-?muted|enabled|disabled|toggled|raised|lowered|adjusted|(?:turned|switched)\s+(?:on|off|up|down))\s+${IT}|(?:turned|switched)\s+${IT}\s+(?:back\s+)?(?:on|off|up|down)|(?:un-?)?muted\s+you|skipped\s+(?:ahead|forward|back|to\s+the\s+(?:next|previous|last)\s+(?:one|song|track)))(?=\s*(?:[.!,;:—–]|-\s|$)|\s+(?:for\s+(?:you|captain|now|today|tonight)|now|already|again|too|right\s+away|as\s+(?:you\s+)?(?:asked|requested)|like\s+you\s+asked|(?:back\s+)?(?:to|by)\s+\d+)\b)`;
 
 /** A word or two as the whole sentence ("Muted."), the shortest way to say that a control was used. */
-const ONE_WORD = String.raw`(?:^|[.!?\n]\s*)(?:(?:done|okay|ok|sure)\s*[-—–:,.!]\s*)?(?:paused|resumed|un-?paused|skipped|muted|un-?muted|cancell?ed|dismissed|turned\s+(?:on|off)|switched\s+(?:on|off))\s*[.!]`;
+const ONE_WORD = String.raw`${SENTENCE_START}(?:(?:done|okay|ok|sure)\s*[-—–:,.!]\s*)?(?:paused|resumed|un-?paused|skipped|muted|un-?muted|cancell?ed|dismissed|turned\s+(?:on|off)|switched\s+(?:on|off))\s*[.!]`;
 
 /**
  * True for "Okay, I cancelled it." and "Muted.": she did the thing they were talking about. Which

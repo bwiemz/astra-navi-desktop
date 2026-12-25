@@ -1,8 +1,8 @@
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import {
   describeFasterReplies,
@@ -11,11 +11,14 @@ import {
   serverKnowsDraft,
   type FasterRepliesFacts,
 } from "../src/core/fasterReplies.ts";
-import { probeLlamaServerCapabilities } from "../src/core/llamaServerBackend.ts";
-import type { ManagedLlamaServerBackend } from "../src/core/llamaServerBackend.ts";
+import {
+  ManagedLlamaServerBackend,
+  probeLlamaServerCapabilities,
+  type ManagedLlamaServerConfig,
+} from "../src/core/llamaServerBackend.ts";
 import type { downloadModelResumable, ResumableDownloadOptions } from "../src/core/modelBundle.ts";
 import { BRAIN_MODELS, PINNED_SPECULATIVE_DRAFT_ASSETS } from "../src/core/models.ts";
-import { verifiedMarkerPath } from "../src/core/pinnedDigest.ts";
+import { recordPinVerified, verifiedMarkerPath } from "../src/core/pinnedDigest.ts";
 import {
   createFasterReplies,
   type FasterRepliesController,
@@ -62,9 +65,11 @@ const FACTS: FasterRepliesFacts = {
   neededVramGb: 12,
   fitsCard: true,
   totalVramBytes: 16 * GIB,
+  folderAllowed: true,
   serverKnowsDraft: true,
   choice: "auto",
   running: null,
+  unused: null,
   download: null,
   handsOff: false,
   offline: false,
@@ -93,6 +98,11 @@ describe("what Settings says about it", () => {
       [{ draft: null }, /no helper model for this brain/],
       [{ serverKnowsDraft: false }, /too old/],
       [{ choice: "off" }, /settings file/],
+      [{ folderAllowed: false }, /a folder that is a link/],
+      [{ folderAllowed: false, draftOnDisk: true }, /a folder that is a link/],
+      [{ unused: "damaged", draftOnDisk: true }, /damaged.*Remove it, then download it again/],
+      [{ unused: "no-help", draftOnDisk: true }, /too few of the words.*app is restarted/],
+      [{ unused: "no-help" }, /too few of the words/],
       [{ fitsCard: false, totalVramBytes: 8 * GIB }, /at least 12 GB.*This one has 8 GB/],
       [{ fitsCard: false, totalVramBytes: null }, /none was found/],
     ];
@@ -121,6 +131,15 @@ describe("what Settings says about it", () => {
       detail: expect.stringMatching(/not in use/) as string,
     });
     expect(say(here).detail).toMatch(/next time her brain starts/);
+    const without = { ...here, running: { specType: "none", draftPath: null } };
+    expect(say({ ...without, unused: "no-room" }).detail).toMatch(/too little free memory/);
+    expect(say({ ...here, unused: "no-room" }).detail).toMatch(/too little free memory/);
+    expect(say({ ...without, unused: "processor" }).detail).toMatch(/without the graphics card/);
+    // Why the server left it out is over once it is put away.
+    expect(say({ ...here, unused: "processor" }).detail).toBe(say(here).detail);
+    for (const facts of [here, without]) {
+      expect(say(facts).detail).not.toMatch(/memory|graphics card|damaged/);
+    }
     // A brain that writes ahead by itself needs none.
     expect(say({ draft: null, running: { specType: "draft-mtp", draftPath: null } }).state).toBe("on");
   });
@@ -185,6 +204,8 @@ describe("the helper that belongs to a brain", () => {
       });
     const lists = "--host H\n--spec-type none|draft-mtp|draft-dflash\n-md, --model-draft F\n";
     expect(serverKnowsDraft(DRAFT, await caps(lists))).toBe(true);
+    // The launcher needs a flag to name the helper's file with, too.
+    expect(serverKnowsDraft(DRAFT, await caps("--host H\n--spec-type draft-dflash\n"))).toBe(false);
     expect(serverKnowsDraft(DRAFT, await caps("--host H\n--spec-type none|draft-mtp\n"))).toBe(false);
     expect(serverKnowsDraft(DRAFT, await caps("broken"))).toBe(false);
     expect(serverKnowsDraft(DRAFT, null)).toBe(false);
@@ -258,7 +279,7 @@ async function setUp(
   const server = { stopped: 0, running: false, turns: 0 };
   const caps = await probeLlamaServerCapabilities("/bin/with-dflash", {
     execFileImpl: () =>
-      Promise.resolve({ stdout: "--host H\n--spec-type draft-dflash\n", stderr: "" }),
+      Promise.resolve({ stdout: "--host H\n--spec-type draft-dflash\n-md F\n", stderr: "" }),
   });
   const download: typeof downloadModelResumable = async (request) => {
     downloads.push(request);
@@ -305,7 +326,10 @@ async function setUp(
   cleanups.push(() => faster.dispose());
   const end = async (error?: Error): Promise<void> => {
     finish?.(error);
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    const until = Date.now() + 10_000;
+    while ((await faster.status()).state === "downloading" && Date.now() < until) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
   };
   return { faster, config, draftPath, dir, downloads, end, server, state };
 }
@@ -358,7 +382,7 @@ describe("the download, after a yes", () => {
     await faster.allow(DRAFT.id);
     await config.update({ handsOff: true });
     downloads[0]?.onProgress?.({ received: 1, total: DRAFT.sizeBytes });
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    await vi.waitFor(async () => expect((await faster.status()).state).toBe("failed"), 10_000);
     expect(await faster.status()).toMatchObject({
       state: "failed",
       detail: expect.stringMatching(/Hands-Off was switched on/) as string,
@@ -497,6 +521,157 @@ describe("removing it", () => {
     await faster.brainRemoved(added("Qwen3.5-9B-Q6_K.gguf"));
     expect(here()).toEqual([false, false]);
   });
+});
+
+describe("a brains folder that is a link to another disk", () => {
+  it("is offered no helper, because the launcher runs none from there", async () => {
+    const { faster, dir, downloads, draftPath } = await setUp();
+    const elsewhere = await tempDir();
+    await writeFile(join(elsewhere, BRAIN_MODELS.standard.fileName), "brain");
+    await rm(dir, { recursive: true });
+    await symlink(elsewhere, dir, process.platform === "win32" ? "junction" : "dir");
+    expect(await faster.status()).toMatchObject({ state: "off", id: DRAFT.id, onDisk: false });
+    await expect(faster.allow(DRAFT.id)).rejects.toThrow(/a folder that is a link/);
+    expect(downloads).toEqual([]);
+    // One that is there already can be removed all the same.
+    await sized(draftPath, DRAFT.sizeBytes);
+    expect(await faster.status()).toMatchObject({ state: "off", onDisk: true });
+    expect(await faster.remove(DRAFT.id)).toMatchObject({ onDisk: false });
+  });
+});
+
+// Windows starts no `#!` script without a shell, and the launcher uses none.
+describe.skipIf(process.platform === "win32")("why her server left it out", () => {
+  const HELP = [
+    "--host H",
+    "--port P",
+    "-np, --parallel N",
+    "--kv-unified",
+    "-md, --spec-draft-model F",
+    "--spec-draft-n-max N",
+    "--spec-draft-n-ubatch N",
+    "--spec-type [none,draft-dflash]",
+  ].join("\n");
+
+  /** The real launcher with a stand-in server, whose answers say how many drafted words it kept. */
+  async function launched(
+    options: {
+      kept?: number;
+      freeGib?: number;
+      contextSize?: number;
+      whole?: boolean;
+      gpuBusy?: () => boolean;
+    } = {},
+  ): Promise<{ faster: FasterRepliesController; server: ManagedLlamaServerBackend; draftPath: string }> {
+    let server: ManagedLlamaServerBackend | null = null;
+    const { dir, draftPath, faster } = await setUp({
+      vramGib: 32,
+      deps: { getServer: () => server },
+    });
+    const bin = join(dir, "llama-server");
+    await writeFile(
+      bin,
+      [
+        `#!${process.execPath}`,
+        `import { createServer } from "node:http";`,
+        `const args = process.argv.slice(2);`,
+        `if (args.includes("--help")) { console.log(${JSON.stringify(HELP)}); process.exit(0); }`,
+        `const timings = { prompt_n: 10, predicted_n: 10, draft_n: 100, draft_n_accepted: ${options.kept ?? 60} };`,
+        `createServer((req, res) => {`,
+        `  if (req.url === "/health") return res.end(JSON.stringify({ status: "ok" }));`,
+        `  req.resume();`,
+        `  req.on("end", () => {`,
+        `    res.writeHead(200, { "content-type": "text/event-stream" });`,
+        `    const say = (part) => res.write("data: " + JSON.stringify(part) + "\\n\\n");`,
+        `    say({ choices: [{ delta: { role: "assistant", content: "hi there" } }] });`,
+        `    say({ choices: [{ delta: {}, finish_reason: "stop" }], timings });`,
+        `    res.end("data: [DONE]\\n\\n");`,
+        `  });`,
+        `}).listen(Number(args[args.indexOf("--port") + 1]), "127.0.0.1");`,
+        `process.on("SIGTERM", () => process.exit(0));`,
+      ].join("\n"),
+    );
+    await chmod(bin, 0o755);
+    await sized(draftPath, DRAFT.sizeBytes);
+    if (options.whole !== false) await recordPinVerified(draftPath, { sha256: DRAFT.sha256 });
+    const config: ManagedLlamaServerConfig = {
+      enabled: true,
+      modelPath: join(dir, BRAIN_MODELS.standard.fileName),
+      binaryPath: bin,
+      contextSize: options.contextSize ?? 16_384,
+      modelsDir: dir,
+      speculativeMode: "auto",
+      totalVramBytes: 32 * GIB,
+      freeVramBytes: (options.freeGib ?? 30) * GIB,
+    };
+    const backend = new ManagedLlamaServerBackend({
+      config: () => config,
+      hostRamBytes: 64 * GIB,
+      idleUnloadMs: 0,
+      ...(options.gpuBusy ? { gpuBusy: options.gpuBusy } : {}),
+    });
+    server = backend;
+    cleanups.push(() => backend.dispose());
+    return { faster, server: backend, draftPath };
+  }
+
+  it("says that it helped too little, for as long as it stays off for that", async () => {
+    const { faster, server } = await launched({ kept: 2 });
+    const session = server.createSession({
+      taskId: "t",
+      modelId: "Qwen3.5-9B-Q4_K_M",
+      systemPrompt: "You are Astra.",
+    });
+    await session.prompt("one", { budgets: { thoughtTokens: 0 } });
+    expect((await faster.status()).state).toBe("on");
+    for (const text of ["two", "three", "four"]) {
+      await session.prompt(text, { budgets: { thoughtTokens: 0 } });
+    }
+    const putAside = { state: "off", detail: expect.stringMatching(/too few of the words/) as string };
+    expect(await faster.status()).toMatchObject(putAside);
+    await server.stop();
+    expect(await faster.status()).toMatchObject(putAside);
+    await server.ensureStarted();
+    expect(server.status().activeDraftModelPath).toBeNull();
+    expect(await faster.status()).toMatchObject(putAside);
+    // Removed, it is not offered again in the same run: it would not be used.
+    expect(await faster.remove(DRAFT.id)).toMatchObject({ ...putAside, onDisk: false });
+  }, 60_000);
+
+  it("says that its file is damaged, until there is another file", async () => {
+    const { faster, server, draftPath } = await launched({ whole: false });
+    await server.ensureStarted();
+    expect(server.status().lastError).toMatch(/SHA-256 mismatch/);
+    expect(await faster.status()).toMatchObject({
+      state: "off",
+      onDisk: true,
+      detail: expect.stringMatching(/damaged/) as string,
+    });
+    expect(await faster.remove(DRAFT.id)).toMatchObject({ state: "offered" });
+    await sized(draftPath, DRAFT.sizeBytes);
+    expect(await faster.status()).toMatchObject({
+      state: "ready",
+      detail: expect.stringMatching(/started without it/) as string,
+    });
+  }, 60_000);
+
+  it("says that the card had too little room, or that a game has it", async () => {
+    // Too little for the helper itself, and enough for it but not for all of them together.
+    for (const card of [{ freeGib: 3 }, { freeGib: 5, contextSize: 131_072 }]) {
+      const tight = await launched(card);
+      await tight.server.ensureStarted();
+      expect(await tight.faster.status()).toMatchObject({
+        state: "ready",
+        detail: expect.stringMatching(/too little free memory/) as string,
+      });
+    }
+    const playing = await launched({ gpuBusy: () => true });
+    await playing.server.ensureStarted();
+    expect(await playing.faster.status()).toMatchObject({
+      state: "ready",
+      detail: expect.stringMatching(/without the graphics card/) as string,
+    });
+  }, 60_000);
 });
 
 describe("in the daemon", () => {
