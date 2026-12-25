@@ -739,6 +739,146 @@ export const MIND_TACTICAL_SYSTEM_NODES: readonly PanelNode[] = [
           "class": "what"
         },
         [
+          "Appearance"
+        ]
+      ],
+      " ",
+      [
+        "select",
+        {
+          "id": "appearance"
+        },
+        [
+          [
+            "option",
+            {
+              "value": "system"
+            },
+            [
+              "Match my computer"
+            ]
+          ],
+          " ",
+          [
+            "option",
+            {
+              "value": "dark"
+            },
+            [
+              "Dark"
+            ]
+          ],
+          " ",
+          [
+            "option",
+            {
+              "value": "light"
+            },
+            [
+              "Light"
+            ]
+          ]
+        ]
+      ],
+      " ",
+      [
+        "span",
+        {
+          "class": "why"
+        },
+        [
+          "Dark or light, for every window of hers."
+        ]
+      ]
+    ]
+  ],
+  [
+    "label",
+    {
+      "class": "row"
+    },
+    [
+      [
+        "span",
+        {
+          "class": "what"
+        },
+        [
+          "Text size"
+        ]
+      ],
+      " ",
+      [
+        "select",
+        {
+          "id": "textSize"
+        },
+        [
+          [
+            "option",
+            {
+              "value": "100"
+            },
+            [
+              "100 %"
+            ]
+          ],
+          " ",
+          [
+            "option",
+            {
+              "value": "115"
+            },
+            [
+              "115 %"
+            ]
+          ],
+          " ",
+          [
+            "option",
+            {
+              "value": "130"
+            },
+            [
+              "130 %"
+            ]
+          ],
+          " ",
+          [
+            "option",
+            {
+              "value": "150"
+            },
+            [
+              "150 %"
+            ]
+          ]
+        ]
+      ],
+      " ",
+      [
+        "span",
+        {
+          "class": "why"
+        },
+        [
+          "Makes the words in every window of hers larger."
+        ]
+      ]
+    ]
+  ],
+  [
+    "label",
+    {
+      "class": "row"
+    },
+    [
+      [
+        "span",
+        {
+          "class": "what"
+        },
+        [
           "Window style"
         ]
       ],

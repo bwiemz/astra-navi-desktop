@@ -434,6 +434,8 @@ export function buildSettingsViewSnapshot(
     canAskPassword: state.canAskPassword,
     onboardingComplete: config.value.onboardingComplete,
     advancedSettings: config.value.advancedSettings,
+    appearance: config.value.appearance,
+    textSize: config.value.textSize,
     windowMode: config.value.windowMode,
     lowPowerStage: config.value.lowPowerStage,
     stageFullFrameRate: config.value.stageFullFrameRate,

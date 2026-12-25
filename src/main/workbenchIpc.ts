@@ -39,6 +39,7 @@ import type { RoomTwinController } from "../daemon/handlers/roomTwinHandlers.ts"
 import type { RoboticsSafetyController } from "../daemon/handlers/roboticsSafetyHandlers.ts";
 import type { VisionVpiController } from "../daemon/handlers/visionVpiHandlers.ts";
 import type { WhiteBoxProbeController } from "../daemon/handlers/whiteBoxProbeHandlers.ts";
+import { DEFAULT_PAGE_LOOK, pageGroundColour } from "../shared/appearance.ts";
 import { WORKBENCH_TABS, type WorkbenchTab } from "../shared/workbench.ts";
 import { createA2aFleetIpc } from "./a2aFleetIpc.ts";
 import { createComputerUseIpc } from "./computerUseIpc.ts";
@@ -57,6 +58,7 @@ import { createSel4EdgeIpc } from "./sel4EdgeIpc.ts";
 import { createOmniShadowIpc } from "./omniShadowIpc.ts";
 import { createRoomTwinIpc } from "./roomTwinIpc.ts";
 import { createRoboticsSafetyIpc } from "./roboticsSafetyIpc.ts";
+import type { PageLookController } from "./pageLook.ts";
 import { createVisionVpiIpc } from "./visionVpiIpc.ts";
 import { createWhiteBoxProbeIpc } from "./whiteBoxProbeIpc.ts";
 import { createWave2Ipc } from "./wave2Ipc.ts";
@@ -129,6 +131,8 @@ export interface WorkbenchDeps {
   codeFixCall?: MissionControlDeps["codeFixCall"];
   /** True while her daemon runs inside the app: the card offers Restart now only then. */
   daemonEmbedded?(): boolean;
+  /** Appearance and text size of the app's pages. */
+  pageLook?: PageLookController;
   /** Quits the app cleanly and starts it again (the card's Restart now, once her code built). */
   relaunchApp?(): void;
 }
@@ -357,7 +361,7 @@ export function createWorkbenchController(deps: WorkbenchDeps): WorkbenchControl
       minHeight: 560,
       show: false,
       autoHideMenuBar: true,
-      backgroundColor: "#0f172a",
+      backgroundColor: deps.pageLook?.ground() ?? pageGroundColour(DEFAULT_PAGE_LOOK, true),
       title: "Astra Navi — Workbench",
       webPreferences: buildHardenedWebPreferences({
         preload: join(import.meta.dirname, "../preload/workbench.cjs"),

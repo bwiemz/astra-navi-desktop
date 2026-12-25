@@ -50,6 +50,7 @@ import { createOffWindowsAgentPlatformStatus } from "../../shared/windowsAgentPl
 import type { HearingTimeline } from "../hearingTimeline.ts";
 import type { LinuxDesktopEnvironment } from "../kwin.ts";
 import { readRepairList } from "../missionControlIpc.ts";
+import type { PageLookController } from "../pageLook.ts";
 import { resolveUnifiedDesktopKeyring } from "../safeStorageKeyring.ts";
 import {
   forwardSelfRepair,
@@ -102,6 +103,7 @@ export interface SettingsControllerDepsContext {
   showSelfCheck: () => Promise<void>;
   runSelfCheck: SettingsIpcDeps["runSelfCheck"];
   applyHotkeys: () => { failed: string[] };
+  pageLook: PageLookController;
   applyStageOptions: (options?: { preserveFocus?: boolean }) => void;
   readStageEmbodimentConfig: () => StageEmbodimentConfig;
   getStageNeuralAnimationStatus: () => StageNeuralAnimationTelemetry;
@@ -282,6 +284,7 @@ export function buildSettingsControllerDeps(
       ctx.rebuildTrayMenu();
     },
     applyHotkeys: ctx.applyHotkeys,
+    pageLook: ctx.pageLook,
     applyStageOptions: ctx.applyStageOptions,
     getStageEmbodimentConfig: () => ctx.readStageEmbodimentConfig(),
     getNeuralAnimationStatus: () => ctx.getStageNeuralAnimationStatus(),

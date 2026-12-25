@@ -29,6 +29,7 @@ import type { HearingTimeline } from "../hearingTimeline.ts";
 import type { LinuxDesktopEnvironment } from "../kwin.ts";
 import type { LinuxInputRegionController } from "../linuxInputRegion.ts";
 import type { createModelFiles } from "../modelFiles.ts";
+import type { PageLookController } from "../pageLook.ts";
 import type { createSettingsController } from "../settingsIpc.ts";
 import type { UpdateInhibitorKind } from "../signedUpdater.ts";
 import type { buildSettingsControllerDeps } from "../bootstrap/settingsControllerDeps.ts";
@@ -148,6 +149,7 @@ export interface MainSettingsDepsArgsContext {
   showSelfCheck: () => Promise<void>;
   runSelfCheck: Parameters<typeof buildSettingsControllerDeps>[0]["runSelfCheck"];
   applyHotkeys: () => { failed: string[] };
+  pageLook: PageLookController;
   applyStageOptions: (options?: { preserveFocus?: boolean }) => void;
   showWindow: (focusInput: boolean) => void;
   importModel: MainModelFiles["importModel"];

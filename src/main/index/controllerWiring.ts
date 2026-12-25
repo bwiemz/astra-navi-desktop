@@ -68,6 +68,7 @@ export function buildSettingsDepsArgs(
     showSelfCheck: ctx.showSelfCheck,
     runSelfCheck: ctx.runSelfCheck,
     applyHotkeys: ctx.applyHotkeys,
+    pageLook: ctx.pageLook,
     applyStageOptions: ctx.applyStageOptions,
     readStageEmbodimentConfig: ctx.stageSubsystems.readStageEmbodimentConfig,
     getStageNeuralAnimationStatus: ctx.stageSubsystems.getStageNeuralAnimationStatus,

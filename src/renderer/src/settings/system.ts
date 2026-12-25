@@ -186,6 +186,8 @@ export function showSystem(view: SettingsView): void {
 
   renderEncryptionState(view);
 
+  element<HTMLSelectElement>("appearance").value = view.appearance;
+  element<HTMLSelectElement>("textSize").value = String(view.textSize);
   element<HTMLSelectElement>("windowMode").value = view.windowMode;
 
   const ptt = element<HTMLInputElement>("hotkey-ptt");
@@ -262,6 +264,19 @@ export function wireSystem(
       .finally(() => {
         dismissMixedBtn.disabled = false;
       });
+  });
+
+  element<HTMLSelectElement>("appearance").addEventListener("change", (event) => {
+    void savePatch({
+      appearance: (event.currentTarget as HTMLSelectElement).value as SettingsView["appearance"],
+    });
+  });
+  element<HTMLSelectElement>("textSize").addEventListener("change", (event) => {
+    void savePatch({
+      textSize: Number(
+        (event.currentTarget as HTMLSelectElement).value,
+      ) as SettingsView["textSize"],
+    });
   });
 
   element<HTMLSelectElement>("windowMode").addEventListener("change", (event) => {
