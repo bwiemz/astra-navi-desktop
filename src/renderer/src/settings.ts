@@ -1,6 +1,7 @@
 import "./settings.css";
 import "./settings/mcpDirectoryPanel.css";
 import "./settings/phase3Panels.css";
+import { FAILURE_WORDS } from "../../shared/plainWords.ts";
 import type { SettingsPatch, SettingsView } from "../../shared/settings.ts";
 import { restoreBackup } from "./settings/backup.ts";
 import { nameControls } from "./settings/controlNames.ts";
@@ -71,6 +72,29 @@ const PAGES: Readonly<Record<ControlCenterTabId, BuildPage>> = {
 
 let latest: SettingsView | null = null;
 const opened = new Map<ControlCenterTabId, (view: SettingsView) => void>();
+/** Opened, or tried: what is wired once must not be wired twice. */
+const tried = new Set<ControlCenterTabId>();
+/** The pages that could not be built or drawn, and why: a fault stays on its own page. */
+const faults = new Map<ControlCenterTabId, unknown>();
+let inSight: readonly ControlCenterTabId[] = [];
+
+function attempt(id: ControlCenterTabId, work: () => void): void {
+  try {
+    work();
+    faults.delete(id);
+  } catch (error) {
+    console.error(error);
+    faults.set(id, error);
+  }
+}
+
+function showFaults(): void {
+  const fault = inSight.find((id) => faults.has(id));
+  element("page-problem").hidden = fault === undefined;
+  if (fault === undefined) return;
+  const why = ipcErrorText(faults.get(fault), FAILURE_WORDS.programming.sentence);
+  element("page-problem-why").textContent = why;
+}
 
 /** Puts the app's settings on every page that was opened. */
 function show(view: SettingsView): void {
@@ -80,7 +104,8 @@ function show(view: SettingsView): void {
   element("days").textContent = `Day ${view.daysTogether} together`;
   showNotices(view);
   showLiveStatus(view);
-  for (const showPage of opened.values()) showPage(view);
+  for (const [id, showPage] of opened) attempt(id, () => showPage(view));
+  showFaults();
   showOnboarding(view);
 }
 
@@ -96,10 +121,9 @@ function reload(): Promise<void> {
 
 /** Saves a change and redraws; `false` when it was refused (the reason is said). */
 async function save(patch: SettingsPatch): Promise<boolean> {
+  let fresh: SettingsView;
   try {
-    show(await bridge.save(patch));
-    stamp("Saved");
-    return true;
+    fresh = await bridge.save(patch);
   } catch (error) {
     // The page goes back to what is really set. Trying the same again helps only when the
     // computer was the reason, not when the setting was refused.
@@ -112,6 +136,9 @@ async function save(patch: SettingsPatch): Promise<boolean> {
       .catch(() => undefined);
     return false;
   }
+  show(fresh);
+  stamp("Saved");
+  return true;
 }
 
 const page: PageContext = {
@@ -127,16 +154,26 @@ const page: PageContext = {
 };
 
 function openPages(tabs: readonly ControlCenterTabId[]): void {
+  inSight = tabs;
   for (const id of tabs) {
-    if (opened.has(id)) continue;
-    const sections = (tabSpec(id)?.sections ?? []).map((section) => element(section));
-    for (const section of sections) mountSlotsIn(section);
-    const showPage = PAGES[id](page);
-    for (const section of sections) nameControls(section);
-    opened.set(id, showPage);
-    if (latest) showPage(latest);
+    if (tried.has(id)) continue;
+    tried.add(id);
+    attempt(id, () => {
+      const sections = (tabSpec(id)?.sections ?? []).map((section) => element(section));
+      for (const section of sections) mountSlotsIn(section);
+      const showPage = PAGES[id](page);
+      for (const section of sections) nameControls(section);
+      opened.set(id, showPage);
+      if (latest) showPage(latest);
+    });
   }
+  showFaults();
 }
+
+// Everything from the start: also what a page left half built.
+element<HTMLButtonElement>("page-problem-again").addEventListener("click", () =>
+  window.location.reload(),
+);
 
 const advanced = element<HTMLInputElement>("advancedSettings");
 
