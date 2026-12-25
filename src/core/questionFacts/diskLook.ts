@@ -28,8 +28,11 @@ export type SeenPick =
   /** `folders`: those of the names that go with everything in them, and how many files that is. */
   (
     | { kind: "names"; names: string[]; folders: ReadonlyMap<string, number | null> }
-    /** `shared`: the same file stands under another name as well, wherever that is. */
-    | { kind: "file"; shared: boolean }
+    /**
+     * `shared`: the same file stands under another name as well, wherever that is.
+     * `itself`: only this name changes, not what is in the file.
+     */
+    | { kind: "file"; shared: boolean; itself: boolean }
     | { kind: "folder"; files: number | null }
     | { kind: "missing" }
     /** Neither a file nor a folder: a device, a pipe, a socket. What goes in comes out elsewhere. */
@@ -124,10 +127,10 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
     return { asked: typed, real, place, linked };
   };
 
-  const lookAt = async (pick: Pick, deed: Deed): Promise<SeenPick> => {
+  const lookAt = async (pick: Pick, itself: boolean, deed: Deed): Promise<SeenPick> => {
     let typed = pick.path;
     let real =
-      deed.itself && pick.pattern === null
+      itself && pick.pattern === null
         ? join(await canonical(dirname(typed)), basename(typed))
         : await canonical(typed);
     const inside = deed.folders && deed.kind !== "write" && deed.kind !== "look";
@@ -155,7 +158,7 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
     }
     if (pick.into !== undefined && isFolder(info)) {
       typed = join(typed, pick.into);
-      real = deed.itself ? join(real, pick.into) : await canonical(join(real, pick.into));
+      real = itself ? join(real, pick.into) : await canonical(join(real, pick.into));
       info = mayLook(real) ? await entryAt(real) : null;
     }
     const at = whereIs(typed, real);
@@ -167,9 +170,15 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
       return folder;
     }
     // What is removed or replaced is only its name, whatever it is.
-    return info.isFile() || deed.itself
-      ? { kind: "file", shared: info.isFile() && info.nlink > 1, at }
+    return info.isFile() || itself
+      ? { kind: "file", shared: info.isFile() && info.nlink > 1, itself, at }
       : { kind: "other", at };
+  };
+
+  /** Whether a link is copied as a link: it then takes the place of what stands there. */
+  const holdsLink = async (from: readonly string[] = []): Promise<boolean> => {
+    for (const source of from) if (mayLook(source) && isLink(await entryAt(source))) return true;
+    return false;
   };
 
   const look = async (): Promise<void> => {
@@ -183,7 +192,8 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
           onOwnDisks = false;
           continue;
         }
-        const seen = await lookAt(pick, deed);
+        const itself = deed.itself === true || (await holdsLink(pick.from));
+        const seen = await lookAt(pick, itself, deed);
         picks.set(pick, seen);
         // A folder with too much in it to count is still where it is.
         const placed = seen.kind !== "unknown" || pick.pattern !== null;
@@ -191,7 +201,7 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
           onOwnDisks = false;
           continue;
         }
-        const on = deed.itself && pick.pattern === null ? dirname(seen.at.real) : seen.at.real;
+        const on = itself && pick.pattern === null ? dirname(seen.at.real) : seen.at.real;
         const known = disks.get(on) ?? isOnOwnDisk(on);
         disks.set(on, known);
         onOwnDisks = (await known) && onOwnDisks;

@@ -38,13 +38,13 @@ import type {
 import type { ResourceGovernor, VramBudgetTierId } from "./resourceGovernor.ts";
 import type { VerifiedToolReceipt } from "./runtimeTruth.ts";
 import { isReadOnlyCommand, runCommand, type CommandResult } from "./shell.ts";
-import { analyzeCommandSnapshotTargets } from "./shellSnapshotTargets.ts";
 import type { ObservedStep, ObservedTrajectory } from "./skillCompiler.ts";
 import type {
   DistillObservationResult,
   PostMissionSkillDistiller,
 } from "./skillEvolution.ts";
-import type { SnapshotUndoManager } from "./snapshotUndo.ts";
+import type { CapturePreChangeRequest, SnapshotUndoManager } from "./snapshotUndo.ts";
+import { planCommandCopies } from "./snapshotUndo/capturePlan.ts";
 import {
   buildMissionVerifiedToolReceipt,
   verifySurfaceActionClaimsSync,
@@ -391,34 +391,17 @@ function runCommandInWorktreeBubblewrap(
   });
 }
 
-function resolveSnapshotPaths(
+/** What is copied before a mission; the whole folder when it is not known what it changes. */
+async function resolveSnapshotPaths(
   command: string,
   cwd: string,
   explicitPaths?: readonly string[],
-): string[] {
-  const rawList: string[] = [];
-  if (explicitPaths && explicitPaths.length > 0) {
-    for (const p of explicitPaths) {
-      if (typeof p === "string" && p.trim()) {
-        rawList.push(isAbsolute(p) ? resolve(p) : resolve(cwd, p));
-      }
-    }
-  } else {
-    const analyzed = analyzeCommandSnapshotTargets(command);
-    if (analyzed.determinable && analyzed.candidates.length > 0) {
-      for (const candidate of analyzed.candidates) {
-        if (candidate.path.trim()) {
-          rawList.push(
-            isAbsolute(candidate.path) ? resolve(candidate.path) : resolve(cwd, candidate.path),
-          );
-        }
-      }
-    }
-  }
-  if (rawList.length === 0) {
-    rawList.push(resolve(cwd));
-  }
-  return [...new Set(rawList)];
+): Promise<Pick<CapturePreChangeRequest, "paths" | "leftOut" | "onlyFolder">> {
+  const named = (explicitPaths ?? []).filter((p) => typeof p === "string" && p.trim() !== "");
+  if (named.length > 0) return { paths: [...new Set(named.map((p) => resolve(cwd, p)))] };
+  const plan = await planCommandCopies(command, { workspace: resolve(cwd) }, null);
+  if ("unknown" in plan) return { paths: [resolve(cwd)], onlyFolder: true };
+  return plan.paths.length > 0 ? plan : { paths: [resolve(cwd)], leftOut: plan.leftOut };
 }
 
 /**
@@ -1081,11 +1064,10 @@ export class MissionControl {
       (mission.isolationMode !== "worktree" || startOptions.captureSnapshotWithWorktree === true);
 
     if (needSnapshot && this.options.snapshotUndo) {
-      const targetPaths = resolveSnapshotPaths(command, execCwd, startOptions.snapshotPaths);
       try {
         const rec = await this.options.snapshotUndo.capturePreChange({
           tool: "start_mission",
-          paths: targetPaths,
+          ...(await resolveSnapshotPaths(command, execCwd, startOptions.snapshotPaths)),
           workspace: this.options.workspaceDir ?? execCwd,
           reason: `Pre-shell snapshot for mission "${mission.title}"`,
         });

@@ -1,4 +1,3 @@
-import { lstat, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import { QUESTION_WORDS } from "../shared/plainWords.ts";
@@ -15,13 +14,12 @@ import { changesSomething, commandEffect, type PolicyContext } from "./permissio
 import { TOOLS_DEF as TOOLS } from "./permissions/toolsAndSets.ts";
 import {
   buildActionPreview,
-  canonical,
-  isBroadPath,
   isPrivatePath,
   isSensitivePath,
   type ActionPreview,
 } from "./riskRules.ts";
-import { analyzeCommandSnapshotTargets, cmdSegments } from "./shellSnapshotTargets.ts";
+import { cmdSegments } from "./shellSnapshotTargets.ts";
+import { planCommandCopies, planUndoCopies } from "./snapshotUndo/capturePlan.ts";
 import { hasUnseen, withoutUnseen } from "./unseen.ts";
 import {
   commandsIn,
@@ -145,7 +143,12 @@ export function commandFacts(
       "It writes where programs are kept, so another part of it may run something new.",
     );
   }
-  if (!onlyLooks) warnings.push(...linksOnTheWay(found.look, place.home));
+  if (!onlyLooks) {
+    warnings.push(
+      ...linksOnTheWay(found.look, place.home),
+      ...otherNames(reading?.deeds ?? [], found.look),
+    );
+  }
   return {
     version: 1,
     title: removal
@@ -364,6 +367,24 @@ function linksOnTheWay(look: DiskLook | undefined, home: string, windows = false
   return told.size > 3 ? [`${told.size} paths here lead to other places.`] : [...told];
 }
 
+/** A file that stands under a second name changes under both when it is written into. */
+function otherNames(deeds: readonly Deed[], look: DiskLook | undefined): string[] {
+  const { basename } = process.platform === "win32" ? win32 : posix;
+  const names = new Set<string>();
+  for (const deed of deeds) {
+    if (deed.kind !== "write") continue;
+    for (const pick of deed.picks) {
+      const seen = look?.picks.get(pick);
+      if (seen?.kind === "file" && seen.shared && !seen.itself) {
+        names.add(quoted(basename(placeOf(pick, look))));
+      }
+    }
+  }
+  return names.size > 3
+    ? [`${names.size} files here have another name elsewhere. They change there too.`]
+    : [...names].map((name) => `${name} has another name elsewhere. It changes there too.`);
+}
+
 function touchesOf(
   reading: CommandReading | null,
   certain: boolean,
@@ -390,7 +411,8 @@ function touchesOf(
       deed.kind === "write" && deed.picks.some((pick) => look?.picks.get(pick)?.kind === "missing"),
   );
   const taken = on === "" && !makesNew ? takenBy(changing, look) : null;
-  const count = taken?.count ?? null;
+  // Under its other name such a file is one more, wherever that is.
+  const count = otherNames(changing, look).length > 0 ? null : (taken?.count ?? null);
   if (taken !== null && taken.folders.length > 0) {
     return { text: capital(wholeText(taken, folders.size, place.home)), places, count };
   }
@@ -779,7 +801,11 @@ export async function toolQuestionFacts(
       pcOnly: true,
       pcOnlyReason: QUESTION_WORDS.chatAtPc,
     }),
-    warnings: [...unseenIn(text), ...linksOnTheWay(there, home, windows)],
+    warnings: [
+      ...unseenIn(text),
+      ...linksOnTheWay(there, home, windows),
+      ...otherNames([deed], there),
+    ],
   };
 }
 
@@ -822,7 +848,10 @@ async function toolUndo(
   if (!toolName.includes(":") && !changesSomething(toolName, input)) return undoFact(UNDO.nothing);
   if (toolName === TOOLS.setReminder) return undoFact(UNDO.cancel);
   if (toolName === TOOLS.writeFile && path !== null) {
-    if (await everyCopyKept([path], around)) return undoFact(UNDO.copy);
+    const { whole } = await planUndoCopies([{ path, includeIfMissing: true }], around.policy);
+    if (whole && (await around.copiesKept?.().catch(() => false)) === true) {
+      return undoFact(UNDO.copy);
+    }
   }
   return undoFact(UNDO.unknown);
 }
@@ -933,16 +962,8 @@ export async function commandQuestionFacts(
     : undefined;
   let copyKept = false;
   if (reading && !effect.onlyLooks && effect.unseenProgram === null && copiesKept !== undefined) {
-    const plan = analyzeCommandSnapshotTargets(command);
-    const { isAbsolute, join, resolve } = posix;
-    const paths = plan.candidates.map(({ path }) =>
-      /^~(?:[\\/]|$)/.test(path)
-        ? join(place.home, path.slice(1))
-        : isAbsolute(path)
-          ? path
-          : resolve(policy.workspace, path),
-    );
-    copyKept = plan.determinable && (await everyCopyKept(paths, { ...around, copiesKept }));
+    const plan = await planCommandCopies(command, policy, effect.unseenProgram);
+    copyKept = "whole" in plan && plan.whole && (await copiesKept().catch(() => false));
   }
   return commandFacts(command, place, about, {
     ...known,
@@ -951,32 +972,6 @@ export async function commandQuestionFacts(
     unseenProgram: effect.unseenProgram !== null,
     copyKept,
   });
-}
-
-/** A single copy holds at most this much (`snapshotUndo`); below it nothing is left out. */
-const COPY_FITS_BYTES = 32 * 1024 * 1024;
-
-/**
- * Whether an undo copy will hold all of `paths`: by the same rules that pick what is copied,
- * and then well inside its limits. A folder is not counted out here, so it is not certain.
- */
-async function everyCopyKept(paths: readonly string[], around: ToolSurroundings): Promise<boolean> {
-  const { policy, copiesKept } = around;
-  if (copiesKept === undefined || paths.length === 0 || paths.length > 100) return false;
-  const home = policy.home ?? homedir();
-  let bytes = 0;
-  for (const path of paths) {
-    const link = await lstat(path).catch(() => null);
-    if (link?.isSymbolicLink()) return false;
-    const real = await canonical(path);
-    if (isBroadPath(real, home) || isSensitivePath(real) || isPrivatePath(real, policy))
-      return false;
-    const info = link ? await stat(real).catch(() => null) : null;
-    // The copy is of one name, and a file with several changes under all of them.
-    if (link && (!info?.isFile() || info.nlink > 1)) return false;
-    bytes += info?.size ?? 0;
-  }
-  return bytes <= COPY_FITS_BYTES && (await copiesKept().catch(() => false));
 }
 
 // ---------- questions nothing more is known of ----------
