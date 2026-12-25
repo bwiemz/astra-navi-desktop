@@ -22,6 +22,7 @@ public actor OfflineOutboxQueue {
     }
 
     public struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
+        /// Goes to the PC with the words (`StationRequests.messageIdKey`).
         public let id: UUID
         public let kind: EntryKind
         public let text: String
@@ -113,13 +114,14 @@ public actor OfflineOutboxQueue {
     // MARK: - keeping something for one PC
 
     /// Keeps words for the PC they were said to. Nil, and nothing of them stays, when they are
-    /// empty or that pairing is over.
+    /// empty or that pairing is over. `id` is the message's own when it was sent before.
     public func enqueue(
         _ rawText: String,
         kind: EntryKind = .say,
+        id: UUID = UUID(),
         for station: PairedStation
     ) async -> OutboxItem? {
-        await keep(enqueue(rawText, kind: kind, pin: station.pin)) { await station.isCurrent }
+        await keep(enqueue(rawText, kind: kind, id: id, pin: station.pin)) { await station.isCurrent }
     }
 
     /// Keeps an answer to a question of the PC that asked it. Nil as above.
@@ -143,10 +145,11 @@ public actor OfflineOutboxQueue {
     /// it was sent to.
     func enqueue(
         _ text: String,
+        id: UUID,
         after sent: StationCredentials,
         from source: any StationSessionSource
     ) async -> OutboxItem? {
-        await keep(enqueue(text, pin: sent.pin)) { await source.credentials()?.pin == sent.pin }
+        await keep(enqueue(text, id: id, pin: sent.pin)) { await source.credentials()?.pin == sent.pin }
     }
 
     func enqueueApproval(
@@ -173,6 +176,7 @@ public actor OfflineOutboxQueue {
     func enqueue(
         _ rawText: String,
         kind: EntryKind = .say,
+        id: UUID = UUID(),
         commandName: String? = nil,
         commandArgs: [String: String]? = nil,
         pin: StationPin? = nil
@@ -183,6 +187,7 @@ public actor OfflineOutboxQueue {
         // A name that is only spaces is no name: the text then stands for it.
         let name = commandName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let item = OutboxItem(
+            id: id,
             kind: kind,
             text: clipped,
             commandName: (name?.isEmpty ?? true) ? nil : name,

@@ -107,6 +107,7 @@ final class OfflineOutboxQueueTests: XCTestCase {
             let queued = await queue.enqueue(
                 item.text,
                 kind: item.kind,
+                id: item.id,
                 commandName: item.commandName,
                 commandArgs: item.commandArgs
             )
@@ -445,7 +446,7 @@ final class OfflineOutboxQueueTests: XCTestCase {
         XCTAssertEqual(done.sent, 2)
         XCTAssertEqual(StationStub.requests().count, 2)
         let bodies = StationStub.requests().map { jsonObject($0.body) }
-        XCTAssertEqual(bodies, [["text": "first"] as NSDictionary, ["text": "second"] as NSDictionary])
+        XCTAssertEqual(bodies.map { $0?["text"] as? String }, ["first", "second"])
     }
 }
 

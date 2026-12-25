@@ -40,6 +40,7 @@ public struct WatchRelayRequest: Codable, Equatable, Sendable {
     /// Top-level `WCSession` reply dictionary key carrying encoded `WatchRelayResponse` bytes.
     public static let responseKey = "astraWatchRelayResponse"
 
+    /// For words it is their message id, so that the PC knows them again (`StationRequests.messageIdKey`).
     public let requestId: String
     public let action: WatchRelayAction
     /// The certificate fingerprint of the PC this is for: public pairing metadata, never a secret.
@@ -520,6 +521,7 @@ public actor WatchRelayExecutor {
 
         case .ptt:
             let waitMs = request.waitForReplyMs ?? WatchPTTController.defaultWaitForReplyMs
+            let id = UUID(uuidString: request.requestId) ?? UUID()
             let outcome: PTTOutcome
             if let audioB64 = request.audioBase64,
                !audioB64.isEmpty,
@@ -527,6 +529,7 @@ public actor WatchRelayExecutor {
             {
                 outcome = await pttController.sendAudio(
                     audioData,
+                    id: id,
                     mimeType: request.mimeType ?? "audio/wav",
                     mode: .binaryWav,
                     waitForReplyMs: waitMs,
@@ -536,6 +539,7 @@ public actor WatchRelayExecutor {
             } else if let text = request.text {
                 outcome = await pttController.sendText(
                     text,
+                    id: id,
                     waitForReplyMs: waitMs,
                     using: source,
                     transport: transport

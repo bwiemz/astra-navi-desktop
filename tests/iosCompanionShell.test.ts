@@ -419,7 +419,7 @@ describe("the iPhone and iPad app", () => {
     const clip = /func sendVoiceClip\([\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
     expect(clip.indexOf("let station = self.station")).toBeGreaterThan(0);
     expect(clip.indexOf("let station = self.station")).toBeLessThan(clip.indexOf("await "));
-    const requests = [...view.matchAll(/WatchRelayRequest\(\s*action:[\s\S]*?\n/g)];
+    const requests = [...view.matchAll(/WatchRelayRequest\(\s*(?:requestId: [\w.]+,\s*)?action:/g)];
     expect(requests.length).toBe(6);
     expect(view.match(/station: station\.pin\?\.hex/g)).toHaveLength(requests.length);
     expect(view.match(/\.sendRelayRequest\(/g)).toHaveLength(1);
@@ -429,6 +429,23 @@ describe("the iPhone and iPad app", () => {
       /if let credentials = await station\.credentials\(\) \{\s*PhoneWatchRelay\.shared\.push\(credentials\)/,
     );
     expect(home).toMatch(/func push\(_ credentials: StationCredentials\)/);
+  });
+
+  it("makes the id of a message once, with the words, and gives it to every way they go", async () => {
+    const view = await watch("WatchStationView.swift");
+    for (const [name, ways] of [
+      ["sendTextPushToTalk", ["id: message,", "requestId: message.uuidString,", "id: message, for:"]],
+      ["sendVoiceClip", ["id: message,", "requestId: message.uuidString,"]],
+    ] as const) {
+      const body = new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(view)?.[0] ?? "";
+      expect(body.match(/UUID\(\)/g), name).toHaveLength(1);
+      const made = body.indexOf("let message = UUID()");
+      expect(made, name).toBeGreaterThan(0);
+      for (const way of ways) expect(body.indexOf(way), `${name} ${way}`).toBeGreaterThan(made);
+      // Nothing that sends or keeps these words does it without the id.
+      const sends = body.match(/pttController\.send\w+\(|WatchRelayRequest\(|outbox\.enqueue\(/g);
+      expect(sends, name).toHaveLength(ways.length);
+    }
   });
 
   it("does what is tapped on the watch only for the PC whose page was shown", async () => {
@@ -688,6 +705,9 @@ describe("questions of hers on a phone and a watch", () => {
     // Each thing a person can do says first on which page it is done.
     expect([...view.matchAll(/ begin\(on: ([^)]+)\)/g)].map((use) => use[1])).toEqual([
       "question.id",
+      // What was dropped because the iPhone has left that PC: once told by the news of it, once
+      // by the tap.
+      "Self.talkPage",
       "Self.talkPage",
       "Self.handoffPage",
       "Self.talkPage",

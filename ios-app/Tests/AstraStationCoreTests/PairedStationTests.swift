@@ -20,6 +20,13 @@ final class PairedStationTests: XCTestCase {
         return file
     }
 
+    /// The message ids that went out, wherever each request carries its own.
+    private func sentIds() -> [String?] {
+        StationStub.requests().map {
+            $0.request.value(forHTTPHeaderField: "X-Message-Id") ?? jsonObject($0.body)?["id"] as? String
+        }
+    }
+
     /// Two PCs, and a store paired with the first, where somebody is signed in.
     private struct Setup {
         let fixture: ProtocolFixture
@@ -192,7 +199,7 @@ final class PairedStationTests: XCTestCase {
         XCTAssertEqual(synced, .empty)
         let result = await queue.flush(using: second, transport: .stubbed())
         XCTAssertEqual(result.sent, 1)
-        XCTAssertEqual(StationStub.requests().map { jsonObject($0.body) }, [["text": "For anyone."] as NSDictionary])
+        XCTAssertEqual(StationStub.requests().map { jsonObject($0.body)?["text"] as? String }, ["For anyone."])
         let nextStart = await OfflineOutboxQueue(fileURL: file).list()
         XCTAssertTrue(nextStart.isEmpty)
     }
@@ -252,6 +259,88 @@ final class PairedStationTests: XCTestCase {
         }
     }
 
+    /// The PC takes a message with the same id once, so an answer that is lost on the way never
+    /// has her hear it twice.
+    func testWordsKeepTheirIdOnEveryWayAndEveryTry() async throws {
+        let setup = try await Setup()
+        let file = newFile()
+        let first = await setup.store.paired
+        let message = UUID()
+        let accepted = StationStub.Answer.http(status: 202, body: Data("{\"ok\":true}".utf8))
+
+        // Straight, then through the phone, then from the queue: twice, and after a new start.
+        StationStub.play([.failure(.timedOut), .failure(.timedOut), .failure(.networkConnectionLost), accepted])
+        _ = await WatchPTTController().sendText("Hello.", id: message, using: first, transport: .stubbed())
+        let relayed = WatchRelayRequest(
+            requestId: message.uuidString, action: .ptt, station: setup.firstPin.hex, text: "Hello."
+        )
+        _ = await WatchRelayExecutor().execute(relayed, using: first, transport: .stubbed())
+        let queue = OfflineOutboxQueue(fileURL: file)
+        let kept = await queue.enqueue("Hello.", id: message, for: first)
+        XCTAssertEqual(kept?.id, message)
+        _ = await queue.flush(using: first, transport: .stubbed())
+        let sent = await OfflineOutboxQueue(fileURL: file).flush(using: first, transport: .stubbed())
+        XCTAssertEqual(sent.sent, 1)
+        XCTAssertEqual(sentIds(), Array(repeating: message.uuidString, count: 4))
+
+        // What the controller itself keeps, and a sign-in that is renewed on the way.
+        let needsSignIn = StationStub.Answer.http(
+            status: 401, body: Data("{\"error\":\"Sign in.\",\"need\":\"sign-in\"}".utf8)
+        )
+        let credentials = try unwrapped(await first.credentials())
+        let renewed = StationCredentials(
+            address: credentials.address,
+            pin: credentials.pin,
+            deviceToken: credentials.deviceToken,
+            session: setup.fixture.newerSession
+        )
+        StationStub.play([needsSignIn, .failure(.timedOut)])
+        let outcome = await WatchPTTController().sendText(
+            "Hello.",
+            id: message,
+            using: StubSource(current: credentials, renewed: renewed),
+            transport: .stubbed(),
+            fallbackOutbox: OfflineOutboxQueue(fileURL: newFile())
+        )
+        guard case let .queuedOffline(item) = outcome else { return XCTFail("Expected .queuedOffline, got \(outcome)") }
+        XCTAssertEqual(item.id, message)
+        XCTAssertEqual(sentIds(), [message.uuidString, message.uuidString])
+
+        // A clip, straight and through the phone.
+        let clip = Data("RIFF".utf8)
+        StationStub.play([.failure(.timedOut), accepted])
+        _ = await WatchPTTController().sendAudio(clip, id: message, using: first, transport: .stubbed())
+        let relayedClip = WatchRelayRequest(
+            requestId: message.uuidString,
+            action: .ptt,
+            station: setup.firstPin.hex,
+            audioBase64: clip.base64EncodedString()
+        )
+        _ = await WatchRelayExecutor().execute(relayedClip, using: first, transport: .stubbed())
+        XCTAssertEqual(sentIds(), [message.uuidString, message.uuidString])
+    }
+
+    func testOtherWordsHaveAnotherId() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let first = await setup.store.paired
+        let accepted = StationStub.Answer.http(status: 202, body: Data("{\"ok\":true}".utf8))
+        StationStub.play(Array(repeating: accepted, count: 5))
+        // The same words, but said again; and a watch app that names its requests in its own way.
+        for _ in 0 ..< 2 { _ = await queue.enqueue("Hello.", for: first) }
+        _ = await queue.flush(using: first, transport: .stubbed())
+        _ = await WatchPTTController().sendText("Hello.", using: first, transport: .stubbed())
+        for _ in 0 ..< 2 {
+            let other = WatchRelayRequest(
+                requestId: "r", action: .ptt, station: setup.firstPin.hex, text: "Hello."
+            )
+            _ = await WatchRelayExecutor().execute(other, using: first, transport: .stubbed())
+        }
+        let ids = sentIds().compactMap { $0.flatMap(UUID.init(uuidString:)) }
+        XCTAssertEqual(ids.count, 5)
+        XCTAssertEqual(Set(ids).count, 5)
+    }
+
     func testAQueueOfAnEarlierBuildIsStillRead() async throws {
         let file = newFile()
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -262,6 +351,8 @@ final class PairedStationTests: XCTestCase {
         let items = await OfflineOutboxQueue(fileURL: file).list()
         XCTAssertEqual(items.map(\.text), ["From before"])
         XCTAssertEqual(items.map(\.station), [nil])
+        // It had an id already, which now goes to the PC with the words.
+        XCTAssertEqual(items.map(\.id.uuidString), ["6B29FC40-CA47-1067-B31D-00DD010662DA"])
     }
 
     func testARequestThatFailsAfterThePairingEndedIsNotKept() async throws {

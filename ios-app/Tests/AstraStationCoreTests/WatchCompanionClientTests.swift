@@ -239,8 +239,10 @@ final class WatchCompanionClientTests: XCTestCase {
                 ])
             ),
         ])
+        let message = UUID()
         let textOutcome = await ptt.sendText(
             "Status check on my build?",
+            id: message,
             waitForReplyMs: 12_000,
             using: source,
             transport: .stubbed()
@@ -254,7 +256,11 @@ final class WatchCompanionClientTests: XCTestCase {
         XCTAssertEqual(textReq.request.url?.path, "/api/companion/ptt")
         XCTAssertEqual(
             jsonObject(textReq.body),
-            (["text": "Status check on my build?", "waitForReplyMs": 12_000] as [String: Any]) as NSDictionary
+            ([
+                "text": "Status check on my build?",
+                "id": message.uuidString,
+                "waitForReplyMs": 12_000,
+            ] as [String: Any]) as NSDictionary
         )
 
         // 2. Binary audio/wav PTT -> 202 accepted
@@ -272,6 +278,7 @@ final class WatchCompanionClientTests: XCTestCase {
         ])
         let wavOutcome = await ptt.sendAudio(
             sampleWav,
+            id: message,
             mimeType: "audio/wav",
             mode: .binaryWav,
             waitForReplyMs: 8000,
@@ -285,6 +292,7 @@ final class WatchCompanionClientTests: XCTestCase {
         let wavReq = try XCTUnwrap(StationStub.requests().first)
         XCTAssertEqual(wavReq.request.value(forHTTPHeaderField: "Content-Type"), "audio/wav")
         XCTAssertEqual(wavReq.request.value(forHTTPHeaderField: "X-Wait-Reply-Ms"), "8000")
+        XCTAssertEqual(wavReq.request.value(forHTTPHeaderField: "X-Message-Id"), message.uuidString)
         XCTAssertEqual(wavReq.body, sampleWav)
 
         // 3. Oversized audio rejected locally before sending

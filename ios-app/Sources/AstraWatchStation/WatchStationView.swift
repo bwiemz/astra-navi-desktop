@@ -696,6 +696,7 @@ public final class WatchStationViewModel: ObservableObject {
         let prompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !pttBusy else { return }
         let station = self.station
+        let message = UUID()
         quickPrompt = ""
         begin(on: Self.talkPage)
         pttBusy = true
@@ -703,6 +704,7 @@ public final class WatchStationViewModel: ObservableObject {
 
         let outcome = await pttController.sendText(
             prompt,
+            id: message,
             using: station,
             fallbackOutbox: nil
         )
@@ -711,6 +713,7 @@ public final class WatchStationViewModel: ObservableObject {
             #if canImport(WatchConnectivity)
             let answer = await relay(
                 WatchRelayRequest(
+                    requestId: message.uuidString,
                     action: .ptt,
                     station: station.pin?.hex,
                     text: prompt,
@@ -724,7 +727,7 @@ public final class WatchStationViewModel: ObservableObject {
                 return
             }
             #endif
-            let waiting = await outbox.enqueue(prompt, for: station)
+            let waiting = await outbox.enqueue(prompt, id: message, for: station)
             guard await goesOn(station) else { return }
             if let waiting {
                 await handlePTTOutcome(.queuedOffline(waiting))
@@ -736,11 +739,13 @@ public final class WatchStationViewModel: ObservableObject {
 
     private func sendVoiceClip(_ wav: Data) async {
         let station = self.station
+        let message = UUID()
         pttBusy = true
         defer { pttBusy = false }
 
         let outcome = await pttController.sendAudio(
             wav,
+            id: message,
             mimeType: "audio/wav",
             mode: .binaryWav,
             using: station
@@ -752,6 +757,7 @@ public final class WatchStationViewModel: ObservableObject {
             if wav.count <= 44 * 1024 {
                 let answer = await relay(
                     WatchRelayRequest(
+                        requestId: message.uuidString,
                         action: .ptt,
                         station: station.pin?.hex,
                         audioBase64: wav.base64EncodedString(),
