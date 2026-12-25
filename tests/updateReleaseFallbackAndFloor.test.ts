@@ -510,6 +510,148 @@ describe("rollbacks that stay refused", () => {
     expect((await look("1.0.0-beta.8", { latest: next }, T0 + 13 * DAY, store)).latestVersion).toBe("1.0.3");
   });
 
+  describe("a beta below a stable release that was seen", () => {
+    const beta9 = signedAt("1.0.0-beta.9", T0 + DAY);
+    const stable = signedAt("1.0.0", T0 + 3 * DAY);
+    const nextLine = signedAt("1.1.0-beta.1", T0);
+    const now = T0 + 4 * DAY;
+
+    it.each<[string, GitHub, string]>([
+      [
+        "GitHub's list could not be read",
+        { latest: stable, tags: { "v1.0.0": stable, "v1.0.0-beta.9": beta9 }, listStatus: 403 },
+        "1.0.0",
+      ],
+      [
+        "the newest beta was broken",
+        { latest: stable, tags: { "v1.1.0-beta.1": 404, "v1.0.0": stable, "v1.0.0-beta.9": beta9 } },
+        "1.0.0",
+      ],
+      [
+        "a beta of the next version was offered",
+        { latest: stable, tags: { "v1.1.0-beta.1": nextLine, "v1.0.0": stable } },
+        "1.1.0-beta.1",
+      ],
+    ])("is refused when it was signed first, though %s", async (_name, hub, offered) => {
+      const { store } = await floorStore();
+      expect((await look("1.0.0-beta.8", hub, now, store)).latestVersion).toBe(offered);
+      const replay = renewedAt(beta9, now + DAY);
+      for (const old of [
+        { latest: 404, tags: { "v1.0.0-beta.9": replay } },
+        { latest: replay, tags: { "v1.0.0-beta.9": replay } },
+      ]) {
+        const res = await look("1.0.0-beta.8", old, now + DAY, store);
+        expect(res.status).toBe("error");
+        expect(res.errorCode).toBe("SEQUENCE_ROLLBACK");
+        expect(res.reason).toContain("already seen v1.0.0, which may have been withdrawn");
+      }
+      // The next version's beta stays welcome, though it was signed before the stable release.
+      const honest = { latest: stable, tags: { "v1.1.0-beta.1": nextLine, "v1.0.0": stable } };
+      expect((await look("1.0.0-beta.8", honest, now + 2 * DAY, store)).latestVersion).toBe("1.1.0-beta.1");
+    });
+
+    it("is offered when it was signed after that stable release", async () => {
+      const { store } = await floorStore();
+      const early = signedAt("1.1.0", T0);
+      const limited = { latest: early, tags: { "v1.1.0": early }, listStatus: 403 };
+      expect((await look("1.0.0-beta.8", limited, T0 + DAY, store)).latestVersion).toBe("1.1.0");
+      const later = signedAt("1.0.1-beta.1", T0 + 2 * DAY);
+      const res = await look("1.0.0-beta.8", { latest: 404, tags: { "v1.0.1-beta.1": later } }, now, store);
+      expect(res.latestVersion).toBe("1.0.1-beta.1");
+    });
+  });
+
+  it("remembers a beta that was offered in place of a broken newer one", async () => {
+    const { store } = await floorStore();
+    const beta9 = signedAt("1.0.0-beta.9", T0);
+    const beta10 = signedAt("1.0.0-beta.10", T0 + DAY);
+    const newest = signedAt("1.1.0-beta.1", T0 - DAY);
+    const seen = renewedAt(beta10, T0 + 8 * DAY);
+    const tags = { "v1.0.0-beta.9": beta9, "v1.0.0-beta.10": seen, "v1.1.0-beta.1": 404 };
+    expect((await look("1.0.0-beta.8", { latest: 404, tags }, T0 + 9 * DAY, store)).latestVersion).toBe("1.0.0-beta.10");
+
+    const older = { latest: 404, tags: { "v1.0.0-beta.9": renewedAt(beta9, T0 + 10 * DAY) } };
+    const refused = await look("1.0.0-beta.8", older, T0 + 10 * DAY, store);
+    expect(refused.errorCode).toBe("SEQUENCE_ROLLBACK");
+    expect(refused.reason).toContain("already seen v1.0.0-beta.10");
+    const oldRenewal = { latest: 404, tags: { "v1.0.0-beta.10": renewedAt(beta10, T0 + 7 * DAY) } };
+    const stale = await look("1.0.0-beta.8", oldRenewal, T0 + 10 * DAY, store);
+    expect(stale.errorCode).toBe("SEQUENCE_ROLLBACK");
+    expect(stale.reason).toContain("older update information for v1.0.0-beta.10");
+
+    // Beta 10 itself stays on offer, and so does the newest beta once its manifest is back.
+    const same = { latest: 404, tags: { "v1.0.0-beta.10": seen } };
+    const mended = { latest: 404, tags: { ...tags, "v1.1.0-beta.1": newest } };
+    const { store: other } = await floorStore();
+    await look("1.0.0-beta.8", { latest: 404, tags }, T0 + 9 * DAY, other);
+    expect((await look("1.0.0-beta.8", mended, T0 + 10 * DAY, other)).latestVersion).toBe("1.1.0-beta.1");
+    expect((await look("1.0.0-beta.8", same, T0 + 10 * DAY, store)).latestVersion).toBe("1.0.0-beta.10");
+    const next = { latest: 404, tags: { "v1.0.0-beta.11": signedAt("1.0.0-beta.11", T0 + 2 * DAY) } };
+    expect((await look("1.0.0-beta.8", next, T0 + 11 * DAY, store)).latestVersion).toBe("1.0.0-beta.11");
+  });
+
+  describe("a floor of an earlier build, whose root number is that of the first release it saw", () => {
+    const releases = (versions: [string, string, string, string]): SignedRuntimeManifest[] =>
+      versions.map((version, i) => signedAt(version, T0 + i * DAY));
+    const publish = (release: SignedRuntimeManifest): GitHub =>
+      release.appVersion.includes("-")
+        ? { latest: 404, tags: { [release.tag]: release } }
+        : { latest: release };
+
+    it.each<[string, [string, string, string, string]]>([
+      ["1.0.0-beta.8", ["1.0.0-beta.8", "1.0.0-beta.9", "1.0.0-beta.10", "1.0.0-beta.11"]],
+      ["1.0.0", ["1.0.0", "1.0.1", "1.0.2", "1.0.3"]],
+    ])("holds a lower version to its root number (running %s)", async (running, versions) => {
+      const [first, middle, last, next] = releases(versions) as [
+        SignedRuntimeManifest,
+        SignedRuntimeManifest,
+        SignedRuntimeManifest,
+        SignedRuntimeManifest,
+      ];
+      const legacyStore = async (): Promise<UpdateFloorStore> => {
+        const { store, dir, enc } = await floorStore();
+        await new SealedDocument(join(dir, "update-floor.json"), enc, UPDATE_FLOOR_SEALED_FILE).write(
+          JSON.stringify({
+            version: 1,
+            sequenceNumber: last.sequenceNumber,
+            rootSequenceNumber: first.sequenceNumber,
+            minInstalledVersion: last.appVersion,
+            lastManifestIssuedAt: last.issuedAt,
+            updatedAt: last.issuedAt,
+          }),
+        );
+        return store;
+      };
+      const now = T0 + 5 * DAY;
+      const replay = publish(renewedAt(middle, now));
+
+      const store = await legacyStore();
+      const res = await look(running, replay, now, store);
+      expect(res.errorCode).toBe("SEQUENCE_ROLLBACK");
+      expect(res.reason).toContain(`already seen v${last.appVersion}`);
+      expect((await look(running, publish(last), now, store)).latestVersion).toBe(last.appVersion);
+      expect((await look(running, publish(next), now, store)).latestVersion).toBe(next.appVersion);
+
+      // A release that is not the newest one is recorded first: the old numbers stay what they are.
+      const carried = await legacyStore();
+      const kind = last.appVersion.includes("-") ? "1.0.0" : "1.1.0-beta.1";
+      await carried.advanceFloor({
+        releaseVersion: kind,
+        sequenceNumber: first.sequenceNumber,
+        rootSequenceNumber: first.sequenceNumber,
+        minInstalledVersion: running,
+        lastManifestIssuedAt: first.issuedAt,
+        notNewest: true,
+      });
+      expect((await look(running, replay, now, carried)).errorCode).toBe("SEQUENCE_ROLLBACK");
+      expect((await look(running, publish(last), now, carried)).latestVersion).toBe(last.appVersion);
+
+      // A lower version that was signed after everything seen is a real new release.
+      const respun = publish(signedAt(middle.appVersion, T0 + 4 * DAY));
+      expect((await look(running, respun, now, await legacyStore())).latestVersion).toBe(middle.appVersion);
+    });
+  });
+
   it("does not record a forged stable release seen next to a beta", async () => {
     const { store } = await floorStore();
     const beta = signedAt("1.1.0-beta.1", T0 + 7 * DAY);
