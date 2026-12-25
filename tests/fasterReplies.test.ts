@@ -1,9 +1,10 @@
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ConfigStore } from "../src/core/config.ts";
+import { createStandaloneCustomBrainDispatcher } from "../src/cli/customModels.ts";
+import { ConfigStore, type Config } from "../src/core/config.ts";
 import {
   describeFasterReplies,
   draftForBrain,
@@ -555,6 +556,53 @@ describe("removing it", () => {
     await nameByHand("");
     await faster.brainRemoved(added("Qwen3.5-9B-Q6_K.gguf"));
     expect(here()).toEqual([false, false]);
+  });
+});
+
+describe("removing an added brain on the command line while the app is not running", () => {
+  it("takes its helper along, unless something still uses it", async () => {
+    const { config, dir, draftPath, faster } = await setUp({ brainHere: false });
+    await faster.dispose();
+    const cli = createStandaloneCustomBrainDispatcher({ config, modelsDir: dir });
+    const remove = async (deleteFiles: boolean): Promise<void> => {
+      const brain = join(dir, "custom", "mine", "Qwen3.5-9B-Q6_K.gguf");
+      await mkdir(dirname(brain), { recursive: true });
+      await writeFile(brain, "brain");
+      await sized(draftPath, DRAFT.sizeBytes);
+      await writeFile(verifiedMarkerPath(draftPath), "{}");
+      const added: Config["customBrain"]["models"][number] = {
+        id: "mine",
+        label: "Mine",
+        kind: "huggingface-gguf",
+        localPath: brain,
+        shardCount: 1,
+        sizeBytes: 5,
+        userVerifiedSha256: false,
+        addedAt: new Date(0).toISOString(),
+      };
+      await config.update({ customBrain: { activeCustomBrainId: null, models: [added] } });
+      expect(await cli.call("models.custom.remove", { id: "mine", deleteFiles })).toEqual({
+        removed: true,
+        deletedFiles: deleteFiles,
+      });
+    };
+
+    // The brain she is set to use needs the same helper, though it is not here at this moment.
+    await config.update({ brain: "standard" });
+    await remove(true);
+    expect(existsSync(draftPath)).toBe(true);
+
+    await config.update({ brain: "auto" });
+    await remove(false);
+    expect(existsSync(draftPath)).toBe(true);
+    await remove(true);
+    expect(existsSync(draftPath)).toBe(false);
+    expect(existsSync(verifiedMarkerPath(draftPath))).toBe(false);
+
+    // Under "auto" each of the app's own brains on the disk counts.
+    await writeFile(join(dir, BRAIN_MODELS.standard.fileName), "brain");
+    await remove(true);
+    expect(existsSync(draftPath)).toBe(true);
   });
 });
 

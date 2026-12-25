@@ -1,6 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import type { Config } from "./config.ts";
 import { aboutSize } from "./helperModels.ts";
 import type { LlamaServerCapabilities, UnusedDraft } from "./llamaServerBackend/types.ts";
 import {
@@ -164,6 +165,22 @@ export interface DraftUses {
   readonly brains: readonly string[];
   /** The helper named in the settings file. */
   readonly draftPath: string;
+}
+
+/** What his settings still use. `chosenBrain` is the file of the brain they name, if any. */
+export function draftUses(
+  cfg: Pick<Config, "inference" | "customBrain">,
+  chosenBrain: string | null,
+): DraftUses {
+  const managed = cfg.inference.managedLlamaServer;
+  return {
+    brains: [
+      chosenBrain ?? "",
+      managed?.modelPath ?? "",
+      ...cfg.customBrain.models.map((model) => model.localPath ?? ""),
+    ],
+    draftPath: managed?.draftModelPath?.trim() ?? "",
+  };
 }
 
 /**
