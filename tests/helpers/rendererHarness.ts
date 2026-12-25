@@ -1673,6 +1673,7 @@ export async function openCompanionPage(
           doNotDisturb: config.value.doNotDisturb,
           waitingForName: config.value.voice.alwaysListening,
           machines: config.value.fleet.machines.map((machine) => machine.name).slice(0, 6),
+          hasCalendar: config.value.agenda.calendars.length > 0,
           ...(overrides?.senses ?? {}),
         },
       };

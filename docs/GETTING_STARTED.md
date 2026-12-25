@@ -128,7 +128,8 @@ Every optional helper starts **Off** so nothing downloads behind your back:
 - **Quick Controls:** Point at Astra to see four buttons above her head: **Quiet** (for one hour),
   **Hands off** (immediately stops all desktop actions), **Settings**, and **More**. Behind **More**
   are **Only show her**, **Let clicks go through her**, subtitles, her light and her moves.
-- **What can I ask?** The message box shows examples that fit what you have set up. The **+** button
+- **What can I ask?** The message box shows examples that work with what you have set up: one about
+  your day appears once you add a calendar, for instance. The **+** button
   adds files; you can also drop them on her or paste them.
 
 ### Everyday Prompts to Try
