@@ -1679,6 +1679,24 @@ body[data-fixed="true"] .log {
   display: none;
 }
 
+/*
+  A long conversation is laid out and drawn only where it is in view; the rest has the height it
+  had when last seen, or this estimate (a row must not shrink, or it would lose that height). Not
+  the row with her turn's menu: a menu that opens beyond its row would be cut off.
+*/
+.log-list > li {
+  flex-shrink: 0;
+  contain-intrinsic-size: auto 44px;
+}
+
+.log-list > .log-her {
+  contain-intrinsic-size: auto 260px;
+}
+
+.log-list > li:not(:has(> .log-turn-actions)) {
+  content-visibility: auto;
+}
+
 .log-empty {
   flex: 1 1 auto;
   margin: 0;

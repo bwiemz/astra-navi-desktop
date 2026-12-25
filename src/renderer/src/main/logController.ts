@@ -104,6 +104,8 @@ export function createLogController(deps: LogControllerDeps): LogController {
   }
   let logPinned = true;
   let logLastTop = 0;
+  /** The frame in which the end of the list is looked for again (`stayAtEnd`), or null. */
+  let settling: number | null = null;
 
   function logItem(className: string): HTMLLIElement {
     const item = document.createElement("li");
@@ -337,7 +339,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
       drawn.nodes.push(added);
       if (latestTurnNodes === drawn.nodes) attachLatestTurnActions(drawn.nodes);
     }
-    if (logPinned) logList.scrollTop = logList.scrollHeight;
+    if (logPinned) stayAtEnd();
   }
 
   function showDetail(replyId: string, detail: Detail): void {
@@ -361,19 +363,38 @@ export function createLogController(deps: LogControllerDeps): LogController {
       const top = logList.scrollTop;
       if (logList.clientHeight > 0) {
         if (top + logList.clientHeight >= logList.scrollHeight - 40) logPinned = true;
-        else if (top < logLastTop) logPinned = false;
+        else if (top < logLastTop && settling === null) logPinned = false;
       }
       logLastTop = top;
     },
     { passive: true },
   );
   new ResizeObserver(() => {
-    if (logPinned) logList.scrollTop = logList.scrollHeight;
+    if (logPinned) stayAtEnd();
   }).observe(logList);
+
+  /**
+   * Rows out of sight are not laid out and only have an estimated height (style.css); one coming
+   * into view gets its own a frame later. So the end is looked for again until it stays put.
+   */
+  function stayAtEnd(): void {
+    if (settling !== null) cancelAnimationFrame(settling);
+    let height = 0;
+    let unchanged = 0;
+    const look = (): void => {
+      settling = null;
+      if (!logPinned) return;
+      unchanged = logList.scrollHeight === height ? unchanged + 1 : 0;
+      height = logList.scrollHeight;
+      logList.scrollTop = height;
+      if (logList.clientHeight > 0 && unchanged < 3) settling = requestAnimationFrame(look);
+    };
+    look();
+  }
 
   function logToEnd(): void {
     logPinned = true;
-    logList.scrollTop = logList.scrollHeight;
+    stayAtEnd();
   }
 
   function logItemKind(item: Element): LogItemKind {
@@ -396,7 +417,7 @@ export function createLogController(deps: LogControllerDeps): LogController {
       if (dayLineFor !== null) logList.prepend(dayLine(dayLineFor));
       entriesShown -= 1;
     }
-    if (logPinned) logList.scrollTop = logList.scrollHeight;
+    if (logPinned) stayAtEnd();
   }
 
   async function loadHistory(): Promise<void> {
