@@ -67,12 +67,16 @@ export class ChatSlot {
   }
 
   /**
-   * The tools his conversation was last sent with, if a step in this slot with this system text
-   * would go on from it. The template writes them first, so without them nothing is shared.
+   * The tools a step of his conversation that may use none is sent with. The template writes the
+   * tools first, so in the conversation's slot they must be the ones it was last sent with, or
+   * nothing is shared. In another slot they would only take the room the conversation needs.
+   * `known` is what the session has sent before; a session opened for one event has sent nothing.
    */
-  toolsBefore(slotId: number, system: string): readonly unknown[] {
+  toolsUnused(slotId: number, system: string, known: readonly unknown[]): readonly unknown[] {
     const held = this.held;
-    return held !== null && held.slotId === slotId && held.system === system ? held.tools : [];
+    if (held === null) return known;
+    if (held.slotId !== slotId) return [];
+    return held.system === system ? held.tools : known;
   }
 
   /**

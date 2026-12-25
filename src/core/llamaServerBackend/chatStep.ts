@@ -432,13 +432,15 @@ export async function executeManagedLlamaChatStep(
       promptN: timings?.promptN ?? null,
       prefixFingerprint: input.prefixFingerprint ?? null,
     });
+    const { cacheN = null, promptN = null, predictedN = null } = timings ?? {};
     chatSlotOf(conn).noteStep({
       slotId: stepSlotId,
       messages: input.messages,
       tools: input.tools,
       tokens:
-        (timings?.cacheN ?? 0) + (timings?.promptN ?? 0) + (timings?.predictedN ?? 0) ||
-        estimateWireTokens(input.messages, input.tools),
+        cacheN !== null && promptN !== null
+          ? cacheN + promptN + (predictedN ?? 0)
+          : estimateWireTokens(input.messages, input.tools),
     });
     let specAcceptanceRate: number | null = null;
     if (

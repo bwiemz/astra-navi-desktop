@@ -73,6 +73,7 @@ import {
 } from "./llamaServerBackend/capabilitiesAndArgs.ts";
 import { ManagedLlamaChatSession } from "./llamaServerBackend/chatSession.ts";
 import { chatSlotOf, systemTextOf } from "./llamaServerBackend/chatSlot.ts";
+import { promptTokensOf, type PromptTokens } from "./llamaServerBackend/promptTokens.ts";
 import {
   chatStepSlot,
   executeManagedLlamaChatStep,
@@ -1707,16 +1708,22 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     return chatSlotOf(conn).forOther(conn, this.slot0FlushGuard, messages, maxTokens);
   }
 
-  /** The tools a step that offers none must carry all the same, to go on from the conversation. */
-  toolsToKeep(
+  /** The tools a step that may use none is sent with; `known` are those its session has sent. */
+  toolsUnused(
     conn: RunningConnection,
     step: Pick<
       ManagedLlamaChatStepInput,
       "model" | "messages" | "options" | "forceDisableThinking"
     >,
+    known: readonly unknown[],
   ): readonly unknown[] {
     const slotId = chatStepSlot(this.slot0FlushGuard, conn, step);
-    return chatSlotOf(conn).toolsBefore(slotId, systemTextOf(step.messages));
+    return chatSlotOf(conn).toolsUnused(slotId, systemTextOf(step.messages), known);
+  }
+
+  /** What requests to this server come to. */
+  promptTokens(conn: RunningConnection): PromptTokens {
+    return promptTokensOf(conn, this.fetchImpl);
   }
 
   getContextSize(): number {

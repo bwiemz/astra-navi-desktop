@@ -274,9 +274,12 @@ describe("a turn that offers no tools, such as telling an event", () => {
     const effort = "Qwen4-35B-A3B-IQ4_XS";
     const { backend, sent } = await serve(`${effort}.gguf`, () => ({}));
     const thinking = { budgets: { thoughtTokens: 256 } } as ManagedLlamaSessionPromptOptions;
-    await chat(backend, effort).prompt("why?", { ...telling, ...thinking, functions });
+    const session = chat(backend, effort);
+    await session.prompt("why?", { ...telling, ...thinking, functions });
     await chat(backend, effort).prompt("[event] Done.", telling);
-    expect(sent.map((body) => body.id_slot)).toEqual([1, 0]);
-    expect(sent[1]?.tools).toBeUndefined();
+    // The tools would not fit there beside the conversation, also when the session knows them.
+    await session.prompt("[event] And that.", telling);
+    expect(sent.map((body) => body.id_slot)).toEqual([1, 0, 0]);
+    expect(sent.map((body) => body.tools !== undefined)).toEqual([true, false, false]);
   });
 });
