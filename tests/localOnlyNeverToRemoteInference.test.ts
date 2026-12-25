@@ -126,12 +126,17 @@ async function startRemoteInferenceDaemon(
   // When not here, the engine's own code runs, with llama.cpp and downloads refused.
   const localPrompts: string[] = [];
   const engine = daemon.getEngine() as unknown as {
+    inMemory: () => Promise<unknown>;
     nativeLocalSession: (systemPrompt: string) => Promise<ChatSessionLike>;
+    apartLocalSession: (instructions: string) => Promise<ChatSessionLike>;
     hasLocalModelSync: () => boolean;
   };
   if (options.localModelHere === true) {
-    engine.nativeLocalSession = (systemPrompt: string) =>
+    const recorder = (systemPrompt: string): Promise<ChatSessionLike> =>
       Promise.resolve(new RecordingLocalSession(localPrompts, systemPrompt));
+    engine.inMemory = () => Promise.resolve({});
+    engine.nativeLocalSession = recorder;
+    engine.apartLocalSession = recorder;
   }
   engine.hasLocalModelSync = () => options.localModelHere === true;
 

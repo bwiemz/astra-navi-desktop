@@ -130,7 +130,10 @@ import {
   assertOffMachinePayloadAllowed,
   localModelSideQuestion,
   openEngineWorker,
+  openLocalWorker,
+  sessionOfWorker,
   sideQuestionRoute,
+  sideQuestionServer,
   type SideWorkHost,
 } from "./engine/sideQuestionAndWorker.ts";
 
@@ -745,16 +748,29 @@ export class LocalEngine {
 
   createLocalLlamaBridge(): LocalLlamaBridge {
     return {
-      createNativeSession: (systemPrompt: string, sessionOptions?: { taskId?: string }) =>
-        this.nativeLocalSession(systemPrompt, {
-          download: this.boundToLocalModel(sessionOptions?.taskId),
-        }) as unknown as Promise<ChatSessionLike>,
+      createNativeSession: (systemPrompt, sessionOptions) => {
+        const download = this.boundToLocalModel(sessionOptions?.taskId);
+        return sessionOptions?.apart
+          ? this.apartLocalSession(systemPrompt, { ...sessionOptions.apart, download })
+          : (this.nativeLocalSession(systemPrompt, {
+              download,
+            }) as unknown as Promise<ChatSessionLike>);
+      },
       // This adapter is "on this machine": what it is given (local-only work included) goes to
       // her own model, or to an inference server on this computer, never to one elsewhere.
-      sideQuestion: (instructions: string, text: string, signal?: AbortSignal) =>
-        this.activeRemoteConfig() && !this.inferenceServerIsHere()
-          ? localModelSideQuestion(this.sideWorkHost(), instructions, text, signal)
-          : this.sideQuestion(instructions, text, signal, { recordedByCaller: true }),
+      sideQuestion: async (instructions, text, signal, taskId) => {
+        const host = this.sideWorkHost();
+        const serverElsewhere = this.activeRemoteConfig() !== null && !this.inferenceServerIsHere();
+        const ask = (): Promise<string | null> =>
+          serverElsewhere
+            ? localModelSideQuestion(host, instructions, text, signal)
+            : this.sideQuestion(instructions, text, signal, { recordedByCaller: true });
+        const answer = await ask();
+        const asleep = !this.loaded && (serverElsewhere || sideQuestionServer(host) === null);
+        if (answer !== null || !asleep || signal?.aborted) return answer;
+        await this.inMemory(null, this.boundToLocalModel(taskId));
+        return ask();
+      },
       isAvailable: () => {
         const ok = this.hasLocalModelSync() || this.inferenceServerIsHere();
         return Promise.resolve(
@@ -1133,14 +1149,7 @@ export class LocalEngine {
     if (this.loaded && this.resting) this.restingNow();
     if (this.loaded || this.loading || this.unloading) return false;
     if (this.disposed || this.refusedForCard || !this.hasLocalModelSync()) return false;
-    this.resting = true;
-    const load = this.loadNoting(null, false).finally(() => {
-      this.loading = null;
-    });
-    this.loading = load;
-    await load;
-    // A message that came meanwhile has taken it over, and its own end starts the countdown.
-    if (this.resting) this.restingNow();
+    await this.inMemory(null, false);
     return true;
   }
 
@@ -1369,13 +1378,41 @@ export class LocalEngine {
     systemPrompt: string,
     sessionOptions: { download?: boolean } = {},
   ): Promise<LlamaChatSession> {
+    const loaded = await this.inMemory(systemPrompt, sessionOptions.download !== false);
+    // Begun over, or loaded for something else than a turn: this turn gives the instructions.
+    if (loaded.stale && this.loaded === loaded) {
+      instructStaleSession(this.sessionHost(), loaded, systemPrompt);
+    }
+    return loaded.session;
+  }
+
+  /**
+   * A session with her own model for a call that brings all it is to know: it neither sees her
+   * conversation nor leaves anything in it. Disposing of it frees its memory.
+   */
+  private async apartLocalSession(
+    instructions: string,
+    { download, contextMax }: { download: boolean; contextMax?: number },
+  ): Promise<ChatSessionLike> {
+    const loaded = await this.inMemory(null, download);
+    const worker = await openLocalWorker(this.sideWorkHost(), loaded, instructions, { contextMax });
+    return sessionOfWorker(worker);
+  }
+
+  /**
+   * Her own model in memory, loaded first if it is not. Without `instructions` it is not for a
+   * turn of hers: a model loaded so has no conversation open yet, and rests at once.
+   */
+  private async inMemory(instructions: string | null, mayDownload: boolean): Promise<Loaded> {
     if (this.disposed) throw new Error("The engine has been shut down.");
-    const mayDownload = sessionOptions.download !== false;
     if (!mayDownload && !this.loaded && !this.loading && !this.hasLocalModelSync()) {
       throw new Error(LOCAL_MODEL_NOT_HERE);
     }
-    this.cancelIdleUnload();
-    this.resting = false;
+    const forTurn = instructions !== null;
+    if (forTurn) {
+      this.cancelIdleUnload();
+      this.resting = false;
+    }
     // Being put away right now: wait, then load afresh, instead of taking a session
     // that is about to be thrown out.
     while (this.unloading) await this.unloading.catch(() => undefined);
@@ -1384,21 +1421,17 @@ export class LocalEngine {
       await this.loading.catch(() => undefined);
     }
     if (this.disposed) throw new Error("The engine has been shut down.");
-    if (this.loaded) {
-      if (this.loaded.stale) instructStaleSession(this.sessionHost(), this.loaded, systemPrompt);
-      return this.loaded.session;
-    }
+    if (this.loaded) return this.loaded;
     // A reply waiting on a repair's load makes it a load the reply needs: it is never stopped.
     if (this.loading) this.loadingForRepairOnly = false;
-    this.loading ??= this.loadNoting(systemPrompt, mayDownload).finally(() => {
+    else if (!forTurn) this.resting = true;
+    this.loading ??= this.loadNoting(instructions, mayDownload).finally(() => {
       this.loading = null;
     });
     const loaded = await this.loading;
-    // A load begun by a repair brings no instructions of its own: this turn gives them.
-    if (loaded.stale && this.loaded === loaded) {
-      instructStaleSession(this.sessionHost(), loaded, systemPrompt);
-    }
-    return loaded.session;
+    // A message that came meanwhile has taken it over, and its own end starts the countdown.
+    if (!forTurn && this.resting) this.restingNow();
+    return loaded;
   }
 
   /**
