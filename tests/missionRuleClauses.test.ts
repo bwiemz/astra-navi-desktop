@@ -17,6 +17,7 @@ import {
 } from "../src/core/missionConstraints.ts";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { MissionBoard, planMission } from "../src/core/missionPlan.ts";
+import { measureGrowth, superLinear } from "./helpers/growth.ts";
 
 const commandAllowed = (goal: string, command: string): boolean =>
   checkCommandAgainstConstraints(command, extractMissionConstraints(goal)).allowed;
@@ -339,6 +340,17 @@ describe("no changes as an instruction or as a description", () => {
     expect(commandAllowed(goal, "npm install")).toBe(false);
     expect(writeAllowed(goal, "a.ts")).toBe(true);
     expect(writeAllowed(goal, "b.ts")).toBe(false);
+  });
+
+  it("splits a goal with a long run of blanks in time that grows with its length", () => {
+    const blanks = measureGrowth(
+      "blanks between two clauses",
+      (size) => `Fix a.ts${" ".repeat(size)}and make no changes to b.ts`,
+      extractMissionConstraints,
+      { small: 1_000, large: 4_000 },
+    );
+    expect(superLinear([blanks])).toEqual([]);
+    expect(writeAllowed(`Fix a.ts${" ".repeat(500)}and do not edit b.ts`, "b.ts")).toBe(false);
   });
 
   it("still plans the work named next to a description", () => {

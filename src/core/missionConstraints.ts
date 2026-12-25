@@ -695,7 +695,9 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
   return expanded;
 }
 
+/** `splitRe` matches one run of whitespace and what must follow it, so each run is tried once. */
 function splitOutsideQuotesAndParens(input: string, splitRe: RegExp): string[] {
+  const here = new RegExp(splitRe.source, `${splitRe.flags.replace(/[gy]/g, "")}y`);
   const result: string[] = [];
   let start = 0;
   let inSingle = false;
@@ -723,10 +725,10 @@ function splitOutsideQuotesAndParens(input: string, splitRe: RegExp): string[] {
     else if (!inSingle && !inDouble && !inBacktick) {
       if (ch === "(") parenDepth += 1;
       else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
-      else if (parenDepth === 0 && /\s/.test(ch)) {
-        const tail = input.slice(i);
-        const m = splitRe.exec(tail);
-        if (m && m.index === 0) {
+      else if (parenDepth === 0 && /\s/.test(ch) && !/\s/.test(prev)) {
+        here.lastIndex = i;
+        const m = here.exec(input);
+        if (m) {
           const left = input.slice(start, i).trim();
           if (left) result.push(left);
           start = i + m[0].length;
