@@ -116,22 +116,26 @@ export function writtenOut(word: string, home: string): string {
 /** The system opens no file or folder by a longer path. */
 export const MAX_PATH_LENGTH = process.platform === "win32" ? 32_767 : 4_096;
 
+/** Where a folder is with no link on the way to it: what a program takes it for that is in it. */
+export function physical(folder: string): string {
+  if (folder.length > MAX_PATH_LENGTH || nameOnAnotherMachineSync(folder) !== null) return folder;
+  try {
+    return realpathSync.native(folder);
+  } catch {
+    return folder;
+  }
+}
+
 /**
  * Where a program finds `text`: `link/..` is the folder above the one the link leads to. The
- * shell's own `cd`, git's paths and all of Windows take the name before the `..` away instead.
+ * shell's own `cd`, the paths git is given and all of Windows take the name before the `..`
+ * away instead.
  */
 function asOpened(text: string, folder: string): string {
   if (text.length > MAX_PATH_LENGTH) return resolve(folder, text);
   let at = isAbsolute(text) ? "/" : folder;
   for (const name of text.split("/")) {
-    if (name === "..") {
-      const isElsewhere = nameOnAnotherMachineSync(at) !== null;
-      try {
-        at = dirname(isElsewhere ? at : realpathSync(at));
-      } catch {
-        at = dirname(at);
-      }
-    } else at = resolve(at, name);
+    at = name === ".." ? dirname(physical(at)) : resolve(at, name);
   }
   return at;
 }

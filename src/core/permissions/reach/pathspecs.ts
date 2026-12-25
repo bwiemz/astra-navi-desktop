@@ -154,17 +154,19 @@ export function limitsOf(words: readonly string[], none: string, at: LimitsFrom)
   const { folder, loose, top, home, magic } = at;
   const including: Limits["takes"][] = [];
   const without: PathPattern[] = [];
+  let isMistaken = false;
   const add = (word: string, given = magic): void => {
     const spec = readPathspec(word, given);
     // Where it is from a folder that is not known, or what it is, cannot be told.
     const isKnown = spec.known && (!loose || spec.fromTop);
     const pattern = isKnown ? patternOf(spec, folder, top) : null;
+    // With a path outside of its repository, left out or not, git shows nothing at all.
+    isMistaken ||= isKnown && !spec.fromTop && pattern === null;
     if (spec.excludes) {
       // One that is not known up front leaves nothing out, nor does one the shell acts on.
       if (pattern && !hasMark(word)) without.push(pattern);
       return;
     }
-    // Git shows nothing of what is outside of its repository.
     if (pattern) including.push((path, isFolder) => takesSome(pattern, path, isFolder));
     else including.push(() => (isKnown ? "no" : "maybe"));
     // What the shell itself makes of a wildcard are names, each with all that is in it.
@@ -185,6 +187,7 @@ export function limitsOf(words: readonly string[], none: string, at: LimitsFrom)
   return {
     words: [...words, none],
     takes: (path, isFolder) => {
+      if (isMistaken) return "no";
       if (without.some((pattern) => takesAll(pattern, path, isFolder))) return "no";
       let taken: Taken = "no";
       for (const takes of including) {

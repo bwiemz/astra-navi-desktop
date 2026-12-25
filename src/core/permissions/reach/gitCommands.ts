@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
 import type { FileReading } from "./fileCommands.ts";
@@ -9,6 +9,7 @@ import {
   hasMark,
   locate,
   MAX_PATH_LENGTH,
+  physical,
   ReadArgs,
   writtenOut,
   type FlagSpec,
@@ -108,6 +109,8 @@ const PATCH_FLAGS = [
   "p", "u", "patch", "U", "unified", "patch-with-stat", "patch-with-raw", "c", "cc", "dd",
   "remerge-diff", "binary", "L", "diff-merges",
 ]; // prettier-ignore
+/** Of these `stash show` takes `-u` for the files git was not told of. */
+const STASH_PATCH_FLAGS = PATCH_FLAGS.filter((flag) => flag !== "u");
 /** What takes all of the above back when it comes after them. */
 const NO_PATCH = ["s", "no-patch"];
 /** With one of these and none of the above, only names, sizes and counts are printed. */
@@ -131,6 +134,10 @@ export interface GitReading extends FileReading {
   subcommand: string;
 }
 
+function isOutside(way: string): boolean {
+  return isAbsolute(way) || /^\.\.(?:[\\/]|$)/.test(way);
+}
+
 /** The top folder of the repository `folder` is in, or `folder` itself outside of one. */
 function repositoryTop(folder: string): string {
   if (nameOnAnotherMachineSync(folder) !== null) return folder;
@@ -140,11 +147,46 @@ function repositoryTop(folder: string): string {
   }
 }
 
+/** Whether there surely is no folder at `path`. */
+function isMissing(path: string): boolean {
+  if (nameOnAnotherMachineSync(path) !== null) return false;
+  try {
+    return !(statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false);
+  } catch {
+    return false;
+  }
+}
+
+/** Paths of one line that are looked up for a link that leads into the repository. */
+const MAX_LED_IN = 200;
+
+/**
+ * Paths that lead into the repository through a link outside of it (`~/link/app`), as they are
+ * from `top`: git takes them for what is in it, and all others outside for a mistake.
+ */
+function ledInto(top: string): (word: string) => string {
+  let left = MAX_LED_IN;
+  return (word) => {
+    if (!isAbsolute(word) || word.length > MAX_PATH_LENGTH) return word;
+    const names = resolve(word).split(sep);
+    if (!isOutside(relative(top, names.join(sep)))) return word;
+    if (nameOnAnotherMachineSync(word) !== null) return word;
+    for (let end = 2; end <= names.length; end += 1) {
+      left -= 1;
+      if (left < 0) return ANY;
+      if (physical(names.slice(0, end).join(sep)) === top) return join(top, ...names.slice(end));
+    }
+    return word;
+  };
+}
+
 export function gitReading(line: readonly string[], setting: GitSetting): GitReading {
   const { home, variable, changed } = setting;
   // Git takes `~` for a name like any other: the shell has written it out before.
   const args = line.map((word) => writtenOut(word, home));
-  let { folder, loose } = setting;
+  let { loose } = setting;
+  // To git a folder is where it really is, also when the shell went there through a link.
+  let folder = physical(setting.folder);
   let workTree = variable("GIT_WORK_TREE");
   let gitDir = variable("GIT_DIR");
   const magic = new Set<PathspecMagic>();
@@ -159,6 +201,7 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
   }
   let at = 0;
   let moves = 0;
+  let isNowhere = false;
   for (; at < args.length && (args[at] ?? "").startsWith("-"); at += 1) {
     const read = new ReadArgs(args.slice(at, at + 2), GLOBAL_FLAGS);
     const item = read.items[0];
@@ -167,12 +210,16 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
       moves += 1;
       if (moves > MAX_MOVES) {
         // It may end anywhere.
-        ({ folder } = setting);
+        folder = physical(setting.folder);
         loose = true;
         continue;
       }
-      const target = locate(item.value ?? "", folder, loose, home);
-      folder = target.path;
+      const value = item.value ?? "";
+      const target = locate(value, folder, loose, home, true);
+      // `nope/..` is nowhere when there is no `nope`: it is looked up as it is written.
+      const written = isAbsolute(value) ? value : `${folder}/${value}`;
+      isNowhere ||= !loose && !hasMark(value) && isMissing(written);
+      folder = physical(target.path);
       loose = target.rest.length > 0;
     } else if (item.flag === "work-tree") workTree = item.value ?? undefined;
     else if (item.flag === "git-dir") gitDir = item.value ?? undefined;
@@ -181,18 +228,25 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
     if (item.value !== null && read.items.length === 1 && args[at + 1] === item.value) at += 1;
   }
   const subcommand = (args[at] ?? "").toLowerCase();
-  const rest = args.slice(at + 1);
+  // It does not start where there is no such folder.
+  if (isNowhere && changed === "nothing") {
+    return { subcommand, operands: [], prints: [] };
+  }
   /** A place the line names, when it is known up front. */
   const placeOf = (text: string | undefined): string | null => {
-    const place = text === undefined ? null : locate(text, folder, loose, home);
+    const place = text === undefined ? null : locate(text, folder, loose, home, true);
     return place && place.rest.length === 0 ? place.path : null;
   };
-  const tree = placeOf(workTree);
-  const kept = placeOf(gitDir);
+  const treePlace = placeOf(workTree);
+  const tree = treePlace && physical(treePlace);
+  const keptPlace = placeOf(gitDir);
+  // `.git` may itself be a link: it is the folder it is in that has the files.
+  const kept = keptPlace && join(physical(dirname(keptPlace)), basename(keptPlace));
   const natural =
     kept === null ? repositoryTop(folder) : basename(kept) === ".git" ? dirname(kept) : kept;
   // With only the repository named, the folder git runs in is taken for its work tree.
   const top = tree ?? (kept === null ? natural : folder);
+  const rest = args.slice(at + 1).map(ledInto(top));
   const own: Repository = { folder, loose, home, top, magic, changed };
   const readIn = (repository: Repository): GitReading => ({
     ...new GitCommand(subcommand, rest, repository, args.slice(0, at + 1)).reading(),
@@ -203,7 +257,15 @@ export function gitReading(line: readonly string[], setting: GitSetting): GitRea
   // What git keeps has its names from the work tree it was made in. Compared with another one,
   // any file of it may differ.
   const compared = changed === "nothing" ? "files" : changed;
-  const there = readIn({ ...own, folder: natural, top: natural, changed: compared });
+  // From below that work tree a path (`../app`) is of another folder than it is from the top.
+  const isBelow = folder !== top && !isOutside(relative(top, folder));
+  const there = readIn({
+    ...own,
+    folder: natural,
+    loose: loose || isBelow,
+    top: natural,
+    changed: compared,
+  });
   if (!IN_WORK_TREE.has(subcommand)) return there;
   return { subcommand, operands: [...there.operands, ...readIn(here).operands] };
 }
@@ -420,11 +482,11 @@ class GitCommand {
       read.items.some(
         (item) => "flag" in item && !/^(?:u|include-untracked|only-untracked)$/.test(item.flag),
       );
-    const byItself =
-      SHOW_CHANGES.has(subcommand) || (subcommand === "stash" && inner === "show" && told);
+    const isStash = subcommand === "stash" && inner === "show";
+    const byItself = SHOW_CHANGES.has(subcommand) || (isStash && told);
     const last = (flags: readonly string[]): number =>
       read.items.findLastIndex((item) => "flag" in item && flags.includes(item.flag));
-    const patched = last(PATCH_FLAGS);
+    const patched = last(isStash ? STASH_PATCH_FLAGS : PATCH_FLAGS);
     const shows =
       patched === -1 ? byItself && last(OUTLINE_FLAGS) === -1 : patched > last(NO_PATCH);
     if (shows) {
@@ -446,10 +508,9 @@ class GitCommand {
     const { folder, loose, home, top } = this.at;
     // A wildcard may well stand for two.
     if (words.length !== 2 && !words.some(hasMark)) return false;
-    const isAbove = (way: string): boolean => isAbsolute(way) || /^\.\.(?:[\\/]|$)/.test(way);
     const depth = relative(top, folder).split(sep).filter(Boolean).length;
     return words.some((word) => {
-      if (isAbove(relative(top, locate(word, folder, loose, home).path))) return true;
+      if (isOutside(relative(top, locate(word, folder, loose, home).path))) return true;
       // `../ws` is outside as well, though it leads back in: git goes by what is written.
       let left = isAbsolute(word) ? Infinity : depth;
       return word.split("/").some((name) => {
