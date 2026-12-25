@@ -905,7 +905,11 @@ class LineReader {
       // What was put together so far is written out again for each of several values.
       const again = next.length === 1 ? 0 : made.reduce((sum, value) => sum + value.length, 0);
       if (!this.spend(made.length + length + again * next.length)) return [ANY];
-      made = made.flatMap((start) => next.map((value) => start + value));
+      const [start = ""] = made;
+      made =
+        made.length === 1 && next.length === 1
+          ? [start + only]
+          : made.flatMap((one) => next.map((value) => one + value));
       if (made.length > MAX_VALUES) made = [ANY];
     }
     return unique(made);
