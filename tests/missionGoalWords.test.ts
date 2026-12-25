@@ -148,6 +148,59 @@ describe("goals a mission has no result for", () => {
   });
 
   it.each([
+    "Summarize a.txt in b.md",
+    "Summarize a.txt and save it to b.md",
+    "Read a.txt and summarize its contents in b.md",
+    "Never delete a.txt; summarize it in b.md",
+    "Read a.txt. Write a summary of it to b.md",
+  ])("but an answer that has a file to go to is a report: %s", (goal) => {
+    const { nodes } = decomposeNaturalLanguageGoal({ goal });
+    expect(nodes.filter((n) => n.capability === "CodeAct").flatMap((n) => n.scopedInputs?.["edits"] ?? [])).toEqual([expect.objectContaining({ op: "extract_report", relativePath: "b.md", sourcePath: "a.txt" })]);
+  });
+
+  const refusals = (goal: string): string[] =>
+    decomposeNaturalLanguageGoal({ goal }).nodes.flatMap((n) => (n.scopedInputs?.["editIntent"] as { reason?: string } | undefined)?.reason ?? []);
+
+  it("reads no file that the goal says not to read, however the report is asked for", () => {
+    for (const goal of [
+      "Don't read a.txt. Write a summary of it to b.md",
+      "Don't read a.txt. Write a summary of a.txt to b.md",
+      "Never open a.txt; summarize it in b.md",
+      "Don't change or read a.txt. Create b.md with port from a.txt",
+      "Don't read a.txt but write a summary of a.txt to b.md",
+      "Don't read any files. Write a summary of a.txt to b.md",
+      "Avoid reading .txt files. Write a summary of a.txt to b.md",
+      "Don't read anything except c.txt. Write a summary of a.txt to b.md",
+      "Read a.txt and c.txt. Don't open a.txt.",
+    ]) {
+      expect(refusals(goal), goal).toEqual([expect.stringMatching(/^Your goal says ".*", and I would have to read "a\.txt"/)]);
+    }
+    expect(refusals("Write a summary of private/a.txt to b.md. Never look inside the private folder.")).toEqual([expect.stringContaining('"private/a.txt"')]);
+  });
+
+  it.each([
+    "Don't read c.txt. Write a summary of a.txt to b.md",
+    "Without reading c.txt, write a summary of a.txt to b.md",
+    "Don't read anything except a.txt. Write a summary of a.txt to b.md",
+    "Don't read any file but a.txt; write a summary of a.txt to b.md",
+    "Don't read any other files. Write a summary of a.txt to b.md",
+    "Don't just read a.txt; write a summary of it to b.md",
+    "Don't open b.md. Write a summary of a.txt to b.md",
+    "Avoid reading .env files. Write a summary of a.txt to b.md",
+    "Don't touch a.txt. Write a summary of it to b.md",
+    "Read a.txt. Never touch c.txt. Write a summary of it to b.md",
+  ])("still reads the file that may be read: %s", (goal) => {
+    expect(refusals(goal)).toEqual([]);
+    const { nodes } = decomposeNaturalLanguageGoal({ goal });
+    expect(nodes.filter((n) => n.capability === "CodeAct").flatMap((n) => n.scopedInputs?.["edits"] ?? [])).toEqual([expect.objectContaining({ relativePath: "b.md", sourcePath: "a.txt" })]);
+  });
+
+  it("does not take a source for the file to write to", () => {
+    expect(goalResult("Summarize the errors in build.log", { "build.log": "error: x\n" })).toMatch(/^REFUSED .*Write a summary of build\.log/);
+    expect(goalOnFile('Write "a summary of it" to a.txt', "a.txt", "")).toBe("a summary of it");
+  });
+
+  it.each([
     ["Check a.txt and replace foo with bar in a.txt", "foo\n", "bar\n"],
     ["Open a.txt and replace foo with bar", "foo\n", "bar\n"],
     ["Look at a.txt and replace foo with bar", "foo\n", "bar\n"],

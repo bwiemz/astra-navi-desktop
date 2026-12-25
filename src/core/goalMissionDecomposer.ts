@@ -20,7 +20,7 @@ import {
   type ConstraintCheckResult,
   type MissionNegativeConstraints,
 } from "./missionConstraints.ts";
-import { GOAL_HELP, goalClauses, isFiller, isManner } from "./missionGoalSteps.ts";
+import { GOAL_HELP, goalClauses, isFiller, isManner, rulesAgainstReading } from "./missionGoalSteps.ts";
 import { protectedLinesFor, protectionsFor, takeLineProtections } from "./missionLineProtections.ts";
 import { describeSpans, maskQuotedText, spansInclude } from "./missionLineRefs.ts";
 import {
@@ -417,7 +417,10 @@ function whyUnclear(words: string): string | null {
   const masked = maskQuotedText(words);
   const said = words.slice(0, 160);
   if (/\blines?\b/i.test(masked) && !REMARK_ABOUT_LINES_RE.test(masked) && !LEADS_WITH_CHANGING_RE.test(masked)) {
-    return `I could not tell which lines "${said}" means. Write the line number, such as "on line 2" or "on lines 2-4".`;
+    const number = /\blines?\s+(\d+)/i.exec(masked)?.[1];
+    return number
+      ? `I could not tell what "${said}" asks for. To change only that line, write "on line ${number}"; to keep it as it is, write "leave line ${number} alone".`
+      : `I could not tell which lines "${said}" means. Write the line number, such as "on line 2" or "on lines 2-4".`;
   }
   const isPart = masked !== words || FRAGMENT_WITH_FILE_RE.test(words) || /\b(?:too|either|as\s+well)$/i.test(words) || (LEADS_WITH_CHANGING_RE.test(masked) && /\blines?\b/i.test(masked));
   return isPart ? `I could not turn "${said}" into a step. ${GOAL_HELP}` : null;
@@ -999,16 +1002,28 @@ export function decomposeNaturalLanguageGoal(
   if (vagueRule !== undefined && nodes.some(isEdit)) {
     refuse(`I need the number of the line in "${vagueRule.slice(0, 160)}", such as "leave line 3 alone".`, vagueRule);
   }
-  // Only looking is no result when the goal asked for more than that.
   const isLooking = (n: HtnLeafNodeSpec): boolean => n.scopedInputs?.["phase"] === "scope_audit";
+  const filesRead = nodes.flatMap((n) => [
+    ...(isLooking(n) && n.scopedInputs?.["supporting"] !== true ? extractMentionedFiles(String(n.scopedInputs?.["query"] ?? "")) : []),
+    ...((n.scopedInputs?.["edits"] ?? []) as readonly SurgicalFileEdit[]).flatMap((edit) => (edit.op === "extract_report" && edit.sourcePath ? [edit.sourcePath] : [])),
+  ]);
+  const ruleAgainstReading = rulesAgainstReading(goal);
+  for (const path of new Set(filesRead)) {
+    const rule = ruleAgainstReading(path);
+    if (rule === undefined) continue;
+    refuse(`Your goal says "${rule.slice(0, 160)}", and I would have to read "${path}" for the rest of it. Leave one of the two out.`, rule);
+    break;
+  }
+  // Only looking is no result when the goal asked for more than that.
   const isExternal = (n: HtnLeafNodeSpec): boolean => n.scopedInputs?.["phase"] === "external_submit";
   if (withoutCommand !== undefined && nodes.every((n) => isLooking(n))) {
     refuse(`I found no command that a mission can run for "${withoutCommand.slice(0, 160)}". Name one, for example: Run npm test.`, withoutCommand);
   } else if (nodes.length > 0 && nodes.every((n) => isLooking(n) || isExternal(n))) {
     const question = orderedClauses.find((c) => (WANTS_ANSWER_RE.test(c) || ASKS_RE.test(c)) && !isNegativeClause(c));
     if (question !== undefined && !nodes.some(isExternal)) {
+      const example = [...lastMentionedFiles, ...extractMentionedFiles(goal)].find((file) => ruleAgainstReading(file) === undefined);
       refuse(
-        `A mission changes files, runs commands and writes reports; it has no place to answer "${question.slice(0, 160)}". Ask me in the chat, or have the answer written down, for example: Write a summary of ${lastMentionedFiles[0] ?? "README.md"} to report.md.`,
+        `A mission changes files, runs commands and writes reports; it has no place to answer "${question.slice(0, 160)}". Ask me in the chat, or have the answer written down, for example: Write a summary of ${example ?? "README.md"} to report.md.`,
         question,
       );
     } else if (leftOut[0] !== undefined && !nodes.some(isExternal)) {

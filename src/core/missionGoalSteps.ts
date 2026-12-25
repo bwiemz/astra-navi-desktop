@@ -1,4 +1,4 @@
-import { FILE_PATH_TOKEN_SOURCE, isNegativeClause, NAME_CHARS, splitGoalSegmentsDetailed } from "./missionConstraints.ts";
+import { extractMentionedFiles, FILE_PATH_TOKEN_SOURCE, type GoalSegment, isNegativeClause, NAME_CHARS, splitGoalSegmentsDetailed } from "./missionConstraints.ts";
 import { findNumberedReferences, maskQuotedText, NUMBER_SOURCE } from "./missionLineRefs.ts";
 
 /**
@@ -35,6 +35,8 @@ const SAVES_IT_RE = has(
 const EXTRACT_LEAD_RE = has(`^${FILLER}(?:extract|pull|get|copy|collect|gather|take|list|find|read)\\b`);
 const LOOKS_AT_RE = has(`^${FILLER}(?:read|open|inspect|summari[sz]e|analy[sz]e|review|check|look\\s+at|go\\s+through|scan)\\s+(?:the\\s+)?(?:file\\s+)?(${FILE})[.\\s]*$`);
 const WRITES_ABOUT_IT_RE = has(`^${FILLER}(?:write|create|save|generate|make|produce)\\b`);
+const SUMMARIZES_INTO_RE = has(`^${FILLER}summari[sz]e\\s+((?:(?:the\\s+)?contents?\\s+of\\s+)?(?:the\\s+file\\s+)?${FILE}|it|its\\s+contents?|this|that|the\\s+(?:file|contents?))\\s+(?:in|into|to|as|and\\s+(?:save|write|put|store)\\s+(?:it|that|this|the\\s+summary)\\s+(?:in|into|to|as))\\s+(?:a\\s+|the\\s+)?(?:(?:new\\s+)?(?:file|report)\\s+)?(?:named\\s+|called\\s+)?(${FILE})[.\\s]*$`);
+const SUMMARY_OF_IT_RE = /\b(?:summary|report|overview)\s+(?:of|about|on|from)\s+(it|its\s+contents?|this|that|the\s+(?:file|contents?))\b(?!\s+(?:of|in)\b)/i;
 const FINDS_RE = has(`^${FILLER}(?:find|locate|look\\s+for|search\\s+for)\\s+(?:all\\s+|every\\s+|each\\s+)?(?:the\\s+)?(?:occurrences?\\s+of\\s+|(?:word|text)\\s+)?(.+?)(\\s+(?:in|on|inside|within)\\s+.+)?$`);
 const CHANGES_IT_RE = has(`^(${FILLER}(?:replace|change|swap|turn|rename)\\s+)(?:it|them|that|this|those|these|each(?:\\s+of\\s+them)?|all\\s+of\\s+them)(\\s+(?:with|by|to|into)\\s+.+)$`);
 
@@ -109,21 +111,40 @@ function splitBehindPlace(text: string): string[] {
   return [text];
 }
 
+/** "Summarize a.txt in b.md" as the report it asks for; `about` is the file that was named last. */
+function spellOutSummary(text: string, about: string | undefined): string {
+  const into = SUMMARIZES_INTO_RE.exec(text);
+  const asked = into ? `Write a summary of ${into[1]?.replace(/^(?:the\s+)?contents?\s+of\s+/i, "") ?? ""} to ${into[2] ?? ""}` : text;
+  const it = about === undefined ? null : SUMMARY_OF_IT_RE.exec(maskQuotedText(asked));
+  if (!it?.[1]) return asked;
+  const end = it.index + it[0].length;
+  return `${asked.slice(0, end - it[1].length)}${about ?? ""}${asked.slice(end)}`;
+}
+
+/** "Except a.txt" and "other than a.txt" are an exception to what stands before them. */
+function isException(segment: GoalSegment | undefined): boolean {
+  return segment?.contrastiveAllowance === true && !ANY_VERB_LEAD_RE.test(segment.text);
+}
+
 /** Splits a goal into its steps. `skip` holds the parts that are restrictions, not steps. */
 export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
   const out: string[] = [];
   let joinable = false;
   let restricted = false;
   const segments = splitGoalSegmentsDetailed(goal).flatMap((segment) => {
-    // "Except a.txt" and "other than a.txt" are an exception to what stands before them.
-    const excepts = segment.contrastiveAllowance === true && !ANY_VERB_LEAD_RE.test(segment.text);
+    const excepts = isException(segment);
     return skip.has(segment.text.toLowerCase())
       ? [{ text: segment.text, commaContinuation: false, restricts: true, excepts }]
       : splitBehindPlace(segment.text.trim()).map((text, i) => ({ text, commaContinuation: segment.commaContinuation && i === 0, restricts: false, excepts }));
   });
+  // null: more than one file was named, so "it" could be any of them.
+  let about: string | null | undefined;
   for (const segment of segments) {
-    const { text } = segment;
-    if (!text) continue;
+    if (!segment.text) continue;
+    const text = segment.restricts ? segment.text : spellOutSummary(segment.text, about ?? undefined);
+    const [named, other] = extractMentionedFiles(text);
+    // "Read a.txt, never touch b.txt, write a summary of it": a rule names what is not meant.
+    if (named !== undefined && (!segment.restricts || about === undefined)) about = other === undefined && !/\s/.test(named) ? named : null;
     if (segment.restricts) {
       joinable = false;
       restricted = true;
@@ -191,5 +212,43 @@ export function isManner(clause: string): boolean {
 export function isFiller(clause: string): boolean {
   // The end of a mission is always reported.
   if (/^(?:(?:and|then)\s+)*(?:let\s+me\s+know|tell\s+me|notify\s+me|report\s+back)(?:\s+(?:when|once|if|after|as\s+soon\s+as)\b.*)?[\s.!]*$/i.test(clause)) return true;
-  return /^(?:(?:please|thanks?|thank\s+you|cheers|ok(?:ay)?|then|and|also|finally|hello|hi|hey|astra|navi)[\s,.!]*)+$/i.test(clause);
+  // Brackets, a dash or "but" are what is left of a rule that was taken out.
+  if (!/[\p{L}\p{N}]/u.test(clause)) return true;
+  return /^[\s(,-]*(?:(?:please|thanks?|thank\s+you|cheers|ok(?:ay)?|then|and|but|also|finally|hello|hi|hey|astra|navi)[\s,.!)-]*)+$/i.test(clause);
+}
+
+const MUST_NOT_READ_RE =
+  /\b(?:do\s+not|don['\u2019]?t|never|must\s+not|should\s+not|avoid|without)\s+(?:ever\s+)?(?:\w+(?:\s*,\s*(?:(?:or|and|nor)\s+)?|\s+(?:or|and|nor)\s+)){0,4}(?:read(?:ing)?|open(?:ing)?|look(?:ing)?\s+(?:at|in|into|inside|through)|inspect(?:ing)?|view(?:ing)?|access(?:ing)?|scan(?:ning)?)\b/i;
+const BUT_THESE_RE = /\b(?:except(?:\s+for)?|but|other\s+than|besides|apart\s+from|outside(?:\s+of)?)\b/i;
+const ANY_FILE_RE = /^\s*(?:(?:any|all|every|the|of|my)\s+)*(?:anything|everything|files?)\b[\s.!]*$/i;
+
+/** Whether `words` name `path`, by its name, one of its folders or its ending (".env files"). */
+function namesPath(words: string, path: string): boolean {
+  const parts = path.toLowerCase().split("/");
+  const quoted = [...words.matchAll(/["'`]([^"'`]+)["'`]/g)].map((m) => m[1] ?? "");
+  return [...quoted, ...words.split(/[\s,;:"'`()]+/)].some((word) => {
+    const name = word.toLowerCase().replace(/^\.\//, "").replace(/[/.!?]+$/, "");
+    if (!name) return false;
+    if (/^\*?\.\w+$/.test(name)) return path.toLowerCase().endsWith(name.replace("*", ""));
+    return parts.includes(name) || `${path.toLowerCase()}/`.startsWith(`${name}/`);
+  });
+}
+
+/**
+ * Finds the rule of a goal that forbids reading a path, such as "don't read notes.txt" or "never
+ * look inside private/". A step reads its source before anything is shown for approval, so nobody
+ * else can stop it.
+ */
+export function rulesAgainstReading(goal: string): (path: string) => string | undefined {
+  const segments = splitGoalSegmentsDetailed(goal);
+  const rules = segments.flatMap((segment, i) => {
+    const verb = isNegativeClause(segment.text) ? MUST_NOT_READ_RE.exec(maskQuotedText(segment.text)) : null;
+    if (!verb) return [];
+    const behind = segment.text.slice(verb.index + verb[0].length);
+    const but = BUT_THESE_RE.exec(maskQuotedText(behind));
+    const allowed = but ? [behind.slice(but.index + but[0].length)] : [];
+    for (let next = i + 1; isException(segments[next]); next++) allowed.push(segments[next]?.text ?? "");
+    return [{ words: segment.text, named: but ? behind.slice(0, but.index) : behind, allowed }];
+  });
+  return (path) => rules.find(({ named, allowed }) => !allowed.some((words) => namesPath(words, path)) && (ANY_FILE_RE.test(named) || namesPath(named, path)))?.words;
 }

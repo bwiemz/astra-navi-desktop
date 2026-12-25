@@ -41,7 +41,7 @@ const LEAD_RE = new RegExp(`(${CONNECTIVE_SOURCE})\\b(?:${HANDS_OFF_SOURCE}|${KE
 const KEPT_TAIL_RE =
   /^\s+(?:alone|untouched|unchanged|unmodified|unedited|intact|as[\s-]is|as\s+(?:it|they)\s+(?:is|are|was|were)|the\s+(?:way\s+(?:it|they)\s+(?:is|are)|same)|exactly\s+as\s+(?:it|they)\s+(?:is|are)|out(?:\s+of\s+(?:it|this))?|be)\b/i;
 const MUST_STAY_RE =
-  /^\s+(?:must|should|has\s+to|have\s+to|needs?\s+to|is\s+to|are\s+to)\s+(?:(?:stay|remain|be\s+(?:left|kept))(?:\s+(?:the\s+same|as\s+(?:it|they)\s+(?:is|are)|as[\s-]is|unchanged|untouched|alone|intact))?|not\s+(?:be\s+)?(?:chang|touch|edit|modif|alter)(?:e|ed|ied)?)\b/i;
+  /^\s+(?:(?:(?:must|should|has\s+to|have\s+to|needs?\s+to|is\s+to|are\s+to)\s+(?:stay|remain|be\s+(?:left|kept))|stays?|remains?)(?:\s+(?:the\s+same|as\s+(?:it|they)\s+(?:is|are)|as[\s-]is|unchanged|untouched|alone|intact))?|(?:must|should|has\s+to|have\s+to|needs?\s+to|is\s+to|are\s+to)\s+not\s+(?:be\s+)?(?:chang|touch|edit|modif|alter)(?:e|ed|ied)?)\b/i;
 const MAY_CHANGE_RE =
   /^\s+(?:should|may|must|can|could|will|shall|is\s+(?:allowed|supposed|meant)\s+to|are\s+(?:allowed|supposed|meant)\s+to|is\s+to|are\s+to|gets?|is|are)\s+(?:be\s+)?(?:chang|touch|edit|modif|alter|updat|replac)(?:e|ed|ied|y)?\b/i;
 const TOO_RE = /^\s+(?:at\s+all|either|too|as\s+well|please|also)\b/i;
