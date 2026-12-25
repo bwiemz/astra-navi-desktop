@@ -96,7 +96,8 @@ export const ONNX_VOICE_PRESETS: Record<string, OnnxVoicePreset> = {
 const SHARED_KOKORO_ENGINES = new Map<string, Promise<KokoroLikeEngine>>();
 /** How the shared engines leave the pool that counts them. */
 const SHARED_KOKORO_POOL_ENTRIES = new Map<string, () => void>();
-const WARMED_KOKORO_INFERENCE_KEYS = new Set<string>();
+/** The engines that have made a clause since they were loaded; the first one takes longer. */
+const WARMED_KOKORO_ENGINES = new WeakSet<KokoroLikeEngine>();
 
 /** Resolves an Astra voice design name or custom raw Kokoro voice ID to an ONNX voice profile. */
 export function resolveOnnxVoicePreset(
@@ -199,7 +200,6 @@ export class OnnxVoice implements VoiceBackend {
   static async disposeSharedEngines(): Promise<void> {
     const pendingList = [...SHARED_KOKORO_ENGINES.values()];
     SHARED_KOKORO_ENGINES.clear();
-    WARMED_KOKORO_INFERENCE_KEYS.clear();
     for (const leavePool of SHARED_KOKORO_POOL_ENTRIES.values()) leavePool();
     SHARED_KOKORO_POOL_ENTRIES.clear();
     for (const pending of pendingList) {
@@ -278,9 +278,11 @@ export class OnnxVoice implements VoiceBackend {
   async warm(options: { primeInference?: boolean } = {}): Promise<void> {
     const tts = await this.getEngine();
     // Its process may have ended since it was warmed: it is loaded and warmed again then.
-    const warmed = WARMED_KOKORO_INFERENCE_KEYS.has(this.cacheKey) && tts.isLoaded?.() !== false;
-    if (options.primeInference === true && !warmed) {
-      WARMED_KOKORO_INFERENCE_KEYS.add(this.cacheKey);
+    const warmed = WARMED_KOKORO_ENGINES.has(tts) && tts.isLoaded?.() !== false;
+    // A sentence that came while it loaded is a better trial than one nobody hears, which it
+    // would only have to wait for.
+    if (options.primeInference === true && !warmed && !this.synthesizing) {
+      WARMED_KOKORO_ENGINES.add(tts);
       const resolved = resolveOnnxVoicePreset(this.voice, "en");
       const pool = this.resolveOnnxPool();
       const runPrimer = () =>
@@ -295,7 +297,7 @@ export class OnnxVoice implements VoiceBackend {
           await runPrimer();
         }
       } catch {
-        WARMED_KOKORO_INFERENCE_KEYS.delete(this.cacheKey);
+        WARMED_KOKORO_ENGINES.delete(tts);
       }
     }
   }
@@ -356,10 +358,10 @@ export class OnnxVoice implements VoiceBackend {
         clause: string,
         opts: { voice: string; speed: number },
       ): Promise<{ audio: Float32Array; sampling_rate: number }> => {
-        if (pool) {
-          return pool.withLease(this.onnxPoolSessionId, () => tts.generate(clause, opts));
-        }
-        return tts.generate(clause, opts);
+        const generate = () => tts.generate(clause, opts);
+        const sound = await (pool ? pool.withLease(this.onnxPoolSessionId, generate) : generate());
+        WARMED_KOKORO_ENGINES.add(tts);
+        return sound;
       };
       const resolved = resolveOnnxVoicePreset(this.voice, language);
       const speedScale =
@@ -463,7 +465,6 @@ export class OnnxVoice implements VoiceBackend {
     this.engine = null;
     if (this.usesSharedEngine) {
       const shared = SHARED_KOKORO_ENGINES.get(this.cacheKey);
-      WARMED_KOKORO_INFERENCE_KEYS.delete(this.cacheKey);
       SHARED_KOKORO_POOL_ENTRIES.delete(this.cacheKey);
       if (shared) {
         SHARED_KOKORO_ENGINES.delete(this.cacheKey);
