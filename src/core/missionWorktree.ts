@@ -8,6 +8,7 @@ import {
   mkdtemp,
   readdir,
   realpath,
+  rename,
   rm,
   utimes,
   writeFile,
@@ -28,6 +29,15 @@ import {
   isSensitivePath,
 } from "./riskRules.ts";
 import { isInsideDataDir } from "./transientDirs.ts";
+import {
+  GITLINK_MODE,
+  parseRawDiff,
+  readsAsText,
+  readSections,
+  shortList,
+  splitNul,
+  type ChangedEntry,
+} from "./worktreeListing.ts";
 import { WORKER_NOTE_SUFFIX, WorktreeWorkers, type WorkerState } from "./worktreeWorkers.ts";
 
 /**
@@ -57,15 +67,34 @@ const DEFAULT_APPROVAL_TTL_MS = 5 * 60_000;
 const MAX_APPROVAL_TTL_MS = 10 * 60_000;
 const MAX_DIFF_PREVIEW_BYTES = 256 * 1024;
 const MAX_IGNORED_PATHS_LISTED = 50;
+const MAX_STAT_FILES = 200;
 const GIT_TIMEOUT_MS = 30_000;
 /** Reading every changed file of a copy into git's store takes longer than a question does. */
 const GIT_CAPTURE_TIMEOUT_MS = 120_000;
-/** A nested git repository in a tree: git keeps its commit number only, none of its files. */
-const GITLINK_MODE = "160000";
-const UNREADABLE_WHY = "they can't be read or are a git repository of their own";
+/** Enough for the names of a million files. Only what git really prints takes memory. */
+const GIT_MAX_OUTPUT_BYTES = 256 * 1024 * 1024;
+const UNREADABLE_WHY =
+  "they can't be read or are a git repository of their own (a submodule's commits must be pushed first)";
+/**
+ * What a look puts in git's store is thrown away again: packing it tightly would only cost time.
+ * Files past the threshold are not read into memory, and git then calls them binary unread.
+ */
+const LOOK_ARGS: readonly string[] = [
+  "-c",
+  "core.compression=0",
+  "-c",
+  "core.looseCompression=0",
+  "-c",
+  "pack.compression=0",
+  "-c",
+  "core.bigFileThreshold=32m",
+];
 /** Holds what a look at a copy needs for a moment (an index, new objects, the diff text). */
 const VIEW_DIR_PREFIX = ".view-";
 const VIEW_DIR_LEFTOVER_MS = 60 * 60_000;
+const NEUTRAL_REPOSITORY = "neutral";
+/** A file beside a copy's folder, named after it, that goes when the copy goes. */
+const KEPT_INDEX_SUFFIX = ".index";
 /** Kept in the copy's own git folder, so it goes when the copy goes. */
 const START_RECORD_FILE = "astra-mission-start.json";
 const MAX_START_RECORD_BYTES = 4096;
@@ -132,13 +161,15 @@ export interface WorktreeDiffPreview {
   hasChanges: boolean;
   changedFiles: string[];
   untrackedFiles: string[];
-  /** Files git ignores. A merge never carries them, and they go when the copy goes. */
+  /** Files git ignores, the first of them. A merge never carries them, and they go when the copy goes. */
   ignoredPaths: string[];
+  /** How many there are in all; a folder that is ignored as a whole counts once. */
+  ignoredCount: number;
   stat: string;
   unifiedDiff: string;
   /** True whenever `unifiedDiff` leaves anything out: see `cutFiles` and `unreadableFiles`. */
   truncated: boolean;
-  /** Changed files the diff shows in part or not at all, because it would be too long. */
+  /** Changed text files the diff shows in part or not at all. */
   cutFiles: string[];
   /** Files a merge could not carry, so it is refused: unreadable, or a git repository inside the copy. */
   unreadableFiles: string[];
@@ -336,7 +367,7 @@ function defaultGitExec(
         cwd: options.cwd,
         env: withGitSafetySettings(options.env ? { ...process.env, ...options.env } : process.env),
         timeout: options.timeoutMs ?? GIT_TIMEOUT_MS,
-        maxBuffer: 8 * 1024 * 1024,
+        maxBuffer: GIT_MAX_OUTPUT_BYTES,
         encoding: "utf8",
         windowsHide: true,
       },
@@ -353,50 +384,6 @@ function defaultGitExec(
   });
 }
 
-/** The entries of a `-z` listing. Names may hold anything but NUL: spaces, quotes, line breaks. */
-function splitNul(raw: string): string[] {
-  return raw.split("\0").filter((entry) => entry.length > 0);
-}
-
-interface ChangedEntry {
-  path: string;
-  status: string;
-  newMode: string;
-}
-
-/** Parses `git diff-tree --raw -z`: `:<mode> <mode> <sha> <sha> <status>` NUL `<path>` NUL. */
-function parseRawDiff(raw: string): ChangedEntry[] {
-  const tokens = splitNul(raw);
-  const out: ChangedEntry[] = [];
-  for (let i = 0; i + 1 < tokens.length; i += 2) {
-    const fields = (tokens[i] ?? "").split(" ");
-    out.push({ path: tokens[i + 1] ?? "", newMode: fields[1] ?? "", status: fields[4] ?? "" });
-  }
-  return out;
-}
-
-/**
- * Which files a cut diff leaves out, wholly or in part. The files come in the order of the raw
- * listing, each under its own `diff --git` line (a file that became a link, or the reverse, has
- * two). A file is whole only when the next one has begun. Content lines never start that way:
- * they begin with a space, `+`, `-` or `\`. Only a line feed ends a line here.
- */
-function filesLeftOut(shown: string, entries: readonly ChangedEntry[]): string[] {
-  const begun = shown.split("\n").filter((line) => line.startsWith("diff --git ")).length;
-  let sections = 0;
-  const out: string[] = [];
-  for (const entry of entries) {
-    sections += entry.status.startsWith("T") ? 2 : 1;
-    if (begun <= sections) out.push(entry.path);
-  }
-  return out;
-}
-
-function shortList(names: readonly string[], limit = 10): string {
-  const shown = names.slice(0, limit).join(", ");
-  return names.length > limit ? `${shown} and ${names.length - limit} more` : shown;
-}
-
 /** A copy's folder is always `<missionId>-<8 hex>`, whatever its worker did to the branches. */
 function missionIdOfCopy(folderName: string): string | null {
   const match = folderName.match(/^(.+)-[0-9a-f]{8}$/i);
@@ -408,11 +395,40 @@ function missionIdOfCopy(folderName: string): string | null {
   }
 }
 
+/** Where a copy stands, before its files are read. */
+interface CopyState {
+  head: string;
+  indexFile: string;
+  /** Changes whenever git writes the copy's index, which decides what counts as part of it. */
+  indexStamp: string;
+  objectsDir: string;
+}
+
 /** The full content of a copy at one moment, as git would commit it. */
 interface CopyContent {
   head: string;
   tree: string;
   unreadable: string[];
+}
+
+/** The difference between two trees, as the owner is shown it. */
+interface ShownChanges {
+  paths: string[];
+  nestedRepositories: ChangedEntry[];
+  stat: string;
+  text: string;
+  cutFiles: string[];
+}
+
+/**
+ * What the last look at a copy saw. Its index is kept too: with it git only reads the files
+ * that changed since, and a copy that did not change needs no new diff.
+ */
+interface LastLook {
+  indexStamp: string;
+  from: string;
+  tree: string;
+  changes: ShownChanges;
 }
 
 function isAnyTaintActive(flags: {
@@ -460,7 +476,9 @@ export class MissionWorktreeManager {
   /** Missions whose copy is being made: on disk already, but not yet in `worktrees`. */
   private readonly beingCreated = new Set<string>();
   private readonly consumedTokens = new Map<string, number>();
+  private readonly lastLooks = new Map<string, LastLook>();
   private readonly workers = new WorktreeWorkers();
+  private lastMerge: Promise<unknown> = Promise.resolve();
 
   constructor(options: MissionWorktreeManagerOptions) {
     if (typeof options.runtimeDir !== "string" || !isAbsolute(options.runtimeDir)) {
@@ -776,10 +794,11 @@ export class MissionWorktreeManager {
 
     const discovered: MissionWorktreeInfo[] = [];
     for (const dirent of entries) {
-      if (dirent.isFile() && dirent.name.endsWith(WORKER_NOTE_SUFFIX)) {
+      if (dirent.isFile()) {
         // What was kept beside a copy, when the copy's folder was deleted by hand.
+        const suffix = [KEPT_INDEX_SUFFIX, WORKER_NOTE_SUFFIX].find((s) => dirent.name.endsWith(s));
         const file = join(baseReal, dirent.name);
-        if (!existsSync(file.slice(0, -WORKER_NOTE_SUFFIX.length))) {
+        if (suffix && !existsSync(file.slice(0, -suffix.length))) {
           await rm(file, { force: true }).catch(() => undefined);
         }
         continue;
@@ -982,48 +1001,81 @@ export class MissionWorktreeManager {
     }
   }
 
+  private async stateOf(entry: MissionWorktreeInfo): Promise<CopyState> {
+    const cwd = entry.worktreePath;
+    const { stdout } = await this.gitExec(
+      ["rev-parse", "--git-path", "index", "--git-path", "objects", "HEAD^{commit}"],
+      { cwd },
+    );
+    const [index = "", objects = "", head = ""] = stdout.trim().split(/\r?\n/);
+    if (!/^[0-9a-f]{40}$/i.test(head)) throw new Error("The worker's copy has no commit to compare with.");
+    const indexFile = resolve(cwd, index);
+    const st = await lstat(indexFile, { bigint: true }).catch(() => null);
+    return {
+      head,
+      indexFile,
+      indexStamp: st ? `${st.mtimeNs}:${st.size}:${st.ino}` : "none",
+      objectsDir: resolve(cwd, objects),
+    };
+  }
+
+  /** The index the last look left behind, while the copy's own index has not changed since. */
+  private keptIndexOf(entry: MissionWorktreeInfo, state: CopyState): string | null {
+    if (this.lastLooks.get(entry.missionId)?.indexStamp !== state.indexStamp) return null;
+    const kept = `${entry.worktreePath}${KEPT_INDEX_SUFFIX}`;
+    return existsSync(kept) ? kept : null;
+  }
+
+  /**
+   * Prepares `viewDir`: a store for new objects that also has every object of the repository,
+   * and the empty repository that `neutralGit` runs in.
+   */
+  private async prepareView(viewDir: string, state: CopyState): Promise<string> {
+    const neutral = join(viewDir, NEUTRAL_REPOSITORY);
+    await mkdir(join(neutral, "refs"), { recursive: true });
+    await writeFile(join(neutral, "HEAD"), "ref: refs/heads/none\n");
+    const store = join(viewDir, "objects");
+    await mkdir(join(store, "info"), { recursive: true });
+    const shared = state.objectsDir;
+    await writeFile(
+      join(store, "info", "alternates"),
+      `${process.platform === "win32" ? shared.replaceAll("\\", "/") : shared}\n`,
+    );
+    return store;
+  }
+
   /**
    * Takes everything the copy holds right now, committed or not, as one git tree. Git itself
    * reads the files, so names with spaces or accents, links, binary files and mode changes are
    * all covered, and equal trees mean equal content.
    *
-   * It works on a copy of the index, so the worker's own index is not touched. `storeObjects`
-   * keeps the content in the repository, which a merge needs; a mere look puts it in `viewDir`.
+   * It works on a copy of an index, so the worker's own index is not touched. Without a `store`
+   * the content goes into the repository, which a merge needs. Started from a kept index, only
+   * what changed since is read and stored: enough to compare the tree, not to show its content.
    */
   private async captureContent(
     entry: MissionWorktreeInfo,
     viewDir: string,
-    storeObjects: boolean,
-  ): Promise<{ content: CopyContent; env: Record<string, string> }> {
+    state: CopyState,
+    options: { store: string | null; keptIndex?: string | null },
+  ): Promise<CopyContent> {
     const cwd = entry.worktreePath;
-    const [headRes, indexRes, objectsRes] = await Promise.all([
-      this.gitExec(["rev-parse", "--verify", "HEAD^{commit}"], { cwd }),
-      this.gitExec(["rev-parse", "--git-path", "index"], { cwd }),
-      this.gitExec(["rev-parse", "--git-path", "objects"], { cwd }),
-    ]);
+    const index = join(viewDir, "index");
     // Git's warnings are read below, so they must come in English.
     const env: Record<string, string> = {
-      GIT_INDEX_FILE: join(viewDir, "index"),
+      GIT_INDEX_FILE: index,
       LANGUAGE: "en",
+      ...(options.store ? { GIT_OBJECT_DIRECTORY: options.store } : {}),
     };
-    if (!storeObjects) {
-      const objects = join(viewDir, "objects");
-      await mkdir(join(objects, "info"), { recursive: true });
-      const shared = resolve(cwd, objectsRes.stdout.trim());
-      await writeFile(
-        join(objects, "info", "alternates"),
-        `${process.platform === "win32" ? shared.replaceAll("\\", "/") : shared}\n`,
-      );
-      env["GIT_OBJECT_DIRECTORY"] = objects;
-    }
-    const indexFile = resolve(cwd, indexRes.stdout.trim());
-    const indexStat = await lstat(indexFile).catch(() => null);
+    const extra = options.store ? LOOK_ARGS : [];
+    const startIndex = options.keptIndex ?? state.indexFile;
+    const indexStat = await lstat(startIndex).catch(() => null);
     if (indexStat?.isFile()) {
       // Git trusts a file's size and times only when they are older than the index. The copy
       // must therefore not look newer than the original, or a quick same-size edit is missed.
-      await copyFile(indexFile, join(viewDir, "index"));
+      await copyFile(startIndex, index);
       const seconds = Math.floor(indexStat.mtimeMs / 1000);
-      await utimes(join(viewDir, "index"), seconds, seconds);
+      await utimes(index, seconds, seconds);
     }
 
     let addError: unknown = null;
@@ -1033,7 +1085,7 @@ export class MissionWorktreeManager {
       addError = null;
       unreadable.clear();
       try {
-        await this.gitExec(["add", "-A", "--ignore-errors"], {
+        await this.gitExec([...extra, "add", "-A", "--ignore-errors"], {
           cwd,
           env,
           timeoutMs: GIT_CAPTURE_TIMEOUT_MS,
@@ -1057,11 +1109,23 @@ export class MissionWorktreeManager {
     }
     if (addError !== null && unreadable.size === 0) throw addError;
 
-    const tree = (await this.gitExec(["write-tree"], { cwd, env })).stdout.trim();
-    return {
-      content: { head: headRes.stdout.trim(), tree, unreadable: [...unreadable].sort() },
-      env,
-    };
+    const tree = (
+      await this.gitExec(["write-tree", ...(options.keptIndex ? ["--missing-ok"] : [])], {
+        cwd,
+        env,
+      })
+    ).stdout.trim();
+    return { head: state.head, tree, unreadable: [...unreadable].sort() };
+  }
+
+  /** The copy's content now, read as cheaply as the last look allows. For comparing only. */
+  private async contentNow(entry: MissionWorktreeInfo): Promise<CopyContent> {
+    return this.withViewDir(entry, async (viewDir) => {
+      const state = await this.stateOf(entry);
+      const store = await this.prepareView(viewDir, state);
+      const keptIndex = this.keptIndexOf(entry, state);
+      return this.captureContent(entry, viewDir, state, { store, keptIndex });
+    });
   }
 
   /**
@@ -1078,76 +1142,72 @@ export class MissionWorktreeManager {
 
   private async inspectCopy(
     entry: MissionWorktreeInfo,
-    storeObjects: boolean,
+    forMerge: boolean,
   ): Promise<{ preview: WorktreeDiffPreview; content: CopyContent }> {
     return this.withViewDir(entry, async (viewDir) => {
       const cwd = entry.worktreePath;
-      const { content, env } = await this.captureContent(entry, viewDir, storeObjects);
-      const [actualBranch, ownTip, baseTip] = await Promise.all([
+      const listOthers = (...which: string[]): Promise<string[]> =>
+        this.gitExec(["ls-files", "-z", "--others", "--exclude-standard", ...which], { cwd }).then(
+          (res) => splitNul(res.stdout),
+        );
+      const [state, actualBranch, ownTip, baseTip, untrackedFiles, ignored] = await Promise.all([
+        this.stateOf(entry),
         this.currentBranch(cwd),
         this.commitOf(entry.repoRoot, `refs/heads/${entry.branch}`),
         this.baseTip(entry),
+        listOthers(),
+        listOthers("--ignored", "--directory", "--no-empty-directory"),
       ]);
+      const store = await this.prepareView(viewDir, state);
       const onOwnBranch = actualBranch === entry.branch;
-      const from = (await this.sharedCommit(cwd, baseTip, content.head)) ?? entry.baseCommit;
+      const from = (await this.sharedCommit(cwd, baseTip, state.head)) ?? entry.baseCommit;
 
-      const patchFile = join(viewDir, "diff");
-      const diffTree = (args: readonly string[]): Promise<string> =>
-        this.gitExec(
-          [
-            "diff-tree",
-            "-r",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-renames",
-            "--ignore-submodules=none",
-            ...args,
-            from,
-            content.tree,
-          ],
-          { cwd, env, timeoutMs: GIT_CAPTURE_TIMEOUT_MS },
-        ).then((res) => res.stdout);
+      const last = this.lastLooks.get(entry.missionId);
+      const keptIndex = forMerge || last?.from !== from ? null : this.keptIndexOf(entry, state);
+      let content = keptIndex
+        ? await this.captureContent(entry, viewDir, state, { store, keptIndex }).catch(() => null)
+        : null;
+      if (!content || content.tree !== last?.tree) {
+        content = await this.captureContent(entry, viewDir, state, {
+          store: forMerge ? null : store,
+        });
+      }
+      const changes =
+        last?.from === from && last.tree === content.tree
+          ? last.changes
+          : await this.describeChanges(entry, viewDir, store, from, content.tree);
+      const kept = await rename(
+        join(viewDir, "index"),
+        `${entry.worktreePath}${KEPT_INDEX_SUFFIX}`,
+      ).then(
+        () => true,
+        () => false,
+      );
+      if (kept) {
+        const { indexStamp } = state;
+        this.lastLooks.set(entry.missionId, { indexStamp, from, tree: content.tree, changes });
+      } else {
+        this.lastLooks.delete(entry.missionId);
+      }
+
       const countCommits = (...range: string[]): Promise<number> =>
         this.gitExec(["rev-list", "--count", ...range], { cwd }).then(
           (res) => Number.parseInt(res.stdout.trim(), 10) || 0,
         );
-      const [raw, stat, , committedCount, unshownCommits, untracked, ignored] = await Promise.all([
-        diffTree(["--raw", "-z"]),
-        diffTree(["--stat=160"]),
-        // Written to a file: its length has no limit, and only the start is read back.
-        diffTree(["-p", "--submodule=short", `--output=${patchFile}`]),
-        countCommits(`${from}..${content.head}`),
-        !onOwnBranch && ownTip ? countCommits(ownTip, `^${content.head}`, `^${baseTip}`) : 0,
-        this.gitExec(["ls-files", "-z", "--others", "--exclude-standard"], { cwd }),
-        this.gitExec(
-          [
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-            "--directory",
-            "--no-empty-directory",
-          ],
-          { cwd },
-        ),
+      const [committedCount, unshownCommits, stranded] = await Promise.all([
+        countCommits(`${from}..${state.head}`),
+        !onOwnBranch && ownTip ? countCommits(ownTip, `^${state.head}`, `^${baseTip}`) : 0,
+        this.strandedRepositories(entry, viewDir, store, content.tree, changes.nestedRepositories),
       ]);
 
-      const entries = parseRawDiff(raw);
-      const nestedRepositories = entries
-        .filter((changed) => changed.newMode === GITLINK_MODE)
-        .map((changed) => changed.path);
-      const unreadableFiles = [...new Set([...content.unreadable, ...nestedRepositories])].sort();
-      const changedFiles = [
-        ...new Set([...entries.map((changed) => changed.path), ...content.unreadable]),
-      ].sort();
-
-      const { text, whole } = await this.readStart(patchFile, MAX_DIFF_PREVIEW_BYTES);
-      const cutFiles = whole ? [] : filesLeftOut(text, entries);
+      const { cutFiles, stat } = changes;
+      const unreadableFiles = [...new Set([...content.unreadable, ...stranded])].sort();
+      const changedFiles = [...new Set([...changes.paths, ...content.unreadable])].sort();
       const unifiedDiff = [
-        text.trimEnd(),
-        cutFiles.length > 0 ? `[Too long to show in full: ${shortList(cutFiles)}]` : "",
+        changes.text,
+        cutFiles.length > 0
+          ? `[Not shown in full (too long, or text in place of a binary file): ${shortList(cutFiles)}]`
+          : "",
         unreadableFiles.length > 0
           ? `[Not part of a merge, because ${UNREADABLE_WHY}: ${shortList(unreadableFiles)}]`
           : "",
@@ -1187,9 +1247,10 @@ export class MissionWorktreeManager {
           committedCount,
           hasChanges: changedFiles.length > 0 || committedCount > 0,
           changedFiles,
-          untrackedFiles: splitNul(untracked.stdout).sort(),
-          ignoredPaths: splitNul(ignored.stdout).slice(0, MAX_IGNORED_PATHS_LISTED),
-          stat: stat.trim(),
+          untrackedFiles: untrackedFiles.sort(),
+          ignoredPaths: ignored.slice(0, MAX_IGNORED_PATHS_LISTED),
+          ignoredCount: ignored.length,
+          stat,
           unifiedDiff,
           truncated: cutFiles.length > 0 || unreadableFiles.length > 0,
           cutFiles,
@@ -1198,6 +1259,121 @@ export class MissionWorktreeManager {
         },
       };
     });
+  }
+
+  /**
+   * Runs git in an empty repository of its own that only borrows the objects. Nothing a worker
+   * can write decides there how a file is shown: git otherwise hides the text of any file that
+   * an attribute (`*.sh -diff`) or a setting of the repository calls binary.
+   */
+  private async neutralGit(
+    viewDir: string,
+    store: string,
+    args: readonly string[],
+  ): Promise<string> {
+    const cwd = join(viewDir, NEUTRAL_REPOSITORY);
+    const { stdout } = await this.gitExec(
+      [...LOOK_ARGS, "-c", `core.attributesFile=${join(cwd, "no-attributes")}`, ...args],
+      {
+        cwd,
+        env: { GIT_DIR: cwd, GIT_OBJECT_DIRECTORY: store, GIT_ATTR_NOSYSTEM: "1" },
+        timeoutMs: GIT_CAPTURE_TIMEOUT_MS,
+      },
+    );
+    return stdout;
+  }
+
+  private async describeChanges(
+    entry: MissionWorktreeInfo,
+    viewDir: string,
+    store: string,
+    from: string,
+    tree: string,
+  ): Promise<ShownChanges> {
+    const patchFile = join(viewDir, "diff");
+    const diffTree = (...args: string[]): Promise<string> =>
+      this.neutralGit(viewDir, store, [
+        "diff-tree",
+        "-r",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        "--no-renames",
+        "--ignore-submodules=none",
+        ...args,
+        from,
+        tree,
+      ]);
+    const [raw, stat] = await Promise.all([
+      diffTree("--raw", "-z"),
+      diffTree("--stat=160", `--stat-count=${MAX_STAT_FILES}`),
+      // Written to a file: its length has no limit, and only the start is read back.
+      diffTree("-p", "--submodule=short", `--output=${patchFile}`),
+    ]);
+    const entries = parseRawDiff(raw);
+    const { text, whole } = await this.readStart(patchFile, MAX_DIFF_PREVIEW_BYTES);
+    const { leftOut, calledBinary } = readSections(text, whole, entries);
+    // Git calls a change binary when either side is, or is very large. New text must not pass
+    // for binary, or the owner would merge what nobody showed.
+    for (const changed of calledBinary) {
+      if (!changed.newMode.startsWith("100")) continue;
+      const hidden = await readsAsText(join(entry.worktreePath, changed.path)).catch(() => true);
+      if (hidden) leftOut.push(changed.path);
+    }
+    return {
+      paths: entries.map((changed) => changed.path),
+      nestedRepositories: entries.filter((changed) => changed.newMode === GITLINK_MODE),
+      stat: stat.trim(),
+      text: text.trimEnd(),
+      cutFiles: leftOut.sort(),
+    };
+  }
+
+  /**
+   * The nested repositories a merge would lose. It carries a submodule's commit number only, so
+   * that is enough when the project lists the submodule and its commit is somewhere besides the
+   * copy: on its remote, or in the owner's own folder. A copy that never checked the submodule
+   * out has nothing of it to lose.
+   */
+  private async strandedRepositories(
+    entry: MissionWorktreeInfo,
+    viewDir: string,
+    store: string,
+    tree: string,
+    nested: readonly ChangedEntry[],
+  ): Promise<string[]> {
+    if (nested.length === 0) return [];
+    const listed = await this.neutralGit(viewDir, store, [
+      "config",
+      "-z",
+      "--blob",
+      `${tree}:.gitmodules`,
+      "--get-regexp",
+      "^submodule\\..*\\.path$",
+    ])
+      .then((out) => splitNul(out).map((line) => line.slice(line.indexOf("\n") + 1)))
+      .catch((): string[] => []);
+    const isRepository = (folder: string): boolean => existsSync(join(folder, ".git"));
+    const stranded: string[] = [];
+    for (const { path, newObject } of nested) {
+      if (!listed.includes(path)) {
+        stranded.push(path);
+        continue;
+      }
+      const folder = join(entry.worktreePath, path);
+      if (!isRepository(folder)) continue;
+      const unpublished = await this.gitExec(
+        ["rev-list", "--count", newObject, "--not", "--remotes"],
+        { cwd: folder },
+      )
+        .then((res) => res.stdout.trim() !== "0")
+        .catch(() => true);
+      const ownersFolder = join(entry.repoRoot, path);
+      const ownerHasIt =
+        isRepository(ownersFolder) && (await this.commitOf(ownersFolder, newObject)) !== null;
+      if (unpublished && !ownerHasIt) stranded.push(path);
+    }
+    return stranded;
   }
 
   /** The first `limit` bytes of a text file, and whether that is all of it. */
@@ -1274,6 +1450,16 @@ export class MissionWorktreeManager {
   async mergeWorktreeIntoBase(
     missionId: string,
     request: WorktreeMergeRequest = {},
+  ): Promise<WorktreeMergeResult> {
+    // One at a time: two merges at once would each see the other's half-done work.
+    const merge = this.lastMerge.then(() => this.mergeNow(missionId, request));
+    this.lastMerge = merge.catch(() => undefined);
+    return merge;
+  }
+
+  private async mergeNow(
+    missionId: string,
+    request: WorktreeMergeRequest,
   ): Promise<WorktreeMergeResult> {
     const entry = this.worktrees.get(missionId);
     if (!entry) {
@@ -1592,9 +1778,10 @@ export class MissionWorktreeManager {
             `Nothing was merged. ${mergeErr instanceof Error ? mergeErr.message : String(mergeErr)}`,
           );
         }
+        await this.recordInCopy(entry, preview, commit);
         return refuse(
           "merge_conflict",
-          `Nothing was merged: "${entry.baseBranch}" and the worker changed the same lines in ${shortList(conflicted)}. The copy is kept. To settle it by hand, run "git merge ${commit.slice(0, 12)}" in ${entry.repoRoot}.`,
+          `Nothing was merged: "${entry.baseBranch}" and the worker changed the same lines in ${shortList(conflicted)}. The copy is kept. To settle it by hand, run "git merge ${commit.slice(0, 12)}" in ${entry.repoRoot}. Once that is committed, the copy has nothing left to merge.`,
         );
       }
 
@@ -1622,21 +1809,14 @@ export class MissionWorktreeManager {
       }
 
       // The copy may go only if it still holds just what was merged.
-      const now = await this.withViewDir(entry, (dir) =>
-        this.captureContent(entry, dir, false),
-      ).catch(() => null);
+      const now = await this.contentNow(entry).catch(() => null);
       if (
         now === null ||
-        now.content.head !== content.head ||
-        now.content.tree !== content.tree ||
-        now.content.unreadable.length > 0
+        now.head !== content.head ||
+        now.tree !== content.tree ||
+        now.unreadable.length > 0
       ) {
-        if (preview.onOwnBranch && now?.content.head === content.head) {
-          // Its branch moves on to what was merged, so the next look shows only what is new.
-          await this.gitExec(["reset", "--quiet", "--mixed", commit], {
-            cwd: entry.worktreePath,
-          }).catch(() => undefined);
-        }
+        await this.recordInCopy(entry, preview, commit);
         return {
           ...merged,
           keptReason:
@@ -1655,6 +1835,30 @@ export class MissionWorktreeManager {
       return { ...merged, cleanedUp: cleanup.ok, ...(keptReason ? { keptReason } : {}) };
     } catch (error) {
       return refuse("git_error", error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /**
+   * Makes `commit`, which holds what was shown of the copy, the copy's own last commit; its files
+   * stay as they are. Once the base branch has that commit, by a merge here or by hand, the next
+   * look shows only what is new. A branch that is not the copy's own may be the owner's: the
+   * copy then leaves it rather than move it.
+   */
+  private async recordInCopy(
+    entry: MissionWorktreeInfo,
+    preview: WorktreeDiffPreview,
+    commit: string,
+  ): Promise<void> {
+    const cwd = entry.worktreePath;
+    if (commit === preview.worktreeHead) return;
+    if ((await this.commitOf(cwd, "HEAD")) !== preview.worktreeHead) return;
+    try {
+      if (!preview.onOwnBranch) {
+        await this.gitExec(["update-ref", "--no-deref", "HEAD", commit], { cwd });
+      }
+      await this.gitExec(["reset", "--quiet", "--mixed", commit], { cwd });
+    } catch {
+      // The copy then goes on showing these changes as not merged, which loses nothing.
     }
   }
 
@@ -1721,7 +1925,10 @@ export class MissionWorktreeManager {
       };
     }
     await this.gitExec(["worktree", "prune"], { cwd: entry.repoRoot }).catch(() => undefined);
-    await rm(`${entry.worktreePath}${WORKER_NOTE_SUFFIX}`, { force: true }).catch(() => undefined);
+    this.lastLooks.delete(missionId);
+    for (const suffix of [KEPT_INDEX_SUFFIX, WORKER_NOTE_SUFFIX]) {
+      await rm(`${entry.worktreePath}${suffix}`, { force: true }).catch(() => undefined);
+    }
 
     if (options.keepBranch !== true) {
       try {

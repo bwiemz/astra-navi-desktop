@@ -62,6 +62,9 @@ export interface SubWorkerCowHandlerDeps {
   readonly getExclusionPolicy?: () => ExclusionPolicy | undefined;
 }
 
+/** Each look at a worker's copy runs several git commands at a time. */
+const COPIES_READ_AT_ONCE = 3;
+
 export interface SubWorkerCowController {
   getPool(): MissionSubWorkerPool;
   getCodeActRunner(): WasiCodeActRunner;
@@ -316,13 +319,18 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     const missions = deps.getMissions?.() ?? null;
     if (missions) {
       const activeWts = await missions.listActiveWorktrees().catch(() => []);
-      for (const wt of activeWts) {
+      const viewOf = async (
+        wt: (typeof activeWts)[number],
+      ): Promise<IsolatedWorkerWorktreeView | null> => {
         let problem = "";
         const diff = await missions.inspectWorktreeDiff(wt.missionId).catch((error: unknown) => {
           problem = error instanceof Error ? error.message : String(error);
           return null;
         });
-        isolatedWorktrees.push({
+        // Merged, discarded or dropped as empty while it was being looked at.
+        if (!diff && !missions.getIsolatedWorkspace()?.getWorktree(wt.missionId)) return null;
+        const worker = await missions.workerState(wt.missionId);
+        return {
           missionId: wt.missionId,
           branch: wt.branch,
           baseBranch: wt.baseBranch,
@@ -335,7 +343,8 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           truncated: diff?.truncated ?? false,
           diffDigest: diff?.diffDigest ?? "",
           worktreePath: wt.worktreePath,
-          running: (await missions.workerState(wt.missionId)) === "running",
+          running: worker === "running",
+          ...(worker === "unknown" ? { workerUnknown: true } : {}),
           ...(diff
             ? {
                 onOwnBranch: diff.onOwnBranch,
@@ -345,9 +354,15 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
                 cutFiles: [...diff.cutFiles],
                 unreadableFiles: [...diff.unreadableFiles],
                 ignoredPaths: [...diff.ignoredPaths],
+                ignoredCount: diff.ignoredCount,
               }
             : { problem }),
-        });
+        };
+      };
+      for (let i = 0; i < activeWts.length; i += COPIES_READ_AT_ONCE) {
+        const batch = activeWts.slice(i, i + COPIES_READ_AT_ONCE);
+        const views = await Promise.all(batch.map(viewOf));
+        isolatedWorktrees.push(...views.filter((view) => view !== null));
       }
     }
     return {
@@ -796,7 +811,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
       return {
         ok: false,
         code: "DIFF_TRUNCATED",
-        message: `Nothing was merged: the changes are too long to show here in full. Look at them in ${liveDiff.worktreePath}.`,
+        message: `Nothing was merged: some of the changes can't be shown here in full. Look at them in ${liveDiff.worktreePath}.`,
       };
     }
     let approvalToken;
