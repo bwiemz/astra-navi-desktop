@@ -484,11 +484,14 @@ describe("what is merged is what was shown", () => {
         expect((await approveAndMerge(mgr, "lfs")).merged).toBe(true);
         expect(readFileSync(join(repo, "a.bin"), "utf8")).toBe("two\n");
         expect(git(repo, "show", "HEAD:a.bin")).toBe(pointerTo("two\n").trimEnd());
-
-        const next = await mgr.createWorktree({ missionId: "next", repoPath: repo });
-        expect(existsSync(join(next.worktreePath, "a.bin"))).toBe(true);
-        expect(trap.ran()).toEqual([]);
         expect(existsSync(join(repo, "..", "elsewhere"))).toBe(false);
+
+        // The next copy goes by where the project's settings say that the files are, for only the
+        // owner knows if that is right; but still by none of the programs.
+        git(repo, "config", "--unset", "lfs.storage");
+        const next = await mgr.createWorktree({ missionId: "next", repoPath: repo });
+        expect(readFileSync(join(next.worktreePath, "a.bin"), "utf8")).toBe("two\n");
+        expect(trap.ran()).toEqual([]);
       },
       testLimit(90_000),
     );
