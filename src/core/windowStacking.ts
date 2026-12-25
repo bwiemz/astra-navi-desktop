@@ -60,6 +60,16 @@ export function withoutBorder(box: ScreenRect, scale: number): ScreenRect {
   };
 }
 
+/**
+ * The part of a box that is on the desktop: a window can be dragged past its edge. A desktop that
+ * tells the pile of its windows tells where it starts and ends as well.
+ */
+export function onDesktop(box: ScreenRect, layout: DesktopLayout): ScreenRect | null {
+  if (layout.stackingOrderReliable !== true && !layout.edgesKnown) return box;
+  const { originX = 0, originY = 0, width, height } = layout;
+  return overlap(box, { x: originX, y: originY, width, height });
+}
+
 /** How far two windows of one size can be apart: borders and rounding. */
 const SAME_SIZE = 4;
 
@@ -140,40 +150,47 @@ export function visibleParts(
 }
 
 /**
- * The parts of a window that are likely on show: where the desktop tells no order, the window in
- * use is taken to lie above the others.
+ * The parts of a window that are likely on show: where the desktop tells no full pile, the window
+ * in use is taken to lie above the others and to hide them, though it may be translucent.
  */
 export function likelyVisibleParts(
   window: WindowDetail,
   layout: DesktopLayout,
   ignore: (other: WindowDetail) => boolean = () => false,
 ): ScreenRect[] {
+  const shown = visibleParts(window, layout, ignore);
+  if (layout.stackingOrderReliable === true) return shown;
   const front = layout.windows.find((other) => other.active && !other.minimized);
   const above =
     front && front.id !== window.id && !ignore(front) && !isSurelyAbove(window, front, layout)
       ? [front]
       : [];
-  return visibleParts(window, layout, ignore).flatMap((part) => subtractRects(part, above));
+  return shown.flatMap((part) => subtractRects(part, above));
 }
 
 /**
  * The parts of a window whose own text the picture can be expected to show: a window above that
- * may be see-through counts as covering what it lies over. Not one that lies over the whole
- * window, as overlays do: it hides either nothing of it, or all.
+ * may be see-through counts as covering what it lies over. Not one that lies over all there is to
+ * see of the window, as overlays do: it hides either nothing of it, or all.
  */
 export function readableParts(
   window: WindowDetail,
   layout: DesktopLayout,
   ignore: (other: WindowDetail) => boolean = () => false,
 ): ScreenRect[] {
-  const above = layout.windows.filter(
+  const shown = onDesktop(withoutBorder(window, window.dpiScale ?? 1), layout);
+  if (!shown) return [];
+  const seeThrough = layout.windows.filter(
     (other) =>
       other.id !== window.id &&
       other.mayBeSeeThrough === true &&
       !other.minimized &&
       !ignore(other) &&
-      isSurelyAbove(other, window, layout) &&
-      !isCovered(window, [other]),
+      isSurelyAbove(other, window, layout),
   );
-  return likelyVisibleParts(window, layout, ignore).flatMap((part) => subtractRects(part, above));
+  const overlays = seeThrough.filter((other) => isCovered(shown, [other]));
+  const above = seeThrough.filter((other) => !overlays.includes(other));
+  return likelyVisibleParts(window, layout, (other) => ignore(other) || overlays.includes(other))
+    .flatMap((part) => onDesktop(part, layout) ?? [])
+    .flatMap((part) => subtractRects(part, above));
 }

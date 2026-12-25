@@ -9,6 +9,8 @@ import {
   addressFromControls,
   anyLineIsExcludedAddress,
   isBrowserWindow,
+  isWebApp,
+  mayLackToolbar,
   toolbarNamesExcluded,
   toolbarStrip,
   topLinesNameExcluded,
@@ -68,7 +70,9 @@ import { describeSomMarks } from "./som.ts";
 import { describeTimeline, type ScreenWatch } from "./watch.ts";
 import {
   isCovered,
+  isSurelyAbove,
   likelyVisibleParts,
+  onDesktop,
   overlap,
   readableParts,
   subtractRects,
@@ -464,7 +468,7 @@ export function createDesktopTools(
                       windowBlockedReason(win) === null &&
                       (!target ||
                         (overlap(target, win) !== null && !surelyHides(target, win, layout))) &&
-                      visibleParts(win, layout, isOwn).length > 0,
+                      visibleParts(win, layout, isOwn).some((part) => onDesktop(part, layout) !== null),
                   );
                 /**
                  * Where each of these browser windows is. All are read at the same time and none is
@@ -494,8 +498,8 @@ export function createDesktopTools(
                   parts.flatMap((part) => overlap(part, area) ?? []);
                 /**
                  * Whether a picture (of `target`, or the screen) with `masks` blacked out can show the
-                 * address of a browser window. Where the desktop does not know where its windows
-                 * stand, only her own masks tell.
+                 * address of a browser window, or the window has none to show. Where the desktop does
+                 * not know where its windows stand, only her own masks tell.
                  */
                 const showsAddress = (
                   win: WindowDetail,
@@ -503,6 +507,7 @@ export function createDesktopTools(
                   masks: readonly ScreenRect[],
                   target?: WindowDetail,
                 ): boolean => {
+                  if (isWebApp(win)) return true;
                   const area = addressArea(win);
                   const shown =
                     layout.placesReliable === false
@@ -522,11 +527,35 @@ export function createDesktopTools(
                   exclusionPolicy
                     ? browsers.filter((win) => (known.get(win.id) ?? "unknown") === "unknown")
                     : [];
+                /**
+                 * Whether the text where a browser's toolbar should be is sure to be its own, and not
+                 * that of its page or of the window in use, which stands somewhere else than told or
+                 * can be seen through.
+                 */
+                const isOwnToolbar = (
+                  win: WindowDetail,
+                  layout: DesktopLayout,
+                  target?: WindowDetail,
+                ): boolean => {
+                  if (mayLackToolbar(win)) return false;
+                  if (win.active || win.id === target?.id) return true;
+                  const front = layout.windows.find((other) => other.active && !other.minimized);
+                  return (
+                    layout.placesReliable !== false &&
+                    !(
+                      front &&
+                      !isOwn(front) &&
+                      isSurelyAbove(front, win, layout) &&
+                      overlap(front, addressArea(win)) !== null
+                    )
+                  );
+                };
                 /** Whether the picture shows an excluded address in the toolbar of one of these. */
                 const pictureNamesExcluded = (
                   seen: Pick<Seen, "text" | "description" | "words">,
                   browsers: readonly WindowDetail[],
                   layout: DesktopLayout,
+                  target?: WindowDetail,
                 ): boolean => {
                   if (!exclusionPolicy) return false;
                   if (
@@ -557,7 +586,10 @@ export function createDesktopTools(
                       layout.placesReliable === false
                         ? [[strip], [topOfScreen]]
                         : [within(readableParts(win, layout, isOwn), strip)];
-                    return strips.some((parts) => toolbarNamesExcluded(words, parts, isExcluded));
+                    const areToolbar = isOwnToolbar(win, layout, target);
+                    return strips.some((parts) =>
+                      toolbarNamesExcluded(words, parts, isExcluded, areToolbar),
+                    );
                   });
                 };
                 const windowBlockedReason = (win: { app: string; title: string }): string | null => {
@@ -579,25 +611,28 @@ export function createDesktopTools(
                   }
                   return null;
                 };
+                /** A window to black out, with its parts that may be on show. */
+                type Masked = { win: WindowDetail; parts: ScreenRect[] };
+                const rectsOf = (masked: readonly Masked[]): ScreenRect[] =>
+                  masked.flatMap(({ parts }) => parts);
                 /**
-                 * What to black out: the parts of private windows (and of `extraBlockedIds`) that may
-                 * be on show, on the whole desktop or, given `target`, inside that window's box.
+                 * The private windows (and those of `extraBlockedIds`) that may be on show, on the whole
+                 * desktop or, given `target`, inside that window's box.
                  */
-                const privateWindowRects = (
+                const privateWindows = (
                   layout: DesktopLayout,
                   extraBlockedIds: ReadonlySet<string>,
                   target?: WindowDetail,
-                ): ScreenRect[] => {
+                ): Masked[] => {
                   const isPrivate = (win: WindowDetail): boolean =>
                     extraBlockedIds.has(win.id) || windowBlockedReason(win) !== null;
-                  const out: ScreenRect[] = [];
-                  for (const win of layout.windows) {
-                    if (win.id === target?.id || win.minimized || isOwn(win) || !isPrivate(win)) continue;
-                    if (target && surelyHides(target, win, layout)) continue;
-                    const parts = visibleParts(win, layout, (other) => isOwn(other) || isPrivate(other));
-                    out.push(...parts.flatMap((part) => (target ? overlap(part, target) : part) ?? []));
-                  }
-                  return out;
+                  return layout.windows.flatMap((win) => {
+                    if (win.id === target?.id || win.minimized || isOwn(win) || !isPrivate(win)) return [];
+                    if (target && surelyHides(target, win, layout)) return [];
+                    const shown = visibleParts(win, layout, (other) => isOwn(other) || isPrivate(other));
+                    const parts = target ? within(shown, target) : shown;
+                    return parts.length > 0 ? [{ win, parts }] : [];
+                  });
                 };
                 const excludedAmong = (
                   whereabouts: ReadonlyMap<string, Whereabouts>,
@@ -605,8 +640,15 @@ export function createDesktopTools(
                   new Set([...whereabouts].filter(([, at]) => at === "excluded").map(([id]) => id));
                 const leftOutNote =
                   "A browser window whose address could not be checked was left out of this look.";
-                const addressCovered = (win: WindowDetail): string =>
-                  `Something lies over the address bar of "${sanitizeVisualText(win.title, 180)}" (${sanitizeVisualText(win.app, 80)}), so it could not be checked which site it shows, and nothing was looked at. Bring that window to the front, with nothing over its top, to have it looked at.`;
+                const addressNotShown = (win: WindowDetail, layout: DesktopLayout): string => {
+                  const name = `"${sanitizeVisualText(win.title, 180)}" (${sanitizeVisualText(win.app, 80)})`;
+                  const nothingLooked =
+                    "so it could not be checked which site it shows, and nothing was looked at.";
+                  const area = addressArea(win);
+                  return isCovered(area, [onDesktop(area, layout)].flatMap((part) => part ?? []))
+                    ? `Something lies over the address bar of ${name}, ${nothingLooked} Bring that window to the front, with nothing over its top, to have it looked at.`
+                    : `The address bar of ${name} is partly off the screen, ${nothingLooked} Move that window onto the screen to have it looked at.`;
+                };
                 const notOnScreen = (win: WindowDetail): string =>
                   `"${sanitizeVisualText(win.title, 180)}" (${sanitizeVisualText(win.app, 80)}) is ${
                     win.otherWorkspace ? "open on another workspace" : "minimized"
@@ -621,6 +663,64 @@ export function createDesktopTools(
                     "A private or excluded window is visible across this view, so it was masked out for privacy.",
                     host.userAddress?.(),
                   );
+                /**
+                 * The same for a view with these windows in its way. Often none is known to be private
+                 * and on show: its address could not be checked, the desktop does not tell which of two
+                 * windows is on top, or the one on top can be seen through. Then she says which program
+                 * to put away. Not the window's title, which may be private as well.
+                 */
+                const nothingLeftReason = (
+                  layout: DesktopLayout,
+                  privateOnes: readonly Masked[],
+                  leftOut: readonly Masked[],
+                ): string => {
+                  const surelyShows = privateOnes.some(({ win }) => {
+                    const maybeAbove = layout.windows.filter(
+                      (other) =>
+                        other.id !== win.id && !other.minimized && !isSurelyAbove(win, other, layout),
+                    );
+                    return !isCovered(win, maybeAbove);
+                  });
+                  const inTheWay = [...privateOnes, ...leftOut];
+                  if (surelyShows || inTheWay.length === 0) return fullyMaskedReason();
+                  const programs = new Set(inTheWay.map(({ win }) => sanitizeVisualText(win.app, 80)));
+                  const [windows, them] = inTheWay.length > 1 ? ["windows", "them"] : ["window", "it"];
+                  const named = `${windows} of ${[...programs].join(", ")}`;
+                  const doubt =
+                    privateOnes.length > 0
+                      ? `It could not be told whether the private or excluded ${named} can be seen here.`
+                      : `What can be seen here of the ${named} may be private: the address could not be checked.`;
+                  return replaceInternalCaptain(
+                    `${doubt} Once Captain minimizes ${them}, this can be looked at; until then it is masked out for privacy.`,
+                    host.userAddress?.(),
+                  );
+                };
+                /**
+                 * Of browser windows that did not say where they are: those whose address the picture will
+                 * show, and the others, to be left out. Leaving one out may hide the address of another.
+                 */
+                const sortUntold = (
+                  windows: readonly WindowDetail[],
+                  layout: DesktopLayout,
+                  privateOnes: readonly Masked[],
+                  target?: WindowDetail,
+                ): { toCheck: WindowDetail[]; leftOut: Masked[] } => {
+                  let toCheck = [...windows];
+                  const leftOut: Masked[] = [];
+                  for (;;) {
+                    const masks = rectsOf([...privateOnes, ...leftOut]);
+                    const [shown, hidden] = partition(toCheck, (win) =>
+                      showsAddress(win, layout, masks, target),
+                    );
+                    if (hidden.length === 0) return { toCheck: shown, leftOut };
+                    toCheck = shown;
+                    for (const win of hidden) {
+                      const likely = likelyVisibleParts(win, layout, isOwn);
+                      const parts = target ? within(likely, target) : likely;
+                      if (parts.length > 0) leftOut.push({ win, parts });
+                    }
+                  }
+                };
 
                 const runScreenshotFallback = async (): Promise<string> => {
                   const layout = await getLayout().catch(() => null);
@@ -660,21 +760,21 @@ export function createDesktopTools(
                           return windowListUnavailableReason();
                         }
                         const others = otherBrowsersOnShow(herNow, chosen);
-                        const privateRects = privateWindowRects(
+                        const privateOnes = privateWindows(herNow, excludedAmong(whereabouts), chosen);
+                        const { toCheck, leftOut } = sortUntold(
+                          untold(others, whereabouts),
                           herNow,
-                          excludedAmong(whereabouts),
+                          privateOnes,
                           chosen,
                         );
-                        const [toCheck, leftOut] = partition(untold(others, whereabouts), (win) =>
-                          showsAddress(win, herNow, privateRects, chosen),
-                        );
-                        const leftOutRects = leftOut.flatMap((win) =>
-                          within(likelyVisibleParts(win, herNow, isOwn), chosen),
-                        );
-                        const covered = [...privateRects, ...leftOutRects];
-                        if (isCovered(chosen, covered)) return fullyMaskedReason();
+                        const covered = rectsOf([...privateOnes, ...leftOut]);
+                        if (isCovered(chosen, covered)) {
+                          return nothingLeftReason(herNow, privateOnes, leftOut);
+                        }
                         if (chosenPlace === "unknown") {
-                          if (!showsAddress(chosen, herNow, covered)) return addressCovered(chosen);
+                          if (!showsAddress(chosen, herNow, covered)) {
+                            return addressNotShown(chosen, herNow);
+                          }
                           toCheck.push(chosen);
                         }
                         const maskRects = covered.map((rect) => ({
@@ -700,7 +800,7 @@ export function createDesktopTools(
                         } finally {
                           tripVisualTaintIfNeeded("window_som", chosen.app, chosen.title);
                         }
-                        if (pictureNamesExcluded(somSeen, toCheck, herNow)) return exclusionRefusal();
+                        if (pictureNamesExcluded(somSeen, toCheck, herNow, chosen)) return exclusionRefusal();
                         rememberSomMarks(chosen.id, somSeen.marks, Date.now(), {
                           x: chosen.x,
                           y: chosen.y,
@@ -728,7 +828,7 @@ export function createDesktopTools(
                             : maskRects.length > 0
                               ? "No readable text (a visible private or excluded window region was masked out for privacy)."
                               : "No readable text.",
-                          leftOutRects.length > 0 ? leftOutNote : "",
+                          leftOut.length > 0 ? leftOutNote : "",
                         ]
                           .filter(Boolean)
                           .join("\n");
@@ -763,18 +863,16 @@ export function createDesktopTools(
                   ]);
                   const frontPlace = frontWindow ? judgeControls(frontWindow, frontList) : "allowed";
                   if (frontPlace === "excluded") return exclusionRefusal();
-                  const privateRects = privateWindowRects(layout, excludedAmong(whereabouts));
-                  const [toCheck, leftOut] = partition(
+                  const privateOnes = privateWindows(layout, excludedAmong(whereabouts));
+                  const { toCheck, leftOut } = sortUntold(
                     [
                       ...(frontWindow && frontPlace === "unknown" ? [frontWindow] : []),
                       ...untold(browsers, whereabouts),
                     ],
-                    (win) => showsAddress(win, layout, privateRects),
+                    layout,
+                    privateOnes,
                   );
-                  const leftOutRects = leftOut.flatMap((win) =>
-                    likelyVisibleParts(win, layout, isOwn),
-                  );
-                  const screenMaskRects = [...privateRects, ...leftOutRects];
+                  const screenMaskRects = rectsOf([...privateOnes, ...leftOut]);
                   if (
                     isCovered(
                       {
@@ -786,7 +884,7 @@ export function createDesktopTools(
                       screenMaskRects,
                     )
                   ) {
-                    return fullyMaskedReason();
+                    return nothingLeftReason(layout, privateOnes, leftOut);
                   }
 
                   let seen;
@@ -824,7 +922,7 @@ export function createDesktopTools(
                       : screenMaskRects.length > 0
                         ? "No readable text (a visible private or excluded window region was masked out for privacy)."
                         : "No readable text.",
-                    leftOutRects.length > 0 ? leftOutNote : "",
+                    leftOut.length > 0 ? leftOutNote : "",
                   ]
                     .filter(Boolean)
                     .join("\n");
