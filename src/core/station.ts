@@ -78,8 +78,6 @@ import {
   sendPage,
   sendSample2dRigAsset,
   sendServiceWorker,
-  sendStationScript,
-  sendStationStyle,
   sendTouchIcon,
   sendVrmModel,
   STATION_SVG_SANDBOX_CSP,
@@ -105,6 +103,7 @@ import {
   type AuthStreamsHost,
   type PairingWindow,
 } from "./station/authAndStreams.ts";
+import { CHARACTER_PICTURES_PREFIX, sendCharacterPicture } from "./station/characterPictures.ts";
 import {
   cancelCameraRequest,
   createCameraRequest,
@@ -170,6 +169,7 @@ import {
   requireOwnerRoleForHousehold,
   sendJson,
   sessionIn,
+  Taken,
   Tally,
   tidyDeviceName,
 } from "./station/httpShared.ts";
@@ -314,6 +314,7 @@ export class Station {
    */
   private readonly takeovers = new Map<string, TakeoverEntry>();
   private readonly says = new Tally(SAYS_PER_MINUTE, MINUTE_MS);
+  private readonly takenSays = new Taken(500);
   private readonly failedAuth = new Tally(FAILED_AUTH_PER_MINUTE, MINUTE_MS);
   private saveChain: Promise<void> = Promise.resolve();
   /** What a device connecting in the middle of things needs to catch up. */
@@ -482,6 +483,7 @@ export class Station {
       continuityHub: this.continuityHubInstance,
       getHandoffContinuity: () => this.handoffContinuityInstance,
       says: this.says,
+      takenSays: this.takenSays,
       pttWaiters: this.pttWaiters,
       fallbackOfflineTurns: this.fallbackOfflineTurns,
       fallbackOfflineTurnIds: this.fallbackOfflineTurnIds,
@@ -1352,9 +1354,7 @@ export class Station {
     const address = plainAddress(caller ?? "");
     const route = `${request.method} ${path}`;
 
-    if (route === "GET /") return sendPage(response);
-    if (route === "GET /station-app.js") return sendStationScript(response);
-    if (route === "GET /station-app.css") return sendStationStyle(response);
+    if (route === "GET /") return sendPage(request, response);
     if (route === "GET /manifest.webmanifest") return sendManifest(response);
     if (route === "GET /apple-touch-icon.png") return await sendTouchIcon(response);
     if (route === "GET /sw.js") return sendServiceWorker(response);
@@ -1495,6 +1495,15 @@ export class Station {
       const device = authenticateDevice(this.authStreamsHost, request, address);
       requireSession(this.authStreamsHost, request, device, false);
       return sendVrmModel(response, this.deps.vrmModel?.());
+    }
+    if (request.method === "GET" && path.startsWith(CHARACTER_PICTURES_PREFIX)) {
+      const device = authenticateDevice(this.authStreamsHost, request, address);
+      requireSession(this.authStreamsHost, request, device, false);
+      return sendCharacterPicture(
+        response,
+        path.slice(CHARACTER_PICTURES_PREFIX.length),
+        this.deps.characterPictures?.(),
+      );
     }
     if (route === "POST /api/command") {
       const device = authenticateDevice(this.authStreamsHost, request, address);

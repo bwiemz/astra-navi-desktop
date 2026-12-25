@@ -403,6 +403,13 @@ export interface StationDeps {
   /** Optional local VRM model provider enabling the Pocket Astra VRM preview toggle. */
   vrmModel?(): { file: string; name: string } | null;
   /**
+   * The folder with the still pictures of the bundled character, asked at every request.
+   * Null, or left out, while a character of the user's own is shown: then none is sent.
+   */
+  characterPictures?(): string | null;
+  /** What she calls the owner, for the greeting on the owner's own devices. */
+  callsUser?(): string;
+  /**
    * Optional Phase v9.3 Track 1 Encrypted 3D Room Digital Twin & Tethered OpenXR Stereo AR bridge
    * backing `GET /api/room-twin/pins` and `POST /api/room-twin/anchor` over pinned `X25519MLKEM768` TLS.
    */
@@ -550,7 +557,16 @@ export interface CompanionRequestContext {
 export type Wire =
   | StationEvent
   /** `app` is true when the phone app has been built on the PC and can be downloaded. */
-  | { type: "hello"; device: string; app: boolean; vrmAvailable?: boolean }
+  | {
+      type: "hello";
+      device: string;
+      app: boolean;
+      vrmAvailable?: boolean;
+      pictures: boolean;
+      calls?: string;
+    }
+  /** Whether still pictures of her can be fetched has changed: another character is shown. */
+  | { type: "pictures"; pictures: boolean }
   /** Initial snapshot delivered on `/api/mood/stream` and `/events`. */
   | {
       type: "mood-snapshot";
@@ -599,6 +615,8 @@ export interface OpenStream {
   /** The session it was opened under; the connection ends when that does. */
   session: string;
   kind: "events" | "mood";
+  /** What this page was last told about pictures of her. */
+  pictures: boolean;
   heartbeat: NodeJS.Timeout;
 }
 

@@ -491,6 +491,10 @@ export function broadcastEventToTarget(
   }
 }
 
+function hasCharacterPictures(host: AuthStreamsHost): boolean {
+  return Boolean(host.deps.characterPictures?.());
+}
+
 export function openSseStream(
   host: AuthStreamsHost,
   response: ServerResponse,
@@ -522,6 +526,7 @@ export function openSseStream(
     deviceId: device.id,
     session,
     kind,
+    pictures: hasCharacterPictures(host),
     heartbeat: setInterval(() => {
       // An open page is not use of the session. When the session is over (unused for
       // half an hour, half a day old, the password changed), the page is told and
@@ -530,6 +535,10 @@ export function openSseStream(
         writeSseStream(host.streams, stream, { type: "signed-out" });
         closeSseStream(host.streams, stream);
         return;
+      }
+      if (kind === "events" && stream.pictures !== hasCharacterPictures(host)) {
+        stream.pictures = !stream.pictures;
+        writeSseStream(host.streams, stream, { type: "pictures", pictures: stream.pictures });
       }
       if (!response.writableEnded) response.write(": still here\n\n");
     }, HEARTBEAT_MS),
@@ -614,6 +623,8 @@ export function openSseStream(
     device: device.name,
     app: Boolean(host.deps.phoneApp?.()),
     vrmAvailable: snap.vrmAvailable,
+    pictures: stream.pictures,
+    ...(isOwner && host.deps.callsUser ? { calls: host.deps.callsUser() } : {}),
   });
   writeSseStream(host.streams, stream, moodSnapshotFrame);
   let exchanges: { said: string; reply: string; at: string }[] = [];

@@ -1,111 +1,87 @@
-/** PC-lock handoff thread, SSE message dispatch, mood stream, catch-up refresh, and HTTP helpers. */
-export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "Continue with Astra" handoff & live mirrored thread -----
+/** The talk brought over from the PC, the one stream from it, and asking it things. */
+export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on with the talk of the PC -----
+  var KEPT_AT_PC = "This talk stays on your PC, because something in it must not leave it.";
+
+  function isKeptAtPc(result) {
+    return result.status === 403 && Boolean(result.data) &&
+      (result.data.blocked === true || result.data.reason === "local-only-or-tainted-session");
+  }
+
   function clearHandoffBlockedNotice() {
-    if (handoffBannerBlocked) {
-      handoffBannerBlocked.textContent = "";
-      handoffBannerBlocked.hidden = true;
-    }
-    if (handoffBlockedNotice) {
-      handoffBlockedNotice.textContent = "";
-      handoffBlockedNotice.hidden = true;
-    }
+    handoffBlockedNotice.textContent = "";
+    handoffBlockedNotice.hidden = true;
     updateHandoffLiveBadge(false);
   }
 
-  function showHandoffBlockedNotice(message, onBannerOnly) {
-    var text = String(
-      message || "Blocked (local-only-or-tainted-session): desktop session contains local-only or tainted context."
-    );
-    updateHandoffLiveBadge(true);
-    if (onBannerOnly) {
-      if (handoffBannerBlocked) {
-        handoffBannerBlocked.textContent = text;
-        handoffBannerBlocked.hidden = false;
-      }
-      if (handoffBannerNote) handoffBannerNote.textContent = text;
-      return;
-    }
+  // Nothing of it is left on the screen when the PC says that it must not leave it.
+  function keepAtPc() {
     mirroredTurns = [];
     mirroredTurnIds = {};
+    handoffSummaryText.textContent = "";
+    handoffSummaryText.hidden = true;
     renderMirroredTurnsList();
-    if (handoffBlockedNotice) {
-      handoffBlockedNotice.textContent = text;
-      handoffBlockedNotice.hidden = false;
-    }
-    if (handoffNote) handoffNote.textContent = text;
-  }
-
-  function clearHandoffState() {
-    pendingHandoff = null;
-    mirroredTurns = [];
-    mirroredTurnIds = {};
-    if (handoffBanner) handoffBanner.hidden = true;
-    if (handoffBannerMeta) handoffBannerMeta.textContent = "";
-    if (handoffBannerNote) handoffBannerNote.textContent = "";
-    if (handoffBannerBlocked) { handoffBannerBlocked.textContent = ""; handoffBannerBlocked.hidden = true; }
-    if (handoffClaim) handoffClaim.disabled = false;
-    if (handoffPanel) handoffPanel.hidden = true;
-    if (handoffBlockedNotice) { handoffBlockedNotice.textContent = ""; handoffBlockedNotice.hidden = true; }
-    if (handoffSummaryTitle) handoffSummaryTitle.textContent = "";
-    if (handoffSummaryMeta) handoffSummaryMeta.textContent = "";
-    if (handoffSummaryText) { handoffSummaryText.textContent = ""; handoffSummaryText.hidden = true; }
-    if (handoffThread) handoffThread.textContent = "";
-    if (handoffNote) handoffNote.textContent = "";
-    updateHandoffLiveBadge(false);
+    handoffBlockedNotice.textContent = KEPT_AT_PC;
+    handoffBlockedNotice.hidden = false;
+    updateHandoffLiveBadge(true);
   }
 
   function showHandoffBanner(ticket) {
-    if (!handoffBanner || !ticket || !ticket.id) return;
-    pendingHandoff = ticket;
-    if (handoffBannerTitle) handoffBannerTitle.textContent = String(ticket.title || "Continue with Astra");
-    if (handoffBannerMeta) {
-      var parts = [];
-      if (ticket.missionTitle) parts.push("Pinned mission: " + String(ticket.missionTitle));
-      if (ticket.expiresAt) {
-        var leftMin = Math.max(1, Math.ceil((Number(ticket.expiresAt) - Date.now()) / 60000));
-        parts.push("Valid ~" + leftMin + "m");
-      }
-      handoffBannerMeta.textContent = parts.join(" · ") || "PC locked — tap to continue on your phone.";
-    }
-    if (handoffBannerBlocked) { handoffBannerBlocked.textContent = ""; handoffBannerBlocked.hidden = true; }
-    if (handoffBannerNote) handoffBannerNote.textContent = "";
-    if (handoffClaim) handoffClaim.disabled = false;
-    handoffBanner.hidden = false;
+    pendingHandoff = ticket && ticket.id ? ticket : null;
+    setWords(handoffBannerTitle, pendingHandoff ? "Go on where you left your PC" : "");
+    setWords(handoffBannerMeta, pendingHandoff
+      ? String(ticket.missionTitle || "Your talk is ready here.") : "");
+    handoffClaim.disabled = false;
+    syncStrip();
+  }
+
+  function clearHandoffState() {
+    handoffClaimed = false;
+    mirroredTurns = [];
+    mirroredTurnIds = {};
+    handoffSummaryTitle.textContent = "Your talk on the PC";
+    handoffSummaryText.textContent = "";
+    handoffSummaryText.hidden = true;
+    handoffNote.textContent = "";
+    handoffPanel.hidden = true;
+    renderMirroredTurnsList();
+    clearHandoffBlockedNotice();
+    closeSheet(byId("handoff-sheet"));
+    showHandoffBanner(null);
   }
 
   function renderMirroredTurnsList() {
-    if (!handoffThread) return;
     handoffThread.textContent = "";
     mirroredTurns.forEach(function (turn) {
-      var li = document.createElement("li");
-      var originLabel = turn.source === "desktop" ? "PC" : "Phone";
-      var who = String(turn.from || (turn.role === "assistant" ? "Astra" : "Captain"));
-      li.textContent = "[" + originLabel + " · " + who + "] " + String(turn.text || "");
-      handoffThread.appendChild(li);
+      var who = turn.role === "assistant" ? "Astra"
+        : turn.source === "desktop" ? "You, at the PC" : "You, on the phone";
+      handoffThread.appendChild(turnItem(who, String(turn.text || "")));
     });
-    if (handoffSummaryMeta) {
-      handoffSummaryMeta.textContent = mirroredTurns.length === 1
-        ? "1 mirrored turn"
-        : String(mirroredTurns.length) + " mirrored turns";
-    }
+    setWords(handoffSummaryMeta, mirroredTurns.length === 0 ? "Nothing was said yet."
+      : mirroredTurns.length === 1 ? "The last message." : "The last " + mirroredTurns.length + " messages.");
+    byId("handoff-open-row").hidden = mirroredTurns.length === 0;
   }
 
   function appendMirroredTurn(turn) {
     if (!turn || typeof turn !== "object" || !turn.text) return;
-    clearHandoffBlockedNotice();
-    var tid = String(turn.id || "");
-    if (tid && mirroredTurnIds[tid]) return;
-    if (tid) mirroredTurnIds[tid] = true;
+    var id = String(turn.id || "");
+    if (id && mirroredTurnIds[id]) return;
+    if (id) mirroredTurnIds[id] = true;
     mirroredTurns.push(turn);
     while (mirroredTurns.length > 50) {
       var dropped = mirroredTurns.shift();
       if (dropped && dropped.id) delete mirroredTurnIds[String(dropped.id)];
     }
+    clearHandoffBlockedNotice();
     renderMirroredTurnsList();
-    if (handoffSummaryTitle && !handoffSummaryTitle.textContent) {
-      handoffSummaryTitle.textContent = "Desktop ↔ Phone live thread";
-    }
-    if (handoffPanel) handoffPanel.hidden = false;
+    handoffPanel.hidden = false;
+  }
+
+  function showMirroredTurns(list) {
+    mirroredTurns = [];
+    mirroredTurnIds = {};
+    (Array.isArray(list) ? list : []).forEach(appendMirroredTurn);
+    renderMirroredTurnsList();
+    clearHandoffBlockedNotice();
   }
 
   function claimHandoffTicket(ticketId) {
@@ -115,159 +91,127 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
       pendingHandoffHash = cleanId;
       return Promise.resolve(false);
     }
-    if (handoffClaim) handoffClaim.disabled = true;
-    if (handoffBannerBlocked) { handoffBannerBlocked.textContent = ""; handoffBannerBlocked.hidden = true; }
-    if (handoffBannerNote) handoffBannerNote.textContent = "Continuing from your PC…";
+    handoffClaim.disabled = true;
     return post("/api/handoff", { action: "claim", ticketId: cleanId, endpoint: "mobile" }, true)
       .then(function (result) {
         if (refused(result.status, result.data, function () { claimHandoffTicket(cleanId); })) return false;
         if (result.status === 200 && result.data && result.data.ticket) {
-          var t = result.data.ticket;
-          pendingHandoff = null;
-          clearHandoffBlockedNotice();
-          if (handoffBanner) handoffBanner.hidden = true;
-          if (handoffSummaryTitle) {
-            handoffSummaryTitle.textContent = String(t.missionTitle || t.title || "Continued from PC");
-          }
-          if (handoffSummaryText) {
-            var sum = String(t.summary || "");
-            handoffSummaryText.textContent = sum;
-            handoffSummaryText.hidden = !sum;
-          }
+          var ticket = result.data.ticket;
+          mirrorSeen += 1;
+          handoffClaimed = true;
+          showHandoffBanner(null);
+          handoffSummaryTitle.textContent = String(ticket.missionTitle || "Your talk on the PC");
+          handoffSummaryText.textContent = String(ticket.summary || "");
+          handoffSummaryText.hidden = !handoffSummaryText.textContent;
           if (result.data.pinnedMission) renderPinned(result.data.pinnedMission);
-          mirroredTurns = [];
-          mirroredTurnIds = {};
-          var list = Array.isArray(result.data.thread) ? result.data.thread : [];
-          list.forEach(function (entry) { appendMirroredTurn(entry); });
-          renderMirroredTurnsList();
-          if (handoffNote) handoffNote.textContent = "Continued from your PC.";
-          if (handoffPanel) handoffPanel.hidden = false;
+          showMirroredTurns(result.data.thread);
+          handoffNote.textContent = "";
+          handoffPanel.hidden = false;
+          openSheet(byId("handoff-sheet"));
           return true;
         }
-        if (result.status === 403 && result.data && (result.data.blocked === true || result.data.reason === "local-only-or-tainted-session")) {
-          showHandoffBlockedNotice(
-            "Handoff blocked (local-only-or-tainted-session): desktop session contains local-only or tainted context and stays on your PC.",
-            true
-          );
-          return false;
-        }
+        if (isKeptAtPc(result)) { setWords(handoffBannerMeta, KEPT_AT_PC); return false; }
         if (result.status === 409) {
-          pendingHandoff = null;
-          if (handoffBanner) handoffBanner.hidden = true;
-          if (handoffNote) handoffNote.textContent = "Handoff ticket expired or was already claimed.";
+          showHandoffBanner(null);
+          trouble("That talk was already taken up somewhere else, or it is too long ago.");
           return false;
         }
-        if (handoffBannerNote) {
-          handoffBannerNote.textContent = (result.data && result.data.error) || "Could not claim handoff.";
-        }
+        setWords(handoffBannerMeta, (result.data && result.data.error) || "That did not work. Try again.");
         return false;
       })
       .catch(function () {
-        if (handoffBannerNote) handoffBannerNote.textContent = NO_ANSWER;
+        setWords(handoffBannerMeta, NO_ANSWER);
         return false;
       })
       .then(function (ok) {
-        if (handoffClaim) handoffClaim.disabled = false;
+        handoffClaim.disabled = false;
         return ok;
       });
   }
 
-  function refreshHandoffThread() {
+  // The turns that came by while this phone was not listening. What arrives live in the
+  // meantime is newer than the answer, which is then asked for once more.
+  function refreshHandoffThread(byHand) {
     if (!token || !session) return;
-    if (handoffNote) handoffNote.textContent = "Refreshing mirrored thread…";
+    var seen = mirrorSeen;
+    var held = session;
+    if (byHand === true) handoffNote.textContent = "Asking your PC";
     ask("GET", "/api/handoff/thread", null, true)
       .then(function (result) {
+        if (session !== held) return;
         if (refused(result.status, result.data)) return;
-        if (result.status === 403 && result.data && (result.data.blocked === true || result.data.reason === "local-only-or-tainted-session")) {
-          showHandoffBlockedNotice(
-            "Mirrored thread unavailable (local-only-or-tainted-session): desktop session contains local-only or tainted context.",
-            false
-          );
-          if (handoffPanel) handoffPanel.hidden = false;
+        handoffNote.textContent = "";
+        if (isKeptAtPc(result)) { keepAtPc(); return; }
+        if (result.status !== 200) {
+          if (byHand === true) handoffNote.textContent = result.data.error || "That did not work. Try again.";
           return;
         }
-        if (result.status === 200 && result.data) {
-          clearHandoffBlockedNotice();
-          mirroredTurns = [];
-          mirroredTurnIds = {};
-          var list = Array.isArray(result.data.turns) ? result.data.turns : [];
-          list.forEach(function (entry) { appendMirroredTurn(entry); });
-          renderMirroredTurnsList();
-          if (result.data.pinnedMission) renderPinned(result.data.pinnedMission);
-          if (result.data.pendingHandoff) showHandoffBanner(result.data.pendingHandoff);
-          if (handoffNote) handoffNote.textContent = "Mirrored thread updated.";
-          return;
-        }
-        if (handoffNote) {
-          handoffNote.textContent = (result.data && result.data.error) || "Could not refresh mirrored thread.";
-        }
+        if (seen !== mirrorSeen) { refreshHandoffThread(byHand); return; }
+        lastCatchUpAt = Date.now();
+        showMirroredTurns(result.data.turns);
       })
-      .catch(function () {
-        if (handoffNote) handoffNote.textContent = NO_ANSWER;
-      });
+      .catch(function () { if (byHand === true) handoffNote.textContent = NO_ANSWER; });
   }
 
-  if (handoffClaim) {
-    handoffClaim.addEventListener("click", function () {
-      if (pendingHandoff && pendingHandoff.id) claimHandoffTicket(pendingHandoff.id);
-    });
-  }
-  if (handoffDismiss) {
-    handoffDismiss.addEventListener("click", function () {
-      pendingHandoff = null;
-      if (handoffBanner) handoffBanner.hidden = true;
-    });
-  }
-  if (handoffRefresh) handoffRefresh.addEventListener("click", refreshHandoffThread);
-  if (handoffClose) {
-    handoffClose.addEventListener("click", function () {
-      if (handoffPanel) handoffPanel.hidden = true;
-    });
-  }
+  handoffClaim.addEventListener("click", function () {
+    if (pendingHandoff) claimHandoffTicket(pendingHandoff.id);
+  });
+  handoffDismiss.addEventListener("click", function () { showHandoffBanner(null); });
+  handoffRefresh.addEventListener("click", function () { refreshHandoffThread(true); });
+  handoffClose.addEventListener("click", function () { closeSheet(byId("handoff-sheet")); });
 
   function handle(message) {
     switch (message.type) {
       case "hello":
         // A new stream tells again which questions are open: what was shown before
         // may have been answered elsewhere while this device was not listening.
-        dropCards();
-        renderPinned(null);
+        dropCards(true);
         renderMissionInbox(null);
-        pendingHandoff = null;
-        if (handoffBanner) handoffBanner.hidden = true;
+        renderPinned(null);
+        showHandoffBanner(null);
         myName = String(message.device || "");
         keep(NAME_KEY, myName);
+        callsMe = String(message.calls || "").trim();
+        byId("greeting").textContent = callsMe ? "Hi " + callsMe + ", I'm here!" : "Hi, I'm here!";
         appOnOffer = message.app === true;
         if (typeof message.vrmAvailable === "boolean") avatarState.vrmAvailable = message.vrmAvailable;
+        // The talk so far follows at once. Only then is it known where she is seen, and so
+        // which of her pictures are needed.
+        picturesOffered = message.pictures === true;
+        if (!picturesOffered) setPictures(false);
         offerApp();
-        updatePocketStatusLine();
-        startAvatarLoop();
-        renderAvatarOnce();
+        syncHerStatus();
         pullNativeOutbox();
         drainOutbox();
-        if (pendingCameraHash) {
-          pendingCameraHash = null;
-          loadPendingCameraRequests();
-        }
+        if (pendingCameraHash) loadPendingCameraRequests();
         if (pendingHandoffHash) {
           var queuedHandoff = pendingHandoffHash;
           pendingHandoffHash = null;
           claimHandoffTicket(queuedHandoff);
+        } else if (handoffClaimed) {
+          refreshHandoffThread(false);
         }
+        break;
+      case "pictures":
+        picturesOffered = message.pictures === true;
+        setPictures(picturesOffered);
         break;
       case "mood-snapshot":
         applyCompanionSnapshot(message);
         break;
       case "recent":
+        // The talk starts again from what the PC remembers of it.
+        endReply();
         thread.textContent = "";
-        lastDay = "";
-        bubble = null;
+        lastSaidAt = 0;
         (message.exchanges || []).forEach(function (exchange) {
           var when = exchange.at ? new Date(String(exchange.at)) : null;
-          if (exchange.said) add("said", String(exchange.said), "", when);
-          if (exchange.reply) add("hers", String(exchange.reply), "", when);
+          if (exchange.said) addSaid(String(exchange.said), "", when);
+          if (exchange.reply) offerReplyTools(add("hers", String(exchange.reply), { when: when }), String(exchange.reply));
         });
         trim();
+        setPictures(picturesOffered);
+        syncPending();
         toEnd();
         break;
       case "said":
@@ -277,92 +221,79 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
         if (!message.from || String(message.from) === myName) toEnd();
         break;
       case "reply-start":
+        endReply();
         written = "";
         avatarState.speaking = true;
-        updatePocketStatusLine();
-        bubble = add("hers", "", "");
         break;
       case "text":
-        if (!bubble) { written = ""; bubble = add("hers", "", ""); }
+        clearAtPc();
         written += String(message.delta || "");
-        writeRich(bubble, written);
+        if (bubble) drawSoon();
+        else if (written.trim()) { bubble = add("hers", written); syncPending(); }
         driveVisemeFromText(message.delta);
         // Words are arriving: whatever she was doing or waiting for before them is over.
-        if (activity.dataset.kind === "tool" || activity.dataset.kind === "waiting") {
-          setActivity("thinking", "She is answering");
+        if (activity.dataset.kind === "tool" || (replying && activity.dataset.words === "Thinking")) {
+          setActivity("thinking", "Answering");
         }
-        arrived();
         break;
       case "reply-end":
         avatarState.speaking = false;
         avatarState.viseme = "closed";
         avatarState.visemeUntil = 0;
-        updatePocketStatusLine();
-        renderAvatarOnce();
-        if (bubble && !written.trim()) {
-          thread.removeChild(bubble.parentNode.parentNode);
-          trim();
-        }
-        bubble = null;
+        endReply();
+        syncPending();
+        // She has room again for a message she could not take before.
+        drainOutbox();
         break;
       case "status":
+        clearAtPc();
         setThinking(message.state === "thinking");
         break;
       case "mood":
         setMood(String(message.mood || ""), message.posture, message.postureHint);
         break;
       case "dnd":
-        avatarState.dndActive = Boolean(message.active);
-        avatarState.dndReasons = Array.isArray(message.reasons) ? message.reasons : [];
-        avatarState.gameActive = Boolean(message.gameActive);
-        avatarState.gameName = message.gameName ? String(message.gameName) : null;
-        avatarState.queuedNotifications = Number(message.queuedNotifications) || 0;
-        updatePocketStatusLine();
+        noteQuiet(message);
+        syncHerStatus();
         break;
       case "presence":
         if (message.state) avatarState.presenceState = String(message.state);
-        updatePocketStatusLine();
+        syncHerStatus();
         break;
       case "phone-notification":
         avatarState.queuedNotifications = Number(message.queuedNotifications) || 0;
         avatarState.unreadNotifications = Number(message.unreadNotifications) || 0;
         if (message.preview && (message.action === "delivered" || message.action === "flushed")) {
-          if (pocketBrief) {
-            pocketBrief.textContent = String(message.preview);
-            pocketBrief.hidden = false;
-          }
-        }
-        updatePocketStatusLine();
-        break;
-      case "welcome-back":
-        if (message.mood) setMood(String(message.mood), "perk");
-        if (message.summary && pocketBrief) {
-          pocketBrief.textContent = String(message.summary);
+          pocketBrief.textContent = String(message.preview);
           pocketBrief.hidden = false;
         }
-        if (message.summary) add("note", String(message.summary), "");
-        updatePocketStatusLine();
+        syncHerStatus();
+        break;
+      case "welcome-back":
+        if (message.mood) setMood(String(message.mood));
+        if (message.summary) add("told", String(message.summary));
         break;
       case "activity":
+        clearAtPc();
         if (message.label) setActivity("tool", String(message.label));
-        else if (body.classList.contains("thinking")) setActivity("thinking", "She is thinking");
+        else if (replying) setActivity("thinking", "Thinking");
         break;
       case "needs-captain":
-        setActivity("waiting",
-          "Waiting for you at the PC: " + String(message.title || "she is asking before she acts"));
+        atPc = String(message.title || "She asks before she acts.");
+        syncStrip();
         break;
       case "caution":
-        add("caution", String(message.message || ""), "");
+        trouble(message.message || "Something went wrong.");
         break;
       case "event":
-        add("note", String(message.text || ""), "");
+        add("told", String(message.text || ""));
         if (navigator.vibrate) navigator.vibrate(80);
         break;
       case "alert": {
         var alertData = message.alert || {};
-        var alertTitle = String(alertData.title || "Alert");
+        var alertTitle = String(alertData.title || "She has something for you");
         var alertBody = String(alertData.body || "");
-        add("note", alertBody ? alertTitle + ": " + alertBody : alertTitle, "");
+        add("told", alertBody ? alertTitle + ": " + alertBody : alertTitle);
         if (navigator.vibrate) navigator.vibrate([80, 40, 80]);
         break;
       }
@@ -380,7 +311,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
         removeCameraCard(String(message.requestId || ""));
         break;
       case "command-progress":
-        if (commandNote && message.command) {
+        if (message.command) {
           commandNote.textContent = String(message.command) + ": " + String(message.status || "");
         }
         break;
@@ -394,6 +325,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
         showHandoffBanner(message.ticket || null);
         break;
       case "thread-mirror":
+        mirrorSeen += 1;
         if (message.pinnedMission) renderPinned(message.pinnedMission);
         appendMirroredTurn(message.turn || null);
         break;
@@ -405,291 +337,93 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
     }
   }
 
-  // ----- the link to the PC (/events + /api/mood/stream + catch-up refresh) -----
-  function dropMoodStream() {
-    moodAttempt += 1;
-    clearTimeout(moodRetryTimer);
-    if (moodStreamStop) { try { moodStreamStop.abort(); } catch (e) { /* nothing left to stop */ } }
-    moodStreamStop = null;
-    if (moodReader) moodReader.cancel().catch(function () { /* already closed */ });
-    moodReader = null;
-    moodStreamState = "off";
+  // What she asked at the PC is answered, or she went on without it.
+  function clearAtPc() {
+    if (atPc === null) return;
+    atPc = null;
+    syncStrip();
   }
 
-  // Ends whatever stream is open or on its way, so that there is never more than one.
+  // ----- the link to the PC: one stream, and never more than one -----
   function dropStream() {
     attempt += 1;
     if (streamStop) { try { streamStop.abort(); } catch (e) { /* nothing left to stop */ } }
     streamStop = null;
     if (reader) reader.cancel().catch(function () { /* already closed */ });
     reader = null;
-    dropMoodStream();
   }
 
-  function runCatchUpRefresh(expectedAttempt) {
-    if (!token || !session) return;
-    var seq = ++catchUpSeq;
-    var activeSession = session;
-    function stillValid() {
-      return Boolean(
-        token &&
-        session === activeSession &&
-        seq === catchUpSeq &&
-        (expectedAttempt == null || expectedAttempt === attempt)
-      );
-    }
-    lastCatchUpAt = Date.now();
-
-    ask("GET", "/api/companion/state", null, true)
-      .then(function (result) {
-        if (!stillValid()) return;
-        if (result.status === 401 && refused(result.status, result.data)) return;
-        if (result.status === 200 && result.data) {
-          applyCompanionSnapshot(result.data);
-          if (Array.isArray(result.data.pendingApprovals)) {
-            result.data.pendingApprovals.forEach(function (cardItem) { showCard(cardItem); });
-          }
-        }
-      })
-      .catch(function () { /* non-fatal during catch-up */ });
-
-    ask("GET", "/api/handoff/pending", null, true)
-      .then(function (result) {
-        if (!stillValid()) return;
-        if (result.status === 401 && refused(result.status, result.data)) return;
-        if (result.status === 200 && result.data) {
-          if (result.data.pending) {
-            showHandoffBanner(result.data.pending);
-          } else {
-            pendingHandoff = null;
-            if (handoffBanner) handoffBanner.hidden = true;
-          }
-        }
-      })
-      .catch(function () { /* non-fatal during catch-up */ });
-
-    ask("GET", "/api/mission/inbox", null, true)
-      .then(function (result) {
-        if (!stillValid()) return;
-        if (result.status === 401 && refused(result.status, result.data)) return;
-        if (result.status === 403) {
-          renderMissionInbox(null);
-          return;
-        }
-        if (result.status === 200 && result.data && result.data.inbox) {
-          renderMissionInbox(result.data.inbox);
-        }
-      })
-      .catch(function () { /* non-fatal during catch-up */ });
-
-    ask("GET", "/api/handoff/thread", null, true)
-      .then(function (result) {
-        if (!stillValid()) return;
-        if (result.status === 401 && refused(result.status, result.data)) return;
-        if (result.status === 403 && result.data && (result.data.blocked === true || result.data.reason === "local-only-or-tainted-session")) {
-          showHandoffBlockedNotice(
-            "Mirrored thread paused (local-only-or-tainted-session): desktop session contains local-only or tainted context.",
-            false
-          );
-          return;
-        }
-        if (result.status === 200 && result.data) {
-          clearHandoffBlockedNotice();
-          var list = Array.isArray(result.data.turns) ? result.data.turns : [];
-          if (list.length > 0 || (handoffPanel && !handoffPanel.hidden)) {
-            mirroredTurns = [];
-            mirroredTurnIds = {};
-            list.forEach(function (entry) { appendMirroredTurn(entry); });
-            renderMirroredTurnsList();
-          }
-          if (result.data.pinnedMission) renderPinned(result.data.pinnedMission);
-          if (result.data.pendingHandoff) showHandoffBanner(result.data.pendingHandoff);
-        }
-      })
-      .catch(function () { /* non-fatal during catch-up */ });
-  }
-
-  function handleMoodStreamMessage(message) {
-    if (!message || typeof message !== "object") return;
-    switch (message.type) {
-      case "mood-snapshot":
-        applyCompanionSnapshot(message);
-        break;
-      case "mood":
-        setMood(String(message.mood || ""), message.posture, message.postureHint);
-        break;
-      case "status":
-        setThinking(message.state === "thinking");
-        break;
-      case "dnd":
-      case "presence":
-      case "phone-notification":
-      case "approval":
-      case "approval-gone":
-      case "pinned-mission":
-      case "mission-inbox":
-      case "handoff-ready":
-      case "thread-mirror":
-      case "signed-out":
-        handle(message);
-        break;
-      case "welcome-back":
-        if (message.mood) setMood(String(message.mood), "perk");
-        if (message.summary && pocketBrief) {
-          pocketBrief.textContent = String(message.summary);
-          pocketBrief.hidden = false;
-        }
-        updatePocketStatusLine();
-        break;
-    }
-  }
-
-  function laterMood() {
-    if (!token || !session) return;
-    moodStreamState = "lost";
-    clearTimeout(moodRetryTimer);
-    var delay = nextBackoffDelayMs(moodRetryMs);
-    moodRetryMs = Math.min(moodRetryMs * 2, RETRY_MAX_MS);
-    moodRetryTimer = setTimeout(connectMoodStream, delay);
-    syncConnectionBadge();
-  }
-
-  function connectMoodStream() {
-    if (!token || !session) return;
-    clearTimeout(moodRetryTimer);
-    dropMoodStream();
-    moodStreamState = "connecting";
-    var mine = moodAttempt;
-    var wasLost = hadMoodLoss;
-    moodStreamStop = typeof AbortController === "function" ? new AbortController() : null;
-    var asked = {
-      headers: { Authorization: "Bearer " + token, "X-Session": session, Accept: "text/event-stream" },
-      cache: "no-store",
-    };
-    if (moodStreamStop) asked.signal = moodStreamStop.signal;
-    fetch("/api/mood/stream", asked).then(function (response) {
-      if (mine !== moodAttempt) {
-        if (response.body) response.body.cancel().catch(function () {});
-        return;
-      }
-      if (response.status === 401 || response.status === 403) {
-        return response.json().catch(function () { return {}; }).then(function (data) {
-          if (mine === moodAttempt && !refused(response.status, data)) {
-            hadMoodLoss = true;
-            laterMood();
-          }
-        });
-      }
-      if (response.status === 404 || response.status === 405) {
-        moodStreamState = "off";
-        syncConnectionBadge();
-        return;
-      }
-      if (!response.ok || !response.body) { hadMoodLoss = true; laterMood(); return; }
-      moodRetryMs = RETRY_BASE_MS;
-      moodStreamState = "live";
-      hadMoodConnect = true;
-      syncConnectionBadge();
-      if (wasLost) {
-        hadMoodLoss = false;
-        runCatchUpRefresh(attempt);
-      }
-      var own = response.body.getReader();
-      moodReader = own;
-      var decoder = new TextDecoder();
-      var buffer = "";
-      function pumpMood() {
-        return own.read().then(function (part) {
-          if (mine !== moodAttempt) return;
-          if (part.done) { hadMoodLoss = true; laterMood(); return; }
-          buffer += decoder.decode(part.value, { stream: true });
-          var cut;
-          while ((cut = buffer.indexOf("\n\n")) !== -1) {
-            var block = buffer.slice(0, cut);
-            buffer = buffer.slice(cut + 2);
-            block.split("\n").forEach(function (line) {
-              if (mine !== moodAttempt || !session) return;
-              if (line.indexOf("data: ") !== 0) return;
-              try { handleMoodStreamMessage(JSON.parse(line.slice(6))); } catch (e) { /* partial */ }
-            });
-            if (mine !== moodAttempt) return;
-          }
-          return pumpMood();
-        });
-      }
-      return pumpMood();
-    }).catch(function () {
-      if (!token || !session || mine !== moodAttempt) return;
-      if (hadMoodConnect || eventsState !== "live") {
-        hadMoodLoss = true;
-        laterMood();
-      } else {
-        moodStreamState = "off";
-        syncConnectionBadge();
-      }
-    });
-  }
-
-  function unpaired(words) {
-    token = null;
-    session = null;
+  // Everything that belongs to whoever is signed in, gone from the page and its memory.
+  function clearSignedIn() {
     lastFreshAuthAt = 0;
-    eventsState = "off";
-    retryFailures = 0;
-    hadMoodConnect = false;
-    hadMoodLoss = false;
+    try { if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(""); } catch (e) { /* ignore */ }
     exitArMode();
-    stopAvatarLoop();
     cancelVoiceCapture();
     dropCards();
-    renderPinned(null);
     renderMissionInbox(null);
+    renderPinned(null);
     clearHandoffState();
     clearMeshStatus();
     clearStepUpState();
     clearTracesView();
     clearCommandState();
+    pcFacts.textContent = "";
+    thread.textContent = "";
+    lastSaidAt = 0;
+    bubble = null;
+    offerReplyTools(null, "");
+    trim();
+    setPictures(false);
+  }
+
+  function unpaired(words) {
+    token = null;
+    session = null;
+    clearSignedIn();
     outboxItems = [];
     keep(OUTBOX_KEY, null);
     renderOutbox();
     try { if (app && typeof app.setAlertPolling === "function") app.setAlertPolling(false, ""); } catch (e) { /* ignore */ }
     try { if (app && typeof app.setDeviceToken === "function") app.setDeviceToken(""); } catch (e) { /* ignore */ }
-    try { if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(""); } catch (e) { /* ignore */ }
     keep(TOKEN_KEY, null);
-    dropStream();
-    clearTimeout(retryTimer);
-    clearInterval(countdown);
-    offline.hidden = true;
-    offlineWords.textContent = "";
-    setThinking(false);
+    quiet();
     show("pair");
     problem.textContent = words || "";
+  }
+
+  function setOutOfReach(on) {
+    outOfReach = on;
+    // Said once, for a screen reader too, however often it is tried again.
+    setWords(offlineWords, on ? "Your PC may be off or asleep" : "");
+    if (!on) offlineCount.textContent = "";
+    syncComposer();
+    syncPending();
+    syncStrip();
   }
 
   // The seconds tick by for the eye only. A screen reader is told once that she is not
   // answering, not once a second.
   function tellOffline() {
     var left = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
-    offlineCount.textContent = left > 0 ? "Trying again in " + left + " s." : "Trying again now.";
+    offlineCount.textContent = left > 0
+      ? "Trying again in " + left + (left === 1 ? " second." : " seconds.")
+      : "Trying again now.";
   }
 
   function later() {
     if (!token || !session) return;
     eventsState = "lost";
     retryFailures += 1;
+    setOutOfReach(true);
     syncConnectionBadge();
     setThinking(false);
+    endReply();
     clearTimeout(retryTimer);
     clearInterval(countdown);
     var waitMs = nextBackoffDelayMs(retryMs);
     retryAt = Date.now() + waitMs;
     retryTimer = setTimeout(connect, waitMs);
     retryMs = Math.min(retryMs * 2, RETRY_MAX_MS);
-    if (offline.hidden) {
-      offline.hidden = false;
-      offlineWords.textContent = "She is not answering. The PC may be off or asleep.";
-    }
-    showOfflineShellBanner("Station PC is unreachable — offline shell active. Auto catch-up will resume once reconnected.");
     tellOffline();
     countdown = setInterval(tellOffline, 1000);
   }
@@ -698,14 +432,9 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
     if (!token || !session) return;
     clearTimeout(retryTimer);
     clearInterval(countdown);
-    if (!offline.hidden) offlineCount.textContent = "Trying again now.";
+    if (outOfReach) offlineCount.textContent = "Trying again now.";
     eventsState = "connecting";
-    if (link.dataset.state !== "lost") {
-      syncConnectionBadge();
-    } else {
-      link.textContent = "Reconnecting…";
-      if (reconnectBtn) reconnectBtn.hidden = false;
-    }
+    syncConnectionBadge();
     // One stream at a time: a try still on its way, or a stream still open, is ended
     // first, and anything that comes back from it afterwards is ignored.
     dropStream();
@@ -732,12 +461,8 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
       retryMs = RETRY_BASE_MS;
       retryFailures = 0;
       eventsState = "live";
-      offline.hidden = true;
-      offlineWords.textContent = "";
-      hideOfflineShellBanner();
+      setOutOfReach(false);
       syncConnectionBadge();
-      runCatchUpRefresh(mine);
-      connectMoodStream();
       var own = response.body.getReader();
       reader = own;
       var decoder = new TextDecoder();
@@ -769,7 +494,6 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
   function manualReconnect() {
     if (token && session) {
       retryMs = RETRY_BASE_MS;
-      moodRetryMs = RETRY_BASE_MS;
       retryFailures = 0;
       connect();
       return;
@@ -779,36 +503,20 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- PC-lock "
       return;
     }
     fetch("/manifest.webmanifest", { cache: "no-store" })
-      .then(function (res) {
-        if (res && res.ok) hideOfflineShellBanner();
-      })
-      .catch(function () {
-        showOfflineShellBanner("Station PC is still unreachable — offline shell active.");
-      });
+      .then(function (res) { if (res && res.ok) hideOfflineShellBanner(); })
+      .catch(showOfflineShellBanner);
   }
   byId("retry").addEventListener("click", manualReconnect);
-  if (reconnectBtn) reconnectBtn.addEventListener("click", manualReconnect);
-  if (offlineShellRetry) offlineShellRetry.addEventListener("click", manualReconnect);
-  if (window && typeof window.addEventListener === "function") {
+  byId("offline-shell-retry").addEventListener("click", manualReconnect);
+  if (typeof window.addEventListener === "function") {
     window.addEventListener("offline", function () {
-      showOfflineShellBanner("Offline shell active — waiting for your network or Station PC to return.");
-      if (!token || !session) return;
+      if (!token || !session) { showOfflineShellBanner(); return; }
       eventsState = "lost";
-      retryFailures = Math.max(retryFailures, 2);
+      setOutOfReach(true);
       syncConnectionBadge();
-      if (offline.hidden) {
-        offline.hidden = false;
-        offlineWords.textContent = "She is not answering. The PC may be off or asleep.";
-      }
     });
     window.addEventListener("online", function () {
-      if (token && session) {
-        if (eventsState !== "live" || (hadMoodConnect && moodStreamState !== "live")) {
-          manualReconnect();
-        }
-      } else if (offlineShellBanner && !offlineShellBanner.hidden) {
-        manualReconnect();
-      }
+      if (token && session ? eventsState !== "live" : !offlineShellBanner.hidden) manualReconnect();
     });
   }
 

@@ -15,6 +15,7 @@ import {
   type StationAlert,
   type StationDeps,
 } from "../src/core/station.ts";
+import { Taken } from "../src/core/station/httpShared.ts";
 import { encodeWav16kMono, MAX_VOICE_BYTES } from "../src/core/voiceWav.ts";
 import { ClipTranscriber } from "../src/core/transcriber.ts";
 import { KEY_WITHIN_MS, SESSION_IDLE_MS, WRONG_TRIES_ALLOWED } from "../src/core/stationAccount.ts";
@@ -533,20 +534,34 @@ describe("the page", () => {
     expect(markup).not.toMatch(/javascript:/i);
   });
 
-  it("says it is a local-first AI companion where it is always on screen, and in full on every view", () => {
+  it("keeps the notice one tap away on every view, in full, and says there that it is a local-first AI companion", () => {
     const page = stationPage("abc");
-    const header = /<header[\s\S]*?<\/header>/.exec(page)?.[0] ?? "";
-    expect(header).toContain("Local-first AI companion");
-    // The pairing view, the empty thread and the sheet for this device each carry it whole.
-    expect(page.split(UNOFFICIAL_NOTICE).length - 1).toBeGreaterThanOrEqual(3);
+    const from = (start: RegExp, end: string): string => {
+      const at = start.exec(page)?.index ?? -1;
+      expect(at, String(start)).toBeGreaterThan(-1);
+      return page.slice(at, page.indexOf(end, at));
+    };
+    // The pairing view, the sign-in view and the settings, which open from the talk.
+    for (const view of [
+      from(/<main id="pair"/, "</main>"),
+      from(/<main id="sign"/, "</main>"),
+      from(/<dialog[^>]*id="sheet"/, "</dialog>"),
+    ]) {
+      expect(view).toMatch(/<button[^>]*data-about[^>]*>(?:(?!<\/button>)[\s\S])*About Astra Navi/);
+    }
+    const about = from(/<dialog[^>]*id="about-sheet"/, "</dialog>");
+    expect(about).toContain("Local-first AI companion");
+    expect(about).toContain(UNOFFICIAL_NOTICE);
   });
 
   it("has a look for every mood she can be in, and for the dark, and for stillness", () => {
     const style = /<style nonce="[^"]*">([\s\S]*?)<\/style>/.exec(stationPage("abc"))?.[1] ?? "";
     for (const mood of ["happy", "excited", "thinking", "surprised", "worried", "smug", "sad"]) {
-      expect(style).toContain(`body[data-mood="${mood}"]`);
+      expect(style).toContain(`[data-mood="${mood}"]`);
     }
-    expect(style).toContain("prefers-color-scheme: dark");
+    // Dark unless the phone asks for light.
+    expect(style).toMatch(/^:root \{\n\s*color-scheme: dark;/);
+    expect(style).toContain("prefers-color-scheme: light");
     expect(style).toContain("prefers-reduced-motion: reduce");
   });
 
@@ -781,6 +796,46 @@ describe("talking to her from a device", () => {
 
     expect((await call(harness.port, "POST", "/stop", { token, body: {} })).status).toBe(202);
     expect(harness.stopped.map((device) => device.id)).toEqual([id]);
+  });
+
+  it("takes a message once that is sent again because its answer got lost", async () => {
+    let taking = false;
+    const said: string[] = [];
+    const harness = await startStation({
+      onSay: (text) => {
+        if (taking) said.push(text);
+        return taking;
+      },
+    });
+    const one = await pair(harness, "Phone");
+    const two = await pair(harness, "Tablet");
+    const say = async (token: string, body: Record<string, unknown>): Promise<number> =>
+      (await call(harness.port, "POST", "/say", { token, body })).status;
+    const id = "m5x2k1ab-0f3k9";
+    // Not taken is not remembered.
+    expect(await say(one.token, { text: "hello", id })).toBe(429);
+    taking = true;
+    expect(await say(one.token, { text: "hello", id })).toBe(202);
+    expect(await say(one.token, { text: "hello", id })).toBe(202);
+    expect(said).toEqual(["hello"]);
+    // The same words written again, or by another device, are another message.
+    expect(await say(one.token, { text: "hello", id: `${id}x` })).toBe(202);
+    expect(await say(two.token, { text: "hello", id })).toBe(202);
+    expect(said).toHaveLength(3);
+    // Without an id, or with something that is none, nothing is taken for a repeat.
+    for (const none of [undefined, "", "1", 7, { id }, "a b c d e f g h", "x".repeat(65)]) {
+      harness.clock.now += 61_000;
+      said.length = 0;
+      expect(await say(two.token, { text: "again", id: none })).toBe(202);
+      expect(await say(two.token, { text: "again", id: none })).toBe(202);
+      expect(said).toEqual(["again", "again"]);
+    }
+  });
+
+  it("remembers the last messages it took, and no more than it has room for", () => {
+    const taken = new Taken(3);
+    for (const key of ["a", "b", "c", "c", "d"]) taken.add(key);
+    expect(["a", "b", "c", "d"].filter((key) => taken.has(key))).toEqual(["b", "c", "d"]);
   });
 
   it("refuses an empty message, one that is too long, and one that is not text", async () => {

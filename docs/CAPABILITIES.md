@@ -298,7 +298,7 @@ npm run install-launcher        # Register desktop app launcher shortcut
 | `src/main/` & `src/preload/` | Thin Electron shell, encrypted `astranavi://` model loader, tray, IPC bridges, multi-monitor docking, Workbench host |
 | `src/renderer/` | BabylonJS VRM 1.0 + MMD + 2D Sprite stage (WGSL/GLSL), Settings & 60s Wizard, Workbench |
 | `src/shared/` | Cross-process IPC types, VRM 1.0 parser/spring-bones, 2D sprite schema, avatar motion, spatial stage math |
-| `assets/models/` | Bundled **Astra Navi** v3.0.0 avatar (`ai-navigator/`) under bundled-app asset license |
+| `assets/models/` | Bundled **Astra Navi** v3.0.0 avatar (`ai-navigator/`) and still pictures of it for a paired, signed-in phone (`ai-navigator-pictures/`), both under the bundled-app asset license |
 | `plugins/` | Opt-in bundled plugin packs (`coding-companion`, `creative-pipeline`, `home-assistant-mqtt`, `homelab-ops`, `lan-game-copilot`, `local-vault-rag`, `obs-cohost`; `defaultEnabled: false`, Ed25519-signed, Linux-only `bwrap`) |
 | `wasm-plugins-v2/` & `wit/` | Cross-platform WASI 0.3 Rust plugin cores (Verus-verified) & WIT interfaces |
 | `hands/` | Native Rust `linux-hands-native/`, `astra-reflex/`, Linux `hands.py`, and `.NET 9` NativeAOT `win-hands-native/` |

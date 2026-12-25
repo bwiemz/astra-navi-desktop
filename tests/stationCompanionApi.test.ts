@@ -1226,10 +1226,10 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     expect(csp).not.toContain("unsafe-inline");
     expect(pwaRes.headers["cross-origin-resource-policy"]).toBe("same-origin");
     expect(pwaRes.text).toContain('id="mesh-card"');
-    expect(pwaRes.text).toContain('id="reconnect"');
+    expect(pwaRes.text).toContain('id="retry"');
     expect(pwaRes.text).toContain('id="handoff-live-badge"');
     expect(pwaRes.text).toContain('id="handoff-blocked-notice"');
-    expect(pwaRes.text).toContain('id="stepup-badge"');
+    expect(pwaRes.text).toContain('id="stepup-sheet"');
 
     // Pair owner + household member
     const ownerPair = await call(port, "POST", "/pair", {

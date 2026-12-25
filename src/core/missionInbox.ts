@@ -59,6 +59,7 @@ const MAX_SNAPSHOTS_PER_ITEM = 25;
 const MAX_RECOVERY_PROPOSALS = 50;
 const MAX_TEXT_CHARS = 400;
 const MAX_TITLE_CHARS = 140;
+/** A preview of this length may have been cut. The phone apps hold the same number. */
 const MAX_PREVIEW_CHARS = 500;
 const PROPOSAL_ID_RE = /^[A-Za-z0-9_:-]{6,80}$/;
 
@@ -86,6 +87,11 @@ export class HybridRecoveryLimitError extends Error {
 export function scrubHybridRecoveryText(raw: string, max = MAX_TEXT_CHARS): string {
   const scrubbed = scrubCredentialTokens(withoutSecrets(raw));
   return scrubbed.replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+/** Whether a proposal's command may go on past what is shown of it. */
+export function mayBeCutShort(preview: string): boolean {
+  return preview.length >= MAX_PREVIEW_CHARS;
 }
 
 /**

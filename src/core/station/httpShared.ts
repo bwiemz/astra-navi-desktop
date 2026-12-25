@@ -96,6 +96,28 @@ export class Tally {
   }
 }
 
+/** The last things that were taken, to know one that is sent again. Holds `limit` of them. */
+export class Taken {
+  private readonly limit: number;
+  private readonly keys = new Set<string>();
+
+  constructor(limit: number) {
+    this.limit = limit;
+  }
+
+  has(key: string): boolean {
+    return this.keys.has(key);
+  }
+
+  add(key: string): void {
+    this.keys.add(key);
+    for (const oldest of this.keys) {
+      if (this.keys.size <= this.limit) break;
+      this.keys.delete(oldest);
+    }
+  }
+}
+
 /** The plain IPv4 address inside the form a connection reports ("::ffff:192.168.1.5"), or the address as it is. */
 export function plainAddress(address: string): string {
   const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(address);

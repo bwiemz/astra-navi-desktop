@@ -1,47 +1,66 @@
-/** Core state, DOM bindings, connection badge helpers, safe text rendering, and thread list helpers. */
+import {
+  ACTION_WORDS,
+  LINK_WORDS,
+  QUESTION_WORDS,
+  TASK_STATE_WORDS,
+  TASK_STATUS_WORDS,
+} from "../../shared/plainWords.ts";
+
+/** The words the page shares with every other screen, as data of the script. */
+const WORDS = JSON.stringify({
+  link: LINK_WORDS,
+  act: ACTION_WORDS,
+  ask: QUESTION_WORDS,
+  task: { ...TASK_STATUS_WORDS, ...TASK_STATE_WORDS },
+});
+
+/** State, the elements of the page, what the phone app can do, and which view is shown. */
 export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   "use strict";
   if (typeof window !== "undefined" && window && window.__astraStationBooted) return;
   if (typeof window !== "undefined" && window) window.__astraStationBooted = true;
+  var WORDS = ${WORDS};
   var TOKEN_KEY = "aichan.station.token";
   var NAME_KEY = "aichan.station.name";
   var APP_KEY = "aichan.station.app";
   var OUTBOX_KEY = "aichan.station.outbox";
   var MAX_OUTBOX = 20;
-  var MOODS = ["neutral", "happy", "excited", "thinking", "surprised", "worried", "smug", "sad"];
   var MAX_ITEMS = 200;
   var TICK = String.fromCharCode(96);
 
   function byId(id) { return document.getElementById(id); }
   var body = document.body;
-  var pairView = byId("pair"), signView = byId("sign"), talkView = byId("talk");
+  var news = byId("news");
+  var gate = byId("gate"), pairView = byId("pair"), signView = byId("sign"), talkView = byId("talk");
   var noAccount = byId("no-account"), signBox = byId("sign-in"), accountNote = byId("account-note");
   var signName = byId("sign-name"), signPassword = byId("sign-password"), signButton = byId("sign-button");
   var signProblem = byId("sign-problem"), resetNote = byId("reset-note");
   var unlockBox = byId("unlock-box"), unlockSetting = byId("unlock-setting");
   var unlockSwitch = byId("unlock-switch"), unlockNote = byId("unlock-note");
   var scroller = byId("scroll"), thread = byId("thread"), start = byId("start");
-  var link = byId("link"), reconnectBtn = byId("reconnect"), mood = byId("mood"), mark = byId("mark"), activity = byId("activity");
+  var link = byId("link"), mood = byId("mood"), mark = byId("mark"), activity = byId("activity");
+  var topbar = byId("topbar");
+  var foot = byId("foot"), sayForm = byId("say-form");
   var say = byId("say"), send = byId("send"), stop = byId("stop"), jump = byId("jump");
-  var voiceHold = byId("voice-hold");
-  var voiceInterrupt = byId("voice-interrupt");
+  var voiceHold = byId("voice-hold"), voiceInterrupt = byId("voice-interrupt");
+  var hearing = byId("hearing"), hearingWords = byId("hearing-words"), hearingHint = byId("hearing-hint");
+  var hearingTime = byId("hearing-time"), voiceSend = byId("voice-send"), voiceCancel = byId("voice-cancel");
+  var wave = byId("wave");
   var outbox = byId("outbox"), outboxCount = byId("outbox-count");
   var outboxList = byId("outbox-list"), outboxClear = byId("outbox-clear");
   var alertsSetting = byId("alerts-setting"), alertsSwitch = byId("alerts-switch"), alertsNote = byId("alerts-note");
   var offline = byId("offline"), offlineWords = byId("offline-words"), offlineCount = byId("offline-count");
-  var offlineShellBanner = byId("offline-shell-banner");
-  var offlineShellText = byId("offline-shell-text");
-  var offlineShellRetry = byId("offline-shell-retry");
+  var offlineShellBanner = byId("offline-shell-banner"), offlineShellText = byId("offline-shell-text");
   var problem = byId("pair-problem"), pairButton = byId("pair-button"), codeBox = byId("code");
   var sheet = byId("sheet"), menuOpen = byId("menu-open"), forget = byId("forget");
+  var forgetWords = byId("forget-words"), forgetNote = byId("forget-note");
   var companionAppSection = byId("companion-app-section");
   var companionSettingsOpen = byId("companion-settings-open");
   var companionOfflineOpen = byId("companion-offline-open");
   var companionPttOpen = byId("companion-ptt-open");
   var getApp = byId("get-app"), appNote = byId("app-note"), appHint = byId("app-hint");
   var handoffBanner = byId("handoff-banner"), handoffBannerTitle = byId("handoff-banner-title");
-  var handoffBannerMeta = byId("handoff-banner-meta"), handoffBannerNote = byId("handoff-banner-note");
-  var handoffBannerBlocked = byId("handoff-banner-blocked");
+  var handoffBannerMeta = byId("handoff-banner-meta");
   var handoffClaim = byId("handoff-claim"), handoffDismiss = byId("handoff-dismiss");
   var handoffPanel = byId("handoff-panel"), handoffLiveBadge = byId("handoff-live-badge");
   var handoffBlockedNotice = byId("handoff-blocked-notice");
@@ -49,12 +68,12 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   var handoffSummaryMeta = byId("handoff-summary-meta"), handoffSummaryText = byId("handoff-summary-text");
   var handoffThread = byId("handoff-thread"), handoffRefresh = byId("handoff-refresh");
   var handoffClose = byId("handoff-close"), handoffNote = byId("handoff-note");
-  var stepupBanner = byId("stepup-banner"), stepupText = byId("stepup-text");
+  var stepupBanner = byId("stepup-banner");
   var stepupBiometric = byId("stepup-biometric"), stepupSignIn = byId("stepup-sign-in");
   var stepupDismiss = byId("stepup-dismiss"), stepupNote = byId("stepup-note");
   var meshCard = byId("mesh-card"), meshTransport = byId("mesh-transport");
   var meshTlsPin = byId("mesh-tls-pin"), meshFp = byId("mesh-fp"), meshNote = byId("mesh-note");
-  var asks = byId("asks");
+  var askSheet = byId("ask-sheet"), asks = byId("asks");
   var cameraAsks = byId("camera-asks"), cameraFile = byId("camera-file");
   var commandQuick = byId("command-quick"), commandForm = byId("command-form");
   var commandName = byId("command-name"), commandArgs = byId("command-args"), commandRun = byId("command-run");
@@ -62,28 +81,29 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   var commandConfirmText = byId("command-confirm-text");
   var commandConfirmCancel = byId("command-confirm-cancel"), commandConfirmOk = byId("command-confirm-ok");
   var commandNote = byId("command-note"), commandOutput = byId("command-output");
-  var pinnedBox = byId("pinned"), pinnedDetails = byId("pinned-details");
-  var pinnedTitle = byId("pinned-title"), pinnedMeta = byId("pinned-meta");
+  var pinnedBox = byId("pinned"), pinnedTitle = byId("pinned-title"), pinnedMeta = byId("pinned-meta");
   var pinnedGoal = byId("pinned-goal"), pinnedWake = byId("pinned-wake"), pinnedIssue = byId("pinned-issue");
-  var pinnedSteps = byId("pinned-steps"), pinnedThread = byId("pinned-thread");
+  var pinnedSteps = byId("pinned-steps"), pinnedThread = byId("pinned-thread"), pinnedNotes = byId("pinned-notes");
   var steerForm = byId("steer-form"), steerInput = byId("steer-input"), steerSend = byId("steer-send");
   var pinnedStop = byId("pinned-stop"), pinnedNote = byId("pinned-note");
   var inboxBox = byId("mission-inbox"), inboxTitle = byId("inbox-title"), inboxMeta = byId("inbox-meta");
-  var inboxSummary = byId("inbox-summary"), inboxVerifiedBox = byId("inbox-verified-box");
-  var inboxVerified = byId("inbox-verified"), inboxRecoveryBox = byId("inbox-recovery-box");
+  var inboxNow = byId("inbox-now"), inboxSummary = byId("inbox-summary");
+  var inboxVerifiedBox = byId("inbox-verified-box"), inboxVerified = byId("inbox-verified");
+  var inboxMoreBox = byId("inbox-more-box"), inboxMore = byId("inbox-more");
   var inboxDecisionBox = byId("inbox-decision-box");
   var inboxDecisionPrompt = byId("inbox-decision-prompt"), inboxDecisionActions = byId("inbox-decision-actions");
   var inboxWhere = byId("inbox-where"), inboxStop = byId("inbox-stop"), inboxUndo = byId("inbox-undo");
-  var inboxNote = byId("inbox-note");
+  var inboxNote = byId("inbox-note"), tasksNone = byId("tasks-none"), tasksCount = byId("tasks-count");
   var traceDrawer = byId("trace-drawer"), traceRefresh = byId("trace-refresh");
   var traceStatus = byId("trace-status"), traceList = byId("trace-list");
-  var pocketStage = byId("pocket-stage"), pocketAvatar = byId("pocket-avatar");
+  var her = byId("her"), pocketStage = byId("pocket-stage"), pocketAvatar = byId("pocket-avatar");
+  var markDrawn = byId("mark-drawn");
   var pocketExpression = byId("pocket-expression"), pocketDnd = byId("pocket-dnd");
   var pocketPresence = byId("pocket-presence"), pocketStatus = byId("pocket-status");
-  var pocketBrief = byId("pocket-brief");
+  var pocketBrief = byId("pocket-brief"), herMore = byId("her-more");
+  var quietSwitch = byId("quiet-switch"), quietNote = byId("quiet-note");
   var arToggle = byId("ar-toggle"), vrmToggle = byId("vrm-toggle");
   var vrmPreview = byId("vrm-preview"), vrmStatus = byId("vrm-status");
-  var stageCollapse = byId("stage-collapse");
   var arOverlay = byId("ar-overlay"), arVideo = byId("ar-video"), arCanvas = byId("ar-canvas");
   var arMoodPill = byId("ar-mood-pill"), arModePill = byId("ar-mode-pill"), arHint = byId("ar-hint");
   var arExit = byId("ar-exit"), arScaleDown = byId("ar-scale-down");
@@ -91,6 +111,7 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   // Inside the app the page says so in how it names itself, and does not offer the app again.
   var inApp = /AstraNaviApp\/|AIChanApp\//.test(navigator.userAgent);
   var onAndroid = /Android/.test(navigator.userAgent);
+  var onApple = /iPhone|iPad|Macintosh/.test(navigator.userAgent);
   var appOnOffer = false;
 
   function stored(key) { try { return localStorage.getItem(key); } catch (e) { return null; } }
@@ -116,42 +137,40 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   var attempt = 0;        // which try at /events is the current one; older ones are ignored
   var streamStop = null;  // stops the current /events request
   var eventsState = "off"; // "off" | "connecting" | "live" | "lost"
+  var outOfReach = false; // the PC did not answer: messages wait here until it does
   var retryMs = RETRY_BASE_MS;
   var retryTimer = 0;
   var retryAt = 0;        // when the next try is due, for the countdown
   var retryFailures = 0;
   var countdown = 0;
-  var moodReader = null;      // companion /api/mood/stream reader
-  var moodAttempt = 0;        // attempt generation for /api/mood/stream
-  var moodStreamStop = null;  // abort controller for /api/mood/stream
-  var moodStreamState = "off"; // "off" | "connecting" | "live" | "lost"
-  var moodRetryMs = RETRY_BASE_MS;
-  var moodRetryTimer = 0;
-  var hadMoodConnect = false;
-  var hadMoodLoss = false;
-  var catchUpSeq = 0;
   var lastCatchUpAt = 0;
   var lastFreshAuthAt = 0;
   var freshAuthMaxAgeMs = 300000;
   var currentMeshStatus = null;
+  var callsMe = "";       // what she calls the user, for the greeting
+  var replying = false;   // she is thinking or answering
   var bubble = null;      // her reply being written
   var written = "";
-  var lastDay = "";       // the day of the newest message, for the separators
   var stick = true;       // the thread follows the newest message until the user scrolls up
-  var cards = {};         // the mission steps waiting for a yes or no here, by the question's id
+  var sending = false;    // a message of this phone is on its way
+  var cards = {};         // the questions that can be answered here, by their id
+  var cardOrder = [];     // their ids, oldest first
   var cameraCards = {};   // pending phone camera-borrow requests, by requestId
   var activeCameraCaptureId = null;
   var pendingCameraHash = null; // requestId passed via #camera=<id> (e.g., KDE Connect handoff)
-  var pendingHandoff = null;    // latest pending PC-lock handoff card shown in the 1-tap banner
+  var atPc = null;              // what she asks at the PC itself, while she waits for it
+  var pendingHandoff = null;    // the talk on the PC that can go on here
   var pendingHandoffHash = null; // ticketId passed via #handoff=<id> or AstraStationBridge.claimHandoff
-  var mirroredTurns = [];       // recent scrubbed desktop<->phone mirrored thread turns
+  var handoffClaimed = false;   // the talk of the PC is followed here
+  var mirroredTurns = [];       // the last turns of that talk
   var mirroredTurnIds = {};
+  var mirrorSeen = 0;           // counts what arrived live, so that an older answer never replaces it
   var stepUpPending = false;
   var stepUpRetryFn = null;
   var pendingCommandConfirm = null; // { command, args, approvalToken, ready, wake }
-  var pinnedId = null;    // the id of the single mission pinned to paired devices
+  var pinned = null;      // the mission pinned to paired devices
   var inboxState = null;  // latest unified Mission Inbox snapshot (owner-only)
-  var outboxItems = [];   // queued messages saved while out of range
+  var outboxItems = [];   // messages written while out of reach
   var drainingOutbox = false;
   var voiceRecording = false;
   var webAudio = null;    // active AudioWorkletNode / MediaRecorder capture state when outside the APK
@@ -167,22 +186,44 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   var voicePlaybackNextAt = 0;
   var voicePlaybackSources = [];
 
+  function piece(tag, name, text) {
+    var made = document.createElement(tag);
+    if (name) made.className = name;
+    made.textContent = text;
+    return made;
+  }
+
+  // An icon of the page, copied from the template that holds the ones the script needs.
+  var iconBox = byId("icons");
+  function icon(name, extra) {
+    var from = iconBox && iconBox.content && iconBox.content.querySelector
+      ? iconBox.content.querySelector('[data-icon="' + name + '"]')
+      : null;
+    if (!from) return piece("span", "i", "");
+    var made = from.cloneNode(true);
+    if (extra) made.classList.add(extra);
+    return made;
+  }
+
+  // Something only a screen reader needs to be told: it is said once, and takes no room.
+  function tell(words) {
+    if (news && news.textContent !== words) news.textContent = words;
+  }
+
   function isBrowserOffline() {
     return typeof navigator !== "undefined" && navigator.onLine === false;
   }
 
-  function showOfflineShellBanner(message) {
-    if (!offlineShellBanner) return;
+  // Before signing in there is no talk that could say it.
+  function showOfflineShellBanner() {
     offlineShellBanner.hidden = false;
     offlineShellBanner.dataset.state = "offline";
-    if (offlineShellText) {
-      offlineShellText.textContent = message ||
-        "Loaded from offline cache — Station PC is unreachable. Auto catch-up will resume once reconnected.";
+    if (offlineShellText.textContent !== WORDS.link.unreachable) {
+      offlineShellText.textContent = WORDS.link.unreachable;
     }
   }
 
   function hideOfflineShellBanner() {
-    if (!offlineShellBanner) return;
     offlineShellBanner.hidden = true;
     offlineShellBanner.dataset.state = "";
   }
@@ -200,65 +241,56 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
 
   function setLink(state, words) {
     link.dataset.state = state;
-    link.textContent = words;
+    if (link.textContent !== words) link.textContent = words;
     body.dataset.link = state;
+    syncWho();
+  }
+
+  // The one line under her name: what she is doing, or how the PC is reached.
+  function syncWho() {
+    var lost = link.dataset.state === "lost";
+    var words = lost ? "" :
+      voiceRecording ? "Listening" :
+      waitingForUser() ? "Waiting for you" :
+      activity.dataset.kind ? activity.dataset.words || "" :
+      voiceSpeaking ? "Speaking" : "";
+    if (activity.textContent !== words) {
+      activity.textContent = words;
+      if (words) tell("Astra: " + words);
+    }
+    link.classList.toggle("visually-hidden", words !== "");
+    mark.dataset.state = lost ? "away" :
+      voiceRecording ? "listening" :
+      waitingForUser() ? "here" :
+      activity.dataset.kind ? "thinking" :
+      voiceSpeaking ? "speaking" : "here";
+    body.dataset.mood = voiceRecording ? "listening" : avatarState.mood;
+    syncHer();
   }
 
   function updateHandoffLiveBadge(blocked) {
-    if (!handoffLiveBadge) return;
-    if (blocked) {
-      handoffLiveBadge.dataset.state = "blocked";
-      handoffLiveBadge.textContent = "Blocked (local-only)";
-      return;
-    }
-    if (eventsState === "live" && (!hadMoodConnect || moodStreamState === "live")) {
-      handoffLiveBadge.dataset.state = "live";
-      handoffLiveBadge.textContent = "Live mirror";
-    } else if (isBrowserOffline() || (eventsState === "lost" && retryFailures >= 2)) {
-      handoffLiveBadge.dataset.state = "reconnecting";
-      handoffLiveBadge.textContent = "Offline";
-    } else {
-      handoffLiveBadge.dataset.state = "reconnecting";
-      handoffLiveBadge.textContent = "Reconnecting…";
-    }
+    var live = !blocked && eventsState === "live";
+    handoffLiveBadge.dataset.state = blocked ? "blocked" : live ? "live" : "lost";
+    handoffLiveBadge.textContent = blocked ? "Stays on your PC" : live ? "Follows your PC" : WORDS.link.notConnected;
   }
 
   function syncConnectionBadge() {
-    if (!token) {
-      setLink("off", "Not paired");
-      if (reconnectBtn) reconnectBtn.hidden = true;
-      return;
-    }
-    if (!session) {
-      setLink("off", "Signed out");
-      if (reconnectBtn) reconnectBtn.hidden = true;
-      return;
-    }
-    if (eventsState === "live" && (!hadMoodConnect || moodStreamState === "live")) {
-      setLink("on", "Live");
-      if (reconnectBtn) reconnectBtn.hidden = true;
-    } else if (isBrowserOffline() || (eventsState === "lost" && retryFailures >= 2)) {
-      setLink("lost", "Offline");
-      if (reconnectBtn) reconnectBtn.hidden = false;
-    } else if (eventsState === "lost") {
-      setLink("lost", "Reconnecting…");
-      if (reconnectBtn) reconnectBtn.hidden = false;
-    } else {
-      setLink("wait", "Reconnecting…");
-      if (reconnectBtn) reconnectBtn.hidden = false;
-    }
-    if (handoffLiveBadge && handoffLiveBadge.dataset.state !== "blocked") {
-      updateHandoffLiveBadge(false);
-    }
+    if (!token || !session) setLink("off", WORDS.link.notConnected);
+    else if (eventsState === "live") setLink("on", WORDS.link.online);
+    else if (outOfReach) setLink("lost", WORDS.link.unreachable);
+    else setLink("wait", "Connecting");
+    if (handoffLiveBadge.dataset.state !== "blocked") updateHandoffLiveBadge(false);
   }
 
   function clearMeshStatus() {
     currentMeshStatus = null;
-    if (meshCard) meshCard.hidden = true;
-    if (meshTransport) { meshTransport.textContent = ""; meshTransport.dataset.transport = ""; }
-    if (meshTlsPin) { meshTlsPin.textContent = ""; meshTlsPin.dataset.verified = ""; }
-    if (meshFp) meshFp.textContent = "";
-    if (meshNote) meshNote.textContent = "";
+    meshCard.hidden = true;
+    meshTransport.textContent = "";
+    meshTransport.dataset.transport = "";
+    meshTlsPin.hidden = true;
+    meshTlsPin.dataset.verified = "";
+    meshFp.textContent = "";
+    meshNote.textContent = "This phone reaches your PC in the same home network.";
   }
 
   function renderMeshStatus(status) {
@@ -267,37 +299,23 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
       return;
     }
     currentMeshStatus = status;
-    if (!meshCard) return;
-    var tr = String(status.transport || "loopback");
-    var label = String(status.transportLabel || (
-      tr === "tailscale" ? "Pinned Tailscale Mesh"
-      : tr === "wireguard" ? "Pinned WireGuard Tunnel"
-      : tr === "lan" ? "Pinned Local LAN"
-      : "Local Loopback (TLS)"
-    ));
+    var way = String(status.transport);
+    var away = way === "tailscale" || way === "wireguard";
     var verified = status.tlsPinVerified === true;
-    var fpDisplay = status.pinnedFingerprintDisplay ? String(status.pinnedFingerprintDisplay) : "Unavailable";
-    meshCard.dataset.transport = tr;
-    if (meshTransport) {
-      meshTransport.dataset.transport = tr;
-      meshTransport.textContent = label;
-    }
-    if (meshTlsPin) {
-      meshTlsPin.dataset.verified = verified ? "yes" : "no";
-      meshTlsPin.textContent = verified ? "TLS pin verified" : "TLS pin unverified";
-    }
-    if (meshFp) {
-      meshFp.textContent = "SHA-256 pin (64-hex): " + fpDisplay;
-    }
-    if (meshNote) {
-      if (tr === "tailscale" || tr === "wireguard") {
-        meshNote.textContent = "Connected over pinned private mesh (" + tr + ") · zero raw-subnet trust.";
-      } else if (tr === "lan") {
-        meshNote.textContent = "Connected over pinned local LAN · use PC Settings → Devices for Tailscale/WireGuard remote pairing.";
-      } else {
-        meshNote.textContent = "Connected over local TLS loopback · pair over LAN or Private Mesh for mobile access.";
-      }
-    }
+    meshCard.dataset.transport = way;
+    meshTransport.dataset.transport = way;
+    meshTransport.textContent = String(status.transportLabel || way);
+    meshTlsPin.dataset.verified = verified ? "yes" : "no";
+    // A browser cannot check which certificate it was given; only the apps can say this.
+    meshTlsPin.hidden = !(inApp && verified);
+    meshTlsPin.textContent = "Connected privately";
+    meshFp.textContent = status.pinnedFingerprintDisplay
+      ? "Certificate of your PC (SHA-256): " + String(status.pinnedFingerprintDisplay)
+      : "The certificate of your PC is not known here.";
+    meshNote.textContent = away
+      ? "This phone reaches your PC from anywhere, through your own " +
+        (way === "tailscale" ? "Tailscale" : "WireGuard") + " network."
+      : "This phone reaches your PC in the same home network.";
     meshCard.hidden = false;
   }
 
@@ -306,7 +324,7 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   }
   function offerApp() {
     getApp.hidden = !appWanted();
-    appHint.hidden = !(appWanted() && stored(APP_KEY) !== "later");
+    syncStrip();
   }
 
   function canUnlock() {
@@ -340,231 +358,29 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
     var hasMediaRecorder = typeof window.MediaRecorder === "function";
     return hasAudioCtx || hasMediaRecorder;
   }
-  if (voiceHold) voiceHold.hidden = !(canNativeVoice() || canWebVoice());
+  function canTalk() { return canNativeVoice() || canWebVoice(); }
+
+  // What this phone calls its own check.
+  var checkName = inApp && onApple ? "Face ID" : "fingerprint";
+  byId("unlock-words").textContent = "Open with " + checkName;
+  byId("unlock-setting-words").textContent = "Open with " + checkName;
+  byId("stepup-words").textContent = checkName === "Face ID" ? "Face ID" : "Fingerprint";
 
   function show(view) {
+    var inside = view === "talk";
+    gate.hidden = inside;
     pairView.hidden = view !== "pair";
     signView.hidden = view !== "sign";
-    talkView.hidden = view !== "talk";
-    mood.hidden = view !== "talk";
-    menuOpen.hidden = view !== "talk";
-    offerApp();
-    if (view === "pair") {
-      setLink("off", "Not paired");
-      if (reconnectBtn) reconnectBtn.hidden = true;
-      if (sheet.open) sheet.close();
-    }
-    if (view === "sign") {
-      setLink("off", "Signed out");
-      if (reconnectBtn) reconnectBtn.hidden = true;
-      if (sheet.open) sheet.close();
-    }
-    if (view === "talk") {
-      renderAvatarOnce();
-    }
-  }
-
-  // ----- her text: only ever placed as text -----
-  // Bold and code are the two marks she uses, and each becomes a real element holding
-  // plain text.
-  function write(element, text) {
-    var plain = "";
-    function flush() {
-      if (plain) { element.appendChild(document.createTextNode(plain)); plain = ""; }
-    }
-    var i = 0;
-    while (i < text.length) {
-      if (text.startsWith("**", i)) {
-        var end = text.indexOf("**", i + 2);
-        if (end > i + 2) {
-          flush();
-          var strong = document.createElement("strong");
-          strong.textContent = text.slice(i + 2, end);
-          element.appendChild(strong);
-          i = end + 2;
-          continue;
-        }
-      }
-      if (text[i] === TICK) {
-        var close = text.indexOf(TICK, i + 1);
-        if (close > i + 1) {
-          flush();
-          var code = document.createElement("code");
-          code.textContent = text.slice(i + 1, close);
-          element.appendChild(code);
-          i = close + 1;
-          continue;
-        }
-      }
-      plain += text[i];
-      i += 1;
-    }
-    flush();
-  }
-
-  // Her replies as paragraphs and lists: a blank line starts a new paragraph, and lines
-  // that begin with a dash or a number become a list. Still nothing but text nodes.
-  function writeRich(element, text) {
-    element.textContent = "";
-    var lines = text.split("\n");
-    var para = [];
-    var list = null;
-    function endPara() {
-      if (!para.length) return;
-      var p = document.createElement("p");
-      write(p, para.join("\n"));
-      element.appendChild(p);
-      para = [];
-    }
-    function endList() { list = null; }
-    for (var n = 0; n < lines.length; n += 1) {
-      var line = lines[n];
-      var bullet = /^\s*[-*]\s+(.*)$/.exec(line);
-      var numbered = bullet ? null : /^\s*\d{1,2}[.)]\s+(.*)$/.exec(line);
-      if (bullet || numbered) {
-        endPara();
-        var kind = bullet ? "UL" : "OL";
-        if (!list || list.tagName !== kind) {
-          list = document.createElement(kind === "UL" ? "ul" : "ol");
-          element.appendChild(list);
-        }
-        var item = document.createElement("li");
-        write(item, (bullet || numbered)[1]);
-        list.appendChild(item);
-      } else if (line.trim() === "") {
-        endPara();
-        endList();
-      } else {
-        endList();
-        para.push(line);
-      }
-    }
-    endPara();
-  }
-
-  // ----- the thread -----
-  function nearEnd() {
-    return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 90;
-  }
-  function toEnd() {
-    scroller.scrollTop = scroller.scrollHeight;
-    stick = true;
-    jump.hidden = true;
-  }
-  function arrived() {
-    if (stick) toEnd(); else jump.hidden = false;
-  }
-  scroller.addEventListener("scroll", function () {
-    stick = nearEnd();
-    if (stick) jump.hidden = true;
-  }, { passive: true });
-  jump.addEventListener("click", toEnd);
-
-  function two(number) { return number < 10 ? "0" + number : String(number); }
-  function clock(date) { return two(date.getHours()) + ":" + two(date.getMinutes()); }
-  function dayKey(date) { return date.getFullYear() + "-" + date.getMonth() + "-" + date.getDate(); }
-  function dayName(date) {
-    var today = new Date();
-    var yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
-    if (dayKey(date) === dayKey(today)) return "Today";
-    if (dayKey(date) === dayKey(yesterday)) return "Yesterday";
-    try {
-      return date.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" });
-    } catch (e) { return date.toDateString(); }
-  }
-
-  function trim() {
-    while (thread.children.length > MAX_ITEMS) thread.removeChild(thread.firstChild);
-    start.hidden = thread.children.length > 0;
-  }
-
-  function add(kind, text, who, when) {
-    var date = when && !isNaN(when.getTime()) ? when : new Date();
-    if (dayKey(date) !== lastDay) {
-      lastDay = dayKey(date);
-      var day = document.createElement("li");
-      day.className = "day";
-      day.textContent = dayName(date);
-      thread.appendChild(day);
-    }
-    var item = document.createElement("li");
-    item.className = kind;
-    var box = document.createElement("div");
-    box.className = "bubble";
-    if (who) {
-      var label = document.createElement("span");
-      label.className = "who";
-      label.textContent = who;
-      box.appendChild(label);
-    }
-    var words = document.createElement("div");
-    if (kind === "hers") writeRich(words, text); else words.textContent = text;
-    box.appendChild(words);
-    item.appendChild(box);
-    if (kind === "hers" || kind.indexOf("said") === 0) {
-      var time = document.createElement("time");
-      time.className = "when";
-      time.textContent = clock(date);
-      item.appendChild(time);
-    }
-    thread.appendChild(item);
-    trim();
-    arrived();
-    return words;
-  }
-
-  function addSaid(text, from, when) {
-    var mine = !from || from === myName;
-    add(mine ? "said" : "said other", text, mine ? "" : from, when);
-  }
-
-  function setActivity(kind, words) {
-    activity.dataset.kind = kind;
-    activity.textContent = words;
-  }
-
-  function setThinking(on) {
-    body.classList.toggle("thinking", on);
-    stop.hidden = !on;
-    send.hidden = on;
-    thread.setAttribute("aria-busy", on ? "true" : "false");
-    setActivity(on ? "thinking" : "", on ? "She is thinking" : "");
-    avatarState.thinking = Boolean(on);
-    updatePocketStatusLine();
-  }
-
-  function setMood(name, postureName, postureHint) {
-    if (MOODS.indexOf(name) === -1) return;
-    var changed = body.dataset.mood !== name;
-    var expr = name === "neutral" ? "calm" : name;
-    body.dataset.mood = name;
-    mood.dataset.mood = name;
-    mood.textContent = expr;
-    avatarState.mood = name;
-    avatarState.expression = expr;
-    if (postureName) avatarState.posture = String(postureName);
-    if (postureHint && typeof postureHint === "object") {
-      avatarState.headTiltDeg = Number(postureHint.headTiltDeg) || 0;
-      avatarState.energyScale = Number(postureHint.energyScale) || 1;
+    talkView.hidden = !inside;
+    if (!inside) {
+      closeSheets();
+      setLink("off", WORDS.link.notConnected);
     } else {
-      var defaults = MOOD_POSTURES[name] || MOOD_POSTURES.neutral;
-      avatarState.posture = defaults.name;
-      avatarState.headTiltDeg = defaults.tilt;
-      avatarState.energyScale = defaults.energy;
+      hideOfflineShellBanner();
+      if (typeof scroller.focus === "function") scroller.focus({ preventScroll: true });
     }
-    if (pocketStage) {
-      pocketStage.dataset.mood = name;
-      pocketStage.dataset.expression = expr;
-      pocketStage.dataset.posture = avatarState.posture;
-    }
-    if (pocketExpression) pocketExpression.textContent = expr;
-    if (arMoodPill) arMoodPill.textContent = expr;
-    updatePocketStatusLine();
-    if (changed) {
-      mark.classList.remove("pop");
-      void mark.offsetWidth; // lets the same little jump play again
-      mark.classList.add("pop");
-      renderAvatarOnce();
-    }
+    offerApp();
+    syncHer();
+    syncComposer();
   }
 `;

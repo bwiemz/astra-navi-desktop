@@ -137,6 +137,10 @@ export interface ReachDeps {
   synthesizeVoiceReply?: StationDeps["synthesizeVoiceReply"];
   /** Optional local VRM model provider forwarded into Station `/api/avatar/vrm`. */
   vrmModel?: StationDeps["vrmModel"];
+  /** Where the still pictures of the bundled character are, while she is the one shown. */
+  characterPictures?: StationDeps["characterPictures"];
+  /** What she calls the owner, for the greeting on the owner's own devices. */
+  callsUser?: StationDeps["callsUser"];
   /** Optional Phase v9.3 Track 1 Room Digital Twin & Stereo AR endpoints forwarded into Station. */
   roomTwinAr?: StationDeps["roomTwinAr"];
   /** Optional strict-priority semantic resolver forwarded to desktop and hands tools. */
@@ -534,6 +538,8 @@ export class Reach {
         ? { synthesizeVoiceReply: this.deps.synthesizeVoiceReply }
         : {}),
       ...(this.deps.vrmModel ? { vrmModel: this.deps.vrmModel } : {}),
+      ...(this.deps.characterPictures ? { characterPictures: this.deps.characterPictures } : {}),
+      ...(this.deps.callsUser ? { callsUser: this.deps.callsUser } : {}),
       ...(this.deps.roomTwinAr ? { roomTwinAr: this.deps.roomTwinAr } : {}),
       handsOff: this.deps.config.value.handsOff,
       isHandsOff: () => this.deps.config.value.handsOff,
