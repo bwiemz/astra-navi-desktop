@@ -69,7 +69,11 @@ describe("the look of the Workbench", () => {
       const rule = css.split(`\n${card} {`)[1]?.split("}")[0];
       expect(rule, card).toContain("grid-template-columns: minmax(0, 1fr);");
     }
-    expect(CSS).toMatch(/h1,\s*h2,\s*h3[^{]*\{[^}]*overflow-wrap: anywhere/);
+    // Everything on a page has it from here, and a button's own words stay whole.
+    expect(CSS).toMatch(/\nbody \{[^}]*overflow-wrap: anywhere/);
+    expect(CSS).toMatch(/\nbutton \{[^}]*overflow-wrap: break-word/);
+    // Only a <pre>: elsewhere the line breaks of the page's own source would show.
+    expect(CSS).toMatch(/\}\npre \{\s*white-space: pre-wrap;\s*\}/);
   });
 
   it("sets no text under 13 pixels and keeps still when asked", () => {
