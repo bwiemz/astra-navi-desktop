@@ -197,16 +197,16 @@ describe("Phase 3.3 Layered Micro-Life: eye -> head -> spine tracking, touch, wi
     touch.onReaction((ev) => reactions.push(ev));
     touch.onAudioCue((cue) => audioCues.push(cue));
 
-    expect(touch.hitTest(0.5, 0.16)).toBe("head");
-    expect(touch.hitTest(0.5, 0.32)).toBe("cheek");
-    expect(touch.hitTest(0.5, 0.55)).toBe("torso");
+    expect(touch.hitTest(0.5, 0.4)).toBe("head");
+    expect(touch.hitTest(0.5, 0.48)).toBe("cheek");
+    expect(touch.hitTest(0.5, 0.63)).toBe("torso");
     expect(touch.hitTest(0.02, 0.02)).toBe("none");
 
     // Simulate horizontal head-pat stroke back and forth across head region.
-    touch.onPointerDown(0.4, 0.16, 1000);
-    touch.onPointerMove(0.52, 0.16, 1050);
-    const pat = touch.onPointerMove(0.44, 0.16, 1100);
-    touch.onPointerUp(0.44, 0.16, 1150);
+    touch.onPointerDown(0.4, 0.4, 1000);
+    touch.onPointerMove(0.52, 0.4, 1050);
+    const pat = touch.onPointerMove(0.44, 0.4, 1100);
+    touch.onPointerUp(0.44, 0.4, 1150);
 
     expect(pat?.kind).toBe("head-pat");
     expect(pat?.region).toBe("head");
@@ -223,8 +223,8 @@ describe("Phase 3.3 Layered Micro-Life: eye -> head -> spine tracking, touch, wi
     expect(postPat.expressions["happy"]).toBeGreaterThan(0.5);
 
     // Simulate quick poke on cheek.
-    touch.onPointerDown(0.5, 0.32, 2000);
-    const poke = touch.onPointerUp(0.51, 0.32, 2080);
+    touch.onPointerDown(0.5, 0.48, 2000);
+    const poke = touch.onPointerUp(0.51, 0.48, 2080);
     expect(poke?.kind).toBe("poke");
     expect(poke?.region).toBe("cheek");
     expect(poke?.audioCue.id).toBe("gentle-boop");
