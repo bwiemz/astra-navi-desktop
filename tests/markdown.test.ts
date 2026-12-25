@@ -260,6 +260,41 @@ describe("renderMarkdown", () => {
     expect(escaped).not.toContain("\\");
   });
 
+  it("keeps every backslash of a path, and leaves out those that only guard a mark", () => {
+    const shown = (text: string): string =>
+      renderMarkdown(text)
+        .replace(/<[^>]*>/g, "")
+        .replace(/&#(\d+);/g, (_entity, code: string) => String.fromCharCode(Number(code)))
+        .replaceAll("&quot;", '"');
+    for (const path of [
+      "Delete C:\\Temp\\*.log and C:\\Users\\me\\_old\\[x]",
+      "\\\\server\\share\\_new",
+      'D:\\*.tmp and "d:\\_a"',
+      "It is in C:\\Program Files\\_x_.",
+      "%TEMP%\\*",
+      "in ..\\_old or (.\\*)",
+      "logs\\*.txt",
+      "\\_a\\b\\_c",
+    ]) {
+      expect(shown(path)).toBe(path);
+      expect(renderMarkdown(path)).not.toContain("<em>");
+    }
+    for (const [text, words] of [
+      ["snake\\_case\\_name", "snake_case_name"],
+      ["5\\*3 is 15, 10 %\\* more, and that is it.\\*", "5*3 is 15, 10 %* more, and that is it.*"],
+      ["Note:\\* see \\[1\\] and \\~5", "Note:* see [1] and ~5"],
+      ["\\# no title", "# no title"],
+    ] as const) {
+      expect(shown(text)).toBe(words);
+    }
+    // One line's path says nothing about the next line, and bold still ends after it.
+    expect(shown("C:\\a\\_b\nsnake\\_case")).toBe("C:\\a\\_bsnake_case");
+    expect(renderMarkdown("**C:\\Temp\\*** and **D:\\a\\**.")).toBe(
+      "<p><strong>C:\\Temp\\&#42;</strong> and <strong>D:\\a\\</strong>.</p>",
+    );
+    expect(shown("C:\\a\\**\\*.ts and D:\\**\\*.ts")).toBe("C:\\a\\**\\*.ts and D:\\**\\*.ts");
+  });
+
   it("puts lists inside each other, and code and further paragraphs into an item", () => {
     expect(renderMarkdown("1. a\n   - b\n   - c\n2. d")).toBe(
       "<ol><li>a<ul><li>b</li><li>c</li></ul></li><li>d</li></ol>",

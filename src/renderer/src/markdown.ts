@@ -92,11 +92,45 @@ function wholeWords(escapedCode: string): string {
 /** Puts finished markup aside and gives back the mark that stands for it. */
 type Lift = (html: string) => string;
 
+/** A backslash in front of a mark: the mark means itself, and the backslash is not shown. */
+const ESCAPED_MARK = /\\([*_~#|[\]`])/g;
+/**
+ * What tells that a line's backslashes are its own, as in `C:\Temp\*.log`, `\\server\_new`,
+ * `%TEMP%\*`, `.\_old` and `logs\*.txt`: one before a letter or a number (nothing is escaped
+ * there), after a drive, a variable or the dots a path begins with, or before `*.txt`.
+ */
+const OWN_BACKSLASH =
+  /\\[\p{L}\p{N}]|(?<![\p{L}\p{N}])[a-z]:\\|%[^%\s]+%\\|(?:^|[\s(]|&quot;|&#39;)\.{1,2}\\|\\\*\.[\p{L}*]/iu;
+const MARK_IN_PATH = /\\(\*+|[_~#|[\]`])/g;
+const PATH_GOES_ON = /[\\\p{L}\p{N}]/u;
+
+const themselves = (marks: string): string =>
+  marks.replace(/./g, (mark) => `&#${mark.charCodeAt(0)};`);
+
+/**
+ * Takes the marks with a backslash in front out of the way of the rules for emphasis. In a line with
+ * a path every backslash stays: one that is left out names another file than she did.
+ */
+function escapedMarks(text: string): string {
+  if (!text.includes("\\")) return text;
+  const lines = text.split("\n").map((line) => {
+    if (!OWN_BACKSLASH.test(line)) {
+      return line.replace(ESCAPED_MARK, (_match, mark: string) => themselves(mark));
+    }
+    return line.replace(MARK_IN_PATH, (match: string, marks: string, at: number) => {
+      // Stars at the end of a path are the end of bold words, as in `**C:\Users\**`.
+      const isOver = !PATH_GOES_ON.test(line.charAt(at + match.length));
+      const own = isOver && marks.length > 1 ? marks.length - 2 : marks.length;
+      return `\\${themselves(marks.slice(0, own))}${marks.slice(own)}`;
+    });
+  });
+  return lines.join("\n");
+}
+
 /** Bold, struck and slanted words. Only ever run over words, never over markup that holds an address. */
 function emphasised(text: string, lift: Lift): string {
   const inside = (words: string): string => emphasised(words, lift);
-  return text
-    .replace(/\\([*_~#|[\]`])/g, (_match, mark: string) => `&#${mark.charCodeAt(0)};`)
+  return escapedMarks(text)
     .replace(BOLD_SLANTED, (_match, words: string) =>
       lift(`<strong><em>${inside(words)}</em></strong>`),
     )
