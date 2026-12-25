@@ -947,7 +947,14 @@ describe("a copy that changes under a merge or a listing", () => {
     const renamed = await first.createWorktree({ missionId: "renamed-1", repoPath: repo });
     git(renamed.worktreePath, "branch", "-m", "astra/mission-somebody-else");
     const old = await first.createWorktree({ missionId: "from-older-version", repoPath: repo });
-    rmSync(join(git(old.worktreePath, "rev-parse", "--absolute-git-dir"), "astra-mission-start.json"));
+    const forgetStart = (copy: string): void => {
+      rmSync(join(git(copy, "rev-parse", "--absolute-git-dir"), "astra-mission-start.json"));
+    };
+    forgetStart(old.worktreePath);
+    utimesSync(join(old.worktreePath, ".git"), new Date(0), new Date(0));
+    // Without the note and new: another instance of the app is still making it.
+    const made = await first.createWorktree({ missionId: "being-made", repoPath: repo });
+    forgetStart(made.worktreePath);
     // A look a crash cut short leaves a folder that goes after a while; a fresh one is in use.
     const view = join(copies, "git-worktrees", ".view-old");
     mkdirSync(view);

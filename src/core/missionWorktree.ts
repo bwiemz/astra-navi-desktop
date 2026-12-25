@@ -93,6 +93,8 @@ const LOOK_ARGS: readonly string[] = [
 /** Holds what a look at a copy needs for a moment (an index, new objects, the diff text). */
 const VIEW_DIR_PREFIX = ".view-";
 const VIEW_DIR_LEFTOVER_MS = 60 * 60_000;
+/** How long a new copy may be without its start record. */
+const BEING_MADE_MS = 60_000;
 const NEUTRAL_REPOSITORY = "neutral";
 /** A file beside a copy's folder, named after it, that goes when the copy goes. */
 const KEPT_INDEX_SUFFIX = ".index";
@@ -870,9 +872,12 @@ export class MissionWorktreeManager {
       }
       const worktreePath = await realpath(candidateRaw).catch(() => resolve(candidateRaw));
       if (trackedPaths.has(worktreePath)) continue;
-      if (!existsSync(join(worktreePath, ".git"))) continue;
+      const gitFile = await lstat(join(worktreePath, ".git")).catch(() => null);
+      if (!gitFile) continue;
 
       const record = await this.readStartRecord(worktreePath);
+      // Another instance of the app may only just be making this one; its record comes last.
+      if (record === null && Date.now() - gitFile.mtimeMs < BEING_MADE_MS) continue;
       const repoRoot = await this.projectFolderOf(worktreePath, record, baseReal);
       if (repoRoot === null) continue;
 
