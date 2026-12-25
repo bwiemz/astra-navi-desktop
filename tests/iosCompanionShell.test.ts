@@ -300,7 +300,21 @@ describe("the iPhone and iPad app", () => {
     expect(view.match(/\bkeep\(CompanionWidgetSnapshot\([^\n]*, from: station\)/g)).toHaveLength(2);
     const follow =
       /private func followPairing\(\) async \{[\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
-    expect(follow).toContain("forgetWhatThePCSaid()");
+    // What the iPhone passed on goes also when the watch knew no PC until then: it may be of one
+    // the iPhone has left. What the person began meanwhile, a recording above all, stays then.
+    const [always = "", ofAnother = ""] = follow.split("guard before.pin != nil else { return }");
+    expect(always).toContain("forgetWhatThePCSaid()");
+    for (const begun of ["audio.", "quickPrompt", "bannerMessage"]) {
+      expect(always, begun).not.toContain(begun);
+    }
+    for (const part of [
+      "WatchFaceNews.forget()",
+      "bannerMessage = nil",
+      'quickPrompt = ""',
+      "if audio.isRecording { _ = audio.stopRecording() }",
+    ]) {
+      expect(ofAnother, part).toContain(part);
+    }
     const forget =
       /private func forgetWhatThePCSaid\(\) \{[\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
     for (const part of [
@@ -309,12 +323,11 @@ describe("the iPhone and iPad app", () => {
       "claimedHandoffSummary = nil",
       "lastTranscript = nil",
       "lastReply = nil",
-      'quickPrompt = ""',
-      "if audio.isRecording { _ = audio.stopRecording() }",
       "audio.stopSpeaking()",
     ]) {
       expect(forget, part).toContain(part);
     }
+    expect(forget).not.toMatch(/stopRecording|quickPrompt/);
   });
 
   it("treats a pairing that ends on the page as one that ends in the settings", async () => {

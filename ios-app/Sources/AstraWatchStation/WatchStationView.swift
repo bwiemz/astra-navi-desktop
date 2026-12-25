@@ -265,13 +265,17 @@ public final class WatchStationViewModel: ObservableObject {
         station = now
         // The face may have been cleared for it, so what comes next is news there.
         shownNews = nil
+        // Also when the watch knew no PC: the iPhone asked for it then, maybe one it has left.
+        forgetWhatThePCSaid()
         // After a start the watch hears which PC it is a moment later. What he began by then,
         // a recording above all, was for no other one.
         guard before.pin != nil else { return }
         let wasDoing = audio.isRecording || pttBusy || handoffBusy || isSendingOutbox
             || !busyApprovalIds.isEmpty || !busyRecoveryIds.isEmpty
         WatchFaceNews.forget()
-        forgetWhatThePCSaid()
+        bannerMessage = nil
+        quickPrompt = ""
+        if audio.isRecording { _ = audio.stopRecording() }
         if wasDoing {
             begin(on: Self.talkPage)
             bannerMessage = Self.isOverWords
@@ -361,12 +365,9 @@ public final class WatchStationViewModel: ObservableObject {
         claimedHandoffSummary = nil
         lastTranscript = nil
         lastReply = nil
-        bannerMessage = nil
         isReachable = false
         viaPhoneRelay = false
         reachNotice = nil
-        quickPrompt = ""
-        if audio.isRecording { _ = audio.stopRecording() }
         audio.stopSpeaking()
         previousApprovalIds = []
         previousRecoveryIds = []
