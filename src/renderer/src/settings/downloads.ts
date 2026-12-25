@@ -125,9 +125,9 @@ export function downloadNow(): BrainDownload {
 function titleOf(now: BrainDownload): string {
   switch (now.state) {
     case "paused":
-      return "The download is paused";
+      return "Download paused";
     case "error":
-      return "The download stopped";
+      return "Download stopped";
     case "ready":
       return "Her brain is here";
     default:

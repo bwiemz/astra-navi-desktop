@@ -453,7 +453,7 @@ describe("Settings: the brain download, with Pause and Go on", () => {
       20_000,
     );
     expect(settings.text("wiz-dl-stats")).toMatch(/^Paused at \d+ %, .+\. What is here is kept\.$/);
-    expect(settings.text("banner-dl-title")).toBe("The download is paused");
+    expect(settings.text("banner-dl-title")).toBe("Download paused");
     expect(settings.text("banner-dl-toggle")).toBe("Go on");
     // The bar and the words give the same figure.
     const percent = Number(/^Paused at (\d+) %/.exec(settings.text("wiz-dl-stats"))?.[1]);
