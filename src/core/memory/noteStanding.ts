@@ -5,6 +5,7 @@ import {
   DETERMINERS,
   FILLER,
   fold,
+  isReported,
   namesWho,
   readTelling,
   TIME_WORDS,
@@ -483,6 +484,48 @@ function namesTheWrongOne(
     (wasTold.size > 0 && [...wasTold].every((word) => all.has(word))) ||
     (isTold.length > 0 && isTold.every((word) => wasTold.has(word)))
   );
+}
+
+const QUOTES = /["\u201c\u201d\u201e\u00ab\u00bb>]/;
+const SAYS_ONE = /\bone\b/i;
+
+/**
+ * True when a note differs from the older one only by a denial, or by "one", and he says just
+ * that in this message: "Actually I don't like jazz". Such a note has no word the older one
+ * lacks, and so none that could show that the change is his. No other word may stand beside it:
+ * "my wife doesn't like jazz" and "I don't like jazz before noon" say something else. Nor is
+ * it known who speaks in a message that quotes or reports someone.
+ */
+export function saysTheChange(
+  oldText: string,
+  newText: string,
+  addressTerms: readonly string[],
+  message: string,
+): boolean {
+  const nowOne = SAYS_ONE.test(newText) && !SAYS_ONE.test(oldText);
+  if (!nowOne && !mayDisagree(newText, oldText)) return false;
+  const userNames = userNamesFrom(addressTerms);
+  const note = readTelling(newText, userNames);
+  if (!note) return false;
+  const told = (text: string): string =>
+    [...contentWords(text, addressTerms)]
+      .filter((word) => !isMark(word) && !HEDGE_WORDS.has(word))
+      .sort()
+      .join(" ");
+  const asNoted = told(newText);
+  const sentences = sentencesOf(message);
+  if (sentences.some((one) => QUOTES.test(one) || isReported(one, userNames))) return false;
+  return sentences
+    .filter((one) => !one.endsWith("?"))
+    .flatMap((one) => one.split(CLAUSE_END))
+    .map((clause) => clause.trim().replace(LEAD_IN, ""))
+    .some(
+      (clause) =>
+        namesWho(clause, note, userNames) > 0 &&
+        told(withFormsOf(newText, clause)) === asNoted &&
+        negationCount(clause) % 2 === negationCount(newText) % 2 &&
+        (!nowOne || SAYS_ONE.test(clause)),
+    );
 }
 
 /**

@@ -1333,6 +1333,20 @@ describe("remember, when it is not told which note is corrected", () => {
     ],
     ["Captain hates Mondays", "Actually I love Mondays", "Captain loves Mondays"],
     ["Captain subscribed to Spotify", "Actually I cancelled Spotify", "Captain cancelled Spotify"],
+    // Nothing but the denial is new, and he says it himself.
+    ["Captain likes jazz", "Actually I don't like jazz", "Captain does not like jazz"],
+    ["Captain likes jazz", "No, I don't like jazz", "Captain doesn't like jazz"],
+    ["Captain does not like jazz", "Actually I do like jazz", "Captain likes jazz"],
+    ["Captain eats meat", "Actually I don't eat meat anymore", "Captain does not eat meat"],
+    ["Captain is married", "Actually I'm not married", "Captain is not married"],
+    [
+      "Captain's wife likes sushi",
+      "Actually my wife doesn't like sushi",
+      "Captain's wife does not like sushi",
+    ],
+    ["Captain's car is red", "Actually my car isn't red", "Captain's car is not red"],
+    ["Kim lives in Bern", "Actually Kim doesn't live in Bern", "Kim does not live in Bern"],
+    ["Captain has two Teslas", "Actually I have one Tesla", "Captain has one Tesla"],
     // "Also" goes with the denial, and adds nothing to the older note.
     ["Captain eats meat", "I also don't eat meat anymore", "Captain does not eat meat anymore"],
     ["Captain takes Aspirin", "I also stopped taking Aspirin", "Captain stopped taking Aspirin"],
@@ -1666,6 +1680,43 @@ describe("remember, when it is not told which note is corrected", () => {
       "Captain's wife Mia does not like cilantro",
     );
     expect(answer).not.toContain("If this corrects it");
+  });
+
+  it.each([
+    ["Captain likes jazz", "Actually my wife doesn't like jazz", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually he doesn't like jazz", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually, don't I like jazz?", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually Kim wrote: I don't like jazz", "Captain does not like jazz"],
+    [
+      "Captain likes jazz",
+      "Actually Kim wrote:\nHi. I don't like jazz",
+      "Captain does not like jazz",
+    ],
+    [
+      "Captain likes jazz",
+      'Actually, "I don\'t like jazz", she said',
+      "Captain does not like jazz",
+    ],
+    ["Captain likes jazz", "Actually I don't like jazz at night", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually if I don't like jazz, so what", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually I like jazz", "Captain does not like jazz"],
+    ["Captain has two Teslas", "Actually I have a Tesla", "Captain has one Tesla"],
+    [
+      "Captain's MRI is on Tuesday at 9",
+      "Actually the MRI is on Tuesday",
+      "Captain's MRI is on Tuesday",
+    ],
+  ])("does not take for his word what he did not say: %s <- %s", async (older, said, text) => {
+    const { gone, answer } = await setsAside("fact", older, said, text);
+    expect(gone).toBe(false);
+    expect(answer).toContain("I gathered");
+  });
+
+  it("takes no denial for his word after she read a text from outside", async () => {
+    const likes = ["Captain likes jazz", "Actually I don't like jazz"] as const;
+    const policy: ToolHost["policy"] = () => ({ workspace: tmpdir(), readOutsideText: true });
+    const { gone } = await setsAside("fact", ...likes, "Captain does not like jazz", { policy });
+    expect(gone).toBe(false);
   });
 
   it("asks about the note he names as wrong when her words are not plainly his", async () => {

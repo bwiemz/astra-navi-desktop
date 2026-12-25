@@ -27,7 +27,12 @@ import {
   ownerReferencesOldNoteCrossScript,
   RELATED_MEANING,
 } from "../memoryProvenance.ts";
-import { isAboutAnother, readOwnerMessage, standingOf } from "../memory/noteStanding.ts";
+import {
+  isAboutAnother,
+  readOwnerMessage,
+  saysTheChange,
+  standingOf,
+} from "../memory/noteStanding.ts";
 import { describeNoteAge } from "../memory/noteSuccession.ts";
 import { isHistoricalMemoryQuery, namesPast } from "../memory/pastQuestion.ts";
 import { mayDisagree } from "../polarity.ts";
@@ -291,6 +296,12 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                   replacing: {
                     text: effectiveOld.text,
                     told: inferProvenanceClass(effectiveOld) === "owner_direct",
+                    saidSo: saysTheChange(
+                      effectiveOld.text,
+                      cleanInput.text,
+                      addressTerms,
+                      latestOwnerNorm,
+                    ),
                   },
                 }
               : {}),
