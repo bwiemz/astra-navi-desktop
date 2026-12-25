@@ -3,6 +3,7 @@ import {
   namesIn,
   openingPerson,
   sameParties,
+  subjectsOf,
   tellingWords,
   USER_WORDS,
   wordSet,
@@ -215,6 +216,7 @@ function judgeChange(
   olderReading: NoteReading,
   change: Change,
   userNames: ReadonlySet<string>,
+  olderWords: () => ReadonlySet<string>,
 ): Verdict {
   const from = change.from.replace(/\s+v?[\d.]+$/i, "");
   if (!olderReading.lower.includes(from.toLowerCase())) return "none";
@@ -222,9 +224,7 @@ function judgeChange(
   // What he changed says nothing about "Captain's friend Jo uses VS Code".
   if (change.byUser && openingPerson(older.text, userNames)) return "none";
   const ofValue = new Set(wordsOf(from).map(fold));
-  const said = new Set(
-    [...tellingWords(older.text, userNames)].filter((word) => !ofValue.has(word)).map(singular),
-  );
+  const said = new Set([...olderWords()].filter((word) => !ofValue.has(word)).map(singular));
   const about = new Set([...change.who, ...change.what].map(singular));
   const limits = [...change.limits].map(singular);
   const known = new Set([...about, ...limits, ...[...change.sort].map(singular)]);
@@ -247,6 +247,53 @@ function judgeChange(
 function takesPart(memory: Memory): boolean {
   const kind: string = memory.kind;
   return kind !== "topic" && kind !== "skill" && kind !== "owner_rule";
+}
+
+interface NewerNote {
+  memory: Memory;
+  reading: NoteReading;
+}
+
+/**
+ * With more newer notes than this, a note is compared with this many of the newest and with the
+ * newest about the same subject, so that the work grows with the notes and not with their
+ * square. What is passed over could only have added a date for a doubt.
+ */
+const NOTES_COMPARED = 100;
+
+const LETTERS = /[\p{L}\p{N}]+/gu;
+
+/** Returns the newer notes to compare a note with, in the order to do so. */
+function chooseNewer(
+  newerNotes: readonly NewerNote[],
+  order: ReadonlyMap<string, number>,
+): (olderReading: NoteReading) => Iterable<NewerNote> {
+  if (newerNotes.length <= NOTES_COMPARED) return () => newerNotes;
+  const newestFirst = newerNotes.toSorted((a, b) =>
+    savedAfter(a.memory, a.reading.savedMs, b.memory, b.reading.savedMs, order) ? -1 : 1,
+  );
+  const about = new Map<string, NewerNote[]>();
+  const file = (key: string, note: NewerNote): void => {
+    const notes = about.get(key);
+    if (!notes) about.set(key, [note]);
+    else if (notes.length < NOTES_COMPARED && notes.at(-1) !== note) notes.push(note);
+  };
+  for (const note of newestFirst) {
+    for (const { parties } of note.reading.homes) {
+      for (const subject of parties.flatMap(subjectsOf)) file(`home of ${subject}`, note);
+    }
+    const [value] = note.reading.change?.from.toLowerCase().match(LETTERS) ?? [];
+    if (value !== undefined) file(`changed ${value}`, note);
+  }
+  const newest = newestFirst.slice(0, NOTES_COMPARED);
+  return ({ homes, lower }) => {
+    const subjects = homes.flatMap(({ parties }) => parties.flatMap(subjectsOf));
+    const keys = [
+      ...subjects.map((subject) => `home of ${subject}`),
+      ...(lower.match(LETTERS) ?? []).map((word) => `changed ${word}`),
+    ];
+    return new Set([...keys.flatMap((key) => about.get(key) ?? []), ...newest]);
+  };
 }
 
 /**
@@ -279,12 +326,15 @@ export function noteSuccession(
     .filter(({ reading }) => reading.homes.length > 0 || reading.change !== null);
   if (newerNotes.length === 0) return { replacedBy, ages };
   const shownIds = new Set(shown.map((memory) => memory.id));
+  const newerFor = chooseNewer(newerNotes, order);
   const savedOn = (memory: Memory): string => memory.updatedAt.slice(0, 10);
   for (const older of shown) {
     if (!takesPart(older)) continue;
     const olderReading = read(older);
+    let words: ReadonlySet<string> | undefined;
+    const olderWords = (): ReadonlySet<string> => (words ??= tellingWords(older.text, userNames));
     let worst: Verdict = "none";
-    for (const { memory: newer, reading } of newerNotes) {
+    for (const { memory: newer, reading } of newerFor(olderReading)) {
       if (worst === "replaced") break;
       if (
         newer.id === older.id ||
@@ -297,7 +347,7 @@ export function noteSuccession(
       }
       const byHome = judgeHomes(older, olderReading, reading);
       const byChange = reading.change
-        ? judgeChange(older, olderReading, reading.change, userNames)
+        ? judgeChange(older, olderReading, reading.change, userNames, olderWords)
         : "none";
       const verdict = WEIGHT[byHome] >= WEIGHT[byChange] ? byHome : byChange;
       if (verdict === "none") continue;
