@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { guarded, type ToolHost } from "../src/core/agentTools.ts";
 import { TOOLS, type PolicyContext } from "../src/core/permissions.ts";
+import { analyzeCommandSnapshotTargets } from "../src/core/shellSnapshotTargets.ts";
 import {
   cardFacts,
   commandFacts,
@@ -136,6 +137,22 @@ describe("can it be undone: only a certain yes is a yes", () => {
       answer: "no",
       tone: "final",
     });
+  });
+
+  it("knows the options that let a program that only looks do more", () => {
+    const known = (command: string): boolean =>
+      analyzeCommandSnapshotTargets(command, false).determinable;
+    for (const command of [
+      "printf -v a x > c", "printf -va x > c", "rg --hostname-bin x a > c", "rg --hostname-bin=x a > c",
+      "hostname x > c", "hostname -F x > c", "date 010100002020 > c", "date -us x > c", "date --se=x > c",
+      "file -C -m x > c", "file --compile -m x > c", "install --strip-program=x a b",
+      "install -s --strip-program x a b",
+    ]) expect(known(command), command).toBe(false); // prettier-ignore
+    for (const command of [
+      "printf '%s' -v > c", "rg -n x a > c", "hostname > c", "hostname -f > c", "date > c",
+      "date -Iseconds > c", "date -u +%F > c", "date -d 'last monday' +%F > c", "date -dsaturday > c",
+      "file --mime a > c", "install -m 600 a b",
+    ]) expect(known(command), command).toBe(true); // prettier-ignore
   });
 
   it("says no for what the checker calls irreversible, whatever hides it", () => {

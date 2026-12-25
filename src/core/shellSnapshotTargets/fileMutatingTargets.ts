@@ -243,12 +243,13 @@ export function extractFileMutatingTargets(
           continue;
         }
       }
-      if (bin === "install" && (arg === "-m" || arg === "-o" || arg === "-g" || arg === "--mode" || arg === "--owner" || arg === "--group" || arg === "--strip-program")) {
+      if (bin === "install" && (arg === "-m" || arg === "-o" || arg === "-g" || arg === "--mode" || arg === "--owner" || arg === "--group")) {
         if (i + 1 >= args.length) return { determinable: false, targets: [], reason: `install "${arg}" missing value` };
         i += 1;
         continue;
       }
-      if (bin === "install" && /^--(?:mode|owner|group|strip-program)=.+$/.test(arg)) {
+      // `--strip-program` runs any program: it is one of the options refused below.
+      if (bin === "install" && /^--(?:mode|owner|group)=.+$/.test(arg)) {
         continue;
       }
       if (
