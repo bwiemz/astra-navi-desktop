@@ -8,7 +8,7 @@ import {
   type ErasureMatcher,
 } from "./erasureHiddenNotes.ts";
 import { compileErasureTokenMatcher, keptTextHolds, savedTextMatches } from "./memory/policy.ts";
-import { SealedDocument } from "./sealedFile.ts";
+import { leftAfterErase, SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 /**
@@ -35,7 +35,10 @@ export interface LiveSurfacePreview {
 export interface LiveSurfacePurgeResult {
   readonly executed: boolean;
   readonly purgedCount: number;
+  /** What still holds it, or may: `uncheckedCopies` are counted among them. */
   readonly residualCount: number;
+  /** Damaged copies set aside earlier that do not open, so they could not be looked through. */
+  readonly uncheckedCopies?: number;
 }
 
 /** What was purged, with the owner's words in it: what was made from them elsewhere goes too. */
@@ -381,13 +384,14 @@ async function eraseFromSealedFile(
     if (result && result.count > 0) await doc.write(JSON.stringify(result.next));
     // Its owner would start afresh beside a copy it cannot use, and so does an erase.
     else if (doc.movesAsideOnNextWrite) await doc.setAside();
-    const count = (result?.count ?? 0) + (await doc.dropKeptAside(holds));
+    const aside = await doc.dropKeptAside(holds);
+    const count = (result?.count ?? 0) + aside.dropped;
     return {
       preview: { count, excerpts: result?.excerpts ?? [] },
       purged: {
         executed: true,
         purgedCount: count,
-        residualCount: 0,
+        ...leftAfterErase(0, aside),
         ...(result?.erasedTexts ? { erasedTexts: result.erasedTexts } : {}),
       },
     };

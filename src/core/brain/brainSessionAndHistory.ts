@@ -5,7 +5,12 @@ import { RAPPORT_MARK } from "../companionState.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
 import { KeyUnavailableError } from "../encryptedStore.ts";
 import { INTERRUPTION_MARK } from "../interruptionRecord.ts";
-import { isTransientSealedReadError, RetryWhenFree, type SealedDocument } from "../sealedFile.ts";
+import {
+  isTransientSealedReadError,
+  leftAfterErase,
+  RetryWhenFree,
+  type SealedDocument,
+} from "../sealedFile.ts";
 import { carriesFiles, ownerWordsOf } from "../memoryProvenance.ts";
 import {
   consentRequiredMessage,
@@ -1037,11 +1042,14 @@ export async function purgeBrainConversationForErasure(
         saved = await readSavedConversation(historyDoc);
       }
     }
-    purgedCount += await historyDoc.dropKeptAside((text) => savedTextMatches(matcher, text));
-    const left = saved ? eraseFromConversation(saved.items, saved.turnTaints, matcher).count : 0;
-    const residualCount = Math.max(left, previewBrainConversationErasure(brain, matchTokens).count);
+    const aside = await historyDoc.dropKeptAside((text) => savedTextMatches(matcher, text));
+    purgedCount += aside.dropped;
+    const left = Math.max(
+      saved ? eraseFromConversation(saved.items, saved.turnTaints, matcher).count : 0,
+      previewBrainConversationErasure(brain, matchTokens).count,
+    );
     state.pendingErasureTokenSets = state.pendingErasureTokenSets.filter((set) => set !== tokens);
-    return { executed: true, purgedCount, residualCount, erasedTexts };
+    return { executed: true, purgedCount, ...leftAfterErase(left, aside), erasedTexts };
   } catch (error) {
     console.warn("[brain] the saved conversation could not be erased from for now:", error);
     state.saveRetry.schedule();

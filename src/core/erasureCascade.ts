@@ -181,6 +181,13 @@ export const CowSnapshotAuditSchema = z.object({
   advisory: z.string().max(1000),
 });
 
+const LiveSurfaceReportSchema = z.object({
+  executed: z.boolean(),
+  purgedCount: z.number().int().min(0),
+  residualCount: z.number().int().min(0),
+  uncheckedCopies: z.number().int().min(1).optional(),
+});
+
 export const ErasureCascadeReceiptSchema = z.object({
   schemaVersion: z.literal(1),
   receiptId: z.string().min(1).max(64),
@@ -326,15 +333,9 @@ export const ErasureCascadeReceiptSchema = z.object({
         residualRows: z.number().int().min(0),
       })
       .optional(),
-    liveConversation: z
-      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
-      .optional(),
-    journal: z
-      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
-      .optional(),
-    companionState: z
-      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
-      .optional(),
+    liveConversation: LiveSurfaceReportSchema.optional(),
+    journal: LiveSurfaceReportSchema.optional(),
+    companionState: LiveSurfaceReportSchema.optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),

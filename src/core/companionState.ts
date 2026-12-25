@@ -10,7 +10,12 @@ import {
 } from "./memory.ts";
 import { compileErasureTokenMatcher, cutTermLength, savedTextMatches } from "./memory/policy.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
-import { RetryWhenFree, SealedDocument } from "./sealedFile.ts";
+import {
+  leftAfterErase,
+  RetryWhenFree,
+  SealedDocument,
+  type KeptAsideErasure,
+} from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 
 const COMPANION_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000, 5_000, 10_000, 30_000] as const;
@@ -1372,10 +1377,11 @@ export class CompanionStateStore {
     await this.enqueue(() => this.save());
   }
 
-  /** How many copies kept aside were deleted with it, for an erase that waited. */
-  private async save(): Promise<number> {
+  /** What the erases that waited for it came to in the copies kept aside. */
+  private async save(): Promise<KeptAsideErasure> {
     const text = (): string => `${JSON.stringify(this.state, null, 2)}\n`;
     let dropped = 0;
+    let unopened = 0;
     if (this.forgetDeferred) {
       await this.doc.replace(text());
       this.forgetDeferred = false;
@@ -1385,12 +1391,14 @@ export class CompanionStateStore {
       else if (this.doc.hasTransientReadFailure()) await this.readSaved();
       await this.doc.write(text());
       for (const { holdsText } of this.pendingErasures) {
-        dropped += await this.doc.dropKeptAside(holdsText);
+        const aside = await this.doc.dropKeptAside(holdsText);
+        dropped += aside.dropped;
+        unopened = aside.unopened;
       }
     }
     this.pendingErasures = [];
     this.retry.settle();
-    return dropped;
+    return { dropped, unopened };
   }
 
   /**
@@ -1723,21 +1731,23 @@ export class CompanionStateStore {
       }
       this.pendingErasures.push({ holds, holdsText });
       try {
+        let aside: KeptAsideErasure;
         if (this.forgetDeferred) {
-          await this.save();
+          aside = await this.save();
         } else {
           const deferred = this.loadDeferred;
           const saved = await onDisk();
           purgedCount = Math.max(purgedCount, saved.count);
           if (!this.loaded) this.joinSaved(saved.state);
-          purgedCount +=
+          aside =
             deferred || purgedCount > 0 || this.doc.movesAsideOnNextWrite
               ? await this.save()
               : await this.doc.dropKeptAside(holdsText);
+          purgedCount += aside.dropped;
         }
-        const residualCount = (await onDisk()).count;
+        const left = (await onDisk()).count;
         this.pendingErasures = [];
-        return { executed: residualCount === 0, purgedCount, residualCount };
+        return { executed: left === 0, purgedCount, ...leftAfterErase(left, aside) };
       } catch (error) {
         console.warn("[companion-state] could not be erased from for now:", error);
         this.retry.schedule();

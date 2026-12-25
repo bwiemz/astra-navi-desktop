@@ -8,7 +8,7 @@ import {
   type OwnerWordsPurgeResult,
 } from "./erasureLiveSurfaces.ts";
 import { compileErasureTokenMatcher, savedTextMatches } from "./memory/policy.ts";
-import { RetryWhenFree, SealedDocument } from "./sealedFile.ts";
+import { leftAfterErase, RetryWhenFree, SealedDocument } from "./sealedFile.ts";
 import { replaceInternalCaptain } from "./characterLayer.ts";
 import {
   isHeldForReview,
@@ -611,13 +611,16 @@ export class Learner {
           // A copy she could not read is moved aside by this write, and looked through there.
           if (purgedCount > 0 || this.journal.movesAsideOnNextWrite) await this.write();
         }
-        purgedCount += await this.journal.dropKeptAside(holdsText);
-        const left = ((await this.readSaved()) ?? []).filter(holds).length;
-        const residualCount = Math.max(left, this.turns.filter(holds).length);
+        const aside = await this.journal.dropKeptAside(holdsText);
+        purgedCount += aside.dropped;
+        const left = Math.max(
+          ((await this.readSaved()) ?? []).filter(holds).length,
+          this.turns.filter(holds).length,
+        );
         return {
-          executed: residualCount === 0,
+          executed: left === 0,
           purgedCount,
-          residualCount,
+          ...leftAfterErase(left, aside),
           erasedTexts: [...goneTexts],
         };
       } catch (error) {
