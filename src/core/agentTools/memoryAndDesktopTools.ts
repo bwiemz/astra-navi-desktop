@@ -398,7 +398,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             const seenCandIds = new Set<string>();
             const supersedeCandidates: Memory[] = [];
             const isAboutSomeoneElse = (m: Memory): boolean =>
-              standingOf(m.text, cleanInput.text, addressTerms).someoneElse;
+              standingOf(m.text, cleanInput.text, addressTerms, ownerMessage).someoneElse;
             for (const entry of closestTop) {
               if (entry.memory.kind === cleanInput.kind && !seenCandIds.has(entry.memory.id)) {
                 seenCandIds.add(entry.memory.id);
@@ -435,6 +435,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                 addressTerms,
                 ownerMessage,
               );
+              if (standing.bothHold) continue;
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
                 cleanInput.text,
@@ -448,7 +449,9 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               const shouldCheckContradiction = isCorrection || polarityDiff || crossRef;
               if (!shouldCheckContradiction) continue;
 
-              let contradicts = polarityDiff || (crossRef && ownerCorrectionCue);
+              // Where he says himself what was wrong, no model has to judge it.
+              let contradicts =
+                polarityDiff || standing.corrected || (crossRef && ownerCorrectionCue);
               if (!contradicts && verifier && (verifier.isE5OnDisk() || verifier.isNliOnDisk())) {
                 const verdict = await verifier.verifyContradiction({
                   newText: cleanInput.text,

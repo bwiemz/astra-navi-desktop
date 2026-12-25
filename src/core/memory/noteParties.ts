@@ -143,6 +143,11 @@ export function namesIn(address: string): string[] {
     .filter((word) => word.length > 1 && !isFiller(word) && !ROLES.has(word));
 }
 
+/** Every word for the user, with how she addresses him. */
+export function userNamesFrom(addressTerms: readonly string[]): ReadonlySet<string> {
+  return new Set([...USER_WORDS, ...addressTerms.flatMap(namesIn)]);
+}
+
 interface NoteWord {
   raw: string;
   word: string;
@@ -528,18 +533,27 @@ const CJK_LETTER = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 interface OpeningPerson {
   role: Role | null;
   name: string | null;
-  /** Whose relative it is, when not the user's: "kim" for "Kim's mother". */
+  /** Whose relative it is, when not the user's own: "kim" for "Kim's mother". */
   of: string | null;
 }
 
 /** Whether a word goes on with what someone does, by its form: "moved", "doesn't", "will". */
-const isVerbLike = (word: NoteWord | undefined): boolean =>
-  /^(?:no|not|never|will|can|has|is|was|\p{Ll}+(?:s|ed|n't))$/u.test(word?.raw ?? "");
+const isVerbLike = (raw = ""): boolean =>
+  /^(?:no|not|never|will|can|has|is|was|\p{Ll}+(?:s|ed|n't))$/u.test(raw);
 
-/** The person other than the user a note opens with ("Captain's friend Jo ..."), if any. */
-export function openingPerson(text: string, userNames: ReadonlySet<string>): OpeningPerson | null {
+/** Without "the" or "a" before it: "The neighbour's cat". */
+function openingWords(text: string, userNames: ReadonlySet<string>): NoteWord[] {
   const words = readWords(text, userNames);
-  if (/^(?:the|an?)$/.test(words[0]?.word ?? "")) words.shift();
+  return /^(?:the|an?)$/.test(words[0]?.word ?? "") ? words.slice(1) : words;
+}
+
+interface FoundPerson {
+  person: OpeningPerson;
+  /** How many of the words name that person. */
+  until: number;
+}
+
+function findPerson(words: readonly NoteWord[]): FoundPerson | null {
   const [first, second] = words;
   if (!first) return null;
   const roleAt = (index: number): Role | null => {
@@ -549,7 +563,7 @@ export function openingPerson(text: string, userNames: ReadonlySet<string>): Ope
       index > 0 &&
       /^\p{Lu}[^'’]*$/u.test(word?.raw ?? "") &&
       /^\p{Ll}/u.test(next?.raw ?? "") &&
-      !isVerbLike(next);
+      !isVerbLike(next?.raw);
     return isBrand ? null : (ROLES.get(withoutOwner(word?.word ?? "")) ?? null);
   };
   const nameAt = (index: number): string | null => {
@@ -563,19 +577,34 @@ export function openingPerson(text: string, userNames: ReadonlySet<string>): Ope
     // "Captain's best friend Jo", "Captain's older sister".
     const at = [1, 2, 3].find((index) => roleAt(index) !== null);
     if (at === undefined) return null;
-    // "Captain's wife's BMW" is hers, and not her name.
-    const owns = words[at]?.word.endsWith("'s") === true;
-    return { role: roleAt(at), name: owns ? null : nameAt(at + 1), of: null };
+    const holder = words[at]?.word ?? "";
+    if (!holder.endsWith("'s")) {
+      const name = nameAt(at + 1);
+      return { person: { role: roleAt(at), name, of: null }, until: at + (name ? 2 : 1) };
+    }
+    // "Captain's wife's BMW" is hers, and not her name; "his brother's wife" is not his brother.
+    const relative = roleAt(at + 1);
+    if (!relative) return { person: { role: roleAt(at), name: null, of: null }, until: at + 1 };
+    const name = nameAt(at + 2);
+    const person = { role: relative, name, of: withoutOwner(holder) };
+    return { person, until: at + (name ? 3 : 2) };
   }
   if (first.user) return null;
   // "The neighbour's cat", "Jo moved", but not "Client project Atlas".
-  if (!first.word.endsWith("'s") && !isVerbLike(second)) return null;
-  if (roleAt(0)) return { role: roleAt(0), name: null, of: null };
+  if (!first.word.endsWith("'s") && !isVerbLike(second?.raw)) return null;
+  if (roleAt(0)) return { person: { role: roleAt(0), name: null, of: null }, until: 1 };
   // "Zed is Captain's editor now" opens with a thing of his, not with another person.
   const name = words.some(({ user }) => user) ? null : nameAt(0);
   if (name === null) return null;
   const relative = first.word.endsWith("'s") ? roleAt(1) : null;
-  return relative ? { role: relative, name: nameAt(2), of: name } : { role: null, name, of: null };
+  if (!relative) return { person: { role: null, name, of: null }, until: 1 };
+  const own = nameAt(2);
+  return { person: { role: relative, name: own, of: name }, until: own ? 3 : 2 };
+}
+
+/** The person other than the user a note opens with ("Captain's friend Jo ..."), if any. */
+export function openingPerson(text: string, userNames: ReadonlySet<string>): OpeningPerson | null {
+  return findPerson(openingWords(text, userNames))?.person ?? null;
 }
 
 /** How a note stands to the person a question asks about. */
@@ -588,12 +617,15 @@ export function whoseNote(
 ): WhoseNote {
   const person = openingPerson(text, userNames);
   if (!person) return "his own";
-  const isAskedFor = readWords(question, userNames).some(({ word }) => {
-    const role = ROLES.get(withoutOwner(word));
+  const words = readWords(question, userNames).map(({ word }) => withoutOwner(word));
+  const isAskedFor = words.some((word) => {
+    const role = ROLES.get(word);
     if (role && person.role && compareRoles(role, person.role) !== "different") return true;
-    return withoutOwner(word) === person.name;
+    return word === person.name;
   });
-  return isAskedFor ? "asked for" : "someone else's";
+  return isAskedFor && (person.of === null || words.includes(person.of))
+    ? "asked for"
+    : "someone else's";
 }
 
 /** True for a question about the user's own things, and not about what "she" or "they" did. */
@@ -638,7 +670,7 @@ function openingPeople(text: string, userNames: ReadonlySet<string>): OpeningPeo
       people += 1;
     } else if (BETWEEN_PEOPLE.has(word) || DETERMINERS.has(word) || QUALIFIERS.has(word)) {
       continue;
-    } else if (isPlural || (COLLECTIVES.has(base) && (!next || isVerbLike(next)))) {
+    } else if (isPlural || (COLLECTIVES.has(base) && (!next || isVerbLike(next.raw)))) {
       inGroup = true;
       others.push(base);
     } else if (ROLES.has(base) || (isCapital(raw) && skipped === 0 && !isFiller(word))) {
@@ -676,6 +708,87 @@ function countsDiffer(a: string, b: string, userNames: ReadonlySet<string>): boo
   return (group.user && !hasUser) || !group.others.every((name) => named.has(name));
 }
 
+/** What a note says, and of whom. */
+export interface Telling {
+  /** Null for the user himself. */
+  who: OpeningPerson | null;
+  /** True when it tells of a thing he has: "Captain's car is red". */
+  ofHisThing: boolean;
+  /** The words after those that name whom it is about. */
+  says: string;
+}
+
+/** Reads a note about one person; null when it is about a thing, or about several people. */
+export function readTelling(text: string, userNames: ReadonlySet<string>): Telling | null {
+  const { count, user, others } = openingPeople(text, userNames);
+  // "Captain's parents" are one party, "Captain and Mia" are two.
+  if (count === "some of" || (count === "several" && (user || others.length > 1))) return null;
+  const words = openingWords(text, userNames);
+  const found = findPerson(words);
+  if (!found && words[0]?.user !== true) return null;
+  return {
+    who: found?.person ?? null,
+    ofHisThing: !found && words[0]?.word.endsWith("'s") === true,
+    says: words
+      .slice(found?.until ?? 1)
+      .map(({ raw }) => raw)
+      .join(" "),
+  };
+}
+
+/**
+ * How many words at the start of `phrase` name the one a note is about ("my sister", "Jo", "me"),
+ * or 0 when they name someone or something else.
+ */
+export function namesWho(
+  phrase: string,
+  { who, ofHisThing, says }: Telling,
+  userNames: ReadonlySet<string>,
+): number {
+  const words = readWords(phrase, userNames);
+  const opens = words[0]?.word ?? "";
+  if (!who && !ofHisThing) return /^(?:i|we|me|us|myself)$/.test(opens) ? 1 : 0;
+  if (!who) {
+    if (/^(?:mine|ours)$/.test(opens)) return 1;
+    // "My team lead", by the very words "Captain's team lead is ..." opens with.
+    const told = wordsOf(says);
+    let same = 0;
+    while (words[same + 1] && words[same + 1]?.word === fold(told[same] ?? "")) same += 1;
+    const isAll = same > 0 && /^(?:my|our)$/.test(opens) && isVerbLike(told[same]);
+    return isAll ? same + 1 : 0;
+  }
+  let until = 0;
+  let owned = false;
+  for (const [index, { raw, word, determined }] of words.entries()) {
+    const base = withoutOwner(word);
+    const role = ROLES.get(base);
+    const isOwner = base === who.of;
+    const isTheirs = role
+      ? who.role !== null &&
+        compareRoles(role, who.role) !== "different" &&
+        // One of his parents is not "his parents".
+        PLURALS.has(role.word) === PLURALS.has(who.role.word)
+      : base === who.name;
+    if (isTheirs || isOwner) {
+      until = index + 1;
+      owned ||= isOwner;
+    } else if (role || (isCapital(raw) && !isFiller(word))) {
+      // "My sister Anna" may well be "Captain's sister", but not "Captain's sister Mia".
+      if (role || until === 0 || who.name) return 0;
+      until = index + 1;
+    } else if (until > 0) {
+      break;
+    } else if (!determined && !FILLER.has(word) && !DETERMINERS.has(word)) {
+      return 0;
+    }
+  }
+  if (owned !== (who.of !== null)) return 0;
+  // "Not my sister's car" speaks of her car, and only a note about that car is meant.
+  const next = words[until];
+  const isHers = words[until - 1]?.word.endsWith("'s") === true && next !== undefined;
+  return isHers && !wordsOf(says).map(fold).includes(next.word) ? 0 : until;
+}
+
 export type Openings = "someone else" | "renamed" | "open";
 
 /**
@@ -688,7 +801,7 @@ export type Openings = "someone else" | "renamed" | "open";
  */
 export function compareOpenings(a: string, b: string, addressTerms: readonly string[]): Openings {
   if (CJK_LETTER.test(a) || CJK_LETTER.test(b)) return "open";
-  const userNames = new Set([...USER_WORDS, ...addressTerms.flatMap(namesIn)]);
+  const userNames = userNamesFrom(addressTerms);
   if (countsDiffer(a, b, userNames)) return "someone else";
   const [one, other] = [openingPerson(a, userNames), openingPerson(b, userNames)];
   if (!one && !other) return "open";

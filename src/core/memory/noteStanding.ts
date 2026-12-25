@@ -5,7 +5,10 @@ import {
   DETERMINERS,
   FILLER,
   fold,
+  namesWho,
+  readTelling,
   TIME_WORDS,
+  userNamesFrom,
   withRolesOf,
   wordSet,
   wordsOf,
@@ -21,6 +24,17 @@ import { placeKinds } from "./placeNames.ts";
 /** How much two notes must share before a denial in one can be about the other. */
 const SAME_STATEMENT_SHARE = 0.6;
 const RELATED_WORD_SHARE = 0.45;
+
+/** Tells of a word, as `contentWords` writes it, whether it names a place in one of the texts. */
+function placesIn(texts: readonly string[]): (word: string) => boolean {
+  const places = new Set(
+    texts
+      .flatMap(wordsOf)
+      .filter((raw) => /^\p{Lu}/u.test(raw) && placeKinds(raw).length > 0)
+      .flatMap((raw) => [...contentWords(raw)]),
+  );
+  return (word) => places.has(word);
+}
 
 /** The names in a text, but for the word that opens it. */
 function namesInside(text: string): string[] {
@@ -50,10 +64,14 @@ function onAnotherOccasion(oldText: string, newText: string): boolean {
   return lacks(oldText, particulars(newText)) && lacks(newText, particulars(oldText));
 }
 
+const HEDGES = "longer anymore actually currently really still";
+const HEDGE_WORDS = contentWords(HEDGES);
+/** "I don't play anything" denies the cello, too. */
+const ANY_AT_ALL = contentWords("anything anyone anybody anywhere either");
 /** Words two notes may put differently and still speak of the same thing. */
 const REWORDED = contentWords(
-  "like love enjoy prefer hate dislike avoid want need use have own keep never without rarely " +
-    "hardly longer anymore actually currently really still quit stop stopped gave",
+  `like love enjoy prefer hate dislike avoid want need use have own keep never without rarely ` +
+    `hardly quit stop stopped gave ${HEDGES}`,
 );
 const WHY = /\b(?:because|since|due\s+to|after|for\s+(?:\p{L}+\s+){0,2}(?:reasons?|health))\b.*/iu;
 const NEXT_STATEMENT =
@@ -89,34 +107,53 @@ function withFormsOf(oldText: string, newText: string): string {
   });
 }
 
+/** "Not only my sister" is none: it says that there is one more. */
 const DENIAL =
-  /(?:(?<![\p{L}\p{N}])(?:not|never|no\s+longer|instead\s+of|rather\s+than)|(?<=\p{L}n)['’]t)\s+((?:(?!\b(?:but|because)\b)[^,.;:!?\n]|(?<=\d)[.,:](?=\d)|(?<=\b(?:St|Dr|Mr|Mrs|Ms))\.){1,60})/giu;
+  /(?:(?<![\p{L}\p{N}])(?:not|never|no\s+longer|instead\s+of|rather\s+than)|(?<=\p{L}n)['’]t)\s+(?!(?:only|just|merely)\b)((?:(?!\b(?:but|because)\b)[^,.;:!?\n]|(?<=\d)[.,:](?=\d)|(?<=\b(?:St|Dr|Mr|Mrs|Ms))\.){1,60})/giu;
 
 const isMark = (word: string): boolean => word.startsWith("_");
 /** "Flying" and "flies" are cut to "fly" and "fli". */
 const stemOf = (word: string): string => word.replace(/i$/, "y");
 
 interface Denials {
-  /** The words of each denial: "Tuesday" of "not on Tuesday", "live" and "there". */
+  /** Each denial as it stands: "on Tuesday" of "not on Tuesday". */
+  phrases: readonly string[];
+  /** The words of each: "tuesday". */
   denied: readonly ReadonlySet<string>[];
   /** What the text says besides. */
   rest: string;
 }
 
 function readDenials(text: string): Denials {
+  const phrases: string[] = [];
   const denied: Set<string>[] = [];
   const rest = text.replace(DENIAL, (_whole, what: string) => {
+    phrases.push(what);
     denied.push(new Set([...contentWords(what)].filter((word) => !isMark(word)).map(stemOf)));
     return " ";
   });
-  return { denied, rest };
+  return { phrases, denied, rest };
 }
 
-/** A sentence of his in which he denies something, with the words of each denial. */
+/** A sentence of his in which he denies something, with each denial. */
 export interface DenyingSentence {
   sentence: string;
+  phrases: readonly string[];
   denied: readonly ReadonlySet<string>[];
 }
+
+/** "My sister doesn't live in Bern": what he denies of whom. */
+interface DeniedOf {
+  who: string;
+  what: string;
+}
+
+const CLAUSE_END = /[,;:!?\n]|\.(?=\s|$)|(?<![\p{L}\p{N}])(?:but|because|while)(?![\p{L}\p{N}])/iu;
+const DENIED_OF =
+  /^(.{1,60}?)(?:\s+|['’](?=(?:m|re|s)\s))(?:do|does|did|is|are|am|m|re|s|was|were|has|have|had|ca|can|could|wo|will|would)(?:n['’]t|\s+(?:not|never|no\s+longer))(?!\p{L})(.*)$/iu;
+
+/** "My sister" of "my brother lives in Bern and my sister" (doesn't), but not "I" of "Mia and I". */
+const AFTER_A_STATEMENT = /^(?:\S+\s+){4,}and\s+(.+)$/iu;
 
 const LEAD_IN = /^\W*(?:(?:no|actually|sorry|oh|wait|hey|well|and|but|so)\b\W*)+/i;
 /** Whoever denies more in one message is not putting one note right; it may be a pasted text. */
@@ -125,21 +162,49 @@ const DENIALS_READ = 20;
 /** What matters in his own message for telling which older note he puts right. */
 export interface OwnerMessage {
   denials: readonly DenyingSentence[];
-  /** "My fridge is a Samsung too": what he said of the other thing still holds. */
-  addsToIt: boolean;
+  deniedOf: readonly DeniedOf[];
+  /** The words of "my fridge is a Samsung too": what he said of the other thing still holds. */
+  additions: readonly ReadonlySet<string>[];
 }
 
-const ADDS_TO_IT = /\balso\b|\b(?:too|as\s+well)\s*(?:[.,;!?]|$)/iu;
+/** "Also, ..." only goes on to something else, so it needs a word before it. */
+const ADDS_TO_IT = /(?<=[\p{L}\p{N}]['’]?\p{L}{0,2}\s)also\b|\b(?:too|as\s+well)\s*(?:[.,;!?]|$)/iu;
+const NOT_ONLY = /(?:\bnot|n['’]t)\s+(?:only|just|merely)\b/iu;
+/** "I prefer coffee, my wife does too" adds nothing to what he prefers; "I do, too" is one. */
+const PART_OF_A_SENTENCE = /[,;](?!\s*(?:too|also|as\s+well)\b)|\sand\s/iu;
+
+/** The parts of a sentence that say that something holds of one more. */
+function additionsIn(sentence: string): string[] {
+  if (NOT_ONLY.test(sentence)) return [sentence];
+  if (!ADDS_TO_IT.test(sentence)) return [];
+  return sentence.split(PART_OF_A_SENTENCE).filter((part) => ADDS_TO_IT.test(part));
+}
 
 /** Reads his message once for all the notes it is held against. */
 export function readOwnerMessage(said: string): OwnerMessage {
   const denials: DenyingSentence[] = [];
+  const deniedOf: DeniedOf[] = [];
+  const additions: ReadonlySet<string>[] = [];
   for (const sentence of sentencesOf(said)) {
-    const { denied } = readDenials(sentence);
-    if (denied.length > 0) denials.push({ sentence: sentence.replace(LEAD_IN, ""), denied });
-    if (denials.length === DENIALS_READ) break;
+    for (const part of additionsIn(sentence).slice(0, DENIALS_READ - additions.length)) {
+      additions.push(contentWords(part));
+    }
+    const { phrases, denied } = readDenials(sentence);
+    if (denied.length > 0) {
+      denials.push({
+        sentence: sentence.replace(LEAD_IN, ""),
+        phrases: phrases.slice(0, DENIALS_READ),
+        denied: denied.slice(0, DENIALS_READ),
+      });
+    }
+    for (const clause of sentence.split(CLAUSE_END)) {
+      const [, who, what] = DENIED_OF.exec(clause.trim().replace(LEAD_IN, "")) ?? [];
+      if (who === undefined || what === undefined) continue;
+      deniedOf.push({ who: AFTER_A_STATEMENT.exec(who)?.[1] ?? who, what });
+    }
+    if (denials.length >= DENIALS_READ || deniedOf.length >= DENIALS_READ) break;
   }
-  return { denials, addsToIt: ADDS_TO_IT.test(said) };
+  return { denials, deniedOf: deniedOf.slice(0, DENIALS_READ), additions };
 }
 
 const NUMBER_WORDS = wordSet(
@@ -153,7 +218,7 @@ const isAmount = (word: string): boolean =>
 
 /** Verbs that only say someone has, uses or does a thing, or no longer: "drives", "sold". */
 const ENDING =
-  "left|quit|sold|cancell?ed|returned|finished|completed|dropped|lost|broke|stopped|gave";
+  "left|quit|sold|cancell?ed|returned|finished|completed|dropped|deleted|lost|broke|stopped|gave";
 const HAS_OR_HAD = new RegExp(
   String.raw`^(?:uses?|using|runs?|running|drives?|driving|owns?|plays?|playing|works?|working|lives?|living|prefers?|keeps?|up|off|${ENDING})$`,
 );
@@ -261,6 +326,7 @@ function sharesNamedThing(
   newText: string,
   addressTerms: readonly string[],
 ): boolean {
+  const isPlace = placesIn([oldText, newText]);
   return names.some((name) => {
     // The day two things are on makes them no one thing.
     if (isTimeWord(name)) return false;
@@ -268,11 +334,78 @@ function sharesNamedThing(
       return true;
     }
     if (!older.words.has(name) || !newer.words.has(name)) return false;
-    const isPlace = placeKinds(name).length > 0;
-    if (older.determined && newer.determined && !isPlace) return true;
+    if (older.determined && newer.determined && !isPlace(name)) return true;
     // "Captain left Acme" speaks against "works at Acme", as "left Oslo" does against a home.
-    return IS_OVER.test(newText) && (!isPlace || A_HOME.test(oldText));
+    return IS_OVER.test(newText) && (!isPlace(name) || A_HOME.test(oldText));
   });
+}
+
+/** The words of a note in order, but for its amounts: "has 16 GB of RAM" is "gb ram". */
+function tellingInOrder(text: string, addressTerms: readonly string[]): string[] {
+  return wordsOf(text)
+    .filter((raw) => !isAmount(fold(raw)))
+    .flatMap((raw) => [...contentWords(raw, addressTerms)])
+    .filter((word) => !isMark(word) && !HEDGE_WORDS.has(word));
+}
+
+/**
+ * What is left of each of two notes without the words they begin and end with alike: "bought"
+ * and "leased" of "bought a BMW" and "leased a BMW".
+ */
+function whereTheyDiffer(older: readonly string[], newer: readonly string[]): [string[], string[]] {
+  const length = Math.min(older.length, newer.length);
+  let start = 0;
+  while (start < length && older[start] === newer[start]) start += 1;
+  let end = 0;
+  while (end < length - start && older.at(-1 - end) === newer.at(-1 - end)) end += 1;
+  return [older.slice(start, older.length - end), newer.slice(start, newer.length - end)];
+}
+
+/** True for "with Kim" and "in Paris", but not for "a BMW" or "reads Dune". */
+function isWithOrAt(text: string, name: string, addressTerms: readonly string[]): boolean {
+  const words = wordsOf(text);
+  const at = words.findIndex((raw) => contentWords(raw, addressTerms).has(name));
+  return /^(?:in|at|on|with|for|from|to|near)$/.test(fold(words[at - 1] ?? ""));
+}
+
+/** True when each text tells of the user himself, and not of a thing of his. */
+function areOfHim(texts: readonly string[], addressTerms: readonly string[]): boolean {
+  const userNames = userNamesFrom(addressTerms);
+  return texts.every((text) => {
+    const telling = readTelling(text, userNames);
+    return telling?.who === null && !telling.ofHisThing;
+  });
+}
+
+/**
+ * True when two notes that share nothing but a name say the same but for one word or an amount:
+ * "Captain has 16 GB of RAM" and "... 32 GB of RAM", "bought a BMW" and "leased a BMW". Not so
+ * for whom or where he does something: he can live in Paris and work there, too.
+ */
+function differInOneWord(
+  names: readonly string[],
+  oldText: string,
+  newText: string,
+  addressTerms: readonly string[],
+): boolean {
+  const older = tellingInOrder(oldText, addressTerms);
+  const newer = tellingInOrder(newText, addressTerms);
+  const [was, is] = whereTheyDiffer(older, newer);
+  if (was.length + is.length === 0) return true;
+  if (was.length > 1 || is.length > 1) return false;
+  const both = [oldText, newText];
+  if (!areOfHim(both, addressTerms)) return false;
+  const differing = [...was, ...is];
+  if (differing.every((word) => REWORDED.has(word))) return true;
+  const things = names.filter((name) => !isTimeWord(name));
+  const isPlace = placesIn(both);
+  // "In Rome in March" and "in Milan in March": he is in one of them.
+  if (things.length === 0) return differing.length === 2 && differing.every(isPlace);
+  // "Cancelled Spotify" also puts right that he "subscribed to Spotify".
+  const mayBeBoth = (IS_OVER.test(newText) ? [newText] : both).filter((text) =>
+    things.every((name) => isPlace(name) || isWithOrAt(text, name, addressTerms)),
+  );
+  return mayBeBoth.length === 0;
 }
 
 export interface NoteStanding {
@@ -280,6 +413,8 @@ export interface NoteStanding {
   someoneElse: boolean;
   /** They have enough words in common to be about one matter. */
   related: boolean;
+  /** Both can be true: he says "too", or they are about two things of a kind. */
+  bothHold: boolean;
   /** The newer one denies what the older one says. */
   denied: boolean;
   /** Both speak of one matter, so a correction can only mean that the older one was wrong. */
@@ -288,9 +423,54 @@ export interface NoteStanding {
   corrected: boolean;
 }
 
+/** Within a new note: "Captain's brother lives in Bern, not his sister". */
+const WHO_IT_IS_NOT =
+  /(?:,\s*(?:and\s+)?not|\s+instead\s+of|\s+rather\s+than)\s[^,.;:]*(?:,|[.\s]*$)/giu;
+
+/**
+ * True when he names the one an older note is about as the wrong one, and the new note says the
+ * same of another: "my brother lives in Bern, not my sister", or "my wife speaks Italian, I
+ * don't". What else is known of his sister still holds.
+ */
+function namesTheWrongOne(
+  oldText: string,
+  newText: string,
+  addressTerms: readonly string[],
+  { denials, deniedOf }: OwnerMessage,
+): boolean {
+  if (denials.length === 0 && deniedOf.length === 0) return false;
+  const nowSaid = newText.replace(WHO_IT_IS_NOT, "");
+  if (mayDisagree(nowSaid, oldText)) return false;
+  const userNames = userNamesFrom(addressTerms);
+  const older = readTelling(oldText, userNames);
+  if (!older) return false;
+  const told = (text: string): string[] =>
+    [...contentWords(text, addressTerms)].filter((word) => !isMark(word));
+  const wasTold = new Set(told(older.says));
+  const isNamed =
+    denials.some(({ phrases }) => phrases.some((one) => namesWho(one, older, userNames) > 0)) ||
+    deniedOf.some(
+      ({ who, what }) =>
+        namesWho(who, older, userNames) === wordsOf(who).length &&
+        told(withFormsOf(oldText, what)).every(
+          (word) => wasTold.has(word) || HEDGE_WORDS.has(word) || ANY_AT_ALL.has(word),
+        ),
+    );
+  if (!isNamed) return false;
+  const inOldWords = withFormsOf(oldText, nowSaid);
+  const isTold = told(readTelling(inOldWords, userNames)?.says ?? "");
+  const all = new Set(told(inOldWords));
+  return (
+    (wasTold.size > 0 && [...wasTold].every((word) => all.has(word))) ||
+    (isTold.length > 0 && isTold.every((word) => wasTold.has(word)))
+  );
+}
+
+const NOTHING_SAID: OwnerMessage = { denials: [], deniedOf: [], additions: [] };
 const UNRELATED: NoteStanding = {
   someoneElse: false,
   related: false,
+  bothHold: false,
   denied: false,
   sameMatter: false,
   corrected: false,
@@ -306,9 +486,12 @@ export function standingOf(
   oldText: string,
   newText: string,
   addressTerms: readonly string[],
-  said: OwnerMessage = { denials: [], addsToIt: false },
+  said: OwnerMessage = NOTHING_SAID,
 ): NoteStanding {
   const openings = compareOpenings(oldText, newText, addressTerms);
+  if (openings !== "open" && namesTheWrongOne(oldText, newText, addressTerms, said)) {
+    return { ...UNRELATED, related: true, sameMatter: true, corrected: true };
+  }
   if (openings === "someone else") {
     return { ...UNRELATED, someoneElse: true };
   }
@@ -344,6 +527,7 @@ export function standingOf(
   const denies = mayDisagree(newText, oldText);
   const inBoth = [...oldWords].filter((word) => newWords.has(word));
   const shared = inBoth.filter((word) => !names.has(word));
+  const sharedNames = inBoth.filter((word) => names.has(word));
   const newSaysMore = saysMore(inOldWords, oldText, addressTerms);
   // "Uses Firefox at home" and "does not use Firefox at work" can both hold, and so can what is
   // said of "the main server" and "the backup server".
@@ -352,8 +536,16 @@ export function standingOf(
     newer.determined &&
     [...older.words].some((word) => !newer.words.has(word)) &&
     [...newer.words].some((word) => !older.words.has(word));
+  const onlyNew = [...newWords].filter((word) => !isMark(word) && !oldWords.has(word));
+  const isAddition = said.additions.some(
+    (words) => onlyNew.length === 0 || onlyNew.some((word) => words.has(word)),
+  );
   const elsewhere =
-    (said.addsToIt && isAnotherThing) ||
+    (isAddition &&
+      (isAnotherThing ||
+        openings === "renamed" ||
+        // "I like Blur too", but he has one age.
+        (!onlyNew.some(isAmount) && areOfHim([oldText, inOldWords], addressTerms)))) ||
     areTwoOfAKind(older, newer, oldWords, newWords, wrong) ||
     (denies &&
       (onAnotherOccasion(oldText, newText) ||
@@ -381,14 +573,8 @@ export function standingOf(
       : shared.length > 0 ||
         // "Actually the sofa is from IKEA": he had named the wrong thing.
         (deniesNothing && saySameOfTwo(older, newer, oldWords, newWords)) ||
-        sharesNamedThing(
-          inBoth.filter((word) => names.has(word)),
-          older,
-          newer,
-          oldText,
-          inOldWords,
-          addressTerms,
-        );
+        differInOneWord(sharedNames, oldText, inOldWords, addressTerms) ||
+        sharesNamedThing(sharedNames, older, newer, oldText, inOldWords, addressTerms);
   // "I'm not free in May" does not say that his birthday is not in May.
   const inOld = new Set([...oldWords].map(stemOf));
   const deniesOldNote = denials.some(
@@ -397,6 +583,7 @@ export function standingOf(
   return {
     someoneElse: false,
     related,
+    bothHold: elsewhere,
     denied: sameStatement && denies && !elsewhere,
     sameMatter: !elsewhere && (saysWhatWasWrong || (isSameThing && !isOtherDetail())),
     corrected: isPutRight && deniesOldNote && !elsewhere,
