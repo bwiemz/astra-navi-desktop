@@ -141,7 +141,7 @@ describe("everything else in a reply", () => {
     "![Executive summary](docs/a.png) and [Quiet](#top), [Tools: a list](mailto:a@example.com).",
     'The "{" opens it and "[" too. `{"` as well, and „{“. It all goes on',
     "Sad :[ and glad :-} or :-{ and so on. Anyway: goodbye.",
-    "Type `[SYSTEM` or ``` to begin. Then go on",
+    "Type `[SYSTEM` or `[your notes` to begin. Then go on",
     'See [the {x} of it], {"a": 1] and {"b": [2]], and [this one.',
     "Use `code` and ``two``, x<y>z, <b>bold</b> </p>",
     'Send {"city": "Rome" and then close it. That is all you need. Nothing more.',
@@ -161,6 +161,13 @@ describe("everything else in a reply", () => {
       }
     });
   }
+
+  it("goes on after the sign for code where that is only spoken of", () => {
+    for (const keepsOwnTags of [false, true]) {
+      const [words] = JSON.parse(read(["Type ``` to begin. Then go on"], keepsOwnTags)) as [string];
+      expect(words.replace(/\s+/g, " ")).toBe("Type to begin. Then go on");
+    }
+  });
 
   it("is handed out at once where nothing private can begin", () => {
     const reply = new SettledReply();

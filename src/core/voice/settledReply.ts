@@ -43,6 +43,12 @@ const TAG_SO_FAR_RE =
 /** "[Tools ready]", "[note: ...]": taken out whole, but nothing is known of them until they close. */
 const TAG_RE =
   /^\[(?:(?:system|tool|gbnf|exec|mcp10_bypass)[^\]]{0,120}|\s*[a-z0-9_-]{2,24}\s*:[^\]]{1,80})\]$/i;
+/**
+ * "[Note: the ticket is not booked yet]", "[10:00]": looks like a tag, and is written for him. Names
+ * are taken as a person writes them, with a capital: "[note: ...]" is one of the marks taken out.
+ */
+const FOR_HIM_RE =
+  /^\[\s*(?:\d{1,2}:\d{2}|(?:Note|NOTE|NB|Edit|EDIT|Update|UPDATE|Warning|WARNING|Caution|Attention|Important|IMPORTANT|Hint|Tip|TIP|TODO|Todo|Reminder|PS|Hinweis|HINWEIS|Achtung|ACHTUNG|Warnung|Wichtig|WICHTIG|Tipp|Nota|Remarque|Avertissement|Conseil|Aviso|Advertencia|Importante|Avviso|Attenzione)\s*:)/;
 /** From here on it is a tag, once it closes. */
 const TAG_BEGAN_RE = /^\[(?:system|tool|gbnf|exec|mcp10_bypass|\s*[a-z0-9_-]{2,24}\s*:)/i;
 const MOOD_RE = /^\[\[\s*([a-z]{3,14})\s*\]\]$/i;
@@ -647,7 +653,7 @@ export class SettledReply {
       // By itself it is only a mark. In something private it is not known what it was to hide.
       const isPrivate = inTag || this.inside.length > 0;
       if (isPrivate) return { take: this.held.length - at, as: "nothing" };
-      return { take: FENCE.length, as: "text" };
+      return { take: FENCE.length, as: "nothing" };
     }
     return { take: close + FENCE.length - at, as: this.keepsOwnTags ? "text" : "nothing" };
   }
@@ -771,13 +777,15 @@ export class SettledReply {
       if (this.keepsOwnTags) return { take, as: "tag", tag: `[${key}:${value}]` };
       return { take, as: "nothing", hint: { key, value } };
     }
-    const isTag = TAG_RE.test(tag) || this.appMarks.includes(tag.toLowerCase());
+    const isTag =
+      (TAG_RE.test(tag) && !FOR_HIM_RE.test(tag)) || this.appMarks.includes(tag.toLowerCase());
     return isTag ? { take, as: "nothing" } : ONE_CHARACTER;
   }
 
   /** Whether a tag broke off here with the reply. */
   private isHalfTag(tag: string): boolean {
     const start = tag.replace(/^\[\s*\/?/, "[").toLowerCase();
+    if (FOR_HIM_RE.test(tag)) return false;
     return HALF_TAG_RE.test(tag) || startsOneOf([...NAMED_TAGS, ...this.appMarks], start);
   }
 

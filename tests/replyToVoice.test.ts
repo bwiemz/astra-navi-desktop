@@ -239,6 +239,17 @@ const PRIVATE: [string, string[]][] = [
     ["It is Quiet here.", "Finished now."],
   ],
   ['The sign "{" opens it. Finished now.', ['The sign "{" opens it.', "Finished now."]],
+  // Written for him, though it looks like a tag; and a time.
+  [
+    "Okay.\n[Warning: not with alcohol]\nFinished now.",
+    ["Okay.", "[Warning: not with alcohol]", "Finished now."],
+  ],
+  [
+    "Okay. At [09:30] the dentist. Finished now.",
+    ["Okay.", "At [09:30] the dentist.", "Finished now."],
+  ],
+  // The sign for code, only spoken of.
+  ["Write ``` first. Finished now.", ["Write first.", "Finished now."]],
 ];
 
 describe("what a voice is asked to say", () => {
