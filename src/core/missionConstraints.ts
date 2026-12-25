@@ -870,11 +870,19 @@ export function isNegativeClause(clause: string): boolean {
 
 const isRuleOrUnclear = (reading: PhraseReading | null): boolean => reading === "rule" || reading === "unclear";
 
+/** What each list `addUnique` fills holds already, so that a long list costs no more per name than a short one. */
+const HELD = new WeakMap<string[], Set<string>>();
+
+/** Adds `value` unless the list has it in any letter case. The list must only ever grow, and only through here. */
 function addUnique(target: string[], value: string): void {
   const clean = value.trim();
   if (!clean) return;
+  let held = HELD.get(target);
+  if (!held) HELD.set(target, (held = new Set(target.map((v) => v.toLowerCase()))));
   const key = clean.toLowerCase();
-  if (!target.some((v) => v.toLowerCase() === key)) target.push(clean);
+  if (held.has(key)) return;
+  held.add(key);
+  target.push(clean);
 }
 
 const RUN_VERB_RE =
