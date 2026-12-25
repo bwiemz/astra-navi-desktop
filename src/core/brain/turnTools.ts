@@ -5,13 +5,19 @@ import {
   DEFERRED_TOOL_AUTO_THRESHOLD,
 } from "../deferredToolCatalog.ts";
 import type { ToolLoopGuard } from "../grammarGuard.ts";
+import type { Slot0PrewarmSpec } from "../llamaServerBackend.ts";
 import { createMcpTools } from "../mcpTools.ts";
 import type { ProvenanceClass } from "../memory.ts";
 import { TOOLS } from "../permissions.ts";
 import { hasWorkedOnOwnMachine } from "../savedTasks.ts";
+import { resolveMaxToolSteps } from "../sharedToolLoop.ts";
 import { HINTS } from "../toolRouter.ts";
+import { routeTestTimeCompute } from "../ttcRouter.ts";
 import { offersNoTools } from "./brainHelpers.ts";
-import type { FittingToolsState } from "./brainPromptAssembly.ts";
+import {
+  buildBrainSlot0PrewarmSpecHelper,
+  type FittingToolsState,
+} from "./brainPromptAssembly.ts";
 import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
 import type { QueuedMessage } from "./brainTypes.ts";
 
@@ -34,7 +40,7 @@ export interface TurnToolsRequest {
 
 /**
  * The tools a message of his is answered with, in the order they are sent. Reading ahead of his
- * message (`Brain.buildPrewarmPrefixSpec`) asks here too: the prompt begins with the tools, so
+ * message (`startOfNextMessage`) asks here too: the prompt begins with the tools, so
  * one that differs in a single word would be read again from there.
  */
 export async function toolsForTurn(
@@ -115,4 +121,52 @@ export async function toolsForTurn(
       ? { ...routed, [TOOLS.saveTask]: saveTask }
       : routed;
   return { every, selected };
+}
+
+/**
+ * What his next message goes on from, for the server to read before he has sent it. It changes
+ * nothing of hers: the tools are chosen as for a message that asks for none in particular.
+ */
+export async function startOfNextMessage(brain: BrainTurnRuntime): Promise<Slot0PrewarmSpec | null> {
+  const { engine, config, maxToolSteps } = brain.deps;
+  const locality =
+    engine.effectiveLocality?.(brain.activeTaskId) ?? engine.inferenceLocality?.();
+  if (config.value.handsOff || locality?.leavesMachine) return null;
+  await brain.loadSavedConversationOnce();
+  const open = brain.instructionsDirty ? null : engine.startOfNext?.();
+  if (open) return open;
+  const ahead: FittingToolsState = {
+    offeredFewer: false,
+    pickedOut: [],
+    pickedFor: null,
+    savedTaskPicks: [],
+    router: brain.router,
+  };
+  const { selected } = await toolsForTurn(brain, {
+    host: brain.toolHost(resolveMaxToolSteps(maxToolSteps)),
+    message: { text: "", spoken: false, event: false },
+    taskId: "default",
+    signal: new AbortController().signal,
+    dataKinds: new Set(),
+    provenance: new Set(),
+    clipboardCheck: () => null,
+    ahead,
+  });
+  const thinking = routeTestTimeCompute({
+    text: "",
+    offeredToolNames: ahead.pickedFor ? [] : Object.keys(selected),
+    configuredThinkingTokens: config.value.thinkingTokens,
+  });
+  return buildBrainSlot0PrewarmSpecHelper({
+    handsOff: config.value.handsOff,
+    leavesMachine: locality?.leavesMachine === true,
+    instructions: brain.instructions(locality),
+    tools: selected,
+    history: engine.getHistory(),
+    options: {
+      budgets: { thoughtTokens: thinking.thoughtTokens },
+      ttcTier: thinking.tier,
+      preferredSlotId: thinking.preferredSlotId,
+    },
+  });
 }

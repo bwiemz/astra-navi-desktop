@@ -126,7 +126,6 @@ import {
 } from "./riskRules.ts";
 import { brainLatchState, SavedTaskJournal, type LatchState } from "./savedTaskJournal.ts";
 import { SealedDocument } from "./sealedFile.ts";
-import { resolveMaxToolSteps } from "./sharedToolLoop.ts";
 import type { SnapshotUndoManager } from "./snapshotUndo.ts";
 import type { StillThinking } from "./stillThinking.ts";
 import type { ToolRouter } from "./toolRouter.ts";
@@ -143,11 +142,7 @@ import {
   type TurnBudget,
 } from "./turnBudget.ts";
 import type { TracedCall, TracedCheck } from "./trace.ts";
-import {
-  routeTestTimeCompute,
-  type TtcRouteDecision,
-  type TurnInferenceTelemetry,
-} from "./ttcRouter.ts";
+import type { TtcRouteDecision, TurnInferenceTelemetry } from "./ttcRouter.ts";
 import {
   createConformalCalibrationTurnHook,
   TurnHookPipeline,
@@ -179,7 +174,6 @@ import {
   wordsForRawChecks,
 } from "./brain/brainHelpers.ts";
 import {
-  buildBrainSlot0PrewarmSpecHelper,
   buildStandingPolicyHelper,
   buildTurnNotesHelper,
   makeRoomInHistoryHelper,
@@ -277,7 +271,7 @@ import {
   type TurnTaintProvenance,
   type UntracedRun,
 } from "./brain/brainTypes.ts";
-import { toolsForTurn } from "./brain/turnTools.ts";
+import { startOfNextMessage } from "./brain/turnTools.ts";
 import type { VHarnessTurnHandle } from "./vharnessKernel.ts";
 import {
   buildTurnEvidenceTextHelper,
@@ -1437,52 +1431,9 @@ export class Brain implements BrainTurnRuntime {
     );
   }
 
-  /**
-   * What his next message goes on from, for the server to read before he has sent it. It changes
-   * nothing of hers: the tools are chosen as for a message that asks for none in particular.
-   */
-  async buildPrewarmPrefixSpec(): Promise<Slot0PrewarmSpec | null> {
-    const { engine, config } = this.deps;
-    const locality =
-      engine.effectiveLocality?.(this.activeTaskId) ?? engine.inferenceLocality?.();
-    if (config.value.handsOff || locality?.leavesMachine) return null;
-    await this.loadSavedConversationOnce();
-    const open = this.instructionsDirty ? null : engine.startOfNext?.();
-    if (open) return open;
-    const ahead: FittingToolsState = {
-      offeredFewer: false,
-      pickedOut: [],
-      pickedFor: null,
-      savedTaskPicks: [],
-      router: this.router,
-    };
-    const { selected } = await toolsForTurn(this, {
-      host: this.toolHost(resolveMaxToolSteps(this.deps.maxToolSteps)),
-      message: { text: "", spoken: false, event: false },
-      taskId: "default",
-      signal: new AbortController().signal,
-      dataKinds: new Set<string>(),
-      provenance: new Set<ProvenanceClass>(),
-      clipboardCheck: () => null,
-      ahead,
-    });
-    const thinking = routeTestTimeCompute({
-      text: "",
-      offeredToolNames: ahead.pickedFor ? [] : Object.keys(selected),
-      configuredThinkingTokens: config.value.thinkingTokens,
-    });
-    return buildBrainSlot0PrewarmSpecHelper({
-      handsOff: config.value.handsOff,
-      leavesMachine: locality?.leavesMachine === true,
-      instructions: this.instructions(locality),
-      tools: selected,
-      history: engine.getHistory(),
-      options: {
-        budgets: { thoughtTokens: thinking.thoughtTokens },
-        ttcTier: thinking.tier,
-        preferredSlotId: thinking.preferredSlotId,
-      },
-    });
+  /** See `startOfNextMessage`. */
+  buildPrewarmPrefixSpec(): Promise<Slot0PrewarmSpec | null> {
+    return startOfNextMessage(this);
   }
 
   /** @internal */

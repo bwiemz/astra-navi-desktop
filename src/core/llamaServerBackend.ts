@@ -72,12 +72,9 @@ import {
   verifyManagedLoraFile,
 } from "./llamaServerBackend/capabilitiesAndArgs.ts";
 import { ManagedLlamaChatSession } from "./llamaServerBackend/chatSession.ts";
-import { chatSlotOf, systemTextOf } from "./llamaServerBackend/chatSlot.ts";
-import { promptTokensOf, type PromptTokens } from "./llamaServerBackend/promptTokens.ts";
+import { chatSlotOf } from "./llamaServerBackend/chatSlot.ts";
 import {
-  chatStepSlot,
   executeManagedLlamaChatStep,
-  newStepMetrics,
   postChatCompletionRequest,
   resolveWordLogitBiasRequest,
   type ChatStepHost,
@@ -114,7 +111,7 @@ import {
   executeSlot0PrefixPrewarm,
   SharedBootCoordinator,
   waitForManagedLlamaHealth,
-  stepBeforeHisMessage,
+  readAheadIfIdle,
   type Slot0PrewarmHost,
 } from "./llamaServerBackend/slotPrewarm.ts";
 import { resolveAndVerifyPreSpawnDraft } from "./llamaServerBackend/speculativeAndBatch.ts";
@@ -151,7 +148,6 @@ import {
   type Slot0PrewarmProvider,
   type Slot0PrewarmResult,
   type Slot0PrewarmSpec,
-  type WireMessage,
   type WordLogitBias,
 } from "./llamaServerBackend/types.ts";
 import { redactToken } from "./llamaServerBackend/wireAndThinking.ts";
@@ -305,7 +301,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   readonly locality = "local-loopback" as const;
 
   private readonly opts: ManagedLlamaServerBackendOptions;
-  private readonly fetchImpl: typeof fetch;
+  /** @internal */ readonly fetchImpl: typeof fetch;
   private readonly spawnImpl: ManagedLlamaSpawnFn;
   private readonly portAllocator: () => Promise<number>;
   private readonly now: () => number;
@@ -355,7 +351,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private slot0PrewarmAbort: AbortController | null = null;
   private lastPrewarmedPrefixFingerprint: string | null = null;
   private readonly hostRamKvTierManager: HostRamKvTierManager;
-  private slot0FlushGuard: Slot0ThinkingFlushGuard;
+  /** @internal */ slot0FlushGuard: Slot0ThinkingFlushGuard;
   private specAcceptanceTracker = new SpeculativeAcceptanceTracker({ specType: "none" });
   private runningActiveSpecType = "none";
   private runningActiveDraftModelPath: string | null = null;
@@ -1685,51 +1681,6 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     return executeManagedLlamaChatStep(this.chatStepHost(), conn, input);
   }
 
-  /**
-   * Has the server read ahead what his next message goes on from, by asking for one token.
-   * Never starts the server, runs only while nothing else does, and stops when he writes.
-   */
-  async readAhead(start: Slot0PrewarmSpec, signal?: AbortSignal): Promise<boolean> {
-    const conn = this.conn;
-    if (
-      !conn ||
-      !this.isRunning() ||
-      this.activeTurns > 0 ||
-      this.isEffectiveHandsOff() ||
-      this.opts.gpuBusy?.() === true ||
-      signal?.aborted
-    ) {
-      return false;
-    }
-    this.cancelPendingSlot0Prewarm();
-    const ctrl = new AbortController();
-    this.slot0PrewarmAbort = ctrl;
-    const stop = signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal;
-    try {
-      await this.readStart(conn, start, stop);
-      return true;
-    } catch {
-      // He wrote, or the server went away; his message reads what is left.
-      return false;
-    } finally {
-      if (this.slot0PrewarmAbort === ctrl) this.slot0PrewarmAbort = null;
-    }
-  }
-
-  private async readStart(
-    conn: RunningConnection,
-    start: Slot0PrewarmSpec,
-    signal?: AbortSignal,
-  ): Promise<void> {
-    const step = stepBeforeHisMessage(conn, start, signal);
-    const metrics = newStepMetrics(conn);
-    await this.runChatStep(conn, { ...step, captureStepMetrics: metrics });
-    const { cacheN, promptN } = metrics.timings ?? { cacheN: null, promptN: null };
-    if (cacheN !== null && promptN !== null) {
-      this.promptTokens(conn).note(step.messages, step.tools, cacheN + promptN);
-    }
-  }
-
   /** Executes a stateless Tier-2 (`deep_verify`) candidate verifier pass strictly on `STATELESS_SLOT_ID`. */
   async runStatelessVerifier(input: {
     userPrompt: string;
@@ -1744,33 +1695,6 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   /** `ProviderAdapter.complete()` over the managed loopback `llama-server` (pinned to slot 0). */
   async complete(req: ProviderCompletionRequest): Promise<ProviderResponse> {
     return executeManagedComplete(this.completionsAndSlotsHost(), req);
-  }
-
-  /** The slot for a request that is no part of his conversation; see `chatSlot.ts`. */
-  slotForOther(
-    conn: RunningConnection,
-    messages: readonly WireMessage[],
-    maxTokens: number,
-  ): number {
-    return chatSlotOf(conn).forOther(conn, this.slot0FlushGuard, messages, maxTokens);
-  }
-
-  /** The tools a step that may use none is sent with; `known` are those its session has sent. */
-  toolsUnused(
-    conn: RunningConnection,
-    step: Pick<
-      ManagedLlamaChatStepInput,
-      "model" | "messages" | "options" | "forceDisableThinking"
-    >,
-    known: readonly unknown[],
-  ): readonly unknown[] {
-    const slotId = chatStepSlot(this.slot0FlushGuard, conn, step);
-    return chatSlotOf(conn).toolsUnused(slotId, systemTextOf(step.messages), known);
-  }
-
-  /** What requests to this server come to. */
-  promptTokens(conn: RunningConnection): PromptTokens {
-    return promptTokensOf(conn, this.fetchImpl);
   }
 
   getContextSize(): number {
@@ -1865,36 +1789,41 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       setLastPrewarmedPrefixFingerprint: (fp) => {
         this.lastPrewarmedPrefixFingerprint = fp;
       },
-      readStart: (conn, start, signal) => this.readStart(conn, start, signal),
-      promptTokens: (conn) => this.promptTokens(conn),
+      fetchImpl: this.fetchImpl,
+      runChatStep: (conn, step) => this.runChatStep(conn, step),
       resolveWordLogitBias: (conn, words, signal) =>
         this.resolveWordLogitBias(conn, words, signal),
     };
   }
 
-  private scheduleBackgroundSlot0Prewarm(conn: RunningConnection): void {
-    const provider = this.slot0PrewarmProvider;
-    if (!provider || this.isEffectiveHandsOff() || this.opts.gpuBusy?.() === true || this.activeTurns > 0) {
-      return;
-    }
+  /** Runs one reading ahead, in place of the one before. His message ends it, and so does `signal`. */
+  private async reading<T>(read: (stop: AbortSignal) => Promise<T>, signal?: AbortSignal) {
     this.cancelPendingSlot0Prewarm();
     const ctrl = new AbortController();
     this.slot0PrewarmAbort = ctrl;
-    void Promise.resolve()
-      .then(async () => {
-        if (ctrl.signal.aborted || this.conn !== conn || this.activeTurns > 0) return;
-        const spec = await provider();
-        if (ctrl.signal.aborted || this.conn !== conn || this.activeTurns > 0) return;
-        await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, spec, {
-          signal: ctrl.signal,
-        });
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (this.slot0PrewarmAbort === ctrl) {
-          this.slot0PrewarmAbort = null;
-        }
-      });
+    try {
+      return await read(signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal);
+    } finally {
+      if (this.slot0PrewarmAbort === ctrl) this.slot0PrewarmAbort = null;
+    }
+  }
+
+  private scheduleBackgroundSlot0Prewarm(conn: RunningConnection): void {
+    const provider = this.slot0PrewarmProvider;
+    if (!provider || this.isEffectiveHandsOff() || this.activeTurns > 0) return;
+    void this.reading(async (signal) => {
+      await Promise.resolve();
+      const free = (): boolean => !signal.aborted && this.conn === conn && this.activeTurns === 0;
+      const spec = free() ? await provider() : null;
+      if (free()) await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, spec, { signal });
+    }).catch(() => undefined);
+  }
+
+  /** See `ChatSessionLike.readAhead`. */
+  async readAhead(start: Slot0PrewarmSpec, signal?: AbortSignal): Promise<boolean> {
+    const { conn } = this;
+    if (!conn || this.activeTurns > 0) return false;
+    return this.reading((stop) => readAheadIfIdle(this.slot0PrewarmHost(), conn, start, stop), signal);
   }
 
   /**
@@ -1928,23 +1857,11 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       return { warmed: false, skippedReason: "empty-prompt", elapsedMs: 0 };
     }
     const conn = await this.ensureStarted(options.signal, { forActiveTurn: true });
-    this.cancelPendingSlot0Prewarm();
-    const ctrl = new AbortController();
-    this.slot0PrewarmAbort = ctrl;
-    const combinedSignal = options.signal
-      ? AbortSignal.any([options.signal, ctrl.signal])
-      : ctrl.signal;
-    try {
-      return await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, resolvedSpec, {
-        signal: combinedSignal,
-        force: options.force,
-        warmTokenize: options.warmTokenize,
-      });
-    } finally {
-      if (this.slot0PrewarmAbort === ctrl) {
-        this.slot0PrewarmAbort = null;
-      }
-    }
+    // A server that ran already is about to be used: its idle time begins anew.
+    this.scheduleIdleUnload();
+    const read = (signal: AbortSignal): Promise<Slot0PrewarmResult> =>
+      executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, resolvedSpec, { ...options, signal });
+    return this.reading(read, options.signal);
   }
 
   /**

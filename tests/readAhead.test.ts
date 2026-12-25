@@ -2,23 +2,17 @@
  * Reading a conversation ahead. When it was made smaller between two replies it is written anew
  * from the start, and the server has to read it again: while he is idle, not when he writes.
  */
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
 import { afterEach, describe, expect, it } from "vitest";
-import type { Brain, BrainDeps } from "../src/core/brain.ts";
-import {
-  makeRoomInHistoryHelper,
-} from "../src/core/brain/brainPromptAssembly.ts";
+import { makeRoomInHistoryHelper } from "../src/core/brain/brainPromptAssembly.ts";
 import type {
   ManagedLlamaServerBackend,
   ManagedLlamaSessionPromptOptions,
 } from "../src/core/llamaServerBackend.ts";
 import type { McpHub } from "../src/core/mcpClient.ts";
 import type { ChatSessionLike } from "../src/core/openaiBackend.ts";
+import { brainOnServer, withMoreTools, type BrainOnServer } from "./helpers/brainOnServer.ts";
 import { serveManaged, type SentChat, type ServerStandIn } from "./helpers/managedServerStandIn.ts";
-import { scriptedBrain } from "./helpers/scriptedBrain.ts";
 
 const functions = {
   read_file: {
@@ -146,71 +140,16 @@ const mcpServer = (alwaysOffer: boolean): McpHub =>
     { get: (hub, key: string) => hub[key] ?? (() => undefined) },
   ) as unknown as McpHub;
 
-/** Her whole brain on the managed server, whose requests are kept in `sent`. */
-async function onServer(
-  options: {
-    modelId?: string;
-    saved?: ChatHistoryItem[];
-    deps?: Partial<BrainDeps>;
-    cacheRamMb?: number;
-    config?: Parameters<Awaited<ReturnType<typeof scriptedBrain>>["config"]["update"]>[0];
-  } = {},
-): Promise<ServerStandIn & { brain: Brain; say: (words: string) => Promise<void> }> {
-  const { modelId = "Qwen3.5-9B-Q4_K_M", saved = [] } = options;
-  let brain: Brain | null = null;
-  const server = await serve({
-    modelId,
-    cacheRamMb: options.cacheRamMb,
-    server: { slot0PrewarmProvider: async () => (await brain?.buildPrewarmPrefixSpec()) ?? null },
-  });
-  let session: ChatSessionLike | null = null;
-  let instructions = "";
-  let kept = saved;
-  const dir = await mkdtemp(join(tmpdir(), "astra-read-ahead-"));
-  const { config, ...rig } = await scriptedBrain(dir, {
-    locality: {
-      provider: "local-llama",
-      scope: "local-loopback",
-      host: "127.0.0.1",
-      leavesMachine: false,
-      label: "Here",
-    },
-    engine: {
-      session: async (system: string) => {
-        if (session) return session;
-        instructions = system;
-        session = server.backend.createSession({ taskId: "chat", modelId, systemPrompt: system });
-        session.setChatHistory([{ type: "system", text: system }, ...kept]);
-        return session;
-      },
-      getHistory: () =>
-        session?.getChatHistory().filter((item) => item.type !== "system") ?? kept,
-      setHistory: (items: ChatHistoryItem[]) => {
-        // Nothing is saved on disk here; what the test says was saved stays.
-        if (session) session.setChatHistory([{ type: "system", text: instructions }, ...items]);
-        else if (items.length > 0) kept = items;
-      },
-      startOfNext: () => session?.startOfNext?.() ?? null,
-    },
-    deps: options.deps,
-  });
-  if (options.config) await config.update(options.config);
-  brain = rig.brain;
-  const { brain: made } = rig;
-  cleanups.push(async () => {
-    await made.dispose();
-    await config.whenSaved();
-    await rm(dir, { recursive: true, force: true });
-  });
-  return {
-    ...server,
-    brain: made,
-    say: async (words) => {
-      made.send(words);
-      await made.whenIdle();
-    },
-  };
+async function onServer(options?: Parameters<typeof brainOnServer>[0]): Promise<BrainOnServer> {
+  const here = await brainOnServer(options);
+  cleanups.push(here.close);
+  return here;
 }
+
+const manyTools = {
+  config: { deferredToolCatalog: "on" as const },
+  deps: { lab: { tools: withMoreTools(40) } },
+};
 
 const saved: ChatHistoryItem[] = [
   { type: "user", text: "Good evening." },
@@ -224,7 +163,7 @@ describe("reading the start of a message that is about to come", () => {
     ["one that only some tools are offered to", { config: { fittingTools: true } }],
     ["one with a server of his connected", { deps: { mcp: mcpServer(false) } }],
     ["one that always gets a tool of his server", { deps: { mcp: mcpServer(true) } }],
-    ["one with many tools held back", { config: { deferredToolCatalog: "on" } }],
+    ["one with many tools held back", manyTools],
     ["one to a model that thinks in the other slot", { modelId: "Qwen4-35B-A3B-IQ4_XS" }],
   ])("reads all of it but his words: %s", async (_, options) => {
     const { backend, sent, say } = await onServer(options);
@@ -234,6 +173,8 @@ describe("reading the start of a message that is about to come", () => {
     await say("How was your day?");
     expect(sent[1]?.messages.at(-1)?.content).toContain("How was your day?");
     expect(sent[1]?.tools?.length).toBeGreaterThan(5);
+    const held = sent[1]?.tools?.some((tool) => tool.function.name === "tool_search");
+    expect(held).toBe(options === manyTools);
     expect(sent[0] && start(sent[0])).toEqual(sent[1] && start(sent[1]));
   });
 

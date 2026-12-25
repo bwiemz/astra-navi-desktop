@@ -3,7 +3,8 @@ import { performance } from "node:perf_hooks";
 import { splitStaticSystemPrefix } from "../contextFolding.ts";
 import { buildOpenAiToolNameMap } from "../openaiBackend.ts";
 import { chatSlotOf } from "./chatSlot.ts";
-import type { PromptTokens } from "./promptTokens.ts";
+import { newStepMetrics } from "./chatStep.ts";
+import { promptTokensOf } from "./promptTokens.ts";
 import {
   DEFAULT_ACTIVE_TURN_DRAIN_MS,
   DEFAULT_MID_CHAT_YIELD_GRACE_MS,
@@ -26,8 +27,8 @@ export interface Slot0PrewarmHost {
   getActiveTurns(): number;
   getLastPrewarmedPrefixFingerprint(): string | null;
   setLastPrewarmedPrefixFingerprint(fingerprint: string | null): void;
-  readStart(conn: RunningConnection, start: Slot0PrewarmSpec, signal?: AbortSignal): Promise<void>;
-  promptTokens(conn: RunningConnection): PromptTokens;
+  readonly fetchImpl: typeof fetch;
+  runChatStep(conn: RunningConnection, step: ManagedLlamaChatStepInput): Promise<unknown>;
   resolveWordLogitBias(
     conn: RunningConnection,
     words: readonly WordLogitBias[],
@@ -67,7 +68,7 @@ function staticSystemOf(systemPrompt: string): string {
  * no tool can be called. What he writes takes the place of the last message; all before it is
  * what the server will find read.
  */
-export function stepBeforeHisMessage(
+function stepBeforeHisMessage(
   conn: RunningConnection,
   start: Slot0PrewarmSpec,
   signal?: AbortSignal,
@@ -86,6 +87,38 @@ export function stepBeforeHisMessage(
     nameMap: buildOpenAiToolNameMap([]),
     beforeFirstMessage: history.length === 0,
   };
+}
+
+async function readStart(
+  host: Slot0PrewarmHost,
+  conn: RunningConnection,
+  start: Slot0PrewarmSpec,
+  signal?: AbortSignal,
+): Promise<void> {
+  const step = stepBeforeHisMessage(conn, start, signal);
+  const metrics = newStepMetrics(conn);
+  await host.runChatStep(conn, { ...step, captureStepMetrics: metrics });
+  const { cacheN, promptN } = metrics.timings ?? { cacheN: null, promptN: null };
+  if (cacheN !== null && promptN !== null) {
+    promptTokensOf(conn, host.fetchImpl).note(step.messages, step.tools, cacheN + promptN);
+  }
+}
+
+/**
+ * Has the server read ahead what his next message goes on from. Never in hands-off, beside a
+ * game or during a turn; false when it was not done, or when he wrote before the end.
+ */
+export async function readAheadIfIdle(
+  host: Slot0PrewarmHost,
+  conn: RunningConnection,
+  start: Slot0PrewarmSpec,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (signal.aborted || host.isEffectiveHandsOff() || host.isGpuBusy()) return false;
+  return readStart(host, conn, start, signal).then(
+    () => true,
+    () => false,
+  );
 }
 
 /**
@@ -152,7 +185,8 @@ export async function executeSlot0PrefixPrewarm(
 
   // A conversation that will be made to fit is sent in another form, which only his message shows.
   const whole = stepBeforeHisMessage(conn, spec).messages;
-  const fits = host.promptTokens(conn).count(whole, tools) <= conn.contextSize * FITS_UNCUT;
+  const counted = promptTokensOf(conn, host.fetchImpl).count(whole, tools);
+  const fits = counted <= conn.contextSize * FITS_UNCUT;
   const start = fits ? spec : { ...spec, history: [] };
 
   let tokenizeWarmed = false;
@@ -167,7 +201,7 @@ export async function executeSlot0PrefixPrewarm(
       : Promise.resolve();
 
   try {
-    await Promise.all([host.readStart(conn, start, options.signal), tokenizeTask]);
+    await Promise.all([readStart(host, conn, start, options.signal), tokenizeTask]);
     if (options.signal?.aborted || host.isEffectiveHandsOff()) {
       return { warmed: false, skippedReason: "aborted", elapsedMs: elapsed() };
     }

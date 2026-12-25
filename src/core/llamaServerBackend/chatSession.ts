@@ -33,12 +33,14 @@ import {
   runSharedToolLoop,
   type SharedModelStepResult,
 } from "../sharedToolLoop.ts";
+import type { Slot0ThinkingFlushGuard } from "../ttcRouter.ts";
 import {
   prepareMultimodalUserContent,
   scrubMultimodalAudioParts,
 } from "./omniAudio.ts";
-import { newStepMetrics } from "./chatStep.ts";
-import { PromptTokens } from "./promptTokens.ts";
+import { chatSlotOf, systemTextOf } from "./chatSlot.ts";
+import { chatStepSlot, newStepMetrics } from "./chatStep.ts";
+import { PromptTokens, promptTokensOf } from "./promptTokens.ts";
 import {
   CHAT_SLOT_ID,
   LOOPBACK_LLAMA_HOST,
@@ -83,25 +85,11 @@ export interface ManagedLlamaChatSessionHost {
   endActiveTurn(kind?: "chat" | "stateless"): void;
   runInActiveTurn?<T>(kind: "chat" | "stateless", fn: () => Promise<T>): Promise<T>;
   getContextSize?(): number;
-  /** The slot for a request that is no part of the conversation; see `chatSlot.ts`. */
-  slotForOther?(
-    conn: RunningConnection,
-    messages: readonly WireMessage[],
-    maxTokens: number,
-  ): number;
   /** Has the server read a request ahead, if nothing else runs. */
   readAhead?(start: Slot0PrewarmSpec, signal?: AbortSignal): Promise<boolean>;
-  /** What requests to this server come to. */
-  promptTokens?(conn: RunningConnection): PromptTokens;
-  /** The tools a step that may use none is sent with; see `ChatSlot.toolsUnused`. */
-  toolsUnused?(
-    conn: RunningConnection,
-    step: Pick<
-      ManagedLlamaChatStepInput,
-      "model" | "messages" | "options" | "forceDisableThinking"
-    >,
-    known: readonly unknown[],
-  ): readonly unknown[];
+  /** Of a real server; without them a request goes to the slots it always went to. */
+  readonly slot0FlushGuard?: Slot0ThinkingFlushGuard;
+  readonly fetchImpl?: typeof fetch;
 }
 
 /** How much of the context a request and the reply may take together while it is estimated. */
@@ -221,7 +209,8 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
 
   async prompt(text: string, options: ManagedLlamaSessionPromptOptions = {}): Promise<string> {
     const conn = await this.backend.ensureStarted(options.signal, { forActiveTurn: true });
-    const promptTokens = this.backend.promptTokens?.(conn) ?? this.promptTokens;
+    const { fetchImpl, slot0FlushGuard } = this.backend;
+    const promptTokens = fetchImpl ? promptTokensOf(conn, fetchImpl) : this.promptTokens;
     this.promptTokens = promptTokens;
     const userItem: ChatHistoryItem = { type: "user", text };
     const nameMap = toolNamesOf(Object.keys(options.functions ?? {}), this.history);
@@ -541,17 +530,16 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
             // A step that may use no tool (she tells an event, or sums up) goes on from the same
             // conversation, so it is sent with the same tools, and none may be called.
             const sentTools =
-              !req.allowTools && stepOptions.preserveToolsOnWrapUp === true
-                ? (this.backend.toolsUnused?.(
-                    conn,
-                    {
+              slot0FlushGuard && !req.allowTools && stepOptions.preserveToolsOnWrapUp === true
+                ? chatSlotOf(conn).toolsUnused(
+                    chatStepSlot(slot0FlushGuard, conn, {
                       model: this.modelId || conn.modelId,
-                      messages: stabilized.messages,
                       options: stepOptions,
                       forceDisableThinking: forceDisableThinkingForStep,
-                    },
+                    }),
+                    systemTextOf(stabilized.messages),
                     stabilized.tools,
-                  ) ?? stabilized.tools)
+                  )
                 : stabilized.tools;
             const fitted = await buildFittedStep(stabilized.messages, sentTools, shrinkRatio);
             const effectiveMaxTokens =
@@ -871,9 +859,12 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
       }
     }
 
-    const statelessSlot =
-      this.backend.slotForOther?.(conn, messages, 1024) ??
-      (conn.parallelSlots >= 2 ? STATELESS_SLOT_ID : CHAT_SLOT_ID);
+    const { slot0FlushGuard } = this.backend;
+    const statelessSlot = slot0FlushGuard
+      ? chatSlotOf(conn).forOther(conn, slot0FlushGuard, messages, 1024)
+      : conn.parallelSlots >= 2
+        ? STATELESS_SLOT_ID
+        : CHAT_SLOT_ID;
     const runDecide = async (): Promise<{ claimed: { value: number } }> => {
       const res = await this.backend.postChatCompletion(
         conn,
