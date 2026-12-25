@@ -213,6 +213,22 @@ describe("a turn that was cut off and is gone on with", () => {
     expect(asked).toEqual([]);
   });
 
+  it("reads a skill again, whose text is only then known to be from outside", async () => {
+    const ledger = new ClusterTurnLedger();
+    let read = 0;
+    const guarded = ledger.guard({
+      [TOOLS.activateSkill]: { handler: () => Promise.resolve(`read ${(read += 1)}`) },
+    } as unknown as ChatSessionModelFunctions);
+    const activate = (): Promise<unknown> =>
+      Promise.resolve(
+        guarded[TOOLS.activateSkill]?.handler({ action: "activate", name: "notes" } as never),
+      );
+    expect(await activate()).toBe("read 1");
+    ledger.interrupted();
+    expect(await activate()).toBe("read 2");
+    expect(ledger.handOverNote()).toBeNull();
+  });
+
   it("holds a tool call for what a script too long to be read may have done", async () => {
     const { ledger, asked, call } = desk({}, () => false);
     const long = Array.from({ length: 1_000 }, (_, at) => `echo ${at} >> log.txt`).join("\n");

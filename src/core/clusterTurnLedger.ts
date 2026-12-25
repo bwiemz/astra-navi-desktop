@@ -102,6 +102,9 @@ function toolCallKind({ toolName, args }: Call): CommandKind {
         : "again";
     case TOOLS_DEF.windows:
       return action === "close" ? "change" : "again";
+    case TOOLS_DEF.activateSkill:
+      // It reads text from outside, which the tool itself has to mark as that each time.
+      return "look";
     default:
       return "change";
   }
