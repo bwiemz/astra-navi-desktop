@@ -42,19 +42,31 @@ type Unnumbered<T> = T extends unknown ? Omit<T, "id"> : never;
 const MAX_DEATHS_IN_A_ROW = 4;
 const REST_AFTER_DEATHS_MS = 60_000;
 
-/** The voice process ended by itself. `started` is false when it never came up at all. */
+/**
+ * How long the process may take before it counts as stuck: for a clause so long, and so much more
+ * for each letter of it. A slow computer with a busy processor needs a small part of that. It is
+ * counted from when the clause's turn has come.
+ */
+const CLAUSE_PATIENCE_MS = 30_000;
+const LETTER_PATIENCE_MS = 1_000;
+/** The same for starting the process, and for loading the model from a slow disk. */
+const START_PATIENCE_MS = 120_000;
+
+/** The voice process ended without being asked to. `started` is false when it never came up. */
 class VoiceProcessEnded extends Error {
   readonly started: boolean;
 
-  constructor(how: string, started: boolean) {
-    super(
-      started
-        ? `The process that makes her voice ended by itself (${how}).`
-        : `The process that makes her voice could not be started (${how}).`,
-    );
+  constructor(message: string, started: boolean) {
+    super(message);
     this.name = "VoiceProcessEnded";
     this.started = started;
   }
+}
+
+interface Waiter {
+  resolve(sound: VoiceSound | undefined): void;
+  reject(error: Error): void;
+  patienceMs: number;
 }
 
 /**
@@ -84,20 +96,24 @@ export function voiceProcessEnv(
 
 /**
  * One voice process and the model in it. It starts again by itself when it is needed and has
- * ended: a clause it ended on is asked for once more, and only then given up on.
+ * ended: a request it ended on, or before, is made once more, and only then given up on. One that
+ * no longer answers is ended, and counts as that.
  */
 export class KokoroProcess implements KokoroLikeEngine {
   private readonly load: Omit<KokoroLoad, "mayDownload">;
   private readonly hostPath: string;
   private readonly now: () => number;
+  private readonly patienceMs: number | null;
   private child: ChildProcess | null = null;
+  /** Whether the process of the moment has said that it is there. */
+  private started = false;
   /** Settles once the process of the moment has the model; null while there is none. */
   private running: Promise<void> | null = null;
   private loaded = false;
-  private readonly waiting = new Map<
-    number,
-    { resolve(sound: VoiceSound | undefined): void; reject(error: Error): void }
-  >();
+  /** What was asked and not yet answered, in the order in which the process works it off. */
+  private readonly waiting = new Map<number, Waiter>();
+  /** Runs out when the first of `waiting` has taken too long. */
+  private patience: NodeJS.Timeout | null = null;
   private lastId = 0;
   private deaths = 0;
   private lastDeathAt = 0;
@@ -105,11 +121,17 @@ export class KokoroProcess implements KokoroLikeEngine {
 
   constructor(
     load: Omit<KokoroLoad, "mayDownload">,
-    options: { hostPath?: string; now?: () => number } = {},
+    options: {
+      hostPath?: string;
+      now?: () => number;
+      /** In place of what each request may take (tests). */
+      patienceMs?: number;
+    } = {},
   ) {
     this.load = load;
     this.hostPath = options.hostPath ?? kokoroHostPath();
     this.now = options.now ?? Date.now;
+    this.patienceMs = options.patienceMs ?? null;
   }
 
   /** The id of the process of the moment, or null while there is none. */
@@ -130,7 +152,8 @@ export class KokoroProcess implements KokoroLikeEngine {
     return this.retried(async () => {
       await this.up();
       const { voice, speed } = options;
-      const sound = await this.ask({ kind: "say", text, voice, speed });
+      const patienceMs = CLAUSE_PATIENCE_MS + text.length * LETTER_PATIENCE_MS;
+      const sound = await this.ask({ kind: "say", text, voice, speed }, patienceMs);
       this.deaths = 0;
       if (!sound) throw new Error("The process that makes her voice sent no sound.");
       return sound;
@@ -149,7 +172,7 @@ export class KokoroProcess implements KokoroLikeEngine {
     try {
       return await work();
     } catch (error) {
-      if (this.disposed || !(error instanceof VoiceProcessEnded) || !error.started) throw error;
+      if (this.disposed || !(error instanceof VoiceProcessEnded)) throw error;
       return work();
     }
   }
@@ -186,27 +209,33 @@ export class KokoroProcess implements KokoroLikeEngine {
         windowsHide: true,
       });
     } catch (error) {
-      throw new VoiceProcessEnded(error instanceof Error ? error.message : String(error), false);
+      throw notStarted(error instanceof Error ? error.message : String(error));
     }
     this.child = child;
-    let started = false;
+    this.started = false;
     const ended = (how: string): void => {
-      if (this.child !== child) return;
-      this.deaths += 1;
-      this.lastDeathAt = this.now();
-      this.forget(new VoiceProcessEnded(how, started));
+      this.lose(
+        child,
+        this.started
+          ? new VoiceProcessEnded(
+              `The process that makes her voice ended by itself (${how}).`,
+              true,
+            )
+          : notStarted(how),
+      );
     };
     child.once("exit", (code, signal) => ended(signal ?? `exit code ${String(code)}`));
     child.once("error", (error) => ended(error.message));
     // Cut off from here it is of no use, and it says why it ended by its exit.
     child.once("disconnect", () => child.kill("SIGKILL"));
-    child.on("message", (message) => this.take(message as VoiceAnswer));
-    await new Promise<void>((resolve, reject) => {
-      this.waiting.set(0, { resolve: () => resolve(), reject });
+    child.on("message", (message) => {
+      // One that was given up on may still say something: that is no answer of the next one.
+      if (this.child === child) this.take(message as VoiceAnswer, child);
     });
-    started = true;
+    await this.answerTo(0, child, START_PATIENCE_MS);
+    this.started = true;
     try {
-      await this.ask({ kind: "load", load: this.load });
+      await this.ask({ kind: "load", load: this.load }, START_PATIENCE_MS);
       this.loaded = true;
     } catch (error) {
       // Refused, not dead: the next request starts afresh.
@@ -218,24 +247,68 @@ export class KokoroProcess implements KokoroLikeEngine {
     }
   }
 
-  private ask(request: Unnumbered<VoiceRequest>): Promise<VoiceSound | undefined> {
+  private ask(
+    request: Unnumbered<VoiceRequest>,
+    patienceMs: number,
+  ): Promise<VoiceSound | undefined> {
     const child = this.child;
-    if (!child) return Promise.reject(new VoiceProcessEnded("gone", true));
+    if (!child) {
+      const gone = "The process that makes her voice ended by itself before it was asked.";
+      return Promise.reject(new VoiceProcessEnded(gone, true));
+    }
     this.lastId += 1;
     const id = this.lastId;
+    const answered = this.answerTo(id, child, patienceMs);
+    // A message that cannot be sent has lost its process: its exit answers this request.
+    child.send({ id, ...request } satisfies VoiceRequest, () => undefined);
+    return answered;
+  }
+
+  private answerTo(
+    id: number,
+    child: ChildProcess,
+    patienceMs: number,
+  ): Promise<VoiceSound | undefined> {
     return new Promise((resolve, reject) => {
-      this.waiting.set(id, { resolve, reject });
+      this.waiting.set(id, { resolve, reject, patienceMs: this.patienceMs ?? patienceMs });
+      // Behind others its time has not begun, and asking again and again must not lengthen theirs.
+      if (this.waiting.size === 1) this.watch(child);
       this.holdOpen(child);
-      // A message that cannot be sent has lost its process: its exit answers this request.
-      child.send({ id, ...request } satisfies VoiceRequest, () => undefined);
     });
   }
 
-  private take(answer: VoiceAnswer): void {
+  /** Ends a process that takes too long over the first of what it was asked. */
+  private watch(child: ChildProcess): void {
+    if (this.patience) clearTimeout(this.patience);
+    this.patience = null;
+    const [first] = this.waiting.values();
+    if (!first) return;
+    this.patience = setTimeout(() => {
+      this.lose(
+        child,
+        new VoiceProcessEnded(
+          "The process that makes her voice stopped answering, so it was ended.",
+          this.started,
+        ),
+      );
+      child.kill("SIGKILL");
+    }, first.patienceMs);
+  }
+
+  /** `child` is gone, and not because it was put away. */
+  private lose(child: ChildProcess, error: VoiceProcessEnded): void {
+    if (this.child !== child) return;
+    this.deaths += 1;
+    this.lastDeathAt = this.now();
+    this.forget(error);
+  }
+
+  private take(answer: VoiceAnswer, child: ChildProcess): void {
     const waiter = this.waiting.get(answer.id);
     if (!waiter) return;
     this.waiting.delete(answer.id);
-    if (this.child) this.holdOpen(this.child);
+    this.watch(child);
+    this.holdOpen(child);
     if (answer.ok) {
       waiter.resolve(answer.sound);
       return;
@@ -257,6 +330,8 @@ export class KokoroProcess implements KokoroLikeEngine {
   }
 
   private forget(reason: Error): void {
+    if (this.patience) clearTimeout(this.patience);
+    this.patience = null;
     this.child = null;
     this.running = null;
     this.loaded = false;
@@ -264,6 +339,13 @@ export class KokoroProcess implements KokoroLikeEngine {
     this.waiting.clear();
     for (const waiter of waiters) waiter.reject(reason);
   }
+}
+
+function notStarted(how: string): VoiceProcessEnded {
+  return new VoiceProcessEnded(
+    `The process that makes her voice could not be started (${how}).`,
+    false,
+  );
 }
 
 /** Ends a voice process that is no longer wanted; settles once it is gone. */
@@ -276,6 +358,25 @@ function end(child: ChildProcess): Promise<void> {
     child.once("exit", () => done());
     child.kill("SIGKILL");
   });
+}
+
+/**
+ * The model in this process does one thing after the other, as a process of its own does, and is
+ * not taken from under a clause it is making: putting it away waits for that clause.
+ */
+function finishingFirst(engine: KokoroLikeEngine): KokoroLikeEngine {
+  let making: Promise<unknown> = Promise.resolve();
+  return {
+    generate: (text, options) => {
+      const sound = making.then(() => engine.generate(text, options));
+      making = sound.catch(() => undefined);
+      return sound;
+    },
+    dispose: async () => {
+      await making;
+      await disposeKokoro(engine);
+    },
+  };
 }
 
 /**
@@ -300,10 +401,11 @@ async function startKokoro(
   } catch (error) {
     if (error instanceof VoiceProcessEnded) {
       if (error.started) throw error;
-      // No second process on this computer (forbidden, or its file is missing): she still
-      // speaks, at the cost of everything else here waiting for each clause.
+      // Twice nothing came up. There is no second process on this computer (forbidden, or its
+      // file is missing): she still speaks, at the cost of everything else here waiting for
+      // each clause.
       console.warn(`[voice] ${error.message} Her voice runs inside the app instead.`);
-      return loadKokoroHere(load);
+      return finishingFirst(await loadKokoroHere(load));
     }
     if (!mayDownload) throw error;
     // A file here may be damaged. With the user's yes it is replaced by the pinned one; when
