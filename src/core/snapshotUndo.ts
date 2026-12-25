@@ -1517,7 +1517,7 @@ export class SnapshotUndoManager {
               // Its own marks, set on the open copy, which is flushed; then put in place by a
               // rename tried again while Windows refuses it because something has the file open.
               const { mode, owner } = op.rights ?? copy;
-              if (!(await setMarks(tmp, { mode, owner, mtimeMs: copy.mtimeMs }, true))) {
+              if (!(await setMarks(tmp, { mode, owner, mtimeMs: copy.mtimeMs }, true, this.platform))) {
                 skippedPaths.push({ path, reason: OTHER_OWNER, why: "owner" });
               }
             });
@@ -1530,7 +1530,7 @@ export class SnapshotUndoManager {
             restoredPaths.push(path);
             break;
           case "restore-marks":
-            if (!(await setMarks(path, op, false))) {
+            if (!(await setMarks(path, op, false, this.platform))) {
               skippedPaths.push({ path, reason: OTHER_OWNER, why: "owner" });
             } else if (!op.folder || !restoredPaths.some((other) => isBelow(path, other))) {
               restoredPaths.push(path);
@@ -1547,7 +1547,9 @@ export class SnapshotUndoManager {
       }
     }
     // Where one of them stays, it is as closed as it was.
-    for (const [folder, mode] of closed) await setMarks(folder, { mode }, false).catch(() => false);
+    for (const [folder, mode] of closed) {
+      await setMarks(folder, { mode }, false, this.platform).catch(() => false);
+    }
     // The folders that were made on the way to what she made new, once nothing is in them.
     const newFolders = (record.newFolders ?? []).map((folder, index) => ({
       folder,
@@ -1704,6 +1706,8 @@ export class SnapshotUndoManager {
    * Returns the new ones with the mode they had, the innermost first.
    */
   private async openHerFolders(ops: readonly PlannedUndoOp[]): Promise<[string, number][]> {
+    // There no mode closes a folder to anyone.
+    if (this.platform === "win32") return [];
     const isNew = new Map<string, boolean>();
     for (const op of ops) {
       if (op.kind === "remove-dir") {
@@ -1719,8 +1723,9 @@ export class SnapshotUndoManager {
       const { stat } = await lstatSafe(folder);
       if (!stat?.isDirectory() || opensFolder(stat.mode)) continue;
       const mode = modeOf(stat);
-      // Where it can't be (Windows has no such modes), what is then done in it says why it failed.
-      const open = await setMarks(folder, { mode: mode | 0o700 }, false).catch(() => false);
+      // Where it can't be, what is then done in it says why it failed.
+      const marks = { mode: mode | 0o700 };
+      const open = await setMarks(folder, marks, false, this.platform).catch(() => false);
       if (open && isNew.get(folder) === true) closed.unshift([folder, mode]);
     }
     return closed;

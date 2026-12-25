@@ -51,6 +51,7 @@ import { isXrSafeAmbientAllowlistedCommand } from "../src/core/xrAmbientGestureB
 import { AstraDaemon } from "../src/daemon/runtime.ts";
 import { createApprovalPreviewController } from "../src/main/approvalPreviewIpc.ts";
 import { testLimit } from "./helpers/testLimit.ts";
+import { undoTold } from "./helpers/undoTold.ts";
 
 const ROOT = join(import.meta.dirname, "..");
 const tempDirs: string[] = [];
@@ -287,7 +288,7 @@ describe("Wave A #4: snapshotUndo preserves empty dirs & fails ok:false on omitt
     expect(cleanRec.partial).toBeUndefined();
     await rm(cleanProj, { recursive: true, force: true });
     const cleanUndone = await mgr.undo(cleanRec.snapshotId);
-    expect(cleanUndone.ok).toBe(true);
+    expect(cleanUndone.ok, undoTold(cleanUndone)).toBe(true);
     expect(existsSync(join(cleanProj, "empty_only"))).toBe(true);
     expect(readFileSync(join(cleanProj, "readme.txt"), "utf8")).toBe("ok");
   });

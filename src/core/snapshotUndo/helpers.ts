@@ -8,8 +8,10 @@ import {
   type Stats,
 } from "node:fs";
 import {
+  chmod,
   copyFile,
   lstat,
+  lutimes,
   mkdir,
   open,
   readdir,
@@ -378,29 +380,50 @@ export function sameMarks(info: Stats, { mode, owner }: FileMarks): boolean {
   );
 }
 
+/** What the disk keeps of a mode: Windows only knows whether a thing may be written. */
+export const keptOf = (mode: number, platform: NodeJS.Platform): number =>
+  platform === "win32" ? mode & 0o200 : mode & 0o7777;
+
 /**
  * Gives what stands at `path` the marks it had, through a handle opened without following a
  * link at its name: set by name, they would go to what a link leads to. A copy an undo has
  * just written (`written`) is flushed to the disk as well. False when it could not be given
  * back to the one it belonged to; it then never gets the mode bits that act as its owner.
  */
-export async function setMarks(path: string, marks: FileMarks, written: boolean): Promise<boolean> {
+export async function setMarks(
+  path: string,
+  marks: FileMarks,
+  written: boolean,
+  platform: NodeJS.Platform = process.platform,
+): Promise<boolean> {
   const { mode, owner, mtimeMs } = marks;
+  if (platform === "win32" && !written) {
+    const now = await lstat(path);
+    if (now.isDirectory()) {
+      await setFolderMarksOnWindows(path, marks, now);
+      return true;
+    }
+  }
   // Windows sets a date only on a file that is open for writing.
-  const writes = written || (mtimeMs !== undefined && process.platform === "win32");
+  const writes = written || (mtimeMs !== undefined && platform === "win32");
   const handle = await openNoFollow(path, writes ? fsConstants.O_WRONLY : fsConstants.O_RDONLY);
   try {
     const info = await handle.stat();
     let given = true;
-    if (owner !== undefined && (info.uid !== owner[0] || info.gid !== owner[1])) {
+    const moves = owner !== undefined && (info.uid !== owner[0] || info.gid !== owner[1]);
+    if (moves) {
       given = await handle.chown(owner[0], owner[1]).then(
         () => true,
         () => false,
       );
     }
     if (mode !== null) {
-      const setting = handle.chmod(given ? mode : mode & 0o777);
-      await (written ? setting.catch(() => undefined) : setting);
+      const wanted = given ? mode : mode & 0o777;
+      // A change of the owner may have taken bits of it away.
+      if (moves || keptOf(info.mode, platform) !== keptOf(wanted, platform)) {
+        const setting = handle.chmod(wanted);
+        await (written ? setting.catch(() => undefined) : setting);
+      }
     }
     if (mtimeMs !== undefined) {
       const setting = handle.utimes(new Date(), mtimeMs / 1000);
@@ -411,6 +434,22 @@ export async function setMarks(path: string, marks: FileMarks, written: boolean)
   } finally {
     await handle.close();
   }
+}
+
+/**
+ * A folder's marks on Windows. There a handle to a folder takes neither a mode nor a date
+ * (EPERM: it is opened again for that, and a folder only opens by a flag that is not given
+ * then), so they are set by its name, once it is seen to be a folder and no link; a date never
+ * through a link. Of its mode only the read-only sign is kept, and Windows itself sets that on
+ * a folder with a picture of its own: it is left alone where it already is as it was.
+ */
+async function setFolderMarksOnWindows(
+  path: string,
+  { mode, mtimeMs }: FileMarks,
+  now: Stats,
+): Promise<void> {
+  if (mode !== null && keptOf(now.mode, "win32") !== keptOf(mode, "win32")) await chmod(path, mode);
+  if (mtimeMs !== undefined) await lutimes(path, new Date(), mtimeMs / 1000);
 }
 
 function policyContext(deps: TargetPolicyDeps, workspace?: string): PolicyContext {

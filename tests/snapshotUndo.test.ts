@@ -14,6 +14,7 @@ import { canonical } from "../src/core/riskRules.ts";
 import { isReadOnlyCommand } from "../src/core/shell.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { HerStore } from "../src/core/store.ts";
+import { undoTold } from "./helpers/undoTold.ts";
 
 const execFileAsync = promisify(execFile);
 const extraCleanupDirs: string[] = [];
@@ -127,7 +128,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
     // Undo creation removes newly created file
     const undoCreate = await manager.undo(snapCreateId);
-    expect(undoCreate.ok).toBe(true);
+    expect(undoCreate.ok, undoTold(undoCreate)).toBe(true);
     const canonNewFile = await canonical(newFile);
     expect(
       undoCreate.removedPaths.includes(newFile) || undoCreate.removedPaths.includes(canonNewFile),
@@ -136,7 +137,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
     // Undo overwrite restores original bytes and mode
     const undoOverwrite = await manager.undo(snapOverwriteId);
-    expect(undoOverwrite.ok).toBe(true);
+    expect(undoOverwrite.ok, undoTold(undoOverwrite)).toBe(true);
     const canonExistingFile = await canonical(existingFile);
     expect(
       undoOverwrite.restoredPaths.includes(existingFile) ||
@@ -216,7 +217,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     expect(snapId).toBeTruthy();
 
     const undoRes = await manager.undo(snapId);
-    expect(undoRes.ok).toBe(true);
+    expect(undoRes.ok, undoTold(undoRes)).toBe(true);
     expect(await readFile(fileA, "utf8")).toBe("alpha");
     expect(await readFile(fileB, "utf8")).toBe("beta");
     expect(existsSync(join(workspace, "c.txt"))).toBe(false);
@@ -259,7 +260,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await writeFile(target, "corrupted", "utf8");
     await manager.recordPostChange(record.snapshotId);
     const undone = await manager.undo(record.snapshotId);
-    expect(undone.ok).toBe(true);
+    expect(undone.ok, undoTold(undone)).toBe(true);
     expect(await readFile(target, "utf8")).toBe("Btrfs CoW reflink payload ".repeat(128));
   });
 
@@ -448,7 +449,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await mgr.recordPostChange(dirReplaceSnap.snapshotId);
 
     const replaceUndo = await mgr.undo(dirReplaceSnap.snapshotId);
-    expect(replaceUndo.ok).toBe(true);
+    expect(replaceUndo.ok, undoTold(replaceUndo)).toBe(true);
     expect(await readFile(collideInDir, "utf8")).toBe("original-in-dir");
     expect(await readFile(directCollide, "utf8")).toBe("original-direct");
 
@@ -524,7 +525,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     const latestSnapId = actionLog.recent(1)[0]?.snapshotId ?? "";
     expect(latestSnapId).toMatch(/^snap-/);
     const redirUndo = await redirMgr.undo(latestSnapId);
-    expect(redirUndo.ok).toBe(true);
+    expect(redirUndo.ok, undoTold(redirUndo)).toBe(true);
     expect(existsSync(outsideVictim)).toBe(false);
     expect(await readFile(insideTarget, "utf8")).toBe("before-local");
     expect(actionLog.verifyChain().ok).toBe(true);
@@ -738,7 +739,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     // Reverting via preUndoSnapshotId restores the pre-undo state of essay.md!
     const preUndoSnapId = dirUndo.preUndoSnapshotId ?? "";
     const revertUndo = await manager.undo(preUndoSnapId);
-    expect(revertUndo.ok).toBe(true);
+    expect(revertUndo.ok, undoTold(revertUndo)).toBe(true);
     expect(await readFile(essayPath, "utf8")).toBe("Action edited inside dir\n");
     expect(await readFile(newChapterPath, "utf8")).toBe("Post-snapshot new-chapter.md\n");
 
@@ -1061,7 +1062,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await runCmd.handler({ command: "cp --target-directory=./dest ./src/a.txt", why: "copy into dest" });
     expect(await readFile(join(workspace, "dest", "a.txt"), "utf8")).toBe("NEW");
     const cpUndo = await mgr.undo(capturedIds.at(-1) ?? "");
-    expect(cpUndo.ok).toBe(true);
+    expect(cpUndo.ok, undoTold(cpUndo)).toBe(true);
     expect(await readFile(join(workspace, "dest", "a.txt"), "utf8")).toBe("ORIGINAL DEST");
 
     await writeFile(join(workspace, "essay.md"), "ORIGINAL\n", "utf8");
@@ -1077,7 +1078,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       expect(capturedIds.length).toBe(copiesBeforeSed);
     } else {
       const sedNiUndo = await mgr.undo(capturedIds.at(-1) ?? "");
-      expect(sedNiUndo.ok).toBe(true);
+      expect(sedNiUndo.ok, undoTold(sedNiUndo)).toBe(true);
       expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("ORIGINAL\n");
       expect(existsSync(join(workspace, "marker.txt"))).toBe(false);
     }
@@ -1092,7 +1093,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       expect(capturedIds.length).toBe(copiesBeforeSed);
     } else {
       const sedBakUndo = await mgr.undo(capturedIds.at(-1) ?? "");
-      expect(sedBakUndo.ok).toBe(true);
+      expect(sedBakUndo.ok, undoTold(sedBakUndo)).toBe(true);
       expect(await readFile(join(workspace, "essay.md"), "utf8")).toBe("ORIGINAL\n");
       expect(existsSync(join(workspace, "essay.md.bak"))).toBe(false);
     }
@@ -1149,7 +1150,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await writeFile(join(cleanFile, "x.txt"), "x", "utf8");
     await mgr.recordPostChange(recClean.snapshotId);
     const cleanUndo = await mgr.undo(recClean.snapshotId);
-    expect(cleanUndo.ok).toBe(true);
+    expect(cleanUndo.ok, undoTold(cleanUndo)).toBe(true);
     expect(await readFile(cleanFile, "utf8")).toBe("clean-before");
 
     // 2. preUndoSnapshotId has post-change hashes recorded so external edits after undo trigger conflict
@@ -1165,7 +1166,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await mgr.recordPostChange(rec2.snapshotId);
 
     const undoRes = await mgr.undo(rec2.snapshotId);
-    expect(undoRes.ok).toBe(true);
+    expect(undoRes.ok, undoTold(undoRes)).toBe(true);
     expect(await readFile(emptyFile, "utf8")).toBe("before");
     const preUndoId = undoRes.preUndoSnapshotId ?? "";
     expect(preUndoId).toMatch(/^snap-/);
@@ -1273,25 +1274,25 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await mgr.recordPostChange(rec.snapshotId);
 
     const u1 = await mgr.undo(rec.snapshotId);
-    expect(u1.ok).toBe(true);
+    expect(u1.ok, undoTold(u1)).toBe(true);
     expect((await stat(chainPath)).isFile()).toBe(true);
     expect(await readFile(chainPath, "utf8")).toBe("ORIGINAL FILE\n");
     expect(u1.preUndoSnapshotId).toBeTruthy();
 
     const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
-    expect(u2.ok).toBe(true);
+    expect(u2.ok, undoTold(u2)).toBe(true);
     expect((await stat(chainPath)).isDirectory()).toBe(true);
     expect(await readFile(join(chainPath, "a.txt"), "utf8")).toBe("DIR V1\n");
     expect(u2.preUndoSnapshotId).toBeTruthy();
 
     const u3 = await mgr.undo(u2.preUndoSnapshotId ?? "");
-    expect(u3.ok).toBe(true);
+    expect(u3.ok, undoTold(u3)).toBe(true);
     expect((await stat(chainPath)).isFile()).toBe(true);
     expect(await readFile(chainPath, "utf8")).toBe("ORIGINAL FILE\n");
     expect(u3.preUndoSnapshotId).toBeTruthy();
 
     const u4 = await mgr.undo(u3.preUndoSnapshotId ?? "");
-    expect(u4.ok).toBe(true);
+    expect(u4.ok, undoTold(u4)).toBe(true);
     expect((await stat(chainPath)).isDirectory()).toBe(true);
     expect(await readFile(join(chainPath, "a.txt"), "utf8")).toBe("DIR V1\n");
   });
@@ -1382,7 +1383,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
     await mgr.recordPostChange(rec.snapshotId);
 
     const undoRes = await mgr.undo(rec.snapshotId);
-    expect(undoRes.ok).toBe(true);
+    expect(undoRes.ok, undoTold(undoRes)).toBe(true);
     expect((await stat(fooDir)).isDirectory()).toBe(true);
     expect(await readFile(fooFile, "utf8")).toBe("IMPORTANT CONTENT\n");
     // Deduplicated: foo/a.txt must only be restored once
@@ -1391,7 +1392,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
 
     // Chained preUndoSnapshotId undo restores foo back to the empty regular file
     const redoRes = await mgr.undo(undoRes.preUndoSnapshotId ?? "");
-    expect(redoRes.ok).toBe(true);
+    expect(redoRes.ok, undoTold(redoRes)).toBe(true);
     expect((await stat(fooDir)).isFile()).toBe(true);
     expect(await readFile(fooDir, "utf8")).toBe("");
 
@@ -1544,13 +1545,13 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       await mgr.recordPostChange(rec.snapshotId);
 
       const u1 = await mgr.undo(rec.snapshotId);
-      expect(u1.ok).toBe(true);
+      expect(u1.ok, undoTold(u1)).toBe(true);
       expect(u1.skippedPaths).toEqual([]);
       expect(await readFile(abc, "utf8")).toBe("CLEAN DEEP FILE\n");
       expect(u1.restoredPaths.filter((p) => p.endsWith("c.txt"))).toHaveLength(1);
 
       const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
-      expect(u2.ok).toBe(true);
+      expect(u2.ok, undoTold(u2)).toBe(true);
       expect((await stat(ab)).isFile()).toBe(true);
       expect(await readFile(ab, "utf8")).toBe("");
     }
@@ -1633,14 +1634,14 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       await mgr.recordPostChange(rec.snapshotId);
 
       const u1 = await mgr.undo(rec.snapshotId);
-      expect(u1.ok).toBe(true);
+      expect(u1.ok, undoTold(u1)).toBe(true);
       expect(u1.skippedPaths).toEqual([]);
       expect(u1.restoredPaths.filter((p) => p.endsWith("d.txt"))).toHaveLength(1);
       expect(new Set(u1.restoredPaths).size).toBe(u1.restoredPaths.length);
       expect(await readFile(abcd, "utf8")).toBe("DEPTH3 CONTENT\n");
 
       const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
-      expect(u2.ok).toBe(true);
+      expect(u2.ok, undoTold(u2)).toBe(true);
       expect((await stat(a)).isFile()).toBe(true);
       expect(await readFile(a, "utf8")).toBe("");
     }
@@ -1669,7 +1670,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       await mgr.recordPostChange(rec.snapshotId);
 
       const u1 = await mgr.undo(rec.snapshotId);
-      expect(u1.ok).toBe(true);
+      expect(u1.ok, undoTold(u1)).toBe(true);
       expect(u1.skippedPaths).toEqual([]);
       expect(u1.restoredPaths).toHaveLength(1);
       expect((await stat(a)).isFile()).toBe(true);
@@ -1677,7 +1678,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       expect(u1.preUndoSnapshotId).toBeTruthy();
 
       const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
-      expect(u2.ok).toBe(true);
+      expect(u2.ok, undoTold(u2)).toBe(true);
       expect(u2.skippedPaths).toEqual([]);
       expect((await stat(abc)).isFile()).toBe(true);
       expect(await readFile(abc, "utf8")).toBe("");
@@ -1747,7 +1748,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       await mgr.recordPostChange(rec.snapshotId);
 
       const u1 = await mgr.undo(rec.snapshotId);
-      expect(u1.ok).toBe(true);
+      expect(u1.ok, undoTold(u1)).toBe(true);
       expect(u1.skippedPaths).toEqual([]);
       expect(u1.restoredPaths).toEqual([ab]);
       expect((await stat(ab)).isFile()).toBe(true);
@@ -1755,7 +1756,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       expect(u1.preUndoSnapshotId).toBeTruthy();
 
       const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
-      expect(u2.ok).toBe(true);
+      expect(u2.ok, undoTold(u2)).toBe(true);
       expect(u2.skippedPaths).toEqual([]);
       expect((await stat(ab)).isDirectory()).toBe(true);
       expect(await readFile(abd, "utf8")).toBe("NEW\n");
@@ -1782,13 +1783,13 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       await mgr.recordPostChange(rec.snapshotId);
 
       const u1 = await mgr.undo(rec.snapshotId);
-      expect(u1.ok).toBe(true);
+      expect(u1.ok, undoTold(u1)).toBe(true);
       expect(u1.skippedPaths).toEqual([]);
       expect(u1.restoredPaths).toEqual([ab]);
       expect(await readFile(ab, "utf8")).toBe("ORIG_FILE_B\n");
 
       const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
-      expect(u2.ok).toBe(true);
+      expect(u2.ok, undoTold(u2)).toBe(true);
       expect(u2.skippedPaths).toEqual([]);
       expect(await readFile(abd, "utf8")).toBe("NEW\n");
     }
@@ -1814,7 +1815,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       await mgr.recordPostChange(rec.snapshotId);
 
       const u1 = await mgr.undo(rec.snapshotId);
-      expect(u1.ok).toBe(true);
+      expect(u1.ok, undoTold(u1)).toBe(true);
       expect(u1.skippedPaths).toEqual([]);
       expect(u1.restoredPaths).toEqual([ab]);
       expect(u1.removedPaths).toEqual([]);
@@ -1822,7 +1823,7 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       expect(await readFile(ab, "utf8")).toBe("ORIG_FILE_B\n");
 
       const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
-      expect(u2.ok).toBe(true);
+      expect(u2.ok, undoTold(u2)).toBe(true);
       expect(u2.skippedPaths).toEqual([]);
       expect((await stat(ab)).isDirectory()).toBe(true);
       expect(await readFile(abd, "utf8")).toBe("NEW\n");
@@ -1847,13 +1848,13 @@ describe("SnapshotUndoManager & ActionLog F6.3", () => {
       await mgr.recordPostChange(rec.snapshotId);
 
       const u1 = await mgr.undo(rec.snapshotId);
-      expect(u1.ok).toBe(true);
+      expect(u1.ok, undoTold(u1)).toBe(true);
       expect(u1.skippedPaths).toEqual([]);
       expect((await stat(ab)).isFile()).toBe(true);
       expect(await readFile(ab, "utf8")).toBe("ORIG_FILE_B\n");
 
       const u2 = await mgr.undo(u1.preUndoSnapshotId ?? "");
-      expect(u2.ok).toBe(true);
+      expect(u2.ok, undoTold(u2)).toBe(true);
       expect(u2.skippedPaths).toEqual([]);
       expect((await stat(ab)).isDirectory()).toBe(true);
     }
