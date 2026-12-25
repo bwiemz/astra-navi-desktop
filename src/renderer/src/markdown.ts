@@ -224,22 +224,23 @@ const MAX_DEPTH = 8;
 /** `words` are a paragraph's, without its <p>: an item of a list leaves that out. */
 type Kind = "words" | "list" | "other";
 
-/** A table or a list, as far as it has been written. */
+/** A table, a list or a box of code, as far as it has been written. */
 interface Growing {
   readonly kind: Kind;
   readonly html: string;
   /** The line after it. */
   readonly next: number;
   /**
-   * Its last row or item, once there is one before it: that is where to read on when more has been
-   * written. The ones before are finished, and what `readOn` gives leaves them out.
+   * The first of its rows, items or lines that can still change, once there is one before it: that
+   * is where to read on when more has been written. The ones before are finished, and what `readOn`
+   * gives leaves them out.
    */
   readonly last: ReadOn | null;
 }
 
 interface ReadOn {
   readonly line: number;
-  /** How many rows or items stand before it. */
+  /** How many rows, items or lines stand before it. */
   readonly before: number;
   readonly readOn: (lines: readonly string[]) => Growing;
 }
@@ -303,15 +304,39 @@ function closesFence(line: string, fence: Fence): boolean {
   );
 }
 
-function codeHtml(fence: Fence, lines: readonly string[]): string {
-  // Code is shown letter for letter, except for what would redraw the letters
-  // around it: a command must read the way it would run.
-  const code = lines.map((line) => outdent(line, fence.indent)).join("\n");
-  return (
-    `<div class="code-box"><div class="code-head"><span class="code-label">${escapeHtml(fence.language) || "Code"}</span>` +
-    `<button type="button" class="code-copy" aria-label="Copy code block">Copy</button></div>` +
-    `<pre><code>${wholeWords(escapeHtml(code.replace(TURNS_TEXT_AROUND, "")))}</code></pre></div>`
-  );
+/**
+ * The code of a fence whose lines begin at `lines[from]`, up to the line that closes it, or to the
+ * end while it is still being written. `before` lines of it were read earlier. Each line is an
+ * element of its own, so that a new word lays out one line and not all of them. Its line end is
+ * inside it: the text of them all is the code to the letter.
+ */
+function readCode(lines: readonly string[], from: number, fence: Fence, before = 0): Growing {
+  let end = from;
+  while (end < lines.length && !closesFence(lines[end] ?? "", fence)) end += 1;
+  const code = end > from ? lines.slice(from, end) : [""];
+  const html = code.map((line, n) => {
+    // Code is shown letter for letter, except for what would redraw the letters
+    // around it: a command must read the way it would run.
+    const shown = outdent(line, fence.indent).replace(TURNS_TEXT_AROUND, "");
+    const lineEnd = n < code.length - 1 ? "\n" : "";
+    return `<span class="line">${wholeWords(escapeHtml(shown))}${lineEnd}</span>`;
+  });
+  // The last line may yet turn into the one that closes the fence, and a closing one into a line of
+  // code. Either way the line above it changes too: only one that is followed ends in a line end.
+  const line = end < lines.length ? end - 1 : end - 2;
+  const finished = before + line - from;
+  return {
+    kind: "other",
+    html:
+      `<div class="code-box"><div class="code-head"><span class="code-label">${escapeHtml(fence.language) || "Code"}</span>` +
+      `<button type="button" class="code-copy" aria-label="Copy code block">Copy</button></div>` +
+      `<pre><code>${html.join("")}</code></pre></div>`,
+    next: end + 1,
+    last:
+      finished < 1
+        ? null
+        : { line, before: finished, readOn: (more) => readCode(more, 0, fence, finished) },
+  };
 }
 
 /** A table row's cells. `\|` is a bar inside a cell. */
@@ -525,10 +550,7 @@ function readBlocks(lines: readonly string[], depth: number, from = 0): Block[] 
 
     const fence = openingFence(line);
     if (fence) {
-      // An unclosed fence (still streaming) simply runs to the end of the text.
-      let end = next + 1;
-      while (end < lines.length && !closesFence(lines[end] ?? "", fence)) end += 1;
-      addWhole(codeHtml(fence, lines.slice(next + 1, end)), end + 1);
+      add(readCode(lines, next + 1, fence));
       continue;
     }
 
@@ -584,8 +606,8 @@ export interface MarkdownBlock {
   readonly start: number;
   readonly html: string;
   /**
-   * How many of its rows or items `html` leaves out, because they were finished before. Only the
-   * first block of a text that is read on can leave any out.
+   * How many of its rows, items or lines `html` leaves out, because they were finished before. Only
+   * the first block of a text that is read on can leave any out.
    */
   readonly left: number;
 }
@@ -594,7 +616,7 @@ export interface MarkdownBlock {
 export interface Resume {
   /** The block that can still change begins here. Those before it stay as they are. */
   readonly start: number;
-  /** A long table or list is read on from its last row or item, which begins here. */
+  /** A long table, list or box of code is read on from its last row, item or lines: from here. */
   readonly at: number;
   readonly within: ReadOn | null;
 }

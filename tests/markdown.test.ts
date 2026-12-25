@@ -7,7 +7,7 @@ import { linkHost, renderMarkdown } from "../src/renderer/src/markdown.ts";
 const codeBox = (label: string, code: string): string =>
   `<div class="code-box"><div class="code-head"><span class="code-label">${label}</span>` +
   '<button type="button" class="code-copy" aria-label="Copy code block">Copy</button></div>' +
-  `<pre><code>${code}</code></pre></div>`;
+  `<pre><code>${code.replace(/.*\n|.+$|^$/g, '<span class="line">$&</span>')}</code></pre></div>`;
 /** A word of code in which a line may not end. */
 const word = (written: string): string => `<span class="word">${written}</span>`;
 
@@ -311,6 +311,15 @@ describe("renderMarkdown", () => {
         .replaceAll("&#39;", "'")
         .replaceAll("&quot;", '"'),
     ).toBe(code);
+  });
+
+  it("gives each line of code an element of its own, with its line end inside", () => {
+    expect(renderMarkdown("```\na\n\n  b\n```")).toContain(
+      '<pre><code><span class="line">a\n</span><span class="line">\n</span><span class="line">  b</span></code></pre>',
+    );
+    // One is there from the start: that is where the caret stands.
+    expect(renderMarkdown("```sh")).toBe(codeBox("sh", ""));
+    expect(renderMarkdown("```sh\n")).toBe(codeBox("sh", ""));
   });
 
   it("shows a task list's boxes with a word for each", () => {
