@@ -1,3 +1,4 @@
+import { describeUncheckedCopies } from "../../../shared/erasureSurfaceSummary.ts";
 import { summarizeExclusionRule } from "../../../shared/exclusionRuleSummary.ts";
 import type { SettingsBridge } from "../../../shared/settings.ts";
 import type {
@@ -509,14 +510,18 @@ export function mountMemoryOsPrivacyPanel(
       if (!res.ok) {
         if (erasureStatusEl) erasureStatusEl.textContent = `Erasure failed: ${res.error}`;
       } else if (!res.complete || res.residualSurfaces > 0 || res.incompleteSurfaces.length > 0) {
+        const unchecked = describeUncheckedCopies(res.receipt.surfaces);
+        const cleared = res.residualSurfaces === 0 && res.incompleteSurfaces.length === 0;
         const missingList =
           res.incompleteSurfaces.length > 0
             ? res.incompleteSurfaces.join(", ")
             : `${res.residualSurfaces}/${res.totalSurfaces} surfaces residual`;
         if (erasureStatusEl) {
           erasureStatusEl.textContent =
-            `Not erased — try again (${missingList} could not be cleared · ` +
-            `Receipt ${res.receipt.receiptId}).`;
+            cleared && unchecked !== null
+              ? `Erased, but not everything could be checked. ${unchecked} (Receipt ${res.receipt.receiptId}.)`
+              : `Not erased — try again (${missingList} could not be cleared · ` +
+                `Receipt ${res.receipt.receiptId}).${unchecked === null ? "" : ` ${unchecked}`}`;
         }
         await refreshAll();
       } else {

@@ -5,7 +5,12 @@ import { RAPPORT_MARK } from "../companionState.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
 import { KeyUnavailableError } from "../encryptedStore.ts";
 import { INTERRUPTION_MARK } from "../interruptionRecord.ts";
-import { isTransientSealedReadError, RetryWhenFree, type SealedDocument } from "../sealedFile.ts";
+import {
+  isTransientSealedReadError,
+  leftAfterErase,
+  RetryWhenFree,
+  type SealedDocument,
+} from "../sealedFile.ts";
 import { carriesFiles, ownerWordsOf } from "../memoryProvenance.ts";
 import {
   consentRequiredMessage,
@@ -35,8 +40,11 @@ import {
   type LiveSurfacePreview,
   type OwnerWordsPurgeResult,
 } from "../erasureLiveSurfaces.ts";
-import type { ErasureMatcher } from "../erasureHiddenNotes.ts";
-import { compileErasureTokenMatcher, savedTextMatches } from "../memory/policy.ts";
+import {
+  compileErasureTokenMatcher,
+  savedTextMatches,
+  type ErasureMatcher,
+} from "../memory/policy.ts";
 import { TONE_MARK } from "../voice/expressiveAudio.ts";
 import {
   ALREADY_DONE,
@@ -919,14 +927,18 @@ export function previewBrainConversationErasure(
 ): LiveSurfacePreview {
   const matcher = compileErasureTokenMatcher(matchTokens);
   if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
-  const { count, excerpts } = eraseFromConversation(
+  const { count, excerpts, erasedTexts } = eraseFromConversation(
     brain.deps.engine.getHistory(),
     brain.exchangeTaints,
     matcher,
   );
   // Told while her model slept, and still to be read before it may enter the conversation.
-  const told = brain.toldAsleep.filter((entry) => matcher.matches(entry.text)).length;
-  return { count: count + told, excerpts };
+  const told = brain.toldAsleep.filter((entry) => matcher.matches(entry.text));
+  return {
+    count: count + told.length,
+    excerpts,
+    erasedTexts: [...erasedTexts, ...told.map((entry) => entry.text)],
+  };
 }
 
 /** Lets go of what a later turn would take up again of words that are erased. */
@@ -1044,11 +1056,14 @@ export async function purgeBrainConversationForErasure(
         saved = await readSavedConversation(historyDoc);
       }
     }
-    purgedCount += await historyDoc.dropKeptAside((text) => savedTextMatches(matcher, text));
-    const left = saved ? eraseFromConversation(saved.items, saved.turnTaints, matcher).count : 0;
-    const residualCount = Math.max(left, previewBrainConversationErasure(brain, matchTokens).count);
+    const aside = await historyDoc.dropKeptAside((text) => savedTextMatches(matcher, text));
+    purgedCount += aside.dropped;
+    const left = Math.max(
+      saved ? eraseFromConversation(saved.items, saved.turnTaints, matcher).count : 0,
+      previewBrainConversationErasure(brain, matchTokens).count,
+    );
     state.pendingErasureTokenSets = state.pendingErasureTokenSets.filter((set) => set !== tokens);
-    return { executed: true, purgedCount, residualCount, erasedTexts };
+    return { executed: true, purgedCount, ...leftAfterErase(left, aside), erasedTexts };
   } catch (error) {
     console.warn("[brain] the saved conversation could not be erased from for now:", error);
     state.saveRetry.schedule();

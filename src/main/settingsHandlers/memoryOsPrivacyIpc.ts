@@ -19,6 +19,7 @@ import {
   type ErasureCascadeReceipt,
   type ErasureReceiptStore,
 } from "../../core/erasureCascade.ts";
+import type { LiveSurfacePurgeResult } from "../../core/erasureLiveSurfaces.ts";
 import { assertExportTargetOutsideDataDir } from "../../core/exportFiles.ts";
 import type { MemoryStore } from "../../core/memory.ts";
 import type { MemoryOsStore } from "../../core/memoryOs.ts";
@@ -359,15 +360,16 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
         const verified = verifyErasureCascadeReceipt(result.receipt);
         const residualSurfaceSet = new Set<string>();
         const incompleteSurfaces: string[] = [];
+        let uncheckedCopies = 0;
         const checkLiveSurface = (
           name: string,
-          report: { executed: boolean; residualCount: number } | undefined,
+          report: LiveSurfacePurgeResult | undefined,
         ): void => {
           if (!report) return;
-          if (!report.executed) {
-            incompleteSurfaces.push(name);
-            residualSurfaceSet.add(name);
-          } else if (report.residualCount > 0) {
+          // Erasing again does not help with a copy that does not open: that is said apart.
+          const unchecked = report.uncheckedCopies ?? 0;
+          uncheckedCopies += unchecked;
+          if (!report.executed || report.residualCount > unchecked) {
             incompleteSurfaces.push(name);
             residualSurfaceSet.add(name);
           }
@@ -392,7 +394,11 @@ export function registerMemoryOsPrivacyIpc(deps: MemoryOsPrivacyIpcDeps): void {
           }
         }
         const residualSurfaces = residualSurfaceSet.size;
-        const complete = verified && residualSurfaces === 0 && incompleteSurfaces.length === 0;
+        const complete =
+          verified &&
+          residualSurfaces === 0 &&
+          incompleteSurfaces.length === 0 &&
+          uncheckedCopies === 0;
 
         return {
           ok: true,

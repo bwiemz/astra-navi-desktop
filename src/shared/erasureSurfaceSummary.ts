@@ -6,6 +6,8 @@
 export interface ErasureSurfaceEntryLike {
   readonly executed?: boolean;
   readonly status?: string;
+  /** Damaged copies set aside earlier that could not be looked through (`LiveSurfacePurgeResult`). */
+  readonly uncheckedCopies?: number;
 }
 
 export type ErasureSurfacesMapLike = Readonly<
@@ -99,6 +101,27 @@ export function summarizeExecutedErasureSurfaces(
     executedSurfaces,
     skippedSurfaces,
   };
+}
+
+/**
+ * Names the damaged copies an erase could not look through, and what deletes them; null when there
+ * are none. Erasing again does not help there.
+ */
+export function describeUncheckedCopies(surfaces: ErasureSurfacesMapLike): string | null {
+  const where: string[] = [];
+  let count = 0;
+  for (const [key, label] of SURFACE_LABELS) {
+    const unchecked = surfaces[key]?.uncheckedCopies ?? 0;
+    if (unchecked === 0) continue;
+    count += unchecked;
+    where.push(label);
+  }
+  if (count === 0) return null;
+  const found =
+    count === 1
+      ? `A damaged copy of the ${where.join()} does`
+      : `${count} damaged copies (${where.join(", ")}) do`;
+  return `${found} not open and could not be checked. "Forget all past conversations" deletes ${count === 1 ? "it" : "them"}.`;
 }
 
 /** Formats an honest project-erasure status line naming only surfaces that actually ran. */

@@ -27,7 +27,7 @@ import type { Learner } from "../../core/learner.ts";
 import type { ImportedSkillEntry, ImportedSkillRecord } from "../../core/importedSkillRecord.ts";
 import type { ListenersRuntimeStatus } from "../../core/localApiServer.ts";
 import type { MemoryStore } from "../../core/memory.ts";
-import { compileErasureTokenMatcher, keptTextHolds } from "../../core/memory/policy.ts";
+import { compileErasureTokenMatcher } from "../../core/memory/policy.ts";
 import type {
   ConnectorKind,
   ConnectorOptInState,
@@ -932,7 +932,7 @@ export function createSyncConnectorsHandlers(
     const brain = deps.getBrain();
     try {
       await brain?.hold();
-      deps.getArchive?.()?.dropWaiting((text) => keptTextHolds(matcher, text));
+      deps.getArchive?.()?.eraseWaiting(matcher);
       await deps.getLearner?.()?.settle();
       return await eraseNow(input);
     } finally {

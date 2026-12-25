@@ -1,8 +1,14 @@
 import { CLOCK_MARK } from "./clock.ts";
 import { EARLIER_MARK } from "./compaction.ts";
 import { RAPPORT_MARK, RAPPORT_MANNER, rapportSlots, slotHoldsErased } from "./companionState.ts";
-import { INTERRUPTION_MARK } from "./interruptionRecord.ts";
-import { keptTextHolds } from "./memory/policy.ts";
+import {
+  DONE_LINE_RESULT_MAX,
+  INTERRUPTION_MARK,
+  RECORD_CUT_RESULT_MAX,
+  RECORD_REQUEST_MAX,
+  RECORD_SAID_MAX,
+} from "./interruptionRecord.ts";
+import { cutTermAt, type ErasureMatcher } from "./memory/policy.ts";
 import {
   AWAY_MARK,
   CONTEXT_PULSE_MARK,
@@ -24,12 +30,6 @@ import { SCREEN_MARK } from "./watch.ts";
  * The app writes `<mark ><owner's words>\n\n<notes>`, and records where his words end
  * (`TurnTaintProvenance.ownChars`). A conversation saved before that is split by the marks.
  */
-
-/** The matcher of `compileErasureTokenMatcher`. */
-export interface ErasureMatcher {
-  readonly tokens: readonly string[];
-  matches(haystack: string): boolean;
-}
 
 /** What is erased together with a message, as far as its notes can have been written from it. */
 export interface ErasedBeside {
@@ -69,6 +69,8 @@ interface NoteKind {
    * cover counts as what the note says, so a line that only looks like the app's is not passed over.
    */
   readonly wording: RegExp;
+  /** The lengths it cuts what it quotes to, "…" at the end counted (`cutWhole`). */
+  readonly cuts?: readonly number[];
 }
 
 const NOTE_KINDS: readonly NoteKind[] = [
@@ -101,6 +103,7 @@ const NOTE_KINDS: readonly NoteKind[] = [
     oneLine: false,
     wording:
       /^ Your own notes on the answer .+ cut in on\. Only the request line is their words\.$|^.{1,40}'s request, as they said it: |^What you had said so far \([^)]*\): |^Done \(only these really happened\):|^Not run \([^)]*\): |^Was running when .{1,40} cut in, and may have partly happened: - |^- \w+(?: \(failed\))?(?=: |$)/,
+    cuts: [RECORD_REQUEST_MAX, RECORD_SAID_MAX, DONE_LINE_RESULT_MAX, RECORD_CUT_RESULT_MAX],
   },
   {
     mark: CONTEXT_PULSE_MARK,
@@ -121,6 +124,19 @@ function saidIn(text: string, kind: NoteKind): string[] {
     .slice(kind.mark.length)
     .split("\n")
     .map((line) => line.replace(kind.wording, ""));
+}
+
+/**
+ * Whether a note quotes something (in quotes, or after a tool's name) and cut it where a term may
+ * have stood. It need not be certain: with the note go only the app's words, never his.
+ */
+function quoteCutInside(line: string, kind: NoteKind, matcher: ErasureMatcher): boolean {
+  const quoted = /^(?:\w*: |")?(.*)…"?$/su.exec(line)?.[1];
+  return (
+    quoted !== undefined &&
+    kind.cuts?.includes(Array.from(quoted).length + 1) === true &&
+    cutTermAt(matcher, quoted) !== null
+  );
 }
 
 function noteKindAt(text: string, at: number): NoteKind | undefined {
@@ -173,7 +189,7 @@ function note(gap: string, text: string, kind: NoteKind | undefined): Stretch {
     holds: (matcher, { previous }) =>
       (previous && kind?.mark === INTERRUPTION_MARK) ||
       matcher.matches(said) ||
-      lines.some((line) => keptTextHolds(matcher, line)),
+      (kind !== undefined && lines.some((line) => quoteCutInside(line, kind, matcher))),
   };
 }
 

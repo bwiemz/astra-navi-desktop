@@ -169,6 +169,28 @@ export class RetryWhenFree {
   }
 }
 
+/** What an erase came to in the copies kept aside (`SealedDocument.dropKeptAside`). */
+export interface KeptAsideErasure {
+  /** The copies that held it, deleted. */
+  readonly dropped: number;
+  /** The copies that do not open, still there: any of them may hold it. */
+  readonly unopened: number;
+}
+
+/**
+ * What is left after an erase, `left` places that still hold it. A copy that could not be looked
+ * into counts too, and is named apart: erasing again does not help there, "forget it" does.
+ */
+export function leftAfterErase(
+  left: number,
+  { unopened }: Pick<KeptAsideErasure, "unopened">,
+): { residualCount: number; uncheckedCopies?: number } {
+  return {
+    residualCount: left + unopened,
+    ...(unopened > 0 ? { uncheckedCopies: unopened } : {}),
+  };
+}
+
 /** One JSON document, sealed whole. */
 export class SealedDocument {
   readonly plainFile: string;
@@ -360,21 +382,26 @@ export class SealedDocument {
   }
 
   /**
-   * Deletes each copy kept aside (see `moveAside`) that opens and whose text `matches`. How many
-   * were deleted. One that does not open is left: nobody can read what it holds.
+   * Deletes each copy kept aside (see `moveAside`) that opens and whose text `matches`. One that
+   * does not open is left, and counted: a damaged one can still give most of what it holds to
+   * whoever has her key, and one sealed under an earlier key opens again with it.
    */
-  async dropKeptAside(matches: (text: string) => boolean): Promise<number> {
+  async dropKeptAside(matches: (text: string) => boolean): Promise<KeptAsideErasure> {
     let dropped = 0;
+    let unopened = 0;
     for (const aside of await this.keptAside()) {
       let text: string;
       try {
         const bytes = await readFileNoFollow(aside);
+        // What a power cut leaves of a file being written: nothing is in it.
+        if (bytes.every((byte) => byte === 0)) continue;
         // Sealed under the document's own name, which is what it opens as.
         text = this.enc
           ? this.enc.unseal(bytes.toString("utf8"), this.sealedName).toString("utf8")
           : bytes.toString("utf8");
       } catch (error) {
         if (isTransientSealedReadError(error) || error instanceof KeyUnavailableError) throw error;
+        if (!isMissing(error)) unopened += 1;
         continue;
       }
       if (!matches(text)) continue;
@@ -382,7 +409,7 @@ export class SealedDocument {
       await rm(aside, { force: true });
       dropped += 1;
     }
-    return dropped;
+    return { dropped, unopened };
   }
 
   /** The full paths of the copies of this document that were moved aside. */

@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { z } from "zod";
 import { lazySchema } from "../shared/lazySchema.ts";
+import { applyArchivedErasures, findArchivedErasures } from "./archivedTurns.ts";
 import type { CrashHealthStore } from "./crashReport.ts";
 import type { Dreaming3CompartmentManager } from "./dreaming3Compartments.ts";
 import { writeFileDurably } from "./durableFile.ts";
@@ -20,7 +21,7 @@ import type { HostRamKvTierManager } from "./hostRamKvTiering.ts";
 import type { InterruptionTelemetryStore } from "./interruptionTelemetry.ts";
 import type { LessonsStore } from "./lessons.ts";
 import type { MemoryStore } from "./memory.ts";
-import { compileErasureTokenMatcher, keptTextHolds } from "./memory/policy.ts";
+import { compileErasureTokenMatcher } from "./memory/policy.ts";
 import { countVectorRowsOfNotes, deleteRowsOfNotes } from "./memory/storage.ts";
 import { digestErasureIdentifier, type MemoryOsStore } from "./memoryOs.ts";
 import type { PeerStateSyncEngine, SignedErasureTombstone } from "./peerSync.ts";
@@ -183,6 +184,13 @@ export const CowSnapshotAuditSchema = lazySchema(() => z.object({
   advisory: z.string().max(1000),
 }));
 
+const LiveSurfaceReportSchema = lazySchema(() => z.object({
+  executed: z.boolean(),
+  purgedCount: z.number().int().min(0),
+  residualCount: z.number().int().min(0),
+  uncheckedCopies: z.number().int().min(1).optional(),
+}));
+
 export const ErasureCascadeReceiptSchema = lazySchema(() => z.object({
   schemaVersion: z.literal(1),
   receiptId: z.string().min(1).max(64),
@@ -328,15 +336,9 @@ export const ErasureCascadeReceiptSchema = lazySchema(() => z.object({
         residualRows: z.number().int().min(0),
       })
       .optional(),
-    liveConversation: z
-      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
-      .optional(),
-    journal: z
-      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
-      .optional(),
-    companionState: z
-      .object({ executed: z.boolean(), purgedCount: z.number().int().min(0), residualCount: z.number().int().min(0) })
-      .optional(),
+    liveConversation: LiveSurfaceReportSchema.optional(),
+    journal: LiveSurfaceReportSchema.optional(),
+    companionState: LiveSurfaceReportSchema.optional(),
   }),
   prevReceiptHash: z.string().regex(SHA256_RE).nullable(),
   receiptHash: z.string().regex(SHA256_RE),
@@ -1023,33 +1025,15 @@ export async function previewCryptographicErasure(input: {
         }
       }
     }
-    if (!input.surfaces.memoryStore && db.hasTable("turns") && matcher.tokens.length > 0) {
-      const turnRows = db.all<{ id: number; said: string; reply: string }>(
-        "SELECT id, said, reply FROM turns",
-      );
-      const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
-        if (typeof raw !== "string" || !raw) return "";
-        if (raw.startsWith("enc:v1:")) {
-          if (!enc) return "";
-          try {
-            return enc.openTurnField(raw, id, col);
-          } catch {
-            return "";
-          }
-        }
-        return raw;
-      };
-      for (const row of turnRows) {
-        const said = openTurnCol(row.said, row.id, "said");
-        const reply = openTurnCol(row.reply, row.id, "reply");
-        if (keptTextHolds(matcher, said) || keptTextHolds(matcher, reply)) {
-          turns += 1;
-          pushExcerpt({
-            surface: "turn",
-            id: `turn:${row.id}`,
-            snippet: withoutSecrets((said || reply).replace(/\s+/g, " ").trim()).slice(0, 120),
-          });
-        }
+    if (!input.surfaces.memoryStore) {
+      const { gone } = findArchivedErasures(db, matcher);
+      turns += gone.length;
+      for (const { id, said, reply } of gone.slice(0, 5)) {
+        pushExcerpt({
+          surface: "turn",
+          id: `turn:${id}`,
+          snippet: withoutSecrets((said || reply).replace(/\s+/g, " ").trim()).slice(0, 120),
+        });
       }
     }
   }
@@ -1350,38 +1334,7 @@ export async function executeCryptographicErasure(
           }
         }
       }
-      if (db.hasTable("turns") && matchTokens.length > 0) {
-        const enc = db.getEncryptedStore();
-        const hasTurnWords = db.hasTable("turn_words");
-        const turnMatcher = compileErasureTokenMatcher(matchTokens);
-        if (turnMatcher.tokens.length > 0) {
-          const turnRows = db.all<{ id: number; said: string; reply: string }>(
-            "SELECT id, said, reply FROM turns",
-          );
-          const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
-            if (typeof raw !== "string" || !raw) return "";
-            if (raw.startsWith("enc:v1:")) {
-              if (!enc) return "";
-              try {
-                return enc.openTurnField(raw, id, col);
-              } catch {
-                return "";
-              }
-            }
-            return raw;
-          };
-          for (const row of turnRows) {
-            const kept = [
-              openTurnCol(row.said, row.id, "said"),
-              openTurnCol(row.reply, row.id, "reply"),
-            ];
-            if (kept.some((text) => keptTextHolds(turnMatcher, text))) {
-              db.run("DELETE FROM turns WHERE id = ?", row.id);
-              if (hasTurnWords) db.run("DELETE FROM turn_words WHERE rowid = ?", row.id);
-            }
-          }
-        }
-      }
+      applyArchivedErasures(db, findArchivedErasures(db, compileErasureTokenMatcher(matchTokens)));
     });
     secureDeleteEnabled = true;
     vacuumed = db.vacuum() || vacuumed;

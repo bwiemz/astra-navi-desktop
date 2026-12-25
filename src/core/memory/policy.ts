@@ -459,10 +459,23 @@ function escapeRegExpLiteral(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** A term as whole words. Its own words may stand on two lines, or have two spaces between them. */
+/**
+ * How a term and what is searched for it are both written: in lower case, and with an accented
+ * letter as one character ("ü" can also be a "u" and a mark after it, as a file name on a Mac has it).
+ */
+function folded(text: string): string {
+  return text.toLowerCase().normalize("NFC");
+}
+
+/**
+ * A term as whole words, for text that is `folded`. Its own words may stand on two lines, or have
+ * two spaces between them. A CJK term counts anywhere, as nothing sets words apart there.
+ */
 function wholeTermRegExp(term: string): RegExp {
-  const words = escapeRegExpLiteral(term).replace(/\s+/g, "\\s+");
-  return new RegExp(`(?<![\\p{L}\\p{N}_])${words}(?![\\p{L}\\p{N}_])`, "iu");
+  const words = escapeRegExpLiteral(folded(term)).replace(/\s+/g, "\\s+");
+  return CJK_SCRIPT_RE.test(term)
+    ? new RegExp(words, "iu")
+    : new RegExp(`(?<![\\p{L}\\p{N}_])${words}(?![\\p{L}\\p{N}_])`, "iu");
 }
 
 /**
@@ -474,14 +487,12 @@ export function filterErasureMatchTokens(tokens: readonly string[] | undefined):
   const seen = new Set<string>();
   const out: string[] = [];
   for (const raw of tokens) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    const lowered = trimmed.toLowerCase();
-    const ok =
-      lowered.length >= 3 || (lowered.length >= 2 && CJK_SCRIPT_RE.test(lowered));
-    if (!ok || seen.has(lowered)) continue;
-    seen.add(lowered);
-    out.push(lowered);
+    const token = folded(raw.trim().replace(/\s+/g, " "));
+    if (!token) continue;
+    const ok = token.length >= 3 || (token.length >= 2 && CJK_SCRIPT_RE.test(token));
+    if (!ok || seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
   }
   return out;
 }
@@ -494,41 +505,26 @@ export function filterErasureMatchTokens(tokens: readonly string[] | undefined):
 export function matchesWholeTerm(haystack: string, token: string): boolean {
   const needle = token.trim();
   if (!haystack || !needle) return false;
-  if (CJK_SCRIPT_RE.test(needle)) {
-    return haystack.toLowerCase().includes(needle.toLowerCase());
-  }
-  return wholeTermRegExp(needle).test(haystack);
+  return wholeTermRegExp(needle).test(folded(haystack));
+}
+
+export interface ErasureMatcher {
+  readonly tokens: readonly string[];
+  matches(haystack: string): boolean;
 }
 
 /**
  * Compiles a batch of filtered erasure tokens once so multi-row scans stay fast.
  */
-export function compileErasureTokenMatcher(
-  tokens: readonly string[] | undefined,
-): { readonly tokens: readonly string[]; matches(haystack: string): boolean } {
+export function compileErasureTokenMatcher(tokens: readonly string[] | undefined): ErasureMatcher {
   const filtered = filterErasureMatchTokens(tokens);
-  if (filtered.length === 0) {
-    return { tokens: filtered, matches: () => false };
-  }
-  const cjkTokens: string[] = [];
-  const wordRegexes: RegExp[] = [];
-  for (const tok of filtered) {
-    if (CJK_SCRIPT_RE.test(tok)) {
-      cjkTokens.push(tok);
-    } else {
-      wordRegexes.push(wholeTermRegExp(tok));
-    }
-  }
+  const terms = filtered.map(wholeTermRegExp);
   return {
     tokens: filtered,
     matches(haystack: string): boolean {
-      if (!haystack) return false;
-      if (wordRegexes.some((re) => re.test(haystack))) return true;
-      if (cjkTokens.length > 0) {
-        const lower = haystack.toLowerCase();
-        return cjkTokens.some((tok) => lower.includes(tok));
-      }
-      return false;
+      if (!haystack || terms.length === 0) return false;
+      const text = folded(haystack);
+      return terms.some((term) => term.test(text));
     },
   };
 }
@@ -538,36 +534,52 @@ export function compileErasureTokenMatcher(
  * of the longest beginning of it that is there as a word of its own, or 0.
  */
 export function cutTermLength(text: string, token: string): number {
-  const said = text.trimEnd().toLowerCase();
+  const said = folded(text);
   const anywhere = CJK_SCRIPT_RE.test(token);
   for (let length = token.length - 1; length > 0; length -= 1) {
-    const beginning = token.slice(0, length).trimEnd();
-    if (!said.endsWith(beginning)) continue;
-    const before = said.slice(0, said.length - beginning.length);
-    if (anywhere || !/[\p{L}\p{N}_]$/u.test(before)) return beginning.length;
+    if (!said.endsWith(token.slice(0, length))) continue;
+    if (anywhere || !/[\p{L}\p{N}_]$/u.test(said.slice(0, said.length - length))) return length;
   }
   return 0;
 }
 
-/** The shortest beginning of a term that still tells which one it was ("Marten H…", not "M…"). */
-const SHORTEST_CUT_TERM = 3;
-
-/** Whether `text` ends where the app cut it off with "…" (in quotes or not), inside a term. */
-function cutInsideTerm(matcher: { readonly tokens: readonly string[] }, text: string): boolean {
-  if (!/…"?$/.test(text)) return false;
-  const piece = text.slice(0, text.lastIndexOf("…"));
-  return matcher.tokens.some(
-    (token) =>
-      cutTermLength(piece, token) >= (CJK_SCRIPT_RE.test(token) ? 2 : SHORTEST_CUT_TERM),
-  );
+/** What a text cut off inside a term has left of it, at its end. */
+export interface CutTerm {
+  readonly length: number;
+  /**
+   * Whether that tells which term it was: at least six letters of it, and past its first word if it
+   * has more ("Marten H", "Theodo"). Less is as good as any other word ("the", "Andrew").
+   */
+  readonly certain: boolean;
 }
 
-/** Whether a text the app keeps, which it may have cut to a length, holds what is erased. */
-export function keptTextHolds(
-  matcher: { readonly tokens: readonly string[]; matches(haystack: string): boolean },
-  text: string,
-): boolean {
-  return matcher.matches(text) || cutInsideTerm(matcher, text);
+/** The beginning of a term that `piece`, a text the app cut off there, ends with; null when none. */
+export function cutTermAt(matcher: ErasureMatcher, piece: string): CutTerm | null {
+  let longest = 0;
+  let certain = false;
+  for (const token of matcher.tokens) {
+    const cjk = CJK_SCRIPT_RE.test(token);
+    const length = cutTermLength(piece, token);
+    if (length < (cjk ? 2 : 3)) continue;
+    longest = Math.max(longest, length);
+    if (length >= (cjk ? 3 : 6) && (cjk || length > token.search(/\s/) + 1)) certain = true;
+  }
+  return longest === 0 ? null : { length: longest, certain };
+}
+
+/**
+ * What an erase leaves of a text the app keeps cut to `max` characters, with "…" after them: null
+ * when it holds a term, or was certainly cut off inside one. When it may only have been, the text
+ * stays without that last piece of a word: "Let me think about the…" says nothing of a Theodore.
+ */
+export function keptTextWithout(matcher: ErasureMatcher, text: string, max: number): string | null {
+  if (matcher.matches(text)) return null;
+  // He can end a sentence with "…" himself: only at that length was it the app.
+  if (text.length !== max + 1 || !text.endsWith("…")) return text;
+  const piece = text.slice(0, -1).normalize("NFC");
+  const cut = cutTermAt(matcher, piece);
+  if (cut === null) return text;
+  return cut.certain ? null : `${piece.slice(0, piece.length - cut.length).trimEnd()}…`;
 }
 
 const JSON_ESCAPE_RE = /\\(?:u([0-9a-f]{4})|(.))/gi;
@@ -576,11 +588,9 @@ const JSON_ESCAPE_RE = /\\(?:u([0-9a-f]{4})|(.))/gi;
  * Whether saved JSON holds a term, whatever shape it has (a copy she could not read as a record
  * included). Its escapes are undone first: in `"\nMarten"` the name follows a line break, not an "n".
  */
-export function savedTextMatches(
-  matcher: { matches(haystack: string): boolean },
-  text: string,
-): boolean {
+export function savedTextMatches(matcher: Pick<ErasureMatcher, "matches">, text: string): boolean {
   if (matcher.matches(text)) return true;
+  if (!text.includes("\\")) return false;
   const plain = text.replace(JSON_ESCAPE_RE, (_all, code: string | undefined, sign: string) => {
     if (code !== undefined) return String.fromCharCode(Number.parseInt(code, 16));
     return /[bfnrt]/i.test(sign) ? " " : sign;
