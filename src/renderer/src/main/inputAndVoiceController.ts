@@ -11,6 +11,7 @@ import type { Stage } from "../stage.ts";
 import type { FailureWords } from "../../../shared/plainWords.ts";
 import type { UserAttention } from "../userAttention.ts";
 import type { VoiceIO } from "../voice.ts";
+import { giveFocus } from "./giveFocus.ts";
 
 export interface InputAndDropController {
   growInput(): void;
@@ -59,6 +60,8 @@ export function createInputAndDropController(ctx: {
   closeLog: () => void;
   answerPermission: (decision: "deny", via: "escape") => void;
   updateLayout: () => void;
+  /** Takes the focus when the box closes and what had it before is gone. */
+  focusAfter: HTMLElement;
 }): InputAndDropController {
   const {
     bridge,
@@ -91,7 +94,11 @@ export function createInputAndDropController(ctx: {
     if (askInput.clientWidth !== measuredWidth) growInput();
   }).observe(askInput);
 
+  /** What had the focus before he went to the message box. */
+  let openedFrom: Element | null = null;
+
   function openAsk(): void {
+    if (askForm.hidden) openedFrom = document.activeElement;
     // The examples are for a box that opens by itself, not under something he is reading.
     if (askForm.hidden) showIdeas(!ctx.isBalloonOpen());
     askForm.hidden = false;
@@ -112,8 +119,10 @@ export function createInputAndDropController(ctx: {
 
   function closeAsk(): void {
     if (ctx.isLogOpen()) return; // in the panel the box is always there
+    const hadFocus = askForm.contains(document.activeElement);
     askForm.hidden = true;
     ctx.updateLayout();
+    if (hadFocus) giveFocus(openedFrom, ctx.focusAfter);
   }
 
   function renderAttachments(): void {

@@ -372,6 +372,101 @@ describe("what is switched on", { timeout: testLimit(30_000) }, () => {
   });
 });
 
+describe("the keyboard", { timeout: testLimit(30_000) }, () => {
+  const focused = (companion: CompanionPage): string | undefined =>
+    companion.window.document.activeElement?.id;
+
+  it("stays on the sign it is on while the app says again what is on", async () => {
+    const companion = await open();
+    const say = async (senses: Record<string, unknown>): Promise<void> => {
+      companion.pushPresence({ senses: senses as never });
+      await companion.settle();
+    };
+    const kinds = (): (string | undefined)[] =>
+      companion.queryAll<HTMLElement>("#badges button").map((sign) => sign.dataset["kind"]);
+    await say({ watching: true, waitingForName: true, station: { open: true, paired: 1 } });
+    expect(kinds()).toEqual(["watching", "station", "waiting-for-name"]);
+    const name = companion.query<HTMLButtonElement>('#badges [data-kind="waiting-for-name"]');
+    name.focus();
+    await say({ watching: false, waitingForName: true, station: { open: true, paired: 2 } });
+    expect(kinds()).toEqual(["station", "waiting-for-name"]);
+    expect(companion.text(companion.query('#badges [data-kind="station"]'))).toBe("2");
+    expect(companion.window.document.activeElement).toBe(name);
+    await say({ watching: true, waitingForName: true, station: { open: true, paired: 0 } });
+    expect(kinds()).toEqual(["watching", "station", "waiting-for-name"]);
+    expect(companion.text(companion.query('#badges [data-kind="station"]'))).toBe("");
+    expect(companion.window.document.activeElement).toBe(name);
+
+    // The sign itself is gone: the next one, and with none left the next thing he can use.
+    await say({ watching: true, waitingForName: false, station: { open: false, paired: 0 } });
+    expect((companion.window.document.activeElement as HTMLElement | null)?.dataset["kind"]).toBe(
+      "watching",
+    );
+    await say({ watching: false, waitingForName: false, station: { open: false, paired: 0 } });
+    expect(focused(companion)).toBe("log-toggle");
+  });
+
+  it("goes back to the sign that opened the list", async () => {
+    const companion = await open();
+    companion.pushPresence({ senses: { watching: true, waitingForName: true } as never });
+    await companion.settle();
+    const name = companion.query<HTMLButtonElement>('#badges [data-kind="waiting-for-name"]');
+    companion.click(name);
+    companion.byId("whats-on-settings").focus();
+    companion.press("whats-on-settings", "Escape");
+    expect(companion.isShown("whats-on")).toBe(false);
+    expect(companion.window.document.activeElement).toBe(name);
+  });
+
+  it("goes back to what opened the conversation, the message box and her reply", async () => {
+    const companion = await open();
+    const from = companion.byId("mic");
+    // The conversation, by its X and by Escape.
+    for (const close of ["log-close", null]) {
+      companion.byId("log-toggle").focus();
+      companion.click("log-toggle");
+      await companion.settle();
+      expect(companion.byId("log").contains(companion.window.document.activeElement)).toBe(true);
+      if (close === null) {
+        companion.press("ask-input", "Escape");
+      } else {
+        companion.byId(close).focus();
+        companion.click(close);
+      }
+      await companion.settle();
+      expect(companion.isShown("log")).toBe(false);
+      expect(focused(companion), close ?? "Escape").toBe("log-toggle");
+    }
+    // The message box.
+    from.focus();
+    companion.push("ui:focus-input");
+    await companion.settle();
+    expect(focused(companion)).toBe("ask-input");
+    companion.press("ask-input", "Escape");
+    expect(companion.isShown("ask")).toBe(false);
+    expect(focused(companion)).toBe("mic");
+    // Her reply.
+    await brain(companion, thinking("r1"));
+    await brain(companion, { type: "error", message: "x", failure: FAILURE_WORDS.other });
+    await brain(companion, { type: "status", state: "idle" });
+    companion.byId("balloon-close").focus();
+    companion.click("balloon-close");
+    expect(companion.isShown("balloon")).toBe(false);
+    expect(focused(companion)).toBe("log-toggle");
+  });
+
+  it("is left where it is when he was somewhere else", async () => {
+    const companion = await open();
+    companion.click("log-toggle");
+    await companion.settle();
+    companion.byId("mic").focus();
+    companion.click("log-toggle");
+    await companion.settle();
+    expect(companion.isShown("log")).toBe(false);
+    expect(focused(companion)).toBe("mic");
+  });
+});
+
 describe("the conversation", { timeout: testLimit(30_000) }, () => {
   /** One exchange an hour, the newest last, as her archive gives them. */
   function past(count: number): PastExchange[] {

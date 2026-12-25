@@ -90,6 +90,7 @@ import { wireStageInteractions } from "./main/stageInteraction.ts";
 import { mountMcpElicitationModal } from "./main/mcpElicitationModal.ts";
 import { mountReflexHudOverlay } from "./main/reflexHudOverlay.ts";
 import { createWebcamPresenceManager } from "./main/webcamPresence.ts";
+import { giveFocus } from "./main/giveFocus.ts";
 import { createWhatsOn } from "./main/whatsOn.ts";
 import {
   createInputAndDropController,
@@ -760,9 +761,11 @@ function showBalloon(): void {
 
 function hideBalloon(): void {
   if (permissionQueue.length > 0) return; // a pending question must stay visible
+  const hadFocus = balloon.contains(document.activeElement);
   balloon.hidden = true;
   if (liveSteps.runs()) updateStatusPill(); // the plate names the step now
   updateLayout();
+  if (hadFocus) giveFocus(askInput, logToggle);
 }
 
 function setReply(text: string, isError = false): void {
@@ -1077,8 +1080,12 @@ function clearLive(): void {
   logLive.hidden = !liveHasContent();
 }
 
+/** What had the focus before he went to the conversation. */
+let logOpenedFrom: Element | null = null;
+
 function openLog(): void {
   if (logOpen) return;
+  logOpenedFrom = document.activeElement;
   comeOut();
   logOpen = true;
   logToggle.setAttribute("aria-pressed", "true");
@@ -1106,6 +1113,7 @@ function openLog(): void {
 
 function closeLog(): void {
   if (!logOpen) return;
+  const hadFocus = logPanel.contains(document.activeElement);
   logOpen = false;
   logSearch.close();
   logToggle.setAttribute("aria-pressed", "false");
@@ -1116,6 +1124,7 @@ function closeLog(): void {
   balloon.hidden = !liveHasContent();
   updateStatusPill();
   updateLayout();
+  if (hadFocus) giveFocus(logOpenedFrom, logToggle);
 }
 
 logToggle.addEventListener("click", () => {
@@ -1176,6 +1185,7 @@ const inputDropCtrl = createInputAndDropController({
   closeLog,
   answerPermission: (decision, via) => answerPermission(decision, via),
   updateLayout,
+  focusAfter: logToggle,
 });
 const growInput = (): void => inputDropCtrl.growInput();
 const openAsk = (): void => inputDropCtrl.openAsk();
@@ -1190,6 +1200,7 @@ const whatsOn = createWhatsOn({
   list: element("whats-on-list"),
   settings: element("whats-on-settings"),
   openSettings: () => bridge.openSettings(),
+  focusAfter: logToggle,
 });
 
 function syncWebcamPresence(): void {

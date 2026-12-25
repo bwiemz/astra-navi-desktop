@@ -385,6 +385,25 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     expect(focused()).toBe("mic");
   });
 
+  it("gives the focus back to the message box that made way for it", async () => {
+    const companion = await open();
+    companion.window.document.body.dataset["windowShort"] = "true";
+    companion.push("ui:focus-input");
+    await companion.settle();
+    const { document } = companion.window;
+    const box = companion.byId("ask-input");
+    expect(document.activeElement).toBe(box);
+    // happy-dom keeps the styles it worked out before; the page's own question gets fresh ones.
+    box.checkVisibility = () => companion.isShown(box);
+    await ask(companion, question("q1"));
+    expect(companion.isShown("ask")).toBe(false);
+    // A browser takes the focus from what is no longer on show.
+    box.blur();
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+    await companion.settle();
+    expect(document.activeElement).toBe(box);
+  });
+
   it("shows what would change, unless that only repeats the command", async () => {
     const companion = await open();
     const same = `--- a\n+++ b\n@@ -1,0 +1,2 @@\n${COMMAND.split("\n").map((line) => `+$ ${line}`).join("\n")}`;

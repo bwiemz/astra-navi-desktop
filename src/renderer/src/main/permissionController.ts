@@ -12,6 +12,7 @@ import {
   mayAnswer,
   questionFactsOf,
 } from "../conversation.ts";
+import { giveFocus } from "./giveFocus.ts";
 import { icon } from "./icons.ts";
 
 const PERMISSION_CLICK_GUARD_MS = 450;
@@ -312,14 +313,13 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
   );
 
   function giveFocusBack(): void {
-    const before = focusBefore;
-    if (before?.isConnected && before.checkVisibility?.() !== false) before.focus();
-    else if (!deps.isLogOpen()) deps.focusAfter?.focus();
+    giveFocus(focusBefore, deps.isLogOpen() ? null : deps.focusAfter);
   }
 
   function showNextPermission(): void {
     const request = permissionQueue[0];
-    const hadFocus = permissionCard.contains(document.activeElement);
+    const holder = document.activeElement;
+    const hadFocus = permissionCard.contains(holder);
     permissionCard.hidden = request === undefined;
     const isNew = request !== undefined && request.id !== shownPermissionId;
     if (isNew) permissionShownAt = performance.now();
@@ -445,7 +445,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     } else if (request) {
       deps.showBalloon();
     } else {
-      if (hadFocus) giveFocusBack();
+      if (hadFocus || (focusBefore && holder === document.body)) giveFocusBack();
       focusBefore = null;
       if (deps.isLogOpen()) {
         logLive.hidden = !deps.liveHasContent();
@@ -453,6 +453,10 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       }
     }
     deps.updateLayout();
+    // The message box and other things make way for a question on a short screen.
+    if (request && isNew && !hadFocus && holder instanceof HTMLElement && holder !== document.body) {
+      if (holder.checkVisibility?.() === false) focusBefore = holder;
+    }
     lookForTheEnd();
     // Her window grows for the question after this: what is in view is looked at again then.
     if (request && isNew) window.requestAnimationFrame(lookForTheEnd);
