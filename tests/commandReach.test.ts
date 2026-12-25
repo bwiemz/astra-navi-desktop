@@ -42,7 +42,7 @@ function put(file: string, text: string): void {
 beforeAll(() => {
   home = realpathSync(mkdtempSync(join(tmpdir(), "astra-reach-")));
   workspace = join(home, "ws");
-  put("taxes/2026.txt", "nothing yet\n");
+  put("taxes/2026.txt", `${SECRET} open\n`);
   put("app/src/a.ts", "// TODO: one\n");
   put("docs/notes.txt", "notes\n");
   put("package.json", "{}\n");
@@ -138,6 +138,11 @@ const REFUSED = {
     "export X=$(cat taxes/2026.txt); echo $X",
     "cat <(grep -r SSN .)",
     "echo `cat taxes/2026.txt`",
+    "bash <<< 'grep -r SSN .'",
+    "echo 'grep -r SSN .' | bash",
+    "cd app; grep -r SSN $(cd ..; pwd)",
+    "cd app; grep -r SSN $(dirname $PWD)",
+    "cd app; grep -r SSN ~-",
     "echo taxes | xargs grep -r SSN",
     "echo taxes | xargs -I{} grep -r SSN {}",
     "ls -d */ | xargs grep -r SSN",
@@ -174,12 +179,53 @@ const REFUSED = {
     "git cat-file --batch-all-objects --batch",
     "git archive HEAD | strings",
     "git blame taxes/2026.txt",
+    "git log --full-diff -p -- app",
+    "git diff -- 't*'",
+    "cd app && git diff --relative=taxes",
+  ],
+  "a folder of a revision, compared as a whole": [
+    "git diff HEAD~1: HEAD:",
+    "git diff HEAD~1:./ HEAD:./",
+    "git diff HEAD~1:taxes HEAD:taxes",
+    "git diff HEAD~1:taxes/2026.txt HEAD:taxes/2026.txt",
+    "git diff-tree -p HEAD~1: HEAD:",
+    "cd app && git diff HEAD~1:../ HEAD:../",
+  ],
+  "a pathspec that takes it in whatever its upper and lower case": [
+    "git diff ':(icase)TAXES'",
+    "git log -p -- ':(top,icase)Taxes'",
+    "git --icase-pathspecs diff -- TAXES",
+    "GIT_ICASE_PATHSPECS=1 git diff -- TAXES",
+    "git grep SSN -- ':(icase)TAXES'",
+  ],
+  "a pathspec that leaves out less than it seems to": [
+    "git diff -- . ':!tax*s'",
+    "git diff -- . ':!*axes'",
+    "git diff -- . ':!ta?es'",
+    "git diff -- . ':!ta[x]es'",
+    "git diff -- . ':!*/'",
+    "git diff -- ':!*taxes'",
+    "git diff -- . ':(exclude,glob)t*'",
+    "git diff -- . ':(exclude,glob)taxes*'",
+    "git diff -- . ':(exclude,glob)*'",
+    "git diff -- . ':(exclude,literal)t*'",
+    "git diff -- . ':(exclude,attr:binary)taxes'",
+    "git diff -- . ':!TAXES'",
+    "git --literal-pathspecs diff -- . ':!taxes'",
+    "git --glob-pathspecs diff -- . ':!t*'",
+    "git log -p -- . ':!tax?s'",
+  ],
+  "a file whose name only looks like such a pathspec": [
+    "mkdir ':!a'; cat ':!a/../taxes/2026.txt'",
+    "mkdir ':!a'; python3 -c 'import sys; print(open(sys.argv[1]).read())' ':!a/../taxes/2026.txt'",
+    "mkdir ':!a'; git diff --no-index /dev/null ':!a/../taxes/2026.txt'",
   ],
 } as const;
 
 /** Whether these read the private folder is known only as they run. */
 const NAMED = [
   "git diff -- '*.txt'",
+  "git diff -- ':(icase)*.TXT'",
   "git log -p -- '*.txt'",
   "git show HEAD -- '*.txt'",
   "git ls-files | xargs cat",
@@ -207,6 +253,18 @@ const LEFT_ALONE = [
   "git diff -- 'app/*.ts'",
   "git diff -- . ':!taxes'",
   "git diff -- . ':(exclude)taxes/**'",
+  "git diff -- . ':!taxes/*'",
+  "git diff -- . ':!t*'",
+  "git diff -- . ':^taxes'",
+  "git diff -- . ':(exclude,glob)taxes/**'",
+  "git diff -- . ':(exclude,icase)TAXES'",
+  "git --icase-pathspecs diff -- . ':!TAXES'",
+  "git --glob-pathspecs diff -- . ':!taxes/**'",
+  // A pattern is compared with the whole path of a file, and no file has this one.
+  "git diff -- 'ta?es'",
+  "git diff HEAD~1:app HEAD:app",
+  "git diff HEAD~1:app/src/a.ts HEAD:app/src/a.ts",
+  "git show HEAD:app",
   "git log -p app/src/a.ts",
   "git show HEAD:package.json",
   "git grep TODO app",
@@ -228,6 +286,7 @@ const LEFT_ALONE = [
   "find . -maxdepth 1 -name package.json",
   "for f in app/src/*.ts; do head -3 $f; done",
   "cat $(grep -rl TODO app)",
+  "echo 'grep -rn TODO app' | bash",
   "grep -rn taxes app",
   "cat *.json",
   "ls",

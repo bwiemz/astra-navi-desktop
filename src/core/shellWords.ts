@@ -457,7 +457,15 @@ class Scanner {
         this.pos += 1;
       } else if (char === "~" && atStart()) {
         const next = this.peek(1);
-        if (next !== "" && next !== "/" && !" \t\r\n;&|()<>".includes(next)) word.dynamic = true;
+        const ends = (text: string): boolean => text === "" || "/ \t\r\n;&|()<>".includes(text);
+        if ((next === "-" || next === "+") && ends(this.peek(2))) {
+          // The folder the shell was in before, and the one it is in.
+          const name = next === "-" ? "OLDPWD" : "PWD";
+          word.acted(char + next, { kind: "variable", name, quoted: true });
+          this.pos += 2;
+          continue;
+        }
+        if (!ends(next)) word.dynamic = true;
         word.plain(char);
         this.pos += 1;
       } else if (this.windows && (char === "%" || char === "!")) {

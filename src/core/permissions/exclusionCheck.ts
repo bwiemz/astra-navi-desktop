@@ -9,8 +9,9 @@ import {
   splitRawPipelineStages,
   splitRawShellChains,
 } from "../riskRules/shellUnwrap.ts";
-import { checkCommandReach } from "./reach/privateReach.ts";
 import { ExclusionBlockedError } from "./reach/exclusionBlocked.ts";
+import { leftOutIn, withoutExcludingPathspecs } from "./reach/pathspecs.ts";
+import { checkCommandReach, stretches, type PrivacyDoubt } from "./reach/privateReach.ts";
 import { TOOLS_DEF } from "./toolsAndSets.ts";
 import type { PolicyContext } from "./types.ts";
 
@@ -289,10 +290,11 @@ function collectCommandRefs(
   const envVars = new Map<string, string>();
   const cwdStack: string[] = [resolve(workspace)];
   const currentCwd = (): string => cwdStack[cwdStack.length - 1] ?? resolve(workspace);
+  const isLeftOut = leftOutIn(command);
 
   const addPathCandidate = (rawPath: string, cwd: string, isFsArg: boolean): void => {
     const clean = rawPath.trim();
-    if (!clean) return;
+    if (!clean || isLeftOut(clean)) return;
     if (
       clean.startsWith("file:") ||
       /[\\/]/.test(clean) ||
@@ -553,7 +555,7 @@ function collectCommandRefs(
         const inlineLiterals: string[] = [];
         while ((litMatch = INLINE_SCRIPT_STRING_RE.exec(expandedSeg)) !== null) {
           const inner = litMatch[2]?.trim() ?? "";
-          if (!inner) continue;
+          if (!inner || isLeftOut(inner)) continue;
           inlineLiterals.push(inner);
           if (isUrlLike(inner)) {
             if (isNetworkVerb || isScriptNetworkVerb) urls.add(inner);
@@ -658,8 +660,8 @@ function assertNotCustomExcludedPath(
  * standing rules, grants, or user prompts run.
  * - Custom path rules (e.g. `taxes/**`) block ALL file, shell, mission, MCP, and plugin tools.
  * - URL rules (custom AND locked banking defaults) block ALL web/browser/network/URL tools.
- * - A command that may take in a private place, but need not, is not refused: what is returned
- *   is then said in the question it has to be asked as.
+ * - A command that may take in a private place, but need not, is not refused: the doubt that is
+ *   returned is then said in the question it has to be asked as.
  * - Locked default credential paths (`.env`, `~/.ssh/id_rsa`) stay on the existing
  *   `{ decision: "ask", sensitive: true }` path inside `judgeToolCall` while remaining blocked
  *   in `read_file` / `write_file` / `batch_organize` handlers when `exclusionPolicy` is wired.
@@ -668,10 +670,11 @@ export async function checkToolCallExclusions(
   toolName: string,
   input: unknown,
   context: PolicyContext,
-): Promise<string | null> {
+  patienceMs?: number,
+): Promise<PrivacyDoubt | null> {
   const policy = context.exclusionPolicy;
   if (!policy) return null;
-  let notice: string | null = null;
+  let doubt: PrivacyDoubt | null = null;
   const home = context.home ?? homedir();
   const workspace = context.workspace || home;
 
@@ -693,8 +696,13 @@ export async function checkToolCallExclusions(
   collectInputUrlsAndPaths(input, urls, paths);
 
   if (input && typeof input === "object" && !Array.isArray(input)) {
+    const command = (input as Record<string, unknown>)["command"];
+    const read =
+      typeof command === "string"
+        ? { ...input, command: withoutExcludingPathspecs(command) }
+        : input;
     try {
-      for (const extracted of extractPolicyRequestPaths([input])) {
+      for (const extracted of extractPolicyRequestPaths([read])) {
         if (extracted.trim()) paths.add(extracted.trim());
       }
     } catch (err) {
@@ -727,10 +735,12 @@ export async function checkToolCallExclusions(
       const cmdRefs = collectCommandRefs(cmd, workspace, home);
       for (const u of cmdRefs.urls) urls.add(u);
       for (const u of cmdRefs.rawBareUrls) urls.add(u);
+      const breathe = stretches();
       for (const p of cmdRefs.paths) {
+        await breathe();
         assertNotCustomExcludedPath(policy, p);
       }
-      notice = await checkCommandReach(policy, cmd, resolve(workspace), home);
+      doubt = await checkCommandReach(policy, cmd, resolve(workspace), home, patienceMs);
     }
   }
 
@@ -745,5 +755,5 @@ export async function checkToolCallExclusions(
     const resolved = await resolvePath(rawPath, context).catch(() => rawPath);
     assertNotCustomExcludedPath(policy, rawPath, resolved);
   }
-  return notice;
+  return doubt;
 }

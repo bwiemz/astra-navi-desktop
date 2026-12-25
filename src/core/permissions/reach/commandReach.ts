@@ -1,4 +1,5 @@
 import { statSync } from "node:fs";
+import { dirname, parse, posix, relative } from "node:path";
 import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
 import { SHELL_INTERPRETER_CMDS, WRAPPER_SPECS } from "../../riskRules/shared.ts";
 import {
@@ -23,6 +24,7 @@ import {
   type Operand,
   type Target,
 } from "./operands.ts";
+import { isExcludingPathspec } from "./pathspecs.ts";
 
 /**
  * What a command line reads that it does not spell out: folders gone through as a whole, files a
@@ -81,9 +83,15 @@ interface Outcome {
 
 const NO_INPUT: Input = { piped: false, names: [ANY] };
 const MAX_VALUES = 32;
-const MAX_FOLDERS = 32;
-const MAX_REACHES = 400;
+const MAX_FOLDERS = 16;
 const MAX_DEPTH = 10;
+/** Rounds of a loop that are followed one by one before any number of them is allowed for. */
+const MAX_ROUNDS = 3;
+/**
+ * What may be worked out for one line, counted in commands and things read, for each folder the
+ * shell may be in. It is worked out in one go, so this keeps that to a few hundredths of a second.
+ */
+const MAX_STEPS = 4_000;
 
 const DECLARING: ReadonlySet<string> = new Set([
   "export",
@@ -93,6 +101,11 @@ const DECLARING: ReadonlySet<string> = new Set([
   "typeset",
 ]);
 const LEAVING: ReadonlySet<string> = new Set(["exit", "return", "break", "continue"]);
+/** Commands that print nothing unless something is wrong. */
+const SILENT: ReadonlySet<string> = new Set([
+  "cd", "chdir", "true", "false", ":", "unset", "read", "mapfile", "readarray", "set", "shopt",
+  "test", "[", "[[", "mkdir", "touch", "sleep", ...DECLARING, ...LEAVING,
+]); // prettier-ignore
 const REMOVING: ReadonlySet<string> = new Set(["rm", "rmdir", "mv", "rd", "move"]);
 /** What git does that may take a folder away. */
 const GIT_REMOVING: ReadonlySet<string> = new Set([
@@ -127,26 +140,54 @@ export function commandReach(
 
 const same = (state: ShellState): Outcome => ({ yes: state, no: state });
 
-function union<T>(a: readonly T[], b: readonly T[], key: (item: T) => string): readonly T[] {
-  const seen = new Set(a.map(key));
-  const added = b.filter((item) => !seen.has(key(item)));
-  return added.length === 0 ? a : [...a, ...added];
+/** Both lists as one; `a` itself when `b` adds nothing to it. */
+function union(a: readonly string[], b: readonly string[]): readonly string[] {
+  const added = b.filter((item) => !a.includes(item));
+  return added.length === 0 ? a : [...a, ...new Set(added)];
 }
 
-const folderKey = (folder: Folder): string => `${folder.loose ? "*" : ""}${folder.path}`;
+/** Whether a shell that may be in `folder` may then also be in `other`. */
+function takesInFolder(folder: Folder, other: Folder): boolean {
+  if (folder.path === other.path) return folder.loose || !other.loose;
+  return folder.loose && !/^\.\.(?:[\\/]|$)|^[A-Za-z]:/.test(relative(folder.path, other.path));
+}
+
+/** Both lists as one, no longer than `MAX_FOLDERS`; `a` itself when `b` adds nothing to it. */
+function allFolders(a: readonly Folder[], b: readonly Folder[]): readonly Folder[] {
+  let all = a;
+  for (const folder of b) {
+    if (all.some((one) => takesInFolder(one, folder))) continue;
+    all = [...all.filter((one) => !takesInFolder(folder, one)), folder];
+  }
+  return all.length > MAX_FOLDERS ? widened(all) : all;
+}
+
+/** The folder all of them are in (on Windows one for each drive), and any below it. */
+function widened(folders: readonly Folder[]): readonly Folder[] {
+  const above = new Map<string, string>();
+  for (const { path } of folders) {
+    const { root } = parse(path);
+    let shared = above.get(root) ?? path;
+    while (!takesInFolder({ path: shared, loose: true }, { path, loose: false })) {
+      shared = dirname(shared);
+    }
+    above.set(root, shared);
+  }
+  return [...above.values()].map((path) => ({ path, loose: true }));
+}
 
 /** What is known when the shell may be in either of two states. */
 function either(a: ShellState | null, b: ShellState | null): ShellState | null {
   if (!a || !b || a === b) return a ?? b;
   const variables = new Map(a.variables);
   for (const name of new Set([...a.variables.keys(), ...b.variables.keys()])) {
-    const values = union(a.variables.get(name) ?? [ANY], b.variables.get(name) ?? [ANY], String);
+    const values = union(a.variables.get(name) ?? [ANY], b.variables.get(name) ?? [ANY]);
     variables.set(name, values.length > MAX_VALUES ? [ANY] : values);
   }
   return {
     ...a,
-    folders: union(a.folders, b.folders, folderKey).slice(0, MAX_FOLDERS),
-    before: a.before && b.before ? union(a.before, b.before, folderKey) : (a.before ?? b.before),
+    folders: allFolders(a.folders, b.folders),
+    before: a.before && b.before ? allFolders(a.before, b.before) : (a.before ?? b.before),
     stack: a.stack.length >= b.stack.length ? a.stack : b.stack,
     variables,
     made: new Set([...a.made, ...b.made]),
@@ -154,6 +195,26 @@ function either(a: ShellState | null, b: ShellState | null): ShellState | null {
     removed: a.removed || b.removed,
     stopsOnFailure: a.stopsOnFailure && b.stopsOnFailure,
   };
+}
+
+/** Whether a round of a loop left the shell as it was, for the next one. */
+function isSettled(before: ShellState, after: ShellState): boolean {
+  return (
+    before.folders === after.folders &&
+    before.wrote === after.wrote &&
+    before.removed === after.removed &&
+    [...after.variables].every(([name, values]) => before.variables.get(name) === values)
+  );
+}
+
+/** What is known after any number of rounds of a loop, when each still changes something. */
+function afterManyRounds(before: ShellState, after: ShellState): ShellState {
+  const variables = new Map(after.variables);
+  for (const [name, values] of after.variables) {
+    if (before.variables.get(name) !== values) variables.set(name, [ANY]);
+  }
+  const { folders } = after;
+  return { ...after, variables, folders: before.folders === folders ? folders : widened(folders) };
 }
 
 /** The state after a command whose success is not asked about. */
@@ -175,12 +236,17 @@ function verbOf(word: string): string {
 class LineReader {
   readonly reaches: Reach[] = [];
   complete = true;
+  private stepsLeft = MAX_STEPS;
   private readonly known = new Set<string>();
+  private readonly trees = new Map<string, ShellTree>();
+  private readonly foldersThere = new Map<string, boolean | null>();
   private readonly home: string;
   private readonly windows: boolean;
   private depth = 0;
-  /** The names the last command prints, for what reads its output. */
+  /** The names that what ran last prints, for what reads its output. */
   private printed: readonly string[] = [ANY];
+  /** All that it prints, when the line itself says so. */
+  private printedText: string | undefined;
   private readonly outputs = new Map<string, readonly string[]>();
 
   constructor(home: string, windows: boolean) {
@@ -195,16 +261,37 @@ class LineReader {
       return [ANY];
     }
     this.depth += 1;
-    this.printed = [ANY];
-    const tree = parseShell(line, this.windows);
+    this.prints([ANY]);
+    const tree = this.trees.get(line) ?? parseShell(line, this.windows);
+    this.trees.set(line, tree);
     this.run(tree, state);
     this.depth -= 1;
-    // Of several commands' output, only the last one's names would be known.
-    const single = tree.kind === "command" || tree.kind === "pipeline";
-    return single ? this.printed : [ANY];
+    return this.printed;
+  }
+
+  private prints(names: readonly string[], text?: string): void {
+    this.printed = names;
+    this.printedText = text;
+  }
+
+  /** Runs commands of which each prints its part of what is read after them. */
+  private inTurn<T>(run: (one: <R>(command: () => R) => R) => T): T {
+    let names: readonly string[] = [];
+    const result = run((command) => {
+      this.prints([ANY]);
+      const left = command();
+      names = union(names, this.printed);
+      return left;
+    });
+    this.prints(names.length > MAX_VALUES ? [ANY] : names);
+    return result;
   }
 
   private run(tree: ShellTree, state: ShellState): Outcome {
+    if (this.stepsLeft <= 0) {
+      this.complete = false;
+      return same(state);
+    }
     switch (tree.kind) {
       case "command":
         return this.simple(tree, state);
@@ -217,23 +304,27 @@ class LineReader {
           chain.push(first);
           first = first.left;
         }
-        let outcome = this.run(first, state);
-        for (const { kind, right } of chain.reverse()) {
-          outcome =
-            kind === "and"
-              ? this.andThen(outcome, right, state)
-              : this.orElse(outcome, right, state);
-        }
-        return outcome;
+        return this.inTurn((one) => {
+          let outcome = one(() => this.run(first, state));
+          for (const { kind, right } of chain.reverse()) {
+            outcome = one(() =>
+              kind === "and"
+                ? this.andThen(outcome, right, state)
+                : this.orElse(outcome, right, state),
+            );
+          }
+          return outcome;
+        });
       }
       case "pipeline": {
         let input = state.input;
         let after = state;
         for (const stage of tree.stages) {
-          this.printed = [ANY];
+          this.prints([ANY]);
           const left = settled(this.run(stage, { ...state, input }));
           if (left) after = this.keepDeeds(after, left);
-          input = { piped: true, names: this.printed };
+          const text = this.printedText;
+          input = { piped: true, names: this.printed, ...(text === undefined ? {} : { text }) };
         }
         return same(after);
       }
@@ -243,22 +334,27 @@ class LineReader {
         const left = settled(this.run(tree.body, state));
         return same(left ? this.keepDeeds(state, left) : state);
       }
-      case "if": {
-        const asked = this.run(tree.condition, state);
-        const then = this.run(tree.body, asked.yes ?? asked.no ?? state);
-        const skipped = asked.no ?? asked.yes ?? state;
-        const otherwise = tree.otherwise ? this.run(tree.otherwise, skipped) : same(skipped);
-        if (asked.expect === "yes") return then;
-        if (asked.expect === "no") return otherwise;
-        return { yes: either(then.yes, otherwise.yes), no: either(then.no, otherwise.no) };
-      }
+      case "if":
+        return this.inTurn((one) => {
+          const asked = one(() => this.run(tree.condition, state));
+          const then = one(() => this.run(tree.body, asked.yes ?? asked.no ?? state));
+          const skipped = asked.no ?? asked.yes ?? state;
+          const { otherwise: other } = tree;
+          const otherwise = other ? one(() => this.run(other, skipped)) : same(skipped);
+          if (asked.expect === "yes") return then;
+          if (asked.expect === "no") return otherwise;
+          return { yes: either(then.yes, otherwise.yes), no: either(then.no, otherwise.no) };
+        });
       case "loop":
         return this.loop(tree, state);
-      case "case": {
-        let after: ShellState | null = state;
-        for (const branch of tree.branches) after = either(after, settled(this.run(branch, state)));
-        return same(after ?? state);
-      }
+      case "case":
+        return this.inTurn((one) => {
+          let after: ShellState | null = state;
+          for (const branch of tree.branches) {
+            after = either(after, settled(one(() => this.run(branch, state))));
+          }
+          return same(after ?? state);
+        });
     }
   }
 
@@ -287,11 +383,19 @@ class LineReader {
   }
 
   private list(tree: Extract<ShellTree, { kind: "list" }>, state: ShellState): Outcome {
+    return this.inTurn((one) => this.items(tree, state, one));
+  }
+
+  private items(
+    tree: Extract<ShellTree, { kind: "list" }>,
+    state: ShellState,
+    one: (command: () => Outcome) => Outcome,
+  ): Outcome {
     let now = state;
     let last: Outcome = same(state);
     let ended = false;
     for (const { tree: item, background } of tree.items) {
-      const outcome = this.run(item, now);
+      const outcome = one(() => this.run(item, now));
       // To cmd.exe `&` is only a separator.
       if (background && !this.windows) {
         const left = settled(outcome);
@@ -315,17 +419,22 @@ class LineReader {
       this.add(state, this.namedPaths(values, false));
       start = withVariable(state, tree.variable, tree.values.length === 0 ? [ANY] : values);
     }
-    let now = start;
-    // Once more from where the first time round left off, when that is somewhere else.
-    for (let round = 0; round < 3; round += 1) {
-      const asked = tree.condition ? this.run(tree.condition, now) : same(now);
-      const after = settled(this.run(tree.body, asked.yes ?? asked.no ?? now)) ?? now;
-      const joined = either(now, after) ?? now;
-      const moved = joined.folders !== now.folders;
-      now = joined;
-      if (!moved) break;
-    }
-    return same(now);
+    return this.inTurn((one) => {
+      const round = (now: ShellState): ShellState => {
+        const { condition } = tree;
+        const asked = condition ? one(() => this.run(condition, now)) : same(now);
+        const from = asked.yes ?? asked.no ?? now;
+        return either(now, settled(one(() => this.run(tree.body, from))) ?? now) ?? now;
+      };
+      let now = start;
+      // Each time round starts from where the one before left off, until that changes nothing.
+      for (let rounds = 1; ; rounds += 1) {
+        const after = round(now);
+        if (isSettled(now, after)) return same(after);
+        if (rounds > MAX_ROUNDS) return same(afterManyRounds(now, after));
+        now = rounds === MAX_ROUNDS ? afterManyRounds(now, after) : after;
+      }
+    });
   }
 
   // ---------- words ----------
@@ -374,7 +483,8 @@ class LineReader {
                 .replaceAll("[", SET),
             );
       } else if (part.kind === "unknown" && part.script !== undefined) {
-        next = this.outputs.get(part.script) ?? [ANY];
+        const said = this.outputs.get(part.script) ?? [ANY];
+        next = said.length === 0 ? [""] : said;
       } else next = [ANY];
       made = made.flatMap((start) => next.map((value) => start + value));
       if (made.length > MAX_VALUES) made = [ANY];
@@ -395,6 +505,7 @@ class LineReader {
   // ---------- commands ----------
 
   private simple(node: Extract<ShellTree, { kind: "command" }>, state: ShellState): Outcome {
+    this.stepsLeft -= state.folders.length;
     const documents = node.redirects.flatMap(({ document }) => document ?? []);
     this.scriptsOf([...node.assignments, ...node.words], state);
     this.scriptsOf(
@@ -405,6 +516,7 @@ class LineReader {
 
     let local = state;
     for (const word of node.assignments) local = this.assign(word, local);
+    this.prints([]);
     if (node.words.length === 0 && node.redirects.length === 0) return same(local);
 
     let { input } = state;
@@ -415,7 +527,12 @@ class LineReader {
       }
       const files = this.expand(target, local);
       if (op === "<<<") {
-        input = { piped: true, names: files.flatMap((value) => value.split(/\s+/)) };
+        const text = files.length === 1 && !hasMark(files[0] ?? "") ? files[0] : undefined;
+        input = {
+          piped: true,
+          names: files.flatMap((value) => value.split(/\s+/)),
+          ...(text === undefined ? {} : { text }),
+        };
         continue;
       }
       if (op.startsWith("<")) input = { piped: true, names: [ANY] };
@@ -427,7 +544,7 @@ class LineReader {
       );
     }
     const args = node.words.flatMap((word) => this.expand(word, local));
-    this.printed = [ANY];
+    this.prints(SILENT.has(verbOf(args[0] ?? "")) ? [] : [ANY]);
     const body = documents.map((document) => document.body).join("\n");
     const outcome = this.invoke(args, { ...local, input }, body);
     // Values set in front of a command, and its input, are gone after it.
@@ -537,12 +654,12 @@ class LineReader {
         const { path, rest } = locate(text, folder.path, folder.loose, this.home);
         const loose = rest.length > 0;
         next.push({ path, loose });
-        const found = loose ? null : state.made.has(path) ? true : isFolder(path);
+        const found = loose ? null : state.made.has(path) ? true : this.isFolder(path);
         if (found === true) there += 1;
         else if (found === false) missing += 1;
       }
     }
-    const folders = union([], next, folderKey).slice(0, MAX_FOLDERS);
+    const folders = allFolders([], next);
     const expect =
       there === next.length && !state.removed
         ? "yes"
@@ -556,6 +673,18 @@ class LineReader {
     };
   }
 
+  /** Whether a folder is there; null when that was not looked up. */
+  private isFolder(path: string): boolean | null {
+    const known = this.foldersThere.get(path);
+    if (known !== undefined) return known;
+    const found =
+      nameOnAnotherMachineSync(path) !== null
+        ? null
+        : (statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false);
+    this.foldersThere.set(path, found);
+    return found;
+  }
+
   /** Programs that run a command given to them: `sudo`, `bash -c`, `xargs`, `eval`. */
   private runsAnother(
     verb: string,
@@ -566,8 +695,11 @@ class LineReader {
     if (verb === "eval") return this.run(parseShell(args.slice(1).join(" "), this.windows), state);
     const tokens = args.map((value) => ({ value, wasQuoted: false }));
     if (SHELL_INTERPRETER_CMDS.has(verb)) {
-      const line = extractShellInterpreterScript(verb, tokens) ?? (args.length === 1 ? body : "");
-      if (line !== "") this.printed = this.script(line, state);
+      const fed = args.slice(1).every((arg) => arg === "-" || arg === "-s");
+      const line =
+        extractShellInterpreterScript(verb, tokens) ??
+        (fed ? body || (state.input.text ?? "") : "");
+      if (line !== "") this.script(line, state);
       else this.add(state, this.namedPaths(args, true));
       return same({ ...state, wrote: true });
     }
@@ -577,11 +709,11 @@ class LineReader {
     if (parsed.kind === "skip_cmd") return same(state);
     if (parsed.kind === "env_split") {
       const trailing = parsed.trailing.map(({ value }) => value).join(" ");
-      this.printed = this.script(`${parsed.splitStr} ${trailing}`, state);
+      this.script(`${parsed.splitStr} ${trailing}`, state);
       return same(state);
     }
     if (parsed.kind !== "tokens") {
-      this.printed = this.script(parsed.scriptStr, state);
+      this.script(parsed.scriptStr, state);
       return same({ ...state, wrote: true });
     }
     let words = parsed.remaining.map(({ value }) => value);
@@ -630,15 +762,18 @@ class LineReader {
   private program(verb: string, args: readonly string[], state: ShellState, body: string): Outcome {
     const rest = args.slice(1);
     if (verb === "pwd") {
-      this.printed = this.valueOf("PWD", { ...state, variables: new Map() });
+      this.prints(this.valueOf("PWD", { ...state, variables: new Map() }));
       return same(state);
     }
     if (verb === "git") {
-      const workTree = state.variables.get("GIT_WORK_TREE")?.[0] ?? null;
+      const variable = (name: string): string | undefined => state.variables.get(name)?.[0];
       const readings = state.folders.map(({ path, loose }) =>
-        gitReading(rest, { folder: path, loose, home: this.home, workTree }),
+        gitReading(rest, { folder: path, loose, home: this.home, variable }),
       );
-      const named = this.namedPaths(rest, false);
+      const named = this.namedPaths(
+        rest.filter((word) => !isExcludingPathspec(word)),
+        false,
+      );
       this.addChoices(
         state.folders.map((folder, index) => [
           ...(readings[index]?.operands ?? []).map((operand) => this.lookup(operand, folder)),
@@ -646,13 +781,16 @@ class LineReader {
         ]),
       );
       const only = readings.length === 1 ? readings[0] : undefined;
-      this.printed = only?.prints ?? [ANY];
+      this.prints(only?.prints ?? [ANY]);
       const removed = state.removed || rest.some((arg) => GIT_REMOVING.has(arg));
       return same({ ...state, wrote: true, removed });
     }
     const reading = fileReading(verb, rest, state.input);
     const operands = reading?.operands ?? [];
-    this.printed = reading?.prints ?? [ANY];
+    if (reading) this.prints(reading.prints ?? [ANY], reading.text);
+    if (verb === "dirname") {
+      this.prints(rest.map((text) => (text.includes(ANY) ? ANY : posix.dirname(text))));
+    }
     if (verb === "find") this.findRuns(rest, state);
     if (!SEARCHES.has(verb)) operands.push(...this.namedPaths(args, readsFiles(verb)));
     if (reading && body !== "") operands.push(...this.quotedPaths(body));
@@ -690,7 +828,7 @@ class LineReader {
       this.invoke(run, { ...state, folders, input: NO_INPUT });
       at = end;
     }
-    this.printed = names;
+    this.prints(names);
   }
 
   // ---------- what is read ----------
@@ -731,12 +869,13 @@ class LineReader {
     const left = choices.map((lookups) =>
       lookups.filter(({ rest }) => !rest.some((name) => name.includes(SEEN))),
     );
-    if (left.every((lookups) => lookups.length === 0)) return;
+    const count = left.reduce((sum, lookups) => sum + lookups.length, 0);
+    if (count === 0) return;
+    this.stepsLeft -= count;
     const key = JSON.stringify(left);
     if (this.known.has(key)) return;
     this.known.add(key);
-    if (this.reaches.length >= MAX_REACHES) this.complete = false;
-    else this.reaches.push({ choices: left });
+    this.reaches.push({ choices: left });
   }
 }
 
@@ -753,12 +892,6 @@ function withLast(state: ShellState, last: Outcome): Outcome {
 function withVariable(state: ShellState, name: string, values: readonly string[]): ShellState {
   const kept = values.length > MAX_VALUES ? [ANY] : values;
   return { ...state, variables: new Map(state.variables).set(name, kept) };
-}
-
-/** Whether a folder is there; null when that was not looked up. */
-function isFolder(path: string): boolean | null {
-  if (nameOnAnotherMachineSync(path) !== null) return null;
-  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
 }
 
 /** `{a,b}` written out; what cannot be, or is too much, is any text. */

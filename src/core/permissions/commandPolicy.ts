@@ -176,19 +176,31 @@ async function commandRuleVerdict(command: string, context: PolicyContext): Prom
   }
 }
 
-/** True when this command, run by her directly, would need no question. */
+/**
+ * True when this command, run by her directly, would need no question; null when only the
+ * folders it reads could not all be looked at within `patienceMs`.
+ */
 export async function runsWithoutAskingImpl(
   command: string,
   context: PolicyContext,
-): Promise<boolean> {
-  if (!(await keepsToPrivacyRules(command, context))) return false;
-  return (await withLinkMemo(() => commandVerdict(command, context))).decision === "allow";
+  patienceMs?: number,
+): Promise<boolean | null> {
+  const keeps = await keepsToPrivacyRules(command, context, patienceMs);
+  if (keeps === false) return false;
+  const { decision } = await withLinkMemo(() => commandVerdict(command, context));
+  return decision === "allow" ? keeps : false;
 }
 
-/** False for a command the user's own privacy rules refuse, or want asked about. */
-async function keepsToPrivacyRules(command: string, context: PolicyContext): Promise<boolean> {
+/** False for a command the user's own privacy rules refuse, or want asked about; null: not known. */
+async function keepsToPrivacyRules(
+  command: string,
+  context: PolicyContext,
+  patienceMs?: number,
+): Promise<boolean | null> {
   try {
-    return (await checkToolCallExclusions(TOOLS_DEF.runCommand, { command }, context)) === null;
+    const input = { command };
+    const doubt = await checkToolCallExclusions(TOOLS_DEF.runCommand, input, context, patienceMs);
+    return doubt === null ? true : doubt.unfinished ? null : false;
   } catch (error) {
     if (error instanceof ExclusionBlockedError) return false;
     throw error;

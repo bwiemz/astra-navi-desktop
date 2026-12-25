@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -89,6 +89,57 @@ describe("what a wildcard rule names inside a folder", () => {
     expect(
       (await rules.findCustomExcludedUnder(join(workspace, "src"), { until: later() })).places,
     ).toEqual([]);
+  });
+
+  it("is given with its name as it is on disk", async () => {
+    folder("Docs", "Taxes");
+    const rules = policy("**/taxes/**", { caseInsensitivePaths: true });
+    const { places } = await rules.findCustomExcludedUnder(workspace, { until: later() });
+    expect(places).toHaveLength(1);
+    expect(places[0]?.path).toMatch(/\/docs\/taxes$/);
+    expect(places[0]?.written).toMatch(/\/Docs\/Taxes$/);
+  });
+
+  // Making a link takes a right on Windows that not every account has.
+  it.skipIf(process.platform === "win32")(
+    "is looked for behind links only for what goes through them",
+    async () => {
+      const outside = join(home, "elsewhere");
+      mkdirSync(join(outside, "taxes"), { recursive: true });
+      symlinkSync(outside, join(workspace, "src", "link"));
+      symlinkSync(workspace, join(outside, "back"));
+      const rules = policy("**/taxes/**");
+      const look = (
+        followsLinks: boolean,
+      ): ReturnType<ExclusionPolicy["findCustomExcludedUnder"]> =>
+        rules.findCustomExcludedUnder(workspace, { until: later(), followsLinks });
+      expect(await look(false)).toEqual({ places: [], complete: true });
+      const { places } = await look(true);
+      expect(places).toHaveLength(1);
+      expect(places[0]?.path).toMatch(/\/taxes$/);
+      // One that is a link itself is a private place like any other.
+      symlinkSync(outside, join(workspace, "taxes"));
+      rules.forgetFolders();
+      expect((await look(false)).places).toHaveLength(1);
+      // Two that lead to one another are not gone round for ever.
+      const none = await policy("**/nowhere/**").findCustomExcludedUnder(workspace, {
+        until: later(),
+        followsLinks: true,
+      });
+      expect(none).toEqual({ places: [], complete: true });
+    },
+  );
+
+  it("is told of a file by its name alone, which need not be on disk", () => {
+    const placeOf = policy("**/taxes/**").privateNamesBelow(workspace);
+    expect(placeOf?.("a/b/taxes/2026.txt")).toMatchObject({
+      below: "a/b/taxes",
+      place: { pattern: "**/taxes/**", folder: true },
+    });
+    expect(placeOf?.("a/b/taxes.txt")).toBeNull();
+    // A rule without a wildcard is found without looking, one about another folder never there.
+    expect(policy("taxes/**").privateNamesBelow(workspace)).toBeNull();
+    expect(policy("~/other/*/taxes/**").privateNamesBelow(workspace)).toBeNull();
   });
 
   it("is told apart when a package manager put it there, and from the names of branches", async () => {

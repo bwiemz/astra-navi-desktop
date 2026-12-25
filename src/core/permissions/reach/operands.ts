@@ -1,4 +1,5 @@
 import { isAbsolute, resolve } from "node:path";
+import type { PathPattern } from "./pathspecs.ts";
 
 /**
  * What a command names, compared with the places the user keeps private.
@@ -47,10 +48,31 @@ export interface Operand {
   from?: string;
   /** True when it may just as well be relative to a folder below that one. */
   loose?: boolean;
+  /** The links below it are gone through as well. */
+  followsLinks?: boolean;
   /** The top folder of the repository, when it is git that reads. */
   repository?: string;
+  /** The files the repository is told to ignore are read as well. */
+  ignored?: boolean;
+  /** Of what is below it, only the files that fit are read (`'*.txt'`). */
+  only?: PathPattern;
   /** What is left out of it (`:!taxes`). */
-  without?: readonly Target[];
+  without?: readonly PathPattern[];
+  /** What it shows is not on disk but in what git has kept: these say which files that is. */
+  kept?: readonly GitNames[];
+}
+
+/** A git command that says only the names of the files another one shows. */
+export interface GitNames {
+  args: readonly string[];
+  /** The folder it runs in. */
+  folder: string;
+  /** The folder its names are given from. */
+  from: string;
+  /** Where the repository is when the command line says so (`--git-dir`). */
+  gitDir?: string;
+  /** What to ask when git makes nothing of the first question; left out when that says enough. */
+  otherwise?: readonly (readonly string[])[];
 }
 
 /** An operand on disk: a folder or file that is known, then the names still to be matched. */
@@ -143,22 +165,6 @@ export function takesIn(
   return operand.lists ? "maybe" : "no";
 }
 
-/**
- * Whether something left out (`:!taxes`) covers a private place. Both are given by the names on
- * the way to them below the same folder; no names at all is that folder itself.
- */
-export function leavesOut(
-  names: readonly string[],
-  below: readonly string[],
-  caseInsensitive: boolean,
-): boolean {
-  // Everything in a folder is the folder.
-  const whole = names.at(-1) === ANY ? names.slice(0, -1) : names;
-  if (whole.length === 0) return true;
-  const pattern = namePattern(whole.join("/"), caseInsensitive);
-  return below.some((_, index) => pattern.test(below.slice(0, index + 1).join("/")));
-}
-
 export type ReadArg = { flag: string; value: string | null } | { operand: string };
 
 /** Which of a program's flags take a value: letters, and long names. */
@@ -192,6 +198,8 @@ export class ReadArgs {
           i += 1;
           this.items.push({ flag, value: args[i] ?? "" });
         } else this.items.push({ flag, value: null });
+      } else if (/^-\d+$/.test(arg)) {
+        this.items.push({ flag: arg.slice(1), value: null });
       } else if (arg.startsWith("-") && arg.length > 1) {
         for (let at = 1; at < arg.length; at += 1) {
           const flag = arg[at] ?? "";

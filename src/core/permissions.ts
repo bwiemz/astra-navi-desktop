@@ -111,12 +111,25 @@ export async function commandEffect(
   return commandEffectImpl(command, context);
 }
 
+/** How long a command's folders are looked through when nobody is waiting for the answer. */
+const UNHURRIED_MS = 30_000;
+
 /**
- * True when this command, run by her directly, would need no question: it only reads,
- * and it touches no private place.
+ * True when this command, run by her directly, would need no question: it only reads or reports,
+ * and it touches no private place. For one that is run again and again with nobody there to ask,
+ * so it throws when that could not be told: a slow disk is no reason to take it for one that may
+ * not run.
  */
-export async function runsWithoutAsking(command: string, context: PolicyContext): Promise<boolean> {
-  return runsWithoutAskingImpl(command, context);
+export async function runsWithoutAsking(
+  command: string,
+  context: PolicyContext,
+  patienceMs = UNHURRIED_MS,
+): Promise<boolean> {
+  const runs = await runsWithoutAskingImpl(command, context, patienceMs);
+  if (runs !== null) return runs;
+  throw new Error(
+    "The folders this check goes through could not all be compared with the privacy rules in time. A check that looks in a smaller folder can be.",
+  );
 }
 
 export async function toolVerdict(
