@@ -734,6 +734,23 @@ describe("rollbacks that stay refused", () => {
     expect((await look(running, respin, T0 + 5 * DAY, store)).status).toBe("update-available");
   });
 
+  it("tells in plain words that a higher version was signed before a lower one seen earlier", async () => {
+    const { store } = await floorStore();
+    const patch = signedAt("1.0.1", T0 + 5 * DAY);
+    const higher = signedAt("1.0.2", T0);
+    expect((await look("1.0.0", { latest: patch }, T0 + 6 * DAY, store)).latestVersion).toBe("1.0.1");
+    const res = await look("1.0.0", { latest: higher }, T0 + 7 * DAY, store);
+    expect(res.status).toBe("error");
+    expect(res.errorCode).toBe("SEQUENCE_ROLLBACK");
+    expect(res.reason).toContain("newest release published now is v1.0.2, but it was signed before v1.0.1");
+    expect(res.reason).not.toMatch(/TUF|sequenceNumber|manifest|floor|withdrawn|\d{10}/);
+    expect(vi.mocked(console.warn).mock.calls.flat().join("\n")).toMatch(/root floor \d{10}/);
+
+    // Signed again after that release, it is offered.
+    const respin = signedAt("1.0.2", T0 + 8 * DAY);
+    expect((await look("1.0.0", { latest: respin }, T0 + 9 * DAY, store)).latestVersion).toBe("1.0.2");
+  });
+
   it("refuses an older renewal of the same release", async () => {
     const { store } = await floorStore();
     expect((await look("1.0.0", { latest: renewedAt(newer, T0 + 20 * DAY) }, T0 + 21 * DAY, store)).status).toBe("update-available");
