@@ -420,20 +420,20 @@ describe("a file an undo puts back (restore-file)", () => {
     // The temporary name is made from a random id: here that id is known, and a link waits at
     // the name made from it, as one would where the name could be guessed.
     hooks.uuid = "0f0e0d0c-0b0a-4908-8706-050403020100";
-    const { untouched } = await plantDecoyLink(
-      `${file}.astra-undo-${process.pid}.${hooks.uuid}.tmp`,
-      dir,
-    );
+    const taken = `${file}.astra-undo-${process.pid}.${hooks.uuid}.tmp`;
+    const { untouched } = await plantDecoyLink(taken, dir);
 
-    const outcome = await manager.undo(record.snapshotId).then(
-      () => null,
-      (error: unknown) => error,
-    );
+    const outcome = await manager.undo(record.snapshotId);
 
     expect(await untouched()).toBe(true);
-    // The name is taken, so this undo cannot put the file back: it stops, and says so, and
+    expect((await lstat(taken)).isSymbolicLink()).toBe(true);
+    // The name is taken, so this undo cannot put the file back: it says so, for this file, and
     // the file is left as it was, never made a link.
-    expect(outcome).toMatchObject({ code: "EEXIST" });
+    expect(outcome).toMatchObject({
+      ok: false,
+      restoredPaths: [],
+      skippedPaths: [{ path: file, why: "unsafe", reason: expect.stringContaining("EEXIST") }],
+    });
     expect((await lstat(file)).isFile()).toBe(true);
     expect(await readFile(file, "utf8")).toBe("after\n");
   });

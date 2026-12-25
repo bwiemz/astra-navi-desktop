@@ -1,11 +1,9 @@
-import { lstat, mkdir, open, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { mkdir, open, stat, writeFile } from "node:fs/promises";
+import { basename, dirname } from "node:path";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { defineChatSessionFunction } from "../toolFunction.ts";
 import { verifyPostActionHealth, type MutatingOperationKind } from "../coactRouter.ts";
 import { isDocument, readDocument } from "../documents.ts";
-import { analyzeCommandSnapshotTargets } from "../dryRun.ts";
 import {
   commandEffect,
   resolveToolPath,
@@ -14,15 +12,13 @@ import {
 import type { DataClassification } from "../providers/types.ts";
 import {
   canonical,
-  isBroadPath,
   isInside,
   isPrivatePath,
-  isSensitivePath,
   sanitizeVisualText,
 } from "../riskRules.ts";
 import { verifyShellCommandPreExec } from "../runtimeTruth.ts";
 import { clip, isReadOnlyCommand, mayPrintOutsideText, runCommand } from "../shell.ts";
-import type { CommandSnapshotTargetPlan } from "../shellSnapshotTargets.ts";
+import { planCommandCopies, planUndoCopies } from "../snapshotUndo/capturePlan.ts";
 import { IMMUTABLE_SPEC_BLOCK_REASON, isImmutableFormalSpecPath } from "../tapProofTickets.ts";
 import {
   callSnapshotStore,
@@ -73,64 +69,20 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
           // change things gets an undo copy where one can be kept, and is noted as a change.
           const effect = await commandEffect(input.command, policy);
           if (!effect.onlyLooks && host.snapshotBeforeChange) {
-            const home = policy.home ?? homedir();
-            // A program the command does not name may change any file.
-            const targetPlan: CommandSnapshotTargetPlan =
-              effect.unseenProgram !== null
-                ? {
-                    determinable: false,
-                    candidates: [],
-                    reason: `it may run ${effect.unseenProgram}, which can change any file`,
-                  }
-                : analyzeCommandSnapshotTargets(input.command);
-            if (!targetPlan.determinable) {
+            const plan = await planCommandCopies(input.command, policy, effect.unseenProgram);
+            if ("unknown" in plan) {
               const refusal = await refusalIfNoUndoCopies(host, "command");
               if (refusal) return refusal;
-              undoWarning = `Warning: Undo is unavailable for this command because its target paths could not be determined ahead of time (${targetPlan.reason ?? "unknown targets"}).`;
+              undoWarning = `Warning: Undo is unavailable for this command because its target paths could not be determined ahead of time (${plan.unknown}).`;
             } else {
-              const candidatePaths: string[] = [];
-              const seen = new Set<string>();
-              const addSafeCandidate = async (
-                rawPath: string,
-                includeIfMissing: boolean,
-              ): Promise<void> => {
-                if (!rawPath || /^~[^/]/.test(rawPath)) return;
-                const expanded =
-                  rawPath === "~"
-                    ? home
-                    : rawPath.startsWith("~/") || rawPath.startsWith("~\\")
-                      ? join(home, rawPath.slice(2))
-                      : rawPath;
-                const absRaw = isAbsolute(expanded)
-                  ? expanded
-                  : resolve(policy.workspace, expanded);
-                const lInfo = await lstat(absRaw).catch(() => null);
-                if (lInfo?.isSymbolicLink()) return;
-                if (!lInfo && !includeIfMissing) return;
-                const resolved = await canonical(absRaw);
-                if (
-                  isBroadPath(resolved, home) ||
-                  isSensitivePath(resolved) ||
-                  isPrivatePath(resolved, policy)
-                ) {
-                  return;
-                }
-                if (!seen.has(resolved)) {
-                  seen.add(resolved);
-                  candidatePaths.push(resolved);
-                }
-              };
-
-              for (const cand of targetPlan.candidates) {
-                await addSafeCandidate(cand.path, cand.includeIfMissing);
-              }
-              if (candidatePaths.length > 0) {
+              if (plan.paths.length > 0) {
                 let snapFailed = false;
                 let snapError: unknown = null;
                 const snap = await host
                   .snapshotBeforeChange({
                     tool: TOOLS.runCommand,
-                    paths: candidatePaths,
+                    paths: plan.paths,
+                    leftOut: plan.leftOut,
                     command: input.command,
                     workspace: policy.workspace,
                     reason: input.why || "run_command",
@@ -153,6 +105,8 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
                 }
                 if (snap?.partial) {
                   partialSnapWarning = `Warning: Pre-change snapshot (${snap.snapshotId}) was partial or truncated; undo may be incomplete.`;
+                } else if (plan.leftOut.length > 0) {
+                  partialSnapWarning = `Warning: No undo copy was kept of ${plan.leftOut.map(({ path }) => path).join(", ")}; undo will not put that back.`;
                 }
               } else {
                 const refusal = await refusalIfNoUndoCopies(host, "command");
@@ -394,10 +348,12 @@ export function createWorkspaceAndWebTools(host: ToolHost): Partial<ChatSessionM
           if (host.snapshotBeforeChange) {
             let snapFailed = false;
             let snapError: unknown = null;
+            const plan = await planUndoCopies([{ path, includeIfMissing: true }], policy);
             const snap = await host
               .snapshotBeforeChange({
                 tool: TOOLS.writeFile,
-                paths: [path],
+                paths: plan.paths.length > 0 ? plan.paths : [path],
+                leftOut: plan.leftOut,
                 workspace: policy.workspace,
                 reason: "write_file",
               })

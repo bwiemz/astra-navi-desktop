@@ -1,0 +1,268 @@
+import { constants as fsConstants, type Stats } from "node:fs";
+import { access, lstat, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { PRIVATE_PLACE } from "../../shared/undoWords.ts";
+import type { PolicyContext } from "../permissions.ts";
+import { canonical, isPrivatePath, isSensitivePath } from "../riskRules.ts";
+import { analyzeCommandSnapshotTargets, type SnapshotTarget } from "../shellSnapshotTargets.ts";
+import {
+  assertSafeTarget,
+  collectDirectoryInventory,
+  DEFAULT_IGNORE_DIRS,
+  DEFAULT_MAX_FILES,
+  isBelow,
+  SnapshotTargetRefusedError,
+} from "./helpers.ts";
+import type { LeftOut, TargetRefusal } from "./types.ts";
+
+/**
+ * Which places an undo copy is made of before a change, and whether an undo by those copies
+ * certainly puts back all of it. What a question promises and what is then really copied both
+ * come from here: neither ever reads the command or the places in a way of its own.
+ */
+export interface CopyPlan {
+  /** What is copied: absolute, letter for letter as the names are on the disk. */
+  paths: string[];
+  /** What the change touches besides. An undo says that it is not put back. */
+  leftOut: LeftOut[];
+  /** Only then may a question promise an undo. */
+  whole: boolean;
+}
+
+/** Copies hold more than this; what a question promises stays well inside it. */
+const WHOLE_FITS = { places: 100, bytes: 32 * 1024 * 1024 };
+
+const NO_COPY = {
+  link: "It is a link, or lies behind one that is not followed; no copy was kept.",
+  special: "It is neither a file nor a folder; no copy was kept.",
+  unclear: "Where it is could not be made out; no copy was kept.",
+  ledElsewhere: "The command may have put a link there first and written through it.",
+  movedHere: "It was moved here from a place no copy was kept of, and may be the only one left.",
+  private: "It is private, and private places are never copied.",
+  broad: "It is a whole system or home folder; no copy was kept.",
+} as const;
+
+const errorCode = (error: unknown): string | undefined =>
+  (error as NodeJS.ErrnoException | null)?.code;
+
+/**
+ * Where the system finds the folder a name is written in, behind every link, as `/` parts it;
+ * null when that can't be said. Off Windows a `\` is a sign like any other in a name.
+ */
+async function realFolder(folder: string): Promise<string | null> {
+  const asItIs = (path: string): Promise<string | null> => realpath(path).catch(() => null);
+  if (sep === "/" && folder.includes("\\")) return asItIs(folder);
+  // A folder that is made on the way is named by its steps, and `..` leads out of it again.
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(folder)) return asItIs(folder);
+  return canonical(folder);
+}
+
+/** The place `text` names from `workspace`: the name itself, not what a link there leads to. */
+async function placeOf(text: string, workspace: string, home: string): Promise<string | null> {
+  const written = /^~(?:[\\/]|$)/.test(text)
+    ? home + text.slice(1)
+    : isAbsolute(text)
+      ? text
+      : sep === "/"
+        ? `${workspace}/${text}`
+        : resolve(workspace, text);
+  const trimmed = written.replace(sep === "/" ? /(?<=[^/])\/+$/ : /(?<=[^\\/:])[\\/]+$/, "");
+  const name = basename(trimmed);
+  if (name === "" || name === "." || name === "..") return realFolder(trimmed);
+  const folder = await realFolder(dirname(trimmed));
+  return folder === null ? null : join(folder, name);
+}
+
+/** Whether a file made anew can be given the owner that `info` has. */
+function canGiveBack(info: Stats): boolean {
+  const uid = process.getuid?.();
+  if (uid === undefined || uid === 0) return true;
+  return (
+    info.uid === uid &&
+    (info.gid === process.getgid?.() || process.getgroups?.().includes(info.gid) === true)
+  );
+}
+
+/** Whether names can be put into and taken out of the folder of `path`, or the next one above. */
+async function folderOpen(path: string): Promise<boolean> {
+  for (let at = dirname(path); ; at = dirname(at)) {
+    try {
+      await access(at, fsConstants.W_OK | fsConstants.X_OK);
+      return true;
+    } catch (error) {
+      if (errorCode(error) !== "ENOENT" || dirname(at) === at) return false;
+    }
+  }
+}
+
+/** `links`: a folder with links in it. */
+type Stands = "file" | "folder" | "links" | "link" | "unsure";
+
+/**
+ * The plan for a command she runs in `policy.workspace`, or why there can be none.
+ * `unseenProgram`: a program it may run that it does not name (`commandEffect`).
+ */
+export async function planCommandCopies(
+  command: string,
+  policy: PolicyContext,
+  unseenProgram: string | null,
+): Promise<CopyPlan | { unknown: string }> {
+  if (unseenProgram !== null) {
+    return { unknown: `it may run ${unseenProgram}, which can change any file` };
+  }
+  const { determinable, candidates, atOnce, reason } = analyzeCommandSnapshotTargets(command);
+  return determinable
+    ? planUndoCopies(candidates, policy, atOnce)
+    : { unknown: reason ?? "unknown targets" };
+}
+
+/** `atOnce`: parts of the change run at the same time, so the order of `targets` is not certain. */
+export async function planUndoCopies(
+  targets: readonly SnapshotTarget[],
+  policy: PolicyContext,
+  atOnce = false,
+): Promise<CopyPlan> {
+  const home = policy.home ?? homedir();
+  const { workspace } = policy;
+  const paths = new Set<string>();
+  const leftOut = new Map<string, LeftOut>();
+  let whole = targets.length > 0;
+  let bytes = 0;
+
+  const leaveOut = (path: string, reason: keyof typeof NO_COPY): void => {
+    const name = reason === "private" ? PRIVATE_PLACE : path;
+    leftOut.set(name, { path: name, reason: NO_COPY[reason] });
+  };
+  /** What an earlier part left at a place, and at or in which places a link may stand by then. */
+  const nowAt = new Map<string, Stands>();
+  const mayLead = new Set<string>();
+  const uncopied = new Set<string>();
+
+  /** What is copied or moved when its turn comes, `through` a link; a folder is looked through. */
+  const sourceAt = async (text: string, at: string | null, through: boolean): Promise<Stands> => {
+    if (at === null) return "unsure";
+    const made = nowAt.get(at);
+    if (made !== undefined) return made === "folder" ? "unsure" : made;
+    for (const changed of nowAt.keys()) {
+      if (isBelow(changed, at) || isBelow(at, changed)) return "unsure";
+    }
+    if (isSensitivePath(at) || isPrivatePath(at, policy)) return "unsure";
+    const info = await lstat(at).catch(() => null);
+    if (info === null) return "unsure";
+    if (info.isSymbolicLink()) {
+      if (!through && !/[\\/]$/.test(text)) return "link";
+      return (await stat(at).catch(() => null))?.isFile() ? "file" : "unsure";
+    }
+    if (info.isFile()) return "file";
+    if (!info.isDirectory()) return "unsure";
+    const inside = await collectDirectoryInventory(at, join(at, "\0"), FOLDER_LIMITS, {
+      maxInventory: DEFAULT_MAX_FILES,
+    });
+    if (inside.truncated || inside.captureErrors.length > 0 || inside.omittedEntries.length > 0) {
+      return "unsure";
+    }
+    bytes += inside.files.reduce((sum, file) => sum + file.sizeBytes, 0);
+    return inside.links.length > 0 ? "links" : "folder";
+  };
+
+  for (const target of atOnce ? [...targets, ...targets] : targets) {
+    const { path: text, way, from = [] } = target;
+    if (target.reads) continue;
+    const at = await placeOf(text, workspace, home);
+    if (at === null) {
+      leaveOut(text, "unclear");
+      continue;
+    }
+    const writtenInto = way === undefined || way === "copyLinks";
+    if ([...mayLead].some((link) => (link === at ? writtenInto : isBelow(link, at)))) {
+      leaveOut(at, "ledElsewhere");
+    }
+    let puts: Stands = "file";
+    let movedUncopied = false;
+    for (const source of from) {
+      const place = await placeOf(source, workspace, home);
+      const stands = await sourceAt(source, place, way === undefined);
+      if (stands !== "file") puts = stands;
+      movedUncopied ||= way === "move" && (place === null || uncopied.has(place));
+    }
+    if (way === "link" || (way !== undefined && puts !== "file" && puts !== "folder")) {
+      mayLead.add(at);
+    }
+    let info: Stats | null = null;
+    try {
+      info = await lstat(at);
+    } catch (error) {
+      const code = errorCode(error);
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        uncopied.add(at);
+        leaveOut(at, "unclear");
+        continue;
+      }
+    }
+    if (info === null ? !target.includeIfMissing : target.onlyNew === true) continue;
+    nowAt.set(
+      at,
+      (nowAt.get(at) ?? "file") !== "file" || way === "link"
+        ? "unsure"
+        : target.onlyNew
+          ? "folder"
+          : puts,
+    );
+    const left: keyof typeof NO_COPY | null = movedUncopied
+      ? "movedHere"
+      : info?.isSymbolicLink()
+        ? "link"
+        : info !== null && !info.isFile() && !info.isDirectory()
+          ? "special"
+          : null;
+    if (left !== null) {
+      uncopied.add(at);
+      leaveOut(at, left);
+      continue;
+    }
+    try {
+      // The very check the capture makes, so that it never refuses what is planned here.
+      await assertSafeTarget(
+        at,
+        {
+          snapshotRoot: workspace,
+          home,
+          privateDirs: policy.privateDirs ?? [],
+          platform: process.platform,
+        },
+        workspace,
+      );
+    } catch (error) {
+      const refusal: TargetRefusal | "unclear" =
+        error instanceof SnapshotTargetRefusedError ? error.refusal : "unclear";
+      uncopied.add(at);
+      leaveOut(at, refusal);
+      continue;
+    }
+    if (!paths.has(at)) bytes += info?.isFile() ? info.size : 0;
+    paths.add(at);
+    whole &&=
+      target.locks !== true &&
+      puts !== "unsure" &&
+      // A copy of a folder has limits, and one name of a file says nothing of its others.
+      (info === null || (info.isFile() && info.nlink === 1 && canGiveBack(info))) &&
+      (await folderOpen(at));
+  }
+  return {
+    paths: [...paths],
+    leftOut: [...leftOut.values()],
+    whole:
+      whole &&
+      leftOut.size === 0 &&
+      paths.size > 0 &&
+      paths.size <= WHOLE_FITS.places &&
+      bytes <= WHOLE_FITS.bytes,
+  };
+}
+
+const FOLDER_LIMITS = {
+  maxFilesPerDir: DEFAULT_MAX_FILES,
+  maxTotalBytesPerDir: WHOLE_FITS.bytes,
+  ignoreDirNames: new Set(DEFAULT_IGNORE_DIRS),
+};

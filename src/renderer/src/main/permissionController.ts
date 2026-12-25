@@ -5,7 +5,12 @@ import type {
   PermissionRiskLevel,
 } from "../../../shared/ipc.ts";
 import { ACTION_WORDS, QUESTION_WORDS } from "../../../shared/plainWords.ts";
-import { questionFactRows, type FactRow, type QuestionFacts } from "../../../shared/questionFacts.ts";
+import {
+  questionFactRows,
+  type FactRow,
+  type QuestionFacts,
+  type UndoFact,
+} from "../../../shared/questionFacts.ts";
 import {
   formatActionImpactCard,
   formatApprovalBudgetPauseCard,
@@ -26,6 +31,13 @@ const RISK_LABELS: Record<PermissionRiskLevel, string> = {
 
 const HER_WORDS = "Why, in her own words";
 const NOTE_WITH_IT = "What came with the question";
+
+const UNDO_TONES: Record<UndoFact["answer"], "snapshot" | "irreversible" | "read-only" | "warning"> = {
+  yes: "snapshot",
+  nothing: "read-only",
+  no: "irreversible",
+  unknown: "warning",
+};
 
 const CLICK_NEEDED = "This one needs a click on the button. Escape means no.";
 
@@ -360,9 +372,11 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
         permissionImpactActionTarget.textContent = `${impact.actionLabel} → ${impact.exactTarget}`;
       }
       if (permissionImpactReversibility) {
-        permissionImpactReversibility.dataset["tone"] = impact.reversibilityTone;
-        permissionImpactReversibility.textContent = impact.reversibilityBadge;
-        permissionImpactReversibility.title = impact.reversibilityDetail;
+        // The same answer as in the facts above: the preview only knows that a copy may be made.
+        const { answer, text, detail } = facts.undo;
+        permissionImpactReversibility.dataset["tone"] = UNDO_TONES[answer];
+        permissionImpactReversibility.textContent = text;
+        permissionImpactReversibility.title = detail ?? "";
       }
       if (permissionImpactBlastRadius) {
         permissionImpactBlastRadius.textContent = impact.blastRadiusSummary;

@@ -1,4 +1,5 @@
 import { posix } from "node:path";
+import type { ChangeWay, SnapshotTarget } from "./types.ts";
 
 export const FILE_MUTATING_SNAPSHOT_BINS = new Set([
   "touch",
@@ -35,12 +36,63 @@ export const DD_OPERAND_PREFIXES = [
   "status=",
 ];
 
+/** The options of `cp`, `mv` and `ln` in the order given, a long one as its letter. */
+function optionLetters(args: readonly string[]): string {
+  const LONG: Record<string, string> = {
+    "--archive": "a", "--no-dereference": "P", "--dereference": "L", "--recursive": "R",
+    "--link": "l", "--symbolic-link": "s", "--symbolic": "s",
+  }; // prettier-ignore
+  const end = args.indexOf("--");
+  return (end < 0 ? args : args.slice(0, end))
+    .map((arg) => LONG[arg] ?? (/^-[^-]/.test(arg) ? arg.slice(1) : ""))
+    .join("");
+}
+
+/** What `cp`, `mv` or `ln` leaves at its destination; undefined when it writes into it. */
+function wayOfCopying(bin: string, letters: string, args: readonly string[]): ChangeWay | undefined {
+  if (bin === "mv") return "move";
+  if (bin === "ln") return "link";
+  if (bin !== "cp") return undefined;
+  if (/[ls]/.test(letters)) return "link";
+  // The last of these counts; without any, links are only kept as links in whole folders.
+  const last = /.*([adPLH])/.exec(letters)?.[1];
+  if (last === undefined ? /[rR]/.test(letters) : "adP".includes(last)) return "copyLinks";
+  return args.includes("--remove-destination") ? "itself" : undefined;
+}
+
+/**
+ * True unless the mode given to `chmod` or `mkdir -m` certainly leaves the owner all of
+ * `needed` (`rw` for a file, `rwx` for a folder).
+ */
+function mayLock(mode: string, needed: "rw" | "rwx"): boolean {
+  if (/^[0-7]{3,4}$/.test(mode)) {
+    const owner = Number(mode.at(-3));
+    const bits = needed === "rw" ? 6 : 7;
+    return (owner & bits) !== bits;
+  }
+  return !mode.split(",").every((part) => /^(?:[ugoa]*\+[rwxXst]+|[go]+[-=][rwxXst]*)$/.test(part));
+}
+
+/** `windows`: a `\` parts the names of a path as `/` does. */
 export function extractFileMutatingTargets(
   bin: string,
   args: readonly string[],
-): { determinable: boolean; targets: string[]; reason?: string } {
+  windows: boolean = process.platform === "win32",
+): { determinable: boolean; targets: SnapshotTarget[]; reason?: string } {
   const positionals: string[] = [];
   let pastDoubleDash = false;
+  let locks = false;
+  /** Each a place on its own, changed in the same way. */
+  const each = (
+    paths: readonly string[],
+    how: Omit<SnapshotTarget, "path" | "includeIfMissing"> = {},
+  ): SnapshotTarget[] =>
+    paths.map((path) => ({
+      path,
+      includeIfMissing: true,
+      ...how,
+      ...(locks ? { locks: true } : {}),
+    }));
 
   if (bin === "rm" || bin === "rmdir" || bin === "mkdir" || bin === "touch" || bin === "tee" || bin === "shred" || bin === "truncate") {
     for (let i = 0; i < args.length; i += 1) {
@@ -66,12 +118,18 @@ export function extractFileMutatingTargets(
           return { determinable: false, targets: [], reason: `rmdir flag "${arg}" is unsupported for snapshotting` };
         }
         if (bin === "mkdir") {
-          if (/^-[pv]+$/.test(arg) || arg === "--parents" || arg === "--verbose" || /^--mode=.+$/.test(arg)) {
+          if (/^-[pv]+$/.test(arg) || arg === "--parents" || arg === "--verbose") {
+            continue;
+          }
+          const mode = /^--mode=(.+)$/.exec(arg)?.[1];
+          if (mode !== undefined) {
+            locks ||= mayLock(mode, "rwx");
             continue;
           }
           if (/^-[pv]*m$/.test(arg) || arg === "--mode") {
             if (i + 1 >= args.length) return { determinable: false, targets: [], reason: `mkdir "${arg}" missing mode` };
             i += 1;
+            locks ||= mayLock(args[i] ?? "", "rwx");
             continue;
           }
           return { determinable: false, targets: [], reason: `mkdir flag "${arg}" is unsupported for snapshotting` };
@@ -121,7 +179,13 @@ export function extractFileMutatingTargets(
     if (bin !== "tee" && positionals.length === 0) {
       return { determinable: false, targets: [], reason: `${bin} has no target paths` };
     }
-    return { determinable: true, targets: positionals };
+    return {
+      determinable: true,
+      targets: each(positionals, {
+        ...(bin === "rm" || bin === "rmdir" || bin === "mkdir" ? { way: "itself" } : {}),
+        ...(bin === "mkdir" ? { onlyNew: true } : {}),
+      }),
+    };
   }
 
   if (bin === "chmod" || bin === "chown" || bin === "chgrp") {
@@ -136,6 +200,7 @@ export function extractFileMutatingTargets(
       if (!pastDoubleDash && arg.startsWith("-") && arg !== "-") {
         if (bin === "chmod" && !hasReference && !hasModeOrOwner && /^-[rwxXstugo]+$/.test(arg)) {
           hasModeOrOwner = true;
+          locks = true;
           continue;
         }
         if (arg.startsWith("--reference=")) {
@@ -170,6 +235,7 @@ export function extractFileMutatingTargets(
       }
       if (!hasReference && !hasModeOrOwner) {
         hasModeOrOwner = true;
+        locks = bin !== "chmod" || mayLock(arg, "rw");
         continue;
       }
       positionals.push(arg);
@@ -177,10 +243,15 @@ export function extractFileMutatingTargets(
     if (positionals.length === 0) {
       return { determinable: false, targets: [], reason: `${bin} has no determinable target paths` };
     }
-    return { determinable: true, targets: positionals };
+    locks ||= hasReference;
+    return { determinable: true, targets: each(positionals) };
   }
 
   // cp, mv, ln, install
+  // The shell leaves a `~` after an option's `=` as it is: a folder of that name.
+  if (args.some((arg) => arg.startsWith("--target-directory=~"))) {
+    return { determinable: false, targets: [], reason: `${bin} target folder starts with a plain ~` };
+  }
   let targetDir: string | null = null;
   let hasNoTargetDir = false;
   let isInstallDirMode = false;
@@ -278,13 +349,28 @@ export function extractFileMutatingTargets(
     positionals.push(arg);
   }
 
-  const resolveInDir = (dir: string, srcs: readonly string[]): string[] | null => {
-    const dests: string[] = [];
+  const letters = optionLetters(args);
+  const way = wayOfCopying(bin, letters, args);
+  /** `src` ends up at `path`. */
+  const put = (path: string, src: string): SnapshotTarget => ({
+    path,
+    includeIfMissing: true,
+    ...(way === undefined ? {} : { way }),
+    // A symbolic link holds a name, and nothing of the file.
+    ...(way === "link" && letters.includes("s") ? {} : { from: [src] }),
+  });
+  const moved = (srcs: readonly string[]): SnapshotTarget[] =>
+    bin === "mv" ? each(srcs, { way: "itself" }) : [];
+
+  const resolveInDir = (dir: string, srcs: readonly string[]): SnapshotTarget[] | null => {
+    const dests: SnapshotTarget[] = [];
     for (const src of srcs) {
-      const cleaned = src.replace(/\\/g, "/").replace(/(?<!\/)\/+$/, "");
+      const cleaned = (windows ? src.replace(/\\/g, "/") : src).replace(/(?<!\/)\/+$/, "");
       const base = posix.basename(cleaned);
       if (!base || base === "." || base === "..") return null;
-      dests.push(posix.join(dir, base));
+      // Behind a link, `..` is not the folder that the text names.
+      const folder = /(?:^|\/)\.\.(?:\/|$)/.test(dir) ? `${dir}/${base}` : posix.join(dir, base);
+      dests.push(put(folder, src));
     }
     return dests;
   };
@@ -297,17 +383,14 @@ export function extractFileMutatingTargets(
     if (!dests) {
       return { determinable: false, targets: [], reason: `${bin} source basename could not be resolved in target directory` };
     }
-    return {
-      determinable: true,
-      targets: bin === "mv" ? [...positionals, ...dests] : dests,
-    };
+    return { determinable: true, targets: [...moved(positionals), ...dests] };
   }
 
   if (isInstallDirMode) {
     if (positionals.length === 0) {
       return { determinable: false, targets: [], reason: "install -d missing directory arguments" };
     }
-    return { determinable: true, targets: positionals };
+    return { determinable: true, targets: each(positionals) };
   }
 
   if (positionals.length < 2) {
@@ -319,10 +402,7 @@ export function extractFileMutatingTargets(
   if (positionals.length === 2) {
     const src = positionals[0] ?? "";
     const dst = positionals[1] ?? "";
-    return {
-      determinable: true,
-      targets: bin === "mv" ? [src, dst] : [dst],
-    };
+    return { determinable: true, targets: [...moved([src]), put(dst, src)] };
   }
   const destDir = positionals[positionals.length - 1] ?? "";
   const srcs = positionals.slice(0, -1);
@@ -330,8 +410,5 @@ export function extractFileMutatingTargets(
   if (!dests) {
     return { determinable: false, targets: [], reason: `${bin} multi-source destination could not be resolved` };
   }
-  return {
-    determinable: true,
-    targets: bin === "mv" ? [...srcs, ...dests] : dests,
-  };
+  return { determinable: true, targets: [...moved(srcs), ...dests] };
 }

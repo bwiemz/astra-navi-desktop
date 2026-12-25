@@ -288,7 +288,7 @@ describe("a line cmd.exe runs as more than one command, on Windows", () => {
       // know (and stops): a copy of each covers both.
       ["rm a/b/c.txt && rmdir a/b && rmdir a && touch a", ["a/b/c.txt", "a/b", "a"]],
       // cmd.exe's own mkdir makes a folder named -p as well.
-      ["rm -rf a && mkdir -p a/b && echo NEW > a/b/d.txt", ["a/b/d.txt", "a", "a/b", "-p"]],
+      ["rm -rf a && mkdir -p a/b && echo NEW > a/b/d.txt", ["a", "a/b", "a/b/d.txt", "-p"]],
       ["mkdir -p a/b", ["a/b", "-p", "a"]],
       // The readings name other files: a copy is kept of every file either names (the POSIX
       // reading's first), so whatever cmd.exe changes has one.
@@ -304,7 +304,8 @@ describe("a line cmd.exe runs as more than one command, on Windows", () => {
       expect({
         line,
         determinable: plan.determinable,
-        paths: plan.candidates.map((c) => c.path),
+        // In the order the line changes them; one that is changed twice is named twice.
+        paths: [...new Set(plan.candidates.map((c) => c.path))],
       }).toEqual({ line, determinable: true, paths });
     }
   });

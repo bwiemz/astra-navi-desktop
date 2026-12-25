@@ -16,7 +16,7 @@ import type { Recall } from "../recall.ts";
 import type { PermissionRiskLevel, VisualCaptureTarget } from "../riskRules.ts";
 import type { RepairHint } from "../selfRepair/supervisor.ts";
 import type { SkillMdLoader } from "../skillMdLoader.ts";
-import type { SnapshotUndoManager, UndoResult } from "../snapshotUndo.ts";
+import type { LeftOut, SnapshotUndoManager, UndoResult } from "../snapshotUndo.ts";
 import type { TracedCall } from "../trace.ts";
 import type { TurnBudget } from "../turnBudget.ts";
 import type { TapProofTicketGate, VHarnessTurnHandle } from "../vharnessKernel.ts";
@@ -174,6 +174,8 @@ export interface ToolHost {
   snapshotBeforeChange?(req: {
     tool: string;
     paths: readonly string[];
+    /** What the change touches besides, which no copy is kept of: an undo says so. */
+    leftOut?: readonly LeftOut[];
     command?: string;
     workspace?: string;
     reason: string;

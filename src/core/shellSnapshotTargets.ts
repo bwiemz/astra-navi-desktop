@@ -27,6 +27,7 @@ import type {
   CommandSnapshotTargetPlan,
   NotDetermined,
   ParsedShellCandidates,
+  SnapshotTarget,
   TargetsOrReason,
 } from "./shellSnapshotTargets/types.ts";
 import {
@@ -41,6 +42,7 @@ export type {
   CommandSnapshotTargetPlan,
   ParsedShellCandidates,
   ParsedShellSegment,
+  SnapshotTarget,
 } from "./shellSnapshotTargets/types.ts";
 
 /**
@@ -99,6 +101,10 @@ export function analyzeCommandSnapshotTargets(
       reason: "shell expansion, variables, or globs prevent determining target paths ahead of time",
     };
   }
+  // Quoted, it is a folder of that name; the words read below no longer show which it was.
+  if (!windows && /["'\\]~/.test(command)) {
+    return { determinable: false, candidates: [], reason: "a quoted ~ is not the home folder" };
+  }
   const found = new SnapshotTargets();
   const posixUnknown = addPosixReadingTargets(command, found, windows);
   if (posixUnknown !== null) {
@@ -150,7 +156,12 @@ export function analyzeCommandSnapshotTargets(
       reason: "no target paths could be determined ahead of time",
     };
   }
-  return { determinable: true, candidates: found.candidates };
+  return {
+    determinable: true,
+    candidates: found.candidates,
+    // A `|` inside quotes counts too: then the order is only taken as less certain than it is.
+    ...(/(?<!\|)\|(?!\|)/.test(command) ? { atOnce: true } : {}),
+  };
 }
 
 /**
@@ -171,14 +182,16 @@ function addPosixReadingTargets(
   }
   const replaced = replacedProgram(parsed.segments);
   if (replaced !== null) return replaced;
-  for (const redir of parsed.redirectTargets) {
-    if (/^~[^/\\]/.test(redir)) {
-      return { reason: "other-user home redirection cannot be deterministically snapshotted" };
-    }
-    if (windows && /^nul$/i.test(redir)) continue;
-    if (!found.add(redir, true)) return CONTROL_CHAR;
-  }
   for (const seg of parsed.segments) {
+    // Its redirections are opened before it runs.
+    for (const { op, target } of seg.redirects) {
+      if (HARMLESS_REDIRECT_DEVICES.has(target)) continue;
+      if (/^~[^/\\]/.test(target)) {
+        return { reason: "other-user home redirection cannot be deterministically snapshotted" };
+      }
+      if (windows && /^nul$/i.test(target)) continue;
+      if (!found.add(redirected(op, target))) return CONTROL_CHAR;
+    }
     if (seg.args.some((a) => /^~[^/\\]/.test(a))) {
       return { reason: "other-user home argument cannot be deterministically snapshotted" };
     }
@@ -186,10 +199,10 @@ function addPosixReadingTargets(
       if (seg.redirects.length === 0) return { reason: "no target command or redirection" };
       continue;
     }
-    const plan = commandTargets(seg.bin, seg.args, false);
+    const plan = commandTargets(seg.bin, seg.args, windows, false);
     if (!("targets" in plan)) return plan;
     for (const target of plan.targets) {
-      if (!found.add(target.path, target.includeIfMissing)) return CONTROL_CHAR;
+      if (!found.add(target)) return CONTROL_CHAR;
     }
   }
   return null;
@@ -217,13 +230,13 @@ function addCmdReadingTargets(command: string, found: SnapshotTargets): NotDeter
   if (replaced !== null) return replaced;
   for (const { words, redirects, text } of segments) {
     // Every file it names, a file read with `<` among them: copying one changes nothing.
-    for (const { target } of redirects) {
+    for (const { op, target } of redirects) {
       if (/^nul$/i.test(target)) continue;
       if (HARMLESS_REDIRECT_DEVICES.has(target)) {
         return { reason: `${target} is a file at the top of the drive there` };
       }
       if (target.startsWith("~")) return { reason: "it expands no ~" };
-      if (!found.add(target, true)) return CONTROL_CHAR;
+      if (!found.add(redirected(op, target))) return CONTROL_CHAR;
     }
     const [bin = "", ...args] = words;
     // A path, or a name with signs cmd.exe reads by rules of its own (`@rm`, `;copy\..\rm`).
@@ -238,7 +251,7 @@ function addCmdReadingTargets(command: string, found: SnapshotTargets): NotDeter
       const plan = cmdOwnFolderTargets(own, args);
       if (!("targets" in plan)) return plan;
       for (const target of plan.targets) {
-        if (!found.add(target.path, target.includeIfMissing)) return CONTROL_CHAR;
+        if (!found.add(target)) return CONTROL_CHAR;
       }
       continue;
     }
@@ -250,15 +263,21 @@ function addCmdReadingTargets(command: string, found: SnapshotTargets): NotDeter
       };
     }
     for (const variant of [args, msys.slice(1)]) {
-      const plan = commandTargets(bin, variant, true);
+      const plan = commandTargets(bin, variant, true, true);
       if (!("targets" in plan)) return plan;
       for (const target of plan.targets) {
-        if (!found.add(target.path, target.includeIfMissing)) return CONTROL_CHAR;
+        if (!found.add(target)) return CONTROL_CHAR;
       }
     }
   }
   return null;
 }
+
+const redirected = (op: string, path: string): SnapshotTarget => ({
+  path,
+  includeIfMissing: true,
+  ...(/^\d?<$/.test(op) ? { reads: true } : {}),
+});
 
 /** The name a program is found by, of a word that may be its file. */
 const programName = (word: string): string =>
@@ -293,13 +312,14 @@ function replacedProgram(
 
 /**
  * The files one command changes (after `env`, `nice` and the like), by the rules of the GNU
- * tools, git, sed and dd; none for a command that only looks. On Windows (`windows`), the
- * `sort` found first on the search path is Windows' own, which writes the file after `/o`.
+ * tools, git, sed and dd; none for a command that only looks. As cmd.exe looks a program up
+ * (`byCmd`), the `sort` found first is Windows' own, which writes the file after `/o`.
  */
 function commandTargets(
   rawBin: string,
   rawArgs: readonly string[],
   windows: boolean,
+  byCmd: boolean,
 ): TargetsOrReason {
   const unwrapped = unwrapSegmentForSnapshot(rawBin, rawArgs);
   if (!unwrapped.ok) return { reason: unwrapped.reason };
@@ -338,14 +358,14 @@ function commandTargets(
     return { targets: [{ path: ofPath, includeIfMissing: true }] };
   }
   if (FILE_MUTATING_SNAPSHOT_BINS.has(bin)) {
-    const plan = extractFileMutatingTargets(bin, args);
+    const plan = extractFileMutatingTargets(bin, args, windows);
     if (!plan.determinable) {
       return { reason: plan.reason ?? `${bin} targets could not be determined` };
     }
-    return { targets: plan.targets.map((path) => ({ path, includeIfMissing: true })) };
+    return { targets: plan.targets };
   }
   if (READONLY_SNAPSHOT_SAFE_BINS.has(bin) && validateReadOnlyBinArgs(bin, args)) {
-    if (windows && bin === "sort" && args.some((arg) => arg.startsWith("/"))) {
+    if (byCmd && bin === "sort" && args.some((arg) => arg.startsWith("/"))) {
       return { reason: "Windows' own sort, found first, writes the file after /o" };
     }
     return { targets: [] };

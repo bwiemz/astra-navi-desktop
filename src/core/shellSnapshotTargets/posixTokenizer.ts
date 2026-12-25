@@ -22,13 +22,15 @@ export class SnapshotTargets {
   private readonly seen = new Set<string>();
 
   /** Adds a target; false, adding nothing, for one holding a line break. */
-  add(path: string, includeIfMissing: boolean): boolean {
-    if (!path) return true;
-    if (/[\r\n]/.test(path)) return false;
-    const key = `${path}\u0000${includeIfMissing ? "1" : "0"}`;
+  add(target: SnapshotTarget): boolean {
+    if (!target.path) return true;
+    if (/[\r\n]/.test(target.path)) return false;
+    const key = JSON.stringify(target);
     if (this.seen.has(key)) return true;
+    // Named again after a link may have come to stand there, it is another place.
+    if (target.way !== undefined && target.way !== "itself") this.seen.clear();
     this.seen.add(key);
-    this.candidates.push({ path, includeIfMissing });
+    this.candidates.push(target);
     return true;
   }
 }
