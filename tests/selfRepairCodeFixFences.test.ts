@@ -70,6 +70,19 @@ describe("fences against the real src", () => {
     }
   });
 
+  it("fences every module that reads a mission goal, its rules, and what a step changes", () => {
+    const isAboutMissions = (path: string): boolean => /^src\/core\/(?:mission(?!SubWorkers)|goalMission|durableHtn|codeSettings|settingsText|editableText)\w*\.ts$/.test(path);
+    const seen = new Set(["src/core/goalMissionDecomposer.ts", "src/core/durableHtnWorkers.ts"]);
+    for (const path of seen) {
+      for (const [, name] of readFileSync(join(REPO, path), "utf8").matchAll(/^(?:import|\})[^;]*? from "\.\/(\w+\.ts)";$/gm)) {
+        if (isAboutMissions(`src/core/${name ?? ""}`)) seen.add(`src/core/${name ?? ""}`);
+      }
+    }
+    expect(seen).toContain("src/core/missionLineProtections.ts");
+    expect(seen).toContain("src/core/codeSettings.ts");
+    expect([...seen].filter((path) => !FENCES.paths.some((glob) => matchesFence(path, glob)))).toEqual([]);
+  });
+
   it("matchesFence supports * without slash and a trailing /**", () => {
     expect(matchesFence("src/core/sealedFile.ts", "src/core/sealed*.ts")).toBe(true);
     expect(matchesFence("src/core/sealed/x.ts", "src/core/sealed*.ts")).toBe(false);
