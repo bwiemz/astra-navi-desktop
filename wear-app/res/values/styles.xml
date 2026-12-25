@@ -10,6 +10,7 @@
     <color name="watch_on_sky">#03131F</color>
     <color name="watch_blush">#FF8AC2</color>
     <color name="watch_sun">#FFC873</color>
+    <color name="watch_danger">#FF9384</color>
     <color name="watch_text">#EAF6FF</color>
     <color name="watch_soft">#ADC4E0</color>
     <color name="watch_line">#587AA6</color>

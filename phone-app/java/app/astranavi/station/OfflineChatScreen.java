@@ -176,12 +176,12 @@ final class OfflineChatScreen implements ScreenStack.Screen {
                             view -> recap()),
                     place);
         }
-        int waiting = 0;
         for (OfflineTurnQueue.Turn turn : turns) {
             talk.addView(mine(turn.said, false));
             Ui.add(talk, hers(turn.reply), 8f);
-            if (!turn.synced) waiting++;
         }
+        // Also those that are too far back to be shown.
+        int waiting = OfflineTurnQueue.pendingCount(activity);
         if (waiting > 0) Ui.add(talk, notOnPcYet(waiting), 4f);
         for (Said said : here) {
             talk.addView(mine(said.you, false));

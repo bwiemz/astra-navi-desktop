@@ -748,7 +748,7 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
     expect(wearRelay).toContain("MAX_RELAY_PAYLOAD_BYTES = 65_536");
     // Never persist plaintext PTT prompt prose to watch_station.xml SharedPreferences
     expect(wearRelay).toContain("sanitizeEnvelopeForPrefs(");
-    expect(wearRelay).toContain('if ("ptt".equals(op)) return null;');
+    expect(wearRelay).toContain('if ("talk".equals(op)) return null;');
     expect(wearRelay).toContain('obj.remove("text");');
 
     const watchMain = await readFile(join(WEAR_JAVA, "WatchMainActivity.java"), "utf8");
@@ -804,19 +804,26 @@ describe("Android Companion & Wear OS Watch Station security and architecture in
 
     // The phone passes on what the watch said as talk only, and to no other PC.
     const relay = await phoneFile("PhoneWearRelayService");
-    const passedOn = javaMethod(relay, "private static String buildPttJson(");
+    const passedOn = javaMethod(relay, "private static String buildTalkJson(");
     expect(passedOn).toContain('.put("talkFor", talkFor)');
     // The PC may have the words from the watch itself already: it knows them by the watch's id.
     expect(passedOn).toContain('.put("id", id)');
-    expect(relay).toContain("buildPttJson(targetId, text, talkFor)");
+    // The watch is told that she has them, and never what she says: nothing to wait for.
+    expect(passedOn).toContain('.put("waitForReplyMs", 0)');
+    expect(relay).toContain("buildTalkJson(targetId, text, talkFor)");
     expect(relay).toContain('String targetId = env.optString("id", "")');
     const unknown = relay.indexOf("if (!TALK_HASH.matcher(talkFor).matches()) {");
     expect(unknown).toBeGreaterThan(-1);
-    expect(unknown).toBeLessThan(relay.indexOf("buildPttJson("));
+    expect(unknown).toBeLessThan(relay.indexOf("buildTalkJson("));
     const other = relay.indexOf("!meantFor.equalsIgnoreCase(fingerprint)");
     expect(other).toBeGreaterThan(-1);
-    expect(other).toBeLessThan(relay.indexOf("buildPttJson("));
-    expect(await watchFile("WearPhoneRelayClient")).toContain('.put("pc", pc).put("talkFor", talkFor)');
+    expect(other).toBeLessThan(relay.indexOf("buildTalkJson("));
+    const envelope = await watchFile("WearPhoneRelayClient");
+    expect(envelope).toContain('.put("pc", pc).put("talkFor", talkFor)');
+    // A phone app up to beta 7 knows "ptt" and reads neither of the two: it must not know these words.
+    expect(javaMethod(envelope, "static RelayAttempt relayPttText(")).toContain('buildEnvelope("talk", id,');
+    expect(relay).toContain('if ("talk".equals(op)) {');
+    for (const source of [relay, envelope]) expect(source).not.toMatch(/"ptt"(?:\.equals|,)/);
   });
 
   it("tells a waiting question on the watch by the number the PC gives it, without an id", async () => {

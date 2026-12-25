@@ -1364,7 +1364,7 @@ const SPOKEN_STATUS_QUERY_RE =
   /^(?:(?:hey|ok|okay|astra(?:\s+navi)?|ai-?chan|please)[,\s]+)*(?:check|show(?:\s+me)?|what(?:['’]s|\s+is))\s+(?:the\s+)?(?:system|ship|pc|host|hardware)\s+status[\s.!?]*$/i;
 
 const MATH_LEADIN_RE =
-  /^(?:(?:hey|ok|okay|astra(?:\s+navi)?|ai-?chan|please|quick\s+question|tell\s+me|can\s+you(?:\s+tell\s+me)?|could\s+you(?:\s+tell\s+me)?)[,\s]+)*(?:what(?:['’]s|\s+is)|how\s+much\s+is|calculate|compute|evaluate|solve|work\s+out|find(?:\s+the\s+value\s+of)?)\s+/i;
+  /^(?:(?:hey|ok|okay|astra(?:\s+navi)?|ai-?chan|please|quick\s+question|tell\s+me|can\s+you|could\s+you)[,\s]+)*(?:what(?:['’]s|\s+is)|how\s+much\s+is|calculate|compute|evaluate|solve|work\s+out|find(?:\s+the\s+value\s+of)?)\s+/i;
 
 const MATH_TRAILER_RE = /(?:\s+(?:please|for\s+me|right\s+now|equals|equal))?[\s.!?]*$/i;
 

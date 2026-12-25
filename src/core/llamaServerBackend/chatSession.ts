@@ -514,6 +514,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
               },
               options.signal,
             );
+            if (fitted.trimmed) options.repeatedCalls?.ledger?.shortenedTo(fitted.messages);
             const effectiveMaxTokens =
               parseRetries > 0
                 ? Math.max(
@@ -698,6 +699,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
             if (folded.folded) {
               wire.splice(0, wire.length, ...folded.messages);
               this.foldTracker.recordExternalFold(folded);
+              options.repeatedCalls?.ledger?.shortenedTo(wire);
             }
             return {
               folded: folded.folded,

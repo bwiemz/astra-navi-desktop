@@ -7,7 +7,18 @@ import {
   type PathLike,
   type Stats,
 } from "node:fs";
-import { copyFile, lstat, mkdir, readdir, readFile, readlink, realpath } from "node:fs/promises";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readlink,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import { writeFileDurably } from "../durableFile.ts";
 import { processIsAlive, readFileNoFollow } from "../encryptedStore.ts";
@@ -230,9 +241,34 @@ export function defaultExec(
   });
 }
 
+const HASHED_AT_ONCE = 1024 * 1024;
+
 export async function sha256File(filePath: string): Promise<string> {
-  const data = await readFile(filePath);
-  return createHash("sha256").update(data).digest("hex");
+  const handle = await open(filePath, "r");
+  try {
+    const hash = createHash("sha256");
+    const { size } = await handle.stat();
+    const part = Buffer.allocUnsafe(Math.min(size + 1, HASHED_AT_ONCE));
+    for (;;) {
+      const { bytesRead } = await handle.read(part, 0, part.length, null);
+      if (bytesRead === 0) return hash.digest("hex");
+      hash.update(part.subarray(0, bytesRead));
+    }
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Reading more than this of one file takes seconds, and one that is mostly empty may hold far more. */
+const READ_WHOLE = 2 * 1024 ** 3;
+
+/**
+ * What tells whether a file is still what it was: the SHA-256 of what is in it, or, where that
+ * is too much to read, what the disk notes of its last change.
+ */
+export async function fingerprint(filePath: string): Promise<string> {
+  const { size, mtimeMs, ctimeMs } = await stat(filePath);
+  return size <= READ_WHOLE ? sha256File(filePath) : `disk ${size} ${mtimeMs} ${ctimeMs}`;
 }
 
 /** The names a path is made of. Off Windows a `\` is a sign in a name, and parts nothing. */
@@ -307,17 +343,19 @@ export interface FileMarks {
 
 export const modeOf = (info: Stats): number => info.mode & 0o7777;
 
-/** `inode` only where the same file has another name as well. */
+/** `inode` only where the same file has another name as well; `ino` whether or not it has. */
 export function marksOf(info: Stats): {
   mode: number;
   owner: FileOwner;
   mtimeMs: number;
+  ino: number;
   inode?: number;
 } {
   return {
     mode: modeOf(info),
     owner: [info.uid, info.gid],
     mtimeMs: info.mtimeMs,
+    ino: info.ino,
     ...(info.isFile() && info.nlink > 1 ? { inode: info.ino } : {}),
   };
 }
@@ -681,24 +719,35 @@ async function entriesNotText(folder: string): Promise<OmittedEntry[]> {
     }));
 }
 
-/** More than this left out of one folder is not looked through: it takes about 12 µs for each. */
-const MAX_LOOKED_AT = 50_000;
-
 /**
- * How each of them and everything in it looks without a file being opened: another text once any
- * of it was changed, by the date of its last change if by nothing else. Null from where on it is
- * too much.
+ * The time now by the clock of the disk that `folder` is on, which gives what is changed its
+ * date: that clock may lag behind this program's, or be another PC's.
  */
-export async function looksOf(entries: readonly OmittedEntry[]): Promise<(string | null)[]> {
-  const room = { left: MAX_LOOKED_AT };
-  const looks: (string | null)[] = [];
-  for (const entry of entries) looks.push(await lookOf(onDisk(entry), room));
-  return looks;
+export async function diskTime(folder: string): Promise<number> {
+  const mark = join(folder, `.time-${randomUUID()}`);
+  try {
+    await writeFile(mark, "", { flag: "wx", mode: 0o600 });
+    return (await lstat(mark)).mtimeMs;
+  } catch {
+    return Date.now();
+  } finally {
+    await rm(mark, { force: true }).catch(() => undefined);
+  }
 }
 
-async function lookOf(place: string | Buffer, room: { left: number }): Promise<string | null> {
-  room.left -= 1;
-  if (room.left < 0) return null;
+/** Looked through right after a change at most, at about 10 µs each. */
+export const LOOKED_AT_ONCE = 5_000;
+
+/**
+ * Whether anything of what is at `place`, and in it, was changed since a time (`diskTime`), by
+ * the dates the disk keeps: no file is opened. Null once more than `room` would have to be
+ * looked at.
+ */
+export async function changedSince(
+  place: string | Buffer,
+  from: number,
+  room: { left: number },
+): Promise<boolean | null> {
   // Names are taken byte for byte. Windows has none that are not text, and finds a long path
   // only by a string.
   const byBytes = sep === "/";
@@ -717,36 +766,37 @@ async function lookOf(place: string | Buffer, room: { left: number }): Promise<s
         });
       });
     });
-  const namesIn = (folder: string): Promise<string[] | null> =>
+  // One that is closed to her holds nothing that her command could change.
+  const namesIn = (folder: string): Promise<string[]> =>
     new Promise((resolvePromise) => {
       readdirCallback(found(folder), { encoding }, (error, names) => {
-        resolvePromise(error ? null : names.sort());
+        resolvePromise(error ? [] : names);
       });
     });
 
-  const hash = createHash("sha256");
-  const add = (name: string, info: Stats | null): void => {
-    const { mode, uid, gid, size, ino, mtimeMs, ctimeMs } = info ?? {};
-    hash.update(`${name}\0${[mode, uid, gid, size, ino, mtimeMs, ctimeMs].join(" ")}\n`);
+  const folders: string[] = [];
+  /** Whether one of them was changed. */
+  const oneOf = async (paths: readonly string[]): Promise<boolean> => {
+    for (const [index, info] of (await lookAt(paths)).entries()) {
+      if (!info) continue;
+      // Some disks keep whole seconds only, or every other one, and some hundredths.
+      const at = info.ctimeMs + (info.ctimeMs % 1000 === 0 ? 2000 : 20);
+      if (at >= from) return true;
+      if (info.isDirectory()) folders.push(paths[index] ?? "");
+    }
+    return false;
   };
-  const top = Buffer.from(place).toString(encoding);
-  const [info = null] = await lookAt([top]);
-  add("", info);
-  const folders = info?.isDirectory() ? [top] : [];
+  room.left -= 1;
+  if (room.left < 0) return null;
+  if (await oneOf([Buffer.from(place).toString(encoding)])) return true;
   for (let at = 0; at < folders.length; at += 1) {
     const folder = folders[at] ?? "";
-    const names = await namesIn(folder);
-    // Closed to her now, and as closed when it is looked at again.
-    hash.update(names === null ? "-" : `${names.length}:`);
-    const paths = (names ?? []).map((name) => folder + sep + name);
+    const paths = (await namesIn(folder)).map((name) => folder + sep + name);
     room.left -= paths.length;
     if (room.left < 0) return null;
-    for (const [index, inside] of (await lookAt(paths)).entries()) {
-      add(names?.[index] ?? "", inside);
-      if (inside?.isDirectory()) folders.push(paths[index] ?? "");
-    }
+    if (await oneOf(paths)) return true;
   }
-  return hash.digest("hex");
+  return false;
 }
 
 export async function collectDirectoryInventory(

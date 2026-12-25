@@ -64,8 +64,12 @@ export interface OrderList {
 export const ACTIVITY_PAGE = 100;
 export const MAX_ACTIVITY = 3_000;
 
-/** `partly`: some of it is back, and the rest can be tried again. */
-export type ActivityUndoState = "possible" | "partly" | "undone";
+/**
+ * `partly`: some of it is back, and the rest can be tried again. `undoneInPart`: some of it is
+ * back, and the rest never can be.
+ */
+export const ACTIVITY_UNDO_STATES = ["possible", "partly", "undoneInPart", "undone"] as const;
+export type ActivityUndoState = (typeof ACTIVITY_UNDO_STATES)[number];
 
 export interface ActivityEntry {
   readonly key: string;

@@ -15,8 +15,6 @@ final class OpusStreamCoordinator {
         SPEAKING,
         /** She was cut short and has stopped. */
         INTERRUPTED,
-        /** She has finished. */
-        DONE,
         /** The connection has ended. */
         CLOSED,
         /** This phone is not paired yet. */
@@ -29,6 +27,9 @@ final class OpusStreamCoordinator {
 
     interface Watcher {
         void stream(Stage stage);
+
+        /** She has finished. See {@link OpusVoiceStreamClient.Listener#onTurnComplete}. */
+        void answered(String heard, String reply);
     }
 
     private OpusStreamCoordinator() {}
@@ -87,10 +88,14 @@ final class OpusStreamCoordinator {
 
         /** One that was stopped or followed by another has nothing to say any more. */
         private void say(Stage stage) {
+            tell(() -> watcher.stream(stage));
+        }
+
+        private void tell(Runnable news) {
             activity.root.post(
                     () -> {
                         if (!activity.alive() || activity.opusStreamClient != client) return;
-                        watcher.stream(stage);
+                        news.run();
                     });
         }
 
@@ -122,8 +127,8 @@ final class OpusStreamCoordinator {
         }
 
         @Override
-        public void onTurnComplete(String mood) {
-            say(Stage.DONE);
+        public void onTurnComplete(String heard, String reply) {
+            tell(() -> watcher.answered(heard, reply));
         }
 
         @Override

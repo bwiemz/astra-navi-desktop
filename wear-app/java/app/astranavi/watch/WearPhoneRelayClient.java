@@ -23,7 +23,7 @@ import org.json.JSONObject;
 /**
  * Companion Bluetooth RFCOMM / local paired-phone relay client for Wear OS Watch Station.
  *
- * Allows the watch to relay ptt, approve/deny (NEVER pcOnly!), decide_recovery (NEVER pcOnly!),
+ * Allows the watch to relay talk, approve/deny (NEVER pcOnly!), decide_recovery (NEVER pcOnly!),
  * and handoff_open requests through the paired Android phone (PhoneWearRelayService) whenever
  * the watch lacks direct Wi-Fi or Tailscale connectivity.
  */
@@ -164,6 +164,9 @@ final class WearPhoneRelayClient {
     }
 
     /**
+     * Not named "ptt": phone apps up to beta 7 know that, and read neither for which PC the words
+     * are nor whose they are.
+     *
      * @param pc the PC these words were said to: a phone that belongs to another one refuses them
      * @param id the one they were sent to the PC with, which may have them without having answered
      */
@@ -179,7 +182,7 @@ final class WearPhoneRelayClient {
                 meantFor(
                         pc,
                         WatchTalk.hash(context),
-                        buildEnvelope("ptt", id, false, false, clipped, ""));
+                        buildEnvelope("talk", id, false, false, clipped, ""));
         return dispatchEnvelope(context, env);
     }
 
@@ -323,14 +326,14 @@ final class WearPhoneRelayClient {
 
     /**
      * Strips user prose before storing any relay envelope in plaintext SharedPreferences.
-     * Never persists op="ptt" envelopes or any "text" field to watch_station.xml.
+     * Never persists op="talk" envelopes or any "text" field to watch_station.xml.
      */
     private static String sanitizeEnvelopeForPrefs(String envelopeJson) {
         if (envelopeJson == null || envelopeJson.isEmpty()) return null;
         try {
             JSONObject obj = new JSONObject(envelopeJson);
             String op = obj.optString("op", "");
-            if ("ptt".equals(op)) return null;
+            if ("talk".equals(op)) return null;
             obj.remove("text");
             return obj.toString();
         } catch (Exception ignored) {

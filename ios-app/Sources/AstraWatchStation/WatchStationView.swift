@@ -1090,8 +1090,8 @@ private struct WatchTalkPage: View {
     }
 }
 
-/// One question of hers, whole: what it is, why, and exactly what will run. The answers come
-/// after the end of the command, the safe one first.
+/// One question of hers, whole: what it is, what the PC has checked about it, exactly what will
+/// run, and why she asks. The answers come after the end of it, the safe one first.
 private struct WatchQuestionPage: View {
     let question: WatchQuestion
     let isBusy: Bool
@@ -1123,14 +1123,18 @@ private struct WatchQuestionPage: View {
                 Text(heading)
                     .font(WatchType.small)
                     .foregroundStyle(Color.watchSun)
-                Text(question.title)
+                Text(question.shown(question.title))
                     .font(WatchType.title)
                     .foregroundStyle(Color.watchText)
                     .accessibilityAddTraits(.isHeader)
-                if !question.why.isEmpty {
-                    Text(question.why)
-                        .font(WatchType.small)
-                        .foregroundStyle(Color.watchSoft)
+                if let facts = question.facts {
+                    fact("What it touches", facts.touches)
+                    fact("Can it be undone?", facts.undo)
+                    fact("Is anything sent?", facts.sent)
+                    if question.place != .here { hers(facts) }
+                } else {
+                    if !question.why.isEmpty { soft(question.why) }
+                    soft(QuestionFacts.missing)
                 }
                 bottom
             }
@@ -1152,19 +1156,59 @@ private struct WatchQuestionPage: View {
         }
     }
 
+    private func soft(_ text: String) -> some View {
+        Text(text)
+            .font(WatchType.small)
+            .foregroundStyle(Color.watchSoft)
+    }
+
+    private func fact(_ name: String, _ answer: QuestionFacts.Answer) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            soft(name)
+            Text(question.shown(answer.text))
+                .font(WatchType.body)
+                .foregroundStyle(ink(answer.tone))
+        }
+        .accessibilityElement(children: .combine)
+        .privacySensitive()
+    }
+
+    private func ink(_ tone: QuestionFacts.Tone) -> Color {
+        switch tone {
+        case .plain, .ok: return Color.watchText
+        case .care: return Color.watchSun
+        case .final: return Color.watchDanger
+        }
+    }
+
+    @ViewBuilder
+    private func besides(_ facts: QuestionFacts) -> some View {
+        ForEach(Array(facts.warnings.enumerated()), id: \.offset) { _, warning in
+            Text(warning)
+                .font(WatchType.small)
+                .foregroundStyle(Color.watchSun)
+        }
+        if !question.why.isEmpty { soft("Why: \(question.why)") }
+        hers(facts)
+    }
+
+    @ViewBuilder
+    private func hers(_ facts: QuestionFacts) -> some View {
+        if !facts.herWords.isEmpty { soft("She says: \(question.shown(facts.herWords))") }
+    }
+
     @ViewBuilder
     private var bottom: some View {
         switch question.place {
         case .here:
             if !question.command.isEmpty {
-                Text("Exactly what will run")
-                    .font(WatchType.small)
-                    .foregroundStyle(Color.watchSoft)
+                soft(question.facts?.exact.label ?? "Exactly what will run")
                 Text(question.command)
                     .font(WatchType.command)
                     .foregroundStyle(Color.watchText)
                     .privacySensitive()
             }
+            if let facts = question.facts { besides(facts) }
             if let result {
                 WatchResult(text: result, onClose: onCloseResult)
             }
@@ -1172,12 +1216,12 @@ private struct WatchQuestionPage: View {
                 .buttonStyle(.watchQuiet)
                 .disabled(isBusy || !isAwake)
             Button(isBusy ? "One moment" : "Allow once") { onAnswer(true) }
-                .buttonStyle(.watchMain)
+                .buttonStyle(question.facts?.undo.tone == .final ? .watchFinal : .watchMain)
                 .disabled(isBusy || !isAwake)
         case .onThePhone:
-            elsewhere("Read it on your phone", "The command is too long for a watch.", "iphone")
+            elsewhere("Read it on your phone", "It is too long for a watch.", "iphone")
         case .atThePC:
-            elsewhere("Answer this at your PC", WatchStationViewModel.pcOnlyWords, "desktopcomputer")
+            elsewhere("Answer this at your PC", atThePC ?? WatchStationViewModel.pcOnlyWords, "desktopcomputer")
         case .wholeAtThePC:
             elsewhere("Answer this at your PC", WatchStationViewModel.cutShortWords, "desktopcomputer")
         case .nowhere:
@@ -1185,14 +1229,18 @@ private struct WatchQuestionPage: View {
         }
     }
 
+    /// Why only the PC may answer it, when the PC says so.
+    private var atThePC: String? {
+        guard let reason = question.facts?.pcOnlyReason, !reason.isEmpty else { return nil }
+        return question.shown(reason)
+    }
+
     private func elsewhere(_ title: String, _ why: String, _ icon: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Label(title, systemImage: icon)
                 .font(WatchType.title)
                 .foregroundStyle(Color.watchSun)
-            Text(why)
-                .font(WatchType.small)
-                .foregroundStyle(Color.watchSoft)
+            soft(why)
         }
         .accessibilityElement(children: .combine)
     }

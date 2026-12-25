@@ -68,7 +68,8 @@ export const FENCES: {
     // What a command line does: permissions, exclusions and the facts all go by these readers.
     "src/core/shellWords.ts",
     "src/core/shellTree.ts",
-    "src/core/commandKinds.ts",
+    "src/core/commandWords.ts",
+    "src/core/deeds.ts",
     "src/core/commandSteps.ts",
     "src/core/clusterTurnLedger.ts",
     "src/core/madeSince.ts",

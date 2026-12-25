@@ -150,10 +150,12 @@ describe("her voice in a process of its own", () => {
       let complained = 0;
       owner.stdout.on("data", (chunk: Buffer) => (told += chunk.toString()));
       owner.stderr.on("data", (chunk: Buffer) => (complained += chunk.length));
+      // The voice process holds the same stderr: it closes once neither of the two is left. On
+      // Windows both end at once, and that may be told before the exit is.
+      const bothGone = once(owner.stderr, "close");
       await once(owner, "exit");
       const killedAt = performance.now();
-      // The voice process holds the same stderr: it closes once neither of the two is left.
-      await once(owner.stderr, "close");
+      await bothGone;
       const outlivedMs = performance.now() - killedAt;
       const { pid, clauseMs } = JSON.parse(told) as { pid: number; clauseMs: number };
       await vi.waitFor(() => expect(isGone(pid)).toBe(true), { timeout: 10_000 });
@@ -391,7 +393,7 @@ describe("her voice in a process of its own", () => {
   it("ends with the program that started it, however that ends, and holds no program open", async () => {
     const cacheDir = await modelFolder();
     const program = (ending: string): string => `
-      import { KokoroProcess } from ${JSON.stringify(join(import.meta.dirname, "../src/core/voice/kokoroProcess.ts"))};
+      import { KokoroProcess } from ${JSON.stringify(new URL("../src/core/voice/kokoroProcess.ts", import.meta.url).href)};
       const engine = new KokoroProcess(
         { cacheDir: ${JSON.stringify(cacheDir)}, quantization: "q8" },
         { hostPath: ${JSON.stringify(STAND_IN)} },

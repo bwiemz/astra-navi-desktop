@@ -18,6 +18,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import app.astranavi.core.QuestionFacts;
 
 /**
  * The few parts the watch's pages are made of. No text is smaller than 13 sp, and everything that
@@ -26,6 +27,8 @@ import android.widget.TextView;
 final class WatchUi {
     enum Level {
         FILLED,
+        /** To allow what cannot be taken back. */
+        FINAL,
         QUIET,
         TEXT
     }
@@ -91,6 +94,19 @@ final class WatchUi {
         return text(ctx, words, 13f, 400, R.color.watch_soft);
     }
 
+    /** An answer the PC has checked. Its text may hold any name, so it always runs from the left. */
+    static TextView fact(Context ctx, CharSequence words, QuestionFacts.Tone tone) {
+        int color =
+                switch (tone) {
+                    case PLAIN, OK -> R.color.watch_text;
+                    case CARE -> R.color.watch_sun;
+                    case FINAL -> R.color.watch_danger;
+                };
+        TextView view = text(ctx, words, 14f, 500, color);
+        view.setTextDirection(View.TEXT_DIRECTION_LTR);
+        return view;
+    }
+
     /** The small line that says what kind of page this is. */
     static TextView kind(Context ctx, CharSequence words) {
         return text(ctx, words, 13f, 600, R.color.watch_sun);
@@ -132,13 +148,18 @@ final class WatchUi {
         button.setStateListAnimator(null);
         button.setElevation(0f);
         int fill =
-                level == Level.FILLED
-                        ? ctx.getColor(R.color.watch_sky)
-                        : level == Level.QUIET ? ctx.getColor(R.color.watch_card) : Color.TRANSPARENT;
+                switch (level) {
+                    case FILLED -> ctx.getColor(R.color.watch_sky);
+                    case FINAL -> ctx.getColor(R.color.watch_danger);
+                    case QUIET -> ctx.getColor(R.color.watch_card);
+                    case TEXT -> Color.TRANSPARENT;
+                };
         int ink =
-                level == Level.FILLED
-                        ? R.color.watch_on_sky
-                        : level == Level.QUIET ? R.color.watch_text : R.color.watch_sky;
+                switch (level) {
+                    case FILLED, FINAL -> R.color.watch_on_sky;
+                    case QUIET -> R.color.watch_text;
+                    case TEXT -> R.color.watch_sky;
+                };
         int[][] states = {new int[] {-android.R.attr.state_enabled}, new int[] {}};
         button.setTextColor(
                 new ColorStateList(
