@@ -1555,7 +1555,10 @@ export class SnapshotUndoManager {
       if (overFolder) await rm(path, { recursive: true, force: true });
       await renameReplacing(tmp, path);
     } catch (err) {
-      await rm(tmp, { force: true }).catch(() => undefined);
+      // Where the name was taken nothing was made here, and what stands there is not hers.
+      if ((err as NodeJS.ErrnoException | null)?.code !== "EEXIST") {
+        await rm(tmp, { force: true }).catch(() => undefined);
+      }
       throw err;
     }
   }
