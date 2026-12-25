@@ -36,9 +36,12 @@ import {
   type MemoryKind,
   type MemoryStore,
 } from "./memory.ts";
+import { isHistoricalMemoryQuery } from "./memory/pastQuestion.ts";
 import { keyedDigest } from "./sealedColumns.ts";
 import { ftsQuery, ftsTrigramQuery, packVector, unpackVector, type HerStore } from "./store.ts";
 import type { VaultRagIndex, VaultSearchHit } from "./vaultRag.ts";
+
+export { isHistoricalMemoryQuery };
 
 export interface RecallChannelScores {
   semantic: number;
@@ -1341,14 +1344,6 @@ export async function onlyNew(
     fresh.push(candidate);
   });
   return fresh;
-}
-
-const HISTORICAL_MEMORY_QUERY_RE =
-  /\b(?:before\b|previously|formerly|used?\s+to|earlier\b|prior\b|old\b|former\b|past\b|previous\b|original(?:ly)?\b|histor(?:y|ical)|timeline|what\s+was\b|where\s+was\b|when\s+i\s+lived|was\s+i\b|did\s+i\b|back\s+in\b|in\s+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+20\d\d|in\s+20\d\d)\b|以前|前に|之前/i;
-
-/** Returns true when a user query asks about historical/past state rather than current state. */
-export function isHistoricalMemoryQuery(query: string): boolean {
-  return HISTORICAL_MEMORY_QUERY_RE.test(query);
 }
 
 const SUPERSEDE_TRANSITION_PATTERNS: readonly RegExp[] = [
