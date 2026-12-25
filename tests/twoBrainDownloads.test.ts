@@ -237,6 +237,88 @@ describe("the set-up's two brains after the app was closed", () => {
     await given;
     expect(other.getSnapshot().state).toBe("cancelled");
   });
+
+  /** The small one is on this PC and is checked again first, which takes its time. */
+  async function whileTheSmallOneIsChecked(): Promise<{
+    served: Served;
+    manager: TwoStageOnboardingManager;
+    activated: string[];
+    run: Promise<TwoStageOnboardingSnapshot>;
+  }> {
+    const small = randomBytes(8 * 1024 * 1024);
+    const better = randomBytes(256 * 1024);
+    const served = await serve({ small, standard: better });
+    const modelsDir = await modelsFolder();
+    await writeFile(join(modelsDir, "small.gguf"), small);
+    const activated: string[] = [];
+    const manager = new TwoStageOnboardingManager({
+      modelsDir,
+      allowedOrigins: [served.origin],
+      onActivateModel: ({ id }) => void activated.push(id),
+    });
+    const run = manager.start({
+      stage1Artifact: artifact(served, "small", small),
+      stage2Artifact: artifact(served, "standard", better),
+    });
+    return { served, manager, activated, run };
+  }
+
+  it.each(["cancel", "pause"] as const)(
+    "fetch nothing after pause, go on and %s, however quickly they were pressed",
+    async (last) => {
+      const { served, manager, activated, run } = await whileTheSmallOneIsChecked();
+      expect(manager.pause().state).toBe("paused");
+      const goingOn = manager.resume();
+      // Said at once, not when the stopped run has ended.
+      expect(manager.getSnapshot()).toMatchObject({
+        state: "stage1-downloading",
+        stage1: { phase: "downloading" },
+      });
+      const ended = last === "cancel" ? "cancelled" : "paused";
+      expect(manager[last]().state).toBe(ended);
+      await run;
+      expect((await goingOn).state).toBe(ended);
+      expect(manager.getSnapshot()).toMatchObject({ state: ended, stage1: { phase: ended } });
+      expect(served.asked).toEqual([]);
+      expect(activated).toEqual([]);
+
+      // And a press after that is a yes again.
+      expect((await manager.resume()).state).toBe("complete");
+      expect(served.asked).toEqual(["standard@0"]);
+      expect(activated).toEqual(["small", "standard"]);
+    },
+  );
+
+  it("are given up, not paused, when Cancel comes right after Pause", async () => {
+    const { manager, run } = await whileTheSmallOneIsChecked();
+    manager.pause();
+    manager.cancel();
+    await run;
+    expect(manager.getSnapshot()).toMatchObject({
+      state: "cancelled",
+      stage1: { phase: "cancelled" },
+      stage2: { phase: "cancelled" },
+    });
+  });
+
+  it("begin no second download that was paused while the small one was put to use", async () => {
+    const bytes = randomBytes(64 * 1024);
+    const served = await serve({ small: bytes, standard: bytes });
+    const manager = new TwoStageOnboardingManager({
+      modelsDir: await modelsFolder(),
+      allowedOrigins: [served.origin],
+      onActivateModel: ({ id }) => {
+        if (id === "small") manager.pause();
+      },
+    });
+    const end = await manager.start({
+      stage1Artifact: artifact(served, "small", bytes),
+      stage2Artifact: artifact(served, "standard", bytes),
+    });
+    expect(end).toMatchObject({ state: "paused", stage1: { phase: "ready" } });
+    expect(end.stage2?.phase).not.toBe("downloading");
+    expect(served.asked).toEqual(["small@0"]);
+  });
 });
 
 describe("the better one of the two", () => {

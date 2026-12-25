@@ -363,12 +363,14 @@ async function downloadPinnedFileInTurn(
   const fetchImpl = options.fetchImpl ?? fetch;
   const enableXet = options.enableXetCasHeaders !== false;
 
+  // It may have been stopped while another download of this file had its turn.
+  options.signal?.throwIfAborted();
   await mkdir(dirname(destPath), { recursive: true, mode: 0o700 });
 
   // Fast path: if already on disk and verified against pinned SHA-256, reuse immediately.
   const existingDestSize = await assertNotSymlink(destPath);
   if (existingDestSize > 0) {
-    const existingCheck = await fileMatchesPin(destPath, digest);
+    const existingCheck = await fileMatchesPin(destPath, digest, options.signal);
     if (existingCheck.ok) {
       await recordPinVerified(destPath, digest);
       return {
@@ -411,7 +413,7 @@ async function downloadPinnedFileInTurn(
   // Handle HTTP 416 Range Not Satisfiable (either already complete in .part or invalid offset).
   if (response.status === 416 && existingPartBytes > 0) {
     await response.body?.cancel().catch(() => undefined);
-    const partCheck = await fileMatchesPin(partPath, digest);
+    const partCheck = await fileMatchesPin(partPath, digest, options.signal);
     if (partCheck.ok) {
       await renameReplacing(partPath, destPath);
       await syncFolder(dirname(destPath));
@@ -533,7 +535,7 @@ async function downloadPinnedFileInTurn(
   }
 
   // Mandatory full-file `pinnedDigest.ts` SHA-256 verification BEFORE durable atomic rename!
-  const verified = await fileMatchesPin(partPath, digest);
+  const verified = await fileMatchesPin(partPath, digest, options.signal);
   if (!verified.ok) {
     await rm(partPath, { force: true });
     await rm(destPath, { force: true });
@@ -600,9 +602,9 @@ export class TwoStageOnboardingManager {
   private readonly options: TwoStageOnboardingManagerOptions;
   private readonly nowMs: () => number;
   private abortController: AbortController | null = null;
-  private pauseRequested = false;
-  private cancelRequested = false;
   private runningPromise: Promise<TwoStageOnboardingSnapshot> | null = null;
+  /** Asked for while a stopped run was still ending. A later pause or cancel takes it back. */
+  private startAfterRun: StartTwoStageWarmupInput | null = null;
   private lastStartInput: StartTwoStageWarmupInput | null = null;
 
   private overallState: TwoStageOnboardingSnapshot["state"] = "idle";
@@ -650,11 +652,12 @@ export class TwoStageOnboardingManager {
   /** What `downloadPinnedFileWithRange` reports for one of the two files, for each piece of it. */
   private noteProgress(
     at: "stage1" | "stage2",
+    signal: AbortSignal,
   ): NonNullable<ResumableDownloadOptions["onProgress"]> {
     return ({ receivedBytes, totalBytes, resumedFromBytes, bytesPerSec, etaSeconds, xetCas }) => {
       const stage = this[at];
       // Pieces that were on their way when it was paused or given up change nothing.
-      if (!isFetching(stage)) return;
+      if (signal.aborted || !isFetching(stage)) return;
       const phase = totalBytes > 0 && receivedBytes >= totalBytes ? "verifying" : "downloading";
       this[at] = {
         ...stage,
@@ -752,10 +755,8 @@ export class TwoStageOnboardingManager {
   }
 
   pause(): TwoStageOnboardingSnapshot {
-    if (this.abortController) {
-      this.pauseRequested = true;
-      this.abortController.abort();
-    }
+    this.startAfterRun = null;
+    this.abortController?.abort();
     if (isFetching(this.stage1)) this.stage1 = { ...this.stage1, phase: "paused" };
     if (isFetching(this.stage2)) this.stage2 = { ...this.stage2, phase: "paused" };
     if (
@@ -769,10 +770,8 @@ export class TwoStageOnboardingManager {
   }
 
   cancel(): TwoStageOnboardingSnapshot {
-    if (this.abortController) {
-      this.cancelRequested = true;
-      this.abortController.abort();
-    }
+    this.startAfterRun = null;
+    this.abortController?.abort();
     this.pendingStage2Ready = null;
     if (this.stage1 && this.stage1.phase !== "ready") {
       this.stage1 = { ...this.stage1, phase: "cancelled" };
@@ -859,6 +858,16 @@ export class TwoStageOnboardingManager {
     ];
   }
 
+  /** Takes `input` for what is fetched next; what is here of the same files still counts. */
+  private getReady(input: StartTwoStageWarmupInput): void {
+    this.lastStartInput = { ...input };
+    this.lastError = null;
+    this.startedAtMs ??= this.nowMs();
+    const [stage1, stage2] = this.stagesFor(input);
+    if (this.stage1?.artifact.fileName !== stage1.artifact.fileName) this.stage1 = stage1;
+    if (this.stage2?.artifact.fileName !== stage2.artifact.fileName) this.stage2 = stage2;
+  }
+
   /**
    * Starts (or resumes) the Two-Stage Instant-Warmup Pipeline:
    *   1. Downloads & SHA-256-verifies Stage 1 (`0.8B` instant warmup) and activates it immediately.
@@ -867,24 +876,27 @@ export class TwoStageOnboardingManager {
    */
   start(input: StartTwoStageWarmupInput = {}): Promise<TwoStageOnboardingSnapshot> {
     if (this.runningPromise) {
-      // A pause or a cancel takes a moment to end the run it stopped: what was asked for since
-      // then begins after it, instead of being taken for part of it.
-      return this.pauseRequested || this.cancelRequested
-        ? this.runningPromise.then(() => this.start(input))
-        : this.runningPromise;
+      if (!this.abortController?.signal.aborted) return this.runningPromise;
+      // A pause or a cancel takes a moment to end the run it stopped. What is asked for since
+      // then begins after it, unless it was taken back by then; it is shown at once.
+      const asked = { ...input };
+      this.startAfterRun = asked;
+      this.getReady(asked);
+      const next = this.stage1?.phase === "ready" ? "stage2" : "stage1";
+      const stage = this[next];
+      if (stage && stage.phase !== "ready") {
+        this[next] = { ...stage, phase: "downloading", error: null };
+        this.overallState =
+          next === "stage1" ? "stage1-downloading" : "stage1-ready-stage2-downloading";
+      }
+      this.emit();
+      return this.runningPromise.then(() =>
+        this.startAfterRun === asked ? this.start(asked) : this.getSnapshot(),
+      );
     }
 
-    this.lastStartInput = { ...input };
-    this.pauseRequested = false;
-    this.cancelRequested = false;
-    this.lastError = null;
-    if (this.startedAtMs === null) {
-      this.startedAtMs = this.nowMs();
-    }
-
-    const [stage1, stage2] = this.stagesFor(input);
-    if (this.stage1?.artifact.fileName !== stage1.artifact.fileName) this.stage1 = stage1;
-    if (this.stage2?.artifact.fileName !== stage2.artifact.fileName) this.stage2 = stage2;
+    this.startAfterRun = null;
+    this.getReady(input);
 
     const run = async (): Promise<TwoStageOnboardingSnapshot> => {
       this.abortController = new AbortController();
@@ -904,8 +916,9 @@ export class TwoStageOnboardingManager {
             allowedOrigins: this.options.allowedOrigins,
             enableXetCasHeaders: this.options.enableXetCasHeaders,
             signal,
-            onProgress: this.noteProgress("stage1"),
+            onProgress: this.noteProgress("stage1", signal),
           });
+          signal.throwIfAborted();
 
           this.stage1 = {
             ...this.stage1,
@@ -939,6 +952,8 @@ export class TwoStageOnboardingManager {
         }
 
         // ── Stage 2: Background Primary Model Download + Turn-Boundary Hot-Swap ─
+        // Stopped while the first one was put to use: the second one is not begun.
+        signal.throwIfAborted();
         if (this.stage2 && this.stage2.phase !== "ready") {
           this.overallState = "stage1-ready-stage2-downloading";
           this.stage2 = { ...this.stage2, phase: "downloading", error: null };
@@ -951,8 +966,9 @@ export class TwoStageOnboardingManager {
             allowedOrigins: this.options.allowedOrigins,
             enableXetCasHeaders: this.options.enableXetCasHeaders,
             signal,
-            onProgress: this.noteProgress("stage2"),
+            onProgress: this.noteProgress("stage2", signal),
           });
+          signal.throwIfAborted();
 
           this.stage2 = {
             ...this.stage2,
@@ -1007,18 +1023,8 @@ export class TwoStageOnboardingManager {
 
         return this.getSnapshot();
       } catch (error) {
-        if (this.pauseRequested) {
-          if (isFetching(this.stage1)) this.stage1 = { ...this.stage1, phase: "paused" };
-          if (isFetching(this.stage2)) this.stage2 = { ...this.stage2, phase: "paused" };
-          this.overallState = "paused";
-          this.emit();
-          return this.getSnapshot();
-        }
-        if (this.cancelRequested) {
-          this.overallState = "cancelled";
-          this.emit();
-          return this.getSnapshot();
-        }
+        // Whoever stopped it has said by now what holds instead, also when that is a new start.
+        if (signal.aborted) return this.getSnapshot();
         const safeMsg = withoutSecrets(error instanceof Error ? error.message : String(error)).slice(
           0,
           400,
