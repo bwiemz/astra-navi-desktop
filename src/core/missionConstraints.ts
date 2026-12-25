@@ -483,7 +483,28 @@ function extractCommandSubstitutions(input: string): string[] {
   return found;
 }
 
-const SHELL_CONTROL_LEAD_RE = /^(?:do|then|else|elif|if|while|until|!)\s+/i;
+const SHELL_CONTROL_LEAD_RE = /^(?:do|then|else|elif|if|while|until|!|time(?:\s+-p)?)\s+/i;
+
+/** `f() { npm test`, `function f { npm test`: the body runs when `f` does. */
+const SHELL_FUNCTION_LEAD_RE = /^(?:function\s+[\w-]+\s*(?:\(\s*\)\s*)?|[\w-]+\s*\(\s*\)\s*)(?=[{(])(?:\{\s+)?/;
+
+/** `case $x in a) npm test`, and `b) npm test` for the next branch. */
+const SHELL_CASE_BRANCH_RE = /^(?:case\s+.+?\s+in\s+\(?)?[^()'"]*\)\s*(?=\S)/;
+
+/** `xargs -n1 npm install` runs `npm install <what it was given>`. */
+function commandRunByXargs(part: string): string | null {
+  const lead = /^(?:\/[\w./-]*\/)?xargs\s+/i.exec(part);
+  if (!lead) return null;
+  let rest = part.slice(lead[0].length);
+  let placed = false;
+  for (let flag = /^-\S+\s+/.exec(rest); flag; flag = /^-\S+\s+/.exec(rest)) {
+    const name = flag[0].trim();
+    if (/^(?:-[Ii]|--replace)/.test(name)) placed = true;
+    rest = rest.slice(flag[0].length);
+    if (/^-[InPLdsaE]$/.test(name)) rest = rest.replace(/^\S+\s*/, "");
+  }
+  return rest ? (placed ? rest : `${rest} {}`) : null;
+}
 
 function unwrapShellGrouping(part: string): string | null {
   let trimmed = part.trim();
@@ -596,7 +617,9 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
           i += 1;
           continue;
         }
-        if (ch === ";" || ch === "|" || ch === "\n") {
+        // `npm test & git pull` is two commands; `2>&1` and `&>log` are one redirection each.
+        const background = ch === "&" && prev !== ">" && prev !== "<" && next !== ">";
+        if (ch === ";" || ch === "|" || ch === "\n" || background) {
           if (buf.trim()) parts.push(buf.trim());
           buf = "";
           continue;
@@ -614,6 +637,13 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
     if (controlStripped && controlStripped !== part) {
       expanded.push(...splitShellSubCommands(controlStripped, depth + 1));
     }
+    for (const inner of [
+      part.replace(SHELL_FUNCTION_LEAD_RE, ""),
+      part.replace(SHELL_CASE_BRANCH_RE, ""),
+      commandRunByXargs(part) ?? part,
+    ]) {
+      if (inner && inner !== part) expanded.push(...splitShellSubCommands(inner, depth + 1));
+    }
     const groupedInner = unwrapShellGrouping(part);
     if (groupedInner) {
       expanded.push(...splitShellSubCommands(groupedInner, depth + 1));
@@ -621,11 +651,16 @@ function splitShellSubCommands(rawCommand: string, depth = 0): string[] {
     for (const subCmd of extractCommandSubstitutions(part)) {
       expanded.push(...splitShellSubCommands(subCmd, depth + 1));
     }
+    // `sudo sh -c '...'`, `timeout 60 bash -c '...'`: read past whatever only starts the shell.
     const wrappedMatch =
       /^(?:\/[\w./-]*\/)?(?:sh|bash|zsh|dash)\s+-[a-z]*c\s+(.+)$/i.exec(part) ??
+      /^(?:sh|bash|zsh|dash)\s+-[a-z]*c\s+(.+)$/.exec(normalizeCommandToken(part)) ??
       /^(?:cmd(?:\.exe)?\s+\/c|powershell(?:\.exe)?\s+(?:-\w+\s+)*-command)\s+(.+)$/i.exec(part);
     if (wrappedMatch?.[1]) {
-      expanded.push(...splitShellSubCommands(stripWrappingQuotes(wrappedMatch[1]), depth + 1));
+      // What follows the quoted script (`> log`, `< list`, its arguments) is not part of it.
+      const quoted = /^(?:'([^']*)'|"((?:[^"\\]|\\.)*)")(?=\s)/.exec(wrappedMatch[1]);
+      const script = quoted ? (quoted[1] ?? quoted[2] ?? "") : stripWrappingQuotes(wrappedMatch[1]);
+      expanded.push(...splitShellSubCommands(script, depth + 1));
     }
     // Unwrap `bash Build.sh`, `sh ./Build.sh`, `pwsh -File Build.ps1` so forbidden script names match.
     const shellScriptMatch =

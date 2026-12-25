@@ -403,6 +403,51 @@ describe("package manager flags under a package.json rule", () => {
   });
 });
 
+describe("commands started from inside other shell forms", () => {
+  it.each([
+    "time (cd a; npm test)",
+    "f() { npm test; }; f",
+    "f() (npm test); f",
+    "function f { npm test; }; f",
+    "case x in x) npm test;; esac",
+    "case $x in\n a) echo;;\n b) npm test;;\nesac",
+    "xargs -I{} sh -c 'cd {}; npm test' < list",
+    "ls | xargs -n 1 npm test",
+    "npm run build & npm test",
+    "sudo sh -c 'npm test'",
+    "timeout 60 bash -c 'cd a && npm test'",
+    "nohup sh -c 'npm test' > log 2>&1 &",
+  ])("finds the test run in: %s", (command) => {
+    expect(commandAllowed("Do not run tests", command)).toBe(false);
+  });
+
+  it.each([
+    "npm run build > log 2>&1",
+    "npm run build &> log",
+    "npm run build &",
+    "time npm run build",
+    "git commit -m 'a) npm test'",
+    'git commit -m "fix (b) npm test & more"',
+    "echo 'f() { npm test; }'",
+    "f() { npm run build; }; f",
+    "case $x in a) npm run build;; esac",
+    "ls | xargs -n1 cat",
+    "sudo sh -c 'npm run build'",
+    "make a & make b & wait",
+  ])("finds none in: %s", (command) => {
+    expect(commandAllowed("Do not run tests", command)).toBe(true);
+  });
+
+  it("applies the network and package rules there too", () => {
+    expect(commandAllowed("No network access", "npm test & git pull")).toBe(false);
+    expect(commandAllowed("No network access", "case $x in a) curl https://x.example;; esac")).toBe(false);
+    expect(commandAllowed("No network access", "npm test & npm run build")).toBe(true);
+    // What xargs passes on becomes a package to install.
+    expect(commandAllowed("Do not edit package.json", "cat list | xargs npm install")).toBe(false);
+    expect(commandAllowed("Do not edit package.json", "cat dirs | xargs -I{} npm install --prefix {}")).toBe(true);
+  });
+});
+
 describe("what a mission does with it", () => {
   /** Runs one step under `goal` with a judge that allows it, and says what the owner was asked. */
   async function carryOut(goal: string, command: string): Promise<{ asked: string[]; ran: string[]; refused: string }> {
