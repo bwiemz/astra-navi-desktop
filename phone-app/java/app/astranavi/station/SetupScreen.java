@@ -3,6 +3,7 @@ package app.astranavi.station;
 import android.graphics.Typeface;
 import android.net.nsd.NsdManager;
 import android.net.nsd.NsdServiceInfo;
+import android.os.Build;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
@@ -12,9 +13,12 @@ import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import app.astranavi.station.llm.OnDeviceLlmEngine;
+import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -36,6 +40,7 @@ final class SetupScreen implements ScreenStack.Screen {
     private String connecting;
     private String problem;
     private LinearLayout list;
+    private Ui.Fold ways;
     private Ui.Field address;
 
     SetupScreen(MainActivity activity) {
@@ -81,7 +86,8 @@ final class SetupScreen implements ScreenStack.Screen {
         steps.addView(step(3, R.string.setup_step_3));
         Ui.add(page, steps, 12f);
 
-        Ui.add(page, Ui.fold(activity, R.string.setup_other_ways, otherWays(), false), 16f);
+        ways = Ui.fold(activity, R.string.setup_other_ways, otherWays(), false);
+        Ui.add(page, ways, 16f);
         return Ui.screen(activity, activity.getString(R.string.setup_title), null, page, null);
     }
 
@@ -157,6 +163,18 @@ final class SetupScreen implements ScreenStack.Screen {
         return ways;
     }
 
+    /** Opens the field for the address and puts the cursor there. */
+    void type() {
+        ways.open(true);
+        Ui.type(address.input);
+    }
+
+    /** Goes to a PC that was found. One behind a VPN is not believed by its address alone. */
+    private void pick(String at) {
+        if (PrivateMeshValidator.requiresExplicitPinAuthority(at)) activity.pairing.askForCode();
+        else connect(at);
+    }
+
     /** Goes to an address that was typed or picked. Whether it is hers is asked once it answers. */
     private void connect(String typed) {
         String at = typed.trim().replaceFirst("^https?://", "").replaceFirst("/.*$", "");
@@ -200,7 +218,7 @@ final class SetupScreen implements ScreenStack.Screen {
                             R.drawable.ic_pc,
                             pc.getValue(),
                             pc.getKey(),
-                            view -> connect(pc.getKey()));
+                            view -> pick(pc.getKey()));
             cards.addView(row);
         }
         list.addView(cards, Ui.wide());
@@ -296,21 +314,40 @@ final class SetupScreen implements ScreenStack.Screen {
                 });
     }
 
-    @SuppressWarnings("deprecation")
     private void answered(NsdServiceInfo service) {
         asking = false;
-        if (activity.alive() && service != null && service.getHost() != null) {
+        if (activity.alive() && service != null) {
             Map<String, byte[]> says = service.getAttributes();
             byte[] proto = says == null ? null : says.get("proto");
             boolean secure =
                     proto == null
                             || "https".equalsIgnoreCase(new String(proto, StandardCharsets.UTF_8));
-            String at = service.getHost().getHostAddress() + ":" + service.getPort();
-            if (secure && MainActivity.isHomeAddress(at)) {
+            String at = whereIs(service);
+            if (secure && at != null) {
                 add(at, StationUiKit.sanitizeNsdLabel(service.getServiceName()), service.getServiceName());
             }
         }
         askNext();
+    }
+
+    /**
+     * A PC with Tailscale says two addresses. The one on the home network is taken, because there a
+     * tap is enough; one of a VPN is only shown when there is no other. Null when none may be used.
+     */
+    @SuppressWarnings("deprecation")
+    private static String whereIs(NsdServiceInfo service) {
+        List<InetAddress> hosts =
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+                        ? service.getHostAddresses()
+                        : Collections.singletonList(service.getHost());
+        String behindVpn = null;
+        for (InetAddress host : hosts) {
+            String at = host == null ? null : host.getHostAddress() + ":" + service.getPort();
+            if (!MainActivity.isHomeAddress(at)) continue;
+            if (!PrivateMeshValidator.requiresExplicitPinAuthority(at)) return at;
+            if (behindVpn == null) behindVpn = at;
+        }
+        return behindVpn;
     }
 
     private void stopLooking() {

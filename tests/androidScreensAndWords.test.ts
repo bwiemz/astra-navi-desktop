@@ -226,6 +226,40 @@ describe("what a person has written is not lost", () => {
     expect(Number(hangsUp?.replaceAll("_", ""))).toBeGreaterThan(Number(waits?.replaceAll("_", "")));
   });
 
+  it("when the same PC has a new address or is the first one, and it never goes to another PC", () => {
+    const main = phone("MainActivity");
+    // Whose PC it is, the certificate says and not the address.
+    expect(method(main, "boolean belongsToAnother(String print)")).toContain("return mine != null && !mine.equals(print);");
+    const adopt = method(main, "void adopt(String at, String print, String code)");
+    inOrder(
+      adopt,
+      "boolean other = belongsToAnother(print);",
+      "if (!isPairedWith(at, print)) {",
+      "if (other) forget.remove(KEY_OUTBOX);",
+      "if (other) OfflineTurnQueue.clearAll(this);",
+      "putString(KEY_FINGERPRINT, print)",
+    );
+    expect(adopt.match(/KEY_OUTBOX/g)).toHaveLength(1);
+    expect(adopt.match(/clearAll\(/g)).toHaveLength(1);
+    // Both ways of asking say so before the yes, with the number.
+    const pairing = phone("PairingFlow");
+    for (const question of ["void ask(int before,", "void confirmMeshPairing("]) {
+      inOrder(method(pairing, question), "sayWhatChanges(sheet, ", "Ui.pair(activity,");
+    }
+    const says = method(pairing, "private void sayWhatChanges(");
+    inOrder(
+      says,
+      "if (activity.isPairedWith(at, print)) return;",
+      "activity.belongsToAnother(print)",
+      "R.string.mesh_confirm_same",
+      "activity.waitingForPc()",
+      "other ? R.plurals.messages_lost : R.plurals.messages_kept",
+    );
+    const waiting = method(main, "int waitingForPc()");
+    expect(waiting).toContain("nativeOutbox().size()");
+    expect(waiting).toContain("OfflineTurnQueue.pendingCount(this)");
+  });
+
   it("when the watch could not send it", () => {
     const watch = withoutComments(read(`${APPS[1].java}/WatchMainActivity.java`));
     expect(method(watch, "private void showWrite(")).toContain("draft");
@@ -277,6 +311,71 @@ describe("the phone's screens hold when things happen around them", () => {
   });
 });
 
+describe("first set-up", () => {
+  it("asks for the code when a PC that was found can only be reached through a VPN, and says so", () => {
+    const setup = phone("SetupScreen");
+    expect(setup).toContain("view -> pick(pc.getKey())");
+    expect(method(setup, "private void pick(String at)")).toMatch(
+      /requiresExplicitPinAuthority\(at\)\) activity\.pairing\.askForCode\(\);\s*else connect\(at\);/,
+    );
+    const sheet = method(phone("PairingFlow"), "void askForCode()");
+    inOrder(sheet, "R.string.code_needed_title", "R.string.code_needed_words", "activity.showSheet(", "activity.launchQrScanner();");
+    // Nothing is connected to from here: the certificate comes with the code.
+    expect(sheet).not.toMatch(/connect\(|connectUnpinned|adopt/);
+    // Typed by hand, such an address is refused as before.
+    inOrder(method(setup, "private void connect(String typed)"), "requiresExplicitPinAuthority(at)", "return;", "activity.connectUnpinned(at);");
+  });
+
+  it("takes the PC's address on the home network before the one of a VPN, and none that is not private", () => {
+    const where = method(phone("SetupScreen"), "private static String whereIs(");
+    inOrder(
+      where,
+      "getHostAddresses()",
+      "if (!MainActivity.isHomeAddress(at)) continue;",
+      "if (!PrivateMeshValidator.requiresExplicitPinAuthority(at)) return at;",
+      "return behindVpn;",
+    );
+  });
+
+  it("leads from the scanner to the plain address field, and to the fingerprint only when that is needed", () => {
+    expect(phone("MainActivity")).toMatch(/resultCode == QrScannerActivity\.RESULT_TYPE\) \{\s*pairing\.typeInstead\(\);/);
+    inOrder(
+      method(phone("PairingFlow"), "void typeInstead()"),
+      "top instanceof ConnectionScreens.Away",
+      "getString(MainActivity.KEY_FINGERPRINT, null) == null",
+      "activity.setupScreen().type();",
+      "new ConnectionScreens.Away(activity)",
+    );
+    inOrder(method(phone("SetupScreen"), "void type()"), "ways.open(true);", "Ui.type(address.input);");
+    inOrder(method(phone("ConnectionScreens"), "void type()"), "byHandFold.open(true);", "Ui.type(addressField.input);");
+  });
+});
+
+describe("Talk", () => {
+  it("offers holding the button only where holding it does something", () => {
+    const talk = phone("TalkScreen");
+    expect(method(talk, "private boolean touched(")).toContain("if (live || !button.isEnabled()) return false;");
+    const paint = method(talk, "private void paint()");
+    expect(paint).toContain("int start = live ? R.string.ptt_live_start_button : R.string.ptt_hold_voice_button;");
+    expect(paint.match(/ptt_hold_voice_button/g)).toHaveLength(1);
+    expect(paint.match(/below = start;/g)).toHaveLength(2);
+    expect(texts(read("phone-app/res/values/strings.xml")).get("ptt_live_start_button")).not.toMatch(/hold/i);
+  });
+
+  it("reads an answer aloud only while the app is on the screen, and Talk is the page that is open", () => {
+    const talk = phone("TalkScreen");
+    expect(talk.match(/speakIfAllowed\(/g)).toHaveLength(1);
+    expect(method(talk, "private void readAloud(String reply)")).toContain("if (activity.screens.top() == this)");
+    const helper = phone("PttSpeechHelper");
+    expect(helper).toContain("private boolean inFront;");
+    inOrder(method(helper, "boolean speakIfAllowed("), "if (!inFront) {", "return false;", "dispatchLocked(clean);", "pendingUtterance = clean;");
+    inOrder(method(helper, "void setInFront(boolean on)"), "inFront = on;", "if (!on) stop();");
+    const main = phone("MainActivity");
+    expect(method(main, "protected void onStart()")).toContain("pttSpeechHelper.setInFront(true);");
+    expect(method(main, "protected void onStop()")).toContain("pttSpeechHelper.setInFront(false);");
+  });
+});
+
 describe("the home screen widget", () => {
   const layout = read("phone-app/res/layout/astra_status_widget.xml");
   const provider = withoutComments(read(`${APPS[0].java}/AstraStatusWidgetProvider.java`));
@@ -305,6 +404,24 @@ describe("the home screen widget", () => {
 });
 
 describe("questions that decide something", () => {
+  it("promises no command on a watch, which has no session to be given one with", () => {
+    // The day the watch can sign in, these texts are to say what it shows then.
+    const kept = javaFiles(APPS[1].java).flatMap((file) =>
+      [...withoutComments(read(file)).matchAll(/WatchTokenVault\s*\.putToken\(([^;]*);/g)].map((m) => m[1] ?? ""),
+    );
+    expect(kept.length).toBeGreaterThan(0);
+    for (const call of kept) expect(call).not.toContain("KEY_SESSION");
+    const told = [
+      /- \*\*Watch app:\*\* Talking[^\n]*/.exec(read("CHANGELOG.md"))?.[0],
+      /\| \*\*Wear OS Watch Station\*\*[^\n]*/.exec(read("docs/CAPABILITIES.md"))?.[0],
+      /\| CLM-91 \|[^\n]*/.exec(read("docs/CLAIMS.md"))?.[0],
+    ];
+    for (const text of told) {
+      expect(text).toMatch(/sends? (?:you|the person) to (?:your|the) phone/);
+      expect(text).not.toMatch(/page per question with the whole command|with the whole command before the answers/);
+    }
+  });
+
   it("take no touch that comes through another app's window, on the phone and on the watch", () => {
     const ui = read(`${APPS[0].java}/Ui.java`);
     const sheet = ui.slice(ui.indexOf("static Dialog sheet("), ui.indexOf("dialog.setContentView(scroll);"));

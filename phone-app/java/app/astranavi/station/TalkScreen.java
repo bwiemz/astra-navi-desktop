@@ -206,6 +206,8 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
     }
 
     private void paint() {
+        // In a live conversation a press only opens or ends the microphone; holding does nothing.
+        int start = live ? R.string.ptt_live_start_button : R.string.ptt_hold_voice_button;
         int line;
         Portrait.Mood mood;
         int below;
@@ -241,13 +243,13 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             case LIVE_DONE:
                 line = R.string.ptt_state_replied;
                 mood = Portrait.Mood.HERE;
-                below = R.string.ptt_hold_voice_button;
+                below = start;
                 break;
             case READY:
             default:
                 line = R.string.ptt_state_ready;
                 mood = Portrait.Mood.HERE;
-                below = R.string.ptt_hold_voice_button;
+                below = start;
                 break;
         }
         stateLine.setText(line);
@@ -491,7 +493,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 () -> {
                     if (!activity.alive()) return;
                     to(State.REPLIED, res.reply);
-                    activity.pttSpeechHelper.speakIfAllowed(activity, res.reply);
+                    readAloud(res.reply);
                 });
     }
 
@@ -548,7 +550,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                     if (!activity.alive()) return;
                     if (good) {
                         to(State.REPLIED, heard.reply);
-                        activity.pttSpeechHelper.speakIfAllowed(activity, heard.reply);
+                        readAloud(heard.reply);
                         return;
                     }
                     to(State.READY, activity.getString(R.string.ptt_voice_lost));
@@ -568,8 +570,13 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                             reply.words.isEmpty()
                                     ? activity.getString(R.string.ptt_heard_you)
                                     : reply.words);
-                    activity.pttSpeechHelper.speakIfAllowed(activity, reply.words);
+                    readAloud(reply.words);
                 });
+    }
+
+    /** Leaving this screen ends her voice, so an answer that comes after that is only written here. */
+    private void readAloud(String reply) {
+        if (activity.screens.top() == this) activity.pttSpeechHelper.speakIfAllowed(activity, reply);
     }
 
     private void show(State next, String said) {

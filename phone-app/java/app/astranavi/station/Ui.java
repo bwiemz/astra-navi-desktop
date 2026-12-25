@@ -26,11 +26,13 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -520,6 +522,32 @@ final class Ui {
         field.setText(now.trim().isEmpty() ? extra : now + "\n" + extra);
         field.setSelection(field.length());
         return true;
+    }
+
+    /**
+     * Puts the cursor into a field and brings the keyboard up. Android has no keyboard for a window
+     * that is not in front yet, as after coming back from another page: then it comes with that.
+     */
+    static void type(EditText field) {
+        field.requestFocus();
+        Runnable keyboard =
+                () -> field.getContext()
+                                .getSystemService(InputMethodManager.class)
+                                .showSoftInput(field, InputMethodManager.SHOW_IMPLICIT);
+        if (field.hasWindowFocus()) {
+            field.post(keyboard);
+            return;
+        }
+        field.getViewTreeObserver()
+                .addOnWindowFocusChangeListener(
+                        new ViewTreeObserver.OnWindowFocusChangeListener() {
+                            @Override
+                            public void onWindowFocusChanged(boolean front) {
+                                if (!front) return;
+                                field.getViewTreeObserver().removeOnWindowFocusChangeListener(this);
+                                if (field.isFocused()) field.post(keyboard);
+                            }
+                        });
     }
 
     private static Drawable fieldGround(Context ctx, boolean wrong) {

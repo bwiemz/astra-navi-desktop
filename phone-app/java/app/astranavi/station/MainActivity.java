@@ -747,7 +747,7 @@ public final class MainActivity extends Activity {
         denyPendingWebPermission();
         cancelVoiceNow();
         stopOpusVoiceStream();
-        pttSpeechHelper.stop();
+        pttSpeechHelper.setInFront(false);
         endCheck();
         // Returning from the system camera intent for a single scoped borrow must keep the
         // signed-in session alive just long enough to upload that frame; any other exit locks.
@@ -763,6 +763,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        pttSpeechHelper.setInFront(true);
         PhoneWearRelayService.startBluetoothRelayListener(getApplicationContext());
         if (wasAway && web != null) {
             web.evaluateJavascript("window.astraNaviShown && window.astraNaviShown()", null);
@@ -823,6 +824,17 @@ public final class MainActivity extends Activity {
         return at.equals(address()) && print.equals(prefs.getString(KEY_FINGERPRINT, null));
     }
 
+    /** True when this phone is paired already, and with a PC that has another certificate. */
+    boolean belongsToAnother(String print) {
+        String mine = prefs.getString(KEY_FINGERPRINT, null);
+        return mine != null && !mine.equals(print);
+    }
+
+    /** What a person has written or said here that has not reached the PC yet. */
+    int waitingForPc() {
+        return nativeOutbox().size() + OfflineTurnQueue.pendingCount(this);
+    }
+
     void render() {
         if (address() == null) showSetup();
         else showStation();
@@ -830,6 +842,9 @@ public final class MainActivity extends Activity {
 
     /** Points the app at a PC the person has said yes to. Only {@link PairingFlow} may ask for it. */
     void adopt(String at, String print, String code) {
+        // What waits here was written for the PC with this certificate, wherever that PC is now. It
+        // goes to no other one; written before there was any, it is for the first.
+        boolean other = belongsToAnother(print);
         // A sign-in key was made for one PC. Pointed at another, or at another certificate,
         // the app must not hold it out: the new page could ask for it.
         if (!isPairedWith(at, print)) {
@@ -838,14 +853,16 @@ public final class MainActivity extends Activity {
             synchronized (outboxLock) {
                 TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
                 TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
-                prefs.edit()
-                        .remove(KEY_ALERT_ENABLED)
-                        .remove(KEY_FRESH_AUTH_AT)
-                        .remove(KEY_LAST_ALERT_ID)
-                        .remove(KEY_OUTBOX)
-                        .apply();
+                SharedPreferences.Editor forget =
+                        prefs.edit()
+                                .remove(KEY_ALERT_ENABLED)
+                                .remove(KEY_FRESH_AUTH_AT)
+                                .remove(KEY_LAST_ALERT_ID);
+                if (other) forget.remove(KEY_OUTBOX);
+                forget.apply();
             }
         }
+        if (other) OfflineTurnQueue.clearAll(this);
         prefs.edit().putString(KEY_ADDRESS, at).putString(KEY_FINGERPRINT, print).apply();
         pendingCode = code;
         showStation();
@@ -1839,9 +1856,7 @@ public final class MainActivity extends Activity {
                     pairing.handleScannedQrPayload(payload);
                 }
             } else if (resultCode == QrScannerActivity.RESULT_TYPE) {
-                if (!(screens.top() instanceof ConnectionScreens.Away)) {
-                    screens.push(new ConnectionScreens.Away(this));
-                }
+                pairing.typeInstead();
             }
             return;
         }
@@ -2666,7 +2681,7 @@ public final class MainActivity extends Activity {
         setupScreen().connecting(null);
     }
 
-    private SetupScreen setupScreen() {
+    SetupScreen setupScreen() {
         ScreenStack.Screen top = screens.top();
         if (top instanceof SetupScreen) return (SetupScreen) top;
         SetupScreen setup = new SetupScreen(this);

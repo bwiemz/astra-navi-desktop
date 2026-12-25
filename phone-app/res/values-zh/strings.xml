@@ -46,10 +46,13 @@
     <string name="scan_again">重新扫描</string>
     <string name="mesh_rejected_title">这个码在这里不能用</string>
     <string name="mesh_rejected_words">它可能已过期，或不是 Astra 的码。请在电脑上显示新的配对码再扫描。</string>
+    <string name="code_needed_title">请扫描这台电脑上的码</string>
+    <string name="code_needed_words">这个地址属于 Tailscale 之类的专用网络。只靠点按无法确认这是你的电脑，所以手机需要它屏幕上的码。</string>
     <string name="mesh_confirm_title">要连接这台电脑吗？</string>
     <string name="mesh_confirm_before">这部手机将通过 %1$s 连接你的电脑（%2$s）。</string>
     <string name="mesh_confirm_after">请将此末尾与电脑上 Astra“设置”中显示的进行比对。只有两者相同时才继续。</string>
     <string name="mesh_confirm_replace">这部手机将离开当前配对的电脑（%1$s）。</string>
+    <string name="mesh_confirm_same">这就是手机当前配对的电脑，只是地址变了。</string>
     <string name="mesh_confirm_yes">连接</string>
     <string name="mesh_pin_required_setup">对于家庭网络以外的地址，请使用“外出时使用 Astra”，或扫描电脑上的码。</string>
     <string name="mismatch_title">这不是你的电脑</string>
@@ -104,6 +107,7 @@
     <string name="ptt_open_button">和她说话</string>
     <string name="ptt_open_sub">一个圆形按钮：按住说话，或点按开始</string>
     <string name="ptt_hold_voice_button">按住说话，或点按开始</string>
+    <string name="ptt_live_start_button">点按开始</string>
     <string name="ptt_stop_voice_button">说完后点按</string>
     <string name="ptt_input_hint">你的消息</string>
     <string name="ptt_send_button">发送</string>
@@ -286,6 +290,12 @@
     <string name="presence_bg_disclosure_decline">暂不</string>
     <plurals name="not_on_pc_yet">
         <item quantity="other">有 %1$d 条还没有传到电脑</item>
+    </plurals>
+    <plurals name="messages_kept">
+        <item quantity="other">仍在此等待的 %1$d 条消息会保留。</item>
+    </plurals>
+    <plurals name="messages_lost">
+        <item quantity="other">仍在等待发给它的 %1$d 条消息会丢失。</item>
     </plurals>
     <plurals name="messages_waiting">
         <item quantity="other">有 %1$d 条在等待</item>

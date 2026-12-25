@@ -46,10 +46,13 @@
     <string name="scan_again">Scan again</string>
     <string name="mesh_rejected_title">This code does not work here</string>
     <string name="mesh_rejected_words">It may be too old, or not from Astra. Show a new pairing code on your PC and scan that one.</string>
+    <string name="code_needed_title">Scan the code of this PC</string>
+    <string name="code_needed_words">This address belongs to a private network such as Tailscale. There, a tap is not enough to know that the PC is yours, so this phone needs the code from its screen.</string>
     <string name="mesh_confirm_title">Connect to this PC?</string>
     <string name="mesh_confirm_before">This phone will reach your PC through %1$s, at %2$s.</string>
     <string name="mesh_confirm_after">Compare this ending with the one in Astra’s Settings on the PC. Only go on if the two are the same.</string>
     <string name="mesh_confirm_replace">This phone will leave the PC it belongs to now (%1$s).</string>
+    <string name="mesh_confirm_same">This is the PC this phone belongs to already, at a new address.</string>
     <string name="mesh_confirm_yes">Connect</string>
     <string name="mesh_pin_required_setup">For an address outside your home network, use “Use her away from home” or scan the code on your PC.</string>
     <string name="mismatch_title">This is not your PC</string>
@@ -104,6 +107,7 @@
     <string name="ptt_open_button">Talk to her</string>
     <string name="ptt_open_sub">One round button: hold it, or tap to start</string>
     <string name="ptt_hold_voice_button">Hold to talk, or tap to start</string>
+    <string name="ptt_live_start_button">Tap to start</string>
     <string name="ptt_stop_voice_button">Tap when you’re done</string>
     <string name="ptt_input_hint">Your message</string>
     <string name="ptt_send_button">Send</string>
@@ -287,6 +291,14 @@
     <plurals name="not_on_pc_yet">
         <item quantity="one">%1$d message is not on your PC yet</item>
         <item quantity="other">%1$d messages are not on your PC yet</item>
+    </plurals>
+    <plurals name="messages_kept">
+        <item quantity="one">%1$d message that still waits here is kept.</item>
+        <item quantity="other">%1$d messages that still wait here are kept.</item>
+    </plurals>
+    <plurals name="messages_lost">
+        <item quantity="one">%1$d message that still waits here for it is lost.</item>
+        <item quantity="other">%1$d messages that still wait here for it are lost.</item>
     </plurals>
     <plurals name="messages_waiting">
         <item quantity="one">%1$d message is waiting</item>

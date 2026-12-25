@@ -361,7 +361,7 @@ final class CompanionSettingsScreen implements ScreenStack.Screen {
         public View draw() {
             LinearLayout page = Ui.column(activity);
             boolean ready = OnDeviceLlmEngine.findModelFile(activity) != null;
-            int waiting = activity.nativeOutbox().size() + OfflineTurnQueue.pendingCount(activity);
+            int waiting = activity.waitingForPc();
             LinearLayout rows = Ui.rows(activity);
             rows.addView(
                     Ui.row(

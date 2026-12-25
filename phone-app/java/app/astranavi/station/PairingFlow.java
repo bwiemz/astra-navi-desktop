@@ -152,13 +152,47 @@ final class PairingFlow {
                 });
     }
 
+    /**
+     * The scanner is left for typing. On the home network the address is enough for a first pairing;
+     * a phone that is paired already, or a PC behind a VPN, needs the fingerprint typed as well.
+     */
+    void typeInstead() {
+        ScreenStack.Screen top = activity.screens.top();
+        if (top instanceof ConnectionScreens.Away) {
+            ((ConnectionScreens.Away) top).type();
+        } else if (activity.prefs.getString(MainActivity.KEY_FINGERPRINT, null) == null) {
+            activity.setupScreen().type();
+        } else {
+            ConnectionScreens.Away away = new ConnectionScreens.Away(activity);
+            activity.screens.push(away);
+            away.type();
+        }
+    }
+
+    /** A PC was found, but at an address where only its code can say whose it is. */
+    void askForCode() {
+        LinearLayout sheet = Ui.column(activity);
+        sheet.addView(Ui.title(activity, activity.getString(R.string.code_needed_title)));
+        Ui.add(sheet, Ui.body(activity, activity.getString(R.string.code_needed_words)), 8f);
+        Button scan = Ui.button(activity, R.string.mesh_scan_qr_button, Ui.Level.FILLED, null);
+        Button cancel = Ui.button(activity, R.string.cancel, Ui.Level.QUIET, null);
+        Ui.add(sheet, Ui.pair(activity, cancel, scan), 20f);
+        final Dialog notice = activity.showSheet(sheet, true);
+        cancel.setOnClickListener(view -> notice.dismiss());
+        scan.setOnClickListener(
+                view -> {
+                    notice.dismiss();
+                    activity.launchQrScanner();
+                });
+    }
+
     /** Is this her? Two answers, neither of them given twice. */
     void ask(int before, int after, String at, String print, Runnable yes, Runnable no) {
         if (!activity.alive()) return;
         LinearLayout sheet = Ui.column(activity);
         sheet.addView(Ui.title(activity, activity.getString(R.string.trust_title)));
         Ui.add(sheet, Ui.body(activity, activity.getString(before, at)), 8f);
-        addReplaceWarning(sheet);
+        sayWhatChanges(sheet, at, print);
         boolean compare = after != 0;
         if (compare) {
             Ui.add(sheet, Ui.print(activity, print), 12f);
@@ -195,17 +229,23 @@ final class PairingFlow {
                 });
     }
 
-    private void addReplaceWarning(LinearLayout sheet) {
+    /** What a yes does to the pairing there is, and to the words that still wait here for that PC. */
+    private void sayWhatChanges(LinearLayout sheet, String at, String print) {
         String existing = activity.address();
         if (existing == null || existing.isEmpty()) return;
         if (activity.prefs.getString(MainActivity.KEY_FINGERPRINT, null) == null) return;
-        Ui.add(
-                sheet,
-                Ui.notice(
-                        activity,
-                        Ui.Tone.WARN,
-                        activity.getString(R.string.mesh_confirm_replace, existing)),
-                12f);
+        if (activity.isPairedWith(at, print)) return;
+        boolean other = activity.belongsToAnother(print);
+        String words =
+                other
+                        ? activity.getString(R.string.mesh_confirm_replace, existing)
+                        : activity.getString(R.string.mesh_confirm_same);
+        int waiting = activity.waitingForPc();
+        if (waiting > 0) {
+            int then = other ? R.plurals.messages_lost : R.plurals.messages_kept;
+            words += "\n" + activity.getResources().getQuantityString(then, waiting, waiting);
+        }
+        Ui.add(sheet, Ui.notice(activity, other ? Ui.Tone.WARN : Ui.Tone.PLAIN, words), 12f);
     }
 
     /**
@@ -227,7 +267,7 @@ final class PairingFlow {
                 sheet,
                 Ui.body(activity, activity.getString(R.string.mesh_confirm_before, way, target.httpsUrl)),
                 8f);
-        addReplaceWarning(sheet);
+        sayWhatChanges(sheet, target.authority, target.fingerprint);
         if (byCamera) {
             Ui.add(
                     sheet,
