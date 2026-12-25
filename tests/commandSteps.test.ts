@@ -120,6 +120,16 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "./scripts/run-tests.sh tests/deploy",
     "python manage.py test",
     "ruby test/a_test.rb",
+    // Told how, and not to do more.
+    "npm run build -- -m production",
+    "npx webpack -c webpack.config.js --progress",
+    "npx vite build client",
+    "./gradlew build -PskipTests",
+    "docker build -t registry.example.com/app:1 .",
+    "docker build --platform linux/amd64 .",
+    "dotnet publish -c Release -r linux-x64 -p:PublishSingleFile=true",
+    "cargo clean",
+    "dotnet clean",
   ])("counts %j", (line) => {
     expect(kindOf(line)).toBe("again");
   });
@@ -189,6 +199,22 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "dotnet publish -t:PublishContainer",
     "npx electron-builder --publish always",
     "python manage.py migrate",
+    // Beside "ci" and "check" a release is the deed, and not a way to build.
+    "npm run ci:release",
+    "npm run release:ci",
+    "./ci-release.sh",
+    "make ci-release",
+    "npm run check:release",
+    "npm run verify:release",
+    "npm --workspace app run ci:release",
+    "time npm run ci:release",
+    // An option or a setting can send what is built somewhere.
+    "docker buildx build --output type=registry .",
+    "docker build -o type=image,push=true .",
+    "docker compose build --push",
+    "dotnet publish -p:DeployOnBuild=true",
+    "dotnet publish /p:WebPublishMethod=MSDeploy",
+    "rm -rf /s build",
   ])("does not count %j", (line) => {
     expect(kindOf(line)).toBe("change");
   });
@@ -203,6 +229,16 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "./format-disk.sh",
     "python3 tests/pay.py",
     "npm test -- deploy",
+    "npm run ci",
+    "make ci",
+    "npm run clean",
+    "npx electron-builder -p always",
+    "npx electron-builder -p=always",
+    "npm run dist -- -p always",
+    "npm test -- --send-report",
+    "make build PUBLISH=1",
+    "./gradlew build -Ppublish",
+    "mvn verify -Pdeploy",
   ])("leaves open whether %j is only that", (line) => {
     expect(kindOf(line)).toBe("unsure");
   });
@@ -247,6 +283,17 @@ describe("looks, whose answer may have changed", () => {
     "curl http://localhost:9090/metrics",
     "curl -s https://example.com/docs/index.html",
     "curl -s https://example.com/data/users.json | jq .",
+    ". ./.venv/bin/activate",
+    "source ~/.bashrc",
+    ". .env",
+    "hostname",
+    "hostname -I",
+    "date +%s",
+    "awk -F: '{print $1}' /etc/passwd",
+    "awk '{ if ($3 > 5) print $1 }' a.txt",
+    "sed -n '/start/,/end/p' a.ts",
+    "sed -e 's/a/b/g' -e 's|x|y|' a.ts",
+    "sed '$d' a.ts",
   ])("counts %j", (line) => {
     expect(kindOf(line)).toBe("look");
   });
@@ -280,6 +327,21 @@ describe("looks, whose answer may have changed", () => {
     "tree -o out.txt",
     "ss -K dst 1.2.3.4",
     "curl -o a.bin http://localhost:3000/a.bin",
+    "./activate",
+    "./bin/activate",
+    "source ./deployrc",
+    "hostname newname",
+    "sudo hostname newname",
+    "date 122512002026",
+    "date -s tomorrow",
+    "awk -f deploy.awk",
+    "awk 'BEGIN { system(\"./deploy.sh\") }'",
+    "awk 'BEGIN { \"./deploy.sh\" | getline }'",
+    "awk '{ print | \"./deploy.sh\" }' a.txt",
+    "sed 's/x/date/e' a.ts",
+    "sed '1e ./deploy.sh' a.ts",
+    "sed -f deploy.sed a.ts",
+    "sed 's/a/b/;s/c/d/w out.txt' a.ts",
   ])("does not count %j", (line) => {
     expect(kindOf(line)).toBe("change");
   });
@@ -294,6 +356,7 @@ describe("looks, whose answer may have changed", () => {
     "curl -I http://pi.local/unlock",
     "curl -fsS http://localhost:3000/api/cron/run",
     'curl "$HOOK"',
+    "echo http://pi.local/unlock | xargs curl -s",
   ])("leaves open whether %j is only that", (line) => {
     expect(kindOf(line)).toBe("unsure");
   });
@@ -366,6 +429,101 @@ describe("what a command line does", () => {
     expect(input("kubectl apply -f - <<E\nkind: B\nE")).not.toBe(here);
     expect(input("kubectl apply -f a.yaml")).toBe("");
     expect(input("cat a.yaml | kubectl apply -f a.yaml < /dev/null")).toBe("");
+  });
+});
+
+describe("what a command line clears away and writes", () => {
+  it.each([
+    ["rm -rf dist", ["dist"], true],
+    ["rm -rf ./dist/", ["dist"], true],
+    ["rm -rf dist/*", ["dist"], true],
+    ["rm -rf *", ["."], true],
+    ["cd app && rm -rf dist ../out", ["app/dist", "out"], true],
+    ["bash -c 'cd app && rm -rf dist'", ["app/dist"], true],
+    ["rmdir /s /q dist", ["dist"], true],
+    ["Remove-Item -Recurse dist", ["dist"], true],
+    ["rm -f a.txt b.txt", ["a.txt", "b.txt"], true],
+    ["make clean", ["*"], true],
+    ["cd app && ./gradlew clean build", ["app/*"], true],
+    ["make -C app clean", ["-"], true],
+    // A build may make way for what it makes.
+    ["make", ["*"], false],
+    ["npm run build", ["*"], false],
+    ["cd app && ./build.sh", ["app/*"], false],
+    ["npx vite build", ["*"], false],
+    ["mkdir dist", [], false],
+    ["git add dist", [], false],
+    ["eslint dist", [], false],
+    ["npm test", [], false],
+    ["./deploy.sh", [], false],
+  ] as const)("%j clears %j", (line, folders, isSure) => {
+    const clearing = commandSteps(line).filter((step) => step.clears.length > 0);
+    expect(clearing.flatMap((step) => step.clears)).toEqual(folders);
+    expect(clearing.every((step) => step.surelyClears)).toBe(clearing.length === 0 || isSure);
+  });
+
+  it("is the same step for one folder, however it is told", () => {
+    const does = (line: string): unknown[] =>
+      commandSteps(line)
+        .filter((step) => step.kind !== "look")
+        .map((step) => step.file);
+    const app = does("rm -rf app/dist");
+    for (const line of ["cd app && rm -r ./dist/", "rm -fr app/dist", "rm -rf -- app//dist"]) {
+      expect(does(line)).toEqual(app);
+    }
+    expect(does("rm -rf dist app/dist")).toEqual([...does("rm -rf dist"), ...app]);
+    expect(does("rm -rf dist")).not.toEqual(app);
+  });
+
+  it.each([
+    ["echo x > a.txt", ["a.txt"], true],
+    ["cd app && cat a.ts >> ../b.txt", ["b.txt"], true],
+    ["ls | tee list.txt", ["list.txt"], true],
+    ["./report.sh > out/report.txt", ["out/report.txt"], false],
+    ["ls > /dev/null 2>&1", [], false],
+    ["./deploy.sh", [], false],
+  ] as const)("%j writes %j", (line, files, isAll) => {
+    const last = commandSteps(line).at(-1);
+    expect(last?.writes).toEqual(files);
+    expect(last?.onlyWrites).toBe(isAll);
+  });
+});
+
+describe("a command line longer than anyone writes", () => {
+  const many = (count: number, line: (at: number) => string): string =>
+    Array.from({ length: count }, (_, at) => line(at)).join("\n");
+
+  it("counts as one change that may do more than what was read of it", () => {
+    const script = many(3_000, (at) => `echo ${at} > f${at} && ./x${at}.sh`);
+    const steps = commandSteps(script);
+    expect(steps[0]).toMatchObject({ kind: "change", isUnread: true, needs: "nothing" });
+    expect(steps[0]?.shown.length).toBeLessThan(1_000);
+    expect(steps.length).toBeLessThan(500);
+    // What was read of it is known by name, and whether it was reached is not.
+    expect(steps.find((step) => step.shown.startsWith("./x3.sh"))?.needs).toBe("unknown");
+    expect(commandSteps(script)[0]?.does).toBe(steps[0]?.does);
+    expect(commandSteps(`${script}\n./y.sh`)[0]?.does).not.toBe(steps[0]?.does);
+    expect(commandSteps(many(20, () => "./x.sh")).some((step) => step.isUnread)).toBe(false);
+  });
+
+  it.each([
+    ["3,000 lines", many(3_000, (at) => `echo ${at} > f${at} && ./x${at}.sh || true`)],
+    ["a path of 100,000 characters", `./${"../".repeat(33_333)}x.sh`],
+    ["5,000 changes of folder", `${"cd a/b && ".repeat(5_000)}./x.sh`],
+    ["5,000 pipes", Array<string>(5_000).fill("cat a").join(" | ")],
+    ["5,000 shells in a shell", `bash -c '${"bash -c x; ".repeat(5_000)}'`],
+    ["one program behind 20,000 others", `${"sudo ".repeat(20_000)}./x.sh`],
+    ["a word of 500,000 characters", `npm run ${"test-".repeat(100_000)}`],
+    ["20,000 folders", `rm -rf ${many(20_000, (at) => `d${at}/dist`).replace(/\n/g, " ")}`],
+    ["a long program for awk", `awk '${"print".repeat(20_000)}' a`],
+    ["a long program for sed", `sed 's/${"a\\/".repeat(33_000)}/x/;${"p;".repeat(10_000)}e' a`],
+  ])("is read in no time: %s", (_what, line) => {
+    commandSteps(line);
+    const before = process.cpuUsage();
+    for (let round = 0; round < 5; round += 1) commandSteps(line);
+    const { user, system } = process.cpuUsage(before);
+    // About 10 ms each on an idle computer, so this leaves room for a busy one.
+    expect((user + system) / 5_000).toBeLessThan(150);
   });
 });
 

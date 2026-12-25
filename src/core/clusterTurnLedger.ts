@@ -1,7 +1,12 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { canonicalJson } from "./clusterFailover.ts";
 import type { CommandKind } from "./commandKinds.ts";
-import { commandSteps, isAbsoluteFolder, type CommandStep } from "./commandSteps.ts";
+import {
+  commandSteps,
+  isAbsoluteFolder,
+  PLAIN_STEP,
+  type CommandStep,
+} from "./commandSteps.ts";
 import { isCodeRunTestsToolName } from "./ideBridge.ts";
 import type { RepeatedCallRules } from "./openaiBackend.ts";
 import { isCalmKey } from "./operateRules.ts";
@@ -103,7 +108,7 @@ function stepsOf(call: Call): readonly CommandStep[] {
     folder: "",
   };
   const kind = toolCallKind(call);
-  return [{ ...file, file, kind, input: "", needs: "nothing", shown: toolName }];
+  return [{ ...PLAIN_STEP, ...file, file, kind, input: "", needs: "nothing", shown: toolName }];
 }
 
 /** True for a step that may not simply be done twice, or of which that is not known. */
