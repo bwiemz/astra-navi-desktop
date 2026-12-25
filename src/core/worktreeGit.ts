@@ -58,6 +58,8 @@ const FIXED_SETTINGS: readonly string[] = [
   "core.ignoreStat=false",
   // A second list of which commit follows which, that git takes on trust.
   "core.commitGraph=false",
+  // It has git start `gpg.program` for each signed commit that a history comes to.
+  "log.showSignature=false",
 ];
 const FIXED_ARGS: readonly string[] = FIXED_SETTINGS.flatMap((setting) => ["-c", setting]);
 
@@ -84,9 +86,12 @@ export const MAY_FETCH: Readonly<Record<string, string>> = {
   GIT_NO_LAZY_FETCH: "0",
 };
 
-/** What of the app's own `GIT_*` variables is passed on; the rest could name another repository. */
+/**
+ * What of the app's own `GIT_*` variables is passed on; the rest could name another repository.
+ * With `GIT_LFS_SKIP_SMUDGE` the owner has said that large files are not to be fetched.
+ */
 const KEPT_VARIABLE =
-  /^GIT_(?:CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)|EXEC_PATH|ASKPASS|(?:SSL|SSH|HTTP|PROXY)(?:_.*)?)$/;
+  /^GIT_(?:CONFIG_(?:GLOBAL|SYSTEM|NOSYSTEM)|EXEC_PATH|ASKPASS|LFS_(?:SKIP_SMUDGE|SKIP_DOWNLOAD_ERRORS|SET_LOCKABLE_READONLY)|(?:SSL|SSH|HTTP|PROXY)(?:_.*)?)$/;
 
 export interface GitExecOptions {
   cwd: string;
