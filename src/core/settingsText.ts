@@ -1,5 +1,6 @@
-import { readCodeValues, writeCodeValue, type CodeFamily } from "./codeSettings.ts";
+import { asBoolean, escapeQuote, readCodeValues, writeCodeValue, type CodeFamily, type NewValue } from "./codeSettings.ts";
 import { lineEnding, splitRawLines } from "./editableText.ts";
+import { withSlashes } from "./missionPaths.ts";
 
 /**
  * Settings in a text file (`src/core/settingsText.ts`): every `key = value` a file holds, with its
@@ -7,7 +8,7 @@ import { lineEnding, splitRawLines } from "./editableText.ts";
  * a report from here and sets values here, so both agree on what a key is.
  */
 
-export type SettingsFormat = "json" | "yaml" | "toml" | "env" | "ini" | "code" | "text";
+type SettingsFormat = "json" | "yaml" | "toml" | "env" | "ini" | "code" | "text";
 
 export interface Setting {
   /** Section or parent keys first, the key itself last. Items of a list appear as "[0]". */
@@ -29,7 +30,7 @@ export interface Setting {
 }
 
 const FORMAT_BY_EXTENSION: Readonly<Record<string, SettingsFormat>> = {
-  json: "json", jsonc: "json", webmanifest: "json", uproject: "json", uplugin: "json", asmdef: "json",
+  json: "json", jsonc: "json", json5: "json", webmanifest: "json", uproject: "json", uplugin: "json", asmdef: "json",
   yml: "yaml", yaml: "yaml", meta: "yaml", unity: "yaml", prefab: "yaml", asset: "yaml", mat: "yaml",
   toml: "toml", lock: "toml",
   env: "env",
@@ -38,7 +39,7 @@ const FORMAT_BY_EXTENSION: Readonly<Record<string, SettingsFormat>> = {
 };
 
 export function settingsFormat(fileName: string): SettingsFormat {
-  const base = (fileName.replace(/\\/g, "/").split("/").pop() ?? "").toLowerCase();
+  const base = (withSlashes(fileName).split("/").pop() ?? "").toLowerCase();
   if (base === ".env" || base.startsWith(".env.")) return "env";
   const ext = base.includes(".") ? (base.split(".").pop() ?? "") : "";
   return FORMAT_BY_EXTENSION[ext] ?? (ext ? "code" : "text");
@@ -120,7 +121,7 @@ function readJsonSettings(text: string): Setting[] | null {
       at += 1;
       add(open === "[" ? "list" : "group", onlyPlain ? plain.join(", ") : "", "");
     } else {
-      const literal = /^(?:-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text.slice(at, at + 64))?.[0];
+      const literal = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)/.exec(text.slice(at, at + 64))?.[0];
       if (literal === undefined) fail();
       at += (literal ?? "").length;
       add("value", literal ?? "", "");
@@ -156,6 +157,16 @@ interface ValueSpot {
 
 const REST_AFTER_QUOTED_RE = /^\s*[,;)]*\s*(?:(?:#|;|\/\/|\/\*|--).*)?$/;
 
+/**
+ * What stands behind a value and is no part of it. A comment needs a space before it: "a#b" and
+ * "https://x" are values. Right behind the "=" it needs one after it: "#00ff00" is a colour.
+ */
+const COMMENT_RE = {
+  yaml: /(?:^|\s)#.*$/,
+  ini: /(?:\s(?:[#;]|\/\/|\/\*)|^(?:[#;]|\/\/)(?=\s|$)).*$/,
+  other: /(?:\s#|^#(?=\s|$)).*$/,
+} as const;
+
 /** Reads one value that starts at `start` and may go on to `limit` (the end of its line). */
 function valueSpot(text: string, start: number, limit: number, format: SettingsFormat): ValueSpot {
   const first = text[start] ?? "";
@@ -168,16 +179,27 @@ function valueSpot(text: string, start: number, limit: number, format: SettingsF
     }
   }
   let raw = text.slice(start, limit);
-  // A comment needs a space before it: "a#b" and "https://x" are values.
-  const comment =
-    format === "yaml" || format === "toml" || format === "env"
-      ? /(?:^|\s)#.*$/
-      : format === "text"
-        ? null
-        : /\s(?:#|;|\/\/|\/\*).*$/;
-  if (comment) raw = raw.replace(comment, "");
+  if (format !== "text") raw = raw.replace(COMMENT_RE[format === "yaml" || format === "ini" ? format : "other"], "");
   raw = raw.trimEnd();
   return { end: start + raw.length, value: raw, quote: "" };
+}
+
+/**
+ * A quoted text that opens at `start` and closes on a later line, or stands between three quotes in
+ * TOML; null when there is none. Lines inside it are no settings.
+ */
+function longText(text: string, start: number, limit: number, format: SettingsFormat): { readonly end: number; readonly value: string } | null {
+  const quote = text[start] ?? "";
+  if (!/["']/.test(quote) || format === "ini" || format === "text") return null;
+  if (format === "toml") {
+    const three = quote.repeat(3);
+    const close = text.startsWith(three, start) ? text.indexOf(three, start + 3) : -1;
+    return close < 0 ? null : { end: close + 3, value: text.slice(start + 3, close).trim() };
+  }
+  if (quotedEnd(text, start, limit, true) > 0) return null;
+  const end = quotedEnd(text, start, text.length, true);
+  const behind = text.slice(end, end + 200).split(/[\r\n]/, 1)[0] ?? "";
+  return end > 0 && REST_AFTER_QUOTED_RE.test(behind) ? { end, value: text.slice(start + 1, end - 1).trim() } : null;
 }
 
 const MARKDOWN_TITLE_RE = /^#\s+(.*?\S)\s*#*\s*$/;
@@ -191,10 +213,12 @@ function readLineSettings(text: string, format: SettingsFormat, markdown = false
   const out: Setting[] = [];
   let section: string[] = [];
   let at = 0;
+  let inside = 0;
   let titled = !markdown;
   splitRawLines(text).forEach((raw, index) => {
     const lineStart = at;
     at += raw.length;
+    if (lineStart < inside) return;
     const body = raw.slice(0, raw.length - lineEnding(raw).length);
     const title = titled ? undefined : MARKDOWN_TITLE_RE.exec(body)?.[1];
     if (title !== undefined) {
@@ -216,10 +240,12 @@ function readLineSettings(text: string, format: SettingsFormat, markdown = false
     if (!m) return;
     const start = lineStart + m.index + m[0].length;
     const limit = lineStart + body.length;
-    const spot = valueSpot(text, start, limit, format);
+    const long = longText(text, start, limit, format);
+    inside = long?.end ?? 0;
+    const spot = long ? { ...long, quote: "" } : valueSpot(text, start, limit, format);
     const key = (m[3] ?? "").trim();
     const nested = format === "toml" ? key.split(".") : [key];
-    const kind = spot.quote !== "" ? "value" : format === "text" ? (SEVERAL_SETTINGS_RE.test(spot.value) ? "expression" : "value") : /^[[{]/.test(spot.value) ? "list" : "value";
+    const kind = long ? "block" : spot.quote !== "" ? "value" : format === "text" ? (SEVERAL_SETTINGS_RE.test(spot.value) ? "expression" : "value") : /^[[{]/.test(spot.value) ? "list" : "value";
     out.push({ path: [...section, ...nested], line: index + 1, kind, value: spot.value, start, end: spot.end, quote: spot.quote });
   });
   return out;
@@ -229,20 +255,25 @@ const YAML_KEY_RE = /^(\s*)((?:-\s+)*)(?:"([^"]+)"|'([^']+)'|([^\s#:'"{}[\],&*!|
 const YAML_ITEM_RE = /^(\s*)-(?=\s|$)\s*/;
 const YAML_BLOCK_RE = /^[|>][+-]?\d*[+-]?\s*(?:#.*)?$/;
 
+const indentOf = (line: string): number => line.length - line.trimStart().length;
+
 function readYamlSettings(text: string): Setting[] {
   const out: Setting[] = [];
   const parents: { indent: number; name: string; at: number }[] = [];
   const itemCounts = new Map<string, number>();
   const lines = splitRawLines(text);
   let at = 0;
+  let inside = 0;
   let block: { indent: number; at: number; folded: boolean; lines: string[] } | null = null;
   const closeBlock = (): void => {
     if (!block) return;
     const owner = out[block.at];
     const used = block.lines.filter((l) => l.trim());
-    const dent = Math.min(...used.map((l) => /^\s*/.exec(l)?.[0].length ?? 0));
-    const shown = used.length > 0 ? block.lines.map((l) => l.slice(dent)).join(block.folded ? " " : "\n").trim() : "";
-    if (owner) out[block.at] = { ...owner, value: shown };
+    const dent = Math.min(...used.map(indentOf));
+    const shown = used.length > 0 ? block.lines.map((l) => (block?.folded ? l.trim() : l.slice(dent))).join(block.folded ? " " : "\n").trim() : "";
+    // A plain value may go on in the lines below it, which then stand further in.
+    if (owner?.kind === "block") out[block.at] = { ...owner, value: shown };
+    else if (owner && used.length > 0) out[block.at] = { ...owner, kind: "block", value: `${owner.value} ${shown}` };
     block = null;
   };
   const addItem = (value: string): void => {
@@ -255,7 +286,7 @@ function readYamlSettings(text: string): Setting[] {
     const lineStart = at;
     at += raw.length;
     const body = raw.slice(0, raw.length - lineEnding(raw).length);
-    const indent = /^\s*/.exec(body)?.[0].length ?? 0;
+    const indent = indentOf(body);
     if (block) {
       if (!body.trim() || indent > block.indent) {
         block.lines.push(body);
@@ -263,7 +294,7 @@ function readYamlSettings(text: string): Setting[] {
       }
       closeBlock();
     }
-    if (!body.trim() || /^\s*#/.test(body) || /^(?:---|\.\.\.|%)/.test(body)) return;
+    if (lineStart < inside || !body.trim() || /^\s*#/.test(body) || /^(?:---|\.\.\.|%)/.test(body)) return;
     let rest = body;
     let column = 0;
     for (let item = YAML_ITEM_RE.exec(rest); item; item = YAML_ITEM_RE.exec(rest)) {
@@ -293,10 +324,12 @@ function readYamlSettings(text: string): Setting[] {
     let start = lineStart + column + m[0].length;
     const limit = lineStart + body.length;
     while (start < limit && (text[start] === " " || text[start] === "\t")) start += 1;
-    const spot = valueSpot(text, start, limit, "yaml");
+    const long = longText(text, start, limit, "yaml");
+    inside = long?.end ?? 0;
+    const spot = long ? { ...long, quote: "" } : valueSpot(text, start, limit, "yaml");
     const path = [...parents.map((p) => p.name), key];
-    const isBlock = YAML_BLOCK_RE.test(text.slice(start, limit).trim()) && spot.quote === "";
-    const kind: Setting["kind"] = isBlock
+    const isBlock = long === null && YAML_BLOCK_RE.test(text.slice(start, limit).trim()) && spot.quote === "";
+    const kind: Setting["kind"] = isBlock || long !== null
       ? "block"
       : spot.value === "" && spot.quote === ""
         ? "group"
@@ -304,7 +337,7 @@ function readYamlSettings(text: string): Setting[] {
           ? "list"
           : "value";
     out.push({ path, line: index + 1, kind, value: spot.value, start, end: spot.end, quote: spot.quote });
-    if (isBlock) block = { indent: keyIndent, at: out.length - 1, folded: text[start] === ">", lines: [] };
+    if (isBlock || (kind === "value" && spot.quote === "")) block = { indent: keyIndent, at: out.length - 1, folded: text[start] !== "|", lines: [] };
     else if (kind === "group") parents.push({ indent: keyIndent, name: key, at: out.length - 1 });
   });
   closeBlock();
@@ -316,6 +349,8 @@ function readYamlSettings(text: string): Setting[] {
   });
 }
 
+export const isMarkdown = (fileName: string): boolean => /\.md$/i.test(fileName);
+
 export function readSettings(text: string, fileName: string): readonly Setting[] {
   const format = settingsFormat(fileName);
   if (format === "code") return readCodeValues(text, fileName).settings;
@@ -323,7 +358,7 @@ export function readSettings(text: string, fileName: string): readonly Setting[]
   if (format === "json") return readJsonSettings(text) ?? readCodeValues(text, fileName).settings;
   if (format === "yaml") return readYamlSettings(text);
   // The first heading of a Markdown file is its title.
-  return readLineSettings(text, format, /\.md$/i.test(fileName));
+  return readLineSettings(text, format, isMarkdown(fileName));
 }
 
 /** Case, spaces, "_", "-", "." and a "$" in front make no difference to what a key is called. */
@@ -331,13 +366,14 @@ export function plainKey(name: string): string {
   return name.toLowerCase().replace(/^[$@]+(?=\w)|[\s_.-]+/g, "");
 }
 
-function singular(name: string): string {
+export function singular(name: string): string {
   if (/ies$/.test(name)) return `${name.slice(0, -3)}y`;
   if (/(?:ss|us|is)$/.test(name)) return name;
   return name.replace(/s$/, "");
 }
 
-function isIndex(segment: string): boolean {
+/** "[2]" in a path is a place in a list. */
+export function isIndex(segment: string): boolean {
   return /^\[\d+\]$/.test(segment);
 }
 
@@ -346,7 +382,7 @@ export function settingName(setting: Setting): string {
   return setting.path.reduce((all, seg) => (isIndex(seg) || !all ? `${all}${seg}` : `${all}.${seg}`), "");
 }
 
-export interface SettingLookup {
+interface SettingLookup {
   /** The settings that carry the wanted name, those nearest the top of the file's structure only. */
   readonly found: readonly Setting[];
   /** Found under a plural ("names"): every one of them is wanted. */
@@ -398,34 +434,46 @@ export function settingsInside(setting: Setting, all: readonly Setting[]): Setti
   return inside.filter((s) => s.kind !== "group" && (s.kind !== "list" || s.value !== "") && !(isIndex(s.path[s.path.length - 1] ?? "") && lists.has(pathOf(s.path.slice(0, -1)))));
 }
 
-const NUMBER_RE = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+const NUMBER_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 const WORD_LITERAL_RE = /^(?:true|false|null)$/;
+/** "007" and "+49123" are read as other numbers, or not at all. */
+const NOT_AS_WRITTEN_RE = /^(?:\+[\d.]|-?0\d)[\d.eE+-]*$/;
+const TOML_DATE_RE = /^\d{4}-\d\d-\d\d(?:[Tt ]\d\d:\d\d:\d\d(?:\.\d+)?(?:[Zz]|[+-]\d\d:\d\d)?)?$/;
+/** Older YAML readers take these for true and false: "country: NO" is false to them. */
+const YAML_SWITCH_RE = /^(?:y|yes|n|no|on|off)$/i;
 
 /**
- * The text that puts `value` where a setting's value stands, in that file's own way of writing it:
- * a text stays in its quotes, a number stays bare.
+ * The text that puts a value where a setting's value stands, in that file's own way of writing it: a
+ * text stays in its quotes, a number stays bare, and "off" is false where the file knows no "off".
  */
 export function writeSettingValue(
   setting: Setting,
-  value: string,
-  format: SettingsFormat,
+  next: NewValue,
+  fileName: string,
 ): { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string } {
-  const literal = NUMBER_RE.test(value) || WORD_LITERAL_RE.test(value);
   const { quote } = setting;
-  if (format === "code") return writeCodeValue(setting, value);
+  const format = settingsFormat(fileName);
+  if (format === "code") return writeCodeValue(setting, next, fileName);
+  const isTyped = quote === "" && !next.quoted && (format === "json" || format === "toml" || format === "yaml");
+  if (isTyped && (/^(?:true|false)$/i.test(setting.value) ? /^(?:enabled?|disabled?)$/i : NUMBER_RE.test(setting.value) ? /\s/ : /^$/).test(next.value)) {
+    return { ok: false, error: `The value there is ${NUMBER_RE.test(setting.value) ? "a number" : "true or false"}, and "${next.value}" is not. If it is a text, put it in quotes.` };
+  }
+  const value = (isTyped && format !== "yaml" ? asBoolean(setting.value, next.value) : null) ?? next.value;
+  const literal = NUMBER_RE.test(value) || WORD_LITERAL_RE.test(value) || (format === "toml" && TOML_DATE_RE.test(value) && TOML_DATE_RE.test(setting.value));
   if (format === "json") return { ok: true, text: quote === "" && literal ? value : JSON.stringify(value) };
   if (quote === '"') {
-    return { ok: true, text: `"${format === "ini" ? value : value.replace(/\\/g, "\\\\").replaceAll('"', '\\"')}"` };
+    return { ok: true, text: `"${format === "ini" ? value : escapeQuote(value, '"')}"` };
   }
   if (quote === "'") {
     if (!value.includes("'")) return { ok: true, text: `'${value}'` };
     return format === "yaml" ? { ok: true, text: `'${value.replaceAll("'", "''")}'` } : { ok: true, text: JSON.stringify(value) };
   }
+  const isSwitch = /^(?:true|false|null|~)?$/i.test(setting.value) || YAML_SWITCH_RE.test(setting.value);
   switch (format) {
     case "toml":
       return { ok: true, text: literal && value !== "null" ? value : JSON.stringify(value) };
     case "yaml":
-      return { ok: true, text: value === "" || /^[\s\-?:,[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#|\s$/.test(value) ? JSON.stringify(value) : value };
+      return { ok: true, text: value === "" || /^(?!-\d+(?:\.\d+)?$)[\s\-?:,[\]{}#&*!|>'"%@`]|:(?:\s|$)|\s#|\s$/.test(value) || (NOT_AS_WRITTEN_RE.test(value) && !NOT_AS_WRITTEN_RE.test(setting.value)) || (YAML_SWITCH_RE.test(value) && !isSwitch) ? JSON.stringify(value) : value };
     case "env":
       return { ok: true, text: /[\s#"'$`]/.test(value) ? JSON.stringify(value) : value };
     default:

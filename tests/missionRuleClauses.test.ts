@@ -14,6 +14,7 @@ import {
   checkDeleteAgainstConstraints,
   checkFileMutationAgainstConstraints,
   extractMissionConstraints,
+  rulesOpenForCommand,
 } from "../src/core/missionConstraints.ts";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { MissionBoard, planMission } from "../src/core/missionPlan.ts";
@@ -25,6 +26,9 @@ const commandAllowed = (goal: string, command: string): boolean =>
   checkCommandAgainstConstraints(command, extractMissionConstraints(goal)).allowed;
 const writeAllowed = (goal: string, path: string): boolean =>
   checkFileMutationAgainstConstraints(path, "write", extractMissionConstraints(goal)).allowed;
+const deleteAllowed = (goal: string, path: string): boolean => checkDeleteAgainstConstraints(path, extractMissionConstraints(goal)).allowed;
+/** Whether a rule that holds asks before a command, because what the command does cannot be seen beforehand. */
+const asksBefore = (goal: string, command: string): boolean => rulesOpenForCommand(command, extractMissionConstraints(goal)).length > 0;
 const asks = (goal: string): boolean => extractMissionConstraints(goal).unparsedNegativeClauses.length > 0;
 
 describe("offline-only as a rule or as a feature", () => {
@@ -40,6 +44,9 @@ describe("offline-only as a rule or as a feature", () => {
     "Add the offline-only toggle, and stay in offline-only mode while you do it",
     "Work offline-only",
     "Keep everything offline-only",
+    "Everything offline-only. Fix the tests",
+    "Fix the tests, everything offline-only",
+    "All steps offline-only today. Fix the tests",
     "Make sure you stay offline-only",
     "We are offline-only today. Fix the tests",
     "You are in an offline-only state. Fix the tests",
@@ -118,6 +125,7 @@ describe("offline-only as a rule or as a feature", () => {
     "Check that switching to offline-only mode keeps the notes",
     "Document how sync works in offline-only mode",
     "Update docs/offline-only.md",
+    "Show the user everything offline-only mode stores",
     "Leave offline-only mode and fix the tests",
   ])("leaves the feature alone in: %s", (goal) => {
     expect(commandAllowed(goal, "npm install")).toBe(true);
@@ -353,7 +361,6 @@ describe("no changes as an instruction or as a description", () => {
     "Fix the bug: no changes are saved when I click Save",
     "Add a --dry-run flag that makes no changes",
     "There were no changes last week. Update utils.ts",
-    "No changes needed in a.ts. Fix utils.ts",
     "Verify that no edits were lost, then update utils.ts",
     "I don't want any edits to get lost. Fix utils.ts",
     "The diff shows no changes, find out why and fix it in utils.ts",
@@ -387,9 +394,6 @@ describe("no changes as an instruction or as a description", () => {
     "Refactor utils.ts with no changes to the public API",
     "Refactor utils.ts without changing the public API",
     "Fix utils.ts. No changes to the tests",
-    "Fix utils.ts. Do not modify any other files.",
-    "Fix utils.ts, don't change anything else",
-    "Fix utils.ts, no other changes",
     "Fix utils.ts but don't commit any changes",
     "No changes without asking me first",
     "If the tests pass, make no changes. Otherwise fix utils.ts",
@@ -399,6 +403,8 @@ describe("no changes as an instruction or as a description", () => {
     "Explain what utils.ts does, no changes needed",
     "No edits required, just answer",
     "No need to change anything",
+    "No changes needed in a.ts. Fix utils.ts",
+    "a.ts needs no changes. Fix utils.ts",
     "Do a review where no changes are made",
     // A fault or a feature told without a word that marks it as one.
     "The save button does nothing, no changes are written. Fix it",
@@ -508,12 +514,35 @@ describe("no changes as an instruction or as a description", () => {
     expect(acts.forbiddenWritePaths).toEqual(["a.ts", "b.ts", "c.ts"]);
   });
 
+  it.each([
+    "Fix utils.ts. Do not modify any other files.",
+    "Fix utils.ts, don't change anything else",
+    "Fix utils.ts, no other changes",
+    "Fix utils.ts and nothing else",
+    "Fix utils.ts, make no other edits",
+    "Fix utils.ts, touching nothing else",
+    "Only change utils.ts",
+  ])("holds what may change to the file the work names: %s", (goal) => {
+    expect(writeAllowed(goal, "utils.ts")).toBe(true);
+    expect(writeAllowed(goal, "other.ts")).toBe(false);
+    expect(deleteAllowed(goal, "other.ts")).toBe(false);
+    expect(asks(goal)).toBe(false);
+    expect(asksBefore(goal, "node fix.mjs")).toBe(true);
+    expect(asksBefore(goal, "git status")).toBe(false);
+  });
+
+  it("asks when some of the work names no file, so nobody can say what the others are", () => {
+    const goal = "Fix the login bug. Do not modify any other files.";
+    expect(writeAllowed(goal, "login.ts")).toBe(true);
+    expect(asks(goal)).toBe(true);
+  });
+
   it("bans everything but the files named as the exception", () => {
     for (const goal of ["No changes outside src/", "No changes except in src/", "Don't change anything outside src/"]) {
       expect(writeAllowed(goal, "src/a.ts"), goal).toBe(true);
       expect(writeAllowed(goal, "README.md"), goal).toBe(false);
-      // A command cannot be held to a list of files, so the owner decides.
-      expect(asks(goal), goal).toBe(true);
+      // What a script changes cannot be held to a list of files, so the owner decides.
+      expect(asksBefore(goal, "node fix.mjs"), goal).toBe(true);
     }
     expect(writeAllowed("Don't change the API, but edit server.ts", "server.ts")).toBe(true);
     expect(writeAllowed("Don't change the API, but edit server.ts", "api.ts")).toBe(false);
@@ -575,6 +604,71 @@ describe("no changes as an instruction or as a description", () => {
       expect(planned, goal).toContain("notes.txt");
       expect(planned, goal).not.toContain("a.ts");
       expect(plan.negativeConstraints.forbiddenWritePaths, goal).toContain("a.ts");
+    }
+  });
+});
+
+describe("a rule under a label, behind an opening word or in marks of its own", () => {
+  const RULES: readonly (readonly [rule: string, holds: (goal: string) => boolean])[] = [
+    ["do not touch b.txt", (goal) => !writeAllowed(goal, "b.txt") && writeAllowed(goal, "a.txt")],
+    ["do not run any commands", (goal) => !commandAllowed(goal, "node x.mjs") && writeAllowed(goal, "a.txt")],
+    ["no network access", (goal) => extractMissionConstraints(goal).forbidNetwork],
+  ];
+  const WORK = "Replace foo with bar in a.txt";
+
+  it.each([
+    "Task: RULE. WORK.",
+    "Goal: WORK. RULE.",
+    "Note: RULE. WORK.",
+    "WORK. Note: RULE.",
+    "WORK. PS: RULE.",
+    "Please note: RULE. WORK.",
+    "One rule: RULE. WORK.",
+    "My only condition: RULE. WORK.",
+    "Instructions: RULE. WORK.",
+    "This is important: RULE. WORK.",
+    "WORK. I repeat: RULE.",
+    "Do this: WORK. Don't forget: RULE.",
+    "WORK\nConstraints:\n- RULE",
+    "Rules:\n- RULE\n\nWORK",
+    "WORK. Also RULE.",
+    "So RULE. WORK.",
+    "WORK. However, RULE.",
+    "WORK. Oh, and RULE.",
+    "WORK. By the way, RULE.",
+    "WORK. As always, RULE.",
+    "Whatever you do, RULE. WORK.",
+    "WORK (RULE)",
+    "WORK [RULE]",
+    "WORK - RULE",
+    "**RULE** WORK",
+    "WORK. _RULE_",
+  ])("is held, and the work beside it is done: %s", (frame) => {
+    for (const [rule, holds] of RULES) {
+      const goal = frame.replace("RULE", rule).replace("WORK", WORK);
+      expect(holds(goal), goal).toBe(true);
+      const inputs = decomposeNaturalLanguageGoal({ goal }).nodes.map((n) => n.scopedInputs ?? {});
+      expect(inputs.some((i) => Array.isArray(i["edits"])), goal).toBe(true);
+      expect(inputs.flatMap((i) => [i["remarks"], i["reason"], (i["editIntent"] as { reason?: string } | undefined)?.reason]).filter(Boolean), goal).toEqual([]);
+    }
+  });
+
+  it("asks where the label could name this job or something else", () => {
+    for (const goal of ["Safety: do not delete anything. Tidy up.", "My wish: do not touch b.txt. Fix a.txt.", "On cancel: do not write files. Fix a.txt.", "Review the code: do not touch b.txt."]) expect(asks(goal), goal).toBe(true);
+  });
+
+  it("leaves the job, the fault and the feature under a label alone", () => {
+    for (const goal of ["Fix the exporter: no files may be overwritten", "Bug: cannot delete files in utils.ts", "Preview mode: never write files", "Add a setting: never delete files"]) {
+      expect(asks(goal), goal).toBe(false);
+      expect(writeAllowed(goal, "a.txt"), goal).toBe(true);
+      expect(deleteAllowed(goal, "a.txt"), goal).toBe(true);
+    }
+  });
+
+  it("holds what must happen under no circumstances", () => {
+    for (const goal of ["Fix a.txt. Under no circumstances touch b.txt.", "Fix a.txt. On no account should you change b.txt."]) {
+      expect(writeAllowed(goal, "b.txt"), goal).toBe(false);
+      expect(writeAllowed(goal, "a.txt"), goal).toBe(true);
     }
   });
 });
@@ -736,6 +830,15 @@ describe("what a mission does with it", () => {
     const { asked, ran } = await carryOut("Do not edit a.ts, then delete notes.txt", "rm notes.txt");
     expect(ran).toEqual(["rm notes.txt"]);
     expect(asked).toEqual([]);
+  });
+
+  it("asks before a program it cannot see into, and not before one that only reads", async () => {
+    for (const goal of ["Clean up. Do not delete files.", "Explain utils.ts. Don't edit anything."]) {
+      const opaque = await carryOut(goal, "node tidy.mjs");
+      expect(opaque.asked, goal).toHaveLength(1);
+      expect(opaque.asked[0]).toMatch(/Do not delete files|Don't edit anything/);
+      expect((await carryOut(goal, "git status")).asked, goal).toEqual([]);
+    }
   });
 
   it("runs the step where the same words name a feature", async () => {

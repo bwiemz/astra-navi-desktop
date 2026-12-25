@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { decodeTextFile } from "../src/core/editableText.ts";
 import { computeSurgicalDiffSummary } from "../src/core/missionDiff.ts";
+import { cannotDoReason } from "../src/core/durableHtnApproval.ts";
 import { goalOnFile as result } from "./helpers/missionGoalText.ts";
 
 describe("setting a value", () => {
@@ -32,6 +33,19 @@ describe("setting a value", () => {
   it("keeps a new text that only reads like a second change when it is in quotes", () => {
     expect(result('Set greeting to "hello and welcome to paris" in a.ini', "a.ini", "greeting=hi\n")).toBe("greeting=hello and welcome to paris\n");
     expect(result("Set title to Salt and Pepper in a.ini", "a.ini", "title=x\n")).toBe("title=Salt and Pepper\n");
+  });
+
+  it("takes a list for one setting, and says why it can't be set", () => {
+    const list = '{\n  "tags": ["a", "b"]\n}\n';
+    expect(result("Set tags to c in a.json", "a.json", list)).toMatch(/^REFUSED "tags" on line 2 of "a\.json" holds more than one value/);
+    expect(result('Replace "b" with "c" in a.json', "a.json", list)).toBe(list.replace("b", "c"));
+  });
+
+  it("writes a word that older YAML readers take for true or false as a text, unless the value is a switch", () => {
+    expect(result("Set country to NO in a.yml", "a.yml", "country: DE\n")).toBe('country: "NO"\n');
+    expect(result("Set debug to off in a.yml", "a.yml", "debug: yes\n")).toBe("debug: off\n");
+    expect(result("Set debug to true in a.yml", "a.yml", "debug: auto\n")).toBe("debug: true\n");
+    expect(result("Set debug to on in a.yml", "a.yml", "debug:\n")).toBe("debug: on\n");
   });
 });
 
@@ -82,26 +96,40 @@ describe("which lines an edit is about", () => {
     expect(result("Change MODE=a to MODE=b in demo.txt preserving all other lines", "demo.txt", "MODE=a\nx\n")).toBe("MODE=b\nx\n");
   });
 
-  it("replaces every match on the line, not the first one", () => {
-    expect(result("Replace foo with bar on line 2 of demo.txt", "demo.txt", "foo\nfoo and foo\n")).toBe("foo\nbar and bar\n");
-    expect(result('Replace the first "foo" with "bar" in demo.txt', "demo.txt", "foo foo\n")).toMatch(/^REFUSED .*every match/);
+  it("replaces every match on the line, or only the first one where that is asked for", () => {
+    const text = "foo\nfoo and foo\n";
+    expect(result("Replace foo with bar on line 2 of demo.txt", "demo.txt", text)).toBe("foo\nbar and bar\n");
+    expect(result('Replace the first "foo" with "bar" on line 2 of demo.txt', "demo.txt", text)).toBe("foo\nbar and foo\n");
+    expect(result('Replace "foo" with "bar" only once in demo.txt', "demo.txt", text)).toBe("bar\nfoo and foo\n");
+    expect(result("Replace foo with bar once in demo.txt", "demo.txt", text)).toBe("bar\nfoo and foo\n");
+    expect(result("Replace foo with bar in demo.txt, the first match only", "demo.txt", text)).toBe("bar\nfoo and foo\n");
+  });
+
+  it("asks where the first match is not clearly what is meant", () => {
+    const text = "foo\nfoo and foo\n";
+    expect(result('Replace the last "foo" with "bar" in demo.txt', "demo.txt", text)).toMatch(/^REFUSED .*only the first one/);
+    expect(result("Replace foo with do it at once in demo.txt", "demo.txt", text)).toMatch(/^REFUSED .*whether "it at once" belongs to the new text/);
+    expect(result("Set greeting to hello once in a.ini", "a.ini", "greeting=hi\n")).toMatch(/^REFUSED .*put the value in quotes/);
+    expect(result('Replace "foo" with "bar" once on each line of demo.txt', "demo.txt", text)).toMatch(/^REFUSED \S/);
+    expect(result("Replace foo with exactly once in demo.txt", "demo.txt", text)).toMatch(/^REFUSED .*"exactly once"/);
+    expect(result("Replace foo with bar in demo.txt, except the first one", "demo.txt", text)).toMatch(/^REFUSED .*except the first one/);
   });
 });
 
 describe("words around an edit", () => {
   const edits = (goal: string): unknown[] => decomposeNaturalLanguageGoal({ goal }).nodes.filter((n) => n.capability === "CodeAct").map((n) => (n.scopedInputs?.["edits"] as unknown[])[0]);
-  const leftOut = (goal: string): unknown => decomposeNaturalLanguageGoal({ goal }).nodes.find((n) => n.scopedInputs?.["leftOut"])?.scopedInputs?.["leftOut"];
+  const question = (goal: string): string | undefined => decomposeNaturalLanguageGoal({ goal }).nodes.map((n) => cannotDoReason(n.scopedInputs ?? {})).find((reason) => reason !== null) ?? undefined;
 
-  it.each(["please", "for the release", "and book a flight", "and make sure nothing else changes"])("never become part of the new text: %s", (words) => {
+  it.each(["please", "for the release", "and make sure nothing else changes"])("never become part of the new text: %s", (words) => {
     expect(edits(`Replace foo with bar in a.txt ${words}`)).toEqual([expect.objectContaining({ find: "foo", replace: "bar" })]);
     expect(edits(`Append END to a.txt ${words}`)).toEqual([expect.objectContaining({ op: "append", content: "END" })]);
   });
 
-  it("are named when they ask for something that will not be done, and only then", () => {
-    expect(leftOut("Replace foo with bar in a.txt and book a flight")).toEqual(["book a flight"]);
-    expect(leftOut('Append "x" to a.txt and keep a backup')).toEqual(["keep a backup"]);
+  it("are quoted in a question when they ask for something that no step does, and only then", () => {
+    expect(question("Replace foo with bar in a.txt and book a flight")).toContain('"book a flight"');
+    expect(question('Append "x" to a.txt and keep a backup')).toContain('"keep a backup"');
     for (const words of ["please", "and verify it", "and keep the comments", "without changing anything else"]) {
-      expect(leftOut(`Replace foo with bar in a.txt ${words}`), words).toBeUndefined();
+      expect(question(`Replace foo with bar in a.txt ${words}`), words).toBeUndefined();
     }
   });
 

@@ -4,7 +4,6 @@ import { dirname, join } from "node:path";
 import { nextCronTime, parseCron } from "./cron.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
-import { extractMissionConstraints } from "./goalMissionDecomposer.ts";
 import {
   SEALED_ARTIFACT_PREFIX,
   dropSealedArtifactsImpl,
@@ -22,6 +21,7 @@ import {
   MISSIONS_FILE_VERSION,
   RETRY_AFTER_MS,
   checkMissionStepAgainstGoalConstraints,
+  goalRulesToConfirm,
   copyOf,
   describeFrom,
   pinnedMissionView,
@@ -1275,7 +1275,6 @@ export class MissionBoard {
       }
 
       // Enforce negative constraints derived strictly from the mission goal BEFORE judging, asking, or executing.
-      const goalConstraints = mission.goal.trim() ? extractMissionConstraints(mission.goal) : null;
       const constraintViolation = checkMissionStepAgainstGoalConstraints(mission.goal, step);
       let verdict: StepVerdict;
       let print = "";
@@ -1284,15 +1283,12 @@ export class MissionBoard {
       } else {
         try {
           verdict = await this.deps.judge(structuredClone(step));
-          if (
-            verdict.decision === "allow" &&
-            goalConstraints &&
-            goalConstraints.unparsedNegativeClauses.length > 0
-          ) {
+          const openRules = verdict.decision === "allow" ? goalRulesToConfirm(mission.goal, step) : [];
+          if (openRules.length > 0) {
             verdict = {
               decision: "ask",
               sensitive: false,
-              reason: `Mission goal includes restriction(s) that could not be enforced automatically (${goalConstraints.unparsedNegativeClauses.join("; ")}). Confirm step "${step.title}" before running.`,
+              reason: `Mission goal includes restriction(s) that could not be enforced automatically (${openRules.join("; ")}). Confirm step "${step.title}" before running.`,
             };
           }
           if (verdict.decision === "ask") print = this.deps.fingerprint(structuredClone(step));

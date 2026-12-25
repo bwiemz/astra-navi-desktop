@@ -1,4 +1,5 @@
 import { lineNumberAt, lineStartOffsets } from "./editableText.ts";
+import { escapeRegExp } from "./missionPaths.ts";
 import type { Setting } from "./settingsText.ts";
 
 /**
@@ -86,7 +87,7 @@ function maskCode(text: string, syntax: Syntax): Masked {
     }
     return currentEnd;
   };
-  const special = new RegExp(["[\"'`]", ...[...syntax.line, ...syntax.block.map(([open]) => open)].map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))].join("|"), "g");
+  const special = new RegExp(["[\"'`]", ...[...syntax.line, ...syntax.block.map(([open]) => open)].map(escapeRegExp)].join("|"), "g");
   for (;;) {
     special.lastIndex = at;
     const next = special.exec(text)?.index;
@@ -308,9 +309,46 @@ function readWith(text: string, syntax: Syntax): CodeValues {
 
 type Written = { readonly ok: true; readonly text: string } | { readonly ok: false; readonly error: string };
 
+/** A text as it stands between these quotes. */
+export const escapeQuote = (value: string, quote: string): string => value.replace(/\\/g, "\\\\").replaceAll(quote, `\\${quote}`);
+
+/** A new value as a goal gives it; `quoted` when it stood in quotes there and so may be a text. */
+export interface NewValue {
+  readonly value: string;
+  readonly quoted?: boolean;
+}
+
+const BOOLEAN_RE = /^(?:true|false)$/i;
+/** "Off" for a value that is true or false in the file, written the way the file writes it; else null. */
+export function asBoolean(old: string, value: string): string | null {
+  const word = /^(?:true|yes|on)$/i.test(value) ? "true" : /^(?:false|no|off)$/i.test(value) ? "false" : null;
+  if (word === null || !BOOLEAN_RE.test(old)) return null;
+  return /^[TF][RA]/.test(old) ? word.toUpperCase() : /^[TF]/.test(old) ? `${(word[0] ?? "").toUpperCase()}${word.slice(1)}` : word;
+}
+
+const NIL = ["true", "false", "nil"];
+/** The words that are values by themselves, where a language has others than most. */
+const WORDS_BY_EXTENSION: Readonly<Record<string, readonly string[]>> = {
+  py: ["True", "False", "None"], pyw: ["True", "False", "None"], pyi: ["True", "False", "None"], rs: ["true", "false", "None"],
+  rb: NIL, lua: NIL, swift: NIL, go: NIL, ex: NIL, exs: NIL, r: ["TRUE", "FALSE", "NULL"],
+  c: ["true", "false", "NULL"], h: ["true", "false", "NULL"], cpp: ["true", "false", "nullptr"],
+};
+const CODE_NUMBER_RE = /^[+-]?(?!0\d)(?:0x[\da-f_]+|0b[01_]+|(?:\d[\d_]*(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)[a-z]{0,2}$/i;
+const NAME_RE = /^[A-Za-z_$][\w$]*(?:\.[\w$]+)*$/;
+
+/** A bare value of a program: a number, a word like true, or another name where one stands already. Any other name would be one the program does not know. */
+function bareCode(old: string, { value }: NewValue, fileName: string): string | null {
+  const words = WORDS_BY_EXTENSION[/\.([^./\\]+)$/.exec(fileName)?.[1]?.toLowerCase() ?? ""] ?? ["true", "false", "null", "undefined"];
+  const isWord = (text: string): boolean => words.some((w) => w.toLowerCase() === text.toLowerCase());
+  if (CODE_NUMBER_RE.test(value)) return value;
+  const word = asBoolean(old, value) ?? words.find((w) => w.toLowerCase() === value.toLowerCase());
+  return word ?? (NAME_RE.test(value) && NAME_RE.test(old) && !isWord(old) ? value : null);
+}
+
 /** How a value is written in one of these languages. A text stays in its quotes. */
-export function writeCodeValue(setting: Setting, value: string): Written {
+export function writeCodeValue(setting: Setting, next: NewValue, fileName: string): Written {
   const { quote, family } = setting;
+  const { value } = next;
   const refused: Written = { ok: false, error: `The value there is not text in quotes, so I do not know how to write "${value}" there.` };
   if (family === "markup") {
     const safe = value.replace(/&(?!\w+;)/g, "&amp;").replace(/</g, "&lt;");
@@ -321,7 +359,7 @@ export function writeCodeValue(setting: Setting, value: string): Written {
     return value.includes("'") ? { ok: false, error: `I can't write a ' inside the quotes there.` } : { ok: true, text: `'${value}'` };
   }
   if (quote) {
-    const escaped = value.replace(/\\/g, "\\\\").replaceAll(quote, `\\${quote}`);
+    const escaped = escapeQuote(value, quote);
     return { ok: true, text: `${quote}${quote === "`" ? escaped.replaceAll("${", "\\${") : escaped}${quote}` };
   }
   if (family === "batch") return /[&|<>^%"\r\n]/.test(value) ? refused : { ok: true, text: value };
@@ -330,10 +368,8 @@ export function writeCodeValue(setting: Setting, value: string): Written {
     if (/^[\w.+\-/:@%,=~]*$/.test(value)) return { ok: true, text: value };
     return value.includes("'") ? refused : { ok: true, text: `'${value}'` };
   }
-  if (!/^[\w.+-]+$/.test(value)) return refused;
-  // Python writes True where most others write true.
-  if (/^(?:True|False|None)$/.test(setting.value) && /^(?:true|false|none)$/.test(value)) {
-    return { ok: true, text: `${(value[0] ?? "").toUpperCase()}${value.slice(1)}` };
-  }
-  return { ok: true, text: value };
+  const bare = bareCode(setting.value, next, fileName);
+  if (bare !== null) return { ok: true, text: bare };
+  if (next.quoted && !/[$\r\n]|#\{/.test(value)) return { ok: true, text: `"${escapeQuote(value, '"')}"` };
+  return { ok: false, error: `${refused.error} If it is a text, put it in quotes.` };
 }

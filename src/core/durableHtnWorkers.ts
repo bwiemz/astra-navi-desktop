@@ -972,7 +972,7 @@ export function createRealHtnLeafExecutor(deps: RealHtnLeafExecutorDeps = {}): L
           ),
         });
       }
-      const plan = planEdits(specs.edits, files, ctx.priorNodeSummaries);
+      const plan = planEdits(specs.edits, files);
       if (ctx.approvedChanges && (!plan.ok || !isApprovedPlan(plan.changes, ctx.approvedChanges))) {
         return followUpOutcome({ kind: "ask_again" }, "A file changed after this step was approved, so nothing was written.", signature, started);
       }
