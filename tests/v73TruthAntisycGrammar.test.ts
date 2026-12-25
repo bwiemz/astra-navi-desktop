@@ -191,7 +191,8 @@ describe("Phase v7.3 Track 2: Real CPU ONNX Span Verifier, Single-Pass Conformal
     const lowReport = computeSinglePassLogprobMarginScore(confidentLogprobs);
     const highReport = computeSinglePassLogprobMarginScore(uncertainLogprobs);
     const scoringMs = fastestReportedMs(() => computeSinglePassLogprobMarginScore(confidentLogprobs));
-    expect(scoringMs).toBeLessThan(5);
+    // Compiled, it takes about 0.03 ms; its first run, which also compiles it, stays under 5 ms.
+    expect(scoringMs).toBeLessThan(0.5);
     expect(lowReport.tokenCount).toBe(4); // leading [[happy]] mood tag skipped
     expect(lowReport.nonconformityScore).toBeLessThan(0.2);
     expect(highReport.nonconformityScore).toBeGreaterThan(0.65);

@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { sanitizeExternalOpenUrl } from "../src/main/windowSecurity.ts";
 import { linkHost, renderMarkdown } from "../src/renderer/src/markdown.ts";
+import { fastestBusyMs } from "./helpers/fastestRun.ts";
 
 /** A block of code as it is shown: what it is written in and Copy above it. */
 const codeBox = (label: string, code: string): string =>
@@ -369,6 +370,19 @@ describe("renderMarkdown", () => {
     for (const code of ["tar --exclude='*.raw' -x a-b plain", "what?-now x?'y'", "--b-c-d-e-f-g-h-i-j-k"]) {
       expect(pieces(code, true)).toHaveLength(1);
     }
+    // Dashes that no letter follows stay together too: a `--` that stands alone, or ends a word.
+    for (const code of ["npm test -- -t x", "sort file ---", "value-- > 0", "what?? now"]) {
+      for (const dashes of code.match(/[-?]{2,}/g) ?? []) {
+        expect(inside(code)).toContain(`<span class="closed">${dashes}</span>`);
+      }
+    }
+    // It is read once from its start, not again from each of its dashes.
+    for (const mark of "-?") {
+      const drawn = `x \`${mark.repeat(32_000)}\` y`;
+      expect(fastestBusyMs(() => renderMarkdown(drawn), 100)).toBeLessThan(100);
+    }
+    // A line drawn with dashes is wider than any line of hers, and goes on to the next.
+    expect(inside("-".repeat(40))).toBe("-".repeat(40));
     // Marks that are written with several letters in the page still count as one.
     expect(pieces(`--x=${"'".repeat(15)}-y`, true)).toHaveLength(1);
     // Up to 30 letters stay whole while the text is not large; then their dashes let a line end.

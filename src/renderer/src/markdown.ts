@@ -89,8 +89,11 @@ function wholeWords(escapedCode: string): string {
   );
 }
 
-/** What a line could end after, with the letter that would then begin the next one. */
-const BREAK_INSIDE = /[-?]+(?:&[#\w]+;|[^-?])/gu;
+/**
+ * What a line could end after, with the letter that would then begin the next one, or several of
+ * them at the end of the word: the `--` that stands alone in `npm test -- -x`.
+ */
+const BREAK_INSIDE = /(?<![-?])(?:[-?]+(?:&[#\w]+;|[^-?])|[-?]{2,}$)/gu;
 /**
  * As many letters of code as the shortest line of a reply, in a list inside a list, holds beside a
  * full stop: with the text at its largest, and at up to 115 %.
@@ -110,6 +113,7 @@ function wholeWordsInSentence(escapedCode: string): string {
     const letters = word.replace(/&[#\w]+;/g, "&").length;
     const name = OPTION_NAME.exec(word)?.[0].length ?? 0;
     return word.replace(BREAK_INSIDE, (dash, at: number) => {
+      if (dash.length > FIT_ALWAYS) return dash;
       const begins = !/[\p{L}\p{N}]/u.test(word.charAt(at - 1));
       if (begins || letters <= FIT_ALWAYS) return `<span class="closed">${dash}</span>`;
       if (at >= name && letters > FIT_USUALLY) return dash;
