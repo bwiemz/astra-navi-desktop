@@ -1,13 +1,13 @@
 import { join } from "node:path";
 import { eraseCompanionSlots, slotHoldsErased, type CompanionSlots } from "./companionState.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
+import { ownerWordsIn, ownWordsHold, withoutNotesHolding } from "./erasureHiddenNotes.ts";
 import {
-  ownerWordsIn,
-  ownWordsHold,
-  withoutNotesHolding,
+  compileErasureTokenMatcher,
+  keptTextWithout,
+  savedTextMatches,
   type ErasureMatcher,
-} from "./erasureHiddenNotes.ts";
-import { compileErasureTokenMatcher, keptTextHolds, savedTextMatches } from "./memory/policy.ts";
+} from "./memory/policy.ts";
 import { leftAfterErase, SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
 
@@ -30,6 +30,8 @@ export interface LiveSurfaceExcerpt {
 export interface LiveSurfacePreview {
   readonly count: number;
   readonly excerpts: readonly LiveSurfaceExcerpt[];
+  /** The owner's words in what goes: what was made from them elsewhere goes too. */
+  readonly erasedTexts?: readonly string[];
 }
 
 export interface LiveSurfacePurgeResult {
@@ -52,7 +54,10 @@ export interface BrainErasureSurface {
 }
 
 export interface LearnerErasureSurface {
-  previewJournalErasure(matchTokens: readonly string[]): LiveSurfacePreview;
+  previewJournalErasure(
+    matchTokens: readonly string[],
+    erasedTexts?: readonly string[],
+  ): LiveSurfacePreview;
   purgeJournalForErasure(
     matchTokens: readonly string[],
     erasedTexts?: readonly string[],
@@ -60,7 +65,10 @@ export interface LearnerErasureSurface {
 }
 
 export interface CompanionStateErasureSurface {
-  previewForErasure(matchTokens: readonly string[]): LiveSurfacePreview;
+  previewForErasure(
+    matchTokens: readonly string[],
+    erasedTexts?: readonly string[],
+  ): LiveSurfacePreview;
   purgeForErasure(
     matchTokens: readonly string[],
     erasedTexts?: readonly string[],
@@ -305,35 +313,76 @@ export function journalExcerpt(turn: SavedJournalTurn, index: number): LiveSurfa
   };
 }
 
-/** Shorter than anything the journal cuts: such a text ends with "…" because he wrote it so. */
+/** What the journal cuts each part of a turn to, "…" put after it. */
+export const JOURNAL_CHARS = { said: 500, reply: 400, detail: 200 } as const;
+/** Shorter than what the journal kept of any message it cut: such a "…" is his own. */
 const JOURNAL_CUT_MIN = 200;
 
 /**
- * Whether a turn waiting to be written up holds what is erased: his words, her answer or what she
- * did. Of a long message that is erased (`erasedTexts`) it kept the beginning, which goes too.
+ * What an erase leaves of a turn waiting to be written up; null when it goes: his words, her
+ * answer or what she did hold it. Of a long message that is erased (`erasedTexts`) the journal
+ * kept the beginning, which goes too.
  */
-export function journalTurnHolds(
-  turn: SavedJournalTurn,
+export function journalTurnWithout<T extends SavedJournalTurn>(
+  turn: T,
   matcher: ErasureMatcher,
   erasedTexts: readonly string[] = [],
-): boolean {
-  const { said = "", reply, did = [] } = turn;
-  return (
-    [said, reply ?? "", ...did.map(({ detail }) => detail ?? "")].some((part) =>
-      keptTextHolds(matcher, part),
-    ) ||
-    did.some(({ tool }) => toolNameHolds(tool ?? "", matcher)) ||
-    (said.length > JOURNAL_CUT_MIN &&
-      said.endsWith("…") &&
-      erasedTexts.some((text) =>
-        withoutSecrets(text).replace(/\s+/g, " ").trim().startsWith(said.slice(0, -1)),
-      ))
-  );
+): T | null {
+  const { said = "", reply = null, did = [] } = turn;
+  if (did.some(({ tool }) => toolNameHolds(tool ?? "", matcher))) return null;
+  if (
+    said.length > JOURNAL_CUT_MIN &&
+    said.endsWith("…") &&
+    erasedTexts.some((text) =>
+      withoutSecrets(text).replace(/\s+/g, " ").trim().startsWith(said.slice(0, -1)),
+    )
+  ) {
+    return null;
+  }
+  let trimmed = false;
+  const without = (text: string, max: number): string | null => {
+    const left = keptTextWithout(matcher, text, max);
+    trimmed ||= left !== text;
+    return left;
+  };
+  const saidLeft = without(said, JOURNAL_CHARS.said);
+  const replyLeft = reply === null ? "" : without(reply, JOURNAL_CHARS.reply);
+  const details = did.map(({ detail = "" }) => without(detail, JOURNAL_CHARS.detail));
+  if (saidLeft === null || replyLeft === null || details.includes(null)) return null;
+  if (!trimmed) return turn;
+  return {
+    ...turn,
+    said: saidLeft,
+    ...(reply === null ? {} : { reply: replyLeft }),
+    did: did.map((record, i) => ({ ...record, detail: details[i] ?? "" })),
+  };
+}
+
+export interface JournalErasure<T> {
+  readonly kept: T[];
+  readonly gone: T[];
+  /** Whether the journal is no longer what it was, and has to be written. */
+  readonly changed: boolean;
+}
+
+export function eraseFromJournal<T extends SavedJournalTurn>(
+  turns: readonly T[],
+  matcher: ErasureMatcher,
+  erasedTexts: readonly string[] = [],
+): JournalErasure<T> {
+  const left = turns.map((turn) => journalTurnWithout(turn, matcher, erasedTexts));
+  return {
+    kept: left.filter((turn) => turn !== null),
+    gone: turns.filter((_, i) => left[i] === null),
+    changed: left.some((turn, i) => turn !== turns[i]),
+  };
 }
 
 /** What erasing from one saved document comes to; null when it is not in a form that can be read. */
 interface DocumentErasure {
   readonly next: unknown;
+  /** Whether `next` is to be written, when nothing is counted: a text was only trimmed. */
+  readonly changed?: boolean;
   readonly count: number;
   readonly excerpts: readonly LiveSurfaceExcerpt[];
   readonly erasedTexts?: readonly string[];
@@ -381,7 +430,9 @@ async function eraseFromSealedFile(
       const count = raw !== null && holds(raw) ? 1 : 0;
       return outcome(true, count, count);
     }
-    if (result && result.count > 0) await doc.write(JSON.stringify(result.next));
+    if (result && (result.changed || result.count > 0)) {
+      await doc.write(JSON.stringify(result.next));
+    }
     // Its owner would start afresh beside a copy it cannot use, and so does an erase.
     else if (doc.movesAsideOnNextWrite) await doc.setAside();
     const aside = await doc.dropKeptAside(holds);
@@ -435,14 +486,14 @@ function eraseFromSealedJournal(
   return eraseFromSealedFile(surfaces, "journal", matcher, mutate, (saved) => {
     const turns = (saved as { turns?: unknown } | null)?.turns;
     if (!Array.isArray(turns)) return null;
-    const gone = (turns as SavedJournalTurn[]).filter((turn) =>
-      journalTurnHolds(turn, matcher, erasedTexts),
+    const { kept, gone, changed } = eraseFromJournal(
+      turns as SavedJournalTurn[],
+      matcher,
+      erasedTexts,
     );
     return {
-      next: {
-        ...(saved as object),
-        turns: turns.filter((turn) => !gone.includes(turn as SavedJournalTurn)),
-      },
+      next: { ...(saved as object), turns: kept },
+      changed,
       count: gone.length,
       excerpts: gone.slice(0, 5).map((turn, i) => journalExcerpt(turn, i)),
       erasedTexts: gone.map((turn) => turn.said ?? ""),
@@ -479,15 +530,18 @@ export async function previewLiveErasureSurfaces(
       excerpts: [],
     };
   }
+  // In the order of the erase, and like there with the words of what goes before.
   const conv = surfaces.brain
     ? surfaces.brain.previewConversationErasure(matcher.tokens)
     : (await eraseFromSealedConversation(surfaces, matcher, false)).preview;
+  const said = conv.erasedTexts ?? [];
   const journal = surfaces.learner
-    ? surfaces.learner.previewJournalErasure(matcher.tokens)
-    : (await eraseFromSealedJournal(surfaces, matcher, false)).preview;
+    ? surfaces.learner.previewJournalErasure(matcher.tokens, said)
+    : (await eraseFromSealedJournal(surfaces, matcher, false, said)).preview;
+  const words = [...said, ...(journal.erasedTexts ?? [])];
   const companion = surfaces.companionState
-    ? surfaces.companionState.previewForErasure(matcher.tokens)
-    : (await eraseFromSealedCompanionState(surfaces, matcher, false)).preview;
+    ? surfaces.companionState.previewForErasure(matcher.tokens, words)
+    : (await eraseFromSealedCompanionState(surfaces, matcher, false, words)).preview;
 
   const excerpts = [...conv.excerpts, ...journal.excerpts, ...companion.excerpts].slice(0, 5);
   return {

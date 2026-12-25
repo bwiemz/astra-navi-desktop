@@ -532,36 +532,52 @@ export function compileErasureTokenMatcher(tokens: readonly string[] | undefined
  * of the longest beginning of it that is there as a word of its own, or 0.
  */
 export function cutTermLength(text: string, token: string): number {
-  const said = text.trimEnd().toLowerCase();
+  const said = folded(text);
   const anywhere = CJK_SCRIPT_RE.test(token);
   for (let length = token.length - 1; length > 0; length -= 1) {
-    const beginning = token.slice(0, length).trimEnd();
-    if (!said.endsWith(beginning)) continue;
-    const before = said.slice(0, said.length - beginning.length);
-    if (anywhere || !/[\p{L}\p{N}_]$/u.test(before)) return beginning.length;
+    if (!said.endsWith(token.slice(0, length))) continue;
+    if (anywhere || !/[\p{L}\p{N}_]$/u.test(said.slice(0, said.length - length))) return length;
   }
   return 0;
 }
 
-/** The shortest beginning of a term that still tells which one it was ("Marten H…", not "M…"). */
-const SHORTEST_CUT_TERM = 3;
-
-/** Whether `text` ends where the app cut it off with "…" (in quotes or not), inside a term. */
-function cutInsideTerm(matcher: { readonly tokens: readonly string[] }, text: string): boolean {
-  if (!/…"?$/.test(text)) return false;
-  const piece = text.slice(0, text.lastIndexOf("…"));
-  return matcher.tokens.some(
-    (token) =>
-      cutTermLength(piece, token) >= (CJK_SCRIPT_RE.test(token) ? 2 : SHORTEST_CUT_TERM),
-  );
+/** What a text cut off inside a term has left of it, at its end. */
+export interface CutTerm {
+  readonly length: number;
+  /**
+   * Whether that tells which term it was: at least six letters of it, and past its first word if it
+   * has more ("Marten H", "Theodo"). Less is as good as any other word ("the", "Andrew").
+   */
+  readonly certain: boolean;
 }
 
-/** Whether a text the app keeps, which it may have cut to a length, holds what is erased. */
-export function keptTextHolds(
-  matcher: { readonly tokens: readonly string[]; matches(haystack: string): boolean },
-  text: string,
-): boolean {
-  return matcher.matches(text) || cutInsideTerm(matcher, text);
+/** The beginning of a term that `piece`, a text the app cut off there, ends with; null when none. */
+export function cutTermAt(matcher: ErasureMatcher, piece: string): CutTerm | null {
+  let longest = 0;
+  let certain = false;
+  for (const token of matcher.tokens) {
+    const cjk = CJK_SCRIPT_RE.test(token);
+    const length = cutTermLength(piece, token);
+    if (length < (cjk ? 2 : 3)) continue;
+    longest = Math.max(longest, length);
+    if (length >= (cjk ? 3 : 6) && (cjk || length > token.search(/\s/) + 1)) certain = true;
+  }
+  return longest === 0 ? null : { length: longest, certain };
+}
+
+/**
+ * What an erase leaves of a text the app keeps cut to `max` characters, with "…" after them: null
+ * when it holds a term, or was certainly cut off inside one. When it may only have been, the text
+ * stays without that last piece of a word: "Let me think about the…" says nothing of a Theodore.
+ */
+export function keptTextWithout(matcher: ErasureMatcher, text: string, max: number): string | null {
+  if (matcher.matches(text)) return null;
+  // He can end a sentence with "…" himself: only at that length was it the app.
+  if (text.length !== max + 1 || !text.endsWith("…")) return text;
+  const piece = text.slice(0, -1).normalize("NFC");
+  const cut = cutTermAt(matcher, piece);
+  if (cut === null) return text;
+  return cut.certain ? null : `${piece.slice(0, piece.length - cut.length).trimEnd()}…`;
 }
 
 const JSON_ESCAPE_RE = /\\(?:u([0-9a-f]{4})|(.))/gi;

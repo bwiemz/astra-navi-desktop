@@ -1,6 +1,12 @@
 import { existsSync } from "node:fs";
 import { appendFile, mkdir, rm } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
+import {
+  ARCHIVED_REPLY_CHARS,
+  ARCHIVED_SAID_CHARS,
+  archivedWordsWithout,
+  turnSearchWords,
+} from "./archivedTurns.ts";
 import { removeSaveLeftovers, writeFileDurably } from "./durableFile.ts";
 import type { Embedder } from "./embedder.ts";
 import {
@@ -20,6 +26,7 @@ import {
   UNTRUSTED_DREAMING_SOURCE_KINDS,
   type TurnSourceKind,
 } from "./memory.ts";
+import type { ErasureMatcher } from "./memory/policy.ts";
 import { metaFlag, metaText, openMeta, sealMeta } from "./sealedColumns.ts";
 import { resolveDefaultEncryptedStoreOptions } from "./secrets.ts";
 import { noteBroughtIn, notePlainCopyLeft, plainCopyIsHers } from "./sealedSince.ts";
@@ -99,8 +106,6 @@ export interface Remembered {
   score: number;
 }
 
-const MAX_SAID_CHARS = 700;
-const MAX_REPLY_CHARS = 900;
 /** As for her notes: scores sit in a narrow band, so the bar is absolute and high. */
 const MIN_SCORE = 0.81;
 const SHARED_WORD_BONUS = 0.03;
@@ -406,12 +411,7 @@ export class ConversationArchive {
         ...(turn.sourceKind !== undefined ? { sourceKind: turn.sourceKind } : {}),
       }),
     );
-    const ftsWords = enc
-      ? tokenize(`${turn.said} ${turn.reply}`)
-          .map((t) => enc.blindToken(t))
-          .filter(Boolean)
-          .join(" ")
-      : `${turn.said} ${turn.reply} ${tokenize(`${turn.said} ${turn.reply}`).join(" ")}`.trim();
+    const ftsWords = turnSearchWords(enc, turn);
     if (ftsWords) {
       store.run("INSERT INTO turn_words (rowid, words) VALUES (?, ?)", id, ftsWords);
     }
@@ -632,8 +632,8 @@ export class ConversationArchive {
     const sourceKind = parseTurnSourceKind(turn.sourceKind);
     const kept: Stored = {
       at: turn.at,
-      said: clipText(turn.said, MAX_SAID_CHARS),
-      reply: clipText(turn.reply, MAX_REPLY_CHARS),
+      said: clipText(turn.said, ARCHIVED_SAID_CHARS),
+      reply: clipText(turn.reply, ARCHIVED_REPLY_CHARS),
       outside: turn.outside,
       ...turnProvenanceFields({
         tainted: turn.tainted,
@@ -834,12 +834,14 @@ export class ConversationArchive {
   }
 
   /**
-   * Lets go of each exchange not kept yet whose words `holds` finds something in. What an erase
-   * takes out of her store would otherwise be written there a moment after it.
+   * Erases from the exchanges not kept yet. What an erase takes out of her store would otherwise
+   * be written there a moment after it.
    */
-  dropWaiting(holds: (text: string) => boolean): void {
+  eraseWaiting(matcher: ErasureMatcher): void {
     for (const turn of this.waiting) {
-      if (holds(turn.said) || holds(turn.reply)) this.waiting.delete(turn);
+      const left = archivedWordsWithout(turn, matcher);
+      if (left === null) this.waiting.delete(turn);
+      else Object.assign(turn, { said: left.said, reply: left.reply });
     }
   }
 

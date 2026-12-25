@@ -4,6 +4,10 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { COMPANION_STATE_SEALED_FILE, CompanionStateStore } from "../src/core/companionState.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
+import {
+  previewLiveErasureSurfaces,
+  purgeLiveErasureSurfaces,
+} from "../src/core/erasureLiveSurfaces.ts";
 import { Learner, type JournalTurn } from "../src/core/learner.ts";
 import type { MemoryStore } from "../src/core/memory.ts";
 import type { Recall } from "../src/core/recall.ts";
@@ -136,6 +140,61 @@ describe("her journal, when its file is damaged or in use", () => {
         erasedTexts: [],
       });
     }
+  });
+
+  it("previews the turn it kept the beginning of, as the erase takes it", async () => {
+    const rig = await sealedFolder();
+    const learner = await journalist(rig);
+    const long = `${"Please write a friendly invitation. ".repeat(20)}It is for ${NAME}.`;
+    learner.record(turn(long));
+    learner.record(turn(`${"Please write a formal invitation. ".repeat(20)}It is for Anna.`));
+    await learner.flush();
+    const surfaces = {
+      brain: {
+        previewConversationErasure: () => ({ count: 1, excerpts: [], erasedTexts: [long] }),
+        purgeConversationForErasure: () =>
+          Promise.resolve({
+            executed: true,
+            purgedCount: 1,
+            residualCount: 0,
+            erasedTexts: [long],
+          }),
+      },
+      encryptedStore: rig.enc,
+      dataDir: rig.dir,
+    };
+    // The same whether she runs or only her files are there.
+    for (const input of [surfaces, { ...surfaces, learner }]) {
+      expect(await previewLiveErasureSurfaces(input, [NAME])).toMatchObject({ journalTurns: 1 });
+    }
+    expect(await purgeLiveErasureSurfaces({ ...surfaces, learner }, [NAME])).toMatchObject({
+      journal: { executed: true, purgedCount: 1, residualCount: 0 },
+    });
+    expect(textOf(rig.enc, JOURNAL)).not.toContain("friendly invitation");
+    expect(textOf(rig.enc, JOURNAL)).toContain("formal invitation");
+  });
+
+  it("takes a piece that may be the name's out of what it cut, and writes that", async () => {
+    const rig = await sealedFolder();
+    const learner = await journalist(rig);
+    const words = "word ".repeat(200);
+    learner.record(turn(`${words.slice(0, 495)}and Marten Holt too`));
+    learner.record(turn("I made coffee and…"));
+    await learner.flush();
+    expect(textOf(rig.enc, JOURNAL)).toContain("word and M…");
+    learner.record(turn("Go on", { reply: `${words.slice(0, 393)} Marten Hill did` }));
+    await learner.flush();
+    expect(textOf(rig.enc, JOURNAL)).toContain("wor Marten…");
+    expect(learner.previewJournalErasure([NAME]).count).toBe(0);
+    expect(await learner.purgeJournalForErasure([NAME])).toMatchObject({
+      executed: true,
+      purgedCount: 0,
+      residualCount: 0,
+    });
+    expect(learner.waiting).toBe(3);
+    expect(textOf(rig.enc, JOURNAL)).not.toContain("Marten");
+    expect(textOf(rig.enc, JOURNAL)).toContain("wor…");
+    expect(textOf(rig.enc, JOURNAL)).toContain("coffee and…");
   });
 
   it("does the same with one that opens but does not parse, and erases inside the copy", async () => {

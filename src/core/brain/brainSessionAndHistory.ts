@@ -40,8 +40,11 @@ import {
   type LiveSurfacePreview,
   type OwnerWordsPurgeResult,
 } from "../erasureLiveSurfaces.ts";
-import type { ErasureMatcher } from "../erasureHiddenNotes.ts";
-import { compileErasureTokenMatcher, savedTextMatches } from "../memory/policy.ts";
+import {
+  compileErasureTokenMatcher,
+  savedTextMatches,
+  type ErasureMatcher,
+} from "../memory/policy.ts";
 import { TONE_MARK } from "../voice/expressiveAudio.ts";
 import {
   ALREADY_DONE,
@@ -921,12 +924,12 @@ export function previewBrainConversationErasure(
 ): LiveSurfacePreview {
   const matcher = compileErasureTokenMatcher(matchTokens);
   if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
-  const { count, excerpts } = eraseFromConversation(
+  const { count, excerpts, erasedTexts } = eraseFromConversation(
     brain.deps.engine.getHistory(),
     brain.exchangeTaints,
     matcher,
   );
-  return { count, excerpts };
+  return { count, excerpts, erasedTexts };
 }
 
 /** Lets go of what a later turn would take up again of words that are erased. */

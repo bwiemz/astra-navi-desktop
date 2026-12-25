@@ -1,4 +1,9 @@
 import { randomBytes } from "node:crypto";
+import {
+  applyArchivedErasures,
+  findArchivedErasures,
+  type ArchivedErasures,
+} from "../archivedTurns.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import {
   compileErasureTokenMatcher,
@@ -792,8 +797,7 @@ function collectMemoryErasureTargets(
   purgeIds: string[];
   matchedMemories: Memory[];
   matchedEdgeCount: number;
-  matchedTurnIds: number[];
-  matchedTurnExcerpts: Array<{ id: string; snippet: string }>;
+  turns: ArchivedErasures;
 } {
   const idSet = new Set((criteria.targetIds ?? []).map((id) => id.trim()).filter(Boolean));
   const comp = criteria.compartmentId?.trim() || null;
@@ -858,41 +862,10 @@ function collectMemoryErasureTargets(
       (matcher.tokens.length > 0 && matcher.matches(`${e.sourceEntity} ${e.relation} ${e.targetEntity}`)),
   ).length;
 
-  const matchedTurnIds: number[] = [];
-  const matchedTurnExcerpts: Array<{ id: string; snippet: string }> = [];
   const db = ctx.db && ctx.db.isOpen ? ctx.db : null;
-  if (db && matcher.tokens.length > 0 && db.hasTable("turns")) {
-    const enc = db.getEncryptedStore();
-    const allTurns = db.all<{ id: number; said: string; reply: string }>(
-      "SELECT id, said, reply FROM turns",
-    );
-    const openTurnCol = (raw: string, id: number, col: "said" | "reply"): string => {
-      if (typeof raw !== "string" || !raw) return "";
-      if (raw.startsWith("enc:v1:")) {
-        if (!enc) return "";
-        try {
-          return enc.openTurnField(raw, id, col);
-        } catch {
-          return "";
-        }
-      }
-      return raw;
-    };
-    for (const row of allTurns) {
-      const said = openTurnCol(row.said, row.id, "said");
-      const reply = openTurnCol(row.reply, row.id, "reply");
-      const hay = `${said} ${reply}`;
-      if (hay.trim() && matcher.matches(hay)) {
-        matchedTurnIds.push(row.id);
-        if (matchedTurnExcerpts.length < 5) {
-          const clean = withoutSecrets(oneLine(said || reply)).slice(0, 120);
-          matchedTurnExcerpts.push({ id: `turn:${row.id}`, snippet: clean });
-        }
-      }
-    }
-  }
+  const turns = db ? findArchivedErasures(db, matcher) : { gone: [], trimmed: [] };
 
-  return { purgeIds, matchedMemories, matchedEdgeCount, matchedTurnIds, matchedTurnExcerpts };
+  return { purgeIds, matchedMemories, matchedEdgeCount, turns };
 }
 
 /**
@@ -924,14 +897,18 @@ export function previewForErasureCascadeQuery(
       snippet: withoutSecrets(oneLine(mem.text)).slice(0, 120),
     });
   }
-  for (const turn of plan.matchedTurnExcerpts) {
+  for (const { id, said, reply } of plan.turns.gone) {
     if (excerpts.length >= 5) break;
-    excerpts.push({ surface: "turn", id: turn.id, snippet: turn.snippet });
+    excerpts.push({
+      surface: "turn",
+      id: `turn:${id}`,
+      snippet: withoutSecrets(oneLine(said || reply)).slice(0, 120),
+    });
   }
   return {
     memoryCount: plan.matchedMemories.length,
     edgeCount: plan.matchedEdgeCount,
-    turnCount: plan.matchedTurnIds.length,
+    turnCount: plan.turns.gone.length,
     memoryIds: plan.matchedMemories.map((m) => m.id),
     excerpts,
   };
@@ -980,7 +957,6 @@ export async function purgeForErasureCascadeMutation(
     const hasWords = db.hasTable("memory_words");
     const hasTrigrams = db.hasTable("memory_trigrams");
     const hasVectors = db.hasTable("memory_vectors");
-    const hasTurnWords = db.hasTable("turn_words");
     db.together(() => {
       for (const id of purgeIds) {
         if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
@@ -996,10 +972,7 @@ export async function purgeForErasureCascadeMutation(
           db.run("DELETE FROM memory_vectors WHERE id = ?", id);
         }
       }
-      for (const turnId of plan.matchedTurnIds) {
-        db.run("DELETE FROM turns WHERE id = ?", turnId);
-        if (hasTurnWords) db.run("DELETE FROM turn_words WHERE rowid = ?", turnId);
-      }
+      applyArchivedErasures(db, plan.turns);
     });
     vacuumed = db.vacuum();
   }

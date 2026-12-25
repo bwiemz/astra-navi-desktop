@@ -2,8 +2,10 @@ import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import {
+  eraseFromJournal,
+  JOURNAL_CHARS,
   journalExcerpt,
-  journalTurnHolds,
+  type JournalErasure,
   type LiveSurfacePreview,
   type OwnerWordsPurgeResult,
 } from "./erasureLiveSurfaces.ts";
@@ -100,9 +102,6 @@ export function quietTimeFor(idleUnloadMs: number): number {
 }
 
 const MAX_TURNS = 40;
-const MAX_SAID_CHARS = 500;
-const MAX_REPLY_CHARS = 400;
-const MAX_DETAIL_CHARS = 200;
 /** How much conversation is written up in one go; the rest waits for the next. */
 const MAX_WRITE_UP_CHARS = 5000;
 /** Less than this and there is nothing to learn yet. */
@@ -404,9 +403,8 @@ function isTurnTaintedBlocked(turn: JournalTurn): boolean {
 }
 
 interface PendingErasure {
-  /** Whether a saved turn holds what is erased. */
-  holds(turn: JournalTurn): boolean;
-  /** The same of a whole saved file, whatever shape it has. */
+  erase(turns: readonly JournalTurn[]): JournalErasure<JournalTurn>;
+  /** Whether a whole saved file holds what is erased, whatever shape it has. */
   holdsText(text: string): boolean;
 }
 
@@ -449,7 +447,7 @@ export class Learner {
   }
 
   private applyPendingErasures(turns: JournalTurn[]): JournalTurn[] {
-    return turns.filter((turn) => !this.pendingErasures.some(({ holds }) => holds(turn)));
+    return this.pendingErasures.reduce((left, { erase }) => erase(left).kept, turns);
   }
 
   /**
@@ -511,16 +509,16 @@ export class Learner {
     const tainted = isTurnTaintedBlocked(turn);
     this.turns.push({
       at: turn.at,
-      said: clipText(withoutSecrets(turn.said), MAX_SAID_CHARS),
+      said: clipText(withoutSecrets(turn.said), JOURNAL_CHARS.said),
       reply:
         tainted || turn.reply === null
           ? null
-          : clipText(withoutSecrets(turn.reply), MAX_REPLY_CHARS),
+          : clipText(withoutSecrets(turn.reply), JOURNAL_CHARS.reply),
       did: tainted
         ? []
         : turn.did.slice(0, 12).map((record) => ({
             tool: record.tool,
-            detail: clipText(withoutSecrets(record.detail), MAX_DETAIL_CHARS),
+            detail: clipText(withoutSecrets(record.detail), JOURNAL_CHARS.detail),
             ok: record.ok,
           })),
       ...(turn.readOutsideText !== undefined ? { readOutsideText: turn.readOutsideText } : {}),
@@ -568,11 +566,18 @@ export class Learner {
   }
 
   /** Previews whole-term matches inside pending `journal.enc` reflection turns without mutating. */
-  previewJournalErasure(matchTokens: readonly string[]): LiveSurfacePreview {
+  previewJournalErasure(
+    matchTokens: readonly string[],
+    erasedTexts: readonly string[] = [],
+  ): LiveSurfacePreview {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
-    const gone = this.turns.filter((turn) => journalTurnHolds(turn, matcher));
-    return { count: gone.length, excerpts: gone.slice(0, 5).map(journalExcerpt) };
+    const { gone } = eraseFromJournal(this.turns, matcher, erasedTexts);
+    return {
+      count: gone.length,
+      excerpts: gone.slice(0, 5).map(journalExcerpt),
+      erasedTexts: gone.map((turn) => turn.said),
+    };
   }
 
   /**
@@ -588,34 +593,36 @@ export class Learner {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
     await this.settle();
-    const holds = (turn: JournalTurn): boolean => journalTurnHolds(turn, matcher, erasedTexts);
+    const erase = (turns: readonly JournalTurn[]): JournalErasure<JournalTurn> =>
+      eraseFromJournal(turns, matcher, erasedTexts);
     const holdsText = (text: string): boolean => savedTextMatches(matcher, text);
 
     return this.enqueue(async () => {
-      const erased = this.turns.filter(holds);
-      const goneTexts = new Set(erased.map((turn) => turn.said));
-      let purgedCount = erased.length;
-      this.turns = this.turns.filter((turn) => !holds(turn));
+      const mine = erase(this.turns);
+      const goneTexts = new Set(mine.gone.map((turn) => turn.said));
+      let purgedCount = mine.gone.length;
+      this.turns = mine.kept;
       try {
         if (this.clearDeferred) {
           await this.save();
         } else {
-          const saved = (await this.readSaved()) ?? [];
-          const erasedOnDisk = saved.filter(holds);
-          for (const turn of erasedOnDisk) goneTexts.add(turn.said);
+          const saved = erase((await this.readSaved()) ?? []);
+          for (const turn of saved.gone) goneTexts.add(turn.said);
           if (this.loadDeferred) {
-            this.joinSaved(saved.filter((turn) => !holds(turn)));
+            this.joinSaved(saved.kept);
             this.loadDeferred = false;
           }
-          purgedCount = Math.max(purgedCount, erasedOnDisk.length);
+          purgedCount = Math.max(purgedCount, saved.gone.length);
           // A copy she could not read is moved aside by this write, and looked through there.
-          if (purgedCount > 0 || this.journal.movesAsideOnNextWrite) await this.write();
+          if (mine.changed || saved.changed || this.journal.movesAsideOnNextWrite) {
+            await this.write();
+          }
         }
         const aside = await this.journal.dropKeptAside(holdsText);
         purgedCount += aside.dropped;
         const left = Math.max(
-          ((await this.readSaved()) ?? []).filter(holds).length,
-          this.turns.filter(holds).length,
+          erase((await this.readSaved()) ?? []).gone.length,
+          erase(this.turns).gone.length,
         );
         return {
           executed: left === 0,
@@ -625,7 +632,7 @@ export class Learner {
         };
       } catch (error) {
         console.warn("[learner] the journal could not be erased from for now:", error);
-        this.pendingErasures.push({ holds, holdsText });
+        this.pendingErasures.push({ erase, holdsText });
         this.saveRetry.schedule();
         return { executed: false, purgedCount, residualCount: 1, erasedTexts: [...goneTexts] };
       }

@@ -1695,10 +1695,13 @@ export class CompanionStateStore {
   }
 
   /** Previews whole-term matches across persisted affective continuity slots without mutating. */
-  previewForErasure(matchTokens: readonly string[]): LiveSurfacePreview {
+  previewForErasure(
+    matchTokens: readonly string[],
+    erasedTexts: readonly string[] = [],
+  ): LiveSurfacePreview {
     const matcher = compileErasureTokenMatcher(matchTokens);
     const { count, excerpts } = eraseCompanionSlots(this.state, (slot) =>
-      slotHoldsErased(slot, matcher),
+      slotHoldsErased(slot, matcher, erasedTexts),
     );
     return { count, excerpts };
   }

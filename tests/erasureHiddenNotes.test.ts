@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CompanionStateStore } from "../src/core/companionState.ts";
 import { ownCharsIn, ownerWordsIn, withoutNotesHolding } from "../src/core/erasureHiddenNotes.ts";
-import { eraseFromConversation, journalTurnHolds } from "../src/core/erasureLiveSurfaces.ts";
+import { eraseFromConversation, journalTurnWithout } from "../src/core/erasureLiveSurfaces.ts";
 import { buildInterruptionRecord } from "../src/core/interruptionRecord.ts";
 import {
   compileErasureTokenMatcher,
-  keptTextHolds,
+  keptTextWithout,
   matchesWholeTerm,
 } from "../src/core/memory/policy.ts";
 import { SavedTaskJournal } from "../src/core/savedTaskJournal.ts";
@@ -222,6 +222,34 @@ describe("the note of the answer he cut in on", () => {
     expect(erase(exchange(`Make it shorter${note}`), NAME).said).toEqual(["Make it shorter"]);
   });
 
+  it("stays when it quotes a text he ended with a word like the name's and '…' himself", () => {
+    for (const request of ["I was thinking of the…", "Is it for Mar…", "Tell me about Marten H…"]) {
+      const about = `Make it shorter${noteOf(request, "Go on")}`;
+      for (const name of ["Theodore", "Mark", NAME]) {
+        expect(erase(exchange(about), name)).toMatchObject({ said: [about], count: 0 });
+      }
+    }
+  });
+
+  it("goes when a result it quotes is cut off inside the name", () => {
+    const note = buildInterruptionRecord({
+      request: "Who called?",
+      said: "It was",
+      readUnsaved: false,
+      readOutside: false,
+      readLocalOnly: false,
+      offMachine: false,
+      calls: [
+        { tool: "recall", outcome: "done", result: `${"a".repeat(109)} by Marten Holt at noon` },
+      ] as never,
+      cut: null,
+      nameOnly: new Set(),
+    });
+    expect(note).toContain("by Marten…");
+    expect(erase(exchange(`Go on${note}`), NAME)).toMatchObject({ said: ["Go on"], count: 1 });
+    expect(erase(exchange(`Go on${note}`), "Martha")).toMatchObject({ count: 0 });
+  });
+
   it("stays when that exchange does, and so does a note after a kept one in between", () => {
     const about = `Make it shorter${noteOf("Tell me about eggs", "Eggs are")}`;
     const now = [
@@ -314,6 +342,54 @@ describe("the name of a tool in a saved exchange", () => {
   });
 });
 
+describe("a text the app keeps, cut to a length", () => {
+  /** `end` as the last of a text of `max` characters, and what the app puts after it. */
+  const cut = (end: string, max = 200): string =>
+    `${"word ".repeat(max)}`.slice(0, max - end.length) + `${end}…`;
+  const without = (term: string, text: string): string | null =>
+    keptTextWithout(compileErasureTokenMatcher([term]), text, 200);
+
+  it.each([
+    ["Marten Holt called…", NAME],
+    ["Marten\nHolt is ill", NAME],
+    [cut(" and Marten H"), NAME],
+    [cut(" and Marten Hol"), NAME],
+    [cut(" and Theodo"), "Theodore"],
+    [cut("会議は田中太"), "田中太郎"],
+  ])("goes when it holds the name, or was certainly cut off inside it: %s", (text, term) => {
+    expect(without(term, text)).toBeNull();
+  });
+
+  it.each([
+    [" about the", "Theodore", " about"],
+    [" coffee and", "Andrew Miller", " coffee"],
+    // He may know another Marten, so the first name alone is not enough for the rest to go.
+    [" and Marten", NAME, " and"],
+    [" the h", "The Hague", ""],
+    [" 会議は田中", "田中太郎", " 会議は"],
+  ])("stays without a piece that may be the name's: %s, erasing %s", (end, term, left) => {
+    const text = cut(end);
+    expect(without(term, text)).toBe(`${text.slice(0, 200 - end.length)}${left}`.trimEnd() + "…");
+    // It then ends with a whole word, so there is nothing more to take out of it.
+    expect(without(term, without(term, text) ?? "")).toBe(without(term, text));
+  });
+
+  it.each([
+    ["Let me think about the…", "Theodore"],
+    ["I made coffee and…", "Andrew Miller"],
+    ["I would love to, but…", "Butler"],
+    ["Tomorrow I drive Marten H…", NAME],
+    [cut(" drives Smarten"), NAME],
+    [cut(" and M"), NAME],
+    // The next word was already another one.
+    [cut(" about the "), "Theodore"],
+    [cut(" and Marten Hu"), NAME],
+    [`${"word ".repeat(40)}and Marten H`, NAME],
+  ])("stays as it is otherwise: %s, erasing %s", (text, term) => {
+    expect(without(term, text)).toBe(text);
+  });
+});
+
 describe("a name with an accent, which can be written as one character or two", () => {
   const [one, two] = ["Günther", "Gu\u0308nther"];
   it("is found either way", () => {
@@ -342,42 +418,48 @@ describe("a name with an accent, which can be written as one character or two", 
   });
 });
 
-describe("a text that was cut to a length, or broken over lines", () => {
-  const matcher = compileErasureTokenMatcher([NAME, "Ann"]);
-  it.each(["Tomorrow I drive Marten H…", 'She said: "call Marten…"', "Marten\nHolt is ill"])(
-    "holds the name: %s",
-    (text) => {
-      expect(keptTextHolds(matcher, text)).toBe(true);
-    },
-  );
-  it.each(["Tomorrow I drive M…", "Tomorrow I drive Smarten…", "Marten H", "Holt, Marten", "An…"])(
-    "does not: %s",
-    (text) => {
-      expect(keptTextHolds(matcher, text)).toBe(false);
-    },
-  );
-});
-
 describe("a turn waiting to be written up", () => {
   const matcher = compileErasureTokenMatcher([NAME]);
   const long = `${"Please write a long and friendly invitation. ".repeat(20)}It is for ${NAME}.`;
-  const said = `${long.slice(0, 700)}…`;
+  const said = `${long.slice(0, 500)}…`;
 
   it("holds a name in what she ran, and in a detail cut inside it", () => {
     const ran = (tool: string, detail = ""): boolean =>
-      journalTurnHolds({ said: "Run it", did: [{ tool, detail }] }, matcher);
+      journalTurnWithout({ said: "Run it", did: [{ tool, detail }] }, matcher) === null;
     expect(ran("workflow:mail-marten-holt")).toBe(true);
-    expect(ran("write_file", `${"a".repeat(190)} to Marten H…`)).toBe(true);
+    expect(ran("write_file", `${"a".repeat(188)} to Marten H…`)).toBe(true);
+    expect(ran("write_file", "to Marten H…")).toBe(false);
     expect(ran("write_file", "to Marten Hill")).toBe(false);
     expect(ran("workflow:tidy-desktop")).toBe(false);
   });
 
+  it("stays whole, but for a cut piece that may be the name's", () => {
+    const turn = {
+      at: "2026-12-24T09:00:00.000Z",
+      said: "Fix the parser please…",
+      reply: `${"a".repeat(396)} and…`,
+      did: [{ tool: "write_file", detail: "notes.txt", ok: true }],
+    };
+    expect(journalTurnWithout(turn, matcher)).toBe(turn);
+    expect(journalTurnWithout(turn, compileErasureTokenMatcher(["Andrew"]))).toEqual({
+      ...turn,
+      reply: `${"a".repeat(396)}…`,
+    });
+    // An answer that may not be kept stays unsaid.
+    expect(
+      journalTurnWithout(
+        { ...turn, reply: null, said: `${"a".repeat(496)} and…` },
+        compileErasureTokenMatcher(["Andrew"]),
+      ),
+    ).toMatchObject({ said: `${"a".repeat(496)}…`, reply: null });
+  });
+
   it("goes when it is the beginning of a message that is erased, and only then", () => {
-    expect(journalTurnHolds({ said }, matcher)).toBe(false);
-    expect(journalTurnHolds({ said }, matcher, [long])).toBe(true);
-    expect(journalTurnHolds({ said }, matcher, [`${NAME} is diabetic`])).toBe(false);
+    expect(journalTurnWithout({ said }, matcher)).toEqual({ said });
+    expect(journalTurnWithout({ said }, matcher, [long])).toBeNull();
+    expect(journalTurnWithout({ said }, matcher, [`${NAME} is diabetic`])).toEqual({ said });
     // One he wrote whole is not the beginning of a longer one.
-    expect(journalTurnHolds({ said: "Please…" }, matcher, [long])).toBe(false);
+    expect(journalTurnWithout({ said: "Please…" }, matcher, [long])).toEqual({ said: "Please…" });
   });
 });
 
