@@ -20,7 +20,11 @@ import { CascadeController, DEFAULT_CASCADE_CONFIG } from "../src/core/cascade.t
 import { CascadeAwareSession } from "../src/core/cascadeSession.ts";
 import { ClusterTurnLedger } from "../src/core/clusterTurnLedger.ts";
 import { LookLeft, madeSince, Written } from "../src/core/madeSince.ts";
-import type { ChatSessionLike, RepeatedCallRules } from "../src/core/openaiBackend.ts";
+import {
+  OpenAiCompatibleSession,
+  type ChatSessionLike,
+  type RepeatedCallRules,
+} from "../src/core/openaiBackend.ts";
 import type { MissionControl } from "../src/core/missions.ts";
 import { TOOLS } from "../src/core/permissions.ts";
 import { ReminderStore } from "../src/core/reminders.ts";
@@ -373,6 +377,71 @@ describe("a job that goes on by itself", () => {
     await run("./deploy.sh");
     expect(receipts).toEqual(["deployed", null]);
   });
+});
+
+describe("a conversation that was shortened to fit the model's context", () => {
+  const sent = (...lines: string[]): { tool_calls: object[] }[] =>
+    lines.map((command) => ({
+      tool_calls: [
+        { function: { name: "run_command", arguments: JSON.stringify(sh(command)[1]) } },
+      ],
+    }));
+
+  it("cuts off the calls that are no longer in it, and only those", async () => {
+    const { ledger, ran, asked, call } = desk({}, () => false);
+    for (const line of ["./deploy.sh", "ls", "./notify.sh team"]) await call(sh(line));
+    ledger.shortenedTo(sent("./deploy.sh", "ls", "./notify.sh team") as never);
+    expect(ledger.handOverNote()).toBeNull();
+    ledger.shortenedTo(sent("ls", "./notify.sh team") as never);
+    // What the model still sees it may do once more, as before.
+    await call(sh("./notify.sh team"));
+    await call(write("notes.md"));
+    await call(sh("bash deploy.sh"));
+    expect(ran.join(" ; ")).toBe(
+      "./deploy.sh ; ls ; ./notify.sh team ; ./notify.sh team ; notes.md",
+    );
+    expect(asked).toEqual([expect.stringMatching(/^This already ran once/) as string]);
+  });
+
+  it.each([
+    [8_192, 1],
+    [32_768, 2],
+  ])(
+    "happens as a session makes room in %i tokens: a deploy runs %i times",
+    async (size, times) => {
+      const looks = Array.from({ length: 9 }, (_, at) => `cat part${at}.md`);
+      const lines = ["./deploy.sh", ...looks, "bash deploy.sh"];
+      const fetchImpl = async (): Promise<Response> => {
+        const line = lines.shift();
+        const call = { name: "run_command", arguments: JSON.stringify({ command: line }) };
+        const message = line
+          ? { content: "", tool_calls: [{ id: line, type: "function", function: call }] }
+          : { content: "Done." };
+        return Response.json({ choices: [{ message }] });
+      };
+      const { ledger, ran, rules, tools } = desk(
+        Object.fromEntries(looks.map((line) => [line, () => "lorem ipsum dolor ".repeat(150)])),
+      );
+      const session = new OpenAiCompatibleSession(
+        {
+          provider: "openai-compatible",
+          preset: "custom",
+          baseUrl: "http://127.0.0.1:9/v1",
+          model: "test",
+          apiKey: "",
+        },
+        "You are Astra Navi.",
+        fetchImpl,
+        size,
+      );
+      await session.prompt("Deploy it and read the parts", {
+        functions: tools,
+        repeatedCalls: { ...rules, ledger },
+        maxToolSteps: 20,
+      });
+      expect(ran.filter((line) => line.endsWith("deploy.sh"))).toHaveLength(times);
+    },
+  );
 });
 
 describe("a folder that is cleared away once more after a cut", () => {
