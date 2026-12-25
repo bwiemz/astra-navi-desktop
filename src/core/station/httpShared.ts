@@ -100,6 +100,8 @@ export class Tally {
 export class Taken {
   private readonly limit: number;
   private readonly keys = new Set<string>();
+  /** The keys somebody is busy with; each promise ends with that. */
+  private readonly underway = new Map<string, Promise<void>>();
 
   constructor(limit: number) {
     this.limit = limit;
@@ -117,8 +119,34 @@ export class Taken {
     }
   }
 
-  delete(key: string): void {
-    this.keys.delete(key);
+  /**
+   * Runs `hand` for what was not taken yet, and is false for what was. Only the call of `taken`
+   * counts: the same key that comes before it waits, and is handed over itself when nothing came
+   * of the one before. Without a key there is nothing to know it by.
+   */
+  async once(key: string | null, hand: (taken: () => void) => Promise<void>): Promise<boolean> {
+    if (key === null) {
+      await hand(() => undefined);
+      return true;
+    }
+    for (let other = this.underway.get(key); other; other = this.underway.get(key)) await other;
+    if (this.has(key)) return false;
+    let settle = (): void => undefined;
+    const settled = new Promise<void>((resolve) => (settle = resolve));
+    this.underway.set(key, settled);
+    const end = (): void => {
+      if (this.underway.get(key) === settled) this.underway.delete(key);
+      settle();
+    };
+    try {
+      await hand(() => {
+        this.add(key);
+        end();
+      });
+    } finally {
+      end();
+    }
+    return true;
   }
 }
 

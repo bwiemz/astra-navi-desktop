@@ -838,6 +838,47 @@ describe("talking to her from a device", () => {
     expect(["a", "b", "c", "d"].filter((key) => taken.has(key))).toEqual(["b", "c", "d"]);
   });
 
+  it("hands a message over once, and to the next copy of it when the one before came to nothing", async () => {
+    const taken = new Taken(3);
+    const steps: string[] = [];
+    let isOver: (() => void)[] = [];
+    const copy = (name: string, end: "taken" | "nothing" | "breaks") =>
+      taken
+        .once("a", async (isTaken) => {
+          steps.push(name);
+          await new Promise<void>((resolve) => isOver.push(resolve));
+          if (end === "breaks") throw new Error("it broke");
+          if (end === "taken") isTaken();
+          steps.push(`${name} ${end}`);
+        })
+        .catch(() => "error");
+    const next = async (): Promise<void> => {
+      const over = isOver;
+      isOver = [];
+      for (const go of over) go();
+      await new Promise((resolve) => setImmediate(resolve));
+    };
+    const copies = [
+      copy("one", "breaks"),
+      copy("two", "nothing"),
+      copy("three", "taken"),
+      copy("four", "taken"),
+    ];
+    await next();
+    expect(steps).toEqual(["one", "two"]);
+    await next();
+    expect(steps).toEqual(["one", "two", "two nothing", "three"]);
+    await next();
+    expect(await Promise.all(copies)).toEqual(["error", true, true, false]);
+    expect(steps).toEqual(["one", "two", "two nothing", "three", "three taken"]);
+    expect(await copy("five", "taken")).toBe(false);
+
+    // Another key waits for nobody, and what has none is never the same.
+    const alone = [taken.once("b", async () => undefined), taken.once(null, async (got) => got())];
+    expect(await Promise.all(alone)).toEqual([true, true]);
+    expect([taken.has("a"), taken.has("b")]).toEqual([true, false]);
+  });
+
   it("hears a message once on whichever way it comes again: written, spoken, or from the queue", async () => {
     const said: string[] = [];
     const heard: ((words: string) => void)[] = [];
@@ -854,20 +895,7 @@ describe("talking to her from a device", () => {
     });
     const watch = await pair(harness, "Watch");
     const phone = await pair(harness, "Phone");
-    // Header, 16 kHz mono, and a tenth of a second of nothing.
-    const wav = Buffer.alloc(44 + 3200);
-    wav.write("RIFF", 0);
-    wav.writeUInt32LE(36 + 3200, 4);
-    wav.write("WAVEfmt ", 8);
-    wav.writeUInt32LE(16, 16);
-    wav.writeUInt16LE(1, 20);
-    wav.writeUInt16LE(1, 22);
-    wav.writeUInt32LE(16_000, 24);
-    wav.writeUInt32LE(32_000, 28);
-    wav.writeUInt16LE(2, 32);
-    wav.writeUInt16LE(16, 34);
-    wav.write("data", 36);
-    wav.writeUInt32LE(3200, 40);
+    const wav = Buffer.from(encodeWav16kMono(new Float32Array(1600)));
     const post = (token: string, body: Record<string, unknown>, path = "/api/companion/ptt") =>
       call(harness.port, "POST", path, { token, body: { waitForReplyMs: 0, ...body } });
     const speak = (token: string, id: string) =>
@@ -894,18 +922,31 @@ describe("talking to her from a device", () => {
     expect((await post(watch.token, { text: "later", id: `${id}-2` })).status).toBe(202);
     expect(said).toEqual(["hello", "later"]);
 
-    // Spoken: the second one comes while the words of the first are still being made out.
+    // Spoken: the same comes while the words of the first are still being made out. It is told
+    // that she took it only when she did.
+    const answered: number[] = [];
     const clip = speak(watch.token, `${id}-3`);
     await until(1);
-    expect((await speak(watch.token, `${id}-3`)).status).toBe(202);
-    const inJson = await post(watch.token, {
-      audioBase64: wav.toString("base64"),
-      mimeType: "audio/wav",
-      id: `${id}-3`,
+    const copies = [
+      speak(watch.token, `${id}-3`),
+      post(watch.token, {
+        audioBase64: wav.toString("base64"),
+        mimeType: "audio/wav",
+        id: `${id}-3`,
+      }),
+    ].map(async (copy) => {
+      const { status, json } = await copy;
+      answered.push(status);
+      return [status, json["status"], json["transcript"]];
     });
-    expect(inJson.status).toBe(202);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect([answered, said]).toEqual([[], ["hello", "later"]]);
     heard[0]?.("good night");
     expect((await clip).json["transcript"]).toBe("good night");
+    expect(await Promise.all(copies)).toEqual([
+      [202, "accepted", ""],
+      [202, "accepted", ""],
+    ]);
     expect([clips, said]).toEqual([1, ["hello", "later", "good night"]]);
 
     // What came to nothing was not taken: the next try is heard.
@@ -918,6 +959,18 @@ describe("talking to her from a device", () => {
     heard[2]?.("now clearly");
     expect((await clearer).status).toBe(202);
     expect(said.at(-1)).toBe("now clearly");
+    // Also when that one waited for the outcome of the first.
+    const noise = speak(watch.token, `${id}-6`);
+    await until(4);
+    const waiting = speak(watch.token, `${id}-6`);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    heard[3]?.(" ");
+    expect((await noise).status).toBe(422);
+    await until(5);
+    heard[4]?.("and once more");
+    const sure = await waiting;
+    expect([sure.status, sure.json["transcript"]]).toEqual([202, "and once more"]);
+    expect(said.at(-1)).toBe("and once more");
 
     // Another device, another message, and an app that gives no id.
     expect((await post(phone.token, { text: "hello", id })).status).toBe(202);
@@ -925,7 +978,56 @@ describe("talking to her from a device", () => {
     for (const none of [undefined, 7, "short"]) {
       expect((await post(phone.token, { text: "hello", id: none })).status).toBe(202);
     }
-    expect(said).toHaveLength(9);
+    expect(said).toHaveLength(10);
+  });
+
+  it("hears a clip that comes again while its first upload hangs on a dead connection", async () => {
+    const said: string[] = [];
+    const harness = await startStation({
+      onSay: (text) => {
+        said.push(text);
+        return true;
+      },
+      onVoice: async () => "call mum at six",
+    });
+    const { token } = await pair(harness, "Watch");
+    const wav = Buffer.from(encodeWav16kMono(new Float32Array(16_000)));
+    const headers = {
+      "Content-Type": "audio/wav",
+      "X-Wait-Reply-Ms": "0",
+      "X-Message-Id": "6B29FC40-CA47-1067-B31D-00DD010662DA",
+    };
+    const speak = () =>
+      call(harness.port, "POST", "/api/companion/ptt", { token, raw: wav, headers });
+
+    // The watch loses its Wi-Fi half way: no more of it comes, and nobody hangs up.
+    const dead = tlsConnect({ host: "127.0.0.1", port: harness.port, rejectUnauthorized: false });
+    let answer = "";
+    dead.on("data", (chunk: Buffer) => (answer += chunk.toString("latin1")));
+    dead.on("error", () => undefined);
+    await new Promise<void>((resolve) => dead.once("secureConnect", resolve));
+    dead.write(
+      `POST /api/companion/ptt HTTP/1.1\r\n${rawHeaders(harness.port, token, {
+        ...headers,
+        "Content-Length": String(wav.length),
+      })}`,
+    );
+    dead.write(wav.subarray(0, 9000));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+
+    const again = await speak();
+    expect([again.status, again.json["transcript"]]).toEqual([202, "call mum at six"]);
+    expect(said).toEqual(["call mum at six"]);
+
+    // The rest does come after all: she has heard that already.
+    dead.write(wav.subarray(9000));
+    for (let i = 0; i < 200 && !answer.includes("accepted"); i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(answer).toMatch(/^HTTP\/1\.1 202 [\s\S]*"status":"accepted","transcript":""/);
+    dead.destroy();
+    expect((await speak()).json["status"]).toBe("accepted");
+    expect(said).toEqual(["call mum at six"]);
   });
 
   it("refuses an empty message, one that is too long, and one that is not text", async () => {
