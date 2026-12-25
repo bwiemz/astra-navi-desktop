@@ -11,6 +11,7 @@ import { taskStop } from "../src/core/missionWords.ts";
 import { ReminderStore, type Reminder } from "../src/core/reminders.ts";
 import { SnapshotUndoManager } from "../src/core/snapshotUndo.ts";
 import { makeOrder, orderSentence, StandingOrders } from "../src/core/standingOrders.ts";
+import { HerStore } from "../src/core/store.ts";
 import {
   buildEverydayRpcHandlers,
   snoozedUntil,
@@ -83,6 +84,42 @@ describe("the everyday pages' own RPCs", () => {
       expect(list.ok).toBe(true);
       expect(list.reminders.map((item) => item["text"])).toEqual(["call home", "water the plants"]);
       expect(Object.keys(list.reminders[0] ?? {}).sort()).toEqual(["daily", "dueAt", "id", "text"]);
+    });
+
+    it("says the usual time of a daily one, also while it is put off this once", async () => {
+      const store = reminderStore();
+      const tomorrow = new Date();
+      tomorrow.setDate(tomorrow.getDate() + 1);
+      tomorrow.setHours(18, 0, 0, 0);
+      const { id } = await store.add("water the plants", tomorrow, true);
+      const call = rpc({ getReminders: () => store });
+      const listed = async () =>
+        ((await call("reminders.list")) as { reminders: { usualTime?: string; dueAt: string }[] }).reminders[0];
+      expect(await listed()).toMatchObject({ usualTime: "18:00", dueAt: tomorrow.toISOString() });
+      await call("reminders.snooze", { id, by: "10m" });
+      tomorrow.setMinutes(10);
+      expect(await listed()).toMatchObject({ usualTime: "18:00", dueAt: tomorrow.toISOString() });
+    });
+
+    it("keeps the one it could not delete, and says so", async () => {
+      let full = false;
+      const store = new ReminderStore(join(dir, "reminders.json"), () => undefined, {
+        write: () => (full ? Promise.reject(new Error("ENOSPC")) : Promise.resolve()),
+      });
+      stores.push(store);
+      const { id } = await store.add("lock up", new Date(Date.now() + 3_600_000), true);
+      const usual = store.usualTime(id);
+      full = true;
+      const call = rpc({ getReminders: () => store });
+      expect(await call("reminders.cancel", { id })).toEqual({
+        ok: false,
+        message: "That could not be saved, so nothing was changed.",
+      });
+      expect(store.list().map((item) => item.id)).toEqual([id]);
+      expect(store.usualTime(id)).toBe(usual);
+      full = false;
+      expect(await call("reminders.cancel", { id })).toMatchObject({ ok: true });
+      expect(store.list()).toEqual([]);
     });
 
     it("says it could not read them, which is not the same as none", async () => {
@@ -197,6 +234,40 @@ describe("the everyday pages' own RPCs", () => {
       });
       expect(await call("orders.list")).toEqual({ ok: true, orders: [] });
     });
+  });
+
+  it("leaves a watch as it was when a change to it could not be saved", async () => {
+    const store = new HerStore(join(dir, "her.db"));
+    try {
+      const orders = new StandingOrders(join(dir, "orders.json"), {
+        store,
+        read: () => Promise.resolve({ ok: true, text: "10" }),
+        onNews: () => undefined,
+      });
+      const ids: string[] = [];
+      for (const title of ["first", "second"]) {
+        const made = makeOrder({ title, command: "df -h /", tellWhen: "above", value: "90" }, [], new Date());
+        if ("problem" in made) throw new Error(made.problem);
+        await orders.add(made.order);
+        ids.push(made.order.id);
+      }
+      const [id] = ids;
+      const call = rpc({ getStandingOrders: () => orders });
+      const said = { ok: false, message: "That could not be saved, so nothing was changed." };
+      const saving = vi.spyOn(store, "together").mockImplementation(() => {
+        throw new Error("database or disk is full");
+      });
+      expect(await call("orders.setPaused", { id, paused: true })).toEqual(said);
+      expect(await call("orders.cancel", { id })).toEqual(said);
+      expect(orders.list().map((order) => [order.id, order.paused])).toEqual(ids.map((one) => [one, false]));
+      saving.mockRestore();
+      expect(await call("orders.setPaused", { id, paused: true })).toMatchObject({ ok: true });
+      expect(orders.list()[0]?.paused).toBe(true);
+      expect(await call("orders.cancel", { id })).toMatchObject({ ok: true });
+      expect(orders.list().map((order) => order.id)).toEqual([ids[1]]);
+    } finally {
+      store.close();
+    }
   });
 
   describe("what she did", () => {
