@@ -303,6 +303,19 @@ export async function executePromptStreamPhase(
       }
     },
     functions,
+    repeatedCalls: {
+      onlyLooks: (toolName) => deps.mcp?.isReadOnlyTool(toolName) === true,
+      // The rules that judge the call read this, so that no earlier yes covers it. One call
+      // runs at a time (`maxParallelFunctionCalls`).
+      askFirst: async (reason, run) => {
+        brain.callAlreadyRan = reason;
+        try {
+          return await run();
+        } finally {
+          brain.callAlreadyRan = null;
+        }
+      },
+    },
     maxToolSteps: effectiveMaxToolSteps,
     maxParallelFunctionCalls: 1,
     signal: promptController.signal,

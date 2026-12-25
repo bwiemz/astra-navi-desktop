@@ -217,6 +217,8 @@ export interface BrainTurnRuntime {
   repairHints: RepairHintSink | null;
   repairAsideTaken: string | null;
   repairAsideAgain: string | null;
+  /** What the user is told about the call being made now, when it already ran in this reply. */
+  callAlreadyRan: string | null;
   turnsSinceTool: number;
   turnRefused: boolean;
   toolsDone: number;

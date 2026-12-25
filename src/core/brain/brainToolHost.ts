@@ -108,6 +108,7 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
       ...(deps.weatherAllowedPlaces
         ? { weatherAllowedPlaces: deps.weatherAllowedPlaces() }
         : {}),
+      ...(brain.callAlreadyRan === null ? {} : { alreadyRan: brain.callAlreadyRan }),
       sequenceGuard: brain.sequenceGuard,
       sequenceSession: CONVERSATION_SEQUENCE_SESSION,
       shadowIfc: brain.shadowIfc,
