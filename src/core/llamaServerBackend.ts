@@ -1110,6 +1110,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       if (this.disposeGeneration !== gen || bootSignal.aborted) {
         throw new Error("Managed llama-server startup cancelled.");
       }
+      await this.opts.checkModelFile?.(modelPath);
 
       // Evict stale static base-prefix slot cache files immediately when switching models.
       if (this.lastStaticSlotModelPath && this.lastStaticSlotModelPath !== modelPath) {

@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import type { Brain, TurnModelOverride } from "../../core/brain.ts";
-import { brainFileForServer } from "../../core/brainFile.ts";
+import { brainFileForServer, checkBrainFile } from "../../core/brainFile.ts";
 import type { CascadeEscalationTarget } from "../../core/cascade.ts";
 import type { CloudProfileCardStore } from "../../core/cloudProfileCard.ts";
 import type { Config, ConfigStore } from "../../core/config.ts";
@@ -443,6 +443,18 @@ export function createCloudCascadeHandlers(
             }
           },
           extraBinDirs: extraManagedBinDirs,
+          checkModelFile: async (modelPath) => {
+            const configured = deps.config.value.inference.managedLlamaServer?.modelPath ?? "";
+            // A file he chose himself is his; only the app's own brains have a digest to match.
+            if (configured.trim() !== "") return;
+            try {
+              await checkBrainFile(modelPath, modelsDir(deps.dataPath));
+            } catch (error) {
+              // The file is gone now: whatever answers without it takes over from here.
+              registerProvidersFromConfig(deps.config.value);
+              throw error;
+            }
+          },
           idleUnloadMs:
             deps.config.value.idleUnloadMinutes > 0
               ? deps.config.value.idleUnloadMinutes * 60_000

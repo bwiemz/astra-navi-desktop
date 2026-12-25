@@ -469,6 +469,8 @@ export type ManagedLlamaSpawnFn = (
 export interface ManagedLlamaServerBackendOptions {
   config: ManagedLlamaServerConfig | (() => ManagedLlamaServerConfig);
   extraBinDirs?: readonly string[];
+  /** Asked before each start, with the model's file: the server is not started when it throws. */
+  checkModelFile?: (modelPath: string) => Promise<void>;
   resourceGovernor?: ResourceGovernor;
   /** Returns true while a fullscreen game holds the local GPU (forces CPU `-ngl 0` or yield). */
   gpuBusy?: () => boolean;

@@ -1,13 +1,16 @@
+import { join } from "node:path";
 import { recommendHardwareTier, type HardwareProfile } from "./hardwareTuner.ts";
 import {
   BRAIN_MODELS,
   findCatalogEntry,
   isDownloadedSync,
+  listCatalogDownloadAssets,
   resolveBrain,
   type BrainChoice,
   type BrainModel,
   type ResolvedModel,
 } from "./models.ts";
+import { ensureFileMatchesPin } from "./pinnedDigest.ts";
 import type { VramBudgetProfileSetting } from "./resourceGovernor.ts";
 
 const GIB = 1024 ** 3;
@@ -58,4 +61,13 @@ export function brainFileForServer(input: {
   const wanted = [resolveBrain(tier, modelsDir, card), ...autoBrainStandIns(modelsDir, card)];
   if (input.gameRunning) wanted.unshift(resolveBrain("small", modelsDir, card));
   return wanted.find((brain) => onDisk(brain))?.path ?? null;
+}
+
+/**
+ * Lets one of the app's own brains be used only when it is the file pinned for it, as the built-in
+ * engine does before it loads one: another is removed, and this throws the reason.
+ */
+export async function checkBrainFile(path: string, modelsDir: string): Promise<void> {
+  const pinned = listCatalogDownloadAssets().find((one) => join(modelsDir, one.fileName) === path);
+  if (pinned) await ensureFileMatchesPin(path, { sha256: pinned.sha256 }, pinned.label);
 }
