@@ -1,0 +1,791 @@
+import { statSync } from "node:fs";
+import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
+import { SHELL_INTERPRETER_CMDS, WRAPPER_SPECS } from "../../riskRules/shared.ts";
+import {
+  extractShellInterpreterScript,
+  parseWrapperInvocation,
+} from "../../riskRules/shellUnwrap.ts";
+import { parseShell, type ShellTree } from "../../shellTree.ts";
+import type { ShellWord } from "../../shellWords.ts";
+import { fileReading, readsFiles, SEARCHES, type Input } from "./fileCommands.ts";
+import { gitReading } from "./gitCommands.ts";
+import {
+  ANY,
+  BRACE,
+  hasMark,
+  locate,
+  ONE,
+  SEEN,
+  SET,
+  SPLIT,
+  STAR,
+  withoutMarks,
+  type Operand,
+  type Target,
+} from "./operands.ts";
+
+/**
+ * What a command line reads that it does not spell out: folders gone through as a whole, files a
+ * wildcard or a variable names, a repository's history; and in which folder it does so.
+ *
+ * The line is followed the way the shell would run it, as far as that can be known without
+ * running it. Where it cannot (a `cd` that may fail, a folder held by a variable), every folder
+ * the shell may then be in is kept, and what is read counts for each of them.
+ */
+
+/** One thing read, in one of the folders the shell may be in. */
+export interface Lookup extends Target, Omit<Operand, "text" | "from" | "loose"> {}
+
+/** What one command reads. */
+export interface Reach {
+  /** One entry for each folder the shell may be in: it is really in one of them. */
+  choices: Lookup[][];
+}
+
+export interface CommandReach {
+  reaches: Reach[];
+  /** False when part of the line was not worked out. */
+  complete: boolean;
+}
+
+interface Folder {
+  path: string;
+  /** The shell is in this folder or in one somewhere below it. */
+  loose: boolean;
+}
+
+/** What is known of the shell between two commands. Never changed in place. */
+interface ShellState {
+  folders: readonly Folder[];
+  /** Where `cd -` goes; null before the first `cd`. */
+  before: readonly Folder[] | null;
+  stack: readonly (readonly Folder[])[];
+  variables: ReadonlyMap<string, readonly string[]>;
+  input: Input;
+  /** Folders the line itself makes. */
+  made: ReadonlySet<string>;
+  /** Something ran that may have made folders, or taken them away. */
+  wrote: boolean;
+  removed: boolean;
+  /** `set -e`: the first command that fails ends the line. */
+  stopsOnFailure: boolean;
+}
+
+/** How the shell is left when a command succeeds and when it fails; null when it never does. */
+interface Outcome {
+  yes: ShellState | null;
+  no: ShellState | null;
+  /** Which of the two it will be, when that can be told. */
+  expect?: "yes" | "no";
+}
+
+const NO_INPUT: Input = { piped: false, names: [ANY] };
+const MAX_VALUES = 32;
+const MAX_FOLDERS = 32;
+const MAX_REACHES = 400;
+const MAX_DEPTH = 10;
+
+const DECLARING: ReadonlySet<string> = new Set([
+  "export",
+  "local",
+  "readonly",
+  "declare",
+  "typeset",
+]);
+const LEAVING: ReadonlySet<string> = new Set(["exit", "return", "break", "continue"]);
+const REMOVING: ReadonlySet<string> = new Set(["rm", "rmdir", "mv", "rd", "move"]);
+/** What git does that may take a folder away. */
+const GIT_REMOVING: ReadonlySet<string> = new Set([
+  "checkout", "switch", "reset", "clean", "stash", "pull", "merge", "rebase", "rm", "mv", "worktree",
+]); // prettier-ignore
+/** Commands that change no files, besides the ones that only read them. */
+const LOOKING: ReadonlySet<string> = new Set([
+  "echo", "printf", "pwd", "test", "[", "[[", "which", "type", "date", "whoami", "uname", "sleep",
+]); // prettier-ignore
+
+export function commandReach(
+  command: string,
+  workspace: string,
+  home: string,
+  windows = process.platform === "win32",
+): CommandReach {
+  const reader = new LineReader(home, windows);
+  const start: ShellState = {
+    folders: [{ path: workspace, loose: false }],
+    before: null,
+    stack: [],
+    variables: new Map(),
+    input: NO_INPUT,
+    made: new Set(),
+    wrote: false,
+    removed: false,
+    stopsOnFailure: false,
+  };
+  reader.script(withoutMarks(command), start);
+  return { reaches: reader.reaches, complete: reader.complete };
+}
+
+const same = (state: ShellState): Outcome => ({ yes: state, no: state });
+
+function union<T>(a: readonly T[], b: readonly T[], key: (item: T) => string): readonly T[] {
+  const seen = new Set(a.map(key));
+  const added = b.filter((item) => !seen.has(key(item)));
+  return added.length === 0 ? a : [...a, ...added];
+}
+
+const folderKey = (folder: Folder): string => `${folder.loose ? "*" : ""}${folder.path}`;
+
+/** What is known when the shell may be in either of two states. */
+function either(a: ShellState | null, b: ShellState | null): ShellState | null {
+  if (!a || !b || a === b) return a ?? b;
+  const variables = new Map(a.variables);
+  for (const name of new Set([...a.variables.keys(), ...b.variables.keys()])) {
+    const values = union(a.variables.get(name) ?? [ANY], b.variables.get(name) ?? [ANY], String);
+    variables.set(name, values.length > MAX_VALUES ? [ANY] : values);
+  }
+  return {
+    ...a,
+    folders: union(a.folders, b.folders, folderKey).slice(0, MAX_FOLDERS),
+    before: a.before && b.before ? union(a.before, b.before, folderKey) : (a.before ?? b.before),
+    stack: a.stack.length >= b.stack.length ? a.stack : b.stack,
+    variables,
+    made: new Set([...a.made, ...b.made]),
+    wrote: a.wrote || b.wrote,
+    removed: a.removed || b.removed,
+    stopsOnFailure: a.stopsOnFailure && b.stopsOnFailure,
+  };
+}
+
+/** The state after a command whose success is not asked about. */
+function settled({ yes, no, expect }: Outcome): ShellState | null {
+  if (expect === "yes" && yes) return yes;
+  if (expect === "no" && no) return no;
+  return either(yes, no);
+}
+
+const unique = (values: readonly string[]): string[] => [...new Set(values)];
+
+function verbOf(word: string): string {
+  return word
+    .replace(/^.*[\\/]/, "")
+    .replace(/\.(?:exe|cmd|bat|com|ps1)$/i, "")
+    .toLowerCase();
+}
+
+class LineReader {
+  readonly reaches: Reach[] = [];
+  complete = true;
+  private readonly known = new Set<string>();
+  private readonly home: string;
+  private readonly windows: boolean;
+  private depth = 0;
+  /** The names the last command prints, for what reads its output. */
+  private printed: readonly string[] = [ANY];
+  private readonly outputs = new Map<string, readonly string[]>();
+
+  constructor(home: string, windows: boolean) {
+    this.home = home;
+    this.windows = windows;
+  }
+
+  /** Runs a command line in a shell of its own; returns the names it may print. */
+  script(line: string, state: ShellState): readonly string[] {
+    if (this.depth >= MAX_DEPTH) {
+      this.complete = false;
+      return [ANY];
+    }
+    this.depth += 1;
+    this.printed = [ANY];
+    const tree = parseShell(line, this.windows);
+    this.run(tree, state);
+    this.depth -= 1;
+    // Of several commands' output, only the last one's names would be known.
+    const single = tree.kind === "command" || tree.kind === "pipeline";
+    return single ? this.printed : [ANY];
+  }
+
+  private run(tree: ShellTree, state: ShellState): Outcome {
+    switch (tree.kind) {
+      case "command":
+        return this.simple(tree, state);
+      case "and":
+      case "or": {
+        // Taken apart from its end, as a line may string together any number of commands.
+        const chain: { kind: "and" | "or"; right: ShellTree }[] = [];
+        let first: ShellTree = tree;
+        while (first.kind === "and" || first.kind === "or") {
+          chain.push(first);
+          first = first.left;
+        }
+        let outcome = this.run(first, state);
+        for (const { kind, right } of chain.reverse()) {
+          outcome =
+            kind === "and"
+              ? this.andThen(outcome, right, state)
+              : this.orElse(outcome, right, state);
+        }
+        return outcome;
+      }
+      case "pipeline": {
+        let input = state.input;
+        let after = state;
+        for (const stage of tree.stages) {
+          this.printed = [ANY];
+          const left = settled(this.run(stage, { ...state, input }));
+          if (left) after = this.keepDeeds(after, left);
+          input = { piped: true, names: this.printed };
+        }
+        return same(after);
+      }
+      case "list":
+        return this.list(tree, state);
+      case "subshell": {
+        const left = settled(this.run(tree.body, state));
+        return same(left ? this.keepDeeds(state, left) : state);
+      }
+      case "if": {
+        const asked = this.run(tree.condition, state);
+        const then = this.run(tree.body, asked.yes ?? asked.no ?? state);
+        const skipped = asked.no ?? asked.yes ?? state;
+        const otherwise = tree.otherwise ? this.run(tree.otherwise, skipped) : same(skipped);
+        if (asked.expect === "yes") return then;
+        if (asked.expect === "no") return otherwise;
+        return { yes: either(then.yes, otherwise.yes), no: either(then.no, otherwise.no) };
+      }
+      case "loop":
+        return this.loop(tree, state);
+      case "case": {
+        let after: ShellState | null = state;
+        for (const branch of tree.branches) after = either(after, settled(this.run(branch, state)));
+        return same(after ?? state);
+      }
+    }
+  }
+
+  private andThen(left: Outcome, tree: ShellTree, state: ShellState): Outcome {
+    const right = this.run(tree, left.yes ?? left.no ?? state);
+    if (left.yes === null || left.expect === "no") return { ...left, expect: "no" };
+    const no = left.expect === "yes" ? right.no : either(left.no, right.no);
+    const expect = left.expect === "yes" || right.expect === "no" ? right.expect : undefined;
+    return { yes: right.yes, no, ...(expect ? { expect } : {}) };
+  }
+
+  private orElse(left: Outcome, tree: ShellTree, state: ShellState): Outcome {
+    const right = this.run(tree, left.no ?? left.yes ?? state);
+    if (left.no === null || left.expect === "yes") return { ...left, expect: "yes" };
+    // When the left side is expected to fail and the right one ends the line, what comes after
+    // runs only if the left side did succeed.
+    const yes = left.expect === "no" ? (right.yes ?? left.yes) : either(left.yes, right.yes);
+    const expect = left.expect === "no" || right.expect === "yes" ? right.expect : undefined;
+    return { yes, no: right.no, ...(expect ? { expect } : {}) };
+  }
+
+  /** What a shell of its own leaves behind: the files it changed, not the folder it was in. */
+  private keepDeeds(state: ShellState, after: ShellState): ShellState {
+    const { made, wrote, removed } = after;
+    return { ...state, made, wrote, removed };
+  }
+
+  private list(tree: Extract<ShellTree, { kind: "list" }>, state: ShellState): Outcome {
+    let now = state;
+    let last: Outcome = same(state);
+    let ended = false;
+    for (const { tree: item, background } of tree.items) {
+      const outcome = this.run(item, now);
+      // To cmd.exe `&` is only a separator.
+      if (background && !this.windows) {
+        const left = settled(outcome);
+        now = left ? this.keepDeeds(now, left) : now;
+        last = same(now);
+        continue;
+      }
+      last = outcome;
+      const next = now.stopsOnFailure ? (outcome.yes ?? outcome.no) : settled(outcome);
+      if (next === null) ended = true;
+      else now = next;
+    }
+    return ended ? { yes: null, no: null } : tree.items.length === 1 ? last : withLast(now, last);
+  }
+
+  private loop(tree: Extract<ShellTree, { kind: "loop" }>, state: ShellState): Outcome {
+    let start = state;
+    if (tree.variable !== null) {
+      this.scriptsOf(tree.values, state);
+      const values = tree.values.flatMap((word) => this.expand(word, state));
+      this.add(state, this.namedPaths(values, false));
+      start = withVariable(state, tree.variable, tree.values.length === 0 ? [ANY] : values);
+    }
+    let now = start;
+    // Once more from where the first time round left off, when that is somewhere else.
+    for (let round = 0; round < 3; round += 1) {
+      const asked = tree.condition ? this.run(tree.condition, now) : same(now);
+      const after = settled(this.run(tree.body, asked.yes ?? asked.no ?? now)) ?? now;
+      const joined = either(now, after) ?? now;
+      const moved = joined.folders !== now.folders;
+      now = joined;
+      if (!moved) break;
+    }
+    return same(now);
+  }
+
+  // ---------- words ----------
+
+  /** Runs the command lines in a word's substitutions; what they print is the word's value. */
+  private scriptsOf(words: readonly ShellWord[], state: ShellState): void {
+    for (const script of words.flatMap((word) => word.scripts ?? [])) {
+      this.outputs.set(script, this.script(script, { ...state, input: NO_INPUT }));
+    }
+  }
+
+  private valueOf(name: string, state: ShellState): readonly string[] {
+    const known = state.variables.get(name);
+    if (known) return known;
+    const paths = (folders: readonly Folder[] | null): readonly string[] =>
+      folders?.map(({ path, loose }) => (loose ? `${path}/${ANY}` : path)) ?? [ANY];
+    if (name === "HOME") return [this.home];
+    if (name === "PWD") return paths(state.folders);
+    if (name === "OLDPWD") return paths(state.before);
+    return [ANY];
+  }
+
+  /** What a word may stand for, before the shell takes it apart. */
+  private values(word: ShellWord, state: ShellState): readonly string[] {
+    if (!word.dynamic) return [word.text];
+    // `<(...)` is a file of its own; the commands in it were read.
+    if (/^[<>]\(/.test(word.text)) return [SEEN];
+    if (!word.parts) return [ANY];
+    let made: readonly string[] = [""];
+    for (const part of word.parts) {
+      let next: readonly string[];
+      if (part.kind === "text") {
+        next = [this.windows ? part.text.replace(/%[^%\s]+%|![^!\s]+!/g, ANY) : part.text];
+      } else if (part.kind === "wildcard") {
+        next = [part.text === "*" ? STAR : part.text === "?" ? ONE : SET];
+      } else if (part.kind === "brace") next = [BRACE];
+      else if (part.kind === "variable") {
+        const values = this.valueOf(part.name, state);
+        next = part.quoted
+          ? values
+          : values.map((value) =>
+              value
+                .replace(/\s+/g, SPLIT)
+                .replaceAll("*", STAR)
+                .replaceAll("?", ONE)
+                .replaceAll("[", SET),
+            );
+      } else if (part.kind === "unknown" && part.script !== undefined) {
+        next = this.outputs.get(part.script) ?? [ANY];
+      } else next = [ANY];
+      made = made.flatMap((start) => next.map((value) => start + value));
+      if (made.length > MAX_VALUES) made = [ANY];
+    }
+    return unique(made);
+  }
+
+  /** The arguments a word becomes. */
+  private expand(word: ShellWord, state: ShellState): string[] {
+    const quotedEmpty = word.text === "" && word.quoted === true;
+    const made = this.values(word, state).flatMap((value) => value.split(SPLIT));
+    const budget = { left: MAX_VALUES * 2 };
+    return unique(made.flatMap((value) => braces(value, budget))).filter(
+      (value) => value !== "" || quotedEmpty,
+    );
+  }
+
+  // ---------- commands ----------
+
+  private simple(node: Extract<ShellTree, { kind: "command" }>, state: ShellState): Outcome {
+    const documents = node.redirects.flatMap(({ document }) => document ?? []);
+    this.scriptsOf([...node.assignments, ...node.words], state);
+    this.scriptsOf(
+      node.redirects.map(({ target }) => target),
+      state,
+    );
+    for (const { scripts } of documents) for (const line of scripts) this.script(line, state);
+
+    let local = state;
+    for (const word of node.assignments) local = this.assign(word, local);
+    if (node.words.length === 0 && node.redirects.length === 0) return same(local);
+
+    let { input } = state;
+    for (const { op, target } of node.redirects) {
+      if (/^<<-?$|&$/.test(op)) {
+        if (op.startsWith("<<")) input = { piped: true, names: [ANY] };
+        continue;
+      }
+      const files = this.expand(target, local);
+      if (op === "<<<") {
+        input = { piped: true, names: files.flatMap((value) => value.split(/\s+/)) };
+        continue;
+      }
+      if (op.startsWith("<")) input = { piped: true, names: [ANY] };
+      // Where output goes is looked at only when the line says it.
+      const reads = op.startsWith("<");
+      this.add(
+        local,
+        files.filter((text) => reads || !hasMark(text)).map((text) => ({ text })),
+      );
+    }
+    const args = node.words.flatMap((word) => this.expand(word, local));
+    this.printed = [ANY];
+    const body = documents.map((document) => document.body).join("\n");
+    const outcome = this.invoke(args, { ...local, input }, body);
+    // Values set in front of a command, and its input, are gone after it.
+    const back = (after: ShellState | null): ShellState | null =>
+      after && {
+        ...after,
+        input: state.input,
+        variables: after.variables === local.variables ? state.variables : after.variables,
+      };
+    const { yes, no, expect } = outcome;
+    const left = yes === no ? back(yes) : null;
+    return { yes: left ?? back(yes), no: left ?? back(no), ...(expect ? { expect } : {}) };
+  }
+
+  private assign(word: ShellWord, state: ShellState): ShellState {
+    const name = /^([A-Za-z_][A-Za-z0-9_]*)(\[[^\]]*\])?(\+)?=/.exec(word.text);
+    if (!name?.[1]) return state;
+    if (name[2] || name[3]) return withVariable(state, name[1], [ANY]);
+    const skip = name[0].length;
+    const values = this.values(word, state).map((value) =>
+      value.slice(skip).replaceAll(SPLIT, " "),
+    );
+    return withVariable(state, name[1], values);
+  }
+
+  /** One command with its arguments; `body` is the text of a here document given to it. */
+  private invoke(args: readonly string[], state: ShellState, body = ""): Outcome {
+    const verb = verbOf(args[0] ?? "");
+    const rest = args.slice(1);
+    if (verb === "") return same(state);
+    this.depth += 1;
+    try {
+      if (this.depth > MAX_DEPTH * 2) {
+        this.complete = false;
+        return same(state);
+      }
+      return (
+        this.builtin(verb, rest, state) ??
+        this.runsAnother(verb, args, state, body) ??
+        this.program(verb, args, state, body)
+      );
+    } finally {
+      this.depth -= 1;
+    }
+  }
+
+  private builtin(verb: string, args: readonly string[], state: ShellState): Outcome | null {
+    if (verb === "cd" || verb === "chdir") return this.changeFolder(args, state);
+    if (verb === "pushd") {
+      const pushed = { ...state, stack: [...state.stack, state.folders] };
+      return this.changeFolder(args.length > 0 ? args : ["-"], pushed);
+    }
+    if (verb === "popd") {
+      const back = state.stack.at(-1);
+      if (!back) return same(state);
+      return same({
+        ...state,
+        folders: back,
+        before: state.folders,
+        stack: state.stack.slice(0, -1),
+      });
+    }
+    if (verb === "true" || verb === ":") return { yes: state, no: null, expect: "yes" };
+    if (verb === "false") return { yes: null, no: state, expect: "no" };
+    if (LEAVING.has(verb)) return { yes: null, no: null };
+    if (DECLARING.has(verb)) {
+      let after = state;
+      for (const arg of args) {
+        const set = /^([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)$/s.exec(arg);
+        if (set?.[1]) after = withVariable(after, set[1], [set[2] ? ANY : (set[3] ?? "")]);
+      }
+      return same(after);
+    }
+    if (verb === "unset") {
+      return same(args.reduce((after, name) => withVariable(after, name, [""]), state));
+    }
+    if (verb === "read" || verb === "mapfile" || verb === "readarray") {
+      const names = args.filter((arg) => /^[A-Za-z_]\w*$/.test(arg));
+      const values =
+        names.length > 1 && !state.input.names.includes(SEEN) ? [ANY] : state.input.names;
+      return same(names.reduce((after, name) => withVariable(after, name, values), state));
+    }
+    if (verb === "set") {
+      const on = args.some(
+        (arg, i) => /^-[a-z]*e/.test(arg) || (arg === "errexit" && args[i - 1] === "-o"),
+      );
+      const off = args.some((arg) => /^\+[a-z]*e/.test(arg));
+      return same(on || off ? { ...state, stopsOnFailure: on } : state);
+    }
+    return null;
+  }
+
+  private changeFolder(args: readonly string[], state: ShellState): Outcome {
+    const named = args.filter(
+      (arg) => !/^-[PLe@]+$|^--$/.test(arg) && !(this.windows && /^\/d$/i.test(arg)),
+    );
+    if (named.includes("-")) {
+      if (state.before) return same({ ...state, folders: state.before, before: state.folders });
+      const loose = state.folders.map(({ path }) => ({ path, loose: true }));
+      return { yes: { ...state, folders: loose }, no: state, expect: "no" };
+    }
+    const next: Folder[] = [];
+    let there = 0;
+    let missing = 0;
+    for (const text of named.length > 0 ? named : ["~"]) {
+      for (const folder of state.folders) {
+        const { path, rest } = locate(text, folder.path, folder.loose, this.home);
+        const loose = rest.length > 0;
+        next.push({ path, loose });
+        const found = loose ? null : state.made.has(path) ? true : isFolder(path);
+        if (found === true) there += 1;
+        else if (found === false) missing += 1;
+      }
+    }
+    const folders = union([], next, folderKey).slice(0, MAX_FOLDERS);
+    const expect =
+      there === next.length && !state.removed
+        ? "yes"
+        : missing === next.length && !state.wrote
+          ? "no"
+          : undefined;
+    return {
+      yes: { ...state, folders, before: state.folders },
+      no: state,
+      ...(expect ? { expect } : {}),
+    };
+  }
+
+  /** Programs that run a command given to them: `sudo`, `bash -c`, `xargs`, `eval`. */
+  private runsAnother(
+    verb: string,
+    args: readonly string[],
+    state: ShellState,
+    body: string,
+  ): Outcome | null {
+    if (verb === "eval") return this.run(parseShell(args.slice(1).join(" "), this.windows), state);
+    const tokens = args.map((value) => ({ value, wasQuoted: false }));
+    if (SHELL_INTERPRETER_CMDS.has(verb)) {
+      const line = extractShellInterpreterScript(verb, tokens) ?? (args.length === 1 ? body : "");
+      if (line !== "") this.printed = this.script(line, state);
+      else this.add(state, this.namedPaths(args, true));
+      return same({ ...state, wrote: true });
+    }
+    const spec = WRAPPER_SPECS.get(verb);
+    if (!spec) return null;
+    const parsed = parseWrapperInvocation(spec, tokens);
+    if (parsed.kind === "skip_cmd") return same(state);
+    if (parsed.kind === "env_split") {
+      const trailing = parsed.trailing.map(({ value }) => value).join(" ");
+      this.printed = this.script(`${parsed.splitStr} ${trailing}`, state);
+      return same(state);
+    }
+    if (parsed.kind !== "tokens") {
+      this.printed = this.script(parsed.scriptStr, state);
+      return same({ ...state, wrote: true });
+    }
+    let words = parsed.remaining.map(({ value }) => value);
+    const own = args.slice(1, args.length - words.length);
+    if (parsed.stoppedEarly) while (words[0]?.startsWith("-")) words = words.slice(1);
+    if (verb === "xargs") return this.xargs(own, words, state);
+    if (words.length === 0) return same(state);
+    const outcome = this.invoke(words, this.startedIn(verb, own, state), body);
+    if (verb === "command" || verb === "builtin" || verb === "time") return outcome;
+    const after = settled(outcome);
+    return same(after ? this.keepDeeds(state, after) : state);
+  }
+
+  /** `env -C folder`, `sudo --chdir=folder`: the command starts there. */
+  private startedIn(verb: string, own: readonly string[], state: ShellState): ShellState {
+    const letter = verb === "env" ? "-C" : verb === "sudo" ? "-D" : null;
+    for (const [index, arg] of own.entries()) {
+      const long = /^--chdir(?:=(.*))?$/s.exec(arg);
+      const isShort = letter !== null && arg.startsWith(letter);
+      if (!long && !isShort) continue;
+      const written = long ? long[1] : arg.slice(2);
+      const { yes } = this.changeFolder([written || (own[index + 1] ?? "")], state);
+      return yes ?? state;
+    }
+    return state;
+  }
+
+  private xargs(own: readonly string[], words: readonly string[], state: ShellState): Outcome {
+    if (words.length === 0) return same(state);
+    const fromFile = own.some((arg) => /^(?:-a|--arg-file)/.test(arg));
+    const names = fromFile ? [ANY] : state.input.names;
+    let token: string | null = null;
+    for (const [index, arg] of own.entries()) {
+      const replace = /^(?:-I|-i|--replace=?)(.*)$/s.exec(arg);
+      if (replace) token = replace[1] || (arg === "-I" ? (own[index + 1] ?? null) : "{}");
+    }
+    const run = token
+      ? words.flatMap((word) =>
+          word.includes(token) ? names.map((name) => word.split(token).join(name)) : [word],
+        )
+      : [...words, ...names];
+    const after = settled(this.invoke(run, { ...state, input: NO_INPUT }));
+    return same(after ? this.keepDeeds(state, after) : state);
+  }
+
+  private program(verb: string, args: readonly string[], state: ShellState, body: string): Outcome {
+    const rest = args.slice(1);
+    if (verb === "pwd") {
+      this.printed = this.valueOf("PWD", { ...state, variables: new Map() });
+      return same(state);
+    }
+    if (verb === "git") {
+      const workTree = state.variables.get("GIT_WORK_TREE")?.[0] ?? null;
+      const readings = state.folders.map(({ path, loose }) =>
+        gitReading(rest, { folder: path, loose, home: this.home, workTree }),
+      );
+      const named = this.namedPaths(rest, false);
+      this.addChoices(
+        state.folders.map((folder, index) => [
+          ...(readings[index]?.operands ?? []).map((operand) => this.lookup(operand, folder)),
+          ...named.map((operand) => this.lookup(operand, folder)),
+        ]),
+      );
+      const only = readings.length === 1 ? readings[0] : undefined;
+      this.printed = only?.prints ?? [ANY];
+      const removed = state.removed || rest.some((arg) => GIT_REMOVING.has(arg));
+      return same({ ...state, wrote: true, removed });
+    }
+    const reading = fileReading(verb, rest, state.input);
+    const operands = reading?.operands ?? [];
+    this.printed = reading?.prints ?? [ANY];
+    if (verb === "find") this.findRuns(rest, state);
+    if (!SEARCHES.has(verb)) operands.push(...this.namedPaths(args, readsFiles(verb)));
+    if (reading && body !== "") operands.push(...this.quotedPaths(body));
+    this.add(state, operands);
+    const looks = LOOKING.has(verb) || (reading !== null && !REMOVING.has(verb));
+    let { made } = state;
+    if (verb === "mkdir" || verb === "md") {
+      made = new Set([
+        ...made,
+        ...rest.flatMap((text) =>
+          state.folders.map(({ path, loose }) => locate(text, path, loose, this.home).path),
+        ),
+      ]);
+    }
+    if (looks) return same(state);
+    return same({ ...state, made, wrote: true, removed: state.removed || REMOVING.has(verb) });
+  }
+
+  /** The commands `find` runs on what it finds. */
+  private findRuns(args: readonly string[], state: ShellState): void {
+    const names = this.printed;
+    for (let at = 0; at < args.length; at += 1) {
+      const how = /^-(?:exec|ok)(dir)?$/.exec(args[at] ?? "");
+      if (!how) continue;
+      let end = at + 1;
+      while (end < args.length && args[end] !== ";" && args[end] !== "+") end += 1;
+      const run = args
+        .slice(at + 1, end)
+        .flatMap((word) =>
+          word.includes("{}") ? names.map((name) => word.split("{}").join(name)) : [word],
+        );
+      const folders = how[1]
+        ? state.folders.map(({ path }) => ({ path, loose: true }))
+        : state.folders;
+      this.invoke(run, { ...state, folders, input: NO_INPUT });
+      at = end;
+    }
+    this.printed = names;
+  }
+
+  // ---------- what is read ----------
+
+  /** Arguments that are paths by their look, or any at all of a program that reads files. */
+  private namedPaths(args: readonly string[], anyWord: boolean): Operand[] {
+    return args.flatMap((arg) => {
+      const equals = arg.indexOf("=");
+      if (arg.startsWith("-") && equals <= 0) return [];
+      const text = arg.startsWith("-") ? arg.slice(equals + 1) : arg;
+      if (text === "" || text.length > 4096 || hasMark(text)) return [];
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) || /^file:/i.test(text)) return [];
+      return anyWord || /[\\/.~]/.test(text) ? [{ text }] : [];
+    });
+  }
+
+  /** Quoted paths in a script handed to a program (`open('taxes/2026.txt')`). */
+  private quotedPaths(script: string): Operand[] {
+    return this.namedPaths(
+      [...script.matchAll(/(["'])([^"'\\\r\n]{1,320})\1/g)].map((match) => match[2] ?? ""),
+      false,
+    );
+  }
+
+  private lookup(operand: Operand, folder: Folder): Lookup {
+    const { text, from, loose, ...how } = operand;
+    const isLoose = from === undefined ? folder.loose : (loose ?? false);
+    return { ...locate(text, from ?? folder.path, isLoose, this.home), ...how };
+  }
+
+  private add(state: ShellState, operands: readonly Operand[]): void {
+    this.addChoices(
+      state.folders.map((folder) => operands.map((operand) => this.lookup(operand, folder))),
+    );
+  }
+
+  private addChoices(choices: Lookup[][]): void {
+    const left = choices.map((lookups) =>
+      lookups.filter(({ rest }) => !rest.some((name) => name.includes(SEEN))),
+    );
+    if (left.every((lookups) => lookups.length === 0)) return;
+    const key = JSON.stringify(left);
+    if (this.known.has(key)) return;
+    this.known.add(key);
+    if (this.reaches.length >= MAX_REACHES) this.complete = false;
+    else this.reaches.push({ choices: left });
+  }
+}
+
+/** A list ends the way its last command does, in the state all of them left. */
+function withLast(state: ShellState, last: Outcome): Outcome {
+  if (last.yes && last.no && last.yes !== last.no) return last;
+  return {
+    yes: last.yes && state,
+    no: last.no && state,
+    ...(last.expect ? { expect: last.expect } : {}),
+  };
+}
+
+function withVariable(state: ShellState, name: string, values: readonly string[]): ShellState {
+  const kept = values.length > MAX_VALUES ? [ANY] : values;
+  return { ...state, variables: new Map(state.variables).set(name, kept) };
+}
+
+/** Whether a folder is there; null when that was not looked up. */
+function isFolder(path: string): boolean | null {
+  if (nameOnAnotherMachineSync(path) !== null) return null;
+  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+}
+
+/** `{a,b}` written out; what cannot be, or is too much, is any text. */
+function braces(word: string, budget: { left: number }): string[] {
+  const open = word.indexOf(BRACE);
+  if (open === -1) return [word];
+  const before = word.slice(0, open);
+  budget.left -= 1;
+  if (budget.left < 0) return [before + ANY];
+  const choices: string[] = [];
+  let depth = 0;
+  let start = open + 1;
+  let end = -1;
+  for (let i = open + 1; i < word.length && end === -1; i += 1) {
+    const char = word[i];
+    if (char === BRACE) depth += 1;
+    else if (char === "," && depth === 0) {
+      choices.push(word.slice(start, i));
+      start = i + 1;
+    } else if (char === "}") {
+      if (depth === 0) end = i;
+      else depth -= 1;
+    }
+  }
+  if (end === -1) return [before + ANY];
+  choices.push(word.slice(start, end));
+  const after = word.slice(end + 1);
+  if (choices.length < 2 || choices.length > MAX_VALUES) return [before + ANY + after];
+  return choices.flatMap((choice) => braces(before + choice + after, budget));
+}

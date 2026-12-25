@@ -1,0 +1,437 @@
+import {
+  ANY,
+  flagNames,
+  hasMark,
+  ReadArgs,
+  SEEN,
+  STAR,
+  type FlagSpec,
+  type Operand,
+} from "./operands.ts";
+
+/** What a command is fed, and what names may come out of it. */
+export interface Input {
+  /** True behind a pipe or with a file for its input. */
+  piped: boolean;
+  /** The names it may hold; `ANY` when that is not known. */
+  names: readonly string[];
+}
+
+export interface FileReading {
+  operands: Operand[];
+  /** The names the command prints, for what comes after it; left out when not known. */
+  prints?: readonly string[];
+}
+
+const GREP_FLAGS: FlagSpec = {
+  short: "efmABCdD",
+  long: flagNames(
+    `regexp file max-count after-context before-context context include exclude exclude-dir
+     exclude-from label directories devices binary-files`,
+  ),
+};
+const RIPGREP_FLAGS: FlagSpec = {
+  short: "ABCEefgjmMrtTd",
+  long: flagNames(
+    `after-context before-context context encoding regexp file glob iglob threads max-count
+     max-columns replace type type-not max-depth maxdepth max-filesize sort sortr color colors
+     engine pre pre-glob ignore-file path-separator context-separator field-context-separator
+     field-match-separator dfa-size-limit regex-size-limit type-add type-clear hyperlink-format
+     hostname-bin`,
+  ),
+};
+const AG_FLAGS: FlagSpec = {
+  short: "ABCGgmpW",
+  long: flagNames(
+    `after before context file-search-regex ignore ignore-dir max-count path-to-ignore pager width
+     depth workers`,
+  ),
+};
+const ACK_FLAGS: FlagSpec = {
+  short: "ABCm",
+  long: flagNames(`after-context before-context context max-count output pager match`),
+};
+const FD_FLAGS: FlagSpec = {
+  short: "tedEoScjxX",
+  long: flagNames(
+    `type extension max-depth min-depth exact-depth exclude owner size color threads
+     changed-within changed-before base-directory search-path format max-results ignore-file and
+     exec exec-batch path-separator`,
+  ),
+};
+const TREE_FLAGS: FlagSpec = {
+  short: "LPIoHT",
+  long: flagNames("filelimit charset timefmt gitfile infofile"),
+};
+const DU_FLAGS: FlagSpec = {
+  short: "dBXt",
+  long: flagNames("max-depth block-size exclude exclude-from threshold files0-from time-style"),
+};
+const LS_FLAGS: FlagSpec = {
+  short: "IwT",
+  long: flagNames("ignore width tabsize hide block-size"),
+};
+const COPY_FLAGS: FlagSpec = { short: "tS", long: flagNames("target-directory suffix") };
+const SCP_FLAGS: FlagSpec = { short: "cFiJloPSXD" };
+const RSYNC_FLAGS: FlagSpec = {
+  short: "efBTM",
+  long: flagNames(
+    `rsh filter exclude exclude-from include include-from files-from temp-dir compare-dest copy-dest
+     link-dest partial-dir log-file log-file-format out-format password-file bwlimit block-size port
+     timeout contimeout chmod chown usermap groupmap suffix backup-dir max-size min-size max-delete
+     modify-window info debug rsync-path sockopts address outbuf iconv checksum-choice
+     compress-level skip-compress stop-after remote-option`,
+  ),
+};
+const TAR_FLAGS: FlagSpec = {
+  short: "fCTXbgIHKLNVF",
+  long: flagNames(
+    `file directory files-from exclude exclude-from exclude-tag use-compress-program format
+     transform xform owner group mode mtime blocking-factor strip-components listed-incremental
+     newer level suffix label starting-file tape-length info-script`,
+  ),
+};
+const ZIP_FLAGS: FlagSpec = { short: "btnP" };
+
+/** Flags whose values are no files, of the programs below that read what they are given. */
+const READER_FLAGS: ReadonlyMap<string, FlagSpec> = new Map([
+  ["head", { short: "nc", long: flagNames("lines bytes") }],
+  ["tail", { short: "ncs", long: flagNames("lines bytes pid sleep-interval") }],
+  ["cut", { short: "dfcb", long: flagNames("delimiter fields characters bytes") }],
+  [
+    "sort",
+    { short: "ktST", long: flagNames("key field-separator buffer-size temporary-directory") },
+  ],
+  ["od", { short: "AjNtw", long: flagNames("address-radix skip-bytes read-bytes format") }],
+  ["xxd", { short: "clsg" }],
+  ["hexdump", { short: "nse" }],
+  ["fold", { short: "w", long: flagNames("width") }],
+  ["nl", { short: "bdfhilnsvw" }],
+  ["column", { short: "csNo" }],
+  ["awk", { short: "vF", long: flagNames("assign field-separator") }],
+  ["bat", { short: "rlHm", long: flagNames("line-range language highlight-line style theme") }],
+]);
+/** Programs that show or copy what is in the files they are given. */
+const READERS: ReadonlySet<string> = flagNames(
+  `cat tac head tail less more wc nl sed awk gawk mawk strings xxd hexdump hd od base64 base32
+   md5sum sha1sum sha224sum sha256sum sha384sum sha512sum shasum cksum b2sum sum stat file sort uniq
+   cut paste join comm diff cmp colordiff jq yq bat batcat column fold fmt pr rev expand iconv gzip
+   gunzip zcat bzip2 bzcat xz xzcat zstd zstdcat openssl install split`,
+);
+/** Of those, the ones whose first operand is a program, unless a flag brings one. */
+const SCRIPT_FIRST: ReadonlyMap<string, readonly string[]> = new Map([
+  ["sed", ["e", "f", "expression", "file"]],
+  ["awk", ["f", "file"]],
+  ["gawk", ["f", "file"]],
+  ["mawk", ["f", "file"]],
+  ["jq", ["f", "from-file"]],
+  ["yq", ["from-file"]],
+]);
+/** Programs that run a script: what a wildcard names is handed to it. */
+const INTERPRETERS: ReadonlySet<string> = flagNames("python python3 node deno bun ruby perl php");
+/** Programs that hand on what comes in, with no file of their own named. */
+const FILTERS: ReadonlySet<string> = flagNames("cat head tail sort uniq tee grep egrep fgrep rg");
+
+export const SEARCHES: ReadonlySet<string> = flagNames("grep egrep fgrep rgrep ugrep rg ag ack");
+
+export function readsFiles(verb: string): boolean {
+  return READERS.has(verb) || WALKS.has(verb) || INTERPRETERS.has(verb);
+}
+
+const HERE = ".";
+
+/** `grep`, `rg` and their like: a pattern, then files and folders. */
+function search(verb: string, args: readonly string[], input: Input): FileReading {
+  const isGrep = verb.endsWith("grep");
+  const read = new ReadArgs(
+    args,
+    isGrep ? GREP_FLAGS : verb === "rg" ? RIPGREP_FLAGS : verb === "ag" ? AG_FLAGS : ACK_FLAGS,
+  );
+  if (read.has("version", "help") || (verb === "rg" && read.has("type-list"))) {
+    return { operands: [] };
+  }
+  const listsFiles =
+    (verb === "rg" && read.has("files")) ||
+    (verb === "ag" && read.values("g").length > 0) ||
+    (verb === "ack" && read.has("f"));
+  const hasPattern = listsFiles || read.has("e", "f", "regexp", "file", "match");
+  const files = read.operands.slice(hasPattern ? 0 : 1);
+  const patternFiles = verb === "ag" || verb === "ack" ? [] : read.values("f", "file");
+  const recursive =
+    !isGrep ||
+    verb === "rgrep" ||
+    read.has("r", "R", "recursive", "dereference-recursive") ||
+    read.values("d", "directories").some((how) => /^=?rec/.test(how));
+  const depth = numberOf(
+    read.values("max-depth", "maxdepth", "depth", ...(verb === "rg" ? ["d"] : [])),
+  );
+  const operands: Operand[] = patternFiles.map((text) => ({ text }));
+  // Flags that are known only as the line runs may make it look through folders.
+  const mayRecurse = !recursive && args.some((arg) => arg === ANY);
+  for (const text of files) {
+    if (text === "-") continue;
+    operands.push({
+      text,
+      ...(recursive || mayRecurse ? { whole: true } : {}),
+      ...(mayRecurse ? { unsure: true } : {}),
+      ...(depth === null ? {} : { maxDepth: depth }),
+    });
+  }
+  if (files.length > 0 || !recursive) {
+    const filters = files.length === 0 && input.piped;
+    return {
+      operands,
+      ...(filters
+        ? { prints: input.names }
+        : recursive && depth === null
+          ? { prints: [SEEN] }
+          : {}),
+    };
+  }
+  // `grep -r` never reads what is piped to it; the others do, but for a list of files.
+  if (input.piped && !isGrep && !listsFiles) return { operands, prints: input.names };
+  operands.push({ text: HERE, whole: true, ...(depth === null ? {} : { maxDepth: depth }) });
+  return { operands, ...(depth === null ? { prints: [SEEN] } : {}) };
+}
+
+function numberOf(values: readonly string[]): number | null {
+  const last = values.at(-1);
+  return last !== undefined && /^\d+$/.test(last) ? Number(last) : null;
+}
+
+/** The folders `find` starts from, and how deep it goes. */
+function find(args: readonly string[]): FileReading {
+  if (args.some((arg) => /^--?(?:version|help)$/.test(arg))) return { operands: [] };
+  let at = 0;
+  while (/^-(?:[HLP]|O\d?|D)$/.test(args[at] ?? "")) at += args[at] === "-D" ? 2 : 1;
+  const roots: string[] = [];
+  for (; at < args.length && !/^(?:-.|[(!,])/.test(args[at] ?? ""); at += 1)
+    roots.push(args[at] ?? "");
+  if (roots.length === 0) roots.push(HERE);
+  const depthAt = args.indexOf("-maxdepth");
+  return walked(roots, depthAt === -1 ? null : numberOf([args[depthAt + 1] ?? ""]));
+}
+
+/** Folders listed all the way down, or to `depth`. */
+function walked(folders: readonly string[], depth: number | null): FileReading {
+  return {
+    operands: folders.map((text) => ({
+      text,
+      whole: true,
+      ...(depth === null ? {} : { maxDepth: depth }),
+    })),
+    prints:
+      depth === null
+        ? [SEEN]
+        : depth > 1
+          ? [ANY]
+          : folders.flatMap((text) =>
+              depth === 0 ? [text] : [text, `${text}/${STAR}`, `${text}/.${STAR}`],
+            ),
+  };
+}
+
+function fd(args: readonly string[]): FileReading {
+  const read = new ReadArgs(args, FD_FLAGS);
+  if (read.has("version", "help")) return { operands: [] };
+  const named = read.values("search-path");
+  const base = read.values("base-directory");
+  const folders = named.length > 0 ? named : read.operands.slice(1);
+  const reading = walked(
+    folders.length > 0 ? folders : base.length > 0 ? base : [HERE],
+    numberOf(read.values("d", "max-depth", "exact-depth")),
+  );
+  // It says only the names that fit its pattern, and those may all be elsewhere.
+  if ((read.operands[0] ?? ".") === ".") return reading;
+  return {
+    ...reading,
+    operands: reading.operands.map((operand) => ({ ...operand, unsure: true })),
+  };
+}
+
+function tar(args: readonly string[]): FileReading {
+  const first = args[0] ?? "";
+  let words = args;
+  if (/^[A-Za-z]+$/.test(first)) {
+    // The old spelling, `tar czf out.tgz src`: the letters' values follow one after the other.
+    const values = args.slice(1);
+    words = [
+      ...[...first].flatMap((letter) =>
+        TAR_FLAGS.short?.includes(letter) ? [`-${letter}`, values.shift() ?? ""] : [`-${letter}`],
+      ),
+      ...values,
+    ];
+  }
+  const read = new ReadArgs(words, TAR_FLAGS);
+  const packs = read.has(
+    "c", "r", "u", "A", "d", "create", "append", "update", "catenate", "concatenate", "diff",
+    "compare",
+  ); // prettier-ignore
+  if (!packs) return { operands: [] };
+  const operands: Operand[] = [];
+  let from = "";
+  for (const item of read.items) {
+    if ("operand" in item) operands.push({ text: inFolder(from, item.operand), whole: true });
+    else if (item.flag === "C" || item.flag === "directory")
+      from = inFolder(from, item.value ?? "");
+    else if (item.flag === "T" || item.flag === "files-from") {
+      operands.push({ text: inFolder(from, ANY), whole: true });
+    }
+  }
+  return { operands };
+}
+
+function inFolder(folder: string, text: string): string {
+  return folder === "" || /^(?:[/~]|[A-Za-z]:)/.test(text) ? text : `${folder}/${text}`;
+}
+
+function zip(args: readonly string[]): FileReading {
+  // What to leave out or take in comes last, up to the next flag.
+  const words: string[] = [];
+  let listing = false;
+  for (const arg of args) {
+    if (/^-(?:[a-zA-Z]*[xi]|-exclude|-include)$/.test(arg)) listing = true;
+    else if (arg.startsWith("-") || arg === "@") listing = false;
+    if (!listing) words.push(arg);
+  }
+  const read = new ReadArgs(words, ZIP_FLAGS);
+  const whole = read.has("r", "R", "recurse-paths", "recurse-patterns");
+  const operands: Operand[] = read.operands
+    .slice(1)
+    .map((text) => (text === "@" ? { text: ANY, whole } : { text, whole }));
+  if (read.has("@")) operands.push({ text: ANY, whole });
+  return { operands };
+}
+
+/** `cp`, `mv` and their like: everything but the last operand is read. */
+function copy(verb: string, args: readonly string[]): FileReading {
+  const read = new ReadArgs(
+    args,
+    verb === "rsync" ? RSYNC_FLAGS : verb === "scp" ? SCP_FLAGS : COPY_FLAGS,
+  );
+  const whole =
+    verb === "mv" ||
+    read.has("r", "recursive") ||
+    (verb !== "scp" && read.has("a", "archive")) ||
+    (verb === "cp" && read.has("R"));
+  const intoFlag = verb === "cp" || verb === "mv" ? read.has("t", "target-directory") : false;
+  const sources = intoFlag ? read.operands : read.operands.slice(0, -1);
+  const operands: Operand[] = sources
+    .filter((text) => !/^(?:[\w.@-]{2,}:|rsync:\/\/)/.test(text))
+    .map((text) => ({ text, whole }));
+  if (read.has("files-from")) operands.push({ text: ANY, whole });
+  return { operands };
+}
+
+type Walk = (args: readonly string[], verb: string) => FileReading;
+
+const WALKS: ReadonlyMap<string, Walk> = new Map<string, Walk>([
+  ["find", find],
+  ["fd", fd],
+  ["fdfind", fd],
+  ["tar", tar],
+  ["gtar", tar],
+  ["bsdtar", tar],
+  ["zip", zip],
+  ["cp", (args, verb) => copy(verb, args)],
+  ["mv", (args, verb) => copy(verb, args)],
+  ["scp", (args, verb) => copy(verb, args)],
+  ["rsync", (args, verb) => copy(verb, args)],
+  ["ls", list],
+  ["dir", list],
+  [
+    "tree",
+    (args) => {
+      const read = new ReadArgs(args, TREE_FLAGS);
+      if (read.has("version", "help")) return { operands: [] };
+      const folders = read.operands;
+      return walked(folders.length > 0 ? folders : [HERE], numberOf(read.values("L")));
+    },
+  ],
+  [
+    "du",
+    (args) => {
+      const read = new ReadArgs(args, DU_FLAGS);
+      if (read.has("version", "help")) return { operands: [] };
+      const folders = read.operands.length > 0 ? read.operands : [HERE];
+      if (read.has("s", "summarize")) return { operands: folders.map((text) => ({ text })) };
+      return walked(folders, numberOf(read.values("d", "max-depth")));
+    },
+  ],
+  [
+    "rm",
+    (args) => {
+      const read = new ReadArgs(args, {});
+      const whole = read.has("r", "R", "recursive");
+      return { operands: read.operands.map((text) => ({ text, whole })) };
+    },
+  ],
+  [
+    "7z",
+    (args) => ({
+      operands: /^[au]$/.test(args[0] ?? "")
+        ? new ReadArgs(args.slice(1), {}).operands.slice(1).map((text) => ({ text, whole: true }))
+        : [],
+    }),
+  ],
+]);
+
+function list(args: readonly string[]): FileReading {
+  const read = new ReadArgs(args, LS_FLAGS);
+  if (read.has("version", "help")) return { operands: [] };
+  const named = read.operands;
+  if (read.has("d", "directory")) {
+    return { operands: named.map((text) => ({ text })), prints: named.length > 0 ? named : [HERE] };
+  }
+  const folders = named.length > 0 ? named : [HERE];
+  if (read.has("R", "recursive")) return walked(folders, null);
+  return {
+    operands: folders.map((text) => ({ text, lists: true })),
+    prints: [STAR, `.${STAR}`, ...named.filter(hasMark)],
+  };
+}
+
+/** What a program that works on files reads, by its arguments; null for any other program. */
+export function fileReading(
+  verb: string,
+  args: readonly string[],
+  input: Input,
+): FileReading | null {
+  if (SEARCHES.has(verb)) return search(verb, args, input);
+  const walk = WALKS.get(verb === "7za" ? "7z" : verb);
+  if (walk) return walk(args, verb);
+  if (READERS.has(verb)) {
+    const read = new ReadArgs(args, READER_FLAGS.get(verb) ?? {});
+    const scriptFlags = SCRIPT_FIRST.get(verb);
+    const files = read.operands.slice(scriptFlags && !read.has(...scriptFlags) ? 1 : 0);
+    const whole = /^(?:diff|colordiff)$/.test(verb) && read.has("r", "recursive");
+    const passes = files.length === 0 && input.piped && FILTERS.has(verb);
+    return {
+      operands: files.filter((text) => text !== "-").map((text) => ({ text, whole })),
+      ...(passes ? { prints: input.names } : {}),
+    };
+  }
+  if (INTERPRETERS.has(verb)) {
+    return {
+      operands: args
+        .filter((text) => hasMark(text) && !text.includes(ANY) && !text.startsWith("-"))
+        .map((text) => ({ text })),
+    };
+  }
+  if (verb === "echo" || verb === "printf") {
+    const words = args.filter((arg) => !/^-[neE]+$/.test(arg));
+    return {
+      operands: words
+        .filter((text) => hasMark(text) && !text.includes(ANY))
+        .map((text) => ({ text, lists: false })),
+      prints: words.flatMap((word) => word.split(/\s+|\\n/)).filter(Boolean),
+    };
+  }
+  if (verb === "tee") return { operands: [], prints: input.names };
+  if (verb === "dd") {
+    return {
+      operands: args.flatMap((arg) => (/^[io]f=/.test(arg) ? [{ text: arg.slice(3) }] : [])),
+    };
+  }
+  return null;
+}

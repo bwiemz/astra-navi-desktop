@@ -1,4 +1,4 @@
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { join, posix, resolve } from "node:path";
@@ -45,6 +45,17 @@ import {
   extractMemoryPathRefs,
   getCrossSlashAtPlusVariants,
 } from "./exclusionPolicy/refExtraction.ts";
+import {
+  isAtOrUnder,
+  isFolder,
+  PrivateFolders,
+  segmentsBelow,
+  type FolderLook,
+  type PlaceMatcher,
+  type PrivateFolderOptions,
+  type PrivatePlace,
+  type PrivatePlacesFound,
+} from "./exclusionPolicy/privateFolders.ts";
 import { matchesExcludedUrl } from "./exclusionPolicy/urlMatching.ts";
 import {
   persistExclusions,
@@ -131,6 +142,20 @@ export const LOCKED_DEFAULT_EXCLUSION_RULES: readonly ExclusionRule[] = [
   },
 ];
 
+/** Where a rule about paths applies. */
+interface RulePlace {
+  /** As the user wrote it. */
+  pattern: string;
+  /** True when it can name several places, to be looked up under `folder`. */
+  wildcard: boolean;
+  /** The folder the rule spells out, or the last one before its first wildcard. */
+  folder: string;
+  /** `folder` as paths are compared; null for a rule about any folder at all (`**` first). */
+  at: string | null;
+  /** True for a rule about everything in the folder it spells out. */
+  whole: boolean;
+}
+
 const LOCKED_RULE_IDS = new Set(LOCKED_DEFAULT_EXCLUSION_RULES.map((r) => r.id));
 
 /**
@@ -147,12 +172,16 @@ export class ExclusionPolicy {
   private readonly compiledPathRegexes = new Map<string, RegExp[]>();
   private readonly compiledUrlRegexes = new Map<string, RegExp[]>();
   private readonly changeListeners = new Set<() => void>();
+  private readonly folderOptions: PrivateFolderOptions;
+  private folders: PrivateFolders | null = null;
+  private knownRulePlaces: readonly RulePlace[] | null = null;
 
   constructor(options: ExclusionPolicyOptions = {}) {
     this.home = options.home ?? homedir();
     this.workspace = options.workspace ?? this.home;
     this.dataDir = options.dataDir ? resolve(options.dataDir) : null;
     this.encryptedStore = options.encryptedStore ?? null;
+    this.folderOptions = options.folderSearch ?? {};
     this.caseInsensitivePaths =
       options.caseInsensitivePaths ??
       (process.platform === "win32" || process.platform === "darwin");
@@ -270,6 +299,8 @@ export class ExclusionPolicy {
   }
 
   private changed(): void {
+    this.folders = null;
+    this.knownRulePlaces = null;
     for (const listener of [...this.changeListeners]) {
       try {
         listener();
@@ -451,156 +482,119 @@ export class ExclusionPolicy {
     return false;
   }
 
+  /** Whether paths that differ only in upper and lower case are the same to the rules. */
+  get ignoresCase(): boolean {
+    return this.caseInsensitivePaths;
+  }
+
+  /** Whether the user made any rule about paths: without one, no folder needs looking through. */
+  hasCustomPathRules(): boolean {
+    return this.customRules.some((rule) => rule.paths.length > 0);
+  }
+
+  /** What was found on disk is not trusted any longer: something may have changed it. */
+  forgetFolders(): void {
+    this.folders?.forget();
+  }
+
   /**
-   * Checks whether recursively walking `rawDirPath` (e.g. `grep -r SSN .`, `find .`) would enter
-   * any user-configured custom path exclusion rule (such as `taxes/**`). Returns the matched
-   * custom pattern, or `null` when no custom excluded path lives inside `rawDirPath`.
+   * The places the user's own path rules (such as `taxes/**`) name inside `rawDirPath`, for a
+   * command that reads all of it (`grep -r SSN .`). A rule that spells its folder out counts
+   * whether or not the folder is there; one with a wildcard in it is looked up on disk, and the
+   * answer says when that could not be finished.
    */
-  findCustomExcludedPathUnder(rawDirPath: string): string | null {
-    if (this.customRules.length === 0) return null;
+  async findCustomExcludedUnder(rawDirPath: string, look: FolderLook): Promise<PrivatePlacesFound> {
     const trimmed = rawDirPath.trim();
-    if (!trimmed) return null;
+    if (!trimmed || !this.hasCustomPathRules()) return { places: [], complete: true };
     const { logical, real } = canonicalSync(trimmed, this.home, this.workspace);
-    const dirVariants = Array.from(
-      new Set([
-        normalizePosix(logical, this.caseInsensitivePaths),
-        normalizePosix(real, this.caseInsensitivePaths),
-      ]),
-    );
-    const normWorkspace = normalizePosix(
-      canonicalSync(this.workspace, this.home, this.workspace).logical,
-      this.caseInsensitivePaths,
-    );
-    const normHome = normalizePosix(
-      canonicalSync(this.home, this.home, this.workspace).logical,
-      this.caseInsensitivePaths,
-    );
-
-    const isSameOrUnderDir = (candidatePath: string, dir: string): boolean => {
-      if (candidatePath === dir) return true;
-      const prefix = dir === "/" ? "/" : `${dir}/`;
-      return candidatePath.startsWith(prefix);
-    };
-
-    const globMatchesInsideRealDir = (rootDir: string, regexes: readonly RegExp[]): boolean => {
-      if (!existsSync(rootDir)) return false;
-      const queue: { dir: string; depth: number }[] = [{ dir: rootDir, depth: 0 }];
-      let visited = 0;
-      const maxVisited = 10_000;
-      const maxDepth = 32;
-      let truncated = false;
-      while (queue.length > 0) {
-        if (visited >= maxVisited) {
-          truncated = true;
-          break;
-        }
-        const current = queue.shift();
-        if (!current) break;
-        let entries;
-        try {
-          entries = readdirSync(current.dir, { withFileTypes: true });
-        } catch {
-          continue;
-        }
-        for (const entry of entries) {
-          visited += 1;
-          const full = join(current.dir, entry.name);
-          const normEntry = normalizePosix(full, this.caseInsensitivePaths);
-          const probe = `${normEntry}/__astra_excl_probe__`;
-          if (regexes.some((re) => re.test(normEntry) || re.test(probe))) {
-            return true;
-          }
-          if (entry.isDirectory()) {
-            if (current.depth < maxDepth && visited < maxVisited) {
-              queue.push({ dir: full, depth: current.depth + 1 });
-            } else {
-              truncated = true;
-            }
-          }
-          if (visited >= maxVisited) {
-            truncated = true;
-            break;
-          }
-        }
-      }
-      // Fail closed if the directory tree exceeded the scan budget without proving absence.
-      return truncated;
-    };
-
-    const segmentGlobMatches = (patSeg: string, dirSeg: string): boolean => {
-      if (patSeg === "*" || patSeg === "**") return true;
-      if (!/[*?[]/.test(patSeg)) return patSeg === dirSeg;
-      return shellGlobToRegExp(patSeg).test(dirSeg);
-    };
-
-    const dirCouldContainPatternMatch = (normPat: string, dir: string): boolean => {
-      const patSegs = normPat.split("/").filter(Boolean);
-      const dirSegs = dir.split("/").filter(Boolean);
-      for (let i = 0; i < dirSegs.length; i += 1) {
-        const pSeg = patSegs[i];
-        if (pSeg === undefined) return false;
-        if (pSeg === "**") return true;
-        const dSeg = dirSegs[i] ?? "";
-        if (!segmentGlobMatches(pSeg, dSeg)) return false;
-      }
-      return true;
-    };
-
-    for (const rule of this.customRules) {
-      for (const glob of rule.paths) {
-        const expanded = decodeAndNormalizePathInput(glob, this.home);
-        const rawPattern = expanded.replace(/\\/g, "/");
-        const regexes = this.pathRegExpsFor(glob);
-        if (rawPattern.startsWith("**/")) {
-          if (existsSync(real)) {
-            if (globMatchesInsideRealDir(real, regexes)) return glob;
-          } else if (dirVariants.some((d) => d === normWorkspace || d === normHome)) {
-            return glob;
-          }
-          continue;
-        }
-        const candidates = [rawPattern];
-        const realized = realizeGlobPrefix(glob, this.home, this.workspace);
-        if (realized) candidates.push(realized.replace(/\\/g, "/"));
-        for (const cand of candidates) {
-          let resolvedPattern = cand;
-          if (!resolvedPattern.startsWith("/") && !/^[a-zA-Z]:\//.test(resolvedPattern)) {
-            resolvedPattern = `${normWorkspace}/${resolvedPattern}`;
-          }
-          resolvedPattern = posix.normalize(resolvedPattern).replace(/(?<!\/)\/+$/, "") || "/";
-          const normPat = this.caseInsensitivePaths
-            ? resolvedPattern.toLowerCase()
-            : resolvedPattern;
-          const wildcardIdx = normPat.search(/[*?[]/);
-          const staticRaw = wildcardIdx === -1 ? normPat : normPat.slice(0, wildcardIdx);
-          const staticPrefix =
-            wildcardIdx === -1
-              ? staticRaw
-              : staticRaw.endsWith("/")
-                ? staticRaw.slice(0, -1) || "/"
-                : staticRaw.slice(0, staticRaw.lastIndexOf("/")) || "/";
-          for (const dir of dirVariants) {
-            if (isSameOrUnderDir(staticPrefix, dir)) {
-              return glob;
-            }
-            if (
-              wildcardIdx !== -1 &&
-              isSameOrUnderDir(dir, staticPrefix) &&
-              dirCouldContainPatternMatch(normPat, dir)
-            ) {
-              const probe = `${dir}/__astra_excl_probe__`;
-              if (regexes.some((re) => re.test(dir) || re.test(probe))) {
-                return glob;
-              }
-              if (!existsSync(real) || globMatchesInsideRealDir(real, regexes)) {
-                return glob;
-              }
-            }
-          }
-        }
+    const normReal = normalizePosix(real, this.caseInsensitivePaths);
+    const dirs = new Set([normalizePosix(logical, this.caseInsensitivePaths), normReal]);
+    const places: PrivatePlace[] = [];
+    /** Folders to look through, each with the path its places are named from. */
+    const toSearch = new Map<string, string>();
+    for (const rule of this.rulePlaces()) {
+      const { at } = rule;
+      const above = at === null ? undefined : [...dirs].find((dir) => isAtOrUnder(at, dir));
+      if (at === null || above === undefined) {
+        const reachesIn = at === null || [...dirs].some((dir) => isAtOrUnder(dir, at));
+        if (rule.wildcard && reachesIn) toSearch.set(real, normReal);
+      } else if (rule.wildcard) {
+        toSearch.set(rule.folder, above);
+      } else {
+        const folder = rule.whole || (await isFolder(rule.folder));
+        const place = { path: at, folder, pattern: rule.pattern, inDependency: false };
+        if (look.counts?.(segmentsBelow(at, above), place) ?? true) places.push(place);
       }
     }
-    return null;
+    if (places.length > 0) return { places, complete: true };
+    this.folders ??= new PrivateFolders(
+      this.wildcardMatcher(),
+      this.caseInsensitivePaths,
+      this.folderOptions,
+    );
+    let complete = true;
+    for (const [folder, from] of toSearch) {
+      if (folder !== real && toSearch.has(real)) continue;
+      const found = await this.folders.under(folder, from, look);
+      complete &&= found.complete;
+      places.push(...found.places);
+      if (places.length > 0) break;
+    }
+    return { places, complete };
+  }
+
+  /** The user's path rules as places on disk; see `RulePlace`. */
+  private rulePlaces(): readonly RulePlace[] {
+    if (this.knownRulePlaces) return this.knownRulePlaces;
+    const workspace = canonicalSync(this.workspace, this.home, this.workspace).logical;
+    const found: RulePlace[] = [];
+    for (const pattern of this.customRules.flatMap((rule) => rule.paths)) {
+      const written = decodeAndNormalizePathInput(pattern, this.home).replace(/\\/g, "/");
+      if (written.startsWith("**/")) {
+        found.push({ pattern, wildcard: true, folder: "", at: null, whole: false });
+        continue;
+      }
+      const realized = realizeGlobPrefix(pattern, this.home, this.workspace);
+      for (const spelled of realized ? [written, realized.replace(/\\/g, "/")] : [written]) {
+        const absolute = /^(?:\/|[a-zA-Z]:\/)/.test(spelled)
+          ? spelled
+          : `${workspace.replace(/\\/g, "/")}/${spelled}`;
+        const full = posix.normalize(absolute).replace(/(?<!\/)\/+$/, "") || "/";
+        // A wildcard that only stands for what is in the folder leaves the folder spelled out.
+        const whole = /\/\*{1,2}$/.test(full);
+        const core = whole ? full.replace(/\/\*{1,2}$/, "") : full;
+        const wildcardAt = core.search(/[*?[]/);
+        const folder =
+          wildcardAt === -1 ? core : core.slice(0, core.lastIndexOf("/", wildcardAt)) || "/";
+        found.push({
+          pattern,
+          wildcard: wildcardAt !== -1,
+          folder,
+          at: normalizePosix(folder, this.caseInsensitivePaths),
+          whole,
+        });
+      }
+    }
+    this.knownRulePlaces = found;
+    return found;
+  }
+
+  /** The first wildcard rule that names a path, tried as one expression: it is asked for every entry. */
+  private wildcardMatcher(): PlaceMatcher {
+    const patterns = new Set(
+      this.rulePlaces().flatMap((rule) => (rule.wildcard ? [rule.pattern] : [])),
+    );
+    const sources = [...patterns].flatMap((pattern) =>
+      this.pathRegExpsFor(pattern).map((re) => `(?:${re.source})`),
+    );
+    const any = new RegExp(sources.join("|"));
+    return (path) => {
+      if (!any.test(path)) return null;
+      for (const pattern of patterns) {
+        if (this.pathRegExpsFor(pattern).some((re) => re.test(path))) return pattern;
+      }
+      return null;
+    };
   }
 
   /** Scans arbitrary text (window titles, OCR, DOM, control values) for an excluded URL or domain. */

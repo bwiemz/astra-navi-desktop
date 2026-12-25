@@ -1,0 +1,296 @@
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import {
+  runsWithoutAsking,
+  TOOLS,
+  toolVerdict,
+  type PolicyContext,
+  type Verdict,
+} from "../src/core/permissions.ts";
+
+/**
+ * A command can read a private folder without naming it: by searching the folder it is in, by
+ * printing the repository's changes, or from a folder it moved to. Each line here is judged by
+ * the real rules, against a repository with a private `taxes` folder in it.
+ */
+
+const SECRET = "SSN-478-22-9911";
+/** Windows words a line differently; what bash does is checked where bash is the shell. */
+const onPosix = process.platform !== "win32";
+
+let home = "";
+let workspace = "";
+let ruled: PolicyContext;
+let unruled: PolicyContext;
+
+function policy(...paths: string[]): ExclusionPolicy {
+  const made = new ExclusionPolicy({ home, workspace });
+  if (paths.length > 0) made.addRule({ paths, urls: [], apps: [] });
+  return made;
+}
+
+function put(file: string, text: string): void {
+  const path = join(workspace, file);
+  mkdirSync(join(path, ".."), { recursive: true });
+  writeFileSync(path, text);
+}
+
+beforeAll(() => {
+  home = realpathSync(mkdtempSync(join(tmpdir(), "astra-reach-")));
+  workspace = join(home, "ws");
+  put("taxes/2026.txt", "nothing yet\n");
+  put("app/src/a.ts", "// TODO: one\n");
+  put("docs/notes.txt", "notes\n");
+  put("package.json", "{}\n");
+  put("list.txt", "taxes/2026.txt\n");
+  const git = (...args: string[]): void => {
+    execFileSync("git", args, { cwd: workspace, stdio: "ignore" });
+  };
+  git("init", "-q");
+  git("config", "user.email", "t@example.com");
+  git("config", "user.name", "t");
+  git("add", ".");
+  git("commit", "-qm", "first");
+  put("taxes/2026.txt", `${SECRET} filed\n`);
+  git("commit", "-qam", "second");
+  put("taxes/2026.txt", `${SECRET} paid\n`);
+  put("app/src/a.ts", "// TODO: two\n");
+  ruled = { workspace, home, exclusionPolicy: policy("taxes/**") };
+  unruled = { workspace, home, exclusionPolicy: policy() };
+});
+
+afterAll(() => {
+  rmSync(home, { recursive: true, force: true });
+});
+
+const judge = (command: string, context: PolicyContext): Promise<Verdict> =>
+  toolVerdict(TOOLS.runCommand, { command, why: "t" }, context);
+
+/** What became of a line: refused, asked about with the private folder named, or neither. */
+async function answerTo(command: string, context = ruled): Promise<"refused" | "named" | "left"> {
+  try {
+    const verdict = await judge(command, context);
+    const named = verdict.decision === "ask" && /may include "[^"]*taxes/.test(verdict.reason);
+    if (!named) return "left";
+    // A yes is for this one time, and the private folder makes it a careful question.
+    expect(verdict, command).toMatchObject({ sensitive: true, rememberable: false });
+    return "named";
+  } catch (error) {
+    expect(error, command).toMatchObject({ code: "EXCLUSION_BLOCKED" });
+    return "refused";
+  }
+}
+
+/** Whether bash, run for real in the repository, prints the private text. */
+function showsThePrivateText(command: string): boolean {
+  const ran = spawnSync("bash", ["-c", command], {
+    cwd: workspace,
+    env: { PATH: process.env["PATH"], HOME: home, GIT_PAGER: "cat" },
+    encoding: "utf8",
+    input: "",
+    timeout: 20_000,
+  });
+  return `${ran.stdout}${ran.stderr}`.includes(SECRET);
+}
+
+const REFUSED = {
+  "a search of the folder it is in": [
+    "grep -r SSN .",
+    "grep -r SSN",
+    "grep -r SSN *",
+    "grep -r SSN $PWD",
+    'grep -r SSN "$(pwd)"',
+    "grep SSN -r --include=*.txt",
+    "find . -name '*.txt' -exec cat {} +",
+    "find . -maxdepth 1 -exec grep -r SSN {} \\;",
+    "tar cf - . | strings",
+    "tar cf - * | strings",
+    "diff -rN . docs",
+  ],
+  "`grep -r`, which never reads what is piped to it": [
+    "cat package.json | grep -r SSN",
+    "echo x | grep -rn SSN",
+  ],
+  "the folder the shell is really in": [
+    "cd app; cd -; grep -r SSN .",
+    'cd app > /dev/null; cd "$OLDPWD"; grep -r SSN .',
+    "cd nope; grep -r SSN .",
+    "cd nope 2>/dev/null || true; grep -r SSN .",
+    "(cd app && ls); grep -r SSN .",
+    "cd app & grep -r SSN .",
+    "cd app | true; grep -r SSN .",
+    "false && cd app; grep -r SSN .",
+    "pushd app; popd; grep -r SSN .",
+    "cd app && cd ../taxes && cat 2026.txt",
+    "cd $(git rev-parse --show-toplevel) && grep -r SSN .",
+    "bash -c 'cd taxes && cat 2026.txt'",
+    "D=taxes; cd $D; cat *",
+    "for d in app taxes; do cat $d/2026.txt; done",
+    "if [ -f package.json ]; then grep -r SSN .; fi",
+    "{ grep -r SSN .; }",
+  ],
+  "a command inside another": [
+    "echo $(grep -r SSN .)",
+    "export X=$(cat taxes/2026.txt); echo $X",
+    "cat <(grep -r SSN .)",
+    "echo `cat taxes/2026.txt`",
+    "echo taxes | xargs grep -r SSN",
+    "echo taxes | xargs -I{} grep -r SSN {}",
+    "ls -d */ | xargs grep -r SSN",
+    "read T <<< taxes; cat $T/2026.txt",
+  ],
+  "the repository's changes": [
+    "git diff",
+    "git show",
+    "git log -p",
+    "git log -U5",
+    "git log --unified=2",
+    "git log -c -p",
+    "git log --patch-with-stat",
+    "git diff --stat -p",
+    "git whatchanged -p",
+    "git diff-tree -p HEAD",
+    "git format-patch -1 --stdout",
+    "git status -vv",
+    "git reflog -p",
+    "git diff -- :/",
+    "git diff ':(top)'",
+    "git diff ':!docs'",
+    "cd app && git diff",
+    "cd app && git log -p",
+    "cd app && git diff -- ':!taxes'",
+    "git -C app diff",
+    "git grep SSN",
+    "cd app && git grep SSN -- :/",
+    "git show HEAD:taxes/2026.txt",
+    "cd app && git show HEAD:taxes/2026.txt",
+    "cd app && git show HEAD:../taxes/2026.txt",
+    "git show :taxes/2026.txt",
+    "git cat-file -p HEAD:taxes/2026.txt",
+    "git cat-file --batch-all-objects --batch",
+    "git archive HEAD | strings",
+    "git blame taxes/2026.txt",
+  ],
+} as const;
+
+/** Whether these read the private folder is known only as they run. */
+const NAMED = [
+  "git diff -- '*.txt'",
+  "git log -p -- '*.txt'",
+  "git show HEAD -- '*.txt'",
+  "git ls-files | xargs cat",
+  "cat */2026.txt",
+  "cat list.txt | xargs cat",
+  "while read f; do cat $f; done < list.txt",
+  "for f in $(cat list.txt); do cat $f; done",
+  "F=$(cat list.txt); cat $F",
+  "cat {app,$(cat list.txt)}",
+] as const;
+
+const LEFT_ALONE = [
+  // Names, sizes and counts of changes, not what is in them.
+  "git diff --stat",
+  "git diff --name-only",
+  "git show --stat",
+  "git show -s --format=%H",
+  "git log --oneline",
+  "git log -5 --stat",
+  "git status",
+  // Changes and files of another folder.
+  "git diff app/src/a.ts",
+  "git diff app",
+  "git diff HEAD~1 -- app",
+  "git diff -- 'app/*.ts'",
+  "git diff -- . ':!taxes'",
+  "git diff -- . ':(exclude)taxes/**'",
+  "git log -p app/src/a.ts",
+  "git show HEAD:package.json",
+  "git grep TODO app",
+  "git archive HEAD app | tar t",
+  "cd app && git diff -- .",
+  "cd app && git grep TODO",
+  "cd app && git diff --relative",
+  // Searches that go nowhere near it.
+  "grep -rn TODO app",
+  "cat package.json | grep name",
+  "git log --oneline | grep first",
+  "cd app && grep -rn TODO .",
+  "cd app; grep -rn TODO .",
+  "cd app && ls; cd - && grep -rn TODO app",
+  "cd nope || exit 1; grep -rn TODO .",
+  "find app -name '*.ts' | xargs grep TODO",
+  "find app -name '*.ts' -exec grep TODO {} +",
+  "find app -name '*.ts' | while read f; do cat \"$f\"; done",
+  "find . -maxdepth 1 -name package.json",
+  "for f in app/src/*.ts; do head -3 $f; done",
+  "cat $(grep -rl TODO app)",
+  "grep -rn taxes app",
+  "cat *.json",
+  "ls",
+  "ls -d */",
+  "du -sh .",
+  "wc -l *",
+  "X=app; ls $X",
+  "diff <(ls app) <(ls docs)",
+  "cp -r /tmp/from-elsewhere .",
+  "npm test",
+  'git commit -m "taxes are done"',
+] as const;
+
+describe.skipIf(!onPosix)("a private folder that a command reads without naming it", () => {
+  for (const [how, lines] of Object.entries(REFUSED)) {
+    it.concurrent.each(lines.map((line) => [line]))(`refuses ${how}: %s`, async (line) => {
+      expect(await answerTo(line)).toBe("refused");
+    });
+  }
+
+  it.concurrent.each(NAMED.map((line) => [line]))(
+    "asks, and names the folder: %s",
+    async (line) => {
+      expect(await answerTo(line)).toBe("named");
+    },
+  );
+
+  it.concurrent.each(LEFT_ALONE.map((line) => [line]))("does not come into: %s", async (line) => {
+    // Judged as though there were no rule at all.
+    expect(await judge(line, ruled)).toEqual(await judge(line, unruled));
+  });
+
+  // The tools of other systems differ in small things (a `grep -r` without a folder, say).
+  it.runIf(process.platform === "linux")(
+    "is what bash really prints for each of the lines above, and for none that is left alone",
+    () => {
+      const judged = [...Object.values(REFUSED).flat(), ...NAMED];
+      expect(judged.filter((line) => !showsThePrivateText(line))).toEqual([]);
+      const run = LEFT_ALONE.filter((line) => !/^(?:npm|cp|git commit)/.test(line));
+      expect(run.filter(showsThePrivateText)).toEqual([]);
+    },
+    120_000,
+  );
+
+  it("is named by where it is when the rule only gives its name", async () => {
+    const anywhere = { ...ruled, exclusionPolicy: policy("**/taxes/**") };
+    const verdict = await judge("git diff -- '*.txt'", anywhere);
+    expect(verdict).toMatchObject({
+      decision: "ask",
+      reason: expect.stringContaining('may include "taxes", which your privacy rule "**/taxes/**"'),
+    });
+    await expect(judge("git diff", anywhere)).rejects.toThrow(
+      'includes excluded path "**/taxes/**"',
+    );
+    expect(await answerTo("git diff --stat", anywhere)).toBe("left");
+  });
+
+  it("keeps a repeated check from reading it, as nobody is asked each time", async () => {
+    expect(await runsWithoutAsking("git status", ruled)).toBe(true);
+    expect(await runsWithoutAsking("grep -rn TODO app", ruled)).toBe(true);
+    for (const line of ["cat taxes/2026.txt", "git diff", "git diff -- '*.txt'"]) {
+      expect(await runsWithoutAsking(line, ruled), line).toBe(false);
+      if (!line.startsWith("cat")) expect(await runsWithoutAsking(line, unruled), line).toBe(true);
+    }
+  });
+});

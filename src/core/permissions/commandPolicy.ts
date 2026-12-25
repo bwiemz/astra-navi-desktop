@@ -25,8 +25,10 @@ import {
 } from "../riskRules.ts";
 import { gitRunsProgramIn, isReadOnlyCommand } from "../shell.ts";
 import { compareText } from "../textDiff.ts";
+import { checkToolCallExclusions, ExclusionBlockedError } from "./exclusionCheck.ts";
 import {
   HER_PROGRAM,
+  TOOLS_DEF,
   VISUAL_TAINT_REASON_HEAD,
   VISUAL_TAINT_REASON_TAIL,
 } from "./toolsAndSets.ts";
@@ -179,7 +181,18 @@ export async function runsWithoutAskingImpl(
   command: string,
   context: PolicyContext,
 ): Promise<boolean> {
+  if (!(await keepsToPrivacyRules(command, context))) return false;
   return (await withLinkMemo(() => commandVerdict(command, context))).decision === "allow";
+}
+
+/** False for a command the user's own privacy rules refuse, or want asked about. */
+async function keepsToPrivacyRules(command: string, context: PolicyContext): Promise<boolean> {
+  try {
+    return (await checkToolCallExclusions(TOOLS_DEF.runCommand, { command }, context)) === null;
+  } catch (error) {
+    if (error instanceof ExclusionBlockedError) return false;
+    throw error;
+  }
 }
 
 /** What the user is told before she looks at the screen. */
