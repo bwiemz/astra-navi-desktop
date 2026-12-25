@@ -359,6 +359,11 @@ struct StationHomeView: View {
             pageNumber += 1
             nextSheet = nil
             sheet = nil
+            // A shortcut may have read the address of the PC before a moment ago.
+            await StationCredentialStore.shared.setStation(
+                address: paired.addressText,
+                pinHex: paired.pinHex
+            )
         }
     }
 
@@ -388,9 +393,12 @@ struct StationHomeView: View {
         }
     }
 
-    /// What the widget, the watch and the lock screen know of a PC goes with it.
+    /// What the app, the widget and the lock screen know of a PC goes with it. What was asked
+    /// for before and is answered later is dropped by whoever asked (`pairingNumber`).
     private func dropWhatThePCSaid() {
+        outboxRefusals = nil
         continuity.forget()
+        presence.forgetAnswers()
         mission = nil
         liveMood = .neutral
         voice = .idle
@@ -465,10 +473,13 @@ struct StationHomeView: View {
         case .paired:
             break
         case .unpaired:
-            // The page forgot its pairing. The address stays, so a new code can be typed there.
-            continuity.forget()
-            voice = .idle
-            syncLiveActivity()
+            // The page forgot its pairing, or the PC no longer knows this phone. The address
+            // stays, so a new code can be typed there, and so do the messages that wait for this
+            // PC: another one never gets them.
+            dropWhatThePCSaid()
+            #if canImport(WatchConnectivity)
+            PhoneWatchRelay.shared.pushForget()
+            #endif
         }
     }
 
@@ -573,29 +584,24 @@ struct StationHomeView: View {
         #endif
     }
 
-    /// Sends queued outbox items + offline turns, refreshes continuity/recovery/widget snapshots,
-    /// and relays updated session context to a paired Apple Watch.
+    // MARK: - sending what waits
+
+    /// Somebody signed in, or asked for it: sends what waits, then gets the news for the app and
+    /// its widget and hands the sign-in on to the watch.
     private func sendQueued() {
         syncNonSecretPairingToAppGroup()
         talkIfAsked()
-        let address = stationUrlString
-        let pinHex = stationCertSha256
-        let queue = outbox
         let client = self.client
         Task { @MainActor in
             let store = StationCredentialStore.shared
-            await store.setStation(address: address, pinHex: pinHex)
-
-            // Flush offline turns first via batch sync, then remaining FIFO outbox items.
-            _ = await client.flushOfflineTurns(from: queue, using: store)
-            let flushed = await queue.flush(using: store)
-            if let notice = flushed.notice {
-                outboxRefusals = notice
-            }
-            waitingMessages = await queue.list().count
+            let pairing = await store.pairingNumber
+            await sendOutbox()
+            guard await store.pairingNumber == pairing else { return }
 
             let pendingCard = await continuity.refreshPending()
-            if case let .ok(state) = await client.fetchCompanionState(requireSession: false, using: store) {
+            let news = await client.fetchCompanionState(requireSession: false, using: store)
+            guard await store.pairingNumber == pairing else { return }
+            if case let .ok(state) = news {
                 CompanionWidgetSnapshot(from: state, pendingHandoff: pendingCard).save()
                 liveMood = state.astraMood
                 mission = state.activeMission
@@ -608,15 +614,25 @@ struct StationHomeView: View {
             await continuity.refreshProposals()
 
             #if canImport(WatchConnectivity)
-            if let creds = await store.credentials() {
-                PhoneWatchRelay.shared.pushCredentials(
-                    address: address,
-                    pinHex: pinHex,
-                    deviceToken: creds.deviceToken,
-                    session: creds.session
-                )
+            if let credentials = await store.credentials() {
+                PhoneWatchRelay.shared.push(credentials)
             }
             #endif
+        }
+    }
+
+    private func sendOutbox() async {
+        let store = StationCredentialStore.shared
+        let queue = outbox
+        let pairing = await store.pairingNumber
+        // Offline turns first, in one go, then the rest in the order it was kept.
+        _ = await client.flushOfflineTurns(from: queue, using: store)
+        let flushed = await queue.flush(using: store)
+        let left = await queue.list().count
+        waitingMessages = left
+        guard await store.pairingNumber == pairing else { return }
+        if let notice = flushed.notice {
+            outboxRefusals = notice
         }
     }
 
@@ -703,21 +719,24 @@ final class PhoneWatchRelay: NSObject, WCSessionDelegate, @unchecked Sendable {
         session.activate()
     }
 
-    func pushCredentials(address: String, pinHex: String, deviceToken: String, session: String?) {
+    /// Tells the watch which PC is paired and, while it is near, how to reach it. All of it is
+    /// from one reading of the store: a token never travels with the name of another PC.
+    func push(_ credentials: StationCredentials) {
         guard WCSession.isSupported(), WCSession.default.activationState == .activated else { return }
+        guard let address = credentials.address.url(path: "/")?.absoluteString else { return }
         // Only non-secret pairing metadata is written to persistent applicationContext.
         let publicContext: [String: Any] = [
             "stationAddress": address,
-            "stationPinSha256": pinHex,
+            "stationPinSha256": credentials.pin.hex,
         ]
         try? WCSession.default.updateApplicationContext(publicContext)
 
         // Live sign-in hand-over travels ONLY in-memory via encrypted sendMessage while reachable.
         guard WCSession.default.isReachable else { return }
         var livePayload = publicContext
-        livePayload["session"] = session ?? ""
-        if session != nil {
-            livePayload["token"] = deviceToken
+        livePayload["session"] = credentials.session ?? ""
+        if credentials.session != nil {
+            livePayload["token"] = credentials.deviceToken
         }
         WCSession.default.sendMessage(livePayload, replyHandler: nil, errorHandler: nil)
     }

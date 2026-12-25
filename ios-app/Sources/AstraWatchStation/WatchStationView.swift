@@ -75,6 +75,8 @@ public final class WatchStationViewModel: ObservableObject {
     private var previousRecoveryIds: Set<String> = []
     private var previousHandoffId: String?
     private var previousMissionState: String?
+    /// The pairing all of the above is about.
+    private var shownPairing = 0
     private var pollTask: Task<Void, Never>?
 
     public init(
@@ -222,6 +224,11 @@ public final class WatchStationViewModel: ObservableObject {
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
+        let pairing = await credentialStore.pairingNumber
+        if pairing != shownPairing {
+            forgetWhatThePCSaid()
+            shownPairing = pairing
+        }
 
         let outcome = await approvalClient.fetchCompanionState(
             requireSession: false,
@@ -229,6 +236,8 @@ public final class WatchStationViewModel: ObservableObject {
         )
         let handoffOutcome = await approvalClient.fetchPendingHandoff(using: credentialStore)
         queuedOutboxCount = await outbox.list().count
+        // The phone has another PC by now, or none: what the one before said is not shown.
+        guard await credentialStore.pairingNumber == pairing else { return }
 
         let nextHandoff: PendingHandoffCard?
         if case let .ok(handoffResp) = handoffOutcome {
@@ -273,6 +282,20 @@ public final class WatchStationViewModel: ObservableObject {
         }
     }
 
+    /// Nothing of one PC stays when the phone has another one, or none.
+    private func forgetWhatThePCSaid() {
+        state = nil
+        pendingHandoff = nil
+        claimedHandoffSummary = nil
+        lastTranscript = nil
+        lastReply = nil
+        bannerMessage = nil
+        previousApprovalIds = []
+        previousRecoveryIds = []
+        previousHandoffId = nil
+        previousMissionState = nil
+    }
+
     private func tryRelayStatusRefresh() async -> Bool {
         #if canImport(WatchConnectivity)
         let relayResult = await WatchConnectivityBridge.shared.sendRelayRequest(
@@ -280,7 +303,8 @@ public final class WatchStationViewModel: ObservableObject {
         )
         guard case let .success(resp) = relayResult,
               resp.ok,
-              let relayedState = resp.companionState
+              let relayedState = resp.companionState,
+              await credentialStore.pairingNumber == shownPairing
         else {
             return false
         }

@@ -29,7 +29,8 @@ final class CompanionContinuityModel: ObservableObject {
         self.store = store
     }
 
-    /// Nothing of one PC stays when it is unpaired or replaced.
+    /// Nothing of one PC stays when it is unpaired or replaced. What it answers after that is
+    /// dropped below, where it arrives.
     func forget() {
         pendingHandoff = nil
         claimedTicket = nil
@@ -48,11 +49,11 @@ final class CompanionContinuityModel: ObservableObject {
     /// Returns what waits now, so the widget can be told the same.
     @discardableResult
     func refreshPending() async -> PendingHandoffCard? {
-        if case let .ok(answer) = await client.fetchPendingHandoff(using: store) {
-            pendingHandoff = answer.pending
-            return answer.pending
-        }
-        return nil
+        let pairing = await store.pairingNumber
+        let outcome = await client.fetchPendingHandoff(using: store)
+        guard await store.pairingNumber == pairing, case let .ok(answer) = outcome else { return nil }
+        pendingHandoff = answer.pending
+        return answer.pending
     }
 
     func dismissHandoff() {
@@ -65,8 +66,10 @@ final class CompanionContinuityModel: ObservableObject {
         isLoadingThread = true
         threadNotice = nil
         isThreadBlocked = false
+        let pairing = await store.pairingNumber
         let outcome = await client.claimHandoff(ticketId: card.id, endpoint: .mobile, using: store)
         isLoadingThread = false
+        guard await store.pairingNumber == pairing else { return false }
         switch outcome {
         case let .claimed(answer):
             pendingHandoff = nil
@@ -97,8 +100,10 @@ final class CompanionContinuityModel: ObservableObject {
         guard !isLoadingThread else { return }
         isLoadingThread = true
         threadNotice = nil
+        let pairing = await store.pairingNumber
         let outcome = await client.fetchHandoffThread(using: store)
         isLoadingThread = false
+        guard await store.pairingNumber == pairing else { return }
         switch outcome {
         case let .ok(answer):
             turns = answer.turns
@@ -131,8 +136,10 @@ final class CompanionContinuityModel: ObservableObject {
     func refreshProposals() async {
         guard !isLoadingProposals else { return }
         isLoadingProposals = true
+        let pairing = await store.pairingNumber
         let result = await client.fetchMissionInbox(using: store)
         isLoadingProposals = false
+        guard await store.pairingNumber == pairing else { return }
         switch result {
         case let .success(answer):
             proposals = answer.inbox.pendingRecoveryProposals
@@ -149,6 +156,7 @@ final class CompanionContinuityModel: ObservableObject {
         busyProposals.insert(id)
         proposalNotes[id] = nil
         defer { busyProposals.remove(id) }
+        let pairing = await store.pairingNumber
 
         // The client refuses what only the PC may decide before anything is sent.
         var result = await client.decideRecovery(proposal: proposal, allow: allow, using: store)
@@ -157,12 +165,15 @@ final class CompanionContinuityModel: ObservableObject {
                 reason: "Confirm that it's you, to answer step \(proposal.stepNumber).",
                 using: store
             )
+            // An answer to a question of one PC is not for another.
+            guard await store.pairingNumber == pairing else { return }
             guard case .refreshed = confirmed else {
                 proposalNotes[id] = Self.words(for: confirmed)
                 return
             }
             result = await client.decideRecovery(proposal: proposal, allow: allow, using: store)
         }
+        guard await store.pairingNumber == pairing else { return }
 
         switch result {
         case let .success(answer):

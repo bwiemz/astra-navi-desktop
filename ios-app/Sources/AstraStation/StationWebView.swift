@@ -182,8 +182,9 @@ final class StationBridgeHandler: NSObject, WKScriptMessageHandler {
         let then = onSignedIn
         let from = pin
         Task { @MainActor in
-            await StationCredentialStore.shared.take(handOver, from: from)
-            if signedIn { then() }
+            // Nobody is signed in by the page of a PC that is no longer the paired one.
+            let isIn = await StationCredentialStore.shared.take(handOver, from: from)
+            if isIn { then() }
         }
     }
 }
@@ -227,7 +228,8 @@ final class StationCompanionHandler: NSObject, WKScriptMessageHandler {
             }
         case .unpaired:
             Task { @MainActor in
-                await StationCredentialStore.shared.forget(from: from)
+                // Another PC may be the paired one by now: its pairing is not over.
+                guard await StationCredentialStore.shared.forget(from: from) else { return }
                 self.onTokenChanged?()
                 self.onMessage(said)
             }

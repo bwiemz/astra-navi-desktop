@@ -129,6 +129,7 @@ public struct QuickMissionStatusIntent: AppIntent {
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         let store = StationCredentialStore.shared
         await AstraIntentStationConfig.syncAddressAndPin(into: store)
+        let pairing = await store.pairingNumber
         let client = WatchApprovalClient()
         let outcome = await client.fetchCompanionState(requireSession: false, using: store)
 
@@ -141,10 +142,12 @@ public struct QuickMissionStatusIntent: AppIntent {
                 pendingHandoff = nil
             }
             let snapshot = CompanionWidgetSnapshot(from: state, pendingHandoff: pendingHandoff)
-            snapshot.save()
-            #if canImport(WidgetKit)
-            WidgetCenter.shared.reloadAllTimelines()
-            #endif
+            if await store.pairingNumber == pairing {
+                snapshot.save()
+                #if canImport(WidgetKit)
+                WidgetCenter.shared.reloadAllTimelines()
+                #endif
+            }
             if snapshot.pendingRecoveryCount > 0, snapshot.pendingRecoveryPcOnly {
                 return .result(dialog: "She found a way on. Answer this at your PC.")
             }
@@ -186,6 +189,7 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         let store = StationCredentialStore.shared
         await AstraIntentStationConfig.syncAddressAndPin(into: store)
+        let pairing = await store.pairingNumber
         guard let credentials = await store.credentials() else {
             return .result(dialog: "\(OfflineOutboxQueue.notPairedNotice)")
         }
@@ -233,10 +237,12 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
                     presenceState: currentSnapshot.presenceState,
                     updatedAt: Date()
                 )
-                updated.save()
-                #if canImport(WidgetKit)
-                WidgetCenter.shared.reloadAllTimelines()
-                #endif
+                if await store.pairingNumber == pairing {
+                    updated.save()
+                    #if canImport(WidgetKit)
+                    WidgetCenter.shared.reloadAllTimelines()
+                    #endif
+                }
                 return .result(dialog: nextPaused ? "She keeps quiet now." : "She speaks up again.")
             }
             if http.statusCode == 401 {
