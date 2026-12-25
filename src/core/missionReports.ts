@@ -1,9 +1,9 @@
 import { scrubCredentialTokens } from "./credentialScrub.ts";
 import { splitRawLines, stripEol } from "./editableText.ts";
 import { wordsIn } from "./missionPaths.ts";
-import { describeSpans, NUMBER_SOURCE, QUOTED, readCount, readLineScope, spansInclude, TAKEN } from "./missionLineRefs.ts";
+import { describeSpans, mergeSpans, NUMBER_SOURCE, QUOTED, readCount, readLineScope, spansInclude, TAKEN, type LineSpan } from "./missionLineRefs.ts";
 import type { ReportLineKind, ReportLineSelection } from "./missionSurgicalEdits.ts";
-import { findSettings, isIndex, isMarkdown, plainKey, readSettings, settingName, settingsFormat, settingsInside, type Setting } from "./settingsText.ts";
+import { findSettings, isIndex, isMarkdown, plainKey, readSettings, settingName, settingsFormat, settingsInside, singular, type Setting } from "./settingsText.ts";
 
 /**
  * Reports a mission writes from a file (`src/core/missionReports.ts`): what the goal asks for, and
@@ -58,7 +58,7 @@ const PROBLEM_LINES_RE = new RegExp(
 );
 const MATCHING_LINES_RE = /^lines?\s+(?:containing|with|mentioning|including|matching|that\s+(?:contains?|mentions?|includes?|says?|has|have))\s+(?:the\s+(?:word|text)\s+)?(.+)$/i;
 /** "all TODO comments": marks people leave in a text. */
-const MARKS_RE = /^(TODO|FIXME|HACK|XXX)(?:s|\s+(?:comments?|notes?|items?|lines?|entries|marks?))?$/i;
+const MARKS_RE = /^(?:(TODO|to-do)|(FIXME|HACK|XXX))(?:['\u2019]?s|\s+(?:comments?|notes?|items?|lines?|entries|marks?))?$/i;
 const ONLY_END_RE = /^(?:first|last|latest|final|top|bottom)$/i;
 /** "the port in the web section" is web.port. */
 const IN_SECTION_RE = /^(.+?)\s+(?:in|from|of|under|inside|within)\s+(?:the\s+)?\[?([\w .-]+?)\]?\s+(?:section|block|group)$/i;
@@ -86,7 +86,8 @@ export function readReportWish(phrase: string, masked: string): ReportWish {
   const matching = MATCHING_LINES_RE.exec(plain);
   if (matching?.[1]) return { extractPattern: unquote(matching[1]) };
   const mark = MARKS_RE.exec(plain);
-  if (mark?.[1]) return { extractPattern: mark[1] };
+  if (mark?.[2]) return { extractPattern: mark[2] };
+  if (mark) return { select: { kinds: ["todos"] } };
   if (/^lines?$/i.test(plain)) return {};
   const parts = splitList(text, mask).map((p) => p.replace(LEAD_WORDS_RE, "").trim()).filter(Boolean);
   const whole = selectionOf(plain);
@@ -158,10 +159,21 @@ function splitList(text: string, mask: string): string[] {
   return out.map((p) => p.trim()).filter(Boolean);
 }
 
-const LINE_KIND_RE: Readonly<Record<Exclude<ReportLineKind, "lines">, RegExp>> = {
-  errors: /\b(?:errors?|err|fatal|critical|panic|exceptions?|E\d{3,})\b|\berr(?:or)?:/i,
-  warnings: /\bwarn(?:ings?)?\b/i,
-  failures: /\b(?:fail(?:s|ed|ures?|ing)?|not\s+ok)\b|[\u2717\u2718\u00D7\u274C]/i,
+/** What marks a line as one of a kind: "ERROR x", "error: x", "TypeError [E12]: x", "[warn] x", "3:5 error x". */
+const marks = (loud: string, word: string): readonly RegExp[] => [
+  new RegExp(`(?<![\\w-])(?:${loud})(?![\\w-])`),
+  new RegExp(`(?:${word})(?:\\s+\\w*\\d\\w*|\\s*[[(][^\\])]*[\\])])?\\s*:|(?:[[<=("]|\\d:\\d+:?\\s+)(?:${word})\\b`, "i"),
+];
+/** The words for a kind, and what marks a line as one of it. */
+const LINE_KINDS: Readonly<Record<Exclude<ReportLineKind, "lines">, { readonly word: RegExp; readonly marks: readonly RegExp[] }>> = {
+  errors: {
+    word: /\b(?:errors?|err|fatal|critical|panic|exceptions?|E\d{3,})\b|\berr(?:or)?:/i,
+    marks: marks("ERR(?:OR)?|FATAL|CRITICAL|SEVERE|PANIC|E\\d{3,}", "error|exception|\\berr|\\bfatal|\\bcritical|\\bpanic"),
+  },
+  warnings: { word: /\bwarn(?:ings?)?\b/i, marks: marks("WARN(?:ING)?", "warn(?:ing)?") },
+  failures: { word: /\b(?:fail(?:s|ed|ures?|ing)?|not\s+ok)\b|[\u2717\u2718\u00D7\u274C]/i, marks: [...marks("FAIL(?:ED|URE)?", "\\bfail(?:ed|ure)?"), /\bnot\s+ok\b|[\u2717\u2718\u00D7\u274C]/i] },
+  // "TODO x", "// todo: x" and "- [ ] x", but not the heading "# TODO".
+  todos: { word: /(?!)/, marks: [/(?<!\w)TODO(?!\w)(?!\s*(?:list|items?)?\W*$)/, /^[\W_]*to-?do\s*:|^(?:[-*+]|\d+[.)])\s+\[[ x]\]\s/i] },
 };
 /** "0 errors" and "tests failed: 0" say that there are none. */
 const NONE_OF_THEM_RE = /\b(?:0|no|zero|without)\s+(?:errors?|warnings?|failures?|failed|failing)\b|\b(?:errors?|warnings?|failures?|failed)\s*[:=]\s*(?:0|none|no)\b/i;
@@ -206,7 +218,7 @@ interface Entry {
 }
 
 const HIDDEN = "[hidden]";
-const ALWAYS_SECRET_RE = /^(?:.*[\s_.-])?(?:credentials?|creds|pass(?:word|phrase|code|wort)s?|passwd|pwds?|secrets?|pins?|kennwort|(?:api|access|private|secret|auth)[\s_-]?(?:keys?|tokens?))$/i;
+const ALWAYS_SECRET_RE = /^(?:.*[\s_.-])?(?:credentials?|creds|pass[\s_-]?(?:word|phrase|code|wort)s?|passwd|pwds?|secrets?|pins?|kennwort|(?:api|access|private|secret|auth)[\s_-]?(?:keys?|tokens?))$/i;
 /** Results of tests and the pins of a board have the same names as secrets, but short numbers. */
 const COUNTED_RE = /^(?:.*[_.-])?(?:pass|pins?)(?:[_.-].*)?$/i;
 const SHORT_NUMBER_RE = /^(?:\d{1,3}(?:\.\d+)?%?|true|false)$/i;
@@ -241,18 +253,49 @@ const KEY_BLOCK_RE = /-----BEGIN [^-\n]*PRIVATE KEY[^-\n]*-----[\s\S]*?(?:-----E
 /** Takes private keys out of a source; every other line keeps its number. */
 const withoutKeyBlocks = (text: string): string => text.replace(KEY_BLOCK_RE, (block) => HIDDEN + "\n".repeat(block.split("\n").length - 1));
 
-const SECRET_IN_PROSE_RE =
-  /\b((?:pass(?:word|phrase|code|wort)|kennwort|pwd|pin(?:[\s-]?code)?|secret|(?:api|access)[\s_-]?(?:key|token|code)|token)(?:\s+(?:is|was|ist|lautet)\s*:?\s+|\s*[:=]\s*))(["'`]?)([^\s"'`]{4,})/gi;
+const PASSWORD = "(?:pass[\\s-]?(?:word|phrase|code|wort)|kennwort|pwd?)";
+const IS_PASSWORD_RE = new RegExp(`^${PASSWORD}`, "i");
+const SECRET_NAME = `(?:${PASSWORD}|pin(?:[\\s-]?code)?|secret|(?:api|access|door|entry|gate|alarm|safe|security|unlock|login|recovery|backup|2fa)[\\s_-]?(?:key|token|code)|token)`;
+/** "for the wifi", "(wifi)" */
+const OF_WHAT = "(?:\\s*\\([^()]{1,40}\\)|\\s+(?:for|of|to|on|at|f\u00FCr|von|zum?r?)(?:\\s+[\\p{L}\\p{N}'\u2019-]+){1,4}?)?";
+const SECRET_VALUE = "([\"'`]?)([^\\s\"'`]{4,})";
+/** "The password for the wifi is x" */
+const SECRET_SAID_RE = new RegExp(`\\b(${SECRET_NAME}${OF_WHAT}(?:\\s+(?:is|was|ist|lautet)\\s*:?\\s+|\\s*(?:[:=]|->|\u2192)\\s*))${SECRET_VALUE}`, "giu");
+/** "x is the password for the wifi" */
+const SECRET_FIRST_RE = new RegExp(
+  `(?<![^\\s"'\`])()${SECRET_VALUE}(?=["'\`]?\\s+(?:is|was|as|ist)\\s+(?:the|my|our|your|a|das|die|der|mein\\p{L}*|unser\\p{L}*)\\s+(?:[\\p{L}\\p{N}-]+\\s+)?${SECRET_NAME}(?!\\s+(?!(?:for|of|to|on|at)\\b)\\p{L})\\b)`,
+  "giu",
+);
+/** "login ann / x", "pass x": hidden only when x looks like nothing but a password. */
+const LOGIN_RE = new RegExp(`\\b((?:pass|${PASSWORD}|(?:log[\\s-]?in|credentials?|creds|username)${OF_WHAT}\\s*:?\\s+[^\\s/|,:]+)(?:\\s*[/|:]\\s*|\\s+))${SECRET_VALUE}`, "giu");
+/** The words of a seed phrase are ordinary ones, so all of the line behind the name belongs to it. */
+const SEED_RE = /\b((?:seed|recovery|backup)\s+(?:phrase|words|key)s?\s*(?:\s(?:is|are|was|were)\s|[:=])\s*)\S.*/iu;
+/** "password = correct horse battery": when the start of a value is hidden, the rest belongs to it. */
+const HIDDEN_START_RE = new RegExp(`^([\\s>*#-]*(?:[\\p{L}\\p{N}_-]+\\s+){0,3}${PASSWORD}\\s*[:=]\\s*)\\[hidden\\]\\s.*`, "iu");
+/** "The password is required": what may stand there and is no password. */
+const NO_PASSWORD_RE =
+  /^(?:not|still|always|never|also|only|then|that|what|with|under|from|required|requested|needed|necessary|missing|optional|empty|blank|wrong|correct|incorrect|valid|invalid|known|unknown|changed|unchanged|reset|stored|saved|sent|kept|hidden|encrypted|hashed|expired|same|different|case|safe|secure|strong|weak|long|short|shown|asked|checked|used|being|written|given|shared|ready|here|there|below|above|important|secret|private|erforderlich|n\u00F6tig|falsch|richtig|nicht|noch)$/iu;
 
 /** A line as it may be shown: "the wifi password is hunter2" says it in words. */
 function safeLine(text: string): string {
+  const hide = (all: string, lead: string, quote: string, value: string): string => {
+    const word = value.replace(/(?<![.,;:)])[.,;:)]+$/, "");
+    const isWord = !quote && (IS_PASSWORD_RE.test(lead) ? NO_PASSWORD_RE.test(word) : /^[\p{L}-]*$/u.test(word) && !/\p{Ll}\p{Lu}/u.test(word));
+    const isCount = /^token/i.test(lead) && /^[\d.,]+$/.test(word);
+    return isWord || isCount || word.length < 4 || word.startsWith("[") ? all : `${lead}${quote}${HIDDEN}${value.slice(word.length)}`;
+  };
+  const hideOdd = (all: string, lead: string, quote: string, value: string): string => {
+    const isOdd = /\d/.test(value) && /\p{L}/u.test(value) && /\p{Ll}.*\p{Lu}|\p{Lu}.*\p{Ll}|[!?#$%&*+@^]/u.test(value) && !/\/|\.\w{2,4}$/.test(value);
+    return isOdd ? hide(all, lead, quote, value) : all;
+  };
   const scrub = (part: string): string =>
-    scrubCredentialTokens(part).replace(SECRET_IN_PROSE_RE, (all: string, lead: string, quote: string, value: string) => {
-      const word = value.replace(/(?<![.,;:!?)])[.,;:!?)]+$/, "");
-      const isWord = !quote && /^[\p{L}-]*$/u.test(word) && !/\p{Ll}\p{Lu}/u.test(word);
-      const isCount = /^token/i.test(lead) && /^[\d.,]+$/.test(word);
-      return isWord || isCount || word.length < 4 || word.startsWith("[") ? all : `${lead}${quote}${HIDDEN}${value.slice(word.length)}`;
-    });
+    scrubCredentialTokens(part)
+      .replace(SECRET_SAID_RE, hide)
+      .replace(SECRET_FIRST_RE, hide)
+      .replace(LOGIN_RE, hideOdd)
+      .replace(/\b(PIN\s+)(\d{4,8})\b/g, `$1${HIDDEN}`)
+      .replace(SEED_RE, `$1${HIDDEN}`)
+      .replace(HIDDEN_START_RE, `$1${HIDDEN}`);
   let out = "";
   let at = 0;
   for (const m of text.matchAll(COUNTED_IN_LINE_RE)) {
@@ -332,8 +375,20 @@ function entryLines(entry: Entry): string[] {
 
 type SourceLine = { readonly line: number; readonly text: string };
 
+/** The lines of one kind: those marked as one, or, where none is, those with the word for it. */
+function linesOfKind(lines: readonly SourceLine[], kind: Exclude<ReportLineKind, "lines">): { readonly hits: readonly SourceLine[]; readonly note?: string } {
+  const { word, marks: signs } = LINE_KINDS[kind];
+  const isMarked = (l: SourceLine): boolean => signs.some((sign) => sign.test(l.text));
+  const named = lines.filter((l) => l.text && !NONE_OF_THEM_RE.test(l.text) && (word.test(l.text) || isMarked(l)));
+  const hits = named.filter(isMarked);
+  if (hits.length === 0) return { hits: named, ...(named.length > 0 ? { note: `No line of {source} is marked as one of the ${kind}, so the report has those with the word in them` } : {}) };
+  const others = named.filter((l) => !hits.includes(l)).map((l): LineSpan => [l.line, l.line]);
+  const where = `on ${describeSpans(mergeSpans(others.slice(0, 5)))}${others.length > 5 ? " and more" : ""}`;
+  return { hits, ...(others.length > 0 ? { note: `{source} also has the word ${where}, but not as one of the ${kind}; that is left out` } : {}) };
+}
+
 /** The lines one wish is about; `problem` when they are not all there. */
-function pickLines(lines: readonly SourceLine[], wish: ReportLineSelection): { readonly lines: readonly SourceLine[]; readonly problem?: string } {
+function pickLines(lines: readonly SourceLine[], wish: ReportLineSelection): { readonly lines: readonly SourceLine[]; readonly problem?: string; readonly notes?: readonly string[] } {
   const { kinds, spans } = wish;
   if (spans && spans.length > 0) {
     const last = Math.max(...spans.map(([, to]) => to));
@@ -343,11 +398,13 @@ function pickLines(lines: readonly SourceLine[], wish: ReportLineSelection): { r
     return { lines: hits, ...(hits.length === 0 ? { problem: `There is no text I can write down on ${describeSpans(spans)} of {source}` } : {}) };
   }
   const what = list(kinds);
-  const all = lines.filter((l) => l.text && (kinds.includes("lines") || (!NONE_OF_THEM_RE.test(l.text) && kinds.some((k) => k !== "lines" && LINE_KIND_RE[k].test(l.text)))));
+  const found = kinds.flatMap((k) => (k === "lines" ? [{ hits: lines.filter((l) => l.text), note: undefined }] : [linesOfKind(lines, k)]));
+  const all = lines.filter((l) => found.some((f) => f.hits.includes(l)));
+  const notes = found.flatMap((f) => f.note ?? []);
   if (all.length === 0) return { lines: [], problem: `I found no ${what} in {source}` };
   const count = wish.count ?? all.length;
   const hits = wish.end === "last" ? all.slice(-count) : all.slice(0, count);
-  return { lines: hits, ...(wish.count !== undefined && hits.length < wish.count ? { problem: `{source} has only ${hits.length} ${what}` } : {}) };
+  return { lines: hits, notes, ...(wish.count !== undefined && hits.length < wish.count ? { problem: `{source} has only ${hits.length} ${what}` } : {}) };
 }
 
 /**
@@ -393,7 +450,10 @@ export function extractValuesFromSourceText(
     return finish(kept, [...kept.flatMap(entryLines), ...(left > 0 ? ["", `(${left} more settings are not shown.)`] : [])]);
   };
 
-  if (keys.length > 0 && (!select || (structured && lookUp(settings, keys[0] ?? "").found.length > 0))) {
+  // "The prices from prices.txt" are all of it.
+  const stem = (sourcePath.split("/").pop() ?? "").replace(/\.[^.]*$/, "");
+  const isWhole = keys.length === 1 && singular(plainKey(keys[0] ?? "")) === singular(plainKey(stem)) && lookUp(settings, stem).found.length === 0;
+  if (keys.length > 0 && !isWhole && (!select || (structured && lookUp(settings, keys[0] ?? "").found.length > 0))) {
     const entries: Entry[] = [];
     const body: string[] = [];
     const missing: string[] = [];
@@ -445,7 +505,7 @@ export function extractValuesFromSourceText(
       const shown = safe[l.line - 1] ?? HIDDEN;
       return { key: `line_${l.line}`, value: capped(shown), hidden: shown !== l.text || shown.includes(HIDDEN) };
     });
-    return finish(entries, [...before, ...entries.map((e) => (asReport ? `- ${e.value}` : e.value)), ...after]);
+    return finish(entries, [...before, ...entries.map((e) => (asReport && !/^[-*+]\s/.test(e.value) ? `- ${e.value}` : e.value)), ...after]);
   };
   const enough = (hits: readonly SourceLine[], what: string): ExtractReportResult => {
     const kept = hits.slice(0, MAX_SELECTED_LINES);
@@ -467,7 +527,7 @@ export function extractValuesFromSourceText(
     const problems: string[] = [];
     for (const wish of wishes) {
       const hits = pickLines(lines, wish);
-      if (hits.problem) problems.push(hits.problem);
+      problems.push(...(hits.problem ? [hits.problem] : []), ...(hits.notes ?? []));
       for (const hit of hits.lines) picked.set(hit.line, hit);
     }
     const said = problems.map((p) => p.replace("{source}", `"${sourcePath}"`));

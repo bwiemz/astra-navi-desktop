@@ -26,7 +26,7 @@ export { computeSurgicalDiffSummary, type SurgicalDiffSummary } from "./missionD
 export { parseSurgicalEditFromClause, type ClauseEditResult } from "./missionEditClauses.ts";
 export { extractValuesFromSourceText, isPlaceholderReportContent, type ExtractReportResult } from "./missionReports.ts";
 
-export type ReportLineKind = "lines" | "errors" | "warnings" | "failures";
+export type ReportLineKind = "lines" | "errors" | "warnings" | "failures" | "todos";
 
 /** Which lines of a source go into a report, when no key was asked for. */
 export interface ReportLineSelection {

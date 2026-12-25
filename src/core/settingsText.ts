@@ -366,7 +366,7 @@ export function plainKey(name: string): string {
   return name.toLowerCase().replace(/^[$@]+(?=\w)|[\s_.-]+/g, "");
 }
 
-function singular(name: string): string {
+export function singular(name: string): string {
   if (/ies$/.test(name)) return `${name.slice(0, -3)}y`;
   if (/(?:ss|us|is)$/.test(name)) return name;
   return name.replace(/s$/, "");

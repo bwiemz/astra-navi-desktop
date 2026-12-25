@@ -123,7 +123,7 @@ export function openMissionFiles(options: {
 
 /** "Chrome Passwords.csv", "api_keys.txt", "my-secret.txt": files whose name says what must not get into a report. */
 const NAMES_SECRETS_RE =
-  /(?:^|[^a-z])(?:(?:passwords|passwd|passphrases|passw\u00f6rter|secrets|credentials|creds|(?:api|access|private|ssh)[ _-]?keys)(?:[^a-z]|$)|(?:password|passwort|passphrase|secret|credential|keys|(?:api|access|private|ssh|secret)[ _-]?key)\.(?:txt|md|csv|tsv|json|ya?ml|toml|ini|cfg|conf|log|env|xml)$)/i;
+  /(?:^|[^a-z])(?:(?:passwords|passwd|passphrases|passw\u00f6rter|secrets|credentials|creds|(?:api|access|private|ssh)[ _-]?keys|(?:recovery|backup|security|2fa|otp|login)[ _-]?codes?|(?:wallet|recovery|backup|crypto)[ _-]?(?:seeds?|phrases?|words|keys?|mnemonics?)|seed[ _-]?(?:phrases?|words)|logins)(?:[^a-z]|$)|(?:password|passwort|passphrase|secret|credential|keys|(?:api|access|private|ssh|secret)[ _-]?key)\.(?:txt|md|csv|tsv|json|ya?ml|toml|ini|cfg|conf|log|env|xml)$)/i;
 
 /** Works out the text every file of a step would have afterwards, or why the step can't be done. */
 export function planEdits(
@@ -219,7 +219,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 const isLineNumber = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1;
 const isSpan = (v: unknown): v is LineSpan => Array.isArray(v) && v.length === 2 && isLineNumber(v[0]) && isLineNumber(v[1]) && v[1] >= v[0];
 const isSpans = (v: unknown): v is LineSpan[] => Array.isArray(v) && v.length > 0 && v.every(isSpan);
-const isKind = (v: unknown): v is ReportLineKind => v === "lines" || v === "errors" || v === "warnings" || v === "failures";
+const isKind = (v: unknown): v is ReportLineKind => v === "lines" || v === "errors" || v === "warnings" || v === "failures" || v === "todos";
 
 const MAX_EDIT_PATH_CHARS = 240;
 

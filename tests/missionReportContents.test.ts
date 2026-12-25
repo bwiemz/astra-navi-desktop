@@ -32,6 +32,38 @@ describe("a value in a report", () => {
     expect(await found("Write a summary of notes.txt to report.md", { "notes.txt": notes })).toEqual(["- meeting at 5", "- my password is [hidden]", "- PIN: [hidden]"]);
   });
 
+  it.each([
+    ["The password for the wifi is Blue42Sky", "The password for the wifi is [hidden]"],
+    ["Password (wifi): Blue42Sky", "Password (wifi): [hidden]"],
+    ["The wifi password is sunshine", "The wifi password is [hidden]"],
+    ["password = correct horse battery", "password = [hidden]"],
+    ["Das Passwort f\u00FCr das WLAN ist Blue42Sky", "Das Passwort f\u00FCr das WLAN ist [hidden]"],
+    ["Blue42Sky is the wifi password", "[hidden] is the wifi password"],
+    ["login tom / Hunter2!", "login tom / [hidden]"],
+    ["user tom, pass Hunter2!", "user tom, pass [hidden]"],
+    ["The PIN for the door is 4711.", "The PIN for the door is [hidden]."],
+    ["the door code is 4711", "the door code is [hidden]"],
+    ["seed phrase: apple river stone", "seed phrase: [hidden]"],
+  ])("is hidden however the line says that it is one: %s", async (line, shown) => {
+    expect(await found("Write a summary of notes.txt to report.md", { "notes.txt": `first\n${line}\n` })).toEqual(["- first", `- ${shown}`]);
+  });
+
+  it("is hidden below a column of passwords, however that is written", async () => {
+    const files = { "users.csv": '"user","pass word"\n"ann","Hunter2!"\n' };
+    expect(await found("Write a summary of users.csv to report.md", files)).toEqual(['- "user","pass word"', '- "ann",[hidden]']);
+  });
+
+  it.each(["recovery-codes.txt", "wallet-seed.txt", "seed phrase.txt", "logins.csv"])("is not read from %s", async (name) => {
+    expect(await found(`Write a summary of "${name}" to report.md`, { [name]: "a\n" })).toMatch(/passwords, keys or private data/);
+  });
+
+  it.each([
+    "the password for the shop is unchanged", "username / password required", "Login via https://example.com/login", "user guide / chapter2",
+    "account number: 12345", "login count: 1,200", "token count is 4096", "pass: 12, led_pin: 4", "2024 was the secret year", "API key is required for this",
+  ])("is shown in a line that only speaks of one: %s", async (line) => {
+    expect(await found("Write a summary of notes.txt to report.md", { "notes.txt": `first\n${line}\n` })).toEqual(["- first", `- ${line}`]);
+  });
+
   it("is shown when its name only sounds like one", async () => {
     const source = "max_tokens = 4096\nkeyboard = us\n[keys]\nup = w\n";
     expect(await found("Write a summary of app.ini to report.md", { "app.ini": source })).toEqual(["- max_tokens: 4096", "- keyboard: us", "- keys.up: w"]);
@@ -70,6 +102,30 @@ describe("what a report takes from its source", () => {
   it("comes from the file that was read before", async () => {
     const files = { "notes.txt": "alpha\nbeta\n", "other.txt": "gamma\n" };
     expect(await found("Read notes.txt and write a summary to report.md", files)).toEqual(["- alpha", "- beta"]);
+  });
+
+  it("is what a list has as a task, not its heading", async () => {
+    const files = { "todo.md": "# TODO\n\n- [ ] wash car\n- [x] call mom\n- a note\n\n## Todo list\n" };
+    for (const goal of ["Write a list of the todos in todo.md to report.md", "Extract all todos from todo.md into report.md"]) {
+      expect(await found(goal, files)).toEqual(["- [ ] wash car", "- [x] call mom"]);
+    }
+    expect(await found("Extract all todos from todo.md into report.md", { "todo.md": "# TODO\nwash car\n" })).toMatch(/I found no todos/);
+    expect(await found("Read todo.md and write what is still open to report.md", files)).toMatch(/^NEEDS_CLEARER_GOAL/);
+  });
+
+  it("is an error, not a line that only has the word", async () => {
+    const files = { "build.log": "error handling enabled\nERROR missing semicolon\nsrc/a.ts:3:5 error TS1005: x\nTypeError: y\n0 errors\n2 errors found\nlevel=error msg=z\n" };
+    expect(await found("Extract the errors from build.log into report.md", files)).toEqual([
+      "- ERROR missing semicolon", "- src/a.ts:3:5 error TS1005: x", "- TypeError: y", "- level=error msg=z",
+    ]);
+    const plain = { "notes.txt": "all good\nan error in the bill\n" };
+    expect(await found("Extract the errors from notes.txt into report.md", plain)).toEqual(["- an error in the bill"]);
+  });
+
+  it("is the whole file when it is called what is in it", async () => {
+    const files = { "prices.txt": "Soup 3.50\nBread 2.00\n", "price.json": '{"price": 3, "tax": 1}' };
+    expect(await found("Write the prices from prices.txt to report.md", files)).toEqual(["- Soup 3.50", "- Bread 2.00"]);
+    expect(await found("Write the price from price.json to report.md", files)).toEqual(["- price: 3"]);
   });
 
   it("is a comment that is searched for", async () => {
