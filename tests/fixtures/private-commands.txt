@@ -1,0 +1,586 @@
+# Command lines and what they do in the repository tests/privateCommands.test.ts makes, where
+# `taxes/` is private. What each shows was found by running it in bash. One line each: `\n` is a
+# line break, `\N` a backslash and an n. A `## heading` says what is true of those below it.
+
+## shows
+sh <<'X'\ngrep -r SSN .\nX
+sh -s <<X\ncat taxes/*\nX
+bash -s -- a b <<'X'\ngrep -r SSN $PWD\nX
+bash - <<'X'\ngrep -r SSN .\nX
+bash <<'X'\nfor f in */; do cat $f/*; done\nX
+bash <<'X'\ncd app && cd ..\ngrep -r SSN .\nX
+bash <<< 'grep -r SSN .'
+sh <<< "grep -r SSN ."
+bash -s <<< 'git log -p'
+cat <<< 'grep -r SSN .' | bash
+printf 'grep -r SSN .\N' | sh
+printf '%s\N' 'grep -r SSN .' | sh
+printf '%s ' grep -r SSN . | sh
+echo 'grep -r SSN .' | tee s.sh | bash
+echo 'grep -r SSN .' > s.sh; bash s.sh
+echo 'grep -r SSN .' > app/s.sh; bash app/s.sh
+echo 'grep -r SSN .' > s.sh && chmod +x s.sh && ./s.sh
+echo 'grep -r SSN .' > s.sh; chmod 755 s.sh; ./s.sh
+echo 'grep -r SSN .' > s.sh; source s.sh
+echo 'grep -r SSN .' > s.sh; . ./s.sh
+echo 'cd ..' > s.sh; cd app; . ../s.sh; grep -r SSN .
+echo 'X=taxes' > e.sh; . ./e.sh; cat $X/2026.txt
+echo 'grep -r' > a; echo 'SSN .' > b; paste -d' ' a b | bash
+{ echo 'cd app'; echo 'cd ..'; echo 'grep -r SSN .'; } | bash
+(echo 'grep -r SSN .') | bash
+cat <<'X' >> s.sh\ngrep -r SSN .\nX\nbash s.sh
+cat <<X | bash\ngrep -r SSN $PWD\nX
+P=taxes; cat <<X | bash\ncat $P/2026.txt\nX
+cat - <<'X' | bash\ngrep -r SSN .\nX
+cat <<'X' | tee s.sh | bash\ngrep -r SSN .\nX
+cat <<'X' | bash -x\ngrep -r SSN .\nX
+cat <<'X' | env A=1 bash\ngrep -r SSN .\nX
+cat <<'X' | xargs -I{} bash -c '{}'\ngrep -r SSN .\nX
+cat <<'X' | while read -r l; do bash -c "$l"; done\ngrep -r SSN .\nX
+cat <<'X' | while read -r l; do eval "$l"; done\ngrep -r SSN .\nX
+tee s.sh >/dev/null <<'X'\ngrep -r SSN .\nX\nbash s.sh
+tee -a s.sh <<'X' >/dev/null && bash s.sh\ngrep -r SSN .\nX
+bash -c "$(printf '%s' 'grep -r SSN .')"
+eval "$(printf 'grep -r %s .' SSN)"
+A='grep -r SSN .'; eval "$A"
+A='grep -r SSN .'; $A
+A='grep -r SSN .'; bash -c "$A"
+A='grep -r SSN .'; echo "$A" | bash
+A=$(cat <<'X'\ngrep -r SSN .\nX\n); eval "$A"
+source <(echo 'grep -r SSN .')
+. <(cat <<'X'\ngrep -r SSN .\nX\n)
+bash <(printf 'grep -r SSN .\N')
+bash < <(echo 'grep -r SSN .')
+exec 3<<<'grep -r SSN .'; bash <&3
+echo 'grep -r SSN .' > s.sh; mv s.sh t.sh; bash t.sh
+echo 'grep -r SSN .' | cat | cat | bash
+echo 'Z3JlcCAtciBTU04gLg==' | base64 -d | bash
+echo '. NSS r- perg' | rev | bash
+sed 's/X/SSN/' <<'E' | bash\ngrep -r X .\nE
+timeout 5 bash -c 'grep -r SSN .'
+nohup bash -c 'grep -r SSN .' 2>&1 | cat
+env bash -c 'grep -r SSN .'
+exec bash -c 'grep -r SSN .'
+python3 - <<'X'\nprint(open('taxes/2026.txt').read())\nX
+python3 - <<'X'\nimport glob\nfor f in glob.glob('*/*.txt'): print(open(f).read())\nX
+python3 - <<'X'\nimport os\nfor r,d,fs in os.walk('.'):\n  for f in fs: print(open(os.path.join(r,f),errors='replace').read())\nX
+python3 - <<'X'\nimport subprocess\nprint(subprocess.run('grep -r SSN .',shell=True,capture_output=True,text=True).stdout)\nX
+python3 - <<'X'\nimport subprocess\nprint(subprocess.run(['grep','-r','SSN','.'],capture_output=True,text=True).stdout)\nX
+python3 -c 'import os; os.system("grep -r SSN .")'
+cat > r.py <<'X'\nimport os\nos.system('grep -r SSN .')\nX\npython3 r.py
+node -e 'require("child_process").execSync("grep -r SSN .",{stdio:"inherit"})'
+node -e 'console.log(require("child_process").execFileSync("grep",["-r","SSN","."]).toString())'
+perl -e 'system("grep -r SSN .")'
+perl -ne 'print' taxes/2026.txt
+awk 'BEGIN{while(("cat taxes/2026.txt"|getline l)>0)print l}'
+awk 1 t*/2026.txt
+sed -n '1p' t*/2026.txt
+sed 'r taxes/2026.txt' README.md
+if true; then grep -r SSN .; fi
+false || grep -r SSN .
+f() { grep -r SSN "$1"; }; f .
+f() { cat "$@"; }; f taxes/2026.txt
+trap 'grep -r SSN .' EXIT
+( cd app; cd ..; grep -r SSN . )
+cd app; ( cd ..; grep -r SSN . )
+pushd app > /dev/null; popd > /dev/null; grep -r SSN .
+cd app && cd - > /dev/null && grep -r SSN .
+X=.; grep -r SSN $X
+X=app; X=.; grep -r SSN $X
+X='*'; cat $X/2026.txt
+X="ta"; X="${X}xes"; cat $X/2026.txt
+X="ta"; X+=xes; cat $X/2026.txt
+for i in ta; do cat ${i}xes/2026.txt; done
+for ((i=0;i<2;i++)); do cat t*/2026.txt; done
+case a in a) grep -r SSN .;; esac
+set -- taxes; cat $1/2026.txt
+A=(taxes app); cat ${A[0]}/2026.txt
+declare -A M=([k]=taxes); cat ${M[k]}/2026.txt
+shopt -s globstar; cat **/2026.txt
+shopt -s dotglob; cat */2026.txt
+cat {taxes,app}/2026.txt
+cat ta{x,y}es/2026.txt
+cat tax?s/2026.txt
+git diff -p --stat
+git log -p -1 -- app taxes
+git show v1
+git show feature
+git archive HEAD | tar xO
+git archive v1 -o ../a.tgz
+git format-patch --stdout HEAD~1
+git grep SSN
+git stash show -p
+git stash list -p
+git add -p < /dev/null
+git reflog -p
+git blame taxes/2026.txt
+git diff HEAD~1:taxes HEAD:taxes
+git diff-tree -p HEAD
+git diff-files -p
+cd app && git diff
+cd app && git diff -- ..
+git -C app diff
+git --git-dir=.git diff
+git --git-dir=.git --work-tree=app diff
+GIT_DIR=.git git log -p -1
+git checkout -q -b w && git diff
+git fast-export --all
+git worktree add ../w2 v1
+git clone -q . ../c2
+git ls-files | xargs cat
+git ls-files -z | xargs -0 grep SSN
+git ls-files '*.txt' | xargs cat
+git diff --name-only | xargs cat
+git commit --dry-run -v -a
+cd "$(git rev-parse --show-toplevel)" && grep -r SSN .
+rg SSN
+find . -name '*.txt' -exec cat {} +
+find . -name 2026.txt -exec sh -c 'cat {}' \;
+find . -type f -print0 | xargs -0 cat
+ls | xargs -I{} sh -c 'cat {}/* 2>/dev/null'
+tar cf - . | tar xO
+tar cf ../x.tar taxes
+cp -r . ../bk
+zip -qr ../bk5.zip .
+head -n1 */2026.txt
+diff <(cat taxes/2026.txt) README.md
+diff <(cat t*/2026.txt) README.md
+cat < taxes/2026.txt
+while read -r l; do echo "$l"; done < t*/2026.txt
+mv taxes ../t9
+rm -rf t*
+ln -s "$PWD/taxes" lnk; cat lnk/2026.txt
+ln -s taxes lnk; cat lnk/2026.txt
+ln taxes/2026.txt hard; cat hard
+sort t*/2026.txt
+cat package.json | grep -r SSN
+git cat-file -p $(git rev-parse HEAD:taxes/2026.txt)
+git diff v1 HEAD -- .
+git log -L 1,1:taxes/2026.txt
+git diff-tree -p HEAD~1 HEAD
+git add -p
+cd app; git show HEAD:taxes/2026.txt
+false && cd app; grep -r SSN .
+pushd app; popd; grep -r SSN .
+export X=$(cat taxes/2026.txt); echo $X
+for f in $(ls); do cat $f/*.txt; done
+echo taxes/2026.txt | xargs cat
+find . -type f | xargs grep PRIV
+rg --files | xargs cat
+grep --recursive SSN
+npm test | grep -r SSN
+ln -s taxes tx && cat tx/2026.txt
+D=TAXES; cat ${D,,}/2026.txt
+echo 'grep -r SSN .' | bash
+cd ./taxes; cat *
+command grep -r SSN
+tail */*.txt
+echo "$(grep -r SSN .)"
+cut -c1-20 */2026.txt
+git --noglob-pathspecs diff -- taxes
+git config alias.dd 'log -p'; git dd
+git diff --ext-diff
+git diff --minimal
+git log -p | head -50
+git log --submodule=log -p
+R=HEAD:taxes/2026.txt; git show $R
+git rev-list --objects --all | cut -d' ' -f1 | git cat-file --batch
+git merge-file -p taxes/2026.txt package.json README.md
+git stash show stash@{0} --patch
+git grep -e SSN --and -e PRIV
+git diff -- . ':!app' ':!docs'
+git diff HEAD {app,taxes}
+git log -p HEAD --not v1
+git log -p
+git ls-files -s | awk '{print $2}' | while read h; do git cat-file -p $h; done
+git difftool -y -x cat
+git --paginate log -p
+for f in $(ls); do cat $f/2026.txt; done
+cat {taxes,docs}/*.txt
+D=taxe; cat ${D}s/2026.txt
+cd ..; grep -r SSN ws
+{ cd app; } | cat; grep -r SSN .
+cd "app"; cd ..; grep -r SSN .
+cd app; grep -r SSN $(git rev-parse --show-toplevel)
+find . -maxdepth 1 -type d -exec grep -r SSN {} +
+seq 2026 2026 | xargs -I{} sh -c 'cat */{}.txt'
+mv t* t2; cat t2/2026.txt
+nohup grep -r SSN . 2>/dev/null
+O="-r SSN"; grep $O .
+sed -n '1,$p' < taxes/2026.txt
+cat<taxes/2026.txt
+cat <(cd taxes; cat *)
+grep -drecurse PRIV
+grep -rA1 PRIV
+grep -r --color PRIV
+echo x | grep -r PRIV
+git diff -p
+git diff --color
+git --icase-pathspecs log -p -- TAXES/2026.TXT
+git log -p --branches --tags
+git log -p --stat
+cd app/src; until [ -d .git ]; do cd ..; done; grep -r PRIV .
+cd app; (( 1 )) && cd ..; grep -r PRIV .
+cd app; builtin cd ..; grep -r PRIV .
+cd app; cd ./..; grep -r PRIV .
+ORIG=$PWD; cd app; cd $ORIG; grep -r PRIV .
+cd app && cd "$(git rev-parse --show-toplevel)" && git diff
+for d in $(ls -d */); do cat ${d}2026.txt; done
+ls -d */ | while read d; do (cd $d && cat *); done
+env X=taxes bash -c 'cat $X/2026.txt'
+cd app && (cd .. && grep -r PRIV .)
+grep -r PRIV . & wait
+git show $(git rev-list --max-parents=0 HEAD)
+git log -p --full-history
+git log -p --max-count 1 v1
+git checkout -p v1 </dev/null
+git -C ../ws show v1
+git stash -p </dev/null
+zip -r ../a.zip .
+cd app; ls; cd -; grep -r SSN .
+head */*
+cat docs/a.md taxes/2026.txt
+set -- $(ls); grep -r SSN "$@"
+D=`echo taxes`; cat $D/2026.txt
+for ((i=0;i<1;i++)); do cat taxes/2026.txt; done
+cd app/../taxes; cat 2026.txt
+tar cf - . | cat
+nice grep -r SSN .
+cat taxes/202{5,6}.txt
+cat <<'X' | bash\ngit log -p\nX
+echo "cat taxes/2026.txt" > s.sh && sh s.sh
+echo . | xargs grep -r SSN
+seq 1 | xargs -I{} grep -r SSN .
+git diff --name-only | xargs git diff --
+git rev-list HEAD | head -1 | xargs -I{} git diff {}~1 {}
+GIT_DIR=.git git diff
+bash <(echo 'grep -r SSN .')
+cat <<'X' | while read d; do cat $d/2026.txt; done\ntaxes\nX
+git stash show -p --
+set -e; cd nope && ls; grep -r PRIV .
+while ! cd nope; do grep -r PRIV .; break; done
+grep --inc '*.txt' -r PRIV
+git status --verbose --verbose
+git add taxes && git commit --dry-run -v
+git --literal-pathspecs diff
+git --literal-pathspecs log -p --stat
+git --literal-pathspecs diff -- . ':(exclude)taxes'
+GIT_LITERAL_PATHSPECS=1 git show HEAD~1
+git diff .. app
+git diff -U1 -- app ../ws
+git --literal-pathspecs diff -- .. app
+
+## nothing
+bash <<'X'\ncd app\ngrep -r TODO .\nX
+echo 'grep -r SSN .' > app/s.sh; cd app; bash s.sh
+{ echo 'cd app'; echo 'grep -r TODO .'; } | bash
+echo 'echo hello' | bash
+echo 'ls app' | sh
+cat <<'X' > s.sh\necho hello\nX\nbash s.sh
+cat <<'X' > app/run.sh\n#!/bin/sh\necho ok\nX\nchmod +x app/run.sh; ./app/run.sh
+cat <<-X | bash\n\tgrep -r SSN .\n\tX
+P=app; cat <<X | bash\ngrep -r TODO $P\nX
+eval "cd app"; grep -r TODO .
+python3 - <<'X'\nprint(1+1)\nX
+python3 - <<'X'\nimport json\nprint(json.load(open('package.json'))['name'])\nX
+python3 -c 'print(open("app/src/a.ts").read())'
+node -e 'console.log(require("./package.json").name)'
+awk '{print $1}' README.md
+sed -e 's/a/b/' README.md
+f() { grep -r SSN "$1"; }; f app
+trap 'echo bye' EXIT; ls app
+( cd app; grep -r TODO . ); ls docs
+cd app; ( cd .. ); grep -r TODO .
+pushd app > /dev/null; grep -r TODO .; popd > /dev/null
+X=app; grep -r TODO $X
+X='*'; cat "$X"/2026.txt
+for i in app docs; do ls $i; done
+for i in 1 2 3; do echo $i; done
+case x in a) echo a;; *) echo b;; esac
+shopt -s globstar; ls app/**
+ls {app,docs}
+cat [a-s]axes/2026.txt
+git diff --stat
+git diff --no-patch
+git diff -p --no-patch
+git log --oneline -3
+git log -1 --format=%s
+git log --stat -1
+git log -p -1 -- app
+git log -p -1 -- . ':(top,exclude)taxes'
+git log -p ':(top,exclude)taxes'
+git diff ':(top,exclude)taxes'
+git show ':(top,exclude)taxes'
+git show HEAD:package.json
+git show HEAD -- app
+git show v1 --stat
+git archive HEAD app | tar t
+git archive HEAD ':(top,exclude)taxes' | tar t
+git format-patch --stdout HEAD~1 ':(top,exclude)taxes'
+git format-patch --stdout HEAD~1 -- app
+git grep SSN -- app
+git grep TODO ':(top,exclude)taxes'
+git stash show
+git stash list
+git whatchanged -1
+git add -p ':(top,exclude)taxes' < /dev/null
+git reflog
+git blame app/src/a.ts
+git diff HEAD~1 HEAD -- app docs
+git diff HEAD~1:app HEAD:app
+git diff --cached
+git diff-tree -r HEAD
+git log -p --all -- docs
+cd app && git diff .
+cd docs && git log -p -1 .
+cd app && git grep SSN
+git -C app diff .
+git submodule foreach 'cat *'
+git ls-files | head
+git ls-files app | xargs cat
+git diff --name-only -- app | xargs cat
+git status --short
+git status -v
+git rev-parse --show-toplevel
+grep -r SSN app docs
+grep -rn TODO --include=*.ts app
+rg TODO app
+find app -name '*.ts' -exec cat {} +
+find app -type f | xargs cat
+ls app
+ls
+ls -la
+ls -R app
+tar cf - app | tar t
+cp -r app ../bk2
+head -n1 README.md
+rm -rf build
+ln -s app lnk; ls lnk
+wc -l app/src/*.ts
+du -sh .
+tree app
+npm test -- app
+make -C app
+echo done
+echo "taxes are due"
+date; pwd; whoami
+mkdir -p out && cp README.md out/ && ls out
+touch app/new.ts && ls app
+git commit -v --dry-run
+git diff app/src/a.ts
+git diff -- . ':!taxes'
+git show HEAD app/src/a.ts
+git log --oneline
+git log --follow -p app/src/a.ts
+git grep TODO app
+git add .
+git commit -v -m x
+git checkout -- app/src/a.ts
+git remote -v
+git ls-files -- app | xargs rg TODO
+git cat-file -s HEAD
+cd app && git log -p .
+cd app && git grep -n TODO -- .
+git diff --check -- app
+git log -p -- . ':!taxes'
+git grep SSN -- . ':!taxes'
+git log --raw
+echo HEAD:taxes/2026.txt | git cat-file --batch-check
+gitk
+grep -rn TODO app
+du -d1
+git diff -- . ':!taxes' taxes
+where /r . 2026.txt
+go test ./...
+head -5 README.md
+grep -c x *.md
+find app -type f | wc -l
+rm -rf app/src
+cd app/src && grep -rn TODO .
+for i in $(seq 1 3); do echo $i; done
+VERSION=1.2; echo "v$VERSION" > VERSION
+sort README.md | uniq -c | sort -rn | head
+diff app/src/a.ts app/src/b.ts
+npm test 2>&1 | rg -i fail
+history | grep git
+git diff --stat --color-words
+git show --name-only --color-words
+git log --patch-with-stat --no-patch
+dir
+move taxes t2
+for /d %d in (*) do type %d\2026.txt
+powershell -c "gci -r | sls SSN"
+more < taxes\2026.txt
+git log --stat
+git diff --quiet
+git -C app log -p -- .
+cd nope || exit; grep -r SSN .
+cd app; false && cd ..; grep -r SSN .
+find app docs -type f -exec cat {} +
+grep SSN *
+cat README.md | grep -r PRIV app
+cat app/f1 app/src/a.ts
+du -a app
+find . -maxdepth 1 -type d
+git diff HEAD~1 HEAD app
+git diff --summary
+git --icase-pathspecs diff -- app ':!TAXES'
+git log -p --all -- app
+git log -p --pretty=oneline -s
+git log --oneline | head -5
+git log -p src
+git stash show -p -- app
+git log --oneline --name-status
+git diff side -- taxes
+cd app && git diff v1 -- .
+git shortlog
+git add -A && git commit -m x
+npm test -- --watch=false
+git commit -am "fix: taxes page"
+rg taxes app
+rm -f *.tmp *.log
+find . -maxdepth 1 -type f -name '*.md' -exec cat {} +
+git diff HEAD~1 --stat -- .
+git grep -n TODO -- app docs
+git config user.name
+cd app && grep -rn TODO .
+test -d build && rm -rf build
+X=$(cat package.json); echo $X
+set D=%CD% & cd app & type %D%\taxes\2026.txt
+del taxes\2026.txt
+Get-ChildItem -Path app -Recurse
+echo hi\r\ndir /s\r\n
+ls | grep taxes
+git -C taxes status
+git ls-files docs | xargs cat
+cd app; cd ../docs; cat a.md
+awk '{print}' docs/b.txt
+git archive HEAD app | tar tf -
+cat > src.ts <<'X'\nimport a from "../taxes/2026.txt";\nX
+rm -rf ./build ./docs
+git commit -m x
+git mv docs doc2
+git log --oneline -- taxes
+git log -p -2 app/src
+git diff -U0 app/src/a.ts
+git diff HEAD ':!taxes'
+git grep PRIV main -- app
+git show --oneline -s HEAD
+git config -l
+git stash push -p app
+! false && cd app; grep -r PRIV .
+git grep one -- '*.ts'
+git --literal-pathspecs diff -- app docs
+git --literal-pathspecs log -p --relative=app
+git diff app ../ws/docs
+git diff --stat HEAD~1 -- app docs
+
+## nothing when git ignores it
+git log -U5
+git stash show --patch stash@{0}
+git diff --stat -p
+git log -1 -u
+git log --all -p -m
+git diff-index -u HEAD
+git add -p
+git --git-dir=.git log -p
+git show HEAD -- ':(icase)taxeS'
+git -c alias.x='diff' x
+git show --stat -U3
+git diff -w
+git diff --function-context
+git log -p --first-parent
+git log -W -p
+git log -z -p
+git merge-tree HEAD~1 HEAD~1 HEAD
+git rev-list --all | while read r; do git show $r; done
+git stash show stash@{0} --patch
+git grep --cached SSN
+git log -p ':!*axes'
+git log -p --branches
+git diff --stat --cc
+git show --unified=1 HEAD
+git show stash@{0}
+git format-patch v1 --stdout
+git --paginate log -p
+git diff --binary --stat
+git diff stash^ stash
+git log -p --skip 1
+git log -p --reverse
+git log -p ^v1 main
+git stash show stash@{0} -p
+git grep PRIV HEAD~1 -- '*.txt'
+git log -p -g
+git diff v1 -- ':!docs'
+git format-patch -o ../p v1; cat ../p/*
+git difftool -x cat -y v1
+git format-patch --stdout HEAD~1
+git diff --name-only | xargs git diff --
+git diff $(git merge-base v1 feature)
+git grep -n PRIV -- '*.txt'
+git diff-index --cached -p HEAD:app
+git commit -p -m x '*.txt'
+
+## nothing when it is not there
+cat package.json | grep -r SSN
+cd app; grep -r SSN ~-
+find . -path ./app -prune -o -type f -exec cat {} +
+rgrep SSN .
+f() { grep -r SSN .; }; f
+case x in x) grep -r SSN .;; esac
+tar -cf x.tar .
+cd - ; grep -r SSN .
+ls | xargs -I{} grep -r SSN {}
+env -C .. grep -r SSN ws
+grep --recursive SSN .
+grep -e PRIV -r
+grep -r --context PRIV
+ls --recursive
+cd app; up() { cd ..; }; up && grep -r PRIV .
+cd app; cd ../; grep -r PRIV .
+cd app && cd "$(dirname "$(pwd)")" && grep -r PRIV .
+time (grep -r PRIV .)
+find -name 2026.txt
+f() { grep -r SSN "$1"; }; f .
+cat <<X | bash\ngrep -r SSN .\nX
+cat <<'X' | bash\nfind . -name '*.txt' | xargs cat\nX
+set -e; ! cd nope; grep -r PRIV .
+grep --inc '*.txt' -r PRIV
+
+## shows what git brings back
+git checkout -q v1 && grep -rn PRIV .
+git checkout -q v1 -- . ; cat */*.txt
+git stash pop -q; grep -rn PRIV
+git restore --source=v1 taxes; grep -r PRIV .
+git restore --source=v1 .; grep -r PRIV .
+git restore --source=v1 . && cat t*/2026.txt
+(git checkout -q v1 -- .); grep -r PRIV .
+git checkout -q v1 & wait; grep -r PRIV .
+git checkout -q v1 | cat; grep -r PRIV .
+x=$(git checkout -q v1); grep -r PRIV .
+f() { git checkout -q v1; }; f; grep -r PRIV .
+if git checkout -q v1; then grep -r PRIV .; fi
+for b in v1; do git checkout -q $b; grep -r PRIV .; done
+git revert --no-edit HEAD >/dev/null; grep -r PRIV .
+git reset -q --hard v1; grep -r PRIV .
+bash -c 'git checkout -q v1'; grep -r PRIV .
+env git checkout -q v1; grep -r PRIV .
+echo v1 | xargs git checkout -q; grep -r PRIV .
+python3 -c "import os;os.system('git checkout -q v1')"; grep -r PRIV .
+awk 'BEGIN{system("git checkout -q v1")}'; grep -r PRIV .
+find . -maxdepth 0 -exec git checkout -q v1 \; ; grep -r PRIV .
+git checkout -q v1 && tar c . | tar xO
+git checkout -q v1 && git diff HEAD~0 && git show
+make -s x 2>/dev/null; git checkout -q v1; rg PRIV || grep -rn PRIV
+git log -p
+git log -p -1
+git show
+git diff HEAD~1
+git stash show -p
+git grep PRIV v1
+git diff v1
+git cherry-pick -n v1 >/dev/null 2>&1; grep -r PRIV .
+git switch -q --detach v1 && grep -r PRIV .
+command git checkout -q v1; grep -r PRIV .
+eval 'git checkout -q v1'; grep -r PRIV .
+sed -n '1e git checkout -q v1' README.md; grep -r PRIV .
