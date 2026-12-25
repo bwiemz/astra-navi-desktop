@@ -23,9 +23,12 @@ export const SEEN = "\uE004";
 /** `{` where the shell acts on it, and where the shell takes one word for two. */
 export const BRACE = "\uE005";
 export const SPLIT = "\uE006";
+/** Around a number: any name of a list that git prints, by the number that list has on this line. */
+export const LISTED = "\uE007";
 
-const MARK = /[\uE000-\uE006]/;
-const MARKS = /[\uE000-\uE006]/g;
+const MARK = /[\uE000-\uE007]/;
+const MARKS = /[\uE000-\uE007]/g;
+export const FROM_LIST = /\uE007(\d+)\uE007/g;
 
 /** The line without characters that could pass for one of the marks. */
 export function withoutMarks(line: string): string {
@@ -57,6 +60,8 @@ export interface Operand {
   repository?: string;
   /** The files the repository is told to ignore are read as well. */
   ignored?: boolean;
+  /** The program itself leaves out what git is told to ignore. */
+  notIgnored?: true;
   /** Names of folders that are left out with all that is in them, wherever below it they are. */
   skips?: readonly string[];
   /** Of what is below it, only this is read (`'*.txt'`, `:!taxes`). */
@@ -75,6 +80,8 @@ export interface GitQuestion {
   words: readonly (string | { revision: string })[];
   /** The paths it is kept to; "private" for those the user's rules name, and no others. */
   paths: readonly string[] | "private";
+  /** The paths the line itself keeps it to, for when git is not given the private ones. */
+  within?: readonly string[];
 }
 
 /** A git command that says only the names of files. */
@@ -165,7 +172,11 @@ export function locate(
   home: string,
   opened = false,
 ): Target {
-  const written = writtenOut(process.platform === "win32" ? text.replace(/\\/g, "/") : text, home);
+  const plain = text.replace(FROM_LIST, ANY);
+  const written = writtenOut(
+    process.platform === "win32" ? plain.replace(/\\/g, "/") : plain,
+    home,
+  );
   const absolute = isAbsolute(written) || /^[A-Za-z]:\//.test(written);
   const known: string[] = [];
   let rest: string[] = loose && !absolute ? [ANY] : [];

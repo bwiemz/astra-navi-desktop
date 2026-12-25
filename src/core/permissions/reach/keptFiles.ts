@@ -1,5 +1,5 @@
-import { spawn } from "node:child_process";
-import { homedir } from "node:os";
+import { spawn, type ChildProcess } from "node:child_process";
+import { dirname } from "node:path";
 import type { NamedPlace } from "../../exclusionPolicy/privateFolders.ts";
 import { gitRepositoryRunsPrograms, withGitSafetySettings } from "../../gitRepoSafety.ts";
 import type { GitNames } from "./operands.ts";
@@ -77,7 +77,7 @@ export async function findKeptPrivate(
 
 /** The arguments for git; null when one of the revisions would be read as a flag. */
 function gitArguments(
-  { words, paths }: Pick<GitNames, "words" | "paths">,
+  { words, paths, within = [] }: Pick<GitNames, "words" | "paths" | "within">,
   specs: readonly string[] | null,
 ): string[] | null {
   const args: string[] = [];
@@ -88,8 +88,38 @@ function gitArguments(
   }
   // Of each commit git would compare every file with a wildcard, twice: that is done here.
   const isSlow = words.includes("log") && specs?.some((spec) => /^:\([^)]*\bglob\b/.test(spec));
-  const kept = specs !== null && specs.length <= MOST_SPECS && !isSlow ? specs : [];
+  const kept = specs !== null && specs.length <= MOST_SPECS && !isSlow ? specs : within;
   return [...args, "--", ...(paths === "private" ? kept : paths)];
+}
+
+/** Whether `place` is left out by what goes through `root` and by git's rules (`.gitignore`). */
+export async function isIgnoredBelow(root: string, place: string, until: number): Promise<boolean> {
+  const folder = dirname(place);
+  if (performance.now() >= until || (await gitRepositoryRunsPrograms(folder)) !== null)
+    return false;
+  // Only the rules that every such program goes by: those in the repository's own files.
+  const only = ["-c", "core.excludesFile=", "-c", "core.ignoreCase=false"];
+  const words = [...only, "check-ignore", "--no-index", "-z", "--stdin"];
+  const question = { words, paths: [], folder, from: folder };
+  const ignored = new Set<string>();
+  const notes = (name: string): boolean => {
+    ignored.add(name);
+    return false;
+  };
+  const ending = await names(question, null, notes, until, `${root}\0${place}\0`);
+  // One that is itself ignored is gone through all the same when it is where to start.
+  return ending === "done" && ignored.has(place) && !ignored.has(root);
+}
+
+/** Stops a program and, where it is a group of its own, all that it has started. */
+function killWithAll(child: ChildProcess): void {
+  child.kill("SIGKILL");
+  if (child.pid === undefined || process.platform === "win32") return;
+  try {
+    process.kill(-child.pid, "SIGKILL");
+  } catch {
+    // None of them is left.
+  }
 }
 
 /** Runs one question, handing on each name until `isPrivate` says yes to one. */
@@ -98,6 +128,7 @@ function names(
   specs: readonly string[] | null,
   isPrivate: (name: string) => boolean,
   until: number,
+  input = "",
 ): Promise<Ending> {
   const left = until - performance.now();
   if (left <= 0) return Promise.resolve("late");
@@ -109,9 +140,12 @@ function names(
     try {
       child = spawn("git", ["--no-pager", "-C", git.folder, ...where, ...args], {
         // Windows looks for a program in the folder it is started in first: never the repository.
-        cwd: homedir(),
+        // It has to be there, too: without it nothing is started.
+        cwd: dirname(process.execPath),
+        // With what it starts it is a group of its own, so that nothing of it stays behind.
+        detached: process.platform !== "win32",
         windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: ["pipe", "pipe", "pipe"],
         env: {
           ...withGitSafetySettings(process.env),
           LC_ALL: "C",
@@ -131,7 +165,10 @@ function names(
       resolve("failed");
       return;
     }
-    const { stdout, stderr } = child;
+    const { stdin, stdout, stderr } = child;
+    // It may have ended before it reads any.
+    stdin.on("error", () => {});
+    stdin.end(input);
     /** Files compared as such, not by commits: git has only their numbers for names. */
     const isNoFile = (name: string): boolean =>
       git.words.some((word) => typeof word !== "string" && word.revision === name) ||
@@ -139,11 +176,11 @@ function names(
     let settled = false;
     let rest = "";
     let said = "";
-    const end = (ending: Ending): void => {
+    const end = (ending: Ending, isOver = false): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child.kill("SIGKILL");
+      if (!isOver) killWithAll(child);
       resolve(ending);
     };
     const timer = setTimeout(() => end("late"), left);
@@ -168,13 +205,11 @@ function names(
     stderr.on("data", (chunk: string) => {
       if (said.length < 2_000) said += chunk;
     });
-    // Without git, or where there is no repository, her command shows nothing either.
-    child.once("error", (error: NodeJS.ErrnoException) => {
-      end(error.code === "ENOENT" ? "no repository" : "failed");
-    });
+    // That git is not found here says nothing of the line, which may know where it is.
+    child.once("error", () => end("failed"));
     child.once("close", (code) => {
-      if (code === 0 || NOTHING_TO_SHOW.test(said)) end("done");
-      else end(NO_REPOSITORY.test(said) ? "no repository" : "failed");
+      if (code === 0 || NOTHING_TO_SHOW.test(said)) end("done", true);
+      else end(NO_REPOSITORY.test(said) ? "no repository" : "failed", true);
     });
   });
 }

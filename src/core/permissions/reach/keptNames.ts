@@ -28,6 +28,8 @@ export interface KeptIn {
   top: string;
   magic: ReadonlySet<PathspecMagic>;
   gitDir?: string;
+  /** True when git may have been told of files that it is told to ignore. */
+  tookIgnored?: boolean;
 }
 
 /** The names of the files a command shows; `sure` when it shows every one of them. */
@@ -108,7 +110,8 @@ export class KeptNames {
 
   /** The files git was told of; with `added` those it could be told of as well. */
   held(added = false): GitNames {
-    const others = added ? ["--cached", "--others", "--exclude-standard"] : [];
+    const others = added ? ["--cached", "--others"] : [];
+    if (added && !this.at.tookIgnored) others.push("--exclude-standard");
     const { words, ...how } = this.names(["ls-files", "-z", "--full-name", ...others]);
     // Unlike the others it keeps to its folder when no path says otherwise.
     return { words, ...how, folder: this.at.gitDir ? this.at.folder : this.at.top };
@@ -173,7 +176,11 @@ export class KeptNames {
     const paths = this.paths(specs);
     if (follows && read.has("follow")) words.push("--follow");
     if (follows && read.has("full-diff")) words.push("--full-diff");
-    if (!byPaths) return { names: [this.names(words)], sure };
+    if (!byPaths) {
+      // Read in another way than usual, they are left to be compared here.
+      const within = this.at.magic.size === 0 ? paths : null;
+      return { names: [{ ...this.names(words), ...(within ? { within } : {}) }], sure };
+    }
     return paths === null ? null : { names: [this.names(words, paths)], sure };
   }
 
