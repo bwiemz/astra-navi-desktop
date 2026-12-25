@@ -947,8 +947,8 @@ describe("talking to her from a device", () => {
     heard[0]?.("good night");
     expect((await clip).json["transcript"]).toBe("good night");
     expect(await Promise.all(copies)).toEqual([
-      [202, "accepted", ""],
-      [202, "accepted", ""],
+      [202, "accepted", "good night"],
+      [202, "accepted", "good night"],
     ]);
     expect([clips, said]).toEqual([1, ["hello", "later", "good night"]]);
 
@@ -975,30 +975,35 @@ describe("talking to her from a device", () => {
     expect([sure.status, sure.json["transcript"]]).toEqual([202, "and once more"]);
     expect(said.at(-1)).toBe("and once more");
 
-    // What she took is taken before she has answered: nobody waits for her answer twice.
+    // What she took is taken before she has answered: the watch that asks again waits for the same
+    // answer, and another device is told at once that she has it.
     harness.clock.now += 61_000; // A minute takes only so many.
     const order: string[] = [];
-    const patient = post(watch.token, { text: "why?", id: `${id}-7`, waitForReplyMs: 3000 }).then(
-      () => order.push("first"),
-    );
+    const why = { text: "why?", id: `${id}-7`, waitForReplyMs: 3000 };
+    const patient = post(watch.token, why).then(() => order.push("first"));
     for (let i = 0; i < 200 && said.at(-1) !== "why?"; i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    expect((await post(watch.token, { text: "why?", id: `${id}-7` })).json["status"]).toBe(
+    const asked = post(watch.token, why).then(() => order.push("again"));
+    const other = await post(phone.token, why);
+    expect([other.status, other.json["status"], other.json["transcript"]]).toEqual([
+      202,
       "accepted",
-    );
-    order.push("again");
-    await patient;
-    expect(order).toEqual(["again", "first"]);
+      "",
+    ]);
+    order.push("other device");
+    await Promise.all([patient, asked]);
+    expect(order[0]).toBe("other device");
+    expect(order.slice(1).sort()).toEqual(["again", "first"]);
     expect(said.filter((words) => words === "why?")).toHaveLength(1);
 
-    // Another device, another message, and an app that gives no id.
+    // The same through another device, another message, and an app that gives no id.
     expect((await post(phone.token, { text: "hello", id })).status).toBe(202);
     expect((await post(phone.token, { text: "hello", id: `${id}-5` })).status).toBe(202);
     for (const none of [undefined, 7, "short"]) {
       expect((await post(phone.token, { text: "hello", id: none })).status).toBe(202);
     }
-    expect(said).toHaveLength(11);
+    expect(said).toHaveLength(10);
   });
 
   it("hears a clip that comes again while its first upload hangs on a dead connection", async () => {
@@ -1044,7 +1049,7 @@ describe("talking to her from a device", () => {
     for (let i = 0; i < 200 && !answer.includes("accepted"); i += 1) {
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
-    expect(answer).toMatch(/^HTTP\/1\.1 202 [\s\S]*"status":"accepted","transcript":""/);
+    expect(answer).toMatch(/^HTTP\/1\.1 202 [\s\S]*"status":"accepted","transcript":"call mum at six"/);
     dead.destroy();
     expect((await speak()).json["status"]).toBe("accepted");
     expect(said).toEqual(["call mum at six"]);
