@@ -15,9 +15,18 @@ import {
   isSensitivePath,
 } from "./riskRules.ts";
 import { isInsideDataDir } from "./transientDirs.ts";
-import { GIT_FILES_TIMEOUT_MS, MAY_FETCH, WorktreeGit, type GitExecRunner } from "./worktreeGit.ts";
+import {
+  GIT_FILES_TIMEOUT_MS,
+  WorktreeGit,
+  type CopyRecord,
+  type GitExecRunner,
+} from "./worktreeGit.ts";
+import { START_INDEX_SUFFIX } from "./worktreeIndex.ts";
 import { shortList } from "./worktreeListing.ts";
+import { makeCopy } from "./worktreeMaking.ts";
 import { CopyMerger } from "./worktreeMerging.ts";
+import { WorkerNotes, type NoteStore } from "./worktreeNotes.ts";
+import { VIEW_DIR_PREFIX } from "./worktreeOwnRepository.ts";
 import { CopyReader, KEPT_INDEX_SUFFIX, NOT_CARRIED_WHY, type CopyContent } from "./worktreeReading.ts";
 import {
   CopyRecords,
@@ -28,7 +37,7 @@ import {
   validateMissionWorktreeId,
   type StartRecord,
 } from "./worktreeRecords.ts";
-import { hooksOff, laterProgramsOff, VIEW_DIR_PREFIX } from "./worktreeSettings.ts";
+import { hooksOff, type ProgramSetting } from "./worktreeSettings.ts";
 import type {
   CreateMissionWorktreeOptions,
   IssuePcOnlyMergeApprovalOptions,
@@ -49,6 +58,7 @@ import {
 } from "./worktreeWorkers.ts";
 
 export type { GitExecRunner } from "./worktreeGit.ts";
+export type { NoteStore } from "./worktreeNotes.ts";
 export { validateGitRefName, validateMissionWorktreeId } from "./worktreeRecords.ts";
 export type * from "./worktreeTypes.ts";
 
@@ -58,8 +68,8 @@ export type * from "./worktreeTypes.ts";
  * Security Invariants:
  * 1. Every `git` operation goes through `WorktreeGit` (`worktreeGit.ts`): `execFile("git", ...)`
  *    ONLY (ZERO shell interpolation), always with the same neutralising settings and environment.
- *    Nothing a worker wrote is run or believed there: a copy's files are read in a git folder of
- *    our own, with the project's settings from before the worker started.
+ *    Nothing a worker wrote is run or believed there: files are read and written in a git folder
+ *    of our own, with the project's settings from before the worker started.
  * 2. Strictly validates `missionId`, `branch` (`astra/mission-<id>`), `baseRef`, and `repoPath`:
  *    rejects bare repos, non-git directories, symlinks, UNC/network paths, private/broad paths,
  *    and any placement inside the repository source tree or sealed `dataDir`.
@@ -68,13 +78,14 @@ export type * from "./worktreeTypes.ts";
  *    unconditionally blocked when `away`, `remote`, `handsOff`, or ANY taint flag is active.
  * 4. What lands is what was inspected: the copy's full content is taken as one git tree, the
  *    approval is bound to that tree, and the merge commits that very tree. Files written after
- *    the look can neither slip in nor be deleted unseen. No file of the owner's that his last
- *    commit lacks is written over: the merge is refused and names them (`worktreeMerging.ts`).
+ *    the look can neither slip in nor be deleted unseen, and what git writes is compared with
+ *    what was shown before the owner's branch moves. No file of his that his last commit lacks
+ *    is written over: the merge is refused and names them (`worktreeMerging.ts`).
  * 5. A copy is only ever deleted when all it holds is in the base branch, or on purpose
  *    (`cleanupWorktree`, `cleanupAllWorktrees`).
  *
- * Reading a copy is in `worktreeReading.ts`, merging in `worktreeMerging.ts`, what git and the
- * app note about a copy in `worktreeRecords.ts`.
+ * Making a copy is in `worktreeMaking.ts`, reading it in `worktreeReading.ts`, merging in
+ * `worktreeMerging.ts`, what git and the app note about it in `worktreeRecords.ts`.
  */
 
 const CROSS_PLATFORM_UNC_RE = /^(?:\\\\|\/\/)[^/\\]|^\/\/[?.]\/|^\/\?\?\//;
@@ -83,6 +94,9 @@ const MAX_APPROVAL_TTL_MS = 10 * 60_000;
 const VIEW_DIR_LEFTOVER_MS = 60 * 60_000;
 /** How long a new copy may be without its start record. */
 const BEING_MADE_MS = 60_000;
+
+/** The files that go when the copy goes. */
+const BESIDE_A_COPY = [KEPT_INDEX_SUFFIX, START_INDEX_SUFFIX, WORKER_NOTE_SUFFIX];
 
 /** What git notes in a repository while something is under way that rules out a merge. */
 const UNFINISHED = [
@@ -105,6 +119,12 @@ export interface MissionWorktreeManagerOptions {
   gitExec?: GitExecRunner;
   /** Platform override for cross-platform path validation tests. */
   platform?: NodeJS.Platform;
+  /**
+   * Where a worker can't write, for what decides what is run on its files; null while there is
+   * no such place. What was not kept there is not taken from anywhere else: after a restart,
+   * programs that only the project's own settings name are then not used on a worker's files.
+   */
+  notes?: () => NoteStore | null;
 }
 
 /** A copy's folder is always `<missionId>-<8 hex>`, whatever its worker did to the branches. */
@@ -179,7 +199,7 @@ export class MissionWorktreeManager {
     this.now = options.now ?? (() => new Date());
     this.approvalSecret = options.approvalSecret ?? randomBytes(32);
     this.git = new WorktreeGit(options.gitExec);
-    this.records = new CopyRecords(this.git);
+    this.records = new CopyRecords(this.git, new WorkerNotes(options.notes));
     this.reader = new CopyReader(this.git, this.records);
     this.merger = new CopyMerger(this.git, this.records);
     this.platform = options.platform ?? process.platform;
@@ -375,14 +395,18 @@ export class MissionWorktreeManager {
         `The branch "${branch}" of an earlier job with this name already exists in ${repoRoot}, and may hold work. Give this job another name, or delete that branch with "git branch -D ${branch}" if you don't need it.`,
       );
     }
-    const { settings, safeToFetch } = await this.records.settingsForNewCopy(repoRoot);
-    await this.git.inProject(repoRoot, ["worktree", "add", "-b", branch, worktreePath, baseRef], {
-      env: {
-        ...(await laterProgramsOff(this.git, repoRoot, settings)),
-        ...(safeToFetch ? MAY_FETCH : {}),
-      },
-      timeoutMs: GIT_FILES_TIMEOUT_MS,
-    });
+    const made = await this.records.settingsForNewCopy(repoRoot, worktreesRoot);
+    try {
+      await makeCopy(this.git, { repoRoot, worktreePath, branch, baseRef }, made);
+    } catch (error) {
+      // Nobody has worked in it, and what is left would stand in the way of the next try.
+      const record = await recordOfCopy(worktreePath);
+      if (record !== null) {
+        await this.removeCopy(repoRoot, worktreePath, record);
+        await this.deleteBranch(repoRoot, branch);
+      }
+      throw error;
+    }
 
     const info: MissionWorktreeInfo = {
       missionId,
@@ -394,7 +418,7 @@ export class MissionWorktreeManager {
       createdAt: this.now().toISOString(),
       state: "active",
     };
-    await this.records.noteNew(info, settings);
+    await this.records.noteNew(info, made.settings);
     this.worktrees.set(missionId, info);
     return { ...info };
   }
@@ -438,7 +462,7 @@ export class MissionWorktreeManager {
     for (const dirent of entries) {
       if (dirent.isFile()) {
         // What was kept beside a copy, when the copy's folder was deleted by hand.
-        const suffix = [KEPT_INDEX_SUFFIX, WORKER_NOTE_SUFFIX].find((s) => dirent.name.endsWith(s));
+        const suffix = BESIDE_A_COPY.find((one) => dirent.name.endsWith(one));
         const file = join(baseReal, dirent.name);
         if (suffix && !existsSync(file.slice(0, -suffix.length))) {
           await rm(file, { force: true }).catch(() => undefined);
@@ -964,7 +988,8 @@ export class MissionWorktreeManager {
           { head: preview.worktreeHead, onOwnBranch: preview.onOwnBranch },
           commit,
         );
-      const brought = await this.merger.bring(entry, commit, currentHeadRef || null);
+      const shown = { commit, listed: content.listed ?? "" };
+      const brought = await this.merger.bring(entry, shown, currentHeadRef || null);
       if (brought.kind === "failed") {
         return refuse(
           "git_error",
@@ -975,6 +1000,12 @@ export class MissionWorktreeManager {
         return refuse(
           "owner_files_in_the_way",
           `Nothing was merged: the worker's changes would overwrite files in ${entry.repoRoot} that your last commit doesn't have, or not as they are now: ${shortList(brought.files)}. Nothing was changed there. Move or rename them, then merge again. The copy is kept.`,
+        );
+      }
+      if (brought.kind === "not_as_shown") {
+        return refuse(
+          "not_as_shown",
+          `Nothing was merged: git would have made something else of these files than you were shown: ${shortList(brought.files)}. That happens when something in the .git folder of ${entry.repoRoot} was changed since, which a worker can do. The copy is kept in ${entry.worktreePath}.`,
         );
       }
       if (brought.kind === "conflict") {
@@ -1087,22 +1118,8 @@ export class MissionWorktreeManager {
       };
     }
 
-    let deletedBranch = false;
     const record = await this.records.recordToDelete(entry);
-
-    try {
-      // Forced twice, or git keeps a copy its worker locked.
-      await this.git.inProject(
-        entry.repoRoot,
-        ["worktree", "remove", "--force", "--force", entry.worktreePath],
-        { timeoutMs: GIT_FILES_TIMEOUT_MS },
-      );
-    } catch {
-      // Directory may already be missing or partially created; clean forcefully below.
-    }
-
-    await rm(entry.worktreePath, { recursive: true, force: true }).catch(() => undefined);
-    if (existsSync(entry.worktreePath)) {
+    if (!(await this.removeCopy(entry.repoRoot, entry.worktreePath, record))) {
       return {
         ok: false,
         missionId,
@@ -1111,28 +1128,11 @@ export class MissionWorktreeManager {
         reason: `The copy in ${entry.worktreePath} could not be removed. A program may still be using it; close it and try again.`,
       };
     }
-    // Only this copy's record: `git worktree prune` would also forget a worktree of the owner's
-    // that is on a disk he has taken out.
-    if (record !== null) {
-      await rm(record.adminDir, { recursive: true, force: true }).catch(() => undefined);
-      await rmdir(dirname(record.adminDir)).catch(() => undefined);
-    }
     this.reader.forget(missionId);
-    this.records.forget(entry.worktreePath);
-    for (const suffix of [KEPT_INDEX_SUFFIX, WORKER_NOTE_SUFFIX]) {
-      await rm(`${entry.worktreePath}${suffix}`, { force: true }).catch(() => undefined);
-    }
-
-    if (options.keepBranch !== true) {
-      try {
-        await this.git.inProject(entry.repoRoot, ["branch", "-D", entry.branch], {
-          env: await hooksOff(this.git, entry.repoRoot),
-        });
-        deletedBranch = true;
-      } catch {
-        // Branch may already have been deleted.
-      }
-    }
+    // Without this the copy's note stays, which the next new copy goes by just the same.
+    await this.records.forget(entry).catch(() => undefined);
+    const deletedBranch =
+      options.keepBranch !== true && (await this.deleteBranch(entry.repoRoot, entry.branch));
 
     entry.state = "cleaned";
     this.worktrees.delete(missionId);
@@ -1144,6 +1144,57 @@ export class MissionWorktreeManager {
       deletedBranch,
       ...(options.reason ? { reason: options.reason } : {}),
     };
+  }
+
+  /** Deletes a copy's folder and all that is noted beside it; false when the folder stays. */
+  private async removeCopy(
+    repoRoot: string,
+    worktreePath: string,
+    record: CopyRecord | null,
+  ): Promise<boolean> {
+    // Forced twice, or git keeps a copy its worker locked. The folder may also be gone already,
+    // or half made.
+    await this.git
+      .inProject(repoRoot, ["worktree", "remove", "--force", "--force", worktreePath], {
+        timeoutMs: GIT_FILES_TIMEOUT_MS,
+      })
+      .catch(() => undefined);
+    await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
+    if (existsSync(worktreePath)) return false;
+    // Only this copy's record: `git worktree prune` would also forget a worktree of the owner's
+    // that is on a disk he has taken out.
+    if (record !== null) {
+      await rm(record.adminDir, { recursive: true, force: true }).catch(() => undefined);
+      await rmdir(dirname(record.adminDir)).catch(() => undefined);
+    }
+    for (const suffix of BESIDE_A_COPY) {
+      await rm(`${worktreePath}${suffix}`, { force: true }).catch(() => undefined);
+    }
+    return true;
+  }
+
+  private async deleteBranch(repoRoot: string, branch: string): Promise<boolean> {
+    return hooksOff(this.git, repoRoot)
+      .then((env) => this.git.inProject(repoRoot, ["branch", "-D", branch], { env }))
+      .then(
+        () => true,
+        // It may be gone already.
+        () => false,
+      );
+  }
+
+  /**
+   * Notes that the programs which the project's settings name now, and did not when the copy was
+   * made, are the owner's own. `shown` are those he was shown; false when there are others by now.
+   */
+  async acceptProjectPrograms(
+    missionId: string,
+    shown: readonly ProgramSetting[],
+  ): Promise<boolean> {
+    const entry = this.worktrees.get(missionId);
+    if (!entry || !(await this.records.accept(entry, shown))) return false;
+    this.reader.forgetAll();
+    return true;
   }
 
   /**

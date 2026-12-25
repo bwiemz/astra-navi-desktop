@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   MissionWorktreeManager,
   type GitExecRunner,
+  type NoteStore,
   type WorktreeMergeRequest,
   type WorktreeMergeResult,
 } from "../../src/core/missionWorktree.ts";
@@ -41,6 +42,8 @@ export function commitAll(cwd: string, message: string): string {
 export interface Rig {
   repo: string;
   copies: string;
+  /** What each `manager` goes by that comes after another, as after a restart of the app. */
+  notes: NoteStore & { text: string | null };
   manager(gitExec?: GitExecRunner): MissionWorktreeManager;
 }
 
@@ -59,15 +62,39 @@ export async function makeRig(name = "repo"): Promise<Rig> {
   writeFileSync(join(repo, "old.txt"), "old\n");
   writeFileSync(join(repo, ".gitignore"), "out/\n");
   commitAll(repo, "first");
+  const notes: Rig["notes"] = {
+    text: null,
+    read: () => Promise.resolve(notes.text),
+    write: (text) => {
+      notes.text = text;
+      return Promise.resolve();
+    },
+  };
   return {
     repo,
     copies,
+    notes,
     manager: (gitExec) =>
       new MissionWorktreeManager({
         runtimeDir: copies,
         homeDir: root,
+        notes: () => notes,
         ...(gitExec ? { gitExec } : {}),
       }),
+  };
+}
+
+export interface Trap {
+  /** What git runs: a command line that notes itself and passes its input on. */
+  command(name: string): string;
+  ran(): string[];
+}
+
+export function makeTrap(root: string): Trap {
+  const log = join(root, "ran.txt").replaceAll("\\", "/");
+  return {
+    command: (name) => `sh -c 'echo ${name} >> "${log}"; cat' trap`,
+    ran: () => (existsSync(log) ? [...new Set(readFileSync(log, "utf8").trim().split("\n"))] : []),
   };
 }
 

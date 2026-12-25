@@ -33,6 +33,7 @@ import type {
   BuildFixProposalView,
   CodeActRunAuditView,
   IsolatedWorkerWorktreeView,
+  SubWorkerCowAcceptProgramsRequest,
   SubWorkerCowActionResult,
   SubWorkerCowApproveApplyRequest,
   SubWorkerCowCodeActRequest,
@@ -40,6 +41,7 @@ import type {
   SubWorkerCowMergeWorktreeRequest,
   SubWorkerCowSnapshot,
 } from "../../shared/v72SubWorkerCowIpc.ts";
+import { asGitPrograms } from "../../shared/v72SubWorkerCowIpc.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
 /**
@@ -76,6 +78,9 @@ export interface SubWorkerCowController {
     request: SubWorkerCowMergeWorktreeRequest,
   ): Promise<SubWorkerCowActionResult>;
   cleanupIsolatedWorktree(missionId: string): Promise<SubWorkerCowActionResult>;
+  acceptProjectPrograms(
+    request: SubWorkerCowAcceptProgramsRequest,
+  ): Promise<SubWorkerCowActionResult>;
   runCodeAct(request: SubWorkerCowCodeActRequest): Promise<SubWorkerCowActionResult>;
   abortAll(reason?: string): SubWorkerCowActionResult;
   dispose(): Promise<void>;
@@ -357,6 +362,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
                 unreadableFiles: [...diff.unreadableFiles],
                 ignoredPaths: [...diff.ignoredPaths],
                 ignoredCount: diff.ignoredCount,
+                laterPrograms: diff.laterPrograms.map(({ name, value }) => ({ name, value })),
               }
             : { problem }),
         };
@@ -732,6 +738,12 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     },
     "subWorkerCow.cleanupIsolatedWorktree": (params) =>
       cleanupIsolatedWorktree(typeof params["missionId"] === "string" ? params["missionId"] : ""),
+    "subWorkerCow.acceptProjectPrograms": (params) =>
+      acceptProjectPrograms({
+        missionId: typeof params["missionId"] === "string" ? params["missionId"] : "",
+        programs: asGitPrograms(params["programs"]) ?? [],
+        ownerConfirmed: params["ownerConfirmed"] === true,
+      }),
     "subWorkerCow.runCodeAct": (params) => {
       if (!isPlainRecord(params)) {
         return { ok: false, code: "INVALID_REQUEST", message: "Invalid CodeAct payload." };
@@ -871,6 +883,42 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     };
   };
 
+  const acceptProjectPrograms = async (
+    request: SubWorkerCowAcceptProgramsRequest,
+  ): Promise<SubWorkerCowActionResult> => {
+    const blocked = checkMutatingGates("accepting the programs of a project's git settings");
+    if (blocked) return blocked;
+    const missions = deps.getMissions?.() ?? null;
+    const workspace = missions?.getIsolatedWorkspace();
+    if (!missions || !workspace) {
+      return {
+        ok: false,
+        code: "MISSIONS_UNAVAILABLE",
+        message: "MissionControl is not initialized.",
+      };
+    }
+    const missionId = request.missionId.trim();
+    if (!missionId || request.programs.length === 0) {
+      return { ok: false, code: "INVALID_REQUEST", message: "Missing missionId or programs." };
+    }
+    if (request.ownerConfirmed !== true) {
+      return {
+        ok: false,
+        code: "OWNER_CONFIRMATION_REQUIRED",
+        message: "Only you can say on this PC that these programs are yours.",
+      };
+    }
+    await missions.restorePersistedWorktrees(missionId);
+    const ok = await workspace.acceptProjectPrograms(missionId, request.programs);
+    return ok
+      ? { ok, code: "ACCEPTED", message: "Noted. Astra uses these programs again in this project." }
+      : {
+          ok,
+          code: "PROGRAMS_CHANGED",
+          message: "Your project's git settings have changed since. Look at them again.",
+        };
+  };
+
   return {
     getPool: () => pool,
     getCodeActRunner: () => codeActRunner,
@@ -880,6 +928,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
     discardWorktree,
     mergeIsolatedWorktree,
     cleanupIsolatedWorktree,
+    acceptProjectPrograms,
     runCodeAct,
     abortAll,
     dispose,

@@ -587,6 +587,9 @@ describe("what a merge of a worker's copy brings in", () => {
     expect(existsSync(join(repo, "new.txt"))).toBe(false);
 
     git(repo, "stash", "-q", "-u");
+    writeFileSync(join(repo, "größe.txt"), "mine\n");
+    expect((await approveAndMerge(mgr, "named")).reason).toContain(": größe.txt. Commit or stash");
+    rmSync(join(repo, "größe.txt"));
     expect((await approveAndMerge(mgr, "named")).merged).toBe(true);
   }, testLimit(30_000));
 
@@ -843,8 +846,8 @@ describe("a copy that changes under a merge or a listing", () => {
       digest = now.diffDigest;
     }
 
-    // Kept beside the copy for this, and gone with it.
-    expect(readdirSync(join(wt.worktreePath, ".."))).toHaveLength(2);
+    // Two are kept beside the copy, the index of the last look and the one it was made with.
+    expect(readdirSync(join(wt.worktreePath, ".."))).toHaveLength(3);
     await mgr.cleanupWorktree("again");
     expect(readdirSync(join(wt.worktreePath, ".."))).toEqual([]);
   }, testLimit(30_000));
@@ -1333,7 +1336,7 @@ describe("a worker's copy and the worker", () => {
       const rig = await makeMissions();
       const { missions, panel, repo } = rig;
       const until = (file: string): string =>
-        `(for i in $(seq 300); do [ -e ${file} ] && break; sleep 0.1; done; echo late > late.txt)`;
+        `(for i in $(seq 900); do [ -e ${file} ] && break; sleep 0.1; done; echo late > late.txt)`;
       const copy = await rig.start("server", `echo now > now.txt; ${until("go")} >/dev/null 2>&1 & touch up`);
       expect((await missions.waitForMission("server"))?.state).toBe("succeeded");
       // One whose leftover works elsewhere, and one that leaves nothing behind.

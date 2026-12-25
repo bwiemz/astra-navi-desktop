@@ -1110,6 +1110,7 @@ describe("Phase v7.2 Track 2 — Live Confined Sub-Workers, CoW bwrap build_fix 
       SUBWORKER_COW_IPC_CHANNELS.discardWorktree,
       SUBWORKER_COW_IPC_CHANNELS.mergeIsolatedWorktree,
       SUBWORKER_COW_IPC_CHANNELS.cleanupIsolatedWorktree,
+      SUBWORKER_COW_IPC_CHANNELS.acceptProjectPrograms,
       SUBWORKER_COW_IPC_CHANNELS.runCodeAct,
     ]) {
       const fn = registeredIpcHandlers.get(mutCh);

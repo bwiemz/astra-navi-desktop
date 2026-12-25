@@ -31,6 +31,7 @@ import { PROJECT_WATCH_LEDGER_SEALED_FILE } from "./projectWatchLedger.ts";
 import { CRASH_HEALTH_SEALED_FILE } from "./crashReport.ts";
 import { ERASURE_RECEIPTS_SEALED_FILE } from "./erasureCascade.ts";
 import { WHITEBOX_PROBES_SEALED_FILE } from "./whiteBoxProbes.ts";
+import { WORKER_COPIES_SEALED_FILE } from "./worktreeNotes.ts";
 import { INTERRUPTION_LOG_SEALED_FILE } from "./interruptionTelemetry.ts";
 import { PORTAL_TOKENS_SEALED_FILE } from "./platform/xdgPortal.ts";
 import { PROCEDURAL_SKILLS_DB_FILE } from "./proceduralSkillStore.ts";
@@ -386,6 +387,8 @@ const KEPT_ACROSS_RESTORE: ReadonlySet<string> = new Set([
   // Machine-local durable job queue & workflow checkpoints (in-flight external action fences and
   // receipts): kept on this computer so restoring a profile never replays local external effects.
   "durable-execution.enc",
+  // What this computer's copies of projects for workers were started from.
+  WORKER_COPIES_SEALED_FILE,
   // Which plain files in this folder are hers (`sealedSince.ts`): this folder's, not the
   // profile's. A restore notes there the plain files an older version's backup brings.
   SEALED_SINCE_FILE,
