@@ -94,7 +94,7 @@ const LOOKS_WHEN: ReadonlyMap<string, RegExp> = new Map([
   ["ip", /^(?:-\S+\s+)*\w+(?:\s+(?:show|list|ls|get)\b[\s\S]*)?$/],
   ["ifconfig", /^\S*$/],
   ["iwconfig", /^\S*$/],
-  ["eslint", /^(?![\s\S]*--fix)/],
+  ["eslint", /^(?![\s\S]*--(?:fix|init))/],
   ["ruff", /^(?:check\b(?![\s\S]*--fix)|format\b[\s\S]*--(?:check|diff))/],
   ["prettier", /^(?![\s\S]*(?:--write|\s-w\b|^-w\b))/],
   ["black", /--(?:check|diff)\b/],

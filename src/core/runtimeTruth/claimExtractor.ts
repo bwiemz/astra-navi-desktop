@@ -689,7 +689,6 @@ function extractDirectClauseCompletionClaims(
     claims.push({
       kind: "file_write",
       targets: onClipboard ? ["clipboard"] : writeFileTargets,
-      ...(onClipboard ? { acceptableKinds: ["other"] } : {}),
       ...(directoryHints.length > 0 ? { directories: directoryHints } : {}),
       ...(writeCounts.length > 0 ? { expectedCounts: writeCounts } : {}),
       ...(writeMin ? { minReceiptCount: writeMin } : {}),

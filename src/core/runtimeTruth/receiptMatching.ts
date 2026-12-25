@@ -1,5 +1,6 @@
 import type { LanguageCode } from "../languages.ts";
-import { backsState, sameThing } from "./deviceStates.ts";
+import { deedsBacked } from "./deedEvidence.ts";
+import { backsState, kindOfState, sameThing, statesSaidToBeMade, thingOf, thingsInCommand } from "./deviceStates.ts";
 import { classifyReceiptEvidence, extractReceiptCounts } from "./receiptEvidence.ts";
 import {
   addRecipientTokens,
@@ -299,8 +300,7 @@ export function receiptMatchesClaimKindOnly(
     kinds.includes(claim.kind) ||
     (claim.acceptableKinds?.some((ak) => kinds.includes(ak)) ?? false) ||
     (claim.kind === "command" && (kinds.includes("test_run") || kinds.includes("build_run"))) ||
-    (claim.kind === "file_write" && claim.allowNoteSaveFallback === true &&
-      (kinds.includes("note_save") || kinds.includes("reminder_create"))) ||
+    (claim.kind === "file_write" && claim.allowNoteSaveFallback === true && kinds.includes("note_save")) ||
     (claim.kind === "note_save" &&
       kinds.includes("file_write") &&
       (claim.targets.length > 0 || receiptHasNoteLikePath(receipt)));
@@ -416,17 +416,51 @@ function worked(receipt: VerifiedToolReceipt): boolean {
 }
 
 /**
- * Her own reminders, agenda and notes are only ever changed by a call that is about them, and tests
- * only pass where tests ran. A build script that says nothing of the kind did not do these.
+ * True when a call that worked stands behind a clause by its own words, which say more than a kind:
+ * `open_app Spotify` for "I opened Spotify", `./deploy.sh` for "I deployed the site".
  */
-const NEVER_BY_THE_WAY: ReadonlySet<ReceiptActionKind> = new Set([
-  "reminder_create",
+export function backedByItsWords(clause: string, receipts: readonly VerifiedToolReceipt[]): boolean {
+  return deedsBacked(clause, receipts.flatMap((receipt) => (worked(receipt) ? (receipt.words ?? []) : [])));
+}
+
+/** Her tools that run or press what they are told to; `mcp…` are those of a connector. */
+const DOES_WHAT_IT_IS_TOLD_RE = /^(?:run_command|remote|operate)$|^mcp/i;
+/** What a setting may be changed by, beside a call that cannot be read. */
+const CHANGES_A_SETTING: ReadonlySet<ReceiptActionKind> = new Set([
+  "other",
+  "system_setting",
+  "service_start",
+  "service_stop",
+  "access_change",
+  "form_submit",
+  "backup_sync",
+  // A connector does not say what the event was that it deleted.
   "reminder_cancel",
-  "calendar_write",
-  "note_save",
-  "note_delete",
-  "test_run",
 ]);
+
+/**
+ * True unless each of the calls is known to have done something else. What can be switched or
+ * cancelled has no list ("strict mode", "the subscription"), so a sentence about it cannot be held
+ * against one: a file she wrote, a script, a click or a connector may well have done it. A look
+ * has not, and nor has a call that is known to have set one of the things in `deviceStates.ts`.
+ */
+export function mayHaveDoneIt(receipts: readonly VerifiedToolReceipt[]): boolean {
+  return receipts.some((receipt) => {
+    if (!worked(receipt) || receipt.looked !== undefined) return false;
+    // A mission is called by what it is for: "the backup".
+    if (receipt.tool === "missions") return true;
+    if ((receipt.meantStates ?? []).length > 0) return false;
+    const kinds = inferReceiptActionKinds(receipt);
+    if (kinds.includes("unknown") || kinds.includes("file_write") || kinds.includes("file_delete")) return true;
+    return DOES_WHAT_IT_IS_TOLD_RE.test(receipt.tool) && kinds.some((kind) => CHANGES_A_SETTING.has(kind));
+  });
+}
+
+/** True when each state that a clause says was brought about ("turned the music off") has a call that did. */
+export function statesAreBacked(clause: string, receipts: readonly VerifiedToolReceipt[]): boolean {
+  const states = statesSaidToBeMade(clause);
+  return states.length > 0 && states.every((state) => stateIsBacked(state, receipts));
+}
 
 /** Kinds that say how a call was made, and nothing of what it was for. */
 const SAYS_NOTHING_OF_ITS_AIM: ReadonlySet<ReceiptActionKind> = new Set([
@@ -436,39 +470,16 @@ const SAYS_NOTHING_OF_ITS_AIM: ReadonlySet<ReceiptActionKind> = new Set([
   "unknown",
 ]);
 
-/** True when a call was made for one of these kinds, as its effects or, unread, its own words say. */
-function aimedAt(receipt: VerifiedToolReceipt, kinds: readonly ReceiptActionKind[]): boolean {
+/** The kinds a call was made for: its effects, the states it was to bring about and, where no kind tells, its words. */
+function aimsOf(receipt: VerifiedToolReceipt): ReceiptActionKind[] {
   const effects = inferReceiptActionKinds(receipt);
-  const aims = effects.includes("unknown") ? [...effects, ...(receipt.namedKinds ?? [])] : effects;
-  return kinds.some((kind) => !SAYS_NOTHING_OF_ITS_AIM.has(kind) && aims.includes(kind));
+  const named = effects.includes("unknown") || effects.includes("other") ? (receipt.namedKinds ?? []) : [];
+  return [...effects, ...(receipt.meantStates ?? []).flatMap((state) => kindOfState(state) ?? []), ...named];
 }
 
-/**
- * True when a call whose effect the check cannot read (a click, a script, a plugin) may be what
- * did one of these kinds of thing. Then nobody can say that it was not done.
- *
- * After a call for exactly this failed or was declined, "cannot tell" is not enough: only a later
- * call that may be a second try at it counts, one that names the kind or the same target. The
- * same holds where a thing is never done by the way.
- */
-export function unreadEffectMayBack(
-  receipts: readonly VerifiedToolReceipt[],
-  kinds: readonly ReceiptActionKind[],
-  targets: readonly string[] = [],
-): boolean {
-  const failedAt = receipts.findLastIndex(
-    (receipt) => receipt.dryRun !== true && !worked(receipt) && aimedAt(receipt, kinds),
-  );
-  const unread = receipts
-    .slice(failedAt + 1)
-    .filter((receipt) => worked(receipt) && inferReceiptActionKinds(receipt).includes("unknown"));
-  if (failedAt < 0 && !kinds.every((kind) => NEVER_BY_THE_WAY.has(kind))) return unread.length > 0;
-  const wanted = targets.map((target) => normalizeTargetToken(target)).filter((target) => target.length > 2);
-  return unread.some(
-    (receipt) =>
-      aimedAt(receipt, kinds) ||
-      wanted.some((target) => (receipt.targets ?? []).some((touched) => touched.includes(target))),
-  );
+function aimedAt(receipt: VerifiedToolReceipt, kinds: readonly ReceiptActionKind[]): boolean {
+  const aims = aimsOf(receipt);
+  return kinds.some((kind) => !SAYS_NOTHING_OF_ITS_AIM.has(kind) && aims.includes(kind));
 }
 
 /** The states a failed call was meant to bring about which none of these later calls was made for. */
@@ -530,39 +541,73 @@ export function onlyLooked(receipt: VerifiedToolReceipt): boolean {
   return kinds.length > 0 && kinds.every((kind) => kind === "read_only" || kind === "file_read" || kind === "command");
 }
 
+/**
+ * `clause` is where the claim was made. A call of the claimed kind backs it, and so does one whose
+ * own words say it.
+ */
 export function matchClaimAgainstReceipts(
   allReceipts: readonly VerifiedToolReceipt[],
   claim: ExtractedCompletionClaim,
+  clause = "",
 ): { matched: boolean; unverifiedClaim?: ExtractedCompletionClaim } {
-  const match = matchKnownEffects(allReceipts, claim);
+  const match = matchKnownEffects(allReceipts.filter((r) => !wasForAnother(r, claim, clause)), claim);
   if (match.matched) return match;
-  // A count is read off the call that did the work, so a wrong one stays wrong.
-  const countRead =
-    (claim.expectedCounts?.length ?? 0) > 0 &&
-    allReceipts.some((r) => receiptMatchesClaimKindOnly(r, claim));
-  return !countRead &&
-    unreadEffectMayBack(allReceipts, [claim.kind, ...(claim.acceptableKinds ?? [])], claim.targets)
-    ? { matched: true }
-    : match;
+  // How many, whom and which is read off the call that did the work, and a setting off the call
+  // that set it, so a wrong one stays wrong.
+  const saysWhich =
+    claim.targets.length > 0 ||
+    (claim.recipients?.length ?? 0) > 0 ||
+    (claim.expectedCounts?.length ?? 0) > 0 ||
+    (claim.minReceiptCount ?? 1) > 1;
+  const known =
+    (saysWhich && allReceipts.some((r) => worked(r) && receiptMatchesClaimKindOnly(r, claim))) ||
+    ((claim.states?.length ?? 0) > 0 && setAnotherWay(claim.states ?? [], allReceipts));
+  return !known && backedByItsWords(clause, allReceipts) ? { matched: true } : match;
+}
+
+/** True when a call set one of these things to something, or was to and failed with nothing after it. */
+function setAnotherWay(states: readonly string[], all: readonly VerifiedToolReceipt[]): boolean {
+  const known = [
+    ...all.flatMap((receipt) => (worked(receipt) ? (receipt.meantStates ?? []) : [])),
+    ...unsettledFailures(all).flatMap((failure) => failure.states),
+  ];
+  return states.some((state) => known.some((meant) => sameThing(meant, state)));
+}
+
+const CALENDAR_TOOL_RE = /calend|^agenda$/i;
+
+/** True for a call of the right kind that was for something else than the clause names. */
+function wasForAnother(receipt: VerifiedToolReceipt, claim: ExtractedCompletionClaim, clause: string): boolean {
+  if (claim.kind === "reminder_cancel") {
+    // Its target says that it is an entry of the calendar.
+    return claim.targets.length > 0 ? receipt.tool === "reminders" : /calend/i.test(receipt.tool);
+  }
+  if (claim.kind === "reminder_create") return /\bsaved\b/i.test(clause) && CALENDAR_TOOL_RE.test(receipt.tool);
+  // It is told by name which file to send, and sends a text or a link otherwise.
+  if (claim.kind !== "message_send" || receipt.tool !== "phone") return false;
+  return extractRawFileTargetsFromText(clause).some((file) => receipt.words?.names.includes(file.toLowerCase()) !== true);
 }
 
 const TAKES_OFF_ONE: ReadonlySet<string> = new Set(["reminders", "agenda"]);
 
 /**
- * True when one of these calls was made for a state, or may have been as it does not say what it
- * sets. Once a call for just that state has failed, only one that says so will do.
+ * True when a call that worked was made for a state, or is of the right kind and names the thing
+ * without saying which way it was set (`playerctl play-pause`). Once a call for just that state
+ * has failed, only one that says so will do.
  */
-function stateIsBacked(
-  state: string,
-  matching: readonly VerifiedToolReceipt[],
-  all: readonly VerifiedToolReceipt[],
-): boolean {
+function stateIsBacked(state: string, all: readonly VerifiedToolReceipt[]): boolean {
   const meantFor = (receipt: VerifiedToolReceipt): boolean =>
     receipt.meantStates?.some((meant) => backsState(meant, state)) === true;
-  return (
-    matching.some(meantFor) ||
-    (matching.some((receipt) => (receipt.meantStates ?? []).length === 0) &&
-      !all.some((receipt) => receipt.dryRun !== true && !worked(receipt) && meantFor(receipt)))
+  const kind = kindOfState(state);
+  return all.some(
+    (receipt) =>
+      worked(receipt) &&
+      (meantFor(receipt) ||
+        ((receipt.meantStates ?? []).length === 0 &&
+          kind !== undefined &&
+          inferReceiptActionKinds(receipt).includes(kind) &&
+          thingsInCommand([receipt.tool, ...(receipt.targets ?? [])].join("\n")).some((thing) => backsState(`${thing} on`, `${thingOf(state)} on`)) &&
+          !all.some((other) => other.dryRun !== true && !worked(other) && meantFor(other)))),
   );
 }
 
@@ -570,13 +615,12 @@ function matchKnownEffects(
   allReceipts: readonly VerifiedToolReceipt[],
   claim: ExtractedCompletionClaim,
 ): { matched: boolean; unverifiedClaim?: ExtractedCompletionClaim } {
+  const unbacked = (claim.states ?? []).filter((state) => !stateIsBacked(state, allReceipts));
+  if (unbacked.length > 0) return { matched: false, unverifiedClaim: { ...claim, states: unbacked } };
   const kindMatched = allReceipts.filter((r) => receiptMatchesClaimKindOnly(r, claim));
   if (kindMatched.length === 0) {
-    return { matched: false, unverifiedClaim: claim };
+    return (claim.states ?? []).length > 0 ? { matched: true } : { matched: false, unverifiedClaim: claim };
   }
-
-  const unbacked = (claim.states ?? []).filter((state) => !stateIsBacked(state, kindMatched, allReceipts));
-  if (unbacked.length > 0) return { matched: false, unverifiedClaim: { ...claim, states: unbacked } };
 
   let matching: VerifiedToolReceipt[];
 

@@ -34,9 +34,7 @@ function joinNaturalList(items: readonly string[]): string {
 
 function primarySummaryKindsForReceipt(receipt: VerifiedToolReceipt): ReceiptActionKind[] {
   const raw = inferReceiptActionKinds(receipt);
-  // Where `other` stands beside a kind, the kind only says what may be claimed of the call.
-  if (raw.includes("other")) return ["other"];
-  const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "unknown");
+  const specific = raw.filter((k) => k !== "command" && k !== "read_only" && k !== "other" && k !== "unknown");
   if (specific.length > 0) return [...new Set(specific)];
   if (raw.includes("command")) return ["command"];
   if (raw.includes("read_only")) return ["read_only"];
@@ -287,6 +285,11 @@ function formatSingleUnverifiedClaimDenial(
   }
   if (language === "zh") {
     return `我无法确认未验证的操作（${label}）已完成。`;
+  }
+
+  // A click or a script ran, and nobody can say that it was not that.
+  if (receipts.some((r) => r.postConditionStatus === "verified" && inferReceiptActionKinds(r).includes("unknown"))) {
+    return `I cannot confirm this yet: ${claim.states?.map(doingOfState).join(" or ") ?? label}.`;
   }
 
   // English deterministic denial statements: every clause is explicitly negated so

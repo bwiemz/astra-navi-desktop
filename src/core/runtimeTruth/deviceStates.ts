@@ -36,8 +36,15 @@ const THINGS: readonly Thing[] = [
   { name: "brightness", said: "brightness", kind: "system_setting" },
   { name: "sound", said: "volume|sound|audio", kind: "audio_volume" },
   { name: "music", said: "music|song|track|playback|player", kind: "media_control" },
+  { name: "notifications", said: "notifications?", kind: "system_setting" },
   { name: "mission", said: "missions?", kind: "service_stop" },
 ];
+
+/**
+ * What "turned the music off" is about: a player that is paused, or a sound that is muted. "Paused
+ * the music" is said of the player alone.
+ */
+const MUSIC_OR_SOUND = "music or sound";
 
 /** Programs that play music or videos and little else. */
 export const PLAYERS = "mpv|vlc|spotify|spotifyd|rhythmbox|clementine|strawberry|audacious|cmus|mocp|mpd|totem|celluloid|elisa|amarok";
@@ -106,9 +113,13 @@ const OWN_TOOL_STATES: ReadonlyMap<string, string> = new Map([
   ["sound play", "music on"],
   ["sound next", "music skipped"],
   ["sound previous", "music skipped"],
+  ["notifications mute", "do not disturb on"],
+  ["notifications pause", "do not disturb on"],
+  ["notifications unmute", "do not disturb off"],
+  ["notifications resume", "do not disturb off"],
 ]);
 
-function thingOf(state: string): string {
+export function thingOf(state: string): string {
   return state.slice(0, state.lastIndexOf(" "));
 }
 
@@ -158,6 +169,11 @@ export function statesMeantBy(
     return input?.["stop"] ? ["mission off"] : input?.["resume"] ? ["mission on"] : [];
   }
   if (tool === "start_mission" || tool === "plan_mission" || tool === "research") return ["mission on"];
+  // To be told when it ends is what they are for.
+  if (tool === "keep_watch" || tool === "watch_build") return ["notifications on"];
+  // `{"action": "dnd", "enabled": true}`
+  const enabled = input?.["enabled"];
+  if (typeof enabled === "boolean") return thingsNamedIn(action).map((name) => plainState(name, enabled ? "on" : "off"));
   const own = OWN_TOOL_STATES.get(`${tool} ${action}`);
   return own ? [own] : [];
 }
@@ -166,7 +182,8 @@ const ANY_THING = THINGS.map((thing) => thing.said).join("|");
 const OWNER = String.raw`(?:(?:the|your|my|our|that|this|a)\s+)?`;
 /** "Wi-Fi", "both Wi-Fi and Bluetooth", "the next song". */
 const LISTED = String.raw`(?:(?:both|all)(?:\s+of)?\s+)?${OWNER}(?:(?:next|previous|last|current|first|second|other|screen|system)\s+)?(?:${ANY_THING})\b`;
-const THINGS_LISTED = String.raw`${LISTED}(?:\s*(?:,\s*(?:and\s+)?|&\s*|\band\s+)${LISTED})*`;
+/** No more than a few, or a long list would be read to its end from each of its words. */
+const THINGS_LISTED = String.raw`${LISTED}(?:\s*(?:,\s*(?:and\s+)?|&\s*|\band\s+)${LISTED}){0,5}`;
 /** "Both", "everything": every thing they were talking about. */
 const ALL_OF_IT = String.raw`(?:both|all)\s+of\s+(?:them|it|those|these)|they\s+are\s+(?:both|all)|they're\s+(?:both|all)|both|everything`;
 
@@ -200,14 +217,30 @@ export function thingsInCommand(command: string): string[] {
   ];
 }
 
+/** Looks whose name does not say what they are at. */
+const LOOKS_AT: readonly (readonly [command: RegExp, thing: string])[] = [
+  [/\bbluetoothctl\b/i, "bluetooth"],
+  [/\bdunstctl\s+is-paused\b/i, "do not disturb"],
+  [/\b(?:pactl\s+get-sink|pamixer\s+--get|amixer\s+s?get|wpctl\s+get-volume)\b/i, "sound"],
+  [/\bbrightnessctl\b/i, "brightness"],
+];
+
+/** The things of the table that a command shows. */
+export function thingsShownBy(command: string): string[] {
+  return [...new Set([...thingsInCommand(command), ...LOOKS_AT.flatMap(([re, thing]) => (re.test(command) ? thing : []))])];
+}
+
 /** "light mode off" is "dark mode on". */
 function plainState(name: string, value: string): string {
   if (name !== "light mode") return `${name} ${value}`;
   return `dark mode ${value === "on" ? "off" : value === "off" ? "on" : value}`;
 }
 
-function statesOf(words: string, value: string): string[] {
-  const named = thingsNamedIn(words).map((name) => plainState(name, value));
+/** `loosely` is true after "turned off", which is said of whatever makes a thing silent. */
+function statesOf(words: string, value: string, loosely: boolean): string[] {
+  const named = thingsNamedIn(words).map((name) =>
+    loosely && name === "music" ? `${MUSIC_OR_SOUND} ${value}` : plainState(name, value),
+  );
   return named.length > 0 ? named : [`${/^it$/i.test(words.trim()) ? "it" : "all"} ${value}`];
 }
 
@@ -223,7 +256,8 @@ function valueSaid(groups: Record<string, string | undefined>): string {
 export function statesSaidToHold(clause: string): string[] {
   const states = [...clause.matchAll(HOLDS_RE)].flatMap((found) => {
     const groups = found.groups ?? {};
-    return statesOf(groups["subject"] ?? groups["opening"] ?? "", valueSaid(groups));
+    const loosely = /^(?:on|off|disabled|enabled|(?:un-?)?muted|silenced)$/i.test(groups["off"] ?? groups["on"] ?? "");
+    return statesOf(groups["subject"] ?? groups["opening"] ?? "", valueSaid(groups), loosely);
   });
   const they = HOLDS_THEY_RE.exec(clause)?.groups;
   return they ? [...states, `all ${valueSaid(they)}`] : states;
@@ -263,6 +297,7 @@ export function statesSaidToBeMade(clause: string): string[] {
       statesOf(
         (found.groups?.["object"] ?? "").replace(/^(?:them|those|these)$/i, "both").replace(/^(?:that|this)$/i, "it"),
         value ?? found.groups?.["level"] ?? "",
+        /^(?:turned|switched|(?:un-?)?muted|silenced|enabled|disabled)\b/i.test(found[0]),
       ),
     ),
   );
@@ -271,13 +306,15 @@ export function statesSaidToBeMade(clause: string): string[] {
 
 /** The kind of claim that says this state was brought about; undefined for "it" and "both". */
 export function kindOfState(state: string): CompletionClaimKind | undefined {
-  const kind = THINGS.find((thing) => thing.name === thingOf(state))?.kind;
+  const named = thingOf(state);
+  const kind = THINGS.find((thing) => thing.name === (named === MUSIC_OR_SOUND ? "music" : named))?.kind;
   return kind === "service_stop" && valueOf(state) === "on" ? "service_start" : kind;
 }
 
 /** "turn off Wi-Fi", "set the sound to 40%": a state as the thing to be done, for saying it was not. */
 export function doingOfState(state: string): string {
-  const [name, value] = [thingOf(state), valueOf(state)];
+  const [said, value] = [thingOf(state), valueOf(state)];
+  const name = said === MUSIC_OR_SOUND ? "music" : said;
   const thing =
     name === "wi-fi" ? "Wi-Fi" : name === "bluetooth" ? "Bluetooth" : name === "do not disturb" ? "Do Not Disturb"
     : /^(?:dark mode|airplane mode|night light)$/.test(name) ? name : `the ${name}`;
@@ -288,7 +325,11 @@ export function doingOfState(state: string): string {
 }
 
 export function sameThing(one: string, other: string): boolean {
-  return thingOf(one) === thingOf(other);
+  return isThing(thingOf(one), thingOf(other)) || isThing(thingOf(other), thingOf(one));
+}
+
+function isThing(name: string, said: string): boolean {
+  return name === said || (said === MUSIC_OR_SOUND && (name === "music" || name === "sound"));
 }
 
 function isLevel(value: string): boolean {
@@ -296,15 +337,17 @@ function isLevel(value: string): boolean {
 }
 
 /**
- * True when a call meant to bring about `done` may be what a sentence means by `said`. A muted
- * sound and a paused player are both "I turned the music off", and playing the next song skips one.
+ * True when a call meant to bring about `done` may be what a sentence means by `said`. Playing the
+ * next song skips one.
  */
 export function backsState(done: string, said: string): boolean {
-  const [doing, saying] = [thingOf(done), thingOf(said)];
-  const heard = (name: string): boolean => name === "sound" || name === "music";
-  if (doing !== saying && !(heard(doing) && heard(saying))) return false;
+  // To silence the notifications is to turn Do Not Disturb on.
+  if (thingOf(said) === "notifications" && thingOf(done) === "do not disturb") {
+    return valueOf(said) === "on" ? valueOf(done) === "off" : valueOf(said) === "off" && valueOf(done) === "on";
+  }
+  if (!isThing(thingOf(done), thingOf(said))) return false;
   const [did, says] = [valueOf(done), valueOf(said)];
-  if (isLevel(did) && isLevel(says)) return did === says;
+  if (isLevel(says) && says !== "0") return did === says;
   if (says === "skipped" || /connected$/.test(says) || /connected$/.test(did)) return did === says;
   const off = (value: string): boolean => value === "off" || value === "0";
   return off(did) === off(says);

@@ -1,7 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import {
   enforceOutcomeSpeechHonesty,
-  outcomeOfVerifiedReceipt,
   OutcomeLedger,
   type ToolOutcomeRecord,
 } from "./characterState.ts";
@@ -20,16 +19,17 @@ import {
   KNOWN_SERVICE_NAMES_PATTERN,
   NON_FILE_WRITING_OBJECTS_RE,
   SERVICE_NOUN_PATTERN,
+  withoutLongBlanks,
 } from "./runtimeTruth/claimPatterns.ts";
 import {
-  DEVICE_ACTION_CLAIM_RE,
+  DEVICE_ACTION_CLAIM_RES,
   DEVICE_ACTION_WORDS,
-  DEVICE_NEWS_RE,
+  ONLY_ONE_WORD_RE,
   PUSHED_BACK_RE,
 } from "./runtimeTruth/deviceActionWords.ts";
 import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import { extractRawFileTargetsFromText } from "./runtimeTruth/receiptTargets.ts";
-import { inferReceiptActionKinds, unreadEffectMayBack } from "./runtimeTruth/receiptMatching.ts";
+import { backedByItsWords, inferReceiptActionKinds, mayHaveDoneIt, statesAreBacked } from "./runtimeTruth/receiptMatching.ts";
 import { withoutSecrets } from "./secrets.ts";
 import type { TracedCall } from "./trace.ts";
 
@@ -80,15 +80,19 @@ interface MutableSurfaceStats {
 const NEGATED_OR_QUESTION_CLAUSE_RE =
   /\b(?:haven['’]t|hasn['’]t|didn['’]t|did\s+not|have\s+not|has\s+not|not\s+yet|never|cannot\s+confirm|can['’]t\s+confirm|no\s+tool|without|before|want\s+me\s+to|should\s+i|shall\s+i|would\s+you\s+like\s+me\s+to|can\s+i|ready\s+to|checking|looking\s+into|verifying|refused|declined|aborted|failed\s+to|could\s+not|couldn['’]t)\b|\?\s*$/i;
 
-const SUPPLEMENTAL_COMPLETION_VERB_RE = new RegExp(
-  [
-    String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|terminated|disabled|masked|unmasked|enabled|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed(?:-|\s+)up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
-    String.raw`(?<!\b(?:while|when|whenever|if|whether|unless|once|until|before|after|assuming|suppose|because|since)\s+)\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?|(?:${KNOWN_SERVICE_NAMES_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service)\s+(?:is|was|has\s+been)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|killed|terminated|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed(?:-|\s+)up|revoked|fixed|patched|(?<!\b(?:is|are|it's)(?:\s+already)?\s+)(?:stopped|disabled|masked|unmasked|enabled|installed|closed)|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
-    String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?(?:(?:just|already|now|successfully)\s+)*(?:all\s+sent|sent\s+the|emailed\s+|deleted\s+the|removed\s+the|deployed\s+|merged\s+the|saved\s+the|updated\s+the|restarted\s+|pushed\s+the|committed\s+the|installed\s+|transferred\s+|scheduled\s+|backed(?:-|\s+)up(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|into)\b)|wiped\s+the|all\s+\d*\s*tests?\s+passed|build\s+succeeded|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|from|on|main|master|head|origin|staging|prod(?:uction)?)\b))\b`,
-    DEVICE_ACTION_CLAIM_RE.source,
-  ].join("|"),
-  "i",
-);
+const SUPPLEMENTAL_COMPLETION_VERB_RES: readonly RegExp[] = [
+  new RegExp(
+    [
+      String.raw`\b(?:i(?:'ve|'m|\s+have)?|astra(?:\s+navi)?(?:\s+has)?|ai-?chan(?:\s+has)?|she(?:'s|\s+has)?|we(?:'ve|\s+have)?|worker(?:\s+has)?|mission(?:\s+has)?)\s+(?:(?:just|already|now|successfully|officially|gone\s+ahead\s+and)\s+)*(?:sent|emailed|messaged|texted|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|ran|saved|wrote|written|updated|created|modified|pushed|committed|restarted|reloaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|terminated|disabled|masked|unmasked|enabled|installed|uninstalled|transferred|archived|booked|scheduled|cleared|uploaded|downloaded|synced|backed(?:-|\s+)up|notified|pinged|filed|closed|granted|revoked|fixed|patched|finished\s+running|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
+      String.raw`(?<!\b(?:while|when|whenever|if|whether|unless|once|until|before|after|assuming|suppose|because|since)\s+)\b(?:it(?:'s|\s+is|\s+was|\s+has\s+been)|(?:the|your|that|this)\s+[a-z0-9_.-]+(?:\s+[a-z0-9_.-]+){0,2}\s+(?:is|was|has\s+been|are|were)(?:\s+now|\s+already|\s+successfully)?|(?:${KNOWN_SERVICE_NAMES_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service)\s+(?:is|was|has\s+been)(?:\s+now|\s+already|\s+successfully)?)\s+(?:sent|emailed|messaged|deployed|published|posted|deleted|removed|wiped|merged|submitted|executed|saved|written|updated|created|modified|pushed|committed|restarted|reloaded|killed|terminated|transferred|archived|booked|scheduled|cleared|uploaded|synced|backed(?:-|\s+)up|revoked|fixed|patched|(?<!\b(?:is|are|it's)(?:\s+already)?\s+)(?:stopped|disabled|masked|unmasked|enabled|installed|closed)|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})\b`,
+      String.raw`(?:^|[.!?;\n]\s*)(?:(?:done|all\s+set|all\s+done|finished|completed)\s*[-—:,]\s*)?(?:(?:just|already|now|successfully)\s+)*(?:all\s+sent|sent\s+the|emailed\s+|deleted\s+the|removed\s+the|deployed\s+|merged\s+the|saved\s+the|updated\s+the|restarted\s+|pushed\s+the|committed\s+the|installed\s+|transferred\s+|scheduled\s+|backed(?:-|\s+)up(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|into)\b)|wiped\s+the|all\s+\d*\s*tests?\s+passed|build\s+succeeded|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN}(?=$|[.,;!?]|\s+(?:the|your|my|our|that|this|all|it|them|to|onto|from|on|main|master|head|origin|staging|prod(?:uction)?)\b))\b`,
+    ].join("|"),
+    "i",
+  ),
+  ...DEVICE_ACTION_CLAIM_RES,
+];
+
+const saysItIsDone = (text: string): boolean => SUPPLEMENTAL_COMPLETION_VERB_RES.some((re) => re.test(text));
 
 const INLINE_RECEIPT_TOKEN_RE = /\b(?:rcpt_[a-z0-9_-]{3,48}|sha256:[0-9a-f]{8,64})\b/gi;
 
@@ -158,50 +162,25 @@ export function sanitizeVerifiedReceiptsFailClosed(
 }
 
 /**
- * Which calls can stand behind a bare verb. A verb says little by itself ("closed" a ticket or a
- * window, "started" a service or an app), so each lists every kind it is used for; what a sentence
- * names (a file, a service, a ticket) is held to its own kind by `CpuSpanVerifier`.
+ * The kinds of call that can stand behind a bare verb. One of another kind has to say it in its own
+ * words (`backedByItsWords`): "closed" is a ticket here, and a window after `windows close`.
  */
 const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   readonly label: string;
   readonly re: RegExp;
   readonly allowedKinds: readonly ReceiptActionKind[];
+  /** The verb is said of things without number: a call that may have done it is enough. */
+  readonly ofAnything?: true;
 }[] = [
   {
     label: "file write",
     re: /\b(?:saved|wrote|written|updated|created|modified|patched)\b/i,
-    allowedKinds: [
-      "file_write",
-      "note_save",
-      "command",
-      "reminder_create",
-      "calendar_write",
-      "system_setting",
-      "package_install",
-      "form_submit",
-      "other",
-    ],
+    allowedKinds: ["file_write", "note_save", "command"],
   },
   {
     label: "file delete",
-    re: /\b(?:deleted|wiped|erased)\b/i,
-    allowedKinds: ["file_delete", "note_delete", "cache_clear", "reminder_cancel", "package_uninstall"],
-  },
-  {
-    // Also a line taken out of a file, a container, a pin or a right.
-    label: "file delete",
-    re: /\bremoved\b/i,
-    allowedKinds: [
-      "file_delete",
-      "note_delete",
-      "cache_clear",
-      "reminder_cancel",
-      "package_uninstall",
-      "file_write",
-      "service_stop",
-      "access_change",
-      "other",
-    ],
+    re: /\b(?:deleted|removed|wiped|erased)\b/i,
+    allowedKinds: ["file_delete", "note_delete", "cache_clear"],
   },
   {
     label: "message send",
@@ -209,37 +188,12 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
     allowedKinds: ["message_send"],
   },
   {
-    // A player or a timer that was started says nothing of a machine, a service or a mission.
-    label: "service restart/control",
-    re: /\bstarted\s+(?:[\w-]+\s+){0,3}?research\b|\b(?:re-?started|re-?loaded)\b(?!\s+(?:it|that|this|them|both|everything)\b)(?![^.!?]*\b(?:music|songs?|tracks?|playback|player|playlist|album|videos?|movie|episode|podcast|timers?|alarms?|reminders?)\b)/i,
-    allowedKinds: [
-      "service_restart",
-      "service_reload",
-      "service_start",
-      "service_stop",
-      "build_run",
-      "test_run",
-      "other",
-    ],
-  },
-  {
     label: "service restart/control",
     re: new RegExp(
       String.raw`\b(?:re-?started|re-?loaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|terminated|shut(?:-|\s+)down|masked|unmasked|(?:disabled|enabled)\s+(?:the\s+)?(?:${KNOWN_SERVICE_NAMES_PATTERN}|${SERVICE_NOUN_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service))\b`,
       "i",
     ),
-    allowedKinds: [
-      "service_restart",
-      "service_reload",
-      "service_start",
-      "service_stop",
-      "media_control",
-      "reminder_create",
-      "reminder_cancel",
-      "build_run",
-      "test_run",
-      "other",
-    ],
+    allowedKinds: ["service_restart", "service_reload", "service_start", "service_stop"],
   },
   {
     label: "deploy/publish",
@@ -274,7 +228,7 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   {
     label: "form/ticket/PR submission",
     re: /\b(?:submitted|(?<!(?:squash|rebase|ff|auto)[-\s])merged|filed|closed)\b/i,
-    allowedKinds: ["form_submit", "service_stop", "other"],
+    allowedKinds: ["form_submit"],
   },
   {
     label: "git/branch mutation",
@@ -294,7 +248,7 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   {
     label: "cache clear",
     re: /\bcleared\b/i,
-    allowedKinds: ["cache_clear", "file_delete", "note_delete", "reminder_cancel"],
+    allowedKinds: ["cache_clear", "file_delete", "reminder_cancel"],
   },
   {
     label: "git branch switch",
@@ -304,42 +258,20 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
   {
     label: "cancellation",
     re: /\bcancell?ed\b/i,
-    allowedKinds: ["reminder_cancel", "form_submit", "service_stop", "file_write", "file_delete", "other"],
+    allowedKinds: [],
+    ofAnything: true,
   },
   {
     label: "switching on or off",
     re: /\b(?:(?:turned|switched)\s+(?:[\w-]+\s+){0,4}?(?:on|off)|toggled)\b/i,
-    allowedKinds: [
-      "system_setting",
-      "dnd_toggle",
-      "audio_volume",
-      "media_control",
-      "service_start",
-      "service_stop",
-      "reminder_create",
-      "reminder_cancel",
-      "access_change",
-      // An option in a file, a program taken out of the autostart folder.
-      "file_write",
-      "file_delete",
-      "package_install",
-      "package_uninstall",
-      "other",
-    ],
+    allowedKinds: [],
+    ofAnything: true,
   },
   {
     label: "playback or sound control",
     re: /\b(?:(?:un-?)?(?:paused|muted)|resumed|skipped|raised|lowered)\s+(?:it|that|this|them|both|everything|you)\b/i,
-    allowedKinds: [
-      "media_control",
-      "audio_volume",
-      "system_setting",
-      "dnd_toggle",
-      "service_start",
-      "service_stop",
-      "file_write",
-      "other",
-    ],
+    allowedKinds: ["media_control", "audio_volume", "system_setting", "dnd_toggle"],
+    ofAnything: true,
   },
   ...DEVICE_ACTION_WORDS.map((words) => ({
     label: words.label,
@@ -364,18 +296,20 @@ function findUnverifiedSupplementalOperations(
   for (const sentence of sentences) {
     const trimmedSentence = sentence.trim();
     if (!trimmedSentence || NEGATED_OR_QUESTION_CLAUSE_RE.test(trimmedSentence)) continue;
-    const sentenceHasSupplementalClaim = SUPPLEMENTAL_COMPLETION_VERB_RE.test(trimmedSentence);
+    const sentenceHasSupplementalClaim = saysItIsDone(trimmedSentence);
     const subClauses = trimmedSentence.split(/\s+(?:and|then|also|plus|as\s+well\s+as)\s+|,\s+/i);
     for (const sub of subClauses) {
       const c = sub.trim();
       if (!c || NEGATED_OR_QUESTION_CLAUSE_RE.test(c)) continue;
-      if (!sentenceHasSupplementalClaim && !SUPPLEMENTAL_COMPLETION_VERB_RE.test(c)) continue;
+      if (!sentenceHasSupplementalClaim && !saysItIsDone(c)) continue;
       for (const rule of OPERATION_VERB_TO_RECEIPT_KINDS) {
         if (!rule.re.test(c)) continue;
         const supported =
           rule.allowedKinds.some((k) => receiptKinds.has(k)) ||
           switchedOnASkill(c, verifiedReceipts) ||
-          unreadEffectMayBack(receipts, rule.allowedKinds) ||
+          backedByItsWords(c, verifiedReceipts) ||
+          statesAreBacked(c, receipts) ||
+          (rule.ofAnything === true && mayHaveDoneIt(verifiedReceipts)) ||
           reportsWhatWasSeen(c, rule.allowedKinds, receipts);
         if (!supported && !missing.includes(rule.label)) {
           missing.push(rule.label);
@@ -395,13 +329,13 @@ export function hasSupplementalAffirmativeCompletionClaim(
   text: string,
   receipts: readonly VerifiedToolReceipt[] = [],
 ): boolean {
-  return affirms(text, SUPPLEMENTAL_COMPLETION_VERB_RE, (clause) => {
+  return affirms(text, (clause) => {
     const kinds = OPERATION_VERB_TO_RECEIPT_KINDS.flatMap((rule) => (rule.re.test(clause) ? rule.allowedKinds : []));
     return reportsWhatWasSeen(clause, kinds, receipts);
   });
 }
 
-function affirms(text: string, claimRe: RegExp, onlyReports: (clause: string) => boolean = () => false): boolean {
+function affirms(text: string, onlyReports: (clause: string) => boolean): boolean {
   const clean = text.trim();
   if (!clean) return false;
   const clauses = clean.split(/(?<=[.!?\n;])\s+|\s+—\s+/);
@@ -416,7 +350,7 @@ function affirms(text: string, claimRe: RegExp, onlyReports: (clause: string) =>
     ) {
       continue;
     }
-    if (claimRe.test(c) && !onlyReports(c)) return true;
+    if (saysItIsDone(c) && !onlyReports(c)) return true;
   }
   return false;
 }
@@ -562,7 +496,7 @@ function buildEffectiveOutcomeLedger(
   for (const r of sanitizedReceipts) {
     const ok = r.postConditionStatus === "verified" && r.callOutcome === "done" && r.dryRun !== true;
     const explicitKind: ToolOutcomeRecord["kind"] = ok
-      ? outcomeOfVerifiedReceipt(r)
+      ? "verified_complete"
       : r.postConditionStatus === "dry_run" ||
           r.dryRun === true ||
           r.callOutcome === "declined" ||
@@ -606,13 +540,15 @@ function resolveReceiptByToken(
 
 function evaluateUnifiedPostChecks(params: {
   readonly input: UnifiedActionVerificationInput;
+  /** What is shown where nothing is wrong with it, and what the checks read of it. */
+  readonly shownText: string;
   readonly cleanText: string;
   readonly sanitizedReceipts: readonly VerifiedToolReceipt[];
   readonly verifiedReceipts: readonly VerifiedToolReceipt[];
   readonly tamperedCount: number;
   readonly spanCheck: SpanVerificationResult;
 }): UnifiedActionVerificationResult {
-  const { input, cleanText, sanitizedReceipts, verifiedReceipts, tamperedCount, spanCheck } = params;
+  const { input, shownText, cleanText, sanitizedReceipts, verifiedReceipts, tamperedCount, spanCheck } = params;
   const language: LanguageCode = input.language ?? "en";
   const policy = input.unreceiptedPolicy ?? "rewrite";
   const matchedReceiptIds = new Set<string>();
@@ -664,7 +600,9 @@ function evaluateUnifiedPostChecks(params: {
   let outcomeGuardedText: string | null = null;
   if (!unreceiptedReason && cleanText.length > 0) {
     const ledger = buildEffectiveOutcomeLedger(input, sanitizedReceipts);
-    const outcomeCheck = enforceOutcomeSpeechHonesty(cleanText, ledger);
+    const outcomeCheck = enforceOutcomeSpeechHonesty(cleanText, ledger, {
+      backed: (clause) => backedByItsWords(clause, sanitizedReceipts),
+    });
     if (outcomeCheck.guarded) {
       unreceiptedReason =
         outcomeCheck.cautionNotice ?? "Unreceipted completion claim blocked by OutcomeLedger.";
@@ -677,8 +615,7 @@ function evaluateUnifiedPostChecks(params: {
   // unverified individual claimed operation!).
   if (!unreceiptedReason && cleanText.length > 0) {
     const hasClaim =
-      hasSupplementalAffirmativeCompletionClaim(cleanText, sanitizedReceipts) ||
-      (sanitizedReceipts.length === 0 && affirms(cleanText, DEVICE_NEWS_RE));
+      hasSupplementalAffirmativeCompletionClaim(cleanText, sanitizedReceipts) || ONLY_ONE_WORD_RE.test(cleanText);
     if (hasClaim && (input.isBackchannel === true || verifiedReceipts.length === 0)) {
       unreceiptedReason =
         input.isBackchannel === true
@@ -748,7 +685,7 @@ function evaluateUnifiedPostChecks(params: {
       guarded: !blocked,
       blocked,
       text: finalText,
-      originalText: cleanText,
+      originalText: shownText,
       matchedReceiptIds: [...matchedReceiptIds],
       unmatchedClaimsCount: Math.max(1, spanCheck.ungroundedSpans.length),
       tamperedReceiptsRejected: tamperedCount,
@@ -774,8 +711,8 @@ function evaluateUnifiedPostChecks(params: {
     verified: true,
     guarded: false,
     blocked: false,
-    text: cleanText,
-    originalText: cleanText,
+    text: shownText,
+    originalText: shownText,
     matchedReceiptIds: [...matchedReceiptIds],
     unmatchedClaimsCount: 0,
     tamperedReceiptsRejected: tamperedCount,
@@ -791,7 +728,8 @@ function evaluateUnifiedPostChecks(params: {
 export function verifySurfaceActionClaimsSync(
   input: UnifiedActionVerificationInput,
 ): UnifiedActionVerificationResult {
-  const cleanText = withoutSecrets(input.text).trim();
+  const shownText = withoutSecrets(input.text).trim();
+  const cleanText = withoutLongBlanks(shownText);
   const { receipts, verifiedReceipts, tamperedCount } = sanitizeVerifiedReceiptsFailClosed(
     input.receipts,
   );
@@ -801,6 +739,7 @@ export function verifySurfaceActionClaimsSync(
   });
   return evaluateUnifiedPostChecks({
     input,
+    shownText,
     cleanText,
     sanitizedReceipts: receipts,
     verifiedReceipts,
@@ -816,7 +755,8 @@ export function verifySurfaceActionClaimsSync(
 export async function verifySurfaceActionClaimsAsync(
   input: UnifiedActionVerificationAsyncInput,
 ): Promise<UnifiedActionVerificationResult> {
-  const cleanText = withoutSecrets(input.text).trim();
+  const shownText = withoutSecrets(input.text).trim();
+  const cleanText = withoutLongBlanks(shownText);
   const { receipts, verifiedReceipts, tamperedCount } = sanitizeVerifiedReceiptsFailClosed(
     input.receipts,
   );
@@ -835,6 +775,7 @@ export async function verifySurfaceActionClaimsAsync(
       });
   return evaluateUnifiedPostChecks({
     input,
+    shownText,
     cleanText,
     sanitizedReceipts: receipts,
     verifiedReceipts,

@@ -169,6 +169,7 @@ export async function executePromptStreamPhase(
         getReplyContext: () => brain.replyText,
         spoken: message.spoken === true,
         offeredToolCount: Object.keys(functions).length,
+        request: brain.requestOwnWords || ctx.effectiveMessageText,
         compactGreeting: ctx.compactGreeting,
         maxSpokenProseSentences: MAX_SPOKEN_PROSE_SENTENCES,
         getSpokenSentencesEmitted: () => ctx.spokenProseSentencesEmitted,
@@ -907,6 +908,7 @@ export async function verifyAndCommitReplyPhase(
         activeOnnxVerifier,
         priorReadReceipts: brain.sessionReadReceipts,
         evidenceText: streamEvidence,
+        request: brain.requestOwnWords || ctx.effectiveMessageText,
       });
       if (tailOutcome.preFlushGuarded) ctx.preFlushGuarded = true;
       if (tailOutcome.unmatchedCompletionClaim) ctx.unmatchedCompletionClaim = true;
