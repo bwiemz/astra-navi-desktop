@@ -30,6 +30,8 @@ export type ShellTree =
     }
   | { kind: "pipeline"; stages: ShellTree[] }
   | { kind: "and" | "or"; left: ShellTree; right: ShellTree }
+  /** `! body`: it succeeds when the body fails. */
+  | { kind: "not"; body: ShellTree }
   | { kind: "list"; items: { tree: ShellTree; background: boolean }[] }
   /** `( ... )`: what it changes ends with it. */
   | { kind: "subshell"; body: ShellTree }
@@ -42,7 +44,9 @@ export type ShellTree =
       condition: ShellTree | null;
       body: ShellTree;
     }
-  | { kind: "case"; branches: ShellTree[] };
+  | { kind: "case"; branches: ShellTree[] }
+  /** `name() { ... }`: runs nothing yet. */
+  | { kind: "function"; name: string; body: ShellTree };
 
 type CommandNode = Extract<ShellTree, { kind: "command" }>;
 
@@ -132,6 +136,12 @@ class TreeReader {
 
   private pipeline(): ShellTree | null {
     const stages: ShellTree[] = [];
+    // Both are about the whole pipeline, whatever their order.
+    let negated = false;
+    for (;;) {
+      if (this.take("!")) negated = !negated;
+      else if (!this.time()) break;
+    }
     for (;;) {
       const stage = this.command();
       if (stage) stages.push(stage);
@@ -140,7 +150,14 @@ class TreeReader {
       this.at += 1;
       this.skipNewlines();
     }
-    return stages.length > 1 ? { kind: "pipeline", stages } : (stages[0] ?? null);
+    const tree = stages.length > 1 ? ({ kind: "pipeline", stages } as const) : stages[0];
+    return tree && negated ? { kind: "not", body: tree } : (tree ?? null);
+  }
+
+  private time(): boolean {
+    if (!this.take("time")) return false;
+    this.take("-p");
+    return true;
   }
 
   private command(): ShellTree | null {
@@ -152,7 +169,9 @@ class TreeReader {
   }
 
   private anyCommand(): ShellTree | null {
-    while (this.take("!") || this.take("time")) if (this.plainWord() === "-p") this.at += 1;
+    while (this.take("!") || this.time()) {
+      // Behind a `|` neither changes what runs.
+    }
     if (this.op() === "(") {
       this.at += 1;
       const body = this.list(new Set([")"]));
@@ -176,9 +195,10 @@ class TreeReader {
         return this.ifBody();
       case "while":
       case "until": {
-        this.at += 1;
+        const isUntil = this.take("until");
+        if (!isUntil) this.at += 1;
         const condition = this.list(new Set(["do"]));
-        return this.loopBody(null, [], condition);
+        return this.loopBody(null, [], isUntil ? { kind: "not", body: condition } : condition);
       }
       case "for":
       case "select":
@@ -187,14 +207,21 @@ class TreeReader {
         return this.caseBody();
       case "function": {
         this.at += 1;
-        if (this.tokens[this.at]?.kind === "word") this.at += 1;
+        const token = this.tokens[this.at];
+        if (token?.kind !== "word") return this.command();
+        this.at += 1;
         if (this.op() === "(" && this.op(1) === ")") this.at += 2;
-        this.skipNewlines();
-        return this.command();
+        return this.definition(token.word.text);
       }
       default:
         return null;
     }
+  }
+
+  private definition(name: string): ShellTree | null {
+    this.skipNewlines();
+    const body = this.command();
+    return body && { kind: "function", name, body };
   }
 
   private ifBody(): ShellTree {
@@ -297,16 +324,16 @@ class TreeReader {
         command.assignments.push(token.word);
       } else command.words.push(token.word);
     }
-    // `name ( )` defines a function: its body is read where it stands.
+    const [name] = command.words;
     if (
+      name &&
       command.words.length === 1 &&
       this.op() === "(" &&
       this.op(1) === ")" &&
       this.depth < MAX_DEPTH
     ) {
       this.at += 2;
-      this.skipNewlines();
-      return this.command();
+      return this.definition(name.text);
     }
     const empty =
       command.words.length + command.assignments.length + command.redirects.length === 0;

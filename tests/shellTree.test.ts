@@ -7,6 +7,10 @@ function short(tree: ShellTree): string {
   switch (tree.kind) {
     case "command":
       return [...tree.assignments, ...tree.words].map((word) => word.text).join(" ");
+    case "not":
+      return `not ${short(tree.body)}`;
+    case "function":
+      return `${tree.name}() ${short(tree.body)}`;
     case "pipeline":
       return tree.stages.map(short).join(" | ");
     case "and":
@@ -45,6 +49,14 @@ describe("how the commands of a line hang together", () => {
     ["a\nb\n", "(a; b)"],
     ["a &&\nb", "{a && b}"],
     ["X=1 a", "X=1 a"],
+    ["! a && b", "{not a && b}"],
+    ["! a | b; c", "(not a | b; c)"],
+    ["! ! a", "a"],
+    ["time -p ! a", "not a"],
+    ["! time a", "not a"],
+    ["until a; do b; done", "loop not a do b"],
+    ["f() { a; b; }; f", "(f() (a; b); f)"],
+    ["function f { a; }\nf", "(f() a; f)"],
     // The shell's own words are only that where a command would stand, and unquoted.
     ["echo if then fi", "echo if then fi"],
     ["echo done; 'if' x", "(echo done; if x)"],

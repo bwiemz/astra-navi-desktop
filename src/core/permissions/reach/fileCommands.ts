@@ -31,8 +31,9 @@ const GREP_FLAGS: FlagSpec = {
   short: "efmABCdD",
   long: flagNames(
     `regexp file max-count after-context before-context context include exclude exclude-dir
-     exclude-from label directories devices binary-files`,
+     exclude-from label directories devices binary-files group-separator`,
   ),
+  complete: new Set(["binary"]),
 };
 const RIPGREP_FLAGS: FlagSpec = {
   short: "ABCEefgjmMrtTd",
@@ -75,7 +76,11 @@ const LS_FLAGS: FlagSpec = {
   short: "IwT",
   long: flagNames("ignore width tabsize hide block-size"),
 };
-const COPY_FLAGS: FlagSpec = { short: "tS", long: flagNames("target-directory suffix") };
+const COPY_FLAGS: FlagSpec = {
+  short: "tS",
+  long: flagNames("target-directory suffix"),
+  complete: new Set(),
+};
 const SCP_FLAGS: FlagSpec = { short: "cFiJloPSXD" };
 const RSYNC_FLAGS: FlagSpec = {
   short: "efBTM",
@@ -94,6 +99,7 @@ const TAR_FLAGS: FlagSpec = {
      transform xform owner group mode mtime blocking-factor strip-components listed-incremental
      newer level suffix label starting-file tape-length info-script`,
   ),
+  complete: new Set(),
 };
 const ZIP_FLAGS: FlagSpec = { short: "btnP" };
 
