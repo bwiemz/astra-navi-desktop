@@ -1,9 +1,10 @@
 import type { Stats } from "node:fs";
-import { lstat, opendir, statfs } from "node:fs/promises";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { opendir } from "node:fs/promises";
+import nodePath from "node:path";
 import { withLinkMemo } from "../pathIdentity.ts";
-import { canonical } from "../riskRules.ts";
+import { WINDOWS_DEVICE_NAME } from "../shellSnapshotTargets/cmdParsing.ts";
 import { matchesPattern, type Deed, type Pick } from "./commandReading.ts";
+import { diskOf, NODE_DISK_HOST, NOT_KNOWN, type Disk, type DiskHost } from "./ownDisk.ts";
 
 /**
  * A short look at the disk as a question is put: where the paths of a command really lead, how
@@ -22,6 +23,8 @@ export interface Whereabouts {
   place: string;
   /** Whether a link leads there from the path in the command. */
   linked: boolean;
+  /** For what is itself put there or taken away, the disk of the folder it is in. */
+  disk: Disk;
 }
 
 export type SeenPick =
@@ -42,13 +45,13 @@ export type SeenPick =
 
 export interface DiskLook {
   picks: ReadonlyMap<Pick, SeenPick>;
-  /** Every place is certainly on a disk of this PC. */
-  onOwnDisks: boolean;
   /** The system's own names for the user's folder and for hers. */
   home: string;
   workspace: string | null;
   /** Where the programs of the line are found, behind every link; null when not looked up. */
   programPlaces: readonly string[] | null;
+  /** The machine that was looked at. */
+  host: DiskHost;
 }
 
 export interface LookLimits {
@@ -70,71 +73,87 @@ export interface LookAround {
   /** Looked for when given. */
   programs?: Programs;
   limits?: LookLimits | undefined;
+  /** This machine when left out. */
+  host?: DiskHost | undefined;
 }
 
 /** Whether `path` is `folder` or lies in it. */
-export function isWithin(folder: string, path: string): boolean {
+export function isWithin(
+  folder: string,
+  path: string,
+  { relative, isAbsolute }: globalThis.Pick<typeof nodePath, "relative" | "isAbsolute"> = nodePath,
+): boolean {
   const steps = relative(folder, path);
   return steps !== ".." && !/^\.\.[\\/]/.test(steps) && !isAbsolute(steps);
 }
 
-/** Whether two names are the same place to a system that may ignore case and accents' form. */
-function sameName(a: string, b: string): boolean {
-  const plain = (name: string): string =>
-    process.platform === "linux" ? name : name.normalize("NFC").toLowerCase();
-  return plain(a) === plain(b);
-}
-
-/** File systems that keep what is on them on this machine (their numbers in statfs(2)). */
-const OWN_DISKS = new Set([
-  0xef53, // ext2, ext3, ext4
-  0x9123683e, // btrfs
-  0x58465342, // xfs
-  0x01021994, // tmpfs
-  0x2fc12fc1, // zfs
-  0xf2f52010, // f2fs
-  0xca451a4e, // bcachefs
-  0x794c7630, // overlay
-  0x7366746e, // ntfs3
-  0x4d44, // vfat
-  0x2011bab0, // exfat
-  0xf15f, // ecryptfs
-]);
-
 /** What the disk says of every pick of `deeds`. */
 export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): Promise<DiskLook> {
-  const { limits = {}, mayLook } = around;
+  const { limits = {}, mayLook, host = NODE_DISK_HOST } = around;
+  const { basename, dirname, join, parse, relative } = host.path;
+  const windows = host.platform === "win32";
+  const within = (folder: string, path: string): boolean => isWithin(folder, path, host.path);
   const until = performance.now() + (limits.ms ?? 150);
   const budget = { left: limits.entries ?? 5000, until };
   const picks = new Map<Pick, SeenPick>();
-  const disks = new Map<string, Promise<boolean>>();
+  const disks = new Map<string, Promise<Disk>>();
   const roots = { home: around.home, workspace: around.workspace };
-  let onOwnDisks = true;
   let programPlaces: string[] | null = null;
   // Where everything lies comes first: it is worth more than how many files are in it.
   const counts: (() => Promise<void>)[] = [];
 
-  const whereIs = (typed: string, real: string): Whereabouts => {
-    const linked = ![[typed, typed], [around.home, roots.home], [around.workspace, roots.workspace]]
+  const entryAt = (path: string): Promise<Entry> =>
+    host
+      .lstat(path)
+      .catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "missing" : null));
+
+  /** Whether two names are the same place to a system that may ignore case and accents' form. */
+  const sameName = (a: string, b: string): boolean => {
+    const plain = (name: string): string =>
+      host.platform === "linux" ? name : name.normalize("NFC").toLowerCase();
+    return plain(a) === plain(b);
+  };
+
+  const linkOnTheWay = async (path: string): Promise<boolean> => {
+    let at = parse(path).root;
+    for (const name of path.slice(at.length).split(/[\\/]+/)) {
+      if (name === "") continue;
+      at = join(at, name);
+      const entry = await entryAt(at);
+      if (isLink(entry)) return true;
+      if (entry === "missing") return false;
+    }
+    return false;
+  };
+
+  const whereIs = async (typed: string, real: string): Promise<Whereabouts> => {
+    const same = [[typed, typed], [around.home, roots.home], [around.workspace, roots.workspace]]
       .some(([from, to]) =>
-        from && to && isWithin(from, typed) && sameName(join(to, relative(from, typed)), real),
+        from && to && within(from, typed) && sameName(join(to, relative(from, typed)), real),
       ); // prettier-ignore
-    const place = !linked
-      ? typed
-      : isWithin(roots.home, real)
-        ? join(around.home, relative(roots.home, real))
-        : real;
-    return { asked: typed, real, place, linked };
+    // Windows has names that no link is behind: without a drive, short ones, and `subst` drives.
+    const linked = !same && (!windows || (await linkOnTheWay(typed)));
+    const place =
+      same && !windows
+        ? typed
+        : within(roots.home, real)
+          ? join(around.home, relative(roots.home, real))
+          : real;
+    return { asked: typed, real, place, linked, disk: NOT_KNOWN };
   };
 
   const lookAt = async (pick: Pick, itself: boolean, deed: Deed): Promise<SeenPick> => {
     let typed = pick.path;
     let real =
       itself && pick.pattern === null
-        ? join(await canonical(dirname(typed)), basename(typed))
-        : await canonical(typed);
+        ? join(await host.canonical(dirname(typed)), basename(typed))
+        : await host.canonical(typed);
     const inside = deed.folders && deed.kind !== "write" && deed.kind !== "look";
-    if (!mayLook(real)) return { kind: "unknown", at: whereIs(typed, real) };
+    if (!mayLook(real)) return { kind: "unknown", at: await whereIs(typed, real) };
+    // In any folder such a name is a device, a port or the console.
+    if (windows && WINDOWS_DEVICE_NAME.test(real)) {
+      return { kind: "other", at: await whereIs(typed, real) };
+    }
     if (pick.pattern !== null) {
       const names = await namesIn(real, pick.pattern, inside, budget);
       if (names.kind === "names") {
@@ -144,12 +163,12 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
           counts.push(async () => void names.folders.set(name, await filesUnder(folder, budget)));
         }
       }
-      return { ...names, at: whereIs(typed, real) };
+      return { ...names, at: await whereIs(typed, real) };
     }
     let info = await entryAt(real);
     // `rm -r link/` empties the folder behind the link, and `mv a link` moves into it.
     if (isLink(info) && (pick.slash || pick.into !== undefined)) {
-      const behind = await canonical(real);
+      const behind = await host.canonical(real);
       const there = mayLook(behind) ? await entryAt(behind) : null;
       if (there === null || (isFolder(there) && deed.kind === "bin")) {
         return { kind: "unknown", at: null };
@@ -158,10 +177,10 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
     }
     if (pick.into !== undefined && isFolder(info)) {
       typed = join(typed, pick.into);
-      real = itself ? join(real, pick.into) : await canonical(join(real, pick.into));
+      real = itself ? join(real, pick.into) : await host.canonical(join(real, pick.into));
       info = mayLook(real) ? await entryAt(real) : null;
     }
-    const at = whereIs(typed, real);
+    const at = await whereIs(typed, real);
     if (info === null) return { kind: "unknown", at };
     if (info === "missing") return { kind: "missing", at };
     if (info.isDirectory()) {
@@ -182,14 +201,13 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
   };
 
   const look = async (): Promise<void> => {
-    roots.home = await canonical(around.home);
-    if (around.workspace !== null) roots.workspace = await canonical(around.workspace);
+    roots.home = await host.canonical(around.home);
+    if (around.workspace !== null) roots.workspace = await host.canonical(around.workspace);
     for (const deed of deeds) {
       for (const pick of deed.picks) {
         budget.left -= 1;
         if (budget.left < 0 || performance.now() > budget.until || !mayLook(pick.path)) {
           picks.set(pick, { kind: "unknown", at: null });
-          onOwnDisks = false;
           continue;
         }
         const itself = deed.itself === true || (await holdsLink(pick.from));
@@ -198,13 +216,12 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
         // A folder with too much in it to count is still where it is.
         const placed = seen.kind !== "unknown" || pick.pattern !== null;
         if (seen.at === null || seen.kind === "other" || !placed || !mayLook(seen.at.real)) {
-          onOwnDisks = false;
           continue;
         }
         const on = itself && pick.pattern === null ? dirname(seen.at.real) : seen.at.real;
-        const known = disks.get(on) ?? isOnOwnDisk(on);
+        const known = disks.get(on) ?? diskOf(on, host);
         disks.set(on, known);
-        onOwnDisks = (await known) && onOwnDisks;
+        seen.at.disk = await known;
       }
     }
     if (around.programs?.folders) programPlaces = await lookForPrograms(around.programs);
@@ -215,12 +232,12 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
     const places = new Set<string>();
     for (const folder of folders ?? []) {
       if (performance.now() > budget.until) return null;
-      const real = mayLook(folder) ? await canonical(folder) : null;
+      const real = mayLook(folder) ? await host.canonical(folder) : null;
       places.add(real ?? folder);
       if (real === null) continue;
       for (const program of names.map((name) => join(real, name))) {
         // What a link in the folder leads to is the program just as well.
-        if (isLink(await entryAt(program))) places.add(await canonical(program));
+        if (isLink(await entryAt(program))) places.add(await host.canonical(program));
       }
     }
     return [...places];
@@ -233,8 +250,8 @@ export async function lookAtPicks(deeds: readonly Deed[], around: LookAround): P
   const outcome = await Promise.race([withLinkMemo(look).catch(() => "late" as const), late]);
   clearTimeout(timer);
   return outcome === "late"
-    ? { picks: new Map(picks), onOwnDisks: false, ...roots, programPlaces: null }
-    : { picks, onOwnDisks: onOwnDisks && process.platform === "linux", ...roots, programPlaces };
+    ? { picks: new Map(picks), ...roots, programPlaces: null, host }
+    : { picks, ...roots, programPlaces, host };
 }
 
 interface Budget {
@@ -245,8 +262,6 @@ interface Budget {
 /** What stands at a path, a link as itself; null when the system does not say. */
 type Entry = Stats | "missing" | null;
 
-const entryAt = (path: string): Promise<Entry> =>
-  lstat(path).catch((error: NodeJS.ErrnoException) => (error.code === "ENOENT" ? "missing" : null));
 const isLink = (entry: Entry): boolean =>
   entry !== null && entry !== "missing" && entry.isSymbolicLink();
 const isFolder = (entry: Entry): boolean =>
@@ -289,7 +304,7 @@ async function filesUnder(folder: string, budget: Budget): Promise<number | null
       for await (const entry of await opendir(next)) {
         budget.left -= 1;
         if (budget.left < 0 || performance.now() > budget.until) return null;
-        if (entry.isDirectory()) waiting.push(join(next, entry.name));
+        if (entry.isDirectory()) waiting.push(nodePath.join(next, entry.name));
         else files += 1;
       }
     }
@@ -297,11 +312,4 @@ async function filesUnder(folder: string, budget: Budget): Promise<number | null
     return null;
   }
   return files;
-}
-
-/** For a place that is not there yet, the disk that it will be on. */
-async function isOnOwnDisk(path: string): Promise<boolean> {
-  const info = await statfs(path).catch((error: NodeJS.ErrnoException) => error.code);
-  if (info === "ENOENT" && dirname(path) !== path) return isOnOwnDisk(dirname(path));
-  return typeof info === "object" && OWN_DISKS.has(info.type >>> 0);
 }

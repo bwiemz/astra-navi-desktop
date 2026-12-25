@@ -4,7 +4,8 @@ import { QUESTION_WORDS } from "./plainWords.ts";
  * What a question says about itself on every screen: the desktop, the workbench, the phone
  * and the watch. The words are the checker's (`src/core/questionFacts.ts`), never the
  * model's; what the model wrote stands apart in `herWords`. An answer that is not certain
- * says so, and is shown as the worse of the two.
+ * says so. It is shown as the worse of the two, unless what is certain about it is enough to
+ * decide by: then it says that, and what it depends on.
  */
 
 /** How an answer is drawn: `ok` calm, `care` amber, `final` for what cannot be taken back. */
@@ -98,8 +99,29 @@ export const SENT = {
   },
   page: { answer: "page", text: "Only to the page that is open", tone: "plain" },
   nothing: { answer: "no", text: "No, everything stays on your PC", tone: "plain" },
+  /** Her brain may be elsewhere: it wrote the text, and is told only that it was saved. */
+  nothingNew: { answer: "no", text: "No, nothing new leaves your PC", tone: "plain" },
+  /** The deed itself sends nothing, and the place is certainly on a disk of this PC. */
+  fileNotByHer: {
+    answer: "unknown",
+    text: "Not by her. If this folder is synced, the file goes along.",
+    tone: "plain",
+  },
+  changeNotByHer: {
+    answer: "unknown",
+    text: "Not by her. If a folder here is synced, the change goes along.",
+    tone: "plain",
+  },
   unknown: { answer: "unknown", text: "I can't tell. Treat it as a yes.", tone: "care" },
 } as const satisfies Record<string, Omit<SentFact, "hosts">>;
+
+/** Into the folder of a service that copies it; `service` is one of our own words for one. */
+export const SENT_ALONG = {
+  file: (service: string) =>
+    `Yes. Her file goes into a synced folder (${service}), so it is copied to that service.`,
+  change: (service: string) =>
+    `Yes. This changes a synced folder (${service}), so the change is copied to that service.`,
+};
 
 export interface FactRow {
   id: "touches" | "undo" | "sent";
