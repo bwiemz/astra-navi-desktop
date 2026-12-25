@@ -827,6 +827,8 @@ export interface RunningConnection {
   supportsAudioInput: boolean;
   parallelSlots: number;
   kvUnified: boolean;
+  /** The size of the server's prompt cache in RAM; 0 or absent when it was started without one. */
+  cacheRamMb?: number;
   jinjaEnabled: boolean;
   reasoningBudget: number | null;
   modelSupportsThinking: boolean;
@@ -934,10 +936,18 @@ export interface ManagedLlamaMultimodalRequest {
   dataClassification?: DataClassification;
 }
 
+/** What his next message goes on from; the server can read it before he has sent one. */
 export interface Slot0PrewarmSpec {
   readonly systemPrompt: string;
   readonly tools?: readonly unknown[];
   readonly modelId?: string;
+  /** The conversation so far; none when his message will be the first. */
+  readonly history?: readonly WireMessage[];
+  /** What a message of his is sent with that decides its slot and the first lines of the prompt. */
+  readonly options?: Pick<
+    ManagedLlamaSessionPromptOptions,
+    "budgets" | "ttcTier" | "preferredSlotId"
+  >;
 }
 
 export type Slot0PrewarmProvider = () =>
@@ -954,6 +964,7 @@ export interface Slot0PrewarmResult {
     | "active-turn"
     | "empty-prompt"
     | "already-warm"
+    | "holds-conversation"
     | "aborted"
     | "error";
   readonly prefixFingerprint?: string;
@@ -997,4 +1008,6 @@ export interface ManagedLlamaChatStepInput {
   prefixFingerprint?: string;
   captureLogprobs?: TokenLogprobEntry[];
   captureStepMetrics?: StepMetricsCapture;
+  /** Read ahead of his first message: the slot then holds nothing he said. */
+  beforeFirstMessage?: boolean;
 }

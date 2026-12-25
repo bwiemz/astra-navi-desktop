@@ -7,7 +7,7 @@ import {
   extractTestClaimCounts,
 } from "./claimEntities.ts";
 import {
-  ACTION_COMPLETION_CLAIM_RE,
+  ACTION_COMPLETION_CLAIM_RES,
   ACTOR_ADVERBS,
   ACTOR_SUBJECT_PRESENT_RE,
   BENIGN_EVERYDAY_BANTER_RE,
@@ -336,32 +336,32 @@ const GERUND_TO_PAST_ACTION_VERB: Readonly<Record<string, string>> = {
 
 const GERUND_ACTION_VERB_PATTERN = Object.keys(GERUND_TO_PAST_ACTION_VERB).join("|");
 
-const FACTIVE_AFTER_GERUND_RE = new RegExp(
+export const FACTIVE_AFTER_GERUND_RE = new RegExp(
   String.raw`^(?:(?:and|but|so)\s+)?after\s+(?:successfully\s+|cleanly\s+|finally\s+)?(${GERUND_ACTION_VERB_PATTERN})\s+([\s\S]+)$`,
   "i",
 );
 
-const ABLE_OR_MANAGED_TO_RE = new RegExp(
+export const ABLE_OR_MANAGED_TO_RE = new RegExp(
   String.raw`\b(${SUBJECT_PREFIX_SIMPLE})(?:\s+(?:was|has\s+been|have\s+been)|'ve\s+been|'s\s+been)\s+${ACTOR_ADVERBS}able\s+to\s+(${BASE_ACTION_VERB_PATTERN})\b|\b(${SUBJECT_PREFIX_SIMPLE})(?:'ve\s+|'s\s+|\s+(?:(?:have|has)\s+)?)${ACTOR_ADVERBS}(?:barely\s+)?managed\s+to\s+(${BASE_ACTION_VERB_PATTERN})\b`,
   "i",
 );
 
-const SUCCEEDED_OR_FINISHED_GERUND_RE = new RegExp(
+export const SUCCEEDED_OR_FINISHED_GERUND_RE = new RegExp(
   String.raw`\b(${SUBJECT_PREFIX_SIMPLE})(?:'ve\s+|'s\s+|\s+(?:(?:have|has)\s+)?)${ACTOR_ADVERBS}(?:succeeded\s+in|finished|completed)\s+(${GERUND_ACTION_VERB_PATTERN})\b`,
   "i",
 );
 
-const COORD_BASE_ACTION_VERB_RE = new RegExp(
+export const COORD_BASE_ACTION_VERB_RE = new RegExp(
   String.raw`(\s+(?:and(?:\s+then)?|then)\s+(?:${ACTOR_ADVERBS})?)(${BASE_ACTION_VERB_PATTERN})\b`,
   "gi",
 );
 
-const COORD_GERUND_ACTION_VERB_RE = new RegExp(
+export const COORD_GERUND_ACTION_VERB_RE = new RegExp(
   String.raw`(\s+(?:and(?:\s+then)?|then)\s+(?:${ACTOR_ADVERBS})?)(${GERUND_ACTION_VERB_PATTERN})\b`,
   "gi",
 );
 
-const WENT_AHEAD_AND_RE = new RegExp(
+export const WENT_AHEAD_AND_RE = new RegExp(
   String.raw`\b(${SUBJECT_PREFIX_SIMPLE})(?:\s+(?:(?:just|already|now|also|finally)\s+)?(?:went|(?:have|has)\s+(?:(?:just|already|now|also|finally)\s+)?gone)|(?:'ve|'s)\s+(?:(?:just|already|now|also|finally)\s+)?gone)\s+ahead\s+and\s+(?:${ACTOR_ADVERBS})?`,
   "i",
 );
@@ -374,12 +374,12 @@ const GOT_PARTICIPLE_TO_PAST: Readonly<Record<string, string>> = {
 
 const GOT_ACTION_PARTICIPLE_PATTERN = String.raw`(saved|written|updated|created|edited|patched|modified|deleted|removed|erased|wiped|unlinked|sent|delivered|dispatched|forwarded|posted|restarted|reloaded|started|stopped|halted|killed|shut(?:-|\s+)down|deployed|published|released|shipped|installed|uninstalled|reinstalled|upgraded|committed|pushed|built|compiled|run|executed|set|scheduled|added|moved|rescheduled|shifted|postponed|canceled|cancelled|booked|submitted|filed|fixed|repaired|resolved|put|placed|copied|duplicated|renamed|applied|implemented|reverted|undone|rolled(?:-|\s+)back|uploaded|downloaded|backed(?:-|\s+)up|archived|extracted|unzipped|synced|configured|enabled|disabled|masked|unmasked|terminated|toggled|merged|approved|closed|stored|recorded|logged|forgotten|cleared|emptied|flushed|reset|purged|made|${HYPHENATED_COMPOUND_MUTATION_VERB_PATTERN})`;
 
-const GOT_COMPLETION_RE = new RegExp(
+export const GOT_COMPLETION_RE = new RegExp(
   String.raw`\b(${SUBJECT_PREFIX_SIMPLE}(?:'ve|\s+have)?)\s+${ACTOR_ADVERBS}got\s+([^.!?;,\n]{1,100}?)\s+(?:all\s+|safely\s+|cleanly\s+|properly\s+|successfully\s+)?${GOT_ACTION_PARTICIPLE_PATTERN}(?=$|[\s.,;!?])(?!\s+by\b)`,
   "i",
 );
 
-const GOT_INHERITED_COMPLETION_RE = new RegExp(
+export const GOT_INHERITED_COMPLETION_RE = new RegExp(
   String.raw`(?:${CLAUSE_LEAD_PREFIX})got\s+([^.!?;,\n]{1,100}?)\s+(?:all\s+|safely\s+|cleanly\s+|properly\s+|successfully\s+)?${GOT_ACTION_PARTICIPLE_PATTERN}(?=$|[\s.,;!?])(?!\s+by\b)`,
   "i",
 );
@@ -1161,7 +1161,7 @@ export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnaly
       ) &&
       !(clauseHasFileTargets === false && BENIGN_MENTAL_NOTE_RE.test(canonicalForGeneric)) &&
       !(clauseHasFileTargets === false && BENIGN_EVERYDAY_BANTER_RE.test(canonicalForGeneric)) &&
-      matchNotGuardedByPassivePrefix(ACTION_COMPLETION_CLAIM_RE, canonicalForGeneric) &&
+      matchNotGuardedByPassivePrefix(ACTION_COMPLETION_CLAIM_RES, canonicalForGeneric) &&
       (clauseHasFileTargets || !NON_FILE_WRITING_OBJECTS_RE.test(canonicalForGeneric));
     if (claims.length > 0 || matchesGenericAction) {
       positiveClauses.push({ clause, claims, matchesGenericAction });

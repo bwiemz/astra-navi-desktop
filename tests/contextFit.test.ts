@@ -717,6 +717,7 @@ describe("universal wire context fit (ManagedLlamaChatSession & OpenAiCompatible
             headers: { "content-type": "application/json" },
           });
         }
+        if (!url.endsWith("/v1/chat/completions")) return new Response("", { status: 404 });
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
         sentBodies.push(body);
         chatCalls += 1;

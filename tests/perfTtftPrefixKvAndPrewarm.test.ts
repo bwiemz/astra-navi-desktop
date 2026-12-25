@@ -512,7 +512,7 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
       handsOff: false,
       leavesMachine: false,
       instructions: "You are Astra Navi.\nCurrent time: 12:34:56\nStay concise.",
-      builtInTools: {
+      tools: {
         find_files: makeDummyTool("find_files"),
         read_file: makeDummyTool("read_file"),
         remember: makeDummyTool("remember"),
@@ -523,7 +523,7 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
     expect(prewarmSpec?.systemPrompt).not.toContain("Current time: 12:34:56");
     expect(
       (prewarmSpec?.tools as OpenAiToolSpec[] | undefined)?.map((t) => t.function.name),
-    ).toEqual(["remember", "calculate", "read_file"]);
+    ).toEqual(["remember", "calculate", "read_file", "find_files"]);
 
     // Hands-Off returns null immediately
     expect(
@@ -531,7 +531,7 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
         handsOff: true,
         leavesMachine: false,
         instructions: "You are Astra Navi.",
-        builtInTools: {},
+        tools: {},
       }),
     ).toBeNull();
 
@@ -624,10 +624,12 @@ describe("Track 1: TTFT Acceleration — Canonical KV Prefix, Zero-Waste Pre-LLM
           leavesMachine: false,
           label: "Local",
         }),
+        getHistory: () => [],
+        setHistory: () => undefined,
       } as never,
       emit: () => undefined,
     });
-    const brainSpec = brain.buildPrewarmPrefixSpec();
+    const brainSpec = await brain.buildPrewarmPrefixSpec();
     expect(brainSpec).not.toBeNull();
     const brainToolNames = (brainSpec?.tools as OpenAiToolSpec[] | undefined)?.map(
       (t) => t.function.name,

@@ -29,6 +29,7 @@ import {
   type ToolReceiptsBrainEvent,
 } from "../runtimeTruth.ts";
 import { APPROVAL_BUDGET_WRAP_UP_PROMPT } from "../sharedToolLoop.ts";
+import { isSmallTalk } from "../smallTalk.ts";
 import { stillThinking } from "../stillThinking.ts";
 import {
   buildStreamTruthEvidence,
@@ -36,6 +37,7 @@ import {
   verifyEmittedStreamTail,
   verifyHeldStreamCandidate,
 } from "../streamTruthGate.ts";
+import { HINTS } from "../toolRouter.ts";
 import { resolvePostToolStepTtc, routeTestTimeCompute } from "../ttcRouter.ts";
 import { hasEchoedAppMarker, stripEchoedAppMarkers } from "../voice/speechText.ts";
 import { FIRST_PERSON_WORDS, MAX_REPLY_TOKENS } from "./brainHelpers.ts";
@@ -204,6 +206,11 @@ export async function executePromptStreamPhase(
     : brain.pickedOut;
   const matchedDomainToolCount = matchedDomainTools.length;
   const activeTurnOfferedTools = brain.pickedFor ? explicitMatchedTools : Object.keys(functions);
+  const smallTalk =
+    brain.pickedFor === null &&
+    isSmallTalk(ctx.effectiveMessageText) &&
+    !activeTurnOfferedTools.some((name) => HINTS[name]?.words?.test(ctx.effectiveMessageText)) &&
+    !("thinkingLeadsPrompt" in session && session.thinkingLeadsPrompt?.());
   const turnHasImages =
     Boolean(message.seenOnScreen && message.seenOnScreen.length > 0) ||
     Boolean((message as { imagePng?: Buffer | null }).imagePng) ||
@@ -216,6 +223,7 @@ export async function executePromptStreamPhase(
     correction: message.correction === true,
     emptyRetry: message.emptyRetry === true,
     offeredToolNames: activeTurnOfferedTools,
+    smallTalk,
     matchedToolCount: matchedDomainToolCount,
     hasImages: turnHasImages,
     tainted:

@@ -2,7 +2,7 @@ import type {
   ChatHistoryItem,
   ChatSessionModelFunctions,
 } from "node-llama-cpp";
-import type { OmniAudioTransportEnvelope } from "../llamaServerBackend.ts";
+import type { OmniAudioTransportEnvelope, Slot0PrewarmSpec } from "../llamaServerBackend.ts";
 import type { AudioTaintContext } from "../omniAudioInput.ts";
 import type { InferenceProvider, OpenAiServerPreset } from "../../shared/openaiPresets.ts";
 
@@ -197,7 +197,24 @@ export interface ChatSessionLike {
   setChatHistory(items: ChatHistoryItem[]): void;
   prompt(text: string, options?: ChatSessionPromptOptions): Promise<string>;
   consumeDroppedExchanges?(): number;
-  meter?(): { input: number; output: number; held: number; size: number; kept: number } | null;
+  /** `fixed` is what of `held` her instructions and tools take, where that is known. */
+  meter?(): {
+    input: number;
+    output: number;
+    held: number;
+    size: number;
+    kept: number;
+    fixed?: number;
+  } | null;
+  /**
+   * Has the model read the conversation as it now stands, so that his next message finds it
+   * read. Only while nothing else runs, and only on this machine. False when it was not done.
+   */
+  readAhead?(signal?: AbortSignal): Promise<boolean>;
+  /** What his next message goes on from here; null before the first, which the brain knows. */
+  startOfNext?(): Slot0PrewarmSpec | null;
+  /** Whether the prompt of this model begins with how much it is to think, so that a change of it changes all. */
+  thinkingLeadsPrompt?(): boolean;
   decide(
     options: unknown,
     extra?: {

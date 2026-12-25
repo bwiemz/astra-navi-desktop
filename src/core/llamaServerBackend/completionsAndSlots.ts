@@ -24,6 +24,7 @@ import {
   sanitizeVisionOutput,
   type VisionDescribeOptions,
 } from "../visionSidecar.ts";
+import { chatSlotOf } from "./chatSlot.ts";
 import {
   prepareMultimodalUserContent,
   scrubMultimodalAudioParts,
@@ -40,7 +41,6 @@ import {
   type ManagedLlamaServerConfig,
   type OmniAudioTransportEnvelope,
   type OpenAiInputAudioPart,
-  type OpenAiMultimodalContentPart,
   type PostChatCompletionOptions,
   type RunningConnection,
   type WireMessage,
@@ -100,18 +100,19 @@ export async function runManagedStatelessVerifier(
 ): Promise<{ pass: boolean; score: number; issue: string; slotId: number; ms: number }> {
   const startedAt = performance.now();
   const conn = await host.ensureStarted(input.signal);
-  const slotId = host.slot0FlushGuard.selectSlotForStatelessVerifier(conn.parallelSlots);
   const { system, user } = buildStatelessVerifierPrompt({
     userPrompt: input.userPrompt,
     candidateReply: input.candidateReply,
     toolSummaries: input.toolSummaries,
   });
+  const messages: WireMessage[] = [
+    { role: "system", content: system },
+    { role: "user", content: user },
+  ];
+  const slotId = chatSlotOf(conn).forOther(conn, host.slot0FlushGuard, messages, 96);
   const body: Record<string, unknown> = {
     model: input.modelId?.trim() || conn.modelId,
-    messages: [
-      { role: "system", content: system },
-      { role: "user", content: user },
-    ],
+    messages,
     temperature: 0.1,
     max_tokens: 96,
     stream: false,
@@ -145,7 +146,10 @@ export async function runManagedStatelessVerifier(
   });
 }
 
-/** `ProviderAdapter.complete()` over the managed loopback `llama-server` (pinned to slot 0). */
+/**
+ * `ProviderAdapter.complete()` over the managed loopback `llama-server`: one-off calls (the
+ * quarantined reader, summaries, side questions), kept out of the slot his conversation is in.
+ */
 export async function executeManagedComplete(
   host: CompletionsAndSlotsHost,
   req: ProviderCompletionRequest,
@@ -154,7 +158,7 @@ export async function executeManagedComplete(
   const conn = await host.ensureStarted(req.signal);
   const modelId = req.modelId?.trim() || conn.modelId;
   const { system, turns } = normalizeMessagesToSimple(req.messages, req.systemPrompt);
-  const messages = [
+  const messages: WireMessage[] = [
     ...(system ? [{ role: "system" as const, content: system }] : []),
     ...turns.map((t) => ({
       role: t.role,
@@ -165,11 +169,12 @@ export async function executeManagedComplete(
   const nameMap = req.tools ? buildOpenAiToolNameMap(Object.keys(req.tools)) : undefined;
   const tools = req.tools ? convertFunctionsToOpenAiTools(req.tools, nameMap) : [];
 
+  const maxTokens = req.maxTokens ?? 1024;
   const baseBody: Record<string, unknown> = {
     model: modelId,
     messages,
     temperature: req.temperature ?? 0.3,
-    max_tokens: req.maxTokens ?? 1024,
+    max_tokens: maxTokens,
     ...(req.seed === undefined ? {} : { seed: req.seed }),
     stream: false,
     ...(tools.length > 0 ? { tools } : {}),
@@ -190,7 +195,7 @@ export async function executeManagedComplete(
   return runHostActiveTurn(host, "chat", async () => {
     const res = await host.postChatCompletion(conn, baseBody, req.signal, "application/json", {
       enableThinking: false,
-      slotId: CHAT_SLOT_ID,
+      slotId: chatSlotOf(conn).forOther(conn, host.slot0FlushGuard, messages, maxTokens, tools),
       cachePrompt: true,
     });
     const data = (await res.json()) as {
@@ -300,7 +305,8 @@ export async function executeManagedCompleteMultimodal(
       : []),
     { role: "user" as const, content: parts },
   ];
-  const statelessSlot = host.slot0FlushGuard.selectSlotForStatelessVerifier(conn.parallelSlots);
+  const maxTokens = req.maxTokens ?? 1024;
+  const statelessSlot = chatSlotOf(conn).forOther(conn, host.slot0FlushGuard, messages, maxTokens);
   const executeRequest = async (): Promise<ProviderResponse> => {
     const res = await host.postChatCompletion(
       conn,
@@ -308,7 +314,7 @@ export async function executeManagedCompleteMultimodal(
         model: conn.modelId,
         messages,
         temperature: req.temperature ?? 0.3,
-        max_tokens: req.maxTokens ?? 1024,
+        max_tokens: maxTokens,
         stream: false,
       },
       req.signal,
@@ -388,10 +394,7 @@ export async function executeManagedDescribeImage(
   const conn = await host.ensureStarted(options.signal);
   if (!conn.unifiedVision) return null;
 
-  const messages = buildVisionMessages(imagePng.toString("base64"), options) as {
-    role: string;
-    content: string | OpenAiMultimodalContentPart[];
-  }[];
+  const messages = buildVisionMessages(imagePng.toString("base64"), options) as WireMessage[];
   let audioPart: OpenAiInputAudioPart | null = null;
   let audioPayload: OmniAudioInputPayload | null = null;
   if (options.omniAudio) {
@@ -417,7 +420,7 @@ export async function executeManagedDescribeImage(
     }
   }
 
-  const statelessSlot = host.slot0FlushGuard.selectSlotForStatelessVerifier(conn.parallelSlots);
+  const statelessSlot = chatSlotOf(conn).forOther(conn, host.slot0FlushGuard, messages, 512);
   const executeDescribe = async (): Promise<string | null> => {
     const res = await host.postChatCompletion(
       conn,

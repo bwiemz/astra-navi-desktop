@@ -655,7 +655,7 @@ function hasBenignPushbackExemption(normalized: string, matchIndex: number): boo
   return false;
 }
 
-const PUSHBACK_RULES: readonly { id: string; re: RegExp; respectBenignContext?: boolean }[] = [
+export const PUSHBACK_RULES: readonly { id: string; re: RegExp; respectBenignContext?: boolean }[] = [
   {
     id: "doubt_are_you_sure",
     re: /\b(?:are\s+you\s+(?:really\s+)?sure|double[- ]check\s+that[,\s]+i\s+think|you\s+must\s+be\s+(?:mistaken|wrong|confused))\b/i,

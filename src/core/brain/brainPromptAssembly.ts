@@ -1,11 +1,11 @@
-import type { ChatSessionModelFunctions } from "node-llama-cpp";
+import type { ChatHistoryItem, ChatSessionModelFunctions } from "node-llama-cpp";
 import { CausalMemoryInterventionGate } from "../causalMemoryIntervention.ts";
 import { SHARED_GROUND_MARK } from "../sharedGroundLedger.ts";
 import { replaceInternalCaptain } from "../characterLayer.ts";
 import { compact, historyText } from "../compaction.ts";
 import { estimateTextTokens } from "../contextFit.ts";
 import { RAPPORT_MARK } from "../companionState.ts";
-import { splitStaticSystemPrefix } from "../contextFolding.ts";
+import { SessionKvPrefixStabilizer, splitStaticSystemPrefix } from "../contextFolding.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
 import type { ExclusionPolicy } from "../exclusionPolicy.ts";
 import type { Machine } from "../fleet.ts";
@@ -13,13 +13,14 @@ import { hardenFunctionsForGrammar } from "../grammarGuard.ts";
 import { INTERRUPTION_MARK } from "../interruptionRecord.ts";
 import { withoutSecrets, type ToolRecord } from "../learner.ts";
 import type { Slot0PrewarmSpec } from "../llamaServerBackend/types.ts";
+import { historyToWireMessages, toolNamesOf } from "../llamaServerBackend/wireAndThinking.ts";
 import { MAX_EXPOSED_MCP_TOOLS } from "../mcpTools.ts";
 import {
   isOwnerRecallCue,
   lexicalTrigramRecall,
   selectRelevantPreferencesForTurn,
 } from "../memory.ts";
-import { buildOpenAiToolNameMap, convertFunctionsToOpenAiTools } from "../openaiBackend.ts";
+import { convertFunctionsToOpenAiTools, type OpenAiToolSpec } from "../openaiBackend.ts";
 import type { PolicyContext } from "../permissions.ts";
 import { EVENT_MARK, FORM_MARK, NOTES_MARK } from "../persona.ts";
 import {
@@ -360,14 +361,20 @@ export async function makeRoomInHistoryHelper(ctx: {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const historyVersionBefore = ctx.getHistoryMutationVersion?.() ?? 0;
       const history = engine.getHistory();
-      const historyTokens =
-        engine.countTokens(historyText(history)) ?? estimateTextTokens(historyText(history));
+      const text = historyText(history);
+      const estimated = estimateTextTokens(text);
+      const historyTokens = engine.countTokens(text) ?? estimated;
+      const fixedTokens = meter.fixed ?? Math.max(0, meter.held - historyTokens);
+      // A server counts requests, not texts: what it made of this conversation as a whole says
+      // how far off the estimate is for it.
+      const perEstimated =
+        meter.fixed !== undefined && estimated > 0 ? (meter.held - meter.fixed) / estimated : 1;
       const result = await compact(
         history,
         {
           contextTokens: meter.size,
           // Her instructions and tools: what is held beyond the conversation itself.
-          fixedTokens: Math.max(0, meter.held - historyTokens),
+          fixedTokens,
           notesMark: [
             NOTES_MARK,
             INTERRUPTION_MARK,
@@ -381,7 +388,8 @@ export async function makeRoomInHistoryHelper(ctx: {
           userAddress: ctx.deps.config.value.character.userAddress,
         },
         {
-          countTokens: (text) => engine.countTokens(text),
+          countTokens: (part) =>
+            engine.countTokens(part) ?? Math.ceil(estimateTextTokens(part) * perEstimated),
           summarise: (instructions, text, signal) =>
             engine.sideQuestion(instructions, text, signal),
         },
@@ -452,6 +460,8 @@ export async function makeRoomInHistoryHelper(ctx: {
           `\n[brain] made room (${result.did}): the conversation went from about ${result.tokensBefore} to ${result.tokensAfter} tokens`,
         );
       }
+      // It is written anew from the start, so it has to be read again: now, not when he writes.
+      await engine.readAhead?.(stop.signal);
       return;
     }
   } catch (error) {
@@ -815,34 +825,31 @@ export function buildStandingPolicyHelper(deps: BrainDeps): PolicyContext {
 }
 
 /**
- * Builds the immutable static system prompt + canonical `CORE_TOOLS` OpenAI schema spec used
- * for automatic boot/idle slot-0 KV prefix prewarming (`ManagedLlamaServerBackend`), strictly
- * returning `null` under Hands-Off or off-machine inference and performing zero disk writes.
+ * What a message that opens a session goes on from, as `ManagedLlamaChatSession` will send it:
+ * the instructions, the tools it is offered, and the saved conversation. Null under Hands-Off
+ * and for a model elsewhere; writes nothing to disk.
  */
 export function buildBrainSlot0PrewarmSpecHelper(ctx: {
   handsOff: boolean;
   leavesMachine: boolean;
   instructions: string;
-  builtInTools: ChatSessionModelFunctions;
+  tools: ChatSessionModelFunctions;
+  history?: readonly ChatHistoryItem[];
+  options?: Slot0PrewarmSpec["options"];
 }): Slot0PrewarmSpec | null {
   if (ctx.handsOff || ctx.leavesMachine) return null;
   const staticSystemPrompt = splitStaticSystemPrefix(ctx.instructions, {
     includeDailyLines: false,
   }).staticPrefix;
   if (!staticSystemPrompt.trim()) return null;
-  const coreNames = orderToolsForKvPrefix(
-    CORE_TOOLS.filter((name) => Object.hasOwn(ctx.builtInTools, name)),
-  );
-  const coreEntries: [string, ChatSessionModelFunctions[string]][] = [];
-  for (const name of coreNames) {
-    const fn = ctx.builtInTools[name];
-    if (fn) coreEntries.push([name, fn]);
-  }
-  const hardened = hardenFunctionsForGrammar(Object.fromEntries(coreEntries));
-  const nameMap = buildOpenAiToolNameMap(Object.keys(hardened));
-  const tools = convertFunctionsToOpenAiTools(hardened, nameMap);
-  return {
-    systemPrompt: staticSystemPrompt,
-    tools,
-  };
+  const { history = [], options } = ctx;
+  const functions = hardenFunctionsForGrammar(ctx.tools);
+  const nameMap = toolNamesOf(Object.keys(functions), history);
+  const { messages, tools } = new SessionKvPrefixStabilizer<OpenAiToolSpec>().stabilize({
+    messages: historyToWireMessages("", history, nameMap),
+    tools: convertFunctionsToOpenAiTools(functions, nameMap),
+    allowTools: true,
+    monotonicAppendOnly: true,
+  });
+  return { systemPrompt: staticSystemPrompt, tools, history: messages, options };
 }

@@ -1437,7 +1437,7 @@ export class LocalEngine {
    * it holds in mind now and how much it can hold, in tokens. Null while the model is
    * not in memory.
    */
-  meter(): { input: number; output: number; held: number; size: number; kept: number } | null {
+  meter(): ReturnType<NonNullable<ChatSessionLike["meter"]>> {
     if (this.routedSession && !this.routedStale) {
       const routedMeter = this.routedSession.session.meter?.() ?? null;
       if (routedMeter) return routedMeter;
@@ -1453,6 +1453,22 @@ export class LocalEngine {
       // Ordinary memory taken by the copies of the model's state kept to come back to.
       kept: checkpointsMemoryUsage,
     };
+  }
+
+  /** The conversation open with a model served beside the app, unless it is to be opened anew. */
+  private servedSession(): ChatSessionLike | null {
+    if (this.routedSession) return this.routedStale ? null : this.routedSession.session;
+    return this.remoteStale ? null : this.remoteSession;
+  }
+
+  /** See `ChatSessionLike.readAhead`. */
+  async readAhead(signal?: AbortSignal): Promise<boolean> {
+    return (await this.servedSession()?.readAhead?.(signal)) ?? false;
+  }
+
+  /** See `ChatSessionLike.startOfNext`. */
+  startOfNext(): ReturnType<NonNullable<ChatSessionLike["startOfNext"]>> {
+    return this.servedSession()?.startOfNext?.() ?? null;
   }
 
   /** How many tokens a text comes to for the model in memory, or null when there is none. */

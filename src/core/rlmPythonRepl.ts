@@ -1674,28 +1674,28 @@ export function createRlmPythonReplTools(
   return {
     [TOOLS.rlmPythonRepl]: defineChatSessionFunction({
       description:
-        "Inspect giant workspace files, multi-megabyte logs, or repo subtrees inside a sandboxed offline Python REPL (bwrap --unshare-net on Linux) with read-only external context helpers (context_files, line_count, read_slice, read_lines, grep_file, grep_all, chunk_iter, sub_query).",
+        "Inspect giant workspace files, multi-megabyte logs, or repo subtrees inside a sandboxed offline Python REPL with read-only helpers (context_files, line_count, read_slice, read_lines, grep_file, grep_all, chunk_iter, sub_query).",
       params: {
         type: "object",
         properties: {
           code: {
             type: "string",
             description:
-              "Python code to run against context_files and helpers. Assign structured output to RESULT or print() concise findings.",
+              "Assign structured output to RESULT or print() concise findings.",
           },
           files: {
             type: "array",
             items: { type: "string" },
             description:
-              "Workspace-relative paths (files or directories) to mount read-only into context_files.",
+              "Workspace-relative files or directories to put into context_files.",
           },
           timeout_ms: {
             type: "number",
-            description: "Optional execution timeout in milliseconds (500..60000).",
+            description: "500 to 60000.",
           },
           require_bubblewrap: {
             type: "boolean",
-            description: "Fail closed if Linux bubblewrap (bwrap) is unavailable.",
+            description: "Fail without bwrap.",
           },
         },
         required: ["code"],

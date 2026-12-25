@@ -13,6 +13,7 @@ import {
 } from "../../core/openaiBackend.ts";
 import { isQueueTaskId } from "../../core/queueTaskId.ts";
 import type { SpatialContextBinder } from "../../core/spatialBinding.ts";
+import { getTruthChecksReady } from "../../core/truthCheckWarmUp.ts";
 import type { BrainEvent } from "../../shared/ipc.ts";
 import { unlessAborted } from "../abortableWaits.ts";
 import {
@@ -289,6 +290,8 @@ export async function dispatchDaemonChat(
       if (!dryRun && !isQueueTaskId(taskId) && params.overReadOut !== true) {
         ctx.getFastFollowUps()?.clear();
       }
+      // Done long ago, unless he writes in her first seconds: then while the model reads his words.
+      void getTruthChecksReady();
       const taken = brain.send(effectiveText, {
         spoken: params.spoken === true,
         ...(params.vocalTone ? { vocalTone: params.vocalTone } : {}),

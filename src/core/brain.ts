@@ -79,6 +79,7 @@ import type { InterruptionRecordInput } from "./interruptionRecord.ts";
 import type { ToolRecord } from "./learner.ts";
 import type {
   ManagedLlamaStepTelemetry,
+  Slot0PrewarmSpec,
   TokenLogprobEntry,
 } from "./llamaServerBackend.ts";
 import type { SecondThoughtCandidate, SpeculationSandbox } from "./lumineSecondThought.ts";
@@ -173,7 +174,6 @@ import {
   wordsForRawChecks,
 } from "./brain/brainHelpers.ts";
 import {
-  buildBrainSlot0PrewarmSpecHelper,
   buildStandingPolicyHelper,
   buildTurnNotesHelper,
   makeRoomInHistoryHelper,
@@ -272,6 +272,7 @@ import {
   type TurnTaintProvenance,
   type UntracedRun,
 } from "./brain/brainTypes.ts";
+import { startOfNextMessage } from "./brain/turnTools.ts";
 import type { VHarnessTurnHandle } from "./vharnessKernel.ts";
 import {
   buildTurnEvidenceTextHelper,
@@ -438,6 +439,7 @@ export class Brain implements BrainTurnRuntime {
   /** @internal */ readonly agentSpecMonitor = new AgentSpecMonitor();
   /** @internal */ readonly approvalBudget = new ApprovalBudgetCircuitBreaker();
   /** @internal */ readonly deferredCatalog = new DeferredToolCatalog();
+  /** @internal */ uncataloguedTools: ChatSessionModelFunctions | null = null;
   /** @internal */ lastEmittedBudgetTripGen = 0;
   /** @internal */ activeTurnApprovalBudgetPaused = false;
   /** @internal */ readonly evidenceStancePolicy = new EvidenceAnchoredStanceController();
@@ -1055,7 +1057,11 @@ export class Brain implements BrainTurnRuntime {
     return this.shadowIfc;
   }
 
+  /** Up to date with her last turn, whether or not that turn held tools back. */
   getDeferredToolCatalog(): DeferredToolCatalog {
+    const tools = this.uncataloguedTools;
+    this.uncataloguedTools = null;
+    if (tools) this.deferredCatalog.syncFromFunctions(tools, { mcpHub: this.deps.mcp ?? null });
     return this.deferredCatalog;
   }
 
@@ -1430,28 +1436,9 @@ export class Brain implements BrainTurnRuntime {
     );
   }
 
-  /** Builds the immutable local static prefix + canonical core tool schemas for slot-0 KV prewarm. */
-  buildPrewarmPrefixSpec() {
-    const locality =
-      this.deps.engine.effectiveLocality?.(this.activeTaskId) ??
-      this.deps.engine.inferenceLocality?.();
-    if (this.deps.config.value.handsOff || locality?.leavesMachine) return null;
-    const prewarmAbort = new AbortController();
-    const builtInTools = this.buildBuiltInTools(
-      this.toolHost(),
-      { text: "", spoken: false, event: false },
-      "default",
-      prewarmAbort.signal,
-      new Set<string>(),
-      new Set<ProvenanceClass>(),
-      () => null,
-    );
-    return buildBrainSlot0PrewarmSpecHelper({
-      handsOff: this.deps.config.value.handsOff,
-      leavesMachine: locality?.leavesMachine === true,
-      instructions: this.instructions(locality),
-      builtInTools,
-    });
+  /** See `startOfNextMessage`. */
+  buildPrewarmPrefixSpec(): Promise<Slot0PrewarmSpec | null> {
+    return startOfNextMessage(this);
   }
 
   /** @internal */
@@ -1484,8 +1471,9 @@ export class Brain implements BrainTurnRuntime {
   async fitting(
     all: ChatSessionModelFunctions,
     message: QueuedMessage,
+    ahead?: FittingToolsState,
   ): Promise<ChatSessionModelFunctions> {
-    const state: FittingToolsState = {
+    const state: FittingToolsState = ahead ?? {
       offeredFewer: this.offeredFewer,
       pickedOut: this.pickedOut,
       pickedFor: this.pickedFor,
@@ -1496,8 +1484,8 @@ export class Brain implements BrainTurnRuntime {
       deps: this.deps,
       all,
       message,
-      pinnedBuiltinSet: this.pinnedBuiltinSet,
-      pinnedBuiltinOrder: this.pinnedBuiltinOrder,
+      pinnedBuiltinSet: ahead ? new Set(this.pinnedBuiltinSet) : this.pinnedBuiltinSet,
+      pinnedBuiltinOrder: ahead ? [...this.pinnedBuiltinOrder] : this.pinnedBuiltinOrder,
       toolsOfLate: this.toolsOfLate,
       usedMcpOfLate: this.usedMcpOfLate,
       pickedMcpLastTurn: this.pickedMcpLastTurn,
@@ -1505,6 +1493,7 @@ export class Brain implements BrainTurnRuntime {
       resolveWorkflowRecorder: () => this.resolveWorkflowRecorder(),
       state,
     });
+    if (ahead) return result;
     this.offeredFewer = state.offeredFewer;
     this.pickedOut = state.pickedOut;
     this.pickedFor = state.pickedFor;

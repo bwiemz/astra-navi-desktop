@@ -338,7 +338,7 @@ export function createDesktopTools(
       ? {
           [TOOLS.lookAtScreen]: defineChatSessionFunction({
             description:
-              'Look at the user\'s screen right now. Returns a description of what is shown, numbered Set-of-Mark clickable targets when focusing a window, and the text on it. Use it when they say "look at this", "what\'s on my screen", "what does this error say", or ask for help with what they are doing.',
+              'Look at the user\'s screen right now. Returns a description of what is shown, numbered clickable targets when you name a window, and the text on it. Use it when they say "look at this", "what\'s on my screen", "what does this error say", or ask for help with what they are doing.',
             params: {
               type: "object",
               properties: {
@@ -350,12 +350,12 @@ export function createDesktopTools(
                 window: {
                   type: "string",
                   description:
-                    "Optional words from a window's title or program name when inspecting it with Set-of-Mark targets.",
+                    "Words from a window's title or program name, to see its numbered targets.",
                 },
                 question: {
                   type: "string",
                   description:
-                    "Optional visual focus question for the local vision model, e.g. 'what error dialog is shown' or 'which numbered box saves the file'.",
+                    "What to look for, e.g. 'what error dialog is shown' or 'which numbered box saves the file'.",
                 },
               },
             },

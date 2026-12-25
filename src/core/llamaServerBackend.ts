@@ -72,6 +72,7 @@ import {
   verifyManagedLoraFile,
 } from "./llamaServerBackend/capabilitiesAndArgs.ts";
 import { ManagedLlamaChatSession } from "./llamaServerBackend/chatSession.ts";
+import { chatSlotOf } from "./llamaServerBackend/chatSlot.ts";
 import {
   executeManagedLlamaChatStep,
   postChatCompletionRequest,
@@ -111,6 +112,7 @@ import {
   executeSlot0PrefixPrewarm,
   SharedBootCoordinator,
   waitForManagedLlamaHealth,
+  readAheadIfIdle,
   type Slot0PrewarmHost,
 } from "./llamaServerBackend/slotPrewarm.ts";
 import {
@@ -218,7 +220,6 @@ export {
   type Qwen3OmniThinkerLaunchPlanResult,
 } from "./llamaServerBackend/resourceFootprint.ts";
 export {
-  buildSlot0PrewarmPayload,
   computeSlot0PrewarmFingerprint,
 } from "./llamaServerBackend/slotPrewarm.ts";
 export {
@@ -305,7 +306,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   readonly locality = "local-loopback" as const;
 
   private readonly opts: ManagedLlamaServerBackendOptions;
-  private readonly fetchImpl: typeof fetch;
+  /** @internal */ readonly fetchImpl: typeof fetch;
   private readonly spawnImpl: ManagedLlamaSpawnFn;
   private readonly portAllocator: () => Promise<number>;
   private readonly now: () => number;
@@ -355,7 +356,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
   private slot0PrewarmAbort: AbortController | null = null;
   private lastPrewarmedPrefixFingerprint: string | null = null;
   private readonly hostRamKvTierManager: HostRamKvTierManager;
-  private slot0FlushGuard: Slot0ThinkingFlushGuard;
+  /** @internal */ slot0FlushGuard: Slot0ThinkingFlushGuard;
   private specAcceptanceTracker = new SpeculativeAcceptanceTracker({ specType: "none" });
   private runningActiveSpecType = "none";
   private runningActiveDraftModelPath: string | null = null;
@@ -1359,6 +1360,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           supportsAudioInput: built.supportsAudioInput,
           parallelSlots: built.parallelSlots,
           kvUnified: built.kvUnified,
+          cacheRamMb: built.cacheRamMb,
           jinjaEnabled: built.jinjaEnabled,
           reasoningBudget: built.reasoningBudget,
           modelSupportsThinking: built.modelSupportsThinking,
@@ -1737,7 +1739,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     );
   }
 
-  /** Attaches or clears the provider supplying the immutable static prompt + core tools for slot-0 KV prewarm. */
+  /** Attaches or clears the provider supplying what his next message goes on from. */
   setSlot0PrewarmProvider(provider: Slot0PrewarmProvider | null): void {
     this.slot0PrewarmProvider = provider;
   }
@@ -1763,42 +1765,47 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       setLastPrewarmedPrefixFingerprint: (fp) => {
         this.lastPrewarmedPrefixFingerprint = fp;
       },
-      postChatCompletion: (conn, baseBody, signal, acceptHeader, requestOpts) =>
-        this.postChatCompletion(conn, baseBody, signal, acceptHeader, requestOpts),
+      fetchImpl: this.fetchImpl,
+      runChatStep: (conn, step) => this.runChatStep(conn, step),
       resolveWordLogitBias: (conn, words, signal) =>
         this.resolveWordLogitBias(conn, words, signal),
     };
   }
 
-  private scheduleBackgroundSlot0Prewarm(conn: RunningConnection): void {
-    const provider = this.slot0PrewarmProvider;
-    if (!provider || this.isEffectiveHandsOff() || this.opts.gpuBusy?.() === true || this.activeTurns > 0) {
-      return;
-    }
+  /** Runs one reading ahead, in place of the one before. His message ends it, and so does `signal`. */
+  private async reading<T>(read: (stop: AbortSignal) => Promise<T>, signal?: AbortSignal) {
     this.cancelPendingSlot0Prewarm();
     const ctrl = new AbortController();
     this.slot0PrewarmAbort = ctrl;
-    void Promise.resolve()
-      .then(async () => {
-        if (ctrl.signal.aborted || this.conn !== conn || this.activeTurns > 0) return;
-        const spec = await provider();
-        if (ctrl.signal.aborted || this.conn !== conn || this.activeTurns > 0) return;
-        await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, spec, {
-          signal: ctrl.signal,
-        });
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (this.slot0PrewarmAbort === ctrl) {
-          this.slot0PrewarmAbort = null;
-        }
-      });
+    try {
+      return await read(signal ? AbortSignal.any([signal, ctrl.signal]) : ctrl.signal);
+    } finally {
+      if (this.slot0PrewarmAbort === ctrl) this.slot0PrewarmAbort = null;
+    }
+  }
+
+  private scheduleBackgroundSlot0Prewarm(conn: RunningConnection): void {
+    const provider = this.slot0PrewarmProvider;
+    if (!provider || this.isEffectiveHandsOff() || this.activeTurns > 0) return;
+    void this.reading(async (signal) => {
+      await Promise.resolve();
+      const free = (): boolean => !signal.aborted && this.conn === conn && this.activeTurns === 0;
+      const spec = free() ? await provider() : null;
+      if (free()) await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, spec, { signal });
+    }).catch(() => undefined);
+  }
+
+  /** See `ChatSessionLike.readAhead`. */
+  async readAhead(start: Slot0PrewarmSpec, signal?: AbortSignal): Promise<boolean> {
+    const { conn } = this;
+    if (!conn || this.activeTurns > 0) return false;
+    return this.reading((stop) => readAheadIfIdle(this.slot0PrewarmHost(), conn, start, stop), signal);
   }
 
   /**
-   * Explicitly prewarms slot 0's in-RAM KV prefix (and per-model `FIRST_PERSON_WORDS` `/tokenize`
-   * cache) with the immutable static system prompt + canonical core tool schemas so the user's
-   * very first turn hits warm KV cache immediately. Strictly abort-safe and zero-disk-write.
+   * For a sign that he is about to write: starts the server if need be and has it read what his
+   * message will go on from, so that only the message itself is left to read. In mid-conversation
+   * the server has all that already, and nothing is done. Abort-safe and zero-disk-write.
    */
   async prewarmSlot0Prefix(
     spec?: Slot0PrewarmSpec | null,
@@ -1817,6 +1824,10 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     if (!cfg.enabled) {
       return { warmed: false, skippedReason: "disabled", elapsedMs: 0 };
     }
+    if (options.force !== true && this.conn && chatSlotOf(this.conn).holdsConversation()) {
+      this.scheduleIdleUnload();
+      return { warmed: true, skippedReason: "holds-conversation", elapsedMs: 0 };
+    }
     const resolvedSpec = spec !== undefined ? spec : await this.slot0PrewarmProvider?.();
     if (!resolvedSpec || !resolvedSpec.systemPrompt.trim()) {
       return { warmed: false, skippedReason: "empty-prompt", elapsedMs: 0 };
@@ -1824,23 +1835,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     const conn = await this.ensureStarted(options.signal, { forActiveTurn: true });
     // A server that ran already is about to be used: its idle time begins anew.
     this.scheduleIdleUnload();
-    this.cancelPendingSlot0Prewarm();
-    const ctrl = new AbortController();
-    this.slot0PrewarmAbort = ctrl;
-    const combinedSignal = options.signal
-      ? AbortSignal.any([options.signal, ctrl.signal])
-      : ctrl.signal;
-    try {
-      return await executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, resolvedSpec, {
-        signal: combinedSignal,
-        force: options.force,
-        warmTokenize: options.warmTokenize,
-      });
-    } finally {
-      if (this.slot0PrewarmAbort === ctrl) {
-        this.slot0PrewarmAbort = null;
-      }
-    }
+    const read = (signal: AbortSignal): Promise<Slot0PrewarmResult> =>
+      executeSlot0PrefixPrewarm(this.slot0PrewarmHost(), conn, resolvedSpec, { ...options, signal });
+    return this.reading(read, options.signal);
   }
 
   /**

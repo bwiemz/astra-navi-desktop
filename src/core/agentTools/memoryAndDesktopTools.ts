@@ -697,13 +697,13 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
 
     [TOOLS.activateSkill]: defineChatSessionFunction({
       description:
-        "Discover or explicitly activate an agentskills.io SKILL.md skill when the user asks to use one. Imported skills require user confirmation, taint the turn local-only, and never grant tool permissions.",
+        "List skills (SKILL.md), or activate one when the user asks to use it. Imported skills require user confirmation, keep the turn local-only, and never grant tool permissions.",
       params: {
         type: "object",
         properties: {
           action: { type: "string", enum: ["list", "activate", "read_resource"] },
           name: { type: "string", description: "Skill ID/name from list" },
-          resource: { type: "string", description: "Relative resource path when action is read_resource" },
+          resource: { type: "string", description: "For read_resource: relative path" },
         },
         required: ["action"],
       },

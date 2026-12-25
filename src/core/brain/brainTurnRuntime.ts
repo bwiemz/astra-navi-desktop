@@ -81,6 +81,7 @@ import type { WorkflowRecorder } from "../workflowRecorder.ts";
 import type { VHarnessTurnHandle } from "../vharnessKernel.ts";
 import type { ToolPresence } from "../workPresenceHost.ts";
 import type { characterOverrideFromConfig } from "../characterLayer.ts";
+import type { FittingToolsState } from "./brainPromptAssembly.ts";
 import type { createBeforeModelStepHelper } from "./brainToolLoopHelpers.ts";
 import type {
   BrainDeps,
@@ -281,6 +282,8 @@ export interface BrainTurnRuntime {
   readonly agentSpecMonitor: AgentSpecMonitor;
   readonly approvalBudget: ApprovalBudgetCircuitBreaker;
   readonly deferredCatalog: DeferredToolCatalog;
+  /** Tools of the last turn which the catalogue has not taken up: it does when it is read. */
+  uncataloguedTools: ChatSessionModelFunctions | null;
   lastEmittedBudgetTripGen: number;
   activeTurnApprovalBudgetPaused: boolean;
   readonly evidenceStancePolicy: EvidenceAnchoredStanceController;
@@ -369,7 +372,11 @@ export interface BrainTurnRuntime {
     host: ToolHost,
     builtInTools: ChatSessionModelFunctions,
   ): Promise<ChatSessionModelFunctions>;
-  fitting(all: ChatSessionModelFunctions, message: QueuedMessage): Promise<ChatSessionModelFunctions>;
+  fitting(
+    all: ChatSessionModelFunctions,
+    message: QueuedMessage,
+    ahead?: FittingToolsState,
+  ): Promise<ChatSessionModelFunctions>;
   isBeingWritten(turn: AbortSignal | undefined): boolean;
   noteCutCall(
     tool: string,
