@@ -29,6 +29,8 @@ import android.widget.TextClock;
 import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import app.astranavi.core.QuestionFacts;
+import app.astranavi.core.QuestionFacts.Tone;
 
 /**
  * The watch: one thing on a page. Her page comes first and has one large button to talk to her, or
@@ -104,7 +106,8 @@ public final class WatchMainActivity extends Activity {
     private String postponedHandoff = "";
     private long shownAt;
     private long readAt;
-    private TextView questionCommand;
+    /** The last thing to read above the answers. */
+    private View questionEnd;
 
     /** Until when the code on the page is good, and the next look whether it was typed. */
     private long codeUntil;
@@ -193,7 +196,7 @@ public final class WatchMainActivity extends Activity {
         if (!draft.trim().equals(outgoing)) outgoing = "";
         ambientController.rest(frame);
         page = next;
-        questionCommand = null;
+        questionEnd = null;
         codeUntil = 0L;
         scroll.removeCallbacks(codeLook);
         // The code is typed on another device, which takes longer than a watch stays lit.
@@ -562,20 +565,44 @@ public final class WatchMainActivity extends Activity {
                                     next.attempts)),
                     4f);
         }
+        FactWords words = new FactWords(this);
+        if (next.facts != null) addFacts(col, next, words);
+        else if (!next.command.isEmpty()) {
+            WatchUi.add(col, WatchUi.small(this, getString(R.string.fact_none)), 6f);
+        }
         boolean fits = true;
         if (!next.command.isEmpty()) {
-            WatchUi.add(col, WatchUi.small(this, getString(R.string.ask_runs)), 8f);
-            questionCommand = WatchUi.command(this, next.command);
-            fits = onTwoPages(questionCommand, col);
-            WatchUi.add(col, questionCommand, 4f);
+            boolean change = next.facts != null && next.facts.isChange;
+            int what = change ? R.string.ask_changes : R.string.ask_runs;
+            WatchUi.add(col, WatchUi.small(this, getString(what)), 8f);
+            TextView command = WatchUi.command(this, next.command);
+            fits = onTwoPages(command, col);
+            WatchUi.add(col, command, 4f);
+        }
+        if (next.facts != null) {
+            for (String warning : next.facts.warnings(words)) {
+                WatchUi.add(col, WatchUi.fact(this, next.shown(warning), Tone.CARE), 6f);
+            }
         }
         if (!next.where.isEmpty()) {
             WatchUi.add(
                     col, WatchUi.small(this, getString(R.string.ask_where, next.where)), 6f);
         }
-        if (!next.why.isEmpty()) {
-            WatchUi.add(col, WatchUi.small(this, getString(R.string.ask_why, next.why)), 4f);
+        String why = next.why;
+        if (next.facts != null && !next.facts.reasons().isEmpty()) {
+            why = String.join("\n", next.facts.reasons());
         }
+        if (!why.isEmpty()) {
+            WatchUi.add(
+                    col,
+                    WatchUi.small(this, getString(R.string.ask_why, next.shown(why))),
+                    4f);
+        }
+        if (next.facts != null && !next.facts.herWords.isEmpty()) {
+            String says = getString(R.string.ask_says, next.shown(next.facts.herWords));
+            WatchUi.add(col, WatchUi.small(this, says), 4f);
+        }
+        questionEnd = next.command.isEmpty() ? null : col.getChildAt(col.getChildCount() - 1);
         if (next.mayAnswer() && fits) {
             // The answers exist only for a question that may be answered here.
             WatchUi.add(
@@ -586,17 +613,40 @@ public final class WatchMainActivity extends Activity {
             WatchUi.add(
                     col,
                     WatchUi.button(
-                            this, R.string.ask_allow, WatchUi.Level.FILLED, v -> answer(true)),
+                            this,
+                            R.string.ask_allow,
+                            next.facts != null && next.facts.undoTone == Tone.FINAL
+                                    ? WatchUi.Level.FINAL
+                                    : WatchUi.Level.FILLED,
+                            v -> answer(true)),
                     6f);
         } else {
             int where = next.pcOnly ? R.string.ask_on_pc : R.string.ask_on_phone;
-            int why = next.pcOnly ? R.string.ask_on_pc_why : R.string.ask_on_phone_why;
+            String reason =
+                    getString(next.pcOnly ? R.string.ask_on_pc_why : R.string.ask_on_phone_why);
+            if (next.pcOnly && next.facts != null) {
+                String told = next.facts.pcOnlyReason(words);
+                if (!told.isEmpty()) reason = next.shown(told);
+            }
             WatchUi.add(col, WatchUi.title(this, getString(where)), 12f);
-            WatchUi.add(col, WatchUi.small(this, getString(why)), 4f);
+            WatchUi.add(col, WatchUi.small(this, reason), 4f);
         }
         WatchUi.add(
                 col, WatchUi.button(this, R.string.later, WatchUi.Level.TEXT, v -> putOff()), 2f);
         scroll.post(this::noteHowFarRead);
+    }
+
+    /** What the PC has checked, in the order every screen shows it. */
+    private void addFacts(LinearLayout col, WatchQuestion next, FactWords words) {
+        QuestionFacts facts = next.facts;
+        addFact(col, R.string.fact_touches, next.shown(facts.touches(words)), Tone.PLAIN);
+        addFact(col, R.string.fact_undo, next.shown(facts.undo(words)), facts.undoTone);
+        addFact(col, R.string.fact_sent, next.shown(facts.sent(words)), facts.sentTone);
+    }
+
+    private void addFact(LinearLayout col, int label, String text, Tone tone) {
+        WatchUi.add(col, WatchUi.small(this, getString(label)), 8f);
+        WatchUi.add(col, WatchUi.fact(this, text, tone), 1f);
     }
 
     private boolean onTwoPages(TextView command, LinearLayout col) {
@@ -611,8 +661,8 @@ public final class WatchMainActivity extends Activity {
     }
 
     private void noteHowFarRead() {
-        if (page != Page.QUESTION || questionCommand == null || readAt != 0L) return;
-        int end = questionCommand.getBottom();
+        if (page != Page.QUESTION || questionEnd == null || readAt != 0L) return;
+        int end = questionEnd.getBottom();
         if (end > 0 && end <= scroll.getScrollY() + scroll.getHeight()) {
             readAt = SystemClock.uptimeMillis();
         }
