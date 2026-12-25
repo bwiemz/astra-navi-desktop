@@ -541,6 +541,16 @@ describe("what is looked at on the disk", () => {
     expect(whereabouts([], null)("out")).toBe(false);
   });
 
+  it("does not depend on how deep the folder of the turn is", () => {
+    const usual = Array.from({ length: 2_000 }, (_, at) => `src/part${at % 90}/file${at}.ts`);
+    for (const deep of [dir, join(dir, "far/down/".repeat(40))]) {
+      const isIn = whereabouts(usual, { workspace: deep, home: dir });
+      expect(isIn("dist")).toBe(false);
+      expect(isIn("src/part7")).toBe(true);
+      expect(isIn("*")).toBe(false);
+    }
+  });
+
   it("tells a path in a folder from one beside it", () => {
     const place = { workspace: dir, home: dir };
     expect(whereabouts(["out/a.txt"], place)("out")).toBe(true);
