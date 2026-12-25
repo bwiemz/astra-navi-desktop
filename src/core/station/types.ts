@@ -6,6 +6,8 @@ import type {
   MissionInboxSnapshot,
   WhereWereWeReport,
 } from "../../shared/missionInbox.ts";
+import { QUESTION_WORDS } from "../../shared/plainWords.ts";
+import type { QuestionFacts } from "../../shared/questionFacts.ts";
 import type {
   CompanionSenses,
   DndReason,
@@ -28,6 +30,7 @@ import type { PinnedMissionView } from "../missionPlan.ts";
 import type { CompanionPostureName, MoodStateChannel } from "../moodStream.ts";
 import type { PostureHint } from "../multimodal.ts";
 import type { CameraBorrowPurpose } from "../phone.ts";
+import { cardFacts } from "../questionFacts.ts";
 import type {
   VoiceStreamAudioFrame,
   VoiceStreamTurnHandler,
@@ -110,12 +113,27 @@ export function isPcOnlyApprovalCard(
   return false;
 }
 
+const isThisPc = (where: string): boolean => where === "this PC" || where === "here";
+
 export function annotateApprovalCard(
   card: StationApprovalCard,
-): StationApprovalCard & { pcOnly: boolean } {
+): StationApprovalCard & { pcOnly: boolean; facts: QuestionFacts } {
+  const pcOnly = isPcOnlyApprovalCard(card);
+  const facts =
+    card.facts ??
+    cardFacts({
+      title: card.title,
+      command: card.command,
+      ...(card.sensitive === undefined ? {} : { sensitive: card.sensitive }),
+      ...(isThisPc(card.where) ? {} : { elsewhere: card.where }),
+    });
   return {
     ...card,
-    pcOnly: isPcOnlyApprovalCard(card),
+    pcOnly,
+    facts:
+      pcOnly && !facts.pcOnly
+        ? { ...facts, pcOnly, pcOnlyReason: QUESTION_WORDS.onlyAtPc }
+        : facts,
   };
 }
 

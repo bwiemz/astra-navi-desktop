@@ -5,6 +5,7 @@ import type {
   InferenceLocalityView,
   PermissionDecision,
 } from "../../shared/ipc.ts";
+import type { QuestionFacts } from "../../shared/questionFacts.ts";
 import type { WorkPresencePort } from "../../shared/workPresence.ts";
 import type { WhiteBoxTurnProbeEventView } from "../../shared/v90WhiteBoxProbesIpc.ts";
 import type { ToolHost } from "../agentTools.ts";
@@ -127,6 +128,7 @@ export interface BrainPermissionQuestionRequest extends RequestSummary {
   risk?: PermissionRiskLevel;
   toolName?: string;
   actionPreview?: ActionPreview;
+  facts?: QuestionFacts;
   notRememberedForChat?: boolean;
 }
 

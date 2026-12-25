@@ -730,11 +730,9 @@ export function buildMissionControlSnapshot(
   },
 ): MissionControlM4Snapshot {
   const pendingCards = remoteOverride?.pendingCards ?? deps.approvalDesk()?.allCards() ?? [];
-  const cardByMissionId = new Map<string, string>();
+  const cardByMissionId = new Map<string, ApprovalCard>();
   for (const card of pendingCards) {
-    if (!cardByMissionId.has(card.missionId)) {
-      cardByMissionId.set(card.missionId, card.id);
-    }
+    if (!cardByMissionId.has(card.missionId)) cardByMissionId.set(card.missionId, card);
   }
 
   const missions: MissionDagView[] = (remoteOverride?.missions ?? deps.board()?.list() ?? []).map((mission) => {
@@ -759,7 +757,8 @@ export function buildMissionControlSnapshot(
       };
     });
 
-    const pendingApprovalId = cardByMissionId.get(mission.id) ?? null;
+    const pendingCard = cardByMissionId.get(mission.id);
+    const pendingApprovalId = pendingCard?.id ?? null;
     const isTerminal = mission.state === "completed" || mission.state === "cancelled";
     const canPauseOrCancel = !isTerminal;
     const canResume = mission.state === "blocked";
@@ -782,6 +781,7 @@ export function buildMissionControlSnapshot(
       edges: buildMissionDagEdges(mission.steps),
       thread: [...(mission.thread ?? [])].slice(-25),
       pendingApprovalId,
+      pendingApprovalFacts: pendingCard?.facts ?? null,
       canApprove: pendingApprovalId !== null && mission.state === "awaiting_approval",
       canPauseOrCancel,
       canResume,

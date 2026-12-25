@@ -14,6 +14,7 @@ import type {
   AttachedPresenceSnapshot,
 } from "../../daemon/attachedClient.ts";
 import type { AstraDaemon } from "../../daemon/runtime.ts";
+import { questionFactRows, type QuestionFacts } from "../../shared/questionFacts.ts";
 import type { PluginSandboxPlatformSummary } from "../../shared/wasmPluginSandbox.ts";
 import {
   createCleanTaintLineageSnapshot,
@@ -155,12 +156,18 @@ export async function askAboutMissionStepHelper(deps: {
     where: string;
     command: string;
     reason: string;
+    facts?: QuestionFacts;
   };
   sensitive: boolean;
   signal: AbortSignal;
   mainWindow: BaseWindow | null;
 }): Promise<boolean | null> {
   const { card, sensitive, signal, mainWindow } = deps;
+  const facts = card.facts
+    ? `\n\n${questionFactRows(card.facts)
+        .map((row) => `${row.label.replace(/[^?]$/, "$&:")} ${row.text}`)
+        .join("\n")}`
+    : "";
   const options: Electron.MessageBoxOptions = {
     type: sensitive ? "warning" : "question",
     buttons: ["Allow this step", "Do not allow"],
@@ -168,7 +175,7 @@ export async function askAboutMissionStepHelper(deps: {
     cancelId: 1,
     title: "Astra Navi: a mission is waiting for you",
     message: `Mission "${card.mission}", step ${card.step} of ${card.steps}: ${card.title}`,
-    detail: `On ${card.where}:\n${card.command}\n\n${card.reason}${sensitive ? "\n\nThis touches a place where passwords or keys are kept, so it can only be answered here." : ""}`,
+    detail: `On ${card.where}:\n${card.command}${facts}\n\n${card.reason}${sensitive ? "\n\nThis touches a place where passwords or keys are kept, so it can only be answered here." : ""}`,
     noLink: true,
     signal,
   };

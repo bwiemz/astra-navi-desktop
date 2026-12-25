@@ -1,0 +1,108 @@
+import { QUESTION_WORDS } from "./plainWords.ts";
+
+/**
+ * What a question says about itself on every screen: the desktop, the workbench, the phone
+ * and the watch. The words are the checker's (`src/core/questionFacts.ts`), never the
+ * model's; what the model wrote stands apart in `herWords`. An answer that is not certain
+ * says so, and is shown as the worse of the two.
+ */
+
+/** How an answer is drawn: `ok` calm, `care` amber, `final` for what cannot be taken back. */
+export type FactTone = "plain" | "ok" | "care" | "final";
+
+export interface UndoFact {
+  answer: "yes" | "nothing" | "no" | "unknown";
+  text: string;
+  tone: FactTone;
+  /** Until when, when the answer is a yes with an end. */
+  detail: string | null;
+}
+
+export interface SentFact {
+  /** `page`: only to the web page that is open. */
+  answer: "yes" | "no" | "page" | "unknown";
+  text: string;
+  tone: FactTone;
+  /** Internet addresses written in the command. There may be others. */
+  hosts: string[];
+}
+
+export interface QuestionFacts {
+  version: 1;
+  /** The question in one sentence. */
+  title: string;
+  /** What she wrote about it herself: her claim, not a fact. */
+  herWords: string | null;
+  touches: {
+    text: string;
+    /** The folders and files by name, as far as they are certain. */
+    places: string[];
+    /** Files counted on the disk as the question was put; null when nothing was counted. */
+    count: number | null;
+  };
+  undo: UndoFact;
+  sent: SentFact;
+  exact: {
+    kind: "command" | "change" | "none";
+    label: string;
+    /** Whole, never shortened; a character that does not show is written as `<U+202E>`. */
+    text: string;
+  };
+  /** Only the PC may answer. */
+  pcOnly: boolean;
+  pcOnlyReason: string | null;
+  /** It touches passwords, keys or another private place. */
+  privateData: boolean;
+  /** What makes the text below easy to misread. */
+  warnings: string[];
+}
+
+type UndoWords = Omit<UndoFact, "detail"> & { detail?: string };
+
+export const UNDO = {
+  copy: {
+    answer: "yes",
+    text: "Yes. She keeps a copy first.",
+    tone: "ok",
+    detail: "The copy is kept until newer copies need its room.",
+  },
+  bin: { answer: "yes", text: "Yes, until you empty the bin.", tone: "ok" },
+  cancel: { answer: "yes", text: "Yes. You can cancel it again.", tone: "ok" },
+  nothing: { answer: "nothing", text: "Nothing is changed.", tone: "ok" },
+  gone: { answer: "no", text: "No. They are gone afterwards.", tone: "final" },
+  goneOne: { answer: "no", text: "No. It is gone afterwards.", tone: "final" },
+  final: { answer: "no", text: "No. It can't be taken back afterwards.", tone: "final" },
+  unknown: { answer: "unknown", text: "I can't tell. Treat it as a no.", tone: "care" },
+} as const satisfies Record<string, UndoWords>;
+
+export const SENT = {
+  internet: { answer: "yes", text: "Yes, to the internet", tone: "plain" },
+  people: { answer: "yes", text: "Yes, to other people or a service outside", tone: "plain" },
+  otherPc: { answer: "yes", text: "Yes, to your other PC", tone: "plain" },
+  phone: { answer: "yes", text: "Yes, to your phone", tone: "plain" },
+  brain: {
+    answer: "yes",
+    text: "Yes, what she finds goes to her brain, which is not on this PC",
+    tone: "plain",
+  },
+  page: { answer: "page", text: "Only to the page that is open", tone: "plain" },
+  nothing: { answer: "no", text: "No, everything stays on your PC", tone: "plain" },
+  unknown: { answer: "unknown", text: "I can't tell. Treat it as a yes.", tone: "care" },
+} as const satisfies Record<string, Omit<SentFact, "hosts">>;
+
+export interface FactRow {
+  id: "touches" | "undo" | "sent";
+  label: string;
+  text: string;
+  tone: FactTone;
+}
+
+/** The three lines under the question, in the order every screen shows them. */
+export function questionFactRows(facts: QuestionFacts): FactRow[] {
+  const { touches, undo, sent } = facts;
+  return [
+    { id: "touches", label: QUESTION_WORDS.touches, text: touches.text, tone: "plain" },
+    { id: "undo", label: QUESTION_WORDS.undo, text: undo.text, tone: undo.tone },
+    { id: "sent", label: QUESTION_WORDS.sent, text: sent.text, tone: sent.tone },
+  ];
+}

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
+import type { QuestionFacts } from "../../shared/questionFacts.ts";
 import { replaceInternalCaptain } from "../characterLayer.ts";
 import { disclosedKindsForTool } from "../costAudit.ts";
 import {
@@ -20,11 +21,15 @@ import {
   TOOLS,
   toolVerdict,
   worksHisDesktop,
+  type ActionPreview,
   type PolicyContext,
+  type RequestSummary,
+  type Verdict,
 } from "../permissions.ts";
 import {
   type QuarantinedExtractResult,
 } from "../quarantinedReader.ts";
+import { requestFacts, toolQuestionFacts } from "../questionFacts.ts";
 import { describeRequest } from "../requestWords.ts";
 import {
   classifyApprovalRisk,
@@ -68,6 +73,42 @@ import {
   TOO_MANY_NOES,
 } from "./constants.ts";
 import type { ToolHost } from "./types.ts";
+
+/** The plain facts beside a question. They only inform: failing to work them out stops nothing. */
+async function factsOf(
+  host: ToolHost,
+  toolName: string,
+  input: unknown,
+  summary: RequestSummary,
+  verdict: Extract<Verdict, { decision: "ask" }>,
+  preview: ActionPreview,
+): Promise<QuestionFacts> {
+  const question = {
+    title: summary.title,
+    detail: String(summary.detail),
+    diff: summary.diff ?? null,
+    sensitive: verdict.sensitive,
+    toolName,
+  };
+  const policy = host.policy();
+  const thinksHere = host.thinksHere?.();
+  return toolQuestionFacts(
+    { ...question, input, preview },
+    {
+      policy: host.exclusionPolicy ? { ...policy, exclusionPolicy: host.exclusionPolicy } : policy,
+      ...(host.snapshotBeforeChange
+        ? {
+            copiesKept: async () => {
+              await host.snapshotsAvailable?.();
+              return true;
+            },
+          }
+        : {}),
+      ...(thinksHere === undefined ? {} : { thinksHere }),
+      boxed: host.microSandbox === true,
+    },
+  ).catch(() => requestFacts({ ...question, note: summary.note, actionPreview: preview }));
+}
 
 /**
  * She has taken a picture of the screen, or of a window on it, and what it showed may
@@ -553,6 +594,8 @@ export function gate<Input>(
               // Looking and reading the clipboard are the same question every time.
               toolName === TOOLS.lookAtScreen ||
               (toolName === TOOLS.clipboard && summary.title.startsWith("Let her read"))),
+          // With nobody to ask, the question is never seen.
+          ...(host.nobodyToAsk ? {} : { facts: await factsOf(host, toolName, input, summary, verdict, actionPreview) }),
         };
         const allowed = await host.ask(question);
         if (!allowed && !host.nobodyToAsk && host.wasSpokenOver?.(question)) {
