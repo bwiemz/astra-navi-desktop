@@ -163,7 +163,11 @@ final class WearPhoneRelayClient {
         return dispatchEnvelope(context, env);
     }
 
-    static RelayAttempt relayPttText(Context context, String text) {
+    /**
+     * @param pc the PC these words were said to: a phone that belongs to another one refuses them
+     * @param id the one they were sent to the PC with, which may have them without having answered
+     */
+    static RelayAttempt relayPttText(Context context, String text, String pc, String id) {
         if (text == null || text.trim().isEmpty()) {
             return record(
                     context,
@@ -171,7 +175,11 @@ final class WearPhoneRelayClient {
         }
         String clipped = text.trim();
         if (clipped.length() > 2000) clipped = clipped.substring(0, 2000);
-        String env = buildEnvelope("ptt", "", false, false, clipped, "");
+        String env =
+                meantFor(
+                        pc,
+                        WatchTalk.hash(context),
+                        buildEnvelope("ptt", id, false, false, clipped, ""));
         return dispatchEnvelope(context, env);
     }
 
@@ -233,6 +241,17 @@ final class WearPhoneRelayClient {
                 return null;
             }
             return json;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /** The phone passes words on to this PC only, and the PC takes them only from a watch that may talk. */
+    private static String meantFor(String pc, String talkFor, String env) {
+        try {
+            return env == null
+                    ? null
+                    : new JSONObject(env).put("pc", pc).put("talkFor", talkFor).toString();
         } catch (Exception ignored) {
             return null;
         }

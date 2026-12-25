@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "generatedAt": "2026-12-25T11:27:53.416Z",
-  "attestedCommit": "b3df83632749b818565694299b17e8d6d5d2d0e7",
+  "generatedAt": "2026-12-25T16:36:47.725Z",
+  "attestedCommit": "305da236c06420feaf7a823ed37861bbe7531120",
   "tierCounts": {
     "A": 84,
     "B": 100,
@@ -2055,23 +2055,28 @@
       "claimId": "CLM-91",
       "tier": "B",
       "status": "verified",
-      "attestedCommit": "b3df83632749b818565694299b17e8d6d5d2d0e7",
-      "attestedAt": "2026-12-25T11:27:53.416Z",
-      "rowDigest": "8dc56617c5d6ca378d7bca8d0ff173dda9e375164b30933519dcb1e162cf749a",
+      "attestedCommit": "305da236c06420feaf7a823ed37861bbe7531120",
+      "attestedAt": "2026-12-25T16:36:47.725Z",
+      "rowDigest": "5256498f7202af5f9d05fb4ff2dd03cb153677ba1a25b03539815ce14f989c08",
       "citedFiles": {
         "ios-app/Package.swift": "4a0a536f4e344613a235a3f9e595cfda27bec89a39fd5d07f60f4b5a4f51adf9",
         "ios-app/Sources/AstraWatchStation/WatchAudioBridge.swift": "f02021ff11059a156e5f998a51086843cdd98b8f21c5bd1e2dbc338dcd25aecc",
         "ios-app/Sources/AstraWatchStation/WatchStationView.swift": "1c3bfcc2fdbc83ea79aefcf14c5846277146afb0a067873858c44f3aa331f30c",
-        "README.md": "f769a16ebe0724c8e908e6ce517d30e7ee8e645c69009eff2d7f5ec671e30bb9",
+        "README.md": "81373702b0e84133c4205c3748b8f27036b79242037142e6e825e2ed8134faac",
         "scripts/build-wear.sh": "65e89df12bf9474d622efe905116b952e14a56d70b2779e7ac7f61e3bf7b718d",
-        "tests/androidCompanionSecurity.test.ts": "90c5f879e7ff66975eaf58b02433158b71baa2d71b0ce878d964b4f34148d097",
+        "src/core/station/talkPermissions.ts": "384504cba6bb3b774046b01d60472e7c16296d48a5978a9c7e9d7977e7cf8e64",
+        "src/core/station/watchTalk.ts": "185ef01f7bcf075e4d4151b09462f518805e627a41b3eaba1c1a378b314748c4",
+        "tests/androidCompanionSecurity.test.ts": "52724913c7a2b41c09f4a93d2012ffb5e6dd719a7608d01f6f983fafe368b01a",
+        "tests/androidScreensAndWords.test.ts": "10d66362fb246a3f405565ba932231aafa00fbe02b40fca902f507d079c3e6af",
         "tests/phoneOutboxRefusals.test.ts": "c1a35b79f1c862848749a42c5f15932f9422c90b8fcd00e3a863bd5d303cf1cc",
-        "wear-app/AndroidManifest.xml": "8a85531b11088aa065a8ce8ab4b5ddab1e0ed03f0848d75a9a3c2b2effc2a31c",
+        "tests/watchTalk.test.ts": "f3e52c4846bf0c509af82be2539473fe1960512c92c2d0aaf4074d72385699ba",
+        "wear-app/AndroidManifest.xml": "a24afef97e0d58fc6655500e48e3a00faeca601a2384a1ab4767d14f59eed151",
         "wear-app/java/app/astranavi/watch/WatchPinnedTls.java": "1f97b4f96030ae17f3e2d39de476c990aee1373e5cdb4feabbc29bcba0f544cb",
+        "wear-app/java/app/astranavi/watch/WatchTalk.java": "e8ee1a0688be4274cb79d574577e2c87b3554c0cc83efc6fad488ed84efd3ad2",
         "wear-app/java/app/astranavi/watch/WatchTokenVault.java": "414612f6cf8ae91ef5f6575c3678664e201c699b4ff91bf53395a9166fd66ede",
-        "wear-app/java/app/astranavi/watch/WearPhoneRelayClient.java": "22a4bf06123eb6c812e7915acf1239831c078020bf5b451850c357357f66bc73"
+        "wear-app/java/app/astranavi/watch/WearPhoneRelayClient.java": "e2cd8d8a14765bb04b0ad29f1d811daa0a28cb3284505819080bd8ace0c6afec"
       },
-      "attestationDigest": "c8df883b23d31b62976bf41c8fde5310f9c5b5f45bba8cd88d77d1cb2200eedf"
+      "attestationDigest": "e8ecde9e17237f3219371fc847587cad242214a09a48cb8df477139e96da29e6"
     },
     "CLM-92": {
       "claimId": "CLM-92",

@@ -212,17 +212,24 @@ describe("the microphone is on only while the screen says so", () => {
 
 describe("what a person has written is not lost", () => {
   it("when the PC cannot take it now: every way out of Talk is an answer or the list for the PC", () => {
-    const ask = method(phone("TalkScreen"), "private void askInWriting(String text)");
+    const ask = method(phone("TalkScreen"), "private void askInWriting(Outbox.Message message, ForPc pc)");
     const ways = ask.replaceAll("if (!activity.alive()) return;", "").split("return;");
     expect(ways.length).toBeGreaterThan(4);
     for (const way of ways.slice(0, -1)) {
-      expect(way).toMatch(/replied\(reply|activity\.enqueueNativeOutbox\(text\)|leaveForPc\(text\)/);
+      // The one other way out: the phone went to another PC meanwhile, and these words stay behind.
+      expect(way).toMatch(
+        /replied\(reply|Outbox\.keep\(activity\.prefs, message\)|leaveForPc\(message, pc\)|if \(!pc\.(?:still\(\)\) |whileStill\([^{]*\) *\{?\s*)$/,
+      );
     }
     expect(ways.at(-1)).toContain("State.REPLIED");
-    expect(method(phone("TalkScreen"), "private void leaveForPc(")).toContain("activity.enqueueNativeOutbox(text);");
+    expect(method(phone("TalkScreen"), "private void leaveForPc(")).toContain(
+      "if (!pc.whileStill(() -> Outbox.keep(activity.prefs, message))) return;",
+    );
+    // What is kept has the id it was sent with: the PC may have it although no answer came.
+    expect(ask).toContain('.put("id", message.id).put("text", message.text)');
     // The PC itself takes eight seconds to say that the answer comes later. Hung up on before
-    // that, it would get the same words twice.
-    const [, waits, hangsUp] = /"waitForReplyMs", ([\d_]+)\), ([\d_]+)\)/.exec(ask) ?? [];
+    // that, she would be asked in vain.
+    const [, waits, hangsUp] = /"waitForReplyMs", ([\d_]+)\), ([\d_]+), pc\)/.exec(ask) ?? [];
     expect(Number(hangsUp?.replaceAll("_", ""))).toBeGreaterThan(Number(waits?.replaceAll("_", "")));
   });
 
@@ -233,14 +240,22 @@ describe("what a person has written is not lost", () => {
     const adopt = method(main, "void adopt(String at, String print, String code)");
     inOrder(
       adopt,
-      "boolean other = belongsToAnother(print);",
-      "if (!isPairedWith(at, print)) {",
-      "if (other) forget.remove(KEY_OUTBOX);",
-      "if (other) OfflineTurnQueue.clearAll(this);",
-      "putString(KEY_FINGERPRINT, print)",
+      "if (belongsToAnother(print)) {",
+      "ForPc.leave(",
+      "Outbox.clear(prefs);",
+      "OfflineTurnQueue.clearAll(this);",
+      // Nor does the phone go on telling what the other PC was working on.
+      "CompanionStateStore.forgetPc(this);",
+      "belongTo(at, print);",
+      "} else {",
+      "belongTo(at, print);",
     );
-    expect(adopt.match(/KEY_OUTBOX/g)).toHaveLength(1);
+    expect(adopt.match(/Outbox\./g)).toHaveLength(1);
     expect(adopt.match(/clearAll\(/g)).toHaveLength(1);
+    expect(adopt.match(/forgetPc\(/g)).toHaveLength(1);
+    const belong = method(main, "private void belongTo(String at, String print)");
+    inOrder(belong, "if (!isPairedWith(at, print)) {", "putString(KEY_FINGERPRINT, print)");
+    expect(belong).not.toMatch(/Outbox\.|clearAll\(/);
     // Both ways of asking say so before the yes, with the number.
     const pairing = phone("PairingFlow");
     for (const question of ["void ask(int before,", "void confirmMeshPairing("]) {
@@ -264,6 +279,17 @@ describe("what a person has written is not lost", () => {
     const watch = withoutComments(read(`${APPS[1].java}/WatchMainActivity.java`));
     expect(method(watch, "private void showWrite(")).toContain("draft");
     expect(method(watch, "private void sent(")).toContain('draft = "";');
+    // Sent again, or by way of the phone, it is the same message to the PC.
+    const send = method(watch, "private void sendTextPttAsync(");
+    inOrder(send, "if (!prompt.equals(outgoing)) {", "newMessageId();", "String id = outgoingId;");
+    inOrder(send, "sendPushToTalkText(this, prompt, pc, id)", "relayPttText(this, prompt, pc, id)");
+    expect(method(watch, "private void sent(")).toContain('if (words.equals(outgoing)) outgoing = "";');
+    // Given up and written anew it is another one, or the PC would answer the first again.
+    inOrder(
+      method(watch, "LinearLayout open(Page next, Runnable back)"),
+      "draft = writing.getText().toString();",
+      'if (!draft.trim().equals(outgoing)) outgoing = "";',
+    );
   });
 
   it("when the phone is turned, or the same screen is asked for again", () => {
@@ -343,7 +369,9 @@ describe("first set-up", () => {
       method(phone("PairingFlow"), "void typeInstead()"),
       "top instanceof ConnectionScreens.Away",
       "getString(MainActivity.KEY_FINGERPRINT, null) == null",
-      "activity.setupScreen().type();",
+      "SetupScreen setup = activity.setupScreen();",
+      "while (activity.screens.top() != setup) activity.screens.back();",
+      "setup.type();",
       "new ConnectionScreens.Away(activity)",
     );
     inOrder(method(phone("SetupScreen"), "void type()"), "ways.open(true);", "Ui.type(address.input);");
@@ -403,22 +431,69 @@ describe("the home screen widget", () => {
   });
 });
 
+describe("the small talk widget", () => {
+  const layout = read("phone-app/res/layout/voice_widget.xml");
+  const provider = withoutComments(read(`${APPS[0].java}/VoiceWidgetProvider.java`));
+  const view = (id: string): string => new RegExp(`<(?:Text|Image)View[^>]*@\\+id/${id}"[^>]*>`).exec(layout)?.[0] ?? "";
+
+  it("ends a line that is too long with an ellipsis, in a size that can be read", () => {
+    const title = view("widget_title");
+    expect(title).toContain('android:ellipsize="end"');
+    expect(title).toContain('android:maxLines="2"');
+    // In dp: with the phone's large type the smallest size would grow until nothing fits.
+    expect(title).toMatch(/autoSizeMinTextSize="1[2-9]dp"/);
+  });
+
+  it("gives the words the room of her face and of the button's word where it is narrow", () => {
+    expect(view("widget_action_mic")).toContain('android:contentDescription="@string/widget_talk_label"');
+    expect(view("widget_action_mic")).toMatch(/layout_width="48dp"\s+android:layout_height="48dp"/);
+    expect(provider).toContain("boolean narrow = width < WITHOUT_LINE_DP + LINE_DP * text;");
+    for (const [id, when] of [
+      ["widget_voice_face", "narrow ? View.GONE : View.VISIBLE"],
+      ["widget_action", "narrow ? View.GONE : View.VISIBLE"],
+      ["widget_action_mic", "narrow ? View.VISIBLE : View.GONE"],
+    ]) {
+      expect(provider, id).toContain(`views.setViewVisibility(R.id.${id}, ${when});`);
+    }
+    // Both buttons start talking, and a widget that is made wider is drawn anew.
+    expect(provider.match(/setOnClickPendingIntent\(R\.id\.widget_action(?:_mic)?, talkPending\)/g)).toHaveLength(2);
+    expect(provider).toContain("public void onAppWidgetOptionsChanged(");
+  });
+});
+
+describe("a page that the person has open", () => {
+  it("is not closed by an answer that did not come, or by a second address", () => {
+    expect(method(phone("MainActivity"), "SetupScreen setupScreen()")).toContain("screens.find(SetupScreen.class)");
+    const setup = phone("SetupScreen");
+    expect(setup).toContain("if (!at.equals(connecting)) activity.connectUnpinned(at);");
+    expect(setup).toContain("if (activity.screens.top() == this) activity.screens.redraw();");
+    expect(setup.match(/activity\.screens\.redraw\(\)/g)).toHaveLength(1);
+  });
+
+  it("does not go on saying that it listens after it was left", () => {
+    expect(method(phone("TalkScreen"), "public void hidden()")).toContain("to(State.READY, \"\")");
+  });
+});
+
 describe("questions that decide something", () => {
   it("promises no command on a watch, which has no session to be given one with", () => {
-    // The day the watch can sign in, these texts are to say what it shows then.
+    // Being allowed to talk is no session. The day the watch gets one, these texts are to say
+    // what it shows then.
     const kept = javaFiles(APPS[1].java).flatMap((file) =>
       [...withoutComments(read(file)).matchAll(/WatchTokenVault\s*\.putToken\(([^;]*);/g)].map((m) => m[1] ?? ""),
     );
     expect(kept.length).toBeGreaterThan(0);
     for (const call of kept) expect(call).not.toContain("KEY_SESSION");
     const told = [
-      /- \*\*Watch app:\*\* Talking[^\n]*/.exec(read("CHANGELOG.md"))?.[0],
+      /- \*\*Watch app:\*\* You can talk[^\n]*/.exec(read("CHANGELOG.md"))?.[0],
       /\| \*\*Wear OS Watch Station\*\*[^\n]*/.exec(read("docs/CAPABILITIES.md"))?.[0],
       /\| CLM-91 \|[^\n]*/.exec(read("docs/CLAIMS.md"))?.[0],
     ];
     for (const text of told) {
       expect(text).toMatch(/sends? (?:you|the person) to (?:your|the) phone/);
       expect(text).not.toMatch(/page per question with the whole command|with the whole command before the answers/);
+      // And that nobody can talk from it before this was allowed on the phone.
+      expect(text).toMatch(/allow[\s\S]*on (?:your|a|the) (?:signed-in )?phone/);
     }
   });
 

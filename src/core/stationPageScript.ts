@@ -20,6 +20,7 @@ import { STATION_SCRIPT_RICH_TEXT } from "./stationPageScript/richText.ts";
 import { STATION_SCRIPT_SHEETS } from "./stationPageScript/sheets.ts";
 import { STATION_SCRIPT_THREAD } from "./stationPageScript/thread.ts";
 import { STATION_SCRIPT_VOICE_AND_OUTBOX } from "./stationPageScript/voiceAndOutbox.ts";
+import { STATION_SCRIPT_WATCH_TALK } from "./stationPageScript/watchTalk.ts";
 
 export const STATION_SCRIPT = [
   "\n" + STATION_SCRIPT_PREAMBLE,
@@ -32,5 +33,6 @@ export const STATION_SCRIPT = [
   STATION_SCRIPT_COMMANDS_AND_INBOX,
   STATION_SCRIPT_HANDOFF_AND_STREAM,
   STATION_SCRIPT_AUTH_AND_PAIRING,
+  STATION_SCRIPT_WATCH_TALK,
   STATION_SCRIPT_VOICE_AND_OUTBOX + "\n",
 ].join("\n");

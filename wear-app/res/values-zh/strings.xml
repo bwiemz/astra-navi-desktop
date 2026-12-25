@@ -21,6 +21,14 @@
     <string name="talk_too_short">太短了。请说完后再点按一次。</string>
     <string name="talk_no_microphone">Astra 需要麦克风才能听到你。可在手表设置中允许。</string>
     <string name="talk_mic_busy">麦克风现在不可用，你可以改用文字。</string>
+    <string name="allow_first">请在手机上打开 Astra，允许从这块手表和她说话。</string>
+    <string name="allow_show_code">显示代码</string>
+    <string name="allow_type">在手机上的 Astra 里输入</string>
+    <string name="allow_waiting">正在等待手机…</string>
+    <string name="allow_over">代码已过期，请显示新的代码。</string>
+    <string name="allow_done">现在可以和她说话了。</string>
+    <string name="allow_no_password">请先在电脑上设置名称和密码：在 Astra 的“设置”里，选择“手机与设备”。</string>
+    <string name="allow_old_pc">电脑上的 Astra 版本较旧。在电脑上更新后，就能从这里和她说话。</string>
     <string name="write">写给她</string>
     <string name="write_label">你的消息</string>
     <string name="write_send">发送</string>
@@ -69,5 +77,6 @@
     <string name="problem_sign_in">电脑需要确认是你本人，请在手机上操作。</string>
     <string name="problem_no_answer">电脑没有回应。</string>
     <string name="problem_phone_away">手机不在附近，请直接在手机上打开 Astra。</string>
+    <string name="problem_other_pc">这块手表现在属于另一台电脑，什么都没有发送。</string>
     <string name="problem_other">没有成功，请重试。</string>
 </resources>

@@ -37,9 +37,8 @@ import javax.net.ssl.HttpsURLConnection;
 import org.json.JSONObject;
 
 /**
- * Monitors opt-in Home/Away presence using Wi-Fi SSID/BSSID-hash and paired/connected
- * Home PC Bluetooth device identifiers, debounces transitions, and posts signed transitions
- * to Station's POST /api/phone/presence over certificate-pinned TLS.
+ * Opt-in Home/Away: compares the name of the Wi-Fi, and of the PC's Bluetooth, with what the person
+ * entered, waits out short changes, and tells the PC "home" or "away" over certificate-pinned TLS.
  *
  * Implemented as a JobService (zero FOREGROUND_SERVICE usage) in compliance with Android 15 limits.
  */
@@ -158,12 +157,10 @@ public final class PresenceMonitorService extends JobService {
     private static final class Observation {
         final String state; // "home" or "away"
         final String source; // "wifi", "bluetooth", "combined"
-        final String bssidHash;
 
-        Observation(String state, String source, String bssidHash) {
+        Observation(String state, String source) {
             this.state = state;
             this.source = source;
-            this.bssidHash = bssidHash;
         }
     }
 
@@ -177,19 +174,15 @@ public final class PresenceMonitorService extends JobService {
         if (address == null || fingerprint == null || token == null || token.isEmpty()) return;
 
         String homeSsid = prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_SSID, "").trim();
-        String homeBssidHash =
-                prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BSSID_HASH, "")
-                        .trim()
-                        .toLowerCase(Locale.ROOT);
         String homeBt =
                 prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BT, "")
                         .trim()
                         .toLowerCase(Locale.ROOT);
-        if (homeSsid.isEmpty() && homeBssidHash.isEmpty() && homeBt.isEmpty()) {
+        if (homeSsid.isEmpty() && homeBt.isEmpty()) {
             return;
         }
 
-        Observation obs = observe(context, homeSsid, homeBssidHash, homeBt);
+        Observation obs = observe(context, homeSsid, homeBt);
         if (obs == null) {
             prefs.edit()
                     .remove(CompanionStateStore.KEY_PRESENCE_PENDING_STATE)
@@ -257,6 +250,8 @@ public final class PresenceMonitorService extends JobService {
         if (deviceName.length() > 60) deviceName = deviceName.substring(0, 60);
         HttpsURLConnection conn = null;
         try {
+            // Home or away is worked out here. Nothing that names a network, a router or a Bluetooth
+            // device goes along, not even hashed: a hash of a router can be looked up.
             JSONObject body =
                     new JSONObject()
                             .put("state", obs.state)
@@ -264,9 +259,6 @@ public final class PresenceMonitorService extends JobService {
                             .put("deviceName", deviceName)
                             .put("timestamp", now)
                             .put("immediate", forceImmediate);
-            if (obs.bssidHash != null && !obs.bssidHash.isEmpty()) {
-                body.put("bssidHash", obs.bssidHash);
-            }
             byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
 
             conn = PinnedTls.openPinned(address, fingerprint, "/api/phone/presence");
@@ -347,28 +339,18 @@ public final class PresenceMonitorService extends JobService {
         }
     }
 
-    private static Observation observe(
-            Context context, String homeSsid, String homeBssidHash, String homeBt) {
-        boolean checkWifi = !homeSsid.isEmpty() || !homeBssidHash.isEmpty();
+    private static Observation observe(Context context, String homeSsid, String homeBt) {
+        boolean checkWifi = !homeSsid.isEmpty();
         boolean checkBt = !homeBt.isEmpty();
 
         boolean wifiHome = false;
         boolean wifiConnected = false;
         boolean wifiUnreadable = false;
-        String currentBssidHash = null;
         if (checkWifi) {
             WifiSnapshot wifi = readWifi(context);
             wifiConnected = wifi.connected;
             wifiUnreadable = wifi.unreadable;
-            if (wifi.connected) {
-                currentBssidHash = wifi.bssidHash;
-                boolean ssidMatch = !homeSsid.isEmpty() && homeSsid.equalsIgnoreCase(wifi.ssid);
-                boolean bssidMatch =
-                        !homeBssidHash.isEmpty()
-                                && wifi.bssidHash != null
-                                && homeBssidHash.equalsIgnoreCase(wifi.bssidHash);
-                wifiHome = ssidMatch || bssidMatch;
-            }
+            wifiHome = wifi.connected && homeSsid.equalsIgnoreCase(wifi.ssid);
         }
 
         boolean btPermissionMissing =
@@ -399,7 +381,7 @@ public final class PresenceMonitorService extends JobService {
         } else {
             source = "wifi";
         }
-        return new Observation(state, source, currentBssidHash);
+        return new Observation(state, source);
     }
 
     /** The name of the Wi-Fi this phone is on, or empty when there is none or it may not be read. */
@@ -411,13 +393,11 @@ public final class PresenceMonitorService extends JobService {
     private static final class WifiSnapshot {
         final boolean connected;
         final String ssid;
-        final String bssidHash;
         final boolean unreadable;
 
-        WifiSnapshot(boolean connected, String ssid, String bssidHash, boolean unreadable) {
+        WifiSnapshot(boolean connected, String ssid, boolean unreadable) {
             this.connected = connected;
             this.ssid = ssid;
-            this.bssidHash = bssidHash;
             this.unreadable = unreadable;
         }
     }
@@ -426,12 +406,12 @@ public final class PresenceMonitorService extends JobService {
     private static WifiSnapshot readWifi(Context context) {
         try {
             ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
-            if (cm == null) return new WifiSnapshot(false, "", null, false);
+            if (cm == null) return new WifiSnapshot(false, "", false);
             Network active = cm.getActiveNetwork();
-            if (active == null) return new WifiSnapshot(false, "", null, false);
+            if (active == null) return new WifiSnapshot(false, "", false);
             NetworkCapabilities caps = cm.getNetworkCapabilities(active);
             if (caps == null || !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
-                return new WifiSnapshot(false, "", null, false);
+                return new WifiSnapshot(false, "", false);
             }
             WifiInfo info = null;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -439,34 +419,18 @@ public final class PresenceMonitorService extends JobService {
                 if (ti instanceof WifiInfo) info = (WifiInfo) ti;
             }
             String ssid = info == null ? "" : unquoteSsid(info.getSSID());
-            String rawBssid = info == null ? null : info.getBSSID();
-            if (ssid.isEmpty() || rawBssid == null || "02:00:00:00:00:00".equals(rawBssid)) {
+            if (ssid.isEmpty()) {
                 WifiManager wm =
                         (WifiManager)
                                 context.getApplicationContext()
                                         .getSystemService(Context.WIFI_SERVICE);
                 WifiInfo fallback = wm == null ? null : wm.getConnectionInfo();
-                if (fallback != null) {
-                    String fbSsid = unquoteSsid(fallback.getSSID());
-                    if (!fbSsid.isEmpty()) ssid = fbSsid;
-                    String fbBssid = fallback.getBSSID();
-                    if (fbBssid != null
-                            && !fbBssid.isEmpty()
-                            && !"02:00:00:00:00:00".equals(fbBssid)) {
-                        rawBssid = fbBssid;
-                    }
-                }
+                if (fallback != null) ssid = unquoteSsid(fallback.getSSID());
             }
-            String bssidHash =
-                    (rawBssid != null
-                                    && !rawBssid.isEmpty()
-                                    && !"02:00:00:00:00:00".equals(rawBssid))
-                            ? sha256Hex(rawBssid.toUpperCase(Locale.ROOT))
-                            : null;
-            boolean unreadable = ssid.isEmpty() && bssidHash == null;
-            return new WifiSnapshot(true, ssid, bssidHash, unreadable);
+            boolean unreadable = ssid.isEmpty();
+            return new WifiSnapshot(true, ssid, unreadable);
         } catch (RuntimeException err) {
-            return new WifiSnapshot(false, "", null, false);
+            return new WifiSnapshot(false, "", false);
         }
     }
 

@@ -1,6 +1,5 @@
 package app.astranavi.station;
 
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.net.http.SslCertificate;
 import java.io.BufferedReader;
@@ -9,16 +8,11 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Locale;
-import org.json.JSONArray;
-import org.json.JSONException;
 
-/** Small helpers the screens and services share: fingerprints, addresses, sound files, the outbox. */
+/** Small helpers the screens and services share: fingerprints, addresses, sound files. */
 final class StationUiKit {
     static final int VOICE_RATE = 16000;
-    private static final int MAX_OUTBOX = 20;
 
     private StationUiKit() {}
 
@@ -141,51 +135,5 @@ final class StationUiKit {
             shown.append(end, index, Math.min(end.length(), index + 2));
         }
         return shown.toString();
-    }
-
-    static void enqueueNativeOutbox(SharedPreferences prefs, String key, Object lock, String text) {
-        String clipped = text.length() > 2000 ? text.substring(0, 2000) : text;
-        synchronized (lock) {
-            JSONArray list = readOutbox(prefs, key);
-            JSONArray trimmed = new JSONArray();
-            int start = Math.max(0, list.length() - (MAX_OUTBOX - 1));
-            for (int i = start; i < list.length(); i++) {
-                String entry = list.optString(i, "").trim();
-                if (!entry.isEmpty()) trimmed.put(entry);
-            }
-            trimmed.put(clipped);
-            prefs.edit().putString(key, trimmed.toString()).apply();
-        }
-    }
-
-    /** The messages that are waiting for the PC, oldest first. */
-    static List<String> nativeOutbox(SharedPreferences prefs, String key, Object lock) {
-        List<String> all = new ArrayList<>();
-        synchronized (lock) {
-            JSONArray list = readOutbox(prefs, key);
-            for (int i = 0; i < list.length(); i++) all.add(list.optString(i, ""));
-        }
-        return all;
-    }
-
-    /** Takes one message back. Only the very one that was shown: her page may have sent it since. */
-    static void removeFromNativeOutbox(
-            SharedPreferences prefs, String key, Object lock, int index, String text) {
-        synchronized (lock) {
-            JSONArray list = readOutbox(prefs, key);
-            if (!text.equals(list.optString(index, null))) return;
-            list.remove(index);
-            prefs.edit().putString(key, list.toString()).apply();
-        }
-    }
-
-    private static JSONArray readOutbox(SharedPreferences prefs, String key) {
-        try {
-            String raw = prefs.getString(key, null);
-            if (raw != null && raw.startsWith("[")) return new JSONArray(raw);
-        } catch (JSONException broken) {
-            // what cannot be read cannot be sent either
-        }
-        return new JSONArray();
     }
 }

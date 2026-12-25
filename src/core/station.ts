@@ -99,6 +99,7 @@ import {
   openSseStream,
   requireFreshAuth,
   requireSession,
+  requireSessionOrTalk,
   writeSseStream,
   type AuthStreamsHost,
   type PairingWindow,
@@ -133,6 +134,7 @@ import {
   handleWebhookRoute,
   type CompanionRoutesHost,
   type CompanionStateSnapshot,
+  type TakenMessage,
 } from "./station/companionRoutes.ts";
 import {
   authenticateContinuityUpgrade,
@@ -195,6 +197,11 @@ import {
   SAYS_PER_MINUTE,
   STATION_DEVICES_FILE,
   STATION_TLS_FILE,
+  TALK_ASKS_PER_HOUR,
+  TALK_ASKS_PER_MINUTE,
+  TALK_COLLECTS_PER_MINUTE,
+  TALK_ROUTES,
+  TALK_YESES_PER_MINUTE,
   type CameraUploadWaitResult,
   type CameraWaiter,
   type CompanionMeshStatus,
@@ -218,6 +225,8 @@ import {
   type TakeoverEntry,
   type VoiceTicketEntry,
 } from "./station/types.ts";
+import { watchTalkEvent, type TalkAllowed } from "./station/talkPermissions.ts";
+import { handleWatchTalkRoute, type WatchTalkHost } from "./station/watchTalk.ts";
 
 export const isAllowedClient = isAllowedClientImpl;
 
@@ -314,12 +323,14 @@ export class Station {
    */
   private readonly takeovers = new Map<string, TakeoverEntry>();
   private readonly says = new Tally(SAYS_PER_MINUTE, MINUTE_MS);
-  private readonly takenSays = new Taken(500);
+  private readonly takenSays = new Taken<TakenMessage>(500);
   private readonly failedAuth = new Tally(FAILED_AUTH_PER_MINUTE, MINUTE_MS);
   private saveChain: Promise<void> = Promise.resolve();
   /** What a device connecting in the middle of things needs to catch up. */
   private lastStatus: "idle" | "thinking" = "idle";
   private replySoFar: string | null = null;
+  /** The message that reply answers; see `broadcast`. */
+  private replyTo: string | null | undefined = undefined;
   private mdnsHandle: MdnsAdvertiserHandle | null = null;
   private readonly defaultCrossDevice: CrossDeviceDispatcher;
   private readonly defaultContinuity: SessionContinuityManager;
@@ -361,6 +372,7 @@ export class Station {
   private readonly commandCameraHost: CommandCameraHost;
   private readonly handoffHost: HandoffContinuityHost;
   private readonly authStreamsHost: AuthStreamsHost;
+  private readonly watchTalkHost: WatchTalkHost;
 
   constructor(deps: StationDeps) {
     this.deps = deps;
@@ -485,10 +497,11 @@ export class Station {
       says: this.says,
       takenSays: this.takenSays,
       pttWaiters: this.pttWaiters,
+      talk: this.account.talk,
       fallbackOfflineTurns: this.fallbackOfflineTurns,
       fallbackOfflineTurnIds: this.fallbackOfflineTurnIds,
       getLastStatus: () => this.lastStatus,
-      getReplySoFar: () => this.replySoFar,
+      replySoFarTo: (said) => this.replySoFarTo(said),
       getStoredDevices: () => this.stored,
       fingerprint: () => this.fingerprint(),
       isRunning: () => this.running,
@@ -547,6 +560,21 @@ export class Station {
         this.companionState(includePrivate, isOwner, context),
       pendingQueuedApprovalCards: () => this.continuityHubInstance.pendingApprovalCards(),
       pendingCameraRequestsFor: (deviceId) => this.pendingCameraRequestsFor(deviceId),
+    };
+    this.watchTalkHost = {
+      deps: this.deps,
+      account: this.account,
+      asksAMinute: new Tally(TALK_ASKS_PER_MINUTE, MINUTE_MS),
+      asksAnHour: new Tally(TALK_ASKS_PER_HOUR, 60 * MINUTE_MS),
+      collects: new Tally(TALK_COLLECTS_PER_MINUTE, MINUTE_MS),
+      yeses: new Tally(TALK_YESES_PER_MINUTE, MINUTE_MS),
+      now: () => this.now(),
+      getStoredDevices: () => this.stored,
+      requireOwnerRole: (device) => requireOwnerRoleForHousehold(device, this.deps.household),
+    };
+    this.account.talk.onChanged = () => {
+      this.broadcastToTarget(watchTalkEvent(this.account.talk, this.stored), undefined, true);
+      this.deps.onDevicesChanged?.();
     };
     this.handoffHost = {
       deps: this.deps,
@@ -1001,7 +1029,10 @@ export class Station {
     this.unbindCompanionListeners();
     for (const waiter of this.pttWaiters.splice(0)) {
       clearTimeout(waiter.timer);
-      waiter.resolve({ reply: this.replySoFar ?? "", mood: this.moodStateChannel.snapshot().mood });
+      waiter.resolve({
+        reply: this.replySoFarTo(waiter.said),
+        mood: this.moodStateChannel.snapshot().mood,
+      });
     }
     this.account.signEveryoneOut();
     for (const stream of [...this.streams]) closeSseStream(this.streams, stream);
@@ -1042,6 +1073,16 @@ export class Station {
 
   devices(): PairedDevice[] {
     return this.stored.map(publicView);
+  }
+
+  /** The devices that may talk to her without a sign-in of their own (a watch; see talkPermissions.ts). */
+  talkAllowed(): TalkAllowed[] {
+    return this.account.talk.allowed();
+  }
+
+  /** Ends that for one device, at the PC. True when it might talk until now. */
+  endTalk(deviceId: string): boolean {
+    return this.account.talk.end(deviceId);
   }
 
   /** Assigns optional household role, user id, or per-device certificate pin and persists it. */
@@ -1224,8 +1265,11 @@ export class Station {
     this.broadcast({ type: "alert", alert });
   }
 
-  /** Sends something that happened to every connected device. */
-  broadcast(event: StationEvent): void {
+  /**
+   * Sends something that happened to every connected device. `answersTo` is the message her reply
+   * answers: null when nobody's, left out when that is not known and the oldest one is meant.
+   */
+  broadcast(event: StationEvent, answersTo?: string | null): void {
     if (event.type === "mood") {
       this.moodStateChannel.update(event.mood, event.postureHint);
       return;
@@ -1233,8 +1277,10 @@ export class Station {
     if (event.type === "status") {
       this.lastStatus = event.state;
       if (event.state === "idle") this.replySoFar = null;
-    } else if (event.type === "reply-start") this.replySoFar = "";
-    else if (event.type === "reply-end") {
+    } else if (event.type === "reply-start") {
+      this.replySoFar = "";
+      this.replyTo = answersTo;
+    } else if (event.type === "reply-end") {
       const completed = this.replySoFar ?? "";
       this.replySoFar = null;
       if (completed.trim()) {
@@ -1246,17 +1292,23 @@ export class Station {
           emit: false,
         });
       }
-      if (this.pttWaiters.length > 0) {
-        const waiter = this.pttWaiters.shift();
-        if (waiter) {
-          clearTimeout(waiter.timer);
-          waiter.resolve({ reply: completed, mood: this.moodStateChannel.snapshot().mood });
-        }
+      const waiter = this.pttWaiters.findIndex(({ said }) => this.isReplyTo(said));
+      for (const { timer, resolve } of waiter < 0 ? [] : this.pttWaiters.splice(waiter, 1)) {
+        clearTimeout(timer);
+        resolve({ reply: completed, mood: this.moodStateChannel.snapshot().mood });
       }
     } else if (event.type === "text" && this.replySoFar !== null) {
       this.replySoFar = (this.replySoFar + event.delta).slice(-MAX_REPLY_KEPT_CHARS);
     }
     deliverEventToStreams(this.authStreamsHost, event);
+  }
+
+  private isReplyTo(said: string): boolean {
+    return this.replyTo === undefined || this.replyTo === said;
+  }
+
+  private replySoFarTo(said: string): string {
+    return (this.isReplyTo(said) ? this.replySoFar : null) ?? "";
   }
 
   private broadcastToTarget(event: StationEvent, targetDeviceId?: string, ownerOnly = false): void {
@@ -1400,17 +1452,17 @@ export class Station {
       const isOwner = isOwnerDeviceForHousehold(device, this.deps.household);
       const hasSession = this.account.alive(device.id, sessionIn(request));
       const includePrivate = hasSession && isOwner;
-      return sendJson(
-        response,
-        200,
-        this.companionState(includePrivate, isOwner, {
+      return sendJson(response, 200, {
+        ...this.companionState(includePrivate, isOwner, {
           callerAddress: address,
           localAddress: request.socket.localAddress,
           hostHeader: request.headers.host,
           tlsEncrypted: Boolean((request.socket as Partial<TLSSocket>).encrypted),
           clientCertPinned: Boolean(device.certSha256),
         }),
-      );
+        // A device that may only talk sees no more than any paired one.
+        mayTalk: hasSession || this.account.talk.alive(device.id, sessionIn(request)),
+      });
     }
     if (route === "POST /api/voice/ticket") {
       enforceMinCompanionProtocolVersion(request);
@@ -1436,8 +1488,12 @@ export class Station {
     }
     if (route === "POST /api/companion/ptt") {
       const device = authenticateDevice(this.authStreamsHost, request, address);
-      requireSession(this.authStreamsHost, request, device);
-      return handleCompanionPttRoute(this.companionHost, request, response, device);
+      const pass = requireSessionOrTalk(this.authStreamsHost, request, device);
+      return handleCompanionPttRoute(this.companionHost, request, response, device, pass);
+    }
+    if (TALK_ROUTES.has(route)) {
+      const device = authenticateDevice(this.authStreamsHost, request, address);
+      return handleWatchTalkRoute(this.watchTalkHost, route, request, response, device);
     }
     if (route === "GET /api/companion/dnd") {
       authenticateDevice(this.authStreamsHost, request, address);

@@ -21,6 +21,14 @@
     <string name="talk_too_short">That was very short. Tap once more when you have finished speaking.</string>
     <string name="talk_no_microphone">Astra needs the microphone to hear you. You can allow it in the watch’s settings.</string>
     <string name="talk_mic_busy">The microphone is not free right now. You can write to her.</string>
+    <string name="allow_first">On your phone, open Astra and allow talking from this watch.</string>
+    <string name="allow_show_code">Show the code</string>
+    <string name="allow_type">Type this in Astra on your phone</string>
+    <string name="allow_waiting">Waiting for your phone…</string>
+    <string name="allow_over">That code has run out. Show a new one.</string>
+    <string name="allow_done">Now you can talk to her.</string>
+    <string name="allow_no_password">First choose a name and password on your PC: in Astra’s Settings, under Phone &amp; devices.</string>
+    <string name="allow_old_pc">Astra on your PC is an older version. Update her there, then you can talk to her from here.</string>
     <string name="write">Write to her</string>
     <string name="write_label">Your message</string>
     <string name="write_send">Send</string>
@@ -69,5 +77,6 @@
     <string name="problem_sign_in">Your PC wants to be sure it is you. Do this on your phone.</string>
     <string name="problem_no_answer">Your PC does not answer.</string>
     <string name="problem_phone_away">Your phone is not in reach. Open Astra on it yourself.</string>
+    <string name="problem_other_pc">This watch belongs to another PC now. Nothing was sent.</string>
     <string name="problem_other">That did not work. Try again.</string>
 </resources>

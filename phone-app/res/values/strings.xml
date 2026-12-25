@@ -194,7 +194,7 @@
     <string name="presence_now_away">Right now: away</string>
     <string name="presence_now_unknown">Right now: not known yet</string>
     <string name="save_settings">Save</string>
-    <string name="presence_bg_disclosure_inline">Android shows an app the name of your Wi-Fi only with the location permission, and needs “Allow all the time” for this to work even when the app is closed or not in use. Astra looks on this phone and tells only your own PC: home or away, a hashed Wi-Fi access point ID, the phone model, and whether your phone is unlocked.</string>
+    <string name="presence_bg_disclosure_inline">Android shows an app the name of your Wi-Fi only with the location permission, and needs “Allow all the time” for this to work even when the app is closed or not in use. Astra compares it on this phone and tells only your own PC: home or away, whether Wi-Fi or Bluetooth showed it, the phone model, and whether your phone is unlocked. Nothing about your Wi-Fi or router is sent.</string>
     <string name="presence_bg_disclosure_declined_status">Without it, this works while the app is open, and over Bluetooth.</string>
     <string name="edge_section_title">Without your PC</string>
     <string name="edge_ready">She can chat on this phone</string>
@@ -285,7 +285,7 @@
     <string name="page_camera_none">This phone has no camera she can use.</string>
     <string name="setup_hint">192.168.1.20:47821</string>
     <string name="presence_bg_disclosure_title">Background location disclosure</string>
-    <string name="presence_bg_disclosure_body">Astra Navi collects location data (your current Wi-Fi network name and a SHA-256 hash of its access point BSSID via Android\'s location permission) to enable opt-in Home/Away presence detection even when the app is closed or not in use.\n\nThis lets your paired desktop PC know when you arrive or leave (for example, auto-locking when away). Checks stay on-device and send only your Home/Away status, detection source, hashed Wi-Fi access point ID, phone model, and whether your phone is unlocked over pinned TLS directly to your own paired PC — never GPS coordinates, never raw Wi-Fi names, and never to third parties or for advertising.\n\nIf you tap Not now, background Wi-Fi checks stay off while foreground and Bluetooth presence still work.</string>
+    <string name="presence_bg_disclosure_body">Astra Navi collects location data (your current Wi-Fi network name, via Android\'s location permission) to enable opt-in Home/Away presence detection even when the app is closed or not in use.\n\nThis lets your paired desktop PC know when you arrive or leave (for example, auto-locking when away). The name is compared on this phone. Only your Home/Away status, detection source, phone model, and whether your phone is unlocked go over pinned TLS directly to your own paired PC — never GPS coordinates, never anything about your Wi-Fi or router, and never to third parties or for advertising.\n\nIf you tap Not now, background Wi-Fi checks stay off while foreground and Bluetooth presence still work.</string>
     <string name="presence_bg_disclosure_accept">Continue</string>
     <string name="presence_bg_disclosure_decline">Not now</string>
     <plurals name="not_on_pc_yet">
@@ -300,6 +300,7 @@
         <item quantity="one">%1$d message that still waits here for it is lost.</item>
         <item quantity="other">%1$d messages that still wait here for it are lost.</item>
     </plurals>
+    <string name="message_underway">A message is still on its way there. If it does not arrive now, it is lost.</string>
     <plurals name="messages_waiting">
         <item quantity="one">%1$d message is waiting</item>
         <item quantity="other">%1$d messages are waiting</item>

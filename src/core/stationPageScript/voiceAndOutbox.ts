@@ -1,22 +1,45 @@
 /** Messages that wait, talking to her, the message box, the settings, and how the page starts. */
 export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages that wait until the PC answers -----
-  function loadOutbox() {
-    try {
-      var raw = stored(OUTBOX_KEY);
-      var parsed = raw ? JSON.parse(raw) : [];
-      if (Array.isArray(parsed)) {
-        outboxItems = parsed.filter(function (entry) {
-          return entry && typeof entry.text === "string" && entry.text.trim().length > 0;
-        });
-      } else {
-        outboxItems = [];
-      }
-    } catch (e) {
-      outboxItems = [];
-    }
+  function readOutbox(raw) {
+    var parsed;
+    try { parsed = JSON.parse(raw || "[]"); } catch (e) { return []; }
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(function (entry) {
+      return entry && typeof entry.text === "string" && entry.text.trim().length > 0;
+    }).map(function (entry) {
+      return { id: entry.id || messageId(), text: entry.text };
+    });
   }
+  function loadOutbox() {
+    outboxItems = readOutbox(stored(OUTBOX_KEY));
+    if (!appKeeps) return;
+    outboxItems.forEach(function (item) { app.keepMessage(item.id, item.text); });
+    keep(OUTBOX_KEY, null);
+    outboxItems = readOutbox(app.waitingMessages());
+  }
+  // The app's own screens may have taken one back or added one since.
+  function lookAtApp() {
+    if (!appKeeps) return;
+    var shown = JSON.stringify(outboxItems);
+    outboxItems = readOutbox(app.waitingMessages());
+    if (JSON.stringify(outboxItems) !== shown) renderOutbox();
+  }
+  window.astraNaviWaiting = function () { lookAtApp(); drainOutbox(); };
   function saveOutbox() {
-    keep(OUTBOX_KEY, outboxItems.length ? JSON.stringify(outboxItems) : null);
+    if (!appKeeps) keep(OUTBOX_KEY, outboxItems.length ? JSON.stringify(outboxItems) : null);
+  }
+  function dropWaiting(item) {
+    outboxItems = outboxItems.filter(function (other) { return other.id !== item.id; });
+    if (appKeeps) app.dropMessage(item.id);
+    saveOutbox();
+    renderOutbox();
+  }
+  function clearOutbox() {
+    lookAtApp();
+    if (appKeeps) outboxItems.forEach(function (item) { app.dropMessage(item.id); });
+    outboxItems = [];
+    saveOutbox();
+    renderOutbox();
   }
   // They stand in the talk, below everything that was said, each with a way to take it back.
   function renderOutbox() {
@@ -35,10 +58,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       var drop = piece("button", "link-btn", WORDS.act.remove);
       drop.type = "button";
       drop.addEventListener("click", function () {
-        var at = outboxItems.indexOf(item);
-        if (at >= 0) outboxItems.splice(at, 1);
-        saveOutbox();
-        renderOutbox();
+        dropWaiting(item);
         say.focus();
       });
       under.appendChild(drop);
@@ -56,13 +76,15 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   function enqueueOutbox(text, id) {
     var clean = String(text || "").trim();
     if (!clean) return;
-    outboxItems.push({ id: id || messageId(), text: clean });
+    var item = { id: id || messageId(), text: clean };
+    outboxItems.push(item);
+    if (appKeeps) app.keepMessage(item.id, item.text);
     saveOutbox();
     renderOutbox();
     toEnd();
   }
   function pullNativeOutbox() {
-    if (!app || typeof app.takeNativeOutbox !== "function") return;
+    if (appKeeps || !app || typeof app.takeNativeOutbox !== "function") return;
     try {
       var raw = app.takeNativeOutbox();
       if (!raw) return;
@@ -91,10 +113,11 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     drainWaitMs = Math.min(drainWaitMs * 2, DRAIN_MAX_MS);
   }
   function drainOutbox() {
-    if (drainingOutbox || !token || !session || outOfReach || outboxItems.length === 0) return;
+    if (drainingOutbox || !token || !session || outOfReach) return;
     clearTimeout(drainTimer);
     drainingOutbox = true;
     function sendNext() {
+      lookAtApp();
       if (!token || !session || outboxItems.length === 0) {
         drainingOutbox = false;
         return;
@@ -115,10 +138,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
             return;
           }
           drainWaitMs = DRAIN_BASE_MS;
-          var at = outboxItems.indexOf(item);
-          if (at >= 0) outboxItems.splice(at, 1);
-          saveOutbox();
-          renderOutbox();
+          dropWaiting(item);
           if (answer === "refused") {
             // Sending it again would be refused again, and hold up everything behind it.
             var shown = item.text.length > 80 ? item.text.slice(0, 80) + "…" : item.text;
@@ -139,11 +159,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     grow();
     say.focus();
   }
-  outboxClear.addEventListener("click", function () {
-    outboxItems = [];
-    saveOutbox();
-    renderOutbox();
-  });
+  outboxClear.addEventListener("click", clearOutbox);
   // ----- talking to her -----
   function encodePcm16Int16Wav(int16Chunks, sampleRate) {
     var totalSamples = 0;
@@ -951,6 +967,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       forgetNote.textContent = "Messages that still wait are deleted with it.";
       return;
     }
+    clearOutbox();
     unpaired("This phone is unpaired. Your PC still lists it until you remove it there.");
   });
 

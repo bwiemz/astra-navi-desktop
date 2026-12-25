@@ -265,6 +265,12 @@ export function registerVoiceHardwareIpc(deps: VoiceHardwareIpcDeps): void {
     return settingsView();
   });
 
+  ipcMain.handle("settings:end-device-talk", (event, id: unknown): SettingsView => {
+    assertSettingsWindow(event);
+    if (typeof id === "string") deps.reach()?.station?.endTalk(id.slice(0, 80));
+    return settingsView();
+  });
+
   ipcMain.handle(
     "settings:set-station-account",
     async (

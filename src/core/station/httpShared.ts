@@ -39,6 +39,17 @@ export function exceedsJsonDepth(value: unknown, limit = MAX_JSON_DEPTH, depth =
   return false;
 }
 
+/** What would help, for the device to act on: a name and password on the PC, a sign-in, and so on. */
+export type RefusalNeed =
+  | "account"
+  | "sign-in"
+  | "password"
+  | "fresh-biometric"
+  /** Another code than the one that was typed. */
+  | "code"
+  /** The watch has to ask once more. */
+  | "ask";
+
 /** A refusal with the status it is answered with. Its message is shown on the device. */
 export class Refusal extends Error {
   readonly status: number;
@@ -46,13 +57,13 @@ export class Refusal extends Error {
    * What the device has to do first, for the page to show the right thing: set an
    * account at the PC, sign in, type the password, or complete fresh biometric step-up.
    */
-  readonly need: "account" | "sign-in" | "password" | "fresh-biometric" | null;
+  readonly need: RefusalNeed | null;
   readonly extra?: Record<string, unknown>;
 
   constructor(
     status: number,
     message: string,
-    need: "account" | "sign-in" | "password" | "fresh-biometric" | null = null,
+    need: RefusalNeed | null = null,
     extra?: Record<string, unknown>,
   ) {
     super(message);
@@ -96,25 +107,36 @@ export class Tally {
   }
 }
 
-/** The last things that were taken, to know one that is sent again. Holds `limit` of them. */
-export class Taken {
+const MESSAGE_ID = /^[\w-]{8,64}$/;
+
+/**
+ * The last `limit` messages, by the id their sender gave them. A sender that did not hear the
+ * answer sends its message again, maybe by another route or through another device: such a one is
+ * not taken a second time, and is told what came of the first.
+ */
+export class Taken<T> {
   private readonly limit: number;
-  private readonly keys = new Set<string>();
+  private readonly byId = new Map<string, Promise<T>>();
 
   constructor(limit: number) {
     this.limit = limit;
   }
 
-  has(key: string): boolean {
-    return this.keys.has(key);
-  }
-
-  add(key: string): void {
-    this.keys.add(key);
-    for (const oldest of this.keys) {
-      if (this.keys.size <= this.limit) break;
-      this.keys.delete(oldest);
+  /** `take` ends when the message is taken, and throws when it is not: then it may come again. */
+  once(id: unknown, take: () => Promise<T>): Promise<T> {
+    if (typeof id !== "string" || !MESSAGE_ID.test(id)) return take();
+    const known = this.byId.get(id);
+    if (known) return known;
+    const taking = take();
+    this.byId.set(id, taking);
+    taking.catch(() => {
+      if (this.byId.get(id) === taking) this.byId.delete(id);
+    });
+    for (const oldest of this.byId.keys()) {
+      if (this.byId.size <= this.limit) break;
+      this.byId.delete(oldest);
     }
+    return taking;
   }
 }
 

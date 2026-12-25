@@ -21,6 +21,14 @@
     <string name="talk_too_short">短すぎました。話し終えてから、もう一度タップしてください。</string>
     <string name="talk_no_microphone">声を聞くにはマイクの許可が必要です。ウォッチの設定で許可できます。</string>
     <string name="talk_mic_busy">いまマイクを使えません。文字で送れます。</string>
+    <string name="allow_first">まずスマートフォンの Astra で、会話を許可してください。</string>
+    <string name="allow_show_code">コードを表示</string>
+    <string name="allow_type">スマートフォンの Astra で入力してください</string>
+    <string name="allow_waiting">スマートフォンを待っています…</string>
+    <string name="allow_over">期限切れです。新しいコードを表示してください。</string>
+    <string name="allow_done">これで Astra と話せます。</string>
+    <string name="allow_no_password">先に PC で名前とパスワードを決めてください。Astra の「設定」の「スマホとデバイス」にあります。</string>
+    <string name="allow_old_pc">PC の Astra が古いため、まだ話せません。PC で更新してください。</string>
     <string name="write">文字で送る</string>
     <string name="write_label">メッセージ</string>
     <string name="write_send">送信</string>
@@ -69,5 +77,6 @@
     <string name="problem_sign_in">PC がご本人か確認を求めています。スマートフォンで行ってください。</string>
     <string name="problem_no_answer">PC から応答がありません。</string>
     <string name="problem_phone_away">スマートフォンにつながりません。スマートフォンで Astra を開いてください。</string>
+    <string name="problem_other_pc">このウォッチは別の PC につながっています。何も送っていません。</string>
     <string name="problem_other">うまくいきませんでした。もう一度お試しください。</string>
 </resources>

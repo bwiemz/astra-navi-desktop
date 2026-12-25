@@ -95,6 +95,8 @@ export interface ReachDeps {
   onStationChanged?(): void;
   /** Whoever holds a paired device asked for the sign-in password to be reset. Nothing was changed. */
   onResetAsked?(device: PairedDevice): void;
+  /** A watch may talk to her from now on; the owner said so on the phone `by`. */
+  onTalkAllowed?(watch: PairedDevice, by: PairedDevice): void;
   /** Questions about mission steps that a signed-in device may answer; see the station. */
   approvals?: StationDeps["approvals"];
   /** Single mission explicitly pinned at the PC for signed-in devices to follow and steer. */
@@ -205,6 +207,8 @@ export class Reach {
   /** Standing-order alerts kept for background polling by paired mobile clients. */
   private readonly alertsList: StationAlert[] = [];
   private said = "";
+  /** Which message her reply answers: null when nobody's, undefined when that is not known. */
+  private answersTo: string | null | undefined = null;
   private reply = "";
 
   constructor(deps: ReachDeps) {
@@ -499,8 +503,10 @@ export class Reach {
       encryptedStore: this.deps.encryptedStore ?? null,
       ...this.deps.stationOptions,
       onSay: (text, device, options) => {
+        // Noted before she gets it: she may begin with it before this returns.
+        this.awaySaid.push(text);
         const taken = this.deps.onAwayMessage(text, device, options);
-        if (taken) this.awaySaid.push(text);
+        if (!taken) this.awaySaid.pop();
         return taken;
       },
       onTyping: () => this.deps.onAwayTyping?.(),
@@ -511,6 +517,7 @@ export class Reach {
       onVoice: (samples) => this.transcribe(samples),
       onDevicesChanged: () => this.deps.onStationChanged?.(),
       onResetAsked: (device) => this.deps.onResetAsked?.(device),
+      onTalkAllowed: (watch, by) => this.deps.onTalkAllowed?.(watch, by),
       ...(this.deps.approvals ? { approvals: this.deps.approvals } : {}),
       ...(this.deps.pinnedMission ? { pinnedMission: this.deps.pinnedMission } : {}),
       ...(this.deps.missionInbox ? { missionInbox: this.deps.missionInbox } : {}),
@@ -622,8 +629,14 @@ export class Reach {
       // when the message it answered came from one.
       this.forwarding = event.away === true || (event.initiated && event.correction !== true);
       // Messages from devices are answered in the order they were taken.
-      this.said = event.away === true && !event.initiated ? (this.awaySaid.shift() ?? "") : "";
+      const own = event.away === true && !event.initiated;
+      const next = own ? this.awaySaid.shift() : undefined;
+      this.said = next ?? "";
+      // Going on with an answer, or putting it right, answers the same message still.
+      if (event.correction !== true) this.answersTo = own ? next : null;
     }
+    // Nothing waits any more: a message still noted here was dropped when a reply was stopped.
+    if (event.type === "status" && event.state === "idle") this.awaySaid.length = 0;
     if (!this.forwarding) return;
     switch (event.type) {
       case "reply-start":
@@ -648,7 +661,7 @@ export class Reach {
         break;
     }
     const forward = toStationEvent(event);
-    if (forward) this.stationServer?.broadcast(forward);
+    if (forward) this.stationServer?.broadcast(forward, this.answersTo);
   }
 
   /** A reminder came due: it is also sent to the phone, when the user asked for that. */

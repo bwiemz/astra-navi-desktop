@@ -48,6 +48,7 @@ public final class PhoneWearRelayService extends Service {
     private static final Pattern APPROVAL_ID = Pattern.compile("^[A-Za-z0-9_-]{16,40}$");
     private static final Pattern PROPOSAL_ID = Pattern.compile("^[A-Za-z0-9_:-]{6,80}$");
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
+    private static final Pattern TALK_HASH = Pattern.compile("^[a-f0-9]{64}$");
     private static final Pattern SESSION_KEY = Pattern.compile("^[A-Za-z0-9_-]{40,50}$");
     private static final AtomicBoolean BT_LISTENER_RUNNING = new AtomicBoolean(false);
     private static volatile BluetoothServerSocket activeServerSocket = null;
@@ -217,6 +218,13 @@ public final class PhoneWearRelayService extends Service {
                     context,
                     new RelayResult(false, 0, op, requestId, "unpaired", "Phone not paired with Station"));
         }
+        // What was said to one PC is not passed on to another one the phone belongs to by now.
+        String meantFor = env.optString("pc", "").trim();
+        if (!meantFor.isEmpty() && !meantFor.equalsIgnoreCase(fingerprint)) {
+            return recordResult(
+                    context,
+                    new RelayResult(false, 409, op, requestId, "other-pc", "Meant for another PC"));
+        }
 
         if ("approve".equals(op) || "deny".equals(op)) {
             if (!APPROVAL_ID.matcher(targetId).matches()) {
@@ -319,6 +327,13 @@ public final class PhoneWearRelayService extends Service {
                         context,
                         new RelayResult(false, 400, op, requestId, "invalid-text", "Invalid PTT prompt"));
             }
+            // This phone's sign-in is not enough: the PC asks whether the watch may talk.
+            String talkFor = env.optString("talkFor", "");
+            if (!TALK_HASH.matcher(talkFor).matches()) {
+                return recordResult(
+                        context,
+                        new RelayResult(false, 403, op, requestId, "not-allowed", "Watch may not talk"));
+            }
             return recordResult(
                     context,
                     postPinnedJson(
@@ -333,7 +348,7 @@ public final class PhoneWearRelayService extends Service {
                             requestId,
                             "",
                             false,
-                            buildPttJson(text)));
+                            buildPttJson(targetId, text, talkFor)));
         }
 
         return recordResult(
@@ -603,9 +618,16 @@ public final class PhoneWearRelayService extends Service {
         }
     }
 
-    private static String buildPttJson(String text) {
+    /** @param id the watch's own for these words: they may have reached the PC without this phone */
+    private static String buildPttJson(String id, String text, String talkFor) {
         try {
-            return new JSONObject().put("text", text).put("waitForReplyMs", 8_000).toString();
+            // Talk, and never one of the commands a signed-in phone may say.
+            return new JSONObject()
+                    .put("id", id)
+                    .put("text", text)
+                    .put("talkFor", talkFor)
+                    .put("waitForReplyMs", 8_000)
+                    .toString();
         } catch (Exception ignored) {
             return null;
         }

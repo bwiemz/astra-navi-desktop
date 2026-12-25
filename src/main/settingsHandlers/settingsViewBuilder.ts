@@ -290,6 +290,7 @@ export function buildSettingsViewSnapshot(
     station: (() => {
       const board = deps.board?.() ?? null;
       const pinned = board?.pinned() ?? null;
+      const talking = reach?.station?.talkAllowed() ?? [];
       const openMissions = (board?.list() ?? [])
         .filter((mission) => mission.state !== "cancelled")
         .map((mission) => ({
@@ -310,6 +311,7 @@ export function buildSettingsViewSnapshot(
           name,
           pairedAt,
           lastSeenAt,
+          talksSince: talking.find(({ deviceId }) => deviceId === id)?.since ?? null,
         })),
         pinnedMission: pinned
           ? {

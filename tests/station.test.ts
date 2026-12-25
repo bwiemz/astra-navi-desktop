@@ -818,10 +818,12 @@ describe("talking to her from a device", () => {
     expect(await say(one.token, { text: "hello", id })).toBe(202);
     expect(await say(one.token, { text: "hello", id })).toBe(202);
     expect(said).toEqual(["hello"]);
-    // The same words written again, or by another device, are another message.
-    expect(await say(one.token, { text: "hello", id: `${id}x` })).toBe(202);
+    // The same phone after it was paired anew: to the PC it is another device.
     expect(await say(two.token, { text: "hello", id })).toBe(202);
-    expect(said).toHaveLength(3);
+    expect(said).toEqual(["hello"]);
+    // The same words written again are another message.
+    expect(await say(one.token, { text: "hello", id: `${id}x` })).toBe(202);
+    expect(said).toHaveLength(2);
     // Without an id, or with something that is none, nothing is taken for a repeat.
     for (const none of [undefined, "", "1", 7, { id }, "a b c d e f g h", "x".repeat(65)]) {
       harness.clock.now += 61_000;
@@ -832,10 +834,17 @@ describe("talking to her from a device", () => {
     }
   });
 
-  it("remembers the last messages it took, and no more than it has room for", () => {
-    const taken = new Taken(3);
-    for (const key of ["a", "b", "c", "c", "d"]) taken.add(key);
-    expect(["a", "b", "c", "d"].filter((key) => taken.has(key))).toEqual(["b", "c", "d"]);
+  it("remembers the last messages it took, and no more than it has room for", async () => {
+    const taken = new Taken<string>(3);
+    const id = (name: string): string => `message-${name}`;
+    for (const name of ["a", "b", "c", "c", "d"]) await taken.once(id(name), async () => name);
+    const again: string[] = [];
+    for (const name of ["b", "c", "d", "a"]) {
+      expect(await taken.once(id(name), async () => (again.push(name), "new"))).toBe(
+        name === "a" ? "new" : name,
+      );
+    }
+    expect(again).toEqual(["a"]);
   });
 
   it("refuses an empty message, one that is too long, and one that is not text", async () => {

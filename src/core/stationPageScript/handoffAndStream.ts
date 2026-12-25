@@ -169,6 +169,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         renderMissionInbox(null);
         renderPinned(null);
         showHandoffBanner(null);
+        showWatches(null);
         myName = String(message.device || "");
         keep(NAME_KEY, myName);
         callsMe = String(message.calls || "").trim();
@@ -331,6 +332,9 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
       case "handoff-ready":
         showHandoffBanner(message.ticket || null);
         break;
+      case "watch-talk":
+        showWatches(message);
+        break;
       case "thread-mirror":
         mirrorSeen += 1;
         if (message.pinnedMission) renderPinned(message.pinnedMission);
@@ -438,6 +442,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
     renderMissionInbox(null);
     renderPinned(null);
     clearHandoffState();
+    showWatches(null);
     clearMeshStatus();
     clearStepUpState();
     clearTracesView();
@@ -455,8 +460,9 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
     token = null;
     session = null;
     clearSignedIn();
+    // What the app keeps stays, for when this phone is paired with the same PC again.
     outboxItems = [];
-    keep(OUTBOX_KEY, null);
+    saveOutbox();
     renderOutbox();
     try { if (app && typeof app.setAlertPolling === "function") app.setAlertPolling(false, ""); } catch (e) { /* ignore */ }
     try { if (app && typeof app.setDeviceToken === "function") app.setDeviceToken(""); } catch (e) { /* ignore */ }
