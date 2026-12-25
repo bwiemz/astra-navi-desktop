@@ -172,7 +172,7 @@ async function fill(daemon: AstraDaemon, name: string): Promise<void> {
     ],
   });
   const published = bridge.publishOpenLoop({
-    id: `loop-${name}`,
+    id: `loop-${name.replace(" ", "-")}`,
     topic: words,
     expiresAt: tomorrow.toISOString(),
   });

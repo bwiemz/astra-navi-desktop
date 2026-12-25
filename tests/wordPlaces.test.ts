@@ -78,7 +78,7 @@ describe("the one list of the places words are kept in", () => {
     expect(inHerDb.length).toBeGreaterThan(10);
     for (const table of inHerDb) expect(listsOf("tables", table), `table ${table}`).toHaveLength(1);
 
-    const files = found(/"([a-z][a-z0-9-]+)\.enc"/g);
+    const files = found(/"([a-z][a-z0-9-]+)\.enc"/g).filter((name) => !NOT_IN_HER_FOLDER.has(name));
     expect(files.length).toBeGreaterThan(20);
     for (const file of files) expect(listsOf("files", file), `${file}.enc`).toHaveLength(1);
 
@@ -103,6 +103,14 @@ describe("the one list of the places words are kept in", () => {
     expect(placeOf(WORD_PLACES, "files", "config")).toBeNull();
   });
 });
+
+/** The list inside a backup he made, and three names no version has written a file by. */
+const NOT_IN_HER_FOLDER = new Set<string>([
+  "manifest",
+  "offline-queue",
+  "proactive-tuning",
+  "skill-compiler",
+]);
 
 /** Databases of other programs, named so that she keeps out of them. */
 const NOT_HERS = new Set<string>(["credentials.db"]);

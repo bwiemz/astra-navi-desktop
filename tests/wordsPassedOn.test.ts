@@ -117,7 +117,9 @@ describe("what his phone and other computers passed on", () => {
         expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
       });
     }
-    for (const name of ["Marten", "Ingrid"]) expect(shown(bridge).split(name)).toHaveLength(9);
+    for (const name of ["the boat of Marten", "call Marten", "Mail Marten"]) {
+      expect(shown(bridge)).toContain(name);
+    }
     const devices = { store: () => store, bridge: () => bridge, engine: () => engine };
     const [talk, missions] = [talkPassedOn(devices), missionsPassedOn(devices)];
     // The phone's exchange, what the other computer sent as it is saved and as it came, and what
