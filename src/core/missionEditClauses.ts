@@ -11,7 +11,7 @@ import {
 import { scopeFields } from "./missionEditScope.ts";
 import { describeSpans, maskQuotedText, QUOTED, readLineScope, TAKEN, type LineSpan } from "./missionLineRefs.ts";
 import { GENERATED_REPORT_NAME_RE, MAX_REPORT_KEYS, readReportWish } from "./missionReports.ts";
-import type { EditLines, SurgicalFileEdit } from "./missionSurgicalEdits.ts";
+import type { SurgicalFileEdit } from "./missionSurgicalEdits.ts";
 
 /**
  * Reads one step of a goal as an edit (`src/core/missionEditClauses.ts`).
@@ -385,13 +385,6 @@ function unreadableName(masked: string): string | null {
 }
 
 type ChangeWords = { readonly edit: (relativePath: string) => SurgicalFileEdit; readonly behind: string } | { readonly reason: string };
-
-/** The scope fields for a set of lines: a single line and a single range keep their own fields. */
-function scopeFields(spans: readonly LineSpan[]): EditLines {
-  const only = spans.length === 1 ? spans[0] : undefined;
-  if (only) return only[0] === only[1] ? { lineNumber: only[0] } : { lineRange: only };
-  return spans.length > 1 ? { lineSpans: spans } : {};
-}
 
 function readChangeWords(clause: string, rest: string, spans: readonly LineSpan[], section: string | undefined, file: string | undefined): ChangeWords {
   const at = (m: RegExpExecArray, group: number): readonly [number, number] => {

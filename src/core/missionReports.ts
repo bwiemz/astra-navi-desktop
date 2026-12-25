@@ -107,7 +107,7 @@ function selectionOf(part: string): ReportLineSelection | null {
 
 /** What each part of a list selects, or null when one of them is no line. */
 function readSelections(parts: readonly string[]): ReportLineSelection[] | null {
-  const noun = /\S+$/.exec(parts[parts.length - 1] ?? "")?.[0] ?? "";
+  const noun = /(?<!\S)\S+$/.exec(parts[parts.length - 1] ?? "")?.[0] ?? "";
   // "The first and last error": both are about errors.
   const full = parts.map((p) => (ONLY_END_RE.test(p) && noun ? `${p} ${noun}` : p));
   const all = full.map(selectionOf);
@@ -230,7 +230,7 @@ const SECRET_IN_PROSE_RE =
 /** A line as it may be shown: "the wifi password is hunter2" says it in words. */
 function safeLine(text: string): string {
   return scrubCredentialTokens(text).replace(SECRET_IN_PROSE_RE, (all: string, lead: string, quote: string, value: string) => {
-    const word = value.replace(/[.,;:!?)]+$/, "");
+    const word = value.replace(/(?<![.,;:!?)])[.,;:!?)]+$/, "");
     const isWord = !quote && /^[\p{L}-]*$/u.test(word) && !/\p{Ll}\p{Lu}/u.test(word);
     const isCount = /^token/i.test(lead) && /^[\d.,]+$/.test(word);
     return isWord || isCount || word.length < 4 || word.startsWith("[") ? all : `${lead}${quote}${HIDDEN}${value.slice(word.length)}`;

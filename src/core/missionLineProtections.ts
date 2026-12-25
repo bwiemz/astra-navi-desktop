@@ -110,7 +110,7 @@ function readList(masked: string, refs: readonly FoundReference[], from: number)
       for (const [i, m] of words.entries()) {
         const start = at + m.index;
         if (i >= 10 || !/^\s*$/.test(masked.slice(expected, start)) || masked.slice(expected, start).includes("\n")) break;
-        const word = m[0].replace(/[.:]+$/, "");
+        const word = m[0].replace(/(?<![.:])[.:]+$/, "");
         const isVerb = VERBS.has(word.toLowerCase()) && !DETERMINER_RE.test(words[i - 1]?.[0] ?? "");
         if (ITEM_STOP_RE.test(word) || (isVerb && !(i === 0 && strong))) break;
         if (isVerb) action = true;

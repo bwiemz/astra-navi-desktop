@@ -55,7 +55,7 @@ function onlyLines(part: string): string | null {
 function joinParts(before: string, part: string, afterComma: boolean): string | null {
   if (isNegativeClause(before) || isNegativeClause(part)) return null;
   const lines = EDIT_LEAD_RE.test(before) ? onlyLines(part) : null;
-  if (lines !== null) return `${before.replace(/[.\s]+$/, "")} on ${lines}`;
+  if (lines !== null) return `${before.replace(/(?<![.\s])[.\s]+$/, "")} on ${lines}`;
   const mask = maskQuotedText(before);
   if (PLACE_ONLY_RE.test(before) && !/\b(?:to|with|from)\b/i.test(mask) && CHANGE_LEAD_RE.test(part)) {
     // Two places for one change would be a contradiction, so both parts stay as they are.
@@ -166,7 +166,7 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
     const looked = joinable && previous !== undefined ? LOOKS_AT_RE.exec(previous) : null;
     // "open config.ini and change the port to 9000": so does this one, about where.
     if (looked?.[1] && CHANGE_LEAD_RE.test(text) && !NAMES_A_FILE_RE.test(text) && !/\b(?:files?|everywhere|folders?|project|it|them)\b/i.test(maskQuotedText(text))) {
-      out.push(`${text.replace(/[.\s]+$/, "")} in ${looked[1]}`);
+      out.push(`${text.replace(/(?<![.\s])[.\s]+$/, "")} in ${looked[1]}`);
       joinable = true;
       continue;
     }
@@ -227,7 +227,7 @@ function namesPath(words: string, path: string): boolean {
   const parts = path.toLowerCase().split("/");
   const quoted = [...words.matchAll(/["'`]([^"'`]+)["'`]/g)].map((m) => m[1] ?? "");
   return [...quoted, ...words.split(/[\s,;:"'`()]+/)].some((word) => {
-    const name = word.toLowerCase().replace(/^\.\//, "").replace(/[/.!?]+$/, "");
+    const name = word.toLowerCase().replace(/^\.\//, "").replace(/(?<![/.!?])[/.!?]+$/, "");
     if (!name) return false;
     if (/^\*?\.\w+$/.test(name)) return path.toLowerCase().endsWith(name.replace("*", ""));
     return parts.includes(name) || `${path.toLowerCase()}/`.startsWith(`${name}/`);

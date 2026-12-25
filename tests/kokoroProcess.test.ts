@@ -13,6 +13,7 @@ import {
   voiceProcessEnv,
 } from "../src/core/voice/kokoroProcess.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 import { putTinyKokoro } from "./helpers/tinyKokoro.ts";
 
 /**
@@ -147,7 +148,7 @@ describe("her voice in a process of its own", () => {
     }
     // One thread for both would give none at all until the clause is made.
     expect(ticks).toBeGreaterThan(5);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("answers each of several requests with its own sound, in the order they came", async () => {
     const { engine, asked } = await standIn();
@@ -156,7 +157,7 @@ describe("her voice in a process of its own", () => {
     );
     expect(sounds.map((sound) => sound.audio.length)).toEqual([1, 3, 2]);
     expect(asked()).toEqual(["load", "say a", "say bbb", "say cc"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("passes on what the process could not say, and goes on with it", async () => {
     const { engine, asked } = await standIn();
@@ -166,14 +167,14 @@ describe("her voice in a process of its own", () => {
     });
     expect((await engine.generate("next", VOICE)).audio.length).toBe(4);
     expect(asked()).toEqual(["load", "say refuse", "say next"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("starts a new process when one ends on a clause, and says that clause after all", async () => {
     const { engine, asked } = await standIn();
     const sound = await engine.generate("die 1", VOICE);
     expect(sound.audio.length).toBe(5);
     expect(asked()).toEqual(["load", "say die 1", "load", "say die 1"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("gives a clause up when it ends the process twice, says so, and speaks the next one", async () => {
     const { engine, asked } = await standIn();
@@ -183,13 +184,13 @@ describe("her voice in a process of its own", () => {
     expect(engine.pid).toBeNull();
     expect((await engine.generate("next", VOICE)).audio.length).toBe(4);
     expect(asked()).toEqual(["load", "say die 9", "load", "say die 9", "load", "say next"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("says a clause after all when the process ends before it is even there", async () => {
     const { engine, asked } = await standIn({ hostPath: await endsAtFirst(1) });
     expect((await engine.generate("hello", VOICE)).audio.length).toBe(5);
     expect(asked()).toEqual(["load", "say hello"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("says so when it does not come up a second time either", async () => {
     const { engine, asked } = await standIn({ hostPath: await endsAtFirst(2) });
@@ -198,7 +199,7 @@ describe("her voice in a process of its own", () => {
     );
     expect(asked()).toEqual([]);
     expect((await engine.generate("next", VOICE)).audio.length).toBe(4);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("ends a process that is stuck, tries once more, says so, and speaks the next clause", async () => {
     const { engine, asked } = await standIn({ patienceMs: 1_500 });
@@ -221,7 +222,7 @@ describe("her voice in a process of its own", () => {
     await vi.waitFor(() => expect(isGone(pid)).toBe(true));
     expect((await engine.generate("next", VOICE)).audio.length).toBe(4);
     expect(asked().filter((line) => line === "say busy 60000")).toHaveLength(2);
-  }, 40_000);
+  }, testLimit(40_000));
 
   it("does not count the time a clause waits for its turn", async () => {
     const { engine, asked } = await standIn({ patienceMs: 3_000 });
@@ -229,7 +230,7 @@ describe("her voice in a process of its own", () => {
     const texts = ["busy 900", "busy 901", "busy 902", "busy 903"];
     await Promise.all(texts.map((text) => engine.generate(text, VOICE)));
     expect(asked()).toEqual(["load", ...texts.map((text) => `say ${text}`)]);
-  }, 40_000);
+  }, testLimit(40_000));
 
   it("stops trying for a minute after four deaths in a row, then tries again", async () => {
     let clock = 1_000_000;
@@ -254,7 +255,7 @@ describe("her voice in a process of its own", () => {
     await vi.waitFor(() => expect(engine.isLoaded()).toBe(false));
     expect((await engine.generate("back", VOICE)).audio.length).toBe(4);
     expect(asked()).toEqual(["load", "load", "say back"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("ends at once when it is put away in the middle of a clause, and does not come back", async () => {
     const { engine, asked } = await standIn();
@@ -270,7 +271,7 @@ describe("her voice in a process of its own", () => {
     expect(isGone(pid)).toBe(true);
     await expect(engine.generate("more", VOICE)).rejects.toThrow(/has been put away/);
     expect(engine.pid).toBeNull();
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("says why a model could not be loaded, and leaves no process behind", async () => {
     const { engine, asked } = await standIn({ quantization: "q4" });
@@ -281,7 +282,7 @@ describe("her voice in a process of its own", () => {
     expect(engine.pid).toBeNull();
     // Refused is not dead: it is not tried twice for one request.
     expect(asked()).toEqual(["load"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("ends with the program that started it, however that ends, and holds no program open", async () => {
     const cacheDir = await modelFolder();
@@ -387,7 +388,7 @@ describe("who shares the voice process", () => {
     await vi.waitFor(() => expect(engine.isLoaded()).toBe(false));
     await voice.warm({ primeInference: true });
     expect(asked()).toEqual(["load", "say Hi.", "load", "say Hi."]);
-  }, 30_000);
+  }, testLimit(30_000));
 });
 
 describe("what the voice process is started with", () => {
