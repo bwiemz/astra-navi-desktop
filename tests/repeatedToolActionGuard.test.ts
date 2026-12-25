@@ -3,6 +3,7 @@ import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "vitest";
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
 import { OpenAiCompatibleSession } from "../src/core/openaiBackend.ts";
+import { ToolLoopGuard } from "../src/core/grammarGuard.ts";
 import { extractRequestedRepeatCount } from "../src/core/repeatRequest.ts";
 import {
   buildToolActionDedupKey,
@@ -598,5 +599,21 @@ describe("P1.2 pre-execution repeated tool action guard", () => {
       expect(statuses).toHaveLength(DEFAULT_MAX_TOOL_STEPS);
       expect(ran.length).toBeLessThanOrEqual(DEFAULT_MAX_TOOL_STEPS);
     }
+  });
+});
+
+describe("a job that was cut off", () => {
+  it("is no loop when it is gone through once more, and is one when it goes in circles then", () => {
+    const guard = new ToolLoopGuard({ maxExactRepeats: 3 });
+    const look = (): boolean => {
+      const { allowed } = guard.checkBeforeCall("read_file", { path: "a.ts" });
+      if (allowed) guard.recordOutcome("read_file", { path: "a.ts" }, { ok: true, result: "x" });
+      return allowed;
+    };
+    for (let time = 0; time < 3; time += 1) expect(look()).toBe(true);
+    expect(look()).toBe(false);
+    guard.startOver();
+    for (let time = 0; time < 3; time += 1) expect(look()).toBe(true);
+    expect(look()).toBe(false);
   });
 });

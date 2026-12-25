@@ -653,6 +653,8 @@ export class ToolLoopGuard {
   private readonly maxCallsPerTurn: number;
   private readonly askedFor: ToolLoopGuardOptions["timesAskedFor"];
   private readonly history: RecordedCall[] = [];
+  /** Where the job was last begun: a loop has to have come about since. */
+  private startedAt = 0;
   private _schemaRejections = 0;
   private _loopBreaks = 0;
   private _lastBreakReason: string | null = null;
@@ -677,6 +679,14 @@ export class ToolLoopGuard {
     return { allowed: false, reason };
   }
 
+  /**
+   * The model no longer sees what it did and may go through its job once more. That is no loop, and
+   * is judged by itself; what has happened outside of this computer still has.
+   */
+  startOver(): void {
+    this.startedAt = this.history.length;
+  }
+
   checkBeforeCall(tool: string, args: unknown): LoopCheckDecision {
     if (this.history.length >= this.maxCallsPerTurn) {
       return this.trip(
@@ -685,7 +695,8 @@ export class ToolLoopGuard {
     }
 
     const sig = `${tool}\u0000${canonicalizeArgs(args)}`;
-    const sinceChange = this.history.slice(this.history.findLastIndex((h) => h.waits || (h.ok && h.changes)) + 1);
+    const history = this.history.slice(this.startedAt);
+    const sinceChange = history.slice(history.findLastIndex((h) => h.waits || (h.ok && h.changes)) + 1);
 
     // What happened outside happened, whatever ran since. Only a try that failed is worth another.
     const timesDone = this.timesDoneOutside(tool, isPlainRecord(args) ? args : {});
@@ -697,7 +708,7 @@ export class ToolLoopGuard {
     }
 
     // Asked for five times it is called five times; otherwise the same answer again leads nowhere.
-    const timesInVain = this.timesInVain(sig, sinceChange);
+    const timesInVain = this.timesInVain(sig, history, sinceChange);
     if (timesInVain >= Math.max(this.maxExactRepeats, this.timesAskedFor(tool, args))) {
       return this.trip(
         `Loop guard halted "${tool}": called with identical arguments ${timesInVain} times already, ` +
@@ -714,8 +725,8 @@ export class ToolLoopGuard {
 
     // Consecutive failure breaker for one tool (even with slightly tweaked args).
     let tailFailCount = 0;
-    for (let i = this.history.length - 1; i >= 0; i -= 1) {
-      const h = this.history[i];
+    for (let i = history.length - 1; i >= 0; i -= 1) {
+      const h = history[i];
       if (!h || h.tool !== tool || h.ok) break;
       tailFailCount += 1;
     }
@@ -727,7 +738,7 @@ export class ToolLoopGuard {
     }
 
     // Schema rejection breaker.
-    const schemaFails = this.history.filter((h) => h.tool === tool && h.schemaInvalid).length;
+    const schemaFails = history.filter((h) => h.tool === tool && h.schemaInvalid).length;
     if (schemaFails >= this.maxSchemaFailures) {
       return this.trip(
         `Loop guard halted "${tool}": emitted ${schemaFails} schema-invalid argument payloads.`,
@@ -781,12 +792,16 @@ export class ToolLoopGuard {
    * How often this call has come back with the answer it gave last, with nothing in between that
    * could have made it another. A look counts since the last change, anything else in one run.
    */
-  private timesInVain(key: string, sinceChange: readonly RecordedCall[]): number {
-    const last = this.history.at(-1);
+  private timesInVain(
+    key: string,
+    history: readonly RecordedCall[],
+    sinceChange: readonly RecordedCall[],
+  ): number {
+    const last = history.at(-1);
     const inOneRun = last?.key === key && last.ok && last.changes;
     if (inOneRun && last.waits) return 0;
     const seen = inOneRun
-      ? this.history.slice(this.history.findLastIndex((h) => h.key !== key) + 1)
+      ? history.slice(history.findLastIndex((h) => h.key !== key) + 1)
       : sinceChange.filter((h) => h.key === key);
     const latest = seen.at(-1);
     return seen.length - 1 - seen.findLastIndex((h) => h.ok !== latest?.ok || h.result !== latest.result);
@@ -814,13 +829,14 @@ export class ToolLoopGuard {
 
   /** True when the last `calls` calls all came back with an answer she already had. */
   private isGoingInCircles(calls: number): boolean {
-    const before = this.history.length - calls;
+    const history = this.history.slice(this.startedAt);
+    const before = history.length - calls;
     return (
       before > 0 &&
-      this.history
+      history
         .slice(before)
         .every((h, i) =>
-          this.history.slice(0, before + i).some((earlier) => earlier.key === h.key && earlier.result === h.result),
+          history.slice(0, before + i).some((earlier) => earlier.key === h.key && earlier.result === h.result),
         )
     );
   }
