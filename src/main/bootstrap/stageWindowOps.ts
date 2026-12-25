@@ -1,8 +1,9 @@
 import { join } from "node:path";
-import { app, Notification, protocol, screen, type BaseWindow } from "electron";
+import { app, Notification, protocol, screen, session, type BaseWindow } from "electron";
 import type { ConfigStore } from "../../core/config.ts";
 import type { KeyringSecretBackend } from "../../core/encryptedStore.ts";
 import type { IdeBridgeServer } from "../../core/ideBridge.ts";
+import { compiledCodeFolder } from "../../core/programStart.ts";
 import type { LocalSecretBackendProbe } from "../../core/secrets.ts";
 import { userCacheDir } from "../../core/transientDirs.ts";
 import type { AttachedDaemonClient } from "../../daemon/attachedClient.ts";
@@ -148,6 +149,9 @@ export function createMainAuxState(): MainAuxState {
 }
 
 export function registerAppProtocolSchemes(scheme: string, legacyScheme: string): void {
+  // Chromium may keep the compiled code of her pages where that of her program is kept, and only
+  // then: never in a packaged app. It changes nothing about what a page's CSP allows.
+  const codeCache = compiledCodeFolder() !== null;
   protocol.registerSchemesAsPrivileged([
     {
       scheme,
@@ -157,6 +161,7 @@ export function registerAppProtocolSchemes(scheme: string, legacyScheme: string)
         supportFetchAPI: true,
         corsEnabled: true,
         stream: true,
+        codeCache,
       },
     },
     {
@@ -167,9 +172,16 @@ export function registerAppProtocolSchemes(scheme: string, legacyScheme: string)
         supportFetchAPI: true,
         corsEnabled: true,
         stream: true,
+        codeCache,
       },
     },
   ]);
+}
+
+/** Before the first page is opened: the folder for the code `registerAppProtocolSchemes` allows. */
+export function keepCompiledPages(): void {
+  const folder = compiledCodeFolder();
+  if (folder !== null) session.defaultSession.setCodeCachePath(join(folder, "pages"));
 }
 
 export function createRecentErrorRecorder(maxEntries = 30): {
