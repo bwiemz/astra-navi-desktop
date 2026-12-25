@@ -743,7 +743,7 @@ describe("OpenAI-compatible live HTTP server streaming, tool calling & LocalEngi
     const rendererMain = await readFile(join(process.cwd(), "src/renderer/src/main.ts"), "utf8");
     const desktopIpcSrc = await readFile(join(process.cwd(), "src/main/desktopIpc.ts"), "utf8");
     const dialogFn = rendererMain.slice(rendererMain.indexOf("function wireAiReportDialog()"));
-    expect(dialogFn).toContain("snapshotReply = document.getElementById(\"reply\")");
+    expect(dialogFn).toContain("snapshotReply = plainWords(reply)");
     expect(dialogFn).toContain("replyExcerpt: snapshotReply");
     expect(dialogFn).toContain("if (!dialogEl.hidden) return;");
     expect(dialogFn).toContain("if (lastSavedKey && reportKey === lastSavedKey)");
