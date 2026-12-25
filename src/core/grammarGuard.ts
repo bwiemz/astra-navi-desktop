@@ -1,12 +1,11 @@
 import type { ChatSessionModelFunctions } from "node-llama-cpp";
-import { deedsOfCommand, wordsIn } from "./runtimeTruth/callWords.ts";
-import { classifyReceiptEvidence } from "./runtimeTruth/receiptEvidence.ts";
+import { RepeatLimit, sameCallKey, usedUp } from "./repeatLimit.ts";
 import {
-  buildToolActionDedupKey,
   DEFAULT_MAX_TOOL_STEPS,
   StreamingToolParamGuardError,
   type StreamingParamGuardFailureKind,
 } from "./sharedToolLoop.ts";
+import { isDeclinedOrRefusedToolResult, isFailedToolResult } from "./toolFailureWords.ts";
 
 export { StreamingToolParamGuardError, type StreamingParamGuardFailureKind };
 
@@ -545,6 +544,8 @@ export interface ToolLoopGuardOptions {
   maxCallsPerTurn?: number;
   /** How often in a row his request asks for this call: `Infinity` for "until I say stop". */
   timesAskedFor?: (tool: string, args: Record<string, unknown>) => number;
+  /** True for a connector's tool whose own server says that it changes something. */
+  isDeclaredToChange?: (tool: string) => boolean;
 }
 
 const DEFAULT_PER_TOOL_MAX_CONSECUTIVE_FAILURES: Readonly<Record<string, number>> = {
@@ -559,91 +560,24 @@ export interface LoopCheckDecision {
 interface RecordedCall {
   tool: string;
   key: string;
-  ok: boolean;
+  /** Whether the tool itself broke down, as against a command that ended badly or a button not found. */
+  broke: boolean;
   schemaInvalid: boolean;
   /** What it answered, where the caller tells. */
   result: string | undefined;
-  /** Whether other calls may see something else after it. */
-  changes: boolean;
-  /** Whether it lets time pass, after which a look can show something new. */
-  waits: boolean;
-  /** What it did where nobody can take it back, see `outsideAction`. */
-  outside: OutsideAction | undefined;
+  /** Whether another call may answer something new after it, because it did something or time passed. */
+  isNews: boolean;
+  /** Whether it was itself such a call, so that its own answers count in one run only. */
+  movesOn: boolean;
 }
 
 const WAITS_RE = /\b(?:sleep|wait|timeout\s+\/t)\b/i;
 
-/** False only for a call after which every other one answers as before. */
-function mayChangeSomething(tool: string, args: Record<string, unknown>): boolean {
-  if (WAITS_RE.test(String(args["command"] ?? ""))) return true;
-  // Scrolling changes nothing, and yet shows another part of the page.
-  if (tool === "operate") return args["action"] !== "controls";
-  const { actionKinds } = classifyReceiptEvidence(tool, args, JSON.stringify(args), "");
-  return !actionKinds.every((kind) => kind === "read_only" || kind === "file_read" || kind === "command");
-}
-
-/**
- * A call that reaches somebody, or a place outside of this computer: a message, a post, a reminder,
- * a ring, a skipped song. Each time it runs, it happens once more.
- */
-interface OutsideAction {
-  readonly key: string;
-  /**
-   * What is allowed beyond what he asked for. None where the call tells by itself that it did it.
-   * `once more` where it does not, as with a request to a server. `after a change` where it may be
-   * meant for another try then: a click on "Send" once other words were typed, a test that notifies.
-   */
-  readonly again: "never" | "once more" | "after a change";
-}
-
-/** Playing, pausing and a volume are set, and are as they were when set again. */
-const SETS_HOW_IT_IS_RE = /^sound:(?!next|prev)/;
-const CONNECTOR_RE = /^mcp|[.:/]|__/i;
-const REACHES_OUT_RE =
-  /^(?:send|post|reply|respond|comment|message|email|mail|text|notify|invite|share|forward|ring|call|dial|create|add|book|order|buy|pay|purchase|checkout|reserve|submit|publish|schedule|transfer|donate|skip|next|previous|remind|trigger|dispatch)$/;
-const BUTTON_THAT_REACHES_OUT_RE =
-  /\b(?:send|post|reply|comment|submit|publish|order|buy|pay|book|reserve|checkout|check\s+out|invite|share)\b/i;
-const COMMAND_THAT_REACHES_OUT_RE = /^(?:send|send-file|(?:send|delete)-request|post|reply|comment|show|notify|ring|skip|print)$/;
-const ASKS_A_SERVER_RE = /\b(?:curl|wget|https?|xh|Invoke-(?:RestMethod|WebRequest))\b/i;
-/** Where requests are tests of what he is working on. */
-const HIS_OWN_SERVER_RE = /\blocalhost\b|\b127\.\d+\.\d+\.\d+\b|\b0\.0\.0\.0\b|\[::1\]|\.(?:local|test|internal)\b|\$\{?\w/i;
-const KINDS_THAT_REACH_OUT: ReadonlySet<string> = new Set(["message_send", "form_submit", "calendar_write", "reminder_create"]);
-
-function outsideAction(tool: string, args: Record<string, unknown>): OutsideAction | undefined {
-  const once = buildToolActionDedupKey(tool, args);
-  if (once !== null) return SETS_HOW_IT_IS_RE.test(once) ? undefined : { key: once, again: "never" };
-  const key = `${tool}\u0000${canonicalizeArgs(args)}`;
-  if (tool === "operate") {
-    const pressed = args["action"] === "click" && BUTTON_THAT_REACHES_OUT_RE.test(String(args["name"] ?? ""));
-    return pressed ? { key, again: "after a change" } : undefined;
-  }
-  const evidence = (): readonly string[] => classifyReceiptEvidence(tool, args, JSON.stringify(args), "").actionKinds;
-  if (tool === "run_command" || tool === "remote") {
-    const command = String(args["command"] ?? "");
-    const deeds = deedsOfCommand(command);
-    if (deeds.length > 0 && deeds.every((deed) => COMMAND_THAT_REACHES_OUT_RE.test(deed))) {
-      // `mail` and `playerctl next` do nothing else.
-      if (!ASKS_A_SERVER_RE.test(command)) return { key, again: "never" };
-      return { key, again: HIS_OWN_SERVER_RE.test(command) ? "after a change" : "once more" };
-    }
-    const reaches =
-      deeds.some((deed) => COMMAND_THAT_REACHES_OUT_RE.test(deed)) ||
-      evidence().some((kind) => KINDS_THAT_REACH_OUT.has(kind));
-    return reaches ? { key, again: "after a change" } : undefined;
-  }
-  if (!CONNECTOR_RE.test(tool)) return undefined;
-  // "slack_post", not the "post" in "blog.get_post".
-  const words = [...wordsIn(tool.split(/[.:/]|__/).at(-1) ?? tool), ...wordsIn(String(args["action"] ?? ""))];
-  if (!words.some((word) => REACHES_OUT_RE.test(word))) return undefined;
-  const kinds = evidence();
-  return kinds.includes("read_only") || kinds.includes("file_write") ? undefined : { key, again: "never" };
-}
-
 /**
  * Deterministic loop-breaker inspecting every tool call attempt in a turn. A loop leads nowhere:
  * it repeats a call, or two calls in turn, and gets the answers it had. Caught are such repeats,
- * consecutive same-tool failures, and repeated malformed-argument loops. What reaches out of this
- * computer runs as often as he asked for it and no more.
+ * consecutive same-tool failures, and repeated malformed-argument loops. How often a call may do
+ * what it does is for `RepeatLimit` to say.
  */
 export class ToolLoopGuard {
   private readonly maxExactRepeats: number;
@@ -651,7 +585,8 @@ export class ToolLoopGuard {
   private readonly perToolMaxConsecutiveFailures: Readonly<Record<string, number>>;
   private readonly maxSchemaFailures: number;
   private readonly maxCallsPerTurn: number;
-  private readonly askedFor: ToolLoopGuardOptions["timesAskedFor"];
+  private readonly timesAskedFor: (tool: string, args: Record<string, unknown>) => number;
+  private readonly repeats: RepeatLimit;
   private readonly history: RecordedCall[] = [];
   private _schemaRejections = 0;
   private _loopBreaks = 0;
@@ -664,11 +599,8 @@ export class ToolLoopGuard {
       options.perToolMaxConsecutiveFailures ?? DEFAULT_PER_TOOL_MAX_CONSECUTIVE_FAILURES;
     this.maxSchemaFailures = Math.max(1, options.maxSchemaFailures ?? 2);
     this.maxCallsPerTurn = Math.max(4, options.maxCallsPerTurn ?? DEFAULT_MAX_TOOL_STEPS);
-    this.askedFor = options.timesAskedFor;
-  }
-
-  private timesAskedFor(tool: string, args: unknown): number {
-    return this.askedFor?.(tool, isPlainRecord(args) ? args : {}) ?? 1;
+    this.timesAskedFor = options.timesAskedFor ?? (() => 1);
+    this.repeats = new RepeatLimit(this.timesAskedFor, options.isDeclaredToChange);
   }
 
   private trip(reason: string): LoopCheckDecision {
@@ -684,29 +616,26 @@ export class ToolLoopGuard {
       );
     }
 
-    const sig = `${tool}\u0000${canonicalizeArgs(args)}`;
-    const sinceChange = this.history.slice(this.history.findLastIndex((h) => h.waits || (h.ok && h.changes)) + 1);
-
-    // What happened outside happened, whatever ran since. Only a try that failed is worth another.
-    const timesDone = this.timesDoneOutside(tool, isPlainRecord(args) ? args : {});
-    if (timesDone > 0 && timesDone >= this.timesAskedFor(tool, args)) {
-      return this.trip(
-        `Loop guard halted "${tool}": this very action already happened ${timesDone} time(s), as often as it was asked for. ` +
-          "This call did nothing: go on to the next step, or tell the user how often it really ran, no more.",
-      );
+    const timesUsedUp = this.repeats.timesUsedUp(tool, args);
+    if (timesUsedUp > 0) {
+      return this.trip(`Loop guard halted "${tool}": ${usedUp(tool, timesUsedUp)}`);
     }
 
+    const sig = sameCallKey(tool, args);
+    const sinceNews = this.history.slice(this.history.findLastIndex((h) => h.isNews) + 1);
+    const asked = this.timesAskedFor(tool, isPlainRecord(args) ? args : {});
+
     // Asked for five times it is called five times; otherwise the same answer again leads nowhere.
-    const timesInVain = this.timesInVain(sig, sinceChange);
-    if (timesInVain >= Math.max(this.maxExactRepeats, this.timesAskedFor(tool, args))) {
+    const timesInVain = this.timesInVain(sig, sinceNews);
+    if (timesInVain >= Math.max(this.maxExactRepeats, asked)) {
       return this.trip(
         `Loop guard halted "${tool}": called with identical arguments ${timesInVain} times already, ` +
           "each time with the same answer. This call did nothing: tell the user how often it really ran, no more.",
       );
     }
 
-    // Fail-fast if the model failed twice with identical arguments and nothing changed in between.
-    if (sinceChange.filter((h) => h.key === sig && !h.ok).length >= 2) {
+    // Fail-fast if the tool broke down twice with identical arguments and nothing changed in between.
+    if (sinceNews.filter((h) => h.key === sig && h.broke).length >= 2) {
       return this.trip(
         `Loop guard halted "${tool}": failed twice with identical arguments and nothing has changed since.`,
       );
@@ -716,7 +645,7 @@ export class ToolLoopGuard {
     let tailFailCount = 0;
     for (let i = this.history.length - 1; i >= 0; i -= 1) {
       const h = this.history[i];
-      if (!h || h.tool !== tool || h.ok) break;
+      if (!h || h.tool !== tool || !h.broke) break;
       tailFailCount += 1;
     }
     const failureLimit = this.perToolMaxConsecutiveFailures[tool] ?? this.maxConsecutiveFailures;
@@ -735,7 +664,7 @@ export class ToolLoopGuard {
     }
 
     // An action and a look may take turns for as long as they show anything new.
-    if (this.isGoingInCircles(DEFAULT_MAX_TOOL_STEPS) && this.history.length >= this.timesAskedFor(tool, args)) {
+    if (this.isGoingInCircles(DEFAULT_MAX_TOOL_STEPS) && this.history.length >= asked) {
       return this.trip(
         `Loop guard halted "${tool}": the last ${DEFAULT_MAX_TOOL_STEPS} calls all gave an answer you already had.`,
       );
@@ -743,7 +672,7 @@ export class ToolLoopGuard {
 
     // Alternating A -> B -> A -> B oscillation check (`B -> A -> B` in history, now attempting `A` again).
     // "Next song", "what is playing", "next song" is none: the one changes what the other sees.
-    const [prev3, prev2, prev1] = sinceChange.slice(-3);
+    const [prev3, prev2, prev1] = sinceNews.slice(-3);
     if (prev1 && prev2 && prev3 && sig === prev2.key && prev1.key === prev3.key && prev1.key !== sig) {
       if (prev1.result === prev3.result) {
         return this.trip(
@@ -756,40 +685,18 @@ export class ToolLoopGuard {
   }
 
   /**
-   * How often this action has happened outside of this computer, 0 where it may well be done again.
-   * One that does not tell by itself what came of it gets a second try, and some of those a new
-   * start after a change. The same change made over again is a part of the loop and no new start.
-   */
-  private timesDoneOutside(tool: string, args: Record<string, unknown>): number {
-    const action = outsideAction(tool, args);
-    if (action === undefined) return 0;
-    const done = (calls: readonly RecordedCall[]): RecordedCall[] =>
-      calls.filter((h) => h.ok && h.outside?.key === action.key);
-    if (action.again !== "after a change") {
-      const times = done(this.history).length;
-      return action.again === "once more" && times < 2 ? 0 : times;
-    }
-    const start = this.history.findLastIndex(
-      (h, at) => h.ok && h.changes && !h.waits && !h.outside && this.history.findIndex((one) => one.key === h.key) === at,
-    );
-    const since = done(this.history.slice(start + 1));
-    const same = since.filter((h) => h.result === since.at(-1)?.result).length;
-    return same < 2 ? 0 : same;
-  }
-
-  /**
    * How often this call has come back with the answer it gave last, with nothing in between that
-   * could have made it another. A look counts since the last change, anything else in one run.
+   * could have made it another. What moves on through a page counts in one run, the rest since
+   * there was news.
    */
-  private timesInVain(key: string, sinceChange: readonly RecordedCall[]): number {
+  private timesInVain(key: string, sinceNews: readonly RecordedCall[]): number {
     const last = this.history.at(-1);
-    const inOneRun = last?.key === key && last.ok && last.changes;
-    if (inOneRun && last.waits) return 0;
-    const seen = inOneRun
-      ? this.history.slice(this.history.findLastIndex((h) => h.key !== key) + 1)
-      : sinceChange.filter((h) => h.key === key);
+    const seen =
+      last?.key === key && last.movesOn
+        ? this.history.slice(this.history.findLastIndex((h) => h.key !== key) + 1)
+        : sinceNews.filter((h) => h.key === key);
     const latest = seen.at(-1);
-    return seen.length - 1 - seen.findLastIndex((h) => h.ok !== latest?.ok || h.result !== latest.result);
+    return seen.length - 1 - seen.findLastIndex((h) => h.result !== latest?.result);
   }
 
   recordOutcome(
@@ -799,16 +706,18 @@ export class ToolLoopGuard {
   ): void {
     const schemaInvalid = outcome.schemaInvalid === true;
     if (schemaInvalid) this._schemaRejections += 1;
-    const input = isPlainRecord(args) ? args : {};
+    const harmless = this.repeats.harmless(tool, args);
+    const result = outcome.result ?? "";
+    const isDone = outcome.ok && !isDeclinedOrRefusedToolResult(result);
+    if (isDone) this.repeats.add(tool, args);
     this.history.push({
       tool,
-      key: `${tool}\u0000${canonicalizeArgs(args)}`,
-      ok: outcome.ok,
+      key: sameCallKey(tool, args),
+      broke: !outcome.ok && (result === "" || /^That failed\b/.test(result)),
       schemaInvalid,
       result: outcome.result,
-      changes: mayChangeSomething(tool, input),
-      waits: WAITS_RE.test(String(input["command"] ?? "")),
-      outside: outsideAction(tool, input),
+      isNews: (isDone && harmless !== "looks") || WAITS_RE.test(String(isPlainRecord(args) ? args["command"] : "")),
+      movesOn: isDone && harmless === "moves about",
     });
   }
 
@@ -859,7 +768,6 @@ export interface RejectedToolCallTrace {
 export function hardenFunctionsForGrammar(
   functions: ChatSessionModelFunctions,
   loopGuard?: ToolLoopGuard,
-  failedPattern?: RegExp,
   onRejected?: (entry: RejectedToolCallTrace) => void,
 ): ChatSessionModelFunctions {
   const out: Record<string, ChatSessionModelFunctions[string]> = {};
@@ -900,8 +808,7 @@ export function hardenFunctionsForGrammar(
           }
         }
         const res = String(await fn.handler(rawInput as never));
-        const failed = failedPattern ? failedPattern.test(res) : res.startsWith("That failed:");
-        loopGuard?.recordOutcome(toolName, rawInput, { ok: !failed, result: res });
+        loopGuard?.recordOutcome(toolName, rawInput, { ok: !isFailedToolResult(res), result: res });
         return res;
       },
     };

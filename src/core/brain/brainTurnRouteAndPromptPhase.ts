@@ -391,8 +391,15 @@ export async function assembleToolsAndPromptPhase(
         : "";
   const loopGuard = new ToolLoopGuard({
     maxCallsPerTurn: effectiveMaxToolSteps,
+    // One that already ran is only made here on his yes, which he gives each time anew.
     timesAskedFor: (tool, args) =>
-      extractRequestedRepeatCount(brain.requestOwnWords || ctx.effectiveMessageText, tool, args),
+      brain.callAlreadyRan === null
+        ? extractRequestedRepeatCount(brain.requestOwnWords || ctx.effectiveMessageText, tool, args)
+        : Number.POSITIVE_INFINITY,
+    isDeclaredToChange: (tool) => {
+      const declared = brain.deps.mcp?.annotationsForTool(tool);
+      return declared?.readOnlyHint === false || declared?.destructiveHint === true;
+    },
   });
   ctx.loopGuard = loopGuard;
   const { every: everyTool, selected: selectedTools } = await toolsForTurn(brain, {
@@ -475,7 +482,6 @@ export async function assembleToolsAndPromptPhase(
   const hardened = hardenFunctionsForGrammar(
     wrappedSelectedTools,
     loopGuard,
-    undefined,
     (entry) =>
       host.traced?.({
         tool: entry.tool,

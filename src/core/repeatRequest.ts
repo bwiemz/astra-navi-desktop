@@ -1,3 +1,5 @@
+import { deedsOfCommand } from "./runtimeTruth/callWords.ts";
+
 /**
  * How often a request asks for one action ("skip 3 tracks", "ring it until I find it"). The tool
  * loop stops a second call of the same action unless it was asked for.
@@ -29,6 +31,37 @@ const CALLED: Readonly<Record<Asked, RegExp>> = {
   remind: /\b(?:timers?|alarms?|remind\w*|wake|recuérda|recordatorio|alarma|temporizador|minuteur|rappel\w*|wecker|erinner\w*|stell)|タイマー|アラーム|リマインダー|闹钟|计时|提醒|타이머|알람|напомни|таймер|будильник/iu,
   send: /\b(?:text|send|message\b|manda|envoie|schick|sende)|envía|送|发|發|보내/iu,
 };
+
+/** The word that says what a call does, where it is one of the above under another name. */
+const ASKED_BY_VERB: ReadonlyMap<string, Asked> = new Map([
+  ["next", "next"],
+  ["skip", "next"],
+  ["previous", "previous"],
+  ["ring", "ring"],
+  ["send", "send"],
+  ["post", "send"],
+  ["text", "send"],
+  ["mail", "send"],
+]);
+
+/** What a call does in the words of whoever made it: "restart" for `systemctl restart nginx`. */
+function verbsOf(toolName: string, params: Record<string, unknown>): string[] {
+  const command = params["command"];
+  if (typeof command === "string") {
+    const known = wordsOf(command).filter((word) => ASKED_BY_VERB.has(word));
+    // Every script is started. What it does is in its name, if anywhere.
+    return [...known, ...deedsOfCommand(command)].filter((word) => word !== "start");
+  }
+  if (toolName === "operate") return ["click", "press", "tap"];
+  return wordsOf(toolName.split(/[.:/]|__/).at(-1) ?? "").slice(0, 1);
+}
+
+function saidOf(verbs: readonly string[], asked: Asked | undefined): RegExp | undefined {
+  const forms = verbs.map((verb) => String.raw`${verb}(?:s|ing|${verb.at(-1) ?? ""}ing)?`);
+  const own = forms.length > 0 ? String.raw`(?<!\p{L})(?:${forms.join("|")})(?!\p{L})` : "";
+  const parts = [own, asked === undefined ? "" : CALLED[asked].source].filter((part) => part !== "");
+  return parts.length > 0 ? new RegExp(parts.join("|"), "iu") : undefined;
+}
 
 /** Another thing to do, so the clause is not about the action asked about. */
 const ANOTHER_TASK_RE =
@@ -105,9 +138,45 @@ const COUNTED_POSTS_RE = new RegExp(
   "iu",
 );
 
+/** "Buy three tickets", "add five empty rows"; not "text Tom to buy three tickets". */
+const COUNTED_NEW_THINGS_RE = new RegExp(
+  String.raw`(?<!\bto\s+)\b(buy|order|book|create|make|add|put|open|print)\s+${COUNT}((?:\s+[\p{L}\p{N}-]+){0,4})`,
+  "iu",
+);
+
+function wordsOf(text: string): string[] {
+  return text
+    .replace(/(\p{Ll})(\p{Lu})/gu, "$1 $2")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .map((word) => word.replace(/(?<=\p{L}{2})s$/u, ""))
+    .filter((word) => word !== "");
+}
+
+/**
+ * How many he asks for of the one thing that this call makes or sends: three with `buy_ticket`. A
+ * call that carries a number may mean them all by it, and is made once.
+ */
+function countOfThings(clause: string, toolName: string, params: Record<string, unknown>): number {
+  const posts = countIn(COUNTED_POSTS_RE.exec(clause));
+  const [, verb = "", count = "", things = ""] = COUNTED_NEW_THINGS_RE.exec(clause) ?? [];
+  if (posts === 1 && count === "") return 1;
+  const given = Object.values(params).map((value) => wordsOf(String(value)));
+  if (given.flat().some((word) => countOf(word) > 1)) return 1;
+  const called = new Set([
+    ...wordsOf(toolName),
+    ...(typeof params["command"] === "string" ? wordsOf(params["command"]) : []),
+    // A longer text may speak of anything.
+    ...given.filter((words) => words.length <= 3).flat(),
+  ]);
+  const isThis = wordsOf(`${verb} ${things}`).some((word) => word.length > 2 && called.has(word));
+  return Math.max(posts, isThis ? countOf(count) : 1);
+}
+
 /** "The song after the next one" */
 const AFTER_THE_NEXT_RE = /\b(?:songs?|tracks?|one)\s+after\s+(?:the\s+)?next\b/i;
 
+const TWICE_RE = new RegExp(String.raw`\btwice${NOT_A_HABIT}\b`, "i");
 const TWO_RE = new RegExp(
   String.raw`\b(?:twice${NOT_A_HABIT}|double|both|(?:a|the\s+next|the\s+last)\s+couple(?!\s+(?:of\s+)?${SPAN}\b))\b`,
   "i",
@@ -128,6 +197,10 @@ const A_FEW_SONGS_RE = new RegExp(
 );
 const UNTIL_RE = /\b(?:until|till|bis|hasta\s+que)\b|\bjusqu|まで(?!に)|直到|까지/i;
 const ONCE_MORE_RE = /\b(?:again|once\s+more|one\s+more|another)\b|もう一/i;
+
+/** "And once more", "over and over until it works", with no word of what. */
+const SAYS_ONLY_THAT_RE =
+  /^\W*(?:do\s+(?:it|that|this)\s+)?(?:again|(?:once|one)\s+more|repeatedly|over\s+and\s+over|again\s+and\s+again|(?:several|a\s+few)\s+times|keep\s+going|don't\s+stop)\b(?:\s+(?:time|again|please|(?:until|till)\b[\s\S]*))*\W*$/i;
 
 /** "And the next two" are two more than the one named before. */
 const BESIDES_THAT_ONE_RE = /\bmore\b|^\s*(?:also\s+)?the\s+(?:next|following)\b/i;
@@ -156,7 +229,7 @@ const ITS_OWN_NAME_RE = /^(?:timer|alarm|reminder)s?$/i;
 
 /** The request without what the call itself carries: a text to send may hold any words. */
 function withoutArguments(request: string, params: Record<string, unknown>): string {
-  let rest = request.replace(/[^\S\n]+/g, " ");
+  let rest = request;
   for (const [name, value] of Object.entries(params)) {
     if (name === "action" || typeof value !== "string") continue;
     const given = value.trim().replace(/’/g, "'");
@@ -167,8 +240,11 @@ function withoutArguments(request: string, params: Record<string, unknown>): str
 }
 
 function countIn(match: RegExpExecArray | null): number {
-  const raw = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "").toLowerCase();
-  return /^\d+$/.test(raw) ? Math.max(1, Number.parseInt(raw, 10)) : (COUNT_WORDS.get(raw) ?? 1);
+  return countOf(match?.[1] ?? match?.[2] ?? match?.[3] ?? "");
+}
+
+function countOf(word: string): number {
+  return /^\d+$/.test(word) ? Math.max(1, Number.parseInt(word, 10)) : (COUNT_WORDS.get(word.toLowerCase()) ?? 1);
 }
 
 /** `Infinity` when he gives no number, `1` when nothing asks for more than one. */
@@ -177,31 +253,48 @@ export function extractRequestedRepeatCount(
   toolName: string,
   params: Record<string, unknown>,
 ): number {
-  const request = withoutArguments((userPrompt ?? "").replace(/’/g, "'"), params);
+  // One blank at a time: a clause is looked for from each of them.
+  const said = (userPrompt ?? "")
+    .replace(/’/g, "'")
+    .replace(/[^\S\n]+/g, " ")
+    .replace(/(?: ?\n)+ ?/g, "\n");
+  const request = withoutArguments(said, params);
   const clauses = request
     .split(CLAUSE_END_RE)
     .map((clause) => clause.replace(HE_TELLS_RE, " "))
     .filter((clause) => clause.trim().length > 0);
   const action = typeof params["action"] === "string" ? params["action"].trim() : "";
-  const asked = ASKED_FOR_BY[`${toolName.trim()} ${action}`.trim().toLowerCase()];
-  const called = asked && CALLED[asked];
+  const listed = ASKED_FOR_BY[`${toolName.trim()} ${action}`.trim().toLowerCase()];
+  const verbs = listed ? [] : verbsOf(toolName, params);
+  const asked = listed ?? verbs.map((verb) => ASKED_BY_VERB.get(verb)).find((one) => one !== undefined);
+  const called = saidOf(verbs, asked);
   // Asked for in words that are not on the list, any clause may be the one.
   const named = called !== undefined && clauses.some((clause) => called.test(clause));
-  const songs = asked === "next" || asked === "previous" || /(?:^|[^a-z])(?:next|skip|previous)(?![a-z])/i.test(toolName);
+  const songs = asked === "next" || asked === "previous";
 
-  let count = called ? timesSaid(request, called) : 1;
+  // The thing itself may be what the call carries: "three of those mugs" with `{sku: "mug"}`.
+  const things = listed ? [] : said.split(CLAUSE_END_RE);
+  let count = things.reduce(
+    (most, clause) => Math.max(most, countOfThings(clause.replace(HE_TELLS_RE, " "), toolName, params)),
+    called && asked ? timesSaid(request, called) : 1,
+  );
   let askedBefore = false;
   for (const clause of clauses) {
     const names = named ? called.test(clause) : true;
     if (!names && (ANOTHER_TASK_RE.test(clause) || !(GOES_ON_RE.test(clause) || COUNTED_RE.test(clause)))) {
       continue;
     }
-    if (
+    const isAlone = called === undefined || !ANOTHER_TASK_RE.test(clause.replace(called, " "));
+    // "They keep asking for it, pay the bill" asks for one payment.
+    const isAboutIt = listed !== undefined || (named && (names || SAYS_ONLY_THAT_RE.test(clause)));
+    if (!isAboutIt) {
+      // Only a plain "three times" counts then.
+    } else if (
       AS_OFTEN_AS_IT_TAKES_RE.test(clause) ||
       (songs && A_FEW_SONGS_RE.test(clause)) ||
       // "Mute it until six" and "text him that I work until six" tell of a time, not of repeating.
       ((songs || asked === "ring") && UNTIL_RE.test(clause)) ||
-      (askedBefore && ONCE_MORE_RE.test(clause))
+      (askedBefore && isAlone && ONCE_MORE_RE.test(clause))
     ) {
       return Number.POSITIVE_INFINITY;
     }
@@ -212,10 +305,9 @@ export function extractRequestedRepeatCount(
       countIn(COUNTED_RE.exec(clause)) + already,
       songs ? countIn(COUNTED_SONGS_RE.exec(clause)) + already : 1,
       asked === "remind" ? countIn(COUNTED_REMINDERS_RE.exec(clause)) : 1,
-      asked === undefined ? countIn(COUNTED_POSTS_RE.exec(clause)) : 1,
       songs && AFTER_THE_NEXT_RE.test(clause) ? 2 : 1,
       /\bthrice\b/i.test(clause) ? 3 : 1,
-      TWO_RE.test(clause) || (askedBefore && AND_THE_NEXT_RE.test(clause)) ? 2 : 1,
+      (listed ? TWO_RE : TWICE_RE).test(clause) || (askedBefore && AND_THE_NEXT_RE.test(clause)) ? 2 : 1,
     );
     askedBefore ||= names;
   }

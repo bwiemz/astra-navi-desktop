@@ -7,10 +7,17 @@ import {
   type ContextFoldStats,
   type FoldBranchRecord,
 } from "./contextFolding.ts";
+import { RepeatLimit, usedUp } from "./repeatLimit.ts";
 import { extractRequestedRepeatCount } from "./repeatRequest.ts";
 import { BUDGET_WRAP_UP_PROMPT } from "./turnBudget.ts";
 import { resolveClosedWorldToolCall, type ClosedWorldToolSchema } from "./runtimeTruth.ts";
-import { TOOL_REPORTED_FAILURE_PATTERN } from "./toolFailureWords.ts";
+import {
+  isDeclinedOrFailedToolResult,
+  isDeclinedOrRefusedToolResult,
+  isFailedToolResult,
+} from "./toolFailureWords.ts";
+
+export { isDeclinedOrFailedToolResult, isDeclinedOrRefusedToolResult, isFailedToolResult };
 
 /**
  * Canonical shared agentic tool loop across every inference backend (OpenAI-compatible,
@@ -438,14 +445,6 @@ export function parseToolCallArguments(
   return {};
 }
 
-const DECLINED_OR_REFUSED_TOOL_RESULT_RE =
-  /^(?:The user said no\b|Not done\.|Refused\b|Closed-world resolver rejected\b)/i;
-
-const FAILED_TOOL_RESULT_RE = new RegExp(
-  String.raw`^(?:${TOOL_REPORTED_FAILURE_PATTERN}|Error:|Failed to\b|Could not\b)`,
-  "i",
-);
-
 const INLINE_TOOL_CALL_MARKUP_RE =
   /<tool_call\b|<\/tool_call>|<function=|<\|\s*tool_call\b|<\|\s*call\s*\|>/i;
 
@@ -512,31 +511,6 @@ export function splitRetainedAndSpeculativePreToolText(text: string): {
 }
 
 /**
- * Returns true when a tool execution result represents a permission decline, Hands-Off refusal,
- * or policy rejection where no side effect was performed (meaning any speculative pre-tool
- * narration emitted alongside the call must be discarded rather than prepended to the refusal).
- */
-export function isDeclinedOrRefusedToolResult(resultText: string): boolean {
-  if (!resultText) return false;
-  return DECLINED_OR_REFUSED_TOOL_RESULT_RE.test(resultText.trim());
-}
-
-/**
- * Returns true when a tool execution result reports that the requested tool action failed
- * or found no target to act on (e.g. `"That failed: ..."`, `"Exit code 127 (failed)..."`,
- * `"No player is open, so there is nothing to control."`).
- */
-export function isFailedToolResult(resultText: string): boolean {
-  if (!resultText) return false;
-  return FAILED_TOOL_RESULT_RE.test(resultText.trim());
-}
-
-/** Returns true when a tool execution result is declined, refused, or failed. */
-export function isDeclinedOrFailedToolResult(resultText: string): boolean {
-  return isDeclinedOrRefusedToolResult(resultText) || isFailedToolResult(resultText);
-}
-
-/**
  * Returns true when a tool execution record represents a declined, refused, failed, errored,
  * unknown, or cancelled tool call where speculative pre-tool narration must not be kept.
  */
@@ -557,77 +531,6 @@ export function formatUnknownToolError(realName: string): string {
 /** Formats a thrown tool handler error uniformly across all backends. */
 export function formatToolError(error: unknown): string {
   return `That failed: ${error instanceof Error ? error.message : String(error)}`;
-}
-
-/**
- * The actions whose immediate repeat is a stutter unless he asked for several: each does all it
- * does the first time, and once more skips a second song, rings again or sends a second message.
- *
- * Commands, connector tools, `operate`, other computers, file edits and everything that only
- * looks are left out on purpose: there the same call again is ordinary work (a status after a
- * commit, a second Tab, a page after a click).
- */
-const ONE_SHOT_ACTIONS: Readonly<Record<string, ReadonlySet<string> | "every call">> = {
-  sound: new Set([
-    "next",
-    "previous",
-    "prev",
-    "play",
-    "pause",
-    "play_pause",
-    "stop",
-    "mute",
-    "unmute",
-    "set_volume",
-  ]),
-  phone: new Set(["ring", "ping", "send_text", "send_link", "send_file"]),
-  agenda: new Set(["add"]),
-  set_reminder: "every call",
-  // Each would start the same work, or keep the same line, a second time.
-  start_mission: "every call",
-  research: "every call",
-  keep_watch: "every call",
-  deck_log: "every call",
-};
-
-function canonicalizeStableJson(value: unknown): string {
-  if (value === null || value === undefined) return "null";
-  if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => canonicalizeStableJson(item)).join(",")}]`;
-  }
-  if (typeof value === "object") {
-    const rec = value as Record<string, unknown>;
-    const keys = Object.keys(rec)
-      .filter((k) => rec[k] !== undefined)
-      .sort();
-    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeStableJson(rec[k])}`).join(",")}}`;
-  }
-  return JSON.stringify(String(value));
-}
-
-/**
- * What makes two calls the same one-shot action, or null for a call that may always be repeated.
- * Playback counts by its action alone (a stray `level: 40` changes nothing about "next"), the
- * volume by its level, everything else by all it was given.
- */
-export function buildToolActionDedupKey(
-  toolName: string,
-  params: Record<string, unknown>,
-): string | null {
-  const tool = toolName.trim().toLowerCase();
-  const oneShot = Object.hasOwn(ONE_SHOT_ACTIONS, tool) ? ONE_SHOT_ACTIONS[tool] : undefined;
-  if (oneShot === undefined) return null;
-  if (oneShot === "every call") return `${tool}:${canonicalizeStableJson(params)}`;
-  const action =
-    typeof params["action"] === "string" ? params["action"].trim().toLowerCase() : "";
-  if (!oneShot.has(action)) return null;
-  if (tool !== "sound") return `${tool}:${canonicalizeStableJson({ ...params, action })}`;
-  return action === "set_volume"
-    ? `sound:set_volume:${canonicalizeStableJson(params["level"] ?? null)}`
-    : `sound:${action}`;
 }
 
 /**
@@ -664,8 +567,9 @@ export async function runSharedToolLoop(
     options.maxParamGuardRecoveries >= 0
       ? Math.trunc(options.maxParamGuardRecoveries)
       : DEFAULT_MAX_PARAM_GUARD_RECOVERIES;
-  /** The one-shot action that ran last, forgotten as soon as any other call has run. */
-  let lastOneShot: { key: string; times: number } | null = null;
+  const repeats = new RepeatLimit((tool, params) =>
+    extractRequestedRepeatCount(options.userPrompt, tool, params),
+  );
   const foldTracker = options.contextFolding
     ? (options.contextFolding.tracker ??
       new ContextFoldTracker({
@@ -1021,21 +925,10 @@ export async function runSharedToolLoop(
         resultText = formatUnknownToolError(realName);
         status = "unknown";
       } else {
-        const oneShotKey =
-          options.disableDuplicateActionGuard === true
-            ? null
-            : buildToolActionDedupKey(realName, parsedParams);
-        const timesInARow: number =
-          oneShotKey !== null && lastOneShot?.key === oneShotKey ? lastOneShot.times : 0;
-        if (
-          timesInARow > 0 &&
-          timesInARow >= extractRequestedRepeatCount(options.userPrompt, realName, parsedParams)
-        ) {
-          // Says that nothing happened and quotes no earlier result: she must not take one for new.
-          resultText =
-            `Skipped, this call did nothing: the same "${realName}" action already succeeded ` +
-            `${timesInARow} time(s) and nothing else has run since. Go on to the next step or answer. ` +
-            "Only if it was asked for more than once: check how things stand first, then call it again.";
+        const timesUsedUp =
+          options.disableDuplicateActionGuard === true ? 0 : repeats.timesUsedUp(realName, parsedParams);
+        if (timesUsedUp > 0) {
+          resultText = `Skipped, this call did nothing: ${usedUp(realName, timesUsedUp)}`;
           status = "skipped-duplicate";
         } else {
           const cwCheck = resolveClosedWorldToolCall(
@@ -1047,15 +940,12 @@ export async function runSharedToolLoop(
             resultText = `Closed-world resolver rejected call (${cwCheck.code}): ${cwCheck.reason}`;
             status = "error";
           } else {
-            if (timesInARow === 0) lastOneShot = null;
             try {
               const rawResult = await fn.handler(parsedParams as never);
               resultText =
                 typeof rawResult === "string" ? rawResult : JSON.stringify(rawResult ?? "");
               status = "executed";
-              if (oneShotKey !== null && !isDeclinedOrFailedToolResult(resultText)) {
-                lastOneShot = { key: oneShotKey, times: timesInARow + 1 };
-              }
+              if (!isDeclinedOrFailedToolResult(resultText)) repeats.add(realName, parsedParams);
             } catch (error) {
               resultText = formatToolError(error);
               status = "error";
