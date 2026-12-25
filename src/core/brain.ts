@@ -188,6 +188,7 @@ import {
   forgetBrainLastTurn,
   getBrainHistoryMutationVersion,
   getBrainTaintLineageSnapshot,
+  finishBrainForgetsLeft,
   finishBrainSaves,
   holdBrainForWords,
   issueBrainSingleTargetDeclassification,
@@ -1304,6 +1305,11 @@ export class Brain implements BrainTurnRuntime {
 
   async forgetLastTurn(): ReturnType<typeof forgetBrainLastTurn> {
     return forgetBrainLastTurn(this);
+  }
+
+  /** Goes on with a "forget that last message" that was not finished when she closed. */
+  async finishForgetsLeft(): Promise<void> {
+    await finishBrainForgetsLeft(this);
   }
 
   async forgetCompanionState(options: { matchingText?: string } = {}): Promise<boolean> {

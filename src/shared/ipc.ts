@@ -236,12 +236,22 @@ export interface ForgotLastTurn {
   removed: boolean;
   userText: string | null;
   forgottenMemories: number;
+  /** Where something was put since that message and is left alone on purpose, in plain words. */
+  kept?: string[];
   /**
    * Where it still is because the file is busy, in plain words; it goes as soon as the file is
    * free. Without `removed`: no other message was taken, as this one was not finished before
    * (and is now, when the list is empty).
    */
   waiting?: string[];
+  /** That could not be noted for her next start: closing her before then leaves it there. */
+  endsWithHer?: boolean;
+}
+
+/** What "forget all past conversations" came to. */
+export interface ConversationsForgotten {
+  /** Copies of her notes, set aside as damaged, that could not be looked through. */
+  readonly damagedNotes: number;
 }
 
 /** What a voice-side "hold for his words" request answers (phase 8B-1). */

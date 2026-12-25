@@ -111,7 +111,7 @@ export interface BrainDeps {
   /** Optional locked-down semantic cache dispatched strictly through `guarded()` (`R-3`). */
   semanticCache?: SemanticCommandCache;
   /** The places that keep words of a turn beside the conversation, and take them out again. */
-  wordPlaces?: Pick<PlaceEraser, "erase" | "finish" | "unfinished">;
+  wordPlaces?: Pick<PlaceEraser, "empty" | "keptSince">;
   /** Optional closed allowlist of user-configured weather towns for MCP10 (`T-1`). */
   weatherAllowedPlaces?: () => readonly string[];
   /** Optional per-segment tool-step ceiling override (defaults to `DEFAULT_MAX_TOOL_STEPS = 14`). */

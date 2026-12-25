@@ -10,6 +10,7 @@ import {
   SELF_CHECKED_SEALED_FILES,
   selfCheckedFileNotice,
 } from "./encryptedStore.ts";
+import { FORGETS_LEFT_SEALED_FILE } from "./brain/forgetsLeft.ts";
 import { HELD_FOR_LATER_FILE } from "./heldForLaterFiles.ts";
 import {
   quarantineLockedDataDir,
@@ -284,6 +285,8 @@ export const PROFILE_STATE_NAME_PATTERNS: readonly RegExp[] = [
   new RegExp(`^${PROJECT_KNOWLEDGE_GRAPH_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${CONCIERGE_SDJWT_VAULT_SEALED_FILE.replaceAll(".", "\\.")}$`),
   new RegExp(`^${COMMITMENTS_SEALED_FILE.replaceAll(".", "\\.")}$`),
+  // What is still to be forgotten: without it a restored conversation would keep that for good.
+  new RegExp(`^${FORGETS_LEFT_SEALED_FILE.replaceAll(".", "\\.")}$`),
 ];
 /** True for a name `PROFILE_STATE_NAME_PATTERNS` takes. */
 export function isPatternStateFile(name: string): boolean {

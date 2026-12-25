@@ -876,6 +876,35 @@ export class ConversationArchive {
   }
 
   /**
+   * Takes out what was said in this time (ms), of the latest exchanges. It may be called again
+   * after it threw: it then does what is left.
+   */
+  async removeBetween(since: number, until: number): Promise<void> {
+    this.assertWritable();
+    const within = ({ at }: { readonly at: string }): boolean =>
+      Date.parse(at) >= since && Date.parse(at) <= until;
+    for (const turn of this.waiting) if (within(turn)) this.waiting.delete(turn);
+    if (this.store) {
+      const store = this.store;
+      const gone = store
+        .all<{ id: number; meta: string }>("SELECT id, meta FROM turns ORDER BY id DESC LIMIT 200")
+        .filter((row) => within(this.turnMeta(row)));
+      store.together(() => {
+        for (const { id } of gone) {
+          store.run("DELETE FROM turn_words WHERE rowid = ?", id);
+          store.run("DELETE FROM turns WHERE id = ?", id);
+        }
+      });
+      store.vacuum();
+    } else {
+      await this.writeChain.catch(() => undefined);
+      this.turns = this.turns.filter((turn) => !within(turn));
+      await this.rewrite();
+    }
+    await this.purgeBackups();
+  }
+
+  /**
    * Erases from the exchanges not kept yet. What an erase takes out of her store would otherwise
    * be written there a moment after it.
    */
