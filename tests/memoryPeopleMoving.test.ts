@@ -284,6 +284,29 @@ describe("a home note and a newer note about a move", () => {
     ["Captain lives in Oslo.", "Captain now lives in Berlin and Paris."],
     ["Captain lives in Oslo.", "Captain moved to Berlin to work on a short project."],
     ["Captain lives in Oslo.", "Captain had moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin to join a six-week course."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin to work the Christmas market."],
+    ["Captain lives in Oslo.", "Captain moved to Florence's."],
+    // What someone else wrote, or what may not be so: "I" and "we" are not plainly him.
+    ["Captain lives in Oslo.", "Anna texted: we moved to Berlin last week."],
+    ["Captain lives in Oslo.", "Message from Jo: I moved to Berlin."],
+    ["Captain lives in Oslo.", "Rumour: Captain moved to Berlin."],
+    ["Captain lives in Oslo.", "Captain translated the sentence: I moved to Berlin."],
+    ["Captain lives in Oslo.", "Anna wrote: we sold the flat. We moved to Berlin."],
+    // The note itself takes the move back.
+    ["Captain lives in Oslo.", "Captain moved to Berlin. But it fell through."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin. It didn't work out, he is back home."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin. The move was called off."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin. He changed his mind."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin and has since moved home."],
+    ["Captain lives in Oslo.", "Captain moved to Berlin and has now left again."],
+    ["Captain lives in Oslo.", "Captain now lives in Berlin. He no longer likes it there."],
+    // One of them says nothing about all of them, nor the other way round.
+    ["Captain's mother lives in Leeds.", "Captain's parents moved to York."],
+    ["Captain's grandmother lives in Leeds.", "Captain's grandparents moved to York."],
+    ["Captain's kids live in Leeds.", "Captain's son moved to York."],
+    ["Captain's son lives in Leeds.", "Captain's kids moved to York."],
+    ["Captain and Mia live in Oslo.", "Mia moved to Berlin."],
   ])("shows both with their dates when it is not certain: %s / %s", (older, newer) => {
     expect(outcome(older, newer)).toBe("both dated");
   });
@@ -339,6 +362,46 @@ describe("a home note and a newer note about a move", () => {
     expect(performance.now() - start).toBeLessThan(5000);
   });
 
+  it("finds his own move among hundreds of others, and theirs", () => {
+    const day = (index: number): string =>
+      new Date(Date.UTC(2026, 0, 1) + index * 86_400_000).toISOString().slice(0, 10);
+    const friends = Array.from({ length: 300 }, (_, index) => index);
+    const notes = [
+      note("home", "Captain lives in Oslo.", OLD_DAY),
+      note("tool", "Captain uses VS Code.", OLD_DAY),
+      ...friends.map((n) => note(`old${n}`, `Captain's friend Jo${n} lives in Oslo.`, OLD_DAY)),
+      note("moved", "Captain moved to Berlin.", day(0)),
+      note("switched", "Captain switched from VS Code to Zed.", day(1)),
+      ...friends.map((n) => note(`new${n}`, `Captain's friend Jo${n} moved to Paris.`, day(n + 2))),
+      ...friends.map((n) =>
+        note(`app${n}`, `Captain switched from Tool${n} to Tool${n + 1}.`, day(n + 400)),
+      ),
+    ];
+    const order = new Map(notes.map((entry, index) => [entry.id, index]));
+    const { replacedBy } = noteSuccession(notes, notes, order);
+    expect(replacedBy.get("home")).toBe("moved");
+    expect(replacedBy.get("tool")).toBe("switched");
+    for (const n of friends) expect(replacedBy.get(`old${n}`)).toBe(`new${n}`);
+    expect(replacedBy.size).toBe(friends.length + 2);
+  });
+
+  it("compares ten thousand notes, a third of them moves, in a moment", () => {
+    const texts = [
+      (n: number) => `Captain's friend Person${n} moved to Berlin.`,
+      (n: number) => `Captain's friend Person${n} lives in Paris.`,
+      (n: number) => `Captain likes item number ${n} of the list.`,
+    ];
+    const notes = Array.from({ length: 10_000 }, (_, n) =>
+      note(`n${n}`, texts[n % 3]?.(n) ?? "", NEW_DAY),
+    );
+    const order = new Map(notes.map((entry, index) => [entry.id, index]));
+    const before = process.cpuUsage();
+    noteSuccession(notes, notes, order);
+    const { user, system } = process.cpuUsage(before);
+    // Comparing each with every other one took twenty seconds and more; this takes about one.
+    expect((user + system) / 1000).toBeLessThan(8000);
+  }, 60_000);
+
   it("never hides a pinned note, a rule or another household member's home", () => {
     const [older, newer] = ["Captain lives in Oslo.", "Captain moved to Berlin."];
     expect(outcome(older, newer, { older: { pinned: true } })).toBe("marked out of date");
@@ -390,6 +453,8 @@ describe("a newer note that something changed from one thing to another", () => 
     ["Captain has choir on Monday.", "Captain changed classes from Monday to Friday."],
     ["Captain uses VS Code.", "Captain: my brother switched from VS Code to Zed."],
     ["Captain uses VS Code.", "Captain and Mia split up and Mia switched from VS Code to Zed."],
+    ["Captain uses VS Code.", "Anna wrote: I switched from VS Code to Zed."],
+    ["Captain uses VS Code.", "Message from Jo: we switched from VS Code to Zed."],
   ])("leaves alone what belongs to someone or something else: %s / %s", (older, newer) => {
     expect(outcome(older, newer)).toBe("left alone");
   });
@@ -402,6 +467,8 @@ describe("a newer note that something changed from one thing to another", () => 
     ["Captain uses VS Code.", "Captain switched from VS Code to Zed on his laptop."],
     ["Captain uses VS Code.", "Captain switched from VS Code to Zed in 2019."],
     ["Captain uses VS Code.", "Captain switched from VS Code to Zed, then back."],
+    ["Captain uses VS Code.", "Captain switched from VS Code to Zed. He switched back in May."],
+    ["Captain uses VS Code.", "Captain switched from VS Code to Zed. It didn't last."],
     ["Captain uses VS Code.", "The owner switched from VS Code to Zed."],
     ["Captain works at Acme in the finance team.", "Captain changed jobs from Acme to Globex."],
   ])("shows both with their dates when only a part may have changed: %s / %s", (older, newer) => {
@@ -777,6 +844,31 @@ describe("a question about someone's past", () => {
     "Was Oslo my home?",
     "How many times have I moved?",
     "Did my address change?",
+    // When it is all he says, any old thing of his is meant.
+    "my previous car?",
+    "my old dentist's name?",
+    "my old phone number?",
+    "my ex landlord's name?",
+    "Previous city?",
+    "former home address?",
+    "home before Berlin?",
+    "What was the name of my old company?",
+    "what was my old email address",
+    "wasn't my home in Oslo before?",
+    "didnt i live in oslo before",
+    "my home used to be in Oslo, right?",
+    "Do I still live in Oslo?",
+    "in which country did i live before",
+    "weather where I lived before",
+    "I moved to Berlin from where?",
+    "what's my move history?",
+    "timeline of my homes",
+    "all my homes so far",
+    "my address last year?",
+    "What was the standup day before Friday?",
+    "When was the standup before it moved?",
+    "what editor did jo use before",
+    "what's the previous OS on my workstation?",
     "以前どこに住んでいた？",
     "引っ越す前にどこに住んでいたか覚えてる？",
     "我之前住在哪里？",
@@ -825,6 +917,14 @@ describe("a question about someone's past", () => {
     "提交之前请运行测试",
     "吃饭之前我应该做什么？",
     "Add a city field to the old address form",
+    "previous track",
+    "Previous version?",
+    "My old folder?",
+    "What did you say before?",
+    "What did I ask you before?",
+    "What do I have to do before Friday?",
+    "Where does it still say Oslo?",
+    "Move the file from the desktop",
   ])("is none: %s", (query) => {
     expect(isHistoricalMemoryQuery(query)).toBe(false);
   });
@@ -875,6 +975,13 @@ describe("the recall tool, after he moved", () => {
     ["Tell the bank my former address", "address bank", true],
     ["And before that?", "before that", true],
     ["And before Berlin?", "home before Berlin", true],
+    // Her search is a phrase, no sentence: one word of the past is enough in it.
+    ["Wo habe ich früher gewohnt?", "Captain previous home", true],
+    ["Wo habe ich früher gewohnt?", "Captain previous city", true],
+    ["Wo habe ich früher gewohnt?", "Captain lived before Berlin", true],
+    ["wasn't my home in Oslo before?", "Captain Oslo home", true],
+    ["Where do I live?", "Captain home city", false],
+    ["Run the tests before you commit", "Captain home", false],
     ["Where do I live?", "where Captain lives", false],
     ["Which address is on file?", "address", false],
   ])("for %s (searching %s) finds the old home: %s", async (said, query, found) => {
@@ -1024,6 +1131,54 @@ describe("remember, when it is not told which note is corrected", () => {
       "The main server does not run Debian.",
       "The main server does not run Debian",
     ],
+    // The thing itself may be written with a capital.
+    [
+      "Captain's MRI is on Tuesday",
+      "Actually the MRI is on Thursday, not Tuesday",
+      "Captain's MRI is on Thursday",
+    ],
+    ["MRI on Tuesday at 9", "Actually the MRI is on Thursday at 9", "MRI on Thursday at 9"],
+    [
+      "Captain's GPU is an RTX 4070",
+      "Actually it's an RTX 4080, not 4070",
+      "Captain's GPU is an RTX 4080",
+    ],
+    ["Captain's NAS has 8 TB", "Actually the NAS has 16 TB now", "Captain's NAS has 16 TB"],
+    ["Captain's VPN costs 5 euros", "Actually my VPN costs 7 euros", "Captain's VPN costs 7 euros"],
+    ["Captain's BMW is blue", "Actually my BMW is black", "Captain's BMW is black"],
+    [
+      "Captain's MacBook has 16 GB of RAM",
+      "Actually the MacBook has 32 GB",
+      "Captain's MacBook has 32 GB of RAM",
+    ],
+    [
+      "Captain has Spanish class on Monday",
+      "Actually Spanish class is on Tuesday, not Monday",
+      "Captain has Spanish class on Tuesday",
+    ],
+    ["Captain has a PS4", "Actually I have a PS5, not a PS4", "Captain has a PS5"],
+    [
+      "The IKEA delivery comes on Monday",
+      "Actually the IKEA delivery comes on Wednesday",
+      "The IKEA delivery comes on Wednesday",
+    ],
+    ["Rex weighs 20 kilos", "Actually Rex weighs 22 kilos", "Rex weighs 22 kilos"],
+    [
+      "Captain's Brother printer is on the desk",
+      "Actually the Brother printer is on the shelf",
+      "Captain's Brother printer is on the shelf",
+    ],
+    // He says himself which word was wrong, without "actually".
+    [
+      "Captain's birthday is in May",
+      "My birthday isn't in May, it's in June",
+      "Captain's birthday is in June",
+    ],
+    [
+      "Captain's parents live in Leeds",
+      "Actually my parents live in York, not Leeds",
+      "Captain's parents live in York",
+    ],
   ])("puts the correction in the place of: %s", async (older, said, text) => {
     expect((await setsAside("fact", older, said, text)).gone).toBe(true);
   });
@@ -1104,6 +1259,47 @@ describe("remember, when it is not told which note is corrected", () => {
       "Captain does not like metal chairs",
     ],
     ["Captain does not like metal chairs", "I like metal music.", "Captain likes metal music"],
+    // Another thing with a capital, on the same day or of the same colour.
+    [
+      "Captain's MRI is on Tuesday",
+      "Actually my CT scan is on Tuesday too",
+      "Captain's CT scan is on Tuesday",
+    ],
+    ["Captain's iPhone has 128 GB", "Actually my iPad has 256 GB", "Captain's iPad has 256 GB"],
+    ["Captain's dentist is Kim", "Actually my boss is Kim, not Jo", "Captain's boss is Kim"],
+    ["Captain works at Acme", "Actually Tom works at Acme", "Captain's friend Tom works at Acme"],
+    [
+      "Captain's car insurance is with Allianz",
+      "My house insurance is not with Allianz, it's with AXA",
+      "Captain's house insurance is with AXA, not Allianz",
+    ],
+    [
+      "Captain speaks Spanish",
+      "Actually I don't speak Spanish at work",
+      "Captain does not speak Spanish at work",
+    ],
+    // One of them and all of them, in both directions.
+    [
+      "Captain's parents are vegan",
+      "Actually my mother isn't vegan",
+      "Captain's mother is not vegan",
+    ],
+    [
+      "Captain's mother is vegan",
+      "Actually my parents aren't vegan",
+      "Captain's parents are not vegan",
+    ],
+    [
+      "Captain's kids are allergic to nuts",
+      "Actually my son isn't allergic to nuts",
+      "Captain's son is not allergic to nuts",
+    ],
+    [
+      "Captain's kids are allergic to nuts",
+      "One of my kids is not allergic to nuts",
+      "One of Captain's kids is not allergic to nuts",
+    ],
+    ["Captain and Mia eat meat", "Actually Mia doesn't eat meat", "Mia does not eat meat"],
   ])("leaves the note he did not correct: %s", async (older, said, text) => {
     const { gone, answer } = await setsAside("fact", older, said, text);
     expect(gone).toBe(false);
