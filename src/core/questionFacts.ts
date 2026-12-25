@@ -3,6 +3,7 @@ import { posix, win32 } from "node:path";
 import { QUESTION_WORDS } from "../shared/plainWords.ts";
 import {
   SENT,
+  SENT_ALONG,
   UNDO,
   type QuestionFacts,
   type SentFact,
@@ -10,7 +11,12 @@ import {
 } from "../shared/questionFacts.ts";
 import { scrubCredentialTokens } from "./credentialScrub.ts";
 import { isNetworkPath } from "./pathIdentity.ts";
-import { changesSomething, commandEffect, type PolicyContext } from "./permissions.ts";
+import {
+  changesSomething,
+  commandEffect,
+  resolveToolPath,
+  type PolicyContext,
+} from "./permissions.ts";
 import { TOOLS_DEF as TOOLS } from "./permissions/toolsAndSets.ts";
 import {
   buildActionPreview,
@@ -43,12 +49,14 @@ import {
   type LookAround,
   type LookLimits,
 } from "./questionFacts/diskLook.ts";
+import { NODE_DISK_HOST, type DiskHost } from "./questionFacts/ownDisk.ts";
 import {
   programFolders,
   programsByName,
   programsHoldStill,
   writesBesidePrograms,
 } from "./questionFacts/programPlaces.ts";
+import { carriedBy, type Carried } from "./questionFacts/syncedFolders.ts";
 import { takenBy, takesFolders, takesWholeDisk, type Taken } from "./questionFacts/taken.ts";
 
 /**
@@ -56,9 +64,12 @@ import { takenBy, takesFolders, takesWholeDisk, type Taken } from "./questionFac
  * anything is sent, and the whole text of what will run. Worked out from the request itself
  * by fixed rules; no model has a say in it, and what one wrote is only ever `herWords`.
  *
- * A person decides by these lines, so each says yes or no only when that is certain, and
- * "I can't tell" everywhere else. In particular `local_only` in an impact card is the default
- * for whatever was not recognised, and is no proof that nothing is sent.
+ * A person decides by these lines, so each says yes or no only when that is certain. Where only
+ * a part is certain it says that part and what the rest depends on, without amber, which would
+ * be on almost every file otherwise and soon be read over. Everywhere else it is "I can't tell",
+ * in amber: another program, a place that may be on another machine, a device. In particular
+ * `local_only` in an impact card is the default for whatever was not recognised, and is no proof
+ * that nothing is sent.
  */
 
 /** Where and how a command would run. */
@@ -636,36 +647,6 @@ function undoOf(
 
 // ---------- is anything sent ----------
 
-/** Folder names that the programs which copy a folder to other computers use by default. */
-const SYNCED_FOLDER =
-  /(?:^|\/)(?:[^/]*(?:cloud|dropbox|onedrive|google ?drive|seafile|tresorit|nutstore|koofr|syncthing)[^/]*|[^/]*drive|(?:[^/]*[ ._-])?(?:in|bt|mega)?sync(?:[ ._-][^/]*)?|mobile documents|mega|box)(?:\/|$)/i;
-
-/** True when nothing else on this PC is known to carry the place away. */
-function notSynced(path: string): boolean {
-  return !SYNCED_FOLDER.test(path.replace(/\\/g, "/"));
-}
-
-/** True when what `deeds` do to files stays on this PC, for certain. */
-function staysHere(deeds: readonly Deed[], look: DiskLook | undefined, home: string): boolean {
-  if (look?.onOwnDisks !== true || !notSynced(home) || !notSynced(look.home)) return false;
-  const { workspace } = look;
-  return deeds.every((deed) =>
-    deed.picks.every((pick) => {
-      const seen = look.picks.get(pick);
-      if (!seen?.at || !notSynced(pick.path) || !notSynced(seen.at.real)) return false;
-      if (deed.kind !== "write") return true;
-      // Any folder may be one that is copied to other computers, by a program and under a name
-      // that nobody here knows. Only her own folder is certain not to be, and there only a file
-      // that is not also one of another folder.
-      return (
-        workspace !== null &&
-        isWithin(workspace, seen.at.real) &&
-        (seen.kind === "missing" || (seen.kind === "file" && !seen.shared))
-      );
-    }),
-  );
-}
-
 function sentOf(
   command: string,
   reading: CommandReading | null,
@@ -682,14 +663,29 @@ function sentOf(
     return internet(found.unseenProgram ? undefined : destinationsInCmd(command));
   }
   if (reading === null || !certain || command.includes("://")) return sent(SENT.unknown);
-  const prints = onlyLooks || reading.deeds.some((deed) => deed.kind === "look");
-  if (prints && found.thinksHere === false) return sent(SENT.brain);
-  return sent(
-    found.thinksHere === true && staysHere(reading.deeds, found.look, place.home)
-      ? SENT.nothing
-      : SENT.unknown,
-  );
+  const { thinksHere } = found;
+  const prints =
+    onlyLooks || reading.deeds.some((deed) => deed.kind === "look" && !printsItsWords(deed));
+  if (prints && thinksHere === false) return sent(SENT.brain);
+  const carried = found.look ? carriedBy(reading.deeds, found.look) : { by: "unknown" as const };
+  if (carried.by === "unknown") return sent(SENT.unknown);
+  if (carried.by === "service") return along(SENT_ALONG.change(carried.service));
+  if (thinksHere !== true && (prints || !reading.deeds.every(namesNothingNew))) {
+    return sent(thinksHere === false ? SENT.brain : SENT.unknown);
+  }
+  if (carried.by === "maybe") return sent(SENT.changeNotByHer);
+  return sent(thinksHere === true ? SENT.nothing : SENT.nothingNew);
 }
+
+const printsItsWords = ({ program, picks }: Deed): boolean =>
+  program === "echo" && picks.length === 0;
+
+/** Whether all it could print, in an error too, stands in the line: her brain wrote that. */
+const namesNothingNew = (deed: Deed): boolean =>
+  printsItsWords(deed) ||
+  (deed.kind === "write" && [undefined, "mkdir", "touch"].includes(deed.program));
+
+const along = (text: string): SentFact => ({ answer: "yes", text, tone: "plain", hosts: [] });
 
 const sent = (words: (typeof SENT)[keyof typeof SENT]): SentFact => ({ ...words, hosts: [] });
 
@@ -740,6 +736,8 @@ export interface ToolSurroundings {
   thinksHere?: boolean;
   boxed?: boolean;
   limits?: LookLimits;
+  /** The disks of this machine when left out. */
+  host?: DiskHost;
 }
 
 const SENDS_WHAT_IT_ASKS: ReadonlySet<string> = new Set([
@@ -791,10 +789,14 @@ export async function toolQuestionFacts(
   }
   const { policy } = around;
   const home = policy.home ?? homedir();
-  const windows = process.platform === "win32";
+  const host = around.host ?? NODE_DISK_HOST;
+  const windows = host.platform === "win32";
   const named = toolName === TOOLS.writeFile || toolName === TOOLS.readFile ? question.detail : "";
   const { isAbsolute, dirname, basename } = windows ? win32 : posix;
-  const path = isAbsolute(named) ? named : null;
+  // A name alone is one in her own folder, as it is to the tool. `D:a.txt` is no such name.
+  const alone = named !== "" && !isAbsolute(named) && !(windows && /^[A-Za-z]:/.test(named));
+  const whole = alone && policy.workspace !== "" ? await resolveToolPath(named, policy) : named;
+  const path = isAbsolute(whole) ? whole : null;
   const deed: Deed = {
     kind: toolName === TOOLS.writeFile ? "write" : "look",
     picks: path === null ? [] : [{ path, pattern: null, namesMayBeOptions: false }],
@@ -827,7 +829,11 @@ export async function toolQuestionFacts(
       count: null,
     },
     undo: await toolUndo(question, around, path),
-    sent: toolSent(question, around, deed, there),
+    sent: toolSent(
+      question,
+      around.thinksHere,
+      path === null ? { by: "unknown" } : carriedBy([deed], there),
+    ),
     exact:
       text === ""
         ? { kind: "none", label: QUESTION_WORDS.exactChange, text: "" }
@@ -897,9 +903,8 @@ async function toolUndo(
 
 function toolSent(
   { toolName, input, preview }: ToolQuestion,
-  { thinksHere, policy }: ToolSurroundings,
-  deed: Deed,
-  there: DiskLook,
+  thinksHere: boolean | undefined,
+  carried: Carried,
 ): SentFact {
   // What she is asked to open is where it goes first; a page then goes where it likes.
   const host = toolName.includes(":")
@@ -922,10 +927,20 @@ function toolSent(
   if (toolName === TOOLS.phone) return sent(SENT.phone);
   if (STAYS_HERE.has(toolName)) return sent(SENT.nothing);
   if (FINDS_FOR_HER.has(toolName) && thinksHere === false) return sent(SENT.brain);
-  const stays =
-    toolName === TOOLS.lookAtScreen ||
-    (deed.picks.length > 0 && staysHere([deed], there, policy.home ?? homedir()));
-  return sent(stays && thinksHere === true ? SENT.nothing : SENT.unknown);
+  if (toolName !== TOOLS.writeFile) {
+    const stays = toolName === TOOLS.lookAtScreen || carried.by === "nobody";
+    return sent(stays && thinksHere === true ? SENT.nothing : SENT.unknown);
+  }
+  switch (carried.by) {
+    case "service":
+      return along(SENT_ALONG.file(carried.service));
+    case "maybe":
+      return sent(SENT.fileNotByHer);
+    case "nobody":
+      return sent(thinksHere === true ? SENT.nothing : SENT.nothingNew);
+    default:
+      return sent(SENT.unknown);
+  }
 }
 
 // ---------- looking before the question is put ----------
@@ -945,19 +960,22 @@ export function thinksHere(
 function lookAround({
   policy,
   limits,
+  host,
 }: {
   policy: PolicyContext;
   limits?: LookLimits | undefined;
+  host?: DiskHost | undefined;
 }): LookAround {
   return {
     home: policy.home ?? homedir(),
     workspace: policy.workspace || null,
     mayLook: (path) =>
-      !isNetworkPath(path) &&
+      !isNetworkPath(path, host?.platform) &&
       !isSensitivePath(path) &&
       !isPrivatePath(path, policy) &&
       policy.exclusionPolicy?.isExcluded({ path }) !== true,
     limits,
+    host,
   };
 }
 
