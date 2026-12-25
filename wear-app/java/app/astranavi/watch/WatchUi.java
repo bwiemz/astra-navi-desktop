@@ -101,6 +101,17 @@ final class WatchUi {
         return view;
     }
 
+    /** Four digits to be read from a wrist and typed elsewhere. */
+    static TextView code(Context ctx, String digits) {
+        TextView view = text(ctx, digits, 34f, 600, R.color.watch_text);
+        // In dp, with room to spare on the smallest watch: it is large at every text size.
+        view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 38f);
+        view.setLetterSpacing(0.18f);
+        view.setTextDirection(View.TEXT_DIRECTION_LTR);
+        view.setContentDescription(digits.replaceAll("(?=\\d)(?!^)", " "));
+        return view;
+    }
+
     /** What would run, letter for letter: nothing of it is cut or put on fewer lines. */
     static TextView command(Context ctx, CharSequence words) {
         TextView view = text(ctx, words, 13f, 500, R.color.watch_text);

@@ -47,6 +47,7 @@ public final class WatchPollerService extends JobService {
                                     detectHandoffAndVibrate(this, handoff);
                                 }
                                 WatchStateStore.saveGlance(this, state, handoff);
+                                WatchTalk.mindTheWrist(this);
                             } finally {
                                 worker = null;
                                 jobFinished(params, false);

@@ -461,20 +461,23 @@ describe("a page that the person has open", () => {
 
 describe("questions that decide something", () => {
   it("promises no command on a watch, which has no session to be given one with", () => {
-    // The day the watch can sign in, these texts are to say what it shows then.
+    // Being allowed to talk is no session. The day the watch gets one, these texts are to say
+    // what it shows then.
     const kept = javaFiles(APPS[1].java).flatMap((file) =>
       [...withoutComments(read(file)).matchAll(/WatchTokenVault\s*\.putToken\(([^;]*);/g)].map((m) => m[1] ?? ""),
     );
     expect(kept.length).toBeGreaterThan(0);
     for (const call of kept) expect(call).not.toContain("KEY_SESSION");
     const told = [
-      /- \*\*Watch app:\*\* Talking[^\n]*/.exec(read("CHANGELOG.md"))?.[0],
+      /- \*\*Watch app:\*\* You can talk[^\n]*/.exec(read("CHANGELOG.md"))?.[0],
       /\| \*\*Wear OS Watch Station\*\*[^\n]*/.exec(read("docs/CAPABILITIES.md"))?.[0],
       /\| CLM-91 \|[^\n]*/.exec(read("docs/CLAIMS.md"))?.[0],
     ];
     for (const text of told) {
       expect(text).toMatch(/sends? (?:you|the person) to (?:your|the) phone/);
       expect(text).not.toMatch(/page per question with the whole command|with the whole command before the answers/);
+      // And that nobody can talk from it before this was allowed on the phone.
+      expect(text).toMatch(/allow[\s\S]*on (?:your|a|the) (?:signed-in )?phone/);
     }
   });
 

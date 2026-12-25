@@ -28,6 +28,7 @@ Every sensitive permission is **opt-in** and off by default unless you explicitl
 ## 3. Data Storage, Security & Deletion
 
 - Pairing tokens and session credentials are encrypted at rest inside **Android KeyStore (AES-256-GCM)** with `android:allowBackup="false"` (no Android cloud backup) and `android:usesCleartextTraffic="false"` (no unencrypted HTTP).
+- A watch that you allowed to talk to Astra notes on the watch since when it has been off your wrist, where it has a sensor for that, and gives the permission back after two hours. Nothing about that is sent anywhere.
 - You can revoke any permission at any time in **Android Settings → Apps → Astra Navi → Permissions**, disable opt-in senses in **Companion Settings**, unpair your PC via **Start over**, or uninstall the app to delete all local app data immediately.
 
 ## 4. Children's Privacy

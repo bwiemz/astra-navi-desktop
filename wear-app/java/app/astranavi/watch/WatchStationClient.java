@@ -20,7 +20,7 @@ import org.json.JSONObject;
  * - GET /api/handoff/pending (Bearer-only, zero thread prose)
  * - POST /api/handoff { action: "claim", ticketId, endpoint: "mobile" }
  * - POST /api/companion/approve (handling 401 fresh-biometric & 403 pc-only-approval)
- * - POST /api/companion/ptt
+ * - POST /api/companion/ptt (only with what lets this watch talk, see {@link WatchTalk})
  */
 final class WatchStationClient {
     static final String PREFS = "watch_station";
@@ -35,6 +35,9 @@ final class WatchStationClient {
     static final String KEY_LAST_UNREAD = "last_unread_notifs";
     static final String KEY_LAST_HANDOFF_ID = "last_handoff_id";
     static final String KEY_LAST_HANDOFF_TITLE = "last_handoff_title";
+
+    /** How long the PC may take to answer what was said: her brain may have to wake up first. */
+    private static final int WAIT_FOR_REPLY_MS = 25_000;
 
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
     private static final Pattern RECOVERY_PROPOSAL_ID = Pattern.compile("^[A-Za-z0-9_:-]{6,80}$");
@@ -128,6 +131,8 @@ final class WatchStationClient {
         final RecoveryCard pendingRecovery;
         final boolean dndActive;
         final int unreadNotifications;
+        /** False with a PC that is too old to let a watch talk. */
+        final boolean knowsTalk;
 
         CompanionState(
                 boolean online,
@@ -142,7 +147,8 @@ final class WatchStationClient {
                 int pendingRecoveryCount,
                 RecoveryCard pendingRecovery,
                 boolean dndActive,
-                int unreadNotifications) {
+                int unreadNotifications,
+                boolean knowsTalk) {
             this.online = online;
             this.mood = mood;
             this.expression = expression;
@@ -156,6 +162,7 @@ final class WatchStationClient {
             this.pendingRecovery = pendingRecovery;
             this.dndActive = dndActive;
             this.unreadNotifications = unreadNotifications;
+            this.knowsTalk = knowsTalk;
         }
 
         static CompanionState offline() {
@@ -172,7 +179,8 @@ final class WatchStationClient {
                     0,
                     null,
                     false,
-                    0);
+                    0,
+                    true);
         }
     }
 
@@ -335,6 +343,7 @@ final class WatchStationClient {
                         false, 0, context.getString(R.string.pair_not_kept), "keystore-error");
             }
             WatchTokenVault.clearToken(p, KEY_SESSION);
+            WatchTalk.forget(p);
             p.edit()
                     .putString(KEY_ADDRESS, cleanAddr)
                     .putString(KEY_FINGERPRINT, normFp)
@@ -356,7 +365,8 @@ final class WatchStationClient {
         String address = p.getString(KEY_ADDRESS, null);
         String fp = p.getString(KEY_FINGERPRINT, null);
         String token = WatchTokenVault.getToken(p, KEY_TOKEN);
-        String session = WatchTokenVault.getToken(p, KEY_SESSION);
+        String talk = WatchTalk.token(context);
+        String session = talk.isEmpty() ? WatchTokenVault.getToken(p, KEY_SESSION) : talk;
         if (address == null || fp == null || token == null || token.isEmpty()) {
             return CompanionState.offline();
         }
@@ -447,6 +457,10 @@ final class WatchStationClient {
                                     rawRecovery.optString("failureReason", "").trim());
                 }
             }
+            // Ended on the PC, on the phone, or by itself: the watch says so before anyone speaks.
+            if (!talk.isEmpty() && !json.optBoolean("mayTalk", true)) {
+                WatchTalk.ended(context, talk);
+            }
             boolean dnd = json.optBoolean("dndActive", false);
             int unread = Math.max(0, json.optInt("unreadNotifications", 0));
             CompanionState cs =
@@ -463,7 +477,8 @@ final class WatchStationClient {
                             pendingRecoveryCount,
                             pendingRecovery,
                             dnd,
-                            unread);
+                            unread,
+                            json.has("mayTalk"));
             return cs;
         } catch (Exception err) {
             return CompanionState.offline();
@@ -587,6 +602,57 @@ final class WatchStationClient {
 
     static boolean shouldFallbackToPhoneRelay(int httpStatus) {
         return httpStatus == 0 || httpStatus == 401;
+    }
+
+    /**
+     * Words go over the phone only when the PC could not be reached. When it said no, the phone's
+     * own sign-in must not be the way around that.
+     */
+    static boolean mayGoOverPhone(PttResult direct) {
+        return !direct.ok && direct.httpStatus == 0;
+    }
+
+    /** What the PC answered. The status is 0 when it did not. */
+    static final class Answer {
+        final int status;
+        final JSONObject body;
+
+        Answer(int status, JSONObject body) {
+            this.status = status;
+            this.body = body;
+        }
+    }
+
+    static Answer post(Context context, String path, JSONObject body, String session) {
+        SharedPreferences p = prefs(context);
+        String address = p.getString(KEY_ADDRESS, null);
+        String fp = p.getString(KEY_FINGERPRINT, null);
+        String token = WatchTokenVault.getToken(p, KEY_TOKEN);
+        if (address == null || fp == null || token == null || token.isEmpty()) {
+            return new Answer(401, new JSONObject());
+        }
+        HttpsURLConnection conn = null;
+        try {
+            byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
+            conn = WatchPinnedTls.openPinned(address, fp, path);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Authorization", "Bearer " + token);
+            if (!session.isEmpty()) conn.setRequestProperty("X-Session", session);
+            conn.setRequestProperty("Content-Type", "application/json");
+            conn.setRequestProperty("Accept", "application/json");
+            conn.setFixedLengthStreamingMode(payload.length);
+            try (OutputStream out = conn.getOutputStream()) {
+                out.write(payload);
+            }
+            int status = conn.getResponseCode();
+            boolean ok = status >= 200 && status < 300;
+            return new Answer(status, ok ? new JSONObject(readBody(conn)) : new JSONObject());
+        } catch (Exception err) {
+            return new Answer(0, new JSONObject());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
     }
 
     static ApprovalResult respondApproval(Context context, String approvalId, boolean allow) {
@@ -870,7 +936,19 @@ final class WatchStationClient {
         }
     }
 
-    static PttResult sendPushToTalkText(Context context, String text) {
+    /** Whether this watch has a sign-in of its own. Being allowed to talk is not one. */
+    static boolean isSignedIn(Context context) {
+        String session = WatchTokenVault.getToken(prefs(context), KEY_SESSION);
+        return session != null && !session.isEmpty();
+    }
+
+    /** The PC this watch is paired with now, by its certificate. */
+    static String pairedPc(Context context) {
+        return prefs(context).getString(KEY_FINGERPRINT, "");
+    }
+
+    /** @param pc the PC these words were said to; another one never gets them */
+    static PttResult sendPushToTalkText(Context context, String text, String pc) {
         if (text == null || text.trim().isEmpty()) {
             return new PttResult(false, 400, "", "", "neutral", context.getString(R.string.problem_other));
         }
@@ -878,14 +956,14 @@ final class WatchStationClient {
             JSONObject body =
                     new JSONObject()
                             .put("text", text.trim())
-                            .put("waitForReplyMs", 8_000);
-            return postPttJson(context, body);
+                            .put("waitForReplyMs", WAIT_FOR_REPLY_MS);
+            return postPttJson(context, body, pc);
         } catch (Exception err) {
             return new PttResult(false, 0, "", "", "neutral", context.getString(R.string.problem_other));
         }
     }
 
-    static PttResult sendPushToTalkAudio(Context context, byte[] wavBytes) {
+    static PttResult sendPushToTalkAudio(Context context, byte[] wavBytes, String pc) {
         if (wavBytes == null || wavBytes.length < 44) {
             return new PttResult(false, 400, "", "", "neutral", context.getString(R.string.talk_too_short));
         }
@@ -894,32 +972,37 @@ final class WatchStationClient {
                     new JSONObject()
                             .put("audioBase64", Base64.encodeToString(wavBytes, Base64.NO_WRAP))
                             .put("mimeType", "audio/wav")
-                            .put("waitForReplyMs", 8_000);
-            return postPttJson(context, body);
+                            .put("waitForReplyMs", WAIT_FOR_REPLY_MS);
+            return postPttJson(context, body, pc);
         } catch (Exception err) {
             return new PttResult(false, 0, "", "", "neutral", context.getString(R.string.problem_other));
         }
     }
 
-    private static PttResult postPttJson(Context context, JSONObject body) {
+    private static PttResult postPttJson(Context context, JSONObject body, String pc) {
         SharedPreferences p = prefs(context);
         String address = p.getString(KEY_ADDRESS, null);
         String fp = p.getString(KEY_FINGERPRINT, null);
         String token = WatchTokenVault.getToken(p, KEY_TOKEN);
-        String session = WatchTokenVault.getToken(p, KEY_SESSION);
+        String talk = WatchTalk.token(context);
         if (address == null || fp == null || token == null || token.isEmpty()) {
-            return new PttResult(false, 0, "", "", "offline", context.getString(R.string.problem_unpaired));
+            return new PttResult(false, 401, "", "", "offline", context.getString(R.string.problem_unpaired));
+        }
+        if (!fp.equals(pc)) {
+            return new PttResult(false, 409, "", "", "neutral", context.getString(R.string.problem_other_pc));
+        }
+        if (talk.isEmpty()) {
+            return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.allow_first));
         }
         HttpsURLConnection conn = null;
         try {
             byte[] payload = body.toString().getBytes(StandardCharsets.UTF_8);
             conn = WatchPinnedTls.openPinned(address, fp, "/api/companion/ptt");
+            conn.setReadTimeout(WAIT_FOR_REPLY_MS + 10_000);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
             conn.setRequestProperty("Authorization", "Bearer " + token);
-            if (session != null && session.matches("^[A-Za-z0-9_-]{40,50}$")) {
-                conn.setRequestProperty("X-Session", session);
-            }
+            conn.setRequestProperty("X-Session", talk);
             conn.setRequestProperty("Content-Type", "application/json");
             conn.setRequestProperty("Accept", "application/json");
             conn.setFixedLengthStreamingMode(payload.length);
@@ -928,8 +1011,8 @@ final class WatchStationClient {
             }
             int status = conn.getResponseCode();
             if (status == 401) {
-                WatchTokenVault.clearToken(p, KEY_SESSION);
-                return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.problem_sign_in));
+                WatchTalk.ended(context, talk);
+                return new PttResult(false, 401, "", "", "neutral", context.getString(R.string.allow_first));
             }
             if (status < 200 || status >= 300) {
                 return new PttResult(false, status, "", "", "neutral", context.getString(R.string.problem_other));
