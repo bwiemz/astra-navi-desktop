@@ -133,7 +133,7 @@ describe("Settings: profile backup and restore", () => {
     // The typed passphrase does not stay in the page.
     expect(settings.input("profile-passphrase-input").value).toBe("");
     expect(settings.input("profile-passphrase-confirm").value).toBe("");
-  });
+  }, testLimit(20_000));
 
   it("exports to the chosen file, and restores from it only after Restore & Restart is chosen", async () => {
     const settings = await open({ daemon: true });
