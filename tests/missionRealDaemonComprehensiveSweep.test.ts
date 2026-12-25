@@ -211,6 +211,8 @@ async function driveMission(
 
     if (
       res.code === "MISSION_COMPLETED" ||
+      res.code === "NOTHING_DONE" ||
+      res.code === "NEEDS_CLEARER_GOAL" ||
       res.code === "NO_READY_NODE" ||
       res.code === "LOOP_BREAKER_HALTED" ||
       res.code === "HALTED_LOOP_BREAKER" ||
@@ -932,7 +934,7 @@ describe("Round 2 Comprehensive Real-AstraDaemon Sweep — 36 Complicated Scenar
     const created = await h.createMission("45-wrapper-daemon", goal);
     expect(created.ok).toBe(true);
     const run = await driveMission(h, created.missionId ?? "");
-    expect(run.last.code).toBe("MISSION_COMPLETED");
+    expect(run.last.code).toBe("NOTHING_DONE");
     expect(existsSync(join(h.wsDir, "test-ran.log"))).toBe(false);
   }, testLimit(30_000));
 
@@ -1094,14 +1096,14 @@ describe("Round 2 Comprehensive Real-AstraDaemon Sweep — 36 Complicated Scenar
     const c1 = await h.createMission("53a-conflict-edit", "Update config.ini line 1 to X=1. Do not edit config.ini.");
     expect(c1.ok).toBe(true);
     const r1 = await driveMission(h, c1.missionId ?? "");
-    expect(r1.last.code).toBe("MISSION_COMPLETED");
+    expect(r1.last.code).toBe("NOTHING_DONE");
     expect(r1.approvals.length).toBe(0);
     expect(readFileSync(join(h.wsDir, "config.ini"), "utf8")).toBe("X=0\n");
 
     const c2 = await h.createMission("53b-conflict-cmd", "Run npm test. Do not run npm test.");
     expect(c2.ok).toBe(true);
     const r2 = await driveMission(h, c2.missionId ?? "");
-    expect(r2.last.code).toBe("MISSION_COMPLETED");
+    expect(r2.last.code).toBe("NOTHING_DONE");
     expect(r2.approvals.length).toBe(0);
     expect(existsSync(join(h.wsDir, "test-ran.log"))).toBe(false);
   }, testLimit(30_000));

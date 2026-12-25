@@ -1,0 +1,294 @@
+import { rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { resolveCowCommandExecutionPlan } from "../src/core/buildFixCowSandbox.ts";
+import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { isSandboxMissing } from "../src/core/missionStaging.ts";
+import { git, makeMissionRig, runGoal, type MissionRig, type MissionRigOptions } from "./helpers/missionGoalRun.ts";
+import { testLimit } from "./helpers/testLimit.ts";
+
+const rigs: MissionRig[] = [];
+const rigWith = (options: MissionRigOptions = {}): MissionRig => {
+  const rig = makeMissionRig(options);
+  rigs.push(rig);
+  return rig;
+};
+
+afterEach(async () => {
+  for (const rig of rigs.splice(0)) {
+    await rig.pool?.getCowRegistry().discardAllPending();
+    rmSync(rig.base, { recursive: true, force: true });
+  }
+});
+
+describe("a mission only says it is done when something was done", () => {
+  it("asks for a goal instead of making one up, and refuses a goal it would have to cut", async () => {
+    const rig = rigWith();
+    for (const request of [undefined, { approvedByUser: true }, { goal: "   " }]) {
+      const created = await rig.ctrl.createMission(request);
+      expect(created).toMatchObject({ ok: false, code: "GOAL_REQUIRED" });
+      expect(created.message).toMatch(/For example/);
+    }
+    expect(await rig.ctrl.createMission({ goal: `Append "x" to a.txt. ${"y".repeat(2_000)}` })).toMatchObject({ ok: false, code: "GOAL_TOO_LONG" });
+    expect((await rig.ctrl.getSnapshot()).missions).toEqual([]);
+  });
+
+  it.each(["Tidy the project", "Make a cake", "Delete line 2 of a.txt", "Insert \"x\" after line 1 in a.txt", "Replace foo with bar", "Rename a.txt to b.txt", "Rewrite a.txt"])(
+    "says what to write instead, asks nothing and changes nothing: %s",
+    async (goal) => {
+      const rig = rigWith({ files: { "a.txt": "one\ntwo\n" } });
+      const { created, mission, cards } = await runGoal(rig, goal);
+      expect(created).toMatchObject({ ok: true, code: "NEEDS_CLEARER_GOAL" });
+      expect(created.message).toMatch(/"[^"]+"|For example/);
+      expect(mission?.state).toBe("NEEDS_CLEARER_GOAL");
+      expect(cards).toEqual([]);
+      expect(rig.read("a.txt")).toBe("one\ntwo\n");
+    },
+  );
+
+  it("does no step of a goal when a later one can't be done", async () => {
+    const rig = rigWith({ files: { "a.txt": "foo\n" } });
+    const { mission, cards } = await runGoal(rig, "Replace foo with bar in a.txt. Delete line 3 of a.txt.");
+    expect(mission?.state).toBe("NEEDS_CLEARER_GOAL");
+    expect(cards).toEqual([]);
+    expect(rig.read("a.txt")).toBe("foo\n");
+  });
+
+  it("tells an edit that changes nothing, and a publish without a command, from work that was done", async () => {
+    const rig = rigWith({ files: { "a.txt": "foo\n" } });
+    expect((await runGoal(rig, "Replace foo with foo in a.txt")).mission?.state).toBe("NOTHING_DONE");
+    const publish = await runGoal(rig, "Publish the release");
+    expect(publish.cards[0]?.plainSummary).toMatch(/runs nothing and sends nothing/);
+    expect(publish.mission?.state).toBe("NOTHING_DONE");
+    const done = await runGoal(rig, "Replace foo with bar in a.txt");
+    expect(done.mission?.state).toBe("COMPLETED");
+    expect(rig.read("a.txt")).toBe("bar\n");
+  });
+});
+
+describe("every approval card says what will happen", () => {
+  it("has plain words and a diff for each kind of edit", async () => {
+    const rig = rigWith({ files: { "a.ini": "port=1\nhost=a\n", "package.json": '{"version":"1.2.3"}\n', "report.md": "my own words\n" } });
+    const goals = [
+      "Replace host=a with host=b in a.ini",
+      "Set port to 2 in a.ini",
+      "Change line 2 of a.ini to host=c",
+      "Append END to a.ini",
+      'Write "hello" to new.txt',
+      "Extract version from package.json into report.md",
+    ];
+    for (const goal of goals) {
+      const { cards, mission } = await runGoal(rig, goal);
+      expect(mission?.state, goal).toBe("COMPLETED");
+      expect(cards, goal).toHaveLength(1);
+      expect(cards[0]?.plainSummary, goal).toMatch(/\w/);
+      expect(cards[0]?.unifiedDiff, goal).toMatch(/^\+[^+]/m);
+      expect(cards[0]?.changes, goal).toHaveLength(1);
+      if (goal.startsWith("Extract")) {
+        expect(cards[0]?.sourcePaths).toEqual(["package.json"]);
+        expect(cards[0]?.plainSummary).toMatch(/overwritten/);
+        expect(cards[0]?.unifiedDiff).toContain("-my own words");
+      }
+    }
+  });
+
+  it("shows the command and says that its effect can't be shown", async () => {
+    const rig = rigWith({ files: { "ok.mjs": "process.exit(0)\n" } });
+    const { cards, mission } = await runGoal(rig, "Run node ok.mjs");
+    expect(cards[0]).toMatchObject({ kind: "command", exactCommandLine: "node ok.mjs", cwd: rig.ws });
+    expect(cards[0]?.plainSummary).toMatch(/can't show in advance/);
+    expect(mission?.state).toBe("COMPLETED");
+  }, testLimit(20_000));
+
+  it("names the part of the goal that will not be done, on the card and at the end", async () => {
+    const rig = rigWith({ files: { "a.txt": "foo\n" } });
+    const { cards, mission } = await runGoal(rig, "Replace foo with bar in a.txt and book a flight");
+    expect(cards[0]?.notes?.join(" ")).toContain("book a flight");
+    expect(mission?.state).toBe("COMPLETED");
+    expect(mission?.haltReason).toContain("book a flight");
+  });
+});
+
+describe("what is approved is what runs", () => {
+  it.each([
+    ["the text moved", "Replace timeout with retries in a.conf", "x=1\ntimeout=5\n", "timeout=PRODUCTION\nx=1\ntimeout=5\n"],
+    ["the lines shifted", "Set line 2 of a.conf to debug=false", "a=1\ndebug=true\n", "# header\na=1\ndebug=true\n"],
+    ["the file was replaced", 'Append "END" to a.conf', "x\n", "something else\n"],
+  ])("asks again with a new card when %s", async (_what, goal, before, after) => {
+    const rig = rigWith({ files: { "a.conf": before } });
+    const { cards, mission } = await runGoal(rig, goal, (_card, nth) => {
+      if (nth === 1) rig.write("a.conf", after);
+      else expect(rig.read("a.conf")).toBe(after);
+    });
+    expect(cards).toHaveLength(2);
+    expect(cards[1]?.notes?.join(" ")).toMatch(/changed/);
+    expect(cards[1]?.changes).not.toEqual(cards[0]?.changes);
+    expect(mission?.state).toBe("COMPLETED");
+  });
+
+  it("asks once when the file stays as it is", async () => {
+    const rig = rigWith({ files: { "a.conf": "x=1\n" } });
+    const { cards, mission } = await runGoal(rig, "Set x to 2 in a.conf", () => rig.write("a.conf", "x=1\n"));
+    expect(cards).toHaveLength(1);
+    expect(mission?.state).toBe("COMPLETED");
+    expect(rig.read("a.conf")).toBe("x=2\n");
+  });
+
+  it("leaves a file alone that is not UTF-8", async () => {
+    const bytes = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a, 0x66, 0x6f, 0x6f, 0x0a]);
+    const rig = rigWith({ files: { "a.txt": bytes } });
+    const { mission, cards } = await runGoal(rig, "Replace foo with bar in a.txt");
+    expect(mission?.state).toBe("NEEDS_CLEARER_GOAL");
+    expect(cards).toEqual([]);
+    expect(Buffer.from(rig.read("a.txt") ?? "", "utf8").equals(Buffer.from(bytes.toString("utf8"), "utf8"))).toBe(true);
+  });
+});
+
+describe("a report only holds what it may", () => {
+  const report = async (goal: string, files: Record<string, string>, options: MissionRigOptions = {}) => {
+    const rig = rigWith({ files, ...options });
+    const run = await runGoal(rig, goal);
+    return { ...run, text: rig.read("report.md") };
+  };
+
+  it("never reads a file the person excluded, or one that holds secrets", async () => {
+    const policy = (workspace: string): ExclusionPolicy => new ExclusionPolicy({ home: workspace, workspace, paths: [join(workspace, "private/**")] });
+    const excluded = await report("Write a summary of private/diary.txt to report.md", { "private/diary.txt": "Dear diary\n" }, { exclusionPolicy: policy });
+    const secret = await report("Extract version from secrets.json into report.md", { "secrets.json": '{"version":"1"}\n' });
+    for (const run of [excluded, secret]) {
+      expect(run.mission?.state).toBe("NEEDS_CLEARER_GOAL");
+      expect(run.cards).toEqual([]);
+      expect(run.text).toBeNull();
+    }
+    const allowed = await report("Write a summary of notes.txt to report.md", { "notes.txt": "Dear diary\n" }, { exclusionPolicy: policy });
+    expect(allowed.text).toContain("Dear diary");
+  });
+
+  it("hides secrets in a source that also holds other things", async () => {
+    const run = await report("Write a report to report.md with the settings from settings.ini", { "settings.ini": "[db]\nhost=h1\npassword=hunter2correct\n" });
+    expect(run.text).toContain("h1");
+    expect(run.text).not.toContain("hunter2correct");
+    expect(JSON.stringify(run.cards)).not.toContain("hunter2correct");
+  });
+
+  it("says which of the wanted values it did not find, on the card and in the report", async () => {
+    const run = await report("Create report.md with PORT, HOST and TIMEOUT from app.env", { "app.env": "PORT=8080\n" });
+    expect(run.text).toContain("PORT: 8080");
+    expect(run.text).toContain("HOST: not found");
+    expect(run.cards[0]?.notes?.join(" ")).toMatch(/HOST/);
+    const none = await report("Create report.md with HOST from app.env", { "app.env": "PORT=8080\n" });
+    expect(none.mission?.state).toBe("NEEDS_CLEARER_GOAL");
+    expect(none.text).toBeNull();
+  });
+
+  it("keeps sections apart, and takes the one that is named", async () => {
+    const ini = "[debug]\nport=1\n\n[server]\nport=8080\n";
+    const both = await report("Create report.md with port from a.ini", { "a.ini": ini });
+    expect(both.text).toContain("debug.port: 1");
+    expect(both.text).toContain("server.port: 8080");
+    const one = await report("Create report.md with the server port from a.ini", { "a.ini": ini });
+    expect(one.text).toContain("server.port: 8080");
+    expect(one.text).not.toContain("debug.port");
+  });
+
+  it("takes the last error when the last one is asked for, and all of them otherwise", async () => {
+    const log = { "server.log": "error: first\nok\nerror: second\n" };
+    const last = await report("Create report.md with the last error from server.log", log);
+    expect(last.text).toContain("error: second");
+    expect(last.text).not.toContain("error: first");
+    const all = await report("Create report.md with the errors from server.log", log);
+    expect(all.text).toContain("error: first");
+    expect(all.text).not.toMatch(/^- ok$/m);
+  });
+
+  it.each(["Extract version from package.json into report.md", "Extract version from package.json and save it to report.md", "Write a report to report.md with the version from package.json"])("understands: %s", async (goal) => {
+    const run = await report(goal, { "package.json": '{"name":"x","version":"1.2.3"}\n' });
+    expect(run.text).toContain("version: 1.2.3");
+    expect(run.text).not.toContain("name: x");
+  });
+});
+
+describe("a missing sandbox", () => {
+  const planError = (platform: NodeJS.Platform): string => {
+    try {
+      resolveCowCommandExecutionPlan({ platform, worktreePath: "/w", hostRepoPath: "/r", command: "true", args: [], bwrapBinaryPath: null, sandboxExecBinaryPath: null });
+      return "";
+    } catch (err) {
+      return err instanceof Error ? err.message : String(err);
+    }
+  };
+
+  it("is recognised by the words the sandbox itself uses, and a refusal is not taken for one", () => {
+    expect(isSandboxMissing(planError("linux"))).toBe(true);
+    expect(isSandboxMissing(planError("win32"))).toBe(true);
+    for (const refusal of ['Refused CoW edit through symlink: "a".', 'Refused CoW edit escaping worktree via parent directory: "a".', "test failed", undefined]) {
+      expect(isSandboxMissing(refusal)).toBe(false);
+    }
+  });
+});
+
+// The stand-in for the sandbox is a shell script that only Linux uses.
+describe.skipIf(process.platform !== "linux")("in a git project", () => {
+  const files = { "demo.txt": "foo\nx\n" };
+
+  it("waits for the person to apply the staged change, then checks it", async () => {
+    const rig = rigWith({ files, git: true });
+    const waiting = await runGoal(rig, "Replace foo with bar in demo.txt");
+    expect(waiting.cards).toHaveLength(1);
+    expect(waiting.mission?.state).toBe("WAITING_FOR_APPLY");
+    expect(waiting.last.message).toMatch(/Waiting for you to apply/);
+    expect(rig.read("demo.txt")).toBe("foo\nx\n");
+
+    const id = waiting.mission?.missionId ?? "";
+    expect((await rig.ctrl.stepMission(id)).code).toBe("WAITING_FOR_APPLY");
+
+    const registry = rig.pool?.getCowRegistry();
+    const [proposal] = registry?.listProposals() ?? [];
+    const applied = await registry?.approveAndApply(proposal?.proposalId ?? "", { ownerConfirmed: true, expectedDiffDigest: proposal?.diffDigest ?? "" });
+    expect(applied?.ok).toBe(true);
+    const done = await rig.ctrl.stepMission(id);
+    expect(done.snapshot.missions.find((m) => m.missionId === id)?.state).toBe("COMPLETED");
+    expect(rig.read("demo.txt")).toBe("bar\nx\n");
+  }, testLimit(30_000));
+
+  it("stops without a claim of success when the person discards the change", async () => {
+    const rig = rigWith({ files, git: true });
+    const { mission } = await runGoal(rig, "Replace foo with bar in demo.txt");
+    const registry = rig.pool?.getCowRegistry();
+    await registry?.discard(registry.listProposals()[0]?.proposalId ?? "");
+    const last = await rig.ctrl.stepMission(mission?.missionId ?? "");
+    const state = last.snapshot.missions[0]?.state;
+    expect(state).not.toBe("COMPLETED");
+    expect(state).not.toBe("HALTED_LOOP_BREAKER");
+    expect(rig.read("demo.txt")).toBe("foo\nx\n");
+  }, testLimit(30_000));
+
+  it.each([
+    ["the file has changes that are not committed", (rig: MissionRig) => rig.write("demo.txt", "foo\nx\nmy own line\n"), {}],
+    ["git ignores the file", (rig: MissionRig) => {
+      rig.write(".gitignore", "demo.txt\n");
+      git(rig.ws, "rm", "-q", "--cached", "demo.txt");
+      git(rig.ws, "add", "-A");
+      git(rig.ws, "commit", "-qm", "ignore it");
+    }, {}],
+    ["this computer has no sandbox to stage in", () => undefined, { sandbox: "missing" as const }],
+  ])("writes the approved change itself when %s", async (_why, prepare, options) => {
+    const rig = rigWith({ files, git: true, ...options });
+    prepare(rig);
+    const { mission, cards } = await runGoal(rig, "Replace foo with bar in demo.txt");
+    expect(cards).toHaveLength(1);
+    expect(mission?.state).toBe("COMPLETED");
+    expect(rig.read("demo.txt")).toMatch(/^bar\nx\n/);
+    expect(rig.pool?.getCowRegistry().listProposals().filter((p) => p.status === "pending_review")).toEqual([]);
+  }, testLimit(30_000));
+
+  it("does not change what git runs or how it reads files", async () => {
+    const rig = rigWith({ files: { ...files, ".gitattributes": "foo\n" }, git: true });
+    writeFileSync(join(rig.ws, ".git", "description"), "foo\n");
+    for (const name of [".gitattributes", ".git/description"]) {
+      const { mission } = await runGoal(rig, `Replace foo with bar in ${name}`);
+      expect(mission?.state, name).not.toBe("COMPLETED");
+      expect(rig.read(name), name).toBe("foo\n");
+    }
+  }, testLimit(30_000));
+});
