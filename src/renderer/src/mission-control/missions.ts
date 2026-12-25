@@ -142,14 +142,13 @@ function createTasksPage(container: HTMLElement): TasksPage {
   });
   const newTask = button("New task", "btn btn-main", "plus");
   newTask.addEventListener("click", () => select(NEW));
-  emptyHost.append(
-    emptyState(
-      "tasks",
-      "No tasks yet",
-      'Tell her in the chat what you need, for example "Tidy my downloads folder" or "Remind me tomorrow at nine". What takes more than one step shows up here, and you can watch it, pause it or stop it.',
-    ),
+  const noTasks = emptyState(
+    "tasks",
+    "No tasks yet",
+    'Tell her in the chat what you need, for example "Tidy my downloads folder" or "Remind me tomorrow at nine". What takes more than one step shows up here, and you can watch it, pause it or stop it.',
   );
-  emptyHost.append(newTask);
+  noTasks.append(newTask);
+  emptyHost.append(noTasks);
   split.append(list.root, pane);
   container.replaceChildren(split);
 

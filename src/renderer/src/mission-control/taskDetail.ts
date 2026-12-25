@@ -343,8 +343,11 @@ export function createTaskDetail(actions: TaskDetailActions): TaskDetail {
         );
       }
     }
+    const hadFocus = track.contains(document.activeElement);
     if (task.pendingApprovalId === null) card = null;
     setChildren(track, task.nodes.map((node) => drawStep(task, node)));
+    // Answered by key, the question goes with the button he was on: he stays at this task.
+    if (hadFocus && !track.contains(document.activeElement)) body.focus({ preventScroll: true });
     for (const at of steps.keys()) if (at >= task.nodes.length) steps.delete(at);
     if (changed("tech", [task.nodes, task.edges, task.thread, task.note])) technical.update(task);
     shown = task;

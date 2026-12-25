@@ -29,6 +29,7 @@ export const FENCES: {
     // Self-repair and its sandbox.
     "src/core/selfRepair/**",
     "src/core/missionWorktree.ts",
+    "src/core/worktree*.ts",
     "src/core/isolatedWorkspace.ts",
     "src/core/isolatedWorkspace/**",
     "src/core/microSandbox.ts",
@@ -54,6 +55,20 @@ export const FENCES: {
     "src/core/station*.ts",
     "src/core/stationPageScript/**",
     "src/shared/missionInbox.ts",
+    // His answer to a task's question, from the card in the Workbench to the desk that takes it,
+    // and the facts a question states about itself on every screen.
+    "src/renderer/src/workbench/questionCard.ts",
+    "src/main/everydayIpc.ts",
+    "src/daemon/handlers/everydayRpc.ts",
+    "src/core/questionFacts.ts",
+    "src/core/questionFacts/**",
+    "src/shared/questionFacts.ts",
+    // What a command line does: permissions, exclusions and the facts all go by these readers.
+    "src/core/shellWords.ts",
+    "src/core/shellTree.ts",
+    "src/core/commandKinds.ts",
+    "src/core/commandSteps.ts",
+    "src/core/clusterTurnLedger.ts",
     // What she says is true.
     "src/core/claims.ts",
     "src/core/followThrough.ts",
@@ -63,6 +78,8 @@ export const FENCES: {
     // G29 moved next's SelfEcho class here; it decides which heard words are her own.
     "src/core/voice/selfEchoWords.ts",
     "src/core/contextPulseTaint.ts",
+    "src/core/brain/plainTelling.ts",
+    "src/core/toldInWords.ts",
     // Who may talk to her.
     "src/daemon/ipcServer.ts",
     "src/daemon/ipcServer/**",
@@ -76,6 +93,8 @@ export const FENCES: {
     "src/core/workshopPack.ts",
     "src/core/communityPublisherKeys.ts",
     "src/core/avatarStudioExport.ts",
+    "src/core/updateFloor.ts",
+    "src/core/runtimeSemver.ts",
     // Secrets, routing and keyring.
     "src/core/dataRoutingPolicy.ts",
     "src/core/gitRepoSafety.ts",
@@ -91,7 +110,14 @@ export const FENCES: {
     // Privacy exclusions, desktop private-window checks, taint/IFC, erasure, and mission safety.
     "src/core/exclusionPolicy.ts",
     "src/core/exclusionPolicy/**",
+    "src/shared/exclusionRuleSummary.ts",
     "src/core/desktop.ts",
+    "src/core/browserAddress.ts",
+    "src/core/bankingSites.ts",
+    "src/core/misreadAddress.ts",
+    "src/core/windowStacking.ts",
+    "src/core/station/characterPictures.ts",
+    "src/shared/externalHosts.ts",
     "src/core/desktopTools.ts",
     "src/core/desktopActions.ts",
     "src/core/sight.ts",
@@ -102,9 +128,13 @@ export const FENCES: {
     "src/core/shadowIfc/**",
     "src/core/formalPolicySeam.ts",
     "src/core/antiCheatGuard.ts",
+    "src/core/linuxProcWatch.ts",
     "src/core/buildFixCowSandbox.ts",
     "src/core/erasureCascade.ts",
     "src/core/erasureLiveSurfaces.ts",
+    "src/core/erasureHiddenNotes.ts",
+    "src/core/archivedTurns.ts",
+    "src/core/databasesOpenHere.ts",
     "src/core/privacyDefaults.ts",
     "src/core/privacyLifecycle.ts",
     "src/core/missionApproval.ts",
@@ -134,6 +164,7 @@ export const FENCES: {
     "src/core/brain/brainSessionAndHistory.ts",
     "src/core/brain/brainTaintAndGrants.ts",
     "src/core/brain/brainToolLoopHelpers.ts",
+    "src/core/brain/turnTools.ts",
     "src/core/brain/brainTurnFinalizePhase.ts",
     "src/core/a2aFleetOrchestrator.ts",
     "src/core/a2aFleetOrchestrator/**",
@@ -203,6 +234,8 @@ export const FENCES: {
     "mc:code-fix-stop",
     "mc:code-fix-try-again",
     "mc:code-fix-restart",
+    // The channel that carries his answer to a task's question.
+    "everyday:question-answer",
     // The one way main can make a press the page counts as his (R65): the card ignores any other.
     "sendInputEvent",
     // His Hands-Off kill switch: the voice parser and every switch case on its command (T3-97).

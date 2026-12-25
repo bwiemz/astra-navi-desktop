@@ -241,6 +241,8 @@ describe("the Tasks page", () => {
     const empty = page.root.querySelector(".task-pane .detail:not([hidden])");
     expect(empty?.textContent).toContain("No tasks yet");
     expect(empty?.textContent).toContain("Tell her in the chat");
+    // One block with its words, so that it stands centred under them.
+    expect(empty?.querySelector(".empty > button")?.textContent).toBe("New task");
 
     // Work that comes later is shown by itself: he chose nothing yet.
     await draw([task("later")]);
@@ -482,6 +484,16 @@ describe("the Tasks page", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("leaves the keyboard at the task once its question is answered", async () => {
+    await draw([asking("a")]);
+    const no = buttonNamed(page.root, "Don't allow");
+    no.focus();
+    await draw([task("a")]);
+    const active = page.win.document.activeElement;
+    expect(active?.className).toBe("detail-body");
+    expect(active?.closest(".detail:not([hidden])")?.textContent).toContain("Task a");
   });
 
   it("draws 2,000 tasks as a short list and leaves unchanged lines alone", async () => {
