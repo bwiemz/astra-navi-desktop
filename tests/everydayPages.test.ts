@@ -130,6 +130,55 @@ describe("the everyday pages' own RPCs", () => {
       });
     });
 
+    it("tells a page that shows them of each change: set, put off, said and deleted", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      let changes = 0;
+      const seen: string[][] = [];
+      const said: string[] = [];
+      const store: ReminderStore = new ReminderStore(join(dir, "reminders.json"), (due) => said.push(due.text), {
+        write: () => Promise.resolve(),
+        onChange: () => {
+          changes += 1;
+          seen.push(store.list().map((item) => item.text));
+        },
+      });
+      stores.push(store);
+      await store.start();
+      expect(changes, "reading them is no change").toBe(0);
+      const { id } = await store.add("take the pills", new Date(Date.now() + 20_000));
+      await store.add("lock up", new Date(Date.now() + 600_000));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen).toEqual([["take the pills"], ["take the pills", "lock up"]]);
+      await rpc({ getReminders: () => store })("reminders.snooze", { id, by: "10m" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.at(-1)).toEqual(["lock up", "take the pills"]);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(said).toEqual(["lock up"]);
+      expect(seen.at(-1), "one that was said leaves the list").toEqual(["take the pills"]);
+      await store.cancel(id);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.at(-1)).toEqual([]);
+      expect(changes).toBe(5);
+    });
+
+    it("tells of one that was said also when the list could not be saved", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      let full = false;
+      let left: string[] | null = null;
+      const store: ReminderStore = new ReminderStore(join(dir, "reminders.json"), () => undefined, {
+        write: () => (full ? Promise.reject(new Error("ENOSPC")) : Promise.resolve()),
+        onChange: () => {
+          left = store.list().map((item) => item.text);
+        },
+      });
+      stores.push(store);
+      await store.start();
+      await store.add("take the pills", new Date(Date.now() + 1_000));
+      full = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(left).toEqual([]);
+    });
+
     it("puts one off from when it was due, or from now when that is over", () => {
       const now = new Date(2026, 11, 24, 12, 0, 0);
       const due = new Date(2026, 11, 24, 15, 0, 0).toISOString();
@@ -234,6 +283,48 @@ describe("the everyday pages' own RPCs", () => {
       });
       expect(await call("orders.list")).toEqual({ ok: true, orders: [] });
     });
+  });
+
+  it("tells a page that shows them of each change to a watch, and of each look", async () => {
+    let now = Date.now();
+    for (const saved of ["her.db", "a file of its own"]) {
+      const store = saved === "her.db" ? new HerStore(join(dir, saved)) : undefined;
+      try {
+        const seen: string[] = [];
+        const orders: StandingOrders = new StandingOrders(join(dir, "orders.json"), {
+          ...(store ? { store } : {}),
+          read: () => Promise.resolve({ ok: true, text: "10" }),
+          onNews: () => undefined,
+          now: () => new Date(now),
+          onChange: () => {
+            const [first] = orders.list();
+            seen.push(first ? `${first.paused ? "paused" : "watching"} ${first.lastCheckedAt}` : "none");
+          },
+        });
+        await orders.ensureLoaded();
+        const made = makeOrder({ title: "disk", command: "df -h /", tellWhen: "above", value: "90" }, [], new Date(now));
+        if ("problem" in made) throw new Error(made.problem);
+        const at = (): string => new Date(now).toISOString();
+        const looked = at();
+        await orders.add(made.order);
+        await orders.setPaused(made.order.id, true);
+        await orders.setPaused(made.order.id, true);
+        await orders.setPaused(made.order.id, false);
+        now += 3_600_000;
+        await orders.tick();
+        await orders.whenQuiet();
+        await orders.cancel(made.order.id);
+        expect(seen, saved).toEqual([
+          `watching ${looked}`,
+          `paused ${looked}`,
+          `watching ${looked}`,
+          `watching ${at()}`,
+          "none",
+        ]);
+      } finally {
+        store?.close();
+      }
+    }
   });
 
   it("leaves a watch as it was when a change to it could not be saved", async () => {
