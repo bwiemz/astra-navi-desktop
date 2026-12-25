@@ -1,14 +1,11 @@
 import type { ChatHistoryItem } from "node-llama-cpp";
 import type { ForgotLastTurn, HoldForWordsResult } from "../../shared/ipc.ts";
-import { WORD_PLACES, type WordPlaceId } from "../../shared/wordPlaces.ts";
 import { CLOCK_MARK } from "../clock.ts";
 import { EARLIER_MARK, trimOldResults, withoutTails } from "../compaction.ts";
-import { companionSlotsOf, RAPPORT_MARK } from "../companionState.ts";
+import { RAPPORT_MARK } from "../companionState.ts";
 import { CONTEXT_PULSE_MARK } from "../contextPulse.ts";
 import { KeyUnavailableError } from "../encryptedStore.ts";
-import { ownCharsIn, ownerWordsIn } from "../erasureHiddenNotes.ts";
 import { INTERRUPTION_MARK } from "../interruptionRecord.ts";
-import type { JournalTurn } from "../learner.ts";
 import {
   isTransientSealedReadError,
   leftAfterErase,
@@ -16,21 +13,9 @@ import {
   type SealedDocument,
 } from "../sealedFile.ts";
 import { carriesFiles, ownerWordsOf } from "../memoryProvenance.ts";
-import {
-  consentRequiredMessage,
-  OffMachineRefusedError,
-  type ModelCallPurpose,
-} from "../modelCallGate.ts";
-import { offMachineConsentKey, type InferenceScope } from "../openaiBackend.ts";
-import { extractOpenLoopCandidate } from "../openLoops.ts";
-import { EVENT_MARK, FORM_MARK, NOTES_MARK } from "../persona.ts";
+import { FORM_MARK, NOTES_MARK } from "../persona.ts";
 import { isQueueTaskId } from "../queueTaskId.ts";
 import { CONVERSATION_SEQUENCE_SESSION } from "../riskRules.ts";
-import { withoutSecrets } from "../secrets.ts";
-import {
-  formatPlainEnglishTaintLineage,
-  type TaintLineageSnapshot,
-} from "../shadowIfc.ts";
 import { createInterruptionHold } from "../talkOverHold.ts";
 import { historyWithMarksStubbed } from "../theseTwo/markedPrompt.ts";
 import {
@@ -47,10 +32,9 @@ import {
   type OwnerWordsPurgeResult,
   erasedHolding,
 } from "../erasureLiveSurfaces.ts";
-import { markOf } from "../memory/madeOf.ts";
 import { compileErasureTokenMatcher, savedTextMatches } from "../memory/policy.ts";
 import { TONE_MARK } from "../voice/expressiveAudio.ts";
-import { EVERYTHING, goes, textsIn, type Erased, type KeptWords } from "../wordsKept.ts";
+import { goes, textsIn, type Erased, type KeptWords } from "../wordsKept.ts";
 import {
   ALREADY_DONE,
   isHistory,
@@ -66,6 +50,14 @@ import {
   wordsForRawChecks,
 } from "./brainHelpers.ts";
 import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
+import {
+  exchangeTaintsOf,
+  finishForgets,
+  finishForgetsLeft,
+  forgetLastTurn,
+  type ForgetState,
+  takeUpForgetsLeft,
+} from "./brainForgetLastTurn.ts";
 import { ForgetsLeft } from "./forgetsLeft.ts";
 import type {
   ContextTaintExcisionResult,
@@ -73,167 +65,6 @@ import type {
   QueuedMessage,
   TurnTaintProvenance,
 } from "./brainTypes.ts";
-
-/** Enforces off-machine model consent for a turn, escalation, summary, or side question. */
-export async function authorizeBrainOffMachine(
-  brain: BrainTurnRuntime,
-  view: { provider: string; scope: InferenceScope; host?: string | null; label?: string },
-  call: { signal?: AbortSignal; purpose?: ModelCallPurpose } = {},
-): Promise<string> {
-  if (view.scope === "local-gguf" || view.scope === "local-loopback") return "on this computer";
-  if (call.signal !== undefined && brain.marksKeptHere.has(call.signal)) {
-    brain.keepTurnOnThisPc(call.signal);
-  }
-  const consentKey = offMachineConsentKey(view);
-  const current = brain.turnConsent;
-  const turn =
-    current !== null && call.signal !== undefined && call.signal === current.signal
-      ? current
-      : null;
-  const known = turn?.targets.get(consentKey);
-  if (known) return known;
-  if (brain.offMachineConsentedTargets.has(consentKey)) {
-    turn?.targets.set(consentKey, "this session");
-    return "this session";
-  }
-  if (turn && turn.messageTarget === consentKey) {
-    turn.targets.set(consentKey, "this message");
-    return "this message";
-  }
-  if (!turn || brain.turnAway || brain.deps.canPromptOffMachineConsent === false) {
-    throw new OffMachineRefusedError(
-      turn
-        ? consentRequiredMessage(view)
-        : `${consentRequiredMessage(view)} Work that runs on its own (a summary, research, a side question) is sent only once that model is allowed for the session.`,
-    );
-  }
-  const purpose = call.purpose ?? "turn";
-  const decision = await brain.askUserDecision({
-    title: "Send prompt to off-machine model?",
-    detail: view.label ?? `${view.provider} (${view.host ?? view.scope})`,
-    note:
-      purpose === "turn"
-        ? "This turn will send your prompt off this computer. Saved memories remain excluded by default."
-        : "This turn will send what one of her tools read (a file, a page, a search) off this computer to be summarised. Saved memories remain excluded by default.",
-    sensitive: false,
-    rememberable: true,
-    notRememberedForChat: true,
-    risk: "high-impact",
-  });
-  if (decision === "deny") {
-    throw new OffMachineRefusedError(
-      `Off-machine inference denied for ${view.provider} (${view.host ?? view.scope}).`,
-    );
-  }
-  if (decision === "allow-session") brain.grantOffMachineConsent(consentKey);
-  const basis =
-    decision === "allow-session" ? "asked, allowed for the session" : "asked, allowed once";
-  if (brain.turnConsent === turn) turn.targets.set(consentKey, basis);
-  return basis;
-}
-
-/** Returns live `ShadowIfcTracker` plain-English taint lineage metadata (`v6.1`). */
-export function getBrainTaintLineageSnapshot(brain: BrainTurnRuntime): TaintLineageSnapshot {
-  const base = brain.shadowIfc.getTaintLineageSnapshot();
-  const visualActive =
-    brain.visualTaint !== null || brain.deps.desktop?.sight?.isVisuallyTainted?.() === true;
-  const isTainted = base.tainted || brain.readOutsideText || visualActive;
-  if (!isTainted || base.entries.length > 0) {
-    return { ...base, tainted: isTainted };
-  }
-  const fallbackEntries = [
-    {
-      id: "ifc-latch-fallback",
-      tool: visualActive ? "look_at_screen" : "signal:outside_text",
-      kind: (visualActive ? "visual" : "other") as "visual" | "other",
-      sourceLabel: visualActive ? (brain.visualTaint?.source ?? "screen capture") : "outside_text",
-      integrity: "untrusted_external" as const,
-      confidentiality: (visualActive ? "private_local" : "public") as "private_local" | "public",
-      turnIndex: base.currentTurn,
-      turnsAgo: 0,
-      recordedAtMs: Date.now(),
-    },
-  ];
-  const formatted = formatPlainEnglishTaintLineage(fallbackEntries);
-  return {
-    ...base,
-    tainted: true,
-    entries: fallbackEntries,
-    summary: formatted.summary,
-    chipLabel: visualActive ? "Using screen info" : formatted.chipLabel,
-  };
-}
-
-/** Issues a 1-click bounded single-target declassification (2m / 1 use) keeping session taint intact. */
-export function issueBrainSingleTargetDeclassification(
-  brain: BrainTurnRuntime,
-  input: {
-    permissionId?: string;
-    toolName: string;
-    target: string;
-    ttlMs?: number;
-  },
-): {
-  ok: boolean;
-  grantId?: string;
-  toolName?: string;
-  normalizedTarget?: string;
-  expiresAt?: number;
-  maxInvocations?: 1;
-  remainingInvocations?: 0 | 1;
-  answeredPendingPermission?: boolean;
-  sessionTaintIntact: true;
-  error?: string;
-} {
-  if (!brain.capabilityGrants) {
-    return {
-      ok: false,
-      sessionTaintIntact: true,
-      error: "CapabilityGrantStore is unavailable in this session.",
-    };
-  }
-  try {
-    const grant = brain.capabilityGrants.issueSingleTargetDeclassification({
-      taskId: brain.activeTaskId,
-      principal: brain.principal,
-      toolName: input.toolName,
-      target: input.target,
-      captainConfirmed: true,
-      ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
-      callerOrigin: "pc-local",
-      away: brain.turnAway,
-      handsOff: brain.deps.config.value.handsOff === true,
-      home: brain.deps.environment.home,
-      workspace: brain.deps.environment.workspace,
-      ...(brain.deps.privateDirs ? { privateDirs: brain.deps.privateDirs } : {}),
-    });
-    let answeredPendingPermission = false;
-    if (input.permissionId && brain.pendingPermissions.has(input.permissionId)) {
-      brain.answerPermission(input.permissionId, "allow");
-      // Answering the pending prompt IS the single permitted use: exhaust the grant immediately
-      // so a second action on the same target must ask again instead of getting two approvals.
-      brain.capabilityGrants.consume(grant.grantId);
-      answeredPendingPermission = true;
-    }
-    return {
-      ok: true,
-      grantId: grant.grantId,
-      toolName: grant.tools[0] ?? input.toolName,
-      ...(grant.exactTarget ? { normalizedTarget: grant.exactTarget } : {}),
-      expiresAt: grant.expiresAt,
-      maxInvocations: 1,
-      remainingInvocations: answeredPendingPermission ? 0 : 1,
-      answeredPendingPermission,
-      sessionTaintIntact: true,
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      sessionTaintIntact: true,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
-}
 
 /** Holds an active user-facing turn when the user starts talking over Astra (8B-1). */
 export function holdBrainForWords(
@@ -277,369 +108,14 @@ export function holdBrainForWords(
   return "held";
 }
 
-/** What a "forget that last message" empties itself, in plain words. */
-const FORGET_STEPS = {
-  conversation: "the saved conversation",
-  exchanges: "the record of past exchanges",
-  journal: "her journal",
-  notes: "her notes",
-  companionState: "her sense of how things stand between you",
-  openLoops: "unfinished matters",
-} as const;
-
-/** Where a turn of talk leaves its words beside that. */
-const PLACES_OF_A_TURN = [
-  "justNow",
-  "wordForWord",
-  "repliesRecord",
-  "trainingExamples",
-  "failover",
-] as const satisfies readonly WordPlaceId[];
-
-type ForgetStep = keyof typeof FORGET_STEPS | WordPlaceId;
-
-const isOwnStep = (step: ForgetStep): step is keyof typeof FORGET_STEPS => step in FORGET_STEPS;
-const nameOfStep = (step: ForgetStep): string =>
-  isOwnStep(step) ? FORGET_STEPS[step] : WORD_PLACES[step].name;
-
-/** One "forget that last message". */
-interface ForgetUnderWay {
-  /** When he said it; unknown for one that was saved before this was kept with it. */
-  readonly since: string | undefined;
-  /** When he asked (ms): what was said after that is no part of it. */
-  readonly until: number;
-  /** Its words, while it is known by nothing else and until they are erased in another way. */
-  said: string;
-  /** Digests of what other stores make of its words (`marksOfMessage`). */
-  readonly marks: readonly string[];
-  /** What is left to do; each step may be done again after it threw. */
-  readonly steps: Map<ForgetStep, () => Promise<void>>;
-  /** How many of her notes went. */
-  notes: number;
-  /** The last run left it, and he has not asked for it in this one. */
-  takenUp?: boolean;
-}
-
-/** His last message in the conversation, with where its exchange begins. */
-function hisLastExchange(
-  brain: BrainTurnRuntime,
-  history: readonly ChatHistoryItem[],
-): { at: number; index: number; text: string; words: string; began?: string } | null {
-  const taints = exchangeTaintsOf(brain, history);
-  const last = brain.lastTurnRecord?.startedAtIso;
-  const known = last === undefined ? -1 : taints.findIndex((taint) => taint.began === last);
-  let index = splitHistoryExchanges(history).exchanges.length;
-  for (let at = history.length - 1; at >= 0; at -= 1) {
-    const item = history[at];
-    if (item?.type !== "user") continue;
-    index -= 1;
-    const { compactedSummary, ownChars, began } = taints[index] ?? {};
-    const isHis = began !== undefined || !(compactedSummary || item.text.startsWith(EVENT_MARK));
-    if (known === -1 ? !isHis : index !== known) continue;
-    const words = ownerWordsIn(item.text, ownChars);
-    return { at, index, text: item.text, words, ...(began ? { began } : {}) };
-  }
-  return null;
-}
-
-/** Digests of what her sense of him and the unfinished matters keep of a message. */
-function marksOfMessage(message: string): string[] {
-  const made = [extractOpenLoopCandidate(message) ?? "", ...companionSlotsOf(message)];
-  return [...new Set(made.filter(Boolean).map(markOf))];
-}
-
-/** Whether a store kept `kept` for this message of his: a long one is cut, a mark can follow it. */
-function sameMessage(kept: string, message: string): boolean {
-  const said = withoutSecrets(message).trim();
-  const words = kept.trim();
-  if (words === said || words.startsWith(`${said}\n`)) return true;
-  const start = words.slice(0, SURELY_THE_SAME);
-  return start.length === SURELY_THE_SAME && said.startsWith(start);
-}
-const SURELY_THE_SAME = 200;
-
-/**
- * Removes the latest user turn and its reply from everywhere they are kept, with the notes she
- * made since. A step that meets a busy file is finished as soon as it is free, whatever is said
- * meanwhile, and `waiting` names it. Asking again before anything more was said finishes that one
- * and never takes the message before it.
- */
+/** Removes the latest user turn and its reply from everywhere they are kept. */
 export function forgetBrainLastTurn(brain: BrainTurnRuntime): Promise<ForgotLastTurn> {
-  brain.interrupt();
-  const forget = (): Promise<ForgotLastTurn> => forgetLastTurnNow(brain);
-  const dreamer = brain.deps.memoryDreamer?.();
-  return dreamer ? dreamer.whileStill(forget) : forget();
+  return forgetLastTurn(brain, getRecoveryState(brain));
 }
 
-async function forgetLastTurnNow(brain: BrainTurnRuntime): Promise<ForgotLastTurn> {
-  const state = getRecoveryState(brain);
-  // The last run left it and it is done: what he asks for now is another message.
-  if (state.lastForget?.takenUp && state.lastForget.steps.size === 0) state.lastForget = null;
-  await brain.whenIdle();
-  await brain.loadSavedConversationOnce();
-  const record = brain.lastTurnRecord;
-  const asked = state.lastForget;
-  if (asked && record === null) {
-    asked.takenUp = false;
-    await finishForgets(brain).catch(() => undefined);
-    const { since } = asked;
-    const waiting = waitingFor(asked);
-    if (waiting.length === 0) state.lastForget = null;
-    return {
-      removed: false,
-      userText: null,
-      forgottenMemories: 0,
-      waiting,
-      ...(waiting.length > 0 && !state.forgetsLeft.goesOnWith(since) ? { endsWithHer: true } : {}),
-    };
-  }
-  const history = brain.deps.engine.getHistory();
-  const exchange = hisLastExchange(brain, history);
-  const unfinished = record?.unfinished === true;
-  // A message whose turn was not finished may not have come into the conversation: the last one
-  // there is then the one before it.
-  const inHistory =
-    exchange !== null &&
-    (record === null ||
-      exchange.began === record.startedAtIso ||
-      (exchange.began === undefined &&
-        (!unfinished || ownCharsIn(exchange.text, record.userText) !== undefined)));
-  if (!exchange && !record) return { removed: false, userText: null, forgottenMemories: 0 };
-  const userText = record?.userText ?? exchange?.words ?? "";
-  // One from before `began` was kept with it is known by its words only.
-  const since = record?.startedAtIso ?? exchange?.began;
-  // Found before anything is changed: while her records can't be read, nothing is.
-  const newest = unfinished ? null : (brain.deps.archive?.newest() ?? null);
-  const isIt = (turn: { at: string; said: string }): boolean =>
-    since === undefined
-      ? sameMessage(turn.said, userText)
-      : Date.parse(turn.at) >= Date.parse(since);
-  const archived = newest?.turn && isIt(newest.turn) ? newest : null;
-  if (inHistory) {
-    const remaining = history.slice(0, exchange.at);
-    brain.exchangeTaints = exchangeTaintsOf(brain, history).slice(0, exchange.index);
-    brain.deps.engine.setHistory(remaining);
-    brain.turnsBegun += 1;
-  }
-  const taken = brain.lastTurnOwnWords;
-  if (taken) {
-    brain.ownerWordsThisConversation = brain.ownerWordsThisConversation.filter(
-      (entry) => entry !== taken,
-    );
-  }
-  brain.lastTurnOwnWords = null;
-  brain.requestOwnWords = "";
-  brain.lastTurnRecord = null;
-  brain.saidBefore = undefined;
-  brain.replyText = "";
-  brain.turnTools = [];
-  brain.tracedCalls = [];
-  brain.pendingOffer = null;
-  brain.turnAsk = null;
-  brain.cutCall = null;
-  brain.inFlight = null;
-  brain.lastStanceEvaluation = null;
-  brain.lastChaperoneEvaluation = null;
-  brain.lastTurnReceipts = [];
-  brain.sessionReadReceipts = brain.sessionReadReceipts.filter(
-    ({ recordedAtIso }) => since === undefined || Date.parse(recordedAtIso) < Date.parse(since),
-  );
-
-  const forget: ForgetUnderWay = {
-    since,
-    until: Date.now(),
-    said: since === undefined ? userText : "",
-    marks: unfinished ? [] : marksOfMessage(userText),
-    steps: new Map(),
-    notes: 0,
-  };
-  addForgetSteps(brain, forget, {
-    inHistory,
-    takeOutArchived: archived && (() => archived.remove()),
-    // As it was before the message; where that is not known any more, without what came of it.
-    rollBackTo: record !== null && !unfinished ? record.turnId : null,
-  });
-  state.forgets.push(forget);
-  await finishForgets(brain).catch(() => state.saveRetry.schedule());
-  const waiting = waitingFor(forget);
-  state.lastForget = waiting.length > 0 ? forget : null;
-  const kept = since === undefined ? [] : await brain.deps.wordPlaces?.keptSince(Date.parse(since));
-  return {
-    removed: true,
-    userText,
-    forgottenMemories: forget.notes,
-    ...(kept?.length ? { kept } : {}),
-    ...(waiting.length > 0 ? { waiting } : {}),
-    ...(waiting.length > 0 && !state.forgetsLeft.goesOnWith(since) ? { endsWithHer: true } : {}),
-  };
-}
-
-/** Everything that forgetting this message comes to. */
-function addForgetSteps(
-  brain: BrainTurnRuntime,
-  forget: ForgetUnderWay,
-  known: {
-    readonly inHistory: boolean;
-    readonly takeOutArchived: (() => Promise<unknown>) | null;
-    /** The turn whose changes are the last ones, so that they can be undone. */
-    readonly rollBackTo: string | null;
-  },
-): void {
-  const { since, until, steps } = forget;
-  const { learner, memory, recall, companionState, openLoops, wordPlaces } = brain.deps;
-  if (known.inHistory) {
-    steps.set("conversation", async () => {
-      await brain.saveHistory();
-      if (getRecoveryState(brain).saveFailed) {
-        throw new Error("The saved conversation is in use by another program.");
-      }
-    });
-  }
-  const { takeOutArchived, rollBackTo } = known;
-  if (takeOutArchived) steps.set("exchanges", async () => void (await takeOutArchived()));
-  if (learner) {
-    // Found once: a second try must not go on to an earlier message with the same words.
-    let at: string | null = null;
-    const isTheTurn = (turn: JournalTurn, i: number, turns: readonly JournalTurn[]): boolean => {
-      if (since !== undefined) {
-        return Date.parse(turn.at) >= Date.parse(since) && Date.parse(turn.at) <= until;
-      }
-      const isIt = ({ said }: JournalTurn): boolean => sameMessage(said, forget.said);
-      if (at === null && i === turns.findLastIndex(isIt)) at = turn.at;
-      return turn.at === at;
-    };
-    steps.set("journal", () => learner.forgetTurns(isTheTurn));
-  }
-  if (since !== undefined) {
-    // After the journal: a write-up under way has ended by then, and saves nothing more.
-    steps.set("notes", async () => {
-      const dropped = await memory.forgetCreatedSince(since, until);
-      forget.notes += dropped.length;
-      recall?.drop(dropped);
-    });
-  }
-  if (rollBackTo !== null || forget.marks.length > 0) {
-    const isMadeOfIt = (text: string): boolean => forget.marks.includes(markOf(text));
-    steps.set("companionState", async () => {
-      if (rollBackTo !== null && (await companionState?.rollbackLastTurn(rollBackTo))) return;
-      await companionState?.forgetSlots(isMadeOfIt, until);
-    });
-    steps.set("openLoops", async () => {
-      if (rollBackTo !== null && (await openLoops?.rollbackLastTurn(rollBackTo))) return;
-      await openLoops?.words.drop({ holds: isMadeOfIt, holdsTool: () => false, until });
-    });
-  }
-  if (!wordPlaces) return;
-  const erased: Erased =
-    since !== undefined
-      ? { ...EVERYTHING, since: Date.parse(since), until }
-      : { holds: (text) => sameMessage(text, forget.said), holdsTool: () => false, until };
-  // What his other devices said is told apart from this message by its time alone.
-  for (const place of [
-    ...PLACES_OF_A_TURN,
-    ...(since === undefined ? [] : (["otherDevices"] as const)),
-  ]) {
-    steps.set(place, () => wordPlaces.empty(place, erased));
-  }
-}
-
-/** What of it still waits for a busy file, in plain words. */
-function waitingFor(forget: ForgetUnderWay): string[] {
-  return [...new Set([...forget.steps.keys()].map(nameOfStep))];
-}
-
-/** Does what is left of each "forget that last message"; throws while a file is still busy. */
-function finishForgets(brain: BrainTurnRuntime): Promise<void> {
-  const state = getRecoveryState(brain);
-  const round = async (): Promise<void> => {
-    let last: unknown = null;
-    const attempt = async (what: string, work: () => Promise<void>): Promise<boolean> => {
-      try {
-        await work();
-        return true;
-      } catch (error) {
-        console.warn(`[brain] the last message could not be forgotten yet (${what}):`, error);
-        last = error;
-        return false;
-      }
-    };
-    const isRead = await attempt("what was left of it", () => takeUpForgetsLeft(brain));
-    for (const { steps } of state.forgets) {
-      for (const [step, work] of steps) {
-        if (await attempt(nameOfStep(step), work)) steps.delete(step);
-      }
-    }
-    state.forgets = state.forgets.filter(({ steps }) => steps.size > 0);
-    if (isRead) await attempt("a note of what is left", () => keepForgetsLeft(brain));
-    if (last !== null) throw last;
-  };
-  state.forgetting = state.forgetting.catch(() => undefined).then(round);
-  return state.forgetting;
-}
-
-/** Steps that find what came of a message by what they make of its words. */
-const BY_ITS_WORDS: readonly ForgetStep[] = ["companionState", "openLoops"];
-
-/** Notes what is left for the next start, in case she closes before the files are free. */
-function keepForgetsLeft(brain: BrainTurnRuntime): Promise<void> {
-  const { forgets, forgetsLeft } = getRecoveryState(brain);
-  return forgetsLeft.keep(
-    forgets.flatMap(({ since, until, marks, steps }) => {
-      // Known by its words alone, it could be taken for an earlier one with the same words.
-      if (since === undefined) return [];
-      const byWords = marks.length > 0 && BY_ITS_WORDS.some((step) => steps.has(step));
-      return [
-        { since, until, left: [...steps.keys()], ...(byWords ? { marks: [...marks] } : {}) },
-      ];
-    }),
-  );
-}
-
-/** Goes on with what the last run left; throws while it can't be read. */
-function takeUpForgetsLeft(brain: BrainTurnRuntime): Promise<void> {
-  const state = getRecoveryState(brain);
-  state.takingUp ??= addForgetsLeft(brain, state).finally(() => {
-    state.takingUp = null;
-  });
-  return state.takingUp;
-}
-
-async function addForgetsLeft(brain: BrainTurnRuntime, state: HistoryRecoveryState): Promise<void> {
-  const { archive } = brain.deps;
-  for (const { since, until, marks = [], left } of await state.forgetsLeft.takeUp()) {
-    const forget: ForgetUnderWay = {
-      since,
-      until,
-      said: "",
-      marks,
-      steps: new Map(),
-      notes: 0,
-      takenUp: true,
-    };
-    addForgetSteps(brain, forget, {
-      inHistory: true,
-      takeOutArchived: archive ? () => archive.removeBetween(Date.parse(since), until) : null,
-      rollBackTo: null,
-    });
-    for (const step of forget.steps.keys()) if (!left.includes(step)) forget.steps.delete(step);
-    state.forgets.push(forget);
-    // Until something new is said, asking again means this one.
-    if (brain.lastTurnRecord === null) state.lastForget = forget;
-  }
-}
-
-/**
- * At her start: goes on with a "forget that last message" that was not finished when she closed.
- * The conversation it is taken out of is read for that; otherwise nothing is.
- */
-export async function finishBrainForgetsLeft(brain: BrainTurnRuntime): Promise<void> {
-  const state = getRecoveryState(brain);
-  try {
-    await takeUpForgetsLeft(brain);
-  } catch {
-    state.saveRetry.schedule();
-  }
-  if (state.forgets.length > 0) await brain.loadSavedConversationOnce();
+/** At her start: goes on with a "forget that last message" that was not finished when she closed. */
+export function finishBrainForgetsLeft(brain: BrainTurnRuntime): Promise<void> {
+  return finishForgetsLeft(brain, getRecoveryState(brain));
 }
 
 /** Excision-backed context taint reset (`T-1`). */
@@ -817,7 +293,9 @@ export async function resetBrainNewConversation(
     recState.lastForget = null;
   }
   await saveBrainHistory(brain, { replaceAfterTransient: true });
-  if (options.forgetSaved) await finishForgets(brain).catch(() => recState.saveRetry.schedule());
+  if (options.forgetSaved) {
+    await finishForgets(brain, recState).catch(() => recState.saveRetry.schedule());
+  }
   if (options.forgetSaved && recState.forgetSaved) {
     recState.saveRetry.schedule();
     throw new Error("The saved conversation is in use by another program.");
@@ -901,7 +379,7 @@ interface PendingConversationErasure {
   readonly erasedTexts: string[];
 }
 
-interface HistoryRecoveryState {
+interface HistoryRecoveryState extends ForgetState {
   recoveredGeneration: number;
   replaceAfterTransientGeneration: number | null;
   /** The saved conversation being taken into hers (`joinSavedConversation`). */
@@ -912,20 +390,6 @@ interface HistoryRecoveryState {
   pendingErasures: PendingConversationErasure[];
   /** He asked for the conversation to be forgotten: the next save writes over whatever is there. */
   forgetSaved: boolean;
-  /** The latest save did not reach the disk, which still has what was there before. */
-  saveFailed: boolean;
-  /** Each "forget that last message" with a step left. */
-  forgets: ForgetUnderWay[];
-  /** The last one, while he was told that it is not finished: asking again takes no other. */
-  lastForget: ForgetUnderWay | null;
-  /** Those, kept for the next start. */
-  readonly forgetsLeft: ForgetsLeft;
-  /** Those being read. */
-  takingUp: Promise<void> | null;
-  /** One round of finishing them after the other. */
-  forgetting: Promise<void>;
-  /** Finishes an erase, or a forget, that a busy file held up. */
-  saveRetry: RetryWhenFree;
 }
 
 const recoveryStates = new WeakMap<BrainTurnRuntime, HistoryRecoveryState>();
@@ -949,7 +413,7 @@ function getRecoveryState(brain: BrainTurnRuntime): HistoryRecoveryState {
       forgetting: Promise.resolve(),
       saveRetry: new RetryWhenFree(async () => {
         if (brain.disposed) return;
-        await finishForgets(brain);
+        await finishForgets(brain, getRecoveryState(brain));
         if (stillToFinish(brain)) await saveBrainHistory(brain);
         if (stillToFinish(brain)) throw new Error("The saved conversation is still in use.");
       }),
@@ -974,7 +438,7 @@ export function getBrainHistoryMutationVersion(brain: BrainTurnRuntime): number 
 export async function finishBrainSaves(brain: BrainTurnRuntime): Promise<void> {
   await brain.saveChain.catch(() => undefined);
   getRecoveryState(brain).saveRetry.stop();
-  await finishForgets(brain).catch(() => undefined);
+  await finishForgets(brain, getRecoveryState(brain)).catch(() => undefined);
   if (stillToFinish(brain)) await saveBrainHistory(brain);
 }
 
@@ -1039,26 +503,6 @@ function parseDiskHistoryText(text: string, historyDoc: SealedDocument): ParsedH
   historyDoc.keepAsideOnNextWrite();
   console.warn("[brain] the saved conversation is not in a usable form; starting fresh.");
   return { items: [], localOnly: false, lanOwnerHandoffBlocked: false, turnTaints: [] };
-}
-
-/** Where each exchange of `history` came from; one with no record of its own has the session's marks. */
-export function exchangeTaintsOf(
-  brain: BrainTurnRuntime,
-  history: readonly ChatHistoryItem[],
-): TurnTaintProvenance[] {
-  const totalExchanges = splitHistoryExchanges(history).exchanges.length;
-  return brain.exchangeTaints.length === totalExchanges
-    ? brain.exchangeTaints
-    : Array.from({ length: totalExchanges }, (_, idx) => {
-        const existing = brain.exchangeTaints[idx];
-        if (existing) return existing;
-        return {
-          outsideText: brain.readOutsideText,
-          externalOutsideText: brain.externalOutsideText,
-          visualTaint: brain.visualTaint !== null,
-          ...(brain.visualTaint?.source ? { visualTaintSource: brain.visualTaint.source } : {}),
-        };
-      });
 }
 
 function applyRecoveredDiskHistory(
@@ -1235,7 +679,7 @@ function joinSavedConversation(
   if (state.joining?.generation === generation) return state.joining.done;
   const join = async (): Promise<boolean> => {
     try {
-      await takeUpForgetsLeft(brain);
+      await takeUpForgetsLeft(brain, state);
     } catch (error) {
       console.warn("[brain] what was left to forget can't be read yet:", error);
       state.saveRetry.schedule();
@@ -1276,7 +720,7 @@ export function loadBrainSavedConversationOnce(brain: BrainTurnRuntime): Promise
     // Later turns, saves and erases try again.
     if (!(await joinSavedConversation(brain))) brain.savedConversationLoad = null;
     if (state.forgets.length === 0) return;
-    await finishForgets(brain).catch(() => state.saveRetry.schedule());
+    await finishForgets(brain, state).catch(() => state.saveRetry.schedule());
   });
   brain.savedConversationLoad = loadWork;
   return loadWork;

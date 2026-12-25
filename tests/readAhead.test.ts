@@ -2,8 +2,11 @@
  * Reading a conversation ahead. When it was made smaller between two replies it is written anew
  * from the start, and the server has to read it again: while he is idle, not when he writes.
  */
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { ChatHistoryItem } from "node-llama-cpp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeRoomInHistoryHelper } from "../src/core/brain/brainPromptAssembly.ts";
 import type {
   ManagedLlamaServerBackend,
@@ -11,6 +14,8 @@ import type {
 } from "../src/core/llamaServerBackend.ts";
 import type { McpHub } from "../src/core/mcpClient.ts";
 import type { ChatSessionLike } from "../src/core/openaiBackend.ts";
+import { WorkflowRecorder } from "../src/core/workflowRecorder.ts";
+import { WorkflowRunner } from "../src/core/workflowRunner.ts";
 import { brainOnServer, withMoreTools, type BrainOnServer } from "./helpers/brainOnServer.ts";
 import { serveManaged, type SentChat, type ServerStandIn } from "./helpers/managedServerStandIn.ts";
 
@@ -312,6 +317,98 @@ describe("reading the start of a message that is about to come", () => {
     expect(sent[1]?.messages.at(-2)?.content).toContain("It is much like the other.");
     await say("How was your day?");
     expect(sent[1] && start(sent[1])).toEqual(sent[2] && start(sent[2]));
+  });
+});
+
+describe("reading ahead when his next message will be offered other tools", () => {
+  const named = (body: SentChat | undefined): string[] =>
+    body?.tools?.map((tool) => tool.function.name) ?? [];
+  const lookedInAFile = {
+    tool: "read_file",
+    args: { path: "/home/captain/notes.txt" },
+    ok: true,
+    asked: false,
+    before: { outsideText: false, visual: false, audio: false, contextPulse: false, mcp: false },
+    after: { outsideText: false, visual: false, audio: false, contextPulse: false, mcp: false },
+  };
+  /** Says hello and one thing more, during which `meanwhile` happens; then she rests. */
+  async function talkedThenRested(
+    options: Parameters<typeof onServer>[0],
+    meanwhile: (brain: BrainOnServer["brain"]) => void,
+  ): Promise<BrainOnServer> {
+    let replies = 0;
+    const dataDir = await mkdtemp(join(tmpdir(), "astra-read-ahead-"));
+    cleanups.push(() => rm(dataDir, { recursive: true, force: true }));
+    const recorder = new WorkflowRecorder({ dataDir });
+    const runner = new WorkflowRunner({ dataDir, workspaceDir: dataDir, home: dataDir });
+    const here: BrainOnServer = await onServer({
+      ...options,
+      deps: { workflowRecorder: () => recorder, workflowRunner: () => runner },
+      idleWork: true,
+      server: {
+        answer: () => {
+          if ((replies += 1) === 2) meanwhile(here.brain);
+          return {};
+        },
+      },
+    });
+    await here.say("hello");
+    await here.say("have a look at my notes");
+    expect(here.sent.filter((body) => body.max_tokens > 1)).toHaveLength(2);
+    return here;
+  }
+  const readAheadOf = ({ sent }: BrainOnServer): Promise<SentChat> =>
+    vi.waitFor(() => {
+      const last = sent.at(-1);
+      if (last?.max_tokens !== 1) throw new Error("nothing was read ahead");
+      return last;
+    });
+
+  it.each<[string, Parameters<typeof onServer>[0], (brain: BrainOnServer["brain"]) => void]>([
+    [
+      "after her second look at something on his machine",
+      {},
+      (brain) => {
+        brain.savedTasks.record(lookedInAFile);
+        brain.savedTasks.record(lookedInAFile);
+      },
+    ],
+    [
+      "after her offer to save what she did",
+      {},
+      (brain) => {
+        brain.saveOfferPending = true;
+      },
+    ],
+    [
+      "with a model that thinks in the other slot",
+      { modelId: "Qwen4-35B-A3B-IQ4_XS" },
+      (brain) => {
+        brain.savedTasks.record(lookedInAFile);
+        brain.savedTasks.record(lookedInAFile);
+      },
+    ],
+  ])("reads it with them: %s", async (_, options, meanwhile) => {
+    const here = await talkedThenRested(options, meanwhile);
+    const ahead = await readAheadOf(here);
+    expect(named(here.sent[1])).not.toContain("save_task");
+    expect(named(ahead)).toContain("save_task");
+    const chosen = () => [here.brain.pickedOut, here.brain.offeredNow, here.brain.saveOfferPending];
+    const before = structuredClone(chosen());
+    await here.backend.prewarmSlot0Prefix();
+    expect(chosen()).toEqual(before);
+    await here.say("thank you");
+    const next = here.sent.at(-1);
+    expect(next?.messages.at(-1)?.content).toContain("thank you");
+    expect(next && start(next)).toEqual(start(ahead));
+  });
+
+  it("reads nothing when they stay the same", async () => {
+    const here = await talkedThenRested({}, () => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(here.sent).toHaveLength(2);
+    await here.say("thank you");
+    expect(here.sent[2]?.tools).toEqual(here.sent[1]?.tools);
   });
 });
 

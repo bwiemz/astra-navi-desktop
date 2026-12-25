@@ -287,6 +287,8 @@ export interface SnapshotCapturedEvent {
 
 export interface SnapshotUndoResult {
   ok: boolean;
+  /** How many places are as before again, also when others are not. */
+  restoredCount?: number;
   message?: string;
   restored?: readonly string[];
 }
@@ -377,7 +379,7 @@ export function createLiveUndoChipsController(
         entry.busy = false;
         entry.button.disabled = false;
         entry.button.dataset["state"] = "error";
-        entry.button.textContent = "Undo failed";
+        entry.button.textContent = result.restoredCount ? "Partly undone" : "Undo failed";
         entry.button.title = result.message?.trim() || "It could not be put back.";
       }
       return result;

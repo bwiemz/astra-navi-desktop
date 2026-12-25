@@ -1,9 +1,13 @@
 import { createHash } from "node:crypto";
-import { TOOL_REPORTED_FAILURE_PATTERN } from "../toolFailureWords.ts";
+import { NOTHING_TO_ACT_ON_RE, TOOL_REPORTED_FAILURE_PATTERN } from "../toolFailureWords.ts";
 import type { TracedCall } from "../trace.ts";
-import { stateMeantBy } from "./deviceStates.ts";
+import { tellsWhatItDoes, wordsOfCall } from "./callWords.ts";
+import { PLAYERS, statesMeantBy } from "./deviceStates.ts";
 import { kindsNamedIn } from "./effectNames.ts";
-import { fromTheProgram, onlyLooks } from "./lookOnlyCommands.ts";
+import { onlyLooks } from "./lookOnlyCommands.ts";
+import { eventsToldIn } from "./reports.ts";
+import { simpleCommands } from "./shellParts.ts";
+import { statesShownBy } from "./stateClaims.ts";
 import {
   addPathTargets,
   addRecipientTokens,
@@ -145,8 +149,10 @@ const GIT_PUSH_CMD_RE = /\bgit\s+(?:-[^\n|;&]*\s+)?push\b/i;
 const GIT_BRANCH_SWITCH_CMD_RE =
   /\bgit\s+(?:-[a-zA-Z-]+\s+)*(?:switch|checkout)(?:\s+(?:-[cCbB]|--create|--detach|--orphan))?\s+([A-Za-z0-9._/-]+)/i;
 
-const MEDIA_CONTROL_CMD_RE =
-  /\b(?:playerctl\s+(?:play-pause|play|pause|stop|next|previous)|mpc\s+(?:play|pause|toggle|stop|next|prev)|osascript\b[^\n]*(?:Music|Spotify|iTunes)[^\n]*(?:playpause|play|pause|stop|next\s+track|previous\s+track))\b/i;
+const MEDIA_CONTROL_CMD_RE = new RegExp(
+  String.raw`\b(?:playerctl\s+(?:-\S+\s+)*(?:play-pause|play|pause|stop|next|previous)|mpc\s+(?:play|pause|toggle|stop|next|prev)|(?:pkill|killall)\s+(?:-\S+\s+)*(?:${PLAYERS})|mpris\.MediaPlayer2\.Player\.(?:Next|Previous|Play|Pause|PlayPause|Stop)|osascript\b[^\n]*(?:Music|Spotify|iTunes)[^\n]*(?:playpause|play|pause|stop|next\s+track|previous\s+track))\b`,
+  "i",
+);
 
 const AUDIO_VOLUME_CMD_RE =
   /\b(?:pactl\s+set-sink-(?:volume|mute)|wpctl\s+set-(?:volume|mute)|amixer\b[^\n]*\b(?:set|sset|toggle|mute|unmute)\b|pamixer\b[^\n]*(?:--set-volume|--increase|--decrease|-t|--toggle-mute|-m|--mute|-u|--unmute)|osascript\b[^\n]*set\s+volume)\b/i;
@@ -192,8 +198,6 @@ const REMINDER_CANCEL_ACTIONS = new Set([
 ]);
 
 const CALENDAR_REMOVE_TOOL_NAME_RE = /(?:^|[_.:-])(?:delete|remove|cancel)(?:$|[_.:-])/i;
-
-const CALENDAR_ADD_TOOL_NAME_RE = /(?:^|[_.:-])(?:add|create|insert|new|book|schedule)(?:$|[_.:-])/i;
 
 /** `mcp:<server>.<tool>`, `plugin:…`: a plugin's name carries where it comes from, her own does not. */
 const PLUGIN_TOOL_NAME_RE = /[.:/]|__/;
@@ -275,7 +279,7 @@ const FORM_SUBMIT_CMD_RE =
   /\b(?:gh\s+(?:pr\s+(?:create|merge|close|approve)|issue\s+(?:create|close)))\b/i;
 
 const BACKUP_SYNC_CMD_RE =
-  /\b(?:rsync|scp|rclone|tar\s+[^\n]*-[a-zA-Z]*c|pg_dump|mysqldump|aws\s+s3\s+(?:cp|sync)|gsutil\s+(?:cp|rsync)|wget|curl)\b/i;
+  /\b(?:rsync|scp|rclone|tar\s+[^\n]*-[a-zA-Z]*c|pg_dump|mysqldump|aws\s+s3\s+(?:cp|sync)|gsutil\s+(?:cp|rsync))\b/i;
 
 const ACCESS_CHANGE_CMD_RE =
   /\b(?:chmod|chown|setfacl|usermod|passwd|gh\s+auth|ssh-keygen|revoke)\b/i;
@@ -321,10 +325,6 @@ const DRAFT_TOOL_NAME_RE =
 
 const FILE_WRITE_TOOL_NAME_RE =
   /(?:^|[.:])(?:write_file|edit_file|save_file|create_file|patch_file|update_file|append_file|write|edit|save|create|patch)(?:_?file)?$/i;
-
-/** `mcp:files.move`, `mcp:drive.copy_file`: a plugin for files whose name says how it changes them. */
-const FILE_PLUGIN_CHANGE_RE =
-  /(?:^|[_.:/-])(?:files?|filesystem|fs)[_.:/-](?:\w+[_-])?(?:move|rename|copy|duplicate|append|mkdir)|[_.:/-](?:move|rename|copy|duplicate)_?files?$/i;
 
 const FILE_DELETE_TOOL_NAME_RE =
   /(?:^|[.:])(?:delete_file|remove_file|unlink_file|rm_file|tidy_storage|batch_organize)$/i;
@@ -523,43 +523,21 @@ function commandKinds(cmd: string): Set<ReceiptActionKind> {
   return kinds;
 }
 
-/** Where one simple command ends and the next begins, outside quotes. */
-const COMMAND_PARTS_RE = /(?:"(?:\\.|[^"\\])*"|'[^']*'|\\.|&>>?|>&|<&|[^;|&\n"'\\]|["'\\])+/g;
-
-/** Where the output goes. It says nothing about what the command itself does. */
-const REDIRECTION_RE = /(?:\d|&)?>>?\s*(?:&\d|[^\s;|&<>]+)|<\s*[^\s;|&<>]+/g;
-
 /** A request that carries something: what it does is up to whoever answers it. */
 const CURL_SENDS_RE =
   /\bcurl\b[^\n]*\s(?:-X\s*(?!GET\b|HEAD\b)\w|--request[\s=](?!GET\b|HEAD\b)|-[a-zA-Z]*[dFT]\b|--(?:data|form|json|upload)\b)/;
 
-/** `bash -c "…"`, `powershell -Command "…"`: the script inside is what runs. */
-const SCRIPT_INSIDE_RE =
-  /^(?:(?:ba|z|da|fi)?sh\s+-\w*c|(?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+(?:\w+\s+)?)*?-c(?:ommand)?|cmd(?:\.exe)?\s+\/c)\s+(["']?)([\s\S]+)\1$/i;
-
-/** `$(…)` and backticks run a command of their own. */
-const COMMAND_INSIDE_RE = /\$\(([^()]+)\)|`([^`]+)`/g;
-
-/**
- * The effects of a shell command, with `unknown` as soon as one part of it neither only looks
- * nor names something above: `./sync-notes.sh` may have done anything.
- */
-function commandEffects(cmd: string, windows?: boolean): Set<ReceiptActionKind> {
-  const kinds = commandKinds(cmd);
-  if (CURL_SENDS_RE.test(cmd) || hasUnreadPart(cmd, windows)) kinds.add("unknown");
-  return kinds;
+/** The commands in a chain that do more than look. */
+function changingCommands(cmd: string, windows?: boolean): string[] {
+  return simpleCommands(cmd).filter((one) => commandKinds(one).size > 0 || !onlyLooks(one, windows));
 }
 
-function hasUnreadPart(cmd: string, windows?: boolean): boolean {
-  const inside = [...cmd.matchAll(COMMAND_INSIDE_RE)].map((found) => found[1] ?? found[2] ?? "");
-  const parts = cmd.replace(COMMAND_INSIDE_RE, "x").match(COMMAND_PARTS_RE) ?? [];
-  return [...parts, ...inside].some((part) => {
-    const alone = fromTheProgram(part.replace(REDIRECTION_RE, " "));
-    if (alone === "" || /^\w+=\S*$/.test(alone)) return false;
-    const script = SCRIPT_INSIDE_RE.exec(alone)?.[2];
-    if (script !== undefined) return hasUnreadPart(script, windows);
-    return commandKinds(alone).size === 0 && !onlyLooks(alone, windows);
-  });
+/**
+ * True when a part of a command changes something that neither the kinds above nor the words of
+ * `deedWords.ts` name: `./sync-notes.sh` may have done anything.
+ */
+function hasUnreadPart(changing: readonly string[]): boolean {
+  return changing.some((one) => CURL_SENDS_RE.test(one) || (commandKinds(one).size === 0 && !tellsWhatItDoes(one)));
 }
 
 /** Keys that only move about. An arrow is none of them: it also turns a volume up or skips ahead. */
@@ -577,7 +555,7 @@ function kindsNamedByCall(
 ): ReceiptActionKind[] {
   if (tool === "run_command" || tool === "remote") {
     // What a script printed may mention anything; only for a test run is it the thing itself.
-    const kinds = kindsNamedIn(text(input, "command") || rawInput);
+    const kinds = kindsNamedIn(readable(text(input, "command") || rawInput));
     return TELLS_OF_TESTS_RE.test(result) && !kinds.includes("test_run") ? [...kinds, "test_run"] : kinds;
   }
   if (tool === "operate") {
@@ -656,11 +634,12 @@ export function classifyReceiptEvidence(
       kinds.add("file_write");
       kinds.add("command");
     } else if (lowerTool === "remote" && (actionArg === "send_file" || actionArg === "fetch_file")) {
-      kinds.add("file_write");
-      kinds.add("backup_sync");
+      kinds.add("command");
+      kinds.add("other");
     } else {
-      const cmd =
-        typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : rawInput;
+      const cmd = readable(
+        typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : rawInput,
+      );
       kinds.add("command");
       if (cmd.trim()) {
         targets.add(normalizeTargetToken(cmd).slice(0, 200));
@@ -676,8 +655,11 @@ export function classifyReceiptEvidence(
       }
       const switchedBranch = extractGitBranchSwitchTarget(cmd);
       if (switchedBranch) targets.add(switchedBranch);
+      for (const kind of commandKinds(cmd)) kinds.add(kind);
       // Another machine is reached over SSH, whatever system this one runs.
-      for (const kind of commandEffects(cmd, lowerTool === "remote" ? false : undefined)) kinds.add(kind);
+      const changing = changingCommands(cmd, lowerTool === "remote" ? false : undefined);
+      if (hasUnreadPart(changing)) kinds.add("unknown");
+      else if (changing.length > 0 && kinds.size === 1) kinds.add("other");
     }
   } else if (FILE_READ_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("file_read");
@@ -718,8 +700,7 @@ export function classifyReceiptEvidence(
     kinds.add("read_only");
   } else if (lowerTool === "missions") {
     kinds.add("other");
-    if (names(parsedInput, "note")) kinds.add("note_save");
-  } else if (FILE_WRITE_TOOL_NAME_RE.test(lowerTool) || FILE_PLUGIN_CHANGE_RE.test(lowerTool)) {
+  } else if (FILE_WRITE_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("file_write");
   } else if (FILE_DELETE_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("file_delete");
@@ -730,8 +711,6 @@ export function classifyReceiptEvidence(
     lowerTool === "set_reminder" ||
     lowerTool === "reminders" ||
     lowerTool === "agenda" ||
-    lowerTool === "keep_watch" ||
-    lowerTool === "watch_build" ||
     CALENDAR_TOOL_NAME_RE.test(lowerTool)
   ) {
     // `reminder_cancel` is anything taken off her reminders or a calendar, so that taking a thing
@@ -742,18 +721,14 @@ export function classifyReceiptEvidence(
       CALENDAR_REMOVE_TOOL_NAME_RE.test(lowerTool)
     ) {
       kinds.add("reminder_cancel");
+    } else if (names(parsedInput, "move")) {
+      // The reminder was there before.
+      kinds.add("other");
     } else {
       kinds.add("reminder_create");
-      // It reminds her to tell of something, and is no reminder in the list.
-      if (lowerTool === "keep_watch" || lowerTool === "watch_build") kinds.add("other");
-      if (lowerTool === "agenda" || lowerTool === "reminders") kinds.add("calendar_write");
-      if (CALENDAR_TOOL_NAME_RE.test(lowerTool)) {
-        kinds.add("calendar_write");
-        // `calendar.update_event` may as well have cancelled it.
-        if (!CALENDAR_ADD_TOOL_NAME_RE.test(`${lowerTool}.${actionArg}`)) kinds.add("unknown");
-      }
+      if (lowerTool === "agenda" || CALENDAR_TOOL_NAME_RE.test(lowerTool)) kinds.add("calendar_write");
     }
-  } else if (lowerTool === "remember" || lowerTool === "deck_log" || lowerTool === "save_task") {
+  } else if (lowerTool === "remember" || lowerTool === "deck_log") {
     kinds.add("note_save");
   } else if (lowerTool === "forget") {
     kinds.add("note_delete");
@@ -772,8 +747,6 @@ export function classifyReceiptEvidence(
     kinds.add("git_commit");
   } else if (GIT_PUSH_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("git_push");
-    // GitHub's `push_files` writes the files and commits them in the same call.
-    if (/push_files$/.test(lowerTool)) kinds.add("git_commit").add("file_write");
   } else if (PACKAGE_INSTALL_TOOL_NAME_RE.test(lowerTool)) {
     kinds.add("package_install");
   } else if (PACKAGE_UNINSTALL_TOOL_NAME_RE.test(lowerTool)) {
@@ -793,7 +766,6 @@ export function classifyReceiptEvidence(
       recipients.add("phone");
       addRecipientTokens(recipients, parsedInput?.["phone"]);
       addRecipientTokens(recipients, PHONE_IN_ANSWER_RE.exec(result)?.slice(1).find(Boolean));
-      if (actionArg === "send_file") kinds.add("backup_sync");
     }
     extractReceiptRecipientsFromResult(result, recipients);
   } else if (/(?:test|spec)/i.test(lowerTool)) {
@@ -827,10 +799,49 @@ export function classifyReceiptEvidence(
     ...(counts ? { counts } : {}),
     isSendTool,
     namedKinds:
-      kinds.has("unknown") || lowerTool === "run_command" || lowerTool === "remote"
+      kinds.has("unknown") || kinds.has("other") || lowerTool === "run_command" || lowerTool === "remote"
         ? kindsNamedByCall(lowerTool, parsedInput, rawInput, result)
         : [],
   };
+}
+
+/** A program that looked and answers "no" or "stopped" ends with one of these codes. */
+const ANSWERED_WITH_A_CODE_RE = /^Exit code (\d+) \(failed\)[^\n]*\n\s*(?=\S)/;
+const FOUND_NOTHING_RE = /^(?:\(no output\)\s*$|(?:there (?:is|are) )?(?:no|none|nothing)\b)/i;
+
+/**
+ * What a call that only looked has shown, undefined for one that changes things or got no answer.
+ * `systemctl status` ends with 3 when the service is stopped, and that is its answer. 126 and up
+ * mean that the program never ran, or was ended.
+ */
+function whatALookShowed(
+  call: TracedCall,
+  kinds: readonly ReceiptActionKind[],
+  verified: boolean,
+  action: string,
+  command: string | undefined,
+): VerifiedToolReceipt["looked"] {
+  if (call.outcome === "declined" || call.outcome === "refused") return undefined;
+  const onlyLooked = kinds.every((kind) => kind === "read_only" || kind === "file_read" || kind === "command");
+  // A test run changes nothing either, and its answer says how it went.
+  if (!onlyLooked && !kinds.every((kind) => kind === "command" || kind === "test_run")) return undefined;
+  const code = ANSWERED_WITH_A_CODE_RE.exec(call.result);
+  if (!verified && !(code && Number(code[1]) < 126)) return undefined;
+  const answer = call.result.replace(/^Exit code \d+ \([a-z]+\)[^\n]*\n?/, "").trim();
+  const states = statesShownBy(call.tool.toLowerCase(), action, command, answer);
+  return {
+    found: answer !== "" && !FOUND_NOTHING_RE.test(answer),
+    ...eventsToldIn(answer, call.tool),
+    ...(states.length > 0 ? { states } : {}),
+  };
+}
+
+/**
+ * A command without what misleads the patterns: rows of spaces, which only slow them down, and the
+ * "send" in `dbus-send`, which talks to a program on this computer and to nobody.
+ */
+function readable(cmd: string): string {
+  return cmd.replace(/[^\S\n]{2,}/g, " ").replace(/\bdbus-send\b/g, "dbus");
 }
 
 /** Synthesizes cryptographically hashed `VerifiedToolReceipt`s from executed `TracedCall`s. */
@@ -900,11 +911,35 @@ export function buildToolReceiptsFromCalls(
     }
 
     const isCommand = call.tool === "run_command" || call.tool === "remote";
-    const meantState = stateMeantBy(
+    const meantStates = statesMeantBy(
       call.tool,
       parsedInput,
-      isCommand ? text(parsedInput, "command") || call.input : undefined,
+      isCommand ? readable(text(parsedInput, "command") || call.input) : undefined,
     );
+    const command = isCommand && typeof parsedInput?.["command"] === "string" ? readable(parsedInput["command"]) : undefined;
+    const changing = command === undefined ? undefined : changingCommands(command, call.tool === "remote" ? false : undefined);
+    const changed = postConditionStatus === "verified" &&
+      (changing === undefined ? !evidence.actionKinds.includes("read_only") : changing.length > 0 || meantStates.length > 0);
+    const words = changed
+      ? wordsOfCall({
+          tool: call.tool,
+          fields: parsedInput,
+          commands: changing,
+          states: meantStates,
+          recipients: evidence.recipients,
+          answer: call.result,
+          unread: evidence.actionKinds.includes("unknown"),
+        })
+      : undefined;
+    const looked = whatALookShowed(
+      call,
+      evidence.actionKinds,
+      postConditionStatus === "verified",
+      text(parsedInput, "action"),
+      command,
+    );
+    const nothingThere = call.outcome !== "declined" && call.outcome !== "refused" &&
+      postConditionStatus === "failed" && NOTHING_TO_ACT_ON_RE.test(call.result.slice(0, 400));
 
     return finalizeReceipt({
       receiptId: `rcpt_${idx + 1}_${argsHashSha256.slice(0, 8)}`,
@@ -922,7 +957,10 @@ export function buildToolReceiptsFromCalls(
       ...(evidence.recipients.length > 0 ? { recipients: evidence.recipients } : {}),
       ...(evidence.counts ? { counts: evidence.counts } : {}),
       ...(evidence.namedKinds.length > 0 ? { namedKinds: evidence.namedKinds } : {}),
-      ...(meantState ? { meantState } : {}),
+      ...(words ? { words } : {}),
+      ...(meantStates.length > 0 ? { meantStates } : {}),
+      ...(looked ? { looked } : {}),
+      ...(nothingThere ? { nothingThere } : {}),
       ...(isDryRun ? { dryRun: true } : {}),
     });
   });

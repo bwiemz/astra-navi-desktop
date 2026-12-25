@@ -1,6 +1,7 @@
 import { existsSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
+import type { Config } from "./config.ts";
 import { aboutSize } from "./helperModels.ts";
 import type { LlamaServerCapabilities, UnusedDraft } from "./llamaServerBackend/types.ts";
 import {
@@ -62,8 +63,8 @@ export interface FasterRepliesFacts {
   readonly totalVramBytes: number | null;
   /** The launcher runs a helper from the folder the brains are in (`draftMayRunFrom`). */
   readonly folderAllowed: boolean;
-  /** The server on this computer knows this kind of helper. */
-  readonly serverKnowsDraft: boolean;
+  /** The server on this computer knows this kind of helper; null while it has not said. */
+  readonly serverKnowsDraft: boolean | null;
   /** What the settings file says: left to her, switched off, or set by hand. */
   readonly choice: "auto" | "off" | "own";
   /** The server as it runs now; null while it does not. */
@@ -139,12 +140,13 @@ function brainModels(): { readonly fileName: string; readonly vramGb: number }[]
   ];
 }
 
-/** Whether the server's `--help` lists this kind of helper. */
+/** Whether the server's `--help` lists this kind of helper; null when it gave no answer. */
 export function serverKnowsDraft(
   draft: Pick<PinnedSpeculativeDraftAsset, "specType">,
   caps: LlamaServerCapabilities | null,
-): boolean {
-  if (!caps?.probed || !caps.supportsSpecType || caps.supportsSpecDraftModel === false) return false;
+): boolean | null {
+  if (caps?.probed === false) return null;
+  if (!caps?.supportsSpecType || caps.supportsSpecDraftModel === false) return false;
   switch (draft.specType) {
     case "draft-dflash":
       return caps.supportsDflash === true;
@@ -163,6 +165,22 @@ export interface DraftUses {
   readonly brains: readonly string[];
   /** The helper named in the settings file. */
   readonly draftPath: string;
+}
+
+/** What his settings still use. `chosenBrain` is the file of the brain they name, if any. */
+export function draftUses(
+  cfg: Pick<Config, "inference" | "customBrain">,
+  chosenBrain: string | null,
+): DraftUses {
+  const managed = cfg.inference.managedLlamaServer;
+  return {
+    brains: [
+      chosenBrain ?? "",
+      managed?.modelPath ?? "",
+      ...cfg.customBrain.models.map((model) => model.localPath ?? ""),
+    ],
+    draftPath: managed?.draftModelPath?.trim() ?? "",
+  };
 }
 
 /**
@@ -257,6 +275,11 @@ export function describeFasterReplies(facts: FasterRepliesFacts): FasterRepliesS
           detail: "On: this brain writes ahead by itself, so there is nothing to download.",
         }
       : off("Off: there is no helper model for this brain.");
+  }
+  if (facts.serverKnowsDraft === null) {
+    return off(
+      "Off for now: the llama-server program did not answer when it was asked whether it can do this. Look here again in a minute, and it is asked once more.",
+    );
   }
   if (!facts.serverKnowsDraft) {
     return off("Off: the llama-server program on this computer is too old for this.");

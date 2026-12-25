@@ -776,6 +776,7 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
             };
             getLastPeripheralCue(): { cue: string } | null;
             debugSnapshot(): { info: Record<string, unknown> };
+            engine: { onContextRestoredObservable: { notifyObservers(engine: unknown): void } };
             dispose(): void;
           }>;
         };
@@ -934,6 +935,13 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
         stage.setActiveWindowDirection(null);
         for (let i = 0; i < 180; i += 1) stage.debugSnapshot();
         settleToZeroHz(60_000);
+        expect(stage.getRenderLoopStatus().rafScheduled).toBe(false);
+        expect(stage.getRenderLoopStatus().paceTimerActive).toBe(false);
+
+        // A graphics reset leaves an empty canvas: she draws again though nobody does anything.
+        stage.engine.onContextRestoredObservable.notifyObservers(stage.engine);
+        expect(stage.getRenderLoopStatus().rafScheduled).toBe(true);
+        settleToZeroHz(80_000);
         expect(stage.getRenderLoopStatus().rafScheduled).toBe(false);
         expect(stage.getRenderLoopStatus().paceTimerActive).toBe(false);
 
@@ -1576,6 +1584,16 @@ describe("Area C Runtime Integration — Live Streaming Voice Cascade, Omni Ear,
       controller.onBrainEvent({ type: "status", state: "idle" });
       await vi.waitFor(() => expect(spokenTexts.join(" ")).toContain("notes.md"));
       expect(controller.getUtteranceBusTelemetry().emissions).toBeGreaterThan(emissionsBeforeVerified);
+
+      // 3b. Her second go at the same request may still speak of what ran in the first.
+      const beforeSecondGo = spokenTexts.length;
+      controller.onBrainEvent({ type: "status", state: "thinking", spoken: true, initiated: false });
+      controller.onBrainEvent({ type: "tool-receipts", receipts: [], earlier: receipts });
+      controller.onBrainEvent({ type: "text", delta: "I saved notes.md, as you asked." });
+      controller.onBrainEvent({ type: "status", state: "idle" });
+      await vi.waitFor(() =>
+        expect(spokenTexts.slice(beforeSecondGo).join(" ")).toContain("I saved notes.md, as you asked."),
+      );
 
       // 4. Barge-in during active speech triggers bus.triggerBargeIn, scrubs PCM ring, and increments telemetry!
       const bargeInsBefore = controller.getUtteranceBusTelemetry().bargeIns;

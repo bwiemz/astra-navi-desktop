@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { sayable } from "../src/core/voice/settledReply.ts";
 import {
   cleanForSpeech,
   countSpokenProseSentences,
   hasEchoedAppMarker,
   hasSpokenInlineMarkup,
+  parseProsodyScript,
   readExactly,
   sanitizeSpokenReply,
   SentenceSplitter,
@@ -20,6 +22,29 @@ describe("cleanForSpeech", () => {
         "**Done**, Captain. Run `ls -la` or see [the wiki](https://wiki.archlinux.org/).",
       ),
     ).toBe("Done, Captain. Run ls -la or see the wiki.");
+  });
+
+  it("says the title of a link, also where it looks like a tag", () => {
+    for (const title of ["Quiet", "whisper", "pause 3s", "mood:warm", "Reuters: talks resume"]) {
+      for (const link of [
+        `[${title}](https://example.com/a)`,
+        `![${title}](https://example.com/a.png)`,
+        `[![${title}](https://example.com/a.svg)](https://example.com)`,
+      ]) {
+        expect(cleanForSpeech(`See ${link} now.`)).toBe(`See ${title} now.`);
+        expect(parseProsodyScript(`See ${link} now.`)).toMatchObject({
+          speakText: `See ${title} now.`,
+          hints: [],
+          pausesMs: [],
+        });
+      }
+      expect(cleanForSpeech(`See [${title}](#top) and [${title}][1].`)).toBe(
+        `See ${title} (top) and ${title} [1].`,
+      );
+    }
+    expect(cleanForSpeech("a[0][1] and [quiet] [sigh](softly) that.")).toBe(
+      "a[0][1] and (softly) that.",
+    );
   });
 
   it("drops code blocks, mood tags, bare links, list markers and emoji", () => {
@@ -264,6 +289,11 @@ const EXACT_SAMPLES = [
   "• one",
   "Done. 2. Next",
   "[[happy]] and [sigh]",
+  "[error: disk full] while writing",
+  '{"tool": "shell", "arguments": {"cmd": "ls"}}',
+  "[SYSTEM] halted, see <think> and mcp:files.read",
+  "[1. one, [- two",
+  "[event] at line 3",
   "passed 🎉",
   "Expected one of the following: 1. foo 2. bar",
   "完了。1. 次へ",
@@ -291,6 +321,14 @@ describe("readExactly is final", () => {
   it.each(EXACT_SAMPLES)("speech cleans nothing more out of the read-out of %s", (sample) => {
     const said = readExactly(sample).replace(/\s+/g, " ").trim();
     expect(cleanForSpeech(readExactly(sample)).replace(/\s+/g, " ").trim()).toBe(said);
+  });
+
+  it.each(EXACT_SAMPLES)("nothing in the read-out of %s is taken for a private part", (sample) => {
+    expect(sayable(readExactly(sample))).toBe(readExactly(sample));
+    // Every word of it is there, whatever it looked like.
+    for (const word of ["disk", "shell", "halted", "files", "two", "event"]) {
+      if (sample.includes(word)) expect(readExactly(sample)).toContain(word);
+    }
   });
 
   it.each(EXACT_SAMPLES)("a Speaker says every part of the read-out of %s, in order", (sample) => {
@@ -360,7 +398,9 @@ describe("spoken reply sanitizer (hasSpokenInlineMarkup & sanitizeSpokenReply)",
     expect(countSpokenProseSentences(fourSents)).toBe(4);
     const trimmed = sanitizeSpokenReply(fourSents, { maxProseSentences: 3 });
     expect(countSpokenProseSentences(trimmed)).toBe(3);
-    expect(trimmed).toBe("Oh, grey cats! They're elegant little ghosts. How about Slate or Smokey?");
+    expect(trimmed).toBe(
+      "Oh, grey cats! They're elegant little ghosts. How about Slate or Smokey?",
+    );
 
     const withFence =
       "First sentence. Second sentence. Third sentence. Fourth sentence.\n\n```sh\ngit reset --soft HEAD~1\n```";
@@ -376,7 +416,8 @@ describe("spoken reply sanitizer (hasSpokenInlineMarkup & sanitizeSpokenReply)",
     expect(hasEchoedAppMarker(clockLeak)).toBe(true);
     expect(stripEchoedAppMarkers(clockLeak)).toBe("阿斯特拉！这是个常用习语。");
 
-    const voiceLeak = 'Astra will hold this task while you sleep. [voice] "Your health comes first."';
+    const voiceLeak =
+      'Astra will hold this task while you sleep. [voice] "Your health comes first."';
     expect(hasEchoedAppMarker(voiceLeak)).toBe(true);
     expect(stripEchoedAppMarkers(voiceLeak)).toBe(
       'Astra will hold this task while you sleep. "Your health comes first."',

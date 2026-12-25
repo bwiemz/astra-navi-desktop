@@ -125,6 +125,7 @@ export function annotateApprovalCard(
       title: card.title,
       command: card.command,
       ...(card.sensitive === undefined ? {} : { sensitive: card.sensitive }),
+      reason: card.reason,
       ...(isThisPc(card.where) ? {} : { elsewhere: card.where }),
     });
   return {
@@ -240,6 +241,15 @@ export type StationEvent =
       requestId: string;
       mimeType: "image/jpeg" | "image/png";
       bytes: number;
+    }
+  /**
+   * The watches that ask to be allowed to talk to her, and those that may. Owner-only. Never the
+   * code: that is read off the watch.
+   */
+  | {
+      type: "watch-talk";
+      waiting: { id: string; name: string; seconds: number }[];
+      allowed: { id: string; name: string; since: number }[];
     };
 
 export interface DeviceRevokedEvent {
@@ -292,6 +302,8 @@ export interface StationDeps {
   /** Its user is writing or saying a message to her now. */
   onTyping?(device: PairedDevice): void;
   onStop(device: PairedDevice): void;
+  /** `watch` may talk to her from now on: the owner said so on `by`. */
+  onTalkAllowed?(watch: PairedDevice, by: PairedDevice): void;
   /** The last few exchanges, shown when a device connects. */
   recent?(): { said: string; reply: string; at: string }[];
   now?(): number;
@@ -652,6 +664,8 @@ export interface CameraWaiter {
 }
 
 export interface PttWaiter {
+  /** What was said: only the answer to that is for whoever waits here. */
+  said: string;
   resolve: (res: { reply: string; mood: Mood }) => void;
   timer: NodeJS.Timeout;
 }
@@ -727,7 +741,7 @@ export const WRONG_CODE = "That code is wrong or has expired.";
 export const NOT_PAIRED = "This device is not paired with her.";
 export const TOO_MANY_TRIES = "Too many tries. Wait a minute.";
 export const NO_ACCOUNT =
-  "No name and password have been set for her station yet. Set them on the PC, in her settings under Devices.";
+  "No name and password have been set for her station yet. Set them on the PC, in her settings under Phone & devices.";
 export const SIGN_IN_FIRST = "Sign in first.";
 export const WRONG_SIGN_IN = "That name or password is not right.";
 export const WRONG_UNLOCK = "This device has to sign in with the password.";
@@ -745,6 +759,21 @@ export const ACCOUNT_ROUTES: ReadonlySet<string> = new Set([
   "POST /unlock-key",
   "POST /unlock-key/forget",
 ]);
+
+/** Letting a watch talk to her. The watch asks and collects; a signed-in phone allows and ends. */
+export const TALK_ROUTES: ReadonlySet<string> = new Set([
+  "POST /api/watch/talk/ask",
+  "POST /api/watch/talk/collect",
+  "POST /api/watch/talk/allow",
+  "POST /api/watch/talk/end",
+]);
+export const TALK_ASKS_PER_MINUTE = 6;
+export const TALK_ASKS_PER_HOUR = 20;
+export const TALK_COLLECTS_PER_MINUTE = 60;
+export const TALK_YESES_PER_MINUTE = 10;
+export const WRONG_TALK_CODE = "That is not the code on the watch. Look at it once more.";
+export const WATCH_MAY_NOT_TALK = "That watch may not talk to her. Allow it on your phone first.";
+export const NOT_ASKING = "The watch is not asking any more. Get a new code on it.";
 
 /** A code that hands a pairing over: far longer than the six digits typed by hand. */
 export const HANDOVER_CODE = /^[A-Za-z0-9_-]{20,64}$/;

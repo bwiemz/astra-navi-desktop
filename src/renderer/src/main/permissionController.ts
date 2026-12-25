@@ -5,21 +5,41 @@ import type {
   PermissionRiskLevel,
 } from "../../../shared/ipc.ts";
 import { ACTION_WORDS, QUESTION_WORDS } from "../../../shared/plainWords.ts";
-import { questionFactRows, type FactRow, type QuestionFacts } from "../../../shared/questionFacts.ts";
+import {
+  questionFactRows,
+  type FactRow,
+  type QuestionFacts,
+  type UndoFact,
+} from "../../../shared/questionFacts.ts";
 import {
   formatActionImpactCard,
   formatApprovalBudgetPauseCard,
   mayAnswer,
   questionFactsOf,
 } from "../conversation.ts";
+import { giveFocus } from "./giveFocus.ts";
 import { icon } from "./icons.ts";
 
 const PERMISSION_CLICK_GUARD_MS = 450;
+/** While something lies over a question: how often it is looked whether that is gone. */
+const LOOK_AGAIN_MS = 250;
+/** How close together it is looked for what lies over her words: less than a line, and three letters. */
+const LOOK_EVERY_PX = { across: 24, down: 12 };
 
 const RISK_LABELS: Record<PermissionRiskLevel, string> = {
   "read-only": "Only looks",
   modify: "Changes something",
   "high-impact": "High impact",
+};
+
+const HER_WORDS = "Why, in her own words";
+const NOTE_WITH_IT = "What came with the question";
+
+const UNDO_TONES: Record<UndoFact["answer"], "snapshot" | "irreversible" | "read-only" | "warning"> = {
+  yes: "snapshot",
+  nothing: "read-only",
+  no: "irreversible",
+  unknown: "warning",
 };
 
 const CLICK_NEEDED = "This one needs a click on the button. Escape means no.";
@@ -46,6 +66,9 @@ export interface PermissionControllerDeps {
   permissionCount?: HTMLElement | null;
   permissionFacts?: HTMLElement | null;
   permissionWarnings?: HTMLElement | null;
+  /** What the app itself said about why it asks. */
+  permissionReasons?: HTMLElement | null;
+  permissionNoteLabel?: HTMLElement | null;
   permissionExact?: HTMLElement | null;
   permissionExactLabel?: HTMLElement | null;
   permissionWords?: HTMLElement | null;
@@ -70,6 +93,8 @@ export interface PermissionControllerDeps {
   liveScroll: HTMLElement;
   logLive: HTMLElement;
   askInput: HTMLTextAreaElement;
+  /** Takes the focus after the last answer when what had it before is gone. */
+  focusAfter?: HTMLElement;
   isLogOpen: () => boolean;
   liveHasContent: () => boolean;
   getLastTypedAt: () => number | null;
@@ -79,6 +104,8 @@ export interface PermissionControllerDeps {
 
 export interface PermissionController {
   showNextPermission(): void;
+  /** What hid the question, or lay over it, is gone: it is as new under his pointer. */
+  appearedAgain(): void;
   showApprovalBudgetPaused(summary: ApprovalBudgetSnapshot): void;
   clearApprovalBudgetPaused(): void;
   answerPermission(
@@ -121,6 +148,18 @@ function factElement(row: FactRow, facts: QuestionFacts): HTMLElement {
     row.id === "sent" ? (facts.sent.answer === "no" ? "sent" : "cloud") : row.id;
   line.append(icon(drawing), label, answer);
   return line;
+}
+
+function fillList(list: HTMLElement | null | undefined, lines: readonly string[]): void {
+  if (!list) return;
+  list.hidden = lines.length === 0;
+  list.replaceChildren(
+    ...lines.map((words) => {
+      const line = document.createElement("li");
+      line.textContent = words;
+      return line;
+    }),
+  );
 }
 
 /** Puts the text in as it is; a path or an address goes to the next line whole while it fits there. */
@@ -171,6 +210,8 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     permissionCount,
     permissionFacts,
     permissionWarnings,
+    permissionReasons,
+    permissionNoteLabel,
     permissionExact,
     permissionExactLabel,
     permissionWords,
@@ -209,6 +250,33 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
   let activeDeclassification: { toolName: string; exactTarget: string; ttlMs: 120_000 } | null =
     null;
   let declassifyInFlight = false;
+  /** What had the focus before he went to her question. */
+  let focusBefore: HTMLElement | null = null;
+  let lookAgainTimer: number | undefined;
+
+  /** Something else of her window lies over a part of what he has to read. */
+  function isCovered(): boolean {
+    const { left, top, width, height } = permissionBody.getBoundingClientRect();
+    const across = Math.max(1, Math.ceil(width / LOOK_EVERY_PX.across));
+    const down = Math.max(1, Math.ceil(height / LOOK_EVERY_PX.down));
+    for (let row = 0; row < down; row += 1) {
+      for (let column = 0; column < across; column += 1) {
+        const there = document.elementFromPoint?.(
+          left + ((column + 0.5) * width) / across,
+          top + ((row + 0.5) * height) / down,
+        );
+        if (there && !permissionCard.contains(there) && !there.contains(permissionCard)) return true;
+      }
+    }
+    return false;
+  }
+
+  function appearedAgain(): void {
+    permissionShownAt = performance.now();
+    permissionButtonFocusedAt = null;
+    permissionPointerDownAt = null;
+    lookForTheEnd();
+  }
 
   /** A yes needs the whole question to have been on show; what was seen once stays seen. */
   function setRead(at: number | null): void {
@@ -227,7 +295,13 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     if (document.visibilityState === "hidden" || permissionCard.checkVisibility?.() === false) return;
     const end = permissionExact?.hidden === true ? permissionTitle : permissionDetail;
     const seenDownTo = permissionBody.getBoundingClientRect().bottom;
-    if (end.getBoundingClientRect().bottom <= seenDownTo + 1) setRead(performance.now());
+    if (end.getBoundingClientRect().bottom > seenDownTo + 1) return;
+    if (!isCovered()) {
+      setRead(performance.now());
+      return;
+    }
+    window.clearTimeout(lookAgainTimer);
+    lookAgainTimer = window.setTimeout(lookForTheEnd, LOOK_AGAIN_MS);
   }
 
   permissionBody.addEventListener("scroll", lookForTheEnd, { passive: true });
@@ -250,8 +324,14 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     setChoicesOpen(permissionChoices?.hidden === true),
   );
 
+  function giveFocusBack(): void {
+    giveFocus(focusBefore, deps.isLogOpen() ? null : deps.focusAfter);
+  }
+
   function showNextPermission(): void {
     const request = permissionQueue[0];
+    const holder = document.activeElement;
+    const hadFocus = permissionCard.contains(holder);
     permissionCard.hidden = request === undefined;
     const isNew = request !== undefined && request.id !== shownPermissionId;
     if (isNew) permissionShownAt = performance.now();
@@ -286,20 +366,15 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       permissionFacts?.replaceChildren(
         ...questionFactRows(facts).map((row) => factElement(row, facts)),
       );
-      if (permissionWarnings) {
-        const warnings = [
-          ...(facts.privateData ? [QUESTION_WORDS.privateAtPc] : []),
-          ...facts.warnings,
-        ];
-        permissionWarnings.hidden = warnings.length === 0;
-        permissionWarnings.replaceChildren(
-          ...warnings.map((words) => {
-            const line = document.createElement("li");
-            line.textContent = words;
-            return line;
-          }),
-        );
-      }
+      const warnings = [
+        ...(facts.privateData ? [QUESTION_WORDS.privateAtPc] : []),
+        ...facts.warnings,
+      ];
+      fillList(permissionWarnings, warnings);
+      const reasons = facts.reasons ?? [];
+      fillList(permissionReasons, reasons);
+      // The rules ask about these with care: what they said is no side note then.
+      if (permissionReasons) permissionReasons.dataset["tone"] = request.sensitive ? "care" : "plain";
       permissionRisk.dataset["risk"] = risk;
       permissionRisk.textContent = RISK_LABELS[risk];
 
@@ -311,9 +386,11 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
         permissionImpactActionTarget.textContent = `${impact.actionLabel} → ${impact.exactTarget}`;
       }
       if (permissionImpactReversibility) {
-        permissionImpactReversibility.dataset["tone"] = impact.reversibilityTone;
-        permissionImpactReversibility.textContent = impact.reversibilityBadge;
-        permissionImpactReversibility.title = impact.reversibilityDetail;
+        // The same answer as in the facts above: the preview only knows that a copy may be made.
+        const { answer, text, detail } = facts.undo;
+        permissionImpactReversibility.dataset["tone"] = UNDO_TONES[answer];
+        permissionImpactReversibility.textContent = text;
+        permissionImpactReversibility.title = detail ?? "";
       }
       if (permissionImpactBlastRadius) {
         permissionImpactBlastRadius.textContent = impact.blastRadiusSummary;
@@ -322,9 +399,14 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       renderExact(permissionDetail, facts.exact.text);
       if (permissionExact) permissionExact.hidden = facts.exact.text === "";
       if (permissionExactLabel) permissionExactLabel.textContent = facts.exact.label;
-      const herWords = facts.herWords ?? request.note ?? "";
-      permissionNote.textContent = herWords;
-      if (permissionWords) permissionWords.hidden = herWords === "";
+      // Without the checker's reasons nobody told her words and the app's apart: then the whole
+      // note stands here, and passes for neither.
+      const note = (facts.reasons === undefined ? request.note : facts.herWords) ?? "";
+      permissionNote.textContent = note;
+      if (permissionWords) permissionWords.hidden = note === "";
+      if (permissionNoteLabel) {
+        permissionNoteLabel.textContent = note === facts.herWords ? HER_WORDS : NOTE_WITH_IT;
+      }
       permissionBody.scrollTop = 0;
       if (impact.counterfactualDiffText && !saysTheSame(impact.counterfactualDiffText, facts.exact.text)) {
         permissionPreviewSummary.textContent = ACTION_WORDS.whatWouldChange;
@@ -356,8 +438,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       } else if (permissionTrustOnce) {
         permissionTrustOnce.hidden = true;
       }
-      permissionCard.classList.toggle("is-sensitive", request.sensitive);
-      permissionFlag.hidden = !request.sensitive;
+      permissionFlag.hidden = !facts.privateData;
       permissionSession.hidden = !request.canRemember;
       const [firstLine = "", ...rest] = facts.exact.text.split("\n");
       const more =
@@ -365,6 +446,8 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       const asking = [
         `${QUESTION_WORDS.heading}. ${facts.title}`,
         ...questionFactRows(facts).map((row) => `${row.label.replace(/\?$/, "")}: ${row.text}`),
+        ...warnings,
+        ...reasons,
         ...(firstLine === "" ? [] : [`${facts.exact.label}: ${firstLine.slice(0, 300)}${more}`]),
         "Answer with the buttons in her window, or press Escape for no.",
       ].join("\n");
@@ -375,11 +458,19 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
       liveScroll.scrollTop = liveScroll.scrollHeight;
     } else if (request) {
       deps.showBalloon();
-    } else if (deps.isLogOpen()) {
-      logLive.hidden = !deps.liveHasContent();
-      if (document.activeElement === document.body) askInput.focus();
+    } else {
+      if (hadFocus || (focusBefore && holder === document.body)) giveFocusBack();
+      focusBefore = null;
+      if (deps.isLogOpen()) {
+        logLive.hidden = !deps.liveHasContent();
+        if (document.activeElement === document.body) askInput.focus();
+      }
     }
     deps.updateLayout();
+    // The message box and other things make way for a question on a short screen.
+    if (request && isNew && !hadFocus && holder instanceof HTMLElement && holder !== document.body) {
+      if (holder.checkVisibility?.() === false) focusBefore = holder;
+    }
     lookForTheEnd();
     // Her window grows for the question after this: what is in view is looked at again then.
     if (request && isNew) window.requestAnimationFrame(lookForTheEnd);
@@ -423,6 +514,8 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
   }
 
   permissionCard.addEventListener("focusin", (event) => {
+    const from = event.relatedTarget;
+    if (from instanceof HTMLElement && !permissionCard.contains(from)) focusBefore = from;
     if (isAnswerButton(event.target)) permissionButtonFocusedAt = performance.now();
   });
   permissionCard.addEventListener("keydown", (event) => {
@@ -547,6 +640,7 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
 
   return {
     showNextPermission,
+    appearedAgain,
     showApprovalBudgetPaused,
     clearApprovalBudgetPaused,
     answerPermission,

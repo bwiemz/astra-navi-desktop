@@ -19,6 +19,7 @@ extension Color {
     static let watchOnSky = watch(0x03131F)
     static let watchBlush = watch(0xFF8AC2)
     static let watchSun = watch(0xFFC873)
+    static let watchDanger = watch(0xFF9384)
     static let watchText = watch(0xEAF6FF)
     static let watchSoft = watch(0xADC4E0)
     static let watchEdge = watch(0x587AA6)
@@ -53,15 +54,16 @@ enum WatchType {
 /// One button across the whole width, 48 points high. A filled one is the thing to do on its
 /// page; there is one at most.
 struct WatchButtonStyle: ButtonStyle {
-    let isMain: Bool
+    /// What a filled one is filled with; nil for a quiet one.
+    let fill: Color?
 
     func makeBody(configuration: Configuration) -> some View {
-        WatchButtonLabel(isMain: isMain, isPressed: configuration.isPressed, label: configuration.label)
+        WatchButtonLabel(fill: fill, isPressed: configuration.isPressed, label: configuration.label)
     }
 }
 
 private struct WatchButtonLabel<Label: View>: View {
-    let isMain: Bool
+    let fill: Color?
     let isPressed: Bool
     let label: Label
 
@@ -71,12 +73,12 @@ private struct WatchButtonLabel<Label: View>: View {
         label
             .font(WatchType.title)
             .multilineTextAlignment(.center)
-            .foregroundStyle(isMain ? Color.watchOnSky : Color.watchText)
+            .foregroundStyle(fill == nil ? Color.watchText : Color.watchOnSky)
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
             .frame(maxWidth: .infinity, minHeight: 48)
             .background(
-                isMain ? Color.watchSky : Color.watchQuiet,
+                fill ?? Color.watchQuiet,
                 in: RoundedRectangle(cornerRadius: 16, style: .continuous)
             )
             .opacity(isEnabled ? (isPressed ? 0.8 : 1) : 0.5)
@@ -84,8 +86,10 @@ private struct WatchButtonLabel<Label: View>: View {
 }
 
 extension ButtonStyle where Self == WatchButtonStyle {
-    static var watchMain: WatchButtonStyle { WatchButtonStyle(isMain: true) }
-    static var watchQuiet: WatchButtonStyle { WatchButtonStyle(isMain: false) }
+    static var watchMain: WatchButtonStyle { WatchButtonStyle(fill: .watchSky) }
+    /// Says yes to what cannot be taken back.
+    static var watchFinal: WatchButtonStyle { WatchButtonStyle(fill: .watchDanger) }
+    static var watchQuiet: WatchButtonStyle { WatchButtonStyle(fill: nil) }
 }
 
 /// Something that happened, said until the person taps it away.

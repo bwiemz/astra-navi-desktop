@@ -230,10 +230,12 @@ const FILE_OR_SITE_NAME_RE =
  * scheme or a path after it, it is an address, whatever it ends in.
  */
 export function isFileName(host: string, text: string): boolean {
-  const clean = text.trim().toLowerCase();
+  // A dot at the end is that of the sentence.
+  const name = trimTrailingDots(host);
+  const clean = trimTrailingDots(text.trim().toLowerCase());
   if (/^[a-z][a-z0-9+.-]*:\/\//.test(clean)) return false;
-  if (FILE_ONLY_ENDINGS.has(host.slice(host.lastIndexOf(".") + 1))) return true;
-  return FILE_OR_SITE_NAME_RE.test(host) && clean === host;
+  if (FILE_ONLY_ENDINGS.has(name.slice(name.lastIndexOf(".") + 1))) return true;
+  return FILE_OR_SITE_NAME_RE.test(name) && clean === name;
 }
 
 /**

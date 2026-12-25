@@ -23,7 +23,7 @@ import org.json.JSONObject;
 /**
  * Companion Bluetooth RFCOMM / local paired-phone relay client for Wear OS Watch Station.
  *
- * Allows the watch to relay ptt, approve/deny (NEVER pcOnly!), decide_recovery (NEVER pcOnly!),
+ * Allows the watch to relay talk, approve/deny (NEVER pcOnly!), decide_recovery (NEVER pcOnly!),
  * and handoff_open requests through the paired Android phone (PhoneWearRelayService) whenever
  * the watch lacks direct Wi-Fi or Tailscale connectivity.
  */
@@ -163,7 +163,14 @@ final class WearPhoneRelayClient {
         return dispatchEnvelope(context, env);
     }
 
-    static RelayAttempt relayPttText(Context context, String text) {
+    /**
+     * Not named "ptt": phone apps up to beta 7 know that, and read neither for which PC the words
+     * are nor whose they are.
+     *
+     * @param pc the PC these words were said to: a phone that belongs to another one refuses them
+     * @param id the one they were sent to the PC with, which may have them without having answered
+     */
+    static RelayAttempt relayPttText(Context context, String text, String pc, String id) {
         if (text == null || text.trim().isEmpty()) {
             return record(
                     context,
@@ -171,7 +178,11 @@ final class WearPhoneRelayClient {
         }
         String clipped = text.trim();
         if (clipped.length() > 2000) clipped = clipped.substring(0, 2000);
-        String env = buildEnvelope("ptt", "", false, false, clipped, "");
+        String env =
+                meantFor(
+                        pc,
+                        WatchTalk.hash(context),
+                        buildEnvelope("talk", id, false, false, clipped, ""));
         return dispatchEnvelope(context, env);
     }
 
@@ -233,6 +244,17 @@ final class WearPhoneRelayClient {
                 return null;
             }
             return json;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    /** The phone passes words on to this PC only, and the PC takes them only from a watch that may talk. */
+    private static String meantFor(String pc, String talkFor, String env) {
+        try {
+            return env == null
+                    ? null
+                    : new JSONObject(env).put("pc", pc).put("talkFor", talkFor).toString();
         } catch (Exception ignored) {
             return null;
         }
@@ -304,14 +326,14 @@ final class WearPhoneRelayClient {
 
     /**
      * Strips user prose before storing any relay envelope in plaintext SharedPreferences.
-     * Never persists op="ptt" envelopes or any "text" field to watch_station.xml.
+     * Never persists op="talk" envelopes or any "text" field to watch_station.xml.
      */
     private static String sanitizeEnvelopeForPrefs(String envelopeJson) {
         if (envelopeJson == null || envelopeJson.isEmpty()) return null;
         try {
             JSONObject obj = new JSONObject(envelopeJson);
             String op = obj.optString("op", "");
-            if ("ptt".equals(op)) return null;
+            if ("talk".equals(op)) return null;
             obj.remove("text");
             return obj.toString();
         } catch (Exception ignored) {

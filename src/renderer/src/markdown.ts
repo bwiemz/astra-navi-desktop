@@ -89,6 +89,39 @@ function wholeWords(escapedCode: string): string {
   );
 }
 
+/**
+ * What a line could end after, with the letter that would then begin the next one, or several of
+ * them at the end of the word: the `--` that stands alone in `npm test -- -x`.
+ */
+const BREAK_INSIDE = /(?<![-?])(?:[-?]+(?:&[#\w]+;|[^-?])|[-?]{2,}$)/gu;
+/**
+ * As many letters of code as the shortest line of a reply, in a list inside a list, holds beside a
+ * full stop: with the text at its largest, and at up to 115 %.
+ */
+const FIT_ALWAYS = 21;
+const FIT_USUALLY = 30;
+/** The name of an option: `--exclude-from=` */
+const OPTION_NAME = /^-{1,2}[\w-]{1,18}(?![\w-])=?/;
+
+/**
+ * The same for code in a sentence. The ground that this code stands on cannot follow a box of
+ * several lines, so there is none here: each break inside the word is closed by itself. What does
+ * not fit goes on to the next line at one of its dashes, but never after those an option begins with.
+ */
+function wholeWordsInSentence(escapedCode: string): string {
+  return escapedCode.replace(/\S+/g, (word) => {
+    const letters = word.replace(/&[#\w]+;/g, "&").length;
+    const name = OPTION_NAME.exec(word)?.[0].length ?? 0;
+    return word.replace(BREAK_INSIDE, (dash, at: number) => {
+      if (dash.length > FIT_ALWAYS) return dash;
+      const begins = !/[\p{L}\p{N}]/u.test(word.charAt(at - 1));
+      if (begins || letters <= FIT_ALWAYS) return `<span class="closed">${dash}</span>`;
+      if (at >= name && letters > FIT_USUALLY) return dash;
+      return `<span class="closed long">${dash}</span>`;
+    });
+  });
+}
+
 /** Puts finished markup aside and gives back the mark that stands for it. */
 type Lift = (html: string) => string;
 
@@ -197,7 +230,7 @@ function renderInline(source: string): string {
     .replaceAll(MARK, "")
     .replace(TURNS_TEXT_AROUND, "")
     .replace(CODE_SPAN, (_match, _ticks: string, code: string) =>
-      lift(`<code>${/^ .* $/.test(code) ? code.slice(1, -1) : code}</code>`),
+      lift(`<code>${wholeWordsInSentence(/^ .* $/.test(code) ? code.slice(1, -1) : code)}</code>`),
     );
   text = text.replace(
     NAMED_LINK,

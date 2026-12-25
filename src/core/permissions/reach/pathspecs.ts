@@ -1,5 +1,6 @@
 import { posix, relative, resolve, sep } from "node:path";
-import { ANY, hasMark, ONE, SET, STAR } from "./operands.ts";
+import { ANY, hasMark, locate, MAX_NAME, ONE, SET, STAR, takingOf } from "./operands.ts";
+import { anyOf, fits, follow, made, plain, setAt, type Step, type Steps } from "./wildcards.ts";
 
 /**
  * The paths git is given, with their "magic" (`:/`, `:!taxes`, `:(top,icase)Taxes`). Git
@@ -129,11 +130,75 @@ export function folderOf({ text, wildcards, ignoresCase }: PathPattern): string 
   return posix.dirname(`${text.slice(0, text.search(WILD))}x`);
 }
 
-/** One step of a pattern: a character that must be there, or any number that may be. */
-type Step =
-  | { kind: "one"; fits: (char: string) => boolean }
-  /** `skips`: as many steps after it may be left out along with it (`**` and its slash). */
-  | { kind: "many"; slashes: boolean; skips: number };
+type Taken = "yes" | "maybe" | "no";
+
+/** Which files of a repository a command is about, by the paths it is given. */
+export interface Limits {
+  /** The paths as they stand on the line. */
+  words: readonly string[];
+  /** Whether what is at `path` (from the top of the repository) is one of them, or in one. */
+  takes(path: string, isFolder: boolean): Taken;
+}
+
+export interface LimitsFrom {
+  /** The folder the command runs in; `loose` when it may be one below that. */
+  folder: string;
+  loose: boolean;
+  top: string;
+  home: string;
+  magic: ReadonlySet<PathspecMagic>;
+}
+
+/** `none` is the pathspec that is meant when no path says what to take in. */
+export function limitsOf(words: readonly string[], none: string, at: LimitsFrom): Limits {
+  const { folder, loose, top, home, magic } = at;
+  const including: Limits["takes"][] = [];
+  const without: PathPattern[] = [];
+  let isMistaken = false;
+  const add = (word: string, given = magic): void => {
+    const spec = readPathspec(word, given);
+    // Where it is from a folder that is not known, or what it is, cannot be told.
+    const isKnown = spec.known && (!loose || spec.fromTop);
+    const pattern = isKnown ? patternOf(spec, folder, top) : null;
+    // With a path outside of its repository, left out or not, git shows nothing at all.
+    isMistaken ||= isKnown && !spec.fromTop && pattern === null;
+    if (spec.excludes) {
+      // One that is not known up front leaves nothing out, nor does one the shell acts on.
+      if (pattern && !hasMark(word)) without.push(pattern);
+      return;
+    }
+    if (pattern) including.push((path, isFolder) => takesSome(pattern, path, isFolder));
+    else including.push(() => (isKnown ? "no" : "maybe"));
+    // What the shell itself makes of a wildcard are names, each with all that is in it.
+    if (isKnown && hasMark(word)) {
+      const { path: start, rest } = locate(spec.path, spec.fromTop ? top : folder, false, home);
+      const way = relative(top, start).split(sep).join("/");
+      const taking = takingOf(rest, { whole: true }, spec.ignoresCase);
+      including.push((path, isFolder) => {
+        if (way !== "" && !path.startsWith(`${way}/`)) return "no";
+        const below = way === "" ? path : path.slice(way.length + 1);
+        return taking(below.split("/"), isFolder);
+      });
+    }
+  };
+  for (const word of words) add(word);
+  // That one is not on the line, so the line does not say how it is read.
+  if (including.length === 0) add(none, new Set());
+  return {
+    words: [...words, none],
+    takes: (path, isFolder) => {
+      if (isMistaken) return "no";
+      if (without.some((pattern) => takesAll(pattern, path, isFolder))) return "no";
+      let taken: Taken = "no";
+      for (const takes of including) {
+        const one = takes(path, isFolder);
+        if (one === "yes") return one;
+        if (one === "maybe") taken = one;
+      }
+      return taken;
+    },
+  };
+}
 
 const inCase = ({ ignoresCase }: PathPattern, text: string): string =>
   ignoresCase ? text.toLowerCase() : text;
@@ -146,12 +211,12 @@ export function takesAll(pattern: PathPattern, path: string, isFolder: boolean):
   // Git compares it as a name first, whatever is in it.
   if (text === "" || at === text || (isFolder ? `${at}/` : at).startsWith(inside)) return true;
   if (pattern.wildcards === "none") return false;
-  const steps = stepsOf(text, pattern.wildcards === "within");
-  if (steps === null) return false;
-  if (!isFolder) return follow(steps, at).next.has(steps.length);
+  const read = stepsOf(pattern);
+  if (!isFolder) return fits(read, at) === true;
   // Every file in a folder fits when the pattern ends in "anything" there or further up.
-  const last = steps.at(-1);
-  return last?.kind === "many" && last.slashes && follow(steps.slice(0, -1), `${at}/`).ended;
+  const last = read.steps.at(-1);
+  if (last?.kind !== "many" || !last.slashes || !read.exact) return false;
+  return follow({ ...read, steps: read.steps.slice(0, -1) }, `${at}/`)?.ended ?? false;
 }
 
 /** Whether something at `path` fits the pattern: all of it, perhaps some of it, or nothing. */
@@ -161,89 +226,60 @@ export function takesSome(
   isFolder: boolean,
 ): "yes" | "maybe" | "no" {
   if (takesAll(pattern, path, isFolder)) return "yes";
-  if (!isFolder) return "no";
+  if (pattern.wildcards === "none" && !isFolder) return "no";
+  const read = stepsOf(pattern);
+  if (!isFolder) return fits(read, inCase(pattern, path)) === null ? "maybe" : "no";
   const text = inCase(pattern, pattern.text);
   const inside = `${inCase(pattern, path)}/`;
   if (text.startsWith(inside)) return "maybe";
   if (pattern.wildcards === "none") return "no";
-  const steps = stepsOf(text, pattern.wildcards === "within");
-  if (steps === null) return "maybe";
-  return [...follow(steps, inside).next].some((index) => index < steps.length) ? "maybe" : "no";
+  const followed = follow(read, inside);
+  if (followed === null) return "maybe";
+  return followed.next.lastIndexOf(2, read.steps.length - 1) !== -1 ||
+    followed.next.lastIndexOf(1, read.steps.length - 1) !== -1
+    ? "maybe"
+    : "no";
 }
 
-/** The steps of a pattern as git reads it; null for one that is not worked out. */
-function stepsOf(pattern: string, within: boolean): Step[] | null {
+const knownSteps = new WeakMap<PathPattern, Steps>();
+
+/** The steps of a pattern as git reads it. */
+function stepsOf(pattern: PathPattern): Steps {
+  const known = knownSteps.get(pattern);
+  if (known) return known;
+  if (pattern.text.length > MAX_NAME) return made([anyOf(true)], false);
+  const text = inCase(pattern, pattern.text);
+  const within = pattern.wildcards === "within";
   const steps: Step[] = [];
-  const plain = (wanted: string): void => {
-    steps.push({ kind: "one", fits: (char) => char === wanted });
-  };
-  for (let i = 0; i < pattern.length; i += 1) {
-    const char = pattern[i] ?? "";
+  let exact = true;
+  for (let i = 0; i < text.length; i += 1) {
+    const char = text[i] ?? "";
     if (char === "*") {
-      const before = i === 0 ? "/" : pattern[i - 1];
+      const before = i === 0 ? "/" : text[i - 1];
       const first = i;
-      while (pattern[i + 1] === "*") i += 1;
+      while (text[i + 1] === "*") i += 1;
       // Within folders, only `**` for a whole name goes through any number of them, or none.
-      const wholeName = i > first && before === "/" && (pattern[i + 1] ?? "/") === "/";
-      const slashFollows = i + 1 < pattern.length;
-      steps.push({
-        kind: "many",
-        slashes: !within || wholeName,
-        skips: within && wholeName && slashFollows ? 1 : 0,
-      });
+      const wholeName = i > first && before === "/" && (text[i + 1] ?? "/") === "/";
+      const slashFollows = i + 1 < text.length;
+      steps.push(anyOf(!within || wholeName, within && wholeName && slashFollows ? 1 : 0));
     } else if (char === "?") {
       steps.push({ kind: "one", fits: (one) => !within || one !== "/" });
     } else if (char === "[") {
-      const end = pattern.indexOf("]", i + 2);
-      const inner = end === -1 ? "" : pattern.slice(i + 1, end);
-      const set = /^[!^]?[^[\]\\]+$/.test(inner) ? charactersIn(inner) : null;
-      if (set === null) return null;
-      steps.push({ kind: "one", fits: (one) => set.test(one) && !(within && one === "/") });
-      i = end;
+      const set = setAt(text, i, pattern.ignoresCase);
+      if (set === null) {
+        // Git makes nothing of a set that is not closed: no file fits.
+        steps.push({ kind: "one", fits: () => false });
+        break;
+      }
+      steps.push({ kind: "one", fits: (one) => set.fits(one) && !(within && one === "/") });
+      exact &&= set.exact;
+      i = set.end - 1;
     } else if (char === "\\") {
       i += 1;
-      plain(pattern[i] ?? "\\");
-    } else plain(char);
+      steps.push(plain(text[i] ?? "\\"));
+    } else steps.push(plain(char));
   }
-  return steps;
-}
-
-function charactersIn(inner: string): RegExp | null {
-  try {
-    return new RegExp(`^[${inner.replace(/^!/, "^")}]$`, "s");
-  } catch {
-    return null;
-  }
-}
-
-/**
- * Follows `text` from its start: which steps may come `next` (their number when none is left),
- * and whether the steps had `ended` there or before.
- */
-function follow(
-  steps: readonly Step[],
-  text: string,
-): { next: ReadonlySet<number>; ended: boolean } {
-  /** `many` may stand for nothing at all, and only then for what it skips as well. */
-  const reach = (into: Set<number>, index: number, taken = false): void => {
-    into.add(index);
-    const step = steps[index];
-    if (step?.kind !== "many") return;
-    reach(into, index + 1);
-    if (step.skips > 0 && !taken) reach(into, index + 1 + step.skips);
-  };
-  let next = new Set<number>();
-  reach(next, 0);
-  let ended = next.has(steps.length);
-  for (const char of text) {
-    const after = new Set<number>();
-    for (const index of next) {
-      const step = steps[index];
-      if (step?.kind === "one" && step.fits(char)) reach(after, index + 1);
-      else if (step?.kind === "many" && (step.slashes || char !== "/")) reach(after, index, true);
-    }
-    next = after;
-    ended ||= next.has(steps.length);
-  }
-  return { next, ended };
+  const read = made(steps, exact);
+  knownSteps.set(pattern, read);
+  return read;
 }

@@ -8,6 +8,7 @@ import {
   checkFileMutationAgainstConstraints,
   checkNetworkAgainstConstraints,
   extractMissionConstraints,
+  rulesOpenForCommand,
 } from "../goalMissionDecomposer.ts";
 import { withoutSecrets } from "../secrets.ts";
 import { hasUnseen, withoutUnseen } from "../unseen.ts";
@@ -713,6 +714,14 @@ export function pinnedMissionView(mission: DurableMission): PinnedMissionView {
       text: withoutSecrets(entry.text),
     })),
   };
+}
+
+/** The rules of the goal that nothing here can hold for this step, so that its owner has to look. */
+export function goalRulesToConfirm(goal: string, step: MissionStep): string[] {
+  if (!goal.trim()) return [];
+  const constraints = extractMissionConstraints(goal);
+  const command = stepKindOf(step) === "shell" ? step.command : step.toolCall?.args["command"];
+  return [...new Set([...constraints.unparsedNegativeClauses, ...(typeof command === "string" ? rulesOpenForCommand(command, constraints) : [])])];
 }
 
 export function checkMissionStepAgainstGoalConstraints(goal: string, step: MissionStep): string | null {

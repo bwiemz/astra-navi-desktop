@@ -462,6 +462,38 @@ export interface QueuedMessage {
   seq?: number;
 }
 
+/** A message of his as it waits for its turn, the `seq`th he sent. */
+export function messageOf(text: string, options: SendOptions, seq: number): QueuedMessage {
+  return {
+    text,
+    spoken: options.spoken === true,
+    ...(options.sttMs === undefined ? {} : { sttMs: options.sttMs }),
+    ...(options.vocalTone === undefined ? {} : { vocalTone: options.vocalTone }),
+    ...(options.vocalToneConfidence === undefined
+      ? {}
+      : { vocalToneConfidence: options.vocalToneConfidence }),
+    event: false,
+    away: options.away === true,
+    ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
+    ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
+    ...(options.cloudConsent !== undefined ? { cloudConsent: options.cloudConsent } : {}),
+    ...(options.cloudConsentTarget !== undefined
+      ? { cloudConsentTarget: options.cloudConsentTarget }
+      : {}),
+    ...(options.allowHistoryTransfer !== undefined
+      ? { allowHistoryTransfer: options.allowHistoryTransfer }
+      : {}),
+    ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
+    ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
+    ...(options.audioTaint === true ? { audioTaint: true } : {}),
+    ...(options.overReadOut === true ? { overReadOut: true } : {}),
+    ...(options.heardRaw !== undefined ? { heardRaw: options.heardRaw } : {}),
+    ...(options.showsCards === true ? { showsCards: true } : {}),
+    ...(options.ticket ? { ticket: options.ticket } : {}),
+    seq,
+  };
+}
+
 /** A message whose call on this PC carried his marks (8A), and whether its line was logged. */
 export interface MarksHold {
   said: boolean;

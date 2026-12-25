@@ -1,19 +1,17 @@
 import type { HardwareFitAssessment } from "../../../core/hardwareFit.ts";
 import type { LocalServerDiscoveryResult } from "../../../core/localServerDiscovery.ts";
-import {
-  planHonestVoicePreview,
-  type HardwareRecommendationView,
-  type HonestVoicePreviewPlan,
-  type SettingsPatch,
-  type SettingsView,
+import type {
+  DiskSpaceCheckView,
+  HardwareRecommendationView,
+  SettingsPatch,
+  SettingsView,
 } from "../../../shared/settings.ts";
+import { planHonestVoicePreview } from "../../../shared/voicePreview.ts";
 import { mountSlotsIn } from "../settingsPanels/index.ts";
 import { fetchBrain, gigabytes, onDownload, showTwoSteps, type BrainDownload } from "./downloads.ts";
 import { bridge, element, fill, ipcErrorText, stamp, stamped } from "./dom.ts";
 import { showHerPicture } from "./herPicture.ts";
 import { renderHelperModels } from "./helperModels.ts";
-
-export { planHonestVoicePreview, type HonestVoicePreviewPlan };
 
 /**
  * Set-up: four steps with one thing to decide in each. It can be left at any time and goes on
@@ -36,9 +34,16 @@ const FIRST_TASKS: readonly string[] = [
 
 let latestView: SettingsView | null = null;
 let hardware: HardwareRecommendationView | null = null;
+/** From the first look at this PC until its answer: which brain suits it is not known yet. */
+let looking = false;
 let download: BrainDownload | null = null;
-/** Whether the chosen brain is on this PC already; `null` while that is not known. */
-let onDisk: boolean | null = null;
+/** The chosen brain, and the small one that can come before it, on this PC's disk. */
+let space: { readonly chosen: DiskSpaceCheckView; readonly small: DiskSpaceCheckView } | null =
+  null;
+/** Whether the brain she uses now is on this PC; `null` while that is not known. */
+let canAnswer: boolean | null = null;
+/** From the press on the download button until the app has answered. */
+let starting = false;
 let wizardStep = 1;
 let wizardOpenedOnce = false;
 let wizardDismissed = false;
@@ -172,35 +177,66 @@ function realTier(): string {
 const bytesOf = (tier: string): number | null =>
   latestView?.brains.find((brain) => brain.id === tier)?.bytes ?? null;
 
-/** Step 1: what is downloaded, how large it is, and what the button does. */
+/** Step 1: what is downloaded, how large it is, whether it fits, and what the button does. */
 function showOffer(): void {
   const tier = realTier();
-  const bytes = bytesOf(tier);
-  const size = bytes === null ? "" : gigabytes(bytes);
+  // The amount belongs to one brain: none is named, or fetched, before it is known which one.
+  const unknown = looking && chosenTier() === "auto";
+  const bytes = unknown ? null : bytesOf(tier);
   const coming = download !== null && download.state !== "idle" && download.state !== "ready";
+  const here = space?.chosen.alreadyDownloaded === true;
+  const smallHere = space?.small.alreadyDownloaded === true;
 
-  element("wiz-size-line").textContent = onDisk
+  const smallBytes = bytesOf("small");
+  element("wiz-early-row").hidden =
+    space === null ||
+    here ||
+    tier === "small" ||
+    coming ||
+    smallBytes === null ||
+    !bridge.onboardingShipping;
+  element("wiz-early-text").textContent = smallHere
+    ? "The small brain is here already. I answer with it while the better one downloads, and change over by myself."
+    : smallBytes === null
+      ? ""
+      : `A small brain comes first (${gigabytes(smallBytes)} more). I can answer with it while the better one downloads, and change over by myself.`;
+
+  const both = (coming ? download?.followedBy != null : wantsSmallFirst()) && !smallHere;
+  // One amount for everything the button downloads, in the line above it and on it.
+  const size = bytes === null ? "" : gigabytes(bytes + (both ? (smallBytes ?? 0) : 0));
+  element("wiz-size-line").textContent = here
     ? "It is on this PC already"
     : size
       ? `${size}, downloaded once from Hugging Face`
       : "Downloaded once from Hugging Face";
-
-  const smallBytes = bytesOf("small");
-  const early = element("wiz-early-row");
-  early.hidden =
-    onDisk !== false || tier === "small" || coming || smallBytes === null || !bridge.onboardingShipping;
-  element("wiz-early-text").textContent =
-    smallBytes === null
-      ? ""
-      : `A small brain comes first (${gigabytes(smallBytes)} more). I can answer with it while the better one downloads, and change over by myself.`;
-
+  const fits = showSpace(both);
   const button = element<HTMLButtonElement>("wiz-use-recommended");
   button.hidden = coming;
-  button.textContent = onDisk
+  button.disabled = starting || unknown || !fits;
+  button.textContent = here
     ? "Use this brain"
     : size
-      ? `Download her brain (${wantsSmallFirst() && smallBytes !== null && bytes !== null ? gigabytes(bytes + smallBytes) : size})`
+      ? `Download her brain (${size})`
       : "Download her brain";
+}
+
+/** Says whether there is room for what the button downloads: for both brains when it is both. */
+function showSpace(both: boolean): boolean {
+  if (space === null) return true;
+  const { chosen, small } = space;
+  const needs = chosen.requiredBytes + (both ? small.requiredBytes : 0);
+  const fits = chosen.enough && (!both || chosen.availableBytes >= needs);
+  const free = `${gigabytes(chosen.availableBytes)} free`;
+  const line = element("wiz-disk-status");
+  line.textContent = chosen.alreadyDownloaded
+    ? `Nothing to download, ${free}`
+    : fits
+      ? `Enough space: ${free}`
+      : both
+        ? `Not enough space for both: ${free}, they need ${gigabytes(needs)}`
+        : `Not enough space: ${free}, she needs ${gigabytes(needs)}`;
+  line.classList.toggle("disk-warn", !chosen.alreadyDownloaded && !fits);
+  return chosen.alreadyDownloaded || fits;
 }
 
 const wantsSmallFirst = (): boolean =>
@@ -302,23 +338,34 @@ export function refreshDiskSpaceWizard(): void {
   const line = element("wiz-disk-status");
   const tier = chosenTier();
   line.textContent = "Looking for space on the disk";
-  void bridge
-    .checkDiskSpace(tier)
-    .then((info) => {
+  void Promise.all([bridge.checkDiskSpace(tier), bridge.checkDiskSpace("small")])
+    .then(([chosen, small]) => {
       if (tier !== chosenTier()) return;
-      onDisk = info.alreadyDownloaded;
-      const free = `${gigabytes(info.availableBytes)} free`;
-      line.textContent = info.alreadyDownloaded
-        ? `Nothing to download, ${free}`
-        : info.enough
-          ? `Enough space: ${free}`
-          : `Not enough space: ${free}, she needs ${gigabytes(info.requiredBytes)}`;
-      line.classList.toggle("disk-warn", !info.alreadyDownloaded && !info.enough);
+      space = { chosen, small };
+      // Nothing more to download for it, and she can answer all the while.
+      if (small.alreadyDownloaded && !wizardDirtyFields.has("early")) {
+        element<HTMLInputElement>("wiz-early").checked = true;
+      }
       showOffer();
     })
     .catch(() => {
       line.textContent = "The free space could not be read";
     });
+}
+
+/** Whether she can answer with what is on this PC, for the last step. */
+function lookForHerBrain(): void {
+  const brain = latestView?.brain ?? "auto";
+  // On "auto" she uses a brain that is here before she asks for another.
+  const any = brain === "auto" ? ["auto", "small", "standard"] : [brain];
+  void Promise.all(any.map((tier) => bridge.checkDiskSpace(tier)))
+    .then((checks) => {
+      canAnswer = checks.some((check) => check.alreadyDownloaded);
+    })
+    .catch(() => {
+      canAnswer = null;
+    })
+    .finally(showReady);
 }
 
 const TIER_WORDS: Readonly<Record<string, string>> = {
@@ -339,6 +386,8 @@ export function refreshHardwareWizard(): void {
   const summary = element("wiz-hw-summary");
   const details = element("wiz-hw-tech-details");
   summary.textContent = "I am looking at your PC.";
+  looking = hardware === null;
+  showOffer();
   element("wiz-hw-reason").textContent = "";
   void bridge
     .hardwareProfile()
@@ -374,8 +423,10 @@ export function refreshHardwareWizard(): void {
       ) {
         select.value = hw.recommendedTier;
         // A large one takes a while: being able to talk meanwhile is worth the small one's size.
-        element<HTMLInputElement>("wiz-early").checked =
-          hw.recommendedTier === "large" || hw.recommendedTier === "xl";
+        if (!wizardDirtyFields.has("early")) {
+          element<HTMLInputElement>("wiz-early").checked =
+            hw.recommendedTier === "large" || hw.recommendedTier === "xl";
+        }
       }
     })
     .catch(() => {
@@ -383,6 +434,7 @@ export function refreshHardwareWizard(): void {
       details.hidden = true;
     })
     .finally(() => {
+      looking = false;
       refreshDiskSpaceWizard();
       refreshHardwareFitWizard();
       showOffer();
@@ -494,15 +546,20 @@ function showReady(): void {
   element("wiz-stays-here").textContent = local
     ? "What you say stays on this PC unless you turn on an online service, and I ask before I change your files."
     : "What you say goes to the server you chose, and I ask before I change your files.";
-  if (!local || onDisk || download?.state === "ready") {
-    line.textContent = "I am ready. Try one of these, or just say hello.";
-  } else if (download?.talksAlready) {
+  const state = download?.state ?? "idle";
+  if (download?.talksAlready) {
     line.textContent = "You can talk to me already. My better brain is still on its way.";
-  } else if (download && download.state !== "idle") {
+  } else if (!local || canAnswer) {
+    line.textContent = "I am ready. Try one of these, or just say hello.";
+  } else if (state === "downloading" || state === "verifying") {
     line.textContent = "My brain is still on its way. As soon as it is here, try one of these.";
+  } else if (state === "paused" || state === "error") {
+    line.textContent = "My brain is not all here yet. Its download waits for you below.";
   } else {
     line.textContent =
-      "I have no brain yet, so I cannot answer. Go back to the first step for it, or choose one later in Settings.";
+      canAnswer === null
+        ? ""
+        : "I have no brain yet, so I cannot answer. Go back to the first step for it, or choose one later in Settings.";
   }
 }
 
@@ -549,11 +606,14 @@ export function showWizardStep(step: number): void {
   if (wizardStep === STEPS) {
     drawFirstTasks();
     showReady();
+    lookForHerBrain();
     refreshPolicyAuditWizard();
   }
 }
 
-const wizardDirtyFields = new Set<"brain" | "language" | "voice" | "alwaysListening">();
+const wizardDirtyFields = new Set<
+  "brain" | "early" | "language" | "voice" | "alwaysListening"
+>();
 
 /** Opens where it was left, or at the first step. */
 export function openWizard(step = rememberedStep()): void {
@@ -595,7 +655,9 @@ function fillWizard(view: SettingsView): void {
       { value: "auto", label: "Choose for this computer" },
       ...view.brains.map((b) => ({ value: b.id, label: b.label })),
     ],
-    wizardOpen && wizardDirtyFields.has("brain") && prevBrain ? prevBrain : view.brain,
+    wizardOpen && wizardDirtyFields.has("brain") && prevBrain
+      ? prevBrain
+      : (view.brainOnItsWay ?? view.brain),
   );
   const langSelect = element<HTMLSelectElement>("wiz-language");
   const prevLang = langSelect.value;
@@ -627,6 +689,8 @@ function fillWizard(view: SettingsView): void {
     element<HTMLInputElement>("wiz-always-listening").checked = view.alwaysListening;
   }
   showOffer();
+  // She may have changed over to another brain.
+  if (wizardOpen && wizardStep === STEPS) lookForHerBrain();
 }
 
 export function showOnboarding(view: SettingsView): void {
@@ -658,9 +722,9 @@ export function wireOnboarding(
 /** Everything inside the set-up, wired when it is first opened. */
 function wireSteps(): void {
   onDownload((now) => {
-    const arrived = now.state === "ready" && download?.state !== "ready";
+    const arrived = now.arrived.length > (download?.arrived.length ?? 0);
     download = now;
-    if (arrived) onDisk = true;
+    if (arrived && wizardStep === 1) refreshDiskSpaceWizard();
     showOffer();
     if (wizardStep === STEPS) showReady();
   });
@@ -674,12 +738,15 @@ function wireSteps(): void {
   element<HTMLButtonElement>("wiz-hw-refresh").addEventListener("click", refreshHardwareWizard);
   element<HTMLSelectElement>("wiz-brain-select").addEventListener("change", () => {
     wizardDirtyFields.add("brain");
-    onDisk = null;
+    space = null;
     showOffer();
     refreshDiskSpaceWizard();
     refreshHardwareFitWizard();
   });
-  element<HTMLInputElement>("wiz-early").addEventListener("change", showOffer);
+  element<HTMLInputElement>("wiz-early").addEventListener("change", () => {
+    wizardDirtyFields.add("early");
+    showOffer();
+  });
   element<HTMLSelectElement>("wiz-voice").addEventListener("change", (event) => {
     wizardDirtyFields.add("voice");
     // A voice that needs nothing more is hers at once; for the others there is only a sample.
@@ -718,7 +785,8 @@ function wireSteps(): void {
   const fetchButton = element<HTMLButtonElement>("wiz-use-recommended");
   fetchButton.addEventListener("click", () => {
     const note = element("wiz-hw-reason");
-    const here = onDisk === true;
+    const here = space?.chosen.alreadyDownloaded === true;
+    starting = true;
     fetchButton.disabled = true;
     note.textContent = "";
     void fetchBrain(chosenTier(), wantsSmallFirst())
@@ -731,7 +799,8 @@ function wireSteps(): void {
         note.textContent = ipcErrorText(error, "The download could not be started.");
       })
       .finally(() => {
-        fetchButton.disabled = false;
+        starting = false;
+        showOffer();
         if (!fetchButton.hidden) return;
         element<HTMLButtonElement>("wiz-next").focus();
       });

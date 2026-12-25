@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import { createContext, runInContext } from "node:vm";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConversationArchive } from "../src/core/archive.ts";
-import { issueBrainSingleTargetDeclassification } from "../src/core/brain/brainSessionAndHistory.ts";
+import { issueBrainSingleTargetDeclassification } from "../src/core/brain/brainTaintAndGrants.ts";
 import type { BrainTurnRuntime } from "../src/core/brain/brainTurnRuntime.ts";
 import { CapabilityGrantStore } from "../src/core/capabilityGrants.ts";
 import { ConfigSchema } from "../src/core/config.ts";

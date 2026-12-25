@@ -31,6 +31,7 @@ import {
   extractMissionConstraints,
   fileRulesOpenForStep,
   lineRulesKeptByStep,
+  rulesOpenForCommand,
   type GoalDecompositionPlan,
   type MissionNegativeConstraints,
 } from "./goalMissionDecomposer.ts";
@@ -176,7 +177,6 @@ export interface LeafWorkerContext {
   readonly allowedWriteRoots: readonly string[];
   readonly scopedInputs: Readonly<Record<string, unknown>>;
   readonly groundTruthWorkspaceFingerprint: string;
-  readonly priorNodeSummaries: Readonly<Record<string, string>>;
   /** Full Ed25519-signed mission goal used for execution-time negative-constraint enforcement. */
   readonly missionGoal?: string;
   /** The exact file changes the person approved. A step with these may write nothing else. */
@@ -464,6 +464,8 @@ const specOf = (n: DagNodeRow): HtnLeafNodeSpec => ({
   irreversibleGate: n.irreversible_gate === 1,
   scopedInputs: inputsOf(n),
 });
+/** How a look through the workspace says that nothing matched. */
+const FOUND_NOTHING_RE = /\(0 match\(es\)/;
 const isSettled = (n: DagNodeRow): boolean => n.state === "completed" || n.state === "skipped" || n.state === "replan_replaced";
 const inputsOf = (n: DagNodeRow): Record<string, unknown> => JSON.parse(n.scoped_inputs_json) as Record<string, unknown>;
 
@@ -910,34 +912,34 @@ export class DurableHtnEngine {
       missionConstraints,
       envelope.payload.allowedWriteRoots[0],
     );
-    if (preExecViolation) {
-      return this.suspendForConstraintViolation(missionId, nextNode.node_id, preExecViolation);
-    }
-
-    const priorNodeSummaries: Record<string, string> = {};
-    for (const n of nodes) {
-      if (n.state === "completed" && n.last_output_summary) priorNodeSummaries[n.node_id] = n.last_output_summary.slice(0, 240);
-    }
-    const files = this.openFiles(envelope, workerExecutor.getExclusionPolicy?.());
-    const askForApproval = (extraNotes: readonly string[] = []): Promise<StepMissionResult> =>
-      this.askForApproval(missionId, nextNode, { envelope, files, earlierSteps: priorNodeSummaries, rules: missionConstraints.rawClauses, unchecked: missionConstraints.unparsedNegativeClauses, extraNotes });
-
     const cannotDo = cannotDoReason(parsedNodeScopedInputs);
-    if (cannotDo !== null && nextNode.irreversible_gate === 1) {
-      return this.endWithoutChange(missionId, nextNode.node_id, "NEEDS_CLEARER_GOAL", cannotDo);
-    }
     const mayChange =
       cannotDo === null &&
       nothingToDoReason(parsedNodeScopedInputs) === null &&
       (nextNode.capability === "build_fix" || nextNode.capability === "CodeAct" || isMutatingHtnNode(specOf(nextNode)));
-    if (mayChange) {
+    if (mayChange || preExecViolation) {
       // Half a goal is not started: the part that can't be done is said before anything changes.
       for (const later of nodes) {
         const reason = isSettled(later) ? null : cannotDoReason(inputsOf(later));
         if (reason !== null) return this.endWithoutChange(missionId, later.node_id, "NEEDS_CLEARER_GOAL", reason);
       }
+    }
+    if (preExecViolation) {
+      return this.suspendForConstraintViolation(missionId, nextNode.node_id, preExecViolation);
+    }
+
+    const files = this.openFiles(envelope, workerExecutor.getExclusionPolicy?.());
+    const askForApproval = (extraNotes: readonly string[] = []): Promise<StepMissionResult> =>
+      this.askForApproval(missionId, nextNode, { envelope, files, rules: missionConstraints.rawClauses, unchecked: missionConstraints.unparsedNegativeClauses, extraNotes });
+
+    if (cannotDo !== null && nextNode.irreversible_gate === 1) {
+      return this.endWithoutChange(missionId, nextNode.node_id, "NEEDS_CLEARER_GOAL", cannotDo);
+    }
+    if (mayChange) {
+      const command = parsedNodeScopedInputs["command"] ?? reconstructSpecCommand(parsedNodeScopedInputs["commandSpec"]);
       const mustAsk =
         missionConstraints.unparsedNegativeClauses.length > 0 ||
+        (typeof command === "string" && rulesOpenForCommand(command, missionConstraints).length > 0) ||
         (envelope.payload.irreversibilitySuspendGates && nextNode.irreversible_gate === 1);
       if (mustAsk && nextNode.approval_status !== "approved") return askForApproval();
     }
@@ -945,7 +947,7 @@ export class DurableHtnEngine {
     let approvedChanges: readonly ApprovedChange[] | undefined;
     if (nextNode.approval_status === "approved") {
       try {
-        const plan = planStepEdits(parsedNodeScopedInputs, files, priorNodeSummaries);
+        const plan = planStepEdits(parsedNodeScopedInputs, files);
         if (plan) {
           approvedChanges = parseApprovalPreviewJson(nextNode.approval_preview_json)?.changes;
           if (!approvedChanges) return askForApproval(["You approved this step before, but not this exact change, so I ask once more."]);
@@ -1028,7 +1030,6 @@ export class DurableHtnEngine {
       allowedWriteRoots: envelope.payload.allowedWriteRoots,
       scopedInputs: parsedNodeScopedInputs,
       groundTruthWorkspaceFingerprint: wsInspect.fingerprint,
-      priorNodeSummaries,
       missionGoal: envelope.payload.goal,
       ...(approvedChanges ? { approvedChanges } : {}),
       assertPathWithinEnvelope: (targetPath: string): string => {
@@ -1461,7 +1462,6 @@ export class DurableHtnEngine {
     context: {
       readonly envelope: SignedMissionEnvelope;
       readonly files: MissionFiles;
-      readonly earlierSteps: Readonly<Record<string, string>>;
       /** Every restriction in the goal, in its own words. */
       readonly rules: readonly string[];
       /** The ones no rule could be made of. */
@@ -1484,7 +1484,7 @@ export class DurableHtnEngine {
     try {
       prepared = prepareStepApproval(
         { title: node.title, scopedInputs: inputsOf(node) },
-        { files: context.files, root: context.envelope.payload.allowedWriteRoots[0] ?? "", earlierSteps: context.earlierSteps, extraNotes: notes },
+        { files: context.files, root: context.envelope.payload.allowedWriteRoots[0] ?? "", extraNotes: notes },
       );
     } catch (err) {
       if (err instanceof MissionEnvelopeError) return this.suspendForEnvelopeViolation(missionId, node.node_id, err.message);
@@ -1556,6 +1556,10 @@ export class DurableHtnEngine {
       ...new Set([
         ...skipped,
         ...partsNotDone(nodes.map(inputsOf)),
+        ...done.flatMap((n) => {
+          const query = inputsOf(n)["query"];
+          return typeof query === "string" && FOUND_NOTHING_RE.test(n.last_output_summary ?? "") ? [`I found nothing for "${query}".`] : [];
+        }),
         ...(onlyLooked && didSomething ? ["I only looked, so nothing was changed. To have what is in a file written down, write for example: Write a summary of notes.txt to report.md."] : []),
       ]),
     ].join(" ");

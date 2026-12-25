@@ -268,11 +268,11 @@ function slowTurn(onTurn: Turn): SlowPhone {
 }
 
 describe("the words of a reply on their way to the talker", () => {
-  it("come out as they went in when a talker joins the pieces again", async () => {
-    const streams: AsyncIterable<string>[] = [];
+  it("come out as they went in, for one place to decide what is said of them", async () => {
+    const streams: Iterable<string>[] = [];
     const coordinator = {
       getStatus: () => ({ enabled: true, realTtsBackendAvailable: true }),
-      streamThinkerToTalker: (input: { tokenStream: AsyncIterable<string> }) => {
+      streamThinkerToTalker: (input: { tokenStream: Iterable<string> }) => {
         streams.push(input.tokenStream);
         return Promise.resolve();
       },
@@ -286,10 +286,8 @@ describe("the words of a reply on their way to the talker", () => {
       preferZeroVramTts: false,
       signal: new AbortController().signal,
     });
-    const pieces: string[] = [];
-    for await (const piece of streams[0] ?? []) pieces.push(piece);
-    expect(pieces.join("")).toBe(text);
-    expect(pieces.length).toBeGreaterThan(2);
+    // Whole: a piece cut off beforehand could be the half of something that is not to be said.
+    expect(streams.map((stream) => [...stream])).toEqual([[text]]);
   });
 });
 

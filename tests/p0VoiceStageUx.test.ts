@@ -10,7 +10,8 @@ import type { SpokenAudio, VoiceBackend } from "../src/core/voice/backend.ts";
 import { Qwen3StreamingTtsBackend } from "../src/core/voice/experimentalMultilingualVoice.ts";
 import { hasRecognizedSpeechText, Listener } from "../src/core/voice/listener.ts";
 import { OnnxVoice } from "../src/core/voice/onnxVoice.ts";
-import { Speaker, ThinkBlockStripper } from "../src/core/voice/speaker.ts";
+import { SettledReply, settledText } from "../src/core/voice/settledReply.ts";
+import { Speaker } from "../src/core/voice/speaker.ts";
 import {
   computeProsodyModulation,
   createVoiceController,
@@ -23,16 +24,13 @@ import {
   computeWakeUpGreetingState,
 } from "../src/renderer/src/conversation.ts";
 import type { VoiceEvent, VoicePlaybackAck } from "../src/shared/ipc.ts";
-import {
-  detectActivePosture,
-  planHonestVoicePreview,
-  POSTURE_PRESETS,
-} from "../src/shared/settings.ts";
+import { detectActivePosture, POSTURE_PRESETS } from "../src/shared/settings.ts";
 import {
   audioToFormantVisemes,
   ScheduledVisemeTimeline,
   textToVisemes,
 } from "../src/shared/visemes.ts";
+import { planHonestVoicePreview } from "../src/shared/voicePreview.ts";
 import { readModuleTree } from "./helpers/readModuleTree.ts";
 import { pointerOnNothing } from "./helpers/pointerOffDesktop.ts";
 
@@ -112,7 +110,7 @@ afterEach(async () => {
 
 describe("V-1 & A-1: True Streaming TTS, <think> Stripping, Chunk Resilience & AudioContext Visemes", () => {
   it("strips <think>...</think> blocks across split deltas and unclosed tags BEFORE SentenceSplitter", () => {
-    const stripper = new ThinkBlockStripper();
+    const stripper = new SettledReply();
     const parts = [
       "Hello ",
       "<thi",
@@ -122,9 +120,9 @@ describe("V-1 & A-1: True Streaming TTS, <think> Stripping, Chunk Resilience & A
     ];
     let visible = "";
     for (const part of parts) {
-      visible += stripper.push(part);
+      visible += settledText(stripper.push(part));
     }
-    visible += stripper.flush();
+    visible += settledText(stripper.end());
     expect(visible).toBe("Hello Captain! ");
   });
 
@@ -736,6 +734,12 @@ describe("A-2, A-3a & R-4a: 5-Capsule CPU Hit-Testing, Composed Click-Through, C
     const torsoHit = hitTestAvatarCapsules(140, 172, capsules, vp, w, h);
     expect(torsoHit.hit).toBe(true);
     expect(torsoHit.capsule).toBe("torso");
+
+    // Long hair hangs beside her arms, 0.3 of her height from her middle; farther out is nothing.
+    expect(hitTestAvatarCapsules(56, 172, capsules, vp, w, h).capsule).toBe("leftArm");
+    expect(hitTestAvatarCapsules(224, 172, capsules, vp, w, h).capsule).toBe("rightArm");
+    expect(hitTestAvatarCapsules(28, 172, capsules, vp, w, h).hit).toBe(false);
+    expect(hitTestAvatarCapsules(252, 172, capsules, vp, w, h).hit).toBe(false);
 
     // Top-left empty corner must miss cleanly -> pass-through!
     const cornerMiss = hitTestAvatarCapsules(8, 8, capsules, vp, w, h);

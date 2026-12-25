@@ -24,12 +24,12 @@ import {
   sanitizeVisionOutput,
   type VisionDescribeOptions,
 } from "../visionSidecar.ts";
-import { chatSlotOf } from "./chatSlot.ts";
 import {
   prepareMultimodalUserContent,
   scrubMultimodalAudioParts,
   validateOmniAudioEnvelope,
 } from "./omniAudio.ts";
+import { slotForOther } from "./otherSlot.ts";
 import {
   buildStaticBasePrefixSlotFileName,
   STATIC_BASE_PREFIX_SLOT_FILE_RE,
@@ -109,7 +109,6 @@ export async function runManagedStatelessVerifier(
     { role: "system", content: system },
     { role: "user", content: user },
   ];
-  const slotId = chatSlotOf(conn).forOther(conn, host.slot0FlushGuard, messages, 96);
   const body: Record<string, unknown> = {
     model: input.modelId?.trim() || conn.modelId,
     messages,
@@ -118,6 +117,7 @@ export async function runManagedStatelessVerifier(
     stream: false,
   };
   return runHostActiveTurn(host, "stateless", async () => {
+    const slotId = await slotForOther(host, conn, messages, 96, [], input.signal);
     try {
       const res = await host.postChatCompletion(conn, body, input.signal, "application/json", {
         enableThinking: false,
@@ -193,9 +193,10 @@ export async function executeManagedComplete(
   };
 
   return runHostActiveTurn(host, "chat", async () => {
+    const slotId = await slotForOther(host, conn, messages, maxTokens, tools, req.signal);
     const res = await host.postChatCompletion(conn, baseBody, req.signal, "application/json", {
       enableThinking: false,
-      slotId: chatSlotOf(conn).forOther(conn, host.slot0FlushGuard, messages, maxTokens, tools),
+      slotId,
       cachePrompt: true,
     });
     const data = (await res.json()) as {
@@ -306,8 +307,8 @@ export async function executeManagedCompleteMultimodal(
     { role: "user" as const, content: parts },
   ];
   const maxTokens = req.maxTokens ?? 1024;
-  const statelessSlot = chatSlotOf(conn).forOther(conn, host.slot0FlushGuard, messages, maxTokens);
   const executeRequest = async (): Promise<ProviderResponse> => {
+    const slotId = await slotForOther(host, conn, messages, maxTokens, [], req.signal);
     const res = await host.postChatCompletion(
       conn,
       {
@@ -321,7 +322,7 @@ export async function executeManagedCompleteMultimodal(
       "application/json",
       {
         enableThinking: false,
-        slotId: statelessSlot,
+        slotId,
         cachePrompt: false,
       },
     );
@@ -420,8 +421,8 @@ export async function executeManagedDescribeImage(
     }
   }
 
-  const statelessSlot = chatSlotOf(conn).forOther(conn, host.slot0FlushGuard, messages, 512);
   const executeDescribe = async (): Promise<string | null> => {
+    const slotId = await slotForOther(host, conn, messages, 512, [], options.signal);
     const res = await host.postChatCompletion(
       conn,
       {
@@ -435,7 +436,7 @@ export async function executeManagedDescribeImage(
       "application/json",
       {
         enableThinking: false,
-        slotId: statelessSlot,
+        slotId,
         cachePrompt: false,
       },
     );

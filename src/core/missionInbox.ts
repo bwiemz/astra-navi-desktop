@@ -23,6 +23,7 @@ import {
   type MissionInboxVerifiedOutcome,
   type WhereWereWeReport,
 } from "../shared/missionInbox.ts";
+import { undoWords } from "../shared/undoWords.ts";
 import { writeFileDurably } from "./durableFile.ts";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { ApprovalAnswerOutcome, ApprovalCard } from "./missionApproval.ts";
@@ -1452,12 +1453,15 @@ export class MissionInboxStore {
       };
     }
 
-    if (item.status === "undone" && item.snapshotIds.length === 0) {
+    if ((item.status === "undone" || item.lastUndoSummary) && item.snapshotIds.length === 0) {
       return {
         ok: false,
         action: "undo",
         taskId: item.taskId,
-        message: `"${item.title}" was already undone.`,
+        message:
+          item.status === "undone"
+            ? `"${item.title}" was already undone.`
+            : `"${item.title}" can't be undone any further than it was.`,
         snapshot: this.snapshot(),
       };
     }
@@ -1472,43 +1476,46 @@ export class MissionInboxStore {
 
     if (item.snapshotIds.length > 0 && undoFn) {
       const toUndo = [...item.snapshotIds].reverse();
-      const restoredPaths: string[] = [];
-      const removedPaths: string[] = [];
-      const skippedPaths: { path: string; reason: string }[] = [];
+      const results: Omit<UndoResult, "backend" | "snapshotId">[] = [];
       const undoneIds: string[] = [];
       let failureError: string | undefined;
+      let stays = false;
 
       for (const snapshotId of toUndo) {
         try {
           const result = await undoFn(snapshotId, cloneItem(item));
-          if (!result.ok) {
-            failureError = result.error ?? `Undo failed for snapshot ${snapshotId}.`;
-            break;
+          results.push(result);
+          // One of which more may come back keeps its place here, to be tried again. What came
+          // before it is undone all the same: an undo leaves alone what is not as that change
+          // left it.
+          if (result.ok || result.finished || result.stopped === "already") {
+            undoneIds.push(snapshotId);
+            stays ||= !result.ok && (result.partial === true || result.skippedPaths.length > 0);
+          } else if (!result.unchanged) {
+            failureError ??= result.error ?? `Undo failed for snapshot ${snapshotId}.`;
           }
-          undoneIds.push(snapshotId);
-          restoredPaths.push(...result.restoredPaths);
-          removedPaths.push(...result.removedPaths);
-          skippedPaths.push(...result.skippedPaths);
         } catch (error) {
-          failureError = error instanceof Error ? error.message : String(error);
-          break;
+          failureError ??= error instanceof Error ? error.message : String(error);
+          results.push({ ok: false, restoredPaths: [], removedPaths: [], skippedPaths: [] });
         }
       }
 
       const undoReport: MissionInboxUndoReport = {
         snapshotIds: undoneIds,
-        restoredPaths,
-        removedPaths,
-        skippedPaths,
+        restoredPaths: results.flatMap((result) => result.restoredPaths),
+        removedPaths: results.flatMap((result) => result.removedPaths),
+        skippedPaths: results.flatMap((result) => result.skippedPaths),
         ...(failureError ? { error: failureError } : {}),
       };
 
-      if (failureError && undoneIds.length === 0) {
+      const summary = `"${item.title}": ${undoWords(results)}`;
+      const changedFiles = undoReport.restoredPaths.length + undoReport.removedPaths.length > 0;
+      if (undoneIds.length === 0 && !changedFiles) {
         return {
           ok: false,
           action: "undo",
           taskId: item.taskId,
-          message: `Could not undo "${item.title}": ${failureError}`,
+          message: summary,
           snapshot: this.snapshot(),
           undo: undoReport,
         };
@@ -1516,26 +1523,24 @@ export class MissionInboxStore {
 
       const now = this.nowIso();
       item.snapshotIds = item.snapshotIds.filter((id) => !undoneIds.includes(id));
-      item.status = "undone";
-      item.undoneAt = now;
+      // A task that is only partly undone is not shown as undone.
+      if (!failureError && !stays) {
+        item.status = "undone";
+        item.undoneAt = now;
+      }
       item.updatedAt = now;
       item.nextDecision = null;
-      const totalChanged = restoredPaths.length + removedPaths.length;
-      const summary =
-        totalChanged > 0
-          ? `Undid "${item.title}": restored ${restoredPaths.length} file(s), removed ${removedPaths.length} file(s).`
-          : `Undid "${item.title}" (${undoneIds.length} snapshot${undoneIds.length === 1 ? "" : "s"}).`;
-      item.lastUndoSummary = summary;
+      item.lastUndoSummary = cleanText(summary);
       this.lastActionableTaskId = item.taskId;
       this.updatedAt = now;
       this.emit();
       await this.persist();
 
       return {
-        ok: !failureError,
+        ok: !failureError && results.some((result) => result.ok),
         action: "undo",
         taskId: item.taskId,
-        message: failureError ? `${summary} Partial error: ${failureError}` : summary,
+        message: summary,
         snapshot: this.snapshot(),
         undo: undoReport,
       };

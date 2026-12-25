@@ -18,6 +18,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.EnumSet;
 import java.util.Set;
 import javax.net.ssl.HttpsURLConnection;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
@@ -41,6 +42,8 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         /** What was said is with the PC, and she has not begun to answer. */
         LIVE_WAITING,
         LIVE_SPEAKING,
+        /** She gave no answer, and what is written says why. The connection is still open. */
+        LIVE_QUIET,
         LIVE_DONE
     }
 
@@ -245,6 +248,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 mood = Portrait.Mood.HERE;
                 below = start;
                 break;
+            case LIVE_QUIET:
             case READY:
             default:
                 line = R.string.ptt_state_ready;
@@ -388,10 +392,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 to(State.LIVE_SPEAKING, "");
                 break;
             case INTERRUPTED:
-                to(State.LIVE_DONE, activity.getString(R.string.ptt_state_interrupted));
-                break;
-            case DONE:
-                to(State.LIVE_DONE, "");
+                to(State.LIVE_QUIET, activity.getString(R.string.ptt_state_interrupted));
                 break;
             case NOT_PAIRED:
                 to(State.READY, activity.getString(R.string.ptt_not_paired));
@@ -402,12 +403,31 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 if (activity.screens.top() == this) activity.screens.redraw();
                 break;
             case UNREACHABLE:
-                to(State.READY, activity.getString(R.string.ptt_unreachable));
+                if (!keepAnswer()) to(State.READY, activity.getString(R.string.ptt_unreachable));
                 break;
             case CLOSED:
             default:
-                if (state != State.READY) to(State.READY, "");
+                if (!keepAnswer() && state != State.READY) to(State.READY, "");
                 break;
+        }
+    }
+
+    /** What she said is still to be read when the connection ends after it. */
+    private boolean keepAnswer() {
+        if (state != State.LIVE_DONE || words.isEmpty()) return false;
+        to(State.REPLIED, words);
+        return true;
+    }
+
+    /** The PC sends her words when she has said them; those that it only writes come on her page. */
+    @Override
+    public void answered(String heard, String reply) {
+        if (!reply.isEmpty() || state == State.LIVE_SPEAKING) {
+            to(State.LIVE_DONE, reply);
+        } else if (heard.isEmpty()) {
+            to(State.LIVE_QUIET, activity.getString(R.string.ptt_voice_unclear));
+        } else {
+            to(State.LIVE_DONE, activity.getString(R.string.ptt_heard_you));
         }
     }
 
@@ -416,10 +436,8 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         activity.cancelVoiceNow();
         activity.stopOpusVoiceStream();
         activity.pttSpeechHelper.stop();
-        if (state != State.SENDING && state != State.THINKING) {
-            state = State.READY;
-            words = "";
-        }
+        // Drawn now: when the app comes back to the front this screen is not drawn anew.
+        if (state != State.SENDING && state != State.THINKING) to(State.READY, "");
     }
 
     // ---------------------------------------------------------------------------- what is sent
@@ -431,43 +449,70 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         written.input.setText("");
         to(State.SENDING, "");
         Log.i(TAG, "PTT state=sending source=native promptLen=" + text.length());
-        run(() -> askInWriting(text), "astra-native-ptt-text");
+        ForPc pc = ForPc.message();
+        Outbox.Message message = Outbox.Message.of(text);
+        run(() -> settle(pc, () -> askInWriting(message, pc)), "astra-native-ptt-text");
+    }
+
+    /** Asks, and then either way nothing of it is under way any more. */
+    private void settle(ForPc pc, Runnable ask) {
+        try {
+            ask.run();
+        } finally {
+            pc.arrived();
+        }
+        // This phone went to another PC: neither the words nor the answer have a place here now.
+        if (!pc.still()) show(State.READY, "");
     }
 
     /** Words that cannot be answered now are not lost: they wait on this phone and go out later. */
-    private void askInWriting(String text) {
-        Reply reply;
+    private void askInWriting(Outbox.Message message, ForPc pc) {
+        Reply answer;
         try {
+            JSONObject body = new JSONObject().put("id", message.id).put("text", message.text);
             // The PC takes up to eight seconds, and then says itself that the answer comes later.
-            reply = post(new JSONObject().put("text", text).put("waitForReplyMs", 8_000), 10_000);
+            answer = post(body.put("waitForReplyMs", 8_000), 10_000, pc);
         } catch (Exception err) {
-            reply = Reply.failed(err.getClass().getSimpleName());
+            answer = Reply.failed(err.getClass().getSimpleName(), false);
         }
+        final Reply reply = answer;
+        if (!pc.still()) return;
         if (reply.ok) {
             replied(reply, "station");
             return;
         }
         if (activity.address() != null && reply.needsSignIn && isThere()) {
             // Her page takes what waits here with it as soon as the person has signed in.
-            activity.enqueueNativeOutbox(text);
-            show(State.READY, activity.getString(R.string.ptt_sign_in_written));
+            if (pc.whileStill(() -> Outbox.keep(activity.prefs, message))) {
+                show(State.READY, activity.getString(R.string.ptt_sign_in_written));
+            }
             return;
         }
-        markAway(reply.reason);
+        if (reply.refused) {
+            // It is there and does not take the words now. This phone has nothing to add to that.
+            leaveForPc(message, pc);
+            return;
+        }
+        if (!pc.whileStill(() -> markAway(reply.reason))) return;
         if (OnDeviceLlmEngine.findModelFile(activity) == null) {
-            leaveForPc(text);
+            leaveForPc(message, pc);
             return;
         }
         show(State.THINKING, activity.getString(R.string.offline_chat_thinking));
         OnDeviceLlmEngine.ReplyResult res =
                 OnDeviceLlmEngine.generateOfflineReply(
                         activity,
-                        text,
+                        message.text,
                         64,
                         partial -> show(State.THINKING, partial));
         final boolean good = res.ok && !res.reply.isEmpty();
         if (good) {
-            OfflineTurnQueue.enqueue(activity, text, res.reply, "offline", res.modelName);
+            if (!pc.whileStill(
+                    () ->
+                            OfflineTurnQueue.enqueue(
+                                    activity, message.text, res.reply, "offline", res.modelName))) {
+                return;
+            }
             refreshWidgets();
         }
         int queued = CompanionStateStore.refreshOfflineCache(activity).queuedTurnCount;
@@ -486,7 +531,7 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                         + " queued="
                         + queued);
         if (!good) {
-            leaveForPc(text);
+            leaveForPc(message, pc);
             return;
         }
         activity.root.post(
@@ -497,9 +542,12 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                 });
     }
 
-    /** Keeps the words for the PC and opens the screen that shows them and can take them back. */
-    private void leaveForPc(String text) {
-        activity.enqueueNativeOutbox(text);
+    /**
+     * Keeps the words for the PC and opens the screen that shows them and can take them back. The
+     * PC may have them already, when only its answer did not come: it knows them by their id.
+     */
+    private void leaveForPc(Outbox.Message message, ForPc pc) {
+        if (!pc.whileStill(() -> Outbox.keep(activity.prefs, message))) return;
         activity.root.post(
                 () -> {
                     if (!activity.alive()) return;
@@ -511,22 +559,27 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
     private void sendVoice(byte[] wav) {
         to(State.SENDING, "");
         Log.i(TAG, "PTT state=sending source=native-audio bytes=" + wav.length);
-        run(() -> askAloud(wav), "astra-native-ptt-audio");
+        ForPc pc = ForPc.message();
+        run(() -> settle(pc, () -> askAloud(wav, pc)), "astra-native-ptt-audio");
     }
 
-    private void askAloud(byte[] wav) {
-        Reply reply;
+    private void askAloud(byte[] wav, ForPc pc) {
+        Reply answer;
         try {
-            reply =
+            answer =
                     post(
                             new JSONObject()
                                     .put("audioBase64", Base64.encodeToString(wav, Base64.NO_WRAP))
                                     .put("mimeType", "audio/wav")
-                                    .put("waitForReplyMs", 8_000),
-                            10_000);
+                                    .put("waitForReplyMs", 12_000),
+                            // Making out the words is part of that wait, and may take longer.
+                            25_000,
+                            pc);
         } catch (Exception ignored) {
-            reply = Reply.failed("encode-error");
+            answer = Reply.failed("encode-error", false);
         }
+        final Reply reply = answer;
+        if (!pc.still()) return;
         if (reply.ok) {
             replied(reply, "native-audio");
             return;
@@ -535,8 +588,14 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             show(State.READY, activity.getString(R.string.ptt_sign_in));
             return;
         }
-        markAway(reply.reason);
-        OfflineSttBridge.OfflineAudioResult heard = OfflineSttBridge.handleOfflinePttWav(activity, wav);
+        if (reply.refused || reply.sent) {
+            sayInstead(reply.sent ? R.string.ptt_voice_unanswered : reply.why, reply.refused);
+            return;
+        }
+        if (!pc.whileStill(() -> markAway(reply.reason))) return;
+        OfflineSttBridge.OfflineAudioResult heard =
+                OfflineSttBridge.handleOfflinePttWav(activity, wav, pc);
+        if (!pc.still()) return;
         refreshWidgets();
         Log.i(
                 TAG,
@@ -544,17 +603,25 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
                         + heard.handledByNative
                         + " replyLen="
                         + heard.reply.length());
-        final boolean good = heard.handledByNative && !heard.reply.isEmpty();
+        if (!heard.handledByNative || heard.reply.isEmpty()) {
+            sayInstead(R.string.ptt_voice_lost, true);
+            return;
+        }
         activity.root.post(
                 () -> {
                     if (!activity.alive()) return;
-                    if (good) {
-                        to(State.REPLIED, heard.reply);
-                        readAloud(heard.reply);
-                        return;
-                    }
-                    to(State.READY, activity.getString(R.string.ptt_voice_lost));
-                    writing.open(true);
+                    to(State.REPLIED, heard.reply);
+                    readAloud(heard.reply);
+                });
+    }
+
+    /** @param typing whether to offer the field: not when the PC may have the words already */
+    private void sayInstead(int why, boolean typing) {
+        activity.root.post(
+                () -> {
+                    if (!activity.alive()) return;
+                    to(State.READY, activity.getString(why));
+                    if (typing) writing.open(true);
                 });
     }
 
@@ -611,34 +678,88 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
         final String mood;
         final String reason;
         final boolean needsSignIn;
+        /** The PC is there and said no, for another reason than a missing sign-in. */
+        final boolean refused;
+        /** What to say of a recording when it is refused. */
+        final int why;
+        /** All of it went out and nothing came back: she may have the words. */
+        final boolean sent;
 
-        private Reply(boolean ok, String words, String mood, String reason, boolean needsSignIn) {
+        private Reply(
+                boolean ok,
+                String words,
+                String mood,
+                String reason,
+                boolean needsSignIn,
+                int why,
+                boolean sent) {
             this.ok = ok;
             this.words = words;
             this.mood = mood;
             this.reason = reason;
             this.needsSignIn = needsSignIn;
+            this.refused = why != 0;
+            this.why = why;
+            this.sent = sent;
         }
 
-        static Reply failed(String reason) {
-            return new Reply(false, "", "", reason, false);
+        static Reply answer(String words, String mood) {
+            return new Reply(true, words, mood, "ok", false, 0, false);
+        }
+
+        static Reply signIn(String reason) {
+            return new Reply(false, "", "", reason, true, 0, false);
+        }
+
+        static Reply refused(int status, String need) {
+            int why =
+                    "speech-model".equals(need)
+                            ? R.string.ptt_voice_no_model
+                            : status == 422
+                                    ? R.string.ptt_voice_unclear
+                                    : status == 429
+                                            ? R.string.ptt_voice_too_many
+                                            : R.string.ptt_voice_failed;
+            return new Reply(false, "", "", "http-" + status, false, why, false);
+        }
+
+        static Reply failed(String reason, boolean sent) {
+            return new Reply(false, "", "", reason, false, 0, sent);
+        }
+    }
+
+    private static String whatWouldHelp(HttpsURLConnection conn) {
+        try {
+            return new JSONObject(StationUiKit.readStreamFully(conn.getErrorStream())).optString("need");
+        } catch (JSONException saysNothing) {
+            return "";
         }
     }
 
     /** Asks her over the pinned connection, as the person who is signed in. Not on the main thread. */
-    private Reply post(JSONObject body, int readTimeoutMs) {
-        String at = activity.address();
-        String fp = activity.prefs.getString(MainActivity.KEY_FINGERPRINT, null);
-        String bearer = TokenVault.getToken(activity.prefs, MainActivity.KEY_ALERT_TOKEN);
-        String session = TokenVault.getToken(activity.prefs, MainActivity.KEY_SESSION_TOKEN);
+    private Reply post(JSONObject body, int readTimeoutMs, ForPc pc) {
+        // All four of one PC: its address with another one's token would go to the wrong place.
+        String[] pass = new String[4];
+        pc.whileStill(
+                () -> {
+                    pass[0] = activity.address();
+                    pass[1] = activity.prefs.getString(MainActivity.KEY_FINGERPRINT, null);
+                    pass[2] = TokenVault.getToken(activity.prefs, MainActivity.KEY_ALERT_TOKEN);
+                    pass[3] = TokenVault.getToken(activity.prefs, MainActivity.KEY_SESSION_TOKEN);
+                });
+        String at = pass[0];
+        String fp = pass[1];
+        String bearer = pass[2];
+        String session = pass[3];
         if (at == null
                 || fp == null
                 || bearer == null
                 || bearer.isEmpty()
                 || session == null
                 || !MainActivity.UNLOCK_KEY.matcher(session).matches()) {
-            return new Reply(false, "", "", "unpaired-or-no-session", true);
+            return Reply.signIn("unpaired-or-no-session");
         }
+        boolean sent = false;
         HttpsURLConnection conn = null;
         try {
             conn = PinnedTls.openPinned(at, fp, "/api/companion/ptt");
@@ -655,21 +776,19 @@ final class TalkScreen implements ScreenStack.Screen, OpusStreamCoordinator.Watc
             try (OutputStream out = conn.getOutputStream()) {
                 out.write(payload);
             }
+            sent = true;
             int status = conn.getResponseCode();
             if (status >= 200 && status < 300) {
                 JSONObject json =
                         new JSONObject(StationUiKit.readStreamFully(conn.getInputStream()));
                 String mood = json.optString("mood", "").trim();
-                return new Reply(
-                        true,
-                        json.optString("reply", "").trim(),
-                        mood.isEmpty() ? "happy" : mood,
-                        "ok",
-                        false);
+                return Reply.answer(
+                        json.optString("reply", "").trim(), mood.isEmpty() ? "happy" : mood);
             }
-            return new Reply(false, "", "", "http-" + status, status == 401);
+            if (status == 401) return Reply.signIn("http-401");
+            return Reply.refused(status, whatWouldHelp(conn));
         } catch (Exception err) {
-            return Reply.failed(err.getClass().getSimpleName());
+            return Reply.failed(err.getClass().getSimpleName(), sent);
         } finally {
             if (conn != null) conn.disconnect();
         }

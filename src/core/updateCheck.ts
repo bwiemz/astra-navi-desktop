@@ -983,8 +983,12 @@ function plainFailureReason(
       );
     }
   }
-  return release.newestListed
-    ? `The newest release v${version} could not be checked because ${plainSkipReason(failure)}.`
+  if (release.newestListed) {
+    return `The newest release v${version} could not be checked because ${plainSkipReason(failure)}.`;
+  }
+  return seenVersion !== undefined
+    ? `No update is offered (rollback protection). The newest release published now is v${version}, but it was signed ` +
+        `before v${seenVersion}, which this app has already seen.`
     : null;
 }
 

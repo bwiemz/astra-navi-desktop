@@ -476,6 +476,8 @@ export interface OrderDeps {
     plain: string;
     reason?: "matched" | "expired" | "stopped";
   }): void;
+  /** The list is another one now, or says something new: also after every look. */
+  onChange?(): void;
   userAddress?(): string;
   now?(): Date;
 }
@@ -995,6 +997,7 @@ export class StandingOrders {
         store.run("DELETE FROM standing_orders");
         for (const order of this.orders) this.insertOrder(store, order);
       });
+      this.deps.onChange?.();
       return Promise.resolve();
     }
 
@@ -1007,7 +1010,8 @@ export class StandingOrders {
         await mkdir(dirname(file), { recursive: true });
         await writeFileDurably(file, payload);
       })
-      .catch((error: unknown) => console.warn("[orders] could not save:", error));
+      .catch((error: unknown) => console.warn("[orders] could not save:", error))
+      .then(() => this.deps.onChange?.());
     return this.writeChain;
   }
 }

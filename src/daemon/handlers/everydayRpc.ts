@@ -3,7 +3,7 @@ import type { ApprovalDesk } from "../../core/missionApproval.ts";
 import { memoryInspectorItem } from "../../core/learned.ts";
 import { NOTE_KINDS, type MemoryKind, type MemoryStore } from "../../core/memory.ts";
 import type { ReminderStore } from "../../core/reminders.ts";
-import type { SnapshotUndoManager } from "../../core/snapshotUndo.ts";
+import type { SnapshotRecord, SnapshotUndoManager } from "../../core/snapshotUndo.ts";
 import { orderSentence, type StandingOrders } from "../../core/standingOrders.ts";
 import {
   ACTIVITY_PAGE,
@@ -17,6 +17,7 @@ import {
   type ReminderList,
   type SnoozeChoice,
 } from "../../shared/everyday.ts";
+import { undoWords } from "../../shared/undoWords.ts";
 import type { DaemonRpcHandler } from "../ipcServer.ts";
 
 /** What these answer themselves; correcting and forgetting a note is the memory subsystem's. */
@@ -67,7 +68,15 @@ export function snoozedUntil(dueAt: string, by: SnoozeChoice, now: Date): Date {
   return until;
 }
 
-/** Which of these changes can be taken back: a copy from before is still kept and not used yet. */
+/** What became of each of these copies from before a change. */
+function undoState({ undoneAt, undoneBut, putBack }: SnapshotRecord): ActivityUndoState | null {
+  if (!undoneAt) return putBack ? "partly" : "possible";
+  if (!undoneBut) return "undone";
+  // Nothing could be put back, and nothing ever will be: there is nothing to say of an undo.
+  return putBack ? "undoneInPart" : null;
+}
+
+/** Which of these changes can be taken back, or were: those of which a copy is still kept. */
 async function undoStates(
   entries: readonly ActionEntry[],
   undo: Pick<SnapshotUndoManager, "listSnapshots"> | null,
@@ -77,8 +86,8 @@ async function undoStates(
   if (wanted.size === 0 || !undo) return states;
   // Without her data opened no copy is kept, and none can be listed: then nothing is offered.
   for (const record of await undo.listSnapshots(MAX_ACTIVITY).catch(() => [])) {
-    if (!wanted.has(record.snapshotId)) continue;
-    states.set(record.snapshotId, record.undoneAt ? "undone" : "possible");
+    const state = wanted.has(record.snapshotId) ? undoState(record) : null;
+    if (state !== null) states.set(record.snapshotId, state);
   }
   return states;
 }
@@ -212,32 +221,7 @@ export function buildEverydayRpcHandlers(
         return { ok: false, message: "There is no copy from before this change." };
       }
       const result = await undo.undo(id, { asked: true, by: "user" });
-      const back = result.restoredPaths.length + result.removedPaths.length;
-      if (result.ok) {
-        return {
-          ok: true,
-          message: `Undone. ${back === 1 ? "One file is" : `${back} files are`} as before.`,
-        };
-      }
-      const changedSince = result.conflicts?.length ?? 0;
-      if (back === 0) {
-        return {
-          ok: false,
-          message:
-            changedSince > 0
-              ? "Nothing was undone: the files were changed again since then."
-              : "Nothing was undone: the copy from before can't be used.",
-        };
-      }
-      // Those changed since are among the ones left alone.
-      const left = result.skippedPaths.length;
-      return {
-        ok: false,
-        message:
-          left === 0
-            ? `Only partly undone: ${back} put back. The copy from before did not hold everything.`
-            : `Only partly undone: ${back} put back, ${left} left alone${changedSince === left ? " because they were changed again since then" : ""}.`,
-      };
+      return { ok: result.ok, message: undoWords([result]) };
     },
     "memory.list": () => {
       const memory = deps.getMemory();

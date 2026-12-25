@@ -245,6 +245,7 @@ export class IsolatedWorkspaceManager {
       homeDir: this.homeDir,
       now: this.now,
       ...(options.gitExec ? { gitExec: options.gitExec } : {}),
+      ...(options.worktreeNotes ? { notes: options.worktreeNotes } : {}),
       ...(options.worktreeApprovalSecret ? { approvalSecret: options.worktreeApprovalSecret } : {}),
       ...(options.platform ? { platform: options.platform } : {}),
     });
@@ -661,6 +662,14 @@ export class IsolatedWorkspaceManager {
     options: WorktreeCleanupOptions = {},
   ): Promise<WorktreeCleanupResult> {
     return this.gitWorktrees.cleanupWorktree(missionId, options);
+  }
+
+  /** Notes the owner's word that the programs he was shown, which his project's git names, are his. */
+  async acceptProjectPrograms(
+    missionId: string,
+    shown: Parameters<MissionWorktreeManager["acceptProjectPrograms"]>[1],
+  ): Promise<boolean> {
+    return !this.disposed && this.gitWorktrees.acceptProjectPrograms(missionId, shown);
   }
 
   /** Notes which process writes in a mission's worktree, for `leftoverWorkerState` after a crash. */

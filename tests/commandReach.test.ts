@@ -2,7 +2,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
 import {
   runsWithoutAsking,
@@ -11,12 +11,19 @@ import {
   type PolicyContext,
   type Verdict,
 } from "../src/core/permissions.ts";
+import type * as PrivateReach from "../src/core/permissions/reach/privateReach.ts";
 
 /**
  * A command can read a private folder without naming it: by searching the folder it is in, by
  * printing the repository's changes, or from a folder it moved to. Each line here is judged by
  * the real rules, against a repository with a private `taxes` folder in it.
  */
+
+/** What is said of each line, not how soon: many are judged at once, and on busy machines. */
+vi.mock("../src/core/permissions/reach/privateReach.ts", async (original) => ({
+  ...(await original<typeof PrivateReach>()),
+  PATIENCE_MS: 60_000,
+}));
 
 const SECRET = "SSN-478-22-9911";
 /** Windows words a line differently; what bash does is checked where bash is the shell. */
@@ -177,6 +184,11 @@ const REFUSED = {
     "read T <<< taxes; cat $T/2026.txt",
   ],
   "the repository's changes": [
+    "git diff -- '*.txt'",
+    "git diff -- ':(icase)*.TXT'",
+    "git log -p -- '*.txt'",
+    "git show HEAD -- '*.txt'",
+    "git grep SSN -- '*.txt'",
     "git diff",
     "git show",
     "git log -p",
@@ -273,11 +285,6 @@ const REFUSED = {
 
 /** Whether these read the private folder is known only as they run. */
 const NAMED = [
-  "git diff -- '*.txt'",
-  "git diff -- ':(icase)*.TXT'",
-  "git log -p -- '*.txt'",
-  "git show HEAD -- '*.txt'",
-  "git grep SSN -- '*.txt'",
   "git grep --untracked SSN -- '*.txt'",
   // By the time these run, git knows of more than now.
   "git add . && git status -v; git reset -q",
@@ -410,14 +417,16 @@ describe.skipIf(!onPosix)("a private folder that a command reads without naming 
 
   it("is named by where it is when the rule only gives its name", async () => {
     const anywhere = { ...ruled, exclusionPolicy: policy("**/taxes/**") };
-    const verdict = await judge("git diff -- '*.txt'", anywhere);
+    const verdict = await judge("cat */2026.txt", anywhere);
     expect(verdict).toMatchObject({
       decision: "ask",
       reason: expect.stringContaining('may include "taxes", which your privacy rule "**/taxes/**"'),
     });
-    await expect(judge("git diff", anywhere)).rejects.toThrow(
-      'includes excluded path "**/taxes/**"',
-    );
+    for (const line of ["git diff", "git diff -- '*.txt'"]) {
+      await expect(judge(line, anywhere), line).rejects.toThrow(
+        'is from "taxes" too, and so includes excluded path "**/taxes/**"',
+      );
+    }
     expect(await answerTo("git diff --stat", anywhere)).toBe("left");
   });
 

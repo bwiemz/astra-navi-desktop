@@ -1,4 +1,3 @@
-import { lstat, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 import { QUESTION_WORDS } from "../shared/plainWords.ts";
@@ -15,13 +14,13 @@ import { changesSomething, commandEffect, type PolicyContext } from "./permissio
 import { TOOLS_DEF as TOOLS } from "./permissions/toolsAndSets.ts";
 import {
   buildActionPreview,
-  canonical,
-  isBroadPath,
   isPrivatePath,
   isSensitivePath,
+  SENSITIVE_REASON,
   type ActionPreview,
 } from "./riskRules.ts";
-import { analyzeCommandSnapshotTargets, cmdSegments } from "./shellSnapshotTargets.ts";
+import { cmdSegments } from "./shellSnapshotTargets.ts";
+import { planCommandCopies, planUndoCopies } from "./snapshotUndo/capturePlan.ts";
 import { hasUnseen, withoutUnseen } from "./unseen.ts";
 import {
   commandsIn,
@@ -96,7 +95,10 @@ export interface QuestionAbout {
   /** The question the app itself puts when nothing better is certain. */
   title: string;
   herWords?: string | null;
+  /** The rules ask with care, for whatever reason: only the PC may answer. */
   sensitive?: boolean;
+  /** Why the rules ask. Only this tells a place with passwords or keys from the other reasons. */
+  ruleSays?: string;
   pcOnly?: boolean;
   pcOnlyReason?: string | null;
 }
@@ -137,6 +139,7 @@ export function commandFacts(
     (found.onlyLooks === true || (reading?.deeds.every((deed) => deed.kind === "look") ?? false));
   const removal = where === undefined ? removalOf(reading, found.look) : null;
   const warnings = warningsFor(command, count);
+  if (COMMAND_GAP.test(command.trim())) warnings.push(LARGE_GAP);
   if (odd.includes("some")) {
     warnings.push("A file here has a name that works as an option, so the command may do more.");
   }
@@ -145,7 +148,12 @@ export function commandFacts(
       "It writes where programs are kept, so another part of it may run something new.",
     );
   }
-  if (!onlyLooks) warnings.push(...linksOnTheWay(found.look, place.home));
+  if (!onlyLooks) {
+    warnings.push(
+      ...linksOnTheWay(found.look, place.home),
+      ...otherNames(reading?.deeds ?? [], found.look),
+    );
+  }
   return {
     version: 1,
     title: removal
@@ -176,8 +184,8 @@ function standing(about: QuestionAbout): {
   pcOnlyReason: string | null;
   privateData: boolean;
 } {
-  const privateData = about.sensitive === true;
-  const pcOnly = privateData || about.pcOnly === true;
+  const privateData = about.ruleSays?.includes(SENSITIVE_REASON) === true;
+  const pcOnly = privateData || about.sensitive === true || about.pcOnly === true;
   return {
     pcOnly,
     pcOnlyReason: !pcOnly
@@ -212,10 +220,31 @@ const unseenIn = (text: string): string[] =>
 function warningsFor(text: string, commands: number | null): string[] {
   const warnings = unseenIn(text);
   if (commands !== null && commands > 1) warnings.push(`This is ${commands} commands in one.`);
-  if (/\n[ \t]*\n|[ \t]{16,}/.test(text.trim())) {
-    warnings.push("There is a large gap in it. Read on to the very end.");
-  }
   return warnings;
+}
+
+const LARGE_GAP = "There is a large gap in it. Read on to the very end.";
+const COMMAND_GAP = /\n[ \t]*\n|[ \t]{16,}/;
+/**
+ * In a text that is no command a blank line or a deep indent is nothing special: a gap is what
+ * could pass for the end of it. In a comparison an empty line still has its mark.
+ */
+const TEXT_GAP = /(?:^[-+ ]?[ \t]*\n){3}|(?<![ \t])[ \t]{40,}\S/m;
+
+/** `parts` as they came, without the empty lines the app puts between them. */
+function textWarnings(parts: readonly string[]): string[] {
+  const warnings = warningsFor(parts.join("\n"), null);
+  if (parts.some((part) => TEXT_GAP.test(part.trim()))) warnings.push(LARGE_GAP);
+  return warnings;
+}
+
+/**
+ * What the app itself said about a question. Each is made one line, so that a name or a text of
+ * hers inside it cannot pass for a line of the app's own.
+ */
+function reasonLines(reasons: readonly (string | null | undefined)[]): string[] {
+  const lines = reasons.map((text) => inOneLine(text ?? ""));
+  return [...new Set(lines.filter((line) => line !== ""))];
 }
 
 function herWords(text: string | null | undefined): string | null {
@@ -364,6 +393,24 @@ function linksOnTheWay(look: DiskLook | undefined, home: string, windows = false
   return told.size > 3 ? [`${told.size} paths here lead to other places.`] : [...told];
 }
 
+/** A file that stands under a second name changes under both when it is written into. */
+function otherNames(deeds: readonly Deed[], look: DiskLook | undefined): string[] {
+  const { basename } = process.platform === "win32" ? win32 : posix;
+  const names = new Set<string>();
+  for (const deed of deeds) {
+    if (deed.kind !== "write") continue;
+    for (const pick of deed.picks) {
+      const seen = look?.picks.get(pick);
+      if (seen?.kind === "file" && seen.shared && !seen.itself) {
+        names.add(quoted(basename(placeOf(pick, look))));
+      }
+    }
+  }
+  return names.size > 3
+    ? [`${names.size} files here have another name elsewhere. They change there too.`]
+    : [...names].map((name) => `${name} has another name elsewhere. It changes there too.`);
+}
+
 function touchesOf(
   reading: CommandReading | null,
   certain: boolean,
@@ -390,7 +437,8 @@ function touchesOf(
       deed.kind === "write" && deed.picks.some((pick) => look?.picks.get(pick)?.kind === "missing"),
   );
   const taken = on === "" && !makesNew ? takenBy(changing, look) : null;
-  const count = taken?.count ?? null;
+  // Under its other name such a file is one more, wherever that is.
+  const count = otherNames(changing, look).length > 0 ? null : (taken?.count ?? null);
   if (taken !== null && taken.folders.length > 0) {
     return { text: capital(wholeText(taken, folders.size, place.home)), places, count };
   }
@@ -676,7 +724,13 @@ export interface ToolQuestion {
   /** What changes in a file, when that was worked out. */
   diff?: string | null;
   sensitive: boolean;
+  /** Why the rules ask. */
+  ruleSays?: string;
   preview: ActionPreview;
+  /** Her own reason, where the call has it elsewhere than a command does. */
+  herWords?: string | null;
+  /** What the app itself said, on top of what the facts say. */
+  reasons?: readonly (string | null | undefined)[];
 }
 
 export interface ToolSurroundings {
@@ -711,15 +765,17 @@ export async function toolQuestionFacts(
   around: ToolSurroundings,
 ): Promise<QuestionFacts> {
   const { toolName, input } = question;
+  const reasons = reasonLines(question.reasons ?? []);
   const remoteRun = toolName === TOOLS.remote && field(input, "action") === "run";
   if (toolName === TOOLS.runCommand || toolName === TOOLS.startMission || remoteRun) {
     const elsewhere = remoteRun ? field(input, "machine") || "your other PC" : undefined;
-    return commandQuestionFacts(
+    const facts = await commandQuestionFacts(
       field(input, "command"),
       {
         title: question.title,
         herWords: field(input, toolName === TOOLS.startMission ? "title" : "why"),
         sensitive: question.sensitive,
+        ...(question.ruleSays === undefined ? {} : { ruleSays: question.ruleSays }),
         pcOnly: true,
         pcOnlyReason: QUESTION_WORDS.chatAtPc,
       },
@@ -731,6 +787,7 @@ export async function toolQuestionFacts(
         ...(toolName === TOOLS.runCommand ? {} : { copiesKept: undefined }),
       },
     );
+    return { ...facts, reasons };
   }
   const { policy } = around;
   const home = policy.home ?? homedir();
@@ -747,7 +804,9 @@ export async function toolQuestionFacts(
   const [seen] = there.picks.values();
   // The file that a link in the name leads to, which is the one that is meant.
   const file = seen?.at?.place ?? path;
-  const text = wholeRequest(question);
+  const parts = wholeRequest(question);
+  const text =
+    toolName === TOOLS.writeFile ? parts.join("\n\n").trimEnd() : parts.join("\n");
   return {
     version: 1,
     title:
@@ -758,7 +817,7 @@ export async function toolQuestionFacts(
           : seen.kind === "file"
             ? `Replace ${quoted(basename(file))} with a new version?`
             : inOneLine(question.title),
-    herWords: null,
+    herWords: herWords(question.herWords),
     touches: {
       text:
         file !== null
@@ -776,10 +835,16 @@ export async function toolQuestionFacts(
     ...standing({
       title: question.title,
       sensitive: question.sensitive,
+      ...(question.ruleSays === undefined ? {} : { ruleSays: question.ruleSays }),
       pcOnly: true,
       pcOnlyReason: QUESTION_WORDS.chatAtPc,
     }),
-    warnings: [...unseenIn(text), ...linksOnTheWay(there, home, windows)],
+    warnings: [
+      ...textWarnings(parts),
+      ...linksOnTheWay(there, home, windows),
+      ...otherNames([deed], there),
+    ],
+    reasons,
   };
 }
 
@@ -791,13 +856,13 @@ function oneLine(text: string): string {
   return line.length > 160 ? `${line.slice(0, 159)}…` : line;
 }
 
-/** Everything the call was given: the file's change, or each value by its name. */
-function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string {
+/** Everything the call was given: the file and its change, or each value by its name. */
+function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string[] {
   if (toolName === TOOLS.writeFile) {
     // A comparison that was cut short, or not made, is replaced by the whole new text.
     const whole =
       diff && !/^(?:… \(\d+ more lines|\(too long)/m.test(diff) ? diff : field(input, "content");
-    return `${detail}\n\n${whole}`.trimEnd();
+    return [detail, whole];
   }
   const values = typeof input === "object" && input !== null ? Object.entries(input) : [];
   const rest = values
@@ -806,7 +871,7 @@ function wholeRequest({ toolName, input, detail, diff }: ToolQuestion): string {
     )
     .map(([name, value]) => `${name}: ${typeof value === "string" ? value : JSON.stringify(value)}`)
     .map(scrubCredentialTokens);
-  return [detail, ...rest].filter((line) => line !== "").join("\n");
+  return [detail, ...rest].filter((line) => line !== "");
 }
 
 async function toolUndo(
@@ -822,7 +887,10 @@ async function toolUndo(
   if (!toolName.includes(":") && !changesSomething(toolName, input)) return undoFact(UNDO.nothing);
   if (toolName === TOOLS.setReminder) return undoFact(UNDO.cancel);
   if (toolName === TOOLS.writeFile && path !== null) {
-    if (await everyCopyKept([path], around)) return undoFact(UNDO.copy);
+    const { whole } = await planUndoCopies([{ path, includeIfMissing: true }], around.policy);
+    if (whole && (await around.copiesKept?.().catch(() => false)) === true) {
+      return undoFact(UNDO.copy);
+    }
   }
   return undoFact(UNDO.unknown);
 }
@@ -933,16 +1001,8 @@ export async function commandQuestionFacts(
     : undefined;
   let copyKept = false;
   if (reading && !effect.onlyLooks && effect.unseenProgram === null && copiesKept !== undefined) {
-    const plan = analyzeCommandSnapshotTargets(command);
-    const { isAbsolute, join, resolve } = posix;
-    const paths = plan.candidates.map(({ path }) =>
-      /^~(?:[\\/]|$)/.test(path)
-        ? join(place.home, path.slice(1))
-        : isAbsolute(path)
-          ? path
-          : resolve(policy.workspace, path),
-    );
-    copyKept = plan.determinable && (await everyCopyKept(paths, { ...around, copiesKept }));
+    const plan = await planCommandCopies(command, policy, effect.unseenProgram);
+    copyKept = "whole" in plan && plan.whole && (await copiesKept().catch(() => false));
   }
   return commandFacts(command, place, about, {
     ...known,
@@ -953,32 +1013,6 @@ export async function commandQuestionFacts(
   });
 }
 
-/** A single copy holds at most this much (`snapshotUndo`); below it nothing is left out. */
-const COPY_FITS_BYTES = 32 * 1024 * 1024;
-
-/**
- * Whether an undo copy will hold all of `paths`: by the same rules that pick what is copied,
- * and then well inside its limits. A folder is not counted out here, so it is not certain.
- */
-async function everyCopyKept(paths: readonly string[], around: ToolSurroundings): Promise<boolean> {
-  const { policy, copiesKept } = around;
-  if (copiesKept === undefined || paths.length === 0 || paths.length > 100) return false;
-  const home = policy.home ?? homedir();
-  let bytes = 0;
-  for (const path of paths) {
-    const link = await lstat(path).catch(() => null);
-    if (link?.isSymbolicLink()) return false;
-    const real = await canonical(path);
-    if (isBroadPath(real, home) || isSensitivePath(real) || isPrivatePath(real, policy))
-      return false;
-    const info = link ? await stat(real).catch(() => null) : null;
-    // The copy is of one name, and a file with several changes under all of them.
-    if (link && (!info?.isFile() || info.nlink > 1)) return false;
-    bytes += info?.size ?? 0;
-  }
-  return bytes <= COPY_FITS_BYTES && (await copiesKept().catch(() => false));
-}
-
 // ---------- questions nothing more is known of ----------
 
 /** The facts of a question put by the app's own code, from what the question itself holds. */
@@ -987,12 +1021,17 @@ export function requestFacts(request: {
   detail: string;
   note?: string | null;
   sensitive: boolean;
+  /** Why the rules ask. */
+  ruleSays?: string;
   toolName?: string;
   diff?: string | null;
   actionPreview?: ActionPreview;
+  /** What the app said on top of `note`, which is in the text itself. */
+  reasons?: readonly (string | null | undefined)[];
 }): QuestionFacts {
   const { title, detail, note, sensitive, actionPreview: preview } = request;
-  const text = [detail, note, request.diff].filter(Boolean).join("\n\n");
+  const parts = [detail, note ?? "", request.diff ?? ""].filter((part) => part !== "");
+  const text = parts.join("\n\n");
   const egress = preview?.impactCard?.egressClass;
   return {
     version: 1,
@@ -1008,8 +1047,15 @@ export function requestFacts(request: {
       text === ""
         ? { kind: "none", label: QUESTION_WORDS.exactChange, text: "" }
         : { kind: "change", label: QUESTION_WORDS.exactChange, text: writtenOut(text) },
-    ...standing({ title, sensitive, pcOnly: true, pcOnlyReason: QUESTION_WORDS.chatAtPc }),
-    warnings: unseenIn(text),
+    ...standing({
+      title,
+      sensitive,
+      ...(request.ruleSays === undefined ? {} : { ruleSays: request.ruleSays }),
+      pcOnly: true,
+      pcOnlyReason: QUESTION_WORDS.chatAtPc,
+    }),
+    warnings: textWarnings(parts),
+    reasons: reasonLines(request.reasons ?? []),
   };
 }
 
@@ -1022,6 +1068,8 @@ export function cardFacts(card: {
   command: string;
   elsewhere?: string;
   sensitive?: boolean;
+  /** Why the rules ask. */
+  reason?: string;
   pcOnly?: boolean;
 }): QuestionFacts {
   return {
@@ -1036,8 +1084,12 @@ export function cardFacts(card: {
     ...standing({
       title: card.title,
       ...(card.sensitive === undefined ? {} : { sensitive: card.sensitive }),
+      ...(card.reason === undefined ? {} : { ruleSays: card.reason }),
       ...(card.pcOnly === undefined ? {} : { pcOnly: card.pcOnly }),
     }),
-    warnings: warningsFor(card.command, null),
+    warnings: [
+      ...warningsFor(card.command, null),
+      ...(COMMAND_GAP.test(card.command.trim()) ? [LARGE_GAP] : []),
+    ],
   };
 }

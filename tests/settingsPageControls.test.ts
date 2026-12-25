@@ -6,7 +6,7 @@ import {
   type SettingsPage,
   type SettingsPageOptions,
 } from "./helpers/rendererHarness.ts";
-import { FAILURE_WORDS } from "../src/shared/plainWords.ts";
+import { FAILURE_WORDS, FILE_WORDS } from "../src/shared/plainWords.ts";
 import { detectActivePosture, POSTURE_PRESETS } from "../src/shared/settings.ts";
 
 vi.mock("electron", async () => (await import("./helpers/electronStandIn.ts")).electronStandIn());
@@ -118,7 +118,9 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     settings.setChecked("keepConversations", !before);
     await settings.settle();
     expect(settings.stamp().failed).toBe(true);
-    expect(settings.stamp().text.startsWith(FAILURE_WORDS.other.sentence)).toBe(true);
+    expect(settings.stamp().text).toBe(
+      `${FILE_WORDS.refused.sentence} (EACCES: permission denied, open '/x/config.json')`,
+    );
     expect(settings.config.value.keepConversations).toBe(before);
     expect(settings.text("saved-again")).toBe("Try again");
 
@@ -128,6 +130,20 @@ describe("Settings: posture presets, search and the Advanced switch", () => {
     expect(settings.config.value.keepConversations).toBe(!before);
     expect(settings.input("keepConversations").checked).toBe(!before);
     expect(settings.isShown("saved-again")).toBe(false);
+  });
+
+  it.each([
+    ["ENOSPC: no space left on device, write", FILE_WORDS.full.sentence],
+    ["EROFS: read-only file system, open '/x/config.json'", FILE_WORDS.refused.sentence],
+    ["EBUSY: resource busy or locked, rename 'config.tmp'", FILE_WORDS.busy.sentence],
+    ["EIO: i/o error, write", FAILURE_WORDS.other.sentence],
+  ])("says which problem a file had: %s", async (machine, sentence) => {
+    const settings = await open();
+    settings.failNext("settings:save", machine);
+    settings.setChecked("keepConversations", !settings.config.value.keepConversations);
+    await settings.settle();
+    expect(settings.stamp()).toMatchObject({ text: `${sentence} (${machine})`, failed: true });
+    expect(settings.text("saved-again")).toBe("Try again");
   });
 
   it("applies each posture preset from its button, marks it active, and saves what it sets", async () => {

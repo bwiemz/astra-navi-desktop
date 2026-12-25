@@ -113,7 +113,7 @@ export function openMissionFiles(options: {
         return { ok: false, error: `"${path}" is on the list of files Astra does not open, so I did not read it and wrote no report.` };
       }
       // The report is a new, ordinary file: what a private file holds must not end up in it.
-      if (spelled.some((p) => isSensitivePath(p) || isPrivatePath(p, { workspace: realRoot }))) {
+      if (spelled.some((p) => NAMES_SECRETS_RE.test(p.replace(/^.*[/\\]/, "")) || isSensitivePath(p) || isPrivatePath(p, { workspace: realRoot }))) {
         return { ok: false, error: `"${path}" looks like a file with passwords, keys or private data, so I did not read it and wrote no report.` };
       }
       return read(path, spelled);
@@ -121,22 +121,14 @@ export function openMissionFiles(options: {
   };
 }
 
-function reportFromEarlierSteps(edit: SurgicalFileEdit, earlier: Readonly<Record<string, string>>): FileText {
-  const entries = Object.entries(earlier);
-  if (entries.length === 0) {
-    return { ok: false, error: `There is no file and no earlier step to report on, so I did not write "${edit.relativePath}".` };
-  }
-  return {
-    ok: true,
-    text: [`# Report: ${edit.relativePath}`, "", ...entries.map(([nodeId, summary]) => `- ${nodeId}: ${summary}`), ""].join("\n"),
-  };
-}
+/** "Chrome Passwords.csv", "api_keys.txt", "my-secret.txt": files whose name says what must not get into a report. */
+const NAMES_SECRETS_RE =
+  /(?:^|[^a-z])(?:(?:passwords|passwd|passphrases|passw\u00f6rter|secrets|credentials|creds|(?:api|access|private|ssh)[ _-]?keys|(?:recovery|backup|security|2fa|otp|login)[ _-]?codes?|(?:wallet|recovery|backup|crypto)[ _-]?(?:seeds?|phrases?|words|keys?|mnemonics?)|seed[ _-]?(?:phrases?|words)|logins)(?:[^a-z]|$)|(?:password|passwort|passphrase|secret|credential|keys|(?:api|access|private|ssh|secret)[ _-]?key)\.(?:txt|md|csv|tsv|json|ya?ml|toml|ini|cfg|conf|log|env|xml)$)/i;
 
 /** Works out the text every file of a step would have afterwards, or why the step can't be done. */
 export function planEdits(
   edits: readonly SurgicalFileEdit[],
   files: MissionFiles,
-  earlierSteps: Readonly<Record<string, string>> = {},
 ): EditPlan {
   interface Draft {
     readonly relativePath: string;
@@ -158,31 +150,25 @@ export function planEdits(
       drafts.set(id, draft);
     }
     if (edit.op === "extract_report") {
-      let content: string;
-      if (edit.sourcePath) {
-        const source = files.readSource(edit.sourcePath);
-        if (!source.ok) return source;
-        const text = drafts.get(files.identify(edit.sourcePath))?.text ?? source.text;
-        if (text === null) return { ok: false, error: `I could not find "${edit.sourcePath}", so there is nothing to report on; no report was written.` };
-        const report = extractValuesFromSourceText(text, edit.sourcePath, name, edit.extractKeys, edit.extractPattern, edit.select);
-        if (!report.ok) return report;
-        content = report.content;
-        draft.sources.add(edit.sourcePath);
-        draft.notes.push(...report.notes);
-      } else {
-        const report = reportFromEarlierSteps(edit, earlierSteps);
-        if (!report.ok) return report;
-        content = report.text ?? "";
-      }
-      const broken = firstBrokenLine(draft.text, content, edit.keepLines ?? []);
+      if (!edit.sourcePath) return { ok: false, error: `Nothing says what to report on, so I did not write "${name}".` };
+      const source = files.readSource(edit.sourcePath);
+      if (!source.ok) return source;
+      const text = drafts.get(files.identify(edit.sourcePath))?.text ?? source.text;
+      if (text === null) return { ok: false, error: `I could not find "${edit.sourcePath}", so there is nothing to report on; no report was written.` };
+      const report = extractValuesFromSourceText(text, edit.sourcePath, name, edit.extractKeys, edit.extractPattern, edit.select);
+      if (!report.ok) return report;
+      draft.sources.add(edit.sourcePath);
+      draft.notes.push(...report.notes);
+      const broken = firstBrokenLine(draft.text, report.content, edit.keepLines ?? []);
       if (broken > 0) {
         return { ok: false, error: `This would change line ${broken} of "${name}", which you asked me to leave alone; file left untouched.` };
       }
-      draft.text = content;
+      draft.text = report.content;
     } else {
       const next = applySurgicalEditToText(draft.text, edit);
       if (!next.ok) return next;
       draft.text = next.nextContent;
+      draft.notes.push(...(next.notes ?? []));
     }
     draft.edits.push(edit);
   }
@@ -233,7 +219,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 const isLineNumber = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 1;
 const isSpan = (v: unknown): v is LineSpan => Array.isArray(v) && v.length === 2 && isLineNumber(v[0]) && isLineNumber(v[1]) && v[1] >= v[0];
 const isSpans = (v: unknown): v is LineSpan[] => Array.isArray(v) && v.length > 0 && v.every(isSpan);
-const isKind = (v: unknown): v is ReportLineKind => v === "lines" || v === "errors" || v === "warnings" || v === "failures";
+const isKind = (v: unknown): v is ReportLineKind => v === "lines" || v === "errors" || v === "warnings" || v === "failures" || v === "todos";
 
 const MAX_EDIT_PATH_CHARS = 240;
 
@@ -277,16 +263,17 @@ export function readEditSpecs(raw: unknown): EditSpecs {
         find,
         replace,
         ...(contextKey ? { contextKey } : {}),
-        ...(rec["all"] === true ? { all: true } : {}),
+        ...(rec["first"] === true ? { first: true } : {}),
         ...(rec["whole"] === true ? { whole: true } : {}),
         ...(rec["orSetting"] === true ? { orSetting: true } : {}),
+        ...(rec["quoted"] === true ? { quoted: true } : {}),
         ...lines,
       });
     } else if (op === "set_value") {
       const key = text("key");
       const value = text("value");
       if (value === undefined) return bad(`the new value in "${relativePath}"`);
-      edits.push({ op, relativePath, ...(key ? { key } : {}), value, ...lines });
+      edits.push({ op, relativePath, ...(key ? { key } : {}), value, ...(rec["quoted"] === true ? { quoted: true } : {}), ...lines });
     } else if (op === "replace_line") {
       const expectedOld = text("expectedOld");
       if (!isLineNumber(rec["lineNumber"]) || content === undefined) return bad(`the line to replace in "${relativePath}"`);

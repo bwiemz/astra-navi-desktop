@@ -5,11 +5,13 @@
  * it back (checked against llama-server v0.9 and build 13500).
  */
 import { afterEach, describe, expect, it } from "vitest";
+import { estimateTextTokens } from "../src/core/contextFit.ts";
 import type {
   ManagedLlamaServerBackend,
   ManagedLlamaSessionPromptOptions,
 } from "../src/core/llamaServerBackend.ts";
-import { ChatSlot } from "../src/core/llamaServerBackend/chatSlot.ts";
+import { ChatSlot, chatSlotOf } from "../src/core/llamaServerBackend/chatSlot.ts";
+import { slotForOther } from "../src/core/llamaServerBackend/otherSlot.ts";
 import type { RunningConnection } from "../src/core/llamaServerBackend/types.ts";
 import { Slot0ThinkingFlushGuard } from "../src/core/ttcRouter.ts";
 import { serveManaged, type SentChat, type ServerStandIn } from "./helpers/managedServerStandIn.ts";
@@ -24,8 +26,18 @@ function connection(more: Partial<RunningConnection> = {}): RunningConnection {
   } as RunningConnection;
 }
 
-const ask = (chars: number) => [{ role: "user" as const, content: "word ".repeat(chars / 5) }];
+/** What a small question and its answer take at most, and what a file of 14 KB and its. */
+const SMALL = 210;
+const A_FILE = 4_900;
 const TOOLS = [{ type: "function", function: { name: "read_file", parameters: {} } }];
+
+/** The beginning of a PNG of this size, as a data URL. */
+function pngOf(width: number, height: number): string {
+  const header = Buffer.from("89504e470d0a1a0a0000000d494844520000000000000000", "hex");
+  header.writeUInt32BE(width, 16);
+  header.writeUInt32BE(height, 20);
+  return `data:image/png;base64,${Buffer.concat([header, Buffer.alloc(600)]).toString("base64")}`;
+}
 
 describe("the slot for a request that is no part of his conversation", () => {
   const holding = (slotId: number, tokens: number, tools: readonly unknown[] = TOOLS): ChatSlot => {
@@ -36,47 +48,54 @@ describe("the slot for a request that is no part of his conversation", () => {
 
   it("is one the conversation is not in", () => {
     const guard = new Slot0ThinkingFlushGuard();
-    expect(new ChatSlot().forOther(connection(), guard, ask(400), 96)).toBe(1);
-    expect(holding(0, 11_000).forOther(connection(), guard, ask(400), 96)).toBe(1);
-    expect(holding(1, 11_000).forOther(connection(), guard, ask(400), 96)).toBe(0);
+    expect(new ChatSlot().forOther(connection(), guard, SMALL)).toBe(1);
+    expect(holding(0, 11_000).forOther(connection(), guard, SMALL)).toBe(1);
+    expect(holding(1, 11_000).forOther(connection(), guard, SMALL)).toBe(0);
     const three = connection({ parallelSlots: 3 });
-    expect(holding(0, 11_000).forOther(three, guard, ask(400), 96)).toBe(2);
-    expect(holding(1, 11_000).forOther(three, guard, ask(400), 96)).toBe(2);
-    expect(holding(0, 11_000).forOther(connection({ parallelSlots: 1 }), guard, ask(400), 96)).toBe(0);
+    expect(holding(0, 11_000).forOther(three, guard, SMALL)).toBe(2);
+    expect(holding(1, 11_000).forOther(three, guard, SMALL)).toBe(2);
+    expect(holding(0, 11_000).forOther(connection({ parallelSlots: 1 }), guard, SMALL)).toBe(0);
   });
 
   it("is the conversation's own when the server would otherwise have to clear it", () => {
     const guard = new Slot0ThinkingFlushGuard();
     // A 14 KB file beside a full conversation: 12,000 + 4,000 + 900 is more than 16,384.
-    expect(holding(0, 12_000).forOther(connection(), guard, ask(14_000), 900)).toBe(0);
-    expect(holding(1, 12_000).forOther(connection(), guard, ask(14_000), 900)).toBe(1);
+    expect(holding(0, 12_000).forOther(connection(), guard, A_FILE)).toBe(0);
+    expect(holding(1, 12_000).forOther(connection(), guard, A_FILE)).toBe(1);
     // Early in the talk both fit, and so do they with cells of their own.
-    expect(holding(0, 10_400).forOther(connection(), guard, ask(14_000), 900)).toBe(1);
+    expect(holding(0, 10_400).forOther(connection(), guard, A_FILE)).toBe(1);
     expect(
-      holding(0, 12_000).forOther(connection({ kvUnified: false }), guard, ask(14_000), 900),
+      holding(0, 12_000).forOther(connection({ kvUnified: false }), guard, A_FILE),
     ).toBe(1);
   });
 
   it("does not use the conversation's slot when the server keeps no prompts in RAM", () => {
     const guard = new Slot0ThinkingFlushGuard();
     const slot = holding(0, 12_000);
-    expect(slot.forOther(connection({ cacheRamMb: 0 }), guard, ask(14_000), 900)).toBe(1);
+    expect(slot.forOther(connection({ cacheRamMb: 0 }), guard, A_FILE)).toBe(1);
     expect(slot.holdsConversation()).toBe(false);
   });
 
-  it("counts a picture for what it takes, not for the size of its data", () => {
-    const guard = new Slot0ThinkingFlushGuard();
-    const picture = [
-      {
-        role: "user" as const,
-        content: [
-          { type: "text" as const, text: "what is this?" },
-          { type: "image_url" as const, image_url: { url: "data:image/png;base64,AAAA" } },
-        ],
-      },
-    ];
-    expect(holding(0, 13_000).forOther(connection(), guard, picture, 512)).toBe(1);
-    expect(holding(0, 14_600).forOther(connection(), guard, picture, 512)).toBe(0);
+  it("counts a picture for what it takes, not for the size of its data", async () => {
+    const beside = async (held: number, url: string): Promise<number> => {
+      const conn = connection();
+      chatSlotOf(conn).noteStep({ slotId: 0, tokens: held, tools: TOOLS, messages: [] });
+      const host = {
+        slot0FlushGuard: new Slot0ThinkingFlushGuard(),
+        fetchImpl: async () => new Response("", { status: 404 }),
+      };
+      const content = [
+        { type: "text" as const, text: "what is this?" },
+        { type: "image_url" as const, image_url: { url } },
+      ];
+      return slotForOther(host, conn, [{ role: "user", content }], 512);
+    };
+    const photo = `data:image/jpeg;base64,${"A".repeat(400_000)}`;
+    expect(await beside(13_000, photo)).toBe(1);
+    expect(await beside(14_600, photo)).toBe(0);
+    // A whole 4K screen takes the most a picture can: 4,096 tokens.
+    expect(await beside(11_000, pngOf(3_840, 2_160))).toBe(1);
+    expect(await beside(12_000, pngOf(3_840, 2_160))).toBe(0);
   });
 
   it("does not let the cleared slot count against thinking in the conversation's slot", () => {
@@ -88,14 +107,14 @@ describe("the slot for a request that is no part of his conversation", () => {
 
     const told = new Slot0ThinkingFlushGuard();
     step(told, false, 11_000);
-    holding(0, 12_000).forOther(connection({ cacheRamMb: 0 }), told, ask(14_000), 900);
+    holding(0, 12_000).forOther(connection({ cacheRamMb: 0 }), told, A_FILE);
     expect(step(told, true, 0)).toBe(false);
     expect(told.snapshot().isolatedThinkingActive).toBe(false);
 
     // A request that left the conversation where it was changes nothing about the verdict.
     const beside = new Slot0ThinkingFlushGuard();
     step(beside, false, 11_000);
-    holding(0, 11_000).forOther(connection(), beside, ask(400), 96);
+    holding(0, 11_000).forOther(connection(), beside, SMALL);
     expect(step(beside, true, 0)).toBe(true);
   });
 });
@@ -141,6 +160,63 @@ describe("one-off calls beside a conversation", () => {
     await oneOff(backend, 400);
     await oneOff(backend, 30_000);
     expect(sent.map((body) => body.id_slot)).toEqual([1, 0, 1, 0]);
+  });
+
+  /** The slot of a one-off call beside a conversation of 11,000 tokens, or as many as given. */
+  async function slotBeside(
+    options: Parameters<typeof serveManaged>[0],
+    call: (backend: ManagedLlamaServerBackend) => Promise<unknown>,
+    held = 11_000,
+  ): Promise<{ slot: number | undefined; asked: string[] }> {
+    const asked: string[] = [];
+    const count = options?.countText;
+    const { backend, sent, close } = await serveManaged({
+      ...options,
+      count: () => held,
+      ...(count
+        ? {
+            countText: (text) => {
+              asked.push(text);
+              return count(text);
+            },
+          }
+        : {}),
+    });
+    cleanups.push(close);
+    await chat(backend, "Qwen3.5-9B-Q4_K_M").prompt("hello", { functions });
+    asked.length = 0;
+    await call(backend);
+    return { slot: sent.at(-1)?.id_slot, asked };
+  }
+  const wordsAndMarks = (text: string): number => text.match(/[a-z]+|[^a-z\s]/gi)?.length ?? 0;
+  const asking = (content: string) => (backend: ManagedLlamaServerBackend) =>
+    backend.complete({
+      messages: [{ role: "user", content }],
+      maxTokens: 900,
+    } as unknown as Parameters<ManagedLlamaServerBackend["complete"]>[0]);
+
+  it("stay beside it where they fit by the server's own count", async () => {
+    // 3,600 words: by characters 5,143 tokens, 1,300 too many for the room beside it.
+    const words = "word ".repeat(3_600);
+    expect(estimateTextTokens(words)).toBeGreaterThan(16_384 - 11_000 - 900);
+    const counted = await slotBeside({ countText: wordsAndMarks }, asking(words));
+    expect(counted.slot).toBe(1);
+    expect(counted.asked).toContain(words);
+    // A server that counts nothing is asked for nothing more, and the estimate decides.
+    expect((await slotBeside({}, asking(words))).slot).toBe(0);
+  });
+
+  it("take its slot where the estimate would have let them clear it", async () => {
+    // 6,000 digits: 1,715 tokens by characters, which would fit, and 6,000 in truth.
+    const digits = "31415926535897932384".repeat(300);
+    expect(estimateTextTokens(digits)).toBeLessThan(2_000);
+    expect((await slotBeside({ countText: wordsAndMarks }, asking(digits))).slot).toBe(0);
+  });
+
+  it("ask the server nothing when they fit even at a token for every byte", async () => {
+    const { slot, asked } = await slotBeside({ countText: wordsAndMarks }, asking("word ".repeat(80)));
+    expect(slot).toBe(1);
+    expect(asked).toEqual([]);
   });
 
   it("go to slot 0 while a model that names its effort first is thinking in slot 1", async () => {

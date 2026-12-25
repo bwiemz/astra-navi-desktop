@@ -1,49 +1,57 @@
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { readSmallFile, type GitSetting } from "./gitRepoSafety.ts";
-import { isInside } from "./riskRules.ts";
-import type { OwnRepository, WorktreeGit } from "./worktreeGit.ts";
+import type { CopyRecord, GitOutput, WorktreeGit } from "./worktreeGit.ts";
 import { splitNul } from "./worktreeListing.ts";
 
 /**
  * Which of a project's git settings are used on a worker's files: those from before the worker
  * started. A worker that nothing confines can change the project's own `.git/config` with a plain
- * `git config` in its copy.
+ * `git config` in its copy. And where the programs run that those settings name.
  */
 
 export interface StartSettings {
   /** What decides how git reads and writes the project's files. */
   readonly config: readonly GitSetting[];
-  /** The settings that could start a program, as fingerprints; null in copies older than this. */
-  readonly programs: readonly string[] | null;
+  /** The settings that could start a program, as fingerprints. */
+  readonly programs: readonly string[];
   /** The project's `.git/info/attributes` and `.git/info/exclude`. */
   readonly attributes: string;
   readonly exclude: string;
+  /** What is in the attributes file of the owner's account. */
+  readonly userAttributes: string;
 }
 
-export interface LaterPrograms {
-  /** The settings that start one, by name. */
-  readonly keys: readonly string[];
+/** A setting that names a program, as the owner is shown it. */
+export interface ProgramSetting {
+  readonly name: string;
+  readonly value: string;
+}
+
+export interface LaterSettings {
+  /** The settings that start a program, and were not there before. */
+  readonly programs: readonly ProgramSetting[];
   /** The filters whose program is a new one, or another one than before. */
   readonly filters: ReadonlySet<string>;
+  /** What else changed that decides what a file is turned into on its way to the disk. */
+  readonly others: readonly string[];
 }
 
 /** Nothing on fetching or showing is here: neither is done with these settings. */
 const FILE_SETTING =
-  /^(?:core\.(?:autocrlf|eol|safecrlf|checkroundtripencoding|filemode|symlinks|ignorecase|precomposeunicode|protecthfs|protectntfs|trustctime|checkstat|longpaths|excludesfile|attributesfile)|filter\..+|merge\..+|diff\.(?:renames|renamelimit|algorithm)|lfs\..+|commit\.gpgsign|user\.signingkey|gpg\..+|i18n\.commitencoding)$/;
+  /^(?:core\.(?:autocrlf|eol|safecrlf|checkroundtripencoding|filemode|symlinks|ignorecase|precomposeunicode|protecthfs|protectntfs|trustctime|checkstat|longpaths|excludesfile)|filter\..+|merge\..+|diff\.(?:renames|renamelimit|algorithm)|lfs\..+|commit\.gpgsign|user\.signingkey|gpg\..+|i18n\.commitencoding)$/;
 
 const PROGRAM_SETTING =
   /^(?:core\.(?:fsmonitor|hookspath|pager|editor|sshcommand|askpass|gitproxy|alternaterefscommand)|sequence\.editor|pager\..+|credential\.(?:.+\.)?helper|filter\..+\.(?:clean|smudge|process)|diff\.(?:external|.+\.(?:command|textconv))|merge\..+\.driver|(?:difftool|mergetool|guitool|browser|man|trailer)\..+\.(?:cmd|command|path)|gpg\.(?:.+\.)?(?:program|defaultkeycommand)|remote\..+\.(?:uploadpack|receivepack|vcs)|uploadpack\.packobjectshook|gc\.recentobjectshook|interactive\.difffilter|lfs\.(?:extension|customtransfer)\..+|hook\..+\.command|include(?:if\..+)?\.path)$/i;
 
-function startsProgram({ key, value }: GitSetting): boolean {
-  if (!value || /^(?:true|false)$/i.test(value)) return false;
+export function startsProgram({ key, value }: GitSetting): boolean {
+  if (!value || /^(?:true|false|\/dev\/null)$/i.test(value)) return false;
   if (/^(?:alias\..+|submodule\..+\.update)$/i.test(key)) return value.startsWith("!");
   return PROGRAM_SETTING.test(key);
 }
 
-function fingerprint({ key, value }: GitSetting): string {
+export function fingerprint({ key, value }: GitSetting): string {
   return createHash("sha256").update(`${key}\0${value}`).digest("hex").slice(0, 32);
 }
 
@@ -52,12 +60,12 @@ function lastValue(settings: readonly GitSetting[], key: string): string | null 
 }
 
 /** The filter that a setting such as `filter.lfs.clean` belongs to. */
-function filterOf(key: string): string | null {
+export function filterOf(key: string): string | null {
   return key.match(/^filter\.(.+)\.[^.]+$/s)?.[1] ?? null;
 }
 
-interface ScopedSetting extends GitSetting {
-  /** From the repository itself, not from the owner's account or the system. */
+export interface ScopedSetting extends GitSetting {
+  /** From the repository itself, or it may be. */
   local: boolean;
 }
 
@@ -71,90 +79,86 @@ function parseSettings(listed: string, withScope: boolean): ScopedSetting[] {
     out.push({
       key: end < 0 ? text : text.slice(0, end),
       value: end < 0 ? null : text.slice(end + 1),
-      local: !withScope || !/^(?:system|global)$/.test(tokens[i] ?? ""),
+      local: !withScope || /^(?:local|worktree)$/.test(tokens[i] ?? ""),
     });
   }
   return out;
 }
 
-async function settingsNow(git: WorktreeGit, repoRoot: string): Promise<ScopedSetting[]> {
-  const list = ["config", "--list", "-z"];
-  return git.inProject(repoRoot, [...list, "--show-scope"]).then(
+/** All that git goes by in a folder now, in its order: the last one of a name counts. */
+export async function settingsNow(
+  git: WorktreeGit,
+  where: string | CopyRecord,
+): Promise<ScopedSetting[]> {
+  const list = (...more: string[]): Promise<GitOutput> => {
+    const args = ["config", "--list", "-z", ...more];
+    return typeof where === "string" ? git.inProject(where, args) : git.onRecord(where, args);
+  };
+  return list("--show-scope").then(
     ({ stdout }) => parseSettings(stdout, true),
     // Git before 2.26 doesn't say where a setting is from.
-    async () => parseSettings((await git.inProject(repoRoot, list)).stdout, false),
+    async () => parseSettings((await list()).stdout, false),
   );
 }
 
-async function asStartSettings(
-  known: readonly GitSetting[],
+const fileText = (file: string): Promise<string> =>
+  readSmallFile(file).then(
+    (bytes) => bytes.toString("utf8"),
+    () => "",
+  );
+
+/** What a project has beside its settings that decides how git reads and writes its files. */
+async function filesNow(
+  git: WorktreeGit,
+  repoRoot: string,
   commonDir: string,
-  programs: readonly string[] | null,
+): Promise<Pick<StartSettings, "attributes" | "exclude" | "userAttributes">> {
+  const named = await git
+    .inProject(repoRoot, ["config", "--type=path", "--get", "core.attributesFile"])
+    .then(({ stdout }) => stdout.replace(/\r?\n$/, ""))
+    .catch(() => null);
+  const home = process.env["HOME"] || homedir();
+  const usual = join(process.env["XDG_CONFIG_HOME"] || join(home, ".config"), "git", "attributes");
+  const [attributes, exclude, userAttributes] = await Promise.all([
+    fileText(join(commonDir, "info", "attributes")),
+    fileText(join(commonDir, "info", "exclude")),
+    named === "" ? "" : fileText(named === null ? usual : resolve(repoRoot, named)),
+  ]);
+  return { attributes, exclude, userAttributes };
+}
+
+/** Where Git LFS keeps its files. It takes a relative folder from the git folder it runs in. */
+function lfsStorage(settings: readonly GitSetting[], commonDir: string): string {
+  const storage = lastValue(settings, "lfs.storage") || "lfs";
+  return isAbsolute(storage) || storage.startsWith("~") ? storage : join(commonDir, storage);
+}
+
+/** The settings of a project to be used on a worker's files. `known` are those not in doubt. */
+export async function startSettings(
+  git: WorktreeGit,
+  repoRoot: string,
+  commonDir: string,
+  known: readonly GitSetting[],
 ): Promise<StartSettings> {
-  const info = (name: string): Promise<string> =>
-    readSmallFile(join(commonDir, "info", name)).then(
-      (bytes) => bytes.toString("utf8"),
-      () => "",
-    );
-  // Git LFS takes a relative folder from the git folder it runs in, which is ours here.
-  const storage = lastValue(known, "lfs.storage") || "lfs";
   return {
     config: [
       ...known
         .filter(({ key }) => FILE_SETTING.test(key))
         .map(({ key, value }) => ({ key, value })),
-      {
-        key: "lfs.storage",
-        value: isAbsolute(storage) || storage.startsWith("~") ? storage : join(commonDir, storage),
-      },
+      { key: "lfs.storage", value: lfsStorage(known, commonDir) },
     ],
-    programs,
-    attributes: await info("attributes"),
-    exclude: await info("exclude"),
+    programs: known.filter(startsProgram).map(fingerprint),
+    ...(await filesNow(git, repoRoot, commonDir)),
   };
 }
 
-/**
- * The project's settings, to be noted before a worker starts. `others` are the notes of its other
- * copies: a program that the settings name now but did not when one of those was made may be the
- * work of its worker. It is left out, and `safeToFetch` is then false.
- */
-export async function readStartSettings(
-  git: WorktreeGit,
-  repoRoot: string,
-  commonDir: string,
-  others: readonly StartSettings[],
-): Promise<{ settings: StartSettings; safeToFetch: boolean }> {
-  const now = await settingsNow(git, repoRoot);
-  const known = now.filter(
-    (setting) =>
-      !startsProgram(setting) ||
-      others.every(({ programs }) => programs === null || programs.includes(fingerprint(setting))),
-  );
-  return {
-    settings: await asStartSettings(known, commonDir, known.filter(startsProgram).map(fingerprint)),
-    safeToFetch: known.length === now.length,
-  };
-}
-
-/**
- * For a copy made before its project's settings were noted. A program that only the repository
- * itself names is left out: it may be the worker's.
- */
-export async function guessStartSettings(
-  git: WorktreeGit,
-  repoRoot: string,
-  commonDir: string,
-): Promise<StartSettings> {
-  const now = await settingsNow(git, repoRoot);
-  const known = now.filter((setting) => !(setting.local && startsProgram(setting)));
-  return asStartSettings(known, commonDir, null);
-}
-
-/** Checks settings read back from a file, which something else may have written to. */
+/** Checks settings read back from the app's notes, which another version may have written. */
 export function asSettings(value: unknown): StartSettings | null {
   if (typeof value !== "object" || value === null) return null;
-  const { config, programs, attributes, exclude } = value as Record<string, unknown>;
+  const { config, programs, attributes, exclude, userAttributes } = value as Record<
+    string,
+    unknown
+  >;
   const isSetting = (one: unknown): one is GitSetting => {
     const { key, value: text } = (one ?? {}) as Record<string, unknown>;
     return (
@@ -163,40 +167,84 @@ export function asSettings(value: unknown): StartSettings | null {
       (text === null || typeof text === "string")
     );
   };
+  const isText = (one: unknown): one is string => typeof one === "string";
   if (!Array.isArray(config) || !config.every(isSetting)) return null;
-  if (programs !== null && !Array.isArray(programs)) return null;
-  if (typeof attributes !== "string" || typeof exclude !== "string") return null;
-  return { config, programs: programs?.map(String) ?? null, attributes, exclude };
+  if (!Array.isArray(programs) || !programs.every(isText)) return null;
+  if (!isText(attributes) || !isText(exclude) || !isText(userAttributes)) return null;
+  return { config, programs, attributes, exclude, userAttributes };
 }
 
-/** What the project's settings start now that they did not at `start`. */
-export async function laterPrograms(
+/** What the project's settings say now that they did not at `start`. */
+export async function laterSettings(
   git: WorktreeGit,
   repoRoot: string,
+  commonDir: string,
   start: StartSettings,
-): Promise<LaterPrograms> {
-  const now = (await settingsNow(git, repoRoot)).filter(startsProgram);
-  const later = now.filter((one) => start.programs?.includes(fingerprint(one)) === false);
-  const filters = now
-    .filter(({ key, value }) => lastValue(start.config, key) !== value)
-    .map(({ key }) => filterOf(key))
-    .filter((name) => name !== null);
-  return { keys: [...new Set(later.map(({ key }) => key))].sort(), filters: new Set(filters) };
+): Promise<LaterSettings> {
+  const [now, files] = await Promise.all([
+    settingsNow(git, repoRoot),
+    filesNow(git, repoRoot, commonDir),
+  ]);
+  return {
+    programs: programsNotIn(now, new Set(start.programs)),
+    filters: changedFilters(now, start),
+    others: [
+      files.attributes === start.attributes ? "" : ".git/info/attributes",
+      files.userAttributes === start.userAttributes ? "" : "the attributes file of your account",
+      lfsStorage(now, commonDir) === lastValue(start.config, "lfs.storage") ? "" : "lfs.storage",
+    ].filter(Boolean),
+  };
 }
 
-/** For a call that writes or compares the owner's files: each filter as it was at `start`. */
-export async function laterFiltersOff(
-  git: WorktreeGit,
-  repoRoot: string,
+/** The programs that `now` names, but for those with a fingerprint in `known`. */
+export function programsNotIn(
+  now: readonly GitSetting[],
+  known: ReadonlySet<string>,
+): ProgramSetting[] {
+  const others = now.filter((one) => startsProgram(one) && !known.has(fingerprint(one)));
+  const named = new Map(others.map((one) => [fingerprint(one), one]));
+  return [...named.values()]
+    .map(({ key, value }) => ({ name: key, value: value ?? "" }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
+/** `start`, and with it those of the project's programs that the owner has said are his. */
+export function withAccepted(
   start: StartSettings,
-): Promise<Record<string, string>> {
-  const { filters } = await laterPrograms(git, repoRoot, start);
-  const settings = [...filters].flatMap((filter) =>
-    ["clean", "smudge", "process", "required"].map((part): [string, string] => {
-      const key = `filter.${filter}.${part}`;
-      return [key, lastValue(start.config, key) ?? (part === "required" ? "false" : "")];
-    }),
-  );
+  now: readonly GitSetting[],
+  accepted: ReadonlySet<string>,
+): StartSettings {
+  const known = new Set(start.programs);
+  const added = now
+    .filter(startsProgram)
+    .filter((one) => accepted.has(fingerprint(one)) && !known.has(fingerprint(one)));
+  if (added.length === 0) return start;
+  // What else a filter's settings say, such as that git can't do without it, goes with it.
+  const filters = new Set(added.map(({ key }) => filterOf(key)).filter((name) => name !== null));
+  const config = now
+    .filter((one) => added.includes(one) || filters.has(filterOf(one.key) ?? ""))
+    .filter((one) => FILE_SETTING.test(one.key) && (!startsProgram(one) || added.includes(one)))
+    .map(({ key, value }) => ({ key, value }));
+  return {
+    ...start,
+    config: [...start.config, ...config],
+    programs: [...start.programs, ...added.map(fingerprint)],
+  };
+}
+
+/** The filters that start another program now than they did at `start`. */
+function changedFilters(now: readonly ScopedSetting[], start: StartSettings): Set<string> {
+  const names = now
+    .filter(startsProgram)
+    .filter(({ key }) => lastValue(start.config, key) !== lastValue(now, key))
+    .map(({ key }) => filterOf(key));
+  return new Set(names.filter((name) => name !== null));
+}
+
+/** Settings for one call, over all that any file says. */
+export function asEnvironment(
+  settings: ReadonlyArray<readonly [string, string]>,
+): Record<string, string> {
   if (settings.length === 0) return {};
   const env: Record<string, string> = { GIT_CONFIG_COUNT: String(settings.length) };
   for (const [i, [key, value]] of settings.entries()) {
@@ -206,159 +254,190 @@ export async function laterFiltersOff(
   return env;
 }
 
-/** What in a command names the folder that git runs a filter in, or finds it. */
-const FINDS_PROJECT =
-  /show-(?:toplevel|cdup)|\bpwd\b|\bGIT_(?:DIR|WORK_TREE|PREFIX)\b|(?:^|[\s"'=])\.\.?[\\/]/i;
+/**
+ * Each hook that settings name, switched off by its own name: some versions of git take hooks from
+ * there, but don't know the switch for all hooks of an event that every call has (`runGit`).
+ */
+function noHooks(now: readonly GitSetting[]): Array<[string, string]> {
+  const names = now.map(({ key }) => key.match(/^hook\.(.+)\.(?:command|event)$/s)?.[1]);
+  return [...new Set(names)].flatMap((name): Array<[string, string]> =>
+    name === undefined ? [] : [[`hook.${name}.enabled`, "false"]],
+  );
+}
+
+/** For a call that moves or deletes a branch, and does nothing else that starts a program. */
+export async function hooksOff(
+  git: WorktreeGit,
+  where: string | CopyRecord,
+): Promise<Record<string, string>> {
+  return asEnvironment(noHooks(await settingsNow(git, where)));
+}
+
+/** What our own git calls set, which would lead a program of the owner's to the copy. */
+const LEADS_TO_COPY = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_ATTR_NOSYSTEM",
+  "GIT_PREFIX",
+  "OLDPWD",
+].join(" ");
+
+/** Text for a shell. Git puts something in place of a percent sign in `filled` commands. */
+function quoted(text: string, filled: boolean): string {
+  const whole = `'${text.replaceAll("'", "'\\''")}'`;
+  return filled ? whole.replaceAll("%", "%%") : whole;
+}
 
 /**
- * The filters whose program is a file of the project itself (`clean = python tools/strip.py`).
- * Git runs a filter among the files it reads, and in a copy that program is the worker's: such a
- * filter can't be used there.
+ * The start of a command line of git's settings, for a program that may start git itself. It
+ * finds the owner's repository, as it would without us, but none of the programs in `later`.
  */
-export function filtersOfProject(
-  start: StartSettings,
-  worktreePath: string,
+function inOwnersRepository(later: readonly ProgramSetting[], filled = true): string {
+  // Git has read included files by now, and takes no empty name of one.
+  const off = later.filter(({ name }) => !/^include(?:if\..+)?\.path$/is.test(name));
+  if (off.length === 0) return `unset ${LEADS_TO_COPY};`;
+  const set = Object.entries(asEnvironment(off.map(({ name }) => [name, ""] as const)));
+  const values = set.map(([name, value]) => `${name}=${quoted(value, filled)}`).join(" ");
+  return `unset ${LEADS_TO_COPY}; ${values}; export ${set.map(([name]) => name).join(" ")};`;
+}
+
+/** As that, for one that is not started in the owner's folder. */
+function inOwnersFolder(repoRoot: string, later: readonly ProgramSetting[]): string {
+  const path = process.platform === "win32" ? repoRoot.replaceAll("\\", "/") : repoRoot;
+  return `cd ${quoted(path, true)} || exit 1; ${inOwnersRepository(later)}`;
+}
+
+/**
+ * Git LFS itself. It takes no program from the folder it runs in, but needs the file there. It
+ * takes others from git's settings, so it must get to see ours and not the repository's.
+ */
+const GIT_LFS =
+  /^(?:git-lfs(?:\.exe)?|git lfs|(?:[a-z]:)?\/[\w./+-]+\/git-lfs(?:\.exe)?|"(?:[a-z]:)?\/[^"$`\\]+\/git-lfs(?:\.exe)?") (?:clean|smudge|filter-process)(?: --skip)?(?: (?:-- )?%f)?$/i;
+
+/** The programs that those of `start` must not have git start: see `inOwnersRepository`. */
+export async function laterPrograms(
+  git: WorktreeGit,
   repoRoot: string,
-): Set<string> {
-  const names = new Set<string>();
-  for (const { key, value } of start.config) {
-    const extension = key.startsWith("lfs.extension.");
-    const filter = extension ? "lfs" : filterOf(key);
-    if (filter === null || !value) continue;
-    // Its other words are options, which a file of the project could be named like.
-    if (!extension && /^git-lfs(?:\.exe)?\s/.test(value)) continue;
-    const words = value.split(/[\s"'`;|&<>()=]+/).filter(Boolean);
-    // A program without a folder is looked up on the owner's PATH.
-    if (!/[\\/]/.test(words[0] ?? "")) words.shift();
-    const isProjectFile = words.some((word) =>
-      isAbsolute(word)
-        ? isInside(resolve(word), dirname(worktreePath))
-        : [worktreePath, repoRoot].some((folder) => existsSync(join(folder, word))),
-    );
-    if (isProjectFile || FINDS_PROJECT.test(value)) names.add(filter);
-  }
-  return names;
+  start: StartSettings,
+): Promise<ProgramSetting[]> {
+  const mayStartGit = start.config.some(
+    ({ key, value }) =>
+      /^(?:filter\..+\.(?:clean|smudge|process)|merge\..+\.driver)$/s.test(key) &&
+      value &&
+      !GIT_LFS.test(value.trim()),
+  );
+  if (!mayStartGit) return [];
+  return programsNotIn(await settingsNow(git, repoRoot), new Set(start.programs));
 }
 
-/** Settings as a git config file. A section may come more than once. */
-function configText(settings: readonly GitSetting[]): string {
-  const quoted = (text: string): string =>
-    `"${text.replace(/[\\"]/g, "\\$&").replaceAll("\n", "\\n").replaceAll("\t", "\\t")}"`;
-  return settings
-    .map(({ key, value }) => {
-      const first = key.indexOf(".");
-      const last = key.lastIndexOf(".");
-      const subsection = first === last ? "" : ` ${quoted(key.slice(first + 1, last))}`;
-      const given = value === null ? "" : ` = ${quoted(value)}`;
-      return `[${key.slice(0, first)}${subsection}]\n\t${key.slice(last + 1)}${given}\n`;
-    })
-    .join("");
+/** The project's filters for its own files, for a git folder of ours. */
+export function filtersInPlace(
+  config: readonly GitSetting[],
+  later: readonly ProgramSetting[],
+): GitSetting[] {
+  return config.map(({ key, value }) => {
+    const [, part] = key.match(/^filter\..+\.(clean|smudge|process)$/s) ?? [];
+    if (part === undefined || !value || GIT_LFS.test(value.trim())) return { key, value };
+    return { key, value: `${inOwnersRepository(later, part !== "process")} ${value}` };
+  });
 }
 
-export interface OwnRepositoryOptions {
-  /** The folder new objects go to. */
-  objects: string;
-  head?: string;
-  /** Without them git shows and compares content as it is, whatever attributes say. */
-  settings?: StartSettings;
-  /** Filters among `settings` that must not run here. */
-  withoutFilters?: ReadonlySet<string> | "all";
-  workTree?: string;
-  index?: string;
-  /** Only files of this name are put into the work tree; the others count as left out. */
-  onlyFiles?: string;
-  /** What is stored is thrown away again: packing it tightly would only cost time. */
-  throwaway?: boolean;
+/** Filters to run on a worker's files, and those that can't be. */
+export interface CopyFilters {
+  config: GitSetting[];
+  unusable: Set<string>;
 }
 
-/** Makes a git folder of our own that only borrows a repository's objects. */
-export async function makeOwnRepository(
-  dir: string,
-  options: OwnRepositoryOptions,
-): Promise<OwnRepository> {
-  const { settings, withoutFilters } = options;
-  await mkdir(join(dir, "refs"), { recursive: true });
-  await mkdir(join(dir, "info"), { recursive: true });
-  const isLeftOut = (key: string): boolean => {
-    const filter = filterOf(key);
-    return filter !== null && (withoutFilters === "all" || withoutFilters?.has(filter) === true);
-  };
-  const ours: Record<string, string> = {
-    "core.repositoryformatversion": "0",
-    "core.bare": "false",
-    // Makes git look past "skip" marks on files that are there after all.
-    "core.sparseCheckout": "true",
-    "core.sparseCheckoutCone": "false",
-    "core.splitIndex": "false",
-    "core.untrackedCache": "false",
-    ...(options.throwaway
-      ? {
-          "core.compression": "0",
-          "core.looseCompression": "0",
-          "pack.compression": "0",
-          // Files past this are not read into memory, and git then calls them binary unread.
-          "core.bigFileThreshold": "32m",
-          "lfs.storage": join(dir, "lfs"),
-        }
-      : {}),
-    ...(settings ? {} : { "core.attributesFile": join(dir, "no-attributes") }),
-  };
-  const config = [
-    ...(settings?.config ?? []).filter(({ key }) => !isLeftOut(key)),
-    ...Object.entries(ours).map(([key, value]) => ({ key, value })),
-  ];
-  await Promise.all([
-    writeFile(join(dir, "HEAD"), options.head ? `${options.head}\n` : "ref: refs/heads/none\n"),
-    writeFile(join(dir, "config"), configText(config)),
-    writeFile(join(dir, "info", "attributes"), settings?.attributes ?? ""),
-    writeFile(join(dir, "info", "exclude"), settings?.exclude ?? ""),
-    ...(options.onlyFiles
-      ? [writeFile(join(dir, "info", "sparse-checkout"), `${options.onlyFiles}\n`)]
-      : []),
+/**
+ * Git runs a filter among the files it reads. In a copy those are the worker's, and many a
+ * program takes code or settings from the folder it is started in: a Python module, `npx`,
+ * `make`, a script of the project. So the project's filters run in the owner's folder, where
+ * they find what they would find there anyway. The file itself they get as input.
+ *
+ * One that is also told the file's name (by `%f`, or as a `process` for many files) may open it,
+ * or look beside it for settings, and would then either take the owner's file for the worker's
+ * or run what the worker wrote. That one can't be used, nor can Git LFS when it has programs of
+ * its own to start.
+ */
+export function filtersForCopy(
+  config: readonly GitSetting[],
+  repoRoot: string,
+  copies: string,
+  later: readonly ProgramSetting[] = [],
+): CopyFilters {
+  const hasExtension = config.some(({ key, value }) => /^lfs\.extension\./.test(key) && value);
+  // As a setting on Windows may have it, too.
+  const asWritten = (text: string): string => text.replaceAll("\\", "/").toLowerCase();
+  const unusable = new Set<string>();
+  const ours = config.map((setting): GitSetting => {
+    const { key, value } = setting;
+    const [, filter, part] = key.match(/^filter\.(.+)\.(clean|process)$/s) ?? [];
+    if (filter === undefined || !value || lastValue(config, key) !== value) return setting;
+    const command = value.trim();
+    const isLfs = GIT_LFS.test(command);
+    if (isLfs ? hasExtension : part === "process" || command.includes("%f")) unusable.add(filter);
+    if (asWritten(command).includes(asWritten(copies))) unusable.add(filter);
+    if (isLfs) return setting;
+    return { key, value: `${inOwnersFolder(repoRoot, later)} ${command}` };
+  });
+  return { config: ours, unusable };
+}
+
+/** As `filtersForCopy`, for calls in a copy that go by the project's settings as they are now. */
+export async function filtersInCopy(
+  git: WorktreeGit,
+  copy: string,
+  repoRoot: string,
+): Promise<{ env: Record<string, string>; unusable: ReadonlySet<string> }> {
+  const now = await settingsNow(git, copy);
+  const { config, unusable } = filtersForCopy(now, repoRoot, dirname(copy));
+  const changed = config.filter((setting, i) => setting !== now[i]);
+  const env = asEnvironment([
+    ...changed.map(({ key, value }): [string, string] => [key, value ?? ""]),
+    ...[...unusable].flatMap((filter): Array<[string, string]> => [
+      [`filter.${filter}.clean`, ""],
+      [`filter.${filter}.process`, ""],
+      [`filter.${filter}.required`, "false"],
+    ]),
   ]);
-  return {
-    dir,
-    env: {
-      GIT_DIR: dir,
-      GIT_OBJECT_DIRECTORY: options.objects,
-      // There is no such file, so the owner's account has no say either.
-      GIT_CONFIG_GLOBAL: join(dir, "no-config"),
-      GIT_CONFIG_NOSYSTEM: "1",
-      ...(settings ? {} : { GIT_ATTR_NOSYSTEM: "1" }),
-      ...(options.workTree ? { GIT_WORK_TREE: options.workTree } : {}),
-      ...(options.index ? { GIT_INDEX_FILE: options.index } : {}),
-    },
-  };
+  return { env, unusable };
 }
 
-/** Makes a folder for new objects that also has every object of `lender`. */
-export async function makeObjectStore(store: string, lender: string): Promise<string> {
-  await mkdir(join(store, "info"), { recursive: true });
-  const line = process.platform === "win32" ? lender.replaceAll("\\", "/") : lender;
-  await writeFile(join(store, "info", "alternates"), `${line}\n`);
-  return store;
-}
-
-/** An index may keep most of its entries in a second file, which git looks for in its own folder. */
-export async function lendSharedIndexes(gitDir: string, own: OwnRepository): Promise<void> {
-  for (const name of await readdir(gitDir)) {
-    if (/^sharedindex\.[0-9a-f]+$/.test(name))
-      await copyFile(join(gitDir, name), join(own.dir, name));
-  }
-}
-
-/** The name of a folder that holds what a look at a copy needs for a moment. */
-export const VIEW_DIR_PREFIX = ".view-";
-
-/** Runs `use` with a folder of its own on the copies' disk, removed again afterwards. */
-export async function withViewDir<T>(
-  worktreePath: string,
-  use: (dir: string) => Promise<T>,
-): Promise<T> {
-  const dir = await mkdtemp(join(dirname(worktreePath), VIEW_DIR_PREFIX));
-  try {
-    return await use(dir);
-  } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-  }
+/**
+ * The project's own programs for merging a kind of file, to run in the owner's folder as they do
+ * when he merges there himself. A program that is part of the project is found there, and not
+ * where the merge is made. Git hands it three files by name; they go along, and the result back.
+ *
+ * Some also write the result to the file itself (`%P`), as npm-merge-driver does, since git is
+ * about to do that anyway. Here it is not yet: the file is then put back as it was, and taken
+ * away again where there was none.
+ */
+export function mergeDriversFor(
+  config: readonly GitSetting[],
+  repoRoot: string,
+  later: readonly ProgramSetting[],
+): GitSetting[] {
+  return config.map((setting) => {
+    const { key, value } = setting;
+    if (!/^merge\..+\.driver$/s.test(key) || !value) return setting;
+    const command = [
+      `astra_from=$PWD; ${inOwnersFolder(repoRoot, later)}`,
+      `astra_own=$astra_from/.astra-own; astra_was=1`,
+      `if [ -f ./%P ]; then cp -p ./%P "$astra_own" || exit 1; fi`,
+      `[ -e ./%P ] || [ -L ./%P ] || astra_was=`,
+      `cp "$astra_from"/%O "$astra_from"/%A "$astra_from"/%B . || exit 1`,
+      "(",
+      value,
+      ")",
+      'astra_result=$?; cp %A "$astra_from"/%A; rm -f %O %A %B',
+      `if [ -f "$astra_own" ]; then cmp -s "$astra_own" ./%P || cp -p "$astra_own" ./%P; fi`,
+      `[ -n "$astra_was" ] || rm -f ./%P`,
+      'rm -f "$astra_own"; exit $astra_result',
+    ];
+    return { key, value: command.join("\n") };
+  });
 }

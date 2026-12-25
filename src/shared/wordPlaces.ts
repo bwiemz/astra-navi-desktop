@@ -164,6 +164,11 @@ export const KEPT_PLACES = {
     ],
     databases: [String.raw`procedural-skills\.db`],
   },
+  workerCopies: {
+    name: "the copies of your projects that her workers work in",
+    why: "each holds work that is yours to merge or discard, where it is listed",
+    files: ["worker-copies"],
+  },
   devices: {
     name: "your paired devices, plugins and accounts",
     why: "remove them where you added them",

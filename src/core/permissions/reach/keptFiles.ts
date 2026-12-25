@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { homedir } from "node:os";
 import type { NamedPlace } from "../../exclusionPolicy/privateFolders.ts";
 import { gitRepositoryRunsPrograms, withGitSafetySettings } from "../../gitRepoSafety.ts";
-import type { GitNames, GitQuestion } from "./operands.ts";
+import type { GitNames } from "./operands.ts";
 
 /**
  * Asks git which files a command would show, by their names alone, and looks for a private one.
@@ -15,87 +15,127 @@ import type { GitNames, GitQuestion } from "./operands.ts";
  */
 
 export interface KeptFilesFound {
-  found: NamedPlace | null;
+  /** A private file git named, and whether it surely counts. */
+  found: { named: NamedPlace; sure: boolean } | null;
   /** False when git could not say, or not in time. */
   complete: boolean;
+  /** False when there is no repository, as far as it was looked for. */
+  repository: boolean;
 }
 
-/** The private place a file below a folder is, or is in, by its name; see `ExclusionPolicy`. */
-export type PlaceOfName = (name: string) => NamedPlace | null;
+/** What the user's rules keep private below a folder, for git and by a file's name. */
+export interface PrivateBelow {
+  /** Paths that take in all of it; null when git cannot be told. */
+  specs: readonly string[] | null;
+  placeOf: (name: string) => NamedPlace | null;
+}
 
 type Ending = "done" | "found" | "late" | "failed" | "no repository";
 
-/** `placesBelow` gives, for the folder names are from, what tells the private ones; or null. */
+/** What git says of a revision there is none of: then her command shows nothing either. */
+const NOTHING_TO_SHOW =
+  /^(?:fatal: )?(?:ambiguous argument|bad revision|invalid object name|invalid symmetric difference|no such ref|your current branch|.*(?:no merge base|does not have any commits|unknown revision))/im;
+
+/** Where there is none, `diff` takes its two paths for files to compare, and does not find them. */
+const NO_REPOSITORY = /not a git repository|cannot change to|could not access/i;
+
+/** Never more than a line of arguments holds everywhere: the names are compared here instead. */
+const MOST_SPECS = 100;
+
+/** `below` gives what is private in the folder names are from; null when nothing can be. */
 export async function findKeptPrivate(
   questions: readonly GitNames[],
-  placesBelow: (from: string) => PlaceOfName | null,
-  counts: (named: NamedPlace) => boolean,
+  below: (from: string) => PrivateBelow | null,
+  counts: (named: NamedPlace, name: string) => "yes" | "maybe" | "no",
   until: number,
 ): Promise<KeptFilesFound> {
-  let found: NamedPlace | null = null;
-  for (const git of questions) {
-    const placeOf = placesBelow(git.from);
-    if (placeOf === null) continue;
-    if ((await gitRepositoryRunsPrograms(git.gitDir ?? git.folder)) !== null) {
-      return { found: null, complete: false };
+  let found: KeptFilesFound["found"] = null;
+  let repository = questions.length === 0;
+  for (const question of questions) {
+    const known = below(question.from);
+    if (known === null) return { found: null, complete: true, repository: true };
+    if (performance.now() >= until) return { found, complete: false, repository: true };
+    if ((await gitRepositoryRunsPrograms(question.gitDir ?? question.folder)) !== null) {
+      return { found, complete: false, repository: true };
     }
     const isPrivate = (name: string): boolean => {
-      const named = placeOf(name);
-      if (named === null || !counts(named)) return false;
-      found = named;
-      return true;
+      const named = known.placeOf(name);
+      const answer = named === null ? "no" : counts(named, name);
+      if (named === null || answer === "no") return false;
+      if (found === null || answer === "yes") found = { named, sure: answer === "yes" };
+      return answer === "yes";
     };
-    let ending = await names(git, git, isPrivate, until);
-    for (const question of ending === "failed" ? (git.otherwise ?? []) : []) {
-      ending = await names(git, question, isPrivate, until);
-      if (ending !== "done") break;
-    }
-    if (found !== null) return { found, complete: true };
-    if (ending === "late" || (ending === "failed" && git.otherwise)) {
-      return { found: null, complete: false };
+    const ending = await names(question, known.specs, isPrivate, until);
+    repository ||= ending !== "no repository";
+    if (ending === "found") break;
+    if (ending === "late" || (ending === "failed" && !question.mayFail)) {
+      return { found, complete: false, repository: true };
     }
   }
-  return { found: null, complete: true };
+  return { found, complete: true, repository };
 }
 
 /** The arguments for git; null when one of the revisions would be read as a flag. */
-export function gitArguments({ words, paths }: GitQuestion): string[] | null {
+function gitArguments(
+  { words, paths }: Pick<GitNames, "words" | "paths">,
+  specs: readonly string[] | null,
+): string[] | null {
   const args: string[] = [];
   for (const word of words) {
     if (typeof word === "string") args.push(word);
     else if (word.revision.startsWith("-")) return null;
     else args.push(word.revision);
   }
-  return [...args, "--", ...paths];
+  // Of each commit git would compare every file with a wildcard, twice: that is done here.
+  const isSlow = words.includes("log") && specs?.some((spec) => /^:\([^)]*\bglob\b/.test(spec));
+  const kept = specs !== null && specs.length <= MOST_SPECS && !isSlow ? specs : [];
+  return [...args, "--", ...(paths === "private" ? kept : paths)];
 }
 
 /** Runs one question, handing on each name until `isPrivate` says yes to one. */
 function names(
   git: GitNames,
-  question: GitQuestion,
+  specs: readonly string[] | null,
   isPrivate: (name: string) => boolean,
   until: number,
 ): Promise<Ending> {
   const left = until - performance.now();
   if (left <= 0) return Promise.resolve("late");
-  const args = gitArguments(question);
+  const args = gitArguments(git, specs);
   if (args === null) return Promise.resolve("failed");
   return new Promise((resolve) => {
     const where = git.gitDir ? [`--git-dir=${git.gitDir}`, `--work-tree=${git.from}`] : [];
-    const child = spawn("git", ["--no-pager", "-C", git.folder, ...where, ...args], {
-      // Windows looks for a program in the folder it is started in first: never the repository.
-      cwd: homedir(),
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...withGitSafetySettings(process.env),
-        LC_ALL: "C",
-        GIT_OPTIONAL_LOCKS: "0",
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_NO_LAZY_FETCH: "1",
-        GIT_ALLOW_PROTOCOL: "none",
-      },
-    });
+    let child;
+    try {
+      child = spawn("git", ["--no-pager", "-C", git.folder, ...where, ...args], {
+        // Windows looks for a program in the folder it is started in first: never the repository.
+        cwd: homedir(),
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...withGitSafetySettings(process.env),
+          LC_ALL: "C",
+          GIT_OPTIONAL_LOCKS: "0",
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_ALLOW_PROTOCOL: "none",
+          // How the paths are read is said with each of them.
+          GIT_LITERAL_PATHSPECS: "0",
+          GIT_GLOB_PATHSPECS: "0",
+          GIT_NOGLOB_PATHSPECS: "0",
+          GIT_ICASE_PATHSPECS: "0",
+        },
+      });
+    } catch {
+      // More words than a program can be started with, or one with a NUL in it.
+      resolve("failed");
+      return;
+    }
+    const { stdout, stderr } = child;
+    /** Files compared as such, not by commits: git has only their numbers for names. */
+    const isNoFile = (name: string): boolean =>
+      git.words.some((word) => typeof word !== "string" && word.revision === name) ||
+      /^(?:[\da-f]{40}|[\da-f]{64})$/.test(name);
     let settled = false;
     let rest = "";
     let said = "";
@@ -107,19 +147,25 @@ function names(
       resolve(ending);
     };
     const timer = setTimeout(() => end("late"), left);
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
+    stdout.setEncoding("utf8");
+    stdout.on("data", (chunk: string) => {
       if (settled) return;
       const lines = (rest + chunk).split("\0");
       rest = lines.pop() ?? "";
-      // Between commits `log` puts a line break in front of the next name.
-      if (lines.some((name) => name !== "" && isPrivate(name.replace(/^\n+/, "")))) end("found");
+      for (const line of lines) {
+        // Between commits `log` puts a line break in front of the next name.
+        const name = line.replace(/^\n+/, "");
+        if (name === "") continue;
+        if (isPrivate(name)) end("found");
+        else if (isNoFile(name)) end("failed");
+        if (settled) return;
+      }
       // One read at a time: git may well write faster than its names are compared.
-      child.stdout.pause();
-      setImmediate(() => child.stdout.resume());
+      stdout.pause();
+      setImmediate(() => stdout.resume());
     });
-    child.stderr.setEncoding("utf8");
-    child.stderr.on("data", (chunk: string) => {
+    stderr.setEncoding("utf8");
+    stderr.on("data", (chunk: string) => {
       if (said.length < 2_000) said += chunk;
     });
     // Without git, or where there is no repository, her command shows nothing either.
@@ -127,8 +173,8 @@ function names(
       end(error.code === "ENOENT" ? "no repository" : "failed");
     });
     child.once("close", (code) => {
-      if (code === 0) end("done");
-      else end(/not a git repository|cannot change to/i.test(said) ? "no repository" : "failed");
+      if (code === 0 || NOTHING_TO_SHOW.test(said)) end("done");
+      else end(NO_REPOSITORY.test(said) ? "no repository" : "failed");
     });
   });
 }

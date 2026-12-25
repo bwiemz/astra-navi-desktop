@@ -51,10 +51,16 @@ export interface QuestionFacts {
   /** Only the PC may answer. */
   pcOnly: boolean;
   pcOnlyReason: string | null;
-  /** It touches passwords, keys or another private place. */
+  /** It touches a place where passwords or keys are kept. Never set for a question that only asks with care. */
   privateData: boolean;
   /** What makes the text below easy to misread. */
   warnings: string[];
+  /**
+   * Why he is asked at all: what the app's own rules said, one line each. Never what she wrote.
+   * Missing where nobody put it here: a daemon of an older version, a card that says it beside
+   * the facts.
+   */
+  reasons?: string[];
 }
 
 type UndoWords = Omit<UndoFact, "detail"> & { detail?: string };

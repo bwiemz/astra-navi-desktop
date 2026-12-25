@@ -220,6 +220,7 @@ export interface AutomationsData {
 
 interface AutomationsPage {
   update(data: AutomationsData): void;
+  updateLists(reminders: ReminderList | null, orders: OrderList | null): void;
 }
 const pages = new WeakMap<HTMLElement, AutomationsPage>();
 
@@ -238,6 +239,7 @@ function createPage(container: HTMLElement, handlers: AutomationsPageHandlers): 
   let flagsNow = "";
   let replayNow = "";
   return {
+    updateLists: lists.update,
     update({ policy, mc, reminders, orders }) {
       lists.update(reminders, orders);
       watch.setMachines(policy.machines);
@@ -270,4 +272,13 @@ export function renderWorkbenchPolicyPanel(
     pages.set(container, page);
   }
   page.update(data);
+}
+
+/** A live update: only her reminders and watches, so that nothing he does elsewhere here is reset. */
+export function updateAutomationLists(
+  container: HTMLElement,
+  reminders: ReminderList | null,
+  orders: OrderList | null,
+): void {
+  pages.get(container)?.updateLists(reminders, orders);
 }

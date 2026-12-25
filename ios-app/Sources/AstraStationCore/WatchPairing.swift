@@ -48,4 +48,14 @@ public struct WatchPairing: Sendable {
         }
         return isOver
     }
+
+    /// Whether the watch face still shows another PC than the phone names here, or news of nobody
+    /// knows which. A watch that starts anew without a token knows no PC, but its face shows one.
+    public func ends(_ face: CompanionWidgetSnapshot) -> Bool {
+        guard let address, let pinHex else { return false }
+        let pin = StationPin(pinHex)
+        guard address.isEmpty || pin != nil else { return false }
+        let isEmpty = !face.isNews(after: CompanionWidgetSnapshot(displayStatus: .offline))
+        return !isEmpty && (address.isEmpty || face.station != pin?.hex)
+    }
 }

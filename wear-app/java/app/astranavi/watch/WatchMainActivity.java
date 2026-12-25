@@ -12,6 +12,7 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
+import android.text.Layout;
 import android.text.TextWatcher;
 import android.util.Log;
 import android.util.TypedValue;
@@ -28,9 +29,12 @@ import android.widget.TextClock;
 import android.widget.TextView;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
+import app.astranavi.core.QuestionFacts;
+import app.astranavi.core.QuestionFacts.Tone;
 
 /**
- * The watch: one thing on a page. Her page comes first and has one large button to talk to her.
+ * The watch: one thing on a page. Her page comes first and has one large button to talk to her, or
+ * to be allowed to (see {@link WatchTalk}).
  * When something waits for an answer, its own page comes before hers: the whole of what would run,
  * then the answers.
  */
@@ -45,6 +49,8 @@ public final class WatchMainActivity extends Activity {
     private static final long SETTLE_MS = 800L;
     /** Her last answer is still there after a glance away, not an hour later. */
     private static final long FORGET_MS = 60_000L;
+    /** How often the watch asks whether its code has been typed on the phone. */
+    private static final long CODE_LOOK_MS = 2_000L;
 
     enum Page {
         HOME,
@@ -52,6 +58,7 @@ public final class WatchMainActivity extends Activity {
         GO_ON,
         MORE,
         WRITE,
+        CODE,
         PAIR,
         TIME_ONLY
     }
@@ -81,12 +88,16 @@ public final class WatchMainActivity extends Activity {
     private String said;
     /** Written and not sent yet: it stays when sending fails or another page opens. */
     private String draft = "";
+    /** The draft as it was sent last without an answer: sent once more, it is the same message. */
+    private String outgoing = "";
+    private String outgoingId;
     private long lastSeen;
 
     private ImageView homeFace;
     private TextView homeLine;
     private TextView homeSteps;
     private Button homeTalk;
+    private Button homeWrite;
     private Button homeQuestion;
     private Button homeGoOn;
 
@@ -95,7 +106,13 @@ public final class WatchMainActivity extends Activity {
     private String postponedHandoff = "";
     private long shownAt;
     private long readAt;
-    private TextView questionCommand;
+    /** The last thing to read above the answers. */
+    private View questionEnd;
+
+    /** Until when the code on the page is good, and the next look whether it was typed. */
+    private long codeUntil;
+    private final Runnable codeLook = this::lookWhetherAllowed;
+    private boolean started;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -127,11 +144,14 @@ public final class WatchMainActivity extends Activity {
     @Override
     protected void onStart() {
         super.onStart();
+        started = true;
         if (SystemClock.elapsedRealtime() - lastSeen > FORGET_MS) {
             said = null;
             if (page == Page.HOME) updateHome();
         }
         refreshStateAsync();
+        if (page == Page.CODE && codeUntil > 0L) lookWhetherAllowed();
+        else mindTheWrist();
     }
 
     @Override
@@ -149,6 +169,8 @@ public final class WatchMainActivity extends Activity {
             talkIs(Talk.IDLE);
             updateHome();
         }
+        started = false;
+        scroll.removeCallbacks(codeLook);
         lastSeen = SystemClock.elapsedRealtime();
         super.onStop();
     }
@@ -170,9 +192,15 @@ public final class WatchMainActivity extends Activity {
         if (next != Page.HOME && talk == Talk.LISTENING) talkIs(Talk.IDLE);
         EditText writing = findViewById(R.id.watch_message);
         if (writing != null) draft = writing.getText().toString();
+        // Given up. The same words written later are another message.
+        if (!draft.trim().equals(outgoing)) outgoing = "";
         ambientController.rest(frame);
         page = next;
-        questionCommand = null;
+        questionEnd = null;
+        codeUntil = 0L;
+        scroll.removeCallbacks(codeLook);
+        // The code is typed on another device, which takes longer than a watch stays lit.
+        scroll.setKeepScreenOn(next == Page.CODE);
         boolean round = getResources().getConfiguration().isScreenRound();
         int wide = getResources().getDisplayMetrics().widthPixels;
         int side = Math.round(wide * (round ? 0.09f : 0.07f));
@@ -226,11 +254,9 @@ public final class WatchMainActivity extends Activity {
         LinearLayout col = open(Page.HOME, null);
         homeFace = new ImageView(this);
         homeFace.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        // With large text the words and the button need the room more than her face does.
-        boolean large = getResources().getConfiguration().fontScale > 1.3f;
-        int face = WatchUi.dp(this, large ? 32 : 56);
-        col.addView(homeFace, new LinearLayout.LayoutParams(face, face));
+        col.addView(homeFace, new LinearLayout.LayoutParams(0, 0));
         homeLine = WatchUi.live(WatchUi.title(this, ""));
+        if (!largeText()) homeLine.setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE);
         WatchUi.add(col, homeLine, 3f);
         homeSteps = WatchUi.small(this, "");
         WatchUi.add(col, homeSteps, 2f);
@@ -250,10 +276,9 @@ public final class WatchMainActivity extends Activity {
         homeGoOn =
                 WatchUi.button(this, R.string.go_on, WatchUi.Level.QUIET, v -> showHandoff());
         WatchUi.add(col, homeGoOn, 6f);
-        WatchUi.add(
-                col,
-                WatchUi.button(this, R.string.write, WatchUi.Level.QUIET, v -> showWrite("")),
-                6f);
+        homeWrite =
+                WatchUi.button(this, R.string.write, WatchUi.Level.QUIET, v -> showWrite(""));
+        WatchUi.add(col, homeWrite, 6f);
         WatchUi.add(
                 col,
                 WatchUi.button(this, R.string.more, WatchUi.Level.TEXT, v -> showMore()),
@@ -268,17 +293,22 @@ public final class WatchMainActivity extends Activity {
                         ? WatchStateStore.computeGlance(currentState, currentHandoff)
                         : WatchStateStore.readCachedGlance(this);
         boolean waiting = asked && paired && WatchQuestion.first(currentState) != null;
+        boolean mayTalk = paired && WatchTalk.allowed(this);
+        // Said before anybody speaks, and not after.
+        boolean first = said == null && talk == Talk.IDLE && paired && !mayTalk;
         String line;
         if (talk == Talk.LISTENING) line = getString(R.string.talk_listening);
         else if (talk == Talk.SENDING) line = getString(R.string.talk_sending);
         else if (said != null) line = said;
         else if (!paired) line = getString(R.string.status_unpaired);
         else if (!asked) line = getString(R.string.looking);
-        else line = glance.words(this);
+        else if (first && currentState.online) {
+            line = getString(currentState.knowsTalk ? R.string.allow_first : R.string.allow_old_pc);
+        } else line = glance.words(this);
         if (!line.contentEquals(homeLine.getText())) homeLine.setText(line);
-        boolean speech = said != null && talk == Talk.IDLE;
+        boolean speech = talk == Talk.IDLE && (said != null || first && asked && currentState.online);
         homeLine.setTypeface(Typeface.create(Typeface.SANS_SERIF, speech ? 400 : 600, false));
-        boolean own = said == null && talk == Talk.IDLE && asked && paired;
+        boolean own = said == null && talk == Talk.IDLE && asked && mayTalk;
         boolean steps = own && !glance.mission.isEmpty() && currentState.missionTotalSteps > 0;
         homeSteps.setVisibility(steps ? View.VISIBLE : View.GONE);
         if (steps) {
@@ -290,11 +320,18 @@ public final class WatchMainActivity extends Activity {
         }
         homeFace.setImageBitmap(
                 WatchFaceRenderer.render(this, glance.expression, WatchUi.dp(this, 56)));
-        homeTalk.setText(
-                !paired
-                        ? R.string.pair
-                        : talk == Talk.LISTENING ? R.string.talk_done : R.string.talk);
+        // With large text, and for what has to be done first, the words and the button need the
+        // room more than her face does.
+        int face = WatchUi.dp(this, largeText() || paired && asked && !mayTalk ? 32 : 56);
+        ViewGroup.LayoutParams size = homeFace.getLayoutParams();
+        if (size.width != face) {
+            size.width = face;
+            size.height = face;
+            homeFace.setLayoutParams(size);
+        }
+        homeTalk.setText(mainButton(paired, mayTalk));
         homeTalk.setEnabled(talk != Talk.SENDING);
+        homeWrite.setVisibility(mayTalk ? View.VISIBLE : View.GONE);
         homeQuestion.setVisibility(waiting ? View.VISIBLE : View.GONE);
         homeGoOn.setVisibility(paired && currentHandoff != null ? View.VISIBLE : View.GONE);
         ring.show(
@@ -310,21 +347,33 @@ public final class WatchMainActivity extends Activity {
                 false);
     }
 
+    private boolean largeText() {
+        return getResources().getConfiguration().fontScale > 1.3f;
+    }
+
+    /** The one main button: what has to be done before talking comes first. */
+    private int mainButton(boolean paired, boolean mayTalk) {
+        if (!paired) return R.string.pair;
+        if (talk == Talk.LISTENING) return R.string.talk_done;
+        if (mayTalk) return R.string.talk;
+        boolean canAsk = !asked || currentState.online && currentState.knowsTalk;
+        return canAsk ? R.string.allow_show_code : R.string.refresh;
+    }
+
+    private void lookAgain() {
+        said = null;
+        asked = false;
+        showHome();
+        refreshStateAsync();
+    }
+
     private void showMore() {
         LinearLayout col = open(Page.MORE, this::showHome);
         WatchUi.add(col, WatchUi.title(this, getString(R.string.more)), 0f);
         WatchUi.add(
                 col,
                 WatchUi.button(
-                        this,
-                        R.string.refresh,
-                        WatchUi.Level.QUIET,
-                        v -> {
-                            said = null;
-                            asked = false;
-                            showHome();
-                            refreshStateAsync();
-                        }),
+                        this, R.string.refresh, WatchUi.Level.QUIET, v -> lookAgain()),
                 8f);
         WatchUi.add(
                 col,
@@ -448,6 +497,8 @@ public final class WatchMainActivity extends Activity {
         inBackground(
                 "astra-watch-refresh",
                 () -> {
+                    // A yes that came after the code had left the display.
+                    if (WatchTalk.asking(this)) WatchTalk.collect(this);
                     WatchStationClient.CompanionState state = WatchStationClient.fetchState(this);
                     WatchPollerService.detectTransitionsAndVibrate(this, state);
                     WatchStationClient.HandoffCard handoff =
@@ -463,6 +514,8 @@ public final class WatchMainActivity extends Activity {
         currentState = state;
         currentHandoff = handoff;
         asked = true;
+        // Not allowed any more: nothing goes on being recorded that could not be sent.
+        if (talk == Talk.LISTENING && !WatchTalk.allowed(this)) talkIs(Talk.IDLE);
         WatchQuestion waiting = WatchQuestion.first(state);
         if (page == Page.QUESTION) {
             if (question.sameAs(waiting) || question.pcOnly && question.sameIdAs(waiting)) return;
@@ -512,20 +565,44 @@ public final class WatchMainActivity extends Activity {
                                     next.attempts)),
                     4f);
         }
+        FactWords words = new FactWords(this);
+        if (next.facts != null) addFacts(col, next, words);
+        else if (!next.command.isEmpty()) {
+            WatchUi.add(col, WatchUi.small(this, getString(R.string.fact_none)), 6f);
+        }
         boolean fits = true;
         if (!next.command.isEmpty()) {
-            WatchUi.add(col, WatchUi.small(this, getString(R.string.ask_runs)), 8f);
-            questionCommand = WatchUi.command(this, next.command);
-            fits = onTwoPages(questionCommand, col);
-            WatchUi.add(col, questionCommand, 4f);
+            boolean change = next.facts != null && next.facts.isChange;
+            int what = change ? R.string.ask_changes : R.string.ask_runs;
+            WatchUi.add(col, WatchUi.small(this, getString(what)), 8f);
+            TextView command = WatchUi.command(this, next.command);
+            fits = onTwoPages(command, col);
+            WatchUi.add(col, command, 4f);
+        }
+        if (next.facts != null) {
+            for (String warning : next.facts.warnings(words)) {
+                WatchUi.add(col, WatchUi.fact(this, next.shown(warning), Tone.CARE), 6f);
+            }
         }
         if (!next.where.isEmpty()) {
             WatchUi.add(
                     col, WatchUi.small(this, getString(R.string.ask_where, next.where)), 6f);
         }
-        if (!next.why.isEmpty()) {
-            WatchUi.add(col, WatchUi.small(this, getString(R.string.ask_why, next.why)), 4f);
+        String why = next.why;
+        if (next.facts != null && !next.facts.reasons().isEmpty()) {
+            why = String.join("\n", next.facts.reasons());
         }
+        if (!why.isEmpty()) {
+            WatchUi.add(
+                    col,
+                    WatchUi.small(this, getString(R.string.ask_why, next.shown(why))),
+                    4f);
+        }
+        if (next.facts != null && !next.facts.herWords.isEmpty()) {
+            String says = getString(R.string.ask_says, next.shown(next.facts.herWords));
+            WatchUi.add(col, WatchUi.small(this, says), 4f);
+        }
+        questionEnd = next.command.isEmpty() ? null : col.getChildAt(col.getChildCount() - 1);
         if (next.mayAnswer() && fits) {
             // The answers exist only for a question that may be answered here.
             WatchUi.add(
@@ -536,17 +613,40 @@ public final class WatchMainActivity extends Activity {
             WatchUi.add(
                     col,
                     WatchUi.button(
-                            this, R.string.ask_allow, WatchUi.Level.FILLED, v -> answer(true)),
+                            this,
+                            R.string.ask_allow,
+                            next.facts != null && next.facts.undoTone == Tone.FINAL
+                                    ? WatchUi.Level.FINAL
+                                    : WatchUi.Level.FILLED,
+                            v -> answer(true)),
                     6f);
         } else {
             int where = next.pcOnly ? R.string.ask_on_pc : R.string.ask_on_phone;
-            int why = next.pcOnly ? R.string.ask_on_pc_why : R.string.ask_on_phone_why;
+            String reason =
+                    getString(next.pcOnly ? R.string.ask_on_pc_why : R.string.ask_on_phone_why);
+            if (next.pcOnly && next.facts != null) {
+                String told = next.facts.pcOnlyReason(words);
+                if (!told.isEmpty()) reason = next.shown(told);
+            }
             WatchUi.add(col, WatchUi.title(this, getString(where)), 12f);
-            WatchUi.add(col, WatchUi.small(this, getString(why)), 4f);
+            WatchUi.add(col, WatchUi.small(this, reason), 4f);
         }
         WatchUi.add(
                 col, WatchUi.button(this, R.string.later, WatchUi.Level.TEXT, v -> putOff()), 2f);
         scroll.post(this::noteHowFarRead);
+    }
+
+    /** What the PC has checked, in the order every screen shows it. */
+    private void addFacts(LinearLayout col, WatchQuestion next, FactWords words) {
+        QuestionFacts facts = next.facts;
+        addFact(col, R.string.fact_touches, next.shown(facts.touches(words)), Tone.PLAIN);
+        addFact(col, R.string.fact_undo, next.shown(facts.undo(words)), facts.undoTone);
+        addFact(col, R.string.fact_sent, next.shown(facts.sent(words)), facts.sentTone);
+    }
+
+    private void addFact(LinearLayout col, int label, String text, Tone tone) {
+        WatchUi.add(col, WatchUi.small(this, getString(label)), 8f);
+        WatchUi.add(col, WatchUi.fact(this, text, tone), 1f);
     }
 
     private boolean onTwoPages(TextView command, LinearLayout col) {
@@ -561,8 +661,8 @@ public final class WatchMainActivity extends Activity {
     }
 
     private void noteHowFarRead() {
-        if (page != Page.QUESTION || questionCommand == null || readAt != 0L) return;
-        int end = questionCommand.getBottom();
+        if (page != Page.QUESTION || questionEnd == null || readAt != 0L) return;
+        int end = questionEnd.getBottom();
         if (end > 0 && end <= scroll.getScrollY() + scroll.getHeight()) {
             readAt = SystemClock.uptimeMillis();
         }
@@ -676,22 +776,26 @@ public final class WatchMainActivity extends Activity {
                 col,
                 WatchUi.title(this, what.isEmpty() ? getString(R.string.go_on_ready) : what),
                 4f);
-        WatchUi.add(
-                col,
-                WatchUi.button(
-                        this,
-                        R.string.go_on_here,
-                        WatchUi.Level.FILLED,
-                        v -> claimHandoffOnWatch(card)),
-                10f);
+        // The PC hands a talk over to a device that is signed in, and to no other.
+        boolean here = WatchStationClient.isSignedIn(this);
+        if (here) {
+            WatchUi.add(
+                    col,
+                    WatchUi.button(
+                            this,
+                            R.string.go_on_here,
+                            WatchUi.Level.FILLED,
+                            v -> claimHandoffOnWatch(card)),
+                    10f);
+        }
         WatchUi.add(
                 col,
                 WatchUi.button(
                         this,
                         R.string.go_on_phone,
-                        WatchUi.Level.QUIET,
+                        here ? WatchUi.Level.QUIET : WatchUi.Level.FILLED,
                         v -> openHandoffOnPhone(card)),
-                6f);
+                here ? 6f : 10f);
         WatchUi.add(
                 col,
                 WatchUi.button(this, R.string.later, WatchUi.Level.TEXT, v -> later.run()),
@@ -743,11 +847,96 @@ public final class WatchMainActivity extends Activity {
         finishSending(ok, words);
     }
 
+    // -------------------------------------------------------------- being allowed to talk to her
+
+    private void mindTheWrist() {
+        inBackground(
+                "astra-watch-wrist",
+                () -> {
+                    WatchTalk.mindTheWrist(this);
+                    runOnUiThread(
+                            () -> {
+                                if (page == Page.HOME && talk == Talk.IDLE) updateHome();
+                            });
+                });
+    }
+
+    private void askToTalk() {
+        LinearLayout col = open(Page.CODE, this::showHome);
+        col.setGravity(Gravity.CENTER);
+        WatchUi.add(col, WatchUi.live(WatchUi.title(this, getString(R.string.talk_sending))), 0f);
+        ring.show(WatchRing.Form.OPEN, false);
+        inBackground(
+                "astra-watch-talk-ask",
+                () -> {
+                    WatchTalk.Code code = WatchTalk.ask(this);
+                    runOnUiThread(
+                            () -> {
+                                if (col.getParent() == null) stopAsking();
+                                else if (code.digits.isEmpty()) tellOnHome(code.problem);
+                                else showCode(code);
+                            });
+                });
+    }
+
+    private void showCode(WatchTalk.Code code) {
+        LinearLayout col = open(Page.CODE, this::leaveCode);
+        codeUntil = SystemClock.elapsedRealtime() + code.goodForSeconds * 1000L;
+        ring.show(WatchRing.Form.OPEN, false);
+        // The code first: it has to be on the display at every text size.
+        WatchUi.add(col, WatchUi.code(this, code.digits), 0f);
+        WatchUi.add(col, WatchUi.title(this, getString(R.string.allow_type)), 2f);
+        WatchUi.add(col, WatchUi.small(this, getString(R.string.allow_waiting)), 4f);
+        WatchUi.add(
+                col,
+                WatchUi.button(this, R.string.cancel, WatchUi.Level.QUIET, v -> leaveCode()),
+                10f);
+        scroll.postDelayed(codeLook, CODE_LOOK_MS);
+    }
+
+    private void leaveCode() {
+        showHome();
+        stopAsking();
+    }
+
+    private void stopAsking() {
+        inBackground("astra-watch-talk-stop", () -> WatchTalk.dropAsk(this));
+    }
+
+    private void lookWhetherAllowed() {
+        long until = codeUntil;
+        inBackground(
+                "astra-watch-talk-look",
+                () -> {
+                    WatchTalk.Asked got = WatchTalk.collect(this);
+                    runOnUiThread(() -> looked(until, got));
+                });
+    }
+
+    private void looked(long until, WatchTalk.Asked got) {
+        if (page != Page.CODE || codeUntil != until || !started) return;
+        boolean late = SystemClock.elapsedRealtime() >= until;
+        if (got == WatchTalk.Asked.ALLOWED) {
+            WatchHaptics.vibrateMissionComplete(this);
+            tellOnHome(getString(R.string.allow_done));
+        } else if (got == WatchTalk.Asked.OVER || late) {
+            tellOnHome(getString(R.string.allow_over));
+        } else {
+            scroll.removeCallbacks(codeLook);
+            scroll.postDelayed(codeLook, CODE_LOOK_MS);
+        }
+    }
+
     // ------------------------------------------------------------------------ talking to her
 
     private void pressTalk() {
         if (!WatchStationClient.isPaired(this)) {
             pairing.showManualPairPage(null);
+            return;
+        }
+        if (talk == Talk.IDLE && !WatchTalk.allowed(this)) {
+            if (mainButton(true, false) == R.string.refresh) lookAgain();
+            else askToTalk();
             return;
         }
         if (talk == Talk.LISTENING) {
@@ -758,10 +947,11 @@ public final class WatchMainActivity extends Activity {
                 updateHome();
                 return;
             }
+            String pc = WatchStationClient.pairedPc(this);
             startSending();
             inBackground(
                     "astra-watch-ptt-audio",
-                    () -> answeredBy(WatchStationClient.sendPushToTalkAudio(this, wav)));
+                    () -> answeredBy(WatchStationClient.sendPushToTalkAudio(this, wav, pc)));
             return;
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
@@ -796,15 +986,25 @@ public final class WatchMainActivity extends Activity {
     }
 
     private void sendTextPttAsync(final String prompt) {
+        if (!WatchTalk.allowed(this)) {
+            // Words another app brought along. They stay in their field.
+            tellOnHome(getString(R.string.allow_first));
+            return;
+        }
+        String pc = WatchStationClient.pairedPc(this);
+        if (!prompt.equals(outgoing)) {
+            outgoing = prompt;
+            outgoingId = WatchStationClient.newMessageId();
+        }
+        String id = outgoingId;
         startSending();
         inBackground(
                 "astra-watch-ptt-text",
                 () -> {
                     WatchStationClient.PttResult direct =
-                            WatchStationClient.sendPushToTalkText(this, prompt);
-                    if (!direct.ok
-                            && WatchStationClient.shouldFallbackToPhoneRelay(direct.httpStatus)
-                            && WearPhoneRelayClient.relayPttText(this, prompt).ok) {
+                            WatchStationClient.sendPushToTalkText(this, prompt, pc, id);
+                    if (WatchStationClient.mayGoOverPhone(direct)
+                            && WearPhoneRelayClient.relayPttText(this, prompt, pc, id).ok) {
                         direct =
                                 new WatchStationClient.PttResult(true, 200, prompt, "", "", null);
                     }
@@ -815,6 +1015,7 @@ public final class WatchMainActivity extends Activity {
 
     /** These words have arrived. Others may have been written since. */
     private void sent(String words) {
+        if (words.equals(outgoing)) outgoing = "";
         if (words.equals(draft.trim())) draft = "";
         EditText writing = findViewById(R.id.watch_message);
         if (writing != null && words.equals(writing.getText().toString().trim())) {

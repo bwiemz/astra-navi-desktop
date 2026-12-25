@@ -2,6 +2,7 @@ import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveCowCommandExecutionPlan } from "../src/core/buildFixCowSandbox.ts";
+import { cannotDoReason } from "../src/core/durableHtnApproval.ts";
 import { executeConfinedWorkspaceResearch } from "../src/core/durableHtnWorkers.ts";
 import { DurableHtnEngine, type HtnLeafNodeSpec } from "../src/core/durableHtnEngine.ts";
 import { EncryptedStore } from "../src/core/encryptedStore.ts";
@@ -53,6 +54,22 @@ describe("a mission only says it is done when something was done", () => {
     },
   );
 
+  it.each([
+    ["Do not change anything. Explain a.txt.", /ask me in the chat/i],
+    ["Do not edit anything except a.txt. Replace foo with bar in b.txt.", /Do not edit anything except a\.txt.*forbids.*Replace foo with bar in b\.txt/],
+    ["Edit nothing but a.txt. Replace foo with bar in b.txt.", /Edit nothing but a\.txt.*forbids.*Replace foo with bar in b\.txt/],
+    ["Delete a.txt and nothing else", /can't delete/],
+    ["Do not delete any files. Delete a.txt.", /can't delete/],
+  ])("asks about a step beside a rule that rules it out, and does not halt over it: %s", async (goal, reason) => {
+    const rig = rigWith({ files: { "a.txt": "foo\n", "b.txt": "foo\n" } });
+    const { created, mission, cards } = await runGoal(rig, goal);
+    expect(created.code).toBe("NEEDS_CLEARER_GOAL");
+    expect(created.message).toMatch(reason);
+    expect(mission?.state).toBe("NEEDS_CLEARER_GOAL");
+    expect(cards).toEqual([]);
+    expect([rig.read("a.txt"), rig.read("b.txt")]).toEqual(["foo\n", "foo\n"]);
+  });
+
   it("does no step of a goal when a later one can't be done", async () => {
     const rig = rigWith({ files: { "a.txt": "foo\n" } });
     const { mission, cards } = await runGoal(rig, "Replace foo with bar in a.txt. Delete line 3 of a.txt.");
@@ -67,6 +84,13 @@ describe("a mission only says it is done when something was done", () => {
     const publish = await runGoal(rig, "Publish the release");
     expect(publish.cards[0]?.plainSummary).toMatch(/runs nothing and sends nothing/);
     expect(publish.mission?.state).toBe("NOTHING_DONE");
+    // Sending is asked about, and what no step can make for it is named; with a change next to it, the change waits as well.
+    const made = await runGoal(rig, "Open Unity Editor, bake the lightmaps, and deploy to Steam");
+    expect(made.cards[0]?.notes?.join(" ")).toMatch(/can't work inside another program: "Open Unity Editor", "bake the lightmaps"/);
+    expect(made.mission?.state).toBe("NOTHING_DONE");
+    const both = await runGoal(rig, "Bake the lightmaps, replace foo with bar in a.txt, and deploy to Steam");
+    expect([both.cards.length, rig.read("a.txt")]).toEqual([0, "foo\n"]);
+    expect(both.last.message).toMatch(/"Bake the lightmaps".*inside programs/);
     const done = await runGoal(rig, "Replace foo with bar in a.txt");
     expect(done.mission?.state).toBe("COMPLETED");
     expect(rig.read("a.txt")).toBe("bar\n");
@@ -188,12 +212,18 @@ describe("every approval card says what will happen", () => {
     expect(await seen("Find zebra. Don't change notes.txt.")).toContain("zebra private");
   });
 
-  it("names the part of the goal that will not be done, on the card and at the end", async () => {
+  it("asks about a part of the goal that is no step, before anything is changed", async () => {
     const rig = rigWith({ files: { "a.txt": "foo\n" } });
     const { cards, mission } = await runGoal(rig, "Replace foo with bar in a.txt and book a flight");
-    expect(cards[0]?.notes?.join(" ")).toContain("book a flight");
-    expect(mission?.state).toBe("COMPLETED");
-    expect(mission?.haltReason).toContain("book a flight");
+    expect([cards, mission?.state, rig.read("a.txt")]).toEqual([[], "NEEDS_CLEARER_GOAL", "foo\n"]);
+    expect(mission?.haltReason).toContain('"book a flight"');
+  });
+
+  it("names a sentence that it took for a remark", async () => {
+    const rig = rigWith({ files: { "a.txt": "foo\n" } });
+    const { cards } = await runGoal(rig, "Replace foo with bar in a.txt. The file has 1 line.");
+    expect(cards[0]?.notes).toEqual(['I read this as a remark, not as a step: "The file has 1 line".']);
+    expect(rig.read("a.txt")).toBe("bar\n");
   });
 
   it("says that the edit keeps a rule about lines, and that a command may break a rule about files", async () => {
@@ -211,22 +241,22 @@ describe("every approval card says what will happen", () => {
 });
 
 describe("the words behind a command", () => {
-  const plan = (goal: string): { commands: unknown[]; leftOut: unknown; steps: number } => {
+  const plan = (goal: string): { commands: unknown[]; asks: string | undefined; steps: number } => {
     const { nodes } = decomposeNaturalLanguageGoal({ goal });
     return {
       commands: nodes.flatMap((n) => n.scopedInputs?.["command"] ?? []),
-      leftOut: nodes.find((n) => n.scopedInputs?.["leftOut"])?.scopedInputs?.["leftOut"],
+      asks: nodes.map((n) => cannotDoReason(n.scopedInputs ?? {})).find((reason) => reason !== null) ?? undefined,
       steps: nodes.length,
     };
   };
 
   it.each([
-    ["Run npm run lint and fix errors", "npm run lint", "fix errors"],
-    ["Run npm test and commit", "npm test", "commit"],
-    ["Run npm test and make sure port is 9000", "npm test", "make sure port is 9000"],
-    ["Run npm run build --prod", "npm run build", "--prod"],
-  ])("are named when no step covers them: %s", (goal, command, leftOut) => {
-    expect(plan(goal)).toEqual({ commands: [command], leftOut: [leftOut], steps: 1 });
+    ["Run npm run lint and fix errors", "fix errors"],
+    ["Run npm test and commit", "commit"],
+    ["Run npm test before you commit", "commit"],
+    ["Run npm test and make sure port is 9000", "make sure port is 9000"],
+  ])("stop the goal when no step covers them: %s", (goal, words) => {
+    expect(plan(goal).asks).toContain(`"${words}"`);
   });
 
   it.each([
@@ -236,13 +266,29 @@ describe("the words behind a command", () => {
     "Run npm test and tell me the result",
     "Run npm test, please",
   ])("are no missing step when they ask how it went: %s", (goal) => {
-    expect(plan(goal)).toEqual({ commands: ["npm test"], leftOut: undefined, steps: 1 });
+    expect(plan(goal)).toEqual({ commands: ["npm test"], asks: undefined, steps: 1 });
   });
 
   it("stay part of the command, or become the next step, when they are that", () => {
-    expect(plan("Run node a.mjs --name one and two")).toEqual({ commands: ["node a.mjs --name one and two"], leftOut: undefined, steps: 1 });
-    expect(plan("Run npm test, then search for TODO in src")).toEqual({ commands: ["npm test"], leftOut: undefined, steps: 2 });
-    expect(plan("Run npm test and set port to 9000 in config.ini")).toMatchObject({ commands: ["npm test"], leftOut: undefined });
+    expect(plan("Run npm run build --prod")).toEqual({ commands: ["npm run build --prod"], asks: undefined, steps: 1 });
+    expect(plan("Run `node a.mjs --name one and two`")).toEqual({ commands: ["node a.mjs --name one and two"], asks: undefined, steps: 1 });
+    expect(plan('Run node a.mjs --name "one and two"')).toEqual({ commands: ['node a.mjs --name "one and two"'], asks: undefined, steps: 1 });
+    expect(plan("Run npm test and then npm run lint")).toEqual({ commands: ["npm test", "npm run lint"], asks: undefined, steps: 2 });
+    expect(plan("Run npm test, then search for TODO in src")).toEqual({ commands: ["npm test"], asks: undefined, steps: 2 });
+    expect(plan("Run npm test and set port to 9000 in config.ini")).toMatchObject({ commands: ["npm test"], asks: undefined });
+  });
+});
+
+describe("words behind a command that may be its arguments or a condition", () => {
+  it.each([
+    ["Run node a.mjs --name one and two", "and two"],
+    ["Run npm test if the build works", "if the build works"],
+    ["Run npm test after lunch", "after lunch"],
+    ["Run npm test every morning", "every morning"],
+  ])("are quoted, and nothing runs: %s", (goal, words) => {
+    const { nodes } = decomposeNaturalLanguageGoal({ goal });
+    expect(nodes.flatMap((n) => n.scopedInputs?.["command"] ?? [])).toEqual([]);
+    expect(nodes.map((n) => (n.scopedInputs?.["editIntent"] as { reason?: string } | undefined)?.reason).join(" ")).toContain(`"${words}"`);
   });
 });
 

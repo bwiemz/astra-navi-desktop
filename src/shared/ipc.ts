@@ -278,7 +278,7 @@ export interface PermissionRequest {
   detail: string;
   /** Extra context from the assistant about why, when it gave one. */
   note: string | null;
-  /** True when the request touches passwords, keys or similar private data. */
+  /** The rules ask with care: for a private place, for her own settings, for what reaches far. */
   sensitive: boolean;
   /** Whether "allow for this session" can be offered. */
   canRemember: boolean;
@@ -512,7 +512,12 @@ export type BrainEvent =
   /** Something she said does not match what actually happened; shown beneath her reply. */
   | { type: "caution"; message: string }
   /** Structured SHA-256 verified tool receipts decoupled from free-form LLM prose (H1.2). */
-  | { type: "tool-receipts"; receipts: VerifiedToolReceipt[] }
+  | {
+      type: "tool-receipts";
+      receipts: VerifiedToolReceipt[];
+      /** What ran before this second go at the same request, shown already: only her words are held to it. */
+      earlier?: VerifiedToolReceipt[];
+    }
   /**
    * What her tools read word for word in reply `reply` (its `status: thinking` id), for the card
    * under it: at most 5 items, errors first; `more` counts the rest. Sent once, before `reply-end`.
@@ -884,6 +889,8 @@ export interface Senses {
   waitingForName: boolean;
   /** The names of the user's other machines, for a suggestion in the message box. */
   machines: string[];
+  /** A calendar was added, so that she can say what is on it. */
+  hasCalendar?: boolean;
 }
 
 /** What the page needs to know to draw her as little as possible and in the right state. */
@@ -1072,8 +1079,11 @@ export interface AichanBridge {
    * picks the crop of the fixed page.
    */
   setLayout(layout: WindowLayout, anchor?: StageAnchor, drawn?: StageDrawnSide): void;
-  /** The most recent exchanges from earlier sessions, oldest first. Empty when none are kept. */
-  history(limit?: number): Promise<PastExchange[]>;
+  /**
+   * The most recent exchanges from earlier sessions, oldest first. Empty when none are kept.
+   * With `before` (the time of an exchange) the latest ones said earlier than that.
+   */
+  history(limit?: number, before?: string): Promise<PastExchange[]>;
   /** Puts text on the clipboard: used by the log's copy control. */
   copyText(text: string): void;
   openSettings(): void;

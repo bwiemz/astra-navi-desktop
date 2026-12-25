@@ -246,6 +246,8 @@ export type HelperModelView = HelperModelStatus;
 
 export interface SettingsView {
   brain: string;
+  /** The brain she changes over to by herself as soon as its download is here, or null. */
+  brainOnItsWay: string | null;
   /** `bytes` is what a download of it fetches; a page made without the app may leave it out. */
   brains: { id: string; label: string; bytes?: number; vramGb?: number }[];
   language: LanguageCode;
@@ -890,7 +892,14 @@ export interface StationView {
   addresses: string[];
   /** The certificate's fingerprint, to compare with what the other device shows. */
   fingerprint: string | null;
-  devices: { id: string; name: string; pairedAt: string; lastSeenAt: string | null }[];
+  devices: {
+    id: string;
+    name: string;
+    pairedAt: string;
+    lastSeenAt: string | null;
+    /** Since when it may talk to her without signing in: a watch that was allowed on a phone. */
+    talksSince: number | null;
+  }[];
   /**
    * A firewall running on this PC ("ufw", "firewalld", "windows-defender"), or null.
    * With one on, other devices cannot reach her until her port is allowed through it.
@@ -1145,6 +1154,8 @@ export interface SettingsBridge {
   pinMission(id: string | null): Promise<SettingsView>;
   /** Takes a paired device's access away. */
   forgetDevice(id: string): Promise<SettingsView>;
+  /** Ends what a watch was allowed on a phone: talking to her. It stays paired. */
+  endDeviceTalk(id: string): Promise<SettingsView>;
   /**
    * Sets the name and password the other devices sign in with. Every device is signed
    * out. Resolves with why not, in plain words, when the name or password will not do.
@@ -1971,5 +1982,3 @@ export interface SupportBundleResultView {
   bytes: number;
   redactions: number;
 }
-
-export { planHonestVoicePreview, type HonestVoicePreviewPlan } from "./voicePreviewPlan.ts";

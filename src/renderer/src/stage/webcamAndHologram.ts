@@ -19,6 +19,7 @@ import type {
 import {
   computeFramedCamera,
   computeWebcamParallaxOffset,
+  modelHeight,
   type ModelFraming,
   type PresenceTracker,
   type PresenceUpdate,
@@ -690,14 +691,14 @@ export class StageWebcamHologramController {
     const baseBounds = this.host.getBaseBounds();
     const framing = this.host.getFraming();
     const cam = computeFramedCamera(baseBounds, this.host.camera.fov, framing);
-    const safeHeight = Math.max(1, Number.isFinite(baseBounds.height) ? baseBounds.height : 20);
+    const height = modelHeight(baseBounds.height);
     const offAxis = computeOffAxisCamera({
       basePosition: cam.position,
       baseTarget: cam.target,
-      modelHeight: safeHeight,
+      modelHeight: height,
       fovRad: this.host.camera.fov,
       aspect: this.getViewportAspect(),
-      near: this.host.camera.minZ,
+      near: cam.minZ,
       far: cam.maxZ,
       head: this.hologramHead,
       halfZRange: Boolean(this.host.engine.isNDCHalfZRange),
@@ -715,6 +716,7 @@ export class StageWebcamHologramController {
         offAxis.targetPosition[2],
       ),
     );
+    this.host.camera.minZ = cam.minZ;
     this.host.camera.maxZ = cam.maxZ;
     this.host.camera.freezeProjectionMatrix(Matrix.FromArray(offAxis.projectionMatrix));
     this.offAxisMatrixFrozen = true;
@@ -725,9 +727,9 @@ export class StageWebcamHologramController {
     const baseBounds = this.host.getBaseBounds();
     const framing = this.host.getFraming();
     const cam = computeFramedCamera(baseBounds, this.host.camera.fov, framing);
-    const safeHeight = Math.max(1, Number.isFinite(baseBounds.height) ? baseBounds.height : 20);
-    const px = this.webcamParallax.offsetX * safeHeight * 1.4;
-    const py = this.webcamParallax.offsetY * safeHeight * 1.4;
+    const height = modelHeight(baseBounds.height);
+    const px = this.webcamParallax.offsetX * height * 1.4;
+    const py = this.webcamParallax.offsetY * height * 1.4;
     if (Math.abs(px) < 1e-5 && Math.abs(py) < 1e-5) {
       this.host.camera.position = new Vector3(cam.position[0], cam.position[1], cam.position[2]);
       this.host.camera.setTarget(new Vector3(cam.target[0], cam.target[1], cam.target[2]));
@@ -741,6 +743,7 @@ export class StageWebcamHologramController {
         new Vector3(cam.target[0] + px * 0.35, cam.target[1] + py * 0.35, cam.target[2]),
       );
     }
+    this.host.camera.minZ = cam.minZ;
     this.host.camera.maxZ = cam.maxZ;
   }
 

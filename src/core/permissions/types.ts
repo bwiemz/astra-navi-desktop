@@ -23,6 +23,8 @@ export interface RequestSummary {
   title: string;
   detail: string;
   note: string | null;
+  /** The model wrote `note`. Without this it is the app's own. */
+  noteIsHers?: boolean;
   diff?: string | null;
   rawCommand?: string | null;
   actionPreview?: ActionPreview;

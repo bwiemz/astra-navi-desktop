@@ -212,7 +212,7 @@ export function computeOffAxisCamera(input: OffAxisCameraInput): OffAxisCameraRe
   const targetY = clampFinite(input.baseTarget[1], -10_000, 10_000, baseY);
   const targetZ = clampFinite(input.baseTarget[2], -10_000, 10_000, 0);
 
-  const safeHeight = clampFinite(input.modelHeight, 1, 1000, 20);
+  const safeHeight = clampFinite(input.modelHeight, 0.01, 1000, 20);
   const safeFov = clampFinite(input.fovRad, 0.05, Math.PI * 0.85, (20 * Math.PI) / 180);
   const safeAspect = clampFinite(input.aspect, 0.1, 10, 280 / 430);
   const near = clampFinite(input.near, 0.05, 1000, 1);

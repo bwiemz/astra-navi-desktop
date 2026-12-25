@@ -60,6 +60,12 @@ public struct PushToTalkResponse: Codable, Equatable, Sendable {
     public var astraMood: AstraMood {
         AstraMood(lossy: mood)
     }
+
+    /// What she answered. Nil while she has not: the PC sends an empty reply then.
+    public var words: String? {
+        let words = reply?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return words.isEmpty ? nil : words
+    }
 }
 
 /// Outcome of a Push-to-Talk turn against `POST /api/companion/ptt`.
@@ -87,9 +93,11 @@ public actor WatchPTTController {
 
     public init() {}
 
-    /// Sends a Push-to-Talk text utterance (`application/json` `{ text, waitForReplyMs }`).
+    /// Sends a Push-to-Talk text utterance (`application/json` `{ text, id, waitForReplyMs }`).
+    /// `id` stays the same when these words go out again on another way.
     public func sendText(
         _ rawText: String,
+        id: UUID = UUID(),
         waitForReplyMs: Int = WatchPTTController.defaultWaitForReplyMs,
         using source: any StationSessionSource,
         transport: StationTransport = .pinned,
@@ -103,6 +111,7 @@ public actor WatchPTTController {
         let clampedWait = max(0, min(Self.maxWaitForReplyMs, waitForReplyMs))
         let body: [String: Any] = [
             "text": clipped,
+            StationRequests.messageIdKey: id.uuidString,
             "waitForReplyMs": clampedWait,
         ]
         return await execute(
@@ -114,7 +123,7 @@ public actor WatchPTTController {
                     timeout: StationRequests.pttTimeout
                 )
             },
-            offlineFallbackText: clipped,
+            offlineFallback: (clipped, id),
             using: source,
             transport: transport,
             fallbackOutbox: fallbackOutbox
@@ -122,8 +131,10 @@ public actor WatchPTTController {
     }
 
     /// Sends a Push-to-Talk voice recording (WAV / audio clip) to `POST /api/companion/ptt`.
+    /// `id` as above.
     public func sendAudio(
         _ audioData: Data,
+        id: UUID = UUID(),
         mimeType: String = "audio/wav",
         mode: PushToTalkAudioMode = .binaryWav,
         waitForReplyMs: Int = WatchPTTController.defaultWaitForReplyMs,
@@ -152,12 +163,16 @@ public actor WatchPTTController {
                         contentType: cleanMime,
                         credentials: creds,
                         timeout: StationRequests.pttTimeout,
-                        extraHeaders: [StationRequests.waitReplyHeader: String(clampedWait)]
+                        extraHeaders: [
+                            StationRequests.waitReplyHeader: String(clampedWait),
+                            StationRequests.messageIdHeader: id.uuidString,
+                        ]
                     )
                 case .jsonBase64:
                     let json: [String: Any] = [
                         "audioBase64": audioData.base64EncodedString(),
                         "mimeType": cleanMime,
+                        StationRequests.messageIdKey: id.uuidString,
                         "waitForReplyMs": clampedWait,
                     ]
                     return StationRequests.post(
@@ -168,7 +183,7 @@ public actor WatchPTTController {
                     )
                 }
             },
-            offlineFallbackText: nil,
+            offlineFallback: nil,
             using: source,
             transport: transport,
             fallbackOutbox: nil
@@ -177,7 +192,7 @@ public actor WatchPTTController {
 
     private func execute(
         buildRequest: (StationCredentials) -> URLRequest?,
-        offlineFallbackText: String?,
+        offlineFallback: (text: String, id: UUID)?,
         using source: any StationSessionSource,
         transport: StationTransport,
         fallbackOutbox: OfflineOutboxQueue?
@@ -186,8 +201,8 @@ public actor WatchPTTController {
             return .unpaired
         }
         if credentials.session == nil {
-            if let fallbackOutbox, let text = offlineFallbackText,
-               let queued = await fallbackOutbox.enqueue(text, after: credentials, from: source)
+            if let fallbackOutbox, let (text, id) = offlineFallback,
+               let queued = await fallbackOutbox.enqueue(text, id: id, after: credentials, from: source)
             {
                 return .queuedOffline(queued)
             }
@@ -210,7 +225,7 @@ public actor WatchPTTController {
                 guard let answered = response as? HTTPURLResponse else {
                     return await fallbackOrUnreachable(
                         "Invalid HTTP response from Station.",
-                        text: offlineFallbackText,
+                        words: offlineFallback,
                         outbox: fallbackOutbox,
                         after: credentials,
                         from: source
@@ -221,7 +236,7 @@ public actor WatchPTTController {
             } catch {
                 return await fallbackOrUnreachable(
                     error.localizedDescription,
-                    text: offlineFallbackText,
+                    words: offlineFallback,
                     outbox: fallbackOutbox,
                     after: credentials,
                     from: source
@@ -262,7 +277,7 @@ public actor WatchPTTController {
                 }
                 return await fallbackOrUnreachable(
                     reason,
-                    text: offlineFallbackText,
+                    words: offlineFallback,
                     outbox: fallbackOutbox,
                     after: credentials,
                     from: source
@@ -274,12 +289,14 @@ public actor WatchPTTController {
 
     private func fallbackOrUnreachable(
         _ reason: String,
-        text: String?,
+        words: (text: String, id: UUID)?,
         outbox: OfflineOutboxQueue?,
         after sent: StationCredentials,
         from source: any StationSessionSource
     ) async -> PTTOutcome {
-        if let outbox, let text, let queued = await outbox.enqueue(text, after: sent, from: source) {
+        if let outbox, let (text, id) = words,
+           let queued = await outbox.enqueue(text, id: id, after: sent, from: source)
+        {
             return .queuedOffline(queued)
         }
         return .unreachable(reason)

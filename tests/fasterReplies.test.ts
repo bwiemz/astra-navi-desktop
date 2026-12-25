@@ -1,9 +1,10 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ConfigStore } from "../src/core/config.ts";
+import { createStandaloneCustomBrainDispatcher } from "../src/cli/customModels.ts";
+import { ConfigStore, type Config } from "../src/core/config.ts";
 import {
   describeFasterReplies,
   draftForBrain,
@@ -97,6 +98,7 @@ describe("what Settings says about it", () => {
       [{ server: "stand-in" }, /stands in/],
       [{ draft: null }, /no helper model for this brain/],
       [{ serverKnowsDraft: false }, /too old/],
+      [{ serverKnowsDraft: null }, /did not answer when it was asked.*Look here again in a minute/],
       [{ choice: "off" }, /settings file/],
       [{ folderAllowed: false }, /a folder that is a link/],
       [{ folderAllowed: false, draftOnDisk: true }, /a folder that is a link/],
@@ -207,9 +209,43 @@ describe("the helper that belongs to a brain", () => {
     // The launcher needs a flag to name the helper's file with, too.
     expect(serverKnowsDraft(DRAFT, await caps("--host H\n--spec-type draft-dflash\n"))).toBe(false);
     expect(serverKnowsDraft(DRAFT, await caps("--host H\n--spec-type none|draft-mtp\n"))).toBe(false);
-    expect(serverKnowsDraft(DRAFT, await caps("broken"))).toBe(false);
+    // Not told is not the same as too old.
+    expect(serverKnowsDraft(DRAFT, await caps("broken"))).toBeNull();
     expect(serverKnowsDraft(DRAFT, null)).toBe(false);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "asks a server that did not answer once again after a minute, and one that did never",
+    async () => {
+      const dir = await tempDir();
+      const bin = join(dir, "llama-server");
+      const asked = join(dir, "asked");
+      await writeFile(
+        bin,
+        `#!/bin/sh\necho x >> "${asked}"\n[ "$(wc -l < "${asked}")" -gt 1 ] || exit 1\n` +
+          `echo "--host H"\necho "--spec-type none|draft-dflash"\necho "-md F"\n`,
+      );
+      await chmod(bin, 0o755);
+      const times = (): number => readFileSync(asked, "utf8").split("\n").length - 1;
+      const knows = async (): Promise<boolean | null> =>
+        serverKnowsDraft(DRAFT, await probeLlamaServerCapabilities(bin));
+      const start = performance.now();
+      const clock = vi.spyOn(performance, "now").mockReturnValue(start);
+      try {
+        expect(await knows()).toBeNull();
+        clock.mockReturnValue(start + 59_000);
+        expect(await knows()).toBeNull();
+        expect(times()).toBe(1);
+        clock.mockReturnValue(start + 61_000);
+        expect(await knows()).toBe(true);
+        clock.mockReturnValue(start + 1e9);
+        expect(await knows()).toBe(true);
+        expect(times()).toBe(2);
+      } finally {
+        clock.mockRestore();
+      }
+    },
+  );
 
   it("is left over when its own brain was removed and nothing else uses it", () => {
     const dir = join("/", "m");
@@ -520,6 +556,53 @@ describe("removing it", () => {
     await nameByHand("");
     await faster.brainRemoved(added("Qwen3.5-9B-Q6_K.gguf"));
     expect(here()).toEqual([false, false]);
+  });
+});
+
+describe("removing an added brain on the command line while the app is not running", () => {
+  it("takes its helper along, unless something still uses it", async () => {
+    const { config, dir, draftPath, faster } = await setUp({ brainHere: false });
+    await faster.dispose();
+    const cli = createStandaloneCustomBrainDispatcher({ config, modelsDir: dir });
+    const remove = async (deleteFiles: boolean): Promise<void> => {
+      const brain = join(dir, "custom", "mine", "Qwen3.5-9B-Q6_K.gguf");
+      await mkdir(dirname(brain), { recursive: true });
+      await writeFile(brain, "brain");
+      await sized(draftPath, DRAFT.sizeBytes);
+      await writeFile(verifiedMarkerPath(draftPath), "{}");
+      const added: Config["customBrain"]["models"][number] = {
+        id: "mine",
+        label: "Mine",
+        kind: "huggingface-gguf",
+        localPath: brain,
+        shardCount: 1,
+        sizeBytes: 5,
+        userVerifiedSha256: false,
+        addedAt: new Date(0).toISOString(),
+      };
+      await config.update({ customBrain: { activeCustomBrainId: null, models: [added] } });
+      expect(await cli.call("models.custom.remove", { id: "mine", deleteFiles })).toEqual({
+        removed: true,
+        deletedFiles: deleteFiles,
+      });
+    };
+
+    // The brain she is set to use needs the same helper, though it is not here at this moment.
+    await config.update({ brain: "standard" });
+    await remove(true);
+    expect(existsSync(draftPath)).toBe(true);
+
+    await config.update({ brain: "auto" });
+    await remove(false);
+    expect(existsSync(draftPath)).toBe(true);
+    await remove(true);
+    expect(existsSync(draftPath)).toBe(false);
+    expect(existsSync(verifiedMarkerPath(draftPath))).toBe(false);
+
+    // Under "auto" each of the app's own brains on the disk counts.
+    await writeFile(join(dir, BRAIN_MODELS.standard.fileName), "brain");
+    await remove(true);
+    expect(existsSync(draftPath)).toBe(true);
   });
 });
 

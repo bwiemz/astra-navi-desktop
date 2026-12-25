@@ -624,10 +624,13 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
         : {}),
       ...(household ? { household } : {}),
       onVoice: async () => "Status check via watch audio",
-      onPtt: async ({ transcript }) => ({
-        reply: `Acknowledged: ${transcript}`,
-        mood: "happy",
-      }),
+      onPtt: async ({ transcript }) => {
+        heardTexts.push(transcript);
+        return {
+          reply: `Acknowledged: ${transcript}`,
+          mood: "happy",
+        };
+      },
       ...(companionSenses ? { companionSenses } : {}),
     };
 
@@ -921,6 +924,43 @@ async function runLiveStationChecks(outboxFixture, watchFixture) {
       assert.equal(audioPtt.json.ok, true);
       assert.equal(audioPtt.json.transcript, "Status check via watch audio");
       assert.equal(audioPtt.json.reply, "Acknowledged: Status check via watch audio");
+    });
+
+    await check("what is sent again because its answer got lost is heard once, on whichever way it comes", async () => {
+      const { textTurn, binaryWavTurn } = watchFixture.ptt;
+      const signedIn = { Authorization: `Bearer ${deviceToken}`, "X-Session": session };
+      const json = { ...signedIn, "Content-Type": "application/json" };
+      const post = (path, headers, body) => sendPinned({ port, pin, method: "POST", path, headers, body });
+      const before = heardTexts.length;
+      const { text, id } = textTurn.request.body;
+      const ptt = watchFixture.endpoints.companionPtt;
+      const other = { ...json, Authorization: `Bearer ${memberToken}`, "X-Session": memberSession };
+      const written = [];
+      for (const [path, headers] of [[ptt, json], [ptt, json], [ptt, other], ["/say", json]]) {
+        written.push(await post(path, headers, { text, id, waitForReplyMs: 0 }));
+      }
+      assert.deepEqual(written.map(({ status }) => status), [200, 200, 202, 202]);
+      // The device whose answer got lost is given it again.
+      assert.equal(written[1].json.reply, written[0].json.reply);
+      assert.notEqual(written[0].json.reply, "");
+      // Another one is only told that she has it, as the apps read "she has not answered yet".
+      const accepted = textTurn.acceptedResponse;
+      assert.equal(written[2].status, accepted.status);
+      assert.equal(written[2].json.status, accepted.body.status);
+      assert.equal(written[2].json.reply, accepted.body.reply);
+      assert.deepEqual(heardTexts.slice(before), [text]);
+
+      const clip = { ...signedIn, "Content-Type": "audio/wav", "X-Wait-Reply-Ms": "0" };
+      clip["X-Message-Id"] = binaryWavTurn.request.headers["X-Message-Id"];
+      const spoken = [];
+      for (let i = 0; i < 2; i += 1) {
+        spoken.push((await post(ptt, clip, buildMinimal16kMonoWav(120))).status);
+      }
+      assert.deepEqual(spoken, [200, 200]);
+      assert.equal(heardTexts.length, before + 2);
+      // Said again by the person, it is another message.
+      await post("/say", json, { text, id: "5AD0C0DE-0000-4000-8000-0000000A0003" });
+      assert.equal(heardTexts.length, before + 3);
     });
 
     // 5. POST /api/phone/presence (Bearer-only Away & Home + WelcomeBack schema match)

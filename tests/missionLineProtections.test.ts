@@ -97,6 +97,7 @@ describe("a place that is read, or refused, but never dropped", () => {
     ["on L3 of demo.txt", on(3)],
     ["only on line 2 of demo.txt", on(2)],
     ["just on line 2 of demo.txt", on(2)],
+    ["only in demo.txt", five.replaceAll("foo", "bar")],
   ])("Replace foo with bar %s", (place, after) => {
     expect(goalOnFile(`Replace foo with bar ${place}`, "demo.txt", five)).toBe(after);
   });
@@ -104,11 +105,11 @@ describe("a place that is read, or refused, but never dropped", () => {
   it("leaves no crumbs of a rule on the card", () => {
     for (const rule of ["(but not line 3)", "- not on line 3", "but only on lines 2 and 3"]) {
       const { nodes } = decomposeNaturalLanguageGoal({ goal: `Replace foo with bar in demo.txt ${rule}` });
-      expect(nodes.some((n) => n.scopedInputs?.["leftOut"] !== undefined), rule).toBe(false);
+      expect(nodes.some((n) => n.scopedInputs?.["remarks"] !== undefined), rule).toBe(false);
     }
   });
 
-  it.each(["in demo.txt except for the last line", "on row 3 of demo.txt", "in demo.txt. Don't touch the last line.", "in demo.txt, the last line", "in demo.txt. Leave line 3 alone, docs folder too.", "only in demo.txt", "in demo.txt. Line 3 is off limits."])(
+  it.each(["in demo.txt except for the last line", "on row 3 of demo.txt", "in demo.txt. Don't touch the last line.", "in demo.txt, the last line", "in demo.txt. Leave line 3 alone, docs folder too.", "in demo.txt. Line 3 is off limits."])(
     "refuses: Replace foo with bar %s",
     (place) => {
       expect(goalOnFile(`Replace foo with bar ${place}`, "demo.txt", five)).toMatch(/^REFUSED \S/);

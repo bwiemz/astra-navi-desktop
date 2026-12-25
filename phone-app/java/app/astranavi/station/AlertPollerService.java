@@ -17,6 +17,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.util.Log;
+import app.astranavi.core.QuestionFacts;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
@@ -283,10 +284,7 @@ public final class AlertPollerService extends JobService {
                                     .setAutoCancel(true);
                     String proposalId = entry.optString("proposalId", "").trim();
                     String approvalId = entry.optString("approvalId", "").trim();
-                    boolean pcOnly =
-                            entry.optBoolean("pcOnly", false)
-                                    || entry.optBoolean("sensitive", false)
-                                    || entry.optBoolean("missionResume", false);
+                    boolean pcOnly = QuestionFacts.onlyAtPc(entry);
                     if (!proposalId.isEmpty() && RECOVERY_PROPOSAL_ID.matcher(proposalId).matches()) {
                         if (pcOnly) {
                             String pcOnlyNotice = getString(R.string.approval_pc_only_badge);
@@ -298,14 +296,14 @@ public final class AlertPollerService extends JobService {
                             Notices.addLook(this, builder, pi);
                         }
                     } else if (!approvalId.isEmpty() && approvalId.matches("^[A-Za-z0-9_-]{16,40}$")) {
-                        if (pcOnly) {
-                            String pcOnlyNotice = getString(R.string.approval_pc_only_badge);
-                            String bodyWithNotice =
-                                    text.isEmpty() ? pcOnlyNotice : (text + "\n" + pcOnlyNotice);
-                            builder.setContentText(bodyWithNotice)
-                                    .setStyle(new Notification.BigTextStyle().bigText(bodyWithNotice));
-                        } else {
+                        QuestionFacts facts = QuestionFacts.of(entry);
+                        boolean here =
+                                Notices.writeQuestion(
+                                        this, builder, CHANNEL_ID, text, facts, pcOnly);
+                        if (here && !pcOnly) {
                             Notices.addAnswers(this, builder, approvalId, notifyId, pi);
+                        } else if (!pcOnly) {
+                            Notices.addLook(this, builder, pi);
                         }
                     }
                     nm.notify(notifyId, builder.build());
@@ -365,7 +363,7 @@ public final class AlertPollerService extends JobService {
                 int read;
                 while (!isCancelled(cancelled)
                         && (read = reader.read(buf)) != -1
-                        && body.length() < 64_000) {
+                        && body.length() < 1_000_000) {
                     body.append(buf, 0, read);
                 }
             }
@@ -426,8 +424,7 @@ public final class AlertPollerService extends JobService {
         int maxAttempts = Math.max(1, Math.min(2, target.optInt("maxAttempts", 2)));
         String failedTitle = target.optString("failedStepTitle", "").trim();
         String proposedTitle = target.optString("proposedStepTitle", "").trim();
-        boolean pcOnly =
-                target.optBoolean("pcOnly", false) || target.optBoolean("sensitive", false);
+        boolean pcOnly = QuestionFacts.onlyAtPc(target);
 
         String dedupKey = proposalId + ":" + attempt + ":" + (pcOnly ? "pc" : "remote");
         String alreadyNotified =

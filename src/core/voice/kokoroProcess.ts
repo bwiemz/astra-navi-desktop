@@ -1,4 +1,5 @@
 import { fork, type ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 import { helperModelOnDisk } from "../helperModels.ts";
 import { HUB_MODEL_PINS } from "../hubModelPins.ts";
@@ -93,6 +94,19 @@ export function voiceProcessEnv(
   // In the desktop app (and its daemon) the program at hand is Electron: this makes it Node.
   if (electron) env["ELECTRON_RUN_AS_NODE"] = "1";
   return env;
+}
+
+const SETPRIV = "/usr/bin/setpriv";
+
+/**
+ * How the voice process is started so that it ends with this one, however that ends. While it
+ * makes a clause it notices nothing, for seconds, so on Linux the system is asked to end it
+ * (`prctl(PR_SET_PDEATHSIG)`, through the tool of util-linux). Without that it ends by itself once
+ * the clause is made (kokoroHost.ts).
+ */
+function endsWithThisProcess(): { execPath?: string; execArgv: string[] } {
+  if (process.platform !== "linux" || !existsSync(SETPRIV)) return { execArgv: [] };
+  return { execPath: SETPRIV, execArgv: ["--pdeathsig", "KILL", "--", process.execPath] };
 }
 
 /**
@@ -220,7 +234,8 @@ export class KokoroProcess implements KokoroLikeEngine {
       child = fork(this.hostPath, [], {
         // Sound goes over as bytes, not as a list of numbers in JSON.
         serialization: "advanced",
-        execArgv: [],
+        // Should that have been what went wrong the last time, it goes without.
+        ...(this.deaths === 0 ? endsWithThisProcess() : { execArgv: [] }),
         env: voiceProcessEnv(),
         stdio: ["ignore", "ignore", "inherit", "ipc"],
         windowsHide: true,

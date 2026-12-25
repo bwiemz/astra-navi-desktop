@@ -100,6 +100,18 @@ export interface ReceiptCounts {
   filesRead?: number;
 }
 
+/** The words of a call that changed something, all of them small. See `callWords.ts`. */
+export interface CallWords {
+  /** What it does: from its name, a subcommand, a script's name, a button. */
+  readonly does: readonly string[];
+  /** What it does it to, by the same: "reminder", "container". */
+  readonly of: readonly string[];
+  /** What it was called with and answered. */
+  readonly names: readonly string[];
+  /** Where it went: the service, the recipients. */
+  readonly at: readonly string[];
+}
+
 export interface VerifiedToolReceipt {
   receiptId: string;
   tool: string;
@@ -127,8 +139,18 @@ export interface VerifiedToolReceipt {
    * ("sync-notes.sh", a button "Send"). They prove nothing: they only say what it may have been about.
    */
   namedKinds?: ReceiptActionKind[];
-  /** The state this call was to bring about, as `stateMeantBy` writes it ("wi-fi off", "sound 40"). */
-  meantState?: string;
+  /** The words of a call that worked and changed something. A sentence about it has to fit them. */
+  words?: CallWords;
+  /** The states this call was to bring about, as `statesMeantBy` writes them ("wi-fi off", "sound 40"). */
+  meantStates?: string[];
+  /**
+   * Set where a call only looked and got its answer: whether it found anything, what the answer
+   * says has happened to the things in it ("cancelled", "merged"), and the words of those lines.
+   * `states` is what it showed of the things in `deviceStates.ts`.
+   */
+  looked?: { found: boolean; told: string[]; about: string[]; states?: string[] };
+  /** True when the call failed because there was nothing (left) to act on: "No player is open". */
+  nothingThere?: boolean;
   /** True when the tool ran in zero-side-effect dry-run simulation mode (`P0-2`). */
   dryRun?: boolean;
 }
@@ -140,6 +162,8 @@ export type ToolExecutionReceipt = VerifiedToolReceipt;
 export type ToolReceiptsBrainEvent = {
   type: "tool-receipts";
   receipts: VerifiedToolReceipt[];
+  /** What ran before this second go at the same request: what she says is held to these too. */
+  earlier?: VerifiedToolReceipt[];
 };
 
 export type ServiceActionKind = "service_start" | "service_stop" | "service_restart" | "service_reload";
@@ -178,6 +202,8 @@ export interface ExtractedCompletionClaim {
   expectedCounts?: ClaimCountExpectation[];
   /** Minimum distinct verified receipt/entity cardinality required by plural/cardinal quantifiers (`both`, `all three`, `multiple`, etc.). */
   minReceiptCount?: number;
+  /** The states it says were brought about ("wi-fi off"); each needs a call that was made for it. */
+  states?: string[];
   /** Alternative receipt action kinds that also satisfy this claim (e.g. `"back up and running"` accepts restart/start/reload). */
   acceptableKinds?: ReceiptActionKind[];
   allowNoteSaveFallback?: boolean;

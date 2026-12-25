@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import { estimateWireTokens } from "../contextFit.ts";
 import type { Slot0ThinkingFlushGuard } from "../ttcRouter.ts";
 import {
   CHAT_SLOT_ID,
@@ -18,18 +17,6 @@ interface HeldChat {
   readonly system: string;
   readonly tools: readonly unknown[];
   readonly thinking: StepThinking;
-}
-
-/** What a picture takes of the working memory; its size in the request says nothing about it. */
-const PICTURE_TOKENS = 1_500;
-
-function pictureCount(messages: readonly WireMessage[]): number {
-  let count = 0;
-  for (const message of messages) {
-    if (!Array.isArray(message.content)) continue;
-    for (const part of message.content) if (part.type === "image_url") count += 1;
-  }
-  return count;
 }
 
 /** Equal for messages that are read alike; the ids of tool calls are not read. */
@@ -121,29 +108,28 @@ export class ChatSlot {
       : { tools: held.tools, thinking: held.thinking };
   }
 
+  /** The cells a request may take beside his conversation; null when it does not share them. */
+  roomBeside(conn: RunningConnection): number | null {
+    return conn.parallelSlots < 2 || !conn.kvUnified || this.held === null
+      ? null
+      : conn.contextSize - this.held.tokens;
+  }
+
   /**
    * The slot for a request that is no part of his conversation: one the conversation is not in,
-   * unless the server would have to clear the conversation to make room for it.
+   * unless the server would have to clear the conversation to make room for it. `needs` is the
+   * most cells the request and its answer can take.
    */
-  forOther(
-    conn: RunningConnection,
-    guard: Slot0ThinkingFlushGuard,
-    messages: readonly WireMessage[],
-    maxTokens: number,
-    tools: readonly unknown[] = [],
-  ): number {
+  forOther(conn: RunningConnection, guard: Slot0ThinkingFlushGuard, needs: number): number {
     const free = guard.selectSlotForStatelessVerifier(conn.parallelSlots);
     if (conn.parallelSlots < 2) {
       guard.noteSlot0Replaced();
       return free;
     }
-    const held = this.held;
-    const chat = held?.slotId ?? CHAT_SLOT_ID;
+    const chat = this.held?.slotId ?? CHAT_SLOT_ID;
     const other = free !== chat ? free : chat === CHAT_SLOT_ID ? 1 : CHAT_SLOT_ID;
-    const needs =
-      estimateWireTokens(messages, tools) + pictureCount(messages) * PICTURE_TOKENS + maxTokens;
-    const clearsChat =
-      conn.kvUnified && held !== null && held.tokens + needs > conn.contextSize;
+    const room = this.roomBeside(conn);
+    const clearsChat = room !== null && needs > room;
     const keepsPrompts = (conn.cacheRamMb ?? 0) > 0;
     const slot = clearsChat && keepsPrompts ? chat : other;
     if (clearsChat && !keepsPrompts) this.held = null;

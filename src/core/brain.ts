@@ -183,15 +183,12 @@ import {
   type FittingToolsState,
 } from "./brain/brainPromptAssembly.ts";
 import {
-  authorizeBrainOffMachine,
   clearBrainContextTaintWithExcision,
   forgetBrainLastTurn,
   getBrainHistoryMutationVersion,
-  getBrainTaintLineageSnapshot,
   finishBrainForgetsLeft,
   finishBrainSaves,
   holdBrainForWords,
-  issueBrainSingleTargetDeclassification,
   loadBrainHistory,
   loadBrainSavedConversationOnce,
   previewBrainConversationErasure,
@@ -205,12 +202,15 @@ import {
 import { createSkillAndWorkflowToolsHelper } from "./brain/brainSkillDispatchHelpers.ts";
 import {
   attachBrainSafetyServices,
+  authorizeBrainOffMachine,
   createBrainMoodStream,
   getBrainContextTaintState,
   getBrainGrantIssuanceContext,
   getBrainSessionPrivacyState,
+  getBrainTaintLineageSnapshot,
   getBrainTaintSnapshot,
   grantBrainCapability,
+  issueBrainSingleTargetDeclassification,
   latchBrainComingIn,
   latchBrainScreenSeen,
   latchBrainTaint,
@@ -259,6 +259,7 @@ import {
   sendBrainDetail,
 } from "./brain/brainTurnSupport.ts";
 import {
+  messageOf,
   TurnTicket,
   type BrainDeps,
   type BrainLab,
@@ -275,7 +276,7 @@ import {
   type TurnTaintProvenance,
   type UntracedRun,
 } from "./brain/brainTypes.ts";
-import { startOfNextMessage } from "./brain/turnTools.ts";
+import { startOfNextMessage, toolsOfNextMessage } from "./brain/turnTools.ts";
 import type { VHarnessTurnHandle } from "./vharnessKernel.ts";
 import {
   buildTurnEvidenceTextHelper,
@@ -930,34 +931,7 @@ export class Brain implements BrainTurnRuntime {
   send(text: string, options: SendOptions = {}): boolean {
     const trimmed = text.trim();
     if (!this.wouldTake(text, options)) return false;
-    const message: QueuedMessage = {
-      text: trimmed,
-      spoken: options.spoken === true,
-      ...(options.sttMs === undefined ? {} : { sttMs: options.sttMs }),
-      ...(options.vocalTone === undefined ? {} : { vocalTone: options.vocalTone }),
-      ...(options.vocalToneConfidence === undefined
-        ? {}
-        : { vocalToneConfidence: options.vocalToneConfidence }),
-      event: false,
-      away: options.away === true,
-      ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
-      ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
-      ...(options.cloudConsent !== undefined ? { cloudConsent: options.cloudConsent } : {}),
-      ...(options.cloudConsentTarget !== undefined
-        ? { cloudConsentTarget: options.cloudConsentTarget }
-        : {}),
-      ...(options.allowHistoryTransfer !== undefined
-        ? { allowHistoryTransfer: options.allowHistoryTransfer }
-        : {}),
-      ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
-      ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
-      ...(options.audioTaint === true ? { audioTaint: true } : {}),
-      ...(options.overReadOut === true ? { overReadOut: true } : {}),
-      ...(options.heardRaw !== undefined ? { heardRaw: options.heardRaw } : {}),
-      ...(options.showsCards === true ? { showsCards: true } : {}),
-      ...(options.ticket ? { ticket: options.ticket } : {}),
-      seq: (this.sent += 1),
-    };
+    const message = messageOf(trimmed, options, (this.sent += 1));
     const settle = this.holdSettleFor(trimmed, options);
     if (settle === "released") {
       this.wordsHold?.settle("words");
@@ -1767,6 +1741,7 @@ export class Brain implements BrainTurnRuntime {
         this.getHistoryDocument().hasTransientReadFailure() ? waitForBrainPendingSave(this) : Promise.resolve(),
       getHistoryMutationVersion: () => getBrainHistoryMutationVersion(this),
       saveHistory: () => this.saveHistory(),
+      toolsOfNext: () => toolsOfNextMessage(this),
     });
   }
 

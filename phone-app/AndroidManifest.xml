@@ -10,11 +10,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Required by JobScheduler jobs with NETWORK_TYPE_ANY for background polling & presence. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-    <!-- Opt-in Home/Away Wi-Fi SSID/BSSID-hash and Home PC Bluetooth presence detection. -->
+    <!-- Opt-in Home/Away: the Wi-Fi's name and the PC's Bluetooth name, compared on the phone. -->
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <!-- Needed on Android 10+ for opt-in background Wi-Fi SSID/BSSID-hash Home/Away checks. -->
+    <!-- Needed on Android 10+ to read the Wi-Fi's name for opt-in Home/Away while the app is closed. -->
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <!-- For letting this phone back in to her by its own fingerprint or face check. -->

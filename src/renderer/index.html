@@ -253,6 +253,7 @@
             <h2 id="permission-title" class="permission-title"></h2>
             <dl id="permission-facts" class="facts"></dl>
             <ul id="permission-warnings" class="permission-warnings" hidden></ul>
+            <ul id="permission-reasons" class="permission-reasons" hidden></ul>
             <div id="permission-exact" class="permission-exact">
               <p id="permission-exact-label" class="permission-label">Exactly what will run</p>
               <pre
@@ -263,7 +264,7 @@
               ></pre>
             </div>
             <div id="permission-words" class="permission-words" hidden>
-              <p class="permission-label">Why, in her own words</p>
+              <p id="permission-note-label" class="permission-label">Why, in her own words</p>
               <p id="permission-note" class="permission-note"></p>
             </div>
             <div id="permission-choices" class="permission-choices" hidden>
@@ -508,7 +509,7 @@
             Choose a character…
           </button>
         </div>
-        <div class="stand-in-body" aria-hidden="true"><span></span><span></span></div>
+        <div id="stand-in-body" class="stand-in-body" aria-hidden="true"><span></span><span></span></div>
       </div>
     </div>
 

@@ -119,7 +119,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     cardOrder = [];
     atPc = null;
     syncAsks();
-    dropCameraCards();
+    dropCameraCards(again);
   }
 
   function removeCard(id) {
@@ -198,6 +198,10 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     view.appendChild(box);
     (Array.isArray(facts.warnings) ? facts.warnings : []).forEach(function (words) {
       view.appendChild(piece("p", "ask-warnings", String(words)));
+    });
+    // What the app's own rules said stands apart from what she wrote.
+    (Array.isArray(facts.reasons) ? facts.reasons : []).forEach(function (words) {
+      view.appendChild(piece("p", "ask-reason", String(words)));
     });
     if (facts.herWords) view.appendChild(piece("p", "her-words", "She says: " + String(facts.herWords)));
     root.appendChild(view);
@@ -364,6 +368,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
   }
 
   // ----- a photo the PC would like -----
+  var NOT_WANTED = "Your PC no longer waits for this photo.";
   function cameraPurposeLabel(purpose) {
     if (purpose === "document_scan") return "A photo of a document";
     if (purpose === "two_factor_qr") return "A photo of a QR code for signing in";
@@ -390,9 +395,22 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     });
   }
 
-  function dropCameraCards() {
-    Object.keys(cameraCards).forEach(function (id) { clearTimeout(cameraCards[id].wake); });
-    cameraCards = {};
+  // A new stream tells again which photos are wanted. One that is being taken or sent here
+  // stays until the PC has said whether it still waits for it.
+  function dropCameraCards(again) {
+    var held = {};
+    Object.keys(cameraCards).forEach(function (id) {
+      var card = cameraCards[id];
+      if (again && (card.busy || card.done || id === activeCameraCaptureId)) { held[id] = card; return; }
+      clearTimeout(card.wake);
+      if (card.root.parentNode === cameraAsks) cameraAsks.removeChild(card.root);
+    });
+    cameraCards = held;
+    if (Object.keys(held).length > 0) {
+      countCameraCards();
+      loadPendingCameraRequests();
+      return;
+    }
     activeCameraCaptureId = null;
     cameraAsks.textContent = "";
     cameraAsks.hidden = true;
@@ -400,10 +418,15 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     syncStrip();
   }
 
+  // The photos that can still be taken. One that is settled only shows what became of it.
+  function openPhotos() {
+    return Object.keys(cameraCards).filter(function (id) { return !cameraCards[id].done; });
+  }
+
   function countCameraCards() {
-    var ids = Object.keys(cameraCards);
-    if (ids.length === 0) { dropCameraCards(); return; }
-    setWords(byId("camera-strip-sub"), ids.length === 1
+    if (Object.keys(cameraCards).length === 0) { dropCameraCards(); return; }
+    var ids = openPhotos();
+    if (ids.length > 0) setWords(byId("camera-strip-sub"), ids.length === 1
       ? cameraPurposeLabel(cameraCards[ids[0]].purpose)
       : ids.length + " photos");
     syncStrip();
@@ -419,19 +442,29 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     countCameraCards();
   }
 
+  // The PC waits for this photo no more. While this phone is still busy with it, what
+  // became of it here is said first.
+  function cameraOver(id) {
+    var card = cameraCards[id];
+    if (!card || card.done) return;
+    if (card.busy) card.over = true; else removeCameraCard(id);
+  }
+
   function settleCameraCard(id, words) {
     var card = cameraCards[id];
-    if (!card) return;
+    if (!card || card.done) return;
     card.busy = false;
     card.done = true;
     card.row.hidden = true;
     card.note.textContent = words;
+    countCameraCards();
     setTimeout(function () { if (cameraCards[id] === card) removeCameraCard(id); }, 4000);
   }
 
   function resetCameraCardBusy(id, words) {
     var card = cameraCards[id];
     if (!card || card.done) return;
+    if (card.over) { settleCameraCard(id, NOT_WANTED); return; }
     card.busy = false;
     card.take.disabled = false;
     card.decline.disabled = false;
@@ -451,7 +484,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
       dataBase64: dataBase64
     };
     if (card.nonce) payload.nonce = card.nonce;
-    post("/api/camera/upload", payload, true)
+    post("/api/camera/upload", payload, true, "upload")
       .then(function (result) {
         if (cameraCards[id] !== card) return;
         if (refused(result.status, result.data)) return;
@@ -614,6 +647,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
       facing: facing,
       nonce: nonce,
       busy: false,
+      over: false,
       done: false,
       ready: false,
       wake: 0
@@ -635,10 +669,14 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
 
   function loadPendingCameraRequests() {
     if (!token || !session) return;
+    var asking = session;
+    var before = Object.keys(cameraCards);
     ask("GET", "/api/camera/pending", null, true)
       .then(function (result) {
-        if (refused(result.status, result.data)) return;
+        if (session !== asking || refused(result.status, result.data)) return;
         if (result.status !== 200 || !Array.isArray(result.data.requests)) return;
+        var open = result.data.requests.map(function (req) { return String((req && req.requestId) || ""); });
+        before.forEach(function (id) { if (open.indexOf(id) === -1) cameraOver(id); });
         result.data.requests.forEach(function (req) { showCameraCard(req); });
       })
       .catch(function () { /* SSE delivers active requests too */ });
@@ -649,7 +687,8 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     activeCameraCaptureId = null;
     var files = cameraFile.files;
     var chosen = files && files[0] ? files[0] : null;
-    if (!id || !cameraCards[id] || !chosen) return;
+    if (!chosen || !session) return;
+    if (!id || !cameraCards[id]) { trouble(NOT_WANTED); return; }
     encodeAndUploadCameraFile(id, chosen);
   });
 

@@ -440,12 +440,20 @@ describe("CostAuditLog, Global Dry-Run Mode & Daemon Safety Subsystem (F6.5)", (
       await writeFile(targetFile, "after rpc", "utf8");
       await handle.snapshotUndo.recordPostChange(snap.snapshotId);
 
-      const undoRes = await client.call<{ ok: boolean; restoredPaths: string[] }>("safety.undo", {
-        snapshotId: snap.snapshotId,
-      });
+      const undoRes = await client.call<{
+        ok: boolean;
+        restoredPaths: string[];
+        message: string;
+      }>("safety.undo", { snapshotId: snap.snapshotId });
       expect(undoRes.ok).toBe(true);
+      expect(undoRes.message).toBe("Undone. One file is as before.");
       expect(undoRes.restoredPaths).toContain(targetFile);
       expect(await readFile(targetFile, "utf8")).toBe("before rpc");
+      expect(await client.call("safety.undo", { snapshotId: snap.snapshotId })).toMatchObject({
+        ok: false,
+        restoredPaths: [],
+        message: "Nothing was undone: it had been undone before.",
+      });
 
       // 4. Audit RPC
       handle.costAudit.record({

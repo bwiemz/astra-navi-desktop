@@ -62,7 +62,8 @@ class FakeElement {
   readonly classList = {
     add: (name: string): void => void this.classes.add(name),
     remove: (name: string): void => void this.classes.delete(name),
-    contains: (name: string): boolean => this.classes.has(name),
+    contains: (name: string): boolean =>
+      this.classes.has(name) || this.className.split(" ").includes(name),
     toggle: (name: string, on?: boolean): void => {
       if (on ?? !this.classes.has(name)) this.classes.add(name);
       else this.classes.delete(name);
@@ -174,6 +175,9 @@ interface FakeApp {
   stopVoice?(): void;
   cancelVoice?(): void;
   takeNativeOutbox?(): string;
+  waitingMessages?(): string;
+  keepMessage?(id: string, text: string): void;
+  dropMessage?(id: string): void;
   setDeviceToken?(token: string): void;
   openCompanionSettings?(): void;
   openOfflineMode?(): void;
@@ -191,10 +195,14 @@ interface Page {
   streams: StreamCall[];
   /** When true, every request fails as it does with the PC switched off. */
   down: boolean;
+  /** When true, nothing is answered and nothing refused, as with a PC that fell asleep. */
+  asleep: boolean;
   /** Every request but those for the stream, in order. */
   asked: Asked[];
   /** What the station answers, by "METHOD /path". Changed by a test to stand for another state of things. */
   answers: Record<string, (asked: Asked) => Reply>;
+  /** An answer that takes its time, by "METHOD /path": given when the promise is kept. */
+  late: Record<string, Promise<Reply>>;
   /** When set, a request for the stream is refused with this in place of being left open. */
   streamRefusal: Reply | null;
   /** What the page hung on the window: the calls the phone app makes into it. */
@@ -284,6 +292,8 @@ function openPage(options: {
     },
     streams: [],
     down: options.down ?? false,
+    asleep: false,
+    late: {},
     asked: [],
     streamRefusal: null,
     window: {},
@@ -314,6 +324,7 @@ function openPage(options: {
       "POST /unlock-key/forget": () => ({ status: 200, data: { ok: true } }),
       "POST /say": () => ({ status: 202, data: { ok: true } }),
       "POST /stop": () => ({ status: 202, data: { ok: true } }),
+      "GET /manifest.webmanifest": () => ({ status: 200, data: { name: "Astra" } }),
     },
     signIn: async (name = "captain", password = "correct horse") => {
       page.byId("sign-name").value = name;
@@ -367,6 +378,11 @@ function openPage(options: {
     },
   ): Promise<unknown> => {
     if (page.down) return Promise.reject(new Error("no route to host"));
+    // Like a browser: a request that is given up fails, whether or not anyone answers it.
+    const nothing = (): Promise<never> =>
+      new Promise((_, fail) => {
+        asked.signal?.addEventListener("abort", () => fail(new Error("aborted")));
+      });
     const answered = (reply: Reply): unknown => ({
       status: reply.status,
       ok: reply.status >= 200 && reply.status < 300,
@@ -386,6 +402,9 @@ function openPage(options: {
               : {},
       };
       page.asked.push(made);
+      if (page.asleep) return nothing();
+      const late = page.late[`${made.method} ${path}`];
+      if (late) return late.then(answered);
       const answer = page.answers[`${made.method} ${path}`];
       if (!answer) return Promise.reject(new Error(`unexpected request for ${path}`));
       // An answer that throws is one that got lost: the PC had the request.
@@ -398,11 +417,18 @@ function openPage(options: {
     if (page.streamRefusal) return Promise.resolve(answered(page.streamRefusal));
     let answer: (response: unknown) => void = () => undefined;
     const waiting: ((part: { done: boolean; value?: Uint8Array }) => void)[] = [];
+    let heartbeat: NodeJS.Timeout | undefined;
     const call: StreamCall = {
       signal: asked.signal,
       bodyCancelled: false,
       readerCancelled: false,
-      open: () =>
+      open: () => {
+        // As the station does (HEARTBEAT_MS), for as long as the PC is awake.
+        heartbeat = setInterval(() => {
+          if (page.asleep) return;
+          waiting.shift()?.({ done: false, value: new TextEncoder().encode(": still here\n\n") });
+        }, 25_000);
+        heartbeat.unref();
         answer({
           status: 200,
           ok: true,
@@ -418,11 +444,13 @@ function openPage(options: {
                 }),
               cancel: () => {
                 call.readerCancelled = true;
+                clearInterval(heartbeat);
                 return Promise.resolve();
               },
             }),
           },
-        }),
+        });
+      },
       send: (message) => {
         const bytes = new TextEncoder().encode(`data: ${JSON.stringify(message)}\n\n`);
         waiting.shift()?.({ done: false, value: bytes });
@@ -432,6 +460,7 @@ function openPage(options: {
         waiting.shift()?.({ done: false, value: new TextEncoder().encode(text) });
       },
       end: () => {
+        clearInterval(heartbeat);
         waiting.shift()?.({ done: true });
       },
     };
@@ -489,6 +518,10 @@ function fakeMicrophone(): {
   };
   /** How many times the microphone was let go. */
   stoppedTracks(): number;
+  /** Every piece of her voice given to the loudspeaker: at what rate, and whether it was cut off. */
+  sounds: { rate: number; stopped: boolean; end(): void }[];
+  /** How many audio contexts are open. */
+  openContexts(): number;
 } {
   const loadedModules: string[] = [];
   const wsSent: unknown[] = [];
@@ -499,8 +532,13 @@ function fakeMicrophone(): {
     postMessage: (msg) => void workletPosted.push(msg),
   };
   let stopped = 0;
+  let contexts = 0;
+  const sounds: ReturnType<typeof fakeMicrophone>["sounds"] = [];
 
   class FakeAudioContext {
+    constructor() {
+      contexts += 1;
+    }
     sampleRate = 48_000;
     currentTime = 0;
     destination = {};
@@ -513,21 +551,31 @@ function fakeMicrophone(): {
     createMediaStreamSource() {
       return { connect: () => undefined, disconnect: () => undefined };
     }
-    createBuffer(_channels: number, length: number) {
+    createBuffer(_channels: number, length: number, rate: number) {
       const ch = new Float32Array(length);
-      return { duration: 0.02, getChannelData: () => ch };
+      return { duration: length / rate, rate, getChannelData: () => ch };
     }
     createBufferSource() {
-      return {
-        buffer: null,
+      const source = {
+        buffer: null as { rate: number } | null,
         onended: null as (() => void) | null,
         connect: () => undefined,
         disconnect: () => undefined,
-        start: () => undefined,
-        stop: () => undefined,
+        start: () => {
+          const sound = {
+            rate: source.buffer?.rate ?? 0,
+            stopped: false,
+            end: () => source.onended?.(),
+          };
+          source.stop = () => void (sound.stopped = true);
+          sounds.push(sound);
+        },
+        stop: (): void => undefined,
       };
+      return source;
     }
     close() {
+      contexts -= 1;
       return Promise.resolve();
     }
   }
@@ -583,6 +631,8 @@ function fakeMicrophone(): {
     workletPosted,
     workletPort,
     stoppedTracks: () => stopped,
+    sounds,
+    openContexts: () => contexts,
   };
 }
 
@@ -1361,6 +1411,42 @@ describe("a mission's step, asked on the station page", () => {
     expect(sent(page, "/approve")).toHaveLength(0);
   });
 
+  it("gives an answer back that a PC fast asleep never took, and claims nothing about it", async () => {
+    const page = await openListening();
+    page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
+    await say(page, { type: "approval", card: card() });
+    page.asleep = true;
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(1);
+    // It may take its time over this one, so it is asked first whether it is there at all.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sent(page, "/manifest.webmanifest")).toHaveLength(1);
+    expect(theCard(page).textContent).not.toContain("did not answer");
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(theCard(page).textContent).toContain("Your PC did not answer.");
+    // Nothing is sent again by itself: he decides anew.
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(sent(page, "/approve")).toHaveLength(1);
+    expect(buttonsOf(theCard(page)).deny.disabled).toBe(false);
+  });
+
+  it("gives an answer back at once when the old connection is silent and no new one is to be had", async () => {
+    const page = await openListening();
+    await say(page, { type: "approval", card: card() });
+    page.late["POST /approve"] = new Promise(() => undefined);
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    page.down = true;
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(buttonsOf(theCard(page)).deny.disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(page.byId("link").textContent).toBe("Can't reach your PC");
+    expect(theCard(page).textContent).toContain("Your PC did not answer.");
+    expect(buttonsOf(theCard(page)).deny.disabled).toBe(false);
+    expect(sent(page, "/approve")).toHaveLength(1);
+  });
+
   it("shows the whole of a long command, and one question after another", async () => {
     const page = await openListening();
     page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
@@ -1654,12 +1740,13 @@ describe("a mission's step, asked on the station page", () => {
           touches: { text: sly, places: [], count: null },
           exact: { kind: "command", label: sly, text: sly },
           warnings: [sly],
+          reasons: [sly],
           herWords: sly,
         }),
       }),
     });
     const root = theCard(page);
-    for (const name of ["sub", "exact-label", "ask-warnings", "her-words"]) {
+    for (const name of ["sub", "exact-label", "ask-warnings", "ask-reason", "her-words"]) {
       const piece = within(root, name);
       expect(piece.textContent).toContain(sly);
       // Written as one run of text: nothing was made out of it.
@@ -1669,6 +1756,8 @@ describe("a mission's step, asked on the station page", () => {
     expect(within(root, "exact").children[1]?.textContent).toBe(sly);
     const script = /<script nonce="[^"]*">([\s\S]*?)<\/script>/.exec(stationPage("abc"))?.[1] ?? "";
     expect(script).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+    // A Safari before 16.4 runs nothing of a page that holds a look-behind.
+    expect(script).not.toMatch(/\(\?<[!=]/);
   });
 
   it("allows a step when its button is tapped, with both keys, and waits for the answer", async () => {
@@ -2689,6 +2778,34 @@ describe("the station page inside the iOS app's web view", () => {
   });
 });
 
+describe("the page opened from the browser's store, before this device is connected", () => {
+  const open = async (controller: object | null, down: boolean): Promise<Page> => {
+    const serviceWorker = { controller, register: () => Promise.resolve() };
+    const page = openPage({ paired: false, down, navigatorExtras: { serviceWorker } });
+    await settle();
+    return page;
+  };
+
+  it("says that the PC does not answer, and stops saying so once it does", async () => {
+    const page = await open({}, true);
+    expect(page.byId("offline-shell-banner").hidden).toBe(false);
+    page.byId("offline-shell-retry").click();
+    await settle();
+    expect(page.byId("offline-shell-banner").hidden).toBe(false);
+    page.down = false;
+    page.byId("offline-shell-retry").click();
+    await settle();
+    expect(page.byId("offline-shell-banner").hidden).toBe(true);
+  });
+
+  it("says nothing with the PC there, and does not even ask without such a store", async () => {
+    expect((await open({}, false)).byId("offline-shell-banner").hidden).toBe(true);
+    const page = await open(null, false);
+    expect(page.byId("offline-shell-banner").hidden).toBe(true);
+    expect(page.asked.filter((asked) => asked.path === "/manifest.webmanifest")).toHaveLength(0);
+  });
+});
+
 describe("camera borrow and PC commands on the station page", () => {
   const CAM_REQ_ID = "cam_req_0123456789abcdef";
   const CAM_NONCE = "cam_nonce_0123456789abcd";
@@ -2809,6 +2926,171 @@ describe("camera borrow and PC commands on the station page", () => {
         .byId("camera-asks")
         .children.some((c) => c.tagName === "ARTICLE" && c.dataset["id"] === THIRD_CAM),
     ).toBe(false);
+  });
+
+  /** A photo the PC asks for, with its sheet open and its buttons awake. */
+  const asked = async (page: Page, requestId: string): Promise<FakeElement> => {
+    await say(page, {
+      type: "camera-request",
+      requestId,
+      nonce: CAM_NONCE,
+      purpose: "snapshot",
+      facing: "back",
+      expiresAt: Date.now() + 60_000,
+    });
+    if (!page.byId("camera-sheet").open) page.byId("camera-open").click();
+    await vi.advanceTimersByTimeAsync(900);
+    const card = page.byId("camera-asks").children.find((one) => one.dataset["id"] === requestId);
+    if (!card) throw new Error("no card for this photo");
+    return card;
+  };
+  const photoReady = (page: Page, requestId: string): void =>
+    page.window["astraNaviCameraReady"]?.(requestId, "image/jpeg", "/9j/4AAQSkZJRg==");
+
+  it("says for four seconds what became of a photo, although the PC reports it first", async () => {
+    const page = await openListening();
+    const took = "Sent. Your PC looks at it and keeps no copy.";
+    let done: (reply: Reply) => void = () => undefined;
+    page.late["POST /api/camera/upload"] = new Promise((resolve) => (done = resolve));
+    const sentCard = await asked(page, "cam_req_aaaaaaaaaaaaaaaa");
+    photoReady(page, "cam_req_aaaaaaaaaaaaaaaa");
+    await say(page, { type: "camera-ready", requestId: "cam_req_aaaaaaaaaaaaaaaa" });
+    await say(page, {
+      type: "camera-gone",
+      requestId: "cam_req_aaaaaaaaaaaaaaaa",
+      reason: "completed",
+    });
+    expect(page.byId("camera-sheet").open).toBe(true);
+    done({ status: 200, data: { ok: true } });
+    await settle();
+    expect(within(sentCard, "note").textContent).toBe(took);
+    // Nothing is left to be looked at above the message box.
+    expect(page.byId("camera-strip").hidden).toBe(true);
+    await vi.advanceTimersByTimeAsync(3900);
+    expect(page.byId("camera-sheet").open).toBe(true);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(page.byId("camera-sheet").open).toBe(false);
+    expect(page.byId("camera-asks").children).toHaveLength(0);
+
+    page.late["POST /api/camera/cancel"] = Promise.resolve({ status: 200, data: { ok: true } });
+    const declined = await asked(page, "cam_req_bbbbbbbbbbbbbbbb");
+    within(declined, "actions").children[0]?.click();
+    page.streams.at(-1)?.send({
+      type: "camera-gone",
+      requestId: "cam_req_bbbbbbbbbbbbbbbb",
+      reason: "cancelled",
+    });
+    await settle();
+    expect(within(declined, "note").textContent).toBe("All right. No photo was taken.");
+    await vi.advanceTimersByTimeAsync(4100);
+    expect(page.byId("camera-sheet").open).toBe(false);
+  });
+
+  describe("a photo taken in the browser while the connection comes and goes", () => {
+    const PHOTO = "cam_req_eeeeeeeeeeeeeeee";
+    const NOT_WANTED = "Your PC no longer waits for this photo.";
+
+    beforeEach(() => {
+      // A browser that cannot draw the photo smaller, and so sends the file as it is.
+      vi.stubGlobal(
+        "FileReader",
+        class {
+          result = "data:image/jpeg;base64,/9j/4AAQ";
+          onload: () => void = () => undefined;
+          readAsDataURL(): void {
+            this.onload();
+          }
+        },
+      );
+    });
+    afterEach(() => vi.unstubAllGlobals());
+
+    const takePhoto = async (page: Page): Promise<FakeElement> => {
+      page.answers["POST /api/camera/upload"] = () => ({ status: 200, data: { ok: true } });
+      const card = await asked(page, PHOTO);
+      within(card, "actions").children[1]?.click();
+      return card;
+    };
+    const choose = async (page: Page): Promise<void> => {
+      (page.byId("camera-file") as unknown as { files: unknown[] }).files = [{ type: "image/jpeg" }];
+      page.byId("camera-file").fire("change");
+      await settle();
+    };
+    const reconnect = async (page: Page, stillOpen: string[]): Promise<void> => {
+      page.answers["GET /api/camera/pending"] = () => ({
+        status: 200,
+        data: { requests: stillOpen.map((requestId) => ({ requestId, purpose: "snapshot" })) },
+      });
+      page.byId("retry").click();
+      const stream = page.streams.at(-1);
+      stream?.open();
+      await settle();
+      stream?.send({ type: "hello", device: "Phone" });
+      await settle();
+    };
+
+    it("goes to the request it was taken for, also over a new stream", async () => {
+      const page = await openListening();
+      const card = await takePhoto(page);
+      await reconnect(page, [PHOTO]);
+      await choose(page);
+      expect(sent(page, "/api/camera/upload").map((one) => one.body["requestId"])).toEqual([PHOTO]);
+      expect(within(card, "note").textContent).toBe("Sent. Your PC looks at it and keeps no copy.");
+      expect(page.byId("camera-asks").children).toHaveLength(1);
+    });
+
+    it("says so when the PC gave up meanwhile, and sends nothing", async () => {
+      for (const giveUp of [
+        (page: Page) => say(page, { type: "camera-gone", requestId: PHOTO, reason: "expired" }),
+        (page: Page) => reconnect(page, []),
+      ]) {
+        const page = await openListening();
+        await takePhoto(page);
+        await giveUp(page);
+        expect(page.byId("camera-asks").children).toHaveLength(0);
+        expect(page.byId("thread").textContent).not.toContain(NOT_WANTED);
+        await choose(page);
+        expect(page.byId("thread").textContent).toContain(NOT_WANTED);
+        expect(sent(page, "/api/camera/upload")).toHaveLength(0);
+      }
+    });
+
+    it("leaves a photo that nobody has begun to take to what the new stream tells", async () => {
+      const page = await openListening();
+      await asked(page, PHOTO);
+      await reconnect(page, []);
+      expect(page.byId("camera-asks").children).toHaveLength(0);
+      expect(sent(page, "/api/camera/pending")).toHaveLength(0);
+    });
+  });
+
+  it("offers no second try for a photo the PC no longer waits for, and claims not to have sent it", async () => {
+    const page = await openListening();
+    let done: (reply: Reply) => void = () => undefined;
+    page.late["POST /api/camera/upload"] = new Promise((resolve) => (done = resolve));
+    const card = await asked(page, "cam_req_cccccccccccccccc");
+    photoReady(page, "cam_req_cccccccccccccccc");
+    await say(page, {
+      type: "camera-gone",
+      requestId: "cam_req_cccccccccccccccc",
+      reason: "expired",
+    });
+    done({ status: 400, data: { error: "Unknown, expired, or already-used camera requestId." } });
+    await settle();
+    expect(within(card, "note").textContent).toBe("Your PC no longer waits for this photo.");
+    expect(within(card, "actions").hidden).toBe(true);
+
+    // While it still waits, a photo that did not arrive can be sent again.
+    page.late["POST /api/camera/upload"] = Promise.resolve({
+      status: 413,
+      data: { error: "Too large." },
+    });
+    const other = await asked(page, "cam_req_dddddddddddddddd");
+    photoReady(page, "cam_req_dddddddddddddddd");
+    await settle();
+    expect(within(other, "note").textContent).toBe("Too large.");
+    expect(within(other, "actions").hidden).toBe(false);
+    expect(within(other, "actions").children[1]?.disabled).toBe(false);
   });
 
   it("runs PC commands, handles 409 destructive 2-step confirmation with safe text output, and clears on sign-out", async () => {
@@ -3538,6 +3820,224 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
   });
 });
 
+describe("letting a watch talk to her from the page", () => {
+  const WATCH = { id: "watch-1", name: "Pixel Watch", seconds: 300 };
+  const OTHER = { id: "watch-2", name: "Old watch", seconds: 300 };
+
+  async function signedIn(app?: FakeApp): Promise<{ page: Page; stream: StreamCall }> {
+    const page = openPage({ paired: true, ...(app ? { app } : {}) });
+    await page.signIn();
+    const stream = page.streams[0];
+    if (!stream) throw new Error("expected a stream");
+    stream.open();
+    await settle();
+    stream.send({ type: "hello", device: "Pixel 9", app: true });
+    await settle();
+    return { page, stream };
+  }
+  const tell = async (stream: StreamCall, waiting: unknown[], allowed: unknown[]): Promise<void> => {
+    stream.send({ type: "watch-talk", waiting, allowed });
+    await settle();
+  };
+  const type = async (page: Page, code: string): Promise<void> => {
+    page.byId("watch-code").value = code;
+    page.byId("watch-form").fire("submit");
+    await settle();
+  };
+  const sent = (page: Page): Asked[] =>
+    page.asked.filter(({ path }) => path.startsWith("/api/watch/"));
+
+  it("names the watch that asks, and sends the code typed for it with the session", async () => {
+    const { page, stream } = await signedIn();
+    expect(page.byId("watch-strip").hidden).toBe(true);
+    await tell(stream, [WATCH], []);
+    expect(page.byId("watch-strip").hidden).toBe(false);
+    expect(page.byId("watch-strip-title").textContent).toBe("Pixel Watch wants to talk to her");
+    page.byId("watch-strip-open").click();
+    expect(page.byId("watch-sheet").open).toBe(true);
+    expect(page.byId("watch-asks").textContent).toBe("Pixel Watch wants to talk to her");
+    expect(page.byId("watch-how").hidden).toBe(true);
+    // Only one asks: there is nothing to choose.
+    expect(page.byId("watch-which-box").hidden).toBe(true);
+
+    page.answers["POST /api/watch/talk/allow"] = () => ({
+      status: 200,
+      data: { ok: true, name: "Pixel Watch" },
+    });
+    await type(page, " 12 3");
+    expect(sent(page)).toEqual([]);
+    expect(page.byId("watch-note").textContent).toBe("Type the four digits the watch shows.");
+    // A Japanese keyboard writes the same digits in full width.
+    await type(page, "１２ ３４");
+    expect(sent(page)).toMatchObject([
+      { body: { device: "watch-1", code: "1234" }, headers: { "X-Session": SESSION } },
+    ]);
+    expect(page.byId("watch-said").textContent).toBe("Done. Pixel Watch can talk to her now.");
+    expect(page.byId("watch-code").value).toBe("");
+  });
+
+  it("reads the code for pairing in full width as well", async () => {
+    const page = openPage({ paired: false });
+    await settle();
+    page.byId("code").value = "１２３４５６";
+    page.byId("code").fire("input");
+    expect(page.byId("code").value).toBe("123 456");
+  });
+
+  it("asks who it is when the sign-in is not fresh, and then goes on with the same code", async () => {
+    const { page, stream } = await signedIn();
+    let prompts = 0;
+    (page.window as Record<string, unknown>)["AstraAndroid"] = {
+      requestBiometricStepUp: () => {
+        prompts += 1;
+      },
+    };
+    let tries = 0;
+    page.answers["POST /api/watch/talk/allow"] = () => {
+      tries += 1;
+      return tries === 1
+        ? { status: 401, data: { need: "fresh-biometric", error: "Fresh verification required." } }
+        : { status: 200, data: { ok: true, name: "Pixel Watch" } };
+    };
+    await tell(stream, [WATCH], []);
+    await type(page, "1234");
+    expect([tries, prompts]).toEqual([1, 1]);
+    expect(page.byId("watch-said").textContent).toBe("");
+    const bridge = (page.window as Record<string, unknown>)["AstraStationBridge"] as {
+      onBiometricStepUpKey(key: string): void;
+    };
+    bridge.onBiometricStepUpKey(KEY);
+    await settle();
+    expect(sent(page).map(({ body }) => body)).toEqual([
+      { device: "watch-1", code: "1234" },
+      { device: "watch-1", code: "1234" },
+    ]);
+    expect(page.byId("watch-said").textContent).toBe("Done. Pixel Watch can talk to her now.");
+  });
+
+  it("says why when the PC refuses the code, or cannot be reached", async () => {
+    const { page, stream } = await signedIn();
+    page.answers["POST /api/watch/talk/allow"] = () => ({
+      status: 403,
+      data: { need: "code", error: "That is not the code on the watch." },
+    });
+    await tell(stream, [WATCH], []);
+    await type(page, "9999");
+    expect(page.byId("watch-note").textContent).toBe("That is not the code on the watch.");
+    expect(page.byId("watch-code").value).toBe("");
+    expect(page.byId("watch-allow").disabled).toBe(false);
+    page.down = true;
+    await type(page, "1234");
+    expect(page.byId("watch-note").textContent).not.toBe("That is not the code on the watch.");
+    expect(page.byId("watch-note").textContent).not.toBe("");
+    // The code is right as far as anybody knows: it stays for the next try.
+    expect(page.byId("watch-code").value).toBe("1234");
+  });
+
+  it("sends the code for the watch that is chosen, and never one typed for another", async () => {
+    const { page, stream } = await signedIn();
+    page.answers["POST /api/watch/talk/allow"] = () => ({ status: 200, data: { ok: true } });
+    await tell(stream, [WATCH, OTHER], []);
+    expect(page.byId("watch-which-box").hidden).toBe(false);
+    page.byId("watch-code").value = "1234";
+    page.byId("watch-which").value = OTHER.id;
+    page.byId("watch-which").fire("change");
+    expect(page.byId("watch-code").value).toBe("");
+    expect(page.byId("watch-asks").textContent).toBe("Old watch wants to talk to her");
+    page.byId("watch-code").value = "56";
+    // The one that was chosen is gone: what was typed for it does not go to the other.
+    await tell(stream, [WATCH], []);
+    expect(page.byId("watch-code").value).toBe("");
+    await type(page, "1234");
+    expect(sent(page).map(({ body }) => body["device"])).toEqual(["watch-1"]);
+  });
+
+  it("lists the watches that may talk, and ends one when asked to", async () => {
+    const { page, stream } = await signedIn();
+    await tell(stream, [], [{ id: "watch-1", name: "<b>Pixel</b> Watch", since: 1 }]);
+    expect(page.byId("watch-strip").hidden).toBe(true);
+    expect(page.byId("watch-form").hidden).toBe(true);
+    expect(page.byId("watch-group").hidden).toBe(false);
+    expect(page.byId("watch-list").textContent).toContain("<b>Pixel</b> Watch");
+    page.answers["POST /api/watch/talk/end"] = () => ({ status: 200, data: { ok: true } });
+    page.byId("watch-list").all("btn")[0]?.click();
+    await settle();
+    expect(sent(page).map(({ path, body }) => [path, body])).toEqual([
+      ["/api/watch/talk/end", { device: "watch-1" }],
+    ]);
+    await tell(stream, [], []);
+    expect(page.byId("watch-list").children).toHaveLength(0);
+    expect(page.byId("watch-how").hidden).toBe(false);
+  });
+
+  it("says that a watch can talk, or can't any more, only for as long as the list agrees", async () => {
+    const { page, stream } = await signedIn();
+    const said = (): string => page.byId("watch-said").textContent ?? "";
+    const may = { id: WATCH.id, name: WATCH.name, since: 1 };
+    page.answers["POST /api/watch/talk/allow"] = () => ({
+      status: 200,
+      data: { ok: true, name: "Pixel Watch" },
+    });
+    page.answers["POST /api/watch/talk/end"] = () => ({ status: 200, data: { ok: true } });
+
+    // The answer may come before the list that has the watch on it: a list from before says nothing.
+    await tell(stream, [WATCH], []);
+    await type(page, "1234");
+    await tell(stream, [WATCH, OTHER], []);
+    expect(said()).toBe("Done. Pixel Watch can talk to her now.");
+    await tell(stream, [], [may]);
+    expect(said()).toBe("Done. Pixel Watch can talk to her now.");
+    // Ended on the PC, or with the PC's app.
+    await tell(stream, [], []);
+    expect(said()).toBe("");
+
+    // The other way round: the list comes first.
+    page.answers["POST /api/watch/talk/allow"] = () => {
+      stream.send({ type: "watch-talk", waiting: [], allowed: [may] });
+      return { status: 200, data: { ok: true, name: "Pixel Watch" } };
+    };
+    await tell(stream, [WATCH], []);
+    await type(page, "1234");
+    expect(said()).toBe("Done. Pixel Watch can talk to her now.");
+    page.byId("watch-list").all("btn")[0]?.click();
+    await settle();
+    await tell(stream, [], []);
+    expect(said()).toBe("Pixel Watch can't talk to her any more.");
+    await tell(stream, [], [may]);
+    expect(said()).toBe("");
+  });
+
+  it("forgets it all when the question runs out, the stream starts anew, or the session ends", async () => {
+    vi.useFakeTimers();
+    try {
+      const { page, stream } = await signedIn();
+      await tell(stream, [WATCH], []);
+      vi.advanceTimersByTime(300_000);
+      expect(page.byId("watch-strip").hidden).toBe(true);
+      expect(page.byId("watch-form").hidden).toBe(true);
+
+      await tell(stream, [WATCH], [OTHER]);
+      stream.send({ type: "hello", device: "Pixel 9", app: true });
+      await settle();
+      expect(page.byId("watch-strip").hidden).toBe(true);
+      expect(page.byId("watch-list").children).toHaveLength(0);
+
+      await tell(stream, [WATCH], [OTHER]);
+      page.byId("watch-code").value = "12";
+      stream.send({ type: "locked" });
+      stream.end();
+      await settle();
+      page.byId("sign-out").click();
+      await settle();
+      expect(page.byId("watch-strip").hidden).toBe(true);
+      expect(page.byId("watch-list").children).toHaveLength(0);
+      expect(page.byId("watch-code").value).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("the one link to the PC: what it says, what it catches up on, and what stays on the PC", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
@@ -4049,6 +4549,153 @@ async function greeted(page: Page, ...rest: Record<string, unknown>[]): Promise<
   return stream;
 }
 
+describe("a PC that falls asleep, and neither answers nor refuses", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const awake = async (): Promise<{ page: Page; stream: StreamCall }> => {
+    const page = await openSignedIn();
+    page.answers["POST /active"] = () => ({ status: 200, data: { ok: true } });
+    return { page, stream: await greeted(page) };
+  };
+  const write = (page: Page, text: string): void => {
+    page.byId("say").value = text;
+    page.byId("say-form").fire("submit");
+  };
+  const waiting = (page: Page): string[] =>
+    page
+      .byId("outbox-list")
+      .all("me")
+      .map((one) => one.textContent);
+  const count = (page: Page, path: string): number =>
+    page.asked.filter((asked) => asked.path === path).length;
+
+  it("stays connected for as long as it only says that it is still there", async () => {
+    const { page } = await awake();
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(page.streams).toHaveLength(1);
+    expect(page.byId("link").textContent).toBe("Online");
+    expect(page.byId("offline").hidden).toBe(true);
+    // An open page asks for nothing by itself.
+    expect(count(page, "/manifest.webmanifest")).toBe(0);
+  });
+
+  it("is noticed when two of its signs are missing: asked anew first, and gone when that is not answered", async () => {
+    const { page } = await awake();
+    page.asleep = true;
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(page.streams).toHaveLength(1);
+    expect(page.byId("link").textContent).toBe("Online");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(page.streams).toHaveLength(2);
+    expect(page.streams[0]?.readerCancelled).toBe(true);
+    expect(page.byId("link").textContent).toBe("Connecting");
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(page.byId("offline").hidden).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(page.byId("link").textContent).toBe("Can't reach your PC");
+    expect(page.byId("offline").hidden).toBe(false);
+    expect(page.byId("offline-words").textContent).toBe("Your PC may be off or asleep");
+    // Each further try ends as well, and the next one is made.
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(page.streams.length).toBeGreaterThan(4);
+    expect(page.streams.length).toBeLessThan(9);
+    page.asleep = false;
+    page.byId("retry").click();
+    await greeted(page);
+    expect(page.byId("link").textContent).toBe("Online");
+    expect(page.byId("offline").hidden).toBe(true);
+  });
+
+  it("does not hold on to a message: it waits in the talk, and goes out once when the PC is back", async () => {
+    const { page } = await awake();
+    page.asleep = true;
+    write(page, "are you there");
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(waiting(page)).toEqual([]);
+    expect(page.byId("say").value).toBe("are you there");
+    await vi.advanceTimersByTimeAsync(1);
+    expect(waiting(page)).toEqual(["are you there"]);
+    expect(page.byId("say").value).toBe("");
+    expect(page.byId("offline").hidden).toBe(false);
+    expect(page.byId("link").textContent).toBe("Can't reach your PC");
+    write(page, "one more");
+    expect(waiting(page)).toEqual(["are you there", "one more"]);
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(count(page, "/say")).toBe(1);
+
+    page.asleep = false;
+    page.byId("retry").click();
+    await greeted(page);
+    await settle();
+    const sent = page.asked.filter((asked) => asked.path === "/say").map((asked) => asked.body);
+    expect(sent.map((body) => body["text"])).toEqual([
+      "are you there",
+      "are you there",
+      "one more",
+    ]);
+    // The PC may have had it before it fell asleep, and knows it by this.
+    expect(sent[1]?.["id"]).toBe(sent[0]?.["id"]);
+    expect(waiting(page)).toEqual([]);
+  });
+
+  it("is not called gone while it still says something: the message is tried again later", async () => {
+    const { page, stream } = await awake();
+    page.asleep = true;
+    write(page, "hello");
+    await vi.advanceTimersByTimeAsync(5000);
+    stream.send({ type: "mood", mood: "happy" });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(waiting(page)).toEqual(["hello"]);
+    expect(page.byId("offline").hidden).toBe(true);
+    expect(page.streams).toHaveLength(1);
+    page.asleep = false;
+    await vi.advanceTimersByTimeAsync(3000);
+    await settle();
+    expect(waiting(page)).toEqual([]);
+    expect(count(page, "/say")).toBe(2);
+  });
+
+  it("waits for something that takes its time while the PC is there", async () => {
+    const { page } = await awake();
+    let done: (reply: Reply) => void = () => undefined;
+    page.answers["POST /api/command"] = () => ({ status: 200, data: {} });
+    page.late["POST /api/command"] = new Promise((resolve) => (done = resolve));
+    page.byId("pc-open").click();
+    await vi.advanceTimersByTimeAsync(55_000);
+    expect(count(page, "/manifest.webmanifest")).toBe(1);
+    expect(page.byId("pc-note").textContent).toBe("Asking your PC");
+    expect(page.byId("link").textContent).toBe("Online");
+    done({ status: 200, data: { result: { uptimeMs: 7_200_000, activeTasks: 0 } } });
+    await settle();
+    expect(page.byId("pc-note").textContent).toBe("");
+    expect(page.byId("pc-facts").textContent).toContain("2 hours");
+  });
+
+  it("is looked for at once when the page comes back in front after a long silence", async () => {
+    const { page } = await awake();
+    page.setHidden(true);
+    // The phone slept as well: its clock went on, its timers did not.
+    vi.setSystemTime(Date.now() + 3_600_000);
+    page.setHidden(false);
+    expect(page.streams).toHaveLength(2);
+    await greeted(page);
+    page.setHidden(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    page.setHidden(false);
+    expect(page.streams).toHaveLength(2);
+  });
+
+  it("says so before signing in too", async () => {
+    const page = openPage({ paired: true });
+    page.asleep = true;
+    await settle();
+    page.byId("account-check").click();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(page.byId("account-note").textContent).toContain("Your PC did not answer.");
+  });
+});
+
 describe("her words on the page", () => {
   const all = (root: FakeElement): FakeElement[] =>
     root.children.flatMap((child) => [child, ...all(child)]);
@@ -4402,6 +5049,107 @@ describe("talking to her from the page", () => {
     expect(kinds(mic)).toEqual(["start"]);
   });
 
+  /** He has said something, and the PC has begun to answer aloud. */
+  const answering = async (): Promise<{
+    page: Page;
+    mic: ReturnType<typeof fakeMicrophone>;
+    tell(message: Record<string, unknown>): void;
+    speak(pieces?: number): void;
+    speaks(): boolean;
+  }> => {
+    const { page, mic } = await inBrowser();
+    const tell = (message: Record<string, unknown>): void =>
+      mic.wsInstances[0]?.emit("message", { data: JSON.stringify(message) });
+    const speak = (pieces = 1): void => {
+      for (let i = 0; i < pieces; i += 1) {
+        const frame = new Uint8Array(2 + 960);
+        frame.set([0x02, i]);
+        mic.wsInstances[0]?.emit("message", { data: frame.buffer });
+      }
+    };
+    tell({ type: "started", replyCodec: "pcm16", replySampleRate: 24_000 });
+    page.byId("voice-send").click();
+    await settle();
+    speak(3);
+    return { page, mic, tell, speak, speaks: () => !page.byId("voice-interrupt").hidden };
+  };
+
+  it("plays her voice as what the PC says it is, and lets go of the loudspeaker after it", async () => {
+    const { page, mic, tell, speaks } = await answering();
+    expect(JSON.parse(String(mic.wsSent[0]))).toMatchObject({
+      replyCodec: "pcm16",
+      replySampleRate: 24_000,
+    });
+    expect(mic.sounds.map((sound) => sound.rate)).toEqual([24_000, 24_000, 24_000]);
+    expect([speaks(), page.byId("activity").textContent, mic.openContexts()]).toEqual([
+      true,
+      "Speaking",
+      1,
+    ]);
+    // All of it has arrived, but not all of it is heard.
+    tell({ type: "reply-end", reply: "Ten minutes." });
+    mic.sounds[0]?.end();
+    mic.sounds[1]?.end();
+    expect([speaks(), mic.openContexts()]).toEqual([true, 1]);
+    mic.sounds[2]?.end();
+    expect([speaks(), mic.openContexts()]).toEqual([false, 0]);
+    expect(mic.sounds.some((sound) => sound.stopped)).toBe(false);
+    expect(kinds(mic)).toEqual(["start", "end"]);
+  });
+
+  it("stops her voice when the page is left, and does not take it up again", async () => {
+    const { page, mic, speak, speaks } = await answering();
+    page.setHidden(true);
+    expect(mic.sounds.every((sound) => sound.stopped)).toBe(true);
+    expect([speaks(), mic.openContexts()]).toEqual([false, 0]);
+    // The PC makes no more of it, and nothing was being said by him that could be lost.
+    expect(kinds(mic)).toEqual(["start", "end", "interrupt"]);
+    expect(lines(page)).toEqual([]);
+    page.setHidden(false);
+    speak(2);
+    expect(mic.sounds).toHaveLength(3);
+    expect(speaks()).toBe(false);
+  });
+
+  it("says nothing aloud to a page that was left before she answered", async () => {
+    const { page, mic, tell, speak, speaks } = await answering();
+    for (const sound of mic.sounds) sound.end();
+    page.byId("voice-hold").click();
+    await settle();
+    tell({ type: "started", replyCodec: "pcm16", replySampleRate: 24_000 });
+    page.byId("voice-send").click();
+    await settle();
+    page.setHidden(true);
+    // What he said is still hers to answer: only the sound of it is not wanted.
+    expect(kinds(mic).slice(2)).toEqual(["start", "end"]);
+    speak(4);
+    expect(kinds(mic).slice(2)).toEqual(["start", "end", "interrupt"]);
+    page.setHidden(false);
+    speak(2);
+    expect([mic.sounds.length, speaks(), mic.openContexts()]).toEqual([3, false, 0]);
+  });
+
+  it("drops what is on its way of a reply he talks into, and plays the next one", async () => {
+    const { page, mic, tell, speak, speaks } = await answering();
+    page.byId("voice-interrupt").click();
+    speak(2);
+    expect([mic.sounds.length, speaks()]).toEqual([3, false]);
+    page.byId("voice-hold").click();
+    await settle();
+    speak(1);
+    tell({ type: "interrupted" });
+    expect(mic.sounds).toHaveLength(3);
+    tell({ type: "started", replyCodec: "pcm16", replySampleRate: 16_000 });
+    page.byId("voice-send").click();
+    await settle();
+    speak(2);
+    expect(mic.sounds.slice(3).map((sound) => [sound.rate, sound.stopped])).toEqual([
+      [16_000, false],
+      [16_000, false],
+    ]);
+    expect(speaks()).toBe(true);
+  });
+
   it("ends in one plain sentence when the PC says that the minute is full", async () => {
     const { page, mic } = await inBrowser();
     const turnId = (JSON.parse(String(mic.wsSent[0])) as { turnId: string }).turnId;
@@ -4423,6 +5171,116 @@ describe("talking to her from the page", () => {
     // What fitted in is still hers to answer.
     expect(kinds(mic)).toEqual(["start", "end"]);
     expect(lines(page)).toEqual([expect.stringContaining("a minute at a time")]);
+  });
+
+  /** Speaks one sentence in a browser and sends it; the PC has it and has not answered yet. */
+  const spoken = async (): Promise<{
+    page: Page;
+    mic: ReturnType<typeof fakeMicrophone>;
+    tell(message: Record<string, unknown>): void;
+    sound(): void;
+  }> => {
+    const { page, mic } = await inBrowser();
+    page.byId("voice-send").click();
+    expect(page.byId("activity").textContent).toBe("Understanding you");
+    const sock = mic.wsInstances[0];
+    return {
+      page,
+      mic,
+      tell: (message) => sock?.emit("message", { data: JSON.stringify(message) }),
+      sound: () => {
+        const chunk = new Uint8Array(2 + 640);
+        chunk[0] = 0x02;
+        sock?.emit("message", { data: chunk.buffer });
+      },
+    };
+  };
+
+  it("says that it did not reach her when the voice connection is lost before anything came of it", async () => {
+    for (const how of ["close", "error"]) {
+      const { page, mic } = await spoken();
+      mic.wsInstances[0]?.emit(how);
+      expect(page.byId("activity").textContent).toBe("");
+      expect(lines(page)).toEqual(["That did not reach her. Say it again."]);
+      // The other connection broke with it: what stands at the end of the talk stays there.
+      page.streams[0]?.end();
+      page.byId("retry").click();
+      await greeted(page, { type: "recent", exchanges: [{ said: "before", reply: "Yes." }] });
+      expect(lines(page)).toEqual(["That did not reach her. Say it again."]);
+      expect(page.byId("thread").lastChild?.textContent).toBe(
+        "That did not reach her. Say it again.",
+      );
+    }
+  });
+
+  it("says nothing of the kind once she has heard it, or when nothing was said", async () => {
+    const heard = await spoken();
+    heard.page.streams[0]?.send({ type: "said", text: "What time is it?", from: "Phone" });
+    await settle();
+    expect(heard.page.byId("activity").textContent).toBe("");
+    heard.mic.wsInstances[0]?.emit("close");
+    expect(lines(heard.page)).toEqual([]);
+
+    const quiet = await inBrowser();
+    quiet.page.byId("voice-cancel").click();
+    quiet.mic.wsInstances[0]?.emit("close");
+    expect(lines(quiet.page)).toEqual([]);
+  });
+
+  it("says when there were no words in it, and only then", async () => {
+    const { page, tell } = await spoken();
+    tell({ type: "reply-end", turnId: "t" });
+    expect(page.byId("activity").textContent).toBe("");
+    expect(lines(page)).toEqual(["That could not be heard. Say it again."]);
+
+    const understood = await spoken();
+    understood.tell({ type: "transcript", turnId: "t", transcript: "Hello" });
+    understood.tell({ type: "reply-end", turnId: "t", transcript: "Hello" });
+    expect(lines(understood.page)).toEqual([]);
+    expect(understood.page.byId("activity").textContent).toBe("");
+  });
+
+  it("shows that she speaks as soon as her voice plays", async () => {
+    const { page, tell, sound } = await spoken();
+    page.streams[0]?.sendTogether([
+      { type: "said", text: "What time is it?", from: "Phone" },
+      { type: "reply-start" },
+      { type: "text", delta: "Ten past nine." },
+      { type: "reply-end" },
+    ]);
+    await settle();
+    sound();
+    expect(page.byId("activity").textContent).toBe("Speaking");
+    expect(page.byId("mark").dataset["state"]).toBe("speaking");
+    tell({ type: "reply-end", turnId: "t", transcript: "What time is it?" });
+    expect(lines(page)).toEqual([]);
+
+    // Also when nothing told before that she understood.
+    const only = await spoken();
+    only.sound();
+    expect(only.page.byId("activity").textContent).toBe("Speaking");
+  });
+
+  it("goes on saying that she thinks after the voice connection has done its part", async () => {
+    const { page, tell } = await spoken();
+    page.streams[0]?.sendTogether([
+      { type: "said", text: "Tell me a story", from: "Phone" },
+      { type: "status", state: "thinking" },
+    ]);
+    await settle();
+    tell({ type: "transcript", turnId: "t", transcript: "Tell me a story" });
+    tell({ type: "reply-end", turnId: "t", transcript: "Tell me a story" });
+    expect(page.byId("activity").textContent).toBe("Thinking");
+  });
+
+  it("tells that spoken words went nowhere when the PC fell asleep", async () => {
+    const { page, mic } = await spoken();
+    page.asleep = true;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(page.byId("offline").hidden).toBe(false);
+    expect(page.byId("activity").textContent).toBe("");
+    expect(mic.wsInstances[0]?.readyState).toBe(3);
+    expect(lines(page)).toEqual(["That did not reach her. Say it again."]);
   });
 
   it("claims to have heard nothing when the microphone was never opened", async () => {
@@ -4782,6 +5640,23 @@ describe("one line above the message box, and the sheets", () => {
     expect(STATION_STYLE).not.toMatch(/line-height:\s*[\d.]+px/);
   });
 
+  it("takes the room for a line above the message box from that line, not from the header or the box", () => {
+    const css = STATION_STYLE.replace(/\/\*[\s\S]*?\*\//g, "");
+    const rule = (selector: string): string =>
+      [...css.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+        .filter((found) => found[1]?.trim() === selector)
+        .map((found) => found[2])
+        .join("\n");
+    expect(rule(".app")).toContain(
+      "grid-template: min-content minmax(0, 1fr) auto / minmax(0, 1fr);",
+    );
+    expect(rule(".foot")).toContain("flex-direction: column;");
+    expect(rule(".foot")).toContain("min-height: 0;");
+    expect(rule(".strip")).toContain("min-height: 0;");
+    expect(rule(".strip")).toContain("overflow: hidden auto;");
+    expect(rule(".composer")).toContain("flex: none;");
+  });
+
   it("greets by the name she uses, and says nothing in its place when there is none", async () => {
     const page = await openSignedIn();
     await greeted(page, { type: "hello", device: "Phone", calls: "Sam" });
@@ -4789,6 +5664,20 @@ describe("one line above the message box, and the sheets", () => {
     const plain = await openSignedIn();
     await greeted(plain);
     expect(plain.byId("greeting").textContent).toBe("Hi, I'm here!");
+  });
+
+  it("does not say that she is here while her PC cannot be reached", async () => {
+    const page = await openSignedIn();
+    const stream = await greeted(page, { type: "hello", device: "Phone", calls: "Sam" });
+    expect(page.byId("greeting-words").textContent).toContain("Ask me anything");
+    stream.end();
+    await settle();
+    expect(page.byId("greeting").textContent).toBe("Hi Sam, I can't hear you right now.");
+    expect(page.byId("greeting-words").textContent).toContain("it isn't answering");
+    page.byId("retry").click();
+    await greeted(page, { type: "hello", device: "Phone", calls: "Sam" });
+    expect(page.byId("greeting").textContent).toBe("Hi Sam, I'm here!");
+    expect(page.byId("greeting-words").textContent).toContain("Ask me anything");
   });
 
   it("puts a suggestion into the message box, to be finished and sent by hand", async () => {
@@ -4878,6 +5767,173 @@ describe("one line above the message box, and the sheets", () => {
     expect(ids[1]).toBe(ids[0]);
     // Written once more by hand, it is another one.
     expect(ids[2]).not.toBe(ids[0]);
+  });
+
+  it("takes over everything the app kept, also when the list is full, and loses nothing", async () => {
+    const kept = Array.from({ length: 15 }, (_, at) => `web ${at + 1}`);
+    const fromApp = Array.from({ length: 10 }, (_, at) => `native ${at + 1}`);
+    const stored = {
+      "aichan.station.outbox": JSON.stringify(kept.map((text) => ({ id: text, text }))),
+    };
+    const app = fakeApp();
+    let queue = "[]";
+    app.takeNativeOutbox = () => {
+      const taken = queue;
+      queue = "[]";
+      return taken;
+    };
+    const page = openPage({ paired: true, app, stored });
+    page.answers["POST /say"] = () => ({ status: 429, data: { error: "Give her a minute." } });
+    await settle();
+    await page.signIn();
+    queue = JSON.stringify(fromApp);
+    await greeted(page);
+    const waiting = (shown: Page): string[] =>
+      shown
+        .byId("outbox-list")
+        .all("me")
+        .map((one) => one.textContent);
+    expect(waiting(page)).toEqual([...kept, ...fromApp]);
+
+    // Nor when the page is opened again.
+    const again = openPage({
+      paired: true,
+      stored: {
+        "aichan.station.outbox": page.storedEver.get("aichan.station.outbox")?.at(-1) ?? "",
+      },
+    });
+    await settle();
+    await again.signIn();
+    expect(waiting(again)).toEqual([...kept, ...fromApp]);
+    // The box still keeps what is typed on top of that.
+    again.byId("say").value = "one too many";
+    again.byId("say-form").fire("submit");
+    expect(again.byId("say").value).toBe("one too many");
+    expect(waiting(again)).toHaveLength(25);
+    await greeted(again);
+    for (let sent = 0; sent < 25; sent += 1) await settle();
+    expect(said(again)).toEqual([...kept, ...fromApp]);
+  });
+
+  describe("in an app that keeps what waits", () => {
+    interface Waiting {
+      id: string;
+      text: string;
+    }
+    /** `list` is the app's, as its own screens show and change it too. */
+    function keepingApp(list: Waiting[]): FakeApp {
+      return {
+        ...fakeApp(),
+        waitingMessages: () => JSON.stringify(list),
+        keepMessage: (id, text) => {
+          list.push({ id, text });
+        },
+        dropMessage: (id) => {
+          list.splice(0, list.length, ...list.filter((one) => one.id !== id));
+        },
+        takeNativeOutbox: vi.fn(() => "[]"),
+      };
+    }
+    const shown = (page: Page): string[] =>
+      page
+        .byId("outbox-list")
+        .all("me")
+        .map((one) => one.textContent);
+    async function away(app: FakeApp): Promise<Page> {
+      const page = openPage({ paired: true, app });
+      await settle();
+      await page.signIn();
+      const stream = await greeted(page);
+      page.down = true;
+      stream.end();
+      await settle();
+      return page;
+    }
+    const write = async (page: Page, text: string): Promise<void> => {
+      page.byId("say").value = text;
+      page.byId("say-form").fire("submit");
+      await settle();
+    };
+
+    it("leaves every message with the app, where the page of another address finds it", async () => {
+      const list: Waiting[] = [];
+      const app = keepingApp(list);
+      const page = await away(app);
+      await write(page, "remind me of the dentist");
+      expect(shown(page)).toEqual(["remind me of the dentist"]);
+      expect(list.map(({ text }) => text)).toEqual(["remind me of the dentist"]);
+      expect(page.storedEver.get("aichan.station.outbox") ?? []).toEqual([]);
+
+      // Nothing of the first page's own store is there at the new address.
+      const { id } = list[0] ?? { id: "" };
+      const moved = openPage({ paired: true, app });
+      await settle();
+      await moved.signIn();
+      expect(shown(moved)).toEqual(["remind me of the dentist"]);
+      await greeted(moved);
+      expect(moved.asked.filter(({ path }) => path === "/say").map(({ body }) => body)).toEqual([
+        { id, text: "remind me of the dentist" },
+      ]);
+      expect(list).toEqual([]);
+      expect(moved.byId("outbox").hidden).toBe(true);
+      expect(app.takeNativeOutbox).not.toHaveBeenCalled();
+    });
+
+    it("hands over what a page kept itself before, once", async () => {
+      const list = [{ id: "from-a-screen", text: "one" }];
+      const stored = { "aichan.station.outbox": JSON.stringify([{ id: "from-the-page", text: "two" }]) };
+      const page = openPage({ paired: true, app: keepingApp(list), stored });
+      await settle();
+      expect(list).toEqual([
+        { id: "from-a-screen", text: "one" },
+        { id: "from-the-page", text: "two" },
+      ]);
+      await page.signIn();
+      await greeted(page);
+      expect(said(page)).toEqual(["one", "two"]);
+      expect(list).toEqual([]);
+    });
+
+    it("sends nothing that was taken back on a screen of the app, and at once what was left there", async () => {
+      const list: Waiting[] = [];
+      const page = await away(keepingApp(list));
+      for (const text of ["never send me", "send me"]) await write(page, text);
+      list.shift();
+      page.down = false;
+      page.byId("retry").click();
+      await settle();
+      await greeted(page);
+      expect(said(page)).toEqual(["send me"]);
+
+      list.push({ id: "from-a-screen", text: "me too" });
+      page.window["astraNaviWaiting"]?.();
+      await settle();
+      expect(said(page)).toEqual(["send me", "me too"]);
+      expect(list).toEqual([]);
+    });
+
+    it("deletes them when the person unpairs the phone or clears the list, and not when the PC does", async () => {
+      const list: Waiting[] = [];
+      const page = await away(keepingApp(list));
+      await write(page, "one");
+      await write(page, "two");
+      page.byId("outbox-clear").click();
+      expect(list).toEqual([]);
+
+      await write(page, "three");
+      page.down = false;
+      page.streamRefusal = { status: 401, data: { error: "This device is not paired with her." } };
+      page.byId("retry").click();
+      await settle();
+      expect(page.byId("pair").hidden).toBe(false);
+      expect(list.map(({ text }) => text)).toEqual(["three"]);
+
+      const again = await away(keepingApp(list));
+      list.push({ id: "from-a-screen", text: "four" });
+      again.byId("forget").click();
+      again.byId("forget").click();
+      expect(list).toEqual([]);
+    });
   });
 
   it("pushes no waiting message out for a new one", async () => {

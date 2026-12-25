@@ -81,7 +81,14 @@ const HELP_PROBE_DEFAULT_TIMEOUT_MS = 8_000;
 const HELP_PROBE_MAX_BUFFER_BYTES = 1024 * 1024;
 const HELP_PROBE_CACHE_MAX_ENTRIES = 32;
 
-const capabilityCache = new Map<string, LlamaServerCapabilities>();
+/** How long a program that did not answer is left alone before it is asked again. */
+const HELP_PROBE_RETRY_AFTER_MS = 60_000;
+
+/** What each program answered, for good; and of one that did not answer, until when it is let be. */
+const capabilityCache = new Map<
+  string,
+  { readonly caps: LlamaServerCapabilities; readonly until: number }
+>();
 
 function hasHelpFlag(helpText: string, flag: string): boolean {
   const escaped = flag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -258,7 +265,8 @@ function defaultExecFileHelp(
 
 /**
  * Probes `llama-server --help` once per `(binaryPath, mtimeMs)` with zero shell interpolation
- * (`execFile`) and a bounded timeout so only verified flags are emitted on launch.
+ * (`execFile`) and a bounded timeout so only verified flags are emitted on launch. A program that
+ * did not answer (a busy computer, a virus scan) is asked again after a minute.
  */
 export async function probeLlamaServerCapabilities(
   binaryPath: string,
@@ -277,7 +285,7 @@ export async function probeLlamaServerCapabilities(
   const cacheKey = `${binaryPath}\0${mtimeMs}`;
   if (!options?.forceRefresh && !options?.execFileImpl) {
     const cached = capabilityCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached && performance.now() < cached.until) return cached.caps;
   }
 
   const timeout = Math.max(
@@ -313,7 +321,8 @@ export async function probeLlamaServerCapabilities(
       const oldestKey = capabilityCache.keys().next().value;
       if (oldestKey !== undefined) capabilityCache.delete(oldestKey);
     }
-    capabilityCache.set(cacheKey, caps);
+    const until = caps.probed ? Infinity : performance.now() + HELP_PROBE_RETRY_AFTER_MS;
+    capabilityCache.set(cacheKey, { caps, until });
   }
   return caps;
 }

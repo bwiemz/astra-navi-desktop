@@ -36,6 +36,8 @@ public struct HybridRecoveryProposal: Codable, Identifiable, Equatable, Sendable
     public let createdAt: String
     public let resolvedAt: String?
     public let resolvedVia: String?
+    /// What the PC has checked about it; nil from a PC that does not say.
+    public let facts: QuestionFacts?
 
     enum CodingKeys: String, CodingKey {
         case proposalId
@@ -57,6 +59,7 @@ public struct HybridRecoveryProposal: Codable, Identifiable, Equatable, Sendable
         case createdAt
         case resolvedAt
         case resolvedVia
+        case facts
     }
 
     public var id: String { proposalId }
@@ -80,7 +83,8 @@ public struct HybridRecoveryProposal: Codable, Identifiable, Equatable, Sendable
         status: HybridRecoveryStatus = .pending,
         createdAt: String = "",
         resolvedAt: String? = nil,
-        resolvedVia: String? = nil
+        resolvedVia: String? = nil,
+        facts: QuestionFacts? = nil
     ) {
         self.proposalId = proposalId
         self.missionId = missionId
@@ -101,10 +105,12 @@ public struct HybridRecoveryProposal: Codable, Identifiable, Equatable, Sendable
         self.createdAt = createdAt
         self.resolvedAt = resolvedAt
         self.resolvedVia = resolvedVia
+        self.facts = facts
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let checked = QuestionFacts.on(c, forKey: .facts)
         proposalId = try c.decode(String.self, forKey: .proposalId)
         missionId = try c.decodeIfPresent(String.self, forKey: .missionId) ?? ""
         taskId = try c.decodeIfPresent(String.self, forKey: .taskId) ?? ""
@@ -118,12 +124,13 @@ public struct HybridRecoveryProposal: Codable, Identifiable, Equatable, Sendable
         recoveryAttempt = try c.decodeIfPresent(Int.self, forKey: .recoveryAttempt) ?? 1
         maxAttempts = try c.decodeIfPresent(Int.self, forKey: .maxAttempts) ?? Self.hardMaxAttempts
         sensitive = try c.decodeIfPresent(Bool.self, forKey: .sensitive) ?? false
-        pcOnly = try c.decodeIfPresent(Bool.self, forKey: .pcOnly) ?? false
+        pcOnly = try c.decodeIfPresent(Bool.self, forKey: .pcOnly) ?? false || checked.onlyAtPC
         approvalId = try c.decodeIfPresent(String.self, forKey: .approvalId)
         status = try c.decodeIfPresent(HybridRecoveryStatus.self, forKey: .status) ?? .pending
         createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
         resolvedAt = try c.decodeIfPresent(String.self, forKey: .resolvedAt)
         resolvedVia = try c.decodeIfPresent(String.self, forKey: .resolvedVia)
+        facts = checked.facts
     }
 
     /// True iff `recoveryAttempt` and `maxAttempts` obey the hard `<= 2` attempt ceiling.

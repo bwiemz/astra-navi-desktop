@@ -87,6 +87,28 @@ export function fill(
   select.value = value;
 }
 
+const drawnFrom = new WeakMap<HTMLElement, string>();
+
+/**
+ * Writes a list anew only when `facts`, what it shows, has changed, and then leaves the keyboard
+ * on the button it was on (its `data-keep`): a page is redrawn while somebody uses it.
+ */
+export function drawList(
+  list: HTMLElement,
+  facts: unknown,
+  items: () => readonly HTMLElement[],
+): void {
+  const now = JSON.stringify(facts);
+  if (drawnFrom.get(list) === now) return;
+  drawnFrom.set(list, now);
+  const at = list.querySelector<HTMLElement>("[data-keep]:focus")?.dataset["keep"];
+  list.replaceChildren(...items());
+  if (at === undefined) return;
+  [...list.querySelectorAll<HTMLElement>("[data-keep]")]
+    .find((button) => button.dataset["keep"] === at)
+    ?.focus();
+}
+
 /** Selects a value in a fixed list, adding it when the settings file holds one that is not listed. */
 export function choose(
   select: HTMLSelectElement,

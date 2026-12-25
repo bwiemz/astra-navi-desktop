@@ -21,6 +21,8 @@ export interface AgendaIpcDeps {
   /** True when a message really came from the settings window. */
   fromSettingsWindow(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean;
   settingsView(): SettingsView;
+  /** Her window offers what he can ask of them. */
+  onCalendarsChanged?(): void;
 }
 
 /** A calendar's name as it is kept: no characters that do not show, one line, not too long. */
@@ -70,6 +72,7 @@ export function registerAgendaIpc(deps: AgendaIpcDeps): void {
       await deps.config.update({
         agenda: { ...deps.config.value.agenda, calendars: [...calendars, { name, source }] },
       });
+      deps.onCalendarsChanged?.();
       return { ok: true, view: deps.settingsView() };
     },
   );
@@ -84,6 +87,7 @@ export function registerAgendaIpc(deps: AgendaIpcDeps): void {
     });
     // What was read from it goes with it.
     deps.agenda()?.forgetWhatWasRead();
+    deps.onCalendarsChanged?.();
     return deps.settingsView();
   });
 }

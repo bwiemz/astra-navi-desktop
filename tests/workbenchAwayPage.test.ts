@@ -55,7 +55,10 @@ afterEach(async () => {
   await closing?.close();
 });
 
-async function open(tab: "missions" | "memory" | "xray" | "extensions", startsAway = false) {
+async function open(
+  tab: "missions" | "memory" | "policy" | "xray" | "extensions",
+  startsAway = false,
+) {
   const service = { away: startsAway, tasks: [asking("t1")] };
   const answer = <T>(value: () => T): Promise<T> =>
     service.away ? Promise.reject(new Error("connect ENOENT her.sock")) : Promise.resolve(value());
@@ -63,6 +66,7 @@ async function open(tab: "missions" | "memory" | "xray" | "extensions", startsAw
     tab,
     deps: async ({ daemon }) => {
       await daemon.getMemoryStore()?.save({ kind: "fact", text: "The spare key is with Mia." });
+      await daemon.getReminders()?.add("Take the pills", new Date(Date.now() + 3_600_000));
       return {
         board: () => null,
         memoryStore: () => null,
@@ -124,6 +128,74 @@ describe("the Workbench while her background service comes and goes", () => {
     await changed();
     expect(opened.text("panel-memory")).toContain("The spare key is with Mia.");
     expect(opened.isShown("wb-away")).toBe(true);
+  });
+
+  it("keeps his reminders and says that they may not be said, until she answers again", async () => {
+    const { opened, service, changed } = await open("policy");
+    const rows = (): number => opened.queryAll("#panel-policy .automation-lists .row").length;
+    expect(opened.text("panel-policy")).toContain("Take the pills");
+    expect(rows()).toBe(1);
+
+    // He presses something while she is away: the press fails, and the list stays.
+    service.away = true;
+    opened.click(opened.button("10 minutes later"));
+    await opened.settle();
+    expect(rows()).toBe(1);
+    expect(opened.text("wb-status")).toContain("did not answer");
+    expect(opened.isShown("wb-away")).toBe(true);
+    expect(opened.text("wb-away")).toContain("she may not say your reminders until it is back");
+
+    // It is said on the other pages too, until his lists were read again.
+    opened.click("tab-xray");
+    await opened.settle();
+    expect(opened.isShown("wb-away")).toBe(true);
+    service.away = false;
+    await changed();
+    expect(opened.isShown("wb-away")).toBe(false);
+    opened.click("tab-policy");
+    await opened.settle();
+    expect(rows()).toBe(1);
+  });
+
+  it("promises nothing while it can't read his reminders, and shows them by itself afterwards", async () => {
+    const { opened, service, changed } = await open("policy", true);
+    const words = opened.text("panel-policy");
+    expect(words).toContain("Your reminders can't be read right now");
+    expect(words).toContain("she may not say them until this works again");
+    expect(words).not.toMatch(/on time|still says/);
+    expect(opened.isShown("wb-away")).toBe(true);
+    service.away = false;
+    await changed();
+    expect(opened.text("panel-policy")).toContain("Take the pills");
+    expect(opened.text("panel-policy")).not.toContain("can't be read right now");
+    expect(opened.isShown("wb-away")).toBe(false);
+  });
+
+  it("shows by itself what was set, said or paused meanwhile, and leaves the rest of the page alone", async () => {
+    const { opened } = await open("policy");
+    const { daemon } = opened;
+    const [reminders, orders] = [daemon.getReminders(), daemon.getStandingOrders()];
+    if (!reminders || !orders) throw new Error("no lists");
+    // As the app does it: her daemon says that something changed, and the page hears it.
+    daemon.getUiBridge().onWorkChanged = () => opened.push("workbench:work-changed");
+    const says = (words: string): boolean => opened.text("panel-policy").includes(words);
+    const expert = opened.query("#panel-policy .fold-card:last-of-type .card");
+
+    await reminders.start();
+    await reminders.add("Call the fitter", new Date(Date.now() + 1_500));
+    await opened.until(() => says("Call the fitter"), "the new reminder");
+    await opened.until(() => !says("Call the fitter"), "the reminder to be said and to go");
+    expect(reminders.list().map((item) => item.text)).toEqual(["Take the pills"]);
+    expect(says("Take the pills")).toBe(true);
+
+    const { makeOrder } = await import("../src/core/standingOrders.ts");
+    const made = makeOrder({ title: "Disk", command: "df -h /", tellWhen: "above", value: "999" }, [], new Date());
+    if ("problem" in made) throw new Error(made.problem);
+    await orders.add(made.order);
+    await opened.until(() => says("Last looked today"), "the new watch");
+    await orders.setPaused(made.order.id, true);
+    await opened.until(() => says("Paused."), "the pause");
+    expect(expert.isConnected).toBe(true);
   });
 
   it("shows what she did when only an expert part of the page can't be read", async () => {

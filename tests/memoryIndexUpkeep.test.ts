@@ -46,7 +46,11 @@ async function start(sealed = true, policy?: ExclusionPolicy): Promise<Home> {
   enc?.verifyKeyAccess();
   const db = await HerStore.open(join(dir, "her.db"), enc ? { encryptedStore: enc } : {});
   const memory = new MemoryStore(join(dir, "memory.json"), db, enc ? { encryptedStore: enc } : {});
-  await memory.load();
+  await memory.load().catch((error: unknown) => {
+    // Windows deletes no file that is still open.
+    db.close();
+    throw error;
+  });
   if (policy) memory.setExclusionPolicy(policy);
   const home = { db, memory, recall: new Recall(memory, NO_MODEL, db), enc };
   open.push(home);

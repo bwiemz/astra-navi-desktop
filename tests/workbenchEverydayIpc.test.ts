@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
 import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
-import type { EverydayMethod } from "../src/shared/everyday.ts";
+import { ACTIVITY_UNDO_STATES, type EverydayMethod } from "../src/shared/everyday.ts";
 
 /**
  * Between the Workbench page and her daemon: only the Workbench window is answered, only what is
@@ -84,6 +84,21 @@ describe("the everyday pages' channels", () => {
       expect((await ask<Said>(channel, input)).ok, `${channel} ${JSON.stringify(input)}`).toBe(false);
     }
     expect(calls).toEqual([]);
+  });
+
+  it("lets her record through with every state an undo can be in", async () => {
+    const entries = ACTIVITY_UNDO_STATES.map((state) => ({
+      key: state,
+      at: "2026-12-01T10:00:00.000Z",
+      tool: "write_file",
+      detail: "a.txt",
+      outcome: "done",
+      asked: true,
+      by: "her",
+      undo: { id: `snap-${state}`, state },
+    }));
+    answer = () => ({ ok: true, entries, more: false });
+    expect(await ask("everyday:activity", 60)).toEqual({ ok: true, entries, more: false });
   });
 
   it("says so when she does not answer, or answers something else, instead of showing an empty list as true", async () => {

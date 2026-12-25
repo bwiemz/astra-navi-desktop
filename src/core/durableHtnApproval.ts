@@ -45,10 +45,12 @@ export function isSupportingStep(inputs: ScopedInputs): boolean {
 /** The parts of a goal that became no step, in words for the person. */
 export function partsNotDone(inputs: readonly ScopedInputs[]): string[] {
   const all = (key: string): string => [...new Set(inputs.flatMap((i) => strings(i[key])))].map((t) => `"${t}"`).join(", ");
-  const leftOut = all("leftOut");
+  const remarks = all("remarks");
+  const elsewhere = all("elsewhere");
   const forbidden = all("forbidden");
   return [
-    ...(leftOut ? [`Not done, because I could not turn it into a step: ${leftOut}.`] : []),
+    ...(remarks ? [`I read this as a remark, not as a step: ${remarks}.`] : []),
+    ...(elsewhere ? [`Not done, because a mission can't work inside another program: ${elsewhere}.`] : []),
     ...(forbidden ? [`Not done, because your goal forbids it: ${forbidden}.`] : []),
   ];
 }
@@ -64,11 +66,11 @@ export interface StepForApproval {
 }
 
 /** The plan for a step's file edits; null when it has none. */
-export function planStepEdits(inputs: ScopedInputs, files: MissionFiles, earlierSteps: Readonly<Record<string, string>>): EditPlan | null {
+export function planStepEdits(inputs: ScopedInputs, files: MissionFiles): EditPlan | null {
   const raw = inputs["edits"];
   if (!Array.isArray(raw) || raw.length === 0) return null;
   const specs = readEditSpecs(raw);
-  return specs.ok ? planEdits(specs.edits, files, earlierSteps) : specs;
+  return specs.ok ? planEdits(specs.edits, files) : specs;
 }
 
 export function alreadyDoneReason(unchanged: readonly string[]): string {
@@ -115,7 +117,6 @@ export function prepareStepApproval(
   context: {
     readonly files: MissionFiles;
     readonly root: string;
-    readonly earlierSteps: Readonly<Record<string, string>>;
     readonly extraNotes?: readonly string[];
   },
 ): PreparedApproval {
@@ -154,7 +155,7 @@ export function prepareStepApproval(
     );
   }
 
-  const plan = planStepEdits(inputs, context.files, context.earlierSteps);
+  const plan = planStepEdits(inputs, context.files);
   if (plan && !plan.ok) return { kind: "not_possible", reason: plan.error };
   const changes = plan?.changes ?? [];
   if (plan && changes.length === 0 && commandLine === undefined) {

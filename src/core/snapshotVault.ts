@@ -445,6 +445,14 @@ export class SnapshotVault {
         pieces += 1;
         if (filled < PIECE_BYTES) break;
       }
+    } catch (error) {
+      // Half a copy is of no use, and what it takes is missing for the next one on a full disk.
+      for (let index = 0; index <= pieces; index += 1) {
+        await rm(this.piecePath(snapshotDir, backupRelPath, index), { force: true }).catch(
+          () => undefined,
+        );
+      }
+      throw error;
     } finally {
       await handle.close().catch(() => undefined);
     }

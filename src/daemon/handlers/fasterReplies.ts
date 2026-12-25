@@ -6,6 +6,7 @@ import {
   describeFasterReplies,
   draftForBrain,
   draftLeftBy,
+  draftUses,
   serverKnowsDraft,
   type DraftForBrain,
   type FasterRepliesFacts,
@@ -240,15 +241,7 @@ export function createFasterReplies(deps: FasterRepliesDeps): FasterRepliesContr
 
   async function brainRemoved(brainPath: string): Promise<void> {
     const cfg = deps.config.value;
-    const managed = cfg.inference.managedLlamaServer;
-    const draft = draftLeftBy(brainPath, dir, {
-      brains: [
-        deps.serverChoice(cfg).modelPath ?? "",
-        managed?.modelPath ?? "",
-        ...cfg.customBrain.models.map((model) => model.localPath ?? ""),
-      ],
-      draftPath: managed?.draftModelPath?.trim() ?? "",
-    });
+    const draft = draftLeftBy(brainPath, dir, draftUses(cfg, deps.serverChoice(cfg).modelPath));
     if (!draft) return;
     try {
       await discard(draft);

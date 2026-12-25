@@ -17,6 +17,7 @@ import {
   snoozedUntil,
   type EverydayRpcDeps,
 } from "../src/daemon/handlers/everydayRpc.ts";
+import type { ActivityPage } from "../src/shared/everyday.ts";
 
 const CTX = { emitEvent: () => undefined };
 
@@ -130,6 +131,55 @@ describe("the everyday pages' own RPCs", () => {
       });
     });
 
+    it("tells a page that shows them of each change: set, put off, said and deleted", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      let changes = 0;
+      const seen: string[][] = [];
+      const said: string[] = [];
+      const store: ReminderStore = new ReminderStore(join(dir, "reminders.json"), (due) => said.push(due.text), {
+        write: () => Promise.resolve(),
+        onChange: () => {
+          changes += 1;
+          seen.push(store.list().map((item) => item.text));
+        },
+      });
+      stores.push(store);
+      await store.start();
+      expect(changes, "reading them is no change").toBe(0);
+      const { id } = await store.add("take the pills", new Date(Date.now() + 20_000));
+      await store.add("lock up", new Date(Date.now() + 600_000));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen).toEqual([["take the pills"], ["take the pills", "lock up"]]);
+      await rpc({ getReminders: () => store })("reminders.snooze", { id, by: "10m" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.at(-1)).toEqual(["lock up", "take the pills"]);
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(said).toEqual(["lock up"]);
+      expect(seen.at(-1), "one that was said leaves the list").toEqual(["take the pills"]);
+      await store.cancel(id);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(seen.at(-1)).toEqual([]);
+      expect(changes).toBe(5);
+    });
+
+    it("tells of one that was said also when the list could not be saved", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+      let full = false;
+      let left: string[] | null = null;
+      const store: ReminderStore = new ReminderStore(join(dir, "reminders.json"), () => undefined, {
+        write: () => (full ? Promise.reject(new Error("ENOSPC")) : Promise.resolve()),
+        onChange: () => {
+          left = store.list().map((item) => item.text);
+        },
+      });
+      stores.push(store);
+      await store.start();
+      await store.add("take the pills", new Date(Date.now() + 1_000));
+      full = true;
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(left).toEqual([]);
+    });
+
     it("puts one off from when it was due, or from now when that is over", () => {
       const now = new Date(2026, 11, 24, 12, 0, 0);
       const due = new Date(2026, 11, 24, 15, 0, 0).toISOString();
@@ -236,6 +286,48 @@ describe("the everyday pages' own RPCs", () => {
     });
   });
 
+  it("tells a page that shows them of each change to a watch, and of each look", async () => {
+    let now = Date.now();
+    for (const saved of ["her.db", "a file of its own"]) {
+      const store = saved === "her.db" ? new HerStore(join(dir, saved)) : undefined;
+      try {
+        const seen: string[] = [];
+        const orders: StandingOrders = new StandingOrders(join(dir, "orders.json"), {
+          ...(store ? { store } : {}),
+          read: () => Promise.resolve({ ok: true, text: "10" }),
+          onNews: () => undefined,
+          now: () => new Date(now),
+          onChange: () => {
+            const [first] = orders.list();
+            seen.push(first ? `${first.paused ? "paused" : "watching"} ${first.lastCheckedAt}` : "none");
+          },
+        });
+        await orders.ensureLoaded();
+        const made = makeOrder({ title: "disk", command: "df -h /", tellWhen: "above", value: "90" }, [], new Date(now));
+        if ("problem" in made) throw new Error(made.problem);
+        const at = (): string => new Date(now).toISOString();
+        const looked = at();
+        await orders.add(made.order);
+        await orders.setPaused(made.order.id, true);
+        await orders.setPaused(made.order.id, true);
+        await orders.setPaused(made.order.id, false);
+        now += 3_600_000;
+        await orders.tick();
+        await orders.whenQuiet();
+        await orders.cancel(made.order.id);
+        expect(seen, saved).toEqual([
+          `watching ${looked}`,
+          `paused ${looked}`,
+          `watching ${looked}`,
+          `watching ${at()}`,
+          "none",
+        ]);
+      } finally {
+        store?.close();
+      }
+    }
+  });
+
   it("leaves a watch as it was when a change to it could not be saved", async () => {
     const store = new HerStore(join(dir, "her.db"));
     try {
@@ -309,6 +401,8 @@ describe("the everyday pages' own RPCs", () => {
       expect(page.entries.every((item) => item.undo === undefined)).toBe(true);
       expect(await call("activity.list", { limit: 50 })).toMatchObject({ more: false });
       expect(await rpc({})("activity.list")).toEqual({ ok: false, entries: [], more: false });
+      // What is still being written would keep the folder from being removed.
+      await log.flush();
     });
 
     it("offers undo only where a copy from before is kept, once, and does it", async () => {
@@ -339,6 +433,73 @@ describe("the everyday pages' own RPCs", () => {
         message: "Nothing was undone: the files were changed again since then.",
       });
       expect(await readFile(file, "utf8")).toBe("his own words");
+    });
+
+    it("says what is not as before when only some of it could be put back", async () => {
+      const { log, undo, file } = await withOneChange();
+      const other = join(dir, "home", "other.txt");
+      await writeFile(other, "before");
+      const { snapshotId } = await undo.capturePreChange({
+        tool: "run_command",
+        paths: [file, other],
+        leftOut: [{ path: join(dir, "home", "link"), reason: "It is a link." }],
+        reason: "tidy",
+        workspace: join(dir, "home"),
+      });
+      await writeFile(file, "changed");
+      await writeFile(other, "changed");
+      await undo.recordPostChange(snapshotId);
+      await writeFile(other, "his");
+      log.add(entry({ tool: "run_command", detail: "tidy", snapshotId }));
+      const call = rpc({ getActionLog: () => log, getSnapshotUndo: () => undo });
+      expect(await call("activity.undo", { id: snapshotId })).toEqual({
+        ok: false,
+        message:
+          'Only partly undone: 1 put back. Not as before: "other.txt" (changed again since then), "link" (there was no copy of it).',
+      });
+      expect(await readFile(file, "utf8")).toBe("after");
+      expect(await readFile(other, "utf8")).toBe("his");
+      // The rest of it is still there to be undone, and it is not called taken back.
+      expect(await call("activity.list")).toMatchObject({
+        entries: expect.arrayContaining([
+          expect.objectContaining({ detail: "tidy", undo: { id: snapshotId, state: "partly" } }),
+        ]),
+      });
+      await writeFile(other, "changed");
+      expect(await call("activity.undo", { id: snapshotId })).toEqual({
+        ok: false,
+        message:
+          'Only partly undone: 1 put back. Not as before: "link" (there was no copy of it).',
+      });
+      expect(await readFile(other, "utf8")).toBe("before");
+      // The link will never be: nothing more is offered, and it is not called taken back.
+      const now = { state: "undoneInPart", id: snapshotId };
+      expect(await call("activity.list")).toMatchObject({
+        entries: expect.arrayContaining([expect.objectContaining({ detail: "tidy", undo: now })]),
+      });
+      expect(await call("activity.undo", { id: snapshotId })).toEqual({
+        ok: false,
+        message: 'Nothing was undone. Not as before: "link" (there was no copy of it).',
+      });
+    });
+
+    it("offers no undo any more where nothing could be put back, and nothing ever can", async () => {
+      const { log, undo, file } = await withOneChange();
+      const { snapshotId } = await undo.capturePreChange({
+        tool: "run_command",
+        paths: [file],
+        leftOut: [{ path: join(dir, "home", "link"), reason: "It is a link." }],
+        reason: "tidy",
+        workspace: join(dir, "home"),
+      });
+      await undo.recordPostChange(snapshotId);
+      log.add(entry({ tool: "run_command", detail: "tidy", snapshotId }));
+      const call = rpc({ getActionLog: () => log, getSnapshotUndo: () => undo });
+      const row = async (): Promise<unknown> =>
+        ((await call("activity.list")) as ActivityPage).entries.find((e) => e.detail === "tidy");
+      expect(await row()).toMatchObject({ undo: { state: "possible" } });
+      await call("activity.undo", { id: snapshotId });
+      expect(await row()).not.toHaveProperty("undo");
     });
 
     it("undoes nothing that is not on her record", async () => {

@@ -1,3 +1,5 @@
+import type { ProgramSetting } from "./worktreeSettings.ts";
+
 /** What `MissionWorktreeManager` and the modules it is made of tell and are told. */
 
 export interface MissionWorktreeInfo {
@@ -59,6 +61,8 @@ export interface WorktreeDiffPreview {
    * copy, or in need of a filter program that must not run on a worker's files.
    */
   unreadableFiles: string[];
+  /** Programs that the project's git settings name and that may be a worker's; none was started. */
+  laterPrograms: readonly ProgramSetting[];
   /** SHA-256 digest binding this inspected diff/status snapshot to a `pcOnly` merge approval token. */
   diffDigest: string;
 }
@@ -148,6 +152,8 @@ export type WorktreeMergeBlockReason =
   | "dirty_base_repo"
   | "wrong_base_branch"
   | "owner_files_in_the_way"
+  /** Git would have written something else than what was shown. */
+  | "not_as_shown"
   | "merge_conflict"
   | "lease_denied"
   | "git_error";

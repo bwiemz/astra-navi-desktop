@@ -104,7 +104,7 @@ async function expectAnswers(
 
 // What cmd.exe makes of these lines is another matter, and bash is what they are run in.
 describe.runIf(process.platform === "linux")("a private folder that only git still has", () => {
-  it("is asked about once it was deleted, by the commands that show it", async () => {
+  it("is refused once it was deleted, by the commands that show it", async () => {
     git("init", "-q", "-b", "main");
     put("docs/taxes/2026.txt");
     commit("with it");
@@ -113,21 +113,21 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
     put("app/src/a.ts", "// TODO: two\n");
     commit("later");
     await expectAnswers(rules("**/taxes/**"), {
-      "git log -p": "named docs/taxes",
-      "git log -p -2": "named docs/taxes",
-      "git log -p -- docs": "named docs/taxes",
-      "git log -p -- ~/ws": "named docs/taxes",
-      "git log -p -- '*.txt'": "named docs/taxes",
-      "git log -p --author=t -1 HEAD~1": "named docs/taxes",
-      "git show HEAD~1": "named docs/taxes",
-      "git show -2": "named docs/taxes",
-      "git diff HEAD~2": "named docs/taxes",
-      "git diff HEAD~2 HEAD -- docs": "named docs/taxes",
-      "git diff HEAD~2:docs HEAD:docs": "named taxes",
-      "git grep SSN HEAD~2": "named docs/taxes",
-      "git archive HEAD~2 | tar xO": "named docs/taxes",
-      "git format-patch --stdout HEAD~2": "named docs/taxes",
-      "git diff-tree -p HEAD~1": "named docs/taxes",
+      "git log -p": "refused",
+      "git log -p -2": "refused",
+      "git log -p -- docs": "refused",
+      "git log -p -- ~/ws": "refused",
+      "git log -p -- '*.txt'": "refused",
+      "git log -p --author=t -1 HEAD~1": "refused",
+      "git show HEAD~1": "refused",
+      "git show -2": "refused",
+      "git diff HEAD~2": "refused",
+      "git diff HEAD~2 HEAD -- docs": "refused",
+      "git diff HEAD~2:docs HEAD:docs": "refused",
+      "git grep SSN HEAD~2": "refused",
+      "git archive HEAD~2 | tar xO": "refused",
+      "git format-patch --stdout HEAD~2": "refused",
+      "git diff-tree -p HEAD~1": "refused",
       "git show HEAD~2:docs/taxes/2026.txt": "refused",
       // The commits, the files and the names that have nothing to do with it.
       "git log -p -1": "allowed",
@@ -146,7 +146,7 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
     });
   });
 
-  it("is asked about when it is on another branch, in the stash or deleted just now", async () => {
+  it("is refused when it is on another branch, in the stash or deleted just now", async () => {
     git("init", "-q", "-b", "main");
     commit("first");
     git("checkout", "-q", "-b", "mine");
@@ -154,11 +154,11 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
     commit("private");
     git("checkout", "-q", "main");
     await expectAnswers(rules("**/taxes/**"), {
-      "git log -p --all": "named docs/taxes",
-      "git log -p mine": "named docs/taxes",
-      "git diff main mine": "named docs/taxes",
-      "git diff main..mine -- docs": "named docs/taxes",
-      "git diff mine": "named docs/taxes",
+      "git log -p --all": "refused",
+      "git log -p mine": "refused",
+      "git diff main mine": "refused",
+      "git diff main..mine -- docs": "refused",
+      "git diff mine": "refused",
       "git log -p": "allowed",
       "git diff main mine -- app": "allowed",
       "git diff main": "allowed",
@@ -167,15 +167,15 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
     git("add", "-A");
     git("stash", "-q");
     await expectAnswers(rules("**/taxes/**"), {
-      "git stash show -p": "named taxes",
+      "git stash show -p": "refused",
       "git stash show": "asked",
       "git diff": "allowed",
     });
     git("stash", "pop", "-q");
     rmSync(join(workspace, "taxes"), { recursive: true });
     await expectAnswers(rules("**/taxes/**"), {
-      "git diff": "named taxes",
-      "git diff --cached": "named taxes",
+      "git diff": "refused",
+      "git diff --cached": "refused",
       "git diff -- docs": "allowed",
       "git status": "allowed",
     });
@@ -219,12 +219,12 @@ describe.runIf(process.platform === "linux")("a private folder that only git sti
     renameSync(objects, join(home, "objects"));
     mkdirSync(objects);
     const context = rules("**/taxes/**");
-    const lines = ["git log -p", "git diff HEAD~1", "git grep x HEAD~1", "git show HEAD~1:docs"];
+    const lines = ["git log -p", "git diff HEAD~1", "git grep x HEAD~1", "git show HEAD~1"];
     const judgeAll = async (): Promise<void> => {
       for (const command of lines) {
         expect(await toolVerdict(TOOLS.runCommand, { command, why: "t" }, context)).toMatchObject({
           decision: "ask",
-          reason: expect.stringMatching(/^Not everything in "(?:ws|docs)" could be checked/),
+          reason: expect.stringMatching(/^Not everything in "ws" could be checked/),
         });
       }
     };
@@ -367,8 +367,8 @@ describe.runIf(process.platform === "linux")("a private folder of another reposi
       "GIT_DIR=../other/.git git log -p": "refused",
       "export GIT_DIR=../other/.git; git log -p": "refused",
       "git -C ../other log -p": "refused",
-      "git -C ../bare.git log -p": "named secret",
-      "git --git-dir=../bare.git log -p": "named secret",
+      "git -C ../bare.git log -p": "refused",
+      "git --git-dir=../bare.git log -p": "refused",
       "git --git-dir=../other/.git log -p -- open": "asked",
       "git -C ../other log -p -- open": "allowed",
       "git log -p": "allowed",

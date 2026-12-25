@@ -1,22 +1,45 @@
 /** Messages that wait, talking to her, the message box, the settings, and how the page starts. */
 export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages that wait until the PC answers -----
-  function loadOutbox() {
-    try {
-      var raw = stored(OUTBOX_KEY);
-      var parsed = raw ? JSON.parse(raw) : [];
-      if (Array.isArray(parsed)) {
-        outboxItems = parsed.filter(function (entry) {
-          return entry && typeof entry.text === "string" && entry.text.trim().length > 0;
-        }).slice(0, MAX_OUTBOX);
-      } else {
-        outboxItems = [];
-      }
-    } catch (e) {
-      outboxItems = [];
-    }
+  function readOutbox(raw) {
+    var parsed;
+    try { parsed = JSON.parse(raw || "[]"); } catch (e) { return []; }
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(function (entry) {
+      return entry && typeof entry.text === "string" && entry.text.trim().length > 0;
+    }).map(function (entry) {
+      return { id: entry.id || messageId(), text: entry.text };
+    });
   }
+  function loadOutbox() {
+    outboxItems = readOutbox(stored(OUTBOX_KEY));
+    if (!appKeeps) return;
+    outboxItems.forEach(function (item) { app.keepMessage(item.id, item.text); });
+    keep(OUTBOX_KEY, null);
+    outboxItems = readOutbox(app.waitingMessages());
+  }
+  // The app's own screens may have taken one back or added one since.
+  function lookAtApp() {
+    if (!appKeeps) return;
+    var shown = JSON.stringify(outboxItems);
+    outboxItems = readOutbox(app.waitingMessages());
+    if (JSON.stringify(outboxItems) !== shown) renderOutbox();
+  }
+  window.astraNaviWaiting = function () { lookAtApp(); drainOutbox(); };
   function saveOutbox() {
-    keep(OUTBOX_KEY, outboxItems.length ? JSON.stringify(outboxItems) : null);
+    if (!appKeeps) keep(OUTBOX_KEY, outboxItems.length ? JSON.stringify(outboxItems) : null);
+  }
+  function dropWaiting(item) {
+    outboxItems = outboxItems.filter(function (other) { return other.id !== item.id; });
+    if (appKeeps) app.dropMessage(item.id);
+    saveOutbox();
+    renderOutbox();
+  }
+  function clearOutbox() {
+    lookAtApp();
+    if (appKeeps) outboxItems.forEach(function (item) { app.dropMessage(item.id); });
+    outboxItems = [];
+    saveOutbox();
+    renderOutbox();
   }
   // They stand in the talk, below everything that was said, each with a way to take it back.
   function renderOutbox() {
@@ -35,10 +58,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       var drop = piece("button", "link-btn", WORDS.act.remove);
       drop.type = "button";
       drop.addEventListener("click", function () {
-        var at = outboxItems.indexOf(item);
-        if (at >= 0) outboxItems.splice(at, 1);
-        saveOutbox();
-        renderOutbox();
+        dropWaiting(item);
         say.focus();
       });
       under.appendChild(drop);
@@ -51,17 +71,20 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   function messageId() {
     return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
   }
+  // MAX_OUTBOX is for what is typed, where the box keeps what does not fit. Whatever comes
+  // here is held nowhere else, so it is always taken and nothing is dropped for it.
   function enqueueOutbox(text, id) {
     var clean = String(text || "").trim();
     if (!clean) return;
-    while (outboxItems.length >= MAX_OUTBOX) outboxItems.shift();
-    outboxItems.push({ id: id || messageId(), text: clean });
+    var item = { id: id || messageId(), text: clean };
+    outboxItems.push(item);
+    if (appKeeps) app.keepMessage(item.id, item.text);
     saveOutbox();
     renderOutbox();
     toEnd();
   }
   function pullNativeOutbox() {
-    if (!app || typeof app.takeNativeOutbox !== "function") return;
+    if (appKeeps || !app || typeof app.takeNativeOutbox !== "function") return;
     try {
       var raw = app.takeNativeOutbox();
       if (!raw) return;
@@ -90,16 +113,17 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     drainWaitMs = Math.min(drainWaitMs * 2, DRAIN_MAX_MS);
   }
   function drainOutbox() {
-    if (drainingOutbox || !token || !session || outOfReach || outboxItems.length === 0) return;
+    if (drainingOutbox || !token || !session || outOfReach) return;
     clearTimeout(drainTimer);
     drainingOutbox = true;
     function sendNext() {
+      lookAtApp();
       if (!token || !session || outboxItems.length === 0) {
         drainingOutbox = false;
         return;
       }
       var item = outboxItems[0];
-      post("/say", { text: item.text, id: item.id }, true)
+      post("/say", { text: item.text, id: item.id }, true, "at-once")
         .then(function (result) {
           // Signed out, no longer paired, or no account: about this device, not the message,
           // which waits until it is signed in again.
@@ -114,10 +138,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
             return;
           }
           drainWaitMs = DRAIN_BASE_MS;
-          var at = outboxItems.indexOf(item);
-          if (at >= 0) outboxItems.splice(at, 1);
-          saveOutbox();
-          renderOutbox();
+          dropWaiting(item);
           if (answer === "refused") {
             // Sending it again would be refused again, and hold up everything behind it.
             var shown = item.text.length > 80 ? item.text.slice(0, 80) + "…" : item.text;
@@ -138,11 +159,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     grow();
     say.focus();
   }
-  outboxClear.addEventListener("click", function () {
-    outboxItems = [];
-    saveOutbox();
-    renderOutbox();
-  });
+  outboxClear.addEventListener("click", clearOutbox);
   // ----- talking to her -----
   function encodePcm16Int16Wav(int16Chunks, sampleRate) {
     var totalSamples = 0;
@@ -204,11 +221,44 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       try { voicePlaybackSources[i].disconnect(); } catch (e) { /* ignore */ }
     }
     voicePlaybackSources = [];
+    allWasHeard();
+  }
+  // She is still speaking as long as something that has come can be heard.
+  function noMoreToCome() {
+    if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
+  }
+  // An audio context that is left open keeps the phone's loudspeaker awake.
+  function allWasHeard() {
+    var ctx = voicePlaybackCtx;
+    voicePlaybackCtx = null;
     voicePlaybackNextAt = 0;
+    if (ctx) { try { ctx.close(); } catch (e) { /* ignore */ } }
     setVoiceSpeaking(false);
   }
+  var NOT_HEARD = "That could not be heard. Say it again.";
+  // What was spoken last is with the PC, and nothing has come of it yet.
+  var awaitedTurn = "";
+  function awaitTurn(turnId) {
+    // A second one ends the first on the PC.
+    turnLost();
+    awaitedTurn = turnId;
+    setActivity("thinking", "Understanding you");
+    setTimeout(function () { if (awaitedTurn === turnId) lookForHer(); }, ANSWER_MS);
+  }
+  // Something has come of it. True when that was still open.
+  function turnHeard() {
+    if (!awaitedTurn) return false;
+    awaitedTurn = "";
+    if (!replying) setActivity("", "");
+    return true;
+  }
+  function turnLost() {
+    if (turnHeard()) trouble("That did not reach her. Say it again.");
+  }
   function playVoiceReplyChunk(arrayBuffer) {
-    if (!arrayBuffer || arrayBuffer.byteLength <= 2) return;
+    if (voiceReplyDropped || !arrayBuffer || arrayBuffer.byteLength <= 2) return;
+    if (document.hidden) { interruptVoiceReply(); return; }
+    turnHeard();
     setVoiceSpeaking(true);
     var AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
@@ -235,7 +285,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
         bufferSource.onended = function () {
           var idx = voicePlaybackSources.indexOf(bufferSource);
           if (idx >= 0) voicePlaybackSources.splice(idx, 1);
-          if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
+          if (idx >= 0 && voicePlaybackSources.length === 0) allWasHeard();
         };
         bufferSource.start(startAt);
       }
@@ -247,6 +297,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     voiceWsConnecting = false;
     voiceWsReady = false;
     voiceWsQueue = [];
+    turnLost();
     if (sock) {
       try { sock.close(1000, "client-close"); } catch (e) { /* ignore */ }
     }
@@ -269,8 +320,10 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     }
   }
   function interruptVoiceReply() {
+    // Some of it may be on its way still.
+    voiceReplyDropped = true;
     stopVoicePlayback();
-    setActivity("", "");
+    turnHeard();
     if (voiceWs && voiceWs.readyState === 1) {
       try {
         voiceWs.send(JSON.stringify({
@@ -354,20 +407,22 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
             try { msg = JSON.parse(data); } catch (e) { return; }
             if (!msg || typeof msg !== "object") return;
             if (msg.type === "started") {
+              voiceReplyDropped = false;
               if (msg.replySampleRate > 0) voiceReplyRate = msg.replySampleRate;
-            } else if (msg.type === "lane" && msg.lane === "cpu_fast") {
-              setActivity("thinking", "Thinking");
+            } else if (msg.type === "transcript") {
+              turnHeard();
             } else if (msg.type === "interrupted") {
               stopVoicePlayback();
-              setActivity("", "");
+              turnHeard();
             } else if (msg.type === "reply-end") {
-              setActivity("", "");
-              if (voicePlaybackSources.length === 0) setVoiceSpeaking(false);
+              // The end of it with no words in between: there were none she could make out.
+              if (turnHeard() && !msg.transcript && !msg.reply) trouble(NOT_HEARD);
+              noMoreToCome();
             } else if (msg.type === "error" && msg.code === "utterance-too-long") {
               if (msg.turnId === activeVoiceTurnId) minuteIsOver();
             } else if (msg.type === "error") {
-              setActivity("", "");
-              setVoiceSpeaking(false);
+              turnHeard();
+              noMoreToCome();
               trouble(msg.error || "She could not hear you. Try again.");
             }
             return;
@@ -379,21 +434,18 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
           }
         });
         sock.addEventListener("error", function () {
-          if (voiceWs !== sock) return;
-          var hadReady = voiceWsReady;
-          closeVoiceWs();
-          if (!hadReady && onFallback) onFallback();
+          if (voiceWs === sock) voiceSocketGone();
         });
         sock.addEventListener("close", function () {
           if (voiceWs !== sock) return;
-          var hadReady = voiceWsReady;
-          voiceWs = null;
-          voiceWsConnecting = false;
-          voiceWsReady = false;
-          voiceWsQueue = [];
-          setVoiceSpeaking(false);
-          if (!hadReady && onFallback) onFallback();
+          noMoreToCome();
+          voiceSocketGone();
         });
+        // One that never opened: what was said goes another way. One that was open had it.
+        function voiceSocketGone() {
+          if (!voiceWsReady && onFallback) onFallback();
+          closeVoiceWs();
+        }
       })
       .catch(function () {
         voiceWsConnecting = false;
@@ -403,8 +455,9 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   }
   function sendVoiceBytes(bytes, contentType) {
     if (!token || !session || !bytes || !bytes.length) return;
+    if (outOfReach) { trouble("That did not reach her. " + NO_ANSWER); return; }
     setActivity("thinking", "Understanding you");
-    fetch("/voice", {
+    request("/voice", {
       method: "POST",
       headers: {
         Authorization: "Bearer " + token,
@@ -413,12 +466,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       },
       cache: "no-store",
       body: bytes
-    })
-      .then(function (response) {
-        return response.json().catch(function () { return {}; }).then(function (data) {
-          return { status: response.status, data: data || {} };
-        });
-      })
+    }, "upload")
       .then(function (result) {
         setActivity("", "");
         if (refused(result.status, result.data)) return;
@@ -456,8 +504,10 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       ? "She listens for a minute at a time. What you said so far is on its way to her."
       : "The microphone did not open. Tap it again when you want to talk.");
   }
-  // Out of sight nobody can tap the arrow any more, so nothing goes on listening there.
-  function leftWhileListening() {
+  // Out of sight nobody can tap the arrow any more, so nothing goes on listening there. Nor does
+  // she talk on to nobody: her words are in the conversation.
+  function leftWhileTalking() {
+    if (voiceSpeaking) interruptVoiceReply();
     if (!voiceRecording) return;
     cancelVoiceCapture();
     trouble("She stopped listening when you left this page, and nothing of it was used. Say it again when you like.");
@@ -540,14 +590,16 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     }
     if (active.useWs && (voiceWs || voiceWsConnecting)) {
       active.endedOnWs = true;
-      setActivity("thinking", "Understanding you");
+      awaitTurn(active.turnId);
       sendVoiceWsPayload(JSON.stringify({ type: "end", turnId: active.turnId }));
       return;
     }
-    if (active.int16Chunks && active.int16Chunks.length > 0 && !active.fallbackSent) {
-      active.fallbackSent = true;
-      sendVoiceBytes(encodePcm16Int16Wav(active.int16Chunks, active.sampleRate), "audio/wav");
-    }
+    sendRecorded(active);
+  }
+  // The way without the voice connection: all of it in one piece.
+  function sendRecorded(state) {
+    if (state.int16Chunks.length === 0) trouble(NOT_HEARD);
+    else sendVoiceBytes(encodePcm16Int16Wav(state.int16Chunks, state.sampleRate), "audio/wav");
   }
   function cancelVoiceCapture() {
     stopVoicePlayback();
@@ -566,7 +618,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       for (var i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
       sendVoiceBytes(bytes, "audio/wav");
     } catch (e) {
-      trouble("That could not be heard. Say it again.");
+      trouble(NOT_HEARD);
     }
   };
   window.astraNaviVoiceError = window.aiChanVoiceError = function (msg) {
@@ -671,17 +723,13 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
             sampleRate: targetRate,
             useWs: canStreamWs,
             endedOnWs: false,
-            fallbackSent: false,
             int16Chunks: []
           };
           webAudio = state;
           if (canStreamWs) {
             openVoiceStreamSocket(turnId, targetRate, function () {
               state.useWs = false;
-              if (state.endedOnWs && !state.fallbackSent && state.int16Chunks.length > 0) {
-                state.fallbackSent = true;
-                sendVoiceBytes(encodePcm16Int16Wav(state.int16Chunks, state.sampleRate), "audio/wav");
-              }
+              if (state.endedOnWs && turnHeard()) sendRecorded(state);
             });
           }
           ctx.audioWorklet.addModule("/audio-worklet.js")
@@ -751,14 +799,15 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
         if (ev && ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
       recorder.onstop = function () {
-        if (!state.shouldSend || chunks.length === 0) return;
+        if (!state.shouldSend) return;
+        if (chunks.length === 0) { trouble(NOT_HEARD); return; }
         var mimeType = (chunks[0] && chunks[0].type) || recorder.mimeType || "audio/webm";
         var blob = new Blob(chunks, { type: mimeType });
         if (typeof blob.arrayBuffer === "function") {
           blob.arrayBuffer().then(function (buf) {
             sendVoiceBytes(new Uint8Array(buf), mimeType);
           }).catch(function () {
-            trouble("That could not be heard. Say it again.");
+            trouble(NOT_HEARD);
           });
         }
       };
@@ -820,7 +869,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     sending = true;
     syncComposer();
     var id = messageId();
-    post("/say", { text: text, id: id }, true)
+    post("/say", { text: text, id: id }, true, "at-once")
       .then(function (result) {
         if (refused(result.status, result.data)) {
           // Signed out, unpaired, or nothing set yet: what was typed stays in its box.
@@ -935,6 +984,7 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
       forgetNote.textContent = "Messages that still wait are deleted with it.";
       return;
     }
+    clearOutbox();
     unpaired("This phone is unpaired. Your PC still lists it until you remove it there.");
   });
 
@@ -979,9 +1029,11 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
   });
 
   document.addEventListener("visibilitychange", function () {
-    if (document.hidden) leftWhileListening();
+    if (document.hidden) leftWhileTalking();
     // A phone puts a sleeping page's connection down; pick it up again when looked at.
-    if (!document.hidden && token && session && outOfReach) {
+    // Nobody noticed that it was gone when the phone slept too: long silence says so.
+    if (!document.hidden && token && session && (outOfReach ||
+      (eventsState === "live" && Date.now() - heardAt > QUIET_MS))) {
       manualReconnect();
     }
     // Back in front after the app locked: the same as the app saying so itself.
@@ -1056,6 +1108,8 @@ export const STATION_SCRIPT_VOICE_AND_OUTBOX = String.raw`  // ----- messages th
     if (navigator.serviceWorker && typeof navigator.serviceWorker.register === "function") {
       navigator.serviceWorker.register("/sw.js").catch(function () {});
     }
+    // With a service worker the page opens from its store as well when the PC is off.
+    if (navigator.serviceWorker && navigator.serviceWorker.controller && !token) tellIfAway();
   }
   if (isBrowserOffline()) {
     showOfflineShellBanner();

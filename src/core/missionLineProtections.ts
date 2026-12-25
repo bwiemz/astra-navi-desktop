@@ -1,5 +1,5 @@
-import { FILE_PATH_TOKEN_SOURCE } from "./missionConstraints.ts";
-import { findNumberedReferences, maskQuotedText, mergeSpans, type FoundReference, type LineSpan } from "./missionLineRefs.ts";
+import { FILE_PATH_TOKEN_SOURCE, onOneLine, wordsIn } from "./missionPaths.ts";
+import { findNumberedReferences, maskQuotedText, mergeSpans, tidyGoal, type FoundReference, type LineSpan } from "./missionLineRefs.ts";
 
 /**
  * Lines a goal says not to change (`src/core/missionLineProtections.ts`).
@@ -10,7 +10,7 @@ import { findNumberedReferences, maskQuotedText, mergeSpans, type FoundReference
  * and the docs folder" only the line is taken out, and the rest stays a rule of its own.
  */
 
-export interface LineProtection {
+interface LineProtection {
   readonly spans: readonly LineSpan[];
   /** The file it is about; every file the goal edits when none was named. */
   readonly file?: string;
@@ -19,7 +19,7 @@ export interface LineProtection {
   readonly only?: readonly LineSpan[];
 }
 
-export interface GoalWithoutLineProtections {
+interface GoalWithoutLineProtections {
   readonly protections: readonly LineProtection[];
   /** The goal without those lines, for reading the steps and the other rules. */
   readonly rest: string;
@@ -54,9 +54,9 @@ const PLACE_LEAD_RE = /^(?:on|in|at)\s/i;
 
 /** Words that start a new part of the sentence instead of naming one more thing. */
 const VERBS = new Set(
-  (`change changing replace replacing set update updating swap substitute modify edit rename make fix write writing create save append add insert delete deleting remove removing erase run running execute
+  wordsIn(`change changing replace replacing set update updating swap substitute modify edit rename make fix write writing create save append add insert delete deleting remove removing erase run running execute
    extract copy move leave leaving keep keeping preserve preserving read open check verify use using commit push publish deploy touch touching put turn switch do don't don\u2019t dont never not no without avoid
-   please stop only just must should email send`).split(/\s+/),
+   please stop only just must should email send`),
 );
 /** What an unfinished list may be followed by when something new starts there. */
 const NEW_PART_RE = /^(?:on|in|at|then|but|while|so|because|yet|though|line|lines)$/i;
@@ -103,20 +103,23 @@ function readList(masked: string, refs: readonly FoundReference[], from: number)
       const isPlace = PLACE_LEAD_RE.test(masked.slice(at, ref.start)) && VERBS.has(behind) && !END_RE.test(rest(end));
       if (items.length === 0 || (goesOn(end) && !isPlace)) item = { start: at, end, joinedAt, ref, ...(file?.[1] ? { file: file[1] } : {}) };
     } else {
-      const words = [...rest(at).matchAll(/[^\s,;!?()]+/g)];
+      let count = 0;
+      let before = "";
       let end = at;
       let action = false;
       let expected = at;
-      for (const [i, m] of words.entries()) {
+      for (const m of rest(at).matchAll(/[^\s,;!?()]+/g)) {
         const start = at + m.index;
-        if (i >= 10 || !/^\s*$/.test(masked.slice(expected, start)) || masked.slice(expected, start).includes("\n")) break;
+        if (count >= 10 || !/^\s*$/.test(masked.slice(expected, start)) || masked.slice(expected, start).includes("\n")) break;
         const word = m[0].replace(/(?<![.:])[.:]+$/, "");
-        const isVerb = VERBS.has(word.toLowerCase()) && !DETERMINER_RE.test(words[i - 1]?.[0] ?? "");
-        if (ITEM_STOP_RE.test(word) || (isVerb && !(i === 0 && strong))) break;
+        const isVerb = VERBS.has(word.toLowerCase()) && !DETERMINER_RE.test(before);
+        if (ITEM_STOP_RE.test(word) || (isVerb && !(count === 0 && strong))) break;
         if (isVerb) action = true;
         end = start + word.length;
         expected = start + m[0].length;
         if (word !== m[0]) break;
+        count += 1;
+        before = m[0];
       }
       if (end > at && goesOn(end)) item = { start: at, end, joinedAt, ...(action ? { action: true as const } : {}) };
     }
@@ -159,10 +162,13 @@ function withoutLines(goal: string, lead: { readonly text: string; readonly nega
   return others.some((i) => i.action) ? text : `${text}${tail}`;
 }
 
+/** A part of the goal as it is quoted back. */
+const ownWords = (part: string): string => part.replace(/^[\s,;]+/, "").trim();
+
 const lineProtections = (goal: string, lead: string, tail: string, list: ItemList): LineProtection[] =>
   list.items.flatMap((item) =>
     item.ref
-      ? [{ spans: mergeSpans(item.ref.spans), ...(item.file ? { file: item.file } : {}), words: `${lead}${goal.slice(item.start, item.end)}${tail}`.replace(/\s+/g, " ").replace(/^[\s,;]+/, "").trim() }]
+      ? [{ spans: mergeSpans(item.ref.spans), ...(item.file ? { file: item.file } : {}), words: ownWords(onOneLine(`${lead}${goal.slice(item.start, item.end)}${tail}`)) }]
       : [],
   );
 
@@ -261,7 +267,7 @@ function onlyPhrase(goal: string, masked: string, ref: FoundReference): Phrase |
       // "Change every line but line 3" wants the others changed: there, line 3 is what stays.
       const but = BUT_RE.exec(before);
       const isWhole = (/^[,;]/.test(lead[1] ?? "") || /(?:^|[.,;:!?\n])\s*$/.test(before.slice(0, start))) && END_RE.test(masked.slice(end));
-      if (isWhole) return { start, end, protections: [{ spans: mergeSpans(ref.spans), ...(file ? { file } : {}), words: goal.slice(start, end).replace(/^[\s,;]+/, "").trim() }], left: "" };
+      if (isWhole) return { start, end, protections: [{ spans: mergeSpans(ref.spans), ...(file ? { file } : {}), words: ownWords(goal.slice(start, end)) }], left: "" };
       const words = goal.slice(but?.index ?? 0, end).trim();
       return but ? { start: but.index, end, protections: [{ spans: mergeSpans(ref.spans), ...(file ? { file } : {}), words }], left: file ? ` in ${file}` : "" } : null;
     }
@@ -275,7 +281,7 @@ function onlyPhrase(goal: string, masked: string, ref: FoundReference): Phrase |
     next = to + 1;
   }
   others.push([next, NO_LAST_LINE]);
-  const words = goal.slice(start, end).replace(/^[\s,;]+/, "").trim();
+  const words = ownWords(goal.slice(start, end));
   const inFile = file ?? every?.[6];
   return {
     start,
@@ -302,7 +308,7 @@ function spellOutLines(goal: string): string {
  * line named together with folders and files is protected like them, wherever it stands in the list.
  */
 export function takeLineProtections(raw: string): GoalWithoutLineProtections {
-  const goal = spellOutLines(raw);
+  const goal = spellOutLines(tidyGoal(raw));
   const masked = maskQuotedText(goal);
   const refs = findNumberedReferences(masked);
   const phrases: Phrase[] = [];

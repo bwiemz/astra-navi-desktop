@@ -121,6 +121,9 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
     } catch (e) { /* private browsing: the pairing lasts as long as the page */ }
   }
 
+  // A Japanese or Chinese keyboard may write the digits in full width.
+  function digitsIn(field) { return field.value.normalize("NFKC").replace(/\D/g, ""); }
+
   var token = stored(TOKEN_KEY);
   var myName = stored(NAME_KEY) || "";
   // Who is signed in. Held here and nowhere else: never in storage, a cookie or the
@@ -129,6 +132,9 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   // The phone app, when this page is inside it: it can keep a key behind the phone's own
   // fingerprint or face check, and hand it back after that check.
   var app = window.AstraNaviApp || window.AiChanApp || null;
+  // Whether what waits for the PC is kept by the app. Its own screens show and take the same
+  // messages, and a page's store is another one at each address of the PC.
+  var appKeeps = !!app && typeof app.waitingMessages === "function";
   var promptedToUnlock = false; // the phone's check is put up by itself once per opening
   var waitingToUnlock = false;  // the app left the foreground while the sign-in screen was up
   var RETRY_BASE_MS = 1000;
@@ -185,6 +191,7 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
   var voiceReplyRate = 16000;
   var voicePlaybackNextAt = 0;
   var voicePlaybackSources = [];
+  var voiceReplyDropped = false; // he does not want to hear the rest of this one
 
   function piece(tag, name, text) {
     var made = document.createElement(tag);
@@ -252,8 +259,8 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
     var words = lost ? "" :
       voiceRecording ? "Listening" :
       waitingForUser() ? "Waiting for you" :
-      activity.dataset.kind ? activity.dataset.words || "" :
-      voiceSpeaking ? "Speaking" : "";
+      voiceSpeaking ? "Speaking" :
+      activity.dataset.kind ? activity.dataset.words || "" : "";
     if (activity.textContent !== words) {
       activity.textContent = words;
       if (words) tell("Astra: " + words);
@@ -262,8 +269,8 @@ export const STATION_SCRIPT_PREAMBLE = String.raw`(function () {
     mark.dataset.state = lost ? "away" :
       voiceRecording ? "listening" :
       waitingForUser() ? "here" :
-      activity.dataset.kind ? "thinking" :
-      voiceSpeaking ? "speaking" : "here";
+      voiceSpeaking ? "speaking" :
+      activity.dataset.kind ? "thinking" : "here";
     body.dataset.mood = voiceRecording ? "listening" : avatarState.mood;
     syncHer();
   }

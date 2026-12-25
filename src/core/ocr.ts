@@ -73,6 +73,13 @@ const REC_MAX_WIDTH = 640;
 const REC_MAX_WIDTH_CLOSE_UP = 2560;
 /** As many pixels as a whole screen has at `DET_MAX_SIDE`, twice over. */
 const DET_MAX_CLOSE_UP_PIXELS = 2 * DET_MAX_SIDE * 540;
+/**
+ * The detector marks the core of a line, not all of it, and its makers let every box grow by this
+ * ratio of its area to its outline (`text_det_unclip_ratio`). With less, the first letter is cut in
+ * half: "bing.com" is read as "oing.com". Only for close-ups: on a whole screen, looked at in half
+ * its size, such boxes reach into the lines above and below.
+ */
+const DET_UNCLIP_RATIO = 1.5;
 
 const SHORT_UI_WORDS = new Set([
   "ok",
@@ -232,7 +239,8 @@ export function mergeMenuBarBoxes(
 
 /**
  * Extracts merged word/line detection boxes from a PP-OCRv4 DBNet probability map
- * using 4-connected component analysis, scaled back to `(origW, origH)`.
+ * using 4-connected component analysis, scaled back to `(origW, origH)`. With `unclipRatio` the
+ * boxes grow as the model expects, by that ratio of their area to their outline.
  */
 export function extractDetBoxes(
   probMap: Float32Array,
@@ -241,6 +249,7 @@ export function extractDetBoxes(
   origW: number,
   origH: number,
   threshold = 0.3,
+  unclipRatio?: number,
 ): { left: number; top: number; right: number; bottom: number; score: number }[] {
   if (mapW <= 0 || mapH <= 0 || origW <= 0 || origH <= 0) return [];
   const total = mapW * mapH;
@@ -293,8 +302,13 @@ export function extractDetBoxes(
 
     if (area < 2) continue;
     const rawH = (maxY - minY + 1) * scaleY;
-    const padX = Math.min(8, Math.max(0, Math.round(rawH * 0.12)));
-    const padY = Math.min(6, Math.max(0, Math.round(rawH * 0.12)));
+    const rawW = (maxX - minX + 1) * scaleX;
+    const unclip =
+      unclipRatio === undefined
+        ? undefined
+        : Math.round((rawW * rawH * unclipRatio) / (2 * (rawW + rawH)));
+    const padX = unclip ?? Math.min(8, Math.max(0, Math.round(rawH * 0.12)));
+    const padY = unclip ?? Math.min(6, Math.max(0, Math.round(rawH * 0.12)));
     const left = Math.max(0, Math.floor(minX * scaleX) - padX);
     const top = Math.max(0, Math.floor(minY * scaleY) - padY);
     const right = Math.min(origW, Math.ceil((maxX + 1) * scaleX) + padX);
@@ -729,7 +743,15 @@ export class FastOcr {
     });
     const probTensor = detOut[detOutputName];
     if (!probTensor || !(probTensor.data instanceof Float32Array)) return [];
-    const detBoxes = extractDetBoxes(probTensor.data, detW, detH, origW, origH, 0.3);
+    const detBoxes = extractDetBoxes(
+      probTensor.data,
+      detW,
+      detH,
+      origW,
+      origH,
+      0.3,
+      closeUp ? DET_UNCLIP_RATIO : undefined,
+    );
     if (detBoxes.length === 0) return [];
 
     const sourceBuf =

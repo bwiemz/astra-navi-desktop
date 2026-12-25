@@ -9,6 +9,7 @@
  */
 
 import type { ProvenanceClass } from "./memory.ts";
+import { mayDisagree, negationCount } from "./polarity.ts";
 import { withoutUnseen } from "./unseen.ts";
 
 /**
@@ -1044,6 +1045,47 @@ export function sharedWordShare(
   return wordsA.size <= wordsB.size ? shareFound(wordsA, wordsB) : shareFound(wordsB, wordsA);
 }
 
+const LEAD_IN = /^\W*(?:(?:no|actually|sorry|oh|wait|hey|well|and|but|so|i\s+meant)\b\W*)*/iu;
+/** Quoted, asked, or announced as another's: not plainly his own statement. */
+const NOT_PLAINLY_HIS = /["“”„«»?:\n]/u;
+
+const HEDGE = /^(?:anymor|longer|now|current|still|real|actual)/;
+const saysOne = (text: string): boolean => /\bone\b/iu.test(text);
+
+/**
+ * True when he says the whole note in one clause of his own, though it brings no word that the
+ * old note lacks: "Actually I don't like jazz". A dropped "not" or "one" must not pass for his.
+ */
+function deniesItHimself(
+  note: string,
+  old: string,
+  message: string,
+  addressTerms: readonly string[],
+): boolean {
+  if (!mayDisagree(note, old) && saysOne(note) === saysOne(old)) return false;
+  if (NOT_PLAINLY_HIS.test(message)) return false;
+  const told = (text: string): string =>
+    [...contentWords(text, addressTerms)]
+      .filter((word) => !word.startsWith("_") && !HEDGE.test(word))
+      .sort()
+      .join(" ");
+  const opening = /^[\p{L}\p{N}]+/u.exec(note)?.[0].toLowerCase() ?? "";
+  const isAboutHim = addressTerms.some((term) => term.toLowerCase() === opening);
+  return message.split(/[,;.!]\s|\sand\s|\sbut\s/iu).some((part) => {
+    const clause = part.replace(LEAD_IN, "");
+    const opens = isAboutHim
+      ? /^(?:i|my|we|our)\b/iu
+      : new RegExp(`^${opening}(?![\\p{L}\\p{N}])`, "iu");
+    return (
+      opening !== "" &&
+      opens.test(clause) &&
+      told(clause) === told(note) &&
+      saysOne(clause) === saysOne(note) &&
+      negationCount(clause) % 2 === negationCount(note) % 2
+    );
+  });
+}
+
 export interface NoteProvenanceInput {
   noteText: string;
   /** His messages, oldest first. */
@@ -1078,6 +1120,9 @@ export function classifyNoteProvenance(
     const newWords = [...noteWords].filter((word) => !oldWords.has(word));
     const fromHim = newWords.length > 0 && newWords.every((word) => heard.has(word));
     if (fromHim) return "owner_direct";
+    if (detailsOk && deniesItHimself(noteText, oldNorm, counted.at(-1) ?? "", addressTerms)) {
+      return "owner_direct";
+    }
     const crossScriptCorrection =
       CJK_ANY.test(oldNorm) !== CJK_ANY.test(noteText) &&
       detailsOk &&

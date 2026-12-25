@@ -102,4 +102,24 @@ describe("the renderer harness keeps a page to itself", () => {
       styles.mockRestore();
     }
   });
+
+  it("finds every style sheet of the page without going through the whole page for it", async () => {
+    const settings = await openSettingsPage();
+    page = settings;
+    const { document } = settings;
+    // What happy-dom asks for, and the same in other words, which the harness leaves alone.
+    const found = [...document.querySelectorAll('style,link[rel="stylesheet"]')];
+    expect(found.length).toBeGreaterThan(0);
+    expect(found).toEqual([...document.querySelectorAll('link[rel="stylesheet"], style')]);
+
+    // It is asked for in the head when a style is worked out: a happy-dom that asks in other
+    // words would search all of the page again, and nothing but the time would show it.
+    const inHead = vi.spyOn(document.head, "querySelectorAll");
+    try {
+      expect(settings.isShown("sec-memory")).toBe(true);
+      expect(inHead).toHaveBeenCalled();
+    } finally {
+      inHead.mockRestore();
+    }
+  });
 });

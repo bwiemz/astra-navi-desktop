@@ -13,6 +13,8 @@ public extension Notification.Name {
 }
 
 private enum AstraIntentStationConfig {
+    static let droppedWords = "This phone is no longer paired with that PC, so this was neither sent nor kept."
+
     /// Loads non-secret Station pairing metadata (`astra_station_url`, `astra_station_cert_sha256`)
     /// into `StationCredentialStore.shared` before running an intent over pinned TLS, and returns
     /// that pairing: iOS may have started the app for this alone.
@@ -43,32 +45,40 @@ public struct AskAstraIntent: AppIntent {
         "Sends her a message over your own PC, or keeps it on this phone until Astra is open here and your PC answers."
     )
 
+    /// While the phone is locked neither the queue's file nor the way in to the PC can be read:
+    /// nothing could be kept or sent then.
+    public static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
+
     @Parameter(title: "Prompt")
     public var prompt: String
 
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        let outbox = OfflineOutboxQueue.shared
         let station = await AstraIntentStationConfig.paired()
-        let saved = await outbox.enqueue(prompt, for: station)
         // Sent only as the app itself would send it: to the paired Station's pinned
         // certificate, as the paired device, under the session of whoever signed in on the
         // Station's page while the app has been open. Without one it stays queued.
-        let flushed = await outbox.flush(using: station)
+        guard let (fate, flushed) = await OfflineOutboxQueue.shared.tell(prompt, for: station) else {
+            return .result(dialog: "Say what Astra should hear.")
+        }
         // What the station refused for good is dropped from the queue, and what it held
         // back for a sign-in is still queued: both are said here.
         var said: [String] = []
-        if flushed.sent > 0 { said.append("Sent to Astra.") }
-        if let notice = flushed.notice { said.append(notice) }
-        if !said.isEmpty {
-            let message = said.joined(separator: "\n")
-            return .result(dialog: "\(message)")
+        switch fate {
+        case .sent:
+            said.append("Sent to Astra.")
+        case .waits where flushed.heldBack == nil:
+            said.append("Kept on this phone. Open Astra once your PC is back: it goes out when you are signed in.")
+        case .dropped:
+            said.append(AstraIntentStationConfig.droppedWords)
+        case .waits, .refused:
+            break
         }
-        if saved != nil {
-            return .result(dialog: "Kept on this phone. Open Astra once your PC is back: it goes out when you are signed in.")
-        }
-        return .result(dialog: "Say what Astra should hear.")
+        // Held back is what waits. Nothing does once the pairing is over.
+        if let notice = fate == .dropped ? flushed.refusalSummary : flushed.notice { said.append(notice) }
+        let message = said.joined(separator: "\n")
+        return .result(dialog: "\(message)")
     }
 }
 
@@ -77,15 +87,25 @@ public struct QuickVoiceNoteIntent: AppIntent {
     public static var title: LocalizedStringResource = "Note for Astra"
     public static var description = IntentDescription("Keeps a note on this phone until she can be told.")
 
+    /// While the phone is locked neither the queue's file nor the way in to the PC can be read:
+    /// nothing could be kept or sent then.
+    public static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }
+
     @Parameter(title: "Note")
     public var note: String
 
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
+        guard !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .result(dialog: "Say what Astra should remember.")
+        }
         let station = await AstraIntentStationConfig.paired()
-        _ = await OfflineOutboxQueue.shared.enqueue("Remember note: \(note)", for: station)
-        return .result(dialog: "Kept. She hears about it when you are signed in.")
+        let told = await OfflineOutboxQueue.shared.tell("Remember note: \(note)", sending: false, for: station)
+        guard told?.fate == .waits else {
+            return .result(dialog: "\(AstraIntentStationConfig.droppedWords)")
+        }
+        return .result(dialog: "Kept on this phone. She hears about it when you are signed in.")
     }
 }
 

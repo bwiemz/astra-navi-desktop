@@ -93,8 +93,11 @@ export const FILLER = new Set(
   ),
 );
 
-/** Buttons that show something on her figure and change no setting. */
-export const NOT_A_SETTING = /^avatar-studio-(?:expr|viseme|emote|map)-/;
+/**
+ * Buttons that show something on her figure and change no setting, and the one beside her
+ * brains, which says something else for each of them: the brains are found by their names.
+ */
+export const NOT_A_SETTING = /^(?:brain-get$|avatar-studio-(?:expr|viseme|emote|map)-)/;
 
 /**
  * What scripts build into the empty places of the page, named here so that it can be found

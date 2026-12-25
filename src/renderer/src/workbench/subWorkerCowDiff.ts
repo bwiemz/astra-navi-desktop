@@ -1,6 +1,7 @@
 import type {
   BuildFixProposalView,
   CodeActRunAuditView,
+  GitProgramView,
   IsolatedWorkerWorktreeView,
   SubWorkerCowSnapshot,
   SubWorkerCowWorkbenchBridge,
@@ -126,6 +127,12 @@ function isolatedWorktreeNotes(wt: IsolatedWorkerWorktreeView): string[] {
       `A merge can't carry these files, because they can't be read, need a filter program that Astra must not run on a worker's files, or are a git repository of their own (a submodule's commits must be pushed first): ${listNames(wt.unreadableFiles)}`,
     );
   }
+  if (wt.laterPrograms && wt.laterPrograms.length > 0) {
+    const names = [...new Set(wt.laterPrograms.map(({ name }) => name))];
+    notes.push(
+      `Your project's git settings name programs that a worker may have put there: ${listNames(names)}. Astra does not start them, but your own git commands in ${wt.repoRoot} do. If you did not set them, remove each with "git config --unset-all <name>" there.`,
+    );
+  }
   if (wt.ignoredPaths && wt.ignoredPaths.length > 0) {
     const staysAfterMerge = wt.backgroundRunning || (wt.looseCommits?.length ?? 0) > 0;
     notes.push(
@@ -133,6 +140,16 @@ function isolatedWorktreeNotes(wt: IsolatedWorkerWorktreeView): string[] {
     );
   }
   return notes;
+}
+
+/** One a line, with nothing in it that can't be seen. */
+function listPrograms(programs: readonly GitProgramView[]): string {
+  const visible = (text: string): string =>
+    text.replace(
+      /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu,
+      (char) => `\\u{${(char.codePointAt(0) ?? 0).toString(16)}}`,
+    );
+  return programs.map(({ name, value }) => visible(`${name} = ${value}`)).join("\n");
 }
 
 /** The diff is cut, and that is all that is wrong: the owner may take the files as they are. */
@@ -261,11 +278,38 @@ function renderIsolatedWorktree(
   cleanupBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
   actions.append(mergeBtn, cleanupBtn);
 
+  const programs = wt.laterPrograms ?? [];
+  if (programs.length > 0) {
+    const programsBtn = el("button", undefined, "These Programs Are Mine…");
+    programsBtn.type = "button";
+    programsBtn.dataset["isolatedPrograms"] = wt.missionId;
+    programsBtn.disabled = snapshot.vaultLocked || snapshot.handsOff;
+    programsBtn.addEventListener("click", () => {
+      const question = `Did you set all of these yourself? Your project's git settings in ${wt.repoRoot} name these programs, and a worker may have put them there. If you say yes, Astra lets them run on this project's files.`;
+      const list = listPrograms(programs);
+      ask(programsBtn, "Programs", { question, list, yes: "They Are Mine", no: "Go Back" }, (button) => {
+        void run(button, () =>
+          ops.subWorkerCow.acceptProjectPrograms({
+            missionId: wt.missionId,
+            programs,
+            ownerConfirmed: true,
+          }),
+        );
+      });
+    });
+    actions.append(programsBtn);
+  }
+
   /** Asks in place of the buttons, so there is one thing to answer at a time. */
   const ask = (
     opener: HTMLButtonElement,
-    what: "Merge" | "Cleanup",
-    text: { readonly question: string; readonly yes: string; readonly no: string },
+    what: "Merge" | "Cleanup" | "Programs",
+    text: {
+      readonly question: string;
+      readonly list?: string;
+      readonly yes: string;
+      readonly no: string;
+    },
     act: (button: HTMLButtonElement) => void,
   ): void => {
     const box = el("div", "stack");
@@ -279,7 +323,9 @@ function renderIsolatedWorktree(
     noBtn.dataset[`isolated${what}Keep`] = wt.missionId;
     const answers = el("div", "btn-row");
     answers.append(yesBtn, noBtn);
-    box.append(el("div", undefined, text.question), answers);
+    box.append(el("div", undefined, text.question));
+    if (text.list !== undefined) box.append(el("pre", "code-box", text.list));
+    box.append(answers);
     yesBtn.addEventListener("click", () => act(yesBtn));
     noBtn.addEventListener("click", () => {
       box.replaceWith(actions);

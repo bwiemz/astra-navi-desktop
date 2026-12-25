@@ -63,10 +63,21 @@ function diffRows(before: readonly string[], after: readonly string[]): DiffRow[
       }
     }
   }
+  // Where nothing is added or removed, a line stands against the one that had its number.
+  const moved = a.filter((line, k) => !sameLine(line, b[k] ?? "")).length;
+  const inPlace = a.length === b.length && (!lengths || moved <= a.length - (lengths[0] ?? 0));
   let i = 0;
   let j = 0;
   while (i < a.length || j < b.length) {
-    if (lengths && i < a.length && j < b.length && sameLine(a[i] ?? "", b[j] ?? "")) {
+    if (inPlace) {
+      const from = i;
+      while (i < a.length && !sameLine(a[i] ?? "", b[i] ?? "")) i += 1;
+      for (let k = from; k < i; k += 1) rows.push({ kind: "-", text: a[k] ?? "", old: head + k + 1, now: head + from + 1 });
+      for (let k = from; k < i; k += 1) rows.push({ kind: "+", text: b[k] ?? "", old: head + i + 1, now: head + k + 1 });
+      if (i < a.length) same(head + i, head + i);
+      i += 1;
+      j = i;
+    } else if (lengths && i < a.length && j < b.length && sameLine(a[i] ?? "", b[j] ?? "")) {
       same(head + i, head + j);
       i += 1;
       j += 1;

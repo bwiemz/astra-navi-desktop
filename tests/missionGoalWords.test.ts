@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { extractMentionedFiles, extractMissionConstraints } from "../src/core/missionConstraints.ts";
+import { applySurgicalEditToText } from "../src/core/missionSurgicalEdits.ts";
 import { goalOnFile, goalResult } from "./helpers/missionGoalText.ts";
 
-const leftOut = (goal: string): unknown => decomposeNaturalLanguageGoal({ goal }).nodes.find((n) => n.scopedInputs?.["leftOut"])?.scopedInputs?.["leftOut"];
+const remarks = (goal: string): unknown => decomposeNaturalLanguageGoal({ goal }).nodes.find((n) => n.scopedInputs?.["remarks"])?.scopedInputs?.["remarks"];
 const outcome = (goal: string): string => {
   const { nodes } = decomposeNaturalLanguageGoal({ goal });
   for (const { scopedInputs } of nodes) {
@@ -34,7 +35,7 @@ describe("two changes in one sentence", () => {
   });
 
   it.each([
-    ["Replace foo with salt and pepper in c.txt", "foo\n", "salt and pepper\n"],
+    ["Replace foo with \"salt and pepper\" in c.txt", "foo\n", "salt and pepper\n"],
     ['Replace foo with "bar and qux with quux" in c.txt', "foo\n", "bar and qux with quux\n"],
     ['Replace "salt and pepper" with sugar in c.txt', "salt and pepper\n", "sugar\n"],
     ["Set title to Rock and Roll in c.ini", "title = x\n", "title = Rock and Roll\n"],
@@ -86,20 +87,73 @@ describe("the names of files", () => {
   });
 });
 
+describe("the text a change looks for", () => {
+  it.each([
+    ["http://a https://b", "http with https", "https://a https://b"],
+    ["Ann Anna Annual", "Ann with Eva", "Eva Anna Annual"],
+    ["80 180 80px", "80 with 90", "90 180 90px"],
+    ["f\u00FCr f\u00FCrs", "f\u00FCr with for", "for f\u00FCrs"],
+    ["port port_max", '"port" with "PORT"', "PORT port_max"],
+  ])("is a word of its own where there is one: %s", (before, change, after) => {
+    expect(goalOnFile(`Replace ${change} in a.txt`, "a.txt", `${before}\n`)).toBe(`${after}\n`);
+  });
+
+  it("may be the inside of longer words where it stands nowhere else, except in the new text itself", () => {
+    expect(goalOnFile("Replace foo with bar in a.txt", "a.txt", "fooBar food\n")).toBe("barBar bard\n");
+    expect(goalOnFile("Replace colour with colours in a.txt", "a.txt", "colours colourful\n")).toBe("colours coloursful\n");
+  });
+
+  it("is named on the card where it stays inside a longer word", () => {
+    const edit = { op: "replace_text", relativePath: "a.txt", find: "foo", replace: "bar" } as const;
+    expect(applySurgicalEditToText("foo\nfood\n", edit)).toMatchObject({ nextContent: "bar\nfood\n", notes: ['"foo" is also part of a longer word on line 2. That stays as it is.'] });
+    expect(applySurgicalEditToText("foo\nfoo\n", edit)).toEqual({ ok: true, nextContent: "bar\nbar\n", changed: true });
+  });
+
+  it("may be the name of a value in code: that gets the value, or the question which of the two is meant", () => {
+    const code = 'export const host = "localhost";\n';
+    expect(goalOnFile("Change host to example.com in a.ts", "a.ts", code)).toBe('export const host = "example.com";\n');
+    expect(goalOnFile("Change host to origin in a.ts", "a.ts", code)).toMatch(/^REFUSED .*new value, write: Set host.*change the name, write: Replace "host"/);
+    expect(goalOnFile('Replace "host" with "origin" in a.ts', "a.ts", code)).toBe('export const origin = "localhost";\n');
+    expect(goalOnFile("Change load to fetch in a.ts", "a.ts", "function load() {}\nload();\n")).toBe("function fetch() {}\nfetch();\n");
+  });
+});
+
 describe("words around an edit that must not stop it", () => {
   it.each(["and save it", "and save the file", "and save the changes", "and let me know when it is done", "and tell me"])("are no step of their own: %s", (words) => {
     expect(goalOnFile(`Replace foo with bar in a.txt ${words}`, "a.txt", "foo\n")).toBe("bar\n");
-    expect(leftOut(`Replace foo with bar in a.txt ${words}`)).toBeUndefined();
+    expect(remarks(`Replace foo with bar in a.txt ${words}`)).toBeUndefined();
   });
 
-  it.each(["make sure it works", "commit the change"])("are named as not done: %s", (words) => {
-    expect(goalOnFile(`Replace foo with bar in a.txt and ${words}`, "a.txt", "foo\n")).toBe("bar\n");
-    expect(leftOut(`Replace foo with bar in a.txt and ${words}`)).toEqual([words]);
-  });
-
-  it.each(["The file has 4 lines.", "It is a short file.", "And run the tests."])("leave the edit as it is, and are named on its card: %s", (words) => {
+  it.each(["The file has 4 lines.", "It is a short file.", "notes.txt has the wrong thing on it."])("leave the edit as it is, and are named on its card: %s", (words) => {
     expect(goalOnFile(`Replace foo with bar in a.txt. ${words}`, "a.txt", "foo\n")).toBe("bar\n");
-    expect(leftOut(`Replace foo with bar in a.txt. ${words}`)).toHaveLength(1);
+    expect(remarks(`Replace foo with bar in a.txt. ${words}`)).toHaveLength(1);
+  });
+
+  it.each(["and commit the change", "and book a flight", ". And run the tests.", ", first commit it", ", one of them", ", second one only", ", skip the second", ", and Tom with Tim", ". Wait, forget that.", ". Never mind.", ". The second one is fine."])("stop it, with a question, when they ask for something else: %s", (words) => {
+    expect(goalOnFile(`Replace foo with bar in a.txt${words.startsWith(",") || words.startsWith(".") ? "" : " "}${words}`, "a.txt", "foo\nfoo\n")).toMatch(/^REFUSED \S/);
+  });
+
+  it.each([", first match only", ". First one only.", ", the first one", ", just once"])("may limit it to the first match: %s", (words) => {
+    expect(goalOnFile(`Replace foo with bar in a.txt${words}`, "a.txt", "foo\nfoo\n")).toBe("bar\nfoo\n");
+  });
+
+  it.each([", all of them", ", everywhere", ", case sensitive", ". No typos please.", ". No need to test it.", ". Not a big deal.", " and make sure it works", " and make sure nothing else changes", ". Everything else stays.", " with no other changes"])("agree with what it does anyway: %s", (words) => {
+    expect(goalOnFile(`Replace foo with bar in a.txt${words}`, "a.txt", "foo\nfoo\n")).toBe("bar\nbar\n");
+    expect(remarks(`Replace foo with bar in a.txt${words}`)).toBeUndefined();
+  });
+
+  it.each([", keep the greeting", ", keeping it in one line", ". The word Tom has to stay.", ". Be careful with b.txt."])("are asked about when they limit how it is done: %s", (words) => {
+    const { negativeConstraints } = decomposeNaturalLanguageGoal({ goal: `Replace foo with bar in a.txt${words}` });
+    expect(negativeConstraints.unparsedNegativeClauses).toEqual([words.replace(/^[,.\s]+|\.$/g, "")]);
+    expect(goalOnFile(`Replace foo with bar in a.txt${words}`, "a.txt", "foo\n")).toBe("bar\n");
+  });
+
+  it.each(["Edit a.txt and replace foo with bar", "Go to a.txt, find foo and replace it with bar", "Read a.txt, find foo and change it to bar", "Search a.txt for foo and replace it with bar", "Find foo and replace with bar in a.txt", "Quick one: replace foo with bar in a.txt", "Small change: replace foo with bar in a.txt", "Replace foo with bar in the letter a.txt"])("may lead up to it: %s", (goal) => {
+    expect(goalOnFile(goal, "a.txt", "foo, food\n")).toBe("bar, food\n");
+  });
+
+  it.each(["Replace it with bar in a.txt", "Replace all with bar in a.txt", "a.txt says foo. Replace it with bar.", "Replace foo with bar in the first letter a.txt"])("must say which text and which file is meant: %s", (goal) => {
+    expect(goalOnFile(goal, "a.txt", "foo it all\n")).toMatch(/^REFUSED \S/);
   });
 
   it.each(["as well as b.txt", ", same for b.txt", ", b.txt too", "and add a line at the end saying done", ". The last line should stay."])("stop it when they may change what it is about: %s", (words) => {
@@ -206,7 +260,7 @@ describe("goals a mission has no result for", () => {
     ["Look at a.txt and replace foo with bar", "foo\n", "bar\n"],
   ])("and looking before a change is part of it: %s", (goal, before, after) => {
     expect(goalOnFile(goal, "a.txt", before)).toBe(after);
-    expect(leftOut(goal)).toBeUndefined();
+    expect(remarks(goal)).toBeUndefined();
   });
 
   it("does not take the name of a file for a command to run", () => {

@@ -765,6 +765,11 @@ export async function initializeCompanionAndReach(
       deps.showNotice(notice);
       uiBridge.onResetAsked?.(notice);
     },
+    onTalkAllowed: (watch, by) => {
+      deps.showNotice(
+        `"${tidyDeviceName(watch.name)}" may talk to me now: that was allowed on "${tidyDeviceName(by.name)}". You can end it in Settings, under Phone & devices.`,
+      );
+    },
     onProblem: (message) => {
       uiBridge.onError?.("reach", message);
       deps.emitBrainEvent({ type: "caution", message });

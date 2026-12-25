@@ -223,10 +223,12 @@ export function scriptModel(daemon: AstraDaemon): { onPrompt(prompt: Prompted): 
     sideQuestion: () => Promise.resolve(null),
     brainInfo: () =>
       Promise.resolve({ label: "Standard 9B", fileName: null, onDisk: true, loaded: true }),
+    isDownloaded: () => Promise.resolve(true),
   } satisfies Partial<Record<keyof LocalEngine, unknown>>);
   // Her quarantined reader summarises what a file says with a session of its own.
   Object.assign(engine as unknown as Record<string, unknown>, {
-    nativeLocalSession: () =>
+    inMemory: () => Promise.resolve({}),
+    apartLocalSession: () =>
       Promise.resolve({
         prompt: () =>
           Promise.resolve(
@@ -238,6 +240,7 @@ export function scriptModel(daemon: AstraDaemon): { onPrompt(prompt: Prompted): 
           ),
         setChatHistory: () => undefined,
         getChatHistory: () => [],
+        dispose: () => undefined,
       }),
   });
   return script;
@@ -904,6 +907,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
+  ["worker-copies", "which git settings a project had before a worker got its copy of it"],
   ["sync-identity", "this device's sync identity"],
   ["content-key", "the key of her keyed digests"],
   [

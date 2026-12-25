@@ -47,8 +47,14 @@ export function createLogSearch({ toggle, bar, input, result, list }: LogSearchD
       exchange.push(item);
     }
     settle();
-    result.textContent =
-      wanted === "" ? "" : found === 0 ? "Nothing found here." : `${found} found`;
+    // It looks through what is in the list, and says so while there is more to load.
+    const isAll = list.querySelector(":scope > .log-older") === null;
+    if (wanted === "") result.textContent = "";
+    else if (isAll) result.textContent = found === 0 ? "Nothing found here." : `${found} found`;
+    else {
+      const many = found === 0 ? "Nothing" : String(found);
+      result.textContent = `${many} found in what is shown. Show older messages to look further back.`;
+    }
   }
 
   const newRows = new MutationObserver(apply);

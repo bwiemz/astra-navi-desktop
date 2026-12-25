@@ -116,7 +116,6 @@ public final class MainActivity extends Activity {
     static final String EXTRA_HANDOFF_TICKET_ID = "app.astranavi.station.HANDOFF_TICKET_ID";
     static final String EXTRA_HANDOFF_NOTIFY_ID = "app.astranavi.station.HANDOFF_NOTIFY_ID";
     private static final Pattern HANDOFF_TICKET_ID = Pattern.compile("^[A-Za-z0-9_-]{8,96}$");
-    private static final String KEY_OUTBOX = "native_outbox";
     private static final String KEY_ALLOW_CAPTURE_DEBUG = "allow_capture_for_debug";
     static final Pattern DEVICE_TOKEN = Pattern.compile("^[A-Za-z0-9_-]{20,100}$");
     private static final int REQ_RECORD_AUDIO = 101;
@@ -175,7 +174,6 @@ public final class MainActivity extends Activity {
     private Runnable endChecking;
     /** The app has been off the screen since her page was last told it was in front. */
     private boolean wasAway;
-    private final Object outboxLock = new Object();
     private final VoiceCaptureController voiceCapture = new VoiceCaptureController();
     private WebView voiceTargetPage;
     private boolean pendingVoiceStart;
@@ -722,6 +720,10 @@ public final class MainActivity extends Activity {
                     covered
                             ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
                             : View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            // The other screens show what waits for the PC too: it may have been changed there.
+            if (!covered) {
+                web.evaluateJavascript("window.astraNaviWaiting && window.astraNaviWaiting()", null);
+            }
         }
         screens.listen(canGoBack());
         attachPttOverlayIfVisible();
@@ -844,28 +846,38 @@ public final class MainActivity extends Activity {
     void adopt(String at, String print, String code) {
         // What waits here was written for the PC with this certificate, wherever that PC is now. It
         // goes to no other one; written before there was any, it is for the first.
-        boolean other = belongsToAnother(print);
+        if (belongsToAnother(print)) {
+            ForPc.leave(
+                    () -> {
+                        Outbox.clear(prefs);
+                        OfflineTurnQueue.clearAll(this);
+                        CompanionStateStore.forgetPc(this);
+                        belongTo(at, print);
+                    });
+            AstraStatusWidgetProvider.refreshAll(this);
+            VoiceWidgetProvider.refreshAll(this);
+        } else {
+            belongTo(at, print);
+        }
+        pendingCode = code;
+        showStation();
+    }
+
+    private void belongTo(String at, String print) {
         // A sign-in key was made for one PC. Pointed at another, or at another certificate,
         // the app must not hold it out: the new page could ask for it.
         if (!isPairedWith(at, print)) {
             forgetUnlock();
             AlertPollerService.cancel(this);
-            synchronized (outboxLock) {
-                TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
-                TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
-                SharedPreferences.Editor forget =
-                        prefs.edit()
-                                .remove(KEY_ALERT_ENABLED)
-                                .remove(KEY_FRESH_AUTH_AT)
-                                .remove(KEY_LAST_ALERT_ID);
-                if (other) forget.remove(KEY_OUTBOX);
-                forget.apply();
-            }
+            TokenVault.clearToken(prefs, KEY_ALERT_TOKEN);
+            TokenVault.clearToken(prefs, KEY_SESSION_TOKEN);
+            prefs.edit()
+                    .remove(KEY_ALERT_ENABLED)
+                    .remove(KEY_FRESH_AUTH_AT)
+                    .remove(KEY_LAST_ALERT_ID)
+                    .apply();
         }
-        if (other) OfflineTurnQueue.clearAll(this);
         prefs.edit().putString(KEY_ADDRESS, at).putString(KEY_FINGERPRINT, print).apply();
-        pendingCode = code;
-        showStation();
     }
 
     // ---------------------------------------------------------------- her page
@@ -1113,6 +1125,8 @@ public final class MainActivity extends Activity {
     private final class Bridge {
         private final WebView page;
         private final String origin;
+        /** What the page keeps or reads here is that PC's, and this phone may leave it any time. */
+        private final ForPc pc = ForPc.now();
 
         Bridge(WebView page, String origin) {
             this.page = page;
@@ -1177,15 +1191,32 @@ public final class MainActivity extends Activity {
             });
         }
 
-        /** Hands queued offline drafts to the web page once back in LAN/VPN range and clears the native box. */
+        /** The messages that wait for the PC, see {@link Outbox#json}. */
+        @JavascriptInterface
+        public String waitingMessages() {
+            String[] all = {"[]"};
+            pc.whileStill(() -> all[0] = Outbox.json(prefs));
+            return all[0];
+        }
+
+        @JavascriptInterface
+        public void keepMessage(String id, String text) {
+            if (id == null || text == null) return;
+            pc.whileStill(() -> Outbox.keep(prefs, new Outbox.Message(id, text)));
+        }
+
+        /** The PC has it, or the person took it back. */
+        @JavascriptInterface
+        public void dropMessage(String id) {
+            pc.whileStill(() -> Outbox.drop(prefs, id));
+        }
+
+        /** Asked by pages up to beta 7 only: they keep what waits themselves. */
         @JavascriptInterface
         public String takeNativeOutbox() {
-            synchronized (outboxLock) {
-                if (prefs.getString(KEY_FINGERPRINT, null) == null) return "[]";
-                String raw = prefs.getString(KEY_OUTBOX, null);
-                prefs.edit().remove(KEY_OUTBOX).apply();
-                return raw != null && raw.startsWith("[") ? raw : "[]";
-            }
+            String[] words = {"[]"};
+            pc.whileStill(() -> words[0] = Outbox.takeWords(prefs));
+            return words[0];
         }
 
         @JavascriptInterface
@@ -1265,6 +1296,7 @@ public final class MainActivity extends Activity {
             });
         }
 
+        /** Not the names of his home Wi-Fi and Bluetooth: they are his network's, and stay here. */
         @JavascriptInterface
         public String getCompanionSensesConfig() {
             if (prefs.getString(KEY_FINGERPRINT, null) == null) return "{}";
@@ -1274,9 +1306,6 @@ public final class MainActivity extends Activity {
                         .put("notificationListenerBound", AstraNotificationListenerService.isListenerConnected())
                         .put("notificationAllowlist", prefs.getString(CompanionStateStore.KEY_NOTIF_ALLOWLIST, ""))
                         .put("presenceEnabled", CompanionStateStore.isPresenceEnabled(MainActivity.this))
-                        .put("homeWifiSsid", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_SSID, ""))
-                        .put("homeWifiBssidHash", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BSSID_HASH, ""))
-                        .put("homeBluetoothName", prefs.getString(CompanionStateStore.KEY_PRESENCE_HOME_BT, ""))
                         .put("lastPresenceState", prefs.getString(CompanionStateStore.KEY_PRESENCE_STATE, "unknown"))
                         .put("offlineModelReady", OnDeviceLlmEngine.findModelFile(MainActivity.this) != null)
                         .put("offlineModelSummary", OnDeviceLlmEngine.modelStatusSummary(MainActivity.this))
@@ -1301,18 +1330,6 @@ public final class MainActivity extends Activity {
             root.post(() -> {
                 if (!herPage(page, origin)) return;
                 launchNotificationAccessSettings();
-            });
-        }
-
-        @JavascriptInterface
-        public void setPresenceConfig(
-                final boolean enabled,
-                final String homeSsid,
-                final String homeBssidHash,
-                final String homeBtName) {
-            root.post(() -> {
-                if (!herPage(page, origin)) return;
-                applyPresenceConfigNow(enabled, homeSsid, homeBssidHash, homeBtName);
             });
         }
 
@@ -1695,10 +1712,8 @@ public final class MainActivity extends Activity {
         then.is(may ? PresenceMonitorService.currentWifiName(this) : null);
     }
 
-    void applyPresenceConfigNow(
-            boolean enabled, String homeSsid, String homeBssidHash, String homeBtName) {
-        CompanionStateStore.setPresenceConfig(
-                this, enabled, homeSsid, homeBssidHash, homeBtName, -1L);
+    void applyPresenceConfigNow(boolean enabled, String homeSsid, String homeBtName) {
+        CompanionStateStore.setPresenceConfig(this, enabled, homeSsid, homeBtName, -1L);
         if (!enabled) {
             PresenceMonitorService.cancel(this);
             return;
@@ -2664,10 +2679,11 @@ public final class MainActivity extends Activity {
         forgetUnlock();
         AlertPollerService.cancel(this);
         PresenceMonitorService.cancel(this);
-        synchronized (outboxLock) {
-            prefs.edit().clear().apply();
-        }
-        OfflineTurnQueue.clearAll(this);
+        ForPc.leave(
+                () -> {
+                    prefs.edit().clear().apply();
+                    OfflineTurnQueue.clearAll(this);
+                });
         WebStorage.getInstance().deleteAllData();
         AstraStatusWidgetProvider.refreshAll(this);
         VoiceWidgetProvider.refreshAll(this);
@@ -2681,9 +2697,10 @@ public final class MainActivity extends Activity {
         setupScreen().connecting(null);
     }
 
+    /** The set-up page. One that is open stays where it is, with whatever is open on top of it. */
     SetupScreen setupScreen() {
-        ScreenStack.Screen top = screens.top();
-        if (top instanceof SetupScreen) return (SetupScreen) top;
+        SetupScreen open = screens.find(SetupScreen.class);
+        if (open != null) return open;
         SetupScreen setup = new SetupScreen(this);
         screens.reset(setup);
         return setup;
@@ -2841,15 +2858,14 @@ public final class MainActivity extends Activity {
     }
 
     void enqueueNativeOutbox(String text) {
-        StationUiKit.enqueueNativeOutbox(prefs, KEY_OUTBOX, outboxLock, text);
+        Outbox.keep(prefs, Outbox.Message.of(text));
     }
 
+    /** The words that wait for the PC, oldest first. */
     List<String> nativeOutbox() {
-        return StationUiKit.nativeOutbox(prefs, KEY_OUTBOX, outboxLock);
-    }
-
-    void removeFromNativeOutbox(int index, String text) {
-        StationUiKit.removeFromNativeOutbox(prefs, KEY_OUTBOX, outboxLock, index, text);
+        List<String> words = new ArrayList<>();
+        for (Outbox.Message message : Outbox.all(prefs)) words.add(message.text);
+        return words;
     }
 
     private static String fingerprintOf(android.net.http.SslCertificate certificate) {

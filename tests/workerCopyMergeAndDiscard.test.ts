@@ -13,6 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { IsolatedWorkspaceManager } from "../src/core/isolatedWorkspace.ts";
@@ -275,6 +276,53 @@ describe("what a merge of a worker's copy brings in", () => {
     expect(git(repo, "ls-files")).toContain("worker.txt");
   }, testLimit(30_000));
 
+  it.each([
+    ["a project", (): void => undefined],
+    [
+      "a project with a submodule",
+      (repo: string): void => {
+        const commit = git(repo, "rev-parse", "HEAD");
+        git(repo, "update-index", "--add", "--cacheinfo", `160000,${commit},lib`);
+        git(repo, "commit", "-qm", "a submodule");
+      },
+    ],
+  ])("sees an edit of the same length right after the copy was made: %s", async (_what, prepare) => {
+    const { repo, manager } = await makeRig();
+    prepare(repo);
+    const mgr = manager();
+    // Within a second, which is as exactly as git notes when a file was written.
+    for (const missionId of ["one", "two", "three"]) {
+      const wt = await mgr.createWorktree({ missionId, repoPath: repo });
+      writeFileSync(join(wt.worktreePath, "app.txt"), "hello v2\n");
+    }
+    for (const missionId of ["one", "two", "three"]) {
+      expect((await mgr.inspectWorktreeDiff(missionId)).unifiedDiff).toContain("+hello v2");
+      expect((await mgr.inspectWorktreeDiff(missionId)).unifiedDiff).toContain("+hello v2");
+    }
+  }, testLimit(40_000));
+
+  it("merges one worker after the other into a clone without its older history", async () => {
+    const { repo, manager } = await makeRig();
+    writeFileSync(join(repo, "app.txt"), "hello v1.1\n");
+    commitAll(repo, "second");
+    const clone = join(repo, "..", "clone");
+    git(repo, "clone", "-q", "--depth", "1", pathToFileURL(repo).href, clone);
+    git(clone, "config", "user.name", "Owner");
+    git(clone, "config", "user.email", "owner@local");
+    expect(git(clone, "rev-list", "--count", "HEAD")).toBe("1");
+    const mgr = manager();
+    const first = await mgr.createWorktree({ missionId: "one", repoPath: clone });
+    const second = await mgr.createWorktree({ missionId: "two", repoPath: clone });
+    writeFileSync(join(first.worktreePath, "one.txt"), "one\n");
+    writeFileSync(join(second.worktreePath, "two.txt"), "two\n");
+    expect(await approveAndMerge(mgr, "one")).toMatchObject({ merged: true });
+    expect((await mgr.inspectWorktreeDiff("two")).changedFiles).toEqual(["two.txt"]);
+    expect(await approveAndMerge(mgr, "two")).toMatchObject({ merged: true });
+    expect(readFileSync(join(clone, "one.txt"), "utf8")).toBe("one\n");
+    expect(readFileSync(join(clone, "two.txt"), "utf8")).toBe("two\n");
+    expect(git(clone, "status", "--porcelain")).toBe("");
+  }, testLimit(40_000));
+
   it("names the files of a conflict and leaves both sides as they were", async () => {
     const { repo, manager } = await makeRig();
     const mgr = manager();
@@ -518,6 +566,31 @@ describe("what a merge of a worker's copy brings in", () => {
 
     git(repo, "commit", "-q", "--allow-empty", "-m", "settled");
     expect((await approveAndMerge(mgr, "mid")).merged).toBe(true);
+  }, testLimit(30_000));
+
+  it("names the owner's uncommitted files, up to three of them", async () => {
+    const { repo, manager } = await makeRig();
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "named", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "new.txt"), "new\n");
+    writeFileSync(join(repo, "app.txt"), "own\n");
+    const one = await approveAndMerge(mgr, "named");
+    expect(one).toMatchObject({ merged: false, blockedBy: "dirty_base_repo" });
+    expect(one.reason).toContain("uncommitted changes of your own: app.txt. Commit or stash them");
+
+    mkdirSync(join(repo, "notes"));
+    for (const name of ["a b.txt", "ü.txt", "c.txt", "d.txt"]) {
+      writeFileSync(join(repo, "notes", name), "mine\n");
+    }
+    const many = await approveAndMerge(mgr, "named");
+    expect(many.reason).toContain(": app.txt, notes/a b.txt, notes/c.txt and 2 more. Commit or stash");
+    expect(existsSync(join(repo, "new.txt"))).toBe(false);
+
+    git(repo, "stash", "-q", "-u");
+    writeFileSync(join(repo, "größe.txt"), "mine\n");
+    expect((await approveAndMerge(mgr, "named")).reason).toContain(": größe.txt. Commit or stash");
+    rmSync(join(repo, "größe.txt"));
+    expect((await approveAndMerge(mgr, "named")).merged).toBe(true);
   }, testLimit(30_000));
 
   it("merges a submodule's new commit, but not one that only the copy has", async () => {
@@ -773,8 +846,8 @@ describe("a copy that changes under a merge or a listing", () => {
       digest = now.diffDigest;
     }
 
-    // Kept beside the copy for this, and gone with it.
-    expect(readdirSync(join(wt.worktreePath, ".."))).toHaveLength(2);
+    // Two are kept beside the copy, the index of the last look and the one it was made with.
+    expect(readdirSync(join(wt.worktreePath, ".."))).toHaveLength(3);
     await mgr.cleanupWorktree("again");
     expect(readdirSync(join(wt.worktreePath, ".."))).toEqual([]);
   }, testLimit(30_000));
@@ -1263,7 +1336,7 @@ describe("a worker's copy and the worker", () => {
       const rig = await makeMissions();
       const { missions, panel, repo } = rig;
       const until = (file: string): string =>
-        `(for i in $(seq 300); do [ -e ${file} ] && break; sleep 0.1; done; echo late > late.txt)`;
+        `(for i in $(seq 900); do [ -e ${file} ] && break; sleep 0.1; done; echo late > late.txt)`;
       const copy = await rig.start("server", `echo now > now.txt; ${until("go")} >/dev/null 2>&1 & touch up`);
       expect((await missions.waitForMission("server"))?.state).toBe("succeeded");
       // One whose leftover works elsewhere, and one that leaves nothing behind.

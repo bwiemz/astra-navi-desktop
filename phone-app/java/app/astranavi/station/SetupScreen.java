@@ -186,8 +186,8 @@ final class SetupScreen implements ScreenStack.Screen {
             address.wrong(activity.getString(R.string.setup_bad_address));
             return;
         }
-        if (connecting != null) return;
-        activity.connectUnpinned(at);
+        // The last one asked for counts: whoever corrects an address need not wait for the wrong one.
+        if (!at.equals(connecting)) activity.connectUnpinned(at);
     }
 
     /** An address has been asked and has not answered yet; null when none is. */
@@ -195,13 +195,18 @@ final class SetupScreen implements ScreenStack.Screen {
         if (at == null ? connecting == null && problem == null : at.equals(connecting)) return;
         connecting = at;
         problem = null;
-        activity.screens.redraw();
+        redraw();
     }
 
     void nothingAt(String at) {
         connecting = null;
         problem = activity.getString(R.string.setup_nothing_there, at);
-        activity.screens.redraw();
+        redraw();
+    }
+
+    /** Under another page this one is drawn when the person comes back to it. */
+    private void redraw() {
+        if (activity.screens.top() == this) activity.screens.redraw();
     }
 
     private void drawFound() {

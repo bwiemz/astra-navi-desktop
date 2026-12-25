@@ -50,8 +50,19 @@ export function wireSearch(goTo: (entry: SearchEntry) => void): void {
   const results = element("search-results");
   const list = element("search-results-list");
   const more = element<HTMLButtonElement>("search-results-more");
-  let index: readonly SearchEntry[] | null = null;
+  let index: readonly SearchEntry[] = [];
+  /** How many parts of the pages were there when the index was made; opening a page adds some. */
+  let madeFrom = -1;
   let all = false;
+
+  const upToDate = (): readonly SearchEntry[] => {
+    const parts = document.querySelectorAll('[data-panel-mounted="true"]').length;
+    if (parts !== madeFrom) {
+      index = buildSearchIndex();
+      madeFrom = parts;
+    }
+    return index;
+  };
 
   const close = (): void => {
     input.value = "";
@@ -85,13 +96,11 @@ export function wireSearch(goTo: (entry: SearchEntry) => void): void {
       delete document.body.dataset["searching"];
       count.textContent = "";
       list.replaceChildren();
-      index = null;
       all = false;
       return;
     }
     document.body.dataset["searching"] = "true";
-    index ??= buildSearchIndex();
-    const found = searchSettings(index, query);
+    const found = searchSettings(upToDate(), query);
     count.textContent =
       found.length === 0
         ? "No matching settings found."
@@ -104,6 +113,8 @@ export function wireSearch(goTo: (entry: SearchEntry) => void): void {
 
   const buttons = (): HTMLButtonElement[] => [...list.querySelectorAll<HTMLButtonElement>("button")];
 
+  // Made ready while he moves to the keys, so that the first letter does not wait for it.
+  input.addEventListener("focus", () => void window.setTimeout(upToDate, 0));
   input.addEventListener("input", () => {
     all = false;
     draw();

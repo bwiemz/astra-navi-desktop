@@ -117,10 +117,14 @@ describe("a text that mentions a bank's site", () => {
 
   it("does not take a file for a site", () => {
     for (const file of ["bank.ts", "Bank.cs", "bank.spec.py", "bank.tf", "bank.hs", "bank.cshtml"]) {
-      for (const text of [`the test in ${file} fails`, file]) {
+      for (const text of [`the test in ${file} fails`, `I fixed ${file}.`, `Is it ${file}?`, file]) {
         expect(policy.findTextExcludedUrl(text), text).toBeNull();
         expect(policy.isMemoryExcluded({ text }), text).toBe(false);
       }
+    }
+    // Behind an @ it is a site, at the end of a sentence too.
+    for (const text of ["I wrote jan@bank.md", "I wrote jan@bank.md.", "Is it jan@bank.rs?"]) {
+      expect(policy.isMemoryExcluded({ text }), text).toBe(true);
     }
     // The same endings are real ones as well: with a scheme or a path it is a site.
     for (const site of ["https://bank.md", "bank.rs/login", "https://www.bank.py/a"]) {

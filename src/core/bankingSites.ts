@@ -24,7 +24,11 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
   paymentsBrokersAndCrypto: `
     klarna.com cash.app binance.com wealthsimple.com mercadopago.com mercadopago.com.br
     mercadopago.com.ar mercadopago.com.mx picpay.com degiro.nl degiro.com scalable.capital
-    flatex.de nequi.com.co transferwise.com ibkr.com fidelity.co.uk`,
+    flatex.de nequi.com.co transferwise.com ibkr.com fidelity.co.uk alipay.com skrill.com
+    neteller.com payoneer.com trading212.com etoro.com saxobank.com hl.co.uk ajbell.co.uk
+    freetrade.io webull.com wealthfront.com betterment.com crypto.com bitstamp.net gemini.com
+    bitvavo.com bybit.com kucoin.com holvi.com naranjax.com uala.com.ar
+    questrade.com troweprice.com`,
   unitedStates: `
     jpmorgan.com truist.com regions.com key.com 53.com huntington.com mtb.com citizensbank.com
     citizensbankonline.com bmo.com bmoharris.com firstcitizens.com svb.com santanderbank.com
@@ -33,11 +37,13 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     frostbank.com zionsbank.com comerica.com firsthorizon.com eastwestbank.com flagstar.com
     popular.com keybank.com barclaycardus.com barclaysus.com citicards.com accountonline.com
     wellsfargoadvisors.com merrilledge.com mymerrill.com morganstanley.com tdameritrade.com bbt.com
-    suntrust.com bofa.com bofaml.com citibankonline.com citidirect.com hsbcinnovationbanking.com`,
+    suntrust.com bofa.com bofaml.com citibankonline.com citidirect.com hsbcinnovationbanking.com
+    fs.ml.com golden1.com secu.org websterbank.com associatedbank.com arvest.com oldnational.com
+    umb.com bokfinancial.com bankofoklahoma.com hsbc.bm mysynchrony.com`,
   canada: `
     rbc.com rbcroyalbank.com royalbank.com td.com tdcanadatrust.com scotiabank.com scotiaonline.com
     cibc.com bnc.ca nbc.ca desjardins.com tangerine.ca simplii.com eqbank.ca hsbc.ca atb.com
-    laurentianbank.ca vancity.com meridiancu.ca pcfinancial.ca capitalone.ca`,
+    laurentianbank.ca vancity.com meridiancu.ca pcfinancial.ca capitalone.ca tdbank.ca`,
   latinAmerica: `
     itau.com.br itau.cl itau.com.uy bradesco.com.br banco.bradesco nubank.com.br nubank.com
     nu.com.mx nu.com.co bb.com.br caixa.gov.br santander.com.br santander.com.mx santander.cl
@@ -54,7 +60,8 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     bancosecurity.cl transaccionesbancolombia.com bancodebogota.co avvillas.com.co
     bancopopular.com.co bancocajasocial.com bn.com.pe bancogalicia.com.ar santanderrio.com.ar
     bancociudad.com.ar bancopatagonia.com.ar supervielle.com.ar hsbc.com.ar bncr.fi.cr bancobcr.com
-    santandernet.com.br`,
+    santandernet.com.br pagbank.com.br pagseguro.uol.com.br neon.com.br banesco.com
+    mercantilbanco.com brubank.com`,
   unitedKingdomAndIreland: `
     barclays barclaycard.co.uk hsbc.co.uk lloydsbank.com lloydsbank.co.uk halifax.co.uk
     halifax-online.co.uk bankofscotland.co.uk natwest.com rbs.co.uk rbs.com ulsterbank.co.uk
@@ -65,7 +72,8 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     leedsbuildingsociety.co.uk nsandi.com aib.ie aibgb.co.uk bankofireland.com permanenttsb.ie
     barclays.net hsbcnet.com hsbcprivatebank.com rbsdigital.com ulsterbankanytimebanking.co.uk
     ulsterbankanytimebanking.ie triodos.co.uk cahoot.com smile.co.uk cbonline.co.uk ybonline.co.uk
-    365online.com open24.ie ptsb.ie danskebank.ie capitalone.co.uk`,
+    365online.com open24.ie ptsb.ie danskebank.ie capitalone.co.uk
+    tide.co mettle.co.uk paragonbank.co.uk`,
   germanyAustriaSwitzerland: `
     sparkasse.de berliner-sparkasse.de haspa.de sskm.de ksk-koeln.de sparkasse-koelnbonn.de
     frankfurter-sparkasse.de naspa.de sparkasse-hannover.de sparkasse-nuernberg.de ospa.de dkb.de
@@ -79,7 +87,9 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     bawag.at bawagpsk.com easybank.at volksbank.at oberbank.at bks.at btv.at hypo.at ubs.com
     credit-suisse.com postfinance.ch raiffeisen.ch zkb.ch bcv.ch bcge.ch bekb.ch lukb.ch sgkb.ch
     blkb.ch valiant.ch migrosbank.ch cler.ch swissquote.ch swissquote.com neon-free.ch yuh.com
-    llb.li lgt.com hsbc.de rabobank.de banknorwegian.de barclays.de barclaycard.de 1822direkt.de kskbb.de kskwn.de ksklb.de
+    llb.li lgt.com hsbc.de rabobank.de banknorwegian.de barclays.de barclaycard.de
+    1822direkt.de kskbb.de kskwn.de ksklb.de openbank.de santanderconsumer.de volkswagenbank.de
+    kontist.com easybank.de hypo-noe.at
     kskgp.de nospa.de mbs.de lzo.com hvb.de gls-online-filiale.de vivid.money akb.ch tkb.ch gkb.ch
     szkb.ch zugerkb.ch nkb.ch okb.ch ukb.ch glkb.ch shkb.ch bkb.ch bcf.ch bcvs.ch bancastato.ch`,
   netherlandsBelgiumLuxembourg: `
@@ -88,14 +98,14 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     knab.nl vanlanschotkempen.com nibc.nl kbc.be kbc.com kbcbrussels.be cbc.be belfius.be
     belfius.com bnpparibasfortis.be bnpparibasfortis.com argenta.be crelan.be beobank.be
     keytradebank.be hellobank.be bil.com bcee.lu spuerkeess.lu bgl.lu openbank.nl icscards.nl
-    deutschebank.be nagelmackers.be medirect.be vdk.be axabank.be`,
+    deutschebank.be nagelmackers.be medirect.be vdk.be axabank.be sns.nl brandnewday.nl fintro.be`,
   france: `
     bnpparibas bnpparibas.com bnpparibas.fr bnpparibas.net credit-agricole.fr credit-agricole.com
     ca-cib.com societegenerale.fr societegenerale.com sg.fr creditmutuel.fr creditmutuel.com cic.fr
     caisse-epargne.fr banquepopulaire.fr bpce.fr labanquepostale.fr lcl.fr boursorama.com
     boursobank.com hellobank.fr fortuneo.fr monabanq.com ing.fr hsbc.fr ccf.fr axabanque.fr
     bforbank.com nickel.eu qonto.com shine.fr credit-cooperatif.coop natixis.com banque-france.fr
-    credit-du-nord.fr cmb.fr cmso.com bred.fr orangebank.fr`,
+    credit-du-nord.fr cmb.fr cmso.com bred.fr orangebank.fr palatine.fr`,
   spainAndPortugal: `
     santander.com bancosantander.es openbank.es openbank.com bbva.com bbva.es caixabank.es
     caixabank.com lacaixa.es imagin.com bancsabadell.com bancosabadell.com bankinter.com
@@ -109,9 +119,10 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     bnl.it fineco.it finecobank.com mediobanca.com mediobancapremier.com bancasella.it sella.it
     credem.it popso.it bancamediolanum.it creditoemiliano.it ing.it isybank.com hype.it
     illimity.com illimitybank.com credit-agricole.it cassacentrale.it volksbank.it widiba.it
-    postepay.it securelogin.poste.it bancopostaonline.poste.it piraeusbank.gr eurobank.gr nbg.gr alpha.gr attica-bank.gr
+    postepay.it securelogin.poste.it bancopostaonline.poste.it postepay.poste.it
+    bancopostaimpresaonline.poste.it piraeusbank.gr eurobank.gr nbg.gr alpha.gr attica-bank.gr
     bov.com hsbc.com.mt bankofcyprus.com bankofcyprus.com.cy hellenicbank.com ingdirect.it bbva.it
-    bpergroup.net relaxbanking.it chebanca.it bancopostaonline.poste.it winbank.gr`,
+    bpergroup.net relaxbanking.it chebanca.it winbank.gr`,
   nordicsAndBaltics: `
     nordea.com nordea.fi nordea.se nordea.no nordea.dk danskebank.dk danskebank.com danskebank.fi
     danskebank.se danskebank.no danskebank.co.uk dnb.no sbanken.no sparebank1.no nordnet.no
@@ -123,7 +134,8 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     bankid.no bankid.com landsbankinn.is islandsbanki.is arionbanki.is lhv.ee luminor.ee luminor.lt
     luminor.lv citadele.lv citadele.lt sb.lt cooppank.ee danskebank.lt danskebank.lv seb.dk seb.fi
     seb.no seb.de handelsbanken.dk handelsbanken.fi banknorwegian.no banknorwegian.se
-    banknorwegian.dk banknorwegian.fi vestjyskbank.dk resursbank.se artea.lt`,
+    banknorwegian.dk banknorwegian.fi vestjyskbank.dk resursbank.se artea.lt sparnord.dk
+    nordjyskebank.dk`,
   centralAndEasternEurope: `
     mbank.pl pkobp.pl ipko.pl inteligo.pl pekao.com.pl pekao24.pl santander.pl ing.pl millennium.pl
     millenniumbank.pl bnpparibas.pl aliorbank.pl credit-agricole.pl nestbank.pl velobank.pl
@@ -139,7 +151,7 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     citibankonline.pl unicreditbanking.net unicreditbank.sk unicreditbank.si unicreditbank.ba
     unicreditbank.rs creditas.cz primabanka.sk granitbank.hu homebank.ro 24banking.ro
     raiffeisenonline.ro intesasanpaolobank.ro dskdirect.bg pochtabank.ru mkb.ru sensebank.ua
-    pumb.ua ukrsibbank.com otpbank.com.ua`,
+    pumb.ua ukrsibbank.com otpbank.com.ua citihandlowy.pl`,
   turkeyMiddleEastAndAfrica: `
     ziraatbank.com.tr isbank.com.tr garantibbva.com.tr garantibbva.com garanti.com.tr akbank.com
     yapikredi.com.tr halkbank.com.tr vakifbank.com.tr qnb.com.tr qnbfinansbank.com denizbank.com
@@ -156,7 +168,7 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     fibabanka.com.tr sekerbank.com.tr albaraka.com.tr turkiyefinans.com.tr odeabank.com.tr
     telebank.co.il almubasher.com.sa alahlionline.com sabb.com alfransi.com.sa anb.com.sa
     riyadonline.com alahlynet.com.eg hsbc.com.eg hsbc.com.qa hsbc.com.bh nedsecure.co.za
-    africanbank.co.za wemabank.com fcmb.com`,
+    africanbank.co.za wemabank.com fcmb.com hsbc.co.mu`,
   japan: `
     mufg.jp smbc.co.jp smbc-card.com smbcnikko.co.jp mizuhobank.co.jp mizuho-fg.co.jp mizuho-sc.com
     resonabank.co.jp resona-gr.co.jp resona-tb.co.jp saitamaresona.co.jp rakuten-bank.co.jp
@@ -168,7 +180,7 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     77bank.co.jp ashikagabank.co.jp gunmabank.co.jp hirogin.co.jp iyobank.co.jp juroku.co.jp
     nishigin.co.jp ncbank.co.jp kagin.co.jp higobank.co.jp chugin.co.jp hyakugo.co.jp
     nantobank.co.jp ikedasenshu-bank.co.jp rokinbank.or.jp rokin.or.jp jabank.org shinkin.co.jp
-    japannetbank.co.jp`,
+    japannetbank.co.jp hsbc.co.jp`,
   chinaHongKongTaiwanMacau: `
     icbc.com.cn icbc-ltd.com icbcasia.com ccb.com ccb.cn boc.cn bankofchina.com bochk.com
     abchina.com abchina.com.cn 95599.cn bankcomm.com bankcomm.cn psbc.com cmbchina.com
@@ -180,7 +192,8 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     tcb-bank.com.tw firstbank.com.tw hncb.com.tw megabank.com.tw sinopac.com taishinbank.com.tw
     ipost.post.gov.tw richart.tw bnu.com.mo ccb.com.cn 95559.com.cn ecitic.com
     hkbea-cyberbanking.com dahsing.com ncb.com.hk shacombank.com.hk standardchartered.com
-    standardchartered.com.hk hsbc.com.tw yuantabank.com.tw ubot.com.tw scsb.com.tw`,
+    standardchartered.com.hk hsbc.com.tw yuantabank.com.tw ubot.com.tw scsb.com.tw
+    hsbc.com.mo pingan.com pingan.com.cn`,
   korea: `
     kbstar.com kbcard.com kbfg.com shinhan.com shinhancard.com wooribank.com wooricard.com hanabank.com
     kebhana.com nhbank.com nonghyup.com ibk.co.kr kakaobank.com kbanknow.com tossbank.com toss.im
@@ -198,7 +211,7 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     thecitybank.com sonalibank.com.bd combank.lk combank.net boc.lk sampath.lk hnb.lk hnb.net
     nabilbank.com bobibanking.com idbibank.co.in iobnet.co.in indianbank.net.in centralbank.net.in
     ucobank.com ucoebanking.com mahaconnect.in fednetbank.com southindianbank.com kvb.co.in hsbc.lk
-    hsbc.com.bd`,
+    hsbc.com.bd sbicard.com`,
   southeastAsia: `
     dbs.com dbs.com.sg posb.com.sg ocbc.com ocbc.com.sg uob.com.sg uobgroup.com trustbank.sg
     gxs.com.sg hsbc.com.sg citibank.com.sg maybank.com maybank2u.com.my maybank2u.com.sg cimb.com
@@ -224,7 +237,8 @@ const BANKING_SITES_BY_REGION: Readonly<Record<string, string>> = {
     macquarie.com macquarie.com.au bendigobank.com.au suncorpbank.com.au boq.com.au ubank.com.au
     up.com.au mebank.com.au amp.com.au hsbc.com.au greatsouthernbank.com.au bankaust.com.au
     beyondbank.com.au peopleschoice.com.au asb.co.nz bnz.co.nz kiwibank.co.nz tsb.co.nz
-    co-operativebank.co.nz heartland.co.nz asbbank.co.nz newcastlepermanent.com.au imb.com.au`,
+    co-operativebank.co.nz heartland.co.nz asbbank.co.nz newcastlepermanent.com.au imb.com.au
+    citibank.com.au rabobank.com.au rabobank.co.nz virginmoney.com.au hsbc.co.nz`,
 };
 
 const MAX_LABELS = 5;
@@ -237,10 +251,10 @@ export const BANK_PAGE_DOMAINS: ReadonlySet<string> = new Set([
 
 /**
  * Names that say what they are. The local savings and cooperative banks of the German-speaking
- * countries (`sparkasse-bochum.de`, `vrbank-*.de`, `ksk-*.de`) are too many to list.
+ * countries (`sparkasse-bochum.de`, `vrbank-*.de`, `ksk-*.de`, `psd-*.de`) are too many to list.
  */
 const BANK_LABEL_RE =
-  /(?:^|[.-])(?:e-?|net|online|internet)?(?:bank|banking)(?:[.-]|$)|(?:^|[.-])(?:creditunion|(?:kreis|stadt)?sparkasse|sparda|volksbank|vrbank|raiffeisenbank)(?:[.-]|$)|(?:^|\.)(?:ksk|spk)-[a-z-]+\.de$/i;
+  /(?:^|[.-])(?:e-?|net|online|internet)?(?:bank|banking)(?:[.-]|$)|(?:^|[.-])(?:creditunion|(?:kreis|stadt)?sparkasse|sparda|volksbank|vrbank|raiffeisenbank)(?:[.-]|$)|(?:^|\.)(?:ksk|spk|psd)-[a-z-]+\.de$/i;
 
 /** Banks that hold no money (`food-bank.org`, `question-bank.example`), and days off for all. */
 const NOT_MONEY_BANK_RE =

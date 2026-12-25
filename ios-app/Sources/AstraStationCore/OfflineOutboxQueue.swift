@@ -22,6 +22,7 @@ public actor OfflineOutboxQueue {
     }
 
     public struct OutboxItem: Codable, Identifiable, Equatable, Sendable {
+        /// Goes to the PC with the words (`StationRequests.messageIdKey`).
         public let id: UUID
         public let kind: EntryKind
         public let text: String
@@ -66,7 +67,17 @@ public actor OfflineOutboxQueue {
 
     private let fileURL: URL
     private let maxItems: Int
-    private var items: [OutboxItem]
+    private var items: [OutboxItem] {
+        get {
+            readIfNeeded()
+            return known
+        }
+        set { known = newValue }
+    }
+    private var known: [OutboxItem]
+    /// True while the file is there and can't be read: iOS and watchOS also start the app while the
+    /// device is locked. It is tried again with every use, and never written over until then.
+    private var isUnread: Bool
     /// True while a flush is under way: a second one started meanwhile sends nothing, so no
     /// item is ever sent twice.
     private var flushing = false
@@ -80,25 +91,37 @@ public actor OfflineOutboxQueue {
             ?? URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("astra-outbox.json")
         self.fileURL = baseDir
         self.maxItems = max(1, maxItems)
-        if let data = try? Data(contentsOf: baseDir),
-           let decoded = try? JSONDecoder().decode([OutboxItem].self, from: data)
-        {
-            self.items = decoded
-        } else {
-            self.items = []
-        }
+        let kept = Self.read(baseDir)
+        self.known = kept ?? []
+        self.isUnread = kept == nil
+    }
+
+    /// Nil when there is a file that can't be read now. One that makes no sense is an empty one.
+    private static func read(_ file: URL) -> [OutboxItem]? {
+        guard FileManager.default.fileExists(atPath: file.path) else { return [] }
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return (try? JSONDecoder().decode([OutboxItem].self, from: data)) ?? []
+    }
+
+    private func readIfNeeded() {
+        guard isUnread, let kept = Self.read(fileURL) else { return }
+        isUnread = false
+        let since = known
+        known = Array((kept + since).suffix(maxItems))
+        if !since.isEmpty { persist() }
     }
 
     // MARK: - keeping something for one PC
 
     /// Keeps words for the PC they were said to. Nil, and nothing of them stays, when they are
-    /// empty or that pairing is over.
+    /// empty or that pairing is over. `id` is the message's own when it was sent before.
     public func enqueue(
         _ rawText: String,
         kind: EntryKind = .say,
+        id: UUID = UUID(),
         for station: PairedStation
     ) async -> OutboxItem? {
-        await keep(enqueue(rawText, kind: kind, pin: station.pin)) { await station.isCurrent }
+        await keep(enqueue(rawText, kind: kind, id: id, pin: station.pin)) { await station.isCurrent }
     }
 
     /// Keeps an answer to a question of the PC that asked it. Nil as above.
@@ -122,10 +145,11 @@ public actor OfflineOutboxQueue {
     /// it was sent to.
     func enqueue(
         _ text: String,
+        id: UUID,
         after sent: StationCredentials,
         from source: any StationSessionSource
     ) async -> OutboxItem? {
-        await keep(enqueue(text, pin: sent.pin)) { await source.credentials()?.pin == sent.pin }
+        await keep(enqueue(text, id: id, pin: sent.pin)) { await source.credentials()?.pin == sent.pin }
     }
 
     func enqueueApproval(
@@ -152,6 +176,7 @@ public actor OfflineOutboxQueue {
     func enqueue(
         _ rawText: String,
         kind: EntryKind = .say,
+        id: UUID = UUID(),
         commandName: String? = nil,
         commandArgs: [String: String]? = nil,
         pin: StationPin? = nil
@@ -162,6 +187,7 @@ public actor OfflineOutboxQueue {
         // A name that is only spaces is no name: the text then stands for it.
         let name = commandName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let item = OutboxItem(
+            id: id,
             kind: kind,
             text: clipped,
             commandName: (name?.isEmpty ?? true) ? nil : name,
@@ -259,9 +285,14 @@ public actor OfflineOutboxQueue {
 
     /// The PC all this was meant for is no longer the paired one: nothing of it goes to another.
     public func removeAll() {
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty || isUnread else { return }
         items.removeAll()
-        persist()
+        if isUnread {
+            // What can't be read can still be deleted.
+            isUnread = (try? FileManager.default.removeItem(at: fileURL)) == nil
+        } else {
+            persist()
+        }
     }
 
     /// Drops what waits for another PC than this one. It missed the end of that pairing: the app
@@ -283,6 +314,8 @@ public actor OfflineOutboxQueue {
     public struct FlushResult: Equatable, Sendable {
         public var sent: Int = 0
         public var refused: [Refusal] = []
+        /// The items that were delivered.
+        var sentIds: Set<UUID> = []
         /// What the station said when it turned this device away (not signed in, no account,
         /// no longer paired): everything is still queued, and this is what to do about it.
         public var heldBack: String?
@@ -425,6 +458,7 @@ public actor OfflineOutboxQueue {
                 case .sent:
                     remove(id: item.id)
                     result.sent += 1
+                    result.sentIds.insert(item.id)
                 case .later:
                     if http.statusCode == 401 || need != nil {
                         result.heldBack = Self.refusalReason(from: data, status: http.statusCode)
@@ -441,6 +475,36 @@ public actor OfflineOutboxQueue {
             }
         }
         return result
+    }
+
+    /// What became of one message. The queue may have sent, refused or held back others with it.
+    public enum Fate: Equatable, Sendable {
+        case sent
+        /// It is in the queue still.
+        case waits
+        /// The station refused it for good; the flush says why.
+        case refused
+        /// Neither sent nor kept: the pairing it was meant for is over.
+        case dropped
+    }
+
+    /// Keeps words for the PC they were said to, sends what waits when `sending`, and tells what
+    /// became of these words. For a place like Siri, where that answer is all the person gets.
+    /// Nil when there are no words.
+    public func tell(
+        _ words: String,
+        sending: Bool = true,
+        for station: PairedStation,
+        transport: StationTransport = .pinned
+    ) async -> (fate: Fate, flushed: FlushResult)? {
+        guard !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        guard let item = await enqueue(words, for: station) else { return (.dropped, FlushResult()) }
+        let flushed = sending ? await flush(using: station, transport: transport) : FlushResult()
+        if flushed.sentIds.contains(item.id) { return (.sent, flushed) }
+        if flushed.refused.contains(where: { $0.item.id == item.id }) { return (.refused, flushed) }
+        // The pairing ends a moment before the queue is emptied for it.
+        let lasts = await station.isCurrent
+        return (lasts && items.contains(where: { $0.id == item.id }) ? .waits : .dropped, flushed)
     }
 
     public static func isPrivateLanURL(_ url: URL) -> Bool {
@@ -471,6 +535,7 @@ public actor OfflineOutboxQueue {
     #endif
 
     private func persist() {
+        guard !isUnread else { return }
         let dir = fileURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         if let data = try? JSONEncoder().encode(items) {

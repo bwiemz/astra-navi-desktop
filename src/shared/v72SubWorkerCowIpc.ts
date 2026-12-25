@@ -12,6 +12,7 @@ export const SUBWORKER_COW_IPC_CHANNELS = {
   discardWorktree: "subworker-cow:discard-worktree",
   mergeIsolatedWorktree: "subworker-cow:merge-isolated-worktree",
   cleanupIsolatedWorktree: "subworker-cow:cleanup-isolated-worktree",
+  acceptProjectPrograms: "subworker-cow:accept-project-programs",
   runCodeAct: "subworker-cow:run-codeact",
   abortAll: "subworker-cow:abort-all",
 } as const;
@@ -122,6 +123,12 @@ export interface SubWorkerAbortTelemetryView {
   readonly elapsedMs: number;
 }
 
+/** A setting of git's that names a program. */
+export interface GitProgramView {
+  readonly name: string;
+  readonly value: string;
+}
+
 export interface IsolatedWorkerWorktreeView {
   readonly missionId: string;
   readonly branch: string;
@@ -161,6 +168,11 @@ export interface IsolatedWorkerWorktreeView {
   readonly ignoredPaths?: readonly string[];
   /** How many of them there are in all. */
   readonly ignoredCount?: number;
+  /**
+   * Programs that the project's git settings name since the worker was at work, and that Astra
+   * does not start until the owner says that they are his (`acceptProjectPrograms`).
+   */
+  readonly laterPrograms?: readonly GitProgramView[];
   /** Why the copy could not be looked at; the other fields are then empty. */
   readonly problem?: string;
 }
@@ -174,6 +186,13 @@ export interface SubWorkerCowMergeWorktreeRequest {
   /** Merge although the diff does not show everything: the owner was told which files. */
   readonly mergeNotShownInFull?: boolean;
   readonly commitMessage?: string;
+}
+
+export interface SubWorkerCowAcceptProgramsRequest {
+  readonly missionId: string;
+  /** Exactly what the owner was shown; nothing is accepted when there is something else by now. */
+  readonly programs: readonly GitProgramView[];
+  readonly ownerConfirmed: boolean;
 }
 
 export interface SubWorkerCowSnapshot {
@@ -243,6 +262,21 @@ export interface SubWorkerCowWorkbenchBridge {
   discardWorktree(proposalId: string): Promise<SubWorkerCowActionResult>;
   mergeIsolatedWorktree(request: SubWorkerCowMergeWorktreeRequest): Promise<SubWorkerCowActionResult>;
   cleanupIsolatedWorktree(missionId: string): Promise<SubWorkerCowActionResult>;
+  acceptProjectPrograms(
+    request: SubWorkerCowAcceptProgramsRequest,
+  ): Promise<SubWorkerCowActionResult>;
   runCodeAct(request: SubWorkerCowCodeActRequest): Promise<SubWorkerCowActionResult>;
   abortAll(reason?: string): Promise<SubWorkerCowActionResult>;
+}
+
+/** Reads such a list as it came over from another process; null when it is anything else. */
+export function asGitPrograms(value: unknown): GitProgramView[] | null {
+  if (!Array.isArray(value)) return null;
+  const programs: GitProgramView[] = [];
+  for (const one of value as unknown[]) {
+    const { name, value: command } = (one ?? {}) as Partial<Record<string, unknown>>;
+    if (typeof name !== "string" || typeof command !== "string") return null;
+    programs.push({ name, value: command });
+  }
+  return programs;
 }

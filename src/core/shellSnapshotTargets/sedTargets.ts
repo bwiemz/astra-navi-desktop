@@ -1,3 +1,5 @@
+import type { SnapshotTarget } from "./types.ts";
+
 function isSafeSedInPlaceScript(script: string): boolean {
   if (!script || !script.trim()) return false;
   const n = script.length;
@@ -209,9 +211,12 @@ function isSafeSedInPlaceScript(script: string): boolean {
   return braceDepth === 0 && commandCount > 0;
 }
 
-export function extractSedInPlaceTargets(args: readonly string[]): {
+export function extractSedInPlaceTargets(
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): {
   determinable: boolean;
-  targets: { path: string; includeIfMissing: boolean }[];
+  targets: SnapshotTarget[];
   reason?: string;
 } {
   const fileArgs: string[] = [];
@@ -439,11 +444,27 @@ export function extractSedInPlaceTargets(args: readonly string[]): {
   if (fileArgs.length === 0) {
     return { determinable: false, targets: [], reason: "sed -i target files could not be determined" };
   }
-  const targets: { path: string; includeIfMissing: boolean }[] = [];
+  // GNU sed puts the name it was given for each `*`, and then looks that up as a path of its
+  // own; the sed of macOS takes a `*` as it is.
+  if (inPlaceSuffix.includes("*") && (platform === "darwin" || fileArgs.some((f) => f.includes("/")))) {
+    return {
+      determinable: false,
+      targets: [],
+      reason: `sed backup suffix "${inPlaceSuffix}" names another file by rules not followed here`,
+    };
+  }
+  const targets: SnapshotTarget[] = [];
+  const way = args.includes("--follow-symlinks") ? {} : ({ way: "itself" } as const);
   for (const file of fileArgs) {
-    targets.push({ path: file, includeIfMissing: false });
+    targets.push({ path: file, includeIfMissing: false, ...way });
     if (inPlaceSuffix) {
-      targets.push({ path: `${file}${inPlaceSuffix}`, includeIfMissing: true });
+      const backup = inPlaceSuffix.includes("*")
+        ? inPlaceSuffix.replaceAll("*", () => file)
+        : `${file}${inPlaceSuffix}`;
+      // It is the file as it was, under another name.
+      if (backup !== file) {
+        targets.push({ path: backup, includeIfMissing: true, way: "move", from: [file] });
+      }
     }
   }
   return { determinable: true, targets };

@@ -1,6 +1,7 @@
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { HelperModelKey } from "../helperModels.ts";
 import type { LanguageCode } from "../languages.ts";
+import type { SpeechHint } from "./settledReply.ts";
 
 export interface SpokenAudio {
   samples: Float32Array;
@@ -39,6 +40,8 @@ export interface SpeechContext {
   continues?: boolean;
   /** How much of her speech is made and not yet heard, in milliseconds, as of now. */
   soundAheadMs?: () => number;
+  /** What tags in the text asked of its delivery, for a talker that decides which of them count. */
+  hints?: readonly SpeechHint[];
   /** Ends when nobody waits for this speech any more: what is not begun by then is not made. */
   signal?: AbortSignal;
 }

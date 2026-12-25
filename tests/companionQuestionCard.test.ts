@@ -185,6 +185,225 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     expect(companion.byId("permission-detail").textContent).toBe(COMMAND);
   });
 
+  it("shows the app's own reasons as the app's, and hers as hers", async () => {
+    const companion = await open();
+    const base = question("q1");
+    const hooks = "This repository has git hooks, programs git runs by itself: post-commit.";
+    const told = { ...(base.facts as NonNullable<typeof base.facts>), reasons: [hooks] };
+    await ask(companion, { ...base, note: `x\n${hooks}`, facts: told });
+    expect(companion.text("permission-reasons")).toBe(hooks);
+    expect(companion.text("permission-words")).toBe(
+      "Why, in her own words To remove the doubles I found.",
+    );
+    await companion.until(
+      () => (companion.byId("permission-ask").textContent ?? "").includes(hooks),
+      "the reason to be announced",
+    );
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+
+    // A question about something she gave no reason for has no words of hers.
+    await ask(companion, { ...base, id: "q2", note: hooks, facts: { ...told, herWords: null } });
+    expect(companion.isShown("permission-reasons")).toBe(true);
+    expect(companion.isShown("permission-words")).toBe(false);
+    companion.push("brain:event", { type: "permission-resolved", id: "q2", allowed: false });
+
+    // Where nobody told them apart, all of it is there and passes for neither.
+    const bare = { ...base, id: "q3", note: `To tidy up.\n${hooks}` };
+    delete bare.facts;
+    await ask(companion, bare);
+    expect(companion.isShown("permission-reasons")).toBe(false);
+    expect(companion.text("permission-words")).toBe(
+      `What came with the question To tidy up. ${hooks}`,
+    );
+  });
+
+  it("does not open for a yes while another panel lies over it", async () => {
+    const companion = await open();
+    const cover = companion.byId("coach-overlay");
+    let covered = true;
+    const card = companion.byId("permission-body");
+    companion.window.document.elementFromPoint = () => (covered ? cover : card);
+    await ask(companion, question("q1"));
+    expect(companion.byId("permission").dataset["read"]).toBe("no");
+    now += 5_000;
+    press(companion, "permission-allow");
+    expect(answers(companion)).toEqual([]);
+    covered = false;
+    await companion.until(
+      () => companion.byId("permission").dataset["read"] === "yes",
+      "the question to be looked at again",
+    );
+  });
+
+  it("does not open for a yes while anything small lies over a part of the words", async () => {
+    const companion = await open();
+    lowerEdge(companion, "permission-body", 400);
+    lowerEdge(companion, "permission-detail", 380);
+    // A badge as wide as a few letters and one line high, away from the middle.
+    const badge = companion.byId("remote-inference-badge");
+    const card = companion.byId("permission-body");
+    let at: { left: number; top: number } | null = { left: 215, top: 130 };
+    companion.window.document.elementFromPoint = (x: number, y: number) =>
+      at && x >= at.left && x < at.left + 40 && y >= at.top && y < at.top + 16 ? badge : card;
+    await ask(companion, question("q1"));
+    expect(companion.byId("permission").dataset["read"]).toBe("no");
+    now += 5_000;
+    press(companion, "permission-allow");
+    expect(answers(companion)).toEqual([]);
+    at = null;
+    await companion.until(
+      () => companion.byId("permission").dataset["read"] === "yes",
+      "the question to be looked at again",
+    );
+  });
+
+  it("has nothing over its answers when it comes down over her", async () => {
+    const companion = await open();
+    const { body, documentElement } = companion.window.document;
+    companion.push("ui:focus-input");
+    companion.byId("mission-hud-pill").hidden = false;
+    await ask(companion, question("q1"));
+    const roomy = ["mission-hud-pill", "controls-island"];
+    companion.byId("remote-inference-badge").hidden = false;
+    const zIndex = (id: string): number => {
+      expect(companion.isShown(id), id).toBe(true); // which also makes its styles fresh
+      return Number(companion.window.getComputedStyle(companion.byId(id)).zIndex);
+    };
+    const short: [string, () => void, () => void][] = [
+      ["a short window", () => (body.dataset["windowShort"] = "true"), () => delete body.dataset["windowShort"]],
+      ["large text", () => (documentElement.dataset["text"] = "150"), () => delete documentElement.dataset["text"]],
+    ]; // prettier-ignore
+    for (const [name, on, off] of short) {
+      for (const id of roomy) expect(companion.isShown(id), `${id} without ${name}`).toBe(true);
+      on();
+      for (const id of [...roomy, "ask"]) expect(companion.isShown(id), `${id} with ${name}`).toBe(false);
+      // What is left there lies under the card, and beside it.
+      expect(zIndex("balloon"), name).toBeGreaterThan(zIndex("remote-inference-badge"));
+      off();
+    }
+    // Answered, everything is back.
+    body.dataset["windowShort"] = "true";
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+    await companion.settle();
+    for (const id of [...roomy, "ask"]) expect(companion.isShown(id), id).toBe(true);
+  });
+
+  it("keeps clear of the badge that says where her words go", async () => {
+    const companion = await open();
+    const badge = companion.byId("remote-inference-badge");
+    const room = (): string =>
+      companion.window.document.body.style.getPropertyValue("--badge-room");
+    await ask(companion, question("q1"));
+    expect(room()).toBe("0px");
+    badge.hidden = false;
+    Object.defineProperty(badge, "offsetHeight", { value: 62, configurable: true });
+    await ask(companion, question("q2"));
+    expect(room()).toBe("68px");
+  });
+
+  it("speaks of passwords only for a private place, and says the rules' own reason loudly", async () => {
+    const companion = await open();
+    const PRIVATE = "It touches a place where passwords or keys are kept.";
+    const base = question("q1");
+    const known = base.facts as NonNullable<typeof base.facts>;
+    const reason = "This changes git's settings. Allow it only if you asked for it.";
+    await ask(companion, {
+      ...base,
+      sensitive: true,
+      facts: { ...known, pcOnly: true, reasons: [reason] },
+    });
+    expect(companion.text("permission")).not.toContain(PRIVATE);
+    expect(companion.text("permission-reasons")).toBe(reason);
+    expect(companion.byId("permission-reasons").dataset["tone"]).toBe("care");
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+
+    await ask(companion, {
+      ...base,
+      id: "q2",
+      sensitive: true,
+      facts: { ...known, pcOnly: true, privateData: true },
+    });
+    expect(companion.text("permission-warnings")).toContain(PRIVATE);
+    companion.push("brain:event", { type: "permission-resolved", id: "q2", allowed: false });
+
+    await ask(companion, { ...base, id: "q3", facts: { ...known, reasons: ["It changes a file."] } });
+    expect(companion.byId("permission-reasons").dataset["tone"]).toBe("plain");
+  });
+
+  it("is shown by a press on the plate or the conversation button while only she is on show", async () => {
+    for (const button of ["status-pill", "log-toggle"]) {
+      for (const mode of ["tb-avatar-only", "tb-quiet-tuck"]) {
+        const companion = await open();
+        if (mode === "tb-avatar-only") companion.click("tb-more");
+        companion.click(mode);
+        await ask(companion, question("q1"));
+        const hidden = (): string | undefined =>
+          companion.window.document.body.dataset["avatarOnly"];
+        expect(hidden(), mode).toBe("true");
+        now += 5_000;
+        companion.click(button);
+        expect(hidden(), `${mode}, ${button}`).toBe("false");
+        // The press that brought it up answers nothing, and neither does its double click.
+        press(companion, "permission-allow");
+        expect(answers(companion)).toEqual([]);
+        now += 500;
+        press(companion, "permission-allow");
+        expect(answers(companion)).toEqual([["q1", "allow"]]);
+        page = null;
+        await companion.close();
+      }
+    }
+  });
+
+  it("gives the focus back to what had it before he went to the answers", async () => {
+    const companion = await open();
+    const focused = (): string | undefined => companion.window.document.activeElement?.id;
+    const answered = async (id: string): Promise<void> => {
+      companion.push("brain:event", { type: "permission-resolved", id, allowed: true });
+      await companion.settle();
+    };
+    await ask(companion, question("q1"));
+    companion.byId("mic").focus();
+    companion.byId("permission-allow").focus();
+    await answered("q1");
+    expect(focused()).toBe("mic");
+
+    // What had it is gone from sight: the next thing he can use.
+    companion.push("ui:focus-input");
+    await companion.settle();
+    expect(focused()).toBe("ask-input");
+    await ask(companion, question("q2"));
+    companion.byId("permission-allow").focus();
+    companion.byId("ask-input").remove();
+    await answered("q2");
+    expect(focused()).toBe("log-toggle");
+
+    // Nothing is taken from him when he was somewhere else all along.
+    companion.byId("mic").focus();
+    await ask(companion, question("q3"));
+    await answered("q3");
+    expect(focused()).toBe("mic");
+  });
+
+  it("gives the focus back to the message box that made way for it", async () => {
+    const companion = await open();
+    companion.window.document.body.dataset["windowShort"] = "true";
+    companion.push("ui:focus-input");
+    await companion.settle();
+    const { document } = companion.window;
+    const box = companion.byId("ask-input");
+    expect(document.activeElement).toBe(box);
+    // happy-dom keeps the styles it worked out before; the page's own question gets fresh ones.
+    box.checkVisibility = () => companion.isShown(box);
+    await ask(companion, question("q1"));
+    expect(companion.isShown("ask")).toBe(false);
+    // A browser takes the focus from what is no longer on show.
+    box.blur();
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+    await companion.settle();
+    expect(document.activeElement).toBe(box);
+  });
+
   it("shows what would change, unless that only repeats the command", async () => {
     const companion = await open();
     const same = `--- a\n+++ b\n@@ -1,0 +1,2 @@\n${COMMAND.split("\n").map((line) => `+$ ${line}`).join("\n")}`;

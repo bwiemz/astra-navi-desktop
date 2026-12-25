@@ -20,6 +20,13 @@ final class PairedStationTests: XCTestCase {
         return file
     }
 
+    /// The message ids that went out, wherever each request carries its own.
+    private func sentIds() -> [String?] {
+        StationStub.requests().map {
+            $0.request.value(forHTTPHeaderField: "X-Message-Id") ?? jsonObject($0.body)?["id"] as? String
+        }
+    }
+
     /// Two PCs, and a store paired with the first, where somebody is signed in.
     private struct Setup {
         let fixture: ProtocolFixture
@@ -192,9 +199,146 @@ final class PairedStationTests: XCTestCase {
         XCTAssertEqual(synced, .empty)
         let result = await queue.flush(using: second, transport: .stubbed())
         XCTAssertEqual(result.sent, 1)
-        XCTAssertEqual(StationStub.requests().map { jsonObject($0.body) }, [["text": "For anyone."] as NSDictionary])
+        XCTAssertEqual(StationStub.requests().map { jsonObject($0.body)?["text"] as? String }, ["For anyone."])
         let nextStart = await OfflineOutboxQueue(fileURL: file).list()
         XCTAssertTrue(nextStart.isEmpty)
+    }
+
+    func testItIsToldWhatBecameOfTheseWordsAndNotOfOthers() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let first = await setup.store.paired
+        let accepted = StationStub.Answer.http(status: 202, body: Data("{\"ok\":true}".utf8))
+        let tooLong = StationStub.Answer.http(status: 400, body: Data("{\"error\":\"Too long.\"}".utf8))
+
+        let nothing = await queue.tell("  ", for: first, transport: .stubbed())
+        XCTAssertNil(nothing)
+
+        StationStub.play([.failure(.timedOut)])
+        let kept = await queue.tell("One.", for: first, transport: .stubbed())
+        XCTAssertEqual(kept?.fate, .waits)
+        let note = await queue.tell("Two.", sending: false, for: first, transport: .stubbed())
+        XCTAssertEqual(note?.fate, .waits)
+        XCTAssertEqual(StationStub.requests().count, 1)
+
+        // An older one gets through and this one does not, and the other way round.
+        StationStub.play([accepted, accepted, .failure(.timedOut)])
+        let behind = await queue.tell("Three.", for: first, transport: .stubbed())
+        XCTAssertEqual(behind?.fate, .waits)
+        XCTAssertEqual(behind?.flushed.sent, 2)
+        StationStub.play([tooLong, accepted])
+        let sent = await queue.tell("Four.", for: first, transport: .stubbed())
+        XCTAssertEqual(sent?.fate, .sent)
+        XCTAssertEqual(sent?.flushed.refused.map(\.item.text), ["Three."])
+        StationStub.play([tooLong])
+        let refused = await queue.tell("Five.", for: first, transport: .stubbed())
+        XCTAssertEqual(refused?.fate, .refused)
+        let left = await queue.list()
+        XCTAssertTrue(left.isEmpty)
+    }
+
+    func testWordsForAPairingThatEndsMeanwhileAreNotCalledKept() async throws {
+        for isEmptiedAtOnce in [true, false] {
+            let whileWaiting = Happening()
+            let setup = try await Setup(backoff: Backoff(delays: [0.5], sleep: { _ in await whileWaiting.happen() }))
+            let queue = OfflineOutboxQueue(fileURL: newFile())
+            let first = await setup.store.paired
+            // Its answer asks for a newer sign-in, and in that wait the phone gets another PC.
+            await whileWaiting.set {
+                await setup.pairSecond()
+                if isEmptiedAtOnce { await queue.removeAll() }
+            }
+            StationStub.play([.http(status: 401, body: Data("{\"error\":\"Sign in.\",\"need\":\"sign-in\"}".utf8))])
+            let told = await queue.tell("For the first PC.", for: first, transport: .stubbed())
+            XCTAssertEqual(StationStub.requests().count, 1)
+            XCTAssertEqual(told?.fate, .dropped)
+
+            // Said when it was over already.
+            let late = await queue.tell("For the first PC.", sending: false, for: first, transport: .stubbed())
+            XCTAssertEqual(late?.fate, .dropped)
+        }
+    }
+
+    /// The PC takes a message with the same id once, so an answer that is lost on the way never
+    /// has her hear it twice.
+    func testWordsKeepTheirIdOnEveryWayAndEveryTry() async throws {
+        let setup = try await Setup()
+        let file = newFile()
+        let first = await setup.store.paired
+        let message = UUID()
+        let accepted = StationStub.Answer.http(status: 202, body: Data("{\"ok\":true}".utf8))
+
+        // Straight, then through the phone, then from the queue: twice, and after a new start.
+        StationStub.play([.failure(.timedOut), .failure(.timedOut), .failure(.networkConnectionLost), accepted])
+        _ = await WatchPTTController().sendText("Hello.", id: message, using: first, transport: .stubbed())
+        let relayed = WatchRelayRequest(
+            requestId: message.uuidString, action: .ptt, station: setup.firstPin.hex, text: "Hello."
+        )
+        _ = await WatchRelayExecutor().execute(relayed, using: first, transport: .stubbed())
+        let queue = OfflineOutboxQueue(fileURL: file)
+        let kept = await queue.enqueue("Hello.", id: message, for: first)
+        XCTAssertEqual(kept?.id, message)
+        _ = await queue.flush(using: first, transport: .stubbed())
+        let sent = await OfflineOutboxQueue(fileURL: file).flush(using: first, transport: .stubbed())
+        XCTAssertEqual(sent.sent, 1)
+        XCTAssertEqual(sentIds(), Array(repeating: message.uuidString, count: 4))
+
+        // What the controller itself keeps, and a sign-in that is renewed on the way.
+        let needsSignIn = StationStub.Answer.http(
+            status: 401, body: Data("{\"error\":\"Sign in.\",\"need\":\"sign-in\"}".utf8)
+        )
+        let credentials = try unwrapped(await first.credentials())
+        let renewed = StationCredentials(
+            address: credentials.address,
+            pin: credentials.pin,
+            deviceToken: credentials.deviceToken,
+            session: setup.fixture.newerSession
+        )
+        StationStub.play([needsSignIn, .failure(.timedOut)])
+        let outcome = await WatchPTTController().sendText(
+            "Hello.",
+            id: message,
+            using: StubSource(current: credentials, renewed: renewed),
+            transport: .stubbed(),
+            fallbackOutbox: OfflineOutboxQueue(fileURL: newFile())
+        )
+        guard case let .queuedOffline(item) = outcome else { return XCTFail("Expected .queuedOffline, got \(outcome)") }
+        XCTAssertEqual(item.id, message)
+        XCTAssertEqual(sentIds(), [message.uuidString, message.uuidString])
+
+        // A clip, straight and through the phone.
+        let clip = Data("RIFF".utf8)
+        StationStub.play([.failure(.timedOut), accepted])
+        _ = await WatchPTTController().sendAudio(clip, id: message, using: first, transport: .stubbed())
+        let relayedClip = WatchRelayRequest(
+            requestId: message.uuidString,
+            action: .ptt,
+            station: setup.firstPin.hex,
+            audioBase64: clip.base64EncodedString()
+        )
+        _ = await WatchRelayExecutor().execute(relayedClip, using: first, transport: .stubbed())
+        XCTAssertEqual(sentIds(), [message.uuidString, message.uuidString])
+    }
+
+    func testOtherWordsHaveAnotherId() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let first = await setup.store.paired
+        let accepted = StationStub.Answer.http(status: 202, body: Data("{\"ok\":true}".utf8))
+        StationStub.play(Array(repeating: accepted, count: 5))
+        // The same words, but said again; and a watch app that names its requests in its own way.
+        for _ in 0 ..< 2 { _ = await queue.enqueue("Hello.", for: first) }
+        _ = await queue.flush(using: first, transport: .stubbed())
+        _ = await WatchPTTController().sendText("Hello.", using: first, transport: .stubbed())
+        for _ in 0 ..< 2 {
+            let other = WatchRelayRequest(
+                requestId: "r", action: .ptt, station: setup.firstPin.hex, text: "Hello."
+            )
+            _ = await WatchRelayExecutor().execute(other, using: first, transport: .stubbed())
+        }
+        let ids = sentIds().compactMap { $0.flatMap(UUID.init(uuidString:)) }
+        XCTAssertEqual(ids.count, 5)
+        XCTAssertEqual(Set(ids).count, 5)
     }
 
     func testAQueueOfAnEarlierBuildIsStillRead() async throws {
@@ -207,6 +351,8 @@ final class PairedStationTests: XCTestCase {
         let items = await OfflineOutboxQueue(fileURL: file).list()
         XCTAssertEqual(items.map(\.text), ["From before"])
         XCTAssertEqual(items.map(\.station), [nil])
+        // It had an id already, which now goes to the PC with the words.
+        XCTAssertEqual(items.map(\.id.uuidString), ["6B29FC40-CA47-1067-B31D-00DD010662DA"])
     }
 
     func testARequestThatFailsAfterThePairingEndedIsNotKept() async throws {
@@ -333,6 +479,50 @@ final class PairedStationTests: XCTestCase {
         XCTAssertTrue(goesOn)
         let kept = await queue.list().count
         XCTAssertEqual(kept, 1)
+    }
+
+    func testTheWatchFaceShowsNoPCThatThePhoneHasLeft() async throws {
+        let setup = try await Setup()
+        let queue = OfflineOutboxQueue(fileURL: newFile())
+        let firstAddress = try XCTUnwrap(StationAddress(setup.fixture.address))
+        let same = WatchPairing(try XCTUnwrap(WatchPairing.context(address: firstAddress, pin: setup.firstPin)))
+        let other = WatchPairing(
+            try XCTUnwrap(WatchPairing.context(address: setup.secondAddress, pin: setup.secondPin))
+        )
+        let none = WatchPairing(WatchPairing.none)
+        var face = CompanionWidgetSnapshot(displayStatus: .missionRunning, activeMissionTitle: "Tidy up")
+        face.station = setup.firstPin.hex
+
+        // Started anew with nothing in its Keychain, the watch itself knows of no pairing that ends.
+        let isOver = await other.apply(
+            to: StationCredentialStore(secrets: InMemorySecretStore()),
+            outbox: queue
+        )
+        XCTAssertFalse(isOver)
+        XCTAssertTrue(other.ends(face))
+        XCTAssertTrue(none.ends(face))
+        XCTAssertFalse(same.ends(face))
+
+        // Kept by an app that did not yet say whose news they are.
+        let old = Data("{\"displayStatus\":\"Mission running\",\"activeMissionTitle\":\"Tidy up\"}".utf8)
+        let ofNobody = try JSONDecoder().decode(CompanionWidgetSnapshot.self, from: old)
+        for news in [same, other, none] { XCTAssertTrue(news.ends(ofNobody)) }
+
+        // A face that shows no PC is not cleared again, and what says nothing of a pairing ends none.
+        for news in [same, other, none] {
+            XCTAssertFalse(news.ends(CompanionWidgetSnapshot(displayStatus: .offline)))
+        }
+        XCTAssertFalse(WatchPairing([:]).ends(face))
+        XCTAssertFalse(WatchPairing([WatchPairing.addressKey: ""]).ends(face))
+        XCTAssertFalse(WatchPairing(["session": setup.fixture.newerSession]).ends(face))
+
+        // It is kept with the news, and the same news from another PC are news.
+        let kept = try JSONDecoder().decode(CompanionWidgetSnapshot.self, from: JSONEncoder().encode(face))
+        XCTAssertEqual(kept.station, setup.firstPin.hex)
+        XCTAssertFalse(face.isNews(after: face.at(Date(timeIntervalSince1970: 0))))
+        var fromSecond = face
+        fromSecond.station = setup.secondPin.hex
+        XCTAssertTrue(fromSecond.isNews(after: face))
     }
 
     // MARK: - the phone does it for the watch

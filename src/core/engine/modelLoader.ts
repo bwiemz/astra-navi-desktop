@@ -156,11 +156,14 @@ export function watchForGame(host: ModelLoaderHost): void {
 export async function unloadNow(host: ModelLoaderHost, forGame?: string): Promise<void> {
   host.cancelIdleUnload();
   host.getDownloadAbort()?.abort();
-  host.setDownloadPausedByUser(false);
-  host.getBgDownloadAbort()?.abort();
-  const bgDownloadPromise = host.getBgDownloadPromise();
-  if (bgDownloadPromise) await bgDownloadPromise.catch(() => undefined);
   const loading = host.getLoading();
+  // A brain's download needs no model in memory and goes on without one. The end of the app stops
+  // it, and so does a load that may be waiting for it.
+  if (loading !== null || host.isDisposed()) {
+    host.setDownloadPausedByUser(false);
+    host.getBgDownloadAbort()?.abort();
+    await host.getBgDownloadPromise()?.catch(() => undefined);
+  }
   if (loading) await loading.catch(() => undefined);
   // Whoever owns a piece of side work closes it when told to stop; wait for that.
   await host.stopSideWorks();
@@ -361,6 +364,8 @@ export async function brainToLoad(
     card: CardMemory | null;
     backend: ComputeBackend;
     mayDownload: boolean;
+    /** Waited for once the brain is chosen, before one that is here may take its place. */
+    beforeFallback?: (chosen: ResolvedModel) => Promise<void>;
   },
 ): Promise<BrainToLoad> {
   const { options, override, card, mayDownload } = input;
@@ -435,6 +440,8 @@ export async function brainToLoad(
     }
   }
 
+  await input.beforeFallback?.(chosen);
+
   // Under "auto", never trigger an unprompted multi-GB download when a compatible local brain
   // (27B / 9B / 4B) is already downloaded on disk and fits the card's VRAM.
   if (options.choice === "auto" && !(await isDownloaded(chosen))) {
@@ -489,10 +496,6 @@ export async function loadLocalModel(
   }
   const card = llama.gpu === false ? null : await llama.getVramState();
   if (card) host.setLastTotalVramBytes(card.total);
-  const bgDownload = host.getBgDownloadPromise();
-  if (bgDownload) {
-    await bgDownload.catch(() => undefined);
-  }
 
   const {
     brain,
@@ -506,6 +509,16 @@ export async function loadLocalModel(
     card,
     backend: llama.gpu === false ? "cpu" : llama.gpu,
     mayDownload,
+    beforeFallback: async (wanted) => {
+      const bgDownload = host.getBgDownloadPromise();
+      // A brain that is here answers while another one is still on its way.
+      if (!bgDownload || (await isDownloaded(wanted))) return;
+      await bgDownload.catch(() => undefined);
+      // It may have ended because he chose another brain: this one is not fetched any more.
+      if (host.getOptions().choice !== options.choice || host.isDisposed()) {
+        throw new Error("Loading was cancelled.");
+      }
+    },
   });
   let chosen = brain;
 

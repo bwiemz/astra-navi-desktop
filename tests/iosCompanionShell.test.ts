@@ -289,14 +289,32 @@ describe("the iPhone and iPad app", () => {
     const view = await watch("WatchStationView.swift");
     const taken = view.slice(view.indexOf("private func applyContext("));
     expect(taken).toMatch(
-      /await before\?\.value\s*if await news\.apply\(to: \.shared, outbox: \.shared\) \{ WatchFaceNews\.forget\(\) \}[\s\S]*post\(name: \.astraPairingWasSaid/,
+      /await before\?\.value\s*let isOver = await news\.apply\(to: \.shared, outbox: \.shared\)\s*if isOver \|\| news\.ends\(\.load\(\)\) \{ WatchFaceNews\.forget\(\) \}[\s\S]*post\(name: \.astraPairingWasSaid/,
     );
     expect(view).toMatch(
       /publisher\(for: \.astraPairingWasSaid\)\) \{ _ in\s*Task \{ await model\.pairingWasSaid\(\) \}/,
     );
+    // The face says whose news it shows: after a new start nothing else may know that PC.
+    const face = /private func keep\([\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
+    expect(face).toMatch(/news\.station = station\.pin\?\.hex\s*news\.save\(\)/);
+    expect(view.match(/\bkeep\(CompanionWidgetSnapshot\([^\n]*, from: station\)/g)).toHaveLength(2);
     const follow =
       /private func followPairing\(\) async \{[\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
-    expect(follow).toContain("forgetWhatThePCSaid()");
+    // What the iPhone passed on goes also when the watch knew no PC until then: it may be of one
+    // the iPhone has left. What the person began meanwhile, a recording above all, stays then.
+    const [always = "", ofAnother = ""] = follow.split("guard before.pin != nil else { return }");
+    expect(always).toContain("forgetWhatThePCSaid()");
+    for (const begun of ["audio.", "quickPrompt", "bannerMessage"]) {
+      expect(always, begun).not.toContain(begun);
+    }
+    for (const part of [
+      "WatchFaceNews.forget()",
+      "bannerMessage = nil",
+      'quickPrompt = ""',
+      "if audio.isRecording { _ = audio.stopRecording() }",
+    ]) {
+      expect(ofAnother, part).toContain(part);
+    }
     const forget =
       /private func forgetWhatThePCSaid\(\) \{[\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
     for (const part of [
@@ -305,12 +323,11 @@ describe("the iPhone and iPad app", () => {
       "claimedHandoffSummary = nil",
       "lastTranscript = nil",
       "lastReply = nil",
-      'quickPrompt = ""',
-      "if audio.isRecording { _ = audio.stopRecording() }",
       "audio.stopSpeaking()",
     ]) {
       expect(forget, part).toContain(part);
     }
+    expect(forget).not.toMatch(/stopRecording|quickPrompt/);
   });
 
   it("treats a pairing that ends on the page as one that ends in the settings", async () => {
@@ -355,7 +372,7 @@ describe("the iPhone and iPad app", () => {
         );
         expect(source, file).not.toMatch(/fallbackOutbox: (?!nil)/);
         for (const [call] of source.matchAll(
-          /await (?:\w+|OfflineOutboxQueue\.shared)\.enqueue\w*\([^\n]*/g,
+          /await (?:\w+|OfflineOutboxQueue\.shared)\.(?:enqueue\w*|tell)\([^\n]*/g,
         )) {
           expect(call, file).toContain("for: station)");
           kept += 1;
@@ -395,7 +412,7 @@ describe("the iPhone and iPad app", () => {
         "AstraWatchStation",
         "WatchStationView.swift",
         /await (?:(?:approvalClient|pttController)\.\w+|outbox\.(?:enqueue\w*|flush)|relay)\(/g,
-        /await (?:station\.isCurrent|goesOn\(station\))/g,
+        /await (?:goesOn|lasts)\(station\)/g,
       ],
     ];
     const lastOf = (body: string, what: RegExp): number =>
@@ -410,23 +427,12 @@ describe("the iPhone and iPad app", () => {
       }
     }
 
-    // On the watch the PC is the one that was paired when he pressed, and the phone is told
-    // which one that is.
+    // On the watch the phone is told which PC it is for.
     const view = await watch("WatchStationView.swift");
-    for (const name of [
-      "claimHandoff",
-      "decide",
-      "decideRecovery",
-      "sendTextPushToTalk",
-      "sendVoiceClip",
-      "flushOutbox",
-    ]) {
-      const body = new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(view)?.[0] ?? "";
-      const taken = body.indexOf("let station = self.station");
-      expect(taken, name).toBeGreaterThan(0);
-      expect(taken, name).toBeLessThan(body.indexOf("await "));
-    }
-    const requests = [...view.matchAll(/WatchRelayRequest\(\s*action:[\s\S]*?\n/g)];
+    const clip = /func sendVoiceClip\([\s\S]*?\n {4}\}\n/.exec(view)?.[0] ?? "";
+    expect(clip.indexOf("let station = self.station")).toBeGreaterThan(0);
+    expect(clip.indexOf("let station = self.station")).toBeLessThan(clip.indexOf("await "));
+    const requests = [...view.matchAll(/WatchRelayRequest\(\s*(?:requestId: [\w.]+,\s*)?action:/g)];
     expect(requests.length).toBe(6);
     expect(view.match(/station: station\.pin\?\.hex/g)).toHaveLength(requests.length);
     expect(view.match(/\.sendRelayRequest\(/g)).toHaveLength(1);
@@ -436,6 +442,110 @@ describe("the iPhone and iPad app", () => {
       /if let credentials = await station\.credentials\(\) \{\s*PhoneWatchRelay\.shared\.push\(credentials\)/,
     );
     expect(home).toMatch(/func push\(_ credentials: StationCredentials\)/);
+  });
+
+  it("makes the id of a message once, with the words, and gives it to every way they go", async () => {
+    const view = await watch("WatchStationView.swift");
+    for (const [name, ways] of [
+      [
+        "sendTextPushToTalk",
+        ["id: message,", "requestId: message.uuidString,", "id: message, for:"],
+      ],
+      ["sendVoiceClip", ["id: message,", "requestId: message.uuidString,"]],
+    ] as const) {
+      const body = new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(view)?.[0] ?? "";
+      expect(body.match(/UUID\(\)/g), name).toHaveLength(1);
+      const made = body.indexOf("let message = UUID()");
+      expect(made, name).toBeGreaterThan(0);
+      for (const way of ways) expect(body.indexOf(way), `${name} ${way}`).toBeGreaterThan(made);
+      // Nothing that sends or keeps these words does it without the id.
+      const sends = body.match(/pttController\.send\w+\(|WatchRelayRequest\(|outbox\.enqueue\(/g);
+      expect(sends, name).toHaveLength(ways.length);
+    }
+  });
+
+  it("reads her answer aloud on the watch only to somebody who is there and wants it", async () => {
+    const audio = await watch("WatchAudioBridge.swift");
+    const body = (name: string): string =>
+      new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(audio)?.[0] ?? "";
+    // The category of a recording would be heard in Silent Mode.
+    const speak = body("speakReply");
+    const quiet = speak.indexOf("setCategory(.soloAmbient)");
+    expect(quiet).toBeGreaterThan(0);
+    expect(speak.indexOf("synthesizer.speak(")).toBeGreaterThan(quiet);
+    expect(speak).toMatch(/guard [^\n]*!isRecording else/);
+    // He talks: she is quiet before the microphone opens.
+    const record = body("startRecording");
+    expect(record.indexOf("stopSpeaking()")).toBeGreaterThan(0);
+    expect(record.indexOf("setCategory(.playAndRecord")).toBeGreaterThan(
+      record.indexOf("stopSpeaking()"),
+    );
+    expect(body("speakingEnded")).toContain("giveSoundBack()");
+
+    const view = await watch("WatchStationView.swift");
+    expect(view).toContain("didSet { if isInBackground { stopSpeaking() } }");
+    expect(view).toContain("model.isInBackground = phase == .background");
+    expect(view.match(/audio\.speakReply\(/g)).toHaveLength(1);
+    // Turned off, it stays off after the watch app was closed.
+    expect(view).toContain("sharedDefaults?.set(!speakRepliesAloud, forKey: Self.unreadKey)");
+    expect(view).toContain(
+      "self.speakRepliesAloud = !(sharedDefaults?.bool(forKey: Self.unreadKey) ?? false)",
+    );
+    expect(view).toMatch(
+      /if speakRepliesAloud, !isInBackground, let words = response\.words \{\s*audio\.speakReply\(words\)/,
+    );
+    // The PC sends an empty reply while she has not answered: that is not shown as her answer.
+    expect(view.match(/lastReply = response\.words \?\? Self\.answersThereWords/g)).toHaveLength(2);
+    expect(view).not.toMatch(/response\.reply/);
+  });
+
+  it("does what is tapped on the watch only for the PC whose page was shown", async () => {
+    const view = await watch("WatchStationView.swift");
+    // The work of a button starts a moment after the finger. Whatever a page has done takes the
+    // pairing the page was drawn with, and asks about it before anything else.
+    const model = view.slice(0, view.indexOf("enum WatchFaceNews"));
+    const pages = view.slice(view.indexOf("public struct WatchStationView: View"));
+    const tapped = [...pages.matchAll(/Task \{ await model\.(\w+)\(([^\n]*)\) \}/g)].filter(
+      ([, name]) => name !== "pairingWasSaid",
+    );
+    expect(tapped.map(([, name]) => name).sort()).toEqual([
+      "answer",
+      "claimHandoff",
+      "flushOutbox",
+      "sendTextPushToTalk",
+      "toggleVoicePushToTalk",
+    ]);
+    for (const [, name, given] of tapped) expect(given, name).toMatch(/for: station$/);
+    // It is read in the same drawing as the rest: never when the button's work begins.
+    expect(pages.match(/model\.station\b/g)).toHaveLength(3);
+    expect(
+      pages.match(/var body: some View \{\n(?: +\/\/[^\n]*\n)* +let station = model\.station\n/g),
+    ).toHaveLength(3);
+
+    const method = (name: string): string =>
+      new RegExp(`func ${name}\\([\\s\\S]*?\\n {4}\\}\\n`).exec(model)?.[0] ?? "";
+    for (const name of [
+      "claimHandoff",
+      "decide",
+      "decideRecovery",
+      "toggleVoicePushToTalk",
+      "sendTextPushToTalk",
+      "flushOutbox",
+    ]) {
+      const body = method(name);
+      expect(body, name).toMatch(/for (?:shown|station): PairedStation/);
+      expect(body.slice(body.indexOf("await ")), name).toMatch(
+        /^await isStillMeant\(for: (?:shown|station)\)/,
+      );
+    }
+    for (const name of ["claimHandoff", "decide", "decideRecovery"]) {
+      expect(method(name), name).not.toContain("self.station");
+    }
+    expect(method("answer").match(/for: station\)/g)).toHaveLength(2);
+    expect(method("lasts")).toContain("isCurrent && !self.station.isLater(than: station)");
+    // What was dropped is not passed off as done.
+    expect(method("isStillMeant")).toContain("bannerMessage = Self.notSentWords");
+    expect(view).toMatch(/notSentWords = "[^"]*Nothing was sent\."/);
   });
 
   it("sends what waits when it can, and promises no more than that", async () => {
@@ -465,6 +575,28 @@ describe("the iPhone and iPad app", () => {
       expect(promises.length).toBeGreaterThan(0);
       for (const promise of promises) expect(promise).toMatch(/you are signed in/);
     }
+  });
+
+  it("has Siri say what became of the words, and only on an unlocked phone", async () => {
+    const intents = await app("AstraAppIntents.swift");
+    const intent = (name: string): string =>
+      new RegExp(`struct ${name}[\\s\\S]*?\\n\\}\\n`).exec(intents)?.[0] ?? "";
+    const [ask, note] = [intent("AskAstraIntent"), intent("QuickVoiceNoteIntent")];
+    for (const source of [ask, note]) {
+      expect(source).toMatch(/OfflineOutboxQueue\.shared\.tell\(/);
+      expect(source).not.toContain(".enqueue(");
+      // The queue's file and the Keychain are closed while the phone is locked.
+      expect(source).toContain(
+        "static var authenticationPolicy: IntentAuthenticationPolicy { .requiresLocalDeviceAuthentication }",
+      );
+    }
+    expect(ask).toMatch(/case \.sent:\s*said\.append\("Sent to Astra\."\)/);
+    expect(ask).toMatch(
+      /case \.waits where flushed\.heldBack == nil:\s*said\.append\("Kept on this phone\./,
+    );
+    expect(ask).toMatch(/case \.dropped:\s*said\.append\(AstraIntentStationConfig\.droppedWords\)/);
+    expect(note).toMatch(/guard told\?\.fate == \.waits else \{\s*return[^\n]*droppedWords/);
+    expect(intents).toMatch(/droppedWords = "[^"]*neither sent nor kept\."/);
   });
 
   it("covers what it shows in the app switcher and locks again after a while", async () => {
@@ -628,6 +760,9 @@ describe("questions of hers on a phone and a watch", () => {
     // Each thing a person can do says first on which page it is done.
     expect([...view.matchAll(/ begin\(on: ([^)]+)\)/g)].map((use) => use[1])).toEqual([
       "question.id",
+      // What was dropped because the iPhone has left that PC: once told by the news of it, once
+      // by the tap.
+      "Self.talkPage",
       "Self.talkPage",
       "Self.handoffPage",
       "Self.talkPage",

@@ -2,6 +2,7 @@ package app.astranavi.station;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import app.astranavi.core.QuestionFacts;
 import app.astranavi.station.llm.OnDeviceLlmEngine;
 import java.io.File;
 import java.util.ArrayList;
@@ -79,7 +80,6 @@ final class CompanionStateStore {
 
     static final String KEY_PRESENCE_ENABLED = "presence_enabled";
     static final String KEY_PRESENCE_HOME_SSID = "presence_home_ssid";
-    static final String KEY_PRESENCE_HOME_BSSID_HASH = "presence_home_bssid_hash";
     static final String KEY_PRESENCE_HOME_BT = "presence_home_bt";
     static final String KEY_PRESENCE_DEBOUNCE_MS = "presence_debounce_ms";
     static final String KEY_PRESENCE_LAST_POSTED = "presence_last_posted";
@@ -287,11 +287,7 @@ final class CompanionStateStore {
                     ed.putString(KEY_APPROVAL_ID, clip(first.optString("id", ""), 48));
                     String title = first.optString("title", first.optString("summary", ""));
                     ed.putString(KEY_APPROVAL_TITLE, clip(title, 80));
-                    boolean pcOnly =
-                            first.optBoolean("pcOnly", false)
-                                    || first.optBoolean("sensitive", false)
-                                    || first.optBoolean("missionResume", false);
-                    ed.putBoolean(KEY_APPROVAL_PC_ONLY, pcOnly);
+                    ed.putBoolean(KEY_APPROVAL_PC_ONLY, QuestionFacts.onlyAtPc(first));
                 }
             } else {
                 ed.putString(KEY_APPROVAL_ID, "")
@@ -344,9 +340,7 @@ final class CompanionStateStore {
                 int totalSteps = Math.max(stepNum, firstRecovery.optInt("totalSteps", stepNum));
                 int attempt = Math.max(1, Math.min(2, firstRecovery.optInt("recoveryAttempt", 1)));
                 int maxAttempts = Math.max(1, Math.min(2, firstRecovery.optInt("maxAttempts", 2)));
-                boolean pcOnly =
-                        firstRecovery.optBoolean("pcOnly", false)
-                                || firstRecovery.optBoolean("sensitive", false);
+                boolean pcOnly = QuestionFacts.onlyAtPc(firstRecovery);
                 String failedTitle = clip(firstRecovery.optString("failedStepTitle", ""), 120);
                 String proposedTitle = clip(firstRecovery.optString("proposedStepTitle", ""), 120);
                 String stepDetail = !proposedTitle.isEmpty() ? proposedTitle : failedTitle;
@@ -458,6 +452,24 @@ final class CompanionStateStore {
             ed.putString(KEY_RECOVERY_PROPOSAL_ID, clip(proposalId, 80));
         }
         ed.putLong(KEY_UPDATED_AT, System.currentTimeMillis()).apply();
+    }
+
+    /** Everything one PC has told this phone, and what it was told: another PC starts afresh. */
+    static void forgetPc(Context context) {
+        SharedPreferences p = prefs(context);
+        SharedPreferences.Editor ed =
+                p.edit()
+                        .remove(KEY_LAST_RECOVERY_NOTIFIED_ID)
+                        .remove(KEY_ACTIVE_OBJECTIVE_TITLE)
+                        .remove(KEY_PENDING_RECOVERY_STEP)
+                        .remove(KEY_QUEUED_TURN_COUNT)
+                        .remove(KEY_PRESENCE_LAST_POSTED)
+                        .remove(KEY_PRESENCE_PENDING_STATE)
+                        .remove(KEY_PRESENCE_PENDING_SINCE);
+        for (String key : p.getAll().keySet()) {
+            if (key.startsWith("state_") || key.startsWith("handoff_")) ed.remove(key);
+        }
+        ed.apply();
     }
 
     static void updatePendingHandoff(
@@ -593,14 +605,10 @@ final class CompanionStateStore {
             Context context,
             boolean enabled,
             String homeSsid,
-            String homeBssidHash,
             String homeBtName,
             long debounceMs) {
         SharedPreferences.Editor ed = prefs(context).edit().putBoolean(KEY_PRESENCE_ENABLED, enabled);
         if (homeSsid != null) ed.putString(KEY_PRESENCE_HOME_SSID, clip(homeSsid, 128));
-        if (homeBssidHash != null) {
-            ed.putString(KEY_PRESENCE_HOME_BSSID_HASH, clip(homeBssidHash, 64));
-        }
         if (homeBtName != null) ed.putString(KEY_PRESENCE_HOME_BT, clip(homeBtName, 128));
         if (debounceMs >= 0L) ed.putLong(KEY_PRESENCE_DEBOUNCE_MS, Math.min(debounceMs, 120_000L));
         ed.apply();
