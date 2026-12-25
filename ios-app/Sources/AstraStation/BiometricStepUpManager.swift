@@ -197,11 +197,12 @@ public final class BiometricStepUpManager: ObservableObject {
         let keyResult = await retrieveUnlockKeyWithBiometrics(reason: reason)
         switch keyResult {
         case let .success(key):
+            let giver = await store.credentials()?.pin
             return await policy.refreshFreshAuth(
                 unlockKey: key,
                 using: store,
                 onSessionUpdated: { handOver in
-                    await store.take(handOver)
+                    await store.take(handOver, from: giver)
                 },
                 transport: transport
             )

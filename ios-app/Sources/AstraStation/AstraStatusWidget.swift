@@ -277,7 +277,7 @@ public struct AstraStatusWidget: Widget {
 }
 
 #if canImport(AppIntents)
-/// iOS 18 Control Center, Lock Screen, and Action Button control launching local voice Push-to-Talk.
+/// iOS 18 Control Center, Lock Screen, and Action Button control that opens the app to talk to her.
 /// Never performs `pcOnly` approvals from the Lock Screen.
 @available(iOS 18.0, *)
 public struct AstraQuickVoiceControl: ControlWidget {
@@ -292,7 +292,7 @@ public struct AstraQuickVoiceControl: ControlWidget {
             }
         }
         .displayName("Talk to Astra")
-        .description("Opens Astra and listens, once you are signed in.")
+        .description("Opens Astra, where you can talk to her once you are signed in.")
     }
 }
 

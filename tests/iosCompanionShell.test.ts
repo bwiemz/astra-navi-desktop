@@ -162,6 +162,20 @@ describe("what the iPhone app puts into the Station's page", () => {
     ).toBe(false);
     expect(ask({})).toBe(false);
     expect(ask(undefined)).toBe(false);
+
+    // Where talking is offered, nothing is known of the page yet: the words promise only that
+    // one can talk there.
+    const intents = await app("AstraAppIntents.swift");
+    const talk = /struct StartVoicePttIntent[\s\S]*?\n\}\n/.exec(intents)?.[0] ?? "";
+    const widget = await app("AstraStatusWidget.swift");
+    const control = /struct AstraQuickVoiceControl[\s\S]*?\n\}\n/.exec(widget)?.[0] ?? "";
+    const home = await app("AstraStationApp.swift");
+    const hints = /private func talkIfAsked\(\) \{[\s\S]*?\n {4}\}\n/.exec(home)?.[0] ?? "";
+    for (const place of [talk, control, hints]) {
+      const words = [...place.matchAll(/"([^"\\]+)"/g)].map((found) => found[1]).join("\n");
+      expect(words).toMatch(/talk to her/);
+      expect(words).not.toMatch(/\blistens?\b|\blistening\b/);
+    }
   });
 });
 
@@ -201,8 +215,27 @@ describe("the iPhone and iPad app", () => {
     const home = await app("AstraStationApp.swift");
     // A link that comes while the phone is locked waits until its owner has unlocked it.
     expect(home).toMatch(/guard sheet == nil, isUnlocked \|\| !isPaired, let link = heldLink/);
-    // One PC's token is never sent to the next.
-    expect(model).toMatch(/if let current, current != pin \{[\s\S]*?await store\.forget\(\)/);
+    // One PC's token and unlock key are never for the next, also when the app has forgotten the
+    // one before (deleted and installed again: the Keychain stays).
+    expect(model).toMatch(
+      /if current != pin \{\s*await BiometricStepUpManager\.shared\.purgeUnlockKey\(\)\s*await store\.forget\(\)/,
+    );
+    const view = await app("StationWebView.swift");
+    expect(view).toContain(
+      "StationCredentialStore.deviceToken(for: pin, in: KeychainSecretStore())",
+    );
+    for (const [target, file] of [
+      ["AstraStation", "StationWebView.swift"],
+      ["AstraStation", "AstraStationApp.swift"],
+      ["AstraWatchStation", "WatchStationView.swift"],
+    ] as const) {
+      expect(await swift(target, file), file).not.toContain(
+        "StationCredentialStore.deviceTokenName",
+      );
+    }
+    // Messages that wait for the PC before are not sent to the next one, and the question says so.
+    expect(model.match(/await dropMessages\(for: current, unlessItIs: /g)).toHaveLength(2);
+    expect(await app("StationStateViews.swift")).toContain("delete the messages that wait for it");
   });
 
   it("forgets a PC with everything it knew of it", async () => {
@@ -211,8 +244,7 @@ describe("the iPhone and iPad app", () => {
     for (const part of [
       "purgeUnlockKey()",
       "StationCredentialStore.shared.forget()",
-      "outbox.remove(id: item.id)",
-      "removeOfflineTurns(",
+      "await outbox.removeAll()",
       "presence.enabled = false",
       "dropWhatThePCSaid()",
       'stationUrlString = ""',
@@ -222,9 +254,9 @@ describe("the iPhone and iPad app", () => {
     ]) {
       expect(forget, part).toContain(part);
     }
-    // The watch takes the empty address as the end of the pairing.
+    // The watch takes an empty address, and another PC, as the end of the pairing.
     expect(await watch("WatchStationView.swift")).toMatch(
-      /if address\.isEmpty \{\s*await StationCredentialStore\.shared\.forget\(\)/,
+      /if await StationCredentialStore\.shared\.follow\(address: address, pinHex: pinHex\) \{\s*await OfflineOutboxQueue\.shared\.removeAll\(\)/,
     );
   });
 
@@ -280,7 +312,7 @@ describe("questions of hers on a phone and a watch", () => {
     const uses = [...view.matchAll(/\.astraDoubleTapPrimary\(enabled: ([^\n]+)\)/g)].map(
       (use) => use[1],
     );
-    expect(uses).toEqual(["page == Self.handoffTag", "isInFront"]);
+    expect(uses).toEqual(["page == WatchStationViewModel.handoffPage", "isInFront"]);
     const question =
       /private struct WatchQuestionPage: View \{[\s\S]*?\n\}\n/.exec(view)?.[0] ?? "";
     expect(question).toContain('Button("Don\'t allow")');
@@ -299,6 +331,36 @@ describe("questions of hers on a phone and a watch", () => {
     );
   });
 
+  it("says on the page itself what came of an answer given there", async () => {
+    const view = await watch("WatchStationView.swift");
+    // Written by the model only, and read through the one function that knows whose it is.
+    const read = [...view.matchAll(/\bbannerMessage\b(?! = )[^\n]*/g)].map((use) => use[0]);
+    expect(read).toEqual(["bannerMessage: String?", "bannerMessage : nil"]);
+    const shown = [...view.matchAll(/model\.result\(on: ([\w.]+)\)/g)].map((use) => use[1]);
+    expect(new Set(shown)).toEqual(
+      new Set([
+        "WatchStationViewModel.talkPage",
+        "WatchStationViewModel.handoffPage",
+        "WatchStationViewModel.statusPage",
+        "question.id",
+      ]),
+    );
+    // Each thing a person can do says first on which page it is done.
+    expect([...view.matchAll(/ begin\(on: ([^)]+)\)/g)].map((use) => use[1])).toEqual([
+      "question.id",
+      "Self.handoffPage",
+      "Self.talkPage",
+      "Self.talkPage",
+      "Self.talkPage",
+      "Self.statusPage",
+    ]);
+    // A result moves the buttons: for a moment they take no answer.
+    expect(view).toContain('.task(id: [question.id, result ?? ""])');
+    // Nothing on the watch sends what waits by itself, so nothing may say that it does.
+    expect(view).not.toMatch(/goes out|hears it when/);
+    expect(view.match(/outbox\.flush\(/g)).toHaveLength(1);
+  });
+
   it("shows a command whole or offers no yes", async () => {
     const card = await app("HybridRecoveryCardView.swift");
     const order = [
@@ -314,6 +376,12 @@ describe("questions of hers on a phone and a watch", () => {
     expect(places.every((place) => place >= 0)).toBe(true);
     expect(answer.lastIndexOf("buttons")).toBeGreaterThan(Math.max(...places));
     expect(card).not.toContain("lineLimit");
+    // The watch gives the reason that is true: too long to show is not "not for a watch".
+    const view = await watch("WatchStationView.swift");
+    expect(view).toMatch(/case \.atThePC:\s*elsewhere\([^\n]*WatchStationViewModel\.pcOnlyWords/);
+    expect(view).toMatch(
+      /case \.wholeAtThePC:\s*elsewhere\([^\n]*WatchStationViewModel\.cutShortWords/,
+    );
 
     // As long as the PC's own limit: a preview of that length may have been cut there.
     const inbox = await readFile(join(IOS, "..", "src", "core", "missionInbox.ts"), "utf8");
@@ -361,6 +429,28 @@ describe("how the Apple apps are built", () => {
       expect(project.split(`- path: AppEntries/${entry}`).length, entry).toBe(2);
       // The bundle builder has no `else`.
       expect(source, entry).not.toMatch(/@WidgetBundleBuilder[\s\S]*?else if #available/);
+    }
+  });
+
+  it("makes no main-actor object in a default argument, which Swift 5 mode refuses", async () => {
+    const sources = new Map<string, string>();
+    for (const target of ["AstraStationCore", "AstraStation", "AstraWatchStation"]) {
+      for (const file of await readdir(join(IOS, "Sources", target))) {
+        sources.set(file, await swift(target, file));
+      }
+    }
+    const onMain = [...sources.values()].flatMap((source) =>
+      [...source.matchAll(/^@MainActor\n(?:public )?(?:final class|struct) (\w+)/gm)].map(
+        (found) => found[1] ?? "",
+      ),
+    );
+    expect(onMain).toContain("WatchStationViewModel");
+    for (const [file, source] of sources) {
+      for (const [line, type] of source.matchAll(/^.*\w+: \w+ = (\w+)\(.*$/gm)) {
+        // A stored property is made where its object is made.
+        if (/\b(?:let|var) \w+: /.test(line)) continue;
+        expect(onMain, `${file}: ${line.trim()}`).not.toContain(type);
+      }
     }
   });
 

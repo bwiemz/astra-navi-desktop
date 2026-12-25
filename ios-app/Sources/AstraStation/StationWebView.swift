@@ -152,6 +152,8 @@ final class StationBridgeHandler: NSObject, WKScriptMessageHandler {
     /// The paired Station the web view was last sent to. Nil (an address that is not a
     /// Station's): nothing is listened to.
     var address: StationAddress?
+    /// The certificate of the PC that page is from.
+    var pin: StationPin?
     private weak var model: StationPageModel?
     private let onSignedIn: @MainActor () -> Void
 
@@ -178,8 +180,9 @@ final class StationBridgeHandler: NSObject, WKScriptMessageHandler {
         let signedIn = handOver.session != nil
         model?.setSignedIn(signedIn)
         let then = onSignedIn
+        let from = pin
         Task { @MainActor in
-            await StationCredentialStore.shared.take(handOver)
+            await StationCredentialStore.shared.take(handOver, from: from)
             if signedIn { then() }
         }
     }
@@ -190,6 +193,7 @@ final class StationBridgeHandler: NSObject, WKScriptMessageHandler {
 @MainActor
 final class StationCompanionHandler: NSObject, WKScriptMessageHandler {
     var address: StationAddress?
+    var pin: StationPin?
     /// Called when the token the page is seeded with has changed.
     var onTokenChanged: (@MainActor () -> Void)?
     private let onMessage: @MainActor (StationCompanionBridge.Message) -> Void
@@ -213,16 +217,17 @@ final class StationCompanionHandler: NSObject, WKScriptMessageHandler {
         else {
             return
         }
+        let from = pin
         switch said {
         case let .paired(deviceToken):
             Task { @MainActor in
-                await StationCredentialStore.shared.takeDeviceToken(deviceToken)
+                await StationCredentialStore.shared.takeDeviceToken(deviceToken, from: from)
                 self.onTokenChanged?()
                 self.onMessage(said)
             }
         case .unpaired:
             Task { @MainActor in
-                await StationCredentialStore.shared.forget()
+                await StationCredentialStore.shared.forget(from: from)
                 self.onTokenChanged?()
                 self.onMessage(said)
             }
@@ -270,6 +275,8 @@ struct StationWebView: UIViewRepresentable {
             ui = StationUIDelegate(address: address)
             bridge = StationBridgeHandler(address: address, model: view.model, onSignedIn: view.onSignedIn)
             companion = StationCompanionHandler(address: address, onMessage: view.onCompanionMessage)
+            bridge.pin = StationPin(view.pinnedSha256Hex)
+            companion.pin = bridge.pin
             biometricBridge = BiometricStepUpMessageHandler(address: address)
             arBridge = ARDeskMessageHandler(address: address, onCommand: view.onARCommand)
             loaded = view.url
@@ -282,7 +289,8 @@ struct StationWebView: UIViewRepresentable {
             controller.removeAllUserScripts()
             var sources: [String] = []
             if let address = StationAddress(url: loaded),
-               let token = KeychainSecretStore().read(StationCredentialStore.deviceTokenName),
+               let pin = StationPin(loadedPin),
+               let token = StationCredentialStore.deviceToken(for: pin, in: KeychainSecretStore()),
                let seed = StationCompanionBridge.seedScript(deviceToken: token, address: address)
             {
                 sources.append(seed)
@@ -365,7 +373,9 @@ struct StationWebView: UIViewRepresentable {
         )
         webView.navigationDelegate = coordinator.navigation
         coordinator.bridge.address = address
+        coordinator.bridge.pin = StationPin(pinnedSha256Hex)
         coordinator.companion.address = address
+        coordinator.companion.pin = coordinator.bridge.pin
         coordinator.biometricBridge.address = address
         coordinator.biometricBridge.webView = webView
         coordinator.arBridge.address = address

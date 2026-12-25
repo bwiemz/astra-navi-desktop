@@ -15,6 +15,8 @@ public struct WatchQuestion: Identifiable, Equatable, Sendable {
         case onThePhone
         /// Only the PC may decide it.
         case atThePC
+        /// The PC may have sent only the beginning of the command: it is whole only there.
+        case wholeAtThePC
         /// She has tried as often as she may: there is nothing left to answer.
         case nowhere
     }
@@ -62,7 +64,7 @@ public struct WatchQuestion: Identifiable, Equatable, Sendable {
         case let .recovery(proposal):
             if proposal.effectivePcOnly { return .atThePC }
             if !proposal.isWithinAttemptCap { return .nowhere }
-            if proposal.mayBeCutShort { return .atThePC }
+            if proposal.mayBeCutShort { return .wholeAtThePC }
         }
         return Self.fitsOnTwoPages(command) ? .here : .onThePhone
     }

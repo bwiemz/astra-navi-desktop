@@ -103,6 +103,7 @@ struct StationHomeView: View {
                     pairing: pairing,
                     isActive: sheet == nil && nextSheet == nil,
                     pairedAddress: isPaired ? stationUrlString : "",
+                    pairedPinHex: stationCertSha256,
                     onConfirm: { question in pair(question) }
                 )
             )
@@ -257,6 +258,7 @@ struct StationHomeView: View {
                         pairing: pairing,
                         isActive: true,
                         pairedAddress: isPaired ? stationUrlString : "",
+                        pairedPinHex: stationCertSha256,
                         onConfirm: { question in pair(question) }
                     )
                 )
@@ -348,6 +350,7 @@ struct StationHomeView: View {
                 return
             }
             if StationPin(paired.pinHex) != StationPin(stationCertSha256) { dropWhatThePCSaid() }
+            countWaiting()
             hint = nil
             stationCertSha256 = paired.pinHex
             stationUrlString = paired.addressText
@@ -366,10 +369,7 @@ struct StationHomeView: View {
             await BiometricStepUpManager.shared.purgeUnlockKey()
             await StationCredentialStore.shared.forget()
             await StationCredentialStore.shared.setStation(address: "", pinHex: "")
-            for item in await outbox.list() {
-                await outbox.remove(id: item.id)
-            }
-            await outbox.removeOfflineTurns(ids: Set(outbox.pendingOfflineTurns().map(\.id)))
+            await outbox.removeAll()
             presence.enabled = false
             dropWhatThePCSaid()
             pairing.startOver()
@@ -498,11 +498,12 @@ struct StationHomeView: View {
     }
 
     /// "Talk to Astra" from a widget, a control, a shortcut or a link. Only the page can
-    /// listen, and only for somebody who is signed in; until then this says what is missing.
+    /// listen, only for somebody who is signed in, and only if it knows how to start by itself:
+    /// until then this says what is left to do.
     private func talkIfAsked() {
         guard isPaired, isUnlocked, AstraTalkWish.pending.isFresh() else { return }
         guard page.signedIn else {
-            if page.phase == .ready { hint = "Sign in, then she listens." }
+            if page.phase == .ready { hint = "Sign in, then tap the microphone to talk to her." }
             return
         }
         guard AstraTalkWish.pending.take() else { return }

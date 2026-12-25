@@ -8,11 +8,12 @@ struct PairingQuestionAlert: ViewModifier {
     /// Only the front-most screen asks; the ones below it stay quiet.
     let isActive: Bool
     let pairedAddress: String
+    let pairedPinHex: String
     let onConfirm: (StationPairingModel.Question) -> Void
 
     func body(content: Content) -> some View {
         content.alert(
-            pairedAddress.isEmpty ? "Connect to this PC?" : "Replace the paired PC?",
+            title,
             isPresented: Binding(
                 get: { isActive && pairing.question != nil },
                 set: { shown in if !shown { pairing.question = nil } }
@@ -20,7 +21,7 @@ struct PairingQuestionAlert: ViewModifier {
             presenting: pairing.question
         ) { question in
             Button("Cancel", role: .cancel) { pairing.question = nil }
-            Button(pairedAddress.isEmpty ? "Connect" : "Replace and connect") {
+            Button(isAnotherPC(question) ? "Replace and connect" : "Connect") {
                 pairing.question = nil
                 onConfirm(question)
             }
@@ -29,26 +30,38 @@ struct PairingQuestionAlert: ViewModifier {
         }
     }
 
+    private var title: String {
+        guard !pairedAddress.isEmpty, let question = pairing.question else { return "Connect to this PC?" }
+        return isAnotherPC(question) ? "Replace the paired PC?" : "Connect to your PC again?"
+    }
+
+    /// The same PC may only have got another address, at home or in a private network.
+    private func isAnotherPC(_ question: StationPairingModel.Question) -> Bool {
+        !pairedAddress.isEmpty && StationPin(question.pinHex) != StationPin(pairedPinHex)
+    }
+
     private func words(for question: StationPairingModel.Question) -> String {
+        let pin = question.pinHex
         let address: String
-        let pin: String
         let mesh: PrivateMeshKind?
         switch question {
         case let .link(link):
             address = link.addressText
-            pin = link.pin.hex
             mesh = link.mesh
         case let .typed(paired):
             address = paired.addressText
-            pin = paired.pinHex
             mesh = paired.mesh
         }
         var lines = ["Address: \(address)"]
         if let mesh { lines.append("Private network: \(mesh.displayName)") }
         lines.append("Fingerprint: \(pin.prefix(8).uppercased())\u{2026}\(pin.suffix(8).uppercased())")
         lines.append("Compare it with the one on your PC.")
-        if !pairedAddress.isEmpty {
-            lines.append("This phone will forget \(pairedAddress), and you sign in again.")
+        if isAnotherPC(question) {
+            lines.append(
+                "This phone will forget \(pairedAddress) and delete the messages that wait for it. You sign in again."
+            )
+        } else if !pairedAddress.isEmpty {
+            lines.append("It is the PC you have paired already. You sign in again.")
         }
         return lines.joined(separator: "\n")
     }

@@ -33,11 +33,14 @@ public final class WatchStationViewModel: ObservableObject {
     /// What came of the last thing the person did. It stays until it is closed or the next
     /// thing is done; looking at the PC again does not take it away.
     @Published public private(set) var bannerMessage: String?
+    /// The page that thing was done on.
+    @Published private var resultPage = WatchStationViewModel.talkPage
     /// Why the PC can't be asked, or nil. Changes by itself.
     @Published public private(set) var reachNotice: String?
     @Published public private(set) var isRecording = false
     @Published public private(set) var isSpeaking = false
     @Published public private(set) var queuedOutboxCount = 0
+    @Published private(set) var isSendingOutbox = false
     @Published public var localQuietMode: Bool {
         didSet { sharedDefaults?.set(localQuietMode, forKey: Self.quietKey) }
     }
@@ -47,7 +50,18 @@ public final class WatchStationViewModel: ObservableObject {
     public let audio = WatchAudioBridge()
 
     static let pcOnlyWords = "Approve on PC only: this touches something a watch may not decide."
+    static let cutShortWords = "The command is too long to show here whole."
     private static let unreachableWords = "Your PC didn't answer."
+    private static let notPairedWords = "Open Astra on your iPhone and sign in there once."
+    /// Nothing here sends what waits by itself: that is a button on the last page.
+    private static let answerWaitsWords =
+        "Your PC didn't answer. Your answer waits here: send it on the last page when your PC is back."
+    private static let wordsWaitWords =
+        "Your PC didn't answer. What you said waits here: send it on the last page when your PC is back."
+
+    static let talkPage = "talk"
+    static let handoffPage = "handoff"
+    static let statusPage = "status"
     private static let quietKey = "astra_watch_quiet"
 
     private let sharedDefaults = UserDefaults(suiteName: CompanionWidgetSnapshot.appGroupSuite)
@@ -95,7 +109,20 @@ public final class WatchStationViewModel: ObservableObject {
     }
 
     var pages: [String] {
-        questions.map(\.id) + (pendingHandoff == nil ? [] : ["handoff"])
+        questions.map(\.id) + (pendingHandoff == nil ? [] : [Self.handoffPage])
+    }
+
+    /// What came of the last thing done, for the page it was done on. Once that page is gone
+    /// the first one says it, which is where the person is brought then.
+    func result(on page: String) -> String? {
+        let isThere = resultPage == Self.statusPage || pages.contains(resultPage)
+        return page == (isThere ? resultPage : Self.talkPage) ? bannerMessage : nil
+    }
+
+    /// The next thing is being done: the last result is over.
+    private func begin(on page: String) {
+        bannerMessage = nil
+        resultPage = page
     }
 
     func isBusy(_ question: WatchQuestion) -> Bool {
@@ -139,7 +166,7 @@ public final class WatchStationViewModel: ObservableObject {
     func answer(_ question: WatchQuestion, allow: Bool) async {
         // The page offers no answer then; this keeps it so whatever the page does.
         guard question.place == .here else { return }
-        bannerMessage = nil
+        begin(on: question.id)
         switch question.source {
         case let .approval(card): await decide(card: card, allow: allow)
         case let .recovery(proposal): await decideRecovery(proposal: proposal, allow: allow)
@@ -227,7 +254,7 @@ public final class WatchStationViewModel: ObservableObject {
             isReachable = false
             pendingHandoff = nil
             state = nil
-            reachNotice = "Open Astra on your iPhone and sign in there once."
+            reachNotice = Self.notPairedWords
         case let .signInRequired(reason):
             viaPhoneRelay = false
             isReachable = false
@@ -276,6 +303,7 @@ public final class WatchStationViewModel: ObservableObject {
     /// 1-tap *"Continue with Astra"* handoff claim (`POST /api/handoff { action: "claim" }`).
     public func claimHandoff(_ card: PendingHandoffCard) async {
         guard !handoffBusy else { return }
+        begin(on: Self.handoffPage)
         handoffBusy = true
         defer { handoffBusy = false }
 
@@ -313,7 +341,7 @@ public final class WatchStationViewModel: ObservableObject {
         case let .ownerOnlyForbidden(reason):
             bannerMessage = reason
         case .unpaired:
-            bannerMessage = OfflineOutboxQueue.notPairedNotice
+            bannerMessage = Self.notPairedWords
         case let .refused(_, reason):
             bannerMessage = reason
         case .unreachable:
@@ -381,7 +409,7 @@ public final class WatchStationViewModel: ObservableObject {
         case .inFlight:
             break
         case .queuedOffline:
-            bannerMessage = "Your PC didn't answer. Your answer goes out when it is back."
+            bannerMessage = Self.answerWaitsWords
         case .invalidApprovalId:
             bannerMessage = "This question can't be answered here."
         case let .pcOnlyApproval(reason):
@@ -389,7 +417,7 @@ public final class WatchStationViewModel: ObservableObject {
         case .freshBiometricRequired:
             bannerMessage = "Confirm on your iPhone that it's you, then answer again."
         case .unpaired:
-            bannerMessage = OfflineOutboxQueue.notPairedNotice
+            bannerMessage = Self.notPairedWords
         case let .signInRequired(reason):
             bannerMessage = reason
         case let .refused(_, reason):
@@ -428,7 +456,7 @@ public final class WatchStationViewModel: ObservableObject {
             }
             #endif
             if await outbox.enqueueApproval(id: card.id, allow: allow, title: card.title) != nil {
-                bannerMessage = "Your PC didn't answer. Your answer goes out when it is back."
+                bannerMessage = Self.answerWaitsWords
             } else {
                 bannerMessage = reason
             }
@@ -486,7 +514,7 @@ public final class WatchStationViewModel: ObservableObject {
             bannerMessage = reason
             await refresh()
         case .failure(.unpaired):
-            bannerMessage = OfflineOutboxQueue.notPairedNotice
+            bannerMessage = Self.notPairedWords
         case let .failure(.refused(_, reason)):
             bannerMessage = reason
         case .failure(.unreachable):
@@ -523,7 +551,7 @@ public final class WatchStationViewModel: ObservableObject {
 
     /// Toggles voice Push-to-Talk recording and uploads the clip on stop.
     public func toggleVoicePushToTalk() async {
-        bannerMessage = nil
+        begin(on: Self.talkPage)
         if audio.isRecording {
             await sendRecording()
         } else {
@@ -542,6 +570,7 @@ public final class WatchStationViewModel: ObservableObject {
 
     /// Also when the longest time is over: what was said until then is sent, not lost.
     private func sendRecording() async {
+        begin(on: Self.talkPage)
         guard let wav = audio.stopRecording() else {
             bannerMessage = audio.lastError ?? "Nothing was heard. Try again."
             return
@@ -555,7 +584,7 @@ public final class WatchStationViewModel: ObservableObject {
         let prompt = quickPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !prompt.isEmpty, !pttBusy else { return }
         quickPrompt = ""
-        bannerMessage = nil
+        begin(on: Self.talkPage)
         pttBusy = true
         defer { pttBusy = false }
 
@@ -636,9 +665,9 @@ public final class WatchStationViewModel: ObservableObject {
             lastReply = response.reply ?? "She heard you and answers at your PC."
             bannerMessage = nil
         case .queuedOffline:
-            bannerMessage = "Your PC didn't answer. She hears it when it is back."
+            bannerMessage = Self.wordsWaitWords
         case .unpaired:
-            bannerMessage = OfflineOutboxQueue.notPairedNotice
+            bannerMessage = Self.notPairedWords
         case let .signInRequired(reason):
             bannerMessage = reason
         case let .payloadInvalid(reason):
@@ -652,12 +681,18 @@ public final class WatchStationViewModel: ObservableObject {
 
     /// Flushes queued approvals, messages, and offline turns once connected.
     public func flushOutbox() async {
+        guard !isSendingOutbox else { return }
+        begin(on: Self.statusPage)
+        isSendingOutbox = true
+        defer { isSendingOutbox = false }
         let flushed = await outbox.flush(using: credentialStore)
         _ = await approvalClient.flushOfflineTurns(from: outbox, using: credentialStore)
         queuedOutboxCount = await outbox.list().count
         if let notice = flushed.notice {
             bannerMessage = notice
-        } else if flushed.sent > 0 {
+        } else if queuedOutboxCount > 0 {
+            bannerMessage = Self.unreachableWords
+        } else {
             bannerMessage = "Everything that waited is sent."
         }
         await refresh()
@@ -737,36 +772,40 @@ private extension View {
 /// The pages of the watch: talk to her, go on from the PC, one page for each question of
 /// hers, and how things stand.
 public struct WatchStationView: View {
-    private static let talkTag = "talk"
-    private static let handoffTag = "handoff"
-    private static let statusTag = "status"
-
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model: WatchStationViewModel
-    @State private var page = WatchStationView.talkTag
+    @State private var page = WatchStationViewModel.talkPage
 
-    public init(model: WatchStationViewModel = WatchStationViewModel()) {
+    /// Not a default argument of the other one: that is worked out outside of the main actor,
+    /// where the model can't be made.
+    public init() {
+        _model = StateObject(wrappedValue: WatchStationViewModel())
+    }
+
+    public init(model: WatchStationViewModel) {
         _model = StateObject(wrappedValue: model)
     }
 
     public var body: some View {
         TabView(selection: $page) {
-            WatchTalkPage(model: model, isInFront: page == Self.talkTag)
-                .tag(Self.talkTag)
+            WatchTalkPage(model: model, isInFront: page == WatchStationViewModel.talkPage)
+                .tag(WatchStationViewModel.talkPage)
             if let card = model.pendingHandoff {
                 handoffPage(card)
-                    .tag(Self.handoffTag)
+                    .tag(WatchStationViewModel.handoffPage)
             }
             ForEach(model.questions) { question in
                 WatchQuestionPage(
                     question: question,
                     isBusy: model.isBusy(question),
+                    result: model.result(on: question.id),
+                    onCloseResult: { model.closeResult() },
                     onAnswer: { allow in Task { await model.answer(question, allow: allow) } }
                 )
                 .tag(question.id)
             }
             WatchStatusPage(model: model)
-                .tag(Self.statusTag)
+                .tag(WatchStationViewModel.statusPage)
         }
         .tabViewStyle(.page)
         .navigationTitle("Astra")
@@ -777,8 +816,10 @@ public struct WatchStationView: View {
         }
         .onChange(of: model.pages) { pages in
             // The page in front was answered or taken back: what came of it is on the first.
-            let isThere = pages.contains(page) || page == Self.talkTag || page == Self.statusTag
-            if !isThere { page = Self.talkTag }
+            let isThere = pages.contains(page)
+                || page == WatchStationViewModel.talkPage
+                || page == WatchStationViewModel.statusPage
+            if !isThere { page = WatchStationViewModel.talkPage }
         }
     }
 
@@ -793,12 +834,15 @@ public struct WatchStationView: View {
                     .font(WatchType.body)
                     .foregroundStyle(Color.watchSoft)
                     .fixedSize(horizontal: false, vertical: true)
+                if let result = model.result(on: WatchStationViewModel.handoffPage) {
+                    WatchResult(text: result, onClose: { model.closeResult() })
+                }
                 Button(model.handoffBusy ? "One moment" : "Go on here") {
                     Task { await model.claimHandoff(card) }
                 }
                 .buttonStyle(.watchMain)
                 .disabled(model.handoffBusy)
-                .astraDoubleTapPrimary(enabled: page == Self.handoffTag)
+                .astraDoubleTapPrimary(enabled: page == WatchStationViewModel.handoffPage)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 8)
@@ -826,7 +870,7 @@ private struct WatchTalkPage: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if let result = model.bannerMessage {
+                if let result = model.result(on: WatchStationViewModel.talkPage) {
                     WatchResult(text: result, onClose: { model.closeResult() })
                 }
 
@@ -886,14 +930,25 @@ private struct WatchTalkPage: View {
 private struct WatchQuestionPage: View {
     let question: WatchQuestion
     let isBusy: Bool
+    let result: String?
+    let onCloseResult: () -> Void
     let onAnswer: (Bool) -> Void
 
-    /// Buttons that appear under a finger already on its way down don't count.
+    /// Buttons that appear under a finger already on its way down don't count. A result that
+    /// comes or goes moves them too.
     @State private var isAwake = false
 
-    init(question: WatchQuestion, isBusy: Bool, onAnswer: @escaping (Bool) -> Void) {
+    init(
+        question: WatchQuestion,
+        isBusy: Bool,
+        result: String?,
+        onCloseResult: @escaping () -> Void,
+        onAnswer: @escaping (Bool) -> Void
+    ) {
         self.question = question
         self.isBusy = isBusy
+        self.result = result
+        self.onCloseResult = onCloseResult
         self.onAnswer = onAnswer
     }
 
@@ -918,7 +973,7 @@ private struct WatchQuestionPage: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 8)
         }
-        .task(id: question.id) {
+        .task(id: [question.id, result ?? ""]) {
             isAwake = false
             try? await Task.sleep(nanoseconds: 800_000_000)
             if !Task.isCancelled { isAwake = true }
@@ -945,6 +1000,9 @@ private struct WatchQuestionPage: View {
                     .foregroundStyle(Color.watchText)
                     .privacySensitive()
             }
+            if let result {
+                WatchResult(text: result, onClose: onCloseResult)
+            }
             Button("Don't allow") { onAnswer(false) }
                 .buttonStyle(.watchQuiet)
                 .disabled(isBusy || !isAwake)
@@ -955,6 +1013,8 @@ private struct WatchQuestionPage: View {
             elsewhere("Read it on your phone", "The command is too long for a watch.", "iphone")
         case .atThePC:
             elsewhere("Answer this at your PC", WatchStationViewModel.pcOnlyWords, "desktopcomputer")
+        case .wholeAtThePC:
+            elsewhere("Answer this at your PC", WatchStationViewModel.cutShortWords, "desktopcomputer")
         case .nowhere:
             elsewhere("She tried twice and stopped", "Look at it together at your PC.", "pause.circle")
         }
@@ -1006,11 +1066,15 @@ private struct WatchStatusPage: View {
                         .foregroundStyle(Color.watchSoft)
                         .privacySensitive()
                 }
+                if let result = model.result(on: WatchStationViewModel.statusPage) {
+                    WatchResult(text: result, onClose: { model.closeResult() })
+                }
                 if model.queuedOutboxCount > 0 {
-                    Button("Send what waits (\(model.queuedOutboxCount))") {
+                    Button(model.isSendingOutbox ? "Sending" : "Send what waits (\(model.queuedOutboxCount))") {
                         Task { await model.flushOutbox() }
                     }
                     .buttonStyle(.watchQuiet)
+                    .disabled(model.isSendingOutbox)
                 }
                 Toggle("No taps on the wrist", isOn: $model.localQuietMode)
                     .font(WatchType.body)
@@ -1119,15 +1183,15 @@ public final class WatchConnectivityBridge: NSObject, WCSessionDelegate, @unchec
         let handOver = StationPageBridge.handOver(from: context)
         Task {
             if let address, let pinHex {
-                await StationCredentialStore.shared.setStation(address: address, pinHex: pinHex)
-                // The phone was unpaired: the watch keeps no way in of its own.
-                if address.isEmpty {
-                    await StationCredentialStore.shared.forget()
+                // The phone was unpaired or has another PC now: the watch keeps no way in to the one
+                // before, and nothing that was meant for it.
+                if await StationCredentialStore.shared.follow(address: address, pinHex: pinHex) {
+                    await OfflineOutboxQueue.shared.removeAll()
                     CompanionWidgetSnapshot(displayStatus: .offline).save()
                 }
             }
             if let handOver {
-                await StationCredentialStore.shared.take(handOver)
+                await StationCredentialStore.shared.take(handOver, from: pinHex.flatMap { StationPin($0) })
             }
         }
     }
