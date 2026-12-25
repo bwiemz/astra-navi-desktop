@@ -114,8 +114,11 @@ describe("TurnQueue", () => {
   });
 });
 
-/** A stand-in llama-server: answers after `delayMs`, and logs its arguments and its overlap. */
-async function standIn(delayMs: number): Promise<{
+/**
+ * A stand-in llama-server: answers after `delayMs`, but never what is in `silent`, and logs its
+ * arguments and its overlap.
+ */
+async function standIn(delayMs: number, silent: string[] = []): Promise<{
   dir: string;
   bin: string;
   read(): Promise<{ args: string[]; most: number; asked: string[] }>;
@@ -144,6 +147,7 @@ async function standIn(delayMs: number): Promise<{
       `    now += 1; state.most = Math.max(state.most, now);`,
       `    const text = JSON.stringify(JSON.parse(body).messages);`,
       `    state.asked.push((text.match(/Q[0-9]/) ?? ["?"])[0]); save();`,
+      `    if (${JSON.stringify(silent)}.includes(state.asked.at(-1))) { now -= 1; return; }`,
       `    setTimeout(() => {`,
       `      now -= 1;`,
       `      res.writeHead(200, { "content-type": "application/json" });`,
@@ -247,6 +251,37 @@ describe.skipIf(process.platform === "win32")("overlapping pictures", () => {
     expect((await server.read()).asked).not.toContain("Q2");
     expect((await server.read()).asked).not.toContain("Q4");
     expect(sidecar.status().backoffActive).toBe(false);
+  });
+
+  it("answers those that waited behind one the server never answered", async () => {
+    const server = await standIn(1, ["Q1"]);
+    const sidecar = reader(server, ALL, 1_500);
+    const png = await picture();
+    const ask = (question: string): Promise<string | null> =>
+      sidecar.describeImage(png, { mode: "screen", question });
+    await ask("Q0");
+    const [first, ...others] = await Promise.allSettled(["Q1", "Q2", "Q3", "Q4"].map(ask));
+    expect(first?.status).toBe("rejected");
+    expect(others).toEqual(others.map(() => ({ status: "fulfilled", value: "seen" })));
+    expect(sidecar.status().backoffActive).toBe(false);
+  });
+
+  it("lets the others go when a second one in a row is not answered", async () => {
+    const server = await standIn(1, ["Q1", "Q2"]);
+    const sidecar = reader(server, ALL, 1_500);
+    const png = await picture();
+    const ask = (question: string): Promise<string | null> =>
+      sidecar.describeImage(png, { mode: "screen", question });
+    await ask("Q0");
+    const [first, second, ...others] = await Promise.allSettled(
+      ["Q1", "Q2", "Q3", "Q4"].map(ask),
+    );
+    expect([first?.status, second?.status]).toEqual(["rejected", "rejected"]);
+    expect(others).toEqual(others.map(() => ({ status: "fulfilled", value: null })));
+    expect((await server.read()).asked).toEqual(["Q0", "Q1", "Q2"]);
+    expect(sidecar.status().backoffActive).toBe(true);
+    // A new one is not sent either until the back-off is over.
+    expect(await ask("Q5")).toBeNull();
   });
 
   it("never sends an ambient look once a game began during its wait", async () => {
