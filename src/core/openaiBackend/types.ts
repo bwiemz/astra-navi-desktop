@@ -192,7 +192,10 @@ export interface ChatSessionLike {
   setChatHistory(items: ChatHistoryItem[]): void;
   prompt(text: string, options?: ChatSessionPromptOptions): Promise<string>;
   consumeDroppedExchanges?(): number;
-  /** `fixed` is what of `held` her instructions and tools take, where that is known. */
+  /**
+   * `fixed` is what of `held` her instructions and tools take, and `most` the most a request may
+   * take of `size` beside its reply, where that is known.
+   */
   meter?(): {
     input: number;
     output: number;
@@ -200,6 +203,7 @@ export interface ChatSessionLike {
     size: number;
     kept: number;
     fixed?: number;
+    most?: number;
   } | null;
   /**
    * Has the model read the conversation as it now stands, so that his next message finds it

@@ -406,6 +406,8 @@ export interface WireFoldOptions {
   triggerRatio?: number;
   /** Force folding of eligible completed sub-trajectories even below ceiling (explicit `fold`). */
   forceFold?: boolean;
+  /** Where sub-trajectories begin that were folded before: they are folded again, as they were. */
+  foldAgain?: readonly number[];
   /** Offered tools included when estimating active context size. */
   tools?: readonly unknown[];
   /** Optional custom branch label for folded digests. */
@@ -1111,7 +1113,8 @@ export function foldWireSubTrajectories<T extends FoldableWireMessage>(
       : DEFAULT_FOLD_TRIGGER_RATIO;
   const triggerTokens = Math.max(1_024, Math.floor(effectiveCeiling * triggerRatio));
 
-  if (!options.forceFold && rawTokensBefore < triggerTokens) {
+  const foldAgain = options.foldAgain ?? [];
+  if (!options.forceFold && rawTokensBefore < triggerTokens && foldAgain.length === 0) {
     return {
       messages: [...messages],
       folded: false,
@@ -1170,9 +1173,15 @@ export function foldWireSubTrajectories<T extends FoldableWireMessage>(
   let anyTainted = false;
   let branchIdx = findMaxExistingFoldBranchIndex(messages);
 
+  let more = options.forceFold === true;
+  let decided = more;
   for (const span of spans) {
-    if (!options.forceFold && runningEstimate <= targetTokens) {
-      break;
+    const again = foldAgain.includes(span.startIdx);
+    if (!again) {
+      // Whether it is time to fold more is asked once, with all that is folded already.
+      if (!decided) more = runningEstimate >= triggerTokens;
+      decided = true;
+      if (!more || (!options.forceFold && runningEstimate <= targetTokens)) break;
     }
     // Copy untouched messages before this span.
     for (let k = cursor; k < span.startIdx; k += 1) {
@@ -1191,7 +1200,7 @@ export function foldWireSubTrajectories<T extends FoldableWireMessage>(
       rawTokens: span.rawTokens,
     });
 
-    if (formatted.tokensSaved > 0 || options.forceFold) {
+    if (formatted.tokensSaved > 0 || options.forceFold || again) {
       // NEVER emit `<folded_branch>` digests as `role: "assistant"` messages (which trains
       // autoregressive models to echo `<folded_branch>` XML as their own reply!) and NEVER
       // inject mid-conversation `role: "system"` turns (rejected by Qwen/Gemma/Mistral Jinja

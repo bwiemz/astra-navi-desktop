@@ -251,6 +251,8 @@ function longestCommonPrefixLength(a: string, b: string): number {
  */
 export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpecLike> {
   private readonly sessionToolOrder: string[] = [];
+  /** The order of the tools before the conversation was rewritten. */
+  private earlierToolOrder: readonly string[] = [];
   private readonly sessionToolsByName = new Map<string, TTool>();
   /**
    * Append-only per-user-turn session-context pin map (`userTurnOrdinal -> dynamicTail`).
@@ -274,8 +276,19 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
   private dynamicLinesRelocated = 0;
   private readonly invalidationReasons: string[] = [];
 
+  /**
+   * For a conversation whose messages were rewritten: what was kept of them no longer holds. The
+   * tools stand before all of it, so those still offered stay in their order.
+   */
+  forgetMessages(): void {
+    const order = this.sessionToolOrder.length > 0 ? [...this.sessionToolOrder] : this.earlierToolOrder;
+    this.reset();
+    this.earlierToolOrder = order;
+  }
+
   /** Resets session KV tracking (e.g., on `newConversation()`). */
   reset(): void {
+    this.earlierToolOrder = [];
     this.sessionToolOrder.length = 0;
     this.sessionToolsByName.clear();
     this.pinnedTailByUserOrdinal.clear();
@@ -296,6 +309,26 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
     this.invalidationReasons.length = 0;
   }
 
+  /** What `stabilize` would make of a request that is not sent: nothing is kept of it. */
+  preview<TMsg extends FoldableWireMessage>(
+    input: StabilizeWireRequestInput<TMsg, TTool>,
+  ): StabilizeWireRequestOutput<TMsg, TTool> {
+    const twin = new SessionKvPrefixStabilizer<TTool>();
+    twin.earlierToolOrder = this.earlierToolOrder;
+    twin.sessionToolOrder.push(...this.sessionToolOrder);
+    for (const [name, tool] of this.sessionToolsByName) twin.sessionToolsByName.set(name, tool);
+    for (const [turn, tail] of this.pinnedTailByUserOrdinal) {
+      twin.pinnedTailByUserOrdinal.set(turn, tail);
+    }
+    twin.frozenBaseSystemPrompt = this.frozenBaseSystemPrompt;
+    twin.frozenNonDailySystemBody = this.frozenNonDailySystemBody;
+    twin.frozenDailySignature = this.frozenDailySignature;
+    twin.frozenMemoriesBlock = this.frozenMemoriesBlock;
+    twin.frozenSystemWithoutMemories = this.frozenSystemWithoutMemories;
+    twin.lastPinnedTail = this.lastPinnedTail;
+    return twin.stabilize(input);
+  }
+
   /**
    * Produces a KV-prefix-stabilized wire request (`messages` + canonical monotonic `tools`)
    * without mutating the caller's arrays.
@@ -311,7 +344,7 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
       input.canonicalizeToolSchemas === true
         ? canonicalizeToolSchemasForKvPrefix(input.tools)
         : input.tools.filter((t) => Boolean(t?.function?.name));
-    const incomingList: readonly TTool[] =
+    let incomingList: readonly TTool[] =
       input.canonicalizeToolSchemas === true || rawIncoming.length <= 1
         ? rawIncoming
         : (() => {
@@ -330,6 +363,11 @@ export class SessionKvPrefixStabilizer<TTool extends KvToolSpecLike = KvToolSpec
             );
             return [...coreSlice, ...nonCoreSlice];
           })();
+    if (this.sessionToolOrder.length === 0 && this.earlierToolOrder.length > 0) {
+      const place = new Map(this.earlierToolOrder.map((name, i) => [name, i]));
+      const placeOf = (tool: TTool): number => place.get(tool.function.name) ?? place.size;
+      incomingList = [...incomingList].sort((a, b) => placeOf(a) - placeOf(b));
+    }
     const incomingNames = new Set(incomingList.map((t) => t.function.name));
     let addedNewTools = false;
     let mutatedToolSchema = false;

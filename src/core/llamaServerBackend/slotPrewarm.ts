@@ -4,6 +4,12 @@ import { splitStaticSystemPrefix } from "../kvPrefix.ts";
 import { buildOpenAiToolNameMap } from "../openaiBackend.ts";
 import { chatSlotOf } from "./chatSlot.ts";
 import { newStepMetrics } from "./chatStep.ts";
+import {
+  fitRequest,
+  mostOfRequest,
+  spareForHisWords,
+  type RequestLimits,
+} from "./fitRequest.ts";
 import { promptTokensOf } from "./promptTokens.ts";
 import {
   DEFAULT_ACTIVE_TURN_DRAIN_MS,
@@ -35,9 +41,6 @@ export interface Slot0PrewarmHost {
     signal?: AbortSignal,
   ): Promise<Record<string, number>>;
 }
-
-/** How much of the context a conversation may take to be read ahead just as it will be sent. */
-const FITS_UNCUT = 0.8;
 
 /**
  * Computes a deterministic 16-hex SHA-256 fingerprint over the loaded model identity,
@@ -89,13 +92,46 @@ function stepBeforeHisMessage(
   };
 }
 
-async function readStart(
+/** That step, with the conversation made to fit as it will be for his message. */
+async function stepThatFits(
   host: Slot0PrewarmHost,
   conn: RunningConnection,
   start: Slot0PrewarmSpec,
   signal?: AbortSignal,
-): Promise<void> {
+): Promise<ManagedLlamaChatStepInput | null> {
   const step = stepBeforeHisMessage(conn, start, signal);
+  const promptTokens = promptTokensOf(conn, host.fetchImpl);
+  const limits = limitsOf(conn, start);
+  const fixed = promptTokens.fixed(step.messages, step.tools);
+  const instructions = step.messages.slice(0, 1);
+  const room =
+    mostOfRequest(limits, fixed !== null) -
+    (fixed ?? promptTokens.count(instructions, step.tools));
+  const spare = spareForHisWords(start.history ?? [], room);
+  const { messages, estimatedTokens } = await fitRequest(
+    promptTokens,
+    step.messages,
+    step.tools,
+    { ...limits, spare },
+    signal,
+  );
+  // Her instructions and tools alone can be too much for a small context.
+  return fixed !== null && estimatedTokens >= limits.contextTokens ? null : { ...step, messages };
+}
+
+function limitsOf(conn: RunningConnection, start: Slot0PrewarmSpec): RequestLimits {
+  return {
+    contextTokens: start.contextTokens ?? Math.max(2_048, conn.contextSize),
+    replyTokens: start.options?.maxTokens,
+    preRotCeilingTokens: start.options?.preRotCeilingTokens,
+  };
+}
+
+async function runReading(
+  host: Slot0PrewarmHost,
+  conn: RunningConnection,
+  step: ManagedLlamaChatStepInput,
+): Promise<void> {
   const metrics = newStepMetrics(conn);
   await host.runChatStep(conn, { ...step, captureStepMetrics: metrics });
   const { cacheN, promptN } = metrics.timings ?? { cacheN: null, promptN: null };
@@ -104,9 +140,28 @@ async function readStart(
   }
 }
 
+/** Has it read what his message goes on from. Where a conversation is cut takes the server's count. */
+async function readStart(
+  host: Slot0PrewarmHost,
+  conn: RunningConnection,
+  start: Slot0PrewarmSpec,
+  signal?: AbortSignal,
+): Promise<void> {
+  const { messages, tools } = stepBeforeHisMessage(conn, start);
+  const promptTokens = promptTokensOf(conn, host.fetchImpl);
+  const mayBeCut =
+    promptTokens.count(messages, tools) > mostOfRequest(limitsOf(conn, start), false);
+  if (mayBeCut && start.history?.length && promptTokens.fixed(messages, tools) === null) {
+    await runReading(host, conn, stepBeforeHisMessage(conn, { ...start, history: [] }, signal));
+  }
+  const step = await stepThatFits(host, conn, start, signal);
+  if (step) await runReading(host, conn, step);
+}
+
 /**
- * Has the server read ahead what his next message goes on from. Never in hands-off, beside a
- * game or during a turn; false when it was not done, or when he wrote before the end.
+ * Has the server read ahead what his next message goes on from, if that is not what it has read
+ * already. Never in hands-off, beside a game or during a turn; false when it was not done, or when
+ * he wrote before the end.
  */
 export async function readAheadIfIdle(
   host: Slot0PrewarmHost,
@@ -115,10 +170,14 @@ export async function readAheadIfIdle(
   signal: AbortSignal,
 ): Promise<boolean> {
   if (signal.aborted || host.isEffectiveHandsOff() || host.isGpuBusy()) return false;
-  return readStart(host, conn, start, signal).then(
-    () => true,
-    () => false,
-  );
+  try {
+    const step = await stepThatFits(host, conn, start, signal);
+    if (!step || signal.aborted) return false;
+    if (!chatSlotOf(conn).hasRead(step.messages, step.tools)) await runReading(host, conn, step);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -183,12 +242,6 @@ export async function executeSlot0PrefixPrewarm(
     }
   }
 
-  // A conversation that will be made to fit is sent in another form, which only his message shows.
-  const whole = stepBeforeHisMessage(conn, spec).messages;
-  const counted = promptTokensOf(conn, host.fetchImpl).count(whole, tools);
-  const fits = counted <= conn.contextSize * FITS_UNCUT;
-  const start = fits ? spec : { ...spec, history: [] };
-
   let tokenizeWarmed = false;
   const tokenizeTask =
     options.warmTokenize !== false
@@ -201,7 +254,7 @@ export async function executeSlot0PrefixPrewarm(
       : Promise.resolve();
 
   try {
-    await Promise.all([readStart(host, conn, start, options.signal), tokenizeTask]);
+    await Promise.all([readStart(host, conn, spec, options.signal), tokenizeTask]);
     if (options.signal?.aborted || host.isEffectiveHandsOff()) {
       return { warmed: false, skippedReason: "aborted", elapsedMs: elapsed() };
     }

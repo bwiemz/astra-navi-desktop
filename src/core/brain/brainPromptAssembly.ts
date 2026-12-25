@@ -394,7 +394,7 @@ export async function makeRoomInHistoryHelper(ctx: {
         },
         stop.signal,
       );
-      if (result.did === "nothing") return;
+      if (result.did === "nothing") break;
       // Held (`hold`): whatever holds her has waited for her saves, and a save now would come after.
       if (stop.signal.aborted || !ctx.canCommit() || ctx.getTurnsBegun() !== begun) return;
       // If a concurrent recovery merge or erasure changed history while compact() ran,
@@ -459,10 +459,11 @@ export async function makeRoomInHistoryHelper(ctx: {
           `\n[brain] made room (${result.did}): the conversation went from about ${result.tokensBefore} to ${result.tokensAfter} tokens`,
         );
       }
-      // It is written anew from the start, so it has to be read again: now, not when he writes.
-      await engine.readAhead?.(stop.signal);
-      return;
+      break;
     }
+    // Made smaller just now, or cut to fit when his next message comes, the conversation has to be
+    // read again from there: now, not when he writes.
+    await engine.readAhead?.(stop.signal);
   } catch (error) {
     console.warn("[brain] could not make room in the conversation:", error);
   } finally {
