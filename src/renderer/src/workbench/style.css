@@ -747,7 +747,7 @@ input.switch:disabled {
   background: var(--surface);
   text-align: center;
 }
-.empty .i {
+.empty > .i {
   color: var(--text-3);
 }
 .empty h3 {
@@ -760,13 +760,13 @@ input.switch:disabled {
 .empty button {
   margin-top: var(--s-2);
 }
-.empty.is-problem .i {
+.empty.is-problem > .i {
   color: var(--warn);
 }
 .empty.is-loading {
   background: transparent;
 }
-.empty.is-loading .i {
+.empty.is-loading > .i {
   animation: turn 1.2s linear infinite;
 }
 @keyframes turn {
