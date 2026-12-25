@@ -35,6 +35,8 @@ const REPEATED: readonly (readonly [what: string, start: string, again: string, 
   ["quotes that never close", "Replace foo with ", "\u201C ", ""],
   ["quotes with a sign right behind them", "", "`z`=> ", ""],
   ["labels", "", "this : ", "in a.txt"],
+  ["a list of things to write", "Write the ", "ab, ", " from a.json to b.md"],
+  ["a list of things to extract", "Extract ", "ab, ", " from a.json into b.md"],
   ["rules about lines that say nothing", "Set port to ", "lines 1-3 do not =>", " in a.txt"],
 ];
 

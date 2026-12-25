@@ -64,9 +64,8 @@ function onlyLines(part: string): string | null {
   return /^[\s([]*(?:(?:and|but|only|just|on|in|at|the)\s+)*\|\s*(?:only|please)?[\s.)\]]*$/i.test(around) ? part.slice(ref.start, ref.end) : null;
 }
 
-/** Joins two parts of one step, or returns null when they are two steps. */
+/** Joins two parts of one step, or returns null when they are two steps. `before` is no rule. */
 function joinParts(before: string, part: string, afterComma: boolean): string | null {
-  if (isNegativeClause(before)) return null;
   if (NOT_THESE_FILES_RE.test(part) && ANY_VERB_LEAD_RE.test(before) && NAMES_A_FILE_RE.test(before)) return `${before}, ${part}`;
   if (isNegativeClause(part)) return null;
   const lines = CHANGE_LEAD_RE.test(before) ? onlyLines(part) : null;
@@ -159,6 +158,8 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
   const out: string[] = [];
   let joinable = false;
   let restricted = false;
+  // A step that took in a part was no rule before, and neither was the part: a list of 500 words is read once.
+  let took = false;
   const segments = joinLeaveLists(splitGoalSegmentsDetailed(goal)).flatMap((segment) => {
     const excepts = isException(segment);
     return skip.has(segment.text.toLowerCase())
@@ -185,7 +186,8 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
       continue;
     }
     restricted = false;
-    const joined = joinable && previous !== undefined ? joinParts(previous, text, segment.afterComma) : null;
+    const joined = joinable && previous !== undefined && (took || !isNegativeClause(previous)) ? joinParts(previous, text, segment.afterComma) : null;
+    took = joined !== null;
     if (joined !== null) {
       out[out.length - 1] = joined;
       continue;
