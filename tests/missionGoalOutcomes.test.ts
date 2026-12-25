@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { resolveCowCommandExecutionPlan } from "../src/core/buildFixCowSandbox.ts";
 import { ExclusionPolicy } from "../src/core/exclusionPolicy.ts";
+import { decomposeNaturalLanguageGoal } from "../src/core/goalMissionDecomposer.ts";
 import { isSandboxMissing } from "../src/core/missionStaging.ts";
 import { git, makeMissionRig, runGoal, type MissionRig, type MissionRigOptions } from "./helpers/missionGoalRun.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -106,6 +107,42 @@ describe("every approval card says what will happen", () => {
     expect(cards[0]?.notes?.join(" ")).toContain("book a flight");
     expect(mission?.state).toBe("COMPLETED");
     expect(mission?.haltReason).toContain("book a flight");
+  });
+});
+
+describe("the words behind a command", () => {
+  const plan = (goal: string): { commands: unknown[]; leftOut: unknown; steps: number } => {
+    const { nodes } = decomposeNaturalLanguageGoal({ goal });
+    return {
+      commands: nodes.flatMap((n) => n.scopedInputs?.["command"] ?? []),
+      leftOut: nodes.find((n) => n.scopedInputs?.["leftOut"])?.scopedInputs?.["leftOut"],
+      steps: nodes.length,
+    };
+  };
+
+  it.each([
+    ["Run npm run lint and fix errors", "npm run lint", "fix errors"],
+    ["Run npm test and commit", "npm test", "commit"],
+    ["Run npm test and make sure port is 9000", "npm test", "make sure port is 9000"],
+    ["Run npm run build --prod", "npm run build", "--prod"],
+  ])("are named when no step covers them: %s", (goal, command, leftOut) => {
+    expect(plan(goal)).toEqual({ commands: [command], leftOut: [leftOut], steps: 1 });
+  });
+
+  it.each([
+    "Run npm test and verify it passes",
+    "Run npm test, then make sure it exits 0",
+    "Run npm test and make sure all tests still pass",
+    "Run npm test and tell me the result",
+    "Run npm test, please",
+  ])("are no missing step when they ask how it went: %s", (goal) => {
+    expect(plan(goal)).toEqual({ commands: ["npm test"], leftOut: undefined, steps: 1 });
+  });
+
+  it("stay part of the command, or become the next step, when they are that", () => {
+    expect(plan("Run node a.mjs --name one and two")).toEqual({ commands: ["node a.mjs --name one and two"], leftOut: undefined, steps: 1 });
+    expect(plan("Run npm test, then search for TODO in src")).toEqual({ commands: ["npm test"], leftOut: undefined, steps: 2 });
+    expect(plan("Run npm test and set port to 9000 in config.ini")).toMatchObject({ commands: ["npm test"], leftOut: undefined });
   });
 });
 

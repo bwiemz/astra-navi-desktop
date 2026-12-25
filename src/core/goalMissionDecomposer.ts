@@ -279,12 +279,36 @@ function extractCommandsFromClause(
       if (pkgScripts["check"]) tryAdd("npm run check");
       else if (pkgScripts["test"]) tryAdd("npm test");
     }
-    if (/\b(?:build\s+(?:the\s+)?(?:app|project|bundle)|compile)\b/i.test(clause)) {
+    if (/\b(?:build\s+(?:the\s+)?(?:app|project|bundle)|run\s+(?:the\s+|a\s+)?build|compile)\b/i.test(clause)) {
       if (pkgScripts["build"]) tryAdd("npm run build");
     }
   }
 
   return { commands: commands.slice(0, 4), blocked };
+}
+
+// Running a command already checks and reports how it ended.
+const ASKS_HOW_IT_WENT_RE = new RegExp(
+  "^(?:(?:and|then|also)\\s+)*(?:" +
+    [
+      "(?:verify|check|confirm|make\\s+sure|ensure|see)\\s+(?:(?:if|whether|that)\\s+)?(?:it|they|this|everything|all|(?:all\\s+)?(?:the\\s+)?(?:tests?|build|checks?|command))\\s+(?:(?:all|still|both)\\s+)*" +
+        "(?:pass|work|succeed|exit|run|finish|complete|build|compile|(?:is|are|was|were)\\s+(?:ok|okay|fine|green|clean|good|successful))",
+      "(?:verify|check|confirm|make\\s+sure|ensure|see)\\s+(?:that\\s+)?(?:there\\s+are\\s+)?(?:no\\s+errors?|nothing\\s+(?:fails?|breaks?|broke))\\b",
+      "(?:check|see|show|tell|report|print|give)\\s+(?:me\\s+|back\\s+)?(?:it|if|whether|how|what|the\\s+(?:results?|output|outcome|exit\\s+code))\\b",
+      "report\\s+back\\b",
+    ].join("|") +
+    ")",
+  "i",
+);
+
+/** "run npm run lint and fix errors" gives "fix errors": words behind a command that no step covers. */
+function wordsBehindCommands(clause: string, commands: readonly string[], hasCommand: (text: string) => boolean): string {
+  const end = Math.max(0, ...commands.map((c) => (clause.includes(c) ? clause.lastIndexOf(c) + c.length : 0)));
+  const behind = /(?:^\s+(?=-)|\s(?:and|then)\s+(?:(?:then|also)\s+)?)(\S.*)$/is.exec(maskQuotedText(clause).slice(end));
+  if (!behind?.[1]) return "";
+  const words = clause.slice(clause.length - behind[1].length).trim();
+  const covered = isManner(words) || isFiller(words) || ASKS_HOW_IT_WENT_RE.test(words) || hasCommand(words);
+  return covered ? "" : words;
 }
 
 function extractLoopbackHttpIntents(text: string): ExtractedHttpIntent[] {
@@ -766,6 +790,8 @@ export function decomposeNaturalLanguageGoal(
 
     // 3. Concrete command execution (ALWAYS approval-gated before spawning!)
     if (cmdRes.commands.length > 0) {
+      const more = wordsBehindCommands(clause, cmdRes.commands, (text) => extractCommandsFromClause(text, pkgScripts, constraints, workspaceRoot).commands.length > 0);
+      if (more) leftOut.push(more.slice(0, 160));
       for (const cmd of cmdRes.commands) {
         stepIndex += 1;
         detectedIntents.push(`run_command:${cmd}`);
@@ -802,6 +828,8 @@ export function decomposeNaturalLanguageGoal(
 
     // 4. A change that is not clear enough to make
     if (isFiller(clause)) continue;
+    const behindCommand = nodes.at(-1)?.scopedInputs?.["command"] !== undefined;
+    if (behindCommand && filesInClause.length === 0 && ASKS_HOW_IT_WENT_RE.test(clause)) continue;
     if (parsedEdit?.editIntentOnly && !looksOnly && !isManner(clause)) {
       const target = parsedEdit.editIntentOnly.targetPath;
       const blocked = target
