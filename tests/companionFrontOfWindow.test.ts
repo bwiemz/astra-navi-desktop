@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Element, HTMLButtonElement, HTMLElement, Window } from "happy-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PermissionRequest } from "../src/shared/ipc.ts";
+import { framedHeadTopPx } from "../src/shared/spatialStage.ts";
 import type { McpElicitationPendingPrompt } from "../src/shared/v6MountedIpc.ts";
 import { openCompanionPage, type CompanionPage } from "./helpers/rendererHarness.ts";
 import { testLimit } from "./helpers/testLimit.ts";
@@ -243,6 +244,18 @@ describe("the front of her window", { timeout: testLimit(60_000) }, () => {
       expect(focused(), mode).toBe("mission-hud-pause");
       enter(companion, false);
     }
+  });
+
+  it("gives her question the gap over her head, where nothing else floats then", async () => {
+    const companion = await open();
+    const overHer = (): number =>
+      Number.parseInt(companion.document.body.style.getPropertyValue("--over-her"), 10);
+    const usual = overHer();
+    await ask(companion);
+    expect(overHer()).toBe(usual - 26);
+    expect(overHer()).toBeGreaterThan(framedHeadTopPx(null));
+    await answered(companion);
+    expect(overHer()).toBe(usual);
   });
 
   it("offers hands off with the question itself", async () => {

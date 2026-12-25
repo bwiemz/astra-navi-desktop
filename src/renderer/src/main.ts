@@ -376,7 +376,9 @@ let reportedUiOpen: StageUiOpenState | null = null;
 const STAGE_HEIGHT_PX = 430;
 /** Kept free between the card that offers her a body and what stands above it: her dock fits in. */
 const ABOVE_FIRST_RUN = 40;
-/** How far her question comes down for them: through the gap over her head, into her hair at most. */
+/** How far her question comes down into the gap over her head, where nothing floats while she asks. */
+const QUESTION_GAP_PX = 26;
+/** The same with her plates in it: into her hair at most. */
 const PLATES_GAP_PX = 46;
 /** RB45: the app wants her balloon below her at this visit spot; `home` wants it above again. */
 let balloonBelowWanted = false;
@@ -497,14 +499,17 @@ function placeQuestion(): void {
 }
 
 /**
- * What stands over her head keeps to her height, or to the card that offers her a body. With her
- * plates in it, her question comes down into the gap where they float else, and keeps its room.
+ * What stands over her head keeps to her height, or to the card that offers her a body. Her
+ * question comes down into the gap where her dock and her plates float else, and has more room.
  */
 function placeOverHer(): void {
   const herTop = overHerPx(stage?.getFraming());
   const card = !standIn.hidden && firstRun.offsetHeight > 0;
   const above = card ? standIn.offsetHeight - firstRun.offsetTop + ABOVE_FIRST_RUN : 0;
-  const lower = Math.min(front.questionPlatesHeight(), PLATES_GAP_PX);
+  const lower =
+    front.now() === "question"
+      ? Math.max(QUESTION_GAP_PX, Math.min(front.questionPlatesHeight(), PLATES_GAP_PX))
+      : 0;
   document.body.style.setProperty("--over-her", `${Math.max(herTop, above) - lower}px`);
 }
 
