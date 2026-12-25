@@ -32,24 +32,26 @@ export interface SettledStretch {
   readonly over?: true;
 }
 
-const CONTROL_WORDS = ["system", "tool_call", "tool", "gbnf", "exec", "mcp10_bypass"] as const;
-const CONTROL_BLOCK_RE = /^\[\s*\/?(?:system|tool_call|tool|gbnf|exec|mcp10_bypass)(?![a-z])/i;
-/** The app's note of where something came from, which ends where its own bracket closes. */
-const PROVENANCE_BLOCK_RE = /^\[\s*(?:owner|household|quoted|external|astra)\s*:/i;
-/** "[Tools: ...]", which only counts when it is closed soon. */
-const CONTROL_LIKE_RE = /^\[(?:system|tool|gbnf|exec|mcp10_bypass)[^\]]{0,120}\]/i;
-/** The beginning of a tag that is not said, and what may stand in one and is read by itself. */
-const TAG_START_RE =
-  /^\[(?:system|tool|gbnf|exec|mcp10_bypass|\s*[a-z0-9_-]{2,24}\s*:|pause\s|\[\s*[a-z]{0,14}\s*$)/i;
-const OTHER_BLOCK_RE =
-  /<(?:think|thinking|tool_calls?|function_calls?)[\s:=/>]|<\|turn_eos\|>|```|\{/i;
-const MOOD_RE = /^\[\[\s*([a-z]{3,14})\s*\]\]/i;
-const HINT_RE = /^\[\s*(mood|tempo|energy)\s*:\s*([a-z0-9._-]{1,20})\s*\]/i;
+/** `[SYSTEM ...]` and its kind, and the app's note of where something came from: they may hold others. */
+const BLOCK_RE =
+  /^\[\s*(?:\/?(?:gbnf|mcp10_bypass|(?:system|tool_call|tool|exec)(?![a-z]))|(?:owner|household|quoted|external|astra)\s*:)/i;
+/** No longer title is looked for before `[SYSTEM ...` is taken for what it looks like. */
+const LONGEST_TITLE = 160;
+/** What has been written of a bracket may still become a tag, or a block. */
+const TAG_SO_FAR_RE =
+  /^\[(?:\s*\/?[a-z0-9_-]{0,24}\s*|\s*[a-z0-9_-]{2,24}\s*:[^\]]{0,80}|(?:system|tool|gbnf|exec|mcp10_bypass)[^\]]{0,120}|pause\s+\d*m?s?|\[\s*[a-z]{0,14}\s*)$/i;
+/** "[Tools ready]", "[note: ...]": taken out whole, but nothing is known of them until they close. */
+const TAG_RE =
+  /^\[(?:(?:system|tool|gbnf|exec|mcp10_bypass)[^\]]{0,120}|\s*[a-z0-9_-]{2,24}\s*:[^\]]{1,80})\]$/i;
+/** From here on it is a tag, once it closes. */
+const TAG_BEGAN_RE = /^\[(?:system|tool|gbnf|exec|mcp10_bypass|\s*[a-z0-9_-]{2,24}\s*:)/i;
+const MOOD_RE = /^\[\[\s*([a-z]{3,14})\s*\]\]$/i;
+const HINT_RE = /^\[\s*(mood|tempo|energy)\s*:\s*([a-z0-9._-]{1,20})\s*\]$/i;
 /** As it is written for a reader that keeps it: with nothing in it that would cut a sentence. */
 const HINT_TAG_RE = /\[(mood|tempo|energy):([a-z0-9.-]{1,20})\]/gi;
-const DIRECTIVE_RE = /^\[\s*[a-z0-9_-]{2,24}\s*:[^\]]{1,80}\]/i;
-const HALF_DIRECTIVE_RE = /^\[\s*[a-z0-9_-]{2,24}\s*:[^\]]{0,80}$/i;
-const DELIVERY_RE = /^\[(?:pause\s+\d+(?:ms|s)|sigh|whisper|emphasis|quiet)\]/i;
+const DELIVERY_RE = /^\[(?:pause\s+\d+(?:ms|s)|sigh|whisper|emphasis|quiet)\]$/i;
+/** A tag that the reply broke off in, beside the beginnings of those that are known by name. */
+const HALF_TAG_RE = /^\[(?:\[\s*[a-z]{0,14}\s*|[a-z0-9_-]{2,24}\s*:[^\]]{0,80}|pause\s+\d*m?s?)$/i;
 const VOICE_MARK = "[voice]";
 /** The marks the app puts before what it tells the model. */
 const APP_MARKS: readonly string[] = [
@@ -60,46 +62,65 @@ const APP_MARKS: readonly string[] = [
   VOICE_MARK,
   "[from another device]",
 ];
-/** A model that goes on by itself writes the next turn as the app would: label, mark, words. */
-const SPEAKER_LABELS = ["captain", "user", "owner"] as const;
-const SPEAKER_LABEL_RE = /^(?:captain|user|owner)\s*:?\s*/;
-/** Tags that are private even while their closing bracket is still missing. */
-const PRIVATE_TAG_STARTS = [
-  "[mood:",
-  "[tempo:",
-  "[energy:",
-  "[pause ",
+const NAMED_TAGS: readonly string[] = [
+  "[system",
+  "[tool_call",
+  "[gbnf",
+  "[exec",
+  "[mcp10_bypass",
   "[owner:",
   "[household:",
   "[quoted:",
   "[external:",
   "[astra:",
-] as const;
-const DELIVERY_TAGS = ["[sigh]", "[whisper]", "[emphasis]", "[quiet]"] as const;
-/** No tag above is longer: an opening bracket that has not closed by then is plain text. */
-const LONGEST_TAG = 256;
+  "[mood:",
+  "[tempo:",
+  "[energy:",
+  "[pause ",
+  "[sigh]",
+  "[whisper]",
+  "[emphasis]",
+  "[quiet]",
+];
+/** A model that goes on by itself writes the next turn as the app would: label, mark, words. */
+const SPEAKER_LABELS = ["captain", "user", "owner"] as const;
+const SPEAKER_LABEL_RE = /^(?:captain|user|owner)\s*:?\s*/;
 
-const PRIVATE_ELEMENTS = [
+/**
+ * What makes the bracket before it the title of a link: an address, or the number of one. After
+ * a tag there may be a word in brackets of either kind as well.
+ */
+const LINK_RE =
+  /^(?:\[\^?\d{0,3}\]|\(\s*(?:<?(?:[a-z][a-z0-9+.-]*:\/\/|mailto:|tel:|www\.)|\.{0,2}\/|#[a-z]|[^\s()<>]*\.[a-z][a-z0-9]{0,4}(?:[#?][^\s()<>]*)?(?:\)|\s+["'(])))/i;
+const LINK_SO_FAR_RE = /^(?:\[\^?\d{0,3}|\(\s*<?[^\s()<>]*>?\s*)?$/;
+const LONGEST_ADDRESS = 300;
+/** A link whose address nobody wants to hear. */
+const WEB_LINK_RE = /!?\[([^[\]]+)\]\(https?:\/\/[^\s)]+\)/g;
+
+const ELEMENT_RE = /^<(\/?)(think|thinking|tool_calls?|function_calls?)(?=[\s:=/>])/i;
+const ELEMENT_BEGINNINGS: readonly string[] = [
   "think",
   "thinking",
-  "tool_call",
   "tool_calls",
-  "function_call",
   "function_calls",
-] as const;
-const ELEMENT_OPEN_RE = /^<(think|thinking|tool_calls?|function_calls?)(?:[\s:=/][^>]*)?>/i;
-const ELEMENT_OPENING_RE = /^<(?:think|thinking|tool_calls?|function_calls?)(?:[\s:=/][^>]*)?$/i;
-const ELEMENT_CLOSE_RE = /^<\/(?:think|thinking|tool_calls?|function_calls?)\s*>/i;
-const ELEMENT_CLOSING_RE = /^<\/(?:think|thinking|tool_calls?|function_calls?)\s*$/i;
+].flatMap((name) => [`<${name}`, `</${name}`]);
+/** "a <think about it": words where the tag has its attributes. */
+const NO_ATTRIBUTE_RE = /^<\w+\s+[^\s=>]+\s/;
+/** These begin a block wherever they stand. The others are words where they stand in quotes. */
+const OPENS_EVEN_QUOTED: ReadonlySet<string> = new Set(["think", "tool_call", "function_call"]);
 const TOKEN_RE = /^<\|[a-z0-9_:-]{1,40}\|>/i;
 const TOKEN_START_RE = /^<\|[a-z0-9_:-]{0,40}\|?$/i;
 const SYS_OPEN = "<<sys>>";
 const SYS_CLOSE = "<</sys>>";
 const FENCE = "```";
+/** The first line of a block of code. Without its end it may also be words about the mark. */
+const FENCE_LINE_RE = /^```[^\s`]{0,40}[ \t]{0,8}(\n|$)/;
 /** An end that stands farther apart than this is none. */
 const LONGEST_END = 64;
 const MCP_NAME_RE = /^mcp:[a-z0-9_-]{1,32}\.[a-z0-9_-]{1,48}\b/i;
 const MCP_START_RE = /^mcp:[a-z0-9_-]{0,32}(?:\.[a-z0-9_-]{0,48})?$/i;
+const OPENING_QUOTE_RE = /["'`„“‘«「(]/;
+const CLOSING_QUOTE_RE = /["'`”“’»」)]/;
 
 /**
  * Keys that make a JSON object a tool call wherever they stand in it, without their underscores:
@@ -116,8 +137,10 @@ const TOOL_KEYS: ReadonlySet<string> = new Set([
   "arguments",
   "gbnf",
 ]);
-/** And those that make it one only as its first key: "name" is a key of ordinary data as well. */
-const FIRST_TOOL_KEYS: ReadonlySet<string> = new Set(["name"]);
+/** So does this as the first key, but only of the object it stands in: ordinary data has it as well. */
+const FIRST_TOOL_KEY = "name";
+/** What can be the first key of an object, so that a quoted "{" in a sentence begins none. */
+const FIRST_KEY_RE = /^[\w$@][^\n]{0,63}$/;
 
 /**
  * So many letters where JSON has no place for a word, and it is prose that only began like JSON.
@@ -138,10 +161,11 @@ class JsonReader {
   /** Null while it may still turn out to be anything. */
   verdict: "plain" | "tool" | null = null;
   closed = false;
-  /** Where its brackets stand. What it says of itself holds for whatever begins at one of them. */
+  /** Where its brackets stand that begin no tool call either, when it is plain. */
   readonly brackets: number[] = [];
-  /** The brackets still open, outermost first. */
-  private readonly open: string[] = [];
+  /** The lists around its objects, and the objects, that are open. */
+  private lists = 0;
+  private objects = 0;
   private inString = false;
   private escaped = false;
   private lastString = "";
@@ -153,17 +177,16 @@ class JsonReader {
   private word: "expected" | "stray" | null = null;
   private strayLetters = 0;
 
-  /** Whether words stood where JSON has no place for any. */
-  get hasStrayWords(): boolean {
-    return this.strayLetters > 0;
-  }
-
   read(char: string, at: number): void {
     if (this.inString) {
       if (this.escaped) this.escaped = false;
       else if (char === "\\") this.escaped = true;
       else if (char === '"') this.inString = false;
-      else if (this.lastString.length < 32) this.lastString += char;
+      else if (this.lastString.length < 64) this.lastString += char;
+      else if (this.expects !== null) this.verdict = "plain";
+      if (this.expects !== null && this.inString && !FIRST_KEY_RE.test(this.lastString)) {
+        this.verdict = "plain";
+      }
       return;
     }
     if (/\s/.test(char)) {
@@ -185,13 +208,13 @@ class JsonReader {
       this.hasValue = true;
     } else if (char === "[" || char === "{") {
       // Among stray words it is not known whose bracket this is.
-      if (this.verdict === null && !this.hasStrayWords) this.brackets.push(at);
-      this.open.push(char);
+      if (this.verdict === null && this.strayLetters === 0) this.brackets.push(at);
+      if (char === "{") this.objects += 1;
+      else if (this.objects === 0) this.lists += 1;
       this.firstKey = char === "{";
       this.hasValue = false;
     } else if (char === "]" || char === "}") {
-      this.close(char === "]" ? "[" : "{");
-      this.hasValue = true;
+      this.close(char);
     } else {
       if (char === ":" && this.lastString !== "") this.readKey();
       this.hasValue = false;
@@ -199,9 +222,25 @@ class JsonReader {
     this.lastString = "";
   }
 
+  /** A list whose end is missing: between its objects no words begin. */
+  isLeftWith(char: string): boolean {
+    return this.objects === 0 && this.hasValue && !this.inString && /\p{L}/u.test(char);
+  }
+
+  /** At the end of a reply: what never became whole was words all the same. */
+  isProse(written: string): boolean {
+    if (this.expects !== null) return /\W/.test(this.lastString);
+    return this.strayLetters > 0 && SENTENCE_ENDED_RE.test(written);
+  }
+
   private readKey(): void {
     const key = this.lastString.toLowerCase().replaceAll("_", "");
-    if (TOOL_KEYS.has(key) || (this.firstKey && FIRST_TOOL_KEYS.has(key))) this.verdict = "tool";
+    if (TOOL_KEYS.has(key)) this.verdict = "tool";
+    else if (this.firstKey && key === FIRST_TOOL_KEY) {
+      if (this.objects === 1) this.verdict = "tool";
+      // The rest may be said: this object is judged by itself.
+      else if (this.verdict === null && this.strayLetters === 0) this.brackets.pop();
+    }
     this.firstKey = false;
   }
 
@@ -213,13 +252,16 @@ class JsonReader {
     if (this.strayLetters >= LETTERS_OF_PROSE) this.verdict ??= "plain";
   }
 
-  /** One too many does not end a tool call: a model that miscounts goes on with the next key. */
-  private close(opened: "[" | "{"): void {
+  /**
+   * A model that miscounts writes one bracket too many or too few. Lists inside an object are not
+   * counted at all, so that none of theirs can end it, nor the list it stands in.
+   */
+  private close(char: "]" | "}"): void {
     this.firstKey = false;
-    const from = this.open.lastIndexOf(opened);
-    if (from === -1) return;
-    this.open.length = from;
-    if (from > 0) return;
+    this.hasValue = true;
+    if (char === "}" && this.objects > 0) this.objects -= 1;
+    else if (char === "]" && this.objects === 0) this.lists -= 1;
+    if (this.objects > 0 || this.lists > 0) return;
     this.closed = true;
     this.verdict ??= "plain";
   }
@@ -247,6 +289,16 @@ export function settledText(stretches: readonly SettledStretch[]): string {
 export function sayable(text: string): string {
   const reply = new SettledReply();
   return settledText([...reply.push(text), ...reply.end()]);
+}
+
+/** Links as the words of their titles, so that nobody after this takes "[Quiet](...)" for a tag. */
+export function withLinkTitles(text: string): string {
+  // The second time it finds those that had a picture for a title.
+  const read = text.replace(WEB_LINK_RE, "$1").replace(WEB_LINK_RE, "$1");
+  return read.replace(/(?<!\w)\[([^[\]]+)\]/g, (link, title: string, at: number) => {
+    const end = at + link.length;
+    return LINK_RE.test(read.slice(end, end + LONGEST_ADDRESS)) ? `${title} ` : link;
+  });
 }
 
 /** Takes the tags about mood, tempo and energy out of a text whose reader has kept them. */
@@ -308,10 +360,13 @@ export class SettledReply {
   private handedOut = 0;
   /** The blocks that have not ended, outermost first. */
   private readonly inside: Block[] = [];
-  /** The JSON `held` begins with, as far as it has been read, while it is undecided. */
-  private json: { readonly reader: JsonReader; read: number } | null = null;
+  /** What may be JSON, by its place in the reply, as far as it has been read while undecided. */
+  private json: { readonly from: number; readonly reader: JsonReader; read: number } | null = null;
   /** Brackets, by their place in the reply, that are known to begin no tool call. */
-  private readonly plainBrackets = new Set<number>();
+  private readonly notJson = new Set<number>();
+  /** And no tag, by itself or in another one. */
+  private readonly notTag = new Set<number>();
+  private readonly notTagInTag = new Set<number>();
   /** What comes next is the first word of a line: the model may go on with a turn not hers. */
   private lineBegins = false;
   private last = "";
@@ -343,7 +398,9 @@ export class SettledReply {
     this.handedOut = 0;
     this.inside.length = 0;
     this.json = null;
-    this.plainBrackets.clear();
+    this.notJson.clear();
+    this.notTag.clear();
+    this.notTagInTag.clear();
     this.lineBegins = false;
     this.last = "";
     this.isOver = false;
@@ -399,12 +456,11 @@ export class SettledReply {
           this.lineBegins = true;
           continue;
         }
-        decision = this.decide(this.held.slice(at), at, ended);
+        decision = this.decide(at, ended);
       }
       if (decision === "wait") break;
       if (decision.as === "text") {
         at += decision.take;
-        this.json = null;
         continue;
       }
       const { take } = decision;
@@ -421,7 +477,6 @@ export class SettledReply {
         else if (isReasoning(decision.as)) handOut(take, "", { raw: "", dropped: true });
         else handOut(take, " ", { dropped: true });
       }
-      this.json = null;
     }
     // What is before `at` is settled, what is after it may be the beginning of something.
     if (this.inside.length === 0) handOut(at, this.held.slice(0, at));
@@ -453,6 +508,7 @@ export class SettledReply {
         if (!ended && mark.startsWith(there)) return { length: at, next: "wait" };
       }
       if (block.kind === "json") {
+        if (block.json.isLeftWith(char)) return { length: at, next: "close" };
         block.json.read(char, this.handedOut + at);
         at += 1;
         if (block.json.closed) return { length: at, next: "close" };
@@ -460,7 +516,6 @@ export class SettledReply {
       }
       const found = this.decideInside(block, char, at, ended);
       if (found === "wait") return { length: at, next: "wait" };
-      this.json = null;
       if (found === "text") {
         at += 1;
         continue;
@@ -500,84 +555,122 @@ export class SettledReply {
       if (mayGoOn && closer.startsWith(lower)) return "wait";
       if (block.kind === "fence") return "text";
     } else if (block.kind === "rest") return "text";
-    const decision = this.decide(this.held.slice(at), at, ended);
-    if (decision === "wait") return "wait";
-    if (decision.as === "text" || decision.as === "tag") return "text";
-    // The end of the reply has been looked for before.
-    return { take: decision.take, as: decision.as === "over" ? "nothing" : decision.as };
+    const decision = this.decide(at, ended);
+    if (decision === "wait" || decision === ONE_CHARACTER)
+      return decision === "wait" ? "wait" : "text";
+    // The end of the reply has been looked for before, and nothing is kept in here.
+    const { take, as } = decision;
+    return { take, as: typeof as === "string" ? "nothing" : as };
   }
 
-  /** What the text beginning with `text`, at `at` in `held`, turns out to be. */
-  private decide(text: string, at: number, ended: boolean): Decision {
-    switch (text[0]) {
+  /** What the text at `at` in `held` turns out to be, by itself or `inTag`. */
+  private decide(at: number, ended: boolean, inTag = false): Decision {
+    switch (this.held[at]) {
       case "<":
-        return this.decideAngle(text, ended);
+        return this.decideAngle(at, ended);
       case "[":
-        return this.decideJson(at, ended) ?? this.decideBracket(text, ended);
+        return this.decideJson(at, ended) ?? this.decideBracket(at, ended, inTag);
       case "{":
         return this.decideJson(at, ended) ?? ONE_CHARACTER;
       case "`":
-        if (text.startsWith(FENCE)) return { take: FENCE.length, as: { kind: "fence" } };
-        return !ended && FENCE.startsWith(text) ? "wait" : ONE_CHARACTER;
+        return this.decideFence(at, ended, inTag);
       default:
-        return this.decideServerTool(text, at, ended);
+        return this.decideServerTool(at, ended);
     }
   }
 
-  private decideAngle(text: string, ended: boolean): Decision {
-    const lower = text.slice(0, 32).toLowerCase();
-    const rest: Decision = ended ? { take: text.length, as: "nothing" } : "wait";
+  private charBefore(at: number): string {
+    return at === 0 ? this.last : (this.held[at - 1] ?? "");
+  }
+
+  /** Whether the mark from `from` to `to` stands in quotes by itself: it is spoken of, not used. */
+  private isQuoted(from: number, to: number): boolean {
+    return (
+      OPENING_QUOTE_RE.test(this.charBefore(from)) && CLOSING_QUOTE_RE.test(this.held[to] ?? "")
+    );
+  }
+
+  private decideAngle(at: number, ended: boolean): Decision {
+    const head = this.held.slice(at, at + LONGEST_END);
+    const lower = head.toLowerCase();
+    const rest: Decision = ended ? { take: this.held.length - at, as: "nothing" } : "wait";
     if (lower.startsWith("<|")) {
-      const token = TOKEN_RE.exec(text);
-      if (token?.[0].toLowerCase() === REALTIME_VENUS_TURN_EOS_TOKEN) {
-        return { take: token[0].length, as: "over" };
-      }
-      if (token) return { take: token[0].length, as: "nothing" };
-      return TOKEN_START_RE.test(text) ? rest : ONE_CHARACTER;
+      const token = TOKEN_RE.exec(lower)?.[0];
+      if (token)
+        return {
+          take: token.length,
+          as: token === REALTIME_VENUS_TURN_EOS_TOKEN ? "over" : "nothing",
+        };
+      return TOKEN_START_RE.test(lower) ? rest : ONE_CHARACTER;
     }
-    if (lower.startsWith(SYS_OPEN)) return { take: SYS_OPEN.length, as: { kind: "sys" } };
     if (lower.startsWith(SYS_CLOSE)) return { take: SYS_CLOSE.length, as: "nothing" };
-    const open = ELEMENT_OPEN_RE.exec(text);
-    if (open?.[1]) {
-      const take = open[0].length;
-      // "<think/>" holds nothing.
-      if (open[0].endsWith("/>")) return { take, as: "nothing" };
-      return { take, as: { kind: "element", name: open[1].toLowerCase() } };
+    if (lower.startsWith(SYS_OPEN)) return this.opened(at, SYS_OPEN.length, { kind: "sys" }, ended);
+    const element = ELEMENT_RE.exec(head);
+    if (!element) {
+      return startsOneOf([SYS_OPEN, SYS_CLOSE, ...ELEMENT_BEGINNINGS], lower)
+        ? rest
+        : ONE_CHARACTER;
     }
-    const close = ELEMENT_CLOSE_RE.exec(text);
-    if (close) return { take: close[0].length, as: "nothing" };
-    const mayBecomeOne =
-      ELEMENT_OPENING_RE.test(text) ||
-      ELEMENT_CLOSING_RE.test(text) ||
-      startsOneOf([SYS_OPEN, SYS_CLOSE], lower) ||
-      startsOneOf(
-        PRIVATE_ELEMENTS.map((name) => `<${name}`),
-        lower,
-      ) ||
-      startsOneOf(
-        PRIVATE_ELEMENTS.map((name) => `</${name}`),
-        lower,
-      );
-    return mayBecomeOne ? rest : ONE_CHARACTER;
+    const close = this.held.indexOf(">", at);
+    if (close === -1) {
+      return ended && NO_ATTRIBUTE_RE.test(head) ? ONE_CHARACTER : rest;
+    }
+    const take = close + 1 - at;
+    const name = (element[2] ?? "").toLowerCase();
+    if (element[1]) {
+      const inIt = this.held.slice(at + element[0].length, close);
+      return inIt.trim() === "" ? { take, as: "nothing" } : ONE_CHARACTER;
+    }
+    // "<think/>" holds nothing.
+    if (this.held[close - 1] === "/") return { take, as: "nothing" };
+    const as: Block = { kind: "element", name };
+    return OPENS_EVEN_QUOTED.has(name) ? { take, as } : this.opened(at, take, as, ended);
+  }
+
+  /** The beginning of a block, unless it is only spoken of. */
+  private opened(at: number, take: number, as: Block, ended: boolean): Decision {
+    if (at + take === this.held.length && !ended && OPENING_QUOTE_RE.test(this.charBefore(at))) {
+      return "wait";
+    }
+    return this.isQuoted(at, at + take) ? ONE_CHARACTER : { take, as };
+  }
+
+  private decideFence(at: number, ended: boolean, inTag: boolean): Decision {
+    const text = this.held.slice(at, at + FENCE.length);
+    if (text !== FENCE) return !ended && FENCE.startsWith(text) ? "wait" : ONE_CHARACTER;
+    const line = FENCE_LINE_RE.exec(this.held.slice(at, at + LONGEST_END));
+    if (line?.[1]) return { take: FENCE.length, as: { kind: "fence" } };
+    if (line) return ended ? { take: line[0].length, as: "nothing" } : "wait";
+    const close = this.held.indexOf(FENCE, at + FENCE.length);
+    if (close === -1 && !ended) return "wait";
+    if (close === -1) {
+      // By itself it is only a mark. In something private it is not known what it was to hide.
+      const isPrivate = inTag || this.inside.length > 0;
+      if (isPrivate) return { take: this.held.length - at, as: "nothing" };
+      return { take: FENCE.length, as: "text" };
+    }
+    return { take: close + FENCE.length - at, as: this.keepsOwnTags ? "text" : "nothing" };
   }
 
   /** Null when this is no JSON object, nor a list of them. */
   private decideJson(at: number, ended: boolean): Decision | null {
-    if (this.plainBrackets.has(this.handedOut + at)) return null;
-    const json = (this.json ??= { reader: new JsonReader(), read: 0 });
+    const from = this.handedOut + at;
+    if (this.notJson.has(from)) return null;
+    if (this.json?.from !== from) this.json = { from, reader: new JsonReader(), read: 0 };
+    const { json } = this;
     const { reader } = json;
     let over = false;
     while (reader.verdict === null && at + json.read < this.held.length) {
-      const from = at + json.read;
-      const char = this.held[from] ?? "";
+      const next = at + json.read;
+      const char = this.held[next] ?? "";
       if (char === "<") {
         const mark = REALTIME_VENUS_TURN_EOS_TOKEN;
-        const there = this.held.slice(from, from + mark.length).toLowerCase();
+        const there = this.held.slice(next, next + mark.length).toLowerCase();
         over = there === mark;
         if (over) break;
         if (!ended && mark.startsWith(there)) return "wait";
       }
-      reader.read(char, this.handedOut + from);
+      reader.read(char, this.handedOut + next);
       json.read += 1;
     }
     if (reader.verdict === "tool") {
@@ -586,61 +679,106 @@ export class SettledReply {
     if (reader.verdict === null) {
       if (!over && !ended) return "wait";
       // Half an object at the end of a reply: there is no telling what it was going to be.
-      const isProse =
-        reader.hasStrayWords && SENTENCE_ENDED_RE.test(this.held.slice(at, at + json.read));
-      if (!isProse) return { take: json.read, as: "nothing" };
+      if (!reader.isProse(this.held.slice(at, at + json.read))) {
+        return { take: json.read, as: "nothing" };
+      }
     }
-    for (const bracket of reader.brackets) this.plainBrackets.add(bracket);
-    this.json = null;
+    for (const bracket of reader.brackets) this.notJson.add(bracket);
     return null;
   }
 
-  private decideBracket(all: string, ended: boolean): Decision {
-    const text = all.slice(0, LONGEST_TAG);
-    const start = text.replace(/^\[\s*\/?/, "[").toLowerCase();
-    const mayBeControl = startsOneOf(
-      CONTROL_WORDS.map((word) => `[${word}`),
-      start,
-    );
-    if (PROVENANCE_BLOCK_RE.test(text)) return A_BRACKET();
-    if (CONTROL_BLOCK_RE.test(text) && (ended || !mayBeControl)) return A_BRACKET();
-    const end = text.indexOf("]");
-    const other = OTHER_BLOCK_RE.exec(text);
-    if (other && (end === -1 || other.index < end)) {
-      const before = text.slice(0, other.index);
-      return TAG_START_RE.test(before) ? A_BRACKET() : ONE_CHARACTER;
-    }
-    const closed = end !== -1 && (end + 1 < text.length || !text.startsWith("[["));
-    if (!closed && !ended && text.length < LONGEST_TAG) return "wait";
-    if (end !== -1) {
-      const nothing = (found: RegExpExecArray | null, hint?: SpeechHint): Decision | null =>
-        found ? { take: found[0].length, as: "nothing", ...(hint ? { hint } : {}) } : null;
-      const controlLike = nothing(CONTROL_LIKE_RE.exec(text));
-      if (controlLike) return controlLike;
-      const delivery = DELIVERY_RE.exec(text);
-      if (delivery) return { take: delivery[0].length, as: this.keepsOwnTags ? "text" : "nothing" };
-      const mood = MOOD_RE.exec(text);
-      if (mood) return nothing(mood, { key: "mood", value: mood[1] ?? "" }) ?? ONE_CHARACTER;
-      const hint = HINT_RE.exec(text);
-      if (hint) {
-        const key = (hint[1] ?? "").toLowerCase() as SpeechHint["key"];
-        const value = (hint[2] ?? "").replaceAll("_", "-");
-        if (this.keepsOwnTags) return { take: hint[0].length, as: "tag", tag: `[${key}:${value}]` };
-        return nothing(hint, { key, value }) ?? ONE_CHARACTER;
+  /**
+   * A tag ends at the first closing bracket that is not part of something private in it, and is
+   * judged without that. When there is none, it ends with what has the first one. `[SYSTEM ...]` and
+   * its kind go on until their own bracket closes. A tag in a tag has no others in it.
+   */
+  private decideBracket(at: number, ended: boolean, inTag: boolean): Decision {
+    const known = inTag ? this.notTagInTag : this.notTag;
+    if (known.has(this.handedOut + at)) return ONE_CHARACTER;
+    const decision = this.readTag(at, ended, inTag);
+    if (decision === ONE_CHARACTER) known.add(this.handedOut + at);
+    return decision;
+  }
+
+  private readTag(at: number, ended: boolean, inTag: boolean): Decision {
+    let tag = "[";
+    let end = at + 1;
+    let otherwise = ONE_CHARACTER;
+    for (let char = this.held[end]; char !== "]"; char = this.held[end]) {
+      if (char !== undefined && !/[<[{`m]/i.test(char)) {
+        tag += char;
+        end += 1;
+        continue;
       }
-      const mark = this.appMarks.find((each) => text.slice(0, each.length).toLowerCase() === each);
-      if (mark) return { take: mark.length, as: "nothing" };
-      const directive = nothing(DIRECTIVE_RE.exec(text));
-      if (directive) return directive;
+      const isBlock = this.beginsBlock(at, tag);
+      const goesOn =
+        isBlock || TAG_SO_FAR_RE.test(tag) || startsOneOf(this.appMarks, tag.toLowerCase());
+      if (!goesOn) return otherwise;
+      if (isBlock && (char === "[" || tag.length > LONGEST_TITLE)) return A_BRACKET();
+      if (char === undefined && !ended) return "wait";
+      if (inTag && char === "[") {
+        tag += char;
+        end += 1;
+        continue;
+      }
+      const inner = char === undefined ? null : this.decide(end, ended, true);
+      if (inner === "wait") return "wait";
+      if (inner === null || inner.as === "over") {
+        if (isBlock) return A_BRACKET();
+        return this.isHalfTag(tag) ? { take: end - at, as: "nothing" } : otherwise;
+      }
+      if (typeof inner.as !== "string") {
+        return isBlock || TAG_BEGAN_RE.test(tag) ? A_BRACKET() : otherwise;
+      }
+      const itsEnd = this.held.slice(end, end + inner.take).indexOf("]") + 1;
+      if (itsEnd > 0 && TAG_RE.test(tag + this.held.slice(end, end + itsEnd))) {
+        otherwise = { take: end + inner.take - at, as: "nothing" };
+      }
+      tag += inner === ONE_CHARACTER ? char : " ";
+      end += inner.take;
     }
-    if (closed || text.length >= LONGEST_TAG) return ONE_CHARACTER;
-    const halfOpen =
-      mayBeControl ||
-      /^\[\[\s*[a-z]{0,14}\s*\]?$/i.test(text) ||
-      HALF_DIRECTIVE_RE.test(text) ||
-      startsOneOf([...PRIVATE_TAG_STARTS, ...this.appMarks, ...DELIVERY_TAGS], start) ||
-      PRIVATE_TAG_STARTS.some((tag) => start.startsWith(tag));
-    return halfOpen ? { take: text.length, as: "nothing" } : ONE_CHARACTER;
+    tag += "]";
+    end += 1;
+    if (/^\[\[\s*[a-z]{3,14}\s*\]$/i.test(tag)) {
+      if (end === this.held.length && !ended) return "wait";
+      if (this.held[end] === "]") {
+        tag += "]";
+        end += 1;
+      }
+    }
+    const decision = this.beginsBlock(at, tag) ? A_BRACKET() : this.judgeTag(tag, end - at);
+    if (decision === ONE_CHARACTER) return otherwise;
+    const after = this.held.slice(end, end + LONGEST_ADDRESS);
+    if (LINK_RE.test(after)) return ONE_CHARACTER;
+    const mayBeLink = !ended && after.length < LONGEST_ADDRESS && LINK_SO_FAR_RE.test(after);
+    return mayBeLink ? "wait" : decision;
+  }
+
+  /** `[SYSTEM ...` and its kind. The name alone in quotes is no more than a tag, if it closes. */
+  private beginsBlock(at: number, tag: string): boolean {
+    const name = BLOCK_RE.exec(tag)?.[0];
+    return name !== undefined && !this.isQuoted(at, at + name.length);
+  }
+
+  private judgeTag(tag: string, take: number): Decision {
+    if (DELIVERY_RE.test(tag)) return { take, as: this.keepsOwnTags ? "text" : "nothing" };
+    const mood = MOOD_RE.exec(tag)?.[1];
+    if (mood) return { take, as: "nothing", hint: { key: "mood", value: mood } };
+    const hint = HINT_RE.exec(tag);
+    if (hint) {
+      const key = (hint[1] ?? "").toLowerCase() as SpeechHint["key"];
+      const value = (hint[2] ?? "").replaceAll("_", "-");
+      if (this.keepsOwnTags) return { take, as: "tag", tag: `[${key}:${value}]` };
+      return { take, as: "nothing", hint: { key, value } };
+    }
+    const isTag = TAG_RE.test(tag) || this.appMarks.includes(tag.toLowerCase());
+    return isTag ? { take, as: "nothing" } : ONE_CHARACTER;
+  }
+
+  /** Whether a tag broke off here with the reply. */
+  private isHalfTag(tag: string): boolean {
+    const start = tag.replace(/^\[\s*\/?/, "[").toLowerCase();
+    return HALF_TAG_RE.test(tag) || startsOneOf([...NAMED_TAGS, ...this.appMarks], start);
   }
 
   /**
@@ -662,9 +800,9 @@ export class SettledReply {
     return after.startsWith("[") ? { take: text.length, as: "nothing" } : null;
   }
 
-  private decideServerTool(text: string, at: number, ended: boolean): Decision {
-    const before = at === 0 ? this.last : (this.held[at - 1] ?? "");
-    if (/\w/.test(before)) return ONE_CHARACTER;
+  private decideServerTool(at: number, ended: boolean): Decision {
+    if (/\w/.test(this.charBefore(at))) return ONE_CHARACTER;
+    const text = this.held.slice(at, at + 96);
     if (!ended && ("mcp:".startsWith(text.toLowerCase()) || MCP_START_RE.test(text))) return "wait";
     const name = MCP_NAME_RE.exec(text);
     if (name) return { take: name[0].length, as: "nothing" };

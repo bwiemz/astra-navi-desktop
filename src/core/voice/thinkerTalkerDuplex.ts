@@ -59,7 +59,7 @@ import {
 } from "./duplexPolicyFilters.ts";
 import { SentenceSplitter } from "./speechText.ts";
 import { SettledReply, type SettledStretch } from "./settledReply.ts";
-import { beginningOf, LETTERS_TO_BEGIN_WITH, SpeechPace } from "./speechCuts.ts";
+import { beginningOf, FirstSounds, LETTERS_TO_BEGIN_WITH, SpeechPace } from "./speechCuts.ts";
 import {
   Apache20StreamingPcmTalker,
   DEFAULT_TALKER_SAMPLE_RATE,
@@ -249,8 +249,7 @@ export interface ThinkerTalkerDuplexOptions {
 interface SpeechServerManner {
   readonly url: string;
   readonly pace: SpeechPace;
-  /** Its sound comes while it is still being made, so a whole sentence is heard as soon as a part. */
-  streams: boolean;
+  readonly firstSounds: FirstSounds;
 }
 
 function pushBounded(arr: number[], value: number): void {
@@ -671,7 +670,7 @@ export class ThinkerTalkerDuplexCoordinator {
   private speechServer(): SpeechServerManner {
     const url = this.speechEndpointUrl;
     if (this.knownServer?.url !== url) {
-      this.knownServer = { url, pace: new SpeechPace(), streams: false };
+      this.knownServer = { url, pace: new SpeechPace(), firstSounds: new FirstSounds() };
     }
     return this.knownServer;
   }
@@ -683,11 +682,7 @@ export class ThinkerTalkerDuplexCoordinator {
     if (!answer.ok || answer.firstAudibleAtMs === null) return;
     const server = this.speechServer();
     server.pace.note(text, answer.completedAtMs - askedAtMs);
-    const waitedMs = answer.firstAudibleAtMs - askedAtMs;
-    const cameInMs = answer.completedAtMs - answer.firstAudibleAtMs;
-    if (cameInMs > 30 && cameInMs > waitedMs / 3) server.streams = true;
-    // One short word comes in one go from any server.
-    else if (text.length >= 12) server.streams = false;
+    server.firstSounds.note(text, askedAtMs, answer.firstAudibleAtMs, answer.completedAtMs);
   }
 
   /** Returns the honest human-readable active TTS engine name for Settings UI. */
@@ -1218,9 +1213,11 @@ export class ThinkerTalkerDuplexCoordinator {
       if (res.error) lastError = res.error;
     };
 
-    /** Whether nothing would be heard sooner for cutting a sentence. */
-    const saysWhole = (): boolean =>
-      activeBackend === "unavailable" || (useHttpSpeech && this.speechServer().streams);
+    /** Whether nothing would be heard sooner for cutting a finished sentence. */
+    const saysWhole = (text: string): boolean =>
+      activeBackend === "unavailable" ||
+      soundAheadMs() >= expectedMs(text) ||
+      (useHttpSpeech && this.speechServer().firstSounds.comeAsSoonFor(text));
     const expectedMs = (text: string): number =>
       useHttpSpeech ? this.speechServer().pace.expect(text) : this.talkerFallback.expectedMs(text);
     const cutOf = (text: string): number =>
@@ -1230,7 +1227,7 @@ export class ThinkerTalkerDuplexCoordinator {
     const sayFinished = async (sentence: string, continues = false): Promise<void> => {
       let rest = sentence;
       while (rest !== "") {
-        const cut = saysWhole() || soundAheadMs() >= expectedMs(rest) ? -1 : cutOf(rest);
+        const cut = saysWhole(rest) ? -1 : cutOf(rest);
         const piece = cut === -1 ? rest : rest.slice(0, cut).trim();
         rest = cut === -1 ? "" : rest.slice(cut).trim();
         await say(piece, rest !== "" || continues);
@@ -1246,7 +1243,7 @@ export class ThinkerTalkerDuplexCoordinator {
 
     /** Says what can be said of a sentence whose rest may be long in coming. */
     const sayBeginning = async (): Promise<void> => {
-      while (!input.context && !saysWhole()) {
+      while (!input.context && activeBackend !== "unavailable") {
         const beginning = splitter.takeBeginning(cutOf);
         if (beginning === null) return;
         await say(beginning, true);
