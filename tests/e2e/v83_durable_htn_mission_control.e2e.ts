@@ -429,15 +429,18 @@ describe("Phase v8.3 Track 1 Dual-Mode E2E: Mission Control Durable HTN Missions
           "Self-test mission parked in AWAITING_USER_APPROVAL with lookahead card",
         );
 
-        // Approve the irreversibility suspend gate directly from the DOM button
-        await wbClient.eval(`(() => {
-          const btn = document.querySelector('[id^="dhtn-approve-gate-"]');
-          if (!btn) throw new Error("Missing approve gate button");
-          btn.click();
-          return true;
-        })()`);
+        // Allow the waiting step as he would: open the task, read to the end of its question, press.
+        // The button takes a yes only a moment after the end was on the screen, so press until it does.
         await wbClient.waitFor(
-          `Boolean(document.getElementById("dhtn-missions-list")?.textContent?.includes("READY"))`,
+          `(() => {
+            if (document.getElementById("dhtn-missions-list")?.textContent?.includes("READY")) return true;
+            const line = document.querySelector('.task[data-key^="goal:"]');
+            if (line && line.getAttribute("aria-current") !== "true") line.click();
+            const btn = document.querySelector('[id^="dhtn-approve-gate-"]');
+            btn?.closest(".ask")?.querySelector(".exact-end")?.scrollIntoView({ block: "end" });
+            if (btn && btn.getAttribute("aria-disabled") !== "true") btn.click();
+            return false;
+          })()`,
           15_000,
           "Mission resumed to READY after gate approval",
         );

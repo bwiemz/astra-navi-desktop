@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfigStore } from "../src/core/config.ts";
 import { TraceKeeper } from "../src/core/trace.ts";
+import type { MissionControlM4Snapshot } from "../src/main/missionControlIpc.ts";
 import type { EverydayMethod } from "../src/shared/everyday.ts";
-import type { MissionControlM4Snapshot } from "../src/shared/missionControl.ts";
 
 /**
  * Between the Workbench page and her daemon: only the Workbench window is answered, only what is

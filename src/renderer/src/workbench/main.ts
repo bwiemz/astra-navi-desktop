@@ -1,35 +1,20 @@
 import "./style.css";
 import type { WorkspaceFrame, WorkspaceInputEvent } from "../../../core/isolatedWorkspace.ts";
 import type { MissionControlM4Snapshot } from "../../../main/missionControlIpc.ts";
-import type {
-  AvatarStudioSnapshot,
-  PolicyComposerSnapshot,
-  TurnXraySnapshot,
-} from "../../../shared/studioTools.ts";
+import type { OrderList, ReminderList } from "../../../shared/everyday.ts";
+import type { PolicyComposerSnapshot } from "../../../shared/studioTools.ts";
 import { BRAIN_RETRY_WAITING, CODE_FIX_NOT_SENT } from "../../../shared/repairEvents.ts";
-import type { Wave2Snapshot } from "../../../shared/wave2Control.ts";
-import type { WebMcpInspectorSnapshot } from "../../../shared/v61IfcWebMcpIpc.ts";
-import type { ProjectGraphWorkbenchSnapshot } from "../../../shared/v64ProjectGraphIpc.ts";
-import type { A2aFleetSnapshot } from "../../../shared/v64A2aFleetIpc.ts";
-import type { ToolCatalogSnapshotView } from "../../../shared/v70ToolCatalogIpc.ts";
-import type { SubWorkerCowSnapshot } from "../../../shared/v72SubWorkerCowIpc.ts";
-import type { ComputerUseSnapshotView } from "../../../shared/v72ComputerUseIpc.ts";
-import type { VisionVpiSnapshotView } from "../../../shared/v73VisionVpiIpc.ts";
-import type { HardwareAuthSdJwtSnapshotView } from "../../../shared/v80HardwareAuthSdJwtIpc.ts";
-import type { HomeClusterSnapshotView } from "../../../shared/v82HomeClusterIpc.ts";
 import type { DurableHtnSnapshotView } from "../../../shared/v83DurableHtnIpc.ts";
-import type { WhiteBoxProbeSnapshotView } from "../../../shared/v90WhiteBoxProbesIpc.ts";
-import type { VHarnessSnapshotView } from "../../../shared/v90VharnessIpc.ts";
-import type { ProjectLoraDgmSnapshotView } from "../../../shared/v91ProjectLoraDgmIpc.ts";
-import type { CausalGroundSnapshotView } from "../../../shared/v91CausalGroundIpc.ts";
-import type { Sel4EdgeSnapshotView } from "../../../shared/v92Sel4EdgeIpc.ts";
-import type { OmniShadowSnapshotView } from "../../../shared/v92OmniShadowIpc.ts";
-import type { RoomTwinSnapshotView } from "../../../shared/v93RoomTwinIpc.ts";
-import type { RoboticsSafetySnapshotView } from "../../../shared/v93RoboticsCbfIpc.ts";
 import { WORKBENCH_TABS, type WorkbenchBridge, type WorkbenchTab } from "../../../shared/workbench.ts";
 import { renderMemoryPanel } from "../mission-control/memory.ts";
-import { extractWorkflowDiffText, renderMissionsPanel } from "../mission-control/missions.ts";
+import {
+  extractWorkflowDiffText,
+  openNewTask,
+  renderMissionsPanel,
+} from "../mission-control/missions.ts";
 import { renderRepairLog, type RepairLogActions } from "../mission-control/repairs.ts";
+import { countQuestions } from "../mission-control/taskList.ts";
+import { createActivityView, type ActivityView } from "./activity.ts";
 import { renderWorkbenchAudioPanel } from "./audioCalibration.ts";
 import { createWorkbenchAvatarPanel } from "./avatarStudio.ts";
 import { renderWorkbenchBrowserToolsPanel } from "./browserTools.ts";
@@ -38,6 +23,7 @@ import {
   renderWorkbenchCredentialDisclosurePanel,
   type CredentialDisclosureUiState,
 } from "./credentialDisclosurePanel.ts";
+import { loadingState, problemState } from "./dom.ts";
 import { renderWorkbenchFleetDagPanel } from "./fleetDagPanel.ts";
 import { renderWorkbenchHomeClusterPanel, type HomeClusterUiState } from "./homeClusterPanel.ts";
 import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
@@ -86,6 +72,10 @@ function requireEl<T extends HTMLElement>(id: string): T {
 const titleEl = requireEl<HTMLElement>("wb-title");
 const subtitleEl = requireEl<HTMLElement>("wb-subtitle");
 const statusEl = requireEl<HTMLElement>("wb-status");
+const expertEl = requireEl<HTMLElement>("wb-expert");
+const questionsEl = requireEl<HTMLElement>("wb-questions");
+const labEl = requireEl<HTMLDetailsElement>("wb-lab");
+const newTaskBtn = requireEl<HTMLButtonElement>("wb-new-task");
 const refreshBtn = requireEl<HTMLButtonElement>("wb-refresh");
 const panelMap: Record<WorkbenchTab, HTMLElement> = {
   missions: requireEl<HTMLElement>("panel-missions"),
@@ -113,35 +103,19 @@ const panelMap: Record<WorkbenchTab, HTMLElement> = {
   "robotics-safety": requireEl<HTMLElement>("panel-robotics-safety"),
 };
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>(".wb-nav-btn"));
+const mainEl = panelMap.missions.parentElement;
 
+const bridge = window.workbench;
 let activeTab: WorkbenchTab = "missions";
 let lastMc: MissionControlM4Snapshot | null = null;
-let lastPolicy: PolicyComposerSnapshot | null = null;
-let lastXray: TurnXraySnapshot | null = null;
-let lastAvatar: AvatarStudioSnapshot | null = null;
-let lastWave2: Wave2Snapshot | null = null;
-let lastWebMcp: WebMcpInspectorSnapshot | null = null;
-let lastProjectGraph: ProjectGraphWorkbenchSnapshot | null = null;
-let lastA2aFleet: A2aFleetSnapshot | null = null;
-let lastToolCatalog: ToolCatalogSnapshotView | null = null;
-let lastSubWorkerCow: SubWorkerCowSnapshot | null = null;
-let lastComputerUse: ComputerUseSnapshotView | null = null;
-let lastVisionVpi: VisionVpiSnapshotView | null = null;
-let lastCredentials: HardwareAuthSdJwtSnapshotView | null = null;
-let lastHomeCluster: HomeClusterSnapshotView | null = null;
 let lastDurableHtn: DurableHtnSnapshotView | null = null;
-let lastWhiteBoxProbes: WhiteBoxProbeSnapshotView | null = null;
-let lastVHarness: VHarnessSnapshotView | null = null;
-let lastProjectLoraDgm: ProjectLoraDgmSnapshotView | null = null;
-let lastCausalGround: CausalGroundSnapshotView | null = null;
-let lastSel4Edge: Sel4EdgeSnapshotView | null = null;
-let lastOmniShadow: OmniShadowSnapshotView | null = null;
-let lastRoomTwin: RoomTwinSnapshotView | null = null;
+let lastPolicy: PolicyComposerSnapshot | null = null;
+let lastReminders: ReminderList | null = null;
+let lastOrders: OrderList | null = null;
 const roomTwinUiState: RoomTwinPanelUiState = {
   recallQueryDraft: "",
   lastRecallMessage: null,
 };
-let lastRoboticsSafety: RoboticsSafetySnapshotView | null = null;
 const sharedGroundUiState: SharedGroundPanelUiState = {
   editingId: null,
   editingDraftSummary: "",
@@ -187,374 +161,26 @@ const projectGraphUiState: ProjectTimelineGraphUiState = {
 const setStatus = (msg: string): void => {
   statusEl.textContent = msg;
 };
+/** What went wrong, without the words Electron puts around it. */
+const sentence = (error: unknown): string =>
+  (error instanceof Error ? error.message : String(error)).replace(
+    /^Error invoking remote method '[^']*': (?:\w*Error: )?/,
+    "",
+  );
 
-const avatarPanel = createWorkbenchAvatarPanel(
-  panelMap.avatar,
-  window.workbench.studioTools,
-  setStatus,
-);
-
-function selectTab(next: WorkbenchTab): void {
-  activeTab = next;
-  const meta = WORKBENCH_TABS.find((t) => t.id === next);
-  titleEl.textContent = meta?.label ?? "Workbench";
-  for (const btn of navButtons) {
-    const match = btn.dataset.tab === next;
-    btn.classList.toggle("active", match);
-    btn.setAttribute("aria-selected", String(match));
-  }
-  (Object.keys(panelMap) as WorkbenchTab[]).forEach((key) => {
-    panelMap[key].hidden = key !== next;
-  });
-  avatarPanel.setActive(next === "avatar");
-  if (next === "browser" && !lastWebMcp) {
-    void refreshWebMcpOnly();
-  }
-  if (next === "project-graph" && !lastProjectGraph) {
-    void refreshProjectGraphOnly();
-  }
-  if (next === "fleet" && !lastA2aFleet) {
-    void refreshA2aFleetOnly();
-  }
-  if (next === "tool-catalog" && !lastToolCatalog) {
-    void refreshToolCatalogOnly();
-  }
-  if (next === "subworkers" && !lastSubWorkerCow) {
-    void refreshSubWorkerCowOnly();
-  }
-  if (next === "computer-use" && !lastComputerUse) {
-    void refreshComputerUseOnly();
-  }
-  if (next === "vision-vpi" && !lastVisionVpi) {
-    void refreshVisionVpiOnly();
-  }
-  if (next === "credentials" && !lastCredentials) {
-    void refreshCredentialsOnly();
-  }
-  if (next === "home-cluster" && !lastHomeCluster) {
-    void refreshHomeClusterOnly();
-  }
-  if (next === "xray" && !lastWhiteBoxProbes) {
-    void refreshWhiteBoxProbesOnly();
-  }
-  if (next === "vharness" && !lastVHarness) {
-    void refreshVHarnessOnly();
-  }
-  if (next === "skill-evolution-dgm" && !lastProjectLoraDgm) {
-    void refreshProjectLoraDgmOnly();
-  }
-  if (next === "shared-ground" && !lastCausalGround) {
-    void refreshSharedGroundOnly();
-  }
-  if (next === "sel4-edge" && !lastSel4Edge) {
-    void refreshSel4EdgeOnly();
-  }
-  if (next === "omni-shadow" && !lastOmniShadow) {
-    void refreshOmniShadowOnly();
-  }
-  if (next === "room-twin" && !lastRoomTwin) {
-    void refreshRoomTwinOnly();
-  }
-  if (next === "robotics-safety" && !lastRoboticsSafety) {
-    void refreshRoboticsSafetyOnly();
-  }
-}
-
-async function refreshWhiteBoxProbesOnly(): Promise<void> {
+/** One thing he asked for: what came of it in words, then the page read again. */
+async function act(work: () => Promise<{ ok: boolean; message: string }>): Promise<void> {
   try {
-    lastWhiteBoxProbes = await window.workbench.whiteBoxProbes.getSnapshot();
-    renderWorkbenchTurnXrayProbePanel(panelMap.xray, lastWhiteBoxProbes, {
-      whiteBoxProbes: window.workbench.whiteBoxProbes,
-      setStatus,
-      refresh: async () => {
-        await refreshWhiteBoxProbesOnly();
-      },
-    });
+    setStatus((await work()).message);
   } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
+    setStatus(sentence(error));
   }
+  await refresh();
 }
-
-async function refreshProjectGraphOnly(projectId?: string): Promise<void> {
-  try {
-    lastProjectGraph = await window.workbench.projectGraph.getSnapshot(projectId);
-    renderWorkbenchProjectTimelineGraphPanel(
-      panelMap["project-graph"],
-      lastProjectGraph,
-      projectGraphUiState,
-      {
-        projectGraph: window.workbench.projectGraph,
-        setStatus,
-        refresh: async (nextPid?: string) => {
-          await refreshProjectGraphOnly(nextPid);
-        },
-      },
-    );
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshWebMcpOnly(): Promise<void> {
-  try {
-    lastWebMcp = await window.workbench.webMcp.getStatus();
-    renderWorkbenchBrowserToolsPanel(panelMap.browser, lastWebMcp, {
-      webMcp: window.workbench.webMcp,
-      setStatus,
-      refresh: async () => {
-        await refreshWebMcpOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshA2aFleetOnly(): Promise<void> {
-  try {
-    lastA2aFleet = await window.workbench.a2aFleet.getStatus();
-    renderWorkbenchFleetDagPanel(panelMap.fleet, lastA2aFleet, {
-      a2aFleet: window.workbench.a2aFleet,
-      setStatus,
-      refresh: async () => {
-        await refreshA2aFleetOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshToolCatalogOnly(): Promise<void> {
-  try {
-    lastToolCatalog = await window.workbench.toolCatalog.getSnapshot();
-    renderWorkbenchToolCatalogPanel(
-      panelMap["tool-catalog"],
-      lastToolCatalog,
-      toolCatalogUiState,
-      {
-        toolCatalog: window.workbench.toolCatalog,
-        setStatus,
-        refresh: async () => {
-          await refreshToolCatalogOnly();
-        },
-      },
-    );
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshSubWorkerCowOnly(): Promise<void> {
-  try {
-    lastSubWorkerCow = await window.workbench.subWorkerCow.getSnapshot();
-    renderWorkbenchSubWorkerCowDiffPanel(
-      panelMap.subworkers,
-      lastSubWorkerCow,
-      subWorkerCowUiState,
-      {
-        subWorkerCow: window.workbench.subWorkerCow,
-        setStatus,
-        refresh: async () => {
-          await refreshSubWorkerCowOnly();
-        },
-      },
-    );
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshComputerUseOnly(): Promise<void> {
-  try {
-    lastComputerUse = await window.workbench.computerUse.getSnapshot();
-    renderWorkbenchComputerUsePanel(panelMap["computer-use"], lastComputerUse, {
-      computerUse: window.workbench.computerUse,
-      setStatus,
-      refresh: async () => {
-        await refreshComputerUseOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshVisionVpiOnly(): Promise<void> {
-  try {
-    lastVisionVpi = await window.workbench.visionVpi.getSnapshot();
-    renderWorkbenchVisionScopeTaintPanel(panelMap["vision-vpi"], lastVisionVpi, {
-      visionVpi: window.workbench.visionVpi,
-      setStatus,
-      refresh: async () => {
-        await refreshVisionVpiOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshCredentialsOnly(): Promise<void> {
-  try {
-    lastCredentials = await window.workbench.credentials.getSnapshot();
-    renderWorkbenchCredentialDisclosurePanel(
-      panelMap.credentials,
-      lastCredentials,
-      credentialDisclosureUiState,
-      {
-        credentials: window.workbench.credentials,
-        setStatus,
-        refresh: async () => {
-          await refreshCredentialsOnly();
-        },
-      },
-    );
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshHomeClusterOnly(): Promise<void> {
-  try {
-    lastHomeCluster = await window.workbench.homeCluster.getSnapshot();
-    renderWorkbenchHomeClusterPanel(panelMap["home-cluster"], lastHomeCluster, homeClusterUiState, {
-      homeCluster: window.workbench.homeCluster,
-      setStatus,
-      refresh: async () => {
-        await refreshHomeClusterOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshVHarnessOnly(): Promise<void> {
-  try {
-    lastVHarness = await window.workbench.vharness.getSnapshot();
-    renderWorkbenchVHarnessAuditPanel(panelMap.vharness, lastVHarness, {
-      vharness: window.workbench.vharness,
-      setStatus,
-      refresh: async () => {
-        await refreshVHarnessOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshProjectLoraDgmOnly(): Promise<void> {
-  try {
-    lastProjectLoraDgm = await window.workbench.projectLoraDgm.getSnapshot();
-    renderWorkbenchSkillEvolutionDgmPanel(panelMap["skill-evolution-dgm"], lastProjectLoraDgm, {
-      projectLoraDgm: window.workbench.projectLoraDgm,
-      setStatus,
-      refresh: async () => {
-        await refreshProjectLoraDgmOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshSharedGroundOnly(): Promise<void> {
-  try {
-    lastCausalGround = await window.workbench.causalGround.getSnapshot();
-    renderWorkbenchSharedGroundPanel(
-      panelMap["shared-ground"],
-      lastCausalGround,
-      sharedGroundUiState,
-      {
-        causalGround: window.workbench.causalGround,
-        setStatus,
-        refresh: async () => {
-          await refreshSharedGroundOnly();
-        },
-      },
-    );
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshSel4EdgeOnly(): Promise<void> {
-  try {
-    lastSel4Edge = await window.workbench.sel4Edge.getSnapshot();
-    renderWorkbenchSel4EdgePanel(panelMap["sel4-edge"], lastSel4Edge, {
-      sel4Edge: window.workbench.sel4Edge,
-      setStatus,
-      refresh: async () => {
-        await refreshSel4EdgeOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshOmniShadowOnly(): Promise<void> {
-  try {
-    lastOmniShadow = await window.workbench.omniShadow.getSnapshot();
-    renderWorkbenchOmniShadowPanel(panelMap["omni-shadow"], lastOmniShadow, {
-      omniShadow: window.workbench.omniShadow,
-      setStatus,
-      refresh: async () => {
-        await refreshOmniShadowOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshRoomTwinOnly(): Promise<void> {
-  try {
-    lastRoomTwin = await window.workbench.roomTwin.getSnapshot();
-    renderWorkbenchRoomTwinPanel(panelMap["room-twin"], lastRoomTwin, roomTwinUiState, {
-      roomTwin: window.workbench.roomTwin,
-      setStatus,
-      refresh: async () => {
-        await refreshRoomTwinOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-async function refreshRoboticsSafetyOnly(): Promise<void> {
-  try {
-    lastRoboticsSafety = await window.workbench.roboticsSafety.getSnapshot();
-    renderWorkbenchRoboticsSafetyPanel(panelMap["robotics-safety"], lastRoboticsSafety, {
-      roboticsSafety: window.workbench.roboticsSafety,
-      setStatus,
-      refresh: async () => {
-        await refreshRoboticsSafetyOnly();
-      },
-    });
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
-  }
-}
-
-for (const btn of navButtons) {
-  btn.addEventListener("click", () => {
-    const tab = (btn.dataset.tab as WorkbenchTab) || "missions";
-    selectTab(tab);
-  });
-}
-
-window.workbench.onSelectTab((tab) => {
-  selectTab(tab);
-  void refresh();
-});
 
 // Her repair log changed: only its card is drawn again, so nothing he is doing elsewhere on the
 // page is reset. A change during a read is read once more after it.
-let repairsHost: HTMLElement | null = null;
+const repairsHost = document.createElement("div");
 let readingRepairs = false;
 let repairsChanged = false;
 
@@ -614,7 +240,7 @@ async function refreshRepairLog(): Promise<void> {
     const mc = await window.workbench.missionControl.getSnapshot();
     const { repairs } = mc as MissionControlM4Snapshot;
     if (lastMc) lastMc = { ...lastMc, repairs };
-    if (repairsHost) renderRepairLog(repairsHost, repairs, repairActions);
+    renderRepairLog(repairsHost, repairs, repairActions);
   } catch {
     // The next change, or Refresh, reads it again.
   } finally {
@@ -631,75 +257,72 @@ function afterRepairRead(): void {
 
 window.workbench.onRepairsChanged(() => void refreshRepairLog());
 
-function renderAll(): void {
-  if (!lastMc || !lastPolicy || !lastXray || !lastAvatar || !lastWave2) return;
+/** Saves an exported task as a file, or puts it on the clipboard where that can't be done. */
+async function saveExport(id: string, bundle: string, message: string): Promise<void> {
+  try {
+    const url = URL.createObjectURL(new Blob([bundle], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `workflow-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}.bundle.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+    setStatus(`${message} It is in your downloads.`);
+  } catch {
+    try {
+      await navigator.clipboard.writeText(bundle);
+      setStatus(`${message} It is on your clipboard.`);
+    } catch {
+      setStatus("The task could not be saved as a file.");
+    }
+  }
+}
 
-  subtitleEl.textContent =
-    `${lastMc.missions.length} board mission(s) · ${lastMc.memories.length} memories · ` +
-    `${lastXray.turns.length} turns · ${lastMc.standingOrders.length} orders · ` +
-    `${lastWave2.vaultRoots.length} vault(s) · ${lastWave2.lanPeers.length} peer(s)`;
-
+function drawTasks(): void {
+  if (!lastMc) return;
   renderMissionsPanel(
     panelMap.missions,
     lastMc.missions,
     async (id, action) => {
       try {
-        const res = await window.workbench.missionControl.actMission(id, action);
+        const res = await bridge.missionControl.actMission(id, action);
         setStatus(res.message);
         if (String(action) === "workflow:export" && res.ok && typeof res.result === "string") {
-          try {
-            const blob = new Blob([res.result], { type: "application/json" });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = `workflow-${id.replace(/[^a-zA-Z0-9_-]/g, "_")}.bundle.json`;
-            a.click();
-            URL.revokeObjectURL(url);
-            setStatus(`${res.message} (downloaded bundle JSON)`);
-          } catch {
-            if (typeof navigator.clipboard?.writeText === "function") {
-              try {
-                await navigator.clipboard.writeText(res.result);
-                setStatus(`${res.message} (copied bundle JSON)`);
-              } catch {
-                setStatus(`${res.message} (download and clipboard copy failed)`);
-              }
-            } else {
-              setStatus(`${res.message} (download failed; clipboard unavailable)`);
-            }
-          }
+          await saveExport(id, res.result, res.message);
         }
-        await refresh();
-        if (res.ok && (action === "approve" || action === "resume")) {
-          setTimeout(() => {
-            if (!refreshBtn.disabled) void refresh();
-          }, 450);
-        }
-      } catch (err) {
-        setStatus(err instanceof Error ? err.message : String(err));
+      } catch (error) {
+        setStatus(sentence(error));
       }
+      await refresh();
     },
     {
       missionInbox: lastMc.missionInbox,
       agentQueue: lastMc.agentQueue,
       workspaces: lastMc.workspaces,
       workflows: lastMc.workflows,
+      // Without a repair log there is nothing to open.
+      ...(lastMc.repairs ? { repairsHost } : {}),
       onError: setStatus,
+      onAnswer: async (questionId, allowed) => {
+        const result = await bridge.everyday.answerQuestion(questionId, allowed);
+        setStatus(result.message);
+        await refresh();
+        return result;
+      },
       onDiffWorkflow: async (id, fromVersion, toVersion) => {
-        const res = await window.workbench.missionControl.actMission(
+        const res = await bridge.missionControl.actMission(
           id,
           `workflow:diff:${fromVersion}:${toVersion}` as Parameters<
-            typeof window.workbench.missionControl.actMission
+            typeof bridge.missionControl.actMission
           >[1],
         );
         if (!res.ok) {
-          setStatus(res.message || "Could not diff workflow versions.");
+          setStatus(res.message || "The two versions can't be compared right now.");
           return "";
         }
         return extractWorkflowDiffText(res.result);
       },
       onCaptureWorkspaceFrame: async (id) => {
-        const mcApi = window.workbench.missionControl as unknown as {
+        const mcApi = bridge.missionControl as unknown as {
           captureWorkspaceFrame?: (
             wsId: string,
           ) => Promise<{ ok: boolean; frame?: WorkspaceFrame; message?: string }>;
@@ -707,419 +330,444 @@ function renderAll(): void {
         if (!mcApi.captureWorkspaceFrame) return null;
         const res = await mcApi.captureWorkspaceFrame(id);
         if (!res.ok) {
-          setStatus(res.message ?? "Could not capture workspace frame.");
+          setStatus(res.message ?? "Her screen can't be shown right now.");
           return null;
         }
         return res.frame ?? null;
       },
       onSendWorkspaceInput: async (id, event) => {
-        const mcApi = window.workbench.missionControl as unknown as {
+        const mcApi = bridge.missionControl as unknown as {
           sendWorkspaceInput?: (
             wsId: string,
             input: WorkspaceInputEvent,
           ) => Promise<{ ok: boolean; message: string }>;
         };
-        if (!mcApi.sendWorkspaceInput) {
-          setStatus("Workspace input bridge unavailable.");
-          return;
-        }
-        const res = await mcApi.sendWorkspaceInput(id, event);
-        if (!res.ok) {
-          setStatus(res.message || "Could not forward workspace input.");
-        }
+        const res = await mcApi.sendWorkspaceInput?.(id, event);
+        if (!res?.ok) setStatus(res?.message || "That did not reach her screen.");
       },
       durableHtn: lastDurableHtn,
       durableHtnActions: {
-        bridge: window.workbench.durableHtn,
+        bridge: bridge.durableHtn,
         setStatus,
         refresh: async () => {
-          lastDurableHtn = await window.workbench.durableHtn.getSnapshot();
-          renderAll();
+          lastDurableHtn = await bridge.durableHtn.getSnapshot();
+          drawQuestions();
+          drawTasks();
         },
       },
     },
   );
-  repairsHost = document.createElement("div");
-  panelMap.missions.appendChild(repairsHost);
   renderRepairLog(repairsHost, lastMc.repairs, repairActions);
+}
 
+/** The number beside "Tasks" counts questions and nothing else. */
+function drawQuestions(): void {
+  if (!lastMc) return;
+  const count = countQuestions(lastMc.missions, lastDurableHtn, lastMc.missionInbox);
+  questionsEl.hidden = count === 0;
+  questionsEl.textContent = String(count);
+  questionsEl.setAttribute("aria-label", `${count} ${count === 1 ? "needs" : "need"} your answer`);
+}
+
+function drawMemory(): void {
+  if (!lastMc) return;
   renderMemoryPanel(panelMap.memory, lastMc.memories, lastMc.episodes, lastMc.thresholds, {
-    onUpsertMemory: async (input) => {
-      try {
-        const res = await window.workbench.missionControl.upsertMemory(input);
-        setStatus(res.message);
-        await refresh();
-      } catch (err) {
-        setStatus(err instanceof Error ? err.message : String(err));
-      }
-    },
-    onPinMemory: async (id, pinned) => {
-      try {
-        const res = await window.workbench.missionControl.pinMemory(id, pinned);
-        setStatus(res.message);
-        await refresh();
-      } catch (err) {
-        setStatus(err instanceof Error ? err.message : String(err));
-      }
-    },
-    onDeleteMemory: async (id) => {
-      try {
-        const res = await window.workbench.missionControl.deleteMemory(id);
-        setStatus(res.message);
-        await refresh();
-      } catch (err) {
-        setStatus(err instanceof Error ? err.message : String(err));
-      }
-    },
-    onDeleteEpisode: async (id) => {
-      try {
-        const res = await window.workbench.missionControl.deleteEpisode(id);
-        setStatus(res.message);
-        await refresh();
-      } catch (err) {
-        setStatus(err instanceof Error ? err.message : String(err));
-      }
-    },
+    onUpsertMemory: (input) => act(() => bridge.missionControl.upsertMemory(input)),
+    onPinMemory: (id, pinned) => act(() => bridge.missionControl.pinMemory(id, pinned)),
+    onDeleteMemory: (id) => act(() => bridge.missionControl.deleteMemory(id)),
+    onDeleteEpisode: (id) => act(() => bridge.missionControl.deleteEpisode(id)),
   });
+}
 
-  renderWorkbenchPolicyPanel(panelMap.policy, lastPolicy, lastMc, {
-    studio: window.workbench.studioTools,
-    setStatus,
-    refresh,
-    onVerifyPolicies: async () => {
-      const graph = await window.workbench.missionControl.verifyPolicies();
-      setStatus(
-        graph.ok ? "Policy check clean." : `${graph.counts.critical} critical policy finding(s).`,
-      );
-      if (lastMc) {
-        lastMc = { ...lastMc, policyGraph: graph };
-        renderAll();
-      }
-      return graph;
-    },
-    onCancelOrder: async (id) => {
-      try {
-        const res = await window.workbench.missionControl.cancelStandingOrder(id);
-        setStatus(res.message);
-        await refresh();
-      } catch (err) {
-        setStatus(err instanceof Error ? err.message : String(err));
-      }
-    },
-    onSkillAction: async (id, action) => {
-      try {
-        const res = await window.workbench.missionControl.setSkillStatus(id, action);
-        setStatus(res.message);
-        await refresh();
-      } catch (err) {
-        setStatus(err instanceof Error ? err.message : String(err));
-      }
-    },
-    onRunReplay: (bundlePath) => window.workbench.missionControl.inspectReplay(bundlePath),
-  });
+async function readAutomations(): Promise<void> {
+  [lastReminders, lastOrders] = await Promise.all([
+    bridge.everyday.listReminders().catch((): ReminderList => ({ ok: false, reminders: [] })),
+    bridge.everyday.listOrders().catch((): OrderList => ({ ok: false, orders: [] })),
+  ]);
+}
 
-  renderWorkbenchXrayPanel(panelMap.xray, lastXray, xrayState, {
-    studio: window.workbench.studioTools,
-    setStatus,
-    refresh,
-  });
-  if (lastWhiteBoxProbes) {
-    renderWorkbenchTurnXrayProbePanel(panelMap.xray, lastWhiteBoxProbes, {
-      whiteBoxProbes: window.workbench.whiteBoxProbes,
-      setStatus,
-      refresh: async () => {
-        await refreshWhiteBoxProbesOnly();
-      },
-    });
-  }
-
-  avatarPanel.update(lastAvatar);
-
-  renderWorkbenchWave2Panel(panelMap.extensions, lastWave2, {
-    wave2: window.workbench.wave2,
-    setStatus,
-    refresh,
-  });
-
-  if (lastWebMcp) {
-    renderWorkbenchBrowserToolsPanel(panelMap.browser, lastWebMcp, {
-      webMcp: window.workbench.webMcp,
+function drawAutomations(): void {
+  if (!lastMc || !lastPolicy) return;
+  renderWorkbenchPolicyPanel(
+    panelMap.policy,
+    { policy: lastPolicy, mc: lastMc, reminders: lastReminders, orders: lastOrders },
+    {
+      everyday: bridge.everyday,
+      studio: bridge.studioTools,
       setStatus,
       refresh,
-    });
-  }
-  if (lastProjectGraph) {
-    renderWorkbenchProjectTimelineGraphPanel(
-      panelMap["project-graph"],
-      lastProjectGraph,
-      projectGraphUiState,
-      {
-        projectGraph: window.workbench.projectGraph,
-        setStatus,
-        refresh: async (nextPid?: string) => {
-          await refreshProjectGraphOnly(nextPid);
-        },
+      reload: async () => {
+        await readAutomations();
+        drawAutomations();
       },
-    );
-  }
-  if (lastA2aFleet) {
-    renderWorkbenchFleetDagPanel(panelMap.fleet, lastA2aFleet, {
-      a2aFleet: window.workbench.a2aFleet,
+      onVerifyPolicies: async () => {
+        const graph = await bridge.missionControl.verifyPolicies();
+        setStatus(
+          graph.ok ? "Her rules fit together." : `Serious findings in her rules: ${graph.counts.critical}.`,
+        );
+        if (lastMc) lastMc = { ...lastMc, policyGraph: graph };
+        drawAutomations();
+        return graph;
+      },
+      onSkillAction: (id, action) => act(() => bridge.missionControl.setSkillStatus(id, action)),
+      onRunReplay: (bundlePath) => bridge.missionControl.inspectReplay(bundlePath),
+    },
+  );
+}
+
+/** Her tasks, questions and notes, which more than one page and the count show. */
+async function readWork(): Promise<void> {
+  const [mcRes, goalsRes] = await Promise.allSettled([
+    bridge.missionControl.getSnapshot(),
+    bridge.durableHtn.getSnapshot(),
+  ]);
+  if (goalsRes.status === "fulfilled") lastDurableHtn = goalsRes.value;
+  if (mcRes.status === "rejected") throw mcRes.reason;
+  lastMc = mcRes.value as MissionControlM4Snapshot;
+  drawQuestions();
+}
+
+let activity: ActivityView | null = null;
+const xrayHost = document.createElement("div");
+const probesHost = document.createElement("div");
+let avatarPanel: ReturnType<typeof createWorkbenchAvatarPanel> | null = null;
+
+/** What each page reads and draws. Only the page he looks at is read. */
+const loaders: Record<WorkbenchTab, () => Promise<void>> = {
+  missions: async () => {
+    await readWork();
+    drawTasks();
+  },
+  memory: async () => {
+    await readWork();
+    drawMemory();
+  },
+  policy: async () => {
+    const [policy] = await Promise.all([
+      bridge.studioTools.getPolicyComposerSnapshot(),
+      readWork(),
+      readAutomations(),
+    ]);
+    lastPolicy = policy;
+    drawAutomations();
+  },
+  xray: async () => {
+    if (!activity) {
+      activity = createActivityView(panelMap.xray, { everyday: bridge.everyday, setStatus });
+      activity.expert.append(xrayHost, probesHost);
+    }
+    const [xray, probes] = await Promise.all([
+      bridge.studioTools.getTurnXraySnapshot(),
+      bridge.whiteBoxProbes.getSnapshot(),
+      activity.reload(),
+    ]);
+    const reload = (): Promise<void> => load("xray");
+    renderWorkbenchXrayPanel(xrayHost, xray, xrayState, {
+      studio: bridge.studioTools,
       setStatus,
-      refresh,
+      refresh: reload,
     });
-  }
-  if (lastToolCatalog) {
+    renderWorkbenchTurnXrayProbePanel(probesHost, probes, {
+      whiteBoxProbes: bridge.whiteBoxProbes,
+      setStatus,
+      refresh: reload,
+    });
+  },
+  audio: () => {
+    panelMap.audio.replaceChildren();
+    renderWorkbenchAudioPanel(panelMap.audio, bridge.studioTools, setStatus);
+    return Promise.resolve();
+  },
+  avatar: async () => {
+    const snapshot = await bridge.studioTools.getAvatarStudioSnapshot();
+    if (!avatarPanel) {
+      panelMap.avatar.replaceChildren();
+      avatarPanel = createWorkbenchAvatarPanel(panelMap.avatar, bridge.studioTools, setStatus);
+      avatarPanel.setActive(activeTab === "avatar");
+    }
+    avatarPanel.update(snapshot);
+  },
+  extensions: async () => {
+    renderWorkbenchWave2Panel(panelMap.extensions, await bridge.wave2.getSnapshot(), {
+      wave2: bridge.wave2,
+      setStatus,
+      refresh: () => load("extensions"),
+    });
+  },
+  browser: async () => {
+    renderWorkbenchBrowserToolsPanel(panelMap.browser, await bridge.webMcp.getStatus(), {
+      webMcp: bridge.webMcp,
+      setStatus,
+      refresh: () => load("browser"),
+    });
+  },
+  "project-graph": () => loadProjectGraph(projectGraphUiState.selectedProjectId || undefined),
+  fleet: async () => {
+    renderWorkbenchFleetDagPanel(panelMap.fleet, await bridge.a2aFleet.getStatus(), {
+      a2aFleet: bridge.a2aFleet,
+      setStatus,
+      refresh: () => load("fleet"),
+    });
+  },
+  "tool-catalog": async () => {
     renderWorkbenchToolCatalogPanel(
       panelMap["tool-catalog"],
-      lastToolCatalog,
+      await bridge.toolCatalog.getSnapshot(),
       toolCatalogUiState,
-      {
-        toolCatalog: window.workbench.toolCatalog,
-        setStatus,
-        refresh: async () => {
-          await refreshToolCatalogOnly();
-        },
-      },
+      { toolCatalog: bridge.toolCatalog, setStatus, refresh: () => load("tool-catalog") },
     );
-  }
-  if (lastSubWorkerCow) {
+  },
+  subworkers: async () => {
     renderWorkbenchSubWorkerCowDiffPanel(
       panelMap.subworkers,
-      lastSubWorkerCow,
+      await bridge.subWorkerCow.getSnapshot(),
       subWorkerCowUiState,
+      { subWorkerCow: bridge.subWorkerCow, setStatus, refresh: () => load("subworkers") },
+    );
+  },
+  "computer-use": async () => {
+    renderWorkbenchComputerUsePanel(
+      panelMap["computer-use"],
+      await bridge.computerUse.getSnapshot(),
+      { computerUse: bridge.computerUse, setStatus, refresh: () => load("computer-use") },
+    );
+  },
+  "vision-vpi": async () => {
+    renderWorkbenchVisionScopeTaintPanel(
+      panelMap["vision-vpi"],
+      await bridge.visionVpi.getSnapshot(),
+      { visionVpi: bridge.visionVpi, setStatus, refresh: () => load("vision-vpi") },
+    );
+  },
+  credentials: async () => {
+    renderWorkbenchCredentialDisclosurePanel(
+      panelMap.credentials,
+      await bridge.credentials.getSnapshot(),
+      credentialDisclosureUiState,
+      { credentials: bridge.credentials, setStatus, refresh: () => load("credentials") },
+    );
+  },
+  "home-cluster": async () => {
+    renderWorkbenchHomeClusterPanel(
+      panelMap["home-cluster"],
+      await bridge.homeCluster.getSnapshot(),
+      homeClusterUiState,
+      { homeCluster: bridge.homeCluster, setStatus, refresh: () => load("home-cluster") },
+    );
+  },
+  vharness: async () => {
+    renderWorkbenchVHarnessAuditPanel(panelMap.vharness, await bridge.vharness.getSnapshot(), {
+      vharness: bridge.vharness,
+      setStatus,
+      refresh: () => load("vharness"),
+    });
+  },
+  "skill-evolution-dgm": async () => {
+    renderWorkbenchSkillEvolutionDgmPanel(
+      panelMap["skill-evolution-dgm"],
+      await bridge.projectLoraDgm.getSnapshot(),
       {
-        subWorkerCow: window.workbench.subWorkerCow,
+        projectLoraDgm: bridge.projectLoraDgm,
         setStatus,
-        refresh: async () => {
-          await refreshSubWorkerCowOnly();
-        },
+        refresh: () => load("skill-evolution-dgm"),
       },
     );
-  }
-  if (lastComputerUse) {
-    renderWorkbenchComputerUsePanel(panelMap["computer-use"], lastComputerUse, {
-      computerUse: window.workbench.computerUse,
+  },
+  "shared-ground": async () => {
+    renderWorkbenchSharedGroundPanel(
+      panelMap["shared-ground"],
+      await bridge.causalGround.getSnapshot(),
+      sharedGroundUiState,
+      { causalGround: bridge.causalGround, setStatus, refresh: () => load("shared-ground") },
+    );
+  },
+  "sel4-edge": async () => {
+    renderWorkbenchSel4EdgePanel(panelMap["sel4-edge"], await bridge.sel4Edge.getSnapshot(), {
+      sel4Edge: bridge.sel4Edge,
       setStatus,
-      refresh: async () => {
-        await refreshComputerUseOnly();
-      },
+      refresh: () => load("sel4-edge"),
     });
-  }
-  if (lastVisionVpi) {
-    renderWorkbenchVisionScopeTaintPanel(panelMap["vision-vpi"], lastVisionVpi, {
-      visionVpi: window.workbench.visionVpi,
+  },
+  "omni-shadow": async () => {
+    renderWorkbenchOmniShadowPanel(
+      panelMap["omni-shadow"],
+      await bridge.omniShadow.getSnapshot(),
+      { omniShadow: bridge.omniShadow, setStatus, refresh: () => load("omni-shadow") },
+    );
+  },
+  "room-twin": async () => {
+    renderWorkbenchRoomTwinPanel(
+      panelMap["room-twin"],
+      await bridge.roomTwin.getSnapshot(),
+      roomTwinUiState,
+      { roomTwin: bridge.roomTwin, setStatus, refresh: () => load("room-twin") },
+    );
+  },
+  "robotics-safety": async () => {
+    renderWorkbenchRoboticsSafetyPanel(
+      panelMap["robotics-safety"],
+      await bridge.roboticsSafety.getSnapshot(),
+      {
+        roboticsSafety: bridge.roboticsSafety,
+        setStatus,
+        refresh: () => load("robotics-safety"),
+      },
+    );
+  },
+};
+
+async function loadProjectGraph(projectId?: string): Promise<void> {
+  renderWorkbenchProjectTimelineGraphPanel(
+    panelMap["project-graph"],
+    await bridge.projectGraph.getSnapshot(projectId),
+    projectGraphUiState,
+    {
+      projectGraph: bridge.projectGraph,
       setStatus,
-      refresh: async () => {
-        await refreshVisionVpiOnly();
-      },
-    });
+      refresh: (nextPid?: string) => loadProjectGraph(nextPid),
+    },
+  );
+}
+
+/** The pages that were drawn once: a later read that fails leaves what they show. */
+const loaded = new Set<WorkbenchTab>();
+/** The everyday pages are read each time he comes to them; a Lab tool keeps what he did there. */
+const LAB = new Set(WORKBENCH_TABS.filter((tab) => tab.lab).map((tab) => tab.id));
+
+async function load(tab: WorkbenchTab): Promise<void> {
+  const host = panelMap[tab];
+  const first = !loaded.has(tab);
+  // Most pages are there at once: only one that takes its time says that it is coming.
+  const slow = first
+    ? setTimeout(() => {
+        if (!loaded.has(tab) && host.childElementCount === 0) host.replaceChildren(loadingState());
+      }, 250)
+    : undefined;
+  try {
+    await loaders[tab]();
+    loaded.add(tab);
+  } catch (error) {
+    if (first && !loaded.has(tab)) {
+      activity = tab === "xray" ? null : activity;
+      host.replaceChildren(
+        problemState(
+          "This page can't be shown right now",
+          "Nothing is lost. Try again. If it stays like this, close Astra and open her again.",
+          () => load(tab),
+          sentence(error),
+        ),
+      );
+    } else {
+      setStatus("What you see may be out of date. The arrow at the top right reads it again.");
+    }
+  } finally {
+    clearTimeout(slow);
   }
 }
 
+function selectTab(next: WorkbenchTab): void {
+  activeTab = next;
+  const meta = WORKBENCH_TABS.find((tab) => tab.id === next);
+  const lab = meta?.lab === true;
+  titleEl.textContent = meta?.name ?? "Workbench";
+  subtitleEl.textContent = meta?.about ?? "";
+  expertEl.hidden = !lab;
+  expertEl.textContent = lab ? `Lab: ${meta?.title ?? ""}` : "";
+  newTaskBtn.hidden = next !== "missions";
+  if (lab) labEl.open = true;
+  for (const btn of navButtons) {
+    const match = btn.dataset.tab === next;
+    btn.classList.toggle("active", match);
+    btn.setAttribute("aria-selected", String(match));
+    if (match) moveStop(btn);
+  }
+  for (const key of Object.keys(panelMap) as WorkbenchTab[]) panelMap[key].hidden = key !== next;
+  avatarPanel?.setActive(next === "avatar");
+  if (mainEl) mainEl.scrollTop = 0;
+}
+
+/** One Tab stop per list of pages; the arrow keys go from one to the next. */
+function moveStop(to: HTMLButtonElement): void {
+  const group = to.closest('[role="tablist"]');
+  for (const btn of navButtons) {
+    if (btn.closest('[role="tablist"]') === group) btn.tabIndex = btn === to ? 0 : -1;
+  }
+}
+
+for (const btn of navButtons) {
+  btn.addEventListener("click", () => {
+    const tab = (btn.dataset.tab as WorkbenchTab) || "missions";
+    if (tab !== activeTab) setStatus("");
+    selectTab(tab);
+    if (!loaded.has(tab) || !LAB.has(tab)) void load(tab);
+  });
+  btn.addEventListener("keydown", (event) => {
+    const group = navButtons.filter(
+      (other) => other.closest('[role="tablist"]') === btn.closest('[role="tablist"]'),
+    );
+    const at = group.indexOf(btn);
+    const to =
+      event.key === "ArrowDown"
+        ? group[(at + 1) % group.length]
+        : event.key === "ArrowUp"
+          ? group[(at - 1 + group.length) % group.length]
+          : event.key === "Home"
+            ? group[0]
+            : event.key === "End"
+              ? group.at(-1)
+              : undefined;
+    if (!to) return;
+    event.preventDefault();
+    moveStop(to);
+    to.focus();
+  });
+}
+
+bridge.onSelectTab((tab) => {
+  selectTab(tab);
+  void refresh();
+});
+
+/** Reads the page he is on again, and how many questions wait. */
 async function refresh(): Promise<void> {
   refreshBtn.disabled = true;
   try {
-    const [
-      mcRes,
-      policyRes,
-      xrayRes,
-      avatarRes,
-      wave2Res,
-      webMcpRes,
-      projectGraphRes,
-      fleetRes,
-      toolCatalogRes,
-      subWorkerCowRes,
-      computerUseRes,
-      visionVpiRes,
-      credentialsRes,
-      durableHtnRes,
-      whiteBoxProbesRes,
-    ] = await Promise.allSettled([
-      window.workbench.missionControl.getSnapshot(),
-      window.workbench.studioTools.getPolicyComposerSnapshot(),
-      window.workbench.studioTools.getTurnXraySnapshot(),
-      window.workbench.studioTools.getAvatarStudioSnapshot(),
-      window.workbench.wave2.getSnapshot(),
-      window.workbench.webMcp.getStatus(),
-      window.workbench.projectGraph.getSnapshot(projectGraphUiState.selectedProjectId || undefined),
-      window.workbench.a2aFleet.getStatus(),
-      window.workbench.toolCatalog.getSnapshot(),
-      window.workbench.subWorkerCow.getSnapshot(),
-      window.workbench.computerUse.getSnapshot(),
-      window.workbench.visionVpi.getSnapshot(),
-      window.workbench.credentials.getSnapshot(),
-      window.workbench.durableHtn.getSnapshot(),
-      window.workbench.whiteBoxProbes.getSnapshot(),
+    const readsWork = activeTab === "missions" || activeTab === "memory" || activeTab === "policy";
+    await Promise.all([
+      load(activeTab),
+      ...(readsWork ? [] : [readWork().catch((error: unknown) => setStatus(sentence(error)))]),
     ]);
-    if (durableHtnRes.status === "fulfilled") lastDurableHtn = durableHtnRes.value;
-    if (whiteBoxProbesRes.status === "fulfilled") lastWhiteBoxProbes = whiteBoxProbesRes.value;
-    if (mcRes.status === "fulfilled") lastMc = mcRes.value as MissionControlM4Snapshot;
-    if (policyRes.status === "fulfilled") lastPolicy = policyRes.value;
-    if (xrayRes.status === "fulfilled") lastXray = xrayRes.value;
-    if (avatarRes.status === "fulfilled") lastAvatar = avatarRes.value;
-    if (wave2Res.status === "fulfilled") lastWave2 = wave2Res.value;
-    if (webMcpRes.status === "fulfilled") {
-      lastWebMcp = webMcpRes.value;
-      renderWorkbenchBrowserToolsPanel(panelMap.browser, lastWebMcp, {
-        webMcp: window.workbench.webMcp,
-        setStatus,
-        refresh: async () => {
-          await refreshWebMcpOnly();
-        },
-      });
-    }
-    if (projectGraphRes.status === "fulfilled") {
-      lastProjectGraph = projectGraphRes.value;
-      renderWorkbenchProjectTimelineGraphPanel(
-        panelMap["project-graph"],
-        lastProjectGraph,
-        projectGraphUiState,
-        {
-          projectGraph: window.workbench.projectGraph,
-          setStatus,
-          refresh: async (nextPid?: string) => {
-            await refreshProjectGraphOnly(nextPid);
-          },
-        },
-      );
-    }
-    if (fleetRes.status === "fulfilled") {
-      lastA2aFleet = fleetRes.value;
-      renderWorkbenchFleetDagPanel(panelMap.fleet, lastA2aFleet, {
-        a2aFleet: window.workbench.a2aFleet,
-        setStatus,
-        refresh: async () => {
-          await refreshA2aFleetOnly();
-        },
-      });
-    }
-    if (toolCatalogRes.status === "fulfilled") {
-      lastToolCatalog = toolCatalogRes.value;
-      renderWorkbenchToolCatalogPanel(
-        panelMap["tool-catalog"],
-        lastToolCatalog,
-        toolCatalogUiState,
-        {
-          toolCatalog: window.workbench.toolCatalog,
-          setStatus,
-          refresh: async () => {
-            await refreshToolCatalogOnly();
-          },
-        },
-      );
-    }
-    if (subWorkerCowRes.status === "fulfilled") {
-      lastSubWorkerCow = subWorkerCowRes.value;
-      renderWorkbenchSubWorkerCowDiffPanel(
-        panelMap.subworkers,
-        lastSubWorkerCow,
-        subWorkerCowUiState,
-        {
-          subWorkerCow: window.workbench.subWorkerCow,
-          setStatus,
-          refresh: async () => {
-            await refreshSubWorkerCowOnly();
-          },
-        },
-      );
-    }
-    if (computerUseRes.status === "fulfilled") {
-      lastComputerUse = computerUseRes.value;
-      renderWorkbenchComputerUsePanel(panelMap["computer-use"], lastComputerUse, {
-        computerUse: window.workbench.computerUse,
-        setStatus,
-        refresh: async () => {
-          await refreshComputerUseOnly();
-        },
-      });
-    }
-    if (visionVpiRes.status === "fulfilled") {
-      lastVisionVpi = visionVpiRes.value;
-      renderWorkbenchVisionScopeTaintPanel(panelMap["vision-vpi"], lastVisionVpi, {
-        visionVpi: window.workbench.visionVpi,
-        setStatus,
-        refresh: async () => {
-          await refreshVisionVpiOnly();
-        },
-      });
-    }
-    if (credentialsRes.status === "fulfilled") {
-      lastCredentials = credentialsRes.value;
-      renderWorkbenchCredentialDisclosurePanel(
-        panelMap.credentials,
-        lastCredentials,
-        credentialDisclosureUiState,
-        {
-          credentials: window.workbench.credentials,
-          setStatus,
-          refresh: async () => {
-            await refreshCredentialsOnly();
-          },
-        },
-      );
-    }
-    if (lastHomeCluster || activeTab === "home-cluster") {
-      await refreshHomeClusterOnly();
-    }
-    if (lastVHarness || activeTab === "vharness") {
-      await refreshVHarnessOnly();
-    }
-    if (lastProjectLoraDgm || activeTab === "skill-evolution-dgm") {
-      await refreshProjectLoraDgmOnly();
-    }
-    if (lastCausalGround || activeTab === "shared-ground") {
-      await refreshSharedGroundOnly();
-    }
-    if (lastSel4Edge || activeTab === "sel4-edge") {
-      await refreshSel4EdgeOnly();
-    }
-    if (lastOmniShadow || activeTab === "omni-shadow") {
-      await refreshOmniShadowOnly();
-    }
-    if (lastRoomTwin || activeTab === "room-twin") {
-      await refreshRoomTwinOnly();
-    }
-    if (lastRoboticsSafety || activeTab === "robotics-safety") {
-      await refreshRoboticsSafetyOnly();
-    }
-    renderAll();
-    const firstErr = [
-      mcRes,
-      policyRes,
-      xrayRes,
-      avatarRes,
-      wave2Res,
-      webMcpRes,
-      projectGraphRes,
-      fleetRes,
-      toolCatalogRes,
-      subWorkerCowRes,
-      computerUseRes,
-      visionVpiRes,
-      credentialsRes,
-      durableHtnRes,
-      whiteBoxProbesRes,
-    ].find((r): r is PromiseRejectedResult => r.status === "rejected");
-    if (firstErr) {
-      setStatus(
-        firstErr.reason instanceof Error ? firstErr.reason.message : String(firstErr.reason),
-      );
-    }
-  } catch (error) {
-    setStatus(error instanceof Error ? error.message : String(error));
   } finally {
     refreshBtn.disabled = false;
     afterRepairRead();
   }
 }
 
-refreshBtn.addEventListener("click", () => {
-  void refresh();
-});
+refreshBtn.addEventListener("click", () => void refresh());
+newTaskBtn.addEventListener("click", () => openNewTask(panelMap.missions));
 
-renderWorkbenchAudioPanel(panelMap.audio, window.workbench.studioTools, setStatus);
+// A task moved on or a question came: read a few times a second at most, however fast it goes.
+const WORK_READ_EVERY_MS = 400;
+let workRead: ReturnType<typeof setTimeout> | undefined;
+function workMayHaveChanged(): void {
+  if (workRead !== undefined || document.hidden) return;
+  workRead = setTimeout(() => {
+    workRead = undefined;
+    readWork()
+      .then(() => {
+        if (activeTab === "missions") drawTasks();
+        if (activeTab === "memory") drawMemory();
+        if (activeTab === "xray") return activity?.reload();
+      })
+      // The next change, or his next look, reads it again.
+      .catch(() => undefined);
+  }, WORK_READ_EVERY_MS);
+}
+bridge.onWorkChanged(workMayHaveChanged);
+// What changed while the window was hidden, and the times that say "today".
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !LAB.has(activeTab)) void load(activeTab);
+});
 
 selectTab(activeTab);
 void refresh();
