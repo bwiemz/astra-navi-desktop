@@ -588,6 +588,8 @@ interface AddressLine {
   hasOnlyTitle: boolean;
   /** Nothing but buttons stands where the first tab's title would be. */
   startsWithButtons: boolean;
+  /** There is no word at all, and the window's title is nowhere on the line. */
+  hasNoTab: boolean;
 }
 
 /**
@@ -595,6 +597,37 @@ interface AddressLine {
  * a narrow window an address may.
  */
 const FIRST_TAB = 110;
+
+/** Lines of a toolbar are further apart than this, in unscaled pixels; a page's need not be. */
+const TOOLBAR_LINE = 30;
+
+/** The words left of `end` on a line, by reading. */
+const startOf = ({ readings }: ToolbarLine, end: number): SeenWord[][] =>
+  readings.map((row) => row.filter((word) => word.left < end));
+
+/** Whether nothing but buttons stands left of `end` on a line, by one of its readings. */
+const startsWithButtons = (line: ToolbarLine, end: number): boolean =>
+  startOf(line, end).some((row) => row.length > 0 && !row.some(({ text }) => isLeadWord(text)));
+
+/**
+ * Whether `line`, the one below a line with an address, is a page's or a list of tabs' at the side,
+ * so that the one above is the bar: words start where a toolbar has its buttons (left of `end`), or
+ * the line after it (`next`) follows closer than those of a toolbar do.
+ */
+function isBelowBar(
+  line: ToolbarLine,
+  next: ToolbarLine | undefined,
+  end: number,
+  scale: number,
+): boolean {
+  if (startsWithButtons(line, end)) return false;
+  // Not "→Cexample.com", an address read as one word with the buttons before it.
+  const words = startOf(line, end)
+    .flat()
+    .filter(({ text }) => /^[\p{L}\p{N}]/u.test(text));
+  if (words.some(({ text }) => isLeadWord(text))) return true;
+  return next !== undefined && next.middle - line.middle < TOOLBAR_LINE * scale;
+}
 
 /**
  * Whether `first`, the line above the one of `bar`, is that of the tabs, going by the window's own
@@ -606,29 +639,57 @@ const isTabLine = (first: AddressLine, bar: AddressLine): boolean =>
 /**
  * The address read in the `toolbar` of `win`, told by its place: it is on the first line with one that
  * starts after the first buttons and has no title or sentence before it. Nothing below that counts.
- * The very first line may hold a tab's title instead: then the next one with an address is given as
- * well, or alone if that is sure to be the bar, or the first is sure to be a title. Empty when no
- * line has one: then its place is not where it should be, or the readers made out no address. A
- * bank's without its dots is given too. `end` is where the bar ends that has a word in it, but no
- * address: what stands below is the page's.
+ * That first line may be the one of the tabs instead, unless what stands around it shows it to be
+ * the bar: then the next one with an address is given as well, or alone if that is sure to be the
+ * bar, or the first is sure to be a title. Tabs are on the very first line, on the one with the
+ * window's title, or, where the desktop does not tell the window's place, on the one below a
+ * panel's; a line of tabs alone is not given there. Empty when no line has an address: then its
+ * place is not where it should be, or the readers made out none. A bank's without its dots is given
+ * too. `end` is where the bar ends that has a word in it, but no address: what stands below is the
+ * page's.
  */
 function addressesByPlace(
   reads: readonly (readonly SeenWord[])[],
-  toolbar: readonly ScreenRect[],
   win: ToolbarWindow,
+  { address: toolbar, isPlaceKnown, margin }: ToolbarPlaces,
 ): { found: readonly AddressLine[]; end: number } {
+  const scale = win.dpiScale ?? 1;
   const start = firstButtonsEnd(win);
-  const firstTab = win.x + Math.min(FIRST_TAB * (win.dpiScale ?? 1), win.width / 8);
+  const firstTab = win.x + (margin ?? 0) + Math.min(FIRST_TAB * scale, win.width / 8);
   const titleHasAddress = win.title.split(/\s+/).some(isAddress);
-  let onFirstLine: AddressLine | undefined;
+  const lines = toolbarLines(reads, toolbar, scale);
+  let onTabLine: AddressLine | undefined;
+  let isTitleAbove = false;
   let end = Infinity;
-  for (const [i, { readings }] of toolbarLines(reads, toolbar, win.dpiScale ?? 1).entries()) {
+  for (const [i, toolbarLine] of lines.entries()) {
+    const { readings } = toolbarLine;
     const titles = readings
       .flatMap(cutAtGaps)
       .flatMap((part) => titleSpan(part, win.title, isAddress) ?? []);
-    // The first line is that of the tabs mostly, any other the bar: there a reading speaks for itself.
+    /** Whether an address that starts left of `edge` starts the window's title. */
+    const isTitledBefore = (edge: number): boolean =>
+      startOf(toolbarLine, edge)
+        .flat()
+        .some(({ text }) => isAddress(text) && startsTitle(text, win.title));
+    const hasTitle = titles.length > 0 || isTitledBefore(margin === null ? Infinity : firstTab);
+    const next = lines[i + 1];
+    const hasNoTab =
+      margin !== null &&
+      !hasTitle &&
+      !startOf(toolbarLine, firstTab)
+        .flat()
+        .some(({ text }) => isLeadWord(text));
+    const isBarByPlace =
+      hasNoTab && next !== undefined && isBelowBar(next, lines[i + 2], firstTab, scale);
+    const mayBeTabs =
+      !onTabLine &&
+      !isBarByPlace &&
+      (i === 0 || hasTitle || (i === 1 && !isPlaceKnown && !isTitleAbove));
+    isTitleAbove ||= hasTitle;
+    // On any line but that of the tabs a reading speaks for itself.
     const isInTab = (word: SeenWord, row: readonly SeenWord[]): boolean =>
-      (i === 0 ? readings.flat() : row).some(
+      !isBarByPlace &&
+      (mayBeTabs ? readings.flat() : row).some(
         (other) => other.left > word.left && TAB_BUTTON_RE.test(other.text),
       );
     const isTitle = (word: SeenWord): boolean => {
@@ -645,12 +706,14 @@ function addressesByPlace(
         const from = part.find((word) => isLeadWord(word.text) || word === first);
         if (!first || !from || from.left < start || isInTab(first, row)) continue;
         const isWarned =
-          i > 0 && end === Infinity && part.indexOf(first) - part.indexOf(from) <= WARNING_WORDS;
+          !mayBeTabs &&
+          end === Infinity &&
+          part.indexOf(first) - part.indexOf(from) <= WARNING_WORDS;
         if (likeness === 0 && !isWarned) continue;
-        // On the first line it may be a tab's title, and after the first address a piece of its
-        // path: there it can be the name of a file.
+        // On the tabs' line it may be a title, and after the first address a piece of its path:
+        // there it can be the name of a file.
         for (const { text, at } of addresses) {
-          const isSite = i > 0 && found.length === 0;
+          const isSite = !mayBeTabs && found.length === 0;
           found.push({ ...(part[at] ?? first), text: isSite ? withScheme(text) : text });
         }
         isSureBar ||= likeness === 3 && addresses.some((address) => address.full);
@@ -662,39 +725,36 @@ function addressesByPlace(
     const line: AddressLine = {
       readings: found,
       isSureBar,
-      startsWithTitle:
-        titles.some(({ left }) => left < firstTab) ||
-        inFirstTab.some(({ text }) => startsTitle(text, win.title)),
+      startsWithTitle: titles.some(({ left }) => left < firstTab) || isTitledBefore(firstTab),
       hasOnlyTitle:
         inFirstTab.length === found.flat().length && found.every(({ length }) => length <= 1),
-      startsWithButtons: readings.some((row) => {
-        const atStart = row.filter((word) => word.left < firstTab);
-        return atStart.length > 0 && !atStart.some((word) => isLeadWord(word.text));
-      }),
+      startsWithButtons: startsWithButtons(toolbarLine, firstTab),
+      hasNoTab,
     };
     const isBar = found.some((addresses) => addresses.length > 0);
-    if (isBar && i === 0) {
-      onFirstLine = line;
+    if (isBar && mayBeTabs) {
+      onTabLine = line;
       continue;
     }
     if (isBar) {
       const areTabsAbove =
-        onFirstLine && ((isSureBar && !onFirstLine.isSureBar) || isTabLine(onFirstLine, line));
-      return { found: onFirstLine && !areTabsAbove ? [line, onFirstLine] : [line], end };
+        onTabLine && ((isSureBar && !onTabLine.isSureBar) || isTabLine(onTabLine, line));
+      return { found: onTabLine && !areTabsAbove ? [line, onTabLine] : [line], end };
     }
     if (i === 0) continue;
     // The bar after all, if a word stands behind its buttons: only the dots were not seen.
     const undotted = rows.map((row): PlacedAddress[] => {
       const word = row[behindButtons(row.map(({ text }) => text))];
       if (!word || word.left < start || isInTab(word, row)) return [];
-      end = Math.min(end, Math.max(...row.map((other) => other.bottom)));
+      if (!mayBeTabs) end = Math.min(end, Math.max(...row.map((other) => other.bottom)));
       return isBankPageWithoutDots(word.text) ? [word] : [];
     });
     if (undotted.some((found) => found.length > 0)) {
       return { found: [{ ...line, readings: undotted }], end };
     }
   }
-  return { found: onFirstLine ? [onFirstLine] : [], end };
+  const isBarAfterAll = isPlaceKnown || onTabLine?.hasNoTab || onTabLine?.isSureBar;
+  return { found: onTabLine && isBarAfterAll ? [onTabLine] : [], end };
 }
 
 /**
@@ -719,6 +779,17 @@ function toolbarNamesExcluded(
  */
 export type ToolbarVerdict = "excluded" | "unsure" | "other" | "none";
 
+/** Where the toolbar of a window can be read. */
+interface ToolbarPlaces {
+  /** The parts on show of the toolbar, and of its address's place. */
+  strip: readonly ScreenRect[];
+  address: readonly ScreenRect[];
+  /** False when they are but where most toolbars are, as the desktop does not tell the window's. */
+  isPlaceKnown: boolean;
+  /** How much further to the right the window may start, beside a dock. Null when not known. */
+  margin: number | null;
+}
+
 /**
  * Judges the toolbar of `win` by `reads`, the same words read in more than one way, the surest
  * first. `strip` and `address` are the parts on show of its toolbar and of its address's place.
@@ -726,13 +797,13 @@ export type ToolbarVerdict = "excluded" | "unsure" | "other" | "none";
  */
 export function judgeToolbar(
   reads: readonly (readonly SeenWord[])[],
-  { strip, address }: { strip: readonly ScreenRect[]; address: readonly ScreenRect[] },
+  places: ToolbarPlaces,
   win: ToolbarWindow,
   isOwnToolbar: boolean,
   isExcluded: Judge,
 ): ToolbarVerdict {
   const { found, end } = isOwnToolbar
-    ? addressesByPlace(reads, address, win)
+    ? addressesByPlace(reads, win, places)
     : { found: [], end: Infinity };
   // Where two readings of one address differ, the one that has more of its start is right.
   const lines = found.map(({ readings }) =>
@@ -748,11 +819,11 @@ export function judgeToolbar(
   const names = (test: Judge): boolean =>
     reads.some((words) => {
       const above = words.filter((word) => word.top < end);
-      return toolbarNamesExcluded(above, strip, test, isOwnToolbar);
+      return toolbarNamesExcluded(above, places.strip, test, isOwnToolbar);
     });
   if (names(isExcluded)) return "excluded";
   if (names(mayBeBankPage)) return "unsure";
-  return names(() => true) ? "other" : "none";
+  return places.isPlaceKnown && names(() => true) ? "other" : "none";
 }
 
 /** A word long enough to be part of a sentence, unlike the icons and buttons around an address. */
