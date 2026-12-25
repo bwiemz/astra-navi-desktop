@@ -308,7 +308,6 @@ export async function brainForRepair(host: ModelLoaderHost): Promise<ResolvedMod
     chosen,
     modelsDir: options.modelsDir,
     totalVramBytes: host.getLastTotalVramBytes(),
-    customBrains: options.customBrains?.(),
   });
   return onDisk ?? chosen;
 }
@@ -328,7 +327,6 @@ export async function smallerOnDisk(host: ModelLoaderHost): Promise<ResolvedMode
     chosen: current,
     modelsDir: options.modelsDir,
     totalVramBytes: host.getLastTotalVramBytes(),
-    customBrains: options.customBrains?.(),
     isDownloadedFn: async (model) =>
       (model.download?.sizeBytes ?? Infinity) < currentBytes && (await isDownloaded(model)),
   });
@@ -445,7 +443,6 @@ export async function loadLocalModel(
       chosen,
       modelsDir: options.modelsDir,
       totalVramBytes: card?.total ?? host.getLastTotalVramBytes() ?? null,
-      customBrains: options.customBrains?.(),
     });
     if (onDiskAuto) chosen = onDiskAuto;
   }

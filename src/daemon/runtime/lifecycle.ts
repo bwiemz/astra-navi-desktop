@@ -407,6 +407,11 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
       setHardwareHydrationPromise: (p) => {
         self.hardwareHydrationPromise = p;
       },
+      onHardwareMeasured: () => {
+        // "auto" can name its model from now on. Not under a reply or a model already loading.
+        if (self.engine?.isLocalModelLoadingOrLoaded() || self.brain?.isTurnActive()) return;
+        self.registerProvidersFromConfig(self.config.value);
+      },
     });
     const { cachedTotalVramBytes } = hwBoot;
     self.resourceGovernor = hwBoot.resourceGovernor;
