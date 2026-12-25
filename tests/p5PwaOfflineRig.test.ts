@@ -715,6 +715,10 @@ describe("Phase 5 C-6: Station PWA MIT 2D rig canvas compositing, procedural fal
       "localStorage",
       "history",
       "fetch",
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
       STATION_SCRIPT,
     ) as (...args: unknown[]) => void;
     run(
@@ -729,6 +733,11 @@ describe("Phase 5 C-6: Station PWA MIT 2D rig canvas compositing, procedural fal
       },
       { replaceState: () => undefined },
       mockFetch,
+      // The window's own timers, so that nothing of the page goes on once it is closed.
+      win.setTimeout.bind(win),
+      win.clearTimeout.bind(win),
+      win.setInterval.bind(win),
+      win.clearInterval.bind(win),
     );
 
     return {
