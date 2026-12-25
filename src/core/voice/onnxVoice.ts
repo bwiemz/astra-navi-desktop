@@ -369,8 +369,7 @@ export class OnnxVoice implements VoiceBackend {
           ? Math.max(0.75, Math.min(1.35, prosody.speedScale))
           : 1.0;
       const speed = Math.max(0.5, Math.min(2.0, this.speed * resolved.speedMultiplier * speedScale));
-      let emitted = 0;
-      let lastError: unknown = null;
+      const failures: unknown[] = [];
       for (let i = 0; i < clauses.length; i += 1) {
         const clause = clauses[i];
         if (!clause) continue;
@@ -381,7 +380,6 @@ export class OnnxVoice implements VoiceBackend {
             speed,
           });
           this.noteTime(clause, performance.now() - began);
-          emitted += 1;
           const goesOn = i + 1 < clauses.length || context?.continues === true;
           const samples = trimSilence(
             audio.audio,
@@ -397,14 +395,12 @@ export class OnnxVoice implements VoiceBackend {
           };
         } catch (error) {
           if (error instanceof HelperModelNotDownloadedError) throw error;
-          lastError = error;
-          // Skip transient single-clause synthesis failure so subsequent clauses still speak.
-          if (clauses.length === 1) throw error;
+          // The clauses after it are still spoken.
+          failures.push(error);
         }
       }
-      if (emitted === 0 && lastError !== null) {
-        throw lastError;
-      }
+      // What could be said has been said; that a part of it is missing is told all the same.
+      if (failures.length > 0) throw failures[0];
     } finally {
       this.synthesizing = false;
     }

@@ -166,6 +166,8 @@ export interface DuplexTurnExecutionInput {
   readonly fetchImpl?: typeof fetch;
   readonly onPolicyClearedChunk?: (chunk: PolicyClearedTalkerChunk) => void;
   readonly onPcmChunk?: (chunk: TalkerPcmChunkEvent) => void;
+  /** What a voice of our own threw, as it was thrown; the result has only words for it. */
+  readonly onVoiceError?: (error: unknown) => void;
 }
 
 export interface DuplexTurnExecutionResult {
@@ -1122,6 +1124,7 @@ export class ThinkerTalkerDuplexCoordinator {
               framePacingMs: input.framePacingMs,
               ...(input.uncut ? { context: input.uncut } : {}),
               onPcmChunk: handleChunk,
+              ...(input.onVoiceError ? { onError: input.onVoiceError } : {}),
             });
           }
         } else {
@@ -1135,6 +1138,7 @@ export class ThinkerTalkerDuplexCoordinator {
             framePacingMs: input.framePacingMs,
             ...(input.uncut ? { context: input.uncut } : {}),
             onPcmChunk: handleChunk,
+            ...(input.onVoiceError ? { onError: input.onVoiceError } : {}),
           });
         }
 

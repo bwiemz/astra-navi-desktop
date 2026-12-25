@@ -335,6 +335,8 @@ export class Speaker {
   private activeUtteranceKey = "utt-0";
   private readonly reportedFirstAudioKeys = new Set<string>();
   private readonly reportedPlaybackAckKeys = new Set<string>();
+  /** What was told of each utterance, so that one trouble is told once and not for every sentence. */
+  private readonly toldErrorKeys = new Set<string>();
 
   private audioOnsetNowMs(): number {
     return this.options.audioOnsetNowMs ? this.options.audioOnsetNowMs() : performance.now();
@@ -923,6 +925,14 @@ export class Speaker {
     }
   }
 
+  private tellError(item: QueuedSpeechItem, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    const key = `${item.utteranceKey}\n${message}`;
+    if (this.toldErrorKeys.has(key)) return;
+    this.rememberBoundedKey(this.toldErrorKeys, key);
+    this.options.onError(message, error);
+  }
+
   private async work(): Promise<void> {
     this.working = true;
     try {
@@ -1084,19 +1094,25 @@ export class Speaker {
               // respelled sentence is gathered from it, not made by `synthesize` without them.
               const pieces: Float32Array[] = [];
               let pieceRate = 0;
-              for await (const chunk of this.options.backend.synthesizeStream(
-                voiceText,
-                item.spokenLanguage,
-                prosody,
-                { ...HEARD_WHOLE, continues: item.continues === true },
-              )) {
-                if (generation !== this.generation) break;
-                if (chunk.samples.length === 0) continue;
-                if (pieceRate !== 0 && chunk.sampleRate !== pieceRate) {
-                  throw new Error("The voice changed its sample rate within one sentence.");
+              try {
+                for await (const chunk of this.options.backend.synthesizeStream(
+                  voiceText,
+                  item.spokenLanguage,
+                  prosody,
+                  { ...HEARD_WHOLE, continues: item.continues === true },
+                )) {
+                  if (generation !== this.generation) break;
+                  if (chunk.samples.length === 0) continue;
+                  if (pieceRate !== 0 && chunk.sampleRate !== pieceRate) {
+                    throw new Error("The voice changed its sample rate within one sentence.");
+                  }
+                  pieceRate = chunk.sampleRate;
+                  pieces.push(chunk.samples);
                 }
-                pieceRate = chunk.sampleRate;
-                pieces.push(chunk.samples);
+              } catch (error) {
+                // What was made is still spoken, as it is where it is spoken piece by piece.
+                if (pieces.length === 0) throw error;
+                if (generation === this.generation) this.tellError(item, error);
               }
               const whole = new Float32Array(pieces.reduce((sum, p) => sum + p.length, 0));
               let at = 0;
@@ -1133,7 +1149,7 @@ export class Speaker {
         } catch (error) {
           // A failure while being stopped or swapped out is expected, not something to show.
           if (generation !== this.generation) continue;
-          this.options.onError(error instanceof Error ? error.message : String(error), error);
+          this.tellError(item, error);
           // Missing model files affect every remaining sentence; abort the queue once cleanly.
           // Transient per-sentence/chunk failures skip ONLY the failed item so the turn continues!
           if (isHelperModelNotDownloaded(error)) {
