@@ -224,7 +224,7 @@ export function extractValuesFromSourceText(
   };
 
   const allSettings = (): ExtractReportResult | null => {
-    const entries = settings.filter((s) => s.kind === "value" || s.kind === "block" || (s.kind === "list" && s.value)).filter((s) => !/^\[\d+\]$/.test(s.path[s.path.length - 1] ?? "")).map((s) => entryOf(s, settings));
+    const entries = settings.filter((s) => s.kind !== "group" && (s.kind !== "list" || s.value)).filter((s) => !/^\[\d+\]$/.test(s.path[s.path.length - 1] ?? "")).map((s) => entryOf(s, settings));
     if (entries.length === 0) return null;
     const kept = entries.slice(0, MAX_SELECTED_LINES);
     const left = entries.length - kept.length;
