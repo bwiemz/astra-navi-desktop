@@ -43,6 +43,10 @@ const PRIVATE: Record<string, string> = {
     'Okay. {"id":[1]],"why":["secret. x"],"tool":"shell"} Finished now.',
   "one with a quote that ends too early":
     'Okay. {"why":"he said "go secret, secret" to me","tool":"shell"} Finished now.',
+  "a list with a bracket too many":
+    'Okay. [{"tool":"send","to":["secret"]],"text":"secret 4711"}] Finished now.',
+  "a list with one too many at every depth":
+    'Okay. [{"tool":"send","a":[[1]]],"b":{"c":["secret"]]},"text":"secret"}, {"secret":[1]]}] Finished now.',
   "one with a bracket missing": 'Okay. {"name":"x","arguments":{"a":["secret. x"}} Finished now.',
   "a system block": "Okay. [SYSTEM secret note. Do not say secret. This] Finished now.",
   "one with brackets in it": "Okay. [SYSTEM_PROMPT: secret [a. b] secret] Finished now.",
@@ -64,6 +68,8 @@ const PRIVATE: Record<string, string> = {
   "the name of a server's tool": "Okay. mcp:secret.tool-secret Finished now.",
   "the app's marks":
     "Okay. [your notes] [HOUSEHOLD:secret] [EXTERNAL:untrusted secret.com] Finished now.",
+  "a tag with a tag in it": "Okay. [note: [mood:warm] secret] [[happy]] Finished now.",
+  "a system block with a quoted word in it": 'Okay. [SYSTEM "secret" is secret] Finished now.',
   "marks that stand alone on a line":
     "Okay.\n[HOUSEHOLD:secret]\n[note: secret words]\n[OWNER:secret]\nFinished now.",
   "the mark of a tool's answer":
@@ -131,6 +137,11 @@ describe("everything else in a reply", () => {
     "Captain, listen\nUser guides are here\nCaptain",
     'The answer is {"city": "Rome", "id": 3, "name": "Sam"} [a [b] c].',
     "[Note that this one is opened. It goes on and on. It never ends",
+    "[Reuters: talks resume](https://example.com/a) and [System requirements][1]. Then more.",
+    "![Executive summary](docs/a.png) and [Quiet](#top), [Tools: a list](mailto:a@example.com).",
+    'The "{" opens it and "[" too. `{"` as well, and „{“. It all goes on',
+    "Sad :[ and glad :-} or :-{ and so on. Anyway: goodbye.",
+    "Type `[SYSTEM` or ``` to begin. Then go on",
     'See [the {x} of it], {"a": 1] and {"b": [2]], and [this one.',
     "Use `code` and ``two``, x<y>z, <b>bold</b> </p>",
     'Send {"city": "Rome" and then close it. That is all you need. Nothing more.',
@@ -175,7 +186,7 @@ describe("everything else in a reply", () => {
 
   it("takes no longer for a letter when there are many brackets", () => {
     const began = process.cpuUsage();
-    for (const unit of ["[", '{"a":']) {
+    for (const unit of ["[", '{"a":', "[ab:", "[ab:{", "<think ", "[Tools "]) {
       const text = `${unit.repeat(8_000)} x ]`;
       const reply = new SettledReply();
       for (let at = 0; at < text.length; at += 40) reply.push(text.slice(at, at + 40));

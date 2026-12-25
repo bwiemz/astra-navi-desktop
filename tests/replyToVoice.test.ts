@@ -225,6 +225,20 @@ const PRIVATE: [string, string[]][] = [
   ["Okay. [OWNER:told] [note: buy it. Then go]\nFinished now.", ["Okay.", "Finished now."]],
   ["Okay. Finished now. [HOUSEHOLD:secr", ["Okay.", "Finished now."]],
   ["Okay. Finished now.\n[your no", ["Okay.", "Finished now."]],
+  [
+    'Okay. [{"tool":"send","to":["Ann"]],"text":"The code is 4711. Then go"}] Finished now.',
+    ["Okay.", "Finished now."],
+  ],
+  // The title of a link is no tag, and a bracket in quotes begins nothing.
+  [
+    "[Toolbox guide](https://example.com/a) is new. Finished now.",
+    ["Toolbox guide is new.", "Finished now."],
+  ],
+  [
+    "It is [Quiet](https://example.com/b) here. Finished now.",
+    ["It is Quiet here.", "Finished now."],
+  ],
+  ['The sign "{" opens it. Finished now.', ['The sign "{" opens it.', "Finished now."]],
 ];
 
 describe("what a voice is asked to say", () => {

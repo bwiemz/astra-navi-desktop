@@ -3,7 +3,7 @@ import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { CompanionStateData } from "../companionState.ts";
 import { LANGUAGES, type LanguageCode } from "../languages.ts";
 import type { UserVocalTone } from "./expressiveAudio.ts";
-import { sayable, takeHints, type SpeechHint } from "./settledReply.ts";
+import { sayable, takeHints, withLinkTitles, type SpeechHint } from "./settledReply.ts";
 
 /**
  * Turns what the assistant wrote into what she should say: no markup, no code, nothing
@@ -343,15 +343,13 @@ function spokenPath(run: string): string {
 }
 
 function cleanMarkupForSpeech(text: string, stripProsody: boolean): string {
-  let out = splitCodeBlocks(text)
-    // Fenced code is never read out; inline code keeps its words.
-    .outside.replace(/`([^`]*)`/g, "$1")
-    .replace(MOOD_TAG_RE, " ");
+  // Fenced code is never read out; inline code keeps its words.
+  const words = splitCodeBlocks(text).outside.replace(/`([^`]*)`/g, "$1");
+  let out = withLinkTitles(words).replace(MOOD_TAG_RE, " ");
   if (stripProsody) {
     out = out.replace(PROSODY_MARKER_RE, " ");
   }
   return out
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1")
     .replace(/https?:\/\/\S+/g, " a link ")
     .replace(/^\s*(?:[-*•]|\d+[.)])\s+/gm, "")
     .replace(/^#{1,6}\s+/gm, "")
@@ -399,7 +397,7 @@ export function parseProsodyScript(
   script: string,
   options: ProsodyScriptOptions = {},
 ): ProsodyPlan {
-  const { text, hints } = takeHints(script);
+  const { text, hints } = takeHints(withLinkTitles(script));
   const pausesMs: number[] = [];
   const gestureSet = new Set<Gesture>();
   const cues: ExpressiveCueFrame[] = [];
