@@ -84,6 +84,12 @@ function canGiveBack(info: Stats): boolean {
   );
 }
 
+const mayRead = (path: string): Promise<boolean> =>
+  access(path, fsConstants.R_OK).then(
+    () => true,
+    () => false,
+  );
+
 /** Whether names can be put into and taken out of the folder of `path`, or the next one above. */
 async function folderOpen(path: string): Promise<boolean> {
   for (let at = dirname(path); ; at = dirname(at)) {
@@ -174,8 +180,9 @@ export async function planUndoCopies(
       leaveOut(text, "unclear");
       continue;
     }
-    const writtenInto = way === undefined || way === "copyLinks";
-    if ([...mayLead].some((link) => (link === at ? writtenInto : isBelow(link, at)))) {
+    // What is put at a link may go through it: into the folder it leads to, or over the file.
+    const goesThrough = way !== "itself" || from.length > 0;
+    if ([...mayLead].some((link) => (link === at ? goesThrough : isBelow(link, at)))) {
       leaveOut(at, "ledElsewhere");
     }
     let puts: Stands = "file";
@@ -201,6 +208,7 @@ export async function planUndoCopies(
       }
     }
     if (info === null ? !target.includeIfMissing : target.onlyNew === true) continue;
+    const stood = info?.isFile() ? "file" : nowAt.get(at);
     nowAt.set(
       at,
       (nowAt.get(at) ?? "file") !== "file" || way === "link"
@@ -243,10 +251,11 @@ export async function planUndoCopies(
     if (!paths.has(at)) bytes += info?.isFile() ? info.size : 0;
     paths.add(at);
     whole &&=
-      target.locks !== true &&
+      (target.locks === undefined || (target.locks === "folder" && stood === "file")) &&
       puts !== "unsure" &&
       // A copy of a folder has limits, and one name of a file says nothing of its others.
-      (info === null || (info.isFile() && info.nlink === 1 && canGiveBack(info))) &&
+      (info === null ||
+        (info.isFile() && info.nlink === 1 && canGiveBack(info) && (await mayRead(at)))) &&
       (await folderOpen(at));
   }
   return {

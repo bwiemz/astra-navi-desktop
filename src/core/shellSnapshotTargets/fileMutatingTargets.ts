@@ -81,7 +81,7 @@ export function extractFileMutatingTargets(
 ): { determinable: boolean; targets: SnapshotTarget[]; reason?: string } {
   const positionals: string[] = [];
   let pastDoubleDash = false;
-  let locks = false;
+  let locks: NonNullable<SnapshotTarget["locks"]> | false = false;
   /** Each a place on its own, changed in the same way. */
   const each = (
     paths: readonly string[],
@@ -91,7 +91,7 @@ export function extractFileMutatingTargets(
       path,
       includeIfMissing: true,
       ...how,
-      ...(locks ? { locks: true } : {}),
+      ...(locks ? { locks } : {}),
     }));
 
   if (bin === "rm" || bin === "rmdir" || bin === "mkdir" || bin === "touch" || bin === "tee" || bin === "shred" || bin === "truncate") {
@@ -235,7 +235,7 @@ export function extractFileMutatingTargets(
       }
       if (!hasReference && !hasModeOrOwner) {
         hasModeOrOwner = true;
-        locks = bin !== "chmod" || mayLock(arg, "rw");
+        locks = bin !== "chmod" || mayLock(arg, "rw") || (mayLock(arg, "rwx") && "folder");
         continue;
       }
       positionals.push(arg);
