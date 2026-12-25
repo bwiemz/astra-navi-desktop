@@ -1,26 +1,23 @@
 /** Sign-in, session keepalive, fresh biometric step-up, native phone verification, and pairing. */
 export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in -----
-  // Being paired says this device is one of Captain's. It does not say who is holding
+  // Being paired says this device is one of the user's. It does not say who is holding
   // it, so every opening of the page asks for the name and password set on the PC.
-  var NOT_PAIRED = "This device is no longer paired. Pair it again from the PC.";
-  var NO_ANSWER = "She could not be reached. Is the PC on?";
+  var NOT_PAIRED = "This phone is not connected any more. Connect it again with a code from your PC.";
+  var NO_ANSWER = "Your PC did not answer. It may be off or asleep.";
 
   function quiet() {
     eventsState = "off";
     retryFailures = 0;
-    hadMoodConnect = false;
-    hadMoodLoss = false;
     dropStream();
     clearTimeout(retryTimer);
     clearInterval(countdown);
-    offline.hidden = true;
-    offlineWords.textContent = "";
+    setOutOfReach(false);
     setThinking(false);
   }
 
   function showNoAccount(words) {
     session = null;
-    dropCards();
+    clearSignedIn();
     quiet();
     show("sign");
     signBox.hidden = true;
@@ -36,12 +33,18 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
     resetNote.textContent = "";
     var wait = Number(state && state.wait) || 0;
     signProblem.textContent = wait > 0
-      ? "Too many wrong tries. Wait " + Math.ceil(wait / 60) + " minutes, or ask for a reset below and change the password on the PC."
+      ? "Too many wrong tries. Wait " + Math.ceil(wait / 60) + " minutes, or choose a new password on your PC."
       : (words || "");
     // The phone's own check, when this phone has been let in that way before.
     var byCheck = !!(state && state.unlock) && canUnlock() && hasKey();
-    unlockBox.hidden = !byCheck;
+    offerUnlock(byCheck);
     if (byCheck && wait === 0 && !promptedToUnlock) unlockNow();
+  }
+
+  // One loud button: the phone's own check when it can be used, else the password.
+  function offerUnlock(on) {
+    unlockBox.hidden = !on;
+    signButton.classList.toggle("btn-main", !on);
   }
 
   function unlockNow() {
@@ -64,7 +67,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
     show("sign");
     noAccount.hidden = true;
     signBox.hidden = false;
-    unlockBox.hidden = true;
+    offerUnlock(false);
     signProblem.textContent = words || "";
     ask("GET", "/account", null, true)
       .then(function (result) {
@@ -78,8 +81,8 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
       })
       .catch(function () {
         if (!session && token) {
-          showOfflineShellBanner("Loaded from offline cache — Station PC is unreachable. Tap Reconnect once your PC is online.");
-          showSignIn(null, NO_ANSWER);
+          showOfflineShellBanner();
+          showSignIn(null, "");
         }
       });
   }
@@ -118,7 +121,6 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
     waitingToUnlock = false;
     show("talk");
     retryMs = RETRY_BASE_MS;
-    moodRetryMs = RETRY_BASE_MS;
     retryFailures = 0;
     connect();
   }
@@ -127,30 +129,20 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
   // The questions go with it: they are for whoever is signed in, and are sent again then.
   function signedOut(words) {
     session = null;
-    lastFreshAuthAt = 0;
-    try { if (app && typeof app.setApprovalSession === "function") app.setApprovalSession(""); } catch (e) { /* ignore */ }
-    exitArMode();
-    stopAvatarLoop();
-    cancelVoiceCapture();
-    dropCards();
-    renderPinned(null);
-    renderMissionInbox(null);
-    clearHandoffState();
-    clearMeshStatus();
-    clearStepUpState();
-    clearTracesView();
-    clearCommandState();
+    clearSignedIn();
     quiet();
     enter(words);
   }
 
-  // ----- fresh biometric step-up (<= 5m) -----
+  // ----- is it really the user: asked again when the last time is too long ago -----
   function clearStepUpState() {
     stepUpPending = false;
     stepUpRetryFn = null;
-    if (stepupBanner) stepupBanner.hidden = true;
-    if (stepupNote) stepupNote.textContent = "";
+    stepupBanner.hidden = true;
+    stepupNote.textContent = "";
+    closeSheet(byId("stepup-sheet"));
   }
+  whenClosed["stepup-sheet"] = clearStepUpState;
 
   function hasNativeStepUpBridge() {
     try {
@@ -181,28 +173,23 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
     return false;
   }
 
-  function triggerBiometricStepUp(retryFn, reasonText) {
+  function triggerBiometricStepUp(retryFn) {
     stepUpPending = true;
     lastFreshAuthAt = 0;
     stepUpRetryFn = typeof retryFn === "function" ? retryFn : null;
-    if (inboxState) renderMissionInbox(inboxState);
-    if (stepupText) {
-      stepupText.textContent = String(
-        reasonText || "Fresh verification required (<= 5m window expired). Verify to automatically retry this action."
-      );
-    }
-    if (stepupNote) stepupNote.textContent = "";
-    var canBio = hasNativeStepUpBridge() || (canUnlock() && hasKey());
-    if (stepupBiometric) stepupBiometric.hidden = !canBio;
-    if (stepupBanner) stepupBanner.hidden = false;
-    if (canBio) {
-      invokeNativeBiometricStepUp();
-    }
+    setWords(byId("stepup-title"), callsMe ? "Is it you, " + callsMe + "?" : "Is it you?");
+    stepupNote.textContent = "";
+    var canCheck = hasNativeStepUpBridge() || (canUnlock() && hasKey());
+    stepupBiometric.hidden = !canCheck;
+    stepupSignIn.classList.toggle("btn-main", !canCheck);
+    stepupBanner.hidden = false;
+    openSheet(byId("stepup-sheet"));
+    if (canCheck) invokeNativeBiometricStepUp();
   }
 
   function completeBiometricStepUp(key) {
     if (!token) return;
-    if (stepupNote) stepupNote.textContent = "Verifying…";
+    stepupNote.textContent = "One moment";
     post("/unlock", { key: String(key) }, true)
       .then(function (result) {
         if (result.status === 200 && result.data && result.data.session) {
@@ -215,7 +202,6 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
           saidActiveAt = Date.now();
           var retry = stepUpRetryFn;
           clearStepUpState();
-          if (inboxState) renderMissionInbox(inboxState);
           if (typeof retry === "function") retry();
           return;
         }
@@ -226,59 +212,43 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
         }
         if (result.status === 401) {
           forgetKey();
-          if (stepupBiometric) stepupBiometric.hidden = true;
+          stepupBiometric.hidden = true;
+          stepupSignIn.classList.add("btn-main");
         }
         stepUpPending = false;
-        if (stepupNote) {
-          stepupNote.textContent =
-            (result.data && result.data.error) || "Biometric check was not accepted. Sign in with password.";
-        }
+        stepupNote.textContent = (result.data && result.data.error) || "That was not accepted. Use your password.";
       })
       .catch(function () {
         stepUpPending = false;
-        if (stepupNote) stepupNote.textContent = NO_ANSWER;
+        stepupNote.textContent = NO_ANSWER;
       });
   }
 
   function failBiometricStepUp(reason) {
     stepUpPending = false;
-    if (stepupNote) {
-      stepupNote.textContent = String(
-        reason || "Biometric verification was cancelled. Try again or sign in with your password."
-      );
-    }
+    stepupNote.textContent = String(reason || "That was cancelled. Try again, or use your password.");
   }
 
-  if (stepupBiometric) {
-    stepupBiometric.addEventListener("click", function () {
-      stepUpPending = true;
-      if (stepupNote) stepupNote.textContent = "";
-      if (!invokeNativeBiometricStepUp()) {
-        failBiometricStepUp("Biometric unlock is not available on this device.");
-      }
-    });
-  }
-  if (stepupSignIn) {
-    stepupSignIn.addEventListener("click", function () {
-      clearStepUpState();
-      signedOut("Sign in again to refresh verification.");
-    });
-  }
-  if (stepupDismiss) {
-    stepupDismiss.addEventListener("click", function () {
-      clearStepUpState();
-    });
-  }
+  stepupBiometric.addEventListener("click", function () {
+    stepUpPending = true;
+    stepupNote.textContent = "";
+    if (!invokeNativeBiometricStepUp()) failBiometricStepUp("This phone cannot do that right now. Use your password.");
+  });
+  stepupSignIn.addEventListener("click", function () {
+    clearStepUpState();
+    signedOut("Sign in once more. The question is still there afterwards.");
+  });
+  stepupDismiss.addEventListener("click", clearStepUpState);
 
   // What to do about an answer that refuses. True when it was one of the refusals that
   // change the screen or trigger biometric step-up: not paired, not signed in, fresh-biometric, or no account.
   function refused(status, data, retryFn) {
     if (status === 403 && data && data.need === "account") { showNoAccount(""); return true; }
     if (status === 401 && data && data.need === "fresh-biometric") {
-      triggerBiometricStepUp(retryFn, data.error);
+      triggerBiometricStepUp(retryFn);
       return true;
     }
-    if (status === 401 && data && data.need === "sign-in") { signedOut("Sign in again to carry on."); return true; }
+    if (status === 401 && data && data.need === "sign-in") { signedOut("Sign in again to go on."); return true; }
     if (status === 401) { unpaired(NOT_PAIRED); return true; }
     return false;
   }
@@ -311,7 +281,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
       .then(function (result) {
         if (result.status === 401 && !result.data.need) { unpaired(NOT_PAIRED); return; }
         resetNote.textContent = result.status === 202
-          ? "Asked. The PC now shows that a reset was asked for from this device. Change the password there, in her Settings under Devices, then sign in here with the new one."
+          ? "Your PC now shows that you asked. Choose a new password there, in Astra's Settings under Phone & devices, then sign in here with it."
           : (result.data.error || "That did not work. Try again.");
       })
       .catch(function () { resetNote.textContent = NO_ANSWER; });
@@ -324,7 +294,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
         if (result.status === 401) { unpaired(NOT_PAIRED); return; }
         if (result.status === 200 && result.data.set) { showSignIn(result.data, ""); return; }
         accountNote.textContent = result.status === 200
-          ? "Not yet. Set them on the PC, then check again."
+          ? "Not yet. Choose them on your PC, then try again."
           : (result.data.error || NO_ANSWER);
       })
       .catch(function () { accountNote.textContent = NO_ANSWER; });
@@ -334,7 +304,6 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
     // Sent while the session is still held, so the PC ends it too.
     post("/sign-out", {}, true).catch(function () { /* it ends here all the same */ });
     promptedToUnlock = true; // signing out by hand is not answered with the phone's check
-    sheet.close();
     signedOut("");
   });
 
@@ -356,7 +325,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
           // The PC no longer takes this key (the password was changed, or it was
           // switched off): the phone forgets it, and the password is asked for.
           forgetKey();
-          unlockBox.hidden = true;
+          offerUnlock(false);
         }
         signProblem.textContent = result.data.error || "That did not work. Sign in with the password.";
       })
@@ -368,13 +337,15 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
       failBiometricStepUp();
       return;
     }
-    if (!hasKey()) unlockBox.hidden = true;
+    if (!hasKey()) offerUnlock(false);
   };
   window.AstraStationBridge = {
     claimHandoff: function (ticketId) { return claimHandoffTicket(ticketId); },
     onBiometricStepUpKey: function (key) { completeBiometricStepUp(key); },
     onBiometricStepUpFailed: function (reason) { failBiometricStepUp(reason); },
     reconnect: function () { manualReconnect(); },
+    // For the app's own ways in (a widget, a shortcut): the same as a tap on "Talk to her".
+    startTalking: function () { return startTalking(); },
     getSessionState: function () {
       return {
         signedIn: Boolean(token && session),
@@ -388,7 +359,6 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
         state: link.dataset.state || "off",
         label: link.textContent || "",
         eventsState: eventsState,
-        moodStreamState: moodStreamState,
         retryMs: retryMs,
         retryFailures: retryFailures,
         lastCatchUpAt: lastCatchUpAt
@@ -398,27 +368,16 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
   // The app has left the foreground: whoever opens it next is asked again.
   window.astraNaviLock = window.aiChanLock = function () {
     if (!token) return;
-    exitArMode();
-    stopAvatarLoop();
-    cancelVoiceCapture();
     if (session) post("/sign-out", {}, true).catch(function () { /* it ends here all the same */ });
     session = null;
-    lastFreshAuthAt = 0;
-    dropCards();
-    renderPinned(null);
-    renderMissionInbox(null);
-    clearHandoffState();
-    clearMeshStatus();
-    clearStepUpState();
-    clearTracesView();
-    clearCommandState();
+    clearSignedIn();
     quiet();
     promptedToUnlock = false;
     waitingToUnlock = true;
     show("sign");
     noAccount.hidden = true;
     signBox.hidden = false;
-    unlockBox.hidden = true;
+    offerUnlock(false);
     signPassword.value = "";
     signProblem.textContent = "";
   };
@@ -436,13 +395,13 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
     unlockSwitch.disabled = false;
     if (kept === true) {
       unlockSwitch.checked = true;
-      unlockNote.textContent = "On. Next time, your fingerprint or face opens her on this phone.";
+      unlockNote.textContent = "On. From now on this phone asks for your " + (checkName === "Face ID" ? "face" : "fingerprint") + ".";
       return;
     }
     // The phone could not keep it: the PC throws its half away too.
     post("/unlock-key/forget", {}, true).catch(function () { /* the key is no use without the phone's half */ });
     unlockSwitch.checked = false;
-    unlockNote.textContent = "It could not be switched on. This phone goes on asking for the name and password.";
+    unlockNote.textContent = "This phone could not turn it on. It goes on asking for your password.";
   };
 
   unlockSwitch.addEventListener("change", function () {
@@ -452,7 +411,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
         .then(function (result) { if (result.status !== 200) refused(result.status, result.data); })
         .catch(function () { /* the phone's half is thrown away below, which is enough */ });
       forgetKey();
-      unlockNote.textContent = "Off. This phone asks for the name and password.";
+      unlockNote.textContent = "Off. This phone asks for your password.";
       return;
     }
     unlockSwitch.disabled = true;
@@ -470,7 +429,7 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
           // Only just after the password was typed can this be switched on: a session
           // opened by the phone's check, or a while ago, cannot make a key. Still signed in.
           unlockNote.textContent = result.data.error
-            || "Sign out, sign in with the password, then switch this on straight away.";
+            || "Sign out, sign in with your password, then turn this on straight away.";
           return;
         }
         if (refused(result.status, result.data)) return;
@@ -488,7 +447,19 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
   codeBox.addEventListener("input", function () {
     var digits = codeBox.value.replace(/\D/g, "").slice(0, 6);
     codeBox.value = digits.length > 3 ? digits.slice(0, 3) + " " + digits.slice(3) : digits;
+    drawCode();
   });
+  // One real field; the six boxes only show what is in it.
+  var codeCells = codeBox.parentNode && codeBox.parentNode.querySelectorAll
+    ? codeBox.parentNode.querySelectorAll("i") : [];
+  function drawCode() {
+    var digits = codeBox.value.replace(/\D/g, "");
+    for (var at = 0; at < codeCells.length; at += 1) {
+      codeCells[at].textContent = digits[at] || "";
+      codeCells[at].classList.toggle("next", at === Math.min(digits.length, 5));
+    }
+  }
+  drawCode();
 
   byId("pair-form").addEventListener("submit", function (event) {
     event.preventDefault();
@@ -506,9 +477,10 @@ export const STATION_SCRIPT_AUTH_AND_PAIRING = String.raw`  // ----- signing in 
         myName = String((result.data.device && result.data.device.name) || "");
         keep(NAME_KEY, myName);
         codeBox.value = "";
+        drawCode();
         enter("");
       })
-      .catch(function () { problem.textContent = "She could not be reached. Is the PC on?"; })
+      .catch(function () { problem.textContent = NO_ANSWER; })
       .then(function () { pairButton.disabled = false; });
   });
 `;

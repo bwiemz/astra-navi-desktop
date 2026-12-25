@@ -533,20 +533,34 @@ describe("the page", () => {
     expect(markup).not.toMatch(/javascript:/i);
   });
 
-  it("says it is a local-first AI companion where it is always on screen, and in full on every view", () => {
+  it("keeps the notice one tap away on every view, in full, and says there that it is a local-first AI companion", () => {
     const page = stationPage("abc");
-    const header = /<header[\s\S]*?<\/header>/.exec(page)?.[0] ?? "";
-    expect(header).toContain("Local-first AI companion");
-    // The pairing view, the empty thread and the sheet for this device each carry it whole.
-    expect(page.split(UNOFFICIAL_NOTICE).length - 1).toBeGreaterThanOrEqual(3);
+    const from = (start: RegExp, end: string): string => {
+      const at = start.exec(page)?.index ?? -1;
+      expect(at, String(start)).toBeGreaterThan(-1);
+      return page.slice(at, page.indexOf(end, at));
+    };
+    // The pairing view, the sign-in view and the settings, which open from the talk.
+    for (const view of [
+      from(/<main id="pair"/, "</main>"),
+      from(/<main id="sign"/, "</main>"),
+      from(/<dialog[^>]*id="sheet"/, "</dialog>"),
+    ]) {
+      expect(view).toMatch(/<button[^>]*data-about[^>]*>(?:(?!<\/button>)[\s\S])*About Astra Navi/);
+    }
+    const about = from(/<dialog[^>]*id="about-sheet"/, "</dialog>");
+    expect(about).toContain("Local-first AI companion");
+    expect(about).toContain(UNOFFICIAL_NOTICE);
   });
 
   it("has a look for every mood she can be in, and for the dark, and for stillness", () => {
     const style = /<style nonce="[^"]*">([\s\S]*?)<\/style>/.exec(stationPage("abc"))?.[1] ?? "";
     for (const mood of ["happy", "excited", "thinking", "surprised", "worried", "smug", "sad"]) {
-      expect(style).toContain(`body[data-mood="${mood}"]`);
+      expect(style).toContain(`[data-mood="${mood}"]`);
     }
-    expect(style).toContain("prefers-color-scheme: dark");
+    // Dark unless the phone asks for light.
+    expect(style).toMatch(/^:root \{\n\s*color-scheme: dark;/);
+    expect(style).toContain("prefers-color-scheme: light");
     expect(style).toContain("prefers-reduced-motion: reduce");
   });
 

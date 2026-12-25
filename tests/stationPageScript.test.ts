@@ -1,8 +1,9 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { stationPage } from "../src/core/stationPage.ts";
 import { STATION_STYLE } from "../src/core/stationPageStyle.ts";
+import type { QuestionFacts } from "../src/shared/questionFacts.ts";
 
 /**
  * The station page's own script, run here against a stand-in for a browser page: just
@@ -13,6 +14,7 @@ import { STATION_STYLE } from "../src/core/stationPageStyle.ts";
 type Listener = (event: Record<string, unknown>) => void;
 
 class FakeElement {
+  id = "";
   hidden = false;
   value = "";
   checked = false;
@@ -45,12 +47,16 @@ class FakeElement {
   }
   set textContent(value: string) {
     this.text = value;
+    for (const child of this.children) child.parentNode = null;
     this.children = [];
     this.written.push(value);
   }
 
   get firstChild(): FakeElement | null {
     return this.children[0] ?? null;
+  }
+  get lastChild(): FakeElement | null {
+    return this.children.at(-1) ?? null;
   }
 
   readonly classList = {
@@ -71,12 +77,14 @@ class FakeElement {
     for (const listener of this.listeners.get(type) ?? []) listener(full);
   }
   appendChild(child: FakeElement): FakeElement {
+    child.parentNode?.removeChild(child);
     child.parentNode = this;
     this.children.push(child);
     return child;
   }
   removeChild(child: FakeElement): FakeElement {
     this.children = this.children.filter((other) => other !== child);
+    if (child.parentNode === this) child.parentNode = null;
     return child;
   }
   setAttribute(name: string, value: string): void {
@@ -84,6 +92,16 @@ class FakeElement {
   }
   getAttribute(name: string): string | null {
     return this.attributes.get(name) ?? null;
+  }
+  removeAttribute(name: string): void {
+    this.attributes.delete(name);
+  }
+  /** Every element below this one that has the class, in the order of the page. */
+  all(name: string): FakeElement[] {
+    return this.children.flatMap((child) => [
+      ...(child.className.split(" ").includes(name) ? [child] : []),
+      ...child.all(name),
+    ]);
   }
   getBoundingClientRect(): { left: number; top: number; right: number; bottom: number } {
     return this.box;
@@ -93,6 +111,7 @@ class FakeElement {
   }
   close(): void {
     this.open = false;
+    this.fire("close");
   }
   click(): void {
     this.fire("click");
@@ -100,8 +119,13 @@ class FakeElement {
   focus(): void {}
   requestSubmit(): void {}
   setSelectionRange(): void {}
-  closest(): FakeElement | null {
-    return null;
+  /** Only for a tag name or an attribute with a dash in it, which is all the page asks for. */
+  closest(what: string): FakeElement | null {
+    const fits =
+      what.startsWith("[data-")
+        ? what.slice(6, -1) in this.dataset
+        : this.tagName === what.toUpperCase();
+    return fits ? this : (this.parentNode?.closest(what) ?? null);
   }
 }
 
@@ -152,6 +176,7 @@ interface FakeApp {
   openCompanionSettings?(): void;
   openOfflineMode?(): void;
   openNativePtt?(): void;
+  notifyPttState?(state: string): void;
   kept: string | null;
   prompts: number;
 }
@@ -160,7 +185,6 @@ interface Page {
   byId(id: string): FakeElement;
   fireOnDocument(type: string): void;
   streams: StreamCall[];
-  moodStreams: StreamCall[];
   /** When true, every request fails as it does with the PC switched off. */
   down: boolean;
   /** Every request but those for the stream, in order. */
@@ -173,6 +197,8 @@ interface Page {
   window: Record<string, (...given: unknown[]) => void>;
   /** Everything the page ever put in storage, by key. */
   storedEver: Map<string, string[]>;
+  /** Where the end of the next question's command lies. The screen ends at 800. */
+  commandEnds: number;
   signIn(name?: string, password?: string): Promise<void>;
 }
 
@@ -216,9 +242,13 @@ function openPage(options: {
   app?: FakeApp;
   account?: Reply["data"];
   injected?: Injected;
-  enableMoodStream?: boolean;
   navigatorExtras?: Record<string, unknown>;
   windowExtras?: Record<string, unknown>;
+  /** The PC is switched off from the start. */
+  down?: boolean;
+  /** What the browser still has in storage from before, by key. */
+  stored?: Record<string, string>;
+  history?: Record<string, (...given: unknown[]) => void>;
 }): Page {
   const html = stationPage("abc");
   const script = /<script nonce="[^"]*">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "";
@@ -226,7 +256,11 @@ function openPage(options: {
   // Every element the page names starts as the markup has it: there, or hidden.
   for (const tag of html.matchAll(/<([a-z0-9]+)\b([^>]*\sid="([^"]+)"[^>]*)>/g)) {
     const found = new FakeElement(tag[1] ?? "div");
+    found.id = tag[3] ?? "";
     found.hidden = /\shidden(\s|$)/.test(tag[2] ?? "");
+    for (const data of (tag[2] ?? "").matchAll(/\sdata-([a-z]+)(?:="([^"]*)")?/g)) {
+      found.dataset[data[1] ?? ""] = data[2] ?? "";
+    }
     elements.set(tag[3] ?? "", found);
   }
   const body = new FakeElement("body");
@@ -241,12 +275,12 @@ function openPage(options: {
       for (const listener of documentListeners.get(type) ?? []) listener({});
     },
     streams: [],
-    moodStreams: [],
-    down: false,
+    down: options.down ?? false,
     asked: [],
     streamRefusal: null,
     window: {},
     storedEver: new Map(),
+    commandEnds: 300,
     answers: {
       "GET /account": () => ({
         status: 200,
@@ -288,7 +322,13 @@ function openPage(options: {
     body,
     hidden: false,
     getElementById: (id: string) => elements.get(id) ?? null,
-    createElement: (tag: string) => new FakeElement(tag),
+    activeElement: null,
+    createElement: (tag: string) => {
+      const made = new FakeElement(tag);
+      made.clientHeight = 400;
+      made.box = { left: 0, top: 0, right: 400, bottom: tag === "pre" ? page.commandEnds : 800 };
+      return made;
+    },
     createTextNode: (text: string) => {
       const node = new FakeElement("#text");
       node.textContent = text;
@@ -300,6 +340,7 @@ function openPage(options: {
   };
   const store = new Map<string, string>();
   if (options.paired) store.set("aichan.station.token", "token-of-this-device");
+  for (const [key, value] of Object.entries(options.stored ?? {})) store.set(key, value);
   const fakeStorage = {
     getItem: (key: string) => store.get(key) ?? null,
     setItem: (key: string, value: string) => {
@@ -322,10 +363,9 @@ function openPage(options: {
       status: reply.status,
       ok: reply.status >= 200 && reply.status < 300,
       json: () => Promise.resolve(reply.data),
+      blob: () => Promise.resolve(reply.data["blob"]),
     });
-    const isSsePath =
-      path === "/events" || (options.enableMoodStream === true && path === "/api/mood/stream");
-    if (!isSsePath) {
+    if (path !== "/events") {
       const made: Asked = {
         method: asked.method ?? "GET",
         path,
@@ -382,8 +422,7 @@ function openPage(options: {
         waiting.shift()?.({ done: true });
       },
     };
-    if (path === "/api/mood/stream") page.moodStreams.push(call);
-    else page.streams.push(call);
+    page.streams.push(call);
     return new Promise((resolve) => {
       answer = resolve;
     });
@@ -413,7 +452,7 @@ function openPage(options: {
     { userAgent: "Mozilla/5.0 (Linux; Android 16) Mobile", ...(options.navigatorExtras ?? {}) },
     { hash: "", host: "192.168.1.20:8765", href: "", protocol: "https:" },
     fakeStorage,
-    { replaceState: () => undefined },
+    { replaceState: () => undefined, ...(options.history ?? {}) },
     fakeFetch,
   );
   return page;
@@ -471,25 +510,27 @@ describe("the station page's link to the PC", () => {
     first?.send({ type: "said", text: "one", from: "" });
     await settle();
     const thread = page.byId("thread");
-    const saidSoFar = thread.children.filter((item) => item.className.startsWith("said")).length;
+    const saidSoFar = thread.children.filter((item) => item.className === "me").length;
     expect(saidSoFar).toBe(1);
 
     // Looked at again after the phone slept, and "Try now" tapped as well.
-    page.byId("link").dataset["state"] = "lost";
-    page.fireOnDocument("visibilitychange");
+    page.byId("retry").click();
     page.byId("retry").click();
     expect(page.streams).toHaveLength(3);
     expect(first?.readerCancelled).toBe(true);
     expect(page.streams[1]?.signal?.aborted).toBe(true);
     page.streams[2]?.open();
     await settle();
+    // Looked at again while the stream is there: nothing is started anew.
+    page.fireOnDocument("visibilitychange");
+    expect(page.streams).toHaveLength(3);
 
     first?.send({ type: "said", text: "from the stream that was dropped", from: "" });
     await settle();
-    expect(thread.children.filter((item) => item.className.startsWith("said"))).toHaveLength(1);
+    expect(thread.children.filter((item) => item.className === "me")).toHaveLength(1);
     page.streams[2]?.send({ type: "said", text: "two", from: "" });
     await settle();
-    expect(thread.children.filter((item) => item.className.startsWith("said"))).toHaveLength(2);
+    expect(thread.children.filter((item) => item.className === "me")).toHaveLength(2);
     // And no retry was left ticking by any of the dropped ones.
     await vi.advanceTimersByTimeAsync(60_000);
     expect(page.streams).toHaveLength(3);
@@ -509,13 +550,15 @@ describe("the station page's link to the PC", () => {
     await settle();
     expect(page.byId("offline").hidden).toBe(false);
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(words.written).toEqual(["She is not answering. The PC may be off or asleep."]);
+    expect(words.written).toEqual(["Your PC may be off or asleep"]);
     expect(count.written.length).toBeGreaterThan(5);
     expect(count.written.every((text) => text.startsWith("Trying again"))).toBe(true);
 
     const html = stationPage("abc");
     expect(html).toMatch(/id="offline-words" role="status"/);
     expect(html).toMatch(/id="offline-count" aria-hidden="true"/);
+    // What was sent meanwhile is safe, and that is said beside it.
+    expect(html).toContain("Messages go out by themselves when it's back.");
   });
 
   it("says it again the next time she goes quiet, after she has been back", async () => {
@@ -524,7 +567,7 @@ describe("the station page's link to the PC", () => {
     page.down = true;
     page.byId("retry").click();
     await settle();
-    expect(words.textContent).toContain("She is not answering");
+    expect(words.textContent).toBe("Your PC may be off or asleep");
     page.down = false;
     page.byId("retry").click();
     page.streams[page.streams.length - 1]?.open();
@@ -701,7 +744,7 @@ describe("signing in on the station page", () => {
     await settle();
     expect(page.byId("pair").hidden).toBe(false);
     expect(page.byId("sign").hidden).toBe(true);
-    expect(page.byId("pair-problem").textContent).toContain("no longer paired");
+    expect(page.byId("pair-problem").textContent).toContain("not connected any more");
   });
 
   it("signs out when asked: the PC is told while the session is still held", async () => {
@@ -724,7 +767,7 @@ describe("signing in on the station page", () => {
     page.byId("reset").click();
     await settle();
     expect(sent(page, "/reset")).toHaveLength(1);
-    expect(page.byId("reset-note").textContent).toContain("Change the password there");
+    expect(page.byId("reset-note").textContent).toContain("Choose a new password there");
     page.answers["POST /reset"] = () => ({
       status: 429,
       data: { error: "A reset has been asked for several times already." },
@@ -878,7 +921,7 @@ describe("the phone's own check, in the app", () => {
     await settle();
     expect(sent(page, "/unlock-key/forget")).toHaveLength(1);
     expect(toggle.checked).toBe(false);
-    expect(page.byId("unlock-note").textContent).toContain("could not be switched on");
+    expect(page.byId("unlock-note").textContent).toContain("could not turn it on");
   });
 
   it("says what the PC says when the password was not typed just now, and stays signed in", async () => {
@@ -1063,6 +1106,26 @@ describe("a mission's step, asked on the station page", () => {
   const FIRST = "Qm9yZWQtb2YtdGhpcy0x";
   const SECOND = "c2Vjb25kLXF1ZXN0aW9u";
 
+  const exact = (text: string): QuestionFacts["exact"] => ({
+    kind: "command",
+    label: "The exact command",
+    text,
+  });
+  const facts = (given: Partial<QuestionFacts> = {}): QuestionFacts => ({
+    version: 1,
+    title: "Delete the old installers?",
+    herWords: "It is only the old installer.",
+    touches: { text: "One file in Downloads", places: ["Downloads"], count: 1 },
+    undo: { answer: "no", text: "No. It is gone afterwards.", tone: "final", detail: null },
+    sent: { answer: "no", text: "No, everything stays on your PC", tone: "ok", hosts: [] },
+    exact: exact("rm -- /home/captain/Downloads/setup-1.2.run"),
+    pcOnly: false,
+    pcOnlyReason: null,
+    privateData: false,
+    warnings: [],
+    ...given,
+  });
+
   const card = (given: Record<string, unknown> = {}): Record<string, unknown> => ({
     id: FIRST,
     mission: "Tidy the downloads folder",
@@ -1074,38 +1137,32 @@ describe("a mission's step, asked on the station page", () => {
     command: "rm -- /home/captain/Downloads/setup-1.2.run",
     reason: "It deletes files, which cannot be undone.",
     askedAt: 1_700_000_000_000,
+    facts: facts(),
     ...given,
   });
 
-  /** The cards on the page, in the order shown. */
-  const shown = (page: Page): FakeElement[] =>
-    page.byId("asks").children.filter((child) => child.className === "ask");
+  /** The question on the page. There is one at a time, never more. */
+  const shown = (page: Page): FakeElement[] => page.byId("asks").children;
 
   const within = (root: FakeElement, name: string): FakeElement => {
-    const search = (from: FakeElement): FakeElement | null => {
-      if (from.className === name) return from;
-      for (const child of from.children) {
-        const found = search(child);
-        if (found) return found;
-      }
-      return null;
-    };
-    const found = search(root);
-    if (!found) throw new Error(`the card has no .${name}`);
+    const found = root.all(name)[0];
+    if (!found) throw new Error(`the question has no .${name}`);
     return found;
   };
 
   const buttonsOf = (root: FakeElement): { allow: FakeElement; deny: FakeElement } => {
-    const all = within(root, "ask-buttons").children;
-    const allow = all.find((button) => button.textContent === "Allow this step");
-    const deny = all.find((button) => button.textContent === "Do not allow");
-    if (!allow || !deny || all.length !== 2) throw new Error("the card has not its two buttons");
+    const all = root.all("btn").filter((button) => button.textContent !== "Later");
+    const [deny, allow] = all;
+    if (!allow || !deny || all.length !== 2) throw new Error("the question has not its two buttons");
+    // "Don't allow" stands left of "Allow once", everywhere and always.
+    expect(deny.textContent).toBe("Don't allow");
+    expect(allow.textContent).toBe("Allow once");
     return { allow, deny };
   };
 
-  const theCard = (page: Page, at = 0): FakeElement => {
-    const found = shown(page)[at];
-    if (!found) throw new Error(`no card is shown at ${at}`);
+  const theCard = (page: Page): FakeElement => {
+    const found = shown(page)[0];
+    if (!found) throw new Error("no question is shown");
     return found;
   };
 
@@ -1120,7 +1177,7 @@ describe("a mission's step, asked on the station page", () => {
     return opened;
   };
 
-  /** How long a new card's buttons take no tap, as the page has it. */
+  /** How long the buttons of a new question take no tap, as the page has it. */
   const CARD_WAKES_MS = 800;
 
   /**
@@ -1141,64 +1198,259 @@ describe("a mission's step, asked on the station page", () => {
 
   it("takes no room until a question arrives, and then shows all of it", async () => {
     const page = await openListening();
-    expect(page.byId("asks").hidden).toBe(true);
+    expect(page.byId("ask-sheet").open).toBe(false);
+    expect(page.byId("ask-strip").hidden).toBe(true);
     expect(shown(page)).toHaveLength(0);
 
     await say(page, { type: "approval", card: card() });
+    expect(page.byId("ask-sheet").open).toBe(true);
     expect(page.byId("asks").hidden).toBe(false);
     expect(shown(page)).toHaveLength(1);
     const root = theCard(page);
-    expect(within(root, "ask-mission").textContent).toBe("Tidy the downloads folder, step 2 of 5");
-    expect(within(root, "ask-title").textContent).toBe("Delete the old installers");
-    expect(within(root, "ask-where").textContent).toBe("Runs on this PC:");
-    expect(within(root, "ask-command").textContent).toBe(
-      "rm -- /home/captain/Downloads/setup-1.2.run",
-    );
-    expect(within(root, "ask-command").tagName).toBe("PRE");
-    expect(within(root, "ask-reason").textContent).toBe(
-      "It deletes files, which cannot be undone.",
-    );
+    expect(within(root, "sub").textContent).toBe("Tidy the downloads folder, step 2 of 5");
+    // What the PC's checker found, and never her words for it.
+    expect(root.textContent).toContain("Delete the old installers?");
+    const found = within(root, "facts").children.map((row) => [
+      row.className,
+      ...row.children.slice(1).map((part) => part.textContent),
+    ]);
+    expect(found).toEqual([
+      ["", "What it touches", "One file in Downloads"],
+      ["is-final", "Can it be undone?", "No. It is gone afterwards."],
+      ["is-ok", "Is anything sent?", "No, everything stays on your PC"],
+    ]);
+    expect(within(root, "exact-label").textContent).toBe("The exact command");
+    const exact = within(root, "exact").children[1];
+    expect(exact?.tagName).toBe("PRE");
+    expect(exact?.textContent).toBe("rm -- /home/captain/Downloads/setup-1.2.run");
+    expect(within(root, "her-words").textContent).toBe("She says: It is only the old installer.");
     const { allow, deny } = buttonsOf(root);
-    expect(allow.disabled).toBe(false);
+    // What cannot be taken back does not look like the easy choice.
+    expect(allow.className).toContain("btn-final");
+    expect(allow.getAttribute("aria-disabled")).toBe("false");
     expect(deny.disabled).toBe(false);
     // Nothing has been answered by its arriving.
     expect(sent(page, "/approve")).toHaveLength(0);
   });
 
-  it("shows several at once, each with its own machine and the whole of a long command", async () => {
+  it("shows the whole of a long command, and one question after another", async () => {
     const page = await openListening();
+    page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
     const long = `ssh nas 'find /tank/backups -name "*.tar" -mtime +90 -print -delete' ${"&& echo next ".repeat(60)}`;
     await say(page, { type: "approval", card: card() });
     await say(page, {
       type: "approval",
-      card: card({ id: SECOND, where: "nas", command: long, step: 3 }),
+      card: card({
+        id: SECOND,
+        where: "nas",
+        command: long,
+        step: 3,
+        facts: facts({ exact: exact(long) }),
+      }),
     });
-    expect(shown(page)).toHaveLength(2);
-    // How many there are is said above them, since the second may be out of sight.
-    expect(within(page.byId("asks"), "asks-head").textContent).toBe(
-      "2 steps are waiting for your answer",
-    );
-    expect(within(theCard(page, 1), "ask-where").textContent).toBe("Runs on nas:");
-    expect(within(theCard(page, 1), "ask-command").textContent).toBe(long);
-    // The same question told twice is one card.
+    // The first one stays where it is, and says that another waits.
+    expect(shown(page)).toHaveLength(1);
+    expect(theCard(page).dataset["id"]).toBe(FIRST);
+    expect(within(theCard(page), "many").textContent).toBe("1 of 2");
+    // The same question told twice is one question.
     await say(page, { type: "approval", card: card() });
-    expect(shown(page)).toHaveLength(2);
+    expect(within(theCard(page), "many").textContent).toBe("1 of 2");
+
+    buttonsOf(theCard(page)).deny.click();
+    await settle();
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(shown(page)).toHaveLength(1);
+    expect(theCard(page).dataset["id"]).toBe(SECOND);
+    expect(within(theCard(page), "many").textContent).toBe("");
+    expect(within(theCard(page), "sub").textContent).toContain("step 3 of 5, on nas");
+    expect(within(theCard(page), "exact").children[1]?.textContent).toBe(long);
+    // It has only just come up: a second tap in the same place does not answer it.
+    buttonsOf(theCard(page)).allow.click();
+    buttonsOf(theCard(page)).deny.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(CARD_WAKES_MS);
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")[1]?.body).toEqual({ id: SECOND, allow: true });
   });
 
-  it("puts text that looks like markup on the card as text", async () => {
+  it("keeps Allow once locked until the end of the command has been on the screen", async () => {
+    const page = await openListening();
+    page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
+    page.commandEnds = 1400;
+    await say(page, { type: "approval", card: card() });
+    const root = theCard(page);
+    const { allow, deny } = buttonsOf(root);
+    expect(root.dataset["read"]).toBe("no");
+    expect(allow.getAttribute("aria-disabled")).toBe("true");
+    expect(within(root, "ask-more").textContent).toBe("Scroll to read everything");
+    await vi.advanceTimersByTimeAsync(60_000);
+    allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(0);
+
+    // Scrolled halfway: still not the end of it.
+    const view = within(root, "ask-body");
+    const end = within(root, "exact").children[1];
+    if (!end) throw new Error("the question shows no command");
+    end.box = { ...end.box, bottom: 802 };
+    view.scrollTop = 300;
+    view.fire("scroll");
+    expect(allow.getAttribute("aria-disabled")).toBe("true");
+    // The end is there: it can be answered, after the same short time as any other.
+    end.box = { ...end.box, bottom: 790 };
+    view.fire("scroll");
+    expect(root.dataset["read"]).toBe("yes");
+    expect(allow.getAttribute("aria-disabled")).toBe("false");
+    allow.click();
+    await vi.advanceTimersByTimeAsync(CARD_WAKES_MS - 1);
+    allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(0);
+    // Scrolling back up does not take it away again.
+    end.box = { ...end.box, bottom: 1400 };
+    view.fire("scroll");
+    await vi.advanceTimersByTimeAsync(1);
+    allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(1);
+    expect(sent(page, "/approve")[0]?.body).toEqual({ id: FIRST, allow: true });
+    expect(deny.disabled).toBe(true);
+  });
+
+  it("lets a step be refused without reading to the end of it", async () => {
+    const page = await openListening();
+    page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
+    page.commandEnds = 1400;
+    await say(page, { type: "approval", card: card() });
+    buttonsOf(theCard(page)).deny.click();
+    await settle();
+    expect(sent(page, "/approve")[0]?.body).toEqual({ id: FIRST, allow: false });
+  });
+
+  it("is put away with Later, which answers nothing, and comes back from the strip", async () => {
+    const page = await openListening();
+    page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
+    await say(page, { type: "approval", card: card() });
+    const later = theCard(page).all("btn-plain")[0];
+    expect(later?.textContent).toBe("Later");
+    later?.click();
+    expect(page.byId("ask-sheet").open).toBe(false);
+    expect(page.byId("ask-strip").hidden).toBe(false);
+    expect(page.byId("ask-strip-title").textContent).toBe("She has a question");
+    expect(page.byId("ask-strip-sub").textContent).toBe("Delete the old installers?");
+    expect(page.byId("ask-open").textContent).toBe("Answer");
+
+    // Another one does not push it back in front of whoever wanted it later, and neither
+    // does a new stream that tells the same questions again.
+    await say(page, { type: "approval", card: card({ id: SECOND }) });
+    await say(page, { type: "hello", device: "Phone" });
+    expect(page.byId("ask-strip").hidden).toBe(true);
+    await say(page, { type: "approval", card: card() });
+    expect(page.byId("ask-sheet").open).toBe(false);
+    expect(page.byId("ask-strip").hidden).toBe(false);
+    expect(sent(page, "/approve")).toHaveLength(0);
+
+    page.byId("ask-open").click();
+    expect(page.byId("ask-sheet").open).toBe(true);
+    // Looked at anew, so the short time counts anew.
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(CARD_WAKES_MS);
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(1);
+  });
+
+  it("closes with Escape, back or a tap beside it as with Later: nothing is answered", async () => {
+    const page = await openListening();
+    await say(page, { type: "approval", card: card() });
+    const sheet = page.byId("ask-sheet");
+    sheet.box = { left: 0, top: 200, right: 400, bottom: 800 };
+    sheet.fire("click", { clientX: 200, clientY: 80 });
+    expect(sheet.open).toBe(false);
+    expect(page.byId("ask-strip").hidden).toBe(false);
+    page.byId("ask-open").click();
+    // Escape and the phone's back button: the browser closes the dialog and says so.
+    sheet.close();
+    expect(page.byId("ask-strip").hidden).toBe(false);
+    expect(sent(page, "/approve")).toHaveLength(0);
+  });
+
+  it("offers no answer for a step that only the PC may answer", async () => {
+    const page = await openListening();
+    for (const only of [
+      card({ facts: facts({ pcOnly: true, pcOnlyReason: "It touches a place where passwords are kept." }) }),
+      card({ id: SECOND, sensitive: true, facts: undefined }),
+      card({ id: "dGhpcmQtcXVlc3Rpb24t", missionResume: true, facts: undefined }),
+    ]) {
+      await say(page, { type: "approval", card: only });
+      const root = theCard(page);
+      expect(root.textContent).toContain("Answer this at your PC");
+      expect(root.all("btn").map((button) => button.textContent)).toEqual(["All right"]);
+      // The strip says the same, for as long as it was not read.
+      expect(page.byId("ask-strip-title").textContent).toBe("Answer this at your PC");
+      root.all("btn")[0]?.click();
+      expect(shown(page)).toHaveLength(0);
+      expect(page.byId("ask-sheet").open).toBe(false);
+      expect(page.byId("ask-strip").hidden).toBe(true);
+    }
+    expect(sent(page, "/approve")).toHaveLength(0);
+  });
+
+  it("waits beside the talk in a wide window, without a sheet over it", async () => {
+    const page = openPage({
+      paired: true,
+      windowExtras: {
+        matchMedia: () => ({ matches: true, addEventListener: () => undefined }),
+        innerHeight: 800,
+      },
+    });
+    await settle();
+    await page.signIn();
+    const beside = page.byId("beside");
+    beside.clientHeight = 700;
+    beside.box = { left: 800, top: 60, right: 1180, bottom: 800 };
+    await openListening(page);
+    page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
+    await say(page, { type: "approval", card: card() });
+    expect(page.byId("ask-sheet").open).toBe(false);
+    expect(beside.hidden).toBe(false);
+    expect(page.byId("beside-ask").children).toContain(page.byId("asks"));
+    // It says so itself; a strip would say it twice.
+    expect(page.byId("ask-strip").hidden).toBe(true);
+    buttonsOf(theCard(page)).allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(1);
+  });
+
+  it("puts text that looks like markup on the question as text", async () => {
     const page = await openListening();
     const sly = "<img src=x onerror=\"fetch('/approve')\"><b>ok</b>";
     await say(page, {
       type: "approval",
-      card: card({ mission: sly, title: sly, where: sly, command: sly, reason: sly }),
+      card: card({
+        mission: sly,
+        facts: facts({
+          title: sly,
+          touches: { text: sly, places: [], count: null },
+          exact: { kind: "command", label: sly, text: sly },
+          warnings: [sly],
+          herWords: sly,
+        }),
+      }),
     });
     const root = theCard(page);
-    for (const name of ["ask-mission", "ask-title", "ask-where", "ask-command", "ask-reason"]) {
+    for (const name of ["sub", "exact-label", "ask-warnings", "her-words"]) {
       const piece = within(root, name);
       expect(piece.textContent).toContain(sly);
       // Written as one run of text: nothing was made out of it.
       expect(piece.children).toHaveLength(0);
     }
+    expect(within(root, "facts").children[0]?.children[2]?.textContent).toBe(sly);
+    expect(within(root, "exact").children[1]?.textContent).toBe(sly);
     const script = /<script nonce="[^"]*">([\s\S]*?)<\/script>/.exec(stationPage("abc"))?.[1] ?? "";
     expect(script).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
   });
@@ -1225,39 +1477,31 @@ describe("a mission's step, asked on the station page", () => {
 
     // It says what was answered, and cannot be answered a second time.
     expect(within(theCard(page), "ask-note").textContent).toContain("Allowed");
-    expect(within(theCard(page), "ask-buttons").hidden).toBe(true);
-    expect(allow.disabled).toBe(true);
-    expect(deny.disabled).toBe(true);
+    expect(theCard(page).all("ask-foot")[0]?.all("btn")).toHaveLength(0);
     deny.click();
     await settle();
     expect(sent(page, "/approve")).toHaveLength(1);
 
     await say(page, { type: "approval-gone", id: FIRST });
     expect(shown(page)).toHaveLength(0);
-    expect(page.byId("asks").hidden).toBe(true);
+    expect(page.byId("ask-sheet").open).toBe(false);
   });
 
-  it("refuses a step when the other button is tapped, and clears the card after a moment", async () => {
+  it("refuses a step when the other button is tapped, and clears it after a moment", async () => {
     const page = await openListening();
     page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
     await say(page, { type: "approval", card: card() });
-    await say(page, { type: "approval", card: card({ id: SECOND }) });
-
-    buttonsOf(theCard(page, 1)).deny.click();
+    buttonsOf(theCard(page)).deny.click();
     await settle();
     expect(sent(page, "/approve")).toHaveLength(1);
-    expect(sent(page, "/approve")[0]?.body).toEqual({ id: SECOND, allow: false });
-    expect(within(theCard(page, 1), "ask-note").textContent).toContain("Not allowed");
-    // The other question is untouched.
-    expect(buttonsOf(theCard(page, 0)).allow.disabled).toBe(false);
-    expect(within(theCard(page, 0), "ask-note").textContent).toBe("");
+    expect(sent(page, "/approve")[0]?.body).toEqual({ id: FIRST, allow: false });
+    expect(within(theCard(page), "ask-note").textContent).toContain("Not allowed");
 
-    // Should the stream never say it is gone, the card goes by itself.
-    await vi.advanceTimersByTimeAsync(4000);
-    expect(shown(page)).toHaveLength(1);
-    expect(theCard(page).dataset["id"]).toBe(FIRST);
-    expect(page.byId("asks").hidden).toBe(false);
-    expect(within(page.byId("asks"), "asks-head").textContent).toBe("Waiting for your answer");
+    // Should the stream never say it is gone, it goes by itself.
+    await vi.advanceTimersByTimeAsync(1600);
+    expect(shown(page)).toHaveLength(0);
+    expect(page.byId("ask-sheet").open).toBe(false);
+    expect(page.byId("ask-strip").hidden).toBe(true);
   });
 
   it("is not answered by anything but its own buttons", async () => {
@@ -1269,21 +1513,44 @@ describe("a mission's step, asked on the station page", () => {
     page.byId("say-form").fire("submit");
     page.byId("asks").click();
     theCard(page).click();
-    within(theCard(page), "ask-command").click();
+    within(theCard(page), "exact").click();
+    within(theCard(page), "ask-more").click();
     await settle();
     expect(sent(page, "/approve")).toHaveLength(0);
     expect(shown(page)).toHaveLength(1);
     // The buttons are plain ones, in no form, so Enter elsewhere cannot press them.
     const html = stationPage("abc");
-    expect(html).toMatch(
-      /<section class="asks" id="asks"[^>]*hidden><\/section>\s*<div class="scroll"/,
-    );
+    const sheet = /<dialog class="[^"]*" id="ask-sheet"[\s\S]*?<\/dialog>/.exec(html)?.[0] ?? "";
+    expect(sheet).toContain('id="asks"');
+    expect(sheet).not.toContain("<form");
     const { allow, deny } = buttonsOf(theCard(page));
     expect((allow as unknown as { type: string }).type).toBe("button");
     expect((deny as unknown as { type: string }).type).toBe("button");
   });
 
-  it("says so and clears the card when the question was answered somewhere else", async () => {
+  it("does not come up over someone who is talking to her", async () => {
+    const page = openPage({
+      paired: true,
+      app: Object.assign(fakeApp(), {
+        canRecordVoice: () => true,
+        startVoice: () => undefined,
+        cancelVoice: () => undefined,
+      }),
+    });
+    await settle();
+    await page.signIn();
+    await openListening(page);
+    page.answers["POST /active"] = () => ({ status: 200, data: { ok: true } });
+    page.byId("voice-hold").click();
+    expect(page.byId("hearing").hidden).toBe(false);
+    await say(page, { type: "approval", card: card() });
+    expect(page.byId("ask-sheet").open).toBe(false);
+    page.byId("voice-cancel").click();
+    expect(page.byId("hearing").hidden).toBe(true);
+    expect(page.byId("ask-sheet").open).toBe(true);
+  });
+
+  it("says so and clears the question when it was answered somewhere else", async () => {
     const page = await openListening();
     page.answers["POST /approve"] = () => ({
       status: 409,
@@ -1293,10 +1560,10 @@ describe("a mission's step, asked on the station page", () => {
     buttonsOf(theCard(page)).allow.click();
     await settle();
     expect(within(theCard(page), "ask-note").textContent).toContain("answered already");
-    expect(buttonsOf(theCard(page)).allow.disabled).toBe(true);
+    expect(theCard(page).all("ask-foot")[0]?.all("btn")).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(4000);
     expect(shown(page)).toHaveLength(0);
-    expect(page.byId("asks").hidden).toBe(true);
+    expect(page.byId("ask-sheet").open).toBe(false);
   });
 
   it("takes no tap for a moment after it appears, so a finger on its way elsewhere answers nothing", async () => {
@@ -1304,69 +1571,61 @@ describe("a mission's step, asked on the station page", () => {
     page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
     await say(page, { type: "approval", card: card() }, true);
     const { allow, deny } = buttonsOf(theCard(page));
-    expect(allow.disabled).toBe(true);
-    expect(deny.disabled).toBe(true);
     // A tap that lands all the same (the finger was already coming down) does nothing.
     allow.click();
     deny.click();
     await vi.advanceTimersByTimeAsync(CARD_WAKES_MS - 1);
     allow.click();
+    deny.click();
     await settle();
     expect(sent(page, "/approve")).toHaveLength(0);
-    expect(allow.disabled).toBe(true);
 
     await vi.advanceTimersByTimeAsync(1);
-    expect(allow.disabled).toBe(false);
-    expect(deny.disabled).toBe(false);
     allow.click();
     await settle();
     expect(sent(page, "/approve")).toHaveLength(1);
   });
 
-  it("puts a card back to sleep when the page comes back into view", async () => {
+  it("waits anew when the page comes back into view", async () => {
     const page = await openListening();
     page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
     await say(page, { type: "approval", card: card() });
     const { allow, deny } = buttonsOf(theCard(page));
-    expect(allow.disabled).toBe(false);
-    // It woke while the phone was in a pocket. Whoever looks now sees it for the first time.
+    // It came while the phone was in a pocket. Whoever looks now sees it for the first time.
     page.fireOnDocument("visibilitychange");
-    expect(allow.disabled).toBe(true);
-    expect(deny.disabled).toBe(true);
     allow.click();
+    deny.click();
     await settle();
     expect(sent(page, "/approve")).toHaveLength(0);
     await vi.advanceTimersByTimeAsync(CARD_WAKES_MS);
-    expect(allow.disabled).toBe(false);
     allow.click();
     await settle();
     expect(sent(page, "/approve")).toHaveLength(1);
   });
 
-  it("waits again each time a card is put up anew: after a new stream, and after signing in", async () => {
+  it("waits again each time it is put up anew: after a new stream, and after signing in", async () => {
     const page = await openListening();
     page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
     await say(page, { type: "approval", card: card() });
-    expect(buttonsOf(theCard(page)).allow.disabled).toBe(false);
 
-    // The stream starts again from the top: the same question is a new card.
+    // The stream starts again from the top: the same question is a new one here.
     await say(page, { type: "hello", device: "Phone" });
     await say(page, { type: "approval", card: card() }, true);
     const again = buttonsOf(theCard(page));
-    expect(again.allow.disabled).toBe(true);
     again.allow.click();
     await settle();
     expect(sent(page, "/approve")).toHaveLength(0);
-    // The card that was dropped does not wake the new one early, nor itself.
     await vi.advanceTimersByTimeAsync(CARD_WAKES_MS - 1);
-    expect(again.allow.disabled).toBe(true);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(again.allow.disabled).toBe(false);
-
-    // A second card arriving does not put the first back to sleep, and sleeps itself.
+    // A second question arriving does not make the first one wait longer.
     await say(page, { type: "approval", card: card({ id: SECOND }) }, true);
-    expect(buttonsOf(theCard(page, 0)).allow.disabled).toBe(false);
-    expect(buttonsOf(theCard(page, 1)).allow.disabled).toBe(true);
+    again.allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    again.allow.click();
+    await settle();
+    expect(sent(page, "/approve")).toHaveLength(1);
+    expect(sent(page, "/approve")[0]?.body).toEqual({ id: FIRST, allow: true });
   });
 
   it("goes to the sign-in screen when the session is over, and signing in answers nothing", async () => {
@@ -1379,11 +1638,12 @@ describe("a mission's step, asked on the station page", () => {
     buttonsOf(theCard(page)).allow.click();
     await settle();
 
-    // Signed out like after any other request: the sign-in screen, and no card behind it.
+    // Signed out like after any other request: the sign-in screen, and no question behind it.
     expect(page.byId("sign").hidden).toBe(false);
     expect(page.byId("talk").hidden).toBe(true);
     expect(page.byId("sign-problem").textContent).toContain("Sign in again");
     expect(shown(page)).toHaveLength(0);
+    expect(page.byId("ask-sheet").open).toBe(false);
     expect(sent(page, "/approve")).toHaveLength(1);
 
     page.answers["POST /approve"] = () => ({ status: 200, data: { ok: true } });
@@ -1395,7 +1655,6 @@ describe("a mission's step, asked on the station page", () => {
     // Signing in answered nothing: the question is there, and still open.
     expect(sent(page, "/approve")).toHaveLength(1);
     expect(shown(page)).toHaveLength(1);
-    expect(buttonsOf(theCard(page)).allow.disabled).toBe(false);
     expect(within(theCard(page), "ask-note").textContent).toBe("");
 
     // Only a tap answers it.
@@ -1424,7 +1683,7 @@ describe("a mission's step, asked on the station page", () => {
     await say(page, { type: "approval", card: card() });
     buttonsOf(theCard(page)).deny.click();
     await settle();
-    // Signed out: the button for the phone's check is there, and no card behind the screen.
+    // Signed out: the button for the phone's check is there, and no question behind the screen.
     expect(page.byId("sign").hidden).toBe(false);
     expect(page.byId("unlock-box").hidden).toBe(false);
     expect(shown(page)).toHaveLength(0);
@@ -1451,7 +1710,7 @@ describe("a mission's step, asked on the station page", () => {
     await vi.advanceTimersByTimeAsync(CARD_WAKES_MS);
     expect(page.byId("sign").hidden).toBe(false);
     expect(shown(page)).toHaveLength(0);
-    expect(page.byId("asks").hidden).toBe(true);
+    expect(page.byId("ask-sheet").open).toBe(false);
     expect(page.byId("thread").children).toHaveLength(0);
   });
 
@@ -1463,11 +1722,11 @@ describe("a mission's step, asked on the station page", () => {
     await settle();
     expect(buttonsOf(theCard(page)).allow.disabled).toBe(false);
     expect(buttonsOf(theCard(page)).deny.disabled).toBe(false);
-    expect(within(theCard(page), "ask-note").textContent).toContain("could not be reached");
+    expect(within(theCard(page), "ask-note").textContent).toContain("did not answer");
     expect(shown(page)).toHaveLength(1);
   });
 
-  it("drops every card when the session ends, however it ends", async () => {
+  it("drops every question when the session ends, however it ends", async () => {
     const byHand = await openListening();
     await say(byHand, { type: "approval", card: card() });
     await say(byHand, { type: "approval", card: card({ id: SECOND }) });
@@ -1475,7 +1734,7 @@ describe("a mission's step, asked on the station page", () => {
     byHand.byId("sign-out").click();
     await settle();
     expect(shown(byHand)).toHaveLength(0);
-    expect(byHand.byId("asks").hidden).toBe(true);
+    expect(byHand.byId("ask-sheet").open).toBe(false);
     // Signing in again brings back what is still open, from the stream.
     await byHand.signIn();
     await openListening(byHand);
@@ -1487,7 +1746,7 @@ describe("a mission's step, asked on the station page", () => {
     await say(byThePc, { type: "approval", card: card() });
     await say(byThePc, { type: "signed-out" });
     expect(shown(byThePc)).toHaveLength(0);
-    expect(byThePc.byId("asks").hidden).toBe(true);
+    expect(byThePc.byId("ask-sheet").open).toBe(false);
 
     const app = fakeApp(KEY);
     const locked = openPage({
@@ -1504,7 +1763,7 @@ describe("a mission's step, asked on the station page", () => {
     locked.window["aiChanLock"]?.();
     await settle();
     expect(shown(locked)).toHaveLength(0);
-    expect(locked.byId("asks").hidden).toBe(true);
+    expect(locked.byId("ask-sheet").open).toBe(false);
 
     const unpaired = await openListening();
     await say(unpaired, { type: "approval", card: card() });
@@ -1528,10 +1787,11 @@ describe("a mission's step, asked on the station page", () => {
     await say(page, { type: "approval", card: card({ id: SECOND }) });
     expect(shown(page)).toHaveLength(1);
     expect(theCard(page).dataset["id"]).toBe(SECOND);
+    expect(within(theCard(page), "many").textContent).toBe("");
     // A question with no proper id is not put up at all.
     await say(page, { type: "approval", card: card({ id: "<b>" }) });
     await say(page, { type: "approval" });
-    expect(shown(page)).toHaveLength(1);
+    expect(within(theCard(page), "many").textContent).toBe("");
   });
 });
 
@@ -1622,6 +1882,12 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     const pinnedBox = page.byId("pinned");
     expect(pinnedBox.hidden).toBe(false);
     expect(page.byId("pinned-title").textContent).toContain("Deploy release");
+    expect(page.byId("pinned-meta").textContent).toContain("1 of 2 steps done");
+    // One line above the message box says so as well, and leads there.
+    expect(page.byId("task-strip").hidden).toBe(false);
+    expect(page.byId("task-strip-title").textContent).toBe("Deploy release");
+    page.byId("task-open").click();
+    expect(page.byId("task-sheet").open).toBe(true);
 
     // Submit steer note via steer-form using #steer-input
     page.answers["POST /mission/steer"] = (asked: Asked) => ({
@@ -1656,6 +1922,7 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     page.answers["POST /mission/stop"] = () => ({ status: 200, data: { ok: true } });
     page.byId("pinned-stop").click();
     expect(sent(page, "/mission/stop")).toHaveLength(0);
+    expect(page.byId("pinned-stop").textContent).toBe("Tap again to stop it");
     page.byId("pinned-stop").click();
     await settle();
     expect(sent(page, "/mission/stop")).toHaveLength(1);
@@ -1667,6 +1934,8 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     await say(page, { type: "signed-out" });
     expect(page.byId("pinned").hidden).toBe(true);
     expect(page.byId("pinned-title").textContent).toBe("");
+    expect(page.byId("task-sheet").open).toBe(false);
+    expect(page.byId("task-strip").hidden).toBe(true);
   });
 
   it("loads GET /traces in #trace-drawer, renders tokens/tools/gate/latencies as text, and clears on lock & unpair", async () => {
@@ -1795,7 +2064,10 @@ describe("pinned mission bridge and mobile trace drawer", () => {
 
     expect(page.byId("say").value).toBe("");
     expect(page.byId("outbox").hidden).toBe(false);
-    expect(page.byId("outbox-count").textContent).toContain("1 queued");
+    expect(page.byId("outbox-count").textContent).toBe("1 message waits to be sent");
+    expect(page.byId("outbox-list").all("me").map((one) => one.textContent)).toEqual([
+      "check backups",
+    ]);
     expect(page.storedEver.get("aichan.station.outbox")?.at(-1)).toContain("check backups");
 
     // Reconnect hello pulls native queue and drains all queued messages FIFO
@@ -1809,14 +2081,30 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     ]);
     expect(page.byId("outbox").hidden).toBe(true);
 
-    // Queue when offline banner visible, then clear manually
-    page.byId("offline").hidden = false;
-    page.byId("say").value = "never send me";
-    page.byId("say-form").fire("submit");
+    // While the PC does not answer nothing is even tried: it waits, and can be taken back.
+    page.down = true;
+    page.streams[page.streams.length - 1]?.end();
     await settle();
+    expect(page.byId("offline").hidden).toBe(false);
+    for (const text of ["never send me", "nor me", "but me"]) {
+      page.byId("say").value = text;
+      page.byId("say-form").fire("submit");
+      await settle();
+    }
+    expect(sent(page, "/say")).toHaveLength(2);
     expect(page.byId("outbox").hidden).toBe(false);
+    const waiting = (): string[] =>
+      page.byId("outbox-list").all("me").map((one) => one.textContent);
+    expect(waiting()).toEqual(["never send me", "nor me", "but me"]);
+    page.byId("outbox-list").all("link-btn")[1]?.click();
+    expect(waiting()).toEqual(["never send me", "but me"]);
     page.byId("outbox-clear").click();
     expect(page.byId("outbox").hidden).toBe(true);
+    // Taken back is taken back: nothing of it is sent when the PC answers again.
+    page.down = false;
+    page.byId("retry").click();
+    await openListening(page);
+    expect(sent(page, "/say")).toHaveLength(2);
   });
 
   it("goes on past a queued message the PC refuses for good, saying which and why, and keeps one it may take later", async () => {
@@ -1853,11 +2141,11 @@ describe("pinned mission bridge and mobile trace drawer", () => {
       "not built",
       "busy",
     ]);
-    expect(page.byId("outbox-count").textContent).toContain("2 queued");
+    expect(page.byId("outbox-count").textContent).toBe("2 messages wait to be sent");
     expect(page.storedEver.get("aichan.station.outbox")?.at(-1)).not.toContain("not built");
     const cautions = page
       .byId("thread")
-      .children.filter((item) => item.className === "caution")
+      .children.filter((item) => item.className === "hers trouble")
       .map((item) => item.textContent);
     expect(cautions).toEqual([
       expect.stringContaining("too long"),
@@ -1865,6 +2153,9 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     ]);
     expect(cautions[0]).toContain("A message needs 1 to 4000 characters.");
     expect(cautions[1]).toContain("Phone commands are not available.");
+    // What was refused is not lost: it can be put back into the message box.
+    page.byId("thread").all("trouble")[0]?.all("btn")[0]?.click();
+    expect(page.byId("say").value).toBe("too long");
 
     // A minute later she takes them: the next hello sends the rest, in order.
     delete refusals["busy"];
@@ -1937,10 +2228,6 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     expect(STATION_STYLE).toContain("-webkit-user-select: none;");
     expect(STATION_STYLE).toContain("-webkit-touch-callout: none;");
     expect(STATION_STYLE).toContain("touch-action: none;");
-    expect(STATION_STYLE).toContain("overflow-y: hidden;");
-    expect(STATION_STYLE).toContain("@media (max-width: 480px)");
-    expect(STATION_STYLE).toContain(".composer textarea { font-size: 1rem; padding: 10px 10px; }");
-    expect(STATION_STYLE).toContain(".composer button { min-width: 0; padding: 10px 12px; font-size: 0.9rem; }");
     for (const evtType of ["contextmenu", "selectstart", "touchstart"]) {
       let prevented = false;
       page.byId("voice-hold").fire(evtType, {
@@ -1954,8 +2241,12 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     page.byId("voice-hold").fire("pointerdown");
     expect(startedVoice).toBe(1);
     expect(page.byId("voice-hold").dataset["recording"]).toBe("yes");
+    expect(page.byId("hearing").hidden).toBe(false);
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(page.byId("hearing-time").textContent).toBe("0:01");
     page.byId("voice-hold").fire("pointerup");
     expect(stoppedVoice).toBe(1);
+    expect(page.byId("hearing").hidden).toBe(true);
 
     page.window["aiChanVoiceReady"]?.(Buffer.from("RIFFxxxxWAVEfmt ").toString("base64"));
     await settle();
@@ -1968,9 +2259,10 @@ describe("pinned mission bridge and mobile trace drawer", () => {
 
   it("renders inline SVG mic icon on #voice-hold, wires companion app sheet buttons, and syncs device token separately from alert polling", async () => {
     const html = stationPage("nonce-mic-test");
-    expect(html).toContain('id="voice-hold" aria-label="Hold to talk" aria-pressed="false"');
-    expect(html).toContain('<svg class="voice-mic-icon"');
-    expect(html).not.toMatch(/id="voice-hold"[^>]*>Hold</);
+    // An icon and a name, and a name that says nothing about holding: a tap is enough.
+    expect(html).toMatch(
+      /<button[^>]*id="voice-hold" aria-label="Talk to her" aria-pressed="false"[^>]*><svg/,
+    );
 
     // Without native companion methods, buttons and section stay hidden
     const bareApp = fakeApp(KEY);
@@ -2033,12 +2325,13 @@ describe("pinned mission bridge and mobile trace drawer", () => {
     const holdBtn = page.byId("voice-hold");
     holdBtn.fire("pointerdown");
     expect(holdBtn.dataset["recording"]).toBe("yes");
-    expect(holdBtn.getAttribute("aria-label")).toBe("Release to send");
+    expect(holdBtn.getAttribute("aria-label")).toBe("Let go to send");
     expect(holdBtn.getAttribute("aria-pressed")).toBe("true");
     expect(holdBtn.written).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(600);
     holdBtn.fire("pointerup");
     expect(holdBtn.dataset["recording"]).toBe("");
-    expect(holdBtn.getAttribute("aria-label")).toBe("Hold to talk");
+    expect(holdBtn.getAttribute("aria-label")).toBe("Talk to her");
     expect(holdBtn.getAttribute("aria-pressed")).toBe("false");
     expect(holdBtn.written).toHaveLength(0);
 
@@ -2206,15 +2499,7 @@ describe("camera borrow and PC commands on the station page", () => {
   const sent = (page: Page, path: string): Asked[] => page.asked.filter((a) => a.path === path);
 
   const within = (root: FakeElement, name: string): FakeElement => {
-    const search = (from: FakeElement): FakeElement | null => {
-      if (from.className === name) return from;
-      for (const child of from.children) {
-        const found = search(child);
-        if (found) return found;
-      }
-      return null;
-    };
-    const found = search(root);
+    const found = root.all(name)[0];
     if (!found) throw new Error(`element has no .${name}`);
     return found;
   };
@@ -2232,10 +2517,16 @@ describe("camera borrow and PC commands on the station page", () => {
       facing: "back",
       expiresAt: Date.now() + 60_000,
     });
+    // A line above the message box, and nothing over what is being read or written.
+    expect(page.byId("camera-strip").hidden).toBe(false);
+    expect(page.byId("camera-strip-sub").textContent).toBe("A photo of a document");
+    expect(page.byId("camera-sheet").open).toBe(false);
+    page.byId("camera-open").click();
+    expect(page.byId("camera-sheet").open).toBe(true);
     expect(page.byId("camera-asks").hidden).toBe(false);
     const cardEl = page.byId("camera-asks").children.find((c) => c.tagName === "ARTICLE");
     if (!cardEl) throw new Error("Expected camera request card");
-    const buttons = within(cardEl, "ask-buttons").children;
+    const buttons = within(cardEl, "actions").children;
     const declineBtn = buttons[0];
     const takeBtn = buttons[1];
     if (!declineBtn || !takeBtn) throw new Error("Expected Decline and Take photo buttons");
@@ -2281,7 +2572,7 @@ describe("camera borrow and PC commands on the station page", () => {
       .byId("camera-asks")
       .children.find((c) => c.tagName === "ARTICLE" && c.dataset["id"] === SECOND_CAM);
     if (!secondCard) throw new Error("Expected second camera card");
-    within(secondCard, "ask-buttons").children[0]?.click();
+    within(secondCard, "actions").children[0]?.click();
     await settle();
     const cancels = sent(page, "/api/camera/cancel");
     expect(cancels).toHaveLength(1);
@@ -2333,10 +2624,11 @@ describe("camera borrow and PC commands on the station page", () => {
     };
 
     // Quick button dispatches status and renders output as plain text (zero HTML parsing).
-    // Urgent camera requests render above the PC commands panel so they stay visible on mobile.
+    // They are deep in the settings; what needs the user at once is not.
     const html = stationPage("abc");
-    expect(html.indexOf('id="camera-asks"')).toBeGreaterThan(-1);
-    expect(html.indexOf('id="camera-asks"')).toBeLessThan(html.indexOf('id="commands-box"'));
+    expect(html.indexOf('id="camera-strip"')).toBeGreaterThan(-1);
+    expect(html.indexOf('id="advanced"')).toBeGreaterThan(-1);
+    expect(html.indexOf('id="commands-box"')).toBeGreaterThan(html.indexOf('id="advanced"'));
     expect(html).toContain('data-cmd="status"');
     expect(html).toContain('data-cmd="export_memory"');
     page.byId("command-quick").fire("click", {
@@ -2361,7 +2653,13 @@ describe("camera borrow and PC commands on the station page", () => {
     });
     await settle();
     expect(page.byId("command-confirm").hidden).toBe(false);
+    expect(page.byId("command-confirm-text").textContent).toBe(
+      "This runs on your PC: export_memory (no parameters)",
+    );
     expect(page.byId("command-confirm-ok").disabled).toBe(true);
+    page.byId("command-confirm-ok").click();
+    await settle();
+    expect(sent(page, "/api/command")).toHaveLength(2);
     await vi.advanceTimersByTimeAsync(900);
     expect(page.byId("command-confirm-ok").disabled).toBe(false);
     page.byId("command-confirm-ok").click();
@@ -2416,12 +2714,12 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
 
     expect(page.byId("pocket-stage").dataset["mood"]).toBe("thinking");
     expect(page.byId("pocket-stage").dataset["posture"]).toBe("tilt");
-    expect(page.byId("pocket-expression").textContent).toBe("thinking");
-    expect(page.byId("pocket-status").textContent).toContain("Live mood: thinking");
-    expect(page.byId("pocket-dnd").hidden).toBe(false);
-    expect(page.byId("pocket-dnd").textContent).toContain("Game (1)");
+    expect(page.byId("pocket-expression").textContent).toBe("Astra is thinking");
+    expect(page.byId("pocket-status").textContent).toBe("Nothing right now");
+    expect(page.byId("pocket-dnd").textContent).toBe("On while you play Hades II");
+    expect(page.byId("quiet-note").textContent).toBe("1 notice waits until it is over.");
     expect(page.byId("pocket-presence").hidden).toBe(false);
-    expect(page.byId("pocket-presence").textContent).toBe("home");
+    expect(page.byId("pocket-presence").textContent).toBe("At the PC: home");
     expect(page.byId("vrm-toggle").hidden).toBe(false);
 
     stream.sendTogether([
@@ -2435,8 +2733,10 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
     await settle();
 
     expect(page.byId("pocket-stage").dataset["mood"]).toBe("happy");
-    expect(page.byId("pocket-brief").hidden).toBe(false);
-    expect(page.byId("pocket-brief").textContent).toContain("Mom: Dinner at 7?");
+    // What she says to whoever comes back stands in the talk, once.
+    const told = page.byId("thread").all("told");
+    expect(told).toHaveLength(1);
+    expect(told[0]?.textContent).toContain("Mom: Dinner at 7?");
   });
 
   it("opens AR Desk Mode with graceful fallback and exits cleanly on Exit AR or sign-out", async () => {
@@ -2460,12 +2760,12 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
     expect(page.byId("ar-overlay").hidden).toBe(false);
     expect(page.byId("ar-overlay").dataset["active"]).toBe("yes");
     expect(page.byId("ar-overlay").dataset["camera"]).toBe("fallback");
-    expect(page.byId("ar-mood-pill").textContent).toBe("smug");
+    expect(page.byId("ar-mood-pill").textContent).toBe("Astra is happy");
 
     // Live mood update propagates into active AR overlay HUD
-    stream.send({ type: "mood", mood: "excited", posture: "perk" });
+    stream.send({ type: "mood", mood: "worried", posture: "tilt" });
     await settle();
-    expect(page.byId("ar-mood-pill").textContent).toBe("excited");
+    expect(page.byId("ar-mood-pill").textContent).toBe("Astra is worried");
 
     // Scale controls and exit cleanly deactivate AR overlay
     page.byId("ar-scale-up").click();
@@ -2579,6 +2879,11 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
     expect(page.byId("inbox-verified").textContent).toContain("Tests passing");
     expect(page.byId("inbox-decision-box").hidden).toBe(false);
     expect(page.byId("inbox-decision-prompt").textContent).toBe("Deploy auth patch?");
+    // The refusal stands on the left, as in every other question.
+    expect(page.byId("inbox-decision-actions").all("btn").map((one) => one.textContent)).toEqual([
+      "Deny",
+      "Approve",
+    ]);
 
     page.byId("inbox-where").click();
     await settle();
@@ -2586,11 +2891,11 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
 
     page.byId("inbox-stop").click();
     await settle();
-    expect(page.byId("inbox-meta").textContent).toContain("stopped");
+    expect(page.byId("inbox-meta").textContent).toContain("Stopped");
 
     page.byId("inbox-undo").click();
     await settle();
-    expect(page.byId("inbox-meta").textContent).toContain("undone");
+    expect(page.byId("inbox-meta").textContent).toContain("Undone");
 
     expect(actionsSent).toEqual([
       { action: "where_were_we", taskId: "task-auth-1" },
@@ -2660,7 +2965,8 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
     expect(page.byId("handoff-banner").hidden).toBe(true);
     expect(page.byId("handoff-panel").hidden).toBe(false);
     expect(page.byId("handoff-summary-text").textContent).toContain("Resuming build check");
-    expect(page.byId("handoff-thread").textContent).toContain("[PC · Captain] Check status");
+    expect(page.byId("handoff-sheet").open).toBe(true);
+    expect(page.byId("handoff-thread").textContent).toContain("You, at the PCCheck status");
 
     // Live thread-mirror SSE frame appends seamlessly
     stream.send({
@@ -2675,10 +2981,10 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
       },
     });
     await settle();
-    expect(page.byId("handoff-thread").textContent).toContain("[PC · Astra] All builds green!");
+    expect(page.byId("handoff-thread").textContent).toContain("AstraAll builds green!");
   });
 
-  it("handles 401 fresh-biometric via window.AstraAndroid.requestBiometricStepUp and renders pcOnly approval cards disabled", async () => {
+  it("handles 401 fresh-biometric via window.AstraAndroid.requestBiometricStepUp and offers no answer for pcOnly approval cards", async () => {
     vi.useFakeTimers();
     try {
       const page = openPage({ paired: true });
@@ -2750,22 +3056,14 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
       vi.advanceTimersByTime(1000);
       await settle();
 
-      const asksEl = page.byId("asks");
-      const articles = asksEl.children.filter((c) => c.tagName === "ARTICLE");
-      expect(articles).toHaveLength(2);
-      const normalArticle = articles[0];
-      const pcOnlyArticle = articles[1];
-      if (!normalArticle || !pcOnlyArticle) throw new Error("expected two approval cards");
-
-      // PC-only card shows "Approve on PC only" and keeps Approve button permanently disabled
-      expect(pcOnlyArticle.dataset["pcOnly"]).toBe("yes");
-      expect(pcOnlyArticle.textContent).toContain("Approve on PC only");
-      const pcOnlyButtons = pcOnlyArticle.children.find((c) => c.className === "ask-buttons");
-      expect(pcOnlyButtons?.children[1]?.disabled).toBe(true);
-
+      const question = (): FakeElement => {
+        const found = page.byId("asks").children[0];
+        if (!found) throw new Error("expected a question");
+        return found;
+      };
       // Normal card receives 401 fresh-biometric -> calls window.AstraAndroid.requestBiometricStepUp() without unpairing
-      const normalButtons = normalArticle.children.find((c) => c.className === "ask-buttons");
-      normalButtons?.children[1]?.click();
+      expect(question().dataset["id"]).toBe("normal_card_1234567890");
+      question().all("btn-main")[0]?.click();
       await settle();
       expect(approveAttempts).toBe(1);
       expect(stepUpPrompts).toBe(1);
@@ -2780,12 +3078,25 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
       await settle();
       expect(approveAttempts).toBe(2);
       expect(page.byId("stepup-banner").hidden).toBe(true);
+      expect(page.byId("stepup-sheet").open).toBe(false);
+
+      // The next one is for the PC only: it says so, and has nothing to answer it with.
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(question().dataset["id"]).toBe("pconly_card_1234567890");
+      expect(question().textContent).toContain("Answer this at your PC");
+      expect(question().textContent).toContain("Export signing key");
+      expect(question().all("btn").map((one) => one.textContent)).toEqual(["All right"]);
+      question().all("btn")[0]?.click();
+      await settle();
+      expect(approveAttempts).toBe(2);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("renders Phase 2 Hybrid Recovery cards text-safely (0 innerHTML), handles 401 fresh-biometric step-up, and disables pcOnly cards", async () => {
+  it("renders Phase 2 Hybrid Recovery cards text-safely (0 innerHTML), handles 401 fresh-biometric step-up, and offers no answer for pcOnly cards", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
     const scriptDir = join(process.cwd(), "src", "core", "stationPageScript");
     const scriptFiles = [
       join(process.cwd(), "src", "core", "stationPageScript.ts"),
@@ -2924,34 +3235,27 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
     ]);
     await settle();
 
-    const recBox = page.byId("inbox-recovery-box");
-    expect(recBox.hidden).toBe(false);
-    // Generic decision box is hidden so there are no duplicate buttons for the same recovery proposal
+    // A question like any other: the same sheet, the same words, the same two buttons.
+    const question = (): FakeElement => {
+      const found = page.byId("asks").children[0];
+      if (!found) throw new Error("expected a question");
+      return found;
+    };
+    expect(page.byId("ask-sheet").open).toBe(true);
+    // It is asked once: the box for other decisions stays away.
     expect(page.byId("inbox-decision-box").hidden).toBe(true);
-
-    const cards = recBox.children.filter((c) => c.tagName === "ARTICLE");
-    expect(cards).toHaveLength(2);
-    const normalCard = cards[0];
-    const pcOnlyCard = cards[1];
-    if (!normalCard || !pcOnlyCard) throw new Error("expected two recovery cards");
-
-    expect(normalCard.textContent).toContain(
-      "Step 2 failed — Approve revised step? (Attempt 1/2)",
-    );
-    expect(normalCard.textContent).toContain("Retry tests on port 4175");
-    expect(normalCard.textContent).toContain("npm test -- --port 4175");
-
-    // PC-only recovery card displays "Approve on PC only" with permanently disabled button
-    expect(pcOnlyCard.dataset["pcOnly"]).toBe("yes");
-    expect(pcOnlyCard.textContent).toContain("Approve on PC only");
-    const pcOnlyActions = pcOnlyCard.children.find((c) => c.className === "inbox-recovery-actions");
-    expect(pcOnlyActions?.children[0]?.disabled).toBe(true);
-    expect(pcOnlyActions?.children[0]?.textContent).toBe("Approve on PC only");
-
-    // Clicking "Approve revised step" hits 401 fresh-biometric -> calls requestBiometricStepUp() -> retries on key!
-    const normalActions = normalCard.children.find((c) => c.className === "inbox-recovery-actions");
-    expect(normalActions?.children[0]?.textContent).toBe("Approve revised step");
-    normalActions?.children[0]?.click();
+    expect(question().dataset["id"]).toBe("recovery-rec_ui_normal_01");
+    expect(question().all("many")[0]?.textContent).toBe("1 of 2");
+    expect(question().textContent).toContain("“Run unit tests” didn't work.");
+    expect(question().textContent).toContain("Retry tests on port 4175");
+    expect(question().textContent).toContain("npm test -- --port 4175");
+    const allow = question().all("btn-main")[0];
+    expect(allow?.textContent).toBe("Allow once");
+    allow?.click();
+    await settle();
+    expect(attemptCount).toBe(0);
+    await vi.advanceTimersByTimeAsync(800);
+    allow?.click();
     await settle();
 
     expect(attemptCount).toBe(1);
@@ -2971,186 +3275,241 @@ describe("Pocket Astra live 2D avatar and AR Desk Mode", () => {
       taskId: "mission:m-rec-ui",
       allow: true,
     });
-    expect(page.byId("inbox-recovery-box").hidden).toBe(true);
+    expect(page.byId("inbox-decision-box").hidden).toBe(true);
+    // That proposal is settled. The other one is not in the answer any more, and is gone too.
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(page.byId("asks").children).toHaveLength(0);
+    expect(page.byId("ask-sheet").open).toBe(false);
+  });
+
+  it("offers no answer for another try that only the PC may allow", async () => {
+    const page = openPage({ paired: true });
+    await settle();
+    await page.signIn();
+    const stream = page.streams[0];
+    stream?.open();
+    await settle();
+    stream?.sendTogether([
+      { type: "hello", device: "Pixel 9" },
+      {
+        type: "mission-inbox",
+        inbox: {
+          version: 1,
+          activeObjective: null,
+          verifiedOutcomes: [],
+          nextDecision: null,
+          recoveryProposals: [
+            {
+              proposalId: "rec_ui_pconly_02",
+              taskId: "mission:m-vault-ui",
+              failedStepTitle: "Unlock signing keyring",
+              proposedStepTitle: "Run mission_resume after keyring unlock",
+              proposedCommandPreview: "astra keyring unlock",
+              sensitive: true,
+              pcOnly: true,
+              status: "pending",
+            },
+          ],
+          items: [],
+        },
+      },
+    ]);
+    await settle();
+    const question = page.byId("asks").children[0];
+    expect(question?.textContent).toContain("Answer this at your PC");
+    expect(question?.textContent).toContain("astra keyring unlock");
+    expect(question?.all("btn").map((one) => one.textContent)).toEqual(["All right"]);
   });
 });
 
-describe("Phase 3 PWA Companion Parity: SSE reconnect badge, catch-up refresh, mesh card, handoff privacy & step-up indicator", () => {
+describe("the one link to the PC: what it says, what it catches up on, and what stays on the PC", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  const sent = (page: Page, path: string): Asked[] =>
-    page.asked.filter((asked) => asked.path === path);
+  const snapshot = (mood: string): Record<string, unknown> => ({
+    type: "mood-snapshot",
+    mood,
+    expression: mood,
+    posture: "perk",
+    dndActive: false,
+    dndReasons: [],
+    gameActive: false,
+    gameName: null,
+    presence: { state: "home", source: "wifi", deviceName: "Pixel 9", updatedAt: null },
+    unreadNotifications: 0,
+    queuedNotifications: 0,
+    vrmAvailable: false,
+    meshStatus: {
+      transport: "tailscale",
+      transportLabel: "Pinned Tailscale Mesh",
+      pinnedFingerprintDisplay: "A1B2C3D4E5F6…5C6D7E8F90A1",
+      fingerprintLength: 64,
+      tlsPinVerified: true,
+      deviceCertPinned: false,
+      privateMeshActive: true,
+      zeroRawSubnetTrust: true,
+    },
+  });
 
-  it("drives Live / Reconnecting… / Offline badge across /events + /api/mood/stream, uses bounded backoff, supports manual Reconnect, and catches up all 4 endpoints", async () => {
-    const page = openPage({ paired: true, enableMoodStream: true });
-    let stateCalls = 0;
-    page.answers["GET /api/companion/state"] = () => {
-      stateCalls += 1;
-      return {
-        status: 200,
-        data: {
-          mood: stateCalls >= 2 ? "excited" : "happy",
-          expression: stateCalls >= 2 ? "excited" : "happy",
-          posture: "perk",
-          dndActive: false,
-          dndReasons: [],
-          gameActive: false,
-          gameName: null,
-          presence: { state: "home", source: "wifi", deviceName: "Pixel 9", updatedAt: null },
-          unreadNotifications: 0,
-          queuedNotifications: 0,
-          vrmAvailable: false,
-          meshStatus: {
-            transport: "tailscale",
-            transportLabel: "Pinned Tailscale Mesh",
-            pinnedFingerprintDisplay: "A1B2C3D4E5F6…5C6D7E8F90A1",
-            fingerprintLength: 64,
-            tlsPinVerified: true,
-            deviceCertPinned: false,
-            privateMeshActive: true,
-            zeroRawSubnetTrust: true,
-          },
-        },
-      };
-    };
-    page.answers["GET /api/handoff/pending"] = () => ({
-      status: 200,
-      data: {
-        ok: true,
-        pending: {
-          id: "handoff_catchup_001",
-          title: "Continue with Astra",
-          missionTitle: "Phase 3 Polish",
-          expiresAt: Date.now() + 240_000,
-        },
-        tickets: [],
-      },
-    });
-    page.answers["GET /api/mission/inbox"] = () => ({
-      status: 200,
-      data: {
-        ok: true,
-        inbox: {
-          version: 1,
-          lastActionableTaskId: "task-p3-1",
-          activeObjective: {
-            taskId: "task-p3-1",
-            title: "Verify mesh reconnect",
-            summary: "Catch-up synced",
-            status: "running",
-            progress: "Step 1/2",
-            updatedAt: "2026-12-08T00:00:00Z",
-          },
-          verifiedOutcomes: [],
-          nextDecision: null,
-          recoveryProposals: [],
-          items: [],
-          updatedAt: "2026-12-08T00:00:00Z",
-        },
-      },
-    });
-    page.answers["GET /api/handoff/thread"] = () => ({
-      status: 200,
-      data: {
-        ok: true,
-        turns: [
-          {
-            id: "mirror-1",
-            role: "assistant",
-            source: "desktop",
-            from: "Astra",
-            text: "Ready on Tailscale mesh.",
-            at: "2026-12-08T00:00:00Z",
-          },
-        ],
-        pinnedMission: null,
-        pendingHandoff: null,
-      },
-    });
+  const ticket = {
+    id: "handoff_catchup_001",
+    title: "Continue with Astra",
+    missionTitle: "Phase 3 Polish",
+    expiresAt: Date.now() + 240_000,
+  };
 
+  const turn = (id: string, text: string): Record<string, unknown> => ({
+    id,
+    role: "assistant",
+    source: "desktop",
+    from: "Astra",
+    text,
+    at: "2026-12-08T00:00:00Z",
+  });
+
+  const last = (page: Page): StreamCall => {
+    const found = page.streams[page.streams.length - 1];
+    if (!found) throw new Error("expected a stream");
+    return found;
+  };
+
+  /** Opens the stream that was asked for last, and greets the page on it as the station does. */
+  const greet = async (page: Page, ...rest: Record<string, unknown>[]): Promise<void> => {
+    last(page).open();
+    await settle();
+    last(page).sendTogether([{ type: "hello", device: "Pixel 9" }, ...rest]);
+    await settle();
+  };
+
+  it("says how the PC is reached, tries again with growing pauses, and needs nothing but the one stream", async () => {
+    const page = openPage({ paired: true });
     await settle();
     await page.signIn();
-    expect(page.byId("link").textContent).toBe("Reconnecting…");
-    expect(page.byId("reconnect").hidden).toBe(false);
+    const link = page.byId("link");
+    expect(link.textContent).toBe("Connecting");
 
-    // Open both /events and /api/mood/stream -> Live badge + Private Mesh card rendered!
-    page.streams[0]?.open();
-    await settle();
-    expect(page.moodStreams).toHaveLength(1);
-    page.moodStreams[0]?.open();
-    await settle();
-
-    expect(page.byId("link").textContent).toBe("Live");
-    expect(page.byId("link").dataset["state"]).toBe("on");
-    expect(page.byId("reconnect").hidden).toBe(true);
+    await greet(page, snapshot("happy"), { type: "handoff-ready", ticket });
+    expect(link.textContent).toBe("Online");
+    expect(link.dataset["state"]).toBe("on");
+    expect(page.byId("offline").hidden).toBe(true);
+    expect(page.byId("pocket-stage").dataset["mood"]).toBe("happy");
     expect(page.byId("mesh-card").hidden).toBe(false);
     expect(page.byId("mesh-transport").textContent).toBe("Pinned Tailscale Mesh");
-    expect(page.byId("mesh-tls-pin").textContent).toBe("TLS pin verified");
+    expect(page.byId("mesh-note").textContent).toContain("Tailscale");
     expect(page.byId("mesh-fp").textContent).toContain("A1B2C3D4E5F6…5C6D7E8F90A1");
+    // A browser cannot see which certificate it was given, so it does not claim to have checked.
+    expect(page.byId("mesh-tls-pin").hidden).toBe(true);
     expect(page.byId("handoff-banner").hidden).toBe(false);
-    expect(page.byId("handoff-live-badge").textContent).toBe("Live mirror");
-    expect(page.byId("inbox-title").textContent).toBe("Verify mesh reconnect");
-    expect(page.byId("handoff-thread").textContent).toContain("Ready on Tailscale mesh.");
 
-    // Drop /events -> Reconnecting… on first drop, then Offline on consecutive drop
+    // The PC goes away: said at once, and tried again after 1, 2, 4 … seconds, never faster.
     page.down = true;
-    page.streams[0]?.end();
+    last(page).end();
     await settle();
-    expect(page.byId("link").textContent).toBe("Reconnecting…");
-    expect(page.byId("reconnect").hidden).toBe(false);
-
-    // Advance past first backoff + jitter (<= 1.25s) -> fails while down -> transitions to Offline!
-    await vi.advanceTimersByTimeAsync(1500);
-    await settle();
-    expect(page.byId("link").textContent).toBe("Offline");
-    expect(page.byId("link").dataset["state"]).toBe("lost");
-    expect(page.byId("reconnect").hidden).toBe(false);
-
-    // Bring server back and click manual Reconnect button (#reconnect)
-    const beforeStateCount = sent(page, "/api/companion/state").length;
-    const beforePendingCount = sent(page, "/api/handoff/pending").length;
-    const beforeInboxCount = sent(page, "/api/mission/inbox").length;
-    const beforeThreadCount = sent(page, "/api/handoff/thread").length;
-
+    expect(link.textContent).toBe("Can't reach your PC");
+    expect(link.dataset["state"]).toBe("lost");
+    expect(page.byId("offline").hidden).toBe(false);
+    // One line above the message box, and the most urgent one: the other is not shown with it.
+    expect(page.byId("handoff-banner").hidden).toBe(true);
     page.down = false;
-    page.byId("reconnect").click();
-    await settle();
-    expect(page.byId("link").textContent).toBe("Reconnecting…");
-    page.streams[page.streams.length - 1]?.open();
-    await settle();
-    page.moodStreams[page.moodStreams.length - 1]?.open();
-    await settle();
+    const before = page.streams.length;
+    await vi.advanceTimersByTimeAsync(990);
+    expect(page.streams).toHaveLength(before);
+    await vi.advanceTimersByTimeAsync(260);
+    expect(page.streams).toHaveLength(before + 1);
 
-    expect(page.byId("link").textContent).toBe("Live");
-    expect(page.byId("reconnect").hidden).toBe(true);
-    expect(sent(page, "/api/companion/state").length).toBeGreaterThan(beforeStateCount);
-    expect(sent(page, "/api/handoff/pending").length).toBeGreaterThan(beforePendingCount);
-    expect(sent(page, "/api/mission/inbox").length).toBeGreaterThan(beforeInboxCount);
-    expect(sent(page, "/api/handoff/thread").length).toBeGreaterThan(beforeThreadCount);
+    // "Try now" does not wait for the next try.
+    page.byId("retry").click();
+    expect(page.streams).toHaveLength(before + 2);
+    await greet(page, snapshot("excited"));
+    expect(link.textContent).toBe("Online");
+    expect(page.byId("offline").hidden).toBe(true);
     expect(page.byId("pocket-stage").dataset["mood"]).toBe("excited");
 
-    // Dropping /api/mood/stream alone transitions badge to Reconnecting… and recovers cleanly
-    const beforeMoodCatchUp = sent(page, "/api/companion/state").length;
-    page.moodStreams[page.moodStreams.length - 1]?.end();
-    await settle();
-    expect(page.byId("link").textContent).toBe("Reconnecting…");
-    await vi.advanceTimersByTimeAsync(1500);
-    await settle();
-    page.moodStreams[page.moodStreams.length - 1]?.open();
-    await settle();
-    expect(page.byId("link").textContent).toBe("Live");
-    expect(sent(page, "/api/companion/state").length).toBeGreaterThan(beforeMoodCatchUp);
+    // Everything came with that stream. What it brings is not fetched a second time, and
+    // the second stream that used to repeat it is not opened.
+    expect(page.asked.map((asked) => asked.path).filter((path) => path.startsWith("/api/"))).toEqual(
+      [],
+    );
 
-    // Sign out clears mesh card and hides private state
-    page.byId("menu-open").click();
     page.byId("sign-out").click();
     await settle();
     expect(page.byId("mesh-card").hidden).toBe(true);
     expect(page.byId("mesh-fp").textContent).toBe("");
   });
 
-  it("shows explicit local-only-or-tainted-session notices on handoff block and updates <= 5m biometric step-up indicator on recovery cards", async () => {
+  it("applies each thing she reports once", async () => {
+    const page = openPage({ paired: true });
+    await settle();
+    await page.signIn();
+    await greet(page);
+    const activity = page.byId("activity");
+    activity.written = [];
+    last(page).send({ type: "status", state: "thinking" });
+    await settle();
+    expect(activity.written).toEqual(["Thinking"]);
+    last(page).sendTogether([
+      { type: "alert", alert: { title: "Oven", body: "It is done." } },
+      { type: "welcome-back", summary: "Welcome back!" },
+    ]);
+    await settle();
+    expect(page.byId("thread").all("told")).toHaveLength(2);
+  });
+
+  it("follows the talk of the PC after it was taken up, and catches up after a break without losing what came live", async () => {
+    const page = openPage({ paired: true });
+    let stored = [turn("t-1", "One")];
+    let answerThread: (() => void) | null = null;
+    page.answers["POST /api/handoff"] = () => ({
+      status: 200,
+      data: { ok: true, ticket: { ...ticket, summary: "The build" }, thread: stored },
+    });
+    page.answers["GET /api/handoff/thread"] = () => ({ status: 200, data: { ok: true, turns: stored } });
+    await settle();
+    await page.signIn();
+    await greet(page, { type: "handoff-ready", ticket });
+    // Not taken up yet: nothing of that talk is fetched.
+    expect(page.asked.some((asked) => asked.path === "/api/handoff/thread")).toBe(false);
+    page.byId("handoff-claim").click();
+    await settle();
+    expect(page.byId("handoff-thread").children).toHaveLength(1);
+    expect(page.byId("handoff-sheet").open).toBe(true);
+
+    // Away for a moment. The PC's answer is slow, and in the meantime a turn arrives live.
+    last(page).end();
+    await settle();
+    page.byId("retry").click();
+    stored = [turn("t-1", "One"), turn("t-2", "Two")];
+    const late = { ...stored };
+    const asIs = page.answers["GET /api/handoff/thread"];
+    page.answers["GET /api/handoff/thread"] = () => {
+      // The answer was made before the live turn, and is read after it.
+      const old = { ok: true, turns: Object.values(late) };
+      return {
+        status: 200,
+        get data() {
+          answerThread?.();
+          answerThread = null;
+          return old;
+        },
+      };
+    };
+    answerThread = () => {
+      stored = [...stored, turn("t-3", "Three")];
+      if (asIs) page.answers["GET /api/handoff/thread"] = asIs;
+      last(page).send({ type: "thread-mirror", turn: turn("t-3", "Three") });
+    };
+    await greet(page);
+    await settle();
+    await settle();
+    const shown = page.byId("handoff-thread").textContent;
+    expect(shown).toContain("One");
+    expect(shown).toContain("Two");
+    expect(shown).toContain("Three");
+    expect(page.byId("handoff-thread").children).toHaveLength(3);
+    expect(page.byId("handoff-sheet").open).toBe(true);
+  });
+
+  it("says in words that a talk stays on the PC, shows nothing of it, and asks who it is before an answer that needs it", async () => {
     const page = openPage({ paired: true });
     page.answers["POST /api/handoff"] = () => ({
       status: 403,
@@ -3232,38 +3591,45 @@ describe("Phase 3 PWA Companion Parity: SSE reconnect badge, catch-up refresh, m
     ]);
     await settle();
 
-    // Claiming tainted handoff displays explicit local-only-or-tainted-session banner notice
+    // The question is in front; it is put away to see the line about the talk on the PC.
+    page.byId("ask-sheet").close();
     page.byId("handoff-claim").click();
     await settle();
-    expect(page.byId("handoff-banner-blocked").hidden).toBe(false);
-    expect(page.byId("handoff-banner-blocked").textContent).toContain("local-only-or-tainted-session");
-    expect(page.byId("handoff-live-badge").dataset["state"]).toBe("blocked");
+    const kept = "This talk stays on your PC, because something in it must not leave it.";
+    expect(page.byId("handoff-banner-meta").textContent).toBe(kept);
+    expect(page.byId("handoff-sheet").open).toBe(false);
 
-    // Refreshing mirrored thread displays explicit local-only-or-tainted-session panel notice
+    // A talk that was followed and may no longer leave the PC is taken off the screen.
+    stream.send({ type: "thread-mirror", turn: turn("t-1", "Something that was fine") });
+    await settle();
+    expect(page.byId("handoff-thread").children).toHaveLength(1);
     page.byId("handoff-refresh").click();
     await settle();
     expect(page.byId("handoff-blocked-notice").hidden).toBe(false);
-    expect(page.byId("handoff-blocked-notice").textContent).toContain("local-only-or-tainted-session");
+    expect(page.byId("handoff-blocked-notice").textContent).toBe(kept);
+    expect(page.byId("handoff-live-badge").dataset["state"]).toBe("blocked");
+    expect(page.byId("handoff-live-badge").textContent).toBe("Stays on your PC");
+    expect(page.byId("handoff-thread").children).toHaveLength(0);
 
-    // Recovery card shows <= 5m step-up badge and switches to required when 401 fresh-biometric arrives
-    const recBox = page.byId("inbox-recovery-box");
-    const recCard = recBox.children.find((c) => c.tagName === "ARTICLE");
-    const stepUpPill = recCard?.children.find((c) => c.className === "inbox-recovery-stepup");
-    expect(stepUpPill?.textContent).toContain("<= 5m");
-    expect(stepUpPill?.dataset["fresh"]).toBe("yes");
-
-    const recActions = recCard?.children.find((c) => c.className === "inbox-recovery-actions");
-    recActions?.children[0]?.click();
+    // The PC wants to be sure who answers: it asks, and answers nothing by itself.
+    page.byId("ask-open").click();
+    await vi.advanceTimersByTimeAsync(800);
+    const allow = (): FakeElement | undefined => page.byId("asks").all("btn-main")[0];
+    allow()?.click();
     await settle();
     expect(recoveryCalls).toBe(1);
     expect(page.byId("stepup-banner").hidden).toBe(false);
-    const updatedCard = recBox.children.find((c) => c.tagName === "ARTICLE");
-    const updatedPill = updatedCard?.children.find((c) => c.className === "inbox-recovery-stepup");
-    expect(updatedPill?.dataset["fresh"]).toBe("no");
+    expect(page.byId("stepup-sheet").open).toBe(true);
 
     const bridge = (page.window as Record<string, unknown>)["AstraStationBridge"] as {
       onBiometricStepUpKey(key: string): void;
+      onBiometricStepUpFailed(reason: string): void;
     };
+    bridge.onBiometricStepUpFailed("Cancelled");
+    await settle();
+    expect(recoveryCalls).toBe(1);
+    expect(page.byId("stepup-note").textContent).toBe("Cancelled");
+    page.byId("stepup-biometric").click();
     bridge.onBiometricStepUpKey(KEY);
     await settle();
     expect(recoveryCalls).toBe(2);
@@ -3403,6 +3769,7 @@ describe("Phase 3 PWA Companion Parity: SSE reconnect badge, catch-up refresh, m
       data: { type: "pcm16-frame", seq: 7, sampleRate: 16000, frameMs: 20, buffer: sampleBuf },
     });
     // Release -> stops worklet & mic tracks, sends JSON `end`
+    await vi.advanceTimersByTimeAsync(500);
     page.byId("voice-hold").fire("pointerup");
     await settle();
 
@@ -3434,7 +3801,7 @@ describe("Phase 3 PWA Companion Parity: SSE reconnect badge, catch-up refresh, m
     expect(JSON.parse(String(wsSent[wsSent.length - 1]))).toMatchObject({ type: "interrupt" });
   });
 
-  it("composites MIT sample-2d-rig SVG layers from live SSE mood/viseme events and toggles #offline-shell-banner across disconnect/reconnect", async () => {
+  it("composites MIT sample-2d-rig SVG layers from live SSE mood/viseme events and says once, in the talk, that the PC is out of reach", async () => {
     const drawn: string[] = [];
     class FakeImage {
       decoding = "async";
@@ -3490,13 +3857,22 @@ describe("Phase 3 PWA Companion Parity: SSE reconnect badge, catch-up refresh, m
     expect(page.byId("offline-shell-banner").hidden).toBe(true);
     expect(page.byId("pocket-stage").dataset["rig"]).toBe("sample-2d-rig");
 
-    // Live mood + text streaming drives expr_happy.svg + mouth_o.svg in exact z-order
+    // She is drawn anew only when something about her changes, not around the clock.
+    const still = drawn.length;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(drawn).toHaveLength(still);
+
+    // On her own page she moves, and live mood + text streaming drives expr_happy.svg +
+    // mouth_o.svg in exact z-order.
+    page.byId("her-open").click();
+    expect(page.byId("her-sheet").open).toBe(true);
     stream.sendTogether([
       { type: "mood", mood: "happy" },
       { type: "reply-start" },
       { type: "text", delta: "Hello" },
     ]);
     await settle();
+    await vi.advanceTimersByTimeAsync(80);
     const lastFrame = drawn.slice(-7);
     expect(lastFrame).toEqual([
       "/assets/sample-2d-rig/layers/base.svg",
@@ -3507,18 +3883,661 @@ describe("Phase 3 PWA Companion Parity: SSE reconnect badge, catch-up refresh, m
       "/assets/sample-2d-rig/layers/mouth_o.svg",
       "/assets/sample-2d-rig/layers/expr_happy.svg",
     ]);
+    page.byId("her-sheet").close();
+    const asLeft = drawn.length;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(drawn).toHaveLength(asLeft);
 
-    // Stream drop -> #offline-shell-banner surfaces; manual Reconnect clears it when stream returns
+    // The stream drops: the strip in the talk says so. The banner of the sign-in screens
+    // stays away, so that the same thing is not said in two places.
     stream.end();
     await settle();
-    expect(page.byId("offline-shell-banner").hidden).toBe(false);
+    expect(page.byId("offline").hidden).toBe(false);
+    expect(page.byId("offline-shell-banner").hidden).toBe(true);
 
-    page.byId("offline-shell-retry").click();
+    page.byId("retry").click();
     await settle();
     const retryStream = page.streams[page.streams.length - 1];
     if (!retryStream || retryStream === stream) throw new Error("expected reconnect stream");
     retryStream.open();
     await settle();
+    expect(page.byId("offline").hidden).toBe(true);
+  });
+
+  it("says before signing in that the PC cannot be reached, and tries again when asked to", async () => {
+    const page = openPage({ paired: true, down: true });
+    await settle();
+    expect(page.byId("sign").hidden).toBe(false);
+    expect(page.byId("offline-shell-banner").hidden).toBe(false);
+    expect(page.byId("offline-shell-text").textContent).toBe("Can't reach your PC");
+    page.down = false;
+    page.byId("offline-shell-retry").click();
+    await settle();
     expect(page.byId("offline-shell-banner").hidden).toBe(true);
+    expect(page.byId("sign-in").hidden).toBe(false);
+  });
+});
+
+/** Opens the last stream asked for and greets the page on it, as the station does. */
+async function greeted(page: Page, ...rest: Record<string, unknown>[]): Promise<StreamCall> {
+  const stream = page.streams[page.streams.length - 1];
+  if (!stream) throw new Error("the page asked for no stream");
+  stream.open();
+  await settle();
+  stream.sendTogether([{ type: "hello", device: "Phone" }, ...rest]);
+  await settle();
+  return stream;
+}
+
+describe("her words on the page", () => {
+  const all = (root: FakeElement): FakeElement[] =>
+    root.children.flatMap((child) => [child, ...all(child)]);
+  const tags = (root: FakeElement, tag: string): FakeElement[] =>
+    all(root).filter((one) => one.tagName === tag);
+
+  /** What stands on the page after she wrote this, in pieces as the brain gives them. */
+  const reply = async (text: string, cut = 7): Promise<{ page: Page; words: FakeElement }> => {
+    const page = await openSignedIn();
+    const pieces: Record<string, unknown>[] = [{ type: "reply-start" }];
+    for (let at = 0; at < text.length; at += cut) {
+      pieces.push({ type: "text", delta: text.slice(at, at + cut) });
+    }
+    await greeted(page, ...pieces, { type: "reply-end" });
+    const words = page.byId("thread").all("rich").at(-1);
+    if (!words) throw new Error("nothing of the reply is shown");
+    return { page, words };
+  };
+
+  it("reads headings, lists, tables, quotes and code as what they are", async () => {
+    const { words } = await reply(
+      [
+        "# Backups",
+        "",
+        "All **three** ran, *mostly*. See `cron.log`.",
+        "",
+        "1. Photos",
+        "2. Mail",
+        "   - only the inbox",
+        "",
+        "| Disk | Free |",
+        "| --- | ---: |",
+        "| tank | 1.2 TB |",
+        "",
+        "> The third one was slow.",
+        "",
+        "```bash",
+        "rsync -a --delete ~/photos nas:/tank",
+        "```",
+      ].join("\n"),
+    );
+    expect(words.children.map((one) => one.tagName)).toEqual([
+      "H2",
+      "P",
+      "OL",
+      "DIV",
+      "BLOCKQUOTE",
+      "DIV",
+    ]);
+    expect(tags(words, "STRONG").map((one) => one.textContent)).toEqual(["three"]);
+    expect(tags(words, "EM").map((one) => one.textContent)).toEqual(["mostly"]);
+    expect(tags(words, "CODE").map((one) => one.textContent)).toEqual(["cron.log"]);
+    expect(tags(words, "UL")[0]?.textContent).toBe("only the inbox");
+    expect(tags(words, "TH").map((one) => one.getAttribute("scope"))).toEqual(["col", "col"]);
+    expect(tags(words, "TD").map((one) => one.className)).toEqual(["", "num"]);
+    expect(words.all("code-head")[0]?.textContent).toBe("TerminalCopy");
+    expect(tags(words, "PRE")[0]?.textContent).toBe("rsync -a --delete ~/photos nas:/tank");
+  });
+
+  it("copies the code as it is, and says when that did not work", async () => {
+    const copied: string[] = [];
+    let works = true;
+    const page = openPage({
+      paired: true,
+      navigatorExtras: {
+        clipboard: {
+          writeText: (text: string) => {
+            if (!works) return Promise.reject(new Error("not allowed"));
+            copied.push(text);
+            return Promise.resolve();
+          },
+        },
+      },
+    });
+    await settle();
+    await page.signIn();
+    await greeted(
+      page,
+      { type: "reply-start" },
+      { type: "text", delta: "```\nls -la\n  *not a list*\n```" },
+      { type: "reply-end" },
+    );
+    const button = page.byId("thread").all("code-copy")[0];
+    button?.click();
+    await settle();
+    expect(copied).toEqual(["ls -la\n  *not a list*"]);
+    expect(button?.textContent).toBe("Copied");
+    works = false;
+    button?.click();
+    await settle();
+    expect(button?.textContent).toBe("Could not copy");
+  });
+
+  it("makes no element out of markup, and fetches nothing that a reply names", async () => {
+    const sly =
+      '<img src="https://evil.example/x.png" onerror="alert(1)"><script>alert(2)</script>' +
+      "\n\n![a cat](https://evil.example/cat.png)\n\n[your bank](https://evil.example/login)" +
+      "\n\n[run](javascript:alert(3)) [read](file:///etc/passwd) [data](data:text/html,x)";
+    const { page, words } = await reply(sly);
+    const made = new Set(all(words).map((one) => one.tagName));
+    for (const tag of ["IMG", "SCRIPT", "IFRAME", "OBJECT", "FORM", "INPUT", "STYLE"]) {
+      expect(made.has(tag), tag).toBe(false);
+    }
+    expect(words.textContent).toContain('<img src="');
+    expect(words.textContent).toContain("<script>alert(2)</script>");
+    // What cannot be opened safely is no link at all, and stays readable.
+    expect(words.textContent).toContain("[run](javascript:alert(3))");
+    const links = tags(words, "A");
+    expect(links.length).toBeGreaterThan(0);
+    for (const link of links) {
+      expect(link.getAttribute("href")).toMatch(/^https:\/\/evil\.example\//);
+      expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(link.getAttribute("target")).toBe("_blank");
+    }
+    // Where a link leads is said beside her words for it.
+    expect(words.textContent).toContain("your bank (evil.example)");
+    // A picture is a link that has to be tapped.
+    expect(words.textContent).toContain("a cat (evil.example)");
+    expect(page.asked.some((asked) => /evil/.test(asked.path))).toBe(false);
+  });
+
+  it("does not open a link in the app's window, which shows nothing but her page", async () => {
+    const copied: string[] = [];
+    const page = openPage({
+      paired: true,
+      navigatorExtras: {
+        userAgent: "Mozilla/5.0 (Linux; Android 16) Mobile AstraNaviApp/1",
+        clipboard: { writeText: (text: string) => (copied.push(text), Promise.resolve()) },
+      },
+    });
+    await settle();
+    await page.signIn();
+    await greeted(
+      page,
+      { type: "reply-start" },
+      { type: "text", delta: "Look at https://example.org/a." },
+      { type: "reply-end" },
+    );
+    const link = tags(page.byId("thread"), "A")[0];
+    let stayed = false;
+    link?.fire("click", { preventDefault: () => (stayed = true) });
+    await settle();
+    expect(stayed).toBe(true);
+    expect(copied).toEqual(["https://example.org/a"]);
+    expect(page.byId("news").textContent).toContain("Link copied");
+  });
+
+  it("keeps what already stands while more of the reply arrives", async () => {
+    const page = await openSignedIn();
+    const stream = await greeted(
+      page,
+      { type: "reply-start" },
+      { type: "text", delta: "First paragraph.\n\nSecond" },
+    );
+    const words = page.byId("thread").all("rich")[0];
+    const first = words?.children[0];
+    expect(first?.textContent).toBe("First paragraph.");
+    stream.send({ type: "text", delta: " paragraph, longer now." });
+    await settle();
+    expect(words?.children).toHaveLength(2);
+    expect(words?.children[0]).toBe(first);
+    expect(words?.children[1]?.textContent).toBe("Second paragraph, longer now.");
+  });
+
+  it("puts what the user wrote on the page exactly as it was written", async () => {
+    const page = await openSignedIn();
+    await greeted(page, { type: "said", text: "# not a heading *at all* <b>x</b>", from: "Phone" });
+    const mine = page.byId("thread").all("me")[0];
+    expect(mine?.textContent).toBe("# not a heading *at all* <b>x</b>");
+    expect(tags(page.byId("thread"), "H2")).toHaveLength(0);
+  });
+});
+
+describe("talking to her from the page", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const inApp = async (): Promise<{ page: Page; did: string[]; told: string[] }> => {
+    const did: string[] = [];
+    const told: string[] = [];
+    const app = Object.assign(fakeApp(), {
+      canRecordVoice: () => true,
+      startVoice: () => void did.push("start"),
+      stopVoice: () => void did.push("stop"),
+      cancelVoice: () => void did.push("cancel"),
+      notifyPttState: (state: string) => void told.push(state),
+    });
+    const page = openPage({ paired: true, app });
+    await settle();
+    await page.signIn();
+    await greeted(page);
+    page.answers["POST /active"] = () => ({ status: 200, data: { ok: true } });
+    return { page, did, told };
+  };
+  const bridge = (page: Page): { startTalking(): boolean } =>
+    (page.window as Record<string, unknown>)["AstraStationBridge"] as { startTalking(): boolean };
+
+  it("goes on listening after a short tap, until the arrow is tapped", async () => {
+    const { page, did, told } = await inApp();
+    page.byId("voice-hold").fire("pointerdown");
+    await vi.advanceTimersByTimeAsync(120);
+    page.byId("voice-hold").fire("pointerup");
+    // The click that a browser sends after every tap is not a second tap.
+    page.byId("voice-hold").click();
+    expect(did).toEqual(["start"]);
+    expect(page.byId("hearing").hidden).toBe(false);
+    expect(page.byId("hearing-hint").textContent).toBe("Tap the arrow when you're done.");
+    expect(page.byId("activity").textContent).toBe("Listening");
+    // The app shows the same on its widget and the watch.
+    expect(told).toEqual(["listening"]);
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(page.byId("hearing-time").textContent).toBe("1:05");
+    page.byId("voice-send").click();
+    expect(did).toEqual(["start", "stop"]);
+    expect(page.byId("hearing").hidden).toBe(true);
+    expect(told).toEqual(["listening", "idle"]);
+  });
+
+  it("sends when a held button is let go", async () => {
+    const { page, did } = await inApp();
+    page.byId("voice-hold").fire("pointerdown");
+    expect(page.byId("hearing-hint").textContent).toBe("Let go when you're done.");
+    await vi.advanceTimersByTimeAsync(900);
+    page.byId("voice-hold").fire("pointerup");
+    page.byId("voice-hold").click();
+    expect(did).toEqual(["start", "stop"]);
+    expect(page.byId("hearing").hidden).toBe(true);
+  });
+
+  it("works from a keyboard and a screen reader, which only click", async () => {
+    const { page, did } = await inApp();
+    page.byId("voice-hold").click();
+    expect(did).toEqual(["start"]);
+    page.byId("voice-cancel").click();
+    expect(did).toEqual(["start", "cancel"]);
+    expect(page.byId("hearing").hidden).toBe(true);
+    expect(page.asked.some((asked) => asked.path === "/voice")).toBe(false);
+  });
+
+  it("throws away what was heard when the finger is taken off by the phone, or the session ends", async () => {
+    const { page, did } = await inApp();
+    page.byId("voice-hold").fire("pointerdown");
+    await vi.advanceTimersByTimeAsync(2000);
+    page.byId("voice-hold").fire("pointercancel");
+    expect(did).toEqual(["start", "cancel"]);
+    page.byId("voice-hold").click();
+    page.streams[0]?.send({ type: "signed-out" });
+    await settle();
+    expect(did).toEqual(["start", "cancel", "start", "cancel"]);
+    expect(page.byId("hearing").hidden).toBe(true);
+  });
+
+  it("starts for the app when it can, and says honestly when it did not", async () => {
+    const { page, did } = await inApp();
+    page.byId("menu-open").click();
+    expect(page.byId("sheet").open).toBe(true);
+    expect(bridge(page).startTalking()).toBe(true);
+    expect(page.byId("sheet").open).toBe(false);
+    expect(page.byId("hearing").hidden).toBe(false);
+    expect(did).toEqual(["start"]);
+    // Already listening: not a second time.
+    expect(bridge(page).startTalking()).toBe(false);
+    page.byId("voice-cancel").click();
+    // She is answering.
+    page.streams[0]?.send({ type: "status", state: "thinking" });
+    await settle();
+    expect(bridge(page).startTalking()).toBe(false);
+    page.streams[0]?.send({ type: "status", state: "idle" });
+    await settle();
+    // Signed out: the app hears "no" and nothing listens.
+    page.byId("sign-out").click();
+    await settle();
+    expect(bridge(page).startTalking()).toBe(false);
+    expect(did).toEqual(["start", "cancel"]);
+
+    const bare = await openSignedIn();
+    await greeted(bare);
+    expect(bridge(bare).startTalking()).toBe(false);
+    const locked = openPage({ paired: true });
+    await settle();
+    expect(bridge(locked).startTalking()).toBe(false);
+  });
+});
+
+describe("her pictures on the page", () => {
+  const AT = "/api/avatar/pictures/";
+  let released: string[];
+  beforeEach(() => {
+    released = [];
+    let count = 0;
+    vi.spyOn(URL, "createObjectURL").mockImplementation(() => `blob:her-${++count}`);
+    vi.spyOn(URL, "revokeObjectURL").mockImplementation((url) => void released.push(url));
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const withPictures = (): Page => {
+    const page = openPage({ paired: true });
+    page.answers = new Proxy(page.answers, {
+      get: (known, key: string) =>
+        key.startsWith(`GET ${AT}`)
+          ? () => ({ status: 200, data: { blob: "a picture" } })
+          : known[key],
+    });
+    return page;
+  };
+  const fetched = (page: Page): Asked[] => page.asked.filter((asked) => asked.path.startsWith(AT));
+  const shown = (page: Page): FakeElement[] =>
+    page.byId("mark").children.filter((one) => one.tagName === "IMG");
+
+  it("asks for none before signing in, and for none when the PC says it has none to give", async () => {
+    const page = withPictures();
+    await settle();
+    expect(fetched(page)).toEqual([]);
+    await page.signIn();
+    await greeted(page, { type: "pictures", pictures: false });
+    expect(fetched(page)).toEqual([]);
+    expect(shown(page)).toHaveLength(0);
+    expect(page.byId("mark-drawn").hidden).toBe(false);
+  });
+
+  it("asks with both keys, shows them in place of the drawing, and drops them when the character changes", async () => {
+    const page = withPictures();
+    await settle();
+    await page.signIn();
+    const stream = await greeted(page, { type: "pictures", pictures: true });
+    await settle();
+    expect(fetched(page).length).toBeGreaterThan(0);
+    for (const asked of fetched(page)) {
+      expect(asked.headers["Authorization"]).toBe("Bearer token-of-this-device");
+      expect(asked.headers["X-Session"]).toBe(SESSION);
+      expect(asked.path).toMatch(/^\/api\/avatar\/pictures\/[a-z-]+\.webp$/);
+    }
+    // One request for one picture, however often she is drawn.
+    const paths = fetched(page).map((asked) => asked.path);
+    expect(new Set(paths).size).toBe(paths.length);
+    expect(shown(page)).toHaveLength(1);
+    expect(page.byId("mark-drawn").hidden).toBe(true);
+
+    stream.send({ type: "pictures", pictures: false });
+    await settle();
+    expect(shown(page)).toHaveLength(0);
+    expect(page.byId("mark-drawn").hidden).toBe(false);
+    expect(released).toHaveLength(paths.length);
+  });
+
+  it("asks only for what is seen: no large picture while the talk goes on", async () => {
+    const hello = { type: "hello", device: "Phone", pictures: true };
+    const names = (page: Page): string[] =>
+      fetched(page).map((asked) => asked.path.slice(AT.length));
+    const talking = withPictures();
+    await settle();
+    await talking.signIn();
+    await greeted(talking, hello, {
+      type: "recent",
+      exchanges: [{ said: "Hi", reply: "Hello!", at: "2026-12-08T00:00:00Z" }],
+    });
+    expect(names(talking)).toEqual(["face-neutral.webp"]);
+    const first = withPictures();
+    await settle();
+    await first.signIn();
+    await greeted(first, hello, { type: "recent", exchanges: [] });
+    expect(names(first)).toEqual(["face-neutral.webp", "full-neutral.webp"]);
+  });
+
+  it("keeps the drawing for a picture that did not come, and asks again on the next connection only", async () => {
+    let up = false;
+    const page = openPage({ paired: true });
+    page.answers = new Proxy(page.answers, {
+      get: (known, key: string) =>
+        key.startsWith(`GET ${AT}`)
+          ? () => (up ? { status: 200, data: { blob: "a picture" } } : { status: 503, data: {} })
+          : known[key],
+    });
+    await settle();
+    await page.signIn();
+    const stream = await greeted(page, { type: "pictures", pictures: true });
+    await settle();
+    const first = fetched(page).length;
+    expect(first).toBeGreaterThan(0);
+    stream.sendTogether([
+      { type: "status", state: "thinking" },
+      { type: "status", state: "idle" },
+    ]);
+    await settle();
+    expect(shown(page)).toHaveLength(0);
+    expect(page.byId("mark-drawn").hidden).toBe(false);
+    const again = fetched(page).filter((asked) => asked.path === fetched(page)[0]?.path);
+    expect(again).toHaveLength(1);
+
+    up = true;
+    stream.sendTogether([
+      { type: "hello", device: "Phone", pictures: true },
+      { type: "recent", exchanges: [] },
+    ]);
+    await settle();
+    expect(shown(page)).toHaveLength(1);
+    expect(page.byId("mark-drawn").hidden).toBe(true);
+  });
+
+  it("keeps nothing of a picture that arrives after the session has ended", async () => {
+    let arrive: (blob: string) => void = () => undefined;
+    const slow = new Promise<string>((resolve) => (arrive = resolve));
+    const page = openPage({ paired: true });
+    page.answers[`GET ${AT}face-neutral.webp`] = () => ({ status: 200, data: { blob: slow } });
+    await settle();
+    await page.signIn();
+    await greeted(page, { type: "pictures", pictures: true });
+    expect(fetched(page).map((asked) => asked.path)).toContain(`${AT}face-neutral.webp`);
+    page.byId("sign-out").click();
+    await settle();
+    arrive("late");
+    await settle();
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+    expect(shown(page)).toHaveLength(0);
+  });
+
+  it.each([
+    ["signing out", (page: Page) => page.byId("sign-out").click()],
+    [
+      "forgetting the pairing",
+      (page: Page) => {
+        page.byId("forget").click();
+        page.byId("forget").click();
+      },
+    ],
+    ["the PC ending the session", (page: Page) => page.streams[0]?.send({ type: "signed-out" })],
+  ])("lets go of them on %s, and writes them nowhere", async (_how, end) => {
+    const page = withPictures();
+    await settle();
+    await page.signIn();
+    await greeted(page, { type: "pictures", pictures: true });
+    await settle();
+    const count = fetched(page).length;
+    expect(count).toBeGreaterThan(0);
+    end(page);
+    await settle();
+    expect(released).toHaveLength(count);
+    expect(shown(page)).toHaveLength(0);
+    expect(page.byId("mark-drawn").hidden).toBe(false);
+    expect([...page.storedEver.values()].flat().join(" ")).not.toContain("blob:");
+    const html = stationPage("abc");
+    expect(html).not.toMatch(/\bcaches\.(?:open|match)|indexedDB/);
+  });
+});
+
+describe("one line above the message box, and the sheets", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  const strips = ["ask-strip", "camera-strip", "offline", "handoff-banner", "task-strip", "app-hint"];
+  const shown = (page: Page): string[] => strips.filter((id) => !page.byId(id).hidden);
+  const task = {
+    id: "m-a1b2c3",
+    title: "Deploy release",
+    goal: "Deploy release",
+    state: "running",
+    steps: [],
+    thread: [],
+  };
+  const question = { id: "Qm9yZWQtb2YtdGhpcy0x", title: "Restart it?", command: "reboot", where: "nas" };
+  const photo = {
+    type: "camera-request",
+    requestId: "cam_req_0123456789abcdef",
+    nonce: "n",
+    purpose: "snapshot",
+    expiresAt: Date.now() + 60_000,
+  };
+  const talk = { id: "handoff_ticket_1234", missionTitle: "Release", expiresAt: Date.now() + 300_000 };
+
+  it("shows one at a time, the most urgent first", async () => {
+    const page = await openSignedIn();
+    const stream = await greeted(page);
+    expect(shown(page)).toEqual([]);
+    const now = async (message: Record<string, unknown>): Promise<string[]> => {
+      stream.send(message);
+      await settle();
+      return shown(page);
+    };
+    expect(await now({ type: "pinned-mission", mission: task })).toEqual(["task-strip"]);
+    expect(await now({ type: "handoff-ready", ticket: talk })).toEqual(["handoff-banner"]);
+    expect(await now(photo)).toEqual(["camera-strip"]);
+    expect(await now({ type: "approval", card: question })).toEqual(["ask-strip"]);
+    // Asked at the PC itself: said here, with nothing to answer it.
+    expect(await now({ type: "approval-gone", id: question.id })).toEqual(["camera-strip"]);
+    expect(await now({ type: "needs-captain", title: "Delete the folder?" })).toEqual(["ask-strip"]);
+    expect(page.byId("ask-strip-title").textContent).toBe("Answer this at your PC");
+    expect(page.byId("ask-open").hidden).toBe(true);
+    expect(page.byId("activity").textContent).toBe("Waiting for you");
+    // She goes on: it was answered there.
+    expect(await now({ type: "activity", label: "Deleting" })).toEqual(["camera-strip"]);
+    expect(await now({ type: "camera-gone", requestId: photo.requestId })).toEqual(["handoff-banner"]);
+    page.byId("handoff-dismiss").click();
+    expect(shown(page)).toEqual(["task-strip"]);
+    expect(await now({ type: "pinned-mission", mission: { ...task, state: "completed" } })).toEqual([]);
+  });
+
+  it("offers the app on an Android browser once, and not again after Later", async () => {
+    const page = openPage({ paired: true });
+    await settle();
+    await page.signIn();
+    await greeted(page, { type: "hello", device: "Phone", app: true });
+    expect(shown(page)).toEqual(["app-hint"]);
+    page.byId("app-hint-later").click();
+    expect(shown(page)).toEqual([]);
+    // It is still there for whoever looks for it.
+    page.byId("menu-open").click();
+    expect(page.byId("get-app").hidden).toBe(false);
+    const again = openPage({ paired: true, stored: { "aichan.station.app": "later" } });
+    await settle();
+    await again.signIn();
+    await greeted(again, { type: "hello", device: "Phone", app: true });
+    expect(shown(again)).toEqual([]);
+  });
+
+  it("closes the sheet on top with the phone's back button, and leaves the page only after that", async () => {
+    const heard = new Map<string, () => void>();
+    const did: string[] = [];
+    const page = openPage({
+      paired: true,
+      windowExtras: { addEventListener: (type: string, run: () => void) => void heard.set(type, run) },
+      history: {
+        pushState: () => void did.push("push"),
+        back: () => {
+          did.push("back");
+          heard.get("popstate")?.();
+        },
+      },
+    });
+    await settle();
+    await page.signIn();
+    const stream = await greeted(page);
+    page.byId("menu-open").click();
+    stream.send({ type: "approval", card: question });
+    await settle();
+    expect(did).toEqual(["push"]);
+    expect(page.byId("sheet").open).toBe(true);
+    expect(page.byId("ask-sheet").open).toBe(true);
+    heard.get("popstate")?.();
+    expect(page.byId("ask-sheet").open).toBe(false);
+    expect(page.byId("sheet").open).toBe(true);
+    expect(did).toEqual(["push", "push"]);
+    heard.get("popstate")?.();
+    expect(page.byId("sheet").open).toBe(false);
+    expect(page.asked.some((asked) => asked.path === "/approve")).toBe(false);
+    // Closed by its own button: the step more in the history is taken back.
+    page.byId("menu-open").click();
+    page.byId("sheet-close").click();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(did).toEqual(["push", "push", "push", "back"]);
+  });
+
+  it("greets by the name she uses, and says nothing in its place when there is none", async () => {
+    const page = await openSignedIn();
+    await greeted(page, { type: "hello", device: "Phone", calls: "Sam" });
+    expect(page.byId("greeting").textContent).toBe("Hi Sam, I'm here!");
+    const plain = await openSignedIn();
+    await greeted(plain);
+    expect(plain.byId("greeting").textContent).toBe("Hi, I'm here!");
+  });
+
+  it("puts a suggestion into the message box, to be finished and sent by hand", async () => {
+    const page = await openSignedIn();
+    await greeted(page);
+    const chip = new FakeElement("button");
+    chip.textContent = "Remind me at 6 to call home";
+    page.byId("chips").fire("click", { target: chip });
+    expect(page.byId("say").value).toBe("Remind me at 6 to call home");
+    expect(page.byId("send").hidden).toBe(false);
+    expect(page.asked.some((asked) => asked.path === "/say")).toBe(false);
+  });
+
+  it("still has the messages that waited after the page was closed, and sends each once and in order", async () => {
+    const page = openPage({
+      paired: true,
+      stored: {
+        "aichan.station.outbox": JSON.stringify([
+          { id: "1", text: "first" },
+          { id: "2", text: "second" },
+          { nonsense: true },
+        ]),
+      },
+    });
+    await settle();
+    await page.signIn();
+    expect(page.byId("outbox-list").all("me").map((one) => one.textContent)).toEqual([
+      "first",
+      "second",
+    ]);
+    await greeted(page);
+    await greeted(page);
+    const said = page.asked.filter((asked) => asked.path === "/say").map((asked) => asked.body["text"]);
+    expect(said).toEqual(["first", "second"]);
+    expect(page.byId("outbox").hidden).toBe(true);
+  });
+
+  it("takes a message once, however often the arrow is tapped, and keeps what it may not send", async () => {
+    const page = await openSignedIn();
+    await greeted(page);
+    page.byId("say").value = "hello";
+    page.byId("say-form").fire("submit");
+    page.byId("say-form").fire("submit");
+    await settle();
+    expect(page.asked.filter((asked) => asked.path === "/say")).toHaveLength(1);
+    expect(page.byId("say").value).toBe("");
+    page.answers["POST /say"] = () => ({ status: 429, data: { error: "Give her a minute." } });
+    page.byId("say").value = "again";
+    page.byId("say-form").fire("submit");
+    await settle();
+    expect(page.byId("say").value).toBe("again");
+    expect(page.byId("thread").all("trouble")[0]?.textContent).toContain("Give her a minute.");
   });
 });

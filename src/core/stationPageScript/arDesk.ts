@@ -1,5 +1,5 @@
-/** AR Desk Mode rear-camera, WebXR hit-test probe, and VRM preview controls. */
-export const STATION_SCRIPT_AR_DESK = String.raw`  // ----- AR Desk Mode (getUserMedia rear camera + WebXR hit-test probe + simulated desk fallback) -----
+/** Her on the desk through the camera, and the check of her 3D model. */
+export const STATION_SCRIPT_AR_DESK = String.raw`  // ----- her on the desk: over the picture of the camera, or on a drawn desk without one -----
   function syncArCanvasSize() {
     if (!arCanvas) return;
     var w = Math.max(320, window.innerWidth || 390);
@@ -75,31 +75,39 @@ export const STATION_SCRIPT_AR_DESK = String.raw`  // ----- AR Desk Mode (getUse
       ctx.stroke();
     }
 
-    if (!drawSample2dRig(ctx, ax, ay, baseSize, avatarState, tSec)) {
+    var picture = her.herPicture;
+    if (picture && picture.complete && picture.naturalWidth > 0) {
+      var tall = baseSize * 1.5;
+      var broad = tall * picture.naturalWidth / picture.naturalHeight;
+      ctx.drawImage(picture, ax - broad / 2, shadowY - tall, broad, tall);
+    } else if (!drawSample2dRig(ctx, ax, ay, baseSize, avatarState, tSec)) {
       drawAstraSprite(ctx, ax, ay, baseSize, avatarState, tSec);
     }
   }
 
   function enterArMode() {
-    if (!arOverlay || arState.active) return;
+    if (arState.active) return;
     arState.active = true;
     arState.reticleAt = Date.now();
     arOverlay.hidden = false;
     arOverlay.dataset.active = "yes";
     arOverlay.dataset.camera = "starting";
     if (arToggle) arToggle.dataset.active = "yes";
-    if (arMoodPill) arMoodPill.textContent = avatarState.expression;
-    if (arModePill) arModePill.textContent = "Starting camera…";
-    if (arHint) arHint.textContent = "Tap desk to place Astra, drag to move, pinch or use -/+ to scale.";
-    startAvatarLoop();
+    arModePill.textContent = "Starting the camera";
+    arHint.textContent = "Tap where she should stand. Drag to move her.";
+    openSheet(arOverlay, arExit);
+    syncHer();
     renderAvatarOnce();
 
-    function startCameraPassthrough(xrNote) {
+    function withoutCamera() {
+      arState.cameraMode = "fallback";
+      arOverlay.dataset.camera = "fallback";
+      arModePill.textContent = "Without the camera";
+      renderAvatarOnce();
+    }
+    function startCamera() {
       if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
-        arState.cameraMode = "fallback";
-        arOverlay.dataset.camera = "fallback";
-        if (arModePill) arModePill.textContent = xrNote || "Desk fallback (no camera)";
-        renderAvatarOnce();
+        withoutCamera();
         return;
       }
       navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false })
@@ -115,15 +123,11 @@ export const STATION_SCRIPT_AR_DESK = String.raw`  // ----- AR Desk Mode (getUse
             arVideo.srcObject = stream;
             if (typeof arVideo.play === "function") arVideo.play().catch(function () {});
           }
-          if (arModePill) arModePill.textContent = xrNote || "Camera passthrough";
+          arModePill.textContent = "";
           renderAvatarOnce();
         })
         .catch(function () {
-          if (!arState.active) return;
-          arState.cameraMode = "fallback";
-          arOverlay.dataset.camera = "fallback";
-          if (arModePill) arModePill.textContent = "Desk fallback (camera off)";
-          renderAvatarOnce();
+          if (arState.active) withoutCamera();
         });
     }
 
@@ -138,16 +142,16 @@ export const STATION_SCRIPT_AR_DESK = String.raw`  // ----- AR Desk Mode (getUse
                 arState.xrSession = xrSession;
                 arState.cameraMode = "webxr";
                 arOverlay.dataset.camera = "webxr";
-                if (arModePill) arModePill.textContent = "WebXR Hit-Test AR";
+                arModePill.textContent = "";
                 xrSession.addEventListener("end", function () { arState.xrSession = null; });
               })
-              .catch(function () { startCameraPassthrough("Camera passthrough"); });
+              .catch(startCamera);
           }
-          startCameraPassthrough("Camera passthrough");
+          startCamera();
         })
-        .catch(function () { startCameraPassthrough("Camera passthrough"); });
+        .catch(startCamera);
     } else {
-      startCameraPassthrough("Camera passthrough");
+      startCamera();
     }
   }
 
@@ -166,13 +170,14 @@ export const STATION_SCRIPT_AR_DESK = String.raw`  // ----- AR Desk Mode (getUse
       try { arState.xrSession.end().catch(function () {}); } catch (e) { /* ignore */ }
       arState.xrSession = null;
     }
-    if (arOverlay) {
-      arOverlay.hidden = true;
-      arOverlay.dataset.active = "no";
-      arOverlay.dataset.camera = "idle";
-    }
-    if (arToggle) arToggle.dataset.active = "";
+    arOverlay.hidden = true;
+    arOverlay.dataset.active = "no";
+    arOverlay.dataset.camera = "idle";
+    arToggle.dataset.active = "";
+    closeSheet(arOverlay);
+    syncHer();
   }
+  whenClosed["ar-overlay"] = exitArMode;
 
   function toggleVrmPreview() {
     if (!avatarState.vrmAvailable) return;
@@ -180,28 +185,25 @@ export const STATION_SCRIPT_AR_DESK = String.raw`  // ----- AR Desk Mode (getUse
     if (pocketStage) pocketStage.dataset.mode = avatarState.vrmMode ? "vrm" : "2d";
     if (vrmPreview) vrmPreview.hidden = !avatarState.vrmMode;
     if (vrmToggle) vrmToggle.dataset.active = avatarState.vrmMode ? "yes" : "";
-    if (!avatarState.vrmMode) {
-      renderAvatarOnce();
-      return;
-    }
+    if (!avatarState.vrmMode) return;
     if (avatarState.vrmLoadedInfo) {
       if (vrmStatus) vrmStatus.textContent = avatarState.vrmLoadedInfo;
       return;
     }
     if (!token || !session) return;
-    if (vrmStatus) vrmStatus.textContent = "Fetching local VRM…";
+    if (vrmStatus) vrmStatus.textContent = "Asking your PC";
     fetch("/api/avatar/vrm", {
       headers: { Authorization: "Bearer " + token, "X-Session": session },
       cache: "no-store"
     })
       .then(function (resp) {
         if (!resp.ok) throw new Error("HTTP " + resp.status);
-        var modelName = resp.headers.get("x-avatar-name") || "Local VRM";
+        var modelName = resp.headers.get("x-avatar-name") || "Her 3D model";
         return resp.arrayBuffer().then(function (buf) { return { name: modelName, bytes: buf.byteLength }; });
       })
       .then(function (info) {
         var kb = Math.max(1, Math.round(info.bytes / 1024));
-        avatarState.vrmLoadedInfo = info.name + " (" + kb + " KB GLB) · " + avatarState.expression;
+        avatarState.vrmLoadedInfo = info.name + " (" + kb + " KB) arrived whole.";
         if (vrmStatus) vrmStatus.textContent = avatarState.vrmLoadedInfo;
       })
       .catch(function () {
@@ -215,14 +217,6 @@ export const STATION_SCRIPT_AR_DESK = String.raw`  // ----- AR Desk Mode (getUse
   if (arToggle) arToggle.addEventListener("click", enterArMode);
   if (arExit) arExit.addEventListener("click", exitArMode);
   if (vrmToggle) vrmToggle.addEventListener("click", toggleVrmPreview);
-  if (stageCollapse) {
-    stageCollapse.addEventListener("click", function () {
-      if (!pocketStage) return;
-      var collapsed = pocketStage.classList.toggle("collapsed");
-      stageCollapse.textContent = collapsed ? "Show" : "Hide";
-      stageCollapse.setAttribute("aria-expanded", collapsed ? "false" : "true");
-    });
-  }
   if (arScaleDown) {
     arScaleDown.addEventListener("click", function () {
       arState.scale = Math.max(0.45, Number((arState.scale - 0.15).toFixed(2)));
