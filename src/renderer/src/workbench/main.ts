@@ -27,7 +27,7 @@ import {
 import { loadingState, onPress, problemState } from "./dom.ts";
 import { renderWorkbenchFleetDagPanel } from "./fleetDagPanel.ts";
 import { renderWorkbenchHomeClusterPanel, type HomeClusterUiState } from "./homeClusterPanel.ts";
-import { renderWorkbenchPolicyPanel } from "./policyComposer.ts";
+import { renderWorkbenchPolicyPanel, updateAutomationLists } from "./policyComposer.ts";
 import {
   renderWorkbenchProjectTimelineGraphPanel,
   type ProjectTimelineGraphUiState,
@@ -403,11 +403,18 @@ function drawMemory(): void {
 }
 
 async function readAutomations(): Promise<void> {
-  [lastReminders, lastOrders] = await Promise.all([
+  const [reminders, orders] = await Promise.all([
     bridge.everyday.listReminders().catch((): ReminderList => ({ ok: false, reminders: [] })),
     bridge.everyday.listOrders().catch((): OrderList => ({ ok: false, orders: [] })),
   ]);
+  // A list that can't be read this time stays as it was read before.
+  if (reminders.ok || !lastReminders?.ok) lastReminders = reminders;
+  if (orders.ok || !lastOrders?.ok) lastOrders = orders;
+  sayAway("lists", !reminders.ok || !orders.ok);
 }
+
+const drawAutomationLists = (): void =>
+  updateAutomationLists(panelMap.policy, lastReminders, lastOrders);
 
 function drawAutomations(): void {
   if (!lastMc || !lastPolicy) return;
@@ -421,7 +428,7 @@ function drawAutomations(): void {
       refresh,
       reload: async () => {
         await readAutomations();
-        drawAutomations();
+        drawAutomationLists();
       },
       onVerifyPolicies: async () => {
         const graph = await bridge.missionControl.verifyPolicies();
@@ -460,12 +467,16 @@ function mustBeRead(part: Part): void {
 }
 
 const AWAY_RETRY_MS = 10_000;
-let awayRetry: ReturnType<typeof setTimeout> | undefined;
+let awayRetry: number | undefined;
+/** What was not answered when it was last asked for: her tasks and notes, or his two lists. */
+const unanswered = new Set<"work" | "lists">();
 /** Says that what he sees is from before, for as long as it is, and looks again by itself. */
-function sayAway(away: boolean): void {
-  awayEl.hidden = !away;
-  clearTimeout(awayRetry);
-  awayRetry = away ? setTimeout(workMayHaveChanged, AWAY_RETRY_MS) : undefined;
+function sayAway(what: "work" | "lists", away: boolean): void {
+  if (away) unanswered.add(what);
+  else unanswered.delete(what);
+  awayEl.hidden = unanswered.size === 0;
+  window.clearTimeout(awayRetry);
+  awayRetry = awayEl.hidden ? undefined : window.setTimeout(workMayHaveChanged, AWAY_RETRY_MS);
 }
 
 /** Her tasks, questions and notes, which more than one page and the count show. */
@@ -478,7 +489,7 @@ async function readWork(): Promise<void> {
   if (mcRes.status === "rejected") throw mcRes.reason;
   const next = mcRes.value as Work;
   lastMc = withWhatWasRead(next, lastMc);
-  sayAway((next.unread?.length ?? 0) > 0);
+  sayAway("work", (next.unread?.length ?? 0) > 0);
   drawQuestions();
 }
 
@@ -818,24 +829,27 @@ refreshBtn.addEventListener("click", () => void refresh());
 onPress(requireEl<HTMLButtonElement>("wb-away-again"), refresh);
 newTaskBtn.addEventListener("click", () => openNewTask(panelMap.missions));
 
-// A task moved on or a question came: read a few times a second at most, however fast it goes.
+// A task moved on, a question came, a reminder was said: read a few times a second at most,
+// however fast it goes.
 const WORK_READ_EVERY_MS = 400;
-let workRead: ReturnType<typeof setTimeout> | undefined;
+let workRead: number | undefined;
 function workMayHaveChanged(): void {
   if (workRead !== undefined || document.hidden) return;
-  workRead = setTimeout(() => {
+  workRead = window.setTimeout(() => {
     workRead = undefined;
-    readWork()
+    const lists = activeTab === "policy" || unanswered.has("lists");
+    Promise.all([readWork(), ...(lists ? [readAutomations()] : [])])
       .then(() => {
-        if (LAB.has(activeTab) || activeTab === "policy") return;
+        if (LAB.has(activeTab)) return;
         // The first read of this page did not get through: now it may.
         if (!loaded.has(activeTab)) return load(activeTab);
+        if (activeTab === "policy") drawAutomationLists();
         if (activeTab === "missions") drawTasks();
         if (activeTab === "memory") drawMemory();
         if (activeTab === "xray") return activity?.renew();
       })
-      // The next change, or his next look, reads it again.
-      .catch(() => undefined);
+      // The next change, or his next look, reads it again; so does the clock while she is away.
+      .catch(() => sayAway("work", unanswered.has("work")));
   }, WORK_READ_EVERY_MS);
 }
 bridge.onWorkChanged(workMayHaveChanged);

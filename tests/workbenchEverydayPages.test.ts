@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MemoryInspectorItem } from "../src/shared/missionControl.ts";
 import type {
   ActivityEntry,
@@ -21,7 +21,10 @@ let page: TestPage;
 beforeEach(() => {
   page = openTestPage();
 });
-afterEach(() => page.close());
+afterEach(async () => {
+  vi.useRealTimers();
+  await page.close();
+});
 
 const active = (): HTMLElementLike | null => page.win.document.activeElement as unknown as HTMLElementLike | null;
 const typed = (node: HTMLElementLike, value: string): void => {
@@ -358,6 +361,52 @@ describe("the Automations page", () => {
     expect(row("r2").textContent).toContain(at(18, 10));
   });
 
+  it("calls tomorrow today once it is, though nothing about the reminder or the watch changed", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(2126, 10, 30, 22, 0) });
+    const { lists } = await open();
+    const tomorrow = new Date(2126, 11, 1, 9, 0).toISOString();
+    const one: ReminderList = {
+      ok: true,
+      reminders: [{ id: "r1", text: "Call the fitter", dueAt: tomorrow, daily: false }],
+    };
+    const [watch] = orders.orders;
+    if (!watch) throw new Error("no watch");
+    const ends: OrderList = { ok: true, orders: [{ ...watch, endsAt: tomorrow }] };
+    lists.update(one, ends);
+    const before = row("r1");
+    expect(before.textContent).toContain("Tomorrow, ");
+    expect(row("o1").textContent).toContain("Ends tomorrow, ");
+    lists.update(one, ends);
+    expect(row("r1"), "the same words, the same row").toBe(before);
+    vi.setSystemTime(new Date(2126, 11, 1, 7, 0));
+    lists.update(one, ends);
+    expect(row("r1").textContent).toContain("Today, ");
+    expect(row("o1").textContent).toContain("Ends today, ");
+  });
+
+  it("works out times only for rows it draws, also with 2,000 reminders", async () => {
+    const { lists } = await open();
+    const many = Array.from({ length: 2_000 }, (_, at) => ({
+      id: `m${at}`,
+      text: `Water plant ${at}`,
+      dueAt: new Date(Date.now() + 3_600_000 + at * 60_000).toISOString(),
+      daily: false,
+    }));
+    const clock = vi.spyOn(Date.prototype, "toLocaleTimeString");
+    try {
+      lists.update({ ok: true, reminders: many }, { ok: true, orders: [] });
+      expect(page.root.querySelectorAll(".row")).toHaveLength(60);
+      expect(clock.mock.calls.length).toBe(60);
+      clock.mockClear();
+      lists.update({ ok: true, reminders: many.slice(1) }, { ok: true, orders: [] });
+      expect(clock.mock.calls.length, "one was said, and one more comes into view").toBe(1);
+      lists.update({ ok: true, reminders: many.slice(1) }, { ok: true, orders: [] });
+      expect(clock.mock.calls.length, "nothing changed").toBe(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("keeps the question about a reminder while the list changes around it", async () => {
     const { lists, calls } = await open();
     lists.update(reminders, orders);
@@ -395,6 +444,10 @@ describe("the Automations page", () => {
     expect(page.root.textContent).toContain("Remind me at six to call my mother");
     expect(page.root.textContent).toContain("can't be read right now");
     expect(page.root.textContent).not.toContain("She watches nothing");
+    // Neither of them happens while her background service is away: nothing is promised.
+    lists.update({ ok: false, reminders: [] }, { ok: false, orders: [] });
+    expect(page.root.textContent).toContain("she may not say them until this works again");
+    expect(page.root.textContent).toContain("she may not look until this works again");
   });
 
   it("says so when a press did not get through", async () => {
