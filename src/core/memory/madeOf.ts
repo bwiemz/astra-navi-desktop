@@ -40,6 +40,28 @@ export function madeOfMessages(
   keepMarks(note, made);
 }
 
+/** A digest of all that this message is behind in her notes: another one once some of it changed. */
+export function markOfMade(notes: readonly Memory[], message: string): string {
+  const made = notes.flatMap(({ id, madeOf = [] }) =>
+    madeOf.filter(({ at }) => at === message).map(({ parts }) => [id, ...parts].join()),
+  );
+  return markOf(made.sort().join("\n"));
+}
+
+/** Whether a text of a note may be of one of these messages as well as of one of those. */
+export function madeOfBoth(
+  notes: readonly Memory[],
+  these: ReadonlySet<string>,
+  those: ReadonlySet<string>,
+): boolean {
+  return notes.some(({ madeOf = [] }) => {
+    const partsOf = (messages: ReadonlySet<string>): string[] =>
+      madeOf.filter(({ at }) => messages.has(at)).flatMap(({ parts }) => parts);
+    const ofThese = partsOf(these);
+    return partsOf(those).some((part) => ofThese.includes(part));
+  });
+}
+
 /** Changes the words of a note: what comes in place of a text is made of what that one was. */
 export function editedFrom(note: Memory, edit: () => void): void {
   const before = marksOf(note);

@@ -32,7 +32,7 @@ export const REPORTED_PLACES = {
     name: "the moments she kept",
     tables: ["episodes", "episode_contexts", "episode_words", "episode_feedback"],
   },
-  journal: { name: "what she still has to write up", fromTalk: true, files: ["journal"] },
+  journal: { name: "the talk her notes are written from", fromTalk: true, files: ["journal"] },
   companionState: {
     name: "her sense of how things stand between you",
     fromTalk: true,

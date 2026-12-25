@@ -7,37 +7,57 @@ export interface TurnWritten {
   readonly did: readonly { readonly tool: string; readonly detail: string }[];
 }
 
-/** Words a write-up says of its own accord, and "me" and "my", which every message has. */
-const OF_THE_WRITE_UP = contentWords(
-  "I my captain owner project prefers likes wants needs uses called named works lives asked said " +
-    "talked recommended decided plans try run step",
-);
+export interface WrittenFrom<T> {
+  /** Every turn a text of the write-up may have been made from. */
+  behind(text: string): readonly T[];
+  /** The turn that shares the most words with it; the first of those that share as many. */
+  closest(text: string): T | undefined;
+}
+
+/** How a write-up names him, and "me" and "my", which every message has. */
+const NAMES_HIM = contentWords("I my captain owner");
+/** `contentWords` leaves it out, and it can be all that a message says. */
+const SAYS_NOT = /\b(?:no|not|nor|cannot)\b|n['\u2019]t\b/i;
+/** A message of fewer words ("He is as well") says what it says with those of others. */
+const FEW_WORDS = 3;
 
 /**
- * Of a stretch of talk written up at once, the turns a text of the write-up was made from: those
- * that alone say one of its words. Where none does, more than one say it, and what the first of
- * them said stands without the later ones. A text that shares no word with any (or next to none)
- * may be of all of them.
+ * Of a stretch of talk written up at once, the turns a text of the write-up may be from. Whether
+ * it can stand without a message is read off its words, and she writes in words of her own: only
+ * a text that other messages say every word of, and this one says none of, is surely not from it.
  */
-export function turnsBehind<T extends TurnWritten>(
+export function writtenFrom<T extends TurnWritten>(
   turns: readonly T[],
   addressTerms: readonly string[] = [],
-): (text: string) => readonly T[] {
+): WrittenFrom<T> {
   const wordsOf = (text: string): Set<string> => {
-    const words = contentWords(text, addressTerms);
-    return new Set([...words].filter((word) => !OF_THE_WRITE_UP.has(word)));
+    const words = new Set([...contentWords(text, addressTerms)].filter((w) => !NAMES_HIM.has(w)));
+    if (SAYS_NOT.test(text)) words.add("not");
+    return words;
   };
-  const said = turns.map(({ said: his, reply, did }) =>
-    wordsOf([his, reply ?? "", ...did.flatMap(({ tool, detail }) => [tool, detail])].join("\n")),
+  const his = turns.map(({ said, did }) =>
+    wordsOf([said, ...did.flatMap(({ tool, detail }) => [tool, detail])].join("\n")),
   );
-  return (text) => {
-    const words = [...wordsOf(text)];
-    const sayers = words.map((word) => turns.filter((_, i) => said[i]?.has(word)));
-    const alone = new Set(sayers.flatMap((who) => (who.length === 1 ? who : [])));
-    if (alone.size > 0) return turns.filter((turn) => alone.has(turn));
-    const shared = turns.map((turn) => sayers.filter((who) => who.includes(turn)).length);
-    const most = Math.max(0, ...shared);
-    const tied = turns.filter((_, i) => shared[i] === most);
-    return most * 2 > words.length ? tied.slice(0, 1) : tied;
+  const hers = turns.map(({ reply }) => wordsOf(reply ?? ""));
+  const saysIt = (word: string): readonly T[] => {
+    const said = turns.filter((_, i) => his[i]?.has(word));
+    if (said.length > 0) return said;
+    // Hers alone: what he said to it next can be what makes it so.
+    return turns.filter((_, i) => hers[i]?.has(word) || hers[i - 1]?.has(word));
+  };
+  return {
+    behind(text) {
+      const sayers = [...wordsOf(text)].map(saysIt);
+      if (sayers.length === 0 || sayers.some((who) => who.length === 0)) return turns;
+      const any = new Set(sayers.flat());
+      return turns.filter((turn, i) => any.has(turn) || (his[i]?.size ?? 0) < FEW_WORDS);
+    },
+    closest(text) {
+      const words = [...wordsOf(text)];
+      const shared = turns.map(
+        (_, i) => words.filter((word) => his[i]?.has(word) || hers[i]?.has(word)).length,
+      );
+      return turns[shared.indexOf(Math.max(...shared))];
+    },
   };
 }
