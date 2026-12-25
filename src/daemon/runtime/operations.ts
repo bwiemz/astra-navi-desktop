@@ -583,6 +583,7 @@ export function startDaemonShipServices(self: DaemonRuntimeHost, workspace: stri
       sequenceGuard: self.sequenceGuard,
       ambientContinuity: self.ambientContinuity,
       cloudCascade: self.cloudCascade,
+      brainWarmUp: self.brainWarmUp,
       evolutionSdft: self.evolutionSdft,
       syncConnectors: self.syncConnectors,
       v5Handlers: self.v5Handlers,

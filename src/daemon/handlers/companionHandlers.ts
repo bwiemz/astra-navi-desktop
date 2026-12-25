@@ -38,6 +38,7 @@ import type { MissionControl } from "../../core/missions.ts";
 import type { EffectiveInferenceLocality } from "../../core/openaiBackend.ts";
 import type { OpenLoopTracker } from "../../core/openLoops.ts";
 import { deckLogFile } from "../../core/paths.ts";
+import { plainBriefing } from "../../core/plainBriefing.ts";
 import type { PracticeRuns } from "../../core/practiceRun.ts";
 import type { ProactiveEmission, ProactiveTuningEngine } from "../../core/proactiveTuning.ts";
 import type { Reach } from "../../core/reach.ts";
@@ -549,6 +550,7 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       kind: "routine",
       requested: false,
       text: describeRoutine(routine, deps.config.value.character.userAddress),
+      plain: `On ${routine.days} different days, around ${routine.usualTime}, you asked me to: "${routine.title.replace(/\s+/gu, " ")}". Shall I save it as a skill you can start with one click, or remind you at that time?`,
     });
   }
 
@@ -618,6 +620,16 @@ export function createCompanionHandlers(deps: CompanionHandlerDeps): CompanionCo
       requested: false,
       outsideText: lastEntries.length > 0 || agendaToday !== "",
       text: parts.join("\n\n"),
+      plain: plainBriefing({
+        now,
+        address: deps.config.value.character.userAddress,
+        status,
+        alerts: findAlerts(status),
+        updates,
+        reminders: dueToday,
+        agenda: onToday,
+        log: lastEntries,
+      }),
     });
     if (raised) await deps.config.update({ lastBriefingDay: today });
   }

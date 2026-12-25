@@ -361,6 +361,8 @@ describe("VPI-Bench visual taint latch from her screen watch", () => {
     await fakeDesktop(adapter, smallDialog("win-dialog", "kdialog", "Update"));
     fakeDialogPictures(adapter);
 
+    // From his first message on, what the watch saw is told through her model, not around it.
+    h.daemon.getBrainWarmUp().noteTurn();
     await reach.setWatching(true);
     // The watch reads the dialog once it has settled, and she is told what it saw.
     await vi.waitFor(() => expect(prompts.length).toBeGreaterThan(0), {

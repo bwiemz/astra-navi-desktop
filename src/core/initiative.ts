@@ -103,6 +103,8 @@ export interface ShipEvent {
   text: string;
   /** The user asked for this (a reminder, a job they started), so it is told even in do-not-disturb. */
   requested: boolean;
+  /** Told even though nobody waits for it now, so it is not worth waking her model for. */
+  plainWhileAsleep?: boolean;
   /** The text includes something written by a program or a web page, not by the user or this app. */
   outsideText?: boolean;
   /**
@@ -174,6 +176,11 @@ export interface InitiativeDeps {
    * out, everything goes through `deliver` as if there were no game.
    */
   showPlainly?(text: string, options: { outsideText: boolean; kind: ShipEvent["kind"] }): void;
+  /**
+   * Asked before something nobody waits for is told: tells it in its plain words when that would
+   * be all she wakes her model for. False: it is told through `deliver`. `targets` as there.
+   */
+  tellAsleep?(plain: string, targets: readonly string[]): boolean;
   /** When each kind of problem was last raised, from an earlier run, so a restart does not repeat it. */
   raisedBefore?: Readonly<Record<string, number>>;
   /** Optional custom user form of address so internal event wording avoids "Captain" when customized. */
@@ -1907,13 +1914,23 @@ export class Initiative {
           batch.length === 1
             ? (batch[0]?.text ?? "")
             : batch.map((event) => `- ${event.text}`).join("\n");
+        const plain = batch.map((event) => event.plain ?? event.text).join("\n");
+        const targets = batch.flatMap((event) => (event.target ? [event.target] : []));
+        const unasked = batch.every(
+          (event) => (!event.requested || event.plainWhileAsleep) && event.plain !== undefined,
+        );
+        if (unasked && this.deps.tellAsleep?.(plain, targets)) {
+          this.lastDeliveredAt = performance.now();
+          this.told(batch);
+          this.logProactiveDeliveries(batch, "plain");
+          continue;
+        }
         const hasNormal = batch.some((event) => event.kind !== "tactical");
         if (hasNormal) this.lastDeliveredAt = performance.now();
         try {
-          const targets = batch.flatMap((event) => (event.target ? [event.target] : []));
           this.deps.deliver(text, {
             outsideText: batch.some((event) => event.outsideText),
-            plain: batch.map((event) => event.plain ?? event.text).join("\n"),
+            plain,
             ...seenOnScreenOf(batch),
             ...(targets.length > 0 ? { targets } : {}),
             ...detailOf(batch),

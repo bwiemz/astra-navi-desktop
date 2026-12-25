@@ -383,6 +383,7 @@ export async function initializeCompanionAndReach(
       deps.getInitiative()?.raise({
         kind: "briefing",
         requested: true,
+        plainWhileAsleep: true,
         outsideText: true,
         text: briefing.summary,
         plain: briefing.summary,

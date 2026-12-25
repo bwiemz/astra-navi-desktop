@@ -5,6 +5,7 @@ import { getDefaultWorkspaceWorkflowRuntime } from "../../core/agentQueueCore.ts
 import { AgendaWatch } from "../../core/agendaWatch.ts";
 import type { AntiCheatBoundaryGuard } from "../../core/antiCheatGuard.ts";
 import type { Brain } from "../../core/brain.ts";
+import { tellWrittenWords } from "../../core/brain/plainTelling.ts";
 import type { CalmProactivityFabricHandle } from "../../core/calmProactivityFabric.ts";
 import { gpuUtilization } from "../../core/cardWatch.ts";
 import type { CharacterStateMachine } from "../../core/characterState.ts";
@@ -57,6 +58,7 @@ import { TacticalOfficerController } from "../../core/tacticalOfficer.ts";
 import type { LlamaVisionSidecar } from "../../core/visionSidecar.ts";
 import type { BrainEvent } from "../../shared/ipc.ts";
 import type { AmbientContinuityController } from "../handlers/ambientContinuityHandlers.ts";
+import type { BrainWarmUp } from "../handlers/brainWarmUp.ts";
 import type { CloudCascadeController } from "../handlers/cloudCascadeHandlers.ts";
 import {
   mirrorPendingMissionRecoveryToInbox,
@@ -80,6 +82,7 @@ export interface ShipServicesDeps {
   sequenceGuard: ToolSequenceGuard;
   ambientContinuity: AmbientContinuityController;
   cloudCascade: CloudCascadeController;
+  brainWarmUp: Pick<BrainWarmUp, "hasBeenUsed">;
   evolutionSdft: EvolutionSdftController;
   syncConnectors: SyncConnectorsController;
   v5Handlers: V5RuntimeHandlers;
@@ -151,12 +154,14 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
 
   const episodicGraphForInit = deps.getEpisodicGraph();
   const osEventBusForInit = deps.getOsEventBus();
+  /** A report about her brain or voice is never told through it (self-repair): shown. */
+  const isShownOnly = (targets: readonly string[]): boolean =>
+    targets.some((t) => t === "brain" || t.startsWith("voice:"));
   const initiative = new Initiative({
     deliver: (text, opts) => {
       void (async () => {
         const engine = deps.getEngine();
-        // A report about her brain or voice is never told through it (self-repair): shown.
-        if (opts.targets?.some((t) => t === "brain" || t.startsWith("voice:"))) {
+        if (isShownOnly(opts.targets ?? [])) {
           deps.showNotice(opts.plain);
         } else if (engine && (await engine.isDownloaded())) {
           deps.getBrain()?.announce(text, {
@@ -186,6 +191,19 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
         ? options.initiativeOverrides.brainAwake()
         : (deps.getEngine()?.isLoaded() ?? false),
     showPlainly: (text) => deps.showNotice(text),
+    tellAsleep: (plain, targets) => {
+      if (isShownOnly(targets)) return false;
+      const engine = deps.getEngine();
+      // Starting the app loads no model: until he has turned to her, she tells such things in
+      // the app's own words. A brain in memory, or away from this PC, costs nothing to ask.
+      if (deps.brainWarmUp.hasBeenUsed() || !engine || engine.isLoaded()) return false;
+      if (engine.effectiveLocality().leavesMachine) return false;
+      // With no brain on the disk `deliver` has a way of its own to show it.
+      if (engine.answersWithOwnModel() && !engine.hasLocalModelSync()) return false;
+      if (deps.getBrain()?.isTurnActive() !== false) return false;
+      tellWrittenWords(deps.emitBrainEvent, plain);
+      return true;
+    },
     raisedBefore: config.value.alertsRaised,
     userAddress: () => config.value.character.userAddress,
     ...(episodicGraphForInit ? { episodic: episodicGraphForInit } : {}),
@@ -232,6 +250,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
     initiative.raise({
       kind: "reminder",
       requested: true,
+      plainWhileAsleep: late !== "",
       text: `A reminder is due${late}: "${reminder.text}"`,
       plain: `Reminder${late}: ${reminder.text}`,
     });
@@ -574,6 +593,7 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
               requested: false,
               key: alert.key,
               text: `Noticed a problem: ${alert.text}`,
+              plain: alert.text,
             });
           }
         })
