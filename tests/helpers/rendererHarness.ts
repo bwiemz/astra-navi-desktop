@@ -145,6 +145,9 @@ const PAGE_OVER_NODE = new Set(["Event", "CustomEvent", "navigator"]);
  */
 const EMPTY_MARK = "data-harness-empty";
 
+/** What happy-dom (21) asks the document for, to the letter, to find its style sheets. */
+const SHEETS_QUERY = 'style,link[rel="stylesheet"]';
+
 /** Where the harness notes, on an element, the event types the renderer listens for. */
 const LISTENED = Symbol("astra-navi.test.listened");
 
@@ -587,6 +590,20 @@ async function loadPage(
       document.head.append(style);
     }
   }
+
+  // happy-dom looks for the style sheets of the page again for every style it works out, and goes
+  // through every element for that. The pages keep theirs in the head, so only that is searched:
+  // for a test that looks at every page of Settings this was more than half of its work.
+  const allElements = document.querySelectorAll.bind(document);
+  if (allElements(SHEETS_QUERY).length !== document.head.querySelectorAll(SHEETS_QUERY).length) {
+    throw new Error(
+      "A style sheet of this page is not in its head; what is shown would be misread.",
+    );
+  }
+  document.querySelectorAll = ((selector: string) =>
+    selector === SHEETS_QUERY
+      ? document.head.querySelectorAll(selector)
+      : allElements(selector)) as typeof document.querySelectorAll;
 
   // What the renderer listens to and looks up, for tests that check the page's wiring.
   // happy-dom's elements share one `addEventListener`, on the class they all extend.

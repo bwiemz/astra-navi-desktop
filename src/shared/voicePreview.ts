@@ -34,7 +34,7 @@ export function planHonestVoicePreview(
   }
   return {
     statusText:
-      "Only a sample: this voice needs \"More voices\" from the small helpers. Her voice stays as it was.",
+      'Only a sample: this voice needs "More voices" from the small helpers. Her voice stays as it was.',
     patch: null,
     requiresFullVoice: true,
   };

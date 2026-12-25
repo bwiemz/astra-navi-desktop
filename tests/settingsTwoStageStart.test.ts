@@ -1,3 +1,4 @@
+import type { HTMLInputElement } from "happy-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BRAIN_MODELS } from "../src/core/models.ts";
 import type * as twoStage from "../src/core/twoStageOnboarding.ts";
@@ -70,6 +71,31 @@ const ready = (stage: 1 | 2, id: string): ActiveOnboardingModel => ({
   sha256: null,
   activatedAt: "2026-01-01T00:00:00.000Z",
 });
+
+/** The small brain is here and the better one is being fetched. */
+function onItsWay(id: string): TwoStageOnboardingSnapshot {
+  if (!seen.idle) throw new Error("no downloader");
+  const part = (stage: 1 | 2, brain: string, phase: "ready" | "downloading") => ({
+    stage,
+    artifact: { id: brain, label: brain, url: "", sha256: "", sizeBytes: 100, fileName: "" },
+    destPath: `/models/${brain}.gguf`,
+    phase,
+    receivedBytes: phase === "ready" ? 100 : 20,
+    totalBytes: 100,
+    resumedFromBytes: 0,
+    bytesPerSec: 0,
+    etaSeconds: null,
+    xetCas: null,
+    verifiedSha256: null,
+    error: null,
+  });
+  return {
+    ...seen.idle,
+    state: "stage1-ready-stage2-downloading",
+    stage1: part(1, "small", "ready"),
+    stage2: part(2, id, "downloading"),
+  };
+}
 
 describe("Set-up: a small brain first, the better one after it", () => {
   it("asks for the catalogue's small brain first, and for nothing before the button", async () => {
@@ -225,6 +251,84 @@ describe("Set-up: a small brain first, the better one after it", () => {
     expect(seen.cancelled).toBe(1);
     expect(chosen).toEqual(["large"]);
     expect(settings.config.value).toMatchObject({ brain: "large", brainOnItsWay: null });
+  }, 60_000);
+
+  it("becomes his choice again when he asks for its brain after choosing another one", async () => {
+    const chosen: string[] = [];
+    const settings = await openSettingsPage({
+      hardwareProfile: GAMING_PC,
+      seed: ({ config }) =>
+        config.update({ brain: "small", brainOnItsWay: { tier: "large", meanwhile: "small" } }),
+      deps: ({ config }) => ({
+        chooseBrain: (id) => {
+          chosen.push(id);
+          void config.update({ brain: id });
+        },
+      }),
+    });
+    page = settings;
+    expect(settings.controller.settingsView().brainOnItsWay).toBe("large");
+    settings.choose("brain", "standard");
+    await settings.settle();
+    expect(settings.controller.settingsView().brainOnItsWay).toBeNull();
+    chosen.length = 0;
+
+    const large = settings.query<HTMLInputElement>('#brain-choices input[value="large"]');
+    settings.click(large);
+    await settings.settle();
+    expect(settings.text("brain-get")).toBe("Go on");
+    settings.buttonById("brain-get").focus();
+    settings.click("brain-get");
+    await settings.settle();
+    // This download goes on; no second one begins, and she keeps her brain until it is here.
+    expect(seen.started).toHaveLength(1);
+    expect(seen.cancelled).toBe(0);
+    expect(chosen).toEqual([]);
+    expect(settings.config.value).toMatchObject({
+      brain: "standard",
+      brainOnItsWay: { tier: "large", meanwhile: "standard" },
+    });
+    settings.push("onboarding:two-stage-progress", onItsWay("large"));
+    await settings.settle();
+    expect(settings.text("brain-choice-note")).toBe(
+      "It is on its way. She changes over to it by herself as soon as it is here.",
+    );
+    expect(large.checked).toBe(true);
+    // The button has done its part and is gone: the keyboard is at the card it was about.
+    expect(settings.isShown("brain-get")).toBe(false);
+    expect(settings.document.activeElement).toBe(large);
+
+    const activate = seen.options?.onActivateModel;
+    await activate?.(ready(2, "large"), { isHotSwap: true, waitedForTurnId: null });
+    expect(chosen).toEqual(["large"]);
+    expect(settings.config.value).toMatchObject({ brain: "large", brainOnItsWay: null });
+  }, 60_000);
+
+  it("makes way for its own small brain when only that one is wanted after another choice", async () => {
+    const chosen: string[] = [];
+    const settings = await openSettingsPage({
+      hardwareProfile: GAMING_PC,
+      seed: ({ config }) =>
+        config.update({ brain: "auto", brainOnItsWay: { tier: "large", meanwhile: "auto" } }),
+      deps: ({ config }) => ({
+        chooseBrain: (id) => {
+          chosen.push(id);
+          void config.update({ brain: id });
+        },
+      }),
+    });
+    page = settings;
+    settings.choose("brain", "standard");
+    await settings.settle();
+    settings.click(settings.query('#brain-choices input[value="small"]'));
+    await settings.settle();
+    settings.click("brain-get");
+    await settings.settle();
+    // Going on with the two would fetch the large one too, and leave the small one unused.
+    expect(seen.started).toEqual([]);
+    expect(seen.cancelled).toBe(1);
+    expect(chosen).toEqual(["standard", "small"]);
+    expect(settings.config.value).toMatchObject({ brain: "small", brainOnItsWay: null });
   }, 60_000);
 
   it("can be given up for good once it is paused", async () => {

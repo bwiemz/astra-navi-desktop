@@ -50,15 +50,19 @@ export function digestOfBytes(bytes: Uint8Array, digest: PinnedDigest): string {
   return createHash("sha1").update(`blob ${bytes.byteLength}\0`).update(bytes).digest("hex");
 }
 
-/** Streams a file and returns its digest in the algorithm of `digest`. */
-export async function digestOfFile(path: string, digest: PinnedDigest): Promise<string> {
+/** Streams a file and returns its digest in the algorithm of `digest`. Rejects once `signal` aborts. */
+export async function digestOfFile(
+  path: string,
+  digest: PinnedDigest,
+  signal?: AbortSignal,
+): Promise<string> {
   const hash = createHash(digest.sha256 !== undefined ? "sha256" : "sha1");
   if (digest.sha256 === undefined) {
     const info = await stat(path);
     hash.update(`blob ${info.size}\0`);
   }
   return new Promise<string>((resolve, reject) => {
-    const stream = createReadStream(path);
+    const stream = createReadStream(path, { signal });
     stream.on("data", (chunk) => hash.update(chunk));
     stream.on("end", () => resolve(hash.digest("hex")));
     stream.on("error", reject);
@@ -76,8 +80,9 @@ export function bytesMatchPin(
 export async function fileMatchesPin(
   path: string,
   digest: PinnedDigest,
+  signal?: AbortSignal,
 ): Promise<{ ok: boolean; actual: string }> {
-  const actual = await digestOfFile(path, digest);
+  const actual = await digestOfFile(path, digest, signal);
   return { ok: isWellFormedPin(digest) && sameHex(expectedHex(digest), actual), actual };
 }
 

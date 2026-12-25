@@ -41,6 +41,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Phone page, PC asleep:** A PC that falls asleep or loses its connection without a word is noticed: after 10 seconds when something was sent to it, after about a minute otherwise. The message moves to those that wait and goes out by itself, once, when the PC is back. Messages that wait no longer push each other out of the list.
 - **Talking and photos on the phone page:** It says when what you said did not reach her, when no words could be made out, and when she has no room for more messages. "Speaking" shows from the first sound. What became of a photo stays on the screen for a moment instead of closing at once.
 
+### Fixed
+
+- **Downloading her brain:** Cancel and Pause hold when they are pressed right after Go on, so nothing is fetched behind his back. A download goes on while her model is let go, for example when the language is changed, and choosing another brain pauses it instead of showing a failure.
+
 ### Removed
 
 - **Watch app:** The Wear OS tile and the watch face complication. Neither could show anything on a real watch without androidx libraries that this app does not have. The tile in the watch's quick settings stays.

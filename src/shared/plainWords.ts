@@ -191,6 +191,14 @@ export const NO_NETWORK_WORDS: FailureWords = {
   button: TRY_AGAIN,
 };
 
+/** Something she was doing that was stopped from outside, not by a fault of its own. */
+export const STOPPED_WORDS: FailureWords = {
+  name: "It was stopped",
+  sentence: "It was stopped before it was finished.",
+  suggestion: "Try again when you want it to go on.",
+  button: TRY_AGAIN,
+};
+
 /** Refusals that `classifyError` puts in a wider class, but where trying again does not help. */
 export const REFUSAL_WORDS: Readonly<
   Record<GraphicsCardNeed | "offline" | "too-long", FailureWords>

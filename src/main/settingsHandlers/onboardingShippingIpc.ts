@@ -6,6 +6,7 @@ import {
   saveUnifiedBetaReport,
   type UnifiedBetaReportPreview,
 } from "../../core/betaReport.ts";
+import { brainToCome } from "../../core/config.ts";
 import { assessHardwareFit, type HardwareFitAssessment } from "../../core/hardwareFit.ts";
 import {
   buildExplicitLocalServerBindPatch,
@@ -147,11 +148,7 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): T
       },
     });
 
-  /** The better brain he is waiting for, unless he has chosen another one since. */
-  const askedFor = (): SettingsIpcDeps["config"]["value"]["brainOnItsWay"] => {
-    const { brain, brainOnItsWay } = deps.config.value;
-    return brainOnItsWay?.meanwhile === brain ? brainOnItsWay : null;
-  };
+  const askedFor = (): ReturnType<typeof brainToCome> => brainToCome(deps.config.value);
 
   const forget = async (): Promise<void> => {
     if (deps.config.value.brainOnItsWay) await deps.config.update({ brainOnItsWay: null });
@@ -538,12 +535,14 @@ export function registerOnboardingShippingIpc(ctx: OnboardingShippingIpcDeps): T
       const now = twoStageManager.getSnapshot();
       if (!UNFINISHED.has(now.state)) return false;
       const wanted = tier === "auto" ? (await twoPartsFor(tier)).stage2Artifact?.id : tier;
-      const itsOwn = [now.stage1, now.stage2].some(
-        (part) => part !== null && part.phase !== "ready" && part.artifact.id === wanted,
-      );
-      if (itsOwn) {
+      const isToCome = (part: typeof now.stage1): boolean =>
+        part !== null && part.phase !== "ready" && part.artifact.id === wanted;
+      const better = isToCome(now.stage2);
+      // The small one on its way to the better one is used as soon as it is here, but only while
+      // he still waits for the two. After another choice of his it is asked for alone.
+      if (better || (isToCome(now.stage1) && askedFor() !== null)) {
         // Asked for again, so she changes over to it whatever he chose in the meantime.
-        if (now.stage2?.artifact.id === wanted) {
+        if (better) {
           await deps.config.update({
             brainOnItsWay: { tier, meanwhile: deps.config.value.brain },
           });

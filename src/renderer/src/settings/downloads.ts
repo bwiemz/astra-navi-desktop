@@ -21,6 +21,8 @@ export interface BrainDownload {
   readonly line: string;
   /** A small brain is in use while this larger one comes. */
   readonly talksAlready: boolean;
+  /** The better brain that is fetched after this one, or null. */
+  readonly followedBy: string | null;
   /** The brains that arrived since the app was started. */
   readonly arrived: readonly string[];
 }
@@ -28,7 +30,8 @@ export interface BrainDownload {
 let single: ModelDownloadStatusView | null = null;
 let twoSteps: TwoStageOnboardingSnapshot | null = null;
 const listeners = new Set<(now: BrainDownload) => void>();
-let onArrival: () => void = () => undefined;
+/** Reads the settings again: which brain she uses, and which one she will change over to. */
+let readAgain: () => void = () => undefined;
 
 export function gigabytes(bytes: number): string {
   const gb = bytes / 1e9;
@@ -113,6 +116,7 @@ export function downloadNow(): BrainDownload {
       percent: total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0,
       line: lineOf(state, { received, total, eta: part?.etaSeconds ?? null, error: twoSteps.error }),
       talksAlready: !first,
+      followedBy: first ? (twoSteps.stage2?.artifact.id ?? null) : null,
       arrived,
     };
   }
@@ -125,6 +129,7 @@ export function downloadNow(): BrainDownload {
       percent: 100,
       line: lineOf("ready", { received: 0, total: 0, eta: null, error: null }),
       talksAlready: false,
+      followedBy: null,
       arrived,
     };
   }
@@ -148,6 +153,7 @@ export function downloadNow(): BrainDownload {
       error: single?.error ?? null,
     }),
     talksAlready: false,
+    followedBy: null,
     arrived,
   };
 }
@@ -195,7 +201,7 @@ function note(change: () => void): void {
   const known = arrivedBrains().length;
   change();
   draw();
-  if (arrivedBrains().length > known) onArrival();
+  if (arrivedBrains().length > known) readAgain();
 }
 
 export function showDownload(status: ModelDownloadStatusView): void {
@@ -236,12 +242,17 @@ export function pauseOrGoOn(): void {
 }
 
 function stopForGood(): void {
-  bridge.onboardingShipping?.twoStageCancel().then(showTwoSteps).catch(sayWhy);
+  bridge.onboardingShipping
+    ?.twoStageCancel()
+    .then((given) => {
+      showTwoSteps(given);
+      readAgain();
+    })
+    .catch(sayWhy);
 }
 
-/** `arrived` reads the settings again: she may have changed over to the brain that came. */
-export function wireDownloads(arrived: () => void): void {
-  onArrival = arrived;
+export function wireDownloads(reload: () => void): void {
+  readAgain = reload;
   element<HTMLButtonElement>("wiz-dl-toggle").addEventListener("click", pauseOrGoOn);
   element<HTMLButtonElement>("banner-dl-toggle").addEventListener("click", pauseOrGoOn);
   element<HTMLButtonElement>("wiz-dl-stop").addEventListener("click", stopForGood);
@@ -268,6 +279,7 @@ export async function fetchBrain(
   const steps = bridge.onboardingShipping;
   if (smallFirst && steps) {
     showTwoSteps(await steps.twoStageStart({ primaryTier: tier }));
+    readAgain();
     return {};
   }
   const view = await bridge.downloadBrain(tier);

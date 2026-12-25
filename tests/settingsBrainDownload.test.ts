@@ -91,16 +91,22 @@ function engineOn(disk: Disk, asked: string[] = []): LocalEngine {
 
 async function open(
   disk: Disk,
-  options: SettingsPageOptions & { brain?: string; asked?: string[] } = {},
+  options: SettingsPageOptions & { brain?: string; toCome?: string; asked?: string[] } = {},
 ): Promise<SettingsPage> {
-  const { brain, asked, ...rest } = options;
+  const { brain, toCome, asked, ...rest } = options;
   page = await openSettingsPage({
     hardwareProfile: GAMING_PC,
     ...rest,
     seed: async ({ config }) => {
       if (brain) await config.update({ brain });
+      if (toCome) {
+        await config.update({ brainOnItsWay: { tier: toCome, meanwhile: config.value.brain } });
+      }
     },
-    deps: () => ({ engine: () => engineOn(disk, asked), chooseBrain: () => undefined }),
+    deps: ({ config }) => ({
+      engine: () => engineOn(disk, asked),
+      chooseBrain: (id) => void config.update({ brain: id }),
+    }),
   });
   return page;
 }
@@ -131,12 +137,13 @@ async function betterOneAt(
   state: TwoStageOnboardingSnapshot["state"],
   phase: Part["phase"],
   share: number,
+  id: Tier = "standard",
 ): Promise<void> {
   settings.push("onboarding:two-stage-progress", {
     ...new TwoStageOnboardingManager({ modelsDir: "/models" }).getSnapshot(),
     state,
     stage1: part(1, "small", "ready"),
-    stage2: part(2, "standard", phase, share),
+    stage2: part(2, id, phase, share),
   } satisfies TwoStageOnboardingSnapshot);
   await settings.settle();
 }
@@ -177,10 +184,13 @@ describe("Set-up: whether there is room, and what is downloaded", () => {
     const settings = await open({ free: 7.5 * GB, here: new Set() }, { install: "new" });
     settings.setChecked("wiz-early", false);
     expect(settings.text("wiz-disk-status")).toBe("Enough space: 7.5 GB free");
+    expect(settings.text("wiz-size-line")).toBe("5.7 GB, downloaded once from Hugging Face");
     expect(settings.text("wiz-use-recommended")).toBe("Download her brain (5.7 GB)");
     expect(settings.buttonById("wiz-use-recommended").disabled).toBe(false);
 
     settings.setChecked("wiz-early", true);
+    expect(settings.text("wiz-size-line")).toBe("8.4 GB, downloaded once from Hugging Face");
+    expect(settings.text("wiz-use-recommended")).toBe("Download her brain (8.4 GB)");
     expect(settings.text("wiz-disk-status")).toBe(
       "Not enough space for both: 7.5 GB free, they need 8.4 GB",
     );
@@ -200,8 +210,45 @@ describe("Set-up: whether there is room, and what is downloaded", () => {
     expect(settings.input("wiz-early").checked).toBe(true);
     expect(settings.text("wiz-early-text")).toMatch(/^The small brain is here already\./);
     expect(settings.text("wiz-early-row")).not.toMatch(/GB more/);
+    expect(settings.text("wiz-size-line")).toBe("5.7 GB, downloaded once from Hugging Face");
     expect(settings.text("wiz-disk-status")).toBe("Enough space: 7.5 GB free");
     expect(settings.text("wiz-use-recommended")).toBe("Download her brain (5.7 GB)");
+  }, 60_000);
+});
+
+describe("Set-up: before it is known which brain suits this PC", () => {
+  it("names no amount and downloads nothing, unless he chooses a brain himself", async () => {
+    const settings = await open({ free: 50 * GB, here: new Set() });
+    const { invokeHandlers } = settings.electron;
+    const look = invokeHandlers.get("settings:hardware-profile");
+    if (!look) throw new Error("nobody looks at this PC");
+    let answer: () => void = () => undefined;
+    const held = new Promise<void>((go) => {
+      answer = go;
+    });
+    invokeHandlers.set("settings:hardware-profile", async (...args) => {
+      await held;
+      return (await look(...args)) as unknown;
+    });
+    try {
+      settings.click("open-wizard");
+      expect(settings.text("wiz-hw-summary")).toBe("I am looking at your PC.");
+      expect(settings.text("wiz-use-recommended")).toBe("Download her brain");
+      expect(settings.text("wiz-size-line")).toBe("Downloaded once from Hugging Face");
+      expect(settings.buttonById("wiz-use-recommended").disabled).toBe(true);
+
+      settings.query("#wiz-more").setAttribute("open", "");
+      settings.choose("wiz-brain-select", "large");
+      expect(settings.text("wiz-use-recommended")).toMatch(/^Download her brain \(1\d GB\)$/);
+      expect(settings.buttonById("wiz-use-recommended").disabled).toBe(false);
+      settings.choose("wiz-brain-select", "auto");
+      expect(settings.buttonById("wiz-use-recommended").disabled).toBe(true);
+    } finally {
+      answer();
+    }
+    await settings.settle();
+    expect(settings.text("wiz-use-recommended")).toBe("Download her brain (5.7 GB)");
+    expect(settings.buttonById("wiz-use-recommended").disabled).toBe(false);
   }, 60_000);
 });
 
@@ -268,7 +315,7 @@ describe("Settings: a brain that is on its way", () => {
   it("offers no second download of a brain that is coming, and says it is here once it is", async () => {
     const disk: Disk = { free: 50 * GB, here: new Set() };
     const asked: string[] = [];
-    const settings = await open(disk, { brain: "small", asked });
+    const settings = await open(disk, { brain: "small", toCome: "standard", asked });
     expect(tagOf(settings, "small")).toBe("2.7 GB download");
 
     disk.here.add("small");
@@ -294,7 +341,7 @@ describe("Settings: a brain that is on its way", () => {
   it("goes on with a download that waits, from the card it belongs to", async () => {
     const settings = await open(
       { free: 50 * GB, here: new Set(["small"]) },
-      { brain: "small" },
+      { brain: "small", toCome: "standard" },
     );
     await betterOneAt(settings, "paused", "paused", 0.28);
     expect(tagOf(settings, "standard")).toBe("Paused at 28 %");
@@ -307,6 +354,76 @@ describe("Settings: a brain that is on its way", () => {
     await settings.settle();
     expect(settings.calls("onboarding:two-stage-resume")).toHaveLength(1);
     expect(settings.calls("settings:download-brain")).toEqual([]);
+  }, 60_000);
+
+  it("says that she stays with the brain he chose since, and offers the one on its way", async () => {
+    const disk: Disk = { free: 50 * GB, here: new Set(["small", "standard"]) };
+    const settings = await open(disk, { brain: "small", toCome: "large" });
+    await betterOneAt(settings, "stage1-ready-stage2-downloading", "downloading", 0.2, "large");
+    settings.click(card(settings, "standard"));
+    await settings.settle();
+    expect(settings.config.value.brain).toBe("standard");
+
+    settings.click(card(settings, "large"));
+    await settings.settle();
+    expect(settings.text("brain-choice-note")).toBe(
+      "It is on its way. She stays with the brain she uses now.",
+    );
+    expect(settings.text("brain-get")).toBe("Use it when it is here");
+  }, 60_000);
+
+  it("goes on with one he had turned away from as the brain he chooses now", async () => {
+    const asked: string[] = [];
+    const settings = await open(
+      { free: 50 * GB, here: new Set(["small"]) },
+      { brain: "small", asked },
+    );
+    settings.push("settings:download-progress", single("standard", "paused", 0.13));
+    await settings.settle();
+    settings.click(card(settings, "standard"));
+    await settings.settle();
+    expect(settings.text("brain-choice-note")).toMatch(
+      /^Paused at 13 %, .* What is here is kept\.$/,
+    );
+    expect(settings.text("brain-get")).toBe("Go on");
+    settings.click("brain-get");
+    await settings.settle();
+    expect(asked).toEqual(["start standard"]);
+    expect(settings.config.value.brain).toBe("standard");
+    settings.push("settings:download-progress", single("standard", "downloading", 0.2));
+    await settings.settle();
+    expect(settings.text("brain-choice-note")).toBe(
+      "It is on its way. She changes over to it by herself as soon as it is here.",
+    );
+  }, 60_000);
+
+  it("says what the small one is for while it comes before the better one", async () => {
+    const settings = await open({ free: 50 * GB, here: new Set() }, { toCome: "standard" });
+    settings.push("onboarding:two-stage-progress", {
+      ...new TwoStageOnboardingManager({ modelsDir: "/models" }).getSnapshot(),
+      state: "stage1-downloading",
+      stage1: part(1, "small", "downloading", 0.5),
+      stage2: part(2, "standard", "idle"),
+    } satisfies TwoStageOnboardingSnapshot);
+    await settings.settle();
+    settings.click(card(settings, "small"));
+    await settings.settle();
+    expect(settings.text("brain-choice-note")).toBe(
+      "It is on its way. She uses it until the better one is here.",
+    );
+    expect(settings.isShown("brain-get")).toBe(false);
+  }, 60_000);
+
+  it("says in everyday words that a download was stopped", async () => {
+    const settings = await open({ free: 50 * GB, here: new Set() }, { brain: "standard" });
+    settings.push("settings:download-progress", {
+      ...single("standard", "error", 0.13),
+      error: "This operation was aborted",
+    });
+    await settings.settle();
+    expect(settings.text("banner-dl-stats")).toBe(
+      "It stopped at 13 %, 0.7 GB of 5.7 GB. It was stopped before it was finished. (This operation was aborted)",
+    );
   }, 60_000);
 
   it("shows and controls the download that runs, not one that waits behind it", async () => {

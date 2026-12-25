@@ -226,6 +226,8 @@ export class LocalEngine {
   private bgDownloadPromise: Promise<ModelDownloadState> | null = null;
   private bgDownloadAbort: AbortController | null = null;
   private downloadPausedByUser = false;
+  /** Counts the starts and pauses of her brain's download: only the last one holds. */
+  private downloadAsked = 0;
   private lastDownloadChoice: BrainChoice | undefined;
   private dlState: ModelDownloadState = {
     state: "idle",
@@ -305,6 +307,10 @@ export class LocalEngine {
       getDownloadPausedByUser: () => this.downloadPausedByUser,
       setDownloadPausedByUser: (paused) => {
         this.downloadPausedByUser = paused;
+      },
+      noteDownloadAsked: () => {
+        const asked = ++this.downloadAsked;
+        return () => asked === this.downloadAsked;
       },
       getLastDownloadChoice: () => this.lastDownloadChoice,
       setLastDownloadChoice: (choice) => {
@@ -1085,6 +1091,8 @@ export class LocalEngine {
     if (choice === this.options.choice) return;
     // Set first: a message arriving while the old model is being let go must load the new one.
     this.options = { ...this.options, choice };
+    // One brain is downloaded at a time: another one makes way for the one he chose, and waits.
+    if (this.dlState.tier !== String(choice)) this.bgDownloadAbort?.abort();
     // Another brain may fit where this one could not.
     this.refusedForCard = false;
     // A brain he picks now replaces a repair's work-around too.
@@ -1662,7 +1670,8 @@ export class LocalEngine {
   }
 
   /**
-   * Frees the model. A load or download in progress is stopped and whatever it produced is freed too.
+   * Frees the model. A load in progress, with the download it began or waits for, is stopped and
+   * whatever it produced is freed too.
    * @param forGame The game the memory is being given back to, when that is why.
    */
   async unload(forGame?: string): Promise<void> {
@@ -1782,6 +1791,8 @@ export class LocalEngine {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    // A download that was asked for and has not begun yet must not begin any more.
+    this.downloadAsked += 1;
     await this.unload();
     await this.llama?.dispose();
     this.llama = null;

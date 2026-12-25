@@ -98,7 +98,7 @@ export const ConfigSchema = z.object({
   /**
    * A better brain he asked for (`tier`) while she thinks with `meanwhile`, kept until it is
    * here or given up, so that Settings can offer to go on after a restart. It counts only while
-   * `brain` is still `meanwhile`: any other choice of his since then stands.
+   * `brain` is still `meanwhile`: any other choice of his since then stands. See `brainToCome`.
    */
   brainOnItsWay: z
     .object({ tier: z.string().max(300), meanwhile: z.string().max(4096) })
@@ -392,6 +392,14 @@ export const ConfigSchema = z.object({
 });
 
 export type Config = z.infer<typeof ConfigSchema>;
+
+/** The better brain he is waiting for, unless he has chosen another one since. */
+export function brainToCome({
+  brain,
+  brainOnItsWay,
+}: Pick<Config, "brain" | "brainOnItsWay">): Config["brainOnItsWay"] {
+  return brainOnItsWay?.meanwhile === brain ? brainOnItsWay : null;
+}
 
 /** The settings of a new install: those of this version, with nothing to migrate. */
 function newConfig(): Config {
