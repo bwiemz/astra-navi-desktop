@@ -162,10 +162,10 @@ export class CopyMerger {
     return made.stdout.trim();
   }
 
-  /** Whether the owner has something of his own in the folder that he has not committed. */
-  async hasOwnChanges(entry: MissionWorktreeInfo): Promise<boolean> {
+  /** The files of the owner's in the folder that he has changed or added and not committed. */
+  async ownChanges(entry: MissionWorktreeInfo): Promise<string[]> {
     const { settings } = await this.records.open(entry);
-    return (await this.statusOf(entry, settings)).length > 0;
+    return (await this.statusOf(entry, settings)).map((line) => line.slice("XY ".length));
   }
 
   /** For a call on the owner's files: in this very folder, whatever `core.worktree` says. */

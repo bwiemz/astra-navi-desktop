@@ -520,6 +520,28 @@ describe("what a merge of a worker's copy brings in", () => {
     expect((await approveAndMerge(mgr, "mid")).merged).toBe(true);
   }, testLimit(30_000));
 
+  it("names the owner's uncommitted files, up to three of them", async () => {
+    const { repo, manager } = await makeRig();
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "named", repoPath: repo });
+    writeFileSync(join(wt.worktreePath, "new.txt"), "new\n");
+    writeFileSync(join(repo, "app.txt"), "own\n");
+    const one = await approveAndMerge(mgr, "named");
+    expect(one).toMatchObject({ merged: false, blockedBy: "dirty_base_repo" });
+    expect(one.reason).toContain("uncommitted changes of your own: app.txt. Commit or stash them");
+
+    mkdirSync(join(repo, "notes"));
+    for (const name of ["a b.txt", "ü.txt", "c.txt", "d.txt"]) {
+      writeFileSync(join(repo, "notes", name), "mine\n");
+    }
+    const many = await approveAndMerge(mgr, "named");
+    expect(many.reason).toContain(": app.txt, notes/a b.txt, notes/c.txt and 2 more. Commit or stash");
+    expect(existsSync(join(repo, "new.txt"))).toBe(false);
+
+    git(repo, "stash", "-q", "-u");
+    expect((await approveAndMerge(mgr, "named")).merged).toBe(true);
+  }, testLimit(30_000));
+
   it("merges a submodule's new commit, but not one that only the copy has", async () => {
     const { repo, manager } = await makeRig();
     const mgr = manager();
