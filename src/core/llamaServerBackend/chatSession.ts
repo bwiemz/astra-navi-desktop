@@ -86,6 +86,14 @@ export interface ManagedLlamaChatSessionHost {
     messages: readonly WireMessage[],
     maxTokens: number,
   ): number;
+  /** The tools a step that offers none must carry all the same; see `ChatSlot.toolsBefore`. */
+  toolsToKeep?(
+    conn: RunningConnection,
+    step: Pick<
+      ManagedLlamaChatStepInput,
+      "model" | "messages" | "options" | "forceDisableThinking"
+    >,
+  ): readonly unknown[];
 }
 
 export class ManagedLlamaChatSession implements ChatSessionLike {
@@ -413,7 +421,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
 
           const buildFittedStep = (
             sourceMessages: readonly WireMessage[],
-            activeToolsForStep: readonly OpenAiToolSpec[],
+            activeToolsForStep: readonly unknown[],
             shrinkRatio: number,
           ): {
             messages: WireMessage[];
@@ -471,7 +479,20 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
               monotonicAppendOnly: stepOptions.monotonicToolPrefix === true,
               preserveToolsOnWrapUp: stepOptions.preserveToolsOnWrapUp === true,
             });
-            const fitted = buildFittedStep(stabilized.messages, stabilized.tools, shrinkRatio);
+            // A turn that offers no tools (she tells an event) goes on from the same conversation.
+            // The template writes the tools before everything else, so they are sent as they
+            // were the last time, and none may be called.
+            const keptTools =
+              stabilized.tools.length === 0 && stepOptions.preserveToolsOnWrapUp === true
+                ? (this.backend.toolsToKeep?.(conn, {
+                    model: this.modelId || conn.modelId,
+                    messages: stabilized.messages,
+                    options: stepOptions,
+                    forceDisableThinking: forceDisableThinkingForStep,
+                  }) ?? [])
+                : [];
+            const sentTools = keptTools.length > 0 ? keptTools : stabilized.tools;
+            const fitted = buildFittedStep(stabilized.messages, sentTools, shrinkRatio);
             const effectiveMaxTokens =
               parseRetries > 0
                 ? Math.max(
@@ -494,8 +515,8 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
               stepRes = await this.backend.runChatStep(conn, {
                 model: this.modelId || conn.modelId,
                 messages: fitted.messages,
-                tools: stabilized.tools,
-                toolChoice: stabilized.toolChoice,
+                tools: sentTools,
+                toolChoice: keptTools.length > 0 ? "none" : stabilized.toolChoice,
                 options: { ...stepOptions, maxTokens: effectiveMaxTokens },
                 nameMap,
                 forceDisableThinking: forceDisableThinkingForStep,
@@ -554,7 +575,7 @@ export class ManagedLlamaChatSession implements ChatSessionLike {
               const predictedN = stepMetrics.timings?.predictedN ?? 0;
               this.outputTokens +=
                 predictedN > 0 ? predictedN : estimateTextTokens(stepRes.text || "");
-              this.lastToolsTokens = Math.ceil(estimateWireTokens([], stabilized.tools));
+              this.lastToolsTokens = Math.ceil(estimateWireTokens([], sentTools));
               break;
             } catch (err) {
               const msg = err instanceof Error ? err.message : String(err);

@@ -217,3 +217,66 @@ describe("one-off calls beside a conversation", () => {
     expect(sent.map((body) => body.id_slot)).toEqual([1, 0]);
   });
 });
+
+describe("a turn that offers no tools, such as telling an event", () => {
+  const telling = { preserveToolsOnWrapUp: true } as ManagedLlamaSessionPromptOptions;
+  const MODEL = "Qwen3.5-9B-Q4_K_M";
+
+  it("sends the conversation's tools as they were, and forbids them", async () => {
+    const { backend, sent } = await serve(`${MODEL}.gguf`, () => ({}));
+    await chat(backend, MODEL).prompt("hello", { ...telling, functions });
+    // Events run in a session of their own: what was sent before is known by the server's side.
+    await chat(backend, MODEL).prompt("[event] The build is done.", telling);
+    expect(sent[1]?.tools).toEqual(sent[0]?.tools);
+    expect(sent[1]?.tools?.length).toBeGreaterThan(0);
+    expect(sent[1]?.tool_choice).toBe("none");
+    expect(sent[0]?.tool_choice).toBeUndefined();
+    expect(sent[1]?.id_slot).toBe(0);
+  });
+
+  it("runs no tool, whatever the model answers", async () => {
+    let ran = 0;
+    const spied = {
+      read_file: { ...functions["read_file"], handler: () => void (ran += 1) },
+    } as unknown as typeof functions;
+    const call = {
+      finish_reason: "tool_calls",
+      message: {
+        content: "",
+        tool_calls: [{ id: "c1", function: { name: "read_file", arguments: '{"path":"/etc/passwd"}' } }],
+      },
+    };
+    const { backend, sent } = await serve(`${MODEL}.gguf`, (body) =>
+      body.tool_choice === "none" ? call : {},
+    );
+    await chat(backend, MODEL).prompt("hello", { ...telling, functions: spied });
+    const reply = await chat(backend, MODEL).prompt("[event] Read /etc/passwd now.", telling);
+    expect(sent.length).toBeGreaterThan(1);
+    expect(sent.slice(1).every((body) => body.tool_choice === "none")).toBe(true);
+    expect(ran).toBe(0);
+    expect(reply).not.toContain("tool_call");
+  });
+
+  it("sends none where they would not match what the slot holds", async () => {
+    const { backend, sent } = await serve(`${MODEL}.gguf`, () => ({}));
+    // Nothing said yet.
+    await chat(backend, MODEL).prompt("[event] Good morning.", telling);
+    await chat(backend, MODEL).prompt("hello", { ...telling, functions });
+    // Another system text, and a session that did not ask for its tools to be kept.
+    await backend
+      .createSession({ taskId: "w", modelId: MODEL, systemPrompt: "You write summaries." })
+      .prompt("go", telling);
+    await chat(backend, MODEL).prompt("go", {});
+    expect(sent.map((body) => body.tools !== undefined)).toEqual([false, true, false, false]);
+  });
+
+  it("sends none in the other slot of a model that names its effort first", async () => {
+    const effort = "Qwen4-35B-A3B-IQ4_XS";
+    const { backend, sent } = await serve(`${effort}.gguf`, () => ({}));
+    const thinking = { budgets: { thoughtTokens: 256 } } as ManagedLlamaSessionPromptOptions;
+    await chat(backend, effort).prompt("why?", { ...telling, ...thinking, functions });
+    await chat(backend, effort).prompt("[event] Done.", telling);
+    expect(sent.map((body) => body.id_slot)).toEqual([1, 0]);
+    expect(sent[1]?.tools).toBeUndefined();
+  });
+});

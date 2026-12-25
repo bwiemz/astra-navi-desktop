@@ -72,8 +72,9 @@ import {
   verifyManagedLoraFile,
 } from "./llamaServerBackend/capabilitiesAndArgs.ts";
 import { ManagedLlamaChatSession } from "./llamaServerBackend/chatSession.ts";
-import { chatSlotOf } from "./llamaServerBackend/chatSlot.ts";
+import { chatSlotOf, systemTextOf } from "./llamaServerBackend/chatSlot.ts";
 import {
+  chatStepSlot,
   executeManagedLlamaChatStep,
   postChatCompletionRequest,
   resolveWordLogitBiasRequest,
@@ -1704,6 +1705,18 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     maxTokens: number,
   ): number {
     return chatSlotOf(conn).forOther(conn, this.slot0FlushGuard, messages, maxTokens);
+  }
+
+  /** The tools a step that offers none must carry all the same, to go on from the conversation. */
+  toolsToKeep(
+    conn: RunningConnection,
+    step: Pick<
+      ManagedLlamaChatStepInput,
+      "model" | "messages" | "options" | "forceDisableThinking"
+    >,
+  ): readonly unknown[] {
+    const slotId = chatStepSlot(this.slot0FlushGuard, conn, step);
+    return chatSlotOf(conn).toolsBefore(slotId, systemTextOf(step.messages));
   }
 
   getContextSize(): number {
