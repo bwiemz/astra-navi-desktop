@@ -1,13 +1,11 @@
 import { resolve } from "node:path";
 import {
-  HELPER_MODELS,
   HelperModelNotDownloadedError,
   helperModelsMissing,
   NEVER_DOWNLOAD,
   type HelperModelKey,
   type MayDownloadHelper,
 } from "../helperModels.ts";
-import { loadFromVerifiedHub } from "../verifiedHub.ts";
 import type { ExpressiveCueFrame } from "../../shared/visemes.ts";
 import type { LanguageCode } from "../languages.ts";
 import { MIB, type OnnxPoolRegistration, type ResourceGovernor } from "../resourceGovernor.ts";
@@ -18,20 +16,16 @@ import {
 import { isPrivateLanHost } from "../workerMesh.ts";
 import type { ProsodyHints, SpokenAudio, SpokenAudioStreamChunk, VoiceBackend } from "./backend.ts";
 import { extractExpressiveCues } from "./expressiveAudio.ts";
+import {
+  disposeKokoro,
+  kokoroFiles,
+  type KokoroLikeEngine,
+  type KokoroQuantization,
+} from "./kokoroModel.ts";
+import { loadKokoro } from "./kokoroProcess.ts";
 import { sameOriginRedirectsOnly } from "../sameOriginFetch.ts";
 
-const ONNX_TTS_MODEL = HELPER_MODELS.kokoro.repo;
-
-export type KokoroQuantization = "q8" | "q4" | "fp32";
-
-/** The files the Kokoro loader reads at this quantization (the app itself only uses q8). */
-function kokoroFiles(quantization: KokoroQuantization): readonly string[] {
-  if (quantization === "q8") return HELPER_MODELS.kokoro.files ?? [];
-  const weights = quantization === "q4" ? "onnx/model_q4.onnx" : "onnx/model.onnx";
-  return (HELPER_MODELS.kokoro.files ?? []).map((file) =>
-    file.startsWith("onnx/") ? weights : file,
-  );
-}
+export type { KokoroLikeEngine, KokoroQuantization } from "./kokoroModel.ts";
 
 export interface SpokenAudioChunk extends SpokenAudioStreamChunk {
   chunkIndex: number;
@@ -92,26 +86,8 @@ export const ONNX_VOICE_PRESETS: Record<string, OnnxVoicePreset> = {
   },
 };
 
-export interface KokoroLikeEngine {
-  model?: { dispose?: () => Promise<void> | void };
-  dispose?: () => Promise<void> | void;
-  generate(
-    text: string,
-    options: { voice: string; speed?: number },
-  ): Promise<{ audio: Float32Array; sampling_rate: number }>;
-}
-
 const SHARED_KOKORO_ENGINES = new Map<string, Promise<KokoroLikeEngine>>();
 const WARMED_KOKORO_INFERENCE_KEYS = new Set<string>();
-
-async function disposeEngineInstance(engine: KokoroLikeEngine): Promise<void> {
-  if (typeof engine.dispose === "function") {
-    await Promise.resolve(engine.dispose());
-  }
-  if (typeof engine.model?.dispose === "function") {
-    await Promise.resolve(engine.model.dispose());
-  }
-}
 
 /** Resolves an Astra voice design name or custom raw Kokoro voice ID to an ONNX voice profile. */
 export function resolveOnnxVoicePreset(
@@ -173,7 +149,8 @@ export function splitStreamingClauses(text: string): string[] {
  *
  * Lightweight CPU streaming winner: shares one cached ONNX Runtime session per
  * `(cacheDir, quantization)` across all voice presets (`0 MB` VRAM) and swaps
- * voice embeddings without allocating duplicate ~255 MB ORT sessions.
+ * voice embeddings without allocating duplicate ~255 MB ORT sessions. The session lives in a
+ * process of its own (kokoroProcess.ts), so making a clause stops nothing here.
  */
 export class OnnxVoice implements VoiceBackend {
   readonly label: string;
@@ -202,7 +179,7 @@ export class OnnxVoice implements VoiceBackend {
     for (const pending of pendingList) {
       try {
         const instance = await pending;
-        await disposeEngineInstance(instance);
+        await disposeKokoro(instance);
       } catch {
         // Ignore teardown errors from failed loads.
       }
@@ -247,19 +224,11 @@ export class OnnxVoice implements VoiceBackend {
         if (helperModelsMissing(["kokoro"], dir, mayDownload, () => files).length > 0) {
           throw new HelperModelNotDownloadedError("Speaking aloud", ["kokoro"]);
         }
-        // Only the pinned files of the model, each checked against its digest (verifiedHub.ts);
-        // one that is missing or does not match is fetched only once the user has allowed it.
-        // The voices ship inside the kokoro-js package and are read from disk.
-        const [{ env }, { KokoroTTS }] = await Promise.all([
-          import("@huggingface/transformers"),
-          import("kokoro-js"),
-        ]);
-        const tts = await loadFromVerifiedHub(
-          env,
-          { repos: [ONNX_TTS_MODEL], cacheDir: dir, mayDownload: mayDownload("kokoro") },
-          () => KokoroTTS.from_pretrained(ONNX_TTS_MODEL, { dtype: quant, device: "cpu" }),
-        );
-        return tts as unknown as KokoroLikeEngine;
+        return loadKokoro({
+          cacheDir: dir,
+          quantization: quant,
+          mayDownload: mayDownload("kokoro"),
+        });
       });
   }
 
@@ -281,7 +250,9 @@ export class OnnxVoice implements VoiceBackend {
 
   async warm(options: { primeInference?: boolean } = {}): Promise<void> {
     const tts = await this.getEngine();
-    if (options.primeInference === true && !WARMED_KOKORO_INFERENCE_KEYS.has(this.cacheKey)) {
+    // Its process may have ended since it was warmed: it is loaded and warmed again then.
+    const warmed = WARMED_KOKORO_INFERENCE_KEYS.has(this.cacheKey) && tts.isLoaded?.() !== false;
+    if (options.primeInference === true && !warmed) {
       WARMED_KOKORO_INFERENCE_KEYS.add(this.cacheKey);
       const resolved = resolveOnnxVoicePreset(this.voice, "en");
       const pool = this.resolveOnnxPool();
@@ -404,7 +375,7 @@ export class OnnxVoice implements VoiceBackend {
     if (!this.usesSharedEngine && pending) {
       try {
         const instance = await pending;
-        await disposeEngineInstance(instance);
+        await disposeKokoro(instance);
       } catch {
         // Ignore teardown errors from failed custom loaders.
       }
@@ -438,7 +409,7 @@ export class OnnxVoice implements VoiceBackend {
         SHARED_KOKORO_ENGINES.delete(this.cacheKey);
         try {
           const instance = await shared;
-          await disposeEngineInstance(instance);
+          await disposeKokoro(instance);
         } catch {
           // Ignore teardown errors from failed loads.
         }
@@ -448,7 +419,7 @@ export class OnnxVoice implements VoiceBackend {
     if (pending) {
       try {
         const instance = await pending;
-        await disposeEngineInstance(instance);
+        await disposeKokoro(instance);
       } catch {
         // Ignore teardown errors from failed loads.
       }
@@ -465,6 +436,7 @@ export class OnnxVoice implements VoiceBackend {
       estimatedRamBytes: ramMb * MIB,
       estimatedVramBytes: 0,
       priority: 15,
+      inUse: () => this.synthesizing,
       dispose: () => this.evictFromPool(),
     };
   }
@@ -541,7 +513,7 @@ export const ONNX_SHOOTOUT_CATALOG: readonly VoiceShootoutEntry[] = [
     pythonRequired: false,
     languages: ["en"],
     approxFootprintMb: 88,
-    strengths: "In-process quantized CPU ONNX via kokoro-js (0 MB VRAM, clause streaming, EN).",
+    strengths: "Quantized CPU ONNX via kokoro-js in its own process (0 MB VRAM, clause streaming, EN).",
   },
   {
     id: "qwen3-tts-0.6b",

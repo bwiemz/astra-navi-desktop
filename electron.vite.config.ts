@@ -23,6 +23,8 @@ export default defineConfig({
         input: {
           "main/index": resolve(import.meta.dirname, "src/main/index.ts"),
           "cli/index": resolve(import.meta.dirname, "src/cli/index.ts"),
+          // The process that makes her voice, started by src/core/voice/kokoroProcess.ts.
+          "voice/kokoroHost": resolve(import.meta.dirname, "src/core/voice/kokoroHost.ts"),
         },
         external: ["sharp", "onnxruntime-node", "typescript"],
       },
