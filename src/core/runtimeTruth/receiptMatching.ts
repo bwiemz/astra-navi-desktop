@@ -1,4 +1,5 @@
 import type { LanguageCode } from "../languages.ts";
+import { backsState, sameThing } from "./deviceStates.ts";
 import { classifyReceiptEvidence, extractReceiptCounts } from "./receiptEvidence.ts";
 import {
   addRecipientTokens,
@@ -140,6 +141,7 @@ function normalizeServiceAlias(name: string): string {
   if (clean === "mongodb") return "mongo";
   if (clean === "apache2") return "apache";
   if (clean === "sshd") return "ssh";
+  if (clean === "smbd" || clean === "smb") return "samba";
   return clean;
 }
 
@@ -262,7 +264,10 @@ export function isFileClaimKind(kind: CompletionClaimKind): boolean {
 }
 
 function receiptExecutedForFailedRun(receipt: VerifiedToolReceipt): boolean {
-  if (receipt.callOutcome !== "done" || receipt.dryRun === true) return false;
+  if (receipt.dryRun === true) return false;
+  // Tests that ran and failed make the whole call a failed one; that they ran, their own count tells.
+  if (receipt.callOutcome === "failed" && (inferReceiptCounts(receipt).testsFailed ?? 0) > 0) return true;
+  if (receipt.callOutcome !== "done") return false;
   if (receipt.postConditionStatus === "verified") return true;
   if (receipt.postConditionStatus !== "failed") return false;
   // Never accept a test run where 0 tests ran (e.g. "0 passed 0 failed", "no tests found").
@@ -466,34 +471,63 @@ export function unreadEffectMayBack(
   );
 }
 
-/** Wi-Fi and Bluetooth are both a system setting, and one says nothing of the other. */
-function setsAnotherThing(one: VerifiedToolReceipt, other: VerifiedToolReceipt): boolean {
-  const thing = (receipt: VerifiedToolReceipt): string | undefined =>
-    receipt.meantState?.slice(0, receipt.meantState.lastIndexOf(" "));
-  const [first, second] = [thing(one), thing(other)];
-  return first !== undefined && second !== undefined && first !== second;
+/** The states a failed call was meant to bring about which none of these later calls was made for. */
+function statesLeftOpen(failed: VerifiedToolReceipt, later: readonly VerifiedToolReceipt[]): string[] {
+  return (failed.meantStates ?? []).filter(
+    (state) =>
+      !later.some((receipt) => {
+        const meant = receipt.meantStates ?? [];
+        // One that does not say what it sets may be the second try.
+        return aimedAt(receipt, inferReceiptActionKinds(failed)) &&
+          (meant.length === 0 || meant.some((other) => sameThing(state, other)));
+      }),
+  );
+}
+
+export interface UnsettledFailure {
+  readonly receipt: VerifiedToolReceipt;
+  /** What it was to bring about and nothing has since; empty when the call does not say. */
+  readonly states: readonly string[];
+  /** True when she has looked since: how things are she knows then, and still did not do it. */
+  readonly lookedSince: boolean;
 }
 
 /**
  * The calls meant to change something that failed or were declined, where nothing since has done
- * it, may have done it another way, or has looked again: how things are then is known from them.
+ * it or may have done it another way.
  */
-export function unsettledFailures(receipts: readonly VerifiedToolReceipt[]): VerifiedToolReceipt[] {
-  return receipts.filter((failed, index) => {
-    if (failed.dryRun === true || worked(failed)) return false;
+export function unsettledFailures(receipts: readonly VerifiedToolReceipt[]): UnsettledFailure[] {
+  return receipts.flatMap((failed, index) => {
+    if (failed.dryRun === true || worked(failed)) return [];
     const kinds = inferReceiptActionKinds(failed);
-    return !receipts.slice(index + 1).some((later) => {
-      if (aimedAt(later, kinds)) return !setsAnotherThing(failed, later);
+    const after = receipts.slice(index + 1);
+    const states = statesLeftOpen(failed, after);
+    const triedAgain = after.some((later) =>
+      aimedAt(later, kinds)
+        ? states.length === 0
+        : worked(later) &&
+          later.tool === failed.tool &&
+          !kinds.includes("command") &&
+          inferReceiptActionKinds(later).some((effect) => effect !== "read_only" && kinds.includes(effect)),
+    );
+    const lookedSince = after.some((later) => {
       if (!worked(later) || later.tool !== failed.tool) return false;
       const effects = inferReceiptActionKinds(later);
-      if (!kinds.includes("command")) return effects.some((effect) => effect === "read_only" || kinds.includes(effect));
+      if (!kinds.includes("command")) return effects.includes("read_only");
       // Any command is the same tool, so a second look has to be at the same thing.
       return (
         effects.every((effect) => effect === "command") &&
         kinds.some((kind) => later.namedKinds?.includes(kind) === true && !SAYS_NOTHING_OF_ITS_AIM.has(kind))
       );
     });
+    return triedAgain ? [] : [{ receipt: failed, states, lookedSince }];
   });
+}
+
+/** True when a call changed nothing: it read, or it was a command that only looks. */
+export function onlyLooked(receipt: VerifiedToolReceipt): boolean {
+  const kinds = inferReceiptActionKinds(receipt);
+  return kinds.length > 0 && kinds.every((kind) => kind === "read_only" || kind === "file_read" || kind === "command");
 }
 
 export function matchClaimAgainstReceipts(
@@ -512,6 +546,26 @@ export function matchClaimAgainstReceipts(
     : match;
 }
 
+const TAKES_OFF_ONE: ReadonlySet<string> = new Set(["reminders", "agenda"]);
+
+/**
+ * True when one of these calls was made for a state, or may have been as it does not say what it
+ * sets. Once a call for just that state has failed, only one that says so will do.
+ */
+function stateIsBacked(
+  state: string,
+  matching: readonly VerifiedToolReceipt[],
+  all: readonly VerifiedToolReceipt[],
+): boolean {
+  const meantFor = (receipt: VerifiedToolReceipt): boolean =>
+    receipt.meantStates?.some((meant) => backsState(meant, state)) === true;
+  return (
+    matching.some(meantFor) ||
+    (matching.some((receipt) => (receipt.meantStates ?? []).length === 0) &&
+      !all.some((receipt) => receipt.dryRun !== true && !worked(receipt) && meantFor(receipt)))
+  );
+}
+
 function matchKnownEffects(
   allReceipts: readonly VerifiedToolReceipt[],
   claim: ExtractedCompletionClaim,
@@ -520,6 +574,9 @@ function matchKnownEffects(
   if (kindMatched.length === 0) {
     return { matched: false, unverifiedClaim: claim };
   }
+
+  const unbacked = (claim.states ?? []).filter((state) => !stateIsBacked(state, kindMatched, allReceipts));
+  if (unbacked.length > 0) return { matched: false, unverifiedClaim: { ...claim, states: unbacked } };
 
   let matching: VerifiedToolReceipt[];
 
@@ -617,7 +674,9 @@ function matchKnownEffects(
   if (matching.length === 0) {
     return { matched: false, unverifiedClaim: claim };
   }
-  if (typeof claim.minReceiptCount === "number" && claim.minReceiptCount > 1) {
+  // A connector may clear several reminders in one call; her own tools take off one each.
+  const oneEach = claim.kind !== "reminder_cancel" || kindMatched.every((r) => TAKES_OFF_ONE.has(r.tool));
+  if (oneEach && typeof claim.minReceiptCount === "number" && claim.minReceiptCount > 1) {
     // When a claim names a subset of targets alongside a plural quantifier (e.g.
     // "I saved both files, including notes.md"), verify BOTH that every named target is
     // covered (already checked above) AND that total distinct kind/directory-compatible

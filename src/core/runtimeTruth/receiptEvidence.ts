@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { TOOL_REPORTED_FAILURE_PATTERN } from "../toolFailureWords.ts";
+import { NOTHING_TO_ACT_ON_RE, TOOL_REPORTED_FAILURE_PATTERN } from "../toolFailureWords.ts";
 import type { TracedCall } from "../trace.ts";
-import { stateMeantBy } from "./deviceStates.ts";
+import { PLAYERS, statesMeantBy } from "./deviceStates.ts";
 import { kindsNamedIn } from "./effectNames.ts";
 import { fromTheProgram, onlyLooks } from "./lookOnlyCommands.ts";
+import { eventsToldIn } from "./reports.ts";
 import {
   addPathTargets,
   addRecipientTokens,
@@ -145,8 +146,10 @@ const GIT_PUSH_CMD_RE = /\bgit\s+(?:-[^\n|;&]*\s+)?push\b/i;
 const GIT_BRANCH_SWITCH_CMD_RE =
   /\bgit\s+(?:-[a-zA-Z-]+\s+)*(?:switch|checkout)(?:\s+(?:-[cCbB]|--create|--detach|--orphan))?\s+([A-Za-z0-9._/-]+)/i;
 
-const MEDIA_CONTROL_CMD_RE =
-  /\b(?:playerctl\s+(?:play-pause|play|pause|stop|next|previous)|mpc\s+(?:play|pause|toggle|stop|next|prev)|osascript\b[^\n]*(?:Music|Spotify|iTunes)[^\n]*(?:playpause|play|pause|stop|next\s+track|previous\s+track))\b/i;
+const MEDIA_CONTROL_CMD_RE = new RegExp(
+  String.raw`\b(?:playerctl\s+(?:-\S+\s+)*(?:play-pause|play|pause|stop|next|previous)|mpc\s+(?:play|pause|toggle|stop|next|prev)|(?:pkill|killall)\s+(?:-\S+\s+)*(?:${PLAYERS})|mpris\.MediaPlayer2\.Player\.(?:Next|Previous|Play|Pause|PlayPause|Stop)|osascript\b[^\n]*(?:Music|Spotify|iTunes)[^\n]*(?:playpause|play|pause|stop|next\s+track|previous\s+track))\b`,
+  "i",
+);
 
 const AUDIO_VOLUME_CMD_RE =
   /\b(?:pactl\s+set-sink-(?:volume|mute)|wpctl\s+set-(?:volume|mute)|amixer\b[^\n]*\b(?:set|sset|toggle|mute|unmute)\b|pamixer\b[^\n]*(?:--set-volume|--increase|--decrease|-t|--toggle-mute|-m|--mute|-u|--unmute)|osascript\b[^\n]*set\s+volume)\b/i;
@@ -519,7 +522,7 @@ function commandKinds(cmd: string): Set<ReceiptActionKind> {
   if (BACKUP_SYNC_CMD_RE.test(cmd)) kinds.add("backup_sync");
   if (ACCESS_CHANGE_CMD_RE.test(cmd)) kinds.add("access_change");
   if (CACHE_CLEAR_CMD_RE.test(cmd)) kinds.add("cache_clear");
-  if (/\b(?:send|curl\s+-X\s+POST)\b/i.test(cmd)) kinds.add("message_send");
+  if (/\b(?:send|curl\s+-X\s+POST|Notifications\.Notify)\b/i.test(cmd)) kinds.add("message_send");
   return kinds;
 }
 
@@ -577,7 +580,7 @@ function kindsNamedByCall(
 ): ReceiptActionKind[] {
   if (tool === "run_command" || tool === "remote") {
     // What a script printed may mention anything; only for a test run is it the thing itself.
-    const kinds = kindsNamedIn(text(input, "command") || rawInput);
+    const kinds = kindsNamedIn(readable(text(input, "command") || rawInput));
     return TELLS_OF_TESTS_RE.test(result) && !kinds.includes("test_run") ? [...kinds, "test_run"] : kinds;
   }
   if (tool === "operate") {
@@ -659,8 +662,9 @@ export function classifyReceiptEvidence(
       kinds.add("file_write");
       kinds.add("backup_sync");
     } else {
-      const cmd =
-        typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : rawInput;
+      const cmd = readable(
+        typeof parsedInput?.["command"] === "string" ? parsedInput["command"] : rawInput,
+      );
       kinds.add("command");
       if (cmd.trim()) {
         targets.add(normalizeTargetToken(cmd).slice(0, 200));
@@ -719,6 +723,10 @@ export function classifyReceiptEvidence(
   } else if (lowerTool === "missions") {
     kinds.add("other");
     if (names(parsedInput, "note")) kinds.add("note_save");
+    if (names(parsedInput, "stop")) kinds.add("service_stop");
+    if (names(parsedInput, "resume")) kinds.add("service_start");
+  } else if (lowerTool === "start_mission" || lowerTool === "plan_mission" || lowerTool === "research") {
+    kinds.add("other").add("service_start");
   } else if (FILE_WRITE_TOOL_NAME_RE.test(lowerTool) || FILE_PLUGIN_CHANGE_RE.test(lowerTool)) {
     kinds.add("file_write");
   } else if (FILE_DELETE_TOOL_NAME_RE.test(lowerTool)) {
@@ -833,6 +841,38 @@ export function classifyReceiptEvidence(
   };
 }
 
+/** A program that looked and answers "no" or "stopped" ends with one of these codes. */
+const ANSWERED_WITH_A_CODE_RE = /^Exit code (\d+) \(failed\)[^\n]*\n\s*(?=\S)/;
+const FOUND_NOTHING_RE = /^(?:\(no output\)\s*$|(?:there (?:is|are) )?(?:no|none|nothing)\b)/i;
+
+/**
+ * What a call that only looked has shown, undefined for one that changes things or got no answer.
+ * `systemctl status` ends with 3 when the service is stopped, and that is its answer. 126 and up
+ * mean that the program never ran, or was ended.
+ */
+function whatALookShowed(
+  call: TracedCall,
+  kinds: readonly ReceiptActionKind[],
+  verified: boolean,
+): VerifiedToolReceipt["looked"] {
+  if (call.outcome === "declined" || call.outcome === "refused") return undefined;
+  const onlyLooked = kinds.every((kind) => kind === "read_only" || kind === "file_read" || kind === "command");
+  // A test run changes nothing either, and its answer says how it went.
+  if (!onlyLooked && !kinds.every((kind) => kind === "command" || kind === "test_run")) return undefined;
+  const code = ANSWERED_WITH_A_CODE_RE.exec(call.result);
+  if (!verified && !(code && Number(code[1]) < 126)) return undefined;
+  const answer = call.result.replace(/^Exit code \d+ \([a-z]+\)[^\n]*\n?/, "").trim();
+  return { found: answer !== "" && !FOUND_NOTHING_RE.test(answer), ...eventsToldIn(answer) };
+}
+
+/**
+ * A command without what misleads the patterns: rows of spaces, which only slow them down, and the
+ * "send" in `dbus-send`, which talks to a program on this computer and to nobody.
+ */
+function readable(cmd: string): string {
+  return cmd.replace(/[^\S\n]{2,}/g, " ").replace(/\bdbus-send\b/g, "dbus");
+}
+
 /** Synthesizes cryptographically hashed `VerifiedToolReceipt`s from executed `TracedCall`s. */
 export function buildToolReceiptsFromCalls(
   calls: readonly TracedCall[],
@@ -900,11 +940,14 @@ export function buildToolReceiptsFromCalls(
     }
 
     const isCommand = call.tool === "run_command" || call.tool === "remote";
-    const meantState = stateMeantBy(
+    const meantStates = statesMeantBy(
       call.tool,
       parsedInput,
-      isCommand ? text(parsedInput, "command") || call.input : undefined,
+      isCommand ? readable(text(parsedInput, "command") || call.input) : undefined,
     );
+    const looked = whatALookShowed(call, evidence.actionKinds, postConditionStatus === "verified");
+    const nothingThere = call.outcome !== "declined" && call.outcome !== "refused" &&
+      postConditionStatus === "failed" && NOTHING_TO_ACT_ON_RE.test(call.result.slice(0, 400));
 
     return finalizeReceipt({
       receiptId: `rcpt_${idx + 1}_${argsHashSha256.slice(0, 8)}`,
@@ -922,7 +965,9 @@ export function buildToolReceiptsFromCalls(
       ...(evidence.recipients.length > 0 ? { recipients: evidence.recipients } : {}),
       ...(evidence.counts ? { counts: evidence.counts } : {}),
       ...(evidence.namedKinds.length > 0 ? { namedKinds: evidence.namedKinds } : {}),
-      ...(meantState ? { meantState } : {}),
+      ...(meantStates.length > 0 ? { meantStates } : {}),
+      ...(looked ? { looked } : {}),
+      ...(nothingThere ? { nothingThere } : {}),
       ...(isDryRun ? { dryRun: true } : {}),
     });
   });

@@ -80,6 +80,7 @@ import {
 } from "./claimPatterns.ts";
 import { splitAssertionClauses } from "./clauseSplitter.ts";
 import { DEVICE_ACTION_WORDS, DEVICE_WORDS_RE, PUSHED_BACK_RE } from "./deviceActionWords.ts";
+import { kindOfState, statesSaidToBeMade } from "./deviceStates.ts";
 import {
   extractClaimDirectoryHints,
   extractRawFileTargetsFromText,
@@ -1027,12 +1028,39 @@ function extractDirectClauseCompletionClaims(
         claims.push({ kind: "git_branch_switch", targets: normBranch && !["the", "your", "my", "a", "an", "that", "this", "new"].includes(normBranch) ? [normBranch] : [], acceptableKinds: ["git_branch_switch"] });
       }
     }
-    for (const words of DEVICE_WORDS_RE.test(clause) ? DEVICE_ACTION_WORDS : []) {
-      addSpecificOpClaim(words.kind, compiled(`${actorLead}${words.did}|${words.was}`), words.backedBy);
+    if (DEVICE_WORDS_RE.test(clause)) {
+      const before = claims.length;
+      for (const words of DEVICE_ACTION_WORDS) {
+        addSpecificOpClaim(words.kind, compiled(`${actorLead}(?:${words.did})|${words.was}`), words.backedBy);
+      }
+      if (claims.length > before) addStatesSaidToBeMade(claims, clause);
+      const cancelled = claims.find((claim) => claim.kind === "reminder_cancel");
+      const several = cancelled && extractClaimMinCardinality(clause.replace(ALL_OF_THEM_RE, " "), "reminder_cancel");
+      if (several) cancelled.minReceiptCount ??= several;
     }
   }
 
   return claims;
+}
+
+/** He may have had one reminder or five, so "all your reminders" says no number. */
+const ALL_OF_THEM_RE = /\b(?:all|every|each)\b/gi;
+
+/**
+ * "Turned off Wi-Fi and Do Not Disturb": each thing named is a claim of its own, whichever of them
+ * stands next to the verb.
+ */
+function addStatesSaidToBeMade(claims: ExtractedCompletionClaim[], clause: string): void {
+  for (const state of statesSaidToBeMade(clause)) {
+    const kind = kindOfState(state);
+    if (kind === undefined) continue;
+    let claim = claims.find((one) => one.kind === kind);
+    if (!claim) {
+      claim = { kind, targets: [] };
+      claims.push(claim);
+    }
+    (claim.states ??= []).push(state);
+  }
 }
 
 function extractClauseCompletionClaims(
@@ -1217,6 +1245,9 @@ export function analyzeSentenceClauses(rawSentence: string): PositiveClauseAnaly
           !existing.some((c) => c.metric === "testsFailed" && c.value > 0)
         ) {
           delete claim.allowFailedExecution;
+        } else if (existing.some((c) => c.metric === "testsFailed" && c.value > 0)) {
+          // "40 tests passed, 2 failed" claims no run without a failure.
+          claim.allowFailedExecution = true;
         }
       }
     }

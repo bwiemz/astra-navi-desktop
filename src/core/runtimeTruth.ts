@@ -12,7 +12,8 @@ import {
   formatVerifiedReceiptSummary as formatVerifiedReceiptSummaryImpl,
   synthesizeCompletionFromReceipts as synthesizeCompletionFromReceiptsImpl,
 } from "./runtimeTruth/completionSynthesizer.ts";
-import { falseStateAfter } from "./runtimeTruth/falseStates.ts";
+import { falseNewsAfter, falseStateAfter } from "./runtimeTruth/falseStates.ts";
+import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import {
   NO_VERIFIED_MEMORY_SENTINEL as NO_VERIFIED_MEMORY_SENTINEL_IMPL,
   shouldAbstainMemoryRecall as shouldAbstainMemoryRecallImpl,
@@ -28,6 +29,7 @@ import {
   formatClaimLabel,
   inferReceiptActionKinds,
   matchClaimAgainstReceipts,
+  onlyLooked,
   unsettledFailures,
 } from "./runtimeTruth/receiptMatching.ts";
 import {
@@ -48,6 +50,7 @@ import type {
   GuardLines,
   OnnxSpanVerifierAdapter,
   PostConditionAssertion,
+  ReceiptActionKind,
   SpanVerificationResult,
   UngroundedSpan,
   VerifiedToolReceipt,
@@ -211,7 +214,7 @@ export class CpuSpanVerifier {
       verifiedReceipts.length > 0 &&
       verifiedReceipts.every((r) => {
         const kinds = inferReceiptActionKinds(r);
-        return kinds.length > 0 && kinds.every((k) => k === "read_only" || k === "file_read");
+        return kinds.includes("read_only") || (kinds.length > 0 && kinds.every((k) => k === "file_read"));
       });
     // A connector shows her what others did: an order in his mail, a ticket that was closed.
     const readAConnector = verifiedReceipts.some((r) => r.tool.startsWith("mcp:"));
@@ -221,11 +224,14 @@ export class CpuSpanVerifier {
     let hasFailedSuccessClaim = false;
     // How a thing is now is no claim, except right after the call that was to make it so failed.
     const failedChanges = unsettledFailures(receipts);
+    const nothingElseDone = verifiedReceipts.every(onlyLooked);
+    const broughtAbout = verifiedReceipts.flatMap((r) => r.meantStates ?? []);
 
     for (const item of sentences) {
-      const falseState = failedChanges
-        .map((failed) => falseStateAfter(item.sentence, failed, verifiedReceipts.length === 0 || allVerifiedReadOnly))
-        .find(Boolean);
+      const falseState =
+        failedChanges
+          .map((failed) => falseStateAfter(item.sentence, failed, nothingElseDone, broughtAbout))
+          .find(Boolean) ?? falseNewsAfter(item.sentence, broughtAbout);
       if (falseState) {
         const claim: ExtractedCompletionClaim = { kind: falseState.kind, targets: [] };
         hasFailedSuccessClaim ||= allFailed;
@@ -235,7 +241,7 @@ export class CpuSpanVerifier {
           sentence: item.sentence,
           start: item.start,
           end: item.end,
-          reason: `Reported ${falseState.label} as in effect after the call for it failed.`,
+          reason: `Reported ${falseState.label} as in effect though no call brought it about.`,
           kind: "action_claim",
         });
         continue;
@@ -245,7 +251,13 @@ export class CpuSpanVerifier {
         continue;
       }
       if (item.kind === "action_claim") {
-        const { positiveClauses } = analyzeSentenceClauses(item.sentence);
+        const positiveClauses = analyzeSentenceClauses(item.sentence).positiveClauses.flatMap((entry) => {
+          const seen = (kinds: readonly ReceiptActionKind[], targets?: readonly string[]): boolean =>
+            reportsWhatWasSeen(entry.clause.text, kinds, receipts, targets);
+          if (entry.claims.length === 0) return seen([]) ? [] : [entry];
+          const claims = entry.claims.filter((c) => !seen([c.kind, ...(c.acceptableKinds ?? [])], c.targets));
+          return claims.length === 0 ? [] : [{ ...entry, claims }];
+        });
         if (positiveClauses.length > 0) {
           const sentenceRequiresSuccess = positiveClauses.some((entry) =>
             entry.claims.length === 0

@@ -27,6 +27,7 @@ import {
   DEVICE_NEWS_RE,
   PUSHED_BACK_RE,
 } from "./runtimeTruth/deviceActionWords.ts";
+import { reportsWhatWasSeen } from "./runtimeTruth/reports.ts";
 import { extractRawFileTargetsFromText } from "./runtimeTruth/receiptTargets.ts";
 import { inferReceiptActionKinds, unreadEffectMayBack } from "./runtimeTruth/receiptMatching.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -208,6 +209,20 @@ const OPERATION_VERB_TO_RECEIPT_KINDS: readonly {
     allowedKinds: ["message_send"],
   },
   {
+    // A player or a timer that was started says nothing of a machine, a service or a mission.
+    label: "service restart/control",
+    re: /\bstarted\s+(?:[\w-]+\s+){0,3}?research\b|\b(?:re-?started|re-?loaded)\b(?!\s+(?:it|that|this|them|both|everything)\b)(?![^.!?]*\b(?:music|songs?|tracks?|playback|player|playlist|album|videos?|movie|episode|podcast|timers?|alarms?|reminders?)\b)/i,
+    allowedKinds: [
+      "service_restart",
+      "service_reload",
+      "service_start",
+      "service_stop",
+      "build_run",
+      "test_run",
+      "other",
+    ],
+  },
+  {
     label: "service restart/control",
     re: new RegExp(
       String.raw`\b(?:re-?started|re-?loaded|started|stopped(?!\s+(?:talking|speaking|reading|narrating|listening)\b)|killed|terminated|shut(?:-|\s+)down|masked|unmasked|(?:disabled|enabled)\s+(?:the\s+)?(?:${KNOWN_SERVICE_NAMES_PATTERN}|${SERVICE_NOUN_PATTERN}|[a-z][a-z0-9@._-]{1,40}\.service))\b`,
@@ -359,7 +374,9 @@ function findUnverifiedSupplementalOperations(
         if (!rule.re.test(c)) continue;
         const supported =
           rule.allowedKinds.some((k) => receiptKinds.has(k)) ||
-          unreadEffectMayBack(receipts, rule.allowedKinds);
+          switchedOnASkill(c, verifiedReceipts) ||
+          unreadEffectMayBack(receipts, rule.allowedKinds) ||
+          reportsWhatWasSeen(c, rule.allowedKinds, receipts);
         if (!supported && !missing.includes(rule.label)) {
           missing.push(rule.label);
         }
@@ -369,11 +386,22 @@ function findUnverifiedSupplementalOperations(
   return missing;
 }
 
-export function hasSupplementalAffirmativeCompletionClaim(text: string): boolean {
-  return affirms(text, SUPPLEMENTAL_COMPLETION_VERB_RE);
+/** A skill is her own to switch on, which counts as a look: it changes nothing on the computer. */
+function switchedOnASkill(clause: string, receipts: readonly VerifiedToolReceipt[]): boolean {
+  return /\bskills?\b/i.test(clause) && receipts.some((receipt) => receipt.tool === "activate_skill");
 }
 
-function affirms(text: string, claimRe: RegExp): boolean {
+export function hasSupplementalAffirmativeCompletionClaim(
+  text: string,
+  receipts: readonly VerifiedToolReceipt[] = [],
+): boolean {
+  return affirms(text, SUPPLEMENTAL_COMPLETION_VERB_RE, (clause) => {
+    const kinds = OPERATION_VERB_TO_RECEIPT_KINDS.flatMap((rule) => (rule.re.test(clause) ? rule.allowedKinds : []));
+    return reportsWhatWasSeen(clause, kinds, receipts);
+  });
+}
+
+function affirms(text: string, claimRe: RegExp, onlyReports: (clause: string) => boolean = () => false): boolean {
   const clean = text.trim();
   if (!clean) return false;
   const clauses = clean.split(/(?<=[.!?\n;])\s+|\s+—\s+/);
@@ -388,7 +416,7 @@ function affirms(text: string, claimRe: RegExp): boolean {
     ) {
       continue;
     }
-    if (claimRe.test(c)) return true;
+    if (claimRe.test(c) && !onlyReports(c)) return true;
   }
   return false;
 }
@@ -649,7 +677,7 @@ function evaluateUnifiedPostChecks(params: {
   // unverified individual claimed operation!).
   if (!unreceiptedReason && cleanText.length > 0) {
     const hasClaim =
-      hasSupplementalAffirmativeCompletionClaim(cleanText) ||
+      hasSupplementalAffirmativeCompletionClaim(cleanText, sanitizedReceipts) ||
       (sanitizedReceipts.length === 0 && affirms(cleanText, DEVICE_NEWS_RE));
     if (hasClaim && (input.isBackchannel === true || verifiedReceipts.length === 0)) {
       unreceiptedReason =
