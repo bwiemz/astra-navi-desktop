@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { brainFileForServer } from "../src/core/brainFile.ts";
-import { ConfigStore } from "../src/core/config.ts";
+import { ConfigSchema, ConfigStore } from "../src/core/config.ts";
 import type { HardwareProfile } from "../src/core/hardwareTuner.ts";
 import { ModelRouter } from "../src/core/modelRouter.ts";
 import { BRAIN_MODELS, resolveBrain, type BrainModel } from "../src/core/models.ts";
@@ -115,16 +115,13 @@ describe("brain auto and the engine that answers", () => {
     const binary = join(dir, "llama-server");
     if (options.binary !== false) await writeFile(binary, "");
     const config = new ConfigStore(join(dir, "config.json"));
-    await config.update({
+    const { inference } = ConfigSchema.parse({
       inference: {
-        ...config.value.inference,
         localEngine: options.localEngine ?? "auto",
-        managedLlamaServer: {
-          ...config.value.inference.managedLlamaServer,
-          ...(options.binary === false ? {} : { binaryPath: binary }),
-        },
+        managedLlamaServer: options.binary === false ? {} : { binaryPath: binary },
       },
     });
+    await config.update({ inference });
     expect(config.value.brain).toBe("auto");
     let hardware = options.hardware === undefined ? pc(32) : options.hardware;
     const router = new ModelRouter({ userAddress: () => "Commander", home: dir, userName: "test" });
