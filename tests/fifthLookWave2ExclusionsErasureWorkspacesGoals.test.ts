@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -71,6 +72,15 @@ describe("Wave 2 hardening: exclusions, erasure hidden notes & busy journal, Hyp
     mkdirSync(join(ws, "app"), { recursive: true });
     writeFileSync(join(ws, "taxes", "return.txt"), "secret\n", "utf8");
     writeFileSync(join(ws, "app", "index.ts"), "// TODO: cleanup\n", "utf8");
+    // Git has the folder, in a commit and changed since: without a repository it shows nothing.
+    for (const args of [
+      ["init", "-q"],
+      ["add", "."],
+      ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "first"],
+    ]) {
+      execFileSync("git", args, { cwd: ws, stdio: "ignore" });
+    }
+    writeFileSync(join(ws, "taxes", "return.txt"), "secret two\n", "utf8");
 
     const basePolicy = new ExclusionPolicy({
       home: ws,
