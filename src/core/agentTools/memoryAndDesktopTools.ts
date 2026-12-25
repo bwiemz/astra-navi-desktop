@@ -27,6 +27,7 @@ import {
   ownerReferencesOldNoteCrossScript,
   RELATED_MEANING,
 } from "../memoryProvenance.ts";
+import { standingOf } from "../memory/noteStanding.ts";
 import { describeNoteAge } from "../memory/noteSuccession.ts";
 import { mayDisagree } from "../polarity.ts";
 import { TOOLS } from "../permissions.ts";
@@ -45,7 +46,6 @@ import {
   nearNote,
   replacesId,
   shownId,
-  standingOf,
   storedNoteId,
 } from "./memoryHelpers.ts";
 import type { ToolHost } from "./types.ts";
@@ -157,7 +157,12 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               orderedPool.push(m);
             }
             for (const cand of orderedPool) {
-              const standing = standingOf(cand.text, cleanInput.text, addressTerms);
+              const standing = standingOf(
+                cand.text,
+                cleanInput.text,
+                addressTerms,
+                latestOwnerNorm,
+              );
               if (standing.someoneElse) continue;
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
@@ -401,7 +406,12 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             for (const m of sameKindActive) {
               if (supersedeCandidates.length >= 3) break;
               if (seenCandIds.has(m.id)) continue;
-              const standing = standingOf(m.text, cleanInput.text, addressTerms);
+              const standing = standingOf(
+                m.text,
+                cleanInput.text,
+                addressTerms,
+                latestOwnerNorm,
+              );
               if (standing.someoneElse) continue;
               const crossRel = ownerReferencesOldNoteCrossScript(
                 m.text,
@@ -417,7 +427,12 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
 
             let targetToSupersede: Memory | null = null;
             for (const cand of supersedeCandidates.slice(0, 3)) {
-              const standing = standingOf(cand.text, cleanInput.text, addressTerms);
+              const standing = standingOf(
+                cand.text,
+                cleanInput.text,
+                addressTerms,
+                latestOwnerNorm,
+              );
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
                 cleanInput.text,
@@ -426,8 +441,9 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               );
               const polarityDiff =
                 standing.denied || (crossRef && mayDisagree(cleanInput.text, cand.text));
-              const shouldCheckContradiction =
-                unknown !== undefined || ownerCorrectionCue || polarityDiff || crossRef;
+              const isCorrection =
+                unknown !== undefined || ownerCorrectionCue || standing.corrected;
+              const shouldCheckContradiction = isCorrection || polarityDiff || crossRef;
               if (!shouldCheckContradiction) continue;
 
               let contradicts = polarityDiff || (crossRef && ownerCorrectionCue);
@@ -440,11 +456,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                   allowNli: verifier.isNliOnDisk(),
                 });
                 contradicts = verdict.related && verdict.contradicts;
-              } else if (
-                !contradicts &&
-                (ownerCorrectionCue || unknown !== undefined) &&
-                standing.sameMatter
-              ) {
+              } else if (!contradicts && isCorrection && standing.sameMatter) {
                 contradicts = true;
               }
               if (contradicts) {
