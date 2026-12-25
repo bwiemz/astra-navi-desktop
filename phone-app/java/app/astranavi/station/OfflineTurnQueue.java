@@ -9,6 +9,7 @@ import java.security.SecureRandom;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -23,6 +24,7 @@ import org.json.JSONObject;
  */
 final class OfflineTurnQueue {
     private static final String FILE_NAME = "offline_turns.json";
+    /** How many stay here to be read again. One that is not on the PC yet stays whatever their number. */
     private static final int MAX_TURNS = 100;
     private static final Object LOCK = new Object();
     private static final SecureRandom RNG = new SecureRandom();
@@ -110,8 +112,11 @@ final class OfflineTurnQueue {
         synchronized (LOCK) {
             List<Turn> all = readLocked(context);
             all.add(turn);
-            while (all.size() > MAX_TURNS) {
-                all.remove(0);
+            int over = all.size() - MAX_TURNS;
+            for (Iterator<Turn> oldest = all.iterator(); over > 0 && oldest.hasNext(); ) {
+                if (!oldest.next().synced) continue;
+                oldest.remove();
+                over--;
             }
             writeLocked(context, all);
             pendingAfter = countUnsynced(all);
