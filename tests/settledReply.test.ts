@@ -32,11 +32,21 @@ const PRIVATE: Record<string, string> = {
   "a list of them":
     'Okay. [{"type":"function","function":{"name":"secret. x"}}, {"a":"secret"}] Finished now.',
   "one longer than any limit": `Okay. {"tool":"x","arguments":{"t":"${"secret. ".repeat(900)}"}} Finished now.`,
+  "one with a bracket too many":
+    'Okay. {"tool":"x","arguments":[1]],"why":"secret. secret"} Finished now.',
+  "one with a bracket missing": 'Okay. {"name":"x","arguments":{"a":["secret. x"}} Finished now.',
   "a system block": "Okay. [SYSTEM secret note. Do not say secret. This] Finished now.",
   "one with brackets in it": "Okay. [SYSTEM_PROMPT: secret [a. b] secret] Finished now.",
   "one longer than its old limit": `Okay. [TOOL ${"secret. ".repeat(40)}] Finished now.`,
+  "one with other blocks in it":
+    'Okay. [SYSTEM {"tool":"] secret. x"} <tool_call>] secret</tool_call> ```] secret``` secret] Finished now.',
+  "one with reasoning in it": "Okay. [SYSTEM <think>x] secret. x</think> secret] Finished now.",
   "a system element": "Okay. <<SYS>>secret. secret<</SYS>> Finished now.",
+  "one with reasoning in the middle":
+    "Okay. <<SYS>><think>x<</SYS>> secret</think> secret<</SYS>> Finished now.",
   "a tool element": 'Okay. <tool_call id="1">{"x":"secret. secret"}</tool_call > Finished now.',
+  "a tool element with reasoning in it":
+    "Okay. <tool_call><think>x</tool_call> secret</think> secret</tool_call> Finished now.",
   "a function element": "Okay. <function_call>open secret. Quickly.</function_call> Finished now.",
   reasoning: "Okay. <think>secret. More secret <|turn_eos|> secret</think> Finished now.",
   "reasoning by its other name": "Okay. <THINKING>secret. secret</thinking> Finished now.",
@@ -45,8 +55,12 @@ const PRIVATE: Record<string, string> = {
   "the name of a server's tool": "Okay. mcp:secret.tool-secret Finished now.",
   "the app's marks":
     "Okay. [your notes] [HOUSEHOLD:secret] [EXTERNAL:untrusted secret.com] Finished now.",
+  "a mark with a tool call in it":
+    'Okay. [OWNER: {"tool":"] secret. x"} <think>] secret</think> secret] Finished now.',
   "a turn that is not hers": "Okay. Finished now.\n\nCaptain: [ship's clock] secret. More secret.",
   "what follows her last word": "Okay. Finished now.<|turn_eos|> secret. More secret.",
+  "what follows it in the middle of a tag":
+    "Okay. Finished now. [mood:<|turn_eos|> secret [event] secret. More secret.",
 };
 
 describe("the private parts of a reply", () => {
@@ -98,6 +112,7 @@ describe("everything else in a reply", () => {
     "Captain, listen\nUser guides are here\nCaptain",
     'The answer is {"city": "Rome", "id": 3, "name": "Sam"} [a [b] c].',
     "[Note that this one is opened. It goes on and on. It never ends",
+    'See [the {x} of it], {"a": 1] and {"b": [2]], and [this one.',
     "Use `code` and ``two``, x<y>z, <b>bold</b> </p>",
     "时间到了。「好的」、我们走吧！",
   ];

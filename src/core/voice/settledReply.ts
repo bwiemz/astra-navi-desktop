@@ -7,7 +7,9 @@
  * then. What is handed out is settled: nothing that comes later can change it, and it does not
  * depend on where the stream was cut. Cutting it into sentences and clauses comes afterwards.
  *
- * A block that never ends runs to the end of the reply, and so does the beginning of one.
+ * A block that never ends runs to the end of the reply, and so does the beginning of one. What
+ * begins inside a block ends before it does: a bracket in a tool call does not close the
+ * `[SYSTEM ...]` around it. Only code and JSON hold nothing but themselves.
  */
 
 export const REALTIME_VENUS_TURN_EOS_TOKEN = "<|turn_eos|>" as const;
@@ -34,6 +36,12 @@ const CONTROL_WORDS = ["system", "tool_call", "tool", "gbnf", "exec", "mcp10_byp
 const CONTROL_BLOCK_RE = /^\[\s*\/?(?:system|tool_call|tool|gbnf|exec|mcp10_bypass)(?![a-z])/i;
 /** "[Tools: ...]", which only counts when it is closed soon. */
 const CONTROL_LIKE_RE = /^\[(?:system|tool|gbnf|exec|mcp10_bypass)[^\]]{0,120}\]/i;
+const CONTROL_LIKE_START_RE = /^\[(?:system|tool|gbnf|exec|mcp10_bypass)/i;
+/** The beginning of a tag that is not said, and what may stand in one and is read by itself. */
+const TAG_START_RE =
+  /^\[(?:system|tool|gbnf|exec|mcp10_bypass|\s*[a-z0-9_-]{2,24}\s*:|pause\s|\[\s*[a-z]{0,14}\s*$)/i;
+const OTHER_BLOCK_RE =
+  /<(?:think|thinking|tool_calls?|function_calls?)[\s:=/>]|<\|turn_eos\|>|```|\{/i;
 const MOOD_RE = /^\[\[\s*([a-z]{3,14})\s*\]\]/i;
 const HINT_RE = /^\[\s*(mood|tempo|energy)\s*:\s*([a-z0-9._-]{1,20})\s*\]/i;
 const DIRECTIVE_RE = /^\[\s*[a-z0-9_-]{2,24}\s*:[^\]]{1,80}\]/i;
@@ -74,9 +82,8 @@ const PRIVATE_ELEMENTS = [
   "function_call",
   "function_calls",
 ] as const;
-const ELEMENT_OPEN_RE =
-  /^<(think|thinking|tool_calls?|function_calls?)(?:\/?>|(?![\w/])[^>]*>|\/[^>]*>)/i;
-const ELEMENT_OPENING_RE = /^<(?:think|thinking|tool_calls?|function_calls?)(?!\w)[^>]*$/i;
+const ELEMENT_OPEN_RE = /^<(think|thinking|tool_calls?|function_calls?)(?:[\s:=/][^>]*)?>/i;
+const ELEMENT_OPENING_RE = /^<(?:think|thinking|tool_calls?|function_calls?)(?:[\s:=/][^>]*)?$/i;
 const ELEMENT_CLOSE_RE = /^<\/(?:think|thinking|tool_calls?|function_calls?)\s*>/i;
 const ELEMENT_CLOSING_RE = /^<\/(?:think|thinking|tool_calls?|function_calls?)\s*$/i;
 const TOKEN_RE = /^<\|[a-z0-9_:-]{1,40}\|>/i;
@@ -84,6 +91,8 @@ const TOKEN_START_RE = /^<\|[a-z0-9_:-]{0,40}\|?$/i;
 const SYS_OPEN = "<<sys>>";
 const SYS_CLOSE = "<</sys>>";
 const FENCE = "```";
+/** An end that stands farther apart than this is none. */
+const LONGEST_END = 64;
 const MCP_NAME_RE = /^mcp:[a-z0-9_-]{1,32}\.[a-z0-9_-]{1,48}\b/i;
 const MCP_START_RE = /^mcp:[a-z0-9_-]{0,32}(?:\.[a-z0-9_-]{0,48})?$/i;
 
@@ -111,32 +120,19 @@ const MAY_BEGIN = /[<[{`\n]|\bmcp:|\bm(?:cp?)?$/gi;
 const startsOneOf = (options: readonly string[], written: string): boolean =>
   options.some((option) => option.startsWith(written));
 
-/** How many characters at the end of `text` may be the beginning of `closer`. */
-function beginningAtEnd(text: string, closer: string): number {
-  for (let length = Math.min(closer.length - 1, text.length); length > 0; length -= 1) {
-    if (closer.startsWith(text.slice(-length).toLowerCase())) return length;
-  }
-  return 0;
-}
-
-/** Reads brackets to the one that closes them all, a stretch at a time. */
-class Nest {
+/** Reads a JSON object, or a list of them, to its end, a stretch at a time. */
+class JsonReader {
   /** Null while it may still turn out to be anything. */
   verdict: "plain" | "tool" | null = null;
   closed = false;
-  private readonly json: boolean;
-  private depth = 0;
+  /** The brackets still open, outermost first. */
+  private open = "";
   private inString = false;
   private escaped = false;
   private lastString = "";
   /** What must come next for this to be JSON at all, until its first key has been read. */
-  private expects: "bracket" | "string" | "colon" | null;
+  private expects: "bracket" | "string" | "colon" | null = "bracket";
   private firstKey = false;
-
-  constructor(json: boolean) {
-    this.json = json;
-    this.expects = json ? "bracket" : null;
-  }
 
   read(char: string): void {
     if (this.inString) {
@@ -151,27 +147,35 @@ class Nest {
       this.verdict = "plain";
       return;
     }
-    if (this.json && char === '"') {
+    if (char === '"') {
       this.inString = true;
       this.lastString = "";
       return;
     }
-    if (char === "[" || (this.json && char === "{")) {
-      this.depth += 1;
+    if (char === "[" || char === "{") {
+      this.open += char;
       this.firstKey = char === "{";
-    } else if (char === "]" || (this.json && char === "}")) {
-      this.depth -= 1;
-      this.firstKey = false;
-      if (this.depth <= 0) {
-        this.closed = true;
-        this.verdict ??= "plain";
-      }
+    } else if (char === "]" || char === "}") {
+      this.close(char);
     } else if (char === ":" && this.lastString !== "") {
       const key = this.lastString.toLowerCase().replaceAll("_", "");
       if (TOOL_KEYS.has(key) || (this.firstKey && FIRST_TOOL_KEYS.has(key))) this.verdict = "tool";
       this.firstKey = false;
     }
     this.lastString = "";
+  }
+
+  /** One too many does not end a tool call: a model that miscounts goes on with the next key. */
+  private close(char: "]" | "}"): void {
+    this.firstKey = false;
+    if (char === "}") {
+      if (this.open.includes("{")) this.open = this.open.slice(0, this.open.lastIndexOf("{"));
+    } else if (this.open.endsWith("[")) {
+      this.open = this.open.slice(0, -1);
+    } else this.verdict ??= "plain";
+    if (this.open !== "") return;
+    this.closed = true;
+    this.verdict ??= "plain";
   }
 
   private goesOnAsJson(char: string): boolean {
@@ -198,18 +202,29 @@ type Block =
   | { readonly kind: "element"; readonly name: string }
   | { readonly kind: "sys" }
   | { readonly kind: "fence" }
-  | { readonly kind: "nest"; readonly nest: Nest }
+  | { readonly kind: "json"; readonly json: JsonReader }
+  /** `[SYSTEM ...]` and its kind, with brackets in it. */
+  | { readonly kind: "bracket"; depth: number }
   /** Everything there still is. */
   | { readonly kind: "rest" };
 
+interface Opening {
+  readonly take: number;
+  readonly as: Block;
+}
+
 type Decision =
   | "wait"
+  | Opening
   | { readonly take: number; readonly as: "text" }
   | { readonly take: number; readonly as: "nothing"; readonly hint?: SpeechHint }
-  | { readonly take: number; readonly as: "over" }
-  | { readonly take: number; readonly as: Block };
+  | { readonly take: number; readonly as: "over" };
 
 const ONE_CHARACTER: Decision = { take: 1, as: "text" };
+const A_BRACKET = (): Decision => ({ take: 1, as: { kind: "bracket", depth: 1 } });
+
+const isReasoning = (block: Block): boolean =>
+  block.kind === "element" && block.name.startsWith("think");
 
 export interface SettledReplyOptions {
   /**
@@ -223,9 +238,10 @@ export class SettledReply {
   private readonly keepsOwnTags: boolean;
   /** Written and not yet decided. */
   private held = "";
-  private inside: Block | null = null;
+  /** The blocks that have not ended, outermost first. */
+  private readonly inside: Block[] = [];
   /** The JSON `held` begins with, as far as it has been read, while it is undecided. */
-  private json: { readonly nest: Nest; read: number } | null = null;
+  private json: { readonly reader: JsonReader; read: number } | null = null;
   private last = "";
   private isOver = false;
 
@@ -249,7 +265,7 @@ export class SettledReply {
 
   reset(): void {
     this.held = "";
-    this.inside = null;
+    this.inside.length = 0;
     this.json = null;
     this.last = "";
     this.isOver = false;
@@ -257,7 +273,7 @@ export class SettledReply {
 
   /** Whether text is held back that may still be handed out. */
   get holdsText(): boolean {
-    return this.inside === null && this.held.trim() !== "";
+    return this.inside.length === 0 && this.held.trim() !== "";
   }
 
   private settle(ended: boolean): SettledStretch[] {
@@ -272,14 +288,19 @@ export class SettledReply {
       out.push({ raw, text, dropped: false, ...more });
     };
     while (!this.isOver && this.held !== "") {
-      if (this.inside) {
-        const { length, done, over } = this.readInside(this.inside, ended);
-        const kept = this.inside.kind === "fence" && this.keepsOwnTags;
-        const secret = this.inside.kind === "element" && this.inside.name.startsWith("think");
-        handOut(length, kept ? this.held.slice(0, length) : "", secret ? { raw: "" } : {});
-        if (done) this.inside = null;
-        if (over) this.takeTurnOver(handOut);
-        if (!done && !over) break;
+      const block = this.inside.at(-1);
+      if (block) {
+        const { length, next } = this.readInside(block, ended);
+        const kept = block.kind === "fence" && this.keepsOwnTags && this.inside.length === 1;
+        const text = kept ? this.held.slice(0, length) : "";
+        handOut(length, text, isReasoning(block) ? { raw: "" } : {});
+        if (next === "wait") break;
+        if (next === "over") this.takeTurnOver(handOut);
+        else if (next === "close") this.inside.pop();
+        else {
+          this.inside.push(next.as);
+          handOut(next.take, "", isReasoning(next.as) ? { raw: "" } : {});
+        }
         continue;
       }
       MAY_BEGIN.lastIndex = at;
@@ -303,17 +324,15 @@ export class SettledReply {
       } else if (decision.as === "nothing") {
         handOut(take, " ", { dropped: true, ...(decision.hint ? { hint: decision.hint } : {}) });
       } else {
-        this.inside = decision.as;
-        const { kind } = decision.as;
-        if (kind === "fence" && this.keepsOwnTags) handOut(take, FENCE);
-        else if (kind === "element" && decision.as.name.startsWith("think")) {
-          handOut(take, "", { raw: "", dropped: true });
-        } else handOut(take, " ", { dropped: true });
+        this.inside.push(decision.as);
+        if (decision.as.kind === "fence" && this.keepsOwnTags) handOut(take, FENCE);
+        else if (isReasoning(decision.as)) handOut(take, "", { raw: "", dropped: true });
+        else handOut(take, " ", { dropped: true });
       }
       this.json = null;
     }
     // What is before `at` is settled, what is after it may be the beginning of something.
-    if (!this.inside) handOut(at, this.held.slice(0, at));
+    if (this.inside.length === 0) handOut(at, this.held.slice(0, at));
     return out;
   }
 
@@ -323,68 +342,77 @@ export class SettledReply {
     handOut(REALTIME_VENUS_TURN_EOS_TOKEN.length, " ", { over: true });
     this.isOver = true;
     this.held = "";
-    this.inside = null;
+    this.inside.length = 0;
   }
 
-  /** How much of `held` belongs to the block, and whether that is its end or the reply's. */
+  /** How much of `held` belongs to the block, and what comes then. */
   private readInside(
     block: Block,
     ended: boolean,
-  ): { length: number; done: boolean; over: boolean } {
-    const text = this.held;
-    if (block.kind === "nest") {
-      const read = this.readNest(block.nest, 0, ended, () => block.nest.closed);
-      return { length: read.to, done: block.nest.closed, over: read.over };
+  ): { length: number; next: "wait" | "close" | "over" | Opening } {
+    let at = 0;
+    while (at < this.held.length) {
+      const char = this.held[at] ?? "";
+      if (char === "<" && !isReasoning(block)) {
+        // Reasoning may speak of the mark; anywhere else it ends the reply.
+        const mark = REALTIME_VENUS_TURN_EOS_TOKEN;
+        const there = this.held.slice(at, at + mark.length).toLowerCase();
+        if (there === mark) return { length: at, next: "over" };
+        if (!ended && mark.startsWith(there)) return { length: at, next: "wait" };
+      }
+      if (block.kind === "json") {
+        block.json.read(char);
+        at += 1;
+        if (block.json.closed) return { length: at, next: "close" };
+        continue;
+      }
+      const found = this.decideInside(block, char, at, ended);
+      if (found === "wait") return { length: at, next: "wait" };
+      this.json = null;
+      if (found === "text") {
+        at += 1;
+        continue;
+      }
+      const { take, as } = found;
+      if (as === "close") return { length: at + take, next: "close" };
+      if (as !== "nothing") return { length: at, next: { take, as } };
+      at += take;
     }
-    const lower = text.toLowerCase();
-    let from = -1;
-    let to = -1;
-    let waiting = 0;
-    if (block.kind === "element") {
-      const closer = `</${block.name}`;
-      const close = new RegExp(`${closer}\\s*>`).exec(lower);
-      from = close?.index ?? -1;
-      to = close ? close.index + close[0].length : -1;
-      const closing = new RegExp(`${closer}\\s*$`).exec(lower);
-      waiting = closing ? closing[0].length : beginningAtEnd(lower, closer);
-    } else if (block.kind !== "rest") {
-      const closer = block.kind === "sys" ? SYS_CLOSE : FENCE;
-      from = lower.indexOf(closer);
-      to = from === -1 ? -1 : from + closer.length;
-      waiting = beginningAtEnd(lower, closer);
-    }
-    // Reasoning may speak of the mark; anywhere else it ends the reply.
-    const reasoning = block.kind === "element" && block.name.startsWith("think");
-    const over = reasoning ? -1 : lower.indexOf(REALTIME_VENUS_TURN_EOS_TOKEN);
-    if (over !== -1 && (from === -1 || over < from))
-      return { length: over, done: false, over: true };
-    if (to !== -1) return { length: to, done: true, over: false };
-    if (ended) return { length: text.length, done: true, over: false };
-    if (!reasoning)
-      waiting = Math.max(waiting, beginningAtEnd(lower, REALTIME_VENUS_TURN_EOS_TOKEN));
-    return { length: text.length - waiting, done: false, over: false };
+    return { length: at, next: ended ? "close" : "wait" };
   }
 
-  /** Reads on in a nest from `from` until `enough`, the end of the turn or the end of the text. */
-  private readNest(
-    nest: Nest,
-    from: number,
+  /** What stands at `at` in the block: its end, the beginning of another one in it, or neither. */
+  private decideInside(
+    block: Block,
+    char: string,
+    at: number,
     ended: boolean,
-    enough: () => boolean,
-  ): { to: number; over: boolean } {
-    const text = this.held;
-    let to = from;
-    while (to < text.length && !enough()) {
-      const char = text[to] ?? "";
-      if (char === "<") {
-        const rest = text.slice(to, to + REALTIME_VENUS_TURN_EOS_TOKEN.length).toLowerCase();
-        if (rest === REALTIME_VENUS_TURN_EOS_TOKEN) return { to, over: true };
-        if (!ended && REALTIME_VENUS_TURN_EOS_TOKEN.startsWith(rest)) break;
-      }
-      nest.read(char);
-      to += 1;
+  ): "text" | "wait" | { readonly take: number; readonly as: "nothing" | "close" | Block } {
+    if (block.kind === "bracket" && (char === "[" || char === "]")) {
+      block.depth += char === "[" ? 1 : -1;
+      return block.depth === 0 ? { take: 1, as: "close" } : "text";
     }
-    return { to, over: false };
+    if (char !== "<" && char !== "`" && char !== "{") return "text";
+    const lower = this.held.slice(at, at + LONGEST_END).toLowerCase();
+    const mayGoOn = !ended && at + lower.length === this.held.length;
+    if (block.kind === "element") {
+      const closer = `</${block.name}`;
+      const close = new RegExp(`^${closer}\\s*(>?)`).exec(lower);
+      if (close?.[1]) return { take: close[0].length, as: "close" };
+      if (mayGoOn && (closer.startsWith(lower) || close?.[0] === lower)) return "wait";
+      // Of the elements only reasoning has others in it.
+      if (isReasoning(block) || !"<think".startsWith(lower.slice(0, 6))) return "text";
+    } else if (block.kind === "sys" || block.kind === "fence") {
+      const closer = block.kind === "sys" ? SYS_CLOSE : FENCE;
+      if (lower.startsWith(closer)) return { take: closer.length, as: "close" };
+      if (mayGoOn && closer.startsWith(lower)) return "wait";
+      if (block.kind === "fence") return "text";
+    } else if (block.kind === "rest") return "text";
+    const decision = this.decide(this.held.slice(at), at, ended);
+    if (decision === "wait") return "wait";
+    if (decision.as === "text") return "text";
+    // The end of the reply has been looked for before.
+    return { take: decision.take, as: decision.as === "over" ? "nothing" : decision.as };
   }
 
   /** What the text beginning with `text`, at `at` in `held`, turns out to be. */
@@ -445,35 +473,44 @@ export class SettledReply {
 
   /** Null when this is no JSON object, nor a list of them. */
   private decideJson(at: number, ended: boolean): Decision | null {
-    const json = (this.json ??= { nest: new Nest(true), read: 0 });
-    const { nest } = json;
-    const read = this.readNest(nest, at + json.read, ended, () => nest.verdict !== null);
-    json.read = read.to - at;
-    if (nest.verdict === "plain") return null;
-    if (nest.verdict === "tool") {
-      return { take: json.read, as: nest.closed ? "nothing" : { kind: "nest", nest } };
+    const json = (this.json ??= { reader: new JsonReader(), read: 0 });
+    const { reader } = json;
+    let over = false;
+    while (reader.verdict === null && at + json.read < this.held.length) {
+      const from = at + json.read;
+      const there = this.held.slice(from, from + REALTIME_VENUS_TURN_EOS_TOKEN.length);
+      over = there.toLowerCase() === REALTIME_VENUS_TURN_EOS_TOKEN;
+      if (over) break;
+      if (!ended && REALTIME_VENUS_TURN_EOS_TOKEN.startsWith(there.toLowerCase())) return "wait";
+      reader.read(this.held[from] ?? "");
+      json.read += 1;
+    }
+    if (reader.verdict === "plain") return null;
+    if (reader.verdict === "tool") {
+      return { take: json.read, as: reader.closed ? "nothing" : { kind: "json", json: reader } };
     }
     // Half an object at the end of a reply: there is no telling what it was going to be.
-    if (read.over || ended) return { take: json.read, as: "nothing" };
-    return "wait";
+    return over || ended ? { take: json.read, as: "nothing" } : "wait";
   }
 
   private decideBracket(all: string, ended: boolean): Decision {
-    const text = all.slice(0, LONGEST_TAG + 1);
+    const text = all.slice(0, LONGEST_TAG);
     const start = text.replace(/^\[\s*\/?/, "[").toLowerCase();
     const mayBeControl = startsOneOf(
       CONTROL_WORDS.map((word) => `[${word}`),
       start,
     );
-    if (CONTROL_BLOCK_RE.test(text) && (ended || !mayBeControl)) {
-      const nest = new Nest(false);
-      nest.read("[");
-      return { take: 1, as: { kind: "nest", nest } };
-    }
+    if (CONTROL_BLOCK_RE.test(text) && (ended || !mayBeControl)) return A_BRACKET();
     const end = text.indexOf("]");
+    const other = OTHER_BLOCK_RE.exec(text);
+    if (other && (end === -1 || other.index < end)) {
+      const before = text.slice(0, other.index);
+      const isTag = this.keepsOwnTags ? CONTROL_LIKE_START_RE : TAG_START_RE;
+      return isTag.test(before) ? A_BRACKET() : ONE_CHARACTER;
+    }
     const closed = end !== -1 && (end + 1 < text.length || !text.startsWith("[["));
     if (!closed && !ended && text.length < LONGEST_TAG) return "wait";
-    if (end !== -1 && end < LONGEST_TAG) {
+    if (end !== -1) {
       const nothing = (found: RegExpExecArray | null, hint?: SpeechHint): Decision | null =>
         found ? { take: found[0].length, as: "nothing", ...(hint ? { hint } : {}) } : null;
       const controlLike = nothing(CONTROL_LIKE_RE.exec(text));
