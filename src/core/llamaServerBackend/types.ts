@@ -509,6 +509,8 @@ export interface ManagedLlamaServerBackendOptions {
   rpcTunnelManager?: LlamaRpcTunnelManager;
   /** Optional Phase v5.3 `LMCache`/DSA/PLE Host-RAM KV Cache Tier Manager with compartment isolation. */
   hostRamKvTierManager?: HostRamKvTierManager;
+  /** Whether any adapter is active at all; false spares hashing the model file for one. */
+  hasActiveLora?: () => Promise<boolean>;
   /** Optional async/sync resolver supplying the active Ed25519-verified SDFT LoRA GGUF adapter path. */
   resolveActiveLora?: (context?: {
     modelPath: string;

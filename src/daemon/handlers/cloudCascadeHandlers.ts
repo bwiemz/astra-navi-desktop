@@ -404,6 +404,17 @@ export function createCloudCascadeHandlers(
               dataDir: deps.dataPath,
             };
           },
+          hasActiveLora: async () => {
+            try {
+              const project = await deps.getProjectLoraAdapters?.()?.getStatusSnapshot();
+              if (project && project.adapters.length > 0) return true;
+              const epoch = await getSdftEpochManager().checkActiveEpochForBaseModel({});
+              return epoch.storedActiveEpochId !== null;
+            } catch {
+              // Locked, or unreadable: `resolveActiveLora` finds none either.
+              return false;
+            }
+          },
           resolveActiveLora: async (ctx) => {
             try {
               const projectLora = deps.getProjectLoraAdapters?.();
