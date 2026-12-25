@@ -14,6 +14,10 @@ import type {
   AttachedPresenceSnapshot,
 } from "../../daemon/attachedClient.ts";
 import type { AstraDaemon } from "../../daemon/runtime.ts";
+import {
+  describeDamagedNotes,
+  FORGET_CONVERSATIONS_DETAIL,
+} from "../../shared/erasureSurfaceSummary.ts";
 import { questionFactRows, type QuestionFacts } from "../../shared/questionFacts.ts";
 import type { PluginSandboxPlatformSummary } from "../../shared/wasmPluginSandbox.ts";
 import {
@@ -203,20 +207,31 @@ export async function confirmAndForgetConversations(deps: {
   daemon: AstraDaemon | null;
   sendToWindow: (channel: string, payload?: unknown) => void;
 }): Promise<void> {
-  if (deps.attachedMode && deps.attachedClient) {
+  const agreed = async (message: string): Promise<boolean> => {
     const { response } = await dialog.showMessageBox({
       type: "question",
       buttons: ["Forget them", "Cancel"],
       defaultId: 1,
       cancelId: 1,
-      message: "Forget all past exchanges?",
-      detail:
-        "The word-for-word record of what you two have said is erased from this computer, with the unfinished matters and what she held for later. Older copies of her data that an update or a restore left are deleted whole. What she has learned (her notes) is kept. This cannot be undone.",
+      message,
+      detail: FORGET_CONVERSATIONS_DETAIL,
     });
-    if (response !== 0) return;
+    return response === 0;
+  };
+  const tellOfDamagedNotes = async (copies = 0): Promise<void> => {
+    if (copies === 0) return;
+    await dialog.showMessageBox({
+      type: "info",
+      message: "Your past exchanges are forgotten",
+      detail: describeDamagedNotes(copies),
+    });
+  };
+  if (deps.attachedMode && deps.attachedClient) {
+    if (!(await agreed("Forget all past exchanges?"))) return;
     // When it cannot finish, the daemon itself says what the window should let go of.
-    await deps.attachedClient.forgetConversations();
+    const { damagedNotes } = await deps.attachedClient.forgetConversations();
     deps.sendToWindow("chat:forgotten");
+    await tellOfDamagedNotes(damagedNotes);
     return;
   }
   const archive = deps.daemon?.getArchive();
@@ -224,22 +239,15 @@ export async function confirmAndForgetConversations(deps: {
     await deps.daemon?.forgetPastExchanges();
     return;
   }
-  const { response } = await dialog.showMessageBox({
-    type: "question",
-    buttons: ["Forget them", "Cancel"],
-    defaultId: 1,
-    cancelId: 1,
-    message: `Forget all ${archive.count} past exchanges?`,
-    detail:
-      "The word-for-word record of what you two have said is erased from this computer, with the unfinished matters and what she held for later. Older copies of her data that an update or a restore left are deleted whole. What she has learned (her notes) is kept. This cannot be undone.",
-  });
-  if (response !== 0) return;
+  if (!(await agreed(`Forget all ${archive.count} past exchanges?`))) return;
+  let damagedNotes: number | undefined;
   try {
-    await deps.daemon?.forgetPastExchanges();
+    damagedNotes = (await deps.daemon?.forgetPastExchanges())?.damagedNotes;
   } finally {
     // Also when a file still in use is named: what the window shows is forgotten either way.
     deps.sendToWindow("chat:forgotten");
   }
+  await tellOfDamagedNotes(damagedNotes);
 }
 
 export async function setQuietForOneHourHelper(deps: {

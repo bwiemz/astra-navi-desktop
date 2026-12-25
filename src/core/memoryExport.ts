@@ -117,7 +117,7 @@ function isValidIsoTimestamp(raw: unknown): boolean {
 }
 
 function sanitizeMemoryForExport(memory: Memory): Memory {
-  return {
+  const exported: Memory = {
     ...memory,
     text: withoutSecrets(memory.text),
     points: memory.points.map((p) => withoutSecrets(p)),
@@ -128,6 +128,9 @@ function sanitizeMemoryForExport(memory: Memory): Memory {
     ...(memory.field ? { field: withoutSecrets(memory.field) } : {}),
     ...(memory.value ? { value: withoutSecrets(memory.value) } : {}),
   };
+  // Times of messages that are kept here only.
+  delete exported.madeOf;
+  return exported;
 }
 
 function sanitizeEdgeForExport(edge: BiTemporalEdge): BiTemporalEdge {

@@ -745,6 +745,9 @@ export async function startAstraDaemon(self: DaemonRuntimeHost): Promise<void> {
       () => undefined,
     );
 
+    // Before anything new is said or written up. Here, as only one daemon has the folder by now.
+    await self.brain?.finishForgetsLeft();
+
     // Started before the background services: the idle dreaming and connectivity timers
     // start only on a started daemon, so with this after them, ones the user turned on in an
     // earlier session never ran after a restart.

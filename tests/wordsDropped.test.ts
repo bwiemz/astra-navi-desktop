@@ -108,6 +108,7 @@ describe("a list of things", () => {
     const words = listOfWords<string>({
       all: () => items,
       words: (item) => [item],
+      at: () => 1,
       remove: (gone) => (items = items.filter((item) => !gone.has(item))),
       save: () => {
         if (busy) return Promise.reject(new Error("EBUSY"));
@@ -136,6 +137,7 @@ describe("a list of things", () => {
       listOfWords<string>({
         all: () => other,
         words: (item) => [item],
+        at: () => 1,
         remove: () => void other.pop(),
       }),
     );

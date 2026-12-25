@@ -159,6 +159,15 @@ describe("PureStringMemo", () => {
 });
 
 describe("remembered text work hands out copies", () => {
+  it("PureStringMemo: works a text out again once it was cleared, and not before", () => {
+    const memo = new PureStringMemo<number>(8);
+    let worked = 0;
+    const ask = (): number => memo.get("Call Marten", () => (worked += 1));
+    expect([ask(), ask()]).toEqual([1, 1]);
+    memo.clear();
+    expect([ask(), ask()]).toEqual([2, 2]);
+  });
+
   it("extractMemoryPathRefs: changing a result does not change the next one", () => {
     const memory = { sourceExcerpt: "see ~/.ssh/notes.txt and /etc/passwd", tags: ["x"] };
     const first = extractMemoryPathRefs(memory);

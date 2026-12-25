@@ -187,7 +187,7 @@ import {
 import type { HeardAudioFormat } from "../core/voice/heardAudio.ts";
 import type { WorkflowRecorder } from "../core/workflowRecorder.ts";
 import type { WorkflowRunner } from "../core/workflowRunner.ts";
-import type { BrainEvent, StageEmbodimentConfig } from "../shared/ipc.ts";
+import type { BrainEvent, ConversationsForgotten, StageEmbodimentConfig } from "../shared/ipc.ts";
 import {
   resolveLocalIpcPrincipal,
   type DaemonIpcServer,
@@ -1491,7 +1491,7 @@ export class AstraDaemon {
    * first and has ended before anything is erased; left to finish, it would be put on
    * record again the moment after. What she has learned (her notes) is kept.
    */
-  async forgetPastExchanges(): Promise<void> {
+  async forgetPastExchanges(): Promise<ConversationsForgotten> {
     return forgetDaemonPastExchanges(this.runtimeHost());
   }
 

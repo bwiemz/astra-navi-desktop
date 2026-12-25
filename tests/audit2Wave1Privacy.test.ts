@@ -469,6 +469,7 @@ describe("Audit 2 Wave 1 — Privacy, Erasure, Taint, Screen Masking & Sandbox I
           isSessionLocalOnly: () => false,
         },
         config: { value: { character: { userAddress: "" } } },
+        historyFile: join(root, "conversation.json"),
       },
       toldAsleep: [],
       exchangeTaints: [

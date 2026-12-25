@@ -1,4 +1,6 @@
 import { olderCopies, type WordStores } from "../../core/erasurePlaces.ts";
+import { forgetTextsCheckedForRefs } from "../../core/exclusionPolicy/refExtraction.ts";
+import { talkWordForWord } from "../../core/talkWordForWord.ts";
 import { missionsPassedOn, talkPassedOn } from "../../core/sync/wordsPassedOn.ts";
 import { rowsOfWords } from "../../core/wordsInRows.ts";
 import { allWords, type WordsKept } from "../../core/wordsKept.ts";
@@ -8,14 +10,22 @@ function together(...stores: readonly (WordsKept | null | undefined)[]): WordsKe
   return allWords(...stores.filter((words) => words != null));
 }
 
-/** Her notes of the night, and the summary for the morning she wrote from them. */
-function nightNotes(self: DaemonRuntimeHost): WordsKept {
-  const rows = rowsOfWords(() => self.store, { table: "dreaming_journal", key: "id" });
+/** Texts checked of late for paths and links: nothing is kept there, only found faster again. */
+const CHECKED_OF_LATE: WordsKept = {
+  find: () => Promise.resolve([]),
+  drop: () => {
+    forgetTextsCheckedForRefs();
+    return Promise.resolve({ dropped: 0 });
+  },
+};
+
+/** With what she wrote at night goes the summary for the morning she made from it. */
+function writtenAtNight(self: DaemonRuntimeHost, words: WordsKept): WordsKept {
   return {
-    find: (erased) => rows.find(erased),
+    find: (erased) => words.find(erased),
     drop: (erased) => {
       self.memoryDreamer?.clearVolatileState();
-      return rows.drop(erased);
+      return words.drop(erased);
     },
   };
 }
@@ -31,6 +41,7 @@ export function daemonWordStores(self: DaemonRuntimeHost): WordStores {
     unfinishedMatters: self.openLoops?.words ?? null,
     heldForLater: self.heldForLater?.words ?? null,
     justNow: together(
+      CHECKED_OF_LATE,
       self.brain?.getEvidenceStancePolicy().words,
       self.semanticCache?.words,
       self.handoffContinuity?.words,
@@ -41,10 +52,17 @@ export function daemonWordStores(self: DaemonRuntimeHost): WordStores {
       self.tacticalOfficer?.words,
       self.v5Handlers.roomProtocols.getElicitationController().words,
     ),
+    wordForWord: writtenAtNight(
+      self,
+      talkWordForWord({ store: () => self.store, memory: () => self.memoryStore }),
+    ),
     repliesRecord: together(self.traces.words, self.awayTraces.words, self.traceFile.words),
     trainingExamples: self.trainingSink.words,
     failover: self.v5Handlers.homeCluster.getFailoverController().words,
-    nightNotes: nightNotes(self),
+    nightNotes: writtenAtNight(
+      self,
+      rowsOfWords(() => self.store, { table: "dreaming_journal", key: "id" }),
+    ),
     reminders: self.reminders?.words ?? null,
     timers: self.fastVoiceTimers?.words ?? null,
     agenda: self.agenda?.words ?? null,

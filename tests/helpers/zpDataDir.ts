@@ -196,7 +196,8 @@ interface Prompted {
 export function scriptModel(daemon: AstraDaemon): { onPrompt(prompt: Prompted): Promise<string> } {
   const engine = daemon.getEngine();
   if (!engine) throw new Error("The daemon did not start its engine.");
-  let history: ChatHistoryItem[] = [];
+  // What was already read back, as when she goes on at her start with something to forget.
+  let history = engine.getHistory();
   const script: { onPrompt(prompt: Prompted): Promise<string> } = {
     onPrompt: () => Promise.resolve("Fine."),
   };
@@ -800,6 +801,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["conversation", "the conversation so far"],
   ["conversations", "the archive of turns where no database is used"],
   ["journal", "turns not yet written up"],
+  ["forget-later", "a \"forget that last message\" a busy file held up, for her next start"],
   ["held-for-later", "what she holds back to tell him later, kept across a restart"],
   ["agenda", "the user's agenda"],
   ["reminders", "the user's reminders"],

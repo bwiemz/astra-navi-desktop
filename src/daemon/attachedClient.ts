@@ -874,7 +874,7 @@ export class AttachedDaemonClient {
     return this.call("chat.forgetLast");
   }
 
-  forgetConversations(): Promise<{ ok: boolean }> {
+  forgetConversations(): Promise<{ ok: boolean; damagedNotes?: number }> {
     return this.call("chat.forgetAll");
   }
 

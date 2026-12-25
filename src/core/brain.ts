@@ -186,6 +186,7 @@ import {
   clearBrainContextTaintWithExcision,
   forgetBrainLastTurn,
   getBrainHistoryMutationVersion,
+  finishBrainForgetsLeft,
   finishBrainSaves,
   holdBrainForWords,
   loadBrainHistory,
@@ -258,6 +259,7 @@ import {
   sendBrainDetail,
 } from "./brain/brainTurnSupport.ts";
 import {
+  messageOf,
   TurnTicket,
   type BrainDeps,
   type BrainLab,
@@ -929,34 +931,7 @@ export class Brain implements BrainTurnRuntime {
   send(text: string, options: SendOptions = {}): boolean {
     const trimmed = text.trim();
     if (!this.wouldTake(text, options)) return false;
-    const message: QueuedMessage = {
-      text: trimmed,
-      spoken: options.spoken === true,
-      ...(options.sttMs === undefined ? {} : { sttMs: options.sttMs }),
-      ...(options.vocalTone === undefined ? {} : { vocalTone: options.vocalTone }),
-      ...(options.vocalToneConfidence === undefined
-        ? {}
-        : { vocalToneConfidence: options.vocalToneConfidence }),
-      event: false,
-      away: options.away === true,
-      ...(options.taskId !== undefined ? { taskId: options.taskId } : {}),
-      ...(options.dryRun !== undefined ? { dryRun: options.dryRun } : {}),
-      ...(options.cloudConsent !== undefined ? { cloudConsent: options.cloudConsent } : {}),
-      ...(options.cloudConsentTarget !== undefined
-        ? { cloudConsentTarget: options.cloudConsentTarget }
-        : {}),
-      ...(options.allowHistoryTransfer !== undefined
-        ? { allowHistoryTransfer: options.allowHistoryTransfer }
-        : {}),
-      ...(options.modelOverride !== undefined ? { modelOverride: options.modelOverride } : {}),
-      ...(options.omniAudio ? { omniAudio: options.omniAudio } : {}),
-      ...(options.audioTaint === true ? { audioTaint: true } : {}),
-      ...(options.overReadOut === true ? { overReadOut: true } : {}),
-      ...(options.heardRaw !== undefined ? { heardRaw: options.heardRaw } : {}),
-      ...(options.showsCards === true ? { showsCards: true } : {}),
-      ...(options.ticket ? { ticket: options.ticket } : {}),
-      seq: (this.sent += 1),
-    };
+    const message = messageOf(trimmed, options, (this.sent += 1));
     const settle = this.holdSettleFor(trimmed, options);
     if (settle === "released") {
       this.wordsHold?.settle("words");
@@ -1304,6 +1279,11 @@ export class Brain implements BrainTurnRuntime {
 
   async forgetLastTurn(): ReturnType<typeof forgetBrainLastTurn> {
     return forgetBrainLastTurn(this);
+  }
+
+  /** Goes on with a "forget that last message" that was not finished when she closed. */
+  async finishForgetsLeft(): Promise<void> {
+    await finishBrainForgetsLeft(this);
   }
 
   async forgetCompanionState(options: { matchingText?: string } = {}): Promise<boolean> {

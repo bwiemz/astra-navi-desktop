@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { detectMemoryPoisoning, type Memory } from "../../memory.ts";
+import { OFFLINE_CHAT_BUCKET } from "../../talkWordForWord.ts";
 import {
   lastAppliedVersion,
   markAppliedVersion,
@@ -184,7 +185,7 @@ export async function ingestOfflinePhoneTurnsImpl(
             {
               at: atIso,
               kind: "contextual_event",
-              contextBucket: "mobile:offline-chat",
+              contextBucket: OFFLINE_CHAT_BUCKET,
               activeApp: "pocket-astra",
               mode: model ? `offline:${model.slice(0, 30)}` : "offline",
               summary,

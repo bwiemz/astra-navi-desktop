@@ -106,7 +106,12 @@ export interface KeptList<T> {
   ready?: () => Promise<unknown>;
   all: () => readonly T[];
   words: (item: T) => KeptWords;
-  at?: (item: T) => string | number | null | undefined;
+  /**
+   * When it was put there. One with no time counts as there when he asked, and as no part of his
+   * last message, so every store that is saved gives one: an erase finished late would otherwise
+   * take what he added since.
+   */
+  at: (item: T) => string | number | null | undefined;
   tools?: (item: T) => readonly string[];
   /** Whether the item was made of this message of his. */
   madeOf?: (item: T, message: string) => boolean;
@@ -114,6 +119,8 @@ export interface KeptList<T> {
   remove: (gone: ReadonlySet<T>) => void;
   /** Saves what is left. Throws when it could not be saved. */
   save?: () => Promise<unknown>;
+  /** Whether something the store itself took out of memory is still on the disk. */
+  unsaved?: () => boolean;
   /** Where it is saved: a copy she could not read is set aside, and those are looked through too. */
   document?: () => SealedDocument | null;
 }
@@ -135,7 +142,7 @@ export function listOfWords<T>(list: KeptList<T>): WordsKept {
         goes(
           erased,
           list.words(item),
-          list.at?.(item),
+          list.at(item),
           list.tools?.(item),
           madeOf && ((message) => madeOf(item, message)),
         ),
@@ -149,7 +156,7 @@ export function listOfWords<T>(list: KeptList<T>): WordsKept {
       await list.ready?.();
       const gone = new Set(going(erased));
       if (gone.size > 0) list.remove(gone);
-      if (list.save && (unsaved || gone.size > 0)) {
+      if (list.save && (unsaved || gone.size > 0 || list.unsaved?.())) {
         unsaved = true;
         await list.save();
         unsaved = false;

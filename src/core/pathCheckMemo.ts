@@ -63,4 +63,9 @@ export class PureStringMemo<V> {
     this.entries.set(key, value);
     return value;
   }
+
+  /** What it was asked for can be someone's words: gone when those are erased. */
+  clear(): void {
+    this.entries.clear();
+  }
 }

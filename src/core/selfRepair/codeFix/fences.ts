@@ -172,6 +172,7 @@ export const FENCES: {
     "src/core/memory/policy.ts",
     "src/core/memory/review.ts",
     "src/core/memory/tombstones.ts",
+    "src/core/brain/brainForgetLastTurn.ts",
     "src/core/brain/brainSessionAndHistory.ts",
     "src/core/brain/brainTaintAndGrants.ts",
     "src/core/brain/brainToolLoopHelpers.ts",

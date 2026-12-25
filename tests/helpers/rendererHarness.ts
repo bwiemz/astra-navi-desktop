@@ -29,6 +29,7 @@ import type { PairedDevice, Station } from "../../src/core/station.ts";
 import type { AstraDaemon, AstraDaemonOptions } from "../../src/daemon/runtime.ts";
 import type { SettingsController, SettingsIpcDeps } from "../../src/main/settingsIpc.ts";
 import type { VoiceController, VoiceControllerDeps } from "../../src/main/voiceControl.ts";
+import { FORGET_CONVERSATIONS_DETAIL } from "../../src/shared/erasureSurfaceSummary.ts";
 import type { WorkbenchController, WorkbenchDeps } from "../../src/main/workbenchIpc.ts";
 import type {
   ActiveWindowDirection,
@@ -1263,8 +1264,7 @@ async function forgetConversationsOn(
     defaultId: 1,
     cancelId: 1,
     message: `Forget all ${archive.count} past exchanges?`,
-    detail:
-      "The word-for-word record of what you two have said is erased from this computer, with the unfinished matters and what she held for later. Older copies of her data that an update or a restore left are deleted whole. What she has learned (her notes) is kept. This cannot be undone.",
+    detail: FORGET_CONVERSATIONS_DETAIL,
   });
   if (response !== 0) return;
   // Stops a reply still being written first: it would be put on record again as it ended.

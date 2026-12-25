@@ -4,7 +4,7 @@ import { EVENT_MARK } from "../persona.ts";
 import { sanitizeVisualText } from "../riskRules.ts";
 import { TOLD_FROM_OUTSIDE, type ToldInWords } from "../toldInWords.ts";
 import { splitHistoryExchanges } from "./brainHelpers.ts";
-import { exchangeTaintsOf } from "./brainSessionAndHistory.ts";
+import { exchangeTaintsOf } from "./brainForgetLastTurn.ts";
 import type { BrainTurnRuntime } from "./brainTurnRuntime.ts";
 import type { QueuedMessage } from "./brainTypes.ts";
 
