@@ -242,16 +242,18 @@ interface CommandsInClause {
   readonly around: readonly string[];
 }
 
-/** What a project calls its checks, and the scripts that may stand for each. */
-const PROJECT_CHECKS: readonly (readonly [words: string, scripts: readonly string[]])[] = [
-  ["type[- ]?check(?:ing)?|check\\s+(?:the\\s+)?types?|types|tsc", ["typecheck", "check"]],
-  ["lint(?:er|ing)?|eslint", ["lint"]],
-  ["tests?(?:\\s+suite)?|vitest", ["test"]],
-  ["(?<=\\brun\\s+(?:the\\s+)?)check", ["check", "test"]],
-  ["build\\s+(?:the\\s+)?(?:app|project|bundle)|(?<=\\brun\\s+(?:(?:the|a)\\s+)?)build|compile(?:\\s+(?:the\\s+)?(?:app|project|code))?", ["build"]],
-];
 const CHECK_LEAD = "(?:\\b(?:run|running|execute|executing|verify|verifying|check|checking|make\\s+sure|ensure|do)\\s+(?:that\\s+)?)?(?:\\b(?:the|all|our|my|full|whole|entire|existing|unit|project(?:['\u2019]s)?)\\s+)*";
 const CHECK_TAIL = "(?:\\s+(?:script|(?:(?:all|still)\\s+)*(?:pass(?:es)?|succeeds?|works?)|(?:is|are)\\s+(?:green|clean|ok|okay|fine))\\b)*";
+/** What a project calls its checks, and the scripts that may stand for each. */
+const PROJECT_CHECKS = (
+  [
+    ["type[- ]?check(?:ing)?|check\\s+(?:the\\s+)?types?|types|tsc", ["typecheck", "check"]],
+    ["lint(?:er|ing)?|eslint", ["lint"]],
+    ["tests?(?:\\s+suite)?|vitest", ["test"]],
+    ["(?<=\\brun\\s+(?:the\\s+)?)check", ["check", "test"]],
+    ["build\\s+(?:the\\s+)?(?:app|project|bundle)|(?<=\\brun\\s+(?:(?:the|a)\\s+)?)build|compile(?:\\s+(?:the\\s+)?(?:app|project|code))?", ["build"]],
+  ] as const
+).map(([words, scripts]) => ({ scripts, asked: new RegExp(`${CHECK_LEAD}(?<![\\w./-])(?:${words})\\b(?![./-]?\\w)${CHECK_TAIL}`, "i") }));
 
 function extractCommandsFromClause(
   clause: string,
@@ -318,9 +320,9 @@ function extractCommandsFromClause(
   if (spans.length > 0) return { commands, blocked, around: wordsAround() };
 
   // "Run the tests": the project says which command that is.
-  for (const [words, scripts] of PROJECT_CHECKS) {
+  for (const { scripts, asked } of PROJECT_CHECKS) {
     const script = scripts.find((name) => pkgScripts[name]);
-    const m = new RegExp(`${CHECK_LEAD}(?<![\\w./-])(?:${words})\\b(?![./-]?\\w)${CHECK_TAIL}`, "i").exec(masked);
+    const m = script ? asked.exec(masked) : null;
     if (script && m) add(script === "test" ? "npm test" : `npm run ${script}`, m.index, m.index + m[0].length);
   }
   // Any other word means that something else, or less, is wanted: "fix the failing tests".

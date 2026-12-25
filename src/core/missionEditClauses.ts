@@ -210,8 +210,11 @@ const WRITES_A_LINE_RE = new RegExp(
 const TAKE_OUT_VERBS = "delete|deleting|remove|removing|erase|erasing|drop|dropping|cut|clear|clearing|move|moving|sort|sorting|duplicate|duplicating";
 
 /** Where a verb stands first; "the change" and "a copy" are things, "make sure" is no change. */
-const firstOf = (verbs: string, text: string): number =>
-  new RegExp(`(?<!\\b(?:the|a|an|this|that|these|those|my|our|your|its|their|any|no|each|every)\\s+)\\b(?:${verbs})\\b(?!\\s+sure\\b)`, "i").exec(text)?.index ?? Infinity;
+const firstOf = (...verbs: readonly string[]): ((text: string) => number) => {
+  const verb = new RegExp(`(?<!\\b(?:the|a|an|this|that|these|those|my|our|your|its|their|any|no|each|every)\\s+)\\b(?:${verbs.join("|")})\\b(?!\\s+sure\\b)`, "i");
+  return (text) => verb.exec(text)?.index ?? Infinity;
+};
+const FIRST = { edit: firstOf(EDIT_VERBS, REPLACE_VERBS), add: firstOf(ADD_VERBS), write: firstOf(WRITE_VERBS), extract: firstOf(EXTRACT_VERBS), takeOut: firstOf(TAKE_OUT_VERBS) };
 
 const EXAMPLE = 'For example: Replace "old text" with "new text" on line 2 of notes.txt.';
 const SEVERAL_TEXTS = 'This names more than one text or file. Write one sentence for each. For example: Write "text" to a.txt. Write "other text" to b.txt.';
@@ -234,11 +237,11 @@ export function parseSurgicalEditFromClause(
   });
 
   const firsts = {
-    edit: Math.min(firstOf(EDIT_VERBS, masked), firstOf(REPLACE_VERBS, masked)),
-    add: firstOf(ADD_VERBS, masked),
-    write: firstOf(WRITE_VERBS, masked),
-    extract: firstOf(EXTRACT_VERBS, masked),
-    takeOut: firstOf(TAKE_OUT_VERBS, masked),
+    edit: FIRST.edit(masked),
+    add: FIRST.add(masked),
+    write: FIRST.write(masked),
+    extract: FIRST.extract(masked),
+    takeOut: FIRST.takeOut(masked),
   };
   const first = Math.min(...Object.values(firsts));
   if (first === Infinity) return null;
