@@ -43,7 +43,7 @@ const ADDRESS_WORDS =
 const PART_OF_A_PAST: readonly RegExp[] = [
   // "I need my previous address for a tax form", "my old street", "my address in 2023".
   new RegExp(
-    String.raw`\b${OWN}\s+(?:${PAST_ADJECTIVES})\s+(?:(?:home|street|postal|work|two|three|four|five|few|\d+)\s+)?(?:${PARTS_OF_A_LIFE})${NO_THING_OF_A_COMPUTER}`,
+    String.raw`\b${OWN}\s+(?:(?:${PAST_ADJECTIVES})\s+|ex[\s-]+)(?:(?:home|street|postal|work|two|three|four|five|few|\d+)\s+)?(?:${PARTS_OF_A_LIFE})${NO_THING_OF_A_COMPUTER}`,
     "iu",
   ),
   // "The address I had before moving", "the city I was in when", "places I've lived".
@@ -73,7 +73,10 @@ const PART_OF_A_PAST: readonly RegExp[] = [
     String.raw`^\W*(?:and\s+|or\s+)?(?:${OWN}\s+)?(?:old|former|previous|prior|ex)[\s-]+${NO_COMPUTER_THING}\p{L}[\p{L}'’-]*(?:\s+\p{L}[\p{L}'’-]*){0,2}\s*\?\s*$`,
     "iu",
   ),
-  new RegExp(String.raw`^\W*(?:${OWN}\s+)?(?:${HOMES})\s+before\s+\p{L}[^.?!]*\?`, "iu"),
+  new RegExp(
+    String.raw`^\W*(?:${OWN}\s+)?(?:(?:${PAST_ADJECTIVES})\s+)?(?:${HOMES})\s+before\s+\p{L}[^.?!]*\?`,
+    "iu",
+  ),
   // "The weather where I lived before", "I moved from where again?"
   /\bwhere\s+(?:i|we|he|she|they)\s+(?:used\s+to\s+live|lived)\b/iu,
   /\bmoved?\b[^.?!]{0,40}\bfrom\s+where\b/iu,
@@ -173,7 +176,7 @@ const PERSONS_PAST: readonly RegExp[] = [
     "iu",
   ),
   new RegExp(
-    String.raw`\b(?:have|has)\s+${PERSON}\s+(?:ever\s+|already\s+)?(?:${LIFE_VERBS}|used|driven|had|been)\b`,
+    String.raw`\b(?:have|has)\s+${PERSON}\s+(?:ever\s+|already\s+|always\s+)?(?:${LIFE_VERBS}|used|driven|had|been)\b`,
     "iu",
   ),
   // "tell me about my old car".
@@ -182,14 +185,18 @@ const PERSONS_PAST: readonly RegExp[] = [
     "iu",
   ),
 ];
-/** "And before that?", "What about before Berlin?": what stands after "before" tells the rest. */
+/** "And before that?", also at the end of a longer question. */
 const BEFORE_THAT =
   /\b(?:and|or|what\s+about|how\s+about|where|what|who)\s+before\s+(?:that|then|this)\s*\?/iu;
+/** Nothing but a word for the time before: "Before that?", "And the one before?", "Earlier?" */
+const ONLY_BEFORE =
+  /^\W*(?:(?:ok(?:ay)?|so|well|and|or|but)\W+)*(?:(?:what|how)\s+about\s+|(?:what|where|who|when)\s+(?:was|were)\s+(?:it|that)\s+|(?:what|where|who)\s+)?(?:the\s+(?:\p{L}+\s+)?)?(?:before(?:\s+(?:that|then|this|it))?|earlier|previously|formerly|prior(?:\s+to\s+(?:that|this|it))?)\s*\?\W*$/iu;
+/** "What about before Berlin?": what stands after "before" tells the rest. */
 const JUST_BEFORE =
   /^\W*(?:(?:ok(?:ay)?|so|well)[,\s]+)?(?:and|or|but|what\s+about|how\s+about|where|what|who),?\s+before\s+(\p{L}[^?!,;]*?)[\s.?!]*$/iu;
 
 function asksOn(sentence: string): boolean {
-  if (BEFORE_THAT.test(sentence)) return true;
+  if (BEFORE_THAT.test(sentence) || ONLY_BEFORE.test(sentence)) return true;
   const what = JUST_BEFORE.exec(sentence)?.[1];
   if (what === undefined) return false;
   if (/^(?:that|then|this)$/i.test(what)) return true;

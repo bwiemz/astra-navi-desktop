@@ -27,7 +27,12 @@ import {
   ownerReferencesOldNoteCrossScript,
   RELATED_MEANING,
 } from "../memoryProvenance.ts";
-import { readOwnerMessage, standingOf } from "../memory/noteStanding.ts";
+import {
+  isAboutAnother,
+  readOwnerMessage,
+  saysTheChange,
+  standingOf,
+} from "../memory/noteStanding.ts";
 import { describeNoteAge } from "../memory/noteSuccession.ts";
 import { isHistoricalMemoryQuery, namesPast } from "../memory/pastQuestion.ts";
 import { mayDisagree } from "../polarity.ts";
@@ -120,7 +125,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             : input.text;
           const cleanInput = sanitizedText === input.text ? input : { ...input, text: sanitizedText };
           const ownerCorrectionCue =
-            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
+            /\b(?:actually|instead\s+of|not\s+[a-z0-9]|no[,.]?\s+(?:wait|my|it|that|i\b)|no[,.]\s+the|now,?\s+not\b|switched\s+from|moved\s+to|relocated\s+to|changed\s+(?:from|to)|fix\s+that|correct\s+that|update\s+that)\b|じゃなくて|ではなく|違う|直して|修正して|不是|改为|改成|其实/i.test(
               latestOwnerNorm,
             );
           const mangledHexReplaces =
@@ -291,6 +296,13 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                   replacing: {
                     text: effectiveOld.text,
                     told: inferProvenanceClass(effectiveOld) === "owner_direct",
+                    saidSo: saysTheChange(
+                      effectiveOld.text,
+                      cleanInput.text,
+                      addressTerms,
+                      latestOwnerNorm,
+                      ownerMessage,
+                    ),
                   },
                 }
               : {}),
@@ -398,7 +410,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             const seenCandIds = new Set<string>();
             const supersedeCandidates: Memory[] = [];
             const isAboutSomeoneElse = (m: Memory): boolean =>
-              standingOf(m.text, cleanInput.text, addressTerms).someoneElse;
+              isAboutAnother(m.text, cleanInput.text, addressTerms, ownerMessage);
             for (const entry of closestTop) {
               if (entry.memory.kind === cleanInput.kind && !seenCandIds.has(entry.memory.id)) {
                 seenCandIds.add(entry.memory.id);
@@ -435,6 +447,7 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
                 addressTerms,
                 ownerMessage,
               );
+              if (standing.bothHold) continue;
               const crossRef = ownerReferencesOldNoteCrossScript(
                 cand.text,
                 cleanInput.text,
@@ -448,7 +461,9 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
               const shouldCheckContradiction = isCorrection || polarityDiff || crossRef;
               if (!shouldCheckContradiction) continue;
 
-              let contradicts = polarityDiff || (crossRef && ownerCorrectionCue);
+              // Where he says himself what was wrong, no model has to judge it.
+              let contradicts =
+                polarityDiff || standing.corrected || (crossRef && ownerCorrectionCue);
               if (!contradicts && verifier && (verifier.isE5OnDisk() || verifier.isNliOnDisk())) {
                 const verdict = await verifier.verifyContradiction({
                   newText: cleanInput.text,
@@ -483,7 +498,9 @@ export function createMemoryAndSkillTools(host: ToolHost): Partial<ChatSessionMo
             }
           }
 
-          const near = offMachine ? null : nearNote(host, cleanInput, closest, addressTerms);
+          const near = offMachine
+            ? null
+            : nearNote(host, cleanInput, closest, addressTerms, ownerMessage);
           const { memory, merged } = await host.memory.save(note);
           const plain = `${merged ? "Already knew that; refreshed" : "Saved"} ${formatMemory(memory)}`;
           const saved =

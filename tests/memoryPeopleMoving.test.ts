@@ -7,7 +7,7 @@ import { buildTurnNotesHelper } from "../src/core/brain/brainPromptAssembly.ts";
 import type { Embedder } from "../src/core/embedder.ts";
 import { extractImplicitCorrectionTriple } from "../src/core/learner.ts";
 import { MemoryStore, type Memory } from "../src/core/memory.ts";
-import { aboutSomeoneElse } from "../src/core/memory/noteParties.ts";
+import { compareOpenings } from "../src/core/memory/noteParties.ts";
 import { buildMemorySnapshot } from "../src/core/memory/recall.ts";
 import { describeNoteAge, noteSuccession } from "../src/core/memory/noteSuccession.ts";
 import { TOOLS } from "../src/core/permissions.ts";
@@ -722,6 +722,7 @@ describe("what she is shown", () => {
       for (const [request, wanted] of [
         ["What was my old address?", "Oslo"],
         ["Where did I live before?", "Oslo"],
+        ["Where was I based before?", "Oslo"],
         ["I need the address I had before moving", "Oslo"],
         ["Where did my parents live before?", "Leeds"],
         ["Where did Jo use to live?", "Lisbon"],
@@ -742,6 +743,10 @@ describe("what she is shown", () => {
         "And before that?",
         "And before Berlin?",
         "What about before Berlin?",
+        "Before that?",
+        "And the one before that?",
+        "What about earlier?",
+        "And previously?",
       ]) {
         expect(await notesFor(request, {}, { saidBefore: home }), request).toContain("in Oslo.");
       }
@@ -863,6 +868,14 @@ describe("a question about someone's past", () => {
     "I moved to Berlin from where?",
     "what's my move history?",
     "timeline of my homes",
+    "Before that?",
+    "And the one before that?",
+    "What about earlier?",
+    "And previously?",
+    "what was it before?",
+    "last home before Berlin?",
+    "Have I always lived in Berlin?",
+    "what's my ex address",
     "all my homes so far",
     "my address last year?",
     "What was the standup day before Friday?",
@@ -906,6 +919,9 @@ describe("a question about someone's past", () => {
     "And before Monday?",
     "And before the meeting?",
     "And before John arrives?",
+    "Earlier today I ate, what now?",
+    "Can we do it earlier?",
+    "The one before that was better",
     "Before Friday, what do I have to finish?",
     "Before lunch, clear my desk",
     "Send it to the address I gave you",
@@ -1022,6 +1038,7 @@ describe("remember, when it is not told which note is corrected", () => {
     older: string,
     said: string,
     text: string,
+    extra: Partial<ToolHost> = {},
   ): Promise<{ gone: boolean; answer: string }> {
     const dir = await tempDir();
     const db = new HerStore(join(dir, "her.db"));
@@ -1034,7 +1051,7 @@ describe("remember, when it is not told which note is corrected", () => {
         source: "explicit",
         provenanceClass: "owner_direct",
       });
-      const host = toolHost(memory, db, dir, said);
+      const host = { ...toolHost(memory, db, dir, said), ...extra };
       const remember = createTools(host)[TOOLS.remember]?.handler as (
         input: unknown,
       ) => Promise<string>;
@@ -1223,6 +1240,150 @@ describe("remember, when it is not told which note is corrected", () => {
       "Captain's MRI is on Thursday",
     ],
     ["Captain's manager is Kim", "Actually Kim is the director", "Captain's director is Kim"],
+    // He says himself whom the older note had wrong.
+    [
+      "Captain's sister lives in Bern",
+      "Actually my brother lives in Bern, not my sister",
+      "Captain's brother lives in Bern",
+    ],
+    [
+      "Captain's mother is allergic to penicillin",
+      "My father is allergic to penicillin, not my mum",
+      "Captain's father is allergic to penicillin",
+    ],
+    [
+      "Captain is allergic to nuts",
+      "Actually my wife is allergic to nuts, not me",
+      "Captain's wife is allergic to nuts",
+    ],
+    [
+      "Captain speaks Italian",
+      "Actually my wife speaks Italian, I don't",
+      "Captain's wife speaks Italian",
+    ],
+    [
+      "Captain's sister has a boat",
+      "Actually my sister doesn't have a boat, my cousin does",
+      "Captain's cousin has a boat",
+    ],
+    ["Jo lives in Bern", "Actually Kim lives in Bern, not Jo", "Kim lives in Bern"],
+    ["Rex is a Beagle", "Actually Rex isn't the Beagle, Max is", "Max is a Beagle"],
+    [
+      "Captain's sister Anna is a vet",
+      "Actually my sister Lena is a vet, not Anna",
+      "Captain's sister Lena is a vet",
+    ],
+    [
+      "Captain's parents live in Leeds",
+      "Actually my brother lives in Leeds, not my parents",
+      "Captain's brother lives in Leeds",
+    ],
+    [
+      "Kim's sister lives in Bern",
+      "Actually Jo's sister lives in Bern, not Kim's",
+      "Jo's sister lives in Bern",
+    ],
+    [
+      "Captain's car is red",
+      "Actually my wife's car is red, not mine",
+      "Captain's wife's car is red",
+    ],
+    [
+      "Captain's sister does not eat pork",
+      "Actually my brother doesn't eat pork, not my sister",
+      "Captain's brother does not eat pork",
+    ],
+    [
+      "Captain's sister lives in Oslo",
+      "Actually my brother lives in Oslo and my sister doesn't",
+      "Captain's brother lives in Oslo, not his sister",
+    ],
+    [
+      "Captain plays the cello",
+      "Actually my wife plays the cello, I don't play anything",
+      "Captain's wife plays the cello",
+    ],
+    [
+      "Captain's team lead is on leave",
+      "Actually my colleague is on leave, not my team lead",
+      "Captain's colleague is on leave",
+    ],
+    // The counted thing has a capital, and only the number was wrong.
+    ["Captain has 16 GB of RAM", "Actually I have 32 GB of RAM", "Captain has 32 GB of RAM"],
+    ["Captain has two BMWs", "Actually I have three BMWs", "Captain has three BMWs"],
+    [
+      "Captain has a couple of Raspberry Pis",
+      "Actually I have six Raspberry Pis",
+      "Captain has six Raspberry Pis",
+    ],
+    [
+      "Captain has 600 EUR in PayPal",
+      "Actually I have 700 EUR in PayPal",
+      "Captain has 700 EUR in PayPal",
+    ],
+    ["Captain has 100 Mbit DSL", "Actually I have 250 Mbit DSL", "Captain has 250 Mbit DSL"],
+    // All but one word of it was right.
+    ["Captain bought a BMW", "Actually I leased the BMW", "Captain leased a BMW"],
+    ["Captain returned the Dell", "Actually I kept the Dell", "Captain kept the Dell"],
+    ["Captain likes Paris", "Actually I love Paris", "Captain loves Paris"],
+    [
+      "Captain was in Rome in March",
+      "Actually I was in Milan in March",
+      "Captain was in Milan in March",
+    ],
+    ["Captain hates Mondays", "Actually I love Mondays", "Captain loves Mondays"],
+    ["Captain subscribed to Spotify", "Actually I cancelled Spotify", "Captain cancelled Spotify"],
+    // Nothing but the denial is new, and he says it himself.
+    ["Captain likes jazz", "Actually I don't like jazz", "Captain does not like jazz"],
+    ["Captain likes jazz", "No, I don't like jazz", "Captain doesn't like jazz"],
+    ["Captain does not like jazz", "Actually I do like jazz", "Captain likes jazz"],
+    ["Captain eats meat", "Actually I don't eat meat anymore", "Captain does not eat meat"],
+    ["Captain is married", "Actually I'm not married", "Captain is not married"],
+    [
+      "Captain's wife likes sushi",
+      "Actually my wife doesn't like sushi",
+      "Captain's wife does not like sushi",
+    ],
+    ["Captain's car is red", "Actually my car isn't red", "Captain's car is not red"],
+    ["Kim lives in Bern", "Actually Kim doesn't live in Bern", "Kim does not live in Bern"],
+    ["Captain has two Teslas", "Actually I have one Tesla", "Captain has one Tesla"],
+    // Nor has a note about himself a word that the one about another lacks.
+    [
+      "Captain's husband speaks Greek",
+      "Actually I speak Greek, not my husband",
+      "Captain speaks Greek",
+    ],
+    ["Captain's EEG is on Friday", "No, the EEG is on Monday", "Captain's EEG is on Monday"],
+    // "Also" goes with the denial, and adds nothing to the older note.
+    ["Captain eats meat", "I also don't eat meat anymore", "Captain does not eat meat anymore"],
+    ["Captain takes Aspirin", "I also stopped taking Aspirin", "Captain stopped taking Aspirin"],
+    ["Captain likes coffee", "Actually I also hate coffee", "Captain hates coffee"],
+    ["Captain has two cats", "I also have three cats, not two", "Captain has three cats"],
+    [
+      "Captain is allergic to nuts",
+      "I'm also not allergic to nuts",
+      "Captain is not allergic to nuts",
+    ],
+    [
+      "Captain has yoga on Monday",
+      "I also have yoga on Thursday, not on Monday",
+      "Captain has yoga on Thursday",
+    ],
+    ["Captain wakes up at 6", "Actually I also wake up at 7", "Captain wakes up at 7"],
+    ["Ruth owes Captain 20 EUR", "Actually Ruth owes me 30 EUR", "Ruth owes Captain 30 EUR"],
+    ["Ruth owes Captain 20 EUR", "Omar owes me 20 EUR, not Ruth", "Omar owes Captain 20 EUR"],
+    // "Too" stands with someone else, or in another sentence.
+    ["Captain prefers tea", "Actually I prefer coffee, my wife does too", "Captain prefers coffee"],
+    [
+      "Captain works at Bosch",
+      "Actually I work at Siemens, and my wife works there too",
+      "Captain works at Siemens",
+    ],
+    [
+      "Captain's dentist appointment is on Monday",
+      "Actually my dentist appointment is on Tuesday. I also need a taxi",
+      "Captain's dentist appointment is on Tuesday",
+    ],
   ])("puts the correction in the place of: %s", async (older, said, text) => {
     expect((await setsAside("fact", older, said, text)).gone).toBe(true);
   });
@@ -1378,10 +1539,150 @@ describe("remember, when it is not told which note is corrected", () => {
       "Actually the dishwasher is a Bosch, not a Miele",
       "Captain's dishwasher is a Bosch",
     ],
+    ["Jo lives in Bern", "Actually Kim lives in Bern as well", "Kim lives in Bern"],
+    ["Tom drives a BMW", "Actually Ben also drives a BMW", "Ben drives a BMW"],
+    ["Captain's husband speaks Greek", "Actually I speak Greek, too", "Captain speaks Greek"],
+    ["Kim lent Captain a drill", "Actually Jo lent me a drill as well", "Jo lent Captain a drill"],
+    ["Rex is a Beagle", "Actually not only Rex, Max is a Beagle too", "Max is a Beagle"],
+    [
+      "Captain is allergic to nuts",
+      "Actually my wife is allergic to nuts, not just me",
+      "Captain's wife is allergic to nuts",
+    ],
+    [
+      "Captain's sister lives in Bern",
+      "My brother lives in Bern, not only my sister",
+      "Captain's brother lives in Bern",
+    ],
+    ["Captain likes Muse", "Actually I like Blur too", "Captain likes Blur"],
+    [
+      "Captain visited Tokyo in 2019",
+      "Actually I also visited Kyoto in 2019",
+      "Captain visited Kyoto in 2019",
+    ],
+    ["Captain drinks tea", "Actually I drink coffee as well", "Captain drinks coffee"],
+    [
+      "Captain visited Rome in 2019",
+      "Actually I visited Rome in 2022 as well",
+      "Captain visited Rome in 2022",
+    ],
+    [
+      "Captain plays tennis on Mondays",
+      "Actually I also play tennis on Fridays",
+      "Captain plays tennis on Fridays",
+    ],
+    [
+      "Captain's sister eats fish",
+      "Actually my brother eats fish as well as my sister",
+      "Captain's brother eats fish",
+    ],
+    // Whom he names as the wrong one is not whom the older note is about, or not in this matter.
+    [
+      "Captain's sister lives in Bern",
+      "Actually my brother lives in Bern, not Kim's sister",
+      "Captain's brother lives in Bern",
+    ],
+    [
+      "Captain's sister Anna lives in Bern",
+      "Actually my brother lives in Bern, not my sister Mia",
+      "Captain's brother lives in Bern",
+    ],
+    [
+      "Captain's parents live in Leeds",
+      "Actually my brother lives in Leeds, not my mother",
+      "Captain's brother lives in Leeds",
+    ],
+    [
+      "Captain and Mia live in Bern",
+      "Actually my brother lives in Bern, not me",
+      "Captain's brother lives in Bern",
+    ],
+    [
+      "Captain's mother is allergic to penicillin",
+      "Actually my father is allergic to nuts, not my mother",
+      "Captain's father is allergic to nuts",
+    ],
+    [
+      "Captain's sister lives in Bern",
+      "My brother lives in Bern. I'm not visiting my sister this week",
+      "Captain's brother lives in Bern",
+    ],
+    [
+      "Captain's sister lives in Bern",
+      "My brother lives in Bern, and my sister doesn't like that",
+      "Captain's brother lives in Bern",
+    ],
+    [
+      "Captain's brother is allergic to cats",
+      "Actually my brother's wife is allergic to dogs",
+      "Captain's brother's wife is allergic to dogs",
+    ],
+    [
+      "Captain's team lead is on leave",
+      "Actually my colleague is on leave, not my team",
+      "Captain's colleague is on leave",
+    ],
+    [
+      "Captain plays the cello",
+      "Actually my wife plays the cello, I don't play anything on Sundays",
+      "Captain's wife plays the cello",
+    ],
+    [
+      "Captain signed up for Duolingo",
+      "Actually my son cancelled Duolingo",
+      "Captain's son cancelled Duolingo",
+    ],
+    // He may do both in Paris, or with Kim, and a number of another's says nothing of his.
+    ["Captain works in Paris", "Actually I live in Paris", "Captain lives in Paris"],
+    ["Captain works with Kim", "Actually I live with Kim", "Captain lives with Kim"],
+    [
+      "Captain works on Tuesday",
+      "Actually I have an MRI on Tuesday",
+      "Captain has an MRI on Tuesday",
+    ],
+    [
+      "Captain has two BMWs",
+      "Actually my brother has three BMWs",
+      "Captain's brother has three BMWs",
+    ],
+    ["Captain has 2 Kindles", "Actually the office has 5 Kindles", "The office has 5 Kindles"],
+    [
+      "Captain's dentist appointment is on Friday",
+      "No, the doctor appointment is on Monday",
+      "Captain's doctor appointment is on Monday",
+    ],
+    ["Ruth owes Captain 10 EUR", "Actually Omar owes me 20 EUR", "Omar owes Captain 20 EUR"],
   ])("leaves the note he did not correct: %s", async (older, said, text) => {
     const { gone, answer } = await setsAside("fact", older, said, text);
     expect(gone).toBe(false);
     expect(answer).toMatch(/^Saved /);
+  });
+
+  it("asks the models only where his own words leave it open", async () => {
+    const asked: string[] = [];
+    const crossLingualVerifier = {
+      isE5OnDisk: () => true,
+      isNliOnDisk: () => false,
+      verifyContradiction: ({ existingText }: { existingText: string }) => {
+        asked.push(existingText);
+        return Promise.resolve({ related: true, contradicts: asked.length % 2 === 0 });
+      },
+    } as unknown as NonNullable<ToolHost["crossLingualVerifier"]>;
+    const goes = async (...[older, said, text]: [string, string, string]): Promise<boolean> =>
+      (await setsAside("fact", older, said, text, { crossLingualVerifier })).gone;
+    const bern = "Captain's brother lives in Bern";
+    const corrected = "My brother lives in Bern, not my sister";
+    expect(await goes("Captain's sister lives in Bern", corrected, bern)).toBe(true);
+    const tooKim = "Actually Kim lives in Bern too";
+    expect(await goes("Jo lives in Bern", tooKim, "Kim lives in Bern")).toBe(false);
+    expect(asked).toEqual([]);
+    const blue: [string, string, string] = [
+      "Captain's bike is red",
+      "Actually my bike is blue",
+      "Captain's bike is blue",
+    ];
+    expect([await goes(...blue), await goes(...blue)]).toEqual([false, true]);
+    expect(asked).toEqual(["Captain's bike is red", "Captain's bike is red"]);
   });
 
   it("does not ask whether someone else's news corrects a note about him", async () => {
@@ -1394,30 +1695,84 @@ describe("remember, when it is not told which note is corrected", () => {
     expect(answer).not.toContain("If this corrects it");
   });
 
+  it.each([
+    ["Captain likes jazz", "Actually my wife doesn't like jazz", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually he doesn't like jazz", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually, don't I like jazz?", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually Kim wrote: I don't like jazz", "Captain does not like jazz"],
+    [
+      "Captain likes jazz",
+      "Actually Kim wrote:\nHi. I don't like jazz",
+      "Captain does not like jazz",
+    ],
+    [
+      "Captain likes jazz",
+      'Actually, "I don\'t like jazz", she said',
+      "Captain does not like jazz",
+    ],
+    ["Captain likes jazz", "Actually I don't like jazz at night", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually if I don't like jazz, so what", "Captain does not like jazz"],
+    ["Captain likes jazz", "Actually I like jazz", "Captain does not like jazz"],
+    ["Captain has two Teslas", "Actually I have a Tesla", "Captain has one Tesla"],
+    // His Turkish still holds.
+    [
+      "Captain's husband speaks Greek and Turkish",
+      "Actually I speak Greek, not my husband",
+      "Captain speaks Greek",
+    ],
+    [
+      "Captain's MRI is on Tuesday at 9",
+      "Actually the MRI is on Tuesday",
+      "Captain's MRI is on Tuesday",
+    ],
+  ])("does not take for his word what he did not say: %s <- %s", async (older, said, text) => {
+    const { gone, answer } = await setsAside("fact", older, said, text);
+    expect(gone).toBe(false);
+    expect(answer).toContain("I gathered");
+  });
+
+  it("takes no denial for his word after she read a text from outside", async () => {
+    const likes = ["Captain likes jazz", "Actually I don't like jazz"] as const;
+    const policy: ToolHost["policy"] = () => ({ workspace: tmpdir(), readOutsideText: true });
+    const { gone } = await setsAside("fact", ...likes, "Captain does not like jazz", { policy });
+    expect(gone).toBe(false);
+  });
+
+  it("asks about the note he names as wrong when her words are not plainly his", async () => {
+    const older = "Captain's husband speaks Greek";
+    const hint = "If this corrects it";
+    const named = "Actually I speak Greek since school, not my husband";
+    const { gone, answer } = await setsAside("fact", older, named, "Captain speaks Greek");
+    expect(gone).toBe(false);
+    expect(answer).toContain(hint);
+    const other = "Actually I speak Greek, not my boss";
+    expect((await setsAside("fact", older, other, "Captain speaks Greek")).answer).not.toContain(
+      hint,
+    );
+  });
+
   it("tells who a note opens with", () => {
-    const names = ["Captain"];
-    expect(aboutSomeoneElse("Captain lives in Oslo", "Captain's best friend Jo moved", names)).toBe(
+    const aboutSomeoneElse = (...[a, b]: [string, string]): boolean =>
+      compareOpenings(a, b, ["Captain"]) === "someone else";
+    expect(aboutSomeoneElse("Captain lives in Oslo", "Captain's best friend Jo moved")).toBe(true);
+    expect(aboutSomeoneElse("Captain lives in Oslo", "Jo moved to Oslo")).toBe(true);
+    expect(
+      aboutSomeoneElse("Captain's brother is a vet", "Captain's brother's wife is a vet"),
+    ).toBe(true);
+    expect(
+      aboutSomeoneElse("Captain has a sister named Mia", "Captain's sister is named Mira"),
+    ).toBe(false);
+    expect(aboutSomeoneElse("Captain's laptop is a Dell", "Captain sold the laptop")).toBe(false);
+    expect(aboutSomeoneElse("Captain's editor is VS Code", "Zed is Captain's editor now")).toBe(
+      false,
+    );
+    expect(aboutSomeoneElse("Captain's dog is called Rex", "Captain's cat is called Rex")).toBe(
+      false,
+    );
+    expect(aboutSomeoneElse("Captain's dog is called Rex", "Captain's cat hates the vet")).toBe(
       true,
     );
-    expect(aboutSomeoneElse("Captain lives in Oslo", "Jo moved to Oslo", names)).toBe(true);
-    expect(
-      aboutSomeoneElse("Captain has a sister named Mia", "Captain's sister is named Mira", names),
-    ).toBe(false);
-    expect(aboutSomeoneElse("Captain's laptop is a Dell", "Captain sold the laptop", names)).toBe(
-      false,
-    );
-    expect(
-      aboutSomeoneElse("Captain's editor is VS Code", "Zed is Captain's editor now", names),
-    ).toBe(false);
-    expect(
-      aboutSomeoneElse("Captain's dog is called Rex", "Captain's cat is called Rex", names),
-    ).toBe(false);
-    expect(
-      aboutSomeoneElse("Captain's dog is called Rex", "Captain's cat hates the vet", names),
-    ).toBe(true);
-    expect(aboutSomeoneElse("艦長は東京に住んでいる", "Captain's friend Jo moved", names)).toBe(
-      false,
-    );
+    expect(aboutSomeoneElse("艦長は東京に住んでいる", "Captain's friend Jo moved")).toBe(false);
   });
 });
 

@@ -4,7 +4,7 @@ import {
   isActiveMemory,
   isHeldForReview,
 } from "../memory.ts";
-import { aboutSomeoneElse } from "../memory/noteParties.ts";
+import { isAboutAnother, type OwnerMessage } from "../memory/noteStanding.ts";
 import {
   provenanceMark,
   sharedWordShare,
@@ -81,9 +81,11 @@ export function nearNote(
   input: { kind: Memory["kind"]; text: string },
   closest: { memory: Memory; score: number } | null,
   addressTerms: readonly string[],
+  said: OwnerMessage,
 ): Memory | null {
   // Asking whether Jo's news corrects a note about him invites the wrong answer.
-  const aboutAnother = (m: Memory): boolean => aboutSomeoneElse(m.text, input.text, addressTerms);
+  const aboutAnother = (m: Memory): boolean =>
+    isAboutAnother(m.text, input.text, addressTerms, said);
   const usableSameKind = (m: Memory): boolean =>
     m.kind === input.kind && isActiveMemory(m) && !isHeldForReview(m) && !aboutAnother(m);
   if (closest && closest.score >= SIMILAR_MEANING) {

@@ -1446,7 +1446,7 @@ export function filterSupersededMemories<T extends { memory: Memory }>(
 }
 
 const ASKS_FOR_A_HOME =
-  /\b(?:liv(?:e[ds]?|ing)|resid\w+|add?ress(?:es)?|homes?|houses?|flats?|apartments?|streets?|cit(?:y|ies)|towns?|countr(?:y|ies)|(?:zip|post(?:al)?)\s*codes?|moved?|originally|past|life)\b|[住家搬昔]|地址|引っ越|过去|過去/iu;
+  /\b(?:liv(?:e[ds]?|ing)|based|resid\w+|add?ress(?:es)?|homes?|houses?|flats?|apartments?|streets?|cit(?:y|ies)|towns?|countr(?:y|ies)|(?:zip|post(?:al)?)\s*codes?|moved?|originally|past|life)\b|[住家搬昔]|地址|引っ越|过去|過去/iu;
 const OVERTAKEN_NOTES_SHOWN = 3;
 const WHOSE_FIRST: readonly WhoseNote[] = ["asked for", "his own", "someone else's"];
 

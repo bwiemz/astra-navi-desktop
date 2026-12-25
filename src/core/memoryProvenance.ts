@@ -1049,8 +1049,11 @@ export interface NoteProvenanceInput {
   /** His messages, oldest first. */
   ownerMessages: readonly string[];
   addressTerms?: readonly string[];
-  /** The note this one replaces, and whether that note was his own words. */
-  replacing?: { text: string; told: boolean };
+  /**
+   * The note this one replaces, and whether that note was his own words. `saidSo`: he says the
+   * change himself in this message, though it brings no new word ("I don't like jazz").
+   */
+  replacing?: { text: string; told: boolean; saidSo?: boolean };
   /**
    * Optional Stage-B cross-lingual entailment verdict from `CrossLingualVerifier` (`multilingual-e5-small`
    * + `mDeBERTa-v3-base-mnli-xnli`). Even when true, `keyDetailsHeard` (every name & number) still gates
@@ -1077,7 +1080,7 @@ export function classifyNoteProvenance(
     const oldWords = contentWords(oldNorm, addressTerms);
     const newWords = [...noteWords].filter((word) => !oldWords.has(word));
     const fromHim = newWords.length > 0 && newWords.every((word) => heard.has(word));
-    if (fromHim) return "owner_direct";
+    if (fromHim || (replacing.saidSo === true && detailsOk)) return "owner_direct";
     const crossScriptCorrection =
       CJK_ANY.test(oldNorm) !== CJK_ANY.test(noteText) &&
       detailsOk &&
