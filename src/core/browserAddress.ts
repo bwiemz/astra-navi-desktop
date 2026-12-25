@@ -2,7 +2,7 @@ import type { WindowDetail } from "./desktop.ts";
 import type { Control } from "./hands.ts";
 import { groupBoxesIntoLines } from "./ocr.ts";
 import type { SeenWord } from "./sight/types.ts";
-import type { ScreenRect } from "./windowStacking.ts";
+import { withoutBorder, type ScreenRect } from "./windowStacking.ts";
 
 /**
  * Where a browser window is, told from its address field or, when its controls cannot be read,
@@ -31,12 +31,40 @@ export function isBrowserWindow(win: { app: string; title: string }): boolean {
   );
 }
 
+/** Browsers built on Chromium: they can open a page as an app, in a window without a toolbar. */
+const CHROMIUM_NAME_RE = /chrome|chromium|msedge|microsoft[- ]edge|brave|vivaldi|opera/i;
+
+/** The name of such a browser in the title of its ordinary windows; its app windows have none. */
+const CHROMIUM_TITLE_RE =
+  /(?: - | – | — | \| )(?:Google Chrome|Chromium|Microsoft\u200b? Edge|Brave|Vivaldi|Opera)/i;
+
+/** Titles this long may have been cut short, and the browser's name with them. */
+const CUT_TITLE = 150;
+
+/** A page opened as an app, by the class Chromium gives its window: "chrome-<id>-Default". */
+export function isWebApp(win: { app: string }): boolean {
+  return /(?:^|\.)(?:chrome|chromium|msedge|brave|vivaldi|opera)-.+-(?:Default|Profile[ _]?\d+)$/i.test(
+    win.app.trim(),
+  );
+}
+
+/** Whether a browser window may be without a toolbar: a page in full screen, or opened as an app. */
+export function mayLackToolbar(win: { app: string; title: string; fullScreen: boolean }): boolean {
+  if (win.fullScreen || isWebApp(win)) return true;
+  return (
+    CHROMIUM_NAME_RE.test(win.app) &&
+    win.title.length > 0 &&
+    win.title.length < CUT_TITLE &&
+    !CHROMIUM_TITLE_RE.test(win.title)
+  );
+}
+
 const NOT_A_FIELD_KIND_RE =
   /^(?:link|hyperlink|anchor|button|push button|toggle button|menu|menu item|menuitem|checkbox|check box|radio|radio button|slider|scrollbar|scroll bar|separator|image|graphic|icon)$/i;
 
 /** "address" as browsers write it in the name of their address field. */
 const ADDRESS_WORD_RE =
-  /addres|adres|alamat|indirizz|direcci|endere[çc]|osoite|cím|адрес|διευθ|διεύθ|địa chỉ|عنوان|عناوين|כתובת|כתובות|ที่อยู่|주소|アドレス|地址|网址|網址|位址/iu;
+  /addres|adres|alamat|indirizz|direcci|endere[çc]|osoite|cím|адрес|διευθ|διεύθ|địa chỉ|عنوان|عناوين|כתובת|כתובות|ที่อยู่|주소|पता|アドレス|地址|网址|網址|位址/iu;
 
 /** Other names for it. Tools for testing or designing pages have fields named so as well. */
 const URL_WORD_RE = /\burls?\b|\buri\b|omnibox|\blocation\b/iu;
@@ -46,7 +74,7 @@ const URL_WORD_RE = /\burls?\b|\buri\b|omnibox|\blocation\b/iu;
  * the field is one of a page or a form: "Email address", "Button URL", "Location".
  */
 const ADDRESS_FIELD_WORD_RE =
-  /\b(?:bar|bara|barra|barre|field)\b|leiste|balk\b|bilah|kolom|omnibox|search|such|zoek|recherch|busca|pesquis|cerca|căut|sök|søk|søg|haku|\bhae\b|hled|szuk|keres|строк|поиск|пошук|αναζήτ|tìm|\baram?a|çubu|بحث|חיפוש|ค้นหา|검색|検索|バー|搜索|搜尋|搜寻|栏|欄|列/iu;
+  /\b(?:bar|bara|barra|barre|field)\b|leiste|balk\b|bilah|kolom|omnibox|search|such|zoek|recherch|busca|pesquis|cerca|căut|sök|søk|søg|haku|\bhae\b|hled|szuk|keres|строк|поиск|пошук|αναζήτ|tìm|\baram?a|çubu|بحث|חיפוש|ค้นหา|खोज|검색|検索|バー|搜索|搜尋|搜寻|栏|欄|列/iu;
 
 /** How far below the top of a browser window its address field can be, in unscaled pixels. */
 const TOOLBAR_DEPTH = 140;
@@ -137,8 +165,10 @@ function placeIn(field: Control | undefined): string | null {
  * The address in a window's address field, or null when there is no such field, or it holds
  * nothing or words being typed. The field is known by its place at the top of a browser window
  * and by its name. A page may have fields with such a name as well ("Search address book",
- * "Search or type URL"), and may list them before the browser's: the one at the top counts, and
- * where no place is told, only what all of them agree on.
+ * "Search or type URL"), and may list them before the browser's: the one at the top counts. The
+ * bar can also be told at the bottom of the window (a setting of Vivaldi) or, under rows of tab
+ * previews, lower than usual. The page then lies on one side of it only, so the field nearest the
+ * window's edge counts. Of fields without a place, only what all of them agree on does.
  */
 export function addressFromControls(
   controls: readonly Control[],
@@ -160,11 +190,17 @@ export function addressFromControls(
     );
   });
   if (inToolbar.length > 0) return placeIn(topmost(inToolbar, win, isNamed));
-  const places = new Set(
-    fields
-      .filter((field) => depthOf(field, win) === null && isNamed(field))
-      .flatMap((field) => placeIn(field) ?? []),
-  );
+  const named = fields.filter(isNamed);
+  const placed = named.flatMap((field) => {
+    const depth = depthOf(field, win);
+    return depth === null ? [] : [{ field, fromEdge: Math.min(depth, win.height - depth) }];
+  });
+  const outermost = placed.sort((a, b) => a.fromEdge - b.fromEdge)[0]?.field;
+  const candidates = [
+    ...(outermost ? [outermost] : []),
+    ...named.filter((field) => depthOf(field, win) === null),
+  ];
+  const places = new Set(candidates.flatMap((field) => placeIn(field) ?? []));
   return places.size === 1 ? ([...places][0] ?? null) : null;
 }
 
@@ -178,22 +214,24 @@ export function toolbarStrip(win: WindowDetail): ScreenRect {
   return { x: win.x, y, width: win.width, height };
 }
 
-/** The border of a window, in unscaled pixels: beyond the screen when it is maximised. */
-const WINDOW_BORDER = 12;
+/** The first buttons of a toolbar, which no address starts before, in unscaled pixels. */
+const FIRST_BUTTONS = 60;
 
 /**
- * Where in that strip the address itself starts: not in the last third, which holds buttons, nor
- * below the row of the address. Covered, it cannot be read from the picture.
+ * Where in that strip the address itself starts: not among the first buttons, nor in the last
+ * third, which holds buttons as well, nor below the row of the address. Covered, it cannot be read
+ * from the picture.
  */
 export function addressArea(win: WindowDetail): ScreenRect {
   const strip = toolbarStrip(win);
   const scale = win.dpiScale ?? 1;
-  const border = Math.min(WINDOW_BORDER * scale, strip.width / 4, strip.height / 4);
+  const y = withoutBorder(strip, scale).y;
+  const x = strip.x + Math.min(FIRST_BUTTONS * scale, strip.width / 8);
   return {
-    x: strip.x + border,
-    y: strip.y + border,
-    width: (strip.width * 2) / 3 - border,
-    height: Math.min(strip.height, TOOLBAR_DEPTH * scale) - border,
+    x,
+    y,
+    width: strip.x + (strip.width * 2) / 3 - x,
+    height: strip.y + Math.min(strip.height, TOOLBAR_DEPTH * scale) - y,
   };
 }
 
@@ -205,14 +243,36 @@ type Judge = (address: string) => boolean;
 /** Part of a tab's or bookmark's title, or of a sentence, unlike the icons around an address. */
 const TITLE_WORD_RE = /\p{L}{3,}|\p{Lo}{2,}/u;
 
-interface ToolbarRow {
+/** The same before an address, where only icons stand: "go to" is no icon there, nor is a time. */
+const LEAD_WORD_RE = /\p{L}{2}|\d\D?\d\D?\d/u;
+
+/** What starts a line of a list; a line's number does so as well. */
+const LIST_MARK_RE = /^(?:[-–—•·*+]|\d+[.):]?)$/u;
+
+/** What the button that closes a tab, and the one that opens another, are read as. */
+const TAB_BUTTON_RE = /^(?:[x×✕]+|\+)$/i;
+
+/** At most so many words are the browser's own warning before an address: "Not secure". */
+const WARNING_WORDS = 3;
+
+/** Text that stands together in a row: a toolbar's icons and address, a tab, a sentence. */
+interface RowPart {
   addresses: SpottedAddress[];
-  /** Reads like the row of the address: icons, then the one address, and no title beside it. */
-  isAddressRow: boolean;
+  /**
+   * How much it reads like a toolbar's own address: 3 with the browser's buttons before it; 2 with
+   * one icon and no words around it; 1 by itself or beside other words; 0 in a title or a sentence.
+   */
+  likeness: 0 | 1 | 2 | 3;
+  /** Beside the buttons of a tab. */
+  inTab: boolean;
+  /** After something other than a list's mark: a button, the reader may only have read one. */
+  afterButton: boolean;
 }
 
+type ToolbarRow = readonly RowPart[];
+
 /** The reader joins icons, the address and buttons into one row, so each word is taken by itself. */
-function toolbarRow(read: readonly string[]): ToolbarRow {
+function rowPart(read: readonly string[]): RowPart {
   // "Not secure|example.com/a": the mark between the browser's warning and the address.
   const words = read.flatMap((word) => word.split(/[|¦]/)).filter(Boolean);
   const spotted = words.map((word, i) => {
@@ -221,18 +281,40 @@ function toolbarRow(read: readonly string[]): ToolbarRow {
     return addressIn(word.endsWith(".") && next?.includes("/") ? word + next : word);
   });
   const addresses = spotted.filter((address) => address !== null);
-  return {
-    addresses,
-    isAddressRow:
-      addresses.length === 1 &&
-      spotted[0] === null &&
-      !words.some((word, i) => spotted[i] === null && TITLE_WORD_RE.test(word)),
+  const at = spotted.findIndex((address) => address !== null);
+  const before = words.slice(0, at);
+  const after = words.slice(at + 1);
+  const inTab = after.some((word) => TAB_BUTTON_RE.test(word));
+  const afterButton = before.some((word) => !LIST_MARK_RE.test(word));
+  const likeness = (): RowPart["likeness"] => {
+    if (addresses.length !== 1) return 0;
+    const firstWord = before.findIndex((word) => LEAD_WORD_RE.test(word));
+    if (firstWord >= 0) {
+      const warning = before.slice(firstWord);
+      const isWarning =
+        firstWord >= 2 &&
+        warning.length <= WARNING_WORDS &&
+        warning.every((word) => LEAD_WORD_RE.test(word));
+      return isWarning ? 1 : 0;
+    }
+    if (before.length >= 2) return 3;
+    return before.length === 1 && !after.some((word) => TITLE_WORD_RE.test(word)) ? 2 : 1;
   };
+  return { addresses, likeness: likeness(), inTab, afterButton };
 }
+
+const isFull = (part: RowPart): boolean => part.addresses.some((address) => address.full);
+
+/** Whether a part is sure enough to be the address of the page to tell what the others are. */
+const isAddressBar = (part: RowPart): boolean =>
+  !part.inTab && (part.likeness >= 2 || (part.likeness === 1 && isFull(part)));
 
 /** The row without the bare names of sites, which any sentence may hold. */
 function onlyFull(row: ToolbarRow): ToolbarRow {
-  return { ...row, addresses: row.addresses.filter((address) => address.full) };
+  return row.map((part) => ({
+    ...part,
+    addresses: part.addresses.filter((address) => address.full),
+  }));
 }
 
 /** The rows of the toolbar among those read at the top of a window. */
@@ -240,28 +322,66 @@ function toolbarRows(read: readonly ToolbarRow[]): ToolbarRow[] {
   const rows = read.slice(0, TOOLBAR_ROWS);
   // With a title bar and a menu above the tabs, the address is one row further down.
   const next = read[TOOLBAR_ROWS];
-  if (next && !rows.some((row) => row.isAddressRow)) {
-    rows.push(next.isAddressRow ? next : onlyFull(next));
+  if (next && !rows.some((row) => row.some(isAddressBar))) {
+    rows.push(next.some((part) => !part.inTab && part.likeness >= 2) ? next : onlyFull(next));
   }
   return rows;
 }
 
 /**
- * Whether the rows of a toolbar, top to bottom, hold an address that `isExcluded`. The bare name
- * of a site may be the title of a tab or bookmark. It passes as one only beside a row that is
- * plainly the address, and a harmless one: above that row are the tabs, below it the bookmarks.
- * Below the very first row, though, may be the address itself, and the first row a tab's title.
+ * Whether `address`, in row `at`, is plainly not where the page is, seeing that `bar` in row `row`
+ * looks like the address: above that row are the title, the menu and the tabs, below it the
+ * bookmarks and the page. The very first row may itself be the title of a tab. The more an
+ * address looks like the bar, the surer the other one has to be.
  */
-function rowsNameExcluded(rows: readonly ToolbarRow[], isExcluded: Judge): boolean {
-  const harmless = rows.findIndex(
-    (row) => row.isAddressRow && !row.addresses.some((address) => isExcluded(address.text)),
+function isBeside(
+  bar: RowPart,
+  row: number,
+  part: RowPart,
+  at: number,
+  address: SpottedAddress,
+): boolean {
+  const sure = bar.likeness === 3 && isFull(bar);
+  if (row < at) {
+    if (row === 0 && !sure) return false;
+    if (bar.likeness > part.likeness) return !address.full || isFull(bar);
+    return bar.likeness === part.likeness && !address.full && isFull(bar);
+  }
+  if (address.full) return false;
+  if (part.likeness > 0 && !part.inTab) return sure && part.likeness < 3;
+  return at === 0 || part.inTab || sure;
+}
+
+/**
+ * Whether the rows of a toolbar, top to bottom, hold an address that `isExcluded`. Where the rows
+ * may be something else than the browser's toolbar (`!areToolbar`), only text that stands by
+ * itself, as an address does in its bar, counts: not one in a sentence or a line of code.
+ */
+function rowsNameExcluded(
+  rows: readonly ToolbarRow[],
+  isExcluded: Judge,
+  areToolbar: boolean,
+): boolean {
+  const bars = rows.flatMap((row, i) =>
+    row
+      .filter((part) => isAddressBar(part) && !part.addresses.some((a) => isExcluded(a.text)))
+      .map((part) => ({ part, row: i })),
   );
-  return rows.some((row, i) => {
-    const maybeTitle = !row.isAddressRow && harmless >= 0 && (i < harmless || harmless > 0);
-    return row.addresses.some(
-      (address) => (address.full || !maybeTitle) && isExcluded(address.text),
-    );
-  });
+  return rows.some((row, at) =>
+    row.some((part) =>
+      part.addresses.some((address) => {
+        if (!isExcluded(address.text)) return false;
+        if (!areToolbar) {
+          if (part.likeness === 0) return false;
+          if (address.full) return true;
+          if (!part.afterButton) return false;
+        }
+        return !bars.some(
+          (bar) => bar.row !== at && isBeside(bar.part, bar.row, part, at, address),
+        );
+      }),
+    ),
+  );
 }
 
 function isReadable(words: readonly string[]): boolean {
@@ -280,11 +400,42 @@ function splitWords(piece: SeenWord): SeenWord[] {
   }));
 }
 
-/** Whether the text read inside `strip` (the parts of a toolbar on show) names an excluded address. */
+/** A gap of more than so many times the height of the text sets words apart. */
+const WIDE_GAP = 3;
+
+/**
+ * Cuts a row at its wide gaps: beside a toolbar there may be the text of another window, or a
+ * list of the page. Icons stay with what follows them, however wide the gap to the address is.
+ */
+function cutAtGaps(row: readonly SeenWord[]): SeenWord[][] {
+  const parts: SeenWord[][] = [];
+  let onlyIcons = false;
+  let last: SeenWord | undefined;
+  for (const word of row) {
+    const height = Math.max(10, last ? last.bottom - last.top : 0, word.bottom - word.top);
+    const apart = last !== undefined && word.left - last.right > WIDE_GAP * height;
+    const part = parts.at(-1);
+    if (!part || (apart && !onlyIcons)) {
+      parts.push([word]);
+      onlyIcons = true;
+    } else {
+      part.push(word);
+    }
+    if (LEAD_WORD_RE.test(word.text) || addressIn(word.text)) onlyIcons = false;
+    last = word;
+  }
+  return parts;
+}
+
+/**
+ * Whether the text read inside `strip` (the parts of a toolbar on show) names an excluded address.
+ * `areToolbar` is false when the text there may not be the browser's own toolbar.
+ */
 export function toolbarNamesExcluded(
   words: readonly SeenWord[],
   strip: readonly ScreenRect[],
   isExcluded: Judge,
+  areToolbar = true,
 ): boolean {
   const inStrip = words.flatMap(splitWords).filter((word) => {
     const x = (word.left + word.right) / 2;
@@ -292,10 +443,9 @@ export function toolbarNamesExcluded(
     return strip.some((r) => x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height);
   });
   const read = groupBoxesIntoLines(inStrip)
-    .map((row) => row.map((word) => word.text))
-    .filter(isReadable)
-    .map(toolbarRow);
-  return rowsNameExcluded(toolbarRows(read), isExcluded);
+    .filter((row) => isReadable(row.map((word) => word.text)))
+    .map((row) => cutAtGaps(row).map((part) => rowPart(part.map((word) => word.text))));
+  return rowsNameExcluded(toolbarRows(read), isExcluded, areToolbar);
 }
 
 /** A word long enough to be part of a sentence, unlike the icons and buttons around an address. */
@@ -303,7 +453,7 @@ const PROSE_WORD_RE = /^[\p{Ll}]{5,}$/u;
 
 /**
  * The same for text without positions, as some readers give it: its first lines stand in for the
- * toolbar. A bare site name counts there only outside a sentence.
+ * toolbar. A bare site name counts there only outside a sentence, or after a button.
  */
 export function topLinesNameExcluded(text: string, isExcluded: Judge): boolean {
   const read = text
@@ -311,10 +461,12 @@ export function topLinesNameExcluded(text: string, isExcluded: Judge): boolean {
     .map((line) => line.trim().split(/\s+/))
     .filter(isReadable)
     .map((words) => {
-      const row = toolbarRow(words);
-      return words.some((word) => PROSE_WORD_RE.test(word)) ? onlyFull(row) : row;
+      const part = rowPart(words);
+      const inSentence =
+        words.some((word) => PROSE_WORD_RE.test(word)) && !(part.afterButton && part.likeness > 0);
+      return inSentence ? onlyFull([part]) : [part];
     });
-  return rowsNameExcluded(toolbarRows(read), isExcluded);
+  return rowsNameExcluded(toolbarRows(read), isExcluded, true);
 }
 
 /** Whether any line is an excluded address and nothing else, for when no window is known at all. */

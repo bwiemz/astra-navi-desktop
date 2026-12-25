@@ -364,6 +364,65 @@ describe("where a browser window is", () => {
     });
   });
 
+  describe("is told by its own bar wherever that stands", () => {
+    const vivaldi = win({ app: "vivaldi-stable", title: "Summary - Vivaldi", active: true });
+    const at = (y: number, value: string, name = "Address and search bar"): Control => ({
+      ...field(name, value),
+      rect: { x: 200, y, width: 600, height: 30 },
+    });
+
+    it.each([
+      ["at the bottom", 1040],
+      ["under tab previews", 200],
+      ["under a title bar, a menu and tabs on a scaled screen", 223],
+    ])("%s", async (_where, y) => {
+      for (const [address, refused] of [
+        [PAYPAL, true],
+        ["news.example.org/today", false],
+      ] as const) {
+        const controls = () => ({ controls: [at(y, address)], text: [] });
+        for (const wholeScreen of [false, true]) {
+          const { said, pictures } = await look(ordered(vivaldi), { controls, wholeScreen });
+          expect(REFUSED.test(said), address).toBe(refused);
+          expect(pictures).toBe(refused ? 0 : 1);
+        }
+        const editor = win({ app: "Code", title: "notes.md", active: true, width: 960 });
+        const beside = { ...vivaldi, active: false, x: 960, width: 960 };
+        const { masks } = await look(ordered(editor, beside), {
+          wholeScreen: true,
+          controls: (title) => ({
+            controls: title.endsWith("Vivaldi")
+              ? [{ ...at(y, address), rect: { x: 1000, y, width: 600, height: 30 } }]
+              : [],
+            text: [],
+          }),
+        });
+        expect(isMasked(masks, 1200, 500), address).toBe(refused);
+      }
+    });
+
+    it("not by a field of the page with a like name", () => {
+      const inPage = (y: number, value: string): Control => at(y, value, "Search or type URL");
+      for (const [bar, page] of [
+        [at(1040, PAYPAL), inPage(500, "docs.example.org/a")],
+        [at(200, PAYPAL), inPage(600, "docs.example.org/a")],
+        [at(1040, "docs.example.org/a"), inPage(500, PAYPAL)],
+        [at(200, "docs.example.org/a"), inPage(600, PAYPAL)],
+      ] as const) {
+        for (const list of [
+          [bar, page],
+          [page, bar],
+        ]) {
+          expect(addressFromControls(list, vivaldi)).toBe(bar.value);
+        }
+      }
+      // One that does not say where it stands may be the browser's own: the two have to agree.
+      const placeless = field("Address and search bar", PAYPAL);
+      expect(addressFromControls([placeless, at(600, "docs.example.org")], vivaldi)).toBeNull();
+      expect(addressFromControls([placeless, at(600, PAYPAL)], vivaldi)).toBe(PAYPAL);
+    });
+  });
+
   it("is not told by a field of a program that is no browser: tools for testing and design", async () => {
     for (const [app, name] of [
       ["Insomnia", "Request URL field"],
@@ -482,8 +541,37 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
       ["file in a tab", ["bank.ts x +", "C localhost:3000/bank", "News Mail"]],
       ["fourth row", ["News x +", "C news.example.org/today", "News Mail", "C paypal.com"]],
       ["heading, on a page without an address", ["News", "Today", "Shops", "Where paypal.com works"]],
+      ["link at the top of a page", ["raw x +", "< > C raw.example.org/a", "https://paypal.com/x"]],
     ])("reads a harmless page with a bank's name in a %s", async (_what, rows) => {
       for (const said of await looked(rows)) expect(said).not.toMatch(REFUSED);
+    });
+
+    // Buttons with words, and the browser's own warning, stand in the row of the address.
+    const buttons = ["", "Work", "Finish update", "Relaunch to update", "Sign in", "Paused"];
+    it.each(buttons)('tells the address with the button "%s" beside it', async (button) => {
+      const bar = (address: string, before = "") => `< > C ${before}${address} * ${button} :`;
+      const harmless = [
+        ["wise.com fees - Search x +", bar("google.com/search?q=wise.com+fees"), "wise.com fees x"],
+        ["app x +", bar("github.com/acme/app"), "paypal.com Netflix Docs"],
+        ["app x +", bar("github.com/acme/app"), "* paypal.com Netflix Docs"],
+        ["Fees x +", bar("blog.example.org/fees"), "Compare wise.com fees"],
+        ["Fees x +", bar("blog.example.org/fees", "Not secure "), "Compare wise.com fees"],
+        ["app x +", `github.com/acme/app ${button}`, "paypal.com Netflix Docs"],
+      ];
+      for (const rows of harmless) {
+        for (const said of await looked(rows)) expect(said, rows.join(" | ")).not.toMatch(REFUSED);
+      }
+      const bank = [
+        ["app x +", bar("mijn.ing.nl"), "* github.com"],
+        ["app x +", `C mijn.ing.nl * ${button}`, "* github.com Docs"],
+        ["app x +", `mijn.ing.nl/accounts ${button}`, "* github.com"],
+        ["app x +", bar("mijn.ing.nl", "Not secure "), "* github.com"],
+        ["github.com x Docs x +", bar("mijn.ing.nl"), "News Mail"],
+        ["News", "github.com x Docs x +", bar(PAYPAL)],
+      ];
+      for (const rows of bank) {
+        for (const said of await looked(rows)) expect(said, rows.join(" | ")).toMatch(REFUSED);
+      }
     });
   });
 

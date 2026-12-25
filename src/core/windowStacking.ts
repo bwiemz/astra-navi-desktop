@@ -46,6 +46,20 @@ export function overlap(a: ScreenRect, b: ScreenRect): ScreenRect | null {
   return width > 0 && height > 0 ? { x, y, width, height } : null;
 }
 
+/** The border of a window, in unscaled pixels: beyond the screen when it is maximised. */
+const WINDOW_BORDER = 12;
+
+/** A window's own box without its border. */
+export function withoutBorder(box: ScreenRect, scale: number): ScreenRect {
+  const border = Math.min(WINDOW_BORDER * scale, box.width / 4, box.height / 4);
+  return {
+    x: box.x + border,
+    y: box.y + border,
+    width: box.width - 2 * border,
+    height: box.height - 2 * border,
+  };
+}
+
 /** How far two windows of one size can be apart: borders and rounding. */
 const SAME_SIZE = 4;
 
