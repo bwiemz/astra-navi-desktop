@@ -308,7 +308,7 @@ export const STATION_SCRIPT_HANDOFF_AND_STREAM = String.raw`  // ----- going on 
         break;
       case "camera-gone":
       case "camera-ready":
-        removeCameraCard(String(message.requestId || ""));
+        cameraOver(String(message.requestId || ""));
         break;
       case "command-progress":
         if (message.command) {

@@ -62,7 +62,8 @@ class FakeElement {
   readonly classList = {
     add: (name: string): void => void this.classes.add(name),
     remove: (name: string): void => void this.classes.delete(name),
-    contains: (name: string): boolean => this.classes.has(name),
+    contains: (name: string): boolean =>
+      this.classes.has(name) || this.className.split(" ").includes(name),
     toggle: (name: string, on?: boolean): void => {
       if (on ?? !this.classes.has(name)) this.classes.add(name);
       else this.classes.delete(name);
@@ -191,10 +192,14 @@ interface Page {
   streams: StreamCall[];
   /** When true, every request fails as it does with the PC switched off. */
   down: boolean;
+  /** When true, nothing is answered and nothing refused, as with a PC that fell asleep. */
+  asleep: boolean;
   /** Every request but those for the stream, in order. */
   asked: Asked[];
   /** What the station answers, by "METHOD /path". Changed by a test to stand for another state of things. */
   answers: Record<string, (asked: Asked) => Reply>;
+  /** An answer that takes its time, by "METHOD /path": given when the promise is kept. */
+  late: Record<string, Promise<Reply>>;
   /** When set, a request for the stream is refused with this in place of being left open. */
   streamRefusal: Reply | null;
   /** What the page hung on the window: the calls the phone app makes into it. */
@@ -284,6 +289,8 @@ function openPage(options: {
     },
     streams: [],
     down: options.down ?? false,
+    asleep: false,
+    late: {},
     asked: [],
     streamRefusal: null,
     window: {},
@@ -314,6 +321,7 @@ function openPage(options: {
       "POST /unlock-key/forget": () => ({ status: 200, data: { ok: true } }),
       "POST /say": () => ({ status: 202, data: { ok: true } }),
       "POST /stop": () => ({ status: 202, data: { ok: true } }),
+      "GET /manifest.webmanifest": () => ({ status: 200, data: { name: "Astra" } }),
     },
     signIn: async (name = "captain", password = "correct horse") => {
       page.byId("sign-name").value = name;
@@ -367,6 +375,11 @@ function openPage(options: {
     },
   ): Promise<unknown> => {
     if (page.down) return Promise.reject(new Error("no route to host"));
+    // Like a browser: a request that is given up fails, whether or not anyone answers it.
+    const nothing = (): Promise<never> =>
+      new Promise((_, fail) => {
+        asked.signal?.addEventListener("abort", () => fail(new Error("aborted")));
+      });
     const answered = (reply: Reply): unknown => ({
       status: reply.status,
       ok: reply.status >= 200 && reply.status < 300,
@@ -386,6 +399,9 @@ function openPage(options: {
               : {},
       };
       page.asked.push(made);
+      if (page.asleep) return nothing();
+      const late = page.late[`${made.method} ${path}`];
+      if (late) return late.then(answered);
       const answer = page.answers[`${made.method} ${path}`];
       if (!answer) return Promise.reject(new Error(`unexpected request for ${path}`));
       // An answer that throws is one that got lost: the PC had the request.
@@ -398,11 +414,18 @@ function openPage(options: {
     if (page.streamRefusal) return Promise.resolve(answered(page.streamRefusal));
     let answer: (response: unknown) => void = () => undefined;
     const waiting: ((part: { done: boolean; value?: Uint8Array }) => void)[] = [];
+    let heartbeat: NodeJS.Timeout | undefined;
     const call: StreamCall = {
       signal: asked.signal,
       bodyCancelled: false,
       readerCancelled: false,
-      open: () =>
+      open: () => {
+        // As the station does (HEARTBEAT_MS), for as long as the PC is awake.
+        heartbeat = setInterval(() => {
+          if (page.asleep) return;
+          waiting.shift()?.({ done: false, value: new TextEncoder().encode(": still here\n\n") });
+        }, 25_000);
+        heartbeat.unref();
         answer({
           status: 200,
           ok: true,
@@ -418,11 +441,13 @@ function openPage(options: {
                 }),
               cancel: () => {
                 call.readerCancelled = true;
+                clearInterval(heartbeat);
                 return Promise.resolve();
               },
             }),
           },
-        }),
+        });
+      },
       send: (message) => {
         const bytes = new TextEncoder().encode(`data: ${JSON.stringify(message)}\n\n`);
         waiting.shift()?.({ done: false, value: bytes });
@@ -432,6 +457,7 @@ function openPage(options: {
         waiting.shift()?.({ done: false, value: new TextEncoder().encode(text) });
       },
       end: () => {
+        clearInterval(heartbeat);
         waiting.shift()?.({ done: true });
       },
     };
@@ -2831,6 +2857,93 @@ describe("camera borrow and PC commands on the station page", () => {
             summary: "export_memory (no parameters)",
             approvalToken: { tokenId: "tok-1", signature: "sig-1" },
           },
+  /** A photo the PC asks for, with its sheet open and its buttons awake. */
+  const asked = async (page: Page, requestId: string): Promise<FakeElement> => {
+    await say(page, {
+      type: "camera-request",
+      requestId,
+      nonce: CAM_NONCE,
+      purpose: "snapshot",
+      facing: "back",
+      expiresAt: Date.now() + 60_000,
+    });
+    if (!page.byId("camera-sheet").open) page.byId("camera-open").click();
+    await vi.advanceTimersByTimeAsync(900);
+    const card = page.byId("camera-asks").children.find((one) => one.dataset["id"] === requestId);
+    if (!card) throw new Error("no card for this photo");
+    return card;
+  };
+  const photoReady = (page: Page, requestId: string): void =>
+    page.window["astraNaviCameraReady"]?.(requestId, "image/jpeg", "/9j/4AAQSkZJRg==");
+
+  it("says for four seconds what became of a photo, although the PC reports it first", async () => {
+    const page = await openListening();
+    const took = "Sent. Your PC looks at it and keeps no copy.";
+    let done: (reply: Reply) => void = () => undefined;
+    page.late["POST /api/camera/upload"] = new Promise((resolve) => (done = resolve));
+    const sentCard = await asked(page, "cam_req_aaaaaaaaaaaaaaaa");
+    photoReady(page, "cam_req_aaaaaaaaaaaaaaaa");
+    await say(page, { type: "camera-ready", requestId: "cam_req_aaaaaaaaaaaaaaaa" });
+    await say(page, {
+      type: "camera-gone",
+      requestId: "cam_req_aaaaaaaaaaaaaaaa",
+      reason: "completed",
+    });
+    expect(page.byId("camera-sheet").open).toBe(true);
+    done({ status: 200, data: { ok: true } });
+    await settle();
+    expect(within(sentCard, "note").textContent).toBe(took);
+    // Nothing is left to be looked at above the message box.
+    expect(page.byId("camera-strip").hidden).toBe(true);
+    await vi.advanceTimersByTimeAsync(3900);
+    expect(page.byId("camera-sheet").open).toBe(true);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(page.byId("camera-sheet").open).toBe(false);
+    expect(page.byId("camera-asks").children).toHaveLength(0);
+
+    page.late["POST /api/camera/cancel"] = Promise.resolve({ status: 200, data: { ok: true } });
+    const declined = await asked(page, "cam_req_bbbbbbbbbbbbbbbb");
+    within(declined, "actions").children[0]?.click();
+    page.streams.at(-1)?.send({
+      type: "camera-gone",
+      requestId: "cam_req_bbbbbbbbbbbbbbbb",
+      reason: "cancelled",
+    });
+    await settle();
+    expect(within(declined, "note").textContent).toBe("All right. No photo was taken.");
+    await vi.advanceTimersByTimeAsync(4100);
+    expect(page.byId("camera-sheet").open).toBe(false);
+  });
+
+  it("offers no second try for a photo the PC no longer waits for, and claims not to have sent it", async () => {
+    const page = await openListening();
+    let done: (reply: Reply) => void = () => undefined;
+    page.late["POST /api/camera/upload"] = new Promise((resolve) => (done = resolve));
+    const card = await asked(page, "cam_req_cccccccccccccccc");
+    photoReady(page, "cam_req_cccccccccccccccc");
+    await say(page, {
+      type: "camera-gone",
+      requestId: "cam_req_cccccccccccccccc",
+      reason: "expired",
+    });
+    done({ status: 400, data: { error: "Unknown, expired, or already-used camera requestId." } });
+    await settle();
+    expect(within(card, "note").textContent).toBe("Your PC no longer waits for this photo.");
+    expect(within(card, "actions").hidden).toBe(true);
+
+    // While it still waits, a photo that did not arrive can be sent again.
+    page.late["POST /api/camera/upload"] = Promise.resolve({
+      status: 413,
+      data: { error: "Too large." },
+    });
+    const other = await asked(page, "cam_req_dddddddddddddddd");
+    photoReady(page, "cam_req_dddddddddddddddd");
+    await settle();
+    expect(within(other, "note").textContent).toBe("Too large.");
+    expect(within(other, "actions").hidden).toBe(false);
+    expect(within(other, "actions").children[1]?.disabled).toBe(false);
+  });
+
         };
       }
       return {

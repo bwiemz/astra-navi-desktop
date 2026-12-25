@@ -400,10 +400,15 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     syncStrip();
   }
 
+  // The photos that can still be taken. One that is settled only shows what became of it.
+  function openPhotos() {
+    return Object.keys(cameraCards).filter(function (id) { return !cameraCards[id].done; });
+  }
+
   function countCameraCards() {
-    var ids = Object.keys(cameraCards);
-    if (ids.length === 0) { dropCameraCards(); return; }
-    setWords(byId("camera-strip-sub"), ids.length === 1
+    if (Object.keys(cameraCards).length === 0) { dropCameraCards(); return; }
+    var ids = openPhotos();
+    if (ids.length > 0) setWords(byId("camera-strip-sub"), ids.length === 1
       ? cameraPurposeLabel(cameraCards[ids[0]].purpose)
       : ids.length + " photos");
     syncStrip();
@@ -419,19 +424,29 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
     countCameraCards();
   }
 
+  // The PC waits for this photo no more. While this phone is still busy with it, what
+  // became of it here is said first.
+  function cameraOver(id) {
+    var card = cameraCards[id];
+    if (!card || card.done) return;
+    if (card.busy) card.over = true; else removeCameraCard(id);
+  }
+
   function settleCameraCard(id, words) {
     var card = cameraCards[id];
-    if (!card) return;
+    if (!card || card.done) return;
     card.busy = false;
     card.done = true;
     card.row.hidden = true;
     card.note.textContent = words;
+    countCameraCards();
     setTimeout(function () { if (cameraCards[id] === card) removeCameraCard(id); }, 4000);
   }
 
   function resetCameraCardBusy(id, words) {
     var card = cameraCards[id];
     if (!card || card.done) return;
+    if (card.over) { settleCameraCard(id, "Your PC no longer waits for this photo."); return; }
     card.busy = false;
     card.take.disabled = false;
     card.decline.disabled = false;
@@ -451,7 +466,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
       dataBase64: dataBase64
     };
     if (card.nonce) payload.nonce = card.nonce;
-    post("/api/camera/upload", payload, true)
+    post("/api/camera/upload", payload, true, "upload")
       .then(function (result) {
         if (cameraCards[id] !== card) return;
         if (refused(result.status, result.data)) return;
@@ -614,6 +629,7 @@ export const STATION_SCRIPT_CAMERA_AND_CARDS = String.raw`  // ----- her questio
       facing: facing,
       nonce: nonce,
       busy: false,
+      over: false,
       done: false,
       ready: false,
       wake: 0
