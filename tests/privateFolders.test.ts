@@ -145,8 +145,10 @@ describe("what a wildcard rule names inside a folder", () => {
       place: { pattern: "**/taxes/**", folder: true },
     });
     expect(placeOf?.("a/b/taxes.txt")).toBeNull();
-    // A rule without a wildcard is found without looking, one about another folder never there.
-    expect(policy("taxes/**").privateNamesBelow(workspace)).toBeNull();
+    const spelledOut = policy("a/taxes/**").privateNamesBelow(workspace);
+    expect(spelledOut?.("a/taxes/2026.txt")).toMatchObject({ below: "a/taxes" });
+    expect(spelledOut?.("b/a/taxes/2026.txt")).toBeNull();
+    // A rule about another folder never names anything there.
     expect(policy("~/other/*/taxes/**").privateNamesBelow(workspace)).toBeNull();
   });
 

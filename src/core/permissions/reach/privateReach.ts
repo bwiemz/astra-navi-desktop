@@ -5,11 +5,10 @@ import type { FolderLook, PrivatePlace } from "../../exclusionPolicy/privateFold
 import { commandReach, type Lookup } from "./commandReach.ts";
 import { ExclusionBlockedError } from "./exclusionBlocked.ts";
 import { findKeptPrivate } from "./keptFiles.ts";
-import { ANY, takesIn, type GitNames } from "./operands.ts";
-import { takesAll, takesSome } from "./pathspecs.ts";
+import { ANY, MAX_PATH_LENGTH, takingOf, type GitNames, type GitShown } from "./operands.ts";
 
-/** How long one command's folders are looked through before she asks instead. */
-const PATIENCE_MS = 2_000;
+/** How long one command is looked into, git and the disk included, before she asks instead. */
+export const PATIENCE_MS = 1_000;
 
 /** Why a command that need not take in anything private has to be asked about. */
 export interface PrivacyDoubt {
@@ -39,68 +38,94 @@ type Wait = Required<Pick<FolderLook, "since" | "until">>;
 type Finding =
   | { answer: "no" }
   /** It takes in a private place; `sure` when it cannot but do so. */
-  | { answer: "private"; sure: boolean; place: string; pattern: string | null; folder: string }
+  | {
+      answer: "private";
+      sure: boolean;
+      place: string;
+      pattern: string | null;
+      folder: string;
+      /** When git shows it: the command that leaves it out, if there is one. */
+      git?: string | null;
+    }
   | { answer: "unknown"; folder: string };
 
 /**
  * Refuses a command that reads a place the user's rules keep private without naming it (by going
  * through a folder it is in, say). Returns the doubt when it only may do so, or when not all of
- * what it reads could be looked at: then it is the user who decides.
+ * what it reads could be looked at by `until`: then it is the user who decides.
  */
 export async function checkCommandReach(
   policy: ExclusionPolicy,
   command: string,
   workspace: string,
   home: string,
-  patienceMs = PATIENCE_MS,
+  until: number,
 ): Promise<PrivacyDoubt | null> {
-  if (!policy.hasCustomPathRules()) return null;
-  const { reaches, complete } = commandReach(command, workspace, home);
-  const since = performance.now();
-  const wait: Wait = { since, until: since + patienceMs };
   const breathe = stretches();
-  let doubt: Finding | null = null;
+  const { reaches, unread } = commandReach(command, workspace, home);
+  const wait: Wait = { since: performance.now(), until };
+  let doubt: Finding = { answer: "no" };
+  let late = false;
   for (const { choices } of reaches) {
     const found: Finding[] = [];
     for (const lookups of choices) {
       let worst: Finding = { answer: "no" };
       for (const lookup of lookups) {
         await breathe();
+        late ||= performance.now() >= until;
+        if (late || (worst.answer === "private" && worst.sure)) break;
         worst = graver(worst, await findingFor(policy, lookup, wait));
-        if (worst.answer === "private" && worst.sure) break;
-      }
-      // Where a pattern was left for git to settle, nothing else has told of its rules.
-      const spelledOut = lookups.some((lookup) => lookup.settledBy !== undefined);
-      // What git has kept can only add a doubt.
-      for (const lookup of lookups) {
-        if (worst.answer === "private") break;
-        if (!lookup.kept) continue;
-        worst = graver(worst, await askGit(policy, lookup, lookup.kept, wait, spelledOut));
       }
       found.push(worst);
     }
     // It is really in one of the folders: refused only when it makes no difference in which.
     const sure = found.every((one) => one.answer === "private" && one.sure);
-    const worst = found.reduce(graver);
+    const worst = found.reduce(graver, { answer: "no" });
     if (sure && worst.answer === "private") throw refusal(worst);
-    doubt = doubt === null ? worst : graver(doubt, worst);
+    doubt = graver(doubt, worst);
+    if (late) break;
   }
-  if (doubt?.answer === "private") {
+  const rules = rulesOf(policy);
+  if (doubt.answer === "private") {
     const rule =
       doubt.pattern === null ? "privacy rules keep" : `privacy rule "${doubt.pattern}" keeps`;
     const notice = `This may include "${doubt.place}", which your ${rule} private.`;
     return { notice, unfinished: false };
   }
-  if (!complete) {
-    const notice =
-      "Not all of this command could be checked against your privacy rules, so it may include something you keep private.";
+  if (unread === "too much") return tooIntricate(policy);
+  if (unread === "some") {
+    const notice = `Not all of this command could be worked out beforehand, so it may include something your ${rules} private.`;
     return { notice, unfinished: false };
   }
-  if (doubt?.answer === "unknown") {
-    const notice = `Not everything in "${doubt.folder}" could be checked against your privacy rules, so this may include something you keep private.`;
+  if (doubt.answer === "unknown") {
+    const notice = `Not everything in "${doubt.folder}" could be checked, so this may include something your ${rules} private.`;
     return { notice, unfinished: true };
   }
-  return null;
+  return late ? ranOutOfTime(policy) : null;
+}
+
+/** The doubt that is left when there was no time to compare everything a command names. */
+export function ranOutOfTime(policy: ExclusionPolicy): PrivacyDoubt {
+  const notice = `Not all that this command reads could be checked in time, so it may include something your ${rulesOf(policy)} private.`;
+  return { notice, unfinished: true };
+}
+
+/** What is said of a command that is longer or more involved than can be worked out. */
+export function tooIntricate(policy: ExclusionPolicy): PrivacyDoubt {
+  const notice = `This command is too intricate to check for your private folders, so it may include something your ${rulesOf(policy)} private.`;
+  return { notice, unfinished: false };
+}
+
+/** The user's rules by name, as many as there is room for in a question. */
+function rulesOf(policy: ExclusionPolicy): string {
+  const patterns = policy.customPathPatterns();
+  const shown = patterns.slice(0, 3).map((pattern) => `"${pattern}"`);
+  const more = patterns.length - shown.length;
+  if (more > 0) shown.push(`${more} more`);
+  const last = shown.pop() ?? "";
+  return shown.length === 0
+    ? `privacy rule ${last} keeps`
+    : `privacy rules ${shown.join(", ")} and ${last} keep`;
 }
 
 function graver(a: Finding, b: Finding): Finding {
@@ -110,27 +135,41 @@ function graver(a: Finding, b: Finding): Finding {
 }
 
 function refusal(found: Extract<Finding, { answer: "private" }>): ExclusionBlockedError {
-  if (found.pattern === null) return new ExclusionBlockedError("path", found.place);
+  const { pattern, place, folder, git } = found;
+  if (pattern === null) return new ExclusionBlockedError("path", place);
+  if (git === undefined) {
+    return new ExclusionBlockedError(
+      "path",
+      pattern,
+      `Refused recursive access under "${folder}": includes excluded path "${pattern}" blocked by your privacy exclusion rules.`,
+    );
+  }
+  const instead = git === null ? "" : ` This leaves it out: ${git}`;
   return new ExclusionBlockedError(
     "path",
-    found.pattern,
-    `Refused recursive access under "${found.folder}": includes excluded path "${found.pattern}" blocked by your privacy exclusion rules.`,
+    pattern,
+    `Refused: what git shows here is from "${place}" too, and so includes excluded path "${pattern}" blocked by your privacy exclusion rules.${instead}`,
   );
 }
 
 async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Promise<Finding> {
-  const { path, rest, whole, maxDepth, repository, unsure } = lookup;
+  const { path, rest, unsure, shown } = lookup;
+  if (path.length > MAX_PATH_LENGTH) return { answer: "no" };
   const folder = basename(path) || path;
   const guessed = unsure === true || rest.some((name) => name.includes(ANY));
   // In a private folder, or one itself: whatever is read there is private.
-  if (
-    policy.isCustomExcluded({ path }) ||
-    policy.isCustomExcluded({ path: `${path}${sep}__astra_excl_probe__` })
-  ) {
+  if (policy.isCustomExcludedPlace(path)) {
     return { answer: "private", sure: !guessed, place: folder, pattern: null, folder };
   }
-  if (maxDepth === 0 || (rest.length === 0 && !whole)) return { answer: "no" };
+  if (shown) return shownByGit(policy, lookup, shown, wait);
+  return onDisk(policy, lookup, wait);
+}
 
+async function onDisk(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): Promise<Finding> {
+  const { path, rest, whole, maxDepth, repository, unsure, mayAppear } = lookup;
+  const folder = basename(path) || path;
+  const guessed = unsure === true || rest.some((name) => name.includes(ANY));
+  if (maxDepth === 0 || (rest.length === 0 && !whole)) return { answer: "no" };
   const taken = takenBy(lookup, policy.ignoresCase);
   const deepest = maxDepth === undefined ? undefined : maxDepth + rest.length;
   const levels = guessed || whole ? deepest : rest.length;
@@ -142,6 +181,7 @@ async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): 
     ...(levels === undefined ? {} : { maxDepth: levels }),
     ...(repository === undefined || lookup.ignored ? {} : { repository }),
     followsLinks,
+    ...(mayAppear ? { mayAppear } : {}),
     counts: (below, place) => {
       const answer = taken(below, place);
       if (answer !== "no") answers.set(place, answer);
@@ -149,13 +189,8 @@ async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): 
     },
   });
   const isSure = (place: PrivatePlace): boolean =>
-    answers.get(place) === "yes" && !place.inDependency && unsure !== true;
+    answers.get(place) === "yes" && !place.inDependency && !place.absent && unsure !== true;
   const place = places.find(isSure) ?? places[0];
-  if (place && !isSure(place) && lookup.settledBy) {
-    // The folder may have nothing in it that fits the pattern: that is for git to say.
-    const settled = await askGit(policy, lookup, lookup.settledBy, wait, true);
-    if (settled.answer !== "unknown") return settled;
-  }
   if (place) {
     return {
       answer: "private",
@@ -168,44 +203,84 @@ async function findingFor(policy: ExclusionPolicy, lookup: Lookup, wait: Wait): 
   return complete ? { answer: "no" } : { answer: "unknown", folder };
 }
 
-/**
- * Asks git, which knows the files that need not be on disk, whether a private one is among those
- * a command shows; `spelledOut` for the rules without a wildcard as well.
- */
-async function askGit(
+/** Whether a private file is among those git shows, which git knows and the disk does not. */
+async function shownByGit(
   policy: ExclusionPolicy,
   lookup: Lookup,
-  questions: readonly GitNames[],
-  { until }: Wait,
-  spelledOut: boolean,
+  shown: GitShown,
+  wait: Wait,
 ): Promise<Finding> {
-  const { path, lists } = lookup;
-  const taken = takenBy(lookup, policy.ignoresCase);
-  const { found, complete } = await findKeptPrivate(
-    questions,
-    (from) => policy.privateNamesBelow(from, spelledOut),
-    // Git went by the paths it was given itself; of a folder it may only have listed the names.
-    ({ place, below }) => !lists || taken(below.split("/"), place) !== "no",
-    until,
-  );
+  const { path, limits, unsure } = lookup;
   const folder = basename(path) || path;
-  if (found) {
-    const { pattern } = found.place;
-    return { answer: "private", sure: false, place: found.below, pattern, folder };
+  const ask = async (questions: readonly GitNames[]): Promise<Finding | "no repository" | null> => {
+    let from = "";
+    const specs = policy.privatePathspecs(path);
+    if (specs?.length === 0) return { answer: "no" };
+    const { found, complete, repository } = await findKeptPrivate(
+      questions,
+      (start) => {
+        const placeOf = policy.privateNamesBelow(start);
+        from = relative(path, start).split(sep).join("/");
+        return placeOf && { placeOf, specs };
+      },
+      (_, name) => limits?.takes([from, name].filter(Boolean).join("/"), false) ?? "yes",
+      wait.until,
+    );
+    if (found) {
+      const { below, place } = found.named;
+      const sure = found.sure && shown.sure && !place.inDependency && unsure !== true;
+      const git = shown.command && withoutPrivate(shown.command, specs);
+      return { answer: "private", sure, place: below, pattern: place.pattern, folder, git };
+    }
+    if (!repository) return "no repository";
+    return complete ? { answer: "no" } : null;
+  };
+  let said = await ask(shown.now);
+  if (said !== null && said !== "no repository") {
+    if (said.answer === "private" || !shown.later) return said;
+    said = await ask(shown.later);
+    if (said !== null && said !== "no repository") {
+      return said.answer === "private" ? { ...said, sure: false } : said;
+    }
   }
-  return complete ? { answer: "no" } : { answer: "unknown", folder };
+  // Where there is no repository, only the files on disk can be shown, also when the line is
+  // about to make one of them.
+  if (said === "no repository" && !shown.later) return onDisk(policy, lookup, wait);
+  // Git could not say. What is on disk may be all there is, or nothing git ever saw.
+  const seen = await onDisk(policy, { ...lookup, unsure: true }, wait);
+  if (seen.answer === "private" || said === "no repository") return seen;
+  return { answer: "unknown", folder };
+}
+
+const MOST_LEFT_OUT = 12;
+
+/** The same command with the private places left out, as it can be given in a shell. */
+function withoutPrivate(
+  command: readonly string[],
+  specs: readonly string[] | null,
+): string | null {
+  if (specs === null || specs.length > MOST_LEFT_OUT || specs.includes(":(top)")) return null;
+  const quote = process.platform === "win32" ? '"' : "'";
+  const words = command.map((word) =>
+    /^[\w@%+=:,./-]+$/.test(word)
+      ? word
+      : `${quote}${quote === "'" ? word.replaceAll("'", `'\\''`) : word}${quote}`,
+  );
+  const without = specs.map((spec) => `${quote}${spec.replace(":(top", ":(top,exclude")}${quote}`);
+  return [...words, ...without].join(" ");
 }
 
 type Taken = "yes" | "maybe" | "no";
 
 /** Tells whether what is looked up takes in a place, by the names on the way to it. */
 function takenBy(
-  { path, rest, whole, lists, maxDepth, repository, only, without = [] }: Lookup,
+  { path, rest, whole, lists, maxDepth, repository, limits }: Lookup,
   ignoresCase: boolean,
 ): (below: readonly string[], place: PrivatePlace) => Taken {
   /** The way from the top of the repository; null when it is outside of that. */
   const way = repository === undefined ? null : relative(repository, path).split(sep).join("/");
   const fromTop = way === null || /^\.\.(?:\/|$)/.test(way) ? null : way;
+  const taking = takingOf(rest, { whole, lists }, ignoresCase);
   return (below, place) => {
     // Of a folder at the last level only its name is shown, nothing of what is in it.
     if (
@@ -216,18 +291,12 @@ function takenBy(
       return "no";
     }
     let fits: Taken = "yes";
-    if (fromTop !== null) {
+    if (limits && fromTop !== null) {
       const names = below.length === 0 ? [] : place.written.split("/").slice(-below.length);
-      const at = [fromTop, ...names].filter(Boolean).join("/");
-      if (without.some((pattern) => takesAll(pattern, at, place.folder))) return "no";
-      if (only) {
-        fits = takesSome(only, at, place.folder);
-        // One private file among the many a pattern stands for: the others may be what is meant.
-        if (fits === "yes" && !place.folder) fits = "maybe";
-      }
-    } else if (only) fits = "maybe";
+      fits = limits.takes([fromTop, ...names].filter(Boolean).join("/"), place.folder);
+    } else if (limits) fits = "maybe";
     if (below.length === 0 || fits === "no") return fits;
-    const taken = takesIn(rest, below, place.folder, { whole, lists }, ignoresCase);
+    const taken = taking(below, place.folder);
     return taken === "yes" ? fits : taken;
   };
 }

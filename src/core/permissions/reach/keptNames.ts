@@ -1,5 +1,5 @@
-import { existsSync, lstatSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { lstatSync } from "node:fs";
+import { resolve } from "node:path";
 import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
 import {
   flagNames,
@@ -7,19 +7,18 @@ import {
   STAR,
   type GitNames,
   type GitQuestion,
-  type Operand,
   type ReadArgs,
 } from "./operands.ts";
 import { isExcludingPathspec, type PathspecMagic } from "./pathspecs.ts";
 
 /**
- * Which files a git command shows that need not be on disk any longer: a folder that was
- * deleted, or is only on another branch, is still in what git has kept. For each command, the
- * git commands that say only the names of the same files (`GitNames`).
+ * Which files a git command shows: whether they are on disk says little, as git shows a folder
+ * that was deleted, or is on another branch, and nothing of one it was never told of. For each
+ * command, the git commands that say only the names of the same files (`GitNames`).
  *
- * None of them reads a file of the work tree, so nothing a repository's settings name for that
- * is run. A flag that is not known here is left out where it can only make the command show
- * less; where that is not sure, everything git has kept is asked about.
+ * They are kept to the places the user's rules name where that makes no difference. A flag that
+ * is not known here is left out, so they may name more files than are shown, never fewer: then
+ * the answer is not `sure`. What cannot be asked at all is `null`.
  */
 
 export interface KeptIn {
@@ -31,25 +30,46 @@ export interface KeptIn {
   gitDir?: string;
 }
 
+/** The names of the files a command shows; `sure` when it shows every one of them. */
+export interface Names {
+  names: readonly GitNames[];
+  sure: boolean;
+}
+
 const NAMES = ["--name-only", "-z", "--no-renames", "--no-relative", "--no-ext-diff"];
-const COMMITS = ["log", "--format=", ...NAMES, "-m"];
-const LISTED = ["ls-files", "-z", "--full-name"];
+/** Git leaves out commits a path makes no difference to in the end; the patches show them. */
+const COMMITS = ["log", "--format=", "--full-history", ...NAMES];
 /** A tree without files: compared with it, a tree is all of its names. */
 const NO_FILES = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
-/** Flags that say where the commits come from, or which of them count whatever else is asked. */
+/** Flags that say which commits are shown, and of a merge which side. */
 const CHOOSING: ReadonlySet<string> = flagNames(
-  `all branches tags remotes reflog walk-reflogs g not first-parent full-diff follow merge-base`,
+  `all branches tags remotes reflog walk-reflogs g not first-parent merge-base merges no-merges
+   boundary m c cc dd diff-merges no-diff-merges no-walk all-match invert-grep i regexp-ignore-case E
+   extended-regexp F fixed-strings P perl-regexp root cached staged`,
 );
 /** The same, with a value that has to be there. */
-const CHOOSING_BY: ReadonlySet<string> = flagNames("glob exclude since until after before");
-/** Flags that count commits: only as good as the other flags that leave some out. */
+const CHOOSING_BY: ReadonlySet<string> = flagNames(
+  `glob exclude since until after before author committer grep grep-reflog min-parents max-parents
+   diff-filter`,
+);
+/** Flags that count commits, or follow them, by the paths they are given. */
 const COUNTING: ReadonlySet<string> = flagNames("n max-count skip");
-/** Flags that change only how a commit is shown. */
+const BY_PATHS = ["full-diff", "follow"];
+/** Flags that change only how a commit or change is shown. */
 const SHOWING: ReadonlySet<string> = flagNames(
-  `p u patch U unified stat patch-with-stat oneline graph decorate no-decorate format pretty
-   abbrev-commit color no-color date w b word-diff color-words M C name-only name-status numstat
-   shortstat summary raw reverse W function-context minimal patience histogram`,
+  `p u patch U unified stat patch-with-stat patch-with-raw compact-summary oneline graph decorate
+   no-decorate format pretty abbrev-commit no-abbrev-commit abbrev full-index binary color no-color
+   color-moved date relative-date w b a text ignore-all-space ignore-space-change ignore-blank-lines
+   ignore-space-at-eol ignore-cr-at-eol word-diff word-diff-regex color-words M C B l find-renames
+   find-copies find-copies-harder no-renames rename-empty name-only name-status numstat shortstat
+   summary raw reverse W function-context inter-hunk-context minimal patience histogram
+   diff-algorithm anchored indent-heuristic no-indent-heuristic topo-order date-order
+   author-date-order src-prefix dst-prefix no-prefix default-prefix line-prefix R exit-code
+   no-ext-diff ext-diff textconv no-textconv notes no-notes show-signature show-pulls source
+   log-size encoding expand-tabs no-expand-tabs relative no-relative no-pager stdout o
+   output-directory cover-letter signoff s no-patch include-untracked verbose v index full-diff
+   follow L submodule ignore-submodules numbered`,
 );
 /** Flags whose commits are named somewhere else. */
 const ELSEWHERE = ["stdin", "alternate-refs", "bisect", "do-walk"];
@@ -59,14 +79,19 @@ interface Words {
   specs: readonly string[];
 }
 
+/** How the commits are gone through. */
+interface Walking {
+  /** Flags in front of those that are given, which outrank them. */
+  how?: readonly string[];
+  /** Where to begin when no revision says so. */
+  from?: readonly string[];
+  /** True for the commits that are named alone: what is no commit then has no files to name. */
+  only?: boolean;
+}
+
 /** Whether a word can stand for a commit or tree that git is to be asked about. */
 function canBeAsked(word: string): boolean {
   return !hasMark(word) && !word.startsWith("-");
-}
-
-/** Two trees to compare; with one, or none, it is the files on disk or in the index. */
-export function areTwo(revisions: readonly string[]): boolean {
-  return revisions.length > 1 || /\.\.|\^[!@-]/.test(revisions[0] ?? "");
 }
 
 export class KeptNames {
@@ -76,192 +101,177 @@ export class KeptNames {
     this.at = at;
   }
 
-  /** Everything git has kept. */
-  all(): Operand {
-    return this.operand([]);
+  /** Every file git has: what it was told of, what any commit changed, and with `added` new ones. */
+  all(added = false): readonly GitNames[] {
+    return [this.held(added), this.names([...COMMITS, "-m", "--all", "--reflog"])];
   }
 
-  /** Every file in the index; undefined where git may go through others than those on disk. */
-  onDisk(specs: readonly string[]): readonly GitNames[] | undefined {
-    const { top } = this.at;
-    const isPlain =
-      nameOnAnotherMachineSync(top) === null &&
-      existsSync(join(top, ".git")) &&
-      !existsSync(join(top, ".gitmodules"));
-    return isPlain ? [this.names(this.listed([], specs))] : undefined;
+  /** The files git was told of; with `added` those it could be told of as well. */
+  held(added = false): GitNames {
+    const others = added ? ["--cached", "--others", "--exclude-standard"] : [];
+    const { words, ...how } = this.names(["ls-files", "-z", "--full-name", ...others]);
+    // Unlike the others it keeps to its folder when no path says otherwise.
+    return { words, ...how, folder: this.at.gitDir ? this.at.folder : this.at.top };
   }
 
   /** The commits `log`, `show` and their like go through. */
-  ofCommits(read: ReadArgs, { revisions, specs }: Words, subcommand = "log", inner = ""): Operand {
-    if (read.has(...ELSEWHERE) || !revisions.every(canBeAsked)) return this.all();
-    const counts = read.items.every(
-      (item) =>
-        !("flag" in item) ||
-        /^\d+$/.test(item.flag) ||
-        [CHOOSING, CHOOSING_BY, COUNTING, SHOWING].some((flags) => flags.has(item.flag)),
-    );
-    const counted = read.items.some(
-      (item) => "flag" in item && (/^\d+$/.test(item.flag) || COUNTING.has(item.flag)),
-    );
+  ofCommits(
+    read: ReadArgs,
+    { revisions, specs }: Words,
+    { how = [], from = [], only = false }: Walking = {},
+  ): Names | null {
+    if (read.has(...ELSEWHERE) || !revisions.every(canBeAsked)) return null;
+    const flags = read.items.flatMap((item) => ("flag" in item ? [item] : []));
+    let sure = true;
+    let byPaths = read.has(...BY_PATHS);
     const named = new Set(revisions);
+    const isPlain = (word: string): boolean => !/\.\.|^\^|^:|\^[!@]|\^-\d*$/.test(word);
+    const asked = (word: string): { revision: string } => ({
+      revision: only && isPlain(word) ? `${word}^{commit}` : word,
+    });
     const chosen: (string | { revision: string })[] = [];
     for (const item of read.items) {
       if ("operand" in item) {
-        if (named.delete(item.operand)) chosen.push({ revision: item.operand });
+        if (named.delete(item.operand)) chosen.push(asked(item.operand));
         continue;
       }
       const { flag, value } = item;
-      if (/^\d+$/.test(flag)) {
-        if (counts) chosen.push(`-${flag}`);
-      } else if (CHOOSING_BY.has(flag) || COUNTING.has(flag)) {
+      if (/^\d+$/.test(flag) || COUNTING.has(flag)) {
+        // Of an unknown number of commits some may be left out by another flag.
+        if (value !== null && !/^\d+$/.test(value)) return null;
+        if (value === null && !/^\d+$/.test(flag)) continue;
+        byPaths = true;
+        chosen.push(
+          value === null ? `-${flag}` : `--${flag === "n" ? "max-count" : flag}=${value}`,
+        );
+      } else if (CHOOSING_BY.has(flag)) {
         // Without a value git would take the word after it for one.
-        if (value === null || hasMark(value)) return this.all();
-        if (CHOOSING_BY.has(flag)) chosen.push(`--${flag}=${value}`);
-        else if (counts) chosen.push(`--${flag === "n" ? "max-count" : flag}=${value}`);
+        if (value === null || hasMark(value)) return null;
+        chosen.push(`--${flag}=${value}`);
+      } else if (flag === "remerge-diff" || flag === "diff-merges") {
+        chosen.push(value === "off" || value === "none" ? "--diff-merges=off" : "-m");
+        sure &&= value === "off" || value === "none";
       } else if (CHOOSING.has(flag)) {
-        chosen.push(flag === "g" ? "-g" : `--${flag}${value === null ? "" : `=${value}`}`);
-      }
+        if (value !== null && hasMark(value)) return null;
+        chosen.push(
+          flag.length === 1 ? `-${flag}` : `--${flag}${value === null ? "" : `=${value}`}`,
+        );
+      } else if (!SHOWING.has(flag)) sure = false;
     }
-    // `show` is about the commits it is given, but goes through those before when it counts them.
-    const how =
-      subcommand === "show" && !counted
-        ? ["--no-walk"]
-        : subcommand === "reflog" || inner === "list"
-          ? ["--walk-reflogs"]
-          : [];
-    const from = inner === "list" && revisions.length === 0 ? ["refs/stash"] : [];
+    if (byPaths && !sure) {
+      // The first few by one flag are not the first few when another is left out.
+      return { names: [this.names([...COMMITS, "-m", ...this.without(chosen)])], sure };
+    }
     // What was worked out for the words (`HEAD~3..HEAD`) instead of what is written.
-    const worked = [...named].map((revision) => ({ revision }));
-    return this.operand([
-      this.question([...COMMITS, ...how, ...chosen, ...worked, ...from], specs),
-    ]);
+    const worked = [...named].map(asked);
+    const words: (string | { revision: string })[] = [
+      ...COMMITS,
+      ...(byPaths ? how.filter((flag) => flag !== "--no-walk") : how),
+    ];
+    words.push(...chosen, ...worked, ...from);
+    const follows = flags.some(({ flag }) => BY_PATHS.includes(flag));
+    const paths = this.paths(specs);
+    if (follows && read.has("follow")) words.push("--follow");
+    if (follows && read.has("full-diff")) words.push("--full-diff");
+    if (!byPaths) return { names: [this.names(words)], sure };
+    return paths === null ? null : { names: [this.names(words, paths)], sure };
   }
 
   /** What `diff` and its plumbing compare. */
-  ofDifference(subcommand: string, read: ReadArgs, { revisions, specs }: Words): Operand {
-    if (read.has("stdin") || !revisions.every(canBeAsked)) return this.all();
-    const base = read.has("merge-base") ? ["--merge-base"] : [];
+  ofDifference(read: ReadArgs, revisions: readonly string[], subcommand = "diff"): Names | null {
+    if (read.has("stdin") || !revisions.every(canBeAsked)) return null;
+    const chosen: string[] = [];
+    let sure = true;
+    for (const item of read.items) {
+      if (!("flag" in item)) continue;
+      const { flag, value } = item;
+      if (flag === "diff-filter") {
+        if (value === null || hasMark(value)) return null;
+        chosen.push(`--diff-filter=${value}`);
+      } else if (/^(?:cached|staged|merge-base)$/.test(flag)) chosen.push(`--${flag}`);
+      else if (subcommand === "diff-tree" && /^(?:m|c|cc|root)$/.test(flag)) {
+        chosen.push(flag.length === 1 ? `-${flag}` : `--${flag}`);
+      } else if (!SHOWING.has(flag)) sure = false;
+    }
+    const start =
+      subcommand === "diff-tree"
+        ? ["diff-tree", "-r", "--no-commit-id"]
+        : ["diff", "--no-textconv"];
     const named = revisions.map((revision) => ({ revision }));
-    if (subcommand === "diff-tree") {
-      const how = ["-r", "-m", "--root", "--no-commit-id", ...NAMES];
-      return this.operand([this.question(["diff-tree", ...how, ...base, ...named], specs)]);
-    }
-    if (areTwo(revisions)) {
-      return this.operand([this.question(["diff", ...NAMES, ...base, ...named], specs)]);
-    }
-    const cached = read.has("cached", "staged");
-    return this.operand([
-      ...(cached || revisions.length > 0 ? [this.staged(revisions[0], specs, base)] : []),
-      ...(cached ? [] : [this.missing(specs)]),
-    ]);
+    return { names: [this.names([...start, ...NAMES, ...chosen, ...named])], sure };
   }
 
-  /** What is in the index and no longer on disk. */
-  ofIndex(specs: readonly string[]): Operand {
-    return this.operand([this.missing(specs)]);
+  /** The files on disk and in the index compared, or the index and a commit. */
+  ofWorkTree(): GitNames {
+    return this.names(["diff", "--no-textconv", ...NAMES]);
   }
 
-  /** What is to be committed next. */
-  ofStaged(specs: readonly string[]): Operand {
-    return this.operand([this.staged(undefined, specs)]);
+  ofStaged(revision?: string): GitNames | null {
+    if (revision !== undefined && !canBeAsked(revision)) return null;
+    const named = revision === undefined ? [] : [{ revision }];
+    return this.names(["diff", "--no-textconv", "--cached", ...NAMES, ...named]);
   }
 
-  /** A commit, the index and the files on disk compared, as before a commit. */
-  ofWorkTree(revision: string | undefined, specs: readonly string[]): Operand {
-    if (revision !== undefined && !canBeAsked(revision)) return this.all();
-    return this.operand([this.staged(revision, specs), this.missing(specs)]);
+  /** The commit `stash show [<stash>]` is about, compared with the one it was made on. */
+  ofStash(named = "0", untracked: "only" | "too" | "maybe" | "no" = "no"): Names | null {
+    if (!canBeAsked(named)) return null;
+    const stash = /^\d+$/.test(named) ? `stash@{${named}}` : named;
+    const words = [{ revision: `${stash}^1` }, { revision: stash }];
+    const changes = this.names(["diff", ...NAMES, ...words]);
+    const others = {
+      ...this.names(["diff", ...NAMES, NO_FILES, { revision: `${stash}^3` }]),
+      mayFail: true,
+    };
+    return {
+      names: [...(untracked === "only" ? [] : [changes]), ...(untracked === "no" ? [] : [others])],
+      sure: untracked !== "maybe",
+    };
   }
 
-  /** `stash show [<stash>]`. */
-  ofStash({ revisions, specs }: Words): Operand {
-    const named = revisions[0] ?? "0";
-    if (!canBeAsked(named)) return this.all();
-    const revision = /^\d+$/.test(named) ? `stash@{${named}}` : named;
-    return this.operand([this.question([...COMMITS, "--no-walk", { revision }], specs)]);
-  }
-
-  /** All files of the trees that are named, from the folder the command runs in. */
-  ofTrees(trees: readonly string[], specs: readonly string[]): Operand {
-    if (!trees.every(canBeAsked)) return this.all();
-    const here = specs.some((spec) => !isExcludingPathspec(spec)) ? [] : ["."];
-    return this.operand(
-      trees.map((revision) => {
-        const { words, paths } = this.question(["diff", ...NAMES, NO_FILES, { revision }], specs);
-        return { words, paths: [...paths, ...here] };
-      }),
-    );
+  /** All files of the trees that are named. */
+  ofTrees(trees: readonly string[]): Names | null {
+    if (!trees.every(canBeAsked)) return null;
+    const names = trees.map((revision) => this.names(["diff", ...NAMES, NO_FILES, { revision }]));
+    return { names, sure: true };
   }
 
   /** What was in `<revision>:<path>`, when that was a folder. */
   inFolder(word: string, path: string, fromHere: boolean): readonly GitNames[] {
-    if (!canBeAsked(word) || (fromHere && this.at.loose)) return this.all().kept ?? [];
+    if (!canBeAsked(word) || (fromHere && this.at.loose)) return this.all();
     const place = resolve(fromHere ? this.at.folder : this.at.top, path || ".");
     if (nameOnAnotherMachineSync(place) !== null) return [];
     // What is a file now is taken to have been one then.
     if (lstatSync(place, { throwIfNoEntry: false })?.isFile()) return [];
     // For a file git says there is no such tree: it was judged by its name.
-    const question = { words: ["diff", ...NAMES, NO_FILES, { revision: word }], paths: [] };
-    return [{ ...this.names(question), from: place }];
+    const names = this.names(["diff", ...NAMES, NO_FILES, { revision: word }], []);
+    return [{ ...names, from: place, mayFail: true }];
   }
 
-  /** The files that are in the index but no longer on disk: `diff` shows all of what they held. */
-  private missing(specs: readonly string[]): GitQuestion {
-    return this.listed(["--deleted"], specs);
+  /** The commits without the flags that count them. */
+  private without(chosen: GitQuestion["words"]): GitQuestion["words"] {
+    return chosen.filter(
+      (word) => typeof word !== "string" || !/^-(?:\d+$|-(?:max-count|skip)=)/.test(word),
+    );
   }
 
-  private listed(flags: readonly string[], specs: readonly string[]): GitQuestion {
-    const { words, paths } = this.question([...LISTED, ...flags], specs);
-    // Unlike the others it keeps to its folder when no path says otherwise.
-    const including = paths.some((spec) => !isExcludingPathspec(spec));
-    return { words, paths: including ? paths : [...paths, this.at.top] };
-  }
-
-  /** The index compared with a commit, or with the one that is checked out. */
-  private staged(
-    revision = "HEAD",
-    specs: readonly string[] = [],
-    flags: readonly string[] = [],
-  ): GitQuestion {
-    return this.question(["diff-index", "--cached", ...NAMES, ...flags, { revision }], specs);
-  }
-
-  private question(words: GitQuestion["words"], specs: readonly string[]): GitQuestion {
-    return { words, paths: this.paths(specs) };
-  }
-
-  /** The paths as given; none, and so all, where the shell or an unknown folder has a say. */
-  private paths(specs: readonly string[]): string[] {
+  /** The paths as given, for git; null where the shell or an unknown folder has a say in them. */
+  private paths(specs: readonly string[]): string[] | null {
+    const flags = [...this.at.magic];
     const known: string[] = [];
     for (const spec of specs) {
-      // A `*` the shell acts on takes in no more than git's own.
       const text = spec.replaceAll(STAR, "*");
-      if (this.at.loose || hasMark(text)) {
-        if (isExcludingPathspec(spec)) continue;
-        return known.filter(isExcludingPathspec);
-      }
+      if (hasMark(text) && isExcludingPathspec(spec)) continue;
+      if (this.at.loose || hasMark(text) || (text !== spec && flags.length > 0)) return null;
       known.push(text);
+      // To the shell it is the names of folders as well, with all that is in them.
+      if (text !== spec) known.push(`${text}/*`);
     }
     return known;
   }
 
-  private names({ words, paths }: GitQuestion): GitNames {
+  private names(words: GitQuestion["words"], paths: GitQuestion["paths"] = "private"): GitNames {
     const { folder, top, gitDir, magic } = this.at;
-    const flags = [...magic].map((word) => `--${word}-pathspecs`);
-    const where = { folder, from: top, ...(gitDir ? { gitDir } : {}) };
-    return { words: [...flags, ...words], paths, ...where };
-  }
-
-  /** `questions`, and all that git has kept when it makes nothing of one of them. */
-  private operand(questions: readonly GitQuestion[]): Operand {
-    const { top } = this.at;
-    const everything = [
-      { words: [...COMMITS, "--all", "--reflog"], paths: [] },
-      { words: LISTED, paths: [top] },
-    ];
-    const kept =
-      questions.length === 0
-        ? everything.map((question) => this.names(question))
-        : questions.map((question) => ({ ...this.names(question), otherwise: everything }));
-    return { text: ".", from: top, repository: top, unsure: true, kept };
+    const flags = paths === "private" ? [] : [...magic].map((word) => `--${word}-pathspecs`);
+    return { words: [...flags, ...words], paths, folder, from: top, ...(gitDir ? { gitDir } : {}) };
   }
 }

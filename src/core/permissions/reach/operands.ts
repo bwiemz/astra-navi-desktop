@@ -1,7 +1,8 @@
 import { realpathSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { nameOnAnotherMachineSync } from "../../pathIdentity.ts";
-import type { PathPattern } from "./pathspecs.ts";
+import type { Limits } from "./pathspecs.ts";
+import { anyOf, fits, made, plain, setAt, type Step } from "./wildcards.ts";
 
 /**
  * What a command names, compared with the places the user keeps private.
@@ -56,14 +57,10 @@ export interface Operand {
   repository?: string;
   /** The files the repository is told to ignore are read as well. */
   ignored?: boolean;
-  /** Of what is below it, only the files that fit are read (`'*.txt'`). */
-  only?: PathPattern;
-  /** What is left out of it (`:!taxes`). */
-  without?: readonly PathPattern[];
-  /** What it shows is not on disk but in what git has kept: these say which files that is. */
-  kept?: readonly GitNames[];
-  /** Name the files `only` takes in, for when the folders on disk leave open whether it does. */
-  settledBy?: readonly GitNames[];
+  /** Of what is below it, only this is read (`'*.txt'`, `:!taxes`). */
+  limits?: Limits;
+  /** What git shows: it is git that knows which files that is, whatever is on disk. */
+  shown?: GitShown;
 }
 
 /**
@@ -74,10 +71,11 @@ export interface Operand {
 export interface GitQuestion {
   /** The command and its flags, with the revisions where the line has them (`a --not b`). */
   words: readonly (string | { revision: string })[];
-  paths: readonly string[];
+  /** The paths it is kept to; "private" for those the user's rules name, and no others. */
+  paths: readonly string[] | "private";
 }
 
-/** A git command that says only the names of the files another one shows. */
+/** A git command that says only the names of files. */
 export interface GitNames extends GitQuestion {
   /** The folder it runs in. */
   folder: string;
@@ -85,8 +83,23 @@ export interface GitNames extends GitQuestion {
   from: string;
   /** Where the repository is when the command line says so (`--git-dir`). */
   gitDir?: string;
-  /** What to ask when git makes nothing of the first question; left out when that says enough. */
-  otherwise?: readonly GitQuestion[];
+  /** True when git making nothing of it (there is no such revision) says enough. */
+  mayFail?: boolean;
+}
+
+/** What a git command shows, by the names git has for the files. */
+export interface GitShown {
+  /** Which files it shows with everything as it is now: those that one of these names. */
+  now: readonly GitNames[];
+  /**
+   * What it may show by the time it runs, when the commands before it on the line may have changed
+   * that; left out when they cannot have.
+   */
+  later?: readonly GitNames[];
+  /** False when `now` may name more than is shown. */
+  sure: boolean;
+  /** The command, to be given again with what it is to leave out; null when it takes no paths. */
+  command: readonly string[] | null;
 }
 
 /** An operand on disk: a folder or file that is known, then the names still to be matched. */
@@ -100,21 +113,29 @@ export function writtenOut(word: string, home: string): string {
   return word === "~" || word.startsWith("~/") ? home + word.slice(1) : word;
 }
 
+/** The system opens no file or folder by a longer path. */
+export const MAX_PATH_LENGTH = process.platform === "win32" ? 32_767 : 4_096;
+
+/** Where a folder is with no link on the way to it: what a program takes it for that is in it. */
+export function physical(folder: string): string {
+  if (folder.length > MAX_PATH_LENGTH || nameOnAnotherMachineSync(folder) !== null) return folder;
+  try {
+    return realpathSync.native(folder);
+  } catch {
+    return folder;
+  }
+}
+
 /**
  * Where a program finds `text`: `link/..` is the folder above the one the link leads to. The
- * shell's own `cd`, git's paths and all of Windows take the name before the `..` away instead.
+ * shell's own `cd`, the paths git is given and all of Windows take the name before the `..`
+ * away instead.
  */
 function asOpened(text: string, folder: string): string {
+  if (text.length > MAX_PATH_LENGTH) return resolve(folder, text);
   let at = isAbsolute(text) ? "/" : folder;
   for (const name of text.split("/")) {
-    if (name === "..") {
-      const isElsewhere = nameOnAnotherMachineSync(at) !== null;
-      try {
-        at = dirname(isElsewhere ? at : realpathSync(at));
-      } catch {
-        at = dirname(at);
-      }
-    } else at = resolve(at, name);
+    at = name === ".." ? dirname(physical(at)) : resolve(at, name);
   }
   return at;
 }
@@ -150,68 +171,91 @@ export function locate(
   return { path: resolve(folder, start === "" ? "." : start), rest };
 }
 
-const namePatterns = new Map<string, RegExp>();
+/** A pattern that is longer is not looked into. */
+export const MAX_NAME = 4_096;
 
-function namePattern(name: string, caseInsensitive: boolean): RegExp {
-  const key = `${caseInsensitive ? "i" : ""}\0${name}`;
-  const known = namePatterns.get(key);
-  if (known) return known;
-  // `*` and `?` leave out names that begin with a dot, as the shell does.
-  let source = /^[\uE000-\uE002]/.test(name) ? "(?!\\.)" : "";
+/** Compares a text with a name in which marks stand for what the shell fills in; null: undecided. */
+function nameMatcher(name: string, ignoresCase: boolean): (text: string) => boolean | null {
+  if (name.length > MAX_NAME) return () => null;
+  /** In a set they stand for themselves. */
+  const asWritten = name.replaceAll(STAR, "*").replaceAll(ONE, "?").replaceAll(SET, "[");
+  const steps: Step[] = [];
+  let exact = true;
+  const one = (fitting: (char: string) => boolean): void => {
+    steps.push({ kind: "one", fits: fitting });
+  };
   for (let i = 0; i < name.length; i += 1) {
     const char = name[i] ?? "";
-    if (char === STAR) source += "[^/]*";
-    else if (char === ONE) source += "[^/]";
+    if (char === STAR) steps.push(anyOf(false));
+    else if (char === ONE) one((other) => other !== "/");
     else if (char === ANY || char === SEEN || char === BRACE || char === SPLIT) {
-      source += "[\\s\\S]*";
+      steps.push(anyOf(true));
     } else if (char === SET) {
-      const end = name.indexOf("]", i + 2);
-      const inner = end === -1 ? "" : name.slice(i + 1, end);
-      const plain = /^[!^]?[^[\]\\]+$/.test(inner) && !hasMark(inner);
-      source += plain ? `[${inner.replace(/^!/, "^")}]` : "[^/]*";
-      i = end === -1 ? name.length : end;
-    } else source += char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const set = setAt(asWritten, i, ignoresCase);
+      // A bracket that is never closed is one like any other character.
+      if (set === null) one((other) => other === "[");
+      else {
+        const isKnown = set.exact && !hasMark(asWritten.slice(i + 1, set.end));
+        one((other) => other !== "/" && (!isKnown || set.fits(other)));
+        exact &&= isKnown;
+        i = set.end - 1;
+      }
+    } else steps.push(plain(ignoresCase ? char.toLowerCase() : char));
   }
-  let pattern: RegExp;
-  try {
-    pattern = new RegExp(`^${source}$`, caseInsensitive ? "i" : "");
-  } catch {
-    pattern = /^/;
-  }
-  if (namePatterns.size > 500) namePatterns.clear();
-  namePatterns.set(key, pattern);
-  return pattern;
+  const pattern = made(steps, exact);
+  // `*` and `?` leave out names that begin with a dot, as the shell does.
+  const leavesOutDots = /^[\uE000-\uE002]/.test(name);
+  return (text) => !(leavesOutDots && text.startsWith(".")) && fits(pattern, text);
 }
+
+/** Whether a private place, given by the names on the way to it, is taken in. */
+export type Taking = (below: readonly string[], placeIsFolder: boolean) => "yes" | "maybe" | "no";
 
 /**
  * Whether what is read takes in a private place, by the names on the way to it below the
  * operand's known folder: surely, perhaps (some of it is known only as the line runs), or not.
  */
-export function takesIn(
+export function takingOf(
   rest: readonly string[],
-  below: readonly string[],
-  placeIsFolder: boolean,
   operand: Pick<Operand, "whole" | "lists">,
-  caseInsensitive: boolean,
-): "yes" | "maybe" | "no" {
-  for (const [index, name] of rest.entries()) {
-    // The operand goes on inside the private folder: whether that is there is not known.
-    if (index === below.length) return placeIsFolder ? "maybe" : "no";
-    const unknownAt = name.indexOf(ANY);
-    if (unknownAt === -1) {
-      if (!namePattern(name, caseInsensitive).test(below[index] ?? "")) return "no";
-      continue;
+  ignoresCase: boolean,
+): Taking {
+  const written = (names: readonly string[]): string => {
+    const text = names.join("/");
+    return ignoresCase ? text.toLowerCase() : text;
+  };
+  const unknownAt = rest.findIndex((name) => name.includes(ANY));
+  const known = (unknownAt === -1 ? rest : rest.slice(0, unknownAt)).map((name) =>
+    nameMatcher(name, ignoresCase),
+  );
+  const unknown = rest[unknownAt] ?? "";
+  // Up to the unknown part, and with all that follows it.
+  const start = nameMatcher(unknown.slice(0, unknown.indexOf(ANY) + 1), ignoresCase);
+  const tail =
+    unknownAt === -1
+      ? null
+      : nameMatcher(rest.slice(unknownAt).join("/").split(`${ANY}/`).join(ANY), ignoresCase);
+  return (below, placeIsFolder) => {
+    let sure = true;
+    for (const [index, name] of known.entries()) {
+      // The operand goes on inside the private folder: whether that is there is not known.
+      if (index === below.length) return placeIsFolder ? "maybe" : "no";
+      const fitting = name(written(below.slice(index, index + 1)));
+      if (fitting === false) return "no";
+      sure &&= fitting === true;
     }
-    const onward = below.slice(index).join("/");
-    if (!namePattern(name.slice(0, unknownAt + 1), caseInsensitive).test(onward)) return "no";
-    if (placeIsFolder || operand.whole) return "maybe";
-    const tail = rest.slice(index).join("/").split(`${ANY}/`).join(ANY);
-    return namePattern(tail, caseInsensitive).test(onward) ? "maybe" : "no";
-  }
-  if (operand.whole) return "yes";
-  if (below.length > rest.length) return "no";
-  if (!placeIsFolder) return "yes";
-  return operand.lists ? "maybe" : "no";
+    if (tail !== null) {
+      if (unknownAt >= below.length) return placeIsFolder ? "maybe" : "no";
+      const onward = written(below.slice(unknownAt));
+      if (start(onward) === false) return "no";
+      if (placeIsFolder || operand.whole) return "maybe";
+      return tail(onward) === false ? "no" : "maybe";
+    }
+    if (operand.whole) return sure ? "yes" : "maybe";
+    if (below.length > rest.length) return "no";
+    if (!placeIsFolder) return sure ? "yes" : "maybe";
+    return operand.lists ? "maybe" : "no";
+  };
 }
 
 export type ReadArg = { flag: string; value: string | null } | { operand: string };
