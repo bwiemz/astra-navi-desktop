@@ -404,6 +404,24 @@ describe("the home screen widget", () => {
 });
 
 describe("questions that decide something", () => {
+  it("promises no command on a watch, which has no session to be given one with", () => {
+    // The day the watch can sign in, these texts are to say what it shows then.
+    const kept = javaFiles(APPS[1].java).flatMap((file) =>
+      [...withoutComments(read(file)).matchAll(/WatchTokenVault\s*\.putToken\(([^;]*);/g)].map((m) => m[1] ?? ""),
+    );
+    expect(kept.length).toBeGreaterThan(0);
+    for (const call of kept) expect(call).not.toContain("KEY_SESSION");
+    const told = [
+      /- \*\*Watch app:\*\* Talking[^\n]*/.exec(read("CHANGELOG.md"))?.[0],
+      /\| \*\*Wear OS Watch Station\*\*[^\n]*/.exec(read("docs/CAPABILITIES.md"))?.[0],
+      /\| CLM-91 \|[^\n]*/.exec(read("docs/CLAIMS.md"))?.[0],
+    ];
+    for (const text of told) {
+      expect(text).toMatch(/sends? (?:you|the person) to (?:your|the) phone/);
+      expect(text).not.toMatch(/page per question with the whole command|with the whole command before the answers/);
+    }
+  });
+
   it("take no touch that comes through another app's window, on the phone and on the watch", () => {
     const ui = read(`${APPS[0].java}/Ui.java`);
     const sheet = ui.slice(ui.indexOf("static Dialog sheet("), ui.indexOf("dialog.setContentView(scroll);"));
