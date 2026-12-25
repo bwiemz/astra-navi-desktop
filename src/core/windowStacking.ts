@@ -74,6 +74,32 @@ export function onDesktop(box: ScreenRect, layout: DesktopLayout): ScreenRect | 
 const SAME_SIZE = 4;
 
 /**
+ * Whether a window leaves no room beside it: maximised or full-screen on the only monitor there is.
+ * That one place is known, though the desktop does not tell where windows stand.
+ */
+function fillsTheMonitor(window: WindowDetail, layout: DesktopLayout): boolean {
+  return (
+    layout.oneMonitor === true &&
+    window.width >= layout.width * 0.9 &&
+    window.height >= layout.height * 0.9
+  );
+}
+
+/** All of the desktop and more: where a window may be when its place is not known. */
+function anywhere(layout: DesktopLayout): ScreenRect {
+  const { originX = 0, originY = 0, width, height } = layout;
+  const boxes = [{ x: originX, y: originY, width, height }, ...layout.windows];
+  const x = Math.min(...boxes.map((box) => box.x));
+  const y = Math.min(...boxes.map((box) => box.y));
+  return {
+    x,
+    y,
+    width: Math.max(...boxes.map((box) => box.x + box.width)) - x,
+    height: Math.max(...boxes.map((box) => box.y + box.height)) - y,
+  };
+}
+
+/**
  * Whether `lower` stands where `upper` does, and is no smaller. Without reliable places only sizes
  * are left to go by, and those tell it for windows that both fill the only monitor there is.
  */
@@ -83,8 +109,7 @@ function fillsTheSamePlace(
   layout: DesktopLayout,
 ): boolean {
   if (layout.placesReliable !== false) return isCovered(upper, [lower]);
-  if (!layout.oneMonitor) return false;
-  if (upper.width < layout.width * 0.9 || upper.height < layout.height * 0.9) return false;
+  if (!fillsTheMonitor(upper, layout)) return false;
   const sameSize =
     Math.abs(upper.width - lower.width) <= SAME_SIZE &&
     Math.abs(upper.height - lower.height) <= SAME_SIZE;
@@ -131,7 +156,8 @@ export function surelyHides(
 
 /**
  * The parts of a window that may be on show: all of it but what lies under other windows for
- * certain. `ignore` names windows not to be counted on (her own is mostly transparent).
+ * certain. `ignore` names windows not to be counted on (her own is mostly transparent). A window
+ * whose place is not known may be anywhere: a mask at the place it is told at would miss it.
  */
 export function visibleParts(
   window: WindowDetail,
@@ -146,6 +172,7 @@ export function visibleParts(
       !ignore(other) &&
       surelyHides(other, window, layout),
   );
+  if (layout.placesReliable === false) return above.length > 0 ? [] : [anywhere(layout)];
   return isCovered(window, above) ? [] : subtractRects(window, above);
 }
 
@@ -161,17 +188,18 @@ export function likelyVisibleParts(
   const shown = visibleParts(window, layout, ignore);
   if (layout.stackingOrderReliable === true) return shown;
   const front = layout.windows.find((other) => other.active && !other.minimized);
-  const above =
-    front && front.id !== window.id && !ignore(front) && !isSurelyAbove(window, front, layout)
-      ? [front]
-      : [];
-  return shown.flatMap((part) => subtractRects(part, above));
+  if (!front || front.id === window.id || ignore(front) || isSurelyAbove(window, front, layout)) {
+    return shown;
+  }
+  if (layout.placesReliable === false) return fillsTheMonitor(front, layout) ? [] : shown;
+  return shown.flatMap((part) => subtractRects(part, [front]));
 }
 
 /**
  * The parts of a window whose own text the picture can be expected to show: a window above that
- * may be see-through counts as covering what it lies over. Not one that lies over all there is to
- * see of the window, as overlays do: it hides either nothing of it, or all.
+ * may be see-through counts as covering what it lies over, and so does one that may be above, for
+ * the text there may be that one's. Not one that lies over all there is to see of the window, as
+ * overlays do: it hides either nothing of it, or all.
  */
 export function readableParts(
   window: WindowDetail,
@@ -180,16 +208,20 @@ export function readableParts(
 ): ScreenRect[] {
   const shown = onDesktop(withoutBorder(window, window.dpiScale ?? 1), layout);
   if (!shown) return [];
-  const seeThrough = layout.windows.filter(
-    (other) =>
-      other.id !== window.id &&
-      other.mayBeSeeThrough === true &&
-      !other.minimized &&
-      !ignore(other) &&
-      isSurelyAbove(other, window, layout),
+  const others = layout.windows.filter(
+    (other) => other.id !== window.id && !other.minimized && !ignore(other),
+  );
+  const seeThrough = others.filter(
+    (other) => other.mayBeSeeThrough === true && isSurelyAbove(other, window, layout),
   );
   const overlays = seeThrough.filter((other) => isCovered(shown, [other]));
-  const above = seeThrough.filter((other) => !overlays.includes(other));
+  // The window in use is taken to be on top.
+  const eitherWay = window.active
+    ? []
+    : others.filter(
+        (other) => !isSurelyAbove(other, window, layout) && !isSurelyAbove(window, other, layout),
+      );
+  const above = [...seeThrough.filter((other) => !overlays.includes(other)), ...eitherWay];
   return likelyVisibleParts(window, layout, (other) => ignore(other) || overlays.includes(other))
     .flatMap((part) => onDesktop(part, layout) ?? [])
     .flatMap((part) => subtractRects(part, above));

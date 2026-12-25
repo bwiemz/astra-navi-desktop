@@ -216,7 +216,7 @@ describe("Fourth Look Wave 1B: build-fix binary drift, Hyprland/GNOME masking, c
     await registry.discard(propDel.proposalId);
   }, testLimit(30_000));
 
-  it("masks overlapping private windows on Hyprland and GNOME where window order is not visual z-order", async () => {
+  it("masks overlapping private windows on Hyprland, and does not look on GNOME, where window order is not visual z-order", async () => {
     const workspace = await makeTemp("astra-fl4-mask-");
 
     // Hyprland: focused editor has focusHistoryID 0, floating KeePassXC has focusHistoryID 5.
@@ -320,12 +320,10 @@ describe("Fourth Look Wave 1B: build-fix binary drift, Hyprland/GNOME masking, c
         accessibilityTree: { controls: async () => ({ controls: [], text: [] }) },
       } as never,
     });
-    await gnomeTools["look_at_screen"]?.handler?.({} as never);
-    expect(gnomeSomSpy).toHaveBeenCalledTimes(1);
-    const gnomeArg = (gnomeSomSpy.mock.calls as unknown[][])[0]?.[0] as {
-      maskRects?: Array<{ x: number; y: number; width: number; height: number }>;
-    };
-    expect(gnomeArg.maskRects).toEqual([{ x: 300, y: 150, width: 500, height: 350 }]);
+    // The place it is told at may not be where it stands, so a mask there would not do.
+    const gnomeSaid = String(await gnomeTools["look_at_screen"]?.handler?.({} as never));
+    expect(gnomeSomSpy).not.toHaveBeenCalled();
+    expect(gnomeSaid).toMatch(/KeePassXC .* minimizes it/);
   });
 
   it("allows repeating tools normally on Home Cluster PC and preserves read-only/different-arg tools across peer failover", async () => {

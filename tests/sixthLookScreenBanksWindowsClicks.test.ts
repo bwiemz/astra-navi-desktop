@@ -914,10 +914,10 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
     }
   });
 
-  describe("on GNOME, which does not tell where its windows stand", () => {
+  describe("behind or beside the window in use", () => {
     const editor = win({ app: "Code", title: "notes.md", active: true });
     const behind = win({ ...chrome, title: "News - Google Chrome", active: false, width: 1500 });
-    const layout = parseAtspiWindowsJson(JSON.stringify({ windows: [editor, behind] }));
+    const layout = ordered({ ...editor, mayBeSeeThrough: true }, behind);
 
     it.each([
       ["code", ["File Edit View", "api.ts x", "src > api.ts", "const API = 'https://paypal.com/v1';"]],
@@ -934,49 +934,119 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
         expect(pictures).toBe(1);
       }
     });
+  });
 
-    it("does not tell what else is on the screen when such a browser may be there", async () => {
-      const words = [word("File Edit View", 20, 20), word("notes for today", 20, 200)];
-      const screen = { words, text: "notes for today\nBalance 4,210.55", wholeScreen: true };
-      const { said } = await look(layout, screen);
-      expect(said).toMatch(/In front: "notes\.md"/);
-      expect(said).toMatch(/a window of google-chrome may be on the screen, the address could not be checked/);
-      expect(said).toMatch(/minimizes it/);
-      expect(said).not.toMatch(/4,210\.55|notes for today/);
+  describe("on GNOME, which does not tell where its windows stand", () => {
+    const gnome = (windows: readonly WindowDetail[], onlyMonitor?: object): DesktopLayout =>
+      parseAtspiWindowsJson(JSON.stringify({ windows, onlyMonitor }));
+    const editor = win({ app: "Code", title: "notes.md", active: true, width: 960 });
+    const beside = win({ ...chrome, title: "News - Google Chrome", active: false, width: 960 });
+    const words = [word("File Edit View", 20, 20), word("notes for today", 20, 200)];
+    const text = "notes for today\nBalance 4,210.55";
+    const at = (value: string) => (title: string) =>
+      title === "notes.md"
+        ? { controls: [field("Find", "a")], text: [] }
+        : { controls: [field("Address and search bar", value)], text: [] };
+    /** The three ways to look: at the window in use, at one by its name, at the whole screen. */
+    const looks = (name: string): LookOptions[] => [{}, { window: name }, { wholeScreen: true }];
 
-      // Once the address is known, or that window is minimized, all is told again.
-      const at = (value: string) => () => ({
-        controls: [field("Address and search bar", value)],
-        text: [],
-      });
-      const told = await look(layout, { ...screen, controls: at("example.org/a") });
-      expect(told.said).toContain("notes for today");
-      const minimized = [editor, { ...behind, minimized: true }];
-      const away = parseAtspiWindowsJson(JSON.stringify({ windows: minimized }));
-      expect((await look(away, screen)).said).toContain("notes for today");
+    it("shows nothing while a private window may be on show: a mask would miss it", async () => {
+      // Side by side, and both told at 0,0: the box of the one is where the other stands.
+      const vault = win({ app: "KeePassXC", title: "vault", width: 960 });
+      for (const [other, controls, program] of [
+        [beside, at("https://mijn.ing.nl/banking"), "google-chrome"],
+        [vault, at(""), "KeePassXC"],
+        [{ ...vault, x: 960, y: 200, height: 400 }, at(""), "KeePassXC"],
+      ] as const) {
+        const layout = gnome([editor, other]);
+        for (const how of looks("notes.md")) {
+          const { said, pictures } = await look(layout, { ...how, controls, words, text });
+          expect(pictures, program).toBe(0);
+          expect(said).toMatch(
+            new RegExp(`could not be told whether .* ${program} can be seen here.*minimizes it`),
+          );
+        }
+        const away = gnome([editor, { ...other, minimized: true }]);
+        for (const how of looks("notes.md")) {
+          expect((await look(away, { ...how, controls, words, text })).said).toContain("notes for today");
+        }
+      }
+    });
+
+    it("shows nothing while a browser that did not say where it is may be on show", async () => {
+      const layout = gnome([editor, beside]);
+      for (const how of looks("notes.md")) {
+        const { said, pictures } = await look(layout, { ...how, words, text });
+        expect(pictures).toBe(0);
+        expect(said).toMatch(/window of google-chrome may be private: the address could not be checked/);
+        expect(said).toMatch(/minimizes it/);
+
+        // Once the address is known, or that window is minimized, all is told again.
+        const told = await look(layout, { ...how, words, text, controls: at("example.org/a") });
+        expect(told.said).toContain("notes for today");
+        const away = gnome([editor, { ...beside, minimized: true }]);
+        expect((await look(away, { ...how, words, text })).said).toContain("notes for today");
+      }
+      // Asked for by name, it may lie under the window in use.
+      const named = await look(layout, { window: "News", words, text });
+      expect(named.pictures).toBe(0);
+      expect(named.said).toMatch(/could not be checked which site "News.*minimizes the others/);
+    });
+
+    it("does not mind a browser behind a maximised window, nor a page opened as an app", async () => {
+      const small = { ...beside, height: 700 };
+      const maximised = { ...editor, width: 1920, height: 1048 };
+      const monitor = { width: 1920, height: 1080 };
+      const app = win({ app: "chrome-abcdefgh-Default", title: "Tasks", active: false, width: 700 });
+      for (const layout of [gnome([maximised, small], monitor), gnome([editor, app])]) {
+        for (const how of looks("notes.md")) {
+          const { said, pictures } = await look(layout, { ...how, words, text });
+          expect([pictures, said]).toEqual([1, expect.stringContaining("notes for today")]);
+        }
+      }
+      // It may be kept above all others, so of a private one that is not enough.
+      const vault = win({ app: "KeePassXC", title: "vault", width: 700, height: 500 });
+      for (const how of looks("notes.md")) {
+        expect((await look(gnome([maximised, vault], monitor), { ...how, words, text })).pictures).toBe(0);
+      }
+    });
+
+    it("looks at the only window there is while her own is in use", async () => {
+      const hers = win({ app: "astra-navi", title: "Astra", active: true, width: 400, height: 600 });
+      const page = [word("< > C news.example.org/a * :", 20, 65), word("notes for today", 20, 300)];
+      const bank = [word("< > C mijn.ing.nl/banking * :", 20, 65), word("notes for today", 20, 300)];
+      for (const how of looks("News")) {
+        const alone = gnome([hers, beside]);
+        expect((await look(alone, { ...how, words: page, text })).said).toContain("notes for today");
+        expect((await look(alone, { ...how, words: bank, text })).said).toMatch(REFUSED);
+        const two = gnome([hers, beside, { ...editor, active: false }]);
+        expect((await look(two, { ...how, words: page, text })).pictures).toBe(0);
+      }
     });
 
     it("reads the browser in use by the address in the picture, if it can be only that one's", async () => {
       const front = win({ ...chrome, title: "News - Google Chrome" });
       const other = win({ ...front, id: "2", title: "Mail - Google Chrome", active: false });
-      const of = (...windows: WindowDetail[]): DesktopLayout =>
-        parseAtspiWindowsJson(JSON.stringify({ windows }));
-      const text = "the story of the day";
-      const words = [word("< > C news.example.org/a * :", 20, 65), word(text, 20, 300)];
-      const screen = { words, text, wholeScreen: true };
-      expect((await look(of(front), screen)).said).toContain(text);
+      const story = "the story of the day";
+      const seen = {
+        words: [word("< > C news.example.org/a * :", 20, 65), word(story, 20, 300)],
+        text: story,
+      };
       const controls = (title: string) =>
-        title.startsWith("Mail")
-          ? { controls: [field("Address and search bar", "news.example.org/a")], text: [] }
-          : null;
-      const both = await look(of(front, other), { ...screen, controls });
-      expect(both.said).toMatch(/could not be checked/);
-      expect(both.said).not.toContain(text);
-      const none = await look(of(front), { ...screen, words: [word(text, 20, 300)] });
-      expect(none.said).not.toContain(text);
+        title.startsWith("Mail") ? at("news.example.org/a")(title) : null;
+      for (const how of looks("News")) {
+        expect((await look(gnome([front]), { ...how, ...seen })).said).toContain(story);
+        const both = await look(gnome([front, other]), { ...how, ...seen, controls });
+        expect(both.said).toMatch(/could not be checked/);
+        expect(both.said).not.toContain(story);
+        const none = await look(gnome([front]), { ...how, words: [word(story, 20, 300)], text: story });
+        expect(none.said).toMatch(/could not be read for certain/);
+        expect(none.said).not.toContain(story);
+      }
     });
 
-    it("finds the address of a browser beside it, though the reader joins the two rows", async () => {
+    it("finds the address of the browser in use, though the reader joins its row with another's", async () => {
+      const layout = gnome([{ ...editor, active: false }, { ...beside, active: true }]);
       for (const address of [
         "bank.example.com/accounts/summary",
         "C 2 bank.example.com/accounts/summary",
@@ -989,8 +1059,9 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
           word("notes.md todo.txt", 11, 58),
           word(address, 1040, 58),
         ];
-        const { said } = await look(layout, { words, wholeScreen: true });
-        expect(said, address).toMatch(REFUSED);
+        for (const how of looks("News")) {
+          expect((await look(layout, { ...how, words })).said, address).toMatch(REFUSED);
+        }
       }
     });
   });
@@ -1031,6 +1102,33 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
       });
       expect(beside.masks).toBeNull();
       expect(beside.said).not.toMatch(/could not be checked|privacy/);
+    }
+  });
+
+  it("leaves out one whose address another window may lie over, where the order is not known", async () => {
+    const [bank, code] = [
+      win({ ...chrome, id: "bank", active: false }),
+      win({ app: "Code", title: "notes.md", active: true, y: 600, height: 480 }),
+    ];
+    const news = win({ ...chrome, id: "news", title: "News - Google Chrome", active: false, width: 1300 });
+    const words = [word("< > C news.example.org/a * :", 20, 65), word("Balance $4,210.55", 1500, 400)];
+    const unordered = (...windows: WindowDetail[]): DesktopLayout => ({
+      ...ordered(...windows),
+      stackingOrderReliable: false,
+    });
+    const controls = (title: string) =>
+      title === news.title
+        ? { controls: [field("Address and search bar", "news.example.org/a")], text: [] }
+        : null;
+    // The toolbar in the picture is that of the one on top, whichever that is.
+    const { said, masks } = await look(unordered(code, news, bank), { words, controls, wholeScreen: true });
+    expect(said).toMatch(/address could not be checked/);
+    expect([isMasked(masks, 1500, 400), isMasked(masks, 1500, 800)]).toEqual([true, false]);
+    // Told that the bank's is above, or with nothing over it, the picture shows where it is.
+    for (const layout of [ordered(code, bank, news), unordered(code, bank)]) {
+      const told = await look(layout, { words, controls, wholeScreen: true });
+      expect(told.masks).toBeNull();
+      expect(told.said).toMatch(/^What is on the screen/);
     }
   });
 
@@ -1081,13 +1179,17 @@ describe("a toolbar read from the picture, when the browser's controls cannot be
   });
 
   it("does not read a window whose address her own masks black out", async () => {
-    const vault = { app: "KeePassXC", title: "vault", x: 0, y: 0, width: 900, height: 200 };
-    const layout = parseAtspiWindowsJson(JSON.stringify({ windows: [chrome, win(vault)] }));
-    const { said, pictures } = await look(layout);
+    // Either of the two may be on top.
+    const withVault = (y: number): DesktopLayout => ({
+      windows: [chrome, win({ app: "KeePassXC", title: "vault", y, width: 900, height: 200 })],
+      width: 1920,
+      height: 1080,
+      stackingOrderReliable: false,
+    });
+    const { said, pictures } = await look(withVault(0));
     expect(said).toMatch(/lies over the address bar/);
     expect(pictures).toBe(0);
-    const low = parseAtspiWindowsJson(JSON.stringify({ windows: [chrome, win({ ...vault, y: 500 })] }));
-    expect((await look(low)).masks).toEqual([{ x: 0, y: 500, width: 900, height: 200 }]);
+    expect((await look(withVault(500))).masks).toEqual([{ x: 0, y: 500, width: 900, height: 200 }]);
   });
 
   it("uses the first lines when a reader gives no positions", async () => {
@@ -1289,7 +1391,7 @@ describe("other browser windows during a look", () => {
     }
   });
 
-  it("masks those that may stand beside the editor where GNOME gives every window one place", async () => {
+  it("does not look past those that may stand beside the editor where GNOME gives every window one place", async () => {
     // Wayland tells a program its size, not where it stands: halves of a screen are both at 0,0.
     const gnome = (code: object, other: object, onlyMonitor: object | null): DesktopLayout =>
       parseAtspiWindowsJson(
@@ -1304,15 +1406,15 @@ describe("other browser windows during a look", () => {
     const small = { width: 1920, height: 1080 };
     const half = { width: 960 };
     const maybe = /could not be told whether .* KeePassXC .* minimizes it/;
-    for (const [name, layout, why] of [
-      ["halves of one screen", gnome(half, half, small), maybe],
-      ["larger than the editor", gnome(half, { width: 1200 }, small), /is visible across this view/],
-      ["two monitors, or not known", gnome({}, {}, null), maybe],
-      ["windows that fill less than the screen", gnome({}, {}, { width: 2560, height: 1440 }), maybe],
+    for (const [name, layout] of [
+      ["halves of one screen", gnome(half, half, small)],
+      ["larger than the editor", gnome(half, { width: 1200 }, small)],
+      ["two monitors, or not known", gnome({}, {}, null)],
+      ["windows that fill less than the screen", gnome({}, {}, { width: 2560, height: 1440 })],
     ] as const) {
       const { said, pictures } = await look(layout);
       expect(pictures, name).toBe(0);
-      expect(said, name).toMatch(why);
+      expect(said, name).toMatch(maybe);
       expect(hitTestFromLayout(layout, 500, 400)?.app, name).toBe("KeePassXC");
     }
     for (const [name, layout] of [
