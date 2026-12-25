@@ -421,6 +421,20 @@ describe("the question card", () => {
     expect(answers, "one press, one answer").toEqual([true]);
   });
 
+  it("does not take the end as seen while the side of it is cut off", async () => {
+    const screen = watchTheScreen();
+    const { root, answers, press, wait } = await card();
+    for (const width of [1, 200, 398]) {
+      screen.show(width);
+      expect(root.dataset["read"], `${width} of 400 pixels`).toBe("no");
+    }
+    wait(10_000);
+    press("Allow once");
+    expect(answers).toEqual([]);
+    screen.show(400);
+    expect(root.dataset["read"]).toBe("yes");
+  });
+
   it("takes a no at once, though the command was not read", async () => {
     watchTheScreen();
     const { answers, press, guard, wait } = await card();

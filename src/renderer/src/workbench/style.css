@@ -52,6 +52,9 @@ h3 {
   line-height: var(--lh-tight);
   text-wrap: balance;
 }
+h1,
+h2,
+h3,
 p,
 li,
 dd {
@@ -864,6 +867,8 @@ input.switch:disabled {
 }
 .detail {
   display: grid;
+  /* Never wider than its place: what sticks out would be cut off, also from a command he allows. */
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   height: 100%;
   min-height: 0;
