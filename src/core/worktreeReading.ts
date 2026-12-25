@@ -12,6 +12,7 @@ import {
 } from "./worktreeGit.ts";
 import {
   addAll,
+  lendHonestIndex,
   lendIndex,
   lendSharedIndex,
   putBack,
@@ -35,13 +36,13 @@ import {
   type ChangedEntry,
   type GitPath,
 } from "./worktreeListing.ts";
+import { makeObjectStore, makeOwnRepository, withViewDir } from "./worktreeOwnRepository.ts";
 import type { CopyRecords, OpenCopy } from "./worktreeRecords.ts";
 import {
   filtersForCopy,
   laterPrograms,
-  makeObjectStore,
-  makeOwnRepository,
-  withViewDir,
+  laterSettings,
+  type ProgramSetting,
   type StartSettings,
 } from "./worktreeSettings.ts";
 import type { MissionWorktreeInfo, WorktreeDiffPreview } from "./worktreeTypes.ts";
@@ -58,6 +59,8 @@ const MAX_LOOSE_COMMITS = 20;
  */
 const STUCK_FOR_MS = 5 * 60_000;
 const MAX_REMOTE_BRANCHES = 5000;
+/** For reading all files of a copy again, large ones that a filter keeps elsewhere among them. */
+const READ_ALL_TIMEOUT_MS = 15 * 60_000;
 export const NOT_CARRIED_WHY =
   "they can't be read, need a filter program of your project that Astra can't run safely on a worker's files, or are a git repository of their own (a submodule's commits must be pushed first)";
 /** A file beside a copy's folder, named after it, that goes when the copy goes. */
@@ -82,6 +85,8 @@ export interface CopyContent {
   unreadable: string[];
   /** The nested repositories in the copy's own index: their folders may be there without files. */
   nested: NestedRepository[];
+  /** For a merge: what is in the tree, as `git ls-files -s -z` prints it. */
+  listed?: string;
 }
 
 /** The difference between two trees, as the owner is shown it. */
@@ -93,6 +98,8 @@ interface ShownChanges {
   cutFiles: string[];
   /** Files in need of a filter that must not run on them, so what git would keep is not known. */
   filterMissing: string[];
+  /** The programs that the project's settings name, and may have from a worker. */
+  programs: readonly ProgramSetting[];
 }
 
 /** What the commits say, which stays as it is for the same commits. */
@@ -209,6 +216,12 @@ export class CopyReader {
     this.stuck.delete(missionId);
   }
 
+  /** To be told when the settings that files are read by have changed. */
+  forgetAll(): void {
+    this.lastLooks.clear();
+    this.stuck.clear();
+  }
+
   private async withView<T>(
     entry: MissionWorktreeInfo,
     forMerge: boolean,
@@ -221,7 +234,12 @@ export class CopyReader {
       const { record, settings } = opened;
       const objects = join(record.commonDir, "objects");
       const store = await makeObjectStore(join(dir, "objects"), objects);
-      const filters = filtersForCopy(settings.config, repoRoot, dirname(worktreePath));
+      const filters = filtersForCopy(
+        settings.config,
+        repoRoot,
+        dirname(worktreePath),
+        await laterPrograms(this.git, repoRoot, settings),
+      );
       const fit = { ...settings, config: filters.config };
       const withoutFilters = filters.unusable;
       const files = await makeOwnRepository(join(dir, "files"), {
@@ -233,6 +251,7 @@ export class CopyReader {
         workTree: worktreePath,
         index: join(dir, "index"),
         throwaway: !forMerge,
+        trustsNoDates: forMerge,
       });
       const plain = await makeOwnRepository(join(dir, "plain"), {
         objects: store,
@@ -273,7 +292,10 @@ export class CopyReader {
       branch: ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : null,
       indexFile,
       indexStamp: await stampOf(indexFile),
-      settingsStamp: await stampOf(join(record.commonDir, "config")),
+      settingsStamp: [
+        await stampOf(join(record.commonDir, "config")),
+        await stampOf(join(record.commonDir, "info", "attributes")),
+      ].join(),
     };
   }
 
@@ -290,24 +312,33 @@ export class CopyReader {
    * reads the files, so names with spaces or accents, links, binary files and mode changes are
    * all covered, and equal trees mean equal content.
    *
-   * It works on a copy of an index, so the worker's own index is not touched. Started from the
-   * index of the last look, only what changed since is read and stored: enough to compare the
-   * tree, not to show its content.
+   * It works on an index of our own, so the worker's is not touched, nor relied on
+   * (`lendHonestIndex`). Started from the index of the last look, only what changed since is read
+   * and stored: enough to compare the tree, not to show its content.
    */
   private async captureContent(
     view: View,
     state: CopyState,
     last: LastLook | null,
+    forMerge = false,
   ): Promise<CopyContent> {
-    const index = join(view.dir, "index");
-    await lendIndex(last ? `${view.worktreePath}${KEPT_INDEX_SUFFIX}` : state.indexFile, index);
+    const { indexFile } = state;
+    const copy = view.worktreePath;
+    const { index: start } = view.opened;
+    if (last) await lendIndex(`${copy}${KEPT_INDEX_SUFFIX}`, join(view.dir, "index"));
+    else await lendHonestIndex(this.git, view.files, { indexFile, copy, start });
     let nested = last?.nested;
     let addError: unknown = null;
     const unreadable = new Set<string>();
     // Twice at most: a file written between the two commands looks left behind the first time.
     for (let attempt = 0; attempt < 2; attempt += 1) {
       unreadable.clear();
-      const added = await addAll(this.git, view.files, () => this.isSparse(view.opened));
+      const added = await addAll(
+        this.git,
+        view.files,
+        () => this.isSparse(view.opened),
+        last || start ? GIT_FILES_TIMEOUT_MS : READ_ALL_TIMEOUT_MS,
+      );
       addError = added.error;
       // Something in the copy holds git up, and would again.
       if (failureOf(addError).timedOut) throw addError;
@@ -344,11 +375,15 @@ export class CopyReader {
     const written = await this.git.inOwn(view.files, ["write-tree", "--missing-ok"], {
       timeoutMs: GIT_FILES_TIMEOUT_MS,
     });
+    const listed = forMerge
+      ? await this.git.inOwn(view.files, ["ls-files", "-s", "-z"], { bytes: true })
+      : null;
     return {
       head: state.head,
       tree: written.stdout.trim(),
       unreadable: [...unreadable].sort(),
       nested: nested ?? [],
+      ...(listed ? { listed: listed.stdout } : {}),
     };
   }
 
@@ -466,7 +501,7 @@ export class CopyReader {
           })
         : null;
       if (!content || !isShown(content.tree))
-        content = await this.captureContent(view, state, null);
+        content = await this.captureContent(view, state, null, forMerge);
       const changes =
         last && isShown(content.tree)
           ? last.changes
@@ -555,6 +590,7 @@ export class CopyReader {
           truncated: cutFiles.length > 0 || unreadableFiles.length > 0,
           cutFiles,
           unreadableFiles,
+          laterPrograms: changes.programs,
           diffDigest,
         },
       };
@@ -639,7 +675,7 @@ export class CopyReader {
     const [raw, asKept, later] = await Promise.all([
       diffTree(tree, "--raw", "-z"),
       show(tree),
-      laterPrograms(this.git, entry.repoRoot, view.opened.settings),
+      laterSettings(this.git, entry.repoRoot, view.opened.record.commonDir, view.opened.settings),
     ]);
     const entries = parseRawDiff(raw);
     const filtered = await this.filteredFiles(view, entries, tree, later.filters);
@@ -662,8 +698,11 @@ export class CopyReader {
       filtered.shownAsInCopy.length > 0
         ? `[Shown as in the copy. Git keeps them in another form, through a filter such as Git LFS, and what was there before is shown in that form: ${shortList(shown(filtered.shownAsInCopy))}]`
         : "",
-      later.keys.length > 0
-        ? `[Since this worker started, your project's git settings name programs they did not name before (${shortList(later.keys)}). Nothing was started from them here, but git in ${entry.repoRoot} would. If you did not set them, remove each with "git config --unset-all <name>" there.]`
+      later.programs.length > 0
+        ? `[Your project's git settings name programs that a worker may have put there (${shortList([...new Set(later.programs.map(({ name }) => name))])}). Nothing was started from them here, but git in ${entry.repoRoot} would. If you did not set them, remove each with "git config --unset-all <name>" there. If they are yours, you can say so in the Workbench.]`
+        : "",
+      later.others.length > 0
+        ? `[Since this worker started, something else changed that git goes by in your project: ${shortList(later.others)}. Here, and in a merge, files are taken as they were before that, but git in ${entry.repoRoot} may show or write them differently.]`
         : "",
     ];
     return {
@@ -673,6 +712,7 @@ export class CopyReader {
       text: [text.trimEnd(), ...notes].filter(Boolean).join("\n"),
       cutFiles: shown([...leftOut, ...filtered.standIns]),
       filterMissing: shown(filtered.filterMissing),
+      programs: later.programs,
     };
   }
 

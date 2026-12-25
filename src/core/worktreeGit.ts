@@ -12,15 +12,15 @@ import { withGitSafetySettings } from "./gitRepoSafety.ts";
  *
  * 1. Every call goes through `WorktreeGit`, and from there through `runGit`, which gives each one
  *    the same settings and environment. None of them needs a network, a prompt or an editor.
- * 2. A call that reads the copy's files runs in a git folder of our own (`makeOwnRepository` in
- *    `worktreeSettings.ts`), with the settings the project had before the worker started. The
- *    copy's own `.git` is only ever read as data (`worktreeRecords.ts`), and git is never sent
- *    into a repository inside the copy (`addAll` in `worktreeIndex.ts`). The owner's own filters
- *    are started in his folder, not among the worker's files (`filtersForCopy`).
- * 3. Everything else runs in the owner's folder, or on what the owner's repository notes about
- *    the copy (`CopyRecord`). Where such a call writes or compares files, filters that were set
- *    up after the worker started are switched off (`laterProgramsOff`), and so are hooks that
- *    settings name, there and where a branch is moved (`hooksOff`).
+ * 2. A call that reads or writes files, the copy's or the owner's, runs in a git folder of our
+ *    own (`worktreeOwnRepository.ts`), with the settings the project had before the worker
+ *    started; `CopyRecords` keeps those out of its reach. The copy's own `.git` is only ever read
+ *    as data (`worktreeRecords.ts`), and git is never sent into a repository inside the copy
+ *    (`addAll` in `worktreeIndex.ts`). The owner's own filters are started in his folder, not
+ *    among the worker's files (`filtersForCopy`).
+ * 3. What is left runs in the owner's repository, or on what that notes about the copy
+ *    (`CopyRecord`): questions about commits, and moving or deleting a branch, with the hooks
+ *    that settings name switched off (`hooksOff`).
  */
 
 const GIT_TIMEOUT_MS = 30_000;
@@ -202,6 +202,8 @@ export interface CopyRecord {
 /** A git folder of our own that only borrows a repository's objects; see `makeOwnRepository`. */
 export interface OwnRepository {
   readonly dir: string;
+  /** Where commands start, if not in `dir`: only ever a folder of the owner's. */
+  readonly cwd?: string;
   readonly env: Readonly<Record<string, string>>;
 }
 
@@ -234,13 +236,14 @@ export class WorktreeGit {
     return this.exec(args, { ...options, cwd, env: { ...options.env, GIT_DIR: cwd } });
   }
 
-  /** In a git folder of our own; the only calls that see a worker's files. */
+  /** In a git folder of our own; the only calls that read or write files of a project. */
   inOwn(
     own: OwnRepository,
     args: readonly string[],
     options: CallOptions = {},
   ): Promise<GitOutput> {
-    return this.exec(args, { ...options, cwd: own.dir, env: { ...own.env, ...options.env } });
+    const cwd = own.cwd ?? own.dir;
+    return this.exec(args, { ...options, cwd, env: { ...own.env, ...options.env } });
   }
 
   async commitOf(cwd: string, ref: string): Promise<string | null> {

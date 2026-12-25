@@ -25,8 +25,10 @@ import {
   git,
   hookedGit,
   makeRig,
+  makeTrap,
   onWindows,
   removeRigs,
+  type Trap,
 } from "./helpers/workerCopyRig.ts";
 
 /**
@@ -35,20 +37,6 @@ import {
  */
 
 afterEach(removeRigs);
-
-interface Trap {
-  /** What git runs: a command line that notes itself and passes its input on. */
-  command(name: string): string;
-  ran(): string[];
-}
-
-function makeTrap(root: string): Trap {
-  const log = join(root, "ran.txt").replaceAll("\\", "/");
-  return {
-    command: (name) => `sh -c 'echo ${name} >> "${log}"; cat' trap`,
-    ran: () => (existsSync(log) ? [...new Set(readFileSync(log, "utf8").trim().split("\n"))] : []),
-  };
-}
 
 /** Sets everything in a repository that makes git start a program. */
 function plantSettings(cwd: string, trap: Trap): void {
@@ -508,7 +496,11 @@ describe("git settings that a worker changed in the project", () => {
     const mgr = manager((args, options) => {
       const name = ["worktree", "merge", "update-ref", "branch"].find((one) => args.includes(one));
       if (name !== undefined && !args.includes("remove") && !args.includes("--no-ff")) {
-        const off = Object.values(options.env ?? {}).includes("hook.of the = worker's.enabled");
+        // A git folder of our own has settings of its own, and those name none.
+        const { GIT_DIR: own, GIT_OBJECT_DIRECTORY: objects } = options.env ?? {};
+        const off = own && objects
+          ? !/hook/i.test(readFileSync(join(own, "config"), "utf8"))
+          : Object.values(options.env ?? {}).includes("hook.of the = worker's.enabled");
         (off ? withoutHooks : callsWithHooks).push(name);
         // Written meanwhile, so the copy stays, and is told what was merged.
         if (name === "merge") writeFileSync(join(copy, "late.txt"), "late\n");
@@ -529,7 +521,7 @@ describe("git settings that a worker changed in the project", () => {
     expect(await mgr.cleanupWorktree("first")).toMatchObject({ deletedBranch: true });
     await mgr.createWorktree({ missionId: "second", repoPath: repo });
     expect(callsWithHooks).toEqual([]);
-    expect(withoutHooks).toEqual(["merge", "update-ref", "branch", "worktree"]);
+    expect(withoutHooks).toEqual(["merge", "update-ref", "update-ref", "branch", "worktree"]);
     expect(trap.ran()).toEqual([]);
   }, testLimit(40_000));
 

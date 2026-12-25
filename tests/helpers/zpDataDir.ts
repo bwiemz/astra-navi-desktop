@@ -902,6 +902,7 @@ export const SEALED_FILES: readonly (readonly [string, string])[] = [
   ["skill-evolution-ledger", "her local-only Ed25519-signed evolved skill generation ledger"],
   ["skill-evolution-signing-key", "her local-only Ed25519 key for signing evolved skill generations"],
   ["durable-execution", "her durable job queue and workflow execution checkpoints"],
+  ["worker-copies", "which git settings a project had before a worker got its copy of it"],
   ["sync-identity", "this device's sync identity"],
   ["content-key", "the key of her keyed digests"],
   [

@@ -1,5 +1,6 @@
+import { createHash } from "node:crypto";
 import { existsSync, type Stats } from "node:fs";
-import { lstat, readdir, realpath, utimes, writeFile } from "node:fs/promises";
+import { lstat, readdir, realpath, rm, utimes, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { readSmallFile } from "./gitRepoSafety.ts";
 import { GIT_FILES_TIMEOUT_MS, type OwnRepository, type WorktreeGit } from "./worktreeGit.ts";
@@ -11,6 +12,7 @@ import {
   type GitPath,
   type IndexEntry,
 } from "./worktreeListing.ts";
+import type { StartIndex } from "./worktreeNotes.ts";
 
 /**
  * The index that a copy's files are read into. It is a file of our own, begun as a copy of the
@@ -21,6 +23,9 @@ import {
 /** Room for some two million files. */
 const MAX_INDEX_BYTES = 256 * 1024 * 1024;
 const NO_OBJECT = "0".repeat(40);
+
+/** Beside a copy's folder: the index as git wrote it, before a worker started in the copy. */
+export const START_INDEX_SUFFIX = ".start";
 
 /** A nested repository that an index holds as a commit number. */
 export interface NestedRepository {
@@ -78,6 +83,75 @@ export async function letIndexAge(indexFile: string): Promise<void> {
   for (let attempt = 0; attempt < 4 && (await second()) === made; attempt += 1) {
     await new Promise((done) => setTimeout(done, 1005 - (Date.now() % 1000)));
     await writeFile(indexFile, await readSmallFile(indexFile, MAX_INDEX_BYTES));
+  }
+}
+
+/** Keeps the index of a new copy, beside it. */
+export async function keepStartIndex(indexFile: string, copy: string): Promise<StartIndex> {
+  const bytes = await readSmallFile(indexFile, MAX_INDEX_BYTES);
+  const { mtimeMs } = await lstat(indexFile);
+  await writeFile(`${copy}${START_INDEX_SUFFIX}`, bytes, { mode: 0o600 });
+  return { sha256: sha256(bytes), seconds: Math.floor(mtimeMs / 1000) };
+}
+
+function sha256(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+/** The entries of `git ls-files -v -s -z`, by path: the mark of each, and its mode and object. */
+function entriesByPath(listed: string): Map<string, { mark: string; content: string }> {
+  const entries = new Map<string, { mark: string; content: string }>();
+  for (const line of listed.split("\0")) {
+    const tab = line.indexOf("\t");
+    // `<mark> <mode> <object> <stage>`. Of a file in conflict there are up to three.
+    if (tab < 0 || entries.has(line.slice(tab + 1))) continue;
+    entries.set(line.slice(tab + 1), { mark: line.slice(0, 1), content: line.slice(2, tab - 2) });
+  }
+  return entries;
+}
+
+/**
+ * Makes `own`'s index one that has what the worker's index has, but goes by nothing that it says
+ * of the files on disk. Git takes a file for unchanged, without a look at it, when its size, times
+ * and place are those in the index, and all of that could have been written there for another
+ * file. So for these it goes by the index from before the worker started, which nobody can have
+ * changed unseen, and reads every file of which that says something else.
+ */
+export async function lendHonestIndex(
+  git: WorktreeGit,
+  own: OwnRepository,
+  from: { indexFile: string; copy: string; start: StartIndex | null },
+): Promise<void> {
+  const index = own.env["GIT_INDEX_FILE"] ?? join(own.dir, "index");
+  const list = async (): Promise<string> =>
+    (await git.inOwn(own, ["ls-files", "-v", "-s", "-z"], { bytes: true })).stdout;
+  await lendIndex(from.indexFile, index);
+  const wanted = entriesByPath(await list());
+  const atStart = from.start
+    ? await readSmallFile(`${from.copy}${START_INDEX_SUFFIX}`, MAX_INDEX_BYTES).catch(() => null)
+    : null;
+  if (from.start && atStart && sha256(atStart) === from.start.sha256) {
+    await writeFile(index, atStart);
+    await utimes(index, from.start.seconds, from.start.seconds);
+  } else {
+    await rm(index, { force: true });
+  }
+  const has = entriesByPath(await list());
+  const lines: string[] = [];
+  const marks = { "--skip-worktree": [] as GitPath[], "--no-skip-worktree": [] as GitPath[] };
+  for (const [path, { mark, content }] of wanted) {
+    const old = has.get(path);
+    const isSame = old?.content === content;
+    if (!isSame) lines.push(`${content}\t${path}\0`);
+    const isSkipped = isSame && /s/i.test(old.mark);
+    if (/s/i.test(mark) !== isSkipped)
+      marks[isSkipped ? "--no-skip-worktree" : "--skip-worktree"].push(path as GitPath);
+  }
+  for (const path of has.keys()) if (!wanted.has(path)) lines.push(`0 ${NO_OBJECT}\t${path}\0`);
+  if (lines.length > 0) await update(git, own, ["-z", "--index-info"], lines.join(""));
+  for (const [flag, paths] of Object.entries(marks)) {
+    if (paths.length > 0)
+      await update(git, own, [flag, "-z", "--stdin"], paths.map((path) => `${path}\0`).join(""));
   }
 }
 
@@ -143,18 +217,17 @@ export async function addAll(
   git: WorktreeGit,
   own: OwnRepository,
   isSparse: () => Promise<boolean>,
+  timeoutMs = GIT_FILES_TIMEOUT_MS,
 ): Promise<{ nested: NestedRepository[]; error: unknown }> {
   const nested = await unhideFiles(git, own, isSparse);
   if (nested.length > 0) {
     const gone = nested.map(({ path }) => `0 ${NO_OBJECT}\t${path}\0`).join("");
     await update(git, own, ["-z", "--index-info"], gone);
   }
-  const error = await git
-    .inOwn(own, ["add", "-A", "--ignore-errors"], { timeoutMs: GIT_FILES_TIMEOUT_MS })
-    .then(
-      () => null,
-      (reason: unknown) => reason,
-    );
+  const error = await git.inOwn(own, ["add", "-A", "--ignore-errors"], { timeoutMs }).then(
+    () => null,
+    (reason: unknown) => reason,
+  );
   return { nested, error };
 }
 

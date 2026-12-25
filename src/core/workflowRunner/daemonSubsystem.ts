@@ -20,6 +20,7 @@ import {
   WorkspaceMountSpecSchema,
 } from "../isolatedWorkspace.ts";
 import type { ModelCallGate } from "../modelCallGate.ts";
+import { SealedDocument } from "../sealedFile.ts";
 import { carryOnRunAfterRestart } from "../turnBudget.ts";
 import {
   detectUiSelectorDrift,
@@ -32,6 +33,7 @@ import {
   type StartRecordingOptions,
 } from "../workflowRecorder.ts";
 import type { WorkflowRunner } from "../workflowRunner.ts";
+import { WORKER_COPIES_SEALED_FILE } from "../worktreeNotes.ts";
 import {
   buildDaemonInteractiveApproveRepair,
   buildDaemonInteractiveApproveStep,
@@ -184,6 +186,8 @@ export function registerWorkspaceWorkflowSubsystemWithFactories(
     return { cancelled };
   };
 
+  let worktreeNotes: SealedDocument | null = null;
+
   const ensureReady = (ctx?: { dataDir: string; workspaceDir: string }) => {
     const dataDir = ctx?.dataDir ?? daemon.getDataDir();
     const workspaceDir = ctx?.workspaceDir ?? daemon.getWorkspaceDir();
@@ -199,6 +203,16 @@ export function registerWorkspaceWorkflowSubsystemWithFactories(
         workspaceDir,
         dataDir,
         preservePendingWorktreesOnDispose: true,
+        worktreeNotes: () => {
+          const store = daemon.getEncryptedStore();
+          if (store === null) return null;
+          worktreeNotes ??= new SealedDocument(
+            join(dataDir, "worker-copies.json"),
+            store,
+            WORKER_COPIES_SEALED_FILE,
+          );
+          return worktreeNotes;
+        },
       });
     }
     if (!durableStore && encryptedStore) {

@@ -554,6 +554,7 @@ describe("ownersFilesInTheWay", () => {
     path: gitPath(path),
     oldMode: status === "A" ? "000000" : oldMode,
     newMode: status === "D" ? "000000" : newMode,
+    oldObject: "",
     newObject: "0".repeat(40),
   });
 

@@ -60,7 +60,8 @@ export interface ChangedEntry {
   status: string;
   oldMode: string;
   newMode: string;
-  /** The new content's number in git's store. */
+  /** The numbers of the old and the new content in git's store. */
+  oldObject: string;
   newObject: string;
 }
 
@@ -77,11 +78,26 @@ export function parseRawDiff(raw: string): ChangedEntry[] {
       path: (tokens[i + 1] ?? "") as GitPath,
       oldMode: (fields[0] ?? "").slice(1),
       newMode: fields[1] ?? "",
+      oldObject: fields[2] ?? "",
       newObject: fields[3] ?? "",
       status: fields[4] ?? "",
     });
   }
   return out;
+}
+
+/** What `git ls-tree -r -z` prints, in the form of `git ls-files -s -z`. */
+export function asIndexListing(tree: string): string {
+  return tree.replace(/(?<=^|\0)(\d+) \w+ ([0-9a-f]+)\t/g, "$1 $2 0\t");
+}
+
+/** The paths that two listings of `git ls-files -s -z` say something else of. */
+export function pathsThatDiffer(a: string, b: string): GitPath[] {
+  if (a === b) return [];
+  const other = new Set(b.split("\0"));
+  const only = a.split("\0").filter((line) => !other.delete(line));
+  const pathOf = (line: string): GitPath => line.slice(line.indexOf("\t") + 1) as GitPath;
+  return [...new Set([...only, ...other].map(pathOf))];
 }
 
 /** An entry of an index for a nested git repository, or one that git was told to pass over. */
