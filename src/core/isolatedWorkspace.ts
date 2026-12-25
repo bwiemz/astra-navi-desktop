@@ -65,6 +65,7 @@ import {
   type WorkspaceAvailability,
   type WorkspaceHostProbe,
 } from "./workspaceBackendSelect.ts";
+import type { WorkerState } from "./worktreeWorkers.ts";
 
 export {
   MissionWorktreeManager,
@@ -660,6 +661,24 @@ export class IsolatedWorkspaceManager {
     options: WorktreeCleanupOptions = {},
   ): Promise<WorktreeCleanupResult> {
     return this.gitWorktrees.cleanupWorktree(missionId, options);
+  }
+
+  /** Notes which process writes in a mission's worktree, for `leftoverWorkerState` after a crash. */
+  async noteWorker(missionId: string, pid: number): Promise<void> {
+    return this.gitWorktrees.noteWorker(missionId, pid);
+  }
+
+  async forgetWorker(missionId: string): Promise<void> {
+    return this.gitWorktrees.forgetWorker(missionId);
+  }
+
+  /** Whether a worker an earlier run of the app started in this worktree is still at it. */
+  async leftoverWorkerState(missionId: string): Promise<WorkerState> {
+    return this.gitWorktrees.leftoverWorkerState(missionId);
+  }
+
+  async stopLeftoverWorker(missionId: string): Promise<void> {
+    return this.gitWorktrees.stopLeftoverWorker(missionId);
   }
 
   /** Deletes all mission worktrees with the work in them. Not for "Hands off", which keeps them. */

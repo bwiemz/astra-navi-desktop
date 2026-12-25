@@ -322,7 +322,7 @@ export function createOrchestrationRpcHandlers(
       }
       const agentQueue =
         deps.getAgentQueue?.() ?? getDefaultWorkspaceWorkflowRuntime()?.agentQueue ?? null;
-      if (missions.isWorkerRunning(missionId)) {
+      if ((await missions.workerState(missionId)) === "running") {
         return {
           ok: false,
           merged: false,

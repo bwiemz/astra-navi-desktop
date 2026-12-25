@@ -35,6 +35,7 @@ const FINISHED: IsolatedWorkerWorktreeView = {
   cutFiles: [],
   unreadableFiles: [],
   ignoredPaths: [],
+  ignoredCount: 0,
 };
 
 const SNAPSHOT: SubWorkerCowSnapshot = {
@@ -145,7 +146,7 @@ describe("the card of a worker's copy", () => {
     const merge = card.button("Merge");
     expect(merge?.textContent).toBe("Approve & Merge (PC-Only)");
     expect(merge?.disabled).toBe(false);
-    expect(card.text()).not.toMatch(/still running|left its own branch|Too long|can't/);
+    expect(card.text()).not.toMatch(/still running|left its own branch|Not shown|can't|Ignored/);
     merge?.click();
     expect(card.merges).toEqual([
       { missionId: "iw-1", expectedDiffDigest: DIGEST, ownerConfirmed: true },
@@ -178,6 +179,16 @@ describe("the card of a worker's copy", () => {
     long.button("Cleanup")?.click();
     expect(long.text()).toMatch(/lose the changes to: f00\.txt, .*f19\.txt and 5 more\./);
 
+    expect(long.text()).toMatch(/Files: f00\.txt, .*f19\.txt and 5 more/);
+
+    // The list of ignored files comes cut already, with the number of them all.
+    const logs = Array.from({ length: 50 }, (_, i) => `r${i}.log`);
+    const ignored = show({ ignoredPaths: logs, ignoredCount: 400 });
+    ignored.button("Cleanup")?.click();
+    expect(ignored.text()).toContain("r19.log and 380 more.");
+    const older = show({ ignoredPaths: logs.slice(0, 21), ignoredCount: undefined });
+    expect(older.text()).toContain("r19.log and 1 more");
+
     const empty = show({ hasChanges: false, changedFiles: [], unifiedDiff: "" });
     expect(empty.button("Merge")).toMatchObject({ disabled: true, textContent: "Nothing to Merge" });
     empty.button("Cleanup")?.click();
@@ -203,7 +214,7 @@ describe("the card of a worker's copy", () => {
     const cut = show({ truncated: true, cutFiles: ["big.js"] });
     expect(cut.button("Merge")?.disabled).toBe(true);
     expect(cut.text()).toContain(
-      "Too long to show in full: big.js. Look at them in /copies/iw-1-00000000.",
+      "Not shown in full: big.js. Look at them in /copies/iw-1-00000000.",
     );
     const unreadable = show({ truncated: true, unreadableFiles: ["locked.db"] });
     expect(unreadable.button("Merge")?.disabled).toBe(true);
@@ -214,6 +225,23 @@ describe("the card of a worker's copy", () => {
       expect(held.button("Merge")?.disabled).toBe(true);
       expect(held.button("Cleanup")?.disabled).toBe(true);
     }
+  });
+
+  it("says before a merge that it deletes what git ignores", () => {
+    const card = show({ ignoredPaths: ["out/"], ignoredCount: 1 });
+    expect(card.text()).toContain(
+      "Ignored by git, so not merged, and deleted with this copy after a merge: out/",
+    );
+    expect(card.button("Merge")?.disabled).toBe(false);
+  });
+
+  it("says when it can't tell whether a worker has ended, and leaves the choice to the owner", () => {
+    const card = show({ workerUnknown: true });
+    expect(card.text()).toContain("can't tell whether this worker ended");
+    expect(card.button("Merge")?.disabled).toBe(false);
+    card.button("Cleanup")?.click();
+    expect(card.text()).toContain("Its worker may still be at work.");
+    expect(show({}).text()).not.toContain("can't tell");
   });
 
   it("explains a worker that left its branch, and merges what is shown when told to", () => {

@@ -102,7 +102,10 @@ export const TASKKILL_WAIT_MS = 5_000;
  * taskkill may still be stopping the rest of the tree, so a command said to be stopped could still
  * be running parts of itself, and taskkill itself was left running untracked.
  */
-function stopTreeWithTaskkill(taskkill: string, child: ChildProcess): Promise<void> {
+function stopTreeWithTaskkill(
+  taskkill: string,
+  child: Pick<ChildProcess, "pid" | "kill">,
+): Promise<void> {
   const stopShellOnly = (): void => {
     try {
       child.kill("SIGKILL");
@@ -142,6 +145,38 @@ function stopTreeWithTaskkill(taskkill: string, child: ChildProcess): Promise<vo
 const POSIX_KILL_AFTER_MS = 2_000;
 
 /**
+ * Stops a command that `runCommand` started in an earlier run of the app, with everything the
+ * command started, the way `runCommand` stops its own. The caller must be certain that `pid` is
+ * still that command: a number may have gone to another program since. Settles when it is gone,
+ * or once the stop has done all it can. Never rejects.
+ */
+export async function stopLeftCommand(pid: number): Promise<void> {
+  if (!Number.isInteger(pid) || pid <= 1) return;
+  if (process.platform === "win32") {
+    try {
+      const { taskkill } = windowsShellPrograms(process.env);
+      await stopTreeWithTaskkill(taskkill, { pid, kill: () => process.kill(pid) });
+    } catch {
+      // Without Windows' own taskkill nothing is stopped; the caller sees that it still runs.
+    }
+    return;
+  }
+  const signalGroup = (signal: NodeJS.Signals | 0): boolean => {
+    try {
+      return process.kill(-pid, signal);
+    } catch {
+      return false;
+    }
+  };
+  if (!signalGroup("SIGTERM")) return;
+  const deadline = Date.now() + POSIX_KILL_AFTER_MS;
+  while (signalGroup(0) && Date.now() < deadline) {
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
+  }
+  signalGroup("SIGKILL");
+}
+
+/**
  * How long a stopped command's result waits for its output to close once the stop has done all it
  * can (taskkill finished on Windows; SIGKILL sent elsewhere). A program the command started outside
  * its process group (`setsid`, a daemon), or that taskkill's look at the tree missed (started as it
@@ -157,7 +192,13 @@ export const LEFT_RUNNING_GRACE_MS = 1_000;
  */
 export function runCommand(
   command: string,
-  options: { cwd: string; timeoutMs: number; signal?: AbortSignal },
+  options: {
+    cwd: string;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    /** Told the number of the command's process once it runs. */
+    onStarted?: (pid: number) => void;
+  },
 ): Promise<CommandResult> {
   if (options.signal?.aborted) {
     return Promise.resolve({
@@ -195,6 +236,7 @@ export function runCommand(
         ...(isWin ? { NoDefaultCurrentDirectoryInExePath: "1" } : {}),
       },
     });
+    if (child.pid !== undefined) options.onStarted?.(child.pid);
     let output = "";
     let timedOut = false;
     const collect = (chunk: Buffer): void => {

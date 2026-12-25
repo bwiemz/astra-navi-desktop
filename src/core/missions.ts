@@ -49,6 +49,7 @@ import {
   buildMissionVerifiedToolReceipt,
   verifySurfaceActionClaimsSync,
 } from "./unifiedActionVerification.ts";
+import type { WorkerState } from "./worktreeWorkers.ts";
 
 export interface MissionWorktreeSummary {
   worktreePath: string;
@@ -1134,11 +1135,20 @@ export class MissionControl {
           mission.worktree?.worktreePath ?? execCwd,
         );
       } else {
-        result = await runCommand(command, {
-          cwd: execCwd,
-          timeoutMs: startOptions.timeoutMs ?? MISSION_LIMIT_MS,
-          signal: stopper.signal,
-        });
+        // After a crash of the app such a command runs on; one in bubblewrap ends with the app.
+        const workspace = mission.worktree ? this.options.isolatedWorkspace : undefined;
+        try {
+          result = await runCommand(command, {
+            cwd: execCwd,
+            timeoutMs: startOptions.timeoutMs ?? MISSION_LIMIT_MS,
+            signal: stopper.signal,
+            onStarted: (pid) => {
+              void workspace?.noteWorker(mission.id, pid).catch(() => undefined);
+            },
+          });
+        } finally {
+          await workspace?.forgetWorker(mission.id).catch(() => undefined);
+        }
       }
     } catch (error) {
       execError = error;
@@ -1192,9 +1202,19 @@ export class MissionControl {
     await this.removeWorktree(mission.id, { reason: "abort" }).catch(() => undefined);
   }
 
-  /** True while a mission's command may still write into its worktree. */
-  isWorkerRunning(missionId: string): boolean {
-    return this.missions.get(missionId)?.state === "running";
+  /**
+   * Whether a mission's command may still write into its worktree. One that a crash of the app
+   * cut loose runs on without a mission here; `unknown` when it can't be told that it ended.
+   */
+  async workerState(missionId: string): Promise<WorkerState> {
+    const mission = this.missions.get(missionId);
+    if (mission) return mission.state === "running" ? "running" : "ended";
+    await this.restorePersistedWorktrees(missionId);
+    return (await this.options.isolatedWorkspace?.leftoverWorkerState?.(missionId)) ?? "ended";
+  }
+
+  private async isWorkerRunning(missionId: string): Promise<boolean> {
+    return (await this.workerState(missionId)) === "running";
   }
 
   /** Inspects the diffstat and unified diff of a mission's isolated worktree. */
@@ -1214,7 +1234,7 @@ export class MissionControl {
     if (!this.options.isolatedWorkspace) {
       throw new Error("IsolatedWorkspaceManager is not configured on MissionControl.");
     }
-    if (this.isWorkerRunning(missionId)) throw new Error(WORKER_RUNNING_REASON);
+    if (await this.isWorkerRunning(missionId)) throw new Error(WORKER_RUNNING_REASON);
     await this.restorePersistedWorktrees(missionId);
     const live = this.getEffectiveSafetyState(missionId);
     return this.options.isolatedWorkspace.issuePcOnlyMergeApproval(missionId, {
@@ -1247,7 +1267,7 @@ export class MissionControl {
         reason: "IsolatedWorkspaceManager is not configured on MissionControl.",
       };
     }
-    if (this.isWorkerRunning(missionId)) {
+    if (await this.isWorkerRunning(missionId)) {
       return {
         ok: false,
         merged: false,
@@ -1339,13 +1359,15 @@ export class MissionControl {
     missionId: string,
     options: WorktreeCleanupOptions = {},
   ): Promise<WorktreeCleanupResult> {
-    if (this.isWorkerRunning(missionId)) {
-      this.stop(missionId);
+    if (await this.isWorkerRunning(missionId)) {
+      if (!this.stop(missionId)) {
+        await this.options.isolatedWorkspace?.stopLeftoverWorker(missionId);
+      }
       const deadline = Date.now() + DISCARD_STOP_WAIT_MS;
-      while (this.isWorkerRunning(missionId) && Date.now() < deadline) {
+      while ((await this.isWorkerRunning(missionId)) && Date.now() < deadline) {
         await new Promise((resolvePromise) => setTimeout(resolvePromise, 50));
       }
-      if (this.isWorkerRunning(missionId)) {
+      if (await this.isWorkerRunning(missionId)) {
         return {
           ok: false,
           missionId,
@@ -1411,10 +1433,24 @@ export class MissionControl {
 
   private async stopRunning(waitMs = 2600): Promise<void> {
     for (const stopper of this.stoppers.values()) stopper.abort();
+    const leftStopped = this.stopLeftoverWorkers().catch(() => undefined);
     const deadline = Date.now() + waitMs;
     while (this.running > 0 && Date.now() < deadline) {
       await new Promise((resolvePromise) => setTimeout(resolvePromise, 100));
     }
+    await leftStopped;
+  }
+
+  /** Stops the workers that ran on after a crash of the app, which have no stopper here. */
+  private async stopLeftoverWorkers(): Promise<void> {
+    const workspace = this.options.isolatedWorkspace;
+    if (!workspace) return;
+    const copies = await this.listActiveWorktrees();
+    await Promise.all(
+      copies
+        .filter((copy) => !this.missions.has(copy.missionId))
+        .map((copy) => workspace.stopLeftoverWorker(copy.missionId).catch(() => undefined)),
+    );
   }
 
   private trim(): void {

@@ -139,6 +139,8 @@ export interface IsolatedWorkerWorktreeView {
   readonly worktreePath?: string;
   /** The worker's command still runs, so its copy may still change. */
   readonly running?: boolean;
+  /** True when it can't be told whether a worker that a crash cut loose has ended. */
+  readonly workerUnknown?: boolean;
   /** False when the worker left its own branch; merging then needs `mergeInspectedCommit`. */
   readonly onOwnBranch?: boolean;
   /** The branch the copy is on; null when it is on none. */
@@ -147,12 +149,14 @@ export interface IsolatedWorkerWorktreeView {
   readonly worktreeHead?: string;
   /** Commits the worker's own branch holds that are not shown, once the worker left it. */
   readonly unshownCommits?: number;
-  /** Files too long to show in full. */
+  /** Text files not shown in full. */
   readonly cutFiles?: readonly string[];
   /** Files a merge could not carry. */
   readonly unreadableFiles?: readonly string[];
-  /** Files git ignores: never merged, and lost when the copy goes. */
+  /** Files git ignores, the first of them: never merged, and lost when the copy goes. */
   readonly ignoredPaths?: readonly string[];
+  /** How many of them there are in all. */
+  readonly ignoredCount?: number;
   /** Why the copy could not be looked at; the other fields are then empty. */
   readonly problem?: string;
 }

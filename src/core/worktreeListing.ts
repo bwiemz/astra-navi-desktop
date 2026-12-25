@@ -1,0 +1,85 @@
+import { constants as fsConstants } from "node:fs";
+import { openNoFollow } from "./noFollowOpen.ts";
+
+/** Reads what git prints about the changes in a mission's worktree. */
+
+/** A nested git repository in a tree: git keeps its commit number only, none of its files. */
+export const GITLINK_MODE = "160000";
+/** Git looks for a NUL in this many bytes to tell a binary file from text. */
+const GIT_BINARY_CHECK_BYTES = 8000;
+
+/** The entries of a `-z` listing. Names may hold anything but NUL: spaces, quotes, line breaks. */
+export function splitNul(raw: string): string[] {
+  return raw.split("\0").filter((entry) => entry.length > 0);
+}
+
+export interface ChangedEntry {
+  path: string;
+  status: string;
+  newMode: string;
+  /** The new content's number in git's store. */
+  newObject: string;
+}
+
+/** Parses `git diff-tree --raw -z`: `:<mode> <mode> <sha> <sha> <status>` NUL `<path>` NUL. */
+export function parseRawDiff(raw: string): ChangedEntry[] {
+  const tokens = splitNul(raw);
+  const out: ChangedEntry[] = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    const fields = (tokens[i] ?? "").split(" ");
+    out.push({
+      path: tokens[i + 1] ?? "",
+      newMode: fields[1] ?? "",
+      newObject: fields[3] ?? "",
+      status: fields[4] ?? "",
+    });
+  }
+  return out;
+}
+
+/**
+ * Which files the start of a diff leaves out, wholly or in part, and which it calls binary
+ * instead of showing them. The files come in the order of the raw listing, each under its own
+ * `diff --git` line (a file that became a link, or the reverse, has two). A file is whole only
+ * when the next one has begun or the diff is all there. Content lines never start that way: they
+ * begin with a space, `+`, `-` or `\`. Only a line feed ends a line here.
+ */
+export function readSections(
+  shown: string,
+  whole: boolean,
+  entries: readonly ChangedEntry[],
+): { leftOut: string[]; calledBinary: ChangedEntry[] } {
+  let begun = 0;
+  const binarySections = new Set<number>();
+  for (const line of shown.split("\n")) {
+    if (line.startsWith("diff --git ")) begun += 1;
+    else if (line.startsWith("Binary files ")) binarySections.add(begun);
+  }
+  let sections = 0;
+  const leftOut: string[] = [];
+  const calledBinary: ChangedEntry[] = [];
+  for (const entry of entries) {
+    const first = sections + 1;
+    sections += entry.status.startsWith("T") ? 2 : 1;
+    if (!whole && begun <= sections) leftOut.push(entry.path);
+    else if (binarySections.has(first) || binarySections.has(sections)) calledBinary.push(entry);
+  }
+  return { leftOut, calledBinary };
+}
+
+/** False when a file has a NUL near its start, which is how git knows a binary file. */
+export async function readsAsText(file: string): Promise<boolean> {
+  const handle = await openNoFollow(file, fsConstants.O_RDONLY);
+  try {
+    const bytes = Buffer.alloc(GIT_BINARY_CHECK_BYTES);
+    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+    return !bytes.subarray(0, bytesRead).includes(0);
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+export function shortList(names: readonly string[], limit = 10): string {
+  const shown = names.slice(0, limit).join(", ");
+  return names.length > limit ? `${shown} and ${names.length - limit} more` : shown;
+}
