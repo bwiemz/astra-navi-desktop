@@ -1218,6 +1218,7 @@ export function registerMemorySubsystem(
           if (!res) throw new Error(`Memory "${id}" not found.`);
           updated = res;
         }
+        daemon.getBrain()?.markInstructionsDirty();
         return inspectMemoryItem(updated, reviewVisibleTo(memory, updated));
       },
 
@@ -1232,6 +1233,8 @@ export function registerMemorySubsystem(
         const removed = await memory.forget(id);
         if (removed) {
           (ctxRef?.recall ?? daemon.getRecall())?.drop([id]);
+          // What she has in mind for this talk may hold the note: she reads it anew.
+          daemon.getBrain()?.markInstructionsDirty();
           const projectScopes = new Set<string>();
           if (typeof params["projectScopeId"] === "string" && params["projectScopeId"].trim()) {
             projectScopes.add(params["projectScopeId"].trim());
