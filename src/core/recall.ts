@@ -1476,9 +1476,9 @@ export function overtakenNotesFor(
   // "Where did Jo use to live?" asks about no "use" of anything.
   const question = inFull.replace(/\bused?\s+to\b/gi, " ");
   const order = new Map(allMemories.map((memory, index) => [memory.id, index]));
-  const { replacedBy, ages } = noteSuccession(allMemories, allMemories, order, userAddress);
+  const { replacedBy, ages } = noteSuccession(allMemories, allMemories, order, userAddress, true);
   if (replacedBy.size === 0) return [];
-  const byId = new Map(allMemories.map((memory) => [memory.id, memory]));
+  const textOf = (id: string): string => allMemories[order.get(id) ?? -1]?.text ?? "";
   const addressTerms = ["Captain", ...(userAddress ? [userAddress] : [])];
   // "My" and "I" are written as marks ("_poss"), which name no subject.
   const asked = [...contentWords(question, addressTerms)].filter((word) => !word.startsWith("_"));
@@ -1489,7 +1489,7 @@ export function overtakenNotesFor(
     const age = ages.get(memory.id);
     if (newerId === undefined || !age || skip?.(memory)) return [];
     if (!isCleanAutoSurfaceMemory(memory) || exclusionPolicy?.isMemoryExcluded(memory)) return [];
-    const told = contentWords(`${memory.text}\n${byId.get(newerId)?.text ?? ""}`, addressTerms);
+    const told = contentWords(`${memory.text}\n${textOf(newerId)}`, addressTerms);
     const shared = asked.filter((word) => told.has(word)).length;
     if (shared === 0 && !(asksForHome && age.outdated === "home")) return [];
     const whose = whoseNote(memory.text, question, userNames);

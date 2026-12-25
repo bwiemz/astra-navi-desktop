@@ -122,7 +122,8 @@ function approvalFacts(m: DurableHtnMissionView): QuestionFacts {
       count: places.length > 0 ? places.length : null,
     },
     undo: { ...UNDO.unknown, detail: null },
-    sent: { ...(command || !change ? SENT.unknown : SENT.nothing), hosts: [] },
+    // A change to files sends nothing, but the project may lie in a folder that is synced.
+    sent: { ...(command || !change ? SENT.unknown : SENT.changeNotByHer), hosts: [] },
     exact: command
       ? {
           kind: "command",

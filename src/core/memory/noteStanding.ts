@@ -30,6 +30,10 @@ function tellingWords(text: string, addressTerms: readonly string[] = []): Set<s
   return words;
 }
 
+/** The letters of a telling word that every form of it opens with: "Lily" is told as "lili". */
+const openingOf = (word: string): string =>
+  /^\p{L}{2,}$/u.test(word) ? word.slice(0, Math.min(4, word.length - 1)) : word;
+
 const without = (words: Iterable<string>, others: ReadonlySet<string>): string[] =>
   [...words].filter((word) => !others.has(word));
 const isIn =
@@ -37,10 +41,12 @@ const isIn =
   (word: string): boolean =>
     words.has(word);
 
+const WEEKDAYS = "monday tuesday wednesday thursday friday saturday sunday weekend weekday";
+const MONTHS =
+  "january february march april may june july august september october november december";
 const TIME_WORDS =
-  "monday tuesday wednesday thursday friday saturday sunday weekend weekday january february " +
-  "march april may june july august september october november december spring summer autumn " +
-  "winter christmas easter noon midnight morning afternoon evening night tonight today tomorrow";
+  `${WEEKDAYS} ${MONTHS} spring summer autumn winter christmas easter noon midnight morning ` +
+  "afternoon evening night tonight today tomorrow";
 const TIMES = tellingWords(`${TIME_WORDS} ${TIME_WORDS.replaceAll(/\w+/g, "$&s")}`);
 const NUMBERS = tellingWords(
   "two three four five six seven eight nine ten eleven twelve twenty thirty forty fifty hundred half",
@@ -74,18 +80,36 @@ function areTwo(
   return ![...wordsFor(other)].some(isIn(oldWords)) && ![...wordsFor(one)].some(isIn(newWords));
 }
 
-const SENTENCE_END = /[.!?](?=\s)|\n/u;
+const SENTENCE_END = /[.!?](?=\s)|\n+/u;
 const CLAUSE_END =
-  /,(?!\s*(?:too|as\s+well)\b)|[;:!?\n()]|\.(?=\s|$)|\s(?:and|but|because|while|-)\s|\s(?=(?:instead\s+of|rather\s+than)\s)/iu;
+  /,(?!\s*(?:too|as\s+well)\b)|[;:!?\n()]+|\.(?=\s|$)|\s(?:and|but|because|while|-)\s|\s(?=(?:instead\s+of|rather\s+than)\s)/iu;
 const DENIAL =
   /(?:(?<![\p{L}\p{N}])(?:not|instead\s+of|rather\s+than)|n['’]t)\s+(?!(?:only|just|merely)\b)([^,;:!?\n()]+?)(?=[,;:!?\n()]|\.(?:\s|$)|\s(?:and|but|-)\s|$)/giu;
 const NOT_ONLY = /(?:\bnot|n['’]t)\s+(?:only|just|merely)\b/iu;
 const BARE = /^(?:my\s+)?[\p{L}-]+$/iu;
+/** He tells that something is no longer, or was never, as it stands. */
+const TELLS_OF_CHANGE =
+  /^\W*no\b|\b(?:actually|now|again|got|bought|started|since|any\s?more|these\s+days)\b/iu;
 /** "Also, ..." only goes on to something else, so it needs a word before it. */
 const ADDS = /(?<=[\p{L}\p{N}]\s)also\b|\b(?:too|as\s+well)\s*$/iu;
 const NAMES_WHO = /\bit\s*(?:['’]s|is|was)\s[^,.;]{1,40}\s(?:who|that)\b/iu;
 /** Whoever denies more in one message is not putting one note right; it may be a pasted text. */
 const DENIALS_READ = 20;
+
+/** One thing he denies. */
+interface Denied {
+  /** Its words: "tuesday" of "not on Tuesday". */
+  what: ReadonlySet<string>;
+  /**
+   * How each of them opens, to be looked for before a note is read. None when the sentence says
+   * nothing of the new note, for then it does not tell what is wrong with an older one.
+   */
+  openings: readonly string[] | null;
+  /** The words of the whole sentence. */
+  sentence: ReadonlySet<string>;
+  /** Nothing but a thing or person: "not my sister", but not "not with my sister". */
+  isBare: boolean;
+}
 
 /** The note she is about to save, with what matters in his message. */
 export interface NewNote {
@@ -93,21 +117,37 @@ export interface NewNote {
   addressTerms: readonly string[];
   words: ReadonlySet<string>;
   subject: NoteSubject;
-  /**
-   * The words of each thing he denies ("tuesday" of "not on Tuesday"), those of its sentence, and
-   * whether it is nothing but a thing or person ("not my sister", but not "not with my sister").
-   */
-  denied: readonly {
-    what: ReadonlySet<string>;
-    sentence: ReadonlySet<string>;
-    isBare: boolean;
-  }[];
-  /** The clauses in which he denies something. */
-  denials: readonly string[];
+  denied: readonly Denied[];
+  /** His message, in clauses. */
+  clauses: readonly string[];
   /** The words of each clause that says that something holds as well. */
   added: readonly ReadonlySet<string>[];
+  tellsOfChange: boolean;
   /** "It's Tim who ..." names another one for what he had said. */
   namesWho: boolean;
+}
+
+function deniedIn(message: string, newWords: ReadonlySet<string>): Denied[] {
+  const denied: Denied[] = [];
+  let read = 0;
+  for (const text of message.split(SENTENCE_END)) {
+    let sentence: ReadonlySet<string> | undefined;
+    for (const [, thing = ""] of text.matchAll(DENIAL)) {
+      const what = tellingWords(thing);
+      if (what.size > 0) {
+        sentence ??= tellingWords(text);
+        denied.push({
+          what,
+          openings: [...newWords].some(isIn(sentence)) ? [...what].map(openingOf) : null,
+          sentence,
+          isBare: BARE.test(thing),
+        });
+      }
+      read += 1;
+      if (read === DENIALS_READ) return denied;
+    }
+  }
+  return denied;
 }
 
 const namesFrom = (addressTerms: readonly string[]): string[] =>
@@ -120,31 +160,25 @@ export function readNewNote(
 ): NewNote {
   const message = hisMessage.replaceAll(/\b(Dr|St|Mrs?|Ms)\.\s/g, "$1 ");
   const clauses = message.split(CLAUSE_END);
-  const denied = message.split(SENTENCE_END).flatMap((sentence) =>
-    [...sentence.matchAll(DENIAL)].slice(0, DENIALS_READ).map((match) => ({
-      what: tellingWords(match[1] ?? ""),
-      sentence: tellingWords(sentence),
-      isBare: BARE.test(match[1] ?? ""),
-    })),
-  );
-  const added = clauses.filter((clause) => ADDS.test(clause));
+  const added = clauses.filter((clause) => ADDS.test(clause)).slice(0, DENIALS_READ);
+  const words = tellingWords(text, addressTerms);
   return {
     text,
     addressTerms,
-    words: tellingWords(text, addressTerms),
+    words,
     subject: subjectOf(text, namesFrom(addressTerms)),
-    denied: denied.filter(({ what }) => what.size > 0).slice(0, DENIALS_READ),
-    denials: clauses
-      .filter((clause) =>
-        negationCount(clause) > 0 ? !NOT_ONLY.test(clause) : /^(?:instead|rather)\b/iu.test(clause),
-      )
-      .slice(0, DENIALS_READ),
-    added: (NOT_ONLY.test(message) ? [message, ...added] : added)
-      .slice(0, DENIALS_READ)
-      .map((clause) => tellingWords(clause)),
+    denied: deniedIn(message, words),
+    clauses,
+    added: (NOT_ONLY.test(message) ? [message, ...added] : added).map((clause) =>
+      tellingWords(clause),
+    ),
+    tellsOfChange: TELLS_OF_CHANGE.test(message),
     namesWho: NAMES_WHO.test(message),
   };
 }
+
+const deniesSome = (clause: string): boolean =>
+  negationCount(clause) > 0 ? !NOT_ONLY.test(clause) : /^(?:instead|rather)\b/iu.test(clause);
 
 const HIMSELF = /\b(?:i|me|mine|we|us)\b/iu;
 /** Words that say nothing of their own beside a denial. */
@@ -170,7 +204,8 @@ function takesBackWho(older: NoteSubject, oldWords: ReadonlySet<string>, note: N
   const saysMore = without(note.words, oldWords).some((word) => !nameOf(note.subject).has(word));
   if (saysMore && without(oldWords, note.words).some((word) => !self.has(word))) return false;
   if (note.namesWho) return true;
-  return note.denials.some((clause) => {
+  const denials = note.clauses.filter(deniesSome).slice(0, DENIALS_READ);
+  return denials.some((clause) => {
     const words = tellingWords(clause);
     const isMeant = (whoIn(older).him && HIMSELF.test(clause)) || onlyHers.some(isIn(words));
     const more = without(words, oldWords).some((word) => !self.has(word) && !CHANGE.has(word));
@@ -187,6 +222,9 @@ export function isAboutAnother(oldText: string, note: NewNote): boolean {
   return isGroup || !takesBackWho(older, oldWords, note);
 }
 
+/** "Allergies" and "allergic" are one matter. */
+const kinOf = (word: string): string => word.slice(0, 6);
+const HAS = /\b(?:has|have|had)\b/iu;
 const REASON =
   /\b(?:because|since|due\s+to|after|or|nor|for\s+(?:\p{L}+\s+){0,2}(?:reasons?|health))\b.*/iu;
 const STATEMENT_END =
@@ -212,6 +250,34 @@ function arePartsOfALife(oldText: string, newText: string): boolean {
   return older.slice(0, 3).toLowerCase() !== newer.slice(0, 3).toLowerCase();
 }
 
+const oneOf = (words: string): string => words.replaceAll(" ", "|");
+const DAY = new RegExp(
+  `\\b(?:(?:${oneOf(WEEKDAYS)})s?|(?:\\d{1,2}(?:st|nd|rd|th)?\\s(?:of\\s)?)?(?:${oneOf(MONTHS)})` +
+    `(?:\\s\\d{1,2})?|(?:19|20)\\d\\d)\\b`,
+  "giu",
+);
+const VERB = /\s(?:is|was|are|were|(?:start|begin|end|leave|open|close|cost)s?)\s/iu;
+
+/**
+ * For two notes that differ in the day and in more than that. "Practice on Monday is at 5" names
+ * the one of Monday, so another one of Wednesday is true beside it. In "practice is on Monday at
+ * 5" the day may be what he puts right.
+ */
+function ofTwoDays(oldText: string, newText: string): "both" | "open" | null {
+  const read = (text: string): [string, string] => [
+    (text.match(DAY) ?? []).join(" "),
+    text.replace(DAY, " "),
+  ];
+  const differ = (one: string, other: string): boolean => {
+    const [older, newer] = [tellingWords(one), tellingWords(other)];
+    return without(older, newer).length > 0 && without(newer, older).length > 0;
+  };
+  const [[oldDay, oldRest], [newDay, newRest]] = [read(oldText), read(newText)];
+  if (!differ(oldDay, newDay) || !differ(oldRest, newRest)) return null;
+  const isNamed = (text: string): boolean => read(text.split(VERB)[0] ?? "")[0] !== "";
+  return VERB.test(oldText) && isNamed(oldText) && isNamed(newText) ? "both" : "open";
+}
+
 /** "Lisbon is Captain's favourite city" names the one that "Berlin is ..." did. */
 const NAMES_THE_ONE = /^\S+\s(?:is|was)\s\S+['’]s\s/u;
 
@@ -226,7 +292,7 @@ export type Standing =
   | "open";
 
 export function standingOf(oldText: string, note: NewNote): Standing {
-  const { text: newText, addressTerms, subject: newer, denied } = note;
+  const { text: newText, addressTerms, subject: newer } = note;
   const older = subjectOf(oldText, namesFrom(addressTerms));
   const oldWords = tellingWords(oldText, addressTerms);
   const newWords = new Set(note.words);
@@ -238,7 +304,8 @@ export function standingOf(oldText: string, note: NewNote): Standing {
     }
     isCorrectedWho = true;
   }
-  const deniesSome = isCorrectedWho || denied.some(({ what }) => [...what].some(isIn(oldWords)));
+  // What he denies tells of a note that says it, and nothing of any other.
+  const denied = note.denied.filter(({ what }) => [...what].some(isIn(oldWords)));
   const [one, other] = [whoIn(older), whoIn(newer)];
   if (!isCorrectedWho && rolesLike(one.role).includes(other.role)) {
     for (const word of tellingWords(`${one.role} ${other.role}`)) {
@@ -246,14 +313,18 @@ export function standingOf(oldText: string, note: NewNote): Standing {
       newWords.delete(word);
     }
   }
-  // He denies something this note does not say.
-  if (denied.length > 0 && !deniesSome) return "both";
   const onlyOld = without(oldWords, newWords);
   const onlyNew = without(newWords, oldWords);
   if (mayDisagree(newText, oldText)) {
     if (negationCount(newText) % 2 === 0) {
-      const isMore = deniedWords(oldText, addressTerms).some((word) => !newWords.has(word));
-      return isMore && without(onlyNew, CHANGE).length > 0 ? "both" : "open";
+      const newKin = new Set([...newWords].map(kinOf));
+      // He does not eat pork, and he eats fish. "I eat salmon now" may end "he does not eat fish".
+      const isMore = deniedWords(oldText, addressTerms).some((word) => !newKin.has(kinOf(word)));
+      const isOneDoing =
+        [...newWords].some(isIn(oldWords)) || (HAS.test(oldText) && HAS.test(newText));
+      return isMore && without(onlyNew, CHANGE).length > 0 && !(note.tellsOfChange && isOneDoing)
+        ? "both"
+        : "open";
     }
     const who = wordsFor(other);
     const more = without(deniedWords(newText, addressTerms), oldWords).some((one) => !who.has(one));
@@ -294,9 +365,26 @@ export function standingOf(oldText: string, note: NewNote): Standing {
     only.every((word) => !isOther(word) || tellingWords(thing).has(word));
   if (onlyOld.length === 0 || onlyNew.length === 0) return "open";
   if (!isNumberOf(older.thing, onlyOld) || !isNumberOf(newer.thing, onlyNew)) return "open";
-  if (older.thing === newer.thing) return "number";
+  if (older.thing === newer.thing) {
+    return (denied.length === 0 && ofTwoDays(oldText, newText)) || "number";
+  }
   // "Captain's dog is 12" and "Captain's cat is 5".
   return denied.length === 0 && [onlyOld, onlyNew].every((only) => only.length > 1)
     ? "both"
     : "open";
+}
+
+/** "Not Rome" means the note with Rome, if there is one, and not another that shares more words. */
+export function saysWhatHeDenies(oldText: string, { denied, addressTerms }: NewNote): boolean {
+  const words = tellingWords(oldText, addressTerms);
+  return denied.some(({ what }) => [...what].every(isIn(words)));
+}
+
+/** Whether he says that what this note says is wrong. Quick for a note that has none of it. */
+export function isDeniedNote(oldText: string, note: NewNote): boolean {
+  const lower = oldText.toLowerCase();
+  return (
+    note.denied.some(({ openings }) => openings?.every((opening) => lower.includes(opening))) &&
+    standingOf(oldText, note) === "denied"
+  );
 }
