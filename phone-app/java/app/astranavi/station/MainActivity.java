@@ -1855,9 +1855,7 @@ public final class MainActivity extends Activity {
                     pairing.handleScannedQrPayload(payload);
                 }
             } else if (resultCode == QrScannerActivity.RESULT_TYPE) {
-                if (!(screens.top() instanceof ConnectionScreens.Away)) {
-                    screens.push(new ConnectionScreens.Away(this));
-                }
+                pairing.typeInstead();
             }
             return;
         }
@@ -2682,7 +2680,7 @@ public final class MainActivity extends Activity {
         setupScreen().connecting(null);
     }
 
-    private SetupScreen setupScreen() {
+    SetupScreen setupScreen() {
         ScreenStack.Screen top = screens.top();
         if (top instanceof SetupScreen) return (SetupScreen) top;
         SetupScreen setup = new SetupScreen(this);

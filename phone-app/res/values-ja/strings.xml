@@ -46,6 +46,8 @@
     <string name="scan_again">もう一度読み取る</string>
     <string name="mesh_rejected_title">このコードは使えません</string>
     <string name="mesh_rejected_words">古いか、Astra のコードではない可能性があります。PC で新しいペア設定コードを表示して読み取ってください。</string>
+    <string name="code_needed_title">この PC のコードを読み取ってください</string>
+    <string name="code_needed_words">Tailscale などのプライベートネットワークのアドレスです。タップだけではあなたの PC かどうか確かめられないので、PC の画面に出るコードが必要です。</string>
     <string name="mesh_confirm_title">この PC に接続しますか？</string>
     <string name="mesh_confirm_before">このスマートフォンは %1$s 経由で PC（%2$s）につながります。</string>
     <string name="mesh_confirm_after">この末尾を、PC の Astra の「設定」に表示されているものと見比べてください。同じときだけ続けてください。</string>

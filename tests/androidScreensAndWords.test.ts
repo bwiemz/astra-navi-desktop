@@ -311,6 +311,46 @@ describe("the phone's screens hold when things happen around them", () => {
   });
 });
 
+describe("first set-up", () => {
+  it("asks for the code when a PC that was found can only be reached through a VPN, and says so", () => {
+    const setup = phone("SetupScreen");
+    expect(setup).toContain("view -> pick(pc.getKey())");
+    expect(method(setup, "private void pick(String at)")).toMatch(
+      /requiresExplicitPinAuthority\(at\)\) activity\.pairing\.askForCode\(\);\s*else connect\(at\);/,
+    );
+    const sheet = method(phone("PairingFlow"), "void askForCode()");
+    inOrder(sheet, "R.string.code_needed_title", "R.string.code_needed_words", "activity.showSheet(", "activity.launchQrScanner();");
+    // Nothing is connected to from here: the certificate comes with the code.
+    expect(sheet).not.toMatch(/connect\(|connectUnpinned|adopt/);
+    // Typed by hand, such an address is refused as before.
+    inOrder(method(setup, "private void connect(String typed)"), "requiresExplicitPinAuthority(at)", "return;", "activity.connectUnpinned(at);");
+  });
+
+  it("takes the PC's address on the home network before the one of a VPN, and none that is not private", () => {
+    const where = method(phone("SetupScreen"), "private static String whereIs(");
+    inOrder(
+      where,
+      "getHostAddresses()",
+      "if (!MainActivity.isHomeAddress(at)) continue;",
+      "if (!PrivateMeshValidator.requiresExplicitPinAuthority(at)) return at;",
+      "return behindVpn;",
+    );
+  });
+
+  it("leads from the scanner to the plain address field, and to the fingerprint only when that is needed", () => {
+    expect(phone("MainActivity")).toMatch(/resultCode == QrScannerActivity\.RESULT_TYPE\) \{\s*pairing\.typeInstead\(\);/);
+    inOrder(
+      method(phone("PairingFlow"), "void typeInstead()"),
+      "top instanceof ConnectionScreens.Away",
+      "getString(MainActivity.KEY_FINGERPRINT, null) == null",
+      "activity.setupScreen().type();",
+      "new ConnectionScreens.Away(activity)",
+    );
+    inOrder(method(phone("SetupScreen"), "void type()"), "ways.open(true);", "Ui.type(address.input);");
+    inOrder(method(phone("ConnectionScreens"), "void type()"), "byHandFold.open(true);", "Ui.type(addressField.input);");
+  });
+});
+
 describe("the home screen widget", () => {
   const layout = read("phone-app/res/layout/astra_status_widget.xml");
   const provider = withoutComments(read(`${APPS[0].java}/AstraStatusWidgetProvider.java`));

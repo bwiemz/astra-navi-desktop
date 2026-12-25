@@ -46,6 +46,8 @@
     <string name="scan_again">重新扫描</string>
     <string name="mesh_rejected_title">这个码在这里不能用</string>
     <string name="mesh_rejected_words">它可能已过期，或不是 Astra 的码。请在电脑上显示新的配对码再扫描。</string>
+    <string name="code_needed_title">请扫描这台电脑上的码</string>
+    <string name="code_needed_words">这个地址属于 Tailscale 之类的专用网络。只靠点按无法确认这是你的电脑，所以手机需要它屏幕上的码。</string>
     <string name="mesh_confirm_title">要连接这台电脑吗？</string>
     <string name="mesh_confirm_before">这部手机将通过 %1$s 连接你的电脑（%2$s）。</string>
     <string name="mesh_confirm_after">请将此末尾与电脑上 Astra“设置”中显示的进行比对。只有两者相同时才继续。</string>

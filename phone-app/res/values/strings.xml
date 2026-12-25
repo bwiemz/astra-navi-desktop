@@ -46,6 +46,8 @@
     <string name="scan_again">Scan again</string>
     <string name="mesh_rejected_title">This code does not work here</string>
     <string name="mesh_rejected_words">It may be too old, or not from Astra. Show a new pairing code on your PC and scan that one.</string>
+    <string name="code_needed_title">Scan the code of this PC</string>
+    <string name="code_needed_words">This address belongs to a private network such as Tailscale. There, a tap is not enough to know that the PC is yours, so this phone needs the code from its screen.</string>
     <string name="mesh_confirm_title">Connect to this PC?</string>
     <string name="mesh_confirm_before">This phone will reach your PC through %1$s, at %2$s.</string>
     <string name="mesh_confirm_after">Compare this ending with the one in Astra’s Settings on the PC. Only go on if the two are the same.</string>

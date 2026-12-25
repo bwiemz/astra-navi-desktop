@@ -144,11 +144,19 @@ final class ConnectionScreens {
     static final class Away implements ScreenStack.Screen {
         private final MainActivity activity;
         private boolean tailscale;
+        private Ui.Fold byHandFold;
+        private Ui.Field addressField;
 
         Away(MainActivity activity) {
             this.activity = activity;
             String kind = activity.prefs.getString(CompanionStateStore.KEY_MESH_TYPE, "lan");
             tailscale = !"wireguard".equalsIgnoreCase(kind);
+        }
+
+        /** Opens the fields and puts the cursor into the first one. */
+        void type() {
+            byHandFold.open(true);
+            Ui.type(addressField.input);
         }
 
         @Override
@@ -190,6 +198,7 @@ final class ConnectionScreens {
             Ui.Field address =
                     new Ui.Field(activity, R.id.field_address, R.string.setup_label, null, web);
             address.input.setHint(R.string.mesh_addr_hint);
+            addressField = address;
             Ui.Field print =
                     new Ui.Field(
                             activity,
@@ -223,7 +232,8 @@ final class ConnectionScreens {
                             view -> check(address, print, code, status)),
                     16f);
             byHand.addView(fields, Ui.wide());
-            Ui.add(page, Ui.fold(activity, R.string.away_by_hand, byHand, false), 12f);
+            byHandFold = Ui.fold(activity, R.string.away_by_hand, byHand, false);
+            Ui.add(page, byHandFold, 12f);
             String title = activity.getString(R.string.mesh_section_title);
             return Ui.screen(
                     activity, title, Ui.bar(activity, title, null, null, null, activity::goUp), page, null);
