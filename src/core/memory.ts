@@ -237,6 +237,8 @@ export class MemoryStore {
   private rules: OwnerRule[] = [];
   private edges: BiTemporalEdge[] = [];
   private writeChain: Promise<void> = Promise.resolve();
+  /** The last write of `writeChain` while it has not begun: later changes go into it. */
+  private waitingWrite: Promise<void> | null = null;
   private readonly listeners: (() => void)[] = [];
   private readonly afterPersistListeners: (() => Promise<void> | void)[] = [];
   private loaded = false;
@@ -1037,45 +1039,55 @@ export class MemoryStore {
     return restoreEdgeRecordMutation(this.host, edge);
   }
 
+  /**
+   * Saves every note. Asked again while a write is still waiting for the one before it, both are
+   * that one write: it takes the notes as they are when it begins, so a caller's promise settles
+   * only once a file with its own change in it is on disk, however many changes went into it.
+   */
   private persist(): Promise<void> {
     this.assertWritable();
-    const payload = JSON.stringify(
-      {
-        version: 1,
-        memories: this.memories,
-        ...(this.rules.length > 0 ? { ownerRules: this.rules } : {}),
-        ...(this.edges.length > 0 ? { edges: this.edges } : {}),
-      },
-      null,
-      2,
-    );
-    const enc = this.encryptedStore;
-    const encName = this.encryptedEntryName();
-    this.writeChain = this.writeChain
-      .catch(() => undefined)
-      .then(async () => {
-        if (enc) {
-          await enc.writeEncrypted(encName, payload);
-          this.loaded = true;
-        } else {
-          if (existsSync(this.encryptedFilePath())) {
-            throw new Error(
-              `Refusing to write MemoryStore while encrypted memory "${encName}" exists on disk without an EncryptedStore.`,
-            );
-          }
-          await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-          await writeFileDurably(this.file, payload);
-          this.loaded = true;
-        }
-        for (const hook of [...this.afterPersistListeners]) {
-          try {
-            await hook();
-          } catch {
-            // Secondary mirrors must never fail primary MemoryStore persistence.
-          }
-        }
-      });
+    if (this.waitingWrite === null) {
+      const write = this.writeChain
+        .catch(() => undefined)
+        .then(() => {
+          this.waitingWrite = null;
+          return this.writeFile();
+        });
+      this.waitingWrite = write;
+      this.writeChain = write;
+    }
     for (const listener of this.listeners) listener();
     return this.writeChain;
+  }
+
+  private async writeFile(): Promise<void> {
+    const content = {
+      version: 1,
+      memories: this.memories,
+      ...(this.rules.length > 0 ? { ownerRules: this.rules } : {}),
+      ...(this.edges.length > 0 ? { edges: this.edges } : {}),
+    };
+    if (this.encryptedStore) {
+      // Not indented: nobody reads it before it is opened, and every byte of it is sealed.
+      await this.encryptedStore.writeEncrypted(this.encryptedEntryName(), JSON.stringify(content));
+      this.loaded = true;
+    } else {
+      if (existsSync(this.encryptedFilePath())) {
+        throw new Error(
+          `Refusing to write MemoryStore while encrypted memory "${this.encryptedEntryName()}" exists on disk without an EncryptedStore.`,
+        );
+      }
+      const payload = JSON.stringify(content, null, 2);
+      await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+      await writeFileDurably(this.file, payload);
+      this.loaded = true;
+    }
+    for (const hook of [...this.afterPersistListeners]) {
+      try {
+        await hook();
+      } catch {
+        // Secondary mirrors must never fail primary MemoryStore persistence.
+      }
+    }
   }
 }
