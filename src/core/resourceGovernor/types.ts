@@ -130,6 +130,11 @@ export interface OnnxPoolSessionEntry {
   priority?: number;
   /** Optional owner subsystem tag for diagnostics and cross-module registration parity. */
   owner?: OnnxPoolOwnerKind;
+  /**
+   * True while the session must stay although no inference is running: a microphone that is on, a
+   * sentence between two of its clauses. Asked before every eviction; it then counts as used.
+   */
+  inUse?: () => boolean;
   /** Disposes the underlying ONNX Runtime session / transformers.js pipeline. */
   dispose: () => Promise<void> | void;
 }
