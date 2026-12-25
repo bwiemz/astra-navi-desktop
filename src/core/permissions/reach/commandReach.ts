@@ -6,7 +6,7 @@ import {
   extractShellInterpreterScript,
   parseWrapperInvocation,
 } from "../../riskRules/shellUnwrap.ts";
-import { parseShell, type ShellTree } from "../../shellTree.ts";
+import { parseShell, type ShellRedirect, type ShellTree } from "../../shellTree.ts";
 import type { ShellPart, ShellWord } from "../../shellWords.ts";
 import { fileReading, INTERPRETERS, readsFiles, SEARCHES, type Input } from "./fileCommands.ts";
 import { gitReading } from "./gitCommands.ts";
@@ -16,6 +16,7 @@ import {
   hasMark,
   locate,
   ONE,
+  physical,
   SEEN,
   SET,
   SPLIT,
@@ -133,6 +134,14 @@ const MOST_WORK = 200_000;
 const PER_COMMAND = 50;
 const PER_GIT_COMMAND = 400;
 const PER_LOOKUP = 45;
+/**
+ * Files in a language of their own, or in none: what a program that is not known may run of what
+ * the line writes is in another (a makefile, a hook, a list of commands).
+ */
+const NO_SHELL_TEXT =
+  /\.(?:md|mdx|rst|html?|xml|svg|s?css|less|[cm]?[jt]sx?|vue|svelte|jsonc?|json5|ya?ml|toml|lock|csv|tsv|sql|py|pyi|rb|go|rs|java|kts?|swift|cs|[ch]pp|cc|[ch]|m|php|lua|dart|ipynb)$/i;
+/** Where the programs are that git runs by itself. */
+const HOOKS = /[\\/](?:\.git|\.husky|[^\\/]*hooks)[\\/]/i;
 /** Pieces of text on the line that are read as scripts when it runs one that is not known. */
 const MAX_TEXTS = 64;
 
@@ -157,6 +166,10 @@ const SILENT: ReadonlySet<string> = new Set([
   "test", "[", "[[", "mkdir", "touch", "sleep", ...DECLARING, ...LEAVING,
 ]); // prettier-ignore
 const REMOVING: ReadonlySet<string> = new Set(["rm", "rmdir", "mv", "rd", "move"]);
+/** Commands that do something with a file, whatever is in it. */
+const HANDLING: ReadonlySet<string> = new Set([
+  "chmod", "chown", "chgrp", "ln", "md", "sync", "kill", "wait", "clear", ...SILENT, ...REMOVING,
+]); // prettier-ignore
 /** Commands that only work with the names they are given, or say whether there is such a file. */
 const NAMES_ONLY: ReadonlySet<string> = new Set([
   "echo", "printf", "dirname", "basename", "realpath", "readlink", "test", "[", "[[", "which", "type",
@@ -347,10 +360,14 @@ const isSet = ({ kind, ...part }: ShellPart): boolean =>
 const unique = (values: readonly string[]): string[] => [...new Set(values)];
 
 function verbOf(word: string): string {
-  return word
-    .replace(/^.*[\\/]/, "")
-    .replace(/\.(?:exe|cmd|bat|com|ps1)$/i, "")
-    .toLowerCase();
+  return (
+    word
+      .replace(/^.*[\\/]/, "")
+      // `@grep`, in a makefile or for cmd.exe: the line itself is not printed.
+      .replace(/^[-@+]+(?=\w)/, "")
+      .replace(/\.(?:exe|cmd|bat|com|ps1)$/i, "")
+      .toLowerCase()
+  );
 }
 
 class LineReader {
@@ -371,6 +388,8 @@ class LineReader {
   private readonly streams: Said[] = [];
   /** What the line has in it that could be a script: here documents and what it echoes. */
   private readonly texts = new Set<string>();
+  /** Those a program may have run, with the folders it did so in. */
+  private readonly guessedAt = new Set<string>();
   /** Above 0 while something is followed that the line need not run. */
   private guessing = 0;
   /** What is followed has only one of the values it is followed with. */
@@ -416,9 +435,9 @@ class LineReader {
     const known = this.trees.get(line);
     if (known) return known;
     // Taking a line apart costs little for its length, and more for each of its words.
-    const tree: ShellTree = this.spend(line.length / 4 + countWords(line) * 5)
-      ? parseShell(line, this.windows)
-      : { kind: "list", items: [] };
+    if (!this.spend(line.length / 4 + countWords(line) * 5)) return { kind: "list", items: [] };
+    const { tree, understood } = parseShell(line, this.windows);
+    if (!understood) this.missed();
     this.trees.set(line, tree);
     return tree;
   }
@@ -437,6 +456,10 @@ class LineReader {
     // `set -e` is not handed down.
     this.apart(() => this.run(tree, { ...state, stopsOnFailure: false }));
     this.asking = asking;
+    if (tree.kind === "command" && tree.words.length === 0 && tree.redirects[0]?.op === "<") {
+      // `$(<notes.txt)` is what is in the file.
+      this.printed = this.contentsOf(this.expandAll([tree.redirects[0].target], state), state);
+    }
     this.depth -= 1;
     return this.printed;
   }
@@ -627,6 +650,8 @@ class LineReader {
         const left = settled(this.apart(() => this.run(tree.body, state)));
         return same(left ? this.keepDeeds(state, left) : state);
       }
+      case "redirected":
+        return this.redirected(tree, state);
       case "if":
         return this.inTurn((one) => {
           const asked = one(() => this.asked(() => this.run(tree.condition, state)));
@@ -888,6 +913,8 @@ class LineReader {
 
   /** The arguments a word becomes, for each value it may have. */
   private expand(word: ShellWord, state: ShellState): string[][] {
+    const given = this.allGiven(word, state);
+    if (given !== null) return [given];
     const quotedEmpty = word.text === "" && word.quoted === true;
     const budget = { left: MAX_VALUES * 2 };
     const spend = (work: number): boolean => this.spend(work);
@@ -900,6 +927,17 @@ class LineReader {
       spend(written.length);
       return unique(written).filter((value) => value !== "" || quotedEmpty);
     });
+  }
+
+  /** What `$@` and `$*` stand for, which is all that was given and not one of it; else null. */
+  private allGiven({ parts = [] }: ShellWord, state: ShellState): string[] | null {
+    const [part] = parts;
+    if (parts.length !== 1 || part?.kind !== "variable" || !/^[@*]$/.test(part.name)) return null;
+    if (state.undecided.has(part.name)) return null;
+    const all = this.valueOf(part.name, state);
+    if (!this.spend(all.reduce((sum, value) => sum + value.length, all.length))) return [ANY];
+    if (part.quoted) return part.name === "@" ? [...all] : [all.join(" ")];
+    return all.flatMap((value) => this.takenApart(value, state).split(SPLIT)).filter(Boolean);
   }
 
   /** The same for each word, all in one list. */
@@ -928,20 +966,19 @@ class LineReader {
     return result;
   }
 
-  private follows(node: Extract<ShellTree, { kind: "command" }>, state: ShellState): Outcome {
-    for (const { document } of node.redirects) {
+  /** Opens what a command reads from and prints to. */
+  private opened(
+    redirects: readonly ShellRedirect[],
+    state: ShellState,
+  ): { state: ShellState; input: Input; written: readonly string[] } {
+    for (const { document } of redirects) {
       for (const line of document?.scripts ?? []) this.script(line, state);
     }
-
     let local = state;
-    for (const word of node.assignments) local = this.assign(word, local);
-    this.prints([]);
-    if (node.words.length === 0 && node.redirects.length === 0) return same(local);
-
     let { input } = state;
     /** Where what it prints goes. */
     const written: string[] = [];
-    for (const { op, target, document } of node.redirects) {
+    for (const { op, target, document } of redirects) {
       if (op.endsWith("&")) {
         if (op === "<&" && target.text !== "-") input = this.asInput(UNKNOWN);
         continue;
@@ -971,6 +1008,45 @@ class LineReader {
         files.filter((text) => reads || !hasMark(text)).map((text) => ({ text })),
       );
     }
+    return { state: local, input, written };
+  }
+
+  /** `while read f; do ...; done < list > found`. */
+  private redirected(
+    { redirects, body }: Extract<ShellTree, { kind: "redirected" }>,
+    state: ShellState,
+  ): Outcome {
+    const targets = redirects.map(({ target }) => target);
+    this.scriptsOf(targets, state);
+    const isOne = targets.some((word) => this.hasOneOf(word, state));
+    const {
+      state: from,
+      input,
+      written,
+    } = this.withOneOf(isOne, () => this.opened(redirects, state));
+    const outcome = this.run(body, { ...from, input });
+    const { text } = this.printed;
+    if (written.length > 0) this.printed = NOTHING;
+    const back = (after: ShellState | null): ShellState | null =>
+      after && {
+        ...after,
+        input: state.input,
+        files: this.withFiles(after, written, text ?? null),
+      };
+    const { yes, no, expect } = outcome;
+    const left = back(yes);
+    return { yes: left, no: no === yes ? left : back(no), ...(expect ? { expect } : {}) };
+  }
+
+  private follows(node: Extract<ShellTree, { kind: "command" }>, state: ShellState): Outcome {
+    let local = state;
+    for (const word of node.assignments) local = this.assign(word, local);
+    this.prints([]);
+    if (node.words.length === 0 && node.redirects.length === 0) return same(local);
+
+    const opened = this.opened(node.redirects, local);
+    const { input, written } = opened;
+    local = opened.state;
     const words = node.words.map((word) => this.expand(word, local));
     const args = words.flatMap((choices) => choices.flat());
     this.printed = SILENT.has(verbOf(args[0] ?? "")) || args.length === 0 ? NOTHING : UNKNOWN;
@@ -1054,16 +1130,26 @@ class LineReader {
 
   /** What is in files the line itself writes, or gives as `<(...)`. */
   private contentsOf(names: readonly string[], state: ShellState): Said {
+    const stream = names.length === 1 ? this.streamOf(names[0] ?? "") : null;
+    if (stream) return stream;
     const texts = names.map((name) => this.contentOf(name, state) ?? null);
     if (texts.length === 0 || texts.some((text) => text === null)) return UNKNOWN;
     const length = texts.reduce((sum, text) => sum + (text?.length ?? 0), 0);
     return this.spend(length) ? this.spelledOut(texts.join("\n")) : UNKNOWN;
   }
 
+  /** What `<(...)` gives to read, by the name its place is held with. */
+  private streamOf(name: string): Said | null {
+    return /^\uE004\d+$/.test(name) ? (this.streams[Number(name.slice(1))] ?? UNKNOWN) : null;
+  }
+
   /** The same of one; null when the line writes it but does not say what, undefined for others. */
   private contentOf(name: string, state: ShellState): string | null | undefined {
-    if (name === "-" || /^\/dev\/(?:stdin|fd\/0)$/.test(name)) return state.input.text ?? null;
-    if (/^\uE004\d+$/.test(name)) return this.streams[Number(name.slice(1))]?.text ?? null;
+    const handle = /^(?:-|\/dev\/stdin|\/(?:dev|proc\/self)\/fd\/(\d+))$/.exec(name);
+    // What the others were opened for is not kept apart.
+    if (handle) return /[1-9]/.test(handle[1] ?? "") ? null : (state.input.text ?? null);
+    const stream = this.streamOf(name);
+    if (stream) return stream.text ?? null;
     if (state.files.size === 0) return undefined;
     const found = this.pathsOf(name, state).map((path) => state.files.get(path));
     return found.length === 0
@@ -1091,6 +1177,8 @@ class LineReader {
     values: readonly string[],
     isUndecided = false,
   ): ShellState {
+    // Every bash started from here on runs that file first.
+    if (name === "BASH_ENV" && values.some((value) => value !== "")) this.runsUnknown(state);
     const kept =
       values.length > MAX_VALUES || !this.spend(state.variables.size + 1) ? [ANY] : values;
     let { undecided } = state;
@@ -1141,6 +1229,8 @@ class LineReader {
       // A script the line has written before.
       const script = /[\\/]/.test(name) ? this.contentOf(name, state) : undefined;
       if (script !== undefined) return this.runsText(script, state);
+      // `$(which grep)`, `"$x"`: the program itself is not known.
+      if (hasMark(verb)) this.runsUnknown(state);
       return (
         this.builtin(verb, rest, state) ??
         this.runsAnother(verb, args, state) ??
@@ -1174,8 +1264,27 @@ class LineReader {
     this.printed = UNKNOWN;
   }
 
+  /** A program may run what the line has written into a file, by itself or by the file's name. */
+  private mayRunWritten(state: ShellState, isIt: (path: string) => boolean): void {
+    if (this.guessing > 0) return;
+    const { printed } = this;
+    for (const [path, text] of state.files) {
+      if (text === null || !isIt(path)) continue;
+      const key = JSON.stringify([text, state.folders]);
+      if (!this.spend(key.length) || this.guessedAt.has(key)) continue;
+      this.guessedAt.add(key);
+      this.guess(() => this.script(text, state));
+    }
+    this.printed = printed;
+  }
+
   private builtin(verb: string, args: readonly string[], state: ShellState): Outcome | null {
     if (verb === "cd" || verb === "chdir") return this.changeFolder(args, state);
+    if ((verb === "pushd" || verb === "popd") && args.some((arg) => /^[-+]\d+$/.test(arg))) {
+      // To one of the folders put aside.
+      const folders = state.stack.reduce(allFolders, state.folders);
+      return same({ ...state, folders, before: state.folders });
+    }
     if (verb === "pushd") {
       const pushed = { ...state, stack: [...state.stack, state.folders] };
       return this.changeFolder(args.length > 0 ? args : ["-"], pushed);
@@ -1201,7 +1310,16 @@ class LineReader {
       if (!/^-|^\d*$/.test(line)) this.guess(() => this.script(line, state));
       return same(state);
     }
+    if (verb === "alias") {
+      // A script uses it only once it is told to (below), and some shells always do.
+      for (const arg of args) {
+        const line = /^[^=]+=(.*)$/s.exec(arg)?.[1];
+        if (line) this.guess(() => this.script(line, state));
+      }
+      return same(state);
+    }
     if (verb === "shopt") {
+      if (args.includes("expand_aliases")) this.missed();
       const loose = args.some((arg) => /^(?:globstar|dotglob|nocaseglob|extglob)$/.test(arg));
       const isOn = args.some((arg) => /^-\w*s/.test(arg));
       return same(loose && isOn ? { ...state, looseGlobs: true } : state);
@@ -1236,6 +1354,8 @@ class LineReader {
         (arg, i) => /^-[a-z]*e/.test(arg) || (arg === "errexit" && args[i - 1] === "-o"),
       );
       const off = args.some((arg) => /^\+[a-z]*e/.test(arg));
+      // `set -P`: from here on `cd` goes where a link leads.
+      if (args.some((arg) => /^-[a-z]*P/.test(arg) || arg === "physical")) this.missed();
       const dashes = args.indexOf("--");
       const after = dashes === -1 ? state : this.given(state, args.slice(dashes + 1));
       return same(on || off ? { ...after, stopsOnFailure: on } : after);
@@ -1250,7 +1370,9 @@ class LineReader {
     return null;
   }
 
-  private changeFolder(args: readonly string[], state: ShellState): Outcome {
+  /** `cd`; `opened` for a program that goes there itself, to where a link leads. */
+  private changeFolder(args: readonly string[], state: ShellState, opened = false): Outcome {
+    const real = opened || args.some((arg) => /^-[Le@]*P[Pe@]*$/.test(arg));
     const named = args.filter(
       (arg) => !/^-[PLe@]+$|^--$/.test(arg) && !(this.windows && /^\/d$/i.test(arg)),
     );
@@ -1266,7 +1388,9 @@ class LineReader {
     let missing = 0;
     for (const text of named.length > 0 ? named : ["~"]) {
       for (const folder of state.folders) {
-        const { path, rest } = this.located(text, folder);
+        const target = this.located(text, folder, real);
+        const { rest } = target;
+        const path = real ? physical(target.path) : target.path;
         const loose = rest.length > 0;
         next.push({ path, loose });
         const found = loose ? null : state.made.has(path) ? true : this.isFolder(folder.path, text);
@@ -1313,7 +1437,11 @@ class LineReader {
 
   /** Programs that run a command given to them: `sudo`, `bash -c`, `xargs`. */
   private runsAnother(verb: string, args: readonly string[], state: ShellState): Outcome | null {
-    if (verb === "coproc") return this.invoke(args.slice(1), state);
+    if (verb === "coproc") {
+      // It may be given a name first, and what it prints is read by any command after it.
+      this.missed();
+      return this.invoke(args.slice(1), state);
+    }
     const tokens = args.map((value) => ({ value, wasQuoted: false }));
     if (SHELL_INTERPRETER_CMDS.has(verb)) {
       const line = extractShellInterpreterScript(verb, tokens);
@@ -1364,7 +1492,7 @@ class LineReader {
       const isShort = letter !== null && arg.startsWith(letter);
       if (!long && !isShort) continue;
       const written = long ? long[1] : arg.slice(2);
-      const { yes } = this.changeFolder([written || (own[index + 1] ?? "")], state);
+      const { yes } = this.changeFolder([written || (own[index + 1] ?? "")], state, true);
       return yes ?? state;
     }
     return state;
@@ -1438,6 +1566,8 @@ class LineReader {
       this.prints(only?.prints ?? [ANY]);
       const subcommand = readings[0]?.subcommand ?? "";
       if (GIT_LOOKING.has(subcommand)) return same(state);
+      const isTold = rest.some((arg) => /hookspath/i.test(arg));
+      this.mayRunWritten(state, (path) => isTold || HOOKS.test(path));
       const removed = state.removed || rest.some((arg) => GIT_REMOVING.has(arg));
       return same({ ...this.wrote(state), removed, gitWrote: true });
     }
@@ -1467,6 +1597,9 @@ class LineReader {
       this.guess(() => this.script(text, state));
     }
     const looks = LOOKING.has(verb) || (reading !== null && !REMOVING.has(verb));
+    if (!looks && !HANDLING.has(verb)) {
+      this.mayRunWritten(state, (path) => !NO_SHELL_TEXT.test(path));
+    }
     let { files, made } = state;
     if (verb === "tee") {
       const names = rest.filter((arg) => !arg.startsWith("-"));

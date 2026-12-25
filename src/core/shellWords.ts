@@ -52,6 +52,8 @@ export interface ShellScan {
   words: ShellWord[];
   /** True when something in the line was not understood. */
   unmodelled: boolean;
+  /** `< <(...)`: a command is fed with what another prints. */
+  fed?: boolean;
 }
 
 /** Where a redirection's text comes from when it is a here document. */
@@ -239,6 +241,10 @@ class Scanner {
     const document: HereDocument = { body: "", scripts: [] };
     this.tokens.push({ kind: "redirect", op: bare, ...(heredoc ? { document } : {}) });
     while (this.peek() === " " || this.peek() === "\t") this.pos += 1;
+    if (/[<>]/.test(this.peek()) && this.peek(1) === "(") {
+      this.out.fed = true;
+      return true;
+    }
     if (this.pos >= this.src.length || "\n;&|()<>".includes(this.peek())) {
       this.out.unmodelled = true;
       return true;
@@ -282,9 +288,10 @@ class Scanner {
 
   /**
    * The text between an opening bracket at the current position and its partner, with the
-   * position moved past the partner. Quotes and nested brackets are skipped over.
+   * position moved past the partner. Quotes and nested brackets are skipped over; `'` is no
+   * quote where `apostrophes` says so.
    */
-  private balanced(open: string, close: string): string {
+  private balanced(open: string, close: string, apostrophes = false): string {
     const start = this.pos + 1;
     let depth = 0;
     let i = this.pos;
@@ -342,7 +349,7 @@ class Scanner {
           continue;
         }
       }
-      if (char === "'" && open !== "{") {
+      if (char === "'" && !apostrophes) {
         const end = this.src.indexOf("'", i + 1);
         if (end === -1) break;
         i = end + 1;
@@ -495,7 +502,13 @@ class Scanner {
           this.pos += 2;
           continue;
         }
-        if (!ends(next)) word.dynamic = true;
+        if (!ends(next)) {
+          // `~name`, `~2`: someone else's home folder, or one from the stack of `pushd`.
+          const name = /^~[^/\s;&|()<>"'`$\\]*/.exec(this.src.slice(this.pos, this.pos + 256))?.[0];
+          word.acted(name ?? char, { kind: "unknown" });
+          this.pos += name?.length ?? 1;
+          continue;
+        }
         word.plain(char);
         this.pos += 1;
       } else if (this.windows && (char === "%" || char === "!")) {
@@ -605,7 +618,11 @@ class Scanner {
     }
     if (next === "{") {
       this.pos += 1;
-      const inner = this.balanced("{", "}");
+      // Between double quotes `'` is one of its own, except in a pattern (`"${x%'}'*}"`).
+      const isPattern = /^\{!?[\w@*]+(?:\[[^\]]*\])?[#%/]/.test(
+        this.src.slice(this.pos, this.pos + 256),
+      );
+      const inner = this.balanced("{", "}", quoted && !isPattern);
       this.expansionsIn(inner);
       return {
         text: `\${${inner}}`,
@@ -869,19 +886,27 @@ export function scanShell(line: string, windows = process.platform === "win32"):
     // Whatever made reading it fail, the line is not understood.
     out.unmodelled = true;
   }
+  // Which command reads what of the other is for `parseShell` to say.
+  out.unmodelled ||= out.fed === true;
   return out;
 }
 
 /**
- * The words and operators of a line in the order they stand, for `parseShell`. What a word's
- * substitutions run is given with the word (`scripts`), not read into the list.
+ * The words and operators of a line in the order they stand, for `parseShell`; `understood` is
+ * false when some of it was not. What a word's substitutions run is given with the word
+ * (`scripts`), not read into the list.
  */
-export function shellTokens(line: string, windows = process.platform === "win32"): LineToken[] {
-  const scanner = new Scanner(line, { commands: [], words: [], unmodelled: false }, 0, windows);
+export function shellTokens(
+  line: string,
+  windows = process.platform === "win32",
+): { tokens: LineToken[]; understood: boolean } {
+  const out: ShellScan = { commands: [], words: [], unmodelled: false };
+  const scanner = new Scanner(line, out, 0, windows);
   try {
     scanner.tokenize();
   } catch {
     // What was read up to there still counts: a caller looks for what a line may reach.
+    out.unmodelled = true;
   }
-  return scanner.tokens;
+  return { tokens: scanner.tokens, understood: !out.unmodelled };
 }

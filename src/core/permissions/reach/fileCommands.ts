@@ -290,6 +290,8 @@ function walked(
   };
 }
 
+const maybe = (operand: Operand): Operand => ({ ...operand, unsure: true });
+
 function fd(args: readonly string[]): FileReading {
   const read = new ReadArgs(args, FD_FLAGS);
   if (read.has("version", "help")) return { operands: [] };
@@ -303,10 +305,7 @@ function fd(args: readonly string[]): FileReading {
   );
   // It says only the names that fit its pattern, and those may all be elsewhere.
   if ((read.operands[0] ?? ".") === ".") return reading;
-  return {
-    ...reading,
-    operands: reading.operands.map((operand) => ({ ...operand, unsure: true })),
-  };
+  return { ...reading, operands: reading.operands.map(maybe) };
 }
 
 function tar(args: readonly string[]): FileReading {
@@ -408,11 +407,13 @@ const WALKS: ReadonlyMap<string, Walk> = new Map<string, Walk>([
       const read = new ReadArgs(args, TREE_FLAGS);
       if (read.has("version", "help")) return { operands: [] };
       const folders = read.operands;
-      return walked(
+      const reading = walked(
         folders.length > 0 ? folders : [HERE],
         numberOf(read.values("L")),
         toldToFollow("tree", read),
       );
+      // What it is told to leave out may be all that is private.
+      return read.has("I") ? { ...reading, operands: reading.operands.map(maybe) } : reading;
     },
   ],
   [
@@ -472,8 +473,8 @@ function said(verb: "echo" | "printf", args: readonly string[]): FileReading {
     .map((text) => ({ text, lists: false }));
   const text = verb === "printf" ? formatted(words) : words.join(" ");
   // `\x74` is a letter it does not show here.
-  if (text === null || (escapes && /\\(?!n)/.test(text))) return { operands, prints: [ANY] };
-  const lines = text.replaceAll("\\n", "\n");
+  if (text === null || (escapes && /\\(?![nt])/.test(text))) return { operands, prints: [ANY] };
+  const lines = escapes ? text.replaceAll("\\n", "\n").replaceAll("\\t", "\t") : text;
   return {
     operands,
     ...(hasMark(lines) ? {} : { text: lines }),
@@ -507,9 +508,15 @@ export function fileReading(
     const files = read.operands.slice(scriptFlags && !read.has(...scriptFlags) ? 1 : 0);
     const whole = /^(?:diff|colordiff)$/.test(verb) && read.has("r", "recursive");
     const how = { whole, ...links(whole && !read.has("no-dereference")) };
+    // Of a folder that is on one side only it says the name, not what is in it.
+    const isEach = read.has("N", "new-file", "unidirectional-new-file");
     const passes = files.length === 0 && input.piped && FILTERS.has(verb);
     return {
-      operands: files.filter((text) => text !== "-").map((text) => ({ text, ...how })),
+      operands: files
+        .filter((text) => text !== "-")
+        .flatMap((text) =>
+          whole && !isEach ? [{ text }, { text, ...how, unsure: true }] : [{ text, ...how }],
+        ),
       ...(passes ? { prints: input.names } : {}),
       ...(passes && (input.some || CUTS.has(verb)) ? { some: true } : {}),
     };

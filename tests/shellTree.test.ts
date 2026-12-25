@@ -21,6 +21,8 @@ function short(tree: ShellTree): string {
       return `(${tree.items.map((item) => short(item.tree) + (item.background ? " &" : "")).join("; ")})`;
     case "subshell":
       return `[${short(tree.body)}]`;
+    case "redirected":
+      return `<${tree.redirects.map(({ op, target }) => op + target.text).join(" ")}> ${short(tree.body)}`;
     case "if": {
       const otherwise = tree.otherwise ? ` else ${short(tree.otherwise)}` : "";
       return `if ${short(tree.condition)} then ${short(tree.body)}${otherwise}`;
@@ -32,7 +34,7 @@ function short(tree: ShellTree): string {
   }
 }
 
-const read = (line: string): string => short(parseShell(line, false));
+const read = (line: string): string => short(parseShell(line, false).tree);
 
 describe("how the commands of a line hang together", () => {
   it.each([
@@ -55,6 +57,7 @@ describe("how the commands of a line hang together", () => {
     ["time -p ! a", "not a"],
     ["! time a", "not a"],
     ["until a; do b; done", "loop not a do b"],
+    ["while read f; do cat $f; done < a > b; c", "(<<a >b> loop read f do cat $f; c)"],
     ["f() { a; b; }; f", "(f() (a; b); f)"],
     ["function f { a; }\nf", "(f() a; f)"],
     // The shell's own words are only that where a command would stand, and unquoted.
@@ -71,7 +74,7 @@ describe("how the commands of a line hang together", () => {
   });
 
   it("keeps what a here document holds with the command it is given to", () => {
-    const tree = parseShell("cat <<EOF | sort\n$(ls app)\nEOF\npwd", false);
+    const { tree } = parseShell("cat <<EOF | sort\n$(ls app)\nEOF\npwd", false);
     expect(short(tree)).toBe("(cat | sort; pwd)");
     const pipeline = tree.kind === "list" ? tree.items[0]?.tree : undefined;
     const cat = pipeline?.kind === "pipeline" ? pipeline.stages[0] : undefined;
@@ -164,5 +167,43 @@ describe("a line made to be costly", () => {
     const many = Array.from({ length: 900 }, (_, i) => `cat f${i}`).join(" && ");
     expect(commandReach(many, "/tmp", "/root", false).unread).toBe("nothing");
     expect(commandReach("echo $(echo $(cat x))", "/tmp", "/root", false).unread).toBe("nothing");
+  });
+
+  it("takes a list of values and a test for one word and one command", () => {
+    expect(read("a=(x $(ls) y); ls $a")).toBe("(a=; ls $a)");
+    expect(read("[[ a =~ ^(b|c)$ && ( -n d ) ]] && ls")).toBe("{[[ a =~ ^ b c $ -n d ]] && ls}");
+    expect(read("for /d %d in (*) do type %d")).toBe("loop /d do type %d");
+  });
+
+  it("says when it may well be read in another way than the shell's", () => {
+    const understood = (line: string, windows = false): boolean =>
+      parseShell(line, windows).understood;
+    for (const line of [
+      "ls app | (read a; echo $a) && { ls; }",
+      "f() { ls; }; g() ( ls ); f",
+      "case $x in (a) ls;; b|c) pwd;; esac",
+      "a=(x y); declare -a b=(z); [[ $a =~ ^(x|y)$ ]]",
+      "echo $(( (1 + 2) << 3 )); ((i++)); for ((i=0;i<3;i++)); do ls; done",
+      "echo ${x:-'a}b'} \"${x:-it's}\" \"${x%'}'*}\"",
+      "cat <<X\n(it's\nX\nls",
+      "while read f; do echo $f; done < <(ls)",
+    ]) {
+      expect(understood(line), line).toBe(true);
+    }
+    for (const line of [
+      "echo 'a",
+      'echo "a',
+      "echo $(ls",
+      "echo ${x:-'a}b",
+      "cat !(app)/x",
+      "coproc C { ls; }",
+      "ls )",
+      "ls; done",
+      "[[ a",
+    ]) {
+      expect(understood(line), line).toBe(false);
+    }
+    // To cmd.exe brackets are nothing special behind a word.
+    expect(understood("if exist a (del a) else (echo b)", true)).toBe(true);
   });
 });
