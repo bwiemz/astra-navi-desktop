@@ -17,6 +17,8 @@ import { icon } from "./icons.ts";
 const PERMISSION_CLICK_GUARD_MS = 450;
 /** While something lies over a question: how often it is looked whether that is gone. */
 const LOOK_AGAIN_MS = 250;
+/** How close together it is looked for what lies over her words: less than a line, and three letters. */
+const LOOK_EVERY_PX = { across: 24, down: 12 };
 
 const RISK_LABELS: Record<PermissionRiskLevel, string> = {
   "read-only": "Only looks",
@@ -239,13 +241,21 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
   let focusBefore: HTMLElement | null = null;
   let lookAgainTimer: number | undefined;
 
-  /** Another panel of her window lies over the part that scrolls. */
+  /** Something else of her window lies over a part of what he has to read. */
   function isCovered(): boolean {
     const { left, top, width, height } = permissionBody.getBoundingClientRect();
-    return [Math.min(12, height / 2), height / 2, height - Math.min(12, height / 2)].some((down) => {
-      const there = document.elementFromPoint?.(left + width / 2, top + down);
-      return there != null && !permissionCard.contains(there) && !there.contains(permissionCard);
-    });
+    const across = Math.max(1, Math.ceil(width / LOOK_EVERY_PX.across));
+    const down = Math.max(1, Math.ceil(height / LOOK_EVERY_PX.down));
+    for (let row = 0; row < down; row += 1) {
+      for (let column = 0; column < across; column += 1) {
+        const there = document.elementFromPoint?.(
+          left + ((column + 0.5) * width) / across,
+          top + ((row + 0.5) * height) / down,
+        );
+        if (there && !permissionCard.contains(there) && !there.contains(permissionCard)) return true;
+      }
+    }
+    return false;
   }
 
   function appearedAgain(): void {
@@ -270,14 +280,15 @@ export function createPermissionController(deps: PermissionControllerDeps): Perm
     if (permissionReadAt !== null || shownPermissionId === null) return;
     // Laid out is not shown: her window may be hidden, or the card in a panel that is.
     if (document.visibilityState === "hidden" || permissionCard.checkVisibility?.() === false) return;
-    if (isCovered()) {
-      window.clearTimeout(lookAgainTimer);
-      lookAgainTimer = window.setTimeout(lookForTheEnd, LOOK_AGAIN_MS);
-      return;
-    }
     const end = permissionExact?.hidden === true ? permissionTitle : permissionDetail;
     const seenDownTo = permissionBody.getBoundingClientRect().bottom;
-    if (end.getBoundingClientRect().bottom <= seenDownTo + 1) setRead(performance.now());
+    if (end.getBoundingClientRect().bottom > seenDownTo + 1) return;
+    if (!isCovered()) {
+      setRead(performance.now());
+      return;
+    }
+    window.clearTimeout(lookAgainTimer);
+    lookAgainTimer = window.setTimeout(lookForTheEnd, LOOK_AGAIN_MS);
   }
 
   permissionBody.addEventListener("scroll", lookForTheEnd, { passive: true });

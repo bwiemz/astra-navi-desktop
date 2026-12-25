@@ -206,6 +206,7 @@ const statusStop = element<HTMLButtonElement>("status-stop");
 const windowBoxElement = element<HTMLElement>("window-box");
 const coachOverlay = element<HTMLElement>("coach-overlay");
 const mcpQuestion = element<HTMLElement>("mcp-elicitation-modal");
+const remoteBadge = element<HTMLElement>("remote-inference-badge");
 
 const IDLE_FACE_RESET_MS = 25_000;
 
@@ -446,6 +447,11 @@ function updateLayout(): void {
   document.body.style.setProperty(
     "--marks-room",
     marksUp ? `${marksRegion.offsetHeight + 8}px` : "0px",
+  );
+  // A question that comes down over her keeps clear of where her words go.
+  document.body.style.setProperty(
+    "--badge-room",
+    remoteBadge.hidden ? "0px" : `${remoteBadge.offsetHeight + 6}px`,
   );
   reportUiOpen();
   // Before asking for a new size: the request names the corner her body is drawn at.
@@ -1628,21 +1634,18 @@ async function applyState(state: AppState): Promise<void> {
     initMagneticChat(state.magneticChatState);
   }
   syncWebcamPresence();
-  const remoteBadge = document.getElementById("remote-inference-badge");
-  if (remoteBadge) {
-    const inf = state.inferenceBackend;
-    if (inf && inf.leavesMachine) {
-      remoteBadge.hidden = false;
-      remoteBadge.dataset["scope"] = inf.scope;
-      remoteBadge.textContent =
-        inf.scope === "private-lan"
-          ? `Off-PC LAN: ${inf.host ?? "LAN"}`
-          : `External API: ${inf.host ?? "remote"}`;
-      remoteBadge.title = `Inference is leaving this machine: ${inf.label}`;
-    } else {
-      remoteBadge.hidden = true;
-      remoteBadge.textContent = "";
-    }
+  const inf = state.inferenceBackend;
+  if (inf && inf.leavesMachine) {
+    remoteBadge.hidden = false;
+    remoteBadge.dataset["scope"] = inf.scope;
+    remoteBadge.textContent =
+      inf.scope === "private-lan"
+        ? `Off-PC LAN: ${inf.host ?? "LAN"}`
+        : `External API: ${inf.host ?? "remote"}`;
+    remoteBadge.title = `Inference is leaving this machine: ${inf.label}`;
+  } else {
+    remoteBadge.hidden = true;
+    remoteBadge.textContent = "";
   }
   updateStatusPill();
   // The invitation to import a model is only for when there is none, not for one still loading.
@@ -1920,6 +1923,7 @@ async function start(): Promise<void> {
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
+  new ResizeObserver(updateLayout).observe(remoteBadge);
   const shownOrGone = new MutationObserver(() => {
     // What a connected app asked may have lain over her own question.
     updateLayout();

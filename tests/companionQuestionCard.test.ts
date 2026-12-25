@@ -235,6 +235,72 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     );
   });
 
+  it("does not open for a yes while anything small lies over a part of the words", async () => {
+    const companion = await open();
+    lowerEdge(companion, "permission-body", 400);
+    lowerEdge(companion, "permission-detail", 380);
+    // A badge as wide as a few letters and one line high, away from the middle.
+    const badge = companion.byId("remote-inference-badge");
+    const card = companion.byId("permission-body");
+    let at: { left: number; top: number } | null = { left: 215, top: 130 };
+    companion.window.document.elementFromPoint = (x: number, y: number) =>
+      at && x >= at.left && x < at.left + 40 && y >= at.top && y < at.top + 16 ? badge : card;
+    await ask(companion, question("q1"));
+    expect(companion.byId("permission").dataset["read"]).toBe("no");
+    now += 5_000;
+    press(companion, "permission-allow");
+    expect(answers(companion)).toEqual([]);
+    at = null;
+    await companion.until(
+      () => companion.byId("permission").dataset["read"] === "yes",
+      "the question to be looked at again",
+    );
+  });
+
+  it("has nothing over its answers when it comes down over her", async () => {
+    const companion = await open();
+    const { body, documentElement } = companion.window.document;
+    companion.push("ui:focus-input");
+    companion.byId("mission-hud-pill").hidden = false;
+    await ask(companion, question("q1"));
+    const roomy = ["mission-hud-pill", "controls-island"];
+    companion.byId("remote-inference-badge").hidden = false;
+    const zIndex = (id: string): number => {
+      expect(companion.isShown(id), id).toBe(true); // which also makes its styles fresh
+      return Number(companion.window.getComputedStyle(companion.byId(id)).zIndex);
+    };
+    const short: [string, () => void, () => void][] = [
+      ["a short window", () => (body.dataset["windowShort"] = "true"), () => delete body.dataset["windowShort"]],
+      ["large text", () => (documentElement.dataset["text"] = "150"), () => delete documentElement.dataset["text"]],
+    ]; // prettier-ignore
+    for (const [name, on, off] of short) {
+      for (const id of roomy) expect(companion.isShown(id), `${id} without ${name}`).toBe(true);
+      on();
+      for (const id of [...roomy, "ask"]) expect(companion.isShown(id), `${id} with ${name}`).toBe(false);
+      // What is left there lies under the card, and beside it.
+      expect(zIndex("balloon"), name).toBeGreaterThan(zIndex("remote-inference-badge"));
+      off();
+    }
+    // Answered, everything is back.
+    body.dataset["windowShort"] = "true";
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+    await companion.settle();
+    for (const id of [...roomy, "ask"]) expect(companion.isShown(id), id).toBe(true);
+  });
+
+  it("keeps clear of the badge that says where her words go", async () => {
+    const companion = await open();
+    const badge = companion.byId("remote-inference-badge");
+    const room = (): string =>
+      companion.window.document.body.style.getPropertyValue("--badge-room");
+    await ask(companion, question("q1"));
+    expect(room()).toBe("0px");
+    badge.hidden = false;
+    Object.defineProperty(badge, "offsetHeight", { value: 62, configurable: true });
+    await ask(companion, question("q2"));
+    expect(room()).toBe("68px");
+  });
+
   it("speaks of passwords only for a private place, and says the rules' own reason loudly", async () => {
     const companion = await open();
     const PRIVATE = "It touches a place where passwords or keys are kept.";
