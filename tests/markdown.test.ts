@@ -21,7 +21,7 @@ describe("renderMarkdown", () => {
 
   it("renders bold, code and paragraphs", () => {
     expect(renderMarkdown("**Done.** Run `ls -la`\nnext line\n\nSecond")).toBe(
-      '<p><strong>Done.</strong> Run <code>ls <span class="word">-la</span></code><br>next line</p><p>Second</p>',
+      '<p><strong>Done.</strong> Run <code>ls <span class="closed">-l</span>a</code><br>next line</p><p>Second</p>',
     );
   });
 
@@ -351,8 +351,13 @@ describe("renderMarkdown", () => {
   it("keeps an option whole in a sentence too, and lets a word too long for a line go on", () => {
     const inside = (code: string): string =>
       /<code>(.*)<\/code>/.exec(renderMarkdown(`run \`${code}\` now`))?.[1] ?? "";
-    const kept = (code: string): (string | undefined)[] =>
-      [...inside(code).matchAll(/<span class="word">(.*?)<\/span>/g)].map((found) => found[1]);
+    /** The pieces of a word that a line may still end between, with `long` where text is large. */
+    const pieces = (code: string, largeText = false): string[] =>
+      inside(code)
+        .replace(/<span class="closed( long)?">([^<]*)<\/span>/g, (_match, long, dash: string) =>
+          long && largeText ? dash : dash.replace(/[-?]/g, "\u2011"),
+        )
+        .split(/(?<=[-?])(?=[^\s?-])/);
     const letters = (code: string): string =>
       inside(code)
         .replace(/<[^>]*>/g, "")
@@ -361,22 +366,35 @@ describe("renderMarkdown", () => {
         .replaceAll("&lt;", "<")
         .replaceAll("&amp;", "&");
 
-    expect(kept("tar --exclude='*.raw' -x a-b plain")).toEqual([
-      "--exclude=&#39;*.raw&#39;",
-      "-x",
-      "a-b",
-    ]);
+    for (const code of ["tar --exclude='*.raw' -x a-b plain", "what?-now x?'y'", "--b-c-d-e-f-g-h-i-j-k"]) {
+      expect(pieces(code, true)).toHaveLength(1);
+    }
     // Marks that are written with several letters in the page still count as one.
-    expect(kept(`--x=${"'".repeat(20)}`)).toHaveLength(1);
+    expect(pieces(`--x=${"'".repeat(15)}-y`, true)).toHaveLength(1);
+    // Up to 30 letters stay whole while the text is not large; then their dashes let a line end.
+    for (const code of ["NODE_OPTIONS=--max-old-space-s", "--dangerously-skip-permissions"]) {
+      expect(pieces(code)).toHaveLength(1);
+      expect(pieces(code, true)).toHaveLength(code.startsWith("--") ? 3 : 4);
+      // Never after the dashes that an option begins with: `--` alone says nothing.
+      for (const piece of pieces(code, true)) expect(piece).not.toMatch(/(?:^|[=-])-$/);
+      expect(pieces(`${code}s`).length).toBeGreaterThan(1);
+    }
+    // A longer word goes on at its dashes, but not inside the name of the option it begins with.
     const long = `--exclude-from=/srv/${"x-".repeat(30)}end`;
-    expect(kept(long)).toEqual(["--exclude-from="]);
-    expect(kept(`https://a.example/${"x-".repeat(30)}`)).toEqual([]);
-    expect(kept("-".repeat(40))).toEqual(["-".repeat(30)]);
+    expect(pieces(long)).toHaveLength(31);
+    expect(pieces(long)[0]).toMatch(/from=\/srv\/x-$/);
+    expect(pieces(`https://a.example/${"x-".repeat(30)}y`)).toHaveLength(31);
     for (const code of [long, "tar --exclude='*.raw' -x", 'a "b-c" && d <e-f', "--", "- a", "-"]) {
       expect(letters(code)).toBe(code);
     }
     const css = readFileSync(new URL("../src/renderer/src/style.css", import.meta.url), "utf8");
-    expect(css).toMatch(/\.rich code \.word \{\s+display: inline-block;\s+max-width: 100%;/);
+    expect(css).toMatch(/\.rich code \.closed \{\s+white-space: nowrap;\s+\}/);
+    expect(css).toMatch(
+      /:root:is\(\[data-text="130"\], \[data-text="150"\]\) \.rich code \.long \{\s+white-space: inherit;\s+\}/,
+    );
+    // A word wider than its line would become a box of several lines, with half of its ground.
+    expect(inside(`${long} -x`)).not.toContain('class="word"');
+    expect(css).not.toMatch(/\.rich code \.word|\.rich \.word/);
   });
 
   it("gives each line of code an element of its own, with its line end inside", () => {
