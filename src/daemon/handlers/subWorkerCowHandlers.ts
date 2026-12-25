@@ -344,6 +344,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           diffDigest: diff?.diffDigest ?? "",
           worktreePath: wt.worktreePath,
           running: worker === "running",
+          ...(worker === "background" ? { backgroundRunning: true } : {}),
           ...(worker === "unknown" ? { workerUnknown: true } : {}),
           ...(diff
             ? {
@@ -351,6 +352,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
                 actualBranch: diff.actualBranch,
                 worktreeHead: diff.worktreeHead,
                 unshownCommits: diff.unshownCommits,
+                looseCommits: [...diff.looseCommits],
                 cutFiles: [...diff.cutFiles],
                 unreadableFiles: [...diff.unreadableFiles],
                 ignoredPaths: [...diff.ignoredPaths],
@@ -722,6 +724,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
           typeof params["expectedDiffDigest"] === "string" ? params["expectedDiffDigest"] : "",
         ownerConfirmed: params["ownerConfirmed"] === true,
         ...(params["mergeInspectedCommit"] === true ? { mergeInspectedCommit: true } : {}),
+        ...(params["mergeNotShownInFull"] === true ? { mergeNotShownInFull: true } : {}),
         ...(typeof params["commitMessage"] === "string"
           ? { commitMessage: params["commitMessage"] }
           : {}),
@@ -807,13 +810,6 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
       message: "Worktree changed after diff inspection; refresh and review before merging.",
     };
     if (liveDiff.diffDigest.toLowerCase() !== expectedDiffDigest) return diffChanged;
-    if (liveDiff.cutFiles.length > 0) {
-      return {
-        ok: false,
-        code: "DIFF_TRUNCATED",
-        message: `Nothing was merged: some of the changes can't be shown here in full. Look at them in ${liveDiff.worktreePath}.`,
-      };
-    }
     let approvalToken;
     try {
       approvalToken = await missions.issueMergeApproval(missionId, {
@@ -835,6 +831,7 @@ export function createSubWorkerCowHandlers(deps: SubWorkerCowHandlerDeps): SubWo
       approvalToken,
       channel: "pc_local_console",
       ...(request.mergeInspectedCommit === true ? { mergeInspectedCommit: true } : {}),
+      ...(request.mergeNotShownInFull === true ? { mergeNotShownInFull: true } : {}),
       ...(request.commitMessage ? { commitMessage: request.commitMessage } : {}),
     });
     return {

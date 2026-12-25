@@ -132,13 +132,15 @@ export interface IsolatedWorkerWorktreeView {
   readonly changedFiles: readonly string[];
   readonly stat: string;
   readonly unifiedDiff: string;
-  /** True whenever the diff leaves anything out; such a copy cannot be merged from the panel. */
+  /** True whenever the diff leaves anything out; `cutFiles` and `unreadableFiles` say what. */
   readonly truncated: boolean;
   readonly diffDigest: string;
   // A daemon older than the app does not send the fields below.
   readonly worktreePath?: string;
   /** The worker's command still runs, so its copy may still change. */
   readonly running?: boolean;
+  /** The worker's command has ended, but something it started still works in the copy. */
+  readonly backgroundRunning?: boolean;
   /** True when it can't be told whether a worker that a crash cut loose has ended. */
   readonly workerUnknown?: boolean;
   /** False when the worker left its own branch; merging then needs `mergeInspectedCommit`. */
@@ -149,7 +151,9 @@ export interface IsolatedWorkerWorktreeView {
   readonly worktreeHead?: string;
   /** Commits the worker's own branch holds that are not shown, once the worker left it. */
   readonly unshownCommits?: number;
-  /** Text files not shown in full. */
+  /** Commits that no branch holds and that are not shown: they go when the copy goes. */
+  readonly looseCommits?: readonly string[];
+  /** Text files not shown in full; merging then needs `mergeNotShownInFull`. */
   readonly cutFiles?: readonly string[];
   /** Files a merge could not carry. */
   readonly unreadableFiles?: readonly string[];
@@ -167,6 +171,8 @@ export interface SubWorkerCowMergeWorktreeRequest {
   readonly ownerConfirmed: boolean;
   /** Merge exactly what was shown although the worker left its own branch. */
   readonly mergeInspectedCommit?: boolean;
+  /** Merge although the diff does not show everything: the owner was told which files. */
+  readonly mergeNotShownInFull?: boolean;
   readonly commitMessage?: string;
 }
 

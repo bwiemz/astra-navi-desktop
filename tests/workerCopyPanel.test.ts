@@ -93,7 +93,9 @@ afterEach(async () => {
 interface Shown {
   row: HTMLElement;
   text(): string;
-  button(kind: "Merge" | "Cleanup" | "CleanupConfirm" | "CleanupKeep"): HTMLButtonElement | null;
+  button(
+    kind: "Merge" | "MergeConfirm" | "MergeKeep" | "Cleanup" | "CleanupConfirm" | "CleanupKeep",
+  ): HTMLButtonElement | null;
   merges: SubWorkerCowMergeWorktreeRequest[];
   discarded: string[];
 }
@@ -127,6 +129,8 @@ function show(
   if (!row) throw new Error("Expected a card for the copy");
   const attribute = {
     Merge: "data-isolated-merge",
+    MergeConfirm: "data-isolated-merge-confirm",
+    MergeKeep: "data-isolated-merge-keep",
     Cleanup: "data-isolated-cleanup",
     CleanupConfirm: "data-isolated-cleanup-confirm",
     CleanupKeep: "data-isolated-cleanup-keep",
@@ -202,7 +206,55 @@ describe("the card of a worker's copy", () => {
     expect(broken.button("CleanupConfirm")?.disabled).toBe(false);
   });
 
-  it("holds back the merge while the worker runs or the diff is not whole, and says why", () => {
+  it("asks once before it merges what the diff does not show in full", () => {
+    const cut = show({ truncated: true, cutFiles: ["package-lock.json"], onOwnBranch: false });
+    expect(cut.button("Merge")).toMatchObject({
+      disabled: false,
+      textContent: "Merge Without Seeing All…",
+    });
+    cut.button("Merge")?.click();
+    expect(cut.merges).toEqual([]);
+    expect(cut.text()).toContain(
+      'Not shown in full: package-lock.json. You can look at them in /copies/iw-1-00000000 first. Merge everything into "main" as it is?',
+    );
+    cut.button("MergeKeep")?.click();
+    expect(cut.merges).toEqual([]);
+    cut.button("Merge")?.click();
+    cut.button("MergeConfirm")?.click();
+    expect(cut.merges).toEqual([
+      {
+        missionId: "iw-1",
+        expectedDiffDigest: DIGEST,
+        ownerConfirmed: true,
+        mergeInspectedCommit: true,
+        mergeNotShownInFull: true,
+      },
+    ]);
+
+    // An older daemon does not say what is cut, and would refuse.
+    expect(show({ truncated: true, cutFiles: undefined }).button("Merge")?.disabled).toBe(true);
+    for (const held of [{ running: true }, { hasChanges: false }, { diffDigest: "" }]) {
+      const card = show({ truncated: true, cutFiles: ["a.js"], ...held });
+      expect(card.button("Merge")?.disabled, JSON.stringify(held)).toBe(true);
+    }
+  });
+
+  it("says what is left running or on no branch, and what that means for a merge and a discard", () => {
+    const background = show({ backgroundRunning: true, ignoredPaths: ["out/"], ignoredCount: 1 });
+    expect(background.text()).toContain("something it started is still running in this copy");
+    expect(background.text()).toContain("Ignored by git, so not merged: out/");
+    expect(background.button("Merge")?.disabled).toBe(false);
+    background.button("Cleanup")?.click();
+    expect(background.text()).toContain("still running and will be stopped");
+
+    const loose = show({ looseCommits: ["0123456789abcdef0123456789abcdef01234567"] });
+    expect(loose.text()).toContain("on no branch, not shown and not merged: 0123456789ab.");
+    loose.button("Cleanup")?.click();
+    expect(loose.text()).toContain("Commits that are on no branch go too: 0123456789ab.");
+    expect(show({ looseCommits: [] }).text()).not.toMatch(/on no branch|still running/);
+  });
+
+  it("holds back the merge while the worker runs or a file can't be carried, and says why", () => {
     const running = show({ running: true });
     expect(running.button("Merge")).toMatchObject({
       disabled: true,
@@ -212,11 +264,14 @@ describe("the card of a worker's copy", () => {
     expect(running.text()).toContain("still running and will be stopped");
 
     const cut = show({ truncated: true, cutFiles: ["big.js"] });
-    expect(cut.button("Merge")?.disabled).toBe(true);
     expect(cut.text()).toContain(
       "Not shown in full: big.js. Look at them in /copies/iw-1-00000000.",
     );
-    const unreadable = show({ truncated: true, unreadableFiles: ["locked.db"] });
+    const unreadable = show({
+      truncated: true,
+      cutFiles: ["big.js"],
+      unreadableFiles: ["locked.db"],
+    });
     expect(unreadable.button("Merge")?.disabled).toBe(true);
     expect(unreadable.text()).toMatch(/A merge can't carry these files.*locked\.db/);
 
@@ -300,7 +355,7 @@ describe("the card of a worker's copy", () => {
     expect(container.textContent).toContain("Approve & Merge (PC-Only)");
   });
 
-  it("carries the owner's word for a moved worker through the main process, and only a true one", async () => {
+  it("carries the owner's word through the main process, and only a true one", async () => {
     const seen: SubWorkerCowMergeWorktreeRequest[] = [];
     const ipc = createSubWorkerCowIpc({
       config: {} as never,
@@ -314,14 +369,13 @@ describe("the card of a worker's copy", () => {
         }) as never,
     });
     const click = { missionId: "iw-1", expectedDiffDigest: DIGEST, ownerConfirmed: true };
-    await ipc.mergeIsolatedWorktree({ ...click, mergeInspectedCommit: true });
-    await ipc.mergeIsolatedWorktree({ ...click, mergeInspectedCommit: "yes" });
-    await ipc.mergeIsolatedWorktree(click);
-    expect(seen.map((request) => request.mergeInspectedCommit)).toEqual([
-      true,
-      undefined,
-      undefined,
-    ]);
+    for (const word of ["mergeInspectedCommit", "mergeNotShownInFull"] as const) {
+      seen.length = 0;
+      await ipc.mergeIsolatedWorktree({ ...click, [word]: true });
+      await ipc.mergeIsolatedWorktree({ ...click, [word]: "yes" });
+      await ipc.mergeIsolatedWorktree(click);
+      expect(seen).toEqual([{ ...click, [word]: true }, click, click]);
+    }
   });
 });
 

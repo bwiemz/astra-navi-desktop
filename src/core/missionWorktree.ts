@@ -68,6 +68,7 @@ const MAX_APPROVAL_TTL_MS = 10 * 60_000;
 const MAX_DIFF_PREVIEW_BYTES = 256 * 1024;
 const MAX_IGNORED_PATHS_LISTED = 50;
 const MAX_STAT_FILES = 200;
+const MAX_LOOSE_COMMITS = 20;
 const GIT_TIMEOUT_MS = 30_000;
 /** Reading every changed file of a copy into git's store takes longer than a question does. */
 const GIT_CAPTURE_TIMEOUT_MS = 120_000;
@@ -92,6 +93,8 @@ const LOOK_ARGS: readonly string[] = [
 /** Holds what a look at a copy needs for a moment (an index, new objects, the diff text). */
 const VIEW_DIR_PREFIX = ".view-";
 const VIEW_DIR_LEFTOVER_MS = 60 * 60_000;
+/** How long a new copy may be without its start record. */
+const BEING_MADE_MS = 60_000;
 const NEUTRAL_REPOSITORY = "neutral";
 /** A file beside a copy's folder, named after it, that goes when the copy goes. */
 const KEPT_INDEX_SUFFIX = ".index";
@@ -109,7 +112,16 @@ const SAFE_GIT_PREFIX_ARGS: readonly string[] = [
   // File names are shown as they are; git would write "caf\303\251.txt" for an accent.
   "-c",
   "core.quotePath=false",
+  // With this on, git marks each file it takes in as one it need not look at again.
+  "-c",
+  "core.ignoreStat=false",
 ];
+
+/** What git notes in a repository while something is under way that rules out a merge. */
+const UNFINISHED = [
+  ["MERGE_HEAD", "merge"],
+  ["CHERRY_PICK_HEAD", "cherry-pick"],
+] as const;
 
 const COMMIT_IDENTITY_ARGS: readonly string[] = [
   "-c",
@@ -118,9 +130,17 @@ const COMMIT_IDENTITY_ARGS: readonly string[] = [
   "user.email=astra-mission@local",
 ];
 
+interface GitExecOptions {
+  cwd: string;
+  timeoutMs?: number;
+  env?: Readonly<Record<string, string>>;
+  /** Written to the command's standard input. */
+  input?: string;
+}
+
 export type GitExecRunner = (
   args: readonly string[],
-  options: { cwd: string; timeoutMs?: number; env?: Readonly<Record<string, string>> },
+  options: GitExecOptions,
 ) => Promise<{ stdout: string; stderr: string }>;
 
 export interface MissionWorktreeInfo {
@@ -157,6 +177,8 @@ export interface WorktreeDiffPreview {
   actualBranch: string | null;
   /** Commits only the worker's own branch still holds, when the copy is no longer on it. */
   unshownCommits: number;
+  /** The last commits of work done without a branch and then left. Only the copy holds them. */
+  looseCommits: string[];
   committedCount: number;
   hasChanges: boolean;
   changedFiles: string[];
@@ -169,7 +191,7 @@ export interface WorktreeDiffPreview {
   unifiedDiff: string;
   /** True whenever `unifiedDiff` leaves anything out: see `cutFiles` and `unreadableFiles`. */
   truncated: boolean;
-  /** Changed text files the diff shows in part or not at all. */
+  /** Changed text files the diff shows in part or not at all; see `mergeNotShownInFull`. */
   cutFiles: string[];
   /** Files a merge could not carry, so it is refused: unreadable, or a git repository inside the copy. */
   unreadableFiles: string[];
@@ -231,6 +253,11 @@ export interface WorktreeMergeRequest {
    * anyway. Without it such a merge is refused.
    */
   mergeInspectedCommit?: boolean;
+  /**
+   * The owner knows that the diff does not show everything (`cutFiles`) and wants it all merged
+   * anyway. Without it such a merge is refused.
+   */
+  mergeNotShownInFull?: boolean;
   /** Remove worktree + temporary branch once all they hold is in the base branch (default true). */
   cleanupAfterMerge?: boolean;
   /** Custom commit message used when committing pending worktree changes. */
@@ -251,6 +278,7 @@ export type WorktreeMergeBlockReason =
   | "diff_changed"
   | "worker_running"
   | "worker_left_branch"
+  | "diff_truncated"
   | "incomplete_copy"
   | "nothing_to_merge"
   | "dirty_base_repo"
@@ -357,10 +385,10 @@ export function validateGitRefName(ref: string): string {
 
 function defaultGitExec(
   args: readonly string[],
-  options: { cwd: string; timeoutMs?: number; env?: Readonly<Record<string, string>> },
+  options: GitExecOptions,
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolvePromise, rejectPromise) => {
-    execFile(
+    const child = execFile(
       "git",
       [...SAFE_GIT_PREFIX_ARGS, ...args],
       {
@@ -381,6 +409,11 @@ function defaultGitExec(
         resolvePromise({ stdout, stderr });
       },
     );
+    if (options.input !== undefined) {
+      // A command that fails early closes its input; its exit says what was wrong.
+      child.stdin?.on("error", () => undefined);
+      child.stdin?.end(options.input);
+    }
   });
 }
 
@@ -393,6 +426,15 @@ function missionIdOfCopy(folderName: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** What a copy was started from. */
+interface StartRecord {
+  baseBranch: string;
+  baseCommit: string;
+  createdAt: string;
+  /** The owner's folder; copies made before this was noted lack it. */
+  repoRoot?: string;
 }
 
 /** Where a copy stands, before its files are read. */
@@ -421,14 +463,19 @@ interface ShownChanges {
 }
 
 /**
- * What the last look at a copy saw. Its index is kept too: with it git only reads the files
- * that changed since, and a copy that did not change needs no new diff.
+ * What the last look at a copy saw. Its index is kept too: with it git finds out by reading only
+ * the files that changed since whether anything did, and a copy that did not change needs no new
+ * diff. One that did is read in full again, all that is not committed in it.
  */
 interface LastLook {
   indexStamp: string;
   from: string;
   tree: string;
   changes: ShownChanges;
+}
+
+function shortCommits(commits: readonly string[]): string {
+  return shortList(commits.map((commit) => commit.slice(0, 12)));
 }
 
 function isAnyTaintActive(flags: {
@@ -711,6 +758,7 @@ export class MissionWorktreeManager {
       await writeFile(
         await this.startRecordPath(info.worktreePath),
         JSON.stringify({
+          repoRoot: info.repoRoot,
           baseBranch: info.baseBranch,
           baseCommit: info.baseCommit,
           createdAt: info.createdAt,
@@ -723,9 +771,7 @@ export class MissionWorktreeManager {
   }
 
   /** The start record, checked as untrusted: the worker's programs can write there too. */
-  private async readStartRecord(
-    worktreePath: string,
-  ): Promise<{ baseBranch: string; baseCommit: string; createdAt: string } | null> {
+  private async readStartRecord(worktreePath: string): Promise<StartRecord | null> {
     try {
       const file = await this.startRecordPath(worktreePath);
       const st = await lstat(file);
@@ -751,7 +797,13 @@ export class MissionWorktreeManager {
       ) {
         return null;
       }
-      return { baseBranch: validateGitRefName(baseBranch), baseCommit, createdAt };
+      const repoRoot = rec["repoRoot"];
+      return {
+        baseBranch: validateGitRefName(baseBranch),
+        baseCommit,
+        createdAt,
+        ...(typeof repoRoot === "string" ? { repoRoot } : {}),
+      };
     } catch {
       return null;
     }
@@ -820,38 +872,14 @@ export class MissionWorktreeManager {
       }
       const worktreePath = await realpath(candidateRaw).catch(() => resolve(candidateRaw));
       if (trackedPaths.has(worktreePath)) continue;
-      if (!existsSync(join(worktreePath, ".git"))) continue;
+      const gitFile = await lstat(join(worktreePath, ".git")).catch(() => null);
+      if (!gitFile) continue;
 
-      let commonDirRaw: string;
-      try {
-        commonDirRaw = (
-          await this.gitExec(["rev-parse", "--git-common-dir"], { cwd: worktreePath })
-        ).stdout.trim();
-      } catch {
-        continue;
-      }
-      if (!commonDirRaw) continue;
-      const commonDirAbs = resolve(worktreePath, commonDirRaw);
-      let repoRootCandidate =
-        basename(commonDirAbs) === ".git" ? dirname(commonDirAbs) : "";
-      if (!repoRootCandidate) {
-        const wtList = await this.gitExec(["worktree", "list", "--porcelain"], {
-          cwd: worktreePath,
-        })
-          .then((r) => r.stdout)
-          .catch(() => "");
-        const firstLine = wtList.split(/\r?\n/).find((line) => line.startsWith("worktree "));
-        if (firstLine) {
-          repoRootCandidate = firstLine.slice("worktree ".length).trim();
-        }
-      }
-      if (!repoRootCandidate || !existsSync(repoRootCandidate)) continue;
-      let repoRoot: string;
-      try {
-        repoRoot = await this.validateRepoPath(repoRootCandidate);
-      } catch {
-        continue;
-      }
+      const record = await this.readStartRecord(worktreePath);
+      // Another instance of the app may only just be making this one; its record comes last.
+      if (record === null && Date.now() - gitFile.mtimeMs < BEING_MADE_MS) continue;
+      const repoRoot = await this.projectFolderOf(worktreePath, record, baseReal);
+      if (repoRoot === null) continue;
 
       // The folder's name says whose copy it is even when the worker switched, renamed or
       // deleted its branch; the branch it is on now is only asked for a folder named otherwise.
@@ -867,7 +895,6 @@ export class MissionWorktreeManager {
       }
       const branch = `astra/mission-${missionId}`;
 
-      const record = await this.readStartRecord(worktreePath);
       const baseBranch = record?.baseBranch ?? (await this.currentBranch(repoRoot)) ?? "HEAD";
       let baseCommit = record?.baseCommit ?? "";
       if (!baseCommit) {
@@ -904,6 +931,51 @@ export class MissionWorktreeManager {
       discovered.push({ ...info });
     }
     return discovered;
+  }
+
+  /** The folder git keeps a repository's branches and objects in, shared by all its worktrees. */
+  private async commonDirOf(cwd: string): Promise<string | null> {
+    try {
+      const { stdout } = await this.gitExec(["rev-parse", "--git-common-dir"], { cwd });
+      return stdout.trim() ? await realpath(resolve(cwd, stdout.trim())) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The owner's folder a copy was started from. That may be one of several the owner has of the
+   * repository, each on a branch of its own, so the start record goes first. It is not trusted:
+   * the folder must belong to the copy's repository and must not be another copy. Without it the
+   * repository's main folder is the best guess. Null when neither is there.
+   */
+  private async projectFolderOf(
+    worktreePath: string,
+    record: StartRecord | null,
+    copiesRoot: string,
+  ): Promise<string | null> {
+    const commonDir = await this.commonDirOf(worktreePath);
+    if (commonDir === null) return null;
+    if (record?.repoRoot && existsSync(record.repoRoot)) {
+      const noted = await this.validateRepoPath(record.repoRoot).catch(() => null);
+      if (
+        noted !== null &&
+        !isInside(noted, copiesRoot) &&
+        (await this.commonDirOf(noted)) === commonDir
+      ) {
+        return noted;
+      }
+    }
+    let mainFolder = basename(commonDir) === ".git" ? dirname(commonDir) : "";
+    if (!mainFolder) {
+      const list = await this.gitExec(["worktree", "list", "--porcelain"], { cwd: worktreePath })
+        .then((res) => res.stdout)
+        .catch(() => "");
+      const first = list.split(/\r?\n/).find((line) => line.startsWith("worktree "));
+      mainFolder = first ? first.slice("worktree ".length).trim() : "";
+    }
+    if (!mainFolder || !existsSync(mainFolder)) return null;
+    return this.validateRepoPath(mainFolder).catch(() => null);
   }
 
   /** Re-registers a persisted active worktree after daemon/app restart if its folder still exists, resolving `baseCommit` from git if redacted. */
@@ -1078,6 +1150,8 @@ export class MissionWorktreeManager {
       await utimes(index, seconds, seconds);
     }
 
+    if (!options.keptIndex) await this.unhideFiles(cwd, env);
+
     let addError: unknown = null;
     const unreadable = new Set<string>();
     // Twice at most: a file written between the two commands looks left behind the first time.
@@ -1118,6 +1192,39 @@ export class MissionWorktreeManager {
     return { head: state.head, tree, unreadable: [...unreadable].sort() };
   }
 
+  /**
+   * Takes the marks out of an index that make git pass over changed files: "assume unchanged" and
+   * "skip". A worker may have set them, and what it did there would be neither shown nor merged,
+   * and gone with the copy. A sparse checkout marks files as "skip" that are not on disk on
+   * purpose; those marks stay, and git itself looks past them when such a file is there after all.
+   */
+  private async unhideFiles(cwd: string, env: Readonly<Record<string, string>>): Promise<void> {
+    // Names go from one command to the next quoted, so that any bytes in them survive.
+    const quoted = ["-c", "core.quotePath=true"];
+    const { stdout } = await this.gitExec([...quoted, "ls-files", "-v"], { cwd, env });
+    const marked = stdout.split("\n").filter((line) => /^[a-zS] /.test(line));
+    if (marked.length === 0) return;
+    const unmark = async (flag: string, lines: readonly string[]): Promise<void> => {
+      if (lines.length === 0) return;
+      const input = `${lines.map((line) => line.slice(2)).join("\n")}\n`;
+      await this.gitExec(["update-index", flag, "--stdin"], { cwd, env, input });
+    };
+    // A small letter is an "assume unchanged" file, an S of either size a "skip" one.
+    await unmark(
+      "--no-assume-unchanged",
+      marked.filter((line) => /^[a-z]/.test(line)),
+    );
+    const skipped = marked.filter((line) => /^s/i.test(line));
+    if (skipped.length === 0) return;
+    const sparse = await this.gitExec(
+      ["config", "--type=bool", "--get", "core.sparseCheckout"],
+      { cwd },
+    )
+      .then((res) => res.stdout.trim() === "true")
+      .catch(() => false);
+    if (!sparse) await unmark("--no-skip-worktree", skipped);
+  }
+
   /** The copy's content now, read as cheaply as the last look allows. For comparing only. */
   private async contentNow(entry: MissionWorktreeInfo): Promise<CopyContent> {
     return this.withViewDir(entry, async (viewDir) => {
@@ -1150,14 +1257,16 @@ export class MissionWorktreeManager {
         this.gitExec(["ls-files", "-z", "--others", "--exclude-standard", ...which], { cwd }).then(
           (res) => splitNul(res.stdout),
         );
-      const [state, actualBranch, ownTip, baseTip, untrackedFiles, ignored] = await Promise.all([
-        this.stateOf(entry),
-        this.currentBranch(cwd),
-        this.commitOf(entry.repoRoot, `refs/heads/${entry.branch}`),
-        this.baseTip(entry),
-        listOthers(),
-        listOthers("--ignored", "--directory", "--no-empty-directory"),
-      ]);
+      const [state, actualBranch, ownTip, baseTip, untrackedFiles, ignored, left] =
+        await Promise.all([
+          this.stateOf(entry),
+          this.currentBranch(cwd),
+          this.commitOf(entry.repoRoot, `refs/heads/${entry.branch}`),
+          this.baseTip(entry),
+          listOthers(),
+          listOthers("--ignored", "--directory", "--no-empty-directory"),
+          this.commitsLeft(cwd),
+        ]);
       const store = await this.prepareView(viewDir, state);
       const onOwnBranch = actualBranch === entry.branch;
       const from = (await this.sharedCommit(cwd, baseTip, state.head)) ?? entry.baseCommit;
@@ -1194,9 +1303,10 @@ export class MissionWorktreeManager {
         this.gitExec(["rev-list", "--count", ...range], { cwd }).then(
           (res) => Number.parseInt(res.stdout.trim(), 10) || 0,
         );
-      const [committedCount, unshownCommits, stranded] = await Promise.all([
+      const [committedCount, unshownCommits, looseCommits, stranded] = await Promise.all([
         countCommits(`${from}..${state.head}`),
         !onOwnBranch && ownTip ? countCommits(ownTip, `^${state.head}`, `^${baseTip}`) : 0,
+        this.heldByNothing(cwd, left, [state.head, baseTip]),
         this.strandedRepositories(entry, viewDir, store, content.tree, changes.nestedRepositories),
       ]);
 
@@ -1206,7 +1316,7 @@ export class MissionWorktreeManager {
       const unifiedDiff = [
         changes.text,
         cutFiles.length > 0
-          ? `[Not shown in full (too long, or text in place of a binary file): ${shortList(cutFiles)}]`
+          ? `[Not shown in full (too long, or text that git takes for a binary file): ${shortList(cutFiles)}]`
           : "",
         unreadableFiles.length > 0
           ? `[Not part of a merge, because ${UNREADABLE_WHY}: ${shortList(unreadableFiles)}]`
@@ -1244,6 +1354,7 @@ export class MissionWorktreeManager {
           onOwnBranch,
           actualBranch,
           unshownCommits,
+          looseCommits,
           committedCount,
           hasChanges: changedFiles.length > 0 || committedCount > 0,
           changedFiles,
@@ -1259,6 +1370,38 @@ export class MissionWorktreeManager {
         },
       };
     });
+  }
+
+  /**
+   * The commits the copy was on, on no branch, when the worker went elsewhere. Git notes every
+   * step of a folder's HEAD and names a commit there only for a step away from no branch. What a
+   * worker replaced on a branch itself, by amending or rebasing, is not among them.
+   */
+  private async commitsLeft(cwd: string): Promise<string[]> {
+    const steps = await this.gitExec(["reflog", "show", "--format=%gs", "HEAD"], { cwd })
+      .then((res) => res.stdout)
+      .catch(() => "");
+    const left = steps.matchAll(/^checkout: moving from ([0-9a-f]{40}) to /gm);
+    return [...new Set([...left].map((step) => step[1] ?? ""))].slice(0, MAX_LOOSE_COMMITS);
+  }
+
+  /** Those of the commits that no branch, tag or remote holds, nor any commit in `held`. */
+  private async heldByNothing(
+    cwd: string,
+    commits: readonly string[],
+    held: readonly string[],
+  ): Promise<string[]> {
+    const loose: string[] = [];
+    for (const commit of commits) {
+      const alone = await this.gitExec(
+        ["rev-list", "-n", "1", commit, "--not", ...held, "--branches", "--tags", "--remotes"],
+        { cwd },
+      )
+        .then((res) => res.stdout.trim() !== "")
+        .catch(() => false);
+      if (alone) loose.push(commit);
+    }
+    return loose;
   }
 
   /**
@@ -1633,13 +1776,34 @@ export class MissionWorktreeManager {
     if (!preview.hasChanges) {
       return refuse(
         "nothing_to_merge",
-        `There is nothing to merge: "${entry.baseBranch}" already has everything in this copy. You can discard it.`,
+        `There is nothing to merge: "${entry.baseBranch}" already has everything ${
+          preview.looseCommits.length + preview.unshownCommits > 0
+            ? "that is shown here. The copy also holds commits that are not shown; look at them before you discard it."
+            : "in this copy. You can discard it."
+        }`,
       );
     }
     if (!preview.onOwnBranch && request.mergeInspectedCommit !== true) {
       return refuse(
         "worker_left_branch",
         `Nothing was merged: the worker left its own branch "${entry.branch}" and worked ${preview.actualBranch ? `on "${preview.actualBranch}"` : "without a branch"}. You can merge exactly the changes shown, or keep the copy as it is.`,
+      );
+    }
+
+    if (preview.cutFiles.length > 0 && request.mergeNotShownInFull !== true) {
+      return refuse(
+        "diff_truncated",
+        `Nothing was merged: these files are not shown in full: ${shortList(preview.cutFiles)}. Look at them in ${entry.worktreePath}. If you want them as they are, say so when you merge.`,
+      );
+    }
+
+    // Git would refuse too, but in words for a terminal, and it calls such a project clean once
+    // every conflict in it is settled.
+    for (const [ref, what] of UNFINISHED) {
+      if ((await this.commitOf(entry.repoRoot, ref)) === null) continue;
+      return refuse(
+        "dirty_base_repo",
+        `Nothing was merged: you have a ${what} of your own in ${entry.repoRoot} that is not finished. Finish it with "git commit" or drop it with "git ${what} --abort", then merge this.`,
       );
     }
 
@@ -1771,7 +1935,7 @@ export class MissionWorktreeManager {
         })
           .then((res) => splitNul(res.stdout))
           .catch(() => []);
-        await this.gitExec(["merge", "--abort"], { cwd: entry.repoRoot }).catch(() => undefined);
+        await this.abandonMerge(entry.repoRoot, commit);
         if (conflicted.length === 0) {
           return refuse(
             "git_error",
@@ -1787,7 +1951,7 @@ export class MissionWorktreeManager {
 
       const after = await this.commitOf(entry.repoRoot, "HEAD");
       if (!after || after === before || !(await this.isAncestor(entry.repoRoot, commit, after))) {
-        await this.gitExec(["merge", "--abort"], { cwd: entry.repoRoot }).catch(() => undefined);
+        await this.abandonMerge(entry.repoRoot, commit);
         return refuse(
           "git_error",
           `Git reported no error, but "${entry.baseBranch}" did not get the changes. The copy is kept in ${entry.worktreePath}.`,
@@ -1808,7 +1972,17 @@ export class MissionWorktreeManager {
         return merged;
       }
 
-      // The copy may go only if it still holds just what was merged.
+      // The copy may go only if nothing works in it any more and it still holds just what was
+      // merged.
+      const worker = await this.workers.leftoverState(entry.worktreePath);
+      if (worker === "running" || worker === "background") {
+        await this.recordInCopy(entry, preview, commit);
+        return {
+          ...merged,
+          keptReason:
+            "Something the worker started is still running in its copy, so the copy is kept. What it still writes shows up there as new changes.",
+        };
+      }
       const now = await this.contentNow(entry).catch(() => null);
       if (
         now === null ||
@@ -1821,6 +1995,13 @@ export class MissionWorktreeManager {
           ...merged,
           keptReason:
             "Something was written to the worker's copy while it was being merged, so the copy is kept for you to look at.",
+        };
+      }
+      if (preview.looseCommits.length > 0) {
+        await this.recordInCopy(entry, preview, commit);
+        return {
+          ...merged,
+          keptReason: `The copy is kept: the worker left commits in it that are on no branch and were not merged (${shortCommits(preview.looseCommits)}).`,
         };
       }
       const ownTip = await this.commitOf(entry.repoRoot, `refs/heads/${entry.branch}`);
@@ -1836,6 +2017,12 @@ export class MissionWorktreeManager {
     } catch (error) {
       return refuse("git_error", error instanceof Error ? error.message : String(error));
     }
+  }
+
+  /** Clears away a merge of `commit` that stopped half-way, and no merge of the owner's own. */
+  private async abandonMerge(repoRoot: string, commit: string): Promise<void> {
+    if ((await this.commitOf(repoRoot, "MERGE_HEAD")) !== commit) return;
+    await this.gitExec(["merge", "--abort"], { cwd: repoRoot }).catch(() => undefined);
   }
 
   /**
@@ -1868,9 +2055,9 @@ export class MissionWorktreeManager {
     if (entry) await this.workers.note(entry.worktreePath, pid);
   }
 
-  async forgetWorker(missionId: string): Promise<void> {
+  async workerCommandEnded(missionId: string): Promise<void> {
     const entry = this.worktrees.get(missionId);
-    if (entry) await this.workers.forget(entry.worktreePath);
+    if (entry) await this.workers.commandEnded(entry.worktreePath);
   }
 
   async leftoverWorkerState(missionId: string): Promise<WorkerState> {
