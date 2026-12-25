@@ -26,12 +26,15 @@ export interface ShellWord {
 /** A piece of a word: plain text, or one of the things the shell replaces as the line runs. */
 export type ShellPart =
   | { kind: "text"; text: string }
-  /** `$NAME`, `${NAME}`; outside quotes its value is split into words again. */
+  /** `$NAME`, `${NAME}`, `$1`, `$@`; outside quotes its value is split into words again. */
   | { kind: "variable"; name: string; quoted: boolean }
   /** `*`, `?`, `[` or an opening brace the shell acts on. */
   | { kind: "wildcard" | "brace"; text: string }
-  /** Anything else only the running shell knows; `script` when it is a command's output. */
-  | { kind: "unknown"; script?: string };
+  /**
+   * Anything else only the running shell knows; `script` when it is a command's output, `quoted`
+   * when that is not split into words again.
+   */
+  | { kind: "unknown"; script?: string; quoted?: boolean };
 
 export interface SimpleCommand {
   /** `NAME=value` words in front of the command. */
@@ -64,6 +67,8 @@ export type LineToken =
   | { kind: "redirect"; op: string; document?: HereDocument };
 
 const MAX_DEPTH = 8;
+/** How often `((` may turn out not to be arithmetic: each time all that follows is read. */
+const MAX_GUESSES = 32;
 
 /** Reserved words that may stand before a command and leave the next word in command position. */
 const PREFIX_WORDS = new Set([
@@ -120,6 +125,11 @@ class Scanner {
   }[] = [];
   /** The last `balanced` took a `<<` for an arithmetic shift. */
   private shiftInGuess = false;
+  /** Up to where a word was looked through for its last `]`, and where that is. */
+  private wordRead = 0;
+  private lastBracket = -1;
+  /** How often what began like arithmetic was none. */
+  private notArithmetic = 0;
   /** Up to where braces were paired, and which of them the shell expands. */
   private bracesRead = 0;
   private readonly expandingBraces = new Set<number>();
@@ -282,6 +292,9 @@ class Scanner {
     // `$((` / `((` may be arithmetic, where `<<` is a shift and `#` a base: only a command
     // substitution has here documents and comments.
     const arithmetic = open === "(" && this.src[this.pos + 1] === "(";
+    /** Whether there was a `((` on the way, and up to where it was looked for. */
+    let hasDouble = false;
+    let looked = start;
     this.shiftInGuess = false;
     while (i < this.src.length) {
       const char = this.src[i] ?? "";
@@ -311,7 +324,9 @@ class Scanner {
           i += 2;
           continue;
         }
-        if (/\(\(/.test(this.src.slice(start, i))) {
+        hasDouble ||= this.src.slice(looked, i).includes("((");
+        looked = Math.max(start, i - 1);
+        if (hasDouble) {
           // Arithmetic inside the substitution: `<<` there is a shift, here a here document.
           // Telling which needs a full parse; the line is not understood.
           this.out.unmodelled = true;
@@ -379,6 +394,10 @@ class Scanner {
 
   /** `(( ... ))` as a command of its own. False (nothing read) when it is two subshells. */
   private arithmeticCommand(): boolean {
+    if (this.notArithmetic > MAX_GUESSES) {
+      this.out.unmodelled = true;
+      return false;
+    }
     const saved = this.pos;
     const unmodelled = this.out.unmodelled;
     const inner = this.balanced("(", ")");
@@ -388,10 +407,22 @@ class Scanner {
     }
     this.pos = saved;
     this.out.unmodelled = unmodelled;
+    this.notArithmetic += 1;
     return false;
   }
 
   // ---------- words ----------
+
+  /** Whether a `]` comes after the current position, before anything that ends the word. */
+  private bracketCloses(): boolean {
+    if (this.pos >= this.wordRead) {
+      const rest = this.src.slice(this.pos);
+      const length = rest.search(/[\s;&|()<>]/);
+      this.wordRead = length === -1 ? this.src.length : this.pos + length;
+      this.lastBracket = this.pos + rest.slice(0, this.wordRead - this.pos).lastIndexOf("]");
+    }
+    return this.lastBracket > this.pos;
+  }
 
   private readWord(): ShellWord {
     const start = this.pos;
@@ -441,14 +472,13 @@ class Scanner {
       } else if (char === "$") {
         word.add(this.readDollar(false));
       } else if (char === "`") {
-        word.add(this.readBackticks());
+        word.add(this.readBackticks(false));
       } else if (char === "*" || char === "?") {
         word.acted(char, { kind: "wildcard", text: char });
         this.pos += 1;
       } else if (char === "[") {
         // A wildcard only with a closing bracket later in the word.
-        const rest = this.src.slice(this.pos + 1).split(/[\s;&|()<>]/, 1)[0] ?? "";
-        if (rest.includes("]")) word.acted(char, { kind: "wildcard", text: char });
+        if (this.bracketCloses()) word.acted(char, { kind: "wildcard", text: char });
         else word.plain(char);
         this.pos += 1;
       } else if (char === "{") {
@@ -540,7 +570,7 @@ class Scanner {
       } else if (char === "$") {
         word.add(this.readDollar(true));
       } else if (char === "`") {
-        word.add(this.readBackticks());
+        word.add(this.readBackticks(true));
       } else {
         // cmd.exe replaces `%NAME%` and `!NAME!` inside double quotes as well.
         if (this.windows && (char === "%" || char === "!")) word.dynamic = true;
@@ -570,7 +600,7 @@ class Scanner {
       return {
         text: `$${this.src.slice(start, this.pos)}`,
         dynamic: true,
-        parts: [{ kind: "unknown", ...(arithmetic ? {} : { script: inner }) }],
+        parts: [{ kind: "unknown", ...(arithmetic ? {} : { script: inner, quoted }) }],
       };
     }
     if (next === "{") {
@@ -581,7 +611,7 @@ class Scanner {
         text: `\${${inner}}`,
         dynamic: true,
         parts: [
-          /^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)
+          /^(?:[A-Za-z_][A-Za-z0-9_]*|[1-9@*])$/.test(inner)
             ? { kind: "variable", name: inner, quoted }
             : { kind: "unknown" },
         ],
@@ -602,7 +632,7 @@ class Scanner {
         text: `$${name[0]}`,
         dynamic: true,
         parts: [
-          /^[A-Za-z_]/.test(name[0])
+          /^[A-Za-z_1-9@*]/.test(name[0])
             ? { kind: "variable", name: name[0], quoted }
             : { kind: "unknown" },
         ],
@@ -651,7 +681,7 @@ class Scanner {
   }
 
   /** A `` `...` `` substitution, whose commands are read. Returns its text as written. */
-  private readBackticks(): ShellWord {
+  private readBackticks(quoted: boolean): ShellWord {
     const start = this.pos;
     let inner = "";
     this.pos += 1;
@@ -663,7 +693,7 @@ class Scanner {
         return {
           text: this.src.slice(start, this.pos),
           dynamic: true,
-          parts: [{ kind: "unknown", script: inner }],
+          parts: [{ kind: "unknown", script: inner, quoted }],
         };
       }
       if (char === "\\" && "$`\\".includes(this.peek(1)) && this.peek(1) !== "") {
@@ -679,7 +709,7 @@ class Scanner {
     return {
       text: this.src.slice(start),
       dynamic: true,
-      parts: [{ kind: "unknown", script: inner }],
+      parts: [{ kind: "unknown", script: inner, quoted }],
     };
   }
 
@@ -694,7 +724,7 @@ class Scanner {
       const char = inner.peek();
       if (char === "\\") inner.pos += 2;
       else if (char === "$") inner.readDollar(true);
-      else if (char === "`") inner.readBackticks();
+      else if (char === "`") inner.readBackticks(true);
       else inner.pos += 1;
     }
     this.scripts.push(...inner.scripts);
