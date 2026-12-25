@@ -383,6 +383,9 @@ export function applyStoreRotationSnapshotToStore(
       }
     }
 
+    const factIds = snap.facts.map((fact) => fact.id);
+    if (hasMemoryWords) store.deleteRowsOf("memory_words", "id", factIds);
+    if (hasMemoryTrigrams) store.deleteRowsOf("memory_trigrams", "id", factIds);
     for (const fact of snap.facts) {
       store.run(
         "UPDATE memory_facts SET subject = ?, field = ?, value = ?, text = ?, quarantine_reason = ? WHERE id = ?",
@@ -395,24 +398,18 @@ export function applyStoreRotationSnapshotToStore(
           : fact.quarantineReason,
         fact.id,
       );
-      if (hasMemoryWords) {
-        store.run("DELETE FROM memory_words WHERE id = ?", fact.id);
-        if (fact.active) {
-          const memObj = memoriesById.get(fact.id);
-          const rawText = memObj
-            ? searchableText(memObj)
-            : [fact.text, fact.subject, fact.field, fact.value].filter(Boolean).join(" ");
-          const fts = tokenize(rawText)
-            .map((t) => ops.blindToken(t))
-            .filter(Boolean)
-            .join(" ");
-          if (fts) {
-            store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", fact.id, fts);
-          }
+      if (hasMemoryWords && fact.active) {
+        const memObj = memoriesById.get(fact.id);
+        const rawText = memObj
+          ? searchableText(memObj)
+          : [fact.text, fact.subject, fact.field, fact.value].filter(Boolean).join(" ");
+        const fts = tokenize(rawText)
+          .map((t) => ops.blindToken(t))
+          .filter(Boolean)
+          .join(" ");
+        if (fts) {
+          store.run("INSERT INTO memory_words (id, words) VALUES (?, ?)", fact.id, fts);
         }
-      }
-      if (hasMemoryTrigrams) {
-        store.run("DELETE FROM memory_trigrams WHERE id = ?", fact.id);
       }
     }
 
@@ -455,6 +452,13 @@ export function applyStoreRotationSnapshotToStore(
       );
     }
 
+    if (hasEpisodeWords) {
+      store.deleteRowsOf(
+        "episode_words",
+        "episode_id",
+        snap.episodes.map((ep) => ep.id),
+      );
+    }
     for (const ep of snap.episodes) {
       store.run(
         "UPDATE episodes SET summary = ? WHERE id = ?",
@@ -462,7 +466,6 @@ export function applyStoreRotationSnapshotToStore(
         ep.id,
       );
       if (hasEpisodeWords) {
-        store.run("DELETE FROM episode_words WHERE episode_id = ?", ep.id);
         const ctx = contextByEpId.get(ep.id);
         const participants = ctx ? parseStringArrayJson(ctx.participantsJson) : [];
         const rawText = [
@@ -488,6 +491,13 @@ export function applyStoreRotationSnapshotToStore(
       }
     }
 
+    if (hasConnectorWords) {
+      store.deleteRowsOf(
+        "connector_words",
+        "id",
+        snap.connectorItems.map((item) => item.id),
+      );
+    }
     for (const item of snap.connectorItems) {
       store.run(
         `UPDATE connector_items
@@ -501,7 +511,6 @@ export function applyStoreRotationSnapshotToStore(
         item.id,
       );
       if (hasConnectorWords) {
-        store.run("DELETE FROM connector_words WHERE id = ?", item.id);
         const rawForIndex = `${item.title} ${item.text} ${item.sourceUri}`;
         const words = tokenize(rawForIndex)
           .map((t) => ops.blindToken(t))

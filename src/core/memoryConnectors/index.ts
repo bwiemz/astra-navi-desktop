@@ -1245,18 +1245,27 @@ export class MemoryConnectorManager {
           "SELECT id, source_kind, source_uri, title, text, tags_json, metadata_json, meta FROM connector_items",
         )
         .filter((row) => !ITEM_ID.test(row.id));
+      const oldIds = rows.map((row) => row.id);
+      const wordsOf = new Map<string, string[]>();
+      if (hasWords) {
+        for (const { id, words } of db.all<{ id: string; words: string }>(
+          "SELECT id, words FROM connector_words WHERE id IN (SELECT value FROM json_each(?))",
+          JSON.stringify(oldIds),
+        )) {
+          wordsOf.set(id, [...(wordsOf.get(id) ?? []), words]);
+        }
+        db.deleteRowsOf("connector_words", "id", oldIds);
+      }
+      const movedWords = new Map<string, string[]>();
       for (const row of rows) {
         // The row's `source_kind` is a keyed digest by now; which connector it is, is in `meta`.
         const target = itemMoveTarget(enc, row);
-        const words = hasWords
-          ? db.all<{ words: string }>("SELECT words FROM connector_words WHERE id = ?", row.id)
-          : [];
+        const words = wordsOf.get(row.id) ?? [];
         if (target === null) {
           setItemAside(db, enc, row);
           setAside += 1;
         }
         db.run("DELETE FROM connector_items WHERE id = ?", row.id);
-        if (hasWords) db.run("DELETE FROM connector_words WHERE id = ?", row.id);
         if (target === null) continue;
         const { id: newId, kind, meta, sealed } = target;
         db.run(
@@ -1272,11 +1281,14 @@ export class MemoryConnectorManager {
           sealed.metadata_json,
           sealMeta(enc, "connector_items", [newId], { ...meta }),
         );
-        if (words.length > 0) db.run("DELETE FROM connector_words WHERE id = ?", newId);
-        for (const { words: blinded } of words) {
-          db.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", newId, blinded);
-        }
+        if (words.length > 0) movedWords.set(newId, words);
         moved += 1;
+      }
+      db.deleteRowsOf("connector_words", "id", [...movedWords.keys()]);
+      for (const [id, rowsOfWords] of movedWords) {
+        for (const words of rowsOfWords) {
+          db.run("INSERT INTO connector_words (id, words) VALUES (?, ?)", id, words);
+        }
       }
       db.noteBroughtOver(ITEM_IDS_UNKINDED);
     });
@@ -1299,10 +1311,8 @@ export class MemoryConnectorManager {
     const hasItems = db.hasTable("connector_items");
     const hasWords = db.hasTable("connector_words");
     db.together(() => {
-      for (const id of ids) {
-        if (hasItems) db.run("DELETE FROM connector_items WHERE id = ?", id);
-        if (hasWords) db.run("DELETE FROM connector_words WHERE id = ?", id);
-      }
+      if (hasItems) for (const id of ids) db.run("DELETE FROM connector_items WHERE id = ?", id);
+      if (hasWords) db.deleteRowsOf("connector_words", "id", ids);
     });
   }
 

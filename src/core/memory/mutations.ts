@@ -44,7 +44,7 @@ import {
   type SetAsideReason,
   type TypedPreferenceMutation,
 } from "./schemas.ts";
-import { syncSingleMemoryToDb, upsertEdgeRow, upsertFactRow } from "./storage.ts";
+import { syncSingleMemoryToDb, upsertEdgeRow, upsertFactRows } from "./storage.ts";
 
 export async function saveMemoryMutation(
   ctx: MemoryStoreContext,
@@ -527,18 +527,13 @@ export async function applyPreferenceMutationOp(
 
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      for (const old of activeMatching) {
-        upsertFactRow(db, ctx.encryptedStore, old, hasWords, hasTrigrams);
-      }
+      upsertFactRows(db, ctx.encryptedStore, [...activeMatching, memory]);
       for (const edge of ctx.edges) {
         if (invalidatedEdgeIds.includes(edge.id)) {
           upsertEdgeRow(db, ctx.encryptedStore, edge);
         }
       }
-      upsertFactRow(db, ctx.encryptedStore, memory, hasWords, hasTrigrams);
       for (const edge of newEdges) {
         upsertEdgeRow(db, ctx.encryptedStore, edge);
       }

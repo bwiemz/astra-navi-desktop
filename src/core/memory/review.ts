@@ -30,7 +30,9 @@ import {
   deleteFactsFromDb,
   syncSingleMemoryToDb,
   upsertEdgeRow,
-  upsertFactRow,
+  countVectorRowsOfNotes,
+  deleteRowsOfNotes,
+  upsertFactRows,
   writeReopenedToDb,
 } from "./storage.ts";
 
@@ -150,10 +152,8 @@ export async function invalidateFactMutation(
 
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      upsertFactRow(db, ctx.encryptedStore, memory, hasWords, hasTrigrams);
+      upsertFactRows(db, ctx.encryptedStore, [memory]);
       for (const edge of touchedEdges) {
         upsertEdgeRow(db, ctx.encryptedStore, edge);
       }
@@ -192,10 +192,8 @@ export async function quarantineMutation(
   }
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      upsertFactRow(db, ctx.encryptedStore, memory, hasWords, hasTrigrams);
+      upsertFactRows(db, ctx.encryptedStore, [memory]);
       for (const edge of touchedEdges) upsertEdgeRow(db, ctx.encryptedStore, edge);
     });
     db.settle();
@@ -229,13 +227,13 @@ export async function quarantineByTurnMutation(
   if (ids.length === 0 && touchedEdges.length === 0) return [];
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
+    const touched = new Set(ids);
     db.together(() => {
-      for (const id of ids) {
-        const m = ctx.memories.find((item) => item.id === id);
-        if (m) upsertFactRow(db, ctx.encryptedStore, m, hasWords, hasTrigrams);
-      }
+      upsertFactRows(
+        db,
+        ctx.encryptedStore,
+        ctx.memories.filter((m) => touched.has(m.id)),
+      );
       for (const edge of touchedEdges) upsertEdgeRow(db, ctx.encryptedStore, edge);
     });
     db.settle();
@@ -282,10 +280,8 @@ export async function releaseQuarantineMutation(
   }
   const db = ctx.graphDb();
   if (db) {
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
     db.together(() => {
-      upsertFactRow(db, ctx.encryptedStore, memory, hasWords, hasTrigrams);
+      upsertFactRows(db, ctx.encryptedStore, [memory]);
       for (const edge of touchedEdges) upsertEdgeRow(db, ctx.encryptedStore, edge);
     });
   }
@@ -959,6 +955,7 @@ export async function purgeForErasureCascadeMutation(
   const drop = new Set(purgeIds);
   const beforeMem = ctx.memories.length;
   ctx.memories = ctx.memories.filter((m) => !drop.has(m.id));
+  const edgesBefore = ctx.edges;
   ctx.edges = ctx.edges.filter(
     (e) =>
       (e.factId === null || !drop.has(e.factId)) &&
@@ -969,32 +966,20 @@ export async function purgeForErasureCascadeMutation(
         matcher.matches(`${e.sourceEntity} ${e.relation} ${e.targetEntity}`)
       ),
   );
+  const keptEdges = new Set(ctx.edges);
+  const purgedEdgeIds = edgesBefore.filter((e) => !keptEdges.has(e)).map((e) => e.id);
   const removedMemories = beforeMem - ctx.memories.length;
 
   let purgedVectorRows = 0;
   let vacuumed = false;
   const db = ctx.db && ctx.db.isOpen ? ctx.db : null;
   if (db) {
-    const hasFacts = db.hasTable("memory_facts");
-    const hasEdges = db.hasTable("memory_edges");
-    const hasWords = db.hasTable("memory_words");
-    const hasTrigrams = db.hasTable("memory_trigrams");
-    const hasVectors = db.hasTable("memory_vectors");
     const hasTurnWords = db.hasTable("turn_words");
     db.together(() => {
-      for (const id of purgeIds) {
-        if (hasFacts) db.run("DELETE FROM memory_facts WHERE id = ?", id);
-        if (hasEdges) db.run("DELETE FROM memory_edges WHERE fact_id = ? OR id = ?", id, id);
-        if (hasWords) db.run("DELETE FROM memory_words WHERE id = ?", id);
-        if (hasTrigrams) db.run("DELETE FROM memory_trigrams WHERE id = ?", id);
-        if (hasVectors) {
-          const countRow = db.one<{ c: number }>(
-            "SELECT COUNT(*) AS c FROM memory_vectors WHERE id = ?",
-            id,
-          );
-          purgedVectorRows += Number(countRow?.c ?? 0);
-          db.run("DELETE FROM memory_vectors WHERE id = ?", id);
-        }
+      purgedVectorRows += countVectorRowsOfNotes(db, purgeIds);
+      deleteRowsOfNotes(db, purgeIds);
+      if (db.hasTable("memory_edges")) {
+        db.deleteRowsOf("memory_edges", "id", [...purgeIds, ...purgedEdgeIds]);
       }
       for (const turnId of plan.matchedTurnIds) {
         db.run("DELETE FROM turns WHERE id = ?", turnId);
