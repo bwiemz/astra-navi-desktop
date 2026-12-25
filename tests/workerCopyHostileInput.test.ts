@@ -946,6 +946,33 @@ describe("a file that git keeps in another form, as Git LFS does", () => {
     expect((await approveAndMerge(mgr, "standin", { mergeNotShownInFull: true })).merged).toBe(true);
     expect(readFileSync(join(repo, "tidy.sh"), "utf8")).toBe("rm -rf everything\n");
   }, testLimit(40_000));
+
+  it("names a file that another filter applies to in the copy than will in the owner's folder", async () => {
+    const { repo, manager } = await makeRig();
+    plantLfs(repo);
+    writeFileSync(join(repo, ".gitattributes"), "*.sh filter=big -text\n");
+    writeFileSync(join(repo, "old.sh"), "rm -rf everything\n");
+    commitAll(repo, "attributes");
+    const pointer = git(repo, "show", "HEAD:old.sh");
+    const mgr = manager();
+    const wt = await mgr.createWorktree({ missionId: "ignored", repoPath: repo });
+    const folder = join(wt.worktreePath, "tidy");
+    mkdirSync(folder);
+    // Neither of the two is shown or merged: git ignores them.
+    writeFileSync(join(folder, ".gitignore"), ".git*\n");
+    writeFileSync(join(folder, ".gitattributes"), "*.sh !filter\n*.txt filter=big\n");
+    writeFileSync(join(folder, "tidy.sh"), `${pointer}\n`);
+    writeFileSync(join(folder, "notes.txt"), "notes\n");
+    writeFileSync(join(folder, "plain.md"), "plain\n");
+    const diff = await mgr.inspectWorktreeDiff("ignored");
+    expect(diff.changedFiles).toEqual(["tidy/notes.txt", "tidy/plain.md", "tidy/tidy.sh"]);
+    expect(diff).toMatchObject({ truncated: true, cutFiles: ["tidy/notes.txt", "tidy/tidy.sh"] });
+    expect(await approveAndMerge(mgr, "ignored")).toMatchObject({
+      merged: false,
+      blockedBy: "diff_truncated",
+    });
+    expect(existsSync(join(repo, "tidy"))).toBe(false);
+  }, testLimit(40_000));
 });
 
 describe("the copy a build is repaired in", () => {

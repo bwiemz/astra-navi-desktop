@@ -680,7 +680,8 @@ export class CopyReader {
    * Finds the changed files that git keeps in another form than the copy has them in: with Git
    * LFS, the tree holds three lines of text in place of the file. Such a file is shown as it is in
    * the copy (`shownTree`). One that is only a stand-in there too would become something in the
-   * owner's folder that nobody has seen (`standIns`).
+   * owner's folder that nobody has seen (`standIns`). So would one that another filter applies to
+   * there: attributes that git doesn't keep, because it ignores the file, stay behind.
    */
   private async filteredFiles(
     view: View,
@@ -704,17 +705,24 @@ export class CopyReader {
     };
     const files = entries.filter((changed) => changed.newMode.startsWith("100"));
     if (files.length === 0) return out;
-    const { stdout } = await this.git.inOwn(view.files, ["check-attr", "-z", "--stdin", "filter"], {
-      input: files.map(({ path }) => `${path}\0`).join(""),
-      bytes: true,
-    });
-    const filters = parseFilterNames(stdout);
+    const filtersBy = async (...where: string[]): Promise<string[]> => {
+      const args = ["check-attr", ...where, "-z", "--stdin", "filter"];
+      const input = files.map(({ path }) => `${path}\0`).join("");
+      const { stdout } = await this.git.inOwn(view.files, args, { input, bytes: true });
+      return parseFilterNames(stdout);
+    };
+    const [filters, kept] = await Promise.all([filtersBy(), filtersBy("--cached")]);
+    const hasProgram = (filter: string): boolean =>
+      ["clean", "smudge", "process"].some((part) => program(filter, part) !== "");
     const inCopy: Array<ChangedEntry & { filter: string; isEmpty: boolean }> = [];
     for (const [i, file] of files.entries()) {
       const filter = filters[i] ?? "";
+      const later = kept[i] ?? "";
+      if (later !== filter && (hasProgram(later) || hasProgram(filter)))
+        out.standIns.push(file.path);
       if (view.withoutFilters.has(filter) || laterFilters.has(filter)) {
         out.filterMissing.push(file.path);
-      } else if (["clean", "smudge", "process"].some((part) => program(filter, part) !== "")) {
+      } else if (hasProgram(filter)) {
         const st = await lstat(onDisk(view.worktreePath, file.path)).catch(() => null);
         if (st?.isFile()) inCopy.push({ ...file, filter, isEmpty: st.size === 0 });
         else out.standIns.push(file.path);
