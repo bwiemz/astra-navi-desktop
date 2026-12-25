@@ -411,7 +411,8 @@ export function createBrainToolHost(brain: BrainTurnRuntime, maxToolSteps?: numb
     ownerWords: () => brain.ownerWordsThisConversation.map((entry) => entry.words),
     ask: async (request) => {
       const allowed = brain.turnAway ? false : await brain.askUser(request);
-      if (!allowed) brain.turnRefused = true;
+      // A no to a second run says nothing about the rest of the job.
+      if (!allowed && brain.callAlreadyRan === null) brain.turnRefused = true;
       return allowed;
     },
     turnBudget: () => brain.turnBudget ?? undefined,

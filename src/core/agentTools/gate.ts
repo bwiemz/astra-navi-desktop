@@ -487,7 +487,9 @@ export function gate<Input>(
         // changes is how a tired user ends up allowing something.
         // Everything the user was shown: the same file with other contents is another question.
         const asking = `${summary.title}\u0000${String(summary.detail)}\u0000${summary.note ?? ""}\u0000${summary.diff ?? ""}`;
-        if (!host.nobodyToAsk && ledger.declined.has(asking)) {
+        const isRepeat = policySnapshot.alreadyRan !== undefined;
+        const declined = isRepeat ? ledger.declinedRepeats : ledger.declined;
+        if (!host.nobodyToAsk && declined.has(asking)) {
           audit("refused", "ask-declined", "already declined in this reply");
           return adapt(DECLINED_ALREADY);
         }
@@ -496,7 +498,7 @@ export function gate<Input>(
           audit("refused", "ask-declined", "similar action declined in this reply");
           return adapt(DECLINED_ANOTHER_WAY);
         }
-        if (!host.nobodyToAsk && ledger.declined.size >= MAX_DECLINES_PER_REPLY) {
+        if (!host.nobodyToAsk && declined.size >= MAX_DECLINES_PER_REPLY) {
           audit("refused", "refused", "too many declined prompts in this reply");
           return adapt(TOO_MANY_NOES);
         }
@@ -562,8 +564,8 @@ export function gate<Input>(
         }
         if (!allowed) {
           if (!host.nobodyToAsk) {
-            ledger.declined.add(asking);
-            if (MANY_WAYS.has(toolName)) ledger.declinedAWay = true;
+            declined.add(asking);
+            if (!isRepeat && MANY_WAYS.has(toolName)) ledger.declinedAWay = true;
           }
           // With nobody there to ask, it was refused, not declined by anyone.
           audit(

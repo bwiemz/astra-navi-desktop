@@ -27,6 +27,11 @@ import type { DetailItem } from "../../shared/ipc.ts";
 export interface ReplyLedger {
   /** The questions the user answered no to, as they were shown. */
   declined: Set<string>;
+  /**
+   * The same for questions about doing a thing a second time (`PolicyContext.alreadyRan`). Such
+   * a no is about that repeat only: what is still to be done is not refused with it.
+   */
+  declinedRepeats: Set<string>;
   /** A no was given to one of the tools that can do a thing in many ways; see MANY_WAYS. */
   declinedAWay: boolean;
   searches: number;
