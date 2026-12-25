@@ -875,7 +875,7 @@ class LineReader {
         if (part.script === undefined) return [ANY];
         const { names, text } = this.outputs.get(part.script) ?? UNKNOWN;
         if (text !== undefined) {
-          const said = text.replace(/\n+$/, "");
+          const said = text.replace(/(?<!\n)\n+$/, "");
           return [part.quoted ? said : this.takenApart(said, state)];
         }
         return names.length === 0 ? [""] : names;

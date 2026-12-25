@@ -91,7 +91,7 @@ async function pathIn(file: string, prefix: string): Promise<string | null> {
     (bytes) => bytes.toString("utf8"),
     () => "",
   );
-  const path = text.startsWith(prefix) ? text.slice(prefix.length).replace(/[\r\n]+$/, "") : "";
+  const path = text.startsWith(prefix) ? text.slice(prefix.length).replace(/(?<![\r\n])[\r\n]+$/, "") : "";
   // Windows would send the owner's sign-in to another machine for a mere look.
   if (!path || path.includes("\0") || path.startsWith("//") || isNetworkPath(path, "win32"))
     return null;

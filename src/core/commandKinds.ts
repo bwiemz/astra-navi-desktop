@@ -809,7 +809,7 @@ export function clearedBy(words: readonly string[]): Clearing {
   const elsewhere = args.flatMap((arg, at) => {
     const told = ELSEWHERE.exec(arg);
     const folder = told && (told[1] ?? args[at + 1]);
-    return folder ? [`${folder.replace(/[\\/]+$/, "")}/${EVERY_OUTPUT}`] : [];
+    return folder ? [`${folder.replace(/(?<![\\/])[\\/]+$/, "")}/${EVERY_OUTPUT}`] : [];
   });
   return { paths: elsewhere.length > 0 ? elsewhere : [EVERY_OUTPUT], isCertain };
 }

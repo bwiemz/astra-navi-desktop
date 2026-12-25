@@ -312,7 +312,7 @@ describe("her voice in a process of its own", () => {
     expect((await next).audio.length).toBe(4);
     await takenBack;
     expect(asked()).toEqual(["load", "say busy 300", "say next"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("does not ask a second time for a clause nobody waits for any more", async () => {
     const { engine, asked } = await standIn({ patienceMs: 1_500 });
@@ -325,7 +325,7 @@ describe("her voice in a process of its own", () => {
     expect((await engine.generate("next", VOICE)).audio.length).toBe(4);
     await stuck;
     expect(asked()).toEqual(["load", "say busy 60000", "load", "say next"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("does not lose the clauses behind one that ends the process every time", async () => {
     const { engine, asked } = await standIn();
@@ -334,7 +334,7 @@ describe("her voice in a process of its own", () => {
     expect((await Promise.all(behind)).map((sound) => sound.audio.length)).toEqual([1, 2]);
     await bad;
     expect(asked()).toEqual(["load", "say die 9", "load", "say die 9", "load", "say a", "say bb"]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("stops trying for a minute after four deaths in a row, then tries again", async () => {
     let clock = 1_000_000;

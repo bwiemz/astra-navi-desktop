@@ -1735,6 +1735,8 @@ describe("a mission's step, asked on the station page", () => {
     expect(within(root, "exact").children[1]?.textContent).toBe(sly);
     const script = /<script nonce="[^"]*">([\s\S]*?)<\/script>/.exec(stationPage("abc"))?.[1] ?? "";
     expect(script).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML|document\.write/);
+    // A Safari before 16.4 runs nothing of a page that holds a look-behind.
+    expect(script).not.toMatch(/\(\?<[!=]/);
   });
 
   it("allows a step when its button is tapped, with both keys, and waits for the answer", async () => {

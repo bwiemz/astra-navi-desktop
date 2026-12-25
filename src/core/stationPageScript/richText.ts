@@ -139,6 +139,13 @@ export const STATION_SCRIPT_RICH_TEXT = String.raw`  // ----- her words: only ev
     return true;
   }
 
+  // Without a look-behind, which a Safari before 16.4 refuses the whole page for.
+  function withoutEnd(text, signs) {
+    var end = text.length;
+    while (end > 0 && signs.indexOf(text[end - 1]) !== -1) end -= 1;
+    return text.slice(0, end);
+  }
+
   // [words](address): the address ends at the bracket that closes it.
   function linkAt(text, i) {
     var close = text.indexOf("](", i + 1);
@@ -223,8 +230,8 @@ export const STATION_SCRIPT_RICH_TEXT = String.raw`  // ----- her words: only ev
       if (depth < 5 && (sign === "h" || sign === "H") && !WORD_SIGN.test(text[i - 1] || "")) {
         var bare = ADDRESS.exec(text.slice(i, i + 2100));
         if (bare) {
-          var address = bare[0].replace(/[.,;:!?*]+$/, "");
-          if (address.indexOf("(") === -1) address = address.replace(/\)+$/, "");
+          var address = withoutEnd(bare[0], ".,;:!?*");
+          if (address.indexOf("(") === -1) address = withoutEnd(address, ")");
           flush();
           if (linkInto(element, address, "")) { i += address.length; continue; }
         }

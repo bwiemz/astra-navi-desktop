@@ -33,7 +33,7 @@ const NAMED = 3;
 
 function nameOf(path: string): string {
   if (path === PRIVATE_PLACE) return path;
-  const name = path.replace(/[\\/]+$/, "").replace(/^.*[\\/]/s, "") || path;
+  const name = path.replace(/(?<![\\/])[\\/]+$/, "").replace(/^.*[\\/]/s, "") || path;
   // A name may hold signs that show nothing or turn what follows around.
   const plain = name.replace(/[\p{C}\p{Zl}\p{Zp}]+/gu, " ").replaceAll('"', "'");
   return `"${plain.length > 60 ? `${plain.slice(0, 59)}…` : plain}"`;

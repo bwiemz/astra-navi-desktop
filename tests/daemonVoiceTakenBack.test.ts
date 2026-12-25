@@ -17,6 +17,7 @@ import { createPhoneDuplexVoiceSynthesizer } from "../src/core/voice/phoneDuplex
 import { createVoiceAudioHandlers } from "../src/daemon/handlers/voiceAudioHandlers.ts";
 import { standInVoice, STAND_IN_SAMPLE_RATE } from "./helpers/standInVoice.ts";
 import { putTinyKokoro } from "./helpers/tinyKokoro.ts";
+import { testLimit } from "./helpers/testLimit.ts";
 
 const STAND_IN_HOST = join(import.meta.dirname, "helpers", "standInVoiceHost.ts");
 const VOICE_SETTINGS = { speak: "always", name: "af_heart", speed: 1, design: "" } as Config["voice"];
@@ -82,7 +83,7 @@ describe("speech the daemon was told to stop", () => {
     await Promise.all(all);
     expect((await voice.speak({ text: "Wanted." })).samples.length).toBe("Wanted.".length);
     expect(said()).toEqual(["load", "say Ready.", "say busy 2500.", "say Wanted."]);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("goes no further in a text whose clause then fails", async () => {
     const asked: string[] = [];
@@ -215,7 +216,7 @@ describe("a reply on its way to a phone, through the daemon", () => {
     // Only the start is cut inside a sentence: by then there is enough to hear.
     expect(said()).toEqual([FIRST, REST, LONG]);
     expect(bytes).toBeGreaterThan(2 * 25 * STAND_IN_SAMPLE_RATE);
-  }, 30_000);
+  }, testLimit(30_000));
 
   it("makes no more of a reply that was cut off", async () => {
     let release = (): void => undefined;
@@ -235,5 +236,5 @@ describe("a reply on its way to a phone, through the daemon", () => {
     for await (const frame of next ?? []) bytes += frame.length;
     expect(bytes).toBeGreaterThan(0);
     expect(said()).toEqual([FIRST, REST, "Yes?"]);
-  }, 30_000);
+  }, testLimit(30_000));
 });
