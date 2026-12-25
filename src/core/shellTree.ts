@@ -1,0 +1,320 @@
+import {
+  ASSIGNMENT,
+  shellTokens,
+  type HereDocument,
+  type LineToken,
+  type ShellWord,
+} from "./shellWords.ts";
+
+/**
+ * How the commands of a line hang together: what runs after what, on which condition, in a
+ * shell of its own or not. `shellWords.ts` says what the words are; this says where a `cd` in
+ * one command is still in force for the next.
+ *
+ * Reading never fails. What does not fit the grammar (text that is not shell at all, say) is
+ * read as commands one after the other, so nothing a line names is dropped.
+ */
+
+export interface ShellRedirect {
+  op: string;
+  target: ShellWord;
+  document?: HereDocument;
+}
+
+export type ShellTree =
+  | {
+      kind: "command";
+      assignments: ShellWord[];
+      words: ShellWord[];
+      redirects: ShellRedirect[];
+    }
+  | { kind: "pipeline"; stages: ShellTree[] }
+  | { kind: "and" | "or"; left: ShellTree; right: ShellTree }
+  | { kind: "list"; items: { tree: ShellTree; background: boolean }[] }
+  /** `( ... )`: what it changes ends with it. */
+  | { kind: "subshell"; body: ShellTree }
+  | { kind: "if"; condition: ShellTree; body: ShellTree; otherwise: ShellTree | null }
+  | {
+      kind: "loop";
+      /** The variable of a `for`, and the words it goes through. */
+      variable: string | null;
+      values: ShellWord[];
+      condition: ShellTree | null;
+      body: ShellTree;
+    }
+  | { kind: "case"; branches: ShellTree[] };
+
+type CommandNode = Extract<ShellTree, { kind: "command" }>;
+
+const SEPARATORS: ReadonlySet<string> = new Set([";", "\n", "&"]);
+const CASE_ENDS: ReadonlySet<string> = new Set([";;", ";&", ";;&"]);
+/** Words that end a list when they stand where a command would. */
+const CLOSING_WORDS: ReadonlySet<string> = new Set([
+  "then", "elif", "else", "fi", "do", "done", "esac", "}",
+]); // prettier-ignore
+
+/** Brackets and compound commands inside one another; deeper, their contents are read as one list. */
+const MAX_DEPTH = 64;
+
+class TreeReader {
+  private at = 0;
+  private depth = 0;
+  private readonly tokens: readonly LineToken[];
+
+  constructor(tokens: readonly LineToken[]) {
+    this.tokens = tokens;
+  }
+
+  read(): ShellTree {
+    return this.list(new Set());
+  }
+
+  private op(offset = 0): string | null {
+    const token = this.tokens[this.at + offset];
+    return token?.kind === "op" ? token.op : null;
+  }
+
+  /** The next word when it may be one of the shell's own: those count only unquoted. */
+  private plainWord(): string | null {
+    const token = this.tokens[this.at];
+    if (token?.kind !== "word" || token.word.dynamic || token.word.quoted === true) return null;
+    return token.word.text;
+  }
+
+  private take(word: string): boolean {
+    if (this.plainWord() !== word) return false;
+    this.at += 1;
+    return true;
+  }
+
+  private skipNewlines(): void {
+    while (this.op() === "\n") this.at += 1;
+  }
+
+  /** Commands up to one of `ends` (a closing word or operator), which is left unread. */
+  private list(ends: ReadonlySet<string>): ShellTree {
+    const items: { tree: ShellTree; background: boolean }[] = [];
+    while (this.at < this.tokens.length) {
+      const op = this.op();
+      if (op !== null && op !== "(") {
+        if (ends.has(op)) break;
+        this.at += 1;
+        continue;
+      }
+      const word = this.plainWord();
+      if (word !== null && CLOSING_WORDS.has(word)) {
+        if (ends.has(word)) break;
+        this.at += 1;
+        continue;
+      }
+      const before = this.at;
+      const tree = this.andOr();
+      const background = this.op() === "&";
+      if (tree) items.push({ tree, background });
+      if (this.at === before) this.at += 1;
+    }
+    const only = items.length === 1 ? items[0] : undefined;
+    return only && !only.background ? only.tree : { kind: "list", items };
+  }
+
+  private andOr(): ShellTree | null {
+    let left = this.pipeline();
+    for (;;) {
+      const op = this.op();
+      if (op !== "&&" && op !== "||") return left;
+      this.at += 1;
+      this.skipNewlines();
+      const right = this.pipeline();
+      if (!left) left = right;
+      else if (right) left = { kind: op === "&&" ? "and" : "or", left, right };
+    }
+  }
+
+  private pipeline(): ShellTree | null {
+    const stages: ShellTree[] = [];
+    for (;;) {
+      const stage = this.command();
+      if (stage) stages.push(stage);
+      const op = this.op();
+      if (op !== "|" && op !== "|&") break;
+      this.at += 1;
+      this.skipNewlines();
+    }
+    return stages.length > 1 ? { kind: "pipeline", stages } : (stages[0] ?? null);
+  }
+
+  private command(): ShellTree | null {
+    if (this.depth >= MAX_DEPTH) return this.simple();
+    this.depth += 1;
+    const tree = this.anyCommand();
+    this.depth -= 1;
+    return tree;
+  }
+
+  private anyCommand(): ShellTree | null {
+    while (this.take("!") || this.take("time")) if (this.plainWord() === "-p") this.at += 1;
+    if (this.op() === "(") {
+      this.at += 1;
+      const body = this.list(new Set([")"]));
+      if (this.op() === ")") this.at += 1;
+      return this.withRedirects({ kind: "subshell", body });
+    }
+    const compound = this.compound();
+    return compound ? this.withRedirects(compound) : this.simple();
+  }
+
+  private compound(): ShellTree | null {
+    switch (this.plainWord()) {
+      case "{": {
+        this.at += 1;
+        const body = this.list(new Set(["}"]));
+        this.take("}");
+        return body;
+      }
+      case "if":
+        this.at += 1;
+        return this.ifBody();
+      case "while":
+      case "until": {
+        this.at += 1;
+        const condition = this.list(new Set(["do"]));
+        return this.loopBody(null, [], condition);
+      }
+      case "for":
+      case "select":
+        return this.forLoop();
+      case "case":
+        return this.caseBody();
+      case "function": {
+        this.at += 1;
+        if (this.tokens[this.at]?.kind === "word") this.at += 1;
+        if (this.op() === "(" && this.op(1) === ")") this.at += 2;
+        this.skipNewlines();
+        return this.command();
+      }
+      default:
+        return null;
+    }
+  }
+
+  private ifBody(): ShellTree {
+    const condition = this.list(new Set(["then", "fi"]));
+    this.take("then");
+    const body = this.list(new Set(["elif", "else", "fi"]));
+    let otherwise: ShellTree | null = null;
+    if (this.take("elif")) return { kind: "if", condition, body, otherwise: this.ifBody() };
+    if (this.take("else")) otherwise = this.list(new Set(["fi"]));
+    this.take("fi");
+    return { kind: "if", condition, body, otherwise };
+  }
+
+  private loopBody(
+    variable: string | null,
+    values: ShellWord[],
+    condition: ShellTree | null,
+  ): ShellTree {
+    this.take("do");
+    const body = this.list(new Set(["done"]));
+    this.take("done");
+    return { kind: "loop", variable, values, condition, body };
+  }
+
+  private forLoop(): ShellTree {
+    this.at += 1;
+    const name = this.plainWord();
+    if (name !== null && name !== "do") this.at += 1;
+    this.skipNewlines();
+    const values: ShellWord[] = [];
+    if (this.take("in")) {
+      for (;;) {
+        const token = this.tokens[this.at];
+        if (token?.kind !== "word") break;
+        values.push(token.word);
+        this.at += 1;
+      }
+    }
+    while (this.op() !== null && SEPARATORS.has(this.op() ?? "")) this.at += 1;
+    return this.loopBody(name, values, null);
+  }
+
+  private caseBody(): ShellTree {
+    this.at += 1;
+    while (this.at < this.tokens.length && !this.take("in")) this.at += 1;
+    const branches: ShellTree[] = [];
+    while (this.at < this.tokens.length) {
+      this.skipNewlines();
+      if (this.take("esac")) break;
+      if (this.op() === "(") this.at += 1;
+      while (this.at < this.tokens.length && this.op() !== ")") this.at += 1;
+      this.at += 1;
+      branches.push(this.list(new Set([...CASE_ENDS, "esac"])));
+      if (CASE_ENDS.has(this.op() ?? "")) this.at += 1;
+    }
+    return { kind: "case", branches };
+  }
+
+  /** The redirections after a compound command, put before it: that is when they are opened. */
+  private withRedirects(tree: ShellTree): ShellTree {
+    const redirects: ShellRedirect[] = [];
+    while (this.redirect(redirects)) {
+      // Each one is read into the list.
+    }
+    if (redirects.length === 0) return tree;
+    const opened: CommandNode = { kind: "command", assignments: [], words: [], redirects };
+    return {
+      kind: "list",
+      items: [
+        { tree: opened, background: false },
+        { tree, background: false },
+      ],
+    };
+  }
+
+  private redirect(into: ShellRedirect[]): boolean {
+    const token = this.tokens[this.at];
+    if (token?.kind !== "redirect") return false;
+    this.at += 1;
+    const target = this.tokens[this.at];
+    if (target?.kind === "word") {
+      this.at += 1;
+      into.push({
+        op: token.op,
+        target: target.word,
+        ...(token.document ? { document: token.document } : {}),
+      });
+    }
+    return true;
+  }
+
+  private simple(): ShellTree | null {
+    const command: CommandNode = { kind: "command", assignments: [], words: [], redirects: [] };
+    for (;;) {
+      if (this.redirect(command.redirects)) continue;
+      const token = this.tokens[this.at];
+      if (token?.kind !== "word") break;
+      this.at += 1;
+      if (command.words.length === 0 && ASSIGNMENT.test(token.word.text)) {
+        command.assignments.push(token.word);
+      } else command.words.push(token.word);
+    }
+    // `name ( )` defines a function: its body is read where it stands.
+    if (
+      command.words.length === 1 &&
+      this.op() === "(" &&
+      this.op(1) === ")" &&
+      this.depth < MAX_DEPTH
+    ) {
+      this.at += 2;
+      this.skipNewlines();
+      return this.command();
+    }
+    const empty =
+      command.words.length + command.assignments.length + command.redirects.length === 0;
+    return empty ? null : command;
+  }
+}
+
+/** Reads a command line; `windows` reads its words as cmd.exe would. */
+export function parseShell(line: string, windows = process.platform === "win32"): ShellTree {
+  return new TreeReader(shellTokens(line, windows)).read();
+}

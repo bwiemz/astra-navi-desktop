@@ -17,7 +17,21 @@ export interface ShellWord {
   dynamic: boolean;
   /** True when any of it was quoted or escaped: then it is never one of the shell's own words. */
   quoted?: boolean;
+  /** What a dynamic word is made of, for a caller that can tell what some variables hold. */
+  parts?: ShellPart[];
+  /** The command lines its substitutions run. */
+  scripts?: string[];
 }
+
+/** A piece of a word: plain text, or one of the things the shell replaces as the line runs. */
+export type ShellPart =
+  | { kind: "text"; text: string }
+  /** `$NAME`, `${NAME}`; outside quotes its value is split into words again. */
+  | { kind: "variable"; name: string; quoted: boolean }
+  /** `*`, `?`, `[` or an opening brace the shell acts on. */
+  | { kind: "wildcard" | "brace"; text: string }
+  /** Anything else only the running shell knows; `script` when it is a command's output. */
+  | { kind: "unknown"; script?: string };
 
 export interface SimpleCommand {
   /** `NAME=value` words in front of the command. */
@@ -37,10 +51,17 @@ export interface ShellScan {
   unmodelled: boolean;
 }
 
-type Token =
+/** Where a redirection's text comes from when it is a here document. */
+export interface HereDocument {
+  body: string;
+  /** The command lines the substitutions in its body run. */
+  scripts: string[];
+}
+
+export type LineToken =
   | { kind: "word"; word: ShellWord }
   | { kind: "op"; op: string }
-  | { kind: "redirect"; heredoc: boolean; stripTabs: boolean };
+  | { kind: "redirect"; op: string; document?: HereDocument };
 
 const MAX_DEPTH = 8;
 
@@ -49,14 +70,59 @@ const PREFIX_WORDS = new Set([
   "if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "time", "fi", "done",
 ]); // prettier-ignore
 
-const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/s;
+export const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*(?:\[[^\]]*\])?\+?=/s;
+
+/** A word as it is read, piece by piece. */
+class WordBuilder {
+  text = "";
+  dynamic = false;
+  private readonly parts: ShellPart[] = [];
+
+  plain(text: string): void {
+    this.text += text;
+    const last = this.parts.at(-1);
+    if (last?.kind === "text") last.text += text;
+    else if (text !== "") this.parts.push({ kind: "text", text });
+  }
+
+  /** Something the shell replaces as the line runs, with its text as written. */
+  acted(text: string, part: ShellPart): void {
+    this.text += text;
+    this.dynamic = true;
+    this.parts.push(part);
+  }
+
+  add(word: ShellWord): void {
+    if (!word.dynamic) {
+      this.plain(word.text);
+      return;
+    }
+    this.text += word.text;
+    this.dynamic = true;
+    this.parts.push(...(word.parts ?? []));
+  }
+
+  done(): ShellWord {
+    return { text: this.text, dynamic: this.dynamic, parts: this.parts };
+  }
+}
 
 class Scanner {
   private pos = 0;
-  private readonly tokens: Token[] = [];
-  private readonly heredocs: { delimiter: string; quoted: boolean; stripTabs: boolean }[] = [];
+  readonly tokens: LineToken[] = [];
+  /** The command lines run by the substitutions of the word being read. */
+  private scripts: string[] = [];
+  private readonly heredocs: {
+    delimiter: string;
+    quoted: boolean;
+    stripTabs: boolean;
+    document: HereDocument;
+  }[] = [];
   /** The last `balanced` took a `<<` for an arithmetic shift. */
   private shiftInGuess = false;
+  /** Up to where braces were paired, and which of them the shell expands. */
+  private bracesRead = 0;
+  private readonly expandingBraces = new Set<number>();
 
   private readonly src: string;
   private readonly out: ShellScan;
@@ -81,6 +147,7 @@ class Scanner {
 
   /** Reads `text` as a command line of its own (a substitution's), into the same result. */
   private nested(text: string): void {
+    this.scripts.push(text);
     new Scanner(text, this.out, this.depth + 1, this.windows).run();
   }
 
@@ -90,7 +157,7 @@ class Scanner {
 
   // ---------- tokens ----------
 
-  private tokenize(): void {
+  tokenize(): void {
     while (this.pos < this.src.length) {
       const char = this.peek();
       if (char === " " || char === "\t" || char === "\r") {
@@ -110,7 +177,11 @@ class Scanner {
         this.pos += 1;
         const inner = this.balanced("(", ")");
         this.nested(inner);
-        this.pushWord({ text: `${char}(${inner})`, dynamic: true });
+        this.pushWord({
+          text: `${char}(${inner})`,
+          dynamic: true,
+          parts: [{ kind: "unknown", script: inner }],
+        });
       } else if (char === "(" && this.peek(1) === "(" && this.arithmeticCommand()) {
         // `(( ... ))` only computes; its substitutions were read.
       } else if (";&|()".includes(char)) {
@@ -123,6 +194,7 @@ class Scanner {
   }
 
   private pushWord(word: ShellWord): void {
+    if (this.scripts.length > 0) word.scripts = this.scripts.splice(0);
     this.tokens.push({ kind: "word", word });
     this.out.words.push(word);
   }
@@ -154,7 +226,8 @@ class Scanner {
     // A number that is not right before `<` or `>` is an ordinary word.
     this.pos += op.length;
     const heredoc = bare === "<<" || bare === "<<-";
-    this.tokens.push({ kind: "redirect", heredoc, stripTabs: bare === "<<-" });
+    const document: HereDocument = { body: "", scripts: [] };
+    this.tokens.push({ kind: "redirect", op: bare, ...(heredoc ? { document } : {}) });
     while (this.peek() === " " || this.peek() === "\t") this.pos += 1;
     if (this.pos >= this.src.length || "\n;&|()<>".includes(this.peek())) {
       this.out.unmodelled = true;
@@ -169,6 +242,7 @@ class Scanner {
         delimiter: target.text,
         quoted: /["'\\]/.test(raw),
         stripTabs: bare === "<<-",
+        document,
       });
     }
     return true;
@@ -190,7 +264,9 @@ class Scanner {
         lines.push(line);
       }
       if (!closed && this.pos >= this.src.length && lines.length === 0) return;
-      if (!doc.quoted) this.expansionsIn(lines.join("\n"));
+      doc.document.body = lines.join("\n");
+      if (!doc.quoted) this.expansionsIn(doc.document.body);
+      doc.document.scripts = this.scripts.splice(0);
     }
   }
 
@@ -319,9 +395,8 @@ class Scanner {
 
   private readWord(): ShellWord {
     const start = this.pos;
-    let text = "";
-    let dynamic = false;
-    const atStart = (): boolean => text === "";
+    const word = new WordBuilder();
+    const atStart = (): boolean => word.text === "";
     while (this.pos < this.src.length) {
       const char = this.peek();
       if (" \t\r\n;&|()<>".includes(char)) {
@@ -330,8 +405,7 @@ class Scanner {
           this.pos += 1;
           const inner = this.balanced("(", ")");
           this.nested(inner);
-          text += `${char}(${inner})`;
-          dynamic = true;
+          word.acted(`${char}(${inner})`, { kind: "unknown", script: inner });
           continue;
         }
         break;
@@ -339,7 +413,7 @@ class Scanner {
       if (char === "\\") {
         const next = this.peek(1);
         if (this.windows && next !== " " && next !== "\t") {
-          text += "\\";
+          word.plain("\\");
           this.pos += 1;
         } else if (next === "\n") {
           this.pos += 2;
@@ -347,7 +421,7 @@ class Scanner {
           this.out.unmodelled = true;
           this.pos += 1;
         } else {
-          text += next;
+          word.plain(next);
           this.pos += 2;
         }
       } else if (char === "'" && !this.windows) {
@@ -355,119 +429,155 @@ class Scanner {
         const end = this.src.indexOf("'", this.pos + 1);
         if (end === -1) {
           this.out.unmodelled = true;
-          text += this.src.slice(this.pos + 1);
+          word.plain(this.src.slice(this.pos + 1));
           this.pos = this.src.length;
         } else {
-          text += this.src.slice(this.pos + 1, end);
+          word.plain(this.src.slice(this.pos + 1, end));
           this.pos = end + 1;
         }
       } else if (char === '"') {
         this.pos += 1;
-        const inner = this.readDoubleQuoted();
-        text += inner.text;
-        dynamic ||= inner.dynamic;
+        word.add(this.readDoubleQuoted());
       } else if (char === "$") {
-        const part = this.readDollar();
-        text += part.text;
-        dynamic ||= part.dynamic;
+        word.add(this.readDollar(false));
       } else if (char === "`") {
-        text += this.readBackticks();
-        dynamic = true;
+        word.add(this.readBackticks());
       } else if (char === "*" || char === "?") {
-        text += char;
-        dynamic = true;
+        word.acted(char, { kind: "wildcard", text: char });
         this.pos += 1;
       } else if (char === "[") {
         // A wildcard only with a closing bracket later in the word.
         const rest = this.src.slice(this.pos + 1).split(/[\s;&|()<>]/, 1)[0] ?? "";
-        if (rest.includes("]")) dynamic = true;
-        text += char;
+        if (rest.includes("]")) word.acted(char, { kind: "wildcard", text: char });
+        else word.plain(char);
         this.pos += 1;
       } else if (char === "{") {
-        const rest = this.src.slice(this.pos + 1).split(/[\s;&|()<>]/, 1)[0] ?? "";
-        const close = rest.indexOf("}");
-        if (close !== -1 && /,|\.\./.test(rest.slice(0, close))) dynamic = true;
-        text += char;
+        if (this.braceExpands()) word.acted(char, { kind: "brace", text: char });
+        else word.plain(char);
         this.pos += 1;
       } else if (char === "~" && atStart()) {
         const next = this.peek(1);
-        if (next !== "" && next !== "/" && !" \t\r\n;&|()<>".includes(next)) dynamic = true;
-        text += char;
+        if (next !== "" && next !== "/" && !" \t\r\n;&|()<>".includes(next)) word.dynamic = true;
+        word.plain(char);
         this.pos += 1;
       } else if (this.windows && (char === "%" || char === "!")) {
         // `%NAME%` and `!NAME!` are replaced as the line runs: what the word is, is not known.
-        dynamic = true;
-        text += char;
+        word.dynamic = true;
+        word.plain(char);
         this.pos += 1;
       } else if (this.windows && char === "^") {
         // cmd.exe's escape: the next character stands for itself.
-        text += this.peek(1);
+        word.plain(this.peek(1));
         this.pos += 2;
       } else {
-        text += char;
+        word.plain(char);
         this.pos += 1;
       }
     }
-    return { text, dynamic, quoted: /["'\\]/.test(this.src.slice(start, this.pos)) };
+    return { ...word.done(), quoted: /["'\\]/.test(this.src.slice(start, this.pos)) };
+  }
+
+  /** Whether the `{` at the current position starts a list or range: `{a,"b c"}`, `{1..3}`. */
+  private braceExpands(): boolean {
+    if (this.pos >= this.bracesRead) this.readBraces();
+    return this.expandingBraces.has(this.pos);
+  }
+
+  /** Pairs the braces from here to the end of the word, all at once: each is asked about. */
+  private readBraces(): void {
+    this.expandingBraces.clear();
+    const open: { at: number; several: boolean }[] = [];
+    let quote = "";
+    let at = this.pos;
+    for (; at < this.src.length; at += 1) {
+      const char = this.src[at] ?? "";
+      const innermost = open.at(-1);
+      if (quote !== "") {
+        // A substitution may have blanks in it, and the list goes on after it.
+        if (char === quote) quote = "";
+        else if (char === "\\" && quote === '"') at += 1;
+      } else if (char === "\\") at += 1;
+      else if (char === '"' || char === "'" || char === "`") quote = char;
+      else if (char === "$" && this.src[at + 1] === "(") quote = ")";
+      else if (" \t\r\n;&|()<>".includes(char)) break;
+      else if (char === "{") open.push({ at, several: false });
+      else if (char === "}") {
+        if (innermost?.several) this.expandingBraces.add(innermost.at);
+        open.pop();
+      } else if (innermost && (char === "," || (char === "." && this.src[at + 1] === "."))) {
+        innermost.several = true;
+      }
+    }
+    this.bracesRead = at;
   }
 
   private readDoubleQuoted(): ShellWord {
-    let text = "";
-    let dynamic = false;
+    const word = new WordBuilder();
     while (this.pos < this.src.length) {
       const char = this.peek();
       if (char === '"') {
         this.pos += 1;
-        return { text, dynamic };
+        return word.done();
       }
       if (char === "\\" && !this.windows) {
         const next = this.peek(1);
         if (next === "\n") this.pos += 2;
         else if ('$`"\\'.includes(next) && next !== "") {
-          text += next;
+          word.plain(next);
           this.pos += 2;
         } else {
-          text += "\\";
+          word.plain("\\");
           this.pos += 1;
         }
       } else if (char === "$") {
-        const part = this.readDollar();
-        text += part.text;
-        dynamic ||= part.dynamic;
+        word.add(this.readDollar(true));
       } else if (char === "`") {
-        text += this.readBackticks();
-        dynamic = true;
+        word.add(this.readBackticks());
       } else {
         // cmd.exe replaces `%NAME%` and `!NAME!` inside double quotes as well.
-        if (this.windows && (char === "%" || char === "!")) dynamic = true;
-        text += char;
+        if (this.windows && (char === "%" || char === "!")) word.dynamic = true;
+        word.plain(char);
         this.pos += 1;
       }
     }
     this.out.unmodelled = true;
-    return { text, dynamic };
+    return word.done();
   }
 
   /** What starts with `$` at the current position. */
-  private readDollar(): ShellWord {
+  private readDollar(quoted: boolean): ShellWord {
     const next = this.peek(1);
     if (next === "(") {
       this.pos += 1;
       const start = this.pos;
       const inner = this.balanced("(", ")");
-      if (inner.startsWith("(") && inner.endsWith(")") && this.src[this.pos - 2] === ")") {
+      const arithmetic =
+        inner.startsWith("(") && inner.endsWith(")") && this.src[this.pos - 2] === ")";
+      if (arithmetic) {
         this.expansionsIn(inner.slice(1, -1));
       } else {
         if (this.shiftInGuess) this.out.unmodelled = true;
         this.nested(inner);
       }
-      return { text: `$${this.src.slice(start, this.pos)}`, dynamic: true };
+      return {
+        text: `$${this.src.slice(start, this.pos)}`,
+        dynamic: true,
+        parts: [{ kind: "unknown", ...(arithmetic ? {} : { script: inner }) }],
+      };
     }
     if (next === "{") {
       this.pos += 1;
       const inner = this.balanced("{", "}");
       this.expansionsIn(inner);
-      return { text: `\${${inner}}`, dynamic: true };
+      return {
+        text: `\${${inner}}`,
+        dynamic: true,
+        parts: [
+          /^[A-Za-z_][A-Za-z0-9_]*$/.test(inner)
+            ? { kind: "variable", name: inner, quoted }
+            : { kind: "unknown" },
+        ],
+      };
     }
     if (next === "'" && !this.windows) {
       this.pos += 1;
@@ -480,7 +590,15 @@ class Scanner {
     const name = /^(?:[A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])/.exec(this.src.slice(this.pos + 1));
     if (name) {
       this.pos += 1 + name[0].length;
-      return { text: `$${name[0]}`, dynamic: true };
+      return {
+        text: `$${name[0]}`,
+        dynamic: true,
+        parts: [
+          /^[A-Za-z_]/.test(name[0])
+            ? { kind: "variable", name: name[0], quoted }
+            : { kind: "unknown" },
+        ],
+      };
     }
     this.pos += 1;
     return { text: "$", dynamic: false };
@@ -525,7 +643,7 @@ class Scanner {
   }
 
   /** A `` `...` `` substitution, whose commands are read. Returns its text as written. */
-  private readBackticks(): string {
+  private readBackticks(): ShellWord {
     const start = this.pos;
     let inner = "";
     this.pos += 1;
@@ -534,7 +652,11 @@ class Scanner {
       if (char === "`") {
         this.pos += 1;
         this.nested(inner);
-        return this.src.slice(start, this.pos);
+        return {
+          text: this.src.slice(start, this.pos),
+          dynamic: true,
+          parts: [{ kind: "unknown", script: inner }],
+        };
       }
       if (char === "\\" && "$`\\".includes(this.peek(1)) && this.peek(1) !== "") {
         inner += this.peek(1);
@@ -546,7 +668,11 @@ class Scanner {
     }
     this.out.unmodelled = true;
     this.nested(inner);
-    return this.src.slice(start);
+    return {
+      text: this.src.slice(start),
+      dynamic: true,
+      parts: [{ kind: "unknown", script: inner }],
+    };
   }
 
   /** The substitutions inside text that is not itself a command line (`${...}`, arithmetic, a here document). */
@@ -559,10 +685,11 @@ class Scanner {
     while (inner.pos < text.length) {
       const char = inner.peek();
       if (char === "\\") inner.pos += 2;
-      else if (char === "$") inner.readDollar();
+      else if (char === "$") inner.readDollar(true);
       else if (char === "`") inner.readBackticks();
       else inner.pos += 1;
     }
+    this.scripts.push(...inner.scripts);
   }
 
   // ---------- commands ----------
@@ -705,4 +832,18 @@ export function scanShell(line: string, windows = process.platform === "win32"):
     out.unmodelled = true;
   }
   return out;
+}
+
+/**
+ * The words and operators of a line in the order they stand, for `parseShell`. What a word's
+ * substitutions run is given with the word (`scripts`), not read into the list.
+ */
+export function shellTokens(line: string, windows = process.platform === "win32"): LineToken[] {
+  const scanner = new Scanner(line, { commands: [], words: [], unmodelled: false }, 0, windows);
+  try {
+    scanner.tokenize();
+  } catch {
+    // What was read up to there still counts: a caller looks for what a line may reach.
+  }
+  return scanner.tokens;
 }
