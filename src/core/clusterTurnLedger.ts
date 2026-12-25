@@ -324,9 +324,11 @@ function sameStep(earlier: CommandStep, now: CommandStep): "yes" | "maybe" | "no
   if (isSameInput && earlier.does === now.does && earlier.folder === now.folder) return "yes";
   // "echo y | ./deploy.sh" may be "./deploy.sh", but no other input than its own does the same.
   if (!isSameInput && earlier.input !== "" && now.input !== "") return "no";
+  // Told more, or told nothing, it may still be that. Told something else, it is another one.
+  const isSameTold = earlier.told === now.told || earlier.told === "" || now.told === "";
   const isSameFile =
     earlier.file.does === now.file.does && mayBeOneFolder(earlier.file.folder, now.file.folder);
-  return isSameFile ? "maybe" : "no";
+  return isSameTold && isSameFile ? "maybe" : "no";
 }
 
 /** "Now it would remove ...", for a call that clears folders with something newer in them. */

@@ -27,6 +27,8 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "npm test",
     "npm t",
     "npm run test:unit -- --watch=false",
+    "pytest --base-url http://localhost:8080",
+    "npx cypress run --config baseUrl=http://127.0.0.1:3000",
     "npm run check-types",
     "npm run test-unit",
     "npm --prefix app test",
@@ -147,6 +149,8 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "./deploy.sh",
     "npm run deploy",
     "npm run build:deploy",
+    "npm run dist:release",
+    "npx cypress run --record",
     "npm run build -- --publish",
     "npm run test:email",
     "npm publish",
@@ -271,6 +275,9 @@ describe("tests, checks and builds, which may be run again after every fix", () 
     "./smoke-test.sh production",
     "STAGE=prod npm run e2e",
     "tox -e prod",
+    "pytest --env=prod",
+    "pytest --base-url https://shop.example",
+    "npx playwright test --base-url=http://10.0.0.8",
   ])("leaves open whether %j is only that", (line) => {
     expect(kindOf(line)).toBe("unsure");
   });

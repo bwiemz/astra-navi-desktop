@@ -956,6 +956,44 @@ describe("the same script by another path", () => {
   );
 });
 
+describe("the same deed in other words", () => {
+  it.each([
+    ["./deploy.sh", "DEBUG=1 ./deploy.sh"],
+    ["./deploy.sh", "sudo ./deploy.sh"],
+    ["sudo -u www ./deploy.sh", "./deploy.sh"],
+    ["npm run deploy", "npm run-script deploy"],
+    ["npm run deploy", "yarn deploy"],
+    ["pnpm deploy", "npm run deploy"],
+    ["npm publish", "npm publish --access public"],
+    ["npm run deploy", "npm run deploy shop"],
+    ["git push", "git push origin main"],
+    ["git push -u origin main", "git push"],
+    ["kubectl apply -f k.yaml", "kubectl apply -f ./k.yaml"],
+  ])("may be it, and is asked about: %s, %s", async (first, again) => {
+    const rules = askingRules(() => false);
+    const { ran, call } = await handedOver([["run_command", sh(first)]], rules);
+    expect(await call("run_command", sh(again))).toMatch(MAY_BE_DONE);
+    expect(rules.asked).toEqual([expect.stringMatching(/may have done this already/) as string]);
+    expect(ran).toEqual([first]);
+  });
+
+  it.each([
+    ["TARGET=shop ./deploy.sh", "TARGET=blog ./deploy.sh"],
+    ["npm run deploy", "yarn notify"],
+    ["npm run deploy shop", "npm run deploy blog"],
+    ["git push origin main", "git push backup main"],
+    ["git push", "git commit -am one"],
+    ["./deploy.sh shop", "./deploy.sh blog"],
+    ["npm install left", "npm install right"],
+  ])("is another one: %s, %s", async (first, other) => {
+    const rules = askingRules(() => false);
+    const { ran, call } = await handedOver([["run_command", sh(first)]], rules);
+    expect(await call("run_command", sh(other))).toBe(`did ${other}`);
+    expect(rules.asked).toEqual([]);
+    expect(ran).toEqual([first, other]);
+  });
+});
+
 describe("toolVerdict for a call that already ran", () => {
   it("asks about a change that needed no question the first time", async () => {
     const context = { workspace: await tempDir() };

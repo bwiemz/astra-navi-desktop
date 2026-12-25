@@ -200,9 +200,11 @@ const TEST_WORD =
 /** ... or a build. */
 const BUILD_WORD = /^(?:assemble|[bs]?dist|builds?|bundle|compile)$/;
 /** Behind these "release" says how, as "debug" does. Anywhere else it is a deed ("release:test"). */
-const HAS_RELEASE_MODE = /^(?:assemble|[bs]?dist|builds?|bundle|compile|tests?)$/;
+const HAS_RELEASE_MODE = /^(?:assemble|builds?|bundle|compile|tests?)$/;
 /** How a build is made. A test with one of these may be run against that very place. */
 const PLACE_WORD = /^(?:prod|production|staging)$/;
+/** An address given to a test, unless it is on this computer: "--base-url=https://shop.example". */
+const PLACE_ADDRESS = /(?:^|=)https?:\/\/(?!localhost\b|127\.|0\.0\.0\.0|\[::1\])/i;
 /** What says how, for what or on which part that is done, and nothing more. */
 const DETAIL_WORDS: ReadonlySet<string> = new Set([
   "aab", "acceptance", "all", "android", "api", "apk", "app", "apps", "arm", "assets", "backend",
@@ -224,7 +226,7 @@ const DETAIL_WORDS: ReadonlySet<string> = new Set([
 const NUMBER_WORD = /^(?:arm|e|es|net|node|py|python|v|x)?\d+$/;
 /** What it may not say beside that: "build:deploy" and "test:email" do more. */
 const MORE_WORD =
-  /^(?:delet|deploy|drop$|e?mail|export(?!s)|install|migrat|notif|post$|publish|purge|push|registry$|releas|remov|reset|restart|seed|send|serve$|start|submit|transfer|upload)/;
+  /^(?:delet|deploy|drop$|e?mail|export(?!s)|install|migrat|notif|post$|publish|purge|push|record$|registry$|releas|remov|reset|restart|seed|send|serve$|start|submit|transfer|upload)/;
 /** Joins two deeds in one name, each of which has to be a test or a build: "test-and-commit". */
 const JOINING_WORD = /^(?:and|n|then)$/;
 /** Targets every makefile has, which only make or clear away what a build makes. */
@@ -365,9 +367,9 @@ function isTaskWord(word: string): boolean {
   return isTestWord(word) || isBuildWord(word);
 }
 
-/** True for "prod", "--env=prod" and "STAGE=prod". */
+/** True for "prod", "--env=prod", "STAGE=prod" and an address that is not on this computer. */
 function saysPlace(word: string): boolean {
-  return PLACE_WORD.test(word.slice(word.lastIndexOf("=") + 1));
+  return PLACE_WORD.test(word.slice(word.lastIndexOf("=") + 1)) || PLACE_ADDRESS.test(word);
 }
 
 /** True where "release", when it is one of these words, says how something is built. */
@@ -565,6 +567,34 @@ export function bareCommand(words: readonly string[]): BareCommand {
   return { settings, words: bare };
 }
 
+/** Start it as someone else. */
+const AS_SOMEONE_ELSE: ReadonlySet<string> = new Set(["doas", "sudo"]);
+
+/** A deed, and what it was told beyond that. */
+export interface ToldDeed {
+  readonly words: readonly string[];
+  readonly told: readonly string[];
+}
+
+/**
+ * Takes apart what a command does and what may as well be left out or put another way when the
+ * same is done again: who does it, and more words for something that is named as a deed already
+ * ("git push origin main", "npm publish --access public"). A script run by any package manager is
+ * the same script.
+ */
+export function toldApart(command: readonly string[]): ToldDeed {
+  const inner = unwrapped(command, AS_SOMEONE_ELSE)?.words ?? command;
+  const by = command.slice(0, command.length - inner.length);
+  const [first = "", ...args] = inner;
+  const isScript = PACKAGE_RUNNERS.has(programName(first));
+  const rest = isScript && /^run(?:-script)?$/.test(args[0] ?? "") ? args.slice(1) : args;
+  const [verb = "", ...more] = rest;
+  const words = [isScript ? "npm" : first];
+  return !isOption(verb) && saysMore(verb) && !INTERPRETERS.has(programName(first))
+    ? { words: [...words, verb], told: [...by, ...more] }
+    : { words: [...words, ...rest], told: by };
+}
+
 /** The command a launcher starts, or null when `program` is none. */
 function launchedBy(program: string, args: readonly string[]): readonly string[] | null {
   if (LAUNCHERS.has(program)) return fromFirstOperand(args);
@@ -654,7 +684,6 @@ function removedFolders(program: string, args: readonly string[]): string[] {
 
 /** True for a program that leaves things as they are when it is run again just so. */
 function isRepeatable(program: string, args: readonly string[]): boolean {
-  if (CHECKING_PROGRAMS.has(program)) return true;
   switch (program) {
     case "cmake":
       return !args.some((arg) => /^(?:-P|--install|install)$/.test(arg));
@@ -678,6 +707,7 @@ function isRepeatable(program: string, args: readonly string[]): boolean {
 
 /** The kind of a program that does more than look, by what it is and what it is told. */
 function programKind(program: string, args: readonly string[]): CommandKind {
+  if (CHECKING_PROGRAMS.has(program)) return args.some(saysPlace) ? "unsure" : "again";
   if (isRepeatable(program, args)) return "again";
   if (BUILDING_PROGRAMS.has(program)) return buildKind(args);
   if (SESSION_RUNNERS.has(program)) return sessionsKind(args);
