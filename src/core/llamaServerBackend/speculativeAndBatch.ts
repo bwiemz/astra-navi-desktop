@@ -3,6 +3,7 @@ import { readFile, stat } from "node:fs/promises";
 import { basename, parse, resolve, sep } from "node:path";
 import {
   isSafeDraftModelGgufPath,
+  pinnedDraftLaunchShape,
   resolveSpeculativeDecodingArgs,
   type SpeculativeDecodingMode,
 } from "../kvCompression.ts";
@@ -11,6 +12,7 @@ import {
   resolveMtpLaunchConfig,
   resolveSpeculativeDraftForModel,
   SPECULATIVE_DRAFT_VRAM_RESERVE_GB,
+  speculativeDraftVramGb,
   type BrainModel,
   type LlamaCliKvPrecision,
   type SpeculativeDraftSpecType,
@@ -42,6 +44,12 @@ export const PERF_ENGINE_DEFAULTS = {
   tightVramBatchSize: 1024,
   /** Graceful scale-down micro-batch size (`-ub`) on <= 8 GB VRAM cards. */
   tightVramUbatchSize: 512,
+  /**
+   * Free card memory beside the brain below which the micro-batch drops to 512 on bigger cards
+   * too: the 1.5 GiB reserve plus her voice and the picture reader, which load after the brain.
+   * Measured on the card, 512 and 1024 read a prompt equally fast and 512 takes 116 MiB less.
+   */
+  roomyVramSpareBytes: 6 * GIB,
   /** Hard VRAM ceiling (8.5 GiB) at or below which GPU draft/MTP models are strictly blocked. */
   tightVramCeilingBytes: Math.round(8.5 * GIB),
   /** Additional GPU VRAM headroom required to safely activate native `--spec-type draft-mtp`. */
@@ -310,6 +318,39 @@ export interface PrefillBatchAndCacheReuseResolution {
 }
 
 /**
+ * The main micro-batch (`-ub`) for a brain on the graphics card: 512 where memory is tight, 1024
+ * where there is plenty. Shared by the launcher and the hardware tuner.
+ */
+export function resolveGpuUbatchSize(input: {
+  readonly totalVramBytes: number | null | undefined;
+  readonly freeVramBytes?: number | null;
+  /** What the brain itself is estimated to take; without it only the card's size decides. */
+  readonly brainVramBytes?: number | null;
+  /**
+   * The brain reads pictures itself. The server caps a picture's detail at the micro-batch for
+   * models that read it in one go, so the smaller one would cost sharpness there.
+   */
+  readonly readsPictures?: boolean;
+}): number {
+  const total = positiveBytes(input.totalVramBytes);
+  if (total !== null && total <= PERF_ENGINE_DEFAULTS.tightVramCeilingBytes) {
+    return PERF_ENGINE_DEFAULTS.tightVramUbatchSize;
+  }
+  const brain = positiveBytes(input.brainVramBytes);
+  const available = Math.min(total ?? Infinity, positiveBytes(input.freeVramBytes) ?? Infinity);
+  if (input.readsPictures === true || brain === null || !Number.isFinite(available)) {
+    return PERF_ENGINE_DEFAULTS.gpuUbatchSize;
+  }
+  return available - brain < PERF_ENGINE_DEFAULTS.roomyVramSpareBytes
+    ? PERF_ENGINE_DEFAULTS.tightVramUbatchSize
+    : PERF_ENGINE_DEFAULTS.gpuUbatchSize;
+}
+
+function positiveBytes(value: number | null | undefined): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/**
  * Resolves probed-only prefill batching (`-b`, `-ub`) and suffix KV reuse (`--cache-reuse`),
  * scaling down gracefully on `<= 8 GB` cards and omitting any flag not advertised by `--help`.
  */
@@ -317,6 +358,10 @@ export function resolvePrefillBatchAndCacheReuseArgs(input: {
   readonly capabilities: LlamaServerCapabilities | null;
   readonly gpuLayers: string;
   readonly totalVramBytes?: number | null;
+  readonly freeVramBytes?: number | null;
+  /** Estimated VRAM of the whole launch (`resolveGpuUbatchSize`). */
+  readonly brainVramBytes?: number | null;
+  readonly readsPictures?: boolean;
   readonly cacheRamMb: number;
   readonly modelMeta?: Partial<Pick<BrainModel, "fileName" | "label" | "attentionLayout">> | null;
   readonly modelId?: string;
@@ -362,9 +407,7 @@ export function resolvePrefillBatchAndCacheReuseArgs(input: {
         ? Math.min(batchSize ?? 4096, Math.trunc(input.ubatchSizeOverride))
         : isCpu
           ? null
-          : tightVram
-            ? PERF_ENGINE_DEFAULTS.tightVramUbatchSize
-            : PERF_ENGINE_DEFAULTS.gpuUbatchSize;
+          : resolveGpuUbatchSize(input);
     if (resolvedUbatch !== null) {
       ubatchSize = resolvedUbatch;
       args.push("-ub", String(resolvedUbatch));
@@ -443,6 +486,8 @@ export interface AutoSpeculativePlanResult {
   readonly mtpDraftTokens: number;
   readonly draftModelPath: string | null;
   readonly draftGpuLayers: number | "all" | "auto" | "0" | null;
+  /** `--spec-draft-n-ubatch` among `cliArgs`; absent when the draft inherits the main `-ub`. */
+  readonly draftUbatchSize?: number | null;
   readonly cliArgs: string[];
   readonly blockedByVramBudget: boolean;
   readonly reason: string;
@@ -565,7 +610,18 @@ export function resolveAutoLosslessSpeculativePlan(
   if (draftCandidatePath) {
     const pin = findPinnedSpeculativeDraftByFileName(draftCandidatePath);
     draftCandidateSpecType = draftCandidateSpecType ?? pin?.specType ?? "draft-simple";
-    draftCandidateVramBytes = Math.round((pin?.vramGb ?? 0.9) * GIB);
+    draftCandidateVramBytes = Math.round(
+      (pin
+        ? speculativeDraftVramGb(
+            pin,
+            pinnedDraftLaunchShape(pin, {
+              capabilities: caps,
+              parallelSlots: input.parallelSlots,
+              draftTokens: input.config.mtpDraftTokens ?? draftRecommendedMax ?? undefined,
+            }),
+          )
+        : 0.9) * GIB,
+    );
     draftRecommendedMax = draftRecommendedMax ?? pin?.recommendedDraftMax ?? PERF_ENGINE_DEFAULTS.simpleDraftTokens;
     draftRecommendedPMin = draftRecommendedPMin ?? pin?.recommendedDraftPMin ?? null;
   } else if (
@@ -586,12 +642,18 @@ export function resolveAutoLosslessSpeculativePlan(
       {
         totalVramBytes: input.totalVramBytes ?? null,
         requireOnDisk: true,
+        launchShape: (asset) =>
+          pinnedDraftLaunchShape(asset, {
+            capabilities: caps,
+            parallelSlots: input.parallelSlots,
+            draftTokens: input.config.mtpDraftTokens,
+          }),
       },
     );
     if (matched && matched.onDisk && matched.fitsVram) {
       draftCandidatePath = matched.draftPath;
       draftCandidateSpecType = matched.specType;
-      draftCandidateVramBytes = Math.round(matched.asset.vramGb * GIB);
+      draftCandidateVramBytes = matched.draftVramBytes;
       draftRecommendedMax = matched.recommendedDraftMax;
       draftRecommendedPMin = matched.recommendedDraftPMin ?? null;
     }
@@ -636,6 +698,7 @@ export function resolveAutoLosslessSpeculativePlan(
       draftPMin: input.config.specDraftPMin ?? null,
       draftGpuLayers,
       draftSampling: PERF_ENGINE_DEFAULTS.specDraftSampling,
+      parallelSlots: input.parallelSlots,
       capabilities: caps,
     });
     if (res.activeMode === "none") return null;
@@ -646,6 +709,7 @@ export function resolveAutoLosslessSpeculativePlan(
       mtpDraftTokens: resolvedDflashMax,
       draftModelPath: draftCandidatePath,
       draftGpuLayers,
+      draftUbatchSize: res.draftUbatchSize ?? null,
       cliArgs: res.cliArgs,
       blockedByVramBudget: false,
       reason: res.reason,
@@ -834,6 +898,9 @@ export async function resolveAndVerifyPreSpawnDraft(input: {
   readonly modelsDir: string;
   readonly totalVramBytes: number | null;
   readonly freeVramBytes: number | null;
+  readonly capabilities: LlamaServerCapabilities | null;
+  readonly parallelSlots: number;
+  readonly draftTokens?: number;
 }): Promise<PreSpawnDraftResolution> {
   const empty: PreSpawnDraftResolution = {
     verifiedDraftModelPath: null,
@@ -869,6 +936,7 @@ export async function resolveAndVerifyPreSpawnDraft(input: {
       {
         totalVramBytes: input.totalVramBytes,
         requireOnDisk: true,
+        launchShape: (asset) => pinnedDraftLaunchShape(asset, input),
       },
     );
     if (matched && matched.onDisk && matched.fitsVram) {

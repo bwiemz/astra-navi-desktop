@@ -5,6 +5,7 @@ import {
   estimateHybridKvCacheBreakdown,
   findCatalogEntry,
   findPinnedSpeculativeDraftByFileName,
+  speculativeDraftVramGb,
   type BrainModel,
   type LlamaCliKvPrecision,
 } from "../models.ts";
@@ -42,6 +43,26 @@ export function resolveDefaultCacheRamMb(hostRamBytes: number = totalmem()): num
   if (safeBytes <= 32 * GIB) return 2048;
   return 4096;
 }
+
+/**
+ * How many recurrent-state checkpoints (`--ctx-checkpoints`) each slot of a hybrid model keeps
+ * when no setting says so. Each is a whole state in host RAM (measured 50 MiB for the 9B brain,
+ * 140 MiB with its draft). Replayed long, mixed and tool chats read nothing again with 16 that
+ * the server's own 32 would have kept. With 12 only the tool chat did, 1 % more; with 8 up to
+ * 20 %, so 8 is left to machines that have no memory to give:
+ * - `<= 8 GiB` host RAM  -> 8
+ * - `<= 16 GiB` host RAM -> 12
+ * - `> 16 GiB` host RAM  -> 16
+ */
+export function resolveDefaultCtxCheckpoints(hostRamBytes: number = totalmem()): number {
+  const safeBytes = Number.isFinite(hostRamBytes) && hostRamBytes > 0 ? hostRamBytes : 16 * GIB;
+  if (safeBytes <= 8 * GIB) return 8;
+  if (safeBytes <= 16 * GIB) return 12;
+  return 16;
+}
+
+/** What a draft adds to each checkpoint: its own sliding window (measured 89 MiB for the 9B pair). */
+const DRAFT_CHECKPOINT_STATE_BYTES = 96 * MIB;
 
 const KV_PRECISION_BYTE_FACTOR: Readonly<Record<LlamaCliKvPrecision, number>> = {
   f16: 1.0,
@@ -290,7 +311,17 @@ export function estimateManagedLlamaResourceFootprint(
     }
     const pinnedDraft = findPinnedSpeculativeDraftByFileName(input.draftModelPath);
     const draftKvScratchBytes = pinnedDraft
-      ? Math.max(128 * MIB, Math.round(pinnedDraft.vramGb * GIB - pinnedDraft.sizeBytes))
+      ? Math.max(
+          128 * MIB,
+          Math.round(
+            speculativeDraftVramGb(pinnedDraft, {
+              draftUbatchSize: input.draftUbatchSize ?? null,
+              parallelSlots: effectiveSlots,
+            }) *
+              GIB -
+              pinnedDraft.sizeBytes,
+          ),
+        )
       : 192 * MIB;
     const totalDraftBytes = Math.max(0, Math.round(rawDraftBytes)) + draftKvScratchBytes;
     if (draftOnGpu) {
@@ -302,6 +333,17 @@ export function estimateManagedLlamaResourceFootprint(
 
   // Host prompt-cache RAM (`--cache-ram <MiB>`) always lives in CPU RAM.
   const cacheRamBytes = Math.max(0, Math.round(input.cacheRamMb)) * MIB;
+  // Recurrent-state checkpoints (`--ctx-checkpoints`) live in CPU RAM too, up to this many per slot.
+  // A hybrid model of the user's own has no catalog entry: it counts like the 9B brain.
+  const recurrentStateBytes = catalogModel
+    ? (catalogModel.attentionLayout?.recurrentStateBytes ?? 0)
+    : 64 * MIB;
+  const ctxCheckpointRamBytes =
+    recurrentStateBytes > 0
+      ? effectiveSlots *
+        Math.max(0, Math.trunc(input.ctxCheckpoints ?? 0)) *
+        (recurrentStateBytes + (input.draftModelPath ? DRAFT_CHECKPOINT_STATE_BYTES : 0))
+      : 0;
   const runtimeOverheadVramBytes = isCpu ? 0 : 384 * MIB;
   const runtimeOverheadRamBytes = 256 * MIB;
 
@@ -324,6 +366,7 @@ export function estimateManagedLlamaResourceFootprint(
       : modelWeightsRamBytes) +
     draftModelRamBytes +
     cacheRamBytes +
+    ctxCheckpointRamBytes +
     runtimeOverheadRamBytes;
 
   return {
@@ -339,6 +382,7 @@ export function estimateManagedLlamaResourceFootprint(
       vitScratchBytes,
       audioEncoderScratchBytes,
       cacheRamBytes,
+      ctxCheckpointRamBytes,
       runtimeOverheadVramBytes,
       runtimeOverheadRamBytes,
     },

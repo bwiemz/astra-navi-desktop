@@ -68,6 +68,7 @@ import {
   normalizeGpuLayers,
   parseLlamaServerHelpOutput as parseLlamaServerHelpOutputImpl,
   probeLlamaServerCapabilities,
+  resolveParallelSlots,
   validateControlVectorLayerRange as validateControlVectorLayerRangeImpl,
   verifyManagedLoraFile,
 } from "./llamaServerBackend/capabilitiesAndArgs.ts";
@@ -250,6 +251,7 @@ export {
   DEFAULT_LLAMA_REPEAT_PENALTY,
   DEFAULT_MANAGED_LLAMA_SERVER_CONFIG,
   DEFAULT_MID_CHAT_YIELD_GRACE_MS,
+  DEFAULT_PARALLEL_SLOTS,
   DEFAULT_REASONING_BUDGET,
   DEFAULT_REASONING_BUDGET_MESSAGE,
   DEFAULT_YIELD_COOLDOWN_MS,
@@ -1034,7 +1036,7 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
       cpuMoeLayers: desiredCpuMoe,
       moeTensorOverride: cfg.moeTensorOverride ?? null,
       cacheRamMb: cfg.cacheRamMb ?? resolveDefaultCacheRamMb(hostRamBytes),
-      parallelSlots: cfg.parallelSlots ?? 2,
+      parallelSlots: resolveParallelSlots(cfg.parallelSlots),
       enableJinja: cfg.enableJinja !== false,
       reasoningBudget: cfg.reasoningBudget ?? "auto",
       reasoningBudgetMessage: cfg.reasoningBudgetMessage ?? "auto",
@@ -1219,6 +1221,9 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
         modelsDir,
         totalVramBytes,
         freeVramBytes,
+        capabilities,
+        parallelSlots: resolveParallelSlots(cfg.parallelSlots),
+        ...(cfg.mtpDraftTokens !== undefined ? { draftTokens: cfg.mtpDraftTokens } : {}),
       });
       const draftRejectReason = draftCheck.rejectReason;
       if (draftRejectReason) {
@@ -1432,6 +1437,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
           mtpEnabled: built.mtpEnabled,
           draftModelPath: built.activeDraftModelPath,
           draftGpuLayers: cfg.draftGpuLayers ?? 99,
+          draftUbatchSize: built.draftUbatchSize,
+          ctxCheckpoints: built.ctxCheckpoints,
           specType: built.activeSpecType,
           cpuMoeLayers: built.cpuMoeLayers,
           moeTensorOverride: built.moeOffloadBlockedByHostRam ? null : (cfg.moeTensorOverride ?? null),
@@ -1496,6 +1503,8 @@ export class ManagedLlamaServerBackend implements ProviderAdapter, VisionDescrib
     mtpEnabled: boolean;
     draftModelPath?: string | null;
     draftGpuLayers?: number | "all" | "auto" | "0" | null;
+    draftUbatchSize?: number | null;
+    ctxCheckpoints?: number | null;
     specType?: string | null;
     cpuMoeLayers: number | null;
     moeTensorOverride: string | null;
