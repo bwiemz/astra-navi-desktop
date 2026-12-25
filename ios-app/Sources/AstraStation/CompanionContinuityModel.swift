@@ -23,6 +23,8 @@ final class CompanionContinuityModel: ObservableObject {
 
     private let client: WatchApprovalClient
     private let store: StationCredentialStore
+    /// Which pairing the card and the ideas above are from. An answer to them goes there.
+    private var shown: PairedStation?
 
     init(client: WatchApprovalClient = WatchApprovalClient(), store: StationCredentialStore = .shared) {
         self.client = client
@@ -42,6 +44,7 @@ final class CompanionContinuityModel: ObservableObject {
         busyProposals = []
         proposalNotes = [:]
         proposalNotice = nil
+        shown = nil
     }
 
     // MARK: - going on from the PC
@@ -49,9 +52,10 @@ final class CompanionContinuityModel: ObservableObject {
     /// Returns what waits now, so the widget can be told the same.
     @discardableResult
     func refreshPending() async -> PendingHandoffCard? {
-        let pairing = await store.pairingNumber
-        let outcome = await client.fetchPendingHandoff(using: store)
-        guard await store.pairingNumber == pairing, case let .ok(answer) = outcome else { return nil }
+        let station = await store.paired
+        let outcome = await client.fetchPendingHandoff(using: station)
+        guard await station.isCurrent, case let .ok(answer) = outcome else { return nil }
+        shown = station
         pendingHandoff = answer.pending
         return answer.pending
     }
@@ -62,14 +66,13 @@ final class CompanionContinuityModel: ObservableObject {
 
     /// Takes over what was left open. True when there is something to show for it.
     func claim(_ card: PendingHandoffCard) async -> Bool {
-        guard !isLoadingThread else { return false }
+        guard !isLoadingThread, let station = shown else { return false }
         isLoadingThread = true
         threadNotice = nil
         isThreadBlocked = false
-        let pairing = await store.pairingNumber
-        let outcome = await client.claimHandoff(ticketId: card.id, endpoint: .mobile, using: store)
+        let outcome = await client.claimHandoff(ticketId: card.id, endpoint: .mobile, using: station)
         isLoadingThread = false
-        guard await store.pairingNumber == pairing else { return false }
+        guard await station.isCurrent else { return false }
         switch outcome {
         case let .claimed(answer):
             pendingHandoff = nil
@@ -100,10 +103,11 @@ final class CompanionContinuityModel: ObservableObject {
         guard !isLoadingThread else { return }
         isLoadingThread = true
         threadNotice = nil
-        let pairing = await store.pairingNumber
-        let outcome = await client.fetchHandoffThread(using: store)
+        let station = await store.paired
+        let outcome = await client.fetchHandoffThread(using: station)
         isLoadingThread = false
-        guard await store.pairingNumber == pairing else { return }
+        guard await station.isCurrent else { return }
+        shown = station
         switch outcome {
         case let .ok(answer):
             turns = answer.turns
@@ -129,17 +133,19 @@ final class CompanionContinuityModel: ObservableObject {
 
     // MARK: - her other ideas
 
-    func take(_ waiting: [HybridRecoveryProposal]) {
+    func take(_ waiting: [HybridRecoveryProposal], of station: PairedStation) {
+        shown = station
         proposals = waiting.filter { $0.status == .pending }
     }
 
     func refreshProposals() async {
         guard !isLoadingProposals else { return }
         isLoadingProposals = true
-        let pairing = await store.pairingNumber
-        let result = await client.fetchMissionInbox(using: store)
+        let station = await store.paired
+        let result = await client.fetchMissionInbox(using: station)
         isLoadingProposals = false
-        guard await store.pairingNumber == pairing else { return }
+        guard await station.isCurrent else { return }
+        shown = station
         switch result {
         case let .success(answer):
             proposals = answer.inbox.pendingRecoveryProposals
@@ -152,28 +158,26 @@ final class CompanionContinuityModel: ObservableObject {
 
     func decide(_ proposal: HybridRecoveryProposal, allow: Bool) async {
         let id = proposal.proposalId
-        guard !busyProposals.contains(id) else { return }
+        guard !busyProposals.contains(id), let station = shown else { return }
         busyProposals.insert(id)
         proposalNotes[id] = nil
         defer { busyProposals.remove(id) }
-        let pairing = await store.pairingNumber
 
         // The client refuses what only the PC may decide before anything is sent.
-        var result = await client.decideRecovery(proposal: proposal, allow: allow, using: store)
+        var result = await client.decideRecovery(proposal: proposal, allow: allow, using: station)
         if case .failure(.freshBiometricRequired) = result {
             let confirmed = await BiometricStepUpManager.shared.performStepUpRefresh(
                 reason: "Confirm that it's you, to answer step \(proposal.stepNumber).",
-                using: store
+                using: station
             )
-            // An answer to a question of one PC is not for another.
-            guard await store.pairingNumber == pairing else { return }
+            guard await station.isCurrent else { return }
             guard case .refreshed = confirmed else {
                 proposalNotes[id] = Self.words(for: confirmed)
                 return
             }
-            result = await client.decideRecovery(proposal: proposal, allow: allow, using: store)
+            result = await client.decideRecovery(proposal: proposal, allow: allow, using: station)
         }
-        guard await store.pairingNumber == pairing else { return }
+        guard await station.isCurrent else { return }
 
         switch result {
         case let .success(answer):

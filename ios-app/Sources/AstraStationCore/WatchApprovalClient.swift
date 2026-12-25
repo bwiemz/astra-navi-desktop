@@ -167,15 +167,22 @@ public actor WatchApprovalClient {
         inFlightApprovalIds.insert(id)
         defer { inFlightApprovalIds.remove(id) }
 
+        /// The answer waits in the queue, if there is one and the PC it was given to is still
+        /// the paired one.
+        func kept(after sent: StationCredentials) async -> ApprovalSubmitOutcome? {
+            guard let queued = await fallbackOutbox?.enqueueApproval(
+                id: id, allow: allow, title: title, after: sent, from: source
+            ) else {
+                return nil
+            }
+            return .queuedOffline(queued)
+        }
+
         guard var credentials = await source.credentials() else {
             return .unpaired
         }
         if credentials.session == nil {
-            if let fallbackOutbox,
-               let queued = await fallbackOutbox.enqueueApproval(id: id, allow: allow, title: title)
-            {
-                return .queuedOffline(queued)
-            }
+            if let waiting = await kept(after: credentials) { return waiting }
             return .signInRequired(OfflineOutboxQueue.signInNotice)
         }
 
@@ -197,21 +204,13 @@ public actor WatchApprovalClient {
             do {
                 let (body, response) = try await pinnedSession.data(for: request)
                 guard let answered = response as? HTTPURLResponse else {
-                    if let fallbackOutbox,
-                       let queued = await fallbackOutbox.enqueueApproval(id: id, allow: allow, title: title)
-                    {
-                        return .queuedOffline(queued)
-                    }
+                    if let waiting = await kept(after: credentials) { return waiting }
                     return .unreachable("Invalid HTTP response from Station.")
                 }
                 data = body
                 http = answered
             } catch {
-                if let fallbackOutbox,
-                   let queued = await fallbackOutbox.enqueueApproval(id: id, allow: allow, title: title)
-                {
-                    return .queuedOffline(queued)
-                }
+                if let waiting = await kept(after: credentials) { return waiting }
                 return .unreachable(error.localizedDescription)
             }
 
@@ -251,22 +250,14 @@ public actor WatchApprovalClient {
                     credentials = fresh
                     continue
                 }
-                if let fallbackOutbox,
-                   let queued = await fallbackOutbox.enqueueApproval(id: id, allow: allow, title: title)
-                {
-                    return .queuedOffline(queued)
-                }
+                if let waiting = await kept(after: credentials) { return waiting }
                 return .signInRequired(OfflineOutboxQueue.refusalReason(from: data, status: http.statusCode))
             }
 
             let reason = OfflineOutboxQueue.refusalReason(from: data, status: http.statusCode)
             let answer = OfflineOutboxQueue.answer(forStatus: http.statusCode, need: need)
             if answer == .later {
-                if let fallbackOutbox,
-                   let queued = await fallbackOutbox.enqueueApproval(id: id, allow: allow, title: title)
-                {
-                    return .queuedOffline(queued)
-                }
+                if let waiting = await kept(after: credentials) { return waiting }
                 if http.statusCode == 401 || need != nil {
                     return .signInRequired(reason)
                 }
@@ -285,12 +276,24 @@ public actor WatchApprovalClient {
         transport: StationTransport = .pinned
     ) async -> OfflineTurnSyncOutcome {
         guard !turns.isEmpty else { return .empty }
-        guard var credentials = await source.credentials() else {
+        guard let credentials = await source.credentials() else {
             return .unpaired
         }
-        guard credentials.session != nil else {
+        return await sync(turns, deviceId: deviceId, with: credentials, renewedBy: source, transport: transport)
+    }
+
+    /// `turns` belong to the PC of `first`: they go there and nowhere else.
+    private func sync(
+        _ turns: [OfflineTurnPayload],
+        deviceId: String?,
+        with first: StationCredentials,
+        renewedBy source: any StationSessionSource,
+        transport: StationTransport
+    ) async -> OfflineTurnSyncOutcome {
+        guard first.session != nil else {
             return .signInRequired(OfflineOutboxQueue.signInNotice)
         }
+        var credentials = first
 
         var payload: [String: Any] = [
             "turns": turns.map { $0.toJSONObject() },
@@ -363,9 +366,17 @@ public actor WatchApprovalClient {
         using source: any StationSessionSource,
         transport: StationTransport = .pinned
     ) async -> OfflineTurnSyncOutcome {
-        let pending = await outbox.pendingOfflineTurns()
+        guard await !outbox.pendingOfflineTurns().isEmpty else { return .empty }
+        guard let credentials = await source.credentials() else { return .unpaired }
+        let pending = await outbox.pendingOfflineTurns(for: credentials.pin)
         guard !pending.isEmpty else { return .empty }
-        let outcome = await syncOfflineTurns(pending, deviceId: deviceId, using: source, transport: transport)
+        let outcome = await sync(
+            pending,
+            deviceId: deviceId,
+            with: credentials,
+            renewedBy: source,
+            transport: transport
+        )
         if case let .synced(response) = outcome, !response.syncedTurnIds.isEmpty {
             await outbox.removeOfflineTurns(ids: Set(response.syncedTurnIds))
         }

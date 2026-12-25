@@ -5,6 +5,9 @@ import Foundation
 /// Stores pending user utterances or voice-note transcripts locally while away from home
 /// Wi-Fi, and sends them to the paired Station only: over a connection pinned to the
 /// certificate stored at pairing, as the paired device, under a signed-in session.
+///
+/// Every item names the PC it is for. It is sent to that one, and it is kept only while that
+/// pairing lasts.
 public actor OfflineOutboxQueue {
     /// The app's one queue, over the default file. Everything in the app that queues or
     /// sends uses this, so two copies never overwrite each other's file.
@@ -28,6 +31,9 @@ public actor OfflineOutboxQueue {
         public let approvalAllow: Bool?
         public let offlineTurn: OfflineTurnPayload?
         public let createdAt: Date
+        /// The certificate fingerprint of the PC it is for. Nil when no PC was paired yet, and
+        /// for what an earlier build kept: those wait for whichever comes.
+        public let station: String?
 
         public init(
             id: UUID = UUID(),
@@ -38,7 +44,8 @@ public actor OfflineOutboxQueue {
             approvalId: String? = nil,
             approvalAllow: Bool? = nil,
             offlineTurn: OfflineTurnPayload? = nil,
-            createdAt: Date = Date()
+            createdAt: Date = Date(),
+            station: String? = nil
         ) {
             self.id = id
             self.kind = kind
@@ -49,6 +56,11 @@ public actor OfflineOutboxQueue {
             self.approvalAllow = approvalAllow
             self.offlineTurn = offlineTurn
             self.createdAt = createdAt
+            self.station = station
+        }
+
+        func isFor(_ pin: StationPin) -> Bool {
+            station == nil || station == pin.hex
         }
     }
 
@@ -77,11 +89,72 @@ public actor OfflineOutboxQueue {
         }
     }
 
+    // MARK: - keeping something for one PC
+
+    /// Keeps words for the PC they were said to. Nil, and nothing of them stays, when they are
+    /// empty or that pairing is over.
     public func enqueue(
         _ rawText: String,
         kind: EntryKind = .say,
+        for station: PairedStation
+    ) async -> OutboxItem? {
+        await keep(enqueue(rawText, kind: kind, pin: station.pin)) { await station.isCurrent }
+    }
+
+    /// Keeps an answer to a question of the PC that asked it. Nil as above.
+    public func enqueueApproval(
+        id approvalId: String,
+        allow: Bool,
+        title: String = "Mission approval",
+        for station: PairedStation
+    ) async -> OutboxItem? {
+        await keep(enqueueApproval(id: approvalId, allow: allow, title: title, pin: station.pin)) {
+            await station.isCurrent
+        }
+    }
+
+    /// Keeps a turn that was talked without the PC, for the PC it is to be told to. Nil as above.
+    public func enqueueOfflineTurn(_ turn: OfflineTurnPayload, for station: PairedStation) async -> OutboxItem? {
+        await keep(enqueueOfflineTurn(turn, pin: station.pin)) { await station.isCurrent }
+    }
+
+    /// The same for what was sent and didn't get through: only while `source` still gives the PC
+    /// it was sent to.
+    func enqueue(
+        _ text: String,
+        after sent: StationCredentials,
+        from source: any StationSessionSource
+    ) async -> OutboxItem? {
+        await keep(enqueue(text, pin: sent.pin)) { await source.credentials()?.pin == sent.pin }
+    }
+
+    func enqueueApproval(
+        id: String,
+        allow: Bool,
+        title: String,
+        after sent: StationCredentials,
+        from source: any StationSessionSource
+    ) async -> OutboxItem? {
+        await keep(enqueueApproval(id: id, allow: allow, title: title, pin: sent.pin)) {
+            await source.credentials()?.pin == sent.pin
+        }
+    }
+
+    /// Asked once the item is in the queue: a pairing that ends after the answer empties the
+    /// queue after it too, so nothing is missed in between.
+    private func keep(_ item: OutboxItem?, while lasts: () async -> Bool) async -> OutboxItem? {
+        guard let item else { return nil }
+        if await lasts() { return item }
+        remove(id: item.id)
+        return nil
+    }
+
+    func enqueue(
+        _ rawText: String,
+        kind: EntryKind = .say,
         commandName: String? = nil,
-        commandArgs: [String: String]? = nil
+        commandArgs: [String: String]? = nil,
+        pin: StationPin? = nil
     ) -> OutboxItem? {
         let clean = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return nil }
@@ -92,7 +165,8 @@ public actor OfflineOutboxQueue {
             kind: kind,
             text: clipped,
             commandName: (name?.isEmpty ?? true) ? nil : name,
-            commandArgs: commandArgs
+            commandArgs: commandArgs,
+            station: pin?.hex
         )
         items.append(item)
         if items.count > maxItems {
@@ -104,10 +178,11 @@ public actor OfflineOutboxQueue {
 
     /// Queues a one-tap Watch/iOS approval decision for offline retry, deduplicated by `id`.
     /// Rejects malformed approval IDs fail-closed.
-    public func enqueueApproval(
+    func enqueueApproval(
         id approvalId: String,
         allow: Bool,
-        title: String = "Mission approval"
+        title: String = "Mission approval",
+        pin: StationPin? = nil
     ) -> OutboxItem? {
         guard ApprovalCard.isValidApprovalId(approvalId) else { return nil }
         let label = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -119,7 +194,8 @@ public actor OfflineOutboxQueue {
             kind: .approval,
             text: displayText,
             approvalId: approvalId,
-            approvalAllow: allow
+            approvalAllow: allow,
+            station: pin?.hex
         )
         items.append(item)
         if items.count > maxItems {
@@ -130,7 +206,7 @@ public actor OfflineOutboxQueue {
     }
 
     /// Queues an offline conversation turn for `POST /api/sync/offline-turns`, deduplicated by `turn.id`.
-    public func enqueueOfflineTurn(_ turn: OfflineTurnPayload) -> OutboxItem? {
+    func enqueueOfflineTurn(_ turn: OfflineTurnPayload, pin: StationPin? = nil) -> OutboxItem? {
         let cleanId = turn.id.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanSaid = turn.said.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanReply = turn.reply.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -141,7 +217,8 @@ public actor OfflineOutboxQueue {
         let item = OutboxItem(
             kind: .offlineTurn,
             text: String(cleanSaid.prefix(200)),
-            offlineTurn: turn
+            offlineTurn: turn,
+            station: pin?.hex
         )
         items.append(item)
         if items.count > maxItems {
@@ -154,6 +231,11 @@ public actor OfflineOutboxQueue {
     /// Returns all currently queued offline conversation turns in FIFO order.
     public func pendingOfflineTurns() -> [OfflineTurnPayload] {
         items.compactMap { $0.kind == .offlineTurn ? $0.offlineTurn : nil }
+    }
+
+    /// Those of them that are for the PC with this certificate.
+    func pendingOfflineTurns(for pin: StationPin) -> [OfflineTurnPayload] {
+        items.compactMap { $0.kind == .offlineTurn && $0.isFor(pin) ? $0.offlineTurn : nil }
     }
 
     /// Removes offline turns whose IDs were acknowledged by `POST /api/sync/offline-turns`.
@@ -179,6 +261,14 @@ public actor OfflineOutboxQueue {
     public func removeAll() {
         guard !items.isEmpty else { return }
         items.removeAll()
+        persist()
+    }
+
+    /// Drops what waits for another PC than this one. It missed the end of that pairing: the app
+    /// was stopped, or the file could not be read because the device was locked.
+    func drop(notFor pin: StationPin) {
+        guard items.contains(where: { !$0.isFor(pin) }) else { return }
+        items.removeAll { !$0.isFor(pin) }
         persist()
     }
 
@@ -290,6 +380,7 @@ public actor OfflineOutboxQueue {
             result.heldBack = Self.signInNotice
             return result
         }
+        drop(notFor: credentials.pin)
         let pinnedSession = transport.makeSession(credentials.pin)
         defer { pinnedSession.finishTasksAndInvalidate() }
         var askedToSignInAgain = false

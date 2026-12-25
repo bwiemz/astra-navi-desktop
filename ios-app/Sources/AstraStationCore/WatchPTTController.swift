@@ -187,7 +187,7 @@ public actor WatchPTTController {
         }
         if credentials.session == nil {
             if let fallbackOutbox, let text = offlineFallbackText,
-               let queued = await fallbackOutbox.enqueue(text, kind: .say)
+               let queued = await fallbackOutbox.enqueue(text, after: credentials, from: source)
             {
                 return .queuedOffline(queued)
             }
@@ -211,7 +211,9 @@ public actor WatchPTTController {
                     return await fallbackOrUnreachable(
                         "Invalid HTTP response from Station.",
                         text: offlineFallbackText,
-                        outbox: fallbackOutbox
+                        outbox: fallbackOutbox,
+                        after: credentials,
+                        from: source
                     )
                 }
                 data = body
@@ -220,7 +222,9 @@ public actor WatchPTTController {
                 return await fallbackOrUnreachable(
                     error.localizedDescription,
                     text: offlineFallbackText,
-                    outbox: fallbackOutbox
+                    outbox: fallbackOutbox,
+                    after: credentials,
+                    from: source
                 )
             }
 
@@ -259,7 +263,9 @@ public actor WatchPTTController {
                 return await fallbackOrUnreachable(
                     reason,
                     text: offlineFallbackText,
-                    outbox: fallbackOutbox
+                    outbox: fallbackOutbox,
+                    after: credentials,
+                    from: source
                 )
             }
             return .refused(status: http.statusCode, reason: reason)
@@ -269,9 +275,11 @@ public actor WatchPTTController {
     private func fallbackOrUnreachable(
         _ reason: String,
         text: String?,
-        outbox: OfflineOutboxQueue?
+        outbox: OfflineOutboxQueue?,
+        after sent: StationCredentials,
+        from source: any StationSessionSource
     ) async -> PTTOutcome {
-        if let outbox, let text, let queued = await outbox.enqueue(text, kind: .say) {
+        if let outbox, let text, let queued = await outbox.enqueue(text, after: sent, from: source) {
             return .queuedOffline(queued)
         }
         return .unreachable(reason)

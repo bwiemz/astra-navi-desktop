@@ -409,6 +409,7 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
         state: "away",
         source: "combined",
         deviceName: "Pixel 9",
+        // Sent by some apps, and not kept.
         bssidHash: "a".repeat(64),
         timestamp: Date.now(),
       },
@@ -417,6 +418,11 @@ describe("Station Companion API end-to-end over live HTTPS", () => {
     expect(awayRes.json["action"]).toBe("lock-dry-run");
     expect(awayRes.json["locked"]).toBe(true);
     expect((awayRes.json["lockAudit"] as Record<string, unknown>)["command"]).toBe("loginctl");
+    const presence = await call(port, "GET", "/api/phone/presence", { token });
+    expect(presence.status).toBe(200);
+    expect(presence.json).toMatchObject({ state: "away", source: "combined", deviceName: "Pixel 9" });
+    expect(presence.json).not.toHaveProperty("bssidHash");
+    expect(JSON.stringify(presence.json)).not.toContain("a".repeat(64));
 
     const homeRes = await call(port, "POST", "/api/phone/presence", {
       token,

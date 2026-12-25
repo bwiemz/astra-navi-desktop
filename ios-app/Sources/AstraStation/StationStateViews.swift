@@ -5,7 +5,7 @@ import SwiftUI
 /// Asks before a PC is paired or replaced, whatever the code or address came from.
 struct PairingQuestionAlert: ViewModifier {
     @ObservedObject var pairing: StationPairingModel
-    /// Only the front-most screen asks; the ones below it stay quiet.
+    /// Only the front-most screen of the open app asks; the ones below it stay quiet.
     let isActive: Bool
     let pairedAddress: String
     let pairedPinHex: String
@@ -16,7 +16,8 @@ struct PairingQuestionAlert: ViewModifier {
             title,
             isPresented: Binding(
                 get: { isActive && pairing.question != nil },
-                set: { shown in if !shown { pairing.question = nil } }
+                // Taken away because it may not be shown just now, it is not answered yet.
+                set: { shown in if !shown, isActive { pairing.question = nil } }
             ),
             presenting: pairing.question
         ) { question in

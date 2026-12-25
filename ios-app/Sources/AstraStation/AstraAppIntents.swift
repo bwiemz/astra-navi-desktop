@@ -14,8 +14,9 @@ public extension Notification.Name {
 
 private enum AstraIntentStationConfig {
     /// Loads non-secret Station pairing metadata (`astra_station_url`, `astra_station_cert_sha256`)
-    /// into `StationCredentialStore.shared` before running an intent over pinned TLS.
-    static func syncAddressAndPin(into store: StationCredentialStore) async {
+    /// into `StationCredentialStore.shared` before running an intent over pinned TLS, and returns
+    /// that pairing: iOS may have started the app for this alone.
+    static func paired() async -> PairedStation {
         let shared = UserDefaults(suiteName: CompanionWidgetSnapshot.appGroupSuite)
         let address =
             shared?.string(forKey: "astra_station_url")
@@ -25,7 +26,8 @@ private enum AstraIntentStationConfig {
             shared?.string(forKey: "astra_station_cert_sha256")
             ?? UserDefaults.standard.string(forKey: "astra_station_cert_sha256")
             ?? ""
-        await store.setStation(address: address, pinHex: pinHex)
+        await StationCredentialStore.shared.setStation(address: address, pinHex: pinHex)
+        return await StationCredentialStore.shared.paired
     }
 }
 
@@ -48,16 +50,12 @@ public struct AskAstraIntent: AppIntent {
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
         let outbox = OfflineOutboxQueue.shared
-        let saved = await outbox.enqueue(prompt)
+        let station = await AstraIntentStationConfig.paired()
+        let saved = await outbox.enqueue(prompt, for: station)
         // Sent only as the app itself would send it: to the paired Station's pinned
         // certificate, as the paired device, under the session of whoever signed in on the
         // Station's page while the app has been open. Without one it stays queued.
-        let store = StationCredentialStore.shared
-        await store.setStation(
-            address: UserDefaults.standard.string(forKey: "astra_station_url") ?? "",
-            pinHex: UserDefaults.standard.string(forKey: "astra_station_cert_sha256") ?? ""
-        )
-        let flushed = await outbox.flush(using: store)
+        let flushed = await outbox.flush(using: station)
         // What the station refused for good is dropped from the queue, and what it held
         // back for a sign-in is still queued: both are said here.
         var said: [String] = []
@@ -85,7 +83,8 @@ public struct QuickVoiceNoteIntent: AppIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        _ = await OfflineOutboxQueue.shared.enqueue("Remember note: \(note)")
+        let station = await AstraIntentStationConfig.paired()
+        _ = await OfflineOutboxQueue.shared.enqueue("Remember note: \(note)", for: station)
         return .result(dialog: "Kept. She hears about it when you are signed in.")
     }
 }
@@ -127,22 +126,20 @@ public struct QuickMissionStatusIntent: AppIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        let store = StationCredentialStore.shared
-        await AstraIntentStationConfig.syncAddressAndPin(into: store)
-        let pairing = await store.pairingNumber
+        let station = await AstraIntentStationConfig.paired()
         let client = WatchApprovalClient()
-        let outcome = await client.fetchCompanionState(requireSession: false, using: store)
+        let outcome = await client.fetchCompanionState(requireSession: false, using: station)
 
         switch outcome {
         case let .ok(state):
             let pendingHandoff: PendingHandoffCard?
-            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: store) {
+            if case let .ok(handoffResp) = await client.fetchPendingHandoff(using: station) {
                 pendingHandoff = handoffResp.pending
             } else {
                 pendingHandoff = nil
             }
             let snapshot = CompanionWidgetSnapshot(from: state, pendingHandoff: pendingHandoff)
-            if await store.pairingNumber == pairing {
+            if await station.isCurrent {
                 snapshot.save()
                 #if canImport(WidgetKit)
                 WidgetCenter.shared.reloadAllTimelines()
@@ -187,10 +184,8 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
     public init() {}
 
     public func perform() async throws -> some IntentResult & ProvidesDialog {
-        let store = StationCredentialStore.shared
-        await AstraIntentStationConfig.syncAddressAndPin(into: store)
-        let pairing = await store.pairingNumber
-        guard let credentials = await store.credentials() else {
+        let station = await AstraIntentStationConfig.paired()
+        guard let credentials = await station.credentials() else {
             return .result(dialog: "\(OfflineOutboxQueue.notPairedNotice)")
         }
         guard credentials.session != nil else {
@@ -237,7 +232,7 @@ public struct ToggleHandsOffPauseIntent: AppIntent {
                     presenceState: currentSnapshot.presenceState,
                     updatedAt: Date()
                 )
-                if await store.pairingNumber == pairing {
+                if await station.isCurrent {
                     updated.save()
                     #if canImport(WidgetKit)
                     WidgetCenter.shared.reloadAllTimelines()
