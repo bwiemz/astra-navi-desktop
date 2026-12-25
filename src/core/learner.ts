@@ -223,11 +223,28 @@ const KNOWN_TOOL_FIELDS: readonly (readonly [RegExp, string])[] = [
   [/\b(?:rust|typescript|python|golang|go|zig|c\+\+|kotlin|swift)\b/i, "language"],
 ];
 
+const PREFERRED_TOOL = "preferred_tool";
+
+/**
+ * "I switched to Zed", "Just moved to Firefox", "I gave up on VS Code and switched to Zed": the
+ * one who switched has to be him. "My friend Jo switched to Neovim" says nothing about his editor.
+ */
+const HE_SWITCHED_TO = new RegExp(
+  String.raw`\b(?=switched|moved|migrated)` +
+    String.raw`(?<=(?:(?:^|[.!?;\n]\s{0,3})|\b(?:i|we)(?:['’]ve|\s+have)?\s+|\b(?:i|we)\b(?!['’]?\w*\s+(?:said|told|heard|think|thought|know|knew|saw|hope|wish)\b)[^.!?;,\n]{0,60}?\band\s+)` +
+    String.raw`(?:(?:just|recently|finally|also|now|already|actually|since)\s+){0,3})` +
+    String.raw`(?<verb>switched|moved|migrated)\s+(?:from\s+[\w.+-]+(?:\s+(?!to\b)[\w.+-]+)?\s+)?to\s+` +
+    String.raw`(?<value>[A-Za-z0-9][\w.+-]*(?:\s+(?!(?:for|on|in|at|with|because|since|and|but|instead|as|to|now|today|recently)\b)[A-Za-z0-9][\w.+-]*)?)`,
+  "gi",
+);
+const USE_INSTEAD =
+  /\buse\s+(?<value>[A-Za-z0-9][\w.+-]*(?:\s+(?!(?:for|on|in|at|with|because|since|and|but|instead|as|to)\b)[A-Za-z0-9][\w.+-]*)?)\s+instead(?:\s+of\s+[\w.+-]+)?/i;
+
 function inferToolField(value: string): string {
   for (const [re, field] of KNOWN_TOOL_FIELDS) {
     if (re.test(value)) return field;
   }
-  return "preferred_tool";
+  return PREFERRED_TOOL;
 }
 
 /**
@@ -292,19 +309,19 @@ export function extractImplicitCorrectionTriple(
     return checked.success ? checked.data : null;
   }
 
-  const switchedMatch =
-    /\b(?:i\s+)?(?:switched|moved|migrated)\s+(?:from\s+[\w.+-]+(?:\s+(?!to\b)[\w.+-]+)?\s+)?to\s+([A-Za-z0-9][\w.+-]*(?:\s+(?!(?:for|on|in|at|with|because|since|and|but|instead|as|to|now|today|recently)\b)[A-Za-z0-9][\w.+-]*)?)/i.exec(
-      cleanSaid,
-    ) ??
-    /\buse\s+([A-Za-z0-9][\w.+-]*(?:\s+(?!(?:for|on|in|at|with|because|since|and|but|instead|as|to)\b)[A-Za-z0-9][\w.+-]*)?)\s+instead(?:\s+of\s+[\w.+-]+)?/i.exec(
-      cleanSaid,
-    );
-  if (switchedMatch?.[1]) {
-    let end = switchedMatch[1].length;
-    while (end > 0 && ".,!?;:".includes(switchedMatch[1].charAt(end - 1))) {
+  const switchedTo = [...cleanSaid.matchAll(HE_SWITCHED_TO)].find(
+    // People also move to a city or another room: that is no tool.
+    ({ groups }) =>
+      groups?.["verb"]?.toLowerCase() !== "moved" ||
+      inferToolField(groups["value"] ?? "") !== PREFERRED_TOOL,
+  );
+  const named = (switchedTo ?? USE_INSTEAD.exec(cleanSaid))?.groups?.["value"];
+  if (named) {
+    let end = named.length;
+    while (end > 0 && ".,!?;:".includes(named.charAt(end - 1))) {
       end -= 1;
     }
-    const val = switchedMatch[1].slice(0, end).trim();
+    const val = named.slice(0, end).trim();
     const field = inferToolField(val);
     const checked = ExtractedTripleSchema.safeParse({
       subject: "owner",
