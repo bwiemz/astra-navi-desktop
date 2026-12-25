@@ -1,4 +1,4 @@
-import { extractMentionedFiles, FILE_PATH_TOKEN_SOURCE, type GoalSegment, isNegativeClause, NAME_CHARS, splitGoalSegmentsDetailed } from "./missionConstraints.ts";
+import { extractMentionedFiles, FILE_PATH_TOKEN_SOURCE, type GoalSegment, isNegativeClause, joinLeaveLists, NAME_CHARS, splitGoalSegmentsDetailed } from "./missionConstraints.ts";
 import { findNumberedReferences, maskQuotedText, NUMBER_SOURCE } from "./missionLineRefs.ts";
 
 /**
@@ -131,7 +131,7 @@ export function goalClauses(goal: string, skip: ReadonlySet<string>): string[] {
   const out: string[] = [];
   let joinable = false;
   let restricted = false;
-  const segments = splitGoalSegmentsDetailed(goal).flatMap((segment) => {
+  const segments = joinLeaveLists(splitGoalSegmentsDetailed(goal)).flatMap((segment) => {
     const excepts = isException(segment);
     return skip.has(segment.text.toLowerCase())
       ? [{ text: segment.text, commaContinuation: false, restricts: true, excepts }]
