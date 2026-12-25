@@ -80,30 +80,6 @@ export interface LogController {
   getEntriesShown(): number;
 }
 
-/** Adds one-click Copy buttons to fenced code blocks without altering renderMarkdown(). */
-export function enhanceCodeBlocks(container: HTMLElement, onCopy: (code: string) => void): void {
-  for (const pre of container.querySelectorAll("pre")) {
-    const code = pre.querySelector("code");
-    if (!code || pre.parentElement?.classList.contains("code-block-wrap")) continue;
-    const wrap = document.createElement("div");
-    wrap.className = "code-block-wrap";
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "code-copy-btn";
-    btn.textContent = "Copy";
-    btn.setAttribute("aria-label", "Copy code block");
-    btn.addEventListener("click", () => {
-      onCopy(code.textContent ?? "");
-      btn.textContent = "Copied";
-      window.setTimeout(() => {
-        btn.textContent = "Copy";
-      }, 1400);
-    });
-    pre.parentNode?.insertBefore(wrap, pre);
-    wrap.append(pre, btn);
-  }
-}
-
 export function createLogController(deps: LogControllerDeps): LogController {
   const { bridge, logList, reply, caution } = deps;
   const unspokenReplies = new Set<string>();
@@ -194,9 +170,8 @@ export function createLogController(deps: LogControllerDeps): LogController {
 
   function herElement(entry: LogEntry): HTMLLIElement {
     const words = document.createElement("div");
-    words.className = entry.isError ? "reply is-error" : "reply";
+    words.className = entry.isError ? "reply rich is-error" : "reply rich";
     words.innerHTML = renderMarkdown(entry.reply);
-    enhanceCodeBlocks(words, (code) => bridge.copyText(code));
     const meta = document.createElement("div");
     meta.className = "log-meta";
     const time = document.createElement("time");
