@@ -57,6 +57,7 @@ describe("a mission only says it is done when something was done", () => {
   it.each([
     ["Do not change anything. Explain a.txt.", /ask me in the chat/i],
     ["Do not edit anything except a.txt. Replace foo with bar in b.txt.", /Do not edit anything except a\.txt.*forbids.*Replace foo with bar in b\.txt/],
+    ["Edit nothing but a.txt. Replace foo with bar in b.txt.", /Edit nothing but a\.txt.*forbids.*Replace foo with bar in b\.txt/],
     ["Delete a.txt and nothing else", /can't delete/],
     ["Do not delete any files. Delete a.txt.", /can't delete/],
   ])("asks about a step beside a rule that rules it out, and does not halt over it: %s", async (goal, reason) => {

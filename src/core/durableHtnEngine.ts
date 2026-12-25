@@ -912,6 +912,18 @@ export class DurableHtnEngine {
       missionConstraints,
       envelope.payload.allowedWriteRoots[0],
     );
+    const cannotDo = cannotDoReason(parsedNodeScopedInputs);
+    const mayChange =
+      cannotDo === null &&
+      nothingToDoReason(parsedNodeScopedInputs) === null &&
+      (nextNode.capability === "build_fix" || nextNode.capability === "CodeAct" || isMutatingHtnNode(specOf(nextNode)));
+    if (mayChange || preExecViolation) {
+      // Half a goal is not started: the part that can't be done is said before anything changes.
+      for (const later of nodes) {
+        const reason = isSettled(later) ? null : cannotDoReason(inputsOf(later));
+        if (reason !== null) return this.endWithoutChange(missionId, later.node_id, "NEEDS_CLEARER_GOAL", reason);
+      }
+    }
     if (preExecViolation) {
       return this.suspendForConstraintViolation(missionId, nextNode.node_id, preExecViolation);
     }
@@ -920,20 +932,10 @@ export class DurableHtnEngine {
     const askForApproval = (extraNotes: readonly string[] = []): Promise<StepMissionResult> =>
       this.askForApproval(missionId, nextNode, { envelope, files, rules: missionConstraints.rawClauses, unchecked: missionConstraints.unparsedNegativeClauses, extraNotes });
 
-    const cannotDo = cannotDoReason(parsedNodeScopedInputs);
     if (cannotDo !== null && nextNode.irreversible_gate === 1) {
       return this.endWithoutChange(missionId, nextNode.node_id, "NEEDS_CLEARER_GOAL", cannotDo);
     }
-    const mayChange =
-      cannotDo === null &&
-      nothingToDoReason(parsedNodeScopedInputs) === null &&
-      (nextNode.capability === "build_fix" || nextNode.capability === "CodeAct" || isMutatingHtnNode(specOf(nextNode)));
     if (mayChange) {
-      // Half a goal is not started: the part that can't be done is said before anything changes.
-      for (const later of nodes) {
-        const reason = isSettled(later) ? null : cannotDoReason(inputsOf(later));
-        if (reason !== null) return this.endWithoutChange(missionId, later.node_id, "NEEDS_CLEARER_GOAL", reason);
-      }
       const command = parsedNodeScopedInputs["command"] ?? reconstructSpecCommand(parsedNodeScopedInputs["commandSpec"]);
       const mustAsk =
         missionConstraints.unparsedNegativeClauses.length > 0 ||

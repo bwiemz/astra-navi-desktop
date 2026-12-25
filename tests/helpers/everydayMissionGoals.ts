@@ -375,6 +375,57 @@ const phrasing: readonly (readonly [string, Outcome])[] = [
   ["Switch to read-only mode and audit the repo", {}],
 ];
 
+const TO_BREAD: Outcome = { files: { "notes.txt": swap("milk", "bread") } };
+/** Every word of a step is used, is one of the few fillers, or stops the goal. */
+const everyWordCounts: readonly (readonly [string, Outcome])[] = [
+  ["Replace milk with bread in notes.txt and in README.md where it fits", { refused: /where it fits/ }],
+  ["Replace milk with bread in notes.txt unless it is Sunday", { refused: /unless/ }],
+  ["Replace milk with bread in notes.txt if there is any", { refused: /if there is any/ }],
+  ["Replace milk with bread in notes.txt and book a flight", { refused: /book a flight/ }],
+  ["Replace milk with bread in notes.txt. Never mind.", { refused: /Never mind/ }],
+  ["Replace milk with bread in notes.txt. Forget that.", { refused: /Forget that/ }],
+  ["Replace Anna with Eva in notes.txt. Skip the second one.", { refused: /second/ }],
+  ["Replace milk with bread in notes.txt and tell Anna about it", { refused: /tell Anna/ }],
+  ["Replace milk with bread in notes.txt first thing tomorrow", { refused: /tomorrow/ }],
+  ["Replace milk with bread everywhere in the shop in notes.txt", { refused: /in the shop/ }],
+  ["Set port to 9000 in config.ini for now and later to 9001", { refused: /for now and later|more than one change/ }],
+  ["Set port to 9000 or 9001 in config.ini", { refused: /or 9001/ }],
+  ["Append Dave to notes.txt below Anna", { refused: /not in between/ }],
+  ["Append data.csv to notes.txt", { refused: /data\.csv/ }],
+  ["Append the file data.csv to notes.txt", { refused: /data\.csv/ }],
+  ['Append "data.csv" to notes.txt', { files: { "notes.txt": add("data.csv") } }],
+  ["Change milk to bread in notes.txt, no typos please", TO_BREAD],
+  ["Replace milk with bread in notes.txt, no need to run the tests", TO_BREAD],
+  ["Replace milk with bread in notes.txt. Nothing else changes.", TO_BREAD],
+  ["Replace milk with bread in notes.txt. The rest stays as it is.", TO_BREAD],
+  ["Replace milk with bread in notes.txt with no other changes", TO_BREAD],
+  ["Replace milk with bread in notes.txt. Leave everything else alone.", TO_BREAD],
+  ["Quick favour: replace milk with bread in notes.txt", TO_BREAD],
+  ["Edit notes.txt and replace milk with bread", TO_BREAD],
+  ["Go to notes.txt and replace milk with bread", TO_BREAD],
+  ["Look for milk in notes.txt and replace it with bread", TO_BREAD],
+  ["Find milk in notes.txt. Replace it with bread.", TO_BREAD],
+  ["Open notes.txt. Replace it with bread.", { refused: /it/ }],
+  ["Replace all of the Annas with Eva in notes.txt", { refused: /Annas/ }],
+  ["Replace Anna with Eva in notes.txt, all of them", { files: { "notes.txt": swap("Anna", "Eva") } }],
+  ["Replace Anna with Eva in notes.txt, first match only", FIRST_ANNA],
+];
+
+const kindsOfValues: readonly (readonly [string, Outcome])[] = [
+  ["Set private to off in package.json", { files: { "package.json": swap("true", "false") } }],
+  ["Set private to No in package.json", { files: { "package.json": swap("true", "false") } }],
+  ['Set private to "off" in package.json', { files: { "package.json": swap("true", '"off"') } }],
+  ["Set private to disabled in package.json", { refused: /put it in quotes/ }],
+  ["Set name to on in package.json", { files: { "package.json": swap('"demo"', '"on"') } }],
+  ["Set version to 2 in package.json", { files: { "package.json": swap('"1.2.3"', '"2"') } }],
+  ["Set scripts to vite in package.json", { refused: /more than one value/ }],
+  ["Set timeout to 45 in src/app.ts", { files: { "src/app.ts": swap("30", "45") } }],
+  ["Set timeout to soon in src/app.ts", { refused: /put it in quotes/ }],
+  ['Set timeout to "soon" in src/app.ts', { files: { "src/app.ts": swap("30", '"soon"') } }],
+  ["Set API_URL to http://localhost:3000/?a=1&b=2 in .env", { files: { ".env": swap("API_URL=http://localhost:3000", "API_URL=http://localhost:3000/?a=1&b=2") } }],
+  ["Set MODE to dev & PORT to 4000 in .env", { refused: /more than one change/ }],
+];
+
 export const EVERYDAY_GOALS: Readonly<Record<string, readonly (readonly [string, Outcome])[]>> = {
   edits,
   "places and exclusions": placesAndExclusions,
@@ -387,4 +438,6 @@ export const EVERYDAY_GOALS: Readonly<Record<string, readonly (readonly [string,
   "several steps": severalSteps,
   "rules beside work": rulesBesideWork,
   phrasing,
+  "every word counts": everyWordCounts,
+  "kinds of values": kindsOfValues,
 };
