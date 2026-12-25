@@ -51,7 +51,7 @@ export interface QuestionFacts {
   /** Only the PC may answer. */
   pcOnly: boolean;
   pcOnlyReason: string | null;
-  /** It touches passwords, keys or another private place. */
+  /** It touches a place where passwords or keys are kept. Never set for a question that only asks with care. */
   privateData: boolean;
   /** What makes the text below easy to misread. */
   warnings: string[];

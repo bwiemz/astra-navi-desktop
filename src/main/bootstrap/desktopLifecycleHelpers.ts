@@ -185,7 +185,7 @@ export async function askAboutMissionStepHelper(deps: {
     cancelId: 1,
     title: "Astra Navi: a mission is waiting for you",
     message: `Mission "${card.mission}", step ${card.step} of ${card.steps}: ${card.title}`,
-    detail: `${facts}On ${card.where}:\n${command}\n\n${card.reason}${sensitive ? "\n\nThis touches a place where passwords or keys are kept, so it can only be answered here." : ""}`,
+    detail: `${facts}On ${card.where}:\n${command}\n\n${card.reason}${sensitive ? "\n\nThis can only be answered here." : ""}`,
     noLink: true,
     signal,
   };

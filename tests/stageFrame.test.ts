@@ -49,6 +49,8 @@ const BODIES: Record<string, Body> = {
   "17 units tall": { centerX: 0, centerY: 8.6, height: 17.2 },
   "8 units tall": { centerX: 0, centerY: 4, height: 8 },
   "1.9 m tall, off centre": { centerX: 0.4, centerY: 1.15, height: 1.9 },
+  "0.9 m tall": { centerX: 0, centerY: 0.45, height: 0.9 },
+  "15 cm tall, off centre": { centerX: 0.1, centerY: 0.08, height: 0.15 },
 };
 
 describe("where she stands on her stage", () => {
@@ -96,6 +98,20 @@ describe("where she stands on her stage", () => {
     // A character with the arms held out is not: the usual size has room for them.
     const armsOut: Body = { centerX: 0, centerY: 5, height: 10, width: 10.5 };
     expect(onStage(armsOut, DEFAULT_MODEL_FRAMING, 0, 10).up).toBeCloseTo(39 + 232, 5);
+  });
+
+  it("stands between the camera's two ends, however small the character is", () => {
+    for (const [name, body] of Object.entries(BODIES)) {
+      for (const scale of [0.45, 1, 2.2]) {
+        const camera = computeFramedCamera(body, FOV, { ...DEFAULT_MODEL_FRAMING, scale });
+        const distance = Math.abs(camera.position[2]);
+        expect(camera.minZ, `${name} at ${scale}`).toBeLessThan(distance - body.height / 2);
+        expect(camera.maxZ, `${name} at ${scale}`).toBeGreaterThan(distance + body.height / 2);
+      }
+    }
+    // A character of the usual size keeps the depth the stage has always had.
+    const usual = computeFramedCamera(BODIES["17 units tall"] as Body, FOV, DEFAULT_MODEL_FRAMING);
+    expect(usual.minZ).toBe(1);
   });
 
   it("moves her exactly as far as the pointer drags her", () => {
@@ -148,6 +164,17 @@ describe("how tall a loaded character is", () => {
       centerY: 0.85,
       width: 0.8,
     });
+  });
+
+  it("measures a character smaller than one unit as it is", () => {
+    const small = computeMeshBounds([box([-0.2, 0.1, 0], [0.2, 0.7, 0.2])]);
+    expect(small.height).toBeCloseTo(0.6, 9);
+    expect(small.centerY).toBeCloseTo(0.4, 9);
+  });
+
+  it("takes the usual height for a file without a body", () => {
+    expect(computeMeshBounds([])).toMatchObject({ height: 20, centerY: 10 });
+    expect(computeMeshBounds([box([0, 0, 0], [0, 0, 0])]).height).toBe(20);
   });
 });
 

@@ -90,6 +90,7 @@ import { wireStageInteractions } from "./main/stageInteraction.ts";
 import { mountMcpElicitationModal } from "./main/mcpElicitationModal.ts";
 import { mountReflexHudOverlay } from "./main/reflexHudOverlay.ts";
 import { createWebcamPresenceManager } from "./main/webcamPresence.ts";
+import { giveFocus } from "./main/giveFocus.ts";
 import { createWhatsOn } from "./main/whatsOn.ts";
 import {
   createInputAndDropController,
@@ -207,6 +208,7 @@ const statusStop = element<HTMLButtonElement>("status-stop");
 const windowBoxElement = element<HTMLElement>("window-box");
 const coachOverlay = element<HTMLElement>("coach-overlay");
 const mcpQuestion = element<HTMLElement>("mcp-elicitation-modal");
+const remoteBadge = element<HTMLElement>("remote-inference-badge");
 
 const IDLE_FACE_RESET_MS = 25_000;
 
@@ -447,6 +449,11 @@ function updateLayout(): void {
   document.body.style.setProperty(
     "--marks-room",
     marksUp ? `${marksRegion.offsetHeight + 8}px` : "0px",
+  );
+  // A question that comes down over her keeps clear of where her words go.
+  document.body.style.setProperty(
+    "--badge-room",
+    remoteBadge.hidden ? "0px" : `${remoteBadge.offsetHeight + 6}px`,
   );
   reportUiOpen();
   // Before asking for a new size: the request names the corner her body is drawn at.
@@ -755,9 +762,11 @@ function showBalloon(): void {
 
 function hideBalloon(): void {
   if (permissionQueue.length > 0) return; // a pending question must stay visible
+  const hadFocus = balloon.contains(document.activeElement);
   balloon.hidden = true;
   if (liveSteps.runs()) updateStatusPill(); // the plate names the step now
   updateLayout();
+  if (hadFocus) giveFocus(askInput, logToggle);
 }
 
 function setReply(text: string, isError = false): void {
@@ -1086,8 +1095,12 @@ function clearLive(): void {
   logLive.hidden = !liveHasContent();
 }
 
+/** What had the focus before he went to the conversation. */
+let logOpenedFrom: Element | null = null;
+
 function openLog(): void {
   if (logOpen) return;
+  logOpenedFrom = document.activeElement;
   comeOut();
   logOpen = true;
   logToggle.setAttribute("aria-pressed", "true");
@@ -1115,6 +1128,7 @@ function openLog(): void {
 
 function closeLog(): void {
   if (!logOpen) return;
+  const hadFocus = logPanel.contains(document.activeElement);
   logOpen = false;
   logSearch.close();
   logToggle.setAttribute("aria-pressed", "false");
@@ -1125,6 +1139,7 @@ function closeLog(): void {
   balloon.hidden = !liveHasContent();
   updateStatusPill();
   updateLayout();
+  if (hadFocus) giveFocus(logOpenedFrom, logToggle);
 }
 
 logToggle.addEventListener("click", () => {
@@ -1185,6 +1200,7 @@ const inputDropCtrl = createInputAndDropController({
   closeLog,
   answerPermission: (decision, via) => answerPermission(decision, via),
   updateLayout,
+  focusAfter: logToggle,
 });
 const growInput = (): void => inputDropCtrl.growInput();
 const openAsk = (): void => inputDropCtrl.openAsk();
@@ -1199,6 +1215,7 @@ const whatsOn = createWhatsOn({
   list: element("whats-on-list"),
   settings: element("whats-on-settings"),
   openSettings: () => bridge.openSettings(),
+  focusAfter: logToggle,
 });
 
 function syncWebcamPresence(): void {
@@ -1643,21 +1660,18 @@ async function applyState(state: AppState): Promise<void> {
     initMagneticChat(state.magneticChatState);
   }
   syncWebcamPresence();
-  const remoteBadge = document.getElementById("remote-inference-badge");
-  if (remoteBadge) {
-    const inf = state.inferenceBackend;
-    if (inf && inf.leavesMachine) {
-      remoteBadge.hidden = false;
-      remoteBadge.dataset["scope"] = inf.scope;
-      remoteBadge.textContent =
-        inf.scope === "private-lan"
-          ? `Off-PC LAN: ${inf.host ?? "LAN"}`
-          : `External API: ${inf.host ?? "remote"}`;
-      remoteBadge.title = `Inference is leaving this machine: ${inf.label}`;
-    } else {
-      remoteBadge.hidden = true;
-      remoteBadge.textContent = "";
-    }
+  const inf = state.inferenceBackend;
+  if (inf && inf.leavesMachine) {
+    remoteBadge.hidden = false;
+    remoteBadge.dataset["scope"] = inf.scope;
+    remoteBadge.textContent =
+      inf.scope === "private-lan"
+        ? `Off-PC LAN: ${inf.host ?? "LAN"}`
+        : `External API: ${inf.host ?? "remote"}`;
+    remoteBadge.title = `Inference is leaving this machine: ${inf.label}`;
+  } else {
+    remoteBadge.hidden = true;
+    remoteBadge.textContent = "";
   }
   updateStatusPill();
   // The invitation to import a model is only for when there is none, not for one still loading.
@@ -1935,6 +1949,7 @@ async function start(): Promise<void> {
   new ResizeObserver(updateLayout).observe(balloon);
   new ResizeObserver(updateLayout).observe(askForm);
   new ResizeObserver(updateLayout).observe(marksRegion);
+  new ResizeObserver(updateLayout).observe(remoteBadge);
   const shownOrGone = new MutationObserver(() => {
     // What a connected app asked may have lain over her own question.
     updateLayout();

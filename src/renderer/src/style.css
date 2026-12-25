@@ -19,6 +19,7 @@ body {
   --over-her: 310px;
   --ask-room: 0px;
   --marks-room: 0px;
+  --badge-room: 0px;
   /* From the window's foot to the foot of her stage: only with her balloon below her (RB45). */
   --foot: 0px;
   font-family: var(--font-body);
@@ -1931,6 +1932,13 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
   list-style: none;
 }
 
+.permission-reasons[data-tone="care"] {
+  padding: 8px 12px;
+  border-radius: var(--r-m);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
 .permission-exact,
 .permission-words {
   margin-top: 12px;
@@ -2126,13 +2134,14 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
 }
 
 /* On a short screen, or with large text, there is not room above her head for what he must read
-   before he answers: the question comes down over her, and the message box waits. Her window's
-   height, not the viewport's (on Linux the page is taller than her window): the page sets
-   data-window-short at 760px or less. */
+   before he answers: the question comes down over her, and over whatever stands there. Her
+   window's height, not the viewport's (on Linux the page is taller than her window): the page
+   sets data-window-short at 760px or less. */
 :is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
   .balloon:has(.permission:not([hidden])) {
-  bottom: 56px;
-  max-height: calc(var(--window-height, 100vh) - var(--marks-room) - 72px);
+  z-index: 7;
+  bottom: calc(56px + var(--badge-room));
+  max-height: calc(var(--window-height, 100vh) - var(--marks-room) - var(--badge-room) - 72px);
   /* It stands over her: nothing of her shows through the words. */
   background: var(--bg);
 }
@@ -2142,12 +2151,21 @@ body:not(:has(:is(.balloon, .ask, .log):not([hidden]))) .marks-card {
   display: none;
 }
 
-:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):has(
-    .balloon:not([hidden]) .permission:not([hidden])
-  )
-  .window-box
-  > .ask {
+/* The message box, the running task and the buttons above her head wait until it is answered. */
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body)
+  .window-box:has(.balloon:not([hidden])):has(.permission:not([hidden]))
+  > .ask,
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
+  .window-box:has(.balloon:not([hidden])):has(.permission:not([hidden]))
+  :is(.mission-hud-pill, .controls-island) {
   display: none;
+}
+
+/* That her brain is not on this computer is said all the same, between the question and the plate. */
+:is(body[data-window-short="true"], :root:is([data-text="130"], [data-text="150"]) body):not([data-balloon-below="true"])
+  .window-box:has(.balloon:not([hidden])):has(.permission:not([hidden]))
+  .remote-inference-badge {
+  bottom: 54px;
 }
 
 /* ---------- the conversation so far ---------- */
@@ -3066,6 +3084,7 @@ body[data-avatar-only="true"] .status-pill[data-kind="asking"] {
   font-family: var(--font-display);
   font-size: var(--t-meta);
   font-weight: 600;
+  line-height: var(--lh-body);
   cursor: pointer;
 }
 

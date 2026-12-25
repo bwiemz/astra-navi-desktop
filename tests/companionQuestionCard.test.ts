@@ -235,6 +235,101 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     );
   });
 
+  it("does not open for a yes while anything small lies over a part of the words", async () => {
+    const companion = await open();
+    lowerEdge(companion, "permission-body", 400);
+    lowerEdge(companion, "permission-detail", 380);
+    // A badge as wide as a few letters and one line high, away from the middle.
+    const badge = companion.byId("remote-inference-badge");
+    const card = companion.byId("permission-body");
+    let at: { left: number; top: number } | null = { left: 215, top: 130 };
+    companion.window.document.elementFromPoint = (x: number, y: number) =>
+      at && x >= at.left && x < at.left + 40 && y >= at.top && y < at.top + 16 ? badge : card;
+    await ask(companion, question("q1"));
+    expect(companion.byId("permission").dataset["read"]).toBe("no");
+    now += 5_000;
+    press(companion, "permission-allow");
+    expect(answers(companion)).toEqual([]);
+    at = null;
+    await companion.until(
+      () => companion.byId("permission").dataset["read"] === "yes",
+      "the question to be looked at again",
+    );
+  });
+
+  it("has nothing over its answers when it comes down over her", async () => {
+    const companion = await open();
+    const { body, documentElement } = companion.window.document;
+    companion.push("ui:focus-input");
+    companion.byId("mission-hud-pill").hidden = false;
+    await ask(companion, question("q1"));
+    const roomy = ["mission-hud-pill", "controls-island"];
+    companion.byId("remote-inference-badge").hidden = false;
+    const zIndex = (id: string): number => {
+      expect(companion.isShown(id), id).toBe(true); // which also makes its styles fresh
+      return Number(companion.window.getComputedStyle(companion.byId(id)).zIndex);
+    };
+    const short: [string, () => void, () => void][] = [
+      ["a short window", () => (body.dataset["windowShort"] = "true"), () => delete body.dataset["windowShort"]],
+      ["large text", () => (documentElement.dataset["text"] = "150"), () => delete documentElement.dataset["text"]],
+    ]; // prettier-ignore
+    for (const [name, on, off] of short) {
+      for (const id of roomy) expect(companion.isShown(id), `${id} without ${name}`).toBe(true);
+      on();
+      for (const id of [...roomy, "ask"]) expect(companion.isShown(id), `${id} with ${name}`).toBe(false);
+      // What is left there lies under the card, and beside it.
+      expect(zIndex("balloon"), name).toBeGreaterThan(zIndex("remote-inference-badge"));
+      off();
+    }
+    // Answered, everything is back.
+    body.dataset["windowShort"] = "true";
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+    await companion.settle();
+    for (const id of [...roomy, "ask"]) expect(companion.isShown(id), id).toBe(true);
+  });
+
+  it("keeps clear of the badge that says where her words go", async () => {
+    const companion = await open();
+    const badge = companion.byId("remote-inference-badge");
+    const room = (): string =>
+      companion.window.document.body.style.getPropertyValue("--badge-room");
+    await ask(companion, question("q1"));
+    expect(room()).toBe("0px");
+    badge.hidden = false;
+    Object.defineProperty(badge, "offsetHeight", { value: 62, configurable: true });
+    await ask(companion, question("q2"));
+    expect(room()).toBe("68px");
+  });
+
+  it("speaks of passwords only for a private place, and says the rules' own reason loudly", async () => {
+    const companion = await open();
+    const PRIVATE = "It touches a place where passwords or keys are kept.";
+    const base = question("q1");
+    const known = base.facts as NonNullable<typeof base.facts>;
+    const reason = "This changes git's settings. Allow it only if you asked for it.";
+    await ask(companion, {
+      ...base,
+      sensitive: true,
+      facts: { ...known, pcOnly: true, reasons: [reason] },
+    });
+    expect(companion.text("permission")).not.toContain(PRIVATE);
+    expect(companion.text("permission-reasons")).toBe(reason);
+    expect(companion.byId("permission-reasons").dataset["tone"]).toBe("care");
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+
+    await ask(companion, {
+      ...base,
+      id: "q2",
+      sensitive: true,
+      facts: { ...known, pcOnly: true, privateData: true },
+    });
+    expect(companion.text("permission-warnings")).toContain(PRIVATE);
+    companion.push("brain:event", { type: "permission-resolved", id: "q2", allowed: false });
+
+    await ask(companion, { ...base, id: "q3", facts: { ...known, reasons: ["It changes a file."] } });
+    expect(companion.byId("permission-reasons").dataset["tone"]).toBe("plain");
+  });
+
   it("is shown by a press on the plate or the conversation button while only she is on show", async () => {
     for (const button of ["status-pill", "log-toggle"]) {
       for (const mode of ["tb-avatar-only", "tb-quiet-tuck"]) {
@@ -288,6 +383,25 @@ describe("her question", { timeout: testLimit(30_000) }, () => {
     await ask(companion, question("q3"));
     await answered("q3");
     expect(focused()).toBe("mic");
+  });
+
+  it("gives the focus back to the message box that made way for it", async () => {
+    const companion = await open();
+    companion.window.document.body.dataset["windowShort"] = "true";
+    companion.push("ui:focus-input");
+    await companion.settle();
+    const { document } = companion.window;
+    const box = companion.byId("ask-input");
+    expect(document.activeElement).toBe(box);
+    // happy-dom keeps the styles it worked out before; the page's own question gets fresh ones.
+    box.checkVisibility = () => companion.isShown(box);
+    await ask(companion, question("q1"));
+    expect(companion.isShown("ask")).toBe(false);
+    // A browser takes the focus from what is no longer on show.
+    box.blur();
+    companion.push("brain:event", { type: "permission-resolved", id: "q1", allowed: false });
+    await companion.settle();
+    expect(document.activeElement).toBe(box);
   });
 
   it("shows what would change, unless that only repeats the command", async () => {

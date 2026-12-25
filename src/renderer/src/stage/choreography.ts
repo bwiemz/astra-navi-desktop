@@ -1,5 +1,6 @@
 import type { CharacterStateFrame } from "../../../core/characterState.ts";
 import type { ActiveWindowDirection, CoachOverlayStepState } from "../../../shared/ipc.ts";
+import { modelHeight } from "../../../shared/spatialStage.ts";
 import type {
   AvatarProxyCapsule,
   GazeLayer,
@@ -174,7 +175,7 @@ export function buildAvatarProxyCapsules(bounds: {
   centerY: number;
   height: number;
 }): AvatarProxyCapsule[] {
-  const h = Math.max(1, Number.isFinite(bounds.height) ? bounds.height : 20);
+  const h = modelHeight(bounds.height);
   const cx = Number.isFinite(bounds.centerX) ? bounds.centerX : 0;
   const bottom = (Number.isFinite(bounds.centerY) ? bounds.centerY : h * 0.5) - h * 0.5;
   return [

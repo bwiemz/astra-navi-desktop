@@ -510,13 +510,13 @@ export function createShipServices(deps: ShipServicesDeps): CreatedShipServices 
 
   /** Looked up before the question is put; when that fails, the card says it cannot tell. */
   const factsOfStep = async (question: StepQuestion): Promise<Pick<StepQuestion, "facts">> => {
-    const { step, sensitive } = question;
+    const { step, sensitive, reason } = question;
     const brain = deps.getBrain();
     if (!brain || stepKindOf(step) !== "shell") return {};
     const herBrainIsHere = thinksHere(brain.deps.engine, brain.activeTaskId);
     return commandQuestionFacts(
       step.command,
-      { title: "Run this command?", herWords: step.title, sensitive },
+      { title: "Run this command?", herWords: step.title, sensitive, ruleSays: reason },
       {
         policy: { ...brain.standingPolicy(), workspace },
         ...(step.where === "here" ? {} : { elsewhere: step.whereName }),

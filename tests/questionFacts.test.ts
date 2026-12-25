@@ -19,7 +19,7 @@ import {
 } from "../src/core/questionFacts.ts";
 import { matchesPattern, readCommand } from "../src/core/questionFacts/commandReading.ts";
 import { lookAtPicks } from "../src/core/questionFacts/diskLook.ts";
-import { buildActionPreview } from "../src/core/riskRules.ts";
+import { buildActionPreview, SENSITIVE_REASON } from "../src/core/riskRules.ts";
 import { annotateApprovalCard } from "../src/core/station/types.ts";
 import { questionFactRows, type QuestionFacts } from "../src/shared/questionFacts.ts";
 
@@ -608,9 +608,26 @@ describe("the whole text, and what makes it easy to misread", () => {
 describe("the marks for a private place and for the PC only", () => {
   it("keeps a private question at the PC, with the reason", () => {
     expect(facts("ls").pcOnly).toBe(false);
-    const kept = commandFacts("cat ~/.ssh/id_rsa", PLACE, { ...ABOUT, sensitive: true });
+    const kept = commandFacts("cat ~/.ssh/id_rsa", PLACE, {
+      ...ABOUT,
+      sensitive: true,
+      ruleSays: `This reads outside your project. ${SENSITIVE_REASON}`,
+    });
     expect(kept).toMatchObject({ pcOnly: true, privateData: true });
     expect(kept.pcOnlyReason).toMatch(/passwords or keys/);
+  });
+
+  it("speaks of passwords only where the rules did, and keeps the rest at the PC all the same", () => {
+    const git = commandFacts("git config user.name Sam", PLACE, {
+      ...ABOUT,
+      sensitive: true,
+      ruleSays: "This changes git's settings.",
+    });
+    expect(git).toMatchObject({ pcOnly: true, privateData: false });
+    expect(git.pcOnlyReason).not.toMatch(/passwords|keys/);
+    // Even where the question came without the reason.
+    const bare = commandFacts("git config user.name Sam", PLACE, { ...ABOUT, sensitive: true });
+    expect(bare).toMatchObject({ pcOnly: true, privateData: false });
   });
 
   it("follows the station's own rule for a card, and never loosens it", () => {
@@ -1143,7 +1160,15 @@ describe("questions of her other tools", () => {
       note: "why",
       sensitive: true,
     });
-    expect(bare).toMatchObject({ title: "Save it?", pcOnly: true, privateData: true });
+    expect(bare).toMatchObject({ title: "Save it?", pcOnly: true, privateData: false });
+    const key = requestFacts({
+      title: "Save it?",
+      detail: "a",
+      note: "why",
+      sensitive: true,
+      ruleSays: SENSITIVE_REASON,
+    });
+    expect(key).toMatchObject({ pcOnly: true, privateData: true });
     expect([bare.undo.answer, bare.sent.answer]).toEqual(["unknown", "unknown"]);
     expect(bare.exact.text).toBe("a<U+202E>b\n\nwhy");
   });
@@ -1224,6 +1249,19 @@ describe("questions of her other tools", () => {
     expect(stops.facts.reasons?.[0]).toBe("It reaches beyond your files, to the whole system.");
     // In plain words only: no code of the checker's, and nothing of hers.
     expect(stops.facts.reasons?.join(" ")).not.toMatch(/IRREVERSIBLE|blastRadius|To free memory/);
+  });
+
+  it("gives the reason the rules really had, and names a private place only when it is one", async () => {
+    const git = await put(TOOLS.runCommand, {
+      command: "git config user.name Sam",
+      why: "So your commits carry your name.",
+    });
+    expect(git.facts).toMatchObject({ pcOnly: true, privateData: false });
+    expect(git.facts.reasons?.join(" ")).toContain("git's settings");
+    const key = await put(TOOLS.runCommand, { command: "cat ~/.ssh/id_rsa", why: "To look." });
+    expect(key.facts).toMatchObject({ pcOnly: true, privateData: true });
+    // The card says that by itself, so it does not stand there twice.
+    expect(key.facts.reasons?.join(" ")).not.toMatch(/passwords|keys/);
   });
 
   it("never gives a sentence of the app's as her own words", async () => {

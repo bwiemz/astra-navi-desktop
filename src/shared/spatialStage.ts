@@ -702,6 +702,14 @@ const HEADROOM = STAGE_FRAME.headroom / STAGE_FRAME.height;
 const BODY = STAGE_FRAME.bodyHeight / STAGE_FRAME.height;
 
 /**
+ * A character's height in the units of its file, whatever those are: an MMD model is about 20 tall,
+ * one in metres 1.7, and a small figure in metres less than 1.
+ */
+export function modelHeight(height: number): number {
+  return Number.isFinite(height) && height > 0 ? height : 20;
+}
+
+/**
  * What the stage shows, in units of the height it shows at zoom 1, measured up from her feet and
  * sideways from her middle. Zooming keeps the feet on the ring until her head would leave the
  * stage; from there on her head stays and the feet go. `body` is her height in these units.
@@ -722,9 +730,14 @@ export function computeFramedCamera(
   bounds: { centerX: number; centerY: number; height: number; width?: number },
   fovRad: number,
   framing: ModelFraming,
-): { position: [number, number, number]; target: [number, number, number]; maxZ: number } {
+): {
+  position: [number, number, number];
+  target: [number, number, number];
+  minZ: number;
+  maxZ: number;
+} {
   const safeFraming = clampModelFraming(framing);
-  const safeHeight = Math.max(1, Number.isFinite(bounds.height) ? bounds.height : 20);
+  const safeHeight = modelHeight(bounds.height);
   const safeFov = Math.max(0.05, Number.isFinite(fovRad) ? fovRad : (20 * Math.PI) / 180);
   const safeWidth = bounds.width !== undefined && Number.isFinite(bounds.width) ? bounds.width : 0;
   // A character wider than the stage at the usual size (wings, a long tail) is drawn smaller.
@@ -737,6 +750,8 @@ export function computeFramedCamera(
   return {
     position: [targetX, targetY, -distance],
     target: [targetX, targetY, 0],
+    // Well in front of a small character too, whom the camera stands closer to.
+    minZ: Math.min(1, distance / 4),
     maxZ: Math.max(200, distance * 4),
   };
 }

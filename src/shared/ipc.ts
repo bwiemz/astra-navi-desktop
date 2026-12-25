@@ -278,7 +278,7 @@ export interface PermissionRequest {
   detail: string;
   /** Extra context from the assistant about why, when it gave one. */
   note: string | null;
-  /** True when the request touches passwords, keys or similar private data. */
+  /** The rules ask with care: for a private place, for her own settings, for what reaches far. */
   sensitive: boolean;
   /** Whether "allow for this session" can be offered. */
   canRemember: boolean;

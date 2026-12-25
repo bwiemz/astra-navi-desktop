@@ -1,4 +1,5 @@
 import type { Senses } from "../../../shared/ipc.ts";
+import { giveFocus } from "./giveFocus.ts";
 
 /** A sign beside her that is only there while what it stands for is on. */
 interface Sign {
@@ -105,6 +106,8 @@ export interface WhatsOnDeps {
   list: HTMLElement;
   settings: HTMLButtonElement;
   openSettings: () => void;
+  /** Takes the focus when the sign that had it is gone, and no other is left. */
+  focusAfter: HTMLElement;
 }
 
 export interface WhatsOn {
@@ -114,6 +117,9 @@ export interface WhatsOn {
 /** The signs, and the list that says in words what each of them means. */
 export function createWhatsOn(deps: WhatsOnDeps): WhatsOn {
   const { signs, panel, list } = deps;
+  const buttons = new Map<string, HTMLButtonElement>();
+  /** The sign that opened the list. */
+  let openedBy: HTMLElement | null = null;
 
   function drawing(sign: Sign): SVGSVGElement {
     const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -127,8 +133,41 @@ export function createWhatsOn(deps: WhatsOnDeps): WhatsOn {
   }
 
   function setOpen(open: boolean): void {
+    const hadFocus = panel.contains(document.activeElement);
     panel.hidden = !open;
     for (const button of signs.children) button.setAttribute("aria-expanded", String(open));
+    if (!open && hadFocus) giveFocus(openedBy, signs.firstElementChild, deps.focusAfter);
+  }
+
+  function signButton(sign: Sign): HTMLButtonElement {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "badge";
+    button.dataset["kind"] = sign.kind;
+    button.title = sign.name;
+    button.setAttribute("aria-label", sign.name);
+    button.setAttribute("aria-controls", panel.id);
+    button.append(drawing(sign));
+    button.addEventListener("click", () => {
+      openedBy = button;
+      setOpen(panel.hidden !== false);
+    });
+    return button;
+  }
+
+  /** How many devices are connected, on the sign for them. */
+  function setCount(button: HTMLButtonElement, many: number): void {
+    let count = button.querySelector(".badge-count");
+    if (many === 0) {
+      count?.remove();
+      return;
+    }
+    if (!count) {
+      count = document.createElement("span");
+      count.className = "badge-count";
+      button.append(count);
+    }
+    count.textContent = String(many);
   }
 
   document.addEventListener("click", (event) => {
@@ -149,26 +188,20 @@ export function createWhatsOn(deps: WhatsOnDeps): WhatsOn {
   function render(now: Senses | null, asleep: boolean, asleepFor: string | null): void {
     const shown = now === null ? [] : SIGNS.filter((sign) => sign.shows(now, asleep));
     const wasOpen = !panel.hidden && shown.length > 0;
-    signs.replaceChildren(
-      ...shown.map((sign) => {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "badge";
-        button.dataset["kind"] = sign.kind;
-        button.title = sign.name;
-        button.setAttribute("aria-label", sign.name);
-        button.setAttribute("aria-controls", panel.id);
-        button.append(drawing(sign));
-        if (sign.kind === "station" && now !== null && now.station.paired > 0) {
-          const count = document.createElement("span");
-          count.className = "badge-count";
-          count.textContent = String(now.station.paired);
-          button.append(count);
-        }
-        button.addEventListener("click", () => setOpen(panel.hidden !== false));
-        return button;
-      }),
-    );
+    const hadFocus = signs.contains(document.activeElement);
+    // A sign that stays is left alone: taken out and put back, it would lose the focus.
+    for (const [kind, button] of buttons) {
+      if (shown.some((sign) => sign.kind === kind)) continue;
+      button.remove();
+      buttons.delete(kind);
+    }
+    shown.forEach((sign, at) => {
+      const button = buttons.get(sign.kind) ?? signButton(sign);
+      buttons.set(sign.kind, button);
+      if (sign.kind === "station") setCount(button, now?.station.paired ?? 0);
+      const there = signs.children.item(at);
+      if (there !== button) signs.insertBefore(button, there);
+    });
     list.replaceChildren(
       ...shown.map((sign) => {
         const line = document.createElement("li");
@@ -181,6 +214,9 @@ export function createWhatsOn(deps: WhatsOnDeps): WhatsOn {
       }),
     );
     setOpen(wasOpen);
+    if (hadFocus && !signs.contains(document.activeElement)) {
+      giveFocus(signs.firstElementChild, deps.focusAfter);
+    }
   }
 
   return { render };
