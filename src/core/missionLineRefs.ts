@@ -71,6 +71,8 @@ export function maskQuotedText(text: string): string {
   return out;
 }
 
+/** What leads an exception. */
+export const EXCEPT = "(?:except(?:ing|\\s+for)?|other\\s+than|excluding|(?:apart|aside)\\s+from|besides|minus|leaving\\s+out|not\\s+(?:counting|including))";
 /** How a restriction begins, and a step. */
 const RULE_LEAD = "(?:please\\s+)?(?:do\\s+not|don['\u2019]?t|never|without|avoid|leave|(?:under|on|at)\\s+no|no\\s+(?:other|further|more|network|internet|web|commands?|changes|edits))(?![a-z\\d])";
 const STEP_LEAD = "(?:please\\s+)?(?:replace|change|set|add|append|write|swap|rename|update|insert|turn|delete|remove|create|extract|read|run|execute)\\b";
@@ -95,8 +97,17 @@ const REWRITES: readonly Rewrite[] = [
   [/(?<=\d)\s?[\u2013\u2014]\s?(?=\d)/dg, () => "-"],
   // "Fix d.ts (do not touch a.ts)", "fix d.ts - do not touch a.ts", "**do not** touch a.ts"
   [new RegExp(`\\s*(?:\\(((?:${RULE_LEAD}|(?:stay|work)\\s+offline)[^()]*)\\)|\\[(${RULE_LEAD}[^[\\]]*)\\])`, "dgi"), (part) => `. ${part(1)}${part(2)}. `],
+  // "Fix all files (except for b.ts)", "(b.ts excluded)"
+  [new RegExp(`\\s*\\((?:but\\s+)?(?:(?:${EXCEPT}|not(?=\\s+${FILE_PATH_TOKEN_SOURCE}))\\s+([^()]+)|([^()]+)\\s+excluded)\\)`, "dgi"), (part) => ` except ${part(1)}${part(2)}`],
   [new RegExp(`(?<=\\S) -{1,2} (?=${RULE_LEAD})`, "dgi"), () => ". "],
   [/\bw\/o(?=\s)/dgi, () => "without"],
+  // "Do not change anything in any way, shape or form": how much it is meant, never what.
+  [
+    /\s+(?:in\s+any\s+(?:way|shape|form)(?:,?\s+(?:(?:or|and)\s+)?(?:way|shape|form))*|at\s+all|whatsoever|(?:under|in)\s+any\s+circumstances?|for\s+any\s+reason|by\s+any\s+means)(?<=\b(?:not|don['\u2019]?t|never|no|nothing|without|avoid|leave|keep)\b(?:[^.;!?\n]|\.(?=\w))*)(?=\W*$|[.;,!?]|\s+(?:in|to|of|during|while)\b)/dgim,
+    () => "",
+  ],
+  // "Off limits:" and a file on each line below
+  [new RegExp(`(?<=:)[^\\S\\n]*\\n((?:\\s*[-*\u2022]\\s+${FILE_PATH_TOKEN_SOURCE}[^\\S\\n]*(?:\\n|$))+)`, "dgi"), (part) => ` ${part(1).trim().split(/\s*\n\s*/).map((line) => line.replace(/^[-*\u2022]\s+/, "")).join(", ")}.\n`],
   // "Apart from that, don't touch it"
   [
     new RegExp(`${SENTENCE_START}(?:otherwise|(?:(?:apart|aside)\\s+from|besides|beyond|other\\s+than|except\\s+for)\\s+(?:that|this))\\s?,?\\s+(?:please\\s+)?(?:(?:change|touch|edit|modify|do)\\s+nothing|(?:leave|keep)\\s+(?:it|everything|all|the\\s+file)\\s+(?:alone|untouched|unchanged|as\\s+(?:it\\s+)?is)|(?:do\\s+not|don['\u2019]?t)\\s+(?:change|touch|edit|modify)\\s+(?:it|anything|the\\s+file))(?=\\s*(?:$|[.;,!]))`, "dgi"),

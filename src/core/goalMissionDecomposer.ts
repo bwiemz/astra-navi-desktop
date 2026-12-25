@@ -703,7 +703,7 @@ export function decomposeNaturalLanguageGoal(
 
     const looksOnly = LEADS_WITH_LOOKING_RE.test(clause);
     const deletes = readLead(clause) === "delete";
-    const forbidsAll = constraints.readOnly || (deletes ? constraints.forbidAllDeletes : constraints.forbidAllWrites);
+    const forbidsAll = constraints.readOnly || (deletes ? constraints.forbidAllDeletes : constraints.forbidAllWrites && !constraints.allowedWritePaths?.length);
     if (parsedEdit?.reportOnSteps !== undefined && stepsSoFar.length > 0) {
       const relativePath = parsedEdit.reportOnSteps;
       planFileEdits([{ op: "write", relativePath, content: `# Report: ${relativePath}\n\n${stepsSoFar.map((step) => `- ${step}`).join("\n")}\n` }], undefined, clause);
