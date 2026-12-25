@@ -401,7 +401,7 @@ export async function quiesceDaemonForProfileReplace(self: DaemonRuntimeHost, op
     const timeoutMs = options.timeoutMs ?? 15_000;
     const brain = self.brain;
     if (brain) {
-      const quiet = await settledWithin(brain.hold(), timeoutMs);
+      const quiet = await settledWithin(brain.hold({ closing: true }), timeoutMs);
       if (!quiet) {
         brain.release();
         throw new ProfileQuiesceError(

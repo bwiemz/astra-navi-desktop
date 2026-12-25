@@ -313,6 +313,11 @@ export async function dispatchDaemonChat(
         // before the next one starts, so messages queued behind it keep their model.
         ...(parsedOverride ? { modelOverride: parsedOverride } : {}),
       });
+      if (taken === false) {
+        throw new Error(
+          "She did not take the message: she is closing, or already has a few waiting. Give her a moment and send it again.",
+        );
+      }
       if (taken) {
         const outcome = await unlessAborted(
           ticket.settled,

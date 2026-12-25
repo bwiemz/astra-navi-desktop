@@ -307,6 +307,27 @@ describe("her sense of how things stand, when its file is in use at start", () =
     expect(saved(rig.enc)).toMatchObject({ trustTier: "trusted", recentTopic: null });
   });
 
+  it("counts a copy it had set aside among what it erased, and leaves one about others", async () => {
+    for (const [about, purgedCount] of [
+      [NAME, 1],
+      ["Anna Berg", 0],
+    ] as const) {
+      const rig = await sealedFolder();
+      await rig.enc.writeEncrypted(FILE, `{"version":1,"recentTopic":"visiting ${about}"`);
+      const store = open(rig);
+      await store.load();
+      await store.update({ ...clean, recentTopic: "a new bicycle" });
+      expect(asideCopies(rig.dir, FILE)).toHaveLength(1);
+      expect(await store.purgeForErasure([NAME])).toEqual({
+        executed: true,
+        purgedCount,
+        residualCount: 0,
+      });
+      expect(asideCopies(rig.dir, FILE)).toHaveLength(1 - purgedCount);
+      expect(saved(rig.enc)["recentTopic"]).toBe("a new bicycle");
+    }
+  });
+
   it(
     "forgets all of it once the file is free, whatever it holds",
     async () => {
@@ -352,10 +373,11 @@ describe("the daemon, with a file in use or damaged", () => {
   async function say(daemon: AstraDaemon, text: string): Promise<void> {
     const brain = daemon.getBrain();
     if (!brain) throw new Error("The daemon has no brain.");
+    const kept = pastTurns(daemon) + 1;
     brain.send(text);
     await brain.whenIdle();
     await brain.saveChain;
-    await daemon.getArchive()?.whenKept();
+    await vi.waitFor(() => expect(pastTurns(daemon)).toBe(kept));
   }
   const pastTurns = (daemon: AstraDaemon): number =>
     daemon.getStore()?.one<{ n: number }>("SELECT COUNT(*) AS n FROM turns")?.n ?? -1;
@@ -471,10 +493,179 @@ describe("the daemon, with a file in use or damaged", () => {
       answered("Noted.");
       await erased;
       await daemon.getBrain()?.whenIdle();
-      await daemon.getArchive()?.whenKept();
       expect(pastTurns(daemon)).toBe(0);
       expect(textOf(enc, CONVERSATION)).not.toContain(NAME);
       expect(daemon.getBrain()?.held).toBe(false);
+    },
+    testLimit(30_000),
+  );
+
+  const erase = (daemon: AstraDaemon, ...matchTokens: string[]): Promise<unknown> =>
+    rpc(daemon, "memory.erasureCascade", { matchTokens, reason: "he asked" });
+  const messages = (enc: EncryptedStore): string[] =>
+    (JSON.parse(textOf(enc, CONVERSATION)) as { items: { type: string; text?: string }[] }).items
+      .filter(({ type }) => type === "user")
+      .map(({ text = "" }) => text.split("\n", 1)[0] ?? "");
+  /** Holds `daemon`'s recall model back, as while it loads, until the returned function is called. */
+  function modelStillLoading(daemon: AstraDaemon): () => void {
+    let loaded: () => void = () => undefined;
+    const loading = new Promise<void>((resolve) => {
+      loaded = resolve;
+    });
+    const recall = daemon.getRecall() as unknown as {
+      embedder: { embed(texts: string[], kind: string): Promise<Float32Array[]> };
+    };
+    recall.embedder.embed = async (texts) => {
+      await loading;
+      return texts.map(() => Float32Array.from([0.25, -0.5, 0.75, -1]));
+    };
+    return loaded;
+  }
+
+  it(
+    "answers a message sent while it erases, once every erase under way is done",
+    async () => {
+      const { daemon, enc } = await rigged();
+      const script = scriptModel(daemon);
+      await say(daemon, `${NAME} is diabetic`);
+      let heldAtAnswer: boolean | undefined;
+      script.onPrompt = () => {
+        heldAtAnswer = daemon.getBrain()?.held;
+        return Promise.resolve("Ten minutes.");
+      };
+      const erased = [erase(daemon, NAME), erase(daemon, "Anna Berg")];
+      expect(daemon.getBrain()?.held).toBe(true);
+      const answer = rpc(daemon, "chat.send", { text: "How long do I boil an egg?" });
+      await expect(answer).resolves.toMatchObject({ ok: true, reply: "Ten minutes." });
+      expect(heldAtAnswer).toBe(false);
+      await Promise.all(erased);
+      await daemon.getBrain()?.whenIdle();
+      await daemon.getBrain()?.saveChain;
+      expect(messages(enc)).toEqual(["How long do I boil an egg?"]);
+      expect(textOf(enc, CONVERSATION)).not.toContain(NAME);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "refuses openly a message she will not get to, instead of answering it with nothing",
+    async () => {
+      const { daemon } = await rigged();
+      scriptModel(daemon);
+      const brain = daemon.getBrain();
+      if (!brain) throw new Error("The daemon has no brain.");
+      const question = { text: "How long do I boil an egg?" };
+      // A restore or a quit that is let go again: refused while it lasts, and only then.
+      await brain.hold({ closing: true });
+      await expect(rpc(daemon, "chat.send", question)).rejects.toThrow(/did not take the message/);
+      brain.release();
+      await expect(rpc(daemon, "chat.send", question)).resolves.toMatchObject({ reply: "Fine." });
+
+      // One that waited for an erase when she was closed.
+      await brain.hold();
+      const waiting = expect(rpc(daemon, "chat.send", question)).rejects.toThrow(
+        "dropped before its turn",
+      );
+      await vi.waitFor(() => expect(brain.backlog).toHaveLength(1));
+      await brain.hold({ closing: true });
+      await waiting;
+      await brain.dispose();
+      await expect(rpc(daemon, "chat.send", { text: "And rice?" })).rejects.toThrow(
+        /did not take the message/,
+      );
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "does not wait for the recall model to load, and keeps nothing it erased once it has",
+    async () => {
+      const { daemon, enc } = await rigged();
+      scriptModel(daemon);
+      const loaded = modelStillLoading(daemon);
+      const brain = daemon.getBrain();
+      for (const text of [`${NAME} is diabetic`, "Anna Berg visits on Friday"]) {
+        brain?.send(text);
+        await brain?.whenIdle();
+      }
+      await erase(daemon, NAME);
+      expect(brain?.held).toBe(false);
+      expect(textOf(enc, CONVERSATION)).not.toContain(NAME);
+      expect(pastTurns(daemon)).toBe(0);
+      // What was waiting beside it is kept, and it alone.
+      loaded();
+      await vi.waitFor(() => expect(pastTurns(daemon)).toBe(1), 5_000);
+      expect(
+        daemon
+          .getArchive()
+          ?.latest(5)
+          .map(({ said }) => said),
+      ).toEqual(["Anna Berg visits on Friday"]);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "takes back or forgets an exchange that waits for the recall model",
+    async () => {
+      const { daemon } = await rigged();
+      scriptModel(daemon);
+      const loaded = modelStillLoading(daemon);
+      const archive = daemon.getArchive();
+      const adding = ["one", "two", "three"].map((said) =>
+        archive?.add({ at: new Date().toISOString(), said, reply: "Noted.", outside: false }),
+      );
+      expect(await archive?.removeLast()).toMatchObject({ said: "three" });
+      loaded();
+      await Promise.all(adding);
+      expect(archive?.latest(5).map(({ said }) => said)).toEqual(["one", "two"]);
+      expect(await archive?.removeLast()).toMatchObject({ said: "two" });
+
+      const loadedAgain = modelStillLoading(daemon);
+      const late = archive?.add({
+        at: new Date().toISOString(),
+        said: "four",
+        reply: "Noted.",
+        outside: false,
+      });
+      await archive?.clear();
+      loadedAgain();
+      await late;
+      expect(pastTurns(daemon)).toBe(0);
+    },
+    testLimit(30_000),
+  );
+
+  it(
+    "lets her finish a reply when he erases one note by its id",
+    async () => {
+      const { daemon, enc } = await rigged();
+      const script = scriptModel(daemon);
+      const memory = daemon.getMemoryStore();
+      await memory?.save({ text: "He likes green tea", kind: "preference", source: "explicit" });
+      const [note] = memory?.all() ?? [];
+      if (!note) throw new Error("The note was not saved.");
+      let answered: (reply: string) => void = () => undefined;
+      const asked = new Promise<void>((resolve) => {
+        script.onPrompt = () => {
+          resolve();
+          return new Promise<string>((done) => {
+            answered = done;
+          });
+        };
+      });
+      const brain = daemon.getBrain();
+      brain?.send("Write me a long report about eggs");
+      await asked;
+      const interrupted = vi.spyOn(brain as NonNullable<typeof brain>, "interrupt");
+      await rpc(daemon, "memory.erasureCascade", { targetIds: [note.id], reason: "he asked" });
+      expect(memory?.all()).toEqual([]);
+      expect(brain?.isTurnActive()).toBe(true);
+      expect(interrupted).not.toHaveBeenCalled();
+      answered("Here is the report.");
+      await brain?.whenIdle();
+      await brain?.saveChain;
+      expect(textOf(enc, CONVERSATION)).toContain("Here is the report.");
     },
     testLimit(30_000),
   );

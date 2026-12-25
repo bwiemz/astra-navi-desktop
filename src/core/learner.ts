@@ -2,8 +2,8 @@ import { z } from "zod";
 import type { EncryptedStore } from "./encryptedStore.ts";
 import type { EpisodicGraph } from "./episodic.ts";
 import {
-  journalTurnText,
-  type LiveSurfaceExcerpt,
+  journalExcerpt,
+  journalTurnHolds,
   type LiveSurfacePreview,
   type OwnerWordsPurgeResult,
 } from "./erasureLiveSurfaces.ts";
@@ -469,6 +469,13 @@ function isTurnTaintedBlocked(turn: JournalTurn): boolean {
   return turn.readOutsideText === true || turn.provenanceClass === "outside_tainted";
 }
 
+interface PendingErasure {
+  /** Whether a saved turn holds what is erased. */
+  holds(turn: JournalTurn): boolean;
+  /** The same of a whole saved file, whatever shape it has. */
+  holdsText(text: string): boolean;
+}
+
 /**
  * How she learns from use. Each exchange is jotted in a journal; when things go quiet she
  * reads the journal back and writes up what is worth keeping: facts about the user, the
@@ -496,7 +503,8 @@ export class Learner {
   private loadDeferred = false;
   /** He asked for the saved journal to be forgotten and it was busy: the next save writes over it. */
   private clearDeferred = false;
-  private readonly pendingErasureTokenSets: string[][] = [];
+  /** Erases the file was too busy for: done on what it holds before that is joined to hers. */
+  private pendingErasures: PendingErasure[] = [];
   private readonly journal: SealedDocument;
   /** Finishes an erase, or a clear, that a busy file held up. */
   private readonly saveRetry = new RetryWhenFree(() => this.enqueue(() => this.save()));
@@ -507,14 +515,7 @@ export class Learner {
   }
 
   private applyPendingErasures(turns: JournalTurn[]): JournalTurn[] {
-    if (this.pendingErasureTokenSets.length === 0) return turns;
-    let current = turns;
-    for (const tokens of this.pendingErasureTokenSets) {
-      const matcher = compileErasureTokenMatcher(tokens);
-      if (matcher.tokens.length === 0) continue;
-      current = current.filter((turn) => !matcher.matches(journalTurnText(turn)));
-    }
-    return current;
+    return turns.filter((turn) => !this.pendingErasures.some(({ holds }) => holds(turn)));
   }
 
   /**
@@ -636,72 +637,60 @@ export class Learner {
   previewJournalErasure(matchTokens: readonly string[]): LiveSurfacePreview {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { count: 0, excerpts: [] };
-    const excerpts: LiveSurfaceExcerpt[] = [];
-    let count = 0;
-    for (let i = 0; i < this.turns.length; i += 1) {
-      const turn = this.turns[i];
-      if (!turn) continue;
-      const hay = journalTurnText(turn);
-      if (matcher.matches(hay)) {
-        count += 1;
-        if (excerpts.length < 5) {
-          excerpts.push({
-            surface: "journal",
-            id: `journal:${turn.at || i}`,
-            snippet: withoutSecrets((turn.said || turn.reply || hay).replace(/\s+/g, " ").trim()).slice(0, 120),
-          });
-        }
-      }
-    }
-    return { count, excerpts };
+    const gone = this.turns.filter((turn) => journalTurnHolds(turn, matcher));
+    return { count: gone.length, excerpts: gone.slice(0, 5).map(journalExcerpt) };
   }
 
   /**
-   * Purges matching turns from memory and `journal.enc`, stopping any in-flight reflection.
-   * `executed` is false only while the saved journal cannot be read or written (in use, or her
-   * key is locked): the erase is then done when it is read back.
+   * Purges matching turns, and what is left of messages erased with them (`erasedTexts`), from
+   * memory and `journal.enc`, stopping any in-flight reflection. `executed` is false only while
+   * the saved journal cannot be read or written (in use, or her key is locked): the erase is then
+   * done when it is read back.
    */
-  async purgeJournalForErasure(matchTokens: readonly string[]): Promise<OwnerWordsPurgeResult> {
+  async purgeJournalForErasure(
+    matchTokens: readonly string[],
+    erasedTexts: readonly string[] = [],
+  ): Promise<OwnerWordsPurgeResult> {
     const matcher = compileErasureTokenMatcher(matchTokens);
     if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
     await this.settle();
-    const keep = (turn: JournalTurn): boolean => !matcher.matches(journalTurnText(turn));
+    const holds = (turn: JournalTurn): boolean => journalTurnHolds(turn, matcher, erasedTexts);
+    const holdsText = (text: string): boolean => savedTextMatches(matcher, text);
 
     return this.enqueue(async () => {
-      const mine = this.turns.filter(keep);
-      const erased = this.turns.filter((turn) => !keep(turn));
-      const erasedTexts = new Set(erased.map((turn) => turn.said));
+      const erased = this.turns.filter(holds);
+      const goneTexts = new Set(erased.map((turn) => turn.said));
       let purgedCount = erased.length;
-      this.turns = mine;
+      this.turns = this.turns.filter((turn) => !holds(turn));
       try {
         if (this.clearDeferred) {
           await this.save();
         } else {
           const saved = (await this.readSaved()) ?? [];
-          const erasedOnDisk = saved.filter((turn) => !keep(turn));
-          for (const turn of erasedOnDisk) erasedTexts.add(turn.said);
+          const erasedOnDisk = saved.filter(holds);
+          for (const turn of erasedOnDisk) goneTexts.add(turn.said);
           if (this.loadDeferred) {
-            this.joinSaved(saved.filter(keep));
+            this.joinSaved(saved.filter((turn) => !holds(turn)));
             this.loadDeferred = false;
           }
           purgedCount = Math.max(purgedCount, erasedOnDisk.length);
           // A copy she could not read is moved aside by this write, and looked through there.
           if (purgedCount > 0 || this.journal.movesAsideOnNextWrite) await this.write();
         }
-        purgedCount += await this.journal.dropKeptAside((text) => savedTextMatches(matcher, text));
-        const left = ((await this.readSaved()) ?? []).filter((turn) => !keep(turn)).length;
-        const residualCount = Math.max(left, this.turns.filter((turn) => !keep(turn)).length);
+        purgedCount += await this.journal.dropKeptAside(holdsText);
+        const left = ((await this.readSaved()) ?? []).filter(holds).length;
+        const residualCount = Math.max(left, this.turns.filter(holds).length);
         return {
           executed: residualCount === 0,
           purgedCount,
           residualCount,
-          erasedTexts: [...erasedTexts],
+          erasedTexts: [...goneTexts],
         };
       } catch (error) {
         console.warn("[learner] the journal could not be erased from for now:", error);
-        this.pendingErasureTokenSets.push([...matcher.tokens]);
+        this.pendingErasures.push({ holds, holdsText });
         this.saveRetry.schedule();
-        return { executed: false, purgedCount, residualCount: 1, erasedTexts: [...erasedTexts] };
+        return { executed: false, purgedCount, residualCount: 1, erasedTexts: [...goneTexts] };
       }
     });
   }
@@ -730,7 +719,7 @@ export class Learner {
     this.disposed = true;
     this.saveRetry.stop();
     await this.settle();
-    if (this.clearDeferred || this.pendingErasureTokenSets.length > 0) void this.persist();
+    if (this.clearDeferred || this.pendingErasures.length > 0) void this.persist();
     await this.saveChain;
   }
 
@@ -824,6 +813,10 @@ export class Learner {
       if (process.env["AI_CHAN_DEBUG"]) console.log(`[learner] write-up:\n${answer ?? "(none)"}`);
       if (signal.aborted || answer === null) return null;
       const writeUp = parseWriteUp(answer);
+      // What follows compares notes by meaning. While that model still loads (or is fetched) this
+      // can be stopped, so that a reply, or an erase that waits for this to end, need not wait too.
+      await this.untilMeaningIsReady(said, signal);
+      if (signal.aborted) return null;
 
       // From here on nothing is waited for but the disk and a little arithmetic, so it runs
       // to the end even if a reply starts: half a write-up saved would be counted twice.
@@ -1072,6 +1065,19 @@ export class Learner {
     }
   }
 
+  /** Resolves once text can be compared by meaning, or cannot be at all, or `signal` stops it. */
+  private async untilMeaningIsReady(text: string, signal: AbortSignal): Promise<void> {
+    const ready = async (): Promise<void> => {
+      await this.deps.recall.embedder.embed([text], "query");
+    };
+    await Promise.race([
+      ready().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      }),
+    ]);
+  }
+
   /** Facts she picked up by herself are capped, so years of use cannot crowd her instructions. */
   private async dropOldestLearnedFacts(): Promise<void> {
     const learned = this.deps.memory
@@ -1179,12 +1185,9 @@ export class Learner {
         this.loadDeferred = false;
       }
       await this.write();
-      for (const tokens of this.pendingErasureTokenSets) {
-        const matcher = compileErasureTokenMatcher(tokens);
-        await this.journal.dropKeptAside((text) => savedTextMatches(matcher, text));
-      }
+      for (const { holdsText } of this.pendingErasures) await this.journal.dropKeptAside(holdsText);
     }
-    this.pendingErasureTokenSets.length = 0;
+    this.pendingErasures = [];
     this.saveRetry.settle();
   }
 

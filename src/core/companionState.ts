@@ -8,7 +8,7 @@ import {
   MemoryContractError,
   type ProvenanceClass,
 } from "./memory.ts";
-import { compileErasureTokenMatcher, savedTextMatches } from "./memory/policy.ts";
+import { compileErasureTokenMatcher, cutTermLength, savedTextMatches } from "./memory/policy.ts";
 import { sanitizeVisualText } from "./riskRules.ts";
 import { RetryWhenFree, SealedDocument } from "./sealedFile.ts";
 import { withoutSecrets } from "./secrets.ts";
@@ -330,20 +330,15 @@ export function rapportSlots(line: string): string[] {
 
 /** Whether a slot was cut off inside a term: it ends with the beginning of it. */
 function endsInsideTerm(slot: string, token: string): boolean {
-  const said = slot.trim().toLowerCase();
+  const said = slot.trim();
   const phrase = OPENS_A_PHRASE_RE.test(said);
   const full = said.length >= (phrase ? SHORTEST_CUT_PHRASE : SHORTEST_CUT_SLOT);
   if (!phrase && !full) return false;
+  const length = cutTermLength(said, token);
+  if (length < 2) return false;
   const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(token);
-  for (let length = token.length - 1; length >= 2; length -= 1) {
-    const beginning = token.slice(0, length).trimEnd();
-    if (!said.endsWith(beginning)) continue;
-    const before = said.slice(0, said.length - beginning.length);
-    if (!cjk && /[\p{L}\p{N}_]$/u.test(before)) continue;
-    if (full && (cjk || beginning.length >= 3)) return true;
-    if (phrase && !OLD_PHRASE_CHAR_RE.test(token[length] ?? "")) return true;
-  }
-  return false;
+  if (full && (cjk || length >= 3)) return true;
+  return phrase && !OLD_PHRASE_CHAR_RE.test(token[length] ?? "");
 }
 
 /**
@@ -1373,12 +1368,14 @@ export class CompanionStateStore {
     return run;
   }
 
-  private persist(): Promise<void> {
-    return this.enqueue(() => this.save());
+  private async persist(): Promise<void> {
+    await this.enqueue(() => this.save());
   }
 
-  private async save(): Promise<void> {
+  /** How many copies kept aside were deleted with it, for an erase that waited. */
+  private async save(): Promise<number> {
     const text = (): string => `${JSON.stringify(this.state, null, 2)}\n`;
+    let dropped = 0;
     if (this.forgetDeferred) {
       await this.doc.replace(text());
       this.forgetDeferred = false;
@@ -1387,10 +1384,13 @@ export class CompanionStateStore {
       if (!this.loaded) this.joinSaved((await this.readSaved()).state);
       else if (this.doc.hasTransientReadFailure()) await this.readSaved();
       await this.doc.write(text());
-      for (const { holdsText } of this.pendingErasures) await this.doc.dropKeptAside(holdsText);
+      for (const { holdsText } of this.pendingErasures) {
+        dropped += await this.doc.dropKeptAside(holdsText);
+      }
     }
     this.pendingErasures = [];
     this.retry.settle();
+    return dropped;
   }
 
   /**
@@ -1730,8 +1730,10 @@ export class CompanionStateStore {
           const saved = await onDisk();
           purgedCount = Math.max(purgedCount, saved.count);
           if (!this.loaded) this.joinSaved(saved.state);
-          if (deferred || purgedCount > 0 || this.doc.movesAsideOnNextWrite) await this.save();
-          else await this.doc.dropKeptAside(holdsText);
+          purgedCount +=
+            deferred || purgedCount > 0 || this.doc.movesAsideOnNextWrite
+              ? await this.save()
+              : await this.doc.dropKeptAside(holdsText);
         }
         const residualCount = (await onDisk()).count;
         this.pendingErasures = [];

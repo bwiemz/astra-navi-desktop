@@ -1,9 +1,16 @@
 import { CLOCK_MARK } from "./clock.ts";
 import { EARLIER_MARK } from "./compaction.ts";
 import { RAPPORT_MARK, RAPPORT_MANNER, rapportSlots, slotHoldsErased } from "./companionState.ts";
-import { CONTEXT_PULSE_MARK } from "./contextPulse.ts";
 import { INTERRUPTION_MARK } from "./interruptionRecord.ts";
-import { AWAY_MARK, EVENT_MARK, FORM_MARK, NOTES_MARK, VOICE_MARK } from "./persona.ts";
+import { keptTextHolds } from "./memory/policy.ts";
+import {
+  AWAY_MARK,
+  CONTEXT_PULSE_MARK,
+  EVENT_MARK,
+  FORM_MARK,
+  NOTES_MARK,
+  VOICE_MARK,
+} from "./persona.ts";
 import { SHARED_GROUND_MARK } from "./sharedGroundLedger.ts";
 import { TONE_MARK } from "./voice/expressiveAudio.ts";
 import { SCREEN_MARK } from "./watch.ts";
@@ -24,6 +31,16 @@ export interface ErasureMatcher {
   matches(haystack: string): boolean;
 }
 
+/** What is erased together with a message, as far as its notes can have been written from it. */
+export interface ErasedBeside {
+  /** The owner's words in each message that is erased. */
+  readonly texts: readonly string[];
+  /** Whether the exchange right before this one is: the one an interruption note is about. */
+  readonly previous: boolean;
+}
+
+const NOTHING_BESIDE: ErasedBeside = { texts: [], previous: false };
+
 /** One stretch of a user message. */
 interface Stretch {
   /** The line breaks before it. */
@@ -31,7 +48,7 @@ interface Stretch {
   readonly text: string;
   readonly own: boolean;
   /** Whether what it says, beyond the app's own fixed wording, holds what is erased. */
-  holds(matcher: ErasureMatcher, erasedTexts: readonly string[]): boolean;
+  holds(matcher: ErasureMatcher, erased: ErasedBeside): boolean;
 }
 
 /** The marks put before the owner's words, on the same line. */
@@ -83,7 +100,7 @@ const NOTE_KINDS: readonly NoteKind[] = [
     mark: INTERRUPTION_MARK,
     oneLine: false,
     wording:
-      /^ Your own notes on the answer .+ cut in on\. Only the request line is their words\.$|^.{1,40}'s request, as they said it: |^What you had said so far \([^)]*\): |^Done \(only these really happened\):/,
+      /^ Your own notes on the answer .+ cut in on\. Only the request line is their words\.$|^.{1,40}'s request, as they said it: |^What you had said so far \([^)]*\): |^Done \(only these really happened\):|^Not run \([^)]*\): |^Was running when .{1,40} cut in, and may have partly happened: - |^- \w+(?: \(failed\))?(?=: |$)/,
   },
   {
     mark: CONTEXT_PULSE_MARK,
@@ -98,14 +115,12 @@ const NOTE_KINDS: readonly NoteKind[] = [
   },
 ];
 
-/** What a note says beyond the app's own wording. */
-function saidIn(text: string, kind: NoteKind): string {
-  if (kind.mark === RAPPORT_MARK) return rapportSlots(text).join("\n");
+/** What each line of a note says beyond the app's own wording. */
+function saidIn(text: string, kind: NoteKind): string[] {
   return text
     .slice(kind.mark.length)
     .split("\n")
-    .map((line) => line.replace(kind.wording, ""))
-    .join("\n");
+    .map((line) => line.replace(kind.wording, ""));
 }
 
 function noteKindAt(text: string, at: number): NoteKind | undefined {
@@ -139,15 +154,26 @@ function nextNote(text: string, from: number): number {
 }
 
 function note(gap: string, text: string, kind: NoteKind | undefined): Stretch {
-  // A line of the app's without a mark (a saved task she may use, a repair just made).
-  const said = kind ? saidIn(text, kind) : text.replace(MARKED_STUB_RE, "");
-  const slots = kind?.mark === RAPPORT_MARK ? rapportSlots(text) : [];
+  if (kind?.mark === RAPPORT_MARK) {
+    const slots = rapportSlots(text);
+    return {
+      gap,
+      text,
+      own: false,
+      holds: (matcher, { texts }) => slots.some((slot) => slotHoldsErased(slot, matcher, texts)),
+    };
+  }
+  // A line of the app's without a mark is one too (a saved task she may use, a repair just made).
+  const lines = kind ? saidIn(text, kind) : [text.replace(MARKED_STUB_RE, "")];
+  const said = lines.join("\n");
   return {
     gap,
     text,
     own: false,
-    holds: (matcher, erasedTexts) =>
-      matcher.matches(said) || slots.some((slot) => slotHoldsErased(slot, matcher, erasedTexts)),
+    holds: (matcher, { previous }) =>
+      (previous && kind?.mark === INTERRUPTION_MARK) ||
+      matcher.matches(said) ||
+      lines.some((line) => keptTextHolds(matcher, line)),
   };
 }
 
@@ -244,18 +270,20 @@ export function ownerWordsIn(text: string, ownChars?: number): string {
 
 /** Whether the owner's own words in the message hold what is erased. */
 export function ownWordsHold(text: string, matcher: ErasureMatcher, ownChars?: number): boolean {
-  return split(text, ownChars).some((stretch) => stretch.own && stretch.holds(matcher, []));
+  return split(text, ownChars).some(
+    (stretch) => stretch.own && stretch.holds(matcher, NOTHING_BESIDE),
+  );
 }
 
 /**
- * The message without each of the app's notes that holds what is erased, or was written from one
- * of `erasedTexts` (messages erased with it); null when none does. The owner's words are as they
- * were, so a recorded end of them still holds.
+ * The message without each of the app's notes that holds what is erased, or was written from a
+ * message erased with it; null when none does. The owner's words are as they were, so a recorded
+ * end of them still holds.
  */
 export function withoutNotesHolding(
   text: string,
   matcher: ErasureMatcher,
-  erasedTexts: readonly string[],
+  erased: ErasedBeside,
   ownChars?: number,
 ): string | null {
   let removed = false;
@@ -264,7 +292,7 @@ export function withoutNotesHolding(
   for (const stretch of split(text, ownChars)) {
     // Notes keep the widest break there was between them and what stands before.
     if (stretch.gap.length > gap.length) gap = stretch.gap;
-    if (!stretch.own && stretch.holds(matcher, erasedTexts)) {
+    if (!stretch.own && stretch.holds(matcher, erased)) {
       removed = true;
       continue;
     }

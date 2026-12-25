@@ -623,6 +623,24 @@ export async function finishBrainSaves(brain: BrainTurnRuntime): Promise<void> {
   if (stillToFinish(brain)) await saveBrainHistory(brain);
 }
 
+/** Stops her and starts no turn until `release`. Resolves once what she had to save is written. */
+export async function holdBrain(brain: BrainTurnRuntime, closing: boolean): Promise<void> {
+  // A second hold stops nothing: what waits in line by then was sent after the first.
+  const first = !brain.held;
+  brain.holds += 1;
+  if (closing) brain.closing = true;
+  if (first || closing) {
+    brain.makingRoom?.abort();
+    brain.interrupt();
+  }
+  await brain.whenIdle();
+  await brain.costAudit?.flush().catch(() => undefined);
+  await brain.saveChain.catch(() => undefined);
+  const { causalGround } = brain.deps;
+  const ground = typeof causalGround === "function" ? causalGround() : causalGround;
+  await ground?.flushPersistence?.().catch(() => undefined);
+}
+
 /** Waits for any in-flight history save (including transient-lock recovery) to settle. */
 export async function waitForBrainPendingSave(brain: BrainTurnRuntime): Promise<void> {
   await brain.saveChain.catch(() => undefined);
@@ -959,14 +977,7 @@ export async function purgeBrainConversationForErasure(
 ): Promise<OwnerWordsPurgeResult> {
   const matcher = compileErasureTokenMatcher(matchTokens);
   if (matcher.tokens.length === 0) return { executed: false, purgedCount: 0, residualCount: 0 };
-  const acquiredHold = !brain.held;
-  if (acquiredHold) {
-    await brain.hold();
-  } else {
-    brain.interrupt();
-    await brain.whenIdle();
-    await brain.saveChain.catch(() => undefined);
-  }
+  await brain.hold();
   const state = getRecoveryState(brain);
   const historyDoc = brain.getHistoryDocument();
   const tokens = [...matcher.tokens];
@@ -1036,9 +1047,7 @@ export async function purgeBrainConversationForErasure(
     state.saveRetry.schedule();
     return { executed: false, purgedCount, residualCount: 1, erasedTexts };
   } finally {
-    if (acquiredHold) {
-      brain.release();
-    }
+    brain.release();
   }
 }
 
@@ -1050,6 +1059,7 @@ async function finishPendingErasures(brain: BrainTurnRuntime, history: SealedDoc
     await history.dropKeptAside((text) => savedTextMatches(matcher, text));
     // What she made of a message that is only now erased goes with it.
     if (state.erasedOnRecovery.length > 0) {
+      await brain.deps.learner?.purgeJournalForErasure(tokens, state.erasedOnRecovery);
       await brain.deps.companionState?.purgeForErasure(tokens, state.erasedOnRecovery);
     }
   }
